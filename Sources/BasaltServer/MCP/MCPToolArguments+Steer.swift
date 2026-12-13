@@ -141,6 +141,10 @@ extension ResearchTool {
             "heldOut": steerPromptsSchema(ContrastRequest.heldOutPrompts, "Held-out prompts for the quality gate"),
             "maxKL": ["type": "number", "minimum": 0, "description": "Gate: largest mean KL against the baseline (default 0.5)"],
             "maxPerplexityRise": ["type": "number", "minimum": 0, "description": "Gate: largest relative perplexity rise (default 0.1)"],
+            "mode": ["type": "string", "enum": ["rank_one", "swiglu_neuron"], "description": "Commit mode: linear rank_one (default) or conditional swiglu_neuron implantation"],
+            "donor_index": ["type": "integer", "minimum": 0, "description": "Optional explicit MLP donor neuron index for swiglu_neuron mode (default: auto-select)"],
+            "gate_sharpness": ["type": "number", "minimum": 1, "maximum": 16, "description": "Sharpened read-gate factor k for swiglu_neuron mode (default 4.0, range 1...16)"],
+            "auto_scale_candidates": numbers.merging(["maxItems": SwiGLUNeuronSpec.maxAutoScaleCandidates, "description": "Optional scale candidates to sweep for swiglu_neuron mode"]) { $1 },
         ]
     }
 }

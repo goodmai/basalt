@@ -362,12 +362,40 @@ public struct SteeringCommit: Sendable, Codable, Equatable {
     public var nullspaceMaxRank: Int?
     public var polarityProbes: [PolarityProbe]?
     public var maxAntiSteeringRate: Float?
+    public var mode: SteeringCommitMode = .rankOne
 
-    public init(layer: Int, direction: [Float], scale: Float, gate: GateRequest) {
+    public init(
+        layer: Int,
+        direction: [Float],
+        scale: Float,
+        gate: GateRequest,
+        mode: SteeringCommitMode = .rankOne
+    ) {
         self.layer = layer
         self.direction = direction
         self.scale = scale
         self.gate = gate
+        self.mode = mode
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.layer = try container.decode(Int.self, forKey: .layer)
+        self.direction = try container.decode([Float].self, forKey: .direction)
+        self.scale = try container.decode(Float.self, forKey: .scale)
+        self.gate = try container.decode(GateRequest.self, forKey: .gate)
+        self.positive = try container.decodeIfPresent([String].self, forKey: .positive) ?? []
+        self.negative = try container.decodeIfPresent([String].self, forKey: .negative) ?? []
+        self.protectedPrompts = try container.decodeIfPresent([String].self, forKey: .protectedPrompts) ?? []
+        self.nullspaceMaxRank = try container.decodeIfPresent(Int.self, forKey: .nullspaceMaxRank)
+        self.polarityProbes = try container.decodeIfPresent([PolarityProbe].self, forKey: .polarityProbes)
+        self.maxAntiSteeringRate = try container.decodeIfPresent(Float.self, forKey: .maxAntiSteeringRate)
+        self.mode = try container.decodeIfPresent(SteeringCommitMode.self, forKey: .mode) ?? .rankOne
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case layer, direction, scale, gate, positive, negative
+        case protectedPrompts, nullspaceMaxRank, polarityProbes, maxAntiSteeringRate, mode
     }
 }
 

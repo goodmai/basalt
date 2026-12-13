@@ -32,6 +32,12 @@ extension MCPToolCatalog {
                     "items": ["type": "integer", "minimum": 0],
                     "description": "Layer indices to profile (default: all)",
                 ],
+                "top_donor_neurons": [
+                    "type": "integer",
+                    "minimum": OutlierProfileRequest.topDonorRange.lowerBound,
+                    "maximum": OutlierProfileRequest.topDonorRange.upperBound,
+                    "description": "Number of lowest weighted-activity donor MLP neurons to return per layer (default 0 = disabled)",
+                ],
             ], required: ["prompts"])
         )
     }
@@ -46,11 +52,20 @@ extension OutlierProfileRequest {
         if let layers, layers.isEmpty {
             throw .invalidParams("layers must be non-empty when specified")
         }
+        let topDonorNeurons: Int
+        if let snake = try MCPArguments.integer("top_donor_neurons", in: args, Self.topDonorRange) {
+            topDonorNeurons = snake
+        } else if let camel = try MCPArguments.integer("topDonorNeurons", in: args, Self.topDonorRange) {
+            topDonorNeurons = camel
+        } else {
+            topDonorNeurons = 0
+        }
         self.init(
             prompts: prompts,
             sinkTokenCount: sinkTokenCount,
             deadNeuronThreshold: deadNeuronThreshold,
-            layers: layers
+            layers: layers,
+            topDonorNeurons: topDonorNeurons
         )
     }
 

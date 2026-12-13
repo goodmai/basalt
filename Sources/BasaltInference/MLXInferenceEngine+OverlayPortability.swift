@@ -82,7 +82,7 @@ extension MLXInferenceEngine {
         if let cached = modelFacts.pristineParameterFingerprint {
             return cached
         }
-        let live = modelFacts.deltas.filter { !$0.value.slice.isEmpty || $0.value.pack != nil }
+        let live = modelFacts.deltas.filter { $0.value.hasWeightMutation }
         let captured = try await Self.labRun(container, "parameter fingerprint") { context -> CapturedParameterFingerprint in
             let hash = try Self.lifted(live, in: context.model) {
                 ParameterFingerprint.capturePristine(of: context.model).aggregateHash

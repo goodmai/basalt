@@ -168,6 +168,17 @@ public enum WeightCopyBudgetPlanner {
                 }
             case .clip(let tensor, _), .rows(let tensor, _, _):
                 if state.footprints[tensor] != nil { acc.layerTensors.insert(tensor) }
+            case .implantNeuron(let mlpModule, _, _, _, _, _):
+                let suffixes = [
+                    "gate_proj.weight", "up_proj.weight", "down_proj.weight",
+                    "w1.weight", "w3.weight", "w2.weight",
+                    "shared_expert.gate_proj.weight", "shared_expert.up_proj.weight", "shared_expert.down_proj.weight",
+                    "shared_expert.w1.weight", "shared_expert.w3.weight", "shared_expert.w2.weight",
+                ]
+                for suffix in suffixes {
+                    let key = "\(mlpModule).\(suffix)"
+                    if state.footprints[key] != nil { acc.layerTensors.insert(key) }
+                }
             }
         }
         return acc

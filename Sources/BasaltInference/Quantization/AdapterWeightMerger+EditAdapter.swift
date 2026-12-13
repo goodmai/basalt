@@ -8,6 +8,7 @@ enum EditMergeOp {
     case shift(start: Int, count: Int, values: MLXArray)
     case clip(factor: Float)
     case rows(rowIndices: [Int], replacement: MLXArray)
+    case column(columnIndex: Int, replacement: MLXArray)
 
     func apply(to array: MLXArray, key: String) throws(WeightConverter.Failure) -> MLXArray {
         var current = array.asType(.float32)
@@ -22,6 +23,8 @@ enum EditMergeOp {
             current = try applyClip(current, factor: factor, key: key)
         case .rows(let rowIndices, let replacement):
             current = try applyRows(current, rowIndices: rowIndices, replacement: replacement, key: key)
+        case .column(let columnIndex, let replacement):
+            current = try applyColumn(current, columnIndex: columnIndex, replacement: replacement, key: key)
         }
         eval(current)
         return current.asType(array.dtype)
@@ -123,6 +126,30 @@ enum EditMergeOp {
         edited[MLXArray(rowIndices.map(Int32.init))] = replacement.asType(.float32).reshaped(rowIndices.count, cols)
         return edited
     }
+
+    private func applyColumn(
+        _ matrix: MLXArray,
+        columnIndex: Int,
+        replacement: MLXArray,
+        key: String
+    ) throws(WeightConverter.Failure) -> MLXArray {
+        guard matrix.ndim == 2 else {
+            throw .malformed("edit adapter \(key): column requires 2D matrix, got \(matrix.shape)")
+        }
+        let (rows, cols) = (matrix.dim(0), matrix.dim(1))
+        guard (0 ..< cols).contains(columnIndex) else {
+            throw .malformed("edit adapter \(key): column index \(columnIndex) out of bounds 0..<\(cols)")
+        }
+        guard replacement.size == rows else {
+            throw .malformed("edit adapter \(key): column values size \(replacement.size) != \(rows)")
+        }
+        let col2D = replacement.asType(.float32).reshaped(rows, 1)
+        var parts: [MLXArray] = []
+        if columnIndex > 0 { parts.append(matrix[0..., 0 ..< columnIndex]) }
+        parts.append(col2D)
+        if columnIndex + 1 < cols { parts.append(matrix[0..., (columnIndex + 1) ..< cols]) }
+        return parts.count == 1 ? parts[0] : concatenated(parts, axis: 1)
+    }
 }
 
 struct EditAdapterMergePayload {
@@ -137,7 +164,7 @@ struct EditAdapterMergePayload {
         return current
     }
 
-    private struct CollectContext {
+    fileprivate struct CollectContext {
         let adapter: EditAdapter
         let keys: [String: URL]
         let tensorShapes: [String: [Int]]
@@ -223,6 +250,12 @@ struct EditAdapterMergePayload {
             let repl = try requireTensor(valuesKey, in: context.adapter)
             weightOps[base, default: []].append(.rows(rowIndices: rowIndices, replacement: repl))
             return .rows(tensor: "\(base).weight", rowIndices: rowIndices, valuesKey: valuesKey)
+        case .implantNeuron(let mlpModule, let neuronIndex, let readKey, let writeKey, let gateSharpness, let scale):
+            let spec = ImplantCollectSpec(
+                mlpModule: mlpModule, neuronIndex: neuronIndex, readKey: readKey,
+                writeKey: writeKey, gateSharpness: gateSharpness, scale: scale
+            )
+            return try collectImplantNeuron(spec, context: context, weightOps: &weightOps)
         }
     }
 
@@ -260,7 +293,7 @@ struct EditAdapterMergePayload {
         }
     }
 
-    private static func ensureAllowedTarget(_ target: String, scope: EditTargetScope) throws(WeightConverter.Failure) {
+    fileprivate static func ensureAllowedTarget(_ target: String, scope: EditTargetScope) throws(WeightConverter.Failure) {
         if let forbidden = EditProgramValidator.forbiddenTargetKind(for: target, scope: scope) {
             throw .refused("edit adapter target '\(target)' is forbidden (\(forbidden.rawValue))")
         }
@@ -313,6 +346,68 @@ struct EditAdapterMergePayload {
 }
 
 extension EditAdapterMergePayload {
+    fileprivate struct ImplantCollectSpec {
+        let mlpModule: String
+        let neuronIndex: Int
+        let readKey: String
+        let writeKey: String
+        let gateSharpness: Float
+        let scale: Float
+    }
+
+    fileprivate static func collectImplantNeuron(
+        _ spec: ImplantCollectSpec,
+        context: CollectContext,
+        weightOps: inout [String: [EditMergeOp]]
+    ) throws(WeightConverter.Failure) -> EditOp {
+        let triples: [(String, String, String)] = [
+            ("gate_proj", "up_proj", "down_proj"),
+            ("w1", "w3", "w2"),
+            ("shared_expert.gate_proj", "shared_expert.up_proj", "shared_expert.down_proj"),
+            ("shared_expert.w1", "shared_expert.w3", "shared_expert.w2"),
+        ]
+        var resolved: (gate: String, up: String, down: String)?
+        for (g, u, d) in triples {
+            if let gb = LoRAUpdate.matchedWeightBase("\(spec.mlpModule).\(g)", in: context.keys),
+               let ub = LoRAUpdate.matchedWeightBase("\(spec.mlpModule).\(u)", in: context.keys),
+               let db = LoRAUpdate.matchedWeightBase("\(spec.mlpModule).\(d)", in: context.keys) {
+                resolved = (gb, ub, db)
+                break
+            }
+        }
+        guard let triple = resolved else {
+            throw .malformed("edit adapter implant_neuron target '\(spec.mlpModule)' matches no gated MLP in source model")
+        }
+        try ensureAllowedTarget("\(triple.gate).weight", scope: context.scope)
+        try ensureAllowedTarget("\(triple.up).weight", scope: context.scope)
+        try ensureAllowedTarget("\(triple.down).weight", scope: context.scope)
+        let readArr = try requireTensor(spec.readKey, in: context.adapter).asType(.float32).flattened()
+        let writeArr = try requireTensor(spec.writeKey, in: context.adapter).asType(.float32).flattened()
+        eval(readArr, writeArr)
+        let parentPrefix = triple.gate.split(separator: ".").dropLast(2).joined(separator: ".")
+        let isGeGLU = context.keys.keys.contains { $0.hasPrefix("\(parentPrefix).pre_feedforward_layernorm.") }
+        let plan: NeuronImplantPlan
+        do {
+            plan = try SwiGLUNeuronImplantCore.buildNeuronWeights(
+                read: readArr.asArray(Float.self),
+                write: writeArr.asArray(Float.self),
+                gateSharpness: spec.gateSharpness,
+                scale: spec.scale,
+                activation: isGeGLU ? .geglu : .swiglu
+            )
+        } catch {
+            throw .malformed("edit adapter implant_neuron invalid weights: \(error.localizedDescription)")
+        }
+        weightOps[triple.gate, default: []].append(.rows(rowIndices: [spec.neuronIndex], replacement: MLXArray(plan.gateRow)))
+        weightOps[triple.up, default: []].append(.rows(rowIndices: [spec.neuronIndex], replacement: MLXArray(plan.upRow)))
+        weightOps[triple.down, default: []].append(.column(columnIndex: spec.neuronIndex, replacement: MLXArray(plan.downColumn)))
+        let canonicalMlp = triple.gate.split(separator: ".").dropLast().joined(separator: ".")
+        return .implantNeuron(
+            mlpModule: canonicalMlp, neuronIndex: spec.neuronIndex, readKey: spec.readKey, writeKey: spec.writeKey,
+            gateSharpness: spec.gateSharpness, scale: spec.scale
+        )
+    }
+
     fileprivate static func appendShift(
         matched: String,
         start: Int,

@@ -298,6 +298,7 @@ private enum SelfRewriteCompactionSupport {
             case .shift(let tensor, let start, let count, _): "shift(\(tensor), \(start):\(count))"
             case .shiftMatched(let pattern, let start, let count, _): "shift_matched(\(pattern), \(start):\(count))"
             case .rows(let tensor, let indices, _): "rows(\(tensor), \(indices.count) rows)"
+            case .implantNeuron(let mlp, let idx, _, _, let k, let s): "implant_neuron(\(mlp)[\(idx)], k=\(k), s=\(s))"
             }
         }
         let extra = ops.count > 6 ? " (+\(ops.count - 6) more)" : ""

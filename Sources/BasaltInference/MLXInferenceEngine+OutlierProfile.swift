@@ -17,7 +17,8 @@ extension MLXInferenceEngine {
                 .map { MLXArray($0.map(Int32.init)).reshaped(1, -1) }
             return try Self.measureOutlierProfile(
                 model: context.model, tokenBatches: batches, sinkTokenCount: request.sinkTokenCount,
-                deadNeuronThreshold: request.deadNeuronThreshold, layerFilter: layerFilter
+                deadNeuronThreshold: request.deadNeuronThreshold, layerFilter: layerFilter,
+                topDonorNeurons: request.topDonorNeurons
             )
         }
         guard modelEpoch == epoch else { throw .inferenceError("the model changed while outlier_profile ran; retry") }
@@ -29,11 +30,13 @@ extension MLXInferenceEngine {
         tokenBatches: [MLXArray],
         sinkTokenCount: Int = 1,
         deadNeuronThreshold: Double = 1e-3,
-        layerFilter: Set<Int>? = nil
+        layerFilter: Set<Int>? = nil,
+        topDonorNeurons: Int = 0
     ) throws -> OutlierProfileReport {
         try OutlierModelInspector.validateInputs(
             tokenBatches: tokenBatches, sinkTokenCount: sinkTokenCount,
-            deadNeuronThreshold: deadNeuronThreshold, layerFilter: layerFilter
+            deadNeuronThreshold: deadNeuronThreshold, layerFilter: layerFilter,
+            topDonorNeurons: topDonorNeurons
         )
         let qkLayers = Dictionary(
             QKClipController.attentionLayers(of: model).map { ($0.layerIndex, $0) },
@@ -42,6 +45,7 @@ extension MLXInferenceEngine {
         let probe = OutlierProfileProbe(
             layerFilter: layerFilter, sinkTokenCount: sinkTokenCount,
             deadNeuronThreshold: Float(deadNeuronThreshold),
+            topDonorNeurons: topDonorNeurons,
             layerSpecs: OutlierModelInspector.layerSpecs(of: model), qkLayers: qkLayers
         )
         var promptCount = 0
@@ -67,6 +71,7 @@ private struct LayerProfileSpec {
     let isGeGLU: Bool
     let gateProj: (any UnaryLayer)?
     let upProj: (any UnaryLayer)?
+    let downProj: Linear?
     let mlpUnary: (any UnaryLayer)?
 
     func mlpInput(prevResidual: MLXArray, perHead: MLXArray) -> MLXArray? {
@@ -85,9 +90,27 @@ private struct LayerProfileSpec {
         applyMLPNorm(stopGradient(residual))
     }
 
-    func deadFraction(forMLPInput x: MLXArray, threshold: Float) -> (fraction: MLXArray, count: Int)? {
+    func mlpActivity(
+        forMLPInput x: MLXArray,
+        threshold: Float,
+        trackNeurons: Bool
+    ) -> (fraction: MLXArray, count: Int, neuronMaxAbs: MLXArray?)? {
         guard let hidden = mlpHidden(for: x), hidden.size > 0 else { return nil }
-        return ((MLX.abs(hidden.asType(.float32)) .< threshold).asType(.float32).mean(), hidden.size)
+        let absHidden = MLX.abs(hidden.asType(.float32))
+        let fraction = (absHidden .< threshold).asType(.float32).mean()
+        let neuronMax: MLXArray? = if trackNeurons, downProj != nil, absHidden.ndim >= 2 {
+            absHidden.max(axes: Array(0 ..< (absHidden.ndim - 1)))
+        } else {
+            nil
+        }
+        return (fraction, hidden.size, neuronMax)
+    }
+
+    func downColumnNorms() -> MLXArray? {
+        guard let downProj else { return nil }
+        let dense = TensorPacker.dense(downProj).asType(.float32)
+        guard dense.ndim == 2 else { return nil }
+        return sqrt(square(dense).sum(axis: 0))
     }
 
     private func applyMLPNorm(_ x: MLXArray) -> MLXArray {
@@ -116,12 +139,15 @@ private final class OutlierProfileProbe: ForwardProbe {
     let maxFilteredLayer: Int?
     let sinkTokenCount: Int
     let deadNeuronThreshold: Float
+    let topDonorNeurons: Int
     let layerSpecs: [Int: LayerProfileSpec]
     let qkLayers: [Int: QKAttentionLayer]
 
     private(set) var layerCount = 0
     private(set) var moments: [Int: [(count: Int, packed: MLXArray)]] = [:]
     private(set) var deadStats: [Int: [(count: Int, fraction: MLXArray)]] = [:]
+    private(set) var neuronMaxStats: [Int: MLXArray] = [:]
+    private(set) var downNorms: [Int: MLXArray] = [:]
     private(set) var sinkStats: [Int: (headSum: MLXArray, headMax: MLXArray, queryCount: Int)] = [:]
 
     private var currentResidual: MLXArray?
@@ -130,12 +156,14 @@ private final class OutlierProfileProbe: ForwardProbe {
 
     init(
         layerFilter: Set<Int>?, sinkTokenCount: Int, deadNeuronThreshold: Float,
+        topDonorNeurons: Int,
         layerSpecs: [Int: LayerProfileSpec], qkLayers: [Int: QKAttentionLayer]
     ) {
         self.layerFilter = layerFilter
         self.maxFilteredLayer = layerFilter?.max()
         self.sinkTokenCount = sinkTokenCount
         self.deadNeuronThreshold = deadNeuronThreshold
+        self.topDonorNeurons = topDonorNeurons
         self.layerSpecs = layerSpecs
         self.qkLayers = qkLayers
     }
@@ -168,8 +196,12 @@ private final class OutlierProfileProbe: ForwardProbe {
             recordSink(layer: layer, headSum: stats.headSum, headMax: stats.headMax, queryCount: stats.queryCount)
         }
         if !recordedDead.contains(layer), let spec = layerSpecs[layer],
-           let stats = spec.deadFraction(forMLPInput: spec.fallbackMLPInput(from: hidden), threshold: deadNeuronThreshold) {
-            recordDead(layer: layer, fraction: stats.fraction, count: stats.count)
+           let stats = spec.mlpActivity(
+               forMLPInput: spec.fallbackMLPInput(from: hidden),
+               threshold: deadNeuronThreshold,
+               trackNeurons: topDonorNeurons > 0
+           ) {
+            recordDead(layer: layer, fraction: stats.fraction, count: stats.count, neuronMaxAbs: stats.neuronMaxAbs)
         }
     }
 
@@ -188,8 +220,8 @@ private final class OutlierProfileProbe: ForwardProbe {
     func headOutputs(layer: Int, _ perHead: MLXArray) {
         guard traces(layer), let prev = currentResidual, let spec = layerSpecs[layer],
               let mlpIn = spec.mlpInput(prevResidual: prev, perHead: perHead),
-              let stats = spec.deadFraction(forMLPInput: mlpIn, threshold: deadNeuronThreshold) else { return }
-        recordDead(layer: layer, fraction: stats.fraction, count: stats.count)
+              let stats = spec.mlpActivity(forMLPInput: mlpIn, threshold: deadNeuronThreshold, trackNeurons: topDonorNeurons > 0) else { return }
+        recordDead(layer: layer, fraction: stats.fraction, count: stats.count, neuronMaxAbs: stats.neuronMaxAbs)
     }
 
     func headMask(layer: Int) -> MLXArray? { nil }
@@ -216,10 +248,17 @@ private final class OutlierProfileProbe: ForwardProbe {
         }
     }
 
-    private func recordDead(layer: Int, fraction: MLXArray, count: Int) {
+    private func recordDead(layer: Int, fraction: MLXArray, count: Int, neuronMaxAbs: MLXArray?) {
         guard count > 0 else { return }
         recordedDead.insert(layer)
         deadStats[layer, default: []].append((count: count, fraction: fraction))
+        if let neuronMaxAbs {
+            if let existing = neuronMaxStats[layer] {
+                neuronMaxStats[layer] = MLX.maximum(existing, neuronMaxAbs)
+            } else {
+                neuronMaxStats[layer] = neuronMaxAbs
+            }
+        }
     }
 }
 
@@ -245,6 +284,11 @@ extension OutlierProfileProbe {
             if let batches = moments[layer] { arrays.append(contentsOf: batches.map(\.packed)) }
             if let dead = deadStats[layer] { arrays.append(contentsOf: dead.map(\.fraction)) }
             if let sink = sinkStats[layer] { arrays.append(contentsOf: [sink.headSum, sink.headMax]) }
+            if topDonorNeurons > 0, let maxAct = neuronMaxStats[layer], let norms = layerSpecs[layer]?.downColumnNorms() {
+                downNorms[layer] = norms
+                arrays.append(maxAct)
+                arrays.append(norms)
+            }
         }
         return arrays
     }
@@ -262,7 +306,16 @@ extension OutlierProfileProbe {
         return LayerOutlierMetrics(
             layerIndex: layer, excessKurtosis: combined.excessKurtosis, crestFactor: combined.crestFactor,
             maxAbsActivation: combined.maxAbs, rmsActivation: combined.rms, deadNeuronFraction: deadFraction(for: layer)
-        ).withHeads(headMetrics(for: layer))
+        ).withHeads(headMetrics(for: layer)).withDonorNeurons(donorNeurons(for: layer))
+    }
+
+    private func donorNeurons(for layer: Int) -> [DonorNeuronCandidate] {
+        guard topDonorNeurons > 0, let maxAct = neuronMaxStats[layer], let norms = downNorms[layer] else { return [] }
+        return SwiGLUNeuronImplantCore.rankDonorNeurons(
+            maxAbsActivations: maxAct.asArray(Float.self).map(Double.init),
+            downColumnNorms: norms.asArray(Float.self).map(Double.init),
+            topK: topDonorNeurons
+        )
     }
 
     private func deadFraction(for layer: Int) -> Double? {
@@ -295,12 +348,19 @@ extension OutlierProfileProbe {
 
 private enum OutlierModelInspector {
     static func validateInputs(
-        tokenBatches: [MLXArray], sinkTokenCount: Int, deadNeuronThreshold: Double, layerFilter: Set<Int>?
+        tokenBatches: [MLXArray],
+        sinkTokenCount: Int,
+        deadNeuronThreshold: Double,
+        layerFilter: Set<Int>?,
+        topDonorNeurons: Int = 0
     ) throws {
         guard !tokenBatches.isEmpty else { throw BasaltError.invalidRequestStructure(details: "outlier_profile requires at least one token batch") }
         guard sinkTokenCount >= 1 else { throw BasaltError.invalidRequestStructure(details: "outlier_profile: sinkTokenCount must be at least 1") }
         guard deadNeuronThreshold.isFinite, deadNeuronThreshold >= 0 else {
             throw BasaltError.invalidRequestStructure(details: "outlier_profile: deadNeuronThreshold must be finite and non-negative")
+        }
+        guard OutlierProfileRequest.topDonorRange.contains(topDonorNeurons) else {
+            throw BasaltError.invalidRequestStructure(details: "outlier_profile: topDonorNeurons must lie in \(OutlierProfileRequest.topDonorRange)")
         }
         if let layerFilter, layerFilter.isEmpty || layerFilter.contains(where: { $0 < 0 }) {
             throw BasaltError.invalidRequestStructure(details: "outlier_profile: layerFilter must contain non-negative indices")
@@ -328,15 +388,35 @@ private enum OutlierModelInspector {
         let attn = childModule(of: block, key: "self_attn") ?? block
         let preFeedforward = childUnary(of: block, key: "pre_feedforward_layernorm")
         let mlp = childModule(of: block, key: "mlp") ?? childModule(of: block, key: "feed_forward")
+        let gatedHost = mlp.flatMap { resolvedGatedMLP($0) }
         return LayerProfileSpec(
             oProj: childUnary(of: attn, keys: ["o_proj", "out_proj"]),
             postAttnNorm: childUnary(of: block, key: "post_attention_layernorm"),
             preFFNorm: preFeedforward ?? childUnary(of: block, key: "ffn_norm"),
             isGeGLU: preFeedforward != nil,
-            gateProj: mlp.flatMap { childUnary(of: $0, keys: ["gate_proj", "w1"]) },
-            upProj: mlp.flatMap { childUnary(of: $0, keys: ["up_proj", "w3"]) },
+            gateProj: gatedHost.flatMap { childUnary(of: $0, keys: ["gate_proj", "w1"]) },
+            upProj: gatedHost.flatMap { childUnary(of: $0, keys: ["up_proj", "w3"]) },
+            downProj: gatedHost.flatMap { childLinear(of: $0, keys: ["down_proj", "w2"]) },
             mlpUnary: mlp.flatMap(denseMLPUnary)
         )
+    }
+
+    private static func resolvedGatedMLP(_ mlp: Module) -> Module? {
+        if childUnary(of: mlp, keys: ["gate_proj", "w1"]) != nil { return mlp }
+        for sharedKey in ["shared_expert", "shared_experts"] {
+            if let shared = childModule(of: mlp, key: sharedKey),
+               childUnary(of: shared, keys: ["gate_proj", "w1"]) != nil {
+                return shared
+            }
+        }
+        return nil
+    }
+
+    private static func childLinear(of module: Module, keys: [String]) -> Linear? {
+        for key in keys {
+            if let found = childModule(of: module, key: key) as? Linear { return found }
+        }
+        return nil
     }
 
     private static func denseMLPUnary(of mlp: Module) -> (any UnaryLayer)? {

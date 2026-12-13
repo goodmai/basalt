@@ -59,7 +59,39 @@ extension SteeringCommit {
             }
             commit.maxAntiSteeringRate = maxAnti
         }
+        commit.mode = try Self.parseCommitMode(in: args)
         self = commit
+    }
+
+    private static func parseCommitMode(in args: [String: Any]?) throws(MCPFailure) -> SteeringCommitMode {
+        guard let rawMode = try MCPArguments.string("mode", in: args) else { return .rankOne }
+        switch rawMode {
+        case "rank_one", "rankOne":
+            return .rankOne
+        case "swiglu_neuron", "swigluNeuron":
+            let snakeDonor = try MCPArguments.integer("donor_index", in: args, ResearchCall.nonNegative)
+            let camelDonor = try MCPArguments.integer("donorIndex", in: args, ResearchCall.nonNegative)
+            let donorIndex = snakeDonor ?? camelDonor
+            let snakeSharp = try MCPArguments.number("gate_sharpness", in: args)
+            let camelSharp = try MCPArguments.number("gateSharpness", in: args)
+            let sharpness = snakeSharp ?? camelSharp ?? SwiGLUNeuronSpec.defaultGateSharpness
+            guard sharpness.isFinite, SwiGLUNeuronSpec.gateSharpnessRange.contains(sharpness) else {
+                throw .invalidParams("gate_sharpness must lie in \(SwiGLUNeuronSpec.gateSharpnessRange)")
+            }
+            let snakeCand = try MCPArguments.numbers("auto_scale_candidates", in: args)
+            let camelCand = try MCPArguments.numbers("autoScaleCandidates", in: args)
+            let candidates = snakeCand ?? camelCand
+            if let candidates, !(1 ... SwiGLUNeuronSpec.maxAutoScaleCandidates).contains(candidates.count) {
+                throw .invalidParams("auto_scale_candidates must hold 1...\(SwiGLUNeuronSpec.maxAutoScaleCandidates) numbers")
+            }
+            return .swigluNeuron(SwiGLUNeuronSpec(
+                donorIndex: donorIndex,
+                gateSharpness: sharpness,
+                autoScaleCandidates: candidates
+            ))
+        default:
+            throw .invalidParams("mode must be one of: rank_one, swiglu_neuron")
+        }
     }
 }
 

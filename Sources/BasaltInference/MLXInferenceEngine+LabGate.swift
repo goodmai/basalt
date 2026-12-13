@@ -11,7 +11,7 @@ extension MLXInferenceEngine {
     public func gate(_ request: GateRequest) async throws(BasaltError) -> GateReport {
         guard let container else { throw .inferenceHardwareFailure(reason: "MLX engine not initialized — call load() first") }
         try Self.validate(request)
-        let live = modelFacts.deltas.filter { !$0.value.slice.isEmpty || $0.value.pack != nil || !$0.value.baseTensors.isEmpty }
+        let live = modelFacts.deltas.filter { $0.value.hasWeightMutation }
         let family = (modelDescription.isEmpty ? nil : URL(fileURLWithPath: modelDescription)).flatMap(ModelCache.config(at:))?["model_type"] as? String
         return try await Self.labRun(container, "the quality gate") { context in try Self.gate(request, context: context, live: live, family: family) }
     }
@@ -48,12 +48,12 @@ extension MLXInferenceEngine {
         guard modelFacts.deltas[key] == nil else {
             throw .invalidRequestStructure(details: "adapter_apply: \(key) is already applied; undo it first")
         }
-        guard !modelFacts.deltas.values.contains(where: { $0.pack != nil }) else {
-            throw .invalidRequestStructure(details: "adapter_apply: cannot apply an adapter while a tensor_pack overlay is active; undo the pack first")
+        guard !modelFacts.deltas.values.contains(where: { $0.pack != nil || !$0.packs.isEmpty }) else {
+            throw .invalidRequestStructure(details: "adapter_apply: cannot apply an adapter while a tensor_pack or neuron overlay is active; undo it first")
         }
     }
 
-    private func verdict(on info: OverlayInfo, key: String, _ request: GateRequest) async throws(BasaltError) -> AdapterVerdict {
+    func verdict(on info: OverlayInfo, key: String, _ request: GateRequest) async throws(BasaltError) -> AdapterVerdict {
         let report: GateReport
         do throws(BasaltError) {
             report = try await gate(request)
@@ -267,6 +267,18 @@ extension MLXInferenceEngine {
             let (_, current) = try TensorPacker.linear(name, in: model)
             try pack.restore(in: model)
             return AppliedDelta(pack: PackedLayer(path: pack.path, layer: current))
+        }
+        if !applied.packs.isEmpty {
+            var currentPacks: [PackedLayer] = []
+            currentPacks.reserveCapacity(applied.packs.count)
+            for pack in applied.packs {
+                let (_, current) = try TensorPacker.linear("\(pack.path).weight", in: model)
+                currentPacks.append(PackedLayer(path: pack.path, layer: current))
+            }
+            for pack in applied.packs.reversed() {
+                try pack.restore(in: model)
+            }
+            return AppliedDelta(packs: currentPacks)
         }
         if !applied.baseTensors.isEmpty {
             let current = snapshotBaseTensors(keys: applied.baseTensors.map(\.name), in: model)

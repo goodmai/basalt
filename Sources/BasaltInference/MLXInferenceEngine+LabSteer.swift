@@ -17,8 +17,11 @@ extension MLXInferenceEngine {
     public func commitSteering(_ commit: SteeringCommit) async throws(BasaltError) -> AdapterVerdict {
         guard let container else { throw .inferenceHardwareFailure(reason: "MLX engine not initialized — call load() first") }
         try Self.validateCommit(commit)
+        if case .swigluNeuron(let spec) = commit.mode {
+            return try await commitSwiGLUNeuron(commit, spec: spec)
+        }
         let epoch = modelEpoch
-        let preLive = modelFacts.deltas.filter { !$0.value.slice.isEmpty || $0.value.pack != nil }
+        let preLive = modelFacts.deltas.filter { $0.value.hasWeightMutation }
         let source = try await Self.labRun(container, "the steering commit") { context in try Self.steeringSource(commit, context: context) }
         guard modelEpoch == epoch else { throw .inferenceError("the model changed while the steering commit was measured; retry") }
         let verdict = try await applyAdapter(source, gate: commit.gate)
@@ -34,7 +37,7 @@ extension MLXInferenceEngine {
         )
     }
 
-    private func enforceAntiSteeringGate(
+    func enforceAntiSteeringGate(
         _ commit: SteeringCommit,
         maxRate: Float,
         overlay: OverlayInfo,
@@ -115,6 +118,9 @@ extension MLXInferenceEngine {
             guard (1 ... PolarityProbe.maxProbes).contains(probes.count), probes.allSatisfy({ !$0.prompt.isEmpty }) else {
                 throw .invalidRequestStructure(details: "polarityProbes must hold 1...\(PolarityProbe.maxProbes) non-empty prompts")
             }
+        }
+        if case .swigluNeuron(let spec) = commit.mode {
+            try spec.validate()
         }
     }
 
@@ -245,7 +251,7 @@ extension MLXInferenceEngine {
         return AntiSteeringGuard.gateCheck(rate: summary.antiSteeringRate, limit: maxRate)
     }
 
-    private static func lastTokenLogProbs(_ ids: [Int], context: ModelContext) throws -> MLXArray {
+    static func lastTokenLogProbs(_ ids: [Int], context: ModelContext) throws -> MLXArray {
         let logits = forward(context, probe: nil, ids, cache: try context.model.newCache(parameters: nil))
         let last = logits[0, ids.count - 1].asType(.float32)
         let logP = last - logSumExp(last, axis: -1)

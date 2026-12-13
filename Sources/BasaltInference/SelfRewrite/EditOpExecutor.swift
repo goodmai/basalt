@@ -220,6 +220,18 @@ extension EditOpExecutor {
         case .rows(let tensor, let rowIndices, let valuesKey):
             let spec = RowsSpec(tensorName: tensor, rowIndices: rowIndices, replacement: try requireTensor(valuesKey, in: tensors), index: index)
             return try applyRows(spec, on: model, context: &context)
+        case .implantNeuron(let mlpModule, let neuronIndex, let readKey, let writeKey, let gateSharpness, let scale):
+            let spec = ImplantNeuronSpec(
+                mlpModule: mlpModule,
+                neuronIndex: neuronIndex,
+                read: try requireTensor(readKey, in: tensors),
+                write: try requireTensor(writeKey, in: tensors),
+                gateSharpness: gateSharpness,
+                scale: scale,
+                maxCollateralRelativeError: SwiGLUNeuronSpec.defaultMaxCollateralRelativeError,
+                index: index
+            )
+            return try applyImplantNeuron(spec, on: model, context: &context)
         }
     }
 

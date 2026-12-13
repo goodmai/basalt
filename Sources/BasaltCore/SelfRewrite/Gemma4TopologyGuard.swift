@@ -339,7 +339,7 @@ public enum Gemma4TopologyGuard {
     public static func exactness(of op: EditOp, on layerKind: QuantizedLayerKind) -> EditOpExactness {
         switch op {
         case .rank1Damp, .rank1, .shift, .shiftMatched: .exact
-        case .clip, .rows: layerKind == .denseFloat ? .exact : .requantizationLossy
+        case .clip, .rows, .implantNeuron: layerKind == .denseFloat ? .exact : .requantizationLossy
         }
     }
 
@@ -351,6 +351,7 @@ public enum Gemma4TopologyGuard {
         case .shiftMatched: "shift_matched"
         case .clip: "clip"
         case .rows: "rows"
+        case .implantNeuron: "implant_neuron"
         }
     }
 

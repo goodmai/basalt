@@ -17,7 +17,17 @@ struct AppliedDelta: Sendable {
     var modules: [String] = []
     var baseTensors: [SavedBaseTensor] = []
     var pack: PackedLayer?
+    var packs: [PackedLayer] = []
     var rankOne: ExportableRankOne?
+
+    var packedLayers: [PackedLayer] {
+        if let pack { return [pack] + packs }
+        return packs
+    }
+
+    var hasWeightMutation: Bool {
+        !slice.isEmpty || pack != nil || !packs.isEmpty || !baseTensors.isEmpty
+    }
 }
 
 extension MLXInferenceEngine {
@@ -38,7 +48,9 @@ extension MLXInferenceEngine {
         guard modelFacts.deltas[delta.tensor] == nil else {
             throw .invalidRequestStructure(details: "weights_delta: \(delta.tensor) already carries an active delta; undo it first")
         }
-        guard !modelFacts.deltas.values.contains(where: { $0.pack.map { delta.tensor.hasPrefix($0.path + ".") } == true }) else {
+        guard !modelFacts.deltas.values.contains(where: { applied in
+            applied.packedLayers.contains { delta.tensor.hasPrefix($0.path + ".") }
+        }) else {
             throw .invalidRequestStructure(details: "weights_delta: the layer of \(delta.tensor) is packed; undo the pack first")
         }
         let epoch = modelEpoch
@@ -133,6 +145,13 @@ extension MLXInferenceEngine {
             return
         }
         if let pack = applied.pack { return try pack.restore(in: model) }
+        if !applied.packs.isEmpty {
+            for pack in applied.packs.reversed() {
+                try pack.restore(in: model)
+            }
+            settle(model)
+            return
+        }
         let tensor = try writableTensor(name, in: model)
         let indices: [any MLXArrayIndex] = applied.slice
         tensor[indices] = MLXArray(applied.original, applied.slice.map(\.count)).asType(tensor.dtype)
