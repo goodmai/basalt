@@ -176,6 +176,7 @@ extension RESTServer {
         addGenerationRoutes(to: router.group("/v1"), defaultId: defaultId, registry: registry, readModel: readModel)
         (adminLibrary ?? AdminLibraryController()).add(to: router)
         addDocumentationRoutes(to: router)
+        addWebAdminRoutes(to: router, readModel: readModel)
         return router
     }
 
