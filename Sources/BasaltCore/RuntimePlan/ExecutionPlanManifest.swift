@@ -205,10 +205,12 @@ public struct ExecutionPlanManifest: Sendable, Equatable, Codable {
     public let quantization: ExecutionPlanQuantizationSummary
     public let speculative: ExecutionPlanSpeculativeSummary
     public let performance: ExecutionPlanPerformanceBounds
+    public let controlTokens: ExecutionPlanControlTokensSummary
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
         case model, kernels, uma, quantization, speculative, performance
+        case controlTokens = "control_tokens"
     }
 
     public func canonicalJSON() throws(BasaltError) -> String {
@@ -235,6 +237,7 @@ public struct ExecutionPlanManifest: Sendable, Equatable, Codable {
         lines.append(formatUMALine())
         lines.append(formatQuantAndSpecLines())
         lines.append(formatPerfLine())
+        lines.append(controlTokens.formatLine())
         return lines.joined(separator: "\n")
     }
 
@@ -314,10 +317,14 @@ public enum ExecutionPlanBuilder {
             spec: spec, hardware: hw, plan: plan,
             modelSummary: modelSummary, kvPrecision: kvPrecision, options: resolvedOptions
         )
+        let controlTokens = ExecutionPlanControlTokensSummary.build(
+            sourcePath: topology.sourcePath, modelType: mergedConfig?.modelType, modelIdentifier: resolvedOptions.modelIdentifier
+        )
         return ExecutionPlanManifest(
             schemaVersion: ExecutionPlanManifest.currentSchemaVersion,
             model: modelSummary, kernels: kernelSummary, uma: umaSummary,
-            quantization: quantSummary, speculative: specSummary, performance: perfBounds
+            quantization: quantSummary, speculative: specSummary, performance: perfBounds,
+            controlTokens: controlTokens
         )
     }
 
@@ -549,38 +556,5 @@ extension ExecutionPlanBuilder {
     private static func cleanFinite(_ value: Double) -> Double {
         guard value.isFinite else { return 0.0 }
         return value == 0.0 ? 0.0 : value
-    }
-}
-
-private enum ExecutionPlanJSONSchema {
-    static func render() -> String {
-        let root: [String: TopologyConfigValue] = [
-            "$schema": .string("https://json-schema.org/draft/2020-12/schema"),
-            "$id": .string("https://basalt.local/schemas/execution-plan-manifest/1.0.0.json"),
-            "title": .string("ExecutionPlanManifest"),
-            "type": .string("object"),
-            "additionalProperties": .bool(false),
-            "required": .array([
-                .string("schema_version"), .string("model"), .string("kernels"),
-                .string("uma"), .string("quantization"), .string("speculative"), .string("performance"),
-            ]),
-            "properties": .object([
-                "schema_version": .object(["type": .string("string"), "const": .string(ExecutionPlanManifest.currentSchemaVersion)]),
-                "model": objectSchema(["model_identifier", "checkpoint_path", "architecture_family", "resolution_mode", "layer_count", "d_model", "confidence", "unmapped_tensor_count", "total_parameters", "active_parameters"]),
-                "kernels": objectSchema(["gated_delta_fast_path", "quantized_gemm_modes", "macaq_descriptor_count", "flat_quant_descriptor_count", "lir_quant_descriptor_count", "active_kernels"]),
-                "uma": objectSchema(["chip_model", "platform", "available_bytes", "gamma", "gamma_budget_bytes", "ceiling_bytes", "weights_bytes", "tiered_kv_l0_bytes", "tiered_kv_l1_bytes", "tiered_kv_l2_bytes", "activations_bytes", "scratch_bytes", "total_required_bytes", "fits", "fit_verdict"]),
-                "quantization": objectSchema(["primary_scheme", "effective_weight_bits", "mean_estimated_sqnr_db", "min_estimated_sqnr_db", "bit_budget_compliant", "layers"]),
-                "speculative": objectSchema(["draft_head_detected", "spec_tr_ot_compatible", "eagle3_compatible", "compatible_tap_layers", "supported_methods"]),
-                "performance": objectSchema(["prompt_tokens", "memory_bandwidth_gbs", "peak_compute_tflops", "prefill_ms", "itl_ms_per_token", "decode_tok_per_sec", "prefill_regime"]),
-            ]),
-        ]
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        let data = (try? encoder.encode(root)) ?? Data("{}".utf8)
-        return String(decoding: data, as: UTF8.self)
-    }
-
-    private static func objectSchema(_ requiredKeys: [String]) -> TopologyConfigValue {
-        .object(["type": .string("object"), "required": .array(requiredKeys.map(TopologyConfigValue.string))])
     }
 }

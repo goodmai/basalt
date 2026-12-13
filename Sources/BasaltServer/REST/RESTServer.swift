@@ -205,6 +205,7 @@ extension RESTServer {
     private func addModelRoutes(to oai: RouterGroup<BasicRequestContext>, _ controller: ModelsController, readModel: ReadModelSource) {
         oai.get("/models") { try await controller.listModels(request: $0, context: $1) }
         oai.get("/models/current") { try await controller.currentModel(request: $0, context: $1) }
+        oai.get("/models/control-tokens") { try await controller.controlTokens(request: $0, context: $1) }
         oai.get("/models/preview") { try await controller.previewModel(request: $0, context: $1) }
         oai.post("/models/load", use: controller.loadModel)
         addModelSubcontrollers(to: oai, readModel: readModel)
@@ -393,6 +394,7 @@ extension RESTServer {
         "/api/v1/stats":           { "get":  { "summary": "Telemetry of the serving process (same snapshot as serve --stats and MCP status)" } },
         "/v1/telemetry/frontier":  { "get":  { "summary": "Frontier serving SLO, MoE expert routing, recurrent state health, and reasoning monitor telemetry" } },
         "/v1/models/current":      { "get":  { "summary": "Currently loaded model + status" } },
+        "/v1/models/control-tokens": { "get": { "summary": "Active model resolved control-token catalog, families, token IDs, FIM triplet, reasoning mode, and active policy" } },
         "/v1/models/preview":      { "get":  { "summary": "Memory a model would need, without loading it (?model_id=&context=), or the compute plan of a pipeline preset (?pipeline_preset=document-qa|voice-agent|support-triage&pipeline_memory=auto|resident|sequential)" } },
         "/v1/models/load":         { "post": { "summary": "Hot-swap model at runtime" } },
         "/v1/models/compose":      { "post": { "summary": "Compose cached LoRA/DoRA adapters (block-stack, task-arithmetic, ties, dare-linear, dare-ties, cat, moe)" } },

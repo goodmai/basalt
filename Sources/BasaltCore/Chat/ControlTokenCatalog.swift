@@ -1,33 +1,60 @@
 import Foundation
 
+public struct FIMTokenTriplet: Sendable, Equatable, Hashable, Codable {
+    public let prefix: String
+    public let suffix: String
+    public let middle: String
+
+    public init(prefix: String, suffix: String, middle: String) {
+        self.prefix = prefix
+        self.suffix = suffix
+        self.middle = middle
+    }
+}
+
 public struct ControlTokenEntry: Sendable, Equatable, Hashable {
     public let token: String
     public let family: ControlTokenFamily
     public let kind: ControlTokenKind
     public let requiresWordBoundary: Bool
+    public let familyScopedOnly: Bool
 
     public init(
         token: String,
         family: ControlTokenFamily,
         kind: ControlTokenKind,
-        requiresWordBoundary: Bool = false
+        requiresWordBoundary: Bool = false,
+        familyScopedOnly: Bool = false
     ) {
         self.token = token
         self.family = family
         self.kind = kind
         self.requiresWordBoundary = requiresWordBoundary
+        self.familyScopedOnly = familyScopedOnly
     }
 
+    private static let directiveMap: [String: ReasoningPolicy] = [
+        "/think": .effort("medium"),
+        "/no_think": .disabled,
+        "Reasoning: low": .effort("low"),
+        "Reasoning: medium": .effort("medium"),
+        "Reasoning: high": .effort("high"),
+        "<|thought|>": .effort("medium"),
+        "<|think|>": .effort("medium"),
+        "<|channel>": .effort("medium"),
+        "[THINK]": .effort("medium"),
+        "<think>": .effort("medium"),
+        "[COT_START]": .effort("medium"),
+        "<|START_THINKING|>": .effort("medium"),
+    ]
+
     public var reasoningDirective: ReasoningPolicy? {
-        guard kind == .thinkingDirective, requiresWordBoundary else { return nil }
-        switch token {
-        case "/think":
-            return .effort("medium")
-        case "/no_think":
-            return .disabled
-        default:
-            return nil
-        }
+        guard kind == .thinkingDirective else { return nil }
+        return Self.directiveMap[token]
+    }
+
+    public var isWordBoundaryDirective: Bool {
+        requiresWordBoundary && reasoningDirective != nil
     }
 }
 
@@ -74,13 +101,16 @@ public enum ControlTokenCatalog {
         ControlTokenEntry(token: "<|video_pad|>", family: .qwen, kind: .mediaPlaceholder),
         ControlTokenEntry(token: "<|object_ref_start|>", family: .qwen, kind: .mediaPlaceholder),
         ControlTokenEntry(token: "<|object_ref_end|>", family: .qwen, kind: .mediaPlaceholder),
+        ControlTokenEntry(token: "<|fim_prefix|>", family: .qwen, kind: .fimInfill),
+        ControlTokenEntry(token: "<|fim_suffix|>", family: .qwen, kind: .fimInfill),
+        ControlTokenEntry(token: "<|fim_middle|>", family: .qwen, kind: .fimInfill),
     ]
 
     public static let alice: [ControlTokenEntry] = [
         ControlTokenEntry(token: "<s>", family: .alice, kind: .turnDelimiter),
         ControlTokenEntry(token: "</s>", family: .alice, kind: .turnDelimiter),
-        ControlTokenEntry(token: "[SEP]", family: .alice, kind: .turnDelimiter),
-        ControlTokenEntry(token: "[CLS]", family: .alice, kind: .turnDelimiter),
+        ControlTokenEntry(token: "[SEP]", family: .alice, kind: .turnDelimiter, familyScopedOnly: true),
+        ControlTokenEntry(token: "[CLS]", family: .alice, kind: .turnDelimiter, familyScopedOnly: true),
         ControlTokenEntry(token: "[BOS]", family: .alice, kind: .turnDelimiter),
         ControlTokenEntry(token: "[EOS]", family: .alice, kind: .turnDelimiter),
         ControlTokenEntry(token: "\n\n user:", family: .alice, kind: .turnDelimiter),
@@ -112,18 +142,7 @@ public enum ControlTokenCatalog {
     ]
 
     public static func entries(for family: ControlTokenFamily) -> [ControlTokenEntry] {
-        switch family {
-        case .gemma:
-            return sortedEntries(gemma)
-        case .qwen:
-            return sortedEntries(qwen)
-        case .alice:
-            return sortedEntries(alice)
-        case .gigaChat:
-            return sortedEntries(gigaChat)
-        case .generic:
-            return []
-        }
+        sortedEntries(rawEntries(for: family))
     }
 
     public static func entries(
@@ -139,7 +158,9 @@ public enum ControlTokenCatalog {
         }
         var byToken: [String: ControlTokenEntry] = [:]
         for family in orderedFamilies {
+            let allowFamilyScoped = family == preferredFamily || (families.count == 1 && families.contains(family))
             for entry in entries(for: family) where byToken[entry.token] == nil {
+                if entry.familyScopedOnly && !allowFamilyScoped { continue }
                 byToken[entry.token] = entry
             }
         }
@@ -160,6 +181,16 @@ public enum ControlTokenCatalog {
             }
         }
         return nil
+    }
+
+    public static func normalizedMarkup(_ token: String) -> String? {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 3,
+              trimmed.contains(where: { "<[|".contains($0) }),
+              !trimmed.contains(where: \.isWhitespace) else {
+            return nil
+        }
+        return trimmed
     }
 
     public static func sortedEntries(_ entries: [ControlTokenEntry]) -> [ControlTokenEntry] {

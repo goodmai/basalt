@@ -23,6 +23,7 @@ public protocol ModelOrchestrating: Actor {
     var adapterNames: [String] { get async }
     var dkeOverlayNames: [String] { get async }
     var ropeStatus: ModelRoPEStatus { get async }
+    var controlTokenCatalog: ResolvedControlTokenCatalog { get async }
     var transcribesAudio: Bool { get async }
     var readsDocuments: Bool { get }
 
@@ -71,6 +72,10 @@ public protocol ModelOrchestrating: Actor {
 
 extension ModelOrchestrating {
     public var ropeStatus: ModelRoPEStatus {
+        get async { .empty }
+    }
+
+    public var controlTokenCatalog: ResolvedControlTokenCatalog {
         get async { .empty }
     }
 

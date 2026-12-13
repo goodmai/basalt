@@ -8,48 +8,83 @@ struct ControlTokenGuard: Sendable, Equatable {
     let tokens: [String]
     let activeFamily: ControlTokenFamily
     let entries: [ControlTokenEntry]
+    let resolvedCatalog: ResolvedControlTokenCatalog
 
-    private init(tokens: [String], activeFamily: ControlTokenFamily, entries: [ControlTokenEntry]) {
+    private init(
+        tokens: [String],
+        activeFamily: ControlTokenFamily,
+        entries: [ControlTokenEntry],
+        resolvedCatalog: ResolvedControlTokenCatalog
+    ) {
         self.tokens = tokens
         self.activeFamily = activeFamily
         self.entries = entries
+        self.resolvedCatalog = resolvedCatalog
+    }
+
+    init(catalog: ResolvedControlTokenCatalog) {
+        let catalogEntries = catalog.entries.map(\.catalogEntry)
+        let guardTokens = Self.sortedTokens(Set(catalogEntries.filter { !$0.requiresWordBoundary }.map(\.token)))
+        self.init(tokens: guardTokens, activeFamily: catalog.activeFamily, entries: catalogEntries, resolvedCatalog: catalog)
     }
 
     init(tokens: [String]) {
-        let normalized = Self.sortedTokens(Set(tokens.compactMap(Self.normalizedMarkup)))
-        let entries = ControlTokenCatalog.sortedEntries(normalized.map { token in
-            ControlTokenCatalog.lookup(token) ?? ControlTokenEntry(token: token, family: .generic, kind: .specialControl)
-        })
-        self.init(tokens: normalized, activeFamily: .generic, entries: entries)
+        let discovered = tokens.compactMap { raw -> DiscoveredControlToken? in
+            ControlTokenCatalog.normalizedMarkup(raw).map { DiscoveredControlToken(token: $0) }
+        }
+        let catalog = ResolvedControlTokenCatalog.resolve(family: .generic, discoveredTokens: discovered)
+        self.init(catalog: catalog)
     }
 
     init(family: ControlTokenFamily, additionalTokens: [String] = []) {
-        let merged = Self.mergeCatalog(family: family, rawAddedTokens: additionalTokens)
-        let tokens = Self.sortedTokens(Set(merged.filter { !$0.requiresWordBoundary }.map(\.token)))
-        self.init(tokens: tokens, activeFamily: family, entries: merged)
+        let discovered = additionalTokens.compactMap { raw -> DiscoveredControlToken? in
+            ControlTokenCatalog.normalizedMarkup(raw).map { DiscoveredControlToken(token: $0) }
+        }
+        let catalog = ResolvedControlTokenCatalog.resolve(family: family, discoveredTokens: discovered)
+        self.init(catalog: catalog)
     }
 
     init(modelDirectory: URL) {
-        let rawAdded = Self.addedTokens(in: modelDirectory)
-        let configModelType = ModelCache.config(at: modelDirectory)?["model_type"] as? String
-        let family = ControlTokenFamily.detect(profileName: nil, modelType: configModelType, addedTokens: rawAdded)
-        if rawAdded.isEmpty, family != .generic {
+        let discovered = TokenizerControlTokenExtractor.extract(from: modelDirectory)
+        let configModelType = TokenizerControlTokenExtractor.readConfigModelType(in: modelDirectory)
+        let family = ControlTokenFamily.detect(
+            modelType: configModelType,
+            modelID: modelDirectory.lastPathComponent,
+            profileName: nil,
+            addedTokens: discovered.map(\.token)
+        )
+        if discovered.isEmpty, family != .generic {
             self.init(family: family)
             return
         }
-        let normalized = Self.sortedTokens(Set(rawAdded.compactMap(Self.normalizedMarkup)))
-        let entries = ControlTokenCatalog.sortedEntries(normalized.map { token in
-            ControlTokenCatalog.lookup(token, preferredFamily: family)
-                ?? ControlTokenEntry(token: token, family: family, kind: .specialControl)
-        })
-        self.init(tokens: normalized, activeFamily: family, entries: entries)
+        let resolvedEntries = Self.resolvedEntries(from: discovered, preferredFamily: family)
+        let guardEntries = resolvedEntries.map(\.catalogEntry)
+        let guardTokens = Self.sortedTokens(Set(guardEntries.filter { !$0.requiresWordBoundary }.map(\.token)))
+        let tokenSet = Set(guardEntries.map(\.token))
+        let counts = ControlTokenCatalogCounts(
+            staticTokenCount: 0,
+            dynamicTokenCount: resolvedEntries.count,
+            dynamicDiscoveredOnlyCount: resolvedEntries.filter { $0.kind == .reservedControl }.count
+        )
+        let catalog = ResolvedControlTokenCatalog(
+            activeFamily: family,
+            families: [family],
+            entries: resolvedEntries,
+            counts: counts,
+            fimTriplet: ControlTokenCatalog.fimTriplet(for: family) ?? ControlTokenCatalog.fimTriplet(in: tokenSet),
+            reasoningMode: ControlTokenCatalog.reasoningMode(for: family, tokens: tokenSet)
+        )
+        self.init(tokens: guardTokens, activeFamily: family, entries: guardEntries, resolvedCatalog: catalog)
     }
 
-    init(modelDirectory: URL, profileName: String?, modelType: String?) {
-        let rawAdded = Self.addedTokens(in: modelDirectory)
-        let resolvedModelType = modelType ?? (ModelCache.config(at: modelDirectory)?["model_type"] as? String)
-        let family = ControlTokenFamily.detect(profileName: profileName, modelType: resolvedModelType, addedTokens: rawAdded)
-        self.init(family: family, additionalTokens: rawAdded)
+    init(modelDirectory: URL, profileName: String?, modelType: String?, modelID: String? = nil) {
+        let catalog = ResolvedControlTokenCatalog.resolve(
+            modelDirectory: modelDirectory,
+            profileName: profileName,
+            modelType: modelType,
+            modelID: modelID
+        )
+        self.init(catalog: catalog)
     }
 
     static func isMarkup(_ token: String) -> Bool {
@@ -57,24 +92,11 @@ struct ControlTokenGuard: Sendable, Equatable {
     }
 
     static func normalizedMarkup(_ token: String) -> String? {
-        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 3,
-              trimmed.contains(where: { "<[|".contains($0) }),
-              !trimmed.contains(where: \.isWhitespace) else {
-            return nil
-        }
-        return trimmed
+        ControlTokenCatalog.normalizedMarkup(token)
     }
 
     static func addedTokens(in directory: URL) -> [String] {
-        func json(_ name: String) -> [String: Any]? {
-            (try? Data(contentsOf: directory.appendingPathComponent(name)))
-                .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-        }
-        let fromTokenizer = (json("tokenizer.json")?["added_tokens"] as? [[String: Any]] ?? []).compactMap { $0["content"] as? String }
-        let fromConfig = (json("tokenizer_config.json")?["added_tokens_decoder"] as? [String: [String: Any]] ?? [:])
-            .values.compactMap { $0["content"] as? String }
-        return fromTokenizer + fromConfig
+        TokenizerControlTokenExtractor.extract(from: directory).map(\.token)
     }
 
     static func neutralizedToken(_ token: String) -> String {
@@ -108,30 +130,9 @@ extension ControlTokenGuard {
         _ messages: [ChatMessageInput],
         policy: ControlTokenPolicy = .default
     ) throws(BasaltError) -> (messages: [ChatMessageInput], report: ControlTokenScanReport) {
-        let activeEntries = effectiveEntries(for: policy)
-        guard !messages.isEmpty, !activeEntries.isEmpty else {
-            return (messages, .empty)
-        }
-        var output: [ChatMessageInput] = []
-        output.reserveCapacity(messages.count)
-        var detections: [ControlTokenDetection] = []
-        var extractedReasoning: ReasoningPolicy? = nil
-        for (index, message) in messages.enumerated() {
-            let textOutcome = try scanText(
-                message.text, role: message.role, messageIndex: index, entries: activeEntries, policy: policy)
-            detections.append(contentsOf: textOutcome.detections)
-            if let reasoning = textOutcome.extractedReasoning {
-                extractedReasoning = reasoning
-            }
-            let calls = try scanToolCalls(
-                message.toolCalls, role: message.role, messageIndex: index, entries: activeEntries, policy: policy,
-                detections: &detections)
-            output.append(ChatMessageInput(
-                role: message.role, text: textOutcome.text, toolCalls: calls,
-                toolCallId: message.toolCallId, toolName: message.toolName, images: message.images
-            ).withAudios(message.audios))
-        }
-        return (output, ControlTokenScanReport(detections: detections, extractedReasoningPolicy: extractedReasoning))
+        let result = evaluate(messages, policy: policy)
+        if let rejection = result.rejection { throw rejection }
+        return (result.messages, result.report)
     }
 
     func process(
@@ -139,12 +140,59 @@ extension ControlTokenGuard {
         role: ChatMessageRole = .user,
         policy: ControlTokenPolicy = .default
     ) throws(BasaltError) -> (text: String, report: ControlTokenScanReport) {
+        let result = evaluate(prompt: prompt, role: role, policy: policy)
+        if let rejection = result.rejection { throw rejection }
+        return (result.text, result.report)
+    }
+
+    func evaluate(
+        _ messages: [ChatMessageInput],
+        policy: ControlTokenPolicy = .default
+    ) -> (messages: [ChatMessageInput], report: ControlTokenScanReport, rejection: BasaltError?) {
+        let activeEntries = effectiveEntries(for: policy)
+        guard !messages.isEmpty, !activeEntries.isEmpty else {
+            return (messages, .empty, nil)
+        }
+        var output: [ChatMessageInput] = []
+        output.reserveCapacity(messages.count)
+        var detections: [ControlTokenDetection] = []
+        var extractedReasoning: ReasoningPolicy? = nil
+        for (index, message) in messages.enumerated() {
+            let textOutcome = scanText(
+                message.text, role: message.role, messageIndex: index, entries: activeEntries, policy: policy)
+            detections.append(contentsOf: textOutcome.detections)
+            if let rejection = textOutcome.rejection {
+                return (messages, ControlTokenScanReport(detections: detections, extractedReasoningPolicy: extractedReasoning), rejection)
+            }
+            if let reasoning = textOutcome.extractedReasoning {
+                extractedReasoning = reasoning
+            }
+            let callsOutcome = scanToolCalls(
+                message.toolCalls, role: message.role, messageIndex: index, entries: activeEntries, policy: policy,
+                detections: &detections)
+            if let rejection = callsOutcome.rejection {
+                return (messages, ControlTokenScanReport(detections: detections, extractedReasoningPolicy: extractedReasoning), rejection)
+            }
+            output.append(ChatMessageInput(
+                role: message.role, text: textOutcome.text, toolCalls: callsOutcome.calls,
+                toolCallId: message.toolCallId, toolName: message.toolName, images: message.images
+            ).withAudios(message.audios))
+        }
+        return (output, ControlTokenScanReport(detections: detections, extractedReasoningPolicy: extractedReasoning), nil)
+    }
+
+    func evaluate(
+        prompt: String,
+        role: ChatMessageRole = .user,
+        policy: ControlTokenPolicy = .default
+    ) -> (text: String, report: ControlTokenScanReport, rejection: BasaltError?) {
         let activeEntries = effectiveEntries(for: policy)
         guard !prompt.isEmpty, !activeEntries.isEmpty else {
-            return (prompt, .empty)
+            return (prompt, .empty, nil)
         }
-        let outcome = try scanText(prompt, role: role, messageIndex: 0, entries: activeEntries, policy: policy)
-        return (outcome.text, ControlTokenScanReport(detections: outcome.detections, extractedReasoningPolicy: outcome.extractedReasoning))
+        let outcome = scanText(prompt, role: role, messageIndex: 0, entries: activeEntries, policy: policy)
+        let report = ControlTokenScanReport(detections: outcome.detections, extractedReasoningPolicy: outcome.extractedReasoning)
+        return (outcome.text, report, outcome.rejection)
     }
 
     private func effectiveEntries(for policy: ControlTokenPolicy) -> [ControlTokenEntry] {
@@ -166,18 +214,21 @@ extension ControlTokenGuard {
         entries: [ControlTokenEntry],
         policy: ControlTokenPolicy,
         detections: inout [ControlTokenDetection]
-    ) throws(BasaltError) -> [ToolCallOutput]? {
-        guard let toolCalls else { return nil }
+    ) -> (calls: [ToolCallOutput]?, rejection: BasaltError?) {
+        guard let toolCalls else { return (nil, nil) }
         var callPolicy = policy
         callPolicy.recognizeThinkingDirectives = false
         var updated: [ToolCallOutput] = []
         updated.reserveCapacity(toolCalls.count)
         for call in toolCalls {
-            let outcome = try scanText(call.arguments, role: role, messageIndex: messageIndex, entries: entries, policy: callPolicy)
+            let outcome = scanText(call.arguments, role: role, messageIndex: messageIndex, entries: entries, policy: callPolicy)
             detections.append(contentsOf: outcome.detections)
+            if let rejection = outcome.rejection {
+                return (nil, rejection)
+            }
             updated.append(ToolCallOutput(id: call.id, name: call.name, arguments: outcome.text))
         }
-        return updated
+        return (updated, nil)
     }
 
     private func scanText(
@@ -186,8 +237,8 @@ extension ControlTokenGuard {
         messageIndex: Int,
         entries: [ControlTokenEntry],
         policy: ControlTokenPolicy
-    ) throws(BasaltError) -> (text: String, detections: [ControlTokenDetection], extractedReasoning: ReasoningPolicy?) {
-        guard !text.isEmpty else { return (text, [], nil) }
+    ) -> (text: String, detections: [ControlTokenDetection], extractedReasoning: ReasoningPolicy?, rejection: BasaltError?) {
+        guard !text.isEmpty else { return (text, [], nil, nil) }
         let roleAction = policy.action(for: role)
         let allowDirective = policy.recognizeThinkingDirectives && (role == .system || role == .user) && roleAction != .reject
         let extractedReasoning = allowDirective ? Self.lastDirectivePolicy(in: text, entries: entries) : nil
@@ -199,8 +250,13 @@ extension ControlTokenGuard {
             for entry in entries {
                 let matches = Self.matchingRanges(of: entry, in: current)
                 guard !matches.isEmpty else { continue }
-                let action = try Self.resolveAction(
-                    entry: entry, roleAction: roleAction, allowDirective: allowDirective, role: role, messageIndex: messageIndex)
+                if roleAction == .reject {
+                    detections.append(ControlTokenDetection(
+                        role: role, messageIndex: messageIndex, token: entry.token,
+                        family: entry.family, kind: entry.kind, actionTaken: .reject))
+                    return (text, detections, nil, Self.rejectionError(entry: entry, role: role, messageIndex: messageIndex))
+                }
+                let action = Self.resolveAction(entry: entry, roleAction: roleAction, allowDirective: allowDirective)
                 for _ in matches {
                     detections.append(ControlTokenDetection(
                         role: role, messageIndex: messageIndex, token: entry.token,
@@ -211,7 +267,7 @@ extension ControlTokenGuard {
             guard roleAction == .strip, current != before else { break }
             pass += 1
         }
-        return (current, detections, extractedReasoning)
+        return (current, detections, extractedReasoning, nil)
     }
 }
 
@@ -223,32 +279,38 @@ extension ControlTokenGuard {
         }
     }
 
-    private static func mergeCatalog(family: ControlTokenFamily, rawAddedTokens: [String]) -> [ControlTokenEntry] {
-        var byToken: [String: ControlTokenEntry] = [:]
-        for entry in ControlTokenCatalog.entries(for: family) {
-            byToken[entry.token] = entry
+    private static func resolvedEntries(
+        from discovered: [DiscoveredControlToken],
+        preferredFamily: ControlTokenFamily
+    ) -> [ResolvedControlTokenEntry] {
+        discovered.map { item in
+            let known = ControlTokenCatalog.lookup(item.token, preferredFamily: preferredFamily)
+            let entry = ControlTokenEntry(
+                token: item.token,
+                family: known?.family ?? preferredFamily,
+                kind: known?.kind ?? .reservedControl,
+                requiresWordBoundary: known?.requiresWordBoundary ?? false
+            )
+            return ResolvedControlTokenEntry(entry, tokenId: item.tokenId, source: .dynamicTokenizer)
         }
-        for raw in rawAddedTokens {
-            guard let token = normalizedMarkup(raw), byToken[token] == nil else { continue }
-            byToken[token] = ControlTokenCatalog.lookup(token, preferredFamily: family)
-                ?? ControlTokenEntry(token: token, family: family, kind: .specialControl)
-        }
-        return ControlTokenCatalog.sortedEntries(Array(byToken.values))
+    }
+
+    private static func rejectionError(
+        entry: ControlTokenEntry,
+        role: ChatMessageRole,
+        messageIndex: Int
+    ) -> BasaltError {
+        .invalidRequestStructure(
+            details: "Rejected control token '\(entry.token)' (family: \(entry.family.rawValue), kind: \(entry.kind.rawValue)) in \(role.rawValue) message \(messageIndex)"
+        )
     }
 
     private static func resolveAction(
         entry: ControlTokenEntry,
         roleAction: ControlTokenAction,
-        allowDirective: Bool,
-        role: ChatMessageRole,
-        messageIndex: Int
-    ) throws(BasaltError) -> ControlTokenAction {
-        if roleAction == .reject {
-            throw .invalidRequestStructure(
-                details: "Rejected control token '\(entry.token)' (family: \(entry.family.rawValue), kind: \(entry.kind.rawValue)) in \(role.rawValue) message \(messageIndex)"
-            )
-        }
-        if allowDirective, entry.reasoningDirective != nil {
+        allowDirective: Bool
+    ) -> ControlTokenAction {
+        if allowDirective, entry.isWordBoundaryDirective {
             return roleAction == .allow ? .allow : .strip
         }
         return roleAction
@@ -289,7 +351,9 @@ extension ControlTokenGuard {
         let rightOk = range.upperBound == text.endIndex || text[range.upperBound].isWhitespace
         return leftOk && rightOk
     }
+}
 
+extension ControlTokenGuard {
     private static func applyAction(
         _ action: ControlTokenAction,
         entry: ControlTokenEntry,

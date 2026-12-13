@@ -79,7 +79,8 @@ struct ControlTokenPolicyTests {
         FamilyDetectCase(profileName: "generic", modelType: "unknown", addedTokens: ["<|role_sep|>", "<|im_start|>"], expected: .gigaChat),
         FamilyDetectCase(profileName: "generic", modelType: "unknown", addedTokens: ["[COT_START]", "</s>"], expected: .alice),
         FamilyDetectCase(profileName: "generic", modelType: "unknown", addedTokens: ["<|im_start|>", "<|im_end|>"], expected: .qwen),
-        FamilyDetectCase(profileName: "generic", modelType: "llama", addedTokens: ["<bos>"], expected: .generic),
+        FamilyDetectCase(profileName: "generic", modelType: "llama", addedTokens: ["<bos>"], expected: .llama),
+        FamilyDetectCase(profileName: "generic", modelType: "custom_unlisted_arch", addedTokens: ["<bos>"], expected: .generic),
     ]
 
     @Test("Family detection resolves Gemma, Qwen, Alice/YandexGPT, GigaChat and added-token fallbacks", arguments: detectionCases)
