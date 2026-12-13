@@ -6,8 +6,8 @@ struct CLIOptions {
     var root: URL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
     var endpoint: String = "http://127.0.0.1:8080/v1"
     var model: String = "default"
-    static let defaultLocales: [String] = ["ru", "zh", "es", "fr", "ja", "de", "ko", "id", "ar", "sw"]
-    static let monographLocales: [String] = ["ja", "id", "sw"]
+    static let defaultLocales: [String] = ["ru", "zh", "es", "fr", "ja", "de", "ko", "pt", "id", "ar", "sw"]
+    static let monographLocales: [String] = ["en", "zh", "es", "fr", "de", "ar", "ja", "id", "sw", "pt", "ko"]
     var locales: [String] = CLIOptions.defaultLocales
     var explicitLocales: Bool = false
     var monographs: Bool = false
@@ -40,6 +40,7 @@ let localeMeta: [String: (native: String, english: String)] = [
     "ja": ("日本語", "Japanese"),
     "de": ("Deutsch", "German"),
     "ko": ("한국어", "Korean"),
+    "pt": ("Português", "Portuguese"),
     "id": ("Bahasa Indonesia", "Indonesian"),
     "ar": ("العربية", "Arabic"),
     "sw": ("Kiswahili", "Swahili"),
@@ -66,6 +67,9 @@ let canonicalMonographs: [String] = [
     "docs/monograph/evo.en.md",
     "docs/monograph/finetune.en.md",
     "docs/monograph/additive.en.md",
+    "docs/monograph/moe-experts.en.md",
+    "docs/monograph/weight-surgery.en.md",
+    "docs/monograph/frontier-dec2026.en.md",
 ]
 
 func applyFlag(_ flag: String, to opts: inout CLIOptions) -> Bool {
