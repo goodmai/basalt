@@ -80,7 +80,7 @@ package enum UniversalSourceReader {
             return DetectedSourceCheckpoint(format: "prism-hadamard", effectiveBPW: 4.5, totalBytes: bytes, requiresCanonicalDecode: true)
         }
         if let algorithm = try? ModelOptImporter.readQuantConfig(directory).0 {
-            return DetectedSourceCheckpoint(format: "modelopt:\(algorithm.lowercased())", effectiveBPW: 4.5, totalBytes: bytes, requiresCanonicalDecode: true)
+            return DetectedSourceCheckpoint(format: "modelopt:\(algorithm.lowercased())", effectiveBPW: ModelOptImporter.estimatedBPW(for: algorithm), totalBytes: bytes, requiresCanonicalDecode: true)
         }
         if let quant = (json["quantization"] as? [String: Any]) ?? (json["quantization_config"] as? [String: Any]) {
             return detectStandardQuant(quant, json: json, at: directory, bytes: bytes)
