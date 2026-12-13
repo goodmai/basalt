@@ -73,6 +73,8 @@ struct MenuBarLabel: View {
 struct BasaltMacApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var arenaStore = ArenaStore()
+    @State private var settingsSearchModel = SettingsSearchModel()
+    @State private var themeStudioModel = OKLCHThemeStudioModel()
     private var model: AppModel? { delegate.model }
 
     var body: some Scene {
@@ -100,6 +102,26 @@ struct BasaltMacApp: App {
             if let model { ComposeProfilesView(store: model.composeProfiles) }
         }
         .keyboardShortcut("c", modifiers: [.command, .option])
+        Window("AskAI / TalkAI", id: "ask-talk-overlay") {
+            if let model {
+                AskAITalkAIOverlayView(viewModel: model.makeAskAITalkAIViewModel())
+            }
+        }
+        .keyboardShortcut("k", modifiers: [.command, .option])
+        Window("Settings Search", id: "settings-search") {
+            SettingsSearchView(model: settingsSearchModel)
+        }
+        .keyboardShortcut("/", modifiers: [.command, .option])
+        Window("OKLCH Theme Studio", id: "theme-studio") {
+            OKLCHThemeStudioView(model: themeStudioModel)
+        }
+        .keyboardShortcut("t", modifiers: [.command, .option])
+        Window("Welcome Wizard", id: "welcome-wizard") {
+            if let model {
+                WelcomeWizardView(model: model.makeWelcomeWizardModel())
+            }
+        }
+        .keyboardShortcut("w", modifiers: [.command, .option])
         MenuBarExtra {
             if let model { MenuBarContent(model: model) { delegate.quickAsk?.toggle() } }
         } label: {
