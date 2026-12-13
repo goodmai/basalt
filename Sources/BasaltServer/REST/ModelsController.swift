@@ -65,6 +65,8 @@ struct ModelsController: Sendable {
                 "created":      now,
                 "owned_by":     "basalt",
                 "is_loaded":    true,
+                "capabilities": Self.defaultCapabilities,
+                "context_window": rope.effectiveContext ?? 32_768,
             ]
             Self.applyRoPEFields(rope, to: &entry)
             entries = [entry]
@@ -83,6 +85,8 @@ struct ModelsController: Sendable {
                     "is_loaded":    m.isLoaded,
                     "size_bytes":   m.sizeBytes,
                     "size_human":   m.sizeFormatted,
+                    "capabilities": Self.defaultCapabilities,
+                    "context_window": m.isLoaded ? (rope.effectiveContext ?? 32_768) : 32_768,
                 ]
                 if m.isLoaded { Self.applyRoPEFields(rope, to: &entry) }
                 return entry
@@ -284,6 +288,8 @@ extension ModelsController {
         }
         return makeJSONResponse(payload)
     }
+
+    static let defaultCapabilities: [String] = ["completion", "tools", "thinking", "vision"]
 
     static func applyRoPEFields(_ status: ModelRoPEStatus, to payload: inout [String: Any]) {
         guard let label = status.ropeLabel else { return }

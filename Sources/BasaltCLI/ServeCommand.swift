@@ -214,6 +214,8 @@ struct ServeCommand: AsyncParsableCommand {
         config.logLevel = logLevel
         config.experimentalZeroCopyBody = experimental.zeroCopyBody
         config.harnessRouting = try harnessRoutingTable()
+        config.tls = try self.network.resolveTLSConfig()
+        config.strictNonHealthAuth = self.network.strictAuth || BasaltEnvironment.live.strictNonHealthAuth
 
         BasaltLogger.globalLevel = config.logLevel.basaltLevel
 

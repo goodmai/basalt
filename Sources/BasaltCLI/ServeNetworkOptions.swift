@@ -54,6 +54,24 @@ struct ServeNetworkOptions: ParsableArguments {
     @Flag(name: .customLong("no-default-config"), help: ArgumentHelp(visibility: .hidden))
     var noDefaultConfig = false
 
+    @Option(name: .customLong("tls-port"), help: "Native TLS/HTTPS port (1...65535; requires --tls-cert and --tls-key)")
+    var tlsPort: Int?
+
+    @Option(name: .customLong("tls-cert"), help: "Path to PEM TLS server certificate file")
+    var tlsCert: String?
+
+    @Option(name: .customLong("tls-key"), help: "Path to PEM TLS private key file (0600 recommended)")
+    var tlsKey: String?
+
+    @Option(name: .customLong("tls-client-ca"), help: "Path to PEM client CA certificate for mTLS verification")
+    var tlsClientCA: String?
+
+    @Flag(name: .customLong("tls-require-client-cert"), help: "Require mTLS client certificates signed by --tls-client-ca")
+    var tlsRequireClientCert = false
+
+    @Flag(name: .customLong("strict-auth"), help: "Deny-by-default auth across all non-health routes including /swagger and /metrics")
+    var strictAuth = false
+
     var configPath: String? {
         if let configFile { return configFile }
         return noDefaultConfig ? nil : ServeCommand.defaultConfigFileIfPresent()
@@ -63,6 +81,30 @@ struct ServeNetworkOptions: ParsableArguments {
         if let port { _ = try NetworkSettings.validPort(port, key: "--port") }
         _ = try NetworkSettings.nonNegativeRate(rateLimit, key: "--rate-limit", unit: " of requests per minute")
         _ = try NetworkSettings.nonNegativeRate(rateBurst, key: "--rate-burst")
+        if let tlsConfig = try resolveTLSConfig() {
+            try tlsConfig.validate()
+        }
+    }
+
+    func resolveTLSConfig(environment: BasaltEnvironment = .live) throws -> TLSServerConfig? {
+        let cert = tlsCert ?? environment.tlsCertPath
+        let key = tlsKey ?? environment.tlsKeyPath
+        let port = tlsPort ?? environment.tlsPort
+        let clientCA = tlsClientCA ?? environment.tlsClientCAPath
+        let requireClient = tlsRequireClientCert || environment.tlsRequireClientCert
+        if cert == nil && key == nil && port == nil && clientCA == nil && !requireClient {
+            return nil
+        }
+        guard let cert, !cert.isEmpty, let key, !key.isEmpty else {
+            throw ValidationError("TLS requires both --tls-cert and --tls-key")
+        }
+        return TLSServerConfig(
+            port: port ?? 8443,
+            certPath: cert,
+            keyPath: key,
+            clientCAPath: clientCA,
+            requireClientCert: requireClient
+        )
     }
 }
 
@@ -200,7 +242,7 @@ extension ServeCommand {
         var settings = try Self.resolveNetwork(
             NetworkSettings.Flags(
                 port: network.port, host: network.host,
-                apiKey: network.apiKey ?? ProcessInfo.processInfo.environment["BASALT_API_KEY"],
+                apiKey: network.apiKey ?? BasaltEnvironment.live.apiKey,
                 rateLimit: network.rateLimit, rateBurst: network.rateBurst, allowedOrigins: network.allowOrigins),
             configFile: network.configPath
         )

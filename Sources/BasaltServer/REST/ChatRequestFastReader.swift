@@ -95,6 +95,7 @@ struct ChatRequestFastReader {
         let assistantPrefix = try cursor.string("assistant_prefix")
         let controlTokensPolicy = try cursor.string("control_tokens_policy")
         let systemControlTokensPolicy = try cursor.string("system_control_tokens_policy")
+        let n = try cursor.int("n")
         return OpenAIController.ChatCompletionRequest(
             model: model, messages: messages, maxTokens: maxTokens, temperature: temperature,
             topP: topP, minP: minP, dynamicTemperature: dynamicTemperature, stream: stream,
@@ -103,7 +104,7 @@ struct ChatRequestFastReader {
             speculativeLookup: speculativeLookup, grammarJumpForward: grammarJumpForward,
             streamOptions: streamOptions, enableThinking: enableThinking, imageTokenBudget: imageTokenBudget,
             chatTemplateKwargs: templateKwargs, seed: seed, assistantPrefix: assistantPrefix,
-            controlTokensPolicy: controlTokensPolicy, systemControlTokensPolicy: systemControlTokensPolicy)
+            controlTokensPolicy: controlTokensPolicy, systemControlTokensPolicy: systemControlTokensPolicy, n: n)
     }
 
     private static func decodeAntiRepetition(

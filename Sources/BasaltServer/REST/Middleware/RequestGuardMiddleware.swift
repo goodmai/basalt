@@ -8,6 +8,18 @@ public struct RequestGuardMiddleware: RouterMiddleware {
     static let loopbackHosts: Set<String> = ["localhost", "127.0.0.1", "[::1]"]
     static let wildcardBinds: Set<String> = ["0.0.0.0", "::", "[::]"]
     private static let hostField = HTTPField.Name("Host")!
+    private static let secFetchSiteField = HTTPField.Name("Sec-Fetch-Site")!
+
+    private static let privilegedLocalPrefixes: [String] = [
+        "/admin", "/mcp", "/v1/mcp", "/v1/audio/duplex", "/v1/xray", "/v1/graphql",
+    ]
+
+    static func isPrivilegedLocalPath(_ path: String) -> Bool {
+        let normalized = APIKeyAuthenticator<BasicRequestContext>.normalizedPath(path)
+        return privilegedLocalPrefixes.contains { prefix in
+            normalized == prefix || normalized.hasPrefix("\(prefix)/")
+        }
+    }
 
     let allowedHosts: Set<String>?
     let allowedOrigins: Set<String>
@@ -57,8 +69,15 @@ public struct RequestGuardMiddleware: RouterMiddleware {
 
     func allowsOrigin(_ request: Request) -> Bool {
         let values = request.headers[values: .origin]
+        let isPrivileged = Self.isPrivilegedLocalPath(request.uri.path)
+        if isPrivileged,
+           let fetchSite = request.headers[values: Self.secFetchSiteField].first?.lowercased(),
+           fetchSite == "cross-site" {
+            return false
+        }
         guard !values.isEmpty else { return true }
         guard values.count == 1, let parsed = Self.parseOrigin(values[0]) else { return false }
+        if isPrivileged && allowedOrigins.contains(parsed.origin) { return true }
         return (Self.loopbackHosts.contains(parsed.host) && parsed.port == bindPort) || allowedOrigins.contains(parsed.origin)
     }
 

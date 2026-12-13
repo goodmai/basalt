@@ -7,18 +7,24 @@ import BasaltCore
 public struct APIKeyAuthenticator<Context: RequestContext>: RouterMiddleware {
     public let apiKey: String
     public let virtualKeys: [VirtualKey]
+    public let strictHealthOnly: Bool
     static var budgetKeyHeader: HTTPField.Name { HTTPField.Name("x-basalt-budget-key")! }
     static var rateKeyHeader: HTTPField.Name { HTTPField.Name("x-basalt-rate-key")! }
     private let virtualKeyDigests: [(digest: SHA256.Digest, id: String)]
+
+    public static var healthOnlyPaths: Set<String> {
+        ["/api/v1/health", "/v1/health/live", "/v1/health/ready"]
+    }
 
     static var publicPaths: Set<String> {
         ["/api/v1/health", "/v1/health/live", "/v1/health/ready", "/swagger", "/api/v1/openapi.json", "/"]
     }
     private let apiKeyDigest: SHA256.Digest
 
-    public init(apiKey: String, virtualKeys: [VirtualKey] = []) {
+    public init(apiKey: String, virtualKeys: [VirtualKey] = [], strictHealthOnly: Bool = false) {
         self.apiKey = apiKey
         self.virtualKeys = virtualKeys
+        self.strictHealthOnly = strictHealthOnly
         self.apiKeyDigest = SHA256.hash(data: Data(apiKey.utf8))
         self.virtualKeyDigests = virtualKeys.map { (SHA256.hash(data: Data($0.key.utf8)), $0.id) }
     }
@@ -64,6 +70,7 @@ public struct APIKeyAuthenticator<Context: RequestContext>: RouterMiddleware {
             "/v1/compose/", "/api/v1/compose/", "/v1/mcp/approvals/",
             "/v1/xray/", "/api/v1/xray/",
             "/v1/additive/", "/api/v1/additive/",
+            "/admin", "/admin/",
         ]
     }
 
@@ -111,7 +118,8 @@ public struct APIKeyAuthenticator<Context: RequestContext>: RouterMiddleware {
         next: (Request, Context) async throws -> Response
     ) async throws -> Response {
         let request = Self.request(request, budgetKey: nil)
-        if Self.publicPaths.contains(Self.normalizedPath(request.uri.path)) {
+        let allowedPublic = strictHealthOnly ? Self.healthOnlyPaths : Self.publicPaths
+        if allowedPublic.contains(Self.normalizedPath(request.uri.path)) {
             return try await next(request, context)
         }
 

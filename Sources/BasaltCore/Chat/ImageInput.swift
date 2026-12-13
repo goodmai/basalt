@@ -54,16 +54,30 @@ public struct ImageInput: Sendable, Codable, Hashable {
     }
 
     public init(url: String) throws(BasaltError) {
-        switch url.prefix(while: { $0 != ":" }).lowercased() {
-        case "http", "https":
-            throw .invalidRequestStructure(details: Self.remoteRefusal)
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scheme = trimmed.prefix(while: { $0 != ":" }).lowercased()
+        switch scheme {
         case "data":
-            guard let comma = url.firstIndex(of: ","), url[..<comma].hasSuffix(";base64") else {
+            guard let comma = trimmed.firstIndex(of: ","), trimmed[..<comma].hasSuffix(";base64") else {
                 throw .invalidRequestStructure(details: "an image data: URI must have the form data:<mime>;base64,<data>")
             }
-            let mime = url[url.index(url.startIndex, offsetBy: 5) ..< comma].dropLast(";base64".count)
-            try self.init(base64: url[url.index(after: comma)...], mime: String(mime))
+            let mime = trimmed[trimmed.index(trimmed.startIndex, offsetBy: 5) ..< comma].dropLast(";base64".count)
+            try self.init(base64: trimmed[trimmed.index(after: comma)...], mime: String(mime))
+        case "http", "https":
+            do {
+                try MultimodalURLGuard.validate(trimmed, allowPublicHTTPS: false)
+            } catch let error where error != .disallowedScheme("http") && error != .disallowedScheme("https") {
+                throw error.asBasaltError
+            } catch {
+                throw .invalidRequestStructure(details: Self.remoteRefusal)
+            }
+            throw .invalidRequestStructure(details: Self.remoteRefusal)
         default:
+            do {
+                try MultimodalURLGuard.validate(trimmed, allowPublicHTTPS: false)
+            } catch {
+                throw error.asBasaltError
+            }
             throw .invalidRequestStructure(details: "an image URL must be a data:<mime>;base64,<data> URI")
         }
     }

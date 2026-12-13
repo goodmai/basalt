@@ -10,6 +10,9 @@ extension OpenAIController {
             let parsed = try pipeline.fastRead(from: buffer, failure: "Cannot decode request")
             let dto = parsed.dto
             try pipeline.require(!dto.messages.isEmpty, "messages must not be empty")
+            if let choices = dto.n {
+                try pipeline.require((1 ... 16).contains(choices), "n must be in [1, 16]")
+            }
             let tools = try pipeline.tools(parsed.tools)
             let format = try pipeline.responseFormat(parsed.responseFormat)
             let stream = dto.stream == true
@@ -79,6 +82,7 @@ extension OpenAIController {
         var assistantPrefix: String? = nil
         var controlTokensPolicy: String? = nil
         var systemControlTokensPolicy: String? = nil
+        var n: Int? = nil
 
         var thinkingSwitch: Bool? { enableThinking ?? chatTemplateKwargs?.enableThinking }
 
@@ -120,6 +124,7 @@ extension OpenAIController {
             case assistantPrefix = "assistant_prefix"
             case controlTokensPolicy = "control_tokens_policy"
             case systemControlTokensPolicy = "system_control_tokens_policy"
+            case n
         }
 
         func sampling(_ antiRepetition: ChatPipeline.AntiRepetition) -> ChatPipeline.Sampling {

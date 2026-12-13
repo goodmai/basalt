@@ -23,9 +23,18 @@ enum PromptCacheKey {
     static let clientPrefix = "key:"
     static let maxClientKeyBytes = 256
     static var header: HTTPField.Name { HTTPField.Name("x-basalt-cache-key")! }
+    static var cacheStoreHeader: HTTPField.Name { HTTPField.Name("x-cache-store")! }
+
+    static func storePolicy(headers: HTTPFields) -> PromptCacheStorePolicy {
+        PromptCacheStorePolicy.resolve(
+            xCacheStoreHeader: headers[cacheStoreHeader],
+            cacheControlHeader: headers[.cacheControl]
+        )
+    }
 
     static func resolve(isService: Bool, headers: HTTPFields = [:]) -> String? {
         guard !isService else { return nil }
+        guard storePolicy(headers: headers) == .store else { return nil }
         guard let key = headers[header], !key.isEmpty, key.utf8.count <= maxClientKeyBytes else { return shared }
         return clientPrefix + key
     }
