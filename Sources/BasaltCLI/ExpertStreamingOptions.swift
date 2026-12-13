@@ -20,6 +20,18 @@ struct ExpertStreamingOptions: ParsableArguments {
     )
     var cacheGB: Double?
 
+    @Option(
+        name: .customLong("expert-resident-fraction"),
+        help: "With --expert-streaming: fraction of MoE experts kept GPU-resident (0.05...0.95)"
+    )
+    var residentFraction: Double?
+
+    @Option(
+        name: .customLong("expert-eviction-policy"),
+        help: "With --expert-streaming: expert cache eviction policy (frequency-decay-lru, lru, lfu, s3fifo)"
+    )
+    var evictionPolicy: String?
+
     @Flag(
         name: .customLong("no-wire-arena"),
         help: "Disable mlock wiring of hot expert arena slot buffers on 64 GB+ systems (#639)"
@@ -27,10 +39,13 @@ struct ExpertStreamingOptions: ParsableArguments {
     var noWireArena = false
 
     var setting: ExpertStreaming? {
-        enabled && !disabled
+        let resolvedPolicy = evictionPolicy.flatMap { ExpertEvictionPolicy(rawValue: $0.lowercased()) } ?? .frequencyDecayLRU
+        return enabled && !disabled
             ? ExpertStreaming(
                 cacheBytes: cacheGB.map { ByteCount(Int64($0 * 1_073_741_824)) },
-                wireArena: !noWireArena)
+                wireArena: !noWireArena,
+                residentFraction: residentFraction,
+                evictionPolicy: resolvedPolicy)
             : nil
     }
 
@@ -38,10 +53,28 @@ struct ExpertStreamingOptions: ParsableArguments {
         if enabled, disabled {
             throw ValidationError("--expert-streaming and --no-expert-streaming cannot be used together")
         }
-        guard let cacheGB else { return }
-        guard enabled, !disabled else { throw ValidationError("--expert-cache-gb needs --expert-streaming") }
-        guard cacheGB > 0, cacheGB <= 65_536, cacheGB.isFinite else {
-            throw ValidationError("--expert-cache-gb must be in (0, 65536], got \(cacheGB)")
+        if let cacheGB {
+            guard enabled, !disabled else { throw ValidationError("--expert-cache-gb needs --expert-streaming") }
+            guard cacheGB > 0, cacheGB <= 65_536, cacheGB.isFinite else {
+                throw ValidationError("--expert-cache-gb must be in (0, 65536], got \(cacheGB)")
+            }
+        }
+        if let residentFraction {
+            guard enabled, !disabled else { throw ValidationError("--expert-resident-fraction needs --expert-streaming") }
+            guard residentFraction.isFinite,
+                  residentFraction >= MoEFitToMemoryCalculator.minResidentFraction,
+                  residentFraction <= MoEFitToMemoryCalculator.maxResidentFraction else {
+                throw ValidationError(
+                    "--expert-resident-fraction must be in \(MoEFitToMemoryCalculator.minResidentFraction)...\(MoEFitToMemoryCalculator.maxResidentFraction), got \(residentFraction)"
+                )
+            }
+        }
+        if let evictionPolicy {
+            guard enabled, !disabled else { throw ValidationError("--expert-eviction-policy needs --expert-streaming") }
+            guard ExpertEvictionPolicy(rawValue: evictionPolicy.lowercased()) != nil else {
+                let choices = ExpertEvictionPolicy.allCases.map(\.rawValue).joined(separator: ", ")
+                throw ValidationError("--expert-eviction-policy must be one of [\(choices)], got '\(evictionPolicy)'")
+            }
         }
     }
 }

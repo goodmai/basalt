@@ -61,7 +61,7 @@ enum ExecutionPlanJSONSchema {
             "required": .array([
                 .string("schema_version"), .string("model"), .string("kernels"),
                 .string("uma"), .string("quantization"), .string("speculative"), .string("performance"),
-                .string("control_tokens"),
+                .string("control_tokens"), .string("native_kernel_status"),
             ]),
             "properties": .object([
                 "schema_version": .object(["type": .string("string"), "const": .string(ExecutionPlanManifest.currentSchemaVersion)]),
@@ -72,6 +72,7 @@ enum ExecutionPlanJSONSchema {
                 "speculative": objectSchema(["draft_head_detected", "spec_tr_ot_compatible", "eagle3_compatible", "compatible_tap_layers", "supported_methods"]),
                 "performance": objectSchema(["prompt_tokens", "memory_bandwidth_gbs", "peak_compute_tflops", "prefill_ms", "itl_ms_per_token", "decode_tok_per_sec", "prefill_regime"]),
                 "control_tokens": objectSchema(["family", "token_count", "static_token_count", "dynamic_discovered_count", "supports_fim", "reasoning_mode"]),
+                "native_kernel_status": objectSchema(["metal_backend_active", "active_backend", "device_name", "gpu_architecture", "fused_sdpa_hits", "unfused_sdpa_fallbacks", "fused_sdpa_hit_rate", "custom_kernel_hits", "custom_kernel_fallbacks", "all_critical_kernels_native", "silent_fallback_detected", "warnings", "kernels"]),
             ]),
         ]
         let encoder = JSONEncoder()

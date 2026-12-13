@@ -91,12 +91,13 @@ public struct NGramTableIndex: Sendable, Equatable {
     }
 
     static func checkedOffset(base: Int64, row: Int, stride: Int) throws(BasaltError) -> Int64 {
-        let (delta, mulOverflow) = Int64(row).multipliedReportingOverflow(by: Int64(stride))
-        let (offset, addOverflow) = base.addingReportingOverflow(delta)
-        guard !mulOverflow, !addOverflow, offset >= 0 else {
-            throw .inferenceError("ngram row store: byte offset overflow for row \(row)")
+        guard base >= 0 else {
+            throw .inferenceError("ngram row store: negative base offset \(base) for row \(row)")
         }
-        return offset
+        let u64 = try CheckedOffset64.byteOffset(
+            base: UInt64(base), index: row, strideBytes: stride, context: "ngram row store"
+        )
+        return try CheckedOffset64.toInt64(u64, context: "ngram row store")
     }
 }
 

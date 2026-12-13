@@ -344,6 +344,7 @@ public struct TelemetryCore: Sendable, Equatable {
                 neuralAccelerators: hardware?.neuralAccelerators)
         }
         snapshot.controlTokensProcessed = controlTokensProcessed.isEmpty ? nil : controlTokensProcessed
+        snapshot.nativeKernelStatus = NativeKernelStatusRegistry.shared.snapshot()
         return snapshot
     }
 }

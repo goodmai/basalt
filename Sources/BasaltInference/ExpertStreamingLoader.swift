@@ -27,14 +27,13 @@ struct SafetensorsShard {
     }
 
     func span(of key: String) -> (offset: Int64, length: Int64)? {
-        guard let offsets = (entries[key] as? [String: Any])?["data_offsets"] as? [Int], offsets.count == 2,
-              offsets[0] >= 0, offsets[0] <= offsets[1] else { return nil }
-        let (base, ov1) = Int64(8).addingReportingOverflow(Int64(headerLength))
-        let (start, ov2) = base.addingReportingOverflow(Int64(offsets[0]))
-        let length = Int64(offsets[1]) - Int64(offsets[0])
-        let (end, ov3) = start.addingReportingOverflow(length)
-        guard !ov1, !ov2, !ov3, end <= fileSize else { return nil }
-        return (start, length)
+        guard let entry = entries[key] as? [String: Any], fileSize >= 0, headerLength >= 0,
+              let parsed = CheckedOffset64.parseDataOffsets(
+                  from: entry, headerBytes: UInt64(headerLength), fileSize: UInt64(fileSize)),
+              parsed.offset <= UInt64(Int64.max), parsed.length <= UInt64(Int64.max) else {
+            return nil
+        }
+        return (Int64(parsed.offset), Int64(parsed.length))
     }
 
     func header(placeholders: [String: Int], dropping dropped: Set<String>) throws(BasaltError) -> Data {
@@ -62,7 +61,12 @@ struct ExpertPlan {
 
     var expertBytes: ByteCount { layouts.reduce(.zero) { $0 + $1.totalBytes } }
 
-    init(model: any LanguageModel, shards: [SafetensorsShard], quantization: BaseConfiguration.PerLayerQuantization?) throws(BasaltError) {
+    init(
+        model: any LanguageModel,
+        shards: [SafetensorsShard],
+        quantization: BaseConfiguration.PerLayerQuantization?,
+        allowedKeysByShard: [String: Set<String>]? = nil
+    ) throws(BasaltError) {
         let pleDropped = NGramRowStore.droppedResidentKeys(in: shards)
         var sources: [ObjectIdentifier: (shard: Int, key: String)] = [:]
         var rawIndex: [String: (shard: Int, key: String)] = [:]
@@ -73,7 +77,8 @@ struct ExpertPlan {
                 throw .inferenceError("expert streaming: \(shard.url.lastPathComponent) did not open as safetensors")
             }
             let skipKeys = pleDropped[index] ?? []
-            for (key, array) in loaded.0 where !skipKeys.contains(key) {
+            let allowed = allowedKeysByShard?[shard.url.lastPathComponent]
+            for (key, array) in loaded.0 where !skipKeys.contains(key) && (allowed?.contains(key) ?? true) {
                 sources[ObjectIdentifier(array)] = (index, key)
                 rawIndex[key] = (index, key)
                 weights[key] = array
@@ -224,8 +229,11 @@ public enum ExpertStreamingLoader {
         let headerSummary = BaseConfiguration.PerLayerQuantization.safetensorsHeaderSummary(in: directory)
         let model = try await prepareModel(
             directory, family: family, base: base, configuration: configuration, headerSummary: headerSummary)
-        let shards = try shardURLs(in: directory).map { try SafetensorsShard(url: $0) }
-        let plan = try ExpertPlan(model: model, shards: shards, quantization: base.perLayerQuantization)
+        let manifest = try SafetensorsIndexResolver.resolve(in: directory)
+        let shards = try manifest.shardURLs.map { try SafetensorsShard(url: $0) }
+        let plan = try ExpertPlan(
+            model: model, shards: shards, quantization: base.perLayerQuantization,
+            allowedKeysByShard: manifest.allowedKeysByShard)
         guard !plan.layouts.isEmpty else { return nil }
         let ssdResident = ModelFitAnalyzer.ssdResidentBytes(in: directory)
         let capacityInputs = makeCapacityInputs(shards: shards, plan: plan, kvBytes: budget.kvBytes, ssdResident: ssdResident)
@@ -290,6 +298,7 @@ public enum ExpertStreamingLoader {
         try await container.perform {
             guard let installed = Self.store(in: $0.model) else { return }
             try installed.configureSlots(capacity: finalBudget.cacheBytes, budget: finalBudget)
+            try installed.applyEvictionPolicy(streaming.evictionPolicy)
             installed.applyWiredArenaIfEligible(host: postHost, wireArena: streaming.wireArena)
             installed.attachRouters(in: $0.model)
         }
@@ -393,6 +402,7 @@ extension ExpertStreamingLoader {
                 continue
             }
             guard let index = rewritten[name] else {
+                if item.pathExtension == "safetensors" { continue }
                 try files.createSymbolicLink(at: target, withDestinationURL: item)
                 continue
             }

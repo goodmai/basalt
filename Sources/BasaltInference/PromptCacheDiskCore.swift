@@ -114,7 +114,9 @@ enum PromptCacheDiskManifest {
     }
 
     static func matches(snapshot metadata: [String: String], _ entry: PromptCacheDiskEntry) -> Bool {
-        metadata[Key.fingerprint] == entry.fingerprint && metadata[Key.tokens].flatMap(tokens(from:)) == entry.tokens
+        metadata[Key.fingerprint] == entry.fingerprint
+            && metadata[Key.namespace] == entry.namespace
+            && metadata[Key.tokens].flatMap(tokens(from:)) == entry.tokens
     }
 }
 

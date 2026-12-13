@@ -80,22 +80,31 @@ public struct ExpertSlotTable: Sendable, Equatable {
     private static let prefetchProtectSteps = 2
 
     public let capacity: Int
+    public let evictionPolicy: ExpertEvictionPolicy
     public private(set) var mutationVersion: UInt64 = 0
     private var slotOf: [Int: Int] = [:]
     private var expertIn: [Int?]
     private var lastUse: [Int]
     private var lastDemandStep: [Int]
+    private var insertOrder: [Int]
+    private var slotHits: [Int]
+    private var ghostOrder: [Int] = []
+    private var ghostSet: Set<Int> = []
     private var prefetched: Set<Int> = []
     private var speculative: Set<Int> = []
     private var frequencies: [Int: FrequencyEntry] = [:]
+    private var totalCounts: [Int: Int] = [:]
     private var demandSteps = 0
     private var clock = 0
 
-    public init(slots: Int) {
+    public init(slots: Int, evictionPolicy: ExpertEvictionPolicy = .frequencyDecayLRU) {
         capacity = max(0, slots)
+        self.evictionPolicy = evictionPolicy
         expertIn = Array(repeating: nil, count: capacity)
         lastUse = Array(repeating: -1, count: capacity)
         lastDemandStep = Array(repeating: -Self.prefetchProtectSteps, count: capacity)
+        insertOrder = Array(repeating: -1, count: capacity)
+        slotHits = Array(repeating: 0, count: capacity)
     }
 
     public func slot(of expert: Int) -> Int? { slotOf[expert] }
@@ -115,14 +124,19 @@ public struct ExpertSlotTable: Sendable, Equatable {
         for expert in experts {
             if let slot = slotOf[expert] {
                 lastUse[slot] = clock
-                if !prefetch { lastDemandStep[slot] = demandSteps }
+                if !prefetch {
+                    lastDemandStep[slot] = demandSteps
+                    slotHits[slot] = min(3, slotHits[slot] + 1)
+                }
             }
         }
         var placement = Placement(slots: [], loads: [], misses: 0, evictions: 0)
         for expert in experts where slotOf[expert] == nil {
             let slot = selectDemandVictim(excluding: pinned)
             evictIfOccupied(slot: slot, evictions: &placement.evictions)
-            (expertIn[slot], slotOf[expert], lastUse[slot]) = (expert, slot, clock)
+            let promotedFromGhost = ghostSet.remove(expert) != nil
+            (expertIn[slot], slotOf[expert], lastUse[slot], insertOrder[slot]) = (expert, slot, clock, clock)
+            slotHits[slot] = promotedFromGhost ? 1 : 0
             mutationVersion &+= 1
             lastDemandStep[slot] = prefetch ? -Self.prefetchProtectSteps : demandSteps
             placement.loads.append(Load(expert: expert, slot: slot))
@@ -163,14 +177,17 @@ public struct ExpertSlotTable: Sendable, Equatable {
     private var currentEpoch: Int {
         demandSteps > 0 ? (demandSteps - 1) / Self.decayWindow : 0
     }
+}
 
-    private mutating func placeSpeculative(_ candidates: [Int]) -> Placement {
+private extension ExpertSlotTable {
+    mutating func placeSpeculative(_ candidates: [Int]) -> Placement {
         var placement = Placement(slots: [], loads: [], misses: 0, evictions: 0)
         let pinned = Set(candidates)
         for expert in candidates where slotOf[expert] == nil {
             guard let slot = selectSpeculativeVictim(excluding: pinned) else { continue }
             evictIfOccupied(slot: slot, evictions: &placement.evictions)
-            (expertIn[slot], slotOf[expert], lastUse[slot]) = (expert, slot, clock)
+            (expertIn[slot], slotOf[expert], lastUse[slot], insertOrder[slot]) = (expert, slot, clock, clock)
+            slotHits[slot] = 0
             mutationVersion &+= 1
             speculative.insert(expert)
             placement.loads.append(Load(expert: expert, slot: slot))
@@ -179,14 +196,13 @@ public struct ExpertSlotTable: Sendable, Equatable {
         return placement
     }
 
-    private func selectDemandVictim(excluding pinned: Set<Int>) -> Int {
+    func selectDemandVictim(excluding pinned: Set<Int>) -> Int {
         var bestSlot = 0
         var bestKey = (Int.max, Int.max)
         for slot in 0 ..< capacity {
             guard let old = expertIn[slot] else { return slot }
             if pinned.contains(old) { continue }
-            let freqBucket = min(Self.maxFrequencyBucket, Int(decayedScore(of: old).rounded(.down)))
-            let key = (freqBucket, lastUse[slot])
+            let key = evictionKey(slot: slot, expert: old)
             if key < bestKey {
                 bestKey = key
                 bestSlot = slot
@@ -195,7 +211,22 @@ public struct ExpertSlotTable: Sendable, Equatable {
         return bestSlot
     }
 
-    private func selectSpeculativeVictim(excluding pinned: Set<Int>) -> Int? {
+    func evictionKey(slot: Int, expert: Int) -> (Int, Int) {
+        switch evictionPolicy {
+        case .frequencyDecayLRU:
+            let freqBucket = min(Self.maxFrequencyBucket, Int(decayedScore(of: expert).rounded(.down)))
+            return (freqBucket, lastUse[slot])
+        case .lru:
+            return (0, lastUse[slot])
+        case .lfu:
+            return (totalCounts[expert] ?? 0, lastUse[slot])
+        case .s3fifo:
+            let tier = slotHits[slot] > 0 ? 1 : 0
+            return (tier, tier == 0 ? insertOrder[slot] : lastUse[slot])
+        }
+    }
+
+    func selectSpeculativeVictim(excluding pinned: Set<Int>) -> Int? {
         var bestSlot: Int?
         var bestKey = (Int.max, Int.max)
         for slot in 0 ..< capacity {
@@ -211,7 +242,7 @@ public struct ExpertSlotTable: Sendable, Equatable {
         return bestSlot
     }
 
-    private func decayedScore(of expert: Int) -> Double {
+    func decayedScore(of expert: Int) -> Double {
         guard let entry = frequencies[expert] else { return 0 }
         let delta = currentEpoch - entry.epoch
         guard delta > 0 else { return entry.score }
@@ -219,18 +250,32 @@ public struct ExpertSlotTable: Sendable, Equatable {
         return entry.score * pow(Self.decayFactor, Double(delta))
     }
 
-    private mutating func recordFrequency(_ expert: Int, epoch: Int) {
+    mutating func recordFrequency(_ expert: Int, epoch: Int) {
         let next = decayedScore(of: expert) + 1.0
         frequencies[expert] = FrequencyEntry(score: min(next, 1e9), epoch: epoch)
+        totalCounts[expert, default: 0] += 1
     }
 
-    private mutating func evictIfOccupied(slot: Int, evictions: inout Int) {
+    mutating func evictIfOccupied(slot: Int, evictions: inout Int) {
         guard let old = expertIn[slot] else { return }
+        if evictionPolicy == .s3fifo, slotHits[slot] == 0, capacity > 0 {
+            recordGhost(old)
+        }
         slotOf[old] = nil
         mutationVersion &+= 1
         prefetched.remove(old)
         speculative.remove(old)
         evictions += 1
+    }
+
+    mutating func recordGhost(_ expert: Int) {
+        guard ghostSet.insert(expert).inserted else { return }
+        ghostOrder.append(expert)
+        let cap = max(4, capacity * 2)
+        if ghostOrder.count > cap {
+            let dropped = ghostOrder.removeFirst()
+            ghostSet.remove(dropped)
+        }
     }
 }
 

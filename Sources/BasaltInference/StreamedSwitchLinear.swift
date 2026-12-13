@@ -22,7 +22,9 @@ struct ExpertTensor: Sendable, Equatable {
             let slice = slices[expert]
             return (slice.file, slice.offset)
         }
-        return (file, offset + Int64(expert * expertBytes))
+        let (delta, mulOv) = Int64(expert).multipliedReportingOverflow(by: Int64(expertBytes))
+        let (sum, addOv) = offset.addingReportingOverflow(delta)
+        return (!mulOv && !addOv && sum >= 0) ? (file, sum) : (file, offset)
     }
 }
 

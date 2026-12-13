@@ -235,6 +235,19 @@ extension ExpertReader {
         }
         return done
     }
+
+    static func pread64(_ descriptor: Int32, into buffer: UnsafeMutableRawBufferPointer, at offset: UInt64) throws(BasaltError) -> Int {
+        var done = 0
+        while done < buffer.count {
+            let current = try CheckedOffset64.add(offset, UInt64(done), context: "expert pread64")
+            let off = try CheckedOffset64.toOffT(current, context: "expert pread64")
+            let count = Darwin.pread(descriptor, buffer.baseAddress! + done, buffer.count - done, off)
+            if count < 0, errno == EINTR { continue }
+            guard count > 0 else { return done }
+            done += count
+        }
+        return done
+    }
 }
 
 struct SlotBuffer: ~Copyable {

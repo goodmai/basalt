@@ -13,6 +13,7 @@ public enum TelemetryExport {
         if let stateHealth = snapshot.stateHealth { appendRecurrentStateHealth(stateHealth, into: &lines) }
         if let reasoning = snapshot.reasoning { appendReasoningTelemetry(reasoning, into: &lines) }
         if let umaOracle = snapshot.umaOracle { appendUMAOracle(umaOracle, into: &lines) }
+        if let nativeKernels = snapshot.nativeKernelStatus { appendNativeKernelStatus(nativeKernels, into: &lines) }
         return (lines + ["# EOF"]).joined(separator: "\n") + "\n"
     }
 

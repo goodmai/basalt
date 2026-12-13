@@ -1,4 +1,5 @@
 import BasaltCore
+import CryptoKit
 import Foundation
 
 struct TieredPromptCacheTracker: Sendable, Equatable {
@@ -54,19 +55,22 @@ struct TieredPromptCacheTracker: Sendable, Equatable {
     }
 
     static func prefixHashes(namespace: String, chunks: [[Int]]) -> [String] {
-        var state: UInt64 = 14_695_981_039_346_656_037
-        for byte in namespace.utf8 {
-            state ^= UInt64(byte)
-            state &*= 1_099_511_628_211
-        }
+        var running = SHA256()
+        var nsLen = UInt64(namespace.utf8.count).littleEndian
+        withUnsafeBytes(of: &nsLen) { running.update(bufferPointer: $0) }
+        running.update(data: Data(namespace.utf8))
+        running.update(data: Data([0]))
         var hashes: [String] = []
         hashes.reserveCapacity(chunks.count)
         for chunk in chunks {
+            var count = UInt64(chunk.count).littleEndian
+            withUnsafeBytes(of: &count) { running.update(bufferPointer: $0) }
             for token in chunk {
-                state ^= UInt64(bitPattern: Int64(token))
-                state &*= 1_099_511_628_211
+                var value = Int64(token).littleEndian
+                withUnsafeBytes(of: &value) { running.update(bufferPointer: $0) }
             }
-            hashes.append(String(state, radix: 16))
+            let copy = running
+            hashes.append(copy.finalize().map { String(format: "%02x", $0) }.joined())
         }
         return hashes
     }
