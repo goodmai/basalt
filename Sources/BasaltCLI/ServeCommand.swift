@@ -91,6 +91,8 @@ struct ServeCommand: AsyncParsableCommand {
 
     @OptionGroup var speculative: SpeculativeOptions
 
+    @OptionGroup var clusteredHead: ClusteredHeadOptions
+
     @OptionGroup var experimental: ExperimentalServeOptions
 
     @OptionGroup var wsc: WSCOptions

@@ -5,6 +5,7 @@ import BasaltInference
 
 extension ServeCommand {
     func load(_ orchestrator: some ModelOrchestrating, from path: String) async throws {
+        if let banner = clusteredHead.startupBanner { log(banner) }
         log("Loading model from \(bold(path))…")
         do {
             try await orchestrator.loadModel(path: path)

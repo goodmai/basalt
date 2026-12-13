@@ -13,6 +13,7 @@ struct ModelFacts: Sendable {
     var description = ""
     var hasMTPDrafter = false
     var mtpDrafterKeepsState = false
+    var clusteredHeadReport: ClusteredHeadAttachmentReport? = nil
     var isHybrid: Bool?
     var hasRecurrentState: Bool?
     var routesExperts: Bool?

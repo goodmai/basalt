@@ -171,7 +171,15 @@ extension MLXInferenceEngine {
     func loadMTPDrafterIfEnabled(
         for loaded: ModelContainer, directory: URL, modelPath: String, capabilities: ModelCapabilities?, plan: MTPAssistantPlan
     ) async -> Bool {
-        guard configuration.mtp, !plan.skipDrafterLoad else { return false }
+        guard configuration.mtp, !plan.skipDrafterLoad else {
+            if configuration.clusteredHead.enabled, !configuration.mtp {
+                recordSkippedClusteredHead(
+                    reason: "--clustered-head-* requires --mtp speculative drafting at serve time; decoding stays dense",
+                    epoch: modelEpoch
+                )
+            }
+            return false
+        }
         return await loadMTPDrafter(
             for: loaded, directory: directory, modelPath: modelPath, capabilities: capabilities, assistants: plan.assistants)
     }
@@ -179,12 +187,13 @@ extension MLXInferenceEngine {
     func loadMTPDrafter(
         for loaded: ModelContainer, directory: URL, modelPath: String, capabilities: ModelCapabilities?, assistants: [URL]
     ) async -> Bool {
-        let logger = self.logger, speculativeLookup = configuration.speculativeLookup, draftHead = configuration.mtpDraftHead, draftExperts = configuration.mtpDraftExperts, named = configuration.mtpModel
+        let logger = self.logger, speculativeLookup = configuration.speculativeLookup, draftHead = configuration.mtpDraftHead, draftExperts = configuration.mtpDraftExperts, named = configuration.mtpModel, clusteredHeadSpec = configuration.clusteredHead
         guard capabilities?.allows(.mtp) == true else {
             logger.warn("--mtp: \(modelPath) is not a model family with a verified MTP path; decoding stays plain")
             return false
         }
-        return await useMTPDrafter(in: loaded) { context in
+        let epoch = modelEpoch
+        let attached = await useMTPDrafter(in: loaded) { context in
             if context.model is Qwen4ExpModel, ExpertStreamingLoader.isStreamingModel(context.model) {
                 if ProcessInfo.processInfo.physicalMemory < 96 * 1_073_741_824 {
                     logger.warn("--mtp is off while streaming \(modelPath) below 96 GB so RAM goes to the expert arena; decoding stays plain")
@@ -212,11 +221,14 @@ extension MLXInferenceEngine {
                 if speculativeLookup {
                     logger.warn("--mtp with --speculative-lookup: lookup wins, so the MTP head drafts only for requests that set speculative_lookup to false")
                 }
-                return effectiveDrafter
+                return ClusteredOutputHeadRuntime.attachIfEnabled(
+                    to: effectiveDrafter, target: context.model, spec: clusteredHeadSpec, logger: logger)
             } catch {
                 logger.warn("--mtp: the MTP head of \(modelPath) did not load (\(error.localizedDescription)); decoding stays plain")
                 return nil
             }
         }
+        await recordClusteredHeadOutcome(from: loaded, epoch: epoch)
+        return attached
     }
 }
