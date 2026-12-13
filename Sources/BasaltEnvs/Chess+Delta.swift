@@ -18,6 +18,31 @@ public struct ChessBoardDelta: Sendable, Equatable {
     }
 }
 
+public struct ChessFastDelta: Sendable {
+    public var removals: InlineArray<2, ChessSquareChange>
+    public var removalCount: Int
+    public var additions: InlineArray<2, ChessSquareChange>
+    public var additionCount: Int
+
+    public init() {
+        let empty = ChessSquareChange(square: 0, piece: 0)
+        self.removals = InlineArray(repeating: empty)
+        self.removalCount = 0
+        self.additions = InlineArray(repeating: empty)
+        self.additionCount = 0
+    }
+
+    public mutating func addRemoval(_ change: ChessSquareChange) {
+        removals[removalCount] = change
+        removalCount += 1
+    }
+
+    public mutating func addAddition(_ change: ChessSquareChange) {
+        additions[additionCount] = change
+        additionCount += 1
+    }
+}
+
 extension Chess {
     public func boardDelta(forAction action: Int) -> ChessBoardDelta? {
         let moves = legalMoves()
@@ -27,30 +52,41 @@ extension Chess {
         return nil
     }
 
-    private func delta(for move: ChessMove) -> ChessBoardDelta {
+    public func fastDelta(for move: ChessMove) -> ChessFastDelta {
         let from = Int(move.from)
         let to = Int(move.to)
         let moving = board[from]
-        var removals = [ChessSquareChange(square: absoluteSquare(from), piece: absolutePiece(moving))]
-        var additions: [ChessSquareChange] = []
+        var out = ChessFastDelta()
+        out.addRemoval(ChessSquareChange(square: absoluteSquare(from), piece: absolutePiece(moving)))
         switch move.kind {
         case .enPassant:
             let capSq = to - 8
-            removals.append(ChessSquareChange(square: absoluteSquare(capSq), piece: absolutePiece(board[capSq])))
-            additions.append(ChessSquareChange(square: absoluteSquare(to), piece: absolutePiece(moving)))
+            out.addRemoval(ChessSquareChange(square: absoluteSquare(capSq), piece: absolutePiece(board[capSq])))
+            out.addAddition(ChessSquareChange(square: absoluteSquare(to), piece: absolutePiece(moving)))
         case .castleKingSide, .castleQueenSide:
             let kingDest = move.kind == .castleKingSide ? 6 : 2
             let rookDest = move.kind == .castleKingSide ? 5 : 3
-            removals.append(ChessSquareChange(square: absoluteSquare(to), piece: absolutePiece(ChessPiece.rook)))
-            additions.append(ChessSquareChange(square: absoluteSquare(kingDest), piece: absolutePiece(ChessPiece.king)))
-            additions.append(ChessSquareChange(square: absoluteSquare(rookDest), piece: absolutePiece(ChessPiece.rook)))
+            out.addRemoval(ChessSquareChange(square: absoluteSquare(to), piece: absolutePiece(ChessPiece.rook)))
+            out.addAddition(ChessSquareChange(square: absoluteSquare(kingDest), piece: absolutePiece(ChessPiece.king)))
+            out.addAddition(ChessSquareChange(square: absoluteSquare(rookDest), piece: absolutePiece(ChessPiece.rook)))
         case .quiet, .doublePush:
             if board[to] != 0 {
-                removals.append(ChessSquareChange(square: absoluteSquare(to), piece: absolutePiece(board[to])))
+                out.addRemoval(ChessSquareChange(square: absoluteSquare(to), piece: absolutePiece(board[to])))
             }
             let landed = move.promotion != 0 ? move.promotion : moving
-            additions.append(ChessSquareChange(square: absoluteSquare(to), piece: absolutePiece(landed)))
+            out.addAddition(ChessSquareChange(square: absoluteSquare(to), piece: absolutePiece(landed)))
         }
+        return out
+    }
+
+    private func delta(for move: ChessMove) -> ChessBoardDelta {
+        let fast = fastDelta(for: move)
+        var removals: [ChessSquareChange] = []
+        removals.reserveCapacity(fast.removalCount)
+        for i in 0 ..< fast.removalCount { removals.append(fast.removals[i]) }
+        var additions: [ChessSquareChange] = []
+        additions.reserveCapacity(fast.additionCount)
+        for i in 0 ..< fast.additionCount { additions.append(fast.additions[i]) }
         return ChessBoardDelta(removals: removals, additions: additions)
     }
 

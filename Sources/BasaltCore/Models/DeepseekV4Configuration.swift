@@ -101,18 +101,21 @@ public struct DeepseekV4QuantizationConfig: Codable, Sendable, Equatable {
     public var bits: Int = 4
     public var groupSize: Int = 64
     public var mode: String = "affine"
+    public var weightBlockSize: [Int]? = nil
 
     enum CodingKeys: String, CodingKey {
         case bits
         case groupSize = "group_size"
         case mode
         case quantMethod = "quant_method"
+        case weightBlockSize = "weight_block_size"
     }
 
-    public init(bits: Int = 4, groupSize: Int = 64, mode: String = "affine") {
+    public init(bits: Int = 4, groupSize: Int = 64, mode: String = "affine", weightBlockSize: [Int]? = nil) {
         self.bits = bits
         self.groupSize = groupSize
         self.mode = mode
+        self.weightBlockSize = weightBlockSize
     }
 
     public init(from decoder: any Decoder) throws {
@@ -123,6 +126,7 @@ public struct DeepseekV4QuantizationConfig: Codable, Sendable, Equatable {
             ?? c.decodeIfPresent(String.self, forKey: .quantMethod)
             ?? "affine"
         mode = raw == "mlx" ? "affine" : raw.lowercased()
+        weightBlockSize = try c.decodeIfPresent([Int].self, forKey: .weightBlockSize)
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -130,6 +134,12 @@ public struct DeepseekV4QuantizationConfig: Codable, Sendable, Equatable {
         try c.encode(bits, forKey: .bits)
         try c.encode(groupSize, forKey: .groupSize)
         try c.encode(mode, forKey: .mode)
+        try c.encodeIfPresent(weightBlockSize, forKey: .weightBlockSize)
+    }
+
+    public var resolvedBlockSize: (Int, Int) {
+        guard let weightBlockSize, weightBlockSize.count >= 2 else { return (128, 128) }
+        return (max(1, weightBlockSize[0]), max(1, weightBlockSize[1]))
     }
 }
 

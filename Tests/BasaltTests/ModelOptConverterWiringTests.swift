@@ -1,5 +1,6 @@
 import Foundation
 import MLX
+import MLXLLM
 import MLXLMCommon
 import MLXNN
 import Testing
@@ -162,5 +163,72 @@ struct ModelOptConverterWiringTests {
         let result = try await UniversalModelConverter.convertToDirectory(request: request, sourceURL: source, outputURL: converted) { _ in }
         let initPath = try #require(result.adapterInitPath)
         #expect(FileManager.default.fileExists(atPath: URL(fileURLWithPath: initPath).appending(component: "adapters.safetensors").path))
+    }
+}
+
+extension ModelOptConverterWiringTests {
+    @Test("WeightConverter nvfp4 decodes odd-group nvfp4 source layers to dense instead of passing them through (#782)")
+    func oddGroupNVFP4SourceDecodesToDense() throws {
+        let root = ModelOptImporterTests.temporary("odd-src-nvfp4")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (src, dst) = (root.appending(component: "src"), root.appending(component: "dst"))
+        try FileManager.default.createDirectory(at: src, withIntermediateDirectories: true)
+        let oddConfig = TinyModel.Family.gemma4.config
+            .replacingOccurrences(of: "\"intermediate_size\": 128", with: "\"intermediate_size\": 48")
+        let cfgData = Data(oddConfig.utf8)
+        let model = try withRandomState(MLXRandom.RandomState(seed: 782)) {
+            let m = Gemma4TextModel(try JSONDecoder.json5().decode(Gemma4TextConfiguration.self, from: cfgData))
+            try m.prepare()
+            return m
+        }
+        var arrays: [String: MLXArray] = [:]
+        for (key, value) in model.parameters().flattened() {
+            let stem = key.hasSuffix(".weight") ? String(key.dropLast(".weight".count)) : key
+            if key.hasSuffix(".weight"), value.ndim == 2, value.dim(1).isMultiple(of: 16), WeightConverter.isLinearPath(key) {
+                let (wq, scales, gs) = WeightConverter.quantizedNVFP4(value)
+                arrays[key] = wq
+                arrays[stem + ".scales"] = scales
+                arrays[stem + ".global_scale"] = gs
+            } else {
+                arrays[key] = value
+            }
+        }
+        try save(arrays: arrays, url: src.appending(component: "model.safetensors"))
+        var cfgObj = try #require(JSONSerialization.jsonObject(with: cfgData) as? [String: Any])
+        cfgObj["quantization"] = ["bits": 4, "group_size": 16, "mode": "nvfp4"] as [String: Any]
+        try JSONSerialization.data(withJSONObject: cfgObj).write(to: src.appending(component: "config.json"))
+        try Data("{}".utf8).write(to: src.appending(component: "tokenizer.json"))
+
+        _ = try WeightConverter(precision: .nvfp4).run(source: src, output: dst)
+        let written = try ModelOptImporter.loadShards(in: dst)
+        #expect(written["model.layers.0.mlp.down_proj.weight"] != nil)
+        #expect(written["model.layers.0.mlp.down_proj.scales"] == nil)
+        #expect(written["model.layers.0.mlp.down_proj.global_scale"] == nil)
+        for (key, scales) in written where key.hasSuffix(".scales") {
+            #expect(scales.dim(-1).isMultiple(of: 2), "\(key) has odd groups")
+        }
+        let outCfg = try Data(contentsOf: dst.appending(component: "config.json"))
+        let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: outCfg)
+        let loaded = try withRandomState(MLXRandom.RandomState(seed: 782)) {
+            Gemma4TextModel(try JSONDecoder.json5().decode(Gemma4TextConfiguration.self, from: outCfg))
+        }
+        try loadWeights(modelDirectory: dst, model: loaded, perLayerQuantization: base.perLayerQuantization)
+        let logits = loaded(ModelOptImporterTests.tokens, cache: nil).asType(.float32)
+        eval(logits)
+        #expect(isNaN(logits).any().item(Bool.self) == false && abs(logits).max().item(Float.self).isFinite)
+    }
+
+    @Test("QuantAligned initializers refuse odd-group nvfp4 input dimensions (#782)")
+    func quantAlignedInitializersRefuseOddNVFP4() throws {
+        let oddWeight = MLXRandom.normal([16, 48], key: MLXRandom.key(782)).asType(.float32) * 0.1
+        #expect(throws: BasaltError.self) {
+            _ = try LoftQInitializer.decompose(weight: oddWeight, format: .nvfp4, config: LoftQConfig(iterations: 1, rank: 4))
+        }
+        #expect(throws: BasaltError.self) {
+            _ = try QPiSSAInitializer.decompose(weight: oddWeight, format: .nvfp4, options: QuantAlignedDecomposeOptions(rank: 4))
+        }
+        #expect(throws: BasaltError.self) {
+            _ = try IRQLoRAInitializer.elasticQuantize(weight: oddWeight, format: .nvfp4)
+        }
     }
 }

@@ -63,9 +63,10 @@ package final class DeepseekV4SwitchGLU: Module {
         var idx = indices
         var inverseOrder = MLXArray()
         if doSort { (expanded, idx, inverseOrder) = gatherSort(x: expanded, indices: indices) }
+        let up = upProj(expanded, idx, sortedIndices: doSort)
         let activated = DeepseekV4Activation.swiglu(
             gate: gateProj(expanded, idx, sortedIndices: doSort),
-            up: upProj(expanded, idx, sortedIndices: doSort),
+            up: up,
             limit: swigluLimit
         )
         var out = downProj(activated, idx, sortedIndices: doSort)
@@ -437,6 +438,7 @@ extension DeepseekV4Model {
         for type in supportedModelTypes {
             await LLMTypeRegistry.shared.registerModelType(type) { data in try DeepseekV4Model(configurationData: data) }
         }
+        await registerVisionAliases()
     }
 
     public static let tinyConfigJSON = """
@@ -470,6 +472,7 @@ enum DeepseekV4Checkpoint {
             guard !shouldDropCanonical(key, config: config) else { continue }
             out[key] = value
         }
+        dequantizeFP8Blocks(&out, config: config)
         for idx in 0 ..< config.numHiddenLayers where config.isMoELayer(idx) {
             canonicalizeMoE(&out, mlpPrefix: "model.layers.\(idx).mlp", layerIdx: idx, config: config)
         }

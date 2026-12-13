@@ -295,9 +295,19 @@ public enum BackgammonExpectiminimax {
         position: BackgammonNardeEnv,
         roll: BackgammonDiceRoll,
         config: BackgammonSearchConfig = BackgammonSearchConfig(),
-        table: inout BackgammonTranspositionTable
+        table: inout BackgammonTranspositionTable,
+        neuralEvaluator: BackgammonNeuralLeafEvaluator? = nil
     ) -> BackgammonSearchResult {
-        search(
+        if let neuralEvaluator {
+            return search(
+                position: position,
+                roll: roll,
+                config: config,
+                table: &table,
+                evaluator: neuralEvaluator
+            )
+        }
+        return search(
             position: position,
             roll: roll,
             config: config,

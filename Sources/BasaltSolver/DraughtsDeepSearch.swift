@@ -122,6 +122,7 @@ private struct DraughtsSearchState<Board: DraughtsSearchBoard> {
     let config: DraughtsSearchConfig
     let deadline: ContinuousClock.Instant
     let historyHashes: [UInt64]
+    let staticEvaluator: (@Sendable (Board) -> Int)?
     var nodes = 0
     var stopped = false
     var allowStop = false
@@ -132,10 +133,16 @@ private struct DraughtsSearchState<Board: DraughtsSearchBoard> {
     var killer2 = InlineArray<96, Int16>(repeating: -1)
     var historyTable: [Int32]
 
-    init(config: DraughtsSearchConfig, deadline: ContinuousClock.Instant, historyHashes: [UInt64]) {
+    init(
+        config: DraughtsSearchConfig,
+        deadline: ContinuousClock.Instant,
+        historyHashes: [UInt64],
+        staticEvaluator: (@Sendable (Board) -> Int)? = nil
+    ) {
         self.config = config
         self.deadline = deadline
         self.historyHashes = historyHashes
+        self.staticEvaluator = staticEvaluator
         self.historyTable = [Int32](repeating: 0, count: Board.actionSpaceSize)
     }
 
@@ -213,7 +220,7 @@ private struct DraughtsSearchState<Board: DraughtsSearchBoard> {
         if position.outcome == .draw { return 0 }
         let repHash = position.repetitionHash
         if ply > 0, !position.isMidCaptureChain, isRepetition(repHash: repHash, ply: ply) { return 0 }
-        if ply >= Self.maxPly - 1 { return position.staticEvaluate() }
+        if ply >= Self.maxPly - 1 { return evaluateLeaf(position) }
         if depth <= 0 {
             return quiescence(
                 position: position, qDepth: config.quiescenceDepth, ply: ply, alpha: alpha, beta: beta)
@@ -329,17 +336,17 @@ extension DraughtsSearchState {
         if stopped { return 0 }
         if position.outcome == .sideToMoveLost { return -Self.winScore + ply }
         if position.outcome == .draw { return 0 }
-        if ply >= Self.maxPly - 1 { return position.staticEvaluate() }
+        if ply >= Self.maxPly - 1 { return evaluateLeaf(position) }
 
         let forcedCapture = position.hasAnyCapture()
         var low = alpha
         if !forcedCapture {
-            let standPat = position.staticEvaluate()
+            let standPat = evaluateLeaf(position)
             if standPat >= beta { return beta }
             if standPat > low { low = standPat }
             if qDepth <= 0 || !position.hasQuietPromotionCandidate { return low }
         } else if qDepth <= 0 && !position.isMidCaptureChain {
-            return position.staticEvaluate()
+            return evaluateLeaf(position)
         }
 
         var moves = DraughtsMoveBuffer()
@@ -430,6 +437,11 @@ extension DraughtsSearchState {
         let c = duration.components
         return Double(c.seconds) + Double(c.attoseconds) * 1e-18
     }
+
+    private func evaluateLeaf(_ position: Board) -> Int {
+        if let staticEvaluator { return staticEvaluator(position) }
+        return position.staticEvaluate()
+    }
 }
 
 public enum DraughtsDeepSearch {
@@ -437,42 +449,56 @@ public enum DraughtsDeepSearch {
         _ position: Draughts100,
         config: DraughtsSearchConfig = DraughtsSearchConfig(),
         historyHashes: [UInt64] = [],
-        table: inout DraughtsTranspositionTable
+        table: inout DraughtsTranspositionTable,
+        nnue: DraughtsNNUE? = nil
     ) -> DraughtsSearchResult {
         let deadline = ContinuousClock.now.advanced(by: config.timeLimit)
+        let evalFn: (@Sendable (Draughts100) -> Int)? = if let nnue {
+            { pos in nnue.evaluate(pos) }
+        } else {
+            nil
+        }
         var state = DraughtsSearchState<Draughts100>(
-            config: config, deadline: deadline, historyHashes: historyHashes)
+            config: config, deadline: deadline, historyHashes: historyHashes, staticEvaluator: evalFn)
         return state.run(position: position, table: &table)
     }
 
     public static func search(
         _ position: Draughts100,
         config: DraughtsSearchConfig = DraughtsSearchConfig(),
-        historyHashes: [UInt64] = []
+        historyHashes: [UInt64] = [],
+        nnue: DraughtsNNUE? = nil
     ) -> DraughtsSearchResult {
         var table = DraughtsTranspositionTable()
-        return search(position, config: config, historyHashes: historyHashes, table: &table)
+        return search(position, config: config, historyHashes: historyHashes, table: &table, nnue: nnue)
     }
 
     public static func search(
         _ position: Checkers,
         config: DraughtsSearchConfig = DraughtsSearchConfig(),
         historyHashes: [UInt64] = [],
-        table: inout DraughtsTranspositionTable
+        table: inout DraughtsTranspositionTable,
+        nnue: DraughtsNNUE? = nil
     ) -> DraughtsSearchResult {
         let deadline = ContinuousClock.now.advanced(by: config.timeLimit)
+        let evalFn: (@Sendable (Checkers) -> Int)? = if let nnue {
+            { pos in nnue.evaluate(pos) }
+        } else {
+            nil
+        }
         var state = DraughtsSearchState<Checkers>(
-            config: config, deadline: deadline, historyHashes: historyHashes)
+            config: config, deadline: deadline, historyHashes: historyHashes, staticEvaluator: evalFn)
         return state.run(position: position, table: &table)
     }
 
     public static func search(
         _ position: Checkers,
         config: DraughtsSearchConfig = DraughtsSearchConfig(),
-        historyHashes: [UInt64] = []
+        historyHashes: [UInt64] = [],
+        nnue: DraughtsNNUE? = nil
     ) -> DraughtsSearchResult {
         var table = DraughtsTranspositionTable()
-        return search(position, config: config, historyHashes: historyHashes, table: &table)
+        return search(position, config: config, historyHashes: historyHashes, table: &table, nnue: nnue)
     }
 
     public static func repetitionHash(for position: Draughts100) -> UInt64 {

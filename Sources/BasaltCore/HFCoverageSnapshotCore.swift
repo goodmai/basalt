@@ -99,7 +99,7 @@ extension HFSupportedModalities {
         "gemma4_unified": .imageTextToText, "paligemma": .imageTextToText, "idefics3": .imageTextToText,
         "smolvlm": .imageTextToText, "fastvlm": .imageTextToText, "llava_qwen2": .imageTextToText,
         "pixtral": .imageTextToText, "mistral3": .imageTextToText,
-        "granite_docling": .imageTextToText, "granite-docling": .imageTextToText, "granite_docling_v2": .imageTextToText, "deepseek_vl_v2": .imageTextToText, "deepseek-vl-v2": .imageTextToText, "unlimited_svg": .imageTextToText, "unlimited-svg": .imageTextToText, "mirage": .imageTextToText,
+        "granite_docling": .imageTextToText, "granite-docling": .imageTextToText, "granite_docling_v2": .imageTextToText, "deepseek_vl_v2": .imageTextToText, "deepseek-vl-v2": .imageTextToText, "unlimited_svg": .imageTextToText, "unlimited-svg": .imageTextToText, "mirage": .imageTextToText, "llama4": .imageTextToText, "llama-4": .imageTextToText,
         "sam3_video": .featureExtraction, "sam3": .featureExtraction,
         "sam-3d-body": .featureExtraction, "sam3d_body_dinov3": .featureExtraction, "sam_3d_body": .featureExtraction, "sam3d_body": .featureExtraction,
     ]
@@ -404,7 +404,7 @@ public enum HFReadinessClassifier {
         "qwen3_6_moe_text", "qwen3.6_moe_text", "qwen3_8", "qwen3.8", "qwen3_8_text", "qwen3.8_text", "qwen3_8_moe",
         "qwen3.8_moe", "qwen3_8_moe_text", "qwen3.8_moe_text", "qwen4", "qwen4_text", "qwen4_moe",
         "qwen4_moe_text", "qwen4_exp", "qwen4_exp_latent", "qwen4_edge", "deepseek", "deepseek_v2", "deepseek-v2",
-        "deepseek_v3", "deepseek-v3", "deepseek_v4", "deepseek-v4", "deepseek_v41", "deepseek-v4.1", "gigachat4", "gigachat-4", "gigachat_4", "gigachat3_5_omni", "gigachat-3.5-omni", "gigachat3_5", "glm4", "glm4_moe", "glm4_moe_lite", "glm_ocr", "lfm2", "lfm2_moe", "lfm2_vl",
+        "deepseek_v3", "deepseek-v3", "deepseek_v32", "deepseek-v3.2", "deepseek_v4", "deepseek-v4", "deepseek_v41", "deepseek-v4.1", "kimi_k2", "kimi-k2", "kimi_k3", "kimi-k3", "hy4", "tencent_hy4", "tencent-hy4", "llama4", "llama4_text", "llama-4", "gigachat4", "gigachat-4", "gigachat_4", "gigachat3_5_omni", "gigachat-3.5-omni", "gigachat3_5", "glm4", "glm4_moe", "glm4_moe_lite", "glm5", "glm_5", "glm-5", "glm_ocr", "lfm2", "lfm2_moe", "lfm2_vl",
         "lumine2", "lumine_2", "lumine2_en",
         "lfm2-vl", "lfm3", "lfm-3", "lfm3_moe", "lfm-3-moe", "lfm3_vl", "lfm3-vl", "lfm3_audio", "lfm3-audio",
         "lfm3_omni", "lfm3-omni", "mimo", "mimo_v2_flash", "mimo-v2-flash", "minimax", "minimax_m1", "minimax-m1",

@@ -78,6 +78,9 @@ struct ModelCapabilitiesRemediationTests {
             + MirageModel.supportedModelTypes
             + LTX25AVDiTModel.supportedModelTypes
             + Ideogram46Model.supportedModelTypes
+            + KimiK2Model.supportedModelTypes
+            + Llama4Configuration.supportedModelTypes
+            + FrontierSparseMoEConfiguration.supportedModelTypes
         return Set(base.map { $0.lowercased() })
     }
 

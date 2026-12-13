@@ -93,6 +93,7 @@ extension MLXInferenceEngine {
         await GigaChat4Model.registerAliases()
         await GigaChat35OmniModel.registerAliases()
         await DeepseekV4Model.registerAliases()
+        await Llama4Model.registerAliases(); await KimiK2Model.registerAliases(); await FrontierSparseMoEModel.registerAliases()
         await ErgoModel.registerAliases()
         await MirageModel.registerAliases()
         await ThetaModel.registerAliases()
