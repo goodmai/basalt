@@ -51,9 +51,10 @@ extension MLXInferenceEngine {
             }
             let bundle = SharedALoRAExtractor.extract(from: weights, name: name)
             let isCoDesign = (weights is SoftPromptAdapterContainer) || (weights is MAMAndUniPELTContainer)
+            let adapterSHA = AdapterContentDigest.directorySHA256(at: directory)
             served[name] = ServedAdapter(
                 weights: weights,
-                namespace: "\(name)@\(PromptCacheDiskStore.fingerprint(modelDirectory: directory))",
+                namespace: AdapterContentDigest.namespaceTag(name: name, sha256: adapterSHA),
                 sharedALoRA: bundle,
                 usesCoDesignRuntime: isCoDesign)
         }

@@ -527,6 +527,24 @@ extension PromptCacheTree {
         }
     }
 
+    mutating func splitNodeForPin(_ node: PromptCacheNode, at count: Int) -> PromptCacheNode {
+        split(node, at: count)
+    }
+
+    @discardableResult
+    mutating func purgeUnpinnedLeaves(under subtree: PromptCacheNode) -> ByteCount {
+        let before = byteCount
+        while let leaf = Self.firstUnpinnedLeaf(under: subtree) {
+            let leafBytes = leaf.bytes
+            snapshotByteCount -= leaf.snapshot?.bytes ?? 0
+            remove(leaf)
+            byteCount -= leafBytes
+            evictions += 1
+            if leaf === subtree { break }
+        }
+        return before - byteCount
+    }
+
     mutating func revokeHit() {
         guard hits > 0 else { return }
         hits -= 1
