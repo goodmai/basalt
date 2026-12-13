@@ -21,7 +21,7 @@
 📖 **专题论文 6：** [2026 年 12 月前沿文摘 — 亚三次方 Prefill、稀疏注意力、封装 KV 与安全 MoE 路由](docs/monograph/frontier-dec2026.zh.md)，作者 Aleksei Boklag，提供 12 种语言版本（[全部版本](docs/monograph/README.md)） · 清单 [#1329](https://github.com/goodmai/basalt/issues/1329)
 
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Release v0.18.1](https://img.shields.io/badge/release-v0.18.1-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.18.1)
+[![Release v0.19.0](https://img.shields.io/badge/release-v0.19.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.19.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Security Audit](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)

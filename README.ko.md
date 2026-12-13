@@ -21,7 +21,7 @@
 📖 **모노그래프 6:** Aleksei Boklag 저 [2026년 12월 프런티어 다이제스트 — 서브큐빅 프리필, 희소 어텐션, 봉인 KV 및 안전 MoE 라우팅](docs/monograph/frontier-dec2026.ko.md), 12개 언어 지원([전체 보기](docs/monograph/README.md)) · 체크리스트 [#1329](https://github.com/goodmai/basalt/issues/1329)
 
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Release v0.18.1](https://img.shields.io/badge/release-v0.18.1-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.18.1)
+[![Release v0.19.0](https://img.shields.io/badge/release-v0.19.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.19.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Security Audit](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)

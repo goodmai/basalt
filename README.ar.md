@@ -21,7 +21,7 @@
 📖 **الدراسة البحثية 6:** [موجز الطليعة لشهر ديسمبر 2026 — التعبئة المسبقة دون التكعيبية، والانتباه المتناثر، وKV المختوم، وتوجيه MoE الآمن](docs/monograph/frontier-dec2026.ar.md) بقلم Aleksei Boklag، بـ 12 لغة ([الكل](docs/monograph/README.md)) · قائمة التحقق [#1329](https://github.com/goodmai/basalt/issues/1329)
 
 [![الموقع الإلكتروني](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![الإصدار v0.18.1](https://img.shields.io/badge/release-v0.18.1-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.18.1)
+[![الإصدار v0.19.0](https://img.shields.io/badge/release-v0.19.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.19.0)
 [![إصدار CI](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![التدقيق الأمني](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![الترخيص: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)

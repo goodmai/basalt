@@ -6,7 +6,7 @@
 
 **Автор:** Алексей Боклаг (Aleksei Boklag)  
 **Том:** III из 3 · **Формат печати:** Amazon KDP `6" × 9"` (152.4 × 228.6 мм) + EPUB3  
-**Зафиксированный коммит кода:** [`613d2a9ab10865187bce6dc77d709747a6d1633c`](https://github.com/goodmai/basalt/tree/613d2a9ab10865187bce6dc77d709747a6d1633c)  
+**Зафиксированный коммит кода:** [`35d7015545b5e6f3368c434543b4010fb5dfa478`](https://github.com/goodmai/basalt/tree/35d7015545b5e6f3368c434543b4010fb5dfa478)  
 **Оценка объёма (6"×9"):** ~88 стр. (18,634 слов, 0 формульных изображений)  
 **Толщина корешка (KDP):** белая бумага `55 lb` — **0.198 in** (5.03 мм) · кремовая `55 lb` — **0.22 in** (5.59 мм)  
 **Размер полной обложки с вылетами (белая бумага):** `12.448 × 9.25 in`  
@@ -29,6 +29,6 @@
 - **Обрезной формат (Trim):** `6.0 × 9.0 in` (152.4 × 228.6 мм), вылеты под обрез (bleed): `0.125 in`.
 - **Поля разворота:** внутреннее (gutter) `0.5 in`, внешнее `0.5 in`, верх/низ `0.75 in`.
 - **Ключевые Swift-модули тома:** `BasaltInference`, `BasaltCore`, `BasaltServer`, `BasaltEnvs`, `BasaltSolver`, `BasaltSolverMLX`, `BasaltAppCore`, `BasaltApp`.
-- **Экспорт тома в KDP EPUB3 / Print PDF:** `python3 scripts/build_book_ru.py --kdp-export --out-dir /tmp/kdp-evolution-of-ai` (см. [`scripts/build_book_ru.py`](https://github.com/goodmai/basalt/blob/613d2a9ab10865187bce6dc77d709747a6d1633c/scripts/build_book_ru.py#L1-L75)).
+- **Экспорт тома в KDP EPUB3 / Print PDF:** `python3 scripts/build_book_ru.py --kdp-export --out-dir /tmp/kdp-evolution-of-ai` (см. [`scripts/build_book_ru.py`](https://github.com/goodmai/basalt/blob/35d7015545b5e6f3368c434543b4010fb5dfa478/scripts/build_book_ru.py#L1-L75)).
 
 > **Серия «Эволюция ИИ»** · [← Том II](../vol2/README.md) · [Хаб серии](../README.md) · [Сводный указатель серии](03-master-module-and-listing-index.md)
