@@ -1,0 +1,85 @@
+name: Grammar & Constrained Decoding Tests
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'Sources/BasaltCore/**Grammar**'
+      - 'Sources/BasaltCore/**JSONSchema**'
+      - 'Sources/BasaltInference/**Grammar**'
+      - 'Sources/BasaltInference/**FactFSM**'
+      - 'Tests/BasaltTests/**Grammar**'
+      - 'Tests/BasaltTests/JumpForwardPrefillTests.swift'
+      - 'Tests/BasaltTests/FactFSMTests.swift'
+      - '.github/workflows/test-xgrammar.yml'
+  schedule:
+    - cron: '30 3 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: test-xgrammar-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  xgrammar:
+    name: Grammar & Structured Output Gate
+    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false)
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 30
+    env:
+      SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH: 6
+    steps:
+      - name: Claim GPU on agent bus
+        id: claim-gpu
+        env:
+          AGENT_NAME: ci-xgrammar-${{ github.run_id }}
+          BUS_REF: ${{ github.ref_name }}
+        run: |
+          BUS="$HOME/Library/Application Support/basalt-agents/bin/bus"
+          [ -x "$BUS" ] || BUS="/private/tmp/basalt-agents/bus/bus"
+          if [ -x "$BUS" ]; then
+            while true; do
+              set +e
+              "$BUS" gpu claim "CI xgrammar $BUS_REF (run ${GITHUB_RUN_ID})" --minutes 30 --ref "$BUS_REF"
+              RC=$?
+              set -e
+              if [ "$RC" -eq 0 ]; then
+                break
+              elif [ "$RC" -eq 2 ]; then
+                sleep 15
+              else
+                exit "$RC"
+              fi
+            done
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: false
+
+      - name: Configure Swift toolchain
+        uses: ./.github/actions/xcode-toolchain
+
+      - name: Build tests
+        run: swift build --build-tests -Xswiftc -warnings-as-errors
+
+      - name: MLX Metal kernels
+        uses: ./.github/actions/mlx-metallib
+
+      - name: Run grammar & structured decoding suites
+        run: swift test --skip-build --parallel --filter 'GrammarFormatTests|HybridSpeculativeGrammarTests|Qwen3NextXMLGrammarTests|JumpForwardPrefillTests|FactFSMTests'
+
+      - name: Release GPU on agent bus
+        if: always() && steps.claim-gpu.outcome == 'success'
+        env:
+          AGENT_NAME: ci-xgrammar-${{ github.run_id }}
+        run: |
+          BUS="$HOME/Library/Application Support/basalt-agents/bin/bus"
+          [ -x "$BUS" ] || BUS="/private/tmp/basalt-agents/bus/bus"
+          if [ -x "$BUS" ]; then
+            "$BUS" gpu release || true
+          fi

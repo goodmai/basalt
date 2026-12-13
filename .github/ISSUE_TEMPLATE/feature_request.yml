@@ -1,0 +1,44 @@
+name: Feature Request
+description: Propose a new model architecture, quantization format, kernel optimization, CLI/REST/MCP capability, or UI enhancement.
+title: "[feat] "
+labels:
+  - enhancement
+  - needs-triage
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Propose a concrete capability or improvement for **Basalt**. Please describe the problem first, identify all affected surfaces (`CLI`, `REST`, `MCP`, `Compose`, `BasaltMac`), and note objective acceptance criteria.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement & Motivation
+      description: What workflow is blocked, slow, or missing today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design & Affected Surfaces
+      description: Outline the desired behavior, flags/endpoints/UI touchpoints, and any compatibility constraints
+    validations:
+      required: true
+
+  - type: input
+    id: target_models_hw
+    attributes:
+      label: Target Models & Apple Silicon Hardware
+      description: Example Hugging Face models, quantizations, and Mac RAM tiers this benefits
+      placeholder: "Qwen3.5-9B / Gemma-4-26B on 24 GB M4 Pro"
+    validations:
+      required: false
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered & Verification Plan
+      description: Existing flags, upstream primitives, or how success should be measured (parity tests, tok/s, memory)
+    validations:
+      required: false

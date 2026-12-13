@@ -1,0 +1,100 @@
+name: Bug Report
+description: Report a reproducible crash, incorrect output, memory regression, or API/CLI bug in Basalt.
+title: "[bug] "
+labels:
+  - bug
+  - needs-triage
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug in **Basalt**. Please fill in all required fields below so maintainers can reproduce the issue on Apple Silicon without back-and-forth. For Q&A or general usage questions, use GitHub Discussions.
+
+  - type: input
+    id: basalt_version
+    attributes:
+      label: Basalt Version / Commit SHA
+      description: Output of `basalt --version` or `git rev-parse --short HEAD`
+      placeholder: "v0.19.0 (fa434924)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: Install Method
+      options:
+        - DMG / BasaltMac.app
+        - Homebrew (brew install basalt)
+        - Built from source (swift build)
+        - GitHub Release tarball
+    validations:
+      required: true
+
+  - type: input
+    id: macos_version
+    attributes:
+      label: macOS Version
+      description: Output of `sw_vers -productVersion` and build number
+      placeholder: "macOS 27.0 (Xcode 27 / Swift 6.4)"
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: Mac Chip & Unified Memory
+      description: Apple Silicon chip model and total unified RAM
+      placeholder: "M4 Pro, 24 GB UMA"
+    validations:
+      required: true
+
+  - type: input
+    id: model_quant
+    attributes:
+      label: Model Repo & Quantization
+      description: Exact Hugging Face repo ID or local format, bit-width, and revision (or N/A if CLI/UI only)
+      placeholder: "mlx-community/gemma-4-12B-it-qat-4bit (main)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro_steps
+    attributes:
+      label: Reproduction Steps & Exact Command
+      description: Minimal steps and exact CLI / REST request needed to trigger the bug
+      placeholder: |
+        1. Run `basalt serve --model ...`
+        2. Send `curl http://127.0.0.1:8080/v1/chat/completions ...`
+        3. Observe crash / wrong output
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_vs_actual
+    attributes:
+      label: Expected vs Actual Behavior
+      description: Describe what you expected to happen and what actually happened
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs & Telemetry
+      description: Paste relevant lines from `basalt explain`, server logs (`logs/`), `/api/v1/stats`, or macOS crash reports (redact any API keys or tokens).
+      render: text
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-Submission Checks
+      options:
+        - label: I tested on the latest Basalt release or `main` commit
+          required: true
+        - label: I searched existing open and closed issues for duplicates
+          required: true
+        - label: I redacted all secrets, API keys, and tokens from pasted logs
+          required: true
