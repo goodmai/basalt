@@ -13,8 +13,12 @@ extension ModelsController {
         let plan = preset.plan(budgetBytes: await SystemProfiler().detectResources().gpuMemory, power: PowerSource.current(), memory: memory)
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
-        var buffer = ByteBuffer()
-        buffer.writeBytes((try? encoder.encode(plan)) ?? Data())
-        return Response(status: .ok, headers: [.contentType: "application/json"], body: ResponseBody(byteBuffer: buffer))
+        do {
+            var buffer = ByteBuffer()
+            try buffer.writeBytes(encoder.encode(plan))
+            return Response(status: .ok, headers: [.contentType: "application/json"], body: ResponseBody(byteBuffer: buffer))
+        } catch {
+            return ProviderErrorResponse.response(status: .internalServerError, message: "Failed to encode preset plan.", shape: .openAI)
+        }
     }
 }

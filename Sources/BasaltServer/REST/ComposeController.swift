@@ -104,8 +104,12 @@ struct ComposeController: Sendable {
     static func json(_ value: some Encodable) -> Response {
         let encoder = JSONEncoder()
         (encoder.dateEncodingStrategy, encoder.outputFormatting) = (.iso8601, [.sortedKeys])
-        var buffer = ByteBuffer()
-        buffer.writeBytes((try? encoder.encode(value)) ?? Data())
-        return Response(status: .ok, headers: [.contentType: "application/json"], body: ResponseBody(byteBuffer: buffer))
+        do {
+            var buffer = ByteBuffer()
+            try buffer.writeBytes(encoder.encode(value))
+            return Response(status: .ok, headers: [.contentType: "application/json"], body: ResponseBody(byteBuffer: buffer))
+        } catch {
+            return ProviderErrorResponse.response(status: .internalServerError, message: "Failed to encode JSON response.", shape: .native)
+        }
     }
 }

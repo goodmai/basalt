@@ -66,9 +66,9 @@ enum Llama4Checkpoint {
                     if part == "weight", arr.ndim == 3, arr.dim(1) == config.hiddenSize, arr.dim(2) == config.intermediateSize * 2 {
                         arr = arr.swappedAxes(-1, -2)
                     }
-                    let mid = arr.dim(-2) / 2
-                    out["\(switchPrefix).gate_proj.\(part)"] = arr[.ellipsis, ..<mid, 0...]
-                    out["\(switchPrefix).up_proj.\(part)"] = arr[.ellipsis, mid..., 0...]
+                    let (gate, up) = DeepseekV4Checkpoint.splitGateUp(arr, part: part)
+                    out["\(switchPrefix).gate_proj.\(part)"] = gate
+                    out["\(switchPrefix).up_proj.\(part)"] = up
                 }
             }
         }

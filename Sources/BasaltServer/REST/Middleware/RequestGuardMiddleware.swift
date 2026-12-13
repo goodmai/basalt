@@ -11,7 +11,10 @@ public struct RequestGuardMiddleware: RouterMiddleware {
     private static let secFetchSiteField = HTTPField.Name("Sec-Fetch-Site")!
 
     private static let privilegedLocalPrefixes: [String] = [
-        "/admin", "/mcp", "/v1/mcp", "/v1/audio/duplex", "/v1/xray", "/v1/graphql",
+        "/admin", "/mcp", "/v1/mcp", "/api/v1/mcp",
+        "/v1/audio/duplex", "/api/v1/audio/duplex",
+        "/v1/xray", "/api/v1/xray",
+        "/v1/graphql", "/api/v1/graphql",
     ]
 
     static func isPrivilegedLocalPath(_ path: String) -> Bool {

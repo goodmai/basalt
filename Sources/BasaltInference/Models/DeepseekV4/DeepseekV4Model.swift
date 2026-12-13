@@ -557,19 +557,24 @@ enum DeepseekV4Checkpoint {
         }
     }
 
+    static func splitGateUp(_ arr: MLXArray, part: String) -> (gate: MLXArray, up: MLXArray) {
+        if (part == "global_scale" && arr.ndim < 3) || arr.ndim < 2 { return (arr, arr) }
+        if arr.ndim == 2 {
+            let mid = arr.dim(-1) / 2
+            return (arr[.ellipsis, ..<mid], arr[.ellipsis, mid...])
+        }
+        let mid = arr.dim(-2) / 2
+        return (arr[.ellipsis, ..<mid, 0...], arr[.ellipsis, mid..., 0...])
+    }
+
     private static func assignFusedExpert(_ arr: MLXArray, key: String, part: String, switchPrefix: String, into out: inout [String: MLXArray]) {
         if key == "down_proj" {
             out["\(switchPrefix).down_proj.\(part)"] = arr
             return
         }
-        if part == "global_scale" && arr.ndim < 3 {
-            out["\(switchPrefix).gate_proj.\(part)"] = arr
-            out["\(switchPrefix).up_proj.\(part)"] = arr
-        } else {
-            let mid = arr.dim(-2) / 2
-            out["\(switchPrefix).gate_proj.\(part)"] = arr[.ellipsis, ..<mid, 0...]
-            out["\(switchPrefix).up_proj.\(part)"] = arr[.ellipsis, mid..., 0...]
-        }
+        let (gate, up) = splitGateUp(arr, part: part)
+        out["\(switchPrefix).gate_proj.\(part)"] = gate
+        out["\(switchPrefix).up_proj.\(part)"] = up
     }
 
     private static func moveOrStackExperts(_ out: inout [String: MLXArray], expertsPrefix: String, switchPrefix: String, count: Int) {

@@ -66,9 +66,9 @@ enum FrontierSparseMoECheckpoint {
                 if key == "down_proj" {
                     out["\(sw).down_proj.\(part)"] = arr
                 } else {
-                    let mid = arr.dim(-2) / 2
-                    out["\(sw).gate_proj.\(part)"] = arr[.ellipsis, ..<mid, 0...]
-                    out["\(sw).up_proj.\(part)"] = arr[.ellipsis, mid..., 0...]
+                    let (gate, up) = DeepseekV4Checkpoint.splitGateUp(arr, part: part)
+                    out["\(sw).gate_proj.\(part)"] = gate
+                    out["\(sw).up_proj.\(part)"] = up
                 }
             }
         }
