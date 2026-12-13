@@ -72,7 +72,9 @@ public enum ModelFamilyAliases {
 
     private static func registerFastWeightModels() async {
         let registry = LLMTypeRegistry.shared
-        await registry.registerModelType(TTTModel.modelType) { data in try TTTModel(configurationData: data) }
+        for type in TTTModel.supportedModelTypes {
+            await registry.registerModelType(type) { data in try TTTModel(configurationData: data) }
+        }
         for type in TitansModel.modelTypes {
             await registry.registerModelType(type) { data in try TitansModel(configurationData: data) }
         }
@@ -278,7 +280,7 @@ struct ModelCapabilities: Equatable, Sendable {
             ([RWKV7Model.modelType, XLSTMModel.modelType, RetNetModel.modelType], rwkv7),
             (Mamba3Model.supportedModelTypes + ["mamba2", "qwen3_next"], mamba3),
             (GatedDeltaNet2Model.supportedModelTypes, ModelCapabilities(verified: [.batchedDecode, .promptCacheReuse, .grammarJumpForward])),
-            ([TTTModel.modelType] + TitansModel.modelTypes + LaCTModel.modelTypes, rwkv7),
+            (TTTModel.supportedModelTypes + TitansModel.modelTypes + LaCTModel.modelTypes, rwkv7),
             (Inkling2Model.modelTypes, ModelCapabilities(verified: [.speculativeLookup, .mtp, .promptCacheReuse, .grammarJumpForward])),
             ([PaddleOCRVL.modelType, DeepSeekOCR.modelType, DeepSeekOCR2.modelType, "gemma2", "apertus", "bitnet", "bitnet_b1_58", "bitnet-b1.58", "glm4_moe_lite"], attentionNoKV),
             (["baichuan_m1"], ModelCapabilities(verified: [.grammarJumpForward])),

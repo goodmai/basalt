@@ -98,6 +98,6 @@ public final class XLSTMLayerCache: KVCache {
     }
 
     private static func detach(_ tensor: MLXArray) -> MLXArray {
-        tensor[.ellipsis] + MLXArray(Float(0)).asType(tensor.dtype)
+        stopGradient(contiguous(tensor))
     }
 }

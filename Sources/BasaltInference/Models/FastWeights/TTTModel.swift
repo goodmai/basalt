@@ -235,7 +235,12 @@ final class TTTSequenceMixer: Module {
         }
     }
 
-    func callAsFunction(_ x: MLXArray, cache: FastWeightLayerCache?) -> MLXArray {
+    func callAsFunction(
+        _ x: MLXArray,
+        cache: FastWeightLayerCache?,
+        layerIdx: Int = 0,
+        probe: (any ForwardProbe)? = nil
+    ) -> MLXArray {
         let (batch, length, hidden) = (x.dim(0), x.dim(1), x.dim(2))
         guard length > 0 else { return MLXArray.zeros([batch, 0, hidden], dtype: x.dtype) }
         let (q, k, v) = projectQKV(x, cache: cache)
@@ -268,7 +273,9 @@ final class TTTSequenceMixer: Module {
         }
         state.commit(to: cache, variant: config.variant)
         cache?.advance(tokens: length, nextStepInChunk: nextStep)
-        let merged = concatenated(outputs, axis: 2).transposed(0, 2, 1, 3).reshaped(batch, length, hidden).asType(x.dtype)
+        let rawHeads = concatenated(outputs, axis: 2)
+        let probedHeads = probe.map { Qwen4ForwardProbe.applyHeadMask(rawHeads, layerIdx: layerIdx, probe: $0) } ?? rawHeads
+        let merged = probedHeads.transposed(0, 2, 1, 3).reshaped(batch, length, hidden).asType(x.dtype)
         let normedOut = postNorm(merged)
         let gated = gProj.map { geluApproximate($0(x)) * normedOut } ?? normedOut
         return oProj(gated)
@@ -307,8 +314,13 @@ final class TTTBlock: Module {
         _mlp.wrappedValue = FastWeightSwiGLUMLP(hiddenSize: config.hiddenSize, intermediateSize: config.intermediateSize)
     }
 
-    func callAsFunction(_ x: MLXArray, cache: FastWeightLayerCache?) -> MLXArray {
-        let h = x + mixer(seqNorm(x), cache: cache)
+    func callAsFunction(
+        _ x: MLXArray,
+        cache: FastWeightLayerCache?,
+        layerIdx: Int = 0,
+        probe: (any ForwardProbe)? = nil
+    ) -> MLXArray {
+        let h = x + mixer(seqNorm(x), cache: cache, layerIdx: layerIdx, probe: probe)
         return h + mlp(ffnNorm(h))
     }
 }
@@ -324,19 +336,24 @@ final class TTTModelInner: Module {
         _norm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
     }
 
-    func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+    func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?, probe: (any ForwardProbe)? = nil) -> MLXArray {
         var h = embedTokens(inputs)
         for (index, layer) in layers.enumerated() {
             let layerCache = cache.flatMap { index < $0.count ? ($0[index] as? FastWeightLayerCache) : nil }
-            h = layer(h, cache: layerCache)
+            h = layer(h, cache: layerCache, layerIdx: index, probe: probe)
+            if let probe {
+                h = probe.residual(layer: index, h)
+            }
         }
         return norm(h)
     }
 }
 
-public final class TTTModel: Module, LLMModel, LoRAModel {
+public final class TTTModel: Module, LLMModel, KVCacheDimensionProvider, LoRAModel, BasaltProbableModel {
     public static let modelType = "ttt"
+    public static let supportedModelTypes = ["ttt", "ttt_linear", "ttt_mlp"]
     public let vocabularySize: Int
+    public let kvHeads: [Int]
     public let configuration: TTTConfiguration
     @ModuleInfo(key: "model") var model: TTTModelInner
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
@@ -344,6 +361,7 @@ public final class TTTModel: Module, LLMModel, LoRAModel {
     public init(_ config: TTTConfiguration) {
         self.configuration = config
         self.vocabularySize = config.vocabSize
+        self.kvHeads = Array(repeating: config.numAttentionHeads, count: config.numHiddenLayers)
         _model.wrappedValue = TTTModelInner(config)
         if !config.tieWordEmbeddings {
             _lmHead.wrappedValue = Linear(config.hiddenSize, config.vocabSize, bias: false)
@@ -355,7 +373,11 @@ public final class TTTModel: Module, LLMModel, LoRAModel {
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-        let hidden = model(inputs, cache: cache)
+        forwardWithProbe(inputs, cache: cache, probe: currentBasaltForwardProbe)
+    }
+
+    package func forwardWithProbe(_ inputs: MLXArray, cache: [KVCache]?, probe: (any ForwardProbe)?) -> MLXArray {
+        let hidden = model(inputs, cache: cache, probe: probe ?? currentBasaltForwardProbe)
         return lmHead.map { $0(hidden) } ?? model.embedTokens.asLinear(hidden)
     }
 
@@ -369,12 +391,15 @@ public final class TTTModel: Module, LLMModel, LoRAModel {
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
-        TTTCheckpoint.sanitize(weights, config: configuration)
+        let mapped = TTTCheckpoint.sanitize(weights, config: configuration)
+        FlintModel.quantizeModulesMatchingPackedWeights(in: self, weights: mapped)
+        return mapped
     }
 }
 
 enum TTTCheckpoint {
     private static let infixReplacements: [(String, String)] = [
+        ("model.embeddings.", "model.embed_tokens."),
         (".input_layernorm.", ".seq_norm."),
         (".post_attention_layernorm.", ".ffn_norm."),
         (".self_attn.", ".seq_modeling_block."),
@@ -411,15 +436,26 @@ enum TTTCheckpoint {
         return out
     }
 
+    private static let ignoredSuffixes = [".token_idx", ".learnable_token_idx"]
+    private static let convSubstrings = [".conv_q.", ".conv_k."]
+    private static let mlpSuffixes = [".W2", ".b2", ".w2_init", ".b2_init"]
+
     private static func shouldDrop(_ key: String, config: TTTConfiguration) -> Bool {
-        if config.tieWordEmbeddings && key.hasPrefix("lm_head.") { return true }
-        if key.contains("rotary_emb.inv_freq") || key.hasSuffix(".token_idx") || key.hasSuffix(".learnable_token_idx") {
+        if (config.tieWordEmbeddings && key.hasPrefix("lm_head.")) || key.contains("rotary_emb.inv_freq") {
             return true
         }
-        if config.convKernel <= 1 && (key.contains(".conv_q.") || key.contains(".conv_k.")) { return true }
-        if !config.useGate && key.contains(".g_proj.") { return true }
-        if config.shareQK && key.contains(".k_proj.") { return true }
-        return false
+        if ignoredSuffixes.contains(where: key.hasSuffix) {
+            return true
+        }
+        if config.convKernel <= 1, convSubstrings.contains(where: key.contains) {
+            return true
+        }
+        if config.variant == .linear, mlpSuffixes.contains(where: key.hasSuffix) {
+            return true
+        }
+        let gatedDrop = !config.useGate && key.contains(".g_proj.")
+        let sharedDrop = config.shareQK && key.contains(".k_proj.")
+        return gatedDrop || sharedDrop || TitansCheckpoint.isOutOfRangeLayer(key, limit: config.numHiddenLayers)
     }
 
     private static func normalizeTensor(_ value: MLXArray, key: String, config: TTTConfiguration) -> MLXArray {

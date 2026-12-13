@@ -59,7 +59,12 @@ final class MLSTMLayer: Module {
         _outProj.wrappedValue = Linear(config.vDim, d, bias: config.useBias)
     }
 
-    func callAsFunction(_ x: MLXArray, cache: XLSTMLayerCache?) -> MLXArray {
+    func callAsFunction(
+        _ x: MLXArray,
+        cache: XLSTMLayerCache?,
+        layerIdx: Int = 0,
+        probe: (any ForwardProbe)? = nil
+    ) -> MLXArray {
         let (b, l) = (x.dim(0), x.dim(1))
         guard l > 0 else { return MLXArray.zeros(like: x) }
         let proj = project(x)
@@ -74,7 +79,8 @@ final class MLSTMLayer: Module {
             nil
         }
         let inputs = MLSTMInputs(q: q, k: k, v: v, iGate: iPreact, fGate: fPreact)
-        let (h, nextState) = XLSTMOps.mlstmForward(inputs, state: initial, chunkSize: chunkSize, eps: eps)
+        let (rawH, nextState) = XLSTMOps.mlstmForward(inputs, state: initial, chunkSize: chunkSize, eps: eps)
+        let h = probe.map { Qwen4ForwardProbe.applyHeadMask(rawH, layerIdx: layerIdx, probe: $0) } ?? rawH
         if let cache {
             cache.cState = nextState.c
             cache.nState = nextState.n
@@ -148,7 +154,12 @@ final class SLSTMLayer: Module {
         _outProj.wrappedValue = Linear(d, d, bias: config.useBias)
     }
 
-    func callAsFunction(_ x: MLXArray, cache: XLSTMLayerCache?) -> MLXArray {
+    func callAsFunction(
+        _ x: MLXArray,
+        cache: XLSTMLayerCache?,
+        layerIdx: Int = 0,
+        probe: (any ForwardProbe)? = nil
+    ) -> MLXArray {
         let (b, l) = (x.dim(0), x.dim(1))
         guard l > 0 else { return MLXArray.zeros(like: x) }
         let inputs = SLSTMInputs(
@@ -164,7 +175,10 @@ final class SLSTMLayer: Module {
         } else {
             nil
         }
-        let (hOut, nextState) = XLSTMOps.slstmRecurrence(inputs, weights: weights, state: initial, config: config)
+        let (rawOut, nextState) = XLSTMOps.slstmRecurrence(inputs, weights: weights, state: initial, config: config)
+        let hOut = probe.map {
+            Qwen4ForwardProbe.applyHeadMask(rawOut.transposed(0, 2, 1, 3), layerIdx: layerIdx, probe: $0).transposed(0, 2, 1, 3)
+        } ?? rawOut
         if let cache {
             cache.cState = nextState.c
             cache.nState = nextState.n
@@ -247,14 +261,19 @@ final class XLSTMBlock: Module {
         _ffn.wrappedValue = XLSTMFFN(config)
     }
 
-    func callAsFunction(_ x: MLXArray, cache: XLSTMLayerCache?) -> MLXArray {
+    func callAsFunction(
+        _ x: MLXArray,
+        cache: XLSTMLayerCache?,
+        layerIdx: Int = 0,
+        probe: (any ForwardProbe)? = nil
+    ) -> MLXArray {
         let recurrentOut: MLXArray
         if isSLSTM {
             guard let normSLSTM, let slstmLayer else { preconditionFailure("XLSTMBlock sLSTM layer not initialized") }
-            recurrentOut = slstmLayer(normSLSTM(x), cache: cache)
+            recurrentOut = slstmLayer(normSLSTM(x), cache: cache, layerIdx: layerIdx, probe: probe)
         } else {
             guard let normMLSTM, let mlstmLayer else { preconditionFailure("XLSTMBlock mLSTM layer not initialized") }
-            recurrentOut = mlstmLayer(normMLSTM(x), cache: cache)
+            recurrentOut = mlstmLayer(normMLSTM(x), cache: cache, layerIdx: layerIdx, probe: probe)
         }
         let h = x + recurrentOut
         let out = h + ffn(normFFN(h))
@@ -279,17 +298,20 @@ final class XLSTMBackbone: Module {
         }
     }
 
-    func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+    func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?, probe: (any ForwardProbe)? = nil) -> MLXArray {
         var h = embeddings(inputs)
         for (index, block) in blocks.enumerated() {
             let layerCache = cache.flatMap { index < $0.count ? ($0[index] as? XLSTMLayerCache) : nil }
-            h = block(h, cache: layerCache)
+            h = block(h, cache: layerCache, layerIdx: index, probe: probe)
+            if let probe {
+                h = probe.residual(layer: index, h)
+            }
         }
         return outNorm.map { $0(h) } ?? h
     }
 }
 
-public final class XLSTMModel: Module, LLMModel, KVCacheDimensionProvider {
+public final class XLSTMModel: Module, LLMModel, KVCacheDimensionProvider, LoRAModel, BasaltProbableModel {
     public static let modelType = "xlstm"
     public let vocabularySize: Int
     public let kvHeads: [Int]
@@ -312,7 +334,11 @@ public final class XLSTMModel: Module, LLMModel, KVCacheDimensionProvider {
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-        let hidden = backbone(inputs, cache: cache)
+        forwardWithProbe(inputs, cache: cache, probe: currentBasaltForwardProbe)
+    }
+
+    package func forwardWithProbe(_ inputs: MLXArray, cache: [KVCache]?, probe: (any ForwardProbe)?) -> MLXArray {
+        let hidden = backbone(inputs, cache: cache, probe: probe ?? currentBasaltForwardProbe)
         let raw = lmHead.map { $0(hidden) } ?? backbone.embeddings.asLinear(hidden)
         guard let cap = configuration.outputLogitSoftCap else { return raw }
         return XLSTMOps.softCap(raw.asType(.float32), cap: cap)
@@ -327,7 +353,9 @@ public final class XLSTMModel: Module, LLMModel, KVCacheDimensionProvider {
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
-        XLSTMCheckpoint.sanitize(weights, config: configuration)
+        let mapped = XLSTMCheckpoint.sanitize(weights, config: configuration)
+        FlintModel.quantizeModulesMatchingPackedWeights(in: self, weights: mapped)
+        return mapped
     }
 }
 
@@ -377,13 +405,15 @@ enum XLSTMCheckpoint {
             && (Int(parts[2]).map { $0 >= config.numHiddenLayers } ?? false)
     }
 
+    private static let linearSuffixes = ["weight", "bias", "scales", "biases"]
+
     private static func splitFusedWeights(_ out: inout [String: MLXArray], config: XLSTMConfiguration) {
         for layer in 0 ..< config.numHiddenLayers {
             if !config.isSLSTM(layer: layer) {
                 splitMLSTMFused(&out, prefix: "backbone.blocks.\(layer).mlstm_layer.", config: config)
             }
             let fPrefix = "backbone.blocks.\(layer).ffn."
-            for suffix in ["weight", "bias"] {
+            for suffix in linearSuffixes {
                 let key = fPrefix + "proj_up_gate_z." + suffix
                 if let ffnFused = out[key], ffnFused.dim(0) == 2 * config.ffnHiddenDim {
                     out[key] = nil
@@ -396,7 +426,7 @@ enum XLSTMCheckpoint {
 
     private static func splitMLSTMFused(_ out: inout [String: MLXArray], prefix: String, config: XLSTMConfiguration) {
         let (q, v, h) = (config.qkDim, config.vDim, config.numHeads)
-        for suffix in ["weight", "bias"] {
+        for suffix in linearSuffixes {
             let qkvoKey = prefix + "qkv_opreact." + suffix
             let qkvKey = prefix + "qkv." + suffix
             if let qkvo = out[qkvoKey], qkvo.dim(0) == 2 * q + 2 * v {
@@ -424,7 +454,7 @@ enum XLSTMCheckpoint {
         for layer in 0 ..< config.numHiddenLayers {
             let mPrefix = "backbone.blocks.\(layer).mlstm_layer."
             let fPrefix = "backbone.blocks.\(layer).ffn."
-            for suffix in ["weight", "bias"] {
+            for suffix in linearSuffixes {
                 if !config.isSLSTM(layer: layer) {
                     fuseGroup(&out, keys: ["q", "k", "v", "ogate_preact"].map { mPrefix + $0 + "." + suffix }, target: mPrefix + "qkv_opreact." + suffix)
                     fuseGroup(&out, keys: ["qkv", "ogate_preact"].map { mPrefix + $0 + "." + suffix }, target: mPrefix + "qkv_opreact." + suffix)

@@ -21,8 +21,13 @@ package final class Mamba3Block: Module {
         }
     }
 
-    package func callAsFunction(_ x: MLXArray, cache: ArraysCache?, useChunked: Bool = true) -> MLXArray {
-        var hidden = x + mixer(norm(x), cache: cache, useChunked: useChunked)
+    package func callAsFunction(
+        _ x: MLXArray,
+        cache: ArraysCache?,
+        useChunked: Bool = true,
+        probe: (any ForwardProbe)? = nil
+    ) -> MLXArray {
+        var hidden = x + mixer(norm(x), cache: cache, useChunked: useChunked, probe: probe)
         if let norm2, let mlp {
             hidden = hidden + mlp(norm2(hidden))
         }
@@ -41,17 +46,25 @@ public final class Mamba3ModelInner: Module {
         self._norm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
     }
 
-    public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil, useChunked: Bool = true) -> MLXArray {
+    public func callAsFunction(
+        _ inputs: MLXArray,
+        cache: [KVCache]? = nil,
+        useChunked: Bool = true,
+        probe: (any ForwardProbe)? = nil
+    ) -> MLXArray {
         var hidden = embedTokens(inputs)
         for (index, layer) in layers.enumerated() {
             let layerCache = cache.flatMap { index < $0.count ? ($0[index] as? ArraysCache) : nil }
-            hidden = layer(hidden, cache: layerCache, useChunked: useChunked)
+            hidden = layer(hidden, cache: layerCache, useChunked: useChunked, probe: probe)
+            if let probe {
+                hidden = probe.residual(layer: index, hidden)
+            }
         }
         return norm(hidden)
     }
 }
 
-public final class Mamba3Model: Module, LLMModel, KVCacheDimensionProvider, LoRAModel {
+public final class Mamba3Model: Module, LLMModel, KVCacheDimensionProvider, LoRAModel, BasaltProbableModel {
     public static let modelType = Mamba3Configuration.modelType
     public static let supportedModelTypes = Mamba3Configuration.supportedModelTypes
 
@@ -80,11 +93,19 @@ public final class Mamba3Model: Module, LLMModel, KVCacheDimensionProvider, LoRA
     public var loraLayers: [Module] { model.layers }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-        forward(inputs, cache: cache, useChunked: true)
+        forwardWithProbe(inputs, cache: cache, probe: currentBasaltForwardProbe)
+    }
+
+    package func forwardWithProbe(_ inputs: MLXArray, cache: [KVCache]?, probe: (any ForwardProbe)?) -> MLXArray {
+        let hidden = model(inputs, cache: cache, useChunked: true, probe: probe ?? currentBasaltForwardProbe)
+        if let lmHead {
+            return lmHead(hidden)
+        }
+        return model.embedTokens.asLinear(hidden)
     }
 
     package func forward(_ inputs: MLXArray, cache: [KVCache]?, useChunked: Bool) -> MLXArray {
-        let hidden = model(inputs, cache: cache, useChunked: useChunked)
+        let hidden = model(inputs, cache: cache, useChunked: useChunked, probe: currentBasaltForwardProbe)
         if let lmHead {
             return lmHead(hidden)
         }
@@ -109,10 +130,11 @@ enum Mamba3Checkpoint {
         for (rawKey, value) in weights {
             let key = canonicalKey(rawKey)
             guard !shouldDrop(key, config: config) else { continue }
-            if key.hasSuffix(".mlp.fc1.weight"), value.ndim == 2, value.dim(0) == 2 * config.intermediateSize {
-                let prefix = String(key.dropLast("fc1.weight".count))
-                out[prefix + "up_proj.weight"] = value[0 ..< config.intermediateSize, 0...]
-                out[prefix + "gate_proj.weight"] = value[config.intermediateSize..., 0...]
+            if let leaf = ["weight", "scales", "biases"].first(where: { key.hasSuffix(".mlp.fc1.\($0)") }),
+               value.ndim == 2, value.dim(0) == 2 * config.intermediateSize {
+                let prefix = String(key.dropLast("fc1.\(leaf)".count))
+                out[prefix + "up_proj." + leaf] = value[0 ..< config.intermediateSize, 0...]
+                out[prefix + "gate_proj." + leaf] = value[config.intermediateSize..., 0...]
                 continue
             }
             out[key] = normalizeShape(value, key: key, config: config)

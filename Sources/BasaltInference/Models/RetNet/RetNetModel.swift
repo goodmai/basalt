@@ -170,13 +170,19 @@ final class RetNetRetention: Module {
         _gNorm.wrappedValue = RMSNorm(dimensions: config.headVDim, eps: config.normEps)
     }
 
-    func callAsFunction(_ x: MLXArray, cache: RWKV7LayerCache?) -> MLXArray {
+    func callAsFunction(
+        _ x: MLXArray,
+        cache: RWKV7LayerCache?,
+        layerIdx: Int = 0,
+        probe: (any ForwardProbe)? = nil
+    ) -> MLXArray {
         let (b, l) = (x.dim(0), x.dim(1))
         let offset = cache?.offset ?? 0
         let q = rope(heads(qProj(x), headKDim), offset: offset) * scale
         let k = rope(heads(kProj(x), headKDim), offset: offset)
-        let (o, state) = RetNetOps.retention(
+        let (rawOut, state) = RetNetOps.retention(
             q: q, k: k, v: heads(vProj(x), headVDim), state: cache?.stateMatrix, logDecay: RetNetOps.logDecay(heads: numHeads))
+        let o = probe.map { Qwen4ForwardProbe.applyHeadMask(rawOut, layerIdx: layerIdx, probe: $0) } ?? rawOut
         cache?.stateMatrix = state
         cache?.advance(by: l)
         let g = gProj(x).reshaped(b, l, numHeads, headVDim).asType(.float32)
@@ -202,8 +208,13 @@ final class RetNetBlock: Module {
         _mlp.wrappedValue = Mamba3GatedMLP(hiddenSize: config.hiddenSize, intermediateSize: config.intermediateSize)
     }
 
-    func callAsFunction(_ x: MLXArray, cache: RWKV7LayerCache?) -> MLXArray {
-        let h = x + attn(attnNorm(x), cache: cache)
+    func callAsFunction(
+        _ x: MLXArray,
+        cache: RWKV7LayerCache?,
+        layerIdx: Int = 0,
+        probe: (any ForwardProbe)? = nil
+    ) -> MLXArray {
+        let h = x + attn(attnNorm(x), cache: cache, layerIdx: layerIdx, probe: probe)
         return h + mlp(mlpNorm(h))
     }
 }
@@ -219,24 +230,34 @@ final class RetNetModelInner: Module {
         _norm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.normEps)
     }
 
-    func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+    func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?, probe: (any ForwardProbe)? = nil) -> MLXArray {
         var h = embeddings(inputs)
         for (index, layer) in layers.enumerated() {
-            h = layer(h, cache: cache.flatMap { index < $0.count ? ($0[index] as? RWKV7LayerCache) : nil })
+            h = layer(
+                h,
+                cache: cache.flatMap { index < $0.count ? ($0[index] as? RWKV7LayerCache) : nil },
+                layerIdx: index,
+                probe: probe
+            )
+            if let probe {
+                h = probe.residual(layer: index, h)
+            }
         }
         return norm(h)
     }
 }
 
-public final class RetNetModel: Module, LLMModel {
+public final class RetNetModel: Module, LLMModel, KVCacheDimensionProvider, LoRAModel, BasaltProbableModel {
     public static let modelType = "retnet"
     public let vocabularySize: Int
+    public let kvHeads: [Int]
     public let configuration: RetNetConfiguration
     @ModuleInfo(key: "model") var model: RetNetModelInner
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
 
     public init(_ config: RetNetConfiguration) {
         (self.configuration, self.vocabularySize) = (config, config.vocabSize)
+        self.kvHeads = Array(repeating: config.numHeads, count: config.numHiddenLayers)
         _model.wrappedValue = RetNetModelInner(config)
         if !config.tieWordEmbeddings {
             _lmHead.wrappedValue = Linear(config.hiddenSize, config.vocabSize, bias: false)
@@ -248,7 +269,11 @@ public final class RetNetModel: Module, LLMModel {
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-        let hidden = model(inputs, cache: cache)
+        forwardWithProbe(inputs, cache: cache, probe: currentBasaltForwardProbe)
+    }
+
+    package func forwardWithProbe(_ inputs: MLXArray, cache: [KVCache]?, probe: (any ForwardProbe)?) -> MLXArray {
+        let hidden = model(inputs, cache: cache, probe: probe ?? currentBasaltForwardProbe)
         return lmHead.map { $0(hidden) } ?? model.embeddings.asLinear(hidden)
     }
 
@@ -259,11 +284,40 @@ public final class RetNetModel: Module, LLMModel {
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+        let mapped = RetNetCheckpoint.sanitize(weights, config: configuration)
+        FlintModel.quantizeModulesMatchingPackedWeights(in: self, weights: mapped)
+        return mapped
+    }
+}
+
+enum RetNetCheckpoint {
+    private static let replacements: [(String, String)] = [
+        ("model.embed_tokens.", "model.embeddings."),
+        (".input_layernorm.", ".attn_norm."),
+        (".post_attention_layernorm.", ".mlp_norm."),
+        (".self_attn.", ".attn."),
+        (".attn.g_norm.", ".attn.g_norm_swish_gate."),
+    ]
+
+    static func sanitize(_ weights: [String: MLXArray], config: RetNetConfiguration) -> [String: MLXArray] {
         var out: [String: MLXArray] = [:]
         out.reserveCapacity(weights.count)
-        for (key, value) in weights where !(configuration.tieWordEmbeddings && key.hasPrefix("lm_head.")) {
-            out[key.replacingOccurrences(of: ".attn.g_norm.", with: ".attn.g_norm_swish_gate.")] = value
+        for (rawKey, value) in weights {
+            var key = rawKey
+            for (from, to) in replacements where key.contains(from) {
+                key = key.replacingOccurrences(of: from, with: to)
+            }
+            guard !shouldDrop(key, config: config) else { continue }
+            out[key] = value
         }
         return out
+    }
+
+    private static func shouldDrop(_ key: String, config: RetNetConfiguration) -> Bool {
+        if config.tieWordEmbeddings && key.hasPrefix("lm_head.") { return true }
+        if key.contains("rotary_emb.inv_freq") { return true }
+        let parts = key.split(separator: ".", maxSplits: 3)
+        return parts.count >= 3 && parts[0] == "model" && parts[1] == "layers"
+            && (Int(parts[2]).map { $0 >= config.numHiddenLayers } ?? false)
     }
 }

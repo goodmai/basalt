@@ -29,7 +29,8 @@ public final class GatedDeltaNet2ModelInner: Module {
         _ inputs: MLXArray,
         cache: [KVCache]? = nil,
         useChunked: Bool = true,
-        useMetal: Bool = true
+        useMetal: Bool = true,
+        probe: (any ForwardProbe)? = nil
     ) -> MLXArray {
         var hidden = embedTokens(inputs)
         let seqLen = hidden.dim(1)
@@ -51,13 +52,16 @@ public final class GatedDeltaNet2ModelInner: Module {
             } else {
                 .none
             }
-            hidden = layer(hidden, mask: layerMask, cache: layerCache, useChunked: useChunked, useMetal: useMetal)
+            hidden = layer(hidden, mask: layerMask, cache: layerCache, useChunked: useChunked, useMetal: useMetal, probe: probe)
+            if let probe {
+                hidden = probe.residual(layer: index, hidden)
+            }
         }
         return norm(hidden)
     }
 }
 
-public final class GatedDeltaNet2Model: Module, LLMModel, KVCacheDimensionProvider, LoRAModel {
+public final class GatedDeltaNet2Model: Module, LLMModel, KVCacheDimensionProvider, LoRAModel, BasaltProbableModel {
     public static let modelType = GatedDeltaNet2Configuration.modelType
     public static let supportedModelTypes = GatedDeltaNet2Configuration.supportedModelTypes
 
@@ -88,7 +92,15 @@ public final class GatedDeltaNet2Model: Module, LLMModel, KVCacheDimensionProvid
     public var loraLayers: [Module] { model.layers }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-        forward(inputs, cache: cache, useChunked: true, useMetal: true)
+        forwardWithProbe(inputs, cache: cache, probe: currentBasaltForwardProbe)
+    }
+
+    package func forwardWithProbe(_ inputs: MLXArray, cache: [KVCache]?, probe: (any ForwardProbe)?) -> MLXArray {
+        let hidden = model(inputs, cache: cache, useChunked: true, useMetal: true, probe: probe ?? currentBasaltForwardProbe)
+        if let lmHead {
+            return lmHead(hidden)
+        }
+        return model.embedTokens.asLinear(hidden)
     }
 
     package func forward(
@@ -97,7 +109,7 @@ public final class GatedDeltaNet2Model: Module, LLMModel, KVCacheDimensionProvid
         useChunked: Bool,
         useMetal: Bool
     ) -> MLXArray {
-        let hidden = model(inputs, cache: cache, useChunked: useChunked, useMetal: useMetal)
+        let hidden = model(inputs, cache: cache, useChunked: useChunked, useMetal: useMetal, probe: currentBasaltForwardProbe)
         if let lmHead {
             return lmHead(hidden)
         }
@@ -137,6 +149,9 @@ enum GatedDeltaNet2Checkpoint {
             if key.hasSuffix("_conv1d.weight") {
                 let target = String(key.dropLast(".weight".count)) + ".conv.weight"
                 out[target] = normalizeConvWeight(rawValue, kernelSize: config.convKernelSize)
+            } else if key.hasSuffix("_conv1d.bias") {
+                let target = String(key.dropLast(".bias".count)) + ".conv.bias"
+                out[target] = rawValue
             } else if key.hasSuffix("_conv1d.conv.weight") {
                 out[key] = normalizeConvWeight(rawValue, kernelSize: config.convKernelSize)
             } else if key.hasSuffix(".attn.dt_bias"), rawValue.ndim == 1, rawValue.size == config.numVHeads * config.headDim {
@@ -149,16 +164,17 @@ enum GatedDeltaNet2Checkpoint {
     }
 
     private static func canonicalKey(_ raw: String) -> String {
-        if raw == "transformer.wte.weight" || raw == "model.embeddings.weight" {
+        if raw == "transformer.wte.weight" || raw == "model.embeddings.weight" || raw == "backbone.embeddings.weight" {
             return "model.embed_tokens.weight"
         }
-        if raw == "transformer.ln_f.weight" {
+        if raw == "transformer.ln_f.weight" || raw == "backbone.norm_f.weight" {
             return "model.norm.weight"
         }
         var key = raw
         for (from, to) in [
             ("transformer.h.", "model.layers."),
             ("model.blocks.", "model.layers."),
+            ("backbone.layers.", "model.layers."),
         ] where key.hasPrefix(from) {
             key = to + key.dropFirst(from.count)
             break
@@ -167,6 +183,7 @@ enum GatedDeltaNet2Checkpoint {
             (".self_attn.", ".attn."),
             (".linear_attn.", ".attn."),
             (".mixer.", ".attn."),
+            (".ffn.", ".mlp."),
             (".norm_1.", ".input_layernorm."),
             (".attn_norm.", ".input_layernorm."),
             (".norm_2.", ".post_attention_layernorm."),

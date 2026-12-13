@@ -356,10 +356,19 @@ final class TitansSlidingAttention: Module {
         }
     }
 
+    private struct AttentionCall {
+        let q: MLXArray
+        let k: MLXArray
+        let v: MLXArray
+        let x: MLXArray
+    }
+
     func callAsFunction(
         _ x: MLXArray,
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
-        cache: KVCache?
+        cache: KVCache?,
+        layerIdx: Int = 0,
+        probe: (any ForwardProbe)? = nil
     ) -> MLXArray {
         let (batch, length) = (x.dim(0), x.dim(1))
         let q = applyRotaryPosition(
@@ -373,24 +382,39 @@ final class TitansSlidingAttention: Module {
             offset: cache?.ropeOffset
         )
         let v = vProj(x).reshaped(batch, length, config.numKeyValueHeads, config.headDim).transposed(0, 2, 1, 3)
-        guard let persistentTokens, config.numPersistentTokens > 0 else {
-            let out = attentionWithCacheUpdate(queries: q, keys: k, values: v, cache: cache, scale: scale, mask: mask)
-            return oProj(out.transposed(0, 2, 1, 3).reshaped(batch, length, -1))
+        let call = AttentionCall(q: q, k: k, v: v, x: x)
+        let attended = attend(call, mask: mask, cache: cache, layerIdx: layerIdx, probe: probe)
+        let probed = probe.map { Qwen4ForwardProbe.applyHeadMask(attended, layerIdx: layerIdx, probe: $0) } ?? attended
+        return oProj(probed.transposed(0, 2, 1, 3).reshaped(batch, length, -1))
+    }
+
+    private func attend(
+        _ call: AttentionCall,
+        mask: MLXFast.ScaledDotProductAttentionMaskMode,
+        cache: KVCache?,
+        layerIdx: Int,
+        probe: (any ForwardProbe)?
+    ) -> MLXArray {
+        let (batch, length) = (call.x.dim(0), call.x.dim(1))
+        let (kWin, vWin) = cache?.update(keys: call.k, values: call.v) ?? (call.k, call.v)
+        let (kAll, vAll, fullMask): (MLXArray, MLXArray, MLXFast.ScaledDotProductAttentionMaskMode)
+        if let persistentTokens, config.numPersistentTokens > 0 {
+            let p = broadcast(persistentTokens.asType(call.x.dtype), to: [batch, config.numPersistentTokens, config.hiddenSize])
+            let kP = kProj(p).reshaped(batch, config.numPersistentTokens, config.numKeyValueHeads, config.headDim).transposed(0, 2, 1, 3)
+            let vP = vProj(p).reshaped(batch, config.numPersistentTokens, config.numKeyValueHeads, config.headDim).transposed(0, 2, 1, 3)
+            kAll = concatenated([kP, kWin], axis: 2)
+            vAll = concatenated([vP, vWin], axis: 2)
+            fullMask = FastWeightMath.prependPersistentMask(
+                mask, queryLength: length, keyLength: kWin.dim(2), persistentCount: config.numPersistentTokens)
+        } else {
+            (kAll, vAll, fullMask) = (kWin, vWin, mask)
         }
-        let (kWin, vWin) = cache?.update(keys: k, values: v) ?? (k, v)
-        let p = broadcast(persistentTokens.asType(x.dtype), to: [batch, config.numPersistentTokens, config.hiddenSize])
-        let kP = kProj(p).reshaped(batch, config.numPersistentTokens, config.numKeyValueHeads, config.headDim).transposed(0, 2, 1, 3)
-        let vP = vProj(p).reshaped(batch, config.numPersistentTokens, config.numKeyValueHeads, config.headDim).transposed(0, 2, 1, 3)
-        let kAll = concatenated([kP, kWin], axis: 2)
-        let vAll = concatenated([vP, vWin], axis: 2)
-        let fullMask = FastWeightMath.prependPersistentMask(
-            mask,
-            queryLength: length,
-            keyLength: kWin.dim(2),
-            persistentCount: config.numPersistentTokens
-        )
-        let out = MLXFast.scaledDotProductAttention(queries: q, keys: kAll, values: vAll, scale: scale, mask: fullMask)
-        return oProj(out.transposed(0, 2, 1, 3).reshaped(batch, length, -1))
+        if let probe, probe.wantsAttention(layer: layerIdx) {
+            return Qwen4ForwardProbe.explicitAttention(
+                Qwen4ForwardProbe.AttentionInputs(queries: call.q, keys: kAll, values: vAll, scale: scale, mask: fullMask),
+                layerIdx: layerIdx, probe: probe)
+        }
+        return MLXFast.scaledDotProductAttention(queries: call.q, keys: kAll, values: vAll, scale: scale, mask: fullMask)
     }
 }
 
@@ -415,32 +439,56 @@ final class TitansBlock: Module {
         _mlp.wrappedValue = FastWeightSwiGLUMLP(hiddenSize: config.hiddenSize, intermediateSize: config.intermediateSize)
     }
 
-    func callAsFunction(_ x: MLXArray, swaCache: KVCache?, memCache: FastWeightLayerCache?) -> MLXArray {
+    func callAsFunction(
+        _ x: MLXArray,
+        swaCache: KVCache?,
+        memCache: FastWeightLayerCache?,
+        layerIdx: Int = 0,
+        probe: (any ForwardProbe)? = nil
+    ) -> MLXArray {
         guard x.dim(1) > 0 else { return x }
         let mixed: MLXArray = switch config.variant {
-        case .mac: forwardMAC(x, swaCache: swaCache, memCache: memCache)
-        case .mag: forwardMAG(x, swaCache: swaCache, memCache: memCache)
-        case .mal: forwardMAL(x, swaCache: swaCache, memCache: memCache)
+        case .mac: forwardMAC(x, swaCache: swaCache, memCache: memCache, layerIdx: layerIdx, probe: probe)
+        case .mag: forwardMAG(x, swaCache: swaCache, memCache: memCache, layerIdx: layerIdx, probe: probe)
+        case .mal: forwardMAL(x, swaCache: swaCache, memCache: memCache, layerIdx: layerIdx, probe: probe)
         }
         return mixed + mlp(postAttentionNorm(mixed))
     }
 
-    private func forwardMAG(_ x: MLXArray, swaCache: KVCache?, memCache: FastWeightLayerCache?) -> MLXArray {
+    private func forwardMAG(
+        _ x: MLXArray,
+        swaCache: KVCache?,
+        memCache: FastWeightLayerCache?,
+        layerIdx: Int,
+        probe: (any ForwardProbe)?
+    ) -> MLXArray {
         let normed = inputNorm(x)
         let mask = makeAttentionMask(n: x.dim(1), cache: swaCache, windowSize: config.windowSize)
-        let attnOut = selfAttn(normed, mask: mask, cache: swaCache)
+        let attnOut = selfAttn(normed, mask: mask, cache: swaCache, layerIdx: layerIdx, probe: probe)
         let memOut = memory(normed, cache: memCache)
         return x + attnOut * sigmoid(memOut.asType(.float32)).asType(attnOut.dtype)
     }
 
-    private func forwardMAL(_ x: MLXArray, swaCache: KVCache?, memCache: FastWeightLayerCache?) -> MLXArray {
+    private func forwardMAL(
+        _ x: MLXArray,
+        swaCache: KVCache?,
+        memCache: FastWeightLayerCache?,
+        layerIdx: Int,
+        probe: (any ForwardProbe)?
+    ) -> MLXArray {
         let afterMem = x + memory(inputNorm(x), cache: memCache)
         let attnIn = postMemoryNorm.map { $0(afterMem) } ?? afterMem
         let mask = makeAttentionMask(n: x.dim(1), cache: swaCache, windowSize: config.windowSize)
-        return afterMem + selfAttn(attnIn, mask: mask, cache: swaCache)
+        return afterMem + selfAttn(attnIn, mask: mask, cache: swaCache, layerIdx: layerIdx, probe: probe)
     }
 
-    private func forwardMAC(_ x: MLXArray, swaCache: KVCache?, memCache: FastWeightLayerCache?) -> MLXArray {
+    private func forwardMAC(
+        _ x: MLXArray,
+        swaCache: KVCache?,
+        memCache: FastWeightLayerCache?,
+        layerIdx: Int,
+        probe: (any ForwardProbe)?
+    ) -> MLXArray {
         let normed = inputNorm(x)
         let (slices, _) = FastWeightSchedule.slices(
             chunkSize: config.chunkSize,
@@ -459,7 +507,7 @@ final class TitansBlock: Module {
             let hist = memory.retrieve(xSlice, cache: activeMem, useConv: true)
             let attnIn = xSlice + (macCtxProj.map { $0(hist) } ?? hist)
             let mask = makeAttentionMask(n: slice.count, cache: activeSWA, windowSize: config.windowSize)
-            let yAttn = selfAttn(attnIn, mask: mask, cache: activeSWA)
+            let yAttn = selfAttn(attnIn, mask: mask, cache: activeSWA, layerIdx: layerIdx, probe: probe)
             let gate = memory.retrieve(yAttn, cache: activeMem, useConv: false)
             memory.updateSlice(yAttn, slice: slice, cache: activeMem)
             outputs.append(yAttn * sigmoid(gate.asType(.float32)).asType(yAttn.dtype))
@@ -479,20 +527,24 @@ final class TitansModelInner: Module {
         _norm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
     }
 
-    func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+    func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?, probe: (any ForwardProbe)? = nil) -> MLXArray {
         var h = embedTokens(inputs)
         for (index, layer) in layers.enumerated() {
             let swaCache = cache.flatMap { 2 * index < $0.count ? $0[2 * index] : nil }
             let memCache = cache.flatMap { 2 * index + 1 < $0.count ? ($0[2 * index + 1] as? FastWeightLayerCache) : nil }
-            h = layer(h, swaCache: swaCache, memCache: memCache)
+            h = layer(h, swaCache: swaCache, memCache: memCache, layerIdx: index, probe: probe)
+            if let probe {
+                h = probe.residual(layer: index, h)
+            }
         }
         return norm(h)
     }
 }
 
-public final class TitansModel: Module, LLMModel, LoRAModel {
+public final class TitansModel: Module, LLMModel, KVCacheDimensionProvider, LoRAModel, BasaltProbableModel {
     public static let modelTypes = ["titans", "titans_mac", "titans_mag", "titans_mal"]
     public let vocabularySize: Int
+    public let kvHeads: [Int]
     public let configuration: TitansConfiguration
     @ModuleInfo(key: "model") var model: TitansModelInner
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
@@ -500,6 +552,7 @@ public final class TitansModel: Module, LLMModel, LoRAModel {
     public init(_ config: TitansConfiguration) {
         self.configuration = config
         self.vocabularySize = config.vocabSize
+        self.kvHeads = (0 ..< config.numHiddenLayers).flatMap { _ in [config.numKeyValueHeads, config.numAttentionHeads] }
         _model.wrappedValue = TitansModelInner(config)
         if !config.tieWordEmbeddings {
             _lmHead.wrappedValue = Linear(config.hiddenSize, config.vocabSize, bias: false)
@@ -511,7 +564,11 @@ public final class TitansModel: Module, LLMModel, LoRAModel {
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-        let hidden = model(inputs, cache: cache)
+        forwardWithProbe(inputs, cache: cache, probe: currentBasaltForwardProbe)
+    }
+
+    package func forwardWithProbe(_ inputs: MLXArray, cache: [KVCache]?, probe: (any ForwardProbe)?) -> MLXArray {
+        let hidden = model(inputs, cache: cache, probe: probe ?? currentBasaltForwardProbe)
         return lmHead.map { $0(hidden) } ?? model.embedTokens.asLinear(hidden)
     }
 
@@ -528,38 +585,8 @@ public final class TitansModel: Module, LLMModel, LoRAModel {
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
-        TitansCheckpoint.sanitize(weights, config: configuration)
-    }
-}
-
-enum TitansCheckpoint {
-    private static let replacements: [(String, String)] = [
-        (".neural_memory.", ".memory."),
-        (".attn.", ".self_attn."),
-        (".q_conv.weight", ".q_conv.conv.weight"),
-        (".q_conv.bias", ".q_conv.conv.bias"),
-        (".k_conv.weight", ".k_conv.conv.weight"),
-        (".k_conv.bias", ".k_conv.conv.bias"),
-        (".v_conv.weight", ".v_conv.conv.weight"),
-        (".v_conv.bias", ".v_conv.conv.bias"),
-    ]
-
-    static func sanitize(_ weights: [String: MLXArray], config: TitansConfiguration) -> [String: MLXArray] {
-        var out: [String: MLXArray] = [:]
-        out.reserveCapacity(weights.count)
-        for (rawKey, value) in weights {
-            if config.tieWordEmbeddings && rawKey.hasPrefix("lm_head.") { continue }
-            if rawKey.contains("rotary_emb.inv_freq") { continue }
-            var key = rawKey
-            for (from, to) in replacements where key.contains(from) {
-                key = key.replacingOccurrences(of: from, with: to)
-            }
-            if key.hasSuffix("_conv.conv.weight") {
-                out[key] = FastWeightMath.normalizeConvWeight(value, kernelSize: config.convKernel)
-            } else {
-                out[key] = value
-            }
-        }
-        return out
+        let mapped = TitansCheckpoint.sanitize(weights, config: configuration)
+        FlintModel.quantizeModulesMatchingPackedWeights(in: self, weights: mapped)
+        return mapped
     }
 }
