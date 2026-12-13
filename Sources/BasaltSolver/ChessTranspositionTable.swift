@@ -43,7 +43,7 @@ public struct ChessTranspositionTable: Sendable {
     private var generation: UInt8 = 1
 
     public init(sizePowerOfTwo: Int = 16) {
-        let clampedPower = max(8, min(20, sizePowerOfTwo))
+        let clampedPower = max(8, min(22, sizePowerOfTwo))
         let count = 1 << clampedPower
         self.entries = [ChessTTEntry](repeating: .empty, count: count)
         self.mask = UInt64(count - 1)

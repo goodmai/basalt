@@ -1,0 +1,224 @@
+import BasaltEnvs
+import BasaltSolver
+import Foundation
+import Testing
+
+@Suite("Issue #1322 Trained TS-21 Chess NNUE, GM Alpha-Beta Pruning, and Rating-Aware AutoMatch")
+struct TrainedChessNNUEAndSearchTests {
+    @Test("Chess.applyingNullMove preserves piece layout, clears en passant, flips turn, and updates Zobrist hash")
+    func applyingNullMovePreservesBoardAndFlipsSide() throws {
+        let pos = try Chess(fen: "rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 2")
+        #expect(pos.whiteToMove)
+        #expect(pos.enPassantSquare >= 0)
+
+        let afterNull = pos.applyingNullMove()
+        #expect(!afterNull.whiteToMove)
+        #expect(afterNull.enPassantSquare < 0)
+        #expect(afterNull.pieceCount == pos.pieceCount)
+        #expect(afterNull.materialCentipawns == -pos.materialCentipawns)
+        #expect(afterNull.fastZobristHash != pos.fastZobristHash)
+
+        let back = afterNull.applyingNullMove()
+        #expect(back.whiteToMove)
+        #expect(back.pieceCount == pos.pieceCount)
+        #expect(back.fastZobristHash != afterNull.fastZobristHash)
+    }
+
+    @Test("TrainedChessNNUE loads synthetic safetensors header + I16/I32 weights and matches integer SCReLU parity")
+    func syntheticSafetensorsRoundTripMatchesExactIntegerSCReLU() throws {
+        let halfKAWeightCount = TrainedChessNNUE.halfKAFeatureCount * TrainedChessNNUE.halfKADims
+        let halfKAOutWeightCount = TrainedChessNNUE.phaseBucketCount * TrainedChessNNUE.halfKADims * 2
+        let threatsWeightCount = TrainedChessNNUE.threatsFeatureCount * TrainedChessNNUE.threatsDims
+        let threatsOutWeightCount = TrainedChessNNUE.phaseBucketCount * TrainedChessNNUE.threatsDims * 2
+
+        var halfKAWeights = [Int16](repeating: 0, count: halfKAWeightCount)
+        let halfKABias = [Int16](repeating: 10, count: TrainedChessNNUE.halfKADims)
+        var halfKAOutWeights = [Int16](repeating: 0, count: halfKAOutWeightCount)
+        var halfKAOutBias = [Int32](repeating: 0, count: TrainedChessNNUE.phaseBucketCount)
+        let threatsWeights = [Int16](repeating: 0, count: threatsWeightCount)
+        let threatsBias = [Int16](repeating: 0, count: TrainedChessNNUE.threatsDims)
+        let threatsOutWeights = [Int16](repeating: 0, count: threatsOutWeightCount)
+        let threatsOutBias = [Int32](repeating: 0, count: TrainedChessNNUE.phaseBucketCount)
+
+        let pos = try Chess(fen: "4k3/8/8/8/8/8/4Q3/4K3 w - - 0 1")
+        let queenFeat = try #require(
+            ChessHalfKAv2Accumulator.featureIndex(
+                piece: ChessPiece.queen,
+                square: 12,
+                kingSquare: 4,
+                whitePerspective: true
+            )
+        )
+        halfKAWeights[queenFeat * TrainedChessNNUE.halfKADims] = 40
+        halfKAOutWeights[7 * TrainedChessNNUE.halfKADims * 2] = 64
+        halfKAOutWeights[0] = 64
+        halfKAOutBias[0] = 200
+
+        let blob = try Self.encodeSafetensorsBlob(
+            metadata: ["qa": "255", "qb": "128", "scale": "400"],
+            i16Tensors: [
+                ("halfka.ft.weight", [TrainedChessNNUE.halfKAFeatureCount, TrainedChessNNUE.halfKADims], halfKAWeights),
+                ("halfka.ft.bias", [TrainedChessNNUE.halfKADims], halfKABias),
+                ("halfka.out.weight", [TrainedChessNNUE.phaseBucketCount, TrainedChessNNUE.halfKADims * 2], halfKAOutWeights),
+                ("threats.ft.weight", [TrainedChessNNUE.threatsFeatureCount, TrainedChessNNUE.threatsDims], threatsWeights),
+                ("threats.ft.bias", [TrainedChessNNUE.threatsDims], threatsBias),
+                ("threats.out.weight", [TrainedChessNNUE.phaseBucketCount, TrainedChessNNUE.threatsDims * 2], threatsOutWeights),
+            ],
+            i32Tensors: [
+                ("halfka.out.bias", [TrainedChessNNUE.phaseBucketCount], halfKAOutBias),
+                ("threats.out.bias", [TrainedChessNNUE.phaseBucketCount], threatsOutBias),
+            ]
+        )
+
+        let nnue = try TrainedChessNNUE.load(fromSafetensorsData: blob)
+        let cp = nnue.evaluateCentipawns(position: pos)
+        let acc = 50
+        let rawOut = ((acc * acc * 64) / 255) + 200
+        let expected = (rawOut * 400) / (255 * 128)
+        #expect(Int(cp) == expected)
+
+        let flippedPos = try Chess(fen: "4k3/8/8/8/8/8/4Q3/4K3 b - - 0 1")
+        let blackCp = nnue.evaluateCentipawns(position: flippedPos)
+        #expect(blackCp < cp)
+    }
+
+    @Test("GM search pruning (NMP, RFP, IIR, LMP, Log-LMR) solves forced Mate-in-2 and Mate-in-3 cleanly")
+    func gmSearchPruningSolvesMatesCleanly() throws {
+        let lines = ChessPuzzleFixture.lichessForcedMates.split(separator: "\n")
+        let mate2 = try lines.filter { $0.contains("mateIn2") }.prefix(5).map { try ChessPuzzle(csvLine: $0) }
+        let mate3 = try lines.filter { $0.contains("mateIn3") }.prefix(4).map { try ChessPuzzle(csvLine: $0) }
+        let cfg = ChessDeepSearchConfig(maxDepth: 12, maxQuiescenceDepth: 8)
+        var table = ChessTranspositionTable(sizePowerOfTwo: 18)
+
+        for puzzle in mate2 {
+            let deadline = ContinuousClock.now.advanced(by: .milliseconds(350))
+            let res = ChessDeepSearch.search(position: puzzle.start, deadline: deadline, table: &table, config: cfg)
+            #expect(res.scoreCentipawns >= ChessTranspositionTable.mateThreshold)
+            #expect(res.bestAction == puzzle.solution[0])
+        }
+        for puzzle in mate3 {
+            let deadline = ContinuousClock.now.advanced(by: .milliseconds(1_200))
+            let res = ChessDeepSearch.search(position: puzzle.start, deadline: deadline, table: &table, config: cfg)
+            #expect(res.scoreCentipawns >= ChessTranspositionTable.mateThreshold)
+            #expect(res.bestAction == puzzle.solution[0])
+        }
+    }
+
+    @Test("Rating-filtered auto-match filters out-of-band bots and challenges ascending from minRating")
+    func ratingFilteredAutoMatchSortsAscendingWithinBand() async throws {
+        let transport = AutoMatchStubTransport()
+        let client = try LichessBotClient(baseURLString: "https://lichess.org", token: "lip_stub", transport: transport)
+        var filter = LichessChallengeFilterConfig(botsOnly: true, allowedVariants: [.standard], maxConcurrentGames: 2)
+        filter.minChallengerRating = 2050
+        filter.maxChallengerRating = 2500
+        var sessionCfg = LichessMatchSessionConfig(
+            filter: filter, autoMatchCount: 2, maxGames: 2, ratedChallenges: true, scorecardPath: nil
+        )
+        sessionCfg.outgoingTimeControl = LichessTimeControlSpec(initialSeconds: 180, incrementSeconds: 2)
+        let runner = LichessBotRunner(
+            client: client, moveSelector: FirstLegalAutoMatchSelector(), config: sessionCfg, logHandler: { _ in }
+        )
+        await #expect(throws: LichessBotError.self) {
+            _ = try await runner.runSession()
+        }
+        let challenged = await transport.challengedUsers
+        #expect(challenged == ["midbot2120", "strongbot2480"])
+    }
+
+    @Test("Real TS-21 chess_nnue.safetensors loads and evaluates material imbalance accurately when cached")
+    func realTS21WeightsSanityWhenCached() throws {
+        let url = FileManager.default.homeDirectoryForCurrentUser
+            .appending(path: ".cache/basalt/ts21/chess_nnue.safetensors")
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        let nnue = try TrainedChessNNUE.load(from: url)
+        let start = Chess()
+        let startCp = nnue.evaluateCentipawns(position: start)
+        #expect(startCp >= -80 && startCp <= 100)
+
+        let upQueen = try Chess(fen: "4k3/8/8/8/8/8/4Q3/4K3 w - - 0 1")
+        let downQueen = try Chess(fen: "4k3/8/8/8/8/8/4Q3/4K3 b - - 0 1")
+        #expect(nnue.evaluateCentipawns(position: upQueen) > 500)
+        #expect(nnue.evaluateCentipawns(position: downQueen) < -500)
+    }
+}
+
+extension TrainedChessNNUEAndSearchTests {
+    private static func encodeSafetensorsBlob(
+        metadata: [String: String],
+        i16Tensors: [(String, [Int], [Int16])],
+        i32Tensors: [(String, [Int], [Int32])]
+    ) throws -> Data {
+        var header: [String: Any] = ["__metadata__": metadata]
+        var body = Data()
+        for (name, shape, values) in i16Tensors {
+            let start = body.count
+            for val in values {
+                var le = val.littleEndian
+                withUnsafeBytes(of: &le) { body.append(contentsOf: $0) }
+            }
+            header[name] = ["dtype": "I16", "shape": shape, "data_offsets": [start, body.count]]
+        }
+        for (name, shape, values) in i32Tensors {
+            let start = body.count
+            for val in values {
+                var le = val.littleEndian
+                withUnsafeBytes(of: &le) { body.append(contentsOf: $0) }
+            }
+            header[name] = ["dtype": "I32", "shape": shape, "data_offsets": [start, body.count]]
+        }
+        let jsonData = try JSONSerialization.data(withJSONObject: header, options: [.sortedKeys])
+        var out = Data()
+        var lenLE = UInt64(jsonData.count).littleEndian
+        withUnsafeBytes(of: &lenLE) { out.append(contentsOf: $0) }
+        out.append(jsonData)
+        out.append(body)
+        return out
+    }
+}
+
+private struct FirstLegalAutoMatchSelector: LichessMoveSelector {
+    func selectMove(for request: LichessMoveRequest) async throws -> LichessMoveChoice {
+        guard let uci = request.position.legalMovesUCI.first?.uci else {
+            throw LichessBotError.invalidPosition("no legal moves")
+        }
+        return LichessMoveChoice(uci: uci, elapsedMs: 1.0)
+    }
+}
+
+private actor AutoMatchStubTransport: LichessTransport {
+    private(set) var challengedUsers: [String] = []
+
+    func data(for request: URLRequest) async throws -> LichessHTTPResponse {
+        let path = request.url?.path ?? ""
+        if path == "/api/account" {
+            let body = Data(#"{"id":"basaltbot","username":"BasaltBot","title":"BOT"}"#.utf8)
+            return LichessHTTPResponse(statusCode: 200, body: body)
+        }
+        if path == "/api/bot/online" {
+            let lines = [
+                #"{"id":"lowbot","username":"lowbot","title":"BOT","perfs":{"blitz":{"rating":1700}}}"#,
+                #"{"id":"strongbot2480","username":"strongbot2480","title":"BOT","perfs":{"blitz":{"rating":2480}}}"#,
+                #"{"id":"midbot2120","username":"midbot2120","title":"BOT","perfs":{"blitz":{"rating":2120}}}"#,
+                #"{"id":"monsterbot","username":"monsterbot","title":"BOT","perfs":{"blitz":{"rating":2900}}}"#,
+            ].joined(separator: "\n")
+            return LichessHTTPResponse(statusCode: 200, body: Data(lines.utf8))
+        }
+        if path.hasPrefix("/api/challenge/") {
+            let target = String(path.dropFirst("/api/challenge/".count))
+            challengedUsers.append(target)
+            return LichessHTTPResponse(statusCode: 400, body: Data(#"{"error":"declined"}"#.utf8))
+        }
+        return LichessHTTPResponse(statusCode: 200, body: Data())
+    }
+
+    func lineStream(for request: URLRequest) async throws -> (
+        statusCode: Int,
+        headers: [String: String],
+        lines: AsyncThrowingStream<String, Error>
+    ) {
+        let stream = AsyncThrowingStream<String, Error> { continuation in
+            continuation.finish()
+        }
+        return (200, [:], stream)
+    }
+}
