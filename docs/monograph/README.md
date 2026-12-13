@@ -2,21 +2,24 @@
 
 This directory contains chronological technical monographs accompanying `basalt`, pairing historical taxonomy and mathematical foundations with a live implementation matrix (`Appendix C` / `Приложение В`) mapped to `Sources/` and GitHub problem-book tracking issues.
 
-## Complete 9-language monograph matrix (`en, ru, zh, es, fr, ar, ja, id, sw`)
+## Complete 12-language × 6-monograph matrix (`ru, en, zh, es, fr, de, ar, ja, id, sw, pt, ko`)
 
-All three monographs have full 9-language parity checked in across the 6 UN languages (`ru`, `en`, `zh`, `es`, `fr`, `ar`) plus Japanese (`ja`), Indonesian (`id`), and Swahili (`sw`), published to Hugging Face and `basalt-site` via `python3 scripts/publish_monographs_hf.py`. Where translations differ, the Russian text (`*.ru.md`) is authoritative. Formulas are images in [images/](images/), shared across all languages.
+All six monographs have full 12-language parity checked in across the 6 UN languages (`ru`, `en`, `zh`, `es`, `fr`, `ar`) plus German (`de`), Japanese (`ja`), Indonesian (`id`), Swahili (`sw`), Portuguese (`pt`), and Korean (`ko`), published to Hugging Face and `basalt-site` via `python3 scripts/publish_monographs_hf.py`. Where translations differ, the Russian text (`*.ru.md`) is authoritative. Formulas are images in [images/](images/) or LaTeX math, shared across all languages.
 
-| Code | Language | Monograph 1 (`evo`) | Monograph 2 (`finetune`) | Monograph 3 (`additive`) | Status |
-|---|---|---|---|---|---|
-| `ru` | Русский (original) | [evo.ru.md](evo.ru.md) | [finetune.ru.md](finetune.ru.md) | [additive.ru.md](additive.ru.md) | Authoritative source |
-| `en` | English | [evo.en.md](evo.en.md) | [finetune.en.md](finetune.en.md) | [additive.en.md](additive.en.md) | Checked in |
-| `zh` | 中文 | [evo.zh.md](evo.zh.md) | [finetune.zh.md](finetune.zh.md) | [additive.zh.md](additive.zh.md) | Checked in |
-| `es` | Español | [evo.es.md](evo.es.md) | [finetune.es.md](finetune.es.md) | [additive.es.md](additive.es.md) | Checked in |
-| `fr` | Français | [evo.fr.md](evo.fr.md) | [finetune.fr.md](finetune.fr.md) | [additive.fr.md](additive.fr.md) | Checked in |
-| `ar` | العربية | [evo.ar.md](evo.ar.md) | [finetune.ar.md](finetune.ar.md) | [additive.ar.md](additive.ar.md) | Checked in |
-| `ja` | 日本語 | [evo.ja.md](evo.ja.md) | [finetune.ja.md](finetune.ja.md) | [additive.ja.md](additive.ja.md) | Checked in |
-| `id` | Bahasa Indonesia | [evo.id.md](evo.id.md) | [finetune.id.md](finetune.id.md) | [additive.id.md](additive.id.md) | Checked in |
-| `sw` | Kiswahili | [evo.sw.md](evo.sw.md) | [finetune.sw.md](finetune.sw.md) | [additive.sw.md](additive.sw.md) | Checked in |
+| Code | Language | Monograph 1 (`evo`) | Monograph 2 (`finetune`) | Monograph 3 (`additive`) | Monograph 4 (`moe-experts`) | Monograph 5 (`weight-surgery`) | Monograph 6 (`frontier-dec2026`) | Status |
+|---|---|---|---|---|---|---|---|---|
+| `ru` | Русский (original) | [evo.ru.md](evo.ru.md) | [finetune.ru.md](finetune.ru.md) | [additive.ru.md](additive.ru.md) | [moe-experts.ru.md](moe-experts.ru.md) | [weight-surgery.ru.md](weight-surgery.ru.md) | [frontier-dec2026.ru.md](frontier-dec2026.ru.md) | Authoritative source |
+| `en` | English | [evo.en.md](evo.en.md) | [finetune.en.md](finetune.en.md) | [additive.en.md](additive.en.md) | [moe-experts.en.md](moe-experts.en.md) | [weight-surgery.en.md](weight-surgery.en.md) | [frontier-dec2026.en.md](frontier-dec2026.en.md) | Checked in |
+| `zh` | 中文 | [evo.zh.md](evo.zh.md) | [finetune.zh.md](finetune.zh.md) | [additive.zh.md](additive.zh.md) | [moe-experts.zh.md](moe-experts.zh.md) | [weight-surgery.zh.md](weight-surgery.zh.md) | [frontier-dec2026.zh.md](frontier-dec2026.zh.md) | Checked in |
+| `es` | Español | [evo.es.md](evo.es.md) | [finetune.es.md](finetune.es.md) | [additive.es.md](additive.es.md) | [moe-experts.es.md](moe-experts.es.md) | [weight-surgery.es.md](weight-surgery.es.md) | [frontier-dec2026.es.md](frontier-dec2026.es.md) | Checked in |
+| `fr` | Français | [evo.fr.md](evo.fr.md) | [finetune.fr.md](finetune.fr.md) | [additive.fr.md](additive.fr.md) | [moe-experts.fr.md](moe-experts.fr.md) | [weight-surgery.fr.md](weight-surgery.fr.md) | [frontier-dec2026.fr.md](frontier-dec2026.fr.md) | Checked in |
+| `de` | Deutsch | [evo.de.md](evo.de.md) | [finetune.de.md](finetune.de.md) | [additive.de.md](additive.de.md) | [moe-experts.de.md](moe-experts.de.md) | [weight-surgery.de.md](weight-surgery.de.md) | [frontier-dec2026.de.md](frontier-dec2026.de.md) | Checked in |
+| `ar` | العربية | [evo.ar.md](evo.ar.md) | [finetune.ar.md](finetune.ar.md) | [additive.ar.md](additive.ar.md) | [moe-experts.ar.md](moe-experts.ar.md) | [weight-surgery.ar.md](weight-surgery.ar.md) | [frontier-dec2026.ar.md](frontier-dec2026.ar.md) | Checked in |
+| `ja` | 日本語 | [evo.ja.md](evo.ja.md) | [finetune.ja.md](finetune.ja.md) | [additive.ja.md](additive.ja.md) | [moe-experts.ja.md](moe-experts.ja.md) | [weight-surgery.ja.md](weight-surgery.ja.md) | [frontier-dec2026.ja.md](frontier-dec2026.ja.md) | Checked in |
+| `id` | Bahasa Indonesia | [evo.id.md](evo.id.md) | [finetune.id.md](finetune.id.md) | [additive.id.md](additive.id.md) | [moe-experts.id.md](moe-experts.id.md) | [weight-surgery.id.md](weight-surgery.id.md) | [frontier-dec2026.id.md](frontier-dec2026.id.md) | Checked in |
+| `sw` | Kiswahili | [evo.sw.md](evo.sw.md) | [finetune.sw.md](finetune.sw.md) | [additive.sw.md](additive.sw.md) | [moe-experts.sw.md](moe-experts.sw.md) | [weight-surgery.sw.md](weight-surgery.sw.md) | [frontier-dec2026.sw.md](frontier-dec2026.sw.md) | Checked in |
+| `pt` | Português | [evo.pt.md](evo.pt.md) | [finetune.pt.md](finetune.pt.md) | [additive.pt.md](additive.pt.md) | [moe-experts.pt.md](moe-experts.pt.md) | [weight-surgery.pt.md](weight-surgery.pt.md) | [frontier-dec2026.pt.md](frontier-dec2026.pt.md) | Checked in |
+| `ko` | 한국어 | [evo.ko.md](evo.ko.md) | [finetune.ko.md](finetune.ko.md) | [additive.ko.md](additive.ko.md) | [moe-experts.ko.md](moe-experts.ko.md) | [weight-surgery.ko.md](weight-surgery.ko.md) | [frontier-dec2026.ko.md](frontier-dec2026.ko.md) | Checked in |
 
 ## 1. Evolution of neural network architectures, mathematical mechanisms and training algorithms (1958–2027)
 
@@ -38,6 +41,18 @@ Analytical monograph covering post-hoc XAI and glass-box IML from `RuleFit` and 
 
 - **Website (`basalt-site`):** [bas-alt.vercel.app/monograph/additive/](https://bas-alt.vercel.app/monograph/additive/)
 - **Hugging Face Dataset:** [`goodmai/additive-models-feature-interactions-2006-2027`](https://huggingface.co/datasets/goodmai/additive-models-feature-interactions-2006-2027)
+
+## 4. Modular MoE architecture, expert merging, grafting & lifecycle control (2024–2027)
+
+Deep Research monograph on standalone expert training, surgical merging, and modular MoE grafting: the `Trained Scale Rule`, `SwiGLU` Hungarian/Sinkhorn hidden-neuron permutation alignment, `THESEUS` Fisher-weighted consolidation, `HARC` Hessian/activation residual compensation, `REAP` router-weighted expert saliency, `OptEP+EWU` physical pruning with upscaling, and closed-loop 4-stage lifecycle scorecards (`Baseline -> Graft -> Soft-Disable -> Hard Excision`). Tracked in Epic [#1328](https://github.com/goodmai/basalt/issues/1328) and [#1324](https://github.com/goodmai/basalt/issues/1324)–[#1327](https://github.com/goodmai/basalt/issues/1327).
+
+## 5. Weight-space surgery, abliteration, unlearning & 4-bit knowledge resurrection (2024–2027)
+
+Deep Research monograph on post-training weight-space surgery and verifiable erasure: `AlphaEdit` null-space projection, `MoTE` / `SteerMoE` / `GRIP` vs `Expert Forcing`, `LEACE` closed-form concept erasure, `MPOA` / `RASET` / `RASA`, `SimNPO` / `SRMU` unlearning, `Wanda 2:4` semi-structured pruning, `SVD-LLM` truncation-aware whitening, and the mandatory **4-Bit Knowledge Resurrection Gate**. Tracked in [#1325](https://github.com/goodmai/basalt/issues/1325), [#1326](https://github.com/goodmai/basalt/issues/1326), and [#1340](https://github.com/goodmai/basalt/issues/1340).
+
+## 6. December 2026 Frontier Digest — sub-cubic prefill, sparse attention, sealed KV & safe MoE routing
+
+Deep Research frontier synthesis covering `DropKS` Strassen–Winograd sub-cubic prefill (`arXiv:2612.03052`), `MiniMesh SSR`, `CHALICE`, `PSA`, `SealKV`, `CAR-KV`, `HeadStart`, `Spancast`, `SafeRoute-MoE`, `LotAGuard`, `OADs`, and `TensorLean`. Tracked in [#1329](https://github.com/goodmai/basalt/issues/1329).
 
 ## Terminology Pairing: `Model X-Ray (Glass-Box)` / `xray (glassbox)`
 
