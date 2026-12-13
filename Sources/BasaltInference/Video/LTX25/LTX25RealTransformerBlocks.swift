@@ -19,9 +19,16 @@ package struct LTX25RealConfig: Sendable, Equatable {
     package var audioFFBias: Bool = true
     package var normEps: Float = 1e-6
     package var ropeTheta: Float = 10_000.0
+    package var ropeType: String = "split"
+    package var ropeDoublePrecision: Bool = true
     package var posEmbedMaxPos: Int = 20
     package var audioPosEmbedMaxPos: Int = 20
+    package var causalOffset: Int = 1
+    package var audioScaleFactor: Int = 4
+    package var audioSamplingRate: Int = 16_000
+    package var audioHopLength: Int = 160
     package var timestepScaleMultiplier: Float = 1000.0
+    package var crossAttnTimestepScaleMultiplier: Float = 1000.0
     package var vaeScaleFactors: [Int] = [8, 32, 32]
     package var baseHeight: Int = 2048
     package var baseWidth: Int = 2048
@@ -35,6 +42,11 @@ package struct LTX25RealConfig: Sendable, Equatable {
     package var audioDim: Int { audioNumAttentionHeads * audioAttentionHeadDim }
     package var videoFFDim: Int { videoDim * 4 }
     package var audioFFDim: Int { audioDim * 4 }
+    package var isInterleavedRoPE: Bool { ropeType == "interleaved" }
+    package var crossAttnPosEmbedMaxPos: Int { max(posEmbedMaxPos, audioPosEmbedMaxPos) }
+    package var audioLatentsPerSecond: Double {
+        Double(max(1, audioSamplingRate)) / Double(max(1, audioHopLength)) / Double(max(1, audioScaleFactor))
+    }
 
     package static func tiny() -> LTX25RealConfig {
         var c = LTX25RealConfig()
@@ -101,12 +113,21 @@ package struct LTX25RealConfig: Sendable, Equatable {
         if let v = intVal(json, "audio_cross_attention_dim") { c.audioCrossAttentionDim = max(4, v) }
         if let v = json["audio_ff_bias"] as? Bool { c.audioFFBias = v }
         if let v = intVal(json, "audio_pos_embed_max_pos") { c.audioPosEmbedMaxPos = max(1, v) }
+        if let v = intVal(json, "audio_scale_factor") { c.audioScaleFactor = max(1, v) }
+        if let v = intVal(json, "audio_sampling_rate") { c.audioSamplingRate = max(1, v) }
+        if let v = intVal(json, "audio_hop_length") { c.audioHopLength = max(1, v) }
     }
 
     private static func applySharedFields(_ json: [String: Any], into c: inout LTX25RealConfig) {
         if let v = floatVal(json, "norm_eps"), v > 0 { c.normEps = v }
         if let v = floatVal(json, "rope_theta"), v > 1 { c.ropeTheta = v }
+        if let v = json["rope_type"] as? String { c.ropeType = v }
+        if let v = json["rope_double_precision"] as? Bool { c.ropeDoublePrecision = v }
+        if let v = intVal(json, "causal_offset") { c.causalOffset = max(0, v) }
         if let v = floatVal(json, "timestep_scale_multiplier"), v > 0 { c.timestepScaleMultiplier = v }
+        if let v = floatVal(json, "cross_attn_timestep_scale_multiplier"), v > 0 {
+            c.crossAttnTimestepScaleMultiplier = v
+        }
         if let arr = json["vae_scale_factors"] as? [Int], arr.count == 3 { c.vaeScaleFactors = arr }
         if let v = json["gated_attn"] as? Bool { c.gatedAttn = v }
         if let v = json["audio_gated_attn"] as? Bool { c.audioGatedAttn = v }
@@ -141,53 +162,77 @@ package enum LTX25RoPE {
         frames: Int,
         height: Int,
         width: Int,
+        fps: Float = 24.0,
         config: LTX25RealConfig
     ) -> (cos: MLXArray, sin: MLXArray) {
         let halfDim = max(1, config.videoDim / 2)
-        let perAxis = max(1, halfDim / 3)
-        let freqs = logspaceFreqs(count: perAxis, theta: config.ropeTheta)
-        let sT = max(1, config.vaeScaleFactors.first ?? 8)
-        let sH = max(1, config.vaeScaleFactors.count > 1 ? config.vaeScaleFactors[1] : 32)
-        let sW = max(1, config.vaeScaleFactors.last ?? 32)
-        let maxT = Float(max(1, config.posEmbedMaxPos)) * 24.0
-        let maxH = Float(max(32, config.baseHeight))
-        let maxW = Float(max(32, config.baseWidth))
+        let perAxis = max(1, config.videoDim / 6)
+        let freqs = logspaceFreqs(count: perAxis, theta: config.ropeTheta, doublePrecision: config.ropeDoublePrecision)
+        let (tCoords, hCoords, wCoords) = videoMidpointCoords(
+            frames: frames,
+            height: height,
+            width: width,
+            fps: Double(max(Float(1.0), fps)),
+            config: config
+        )
         let total = frames * height * width
-        var tCoords = [Float](repeating: 0, count: total)
-        var hCoords = [Float](repeating: 0, count: total)
-        var wCoords = [Float](repeating: 0, count: total)
-        var idx = 0
-        for f in 0 ..< frames {
-            let fv = 2.0 * (Float(max(0, f * sT - (sT - 1))) / maxT) - 1.0
-            for r in 0 ..< height {
-                let rv = 2.0 * (Float(r * sH) / maxH) - 1.0
-                for c in 0 ..< width {
-                    tCoords[idx] = fv
-                    hCoords[idx] = rv
-                    wCoords[idx] = 2.0 * (Float(c * sW) / maxW) - 1.0
-                    idx += 1
-                }
-            }
-        }
         let fArr = MLXArray(freqs).reshaped(1, perAxis)
         let angT = MLXArray(tCoords).reshaped(total, 1) * fArr
         let angH = MLXArray(hCoords).reshaped(total, 1) * fArr
         let angW = MLXArray(wCoords).reshaped(total, 1) * fArr
-        var angles = concatenated([angT, angH, angW], axis: -1)
-        if angles.dim(-1) < halfDim {
-            angles = concatenated([MLXArray.zeros([total, halfDim - angles.dim(-1)], dtype: .float32), angles], axis: -1)
-        } else if angles.dim(-1) > halfDim {
-            angles = angles[0..., ..<halfDim]
+        let interleaved = stacked([angT, angH, angW], axis: -1).reshaped(total, perAxis * 3)
+        let padded = frontPadAngles(interleaved, targetCols: halfDim)
+        return (MLX.cos(padded), MLX.sin(padded))
+    }
+
+    package static func videoCrossAttn1D(
+        frames: Int,
+        height: Int,
+        width: Int,
+        fps: Float = 24.0,
+        config: LTX25RealConfig
+    ) -> (cos: MLXArray, sin: MLXArray) {
+        let dim = config.audioCrossAttentionDim
+        let halfDim = max(1, dim / 2)
+        let freqs = logspaceFreqs(count: halfDim, theta: config.ropeTheta, doublePrecision: config.ropeDoublePrecision)
+        let sT = max(1, config.vaeScaleFactors.first ?? 8)
+        let causal = config.causalOffset
+        let fpsD = Double(max(Float(1.0), fps))
+        let maxT = Double(max(1, config.crossAttnPosEmbedMaxPos))
+        let spatial = max(1, height * width)
+        let total = max(1, frames) * spatial
+        var pos = [Float](repeating: 0, count: total)
+        for f in 0 ..< max(1, frames) {
+            let tMid = videoTemporalMidpointSeconds(frame: f, scaleT: sT, causalOffset: causal, fps: fpsD)
+            let normT = Float(2.0 * (tMid / maxT) - 1.0)
+            let base = f * spatial
+            for s in 0 ..< spatial { pos[base + s] = normT }
         }
+        let angles = MLXArray(pos).reshaped(total, 1) * MLXArray(freqs).reshaped(1, halfDim)
         return (MLX.cos(angles), MLX.sin(angles))
     }
 
-    package static func audio1D(length: Int, dim: Int, theta: Float, maxPos: Int) -> (cos: MLXArray, sin: MLXArray) {
+    package static func audio1D(
+        length: Int,
+        dim: Int,
+        config: LTX25RealConfig,
+        maxPos: Int
+    ) -> (cos: MLXArray, sin: MLXArray) {
         let halfDim = max(1, dim / 2)
-        let freqs = logspaceFreqs(count: halfDim, theta: theta)
-        let invScale = Float(max(1, maxPos))
-        let pos = (0 ..< max(1, length)).map { 2.0 * (Float($0) / invScale) - 1.0 }
-        let angles = MLXArray(pos).reshaped(pos.count, 1) * MLXArray(freqs).reshaped(1, halfDim)
+        let freqs = logspaceFreqs(count: halfDim, theta: config.ropeTheta, doublePrecision: config.ropeDoublePrecision)
+        let sA = max(1, config.audioScaleFactor)
+        let causal = config.causalOffset
+        let hopOverSR = Double(max(1, config.audioHopLength)) / Double(max(1, config.audioSamplingRate))
+        let maxSec = Double(max(1, maxPos))
+        let count = max(1, length)
+        var pos = [Float](repeating: 0, count: count)
+        for f in 0 ..< count {
+            let startMel = max(0.0, Double(f * sA + causal - sA))
+            let endMel = max(0.0, Double((f + 1) * sA + causal - sA))
+            let midSec = 0.5 * (startMel + endMel) * hopOverSR
+            pos[f] = Float(2.0 * (midSec / maxSec) - 1.0)
+        }
+        let angles = MLXArray(pos).reshaped(count, 1) * MLXArray(freqs).reshaped(1, halfDim)
         return (MLX.cos(angles), MLX.sin(angles))
     }
 
@@ -229,13 +274,71 @@ package enum LTX25RoPE {
         interleaved ? applyInterleaved(x, cos: cos, sin: sin) : applySplit(x, cos: cos, sin: sin)
     }
 
-    private static func logspaceFreqs(count: Int, theta: Float) -> [Float] {
-        guard count > 1 else { return [1.0] }
-        let base = Double(max(2.0, theta))
-        let logBase = log(base)
+    private static func videoTemporalMidpointSeconds(
+        frame: Int,
+        scaleT: Int,
+        causalOffset: Int,
+        fps: Double
+    ) -> Double {
+        let start = max(0.0, Double(frame * scaleT + causalOffset - scaleT))
+        let end = max(0.0, Double((frame + 1) * scaleT + causalOffset - scaleT))
+        return 0.5 * (start + end) / fps
+    }
+
+    private static func videoMidpointCoords(
+        frames: Int,
+        height: Int,
+        width: Int,
+        fps: Double,
+        config: LTX25RealConfig
+    ) -> (t: [Float], h: [Float], w: [Float]) {
+        let sT = max(1, config.vaeScaleFactors.first ?? 8)
+        let sH = max(1, config.vaeScaleFactors.count > 1 ? config.vaeScaleFactors[1] : 32)
+        let sW = max(1, config.vaeScaleFactors.last ?? 32)
+        let maxT = Double(max(1, config.posEmbedMaxPos))
+        let maxH = Double(max(32, config.baseHeight))
+        let maxW = Double(max(32, config.baseWidth))
+        let total = frames * height * width
+        var tCoords = [Float](repeating: 0, count: total)
+        var hCoords = [Float](repeating: 0, count: total)
+        var wCoords = [Float](repeating: 0, count: total)
+        var idx = 0
+        for f in 0 ..< frames {
+            let tMid = videoTemporalMidpointSeconds(frame: f, scaleT: sT, causalOffset: config.causalOffset, fps: fps)
+            let fv = Float(2.0 * (tMid / maxT) - 1.0)
+            for r in 0 ..< height {
+                let rv = Float(2.0 * ((Double(r) + 0.5) * Double(sH) / maxH) - 1.0)
+                for c in 0 ..< width {
+                    tCoords[idx] = fv
+                    hCoords[idx] = rv
+                    wCoords[idx] = Float(2.0 * ((Double(c) + 0.5) * Double(sW) / maxW) - 1.0)
+                    idx += 1
+                }
+            }
+        }
+        return (tCoords, hCoords, wCoords)
+    }
+
+    private static func frontPadAngles(_ angles: MLXArray, targetCols: Int) -> MLXArray {
+        let cur = angles.dim(-1)
+        if cur < targetCols {
+            let pad = MLXArray.zeros([angles.dim(0), targetCols - cur], dtype: .float32)
+            return concatenated([pad, angles], axis: -1)
+        }
+        return cur > targetCols ? angles[0..., ..<targetCols] : angles
+    }
+
+    private static func logspaceFreqs(count: Int, theta: Float, doublePrecision: Bool) -> [Float] {
+        guard count > 1 else { return [Float.pi * 0.5] }
+        if doublePrecision {
+            let base = Double(max(2.0, theta))
+            return (0 ..< count).map { i in
+                Float(pow(base, Double(i) / Double(count - 1)) * Double.pi * 0.5)
+            }
+        }
+        let base = max(Float(2.0), theta)
         return (0 ..< count).map { i in
-            let expVal = Double(i) / Double(count - 1)
-            return Float(exp(logBase * expVal) * Double.pi * 0.5)
+            powf(base, Float(i) / Float(count - 1)) * Float.pi * 0.5
         }
     }
 }

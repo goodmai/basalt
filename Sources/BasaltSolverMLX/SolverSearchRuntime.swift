@@ -93,8 +93,14 @@ public actor SolverLatentActor {
         self.bankO = bankO
     }
 
-    public init(checkpointDirectory directory: URL) throws {
-        let raw = try SolverCheckpointLoader.loadRaw(from: directory)
+    public init(checkpoint: sending LoadedSolverCheckpoint) {
+        self.model = checkpoint.model
+        self.bankS = checkpoint.bankS
+        self.bankO = checkpoint.bankO
+    }
+
+    public init(checkpointDirectory directory: URL, domainAdapter: String? = nil) throws {
+        let raw = try SolverCheckpointLoader.loadRaw(from: directory, domainAdapter: domainAdapter)
         self.model = raw.model
         self.bankS = raw.bankS
         self.bankO = raw.bankO

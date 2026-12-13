@@ -40,8 +40,16 @@ public struct ServerTelemetrySnapshot: Codable, Sendable, Equatable {
     public var reasoning: ReasoningTelemetrySnapshot?
     public var reasoningMonitor: ReasoningMonitorTelemetry?
     public var umaOracle: UMAOracleReport?
+    public var controlTokensProcessed: ControlTokenTelemetry?
 
     public init() {}
+
+    public mutating func mergeControlTokens(_ other: ControlTokenTelemetry) {
+        guard !other.isEmpty else { return }
+        var current = controlTokensProcessed ?? ControlTokenTelemetry()
+        current.merge(other)
+        controlTokensProcessed = current
+    }
 
     public var formattedStatsLine: String {
         let tps = String(format: "%.1f", tokensPerSecond)
@@ -185,6 +193,14 @@ public actor TelemetryTracker {
 
     public func recordUMAOracle(_ sample: UMAOracleSample) {
         core.recordUMAOracle(sample)
+    }
+
+    public func recordControlTokens(_ report: ControlTokenScanReport) {
+        core.recordControlTokens(report)
+    }
+
+    public func recordControlTokens(_ telemetry: ControlTokenTelemetry) {
+        core.recordControlTokens(telemetry)
     }
 
     public func recordStage(_ span: ComposeStageSpan) {

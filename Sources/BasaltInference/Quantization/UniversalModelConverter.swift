@@ -199,7 +199,7 @@ extension UniversalModelConverter {
         onProgress: @escaping @Sendable (ModelConversionProgress) -> Void
     ) async throws -> ModelConversionResult {
         let isRTN = (request.recipe ?? QuantizationRecipe.rtn.rawValue).lowercased() == QuantizationRecipe.rtn.rawValue
-        if detected.format.hasPrefix("modelopt:"), request.target == .nvfp4, isRTN, !request.pvTune, !request.macaqRefine, !request.qatRefine, request.adapter == nil {
+        if ModelOptImporter.supportsLosslessNVFP4FastPath(format: detected.format), request.target == .nvfp4, isRTN, !request.pvTune, !request.macaqRefine, !request.qatRefine, request.adapter == nil {
             return try await importModelOpt(request: request, detected: detected, sourceURL: paths.source, outputURL: paths.output, onProgress: onProgress)
         }
         if request.target == .gaugeRoPE {

@@ -36,8 +36,14 @@ package enum ModelOptAutoImport {
         let final = snapshots.appending(component: name)
         let staging = snapshots.appending(component: ".importing-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: staging) }
-        let request = ModelConversionRequest(source: source.path, outputId: outputId, target: .nvfp4, recipe: SINQRecipe.rtn.rawValue, pvTune: false, stream: false)
-        _ = try await UniversalModelConverter.convertToDirectory(request: request, sourceURL: source, outputURL: staging, cacheRoot: cacheRoot) { onProgress($0.message) }
+        let importer = try ModelOptImporter(source: source)
+        if ModelOptImporter.supportsLosslessNVFP4FastPath(algorithm: importer.algorithm) {
+            let request = ModelConversionRequest(source: source.path, outputId: outputId, target: .nvfp4, recipe: SINQRecipe.rtn.rawValue, pvTune: false, stream: false)
+            _ = try await UniversalModelConverter.convertToDirectory(request: request, sourceURL: source, outputURL: staging, cacheRoot: cacheRoot) { onProgress($0.message) }
+        } else {
+            _ = try importer.run(output: staging, model: try await ModelOptImporter.skeleton(source: source))
+            onProgress("Imported ModelOpt \(importer.algorithm) checkpoint")
+        }
         guard ModelCache.importSource(of: staging) == source.lastPathComponent else {
             throw BasaltError.modelConfigurationInvalid(path: source.path, reason: "the ModelOpt import did not take the lossless importer path")
         }

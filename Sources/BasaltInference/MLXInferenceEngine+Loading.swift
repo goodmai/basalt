@@ -198,7 +198,7 @@ extension MLXInferenceEngine {
             let facts = ModelFacts(
                 profile: resolvedProfile,
                 samplingDefaults: SamplingDefaults(generationConfig: ModelCache.generationConfig(at: directory)),
-                controlTokens: ControlTokenGuard(modelDirectory: directory, profileName: resolvedProfile.name, modelType: modelType),
+                controlTokens: ControlTokenGuard(modelDirectory: directory, profileName: resolvedProfile.name, modelType: modelType, modelID: modelPath),
                 fingerprint: promptCacheDisk == nil ? nil : PromptCacheDiskStore.fingerprint(modelDirectory: source),
                 description: modelPath, hasMTPDrafter: drafts, mtpDrafterKeepsState: keepsState, expertReserve: await Self.expertReserve(loaded), capabilities: capabilities ?? .conservative,
                 imageToken: Self.imageToken(in: modelConfig),

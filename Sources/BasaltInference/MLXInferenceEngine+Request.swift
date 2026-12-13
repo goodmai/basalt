@@ -455,8 +455,10 @@ extension MLXInferenceEngine {
     ) throws(BasaltError) -> (turns: [ChatMessageInput]?, rawPrompt: String?, reasoning: ReasoningPolicy) {
         let tokenPolicy = request.controlTokenPolicy ?? configuration.controlTokenPolicy
         if let turns {
-            let processed = try controlTokens.process(turns, policy: tokenPolicy)
+            let processed = controlTokens.evaluate(turns, policy: tokenPolicy)
+            recordControlTokenMetrics(processed.report)
             logControlTokenReport(processed.report)
+            if let rejection = processed.rejection { throw rejection }
             let reasoning = Self.resolvedReasoning(requestedPolicy, extracted: processed.report.extractedReasoningPolicy)
             return (processed.messages, nil, reasoning)
         }
@@ -465,10 +467,17 @@ extension MLXInferenceEngine {
            request.prompt.contains("<|turn|>") || request.prompt.contains("<|channel|>") {
             return (nil, normalized, requestedPolicy)
         }
-        let processed = try controlTokens.process(prompt: normalized, role: .user, policy: tokenPolicy)
+        let processed = controlTokens.evaluate(prompt: normalized, role: .user, policy: tokenPolicy)
+        recordControlTokenMetrics(processed.report)
         logControlTokenReport(processed.report)
+        if let rejection = processed.rejection { throw rejection }
         let reasoning = Self.resolvedReasoning(requestedPolicy, extracted: processed.report.extractedReasoningPolicy)
         return ([ChatMessageInput(role: .user, text: processed.text)], nil, reasoning)
+    }
+
+    private func recordControlTokenMetrics(_ report: ControlTokenScanReport) {
+        guard report.hasDetections else { return }
+        record(.learned(modelEpoch) { $0.controlTokenMetrics.record(report) })
     }
 
     private static func resolvedReasoning(

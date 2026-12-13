@@ -209,6 +209,7 @@ extension ModelOrchestratorActor {
         (snapshot.hybridAnchors, snapshot.hybridAnchorBytes) = (anchors?.count, anchors?.bytes)
         snapshot.activeDeltas = await engine.activeDeltas
         snapshot.experts = await engine.expertTelemetry
+        if let controlTokens = await engine.controlTokensProcessed { snapshot.mergeControlTokens(controlTokens) }
         if let memory {
             snapshot.memory = MemoryTelemetry(state: await memory.state, limits: state.memoryLimits, refusedAdmissions: state.memoryRefusals)
         }

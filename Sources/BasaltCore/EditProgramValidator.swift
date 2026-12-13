@@ -338,6 +338,14 @@ extension EditProgramValidator {
             try validateClip(tensor: tensor, factor: factor, shape: policy.tensorShapes?[tensor])
         case .rows(let tensor, let rowIndices, _):
             try validateRows(tensor: tensor, rowIndices: rowIndices, shape: policy.tensorShapes?[tensor])
+        case .implantNeuron(let mlpModule, let neuronIndex, _, _, let gateSharpness, let scale):
+            try validateImplantNeuron(
+                mlpModule: mlpModule,
+                neuronIndex: neuronIndex,
+                gateSharpness: gateSharpness,
+                scale: scale,
+                tensorShapes: policy.tensorShapes
+            )
         }
     }
 
@@ -452,6 +460,47 @@ extension EditProgramValidator {
         }
         guard seen.count < totalRows else {
             throw .wholeTensorRescale(target: tensor, reason: "replacing all \(totalRows) rows overwrites the whole tensor")
+        }
+    }
+
+    fileprivate static func validateImplantNeuron(
+        mlpModule: String,
+        neuronIndex: Int,
+        gateSharpness: Float,
+        scale: Float,
+        tensorShapes: [String: [Int]]?
+    ) throws(EditValidationError) {
+        guard neuronIndex >= 0 else {
+            throw .invalidRowIndices(tensor: mlpModule, reason: "negative neuron index \(neuronIndex)")
+        }
+        guard gateSharpness.isFinite, SwiGLUNeuronSpec.gateSharpnessRange.contains(gateSharpness) else {
+            throw .nonFiniteValue(
+                target: mlpModule,
+                detail: "gateSharpness must be finite and in \(SwiGLUNeuronSpec.gateSharpnessRange)"
+            )
+        }
+        guard scale.isFinite else {
+            throw .nonFiniteValue(target: mlpModule, detail: "scale must be finite")
+        }
+        let segments = mlpModule.split(separator: ".").map { $0.lowercased() }
+        if segments.contains("switch_mlp") || segments.contains("switch_glu") {
+            throw .invalidIdentifier(field: "mlp_module", value: mlpModule)
+        }
+        guard let tensorShapes else { return }
+        let gateCandidates = [
+            "\(mlpModule).gate_proj.weight",
+            "\(mlpModule).w1.weight",
+            "\(mlpModule).shared_expert.gate_proj.weight",
+            "\(mlpModule).shared_expert.w1.weight",
+        ]
+        if let gateShape = gateCandidates.compactMap({ tensorShapes[$0] }).first, gateShape.count == 2 {
+            let totalNeurons = gateShape[0]
+            guard totalNeurons > 1 else {
+                throw .wholeTensorRescale(target: mlpModule, reason: "cannot overwrite the only neuron in a 1-neuron MLP")
+            }
+            guard neuronIndex < totalNeurons else {
+                throw .invalidRowIndices(tensor: mlpModule, reason: "neuron \(neuronIndex) out of bounds 0..<\(totalNeurons)")
+            }
         }
     }
 }

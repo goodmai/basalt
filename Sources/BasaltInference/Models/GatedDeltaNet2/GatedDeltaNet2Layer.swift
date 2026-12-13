@@ -70,7 +70,8 @@ package final class GatedDeltaNet2Attention: Module {
         _ x: MLXArray,
         cache: ArraysCache?,
         useChunked: Bool = true,
-        useMetal: Bool = true
+        useMetal: Bool = true,
+        probe: (any ForwardProbe)? = nil
     ) -> MLXArray {
         let (batch, steps, dtype) = (x.dim(0), x.dim(1), x.dtype)
         guard steps > 0 else {
@@ -107,7 +108,10 @@ package final class GatedDeltaNet2Attention: Module {
         }
 
         let gate = silu(gProj(x).reshaped(batch, steps, numHeads, headVDim).asType(.float32)).asType(dtype)
-        let gated = oNorm(recurrenceOut.asType(dtype)) * gate
+        let rawGated = oNorm(recurrenceOut.asType(dtype)) * gate
+        let gated = probe.map {
+            Qwen4ForwardProbe.applyHeadMask(rawGated.transposed(0, 2, 1, 3), layerIdx: layerIdx, probe: $0).transposed(0, 2, 1, 3)
+        } ?? rawGated
         return oProj(gated.reshaped(batch, steps, -1))
     }
 
@@ -179,7 +183,9 @@ package final class GDN2SelfAttention: Module {
     package func callAsFunction(
         _ x: MLXArray,
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
-        cache: KVCache?
+        cache: KVCache?,
+        layerIdx: Int = 0,
+        probe: (any ForwardProbe)? = nil
     ) -> MLXArray {
         let (b, l) = (x.dim(0), x.dim(1))
         var queries = qNorm(qProj(x).reshaped(b, l, heads, headDim)).transposed(0, 2, 1, 3)
@@ -190,15 +196,26 @@ package final class GDN2SelfAttention: Module {
         queries = applyRotaryPosition(rope, to: queries, offset: offset)
         keys = applyRotaryPosition(rope, to: keys, offset: offset)
 
-        let attended = attentionWithCacheUpdate(
-            queries: queries,
-            keys: keys,
-            values: values,
-            cache: cache,
-            scale: scale,
-            mask: mask
-        )
-        return oProj(attended.transposed(0, 2, 1, 3).reshaped(b, l, -1))
+        let attended: MLXArray
+        if let probe, probe.wantsAttention(layer: layerIdx) {
+            let (kAll, vAll) = cache?.update(keys: keys, values: values) ?? (keys, values)
+            attended = Qwen4ForwardProbe.explicitAttention(
+                Qwen4ForwardProbe.AttentionInputs(queries: queries, keys: kAll, values: vAll, scale: scale, mask: mask),
+                layerIdx: layerIdx,
+                probe: probe
+            )
+        } else {
+            attended = attentionWithCacheUpdate(
+                queries: queries,
+                keys: keys,
+                values: values,
+                cache: cache,
+                scale: scale,
+                mask: mask
+            )
+        }
+        let probed = probe.map { Qwen4ForwardProbe.applyHeadMask(attended, layerIdx: layerIdx, probe: $0) } ?? attended
+        return oProj(probed.transposed(0, 2, 1, 3).reshaped(b, l, -1))
     }
 }
 
@@ -219,6 +236,7 @@ package final class GDN2MLP: Module, UnaryLayer {
 }
 
 package final class GDN2DecoderLayer: Module {
+    let layerIdx: Int
     let isAttention: Bool
     let isSliding: Bool
 
@@ -228,6 +246,7 @@ package final class GDN2DecoderLayer: Module {
     @ModuleInfo(key: "mlp") var mlp: GDN2MLP
 
     package init(_ config: GatedDeltaNet2Configuration, layerIdx: Int) {
+        self.layerIdx = layerIdx
         self.isAttention = config.isAttentionLayer(layerIdx)
         self.isSliding = config.isSlidingAttentionLayer(layerIdx)
         self._inputLayerNorm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
@@ -245,14 +264,15 @@ package final class GDN2DecoderLayer: Module {
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
         cache: KVCache?,
         useChunked: Bool = true,
-        useMetal: Bool = true
+        useMetal: Bool = true,
+        probe: (any ForwardProbe)? = nil
     ) -> MLXArray {
         let normed = inputLayerNorm(x)
         let mixed: MLXArray
         if let full = attn as? GDN2SelfAttention {
-            mixed = full(normed, mask: mask, cache: cache)
+            mixed = full(normed, mask: mask, cache: cache, layerIdx: layerIdx, probe: probe)
         } else if let linear = attn as? GatedDeltaNet2Attention {
-            mixed = linear(normed, cache: cache as? ArraysCache, useChunked: useChunked, useMetal: useMetal)
+            mixed = linear(normed, cache: cache as? ArraysCache, useChunked: useChunked, useMetal: useMetal, probe: probe)
         } else {
             preconditionFailure("Unexpected attention module in GDN2DecoderLayer")
         }

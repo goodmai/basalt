@@ -7,13 +7,31 @@ public enum ControlTokenFamily: String, Sendable, Equatable, Hashable, CaseItera
     case qwen
     case alice
     case gigaChat = "gigachat"
+    case harmony
+    case deepseek
+    case glm
+    case llama
+    case mistral
+    case cohere
+    case granite
+    case nemotron
+    case multimodalSpeech = "multimodal_speech"
     case generic
 
-    public static let allKnown: Set<ControlTokenFamily> = [.gemma, .qwen, .alice, .gigaChat]
+    public static let allKnown: Set<ControlTokenFamily> = Set(Self.allCases.filter { $0 != .generic })
 
     public static func detect(
         profileName: String?,
         modelType: String?,
+        addedTokens: [String] = []
+    ) -> ControlTokenFamily {
+        detect(modelType: modelType, modelID: nil, profileName: profileName, addedTokens: addedTokens)
+    }
+
+    public static func detect(
+        modelType: String?,
+        modelID: String? = nil,
+        profileName: String? = nil,
         addedTokens: [String] = []
     ) -> ControlTokenFamily {
         if let fromProfile = detectIdentifier(profileName) {
@@ -22,45 +40,93 @@ public enum ControlTokenFamily: String, Sendable, Equatable, Hashable, CaseItera
         if let fromModelType = detectIdentifier(modelType) {
             return fromModelType
         }
+        if let fromModelID = detectIdentifier(modelID) {
+            return fromModelID
+        }
         return detectAddedTokens(addedTokens)
     }
+
+    private static let identifierRules: [(substrings: [String], wordPrefixes: [String], family: ControlTokenFamily)] = [
+        (["gemma"], [], .gemma),
+        (["qwen_omni", "qwen2_5_omni", "qwen3_omni", "qwen-omni", "qwen2.5-omni", "qwen3-omni"], [], .multimodalSpeech),
+        (["qwen"], [], .qwen),
+        (["alice", "yandex"], [], .alice),
+        (["gigachat"], [], .gigaChat),
+        (["gpt_oss", "gpt-oss", "harmony"], [], .harmony),
+        (["deepseek", "kimi", "moonshot"], [], .deepseek),
+        (["chatglm", "glm"], [], .glm),
+        (["cohere_asr", "cohere-asr", "flung", "llada", "diffucoder", "whisper", "parakeet", "moshi", "mimi", "modernbert", "siglip", "sam3"], [], .multimodalSpeech),
+        (["cohere", "command"], ["aya"], .cohere),
+        (["granite"], [], .granite),
+        (["llama", "minicpm", "nanbeige", "lumine", "slonik", "inkling"], [], .llama),
+        (["mistral", "devstral", "mixtral", "ministral", "codestral", "pixtral"], [], .mistral),
+        (["nemotron", "lfm2", "lfm3", "phi4", "phi-4", "hunyuan", "baichuan", "internlm", "stepfun", "bailing"], ["ling", "step"], .nemotron),
+    ]
+
+    private static let addedTokenRules: [(markers: Set<String>, family: ControlTokenFamily)] = [
+        (["<start_of_turn>", "<end_of_turn>", "<|turn>", "<turn|>", "<|channel>"], .gemma),
+        (["<|role_sep|>", "<|message_sep|>", "<|function_call|>", "<|function_result|>"], .gigaChat),
+        (["[COT_START]", "[COT_END]", "[TOOL_CALL_START]", "[TOOL_RESULT_START]"], .alice),
+        (["<|constrain|>", "<|message|>", "<|return|>"], .harmony),
+        (["<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", "<｜User｜>", "<｜Assistant｜>", "<｜fim▁begin｜>", "<|im_middle|>", "<|tool_calls_section_begin|>"], .deepseek),
+        (["[gMASK]", "<sop>", "<|observation|>", "<|begin_of_box|>"], .glm),
+        (["<|begin_of_text|>", "<|start_header_id|>", "<|eot_id|>", "<|header_start|>", "<|python_tag|>"], .llama),
+        (["[INST]", "[/INST]", "[TOOL_CALLS]", "[THINK]"], .mistral),
+        (["<|START_OF_TURN_TOKEN|>", "<|END_OF_TURN_TOKEN|>", "<|START_THINKING|>", "<|START_ACTION|>"], .cohere),
+        (["<|start_of_role|>", "<|end_of_role|>", "<doctag>"], .granite),
+        (["<|mdm_mask|>", "<|startoftranscript|>", "<|transcribe|>", "<|audio_bos|>", "<|pnc|>", "<|itn|>"], .multimodalSpeech),
+        (["<extra_id_0>", "<extra_id_1>", "<|tool_call_start|>", "<|tool_call_end|>"], .nemotron),
+        (["<|im_start|>", "<|im_end|>"], .qwen),
+    ]
 
     private static func detectIdentifier(_ raw: String?) -> ControlTokenFamily? {
         guard let normalized = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !normalized.isEmpty, normalized != "generic" else {
             return nil
         }
-        if normalized.contains("gemma") { return .gemma }
-        if normalized.contains("qwen") { return .qwen }
-        if normalized.contains("alice") || normalized.contains("yandex") { return .alice }
-        if normalized.contains("gigachat") { return .gigaChat }
+        let components = normalized.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        for rule in identifierRules {
+            if rule.substrings.contains(where: { normalized.contains($0) }) {
+                return rule.family
+            }
+            if matchesWordPrefix(rule.wordPrefixes, components: components) {
+                return rule.family
+            }
+        }
         return nil
+    }
+
+    private static func matchesWordPrefix(_ prefixes: [String], components: [String]) -> Bool {
+        for prefix in prefixes {
+            for component in components {
+                if component == prefix { return true }
+                if component.hasPrefix(prefix), component.dropFirst(prefix.count).first?.isNumber == true {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private static func detectAddedTokens(_ addedTokens: [String]) -> ControlTokenFamily {
         let normalized = Set(addedTokens.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
-        if !normalized.isDisjoint(with: ["<start_of_turn>", "<end_of_turn>", "<|turn>", "<turn|>", "<|channel>"]) {
-            return .gemma
-        }
-        if !normalized.isDisjoint(with: ["<|role_sep|>", "<|message_sep|>", "<|function_call|>", "<|function_result|>"]) {
-            return .gigaChat
-        }
-        if !normalized.isDisjoint(with: ["[COT_START]", "[COT_END]", "[TOOL_CALL_START]", "[TOOL_RESULT_START]"]) {
-            return .alice
-        }
-        if !normalized.isDisjoint(with: ["<|im_start|>", "<|im_end|>"]) {
-            return .qwen
+        for rule in addedTokenRules where !normalized.isDisjoint(with: rule.markers) {
+            return rule.family
         }
         return .generic
     }
 }
 
-public enum ControlTokenKind: String, Sendable, Equatable, Hashable, Codable {
+public enum ControlTokenKind: String, Sendable, Equatable, Hashable, CaseIterable, Codable {
     case turnDelimiter = "turn_delimiter"
     case thinkingDirective = "thinking_directive"
     case toolMarkup = "tool_markup"
     case mediaPlaceholder = "media_placeholder"
     case specialControl = "special_control"
+    case fimInfill = "fim_infill"
+    case diffusionMask = "diffusion_mask"
+    case audioControl = "audio_control"
+    case reservedControl = "reserved_control"
 }
 
 public enum ControlTokenAction: String, Sendable, Equatable, Hashable, CaseIterable, Codable {

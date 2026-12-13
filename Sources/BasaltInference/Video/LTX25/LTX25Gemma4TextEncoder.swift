@@ -324,14 +324,16 @@ package final class LTX25Gemma4TextEncoder {
 
     package static func padHiddenStatesToMultiple(
         _ states4D: MLXArray,
-        multiple: Int
+        multiple: Int,
+        minLength: Int = 1
     ) -> (states: MLXArray, mask: MLXArray) {
         let m = max(1, multiple)
         let b = states4D.dim(0)
         let l = states4D.dim(1)
         let d = states4D.dim(2)
         let k = states4D.dim(3)
-        let paddedLen = max(m, ((l + m - 1) / m) * m)
+        let targetBase = max(l, max(m, minLength))
+        let paddedLen = ((targetBase + m - 1) / m) * m
         if paddedLen == l {
             return (states4D, MLXArray.ones([b, l], dtype: .int32))
         }

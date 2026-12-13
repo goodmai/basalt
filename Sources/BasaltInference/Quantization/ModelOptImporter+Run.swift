@@ -54,16 +54,17 @@ extension ModelOptImporter {
             throw Refused(description: "\(stem) matches exclude_modules but carries quantization scales")
         }
         if kind == .plain, weight.dtype == .uint8 {
-            throw Refused(description: "\(stem) is uint8 without a single scalar weight_scale (per-channel or block FP8 is not imported)")
+            throw Refused(description: "\(stem) is uint8 without a valid scalar, per-channel, or block-32 MXFP8 scale")
         }
         switch kind {
         case .nvfp4:
             return try convertNVFP4(stem: stem, arrays: arrays, denseDType: denseDType, summary: &summary)
         case .fp8:
-            summary.fp8 += 1
-            let (converted, rmse) = Self.fp8(stem: stem, weight: weight, scale: arrays[stem + ".weight_scale"]!)
-            summary.fp8MaxRelativeRMSE = max(summary.fp8MaxRelativeRMSE, rmse)
-            return converted
+            return try convertFP8OrMXFP8(kind: .fp8, stem: stem, weight: weight, arrays: arrays, denseDType: denseDType, summary: &summary)
+        case .fp8PerChannel:
+            return try convertFP8OrMXFP8(kind: .fp8PerChannel, stem: stem, weight: weight, arrays: arrays, denseDType: denseDType, summary: &summary)
+        case .mxfp8:
+            return try convertFP8OrMXFP8(kind: .mxfp8, stem: stem, weight: weight, arrays: arrays, denseDType: denseDType, summary: &summary)
         case .plain:
             summary.plain += 1
             var out = [stem + ".weight": weight]
@@ -131,11 +132,13 @@ extension ModelOptImporter {
             throw Refused(description: "config.json is not a JSON object")
         }
         config["quantization_config"] = nil
-        var quantization: [String: Any] = ["group_size": groupSize, "bits": 4, "mode": "nvfp4"]
+        let top = Self.topLevelQuantization(algorithm: algorithm, groupSize: groupSize)
+        var quantization: [String: Any] = ["group_size": top.groupSize, "bits": top.bits, "mode": top.mode]
         for key in weights.keys where key.hasSuffix(".scales") {
             let stem = String(key.dropLast(".scales".count))
-            if weights[stem + ".global_scale"] == nil {
-                quantization[stem] = ["group_size": Self.fp8GroupSize, "bits": 8, "mode": "affine"]
+            if let stemQ = Self.stemQuantization(stem: stem, weights: weights),
+               stemQ.mode != top.mode || stemQ.bits != top.bits || stemQ.groupSize != top.groupSize {
+                quantization[stem] = ["group_size": stemQ.groupSize, "bits": stemQ.bits, "mode": stemQ.mode]
             }
         }
         for path in keptDensePaths where weights[path + ".weight"] != nil && weights[path + ".scales"] == nil {

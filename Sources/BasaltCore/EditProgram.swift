@@ -7,6 +7,14 @@ public enum EditOp: Sendable, Codable, Equatable {
     case shiftMatched(pattern: String, start: Int, count: Int, valueKey: String)
     case clip(tensor: String, factor: Float)
     case rows(tensor: String, rowIndices: [Int], valuesKey: String)
+    case implantNeuron(
+        mlpModule: String,
+        neuronIndex: Int,
+        readKey: String,
+        writeKey: String,
+        gateSharpness: Float,
+        scale: Float
+    )
 
     private enum CodingKeys: String, CodingKey {
         case op
@@ -24,6 +32,11 @@ public enum EditOp: Sendable, Codable, Equatable {
         case factor
         case rowIndices = "row_indices"
         case valuesKey = "values_key"
+        case mlpModule = "mlp_module"
+        case neuronIndex = "neuron_index"
+        case readKey = "read_key"
+        case writeKey = "write_key"
+        case gateSharpness = "gate_sharpness"
     }
 
     private enum Kind: String, Codable {
@@ -33,6 +46,7 @@ public enum EditOp: Sendable, Codable, Equatable {
         case shiftMatched = "shift_matched"
         case clip
         case rows
+        case implantNeuron = "implant_neuron"
     }
 
     public init(from decoder: Decoder) throws {
@@ -77,6 +91,15 @@ public enum EditOp: Sendable, Codable, Equatable {
                 rowIndices: try container.decode([Int].self, forKey: .rowIndices),
                 valuesKey: try container.decode(String.self, forKey: .valuesKey)
             )
+        case .implantNeuron:
+            self = .implantNeuron(
+                mlpModule: try container.decode(String.self, forKey: .mlpModule),
+                neuronIndex: try container.decode(Int.self, forKey: .neuronIndex),
+                readKey: try container.decode(String.self, forKey: .readKey),
+                writeKey: try container.decode(String.self, forKey: .writeKey),
+                gateSharpness: try container.decode(Float.self, forKey: .gateSharpness),
+                scale: try container.decode(Float.self, forKey: .scale)
+            )
         }
     }
 
@@ -115,6 +138,14 @@ public enum EditOp: Sendable, Codable, Equatable {
             try container.encode(tensor, forKey: .tensor)
             try container.encode(rowIndices, forKey: .rowIndices)
             try container.encode(valuesKey, forKey: .valuesKey)
+        case .implantNeuron(let mlpModule, let neuronIndex, let readKey, let writeKey, let gateSharpness, let scale):
+            try container.encode(Kind.implantNeuron, forKey: .op)
+            try container.encode(mlpModule, forKey: .mlpModule)
+            try container.encode(neuronIndex, forKey: .neuronIndex)
+            try container.encode(readKey, forKey: .readKey)
+            try container.encode(writeKey, forKey: .writeKey)
+            try container.encode(gateSharpness, forKey: .gateSharpness)
+            try container.encode(scale, forKey: .scale)
         }
     }
 
@@ -126,6 +157,8 @@ public enum EditOp: Sendable, Codable, Equatable {
             tensor
         case .shiftMatched(let pattern, _, _, _):
             pattern
+        case .implantNeuron(let mlpModule, _, _, _, _, _):
+            mlpModule
         }
     }
 
@@ -141,6 +174,8 @@ public enum EditOp: Sendable, Codable, Equatable {
             []
         case .rows(_, _, let valuesKey):
             [valuesKey]
+        case .implantNeuron(_, _, let readKey, let writeKey, _, _):
+            [readKey, writeKey]
         }
     }
 }

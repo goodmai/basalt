@@ -28,6 +28,8 @@ public protocol InferenceEngine: AudioTranscriber {
     var activeAdapter: String? { get async }
     var dkeOverlayNames: [String] { get async }
     var ropeStatus: ModelRoPEStatus { get async }
+    var controlTokenCatalog: ResolvedControlTokenCatalog { get async }
+    var controlTokensProcessed: ControlTokenTelemetry? { get async }
     func loadAdapters(_ directories: [String: URL]) async throws(BasaltError)
     func loadDKEOverlays(calibrationURL: URL, overlays: [(name: String, url: URL)]) async throws(BasaltError)
     func useAdapter(_ name: String?) async throws(BasaltError)
@@ -60,6 +62,8 @@ extension InferenceEngine {
     public var activeAdapter: String? { get async { nil } }
     public var dkeOverlayNames: [String] { get async { [] } }
     public var ropeStatus: ModelRoPEStatus { get async { .empty } }
+    public var controlTokenCatalog: ResolvedControlTokenCatalog { get async { .empty } }
+    public var controlTokensProcessed: ControlTokenTelemetry? { get async { nil } }
     public func loadDKEOverlays(calibrationURL: URL, overlays: [(name: String, url: URL)]) async throws(BasaltError) {
         guard overlays.isEmpty else {
             throw .invalidRequestStructure(details: "this engine serves no DKE overlays")

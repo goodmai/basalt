@@ -4,6 +4,13 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
+struct LTX25VideoGrid {
+    let frames: Int
+    let height: Int
+    let width: Int
+    let fps: Float
+}
+
 struct LTX25BlockContext {
     let videoMod: MLXArray
     let audioMod: MLXArray
@@ -19,6 +26,7 @@ struct LTX25BlockContext {
     let audioRoPE: (cos: MLXArray, sin: MLXArray)
     let crossVideoRoPE: (cos: MLXArray, sin: MLXArray)
     let crossAudioRoPE: (cos: MLXArray, sin: MLXArray)
+    let interleavedRoPE: Bool
 }
 
 final class LTX25RealBlock: Module {
@@ -94,17 +102,17 @@ final class LTX25RealBlock: Module {
 
         var vx = video
         let vNorm1 = rmsNorm(vx) * (Float(1.0) + vSlots[1]) + vSlots[0]
-        vx = vx + vSlots[2] * attn1(vNorm1, qRoPE: ctx.videoRoPE, kRoPE: ctx.videoRoPE)
+        vx = vx + vSlots[2] * attn1(vNorm1, qRoPE: ctx.videoRoPE, kRoPE: ctx.videoRoPE, interleavedRoPE: ctx.interleavedRoPE)
         let vCrossIn = rmsNorm(vx) * (Float(1.0) + vSlots[7]) + vSlots[6]
-        let vTxt = rmsNorm(ctx.videoContext) * (Float(1.0) + vPromptSlots[1]) + vPromptSlots[0]
-        vx = vx + vSlots[8] * attn2(vCrossIn, context: vTxt)
+        let vTxt = ctx.videoContext * (Float(1.0) + vPromptSlots[1]) + vPromptSlots[0]
+        vx = vx + vSlots[8] * attn2(vCrossIn, context: vTxt, interleavedRoPE: ctx.interleavedRoPE)
 
         var ax = audio
         let aNorm1 = rmsNorm(ax) * (Float(1.0) + aSlots[1]) + aSlots[0]
-        ax = ax + aSlots[2] * audioAttn1(aNorm1, qRoPE: ctx.audioRoPE, kRoPE: ctx.audioRoPE)
+        ax = ax + aSlots[2] * audioAttn1(aNorm1, qRoPE: ctx.audioRoPE, kRoPE: ctx.audioRoPE, interleavedRoPE: ctx.interleavedRoPE)
         let aCrossIn = rmsNorm(ax) * (Float(1.0) + aSlots[7]) + aSlots[6]
-        let aTxt = rmsNorm(ctx.audioContext) * (Float(1.0) + aPromptSlots[1]) + aPromptSlots[0]
-        ax = ax + aSlots[8] * audioAttn2(aCrossIn, context: aTxt)
+        let aTxt = ctx.audioContext * (Float(1.0) + aPromptSlots[1]) + aPromptSlots[0]
+        ax = ax + aSlots[8] * audioAttn2(aCrossIn, context: aTxt, interleavedRoPE: ctx.interleavedRoPE)
 
         (vx, ax) = applyAVCrossAttention(vx: vx, ax: ax, ctx: ctx)
 
@@ -122,12 +130,24 @@ final class LTX25RealBlock: Module {
         let aSS = (audioA2VTable[0 ..< 4].expandedDimensions(axis: 0) + ctx.v2aScaleShift.reshaped(-1, 4, audioDim)).split(parts: 4, axis: 1)
         let vGate = videoA2VTable[4 ..< 5].expandedDimensions(axis: 0) + ctx.a2vGate.reshaped(-1, 1, videoDim)
         let aGate = audioA2VTable[4 ..< 5].expandedDimensions(axis: 0) + ctx.v2aGate.reshaped(-1, 1, audioDim)
-        let vQ = vBase * (Float(1.0) + vSS[1]) + vSS[0]
-        let aKV = aBase * (Float(1.0) + aSS[3]) + aSS[2]
-        let vOut = vx + vGate * audioToVideoAttn(vQ, context: aKV, qRoPE: ctx.crossVideoRoPE, kRoPE: ctx.crossAudioRoPE)
-        let aQ = aBase * (Float(1.0) + aSS[1]) + aSS[0]
-        let vKV = vBase * (Float(1.0) + vSS[3]) + vSS[2]
-        let aOut = ax + aGate * videoToAudioAttn(aQ, context: vKV, qRoPE: ctx.crossAudioRoPE, kRoPE: ctx.crossVideoRoPE)
+        let vQ = vBase * (Float(1.0) + vSS[0]) + vSS[1]
+        let aKV = aBase * (Float(1.0) + aSS[0]) + aSS[1]
+        let vOut = vx + vGate * audioToVideoAttn(
+            vQ,
+            context: aKV,
+            qRoPE: ctx.crossVideoRoPE,
+            kRoPE: ctx.crossAudioRoPE,
+            interleavedRoPE: ctx.interleavedRoPE
+        )
+        let aQ = aBase * (Float(1.0) + aSS[2]) + aSS[3]
+        let vKV = vBase * (Float(1.0) + vSS[2]) + vSS[3]
+        let aOut = ax + aGate * videoToAudioAttn(
+            aQ,
+            context: vKV,
+            qRoPE: ctx.crossAudioRoPE,
+            kRoPE: ctx.crossVideoRoPE,
+            interleavedRoPE: ctx.interleavedRoPE
+        )
         return (vOut, aOut)
     }
 
@@ -187,34 +207,16 @@ package final class LTX25RealTransformer: Module {
         videoContext: MLXArray,
         audioContext: MLXArray,
         timestep: Float,
-        grid: (frames: Int, height: Int, width: Int)
+        grid: (frames: Int, height: Int, width: Int),
+        fps: Float = 24.0
     ) -> (video: MLXArray, audio: MLXArray) {
         let modelDType = scaleShiftTable.dtype
-        let sinT = LTX25RoPE.sinusoidalTimestep(MLXArray([timestep * config.timestepScaleMultiplier]), dim: 256).asType(modelDType)
-        let (vMod, vEmb) = timeEmbed(sinT)
-        let (aMod, aEmb) = audioTimeEmbed(sinT)
-        let (vpMod, _) = promptAdaLN(sinT)
-        let (apMod, _) = audioPromptAdaLN(sinT)
-        let (a2vSS, _) = avVideoScaleShift(sinT)
-        let (a2vG, _) = avVideoGate(sinT)
-        let (v2aSS, _) = avAudioScaleShift(sinT)
-        let (v2aG, _) = avAudioGate(sinT)
-        let vRoPE = LTX25RoPE.video3D(
-            frames: grid.frames, height: grid.height, width: grid.width, config: config
-        )
-        let aRoPE = LTX25RoPE.audio1D(
-            length: audioLatents.dim(1), dim: config.audioDim,
-            theta: config.ropeTheta, maxPos: config.audioPosEmbedMaxPos
-        )
-        let crossVRoPE = LTX25RoPE.audio1D(
-            length: videoLatents.dim(1), dim: config.audioDim,
-            theta: config.ropeTheta, maxPos: config.audioPosEmbedMaxPos
-        )
-        let ctx = LTX25BlockContext(
-            videoMod: vMod, audioMod: aMod, videoPromptMod: vpMod, audioPromptMod: apMod,
-            a2vScaleShift: a2vSS, a2vGate: a2vG, v2aScaleShift: v2aSS, v2aGate: v2aG,
-            videoContext: videoContext.asType(modelDType), audioContext: audioContext.asType(modelDType),
-            videoRoPE: vRoPE, audioRoPE: aRoPE, crossVideoRoPE: crossVRoPE, crossAudioRoPE: aRoPE
+        let (ctx, vEmb, aEmb) = buildBlockContext(
+            audioLength: audioLatents.dim(1),
+            videoContext: videoContext.asType(modelDType),
+            audioContext: audioContext.asType(modelDType),
+            timestep: timestep,
+            grid: LTX25VideoGrid(frames: grid.frames, height: grid.height, width: grid.width, fps: fps)
         )
         var vx = projIn(videoLatents.asType(modelDType))
         var ax = audioProjIn(audioLatents.asType(modelDType))
@@ -227,9 +229,56 @@ package final class LTX25RealTransformer: Module {
         return (vFinal, aFinal)
     }
 
+    private func buildBlockContext(
+        audioLength: Int,
+        videoContext: MLXArray,
+        audioContext: MLXArray,
+        timestep: Float,
+        grid: LTX25VideoGrid
+    ) -> (ctx: LTX25BlockContext, vEmb: MLXArray, aEmb: MLXArray) {
+        let modelDType = scaleShiftTable.dtype
+        let scaledT = timestep * config.timestepScaleMultiplier
+        let sinT = LTX25RoPE.sinusoidalTimestep(MLXArray([scaledT]), dim: 256).asType(modelDType)
+        let gateT = timestep * config.crossAttnTimestepScaleMultiplier
+        let gateSinT = abs(gateT - scaledT) < 1e-6
+            ? sinT
+            : LTX25RoPE.sinusoidalTimestep(MLXArray([gateT]), dim: 256).asType(modelDType)
+        let (vMod, vEmb) = timeEmbed(sinT)
+        let (aMod, aEmb) = audioTimeEmbed(sinT)
+        let (vpMod, _) = promptAdaLN(sinT)
+        let (apMod, _) = audioPromptAdaLN(sinT)
+        let (a2vSS, _) = avVideoScaleShift(sinT)
+        let (a2vG, _) = avVideoGate(gateSinT)
+        let (v2aSS, _) = avAudioScaleShift(sinT)
+        let (v2aG, _) = avAudioGate(gateSinT)
+        let vRoPE = LTX25RoPE.video3D(
+            frames: grid.frames, height: grid.height, width: grid.width, fps: grid.fps, config: config
+        )
+        let aRoPE = LTX25RoPE.audio1D(
+            length: audioLength, dim: config.audioDim,
+            config: config, maxPos: config.audioPosEmbedMaxPos
+        )
+        let crossVRoPE = LTX25RoPE.videoCrossAttn1D(
+            frames: grid.frames, height: grid.height, width: grid.width, fps: grid.fps, config: config
+        )
+        let crossARoPE = LTX25RoPE.audio1D(
+            length: audioLength, dim: config.audioCrossAttentionDim,
+            config: config, maxPos: config.crossAttnPosEmbedMaxPos
+        )
+        let ctx = LTX25BlockContext(
+            videoMod: vMod, audioMod: aMod, videoPromptMod: vpMod, audioPromptMod: apMod,
+            a2vScaleShift: a2vSS, a2vGate: a2vG, v2aScaleShift: v2aSS, v2aGate: v2aG,
+            videoContext: videoContext, audioContext: audioContext,
+            videoRoPE: vRoPE, audioRoPE: aRoPE, crossVideoRoPE: crossVRoPE, crossAudioRoPE: crossARoPE,
+            interleavedRoPE: config.isInterleavedRoPE
+        )
+        return (ctx, vEmb, aEmb)
+    }
+
     private func finalizeStream(_ x: MLXArray, emb: MLXArray, table: MLXArray, proj: Linear) -> MLXArray {
         let xf = x.asType(.float32)
-        let normed = (xf * rsqrt(mean(xf * xf, axis: -1, keepDims: true) + config.normEps)).asType(x.dtype)
+        let centered = xf - mean(xf, axis: -1, keepDims: true)
+        let normed = (centered * rsqrt(mean(centered * centered, axis: -1, keepDims: true) + config.normEps)).asType(x.dtype)
         let shift = table[0 ..< 1].expandedDimensions(axis: 0) + emb.expandedDimensions(axis: 1)
         let scale = table[1 ..< 2].expandedDimensions(axis: 0) + emb.expandedDimensions(axis: 1)
         return proj(normed * (Float(1.0) + scale) + shift)

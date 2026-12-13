@@ -108,6 +108,7 @@ public struct PromptCacheReport: Sendable, Codable {
     public var namespaces: [NamespaceReport]
     public var leases = 0
     public var launches: [LaunchCacheReport] = []
+    public var phaseAlignment: PhaseAlignmentDiagnostics?
 
     public init(budget: ByteCount, bytes: ByteCount, evictions: Int, namespaces: [NamespaceReport]) {
         self.budget = budget

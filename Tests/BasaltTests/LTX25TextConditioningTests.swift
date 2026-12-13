@@ -392,6 +392,211 @@ struct LTX25Gemma4AndPhasedRunnerTests {
     }
 }
 
+@Suite("LTX-2.5 Denoising, 3D RoPE, VAE Padding & Scheduler Parity (#1254)", .serialized)
+struct LTX25DenoisingParityTests {
+    @Test("LTX25RoPE.video3D interleaves (t, h, w) per frequency and uses midpoint coordinates with fps scaling (#228)")
+    func video3DRoPEInterleavedAndMidpointsCPUParity() {
+        var cfg = LTX25RealConfig.tiny()
+        cfg.numAttentionHeads = 2
+        cfg.attentionHeadDim = 16
+        cfg.vaeScaleFactors = [8, 32, 32]
+        cfg.posEmbedMaxPos = 20
+        cfg.baseHeight = 2048
+        cfg.baseWidth = 2048
+        cfg.causalOffset = 1
+        cfg.ropeTheta = 10_000.0
+        cfg.ropeDoublePrecision = true
+
+        let (cosArr, sinArr) = LTX25RoPE.video3D(frames: 2, height: 2, width: 2, fps: 24.0, config: cfg)
+        eval(cosArr, sinArr)
+        #expect(cosArr.shape == [8, 16] && sinArr.shape == [8, 16])
+        let cFlat = cosArr.asArray(Float.self)
+        let sFlat = sinArr.asArray(Float.self)
+
+        let perAxis = 32 / 6
+        let padSize = 16 - perAxis * 3
+        #expect(padSize == 1)
+        let freqs = (0 ..< perAxis).map { i in
+            Float(pow(10_000.0, Double(i) / Double(perAxis - 1)) * Double.pi * 0.5)
+        }
+        var tok = 0
+        for f in 0 ..< 2 {
+            let tStart = max(0.0, Double(f * 8 + 1 - 8)) / 24.0
+            let tEnd = max(0.0, Double((f + 1) * 8 + 1 - 8)) / 24.0
+            let tNorm = Float(2.0 * (0.5 * (tStart + tEnd) / 20.0) - 1.0)
+            for r in 0 ..< 2 {
+                let hNorm = Float(2.0 * ((Double(r) + 0.5) * 32.0 / 2048.0) - 1.0)
+                for c in 0 ..< 2 {
+                    let wNorm = Float(2.0 * ((Double(c) + 0.5) * 32.0 / 2048.0) - 1.0)
+                    let row = tok * 16
+                    #expect(abs(cFlat[row] - 1.0) < 1e-6 && abs(sFlat[row]) < 1e-6)
+                    for i in 0 ..< perAxis {
+                        let base = row + padSize + i * 3
+                        #expect(abs(cFlat[base] - cos(tNorm * freqs[i])) < 1e-4)
+                        #expect(abs(cFlat[base + 1] - cos(hNorm * freqs[i])) < 1e-4)
+                        #expect(abs(cFlat[base + 2] - cos(wNorm * freqs[i])) < 1e-4)
+                        #expect(abs(sFlat[base + 2] - sin(wNorm * freqs[i])) < 1e-4)
+                    }
+                    tok += 1
+                }
+            }
+        }
+    }
+
+    @Test("LTX25RoPE.videoCrossAttn1D shares temporal seconds per frame and audio1D scales by hop/sampleRate (#228)")
+    func crossAttnAndAudioRoPETimestampParity() {
+        let cfg = LTX25RealConfig.tiny()
+        let (vCos, vSin) = LTX25RoPE.videoCrossAttn1D(frames: 2, height: 2, width: 3, fps: 24.0, config: cfg)
+        let (aCos, aSin) = LTX25RoPE.audio1D(length: 4, dim: cfg.audioDim, config: cfg, maxPos: cfg.audioPosEmbedMaxPos)
+        eval(vCos, vSin, aCos, aSin)
+        #expect(vCos.shape == [12, cfg.audioCrossAttentionDim / 2])
+        #expect(aCos.shape == [4, cfg.audioDim / 2])
+
+        let frame0Diff = max(abs(vCos[0] - vCos[5])).item(Float.self)
+        let frameDelta = max(abs(vCos[0] - vCos[6])).item(Float.self)
+        #expect(frame0Diff < 1e-6 && frameDelta > 1e-4)
+
+        let aFlat = aCos.asArray(Float.self)
+        let halfA = cfg.audioDim / 2
+        let f0Freq = Float(Double.pi * 0.5)
+        let midSec0 = 0.5 * (0.0 + 1.0) * 160.0 / 16_000.0
+        let expectedA0 = cos(Float(2.0 * (midSec0 / 20.0) - 1.0) * f0Freq)
+        let midSec1 = 0.5 * (1.0 + 5.0) * 160.0 / 16_000.0
+        let expectedA1 = cos(Float(2.0 * (midSec1 / 20.0) - 1.0) * f0Freq)
+        #expect(abs(aFlat[0] - expectedA0) < 1e-4)
+        #expect(abs(aFlat[halfA] - expectedA1) < 1e-4)
+    }
+
+    @Test("LTX25RealTransformer finalizeStream applies LayerNorm (invariant to constant DC channel shift)")
+    func finalLayerNormDCShiftInvariance() throws {
+        let model = try Self.makeZeroedIdentitySingleBlockModel()
+        let vBase = MLXRandom.normal([1, 4, 16], dtype: .float32, key: MLXRandom.key(12595))
+        let vShifted = vBase + Float(10.0)
+        let aLat = MLXArray.zeros([1, 2, 16], dtype: .float32)
+        let vCtx = MLXArray.zeros([1, 2, model.config.crossAttentionDim], dtype: .float32)
+        let aCtx = MLXArray.zeros([1, 2, model.config.audioCrossAttentionDim], dtype: .float32)
+        let outBase = model.predictVelocity(videoLatents: vBase, audioLatents: aLat, videoContext: vCtx, audioContext: aCtx, timestep: 0.5, grid: (1, 2, 2))
+        let outShifted = model.predictVelocity(videoLatents: vShifted, audioLatents: aLat, videoContext: vCtx, audioContext: aCtx, timestep: 0.5, grid: (1, 2, 2))
+        eval(outBase.video, outShifted.video)
+        let dcShiftDelta = max(abs(outBase.video.asType(.float32) - outShifted.video.asType(.float32))).item(Float.self)
+        #expect(dcShiftDelta < 0.05)
+    }
+
+    @Test("LTX25RealBlock applyAVCrossAttention uses [a2v_scale, a2v_shift, v2a_scale, v2a_shift] slot order")
+    func blockAVCrossAttentionScaleShiftSlotOrder() throws {
+        let model = try Self.makeZeroedIdentitySingleBlockModel()
+        let eye16 = MLXArray.eye(16, dtype: .bfloat16)
+        let gateOneVideo = MLXArray(
+            Array(repeating: Float(0.0), count: 64) + Array(repeating: Float(1.0), count: 16),
+            [5, 16]
+        ).asType(.bfloat16)
+        let shiftRampAudio = MLXArray(
+            Array(repeating: Float(0.0), count: 16)
+                + (0 ..< 16).map { Float($0) - 7.5 }
+                + Array(repeating: Float(0.0), count: 48),
+            [5, 16]
+        ).asType(.bfloat16)
+        try model.update(
+            parameters: ModuleParameters.unflattened([
+                ("transformer_blocks.0.audio_a2v_cross_attn_scale_shift_table", shiftRampAudio),
+                ("transformer_blocks.0.video_a2v_cross_attn_scale_shift_table", gateOneVideo),
+                ("transformer_blocks.0.audio_to_video_attn.to_v.weight", eye16),
+                ("transformer_blocks.0.audio_to_video_attn.to_out.0.weight", eye16),
+            ]),
+            verify: .none
+        )
+        let zeroV = MLXArray.zeros([1, 4, 16], dtype: .float32)
+        let aLat = MLXArray.zeros([1, 2, 16], dtype: .float32)
+        let vCtx = MLXArray.zeros([1, 2, model.config.crossAttentionDim], dtype: .float32)
+        let aCtx = MLXArray.zeros([1, 2, model.config.audioCrossAttentionDim], dtype: .float32)
+        let a2vRampOut = model.predictVelocity(videoLatents: zeroV, audioLatents: aLat, videoContext: vCtx, audioContext: aCtx, timestep: 0.5, grid: (1, 2, 2))
+        eval(a2vRampOut.video)
+        #expect(max(abs(a2vRampOut.video.asType(.float32))).item(Float.self) > 1.0)
+    }
+
+    private static func makeZeroedIdentitySingleBlockModel() throws -> LTX25RealTransformer {
+        var cfg = LTX25RealConfig.tiny()
+        cfg.numLayers = 1
+        cfg.numAttentionHeads = 1
+        cfg.attentionHeadDim = 16
+        cfg.inChannels = 16
+        cfg.outChannels = 16
+        cfg.crossAttentionDim = 16
+        cfg.audioNumAttentionHeads = 1
+        cfg.audioAttentionHeadDim = 16
+        cfg.audioInChannels = 16
+        cfg.audioOutChannels = 16
+        cfg.audioCrossAttentionDim = 16
+        let model = LTX25RealTransformer(cfg)
+        var updates: [(String, MLXArray)] = []
+        for (k, v) in model.parameters().flattened() {
+            updates.append((k, MLXArray.zeros(v.shape, dtype: v.dtype)))
+        }
+        try model.update(parameters: ModuleParameters.unflattened(updates), verify: .none)
+        let eye16 = MLXArray.eye(16, dtype: .bfloat16)
+        try model.update(
+            parameters: ModuleParameters.unflattened([
+                ("proj_in.weight", eye16),
+                ("proj_out.weight", eye16),
+            ]),
+            verify: .none
+        )
+        return model
+    }
+
+    @Test("LTX25RealVideoVAE uses temporal edge-replicate padding and LTX25SchedulerConfig distinguishes distilled vs dynamic shift")
+    func vaeTemporalEdgePaddingAndSchedulerParity() throws {
+        let leaf = LTX25Conv3dLeaf(inChannels: 2, outChannels: 2)
+        let kernel = MLXArray.zeros([2, 3, 3, 3, 2], dtype: .float32)
+        kernel[0, 0, 1, 1, 0] = MLXArray(Float(1.0))
+        kernel[0, 1, 1, 1, 0] = MLXArray(Float(1.0))
+        kernel[0, 2, 1, 1, 0] = MLXArray(Float(1.0))
+        try leaf.update(
+            parameters: ModuleParameters.unflattened([
+                ("conv.weight", kernel),
+                ("conv.bias", MLXArray.zeros([2], dtype: .float32)),
+            ]),
+            verify: .none
+        )
+        let x = MLXArray.ones([1, 2, 2, 2, 2], dtype: .float32)
+        let nonCausal = leaf(x, causal: false)
+        let causal = leaf(x, causal: true)
+        eval(nonCausal, causal)
+        #expect(abs(nonCausal[0, 0, 0, 0, 0].item(Float.self) - 3.0) < 1e-5)
+        #expect(abs(causal[0, 0, 0, 0, 0].item(Float.self) - 3.0) < 1e-5)
+
+        let distilled = LTX25SchedulerConfig.parse([
+            "use_dynamic_shifting": false,
+            "shift": 1.0,
+            "shift_terminal": NSNull(),
+            "base_image_seq_len": 1024,
+            "max_image_seq_len": 4096,
+        ])
+        #expect(distilled.isDistilled)
+        let sig8 = distilled.buildSigmas(steps: 8, imageSeqLen: 288)
+        #expect(sig8 == LTX25SchedulerConfig.distilledSigmaValues + [0.0])
+        let sig12 = distilled.buildSigmas(steps: 12, imageSeqLen: 288)
+        #expect(sig12.count == 13 && sig12.first == 1.0 && sig12.last == 0.0)
+
+        let dynamic = LTX25SchedulerConfig.parse([
+            "use_dynamic_shifting": true,
+            "base_image_seq_len": 1024,
+            "max_image_seq_len": 4096,
+            "base_shift": 0.95,
+            "max_shift": 2.05,
+            "shift_terminal": 0.1,
+        ])
+        #expect(!dynamic.isDistilled)
+        let sigDyn = dynamic.buildSigmas(steps: 10, imageSeqLen: 1024)
+        #expect(sigDyn.count == 11 && abs(sigDyn[9] - 0.1) < 1e-4 && sigDyn[10] == 0.0)
+
+        let states = MLXArray.ones([1, 17, 4, 2], dtype: .float32)
+        let (padded, mask) = LTX25Gemma4TextEncoder.padHiddenStatesToMultiple(states, multiple: 128, minLength: 1024)
+        eval(padded, mask)
+        #expect(padded.shape == [1, 1024, 4, 2] && mask.shape == [1, 1024])
+    }
+}
+
 enum LTX25ConditioningTestFixtures {
     static func runVideo(
         runner: PhasedVideoRunnerActor,

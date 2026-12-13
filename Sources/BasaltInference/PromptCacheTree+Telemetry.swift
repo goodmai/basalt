@@ -16,9 +16,33 @@ extension PromptCacheTree {
     }
 
     func report(namespace: String?) -> PromptCacheReport {
-        PromptCacheReport(
+        var report = PromptCacheReport(
             budget: byteBudget, bytes: byteCount, evictions: evictions,
             namespaces: roots.filter { namespace == nil || $0.key == namespace }.sorted { $0.key < $1.key }.map(Self.namespaceReport))
+        report.phaseAlignment = inferredPhaseAlignment(namespace: namespace)
+        return report
+    }
+
+    private func inferredPhaseAlignment(namespace: String?) -> PhaseAlignmentDiagnostics? {
+        for (key, root) in roots.sorted(by: { $0.key < $1.key }) {
+            if let namespace, key != namespace { continue }
+            var pending = Array(root.children.values)
+            while let node = pending.popLast() {
+                for layerArrays in node.layers {
+                    if let keyTensor = layerArrays.first, keyTensor.ndim == 4, keyTensor.dim(3) >= 2 {
+                        let chunkSize = min(max(16, node.tokens.count), 64)
+                        let cfg = PhaseAlignmentConfig(
+                            ropeHeadDim: keyTensor.dim(3),
+                            ropeTheta: 10_000.0,
+                            chunkSize: chunkSize,
+                            boundaryOffset: 0)
+                        return PhaseAwareKVAnalyzer.analyze(cfg, source: "prompt_cache")
+                    }
+                }
+                pending.append(contentsOf: node.children.values)
+            }
+        }
+        return nil
     }
 
     private static func namespaceReport(_ entry: (key: String, value: PromptCacheNode)) -> NamespaceReport {

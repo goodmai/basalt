@@ -65,7 +65,8 @@ package final class Mamba3Mixer: Module {
     package func callAsFunction(
         _ x: MLXArray,
         cache: ArraysCache?,
-        useChunked: Bool = true
+        useChunked: Bool = true,
+        probe: (any ForwardProbe)? = nil
     ) -> MLXArray {
         let (batch, steps, dtype) = (x.dim(0), x.dim(1), x.dtype)
         guard steps > 0 else {
@@ -101,7 +102,10 @@ package final class Mamba3Mixer: Module {
         if let ssmMask {
             withSkip = MLX.where(ssmMask.expandedDimensions(axes: [2, 3, 4]), withSkip, MLXArray.zeros(like: withSkip))
         }
-        let gated = gateAndReduce(withSkip, z: proj.z.asType(.float32))
+        let rawGated = gateAndReduce(withSkip, z: proj.z.asType(.float32))
+        let gated = probe.map {
+            Qwen4ForwardProbe.applyHeadMask(rawGated.transposed(0, 2, 1, 3), layerIdx: layerIdx, probe: $0).transposed(0, 2, 1, 3)
+        } ?? rawGated
         return outProj(gated.reshaped(batch, steps, dInner).asType(dtype))
     }
 

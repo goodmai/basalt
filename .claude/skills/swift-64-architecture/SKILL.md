@@ -49,6 +49,10 @@ When asked to design or refactor a module:
 3. **Failure & Cancellation Topology**: How errors and task cancellations propagate across layers.
 4. **Implementation Skeleton**: Idiomatic Swift 6.4 code ready for compilation.
 
+## Self-Improving Spec-Review Findings Loop (Mandatory)
+- **Before approving any spec, RFC, or architecture design**, run `swift scripts/defect_journal.swift checklist --stage spec-review` and cross-check every requirement against `DJ-1..DJ-22` (including the 120-finding OSS audit catalog).
+- **After any spec review uncovers a new systemic architectural hazard** not yet in `DJ-1..DJ-22`, record it via `swift scripts/defect_journal.swift record ...` and **update BOTH** `.claude/skills/defect-journal/SKILL.md` AND `scripts/defect_journal.swift` (`RulesCatalog` + `SR-*` checklist) — and notify `x2metal` if it touches Metal/kernels — so future spec reviews automatically catch it.
+
 ## Related skills
 
 All skills live in `.claude/skills/<name>/SKILL.md` (mirrored at `.agents/skills/`). Start from `swiftcoder` when unsure.

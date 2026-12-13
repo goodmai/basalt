@@ -360,7 +360,9 @@ final class LaCTSlidingAttention: Module {
     func callAsFunction(
         _ x: MLXArray,
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
-        cache: KVCache?
+        cache: KVCache?,
+        layerIdx: Int = 0,
+        probe: (any ForwardProbe)? = nil
     ) -> MLXArray {
         let (batch, length) = (x.dim(0), x.dim(1))
         let q = applyRotaryPosition(
@@ -374,8 +376,17 @@ final class LaCTSlidingAttention: Module {
             offset: cache?.ropeOffset
         )
         let v = vProj(x).reshaped(batch, length, config.numKeyValueHeads, config.headDim).transposed(0, 2, 1, 3)
-        let out = attentionWithCacheUpdate(queries: q, keys: k, values: v, cache: cache, scale: scale, mask: mask)
-        return oProj(out.transposed(0, 2, 1, 3).reshaped(batch, length, -1))
+        let out: MLXArray
+        if let probe, probe.wantsAttention(layer: layerIdx) {
+            let (kAll, vAll) = cache?.update(keys: k, values: v) ?? (k, v)
+            out = Qwen4ForwardProbe.explicitAttention(
+                Qwen4ForwardProbe.AttentionInputs(queries: q, keys: kAll, values: vAll, scale: scale, mask: mask),
+                layerIdx: layerIdx, probe: probe)
+        } else {
+            out = attentionWithCacheUpdate(queries: q, keys: k, values: v, cache: cache, scale: scale, mask: mask)
+        }
+        let probed = probe.map { Qwen4ForwardProbe.applyHeadMask(out, layerIdx: layerIdx, probe: $0) } ?? out
+        return oProj(probed.transposed(0, 2, 1, 3).reshaped(batch, length, -1))
     }
 }
 
@@ -402,10 +413,12 @@ final class LaCTBlock: Module {
         _ x: MLXArray,
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
         swaCache: KVCache?,
-        fwCache: FastWeightLayerCache?
+        fwCache: FastWeightLayerCache?,
+        layerIdx: Int = 0,
+        probe: (any ForwardProbe)? = nil
     ) -> MLXArray {
         guard x.dim(1) > 0 else { return x }
-        let afterAttn = x + selfAttn(inputNorm(x), mask: mask, cache: swaCache)
+        let afterAttn = x + selfAttn(inputNorm(x), mask: mask, cache: swaCache, layerIdx: layerIdx, probe: probe)
         let afterFW = afterAttn + fastWeight(fwNorm(afterAttn), cache: fwCache)
         return afterFW + mlp(postAttentionNorm(afterFW))
     }
@@ -424,24 +437,28 @@ final class LaCTModelInner: Module {
         _norm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
     }
 
-    func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+    func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?, probe: (any ForwardProbe)? = nil) -> MLXArray {
         var h = embedTokens(inputs)
         let firstSWA = cache.flatMap { $0.isEmpty ? nil : $0[0] }
         let swaMask = makeAttentionMask(n: h.dim(1), cache: firstSWA, windowSize: config.windowSize)
         for (index, layer) in layers.enumerated() {
             let swaCache = cache.flatMap { 2 * index < $0.count ? $0[2 * index] : nil }
             let fwCache = cache.flatMap { 2 * index + 1 < $0.count ? ($0[2 * index + 1] as? FastWeightLayerCache) : nil }
-            h = layer(h, mask: swaMask, swaCache: swaCache, fwCache: fwCache)
+            h = layer(h, mask: swaMask, swaCache: swaCache, fwCache: fwCache, layerIdx: index, probe: probe)
+            if let probe {
+                h = probe.residual(layer: index, h)
+            }
         }
         return norm(h)
     }
 }
 
-public final class LaCTModel: Module, LLMModel, LoRAModel {
+public final class LaCTModel: Module, LLMModel, KVCacheDimensionProvider, LoRAModel, BasaltProbableModel {
     public static let modelType = "lact_swiglu"
     public static let aliasModelType = "lact"
     public static let modelTypes = [modelType, aliasModelType]
     public let vocabularySize: Int
+    public let kvHeads: [Int]
     public let configuration: LaCTConfiguration
     @ModuleInfo(key: "model") var model: LaCTModelInner
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
@@ -449,6 +466,7 @@ public final class LaCTModel: Module, LLMModel, LoRAModel {
     public init(_ config: LaCTConfiguration) {
         self.configuration = config
         self.vocabularySize = config.vocabSize
+        self.kvHeads = (0 ..< config.numHiddenLayers).flatMap { _ in [config.numKeyValueHeads, config.numFastWeightHeads] }
         _model.wrappedValue = LaCTModelInner(config)
         if !config.tieWordEmbeddings {
             _lmHead.wrappedValue = Linear(config.hiddenSize, config.vocabSize, bias: false)
@@ -460,7 +478,11 @@ public final class LaCTModel: Module, LLMModel, LoRAModel {
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-        let hidden = model(inputs, cache: cache)
+        forwardWithProbe(inputs, cache: cache, probe: currentBasaltForwardProbe)
+    }
+
+    package func forwardWithProbe(_ inputs: MLXArray, cache: [KVCache]?, probe: (any ForwardProbe)?) -> MLXArray {
+        let hidden = model(inputs, cache: cache, probe: probe ?? currentBasaltForwardProbe)
         return lmHead.map { $0(hidden) } ?? model.embedTokens.asLinear(hidden)
     }
 
@@ -477,83 +499,8 @@ public final class LaCTModel: Module, LLMModel, LoRAModel {
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
-        LaCTCheckpoint.sanitize(weights, config: configuration)
-    }
-}
-
-enum LaCTCheckpoint {
-    private static let replacements: [(String, String)] = [
-        ("model.embeddings.weight", "model.embed_tokens.weight"),
-        (".attn_norm.", ".input_layernorm."),
-        (".mlp_norm.", ".post_attention_layernorm."),
-        (".attn.w0", ".fast_weight.w1_init"),
-        (".attn.w1", ".fast_weight.w2_init"),
-        (".attn.w2", ".fast_weight.w3_init"),
-        (".attn.lr_proj.", ".fast_weight.lr_proj."),
-        (".attn.q_conv.", ".fast_weight.q_conv."),
-        (".attn.k_conv.", ".fast_weight.k_conv."),
-        (".attn.v_conv.", ".fast_weight.v_conv."),
-        (".attn.q_proj.", ".self_attn.q_proj."),
-        (".attn.k_proj.", ".self_attn.k_proj."),
-        (".attn.v_proj.", ".self_attn.v_proj."),
-        (".attn.o_proj.", ".self_attn.o_proj."),
-        (".q_conv.weight", ".q_conv.conv.weight"),
-        (".q_conv.bias", ".q_conv.conv.bias"),
-        (".k_conv.weight", ".k_conv.conv.weight"),
-        (".k_conv.bias", ".k_conv.conv.bias"),
-        (".v_conv.weight", ".v_conv.conv.weight"),
-        (".v_conv.bias", ".v_conv.conv.bias"),
-    ]
-
-    static func sanitize(_ weights: [String: MLXArray], config: LaCTConfiguration) -> [String: MLXArray] {
-        var out: [String: MLXArray] = [:]
-        out.reserveCapacity(weights.count)
-        for (rawKey, value) in weights {
-            if config.tieWordEmbeddings && rawKey.hasPrefix("lm_head.") { continue }
-            if rawKey.contains("rotary_emb.inv_freq") || rawKey.contains(".momentum_proj.") { continue }
-            if rawKey.hasSuffix(".attn.qkv.weight") {
-                splitFusedQKV(rawKey, value: value, config: config, into: &out)
-                continue
-            }
-            var key = rawKey
-            for (from, to) in replacements where key.contains(from) {
-                key = key.replacingOccurrences(of: from, with: to)
-            }
-            out[key] = normalizeTensor(value, key: key, config: config)
-        }
-        return out
-    }
-
-    private static func splitFusedQKV(
-        _ rawKey: String,
-        value: MLXArray,
-        config: LaCTConfiguration,
-        into out: inout [String: MLXArray]
-    ) {
-        let prefix = String(rawKey.dropLast(".attn.qkv.weight".count)) + ".self_attn."
-        let qDim = config.hiddenSize
-        let kvDim = config.numKeyValueHeads * config.headDim
-        guard value.ndim == 2, value.dim(0) == qDim + 2 * kvDim else {
-            out[rawKey] = value
-            return
-        }
-        out[prefix + "q_proj.weight"] = value[0 ..< qDim, 0...]
-        out[prefix + "k_proj.weight"] = value[qDim ..< (qDim + kvDim), 0...]
-        out[prefix + "v_proj.weight"] = value[(qDim + kvDim)..., 0...]
-    }
-
-    private static func normalizeTensor(_ value: MLXArray, key: String, config: LaCTConfiguration) -> MLXArray {
-        let h = config.numFastWeightHeads
-        let d = config.fastWeightHeadDim
-        let m = config.fastWeightHiddenDim
-        if key.hasSuffix("_conv.conv.weight") {
-            return FastWeightMath.normalizeConvWeight(value, kernelSize: config.convKernel)
-        }
-        if key.hasSuffix(".w1_init") {
-            return config.memoryMode == .linear ? value.reshaped(1, h, d, d) : value.reshaped(1, h, m, d)
-        }
-        if key.hasSuffix(".w2_init") { return value.reshaped(1, h, d, m) }
-        if key.hasSuffix(".w3_init") { return value.reshaped(1, h, m, d) }
-        return value
+        let mapped = LaCTCheckpoint.sanitize(weights, config: configuration)
+        FlintModel.quantizeModulesMatchingPackedWeights(in: self, weights: mapped)
+        return mapped
     }
 }

@@ -196,6 +196,7 @@ public struct TelemetryCore: Sendable, Equatable {
     public private(set) var reasoning = ThinkingTelemetryReducer()
     public private(set) var reasoningMonitor = ReasoningMonitorTelemetry()
     public private(set) var umaOracle = UMAOracleReducer()
+    public private(set) var controlTokensProcessed = ControlTokenTelemetry()
     public private(set) var runReceipts: [ComposeRunReceipt] = []
     public private(set) var searchRuns: [ComposeSearchRun] = []
     private var nextRunSequence: UInt64 = 0
@@ -342,6 +343,7 @@ public struct TelemetryCore: Sendable, Equatable {
                 gpuCores: hardware?.gpuCores,
                 neuralAccelerators: hardware?.neuralAccelerators)
         }
+        snapshot.controlTokensProcessed = controlTokensProcessed.isEmpty ? nil : controlTokensProcessed
         return snapshot
     }
 }
@@ -357,6 +359,14 @@ extension TelemetryCore {
 
     public mutating func recordUMAOracle(_ sample: UMAOracleSample) {
         _ = umaOracle.record(sample)
+    }
+
+    public mutating func recordControlTokens(_ report: ControlTokenScanReport) {
+        controlTokensProcessed.record(report)
+    }
+
+    public mutating func recordControlTokens(_ telemetry: ControlTokenTelemetry) {
+        controlTokensProcessed.merge(telemetry)
     }
 
     public mutating func recordPipelineRun(

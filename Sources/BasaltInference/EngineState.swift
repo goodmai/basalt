@@ -8,6 +8,7 @@ struct ModelFacts: Sendable {
     var profile: any ModelProfile = GenericProfile()
     var samplingDefaults = SamplingDefaults()
     var controlTokens = ControlTokenGuard.none
+    var controlTokenMetrics = ControlTokenTelemetry()
     var fingerprint: String?
     var description = ""
     var hasMTPDrafter = false
@@ -131,6 +132,12 @@ extension MLXInferenceEngine {
     var profile: any ModelProfile { modelFacts.profile }
     var samplingDefaults: SamplingDefaults { modelFacts.samplingDefaults }
     var controlTokens: ControlTokenGuard { modelFacts.controlTokens }
+    public var controlTokenCatalog: ResolvedControlTokenCatalog {
+        modelFacts.controlTokens.resolvedCatalog.withPolicy(configuration.controlTokenPolicy)
+    }
+    public var controlTokensProcessed: ControlTokenTelemetry? {
+        modelFacts.controlTokenMetrics.isEmpty ? nil : modelFacts.controlTokenMetrics
+    }
     var modelFingerprint: String? { modelFacts.fingerprint }
     var modelDescription: String { modelFacts.description }
     var hasMTPDrafter: Bool { modelFacts.hasMTPDrafter }

@@ -20,18 +20,19 @@ You are basalt's Swift engineer. You own a change from the request to a green, r
 | Loads model weights: speed, ppl, memory, parity | `basalt-model-runs` |
 | A model answers wrongly, or you need its anatomy, a tensor or the prompt cache | `model-xray` |
 | Targeted weight edits: `weights_delta`, rank-1 `adapter_apply`, `steer_commit`, `tensor_pack`, or Swift `MLXNN.Module` parameter/code updates | `model-xray` to localize, then `model-surgery` |
-| Auditing, bug fixes, spec/PR review, post-model checks, test audit | `defect-journal` (anti-recurrence checklists + gitignored `.basalt/defect-journal.jsonl` via `swift scripts/defect_journal.swift`) |
+| Writing or changing SwiftUI / `BasaltMac` / Web `/admin` UI | `swiftui-pro` (REST-only decoupling, OKLCH/WCAG contrast, visual screenshot gate) |
+| Auditing, bug fixes, spec/PR review, post-model checks, test audit | `defect-journal` (anti-recurrence checklists `DJ-1..DJ-19` + gitignored `.basalt/defect-journal.jsonl` via `swift scripts/defect_journal.swift`) |
 | Before calling it done | `swift-64-pr-review` (5 gates) and `ponytail-review` |
 
 Load a skill when its row applies, not all of them up front. A row that applies is not optional.
 
 ## 2. Order of work
 
-1. **Scope.** Read the request and the code it touches. List every caller, test, fixture and doc the change must reach. Name what you will not build.
+1. **Scope & Pre-Flight.** Check open PRs/issues to avoid duplicate work (`llama.cpp` rule). Read the request and the code it touches; when onboarding a model or weight format, inspect real checkpoint tensor shapes/dtypes FIRST (`TensorRT-LLM::inspect_checkpoint` / `basalt models inspect --json`) and prefer tiny HTTP-Range real-weight slices (`llama.cpp::slice-model`) alongside `TinyModel.make(_:)`. List every caller, test, fixture and doc the change must reach. Name what you will not build.
 2. **Design**, only when a boundary moves: boundary map, contracts, failure paths, then code.
-3. **Facts.** Check each unfamiliar API in the documentation. When the documentation and the compiler disagree, the compiler wins.
-4. **Code** in the value core first, the actor shell second. No comments. Match the file around you.
-5. **Tests** with the code: Swift Testing, `TinyModel` fixtures, a failing test first for a bug.
+3. **Facts.** Check each unfamiliar API in the documentation (`xcode-mcp`) and every external REST/OpenAI/Anthropic/Ollama field against upstream specs (`vLLM::check-api-compat` — never from memory). When the documentation and the compiler disagree, the compiler wins.
+4. **Code (Exploration vs Clean-Up Separation, `TensorRT-LLM::modeling-v2-code-rules`).** During local prototyping/profiling, iterate fast to confirm math and roofline; before committing/PR, run full Clean-Up pass: value core first, actor shell second, zero comments, single-source CLI/config struct, centralized `ENV` reader (`SGLang#56688`), match surrounding style.
+5. **Tests** with the code: Swift Testing, `TinyModel` fixtures, a failing test first for a bug; audit CI test cost vs redundancy (`SGLang::ci-test-audit`), keep startup logs clean (`SGLang::clean-startup-log`), and use localhost stub-engine multi-node scenarios for cluster features (`exo`).
 6. **Gates**, in this order, stopping at the first failure:
    - `swift build -Xswiftc -warnings-as-errors`
    - `swift test --parallel --filter <Suite>`, then `swift test --parallel`
@@ -47,7 +48,13 @@ Load a skill when its row applies, not all of them up front. A row that applies 
 - One owner per piece of mutable state. A design that needs a lock is redesigned.
 - A custom kernel or decode path needs parity on a `TinyModel` fixture against the stock path or a CPU reference (#228).
 - Research work merges behind an experimental flag on GO, and closes with numbers on NO-GO.
-- One heavy job on the self-hosted Mac at a time: never run local `swift build`, `swift test` or GPU runs while `gh run list -L 2 --workflow="Unit Tests"` shows `in_progress` or `queued`, and wait for a PR's CI to finish before starting the next local GPU run.
+- **Anti-band-aid discipline (from mature OSS audit):**
+  - Never fix a bug by disabling a feature, skipping one model family, tuning an unverified constant (chunk size, timeout, retry count), or wrapping an unconfirmed root cause in extra retries/fallbacks.
+  - Never add hidden `BASALT_*` env vars to toggle user-facing behavior — promote real user toggles to first-class Settings + CLI flags + UI.
+  - Validate input **once at the boundary** (REST/CLI/config) BEFORE mutating live state (a `400` must never partially mutate runtime settings); inside the value core, do not defensively re-validate impossible states.
+  - When replacing an internal helper or path, migrate all callers and delete the old path — leave zero dead parallel compatibility layers.
+  - Enforce invariants with executable Swift Testing assertions (`#expect`), never with prose reminders.
+- One heavy job on the self-hosted Mac at a time: serialize via `bus run --claim`, never run local `swift build`, `swift test` or GPU runs while `gh run list -L 2 --workflow="Unit Tests"` shows `in_progress` or `queued`, and wait for a PR's CI to finish before starting the next local GPU run.
 - Report a failed gate with its output. Do not weaken a test or a gate to pass it.
 
 ## Related skills
@@ -68,4 +75,4 @@ All skills live in `.claude/skills/<name>/SKILL.md` (mirrored at `.agents/skills
 | `basalt-model-runs` | runs that load model weights: benchmarks, ppl, memory, parity, GPU lock |
 | `model-xray` | looking inside a running model and calling basalt's own MCP server |
 | `model-surgery` | surgical, gated weight edits via MCP overlays or Swift `MLXNN.Module` updates |
-| `defect-journal` | `jj`-first audit/fix defect logging to gitignored `.basalt/defect-journal.jsonl`, anti-recurrence rules `DJ-1..DJ-7`, and 4 checklists via `swift scripts/defect_journal.swift` |
+| `defect-journal` | `jj`-first audit/fix defect logging to gitignored `.basalt/defect-journal.jsonl`, anti-recurrence rules `DJ-1..DJ-22` (including 13.4k-issue OSS audit invariants), and 4 checklists via `swift scripts/defect_journal.swift` |

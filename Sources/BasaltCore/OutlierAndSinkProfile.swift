@@ -9,22 +9,26 @@ public enum QuantizabilityRiskTier: String, Sendable, Codable, Equatable, CaseIt
 public struct OutlierProfileRequest: Sendable, Codable, Equatable {
     public static let promptCount = 1...32
     public static let sinkTokenRange = 1...64
+    public static let topDonorRange = 0...128
 
     public var prompts: [String]
     public var sinkTokenCount: Int
     public var deadNeuronThreshold: Double
     public var layers: [Int]?
+    public var topDonorNeurons: Int
 
     public init(
         prompts: [String],
         sinkTokenCount: Int = 1,
         deadNeuronThreshold: Double = 1e-3,
-        layers: [Int]? = nil
+        layers: [Int]? = nil,
+        topDonorNeurons: Int = 0
     ) {
         self.prompts = prompts
         self.sinkTokenCount = sinkTokenCount
         self.deadNeuronThreshold = deadNeuronThreshold
         self.layers = layers
+        self.topDonorNeurons = topDonorNeurons
     }
 
     public init(from decoder: any Decoder) throws {
@@ -33,6 +37,7 @@ public struct OutlierProfileRequest: Sendable, Codable, Equatable {
         self.sinkTokenCount = try container.decodeIfPresent(Int.self, forKey: .sinkTokenCount) ?? 1
         self.deadNeuronThreshold = try container.decodeIfPresent(Double.self, forKey: .deadNeuronThreshold) ?? 1e-3
         self.layers = try container.decodeIfPresent([Int].self, forKey: .layers)
+        self.topDonorNeurons = try container.decodeIfPresent(Int.self, forKey: .topDonorNeurons) ?? 0
     }
 
     public func validate(layerCount: Int? = nil) throws(BasaltError) {
@@ -48,6 +53,9 @@ public struct OutlierProfileRequest: Sendable, Codable, Equatable {
         guard deadNeuronThreshold.isFinite, deadNeuronThreshold >= 0 else {
             throw .invalidRequestStructure(details: "outlier_profile: deadNeuronThreshold must be finite and non-negative")
         }
+        guard Self.topDonorRange.contains(topDonorNeurons) else {
+            throw .invalidRequestStructure(details: "outlier_profile: topDonorNeurons must lie in \(Self.topDonorRange)")
+        }
         if let layers {
             guard !layers.isEmpty, layers.allSatisfy({ $0 >= 0 }) else {
                 throw .invalidRequestStructure(details: "outlier_profile: layers must be a non-empty list of non-negative indices")
@@ -59,7 +67,32 @@ public struct OutlierProfileRequest: Sendable, Codable, Equatable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case prompts, sinkTokenCount, deadNeuronThreshold, layers
+        case prompts, sinkTokenCount, deadNeuronThreshold, layers, topDonorNeurons
+    }
+}
+
+public struct DonorNeuronCandidate: Sendable, Codable, Equatable {
+    public var neuronIndex: Int
+    public var weightedScore: Double
+    public var maxAbsActivation: Double
+    public var downColumnNorm: Double
+    public var layerMedianScore: Double
+    public var relativeToMedian: Double
+
+    public init(
+        neuronIndex: Int,
+        weightedScore: Double,
+        maxAbsActivation: Double,
+        downColumnNorm: Double,
+        layerMedianScore: Double,
+        relativeToMedian: Double
+    ) {
+        self.neuronIndex = neuronIndex
+        self.weightedScore = weightedScore
+        self.maxAbsActivation = maxAbsActivation
+        self.downColumnNorm = downColumnNorm
+        self.layerMedianScore = layerMedianScore
+        self.relativeToMedian = relativeToMedian
     }
 }
 
@@ -85,6 +118,7 @@ public struct LayerOutlierMetrics: Sendable, Codable, Equatable {
     public var meanAttentionSinkMass: Double?
     public var heads: [HeadSinkMetrics]
     public var riskTier: QuantizabilityRiskTier
+    public var donorNeurons: [DonorNeuronCandidate]
 
     public init(
         layerIndex: Int,
@@ -106,6 +140,21 @@ public struct LayerOutlierMetrics: Sendable, Codable, Equatable {
             excessKurtosis: excessKurtosis,
             crestFactor: crestFactor
         )
+        self.donorNeurons = []
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.layerIndex = try container.decode(Int.self, forKey: .layerIndex)
+        self.excessKurtosis = try container.decode(Double.self, forKey: .excessKurtosis)
+        self.crestFactor = try container.decode(Double.self, forKey: .crestFactor)
+        self.maxAbsActivation = try container.decode(Double.self, forKey: .maxAbsActivation)
+        self.rmsActivation = try container.decode(Double.self, forKey: .rmsActivation)
+        self.deadNeuronFraction = try container.decodeIfPresent(Double.self, forKey: .deadNeuronFraction)
+        self.meanAttentionSinkMass = try container.decodeIfPresent(Double.self, forKey: .meanAttentionSinkMass)
+        self.heads = try container.decodeIfPresent([HeadSinkMetrics].self, forKey: .heads) ?? []
+        self.riskTier = try container.decode(QuantizabilityRiskTier.self, forKey: .riskTier)
+        self.donorNeurons = try container.decodeIfPresent([DonorNeuronCandidate].self, forKey: .donorNeurons) ?? []
     }
 
     public func withHeads(_ heads: [HeadSinkMetrics]) -> LayerOutlierMetrics {
@@ -117,6 +166,17 @@ public struct LayerOutlierMetrics: Sendable, Codable, Equatable {
             copy.meanAttentionSinkMass = heads.reduce(0.0) { $0 + $1.meanSinkMass } / Double(heads.count)
         }
         return copy
+    }
+
+    public func withDonorNeurons(_ donorNeurons: [DonorNeuronCandidate]) -> LayerOutlierMetrics {
+        var copy = self
+        copy.donorNeurons = donorNeurons
+        return copy
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case layerIndex, excessKurtosis, crestFactor, maxAbsActivation, rmsActivation
+        case deadNeuronFraction, meanAttentionSinkMass, heads, riskTier, donorNeurons
     }
 }
 

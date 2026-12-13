@@ -568,6 +568,17 @@ python3 .claude/skills/metal-kernel-boost/metal_boost_memory.py summary --model 
 python3 .claude/skills/metal-kernel-boost/metal_boost_memory.py query --pattern quantized_gemv --kind dead_end
 ```
 
+### Additional High-ROI Apple Silicon Kernel Patterns (`jundot/omlx` & Dec 2026 Frontier `#1329` / `#1331`)
+- **`native_kernel_status()` Runtime Self-Audit (Zero Silent 30× Fallback):** Every custom Metal kernel family must expose its compile/load/active status so telemetry and CI immediately catch silent fallback to slow generic paths (e.g., `omlx#5798` 576-thread refusal hidden by fallback).
+- **Small-M Speculative Verify GEMM (`verify_gemm`, `M = 2..16`):** Target the exact speculative-verification batch regime where GEMV (`M=1`) underutilizes SIMD tiles and large-M GEMM wastes tile area.
+- **INT8 Activation Prefill (`oq_a8`) & Fused GPU Sampler:** Quantize activations to INT8 on-the-fly during long-prompt prefill matmuls, and fuse `temperature + top_p + top_k + penalties` into one Metal dispatch (`+12–20%` sampled decode).
+- **Zero-Copy `pread` MoE Slab Staging & PLE SSD Offload:** Stream non-resident MoE experts and Qwen4 PLE tables directly from checkpoint `.safetensors` via `pread` (lazy-dropping stock expert modules before materialization so peak load memory stays under 24 GB UMA with bit-identical greedy output).
+- **Sub-Cubic Prefill (`DropKS`, `arXiv:2612.03052`) & Precision-Aware 3-Way ANE+GPU+CPU Split:** Apply Strassen–Winograd matmuls on large prefill shapes (`+8.5–20%`), and when offloading linear projections to ANE on GatedDeltaNet hybrids, put ONLY the token-local `z` gate on INT8 ANE while keeping recurrent `qkv` at checkpoint precision on GPU.
+- **Metal Numerics Guard (`omlx#5753`):** Never use exact GPU `log2` float equality for FP8/E8M0 power-of-two checks (Apple M2/M4 `mx.log2` can carry 1-ULP error); use integer exponent bitmasks or explicit ULP tolerances.
+- **Cold-L2 Rotating-Buffer Microbenchmarking & 6-Field Experiment Log (`vLLM::kernel-microbenchmark`):** Microbenchmarks MUST rotate across `N` distinct buffer copies exceeding Apple Silicon SLC/L2 capacity (`> 48–96 MB`) so timings measure true DRAM roofline bandwidth instead of hot-cache illusions. Record every kernel experiment with the 6-field structure: `Question / Change / Correctness / Result / Observation / Next`.
+- **Apple `metalfe` NAX Compiler Canary (`mlx#3586`) & 64-Bit MoE Offsets (`llama.cpp#30610`):** Log macOS/Xcode/`metalfe` versions in Gate C and `.basalt/metal-boost-memory.jsonl`, run a 1-token NAX-vs-stock numeric parity canary on startup/CI to catch version-specific Metal shader compiler miscompilations, and mandate 64-bit (`ulong`/`size_t`) byte offsets in ALL Metal MoE/large-weight shaders (never `uint32` offsets).
+- **Fusion-Hit CI Assertions (`llama.cpp#34079`, `mlx#3658`) & Concurrency/Long-Step Stress (`sglang#37633`, `mlx#3216`):** Assert fused SDPA and custom Metal fusion hit rates via `native_kernel_status` in CI (allocator/buffer reuse must never silently disable fusions), and gate every new kernel with `8+` concurrent requests + `> 2,048`-step quantized decode stress tests.
+
 ---
 
 ## 6. Future Cross-Architecture Kernel Pipeline (`#1308` — `x2metal`)
@@ -585,5 +596,5 @@ Hand-tuned Metal kernels cover Basalt's hot paths today, while **`#1308`** track
 **Consumer Contract:** Every transpiled kernel produced by `#1308` enters `basalt` through the exact same admission gates as hand-written MSL:
 1. Justified first by `metal_boost_memory.py roofline` (`eta < 0.85` and regime matches the kernel's target bottleneck).
 2. Wrapped in `MLXFast.metalKernel` with `Device.defaultDevice() == .gpu` guard and stock MLX fallback.
-3. Clears the full **Mandatory 12-Round Adversarial Kernel Audit & Fix Gate** (Section 4): odd/non-tile shapes, `-inf` softmax, FP16 `±65504`, `E8M0=0`, barrier uniformity, bank conflicts, `DJ-12`, `DJ-13`, `DJ-18`, and `#228` `TinyModel.make(_:)` parity.
-4. Verified on Release builds via `bus run --claim` for both decode AND prefill `tok/s`, with defects logged to `.basalt/defect-journal.jsonl` and roofline measurements logged to `.basalt/metal-boost-memory.jsonl`.
+3. Clears the full **Mandatory 12-Round Adversarial Kernel Audit & Fix Gate** (Section 4): odd/non-tile shapes, `-inf` softmax, FP16 `±65504`, `E8M0=0`, barrier uniformity, bank conflicts, 64-bit `ulong` byte offsets (`llama.cpp#30610`), `metalfe` NAX parity canary (`mlx#3586`), `DJ-12`, `DJ-13`, `DJ-18`, `DJ-22`, and `#228` `TinyModel.make(_:)` parity.
+4. Verified on Release builds via `bus run --claim` with Cold-L2 rotating-buffer microbenchmarks + real-model decode/prefill `tok/s` + `native_kernel_status` fusion assertions + 8-way concurrency stress, with defects logged to `.basalt/defect-journal.jsonl` and roofline measurements logged to `.basalt/metal-boost-memory.jsonl`.
