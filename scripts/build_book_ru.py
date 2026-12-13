@@ -10,6 +10,7 @@ import os
 import pathlib
 import re
 import stat
+import subprocess
 import sys
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -19,6 +20,8 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 MONOGRAPH_DIR = REPO_ROOT / "docs" / "monograph"
 BOOK_DIR = REPO_ROOT / "docs" / "book" / "evolution-of-ai"
 PACKAGE_SWIFT = REPO_ROOT / "Package.swift"
+GITHUB_REPO_URL = "https://github.com/goodmai/basalt"
+DEFAULT_PIN_COMMIT_REF = "origin/main"
 
 SUPPORTED_LANGS: Tuple[str, ...] = (
     "ru", "en", "de", "es", "pt", "fr", "ja", "ko", "zh", "id", "ar", "sw"
@@ -953,11 +956,99 @@ LINE_TOKEN_RE = re.compile(
     r'|(?P<link>(?P<bang>!?)\[(?P<label>(?:`[^`\n]+`|[^\]\n])*)\]\((?P<target>[^)\s]+)(?P<title>(?:\s+"[^"]*")?)\))'
 )
 LINE_ANCHOR_RE = re.compile(r"^L(\d+)(?:-L(\d+))?$")
+PINNED_GITHUB_LINK_RE = re.compile(
+    r"^https://github\.com/goodmai/basalt/(?P<kind>blob|tree)/(?P<sha>[0-9a-f]{40})/(?P<path>[^#]+)(?:#(?P<anchor>.+))?$"
+)
+SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+
+_GIT_TREE_INDEX_CACHE: Dict[str, Dict[str, str]] = {}
+_GIT_FILE_TEXT_CACHE: Dict[Tuple[str, str], str] = {}
+
+
+def resolve_pin_commit(pin_commit: Optional[str]) -> Optional[str]:
+    ref = DEFAULT_PIN_COMMIT_REF if pin_commit is None else pin_commit.strip()
+    if not ref or ref.lower() == "none":
+        return None
+    candidates = [ref]
+    if ref == DEFAULT_PIN_COMMIT_REF:
+        candidates.append("HEAD")
+    last_err = ""
+    for cand in candidates:
+        proc = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "--verify", f"{cand}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            sha = proc.stdout.strip().lower()
+            if SHA40_RE.match(sha):
+                return sha
+        last_err = proc.stderr.strip() or proc.stdout.strip()
+    raise ValueError(f"Could not resolve commit ref '{ref}' in {REPO_ROOT}: {last_err}")
+
+
+def _load_git_tree_index(sha: str) -> Dict[str, str]:
+    if sha not in _GIT_TREE_INDEX_CACHE:
+        proc = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "ls-tree", "-r", "-t", "-z", sha],
+            capture_output=True,
+            check=False,
+        )
+        index: Dict[str, str] = {}
+        if proc.returncode == 0:
+            for entry in proc.stdout.split(b"\x00"):
+                if not entry or b"\t" not in entry:
+                    continue
+                meta, path_b = entry.split(b"\t", 1)
+                parts = meta.decode("ascii", errors="ignore").split()
+                if len(parts) >= 2:
+                    index[path_b.decode("utf-8", errors="replace")] = parts[1]
+        _GIT_TREE_INDEX_CACHE[sha] = index
+    return _GIT_TREE_INDEX_CACHE[sha]
+
+
+def git_object_type(sha: str, repo_rel_path: str) -> Optional[str]:
+    clean = repo_rel_path.strip("/")
+    return _load_git_tree_index(sha).get(clean)
+
+
+def git_file_text(sha: str, repo_rel_path: str) -> str:
+    clean = repo_rel_path.strip("/")
+    key = (sha, clean)
+    if key not in _GIT_FILE_TEXT_CACHE:
+        proc = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "cat-file", "-p", f"{sha}:{clean}"],
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise FileNotFoundError(f"Missing blob {sha}:{clean} in git repository")
+        _GIT_FILE_TEXT_CACHE[key] = proc.stdout.decode("utf-8", errors="replace")
+    return _GIT_FILE_TEXT_CACHE[key]
 
 
 def rel_from_dir(from_dir: pathlib.Path, repo_rel_path: str) -> str:
     abs_target = (REPO_ROOT / repo_rel_path).resolve()
     return os.path.relpath(abs_target, start=from_dir.resolve()).replace(os.sep, "/")
+
+
+def format_repo_target(
+    from_dir: pathlib.Path,
+    repo_rel_path: str,
+    pin_commit: Optional[str],
+    anchor: str = "",
+) -> str:
+    clean = repo_rel_path.strip("/")
+    if not pin_commit:
+        rel = rel_from_dir(from_dir, clean)
+        return f"{rel}#{anchor}" if anchor else rel
+    obj_type = git_object_type(pin_commit, clean)
+    if obj_type is None:
+        raise FileNotFoundError(f"Path '{clean}' does not exist in pinned commit {pin_commit}")
+    kind = "tree" if obj_type == "tree" else "blob"
+    url = f"{GITHUB_REPO_URL}/{kind}/{pin_commit}/{clean}"
+    return f"{url}#{anchor}" if anchor else url
 
 
 def rel_between_book_files(from_rel: str, to_rel: str, root_dir: pathlib.Path) -> str:
@@ -966,17 +1057,22 @@ def rel_between_book_files(from_rel: str, to_rel: str, root_dir: pathlib.Path) -
     return os.path.relpath(dst_path, start=src_dir).replace(os.sep, "/")
 
 
-def format_code_link(link: CodeLink, from_dir: pathlib.Path) -> str:
-    rel = rel_from_dir(from_dir, link.path)
+def format_code_link(link: CodeLink, from_dir: pathlib.Path, pin_commit: Optional[str] = None) -> str:
+    target = format_repo_target(from_dir, link.path, pin_commit, anchor=f"L{link.start_line}-L{link.end_line}")
     basename = pathlib.Path(link.path).name
-    return f"[`{basename}#L{link.start_line}-L{link.end_line}`]({rel}#L{link.start_line}-L{link.end_line})"
+    return f"[`{basename}#L{link.start_line}-L{link.end_line}`]({target})"
 
 
-def extract_code_lines(repo_rel_path: str, start_line: int, end_line: int) -> str:
-    full_path = REPO_ROOT / repo_rel_path
-    if not full_path.exists():
-        raise FileNotFoundError(f"Missing source file for excerpt: {repo_rel_path}")
-    lines = full_path.read_text(encoding="utf-8").splitlines()
+def extract_code_lines(
+    repo_rel_path: str, start_line: int, end_line: int, pin_commit: Optional[str] = None
+) -> str:
+    if pin_commit:
+        lines = git_file_text(pin_commit, repo_rel_path).splitlines()
+    else:
+        full_path = REPO_ROOT / repo_rel_path
+        if not full_path.exists():
+            raise FileNotFoundError(f"Missing source file for excerpt: {repo_rel_path}")
+        lines = full_path.read_text(encoding="utf-8").splitlines()
     if start_line < 1 or end_line < start_line or end_line > len(lines):
         raise ValueError(
             f"Invalid excerpt line range {start_line}-{end_line} for {repo_rel_path} (lines={len(lines)})"
@@ -996,7 +1092,12 @@ def resolve_monograph_source(stem: str, lang: str) -> Tuple[pathlib.Path, bool]:
 
 
 def rebase_monograph_target(
-    target: str, is_image: bool, chapter_dir: pathlib.Path, book_root: pathlib.Path, lang: str
+    target: str,
+    is_image: bool,
+    chapter_dir: pathlib.Path,
+    book_root: pathlib.Path,
+    lang: str,
+    pin_commit: Optional[str] = None,
 ) -> str:
     if target.startswith(("http://", "https://", "mailto:", "#")):
         return target
@@ -1014,14 +1115,29 @@ def rebase_monograph_target(
 
     if matched_chapter is not None:
         abs_target = (book_root / matched_chapter).resolve()
-    else:
-        abs_target = (MONOGRAPH_DIR / path_part).resolve()
+        rebased = os.path.relpath(abs_target, start=chapter_dir.resolve()).replace(os.sep, "/")
+        return f"{rebased}#{anchor}" if anchor else rebased
+
+    abs_target = (MONOGRAPH_DIR / path_part).resolve()
+    if not is_image and pin_commit:
+        try:
+            repo_rel = str(abs_target.relative_to(REPO_ROOT.resolve())).replace(os.sep, "/")
+        except ValueError:
+            repo_rel = ""
+        if repo_rel and not repo_rel.startswith("docs/book/"):
+            return format_repo_target(chapter_dir, repo_rel, pin_commit, anchor)
 
     rebased = os.path.relpath(abs_target, start=chapter_dir.resolve()).replace(os.sep, "/")
     return f"{rebased}#{anchor}" if anchor else rebased
 
 
-def rewrite_line_links(line: str, chapter_dir: pathlib.Path, book_root: pathlib.Path, lang: str) -> str:
+def rewrite_line_links(
+    line: str,
+    chapter_dir: pathlib.Path,
+    book_root: pathlib.Path,
+    lang: str,
+    pin_commit: Optional[str] = None,
+) -> str:
     def _repl(match: re.Match[str]) -> str:
         if match.group("link") is None:
             return match.group(0)
@@ -1030,7 +1146,12 @@ def rewrite_line_links(line: str, chapter_dir: pathlib.Path, book_root: pathlib.
         target = match.group("target")
         title_part = match.group("title") or ""
         new_target = rebase_monograph_target(
-            target, is_image=(bang == "!"), chapter_dir=chapter_dir, book_root=book_root, lang=lang
+            target,
+            is_image=(bang == "!"),
+            chapter_dir=chapter_dir,
+            book_root=book_root,
+            lang=lang,
+            pin_commit=pin_commit,
         )
         return f"{bang}[{label}]({new_target}{title_part})"
 
@@ -1038,7 +1159,11 @@ def rewrite_line_links(line: str, chapter_dir: pathlib.Path, book_root: pathlib.
 
 
 def rebase_monograph_text(
-    raw_text: str, chapter_dir: pathlib.Path, book_root: pathlib.Path, lang: str
+    raw_text: str,
+    chapter_dir: pathlib.Path,
+    book_root: pathlib.Path,
+    lang: str,
+    pin_commit: Optional[str] = None,
 ) -> str:
     out_lines: List[str] = []
     in_fence = False
@@ -1063,7 +1188,7 @@ def rebase_monograph_text(
         if in_fence:
             out_lines.append(line)
         else:
-            out_lines.append(rewrite_line_links(line, chapter_dir, book_root, lang))
+            out_lines.append(rewrite_line_links(line, chapter_dir, book_root, lang, pin_commit))
     trailing_nl = "\n" if raw_text.endswith("\n") else ""
     return "\n".join(out_lines) + trailing_nl
 
@@ -1164,8 +1289,15 @@ def render_opening_code_map(
     source_path: pathlib.Path,
     used_fallback: bool,
     lang: str,
+    pin_commit: Optional[str] = None,
 ) -> str:
-    src_rel = os.path.relpath(source_path.resolve(), start=chapter_dir.resolve()).replace(os.sep, "/")
+    src_repo_rel = str(source_path.resolve().relative_to(REPO_ROOT.resolve())).replace(os.sep, "/")
+    src_link = format_repo_target(chapter_dir, src_repo_rel, pin_commit)
+    pin_badge = (
+        f" · **Коммит кода:** [`{pin_commit[:12]}`]({GITHUB_REPO_URL}/tree/{pin_commit})"
+        if pin_commit
+        else ""
+    )
     lines: List[str] = []
     lines.append(render_part_nav(part, book_root))
     lines.append("")
@@ -1174,7 +1306,8 @@ def render_opening_code_map(
     lines.append(
         f"**Том {VOLUMES[part.volume - 1].roman} · Горизонт:** {part.years} · **Ключевые Swift-модули:** "
         + ", ".join(f"`{m}`" for m in part.primary_modules)
-        + f" · **Первоисточник монографии:** [`docs/monograph/{source_path.name}`]({src_rel})"
+        + f" · **Первоисточник монографии:** [`docs/monograph/{source_path.name}`]({src_link})"
+        + pin_badge
     )
     if used_fallback and lang != "ru":
         lines.append("")
@@ -1189,18 +1322,18 @@ def render_opening_code_map(
     lines.append("|---|---|---|---|")
     for link in part.code_links:
         lines.append(
-            f"| `{link.module}` | {format_code_link(link, chapter_dir)} | {link.role_ru} | {link.algorithm_ru} |"
+            f"| `{link.module}` | {format_code_link(link, chapter_dir, pin_commit)} | {link.role_ru} | {link.algorithm_ru} |"
         )
     lines.append("")
     lines.append("### Флагманские листинги реализации на Apple Silicon (`Swift 6.4` / `Metal 3.2–4`)")
     lines.append("")
     for ex in part.excerpts:
-        rel = rel_from_dir(chapter_dir, ex.path)
-        code_body = extract_code_lines(ex.path, ex.start_line, ex.end_line)
+        ex_url = format_repo_target(chapter_dir, ex.path, pin_commit, anchor=f"L{ex.start_line}-L{ex.end_line}")
+        code_body = extract_code_lines(ex.path, ex.start_line, ex.end_line, pin_commit)
         lines.append(f"#### {ex.title_ru}")
         lines.append("")
         lines.append(
-            f"Источник: [`{ex.path}#L{ex.start_line}-L{ex.end_line}`]({rel}#L{ex.start_line}-L{ex.end_line})"
+            f"Источник: [`{ex.path}#L{ex.start_line}-L{ex.end_line}`]({ex_url})"
         )
         lines.append("")
         lines.append(f"```{ex.language}")
@@ -1214,7 +1347,12 @@ def render_opening_code_map(
     return "\n".join(lines) + "\n"
 
 
-def render_closing_code_map(part: PartSpec, chapter_dir: pathlib.Path, book_root: pathlib.Path) -> str:
+def render_closing_code_map(
+    part: PartSpec,
+    chapter_dir: pathlib.Path,
+    book_root: pathlib.Path,
+    pin_commit: Optional[str] = None,
+) -> str:
     lines: List[str] = []
     lines.append("")
     lines.append("---")
@@ -1227,7 +1365,7 @@ def render_closing_code_map(part: PartSpec, chapter_dir: pathlib.Path, book_root
     lines.append("|---|---|---|---|")
     for link in part.test_links:
         lines.append(
-            f"| `{link.module}` | {format_code_link(link, chapter_dir)} | {link.role_ru} | {link.algorithm_ru} |"
+            f"| `{link.module}` | {format_code_link(link, chapter_dir, pin_commit)} | {link.role_ru} | {link.algorithm_ru} |"
         )
     lines.append("")
     lines.append("### Практические точки входа (`CLI` / `REST` / `MCP` / `BasaltMac`)")
@@ -1294,7 +1432,11 @@ def parse_package_targets() -> List[PackageTarget]:
     return results
 
 
-def render_series_preface(targets: Sequence[PackageTarget], chapter_dir: pathlib.Path) -> str:
+def render_series_preface(
+    targets: Sequence[PackageTarget],
+    chapter_dir: pathlib.Path,
+    pin_commit: Optional[str] = None,
+) -> str:
     total_files = sum(t.swift_files for t in targets)
     total_loc = sum(t.total_loc for t in targets)
     core_14 = [
@@ -1304,6 +1446,12 @@ def render_series_preface(targets: Sequence[PackageTarget], chapter_dir: pathlib
         "BasaltAppCore", "BasaltApp",
     ]
     tmap = {t.name: t for t in targets}
+    pkg_link = format_repo_target(chapter_dir, "Package.swift", pin_commit, anchor="L1-L286")
+    pin_note = (
+        f" (зафиксированный коммит: [`{pin_commit}`]({GITHUB_REPO_URL}/tree/{pin_commit}))"
+        if pin_commit
+        else ""
+    )
 
     lines: List[str] = [
         f"> **Серия «{BOOK_TITLE}» · Том I** · Автор: {BOOK_AUTHOR} · "
@@ -1336,7 +1484,7 @@ def render_series_preface(targets: Sequence[PackageTarget], chapter_dir: pathlib
         "",
         "## Инженерные инварианты кодовой базы `basalt`",
         "",
-        f"На момент сборки серии [`Package.swift`]({rel_from_dir(chapter_dir, 'Package.swift')}#L1-L286) "
+        f"На момент сборки серии{pin_note} [`Package.swift`]({pkg_link}) "
         f"объединяет **{len(targets)} таргетов** (**{total_files:,}** файлов `.swift`, **{total_loc:,}** строк кода):",
         "",
         "- **Value Core / Actor Shell:** математические редьюсеры, планировщики UMA, расчёт преимуществ RLVR, "
@@ -1356,7 +1504,7 @@ def render_series_preface(targets: Sequence[PackageTarget], chapter_dir: pathlib
     for idx, name in enumerate(core_14, 1):
         t = tmap[name]
         vol_label, desc = TARGET_DESCRIPTIONS_RU[name]
-        dir_link = f"[`{t.path}/`]({rel_from_dir(chapter_dir, t.path)})"
+        dir_link = f"[`{t.path}/`]({format_repo_target(chapter_dir, t.path, pin_commit)})"
         lines.append(f"| {idx} | `{t.name}` ({dir_link}) | {t.swift_files} | {t.total_loc:,} | {vol_label} | {desc} |")
 
     lines.extend(
@@ -1412,7 +1560,11 @@ def render_series_preface(targets: Sequence[PackageTarget], chapter_dir: pathlib
     return "\n".join(lines)
 
 
-def render_vol1_appendix(targets: Sequence[PackageTarget], chapter_dir: pathlib.Path) -> str:
+def render_vol1_appendix(
+    targets: Sequence[PackageTarget],
+    chapter_dir: pathlib.Path,
+    pin_commit: Optional[str] = None,
+) -> str:
     vol1_mods = ("BasaltCore", "BasaltInference", "BasaltSpeech", "BasaltHarness", "BasaltCLI", "BasaltAppCore", "BasaltApp")
     tmap = {t.name: t for t in targets}
     lines: List[str] = [
@@ -1436,7 +1588,7 @@ def render_vol1_appendix(targets: Sequence[PackageTarget], chapter_dir: pathlib.
         t = tmap[name]
         _, desc = TARGET_DESCRIPTIONS_RU[name]
         lines.append(
-            f"| `{t.name}` | [`{t.path}`]({rel_from_dir(chapter_dir, t.path)}) | {t.swift_files} | {t.total_loc:,} | {desc} |"
+            f"| `{t.name}` | [`{t.path}`]({format_repo_target(chapter_dir, t.path, pin_commit)}) | {t.swift_files} | {t.total_loc:,} | {desc} |"
         )
 
     lines.extend(
@@ -1453,7 +1605,7 @@ def render_vol1_appendix(targets: Sequence[PackageTarget], chapter_dir: pathlib.
         pref = f"[Часть {p.roman}]({pathlib.Path(p.chapter_rel).name})"
         for link in p.code_links:
             lines.append(
-                f"| {pref} | `{link.module}` | {format_code_link(link, chapter_dir)} | {link.role_ru} | {link.algorithm_ru} |"
+                f"| {pref} | `{link.module}` | {format_code_link(link, chapter_dir, pin_commit)} | {link.role_ru} | {link.algorithm_ru} |"
             )
 
     lines.extend(
@@ -1470,7 +1622,7 @@ def render_vol1_appendix(targets: Sequence[PackageTarget], chapter_dir: pathlib.
         pref = f"[Часть {p.roman}]({pathlib.Path(p.chapter_rel).name})"
         for link in p.test_links:
             lines.append(
-                f"| {pref} | `{link.module}` | {format_code_link(link, chapter_dir)} | {link.role_ru} | {link.algorithm_ru} |"
+                f"| {pref} | `{link.module}` | {format_code_link(link, chapter_dir, pin_commit)} | {link.role_ru} | {link.algorithm_ru} |"
             )
 
     lines.extend(
@@ -1493,7 +1645,11 @@ def render_vol1_appendix(targets: Sequence[PackageTarget], chapter_dir: pathlib.
     return "\n".join(lines)
 
 
-def render_vol2_appendix(targets: Sequence[PackageTarget], chapter_dir: pathlib.Path) -> str:
+def render_vol2_appendix(
+    targets: Sequence[PackageTarget],
+    chapter_dir: pathlib.Path,
+    pin_commit: Optional[str] = None,
+) -> str:
     vol2_mods = ("BasaltAdditive", "BasaltAdditiveMLX", "BasaltDKECore", "BasaltWSC", "BasaltCore", "BasaltInference", "BasaltServer")
     tmap = {t.name: t for t in targets}
     lines: List[str] = [
@@ -1518,17 +1674,19 @@ def render_vol2_appendix(targets: Sequence[PackageTarget], chapter_dir: pathlib.
         t = tmap[name]
         _, desc = TARGET_DESCRIPTIONS_RU[name]
         lines.append(
-            f"| `{t.name}` | [`{t.path}`]({rel_from_dir(chapter_dir, t.path)}) | {t.swift_files} | {t.total_loc:,} | {desc} |"
+            f"| `{t.name}` | [`{t.path}`]({format_repo_target(chapter_dir, t.path, pin_commit)}) | {t.swift_files} | {t.total_loc:,} | {desc} |"
         )
 
-    swi_code = extract_code_lines("Sources/BasaltCore/SwiGLUNeuronImplantCore.swift", 3, 35)
-    swi_rel = rel_from_dir(chapter_dir, "Sources/BasaltCore/SwiGLUNeuronImplantCore.swift")
+    swi_code = extract_code_lines("Sources/BasaltCore/SwiGLUNeuronImplantCore.swift", 3, 35, pin_commit)
+    swi_url = format_repo_target(
+        chapter_dir, "Sources/BasaltCore/SwiGLUNeuronImplantCore.swift", pin_commit, anchor="L3-L35"
+    )
     lines.extend(
         [
             "",
             "## 2. Контрольный листинг Тома II: аналитическая нормировка имплантируемых SwiGLU/GeGLU-нейронов",
             "",
-            f"Источник: [`Sources/BasaltCore/SwiGLUNeuronImplantCore.swift#L3-L35`]({swi_rel}#L3-L35)",
+            f"Источник: [`Sources/BasaltCore/SwiGLUNeuronImplantCore.swift#L3-L35`]({swi_url})",
             "",
             "```swift",
             swi_code,
@@ -1549,7 +1707,7 @@ def render_vol2_appendix(targets: Sequence[PackageTarget], chapter_dir: pathlib.
         pref = f"[Часть {p.roman}]({pathlib.Path(p.chapter_rel).name})"
         for link in p.code_links:
             lines.append(
-                f"| {pref} | `{link.module}` | {format_code_link(link, chapter_dir)} | {link.role_ru} | {link.algorithm_ru} |"
+                f"| {pref} | `{link.module}` | {format_code_link(link, chapter_dir, pin_commit)} | {link.role_ru} | {link.algorithm_ru} |"
             )
 
     lines.extend(
@@ -1566,7 +1724,7 @@ def render_vol2_appendix(targets: Sequence[PackageTarget], chapter_dir: pathlib.
         pref = f"[Часть {p.roman}]({pathlib.Path(p.chapter_rel).name})"
         for link in p.test_links:
             lines.append(
-                f"| {pref} | `{link.module}` | {format_code_link(link, chapter_dir)} | {link.role_ru} | {link.algorithm_ru} |"
+                f"| {pref} | `{link.module}` | {format_code_link(link, chapter_dir, pin_commit)} | {link.role_ru} | {link.algorithm_ru} |"
             )
 
     lines.extend(
@@ -1586,7 +1744,11 @@ def render_vol2_appendix(targets: Sequence[PackageTarget], chapter_dir: pathlib.
     return "\n".join(lines)
 
 
-def render_vol3_engineering_deep_dive(targets: Sequence[PackageTarget], chapter_dir: pathlib.Path) -> str:
+def render_vol3_engineering_deep_dive(
+    targets: Sequence[PackageTarget],
+    chapter_dir: pathlib.Path,
+    pin_commit: Optional[str] = None,
+) -> str:
     tmap = {t.name: t for t in targets}
     core_14 = [
         "BasaltCore", "BasaltInference", "BasaltAdditive", "BasaltAdditiveMLX",
@@ -1595,16 +1757,16 @@ def render_vol3_engineering_deep_dive(targets: Sequence[PackageTarget], chapter_
         "BasaltAppCore", "BasaltApp",
     ]
 
-    ex_pread = extract_code_lines("Sources/BasaltInference/ExpertPackIO.swift", 53, 90)
-    ex_dflash = extract_code_lines("Sources/BasaltInference/DiffusionLLM/DFlash2Qwen4Drafter.swift", 8, 65)
-    ex_tls = extract_code_lines("Sources/BasaltCore/Server/TLSServerConfig.swift", 9, 58)
-    ex_ts = extract_code_lines("Sources/BasaltSolver/TSV3MilestoneGateCore.swift", 3, 49)
-    ex_nnue = extract_code_lines("Sources/BasaltSolver/ChessFullThreatsEvaluator.swift", 4, 27)
-    ex_narde = extract_code_lines("Sources/BasaltEnvs/BackgammonNardeEnv.swift", 41, 79)
+    ex_pread = extract_code_lines("Sources/BasaltInference/ExpertPackIO.swift", 53, 90, pin_commit)
+    ex_dflash = extract_code_lines("Sources/BasaltInference/DiffusionLLM/DFlash2Qwen4Drafter.swift", 8, 65, pin_commit)
+    ex_tls = extract_code_lines("Sources/BasaltCore/Server/TLSServerConfig.swift", 9, 58, pin_commit)
+    ex_ts = extract_code_lines("Sources/BasaltSolver/TSV3MilestoneGateCore.swift", 3, 49, pin_commit)
+    ex_nnue = extract_code_lines("Sources/BasaltSolver/ChessFullThreatsEvaluator.swift", 4, 27, pin_commit)
+    ex_narde = extract_code_lines("Sources/BasaltEnvs/BackgammonNardeEnv.swift", 41, 79, pin_commit)
 
     def cl(path: str, s: int, e: int) -> str:
-        rel = rel_from_dir(chapter_dir, path)
-        return f"[`{path}#L{s}-L{e}`]({rel}#L{s}-L{e})"
+        url = format_repo_target(chapter_dir, path, pin_commit, anchor=f"L{s}-L{e}")
+        return f"[`{path}#L{s}-L{e}`]({url})"
 
     lines: List[str] = [
         f"> **Серия «{BOOK_TITLE}» · Том III** · Автор: {BOOK_AUTHOR} · "
@@ -1703,7 +1865,7 @@ def render_vol3_engineering_deep_dive(targets: Sequence[PackageTarget], chapter_
         "## 5. Серверная устойчивость, TLS и антирегрессионный протокол `DJ-1..DJ-22`",
         "",
         "Эксплуатационная надёжность `basalt` закреплена автоматизированным журналом дефектов "
-        f"[`scripts/defect_journal.swift`]({rel_from_dir(chapter_dir, 'scripts/defect_journal.swift')}#L1-L90), "
+        f"[`scripts/defect_journal.swift`]({format_repo_target(chapter_dir, 'scripts/defect_journal.swift', pin_commit, anchor='L1-L90')}), "
         "кодифицирующим 22 класса инженерных инвариантов (`DJ-1..DJ-22`), проверяемых на каждом коммите:",
         "",
         "| Группа правил | Диапазон | Защищаемый класс отказов в `basalt` |",
@@ -1765,9 +1927,16 @@ def render_vol3_engineering_deep_dive(targets: Sequence[PackageTarget], chapter_
     return "\n".join(lines)
 
 
-def render_master_index(targets: Sequence[PackageTarget], chapter_dir: pathlib.Path, book_root: pathlib.Path) -> str:
+def render_master_index(
+    targets: Sequence[PackageTarget],
+    chapter_dir: pathlib.Path,
+    book_root: pathlib.Path,
+    pin_commit: Optional[str] = None,
+) -> str:
     total_files = sum(t.swift_files for t in targets)
     total_loc = sum(t.total_loc for t in targets)
+    pkg_url = format_repo_target(chapter_dir, "Package.swift", pin_commit, anchor="L1-L286")
+    builder_url = format_repo_target(chapter_dir, "scripts/build_book_ru.py", pin_commit, anchor="L1-L75")
     lines: List[str] = [
         f"> **Серия «{BOOK_TITLE}» · Том III** · Автор: {BOOK_AUTHOR} · "
         "[Серия](../README.md) · [← Инженерный разбор 14 модулей](02-basalt-engineering-deep-dive.md) · "
@@ -1775,13 +1944,18 @@ def render_master_index(targets: Sequence[PackageTarget], chapter_dir: pathlib.P
         "",
         "# Полный сводный указатель модулей, листингов кода и тестов `basalt` (Тома I–III)",
         "",
-        f"Этот указатель автоматически строится напрямую из [`Package.swift`]({rel_from_dir(chapter_dir, 'Package.swift')}#L1-L286) "
-        f"компилятором [`scripts/build_book_ru.py`]({rel_from_dir(chapter_dir, 'scripts/build_book_ru.py')}#L1-L75) "
+        f"Этот указатель автоматически строится напрямую из [`Package.swift`]({pkg_url}) "
+        f"компилятором [`scripts/build_book_ru.py`]({builder_url}) "
         "и проверяется строгим валидатором на существование каждого файла и каждого диапазона `#Lstart-Lend`.",
         "",
         f"- **Всего таргетов в `Package.swift`:** {len(targets)}",
         f"- **Всего `.swift`-файлов:** {total_files:,}",
         f"- **Всего строк Swift-кода:** {total_loc:,}",
+        *(
+            [f"- **Зафиксированный коммит исходного кода:** [`{pin_commit}`]({GITHUB_REPO_URL}/tree/{pin_commit})"]
+            if pin_commit
+            else []
+        ),
         "",
         "## 1. Полный каталог всех 26 таргетов `Package.swift`",
         "",
@@ -1793,7 +1967,7 @@ def render_master_index(targets: Sequence[PackageTarget], chapter_dir: pathlib.P
         deps_str = ", ".join(f"`{d}`" for d in t.dependencies[:6]) or "—"
         if len(t.dependencies) > 6:
             deps_str += f" (+{len(t.dependencies) - 6})"
-        dir_link = f"[`{t.path}`]({rel_from_dir(chapter_dir, t.path)})"
+        dir_link = f"[`{t.path}`]({format_repo_target(chapter_dir, t.path, pin_commit)})"
         lines.append(
             f"| `{t.name}` | `{t.kind}` | {dir_link} | {t.swift_files} | {t.total_loc:,} | "
             f"{vol_label} | {deps_str} | {desc} |"
@@ -1813,7 +1987,7 @@ def render_master_index(targets: Sequence[PackageTarget], chapter_dir: pathlib.P
         part_ref = f"[Том {VOLUMES[part.volume - 1].roman} · Часть {part.roman}]({rel_part})"
         for link in part.code_links:
             lines.append(
-                f"| {part_ref} | `{link.module}` | {format_code_link(link, chapter_dir)} | {link.role_ru} | {link.algorithm_ru} |"
+                f"| {part_ref} | `{link.module}` | {format_code_link(link, chapter_dir, pin_commit)} | {link.role_ru} | {link.algorithm_ru} |"
             )
 
     lines.extend(
@@ -1830,7 +2004,7 @@ def render_master_index(targets: Sequence[PackageTarget], chapter_dir: pathlib.P
         part_ref = f"[Том {VOLUMES[part.volume - 1].roman} · Часть {part.roman}]({rel_part})"
         for link in part.test_links:
             lines.append(
-                f"| {part_ref} | `{link.module}` | {format_code_link(link, chapter_dir)} | {link.role_ru} | {link.algorithm_ru} |"
+                f"| {part_ref} | `{link.module}` | {format_code_link(link, chapter_dir, pin_commit)} | {link.role_ru} | {link.algorithm_ru} |"
             )
 
     lines.extend(
@@ -1846,10 +2020,10 @@ def render_master_index(targets: Sequence[PackageTarget], chapter_dir: pathlib.P
         rel_part = rel_between_book_files("vol3/03-master-module-and-listing-index.md", part.chapter_rel, book_root)
         part_ref = f"[Том {VOLUMES[part.volume - 1].roman} · Часть {part.roman}]({rel_part})"
         for ex in part.excerpts:
-            rel = rel_from_dir(chapter_dir, ex.path)
+            ex_url = format_repo_target(chapter_dir, ex.path, pin_commit, anchor=f"L{ex.start_line}-L{ex.end_line}")
             lines.append(
                 f"| {part_ref} | {ex.title_ru} | `{ex.language}` | "
-                f"[`{ex.path}#L{ex.start_line}-L{ex.end_line}`]({rel}#L{ex.start_line}-L{ex.end_line}) |"
+                f"[`{ex.path}#L{ex.start_line}-L{ex.end_line}`]({ex_url}) |"
             )
 
     lines.extend(
@@ -1859,6 +2033,11 @@ def render_master_index(targets: Sequence[PackageTarget], chapter_dir: pathlib.P
             "",
             f"- **Серия:** «{BOOK_TITLE}» (в 3 томах, Amazon KDP `6\" × 9\"` & EPUB3)",
             f"- **Автор:** {BOOK_AUTHOR}",
+            *(
+                [f"- **Зафиксированный коммит кода (`goodmai/basalt`):** [`{pin_commit}`]({GITHUB_REPO_URL}/tree/{pin_commit})"]
+                if pin_commit
+                else []
+            ),
             "- **Лицензия:** текст — [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), листинги кода — MIT",
             "- **Платформа верификации:** Apple Silicon, Swift 6.4 (`strict concurrency .v6`), MLX-Swift, Metal 3.2/4",
             "",
@@ -1875,6 +2054,7 @@ def render_volume_readme(
     kdp: Dict[str, object],
     chapter_stats: Dict[str, Dict[str, int]],
     book_root: pathlib.Path,
+    pin_commit: Optional[str] = None,
 ) -> str:
     vol_dir = book_root / vol.slug
     prev_vol = f"[← Том {VOLUMES[vol.number - 2].roman}](../{VOLUMES[vol.number - 2].slug}/README.md)" if vol.number > 1 else "[← Хаб серии](../README.md)"
@@ -1889,6 +2069,11 @@ def render_volume_readme(
         "",
         f"**Автор:** {BOOK_AUTHOR}  ",
         f"**Том:** {vol.roman} из 3 · **Формат печати:** Amazon KDP `6\" × 9\"` (152.4 × 228.6 мм) + EPUB3  ",
+        *(
+            [f"**Зафиксированный коммит кода:** [`{pin_commit}`]({GITHUB_REPO_URL}/tree/{pin_commit})  "]
+            if pin_commit
+            else []
+        ),
         f"**Оценка объёма (6\"×9\"):** ~{kdp['estimated_pages_6x9']} стр. ({vol_stats['words']:,} слов, {vol_stats['images']} формульных изображений)  ",
         f"**Толщина корешка (KDP):** белая бумага `55 lb` — **{kdp['spine_white_in']} in** ({kdp['spine_white_mm']} мм) · кремовая `55 lb` — **{kdp['spine_cream_in']} in** ({kdp['spine_cream_mm']} мм)  ",
         f"**Размер полной обложки с вылетами (белая бумага):** `{kdp['cover_wrap_white_in']} in`  ",
@@ -1923,6 +2108,7 @@ def render_volume_readme(
             f"| {chapter_titles[ch_rel]} | [`{fname}`]({fname}) | {st['words']:,} | {st['lines']:,} | {st['images']} |"
         )
 
+    builder_url = format_repo_target(vol_dir, "scripts/build_book_ru.py", pin_commit, anchor="L1-L75")
     lines.extend(
         [
             "",
@@ -1932,7 +2118,7 @@ def render_volume_readme(
             f"- **Поля разворота:** внутреннее (gutter) `{kdp['inner_gutter_in']} in`, внешнее `{kdp['outer_margin_in']} in`, верх/низ `{kdp['top_margin_in']} in`.",
             "- **Ключевые Swift-модули тома:** " + ", ".join(f"`{m}`" for m in vol.key_modules) + ".",
             f"- **Экспорт тома в KDP EPUB3 / Print PDF:** `python3 scripts/build_book_ru.py --kdp-export --out-dir /tmp/kdp-evolution-of-ai` "
-            f"(см. [`scripts/build_book_ru.py`]({rel_from_dir(vol_dir, 'scripts/build_book_ru.py')}#L1-L75)).",
+            f"(см. [`scripts/build_book_ru.py`]({builder_url})).",
             "",
             f"> **Серия «{BOOK_TITLE}»** · {prev_vol} · [Хаб серии](../README.md) · {next_vol}",
             "",
@@ -1946,12 +2132,15 @@ def render_series_readme(
     vol_kdp: Dict[int, Dict[str, object]],
     targets: Sequence[PackageTarget],
     book_root: pathlib.Path,
+    pin_commit: Optional[str] = None,
 ) -> str:
     total_words = sum(m["words"] for m in vol_metrics.values())
     total_lines = sum(m["lines"] for m in vol_metrics.values())
     total_imgs = sum(m["images"] for m in vol_metrics.values())
     total_pages = sum(int(k["estimated_pages_6x9"]) for k in vol_kdp.values())
     total_code_links = sum(len(p.code_links) + len(p.test_links) for p in PARTS)
+    monograph_readme_url = format_repo_target(book_root, "docs/monograph/README.md", pin_commit)
+    pkg_url = format_repo_target(book_root, "Package.swift", pin_commit, anchor="L1-L286")
 
     lines: List[str] = [
         f"# {BOOK_TITLE} — Серия в 3 томах (Amazon KDP `6\" × 9\"` & EPUB3)",
@@ -1959,6 +2148,11 @@ def render_series_readme(
         f"**Автор:** {BOOK_AUTHOR}  ",
         "**Формат серии:** 3 самостоятельных тома для печати Amazon KDP (`6\" × 9\"`, 152.4 × 228.6 мм), Kindle EPUB3, Leanpub и ЛитРес  ",
         "**Инженерная платформа:** `basalt` — Swift 6.4 (`strict concurrency .v6`), MLX-Swift, Metal 3.2/4, macOS 27  ",
+        *(
+            [f"**Зафиксированный коммит кода:** [`{pin_commit}`]({GITHUB_REPO_URL}/tree/{pin_commit}) *(все ссылки на исходный код и `#Lstart-Lend` неизменяемы)*  "]
+            if pin_commit
+            else []
+        ),
         "**Лицензия:** текст — [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), листинги кода — MIT",
         "",
         "---",
@@ -1966,15 +2160,15 @@ def render_series_readme(
         "## Концепция трёхтомного издания",
         "",
         "**«Эволюция ИИ»** объединяет без сокращений все шесть русскоязычных монографий из "
-        f"[`docs/monograph/`]({rel_from_dir(book_root, 'docs/monograph/README.md')}) и добавляет сквозной "
+        f"[`docs/monograph/`]({monograph_readme_url}) и добавляет сквозной "
         "инженерный разбор 14 ключевых Swift 6.4 модулей **`basalt`**, превращая почти 70 лет математической "
         "теории (1958–2027) в воспроизводимую трёхтомную инженерную серию с автоматически проверяемыми "
         "ссылками на реальный код и тесты `Swift Testing`.",
         "",
         f"- **Суммарный объём 3 томов:** ~{total_words:,} слов · {total_lines:,} строк · {total_imgs} формульных изображений · **~{total_pages} печ. стр. KDP `6\"×9\"`**",
         f"- **Курируемых верифицированных ссылок на `Sources/` и `Tests/`:** {total_code_links} (плюс все ссылки Приложений В исходных монографий)",
-        f"- **Полный охват репозитория:** все {len(targets)} таргетов [`Package.swift`]({rel_from_dir(book_root, 'Package.swift')}#L1-L286)",
-        "- **Гарантия целостности:** `python3 scripts/build_book_ru.py --build --verify` проверяет 100% относительных ссылок, формульных изображений и диапазонов `#Lstart-Lend`.",
+        f"- **Полный охват репозитория:** все {len(targets)} таргетов [`Package.swift`]({pkg_url})",
+        "- **Гарантия целостности:** `python3 scripts/build_book_ru.py --build --verify` проверяет 100% пермалинков к зафиксированному коммиту (`git cat-file`), относительных ссылок, формульных изображений и диапазонов `#Lstart-Lend`.",
         "",
         "## Каталог томов и спецификация Amazon KDP (`6\" × 9\"`)",
         "",
@@ -2079,14 +2273,18 @@ def render_series_readme(
             "bash /tmp/kdp-evolution-of-ai/build_kdp.sh",
             "```",
             "",
-            f"Компилятор и валидатор: [`scripts/build_book_ru.py`]({rel_from_dir(book_root, 'scripts/build_book_ru.py')}#L1-L75).",
+            f"Компилятор и валидатор: [`scripts/build_book_ru.py`]({format_repo_target(book_root, 'scripts/build_book_ru.py', pin_commit, anchor='L1-L75')}).",
             "",
         ]
     )
     return "\n".join(lines)
 
 
-def build_book(lang: str = "ru", book_root: pathlib.Path = BOOK_DIR) -> Dict[str, object]:
+def build_book(
+    lang: str = "ru",
+    book_root: pathlib.Path = BOOK_DIR,
+    pin_commit: Optional[str] = None,
+) -> Dict[str, object]:
     if lang not in SUPPORTED_LANGS:
         raise ValueError(f"Unsupported language '{lang}'. Supported: {', '.join(SUPPORTED_LANGS)}")
 
@@ -2100,7 +2298,7 @@ def build_book(lang: str = "ru", book_root: pathlib.Path = BOOK_DIR) -> Dict[str
 
     preface_rel = "vol1/00-series-preface.md"
     preface_path = book_root / preface_rel
-    preface_txt = render_series_preface(targets, preface_path.parent)
+    preface_txt = render_series_preface(targets, preface_path.parent, pin_commit)
     preface_path.write_text(preface_txt, encoding="utf-8")
     chapter_stats[preface_rel] = count_markdown_structures(preface_txt)
 
@@ -2110,34 +2308,34 @@ def build_book(lang: str = "ru", book_root: pathlib.Path = BOOK_DIR) -> Dict[str
             fallback_parts.append(part.number)
         out_path = book_root / part.chapter_rel
         raw_monograph = src_path.read_text(encoding="utf-8")
-        rebased = rebase_monograph_text(raw_monograph, out_path.parent, book_root, lang)
-        opening = render_opening_code_map(part, out_path.parent, book_root, src_path, used_fallback, lang)
-        closing = render_closing_code_map(part, out_path.parent, book_root)
+        rebased = rebase_monograph_text(raw_monograph, out_path.parent, book_root, lang, pin_commit)
+        opening = render_opening_code_map(part, out_path.parent, book_root, src_path, used_fallback, lang, pin_commit)
+        closing = render_closing_code_map(part, out_path.parent, book_root, pin_commit)
         chapter_txt = opening + rebased.rstrip("\n") + "\n" + closing
         out_path.write_text(chapter_txt, encoding="utf-8")
         chapter_stats[part.chapter_rel] = count_markdown_structures(chapter_txt)
 
     vol1_app_rel = "vol1/03-appendix-vol1-modules-and-listings.md"
     vol1_app_path = book_root / vol1_app_rel
-    vol1_app_txt = render_vol1_appendix(targets, vol1_app_path.parent)
+    vol1_app_txt = render_vol1_appendix(targets, vol1_app_path.parent, pin_commit)
     vol1_app_path.write_text(vol1_app_txt, encoding="utf-8")
     chapter_stats[vol1_app_rel] = count_markdown_structures(vol1_app_txt)
 
     vol2_app_rel = "vol2/04-appendix-vol2-modules-and-listings.md"
     vol2_app_path = book_root / vol2_app_rel
-    vol2_app_txt = render_vol2_appendix(targets, vol2_app_path.parent)
+    vol2_app_txt = render_vol2_appendix(targets, vol2_app_path.parent, pin_commit)
     vol2_app_path.write_text(vol2_app_txt, encoding="utf-8")
     chapter_stats[vol2_app_rel] = count_markdown_structures(vol2_app_txt)
 
     vol3_deep_rel = "vol3/02-basalt-engineering-deep-dive.md"
     vol3_deep_path = book_root / vol3_deep_rel
-    vol3_deep_txt = render_vol3_engineering_deep_dive(targets, vol3_deep_path.parent)
+    vol3_deep_txt = render_vol3_engineering_deep_dive(targets, vol3_deep_path.parent, pin_commit)
     vol3_deep_path.write_text(vol3_deep_txt, encoding="utf-8")
     chapter_stats[vol3_deep_rel] = count_markdown_structures(vol3_deep_txt)
 
     vol3_idx_rel = "vol3/03-master-module-and-listing-index.md"
     vol3_idx_path = book_root / vol3_idx_rel
-    vol3_idx_txt = render_master_index(targets, vol3_idx_path.parent, book_root)
+    vol3_idx_txt = render_master_index(targets, vol3_idx_path.parent, book_root, pin_commit)
     vol3_idx_path.write_text(vol3_idx_txt, encoding="utf-8")
     chapter_stats[vol3_idx_rel] = count_markdown_structures(vol3_idx_txt)
 
@@ -2155,14 +2353,15 @@ def build_book(lang: str = "ru", book_root: pathlib.Path = BOOK_DIR) -> Dict[str
         kdp = estimate_kdp_metrics(agg["words"], agg["images"], agg["code_blocks"], agg["tables"])
         vol_metrics[vol.number] = agg
         vol_kdp[vol.number] = kdp
-        vol_readme_txt = render_volume_readme(vol, agg, kdp, chapter_stats, book_root)
+        vol_readme_txt = render_volume_readme(vol, agg, kdp, chapter_stats, book_root, pin_commit)
         (book_root / vol.slug / "README.md").write_text(vol_readme_txt, encoding="utf-8")
 
-    series_readme_txt = render_series_readme(vol_metrics, vol_kdp, targets, book_root)
+    series_readme_txt = render_series_readme(vol_metrics, vol_kdp, targets, book_root, pin_commit)
     (book_root / "README.md").write_text(series_readme_txt, encoding="utf-8")
 
     return {
         "lang": lang,
+        "pin_commit": pin_commit,
         "volumes": len(VOLUMES),
         "files": len(chapter_stats) + len(VOLUMES) + 1,
         "targets": len(targets),
@@ -2227,7 +2426,10 @@ def rebase_for_export(
 
 
 def kdp_yaml_frontmatter(
-    vol: VolumeSpec, lang: str, kdp: Dict[str, object]
+    vol: VolumeSpec,
+    lang: str,
+    kdp: Dict[str, object],
+    pin_commit: Optional[str] = None,
 ) -> str:
     lmeta = LANG_META[lang]
     vol_title = lmeta[f"vol{vol.number}_title"]
@@ -2240,6 +2442,14 @@ def kdp_yaml_frontmatter(
         f"volume: {vol.number}",
         f'lang: "{lang}"',
         f'dir: "{lmeta["dir"]}"',
+        *(
+            [
+                f'code_commit: "{pin_commit}"',
+                f'code_tree_url: "{GITHUB_REPO_URL}/tree/{pin_commit}"',
+            ]
+            if pin_commit
+            else []
+        ),
         'rights: "© 2026-2027 Aleksei Boklag. Text: CC BY 4.0; Code Listings: MIT."',
         'publisher: "Basalt Press (Independent KDP Edition)"',
         'identifier: "urn:isbn:978-X-XXXX-XXXX-X"',
@@ -2264,8 +2474,13 @@ def kdp_yaml_frontmatter(
     return "\n".join(yaml_lines)
 
 
-def export_kdp_bundle(out_dir: pathlib.Path, lang: str = "ru", book_root: pathlib.Path = BOOK_DIR) -> Dict[str, object]:
-    build_info = build_book(lang=lang, book_root=book_root)
+def export_kdp_bundle(
+    out_dir: pathlib.Path,
+    lang: str = "ru",
+    book_root: pathlib.Path = BOOK_DIR,
+    pin_commit: Optional[str] = None,
+) -> Dict[str, object]:
+    build_info = build_book(lang=lang, book_root=book_root, pin_commit=pin_commit)
     out_dir.mkdir(parents=True, exist_ok=True)
     lmeta = LANG_META[lang]
     vol_metrics = build_info["vol_metrics"]
@@ -2277,6 +2492,14 @@ def export_kdp_bundle(out_dir: pathlib.Path, lang: str = "ru", book_root: pathli
         f'lang: "{lang}"',
         f'direction: "{lmeta["dir"]}"',
         f'distribution_channel: "{lmeta["kdp_channel"]}"',
+        *(
+            [
+                f'pinned_code_commit: "{pin_commit}"',
+                f'pinned_code_tree_url: "{GITHUB_REPO_URL}/tree/{pin_commit}"',
+            ]
+            if pin_commit
+            else []
+        ),
         'trim_size: "6in x 9in (152.4mm x 228.6mm)"',
         'bleed: "0.125in (3.175mm)"',
         "volumes:",
@@ -2307,7 +2530,7 @@ def export_kdp_bundle(out_dir: pathlib.Path, lang: str = "ru", book_root: pathli
 
         vol_md_name = f"vol{vol.number}.md"
         vol_md_path = out_dir / vol_md_name
-        full_md = kdp_yaml_frontmatter(vol, lang, kdp) + "\n\n\\newpage\n\n".join(sections) + "\n"
+        full_md = kdp_yaml_frontmatter(vol, lang, kdp, pin_commit) + "\n\n\\newpage\n\n".join(sections) + "\n"
         vol_md_path.write_text(full_md, encoding="utf-8")
         exported_files.append(str(vol_md_path))
 
@@ -2363,20 +2586,26 @@ def export_kdp_bundle(out_dir: pathlib.Path, lang: str = "ru", book_root: pathli
 
     return {
         "lang": lang,
+        "pin_commit": pin_commit,
         "out_dir": str(out_dir),
         "exported_files": exported_files,
         "vol_kdp": vol_kdp,
     }
 
 
-def assemble_single(output_path: pathlib.Path, lang: str = "ru", book_root: pathlib.Path = BOOK_DIR) -> pathlib.Path:
+def assemble_single(
+    output_path: pathlib.Path,
+    lang: str = "ru",
+    book_root: pathlib.Path = BOOK_DIR,
+    pin_commit: Optional[str] = None,
+) -> pathlib.Path:
     ordered_rels = ["README.md"]
     for v in VOLUMES:
         ordered_rels.append(f"{v.slug}/README.md")
         ordered_rels.extend(v.ordered_chapters)
 
     if any(not (book_root / r).exists() for r in ordered_rels):
-        build_book(lang=lang, book_root=book_root)
+        build_book(lang=lang, book_root=book_root, pin_commit=pin_commit)
 
     out_dir = output_path.resolve().parent
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2424,7 +2653,11 @@ def count_images_outside_code(text: str) -> int:
     return sum(1 for _, is_img, _, _ in iter_markdown_links(text) if is_img)
 
 
-def verify_book(lang: str = "ru", book_root: pathlib.Path = BOOK_DIR) -> Tuple[bool, Dict[str, object]]:
+def verify_book(
+    lang: str = "ru",
+    book_root: pathlib.Path = BOOK_DIR,
+    pin_commit: Optional[str] = None,
+) -> Tuple[bool, Dict[str, object]]:
     errors: List[str] = []
     expected_rels = ["README.md"]
     for v in VOLUMES:
@@ -2437,25 +2670,35 @@ def verify_book(lang: str = "ru", book_root: pathlib.Path = BOOK_DIR) -> Tuple[b
 
     md_files = sorted(book_root.rglob("*.md"))
     line_count_cache: Dict[pathlib.Path, int] = {}
+    git_line_count_cache: Dict[Tuple[str, str], int] = {}
 
     def get_line_count(path: pathlib.Path) -> int:
         if path not in line_count_cache:
             line_count_cache[path] = len(path.read_text(encoding="utf-8", errors="ignore").splitlines())
         return line_count_cache[path]
 
+    def get_git_line_count(sha: str, repo_rel: str) -> int:
+        key = (sha, repo_rel)
+        if key not in git_line_count_cache:
+            git_line_count_cache[key] = len(git_file_text(sha, repo_rel).splitlines())
+        return git_line_count_cache[key]
+
     stats: Dict[str, object] = {
         "lang": lang,
+        "pin_commit": pin_commit,
         "volumes": len(VOLUMES),
         "files_checked": len(md_files),
         "total_words": 0,
         "total_chars": 0,
         "total_lines": 0,
         "relative_links_verified": 0,
+        "pinned_commit_links_verified": 0,
         "code_links_verified": 0,
         "test_links_verified": 0,
         "image_links_verified": 0,
         "internal_and_doc_links_verified": 0,
         "line_range_anchors_verified": 0,
+        "unpinned_code_links": 0,
         "monographs_verbatim_verified": 0,
         "broken_links": 0,
     }
@@ -2468,6 +2711,53 @@ def verify_book(lang: str = "ru", book_root: pathlib.Path = BOOK_DIR) -> Tuple[b
 
         rel_md = str(md_path.relative_to(book_root)).replace(os.sep, "/")
         for lineno, is_img, _label, target in iter_markdown_links(txt):
+            pm = PINNED_GITHUB_LINK_RE.match(target)
+            if pm:
+                kind = pm.group("kind")
+                sha = pm.group("sha")
+                repo_rel = pm.group("path").strip("/")
+                anchor = pm.group("anchor") or ""
+                if pin_commit and sha != pin_commit:
+                    errors.append(
+                        f"{rel_md}:{lineno}: pinned link uses SHA {sha[:12]} != expected {pin_commit[:12]} for '{repo_rel}'"
+                    )
+                    stats["broken_links"] = int(stats["broken_links"]) + 1
+                    continue
+                obj_type = git_object_type(sha, repo_rel)
+                expected_type = "tree" if kind == "tree" else "blob"
+                if obj_type != expected_type:
+                    errors.append(
+                        f"{rel_md}:{lineno}: pinned git object '{sha[:12]}:{repo_rel}' expected {expected_type}, got {obj_type}"
+                    )
+                    stats["broken_links"] = int(stats["broken_links"]) + 1
+                    continue
+                if anchor:
+                    am = LINE_ANCHOR_RE.match(anchor)
+                    if am:
+                        if obj_type != "blob":
+                            errors.append(f"{rel_md}:{lineno}: line anchor '#{anchor}' on non-blob '{target}'")
+                            stats["broken_links"] = int(stats["broken_links"]) + 1
+                            continue
+                        s_line = int(am.group(1))
+                        e_line = int(am.group(2)) if am.group(2) else s_line
+                        actual = get_git_line_count(sha, repo_rel)
+                        if s_line < 1 or e_line < s_line or e_line > actual:
+                            errors.append(
+                                f"{rel_md}:{lineno}: pinned line range '#{anchor}' out of bounds "
+                                f"(actual={actual} at {sha[:12]}) for '{repo_rel}'"
+                            )
+                            stats["broken_links"] = int(stats["broken_links"]) + 1
+                            continue
+                        stats["line_range_anchors_verified"] = int(stats["line_range_anchors_verified"]) + 1
+                stats["pinned_commit_links_verified"] = int(stats["pinned_commit_links_verified"]) + 1
+                if repo_rel.startswith("Sources/"):
+                    stats["code_links_verified"] = int(stats["code_links_verified"]) + 1
+                elif repo_rel.startswith("Tests/"):
+                    stats["test_links_verified"] = int(stats["test_links_verified"]) + 1
+                else:
+                    stats["internal_and_doc_links_verified"] = int(stats["internal_and_doc_links_verified"]) + 1
+                continue
+
             if target.startswith(("http://", "https://", "mailto:", "#")):
                 continue
             if "#" in target:
@@ -2508,10 +2798,19 @@ def verify_book(lang: str = "ru", book_root: pathlib.Path = BOOK_DIR) -> Tuple[b
 
             if is_img:
                 stats["image_links_verified"] = int(stats["image_links_verified"]) + 1
-            elif rel_repo.startswith("Sources/"):
-                stats["code_links_verified"] = int(stats["code_links_verified"]) + 1
-            elif rel_repo.startswith("Tests/"):
-                stats["test_links_verified"] = int(stats["test_links_verified"]) + 1
+            elif rel_repo.startswith(("Sources/", "Tests/", "scripts/")) or rel_repo == "Package.swift":
+                if pin_commit:
+                    errors.append(
+                        f"{rel_md}:{lineno}: unpinned relative code link '{target}' (expected commit {pin_commit[:12]})"
+                    )
+                    stats["unpinned_code_links"] = int(stats["unpinned_code_links"]) + 1
+                    stats["broken_links"] = int(stats["broken_links"]) + 1
+                if rel_repo.startswith("Sources/"):
+                    stats["code_links_verified"] = int(stats["code_links_verified"]) + 1
+                elif rel_repo.startswith("Tests/"):
+                    stats["test_links_verified"] = int(stats["test_links_verified"]) + 1
+                else:
+                    stats["internal_and_doc_links_verified"] = int(stats["internal_and_doc_links_verified"]) + 1
             else:
                 stats["internal_and_doc_links_verified"] = int(stats["internal_and_doc_links_verified"]) + 1
 
@@ -2521,7 +2820,7 @@ def verify_book(lang: str = "ru", book_root: pathlib.Path = BOOK_DIR) -> Tuple[b
         if not chapter_path.exists():
             continue
         expected_body = rebase_monograph_text(
-            src_path.read_text(encoding="utf-8"), chapter_path.parent, book_root, lang
+            src_path.read_text(encoding="utf-8"), chapter_path.parent, book_root, lang, pin_commit
         ).strip()
         chapter_txt = chapter_path.read_text(encoding="utf-8")
         if expected_body not in chapter_txt:
@@ -2540,8 +2839,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         description="Compile, export to Amazon KDP (3-volume 6x9 + EPUB3), and strictly verify «Эволюция ИИ»."
     )
     parser.add_argument("--lang", default="ru", choices=SUPPORTED_LANGS, help="Edition language code (default: ru).")
+    parser.add_argument(
+        "--pin-commit",
+        default=None,
+        help="Git commit SHA or ref to pin all repository code/doc links to immutable GitHub permalinks (default: origin/main; pass 'none' for relative links).",
+    )
     parser.add_argument("--build", action="store_true", help="Compile the 3-volume modular series into docs/book/evolution-of-ai/ (or --book-dir).")
-    parser.add_argument("--verify", action="store_true", help="Strictly verify all relative links, images, line ranges, and verbatim preservation.")
+    parser.add_argument("--verify", action="store_true", help="Strictly verify all pinned permalinks, relative links, images, line ranges, and verbatim preservation.")
     parser.add_argument("--kdp-export", action="store_true", help="Export KDP-ready vol1.md, vol2.md, vol3.md, kdp-metadata.yaml, and build_kdp.sh.")
     parser.add_argument("--out-dir", type=pathlib.Path, default=None, help="Output directory for --kdp-export.")
     parser.add_argument("--book-dir", type=pathlib.Path, default=BOOK_DIR, help="Root directory for modular book chapters.")
@@ -2559,12 +2863,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.print_help()
         return 1
 
+    pin_commit = resolve_pin_commit(args.pin_commit)
     book_root = args.book_dir
     if args.build:
-        info = build_book(lang=args.lang, book_root=book_root)
+        info = build_book(lang=args.lang, book_root=book_root, pin_commit=pin_commit)
         if not args.json:
             print(
-                f"[build] lang={info['lang']} volumes={info['volumes']} files={info['files']} "
+                f"[build] lang={info['lang']} pin={pin_commit[:12] if pin_commit else 'none'} "
+                f"volumes={info['volumes']} files={info['files']} "
                 f"targets={info['targets']} fallback_parts={info['fallback_parts']}"
             )
             for v in VOLUMES:
@@ -2577,32 +2883,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.kdp_export:
         out_dir = args.out_dir or (pathlib.Path("/tmp") / f"kdp-evolution-of-ai-{args.lang}")
-        exp = export_kdp_bundle(out_dir=out_dir, lang=args.lang, book_root=book_root)
+        exp = export_kdp_bundle(out_dir=out_dir, lang=args.lang, book_root=book_root, pin_commit=pin_commit)
         if not args.json:
-            print(f"[kdp-export] lang={exp['lang']} out_dir={exp['out_dir']} files={len(exp['exported_files'])}")
+            print(
+                f"[kdp-export] lang={exp['lang']} pin={pin_commit[:12] if pin_commit else 'none'} "
+                f"out_dir={exp['out_dir']} files={len(exp['exported_files'])}"
+            )
             for f in exp["exported_files"]:
                 print(f"  -> {f}")
 
     if args.assemble_single:
-        out = assemble_single(args.single_out, lang=args.lang, book_root=book_root)
+        out = assemble_single(args.single_out, lang=args.lang, book_root=book_root, pin_commit=pin_commit)
         txt = out.read_text(encoding="utf-8")
         if not args.json:
             print(f"[single] Assembled {out} ({len(txt.split()):,} words, {len(txt):,} chars).")
 
     if args.verify:
-        ok, stats = verify_book(lang=args.lang, book_root=book_root)
+        ok, stats = verify_book(lang=args.lang, book_root=book_root, pin_commit=pin_commit)
         if args.json:
             print(json.dumps({"ok": ok, **stats}, ensure_ascii=False, indent=2))
         else:
             print(
-                f"[verify] lang={stats['lang']} volumes={stats['volumes']} files={stats['files_checked']} "
+                f"[verify] lang={stats['lang']} pin={pin_commit[:12] if pin_commit else 'none'} "
+                f"volumes={stats['volumes']} files={stats['files_checked']} "
                 f"words={stats['total_words']:,} chars={stats['total_chars']:,} lines={stats['total_lines']:,}"
             )
             print(
-                f"[verify] relative_links={stats['relative_links_verified']} "
+                f"[verify] pinned_commit_links={stats['pinned_commit_links_verified']} "
+                f"relative_links={stats['relative_links_verified']} "
                 f"(code={stats['code_links_verified']}, tests={stats['test_links_verified']}, "
                 f"images={stats['image_links_verified']}, docs/internal={stats['internal_and_doc_links_verified']}, "
-                f"line_ranges={stats['line_range_anchors_verified']})"
+                f"line_ranges={stats['line_range_anchors_verified']}, unpinned_code={stats['unpinned_code_links']})"
             )
             print(
                 f"[verify] verbatim_monographs={stats['monographs_verbatim_verified']}/{len(PARTS)} "

@@ -2,35 +2,35 @@
 
 ## Карта модулей и листингов кода `basalt` к Части IV
 
-**Том II · Горизонт:** 2024–2027 · **Ключевые Swift-модули:** `BasaltCore`, `BasaltInference`, `BasaltCLI`, `BasaltTests` · **Первоисточник монографии:** [`docs/monograph/moe-experts.ru.md`](../../../monograph/moe-experts.ru.md)
+**Том II · Горизонт:** 2024–2027 · **Ключевые Swift-модули:** `BasaltCore`, `BasaltInference`, `BasaltCLI`, `BasaltTests` · **Первоисточник монографии:** [`docs/monograph/moe-experts.ru.md`](https://github.com/goodmai/basalt/blob/613d2a9ab10865187bce6dc77d709747a6d1633c/docs/monograph/moe-experts.ru.md) · **Коммит кода:** [`613d2a9ab108`](https://github.com/goodmai/basalt/tree/613d2a9ab10865187bce6dc77d709747a6d1633c)
 
 Глубокий инженерный анализ разреженных смесей экспертов (MoE): выделение и прунинг экспертов, гомогенный и гетерогенный перенос/пересадка (grafting), синхронизация весов и частот активации, хирургия и калибровка маршрутизаторов, роутер-взвешенные гессианы, SSD-подкачка (`pread`/PLE) и SIMD-ядра маршрутизации Metal.
 
 | Модуль | Верифицированный файл и строки (`Swift 6.4` / `Metal`) | Назначение в `basalt` | Связь с теорией Части |
 |---|---|---|---|
-| `BasaltCore` | [`MoELoadBalanceCore.swift#L1-L95`](../../../../Sources/BasaltCore/MoELoadBalanceCore.swift#L1-L95) | Метрики балансировки нагрузки и энтропии активаций экспертов | Оценка перекоса маршрутизации, коллапса и auxiliary-loss-free коррекции |
-| `BasaltCore` | [`MoESlabOffloadPolicy.swift#L1-L95`](../../../../Sources/BasaltCore/MoESlabOffloadPolicy.swift#L1-L95) | Политика двухуровневого размещения и выгрузки экспертных слэбов | LRU/LFU-кэширование горячих экспертов в UMA и подкачка с NVMe SSD |
-| `BasaltCore` | [`ExpertArenaPlanner.swift#L1-L95`](../../../../Sources/BasaltCore/ExpertArenaPlanner.swift#L1-L95) | Планировщик пула памяти (арены) экспертов под бюджет GPU | Детерминированная раскладка слотов экспертов без фрагментации |
-| `BasaltInference` | [`FusedMoERouterKernel.swift#L14-L99`](../../../../Sources/BasaltInference/FusedMoERouterKernel.swift#L14-L99) | Слитое Metal-ядро маршрутизации Top-K + Softmax на SIMD-группах | Безопасный softmax (NaN/+Inf guard), выбор Top-K и перенормировка за 1 проход GPU |
-| `BasaltInference` | [`MoEWeightedSumKernel.swift#L1-L95`](../../../../Sources/BasaltInference/Kernels/MoEWeightedSumKernel.swift#L1-L95) | Fused Metal-ядро взвешенного суммирования выходов активных экспертов | Снижение трафика памяти UMA при агрегации Top-K активаций |
-| `BasaltInference` | [`ExpertPackIO.swift#L8-L80`](../../../../Sources/BasaltInference/ExpertPackIO.swift#L8-L80) | Упаковщик `model.experts` с выравниванием 16 КБ под `pread64` | Нулевой копирующий жизненный цикл слэбов на Apple Silicon |
-| `BasaltInference` | [`ExpertStreamingLoader.swift#L1-L95`](../../../../Sources/BasaltInference/ExpertStreamingLoader.swift#L1-L95) | Потоковый `pread`-загрузчик экспертов MoE с SSD | Выполнение сверхбольших MoE-моделей при нехватке оперативной памяти |
-| `BasaltInference` | [`TwoTierExpertSlabTier.swift#L1-L95`](../../../../Sources/BasaltInference/ExpertStreaming/TwoTierExpertSlabTier.swift#L1-L95) | Двухуровневый кэш слэбов экспертов (горячий GPU-резидент + холодный SSD) | Нулевой копирующий обмен слотов и учёт локальности экспертов |
-| `BasaltInference` | [`ExpertStreamingPrefillFastPath.swift#L1-L95`](../../../../Sources/BasaltInference/ExpertStreaming/ExpertStreamingPrefillFastPath.swift#L1-L95) | Ускоренный prefill-путь для потоковых MoE с группировкой по экспертам | Пакетное считывание экспертов на весь промпт вместо по-токенного I/O |
-| `BasaltInference` | [`MACaQStreamedSwitchLinear.swift#L1-L95`](../../../../Sources/BasaltInference/ExpertStreaming/MACaQStreamedSwitchLinear.swift#L1-L95) | Потоковый `SwitchLinear` с 4-битным MACaQ-квантованием экспертов | Совмещение потоковой подкачки и нелинейного кодового квантования |
-| `BasaltInference` | [`MoERouterWeightedHessian.swift#L1-L95`](../../../../Sources/BasaltInference/Quantization/MoERouterWeightedHessian.swift#L1-L95) | Роутер-взвешенный гессиан (MoE-RW) для калибровки и сжатия экспертов | Взвешивание кривизны потерь квадратами вероятностей маршрутизатора |
-| `BasaltInference` | [`MoERWPipeline.swift#L1-L95`](../../../../Sources/BasaltInference/Quantization/MoERWPipeline.swift#L1-L95) | Конвейер роутер-взвешенной переквантизации и коррекции экспертов | Сквозная адаптация битности под неравномерную активность экспертов |
-| `BasaltInference` | [`OBRAndSharedBasisMoE.swift#L1-L95`](../../../../Sources/BasaltInference/Quantization/OBRAndSharedBasisMoE.swift#L1-L95) | Optimal Brain Reconstruction и общий базис сжатия MoE-экспертов | Выделение разделяемого подпространства и остаточных компонент |
-| `BasaltInference` | [`MoELoRAAdapter.swift#L1-L95`](../../../../Sources/BasaltInference/Adapters/MoELoRAAdapter.swift#L1-L95) | Экспертно-специфичные адаптеры MoE-LoRA и калибровка маршрутизатора | Точечная донастройка выбранных экспертов без деградации остальных |
-| `BasaltInference` | [`AdapterMergeComposer.swift#L1-L95`](../../../../Sources/BasaltInference/Adapters/AdapterMergeComposer.swift#L1-L95) | Композитор слияния адаптеров и весов (TIES / DARE / SVD-merging) | Разрешение интерференции знаков и ортогональная композиция дельт |
-| `BasaltInference` | [`Qwen4MoePLE.swift#L1-L95`](../../../../Sources/BasaltInference/Models/Qwen4/Qwen4MoePLE.swift#L1-L95) | Per-Layer Embeddings (PLE) и разреженные MoE-блоки Qwen4 | Стриминг послойных эмбеддингов и мелкозернистых экспертов |
-| `BasaltInference` | [`ZeroBubbleAndExpertParallel.swift#L1-L95`](../../../../Sources/BasaltInference/Distributed/ZeroBubbleAndExpertParallel.swift#L1-L95) | Zero-Bubble Pipeline и Expert Parallelism для многоузловых MoE | Перекрытие All-to-All коммуникаций и вычислений экспертов |
+| `BasaltCore` | [`MoELoadBalanceCore.swift#L1-L95`](https://github.com/goodmai/basalt/blob/613d2a9ab10865187bce6dc77d709747a6d1633c/Sources/BasaltCore/MoELoadBalanceCore.swift#L1-L95) | Метрики балансировки нагрузки и энтропии активаций экспертов | Оценка перекоса маршрутизации, коллапса и auxiliary-loss-free коррекции |
+| `BasaltCore` | [`MoESlabOffloadPolicy.swift#L1-L95`](https://github.com/goodmai/basalt/blob/613d2a9ab10865187bce6dc77d709747a6d1633c/Sources/BasaltCore/MoESlabOffloadPolicy.swift#L1-L95) | Политика двухуровневого размещения и выгрузки экспертных слэбов | LRU/LFU-кэширование горячих экспертов в UMA и подкачка с NVMe SSD |
+| `BasaltCore` | [`ExpertArenaPlanner.swift#L1-L95`](https://github.com/goodmai/basalt/blob/613d2a9ab10865187bce6dc77d709747a6d1633c/Sources/BasaltCore/ExpertArenaPlanner.swift#L1-L95) | Планировщик пула памяти (арены) экспертов под бюджет GPU | Детерминированная раскладка слотов экспертов без фрагментации |
+| `BasaltInference` | [`FusedMoERouterKernel.swift#L14-L99`](https://github.com/goodmai/basalt/blob/613d2a9ab10865187bce6dc77d709747a6d1633c/Sources/BasaltInference/FusedMoERouterKernel.swift#L14-L99) | Слитое Metal-ядро маршрутизации Top-K + Softmax на SIMD-группах | Безопасный softmax (NaN/+Inf guard), выбор Top-K и перенормировка за 1 проход GPU |
+| `BasaltInference` | [`MoEWeightedSumKernel.swift#L1-L95`](https://github.com/goodmai/basalt/blob/613d2a9ab10865187bce6dc77d709747a6d1633c/Sources/BasaltInference/Kernels/MoEWeightedSumKernel.swift#L1-L95) | Fused Metal-ядро взвешенного суммирования выходов активных экспертов | Снижение трафика памяти UMA при агрегации Top-K активаций |
+| `BasaltInference` | [`ExpertPackIO.swift#L8-L80`](https://github.com/goodmai/basalt/blob/613d2a9ab10865187bce6dc77d709747a6d1633c/Sources/BasaltInference/ExpertPackIO.swift#L8-L80) | Упаковщик `model.experts` с выравниванием 16 КБ под `pread64` | Нулевой копирующий жизненный цикл слэбов на Apple Silicon |
+| `BasaltInference` | [`ExpertStreamingLoader.swift#L1-L95`](https://github.com/goodmai/basalt/blob/613d2a9ab10865187bce6dc77d709747a6d1633c/Sources/BasaltInference/ExpertStreamingLoader.swift#L1-L95) | Потоковый `pread`-загрузчик экспертов MoE с SSD | Выполнение сверхбольших MoE-моделей при нехватке оперативной памяти |
+| `BasaltInference` | [`TwoTierExpertSlabTier.swift#L1-L95`](https://github.com/goodmai/basalt/blob/613d2a9ab10865187bce6dc77d709747a6d1633c/Sources/BasaltInference/ExpertStreaming/TwoTierExpertSlabTier.swift#L1-L95) | Двухуровневый кэш слэбов экспертов (горячий GPU-резидент + холодный SSD) | Нулевой копирующий обмен слотов и учёт локальности экспертов |
+| `BasaltInference` | [`ExpertStreamingPrefillFastPath.swift#L1-L95`](https://github.com/goodmai/basalt/blob/613d2a9ab10865187bce6dc77d709747a6d1633c/Sources/BasaltInference/ExpertStreaming/ExpertStreamingPrefillFastPath.swift#L1-L95) | Ускоренный prefill-путь для потоковых MoE с группировкой по экспертам | Пакетное считывание экспертов на весь промпт вместо по-токенного I/O |
+| `BasaltInference` | [`MACaQStreamedSwitchLinear.swift#L1-L95`](https://github.com/goodmai/basalt/blob/613d2a9ab10865187bce6dc77d709747a6d1633c/Sources/BasaltInference/ExpertStreaming/MACaQStreamedSwitchLinear.swift#L1-L95) | Потоковый `SwitchLinear` с 4-битным MACaQ-квантованием экспертов | Совмещение потоковой подкачки и нелинейного кодового квантования |
+| `BasaltInference` | [`MoERouterWeightedHessian.swift#L1-L95`](https://github.com/goodmai/basalt/blob/613d2a9ab10865187bce6dc77d709747a6d1633c/Sources/BasaltInference/Quantization/MoERouterWeightedHessian.swift#L1-L95) | Роутер-взвешенный гессиан (MoE-RW) для калибровки и сжатия экспертов | Взвешивание кривизны потерь квадратами вероятностей маршрутизатора |
+| `BasaltInference` | [`MoERWPipeline.swift#L1-L95`](https://github.com/goodmai/basalt/blob/613d2a9ab10865187bce6dc77d709747a6d1633c/Sources/BasaltInference/Quantization/MoERWPipeline.swift#L1-L95) | Конвейер роутер-взвешенной переквантизации и коррекции экспертов | Сквозная адаптация битности под неравномерную активность экспертов |
+| `BasaltInference` | [`OBRAndSharedBasisMoE.swift#L1-L95`](https://github.com/goodmai/basalt/blob/613d2a9ab10865187bce6dc77d709747a6d1633c/Sources/BasaltInference/Quantization/OBRAndSharedBasisMoE.swift#L1-L95) | Optimal Brain Reconstruction и общий базис сжатия MoE-экспертов | Выделение разделяемого подпространства и остаточных компонент |
+| `BasaltInference` | [`MoELoRAAdapter.swift#L1-L95`](https://github.com/goodmai/basalt/blob/613d2a9ab10865187bce6dc77d709747a6d1633c/Sources/BasaltInference/Adapters/MoELoRAAdapter.swift#L1-L95) | Экспертно-специфичные адаптеры MoE-LoRA и калибровка маршрутизатора | Точечная донастройка выбранных экспертов без деградации остальных |
+| `BasaltInference` | [`AdapterMergeComposer.swift#L1-L95`](https://github.com/goodmai/basalt/blob/613d2a9ab10865187bce6dc77d709747a6d1633c/Sources/BasaltInference/Adapters/AdapterMergeComposer.swift#L1-L95) | Композитор слияния адаптеров и весов (TIES / DARE / SVD-merging) | Разрешение интерференции знаков и ортогональная композиция дельт |
+| `BasaltInference` | [`Qwen4MoePLE.swift#L1-L95`](https://github.com/goodmai/basalt/blob/613d2a9ab10865187bce6dc77d709747a6d1633c/Sources/BasaltInference/Models/Qwen4/Qwen4MoePLE.swift#L1-L95) | Per-Layer Embeddings (PLE) и разреженные MoE-блоки Qwen4 | Стриминг послойных эмбеддингов и мелкозернистых экспертов |
+| `BasaltInference` | [`ZeroBubbleAndExpertParallel.swift#L1-L95`](https://github.com/goodmai/basalt/blob/613d2a9ab10865187bce6dc77d709747a6d1633c/Sources/BasaltInference/Distributed/ZeroBubbleAndExpertParallel.swift#L1-L95) | Zero-Bubble Pipeline и Expert Parallelism для многоузловых MoE | Перекрытие All-to-All коммуникаций и вычислений экспертов |
 
 ### Флагманские листинги реализации на Apple Silicon (`Swift 6.4` / `Metal 3.2–4`)
 
 #### Листинг 4.1. Диспетчеризация GPU-ядра маршрутизации MoE (`FusedMoERouterKernel.swift`)
 
-Источник: [`Sources/BasaltInference/FusedMoERouterKernel.swift#L27-L58`](../../../../Sources/BasaltInference/FusedMoERouterKernel.swift#L27-L58)
+Источник: [`Sources/BasaltInference/FusedMoERouterKernel.swift#L27-L58`](https://github.com/goodmai/basalt/blob/613d2a9ab10865187bce6dc77d709747a6d1633c/Sources/BasaltInference/FusedMoERouterKernel.swift#L27-L58)
 
 ```swift
     public static func route(
@@ -71,7 +71,7 @@
 
 #### Листинг 4.2. SIMD-выбор Top-K экспертов с детерминированным тай-брейком в Metal (`FusedMoERouterKernel.swift`)
 
-Источник: [`Sources/BasaltInference/FusedMoERouterKernel.swift#L168-L219`](../../../../Sources/BasaltInference/FusedMoERouterKernel.swift#L168-L219)
+Источник: [`Sources/BasaltInference/FusedMoERouterKernel.swift#L168-L219`](https://github.com/goodmai/basalt/blob/613d2a9ab10865187bce6dc77d709747a6d1633c/Sources/BasaltInference/FusedMoERouterKernel.swift#L168-L219)
 
 ```metal
         float top_max = -INFINITY;
@@ -132,7 +132,6 @@
 
 ---
 
-Gemini 
 # Выделение, редукция и кросс-архитектурный перенос экспертов в моделях Mixture-of-Experts: механизмы синхронизации и настройки маршрутизаторов
 
 Разреженные архитектуры смеси экспертов (Sparsely-Gated Mixture-of-Experts, SMoE) масштабируют емкость языковых и мультимодальных трансформеров до сотен миллиардов и триллионов параметров при фиксированных вычислительных затратах на токен, однако порождают выраженную асимметрию между памятью и вычислениями: в мелкозернистых моделях с 256 экспертами на слой маршрутизируемые подсети занимают до 89.6% всех весов (32.212 млрд из 35.952 млрд параметров) при активации лишь 3.1% экспертных параметров на токен, что формирует соотношение памяти к вычислениям 32:1. Настоящая монография систематизирует математические механизмы, алгоритмы и инженерные протоколы выделения (экстракции), удаления (прунинга), слияния и переноса экспертов в гомогенные и гетерогенные архитектуры, а также методы синхронизации весов и частот активации и калибровки маршрутизаторов (роутеров) по состоянию на декабрь 2026 года. Анализ опирается на рецензируемые публикации и научные препринты на шести официальных языках ООН: англоязычный корпус конференций NeurIPS, ICLR, ICML, ACL и EMNLP (2022–2026), китайскоязычные системные исследования в журналах *计算机研究与发展* (*Journal of Computer Research and Development*), *自动化学报*, *软件学报* и технические отчеты семейств DeepSeek, Qwen и GLM, русскоязычные работы в *Трудах ИСП РАН* и архитектурные публикации разработчиков гибридных моделей GigaChat 4, франкоязычные работы архива HAL, CNRS и конференции CORIA-TALN, испаноязычные публикации общества SEPLN/IberLEF и экосистемы BSC, а также арабоязычный научный корпус и разработки центров MBZUAI, KAUST и SDAIA.
@@ -996,10 +995,10 @@ torchrun --nproc_per_node=8 pretrain_gpt.py \
 
 | Тестовый таргет | Файл и диапазон строк | Проверяемый инвариант | Алгоритмический охват |
 |---|---|---|---|
-| `BasaltTests` | [`MoEPreadOffload1333Tests.swift#L1-L95`](../../../../Tests/BasaltTests/MoEPreadOffload1333Tests.swift#L1-L95) | Тесты потоковой выгрузки MoE через `pread` и двухуровневых слэбов (#1333) | Проверка побитового паритета резидентного и выгруженного прогона |
-| `BasaltTests` | [`MoERouterWeightedHessianTests.swift#L1-L95`](../../../../Tests/BasaltTests/MoERouterWeightedHessianTests.swift#L1-L95) | Тесты роутер-взвешенного гессиана и калибровки маршрутизаторов | Проверка монотонности ошибки при разной энтропии роутера |
-| `BasaltTests` | [`MoELoRAEndToEndTests.swift#L1-L95`](../../../../Tests/BasaltTests/MoELoRAEndToEndTests.swift#L1-L95) | Сквозные тесты обучения и инференса MoE-LoRA | Проверка обновления градиентов и слияния экспертных адаптеров |
-| `BasaltTests` | [`Qwen4MACaQExpertStreamingTests.swift#L1-L45`](../../../../Tests/BasaltTests/Qwen4/Qwen4MACaQExpertStreamingTests.swift#L1-L45) | Тесты потокового инференса Qwen4 MoE с MACaQ-экспертами | Валидация стриминга квантованных экспертов без утечек памяти |
+| `BasaltTests` | [`MoEPreadOffload1333Tests.swift#L1-L95`](https://github.com/goodmai/basalt/blob/613d2a9ab10865187bce6dc77d709747a6d1633c/Tests/BasaltTests/MoEPreadOffload1333Tests.swift#L1-L95) | Тесты потоковой выгрузки MoE через `pread` и двухуровневых слэбов (#1333) | Проверка побитового паритета резидентного и выгруженного прогона |
+| `BasaltTests` | [`MoERouterWeightedHessianTests.swift#L1-L95`](https://github.com/goodmai/basalt/blob/613d2a9ab10865187bce6dc77d709747a6d1633c/Tests/BasaltTests/MoERouterWeightedHessianTests.swift#L1-L95) | Тесты роутер-взвешенного гессиана и калибровки маршрутизаторов | Проверка монотонности ошибки при разной энтропии роутера |
+| `BasaltTests` | [`MoELoRAEndToEndTests.swift#L1-L95`](https://github.com/goodmai/basalt/blob/613d2a9ab10865187bce6dc77d709747a6d1633c/Tests/BasaltTests/MoELoRAEndToEndTests.swift#L1-L95) | Сквозные тесты обучения и инференса MoE-LoRA | Проверка обновления градиентов и слияния экспертных адаптеров |
+| `BasaltTests` | [`Qwen4MACaQExpertStreamingTests.swift#L1-L45`](https://github.com/goodmai/basalt/blob/613d2a9ab10865187bce6dc77d709747a6d1633c/Tests/BasaltTests/Qwen4/Qwen4MACaQExpertStreamingTests.swift#L1-L45) | Тесты потокового инференса Qwen4 MoE с MACaQ-экспертами | Валидация стриминга квантованных экспертов без утечек памяти |
 
 ### Практические точки входа (`CLI` / `REST` / `MCP` / `BasaltMac`)
 
