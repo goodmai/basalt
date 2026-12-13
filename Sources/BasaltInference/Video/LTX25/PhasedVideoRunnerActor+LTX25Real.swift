@@ -3,12 +3,118 @@ import Foundation
 import MLX
 import MLXNN
 
+package struct LTX25SchedulerConfig: Sendable, Equatable {
+    package static let distilledSigmaValues: [Float] = [
+        1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875,
+    ]
+
+    package var isPresent: Bool = false
+    package var useDynamicShifting: Bool = true
+    package var baseImageSeqLen: Int = 1024
+    package var maxImageSeqLen: Int = 4096
+    package var baseShift: Float = 0.95
+    package var maxShift: Float = 2.05
+    package var shift: Float = 1.0
+    package var shiftTerminal: Float?
+
+    package var isDistilled: Bool {
+        isPresent && !useDynamicShifting && shiftTerminal == nil && abs(shift - 1.0) < 1e-4
+    }
+
+    package static func load(from directory: URL) -> LTX25SchedulerConfig {
+        let url = directory.appending(path: "scheduler/scheduler_config.json")
+        guard LTX25PathValidator.isContainedRegularFile(url, under: directory),
+              let data = try? Data(contentsOf: url.resolvingSymlinksInPath()),
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return LTX25SchedulerConfig()
+        }
+        return parse(json)
+    }
+
+    package static func parse(_ json: [String: Any]) -> LTX25SchedulerConfig {
+        var c = LTX25SchedulerConfig()
+        c.isPresent = true
+        if let v = json["use_dynamic_shifting"] as? Bool { c.useDynamicShifting = v }
+        if let v = (json["base_image_seq_len"] as? NSNumber)?.intValue { c.baseImageSeqLen = max(1, v) }
+        if let v = (json["max_image_seq_len"] as? NSNumber)?.intValue { c.maxImageSeqLen = max(2, v) }
+        if let v = (json["base_shift"] as? NSNumber)?.floatValue { c.baseShift = v }
+        if let v = (json["max_shift"] as? NSNumber)?.floatValue { c.maxShift = v }
+        if let v = (json["shift"] as? NSNumber)?.floatValue, v > 0 { c.shift = v }
+        if let raw = json["shift_terminal"], !(raw is NSNull), let n = raw as? NSNumber {
+            c.shiftTerminal = n.floatValue
+        }
+        return c
+    }
+
+    package func buildSigmas(steps: Int, imageSeqLen: Int) -> [Float] {
+        let count = max(1, steps)
+        if isDistilled {
+            return Self.resampleDistilledSigmas(steps: count)
+        }
+        var sigmas = (0 ..< count).map { idx -> Float in
+            let linear = Float(count - idx) / Float(count)
+            if useDynamicShifting {
+                let mu = RectifiedFlowSchedule.fluxMu(
+                    imageSeqLen: imageSeqLen,
+                    baseSeqLen: baseImageSeqLen,
+                    maxSeqLen: maxImageSeqLen,
+                    baseShift: baseShift,
+                    maxShift: maxShift
+                )
+                return Self.exponentialShift(t: linear, mu: mu)
+            }
+            let denom = 1.0 + (shift - 1.0) * linear
+            return denom > 0 ? (shift * linear) / denom : linear
+        }
+        if let terminal = shiftTerminal, terminal > 0, terminal < 1, let last = sigmas.last {
+            let oneMinus = sigmas.map { 1.0 - $0 }
+            let scale = (1.0 - last) / (1.0 - terminal)
+            if scale > 0 {
+                sigmas = oneMinus.map { 1.0 - ($0 / scale) }
+            }
+        }
+        sigmas.append(0.0)
+        return sigmas
+    }
+
+    private static func resampleDistilledSigmas(steps: Int) -> [Float] {
+        let base = distilledSigmaValues
+        if steps == base.count {
+            return base + [0.0]
+        }
+        let curve = base + [0.0]
+        var out: [Float] = []
+        out.reserveCapacity(steps + 1)
+        let maxIdx = Float(curve.count - 1)
+        for i in 0 ..< steps {
+            let pos = (Float(i) / Float(steps)) * maxIdx
+            let lo = min(curve.count - 2, Int(pos.rounded(.down)))
+            let frac = pos - Float(lo)
+            out.append(curve[lo] * (1.0 - frac) + curve[lo + 1] * frac)
+        }
+        out.append(0.0)
+        return out
+    }
+
+    private static func exponentialShift(t: Float, mu: Float) -> Float {
+        if t <= 0 { return 0.0 }
+        if t >= 1 { return 1.0 }
+        let expMu = exp(mu)
+        return expMu / (expMu + (1.0 / t) - 1.0)
+    }
+}
+
 struct LTX25RunContext {
     let directory: URL
     let request: VideoGenerationRequest
     let plan: VideoExecutionPlan
     let expectedEpoch: Int
+    let schedulerConfig: LTX25SchedulerConfig
     let continuation: AsyncThrowingStream<VideoGenerationEvent, any Error>.Continuation
+
+    var effectiveGuidance: Float {
+        schedulerConfig.isDistilled ? 1.0 : Float(request.config.guidanceScale)
+    }
 }
 
 struct LTX25LatentBatch {
@@ -32,6 +138,34 @@ struct LTX25RawHiddenBatch {
     let aggregateProjection: LTX25AggregateProjectionOnly?
 }
 
+struct LTX25DenoiseGeometry: Sendable {
+    let fLat: Int
+    let hLat: Int
+    let wLat: Int
+    let audioFrames: Int
+    let fps: Float
+    let steps: Int
+    let sigmas: [Float]
+    let guidance: Float
+    let guidanceRescale: Float
+
+    init(ctx: LTX25RunContext, realCfg: LTX25RealConfig) {
+        let tScale = max(1, realCfg.vaeScaleFactors.first ?? 8)
+        let sScale = max(1, realCfg.vaeScaleFactors.last ?? 32)
+        self.fLat = max(1, (max(0, ctx.request.frames - 1) / tScale) + 1)
+        self.hLat = max(1, ctx.request.height / sScale)
+        self.wLat = max(1, ctx.request.width / sScale)
+        let reqFPS = max(1, ctx.request.fps)
+        self.fps = Float(reqFPS)
+        let durationSec = Double(ctx.request.frames) / Double(reqFPS)
+        self.audioFrames = max(1, Int((durationSec * realCfg.audioLatentsPerSecond).rounded()))
+        self.steps = max(1, ctx.request.steps)
+        self.sigmas = ctx.schedulerConfig.buildSigmas(steps: self.steps, imageSeqLen: self.fLat * self.hLat * self.wLat)
+        self.guidance = ctx.effectiveGuidance
+        self.guidanceRescale = self.guidance > 1.0 ? 0.7 : 0.0
+    }
+}
+
 struct LTX25DenoiseStepInput {
     let videoLatents: MLXArray
     let audioLatents: MLXArray
@@ -40,7 +174,9 @@ struct LTX25DenoiseStepInput {
     let frames: Int
     let height: Int
     let width: Int
+    let fps: Float
     let guidance: Float
+    let guidanceRescale: Float
 }
 
 extension PhasedVideoRunnerActor {
@@ -52,11 +188,13 @@ extension PhasedVideoRunnerActor {
         continuation: AsyncThrowingStream<VideoGenerationEvent, any Error>.Continuation
     ) async throws -> VideoGenerationResult {
         let started = ContinuousClock.now
+        let schedCfg = LTX25SchedulerConfig.load(from: directory)
         let ctx = LTX25RunContext(
             directory: directory,
             request: request,
             plan: plan,
             expectedEpoch: expectedEpoch,
+            schedulerConfig: schedCfg,
             continuation: continuation
         )
         let realCfg = try LTX25RealConfig.load(from: directory)
@@ -148,7 +286,7 @@ extension PhasedVideoRunnerActor {
         try checkEpoch(ctx.expectedEpoch)
         let posStates = encoder.extractAllHiddenStates(tokenIDs: posIDs)
         var negStates: MLXArray?
-        if ctx.request.config.guidanceScale > 1.0 {
+        if ctx.effectiveGuidance > 1.0 {
             let negIDs = await LTX25Gemma4TextEncoderLoader.tokenizePrompt(
                 ctx.request.negativePrompt ?? "",
                 tokenizerDir: condPlan.tokenizerDirectory,
@@ -177,8 +315,11 @@ extension PhasedVideoRunnerActor {
             let connRoot = LTX25PathValidator.isContainedDirectory(connDir, under: directory) ? directory : connDir
             let connectors = try LTX25TextConnectorsLoader.load(from: connDir, root: connRoot)
             let multiple = connectors.config.requiredSequenceMultiple
+            let minSeqLen = multiple >= 128 ? 1024 : multiple
             let cond = try mapPositiveAndNegative(batch) { states throws(BasaltError) in
-                let (padded, mask) = LTX25Gemma4TextEncoder.padHiddenStatesToMultiple(states, multiple: multiple)
+                let (padded, mask) = LTX25Gemma4TextEncoder.padHiddenStatesToMultiple(
+                    states, multiple: multiple, minLength: minSeqLen
+                )
                 let (v, a, _) = try connectors(padded, attentionMask: mask)
                 return (v, a)
             }
@@ -238,47 +379,40 @@ extension PhasedVideoRunnerActor {
         try Task.checkCancellation()
         try checkEpoch(ctx.expectedEpoch)
         let transformer = try LTX25RealLoader.loadTransformer(in: ctx.directory)
-        let tScale = max(1, realCfg.vaeScaleFactors.first ?? 8)
-        let sScale = max(1, realCfg.vaeScaleFactors.last ?? 32)
-        let fLat = max(1, (max(0, ctx.request.frames - 1) / tScale) + 1)
-        let hLat = max(1, ctx.request.height / sScale)
-        let wLat = max(1, ctx.request.width / sScale)
+        let geom = LTX25DenoiseGeometry(ctx: ctx, realCfg: realCfg)
         let keys = MLXRandom.split(key: MLXRandom.key(Self.resolveSeed(ctx.request)), into: 2)
-        var vLat = MLXRandom.normal([1, fLat * hLat * wLat, realCfg.inChannels], dtype: .float32, key: keys[0])
-        var aLat = MLXRandom.normal([1, max(1, fLat * 4), realCfg.audioInChannels], dtype: .float32, key: keys[1])
-        let steps = max(1, ctx.request.steps)
-        let sigmas = RectifiedFlowSchedule.fluxSigmas(
-            steps: steps, imageSeqLen: fLat * hLat * wLat, baseShift: 0.95, maxShift: 2.05
-        )
-        let guidance = Float(ctx.request.config.guidanceScale)
-        for step in 0 ..< steps {
+        var vLat = MLXRandom.normal([1, geom.fLat * geom.hLat * geom.wLat, realCfg.inChannels], dtype: .float32, key: keys[0])
+        var aLat = MLXRandom.normal([1, geom.audioFrames, realCfg.audioInChannels], dtype: .float32, key: keys[1])
+        for step in 0 ..< geom.steps {
             try Task.checkCancellation()
             try checkEpoch(ctx.expectedEpoch)
-            let dt = sigmas[step + 1] - sigmas[step]
+            let dt = geom.sigmas[step + 1] - geom.sigmas[step]
             let stepInput = LTX25DenoiseStepInput(
                 videoLatents: vLat,
                 audioLatents: aLat,
                 cond: cond,
-                timestep: sigmas[step],
-                frames: fLat,
-                height: hLat,
-                width: wLat,
-                guidance: guidance
+                timestep: geom.sigmas[step],
+                frames: geom.fLat,
+                height: geom.hLat,
+                width: geom.wLat,
+                fps: geom.fps,
+                guidance: geom.guidance,
+                guidanceRescale: geom.guidanceRescale
             )
             let (vVel, aVel) = evaluateVelocityWithCFG(transformer: transformer, input: stepInput)
             vLat = vLat + dt * vVel
             aLat = aLat + dt * aVel
             eval(vLat, aLat)
             ctx.continuation.yield(.progress(VideoGenerationProgress(
-                phase: .denoising, step: step + 1, totalSteps: steps,
-                message: "LTX-2.5 real DiT step \(step + 1)/\(steps)"
+                phase: .denoising, step: step + 1, totalSteps: geom.steps,
+                message: "LTX-2.5 real DiT step \(step + 1)/\(geom.steps)"
             )))
             await Task.yield()
         }
-        let grid = vLat.reshaped(1, fLat, hLat, wLat, realCfg.outChannels)
+        let grid = vLat.reshaped(1, geom.fLat, geom.hLat, geom.wLat, realCfg.outChannels)
         eval(grid)
         await recordEvent(.completed(.denoising))
-        return LTX25LatentBatch(grid: grid, frames: fLat, height: hLat, width: wLat)
+        return LTX25LatentBatch(grid: grid, frames: geom.fLat, height: geom.hLat, width: geom.wLat)
     }
 
     private func evaluateVelocityWithCFG(
@@ -292,7 +426,8 @@ extension PhasedVideoRunnerActor {
             videoContext: input.cond.video,
             audioContext: input.cond.audio,
             timestep: input.timestep,
-            grid: grid
+            grid: grid,
+            fps: input.fps
         )
         guard input.guidance > 1.0, let negV = input.cond.negativeVideo, let negA = input.cond.negativeAudio else {
             return (vel.video.asType(.float32), vel.audio.asType(.float32))
@@ -303,13 +438,47 @@ extension PhasedVideoRunnerActor {
             videoContext: negV,
             audioContext: negA,
             timestep: input.timestep,
-            grid: grid
+            grid: grid,
+            fps: input.fps
         )
-        let vPos = vel.video.asType(.float32)
-        let aPos = vel.audio.asType(.float32)
-        let vNeg = uncond.video.asType(.float32)
-        let aNeg = uncond.audio.asType(.float32)
-        return (vNeg + input.guidance * (vPos - vNeg), aNeg + input.guidance * (aPos - aNeg))
+        let vGuided = Self.guidedVelocity(
+            sample: input.videoLatents,
+            posVel: vel.video.asType(.float32),
+            negVel: uncond.video.asType(.float32),
+            sigma: input.timestep,
+            scale: input.guidance,
+            rescale: input.guidanceRescale
+        )
+        let aGuided = Self.guidedVelocity(
+            sample: input.audioLatents,
+            posVel: vel.audio.asType(.float32),
+            negVel: uncond.audio.asType(.float32),
+            sigma: input.timestep,
+            scale: input.guidance,
+            rescale: input.guidanceRescale
+        )
+        return (vGuided, aGuided)
+    }
+
+    private static func guidedVelocity(
+        sample: MLXArray,
+        posVel: MLXArray,
+        negVel: MLXArray,
+        sigma: Float,
+        scale: Float,
+        rescale: Float
+    ) -> MLXArray {
+        guard rescale > 0, sigma > 1e-5 else {
+            return negVel + scale * (posVel - negVel)
+        }
+        let x0Pos = sample - posVel * sigma
+        let x0Neg = sample - negVel * sigma
+        let x0Cfg = x0Pos + (scale - Float(1.0)) * (x0Pos - x0Neg)
+        let stdPos = sqrt(maximum(variance(x0Pos, axes: [1, 2], keepDims: true), MLXArray(Float(1e-12))))
+        let stdCfg = sqrt(maximum(variance(x0Cfg, axes: [1, 2], keepDims: true), MLXArray(Float(1e-12))))
+        let x0Rescaled = x0Cfg * (stdPos / stdCfg)
+        let x0Out = rescale * x0Rescaled + (Float(1.0) - rescale) * x0Cfg
+        return (sample - x0Out) / sigma
     }
 }
 

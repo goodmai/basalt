@@ -11,6 +11,8 @@ package struct LTX25RealVideoVAEConfig: Sendable, Equatable {
     package var decoderLayersPerBlock: [Int] = [4, 6, 4, 2, 2]
     package var upsampleTypes: [String] = ["spatiotemporal", "spatiotemporal", "temporal", "spatial"]
     package var normEps: Float = 1e-6
+    package var decoderCausal: Bool = false
+    package var scalingFactor: Float = 1.0
 
     package static func tiny() -> LTX25RealVideoVAEConfig {
         var c = LTX25RealVideoVAEConfig()
@@ -35,6 +37,10 @@ package struct LTX25RealVideoVAEConfig: Sendable, Equatable {
         guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             throw .modelConfigurationInvalid(path: url.path, reason: "invalid JSON in LTX-2.5 vae/config.json")
         }
+        return parse(json)
+    }
+
+    package static func parse(_ json: [String: Any]) -> LTX25RealVideoVAEConfig {
         var c = LTX25RealVideoVAEConfig()
         if let v = (json["latent_channels"] as? NSNumber)?.intValue { c.latentChannels = max(4, v) }
         if let v = (json["out_channels"] as? NSNumber)?.intValue { c.outChannels = max(1, v) }
@@ -43,6 +49,8 @@ package struct LTX25RealVideoVAEConfig: Sendable, Equatable {
         if let v = json["decoder_layers_per_block"] as? [Int], v.count == 5 { c.decoderLayersPerBlock = v }
         if let v = json["upsample_type"] as? [String], v.count == 4 { c.upsampleTypes = v }
         if let v = (json["resnet_norm_eps"] as? NSNumber)?.floatValue, v > 0 { c.normEps = v }
+        if let v = json["decoder_causal"] as? Bool { c.decoderCausal = v }
+        if let v = (json["scaling_factor"] as? NSNumber)?.floatValue, v > 0 { c.scalingFactor = v }
         return c
     }
 }
@@ -56,14 +64,23 @@ final class LTX25Conv3dLeaf: Module {
             outputChannels: outChannels,
             kernelSize: 3,
             stride: 1,
-            padding: 1,
+            padding: [0, 1, 1],
             bias: true
         )
         super.init()
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
-        conv(x)
+    func callAsFunction(_ x: MLXArray, causal: Bool = false) -> MLXArray {
+        let t = x.dim(1)
+        let first = x[0..., 0 ..< 1, 0..., 0..., 0...]
+        let padded: MLXArray
+        if causal {
+            padded = concatenated([first, first, x], axis: 1)
+        } else {
+            let last = x[0..., (t - 1) ..< t, 0..., 0..., 0...]
+            padded = concatenated([first, x, last], axis: 1)
+        }
+        return conv(padded)
     }
 }
 
@@ -79,9 +96,9 @@ final class LTX25VAEResnet3D: Module {
         super.init()
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let h1 = conv1(MLXNN.silu(pixelRMSNorm(x)))
-        let h2 = conv2(MLXNN.silu(pixelRMSNorm(h1)))
+    func callAsFunction(_ x: MLXArray, causal: Bool = false) -> MLXArray {
+        let h1 = conv1(MLXNN.silu(pixelRMSNorm(x)), causal: causal)
+        let h2 = conv2(MLXNN.silu(pixelRMSNorm(h1)), causal: causal)
         return x + h2
     }
 
@@ -115,8 +132,8 @@ final class LTX25VAEDepthToSpaceUpsampler3D: Module {
         super.init()
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let h = conv(x)
+    func callAsFunction(_ x: MLXArray, causal: Bool = false) -> MLXArray {
+        let h = conv(x, causal: causal)
         let (b, t, y, w) = (h.dim(0), h.dim(1), h.dim(2), h.dim(3))
         var out = h
             .reshaped(b, t, y, w, outChannels, strideT, strideH, strideW)
@@ -139,9 +156,9 @@ final class LTX25VAEMidBlock3D: Module {
         super.init()
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
+    func callAsFunction(_ x: MLXArray, causal: Bool = false) -> MLXArray {
         var h = x
-        for block in resnets { h = block(h) }
+        for block in resnets { h = block(h, causal: causal) }
         return h
     }
 }
@@ -160,10 +177,10 @@ final class LTX25VAEUpBlock3D: Module {
         super.init()
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
+    func callAsFunction(_ x: MLXArray, causal: Bool = false) -> MLXArray {
         var h = x
-        for up in upsamplers { h = up(h) }
-        for block in resnets { h = block(h) }
+        for up in upsamplers { h = up(h, causal: causal) }
+        for block in resnets { h = block(h, causal: causal) }
         return h
     }
 }
@@ -172,6 +189,7 @@ final class LTX25VAEDecoderBody: Module {
     let normEps: Float
     let patchSize: Int
     let outChannels: Int
+    let isCausal: Bool
     @ModuleInfo(key: "conv_in") var convIn: LTX25Conv3dLeaf
     @ModuleInfo(key: "mid_block") var midBlock: LTX25VAEMidBlock3D
     @ModuleInfo(key: "up_blocks") var upBlocks: [LTX25VAEUpBlock3D]
@@ -181,6 +199,7 @@ final class LTX25VAEDecoderBody: Module {
         self.normEps = cfg.normEps
         self.patchSize = cfg.patchSize
         self.outChannels = cfg.outChannels
+        self.isCausal = cfg.decoderCausal
         let revCh = Array(cfg.decoderBlockOutChannels.reversed())
         let revLayers = Array(cfg.decoderLayersPerBlock.reversed())
         let upOutCh = [revCh[1], revCh[2], revCh[3], max(4, revCh[3] / 2)]
@@ -205,15 +224,15 @@ final class LTX25VAEDecoderBody: Module {
     }
 
     func callAsFunction(_ z: MLXArray) -> MLXArray {
-        var h = convIn(z)
-        h = midBlock(h)
+        var h = convIn(z, causal: isCausal)
+        h = midBlock(h, causal: isCausal)
         for up in upBlocks {
-            h = up(h)
+            h = up(h, causal: isCausal)
             eval(h)
         }
         let xf = h.asType(.float32)
         let normed = (xf * rsqrt(mean(xf * xf, axis: -1, keepDims: true) + normEps)).asType(h.dtype)
-        let packed = convOut(MLXNN.silu(normed))
+        let packed = convOut(MLXNN.silu(normed), causal: isCausal)
         let (b, t, y, w) = (packed.dim(0), packed.dim(1), packed.dim(2), packed.dim(3))
         let p = patchSize
         let unpatched = packed
@@ -241,7 +260,8 @@ package final class LTX25RealVideoVAEDecoder: Module {
 
     package func decodeLatents(_ zNDHWC: MLXArray) -> MLXArray {
         let dtype = latentsMean.dtype
-        let denorm = zNDHWC.asType(.float32) * latentsStd.asType(.float32) + latentsMean.asType(.float32)
+        let invScale = Float(1.0) / max(Float(1e-6), config.scalingFactor)
+        let denorm = zNDHWC.asType(.float32) * (latentsStd.asType(.float32) * invScale) + latentsMean.asType(.float32)
         return decoder(denorm.asType(dtype))
     }
 
@@ -252,21 +272,38 @@ package final class LTX25RealVideoVAEDecoder: Module {
         let vae = LTX25RealVideoVAEDecoder(cfg)
         let (raw, sourcePath) = try MediaDiTStrictLoader.loadDirectoryTensors(in: vaeDir, tag: "ltx_2_5.vae")
         let expected = Dictionary(uniqueKeysWithValues: vae.parameters().flattened())
+        let isPyTorchOIDHW = inferCheckpointConv3dIsOIDHW(raw: raw, expected: expected)
         var mapped: [String: MLXArray] = [:]
         mapped.reserveCapacity(expected.count)
         for (key, tensor) in raw {
             guard let target = expected[key] else { continue }
-            if target.shape == tensor.shape {
-                mapped[key] = tensor.dtype == target.dtype ? tensor : tensor.asType(target.dtype)
-            } else if tensor.ndim == 5, target.ndim == 5,
-                      [tensor.dim(0), tensor.dim(2), tensor.dim(3), tensor.dim(4), tensor.dim(1)] == target.shape {
+            if tensor.ndim == 5, target.ndim == 5, isPyTorchOIDHW,
+               [tensor.dim(0), tensor.dim(2), tensor.dim(3), tensor.dim(4), tensor.dim(1)] == target.shape {
                 let odhwi = tensor.transposed(0, 2, 3, 4, 1)
                 mapped[key] = odhwi.dtype == target.dtype ? odhwi : odhwi.asType(target.dtype)
+            } else if target.shape == tensor.shape {
+                mapped[key] = tensor.dtype == target.dtype ? tensor : tensor.asType(target.dtype)
             }
         }
         try MediaDiTStrictLoader.applyStrictUpdate(
             expected: expected, sanitized: mapped, into: vae, path: sourcePath, tag: "ltx_2_5.vae"
         )
         return vae
+    }
+
+    private static func inferCheckpointConv3dIsOIDHW(
+        raw: [String: MLXArray],
+        expected: [String: MLXArray]
+    ) -> Bool {
+        var oidhwVotes = 0
+        var odhwiVotes = 0
+        for (key, tensor) in raw {
+            guard tensor.ndim == 5, let target = expected[key], target.ndim == 5 else { continue }
+            let matchesODHWI = tensor.shape == target.shape
+            let matchesOIDHW = [tensor.dim(0), tensor.dim(2), tensor.dim(3), tensor.dim(4), tensor.dim(1)] == target.shape
+            if matchesOIDHW && !matchesODHWI { oidhwVotes += 1 }
+            if matchesODHWI && !matchesOIDHW { odhwiVotes += 1 }
+        }
+        return oidhwVotes > odhwiVotes
     }
 }
