@@ -428,7 +428,8 @@ public final class GigaChat35OmniModel: Module, LLMModel, VLMModel, KVCacheDimen
 
     public func prepare(_ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters) throws -> PrepareResult {
         if input.image == nil && input.video == nil && input.audio == nil {
-            return .tokens(try prefillAllButTail(input, cache: cache, state: state, prefill: prefill))
+            return .tokens(try BasaltChunkedPrefill.prefillAllButTail(
+                model: self, input: input, cache: cache, state: state, prefill: prefill))
         }
         let ids = input.text.tokens.ndim == 1 ? input.text.tokens[.newAxis] : input.text.tokens
         let imageFeatures = input.image.map { $0.pixels.ndim == 2 ? $0.pixels : encodeVision($0.pixels).reshaped(-1, configuration.textConfig.hiddenSize) }
