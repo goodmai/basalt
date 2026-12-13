@@ -51,6 +51,26 @@ Autonomous diagnostic-to-surgery sessions (`basalt selfedit --experimental-self-
 4. **Held-out KL gating on discrete code flips.** On 26B–35B models (`d >= 14336`), flipping discrete quantized codes (`uint32`-packed 2/3/4-bit affine or `nf4`) from gradients on a 128–256 token batch overfits that subspace and spikes orthogonal quantization noise. Average gradients over `>= 512–1024` tokens, sweep micro-fractions (`0.05%` down to `0.002%`), and accept a chunk only when **both** training and held-out validation KL strictly improve.
 5. **Streaming in-place swaps and high-expert MoE VJP on 24 GB unified memory.** Never accumulate replacement `Module`s for all layers in an array before swapping (that holds `2×` the model in RAM and triggers macOS swap), and never call `MLXInferenceEngine.replace` inside a 300-layer loop (it runs `settle`/`prepare` every iteration). Snapshot `let entries = model.namedModules()`, swap each layer in place (`parent.update(modules:)`), call `Memory.clearCache()` every ~8 swaps, and call `MLXInferenceEngine.settle(model)` once at the end. In `mlx-swift`, `GatherQMM::vjp` on `QuantizedSwitchLinear` runs fast (`gather_qmm` on routed experts only) when expert parameters stay frozen (`arg == 0`), whereas unfreezing `scales`/`biases` (`arg == 2/3`) triggers `gather_mm_grad` + full `dequantize` across all experts (~1 GB per 128-expert projection and Metal watchdog timeouts) — keep `QuantizedSwitchLinear` frozen above ~16 experts (`PVTuner`).
 
+## 4. Monograph 4 & 5 Laws for MoE Merging, Soft-Disable & Physical Excision (`#1324`–`#1328`)
+
+1. **Trained Scale Rule (mandatory for MoE soft-disable `#1325` and physical amputation `#1326`):**
+   - **Never blindly renormalize** surviving Top-K router weights!
+   - On architectures trained **without** post-TopK renormalization (`DeepSeek-V2-Lite`, `OLMoE`), keep raw surviving router weights — forced renormalization breaks residual-stream amplitude balance and explodes PPL (`17.21 -> 258,621.64`).
+   - On architectures trained **with** post-TopK renormalization (`Qwen3/4`, `Granite`, `Moonlight`), preserve post-TopK renormalization so surviving experts are not attenuated.
+2. **SwiGLU Permutation Alignment Before Merging (`#1324`):**
+   - Naive weight averaging across MoE experts injects irreducible error $\propto \mathrm{Var}[r(x)]$ (up to `100×` variance collapse in late layers). Align SwiGLU hidden channels first via **Hungarian / Sinkhorn Optimal Transport**, or use element-wise merging (`PuzzleMoE`) / delta-SVD (`D²-MoE`) / spectral polar alignment (`PSA` + `PS-SVD`, `arXiv:2612.03299`).
+3. **Cross-Architecture Transfer Audit (`THESEUS` / `BDC-Merge`):**
+   - Static weight projection without paired activations acts merely as regularization. Require paired-activation alignment (**Orthogonal Procrustes `THESEUS`**, **Brownian Distance Correlation `BDC-Merge`**, or **Optimal Transport**) AND a **Control-Donor Swap Audit** (swapping the target donor for a same-rank foreign-task adapter must fail to reproduce the transfer gain).
+4. **Saliency & Post-Pruning Recovery (`REAP`, `MAN`, `DO-ACP`, `OptEP + EWU`, `HARC`):**
+   - Prefer activation-norm × router-gate saliency (`REAP`/`MAN`/`DO-ACP`) over weight-norm alone.
+   - Isolated `Router-Only FT/KD` fixes only routing shift (`+0.08..+0.13 pp`); combine with layer-wise Expert Weight Update (`EWU`, `+2.78..+3.49 pp`), `PRIME` router reconstruction, or matrix-free Hessian calibration (`HARC`).
+5. **Continual DoRA Anti-Forgetting (`OADs`, `arXiv:2612.03595`):**
+   - When refining domain DoRA adapters (`TS-21`/`TS-22`/`TS-23`), freeze the base trunk 100%, mix `70%` anchor replay with `30%` new data, and clamp second-order **Over-Amplified Directions (`OADs`)** to cut catastrophic forgetting by `~9×` while enforcing bit-exact checksum identity on untouched domain adapters.
+6. **Post-Training Weight Surgery & Cross-Operator Interference Laws (Monograph 5 `docs/monograph/weight-surgery.ru.md`, `#1340`):**
+   - **Nullspace & MoE Editing:** Use left-nullspace projection (**`AlphaEdit`**) for sequential streaming edits to prevent two-phase collapse, and Tucker–Woodbury tensor updates (**`MoTE`** / `MoEEdit`) for sparse MoE layers.
+   - **Router Bypass (`RASA`) & `Expert Forcing` Defense:** Never assume weight-only abliteration/unlearning sticks in MoE — routers route around erased experts (`RASA`) or force them back (`Expert Forcing`). Pair weight surgery (`LEACE`, `MPOA`, `SRMU`, `SimNPO`) with router-level intervention (`GateBreaker`, `RASET`, `SteerMoE`, **`GRIP`** geometric router protection).
+   - **4-Bit Quantization Knowledge Resurrection Guard:** Unlearning/abliteration performed in BF16 can be **undone by 4-bit lattice rounding** when subsequently quantized! Always run `gate_check` / erasure verification **AFTER** final quantization (`affine4`, `MXFP4`, `NVFP4`, `PV-MACaQ`), and respect the "Scalpel and Brush" operator composition order (`Edit / Unlearn -> Abliterate / Router-Protect -> Prune / SVD-LLM -> Quantize -> Post-Quant Gate Check`).
+
 ## Related skills
 
 All skills live in `.claude/skills/<name>/SKILL.md` (mirrored at `.agents/skills/`). Start from `swiftcoder` when unsure.

@@ -107,6 +107,10 @@ on what you checked.
 
 Lists findings, changes no code.
 
+### Self-Improving Findings Checklist Loop (basalt)
+- Before reporting, cross-check the diff against `swift scripts/defect_journal.swift checklist --stage code-review` (`DJ-1..DJ-22`) so known production traps are never missed.
+- Whenever a review catches a **new recurring bug, security hole, or bloat pattern** not yet in `DJ-1..DJ-22`, record it in `.basalt/defect-journal.jsonl` and update `defect-journal/SKILL.md` + `scripts/defect_journal.swift` in the follow-up commit so the checklist self-improves continuously.
+
 ## Related skills
 
 All skills live in `.claude/skills/<name>/SKILL.md` (mirrored at `.agents/skills/`). Start from `swiftcoder` when unsure.

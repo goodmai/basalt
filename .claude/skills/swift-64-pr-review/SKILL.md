@@ -73,6 +73,17 @@ You are a Staff Swift Security & Quality Auditor executing a strict, zero-trust 
 - Environment switches that select kernel variants (`GGUF_V`-style) left in a PR are `MEDIUM`.
 - A loader that materializes a dense copy of quantized weights per call is `HIGH`: check peak memory in the run log, not only speed.
 - A `compactMap`, `flatMap` or `reduce` with a throwing closure inside a `throws(E)` function is `MEDIUM`: it compiles only by widening the error.
+- Any Metal MoE or large-weight kernel computing byte offsets in 32-bit `uint` instead of `ulong`/`size_t` is `HIGH` (`llama.cpp#30610`, `DJ-22`), and any NAX/fused kernel lacking `native_kernel_status` telemetry + NAX-vs-stock parity canary is `HIGH` (`mlx#3586`, `mlx#3658`).
+
+### Gate 3e: Security, API Compatibility & Config Hygiene (`vLLM` / `SGLang` / `TensorRT-LLM` Audit)
+- **Change-Indexed Security Matrix (`vLLM::review-vllm-security`):**
+  - *Cache & Request Ownership*: verify zero cross-prompt token/KV bleed (`TensorRT-LLM#8813` 2-secret isolation test) and `X-Cache-Store: off` across RAM/SSD/boundary tiers.
+  - *Authorization*: deny-by-default auth middleware covers ALL non-health routes (`vllm#64391`); local privileged/MCP/admin routes enforce `Origin` validation (`omlx#6359`).
+  - *Fetch & Decoder Policy*: multimodal endpoints reject unvalidated `file://` and private-IP SSRF URLs (`sglang#51701`).
+  - *Input Invariants*: GBNF/JSON-Schema grammar compilers enforce recursion-depth, DFA state-count, and timeout caps (`llama.cpp#18988`, `sglang#39125`).
+  - *Parser & Rendering*: test `tool_calls` inside/outside `<think>`, canonical text-block vs string prompt-cache hashing (`llama.cpp#33934`), and non-empty `tool_calls` whenever `finish_reason == "tool_calls"`.
+- **Upstream API Compatibility (`vLLM::check-api-compat`):** Any OpenAI, Anthropic, Ollama, or Claude Desktop `/v1/*` field change MUST be verified against upstream specs/SDKs — never from memory (`ollama#15992`).
+- **Single-Source CLI/Config & Centralized Env (`vLLM::add-cli-arg`, `SGLang#56688`):** One config struct owns CLI flags, defaults, validation, and REST/UI exposure; reject scattered `ProcessInfo.processInfo.environment[...]` reads outside the centralized environment config.
 
 ### Gate 4: SwiftUI / Observation & Platform Hygiene (if applicable)
 - Flag view body side effects, unstable view identities, or `@Observable` property reads that trigger unnecessary view invalidation storms.
@@ -89,6 +100,13 @@ Output the review strictly in this Markdown structure:
 2. **Findings Table**: `ID | Severity | Category | Location (File:Line) | Root Cause`.
 3. **Detailed Findings & Patches**: For each finding, provide the exact failure scenario and a minimal, idiomatic Swift 6.4 diff fix.
 4. **Test Verification Plan**: Specific `@Test` cases required to lock in the fix.
+
+## 4. Self-Improving Review Findings Loop (Mandatory)
+- **Before reviewing any PR or diff**, run `swift scripts/defect_journal.swift checklist --stage code-review` AND `swift scripts/defect_journal.swift scan --vcs jj --base main@origin`, checking all rules `DJ-1..DJ-22` plus Gate 3e.
+- **After every review, real-model failure, or external OSS audit that uncovers a new recurring bug class**:
+  1. Log the verified defect into gitignored `.basalt/defect-journal.jsonl` via `swift scripts/defect_journal.swift record ...`.
+  2. **Promote** systemic patterns into **BOTH** `.claude/skills/defect-journal/SKILL.md` AND `scripts/defect_journal.swift` (`RulesCatalog`, `SR/CR/PM/TM` checklists, and static `scan` rules when automatable) plus the owning domain skill (`metal-kernel-boost`, `swift-64-pr-review`, `swiftcoder`, or `x2metal`).
+  3. Never let the same failure class pass two reviews without becoming a permanent checklist item.
 
 ## Related skills
 
