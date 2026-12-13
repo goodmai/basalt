@@ -16,6 +16,9 @@ extension SolverCommand {
         @Option(name: .long, help: "HuggingFace repo ID or local checkpoint directory.")
         var model: String = "goodmai/basalt-ts-v3-solver"
 
+        @Option(name: .long, help: "Optional path to HalfKAv2 chess_nnue.safetensors weights.")
+        var nnue: String?
+
         @Flag(name: .long, inversion: .prefixedNo, help: "Only accept challenges from BOT accounts.")
         var botsOnly: Bool = true
 
@@ -90,8 +93,12 @@ extension SolverCommand {
                 return
             }
             let modelSpec = model
+            let nnuePath = nnue
             let report = try await GPULock.withLock(timeout: .seconds(300)) {
-                let selector = try await LichessSolverMoveSelector.load(modelSpec: modelSpec)
+                let selector = try await LichessSolverMoveSelector.load(
+                    modelSpec: modelSpec,
+                    nnuePath: nnuePath
+                )
                 let runner = LichessBotRunner(
                     client: client,
                     moveSelector: selector,

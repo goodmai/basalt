@@ -168,7 +168,8 @@ public struct LichessSolverMoveSelector: LichessMoveSelector {
 
     public static func load(
         modelSpec: String = "goodmai/basalt-ts-v3-solver",
-        maxDepthBinCap: Int = 3
+        maxDepthBinCap: Int = 3,
+        nnuePath: String? = nil
     ) async throws -> LichessSolverMoveSelector {
         let dir = try await resolveCheckpointDirectory(modelSpec: modelSpec)
         let adapterConfig = try SolverCheckpointLoader.availableDomainAdapters(in: dir)
@@ -181,12 +182,21 @@ public struct LichessSolverMoveSelector: LichessMoveSelector {
             checkpointDirectory: lazy960Dir,
             standardAdapterName: standardAdapter
         )
+        var loadedNNUE: TrainedChessNNUE?
+        if let nnueURL = resolveNNUEURL(explicitPath: nnuePath, checkpointDirectory: dir) {
+            do {
+                loadedNNUE = try TrainedChessNNUE.load(from: nnueURL)
+                print("Loaded TS-21 HalfKAv2-256x2+FullThreats-32x2 NNUE from \(nnueURL.path)")
+            } catch {
+                print("Warning: failed to load NNUE at \(nnueURL.path): \(error); using built-in heuristic")
+            }
+        }
         return LichessSolverMoveSelector(
             priorProvider: provider,
             modelId: modelSpec,
             maxDepthBinCap: maxDepthBinCap,
             tableStore: ChessGameTableStore(),
-            searchConfig: ChessDeepSearchConfig()
+            searchConfig: ChessDeepSearchConfig(nnue: loadedNNUE)
         )
     }
 
@@ -251,6 +261,32 @@ public struct LichessSolverMoveSelector: LichessMoveSelector {
             depthBin: result.completedDepth,
             usedPreSearchOverride: false
         )
+    }
+}
+
+extension LichessSolverMoveSelector {
+    public static func resolveNNUEURL(
+        explicitPath: String? = nil,
+        checkpointDirectory: URL
+    ) -> URL? {
+        if let explicitPath {
+            let trimmed = explicitPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                let expanded = (trimmed as NSString).expandingTildeInPath
+                let candidate = URL(fileURLWithPath: expanded)
+                if FileManager.default.fileExists(atPath: candidate.path) {
+                    return candidate
+                }
+            }
+        }
+        let homeCache = FileManager.default.homeDirectoryForCurrentUser
+            .appending(path: ".cache/basalt/ts21/chess_nnue.safetensors")
+        let candidates = [
+            checkpointDirectory.appending(path: "chess_nnue.safetensors"),
+            checkpointDirectory.appending(path: "runs/v21_ts21_nnue_dora/chess_nnue.safetensors"),
+            homeCache,
+        ]
+        return candidates.first { FileManager.default.fileExists(atPath: $0.path) }
     }
 
     private func allocateTime(request: LichessMoveRequest) -> RapidMoveAllocation {

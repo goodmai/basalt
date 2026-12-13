@@ -6,17 +6,20 @@ public struct ChessDeepSearchConfig: Sendable, Equatable {
     public var maxQuiescenceDepth: Int
     public var aspirationWindowCp: Int32
     public var maxNodes: Int
+    public var nnue: TrainedChessNNUE?
 
     public init(
         maxDepth: Int = 16,
         maxQuiescenceDepth: Int = 8,
         aspirationWindowCp: Int32 = 50,
-        maxNodes: Int = 0
+        maxNodes: Int = 0,
+        nnue: TrainedChessNNUE? = nil
     ) {
         self.maxDepth = max(1, min(32, maxDepth))
         self.maxQuiescenceDepth = max(0, min(16, maxQuiescenceDepth))
         self.aspirationWindowCp = max(15, aspirationWindowCp)
         self.maxNodes = max(0, maxNodes)
+        self.nnue = nnue
     }
 }
 
@@ -84,23 +87,32 @@ public enum ChessDeepSearch {
     }
 }
 
-private struct SearchWindow {
+struct SearchWindow {
     let depth: Int
     let ply: Int
     var alpha: Int32
     let beta: Int32
     let inCheck: Bool
+    let allowNullMove: Bool
 
-    init(depth: Int, ply: Int, alpha: Int32, beta: Int32, inCheck: Bool = false) {
+    init(
+        depth: Int,
+        ply: Int,
+        alpha: Int32,
+        beta: Int32,
+        inCheck: Bool = false,
+        allowNullMove: Bool = true
+    ) {
         self.depth = depth
         self.ply = ply
         self.alpha = alpha
         self.beta = beta
         self.inCheck = inCheck
+        self.allowNullMove = allowNullMove
     }
 }
 
-private struct DeepSearchContext {
+struct DeepSearchContext {
     static let mateScore: Int32 = ChessTranspositionTable.mateScore
     static let mateThreshold: Int32 = ChessTranspositionTable.mateThreshold
     static let maxPly = 64
@@ -147,7 +159,7 @@ private struct DeepSearchContext {
         pathHashes[0] = position.fastZobristHash
         if rootMoves.count == 1 {
             let child = position.applyingSearchMove(bestMove)
-            let score = -ChessTacticalEvaluator.evaluateCentipawns(position: child)
+            let score = -evaluateLeaf(child)
             return (bestMove.action, position.uciString(for: bestMove), score, 1)
         }
         for depth in 1 ... config.maxDepth {
@@ -246,7 +258,7 @@ private struct DeepSearchContext {
             return 0
         }
         if window.ply >= Self.maxPly {
-            return ChessTacticalEvaluator.evaluateCentipawns(position: position)
+            return evaluateLeaf(position)
         }
         let isPV = (window.beta - window.alpha) > 1
         let ttResult = table.probe(hash: hash, ply: window.ply)
@@ -255,15 +267,24 @@ private struct DeepSearchContext {
             return cutoff
         }
         let inCheck = window.inCheck
-        if let leafScore = tryLeafOrStaticPrune(position: position, window: window, inCheck: inCheck, isPV: isPV) {
+        if let leafScore = tryLeafOrStaticPrune(
+            position: position, window: window, inCheck: inCheck, isPV: isPV, table: &table
+        ) {
             return leafScore
         }
         var moves = position.allSearchMoves()
         if moves.count == 0 { return inCheck ? -(Self.mateScore - Int32(window.ply)) : 0 }
         pathHashes[window.ply] = hash
+        let ttAction = ttResult?.bestAction ?? -1
+        let reducedDepth = (window.depth >= 4 && ttAction < 0) ? (window.depth - 1) : window.depth
+        let searchWindow = reducedDepth == window.depth
+            ? window
+            : SearchWindow(
+                depth: reducedDepth, ply: window.ply, alpha: window.alpha,
+                beta: window.beta, inCheck: window.inCheck, allowNullMove: window.allowNullMove)
         return searchMoves(
-            position: position, moves: &moves, window: window,
-            inCheck: inCheck, ttAction: ttResult?.bestAction ?? -1, table: &table)
+            position: position, moves: &moves, window: searchWindow,
+            inCheck: inCheck, ttAction: ttAction, table: &table)
     }
 
     private mutating func probeTTCutoff(
@@ -282,19 +303,16 @@ private struct DeepSearchContext {
         position: Chess,
         window: SearchWindow,
         inCheck: Bool,
-        isPV: Bool
+        isPV: Bool,
+        table: inout ChessTranspositionTable
     ) -> Int32? {
         if window.depth <= 0 && !inCheck {
             let qWin = SearchWindow(
                 depth: config.maxQuiescenceDepth, ply: window.ply,
-                alpha: window.alpha, beta: window.beta, inCheck: false)
+                alpha: window.alpha, beta: window.beta, inCheck: false, allowNullMove: false)
             return quiescence(position: position, window: qWin)
         }
-        if !isPV && !inCheck && window.depth <= 2 && abs(window.beta) < 25_000 {
-            let staticEval = ChessTacticalEvaluator.evaluateCentipawns(position: position)
-            if staticEval - Int32(window.depth) * 150 >= window.beta { return staticEval }
-        }
-        return nil
+        return tryNullMoveAndRFP(position: position, window: window, inCheck: inCheck, isPV: isPV, table: &table)
     }
 }
 
@@ -307,6 +325,7 @@ extension DeepSearchContext {
         ttAction: Int32,
         table: inout ChessTranspositionTable
     ) -> Int32 {
+        let isPV = (window.beta - window.alpha) > 1
         var scores = scoreMoves(position: position, moves: moves, ttBestAction: ttAction, ply: window.ply)
         var alpha = window.alpha
         var bestScore = -Self.mateScore - 1
@@ -320,7 +339,12 @@ extension DeepSearchContext {
             let isKiller = scores[index] >= 890_000
             let child = position.applyingSearchMove(move)
             let childInCheck = child.isChecked
-            let allowLMR = allowLMRBase && index >= 3 && !isTactical && !isKiller && !childInCheck
+            let quietCheck = LateQuietCheck(
+                isPV: isPV, inCheck: inCheck, isTactical: isTactical, isKiller: isKiller,
+                childInCheck: childInCheck, bestScore: bestScore, depth: window.depth, moveIndex: index
+            )
+            if Self.shouldPruneLateQuiet(quietCheck) { continue }
+            let allowLMR = allowLMRBase && quietCheck.isLMREligible
             let childWin = SearchWindow(
                 depth: window.depth - 1 + ext, ply: window.ply + 1,
                 alpha: alpha, beta: window.beta, inCheck: childInCheck)
@@ -366,7 +390,7 @@ extension DeepSearchContext {
                 beta: -window.alpha, inCheck: window.inCheck)
             return -negamax(position: child, window: full, table: &table)
         }
-        let reduction = allowLMR ? (moveIndex >= 8 && window.depth >= 4 ? 2 : 1) : 0
+        let reduction = allowLMR ? Self.lmrReduction(depth: window.depth, moveIndex: moveIndex) : 0
         let scout = SearchWindow(
             depth: max(0, window.depth - reduction), ply: window.ply,
             alpha: -window.alpha - 1, beta: -window.alpha, inCheck: window.inCheck)
@@ -384,65 +408,6 @@ extension DeepSearchContext {
             score = -negamax(position: child, window: full, table: &table)
         }
         return score
-    }
-
-    private mutating func quiescence(position: Chess, window: SearchWindow) -> Int32 {
-        checkBudget()
-        if timedOut || position.isRuleDraw { return 0 }
-        let inCheck = position.isChecked
-        var alpha = window.alpha
-        var standPat: Int32 = -Self.mateScore
-        if !inCheck {
-            if isEndgameStalemate(position) { return 0 }
-            standPat = ChessTacticalEvaluator.evaluateCentipawns(position: position)
-            if standPat >= window.beta { return window.beta }
-            if standPat > alpha { alpha = standPat }
-            if window.depth <= 0 || window.ply >= Self.maxPly { return alpha }
-        }
-        var moves = inCheck ? position.allSearchMoves() : position.tacticalSearchMoves()
-        if moves.count == 0 { return inCheck ? -(Self.mateScore - Int32(window.ply)) : alpha }
-        if inCheck && (window.depth <= 0 || window.ply >= Self.maxPly) {
-            return ChessTacticalEvaluator.evaluateCentipawns(position: position)
-        }
-        let narrowed = SearchWindow(depth: window.depth, ply: window.ply, alpha: alpha, beta: window.beta)
-        return searchQuiescenceMoves(position: position, moves: &moves, window: narrowed, standPat: standPat, inCheck: inCheck)
-    }
-
-    private mutating func searchQuiescenceMoves(
-        position: Chess,
-        moves: inout ChessSearchMoves,
-        window: SearchWindow,
-        standPat: Int32,
-        inCheck: Bool
-    ) -> Int32 {
-        var alpha = window.alpha
-        var scores = moves.count > 1 ? scoreQuiescenceMoves(position: position, moves: moves) : InlineArray<256, Int32>(repeating: 0)
-        for index in 0 ..< moves.count {
-            if moves.count > 1 { pickNextMove(at: index, moves: &moves, scores: &scores) }
-            let move = moves[index]
-            if shouldDeltaPrune(move: move, position: position, standPat: standPat, alpha: alpha, inCheck: inCheck) {
-                continue
-            }
-            let child = position.applyingSearchMove(move)
-            let nextWin = SearchWindow(depth: window.depth - 1, ply: window.ply + 1, alpha: -window.beta, beta: -alpha)
-            let score = -quiescence(position: child, window: nextWin)
-            if timedOut { return 0 }
-            if score >= window.beta { return window.beta }
-            if score > alpha { alpha = score }
-        }
-        return alpha
-    }
-
-    private func shouldDeltaPrune(
-        move: ChessMove,
-        position: Chess,
-        standPat: Int32,
-        alpha: Int32,
-        inCheck: Bool
-    ) -> Bool {
-        guard !inCheck, move.promotion == 0 else { return false }
-        let gain = Chess.pieceCentipawns(kind: position.capturedPieceKind(for: move))
-        return standPat + gain + 200 < alpha
     }
 }
 
@@ -490,7 +455,7 @@ extension DeepSearchContext {
         return scores
     }
 
-    private func scoreQuiescenceMoves(
+    func scoreQuiescenceMoves(
         position: Chess,
         moves: borrowing ChessSearchMoves
     ) -> InlineArray<256, Int32> {
@@ -508,7 +473,7 @@ extension DeepSearchContext {
         return scores
     }
 
-    private func pickNextMove(
+    func pickNextMove(
         at start: Int,
         moves: inout ChessSearchMoves,
         scores: inout InlineArray<256, Int32>
@@ -543,7 +508,7 @@ extension DeepSearchContext {
         historyScores[idx] = min(200_000, historyScores[idx] + bonus)
     }
 
-    private func isEndgameStalemate(_ position: Chess) -> Bool {
+    func isEndgameStalemate(_ position: Chess) -> Bool {
         position.isZugzwangProne && !position.hasAnyLegalMove
     }
 
@@ -566,7 +531,7 @@ extension DeepSearchContext {
         }
     }
 
-    private mutating func checkBudget() {
+    mutating func checkBudget() {
         nodesVisited += 1
         if config.maxNodes > 0 && nodesVisited >= config.maxNodes && currentIterDepth > 1 {
             timedOut = true

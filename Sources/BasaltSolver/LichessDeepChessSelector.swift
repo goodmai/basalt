@@ -9,9 +9,9 @@ public actor ChessGameTableStore {
     private let maxGames: Int
     private let tableSizePowerOfTwo: Int
 
-    public init(maxGames: Int = 16, tableSizePowerOfTwo: Int = 16) {
+    public init(maxGames: Int = 16, tableSizePowerOfTwo: Int = 20) {
         self.maxGames = max(1, maxGames)
-        self.tableSizePowerOfTwo = max(8, min(20, tableSizePowerOfTwo))
+        self.tableSizePowerOfTwo = max(8, min(22, tableSizePowerOfTwo))
     }
 
     public func checkout(gameId: String) -> (table: ChessTranspositionTable, token: UInt64) {

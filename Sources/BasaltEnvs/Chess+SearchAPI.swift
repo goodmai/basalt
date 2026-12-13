@@ -78,6 +78,15 @@ extension Chess {
         return next
     }
 
+    public func applyingNullMove() -> Chess {
+        var next = self
+        next.enPassantSquare = -1
+        next.flip()
+        next.historyCount = 0
+        next.recordPosition()
+        return next
+    }
+
     public func isCaptureOrPromotion(_ move: ChessMove) -> Bool {
         if move.promotion != 0 || move.kind == .enPassant { return true }
         if move.kind == .castleKingSide || move.kind == .castleQueenSide { return false }

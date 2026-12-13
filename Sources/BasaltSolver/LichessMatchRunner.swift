@@ -386,14 +386,10 @@ extension LichessBotRunner {
             return LichessOutgoingState(isOutgoingMode: true, queue: [targetBot])
         }
         guard config.autoMatchCount > 0 else { return LichessOutgoingState(isOutgoingMode: false) }
-        let fetchLimit = min(100, max(50, config.autoMatchCount * 5))
+        let fetchLimit = min(100, max(50, config.autoMatchCount * 10))
         let bots = try await client.onlineBots(limit: fetchLimit)
-        var seen: Set<String> = [account.id.lowercased(), account.username.lowercased()]
-        var candidates: [String] = []
-        for bot in bots where bot.disabled != true && seen.insert(bot.id.lowercased()).inserted {
-            candidates.append(bot.username)
-        }
-        return LichessOutgoingState(isOutgoingMode: true, queue: candidates)
+        let queue = LichessAutoMatchFilter.candidates(from: bots, account: account, config: config)
+        return LichessOutgoingState(isOutgoingMode: true, queue: queue)
     }
 
     private func dispatchOutgoingChallenges(
