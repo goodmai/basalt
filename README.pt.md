@@ -21,7 +21,7 @@
 📖 **Monografia 6:** [Resumo de Fronteira de Dezembro de 2026 — prefill subcúbico, atenção esparsa, KV selado e roteamento MoE seguro](docs/monograph/frontier-dec2026.pt.md) por Aleksei Boklag, em 12 idiomas ([todos](docs/monograph/README.md)) · checklist [#1329](https://github.com/goodmai/basalt/issues/1329)
 
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Release v0.18.1](https://img.shields.io/badge/release-v0.18.1-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.18.1)
+[![Release v0.19.0](https://img.shields.io/badge/release-v0.19.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.19.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Security Audit](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)

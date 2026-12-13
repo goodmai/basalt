@@ -21,7 +21,7 @@
 📖 **Monografía 6:** [Compendio de frontera de diciembre de 2026 — prefill subcúbico, atención dispersa, KV sellado y enrutamiento MoE seguro](docs/monograph/frontier-dec2026.es.md) por Aleksei Boklag, en 12 idiomas ([todos](docs/monograph/README.md)) · lista de verificación [#1329](https://github.com/goodmai/basalt/issues/1329)
 
 [![Sitio web](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Versión v0.18.1](https://img.shields.io/badge/release-v0.18.1-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.18.1)
+[![Versión v0.19.0](https://img.shields.io/badge/release-v0.19.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.19.0)
 [![CI Release](https://img.shields.io/badge/CI%20Release-passing-brightgreen.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Auditoría de seguridad](https://img.shields.io/badge/Security%20Audit-passing-brightgreen.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![Licencia: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)

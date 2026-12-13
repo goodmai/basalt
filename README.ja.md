@@ -21,7 +21,7 @@
 📖 **モノグラフ 6:** [2026 年 12 月フロンティアダイジェスト — サブキュービック・プリフィル、スパースアテンション、シール済み KV および安全な MoE ルーティング](docs/monograph/frontier-dec2026.ja.md)（Aleksei Boklag 著、12 言語対応（[一覧](docs/monograph/README.md)） · チェックリスト [#1329](https://github.com/goodmai/basalt/issues/1329)）
 
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Release v0.18.1](https://img.shields.io/badge/release-v0.18.1-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.18.1)
+[![Release v0.19.0](https://img.shields.io/badge/release-v0.19.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.19.0)
 [![CI Release](https://img.shields.io/badge/actions-release-0A84FF.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Security Audit](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)

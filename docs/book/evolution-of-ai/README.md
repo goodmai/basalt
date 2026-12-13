@@ -3,18 +3,18 @@
 **Автор:** Алексей Боклаг (Aleksei Boklag)  
 **Формат серии:** 3 самостоятельных тома для печати Amazon KDP (`6" × 9"`, 152.4 × 228.6 мм), Kindle EPUB3, Leanpub и ЛитРес  
 **Инженерная платформа:** `basalt` — Swift 6.4 (`strict concurrency .v6`), MLX-Swift, Metal 3.2/4, macOS 27  
-**Зафиксированный коммит кода:** [`613d2a9ab10865187bce6dc77d709747a6d1633c`](https://github.com/goodmai/basalt/tree/613d2a9ab10865187bce6dc77d709747a6d1633c) *(все ссылки на исходный код и `#Lstart-Lend` неизменяемы)*  
+**Зафиксированный коммит кода:** [`35d7015545b5e6f3368c434543b4010fb5dfa478`](https://github.com/goodmai/basalt/tree/35d7015545b5e6f3368c434543b4010fb5dfa478) *(все ссылки на исходный код и `#Lstart-Lend` неизменяемы)*  
 **Лицензия:** текст — [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), листинги кода — MIT
 
 ---
 
 ## Концепция трёхтомного издания
 
-**«Эволюция ИИ»** объединяет без сокращений все шесть русскоязычных монографий из [`docs/monograph/`](https://github.com/goodmai/basalt/blob/613d2a9ab10865187bce6dc77d709747a6d1633c/docs/monograph/README.md) и добавляет сквозной инженерный разбор 14 ключевых Swift 6.4 модулей **`basalt`**, превращая почти 70 лет математической теории (1958–2027) в воспроизводимую трёхтомную инженерную серию с автоматически проверяемыми ссылками на реальный код и тесты `Swift Testing`.
+**«Эволюция ИИ»** объединяет без сокращений все шесть русскоязычных монографий из [`docs/monograph/`](https://github.com/goodmai/basalt/blob/35d7015545b5e6f3368c434543b4010fb5dfa478/docs/monograph/README.md) и добавляет сквозной инженерный разбор 14 ключевых Swift 6.4 модулей **`basalt`**, превращая почти 70 лет математической теории (1958–2027) в воспроизводимую трёхтомную инженерную серию с автоматически проверяемыми ссылками на реальный код и тесты `Swift Testing`.
 
 - **Суммарный объём 3 томов:** ~128,441 слов · 7,606 строк · 502 формульных изображений · **~588 печ. стр. KDP `6"×9"`**
 - **Курируемых верифицированных ссылок на `Sources/` и `Tests/`:** 124 (плюс все ссылки Приложений В исходных монографий)
-- **Полный охват репозитория:** все 26 таргетов [`Package.swift`](https://github.com/goodmai/basalt/blob/613d2a9ab10865187bce6dc77d709747a6d1633c/Package.swift#L1-L286)
+- **Полный охват репозитория:** все 26 таргетов [`Package.swift`](https://github.com/goodmai/basalt/blob/35d7015545b5e6f3368c434543b4010fb5dfa478/Package.swift#L1-L286)
 - **Гарантия целостности:** `python3 scripts/build_book_ru.py --build --verify` проверяет 100% пермалинков к зафиксированному коммиту (`git cat-file`), относительных ссылок, формульных изображений и диапазонов `#Lstart-Lend`.
 
 ## Каталог томов и спецификация Amazon KDP (`6" × 9"`)
@@ -106,4 +106,4 @@ python3 scripts/build_book_ru.py --lang en --kdp-export --out-dir /tmp/kdp-evolu
 bash /tmp/kdp-evolution-of-ai/build_kdp.sh
 ```
 
-Компилятор и валидатор: [`scripts/build_book_ru.py`](https://github.com/goodmai/basalt/blob/613d2a9ab10865187bce6dc77d709747a6d1633c/scripts/build_book_ru.py#L1-L75).
+Компилятор и валидатор: [`scripts/build_book_ru.py`](https://github.com/goodmai/basalt/blob/35d7015545b5e6f3368c434543b4010fb5dfa478/scripts/build_book_ru.py#L1-L75).
