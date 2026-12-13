@@ -174,8 +174,8 @@ extension ConvertModelSheet {
     private func tucker3dGaugeRoPEParameters(_ draft: ConversionDraft) -> some View {
         Picker("Latent KV Heads", selection: binding(draft, \.tuckerLatentHeads, refreshOutput: true)) {
             Text("1 (3D-MLA)").tag(1)
-            Text("2").tag(2)
-            Text("4").tag(4)
+            Text(verbatim: "2").tag(2)
+            Text(verbatim: "4").tag(4)
         }
         .pickerStyle(.segmented)
         Text("Converts GQA heads via Hessian-weighted Tucker-3D + GaugeRoPE surgery and stores latent KV codecs.")

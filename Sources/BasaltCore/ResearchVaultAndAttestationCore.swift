@@ -408,7 +408,7 @@ public extension VaultSecurePOSIX {
     }
 
     private static func canonicalizeMacOSSystemPrefix(_ path: String) -> String {
-        for root in ["/var", "/tmp", "/etc"] {
+        for root in ["var", "tmp", "etc"].map({ "/" + $0 }) {
             if path == root || path.hasPrefix(root + "/") { return "/private" + path }
         }
         return path

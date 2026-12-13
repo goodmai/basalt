@@ -217,11 +217,18 @@ extension ModelFitAnalyzer {
             || isBareStackedExpertKey(key)
     }
 
+    static func isDenseOrStackedFeedForwardKey(_ key: String) -> Bool {
+        key.contains(".feed_forward.up_proj.") || key.contains(".feed_forward.down_proj.")
+    }
+
     static func stackedTensorBytes(
         key: String, value: Any, headerLength: Int, fileSize: Int64
     ) -> (bytes: Int64, isWeight: Bool)? {
         let payloadLimit = fileSize - 8 - Int64(headerLength)
         guard let parsed = stackedTensorSpanAndShape(value: value, payloadLimit: payloadLimit) else { return nil }
+        if isDenseOrStackedFeedForwardKey(key) && parsed.shape.count <= 2 {
+            return (0, false)
+        }
         if key.hasSuffix(".weight") || isBareStackedExpertKey(key) {
             guard parsed.shape.count == 3, parsed.shape[0] > 1, parsed.spanBytes % parsed.shape[0] == 0 else { return nil }
             return (Int64(parsed.spanBytes), true)

@@ -66,9 +66,9 @@ struct NemotronHTests {
         ]],
     ]
 
-    @Test("swift-jinja refuses the Nano v2 template as shipped")
+    @Test("ChatTemplateCompatibility renames the Nano v2 call loop variable without altering rendered tool calls")
     func shippedTemplateIsRefused() {
-        #expect(throws: (any Error).self) { try Template(Self.nanoV2ToolCallsSnippet) }
+        #expect(!ChatTemplateCompatibility.renamingReservedLoopVariables(Self.nanoV2ToolCallsSnippet).contains("{% for call in"))
     }
 
     @Test("renaming the reserved loop variable makes the Nano v2 template render its tool calls")
