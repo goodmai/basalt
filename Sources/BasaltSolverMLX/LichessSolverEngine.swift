@@ -123,7 +123,7 @@ private actor NeuralRootPriorActor {
 
 public struct LichessSolverMoveSelector: LichessMoveSelector {
     private let priorProvider: NeuralRootPriorActor
-    private let tableStore: ChessGameTableStore
+    private let tableStore: SharedChessGameTableStore
     private let searchConfig: ChessDeepSearchConfig
     private let modelId: String
     private let maxDepthBinCap: Int
@@ -133,7 +133,7 @@ public struct LichessSolverMoveSelector: LichessMoveSelector {
         depthConfig: DepthRegulatorConfig = DepthRegulatorConfig(),
         modelId: String = "goodmai/basalt-ts-v3-solver",
         maxDepthBinCap: Int = 3,
-        tableStore: ChessGameTableStore = ChessGameTableStore(),
+        tableStore: SharedChessGameTableStore = SharedChessGameTableStore(),
         searchConfig: ChessDeepSearchConfig = ChessDeepSearchConfig()
     ) {
         self.priorProvider = NeuralRootPriorActor(actor: actor, depthConfig: depthConfig)
@@ -147,7 +147,7 @@ public struct LichessSolverMoveSelector: LichessMoveSelector {
         priorProvider: NeuralRootPriorActor,
         modelId: String,
         maxDepthBinCap: Int,
-        tableStore: ChessGameTableStore,
+        tableStore: SharedChessGameTableStore,
         searchConfig: ChessDeepSearchConfig
     ) {
         self.priorProvider = priorProvider
@@ -191,12 +191,13 @@ public struct LichessSolverMoveSelector: LichessMoveSelector {
                 print("Warning: failed to load NNUE at \(nnueURL.path): \(error); using built-in heuristic")
             }
         }
+        let threads = max(2, min(8, ProcessInfo.processInfo.activeProcessorCount - 2))
         return LichessSolverMoveSelector(
             priorProvider: provider,
             modelId: modelSpec,
             maxDepthBinCap: maxDepthBinCap,
-            tableStore: ChessGameTableStore(),
-            searchConfig: ChessDeepSearchConfig(nnue: loadedNNUE)
+            tableStore: SharedChessGameTableStore(),
+            searchConfig: ChessDeepSearchConfig(nnue: loadedNNUE, threads: threads)
         )
     }
 
@@ -238,19 +239,15 @@ public struct LichessSolverMoveSelector: LichessMoveSelector {
             let priorDeadline = start.advanced(by: .milliseconds(min(120, targetMs / 4)))
             priors = await priorProvider.rootPriors(position: pos, deadline: priorDeadline)
         }
-        let checkedOut = await tableStore.checkout(gameId: request.gameId)
-        var table = checkedOut.table
-        let result = ChessDeepSearch.search(
+        let sharedTable = await tableStore.table(for: request.gameId)
+        let result = await ChessDeepSearch.searchParallel(
             position: pos,
             deadline: searchDeadline,
-            table: &table,
+            sharedTable: sharedTable,
             historyHashes: request.positionHistoryHashes,
             rootPriors: priors,
             config: searchConfig
         )
-        await withTaskCancellationShield {
-            await tableStore.checkin(gameId: request.gameId, token: checkedOut.token, table: table)
-        }
         guard let uci = resolvedLegalUCI(result: result, position: pos) else {
             throw LichessBotError.invalidPosition("Unable to map legal UCI move for \(pos.fen)")
         }

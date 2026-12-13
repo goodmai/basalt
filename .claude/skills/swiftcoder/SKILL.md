@@ -55,6 +55,7 @@ Load a skill when its row applies, not all of them up front. A row that applies 
   - When replacing an internal helper or path, migrate all callers and delete the old path — leave zero dead parallel compatibility layers.
   - Enforce invariants with executable Swift Testing assertions (`#expect`), never with prose reminders.
 - One heavy job on the self-hosted Mac at a time: serialize via `bus run --claim`, never run local `swift build`, `swift test` or GPU runs while `gh run list -L 2 --workflow="Unit Tests"` shows `in_progress` or `queued`, and wait for a PR's CI to finish before starting the next local GPU run.
+- **Single Consolidated Build & Test in Multi-Worker Waves (`Consolidation-First`):** Never launch parallel `swift build` or `swift test` across multiple cold worktrees simultaneously (`N × Cmlx` rebuilds saturate CPU, RAM, and SSD I/O). Parallel wave workers author code/tests in isolated worktrees, run ONLY the fast static checks (`swift scripts/check_no_new_comments.swift origin/main` and `swift scripts/check_size_limits.swift origin/main --impact`), commit cleanly, and report `{branch, commit, --filter suites}`. The coordinator then consolidates all patches onto one branch reusing the main warm `.build` cache and runs **one** Debug build, **one** unified `swift test --parallel`, **one** Release build, and **one** PR/CI cycle.
 - Report a failed gate with its output. Do not weaken a test or a gate to pass it.
 
 ## Related skills
@@ -75,4 +76,4 @@ All skills live in `.claude/skills/<name>/SKILL.md` (mirrored at `.agents/skills
 | `basalt-model-runs` | runs that load model weights: benchmarks, ppl, memory, parity, GPU lock |
 | `model-xray` | looking inside a running model and calling basalt's own MCP server |
 | `model-surgery` | surgical, gated weight edits via MCP overlays or Swift `MLXNN.Module` updates |
-| `defect-journal` | `jj`-first audit/fix defect logging to gitignored `.basalt/defect-journal.jsonl`, anti-recurrence rules `DJ-1..DJ-22` (including 13.4k-issue OSS audit invariants), and 4 checklists via `swift scripts/defect_journal.swift` |
+| `defect-journal` | `jj`-first audit/fix defect logging to gitignored `.basalt/defect-journal.jsonl`, anti-recurrence rules `DJ-1..DJ-23` (including single-consolidated-build multi-worker wave rule & 13.4k-issue OSS audit invariants), and 4 checklists via `swift scripts/defect_journal.swift` |

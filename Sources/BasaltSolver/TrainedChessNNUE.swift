@@ -70,8 +70,8 @@ public struct TrainedChessNNUE: Sendable, Equatable {
     public let qa: Int32
     public let qb: Int32
     public let scale: Int32
-    private let halfKA: TrainedHalfKAWeights
-    private let threats: TrainedThreatsWeights
+    let halfKA: TrainedHalfKAWeights
+    let threats: TrainedThreatsWeights
 
     public init(
         qa: Int32 = 255,

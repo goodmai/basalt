@@ -25,6 +25,13 @@ public enum QuantAlignedTargetFormat: Sendable, Equatable {
         }
     }
 
+    public var requiredInputAlignment: Int {
+        switch self {
+        case .nvfp4: 32
+        default: groupSize
+        }
+    }
+
     public static func from(linear: Linear) -> (format: QuantAlignedTargetFormat, directGlobalScale: Bool)? {
         if let nf4 = linear as? NF4Linear {
             return (.nf4(groupSize: nf4.groupSize), false)
@@ -178,8 +185,9 @@ public enum LoftQInitializer: Sendable {
         }
         let w = weight.asType(.float32)
         let (outDims, inDims) = (w.dim(0), w.dim(1))
-        guard inDims.isMultiple(of: format.groupSize) else {
-            throw .invalidRequestStructure(details: "loftq: inputDim \(inDims) must be divisible by groupSize \(format.groupSize)")
+        let requiredAlignment = format.requiredInputAlignment
+        guard inDims.isMultiple(of: requiredAlignment) else {
+            throw .invalidRequestStructure(details: "loftq: inputDim \(inDims) must be divisible by \(requiredAlignment)")
         }
         var a = MLXArray.zeros([inDims, config.rank], dtype: .float32)
         var b = MLXArray.zeros([config.rank, outDims], dtype: .float32)
@@ -246,8 +254,9 @@ public enum QPiSSAInitializer: Sendable {
         }
         let w = weight.asType(.float32)
         let inDims = w.dim(1)
-        guard inDims.isMultiple(of: format.groupSize) else {
-            throw .invalidRequestStructure(details: "qpissa: inputDim \(inDims) must be divisible by groupSize \(format.groupSize)")
+        let requiredAlignment = format.requiredInputAlignment
+        guard inDims.isMultiple(of: requiredAlignment) else {
+            throw .invalidRequestStructure(details: "qpissa: inputDim \(inDims) must be divisible by \(requiredAlignment)")
         }
         let (a, b) = try QuantAlignedQuantizer.svdFactors(
             w, rank: options.rank, scale: options.scale, niterSVD: options.niterSVD, seed: options.seed

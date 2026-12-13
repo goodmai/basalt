@@ -378,7 +378,8 @@ package enum PVTuner {
         guard ql.bits <= 4 else { return nil }
         if mode != .nvfp4, (ql.globalScale != nil || ql.mode == .nvfp4) { return nil }
         let cols = ql.weight.dim(-1) * 32 / ql.bits
-        guard cols.isMultiple(of: groupSize) else { return nil }
+        let requiredCols = mode == .nvfp4 ? 32 : groupSize
+        guard cols.isMultiple(of: requiredCols) else { return nil }
         let quant = BaseConfiguration.Quantization(groupSize: ql.groupSize, bits: ql.bits, mode: ql.mode)
         let dense = UniversalSourceReader.dequantizeWithGlobalScale(
             ql.weight, scales: ql.scales, biases: ql.biases, globalScale: ql.globalScale, quantization: quant, dtype: ql.scales.dtype.isFloatingPoint ? ql.scales.dtype : .bfloat16)
@@ -399,7 +400,8 @@ package enum PVTuner {
         let p = Dictionary(uniqueKeysWithValues: qs.parameters().flattened())
         guard let w = p["weight"], let s = p["scales"] else { return nil }
         let cols = w.dim(-1) * 32 / qs.bits
-        guard cols.isMultiple(of: groupSize) else { return nil }
+        let requiredCols = mode == .nvfp4 ? 32 : groupSize
+        guard cols.isMultiple(of: requiredCols) else { return nil }
         let dense = UniversalSourceReader.dequantizeSwitchLinear(
             qs, weight: w, scales: s, biases: p["biases"],
             dtype: s.dtype.isFloatingPoint ? s.dtype : .bfloat16)

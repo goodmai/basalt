@@ -16,8 +16,9 @@ public enum IRQLoRAInitializer: Sendable {
             throw .invalidRequestStructure(details: "ir_qlora: expected 2D weight matrix, got \(weight.shape)")
         }
         let w = weight.asType(.float32)
-        guard w.dim(1).isMultiple(of: format.groupSize) else {
-            throw .invalidRequestStructure(details: "ir_qlora: inputDim \(w.dim(1)) must be divisible by groupSize \(format.groupSize)")
+        let requiredAlignment = format.requiredInputAlignment
+        guard w.dim(1).isMultiple(of: requiredAlignment) else {
+            throw .invalidRequestStructure(details: "ir_qlora: inputDim \(w.dim(1)) must be divisible by \(requiredAlignment)")
         }
         switch format {
         case .nf4(let groupSize):

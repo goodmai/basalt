@@ -142,8 +142,133 @@ struct TrainedChessNNUEAndSearchTests {
     }
 }
 
+@Suite("Issue #1322 Incremental HalfKAv2 Stack, Bitboard SEE, and Lazy SMP")
+struct TrainedChessHalfKAIncrementalAndSMPTests {
+    @Test("HalfKAAccumStack lazy incremental eval matches from-scratch TrainedChessNNUE at 0 cp drift")
+    func halfKAAccumStackMatchesFromScratchExactZeroDrift() throws {
+        let nnue = try Self.makeDeterministicSyntheticNNUE()
+        let scenarios: [(fen: String, uciLine: [String])] = [
+            ("rnbqk2r/pppp1ppp/5n2/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4", ["e1g1", "d7d6", "f1e1", "e8g8"]),
+            ("rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 2", ["e5d6", "g8f6", "d6c7", "f6e4"]),
+            ("4k3/2P5/8/8/8/8/8/4K2R w K - 0 1", ["c7c8q", "e8f7", "c8h3", "f7g6"]),
+        ]
+        for scenario in scenarios {
+            var pos = try Chess(fen: scenario.fen)
+            var stack = HalfKAAccumStack(maxPly: 16)
+            stack.reset(rootPosition: pos, nnue: nnue)
+            #expect(stack.evaluateCentipawns(ply: 0, position: pos, bitboards: ChessBitboardState(board: pos.board), nnue: nnue) == nnue.evaluateCentipawns(position: pos))
+
+            var ply = 0
+            for uci in scenario.uciLine {
+                let move = try Self.searchMove(uci, in: pos)
+                let delta = pos.fastDelta(for: move)
+                ply += 1
+                stack.pushChild(ply: ply, delta: delta)
+                pos = pos.applyingSearchMove(move)
+                let incCp = stack.evaluateCentipawns(ply: ply, position: pos, bitboards: ChessBitboardState(board: pos.board), nnue: nnue)
+                #expect(incCp == nnue.evaluateCentipawns(position: pos))
+            }
+            let nullPos = pos.applyingNullMove()
+            ply += 1
+            stack.pushNullMove(ply: ply)
+            let nullInc = stack.evaluateCentipawns(ply: ply, position: nullPos, bitboards: ChessBitboardState(board: nullPos.board), nnue: nnue)
+            #expect(nullInc == nnue.evaluateCentipawns(position: nullPos))
+        }
+    }
+
+    @Test("HalfKAAccumStack matches cached TS-21 weights at 0 cp drift when available")
+    func halfKAAccumStackMatchesCachedTS21ExactZeroDrift() throws {
+        let cachedURL = FileManager.default.homeDirectoryForCurrentUser
+            .appending(path: ".cache/basalt/ts21/chess_nnue.safetensors")
+        guard FileManager.default.fileExists(atPath: cachedURL.path) else { return }
+        let realNNUE = try TrainedChessNNUE.load(from: cachedURL)
+        var pos = Chess()
+        var stack = HalfKAAccumStack(maxPly: 16)
+        stack.reset(rootPosition: pos, nnue: realNNUE)
+        for (idx, uci) in ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "a7a6"].enumerated() {
+            let move = try Self.searchMove(uci, in: pos)
+            stack.pushChild(ply: idx + 1, delta: pos.fastDelta(for: move))
+            pos = pos.applyingSearchMove(move)
+            let inc = stack.evaluateCentipawns(ply: idx + 1, position: pos, bitboards: ChessBitboardState(board: pos.board), nnue: realNNUE)
+            #expect(inc == realNNUE.evaluateCentipawns(position: pos))
+        }
+    }
+
+    @Test("Bitboard Static Exchange Evaluation distinguishes winning captures from defended traps")
+    func bitboardSEEComputesExchangeGains() throws {
+        let pos = try Chess(fen: "4k3/8/3p4/4r3/3Q4/5N2/8/4K3 w - - 0 1")
+        let bb = ChessBitboardState(board: pos.board)
+        let knightTake = try Self.searchMove("f3e5", in: pos)
+        let queenTake = try Self.searchMove("d4e5", in: pos)
+        #expect(bb.staticExchangeEvaluation(board: pos.board, move: knightTake) >= 0)
+        #expect(bb.staticExchangeEvaluation(board: pos.board, move: queenTake) < 0)
+    }
+
+    @Test("Lazy SMP 4-thread search with SharedChessTranspositionTable solves forced mates")
+    func lazySMPParallelSearchSolvesForcedMate() async throws {
+        let lines = ChessPuzzleFixture.lichessForcedMates.split(separator: "\n")
+        let mate2 = try #require(lines.first { $0.contains("mateIn2") }.map { try ChessPuzzle(csvLine: $0) })
+        let table = SharedChessTranspositionTable(totalSizePowerOfTwo: 16, stripeCountPowerOfTwo: 5)
+        let cfg = ChessDeepSearchConfig(maxDepth: 10, maxQuiescenceDepth: 6, threads: 4)
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(800))
+        let res = await ChessDeepSearch.searchParallel(
+            position: mate2.start,
+            deadline: deadline,
+            sharedTable: table,
+            config: cfg
+        )
+        #expect(res.scoreCentipawns >= ChessTranspositionTable.mateThreshold)
+        #expect(res.bestAction == mate2.solution[0])
+        #expect(res.nodesVisited > 0)
+    }
+
+    private static func makeDeterministicSyntheticNNUE() throws -> TrainedChessNNUE {
+        let halfKAWeights = (0 ..< TrainedChessNNUE.halfKAFeatureCount * TrainedChessNNUE.halfKADims).map { idx in
+            Int16(((idx &* 131 + 17) % 19) - 9)
+        }
+        let halfKABias = (0 ..< TrainedChessNNUE.halfKADims).map { Int16(($0 % 11) - 5) }
+        let halfKAOutWeights = (0 ..< TrainedChessNNUE.phaseBucketCount * TrainedChessNNUE.halfKADims * 2).map { idx in
+            Int16(((idx &* 73 + 5) % 15) - 7)
+        }
+        let halfKAOutBias = [Int32](repeating: 14, count: TrainedChessNNUE.phaseBucketCount)
+        let threatsWeights = (0 ..< TrainedChessNNUE.threatsFeatureCount * TrainedChessNNUE.threatsDims).map { idx in
+            Int16(((idx &* 97 + 11) % 13) - 6)
+        }
+        let threatsBias = (0 ..< TrainedChessNNUE.threatsDims).map { Int16(($0 % 7) - 3) }
+        let threatsOutWeights = (0 ..< TrainedChessNNUE.phaseBucketCount * TrainedChessNNUE.threatsDims * 2).map { idx in
+            Int16(((idx &* 43 + 3) % 11) - 5)
+        }
+        let threatsOutBias = [Int32](repeating: -8, count: TrainedChessNNUE.phaseBucketCount)
+
+        let blob = try TrainedChessNNUEAndSearchTests.encodeSafetensorsBlob(
+            metadata: ["qa": "255", "qb": "128", "scale": "400"],
+            i16Tensors: [
+                ("halfka.ft.weight", [TrainedChessNNUE.halfKAFeatureCount, TrainedChessNNUE.halfKADims], halfKAWeights),
+                ("halfka.ft.bias", [TrainedChessNNUE.halfKADims], halfKABias),
+                ("halfka.out.weight", [TrainedChessNNUE.phaseBucketCount, TrainedChessNNUE.halfKADims * 2], halfKAOutWeights),
+                ("threats.ft.weight", [TrainedChessNNUE.threatsFeatureCount, TrainedChessNNUE.threatsDims], threatsWeights),
+                ("threats.ft.bias", [TrainedChessNNUE.threatsDims], threatsBias),
+                ("threats.out.weight", [TrainedChessNNUE.phaseBucketCount, TrainedChessNNUE.threatsDims * 2], threatsOutWeights),
+            ],
+            i32Tensors: [
+                ("halfka.out.bias", [TrainedChessNNUE.phaseBucketCount], halfKAOutBias),
+                ("threats.out.bias", [TrainedChessNNUE.phaseBucketCount], threatsOutBias),
+            ]
+        )
+        return try TrainedChessNNUE.load(fromSafetensorsData: blob)
+    }
+
+    private static func searchMove(_ uci: String, in pos: Chess) throws -> ChessMove {
+        let moves = pos.allSearchMoves()
+        for i in 0 ..< moves.count where pos.uciString(for: moves[i]) == uci {
+            return moves[i]
+        }
+        return try #require(nil as ChessMove?)
+    }
+}
+
 extension TrainedChessNNUEAndSearchTests {
-    private static func encodeSafetensorsBlob(
+    static func encodeSafetensorsBlob(
         metadata: [String: String],
         i16Tensors: [(String, [Int], [Int16])],
         i32Tensors: [(String, [Int], [Int32])]

@@ -302,7 +302,9 @@ extension WeightConverter {
         case .source, .nf4, .mxfp4:
             return packed?.quantization
         case .nvfp4:
-            return packed?.directGlobalScale == true ? nil : packed?.quantization
+            guard let packed, !packed.directGlobalScale,
+                  (packed.scales.dim(-1) * packed.quantization.groupSize).isMultiple(of: 32) else { return nil }
+            return packed.quantization
         case .affine(let bits, let groupSize):
             guard let group = Self.fittingGroup(key, tensor, packed: packed, sourceQuantized: sourceQuantized, requested: groupSize, allowBareExperts: allowsBareStackedExperts) else { return nil }
             return BaseConfiguration.Quantization(groupSize: group, bits: bits)
