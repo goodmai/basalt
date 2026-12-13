@@ -5,13 +5,31 @@ import Foundation
 import MLX
 
 private actor NeuralRootPriorActor {
-    private let actor: SolverLatentActor
+    private var standardActor: SolverLatentActor?
+    private var chess960Actor: SolverLatentActor?
+    private let checkpointDirectory: URL?
     private let depthConfig: DepthRegulatorConfig
-    private var lastVariantIs960: Bool?
+    private var standardGoalIs960: Bool?
+    private var chess960GoalInitialized: Bool = false
+    private var attemptedChess960Load: Bool = false
+    private var releaseEpoch: UInt64 = 0
+    private let standardAdapterName: String?
+    private var chess960AdapterName: String?
 
-    init(actor: SolverLatentActor, depthConfig: DepthRegulatorConfig) {
-        self.actor = actor
+    init(
+        actor: SolverLatentActor,
+        depthConfig: DepthRegulatorConfig,
+        checkpointDirectory: URL? = nil,
+        standardAdapterName: String? = nil
+    ) {
+        self.standardActor = actor
         self.depthConfig = depthConfig
+        self.checkpointDirectory = checkpointDirectory
+        self.standardAdapterName = standardAdapterName
+    }
+
+    func loadedAdapters() -> (standard: String?, chess960: String?) {
+        (standardAdapterName, chess960AdapterName)
     }
 
     func rootPriors(
@@ -19,11 +37,10 @@ private actor NeuralRootPriorActor {
         deadline: ContinuousClock.Instant
     ) async -> [Int: Float] {
         guard ContinuousClock.now < deadline else { return [:] }
+        guard let resolved = resolveActor(isChess960: position.isChess960) else { return [:] }
+        guard ContinuousClock.now < deadline else { return [:] }
         let env = UnifiedBoardEnv(chess: position)
-        if lastVariantIs960 != position.isChess960 {
-            await actor.resetGoal(goalTokens: env.goalTokens(solverToMove: true))
-            lastVariantIs960 = position.isChess960
-        }
+        await ensureGoalInitialized(actor: resolved.actor, dedicated960: resolved.dedicated960, env: env, is960: position.isChess960)
         var budget = SolverResourceBudget(
             maxSteps: 1,
             totalFlops: 100_000,
@@ -33,7 +50,7 @@ private actor NeuralRootPriorActor {
         )
         var opts = SearchStepOptions(temperature: 0, moveDeadline: deadline, evalDiagnostics: true)
         opts.searchAlgorithm = .auto
-        guard let summary = try? await actor.searchMove(
+        guard let summary = try? await resolved.actor.searchMove(
             state: env,
             motivation: MotivationOutput.neutral,
             depthConfig: depthConfig,
@@ -54,7 +71,53 @@ private actor NeuralRootPriorActor {
     }
 
     func releaseResources() async {
-        await actor.releaseResources()
+        releaseEpoch &+= 1
+        let std = standardActor
+        let fischer = chess960Actor
+        standardActor = nil
+        chess960Actor = nil
+        standardGoalIs960 = nil
+        chess960GoalInitialized = false
+        chess960AdapterName = nil
+        await withTaskCancellationShield {
+            if let std { await std.releaseResources() }
+            if let fischer { await fischer.releaseResources() }
+        }
+    }
+
+    private func resolveActor(isChess960: Bool) -> (actor: SolverLatentActor, dedicated960: Bool)? {
+        if isChess960 {
+            if let existing = chess960Actor {
+                return (existing, true)
+            }
+            if !attemptedChess960Load, let dir = checkpointDirectory {
+                attemptedChess960Load = true
+                if let (loaded, _, _) = try? SolverCheckpointLoader.loadActor(from: dir, domainAdapter: "chess960") {
+                    chess960Actor = loaded
+                    chess960AdapterName = "chess960"
+                    return (loaded, true)
+                }
+            }
+        }
+        guard let standardActor else { return nil }
+        return (standardActor, false)
+    }
+
+    private func ensureGoalInitialized(
+        actor: SolverLatentActor,
+        dedicated960: Bool,
+        env: UnifiedBoardEnv,
+        is960: Bool
+    ) async {
+        let startEpoch = releaseEpoch
+        if dedicated960 {
+            guard !chess960GoalInitialized else { return }
+            await actor.resetGoal(goalTokens: env.goalTokens(solverToMove: true))
+            if releaseEpoch == startEpoch { chess960GoalInitialized = true }
+        } else if standardGoalIs960 != is960 {
+            await actor.resetGoal(goalTokens: env.goalTokens(solverToMove: true))
+            if releaseEpoch == startEpoch { standardGoalIs960 = is960 }
+        }
     }
 }
 
@@ -80,13 +143,27 @@ public struct LichessSolverMoveSelector: LichessMoveSelector {
         self.maxDepthBinCap = max(0, min(5, maxDepthBinCap))
     }
 
+    private init(
+        priorProvider: NeuralRootPriorActor,
+        modelId: String,
+        maxDepthBinCap: Int,
+        tableStore: ChessGameTableStore,
+        searchConfig: ChessDeepSearchConfig
+    ) {
+        self.priorProvider = priorProvider
+        self.tableStore = tableStore
+        self.searchConfig = searchConfig
+        self.modelId = modelId
+        self.maxDepthBinCap = max(0, min(5, maxDepthBinCap))
+    }
+
     public static func resolveCheckpointDirectory(modelSpec: String) async throws -> URL {
         let expanded = (modelSpec as NSString).expandingTildeInPath
         let localURL = URL(fileURLWithPath: expanded)
         if FileManager.default.fileExists(atPath: localURL.appending(path: "config.json").path) {
             return localURL
         }
-        return try await SolverCheckpointLoader.downloadCheckpoint(repoId: modelSpec)
+        return try await SolverCheckpointLoader.downloadCheckpoint(repoId: modelSpec, domainAdapter: "chess")
     }
 
     public static func load(
@@ -94,13 +171,27 @@ public struct LichessSolverMoveSelector: LichessMoveSelector {
         maxDepthBinCap: Int = 3
     ) async throws -> LichessSolverMoveSelector {
         let dir = try await resolveCheckpointDirectory(modelSpec: modelSpec)
-        let (actor, _, depthCfg) = try SolverCheckpointLoader.loadActor(from: dir)
-        return LichessSolverMoveSelector(
+        let adapterConfig = try SolverCheckpointLoader.availableDomainAdapters(in: dir)
+        let standardAdapter = resolveAvailableAdapterName(requested: "chess", in: dir, config: adapterConfig)
+        let lazy960Dir = hasDistinctChess960Adapter(in: dir, config: adapterConfig) ? dir : nil
+        let (actor, _, depthCfg) = try SolverCheckpointLoader.loadActor(from: dir, domainAdapter: "chess")
+        let provider = NeuralRootPriorActor(
             actor: actor,
             depthConfig: depthCfg,
-            modelId: modelSpec,
-            maxDepthBinCap: maxDepthBinCap
+            checkpointDirectory: lazy960Dir,
+            standardAdapterName: standardAdapter
         )
+        return LichessSolverMoveSelector(
+            priorProvider: provider,
+            modelId: modelSpec,
+            maxDepthBinCap: maxDepthBinCap,
+            tableStore: ChessGameTableStore(),
+            searchConfig: ChessDeepSearchConfig()
+        )
+    }
+
+    public func loadedDomainAdapters() async -> (standard: String?, chess960: String?) {
+        await priorProvider.loadedAdapters()
     }
 
     public func releaseResources() async {
@@ -185,5 +276,31 @@ public struct LichessSolverMoveSelector: LichessMoveSelector {
         if !result.bestUCI.isEmpty { return result.bestUCI }
         return LichessPositionReconstructor.legalUCI(position: position, chessAction: result.bestAction)
             ?? position.legalMovesUCI.first?.uci
+    }
+
+    private static func resolveAvailableAdapterName(
+        requested: String,
+        in directory: URL,
+        config: SolverDomainAdaptersConfig?
+    ) -> String? {
+        guard let config, config.supportsAdapter(requested) else { return nil }
+        let resolved = config.resolvedAdapterName(for: requested)
+        guard !config.isIdentityBypassed(resolved),
+              SolverDomainAdapterMerger.resolveAdapterFile(in: directory, adapterName: resolved) != nil else {
+            return nil
+        }
+        return resolved
+    }
+
+    private static func hasDistinctChess960Adapter(
+        in directory: URL,
+        config: SolverDomainAdaptersConfig?
+    ) -> Bool {
+        guard let config,
+              let fischerName = resolveAvailableAdapterName(requested: "chess960", in: directory, config: config) else {
+            return false
+        }
+        let stdName = resolveAvailableAdapterName(requested: "chess", in: directory, config: config)
+        return stdName != fischerName
     }
 }
