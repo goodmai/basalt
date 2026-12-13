@@ -171,6 +171,16 @@ extension BatchQuantizedKVCache {
             let qv = quantized(s[1], groupSize: groupSize, bits: bits, mode: mode)
             return ((qk.wq, qk.scales, qk.biases), (qv.wq, qv.scales, qv.biases))
         }
+        if let affine = cache as? AffineTensorOpsKVCache,
+           let (k, v) = affine.materializedKV(dtype: .float16) {
+            if keys == nil, offset == 0,
+               let resolved = KVCacheGeometry.quantizedGroupSize(keyDim: k.dim(3), valueDim: v.dim(3)) {
+                groupSize = resolved
+            }
+            let qk = quantized(k, groupSize: groupSize, bits: bits, mode: mode)
+            let qv = quantized(v, groupSize: groupSize, bits: bits, mode: mode)
+            return ((qk.wq, qk.scales, qk.biases), (qv.wq, qv.scales, qv.biases))
+        }
         return nil
     }
 

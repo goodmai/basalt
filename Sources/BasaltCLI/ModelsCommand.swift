@@ -9,7 +9,10 @@ struct ModelsCommand: AsyncParsableCommand {
         abstract: "Browse, download and manage MLX models (Gemma, Qwen, …)",
         subcommands: [
             ListSubcommand.self,
+            SearchSubcommand.self,
             DownloadSubcommand.self,
+            PullSubcommand.self,
+            DiscoverSubcommand.self,
             PublishSubcommand.self,
             InfoSubcommand.self,
             CacheSubcommand.self,
@@ -98,11 +101,15 @@ struct DownloadSubcommand: AsyncParsableCommand {
     @Option(name: .shortAndLong, help: "Search term for interactive picker (e.g. Qwen3 | Qwen2.5-Coder | gemma-4 | Huihui | PRISM)")
     var search: String = ""
 
+    @Option(name: .customLong("hub-mirror"), help: "Custom Hugging Face mirror base URL (or HF_ENDPOINT)")
+    var hubMirror: String?
+
     @Flag(name: .customLong("require-verified"), help: "Refuse a file the server sends no digest for, instead of keeping it with an `unverified` warning")
     var requireVerified: Bool = false
 
     mutating func run() async throws {
-        let hub = HuggingFaceHub(requireVerified: requireVerified)
+        let mirrorConfig = try HubMirrorConfig.resolved(hfOverride: hubMirror)
+        let hub = HuggingFaceHub(endpoint: mirrorConfig.effectiveHFEndpoint, requireVerified: requireVerified)
 
         let repoId: String
         if let explicit = modelId {

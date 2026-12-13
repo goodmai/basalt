@@ -4,15 +4,24 @@ public struct ExpertStreaming: Sendable, Equatable {
     public var cacheBytes: ByteCount?
     public var wireArena: Bool
     public var ngramRowCacheBytes: ByteCount?
+    public var residentFraction: Double?
+    public var ramTierBytes: ByteCount?
+    public var evictionPolicy: ExpertEvictionPolicy
 
     public init(
         cacheBytes: ByteCount? = nil,
         wireArena: Bool = true,
-        ngramRowCacheBytes: ByteCount? = nil
+        ngramRowCacheBytes: ByteCount? = nil,
+        residentFraction: Double? = nil,
+        ramTierBytes: ByteCount? = nil,
+        evictionPolicy: ExpertEvictionPolicy = .frequencyDecayLRU
     ) {
         self.cacheBytes = cacheBytes
         self.wireArena = wireArena
         self.ngramRowCacheBytes = ngramRowCacheBytes
+        self.residentFraction = residentFraction.map(MoEFitToMemoryCalculator.clampFraction)
+        self.ramTierBytes = ramTierBytes.map { max(.zero, $0) }
+        self.evictionPolicy = evictionPolicy
     }
 
     public static func isDisabledByEnvironment(
@@ -55,7 +64,9 @@ public struct ExpertStreaming: Sendable, Equatable {
     }
 
     public func cache(forExperts experts: ByteCount) -> ByteCount {
-        cacheBytes ?? ByteCount(Int64(Double(experts.rawValue) * ExpertStreamingFootprint.expertCacheShare))
+        if let cacheBytes { return cacheBytes }
+        let share = residentFraction ?? ExpertStreamingFootprint.expertCacheShare
+        return ByteCount(Int64(Double(experts.rawValue) * share))
     }
 
     public func resolvedCacheBytes(
@@ -88,8 +99,15 @@ public struct ExpertStreaming: Sendable, Equatable {
     }
 
     public func budgetPlan(workload: ExpertArenaWorkload, host: ExpertArenaHost = .current()) -> ExpertCacheBudgetPlan {
-        ExpertCacheBudget.plan(
-            ExpertCacheBudgetInput(host: host, workload: workload, explicitCacheBytes: cacheBytes)
+        let explicitBytes: ByteCount? = if let cacheBytes {
+            cacheBytes
+        } else if let residentFraction, workload.expertBytesTotal > .zero {
+            ByteCount(Int64((Double(workload.expertBytesTotal.rawValue) * MoEFitToMemoryCalculator.clampFraction(residentFraction)).rounded(.towardZero)))
+        } else {
+            nil
+        }
+        return ExpertCacheBudget.plan(
+            ExpertCacheBudgetInput(host: host, workload: workload, explicitCacheBytes: explicitBytes)
         )
     }
 

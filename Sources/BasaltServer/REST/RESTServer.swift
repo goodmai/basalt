@@ -29,6 +29,9 @@ package struct RESTServer: Sendable {
     private(set) var toolFilter = MCPToolFilter.standard
     private(set) var graphServices: GraphServices?
     private(set) var onReady: (@Sendable (Int) -> Void)?
+    private(set) var metricsCache = MetricsSnapshotCache()
+    private(set) var tokenizeOps = TokenizeOperations.utf8ScalarFallback()
+    private(set) var adminLibrary: AdminLibraryController?
 
     let shutdownDeadline: Duration
     let handleSignals: Bool
@@ -163,14 +166,17 @@ extension RESTServer {
             compose: compose,
             harnessLibrary: graphServices?.harnessLibrary
         )
-        router.get("/metrics") { _, _ in await Self.metricsResponse(orchestrator) }
+        let metricsCache = metricsCache
+        router.get("/metrics") { _, _ in await Self.metricsResponse(orchestrator, cache: metricsCache) }
         addNativeRoutes(to: router.group("/api/v1"), GenerateController(orchestrator: orchestrator, modelId: defaultId, readModel: readModel), readModel: readModel)
         addModelRoutes(
             to: router.group("/v1"),
             ModelsController(orchestrator: orchestrator, defaultModelId: defaultId, embeddingModels: embeddings?.models ?? []),
             readModel: readModel)
         addGenerationRoutes(to: router.group("/v1"), defaultId: defaultId, registry: registry, readModel: readModel)
+        (adminLibrary ?? AdminLibraryController()).add(to: router)
         addDocumentationRoutes(to: router)
+        addWebAdminRoutes(to: router, readModel: readModel)
         return router
     }
 
@@ -179,7 +185,11 @@ extension RESTServer {
         router.add(middleware: RequestGuardMiddleware(bindHost: config.host, bindPort: config.restPort, allowedOrigins: config.allowedOrigins))
         let hasAuth = self.hasAuth
         if hasAuth {
-            router.add(middleware: APIKeyAuthenticator(apiKey: config.apiKey ?? "", virtualKeys: config.virtualKeys))
+            router.add(middleware: APIKeyAuthenticator(
+                apiKey: config.apiKey ?? "",
+                virtualKeys: config.virtualKeys,
+                strictHealthOnly: config.strictNonHealthAuth
+            ))
         }
         if let limit = config.rateLimitPerMinute {
             router.add(middleware: RateLimitMiddleware(
@@ -194,9 +204,10 @@ extension RESTServer {
 
     private func addNativeRoutes(to v1: RouterGroup<BasicRequestContext>, _ controller: GenerateController, readModel: ReadModelSource) {
         let orchestrator = orchestrator
+        let metricsCache = metricsCache
         v1.get("/health") { try await controller.health(request: $0, context: $1) }
         v1.get("/stats") { try await controller.stats(request: $0, context: $1) }
-        v1.get("/metrics") { _, _ in await Self.metricsResponse(orchestrator) }
+        v1.get("/metrics") { _, _ in await Self.metricsResponse(orchestrator, cache: metricsCache) }
         v1.post("/generate", use: controller.generate)
         v1.post("/generate/stream", use: controller.generateStream)
         addNativeSubcontrollers(to: v1, readModel: readModel)
@@ -218,6 +229,7 @@ extension RESTServer {
         oai.post("/responses", use: openAI.responses)
         oai.post("/generate", use: openAI.generateRaw)
         oai.post("/score", use: openAI.score)
+        TokenizeController(operations: tokenizeOps, defaultModelId: defaultId).add(to: oai)
         XrayTokensController(orchestrator: orchestrator).add(to: oai)
         oai.post("/messages", use: AnthropicController(orchestrator: orchestrator, modelId: defaultId, zeroCopyBody: config.experimentalZeroCopyBody, harnessRouting: config.harnessRouting).messages)
         oai.post("/embeddings", use: embedding.embeddings)
@@ -351,8 +363,25 @@ extension RESTServer {
         return services
     }
 
-    static func metricsResponse(_ orchestrator: any ModelOrchestrating) async -> Response {
-        let text = TelemetryExport.openMetrics(await orchestrator.telemetrySnapshot())
+    package func withMetricsCache(_ cache: MetricsSnapshotCache) -> RESTServer {
+        var server = self
+        server.metricsCache = cache
+        return server
+    }
+
+    package func withAdminLibrary(_ controller: AdminLibraryController) -> RESTServer {
+        var server = self
+        server.adminLibrary = controller
+        return server
+    }
+
+    static func metricsResponse(_ orchestrator: any ModelOrchestrating, cache: MetricsSnapshotCache? = nil) async -> Response {
+        let text: String
+        if let cache {
+            text = await cache.render { TelemetryExport.openMetrics(await orchestrator.telemetrySnapshot()) }
+        } else {
+            text = TelemetryExport.openMetrics(await orchestrator.telemetrySnapshot())
+        }
         return Response(status: .ok, headers: [.contentType: TelemetryExport.contentType], body: ResponseBody(byteBuffer: ByteBuffer(string: text)))
     }
 

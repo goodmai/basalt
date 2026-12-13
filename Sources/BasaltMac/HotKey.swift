@@ -1,4 +1,5 @@
 import AppKit
+import BasaltAppCore
 import Carbon.HIToolbox
 
 @MainActor
@@ -9,6 +10,23 @@ final class HotKey {
     private var hotKey: EventHotKeyRef?
     private var handler: EventHandlerRef?
     private let action: @MainActor () -> Void
+
+    convenience init(binding: HotKeyBinding, action: @escaping @MainActor () -> Void) {
+        self.init(
+            keyCode: Int(binding.keyCode),
+            modifiers: Self.carbonModifiers(from: binding.modifiers),
+            action: action
+        )
+    }
+
+    static func carbonModifiers(from modifiers: HotKeyModifiers) -> Int {
+        var flags = 0
+        if modifiers.contains(.command) { flags |= cmdKey }
+        if modifiers.contains(.option) { flags |= optionKey }
+        if modifiers.contains(.control) { flags |= controlKey }
+        if modifiers.contains(.shift) { flags |= shiftKey }
+        return flags
+    }
 
     init(keyCode: Int = kVK_Space, modifiers: Int = optionKey, action: @escaping @MainActor () -> Void) {
         self.action = action

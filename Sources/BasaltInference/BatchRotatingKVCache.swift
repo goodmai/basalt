@@ -47,18 +47,36 @@ final class BatchRotatingKVCache: KVCache {
     func copy() -> any KVCache { fatalError("BatchRotatingKVCache is owned by one BatchedDecoder and never copied") }
 
     func makeMask(n: Int, windowSize: Int?, returnArray: Bool) -> MLXFast.ScaledDotProductAttentionMaskMode {
-        let wraps = wrapped || idx == window
-        let padding = wraps ? leftPadding.map { max($0 - 1, 0) } : leftPadding
+        if n > 1 {
+            return makeMultiTokenMask(n: n, windowSize: windowSize)
+        }
+        let excess = (!wrapped && idx > window) ? (idx - window) : 0
+        let wraps = wrapped || idx >= window
+        let padding = wraps ? leftPadding.map { max($0 - excess - 1, 0) } : leftPadding
         guard returnArray || padding.contains(where: { $0 > 0 }) else { return .none }
         let length = wraps ? window : idx + 1
-        let oldest = wraps ? ((idx == window ? 0 : idx) + 1) % window : 0
+        let oldest = wraps ? (((idx >= window ? 0 : idx) + 1) % window) : 0
         let age = MLXArray((0 ..< length).map { Int32(($0 - oldest + length) % length) })
         return .array(age .>= MLXArray(padding.map(Int32.init)).reshaped(-1, 1, 1, 1))
     }
 
     func update(keys newKeys: MLXArray, values newValues: MLXArray) -> (MLXArray, MLXArray) {
-        precondition(newKeys.dim(2) == 1, "BatchRotatingKVCache decodes one token per row per step")
+        let count = newKeys.dim(2)
+        guard count > 0 else {
+            guard let keys, let values else { return (newKeys, newValues) }
+            return (keys, values)
+        }
         guard var keys, var values else { fatalError("BatchRotatingKVCache updated before any row joined") }
+        if count > 1 {
+            return updateMultiToken(keys: keys, values: values, newKeys: newKeys, newValues: newValues)
+        }
+        if !wrapped, idx > window {
+            let excess = idx - window
+            keys = keys[.ellipsis, excess..., 0...]
+            values = values[.ellipsis, excess..., 0...]
+            leftPadding = leftPadding.map { max($0 - excess, 0) }
+            idx = window
+        }
         if !wrapped, idx == keys.dim(2), idx < window {
             let room = min(step, window - idx)
             keys = Self.padded(keys, left: 0, right: room)
@@ -135,5 +153,42 @@ final class BatchRotatingKVCache: KVCache {
     private static func padded(_ array: MLXArray, left: Int, right: Int) -> MLXArray {
         guard left > 0 || right > 0 else { return array }
         return MLX.padded(array, widths: [0, 0, IntOrPair((left, right)), 0])
+    }
+}
+
+extension BatchRotatingKVCache {
+    func makeMultiTokenMask(n: Int, windowSize: Int?) -> MLXFast.ScaledDotProductAttentionMaskMode {
+        let actualWindow = max(1, windowSize ?? window)
+        let currentLive = live
+        let kept = min(max(0, window - 1), currentLive)
+        let trimSize = max(0, currentLive - kept)
+        let totalKeys = kept + n
+        let padding = leftPadding.map { max($0 - trimSize, 0) }
+        let qPos = MLXArray(Int32(kept) ..< Int32(kept + n)).reshaped(1, 1, n, 1)
+        let kPos = MLXArray(Int32(0) ..< Int32(totalKeys)).reshaped(1, 1, 1, totalKeys)
+        let padArr = MLXArray(padding.map(Int32.init)).reshaped(-1, 1, 1, 1)
+        let mask = (kPos .<= qPos) & (kPos .> (qPos - Int32(actualWindow))) & (kPos .>= padArr)
+        return .array(mask)
+    }
+
+    func updateMultiToken(
+        keys: MLXArray, values: MLXArray, newKeys: MLXArray, newValues: MLXArray
+    ) -> (MLXArray, MLXArray) {
+        let ordered = Self.temporal([keys, values], idx: idx, wrapped: wrapped)
+        let currentLive = ordered[0].dim(2)
+        let maxKept = max(0, window - 1)
+        let trimSize = max(0, currentLive - maxKept)
+        let keptK = trimSize > 0 ? ordered[0][.ellipsis, trimSize..., 0...] : ordered[0]
+        let keptV = trimSize > 0 ? ordered[1][.ellipsis, trimSize..., 0...] : ordered[1]
+        let combinedK = concatenated([keptK, newKeys], axis: 2)
+        let combinedV = concatenated([keptV, newValues], axis: 2)
+        leftPadding = leftPadding.map { max($0 - trimSize, 0) }
+        let added = newKeys.dim(2)
+        positions = positions.map { $0 + added }
+        self.keys = combinedK
+        self.values = combinedV
+        idx = combinedK.dim(2)
+        wrapped = false
+        return (combinedK, combinedV)
     }
 }

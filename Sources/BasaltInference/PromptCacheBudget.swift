@@ -75,6 +75,7 @@ struct HeadroomPolicy: Sendable, Equatable {
     let coordinatorDirective: MemoryDirective
     let currentDirective: MemoryDirective
     let observedSnapshotBytes: ByteCount
+    var moESlabShieldBytes: ByteCount = .zero
 
     var headroom: ByteCount {
         max(0, workingSet - activeMemory)
@@ -107,11 +108,18 @@ struct HeadroomPolicy: Sendable, Equatable {
     var promptCacheByteBudget: ByteCount {
         let scaled = ByteCount(Int64(Double(fullPromptCacheBudget.rawValue) * effectiveDirective.promptCacheShare))
         guard effectiveDirective < .critical else { return 0 }
-        guard wiresWorkingSet || headroom < Self.tightMargin else { return scaled }
         let uncachedActive = max(0, activeMemory - promptCacheBytes)
         let cacheReserve = ByteCount(cacheLimitBytes ?? 0)
+        let shielded = MoESlabAntiEvictionShield(protectedSlabBytes: moESlabShieldBytes).clampPromptCacheBudget(
+            workingSet: workingSet,
+            uncachedActive: uncachedActive,
+            requestedPromptBudget: scaled,
+            cacheReserve: cacheReserve,
+            scratchReserve: Self.decodeScratchReserve
+        )
+        guard wiresWorkingSet || headroom < Self.tightMargin else { return shielded }
         let safeRoom = max(0, workingSet - uncachedActive - cacheReserve - Self.decodeScratchReserve)
-        return min(scaled, safeRoom)
+        return min(shielded, safeRoom)
     }
 
     var effectiveHybridAnchors: Int {

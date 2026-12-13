@@ -67,10 +67,7 @@ public enum ResponseFormat: Codable, Sendable, Equatable {
         switch self {
         case .jsonObject, .jsonSchema: return try prepared().schema
         case .regex(let source), .grammar(let source), .structuralTag(let source):
-            guard !source.isEmpty, source.utf8.count <= Self.maxGrammarBytes else {
-                throw UnsupportedJSONSchema(message: "the \(kind) must be 1 to \(Self.maxGrammarBytes) bytes")
-            }
-            return source
+            return try GrammarSafetyGuard.validateGrammarSource(kind: kind, source: source)
         }
     }
 }
@@ -242,7 +239,7 @@ public struct GenerationRequest: Codable, Sendable {
         try Self.require(temperature, in: 0.0...2.0, "temperature must be in [0.0, 2.0]")
         try Self.require(topP, in: 0.0...1.0, "top_p must be in [0.0, 1.0]")
         try Self.require(minP, in: 0.0...1.0, "min_p must be in [0.0, 1.0]")
-        try Self.require(topK, in: 0...Int.max, "top_k must be >= 0")
+        try Self.require(topK, in: 0...1000, "top_k must be in [0, 1000]")
         try Self.require(presencePenalty, in: -2.0...2.0, "presence_penalty must be in [-2.0, 2.0]")
         try Self.require(repetitionPenalty, in: Double.leastNonzeroMagnitude...2.0, "repetition_penalty must be in (0.0, 2.0]")
         try Self.require(thinkingBudget, in: 0...Self.maximumTokens, "thinking_budget must be in [0, \(Self.maximumTokens)]")
@@ -265,6 +262,7 @@ public struct GenerationRequest: Codable, Sendable {
 
         var validated = self
         validated.maxTokens = maxT
+        if let budget = validated.thinkingBudget, budget > maxT { validated.thinkingBudget = maxT }
         return validated
     }
 

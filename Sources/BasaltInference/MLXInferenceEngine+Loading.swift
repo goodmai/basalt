@@ -214,6 +214,7 @@ extension MLXInferenceEngine {
             if capabilities == nil { logger.warn(ModelCapabilities.unverifiedWarning(modelType: modelType)) }
             await warmUp(loaded, directory: directory, source: source, epoch: epoch)
             guard epoch == modelEpoch else { return }
+            Memory.clearCache()
             try await connectDistributedRingIfNeeded(loaded, directory: source, epoch: epoch)
             guard epoch == modelEpoch else { return }
             record(.warmed(epoch))

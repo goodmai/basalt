@@ -206,11 +206,13 @@ public struct ExecutionPlanManifest: Sendable, Equatable, Codable {
     public let speculative: ExecutionPlanSpeculativeSummary
     public let performance: ExecutionPlanPerformanceBounds
     public let controlTokens: ExecutionPlanControlTokensSummary
+    public let nativeKernelStatus: NativeKernelStatusSnapshot
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
         case model, kernels, uma, quantization, speculative, performance
         case controlTokens = "control_tokens"
+        case nativeKernelStatus = "native_kernel_status"
     }
 
     public func canonicalJSON() throws(BasaltError) -> String {
@@ -238,6 +240,7 @@ public struct ExecutionPlanManifest: Sendable, Equatable, Codable {
         lines.append(formatQuantAndSpecLines())
         lines.append(formatPerfLine())
         lines.append(controlTokens.formatLine())
+        lines.append(nativeKernelStatus.formatLine())
         return lines.joined(separator: "\n")
     }
 
@@ -324,7 +327,8 @@ public enum ExecutionPlanBuilder {
             schemaVersion: ExecutionPlanManifest.currentSchemaVersion,
             model: modelSummary, kernels: kernelSummary, uma: umaSummary,
             quantization: quantSummary, speculative: specSummary, performance: perfBounds,
-            controlTokens: controlTokens
+            controlTokens: controlTokens,
+            nativeKernelStatus: native_kernel_status()
         )
     }
 

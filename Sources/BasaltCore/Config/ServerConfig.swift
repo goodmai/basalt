@@ -47,6 +47,8 @@ public struct ServerConfig: Sendable {
     public let rateBurst: Int?
     public let allowedOrigins: [String]
     public let virtualKeys: [VirtualKey]
+    public var tls: TLSServerConfig? = nil
+    public var strictNonHealthAuth = false
 
     /// Applied off loopback when no `--rate-limit` is given.
     public static let defaultRateLimitPerMinute = 120
@@ -236,7 +238,7 @@ public struct ServerConfig: Sendable {
     /// Atomic write whose file is 0600 from the moment it exists (no world-readable window):
     /// the temp file is opened O_EXCL with mode 0600, then swapped in by rename(2).
     /// (FileManager.createFile and replaceItemAt both chmod after the data is on disk.)
-    static func writeOwnerOnly(_ data: Data, to url: URL) throws {
+    public static func writeOwnerOnly(_ data: Data, to url: URL) throws {
         let tmp = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
         func fail(_ code: Int32) -> POSIXError {
             unlink(tmp.path)

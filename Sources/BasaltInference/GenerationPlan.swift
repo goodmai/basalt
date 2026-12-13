@@ -36,6 +36,8 @@ struct GenerationPlan: Equatable, Sendable {
         var speculativeLookup = false
         var capabilities = ModelCapabilities.unrestricted
         var adapter: String?
+        var adapterSHA: String?
+        var cacheStorePolicy: CacheStorePolicy = .allow
         var sharedALoRAKV = false
         var sharedALoRAApprox = false
         var sharedAFingerprint: String?
@@ -103,51 +105,6 @@ struct GenerationPlan: Equatable, Sendable {
         case .modelDefault:
             return steering.resolveAlpha(enableThinking: nil, reasoningEffort: nil)
         }
-    }
-
-    static func cacheNamespace(
-        _ request: GenerationRequest, _ settings: Settings, cacheEnabled: Bool, media: PromptMedia, sameEpoch: Bool,
-        reasoningPolicy: ReasoningPolicy? = nil
-    ) -> String? {
-        guard sameEpoch, cacheEnabled, !settings.ringDistributed, !settings.usesTucker3DKV,
-              settings.capabilities.allows(.promptCacheReuse),
-              (request.kvPrecision ?? settings.kvPrecision) == nil else { return nil }
-        return rawNamespace(request, settings, media: media, reasoningPolicy: reasoningPolicy, includeAdapter: true)
-    }
-
-    static func baseCacheNamespace(
-        _ request: GenerationRequest, _ settings: Settings, cacheEnabled: Bool, media: PromptMedia, sameEpoch: Bool,
-        reasoningPolicy: ReasoningPolicy? = nil
-    ) -> String? {
-        guard sameEpoch, cacheEnabled, !settings.ringDistributed, !settings.usesTucker3DKV,
-              settings.capabilities.allows(.promptCacheReuse),
-              ((request.kvPrecision ?? settings.kvPrecision) == nil || settings.sharedALoRAKV) else { return nil }
-        return rawNamespace(request, settings, media: media, reasoningPolicy: reasoningPolicy, includeAdapter: false)
-    }
-
-    private static func rawNamespace(
-        _ request: GenerationRequest, _ settings: Settings, media: PromptMedia,
-        reasoningPolicy: ReasoningPolicy?, includeAdapter: Bool
-    ) -> String? {
-        let budget = request.imageTokenBudget.map { "@\($0)" } ?? ""
-        let key: String? = switch media {
-        case .text: request.cacheKey
-        case .images(let digests, _): request.cacheKey.map { "\($0)#images:\(digests.joined(separator: ","))\(budget)" }
-        case .uncacheable: nil
-        }
-        return key.map { appendEffortDiscriminator(to: $0, request: request, settings: settings, policy: reasoningPolicy, includeAdapter: includeAdapter) }
-    }
-
-    private static func appendEffortDiscriminator(
-        to key: String, request: GenerationRequest, settings: Settings, policy: ReasoningPolicy?, includeAdapter: Bool = true
-    ) -> String {
-        let adapted = includeAdapter ? (settings.adapter.map { "\(key)|adapter:\($0)" } ?? key) : key
-        let roped = settings.ropeLabel.map { "\(adapted)|rope:\($0)" } ?? adapted
-        guard let alpha = resolvedEffortAlpha(
-            request, steering: settings.reasoningEffortSteering,
-            defaultReasoningEffort: settings.defaultReasoningEffort, policy: policy)
-        else { return roped }
-        return "\(roped)|effort:\(alpha)"
     }
 
     static func plainPrompt(_ request: GenerationRequest, _ settings: Settings, carriesMoreThanTokens: Bool) -> Bool {
@@ -228,5 +185,59 @@ struct GenerationPlan: Equatable, Sendable {
         guard settings.capabilities.allows(.kvZones) else { return nil }
         if settings.attendsThroughZones { return settings.prefillsInChunks ? settings.kvZones : settings.kvZones?.evicting(0) }
         return settings.evictsThroughUpdate ? settings.kvZones?.keepingMiddleFullPrecision() : nil
+    }
+}
+
+extension GenerationPlan {
+    static func cacheNamespace(
+        _ request: GenerationRequest, _ settings: Settings, cacheEnabled: Bool, media: PromptMedia, sameEpoch: Bool,
+        reasoningPolicy: ReasoningPolicy? = nil
+    ) -> String? {
+        guard sameEpoch, cacheEnabled, settings.cacheStorePolicy.allowStore,
+              !settings.ringDistributed, !settings.usesTucker3DKV,
+              settings.capabilities.allows(.promptCacheReuse),
+              (request.kvPrecision ?? settings.kvPrecision) == nil else { return nil }
+        return rawNamespace(request, settings, media: media, reasoningPolicy: reasoningPolicy, includeAdapter: true)
+    }
+
+    static func baseCacheNamespace(
+        _ request: GenerationRequest, _ settings: Settings, cacheEnabled: Bool, media: PromptMedia, sameEpoch: Bool,
+        reasoningPolicy: ReasoningPolicy? = nil
+    ) -> String? {
+        guard sameEpoch, cacheEnabled, !settings.ringDistributed, !settings.usesTucker3DKV,
+              settings.capabilities.allows(.promptCacheReuse),
+              ((request.kvPrecision ?? settings.kvPrecision) == nil || settings.sharedALoRAKV) else { return nil }
+        return rawNamespace(request, settings, media: media, reasoningPolicy: reasoningPolicy, includeAdapter: false)
+    }
+
+    private static func rawNamespace(
+        _ request: GenerationRequest, _ settings: Settings, media: PromptMedia,
+        reasoningPolicy: ReasoningPolicy?, includeAdapter: Bool
+    ) -> String? {
+        let budget = request.imageTokenBudget.map { "@\($0)" } ?? ""
+        let key: String? = switch media {
+        case .text: request.cacheKey
+        case .images(let digests, _): request.cacheKey.map { "\($0)#images:\(digests.joined(separator: ","))\(budget)" }
+        case .uncacheable: nil
+        }
+        return key.map { appendEffortDiscriminator(to: $0, request: request, settings: settings, policy: reasoningPolicy, includeAdapter: includeAdapter) }
+    }
+
+    private static func appendEffortDiscriminator(
+        to key: String, request: GenerationRequest, settings: Settings, policy: ReasoningPolicy?, includeAdapter: Bool = true
+    ) -> String {
+        let adapterTag: String? = switch (settings.adapter, settings.adapterSHA) {
+        case (let name?, let sha?) where !sha.isEmpty: "\(name)@sha256:\(sha)"
+        case (let name?, _): name
+        case (nil, let sha?) where !sha.isEmpty: "sha256:\(sha)"
+        case (nil, _): nil
+        }
+        let adapted = includeAdapter ? (adapterTag.map { "\(key)|adapter:\($0)" } ?? key) : key
+        let roped = settings.ropeLabel.map { "\(adapted)|rope:\($0)" } ?? adapted
+        guard let alpha = resolvedEffortAlpha(
+            request, steering: settings.reasoningEffortSteering,
+            defaultReasoningEffort: settings.defaultReasoningEffort, policy: policy)
+        else { return roped }
+        return "\(roped)|effort:\(alpha)"
     }
 }

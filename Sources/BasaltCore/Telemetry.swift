@@ -41,6 +41,7 @@ public struct ServerTelemetrySnapshot: Codable, Sendable, Equatable {
     public var reasoningMonitor: ReasoningMonitorTelemetry?
     public var umaOracle: UMAOracleReport?
     public var controlTokensProcessed: ControlTokenTelemetry?
+    public var nativeKernelStatus: NativeKernelStatusSnapshot?
 
     public init() {}
 
