@@ -388,4 +388,51 @@ extension HFQuantAndGGUFGaps670Tests {
         #expect(qwen3vl.plan(t("v.blk.0.attn_qkv.weight"))?.target == "vision_tower.blocks.0.attn.qkv.weight")
         #expect(qwen3vl.plan(t("mm.0.weight"))?.target == "vision_tower.merger.linear_fc1.weight")
     }
+
+    @Test("UniversalSourceReader routes on-disk HF AWQ and GPTQ checkpoints through exportExternalHFQuantDense and streams canonically")
+    func onDiskAWQAndGPTQCanonicalRouting() async throws {
+        try await verifyOnDiskInt4Directory(method: "awq", proj: "k_proj", sym: false)
+        try await verifyOnDiskInt4Directory(method: "gptq", proj: "v_proj", sym: true)
+    }
+
+    private func verifyOnDiskInt4Directory(method: String, proj: String, sym: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(component: "basalt-670-route-\(method)-\(UUID().uuidString)")
+        let src = root.appending(component: "src")
+        let out = root.appending(component: "out")
+        try FileManager.default.createDirectory(at: src, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let qCfg: [String: Any] = method == "awq"
+            ? ["quant_method": "awq", "bits": 4, "group_size": 128, "zero_point": true, "version": "gemm"]
+            : ["quant_method": "gptq", "bits": 4, "group_size": 128, "sym": sym, "desc_act": false]
+        let cfgObj: [String: Any] = ["model_type": "qwen2", "quantization_config": qCfg]
+        try JSONSerialization.data(withJSONObject: cfgObj).write(to: src.appending(component: "config.json"))
+
+        let stem = "model.layers.0.self_attn.\(proj)"
+        var tensors: [String: MLXArray] = [
+            "\(stem).scales": MLXArray([Float](repeating: 0.25, count: 8)).reshaped([1, 8]).asType(.float16),
+            "\(stem).qzeros": MLXArray([UInt32](repeating: 0x7777_7777, count: 1)).reshaped([1, 1]).view(dtype: .int32),
+            "\(stem).bias": MLXArray([Float](repeating: 0.125, count: 8)).asType(.float16),
+        ]
+        if method == "awq" {
+            tensors["\(stem).qweight"] = MLXArray([UInt32](repeating: 0x8888_8888, count: 128)).reshaped([128, 1]).view(dtype: .int32)
+        } else {
+            tensors["\(stem).qweight"] = MLXArray([UInt32](repeating: 0x8888_8888, count: 128)).reshaped([16, 8]).view(dtype: .int32)
+            tensors["\(stem).g_idx"] = MLXArray([Int32](repeating: 0, count: 128))
+        }
+        try save(arrays: tensors, url: src.appending(component: "model.safetensors"))
+
+        let detected = try UniversalSourceReader.detect(at: src)
+        #expect(detected.format == "hf:\(method):4:128")
+        #expect(!UniversalModelConverter.isResidentConversion(detected: detected, target: .affine(bits: 4, groupSize: 64)))
+
+        let summary = try await UniversalSourceReader.exportCanonicalDense(from: src, to: out, dtype: .bfloat16)
+        #expect(summary.outputTensors == 2)
+        let exported = try loadArrays(url: out.appending(component: "model.safetensors"))
+        #expect(exported["\(stem).weight"]?.shape == [8, 128])
+        #expect(exported["\(stem).bias"]?.shape == [8])
+        #expect(exported["\(stem).qweight"] == nil && exported["\(stem).qzeros"] == nil && exported["\(stem).scales"] == nil && exported["\(stem).g_idx"] == nil)
+        let outCfg = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: out.appending(component: "config.json"))) as? [String: Any])
+        #expect(outCfg["quantization_config"] == nil && (outCfg["model_type"] as? String) == "qwen2")
+    }
 }

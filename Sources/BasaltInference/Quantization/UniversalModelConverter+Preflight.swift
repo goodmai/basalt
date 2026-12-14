@@ -24,6 +24,7 @@ extension UniversalModelConverter {
 
     static func streamsCanonicalOnDisk(_ format: String) -> Bool {
         format == "hf:mxfp8"
+            || UniversalSourceReader.isExternalHFQuantFormat(format)
             || format == "mxfp4"
             || format == "mxfp8"
             || format.hasPrefix("nvfp4")
