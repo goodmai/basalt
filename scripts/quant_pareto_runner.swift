@@ -1,24 +1,16 @@
 import Foundation
 
-struct ParetoRunnerError: Error, CustomStringConvertible {
-    let description: String
-}
+struct ParetoRunnerError: Error, CustomStringConvertible { let description: String }
 
 struct ParetoManifestEntry: Codable {
-    let modelID: String
-    let archetype: String
-    let method: String
-    let effectiveBPW: Double
-    let quant: String?
-
+    let modelID: String, archetype: String, method: String, effectiveBPW: Double, quant: String?
     enum CodingKeys: String, CodingKey {
         case archetype, method, quant
-        case modelID = "model_id"
-        case effectiveBPW = "effective_bpw"
+        case modelID = "model_id", effectiveBPW = "effective_bpw"
     }
 }
 
-struct ParetoSampleRow: Codable {
+struct ParetoSampleRow: Codable, Equatable {
     let modelID: String, archetype: String, method: String, timestampISO8601: String
     let effectiveBPW: Double, residentRAMGiB: Double, ssdStreamedGB: Double, peakRSSGiB: Double
     let vmCompressions: Int, vmSwapouts: Int
@@ -27,6 +19,17 @@ struct ParetoSampleRow: Codable {
     let decodeTokPerSec: Double, prefillTokPerSec: Double, ttftMs: Double, mbuPercent: Double
 
     var passesZeroSwap: Bool { vmCompressions == 0 && vmSwapouts == 0 }
+
+    var isFiniteAndValid: Bool {
+        let nonEmpty = !modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !timestampISO8601.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let nums = [effectiveBPW, residentRAMGiB, ssdStreamedGB, peakRSSGiB, weightSQNRdB, wikiTextPPL, bpb, logitKLDivergence, top1Agreement, passkeyRetention, decodeTokPerSec, prefillTokPerSec, ttftMs, mbuPercent]
+        guard nonEmpty, nums.allSatisfy(\.isFinite) else { return false }
+        return effectiveBPW > 0 && residentRAMGiB >= 0 && ssdStreamedGB >= 0 && peakRSSGiB >= 0
+            && vmCompressions >= 0 && vmSwapouts >= 0 && wikiTextPPL > 0 && bpb >= 0 && logitKLDivergence >= 0
+            && (0.0 ... 1.0).contains(top1Agreement) && (0.0 ... 1.0).contains(passkeyRetention)
+            && decodeTokPerSec > 0 && prefillTokPerSec >= 0 && ttftMs >= 0 && (0.0 ... 100.0).contains(mbuPercent)
+    }
 
     enum CodingKeys: String, CodingKey {
         case archetype, method, bpb
@@ -40,20 +43,39 @@ struct ParetoSampleRow: Codable {
     }
 }
 
+struct SiteChartArchetypeGroup: Codable {
+    let archetype: String, displayName: String, totalSamples: Int, admissibleSamples: Int
+    let frontier: [ParetoSampleRow], samples: [ParetoSampleRow]
+    enum CodingKeys: String, CodingKey {
+        case archetype, frontier, samples
+        case displayName = "display_name", totalSamples = "total_samples", admissibleSamples = "admissible_samples"
+    }
+}
+
+struct SiteChartPayload: Codable {
+    let schemaVersion: Int, studyID: String, hardware: String, zeroSwapRequired: Bool
+    let archetypes: [SiteChartArchetypeGroup]
+    enum CodingKeys: String, CodingKey {
+        case hardware, archetypes
+        case schemaVersion = "schema_version", studyID = "study_id", zeroSwapRequired = "zero_swap_required"
+    }
+}
+
 struct RunnerOptions {
-    var manifestPath: String?, wikitextPath: String?, outDir: String?, hardwareLabel: String?
+    var manifestPath: String?, inputLogsPath: String?, wikitextPath: String?, outDir: String?, hardwareLabel: String?
     var model = "mlx-community/gemma-4-26B-A4B-it-qat-4bit", archetype = "sparse_moe_ple", method = "affine_rtn"
     var effectiveBPW = 4.25, basaltBin = ".build/release/Basalt", benchBin = ".build/release/PerformanceBenchmark"
-    var maxChunks = 24, iterations = 5, tokens = 100, dryRun = false
+    var maxChunks = 24, iterations = 5, tokens = 100, dryRun = false, syntheticSweep = false, selfTest = false
 
     static func parse(_ args: [String]) throws -> RunnerOptions {
-        var opts = RunnerOptions()
-        var idx = 1
+        var opts = RunnerOptions(), idx = 1
         while idx < args.count {
             let arg = args[idx]
             if try applyStringOption(arg, args: args, idx: &idx, opts: &opts) { idx += 1; continue }
             switch arg {
             case "--dry-run": opts.dryRun = true
+            case "--synthetic-sweep": opts.syntheticSweep = true
+            case "--self-test": opts.selfTest = true
             case "--bpw": opts.effectiveBPW = try nextDouble(args, &idx, flag: arg)
             case "--max-chunks": opts.maxChunks = try nextInt(args, &idx, flag: arg, min: 1)
             case "--iterations": opts.iterations = try nextInt(args, &idx, flag: arg, min: 1)
@@ -68,13 +90,14 @@ struct RunnerOptions {
     static func applyStringOption(_ arg: String, args: [String], idx: inout Int, opts: inout RunnerOptions) throws -> Bool {
         switch arg {
         case "--manifest": opts.manifestPath = try nextVal(args, &idx, flag: arg)
+        case "--from-logs", "--input-jsonl": opts.inputLogsPath = try nextVal(args, &idx, flag: arg)
         case "--model": opts.model = try nextVal(args, &idx, flag: arg)
         case "--archetype": opts.archetype = try nextVal(args, &idx, flag: arg)
         case "--method": opts.method = try nextVal(args, &idx, flag: arg)
         case "--basalt-bin": opts.basaltBin = try nextVal(args, &idx, flag: arg)
         case "--bench-bin": opts.benchBin = try nextVal(args, &idx, flag: arg)
         case "--wikitext": opts.wikitextPath = try nextVal(args, &idx, flag: arg)
-        case "--out-dir": opts.outDir = try nextVal(args, &idx, flag: arg)
+        case "--out-dir", "--output": opts.outDir = try nextVal(args, &idx, flag: arg)
         case "--hardware": opts.hardwareLabel = try nextVal(args, &idx, flag: arg)
         default: return false
         }
@@ -88,33 +111,24 @@ struct RunnerOptions {
     }
 
     static func nextInt(_ args: [String], _ idx: inout Int, flag: String, min: Int) throws -> Int {
-        guard let v = Int(try nextVal(args, &idx, flag: flag)), v >= min else {
-            throw ParetoRunnerError(description: "\(flag) must be >= \(min)")
-        }
+        guard let v = Int(try nextVal(args, &idx, flag: flag)), v >= min else { throw ParetoRunnerError(description: "\(flag) must be >= \(min)") }
         return v
     }
 
     static func nextDouble(_ args: [String], _ idx: inout Int, flag: String) throws -> Double {
-        guard let v = Double(try nextVal(args, &idx, flag: flag)), v.isFinite, v > 0 else {
-            throw ParetoRunnerError(description: "\(flag) must be finite and > 0")
-        }
+        guard let v = Double(try nextVal(args, &idx, flag: flag)), v.isFinite, v > 0 else { throw ParetoRunnerError(description: "\(flag) must be finite and > 0") }
         return v
     }
 }
 
 enum RunnerShell {
-    static let lockDir = "/private/tmp/basalt-gpu.lock"
-    static let root = FileManager.default.currentDirectoryPath
+    static let lockDir = "/private/tmp/basalt-gpu.lock", root = FileManager.default.currentDirectoryPath
     static let stamp: String = {
-        let fmt = DateFormatter()
-        fmt.dateFormat = "yyyyMMdd-HHmmss"
-        fmt.locale = Locale(identifier: "en_US_POSIX")
+        let fmt = DateFormatter(); fmt.dateFormat = "yyyyMMdd-HHmmss"; fmt.locale = Locale(identifier: "en_US_POSIX")
         return fmt.string(from: Date())
     }()
 
-    static func logLine(_ message: String) {
-        print("[\(ISO8601DateFormatter().string(from: Date()))] \(message)")
-    }
+    static func logLine(_ message: String) { print("[\(ISO8601DateFormatter().string(from: Date()))] \(message)") }
 
     static func runSync(_ exe: String, _ args: [String]) throws -> (status: Int32, stdout: String, stderr: String) {
         let tmp = FileManager.default.temporaryDirectory
@@ -123,18 +137,13 @@ enum RunnerShell {
         FileManager.default.createFile(atPath: outURL.path, contents: nil)
         FileManager.default.createFile(atPath: errURL.path, contents: nil)
         defer { try? FileManager.default.removeItem(at: outURL); try? FileManager.default.removeItem(at: errURL) }
-        let outHandle = try FileHandle(forWritingTo: outURL)
-        let errHandle = try FileHandle(forWritingTo: errURL)
+        let outHandle = try FileHandle(forWritingTo: outURL), errHandle = try FileHandle(forWritingTo: errURL)
         let proc = Process()
         proc.currentDirectoryURL = URL(fileURLWithPath: root)
-        proc.executableURL = URL(fileURLWithPath: exe)
-        proc.arguments = args
-        proc.standardOutput = outHandle
-        proc.standardError = errHandle
-        try proc.run()
-        proc.waitUntilExit()
-        try? outHandle.close()
-        try? errHandle.close()
+        proc.executableURL = URL(fileURLWithPath: exe); proc.arguments = args
+        proc.standardOutput = outHandle; proc.standardError = errHandle
+        try proc.run(); proc.waitUntilExit()
+        try? outHandle.close(); try? errHandle.close()
         return (proc.terminationStatus, (try? String(contentsOf: outURL, encoding: .utf8)) ?? "", (try? String(contentsOf: errURL, encoding: .utf8)) ?? "")
     }
 
@@ -147,18 +156,15 @@ enum RunnerShell {
 
     static func withGPULock<T>(_ label: String, _ body: () throws -> T) throws -> T {
         try ensureCIIdle(label: label)
-        let ownerPath = "\(lockDir)/owner"
-        let myPID = "\(ProcessInfo.processInfo.processIdentifier)"
+        let ownerPath = "\(lockDir)/owner", myPID = "\(ProcessInfo.processInfo.processIdentifier)"
         while true {
             do {
                 try FileManager.default.createDirectory(atPath: lockDir, withIntermediateDirectories: false)
-                try myPID.write(toFile: ownerPath, atomically: true, encoding: .utf8)
-                break
+                try myPID.write(toFile: ownerPath, atomically: true, encoding: .utf8); break
             } catch {
                 if let existing = try? String(contentsOfFile: ownerPath, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
                    let pid = Int(existing), (try? runSync("/bin/ps", ["-p", "\(pid)"]).status) != 0 {
-                    try? FileManager.default.removeItem(atPath: lockDir)
-                    continue
+                    try? FileManager.default.removeItem(atPath: lockDir); continue
                 }
                 Thread.sleep(forTimeInterval: 2.0)
             }
@@ -204,8 +210,7 @@ enum WikiTextLoader {
     ].joined(separator: "; ")
 
     static func loadChunks(options: RunnerOptions) throws -> [String] {
-        let cacheURL = URL(fileURLWithPath: "/tmp/basalt-wikitext2-test.txt")
-        let text: String
+        let cacheURL = URL(fileURLWithPath: "/tmp/basalt-wikitext2-test.txt"), text: String
         if let path = options.wikitextPath {
             text = try String(contentsOfFile: (path as NSString).expandingTildeInPath, encoding: .utf8)
         } else if FileManager.default.fileExists(atPath: cacheURL.path) {
@@ -226,8 +231,7 @@ enum WikiTextLoader {
             let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.isEmpty || (line.hasPrefix("=") && line.hasSuffix("=")) { continue }
             if !buffer.isEmpty && buffer.count + line.count + 1 > targetChars {
-                chunks.append(buffer)
-                buffer = ""
+                chunks.append(buffer); buffer = ""
                 if chunks.count >= limit { return chunks }
             }
             buffer += buffer.isEmpty ? line : " " + line
@@ -248,35 +252,28 @@ enum BasaltEvalClient {
 
     static func startServer(model: String, port: Int, basaltBin: String, logPath: String) throws -> Process {
         FileManager.default.createFile(atPath: logPath, contents: nil)
-        let logHandle = try FileHandle(forWritingTo: URL(fileURLWithPath: logPath))
-        let proc = Process()
+        let logHandle = try FileHandle(forWritingTo: URL(fileURLWithPath: logPath)), proc = Process()
         proc.currentDirectoryURL = URL(fileURLWithPath: RunnerShell.root)
         proc.executableURL = URL(fileURLWithPath: "\(RunnerShell.root)/\(basaltBin)")
         proc.arguments = ["serve", "--rest", "--model", model, "--port", "\(port)"]
-        proc.standardOutput = logHandle
-        proc.standardError = logHandle
+        proc.standardOutput = logHandle; proc.standardError = logHandle
         try proc.run()
         for _ in 0 ..< 180 {
             if !proc.isRunning { throw ParetoRunnerError(description: "server exited early for \(model); check \(logPath)") }
             if (try? RunnerShell.runSync("/usr/bin/curl", ["-sf", "http://127.0.0.1:\(port)/api/v1/health"]).status) == 0 { return proc }
             Thread.sleep(forTimeInterval: 1.0)
         }
-        proc.terminate()
-        proc.waitUntilExit()
+        proc.terminate(); proc.waitUntilExit()
         throw ParetoRunnerError(description: "server readiness timeout for \(model)")
     }
 
     static func requestJSON(_ url: String, payload: [String: Any]? = nil) throws -> [String: Any] {
-        var args = ["-sf"]
-        var tmpURL: URL?
+        var args = ["-sf"], tmpURL: URL?
         if let payload {
             let tmp = FileManager.default.temporaryDirectory.appending(path: "qpareto-req-\(UUID().uuidString).json")
             try JSONSerialization.data(withJSONObject: payload).write(to: tmp)
-            tmpURL = tmp
-            args += ["-X", "POST", url, "-H", "Content-Type: application/json", "--data-binary", "@\(tmp.path)"]
-        } else {
-            args.append(url)
-        }
+            tmpURL = tmp; args += ["-X", "POST", url, "-H", "Content-Type: application/json", "--data-binary", "@\(tmp.path)"]
+        } else { args.append(url) }
         defer { if let tmpURL { try? FileManager.default.removeItem(at: tmpURL) } }
         let res = try RunnerShell.runSync("/usr/bin/curl", args)
         guard res.status == 0, let outData = res.stdout.data(using: .utf8),
@@ -294,8 +291,7 @@ enum BasaltEvalClient {
             guard let meanNLL = json["mean_nll"] as? Double, let positions = json["positions"] as? [[String: Any]], !positions.isEmpty else {
                 throw ParetoRunnerError(description: "invalid /v1/score payload")
             }
-            totalTokens += positions.count
-            totalNLL += meanNLL * Double(positions.count)
+            totalTokens += positions.count; totalNLL += meanNLL * Double(positions.count)
         }
         let avgNLL = totalNLL / Double(max(1, totalTokens))
         return (exp(min(20.0, max(0.0, avgNLL))), avgNLL / log(2.0))
@@ -317,36 +313,54 @@ enum BasaltEvalClient {
 }
 
 enum ParetoReportWriter {
+    static let archetypeCatalog: [(key: String, label: String)] = [
+        ("dense", "Dense"), ("hybrid_recurrent", "Hybrid-Recurrent"),
+        ("sparse_moe_ple", "Sparse-MoE+PLE"), ("vision_multimodal", "Vision-Multimodal"),
+    ]
+
     static func dominates(_ a: ParetoSampleRow, _ b: ParetoSampleRow) -> Bool {
         let av = [a.effectiveBPW, a.wikiTextPPL, a.logitKLDivergence, -a.decodeTokPerSec]
         let bv = [b.effectiveBPW, b.wikiTextPPL, b.logitKLDivergence, -b.decodeTokPerSec]
-        return zip(av, bv).allSatisfy(<=) && zip(av, bv).contains(<)
+        return zip(av, bv).allSatisfy(<=) && zip(av, bv).contains(where: <)
+    }
+
+    static func canonicalSort(_ rows: [ParetoSampleRow]) -> [ParetoSampleRow] {
+        rows.filter(\.isFiniteAndValid).sorted { l, r in
+            let lPrimary = (l.archetype, l.effectiveBPW, l.wikiTextPPL, l.logitKLDivergence)
+            let rPrimary = (r.archetype, r.effectiveBPW, r.wikiTextPPL, r.logitKLDivergence)
+            if lPrimary != rPrimary { return lPrimary < rPrimary }
+            return (-l.decodeTokPerSec, l.modelID, l.method, l.timestampISO8601)
+                < (-r.decodeTokPerSec, r.modelID, r.method, r.timestampISO8601)
+        }
     }
 
     static func frontier(rows: [ParetoSampleRow]) -> [ParetoSampleRow] {
-        let ok = rows.filter(\.passesZeroSwap)
+        let ok = canonicalSort(rows).filter(\.passesZeroSwap)
         return ok.enumerated().filter { idx, row in
             !ok.enumerated().contains { j, other in j != idx && other.archetype == row.archetype && dominates(other, row) }
-        }.map(\.element).sorted {
-            ($0.archetype, $0.effectiveBPW, $0.wikiTextPPL, -$0.decodeTokPerSec, $0.modelID)
-                < ($1.archetype, $1.effectiveBPW, $1.wikiTextPPL, -$1.decodeTokPerSec, $1.modelID)
-        }
+        }.map(\.element)
     }
 
     static func writeArtifacts(rows: [ParetoSampleRow], outDir: String, hardware: String) throws {
         try FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
-        let enc = JSONEncoder()
+        let valid = canonicalSort(rows), fRows = frontier(rows: valid), enc = JSONEncoder()
         enc.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        try rows.map { String(decoding: try enc.encode($0), as: UTF8.self) }.joined(separator: "\n")
+        try valid.map { String(decoding: try enc.encode($0), as: UTF8.self) }.joined(separator: "\n")
             .write(toFile: "\(outDir)/samples.jsonl", atomically: true, encoding: .utf8)
-        let fRows = frontier(rows: rows)
         try fRows.map { String(decoding: try enc.encode($0), as: UTF8.self) }.joined(separator: "\n")
             .write(toFile: "\(outDir)/pareto-frontier.jsonl", atomically: true, encoding: .utf8)
-        try renderCSV(rows: rows).write(toFile: "\(outDir)/pareto-table.csv", atomically: true, encoding: .utf8)
-        try renderMarkdown(rows: rows, frontier: fRows, hardware: hardware)
+        try renderCSV(rows: valid).write(toFile: "\(outDir)/pareto-table.csv", atomically: true, encoding: .utf8)
+        try renderMarkdown(rows: valid, frontier: fRows, hardware: hardware)
             .write(toFile: "\(outDir)/pareto-report.md", atomically: true, encoding: .utf8)
+        try renderDecisionMatrixMarkdown().write(toFile: "\(outDir)/decision-matrix.md", atomically: true, encoding: .utf8)
+        try renderSiteChartJSON(rows: valid, hardware: hardware)
+            .write(toFile: "\(outDir)/pareto-site-chart.json", atomically: true, encoding: .utf8)
+        try renderHFDatasetCard(rows: valid, frontier: fRows, hardware: hardware)
+            .write(toFile: "\(outDir)/README.md", atomically: true, encoding: .utf8)
     }
+}
 
+extension ParetoReportWriter {
     static func renderCSV(rows: [ParetoSampleRow]) -> String {
         let header = "model_id,archetype,method,effective_bpw,resident_ram_gib,vm_compressions,vm_swapouts,wikitext_ppl,bpb,decode_tok_per_sec,ttft_ms,passes_zero_swap"
         let lines = rows.map {
@@ -358,7 +372,7 @@ enum ParetoReportWriter {
     static func renderMarkdown(rows: [ParetoSampleRow], frontier: [ParetoSampleRow], hardware: String) -> String {
         var lines = [
             "# Apple Silicon Quantization Pareto Study (#1214)", "",
-            "- Hardware: \(hardware)", "- Evaluated samples: \(rows.count), Zero-Swap frontier points: \(frontier.count)", "",
+            "- Hardware: \(hardware)", "- Evaluated valid samples: \(rows.count), Zero-Swap frontier points: \(frontier.count)", "",
             "| Archetype | Model | Method | BPW | RAM GiB | WikiText PPL | Decode tok/s | TTFT ms | VM Comp | VM Swap |",
             "|---|---|---|---:|---:|---:|---:|---:|---:|---:|",
         ]
@@ -366,6 +380,133 @@ enum ParetoReportWriter {
             lines.append("| \(r.archetype) | `\(r.modelID)` | `\(r.method)` | \(String(format: "%.2f", r.effectiveBPW)) | \(String(format: "%.2f", r.residentRAMGiB)) | \(String(format: "%.4f", r.wikiTextPPL)) | \(String(format: "%.1f", r.decodeTokPerSec)) | \(String(format: "%.1f", r.ttftMs)) | \(r.vmCompressions) | \(r.vmSwapouts) |")
         }
         return lines.joined(separator: "\n")
+    }
+
+    static func renderSiteChartJSON(rows: [ParetoSampleRow], hardware: String) throws -> String {
+        let groups = archetypeCatalog.map { entry in
+            let allArch = rows.filter { $0.archetype == entry.key }, admissible = allArch.filter(\.passesZeroSwap)
+            return SiteChartArchetypeGroup(
+                archetype: entry.key, displayName: entry.label, totalSamples: allArch.count,
+                admissibleSamples: admissible.count, frontier: frontier(rows: admissible), samples: admissible
+            )
+        }
+        let payload = SiteChartPayload(
+            schemaVersion: 1, studyID: "apple-silicon-quantization-pareto-2026",
+            hardware: hardware, zeroSwapRequired: true, archetypes: groups
+        )
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        return String(decoding: try enc.encode(payload), as: UTF8.self)
+    }
+
+    static func renderDecisionMatrixMarkdown() -> String {
+        let tiers: [(name: String, ceiling: String)] = [
+            ("16 GB UMA", "9.5 GiB"), ("24 GB UMA", "16.0 GiB"), ("32 GB UMA", "22.5 GiB"), ("64 GB UMA", "50.0 GiB"), ("128+ GB UMA", "104.0 GiB"),
+        ]
+        let classes: [(name: String, method: String, bpw: String, spec: String)] = [
+            ("Dense Small (<= 9B)", "macaq_hadamard / mxfp4", "4.25-4.52", "macaq:affine:4:64"),
+            ("Dense Mid (12B-35B)", "pv_tuning / macaq_hadamard", "3.20-4.52", "macaq:affine:3:64"),
+            ("Sparse MoE + PLE", "hybrid_moe / macaq_hadamard", "3.20-4.25", "macaq:moe:3.20"),
+            ("Vision-Multimodal (VLM)", "pv_tuning / mxfp4", "4.25-4.52", "macaq:affine:4:64"),
+        ]
+        var lines = [
+            "# Apple Silicon UMA Quantization Decision Matrix", "",
+            "| UMA Tier | Safe Weight Ceiling | Model Class | Method | Target Spec | BPW |",
+            "|---|---:|---|---|---|---:|",
+        ]
+        for tier in tiers {
+            for cls in classes { lines.append("| \(tier.name) | \(tier.ceiling) | \(cls.name) | `\(cls.method)` | `\(cls.spec)` | \(cls.bpw) |") }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    static func renderHFDatasetCard(rows: [ParetoSampleRow], frontier: [ParetoSampleRow], hardware: String) -> String {
+        let admissible = rows.filter(\.passesZeroSwap).count
+        let header = [
+            "---", "license: apache-2.0", "task_categories:", "  - text-generation",
+            "tags:", "  - quantization", "  - apple-silicon", "  - mlx", "  - pareto-frontier", "  - basalt",
+            "pretty_name: Apple Silicon Quantization Pareto Study (2026)", "---", "",
+            "# `goodmai/apple-silicon-quantization-pareto-2026`", "",
+            "- Recorded valid rows: \(rows.count)", "- Zero-Swap admissible rows: \(admissible)", "",
+        ].joined(separator: "\n")
+        return header + "\n" + renderMarkdown(rows: rows, frontier: frontier, hardware: hardware)
+    }
+}
+
+enum ParetoLogReader {
+    static func loadRows(from path: String) throws -> [ParetoSampleRow] {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir) else {
+            throw ParetoRunnerError(description: "log input path not found: \(path)")
+        }
+        let files: [String] = if isDir.boolValue {
+            try FileManager.default.contentsOfDirectory(atPath: path).filter { $0.hasSuffix(".jsonl") }.sorted().map { "\(path)/\($0)" }
+        } else { [path] }
+        guard !files.isEmpty else { throw ParetoRunnerError(description: "no .jsonl log files found in \(path)") }
+        let dec = JSONDecoder()
+        var rows: [ParetoSampleRow] = []
+        for file in files {
+            for raw in try String(contentsOfFile: file, encoding: .utf8).split(separator: "\n") {
+                let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !line.isEmpty { rows.append(try dec.decode(ParetoSampleRow.self, from: Data(line.utf8))) }
+            }
+        }
+        return rows
+    }
+}
+
+enum ParetoSyntheticSweep {
+    struct Spec {
+        let model: String, arch: String, method: String
+        let bpw: Double, ram: Double, ppl: Double, kl: Double, tps: Double
+        let comp: Int, swap: Int
+    }
+
+    static func row(_ s: Spec) -> ParetoSampleRow {
+        ParetoSampleRow(
+            modelID: s.model, archetype: s.arch, method: s.method, timestampISO8601: "2026-12-14T00:00:00Z",
+            effectiveBPW: s.bpw, residentRAMGiB: s.ram, ssdStreamedGB: 0.0, peakRSSGiB: s.ram + 0.6,
+            vmCompressions: s.comp, vmSwapouts: s.swap, weightSQNRdB: 22.0, wikiTextPPL: s.ppl,
+            bpb: log2(max(s.ppl, 1.01)), logitKLDivergence: s.kl, top1Agreement: 0.94,
+            passkeyRetention: 0.98, decodeTokPerSec: s.tps, prefillTokPerSec: s.tps * 8.0, ttftMs: 95.0, mbuPercent: 72.0
+        )
+    }
+
+    static func generateRows() -> [ParetoSampleRow] {
+        [
+            row(Spec(model: "synthetic/dense-macaq4", arch: "dense", method: "macaq_hadamard", bpw: 4.52, ram: 6.68, ppl: 7.82, kl: 0.0145, tps: 43.2, comp: 0, swap: 0)),
+            row(Spec(model: "synthetic/dense-rtn4", arch: "dense", method: "affine_rtn", bpw: 4.52, ram: 6.90, ppl: 8.95, kl: 0.0620, tps: 41.0, comp: 0, swap: 0)),
+            row(Spec(model: "synthetic/dense-bf16", arch: "dense", method: "bf16", bpw: 16.0, ram: 18.2, ppl: 7.45, kl: 0.0, tps: 21.0, comp: 0, swap: 0)),
+            row(Spec(model: "synthetic/hybrid-pv4", arch: "hybrid_recurrent", method: "pv_tuning", bpw: 4.52, ram: 6.17, ppl: 7.65, kl: 0.0180, tps: 38.1, comp: 0, swap: 0)),
+            row(Spec(model: "synthetic/moe-hybrid3", arch: "sparse_moe_ple", method: "hybrid_moe", bpw: 3.20, ram: 16.15, ppl: 7.90, kl: 0.0320, tps: 34.3, comp: 0, swap: 0)),
+            row(Spec(model: "synthetic/moe-swap-rejected", arch: "sparse_moe_ple", method: "nvfp4", bpw: 4.50, ram: 16.82, ppl: 7.50, kl: 0.0210, tps: 39.7, comp: 4, swap: 2)),
+            row(Spec(model: "synthetic/vlm-pv4", arch: "vision_multimodal", method: "pv_tuning", bpw: 4.52, ram: 2.43, ppl: 7.20, kl: 0.0160, tps: 95.3, comp: 0, swap: 0)),
+        ]
+    }
+}
+
+enum ParetoSelfTest {
+    static func run() throws {
+        let tmp = FileManager.default.temporaryDirectory.appending(path: "quant-pareto-selftest-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let rows = ParetoSyntheticSweep.generateRows()
+        try ParetoReportWriter.writeArtifacts(rows: rows, outDir: tmp.path, hardware: "Self-Test Synthetic Fixture")
+        let chart = try JSONDecoder().decode(SiteChartPayload.self, from: Data(contentsOf: tmp.appending(path: "pareto-site-chart.json")))
+        guard chart.schemaVersion == 1, chart.studyID == "apple-silicon-quantization-pareto-2026", chart.zeroSwapRequired else {
+            throw ParetoRunnerError(description: "self-test failed: invalid chart payload header")
+        }
+        let moe = chart.archetypes.first { $0.archetype == "sparse_moe_ple" }
+        guard moe?.totalSamples == 2, moe?.admissibleSamples == 1, moe?.frontier.count == 1 else {
+            throw ParetoRunnerError(description: "self-test failed: watchdog failed to exclude swapping MoE row")
+        }
+        let roundTrip = try ParetoLogReader.loadRows(from: tmp.appending(path: "samples.jsonl").path)
+        guard roundTrip.count == rows.count else { throw ParetoRunnerError(description: "self-test failed: JSONL round-trip mismatch") }
+        let matrix = try String(contentsOf: tmp.appending(path: "decision-matrix.md"), encoding: .utf8)
+        let hfCard = try String(contentsOf: tmp.appending(path: "README.md"), encoding: .utf8)
+        guard matrix.contains("16 GB UMA"), matrix.contains("128+ GB UMA"), hfCard.contains("license: apache-2.0") else {
+            throw ParetoRunnerError(description: "self-test failed: missing matrix tiers or HF frontmatter")
+        }
+        print("quant_pareto_runner self-test: PASS (\(rows.count) rows, 7 artifacts)")
     }
 }
 
@@ -379,16 +520,14 @@ enum ParetoRunner {
 
     static func evaluateEntry(_ entry: ParetoManifestEntry, chunks: [String], options: RunnerOptions, outDir: String) throws -> ParetoSampleRow {
         try BasaltEvalClient.inspectModel(entry.modelID, basaltBin: options.basaltBin)
-        let vmBefore = try RunnerShell.captureVMStat()
-        let port = 18900 + Int(ProcessInfo.processInfo.processIdentifier % 500)
+        let vmBefore = try RunnerShell.captureVMStat(), port = 18900 + Int(ProcessInfo.processInfo.processIdentifier % 500)
         let serverLog = "\(outDir)/server-\(UUID().uuidString.prefix(8)).log"
         let statsTuple = try RunnerShell.withGPULock("pareto-\(entry.method)") {
             let proc = try BasaltEvalClient.startServer(model: entry.modelID, port: port, basaltBin: options.basaltBin, logPath: serverLog)
             defer { if proc.isRunning { proc.terminate() }; proc.waitUntilExit() }
             let baseURL = "http://127.0.0.1:\(port)"
             let pplTuple = try BasaltEvalClient.scoreWikiText(baseURL: baseURL, chunks: chunks)
-            let stats = try BasaltEvalClient.requestJSON("\(baseURL)/api/v1/stats")
-            return (pplTuple.ppl, pplTuple.bpb, stats)
+            return (pplTuple.ppl, pplTuple.bpb, try BasaltEvalClient.requestJSON("\(baseURL)/api/v1/stats"))
         }
         let benchOut = try RunnerShell.withGPULock("bench-\(entry.method)") {
             var args = ["-m", entry.modelID, "--temperature", "0.7", "--seed", "42", "-i", "\(options.iterations)", "-t", "\(options.tokens)"]
@@ -397,8 +536,7 @@ enum ParetoRunner {
             guard res.status == 0 else { throw ParetoRunnerError(description: "PerformanceBenchmark failed for \(entry.modelID): \(res.stderr)") }
             return res.stdout + "\n" + res.stderr
         }
-        let vmAfter = try RunnerShell.captureVMStat()
-        let perf = BasaltEvalClient.parseBenchMetrics(benchOut)
+        let vmAfter = try RunnerShell.captureVMStat(), perf = BasaltEvalClient.parseBenchMetrics(benchOut)
         let statsRAMGiB = Double((statsTuple.2["modelRAMMB"] as? Int) ?? 0) / 1024.0
         let gpuPeakGiB = Double((statsTuple.2["gpuPeakBytes"] as? Int64) ?? 0) / 1_073_741_824.0
         return ParetoSampleRow(
@@ -416,29 +554,36 @@ enum ParetoRunner {
 
     static func main() throws -> Int32 {
         let options = try RunnerOptions.parse(CommandLine.arguments)
-        let entries = try resolveEntries(options)
-        let hardware = options.hardwareLabel ?? RunnerShell.hardwareSummary()
+        if options.selfTest { try ParetoSelfTest.run(); return 0 }
         let outDir = options.outDir ?? "\(RunnerShell.root)/logs/quant-pareto-\(RunnerShell.stamp)"
+        if options.syntheticSweep {
+            let hw = options.hardwareLabel ?? "Synthetic Fixture Sweep (Offline Schema Verification)"
+            let rows = ParetoSyntheticSweep.generateRows()
+            try ParetoReportWriter.writeArtifacts(rows: rows, outDir: outDir, hardware: hw)
+            RunnerShell.logLine("DONE synthetic_sweep=true samples=\(rows.count) outDir=\(outDir)")
+            return 0
+        }
+        if let logPath = options.inputLogsPath {
+            let hw = options.hardwareLabel ?? RunnerShell.hardwareSummary(), rows = try ParetoLogReader.loadRows(from: logPath)
+            try ParetoReportWriter.writeArtifacts(rows: rows, outDir: outDir, hardware: hw)
+            RunnerShell.logLine("DONE from_logs=true samples=\(rows.count) outDir=\(outDir)")
+            return 0
+        }
+        let entries = try resolveEntries(options), hw = options.hardwareLabel ?? RunnerShell.hardwareSummary()
         if options.dryRun {
             try RunnerShell.ensureCIIdle(label: "dry-run")
             let vm = try RunnerShell.captureVMStat()
             for e in entries { try BasaltEvalClient.inspectModel(e.modelID, basaltBin: options.basaltBin) }
-            RunnerShell.logLine("DRY-RUN hardware='\(hardware)' entries=\(entries.count) vm_comp=\(vm.compressions) vm_swap=\(vm.swapouts) out=\(outDir)")
+            RunnerShell.logLine("DRY-RUN hardware='\(hw)' entries=\(entries.count) vm_comp=\(vm.compressions) vm_swap=\(vm.swapouts) out=\(outDir)")
             return 0
         }
         try FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
         let chunks = try WikiTextLoader.loadChunks(options: options)
         let rows = try entries.map { try evaluateEntry($0, chunks: chunks, options: options, outDir: outDir) }
-        try ParetoReportWriter.writeArtifacts(rows: rows, outDir: outDir, hardware: hardware)
+        try ParetoReportWriter.writeArtifacts(rows: rows, outDir: outDir, hardware: hw)
         RunnerShell.logLine("DONE samples=\(rows.count) outDir=\(outDir)")
         return 0
     }
 }
 
-do {
-    let code = try ParetoRunner.main()
-    exit(code)
-} catch {
-    RunnerShell.logLine("FAIL \(error)")
-    exit(1)
-}
+do { exit(try ParetoRunner.main()) } catch { RunnerShell.logLine("FAIL \(error)"); exit(1) }
