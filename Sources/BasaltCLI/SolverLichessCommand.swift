@@ -19,6 +19,9 @@ extension SolverCommand {
         @Option(name: .long, help: "Optional path to HalfKAv2 chess_nnue.safetensors weights.")
         var nnue: String?
 
+        @Option(name: .long, help: "Optional path to a native in-process chess model (.nnue, .pb.gz, .pb, .nn, .net, .safetensors).")
+        var nativeModel: String?
+
         @Flag(name: .long, inversion: .prefixedNo, help: "Only accept challenges from BOT accounts.")
         var botsOnly: Bool = true
 
@@ -65,6 +68,9 @@ extension SolverCommand {
             if rated && casual {
                 throw ValidationError("--rated and --casual are mutually exclusive")
             }
+            if nnue != nil && nativeModel != nil {
+                throw ValidationError("--nnue and --native-model are mutually exclusive")
+            }
             if maxConcurrent < 1 || maxConcurrent > 16 {
                 throw ValidationError("--max-concurrent must be between 1 and 16")
             }
@@ -94,28 +100,26 @@ extension SolverCommand {
             }
             let modelSpec = model
             let nnuePath = nnue
+            let nativePath = nativeModel
             let report = try await GPULock.withLock(timeout: .seconds(300)) {
+                if let nativePath {
+                    let expanded = (nativePath as NSString).expandingTildeInPath
+                    let actor = try NativeChessModelActor.load(from: URL(fileURLWithPath: expanded))
+                    let selector = NativeChessMoveSelector(actor: actor)
+                    return try await Self.runWithSelector(
+                        selector, client: client, config: sessionConfig, token: token
+                    ) {
+                        await selector.releaseResources()
+                    }
+                }
                 let selector = try await LichessSolverMoveSelector.load(
                     modelSpec: modelSpec,
                     nnuePath: nnuePath
                 )
-                let runner = LichessBotRunner(
-                    client: client,
-                    moveSelector: selector,
-                    config: sessionConfig,
-                    tokenForRedaction: token
-                )
-                do {
-                    let result = try await runner.runSession()
-                    await withTaskCancellationShield {
-                        await selector.releaseResources()
-                    }
-                    return result
-                } catch {
-                    await withTaskCancellationShield {
-                        await selector.releaseResources()
-                    }
-                    throw error
+                return try await Self.runWithSelector(
+                    selector, client: client, config: sessionConfig, token: token
+                ) {
+                    await selector.releaseResources()
                 }
             }
             print("LICHESS_SESSION bot=@\(report.account.username) games=\(report.games.count) accepted=\(report.acceptedChallenges) declined=\(report.declinedChallenges)")
@@ -198,5 +202,28 @@ extension SolverCommand.Lichess {
             + "variants=\(config.filter.allowedVariants.map(\.rawValue).sorted().joined(separator: ",")) "
             + "botsOnly=\(config.filter.botsOnly) onlineBots=\(onlineCount) model=\(config.modelId)"
         print(LichessSecretRedactor.redact(msg, token: token))
+    }
+
+    private static func runWithSelector(
+        _ selector: some LichessMoveSelector,
+        client: LichessBotClient,
+        config: LichessMatchSessionConfig,
+        token: String,
+        release: @Sendable () async -> Void
+    ) async throws -> LichessSessionReport {
+        let runner = LichessBotRunner(
+            client: client,
+            moveSelector: selector,
+            config: config,
+            tokenForRedaction: token
+        )
+        do {
+            let result = try await runner.runSession()
+            await withTaskCancellationShield { await release() }
+            return result
+        } catch {
+            await withTaskCancellationShield { await release() }
+            throw error
+        }
     }
 }

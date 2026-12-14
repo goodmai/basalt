@@ -1,6 +1,7 @@
 import ArgumentParser
 import BasaltEnvs
 import BasaltSolver
+import BasaltSolverMLX
 import Foundation
 
 extension SolverCommand {
@@ -217,34 +218,58 @@ enum SolverUCICLIHelper {
         config: ChessArenaMatchConfig,
         movetimeMs: Int
     ) async throws -> ChessArenaMatchReport {
-        let limit = UCIChessSearchLimits(moveTimeMs: movetimeMs)
-        var engineAClosable: ExternalUCIChessEngine?
-        let selectorA: any LichessMoveSelector
-        if engineASpec.lowercased() == "basalt" {
-            selectorA = LichessDeepChessSelector(fixedMoveBudgetMs: movetimeMs)
-        } else {
-            let resolvedA = try resolveEngine(spec: engineASpec)
-            let engA = ExternalUCIChessEngine(
-                executablePath: resolvedA.path,
-                arguments: resolvedA.arguments,
-                config: ExternalUCIChessConfig(engineName: engineASpec, isChess960: config.isChess960, defaultLimits: limit)
-            )
-            engineAClosable = engA
-            selectorA = engA
-        }
-        let resolvedB = try resolveEngine(spec: engineBSpec)
-        let engineB = ExternalUCIChessEngine(
-            executablePath: resolvedB.path,
-            arguments: resolvedB.arguments,
-            config: ExternalUCIChessConfig(engineName: engineBSpec, isChess960: config.isChess960, defaultLimits: limit)
+        let resolved = try await resolveArenaSelector(spec: engineASpec, config: config, movetimeMs: movetimeMs)
+        defer { await withTaskCancellationShield { await resolved.cleanup() } }
+        return try await runMatchAgainstOpponent(
+            selectorA: resolved.selector,
+            opponentSpec: engineBSpec,
+            openings: openings,
+            config: config,
+            movetimeMs: movetimeMs
         )
-        defer {
-            await withTaskCancellationShield {
-                await engineB.close()
-                if let engineAClosable { await engineAClosable.close() }
-            }
+    }
+
+    static func runMatchAgainstOpponent(
+        selectorA: any LichessMoveSelector,
+        opponentSpec: String,
+        openings: [ChessArenaOpeningSeed],
+        config: ChessArenaMatchConfig,
+        movetimeMs: Int
+    ) async throws -> ChessArenaMatchReport {
+        let resolvedB = try await resolveArenaSelector(spec: opponentSpec, config: config, movetimeMs: movetimeMs)
+        defer { await withTaskCancellationShield { await resolvedB.cleanup() } }
+        return try await ChessSPRTArena.runMatch(
+            engineA: selectorA,
+            engineB: resolvedB.selector,
+            openings: openings,
+            config: config
+        )
+    }
+
+    private static func resolveArenaSelector(
+        spec: String,
+        config: ChessArenaMatchConfig,
+        movetimeMs: Int
+    ) async throws -> (selector: any LichessMoveSelector, cleanup: @Sendable () async -> Void) {
+        let lower = spec.lowercased()
+        if lower == "basalt" {
+            return (LichessDeepChessSelector(fixedMoveBudgetMs: movetimeMs), {})
         }
-        return try await ChessSPRTArena.runMatch(engineA: selectorA, engineB: engineB, openings: openings, config: config)
+        if lower.hasPrefix("native:") {
+            let rawPath = String(spec.dropFirst("native:".count))
+            let expanded = (rawPath as NSString).expandingTildeInPath
+            let actor = try NativeChessModelActor.load(from: URL(fileURLWithPath: expanded))
+            let selector = NativeChessMoveSelector(actor: actor, defaultMoveTimeMs: movetimeMs)
+            return (selector, { await selector.releaseResources() })
+        }
+        let resolved = try resolveEngine(spec: spec)
+        let limit = UCIChessSearchLimits(moveTimeMs: movetimeMs)
+        let ext = ExternalUCIChessEngine(
+            executablePath: resolved.path,
+            arguments: resolved.arguments,
+            config: ExternalUCIChessConfig(engineName: spec, isChess960: config.isChess960, defaultLimits: limit)
+        )
+        return (ext, { await ext.close() })
     }
 
     static func writeOutputs(report: ChessArenaMatchReport, pgnOut: String?, ndjsonOut: String?) throws {
