@@ -204,6 +204,44 @@ struct MoEPreadOffload1333CoreTests {
     }
 }
 
+@Suite("SafetensorsIndexResolver HuggingFace Hub shared CAS blobs (#1333)")
+struct MoEPreadOffload1333CasIndexTests {
+    @Test("SafetensorsIndexResolver allows HuggingFace Hub shared CAS blobs while rejecting escapes outside hub blobs")
+    func sharedHubCasBlobSymlinksAllowed() throws {
+        let tmp = FileManager.default.temporaryDirectory.appending(component: "cas-index-1333-\(UUID().uuidString)")
+        let hubRoot = tmp.appending(component: "hub")
+        let snapDir = hubRoot.appending(component: "models--goodmai--demo")
+            .appending(component: "snapshots")
+            .appending(component: "rev1")
+        let sharedBlobDir = hubRoot.appending(component: "blobs").appending(component: "13")
+        let outsideFile = tmp.appending(component: "outside.safetensors")
+        try FileManager.default.createDirectory(at: snapDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: sharedBlobDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let blobFile = sharedBlobDir.appending(component: "abc123")
+        try Data("shard".utf8).write(to: blobFile)
+        try Data("bad".utf8).write(to: outsideFile)
+        try FileManager.default.createSymbolicLink(
+            atPath: snapDir.appending(component: "model-00001-of-00001.safetensors").path,
+            withDestinationPath: "../../../blobs/13/abc123"
+        )
+        let goodIndex: [String: Any] = ["weight_map": ["model.embed.weight": "model-00001-of-00001.safetensors"]]
+        try JSONSerialization.data(withJSONObject: goodIndex).write(to: snapDir.appending(component: "model.safetensors.index.json"))
+
+        let manifest = try SafetensorsIndexResolver.resolve(in: snapDir)
+        #expect(manifest.shardURLs.map(\.lastPathComponent) == ["model-00001-of-00001.safetensors"])
+
+        try FileManager.default.createSymbolicLink(
+            atPath: snapDir.appending(component: "model-00002-of-00002.safetensors").path,
+            withDestinationPath: "../../../../outside.safetensors"
+        )
+        let badIndex: [String: Any] = ["weight_map": ["a": "model-00002-of-00002.safetensors"]]
+        try JSONSerialization.data(withJSONObject: badIndex).write(to: snapDir.appending(component: "model.safetensors.index.json"))
+        #expect(throws: BasaltError.self) { _ = try SafetensorsIndexResolver.resolve(in: snapDir) }
+    }
+}
+
 @Suite("Native kernel status runtime self-audit, telemetry, explain, and concurrent registry (#1333)")
 struct MoEPreadOffload1333NativeKernelTests {
     @Test("native_kernel_status reports Metal GPU backend, fused SDPA hit rate, custom kernel counters, and catches silent fallbacks")

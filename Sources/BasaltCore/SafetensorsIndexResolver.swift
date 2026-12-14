@@ -218,9 +218,19 @@ public enum SafetensorsIndexResolver {
         let targetResolved = url.resolvingSymlinksInPath().standardizedFileURL.path
         let rootPrefix = rootResolved.hasSuffix("/") ? rootResolved : rootResolved + "/"
         if targetResolved.hasPrefix(rootPrefix) { return }
-        let parentHub = root.resolvingSymlinksInPath().deletingLastPathComponent().deletingLastPathComponent()
-        let blobsDir = parentHub.appending(component: "blobs").standardizedFileURL.path + "/"
+        let resolvedRootURL = root.resolvingSymlinksInPath().standardizedFileURL
+        let snapshotsDir = resolvedRootURL.deletingLastPathComponent()
+        let repoHub = snapshotsDir.deletingLastPathComponent()
+        let blobsDir = repoHub.appending(component: "blobs").standardizedFileURL.path + "/"
         if targetResolved.hasPrefix(blobsDir) { return }
+        if snapshotsDir.lastPathComponent == "snapshots",
+           repoHub.lastPathComponent.hasPrefix("models--") {
+            let sharedHubBlobs = repoHub
+                .deletingLastPathComponent()
+                .appending(component: "blobs")
+                .standardizedFileURL.path + "/"
+            if targetResolved.hasPrefix(sharedHubBlobs) { return }
+        }
         throw .modelConfigurationInvalid(
             path: url.path,
             reason: "shard path escapes checkpoint root '\(root.lastPathComponent)'"
