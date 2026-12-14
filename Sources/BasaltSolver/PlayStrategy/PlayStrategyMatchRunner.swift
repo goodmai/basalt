@@ -452,7 +452,7 @@ extension PlayStrategyBotRunner {
         guard let variant = full.variant.variantKey else {
             throw PlayStrategyBotError.unsupportedVariant(full.variant.key)
         }
-        let moveCount = state.moveList.count
+        let moveCount = state.atomicMoveCount
         guard moveCount != lastHandledCount, moveCount >= submittedUntilCount else { return nil }
         let botIsWhite = isWhitePlayer(full: full, selfUsername: selfUsername)
         let activeCount = await currentActiveGameCount()

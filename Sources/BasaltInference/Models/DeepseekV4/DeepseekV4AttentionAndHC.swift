@@ -259,7 +259,7 @@ public final class DeepseekV4MQA512Attention: Module {
         self.oGroups = config.oGroups
         self.slidingWindow = config.usesSlidingWindow(layer: layerIdx) ? config.slidingWindow : nil
         let mlxScaling = Self.mlxRoPEScaling(config.ropeScaling)
-        self.scale = MLAConfig.softmaxScale(qkHeadDim: config.headDim, ropeScaling: mlxScaling)
+        self.scale = BasaltMLAConfig.softmaxScale(qkHeadDim: config.headDim, ropeScaling: mlxScaling)
         self.rope = initializeRope(
             dims: config.rotaryDim,
             base: config.ropeTheta,
@@ -320,7 +320,7 @@ extension DeepseekV4MQA512Attention {
         }
         if let oLoraRank = config.oLoraRank {
             let groupIn = (config.numAttentionHeads / config.oGroups) * config.headDim
-            self._oAProj.wrappedValue = MultiLinear(inputDims: groupIn, outputDims: oLoraRank / config.oGroups, numHeads: config.oGroups)
+            self._oAProj.wrappedValue = BasaltMultiLinear(inputDims: groupIn, outputDims: oLoraRank / config.oGroups, numHeads: config.oGroups)
             self._oBProj.wrappedValue = Linear(oLoraRank, hidden, bias: bias)
         } else {
             self._oProj.wrappedValue = Linear(config.numAttentionHeads * config.headDim, hidden, bias: bias)
@@ -360,7 +360,7 @@ extension DeepseekV4MQA512Attention {
         if let oAProj, let oBProj, let oLoraRank {
             let groupIn = (numHeads / oGroups) * headDim
             let grouped = merged.reshaped(batch, length, oGroups, groupIn).transposed(0, 2, 1, 3)
-            let compressed = callMultiLinear(oAProj, grouped).transposed(0, 2, 1, 3).reshaped(batch, length, oLoraRank)
+            let compressed = callBasaltMultiLinear(oAProj, grouped).transposed(0, 2, 1, 3).reshaped(batch, length, oLoraRank)
             return oBProj(compressed)
         }
         guard let oProj else {

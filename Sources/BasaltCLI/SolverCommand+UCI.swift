@@ -197,7 +197,8 @@ enum SolverUCICLIHelper {
     ) throws -> (path: String, arguments: [String]) {
         let lower = spec.lowercased()
         if let family = UCIChessEngineFamily(rawValue: lower), family != .custom {
-            let discovered = UCIChessEngineRegistry.discover().first { $0.family == family }
+            let lookupFamily: UCIChessEngineFamily = (family == .maia) ? .lc0 : family
+            let discovered = UCIChessEngineRegistry.discover().first { $0.family == family || $0.family == lookupFamily }
             guard let discovered else {
                 throw ValidationError("No '\(spec)' binary found in \(UCIChessEngineRegistry.defaultSearchDirectories.joined(separator: ", "))")
             }

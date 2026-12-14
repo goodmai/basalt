@@ -26,13 +26,84 @@ from collections import Counter, defaultdict
 from typing import Any
 
 DEFAULT_DATASET = pathlib.Path(__file__).resolve().parent / "fixtures" / "hymt3_chrf_eval.jsonl"
+DEFAULT_COMPOSE_SWIFT = pathlib.Path(__file__).resolve().parent.parent / "Sources" / "BasaltCore" / "ComposeProfileCatalog+HyMT3.swift"
 DEFAULT_PAIRS = ("en-ru", "ru-en", "zh-en")
 
+GIB_BYTES = 1024.0 ** 3
+DEFAULT_24GB_EXPERT_CACHE_GIB = 10.5
+TIER_WORKING_SET_GIB = {
+    "16gb": 11.5,
+    "24gb": 17.5,
+    "32-36gb": 26.5,
+    "64gb": 48.0,
+}
+
 MODEL_CARD_CHRF = {
+    "Xylolabs/Hy-MT3-1.8B-MLX-8bit": {"zh-en": None, "overall_6dir": None},
+    "Xylolabs/Hy-MT3-7B-MLX-4bit": {"zh-en": None, "overall_6dir": None},
     "Xylolabs/Hy-MT3-30B-A3B-MLX-4bit": {"zh-en": 52.27, "overall_6dir": 43.77},
     "Xylolabs/Hy-MT3-30B-A3B-MLX-8bit": {"zh-en": 52.40, "overall_6dir": 43.91},
     "tencent/Hy-MT3-30B-A3B": {"zh-en": 52.45, "overall_6dir": 43.80},
 }
+
+_NON_EXPERT_30B_BYTES = 1_794_222_592
+HYMT3_LINE_SPECS: list[dict[str, Any]] = [
+    {
+        "variant_id": "hy-mt3-1.8b-8bit",
+        "family": "1.8B",
+        "bits": 8,
+        "model_id": "Xylolabs/Hy-MT3-1.8B-MLX-8bit",
+        "model_type": "hunyuan_v1_dense",
+        "is_moe": False,
+        "non_expert_bytes": 1_932_735_283,
+        "expert_bytes": 0,
+        "runtime_overhead_gib": 0.4,
+        "compose_profiles": [
+            {"id": "16gb-translate-hymt3-1.8b", "tier": "16gb", "peak_gb": 2.2, "expert_cache_gb": None},
+        ],
+    },
+    {
+        "variant_id": "hy-mt3-7b-4bit",
+        "family": "7B",
+        "bits": 4,
+        "model_id": "Xylolabs/Hy-MT3-7B-MLX-4bit",
+        "model_type": "hunyuan_v1_dense",
+        "is_moe": False,
+        "non_expert_bytes": 4_294_967_296,
+        "expert_bytes": 0,
+        "runtime_overhead_gib": 0.8,
+        "compose_profiles": [
+            {"id": "24gb-translate-hymt3-7b", "tier": "24gb", "peak_gb": 4.8, "expert_cache_gb": None},
+        ],
+    },
+    {
+        "variant_id": "hy-mt3-30b-a3b-4bit",
+        "family": "30B-A3B",
+        "bits": 4,
+        "model_id": "Xylolabs/Hy-MT3-30B-A3B-MLX-4bit",
+        "model_type": "hy_v3",
+        "is_moe": True,
+        "non_expert_bytes": _NON_EXPERT_30B_BYTES,
+        "expert_bytes": 17_500_000_000 - _NON_EXPERT_30B_BYTES,
+        "runtime_overhead_gib": 2.5,
+        "compose_profiles": [
+            {"id": "24gb-translate-hymt3-30b", "tier": "24gb", "peak_gb": 15.8, "expert_cache_gb": 10.5},
+            {"id": "36gb-translate-hymt3-30b", "tier": "32-36gb", "peak_gb": 18.8, "expert_cache_gb": None},
+        ],
+    },
+    {
+        "variant_id": "hy-mt3-30b-a3b-8bit",
+        "family": "30B-A3B",
+        "bits": 8,
+        "model_id": "Xylolabs/Hy-MT3-30B-A3B-MLX-8bit",
+        "model_type": "hy_v3",
+        "is_moe": True,
+        "non_expert_bytes": _NON_EXPERT_30B_BYTES,
+        "expert_bytes": 31_960_000_000 - _NON_EXPERT_30B_BYTES,
+        "runtime_overhead_gib": 2.5,
+        "compose_profiles": [],
+    },
+]
 
 
 def collapse_whitespace(text: str) -> str:
@@ -287,6 +358,151 @@ def evaluate_rows(
     return records, summary
 
 
+def compute_offline_variant_fit(spec: dict[str, Any], tier: str) -> dict[str, Any]:
+    non_exp_gib = spec["non_expert_bytes"] / GIB_BYTES
+    exp_gib = spec["expert_bytes"] / GIB_BYTES
+    total_gib = (spec["non_expert_bytes"] + spec["expert_bytes"]) / GIB_BYTES
+    overhead = spec["runtime_overhead_gib"]
+    cap = TIER_WORKING_SET_GIB[tier]
+    fits_resident = (total_gib + overhead) <= cap
+    needs_streaming = spec["is_moe"] and not fits_resident
+    cache_gib = DEFAULT_24GB_EXPERT_CACHE_GIB if needs_streaming else None
+    resident_gib = non_exp_gib + (cache_gib if cache_gib is not None else exp_gib)
+    peak_gib = resident_gib + overhead
+    fits_24gb_streamed = (
+        spec["is_moe"]
+        and non_exp_gib < 4.0
+        and (non_exp_gib + DEFAULT_24GB_EXPERT_CACHE_GIB + overhead) < 18.0
+        and (non_exp_gib + DEFAULT_24GB_EXPERT_CACHE_GIB + overhead) <= TIER_WORKING_SET_GIB["24gb"]
+    )
+    return {
+        "tier": tier,
+        "working_set_cap_gib": cap,
+        "total_gib": round(total_gib, 3),
+        "non_expert_gib": round(non_exp_gib, 3),
+        "expert_gib": round(exp_gib, 3),
+        "expert_cache_gib": cache_gib,
+        "streamed_peak_gib": round(peak_gib, 2),
+        "fits_resident": fits_resident,
+        "fits_working_set": peak_gib <= cap,
+        "fits_24gb_streamed": fits_24gb_streamed,
+    }
+
+
+def compute_offline_8bit_30b_fit() -> dict[str, Any]:
+    spec = next(s for s in HYMT3_LINE_SPECS if s["variant_id"] == "hy-mt3-30b-a3b-8bit")
+    fit_24 = compute_offline_variant_fit(spec, "24gb")
+    fit_64 = compute_offline_variant_fit(spec, "64gb")
+    return {
+        "model_id": spec["model_id"],
+        "total_gib": fit_24["total_gib"],
+        "non_expert_gib": fit_24["non_expert_gib"],
+        "experts_gib": fit_24["expert_gib"],
+        "streamed_24gb_peak_gib": fit_24["streamed_peak_gib"],
+        "fits_24gb_streamed": fit_24["fits_24gb_streamed"],
+        "fits_24gb_working_set": fit_24["fits_working_set"],
+        "fits_64gb_resident": fit_64["fits_resident"],
+    }
+
+
+def verify_compose_alignment(compose_swift_path: pathlib.Path = DEFAULT_COMPOSE_SWIFT) -> dict[str, Any]:
+    if not compose_swift_path.exists():
+        return {"compose_file_found": False, "aligned": False, "profiles": {}}
+    text = compose_swift_path.read_text(encoding="utf-8")
+    pack_consts = {
+        "hyMT3CompactPack": "Xylolabs/Hy-MT3-1.8B-MLX-8bit",
+        "hyMT37BPack": "Xylolabs/Hy-MT3-7B-MLX-4bit",
+        "hyMT330BPack": "Xylolabs/Hy-MT3-30B-A3B-MLX-4bit",
+    }
+    for const_name, expected_val in pack_consts.items():
+        if f'static let {const_name} = "{expected_val}"' not in text:
+            return {"compose_file_found": True, "aligned": False, "error": f"missing {const_name}", "profiles": {}}
+
+    pattern = re.compile(
+        r'id:\s*"([^"]+)",\s*tier:\s*\.(\w+),.*?model:\s*(\w+),\s*expertCacheGB:\s*(nil|[0-9.]+),\s*peakGB:\s*([0-9.]+)',
+        re.DOTALL,
+    )
+    tier_map = {"gb16": "16gb", "gb24": "24gb", "gb36": "32-36gb", "gb64": "64gb"}
+    parsed: dict[str, dict[str, Any]] = {}
+    for m in pattern.finditer(text):
+        pid, tier_enum, model_sym, cache_raw, peak_raw = m.groups()
+        parsed[pid] = {
+            "id": pid,
+            "tier": tier_map.get(tier_enum, tier_enum),
+            "model_id": pack_consts.get(model_sym, model_sym),
+            "expert_cache_gb": None if cache_raw == "nil" else float(cache_raw),
+            "peak_gb": float(peak_raw),
+        }
+
+    mismatches: list[str] = []
+    expected_profiles = {
+        p["id"]: {**p, "model_id": s["model_id"]}
+        for s in HYMT3_LINE_SPECS
+        for p in s["compose_profiles"]
+    }
+    for pid, exp in expected_profiles.items():
+        actual = parsed.get(pid)
+        if actual is None:
+            mismatches.append(f"missing:{pid}")
+            continue
+        for field in ("tier", "model_id", "expert_cache_gb", "peak_gb"):
+            if actual[field] != exp[field]:
+                mismatches.append(f"{pid}.{field}:{actual[field]}!={exp[field]}")
+        cap = TIER_WORKING_SET_GIB[exp["tier"]]
+        if actual["peak_gb"] > cap:
+            mismatches.append(f"{pid}.peak_gt_cap:{actual['peak_gb']}>{cap}")
+
+    return {
+        "compose_file_found": True,
+        "aligned": not mismatches and len(parsed) == len(expected_profiles),
+        "mismatches": mismatches,
+        "profiles": parsed,
+    }
+
+
+def build_line_report(input_jsons: list[pathlib.Path] | None = None) -> dict[str, Any]:
+    measured_by_model: dict[str, dict[str, Any]] = {}
+    for path in input_jsons or []:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        model_id = payload["model"]
+        measured_by_model[model_id] = payload.get("summary", {})
+
+    variants_out: list[dict[str, Any]] = []
+    for spec in HYMT3_LINE_SPECS:
+        model_id = spec["model_id"]
+        card = MODEL_CARD_CHRF.get(model_id, {})
+        summary = measured_by_model.get(model_id, {})
+        zh_en_measured = summary.get("zh-en", {}).get("basalt_chrf_pp") if summary else None
+        zh_en_ref = card.get("zh-en")
+        delta = (zh_en_measured - zh_en_ref) if (zh_en_measured is not None and zh_en_ref is not None) else None
+        tiers = {t: compute_offline_variant_fit(spec, t) for t in TIER_WORKING_SET_GIB}
+        variants_out.append({
+            "variant_id": spec["variant_id"],
+            "family": spec["family"],
+            "bits": spec["bits"],
+            "model_id": model_id,
+            "model_type": spec["model_type"],
+            "is_moe": spec["is_moe"],
+            "card_baseline": card,
+            "compose_profiles": spec["compose_profiles"],
+            "tiers": tiers,
+            "measured_chrf": {
+                pair: summary[pair]["basalt_chrf_pp"]
+                for pair in DEFAULT_PAIRS
+                if pair in summary
+            },
+            "zh_en_delta_from_card": round(delta, 4) if delta is not None else None,
+        })
+
+    return {
+        "line": "Hy-MT3",
+        "required_pairs": list(DEFAULT_PAIRS),
+        "offline_8bit_30b_fit": compute_offline_8bit_30b_fit(),
+        "compose_alignment": verify_compose_alignment(),
+        "variants": variants_out,
+    }
+
+
 def run_self_test() -> int:
     assert abs(chrf_pp_sentence("The weather is very nice today.", "The weather is very nice today.") - 100.0) < 1e-6
     assert chrf_pp_sentence("zzzz", "Сегодня утром погода ясная.") < 5.0
@@ -303,7 +519,40 @@ def run_self_test() -> int:
     assert summary["zh-en"]["basalt_chrf_pp"] > 99.9
     table = render_markdown_table("Xylolabs/Hy-MT3-30B-A3B-MLX-4bit", summary)
     assert "`en-ru`" in table and "`ru-en`" in table and "`zh-en`" in table
-    print("bench_hymt3_chrf.py self-test OK (45 curated segments across en-ru, ru-en, zh-en)")
+
+    fit_8bit = compute_offline_8bit_30b_fit()
+    assert abs(fit_8bit["total_gib"] - 29.765) < 0.005, fit_8bit
+    assert abs(fit_8bit["non_expert_gib"] - 1.671) < 0.002, fit_8bit
+    assert abs(fit_8bit["streamed_24gb_peak_gib"] - 14.67) < 0.01, fit_8bit
+    assert fit_8bit["fits_24gb_streamed"] is True and fit_8bit["fits_24gb_working_set"] is True
+    assert fit_8bit["fits_64gb_resident"] is True
+
+    compose_check = verify_compose_alignment()
+    assert compose_check["compose_file_found"] is True, compose_check
+    assert compose_check["aligned"] is True, compose_check
+
+    assert len(HYMT3_LINE_SPECS) == 4
+    assert {s["family"] for s in HYMT3_LINE_SPECS} == {"1.8B", "7B", "30B-A3B"}
+    assert MODEL_CARD_CHRF["Xylolabs/Hy-MT3-30B-A3B-MLX-4bit"]["zh-en"] == 52.27
+    assert MODEL_CARD_CHRF["Xylolabs/Hy-MT3-30B-A3B-MLX-8bit"]["zh-en"] == 52.40
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_paths: list[pathlib.Path] = []
+        for idx, spec in enumerate(HYMT3_LINE_SPECS):
+            _, var_summary = evaluate_rows(rows, spec["model_id"], lambda item: (item["reference"], 10.0 + idx, {}))
+            p = pathlib.Path(tmpdir) / f"var_{idx}.json"
+            p.write_text(json.dumps({"model": spec["model_id"], "summary": var_summary}), encoding="utf-8")
+            tmp_paths.append(p)
+        line_rep = build_line_report(tmp_paths)
+        assert len(line_rep["variants"]) == 4
+        assert line_rep["compose_alignment"]["aligned"] is True
+        v30_4 = next(v for v in line_rep["variants"] if v["variant_id"] == "hy-mt3-30b-a3b-4bit")
+        assert abs(v30_4["zh_en_delta_from_card"] - (100.0 - 52.27)) < 1e-3
+        assert v30_4["tiers"]["16gb"]["fits_working_set"] is False
+        assert v30_4["tiers"]["24gb"]["fits_working_set"] is True
+        assert v30_4["tiers"]["32-36gb"]["fits_resident"] is True
+
+    print("bench_hymt3_chrf.py self-test OK (45 curated segments, 4 Hy-MT3 variants, Compose alignment, 8-bit 30B fit)")
     return 0
 
 
@@ -321,12 +570,17 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--port", type=int, default=18920)
     parser.add_argument("--expert-cache-gb", type=float, default=None)
     parser.add_argument("--output-json", type=pathlib.Path, default=None)
+    parser.add_argument("--input-json", type=pathlib.Path, action="append", default=[])
     parser.add_argument("--fit-8bit-30b", action="store_true", help="Print 8-bit 30B-A3B fit arithmetic and exit")
+    parser.add_argument("--line-report", action="store_true", help="Print full Hy-MT3 line readiness & Compose report offline")
     parser.add_argument("--self-test", action="store_true", help="Run offline self-test with zero GPU")
     args = parser.parse_args(argv)
 
     if args.self_test:
         return run_self_test()
+    if args.line_report:
+        print(json.dumps(build_line_report(args.input_json), indent=2))
+        return 0
     if args.fit_8bit_30b:
         print(json.dumps(compute_8bit_30b_fit(), indent=2))
         return 0

@@ -107,7 +107,7 @@ public actor PlayStrategyNativeMoveSelector: PlayStrategyMoveSelector {
         )
         let uciMove = try PlayStrategyDraughtsCodec.encodeTurn(from: position, actions: actions)
         return PlayStrategyMovePlan(
-            wireMoves: [uciMove.uci],
+            wireMoves: uciMove.hopStrings,
             elapsedMs: elapsedMilliseconds(since: start),
             score: Double(score)
         )
@@ -129,7 +129,7 @@ public actor PlayStrategyNativeMoveSelector: PlayStrategyMoveSelector {
         )
         let uciMove = try PlayStrategyDraughtsCodec.encodeTurn(from: position, actions: actions)
         return PlayStrategyMovePlan(
-            wireMoves: [uciMove.uci],
+            wireMoves: uciMove.hopStrings,
             elapsedMs: elapsedMilliseconds(since: start),
             score: Double(score)
         )

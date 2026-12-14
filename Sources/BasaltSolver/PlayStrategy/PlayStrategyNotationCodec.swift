@@ -13,6 +13,16 @@ public struct PlayStrategyDraughtsUCIMove: Sendable, Equatable, Hashable {
         squares.map(Self.formatSquare).joined()
     }
 
+    public var hopStrings: [String] {
+        guard squares.count >= 2 else { return [] }
+        var hops: [String] = []
+        hops.reserveCapacity(squares.count - 1)
+        for idx in 0 ..< (squares.count - 1) {
+            hops.append(Self.formatSquare(squares[idx]) + Self.formatSquare(squares[idx + 1]))
+        }
+        return hops
+    }
+
     public init(squares: [Int], maxSquare: Int = 50) throws(PlayStrategyBotError) {
         guard squares.count >= 2 else {
             throw .invalidNotation("Draughts UCI move requires at least 2 squares")
@@ -92,6 +102,12 @@ public enum PlayStrategyDraughtsCodec {
     }
 
     public static func applyMove(_ uci: String, to position: inout Draughts100) throws(PlayStrategyBotError) {
+        if uci.contains(",") {
+            for hop in uci.split(separator: ",", omittingEmptySubsequences: true) {
+                try applyMove(String(hop), to: &position)
+            }
+            return
+        }
         let parsed = try PlayStrategyDraughtsUCIMove.parse(uci, maxSquare: 50)
         if parsed.squares.count == 2 {
             if let direct = tryApplyDirectDraughts100(from: parsed.orig, to: parsed.dest, position: position) {
@@ -172,6 +188,12 @@ public enum PlayStrategyDraughtsCodec {
 
 extension PlayStrategyDraughtsCodec {
     public static func applyMove(_ uci: String, to position: inout Checkers) throws(PlayStrategyBotError) {
+        if uci.contains(",") {
+            for hop in uci.split(separator: ",", omittingEmptySubsequences: true) {
+                try applyMove(String(hop), to: &position)
+            }
+            return
+        }
         let parsed = try PlayStrategyDraughtsUCIMove.parse(uci, maxSquare: 32)
         if parsed.squares.count == 2 {
             if let direct = tryApplyDirectCheckers(from: parsed.orig, to: parsed.dest, position: position) {
@@ -305,7 +327,7 @@ extension PlayStrategyDraughtsCodec {
     private static func tryApplyDirectDraughts100(from: Int, to: Int, position: Draughts100) -> Draughts100? {
         guard let action = matchingDraughts100Action(from: from, to: to, in: position) else { return nil }
         var copy = position
-        guard let step = try? copy.step(action), step.sideToMoveChanged else { return nil }
+        guard (try? copy.step(action)) != nil else { return nil }
         return copy
     }
 
@@ -330,7 +352,7 @@ extension PlayStrategyDraughtsCodec {
     private static func tryApplyDirectCheckers(from: Int, to: Int, position: Checkers) -> Checkers? {
         guard let action = matchingCheckersAction(from: from, to: to, in: position) else { return nil }
         var copy = position
-        guard let step = try? copy.step(action), step.sideToMoveChanged else { return nil }
+        guard (try? copy.step(action)) != nil else { return nil }
         return copy
     }
 

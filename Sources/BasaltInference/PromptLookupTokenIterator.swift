@@ -332,15 +332,14 @@ struct RecurrentCheckpoint {
 private extension PromptLookupTokenIterator {
     mutating func speculate(_ plan: WSCDraftPlan) {
         let draft = plan.tokens
-        let storage = stagesRounds ? KVCacheStorage(cache) : nil
-        let round = storage?.beginRound(maximumPositions: draft.count + 1)
-        if stagesRounds && round == nil { emitFallbackStep(); return }
+        let roundAdapter = stagesRounds ? BasaltCacheRoundAdapter(cache, maximumPositions: draft.count + 1) : nil
+        if stagesRounds && roundAdapter == nil { emitFallbackStep(); return }
         let fed = DecodeHookPipeline.prefetchDraft(&processor, last: history[history.count - 1], draft: draft)
         let savedState = state
-        let recurrentCheckpoints = storage == nil
+        let recurrentCheckpoints = roundAdapter == nil
             ? cache.compactMap { $0 as? ArraysCache }.map(RecurrentCheckpoint.init)
             : []
-        let logits = forward(LMInput.Text(tokens: MLXArray(fed.map(Int32.init))), through: round?.caches)
+        let logits = forward(LMInput.Text(tokens: MLXArray(fed.map(Int32.init))), through: roundAdapter?.caches)
             .logits[0, 0..., 0...]
 
         let emitted: [Int]
@@ -362,15 +361,14 @@ private extension PromptLookupTokenIterator {
         let replays = !recurrentCheckpoints.isEmpty && acceptedDrafts < draft.count
         if acceptedDrafts < draft.count { state = savedState }
         commitSpeculatedCache(
-            storage: storage, round: round, checkpoints: recurrentCheckpoints,
+            roundAdapter: roundAdapter, checkpoints: recurrentCheckpoints,
             fed: fed, emitted: emitted, draftCount: draft.count)
         recordSpeculatedRound(
             plan: plan, fedCount: fed.count, emitted: emitted, matchedDrafts: matchedDrafts, replayed: replays)
     }
 
     mutating func commitSpeculatedCache(
-        storage: KVCacheStorage?,
-        round: KVCacheRound?,
+        roundAdapter: BasaltCacheRoundAdapter?,
         checkpoints: [RecurrentCheckpoint],
         fed: [Int],
         emitted: [Int],
@@ -378,8 +376,8 @@ private extension PromptLookupTokenIterator {
     ) {
         let acceptedDrafts = emitted.count - 1
         let replays = !checkpoints.isEmpty && acceptedDrafts < draftCount
-        if let storage, let round {
-            storage.commit(round, retaining: acceptedDrafts + 1)
+        if let roundAdapter {
+            roundAdapter.commit(retaining: acceptedDrafts + 1)
         } else if checkpoints.isEmpty {
             trimPromptCache(cache, numTokens: draftCount - acceptedDrafts)
         } else if replays {
@@ -483,10 +481,7 @@ extension PromptLookupTokenIterator {
 
     static func stagesRounds(_ cache: [KVCache]) -> Bool {
         guard cache.contains(where: { $0 is RotatingKVCache }), !cache.contains(where: { $0 is FastWeightLayerCache }) else { return false }
-        let storage = KVCacheStorage(cache)
-        guard let round = storage.beginRound(maximumPositions: draftLimit + 1) else { return false }
-        storage.rollback(round)
-        return true
+        return BasaltCacheRoundAdapter.canStageRounds(cache, maximumPositions: draftLimit + 1)
     }
 
     static func isReplayableHybrid(_ cache: [KVCache]) -> Bool {

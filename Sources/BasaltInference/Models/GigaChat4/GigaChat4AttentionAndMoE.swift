@@ -26,7 +26,7 @@ package enum GigaChat4ProbeHelper {
 
 package final class GigaChat4MLAAttention: Module {
     let layerIdx: Int
-    let mla: MLAConfig
+    let mla: BasaltMLAConfig
     let numHeads: Int
     let qLoraRank: Int?
     let kvLoraRank: Int
@@ -59,7 +59,7 @@ package final class GigaChat4MLAAttention: Module {
         self.vHeadDim = config.vHeadDim
         self.qHeadDim = config.qkHeadDim
         let ropeScaling = Self.mlxRoPEScaling(config.ropeScaling)
-        self.mla = MLAConfig(
+        self.mla = BasaltMLAConfig(
             heads: numHeads,
             kvLoraRank: kvLoraRank,
             qkNopeHeadDim: qkNopeHeadDim,
@@ -78,8 +78,8 @@ package final class GigaChat4MLAAttention: Module {
         }
         self._kvAProjWithMqa.wrappedValue = Linear(hidden, kvLoraRank + qkRopeHeadDim, bias: bias)
         self._kvALayerNorm.wrappedValue = RMSNorm(dimensions: kvLoraRank, eps: config.rmsNormEps)
-        self._embedQ.wrappedValue = MultiLinear(inputDims: qkNopeHeadDim, outputDims: kvLoraRank, numHeads: numHeads)
-        self._unembedOut.wrappedValue = MultiLinear(inputDims: kvLoraRank, outputDims: vHeadDim, numHeads: numHeads)
+        self._embedQ.wrappedValue = BasaltMultiLinear(inputDims: qkNopeHeadDim, outputDims: kvLoraRank, numHeads: numHeads)
+        self._unembedOut.wrappedValue = BasaltMultiLinear(inputDims: kvLoraRank, outputDims: vHeadDim, numHeads: numHeads)
         if config.attentionGate {
             self._gProj.wrappedValue = Linear(hidden, numHeads * vHeadDim, bias: false)
         }
@@ -93,7 +93,7 @@ package final class GigaChat4MLAAttention: Module {
         )
     }
 
-    package var projections: MLAProjections {
+    package var projections: BasaltMLAProjections {
         if let kvBProj { return .combined(kvBProj) }
         guard let embedQ, let unembedOut else {
             preconditionFailure("GigaChat4MLAAttention missing MLA output projections")
@@ -170,7 +170,7 @@ package final class GigaChat4MLAAttention: Module {
         return (kvLatent, applyRotaryPosition(rope, to: kPeRaw, offset: offset))
     }
 
-    private func checkedProjections() -> MLAProjections {
+    private func checkedProjections() -> BasaltMLAProjections {
         let current = projections
         if let kvBProj, validatedKvBProj === kvBProj { return current }
         do {

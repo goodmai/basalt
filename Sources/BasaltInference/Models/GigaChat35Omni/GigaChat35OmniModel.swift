@@ -71,7 +71,7 @@ package final class GigaChat35RMSNormGated: Module {
 
 package final class GigaChat35MLAAttention: Module {
     let layerIdx: Int
-    let mla: MLAConfig
+    let mla: BasaltMLAConfig
     let numHeads: Int
     let kvLoraRank: Int
     let qkNopeHeadDim: Int
@@ -100,7 +100,7 @@ package final class GigaChat35MLAAttention: Module {
         self.qkNopeHeadDim = config.qkNopeHeadDim; self.qkRopeHeadDim = config.qkRopeHeadDim
         self.vHeadDim = config.vHeadDim; self.qHeadDim = config.qkHeadDim
         let ropeScaling = Self.mlxRoPEScaling(config.ropeScaling)
-        self.mla = MLAConfig(
+        self.mla = BasaltMLAConfig(
             heads: numHeads, kvLoraRank: kvLoraRank, qkNopeHeadDim: qkNopeHeadDim,
             qkRopeHeadDim: qkRopeHeadDim, vHeadDim: vHeadDim, ropeScaling: ropeScaling
         )
@@ -114,8 +114,8 @@ package final class GigaChat35MLAAttention: Module {
         }
         self._kvAProjWithMqa.wrappedValue = Linear(hidden, kvLoraRank + qkRopeHeadDim, bias: bias)
         self._kvALayerNorm.wrappedValue = GigaChat35Norm(dimensions: kvLoraRank, config: config, scale: config.alphaKV)
-        self._embedQ.wrappedValue = MultiLinear(inputDims: qkNopeHeadDim, outputDims: kvLoraRank, numHeads: numHeads)
-        self._unembedOut.wrappedValue = MultiLinear(inputDims: kvLoraRank, outputDims: vHeadDim, numHeads: numHeads)
+        self._embedQ.wrappedValue = BasaltMultiLinear(inputDims: qkNopeHeadDim, outputDims: kvLoraRank, numHeads: numHeads)
+        self._unembedOut.wrappedValue = BasaltMultiLinear(inputDims: kvLoraRank, outputDims: vHeadDim, numHeads: numHeads)
         if config.gatedAttention { self._gateProj.wrappedValue = Linear(hidden, numHeads * vHeadDim, bias: false) }
         self._oProj.wrappedValue = Linear(numHeads * vHeadDim, hidden, bias: bias)
         if let topK = config.indexTopK {
@@ -132,7 +132,7 @@ package final class GigaChat35MLAAttention: Module {
         )
     }
 
-    package var projections: MLAProjections {
+    package var projections: BasaltMLAProjections {
         if let kvBProj { return .combined(kvBProj) }
         guard let embedQ, let unembedOut else { preconditionFailure("GigaChat35MLAAttention missing MLA output projections") }
         return .perHead(embedQ: embedQ, unembedOut: unembedOut)
@@ -197,7 +197,7 @@ package final class GigaChat35MLAAttention: Module {
         return (kvLatent, applyRotaryPosition(rope, to: kPeRaw, offset: offset))
     }
 
-    private func checkedProjections() -> MLAProjections {
+    private func checkedProjections() -> BasaltMLAProjections {
         let current = projections
         if let kvBProj, validatedKvBProj === kvBProj { return current }
         do { try current.validate(mla, context: "gigachat3_5") } catch { preconditionFailure("\(error)") }
@@ -225,7 +225,7 @@ private struct MLAAttendContext {
     let mask: MLXFast.ScaledDotProductAttentionMaskMode
     let prevOffset: Int
     let cache: KVCache?
-    let projections: MLAProjections
+    let projections: BasaltMLAProjections
 }
 
 package final class GigaChat35LinearAttention: Module {
