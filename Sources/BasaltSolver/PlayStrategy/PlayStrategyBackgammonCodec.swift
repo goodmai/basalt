@@ -83,22 +83,34 @@ public enum PlayStrategyBackgammonCodec {
 
     public static func encodeTurn(
         _ move: BackgammonTurnMove,
-        sideToMove: BackgammonPlayer
+        sideToMove: BackgammonPlayer,
+        appendEndTurn: Bool = true
     ) throws(PlayStrategyBotError) -> [PlayStrategyBackgammonAction] {
         var actions: [PlayStrategyBackgammonAction] = []
-        actions.reserveCapacity(move.steps.count + 1)
+        actions.reserveCapacity(move.steps.count + (appendEndTurn ? 1 : 0))
         for step in move.steps {
             actions.append(try encodeStep(step, sideToMove: sideToMove))
         }
-        actions.append(.endTurn)
+        if appendEndTurn {
+            actions.append(.endTurn)
+        }
         return actions
     }
 
     public static func encodeWireMoves(
         _ move: BackgammonTurnMove,
-        sideToMove: BackgammonPlayer
+        sideToMove: BackgammonPlayer,
+        appendEndTurn: Bool = true
     ) throws(PlayStrategyBotError) -> [String] {
-        try encodeTurn(move, sideToMove: sideToMove).map(\.uci)
+        try encodeTurn(move, sideToMove: sideToMove, appendEndTurn: appendEndTurn).map(\.uci)
+    }
+
+    public static func finishesGame(
+        _ move: BackgammonTurnMove,
+        from env: BackgammonNardeEnv
+    ) -> Bool {
+        let lifts = move.steps.reduce(0) { $0 + ($1.to == 0 ? 1 : 0) }
+        return Int(env.ownBorneOff) + lifts >= Int(BackgammonNardeEnv.checkersPerSide)
     }
 
     public static func reconstruct(
@@ -109,10 +121,12 @@ public enum PlayStrategyBackgammonCodec {
         let startEnv = try initialPosition(variant: variant, initialFen: initialFen)
         var state = PlayStrategyBackgammonReplayState(env: startEnv)
         for raw in moves {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            let action = try PlayStrategyBackgammonAction.parse(trimmed)
-            try apply(action, to: &state)
+            for part in raw.split(separator: ",", omittingEmptySubsequences: true) {
+                let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                let action = try PlayStrategyBackgammonAction.parse(trimmed)
+                try apply(action, to: &state)
+            }
         }
         return state
     }
@@ -170,7 +184,10 @@ extension PlayStrategyBackgammonCodec {
                 let result = BackgammonExpectiminimax.search(
                     position: state.env, roll: roll, config: config, table: &table
                 )
-                return try encodeWireMoves(result.bestMove, sideToMove: state.env.sideToMove)
+                let endsGame = finishesGame(result.bestMove, from: state.env)
+                return try encodeWireMoves(
+                    result.bestMove, sideToMove: state.env.sideToMove, appendEndTurn: !endsGame
+                )
             }
             return try completePartialTurn(
                 turnStart: state.turnStartEnv,
@@ -208,7 +225,9 @@ extension PlayStrategyBackgammonCodec {
         for step in suffix {
             out.append(try encodeStep(step, sideToMove: sideToMove).uci)
         }
-        out.append("endturn")
+        if !finishesGame(best.move, from: turnStart) {
+            out.append("endturn")
+        }
         return out
     }
 

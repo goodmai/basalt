@@ -41,7 +41,8 @@ extension PlayStrategyBackgammonCodec {
         guard whiteBoard <= 15 && blackBoard <= 15 else {
             throw .invalidPosition("Backgammon FEN exceeds 15 checkers per side")
         }
-        let side: BackgammonPlayer = (fields.count >= 2 && fields[1].lowercased() == "b") ? .black : .white
+        let sideToken = fields.dropFirst().first { let token = $0.lowercased(); return token == "w" || token == "b" }?.lowercased()
+        let side: BackgammonPlayer = (sideToken == "b") ? .black : .white
         let cube = fields.count >= 4 ? (Int(fields[3]) ?? 1) : 1
         let counts = BackgammonBoardCounts(
             ownBar: whiteBar, oppBar: blackBar,

@@ -288,6 +288,22 @@ public struct BackgammonSearchResult: Sendable, Codable, Equatable {
     public let nodesEvaluated: Int
     public let ttHits: Int
     public let candidatesConsidered: Int
+
+    public init(
+        bestMove: BackgammonTurnMove,
+        expectedEquity: Double,
+        leafEstimate: BackgammonEquityEstimate,
+        nodesEvaluated: Int,
+        ttHits: Int,
+        candidatesConsidered: Int
+    ) {
+        self.bestMove = bestMove
+        self.expectedEquity = expectedEquity
+        self.leafEstimate = leafEstimate
+        self.nodesEvaluated = nodesEvaluated
+        self.ttHits = ttHits
+        self.candidatesConsidered = candidatesConsidered
+    }
 }
 
 public enum BackgammonExpectiminimax {

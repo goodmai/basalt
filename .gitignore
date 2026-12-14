@@ -143,4 +143,5 @@ posts/
 .basalt/metal-boost-memory.jsonl
 .basalt/lichess-games.jsonl
 .basalt/lichess-*
+.basalt/playstrategy-*
 .basalt/math-repos-watch.json
