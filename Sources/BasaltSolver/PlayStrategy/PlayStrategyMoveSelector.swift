@@ -55,8 +55,8 @@ public struct PlayStrategySolverOptions: Sendable, Equatable {
     public var draughtsNNUE: DraughtsNNUE?
 
     public init(
-        draughtsMaxDepth: Int = 12,
-        draughtsTimeLimitMs: Int = 250,
+        draughtsMaxDepth: Int = 18,
+        draughtsTimeLimitMs: Int = 1500,
         backgammonPlies: Int = 2,
         draughtsNNUE: DraughtsNNUE? = nil
     ) {
@@ -102,7 +102,7 @@ public actor PlayStrategyNativeMoveSelector: PlayStrategyMoveSelector {
             moves: request.state.moveList
         )
         guard position.outcome == .ongoing, position.firstPlayerToMove == request.botIsWhite else { return nil }
-        var table = draughtsTables.removeValue(forKey: request.gameId) ?? DraughtsTranspositionTable()
+        var table = draughtsTables.removeValue(forKey: request.gameId) ?? DraughtsTranspositionTable(capacity: 1 << 19)
         defer { draughtsTables[request.gameId] = table }
         let searchCfg = makeDraughtsSearchConfig(for: request)
         let (actions, score) = try collectDraughts100Turn(
@@ -124,7 +124,7 @@ public actor PlayStrategyNativeMoveSelector: PlayStrategyMoveSelector {
             blackMovesFirst: true
         )
         guard position.outcome == .ongoing, position.firstPlayerToMove == request.botIsWhite else { return nil }
-        var table = draughtsTables.removeValue(forKey: request.gameId) ?? DraughtsTranspositionTable()
+        var table = draughtsTables.removeValue(forKey: request.gameId) ?? DraughtsTranspositionTable(capacity: 1 << 19)
         defer { draughtsTables[request.gameId] = table }
         let searchCfg = makeDraughtsSearchConfig(for: request)
         let (actions, score) = try collectCheckersTurn(
@@ -214,7 +214,7 @@ public actor PlayStrategyNativeMoveSelector: PlayStrategyMoveSelector {
         let remainingMs = request.botIsWhite ? request.state.whiteTimeMs : request.state.blackTimeMs
         let incMs = request.botIsWhite ? request.state.whiteIncMs : request.state.blackIncMs
         let boards = max(1, request.activeGameCount)
-        let dynamicBudget = max(25, (remainingMs / 35 + incMs / 2) / boards)
+        let dynamicBudget = max(40, (remainingMs / 30 + (incMs * 2) / 3) / boards)
         let budgetMs = min(options.draughtsTimeLimitMs, dynamicBudget)
         return DraughtsSearchConfig(
             maxDepth: options.draughtsMaxDepth,

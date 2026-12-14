@@ -122,7 +122,7 @@ private struct DraughtsSearchState<Board: DraughtsSearchBoard> {
     let config: DraughtsSearchConfig
     let deadline: ContinuousClock.Instant
     let historyHashes: [UInt64]
-    let staticEvaluator: (@Sendable (Board) -> Int)?
+    var incrementalNNUE: DraughtsIncrementalNNUE?
     var nodes = 0
     var stopped = false
     var allowStop = false
@@ -137,12 +137,12 @@ private struct DraughtsSearchState<Board: DraughtsSearchBoard> {
         config: DraughtsSearchConfig,
         deadline: ContinuousClock.Instant,
         historyHashes: [UInt64],
-        staticEvaluator: (@Sendable (Board) -> Int)? = nil
+        variantNNUE: DraughtsVariantNNUE? = nil
     ) {
         self.config = config
         self.deadline = deadline
         self.historyHashes = historyHashes
-        self.staticEvaluator = staticEvaluator
+        self.incrementalNNUE = variantNNUE.map { DraughtsIncrementalNNUE(variant: $0, maxPly: Self.maxPly) }
         self.historyTable = [Int32](repeating: 0, count: Board.actionSpaceSize)
     }
 
@@ -153,6 +153,7 @@ private struct DraughtsSearchState<Board: DraughtsSearchBoard> {
         guard position.outcome == .ongoing, rootMoves.count > 0 else {
             return DraughtsSearchResult(bestAction: nil, score: 0, depth: 0, nodes: 0, elapsedSeconds: 0)
         }
+        incrementalNNUE?.setRoot(position.nnuePlanes)
         table.newSearch()
         var bestAction = Int(rootMoves.actions[0])
         var bestScore = 0
@@ -220,7 +221,7 @@ private struct DraughtsSearchState<Board: DraughtsSearchBoard> {
         if position.outcome == .draw { return 0 }
         let repHash = position.repetitionHash
         if ply > 0, !position.isMidCaptureChain, isRepetition(repHash: repHash, ply: ply) { return 0 }
-        if ply >= Self.maxPly - 1 { return evaluateLeaf(position) }
+        if ply >= Self.maxPly - 1 { return evaluateLeaf(position, ply: ply) }
         if depth <= 0 {
             return quiescence(
                 position: position, qDepth: config.quiescenceDepth, ply: ply, alpha: alpha, beta: beta)
@@ -229,6 +230,9 @@ private struct DraughtsSearchState<Board: DraughtsSearchBoard> {
         let key = position.positionHash
         let probe = table.probe(key: key, depth: depth, ply: ply, alpha: alpha, beta: beta)
         if ply > 0, probe.usable { return probe.score }
+        if let pruned = tryStaticPruning(position: position, depth: depth, ply: ply, alpha: alpha, beta: beta) {
+            return pruned
+        }
 
         var moves = DraughtsMoveBuffer()
         moves.populate(from: position.legalMask, wordCount: Board.maskWordCount)
@@ -285,6 +289,11 @@ extension DraughtsSearchState {
     ) -> Int {
         var next = position
         guard let step = try? next.step(child.action) else { return -Self.infinity }
+        if incrementalNNUE != nil {
+            incrementalNNUE?.pushChild(
+                ply: child.ply, from: position.nnuePlanes, to: next.nnuePlanes, sideToMoveChanged: step.sideToMoveChanged
+            )
+        }
         if !step.sideToMoveChanged {
             return searchNode(
                 position: next, depth: child.depth, ply: child.ply + 1,
@@ -336,17 +345,17 @@ extension DraughtsSearchState {
         if stopped { return 0 }
         if position.outcome == .sideToMoveLost { return -Self.winScore + ply }
         if position.outcome == .draw { return 0 }
-        if ply >= Self.maxPly - 1 { return evaluateLeaf(position) }
+        if ply >= Self.maxPly - 1 { return evaluateLeaf(position, ply: ply) }
 
         let forcedCapture = position.hasAnyCapture()
         var low = alpha
         if !forcedCapture {
-            let standPat = evaluateLeaf(position)
+            let standPat = evaluateLeaf(position, ply: ply)
             if standPat >= beta { return beta }
             if standPat > low { low = standPat }
             if qDepth <= 0 || !position.hasQuietPromotionCandidate { return low }
         } else if qDepth <= 0 && !position.isMidCaptureChain {
-            return evaluateLeaf(position)
+            return evaluateLeaf(position, ply: ply)
         }
 
         var moves = DraughtsMoveBuffer()
@@ -370,6 +379,12 @@ extension DraughtsSearchState {
             if !forcedCapture && !position.isTactical(action) { continue }
             var next = position
             guard let step = try? next.step(action) else { continue }
+            if incrementalNNUE != nil {
+                incrementalNNUE?.pushChild(
+                    ply: frame.ply, from: position.nnuePlanes, to: next.nnuePlanes,
+                    sideToMoveChanged: step.sideToMoveChanged
+                )
+            }
             let score = step.sideToMoveChanged
                 ? -quiescence(position: next, qDepth: frame.depth - 1, ply: frame.ply + 1, alpha: -frame.beta, beta: -currentLow)
                 : quiescence(position: next, qDepth: frame.depth, ply: frame.ply + 1, alpha: currentLow, beta: frame.beta)
@@ -390,8 +405,10 @@ extension DraughtsSearchState {
             let action = Int(moves.actions[idx])
             if action == ttAction {
                 moves.scores[idx] = 1_000_000
+            } else if position.isCaptureAction(action) {
+                moves.scores[idx] = 600_000 + historyTable[action]
             } else if position.isTactical(action) {
-                moves.scores[idx] = 500_000 + historyTable[action]
+                moves.scores[idx] = 520_000 + historyTable[action]
             } else if action == k1 {
                 moves.scores[idx] = 400_000
             } else if action == k2 {
@@ -438,9 +455,33 @@ extension DraughtsSearchState {
         return Double(c.seconds) + Double(c.attoseconds) * 1e-18
     }
 
-    private func evaluateLeaf(_ position: Board) -> Int {
-        if let staticEvaluator { return staticEvaluator(position) }
+    private func evaluateLeaf(_ position: Board, ply: Int) -> Int {
+        if let incrementalNNUE { return incrementalNNUE.evaluate(ply: ply, planes: position.nnuePlanes) }
         return position.staticEvaluate()
+    }
+
+    private mutating func tryStaticPruning(
+        position: Board,
+        depth: Int,
+        ply: Int,
+        alpha: Int,
+        beta: Int
+    ) -> Int? {
+        guard beta - alpha == 1,
+              ply > 0,
+              depth <= 4,
+              !position.isMidCaptureChain,
+              !position.hasAnyCapture(),
+              abs(beta) < Self.winThreshold
+        else { return nil }
+        let staticEval = evaluateLeaf(position, ply: ply)
+        if staticEval - 95 * depth >= beta { return staticEval }
+        if depth == 1, staticEval + 180 <= alpha {
+            let qScore = quiescence(
+                position: position, qDepth: config.quiescenceDepth, ply: ply, alpha: alpha, beta: beta)
+            if stopped || qScore <= alpha { return qScore }
+        }
+        return nil
     }
 }
 
@@ -453,13 +494,8 @@ public enum DraughtsDeepSearch {
         nnue: DraughtsNNUE? = nil
     ) -> DraughtsSearchResult {
         let deadline = ContinuousClock.now.advanced(by: config.timeLimit)
-        let evalFn: (@Sendable (Draughts100) -> Int)? = if let nnue {
-            { pos in nnue.evaluate(pos) }
-        } else {
-            nil
-        }
         var state = DraughtsSearchState<Draughts100>(
-            config: config, deadline: deadline, historyHashes: historyHashes, staticEvaluator: evalFn)
+            config: config, deadline: deadline, historyHashes: historyHashes, variantNNUE: nnue?.draughts100)
         return state.run(position: position, table: &table)
     }
 
@@ -481,13 +517,8 @@ public enum DraughtsDeepSearch {
         nnue: DraughtsNNUE? = nil
     ) -> DraughtsSearchResult {
         let deadline = ContinuousClock.now.advanced(by: config.timeLimit)
-        let evalFn: (@Sendable (Checkers) -> Int)? = if let nnue {
-            { pos in nnue.evaluate(pos) }
-        } else {
-            nil
-        }
         var state = DraughtsSearchState<Checkers>(
-            config: config, deadline: deadline, historyHashes: historyHashes, staticEvaluator: evalFn)
+            config: config, deadline: deadline, historyHashes: historyHashes, variantNNUE: nnue?.checkers)
         return state.run(position: position, table: &table)
     }
 

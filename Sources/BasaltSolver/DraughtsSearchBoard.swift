@@ -9,6 +9,7 @@ protocol DraughtsSearchBoard: Sendable {
     var hasQuietPromotionCandidate: Bool { get }
     var positionHash: UInt64 { get }
     var repetitionHash: UInt64 { get }
+    var nnuePlanes: DraughtsBoardPlanes { get }
     func hasAnyCapture() -> Bool
     func isTactical(_ action: Int) -> Bool
     func isCaptureAction(_ action: Int) -> Bool
@@ -23,6 +24,7 @@ extension Draughts100: DraughtsSearchBoard {
     var hasQuietPromotionCandidate: Bool { (ownMen & (UInt64(0b11111) << 40)) != 0 }
     var positionHash: UInt64 { DraughtsPositionHash.hash(draughts100: self) }
     var repetitionHash: UInt64 { DraughtsPositionHash.repetitionHash(draughts100: self) }
+    var nnuePlanes: DraughtsBoardPlanes { DraughtsBoardPlanes(self) }
 
     func hasAnyCapture() -> Bool {
         if activeCaptureSquare >= 0 { return true }
@@ -90,6 +92,7 @@ extension Checkers: DraughtsSearchBoard {
     var hasQuietPromotionCandidate: Bool { (ownMen & 0x0F00_0000) != 0 }
     var positionHash: UInt64 { DraughtsPositionHash.hash(checkers: self) }
     var repetitionHash: UInt64 { DraughtsPositionHash.repetitionHash(checkers: self) }
+    var nnuePlanes: DraughtsBoardPlanes { DraughtsBoardPlanes(self) }
 
     func hasAnyCapture() -> Bool {
         if activeJumpSquare >= 0 { return true }
