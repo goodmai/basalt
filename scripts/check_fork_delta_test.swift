@@ -93,4 +93,89 @@ expect(
         && regressedRun.output.contains("directModelContextUserInfo"),
     "detects all 4 absorbed-symbol regressions", regressedRun.output)
 
+let prAbsorbedDir = makeFixture(
+    packageSwift: forkPkg,
+    files: [
+        "Sources/BasaltInference/ForkConvergence/BasaltEvalAndTraceSeam.swift": """
+        import MLXLMCommon
+        protocol BasaltUntracedModuleMarker: UntracedModule {}
+        """,
+        "Sources/BasaltInference/ForkConvergence/BasaltMLAShim.swift": """
+        import MLXLMCommon
+        struct BasaltMLAShim { let cfg: MLAConfig? = nil }
+        """,
+        "Sources/BasaltInference/ForkConvergence/BasaltCacheRoundAdapter.swift": """
+        import MLXLMCommon
+        struct BasaltCacheRoundAdapter { let storage: KVCacheStorage? = nil }
+        """,
+        "Sources/BasaltInference/Runner.swift": """
+        import MLXLMCommon
+        final class Runner: BasaltUntracedModuleMarker {}
+        func run(_ c: ModelContainer) async { _ = await c.performEvaluating(nonSendable: ()) { _, _ in 1 } }
+        """,
+    ]
+)
+defer { try? FileManager.default.removeItem(at: prAbsorbedDir) }
+
+let prAbsorbedDefault = shell(["swift", scriptPath, "--root", prAbsorbedDir.path], in: prAbsorbedDir)
+expect(prAbsorbedDefault.status == 0, "I6/I7 ForkConvergence shims do not break default mode", prAbsorbedDefault.output)
+
+let prAbsorbedJSON = shell(["swift", scriptPath, "--root", prAbsorbedDir.path, "--pr-readiness", "--json"], in: prAbsorbedDir)
+let prAbsorbedData = Data(prAbsorbedJSON.output.utf8)
+let prAbsorbedObj = (try? JSONSerialization.jsonObject(with: prAbsorbedData) as? [String: Any]) ?? [:]
+let shimsObj = (prAbsorbedObj["forkConvergenceShims"] as? [String: Any]) ?? [:]
+let bucketsList = (prAbsorbedObj["prBuckets"] as? [[String: Any]]) ?? []
+let mlaBucket = bucketsList.first { ($0["id"] as? String) == "mla-shared-helpers" } ?? [:]
+let kvRoundBucket = bucketsList.first { ($0["id"] as? String) == "kv-public-rounds" } ?? [:]
+let evalBucket = bucketsList.first { ($0["id"] as? String) == "eval-serialization" } ?? [:]
+let unmapped = (prAbsorbedObj["unmappedBlockerRules"] as? [String]) ?? ["missing"]
+expect(
+    prAbsorbedJSON.status == 0
+        && (shimsObj["hasMLAShim"] as? Bool) == true
+        && (shimsObj["hasCacheRoundAdapter"] as? Bool) == true
+        && (shimsObj["hasEvalAndTraceSeam"] as? Bool) == true
+        && unmapped.isEmpty
+        && (mlaBucket["status"] as? String) == "ready"
+        && (mlaBucket["nonShimMatchCount"] as? Int) == 0
+        && (kvRoundBucket["status"] as? String) == "ready"
+        && (kvRoundBucket["nonShimMatchCount"] as? Int) == 0
+        && (evalBucket["status"] as? String) == "ready"
+        && (evalBucket["nonShimMatchCount"] as? Int) == 1,
+    "--pr-readiness --json reports shim awareness, zero unmapped rules, and ready MLA/CacheRound buckets when non-shim hits are 0",
+    prAbsorbedJSON.output)
+
+let prPartialMLADir = makeFixture(
+    packageSwift: forkPkg,
+    files: [
+        "Sources/BasaltInference/ForkConvergence/BasaltMLAShim.swift": "import MLXLMCommon\nstruct BasaltMLAShim {}\n",
+        "Sources/BasaltInference/Models/DeepseekV3/Caller.swift": "import MLXLMCommon\nlet cfg: MLAConfig? = nil\n",
+    ]
+)
+defer { try? FileManager.default.removeItem(at: prPartialMLADir) }
+
+let prPartialRun = shell(["swift", scriptPath, "--root", prPartialMLADir.path, "--pr-readiness", "--json"], in: prPartialMLADir)
+let prPartialObj = (try? JSONSerialization.jsonObject(with: Data(prPartialRun.output.utf8)) as? [String: Any]) ?? [:]
+let prPartialBuckets = (prPartialObj["prBuckets"] as? [[String: Any]]) ?? []
+let partialMla = prPartialBuckets.first { ($0["id"] as? String) == "mla-shared-helpers" } ?? [:]
+expect(
+    prPartialRun.status == 0
+        && (partialMla["status"] as? String) == "blocked"
+        && (partialMla["nonShimFileCount"] as? Int) == 1
+        && (partialMla["nonShimMatchCount"] as? Int) == 1,
+    "--pr-readiness keeps mla-shared-helpers blocked when non-shim Basalt callers still reference MLAConfig",
+    prPartialRun.output)
+
+let prHumanRun = shell(["swift", scriptPath, "--root", prAbsorbedDir.path, "--pr-readiness"], in: prAbsorbedDir)
+expect(
+    prHumanRun.status == 0
+        && prHumanRun.output.contains("Upstream PR Readiness")
+        && prHumanRun.output.contains("[READY]")
+        && prHumanRun.output.contains("[BLOCKED]")
+        && prHumanRun.output.contains("Libraries/MLXLMCommon/CompiledTrace.swift"),
+    "--pr-readiness human output summarizes ready/blocked buckets and upstream target files",
+    prHumanRun.output)
+
+let prStrictFail = shell(["swift", scriptPath, "--root", prAbsorbedDir.path, "--pr-readiness", "--require-upstream-package"], in: prAbsorbedDir)
+expect(prStrictFail.status == 1, "--pr-readiness --require-upstream-package fails while Package.swift pins fork", prStrictFail.output)
+
 exit(failures == 0 ? 0 : 1)
