@@ -15,7 +15,7 @@ extension MACaQRefiner {
         let startClock = ContinuousClock.now
         let root = student as Module
         root.train(false)
-        let blockGroups = groupedBlocks(
+        let blockGroups = groupedBlockKeys(
             in: root, stepSize: config.blockGroupSize, maxHessianBytes: config.maxHessianBytes)
         let calTokens = calibrationTokenBatches.reduce(0) { $0 + $1.count }
         var (refinedCount, totalFlips) = (0, 0)
@@ -28,8 +28,10 @@ extension MACaQRefiner {
                 model: student, root: root,
                 targets: BlockTargets(linears: targets.linears, switches: targets.switches),
                 batches: calibrationTokenBatches, maxSwitchRows: config.maxSwitchSamples)
+            var hCache = MACaQHessianCache(boxes: captured.linear, targets: targets.linears)
             for item in targets.linears {
-                guard let rawH = captured.linear[item.groupKey],
+                defer { hCache.release(item) }
+                guard let rawH = hCache.resolve(for: item),
                       let targetW = try teacherWeight(item.path) else { continue }
                 if let res = try refineLinearTarget(item, targetW: targetW, rawH: rawH, config: config, root: root) {
                     refinedCount += 1
@@ -60,12 +62,12 @@ extension MACaQRefiner {
     }
 
     private static func collectRefinableTargets(
-        _ root: Module, blocks: Set<Int>
+        _ root: Module, blocks: Set<String>
     ) -> (linears: [LinearEntry], switches: [SwitchEntry]) {
         var linears: [LinearEntry] = []
         var switches: [SwitchEntry] = []
         for (path, mod) in root.namedModules() {
-            guard let bIdx = PVTuner.textBlockIndex(path), blocks.contains(bIdx), !isExcludedTargetPath(path) else { continue }
+            guard let bKey = blockKey(path), blocks.contains(bKey), !isExcludedTargetPath(path) else { continue }
             if let nf4 = mod as? NF4Linear {
                 let (outF, inF) = nf4.shape
                 let gKey = QTIPQuantizer.sharedInputGroupKey(path: path, inFeatures: inF, sharedMoERHT: false)
@@ -233,7 +235,7 @@ extension MACaQRefiner {
         let startClock = ContinuousClock.now
         let root = model as Module
         root.train(false)
-        let blockGroups = groupedBlocks(
+        let blockGroups = groupedBlockKeys(
             in: root, stepSize: config.blockGroupSize, maxHessianBytes: config.maxHessianBytes)
         let calTokens = calibrationTokenBatches.reduce(0) { $0 + $1.count }
         var manifest: [String: MACaQLayerSpec] = [:]
@@ -246,8 +248,10 @@ extension MACaQRefiner {
                 model: model, root: root,
                 targets: BlockTargets(linears: targets.linears, switches: targets.switches),
                 batches: calibrationTokenBatches, maxSwitchRows: config.maxSwitchSamples)
+            var hCache = MACaQHessianCache(boxes: captured.linear, targets: targets.linears)
             for item in targets.linears {
-                guard let rawH = captured.linear[item.groupKey] else { continue }
+                defer { hCache.release(item) }
+                guard let rawH = hCache.resolve(for: item) else { continue }
                 let built = try buildMACaQLinear(item, rawH: rawH, mode: targetMode, config: config)
                 try PVTuner.swapModule(item.path, with: built.layer, in: root)
                 manifest[item.path] = built.spec
@@ -284,12 +288,12 @@ extension MACaQRefiner {
 
 extension MACaQRefiner {
     private static func collectQuantizableTargets(
-        _ root: Module, blocks: Set<Int>, mode: MACaQTargetMode, blockSize: Int
+        _ root: Module, blocks: Set<String>, mode: MACaQTargetMode, blockSize: Int
     ) -> (linears: [LinearEntry], switches: [SwitchEntry]) {
         var (linears, switches) = ([LinearEntry](), [SwitchEntry]())
         let align = max(blockSize, mode.groupSize)
         for (path, mod) in root.namedModules() {
-            guard let bIdx = PVTuner.textBlockIndex(path), blocks.contains(bIdx), !isExcludedTargetPath(path) else { continue }
+            guard let bKey = blockKey(path), blocks.contains(bKey), !isExcludedTargetPath(path) else { continue }
             if let ql = mod as? QuantizedLinear, !(mod is MACaQQuantizedLinear), ql.globalScale == nil {
                 let outF = ql.weight.dim(0)
                 let inF = (ql.weight.dim(1) * 32) / ql.bits

@@ -10,29 +10,36 @@ package final class PHOTONAttention: Module {
     let headDim: Int
     let scale: Float
     let maxSpan: Int?
-    let rope: RoPE
+    let useKEqV: Bool
+    let useVNorm: Bool
+    let rmsNormEps: Float
+    let rope: any RoPELayer
 
     @ModuleInfo(key: "q_proj") var wq: Linear
     @ModuleInfo(key: "k_proj") var wk: Linear
-    @ModuleInfo(key: "v_proj") var wv: Linear
+    @ModuleInfo(key: "v_proj") var wv: Linear?
     @ModuleInfo(key: "o_proj") var wo: Linear
     @ModuleInfo(key: "q_norm") var qNorm: RMSNorm?
     @ModuleInfo(key: "k_norm") var kNorm: RMSNorm?
 
-    package init(_ config: PHOTONConfiguration, maxSpan: Int? = nil) {
-        self.heads = config.numHeads
-        self.kvHeads = config.numKVHeads
-        self.headDim = config.headDim
-        self.scale = 1.0 / Float(config.headDim).squareRoot()
+    package init(_ config: PHOTONConfiguration, maxSpan: Int? = nil, layerType: String? = nil) {
+        let spec = PHOTONAttentionSpec(config, layerType: layerType)
+        self.heads = spec.heads
+        self.kvHeads = spec.kvHeads
+        self.headDim = spec.headDim
+        self.scale = spec.scale
         self.maxSpan = maxSpan
-        self.rope = RoPE(dimensions: config.headDim, traditional: false, base: config.ropeTheta)
-        self._wq.wrappedValue = Linear(config.hiddenDim, config.numHeads * config.headDim, bias: false)
-        self._wk.wrappedValue = Linear(config.hiddenDim, config.numKVHeads * config.headDim, bias: false)
-        self._wv.wrappedValue = Linear(config.hiddenDim, config.numKVHeads * config.headDim, bias: false)
-        self._wo.wrappedValue = Linear(config.numHeads * config.headDim, config.hiddenDim, bias: false)
+        self.useKEqV = spec.useKEqV
+        self.useVNorm = spec.useVNorm
+        self.rmsNormEps = spec.rmsNormEps
+        self.rope = spec.makeRope()
+        self._wq.wrappedValue = Linear(config.hiddenDim, spec.heads * spec.headDim, bias: false)
+        self._wk.wrappedValue = Linear(config.hiddenDim, spec.kvHeads * spec.headDim, bias: false)
+        self._wv.wrappedValue = spec.useKEqV ? nil : Linear(config.hiddenDim, spec.kvHeads * spec.headDim, bias: false)
+        self._wo.wrappedValue = Linear(spec.heads * spec.headDim, config.hiddenDim, bias: false)
         if config.qkNorm {
-            self._qNorm.wrappedValue = RMSNorm(dimensions: config.headDim, eps: config.rmsNormEps)
-            self._kNorm.wrappedValue = RMSNorm(dimensions: config.headDim, eps: config.rmsNormEps)
+            self._qNorm.wrappedValue = RMSNorm(dimensions: spec.headDim, eps: config.rmsNormEps)
+            self._kNorm.wrappedValue = RMSNorm(dimensions: spec.headDim, eps: config.rmsNormEps)
         } else {
             self._qNorm.wrappedValue = nil
             self._kNorm.wrappedValue = nil
@@ -54,20 +61,14 @@ package final class PHOTONAttention: Module {
         }
         var rawQueries = wq(x).reshaped(b, l, heads, headDim)
         if let qNorm { rawQueries = qNorm(rawQueries) }
-        var rawKeys = wk(x).reshaped(b, l, kvHeads, headDim)
-        if let kNorm { rawKeys = kNorm(rawKeys) }
+        let kRaw = wk(x).reshaped(b, l, kvHeads, headDim)
+        let rawKeys = kNorm.map { $0(kRaw) } ?? kRaw
+        let vRaw = wv.map { $0(x).reshaped(b, l, kvHeads, headDim) } ?? kRaw
+        let normedV = useVNorm ? MLXFast.rmsNorm(vRaw, weight: MLXArray.mlxNone, eps: rmsNormEps) : vRaw
         let offset = cache?.ropeOffset
-        let queries = applyRotaryPosition(
-            rope,
-            to: rawQueries.transposed(0, 2, 1, 3),
-            offset: offset
-        )
-        let keys = applyRotaryPosition(
-            rope,
-            to: rawKeys.transposed(0, 2, 1, 3),
-            offset: offset
-        )
-        let values = wv(x).reshaped(b, l, kvHeads, headDim).transposed(0, 2, 1, 3)
+        let queries = applyPHOTONRope(rope, to: rawQueries.transposed(0, 2, 1, 3), offset: offset)
+        let keys = applyPHOTONRope(rope, to: rawKeys.transposed(0, 2, 1, 3), offset: offset)
+        let values = normedV.transposed(0, 2, 1, 3)
         let attended = attentionWithCacheUpdate(
             queries: queries,
             keys: keys,
@@ -81,18 +82,21 @@ package final class PHOTONAttention: Module {
 }
 
 package final class PHOTONMLP: Module, UnaryLayer {
+    let useGeluTanh: Bool
     @ModuleInfo(key: "gate_proj") var gate: Linear
     @ModuleInfo(key: "up_proj") var up: Linear
     @ModuleInfo(key: "down_proj") var down: Linear
 
-    package init(dimensions: Int, hiddenDimensions: Int) {
+    package init(dimensions: Int, hiddenDimensions: Int, useGeluTanh: Bool = false) {
+        self.useGeluTanh = useGeluTanh
         self._gate.wrappedValue = Linear(dimensions, hiddenDimensions, bias: false)
         self._up.wrappedValue = Linear(dimensions, hiddenDimensions, bias: false)
         self._down.wrappedValue = Linear(hiddenDimensions, dimensions, bias: false)
     }
 
     package func callAsFunction(_ x: MLXArray) -> MLXArray {
-        down(silu(gate(x)) * up(x))
+        let activated = useGeluTanh ? geluApproximate(gate(x)) : silu(gate(x))
+        return down(activated * up(x))
     }
 }
 
@@ -157,23 +161,41 @@ package final class PHOTONSparseMoEBlock: Module, UnaryLayer {
 }
 
 package final class PHOTONTransformerBlock: Module {
+    let isSliding: Bool
     @ModuleInfo(key: "self_attn") var selfAttn: PHOTONAttention
     @ModuleInfo(key: "mlp") var mlp: UnaryLayer
     @ModuleInfo(key: "input_layernorm") var inputLayerNorm: RMSNorm
     @ModuleInfo(key: "post_attention_layernorm") var postAttentionLayerNorm: RMSNorm
+    @ModuleInfo(key: "pre_feedforward_layernorm") var preFeedforwardLayerNorm: RMSNorm?
+    @ModuleInfo(key: "post_feedforward_layernorm") var postFeedforwardLayerNorm: RMSNorm?
+    @ParameterInfo(key: "layer_scalar") var layerScalar: MLXArray?
 
     package init(
         _ config: PHOTONConfiguration,
         maxSpan: Int? = nil,
-        moeSpec: PHOTONSparseMoELevelSpec? = nil
+        moeSpec: PHOTONSparseMoELevelSpec? = nil,
+        layerType: String? = nil
     ) {
-        self._selfAttn.wrappedValue = PHOTONAttention(config, maxSpan: maxSpan)
+        self.isSliding = (layerType ?? "full_attention") == "sliding_attention"
+        self._selfAttn.wrappedValue = PHOTONAttention(config, maxSpan: maxSpan, layerType: layerType)
         self._inputLayerNorm.wrappedValue = RMSNorm(dimensions: config.hiddenDim, eps: config.rmsNormEps)
         self._postAttentionLayerNorm.wrappedValue = RMSNorm(dimensions: config.hiddenDim, eps: config.rmsNormEps)
+        if config.gemma4.fourNormBlock {
+            self._preFeedforwardLayerNorm.wrappedValue = RMSNorm(dimensions: config.hiddenDim, eps: config.rmsNormEps)
+            self._postFeedforwardLayerNorm.wrappedValue = RMSNorm(dimensions: config.hiddenDim, eps: config.rmsNormEps)
+        } else {
+            self._preFeedforwardLayerNorm.wrappedValue = nil
+            self._postFeedforwardLayerNorm.wrappedValue = nil
+        }
+        self._layerScalar.wrappedValue = config.gemma4.layerScalar ? MLXArray.ones([1]) : nil
         if let moeSpec {
             self._mlp.wrappedValue = PHOTONSparseMoEBlock(hiddenDim: config.hiddenDim, spec: moeSpec)
         } else {
-            self._mlp.wrappedValue = PHOTONMLP(dimensions: config.hiddenDim, hiddenDimensions: config.intermediateDim)
+            self._mlp.wrappedValue = PHOTONMLP(
+                dimensions: config.hiddenDim,
+                hiddenDimensions: config.intermediateDim,
+                useGeluTanh: config.gemma4.useGeluTanhActivation
+            )
         }
     }
 
@@ -182,8 +204,19 @@ package final class PHOTONTransformerBlock: Module {
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
         cache: KVCache?
     ) -> MLXArray {
-        let h = x + selfAttn(inputLayerNorm(x), mask: mask, cache: cache)
-        return h + mlp(postAttentionLayerNorm(h))
+        let attnOut = selfAttn(inputLayerNorm(x), mask: mask, cache: cache)
+        var out: MLXArray
+        if let preFF = preFeedforwardLayerNorm, let postFF = postFeedforwardLayerNorm {
+            let h = x + postAttentionLayerNorm(attnOut)
+            out = h + postFF(mlp(preFF(h)))
+        } else {
+            let h = x + attnOut
+            out = h + mlp(postAttentionLayerNorm(h))
+        }
+        if let layerScalar {
+            out = out * layerScalar.asType(out.dtype)
+        }
+        return out
     }
 }
 
@@ -257,22 +290,29 @@ package final class PHOTONContextChunker: Module {
 }
 
 package final class PHOTONCausalContextEncoder: Module {
+    let slidingWindow: Int?
     @ModuleInfo(key: "layers") var layers: [PHOTONTransformerBlock]
     @ModuleInfo(key: "norm") var norm: RMSNorm
 
-    package init(_ config: PHOTONConfiguration, moeSpec: PHOTONSparseMoELevelSpec?) {
-        self._layers.wrappedValue = (0 ..< config.numLayers).map { _ in
-            PHOTONTransformerBlock(config, maxSpan: nil, moeSpec: moeSpec)
+    package init(_ config: PHOTONConfiguration, levelIndex: Int = 0, moeSpec: PHOTONSparseMoELevelSpec?) {
+        let layerTypes = config.encoderLayerTypes(at: levelIndex)
+        self.slidingWindow = config.gemma4.slidingWindow
+        self._layers.wrappedValue = layerTypes.map { layerType in
+            PHOTONTransformerBlock(config, maxSpan: nil, moeSpec: moeSpec, layerType: layerType)
         }
         self._norm.wrappedValue = RMSNorm(dimensions: config.hiddenDim, eps: config.rmsNormEps)
     }
 
     package func callAsFunction(_ x: MLXArray, caches: [KVCache]?) -> MLXArray {
         var h = x
-        let mask = makeAttentionMask(n: x.dim(1), cache: caches?.first, windowSize: nil)
+        let fullMask = makeAttentionMask(n: x.dim(1), cache: caches?.first, windowSize: nil)
+        let slidingMask = slidingWindow.map { window in
+            makeAttentionMask(n: x.dim(1), cache: caches?.first, windowSize: window)
+        }
         for (idx, layer) in layers.enumerated() {
             let layerCache = caches.flatMap { idx < $0.count ? $0[idx] : nil }
-            h = layer(h, mask: mask, cache: layerCache)
+            let layerMask = (layer.isSliding ? slidingMask : nil) ?? fullMask
+            h = layer(h, mask: layerMask, cache: layerCache)
         }
         return norm(h)
     }
@@ -353,11 +393,12 @@ package final class PHOTONChunkLocalDecoder: Module {
         let condLen = config.conditioningLengths[levelIndex]
         let chunk = config.chunkFactors[levelIndex]
         let span = condLen + chunk
+        let layerTypes = config.decoderLayerTypes(at: levelIndex)
         self.conditioningLength = condLen
         self.chunkFactor = chunk
         self.maxSpan = span
-        self._layers.wrappedValue = (0 ..< config.numLayers).map { _ in
-            PHOTONTransformerBlock(config, maxSpan: span, moeSpec: moeSpec)
+        self._layers.wrappedValue = layerTypes.map { layerType in
+            PHOTONTransformerBlock(config, maxSpan: span, moeSpec: moeSpec, layerType: layerType)
         }
         self._norm.wrappedValue = RMSNorm(dimensions: config.hiddenDim, eps: config.rmsNormEps)
     }
@@ -411,6 +452,7 @@ package final class PHOTONHierarchyLevel: Module {
     @ModuleInfo(key: "converter") var converter: PHOTONContextConverter
     @ModuleInfo(key: "decoder") var decoder: PHOTONChunkLocalDecoder
     @ParameterInfo(key: "start_latent") var startLatent: MLXArray
+    @ParameterInfo(key: "bos_latent") var bosLatent: MLXArray?
 
     package init(_ config: PHOTONConfiguration, levelIndex: Int) {
         self.levelIndex = levelIndex
@@ -426,7 +468,7 @@ package final class PHOTONHierarchyLevel: Module {
             outputDim: config.hiddenDim,
             chunkerType: config.chunkerType
         )
-        self._encoder.wrappedValue = PHOTONCausalContextEncoder(config, moeSpec: moeSpec)
+        self._encoder.wrappedValue = PHOTONCausalContextEncoder(config, levelIndex: levelIndex, moeSpec: moeSpec)
         self._converter.wrappedValue = PHOTONContextConverter(
             conditioningLength: condLen,
             inputDim: config.hiddenDim,
@@ -435,6 +477,9 @@ package final class PHOTONHierarchyLevel: Module {
         )
         self._decoder.wrappedValue = PHOTONChunkLocalDecoder(config, levelIndex: levelIndex, moeSpec: moeSpec)
         self._startLatent.wrappedValue = MLXRandom.normal([1, 1, config.hiddenDim]) * 0.02
+        self._bosLatent.wrappedValue = config.gemma4.useEncoderBOSLatent
+            ? MLXRandom.normal([1, 1, config.hiddenDim]) * 0.02
+            : nil
     }
 }
 
@@ -495,8 +540,13 @@ final class PHOTONSlotKVCache: KVCache {
         windowSize: Int?,
         returnArray: Bool
     ) -> MLXFast.ScaledDotProductAttentionMaskMode {
-        if n == 1 { return .none }
-        if returnArray || (windowSize != nil && n > windowSize!) {
+        if n == 1 {
+            if let windowSize, offset + n > windowSize {
+                return .array(createCausalMask(n: n, offset: offset, windowSize: windowSize))
+            }
+            return .none
+        }
+        if returnArray || (windowSize != nil && offset + n > windowSize!) {
             return .array(createCausalMask(n: n, offset: offset, windowSize: windowSize))
         }
         return .causal

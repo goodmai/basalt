@@ -122,30 +122,106 @@ package struct MACaQSummary: Sendable, Equatable {
 }
 
 final class MACaQHessianBox {
+    static let maxBufferedBytes = 64 * 1024 * 1024
+    static let maxBufferedChunks = 128
+
     let inFeatures: Int
-    var sumXXT: MLXArray
+    private var chunks: [MLXArray] = []
+    private var bufferedRows = 0
+    private var accumulatedXXT: MLXArray?
     var tokenCount = 0
+
+    var sumXXT: MLXArray {
+        flush()
+        return accumulatedXXT ?? MLXArray.zeros([inFeatures, inFeatures], dtype: .float32)
+    }
 
     init(inFeatures: Int) {
         self.inFeatures = inFeatures
-        self.sumXXT = MLXArray.zeros([inFeatures, inFeatures], dtype: .float32)
-        eval(self.sumXXT)
     }
 
     func record(_ x: MLXArray) {
         let rows = inFeatures > 0 ? x.size / inFeatures : 0
         guard rows > 0 else { return }
-        let xf = x.reshaped(rows, inFeatures).asType(.float32)
-        sumXXT = sumXXT + matmul(xf.T, xf)
+        let flat = x.reshaped(rows, inFeatures)
+        chunks.append(flat)
+        bufferedRows += rows
         tokenCount += rows
-        eval(sumXXT)
+        let bytes = bufferedRows * inFeatures * flat.dtype.size
+        if bytes >= Self.maxBufferedBytes || chunks.count >= Self.maxBufferedChunks {
+            flush()
+        }
+    }
+
+    func settlePendingChunks() {
+        guard !chunks.isEmpty else { return }
+        eval(chunks)
     }
 
     func meanHessian() -> MLXArray? {
         guard tokenCount > 0 else { return nil }
-        let meanH = sumXXT * (Float(1.0) / Float(tokenCount))
+        flush()
+        guard let sum = accumulatedXXT else { return nil }
+        let meanH = sum * (Float(1.0) / Float(tokenCount))
         eval(meanH)
         return meanH
+    }
+
+    func reset() {
+        chunks.removeAll(keepingCapacity: false)
+        bufferedRows = 0
+        accumulatedXXT = nil
+    }
+
+    private func flush() {
+        guard !chunks.isEmpty else { return }
+        let batch = chunks.count == 1 ? chunks[0] : concatenated(chunks, axis: 0)
+        let xf = batch.asType(.float32)
+        let contrib = matmul(xf.T, xf)
+        let next = accumulatedXXT.map { $0 + contrib } ?? contrib
+        eval(next)
+        accumulatedXXT = next
+        chunks.removeAll(keepingCapacity: false)
+        bufferedRows = 0
+    }
+}
+
+struct MACaQHessianCache {
+    private var boxes: [String: MACaQHessianBox]
+    private var remaining: [String: Int] = [:]
+    private var materialized: [String: MLXArray] = [:]
+
+    init(boxes: [String: MACaQHessianBox], targets: [MACaQRefiner.LinearEntry]) {
+        self.boxes = boxes
+        for item in targets {
+            remaining[item.groupKey, default: 0] += 1
+        }
+    }
+
+    mutating func resolve(for item: MACaQRefiner.LinearEntry) -> MLXArray? {
+        if let existing = materialized[item.groupKey] {
+            return existing
+        }
+        guard let box = boxes[item.groupKey], let h = box.meanHessian() else {
+            return nil
+        }
+        materialized[item.groupKey] = h
+        return h
+    }
+
+    mutating func release(_ item: MACaQRefiner.LinearEntry) {
+        let left = (remaining[item.groupKey] ?? 1) - 1
+        if left > 0 {
+            remaining[item.groupKey] = left
+            return
+        }
+        remaining.removeValue(forKey: item.groupKey)
+        materialized.removeValue(forKey: item.groupKey)
+        boxes[item.groupKey]?.reset()
+        boxes.removeValue(forKey: item.groupKey)
+        if item.inFeatures >= 8192 {
+            Memory.clearCache()
+        }
     }
 }
 
@@ -316,21 +392,83 @@ package enum MACaQRefiner {
         return excludedLeafNames.contains(leaf)
     }
 
+    static func blockKey(_ path: String) -> String? {
+        guard !path.contains("vision"), !path.contains("audio") else { return nil }
+        let parts = path.split(separator: ".")
+        guard let at = parts.firstIndex(of: "layers") ?? parts.firstIndex(of: "blocks"),
+              at + 1 < parts.count, Int(parts[at + 1]) != nil
+        else { return nil }
+        return parts[0 ... (at + 1)].joined(separator: ".")
+    }
+
+    private static func moduleInFeatures(_ mod: Module) -> Int? {
+        if let ql = mod as? QuantizedLinear {
+            return (ql.weight.dim(1) * 32) / max(1, ql.bits)
+        }
+        if let nf4 = mod as? NF4Linear {
+            return nf4.shape.1
+        }
+        if let lin = mod as? Linear, type(of: mod) == Linear.self {
+            return lin.shape.1
+        }
+        return nil
+    }
+
+    private static func blockKeySortOrder(_ lhs: String, _ rhs: String) -> Bool {
+        let lParts = lhs.split(separator: ".")
+        let rParts = rhs.split(separator: ".")
+        let lNum = lParts.last.flatMap { Int($0) } ?? 0
+        let rNum = rParts.last.flatMap { Int($0) } ?? 0
+        let lPrefix = lParts.dropLast().joined(separator: ".")
+        let rPrefix = rParts.dropLast().joined(separator: ".")
+        if lPrefix != rPrefix { return lPrefix < rPrefix }
+        if lNum != rNum { return lNum < rNum }
+        return lhs < rhs
+    }
+
+    static func groupedBlockKeys(in root: Module, stepSize: Int, maxHessianBytes: Int = 3_600_000_000) -> [[String]] {
+        var widthsByBlock: [String: Set<String>] = [:]
+        var bufBytesByBlock: [String: Int] = [:]
+        var peakByBlock: [String: Int] = [:]
+        for (path, mod) in root.namedModules() {
+            guard let bKey = blockKey(path), !isExcludedTargetPath(path),
+                  let inF = moduleInFeatures(mod) else { continue }
+            let gKey = QTIPQuantizer.sharedInputGroupKey(path: path, inFeatures: inF, sharedMoERHT: false)
+            if widthsByBlock[bKey, default: []].insert(gKey).inserted {
+                let hBytes = inF * inF * 4
+                bufBytesByBlock[bKey, default: 0] += min(hBytes, MACaQHessianBox.maxBufferedBytes)
+                peakByBlock[bKey] = max(peakByBlock[bKey] ?? 0, hBytes)
+            }
+        }
+        let blocks = Array(Set(root.namedModules().compactMap { blockKey($0.0) }).sorted(by: blockKeySortOrder))
+        let maxStep = max(1, stepSize)
+        var groups: [[String]] = []
+        var cur: [String] = []
+        var curBufBytes = 0
+        var curPeak = 0
+        for b in blocks {
+            let cost = bufBytesByBlock[b] ?? 0
+            let nextPeak = max(curPeak, peakByBlock[b] ?? 0)
+            if !cur.isEmpty, cur.count >= maxStep || (curBufBytes + cost + nextPeak > maxHessianBytes) {
+                groups.append(cur)
+                cur = []
+                curBufBytes = 0
+                curPeak = 0
+            }
+            cur.append(b)
+            curBufBytes += cost
+            curPeak = max(curPeak, peakByBlock[b] ?? 0)
+        }
+        if !cur.isEmpty { groups.append(cur) }
+        return groups
+    }
+
     static func groupedBlocks(in root: Module, stepSize: Int, maxHessianBytes: Int = 3_600_000_000) -> [[Int]] {
         var widthsByBlock: [Int: Set<String>] = [:]
         var bytesByBlock: [Int: Int] = [:]
         for (path, mod) in root.namedModules() {
-            guard let bIdx = PVTuner.textBlockIndex(path), !isExcludedTargetPath(path) else { continue }
-            let inF: Int
-            if let ql = mod as? QuantizedLinear {
-                inF = (ql.weight.dim(1) * 32) / max(1, ql.bits)
-            } else if let nf4 = mod as? NF4Linear {
-                inF = nf4.shape.1
-            } else if let lin = mod as? Linear, type(of: mod) == Linear.self {
-                inF = lin.shape.1
-            } else {
-                continue
-            }
+            guard let bIdx = PVTuner.textBlockIndex(path), !isExcludedTargetPath(path),
+                  let inF = moduleInFeatures(mod) else { continue }
             let gKey = QTIPQuantizer.sharedInputGroupKey(path: path, inFeatures: inF, sharedMoERHT: false)
             if widthsByBlock[bIdx, default: []].insert(gKey).inserted {
                 bytesByBlock[bIdx, default: 0] += inF * inF * 4
@@ -391,7 +529,7 @@ package enum MACaQRefiner {
         targets: BlockTargets,
         batches: [[Int32]],
         maxSwitchRows: Int
-    ) throws -> (linear: [String: MLXArray], switches: [String: MACaQSwitchReservoir]) {
+    ) throws -> (linear: [String: MACaQHessianBox], switches: [String: MACaQSwitchReservoir]) {
         var linearBoxes: [String: MACaQHessianBox] = [:]
         var switchBoxes: [String: MACaQSwitchReservoir] = [:]
         var swapped: [(String, Module)] = []
@@ -416,11 +554,8 @@ package enum MACaQRefiner {
         for tokens in batches where !tokens.isEmpty {
             let out = model(LMInput.Text(tokens: MLXArray(tokens)[.newAxis]), cache: nil, state: nil)
             eval(out.logits)
+            for box in linearBoxes.values { box.settlePendingChunks() }
         }
-        var resolved: [String: MLXArray] = [:]
-        for (key, box) in linearBoxes {
-            if let h = box.meanHessian() { resolved[key] = h }
-        }
-        return (resolved, switchBoxes)
+        return (linearBoxes, switchBoxes)
     }
 }
