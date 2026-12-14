@@ -32,7 +32,7 @@ public final class DynamicAttentionBlock: Module {
     @ModuleInfo(key: "kv_b_proj") public var kvBProj: Linear?
 
     public let rope: RoPELayer
-    public let mlaConfig: MLAConfig?
+    public let mlaConfig: BasaltMLAConfig?
 
     public init(layerPlan: DynamicLayerPlan, spec: AttentionSpec, modelPlan: DynamicGraphPlan) {
         let dModel = modelPlan.dModel
@@ -83,7 +83,7 @@ extension DynamicAttentionBlock {
         headDim: Int,
         layerPlan: DynamicLayerPlan,
         modelPlan: DynamicGraphPlan
-    ) -> (rope: RoPELayer, mla: MLAConfig?) {
+    ) -> (rope: RoPELayer, mla: BasaltMLAConfig?) {
         let baseTheta = Float(spec.positionalEncoding.ropeTheta ?? 10_000.0)
         let localTheta = modelPlan.hints.ropeLocalBaseFreq
             ?? ((layerPlan.isSlidingWindow && modelPlan.spec.norms.hasZeroCenteredNorm && baseTheta > 100_000.0) ? 10_000.0 : baseTheta)
@@ -94,7 +94,7 @@ extension DynamicAttentionBlock {
             let kvLora = dims.kvLoraRank ?? max(1, headDim)
             let qkNope = dims.qkNopeHeadDim ?? max(2, headDim / 2)
             let qkRope = dims.qkRopeHeadDim ?? max(2, headDim / 2)
-            let mla = MLAConfig(
+            let mla = BasaltMLAConfig(
                 heads: spec.nHeads, kvLoraRank: kvLora, qkNopeHeadDim: qkNope,
                 qkRopeHeadDim: qkRope, vHeadDim: dims.vHeadDim ?? qkNope, ropeScaling: ropeScaling
             )
@@ -168,7 +168,7 @@ extension DynamicAttentionBlock {
 
     private func forwardMLA(
         _ x: MLXArray,
-        mla: MLAConfig,
+        mla: BasaltMLAConfig,
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
         cache: KVCache?,
         positionOffset: Int?

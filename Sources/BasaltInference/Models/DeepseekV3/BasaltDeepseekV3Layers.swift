@@ -61,8 +61,8 @@ public struct BasaltDeepseekV3Configuration: Codable, Sendable, ModelConfigurati
         case attentionBias = "attention_bias"
     }
 
-    public var mla: MLAConfig {
-        MLAConfig(
+    public var mla: BasaltMLAConfig {
+        BasaltMLAConfig(
             heads: numAttentionHeads,
             kvLoraRank: kvLoraRank,
             qkNopeHeadDim: qkNopeHeadDim,
@@ -92,7 +92,7 @@ private final class BasaltValidatedKvBProjection {
 
 final class BasaltDeepseekV3Attention: Module {
     let config: BasaltDeepseekV3Configuration
-    let mla: MLAConfig
+    let mla: BasaltMLAConfig
     let numHeads: Int
     let qLoraRank: Int?
     let qkRopeHeadDim: Int
@@ -138,8 +138,8 @@ final class BasaltDeepseekV3Attention: Module {
 
         self._kvAProjWithMqa.wrappedValue = Linear(hiddenSize, kvLoraRank + qkRopeHeadDim, bias: config.attentionBias)
         self._kvALayerNorm.wrappedValue = RMSNorm(dimensions: kvLoraRank, eps: 1e-6)
-        self._embedQ.wrappedValue = MultiLinear(inputDims: qkNopeHeadDim, outputDims: kvLoraRank, numHeads: numHeads)
-        self._unembedOut.wrappedValue = MultiLinear(inputDims: kvLoraRank, outputDims: vHeadDim, numHeads: numHeads)
+        self._embedQ.wrappedValue = BasaltMultiLinear(inputDims: qkNopeHeadDim, outputDims: kvLoraRank, numHeads: numHeads)
+        self._unembedOut.wrappedValue = BasaltMultiLinear(inputDims: kvLoraRank, outputDims: vHeadDim, numHeads: numHeads)
         self._oProj.wrappedValue = Linear(numHeads * vHeadDim, hiddenSize, bias: config.attentionBias)
         self.rope = initializeRope(
             dims: qkRopeHeadDim,
@@ -150,7 +150,7 @@ final class BasaltDeepseekV3Attention: Module {
         )
     }
 
-    var projections: MLAProjections {
+    var projections: BasaltMLAProjections {
         if let kvBProj { return .combined(kvBProj) }
         return .perHead(embedQ: embedQ!, unembedOut: unembedOut!)
     }
@@ -166,7 +166,7 @@ final class BasaltDeepseekV3Attention: Module {
         )
     }
 
-    func checkedProjections() -> MLAProjections {
+    func checkedProjections() -> BasaltMLAProjections {
         let proj = projections
         if let kvBProj, validatedKvBProj?.kvB === kvBProj { return proj }
         do {
