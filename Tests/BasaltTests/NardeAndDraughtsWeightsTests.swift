@@ -94,6 +94,28 @@ struct NardeAndDraughtsWeightsTests {
         #expect(nnueChk.bestAction != nil)
     }
 
+    @Test("PlayStrategyNativeMoveSelector and UCIBridge accept DraughtsNNUE and return legal moves")
+    func playStrategyNNUEMoveSelection() async throws {
+        let nnue = try DraughtsNNUE.load(fromSafetensorsData: try Self.makeSyntheticDraughtsNNUEBlob())
+        let opts = PlayStrategySolverOptions(
+            draughtsMaxDepth: 3, draughtsTimeLimitMs: 120, backgammonPlies: 1, draughtsNNUE: nnue
+        )
+        let selector = PlayStrategyNativeMoveSelector(options: opts)
+        let state = PlayStrategyGameStatePayload(moves: "", wtime: 180_000, btime: 180_000, winc: 2_000, binc: 2_000, status: "started")
+        let intlReq = PlayStrategyMoveRequest(gameId: "dr-nnue", variant: .international, initialFen: "startpos", state: state, botIsWhite: true)
+        let intlPlan = try #require(try await selector.selectMoves(for: intlReq))
+        #expect(intlPlan.wireMoves.count == 1 && !intlPlan.wireMoves[0].isEmpty)
+
+        let engReq = PlayStrategyMoveRequest(gameId: "chk-nnue", variant: .english, initialFen: "startpos", state: state, botIsWhite: false)
+        let engPlan = try #require(try await selector.selectMoves(for: engReq))
+        #expect(engPlan.wireMoves.count == 1 && !engPlan.wireMoves[0].isEmpty)
+
+        var bridge = PlayStrategyUCIBridge(variant: .english, options: opts)
+        _ = bridge.handleLine("position startpos")
+        let goReply = bridge.handleLine("go depth 2 movetime 50")
+        #expect(goReply.lines.first?.hasPrefix("bestmove ") == true)
+    }
+
     @Test("NardeExpertBundle loads config, stochastic equity head, and adapter headers, and drives BackgammonExpectiminimax")
     func nardeExpertBundleAndBackgammonSearchIntegration() throws {
         let dir = FileManager.default.temporaryDirectory.appending(path: "narde-test-\(UUID().uuidString)")

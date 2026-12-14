@@ -189,7 +189,9 @@ extension PlayStrategyUCIBridge {
         var cursor = position
         var actions: [Int] = []
         for _ in 0 ..< 24 {
-            let res = DraughtsDeepSearch.search(cursor, config: cfg, historyHashes: hashes, table: &draughtsTable)
+            let res = DraughtsDeepSearch.search(
+                cursor, config: cfg, historyHashes: hashes, table: &draughtsTable, nnue: options.draughtsNNUE
+            )
             guard let act = res.bestAction else { break }
             actions.append(act)
             let step = try cursor.step(act)
@@ -208,7 +210,9 @@ extension PlayStrategyUCIBridge {
         var cursor = position
         var actions: [Int] = []
         for _ in 0 ..< 16 {
-            let res = DraughtsDeepSearch.search(cursor, config: cfg, historyHashes: hashes, table: &draughtsTable)
+            let res = DraughtsDeepSearch.search(
+                cursor, config: cfg, historyHashes: hashes, table: &draughtsTable, nnue: options.draughtsNNUE
+            )
             guard let act = res.bestAction else { break }
             actions.append(act)
             let step = try cursor.step(act)

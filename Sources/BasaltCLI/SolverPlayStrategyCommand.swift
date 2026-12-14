@@ -59,6 +59,12 @@ extension SolverCommand {
         @Option(name: .long, help: "Maximum search depth for Draughts/Checkers (1-30).")
         var searchDepth: Int = 12
 
+        @Option(name: .long, help: "Maximum per-move time budget in milliseconds for Draughts/Checkers (20-30000).")
+        var draughtsTimeMs: Int = 250
+
+        @Option(name: .long, help: "Optional path to draughts_nnue.safetensors evaluator.")
+        var nnue: String?
+
         @Option(name: .long, help: "Expectiminimax ply depth for Backgammon (1 or 2).")
         var bgPlies: Int = 2
 
@@ -78,6 +84,9 @@ extension SolverCommand {
             if searchDepth < 1 || searchDepth > 30 {
                 throw ValidationError("--search-depth must be between 1 and 30")
             }
+            if draughtsTimeMs < 20 || draughtsTimeMs > 30_000 {
+                throw ValidationError("--draughts-time-ms must be between 20 and 30000")
+            }
             if bgPlies < 1 || bgPlies > 2 {
                 throw ValidationError("--bg-plies must be 1 or 2")
             }
@@ -87,9 +96,12 @@ extension SolverCommand {
 
         mutating func run() async throws {
             let parsedVariants = try parseVariants(variants)
+            let loadedNNUE = try resolveDraughtsNNUE()
             let solverOptions = PlayStrategySolverOptions(
                 draughtsMaxDepth: searchDepth,
-                backgammonPlies: bgPlies
+                draughtsTimeLimitMs: draughtsTimeMs,
+                backgammonPlies: bgPlies,
+                draughtsNNUE: loadedNNUE
             )
             if uciStdio {
                 let defaultVariant = parsedVariants.contains(.international)
@@ -195,5 +207,24 @@ extension SolverCommand.PlayStrategy {
             + "variants=\(config.filter.allowedVariants.map(\.rawValue).sorted().joined(separator: ",")) "
             + "botsOnly=\(config.filter.botsOnly) ongoing=\(active.count) depth=\(searchDepth) bgPlies=\(bgPlies)"
         print(PlayStrategySecretRedactor.redact(msg, token: token))
+    }
+
+    private func resolveDraughtsNNUE() throws -> DraughtsNNUE? {
+        if let explicit = nnue?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            let expanded = (explicit as NSString).expandingTildeInPath
+            let url = URL(fileURLWithPath: expanded)
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                throw ValidationError("Draughts NNUE file not found: \(url.path)")
+            }
+            let loaded = try DraughtsNNUE.load(from: url)
+            print("Loaded Draughts NNUE from \(url.path)")
+            return loaded
+        }
+        let defaultURL = FileManager.default.homeDirectoryForCurrentUser
+            .appending(path: ".cache/basalt/ts21/draughts_nnue.safetensors")
+        guard FileManager.default.fileExists(atPath: defaultURL.path) else { return nil }
+        let loaded = try DraughtsNNUE.load(from: defaultURL)
+        print("Loaded Draughts NNUE from \(defaultURL.path)")
+        return loaded
     }
 }
