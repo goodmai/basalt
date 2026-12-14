@@ -19,10 +19,30 @@ public final class PHOTONModel: Module, LLMModel, KVCacheDimensionProvider {
     @ModuleInfo(key: "levels") package var levels: [PHOTONHierarchyLevel]
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
 
+    private var embedScale: Float {
+        configuration.isGemma4Donor ? Float(configuration.hiddenDim).squareRoot() : 1.0
+    }
+
+    func scaledEmbeddings(_ embedded: MLXArray) -> MLXArray {
+        embedScale == 1.0 ? embedded : embedded * embedScale
+    }
+
+    var embedDType: DType {
+        (decoderEmbedTokens as? QuantizedEmbedding)?.scales.dtype ?? decoderEmbedTokens.weight.dtype
+    }
+
     public init(_ config: PHOTONConfiguration) {
         self.configuration = config
         self.vocabularySize = config.vocabSize
-        self.kvHeads = Array(repeating: config.numKVHeads, count: config.levels * config.numLayers)
+        self.kvHeads = (0 ..< config.levels).flatMap { levelIdx in
+            let enc = config.encoderLayerTypes(at: levelIdx).map {
+                PHOTONAttentionSpec(config, layerType: $0).kvHeads
+            }
+            let dec = config.decoderLayerTypes(at: levelIdx).map {
+                PHOTONAttentionSpec(config, layerType: $0).kvHeads
+            }
+            return enc + dec
+        }
         self._encoderEmbedTokens.wrappedValue = Embedding(
             embeddingCount: config.vocabSize,
             dimensions: config.resolvedEncoderEmbedDim
@@ -112,15 +132,26 @@ public final class PHOTONModel: Module, LLMModel, KVCacheDimensionProvider {
 
     public func forward(_ inputs: MLXArray, cache: [KVCache]?, mode: PHOTONDecodingMode) -> MLXArray {
         let batchTokens = inputs.ndim == 1 ? inputs.reshaped(1, -1) : inputs
+        if cache == nil,
+           batchTokens.dim(1) >= compressionRatio,
+           batchTokens.dim(1).isMultiple(of: compressionRatio)
+        {
+            return forwardParallelUncached(batchTokens)
+        }
         let levelCaches = resolveLevelCaches(cache)
         return forwardStreaming(batchTokens, caches: levelCaches, mode: mode)
     }
 
     package func projectLogits(_ hidden: MLXArray) -> MLXArray {
-        if let lmHead {
-            return lmHead(hidden)
+        var logits = if let lmHead {
+            lmHead(hidden)
+        } else {
+            decoderEmbedTokens.asLinear(hidden)
         }
-        return decoderEmbedTokens.asLinear(hidden)
+        if let cap = configuration.gemma4.finalLogitSoftcapping, cap > 0 {
+            logits = tanh(logits / cap) * cap
+        }
+        return logits
     }
 }
 
@@ -151,6 +182,13 @@ extension PHOTONModel {
     ) throws -> PrepareResult {
         let levelCaches = resolveLevelCaches(cache)
         let prefillMode: PHOTONDecodingMode = levelCaches.first?.encoderReleased == true ? .recGen : .hierGen
+        if levelCaches[0].offset == 0,
+           prefillMode == .hierGen,
+           total > compressionRatio
+        {
+            return try prefillVectorizedHierGen(
+                text: text, total: total, levelCaches: levelCaches, state: state, prefill: prefill)
+        }
         var processed = 0
         if total > 1 {
             processed = try prefill.forEachChunk(total: total, reserving: 1) { range in
@@ -168,7 +206,7 @@ extension PHOTONModel {
         return .logits(LMOutput(logits: lastLogits, state: state))
     }
 
-    private func slicedBatchTokens(_ tokens: MLXArray, range: Range<Int>) -> MLXArray {
+    func slicedBatchTokens(_ tokens: MLXArray, range: Range<Int>) -> MLXArray {
         if tokens.ndim == 1 {
             return tokens[range].reshaped(1, -1)
         }
@@ -187,7 +225,7 @@ extension PHOTONModel {
 }
 
 extension PHOTONModel {
-    private func forwardStreaming(
+    func forwardStreaming(
         _ tokens: MLXArray,
         caches: [PHOTONLevelCache],
         mode: PHOTONDecodingMode
@@ -196,7 +234,7 @@ extension PHOTONModel {
         guard seqLen > 0 else {
             return MLXArray.zeros([tokens.dim(0), 0, vocabularySize], dtype: .float32)
         }
-        ensureInitialized(caches: caches, batchSize: tokens.dim(0), dtype: decoderEmbedTokens.weight.dtype)
+        ensureInitialized(caches: caches, batchSize: tokens.dim(0), dtype: embedDType)
         let effectiveMode: PHOTONDecodingMode = configuration.levels == 1 ? .hierGen : mode
         var cursor = 0
         var outputs: [MLXArray] = []
@@ -219,6 +257,13 @@ extension PHOTONModel {
         let topIdx = configuration.levels - 1
         guard caches[topIdx].activeLatent == nil else { return }
         for idx in stride(from: topIdx, through: 0, by: -1) {
+            if let bosLatent = levels[idx].bosLatent {
+                let bos = broadcast(
+                    bosLatent.asType(dtype),
+                    to: [batchSize, 1, configuration.hiddenDim]
+                )
+                _ = levels[idx].encoder(bos, caches: caches[idx].encoderCaches())
+            }
             let start = broadcast(
                 levels[idx].startLatent.asType(dtype),
                 to: [batchSize, 1, configuration.hiddenDim]
@@ -251,9 +296,10 @@ extension PHOTONModel {
         mode: PHOTONDecodingMode
     ) -> MLXArray {
         let take = span.dim(1)
-        let decOut = levels[0].decoder(decoderEmbedTokens(span), caches: caches[0].decoderCaches())
+        let decEmb = scaledEmbeddings(decoderEmbedTokens(span))
+        let decOut = levels[0].decoder(decEmb, caches: caches[0].decoderCaches())
         if mode == .hierGen {
-            caches[0].appendEncoderBuffer(encoderEmbedTokens(span))
+            caches[0].appendEncoderBuffer(scaledEmbeddings(encoderEmbedTokens(span)))
         }
         advanceCacheOffsets(caches, by: take)
         return projectLogits(decOut)
@@ -268,11 +314,11 @@ extension PHOTONModel {
         var prefixLogits: MLXArray?
         if take > 1 {
             let prefixSpan = span[0..., ..<(take - 1)]
-            let decPrefix = levels[0].decoder(decoderEmbedTokens(prefixSpan), caches: caches[0].decoderCaches())
+            let decPrefix = levels[0].decoder(scaledEmbeddings(decoderEmbedTokens(prefixSpan)), caches: caches[0].decoderCaches())
             prefixLogits = projectLogits(decPrefix)
         }
         if mode == .hierGen {
-            caches[0].appendEncoderBuffer(encoderEmbedTokens(span))
+            caches[0].appendEncoderBuffer(scaledEmbeddings(encoderEmbedTokens(span)))
         }
         let nextTotal = caches[0].offset + take
         let transition = PHOTONChunkScheduleCore.stepTransition(configuration, processedTokenCount: nextTotal)
@@ -354,7 +400,7 @@ extension PHOTONModel {
         }
     }
 
-    private func runDownwardCascade(
+    func runDownwardCascade(
         topCompleted: Int,
         topLevel: Int,
         batchSize: Int,

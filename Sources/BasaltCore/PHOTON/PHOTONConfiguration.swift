@@ -171,6 +171,7 @@ public struct PHOTONConfiguration: Codable, Sendable, Equatable, Hashable {
     public var recursiveLossAlpha: Float
     public var qkNorm: Bool
     public var engramSpec: PHOTONEngramSpec?
+    public var gemma4: PHOTONGemma4Options
 
     enum CodingKeys: String, CodingKey {
         case modelType = "model_type"
@@ -236,6 +237,7 @@ public struct PHOTONConfiguration: Codable, Sendable, Equatable, Hashable {
         self.recursiveLossAlpha = recursiveLossAlpha
         self.qkNorm = false
         self.engramSpec = nil
+        self.gemma4 = PHOTONGemma4Options()
     }
 }
 
@@ -263,6 +265,7 @@ extension PHOTONConfiguration {
         )
         modelType = try c.decodeIfPresent(String.self, forKey: .modelType) ?? Self.modelType
         try decodeGeometryAndOptions(from: c, hidden: decodedHidden, heads: decodedHeads)
+        gemma4 = try PHOTONGemma4Options(from: decoder)
     }
 
     private mutating func decodeGeometryAndOptions(
@@ -311,6 +314,9 @@ extension PHOTONConfiguration {
         try c.encode(chunkFactors, forKey: .chunkFactors)
         try c.encode(conditioningLengths, forKey: .conditioningLengths)
         try encodeDimensionsAndOptions(to: &c)
+        if gemma4 != PHOTONGemma4Options() {
+            try gemma4.encode(to: encoder)
+        }
     }
 
     private func encodeDimensionsAndOptions(to c: inout KeyedEncodingContainer<CodingKeys>) throws {
@@ -346,6 +352,24 @@ extension PHOTONConfiguration {
         return hiddenDim
     }
 
+    public var isGemma4Donor: Bool { gemma4.isGemma4Donor }
+
+    public func encoderLayerTypes(at levelIndex: Int) -> [String] {
+        gemma4.encoderLayerTypes(at: levelIndex, defaultCount: numLayers)
+    }
+
+    public func decoderLayerTypes(at levelIndex: Int) -> [String] {
+        gemma4.decoderLayerTypes(at: levelIndex, defaultCount: numLayers)
+    }
+
+    public func encoderLayerCount(at levelIndex: Int) -> Int {
+        encoderLayerTypes(at: levelIndex).count
+    }
+
+    public func decoderLayerCount(at levelIndex: Int) -> Int {
+        decoderLayerTypes(at: levelIndex).count
+    }
+
     public func moeSpec(at levelIndex: Int) -> PHOTONSparseMoELevelSpec? {
         guard let moeSpecs, levelIndex >= 0, levelIndex < moeSpecs.count else { return nil }
         return moeSpecs[levelIndex]
@@ -356,6 +380,7 @@ extension PHOTONConfiguration {
         try validateDimensions()
         try validateNumerics()
         try validateMoESpecs()
+        try gemma4.validate(levels: levels, modelType: modelType)
         try engramSpec?.validate(path: modelType)
         return self
     }

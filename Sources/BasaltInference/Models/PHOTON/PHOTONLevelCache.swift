@@ -4,7 +4,9 @@ import MLX
 import MLXLMCommon
 
 public final class PHOTONLevelCache: KVCache {
-    public let numLayers: Int
+    public let encoderLayers: Int
+    public let decoderLayers: Int
+    public var numLayers: Int { encoderLayers }
     public let chunkFactor: Int
     public let maxDecoderSpan: Int
     public private(set) var encoderReleased = false
@@ -12,6 +14,8 @@ public final class PHOTONLevelCache: KVCache {
     private var slots: [MLXArray?]
     private var pendingSlotIndices: [Int]?
     private var compactSlotsCount: Int?
+
+    private var extraBase: Int { 2 * (encoderLayers + decoderLayers) }
 
     private enum ExtraSlot {
         static let encoderChunkBuffer = 0
@@ -23,17 +27,25 @@ public final class PHOTONLevelCache: KVCache {
     }
 
     public init(configuration: PHOTONConfiguration, levelIndex: Int) {
-        self.numLayers = configuration.numLayers
+        let enc = configuration.encoderLayerCount(at: levelIndex)
+        let dec = configuration.decoderLayerCount(at: levelIndex)
+        self.encoderLayers = enc
+        self.decoderLayers = dec
         self.chunkFactor = configuration.chunkFactors[levelIndex]
         self.maxDecoderSpan = configuration.conditioningLengths[levelIndex] + configuration.chunkFactors[levelIndex]
-        self.slots = Array(repeating: nil, count: 4 * configuration.numLayers + ExtraSlot.count)
+        self.slots = Array(repeating: nil, count: 2 * (enc + dec) + ExtraSlot.count)
     }
 
-    init(numLayers: Int, chunkFactor: Int, maxDecoderSpan: Int) {
-        self.numLayers = numLayers
+    init(encoderLayers: Int, decoderLayers: Int, chunkFactor: Int, maxDecoderSpan: Int) {
+        self.encoderLayers = encoderLayers
+        self.decoderLayers = decoderLayers
         self.chunkFactor = chunkFactor
         self.maxDecoderSpan = maxDecoderSpan
-        self.slots = Array(repeating: nil, count: 4 * numLayers + ExtraSlot.count)
+        self.slots = Array(repeating: nil, count: 2 * (encoderLayers + decoderLayers) + ExtraSlot.count)
+    }
+
+    convenience init(numLayers: Int, chunkFactor: Int, maxDecoderSpan: Int) {
+        self.init(encoderLayers: numLayers, decoderLayers: numLayers, chunkFactor: chunkFactor, maxDecoderSpan: maxDecoderSpan)
     }
 
     public subscript(index: Int) -> MLXArray? {
@@ -84,45 +96,45 @@ public final class PHOTONLevelCache: KVCache {
     }
 
     public var encoderKVPositions: Int { self[0]?.dim(2) ?? 0 }
-    public var decoderWindowPositions: Int { self[2 * numLayers]?.dim(2) ?? 0 }
-    public var encoderKVBytes: Int64 { sumSlotBytes(0 ..< (2 * numLayers)) }
-    public var decoderKVBytes: Int64 { sumSlotBytes((2 * numLayers) ..< (4 * numLayers)) }
-    public var scratchBytes: Int64 { sumSlotBytes((4 * numLayers) ..< (4 * numLayers + ExtraSlot.count)) }
+    public var decoderWindowPositions: Int { self[2 * encoderLayers]?.dim(2) ?? 0 }
+    public var encoderKVBytes: Int64 { sumSlotBytes(0 ..< (2 * encoderLayers)) }
+    public var decoderKVBytes: Int64 { sumSlotBytes((2 * encoderLayers) ..< extraBase) }
+    public var scratchBytes: Int64 { sumSlotBytes(extraBase ..< (extraBase + ExtraSlot.count)) }
 
     public var activeLatent: MLXArray? {
-        get { self[4 * numLayers + ExtraSlot.activeLatent] }
-        set { self[4 * numLayers + ExtraSlot.activeLatent] = newValue }
+        get { self[extraBase + ExtraSlot.activeLatent] }
+        set { self[extraBase + ExtraSlot.activeLatent] = newValue }
     }
 
     public var lastDecoderOutput: MLXArray? {
-        get { self[4 * numLayers + ExtraSlot.lastDecoderOutput] }
-        set { self[4 * numLayers + ExtraSlot.lastDecoderOutput] = newValue }
+        get { self[extraBase + ExtraSlot.lastDecoderOutput] }
+        set { self[extraBase + ExtraSlot.lastDecoderOutput] = newValue }
     }
 
     public var lastEncoderOutput: MLXArray? {
-        get { self[4 * numLayers + ExtraSlot.lastEncoderOutput] }
-        set { self[4 * numLayers + ExtraSlot.lastEncoderOutput] = newValue }
+        get { self[extraBase + ExtraSlot.lastEncoderOutput] }
+        set { self[extraBase + ExtraSlot.lastEncoderOutput] = newValue }
     }
 
     public var bufferedEncoderCount: Int {
-        self[4 * numLayers + ExtraSlot.encoderChunkBuffer]?.dim(1) ?? 0
+        self[extraBase + ExtraSlot.encoderChunkBuffer]?.dim(1) ?? 0
     }
 
     public var bufferedDecoderReconstructionCount: Int {
-        self[4 * numLayers + ExtraSlot.decoderReconstructionBuffer]?.dim(1) ?? 0
+        self[extraBase + ExtraSlot.decoderReconstructionBuffer]?.dim(1) ?? 0
     }
 
     public func releaseEncoderState() {
-        for slot in 0 ..< (2 * numLayers) {
+        for slot in 0 ..< (2 * encoderLayers) {
             self[slot] = nil
         }
-        self[4 * numLayers + ExtraSlot.encoderChunkBuffer] = nil
-        self[4 * numLayers + ExtraSlot.lastEncoderOutput] = nil
+        self[extraBase + ExtraSlot.encoderChunkBuffer] = nil
+        self[extraBase + ExtraSlot.lastEncoderOutput] = nil
         encoderReleased = true
     }
 
     public func resetDecoder() {
-        for slot in (2 * numLayers) ..< (4 * numLayers) {
+        for slot in (2 * encoderLayers) ..< extraBase {
             self[slot] = nil
         }
     }
@@ -148,7 +160,8 @@ public final class PHOTONLevelCache: KVCache {
 
     public func copy() -> any KVCache {
         let copied = PHOTONLevelCache(
-            numLayers: numLayers,
+            encoderLayers: encoderLayers,
+            decoderLayers: decoderLayers,
             chunkFactor: chunkFactor,
             maxDecoderSpan: maxDecoderSpan
         )
@@ -161,15 +174,15 @@ public final class PHOTONLevelCache: KVCache {
 
 extension PHOTONLevelCache {
     func encoderCaches() -> [KVCache] {
-        (0 ..< numLayers).map { PHOTONSlotKVCache(owner: self, layerIndex: $0, isDecoder: false) }
+        (0 ..< encoderLayers).map { PHOTONSlotKVCache(owner: self, layerIndex: $0, isDecoder: false) }
     }
 
     func decoderCaches() -> [KVCache] {
-        (0 ..< numLayers).map { PHOTONSlotKVCache(owner: self, layerIndex: $0, isDecoder: true) }
+        (0 ..< decoderLayers).map { PHOTONSlotKVCache(owner: self, layerIndex: $0, isDecoder: true) }
     }
 
     func layerKVLength(layerIndex: Int, isDecoder: Bool) -> Int {
-        let kSlot = (isDecoder ? 2 * numLayers : 0) + layerIndex
+        let kSlot = (isDecoder ? 2 * encoderLayers : 0) + layerIndex
         return self[kSlot]?.dim(2) ?? 0
     }
 
@@ -179,8 +192,9 @@ extension PHOTONLevelCache {
         keys: MLXArray,
         values: MLXArray
     ) -> (MLXArray, MLXArray) {
-        let kSlot = (isDecoder ? 2 * numLayers : 0) + layerIndex
-        let vSlot = kSlot + numLayers
+        let count = isDecoder ? decoderLayers : encoderLayers
+        let kSlot = (isDecoder ? 2 * encoderLayers : 0) + layerIndex
+        let vSlot = kSlot + count
         let nextK = self[kSlot].map { concatenated([$0, keys], axis: 2) } ?? keys
         let nextV = self[vSlot].map { concatenated([$0, values], axis: 2) } ?? values
         if isDecoder {
@@ -195,24 +209,24 @@ extension PHOTONLevelCache {
     }
 
     func appendEncoderBuffer(_ tensor: MLXArray) {
-        let slot = 4 * numLayers + ExtraSlot.encoderChunkBuffer
+        let slot = extraBase + ExtraSlot.encoderChunkBuffer
         self[slot] = self[slot].map { concatenated([$0, tensor], axis: 1) } ?? tensor
     }
 
     func takeEncoderBuffer() -> MLXArray? {
-        let slot = 4 * numLayers + ExtraSlot.encoderChunkBuffer
+        let slot = extraBase + ExtraSlot.encoderChunkBuffer
         let value = self[slot]
         self[slot] = nil
         return value
     }
 
     func appendDecoderReconstruction(_ tensor: MLXArray) {
-        let slot = 4 * numLayers + ExtraSlot.decoderReconstructionBuffer
+        let slot = extraBase + ExtraSlot.decoderReconstructionBuffer
         self[slot] = self[slot].map { concatenated([$0, tensor], axis: 1) } ?? tensor
     }
 
     func takeDecoderReconstruction() -> MLXArray? {
-        let slot = 4 * numLayers + ExtraSlot.decoderReconstructionBuffer
+        let slot = extraBase + ExtraSlot.decoderReconstructionBuffer
         let value = self[slot]
         self[slot] = nil
         return value
