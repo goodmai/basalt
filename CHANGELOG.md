@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+## 0.20.0 — 2026-12-14
+
+Measured on Mac16,8 (M4 Pro, 24 GB / 273 GB/s), Swift 6.4 (`strict concurrency .v6`), `3,311` Swift files (`849,514` LOC), `7,078` Swift Testing `@Test` cases, `0` concurrency hatches.
+
+### Native Gemma-4 PHOTON-16x, Vectorized Prefill & Buffered MACaQ Quantization (`#1348`, `#1368`)
+- **Native Gemma-4 PHOTON-16x Runtime & Vectorized `2.8K tok/s` Prefill (`#1368`).** Added flat Gemma-4 `level_specs` schema decoding (`PHOTONLevelSpec`, `PHOTONConfiguration`), heterogeneous sliding/full attention level caches with `k_eq_v`/`v_norm`/`ProportionalRoPE`/`bos_latent`/`fourNormBlock`/`layerScalar`/`final_logit_softcapping`, macro-chunked (`<=4096`) vectorized encoder prefill (`prefillVectorizedHierGen` + `forwardParallelUncached` `<1e-4` streaming parity), 3D `Conv1d` quantization protection in `WeightConverter.isLinearPath`, and bounded-memory Hessian buffering (`MACaQHessianBox`, `groupedBlockKeys`, `MACaQHessianCache`).
+- **M4 Pro Real-Weight MACaQ 4-bit & 3-bit PHOTON Packs (`#1348`).** Converted `goodmai/gemma-4-12b-it-PHOTON-16x-MLX` (`27.79 GB` BF16 Phase 7 preview `@3a36228aae8b`) into `goodmai/gemma-4-12b-it-PHOTON-16x-MACaQ-4bit-MLX` (`8.40 GB`, `3` shards, `intact: true`, load `4.29 s`, short decode **`131.4 tok/s`**, `16K` prefill **`2,704 tok/s`**, `35K` GPU peak **`10.06 GB`**, `72.7%` BW util) and `goodmai/gemma-4-12b-it-PHOTON-16x-MACaQ-3bit-MLX` (`6.91 GB`, `2` shards, `intact: true`, load `3.20 s`, short decode **`139.4 tok/s`**, `16K` prefill **`2,807 tok/s`**, `35K` GPU peak **`8.49 GB`**, `68.3%` BW util), with `0` kernel fallbacks and `0` non-finite states.
+
+### Native Multi-Game Solver Ecosystem: 7 Chess Evaluators, GM v2 Draughts NNUE & PlayStrategy (`#1322`, `#1323`, `#1343`, `#1353`, `#1355`–`#1366`)
+- **7 Native In-Process Chess Engines on Swift SIMD + MLX GPU (`#1357`, `#1363`) & HalfKAv2 LazySMP (`#1322`, `#1353`, `#1355`).** Added native in-process Stockfish, Lc0, Maia, Maia-2, Berserk, Koivisto, Clover, and Searchless chess evaluators in Swift SIMD + MLX GPU, wired TS-21 INT16 HalfKAv2 NNUE with GM alpha-beta pruning, LazySMP, rating-aware Lichess auto-match, UCI/SPRT REST endpoints (`#1343`), and offline PGN/PDN/FIBS replay DoRA prep.
+- **GM v2 `512×8` Draughts NNUE & Live PlayStrategy.org Bot (`#1358`, `#1359`, `#1364`, `#1366`).** Shipped `512×8` GM v2 Draughts NNUE loader, incremental bitboard-XOR accumulator, search upgrades, `--draughts-time-ms` CLI/UCI wiring (`#1364`), live PlayStrategy.org challenge clock + nested response + hop-by-hop multi-capture fixes (`#1359`), and Short/Long Narde enhancements (`#1323`).
+
+### Waves G–I Frontier, Quantization Pareto & Hub/Fork Readiness (`#102`, `#275`, `#670`, `#782`, `#920`, `#974`, `#1075`, `#1214`, `#1256`, `#1297`, `#1308`, `#1310`, `#1328`, `#1351`, `#1352`, `#1354`, `#1355`, `#1356`, `#1359`–`#1362`)
+- **PHOTON & ClusteredOutputHead Frontier (`#1351`, `#1352`, `#1354`, `#1075`).** Added Turbo-PHOTON 3-stage schedule + JEPA/Rho-1 upcycler losses (`#1351`), Qwen4-35B-A3B 1x frozen Engram PLE bridge (`#1352`), Looped-PHOTON trunk with Block AttnRes + `stable_stop` + PV-MACaQ schema (`#1354`), and `ClusteredOutputHead` runtime spec & CLI options (`#1075`).
+- **NVFP4, External Metal KernelConsumer, Quant Pareto & HY-MT3 Readiness (`#782`, `#1308`, `#1214`, `#920`, `#1361`).** Added NVFP4 (`#782`) and Frontier MoE (`#974`, `#1297`), Phase 4 external Metal kernel bundle consumer + `#228` admission + `KernelIR` (`#1308`), UMA Pareto decision matrix (`#1214`), HY-MT3 readiness matrix + `chrF++` aggregator + `bench_hymt3_chrf.py` fix (`#920`, `#1361`), `ModularExpertLifecyclePipeline` (`#1328`), and `MathFrontier` (`LatticeVQ`, `TropicalMinPlus`, `HybridPRM`, `AletheiaLoopCore`, `math_repos_watch`, `#1310`).
+- **HF External Quant Routing, CAS Blob Resolution & Fork Convergence (`#670`, `#102`, `#275`, `#1256`, `#1360`, `#1362`).** Routed HF AWQ/GPTQ/FP8/AutoRound/`compressed-tensors` through `exportExternalHFQuantDense` and closed GGUF legacy/ternary gaps (`#670`, `#1362`), enabled HF Hub shared CAS blobs in `SafetensorsIndexResolver` (`#1360`), absorbed MLX/MLA/cache fork seams (`check_fork_delta`, `--pr-readiness`, `#102`, `#275`), and hardened `SlotBuffer` / server concurrency (`#1356`).
+
 ## 0.19.0 — 2026-12-13
 
 Measured on Mac16,8 (M4 Pro, 24 GB / 273 GB/s), Swift 6.4 (`strict concurrency .v6`), `2,234` Swift files (`514,329` LOC), `6,906` Swift Testing tests, `0` concurrency hatches, `11/11` Security Audit.
