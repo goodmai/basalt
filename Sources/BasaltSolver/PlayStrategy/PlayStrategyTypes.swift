@@ -435,6 +435,13 @@ public struct PlayStrategyGameStatePayload: Sendable, Codable, Equatable {
         moves.split(whereSeparator: \.isWhitespace).map(String.init)
     }
 
+    public var atomicMoveCount: Int {
+        moveList.reduce(0) { total, token in
+            let hops = token.split(separator: ",").count
+            return total + max(1, hops)
+        }
+    }
+
     public var whiteTimeMs: Int { max(0, wtime ?? 180_000) }
     public var blackTimeMs: Int { max(0, btime ?? 180_000) }
     public var whiteIncMs: Int { max(0, winc ?? 0) }
@@ -469,6 +476,10 @@ public struct PlayStrategyGameFullPayload: Sendable, Codable, Equatable {
     public var initialFen: String?
     public var state: PlayStrategyGameStatePayload
 
+    private enum CodingKeys: String, CodingKey {
+        case id, variant, clock, speed, rated, createdAt, white, black, p1, p2, initialFen, state
+    }
+
     public var resolvedInitialFen: String {
         let trimmed = initialFen?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return trimmed.isEmpty ? "startpos" : trimmed
@@ -489,6 +500,36 @@ public struct PlayStrategyGameFullPayload: Sendable, Codable, Equatable {
         self.initialFen = initialFen
         self.state = state
     }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        variant = try container.decode(PlayStrategyVariantInfo.self, forKey: .variant)
+        clock = try container.decodeIfPresent(PlayStrategyGameClock.self, forKey: .clock)
+        speed = try container.decodeIfPresent(String.self, forKey: .speed)
+        rated = try container.decodeIfPresent(Bool.self, forKey: .rated)
+        createdAt = try container.decodeIfPresent(Int64.self, forKey: .createdAt)
+        white = try container.decodeIfPresent(PlayStrategyGamePlayer.self, forKey: .white)
+            ?? container.decode(PlayStrategyGamePlayer.self, forKey: .p1)
+        black = try container.decodeIfPresent(PlayStrategyGamePlayer.self, forKey: .black)
+            ?? container.decode(PlayStrategyGamePlayer.self, forKey: .p2)
+        initialFen = try container.decodeIfPresent(String.self, forKey: .initialFen)
+        state = try container.decode(PlayStrategyGameStatePayload.self, forKey: .state)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(variant, forKey: .variant)
+        try container.encodeIfPresent(clock, forKey: .clock)
+        try container.encodeIfPresent(speed, forKey: .speed)
+        try container.encodeIfPresent(rated, forKey: .rated)
+        try container.encodeIfPresent(createdAt, forKey: .createdAt)
+        try container.encode(white, forKey: .white)
+        try container.encode(black, forKey: .black)
+        try container.encodeIfPresent(initialFen, forKey: .initialFen)
+        try container.encode(state, forKey: .state)
+    }
 }
 
 public struct PlayStrategyCreatedChallenge: Sendable, Codable, Equatable {
@@ -496,9 +537,39 @@ public struct PlayStrategyCreatedChallenge: Sendable, Codable, Equatable {
     public let url: String?
     public let status: String?
 
+    private enum CodingKeys: String, CodingKey {
+        case id, url, status, challenge
+    }
+
+    private struct Inner: Codable {
+        let id: String
+        let url: String?
+        let status: String?
+    }
+
     public init(id: String, url: String? = nil, status: String? = nil) {
         self.id = id
         self.url = url
         self.status = status
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if let nested = try container.decodeIfPresent(Inner.self, forKey: .challenge) {
+            id = nested.id
+            url = nested.url
+            status = nested.status
+        } else {
+            id = try container.decode(String.self, forKey: .id)
+            url = try container.decodeIfPresent(String.self, forKey: .url)
+            status = try container.decodeIfPresent(String.self, forKey: .status)
+        }
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encodeIfPresent(url, forKey: .url)
+        try container.encodeIfPresent(status, forKey: .status)
     }
 }

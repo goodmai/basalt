@@ -1,7 +1,7 @@
 @testable import BasaltCLI
 import BasaltCore
 import BasaltEnvs
-import BasaltSolver
+@testable import BasaltSolver
 import Foundation
 import Testing
 
@@ -77,6 +77,24 @@ struct PlayStrategyBot1346Tests {
         try PlayStrategyDraughtsCodec.applyMove("3717", to: &viaShort)
         #expect(viaShort.pdn == viaFull.pdn)
 
+        let tlOpMoves = "3127 2024 3631 1722 4136 1117 3430 1520 4641 0611 2721 1726 3329 2433".split(separator: " ").map(String.init)
+        let (tlBoard, _) = try PlayStrategyDraughtsCodec.reconstructDraughts100(
+            initialFen: "startpos",
+            moves: tlOpMoves + ["3928,2817,1706"]
+        )
+        #expect(!tlBoard.firstPlayerToMove)
+        #expect(tlBoard.displayPiece(atPDNSquare: 6)?.isWhite == true)
+
+        let tefMoves = "3127 1822 2718 1223 3429 2334 4029 1621 2923 1928 3223 1318 2312 0718 3631 1419 3127 2132 3728 2024 4137 1520 4641 1014 3732 0510 4540 1823 4034 2329 3423 1722 2817".split(separator: " ").map(String.init)
+        let (tefBoard, _) = try PlayStrategyDraughtsCodec.reconstructDraughts100(
+            initialFen: "startpos",
+            moves: tefMoves + ["1928,2837,3746"]
+        )
+        #expect(tefBoard.firstPlayerToMove)
+
+        let multiHopPayload = PlayStrategyGameStatePayload(moves: "3127 3928,2817,1706", status: "started")
+        #expect(multiHopPayload.atomicMoveCount == 4)
+
         var cursor = baseMulti
         var actions: [Int] = []
         for _ in 0 ..< 4 {
@@ -87,6 +105,7 @@ struct PlayStrategyBot1346Tests {
         }
         let encoded = try PlayStrategyDraughtsCodec.encodeTurn(from: baseMulti, actions: actions)
         #expect(encoded.uci == "372817")
+        #expect(encoded.hopStrings == ["3728", "2817"])
         #expect(encoded.isMultiJump)
 
         let (checkersPos, _) = try PlayStrategyDraughtsCodec.reconstructCheckers(
@@ -386,6 +405,37 @@ extension PlayStrategyBot1346Tests {
         #expect(parsed.searchDepth == 8)
         #expect(parsed.bgPlies == 1)
         #expect(parsed.uciStdio)
+
+        let formBody = String(
+            decoding: PlayStrategyChallengeCreateRequest(rated: true, clockLimitSeconds: 180, clockIncrementSeconds: 2).formEncodedBody(),
+            as: UTF8.self
+        )
+        #expect(formBody.contains("rated=true"))
+        #expect(formBody.contains("clock.limit=180"))
+        #expect(formBody.contains("clock.increment=2"))
+        #expect(formBody.contains("clock.byoyomi=0"))
+        #expect(formBody.contains("clock.periods=0"))
+        #expect(formBody.contains("clock.delay=0"))
+
+        let nestedCreated = try JSONDecoder().decode(
+            PlayStrategyCreatedChallenge.self,
+            from: Data(#"{"challenge":{"id":"tefTYqAb","url":"https://playstrategy.org/tefTYqAb","status":"created"}}"#.utf8)
+        )
+        #expect(nestedCreated.id == "tefTYqAb")
+        let flatCreated = try JSONDecoder().decode(
+            PlayStrategyCreatedChallenge.self,
+            from: Data(#"{"id":"abc"}"#.utf8)
+        )
+        #expect(flatCreated.id == "abc")
+
+        let liveGameFullLine = #"{"id":"tefTYqAb","variant":{"key":"international","name":"International"},"clock":{"initial":180000,"increment":2000},"rated":true,"p1":{"id":"bot1","name":"Bot1","title":"BOT","rating":1640},"p2":{"id":"goodmai","name":"goodmai","title":"BOT","rating":1500},"initialFen":"startpos","type":"gameFull","state":{"moves":"3127","wtime":180000,"btime":180000,"winc":2000,"binc":2000,"status":"started"}}"#
+        let decodedGameFull = try PlayStrategyNDJSONParser.decodeGameEvent(line: liveGameFullLine)
+        if case .gameFull(let payload) = decodedGameFull {
+            #expect(payload.white.name == "Bot1")
+            #expect(payload.black.name == "goodmai")
+        } else {
+            Issue.record("Expected .gameFull event for p1/p2 wire payload")
+        }
 
         #expect(throws: Error.self) {
             _ = try SolverCommand.PlayStrategy.parse(["--rated", "--casual"])

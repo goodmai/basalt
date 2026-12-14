@@ -204,6 +204,9 @@ public struct PlayStrategyChallengeCreateRequest: Sendable, Equatable {
             "rated=\(rated ? "true" : "false")",
             "clock.limit=\(clockLimitSeconds)",
             "clock.increment=\(clockIncrementSeconds)",
+            "clock.byoyomi=0",
+            "clock.periods=0",
+            "clock.delay=0",
             "variant=\(variant.apiVariantKey)",
             "color=\(color)",
         ]
