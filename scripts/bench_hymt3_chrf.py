@@ -288,7 +288,7 @@ def render_markdown_table(model: str, summary: dict[str, dict[str, Any]]) -> str
             continue
         row = summary[pair]
         sb = f"{row['sacrebleu_chrf_pp']:.2f}" if row["sacrebleu_chrf_pp"] is not None else "—"
-        ref = f"{card[pair]:.2f}" if pair in card else "—"
+        ref = f"{card[pair]:.2f}" if card.get(pair) is not None else "—"
         lines.append(
             f"| `{pair}` | {row['segments']} | {row['basalt_chrf_pp']:.2f} | {sb} | {ref} | {row['mean_latency_ms']:.1f} |"
         )
@@ -519,6 +519,8 @@ def run_self_test() -> int:
     assert summary["zh-en"]["basalt_chrf_pp"] > 99.9
     table = render_markdown_table("Xylolabs/Hy-MT3-30B-A3B-MLX-4bit", summary)
     assert "`en-ru`" in table and "`ru-en`" in table and "`zh-en`" in table
+    table_18b = render_markdown_table("Xylolabs/Hy-MT3-1.8B-MLX-8bit", summary)
+    assert "`zh-en`" in table_18b and "| — |" in table_18b
 
     fit_8bit = compute_offline_8bit_30b_fit()
     assert abs(fit_8bit["total_gib"] - 29.765) < 0.005, fit_8bit
