@@ -1,12 +1,12 @@
 import Foundation
 import MLXLMCommon
 
-package struct BasaltModelContextAttachments {
-    package var mtpDrafter: (any MTPDrafterModel)?
-    package var batch: BatchCore?
-    package var ringSession: DistributedRingSession?
+struct BasaltModelContextAttachments {
+    var mtpDrafter: (any MTPDrafterModel)?
+    var batch: BatchCore?
+    var ringSession: DistributedRingSession?
 
-    package init(
+    init(
         mtpDrafter: (any MTPDrafterModel)? = nil,
         batch: BatchCore? = nil,
         ringSession: DistributedRingSession? = nil
@@ -16,19 +16,19 @@ package struct BasaltModelContextAttachments {
         self.ringSession = ringSession
     }
 
-    package var isEmpty: Bool {
+    var isEmpty: Bool {
         mtpDrafter == nil && batch == nil && ringSession == nil
     }
 }
 
-package enum BasaltModelContextSeam {
-    package static let attachmentsUserInfoKey = "basalt.attachments"
+enum BasaltModelContextSeam {
+    static let attachmentsUserInfoKey = "basalt.attachments"
 
-    package static func attachments(in context: ModelContext) -> BasaltModelContextAttachments {
+    static func attachments(in context: ModelContext) -> BasaltModelContextAttachments {
         context.userInfo[attachmentsUserInfoKey] as? BasaltModelContextAttachments ?? BasaltModelContextAttachments()
     }
 
-    package static func setAttachments(_ attachments: BasaltModelContextAttachments, on context: inout ModelContext) {
+    static func setAttachments(_ attachments: BasaltModelContextAttachments, on context: inout ModelContext) {
         if attachments.isEmpty {
             context.userInfo.removeValue(forKey: attachmentsUserInfoKey)
         } else {
@@ -37,12 +37,12 @@ package enum BasaltModelContextSeam {
     }
 }
 
-package struct BasaltRuntimeContext {
-    package var modelContext: ModelContext
-    package var attachments: BasaltModelContextAttachments
-    package var forwardProbe: (any ForwardProbe)?
+struct BasaltRuntimeContext {
+    var modelContext: ModelContext
+    var attachments: BasaltModelContextAttachments
+    var forwardProbe: (any ForwardProbe)?
 
-    package init(
+    init(
         modelContext: ModelContext,
         attachments: BasaltModelContextAttachments? = nil,
         forwardProbe: (any ForwardProbe)? = nil

@@ -541,7 +541,11 @@ private extension SolverReplayDoRACore {
             guard hops.count >= 2 else {
                 throw .invalidMove("Malformed FIBS step '\(rawWord)' at ply \(ply) in \(gameId)")
             }
-            let pts = try hops.map { try parseFIBSPoint($0, gameId: gameId, ply: ply) }
+            var pts: [Int] = []
+            pts.reserveCapacity(hops.count)
+            for hop in hops {
+                pts.append(try parseFIBSPoint(hop, gameId: gameId, ply: ply))
+            }
             for _ in 0 ..< repeatCount {
                 for i in 0 ..< (pts.count - 1) {
                     pairs.append((pts[i], pts[i + 1]))

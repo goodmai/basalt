@@ -72,7 +72,7 @@ extension ClusteredHeadReduction {
 
 public struct ClusteredOutputHeadRuntime {
     public let spec: ClusteredHeadRuntimeSpec
-    let head: ClusteredOutputHead
+    var head: ClusteredOutputHead
     public let report: ClusteredHeadAttachmentReport
 
     public var vocabSize: Int { head.weight.rows }

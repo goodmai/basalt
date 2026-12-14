@@ -13,8 +13,11 @@ import Testing
 private actor DelayedUCITransport: UCIChessLineTransport {
     private var responses: [String] = []
     private var lineWaiter: CheckedContinuation<String?, any Error>?
-    private var goGate: CheckedContinuation<Void, Never>?
+    private var lineWaiterCancelled = false
     private var goStartedWaiter: CheckedContinuation<Void, Never>?
+    private var stopReceivedWaiter: CheckedContinuation<Void, Never>?
+    private var nextLineWaitingWaiter: CheckedContinuation<Void, Never>?
+    private var stopCount = 0
     private(set) var sentCommands: [String] = []
     private(set) var goCount = 0
 
@@ -31,26 +34,31 @@ private actor DelayedUCITransport: UCIChessLineTransport {
             goCount += 1
             goStartedWaiter?.resume()
             goStartedWaiter = nil
-            if goCount == 1 {
-                await withCheckedContinuation { goGate = $0 }
-            } else {
+            if goCount > 1 {
                 enqueue(["bestmove g1f3"])
             }
         } else if line == "stop" {
-            goGate?.resume()
-            goGate = nil
+            stopCount += 1
             enqueue(["bestmove e2e4"])
+            stopReceivedWaiter?.resume()
+            stopReceivedWaiter = nil
         }
     }
 
     func nextLine(timeout: Duration) async throws -> String? {
+        try Task.checkCancellation()
         if !responses.isEmpty { return responses.removeFirst() }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
                 if !responses.isEmpty {
                     cont.resume(returning: responses.removeFirst())
+                } else if lineWaiterCancelled || Task.isCancelled {
+                    lineWaiterCancelled = false
+                    cont.resume(throwing: CancellationError())
                 } else {
                     lineWaiter = cont
+                    nextLineWaitingWaiter?.resume()
+                    nextLineWaitingWaiter = nil
                 }
             }
         } onCancel: {
@@ -59,20 +67,37 @@ private actor DelayedUCITransport: UCIChessLineTransport {
     }
 
     func close() async {
-        goGate?.resume()
-        goGate = nil
+        goStartedWaiter?.resume()
+        goStartedWaiter = nil
+        nextLineWaitingWaiter?.resume()
+        nextLineWaitingWaiter = nil
+        stopReceivedWaiter?.resume()
+        stopReceivedWaiter = nil
         lineWaiter?.resume(returning: nil)
         lineWaiter = nil
     }
 
-    func waitForFirstGo() async {
-        if goCount > 0 { return }
-        await withCheckedContinuation { goStartedWaiter = $0 }
+    func waitForFirstGoAndNextLine() async {
+        if goCount == 0 {
+            await withCheckedContinuation { goStartedWaiter = $0 }
+        }
+        if lineWaiter == nil {
+            await withCheckedContinuation { nextLineWaitingWaiter = $0 }
+        }
+    }
+
+    func waitForStop() async {
+        if stopCount > 0 { return }
+        await withCheckedContinuation { stopReceivedWaiter = $0 }
     }
 
     private func cancelWaiter() {
-        lineWaiter?.resume(throwing: CancellationError())
-        lineWaiter = nil
+        if let waiter = lineWaiter {
+            lineWaiter = nil
+            waiter.resume(throwing: CancellationError())
+        } else {
+            lineWaiterCancelled = true
+        }
     }
 
     private func enqueue(_ lines: [String]) {
@@ -166,7 +191,7 @@ struct WaveH8AuditRegressionTests {
         let firstTask = Task {
             try await engine.analyze(position: Chess(), limits: UCIChessSearchLimits(depth: 8))
         }
-        await transport.waitForFirstGo()
+        await transport.waitForFirstGoAndNextLine()
         firstTask.cancel()
         do {
             _ = try await firstTask.value
@@ -174,6 +199,7 @@ struct WaveH8AuditRegressionTests {
         } catch let error as UCIChessError {
             #expect(error == .cancelled)
         }
+        await transport.waitForStop()
 
         let second = try await engine.analyze(position: Chess(), limits: UCIChessSearchLimits(depth: 2))
         #expect(second.bestMove == "g1f3")
@@ -196,21 +222,19 @@ struct WaveH8AuditRegressionTests {
         let transport = UCIChessProcessTransport(executablePath: scriptURL.path, policy: policy)
         try await transport.start()
 
-        async let lineA = transport.nextLine(timeout: .seconds(5))
-        async let lineB = transport.nextLine(timeout: .seconds(5))
+        let readerA = Task { try await transport.nextLine(timeout: .seconds(5)) }
+        let readerB = Task { try await transport.nextLine(timeout: .seconds(5)) }
         await Task.yield()
         await transport.close()
 
-        func expectEOFOrClosed(_ op: @autoclosure () async throws -> String?) async throws {
+        for reader in [readerA, readerB] {
             do {
-                let value = try await op()
+                let value = try await reader.value
                 #expect(value == nil)
             } catch let err as UCIChessError {
                 #expect(err == .closed)
             }
         }
-        try await expectEOFOrClosed(try await lineA)
-        try await expectEOFOrClosed(try await lineB)
     }
 }
 
@@ -279,7 +303,7 @@ extension WaveH8AuditRegressionTests {
             var headers = HTTPFields()
             headers[HTTPField.Name("Sec-Fetch-Site")!] = "cross-site"
             let head = HTTPRequest(method: .post, scheme: "http", authority: "127.0.0.1:8080", path: path, headerFields: headers)
-            let req = Request(head: head, body: .init(byteBuffer: .init()))
+            let req = Request(head: head, body: .init(buffer: .init()))
             #expect(!guardMiddleware.allowsOrigin(req))
         }
     }

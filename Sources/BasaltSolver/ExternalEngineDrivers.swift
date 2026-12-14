@@ -176,7 +176,7 @@ public actor SubprocessEngineTransport: EngineLineTransport {
     }
 
     public func close() async {
-        await withTaskCancellationShield {
+        withTaskCancellationShield {
             closed = true
             runGeneration &+= 1
             if let stdinHandle, process?.isRunning == true {

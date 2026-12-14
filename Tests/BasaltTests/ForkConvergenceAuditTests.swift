@@ -15,8 +15,8 @@ struct ForkConvergenceAuditTests {
         let input = LMInput(tokens: prompt)
         let prefill = PrefillParameters(stepSize: 5, chunking: chunking)
 
-        let basaltCache = model.newCache(parameters: nil)
-        let stockCache = model.newCache(parameters: nil)
+        let basaltCache = try model.newCache(parameters: nil)
+        let stockCache = try model.newCache(parameters: nil)
         let basaltTail = try BasaltChunkedPrefill.prefillAllButTail(
             model: model, input: input, cache: basaltCache, state: nil, prefill: prefill)
         let stockResult = try model.prepare(input, cache: stockCache, state: nil, prefill: prefill)
@@ -27,8 +27,8 @@ struct ForkConvergenceAuditTests {
         }
         #expect(basaltTail.tokens.asArray(Int.self) == stockTail.tokens.asArray(Int.self))
 
-        let basaltLogits = model(basaltTail, cache: basaltCache, state: nil).logits
-        let stockLogits = model(stockTail, cache: stockCache, state: nil).logits
+        let basaltLogits = model(basaltTail[.newAxis, 0...], cache: basaltCache, state: nil).logits
+        let stockLogits = model(stockTail[.newAxis, 0...], cache: stockCache, state: nil).logits
         eval(basaltLogits, stockLogits)
         #expect(basaltLogits.shape == stockLogits.shape)
         let maxDiff = abs(basaltLogits - stockLogits).max().item(Float.self)
@@ -40,7 +40,7 @@ struct ForkConvergenceAuditTests {
         let model = try TinyModel.make(.qwen3)
         let prompt = MLXArray([Int32](1 ... 4))
         let input = LMInput(tokens: prompt)
-        let cache = model.newCache(parameters: nil)
+        let cache = try model.newCache(parameters: nil)
         let tail = try BasaltChunkedPrefill.prefillAllButTail(
             model: model, input: input, cache: cache, state: nil, prefill: PrefillParameters(stepSize: 8))
         #expect(tail.tokens.asArray(Int.self) == [1, 2, 3, 4])

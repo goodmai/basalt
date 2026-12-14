@@ -111,7 +111,7 @@ struct ClusteredOutputHeadRuntimeTests {
         #expect(plain.clusteredHead.isEnabled == false)
         #expect(plain.clusteredHead.runtimeSpec() == .disabled)
         #expect(plain.clusteredHead.startupBanner == nil)
-        #expect(await plain.makeEngine().configuration.clusteredHead == .disabled)
+        #expect(try await plain.makeEngine().configuration.clusteredHead == .disabled)
 
         let configured = try ServeCommand.parse([
             "--clustered-head-clusters", "64",
@@ -123,7 +123,7 @@ struct ClusteredOutputHeadRuntimeTests {
         #expect(configured.clusteredHead.isEnabled)
         #expect(configured.clusteredHead.runtimeSpec() == expected)
         #expect(configured.clusteredHead.startupBanner == "Clustered output head: clusters=64, probes=8, reduction=ipa, vocabThreshold=1024")
-        #expect(await configured.makeEngine().configuration.clusteredHead == expected)
+        #expect(try await configured.makeEngine().configuration.clusteredHead == expected)
 
         let autoClampedProbes = try ClusteredHeadOptions.parse(["--clustered-head-clusters", "12"])
         #expect(autoClampedProbes.runtimeSpec().probes == 12)

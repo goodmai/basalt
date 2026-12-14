@@ -59,7 +59,11 @@ struct PHOTONTurboScheduleTests {
             student: [2.5, 1.0, 3.5, 0.5],
             teacher: [0.5, 0.8, 0.5, 0.4]
         )
-        #expect(excess == [2.0, 0.2, 3.0, 0.1])
+        let expectedExcess: [Float] = [2.0, 0.2, 3.0, 0.1]
+        #expect(excess.count == expectedExcess.count)
+        for (actual, expected) in zip(excess, expectedExcess) {
+            #expect(abs(actual - expected) < 1e-6)
+        }
 
         let maskTop50 = PHOTONRho1SelectorCore.selectTopKMask(
             scores: excess,
