@@ -2,6 +2,7 @@ import ArgumentParser
 import BasaltCore
 import BasaltEnvs
 import BasaltSolver
+import BasaltSolverMLX
 import Foundation
 
 extension SolverCommand {
@@ -65,6 +66,9 @@ extension SolverCommand {
         @Option(name: .long, help: "Optional path to draughts_nnue.safetensors evaluator.")
         var nnue: String?
 
+        @Option(name: .long, help: "Optional directory containing TS-22 Narde/Backgammon neural weights.")
+        var nardeWeights: String?
+
         @Option(name: .long, help: "Expectiminimax ply depth for Backgammon (1 or 2).")
         var bgPlies: Int = 2
 
@@ -127,7 +131,17 @@ extension SolverCommand {
                 try await runDryCheck(client: client, config: sessionConfig, token: token)
                 return
             }
-            let selector = PlayStrategyNativeMoveSelector(options: solverOptions)
+            let nativeSelector = PlayStrategyNativeMoveSelector(options: solverOptions)
+            let selector: any PlayStrategyMoveSelector
+            if let nardeActor = try resolveNardeNeuralActor(parsedVariants: parsedVariants) {
+                selector = PlayStrategyNardeMoveSelector(
+                    fallback: nativeSelector,
+                    nardeActor: nardeActor,
+                    backgammonPlies: bgPlies
+                )
+            } else {
+                selector = nativeSelector
+            }
             let runner = PlayStrategyBotRunner(
                 client: client,
                 moveSelector: selector,
@@ -226,5 +240,30 @@ extension SolverCommand.PlayStrategy {
         let loaded = try DraughtsNNUE.load(from: defaultURL)
         print("Loaded Draughts NNUE from \(defaultURL.path)")
         return loaded
+    }
+
+    private func resolveNardeNeuralActor(
+        parsedVariants: Set<PlayStrategyVariantKey>
+    ) throws -> NardeNeuralBackgammonActor? {
+        let wantsBackgammon = parsedVariants.contains(.backgammon) || parsedVariants.contains(.nackgammon)
+        guard wantsBackgammon else { return nil }
+        if let explicit = nardeWeights?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            let expanded = (explicit as NSString).expandingTildeInPath
+            let url = URL(fileURLWithPath: expanded)
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                throw ValidationError("Narde neural weights directory not found: \(url.path)")
+            }
+            let actor = try NardeNeuralBackgammonActor(checkpointDirectory: url, variant: .shortBackgammon)
+            print("Loaded TS-22 Narde neural evaluator from \(url.path)")
+            return actor
+        }
+        let defaultURL = FileManager.default.homeDirectoryForCurrentUser
+            .appending(path: ".cache/basalt/ts22/narde")
+        guard FileManager.default.fileExists(atPath: defaultURL.appending(path: "stochastic_equity_head.safetensors").path) else {
+            return nil
+        }
+        let actor = try NardeNeuralBackgammonActor(checkpointDirectory: defaultURL, variant: .shortBackgammon)
+        print("Loaded TS-22 Narde neural evaluator from \(defaultURL.path)")
+        return actor
     }
 }

@@ -1,3 +1,8 @@
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import Foundation
 
 public struct PlayStrategyMatchSessionConfig: Sendable, Equatable {
@@ -49,18 +54,19 @@ private struct PlayStrategyOutgoingState {
     let isOutgoingMode: Bool
     var queue: [String] = []
     var pendingChallenges: [String: String] = [:]
+    var dispatchInFlight: Bool = false
     var challengesCreated: Int = 0
     var lastChallengeError: (any Error)?
 
     func canDispatchMore(active: Int, completed: Int, maxConcurrent: Int, targetGames: Int?) -> Bool {
-        guard isOutgoingMode, !queue.isEmpty else { return false }
+        guard isOutgoingMode, !dispatchInFlight, !queue.isEmpty else { return false }
         let inFlight = active + pendingChallenges.count
         guard inFlight < max(1, maxConcurrent) else { return false }
         return targetGames.map { completed + inFlight < $0 } ?? true
     }
 
     func shouldFinishSession(activeGameCount: Int) -> Bool {
-        isOutgoingMode && activeGameCount == 0 && pendingChallenges.isEmpty && queue.isEmpty
+        isOutgoingMode && activeGameCount == 0 && !dispatchInFlight && pendingChallenges.isEmpty && queue.isEmpty
     }
 
     mutating func resolvePendingForGameStart(gameId: String) -> String? {
@@ -90,6 +96,7 @@ public actor PlayStrategyBotRunner {
         case eventStreamEnded(String?)
         case gameFinished(gameId: String, entry: PlayStrategyScorecardEntry?, error: String?)
         case outgoingChallengeTimedOut(challengeId: String, targetBot: String)
+        case outgoingChallengeAttempted(target: String, createdId: String?, error: (any Error)?)
     }
 
     private struct SessionState {
@@ -118,7 +125,7 @@ public actor PlayStrategyBotRunner {
         config: PlayStrategyMatchSessionConfig,
         tokenForRedaction: String = "",
         sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
-        logHandler: @escaping @Sendable (String) -> Void = { print($0) }
+        logHandler: @escaping @Sendable (String) -> Void = { print($0); fflush(stdout) }
     ) {
         self.client = client
         self.moveSelector = moveSelector
@@ -138,21 +145,18 @@ public actor PlayStrategyBotRunner {
             liveActiveGameCount = 0
             cancelAllTimeouts(&session.timeoutTasks)
         }
-        try await dispatchOutgoingChallenges(session: &session, continuation: nil)
-        if session.outgoing.isOutgoingMode && session.outgoing.challengesCreated == 0 {
-            throw session.outgoing.lastChallengeError
-                ?? PlayStrategyBotError.transportFailure("No outgoing PlayStrategy challenge created")
-        }
         let (signals, continuation) = AsyncStream<Signal>.makeStream()
-        for (challengeId, targetBot) in session.outgoing.pendingChallenges {
-            scheduleChallengeTimeout(id: challengeId, targetBot: targetBot, session: &session, continuation: continuation)
-        }
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask { await self.pumpEvents(into: continuation) }
+            scheduleNextOutgoingChallenge(session: &session, group: &group, continuation: continuation)
             for await signal in signals {
                 try await processSignal(signal, session: &session, group: &group, continuation: continuation)
             }
             group.cancelAll()
+        }
+        if session.outgoing.isOutgoingMode && session.outgoing.challengesCreated == 0 && session.completedGames.isEmpty {
+            throw session.outgoing.lastChallengeError
+                ?? PlayStrategyBotError.transportFailure("No outgoing PlayStrategy challenge created")
         }
         return PlayStrategySessionReport(
             account: account,
@@ -222,26 +226,48 @@ extension PlayStrategyBotRunner {
         case .eventStreamEnded(let errMsg):
             session.eventStreamEnded = true
             if let errMsg { log("Event stream ended: \(errMsg)") }
-            if session.activeGames.isEmpty { continuation.finish() }
+            if session.activeGames.isEmpty && !session.outgoing.dispatchInFlight && session.outgoing.queue.isEmpty && session.outgoing.pendingChallenges.isEmpty {
+                continuation.finish()
+            }
         case .outgoingChallengeTimedOut(let challengeId, let targetBot):
             try await handleOutgoingChallengeTimedOut(
-                id: challengeId, targetBot: targetBot, session: &session, continuation: continuation
+                id: challengeId, targetBot: targetBot, session: &session, group: &group, continuation: continuation
+            )
+        case .outgoingChallengeAttempted(let target, let createdId, let err):
+            try handleOutgoingChallengeAttempted(
+                target: target, createdId: createdId, error: err, session: &session, group: &group, continuation: continuation
             )
         case .gameFinished(let gameId, let entry, let errMsg):
-            session.activeGames.remove(gameId)
-            liveActiveGameCount = session.activeGames.count
-            if let errMsg { log("Game \(gameId) error: \(errMsg)") }
-            if let entry {
-                session.completedGames.append(entry)
-                recordScorecard(entry)
-            }
-            if let targetGames = session.targetGames, session.completedGames.count >= targetGames {
-                continuation.finish()
-            } else if session.eventStreamEnded && session.activeGames.isEmpty {
-                continuation.finish()
-            } else {
-                try await advanceOutgoingOrFinish(session: &session, continuation: continuation)
-            }
+            handleGameFinished(
+                gameId: gameId, entry: entry, errMsg: errMsg,
+                session: &session, group: &group, continuation: continuation
+            )
+        }
+    }
+
+    private func handleGameFinished(
+        gameId: String,
+        entry: PlayStrategyScorecardEntry?,
+        errMsg: String?,
+        session: inout SessionState,
+        group: inout ThrowingTaskGroup<Void, Error>,
+        continuation: AsyncStream<Signal>.Continuation
+    ) {
+        session.activeGames.remove(gameId)
+        liveActiveGameCount = session.activeGames.count
+        if let errMsg { log("Game \(gameId) error: \(errMsg)") }
+        if let entry {
+            session.completedGames.append(entry)
+            recordScorecard(entry)
+        }
+        let exhaustedStream = session.eventStreamEnded && session.activeGames.isEmpty
+            && !session.outgoing.dispatchInFlight && session.outgoing.queue.isEmpty
+        if let targetGames = session.targetGames, session.completedGames.count >= targetGames {
+            continuation.finish()
+        } else if exhaustedStream {
+            continuation.finish()
+        } else {
+            advanceOutgoingOrFinish(session: &session, group: &group, continuation: continuation)
         }
     }
 
@@ -285,12 +311,12 @@ extension PlayStrategyBotRunner {
                 log("Declined challenge \(ch.id) from @\(ch.challenger.name) (reason=\(reason))")
             }
         case .challengeCanceled(let ch):
-            try await handleOutgoingChallengeEnded(
-                id: ch.id, reason: "canceled", session: &session, continuation: continuation
+            handleOutgoingChallengeEnded(
+                id: ch.id, reason: "canceled", session: &session, group: &group, continuation: continuation
             )
         case .challengeDeclined(let ch):
-            try await handleOutgoingChallengeEnded(
-                id: ch.id, reason: "declined", session: &session, continuation: continuation
+            handleOutgoingChallengeEnded(
+                id: ch.id, reason: "declined", session: &session, group: &group, continuation: continuation
             )
         case .gameStart(let game):
             launchGameTask(game: game, session: &session, group: &group, continuation: continuation)
@@ -327,80 +353,107 @@ extension PlayStrategyBotRunner {
 }
 
 extension PlayStrategyBotRunner {
-    private func resolvedChallengeBot() -> String? {
-        let trimmed = config.challengeBot?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return trimmed.isEmpty ? nil : trimmed
+    private func resolvedChallengeBots() -> [String] {
+        (config.challengeBot ?? "")
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
     }
 
     private func resolvedTargetGames() -> Int? {
         if let maxGames = config.maxGames { return max(1, maxGames) }
-        return resolvedChallengeBot() != nil ? 1 : nil
+        let targets = resolvedChallengeBots()
+        return targets.isEmpty ? nil : targets.count
     }
 
     private func buildInitialOutgoingState() -> PlayStrategyOutgoingState {
-        guard let targetBot = resolvedChallengeBot() else {
+        let targets = resolvedChallengeBots()
+        guard !targets.isEmpty else {
             return PlayStrategyOutgoingState(isOutgoingMode: false)
         }
-        return PlayStrategyOutgoingState(isOutgoingMode: true, queue: [targetBot])
+        return PlayStrategyOutgoingState(isOutgoingMode: true, queue: targets)
     }
 
-    private func dispatchOutgoingChallenges(
+    private func scheduleNextOutgoingChallenge(
         session: inout SessionState,
-        continuation: AsyncStream<Signal>.Continuation?
-    ) async throws {
+        group: inout ThrowingTaskGroup<Void, Error>,
+        continuation: AsyncStream<Signal>.Continuation
+    ) {
+        guard session.outgoing.canDispatchMore(
+            active: session.activeGames.count,
+            completed: session.completedGames.count,
+            maxConcurrent: config.filter.maxConcurrentGames,
+            targetGames: session.targetGames
+        ) else { return }
+        let target = session.outgoing.queue.removeFirst()
+        session.outgoing.dispatchInFlight = true
         let req = PlayStrategyChallengeCreateRequest(
             rated: config.ratedChallenges,
             clockLimitSeconds: config.outgoingTimeControl.initialSeconds,
             clockIncrementSeconds: config.outgoingTimeControl.incrementSeconds,
             variant: config.outgoingVariant
         )
-        while session.outgoing.canDispatchMore(
-            active: session.activeGames.count,
-            completed: session.completedGames.count,
-            maxConcurrent: config.filter.maxConcurrentGames,
-            targetGames: session.targetGames
-        ) {
-            let target = session.outgoing.queue.removeFirst()
+        let client = self.client
+        group.addTask {
             do {
                 let created = try await client.createChallenge(username: target, options: req)
-                session.outgoing.pendingChallenges[created.id] = target
-                session.outgoing.challengesCreated += 1
-                log("Challenged @\(target) (id=\(created.id), \(config.outgoingVariant.apiVariantKey) \(config.outgoingTimeControl.label))")
-                if let continuation {
-                    scheduleChallengeTimeout(id: created.id, targetBot: target, session: &session, continuation: continuation)
-                }
+                continuation.yield(.outgoingChallengeAttempted(target: target, createdId: created.id, error: nil))
             } catch {
-                guard PlayStrategyOutgoingState.isSkippableChallengeError(error) else { throw error }
-                session.outgoing.lastChallengeError = error
-                log("Skipping @\(target): \(PlayStrategySecretRedactor.redact("\(error)", token: tokenForRedaction))")
+                continuation.yield(.outgoingChallengeAttempted(target: target, createdId: nil, error: error))
             }
         }
     }
 
+    private func handleOutgoingChallengeAttempted(
+        target: String,
+        createdId: String?,
+        error: (any Error)?,
+        session: inout SessionState,
+        group: inout ThrowingTaskGroup<Void, Error>,
+        continuation: AsyncStream<Signal>.Continuation
+    ) throws {
+        session.outgoing.dispatchInFlight = false
+        if let createdId {
+            session.outgoing.pendingChallenges[createdId] = target
+            session.outgoing.challengesCreated += 1
+            log("Challenged @\(target) (id=\(createdId), \(config.outgoingVariant.apiVariantKey) \(config.outgoingTimeControl.label))")
+            scheduleChallengeTimeout(id: createdId, targetBot: target, session: &session, continuation: continuation)
+        } else if let error {
+            guard PlayStrategyOutgoingState.isSkippableChallengeError(error) else { throw error }
+            session.outgoing.lastChallengeError = error
+            log("Skipping @\(target): \(PlayStrategySecretRedactor.redact("\(error)", token: tokenForRedaction))")
+        }
+        advanceOutgoingOrFinish(session: &session, group: &group, continuation: continuation)
+    }
+
     private func handleOutgoingChallengeEnded(
-        id: String, reason: String, session: inout SessionState, continuation: AsyncStream<Signal>.Continuation
-    ) async throws {
+        id: String, reason: String, session: inout SessionState,
+        group: inout ThrowingTaskGroup<Void, Error>, continuation: AsyncStream<Signal>.Continuation
+    ) {
         guard let targetBot = session.outgoing.pendingChallenges.removeValue(forKey: id) else { return }
         session.timeoutTasks.removeValue(forKey: id)?.cancel()
         log("Outgoing challenge \(id) to @\(targetBot) was \(reason)")
-        try await advanceOutgoingOrFinish(session: &session, continuation: continuation)
+        advanceOutgoingOrFinish(session: &session, group: &group, continuation: continuation)
     }
 
     private func handleOutgoingChallengeTimedOut(
-        id: String, targetBot: String, session: inout SessionState, continuation: AsyncStream<Signal>.Continuation
+        id: String, targetBot: String, session: inout SessionState,
+        group: inout ThrowingTaskGroup<Void, Error>, continuation: AsyncStream<Signal>.Continuation
     ) async throws {
         guard session.outgoing.pendingChallenges.removeValue(forKey: id) != nil else { return }
         session.timeoutTasks.removeValue(forKey: id)?.cancel()
         log("Outgoing challenge \(id) to @\(targetBot) timed out")
         await cancelChallengeBestEffort(id: id, targetBot: targetBot)
         guard !Task.isCancelled else { continuation.finish(); return }
-        try await advanceOutgoingOrFinish(session: &session, continuation: continuation)
+        advanceOutgoingOrFinish(session: &session, group: &group, continuation: continuation)
     }
 
     private func advanceOutgoingOrFinish(
-        session: inout SessionState, continuation: AsyncStream<Signal>.Continuation
-    ) async throws {
-        try await dispatchOutgoingChallenges(session: &session, continuation: continuation)
+        session: inout SessionState,
+        group: inout ThrowingTaskGroup<Void, Error>,
+        continuation: AsyncStream<Signal>.Continuation
+    ) {
+        scheduleNextOutgoingChallenge(session: &session, group: &group, continuation: continuation)
         if session.outgoing.shouldFinishSession(activeGameCount: session.activeGames.count) {
             continuation.finish()
         }
