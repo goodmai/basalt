@@ -69,7 +69,7 @@ public enum GGUFGenericArchitectureLayouts {
         prefix: String? = nil
     ) -> any GGUFTensorLayout {
         let effectivePrefix = prefix ?? architecture.defaultPrefix
-        switch architecture {
+        return switch architecture {
         case .llama: GGUFLlamaLayout(prefix: effectivePrefix)
         case .qwen2: GGUFQwen2Layout(prefix: effectivePrefix)
         case .qwen3: GGUFQwen3Layout(prefix: effectivePrefix)

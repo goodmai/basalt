@@ -412,6 +412,26 @@ extension ExternalUCIChessEngineTests {
         }
     }
 
+    @Test("Maia engine resolution falls back cleanly to lc0 with weights argument")
+    func maiaFamilyDefaultsAndRegistryDiscovery() throws {
+        let dir = try makeTempDir(prefix: "uci-maia")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let lc0Path = dir.appending(path: "lc0")
+        try "#!/bin/sh\necho id name Lc0\necho uciok\n".write(to: lc0Path, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: lc0Path.path)
+
+        let policy = UCIChessSandboxPolicy(allowedRoots: [dir.path])
+        let discovered = UCIChessEngineRegistry.discover(searchDirectories: [dir.path], policy: policy)
+        let lookupFamily: UCIChessEngineFamily = .lc0
+        let maiaEntry = discovered.first { $0.family == .maia || $0.family == lookupFamily }
+        let resolved = try #require(maiaEntry)
+        let expectedPath = try policy.validateExecutable(at: lc0Path.path)
+        #expect(resolved.executablePath == expectedPath)
+        let args = UCIChessEngineFamily.maia.defaultArguments(weightsPath: "/tmp/maia-1900.pb.gz")
+        #expect(args == ["--backend=metal", "--weights=/tmp/maia-1900.pb.gz"])
+    }
+
     private func makeTempDir(prefix: String) throws -> URL {
         let dir = FileManager.default.temporaryDirectory.appending(path: "\(prefix)-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

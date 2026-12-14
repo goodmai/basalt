@@ -421,10 +421,8 @@ public enum ExternalKernelBundleLoader {
         under rootDirectory: URL,
         maxBytes: Int
     ) throws(BasaltError) -> (resolvedURL: URL, data: Data) {
-        let resolvedRoot = rootDirectory.resolvingSymlinksInPath().standardizedFileURL
-        guard let canonicalRoot = HubPathContainment.canonicalPath(resolvedRoot.path) else {
-            throw .modelConfigurationInvalid(path: rootDirectory.path, reason: "bundle directory does not exist")
-        }
+        let resolvedRoot = try verifiedBundleDirectory(rootDirectory)
+        let canonicalRoot = resolvedRoot.path
         let relative = try verifyIntermediateRealDirectories(
             fileURL,
             rawRoot: rootDirectory.standardizedFileURL,
@@ -432,26 +430,25 @@ public enum ExternalKernelBundleLoader {
             canonicalRoot: canonicalRoot
         )
         let targetPath = canonicalRoot.hasSuffix("/") ? canonicalRoot + relative : canonicalRoot + "/" + relative
-        let resolvedFile = fileURL.resolvingSymlinksInPath().standardizedFileURL
         let rootPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
-        guard resolvedFile.path.hasPrefix(rootPrefix),
+        guard let canonicalInput = HubPathContainment.canonicalPath(fileURL.path),
+              canonicalInput.hasPrefix(rootPrefix),
               let canonicalFile = HubPathContainment.canonicalPath(targetPath),
               canonicalFile.hasPrefix(rootPrefix),
-              canonicalFile == resolvedFile.path else {
+              canonicalFile == canonicalInput else {
             throw .modelConfigurationInvalid(path: fileURL.path, reason: "path escapes bundle directory")
         }
-        let data = try readRegularFileNoFollow(at: targetPath, maxBytes: maxBytes)
+        let data = try readRegularFileNoFollow(at: canonicalFile, maxBytes: maxBytes)
         return (URL(fileURLWithPath: canonicalFile), data)
     }
 
     private static func verifiedBundleDirectory(_ bundleDirectory: URL) throws(BasaltError) -> URL {
-        let resolved = bundleDirectory.resolvingSymlinksInPath().standardizedFileURL
-        var st = stat()
-        guard Darwin.lstat(resolved.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
-            throw .modelConfigurationInvalid(path: bundleDirectory.path, reason: "kernel bundle path is not a directory")
-        }
-        guard let canonical = HubPathContainment.canonicalPath(resolved.path) else {
+        guard let canonical = HubPathContainment.canonicalPath(bundleDirectory.path) else {
             throw .modelConfigurationInvalid(path: bundleDirectory.path, reason: "unable to canonicalize bundle directory")
+        }
+        var st = stat()
+        guard Darwin.lstat(canonical, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
+            throw .modelConfigurationInvalid(path: bundleDirectory.path, reason: "kernel bundle path is not a directory")
         }
         return URL(fileURLWithPath: canonical)
     }

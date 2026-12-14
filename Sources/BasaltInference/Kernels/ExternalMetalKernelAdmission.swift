@@ -126,7 +126,7 @@ public enum ExternalMetalKernelAdmission {
         try manifest.validate()
         let deviceName = try requireGPUDeviceName()
         try validateInputs(inputs, against: manifest.inputSpecs, path: bundle.sourceURL.path)
-        let outDTypes = try manifest.outputSpecs.map { try mlxDType(for: $0.dtype, path: bundle.sourceURL.path) }
+        let outDTypes = try resolveOutputDTypes(manifest.outputSpecs, path: bundle.sourceURL.path)
         let resolvedTemplate = try resolveTemplate(template, from: manifest, path: bundle.sourceURL.path)
         let (actualOutputs, refOutputs) = try executeKernelAndReference(
             bundle: bundle,
@@ -152,7 +152,7 @@ public enum ExternalMetalKernelAdmission {
             return try compileStandaloneLibrary(bundle: bundle, deviceName: deviceName)
         }
         let inputs = try synthesizeSmokeInputs(manifest.inputSpecs, path: bundle.sourceURL.path)
-        let outDTypes = try manifest.outputSpecs.map { try mlxDType(for: $0.dtype, path: bundle.sourceURL.path) }
+        let outDTypes = try resolveOutputDTypes(manifest.outputSpecs, path: bundle.sourceURL.path)
         let resolvedTemplate = try resolveTemplate(nil, from: manifest, path: bundle.sourceURL.path)
         let (outputs, _) = try executeKernelAndReference(
             bundle: bundle,
@@ -167,6 +167,18 @@ public enum ExternalMetalKernelAdmission {
             expectedDTypes: outDTypes,
             deviceName: deviceName
         )
+    }
+
+    private static func resolveOutputDTypes(
+        _ specs: [ExternalKernelTensorSpec],
+        path: String
+    ) throws(BasaltError) -> [DType] {
+        var result: [DType] = []
+        result.reserveCapacity(specs.count)
+        for spec in specs {
+            result.append(try mlxDType(for: spec.dtype, path: path))
+        }
+        return result
     }
 }
 

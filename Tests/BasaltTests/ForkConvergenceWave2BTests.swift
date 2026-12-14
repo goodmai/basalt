@@ -59,7 +59,7 @@ struct ForkConvergenceWave2BTests {
         let promptA = LMInput(tokens: MLXArray([Int32](1 ... 6)))
         let promptB = LMInput(tokens: MLXArray([Int32](1 ... 6)))
 
-        let seamOutput: ([Int], [Float]) = try await BasaltEvaluationSeam.performEvaluating(
+        let seamOutput: ([Int], [Float]) = await BasaltEvaluationSeam.performEvaluating(
             on: container,
             nonSendable: promptA
         ) { context, input in
@@ -68,7 +68,7 @@ struct ForkConvergenceWave2BTests {
             return (logits.shape, logits.asArray(Float.self))
         }
 
-        let stockOutput: ([Int], [Float]) = try await container.performEvaluating(
+        let stockOutput: ([Int], [Float]) = await container.performEvaluating(
             nonSendable: promptB
         ) { context, input in
             let logits = context.model(input.text[.newAxis, 0...], cache: nil, state: nil).logits
@@ -76,7 +76,7 @@ struct ForkConvergenceWave2BTests {
             return (logits.shape, logits.asArray(Float.self))
         }
 
-        let noArgOutput: ([Int], [Float]) = try await BasaltEvaluationSeam.performEvaluating(on: container) { context in
+        let noArgOutput: ([Int], [Float]) = await BasaltEvaluationSeam.performEvaluating(on: container) { context in
             let tokens = MLXArray([Int32](1 ... 6)).reshaped(1, 6)
             let logits = context.model(tokens, cache: nil)
             eval(logits)
@@ -88,7 +88,7 @@ struct ForkConvergenceWave2BTests {
         #expect(noArgOutput.0 == stockOutput.0)
         #expect(noArgOutput.1 == stockOutput.1)
 
-        let sentTokens = try await BasaltEvaluationSeam.performSending(
+        let sentTokens = await BasaltEvaluationSeam.performSending(
             on: container,
             nonSendable: LMInput(tokens: MLXArray([Int32](2 ... 5)))
         ) { _, input in
@@ -128,7 +128,8 @@ struct ForkConvergenceWave2BTests {
         let container = UntracedContainerModule(probe)
         let linear = Linear(4, 4, bias: false)
 
-        #expect(probe is UntracedModule)
+        let probeModule: Module = probe
+        #expect(probeModule is UntracedModule)
         #expect(BasaltCompiledTraceSeam.isUntraced(probe))
         #expect(!BasaltCompiledTraceSeam.isUntraced(linear))
         #expect(BasaltCompiledTraceSeam.containsUntracedModule(in: container))
@@ -150,13 +151,9 @@ struct ForkConvergenceWave2BTests {
 
         let moeModel = try TinyModel.make(.qwen35Moe)
         #expect(!BasaltCompiledTraceSeam.containsUntracedModule(in: moeModel))
-        if let module = moeModel as? Module {
-            ResidentExpertRoutingTap.installIfNeeded(in: module)
-            #expect(BasaltCompiledTraceSeam.containsUntracedModule(in: module))
-            BasaltCompiledTraceSeam.invalidateCompiledTraces(in: module)
-        } else {
-            Issue.record("expected TinyModel .qwen35Moe to be a Module")
-        }
+        ResidentExpertRoutingTap.installIfNeeded(in: moeModel)
+        #expect(BasaltCompiledTraceSeam.containsUntracedModule(in: moeModel))
+        BasaltCompiledTraceSeam.invalidateCompiledTraces(in: moeModel)
     }
 
     @Test("BasaltPrefillCompatibility abstracts PrefillParameters, UserInput.Processing, and RerankExecutionOptions")

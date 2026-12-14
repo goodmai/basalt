@@ -17,7 +17,7 @@ package enum HFExternalQuantImporter {
         if exp == 0 {
             return sign * (Float(mant) / 512.0)
         }
-        return sign * ldexp(1.0 + Float(mant) / 8.0, exp - 7)
+        return sign * scalbn(1.0 + Float(mant) / 8.0, exp - 7)
     }
 
     package static func dequantizeStandaloneFP8E4M3(
@@ -191,7 +191,7 @@ extension HFExternalQuantImporter {
         config: HFPackedInt4Config
     ) throws(BasaltError) -> MLXArray {
         guard let qzeros else {
-            return MLXArray(Float(8), [groups, outFeatures])
+            return MLXArray.ones([groups, outFeatures], dtype: .float32) * Float(8)
         }
         let zp: MLXArray
         if qzeros.ndim == 2 && qzeros.dim(0) == groups && qzeros.dim(1) == outFeatures / 8 {
@@ -293,7 +293,7 @@ extension HFExternalQuantImporter {
         config: HFPackedInt4Config
     ) throws(BasaltError) -> MLXArray {
         guard let qzeros else {
-            return MLXArray(Float(8), [outFeatures, numGroups])
+            return MLXArray.ones([outFeatures, numGroups], dtype: .float32) * Float(8)
         }
         let zp = try decodeCompressedZeroPointArray(
             qzeros, outFeatures: outFeatures, numGroups: numGroups, config: config

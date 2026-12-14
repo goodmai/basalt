@@ -159,7 +159,7 @@ struct ForkConvergenceWave2ATests {
             try BasaltMLAProjections.combined(Linear(32, 4 * 32, bias: false)).validate(basalt, context: "wrong_rows")
         }
         let mismatchedGroup = QuantizedLinear(
-            weight: MLXArray.zeros([4 * 64, 32], dtype: .float32), bias: nil, groupSize: 64, bits: 4, mode: .affine
+            weight: MLXArray.zeros([4 * 64, 64], dtype: .float32), bias: nil, groupSize: 64, bits: 4, mode: .affine
         )
         #expect(throws: (any Error).self) {
             try BasaltMLAProjections.combined(mismatchedGroup).validate(basalt, context: "bad_group")

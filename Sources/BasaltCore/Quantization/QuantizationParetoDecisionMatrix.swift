@@ -302,7 +302,7 @@ extension QuantizationParetoDecisionMatrix {
                 ? [mxfp4, pv4, pv32, low3]
                 : [mxfp4, pv32, low3]
         }
-        return [bf16, eightBit, pv4, mxfp4, pv32, low3]
+        return [bf16, eightBit, pv4, pv32, low3]
     }
 
     private static func sparseMoELadder(tier: AppleSiliconUMATier, prefersSpeed: Bool) -> [QuantCandidateProfile] {
