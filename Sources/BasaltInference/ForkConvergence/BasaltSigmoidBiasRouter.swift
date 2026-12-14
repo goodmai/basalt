@@ -11,7 +11,7 @@ private let basaltSigmoidRouterTopKSource = """
     float v = static_cast<float>(selection[row * E_ + t]);
     uint b = (v == 0.0f) ? 0u : as_type<uint>(v);
     uint mono = isnan(v) ? 0xFFFFFFFFu : (b ^ ((uint)(((int)b) >> 31) | 0x80000000u));
-    uint tie = DESCENDING_ ? (0xFFFFFFFFu - t) : t;
+    uint tie = TOP_DOWN_ ? (0xFFFFFFFFu - t) : t;
     ulong key = (((ulong)mono) << 32) | (ulong)tie;
     sk[t] = key;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -21,7 +21,7 @@ private let basaltSigmoidRouterTopKSource = """
         above += (sk[j] > key) ? 1 : 0;
     }
     if (above < K_) {
-        uint slot = DESCENDING_ ? (uint)above : (uint)(K_ - 1 - above);
+        uint slot = TOP_DOWN_ ? (uint)above : (uint)(K_ - 1 - above);
         top_v[slot] = static_cast<float>(values[row * E_ + t]);
         inds[row * K_ + slot] = t;
     }
@@ -69,7 +69,7 @@ package enum BasaltSigmoidBiasRouter {
                     ("E_", experts),
                     ("K_", k),
                     ("NORMALIZE_", normalize ? 2 : 0),
-                    ("DESCENDING_", 1),
+                    ("TOP_DOWN_", 1),
                 ],
                 grid: (experts, rows, 1),
                 threadGroup: (experts, 1, 1),
