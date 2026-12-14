@@ -52,15 +52,18 @@ public struct PlayStrategySolverOptions: Sendable, Equatable {
     public var draughtsMaxDepth: Int
     public var draughtsTimeLimitMs: Int
     public var backgammonPlies: Int
+    public var draughtsNNUE: DraughtsNNUE?
 
     public init(
         draughtsMaxDepth: Int = 12,
         draughtsTimeLimitMs: Int = 250,
-        backgammonPlies: Int = 2
+        backgammonPlies: Int = 2,
+        draughtsNNUE: DraughtsNNUE? = nil
     ) {
         self.draughtsMaxDepth = max(1, min(30, draughtsMaxDepth))
         self.draughtsTimeLimitMs = max(20, min(30_000, draughtsTimeLimitMs))
         self.backgammonPlies = max(1, min(2, backgammonPlies))
+        self.draughtsNNUE = draughtsNNUE
     }
 }
 
@@ -169,7 +172,9 @@ public actor PlayStrategyNativeMoveSelector: PlayStrategyMoveSelector {
         var actions: [Int] = []
         var lastScore = 0
         for _ in 0 ..< 24 {
-            let result = DraughtsDeepSearch.search(cursor, config: config, historyHashes: hashes, table: &table)
+            let result = DraughtsDeepSearch.search(
+                cursor, config: config, historyHashes: hashes, table: &table, nnue: options.draughtsNNUE
+            )
             guard let act = result.bestAction else {
                 throw PlayStrategyBotError.invalidPosition("Draughts100 search returned no legal move")
             }
@@ -191,7 +196,9 @@ public actor PlayStrategyNativeMoveSelector: PlayStrategyMoveSelector {
         var actions: [Int] = []
         var lastScore = 0
         for _ in 0 ..< 16 {
-            let result = DraughtsDeepSearch.search(cursor, config: config, historyHashes: hashes, table: &table)
+            let result = DraughtsDeepSearch.search(
+                cursor, config: config, historyHashes: hashes, table: &table, nnue: options.draughtsNNUE
+            )
             guard let act = result.bestAction else {
                 throw PlayStrategyBotError.invalidPosition("Checkers search returned no legal move")
             }
