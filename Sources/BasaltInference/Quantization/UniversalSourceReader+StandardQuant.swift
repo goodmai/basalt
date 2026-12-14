@@ -61,6 +61,14 @@ extension UniversalSourceReader {
         quantMethod == "mxfp8" || mode == "mxfp8" || (quantMethod == "fp8" && hasWeightScaleInv(in: directory))
     }
 
+    package static func isExternalHFQuantFormat(_ format: String) -> Bool {
+        format == "hf:fp8"
+            || format.hasPrefix("hf:awq:")
+            || format.hasPrefix("hf:gptq:")
+            || format.hasPrefix("hf:compressed-tensors:")
+            || format.hasPrefix("hf:autoround:")
+    }
+
     package static func exportExternalHFQuantDense(
         from source: URL,
         to output: URL,

@@ -272,6 +272,9 @@ extension UniversalSourceReader {
             onStep?("canonical HF MXFP8 decode wrote \(summary.outputTensors) tensor(s) in \(summary.shards) shard(s)")
             return summary
         }
+        if isExternalHFQuantFormat(detected.format) {
+            return try exportExternalHFQuantDense(from: source, to: output, dtype: dtype, onStep: onStep)
+        }
         if isMediaDiTCheckpointDirectory(source) {
             return try exportMediaDiTCanonicalDense(from: source, to: output, dtype: dtype, onStep: onStep)
         }
