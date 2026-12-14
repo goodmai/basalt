@@ -57,10 +57,10 @@ extension SolverCommand {
         var uciStdio: Bool = false
 
         @Option(name: .long, help: "Maximum search depth for Draughts/Checkers (1-30).")
-        var searchDepth: Int = 12
+        var searchDepth: Int = 18
 
         @Option(name: .long, help: "Maximum per-move time budget in milliseconds for Draughts/Checkers (20-30000).")
-        var draughtsTimeMs: Int = 250
+        var draughtsTimeMs: Int = 1500
 
         @Option(name: .long, help: "Optional path to draughts_nnue.safetensors evaluator.")
         var nnue: String?

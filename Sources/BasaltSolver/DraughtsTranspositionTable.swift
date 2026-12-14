@@ -154,7 +154,7 @@ public struct DraughtsTranspositionTable: Sendable {
     }
 
     private static func normalizedPowerOfTwo(_ requested: Int) -> Int {
-        let clamped = min(max(requested, 64), 1 << 20)
+        let clamped = min(max(requested, 64), 1 << 22)
         var size = 64
         while size < clamped { size <<= 1 }
         return size

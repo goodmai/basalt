@@ -233,6 +233,39 @@ public struct DraughtsVariantSpec: Sendable, Equatable {
     public let phaseBucketCount: Int
     public let piecesPerBucketDivisor: Int
 
+    public init(
+        prefix: String,
+        squareCount: Int,
+        featureCount: Int,
+        hiddenDims: Int,
+        phaseBucketCount: Int,
+        piecesPerBucketDivisor: Int
+    ) {
+        self.prefix = prefix
+        self.squareCount = squareCount
+        self.featureCount = featureCount
+        self.hiddenDims = hiddenDims
+        self.phaseBucketCount = phaseBucketCount
+        self.piecesPerBucketDivisor = piecesPerBucketDivisor
+    }
+
+    public func withArchitecture(
+        hiddenDims: Int,
+        phaseBucketCount: Int,
+        piecesPerBucketDivisor: Int? = nil
+    ) -> DraughtsVariantSpec {
+        let maxPieces = prefix == "draughts100" ? 40 : 24
+        let divisor = piecesPerBucketDivisor ?? max(1, (maxPieces + phaseBucketCount - 1) / phaseBucketCount)
+        return DraughtsVariantSpec(
+            prefix: prefix,
+            squareCount: squareCount,
+            featureCount: featureCount,
+            hiddenDims: hiddenDims,
+            phaseBucketCount: phaseBucketCount,
+            piecesPerBucketDivisor: max(1, divisor)
+        )
+    }
+
     public static let draughts100 = DraughtsVariantSpec(
         prefix: "draughts100",
         squareCount: 50,
@@ -253,53 +286,6 @@ public struct DraughtsVariantSpec: Sendable, Equatable {
 
     public var hiddenVecs: Int { hiddenDims / 8 }
     public var boardMask: UInt64 { (UInt64(1) << UInt64(squareCount)) - 1 }
-}
-
-public struct DraughtsNNUEAccumulator: Sendable, Equatable {
-    public var stm = InlineArray<16, SIMD8<Int16>>(repeating: .zero)
-    public var nstm = InlineArray<16, SIMD8<Int16>>(repeating: .zero)
-
-    public init() {}
-
-    public mutating func reset(bias: [SIMD8<Int16>]) {
-        for v in 0 ..< 16 {
-            stm[v] = bias[v]
-            nstm[v] = bias[v]
-        }
-    }
-
-    public mutating func addFeature(
-        _ featureIndex: Int,
-        toSTM: Bool,
-        weights: UnsafeBufferPointer<SIMD8<Int16>>
-    ) {
-        let base = featureIndex * 16
-        if toSTM {
-            for v in 0 ..< 16 { stm[v] &+= weights[base + v] }
-        } else {
-            for v in 0 ..< 16 { nstm[v] &+= weights[base + v] }
-        }
-    }
-
-    public mutating func removeFeature(
-        _ featureIndex: Int,
-        fromSTM: Bool,
-        weights: UnsafeBufferPointer<SIMD8<Int16>>
-    ) {
-        let base = featureIndex * 16
-        if fromSTM {
-            for v in 0 ..< 16 { stm[v] &-= weights[base + v] }
-        } else {
-            for v in 0 ..< 16 { nstm[v] &-= weights[base + v] }
-        }
-    }
-
-    public static func == (lhs: DraughtsNNUEAccumulator, rhs: DraughtsNNUEAccumulator) -> Bool {
-        for v in 0 ..< 16 {
-            if lhs.stm[v] != rhs.stm[v] || lhs.nstm[v] != rhs.nstm[v] { return false }
-        }
-        return true
-    }
 }
 
 public struct DraughtsNNUEQuantization: Sendable, Equatable {
@@ -337,7 +323,12 @@ public struct DraughtsVariantNNUE: Sendable, Equatable {
         outputWeights: [SIMD8<Int16>],
         outputBias: [Int32]
     ) throws(DraughtsNNUEError) {
-        guard spec.hiddenDims == 128,
+        guard spec.hiddenDims >= 8,
+              spec.hiddenDims <= DraughtsNNUEAccumulator.maxVecs * 8,
+              spec.hiddenDims % 8 == 0,
+              spec.phaseBucketCount >= 1,
+              spec.phaseBucketCount <= 16,
+              spec.piecesPerBucketDivisor >= 1,
               spec.featureCount == spec.squareCount * 4,
               featureWeights.count == spec.featureCount * spec.hiddenVecs,
               featureBias.count == spec.hiddenVecs,
@@ -365,7 +356,7 @@ public struct DraughtsVariantNNUE: Sendable, Equatable {
         oppKings: UInt64
     ) -> DraughtsNNUEAccumulator {
         let mask = spec.boardMask
-        var acc = DraughtsNNUEAccumulator()
+        var acc = DraughtsNNUEAccumulator(activeVecs: spec.hiddenVecs)
         acc.reset(bias: featureBias)
         featureWeights.withUnsafeBufferPointer { weights in
             addPlane(ownMen & mask, stmPlane: 0, nstmPlane: 2, weights: weights, acc: &acc)
@@ -442,7 +433,10 @@ public struct DraughtsNNUE: Sendable, Equatable {
     public let checkers: DraughtsVariantNNUE
 
     public init(draughts100: DraughtsVariantNNUE, checkers: DraughtsVariantNNUE) throws(DraughtsNNUEError) {
-        guard draughts100.spec == .draughts100, checkers.spec == .checkers else {
+        guard draughts100.spec.prefix == "draughts100",
+              draughts100.spec.squareCount == 50,
+              checkers.spec.prefix == "checkers",
+              checkers.spec.squareCount == 32 else {
             throw .invalidSafetensors("Variant specs must match draughts100 and checkers")
         }
         self.draughts100 = draughts100
@@ -467,8 +461,10 @@ public struct DraughtsNNUE: Sendable, Equatable {
             qb: try parseMetaInt32("qb", defaultValue: 64, in: header.metadata),
             scale: try parseMetaInt32("scale", defaultValue: 400, in: header.metadata)
         )
-        let d100 = try loadVariant(spec: .draughts100, quantization: quantization, header: header, data: data)
-        let chk = try loadVariant(spec: .checkers, quantization: quantization, header: header, data: data)
+        let d100Spec = try resolveVariantSpec(base: .draughts100, in: header.metadata)
+        let chkSpec = try resolveVariantSpec(base: .checkers, in: header.metadata)
+        let d100 = try loadVariant(spec: d100Spec, quantization: quantization, header: header, data: data)
+        let chk = try loadVariant(spec: chkSpec, quantization: quantization, header: header, data: data)
         return try DraughtsNNUE(draughts100: d100, checkers: chk)
     }
 
@@ -493,30 +489,51 @@ public struct DraughtsNNUE: Sendable, Equatable {
 
 extension DraughtsNNUE {
     private static func validateMetadata(_ meta: [String: String]) throws(DraughtsNNUEError) {
-        if let arch = meta["architecture"], arch != "DualBitboardNNUE-SCReLU-INT16" {
+        if let arch = meta["architecture"],
+           arch != "DualBitboardNNUE-SCReLU-INT16",
+           arch != "DualBitboardNNUE-v2-SCReLU-INT16" {
             throw .invalidSafetensors("Unsupported architecture \(arch)")
         }
         if let act = meta["activation"], act != "screlu" {
             throw .invalidSafetensors("Unsupported activation \(act)")
         }
-        try validateVariantMetadata(spec: .draughts100, in: meta)
-        try validateVariantMetadata(spec: .checkers, in: meta)
     }
 
-    private static func validateVariantMetadata(
-        spec: DraughtsVariantSpec,
+    private static func resolveVariantSpec(
+        base: DraughtsVariantSpec,
         in meta: [String: String]
-    ) throws(DraughtsNNUEError) {
-        let checks: [(String, Int)] = [
-            ("\(spec.prefix)_features", spec.featureCount),
-            ("\(spec.prefix)_hidden_dim", spec.hiddenDims),
-            ("\(spec.prefix)_phase_buckets", spec.phaseBucketCount),
-        ]
-        for (key, expected) in checks {
-            if let raw = meta[key], Int(raw) != expected {
-                throw .invalidSafetensors("Metadata \(key)=\(raw) does not match expected \(expected)")
-            }
+    ) throws(DraughtsNNUEError) -> DraughtsVariantSpec {
+        if let raw = meta["\(base.prefix)_features"], Int(raw) != base.featureCount {
+            throw .invalidSafetensors("Metadata \(base.prefix)_features=\(raw) does not match expected \(base.featureCount)")
         }
+        let hiddenDims = try parseMetaBoundedInt(
+            "\(base.prefix)_hidden_dim", defaultValue: base.hiddenDims, range: 8 ... 512, in: meta
+        )
+        guard hiddenDims % 8 == 0 else {
+            throw .invalidSafetensors("Metadata \(base.prefix)_hidden_dim=\(hiddenDims) must be a multiple of 8")
+        }
+        let buckets = try parseMetaBoundedInt(
+            "\(base.prefix)_phase_buckets", defaultValue: base.phaseBucketCount, range: 1 ... 16, in: meta
+        )
+        let divisor: Int? = if meta["\(base.prefix)_pieces_per_bucket"] != nil {
+            try parseMetaBoundedInt("\(base.prefix)_pieces_per_bucket", defaultValue: base.piecesPerBucketDivisor, range: 1 ... 40, in: meta)
+        } else {
+            nil
+        }
+        return base.withArchitecture(hiddenDims: hiddenDims, phaseBucketCount: buckets, piecesPerBucketDivisor: divisor)
+    }
+
+    private static func parseMetaBoundedInt(
+        _ key: String,
+        defaultValue: Int,
+        range: ClosedRange<Int>,
+        in meta: [String: String]
+    ) throws(DraughtsNNUEError) -> Int {
+        guard let raw = meta[key] else { return defaultValue }
+        guard let parsed = Int(raw), range.contains(parsed) else {
+            throw .invalidSafetensors("Invalid metadata \(key)=\(raw)")
+        }
+        return parsed
     }
 
     private static func parseMetaInt32(
