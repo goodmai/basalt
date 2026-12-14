@@ -1,4 +1,5 @@
 import BasaltEnvs
+import Darwin
 import Foundation
 
 public enum UCISearchLimit: Sendable, Codable, Equatable {
@@ -136,14 +137,23 @@ public actor ScriptedEngineTransport: EngineLineTransport {
 public actor SubprocessEngineTransport: EngineLineTransport {
     private let executablePath: String
     private let arguments: [String]
+    private let policy: UCIChessSandboxPolicy
     private var process: Process?
     private var stdinHandle: FileHandle?
+    private var outReadHandle: FileHandle?
     private var stdoutIterator: AsyncLineSequence<FileHandle.AsyncBytes>.AsyncIterator?
     private var runGeneration: UInt64 = 0
+    private var processGroupOwned = false
+    private var closed = false
 
-    public init(executablePath: String, arguments: [String] = []) {
+    public init(
+        executablePath: String,
+        arguments: [String] = [],
+        policy: UCIChessSandboxPolicy = UCIChessSandboxPolicy()
+    ) {
         self.executablePath = executablePath
         self.arguments = arguments
+        self.policy = policy
     }
 
     public func send(_ line: String) async throws {
@@ -166,26 +176,65 @@ public actor SubprocessEngineTransport: EngineLineTransport {
     }
 
     public func close() async {
-        runGeneration &+= 1
-        try? stdinHandle?.close()
-        process?.terminate()
-        stdinHandle = nil
-        stdoutIterator = nil
-        process = nil
+        withTaskCancellationShield {
+            closed = true
+            runGeneration &+= 1
+            if let stdinHandle, process?.isRunning == true {
+                try? stdinHandle.write(contentsOf: Data("quit\n".utf8))
+            }
+            try? stdinHandle?.close()
+            if let proc = process, proc.isRunning {
+                let pid = proc.processIdentifier
+                if pid > 0 {
+                    _ = Darwin.kill(processGroupOwned ? -pid : pid, SIGTERM)
+                } else {
+                    proc.terminate()
+                }
+            }
+            try? outReadHandle?.close()
+            stdinHandle = nil
+            outReadHandle = nil
+            stdoutIterator = nil
+            process = nil
+            processGroupOwned = false
+        }
     }
 
     private func ensureRunning() throws {
+        guard !closed else { throw UCIChessError.closed }
         guard process == nil else { return }
+        let verifiedPath = try policy.validateExecutable(at: executablePath)
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: executablePath)
+        proc.executableURL = URL(fileURLWithPath: verifiedPath)
         proc.arguments = arguments
+        proc.environment = UCIChessSandboxPolicy.scrubbedEnvironment()
         let inPipe = Pipe()
         let outPipe = Pipe()
         proc.standardInput = inPipe
         proc.standardOutput = outPipe
-        try proc.run()
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+        } catch {
+            try? inPipe.fileHandleForReading.close()
+            try? inPipe.fileHandleForWriting.close()
+            try? outPipe.fileHandleForReading.close()
+            try? outPipe.fileHandleForWriting.close()
+            throw error
+        }
+        try? inPipe.fileHandleForReading.close()
+        try? outPipe.fileHandleForWriting.close()
+        let writeHandle = inPipe.fileHandleForWriting
+        if writeHandle.fileDescriptor >= 0 { _ = Darwin.fcntl(writeHandle.fileDescriptor, F_SETNOSIGPIPE, 1) }
+        let pid = proc.processIdentifier
+        if pid > 0 {
+            if Darwin.setpgid(pid, pid) == 0 || (errno == EACCES && Darwin.getpgid(pid) == pid) {
+                processGroupOwned = true
+            }
+        }
         self.process = proc
-        self.stdinHandle = inPipe.fileHandleForWriting
+        self.stdinHandle = writeHandle
+        self.outReadHandle = outPipe.fileHandleForReading
         self.stdoutIterator = outPipe.fileHandleForReading.bytes.lines.makeAsyncIterator()
     }
 }

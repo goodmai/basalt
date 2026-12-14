@@ -13,6 +13,7 @@ package actor MetricsSnapshotCache {
     private let clock: @Sendable () -> Double
     private var cachedText: String?
     private var cachedAt: Double = -.infinity
+    private var generation: UInt64 = 0
     private var inFlight: Task<String, Never>?
     private var stats = Stats()
 
@@ -39,18 +40,22 @@ package actor MetricsSnapshotCache {
             return await running.value
         }
         stats.misses += 1
+        let gen = generation
         let task = Task { @concurrent in
             await producer()
         }
         inFlight = task
         let rendered = await task.value
-        cachedText = rendered
-        cachedAt = clock()
         inFlight = nil
+        if gen == generation {
+            cachedText = rendered
+            cachedAt = clock()
+        }
         return rendered
     }
 
     package func invalidate() {
+        generation &+= 1
         cachedText = nil
         cachedAt = -.infinity
     }

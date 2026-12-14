@@ -208,13 +208,8 @@ public enum UCIChessProtocolCodec: Sendable {
     public static func validateMove(_ rawUCI: String, on position: Chess) throws(UCIChessError) -> String {
         do {
             let action = try position.action(uci: Substring(rawUCI))
-            if let canonical = position.uci(forAction: action) {
-                return canonical
-            }
-            return rawUCI
-        } catch {
-            throw .illegalEngineMove(uci: rawUCI, fen: position.fen)
-        }
+            return position.uci(forAction: action) ?? rawUCI
+        } catch { throw .illegalEngineMove(uci: rawUCI, fen: position.fen) }
     }
 
     private static func extractOptionMetadata(name: String, kind: UCIChessOptionKind, tail: [String]) -> UCIChessOption {
@@ -308,9 +303,7 @@ public struct ExternalUCIChessConfig: Sendable, Codable, Equatable {
     public var extraOptions: [String: String] = [:]
 
     public init(
-        engineName: String = "stockfish",
-        isChess960: Bool = false,
-        multiPV: Int = 1,
+        engineName: String = "stockfish", isChess960: Bool = false, multiPV: Int = 1,
         defaultLimits: UCIChessSearchLimits = UCIChessSearchLimits(moveTimeMs: 50)
     ) {
         self.engineName = engineName
@@ -354,6 +347,9 @@ public actor ExternalUCIChessEngine: LichessMoveSelector {
     private var sessionEpoch: UInt64 = 1
     private var activeChess960: Bool
     private var ponderCandidates: [String: String] = [:]
+    private var turnBusy = false
+    private var turnWaiters: [CheckedContinuation<Void, Never>] = []
+    private var needsReadySync = false
 
     public init(
         transport: any UCIChessLineTransport,
@@ -365,23 +361,22 @@ public actor ExternalUCIChessEngine: LichessMoveSelector {
     }
 
     public init(
-        executablePath: String,
-        arguments: [String] = [],
-        config: ExternalUCIChessConfig = ExternalUCIChessConfig(),
-        policy: UCIChessSandboxPolicy = UCIChessSandboxPolicy(),
-        clock: any Clock<Duration> = ContinuousClock()
+        executablePath: String, arguments: [String] = [], config: ExternalUCIChessConfig = ExternalUCIChessConfig(),
+        policy: UCIChessSandboxPolicy = UCIChessSandboxPolicy(), clock: any Clock<Duration> = ContinuousClock()
     ) {
-        self.transport = UCIChessProcessTransport(
-            executablePath: executablePath,
-            arguments: arguments,
-            policy: policy,
-            clock: clock
-        )
+        self.transport = UCIChessProcessTransport(executablePath: executablePath, arguments: arguments, policy: policy, clock: clock)
         self.config = config
         self.activeChess960 = config.isChess960
     }
 
     public func start() async throws -> UCIChessIdentity {
+        await acquireTurn()
+        defer { releaseTurn() }
+        try Task.checkCancellation()
+        return try await startLocked()
+    }
+
+    private func startLocked() async throws -> UCIChessIdentity {
         if let identity, initialized { return identity }
         try checkActive(epoch: sessionEpoch)
         let epoch = sessionEpoch
@@ -390,9 +385,7 @@ public actor ExternalUCIChessEngine: LichessMoveSelector {
         try await transport.sendLine("uci")
         let id = try await readHandshake(epoch: epoch)
         try checkActive(epoch: epoch)
-        for cmd in config.optionCommands(for: id) {
-            try await transport.sendLine(cmd)
-        }
+        for cmd in config.optionCommands(for: id) { try await transport.sendLine(cmd) }
         try await awaitReadyOK(epoch: epoch)
         try checkActive(epoch: epoch)
         self.identity = id
@@ -401,17 +394,26 @@ public actor ExternalUCIChessEngine: LichessMoveSelector {
     }
 
     public func newGame(isChess960: Bool? = nil) async throws {
-        _ = try await start()
+        await acquireTurn()
+        defer { releaseTurn() }
+        try Task.checkCancellation()
+        _ = try await startLocked()
         let epoch = sessionEpoch
-        if let isChess960 { try await syncChess960(isChess960) }
+        try await flushPendingSync(epoch: epoch)
+        if let isChess960 { try await syncChess960(isChess960); try checkActive(epoch: epoch) }
         try await transport.sendLine("ucinewgame")
         try await awaitReadyOK(epoch: epoch)
     }
 
     public func analyze(position: Chess, movesUCI: [String] = [], limits: UCIChessSearchLimits? = nil) async throws -> UCIChessBestMove {
-        _ = try await start()
+        await acquireTurn()
+        defer { releaseTurn() }
+        try Task.checkCancellation()
+        _ = try await startLocked()
         let epoch = sessionEpoch
+        try await flushPendingSync(epoch: epoch)
         try await syncChess960(position.isChess960)
+        try checkActive(epoch: epoch)
         let posCmd = movesUCI.isEmpty
             ? UCIChessProtocolCodec.positionCommand(fen: position.fen)
             : UCIChessProtocolCodec.positionCommand(fen: nil, movesUCI: movesUCI)
@@ -436,12 +438,9 @@ public actor ExternalUCIChessEngine: LichessMoveSelector {
         if let ponder = result.ponderMove { ponderCandidates[request.gameId] = ponder }
         else { ponderCandidates.removeValue(forKey: request.gameId) }
         return LichessMoveChoice(
-            uci: uci,
-            elapsedMs: LichessDeepChessSelector.elapsedMilliseconds(since: startInstant),
+            uci: uci, elapsedMs: LichessDeepChessSelector.elapsedMilliseconds(since: startInstant),
             searchScoreCp: Float(result.primaryInfo?.score?.centipawnEquivalent() ?? 0),
-            depthBin: result.primaryInfo?.depth ?? 0,
-            usedPreSearchOverride: false
-        )
+            depthBin: result.primaryInfo?.depth ?? 0, usedPreSearchOverride: false)
     }
 
     public func finishGame(gameId: String) async { ponderCandidates.removeValue(forKey: gameId) }
@@ -452,6 +451,7 @@ public actor ExternalUCIChessEngine: LichessMoveSelector {
         await withTaskCancellationShield {
             closed = true
             initialized = false
+            needsReadySync = false
             sessionEpoch &+= 1
             ponderCandidates.removeAll()
             await transport.close()
@@ -474,6 +474,22 @@ public actor ExternalUCIChessEngine: LichessMoveSelector {
 }
 
 private extension ExternalUCIChessEngine {
+    func acquireTurn() async {
+        guard turnBusy else { turnBusy = true; return }
+        await withCheckedContinuation { turnWaiters.append($0) }
+    }
+
+    func releaseTurn() {
+        if turnWaiters.isEmpty { turnBusy = false } else { turnWaiters.removeFirst().resume() }
+    }
+
+    func flushPendingSync(epoch: UInt64) async throws {
+        guard needsReadySync else { return }
+        try await awaitReadyOK(epoch: epoch)
+        try checkActive(epoch: epoch)
+        needsReadySync = false
+    }
+
     func syncChess960(_ target: Bool) async throws {
         guard target != activeChess960 else { return }
         try await transport.sendLine(UCIChessProtocolCodec.setOptionCommand(name: "UCI_Chess960", value: target ? "true" : "false"))
@@ -523,13 +539,17 @@ private extension ExternalUCIChessEngine {
             }
             throw UCIChessError.protocolViolation("EOF before bestmove")
         } catch is CancellationError {
+            needsReadySync = true
             await withTaskCancellationShield { try? await transport.sendLine("stop") }
             throw UCIChessError.cancelled
         } catch let error as UCIChessError {
             if case .timeout = error {
+                needsReadySync = true
+                try checkActive(epoch: epoch)
                 try? await transport.sendLine("stop")
                 let grace = Duration.milliseconds(min(200, max(10, config.handshakeTimeoutMs)))
                 if let graceful = try? await readUntilBestMove(timeout: grace, epoch: epoch, infos: &infos, byMultiPV: &byMultiPV) {
+                    needsReadySync = false
                     return graceful
                 }
             }
@@ -551,11 +571,7 @@ private extension ExternalUCIChessEngine {
                 byMultiPV[info.multiPV] = info
             } else if let parsed = UCIChessProtocolCodec.parseBestMove(line) {
                 return UCIChessBestMove(
-                    bestMove: parsed.bestMove,
-                    ponderMove: parsed.ponderMove,
-                    infoLines: infos,
-                    multiPVLines: byMultiPV
-                )
+                    bestMove: parsed.bestMove, ponderMove: parsed.ponderMove, infoLines: infos, multiPVLines: byMultiPV)
             }
         }
         return nil
@@ -571,10 +587,7 @@ private extension ExternalUCIChessEngine {
             return config.defaultLimits
         }
         return UCIChessSearchLimits.clock(
-            wtimeMs: max(10, request.state.wtime),
-            btimeMs: max(10, request.state.btime),
-            wincMs: max(0, request.state.winc),
-            bincMs: max(0, request.state.binc)
-        )
+            wtimeMs: max(10, request.state.wtime), btimeMs: max(10, request.state.btime),
+            wincMs: max(0, request.state.winc), bincMs: max(0, request.state.binc))
     }
 }

@@ -82,7 +82,8 @@ extension ExpertStore {
     }
 
     func gpuSlotMap(module: Int) -> MLXArray {
-        gpuSlotMaps.slotMap(
+        hasPendingOptimisticReads = true
+        return gpuSlotMaps.slotMap(
             module: module,
             table: modules[module].table,
             numExperts: layouts[module].numExperts
@@ -94,6 +95,36 @@ extension ExpertStore {
             warmFromPrefill()
         }
         drainAllInFlight()
+        synchronizeAllSlotWrites()
+    }
+
+    func synchronizeSlotWrites(modules targetModules: [Int]) {
+        guard !targetModules.isEmpty else { return }
+        var pending: [MLXArray] = []
+        for module in targetModules {
+            if let array = pendingSlotReads.removeValue(forKey: module) {
+                pending.append(array)
+            }
+        }
+        if !pending.isEmpty {
+            eval(pending)
+        }
+        if hasPendingOptimisticReads {
+            hasPendingOptimisticReads = false
+            Stream.defaultStream.synchronize()
+        }
+    }
+
+    func synchronizeAllSlotWrites() {
+        let pending = Array(pendingSlotReads.values)
+        pendingSlotReads.removeAll(keepingCapacity: true)
+        if !pending.isEmpty {
+            eval(pending)
+        }
+        if hasPendingOptimisticReads {
+            hasPendingOptimisticReads = false
+            Stream.defaultStream.synchronize()
+        }
     }
 
     func supportsOptimisticDecode(forGroup group: Int, topK: Int) -> Bool {
@@ -128,6 +159,7 @@ extension ExpertStore {
         routing.record(module: state.layer, routed)
         observeDecode(group: group, routed: routed)
         var batch: [ExpertReader.Request] = []
+        var dirtyModules: [Int] = []
         for member in state.modules {
             guard let placement = modules[member].table.place(unique) else { return false }
             stats.hits += unique.count - placement.misses
@@ -135,10 +167,12 @@ extension ExpertStore {
             stats.evictions += placement.evictions
             stats.prefetchHits += placement.prefetchHits
             if !placement.loads.isEmpty {
+                dirtyModules.append(member)
                 batch += requests(module: member, placement.loads)
             }
         }
         if !batch.isEmpty {
+            synchronizeSlotWrites(modules: dirtyModules)
             ExpertReader.read(batch)
         }
         return true

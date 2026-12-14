@@ -187,7 +187,7 @@ public final class DynamicMoEBlock: Module, UnaryLayer {
 
     private func routeTokens(logits: MLXArray) -> FusedMoERouterOutput {
         if hasRouterCorrectionBias {
-            let (idx, w) = sigmoidBiasRouterTopK(logits, bias: scoreBias, k: topK, normalize: normTopkProb, fused: useFusedRouterKernel)
+            let (idx, w) = BasaltSigmoidBiasRouter.route(logits, bias: scoreBias, k: topK, normalize: normTopkProb, fused: useFusedRouterKernel)
             return FusedMoERouterOutput(indices: idx, weights: w)
         }
         return useFusedRouterKernel

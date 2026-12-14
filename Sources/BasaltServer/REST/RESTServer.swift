@@ -32,6 +32,7 @@ package struct RESTServer: Sendable {
     private(set) var metricsCache = MetricsSnapshotCache()
     private(set) var tokenizeOps = TokenizeOperations.utf8ScalarFallback()
     private(set) var adminLibrary: AdminLibraryController?
+    private(set) var solverChessProvider: (any SolverChessServiceProvider)?
 
     let shutdownDeadline: Duration
     let handleSignals: Bool
@@ -253,6 +254,7 @@ extension RESTServer {
         ComposeSearchController(orchestrator: orchestrator, registry: registry, services: graphServices).add(to: oai)
         GraphQLController(executor: GraphQLExecutor(readModel: readModel, orchestrator: orchestrator, pipelines: registry, compose: compose, graphServices: graphServices)).add(to: oai)
         HealthRoutes(orchestrator: orchestrator, compose: compose).add(to: oai)
+        SolverChessController(provider: solverChessProvider).add(to: oai)
     }
 }
 
@@ -487,7 +489,10 @@ extension RESTServer {
         "/v1/compose/apply":       { "post": { "summary": "Apply a changed compose file to the running system ({\"yaml\": ...}): loads added models, reloads changed ones, unloads removed ones and swaps the pipelines; refuses changes that need a restart (basalt compose up on a running system)" } },
         "/v1/compose/plan":        { "post": { "summary": "Dry-run compute plan for a compose YAML ({\"yaml\", \"budget_gb\"?, \"assume_size_gb\"?}): checks local sizes without downloading or loading models" } },
         "/v1/graphql":             { "post": { "summary": "GraphQL API over unified BasaltReadModel (telemetry, model facts, compose models/graphs/runs/searches, and compose/pipeline mutations; admin-only)" } },
-        "/v1/graphql/schema":      { "get":  { "summary": "GraphQL SDL schema text (admin-only)" } }
+        "/v1/graphql/schema":      { "get":  { "summary": "GraphQL SDL schema text (admin-only)" } },
+        "/v1/solver/chess/engines":  { "get":  { "summary": "Discover installed local UCI chess engines" } },
+        "/v1/solver/chess/analyze":  { "post": { "summary": "Analyze a chess FEN position with a UCI engine (multi-PV)" } },
+        "/v1/solver/chess/gauntlet": { "post": { "summary": "Run a paired-opening SPRT chess engine gauntlet" } }
       }
     }
     """#
@@ -495,6 +500,12 @@ extension RESTServer {
     package func withDuplexSpeech(_ provider: (any DuplexSpeechProvider)?) -> RESTServer {
         var server = self
         server.duplexSpeechProvider = provider
+        return server
+    }
+
+    package func withSolverChessProvider(_ provider: (any SolverChessServiceProvider)?) -> RESTServer {
+        var server = self
+        server.solverChessProvider = provider
         return server
     }
 }

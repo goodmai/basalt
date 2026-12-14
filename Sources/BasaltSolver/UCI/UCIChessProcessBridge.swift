@@ -204,7 +204,7 @@ private final class UCIChessPipeBox: Sendable {
         var terminated = false
         var terminationStatus: Int32 = 0
         var nextWaiterId: UInt64 = 1
-        var lineWaiter: (id: UInt64, cont: CheckedContinuation<String?, any Error>)?
+        var lineWaiters: [(id: UInt64, cont: CheckedContinuation<String?, any Error>)] = []
         var cancelledLineWaiters: Set<UInt64> = []
         var exitWaiter: (id: UInt64, cont: CheckedContinuation<Int32, Never>)?
         var cancelledExitWaiters: Set<UInt64> = []
@@ -228,26 +228,23 @@ private final class UCIChessPipeBox: Sendable {
     }
 
     func appendStdout(_ chunk: Data) {
-        var toResume: CheckedContinuation<String?, any Error>?
-        var resumedLine: String?
+        var resumed: [(CheckedContinuation<String?, any Error>, String)] = []
         state.withLock { s in
             s.stdoutBuffer.append(chunk)
             if s.stdoutBuffer.count > maxLineBytes * 4 {
                 s.stdoutBuffer.removeFirst(s.stdoutBuffer.count - maxLineBytes * 2)
             }
             Self.extractLines(from: &s.stdoutBuffer, into: &s.pendingLines, maxLineBytes: maxLineBytes, maxBufferedLines: maxBufferedLines)
-            if !s.pendingLines.isEmpty, let waiter = s.lineWaiter {
-                resumedLine = s.pendingLines.removeFirst()
-                s.lineWaiter = nil
-                toResume = waiter.cont
+            while !s.pendingLines.isEmpty, !s.lineWaiters.isEmpty {
+                let waiter = s.lineWaiters.removeFirst()
+                resumed.append((waiter.cont, s.pendingLines.removeFirst()))
             }
         }
-        toResume?.resume(returning: resumedLine)
+        for (cont, line) in resumed { cont.resume(returning: line) }
     }
 
     func markStdoutEOF() {
-        var toResume: CheckedContinuation<String?, any Error>?
-        var resumedValue: String?
+        var resumed: [(CheckedContinuation<String?, any Error>, String?)] = []
         state.withLock { s in
             if !s.stdoutBuffer.isEmpty {
                 let trailing = String(decoding: s.stdoutBuffer, as: UTF8.self)
@@ -258,13 +255,13 @@ private final class UCIChessPipeBox: Sendable {
                 }
             }
             s.stdoutEOF = true
-            if let waiter = s.lineWaiter {
-                resumedValue = s.pendingLines.isEmpty ? nil : s.pendingLines.removeFirst()
-                s.lineWaiter = nil
-                toResume = waiter.cont
+            while !s.lineWaiters.isEmpty {
+                let waiter = s.lineWaiters.removeFirst()
+                let value: String? = s.pendingLines.isEmpty ? nil : s.pendingLines.removeFirst()
+                resumed.append((waiter.cont, value))
             }
         }
-        toResume?.resume(returning: resumedValue)
+        for (cont, value) in resumed { cont.resume(returning: value) }
     }
 
     func appendStderr(_ chunk: Data) {
@@ -308,7 +305,7 @@ private final class UCIChessPipeBox: Sendable {
                     if s.cancelledLineWaiters.remove(waiterId) != nil { return .cancelled }
                     if !s.pendingLines.isEmpty { return .value(s.pendingLines.removeFirst()) }
                     if s.stdoutEOF { return .value(nil) }
-                    s.lineWaiter = (waiterId, cont)
+                    s.lineWaiters.append((waiterId, cont))
                     return .wait
                 }
                 switch outcome {
@@ -324,9 +321,8 @@ private final class UCIChessPipeBox: Sendable {
 
     func cancelLineWaiter(id: UInt64) {
         let toCancel: CheckedContinuation<String?, any Error>? = state.withLock { s in
-            if let waiter = s.lineWaiter, waiter.id == id {
-                s.lineWaiter = nil
-                return waiter.cont
+            if let idx = s.lineWaiters.firstIndex(where: { $0.id == id }) {
+                return s.lineWaiters.remove(at: idx).cont
             }
             s.cancelledLineWaiters.insert(id)
             return nil
@@ -494,6 +490,7 @@ public actor UCIChessProcessTransport: UCIChessLineTransport {
             errReadHandle?.readabilityHandler = nil
             try? outReadHandle?.close()
             try? errReadHandle?.close()
+            box?.markStdoutEOF()
             outReadHandle = nil
             errReadHandle = nil
             process = nil

@@ -57,7 +57,7 @@ public struct URLSessionLichessTransport: LichessTransport {
     ) {
         let args = PumpArgs(session: session, request: request, maxLineBytes: maxLineBytes)
         let (stream, continuation) = AsyncThrowingStream<String, Error>.makeStream()
-        let taskHolder = Mutex<Task<Void, Never>?>(nil)
+        let taskHolder = Mutex<(task: Task<Void, Never>?, cancelled: Bool)>((nil, false))
         return try await withTaskCancellationHandler {
             let (status, headers) = try await withCheckedThrowingContinuation {
                 (headerCont: CheckedContinuation<(Int, [String: String]), Error>) in
@@ -68,14 +68,21 @@ public struct URLSessionLichessTransport: LichessTransport {
                         streamContinuation: continuation
                     )
                 }
-                taskHolder.withLock { $0 = task }
+                let alreadyCancelled = taskHolder.withLock { state in
+                    state.task = task
+                    return state.cancelled
+                }
+                if alreadyCancelled || Task.isCancelled { task.cancel() }
                 continuation.onTermination = { _ in
                     task.cancel()
                 }
             }
             return (status, headers, stream)
         } onCancel: {
-            taskHolder.withLock { $0?.cancel() }
+            taskHolder.withLock { state in
+                state.cancelled = true
+                state.task?.cancel()
+            }
         }
     }
 

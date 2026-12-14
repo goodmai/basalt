@@ -96,7 +96,11 @@ package enum ProviderErrorResponse: Sendable {
 
         case .native:
             let envelope = ErrorResponse(error: message, code: status.code)
-            bodyBytes = (try? JSONEncoder().encode(envelope)) ?? Data()
+            do {
+                bodyBytes = try JSONEncoder().encode(envelope)
+            } catch {
+                bodyBytes = Data(#"{"error":"Internal error","code":500}"#.utf8)
+            }
         }
 
         var buffer = ByteBuffer()
