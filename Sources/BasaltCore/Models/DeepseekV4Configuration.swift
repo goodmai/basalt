@@ -50,6 +50,10 @@ public struct DeepseekV4VisionConfig: Codable, Sendable, Equatable {
     public var numChannels: Int = 3
     public var projectionDim: Int? = nil
     public var layerNormEps: Float = 1e-6
+    public var spatialMergeSize: Int = 2
+
+    public var gridSide: Int { max(1, imageSize / max(1, patchSize)) }
+    public var headDim: Int { max(1, hiddenSize / max(1, numAttentionHeads)) }
 
     enum CodingKeys: String, CodingKey {
         case modelType = "model_type"
@@ -62,6 +66,7 @@ public struct DeepseekV4VisionConfig: Codable, Sendable, Equatable {
         case numChannels = "num_channels"
         case projectionDim = "projection_dim"
         case layerNormEps = "layer_norm_eps"
+        case spatialMergeSize = "spatial_merge_size"
     }
 
     public init(_ configure: (inout Self) -> Void = { _ in }) {
@@ -80,6 +85,7 @@ public struct DeepseekV4VisionConfig: Codable, Sendable, Equatable {
         numChannels = try c.decodeIfPresent(Int.self, forKey: .numChannels) ?? 3
         projectionDim = try c.decodeIfPresent(Int.self, forKey: .projectionDim)
         layerNormEps = try c.decodeIfPresent(Float.self, forKey: .layerNormEps) ?? 1e-6
+        spatialMergeSize = try c.decodeIfPresent(Int.self, forKey: .spatialMergeSize) ?? 2
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -94,6 +100,7 @@ public struct DeepseekV4VisionConfig: Codable, Sendable, Equatable {
         try c.encode(numChannels, forKey: .numChannels)
         try c.encodeIfPresent(projectionDim, forKey: .projectionDim)
         try c.encode(layerNormEps, forKey: .layerNormEps)
+        try c.encode(spatialMergeSize, forKey: .spatialMergeSize)
     }
 }
 
@@ -196,6 +203,7 @@ public struct DeepseekV4Configuration: Sendable, Equatable {
     public var partialRotaryFactor: Float = 1.0
     public var ropeScaling: [String: DeepseekV4ConfigScalar]? = nil
     public var tieWordEmbeddings: Bool = false
+    public var imageTokenId: Int? = nil
     public var visionConfig: DeepseekV4VisionConfig? = nil
     public var quantization: DeepseekV4QuantizationConfig? = nil
 
@@ -218,6 +226,7 @@ public struct DeepseekV4Configuration: Sendable, Equatable {
 extension DeepseekV4Configuration: Codable {
     private enum WrapperKeys: String, CodingKey {
         case modelType = "model_type", textConfig = "text_config", visionConfig = "vision_config"
+        case imageTokenId = "image_token_id", imageTokenIndex = "image_token_index"
         case quantization, quantizationConfig = "quantization_config"
     }
 
@@ -241,7 +250,8 @@ extension DeepseekV4Configuration: Codable {
         case attentionBias = "attention_bias", maxPositionEmbeddings = "max_position_embeddings"
         case rmsNormEps = "rms_norm_eps", ropeTheta = "rope_theta", ropeInterleave = "rope_interleave"
         case partialRotaryFactor = "partial_rotary_factor", ropeScaling = "rope_scaling"
-        case tieWordEmbeddings = "tie_word_embeddings", visionConfig = "vision_config", quantization
+        case tieWordEmbeddings = "tie_word_embeddings", imageTokenId = "image_token_id"
+        case visionConfig = "vision_config", quantization
     }
 
     public init(from decoder: any Decoder) throws {
@@ -250,6 +260,9 @@ extension DeepseekV4Configuration: Codable {
             var nested = try wrap.decode(Self.self, forKey: .textConfig)
             if let mt = try wrap.decodeIfPresent(String.self, forKey: .modelType) { nested.modelType = mt }
             nested.visionConfig = try nested.visionConfig ?? wrap.decodeIfPresent(DeepseekV4VisionConfig.self, forKey: .visionConfig)
+            nested.imageTokenId = try nested.imageTokenId
+                ?? wrap.decodeIfPresent(Int.self, forKey: .imageTokenId)
+                ?? wrap.decodeIfPresent(Int.self, forKey: .imageTokenIndex)
             nested.quantization = try nested.quantization
                 ?? wrap.decodeIfPresent(DeepseekV4QuantizationConfig.self, forKey: .quantization)
                 ?? wrap.decodeIfPresent(DeepseekV4QuantizationConfig.self, forKey: .quantizationConfig)
@@ -277,7 +290,7 @@ fileprivate extension DeepseekV4Configuration {
         case numExperts = "num_experts", numExpertsPerToken = "num_experts_per_token"
         case numSharedExperts = "num_shared_experts", moeSharedExpertIntermediateSize = "moe_shared_expert_intermediate_size"
         case routerScoreFunction = "router_score_function", moeRouterEnableExpertBias = "moe_router_enable_expert_bias"
-        case ropeParameters = "rope_parameters", quantizationConfig = "quantization_config"
+        case ropeParameters = "rope_parameters", quantizationConfig = "quantization_config", imageTokenIndex = "image_token_index"
     }
 
     mutating func decodeCoreAttention(c: KeyedDecodingContainer<CodingKeys>, a: KeyedDecodingContainer<AliasKeys>) throws {
@@ -344,6 +357,7 @@ fileprivate extension DeepseekV4Configuration {
         partialRotaryFactor = try c.decodeIfPresent(Float.self, forKey: .partialRotaryFactor)
             ?? rp?["partial_rotary_factor"]?.asFloat() ?? 1.0
         tieWordEmbeddings = try c.decodeIfPresent(Bool.self, forKey: .tieWordEmbeddings) ?? false
+        imageTokenId = try c.decodeIfPresent(Int.self, forKey: .imageTokenId) ?? a.decodeIfPresent(Int.self, forKey: .imageTokenIndex)
         visionConfig = try c.decodeIfPresent(DeepseekV4VisionConfig.self, forKey: .visionConfig)
         quantization = try c.decodeIfPresent(DeepseekV4QuantizationConfig.self, forKey: .quantization)
             ?? a.decodeIfPresent(DeepseekV4QuantizationConfig.self, forKey: .quantizationConfig)
@@ -410,6 +424,7 @@ fileprivate extension DeepseekV4Configuration {
         try c.encode(partialRotaryFactor, forKey: .partialRotaryFactor)
         try c.encodeIfPresent(ropeScaling, forKey: .ropeScaling)
         try c.encode(tieWordEmbeddings, forKey: .tieWordEmbeddings)
+        try c.encodeIfPresent(imageTokenId, forKey: .imageTokenId)
         try c.encodeIfPresent(visionConfig, forKey: .visionConfig)
         try c.encodeIfPresent(quantization, forKey: .quantization)
     }
@@ -435,6 +450,10 @@ extension DeepseekV4Configuration {
 
     public var resolvedSharedExpertIntermediateSize: Int {
         sharedExpertIntermediateSize ?? (moeIntermediateSize * max(0, nSharedExperts))
+    }
+
+    public var resolvedImageTokenId: Int {
+        imageTokenId ?? 128_815
     }
 
     public func usesSlidingWindow(layer index: Int) -> Bool {
@@ -531,9 +550,13 @@ extension DeepseekV4Configuration {
         if let expertDType, !Self.supportedExpertDTypes.contains(expertDType.lowercased()) {
             throw .modelConfigurationInvalid(path: path, reason: "deepseek_v4 unsupported expert_dtype '\(expertDType)'")
         }
+        if let imageTokenId, imageTokenId < 0 {
+            throw .modelConfigurationInvalid(path: path, reason: "deepseek_v4 image_token_id (\(imageTokenId)) must be non-negative")
+        }
         if let vision = visionConfig {
             guard vision.hiddenSize > 0, vision.intermediateSize > 0, vision.numHiddenLayers > 0, vision.numAttentionHeads > 0,
-                  vision.patchSize > 0, vision.imageSize > 0, vision.numChannels > 0,
+                  vision.hiddenSize.isMultiple(of: vision.numAttentionHeads),
+                  vision.patchSize > 0, vision.imageSize > 0, vision.numChannels > 0, vision.spatialMergeSize > 0,
                   vision.layerNormEps.isFinite, vision.layerNormEps > 0 else {
                 throw .modelConfigurationInvalid(path: path, reason: "deepseek_v4 invalid vision_config")
             }

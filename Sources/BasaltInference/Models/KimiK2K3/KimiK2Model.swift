@@ -55,6 +55,7 @@ extension KimiK2Configuration {
 public final class KimiK2Model: Module, LLMModel, KVCacheDimensionProvider, LoRAModel, LatentMLACacheModel {
     public static let modelType = KimiK2Configuration.modelType
     public static let supportedModelTypes = KimiK2Configuration.supportedModelTypes
+    package static let runtimeAliasModelTypes = ["kimi_k2_thinking", "kimi-k2-thinking"]
 
     public let vocabularySize: Int
     public let kvHeads: [Int]
@@ -70,7 +71,11 @@ public final class KimiK2Model: Module, LLMModel, KVCacheDimensionProvider, LoRA
     }
 
     public init(_ configuration: KimiK2Configuration) throws {
-        let validated = try configuration.validated()
+        var normalized = configuration
+        if Self.runtimeAliasModelTypes.contains(normalized.modelType.lowercased()) {
+            normalized.modelType = KimiK2Configuration.modelType
+        }
+        let validated = try normalized.validated()
         let v3 = try validated.toDeepseekV3Configuration()
         self.configuration = validated
         self.args = v3
@@ -121,11 +126,16 @@ public final class KimiK2Model: Module, LLMModel, KVCacheDimensionProvider, LoRA
         invalidateCompiledTraces()
         return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
     }
+
+    public override func updateModule(key: String, _ value: Any) throws {
+        invalidateCompiledTraces()
+        try super.updateModule(key: key, value)
+    }
 }
 
 extension KimiK2Model {
     public static func registerAliases() async {
-        for type in supportedModelTypes {
+        for type in supportedModelTypes + runtimeAliasModelTypes {
             await LLMTypeRegistry.shared.registerModelType(type) { data in try KimiK2Model(configurationData: data) }
         }
     }
@@ -142,74 +152,35 @@ extension KimiK2Model {
 }
 
 enum KimiK2Checkpoint {
-    private static let quantParts = ["weight", "scales", "biases", "bias", "global_scale"]
-
     static func sanitize(_ weights: [String: MLXArray], config: KimiK2Configuration) -> [String: MLXArray] {
         var out: [String: MLXArray] = [:]
         out.reserveCapacity(weights.count)
         for (rawKey, value) in weights {
-            if rawKey.contains("rotary_emb.inv_freq") || isIgnoredLayer(rawKey, numLayers: config.numHiddenLayers) { continue }
-            var key = rawKey
-            if key.hasPrefix("language_model.lm_head.") {
-                key = "lm_head." + key.dropFirst("language_model.lm_head.".count)
-            } else if key.hasPrefix("language_model.") {
-                key = String(key.dropFirst("language_model.".count))
-            }
-            key = key.replacingOccurrences(of: ".mlp.shared_expert.", with: ".mlp.shared_experts.")
+            if FrontierSparseMoECheckpoint.isIgnoredRawKey(rawKey, numLayers: config.numHiddenLayers) { continue }
+            let key = FrontierSparseMoECheckpoint.normalizeTopLevelPrefix(rawKey)
+                .replacingOccurrences(of: ".feed_forward.", with: ".mlp.")
+                .replacingOccurrences(of: ".mlp.shared_expert.", with: ".mlp.shared_experts.")
+                .replacingOccurrences(of: ".mlp.router.", with: ".mlp.gate.")
+                .replacingOccurrences(of: ".mlp.gate.expert_bias", with: ".mlp.gate.e_score_correction_bias")
+                .replacingOccurrences(of: ".mlp.expert_bias", with: ".mlp.gate.e_score_correction_bias")
             if config.tieWordEmbeddings && key.hasPrefix("lm_head.") { continue }
             out[key] = value
         }
-        dequantizeFP8(&out, blockSize: config.quantization?.resolvedBlockSize ?? (128, 128))
         let count = config.nRoutedExperts ?? 0
-        for idx in 0 ..< config.numHiddenLayers where count > 0 && idx >= config.firstKDenseReplace && idx.isMultiple(of: config.moeLayerFreq) {
-            canonicalizeExperts(&out, mlpPrefix: "model.layers.\(idx).mlp", count: count)
+        let moePrefixes = (0 ..< config.numHiddenLayers)
+            .filter { count > 0 && $0 >= config.firstKDenseReplace && $0.isMultiple(of: config.moeLayerFreq) }
+            .map { ("model.layers.\($0).mlp", count) }
+        FrontierSparseMoECheckpoint.dequantizeFP8(
+            &out,
+            blockSize: config.quantization?.resolvedBlockSize ?? (128, 128),
+            moePrefixes: moePrefixes
+        )
+        for (mlpPrefix, expertCount) in moePrefixes {
+            FrontierSparseMoECheckpoint.canonicalizeExperts(&out, mlpPrefix: mlpPrefix, count: expertCount)
+            if out["\(mlpPrefix).gate.weight"] != nil, out["\(mlpPrefix).gate.e_score_correction_bias"] == nil {
+                out["\(mlpPrefix).gate.e_score_correction_bias"] = MLXArray.zeros([expertCount], dtype: .float32)
+            }
         }
         return out
-    }
-
-    private static func isIgnoredLayer(_ key: String, numLayers: Int) -> Bool {
-        let parts = key.split(separator: ".", maxSplits: 4)
-        if let layersIdx = parts.firstIndex(of: "layers"), layersIdx + 1 < parts.count, let idx = Int(parts[layersIdx + 1]) {
-            return idx >= numLayers
-        }
-        return false
-    }
-
-    private static func dequantizeFP8(_ out: inout [String: MLXArray], blockSize: (Int, Int)) {
-        let dtype = out["model.embed_tokens.weight"]?.dtype ?? .bfloat16
-        for scaleKey in Array(out.keys) where scaleKey.hasSuffix(".weight_scale_inv") {
-            guard let scaleInv = out.removeValue(forKey: scaleKey) else { continue }
-            let weightKey = String(scaleKey.dropLast(".weight_scale_inv".count)) + ".weight"
-            if let weight = out[weightKey],
-               let decoded = try? UniversalSourceReader.dequantizeHFMXFP8(weight, scaleInv: scaleInv, blockSize: blockSize, dtype: dtype) {
-                out[weightKey] = decoded
-            }
-        }
-    }
-
-    private static func canonicalizeExperts(_ out: inout [String: MLXArray], mlpPrefix: String, count: Int) {
-        let experts = "\(mlpPrefix).experts"
-        let sw = "\(mlpPrefix).switch_mlp"
-        for key in ["gate_up_proj", "down_proj"] {
-            for part in quantParts {
-                let rawKey = part == "weight" ? (out["\(experts).\(key)"] != nil ? "\(experts).\(key)" : "\(experts).\(key).weight") : "\(experts).\(key).\(part)"
-                guard let arr = out.removeValue(forKey: rawKey) else { continue }
-                if key == "down_proj" {
-                    out["\(sw).down_proj.\(part)"] = arr
-                } else {
-                    let mid = arr.dim(-2) / 2
-                    out["\(sw).gate_proj.\(part)"] = arr[.ellipsis, ..<mid, 0...]
-                    out["\(sw).up_proj.\(part)"] = arr[.ellipsis, mid..., 0...]
-                }
-            }
-        }
-        for (raw, target) in [("gate_proj", "gate_proj"), ("up_proj", "up_proj"), ("down_proj", "down_proj"), ("w1", "gate_proj"), ("w3", "up_proj"), ("w2", "down_proj")] {
-            for part in quantParts where out["\(experts).0.\(raw).\(part)"] != nil {
-                let keys = (0 ..< count).map { "\(experts).\($0).\(raw).\(part)" }
-                if keys.allSatisfy({ out[$0] != nil }) {
-                    out["\(sw).\(target).\(part)"] = MLX.stacked(keys.compactMap { out.removeValue(forKey: $0) })
-                }
-            }
-        }
     }
 }

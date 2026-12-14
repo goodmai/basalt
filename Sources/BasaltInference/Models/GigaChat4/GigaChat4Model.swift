@@ -108,6 +108,7 @@ public final class GigaChat4Model: Module, LLMModel, KVCacheDimensionProvider, B
 
     @ModuleInfo(key: "model") public var model: GigaChat4ModelInner
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
+    @ModuleInfo(key: "dflash") public var dflash: GigaChat4DFlashDraftHead?
 
     public init(_ config: GigaChat4Configuration) {
         self.configuration = config
@@ -118,6 +119,9 @@ public final class GigaChat4Model: Module, LLMModel, KVCacheDimensionProvider, B
         self._model.wrappedValue = GigaChat4ModelInner(config)
         if !config.tieWordEmbeddings {
             self._lmHead.wrappedValue = Linear(config.hiddenSize, config.vocabSize, bias: false)
+        }
+        if let dflashConfig = config.dflashConfig {
+            self._dflash.wrappedValue = GigaChat4DFlashDraftHead(config, dflash: dflashConfig)
         }
     }
 
@@ -132,13 +136,42 @@ public final class GigaChat4Model: Module, LLMModel, KVCacheDimensionProvider, B
         return LMOutput(logits: forwardWithProbe(ids, cache: cache, probe: currentBasaltForwardProbe), state: state)
     }
 
-    package func forwardWithProbe(_ inputs: MLXArray, cache: [KVCache]?, probe: (any ForwardProbe)?) -> MLXArray {
-        let ids = inputs.ndim == 1 ? inputs[.newAxis] : inputs
-        let hidden = model(ids, cache: cache, probe: probe ?? currentBasaltForwardProbe)
+    public func projectLogits(_ hidden: MLXArray) -> MLXArray {
         if let lmHead {
             return lmHead(hidden)
         }
         return model.embedTokens.asLinear(hidden)
+    }
+
+    public func forwardHiddenAndLogits(
+        _ inputs: MLXArray,
+        cache: [KVCache]? = nil,
+        probe: (any ForwardProbe)? = nil
+    ) -> (hidden: MLXArray, logits: MLXArray) {
+        let ids = inputs.ndim == 1 ? inputs[.newAxis] : inputs
+        let hidden = model(ids, cache: cache, probe: probe ?? currentBasaltForwardProbe)
+        return (hidden, projectLogits(hidden))
+    }
+
+    public func draftBlock(
+        targetHidden: MLXArray,
+        seedToken: Int,
+        queryOffset: Int = 0,
+        blockSize: Int? = nil
+    ) -> (draftTokenIds: [Int], logits: MLXArray)? {
+        guard let dflash else { return nil }
+        return dflash.draftBlock(
+            targetHidden: targetHidden,
+            seedToken: seedToken,
+            embedTokens: { self.model.embedTokens($0) },
+            lmHead: { self.projectLogits($0) },
+            queryOffset: queryOffset,
+            blockSize: blockSize
+        )
+    }
+
+    package func forwardWithProbe(_ inputs: MLXArray, cache: [KVCache]?, probe: (any ForwardProbe)?) -> MLXArray {
+        forwardHiddenAndLogits(inputs, cache: cache, probe: probe).logits
     }
 
     public func prepare() throws {
@@ -215,11 +248,12 @@ enum GigaChat4Checkpoint {
         var out: [String: MLXArray] = [:]
         out.reserveCapacity(weights.count)
         for (rawKey, value) in weights {
-            guard !isIgnoredRawKey(rawKey) else { continue }
+            guard !isIgnoredRawKey(rawKey, config: config) else { continue }
             let key = canonicalizeKey(rawKey, config: config)
             guard !shouldDropCanonical(key, config: config) else { continue }
             out[key] = value
         }
+        dequantizeFP8Blocks(&out, config: config)
         for layerIdx in 0 ..< config.numHiddenLayers {
             if config.layerKind(at: layerIdx) == .linearAttention {
                 normalizeConvWeight(&out, layerIdx: layerIdx, kernelSize: config.linearConvKernelDim)
@@ -231,32 +265,45 @@ enum GigaChat4Checkpoint {
         return out
     }
 
-    private static func isIgnoredRawKey(_ key: String) -> Bool {
-        key.contains("rotary_emb.inv_freq")
+    private static func isIgnoredRawKey(_ key: String, config: GigaChat4Configuration) -> Bool {
+        if key.contains("rotary_emb.inv_freq")
             || key.hasPrefix("mtp.") || key.contains(".mtp.")
             || key.hasPrefix("mtp_") || key.contains(".mtp_")
-            || key.hasPrefix("dflash.") || key.contains(".dflash.")
-            || key.hasPrefix("draft_model.")
             || key.hasPrefix("vision_tower.") || key.contains(".vision_tower.")
-            || key.hasPrefix("visual.") || key.contains(".visual.")
+            || key.hasPrefix("visual.") || key.contains(".visual.") {
+            return true
+        }
+        if config.dflashConfig == nil {
+            return key.hasPrefix("dflash.") || key.contains(".dflash.") || key.hasPrefix("draft_model.")
+        }
+        return false
     }
 
     private static func canonicalizeKey(_ rawKey: String, config: GigaChat4Configuration) -> String {
-        var key = rawKey
-        if key.hasPrefix("language_model.lm_head.") {
-            key = "lm_head." + key.dropFirst("language_model.lm_head.".count)
-        } else if key.hasPrefix("language_model.model.") {
-            key = "model." + key.dropFirst("language_model.model.".count)
-        } else if key.hasPrefix("language_model.") {
-            key = "model." + key.dropFirst("language_model.".count)
-        } else if !key.hasPrefix("model."), !key.hasPrefix("lm_head.") {
-            key = "model." + key
-        }
+        var key = canonicalPrefix(rawKey)
         key = key.replacingOccurrences(of: "model.word_embeddings.", with: "model.embed_tokens.")
             .replacingOccurrences(of: ".mlp.shared_expert.", with: ".mlp.shared_experts.")
             .replacingOccurrences(of: ".mlp.gate.expert_bias", with: ".mlp.gate.e_score_correction_bias")
             .replacingOccurrences(of: ".mlp.expert_bias", with: ".mlp.gate.e_score_correction_bias")
         return routeAttentionPrefix(key, config: config)
+    }
+
+    private static func canonicalPrefix(_ rawKey: String) -> String {
+        let remaps: [(String, String)] = [
+            ("language_model.lm_head.", "lm_head."),
+            ("language_model.dflash.", "dflash."),
+            ("model.dflash.", "dflash."),
+            ("draft_model.", "dflash."),
+            ("language_model.model.", "model."),
+            ("language_model.", "model."),
+        ]
+        for (prefix, target) in remaps where rawKey.hasPrefix(prefix) {
+            return target + rawKey.dropFirst(prefix.count)
+        }
+        if rawKey.hasPrefix("model.") || rawKey.hasPrefix("lm_head.") || rawKey.hasPrefix("dflash.") {
+            return rawKey
+        }
+        return "model." + rawKey
     }
 
     private static func routeAttentionPrefix(_ key: String, config: GigaChat4Configuration) -> String {
@@ -278,11 +325,14 @@ enum GigaChat4Checkpoint {
     private static func shouldDropCanonical(_ key: String, config: GigaChat4Configuration) -> Bool {
         if config.tieWordEmbeddings && key.hasPrefix("lm_head.") { return true }
         if !config.usesExpertBias && key.hasSuffix(".mlp.gate.e_score_correction_bias") { return true }
+        return isExcessLayer(key, config: config)
+    }
+
+    private static func isExcessLayer(_ key: String, config: GigaChat4Configuration) -> Bool {
         let parts = key.split(separator: ".", maxSplits: 3)
-        if parts.count >= 3, parts[0] == "model", parts[1] == "layers",
-           let layerIndex = Int(parts[2]), layerIndex >= config.numHiddenLayers {
-            return true
-        }
+        guard parts.count >= 3, parts[1] == "layers", let index = Int(parts[2]) else { return false }
+        if parts[0] == "model" { return index >= config.numHiddenLayers }
+        if parts[0] == "dflash" { return index >= (config.dflashConfig?.numDraftLayers ?? 0) }
         return false
     }
 }

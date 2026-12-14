@@ -9,19 +9,37 @@ public struct Llama4VisionConfig: Codable, Sendable, Equatable {
     public var patchSize: Int = 14
     public var numChannels: Int = 3
     public var pixelShuffleRatio: Float = 0.5
-    public var projectorOutputDim: Int = 5120
+    public var projectorInputDim: Int? = nil
+    public var projectorOutputDim: Int = 4096
+    public var normEps: Float = 1e-5
+    public var ropeTheta: Float = 10_000.0
 
     enum CodingKeys: String, CodingKey {
         case hiddenSize = "hidden_size", intermediateSize = "intermediate_size"
         case numHiddenLayers = "num_hidden_layers", numAttentionHeads = "num_attention_heads"
         case imageSize = "image_size", patchSize = "patch_size", numChannels = "num_channels"
-        case pixelShuffleRatio = "pixel_shuffle_ratio", projectorOutputDim = "projector_output_dim"
+        case pixelShuffleRatio = "pixel_shuffle_ratio"
+        case projectorInputDim = "projector_input_dim", projectorOutputDim = "projector_output_dim"
+        case normEps = "norm_eps", ropeTheta = "rope_theta"
     }
+
+    private enum AliasKeys: String, CodingKey {
+        case visionOutputDim = "vision_output_dim", layerNormEps = "layer_norm_eps"
+    }
+
+    public var headDim: Int { hiddenSize / max(1, numAttentionHeads) }
+    public var gridSide: Int { max(1, imageSize / max(1, patchSize)) }
+    public var shuffleFactor: Int {
+        guard pixelShuffleRatio.isFinite, pixelShuffleRatio > 0 else { return 1 }
+        return max(1, Int((Float(1.0) / max(pixelShuffleRatio, Float(1e-4))).rounded()))
+    }
+    public var resolvedProjectorInputDim: Int { projectorInputDim ?? projectorOutputDim }
 
     public init(_ configure: (inout Self) -> Void = { _ in }) { configure(&self) }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let a = try decoder.container(keyedBy: AliasKeys.self)
         hiddenSize = try c.decodeIfPresent(Int.self, forKey: .hiddenSize) ?? 1408
         intermediateSize = try c.decodeIfPresent(Int.self, forKey: .intermediateSize) ?? 5632
         numHiddenLayers = try c.decodeIfPresent(Int.self, forKey: .numHiddenLayers) ?? 34
@@ -30,7 +48,27 @@ public struct Llama4VisionConfig: Codable, Sendable, Equatable {
         patchSize = try c.decodeIfPresent(Int.self, forKey: .patchSize) ?? 14
         numChannels = try c.decodeIfPresent(Int.self, forKey: .numChannels) ?? 3
         pixelShuffleRatio = try c.decodeIfPresent(Float.self, forKey: .pixelShuffleRatio) ?? 0.5
-        projectorOutputDim = try c.decodeIfPresent(Int.self, forKey: .projectorOutputDim) ?? 5120
+        let fallbackProj = hiddenSize == 1408 ? 4096 : intermediateSize
+        projectorInputDim = try c.decodeIfPresent(Int.self, forKey: .projectorInputDim)
+        projectorOutputDim = try c.decodeIfPresent(Int.self, forKey: .projectorOutputDim)
+            ?? a.decodeIfPresent(Int.self, forKey: .visionOutputDim)
+            ?? fallbackProj
+        normEps = try c.decodeIfPresent(Float.self, forKey: .normEps)
+            ?? a.decodeIfPresent(Float.self, forKey: .layerNormEps)
+            ?? 1e-5
+        ropeTheta = try c.decodeIfPresent(Float.self, forKey: .ropeTheta) ?? 10_000.0
+    }
+
+    public func validated(path: String = "config.json") throws(BasaltError) -> Self {
+        guard hiddenSize > 0, intermediateSize > 0, numHiddenLayers > 0, numAttentionHeads > 0,
+              hiddenSize.isMultiple(of: numAttentionHeads), headDim.isMultiple(of: 4),
+              imageSize > 0, patchSize > 0, imageSize >= patchSize, numChannels > 0,
+              pixelShuffleRatio.isFinite, pixelShuffleRatio > 0, pixelShuffleRatio <= 1,
+              projectorOutputDim > 0, resolvedProjectorInputDim > 0,
+              normEps.isFinite, normEps > 0, ropeTheta.isFinite, ropeTheta > 0 else {
+            throw .modelConfigurationInvalid(path: path, reason: "llama4 vision_config dimensions and shuffle settings must be positive")
+        }
+        return self
     }
 }
 
@@ -64,6 +102,7 @@ public struct Llama4Configuration: Codable, Sendable, Equatable {
     public var interleaveMoELayerStep: Int = 1
     public var moeLayers: [Int]? = nil
     public var tieWordEmbeddings: Bool = false
+    public var imageTokenIndex: Int = 200_092
     public var visionConfig: Llama4VisionConfig? = nil
     public var quantization: DeepseekV4QuantizationConfig? = nil
 
@@ -73,6 +112,7 @@ public struct Llama4Configuration: Codable, Sendable, Equatable {
 extension Llama4Configuration {
     private enum WrapperKeys: String, CodingKey {
         case modelType = "model_type", textConfig = "text_config", visionConfig = "vision_config"
+        case imageTokenIndex = "image_token_index", imageTokenId = "image_token_id"
         case quantization, quantizationConfig = "quantization_config"
     }
 
@@ -88,11 +128,13 @@ extension Llama4Configuration {
         case floorScale = "floor_scale", attnScale = "attn_scale"
         case numLocalExperts = "num_local_experts", numExpertsPerTok = "num_experts_per_tok"
         case interleaveMoELayerStep = "interleave_moe_layer_step", moeLayers = "moe_layers"
-        case tieWordEmbeddings = "tie_word_embeddings", visionConfig = "vision_config", quantization
+        case tieWordEmbeddings = "tie_word_embeddings", imageTokenIndex = "image_token_index"
+        case visionConfig = "vision_config", quantization
     }
 
     private enum AliasKeys: String, CodingKey {
-        case numExperts = "num_experts", quantizationConfig = "quantization_config", ropeParameters = "rope_parameters"
+        case numExperts = "num_experts", quantizationConfig = "quantization_config"
+        case ropeParameters = "rope_parameters", imageTokenId = "image_token_id"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -100,6 +142,10 @@ extension Llama4Configuration {
         if wrap.contains(.textConfig) {
             var nested = try wrap.decode(Self.self, forKey: .textConfig)
             if let mt = try wrap.decodeIfPresent(String.self, forKey: .modelType) { nested.modelType = mt }
+            if let imgIdx = try wrap.decodeIfPresent(Int.self, forKey: .imageTokenIndex)
+                ?? wrap.decodeIfPresent(Int.self, forKey: .imageTokenId) {
+                nested.imageTokenIndex = imgIdx
+            }
             nested.visionConfig = try nested.visionConfig ?? wrap.decodeIfPresent(Llama4VisionConfig.self, forKey: .visionConfig)
             nested.quantization = try nested.quantization
                 ?? wrap.decodeIfPresent(DeepseekV4QuantizationConfig.self, forKey: .quantization)
@@ -143,6 +189,9 @@ extension Llama4Configuration {
         interleaveMoELayerStep = try c.decodeIfPresent(Int.self, forKey: .interleaveMoELayerStep) ?? 1
         moeLayers = try c.decodeIfPresent([Int].self, forKey: .moeLayers)
         tieWordEmbeddings = try c.decodeIfPresent(Bool.self, forKey: .tieWordEmbeddings) ?? false
+        imageTokenIndex = try c.decodeIfPresent(Int.self, forKey: .imageTokenIndex)
+            ?? a.decodeIfPresent(Int.self, forKey: .imageTokenId)
+            ?? 200_092
         visionConfig = try c.decodeIfPresent(Llama4VisionConfig.self, forKey: .visionConfig)
         quantization = try c.decodeIfPresent(DeepseekV4QuantizationConfig.self, forKey: .quantization)
             ?? a.decodeIfPresent(DeepseekV4QuantizationConfig.self, forKey: .quantizationConfig)
@@ -180,6 +229,7 @@ extension Llama4Configuration {
         if numLocalExperts > 0, !(1 ... numLocalExperts).contains(numExpertsPerTok) {
             throw .modelConfigurationInvalid(path: path, reason: "llama4 num_experts_per_tok must be within 1...num_local_experts")
         }
+        if let visionConfig { _ = try visionConfig.validated(path: path) }
         return self
     }
 }

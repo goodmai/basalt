@@ -230,8 +230,21 @@ public final class Llama4ModelInner: Module {
         self._norm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
     }
 
-    func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil, probe: (any ForwardProbe)? = nil) -> MLXArray {
-        var hidden = embedTokens(inputs)
+    func callAsFunction(
+        _ inputs: MLXArray,
+        cache: [KVCache]? = nil,
+        inputEmbeddings: MLXArray? = nil,
+        probe: (any ForwardProbe)? = nil
+    ) -> MLXArray {
+        forwardHidden(inputEmbeddings ?? embedTokens(inputs), cache: cache, probe: probe)
+    }
+
+    func forwardHidden(
+        _ hiddenStates: MLXArray,
+        cache: [KVCache]? = nil,
+        probe: (any ForwardProbe)? = nil
+    ) -> MLXArray {
+        var hidden = hiddenStates
         let mask = createAttentionMask(h: hidden, cache: cache?.first)
         for (idx, layer) in layers.enumerated() {
             let layerCache = cache.flatMap { idx < $0.count ? $0[idx] : nil }
@@ -242,7 +255,7 @@ public final class Llama4ModelInner: Module {
     }
 }
 
-public final class Llama4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAModel, BasaltProbableModel {
+public final class Llama4Model: Module, LLMModel, VLMModel, KVCacheDimensionProvider, LoRAModel, BasaltProbableModel {
     public static let modelType = Llama4Configuration.modelType
     public static let supportedModelTypes = Llama4Configuration.supportedModelTypes
 
@@ -252,6 +265,8 @@ public final class Llama4Model: Module, LLMModel, KVCacheDimensionProvider, LoRA
 
     @ModuleInfo(key: "model") public var model: Llama4ModelInner
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
+    @ModuleInfo(key: "vision_model") public var visionModel: Llama4VisionEncoder?
+    @ModuleInfo(key: "multi_modal_projector") public var multiModalProjector: Llama4MultiModalProjector?
 
     public init(_ config: Llama4Configuration) {
         self.configuration = config
@@ -261,6 +276,12 @@ public final class Llama4Model: Module, LLMModel, KVCacheDimensionProvider, LoRA
         if !config.tieWordEmbeddings {
             self._lmHead.wrappedValue = Linear(config.hiddenSize, config.vocabSize, bias: false)
         }
+        if let visionConfig = config.visionConfig {
+            self._visionModel.wrappedValue = Llama4VisionEncoder(visionConfig)
+            self._multiModalProjector.wrappedValue = Llama4MultiModalProjector(
+                visionConfig, textHiddenSize: config.hiddenSize
+            )
+        }
     }
 
     public var loraLayers: [Module] { model.layers }
@@ -269,10 +290,56 @@ public final class Llama4Model: Module, LLMModel, KVCacheDimensionProvider, LoRA
         forwardWithProbe(inputs, cache: cache, probe: currentBasaltForwardProbe)
     }
 
+    public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?, inputEmbeddings: MLXArray?) -> MLXArray {
+        if let inputEmbeddings {
+            let embeds = inputEmbeddings.ndim == 2 ? inputEmbeddings[.newAxis] : inputEmbeddings
+            return projectLogits(model.forwardHidden(embeds, cache: cache, probe: currentBasaltForwardProbe))
+        }
+        return forwardWithProbe(inputs, cache: cache, probe: currentBasaltForwardProbe)
+    }
+
+    public func callAsFunction(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?) -> LMOutput {
+        LMOutput(logits: forwardWithProbe(input.tokens, cache: cache, probe: currentBasaltForwardProbe), state: state)
+    }
+
     package func forwardWithProbe(_ inputs: MLXArray, cache: [KVCache]?, probe: (any ForwardProbe)?) -> MLXArray {
         let ids = inputs.ndim == 1 ? inputs[.newAxis] : inputs
         let hidden = model(ids, cache: cache, probe: probe ?? currentBasaltForwardProbe)
-        return lmHead?(hidden) ?? model.embedTokens.asLinear(hidden)
+        return projectLogits(hidden)
+    }
+
+    public func prepare(
+        _ input: LMInput,
+        cache: [KVCache],
+        state: LMOutput.State?,
+        prefill: PrefillParameters
+    ) throws -> PrepareResult {
+        guard let image = input.image, image.pixels.size > 0 else {
+            return .tokens(try BasaltChunkedPrefill.prefillAllButTail(
+                model: self, input: input, cache: cache, state: state, prefill: prefill
+            ))
+        }
+        guard (cache.first?.offset ?? 0) == 0 else {
+            throw BasaltError.invalidRequestStructure(
+                details: "llama4 reads image inputs only at the start of a prompt"
+            )
+        }
+        let ids = input.text.tokens.ndim == 1 ? input.text.tokens[.newAxis] : input.text.tokens
+        let features = try encodeVisionFeatures(image.pixels)
+        let merged = try spliceImageEmbeddings(textIds: ids, imageEmbeddings: features)
+        guard merged.dim(1) > 0 else {
+            throw BasaltError.invalidRequestStructure(details: "llama4 multimodal prompt is empty")
+        }
+        let processed = try prefill.forEachChunk(total: merged.dim(1)) { range in
+            _ = model.forwardHidden(merged[0..., range, 0...], cache: cache, probe: nil)
+            asyncEval(cache)
+        }
+        if processed > 0 { eval(cache) }
+        let hidden = model.forwardHidden(
+            merged[0..., processed..., 0...], cache: cache, probe: currentBasaltForwardProbe
+        )
+        prefill.progress?(merged.dim(1), merged.dim(1))
+        return .logits(LMOutput(logits: projectLogits(hidden[0..., (hidden.dim(1) - 1)...]), state: state))
     }
 
     public func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {
@@ -285,6 +352,10 @@ public final class Llama4Model: Module, LLMModel, KVCacheDimensionProvider, LoRA
         let mapped = Llama4Checkpoint.sanitize(weights, config: configuration)
         FlintModel.quantizeModulesMatchingPackedWeights(in: self, weights: mapped)
         return mapped
+    }
+
+    private func projectLogits(_ hidden: MLXArray) -> MLXArray {
+        lmHead?(hidden) ?? model.embedTokens.asLinear(hidden)
     }
 }
 
@@ -300,8 +371,41 @@ extension Llama4Model {
         }
     }
 
+    public func encodeVision(_ pixelValues: MLXArray) throws -> MLXArray {
+        guard let visionModel, let multiModalProjector else {
+            throw BasaltError.invalidRequestStructure(details: "llama4 vision_model is not configured")
+        }
+        return multiModalProjector(visionModel(pixelValues))
+    }
+
+    package func encodeVisionFeatures(_ pixelValues: MLXArray) throws -> MLXArray {
+        if pixelValues.ndim == 2, pixelValues.dim(1) == configuration.hiddenSize {
+            return pixelValues
+        }
+        return try encodeVision(pixelValues).reshaped(-1, configuration.hiddenSize)
+    }
+
+    public func spliceImageEmbeddings(textIds: MLXArray, imageEmbeddings: MLXArray) throws -> MLXArray {
+        let ids = textIds.ndim == 1 ? textIds[.newAxis] : textIds
+        let imageMask = ids .== configuration.imageTokenIndex
+        let hidden = model.embedTokens(MLX.where(imageMask, Int32(0), ids))
+        let count = imageMask.asType(.int32).sum().item(Int.self)
+        let flat = imageEmbeddings.ndim > 2
+            ? imageEmbeddings.reshaped(-1, configuration.hiddenSize)
+            : imageEmbeddings
+        let featCount = flat.dim(0)
+        guard count == featCount else {
+            throw BasaltError.invalidRequestStructure(
+                details: "llama4 image placeholder count (\(count)) != vision tokens (\(featCount))"
+            )
+        }
+        guard count > 0 else { return hidden }
+        let idx = maximum(cumsum(imageMask.reshaped(-1).asType(.int32), axis: 0) - 1, 0).reshaped(imageMask.shape)
+        return MLX.where(imageMask[.ellipsis, .newAxis], flat.take(idx, axis: 0).asType(hidden.dtype), hidden)
+    }
+
     public static let tinyConfigJSON = """
-        {"model_type": "llama4",
+        {"model_type": "llama4", "image_token_index": 254,
          "text_config": {
            "model_type": "llama4_text", "vocab_size": 256, "hidden_size": 64,
            "intermediate_size": 32, "intermediate_size_mlp": 128, "num_hidden_layers": 4,
@@ -313,6 +417,6 @@ extension Llama4Model {
            "num_local_experts": 4, "num_experts_per_tok": 1, "interleave_moe_layer_step": 2,
            "tie_word_embeddings": false
          },
-         "vision_config": {"hidden_size": 32, "intermediate_size": 64, "num_hidden_layers": 1, "num_attention_heads": 2, "image_size": 28, "patch_size": 14}}
+         "vision_config": {"hidden_size": 32, "intermediate_size": 64, "num_hidden_layers": 1, "num_attention_heads": 2, "image_size": 28, "patch_size": 14, "pixel_shuffle_ratio": 0.5, "projector_output_dim": 64}}
         """
 }
