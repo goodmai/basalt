@@ -56,7 +56,7 @@ private enum DeepseekV4TestHelpers {
         }
         let probs = softmax(scores, axis: -1, precise: true)
         let attended = matmul(probs, vExp.asType(.float32)).asType(q.dtype).transposed(0, 2, 1, 3)
-        if let oA = attn.oAProj as? MultiLinear, let oB = attn.oBProj, let oRank = attn.oLoraRank {
+        if let oA = attn.oAProj as? BasaltMultiLinear, let oB = attn.oBProj, let oRank = attn.oLoraRank {
             let groupIn = (attn.numHeads / attn.oGroups) * attn.headDim
             let perGroupOut = oRank / attn.oGroups
             let grouped = attended.reshaped(batch, length, attn.oGroups, groupIn).transposed(0, 2, 1, 3)
