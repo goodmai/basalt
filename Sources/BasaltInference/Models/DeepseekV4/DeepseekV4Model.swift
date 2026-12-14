@@ -321,7 +321,12 @@ public final class DeepseekV4ModelInner: Module {
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil, probe: (any ForwardProbe)? = nil) -> MLXArray {
-        let embedded = embedTokens(inputs)
+        forwardHidden(embedTokens(inputs), tokenIDs: inputs, cache: cache, probe: probe)
+    }
+
+    public func forwardHidden(
+        _ embedded: MLXArray, tokenIDs: MLXArray? = nil, cache: [KVCache]? = nil, probe: (any ForwardProbe)? = nil
+    ) -> MLXArray {
         let computeDType = embedded.dtype
         let seqLen = embedded.dim(1)
         let fullMask = firstFullIndex.map { idx in
@@ -335,7 +340,7 @@ public final class DeepseekV4ModelInner: Module {
             let layerCache = cache.flatMap { idx < $0.count ? $0[idx] : nil }
             let layerMask = (layer.isSliding ? slidingMask : fullMask) ?? .causal
             streams = layer(streams, computeDType: computeDType, context: DeepseekV4LayerContext(
-                mask: layerMask, cache: layerCache, tokenIDs: inputs, probe: probe
+                mask: layerMask, cache: layerCache, tokenIDs: tokenIDs, probe: probe
             ))
             if let probe {
                 let collapsed = DeepseekV4HyperConnection.collapseStreams(streams).asType(computeDType)
@@ -359,6 +364,7 @@ public final class DeepseekV4Model: Module, LLMModel, KVCacheDimensionProvider, 
     @ModuleInfo(key: "model") public var model: DeepseekV4ModelInner
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
     @ModuleInfo(key: "mtp") public var mtp: DeepseekV4MTPPredictor?
+    @ModuleInfo(key: "vision_tower") public var visionTower: DeepseekV41VisionTower?
 
     public init(_ config: DeepseekV4Configuration) {
         self.configuration = config
@@ -367,6 +373,9 @@ public final class DeepseekV4Model: Module, LLMModel, KVCacheDimensionProvider, 
         self._model.wrappedValue = DeepseekV4ModelInner(config)
         if !config.tieWordEmbeddings { self._lmHead.wrappedValue = Linear(config.hiddenSize, config.vocabSize, bias: false) }
         if config.numNextnPredictLayers > 0 { self._mtp.wrappedValue = DeepseekV4MTPPredictor(config) }
+        if let visionConfig = config.visionConfig {
+            self._visionTower.wrappedValue = DeepseekV41VisionTower(visionConfig, textHiddenSize: config.hiddenSize)
+        }
     }
 
     public var loraLayers: [Module] { model.layers }
@@ -420,11 +429,12 @@ public final class DeepseekV4Model: Module, LLMModel, KVCacheDimensionProvider, 
     }
 
     public static func isProtectedFromQuantization(_ path: String) -> Bool {
-        if path == "lm_head" || path.hasPrefix("lm_head.") || path.contains(".hc_") || path.contains(".indexer.k_norm") { return true }
+        if path == "lm_head" || path.hasPrefix("lm_head.") || path.hasPrefix("vision_tower.")
+            || path.contains(".hc_") || path.contains(".indexer.k_norm") { return true }
         return !WeightConverter.isLinearPath(path + ".weight")
     }
 
-    private func projectLogits(_ hidden: MLXArray) -> MLXArray {
+    func projectLogits(_ hidden: MLXArray) -> MLXArray {
         lmHead?(hidden) ?? model.embedTokens.asLinear(hidden)
     }
 }
@@ -472,7 +482,11 @@ enum DeepseekV4Checkpoint {
             guard !shouldDropCanonical(key, config: config) else { continue }
             out[key] = value
         }
+        dequantizeFP4Experts(&out, config: config)
         dequantizeFP8Blocks(&out, config: config)
+        if let visionConfig = config.visionConfig {
+            DeepseekV41VisionTower.normalizeVisionWeights(&out, config: visionConfig)
+        }
         for idx in 0 ..< config.numHiddenLayers where config.isMoELayer(idx) {
             canonicalizeMoE(&out, mlpPrefix: "model.layers.\(idx).mlp", layerIdx: idx, config: config)
         }
@@ -480,57 +494,6 @@ enum DeepseekV4Checkpoint {
             canonicalizeMoE(&out, mlpPrefix: "mtp.layers.\(idx).mlp", layerIdx: config.numHiddenLayers + idx, config: config)
         }
         return out
-    }
-
-    private static func isIgnoredRawKey(_ key: String, config: DeepseekV4Configuration) -> Bool {
-        if key.contains("rotary_emb.inv_freq") || key.hasPrefix("vision_tower.")
-            || key.contains(".vision_tower.") || key.hasPrefix("visual.") || key.contains(".visual.") {
-            return true
-        }
-        return config.numNextnPredictLayers == 0 && (key.hasPrefix("mtp.") || key.contains(".mtp.") || key.contains("nextn_predict"))
-    }
-
-    private static func canonicalizeKey(_ rawKey: String, config: DeepseekV4Configuration) -> String {
-        var key = rawKey
-        if key.hasPrefix("language_model.lm_head.") {
-            key = "lm_head." + key.dropFirst("language_model.lm_head.".count)
-        } else if key.hasPrefix("language_model.model.") {
-            key = "model." + key.dropFirst("language_model.model.".count)
-        } else if key.hasPrefix("language_model.") {
-            key = "model." + key.dropFirst("language_model.".count)
-        } else if !key.hasPrefix("model."), !key.hasPrefix("lm_head."), !key.hasPrefix("mtp.") {
-            key = "model." + key
-        }
-        key = key.replacingOccurrences(of: "model.word_embeddings.", with: "model.embed_tokens.")
-            .replacingOccurrences(of: ".mlp.shared_expert.", with: ".mlp.shared_experts.")
-            .replacingOccurrences(of: ".mlp.gate.expert_bias", with: ".mlp.gate.e_score_correction_bias")
-            .replacingOccurrences(of: ".mlp.expert_bias", with: ".mlp.gate.e_score_correction_bias")
-        return remapMTPKey(key, config: config)
-    }
-
-    private static func remapMTPKey(_ key: String, config: DeepseekV4Configuration) -> String {
-        var out = key
-        if out.hasPrefix("mtp.") {
-            out = out.replacingOccurrences(of: "mtp.pre_fc_norm_embedding.", with: "mtp.enorm.")
-                .replacingOccurrences(of: "mtp.pre_fc_norm_hidden.", with: "mtp.hnorm.")
-                .replacingOccurrences(of: "mtp.fc.", with: "mtp.eh_proj.")
-                .replacingOccurrences(of: "mtp.shared_head.norm.", with: "mtp.norm.")
-        }
-        let parts = out.split(separator: ".", maxSplits: 3)
-        guard parts.count == 4, parts[0] == "model", parts[1] == "layers", let idx = Int(parts[2]),
-              idx >= config.numHiddenLayers, idx < config.numHiddenLayers + config.numNextnPredictLayers else { return out }
-        return "mtp.layers.\(idx - config.numHiddenLayers).\(parts[3])"
-    }
-
-    private static func shouldDropCanonical(_ key: String, config: DeepseekV4Configuration) -> Bool {
-        if config.tieWordEmbeddings && key.hasPrefix("lm_head.") { return true }
-        if !config.usesExpertBias && key.hasSuffix(".mlp.gate.e_score_correction_bias") { return true }
-        let parts = key.split(separator: ".", maxSplits: 3)
-        if parts.count >= 3, parts[0] == "model", parts[1] == "layers", let idx = Int(parts[2]) {
-            if idx >= config.numHiddenLayers { return true }
-            if config.isHashRoutedLayer(idx) && key.contains(".mlp.gate.") { return true }
-        }
-        return false
     }
 
     private static func canonicalizeMoE(_ out: inout [String: MLXArray], mlpPrefix: String, layerIdx: Int, config: DeepseekV4Configuration) {

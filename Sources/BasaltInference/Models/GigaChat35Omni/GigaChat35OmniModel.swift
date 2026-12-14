@@ -144,6 +144,7 @@ package final class GigaChat35MLAAttention: Module {
             "embed_q": .none, "unembed_out": .none,
             "kv_b_proj": .value(Linear(kvLoraRank, numHeads * (qkNopeHeadDim + vHeadDim), bias: false)),
         ]))
+        invalidateCompiledTraces()
     }
 
     package func callAsFunction(_ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?, probe: (any ForwardProbe)? = nil) -> MLXArray {
@@ -531,18 +532,13 @@ extension GigaChat35OmniModel {
 }
 
 enum GigaChat35OmniCheckpoint {
-    private static let quantParts = ["weight", "scales", "biases", "bias", "global_scale"]
-    private static let expertAliases: [(raw: String, target: String)] = [
-        ("gate_proj", "gate_proj"), ("up_proj", "up_proj"), ("down_proj", "down_proj"),
-        ("w1", "gate_proj"), ("w3", "up_proj"), ("w2", "down_proj"),
-    ]
-
     static func sanitize(_ weights: [String: MLXArray], config: GigaChat35OmniConfiguration) -> [String: MLXArray] {
         var out: [String: MLXArray] = [:]
         out.reserveCapacity(weights.count)
         for (rawKey, value) in weights {
             if let key = GigaChat35OmniKeyMap.canonicalize(rawKey, config: config) { out[key] = value }
         }
+        dequantizeFP8Blocks(&out, config: config)
         GigaChat35AudioEncoder.normalizeConvWeights(&out, config: config.audioConfig)
         InternViTVisionTower.normalizeConvWeights(&out, config: config.visionConfig)
         for idx in 0 ..< config.textConfig.numHiddenLayers {
@@ -550,49 +546,5 @@ enum GigaChat35OmniCheckpoint {
             if config.textConfig.isMoELayer(idx) { canonicalizeMoELayer(&out, layerIdx: idx, config: config.textConfig) }
         }
         return out
-    }
-
-    private static func normalizeLinearLayer(_ out: inout [String: MLXArray], layerIdx: Int, config: GigaChat35TextConfiguration) {
-        let prefix = "language_model.model.layers.\(layerIdx).linear_attn"
-        let convKey = "\(prefix).conv1d.weight"
-        if let w = out[convKey] {
-            if w.ndim == 2 { out[convKey] = w.expandedDimensions(axis: -1) }
-            else if w.ndim == 3, w.dim(1) == 1, w.dim(2) == config.linearConvKernelDim, config.linearConvKernelDim != 1 { out[convKey] = w.swappedAxes(1, 2) }
-        }
-        guard out["\(prefix).in_proj_qkvz.weight"] == nil,
-              let qkv = out.removeValue(forKey: "\(prefix).in_proj_qkv.weight"), let z = out.removeValue(forKey: "\(prefix).in_proj_z.weight"),
-              let b = out.removeValue(forKey: "\(prefix).in_proj_b.weight"), let a = out.removeValue(forKey: "\(prefix).in_proj_a.weight") else { return }
-        let (hidden, nk, dk, vPerK, dv) = (config.hiddenSize, config.linearNumKeyHeads, config.linearKeyHeadDim, config.linearNumValueHeads / max(1, config.linearNumKeyHeads), config.linearValueHeadDim)
-        let qk = MLX.split(qkv, indices: [nk * dk, 2 * nk * dk], axis: 0)
-        out["\(prefix).in_proj_qkvz.weight"] = concatenated([qk[0].reshaped(nk, dk, hidden), qk[1].reshaped(nk, dk, hidden), qk[2].reshaped(nk, vPerK * dv, hidden), z.reshaped(nk, vPerK * dv, hidden)], axis: 1).reshaped(-1, hidden)
-        out["\(prefix).in_proj_ba.weight"] = concatenated([b.reshaped(nk, vPerK, hidden), a.reshaped(nk, vPerK, hidden)], axis: 1).reshaped(-1, hidden)
-    }
-
-    private static func canonicalizeMoELayer(_ out: inout [String: MLXArray], layerIdx: Int, config: GigaChat35TextConfiguration) {
-        let (mlpPrefix, expertsPrefix, switchPrefix) = ("language_model.model.layers.\(layerIdx).mlp", "language_model.model.layers.\(layerIdx).mlp.experts", "language_model.model.layers.\(layerIdx).mlp.switch_mlp")
-        for part in quantParts {
-            var gateUp = out.removeValue(forKey: "\(expertsPrefix).gate_up_proj.\(part)")
-            if gateUp == nil, part == "weight" { gateUp = out.removeValue(forKey: "\(expertsPrefix).gate_up_proj") }
-            if let gateUp {
-                let mid = gateUp.dim(-2) / 2
-                out["\(switchPrefix).gate_proj.\(part)"] = gateUp[.ellipsis, ..<mid, 0...]
-                out["\(switchPrefix).up_proj.\(part)"] = gateUp[.ellipsis, mid..., 0...]
-            }
-            var down = out.removeValue(forKey: "\(expertsPrefix).down_proj.\(part)")
-            if down == nil, part == "weight" { down = out.removeValue(forKey: "\(expertsPrefix).down_proj") }
-            if let down { out["\(switchPrefix).down_proj.\(part)"] = down }
-            for alias in expertAliases {
-                if let stacked = out.removeValue(forKey: "\(expertsPrefix).\(alias.raw).\(part)") { out["\(switchPrefix).\(alias.target).\(part)"] = stacked }
-            }
-        }
-        for alias in expertAliases where out["\(expertsPrefix).0.\(alias.raw).weight"] != nil {
-            for part in quantParts where out["\(expertsPrefix).0.\(alias.raw).\(part)"] != nil {
-                let slices = (0 ..< config.nRoutedExperts).compactMap { out.removeValue(forKey: "\(expertsPrefix).\($0).\(alias.raw).\(part)") }
-                if slices.count == config.nRoutedExperts { out["\(switchPrefix).\(alias.target).\(part)"] = stacked(slices, axis: 0) }
-            }
-        }
-        if config.usesExpertBias, out["\(mlpPrefix).gate.weight"] != nil, out["\(mlpPrefix).gate.e_score_correction_bias"] == nil {
-            out["\(mlpPrefix).gate.e_score_correction_bias"] = MLXArray.zeros([config.nRoutedExperts], dtype: .float32)
-        }
     }
 }

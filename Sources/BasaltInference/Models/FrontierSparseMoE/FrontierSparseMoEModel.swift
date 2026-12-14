@@ -113,7 +113,9 @@ final class FrontierSparseMoEDecoderLayer: Module {
         mla.valueGate = GatedMLAValueGate(rawValue: cfg.valueGate) ?? .none
         mla.useOutputNorm = cfg.useOutputNorm
         if let topK = cfg.indexTopK {
-            mla.indexer = DSALightningIndexer.Config(indexHeads: cfg.indexNHeads, indexHeadDim: cfg.indexHeadDim, topK: topK)
+            var idxConfig = DSALightningIndexer.Config(indexHeads: cfg.indexNHeads, indexHeadDim: cfg.indexHeadDim, topK: topK)
+            idxConfig.rmsNormEps = cfg.rmsNormEps
+            mla.indexer = idxConfig
         }
         return mla
     }
@@ -132,8 +134,13 @@ public final class FrontierSparseMoEModelInner: Module {
         self._norm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
     }
 
-    func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil, probe: (any ForwardProbe)? = nil) -> MLXArray {
-        let embedded = embedTokens(inputs)
+    func callAsFunction(
+        _ inputs: MLXArray,
+        cache: [KVCache]? = nil,
+        inputEmbeddings: MLXArray? = nil,
+        probe: (any ForwardProbe)? = nil
+    ) -> MLXArray {
+        let embedded = inputEmbeddings ?? embedTokens(inputs)
         let computeDType = embedded.dtype
         let mask = createAttentionMask(h: embedded, cache: cache?.first)
         let hcSpec = configuration.hyperConnectionSpec
@@ -187,10 +194,33 @@ public final class FrontierSparseMoEModel: Module, LLMModel, KVCacheDimensionPro
         forwardWithProbe(inputs, cache: cache, probe: currentBasaltForwardProbe)
     }
 
+    public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?, inputEmbeddings: MLXArray?) -> MLXArray {
+        let ids = inputs.ndim == 1 ? inputs[.newAxis] : inputs
+        let embeds = inputEmbeddings.map { $0.ndim == 2 ? $0.expandedDimensions(axis: 0) : $0 }
+        let hidden = model(ids, cache: cache, inputEmbeddings: embeds, probe: currentBasaltForwardProbe)
+        return lmHead?(hidden) ?? model.embedTokens.asLinear(hidden)
+    }
+
     package func forwardWithProbe(_ inputs: MLXArray, cache: [KVCache]?, probe: (any ForwardProbe)?) -> MLXArray {
         let ids = inputs.ndim == 1 ? inputs[.newAxis] : inputs
         let hidden = model(ids, cache: cache, probe: probe ?? currentBasaltForwardProbe)
         return lmHead?(hidden) ?? model.embedTokens.asLinear(hidden)
+    }
+
+    public func setForcePureMLX(_ force: Bool) {
+        for layer in model.layers {
+            layer.hcAttn?.forcePureMLX = force
+            layer.hcMlp?.forcePureMLX = force
+        }
+    }
+
+    public static func isProtectedFromQuantization(_ path: String) -> Bool {
+        if path == "lm_head" || path.hasPrefix("lm_head.")
+            || path.contains(".hc_attn") || path.contains(".hc_mlp")
+            || path.contains(".indexer.k_norm") {
+            return true
+        }
+        return !WeightConverter.isLinearPath(path + ".weight")
     }
 
     public func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {

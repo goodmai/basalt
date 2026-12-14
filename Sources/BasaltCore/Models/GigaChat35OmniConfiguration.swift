@@ -70,6 +70,7 @@ public struct GigaChat35TextConfiguration: Sendable, Equatable {
     public var numNextnPredictLayers: Int = 3
     public var nextnIsSparse: Bool = false
     public var quantization: GigaChat4QuantizationConfig? = nil
+    public var weightBlockSize: [Int]? = nil
 
     public init(_ configure: (inout Self) -> Void = { _ in }) {
         configure(&self)
@@ -156,6 +157,7 @@ extension GigaChat35TextConfiguration: Codable {
         case swigluLimit = "swiglu_limit", ropeTheta = "rope_theta", ropeInterleave = "rope_interleave"
         case ropeScaling = "rope_scaling", numNextnPredictLayers = "num_nextn_predict_layers"
         case nextnIsSparse = "nextn_is_sparse", quantization, quantizationConfig = "quantization_config"
+        case weightBlockSize = "weight_block_size"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -211,6 +213,7 @@ extension GigaChat35TextConfiguration: Codable {
         try c.pull(.numNextnPredictLayers, &numNextnPredictLayers); try c.pull(.nextnIsSparse, &nextnIsSparse)
         quantization = try c.decodeIfPresent(GigaChat4QuantizationConfig.self, forKey: .quantization)
             ?? c.decodeIfPresent(GigaChat4QuantizationConfig.self, forKey: .quantizationConfig)
+        weightBlockSize = try c.fp8BlockSize(.weightBlockSize, .quantization, .quantizationConfig)
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -242,7 +245,7 @@ extension GigaChat35TextConfiguration: Codable {
         try c.encodeIfPresent(nGroup, forKey: .nGroup); try c.encodeIfPresent(topkGroup, forKey: .topkGroup)
         try c.encode(routerExpertBias, forKey: .routerExpertBias); try c.encodeIfPresent(swigluLimit, forKey: .swigluLimit)
         try c.encode(ropeTheta, forKey: .ropeTheta); try c.encode(ropeInterleave, forKey: .ropeInterleave)
-        try c.encodeIfPresent(ropeScaling, forKey: .ropeScaling)
+        try c.encodeIfPresent(ropeScaling, forKey: .ropeScaling); try c.encodeIfPresent(weightBlockSize, forKey: .weightBlockSize)
     }
 }
 
@@ -297,6 +300,7 @@ extension GigaChat35TextConfiguration {
             try require(layerTypes.count == numHiddenLayers && layerTypes.allSatisfy({ Self.supportedLayerTypes.contains($0.lowercased()) }), path: path, "gigachat3_5 invalid layer_types")
         }
         if let q = quantization { try require([2, 3, 4, 5, 6, 8].contains(q.bits) && q.groupSize > 0, path: path, "gigachat3_5 invalid quantization") }
+        if let b = weightBlockSize { try require(b.count == 2 && b[0] > 0 && b[1] > 0, path: path, "gigachat3_5 invalid weight_block_size") }
     }
 
     private func validateMoE(path: String) throws(BasaltError) {
@@ -498,16 +502,21 @@ public struct GigaChat35OmniConfiguration: Sendable, Equatable {
     public var videoAudioTokenId: Int = 128_007
     public var tieWordEmbeddings: Bool = false
     public var quantization: GigaChat4QuantizationConfig? = nil
+    public var weightBlockSize: [Int]? = nil
 
     public init(_ configure: (inout Self) -> Void = { _ in }) { configure(&self) }
 
+    public var resolvedFP8BlockSize: (Int, Int) {
+        guard let raw = weightBlockSize ?? textConfig.weightBlockSize, raw.count >= 2 else { return (128, 128) }
+        return (max(1, raw[0]), max(1, raw[1]))
+    }
+
     public func synchronized() -> Self {
         var copy = self
-        copy.audioConfig.audioStackFactor = audioStackFactor
-        copy.visionConfig.downsampleRatio = downsampleRatio
-        copy.visionConfig.videoTokensPerFrame = videoTokensPerFrame
-        copy.textConfig.tieWordEmbeddings = tieWordEmbeddings
+        copy.audioConfig.audioStackFactor = audioStackFactor; copy.visionConfig.downsampleRatio = downsampleRatio
+        copy.visionConfig.videoTokensPerFrame = videoTokensPerFrame; copy.textConfig.tieWordEmbeddings = tieWordEmbeddings
         copy.textConfig.quantization = copy.textConfig.quantization ?? quantization
+        copy.textConfig.weightBlockSize = weightBlockSize ?? copy.textConfig.weightBlockSize
         return copy
     }
 }
@@ -520,7 +529,7 @@ extension GigaChat35OmniConfiguration: Codable {
         case imageTokenId = "image_token_id", imageTokenIndex = "image_token_index"
         case videoTokenId = "video_token_id", audioTokenId = "audio_token_id"
         case videoAudioTokenId = "video_audio_token_id", tieWordEmbeddings = "tie_word_embeddings"
-        case quantization, quantizationConfig = "quantization_config"
+        case quantization, quantizationConfig = "quantization_config", weightBlockSize = "weight_block_size"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -538,6 +547,7 @@ extension GigaChat35OmniConfiguration: Codable {
         tieWordEmbeddings = try c.decodeIfPresent(Bool.self, forKey: .tieWordEmbeddings) ?? textConfig.tieWordEmbeddings
         quantization = try c.decodeIfPresent(GigaChat4QuantizationConfig.self, forKey: .quantization)
             ?? c.decodeIfPresent(GigaChat4QuantizationConfig.self, forKey: .quantizationConfig) ?? textConfig.quantization
+        weightBlockSize = try c.fp8BlockSize(.weightBlockSize, .quantization, .quantizationConfig, fallback: textConfig.weightBlockSize)
         self = synchronized()
     }
 
@@ -549,7 +559,7 @@ extension GigaChat35OmniConfiguration: Codable {
         try c.encode(videoTokensPerFrame, forKey: .videoTokensPerFrame); try c.encode(imageTokenId, forKey: .imageTokenId)
         try c.encode(videoTokenId, forKey: .videoTokenId); try c.encode(audioTokenId, forKey: .audioTokenId)
         try c.encode(videoAudioTokenId, forKey: .videoAudioTokenId); try c.encode(tieWordEmbeddings, forKey: .tieWordEmbeddings)
-        try c.encodeIfPresent(quantization, forKey: .quantization)
+        try c.encodeIfPresent(quantization, forKey: .quantization); try c.encodeIfPresent(weightBlockSize, forKey: .weightBlockSize)
     }
 
     public func validated(path: String = "config.json") throws(BasaltError) -> Self {
@@ -565,12 +575,20 @@ extension GigaChat35OmniConfiguration: Codable {
     }
 }
 
+private struct FP8WeightBlockProbe: Decodable {
+    let weightBlockSize: [Int]?
+    enum CodingKeys: String, CodingKey { case weightBlockSize = "weight_block_size" }
+}
 private func require(_ condition: Bool, path: String, _ reason: String) throws(BasaltError) {
     if !condition { throw .modelConfigurationInvalid(path: path, reason: reason) }
 }
-
 private extension KeyedDecodingContainer {
     func pull<T: Decodable>(_ key: Key, _ target: inout T) throws {
         if let value = try decodeIfPresent(T.self, forKey: key) { target = value }
+    }
+    func fp8BlockSize(_ direct: Key, _ quant: Key, _ quantCfg: Key, fallback: [Int]? = nil) throws -> [Int]? {
+        try decodeIfPresent([Int].self, forKey: direct)
+            ?? decodeIfPresent(FP8WeightBlockProbe.self, forKey: quant)?.weightBlockSize
+            ?? decodeIfPresent(FP8WeightBlockProbe.self, forKey: quantCfg)?.weightBlockSize ?? fallback
     }
 }

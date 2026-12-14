@@ -84,7 +84,9 @@ extension FrontierSparseMoEConfiguration {
     private enum AliasKeys: String, CodingKey {
         case numExperts = "num_experts", numExpertsPerToken = "num_experts_per_token"
         case numSharedExperts = "num_shared_experts", quantizationConfig = "quantization_config"
-        case ropeParameters = "rope_parameters"
+        case ropeParameters = "rope_parameters", indexTopKAlt = "index_top_k"
+        case hyperConnectionVariant = "hyper_connection_variant"
+        case hcMult = "hc_mult", hcSinkhornIters = "hc_sinkhorn_iters", hcEps = "hc_eps"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -101,7 +103,8 @@ extension FrontierSparseMoEConfiguration {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let a = try decoder.container(keyedBy: AliasKeys.self)
         try decodeAttentionFields(c: c, a: a)
-        try decodeSparseHCAndMoEFields(c: c, a: a)
+        try decodeSparseAndHCFields(c: c, a: a)
+        try decodeMoEFields(c: c, a: a)
     }
 
     private mutating func decodeAttentionFields(c: KeyedDecodingContainer<CodingKeys>, a: KeyedDecodingContainer<AliasKeys>) throws {
@@ -125,20 +128,29 @@ extension FrontierSparseMoEConfiguration {
         attentionBias = try c.decodeIfPresent(Bool.self, forKey: .attentionBias) ?? false
     }
 
-    private mutating func decodeSparseHCAndMoEFields(c: KeyedDecodingContainer<CodingKeys>, a: KeyedDecodingContainer<AliasKeys>) throws {
+    private mutating func decodeSparseAndHCFields(c: KeyedDecodingContainer<CodingKeys>, a: KeyedDecodingContainer<AliasKeys>) throws {
         let lower = modelType.lowercased()
         let defaultGate = (lower.contains("hy4") || lower.contains("kimi")) ? "head_wise" : "none"
         outputGate = (try c.decodeIfPresent(String.self, forKey: .outputGate) ?? defaultGate).lowercased()
         valueGate = (try c.decodeIfPresent(String.self, forKey: .valueGate) ?? "none").lowercased()
         useOutputNorm = try c.decodeIfPresent(Bool.self, forKey: .useOutputNorm) ?? false
-        indexTopK = c.contains(.indexTopK) ? try c.decodeIfPresent(Int.self, forKey: .indexTopK) : 2048
+        let hasTopK = c.contains(.indexTopK) || a.contains(.indexTopKAlt)
+        indexTopK = hasTopK
+            ? (try c.decodeIfPresent(Int.self, forKey: .indexTopK) ?? a.decodeIfPresent(Int.self, forKey: .indexTopKAlt))
+            : 2048
         indexNHeads = try c.decodeIfPresent(Int.self, forKey: .indexNHeads) ?? 64
         indexHeadDim = try c.decodeIfPresent(Int.self, forKey: .indexHeadDim) ?? 128
         noRopeLayerIndices = try c.decodeIfPresent([Int].self, forKey: .noRopeLayerIndices)
-        hcVariant = c.contains(.hcVariant) ? try c.decodeIfPresent(String.self, forKey: .hcVariant)?.lowercased() : (lower.contains("hy4") ? "ihc" : nil)
-        hcExpansionRate = try c.decodeIfPresent(Int.self, forKey: .hcExpansionRate) ?? 4
-        hcSinkhornIterations = try c.decodeIfPresent(Int.self, forKey: .hcSinkhornIterations) ?? 20
-        hcSinkhornEps = try c.decodeIfPresent(Float.self, forKey: .hcSinkhornEps) ?? 1e-6
+        let hasHC = c.contains(.hcVariant) || a.contains(.hyperConnectionVariant)
+        hcVariant = hasHC
+            ? (try c.decodeIfPresent(String.self, forKey: .hcVariant) ?? a.decodeIfPresent(String.self, forKey: .hyperConnectionVariant))?.lowercased()
+            : (lower.contains("hy4") ? "ihc" : nil)
+        hcExpansionRate = try c.decodeIfPresent(Int.self, forKey: .hcExpansionRate) ?? a.decodeIfPresent(Int.self, forKey: .hcMult) ?? 4
+        hcSinkhornIterations = try c.decodeIfPresent(Int.self, forKey: .hcSinkhornIterations) ?? a.decodeIfPresent(Int.self, forKey: .hcSinkhornIters) ?? 20
+        hcSinkhornEps = try c.decodeIfPresent(Float.self, forKey: .hcSinkhornEps) ?? a.decodeIfPresent(Float.self, forKey: .hcEps) ?? 1e-6
+    }
+
+    private mutating func decodeMoEFields(c: KeyedDecodingContainer<CodingKeys>, a: KeyedDecodingContainer<AliasKeys>) throws {
         nRoutedExperts = try c.decodeIfPresent(Int.self, forKey: .nRoutedExperts) ?? a.decodeIfPresent(Int.self, forKey: .numExperts) ?? 256
         numExpertsPerTok = try c.decodeIfPresent(Int.self, forKey: .numExpertsPerTok) ?? a.decodeIfPresent(Int.self, forKey: .numExpertsPerToken) ?? 8
         nSharedExperts = try c.decodeIfPresent(Int.self, forKey: .nSharedExperts) ?? a.decodeIfPresent(Int.self, forKey: .numSharedExperts) ?? 1
@@ -155,6 +167,11 @@ extension FrontierSparseMoEConfiguration {
         quantization = try c.decodeIfPresent(DeepseekV4QuantizationConfig.self, forKey: .quantization)
             ?? a.decodeIfPresent(DeepseekV4QuantizationConfig.self, forKey: .quantizationConfig)
     }
+}
+
+extension FrontierSparseMoEConfiguration {
+    private static let supportedOutputGates: Set<String> = ["none", "head_wise", "element_wise"]
+    private static let supportedValueGates: Set<String> = ["none", "latent_gate", "value_head_wise", "value_element_wise"]
 
     public var hyperConnectionSpec: HyperConnectionSpec? {
         guard let raw = hcVariant?.lowercased(), raw != "none", let variant = HyperConnectionVariant(rawValue: raw) else {
@@ -180,23 +197,49 @@ extension FrontierSparseMoEConfiguration {
         guard Self.supportedModelTypes.contains(modelType.lowercased()) else {
             throw .modelConfigurationInvalid(path: path, reason: "unsupported model_type '\(modelType)' for FrontierSparseMoE")
         }
-        guard vocabSize > 0, hiddenSize > 0, intermediateSize > 0, moeIntermediateSize > 0,
-              numHiddenLayers > 0, numAttentionHeads > 0, kvLoraRank > 0, vHeadDim > 0,
-              qkNopeHeadDim >= 0, qkRopeHeadDim >= 0, qkRopeHeadDim.isMultiple(of: 2), qkNopeHeadDim + qkRopeHeadDim > 0,
-              rmsNormEps.isFinite, rmsNormEps > 0, ropeTheta.isFinite, ropeTheta > 0, maxPositionEmbeddings > 0,
-              moeLayerFreq > 0, firstKDenseReplace >= 0 else {
+        try validateGeometry(path: path)
+        try validateGatesAndHC(path: path)
+        try validateRouting(path: path)
+        return self
+    }
+
+    private func validateGeometry(path: String) throws(BasaltError) {
+        let positiveDims = [
+            vocabSize, hiddenSize, intermediateSize, moeIntermediateSize,
+            numHiddenLayers, numAttentionHeads, kvLoraRank, vHeadDim,
+            maxPositionEmbeddings, moeLayerFreq,
+        ]
+        guard positiveDims.allSatisfy({ $0 > 0 }), firstKDenseReplace >= 0 else {
             throw .modelConfigurationInvalid(path: path, reason: "frontier sparse MoE geometry must be valid")
         }
-        if let hc = hyperConnectionSpec { try hc.validate() }
+        let ropeValid = qkNopeHeadDim >= 0 && qkRopeHeadDim >= 0 && qkRopeHeadDim.isMultiple(of: 2)
+            && qkNopeHeadDim + qkRopeHeadDim > 0 && (qLoraRank.map { $0 > 0 } ?? true)
+        guard ropeValid, rmsNormEps.isFinite, rmsNormEps > 0, ropeTheta.isFinite, ropeTheta > 0 else {
+            throw .modelConfigurationInvalid(path: path, reason: "frontier sparse MoE geometry must be valid")
+        }
+    }
+
+    private func validateGatesAndHC(path: String) throws(BasaltError) {
+        guard Self.supportedOutputGates.contains(outputGate.lowercased()),
+              Self.supportedValueGates.contains(valueGate.lowercased()) else {
+            throw .modelConfigurationInvalid(path: path, reason: "frontier sparse MoE output_gate/value_gate must be supported")
+        }
+        if let rawHC = hcVariant?.lowercased(), rawHC != "none" {
+            guard HyperConnectionVariant(rawValue: rawHC) != nil else {
+                throw .modelConfigurationInvalid(path: path, reason: "unsupported hc_variant '\(rawHC)' for FrontierSparseMoE")
+            }
+            if let hc = hyperConnectionSpec { try hc.validate() }
+        }
         if let indexTopK, indexTopK <= 0 || indexNHeads <= 0 || indexHeadDim <= 0 {
             throw .modelConfigurationInvalid(path: path, reason: "frontier sparse MoE DSA indexer parameters must be positive")
         }
-        if nRoutedExperts > 0 {
-            guard (1 ... nRoutedExperts).contains(numExpertsPerTok), ["sigmoid", "softmax"].contains(scoringFunc),
-                  routedScalingFactor.isFinite, routedScalingFactor > 0 else {
-                throw .modelConfigurationInvalid(path: path, reason: "frontier sparse MoE routing parameters must be valid")
-            }
+    }
+
+    private func validateRouting(path: String) throws(BasaltError) {
+        guard nRoutedExperts > 0 else { return }
+        guard (1 ... nRoutedExperts).contains(numExpertsPerTok), ["sigmoid", "softmax"].contains(scoringFunc),
+              routedScalingFactor.isFinite, routedScalingFactor > 0 else {
+            throw .modelConfigurationInvalid(path: path, reason: "frontier sparse MoE routing parameters must be valid")
         }
-        return self
     }
 }

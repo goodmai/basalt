@@ -44,91 +44,6 @@ public enum GigaChat4LayerKind: String, Codable, Sendable, Equatable {
     case fullAttention = "full_attention"
 }
 
-public struct GigaChat4QuantizationConfig: Codable, Sendable, Equatable {
-    public var bits: Int = 4
-    public var groupSize: Int = 64
-    public var mode: String = "affine"
-
-    enum CodingKeys: String, CodingKey {
-        case bits
-        case groupSize = "group_size"
-        case mode
-        case quantMethod = "quant_method"
-    }
-
-    public init(bits: Int = 4, groupSize: Int = 64, mode: String = "affine") {
-        self.bits = bits
-        self.groupSize = groupSize
-        self.mode = mode
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        bits = try c.decodeIfPresent(Int.self, forKey: .bits) ?? 4
-        groupSize = try c.decodeIfPresent(Int.self, forKey: .groupSize) ?? 64
-        let rawMode = try c.decodeIfPresent(String.self, forKey: .mode)
-            ?? c.decodeIfPresent(String.self, forKey: .quantMethod)
-            ?? "affine"
-        mode = rawMode == "mlx" ? "affine" : rawMode.lowercased()
-    }
-
-    public func encode(to encoder: any Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(bits, forKey: .bits)
-        try c.encode(groupSize, forKey: .groupSize)
-        try c.encode(mode, forKey: .mode)
-    }
-
-    public var bytesPerWeight: Double {
-        let overhead = mode == "affine" ? 32.0 / Double(max(1, groupSize)) : 8.0 / Double(max(1, groupSize))
-        return (Double(bits) + overhead) / 8.0
-    }
-}
-
-public struct GigaChat4DFlashConfig: Codable, Sendable, Equatable {
-    public var numDraftLayers: Int = 5
-    public var blockSize: Int = 16
-    public var targetLayerIds: [Int] = []
-    public var hiddenSize: Int? = nil
-    public var vocabSize: Int? = nil
-    public var maskTokenId: Int = 0
-
-    enum CodingKeys: String, CodingKey {
-        case numDraftLayers = "num_draft_layers"
-        case numHiddenLayers = "num_hidden_layers"
-        case blockSize = "block_size"
-        case targetLayerIds = "target_layer_ids"
-        case hiddenSize = "hidden_size"
-        case vocabSize = "vocab_size"
-        case maskTokenId = "mask_token_id"
-    }
-
-    public init(_ configure: (inout Self) -> Void = { _ in }) {
-        configure(&self)
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        numDraftLayers = try c.decodeIfPresent(Int.self, forKey: .numDraftLayers)
-            ?? c.decodeIfPresent(Int.self, forKey: .numHiddenLayers) ?? 5
-        blockSize = try c.decodeIfPresent(Int.self, forKey: .blockSize) ?? 16
-        targetLayerIds = try c.decodeIfPresent([Int].self, forKey: .targetLayerIds) ?? []
-        hiddenSize = try c.decodeIfPresent(Int.self, forKey: .hiddenSize)
-        vocabSize = try c.decodeIfPresent(Int.self, forKey: .vocabSize)
-        maskTokenId = try c.decodeIfPresent(Int.self, forKey: .maskTokenId) ?? 0
-    }
-
-    public func encode(to encoder: any Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(numDraftLayers, forKey: .numDraftLayers)
-        try c.encode(blockSize, forKey: .blockSize)
-        try c.encode(targetLayerIds, forKey: .targetLayerIds)
-        try c.encodeIfPresent(hiddenSize, forKey: .hiddenSize)
-        try c.encodeIfPresent(vocabSize, forKey: .vocabSize)
-        try c.encode(maskTokenId, forKey: .maskTokenId)
-    }
-}
-
 public struct GigaChat4Footprint: Sendable, Equatable {
     public let residentParameters: Int64
     public let expertParameters: Int64
@@ -574,12 +489,12 @@ extension GigaChat4Configuration {
 
     private func validateOptionalMetadata(path: String) throws(BasaltError) {
         if let q = quantization {
-            guard [2, 3, 4, 5, 6, 8].contains(q.bits), q.groupSize > 0 else {
+            guard [2, 3, 4, 5, 6, 8].contains(q.bits), q.groupSize > 0, q.hasValidBlockSize else {
                 throw .modelConfigurationInvalid(path: path, reason: "gigachat4 invalid quantization bits (\(q.bits)) or group_size (\(q.groupSize))")
             }
         }
         if let dflash = dflashConfig {
-            guard dflash.blockSize > 0, dflash.numDraftLayers >= 0,
+            guard dflash.blockSize > 0, dflash.numDraftLayers >= 0, dflash.hasValidDimensions,
                   dflash.targetLayerIds.allSatisfy({ (0 ..< numHiddenLayers).contains($0) }) else {
                 throw .modelConfigurationInvalid(path: path, reason: "gigachat4 invalid dflash_config")
             }
