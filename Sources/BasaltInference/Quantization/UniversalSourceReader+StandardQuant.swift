@@ -1,4 +1,6 @@
+import BasaltCore
 import Foundation
+import MLX
 
 extension UniversalSourceReader {
     static func detectFloatingOrFourBitQuant(
@@ -44,10 +46,27 @@ extension UniversalSourceReader {
                 requiresCanonicalDecode: true
             )
         }
+        if let external = try? HFExternalQuantParser.parse(quantizationConfig: quant) {
+            return DetectedSourceCheckpoint(
+                format: external.detectedFormatLabel,
+                effectiveBPW: external.effectiveBPW,
+                totalBytes: bytes,
+                requiresCanonicalDecode: true
+            )
+        }
         return nil
     }
 
     static func isMXFP8Quant(quantMethod: String, mode: String, at directory: URL) -> Bool {
         quantMethod == "mxfp8" || mode == "mxfp8" || (quantMethod == "fp8" && hasWeightScaleInv(in: directory))
+    }
+
+    package static func exportExternalHFQuantDense(
+        from source: URL,
+        to output: URL,
+        dtype: DType = .bfloat16,
+        onStep: (@Sendable (String) -> Void)? = nil
+    ) throws -> WeightConverter.Summary {
+        try HFExternalQuantImporter.exportCanonicalDense(from: source, to: output, dtype: dtype, onStep: onStep)
     }
 }
