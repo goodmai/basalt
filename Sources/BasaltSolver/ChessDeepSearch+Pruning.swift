@@ -29,6 +29,9 @@ extension DeepSearchContext {
     }()
 
     mutating func evaluateLeaf(_ position: Chess, ply: Int, bitboards: ChessBitboardState? = nil) -> Int32 {
+        if let nativeNNUE = config.nativeNNUE {
+            return nativeNNUE.evaluateCentipawns(position: position)
+        }
         guard let nnue = config.nnue else {
             return ChessTacticalEvaluator.evaluateCentipawns(position: position)
         }

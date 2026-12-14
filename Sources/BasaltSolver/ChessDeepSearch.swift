@@ -8,6 +8,7 @@ public struct ChessDeepSearchConfig: Sendable, Equatable {
     public var aspirationWindowCp: Int32
     public var maxNodes: Int
     public var nnue: TrainedChessNNUE?
+    public var nativeNNUE: NativeChessNNUEEvaluator?
     public var threads: Int
 
     public init(
@@ -23,7 +24,27 @@ public struct ChessDeepSearchConfig: Sendable, Equatable {
         self.aspirationWindowCp = max(15, aspirationWindowCp)
         self.maxNodes = max(0, maxNodes)
         self.nnue = nnue
+        self.nativeNNUE = nil
         self.threads = max(1, min(12, threads))
+    }
+
+    public init(
+        maxDepth: Int = 16,
+        maxQuiescenceDepth: Int = 8,
+        aspirationWindowCp: Int32 = 50,
+        maxNodes: Int = 0,
+        nativeNNUE: NativeChessNNUEEvaluator,
+        threads: Int = 1
+    ) {
+        self.init(
+            maxDepth: maxDepth,
+            maxQuiescenceDepth: maxQuiescenceDepth,
+            aspirationWindowCp: aspirationWindowCp,
+            maxNodes: maxNodes,
+            nnue: nil,
+            threads: threads
+        )
+        self.nativeNNUE = nativeNNUE
     }
 }
 
