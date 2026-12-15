@@ -90,12 +90,9 @@ package enum DeepseekV4Router {
            noGroupMask,
            FusedMoERouterKernel.supports(logits, k: k)
         {
-            let routed = FusedMoERouterKernel.route(
-                logits, k: k, normTopkProb: config.normTopkProb,
-                softmaxBeforeTopK: true, weightDType: .float32
+            return FusedMoERouterKernel.routeScaledSoftmax(
+                logits, k: k, normTopkProb: config.normTopkProb, scale: config.routedScalingFactor
             )
-            let weights = config.routedScalingFactor == 1.0 ? routed.weights : (routed.weights * config.routedScalingFactor)
-            return FusedMoERouterOutput(indices: routed.indices, weights: weights)
         }
         let z = logits.asType(.float32)
         var safeZ = MLX.where(isNaN(z), MLXArray(-Float.infinity, dtype: .float32), z)

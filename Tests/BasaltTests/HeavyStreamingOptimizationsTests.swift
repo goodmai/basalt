@@ -83,6 +83,12 @@ struct HeavyStreamingOptimizationsTests {
         #expect(second.cachedPromptTokens == systemText.count)
         #expect(second.generatedText == cold.generatedText)
         #expect(await engine.checkInvariants(idle: true) == [])
+
+        let unanchored = try await TinyHybrid.engine(promptCacheBytes: 1 << 30, hybridAnchors: 0)
+        _ = try await unanchored.generate(request: AgentTrace.request(turn1, key: "sys-off"))
+        #expect(await unanchored.readPromptCaches(AgentTrace.snapshots).anchors.isEmpty)
+        let missed = try await unanchored.generate(request: AgentTrace.request(turn2, key: "sys-off"))
+        #expect(missed.cachedPromptTokens == 0)
     }
 
     @Test("GigaChat4Router and DeepseekV4Router fused softmax fast path matches reference indices exactly and weights within 1e-5",
@@ -91,6 +97,7 @@ struct HeavyStreamingOptimizationsTests {
         let logits = withRandomState(MLXRandom.RandomState(seed: 642)) {
             MLXRandom.normal([4, 192], dtype: .float32)
         }
+        let allNegInf = MLXArray([Float](repeating: -Float.infinity, count: 192), [1, 192])
         let ref = FusedMoERouterKernel.reference(
             logits, k: 8, normTopkProb: normTopk, softmaxBeforeTopK: true, weightDType: .float32
         )
@@ -105,6 +112,7 @@ struct HeavyStreamingOptimizationsTests {
         g4Cfg.normTopkProb = normTopk
         g4Cfg.routedScalingFactor = scale
         let g4 = GigaChat4Router.route(logits: logits, expertBias: nil, config: GigaChat4Router.Config(g4Cfg))
+        let g4Inf = GigaChat4Router.route(logits: allNegInf, expertBias: nil, config: GigaChat4Router.Config(g4Cfg))
 
         var dsCfg = DeepseekV4Configuration.defaults(modelType: "deepseek_v4")
         dsCfg.nRoutedExperts = 192
@@ -115,21 +123,23 @@ struct HeavyStreamingOptimizationsTests {
         dsCfg.normTopkProb = normTopk
         dsCfg.routedScalingFactor = scale
         let ds = DeepseekV4Router.route(logits: logits, expertBias: nil, config: dsCfg)
+        let dsInf = DeepseekV4Router.route(logits: allNegInf, expertBias: nil, config: dsCfg)
 
-        eval(ref.indices, refWeights, g4.indices, g4.weights, ds.indices, ds.weights)
+        eval(ref.indices, refWeights, g4.indices, g4.weights, ds.indices, ds.weights, g4Inf.weights, dsInf.weights)
         #expect(g4.indices.asArray(Int32.self) == ref.indices.asArray(Int32.self))
         #expect(ds.indices.asArray(Int32.self) == ref.indices.asArray(Int32.self))
         #expect(abs(g4.weights - refWeights).max().item(Float.self) < 1e-5)
         #expect(abs(ds.weights - refWeights).max().item(Float.self) < 1e-5)
+        #expect(g4Inf.weights.asArray(Float.self).allSatisfy { $0.isFinite })
+        #expect(dsInf.weights.asArray(Float.self).allSatisfy { $0.isFinite })
     }
 
-    @Test("GGMLType.mxfp4 (type 39) CPU dequant matches Metal dequant and matvec across normal and subnormal E8M0 scales")
-    func ggmlMXFP4CPUAndMetalParity() throws {
+    @Test("GGMLType.mxfp4 (type 39) CPU dequant matches Metal dequant, small-M matvec, large-M matmul, odd rows/cols, and dtypes",
+          arguments: [(7, 32, 3, DType.bfloat16), (17, 64, 9, DType.float16), (8, 128, 1, DType.float32)])
+    func ggmlMXFP4CPUAndMetalParity(rows: Int, cols: Int, batchM: Int, dtype: DType) throws {
         #expect(GGMLType(rawValue: 39) == .mxfp4)
         #expect(GGMLType.mxfp4.block == (32, 17))
-        let rows = 8
-        let blocksPerRow = 4
-        let cols = blocksPerRow * 32
+        let blocksPerRow = cols / 32
         var raw = [UInt8](repeating: 0, count: rows * blocksPerRow * 17)
         let exponents: [UInt8] = [0, 1, 2, 120, 125, 127, 128, 130]
         for r in 0 ..< rows {
@@ -147,11 +157,17 @@ struct HeavyStreamingOptimizationsTests {
         let packed = MLXArray(raw, [rows, blocksPerRow * 17])
         let gpuDequant = GGUFKernels.dequantize(packed, type: .mxfp4, columns: cols, dtype: .float32)
         let cpuArray = MLXArray(cpuFloats, [rows, cols])
-        let x = withRandomState(MLXRandom.RandomState(seed: 39)) { MLXRandom.normal([1, cols], dtype: .float32) }
-        let gpuMV = GGUFKernels.matvec(x, packed, type: .mxfp4)
-        let refMV = matmul(x, cpuArray.T)
-        eval(gpuDequant, gpuMV, refMV)
+        let x = withRandomState(MLXRandom.RandomState(seed: UInt64(rows + cols + batchM))) {
+            (MLXRandom.normal([batchM, cols], dtype: .float32) * Float(4.0)).asType(dtype)
+        }
+        let gpuOut = GGUFKernels.matvec(x, packed, type: .mxfp4)
+        let cpuOut = Device.withDefaultDevice(.cpu) { GGUFKernels.matvec(x, packed, type: .mxfp4) }
+        let refMV = matmul(x.asType(.float32), cpuArray.T).asType(dtype)
+        eval(gpuDequant, gpuOut, cpuOut, refMV)
         #expect(abs(gpuDequant - cpuArray).max().item(Float.self) < 1e-36)
-        #expect(abs(gpuMV - refMV).max().item(Float.self) < 1e-4)
+        let tol: Float = dtype == .float32 ? 1e-3 : 5e-1
+        #expect(abs(gpuOut.asType(.float32) - refMV.asType(.float32)).max().item(Float.self) < tol)
+        #expect(abs(cpuOut.asType(.float32) - refMV.asType(.float32)).max().item(Float.self) < tol)
+        #expect(abs(gpuOut.asType(.float32) - cpuOut.asType(.float32)).max().item(Float.self) < tol)
     }
 }

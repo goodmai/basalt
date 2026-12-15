@@ -102,7 +102,7 @@ extension MLXInferenceEngine {
            let probe = HybridPrefixSnapshot.systemAnchorProbe(prompt.anchorTurns, hasTools: tools?.isEmpty == false),
            let rendered = try? await container.prepare(
                input: UserInput(
-                   chat: Self.chat(probe, lastText: probe.last?.text ?? "", images: [:]), tools: tools,
+                   chat: Self.chat(probe, lastText: probe.last?.text ?? "", images: prompt.images), tools: tools,
                    additionalContext: prompt.context))
         {
             search.admitSystemPrefix(rendered.text.tokens.asArray(Int.self))
