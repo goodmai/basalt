@@ -220,7 +220,9 @@ struct LAMQNestedMultiRateWeightsTests {
         }
         #expect((rateDiffs[4] ?? 99) < (rateDiffs[3] ?? 0) && (rateDiffs[3] ?? 99) < (rateDiffs[2] ?? 0))
     }
+}
 
+extension LAMQNestedMultiRateWeightsTests {
     private func weightedHessianError(
         x: MLXArray,
         hessian: MLXArray,
