@@ -18,6 +18,8 @@ public struct KVPrecision: Sendable, Hashable, CustomStringConvertible {
     public private(set) var useQJL: Bool
     public private(set) var centroidClusters: Int?
     public private(set) var isGaugeRoPE = false
+    public private(set) var isK2V1 = false
+    public private(set) var spillsToDisk = false
 
     public static let q8 = KVPrecision(bits: 8)
     public static let q4 = KVPrecision(bits: 4)
@@ -34,10 +36,21 @@ public struct KVPrecision: Sendable, Hashable, CustomStringConvertible {
         precision.isGaugeRoPE = true
         return precision
     }()
+    public static let k2v1: KVPrecision = {
+        var precision = KVPrecision(keyBits: 2, valueBits: 1)
+        precision.isK2V1 = true
+        return precision
+    }()
+    public static let k2v1Disk: KVPrecision = {
+        var precision = KVPrecision(keyBits: 2, valueBits: 1)
+        precision.isK2V1 = true
+        precision.spillsToDisk = true
+        return precision
+    }()
     public static let gaugeRoPEBudgetVsK8v4 = 0.6
     public static let supportedBits = [2, 3, 4, 5, 6, 8]
     public static let supportedCentroidClusters = [4, 8, 16]
-    static let named = [k8v4, k8v4h, turbo3, turbo4, turbo8v4, polar4, kvarn, kvarnQJL, gaugeRoPE]
+    static let named = [k8v4, k8v4h, turbo3, turbo4, turbo8v4, polar4, kvarn, kvarnQJL, gaugeRoPE, k2v1, k2v1Disk]
 
     public init(keyBits: Int, valueBits: Int, rotatesValues: Bool = false, turbo: Bool = false, polarRotated: Int? = nil) {
         self.keyBits = keyBits
@@ -66,7 +79,7 @@ public struct KVPrecision: Sendable, Hashable, CustomStringConvertible {
 
     public var isUniform: Bool { keyBits == valueBits }
     public var isPolar: Bool { polarRotated != nil }
-    public var isUniformAffine: Bool { isUniform && !turbo && !isPolar && !isKVarN && !isGaugeRoPE && !rotatesValues && centroidClusters == nil }
+    public var isUniformAffine: Bool { isUniform && !turbo && !isPolar && !isKVarN && !isGaugeRoPE && !isK2V1 && !rotatesValues && centroidClusters == nil }
 
     public func resolvingPolar(rotated: Int) -> KVPrecision {
         var copy = KVPrecision(
@@ -76,6 +89,8 @@ public struct KVPrecision: Sendable, Hashable, CustomStringConvertible {
         copy.useQJL = useQJL
         copy.centroidClusters = centroidClusters
         copy.isGaugeRoPE = isGaugeRoPE
+        copy.isK2V1 = isK2V1
+        copy.spillsToDisk = spillsToDisk
         return copy
     }
 
@@ -110,13 +125,16 @@ public struct KVPrecision: Sendable, Hashable, CustomStringConvertible {
         if let fixed, fixed.isGaugeRoPE, zones {
             return "--kv-bits \(fixed) replaces each full-attention cache with the GaugeRoPE latent cache, so it does not combine with --kv-zones"
         }
+        if let fixed, fixed.isK2V1, zones {
+            return "--kv-bits \(fixed) replaces each full-attention cache with the two-tier K2V1 cache, so it does not combine with --kv-zones"
+        }
         if let fixed, fixed.isPolar, !zones {
             return "--kv-bits \(fixed) needs --kv-zones: polar keys are a format of the zoned cache's quantized middle (experimental, #351)"
         }
         if let fixed, fixed.centroidClusters != nil, !zones {
             return "--kv-bits \(fixed) needs --kv-zones: RQ-KV centroids quantize the zoned cache's middle"
         }
-        if let fixed, !fixed.isUniform, !fixed.turbo, !zones {
+        if let fixed, !fixed.isUniform, !fixed.turbo, !fixed.isK2V1, !zones {
             return "--kv-bits \(fixed) needs --kv-zones: 8-bit keys and 4-bit values are a precision of the zoned cache's quantized middle"
         }
         return nil
@@ -130,6 +148,7 @@ public struct KVPrecision: Sendable, Hashable, CustomStringConvertible {
         let suffix = centroidClusters.map { "+rq\($0)" } ?? ""
         if isKVarN { return (useQJL ? "kvarn-qjl" : "kvarn") + suffix }
         if isGaugeRoPE { return "gaugerope" }
+        if isK2V1 { return (spillsToDisk ? "k2v1_disk" : "k2v1") + suffix }
         if turbo { return (isUniform ? "turbo\(keyBits)" : "turbo\(keyBits)v\(valueBits)") + suffix }
         if isPolar { return "polar\(valueBits)" + suffix }
         return (isUniform ? "\(keyBits)-bit" : "k\(keyBits)v\(valueBits)") + (rotatesValues ? "h" : "") + suffix
@@ -168,6 +187,7 @@ public struct KVCacheGeometry: Sendable, Equatable {
     public func bytesPerToken(_ precision: KVPrecision?) -> Double {
         guard let precision else { return elementsPerToken * Self.activationBytes }
         if precision.isGaugeRoPE { return KVPrecision.gaugeRoPEBudgetVsK8v4 * bytesPerToken(.k8v4) }
+        if precision.isK2V1 { return k2v1BytesPerToken(spillsToDisk: precision.spillsToDisk) }
         let valueElements = elementsPerToken - keyElementsPerToken
         return keyElementsPerToken * Self.bytesPerElement(kvBits: precision.keyBits, groupSize: quantizedGroupSize)
             + valueElements * Self.bytesPerElement(kvBits: precision.valueBits, groupSize: quantizedGroupSize)
@@ -351,6 +371,16 @@ public struct KVCacheGeometry: Sendable, Equatable {
             tokens = growing + windowed > 0 ? room / (growing + windowed) : .infinity
         }
         return TokenCount(Int(min(tokens, Double(Int32.max))))
+    }
+}
+
+extension KVCacheGeometry {
+    private func k2v1BytesPerToken(spillsToDisk: Bool) -> Double {
+        let scaleSpan = max(128, quantizedGroupSize)
+        let valueElements = elementsPerToken - keyElementsPerToken
+        let k2v1Bytes = keyElementsPerToken * K2V1ByteBudget.k2BytesPerElement(headDim: scaleSpan)
+            + valueElements * K2V1ByteBudget.v1BytesPerElement(headDim: scaleSpan)
+        return spillsToDisk ? k2v1Bytes : (k2v1Bytes + elementsPerToken * K2V1ByteBudget.q8BytesPerElement)
     }
 }
 
