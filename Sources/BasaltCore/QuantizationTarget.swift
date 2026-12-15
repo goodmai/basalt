@@ -88,6 +88,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
     case lamqTrellis(bits: Int, variant: LAMQTrellisVariant)
     case lamqRowTrellis05
     case lamqLloydMax(bits: Int)
+    case lamqNested4
 
     public var specString: String {
         switch self {
@@ -119,6 +120,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
         case .lamqTrellis(let b, let variant): "lamq:\(variant.rawValue)\(b)"
         case .lamqRowTrellis05: "lamq:rtr0p5"
         case .lamqLloydMax(let b): "lamq:lm\(b)"
+        case .lamqNested4: "lamq:nested4"
         }
     }
 
@@ -147,12 +149,13 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
         case .lamqTrellis(let b, let variant): "LAMQ-\(variant.rawValue.uppercased())\(b)"
         case .lamqRowTrellis05: "LAMQ-RTR0P5"
         case .lamqLloydMax(let b): "LAMQ-LM\(b)"
+        case .lamqNested4: "LAMQ-Nested4"
         }
     }
 
     public var isLAMQ: Bool {
         switch self {
-        case .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax: true
+        case .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4: true
         default: false
         }
     }
@@ -166,7 +169,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
 
     public var supportsPVTune: Bool {
         switch self {
-        case .denseBF16, .denseFP16, .macaqLearnedLevels, .macaqVectorCodebook, .gsqRCO, .ggufQ2_0, .gaugeRoPE, .tucker3dGaugeRoPE, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax: false
+        case .denseBF16, .denseFP16, .macaqLearnedLevels, .macaqVectorCodebook, .gsqRCO, .ggufQ2_0, .gaugeRoPE, .tucker3dGaugeRoPE, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4: false
         default: true
         }
     }
@@ -175,7 +178,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
         switch self {
         case .affine, .mixed, .mxfp4, .nvfp4, .nf4, .macaqAffine, .macaqLearnedLevels, .macaqMXFP4, .macaqMoEBudget:
             true
-        case .denseBF16, .denseFP16, .macaqVectorCodebook, .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .gaugeRoPE, .tucker3dGaugeRoPE, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax:
+        case .denseBF16, .denseFP16, .macaqVectorCodebook, .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .gaugeRoPE, .tucker3dGaugeRoPE, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4:
             false
         }
     }
@@ -199,6 +202,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
         case .lamqTrellis(let b, _): Double(b) + 0.08
         case .lamqRowTrellis05: 0.55
         case .lamqLloydMax(let b): Double(b) + 0.25
+        case .lamqNested4: 4.08
         }
     }
 
@@ -210,7 +214,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
             "flatquant:3:64", "flatquant:4:64", "lirquant:3:64:128", "lirquant:4:64:128",
             "qtip:2.0", "qtip:2.5", "qtip:3.0", "qtip-budget:2.75", "gsq-rco:3.0", "q2_0",
             "lamq:rtr0p5", "lamq:rtr2", "lamq:rtr3", "lamq:rtr4", "lamq:ht2", "lamq:ht3",
-            "lamq:lm4", "lamq:lm5", "lamq:lm6", "lamq:lm8",
+            "lamq:lm4", "lamq:lm5", "lamq:lm6", "lamq:lm8", "lamq:nested4",
             "dense:bf16", "dense:f16", "gaugerope", "tucker3d-gaugerope",
         ]
     }
@@ -359,6 +363,7 @@ extension QuantizationTarget {
         "lm5": .lamqLloydMax(bits: 5),
         "lm6": .lamqLloydMax(bits: 6),
         "lm8": .lamqLloydMax(bits: 8),
+        "nested4": .lamqNested4,
     ]
 
     private static func parseMACaQLearnedLevels(parts: [String]) -> QuantizationTarget? {

@@ -18,6 +18,7 @@ public enum ConversionTargetFamily: String, Sendable, CaseIterable, Identifiable
     case ggufQ2_0
     case lamqTrellis
     case lamqLloydMax
+    case lamqNested4
     case dense
     case gaugeRoPE
     case tucker3dGaugeRoPE
@@ -42,6 +43,7 @@ public enum ConversionTargetFamily: String, Sendable, CaseIterable, Identifiable
         case .ggufQ2_0: "GGUF Q2_0 (64-Block 2-Bit)"
         case .lamqTrellis: "LAMQ Trellis (rtr / ht / rtr0p5)"
         case .lamqLloydMax: "LAMQ Lloyd-Max (lm)"
+        case .lamqNested4: "LAMQ Nested (nested4)"
         case .dense: "Dense (BF16 / FP16)"
         case .gaugeRoPE: "GaugeRoPE KV Codec (Weights Unchanged)"
         case .tucker3dGaugeRoPE: "Tucker-3D + GaugeRoPE Surgery"
@@ -148,6 +150,8 @@ public struct ConversionDraft: Sendable, Equatable {
                 : .lamqTrellis(bits: lamqTrellisVariant.allowedBits.contains(bits) ? bits : 3, variant: lamqTrellisVariant)
         case .lamqLloydMax:
             .lamqLloydMax(bits: [4, 5, 6, 8].contains(bits) ? bits : 6)
+        case .lamqNested4:
+            .lamqNested4
         case .dense:
             denseFP16 ? .denseFP16 : .denseBF16
         case .gaugeRoPE:
@@ -164,6 +168,7 @@ public struct ConversionDraft: Sendable, Equatable {
         case .flatQuant, .lirQuant: [2, 3, 4, 8]
         case .lamqTrellis: lamqTrellisVariant.allowedBits
         case .lamqLloydMax: [4, 5, 6, 8]
+        case .lamqNested4: [4]
         case .affine: [2, 3, 4, 5, 6, 8]
         case .macaqMoE, .mxfp4, .nvfp4, .nf4, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .dense, .gaugeRoPE, .tucker3dGaugeRoPE: [bits]
         }
@@ -229,7 +234,7 @@ public struct ConversionDraft: Sendable, Equatable {
 
 extension ConversionDraft {
     private func applyLAMQFields(to req: inout ModelConversionRequest) {
-        guard family == .lamqTrellis || family == .lamqLloydMax else { return }
+        guard family == .lamqTrellis || family == .lamqLloydMax || family == .lamqNested4 else { return }
         let hot = min(max(0.05, lamqFlashSplitHotFraction), 1.0)
         req.quantPlan = lamqQuantPlan
         req.embedBuckets = lamqEmbedBuckets

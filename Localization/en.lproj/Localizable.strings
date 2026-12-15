@@ -585,6 +585,8 @@
 "LAMQ Trellis (rtr / ht)" = "LAMQ Trellis (rtr / ht)";
 "LAMQ Trellis (rtr / ht / rtr0p5)" = "LAMQ Trellis (rtr / ht / rtr0p5)";
 "LAMQ Lloyd-Max (lm)" = "LAMQ Lloyd-Max (lm)";
+"LAMQ Nested (nested4)" = "LAMQ Nested (nested4)";
+"Nested 4→3→2 bpw Gaussian compander with O(1) bit-plane truncation." = "Nested 4→3→2 bpw Gaussian compander with O(1) bit-plane truncation.";
 "Trellis Variant" = "Trellis Variant";
 "Row Trellis (rtr)" = "Row Trellis (rtr)";
 "Hash Trellis (ht)" = "Hash Trellis (ht)";
