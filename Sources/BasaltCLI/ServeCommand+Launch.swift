@@ -128,6 +128,10 @@ extension ServeCommand {
         configuration.reasoningLoopThreshold = experimental.reasoningLoopThreshold
         configuration.reasoningRepetitionPenalty = experimental.reasoningRepetitionPenalty
         configuration.experimentalWSCAdapter = experimental.wscAdapter
+        configuration.photonDecodeBoost = PHOTONDecodeBoostOptions(
+            lmHeadShortlistSize: experimental.photonLMHeadShortlist,
+            parallelL0: experimental.photonParallelL0,
+            trunkQuant: experimental.photonTrunkQuant)
         let engine = MLXInferenceEngine(configuration, promptCacheDisk: try promptCacheDisk.store(), telemetry: telemetry)
         if let ringBackend = experimental.ringBackend {
             engine.configureRingBackend(ringBackend)

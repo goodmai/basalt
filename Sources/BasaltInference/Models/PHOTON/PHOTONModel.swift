@@ -18,6 +18,7 @@ public final class PHOTONModel: Module, LLMModel, KVCacheDimensionProvider {
     @ModuleInfo(key: "decoder_embed_tokens") public var decoderEmbedTokens: Embedding
     @ModuleInfo(key: "levels") package var levels: [PHOTONHierarchyLevel]
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
+    package var decodeBoostRuntime: PHOTONDecodeBoostRuntime?
 
     private var embedScale: Float {
         configuration.isGemma4Donor ? Float(configuration.hiddenDim).squareRoot() : 1.0
@@ -213,7 +214,7 @@ extension PHOTONModel {
         return tokens[0..., range]
     }
 
-    private func resolveLevelCaches(_ cache: [KVCache]?) -> [PHOTONLevelCache] {
+    package func resolveLevelCaches(_ cache: [KVCache]?) -> [PHOTONLevelCache] {
         if let cache,
            cache.count == configuration.levels,
            let typed = cache as? [PHOTONLevelCache]
@@ -249,7 +250,7 @@ extension PHOTONModel {
         return outputs.count == 1 ? outputs[0] : concatenated(outputs, axis: 1)
     }
 
-    private func ensureInitialized(
+    package func ensureInitialized(
         caches: [PHOTONLevelCache],
         batchSize: Int,
         dtype: DType
@@ -290,7 +291,7 @@ extension PHOTONModel {
         return processCompletingSpan(span, caches: caches, mode: mode)
     }
 
-    private func processPartialSpan(
+    package func processPartialSpan(
         _ span: MLXArray,
         caches: [PHOTONLevelCache],
         mode: PHOTONDecodingMode
@@ -337,7 +338,7 @@ extension PHOTONModel {
         return boundaryLogits
     }
 
-    private func advanceCacheOffsets(_ caches: [PHOTONLevelCache], by count: Int) {
+    package func advanceCacheOffsets(_ caches: [PHOTONLevelCache], by count: Int) {
         for levelCache in caches {
             levelCache.offset += count
         }
@@ -345,7 +346,7 @@ extension PHOTONModel {
 }
 
 extension PHOTONModel {
-    private func advanceHierarchyBoundary(
+    package func advanceHierarchyBoundary(
         topCompleted: Int,
         batchSize: Int,
         caches: [PHOTONLevelCache],

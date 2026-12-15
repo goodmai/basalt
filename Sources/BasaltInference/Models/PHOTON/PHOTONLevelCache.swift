@@ -232,6 +232,26 @@ extension PHOTONLevelCache {
         return value
     }
 
+    func trimDecoderKV(to positions: Int) {
+        let clamped = max(0, positions)
+        let base = 2 * encoderLayers
+        for layerIdx in 0 ..< decoderLayers {
+            let kSlot = base + layerIdx
+            let vSlot = kSlot + decoderLayers
+            if clamped == 0 {
+                self[kSlot] = nil
+                self[vSlot] = nil
+                continue
+            }
+            if let k = self[kSlot], k.dim(2) > clamped {
+                self[kSlot] = k[0..., 0..., ..<clamped, 0...]
+            }
+            if let v = self[vSlot], v.dim(2) > clamped {
+                self[vSlot] = v[0..., 0..., ..<clamped, 0...]
+            }
+        }
+    }
+
     private func assignSlots(values: [MLXArray], indices: [Int]) {
         for (slotIdx, array) in zip(indices, values) where slotIdx >= 0 && slotIdx < slots.count {
             slots[slotIdx] = array

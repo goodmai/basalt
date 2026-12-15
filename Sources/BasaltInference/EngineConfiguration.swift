@@ -59,6 +59,7 @@ public struct EngineConfiguration: Sendable {
     public var experimentalWSCAdapter = false
     public var prefixPinPolicy: PrefixPinPolicy = .disabled
     public var controlTokenPolicy: ControlTokenPolicy = ControlTokenPolicy()
+    public var photonDecodeBoost: PHOTONDecodeBoostOptions = .disabled
 }
 
 extension EngineConfiguration {

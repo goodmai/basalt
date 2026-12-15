@@ -186,7 +186,7 @@ extension MLXInferenceEngine {
             let (source, assistantPlan) = (rope.url, mtpAssistantPlan(target: directory, source: rope.url, modelPath: modelPath))
             let loaded = try await loadContainer(from: source, reserving: assistantPlan.reserveBytes)
             let modelConfig = ModelCache.config(at: directory)
-            let computedActiveBytes = try await prepareLoadedModel(loaded, config: modelConfig, modelPath: modelPath)
+            let computedActiveBytes = try await prepareLoadedModel(loaded, config: modelConfig, modelPath: modelPath, directory: source)
             try await probe(loaded, directory: source, modelPath: modelPath)
             let supportsBatch = await loaded.perform { BatchedTokenIterator.supportsBatchedDecode($0.model) }
             let capabilities = ModelCapabilities.of(modelType: modelType)?.resolving(supportsBatchedDecode: supportsBatch)
@@ -237,7 +237,7 @@ extension MLXInferenceEngine {
         }
     }
 
-    private func prepareLoadedModel(_ loaded: ModelContainer, config: [String: Any]?, modelPath: String) async throws -> UInt64 {
+    private func prepareLoadedModel(_ loaded: ModelContainer, config: [String: Any]?, modelPath: String, directory: URL? = nil) async throws -> UInt64 {
         let cfg = configuration
         let installExpertTap = cfg.expertRoutingTelemetry && telemetry != nil
         let expertsPerToken = config.flatMap(ActiveWeightEstimator.resolveExpertsPerToken)
@@ -245,6 +245,9 @@ extension MLXInferenceEngine {
             try Self.validateLoadedModel($0.model, modelPath: modelPath)
             try PrismHadamard.prepareLoaded($0.model)
             MACaQSwitchLinear.runInScaleDType($0.model)
+            if let photon = $0.model as? PHOTONModel, cfg.photonDecodeBoost.isActive {
+                try photon.installDecodeBoost(cfg.photonDecodeBoost, tokenizer: $0.tokenizer, modelDirectory: directory)
+            }
             SmallMQuantizedLinear.installIfEnabled(in: $0.model, enabled: cfg.smallMKernel)
             ThreeBitQMV.installIfEnabled(in: $0.model, enabled: cfg.q3Kernel)
             LearnedLevelsMetal.installIfEnabled(in: $0.model, enabled: cfg.learnedLevelsKernel)
