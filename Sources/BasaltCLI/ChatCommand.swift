@@ -47,9 +47,27 @@ struct ChatCommand: AsyncParsableCommand {
     @Option(name: .customLong("changelog-version"), help: "Show release notes for a specific version")
     var changelogVersion: String?
 
+    @Flag(name: .customLong("latent-reasoning"), help: "Enable StepJEPA opt-in latent reasoning rollout")
+    var latentReasoning: Bool = false
+
+    @Option(name: .customLong("latent-max-steps"), help: "Maximum StepJEPA latent steps")
+    var latentMaxSteps: Int = 8
+
+    @Option(name: .customLong("latent-halt-threshold"), help: "StepJEPA adaptive p_halt threshold in [0, 1]")
+    var latentHaltThreshold: Float = 0.85
+
+    @Flag(name: .customLong("latent-decode-steps"), help: "Decode StepJEPA latent states for debugging")
+    var latentDecodeSteps: Bool = false
+
     func validate() throws {
         try KVCacheOptions.validateRopeYarn(ropeYarn)
         try promptCacheDisk.validate(sessionLog: sessionLog)
+        if latentReasoning {
+            _ = try LatentReasoningConfig(
+                enabled: true, maxSteps: latentMaxSteps,
+                haltThreshold: latentHaltThreshold, decodeSteps: latentDecodeSteps
+            ).validated()
+        }
     }
 
     static func request(_ prompt: String, history: [ChatMessageInput], maxTokens: Int, sessionId: String) -> GenerationRequest {
@@ -132,8 +150,13 @@ struct ChatCommand: AsyncParsableCommand {
     ) async throws {
         let finalPrompt = try await PromptContextBuilder.build(prompt: initialPrompt)
         var digest = ChatHistoryDigest(turns: history)
-        let request = await digest.fitted(finalPrompt, maxTokens: maxTokens, sessionId: sessionId) {
+        var request = await digest.fitted(finalPrompt, maxTokens: maxTokens, sessionId: sessionId) {
             await orchestrator.effectiveMaxTokens(for: $0)
+        }
+        if latentReasoning {
+            request.latentReasoning = LatentReasoningConfig(
+                enabled: true, maxSteps: latentMaxSteps,
+                haltThreshold: latentHaltThreshold, decodeSteps: latentDecodeSteps)
         }
 
         do {

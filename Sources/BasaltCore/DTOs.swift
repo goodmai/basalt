@@ -119,6 +119,7 @@ public struct GenerationRequest: Codable, Sendable {
     public var imageDetailBudget: Int? = nil
     public var templateVerification: Bool? = nil
     public var controlTokenPolicy: ControlTokenPolicy? = nil
+    public var latentReasoning: LatentReasoningConfig? = nil
 
     public var templateContext: [String: any Sendable] {
         var context = ocrMode?.templateContext ?? [:]
@@ -132,9 +133,7 @@ public struct GenerationRequest: Codable, Sendable {
         case topK, seed, presencePenalty, repetitionPenalty, thinkingBudget, responseFormat, speculativeLookup
         case grammarJumpForward = "grammar_jump_forward"
         case dryMultiplier, dryBase, dryAllowedLength, drySequenceBreakers, xtcThreshold, xtcProbability
-        case logprobs
-        case topLogprobs = "top_logprobs"
-        case reasoningLoopThreshold, reasoningRepetitionPenalty, controlTokenPolicy
+        case logprobs, topLogprobs = "top_logprobs", reasoningLoopThreshold, reasoningRepetitionPenalty, controlTokenPolicy, latentReasoning = "latent_reasoning"
     }
 
     public init(
@@ -255,6 +254,7 @@ public struct GenerationRequest: Codable, Sendable {
         try Self.require(xtcProbability, in: 0.0...1.0, "xtc_probability must be in [0.0, 1.0]")
         try Self.require(topLogprobs, in: 0...20, "top_logprobs must be in [0, 20]")
         try ImageTokenBudget.check(imageTokenBudget)
+        if let latentReasoning { _ = try latentReasoning.validated() }
         if thinkingBudget != nil, answerTokenLimit == nil, !requestDisablesThinking, maxT - Self.thinkingAnswerReserve(maxTokens: maxT) < Self.thinkingTransitionHeadroom {
             throw .invalidRequestStructure(details:
                 "max_tokens \(maxT) cannot hold the thinking_budget transition (\(Self.thinkingTransitionHeadroom) tokens) and an answer reserve of min(512, max_tokens/4)")
@@ -434,6 +434,7 @@ public struct GenerationResponse: Codable, Sendable {
     public private(set) var confidence: ResponseConfidence?
     public private(set) var tokenTelemetry: [OutputTokenTelemetry]?
     public private(set) var reasoningMonitor: ReasoningMonitorVerdict?
+    public var stepJEPATrace: StepJEPARolloutTrace? = nil
     package var cacheTelemetry: CacheTelemetry?
     package var prefillSeconds: Double?
     package var itlSamplesSeconds: [Double]?
@@ -513,7 +514,7 @@ public struct GenerationResponse: Codable, Sendable {
         case generatedText, reasoningText, promptTokens, cachedPromptTokens, completionTokens
         case tokensPerSecond, generationTime, timeToFirstToken, memory, finishReason, toolCalls, reasoningTokens
         case draftTokens, acceptedDraftTokens, forcedTokens, modelCalls, toolCallRepairs, toolCallRejections
-        case degenerate, draftSource, modelModified, confidence, tokenTelemetry, reasoningMonitor
+        case degenerate, draftSource, modelModified, confidence, tokenTelemetry, reasoningMonitor, stepJEPATrace = "step_jepa_trace"
     }
 
     public init(from decoder: Decoder) throws {
@@ -542,6 +543,7 @@ public struct GenerationResponse: Codable, Sendable {
         confidence = try c.decodeIfPresent(ResponseConfidence.self, forKey: .confidence)
         tokenTelemetry = try c.decodeIfPresent([OutputTokenTelemetry].self, forKey: .tokenTelemetry)
         reasoningMonitor = try c.decodeIfPresent(ReasoningMonitorVerdict.self, forKey: .reasoningMonitor)
+        stepJEPATrace = try c.decodeIfPresent(StepJEPARolloutTrace.self, forKey: .stepJEPATrace)
     }
 
     public struct MemoryUsage: Codable, Sendable {

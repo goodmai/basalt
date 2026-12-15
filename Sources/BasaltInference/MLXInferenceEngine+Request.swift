@@ -433,7 +433,8 @@ extension MLXInferenceEngine {
             echoedPrefix: prompt.echoedPrefix, forcedTool: constraint?.toolName, prefixAnswer: prompt.prefixAnswer,
             guardsRepetition: constraint == nil, draftSource: plan.draftSource, confidenceProbe: route.confidenceProbe,
             onyxReasoning: launch.onyxReasoning, budgetClosing: Self.budgetClosing(request, profile: profile, reasoning: launch.reasoningConfig),
-            specialClosers: prompt.specialClosers, closesThinking: route.closesThinking, ringFailure: launch.ringFailure))
+            specialClosers: prompt.specialClosers, closesThinking: route.closesThinking, ringFailure: launch.ringFailure,
+            stepJEPATrace: launch.stepJEPATrace))
         let inputs = RelayInputs(
             stream: launch.stream, task: launch.task, prefillSeconds: launch.prefillSeconds,
             promptTokens: prompt.tokens, namespace: route.namespace, leaseID: route.leaseID, epoch: route.epoch, constraint: constraint,

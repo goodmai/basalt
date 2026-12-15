@@ -113,6 +113,7 @@ public actor MLXInferenceEngine: InferenceEngine {
             let (constrained, alarm) = NonFiniteLogitGuard.guarding(dkeComponents, temperature: params.temperature)
             var options = LaunchOptions(params: params, components: constrained, tools: constraint?.toolName == nil ? toolSpecs : nil, keepsCache: namespace != nil || claim.sharedAHit != nil || claim.sharedACapture != nil, reasoningPolicy: rendered.policy, defaultReasoningEffort: configuration.reasoningEffort)
             options.promptTokens = prompt.tokens
+            options.latentReasoning = request.latentReasoning
             try await route(&options, plan, jumpForward: constraint?.fastForward == true, mtpPrefix: claim.mtpPrefix, container: container, epoch: guardState.epoch)
             let blend = plan.blends && guardState.epoch == modelEpoch ? namespace.flatMap { space in cacheBlend.map { ($0, space) } } : nil
             let cached = CachedPrompt(reuse: claim.reuse, cuts: (claim.fork.map { [$0] } ?? []) + anchors, boundary: boundary, blend: blend, sharedAHit: claim.sharedAHit, sharedACapture: claim.sharedACapture)

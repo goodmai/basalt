@@ -8,6 +8,7 @@ public protocol ModelLab: ModelResearch {
     func commitSteering(_ commit: SteeringCommit) async throws(BasaltError) -> AdapterVerdict
     func train(_ request: TrainRequest) async throws(BasaltError) -> TrainReport
     func trainJEPA(_ request: LeJEPATrainRequest) async throws(BasaltError) -> LeJEPATrainReport
+    func trainStepJEPA(_ request: StepJEPATrainRequest) async throws(BasaltError) -> StepJEPATrainReport
     func searchPlatonicViews(_ request: PlatonicViewSearchRequest) async throws(BasaltError) -> PlatonicViewSearchReport
     func platonicReason(_ request: PlatonicReasonRequest) async throws(BasaltError) -> PlatonicReasonResponse
     func distill(_ request: DistillRequest, lease: StepLease?) async throws(BasaltError) -> DistillReport
@@ -48,6 +49,7 @@ extension ModelLab {
     public func commitSteering(_ commit: SteeringCommit) async throws(BasaltError) -> AdapterVerdict { throw Self.unavailable("steering commit") }
     public func train(_ request: TrainRequest) async throws(BasaltError) -> TrainReport { throw Self.unavailable("expert training") }
     public func trainJEPA(_ request: LeJEPATrainRequest) async throws(BasaltError) -> LeJEPATrainReport { throw Self.unavailable("JEPA training") }
+    public func trainStepJEPA(_ request: StepJEPATrainRequest) async throws(BasaltError) -> StepJEPATrainReport { throw Self.unavailable("StepJEPA training") }
     public func searchPlatonicViews(_ request: PlatonicViewSearchRequest) async throws(BasaltError) -> PlatonicViewSearchReport {
         throw Self.unavailable("platonic view search")
     }

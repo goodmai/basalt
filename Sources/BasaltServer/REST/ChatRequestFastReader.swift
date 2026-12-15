@@ -96,6 +96,7 @@ struct ChatRequestFastReader {
         let controlTokensPolicy = try cursor.string("control_tokens_policy")
         let systemControlTokensPolicy = try cursor.string("system_control_tokens_policy")
         let n = try cursor.int("n")
+        let latentReasoning = try decodeLatentReasoning(cursor.nonNull("latent_reasoning"))
         return OpenAIController.ChatCompletionRequest(
             model: model, messages: messages, maxTokens: maxTokens, temperature: temperature,
             topP: topP, minP: minP, dynamicTemperature: dynamicTemperature, stream: stream,
@@ -104,7 +105,8 @@ struct ChatRequestFastReader {
             speculativeLookup: speculativeLookup, grammarJumpForward: grammarJumpForward,
             streamOptions: streamOptions, enableThinking: enableThinking, imageTokenBudget: imageTokenBudget,
             chatTemplateKwargs: templateKwargs, seed: seed, assistantPrefix: assistantPrefix,
-            controlTokensPolicy: controlTokensPolicy, systemControlTokensPolicy: systemControlTokensPolicy, n: n)
+            controlTokensPolicy: controlTokensPolicy, systemControlTokensPolicy: systemControlTokensPolicy, n: n,
+            latentReasoning: latentReasoning)
     }
 
     private static func decodeAntiRepetition(
@@ -126,7 +128,7 @@ struct ChatRequestFastReader {
     }
 }
 
-private struct ObjectCursor {
+struct ObjectCursor {
     var iter: yyjson_obj_iter
 
     init(_ obj: UnsafeMutablePointer<yyjson_val>) {
@@ -292,7 +294,9 @@ extension ChatRequestFastReader {
             input: input, output: output, toolCalls: toolCalls,
             callId: callId, toolCallId: toolCallId, reasoning: reasoning)
     }
+}
 
+extension ChatRequestFastReader {
     private static func decodeContent(
         _ val: UnsafeMutablePointer<yyjson_val>?
     ) throws(DecodeError) -> OpenAIController.MessageContent? {
