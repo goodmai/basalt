@@ -87,7 +87,15 @@ final class GigaChat4DFlash2CandidateSelector: Module {
         let projected = hiddenProjection(hidden)
         for step in 0 ..< count {
             let stepLogits = unaryLogits[0..., step, 0...].asType(.float32)
-            let candidateIds = MLX.argSort(-stepLogits, axis: -1)[0..., ..<k].asType(.int32)
+            let candidateIds: MLXArray
+            if k < vocab {
+                let rawTop = MLX.argPartition(-stepLogits, kth: k - 1, axis: -1)[0..., ..<k].asType(.int32)
+                let rawScores = takeAlong(stepLogits, rawTop, axis: -1)
+                let order = MLX.argSort(-rawScores, axis: -1)
+                candidateIds = takeAlong(rawTop, order, axis: -1)
+            } else {
+                candidateIds = MLX.argSort(-stepLogits, axis: -1)[0..., ..<k].asType(.int32)
+            }
             let candidateScores = takeAlong(stepLogits, candidateIds, axis: -1)
             let predVec = predecessorCodebook[predecessor].asType(.float32)
             let stepGate = projected[0..., step, 0...].asType(.float32)
@@ -136,22 +144,22 @@ final class GigaChat4DFlash2Layer: Module {
 
     func callAsFunction(_ x: MLXArray, cache: KVCache) -> MLXArray {
         let blockLength = x.dim(1)
-        let dynAttn = attentionConv?.kernels(for: x)
         let preAttn = usePre ? inputLayerNorm(x) : x
+        let dynAttn = attentionConv?.kernels(for: preAttn)
         let attnIn = dynAttn.flatMap { attentionConv?.apply(preAttn, branch: 0, kernels: $0) } ?? preAttn
         var attnOut = selfAttn(attnIn, mask: .none, cache: cache)
         _ = cache.trim(blockLength)
-        if let postSelfAttnLayerNorm { attnOut = postSelfAttnLayerNorm(attnOut) }
         if let dynAttn, let attentionConv { attnOut = attentionConv.apply(attnOut, branch: 1, kernels: dynAttn) }
+        if let postSelfAttnLayerNorm { attnOut = postSelfAttnLayerNorm(attnOut) }
         var hidden = x + attnOut
         if !usePre { hidden = inputLayerNorm(hidden) }
 
-        let dynMLP = mlpConv?.kernels(for: hidden)
         let preMLP = usePre ? postAttentionLayerNorm(hidden) : hidden
+        let dynMLP = mlpConv?.kernels(for: preMLP)
         let mlpIn = dynMLP.flatMap { mlpConv?.apply(preMLP, branch: 0, kernels: $0) } ?? preMLP
         var mlpOut = mlp(mlpIn)
-        if let postFeedforwardLayerNorm { mlpOut = postFeedforwardLayerNorm(mlpOut) }
         if let dynMLP, let mlpConv { mlpOut = mlpConv.apply(mlpOut, branch: 1, kernels: dynMLP) }
+        if let postFeedforwardLayerNorm { mlpOut = postFeedforwardLayerNorm(mlpOut) }
         var out = hidden + mlpOut
         if !usePre { out = postAttentionLayerNorm(out) }
         return out
@@ -223,7 +231,8 @@ public final class GigaChat4DFlash2DraftModel: Module, StatefulMTPDrafterModel {
         for (layer, cache) in zip(layers, state.cache) {
             hidden = layer(hidden, cache: cache)
         }
-        let outHidden = norm(hidden[0..., 1 ... drafts, 0...])
+        let hiddenSlice = dflashConfig.shiftLabel ? hidden[0..., 0 ..< drafts, 0...] : hidden[0..., 1 ... drafts, 0...]
+        let outHidden = norm(hiddenSlice)
         var unary = targetG4.projectLogits(outHidden)
         if targetG4.configuration.finalLogitSoftcapping == nil, let softcap, softcap > 0 {
             unary = (tanh(unary.asType(.float32) / softcap) * softcap).asType(unary.dtype)

@@ -539,11 +539,12 @@ private let fusedGatherKernel = MLXFast.metalKernel(
 )
 
 extension MACaQQuantizedLinear {
-    package static let densePrefillMinRows = 512
+    package static let densePrefillMinRows = 64
 
     func prefillDequantizedMatmul(_ rotated: MLXArray) -> MLXArray? {
+        let allowedBits = mode == .affine ? (bits == 2 || bits == 3 || bits == 4) : (mode == .mxfp4 && bits == 4)
         guard !training, Device.defaultDevice() == .gpu, rotated.dtype == .bfloat16,
-              bits == 4, mode == .mxfp4 || mode == .affine, rotated.ndim >= 2
+              allowedBits, rotated.ndim >= 2
         else { return nil }
         let k = rotated.dim(-1)
         guard k > 0, rotated.size / k >= Self.densePrefillMinRows else { return nil }

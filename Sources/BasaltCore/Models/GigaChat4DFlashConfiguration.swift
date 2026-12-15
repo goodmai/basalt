@@ -74,6 +74,7 @@ public struct GigaChat4DFlashConfig: Codable, Sendable, Equatable {
     public var selectorRank: Int? = nil
     public var selectorTopK: Int? = nil
     public var finalLogitSoftcapping: Float? = nil
+    public var shiftLabel: Bool = true
 
     enum CodingKeys: String, CodingKey {
         case numDraftLayers = "num_draft_layers"
@@ -95,6 +96,7 @@ public struct GigaChat4DFlashConfig: Codable, Sendable, Equatable {
         case selectorRank = "selector_rank"
         case selectorTopK = "selector_top_k"
         case finalLogitSoftcapping = "final_logit_softcapping"
+        case shiftLabel = "shift_label"
     }
 
     public init(_ configure: (inout Self) -> Void = { _ in }) {
@@ -138,6 +140,7 @@ public struct GigaChat4DFlashConfig: Codable, Sendable, Equatable {
         selectorRank = try c.decodeIfPresent(Int.self, forKey: .selectorRank)
         selectorTopK = try c.decodeIfPresent(Int.self, forKey: .selectorTopK)
         finalLogitSoftcapping = try c.decodeIfPresent(Float.self, forKey: .finalLogitSoftcapping)
+        shiftLabel = try c.decodeIfPresent(Bool.self, forKey: .shiftLabel) ?? true
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -158,6 +161,7 @@ public struct GigaChat4DFlashConfig: Codable, Sendable, Equatable {
         try c.encodeIfPresent(selectorRank, forKey: .selectorRank)
         try c.encodeIfPresent(selectorTopK, forKey: .selectorTopK)
         try c.encodeIfPresent(finalLogitSoftcapping, forKey: .finalLogitSoftcapping)
+        try c.encode(shiftLabel, forKey: .shiftLabel)
     }
 
     public var numLayers: Int {
