@@ -535,7 +535,7 @@ extension NestedBitPlaneKVCache {
     }
 
     private func writeQuantizedSlice(_ q: NestedBitPlaneQuantized, start: Int, count: Int) {
-        var (bp, sp, p2p, p3p) = (basePool, scalePool, p2Pool, p3Pool)
+        let (bp, sp, p2p, p3p) = (basePool, scalePool, p2Pool, p3Pool)
         (basePool, scalePool, p2Pool, p3Pool) = (nil, nil, nil, nil)
         var written = 0
         while written < count {

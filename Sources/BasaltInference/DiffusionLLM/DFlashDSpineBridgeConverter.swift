@@ -222,11 +222,13 @@ extension DFlashDSpineBridgeConverter {
             guard let tensor = weights[flag] else { continue }
             guard tensor.size == 1 else { throw .unsupportedVersionFlag(name: flag, value: "shape \(tensor.shape)") }
             eval(tensor)
-            let ok = tensor.dtype.isFloatingPoint ? tensor.asType(.float64).item(Double.self) == 1.0 : tensor.asType(.int64).item(Int64.self) == 1
-            if !ok {
-                let raw = tensor.dtype.isFloatingPoint ? String(tensor.asType(.float64).item(Double.self)) : String(tensor.asType(.int64).item(Int64.self))
-                throw .unsupportedVersionFlag(name: flag, value: raw)
+            let (ok, raw) = Device.withDefaultDevice(.cpu) {
+                if tensor.dtype.isFloatingPoint {
+                    let v = tensor.asType(.float64).item(Double.self); return (v == 1.0, String(v))
+                }
+                let v = tensor.asType(.int64).item(Int64.self); return (v == 1, String(v))
             }
+            if !ok { throw .unsupportedVersionFlag(name: flag, value: raw) }
         }
     }
 

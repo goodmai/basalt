@@ -79,14 +79,14 @@ enum LAMQPagedFlashSDPAMSL {
         name: "lamq_paged_splitk_direct",
         inputNames: ["q", "kv_pool", "kv_scales", "block_table", "seq_lens", "q_pos0", "meta", "params"],
         outputNames: ["out"],
-        source: splitKDecodeSource, header: header, ensureRowContiguous: true
+        source: splitKDirectSource, header: header, ensureRowContiguous: true
     )
 
     static let splitKKernel = MLXFast.metalKernel(
         name: "lamq_paged_splitk_part",
         inputNames: ["q", "kv_pool", "kv_scales", "block_table", "seq_lens", "q_pos0", "meta", "params"],
         outputNames: ["part_m", "part_l", "part_o"],
-        source: splitKDecodeSource, header: header, ensureRowContiguous: true
+        source: splitKPartSource, header: header, ensureRowContiguous: true
     )
 
     static let splitKReduceKernel = MLXFast.metalKernel(
@@ -105,7 +105,7 @@ enum LAMQPagedFlashSDPAMSL {
 }
 
 extension LAMQPagedFlashSDPAMSL {
-    static let splitKDecodeSource = """
+    private static let splitKDecodeBody = """
         const uint seqT = lamq_load_u32(meta, 0u), seqQ = lamq_load_u32(meta, 1u);
         const uint n_heads = lamq_load_u32(meta, 2u), n_kv_heads = lamq_load_u32(meta, 3u);
         const uint block_size = lamq_load_u32(meta, 4u), max_blocks = lamq_load_u32(meta, 5u);
@@ -217,8 +217,9 @@ extension LAMQPagedFlashSDPAMSL {
                     l_all += ls * sc_arr[s];
                 }
                 const uint h = kvh * uint(GQA_GROUP) + g0 + g;
-                const ulong part_idx = (ulong(split_id) * ulong(seqT) + ulong(t_global)) * ulong(n_heads) + ulong(h);
-                if (SPLIT_OUT != 0 && lane == 0u) { part_m[part_idx] = bad ? NAN : m_all; part_l[part_idx] = bad ? NAN : l_all; }
+        """
+
+    private static let splitKDirectTail = """
                 for (uint c = 0u; c < uint(D_CHUNKS); ++c) {
                     float a_all = 0.0f;
                     if (!bad && l_all > 0.0f) {
@@ -228,19 +229,38 @@ extension LAMQPagedFlashSDPAMSL {
                     }
                     const uint col = c * 32u + lane;
                     if (col < uint(HEAD_DIM)) {
-                        if (SPLIT_OUT != 0) {
-                            part_o[part_idx * ulong(HEAD_DIM) + ulong(col)] = bad ? NAN : a_all;
-                        } else {
-                            const float final_val = bad ? NAN : ((l_all > 0.0f) ? lamq_safe_div(a_all, l_all) : 0.0f);
-                            const ulong out_row = ((ulong(b) * ulong(n_heads) + ulong(h)) * ulong(seqQ) + ulong(lt)) * ulong(HEAD_DIM);
-                            out[out_row + ulong(col)] = static_cast<T>(final_val);
-                        }
+                        const float final_val = bad ? NAN : ((l_all > 0.0f) ? lamq_safe_div(a_all, l_all) : 0.0f);
+                        const ulong out_row = ((ulong(b) * ulong(n_heads) + ulong(h)) * ulong(seqQ) + ulong(lt)) * ulong(HEAD_DIM);
+                        out[out_row + ulong(col)] = static_cast<T>(final_val);
                     }
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         """
+
+    private static let splitKPartTail = """
+                const ulong part_idx = (ulong(split_id) * ulong(seqT) + ulong(t_global)) * ulong(n_heads) + ulong(h);
+                if (lane == 0u) { part_m[part_idx] = bad ? NAN : m_all; part_l[part_idx] = bad ? NAN : l_all; }
+                for (uint c = 0u; c < uint(D_CHUNKS); ++c) {
+                    float a_all = 0.0f;
+                    if (!bad && l_all > 0.0f) {
+                        for (uint s = 0u; s < 4u; ++s) {
+                            if (sc_arr[s] > 0.0f) { a_all = fma(tg_a[(s * uint(D_CHUNKS) + c) * 32u + lane], sc_arr[s], a_all); }
+                        }
+                    }
+                    const uint col = c * 32u + lane;
+                    if (col < uint(HEAD_DIM)) {
+                        part_o[part_idx * ulong(HEAD_DIM) + ulong(col)] = bad ? NAN : a_all;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        """
+
+    static let splitKDirectSource = splitKDecodeBody + "\n" + splitKDirectTail
+    static let splitKPartSource = splitKDecodeBody + "\n" + splitKPartTail
 
     static let splitKReduceSource = """
         const uint seqT = lamq_load_u32(meta, 0u), seqQ = lamq_load_u32(meta, 1u);

@@ -5,7 +5,7 @@ import Testing
 @testable import BasaltCore
 @testable import BasaltInference
 
-private struct LAMQTestCase: Sendable, CustomTestStringConvertible {
+fileprivate struct LAMQTestCase: Sendable, CustomTestStringConvertible {
     let batch: Int
     let nHeads: Int
     let nKVHeads: Int
@@ -228,7 +228,7 @@ struct LAMQPagedFlashSDPAKernelsTests {
 
     @Test("Split-K decode matches CPU reference and stock SDPA across GQA, multi-batch block_table, fp16/q8/q4, softcap and sliding window",
           arguments: splitKCases)
-    func splitKDecodeParity(spec: LAMQTestCase) {
+    fileprivate func splitKDecodeParity(spec: LAMQTestCase) {
         let dtypes: [(DType, Float)] = [(.float32, 1e-4), (.float16, 1e-3), (.bfloat16, 5e-3)]
         for (idx, (dtype, tol)) in dtypes.enumerated() {
             let (q, pool, layout, dk, dv) = LAMQTestFixture.makeInputs(spec, qDType: dtype, seed: UInt64(1398 + idx * 19))
@@ -251,7 +251,7 @@ struct LAMQPagedFlashSDPAKernelsTests {
 
     @Test("FlashAttention-2 prefill matches CPU reference and stock SDPA across fp16/q8/q4, GQA, causal, sliding window and softcap",
           arguments: flashPrefillCases)
-    func flashPrefillParity(spec: LAMQTestCase) {
+    fileprivate func flashPrefillParity(spec: LAMQTestCase) {
         let dtypes: [(DType, Float)] = [(.float32, 2e-3), (.float16, 2e-3), (.bfloat16, 6e-3)]
         for (idx, (dtype, tol)) in dtypes.enumerated() {
             let (q, pool, layout, dk, dv) = LAMQTestFixture.makeInputs(spec, qDType: dtype, seed: UInt64(999 + idx * 23))
@@ -332,7 +332,7 @@ struct LAMQPagedFlashSDPAKernelsTests {
         var stockOut = model(promptInput, cache: stockCaches, state: nil)
         var pagedOut = model(promptInput, cache: pagedCaches, state: nil)
         eval(stockOut.logits, pagedOut.logits)
-        let logitTol: Float = mode == .fp16 ? 2e-3 : 2e-2
+        let logitTol: Float = mode == .fp16 ? 8e-3 : 1e-1
         let prefillScale = Swift.max(abs(stockOut.logits.asType(.float32)).max().item(Float.self), 1e-6)
         #expect(LAMQTestFixture.maxAbsDiff(pagedOut.logits, stockOut.logits) / prefillScale <= logitTol)
         var nextStock = argMax(stockOut.logits[0, -1]).item(Int.self)

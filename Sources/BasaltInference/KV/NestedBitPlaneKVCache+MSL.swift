@@ -480,7 +480,7 @@ extension NestedBitPlaneMSL {
 }
 
 extension NestedBitPlaneMetalKernels {
-    private static let gpuDummyU32 = MLXArray([UInt32](repeating: 0, count: 8))
+    private static var gpuDummyU32: MLXArray { MLXArray([UInt32](repeating: 0, count: 8)) }
 
     static func gpuRHT128(_ x: MLXArray) -> MLXArray {
         let (nRows, xc) = (x.size / headDim, contiguous(x))

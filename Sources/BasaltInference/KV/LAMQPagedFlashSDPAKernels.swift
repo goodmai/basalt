@@ -361,7 +361,6 @@ extension LAMQPagedFlashSDPAKernels {
             ("KV_MODE", pool.mode.rawValue), ("IS_CAUSAL", options.causal ? 1 : 0),
             ("HAS_WINDOW", options.slidingWindow != nil ? 1 : 0),
             ("HAS_SOFTCAP", (options.softcap ?? 0) > 0 ? 1 : 0),
-            ("SPLIT_OUT", nSplits > 1 ? 1 : 0),
         ]
         let seqT = b * seqQ
         let gridZ = pool.nKVHeads * nGQATiles * nSplits

@@ -69,7 +69,7 @@ struct DraftShortlistVocabularyTests {
         }
 
         let tokenizer = ShortlistStubTokenizer(
-            pieces: [0: "<bos>", 1: "<eos>", 11: "<tool_call>", 14: "世界"],
+            pieces: [0: "<bos>", 1: "<eos>", 11: "<unk>", 14: "世界"],
             specialIDs: [0, 1, 11]
         )
         let tokKeep = try DraftShortlistBuilder.buildPrefixKeepMask(

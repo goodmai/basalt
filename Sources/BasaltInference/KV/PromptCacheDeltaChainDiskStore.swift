@@ -239,7 +239,11 @@ extension PromptCacheDeltaChainCore {
     }
     mutating func evictExpired(olderThan cutoff: Date?) -> [PromptCacheDeltaEntry] {
         var evicted: [PromptCacheDeltaEntry] = [], cutoffSec = cutoff?.timeIntervalSince1970
-        while let victim = evictNextLeaf(where: { entry in cutoffSec.map { entry.timestamp < $0 } == true || totalBytes > byteQuota }) { evicted.append(victim) }
+        while true {
+            let overQuota = totalBytes > byteQuota
+            guard let victim = evictNextLeaf(where: { entry in cutoffSec.map { entry.timestamp < $0 } == true || overQuota }) else { break }
+            evicted.append(victim)
+        }
         return evicted
     }
     private mutating func evictNextLeaf(where predicate: (PromptCacheDeltaEntry) -> Bool) -> PromptCacheDeltaEntry? {
@@ -255,7 +259,7 @@ extension PromptCacheDeltaChainCore {
         for e in entries.values { bytes += e.byteSize; if let pid = e.parentId { counts[pid, default: 0] += 1 } }
         (childCounts, totalBytes) = (counts, bytes)
     }
-    private static func slotsCompatible(_ parentSlots: [DeltaChainSlotShape], _ currentSlots: [DeltaChainSlotShape]) -> Bool {
+    private static func slotsCompatible(_ parentSlots: [DeltaChainSlotShape], _ currentSlots: [DeltaChainSlotSnapshot]) -> Bool {
         guard parentSlots.count == currentSlots.count else { return false }
         for (p, c) in zip(parentSlots, currentSlots) where p.kind != c.kind || p.isGrowing != c.isGrowing { return false }
         for (p, c) in zip(parentSlots, currentSlots) where p.isGrowing {

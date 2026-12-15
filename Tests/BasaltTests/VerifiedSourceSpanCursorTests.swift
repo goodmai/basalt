@@ -43,7 +43,8 @@ struct VerifiedSourceSpanCursorTests {
         let prompt = CursorTestFixture.multiRoundEditPrompt()
         var engine = VerifiedSourceSpanCursor(history: prompt, suffix: 4, continuation: 3, wideContinuation: 15)
 
-        let firstDraft = try #require(engine.proposals())
+        let rawFirst = engine.proposals()
+        let firstDraft = try #require(rawFirst)
         #expect(firstDraft == [200, 201, 202])
         #expect(!engine.usedCursor)
         #expect(engine.proposedLength == 3)
@@ -53,12 +54,14 @@ struct VerifiedSourceSpanCursorTests {
         #expect(engine.hitRounds == [0])
         #expect(engine.cursorRounds == 0)
 
-        let secondDraft = try #require(engine.proposals())
+        let rawSecond = engine.proposals()
+        let secondDraft = try #require(rawSecond)
         #expect(secondDraft == [204, 205, 206])
         #expect(engine.usedCursor)
         engine.observe(emitted: [204, 205, 206, 207], roundIndex: 1, firstRejected: false, finished: false)
 
-        let thirdDraft = try #require(engine.proposals())
+        let rawThird = engine.proposals()
+        let thirdDraft = try #require(rawThird)
         #expect(thirdDraft == [208, 209, 210])
         #expect(engine.usedCursor)
         engine.observe(emitted: [208, 209, 210, 211], roundIndex: 2, firstRejected: false, finished: false)
@@ -77,7 +80,8 @@ struct VerifiedSourceSpanCursorTests {
         let fixture = CursorTestFixture.wideCopyPrompt()
         var engine = VerifiedSourceSpanCursor(history: fixture.prompt, suffix: 4, continuation: 7, wideContinuation: 15)
 
-        let firstWide = try #require(engine.proposals(wide: true))
+        let rawFirstWide = engine.proposals(wide: true)
+        let firstWide = try #require(rawFirstWide)
         #expect(firstWide == Array(fixture.sourceSpan[0 ..< 15]))
         #expect(!engine.usedCursor)
         #expect(engine.proposedLength == 15)
@@ -87,7 +91,8 @@ struct VerifiedSourceSpanCursorTests {
         #expect(engine.cursorRounds == 0)
         #expect(engine.cursor != nil)
 
-        let secondWide = try #require(engine.proposals(wide: true))
+        let rawSecondWide = engine.proposals(wide: true)
+        let secondWide = try #require(rawSecondWide)
         #expect(secondWide == Array(fixture.sourceSpan[16 ..< 31]))
         #expect(engine.usedCursor)
         #expect(engine.proposedLength == 15)
@@ -101,13 +106,15 @@ struct VerifiedSourceSpanCursorTests {
         #expect(engine.cursorFullAccepts == 1)
         #expect(engine.cursor != nil)
 
-        let thirdStandard = try #require(engine.proposals(wide: false))
+        let rawThirdStandard = engine.proposals(wide: false)
+        let thirdStandard = try #require(rawThirdStandard)
         #expect(thirdStandard == Array(fixture.sourceSpan[32 ..< 39]))
         #expect(engine.usedCursor)
 
         let shortWideTail = [1, 2, 3, 4, 10, 11, 12, 13, 14, 15, 16, 17, 1, 2, 3, 4]
         var shortWide = VerifiedSourceSpanCursor(history: shortWideTail, suffix: 4, continuation: 7, wideContinuation: 15)
-        let standardOnly = try #require(shortWide.proposals(wide: true))
+        let rawStandardOnly = shortWide.proposals(wide: true)
+        let standardOnly = try #require(rawStandardOnly)
         #expect(standardOnly == [10, 11, 12, 13, 14, 15, 16])
         #expect(shortWide.proposedLength == 7)
         #expect(shortWide.wideProposals(prefix: standardOnly) == nil)
@@ -117,15 +124,16 @@ struct VerifiedSourceSpanCursorTests {
     func cursorInvalidationPaths() throws {
         let basePrompt = CursorTestFixture.cursorFallbackPrompt()
         var anchorMismatch = VerifiedSourceSpanCursor(history: basePrompt, suffix: 4, continuation: 3)
-        _ = try #require(anchorMismatch.proposals())
+        _ = try #require({ anchorMismatch.proposals() }())
         anchorMismatch.observe(emitted: [10, 11, 12, 999], roundIndex: 0, firstRejected: false, finished: false)
         #expect(anchorMismatch.cursor == nil)
 
         var partialAccept = VerifiedSourceSpanCursor(history: basePrompt, suffix: 4, continuation: 3)
-        _ = try #require(partialAccept.proposals())
+        _ = try #require({ partialAccept.proposals() }())
         partialAccept.observe(emitted: [10, 11, 12, 13], roundIndex: 0, firstRejected: false, finished: false)
         #expect(partialAccept.cursor != nil)
-        let cursorDraft = try #require(partialAccept.proposals())
+        let rawCursorDraft = partialAccept.proposals()
+        let cursorDraft = try #require(rawCursorDraft)
         #expect(cursorDraft == [14, 15, 16])
         #expect(partialAccept.usedCursor)
         partialAccept.observe(emitted: [14, 888], roundIndex: 1, firstRejected: false, finished: false)
@@ -136,7 +144,7 @@ struct VerifiedSourceSpanCursorTests {
         #expect(partialAccept.cursorFirstRejections == 0)
 
         var completed = VerifiedSourceSpanCursor(history: basePrompt, suffix: 4, continuation: 3)
-        _ = try #require(completed.proposals())
+        _ = try #require({ completed.proposals() }())
         let countBeforeFinish = completed.history.count
         completed.observe(emitted: [10, 11, 12, 13], roundIndex: 0, firstRejected: false, finished: true)
         #expect(completed.cursor == nil)
@@ -145,11 +153,12 @@ struct VerifiedSourceSpanCursorTests {
 
     @Test("Configurable rejectBackoff invalidates rejected suffix keys when enabled", arguments: [true, false])
     func rejectBackoffBehavior(rejectBackoff: Bool) throws {
-        let prompt = [1, 2, 3, 4, 20, 21, 22, 23, 99, 1, 2, 3, 4]
-        var engine = VerifiedSourceSpanCursor(history: prompt, suffix: 4, continuation: 3, rejectBackoff: rejectBackoff)
+        let prompt = [1, 2, 3, 4, 20, 21, 22, 23, 24, 25, 26, 99, 1, 2, 3, 4]
+        var engine = VerifiedSourceSpanCursor(history: prompt, suffix: 4, continuation: 6, rejectBackoff: rejectBackoff)
 
-        let first = try #require(engine.proposals())
-        #expect(first == [20, 21, 22])
+        let rawFirst = engine.proposals()
+        let first = try #require(rawFirst)
+        #expect(first == [20, 21, 22, 23, 24, 25])
         engine.observe(emitted: [777], roundIndex: 0, firstRejected: true, finished: false)
         #expect(engine.cursor == nil)
         #expect(engine.firstRejections == 1)
@@ -159,7 +168,7 @@ struct VerifiedSourceSpanCursorTests {
         if rejectBackoff {
             #expect(retry == nil)
         } else {
-            #expect(retry == [20, 21, 22])
+            #expect(retry == [20, 21, 22, 23, 24, 25])
         }
     }
 
@@ -167,10 +176,11 @@ struct VerifiedSourceSpanCursorTests {
     func cursorFirstRejectionTelemetry() throws {
         let prompt = CursorTestFixture.cursorFallbackPrompt()
         var engine = VerifiedSourceSpanCursor(history: prompt, suffix: 4, continuation: 3)
-        _ = try #require(engine.proposals())
+        _ = try #require({ engine.proposals() }())
         engine.observe(emitted: [10, 11, 12, 13], roundIndex: 0, firstRejected: false, finished: false)
 
-        let cursorProposal = try #require(engine.proposals())
+        let rawCursorProposal = engine.proposals()
+        let cursorProposal = try #require(rawCursorProposal)
         #expect(cursorProposal == [14, 15, 16])
         #expect(engine.usedCursor)
 
@@ -205,7 +215,8 @@ struct VerifiedSourceSpanCursorTests {
         var identical = VerifiedSourceSpanCursor(history: identicalPrompt, suffix: 4, continuation: 3)
         let copy = identical
         #expect(identical == copy)
-        #expect(try #require(identical.proposals()) == [10, 11, 12])
+        let rawIdentical = identical.proposals()
+        #expect(try #require(rawIdentical) == [10, 11, 12])
         #expect(identical != copy)
         #expect(copy.proposedFrom == nil)
     }

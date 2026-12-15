@@ -56,7 +56,7 @@ private enum BridgeFixture {
                 "selected_prefix_code_bridge": .object([
                     "code_size": .int(codeSize),
                     "eps": .double(1e-6),
-                    "kappa": .double(10.0),
+                    "kappa": .int(10),
                     "rank": .int(rank),
                 ]),
                 "selected_prefix_decode_mode": .string("serial"),
@@ -67,7 +67,7 @@ private enum BridgeFixture {
                     "head_topk": .int(16),
                     "kind": .string("exact_sender"),
                     "version": .int(1),
-                    "weight": .double(1.0),
+                    "weight": .int(1),
                 ]),
                 "selected_prefix_terminal": .bool(false),
                 "target_layer_ids": .array(taps.map { .int($0) }),
@@ -82,7 +82,7 @@ private enum BridgeFixture {
             "num_hidden_layers": .int(layers),
             "num_key_value_heads": .int(kvHeads),
             "rms_norm_eps": .double(1e-6),
-            "rope_theta": .double(10_000_000.0),
+            "rope_theta": .int(10_000_000),
             "rope_scaling": .null,
             "sliding_window": .int(8192),
             "tie_word_embeddings": .bool(false),
@@ -221,7 +221,7 @@ private enum BridgeForwardReference {
         ).transposed(0, 2, 1, 3).reshaped(size, BridgeFixture.hidden)
         let afterAttn = hidden + matmul(attended, weights[p + "self_attn.o_proj.weight"]!.transposed())
         let postNorm = MLXFast.rmsNorm(afterAttn, weight: weights[p + "post_attention_layernorm.weight"]!, eps: BridgeFixture.eps)
-        let gate = MLX.silu(matmul(postNorm, weights[p + "mlp.gate_proj.weight"]!.transposed()))
+        let gate = MLXNN.silu(matmul(postNorm, weights[p + "mlp.gate_proj.weight"]!.transposed()))
         let up = matmul(postNorm, weights[p + "mlp.up_proj.weight"]!.transposed())
         return afterAttn + matmul(gate * up, weights[p + "mlp.down_proj.weight"]!.transposed())
     }
@@ -393,9 +393,14 @@ struct DFlashDSpineBridgeConverterTests {
 
         let evilSymlink = srcDir.appending(component: "evil.safetensors")
         try FileManager.default.createSymbolicLink(atPath: evilSymlink.path, withDestinationPath: "/etc/hosts")
-        #expect(throws: DFlashDSpineBridgeError.pathTraversalRejected(evilSymlink.path)) {
+        let caught = #expect(throws: DFlashDSpineBridgeError.self) {
             _ = try DFlashDSpineBridgeConverter.convertDirectory(from: srcDir, to: midDir, direction: .dflashToDSpine)
         }
+        guard case .pathTraversalRejected(let rejectedPath) = caught else {
+            Issue.record("Expected pathTraversalRejected, got \(String(describing: caught))")
+            return
+        }
+        #expect(rejectedPath.hasSuffix("/dflash/evil.safetensors"))
     }
 
     @Test("HiddenFeatureExtractor extracts TinyModel(.qwen3Small) states, enforces masks/owner/finiteness, and rejects path traversal")

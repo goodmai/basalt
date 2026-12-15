@@ -4,7 +4,7 @@ public struct VerifiedSourceSpanCursor: Sendable, Equatable {
     public static let defaultWideContinuation = 15
     public static let defaultWideSlotCount = 16
 
-    private enum SuffixEntry: Sendable, Equatable {
+    fileprivate enum SuffixEntry: Sendable, Equatable {
         case unique(Int)
         case ambiguous
     }
