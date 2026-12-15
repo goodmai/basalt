@@ -48,14 +48,15 @@ package final class GigaChat4DecoderLayer: Module {
         _ x: MLXArray,
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
         cache: KVCache?,
-        probe: (any ForwardProbe)? = nil
+        probe: (any ForwardProbe)? = nil,
+        recordCheckpoints: Bool = false
     ) -> MLXArray {
         let attnIn = usePre ? inputLayerNorm(x) : x
         var attnOut: MLXArray
         if let selfAttn {
             attnOut = selfAttn(attnIn, mask: mask, cache: cache, probe: probe)
         } else if let linearAttn {
-            attnOut = linearAttn(attnIn, cache: cache as? ArraysCache, probe: probe)
+            attnOut = linearAttn(attnIn, cache: cache, probe: probe, recordCheckpoints: recordCheckpoints)
         } else {
             preconditionFailure("GigaChat4DecoderLayer missing attention module")
         }
@@ -104,7 +105,8 @@ public final class GigaChat4ModelInner: Module {
     public func callAsFunction(
         _ inputs: MLXArray,
         cache: [KVCache]? = nil,
-        probe: (any ForwardProbe)? = nil
+        probe: (any ForwardProbe)? = nil,
+        recordCheckpoints: Bool = false
     ) -> MLXArray {
         var hidden = embedTokens(inputs)
         let attnCache = firstFullAttentionIndex.flatMap { slot in
@@ -114,7 +116,7 @@ public final class GigaChat4ModelInner: Module {
         for (index, layer) in layers.enumerated() {
             let layerCache = cache.flatMap { index < $0.count ? $0[index] : nil }
             let layerMask: MLXFast.ScaledDotProductAttentionMaskMode = layer.isFullAttention ? attentionMask : .none
-            hidden = layer(hidden, mask: layerMask, cache: layerCache, probe: probe)
+            hidden = layer(hidden, mask: layerMask, cache: layerCache, probe: probe, recordCheckpoints: recordCheckpoints)
             if let probe {
                 hidden = probe.residual(layer: index, hidden)
             }
@@ -134,6 +136,7 @@ public final class GigaChat4Model: Module, LLMModel, KVCacheDimensionProvider, B
     @ModuleInfo(key: "model") public var model: GigaChat4ModelInner
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
     @ModuleInfo(key: "dflash") public var dflash: GigaChat4DFlashDraftHead?
+    package var dflashTargetLayerIds: [Int]?
 
     public init(_ config: GigaChat4Configuration) {
         self.configuration = config
@@ -147,6 +150,7 @@ public final class GigaChat4Model: Module, LLMModel, KVCacheDimensionProvider, B
         }
         if let dflashConfig = config.dflashConfig {
             self._dflash.wrappedValue = GigaChat4DFlashDraftHead(config, dflash: dflashConfig)
+            self.dflashTargetLayerIds = dflashConfig.targetLayerIds.isEmpty ? nil : dflashConfig.targetLayerIds
         }
     }
 
@@ -158,7 +162,22 @@ public final class GigaChat4Model: Module, LLMModel, KVCacheDimensionProvider, B
 
     public func callAsFunction(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?) -> LMOutput {
         let ids = input.tokens.ndim == 1 ? input.tokens[.newAxis] : input.tokens
-        return LMOutput(logits: forwardWithProbe(ids, cache: cache, probe: currentBasaltForwardProbe), state: state)
+        let emitMTP = state?[mtpEmitFlagKey] ?? false
+        let checkpointLinear = emitMTP && ids.dim(-1) <= GigaChat4LinearCache.maximumRewind
+        let targetIds = emitMTP ? (dflashTargetLayerIds ?? []) : []
+        let auxProbe = targetIds.isEmpty ? nil : DFlash2AuxHiddenProbe(targetLayerIds: targetIds, targetHiddenSize: configuration.hiddenSize)
+        let activeProbe: (any ForwardProbe)? = auxProbe ?? currentBasaltForwardProbe
+        let hidden = model(ids, cache: cache, probe: activeProbe, recordCheckpoints: checkpointLinear)
+        let logits = projectLogits(hidden)
+        guard emitMTP else { return LMOutput(logits: logits, state: state) }
+        var outState = state ?? LMOutput.State()
+        outState[mtpLastHiddenStatesKey] = auxProbe?.fusedAuxHidden(
+            fallbackHiddenSize: configuration.hiddenSize, batch: ids.dim(0), seqLen: ids.dim(-1)
+        ) ?? hidden
+        outState[mtpSharedKVStatesKey] = [:]
+        outState[mtpSharedKVOffsetsKey] = [:]
+        outState[mtpSharedKVSourceIndicesKey] = [:]
+        return LMOutput(logits: logits, state: outState)
     }
 
     public func projectLogits(_ hidden: MLXArray) -> MLXArray {
@@ -210,7 +229,7 @@ public final class GigaChat4Model: Module, LLMModel, KVCacheDimensionProvider, B
 
     public func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {
         try model.layers.enumerated().map { index, layer in
-            guard layer.isFullAttention else { return ArraysCache(size: 2) }
+            guard layer.isFullAttention else { return dflashTargetLayerIds != nil ? GigaChat4LinearCache() : ArraysCache(size: 2) }
             if configuration.usesDSAIndexer(at: index) { return DSALatentKVCache() }
             return try makeAttentionKVCache(parameters: parameters)
         }

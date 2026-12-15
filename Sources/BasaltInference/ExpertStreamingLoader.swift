@@ -299,6 +299,7 @@ public enum ExpertStreamingLoader {
             guard let installed = Self.store(in: $0.model) else { return }
             try installed.configureSlots(capacity: finalBudget.cacheBytes, budget: finalBudget)
             try installed.applyEvictionPolicy(streaming.evictionPolicy)
+            installed.configureRAMTier(streaming.ramTierBytes ?? .zero)
             installed.applyWiredArenaIfEligible(host: postHost, wireArena: streaming.wireArena)
             installed.attachRouters(in: $0.model)
             try installed.applyRoutingSteering(streaming.routingSteering, in: $0.model)

@@ -57,6 +57,7 @@ public struct ExpertTelemetry: Codable, Sendable, Equatable {
     public var evictionPolicy: ExpertEvictionPolicy?
     public var routingSteering: ExpertRouteSteering?
     public var routingSteeredSteps: Int?
+    public var ramTierBytes: ByteCount?
 
     public init(
         cache: ExpertCacheStats,
@@ -73,6 +74,7 @@ public struct ExpertTelemetry: Codable, Sendable, Equatable {
         self.evictionPolicy = nil
         self.routingSteering = nil
         self.routingSteeredSteps = nil
+        self.ramTierBytes = nil
     }
 
     enum CodingKeys: String, CodingKey {
@@ -81,5 +83,6 @@ public struct ExpertTelemetry: Codable, Sendable, Equatable {
         case evictionPolicy = "eviction_policy"
         case routingSteering = "routing_steering"
         case routingSteeredSteps = "routing_steered_steps"
+        case ramTierBytes = "ram_tier_bytes"
     }
 }

@@ -66,13 +66,32 @@ struct LayerRouter {
         return normNames.lazy.compactMap { name -> (any UnaryLayer, MLXArray?)? in
             guard let norm = modules["\(layerPath).\(name)"] as? any UnaryLayer else { return nil }
             let rawWeight = parameters["\(layerPath).\(name).weight"]
-            if norm is AliceAIZeroCenteredRMSNorm, let rawWeight {
+            if norm is AliceAIZeroCenteredRMSNorm || norm is DynamicZeroCenteredRMSNorm, let rawWeight {
                 let effective = MLXArray(Float(1), dtype: .float32) + rawWeight.asType(.float32)
+                eval(effective)
+                return (norm, effective)
+            }
+            if let g4 = norm as? GigaChat4Norm, let rawWeight {
+                var effective = g4.zeroCentered
+                    ? (MLXArray(Float(1), dtype: .float32) + rawWeight.asType(.float32))
+                    : rawWeight.asType(.float32)
+                if g4.gateUp != nil {
+                    effective = effective * Float(g4.gatingWeight * 0.5)
+                }
+                if g4.scale != 1.0 {
+                    effective = effective * g4.scale
+                }
                 eval(effective)
                 return (norm, effective)
             }
             return (norm, rawWeight)
         }.first
+    }
+
+    static func unnormForLookahead(_ hidden: MLXArray, weight: MLXArray) -> MLXArray {
+        guard hidden.dim(-1) == weight.dim(0) else { return hidden }
+        let safeWeight = MLX.where(MLX.abs(weight) .>= 1e-3, weight.asType(hidden.dtype), MLXArray(Float(1), dtype: hidden.dtype))
+        return hidden / safeWeight
     }
 
     private static func resolveHyperConnectionRouter(

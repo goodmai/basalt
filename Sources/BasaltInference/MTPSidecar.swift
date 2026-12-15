@@ -203,24 +203,38 @@ enum MTPSidecar {
         directory: URL, target: any LanguageModel, draftHead: Bool = false, draftExperts: Int? = nil
     ) throws -> (drafter: any MTPDrafterModel, source: URL)? {
         if let url = file(in: directory) {
-            if let nemotron = target as? NemotronLightningModel {
-                return (try loadNemotron(url: url, target: nemotron), url)
-            }
-            if let inkling = target as? Inkling2Model {
-                return (GreedyDraftingMTPDrafter(try Inkling2DSparkDraftModel.load(url: url, directory: directory, target: inkling)), url)
-            }
-            if let alice = target as? AliceAIModel {
-                let weights = normalizeMTPWeights(try loadArrays(url: url))
-                return (try loadAliceAI(weights: weights, target: alice, draftExperts: draftExperts), url)
-            }
-            if let qwen4Exp = target as? Qwen4ExpModel {
-                let weights = try loadQwen4ExpRawWeights(url: url)
-                return (try loadQwen4Exp(weights: weights, target: qwen4Exp, draftExperts: draftExperts), url)
-            }
-            guard isQwen35Target(target) else { return nil }
-            let weights = normalizeMTPWeights(try loadArrays(url: url))
-            return (try loadQwen35(directory: directory, weights: weights, sourceLabel: url.lastPathComponent, target: target, draftHead: draftHead, draftExperts: draftExperts), url)
+            return try loadFromSidecarFile(url, directory: directory, target: target, draftHead: draftHead, draftExperts: draftExperts)
         }
+        return try loadFromEmbeddedOrSubdirectory(directory: directory, target: target, draftHead: draftHead, draftExperts: draftExperts)
+    }
+}
+
+extension MTPSidecar {
+    private static func loadFromSidecarFile(
+        _ url: URL, directory: URL, target: any LanguageModel, draftHead: Bool, draftExperts: Int?
+    ) throws -> (drafter: any MTPDrafterModel, source: URL)? {
+        if let nemotron = target as? NemotronLightningModel {
+            return (try loadNemotron(url: url, target: nemotron), url)
+        }
+        if let inkling = target as? Inkling2Model {
+            return (GreedyDraftingMTPDrafter(try Inkling2DSparkDraftModel.load(url: url, directory: directory, target: inkling)), url)
+        }
+        if let alice = target as? AliceAIModel {
+            let weights = normalizeMTPWeights(try loadArrays(url: url))
+            return (try loadAliceAI(weights: weights, target: alice, draftExperts: draftExperts), url)
+        }
+        if let qwen4Exp = target as? Qwen4ExpModel {
+            let weights = try loadQwen4ExpRawWeights(url: url)
+            return (try loadQwen4Exp(weights: weights, target: qwen4Exp, draftExperts: draftExperts), url)
+        }
+        guard isQwen35Target(target) else { return nil }
+        let weights = normalizeMTPWeights(try loadArrays(url: url))
+        return (try loadQwen35(directory: directory, weights: weights, sourceLabel: url.lastPathComponent, target: target, draftHead: draftHead, draftExperts: draftExperts), url)
+    }
+
+    private static func loadFromEmbeddedOrSubdirectory(
+        directory: URL, target: any LanguageModel, draftHead: Bool, draftExperts: Int?
+    ) throws -> (drafter: any MTPDrafterModel, source: URL)? {
         if let alice = target as? AliceAIModel {
             guard let inShard = try inShardWeights(in: directory) else { return nil }
             return (try loadAliceAI(weights: inShard.weights, target: alice, draftExperts: draftExperts), inShard.source)
@@ -229,8 +243,10 @@ enum MTPSidecar {
             guard let inShard = try inShardWeights(in: directory) else { return nil }
             return (try loadQwen4Exp(weights: inShard.weights, target: qwen4Exp, draftExperts: draftExperts), inShard.source)
         }
-        guard isQwen35Target(target) else { return nil }
-        guard let inShard = try inShardWeights(in: directory) else { return nil }
+        if let g4 = target as? GigaChat4Model {
+            return try GigaChat4DFlash2DraftModel.loadFromSubdirectory(directory, target: g4)
+        }
+        guard isQwen35Target(target), let inShard = try inShardWeights(in: directory) else { return nil }
         let drafter = try loadQwen35(
             directory: directory, weights: inShard.weights, sourceLabel: inShard.source.lastPathComponent,
             target: target, draftHead: draftHead, draftExperts: draftExperts)

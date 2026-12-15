@@ -168,16 +168,23 @@ extension ExpertStore {
         let dirty = allLoads.compactMap { $0.loads.isEmpty ? nil : $0.module }
         guard !dirty.isEmpty else { return }
         synchronizeSlotWrites(modules: dirty)
-        if loadDemandFromPack(group: state.group, loadsByModule: allLoads) { return }
-        let overlapSiblings = module == state.entry && !siblingLoads.isEmpty
+        let filteredEntry = resolveLoadsThroughRAMTier(module: module, loads: entryLoads)
+        let filteredSiblings = siblingLoads.compactMap { item -> (module: Int, loads: [ExpertSlotTable.Load])? in
+            let remaining = resolveLoadsThroughRAMTier(module: item.module, loads: item.loads)
+            return remaining.isEmpty ? nil : (item.module, remaining)
+        }
+        let diskLoads = (filteredEntry.isEmpty ? [] : [(module: module, loads: filteredEntry)]) + filteredSiblings
+        guard !diskLoads.isEmpty else { return }
+        if loadDemandFromPack(group: state.group, loadsByModule: diskLoads) { return }
+        let overlapSiblings = module == state.entry && !filteredSiblings.isEmpty
         if !overlapSiblings {
-            let loadRequests = allLoads.flatMap { requests(module: $0.module, $0.loads) }
+            let loadRequests = diskLoads.flatMap { requests(module: $0.module, $0.loads) }
             ExpertReader.read(loadRequests)
             return
         }
-        let entryRequests = entryLoads.isEmpty ? [] : requests(module: module, entryLoads)
+        let entryRequests = filteredEntry.isEmpty ? [] : requests(module: module, filteredEntry)
         if !entryRequests.isEmpty { ExpertReader.read(entryRequests) }
-        let siblingRequests = siblingLoads.flatMap { requests(module: $0.module, $0.loads) }
+        let siblingRequests = filteredSiblings.flatMap { requests(module: $0.module, $0.loads) }
         if !siblingRequests.isEmpty { state.inFlight = ExpertReader.InFlight(siblingRequests) }
     }
 

@@ -327,25 +327,24 @@ package final class GigaChat4LinearAttention: Module {
 
     package func callAsFunction(
         _ x: MLXArray,
-        cache: ArraysCache? = nil,
-        probe: (any ForwardProbe)? = nil
+        cache: KVCache? = nil,
+        probe: (any ForwardProbe)? = nil,
+        recordCheckpoints: Bool = false
     ) -> MLXArray {
         let batch = x.dim(0)
         let steps = x.dim(1)
         guard steps > 0 else { return MLXArray.zeros([batch, 0, hiddenSize], dtype: x.dtype) }
-        let ssmMask = cache?.makeMask(N: steps)
+        let ssmMask = (cache as? ArraysCache)?.makeMask(N: steps)
         let (qkv, z, b, a) = projectInputs(x, batch: batch, steps: steps)
-        let (convOut, newConvState) = convolveQKV(qkv, batch: batch, cache: cache, mask: ssmMask)
-        let (qNormed, kNormed, v) = normalizeQKV(convOut, batch: batch, steps: steps)
-        let (out, newRecState) = gatedDeltaUpdate(
-            q: qNormed, k: kNormed, v: v, a: a, b: b, aLog: aLog, dtBias: dtBias,
-            state: cache?[1], mask: ssmMask, useKernel: !training
+        let linearCache = recordCheckpoints ? (cache as? GigaChat4LinearCache) : nil
+        let (convOut, newConvState, stepConvs) = convolveQKVSteps(
+            qkv, batch: batch, prevConvState: slotValue(cache, 0), mask: ssmMask,
+            captureSteps: linearCache != nil && steps > 1 && steps <= GigaChat4LinearCache.maximumRewind
         )
-        if let cache {
-            cache[0] = newConvState
-            cache[1] = newRecState
-            cache.advance(steps)
-        }
+        let (qNormed, kNormed, v) = normalizeQKV(convOut, batch: batch, steps: steps)
+        let inputs = GigaChat4RecurrentInputs(q: qNormed, k: kNormed, v: v, a: a, b: b, prevRecState: slotValue(cache, 1))
+        let (out, newRecState) = runRecurrentUpdate(inputs, linearCache: linearCache, stepConvs: stepConvs, mask: ssmMask)
+        commitLinearCache(cache, convState: newConvState, recState: newRecState, steps: steps, recordCheckpoints: recordCheckpoints)
         var gated = norm(out, gate: z)
         if let probe {
             let perHead = GigaChat4ProbeHelper.applyHeadProbe(

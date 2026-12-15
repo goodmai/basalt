@@ -235,6 +235,8 @@ final class ExpertStore {
     var routingSteeredSteps = 0
     var pendingSlotReads: [Int: MLXArray] = [:]
     var hasPendingOptimisticReads = false
+    var ramTierBytes: ByteCount = .zero
+    var ramTiers: UniqueArray<ModuleRAMTier> = UniqueArray()
     private(set) var capacity: ByteCount
     private(set) var budgetPlan: ExpertCacheBudgetPlan?
 
@@ -256,6 +258,7 @@ final class ExpertStore {
         capacity = newCapacity
         budgetPlan = budget
         modules = try Self.makeModules(layouts: layouts, capacity: newCapacity, evictionPolicy: evictionPolicy)
+        rebuildRAMTiers()
         gpuSlotMaps.invalidateAll()
         cacheMaskBank.invalidateAll()
         optimisticTracker.reset()
@@ -346,16 +349,19 @@ final class ExpertStore {
             hasPrefill = true
             return routed
         }
-        let pred = predictionArray(from: state, x: x, topK: indices.dim(-1))
-        if let pred { eval(indices, pred) } else { eval(indices) }
+        let predictions = lookaheadPredictions(from: state, x: x, topK: indices.dim(-1))
+        if !predictions.isEmpty {
+            eval([indices] + predictions.map(\.indices))
+        } else {
+            eval(indices)
+        }
         let routed = indices.asType(.int32).asArray(Int32.self).map(Int.init)
-        let predicted = pred?.asArray(Int32.self).map(Int.init) ?? []
         if hasPrefill { warmFromPrefill() }
         finishInFlight(state)
         routing.record(module: state.layer, routed)
         observeDecode(group: state.group, routed: routed)
         observePrediction(on: state, actual: routed)
-        if !predicted.isEmpty { startPrefetch(group: state.group + 1, predicted: predicted) }
+        scheduleLookaheadPrefetches(predictions)
         return routed
     }
 
@@ -412,30 +418,14 @@ extension ExpertStore {
             for member in state.modules {
                 let placement = modules[member].table.warmPrefill(ranked, hot: hot)
                 if !placement.loads.isEmpty, seenDirty.insert(member).inserted { dirtyModules.append(member) }
-                loadRequests += requests(module: member, placement.loads)
+                let remaining = resolveLoadsThroughRAMTier(module: member, loads: placement.loads)
+                loadRequests += requests(module: member, remaining)
                 stats.warmed += placement.loads.count
                 stats.evictions += placement.evictions
             }
         }
         synchronizeSlotWrites(modules: dirtyModules)
         ExpertReader.read(loadRequests)
-    }
-
-    func predictionArray(from state: LayerState, x: MLXArray, topK: Int) -> MLXArray? {
-        guard nextLayerPrefetch, topK > 0, state.group + 1 < groups.count else { return nil }
-        let next = groups[state.group + 1]
-        guard next.layer == state.layer + 1, let router = next.router, modules[next.entry].table.capacity >= topK * 2,
-              shouldRunNextLayerPrediction(next: next) else { return nil }
-        guard x.size == x.dim(-1) else { return nil }
-        var hidden = x.reshaped(1, x.dim(-1))
-        if !router.expectsHyperInput, let weight = state.normWeight {
-            guard hidden.dim(-1) == weight.dim(0) else { return nil }
-            hidden = MLX.where(MLX.abs(weight) .> 1e-6, hidden / weight.asType(hidden.dtype), hidden)
-        }
-        guard let scores = router.scores(hidden) else { return nil }
-        let count = min(topK, scores.dim(-1))
-        guard count > 0 else { return nil }
-        return FusedMoERouterKernel.supports(scores, k: count) ? FusedMoERouterKernel.route(scores, k: count).indices : MLX.argSort(-scores, axis: -1)[0..., ..<count].asType(.int32)
     }
 
     func observePrediction(on state: LayerState, actual: [Int]) {
@@ -461,10 +451,15 @@ extension ExpertStore {
         }
         guard !aheadByModule.allSatisfy(\.loads.isEmpty) else { return }
         synchronizeSlotWrites(modules: aheadByModule.compactMap { $0.loads.isEmpty ? nil : $0.module })
-        if startPackPrefetch(group: group, experts: candidates, aheadByModule: aheadByModule) {
+        let diskByModule = aheadByModule.compactMap { item -> (module: Int, loads: [ExpertSlotTable.Load])? in
+            let remaining = resolveLoadsThroughRAMTier(module: item.module, loads: item.loads)
+            return remaining.isEmpty ? nil : (item.module, remaining)
+        }
+        guard !diskByModule.isEmpty else { return }
+        if startPackPrefetch(group: group, experts: candidates, aheadByModule: diskByModule) {
             return
         }
-        let loadRequests = aheadByModule.flatMap { requests(module: $0.module, $0.loads) }
+        let loadRequests = diskByModule.flatMap { requests(module: $0.module, $0.loads) }
         guard !loadRequests.isEmpty else { return }
         next.inFlight = ExpertReader.InFlight(loadRequests)
     }

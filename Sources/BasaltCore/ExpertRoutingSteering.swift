@@ -5,17 +5,20 @@ public struct ExpertRouteSteering: Sendable, Codable, Equatable {
     public var routeMargin: Double?
     public var prefetchSteeredRouting: Bool
     public var tailSkipThreshold: Double?
+    public var prefetchDepth: Int
 
     public init(
         routePrior: Double = 0,
         routeMargin: Double? = nil,
         prefetchSteeredRouting: Bool = false,
-        tailSkipThreshold: Double? = nil
+        tailSkipThreshold: Double? = nil,
+        prefetchDepth: Int = 1
     ) {
         self.routePrior = routePrior
         self.routeMargin = routeMargin
         self.prefetchSteeredRouting = prefetchSteeredRouting
         self.tailSkipThreshold = tailSkipThreshold
+        self.prefetchDepth = prefetchDepth
     }
 
     public var isActive: Bool {
@@ -53,6 +56,20 @@ public struct ExpertRouteSteering: Sendable, Codable, Equatable {
                 )
             }
         }
+        guard (1 ... 4).contains(prefetchDepth) else {
+            throw .invalidRequestStructure(
+                details: "expert prefetch_depth must be in 1...4, got \(prefetchDepth)"
+            )
+        }
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        routePrior = try c.decodeIfPresent(Double.self, forKey: .routePrior) ?? 0
+        routeMargin = try c.decodeIfPresent(Double.self, forKey: .routeMargin)
+        prefetchSteeredRouting = try c.decodeIfPresent(Bool.self, forKey: .prefetchSteeredRouting) ?? false
+        tailSkipThreshold = try c.decodeIfPresent(Double.self, forKey: .tailSkipThreshold)
+        prefetchDepth = try c.decodeIfPresent(Int.self, forKey: .prefetchDepth) ?? 1
     }
 
     enum CodingKeys: String, CodingKey {
@@ -60,5 +77,6 @@ public struct ExpertRouteSteering: Sendable, Codable, Equatable {
         case routeMargin = "route_margin"
         case prefetchSteeredRouting = "prefetch_steered_routing"
         case tailSkipThreshold = "tail_skip_threshold"
+        case prefetchDepth = "prefetch_depth"
     }
 }

@@ -30,8 +30,9 @@ extension MLXInferenceEngine {
                         budget: store.budgetPlan
                     )
                     report.evictionPolicy = store.evictionPolicy
-                    report.routingSteering = store.routingSteering.isActive ? store.routingSteering : nil
+                    report.routingSteering = store.routingSteering.isActive || store.routingSteering.prefetchDepth > 1 ? store.routingSteering : nil
                     report.routingSteeredSteps = store.routingSteeredSteps > 0 ? store.routingSteeredSteps : nil
+                    report.ramTierBytes = store.allocatedRAMTierBytes > .zero ? store.allocatedRAMTierBytes : nil
                     return report
                 }
                 return ResidentExpertRoutingTap.store(in: context.model)?.snapshot()
