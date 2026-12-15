@@ -241,7 +241,7 @@ package final class LAMQOpGraphTableEmbedding: Embedding {
     }
 }
 
-private final class OpGraphBlobReader {
+package final class OpGraphBlobReader {
     let manifest: OpGraphPackedManifest
     let handle: FileHandle
     private var tableCache: [String: MLXArray] = [:]
@@ -379,7 +379,7 @@ package enum LAMQOpGraphNativeLoader {
                 modules.append((modulePath, try buildGroupedLinear(groupedSpec, reader: reader)))
             } else if spec.kind == "table" {
                 if name == "model.embed_tokens.weight" {
-                    modules.append((modulePath, try buildTableEmbedding(spec, reader: reader)))
+                    modules.append((modulePath, try buildQuantizedTableEmbedding(spec, reader: reader)))
                 } else {
                     modules.append((modulePath, try buildTableLinear(spec, reader: reader)))
                 }
@@ -477,7 +477,7 @@ extension LAMQOpGraphNativeLoader {
         )
     }
 
-    private static func decodeScalarBucketDense(
+    package static func decodeScalarBucketDense(
         _ spec: OpGraphGroupedMatrixSpec,
         reader: OpGraphBlobReader
     ) throws(BasaltError) -> MLXArray {
@@ -507,55 +507,7 @@ extension LAMQOpGraphNativeLoader {
 }
 
 extension LAMQOpGraphNativeLoader {
-    private static func buildTableEmbedding(
-        _ spec: OpGraphMatrixSpec,
-        reader: OpGraphBlobReader
-    ) throws(BasaltError) -> LAMQOpGraphTableEmbedding {
-        guard spec.shape.count == 2 else {
-            throw .modelConfigurationInvalid(path: "embed", reason: "invalid opgraph embed shape")
-        }
-        let (vocabSize, hiddenSize) = (spec.shape[0], spec.shape[1])
-        var bucketOfRow = [UInt16](repeating: 0, count: vocabSize)
-        var localIndexOfRow = [Int32](repeating: 0, count: vocabSize)
-        var buckets: [OpGraphHostBucket] = []
-
-        for bucket in spec.buckets ?? [] {
-            guard let bSpec = bucket.matrix, let group = bSpec.groups.first, bSpec.groups.count == 1 else {
-                throw .modelConfigurationInvalid(path: bucket.rows, reason: "unsupported multi-group embedding bucket")
-            }
-            let bIdx = UInt16(buckets.count)
-            let globalRows = try reader.readUInt32Array(bucket.rows)
-            for (localIdx, globalRow) in globalRows.enumerated() where Int(globalRow) < vocabSize {
-                bucketOfRow[Int(globalRow)] = bIdx
-                localIndexOfRow[Int(globalRow)] = Int32(localIdx)
-            }
-            let (_, wordsData) = try reader.readData("\(group.key).codes")
-            let scales = try reader.readFloatArray("\(group.key).scales")
-            let table = try reader.readFloatArray("\(group.key).table")
-            let signs = try reader.readArray(bSpec.signs, cacheAlias: true, castTo: .float32)
-            let blocks = (group.columns + 31) / 32
-            buckets.append(OpGraphHostBucket(
-                kind: group.kind,
-                bits: group.bits,
-                stateBits: group.stateBits ?? 12,
-                cols: group.columns,
-                wordsPerRow: blocks * group.bits,
-                signs: signs,
-                wordsData: wordsData,
-                scales: scales,
-                table: table
-            ))
-        }
-        return LAMQOpGraphTableEmbedding(
-            embeddingCount: vocabSize,
-            dimensions: hiddenSize,
-            bucketOfRow: bucketOfRow,
-            localIndexOfRow: localIndexOfRow,
-            buckets: buckets
-        )
-    }
-
-    private static func trellisFormat(bits: Int) -> LAMQFormat? {
+    package static func trellisFormat(bits: Int) -> LAMQFormat? {
         switch bits {
         case 1: .rtr1
         case 2: .rtr2
