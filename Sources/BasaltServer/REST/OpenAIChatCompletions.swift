@@ -33,7 +33,8 @@ extension OpenAIController {
                 enableThinking: dto.thinkingSwitch, reservesThinking: true,
                 imageTokenBudget: dto.imageTokenBudget, imageDetailBudget: detailBudget,
                 templateVerification: dto.chatTemplateKwargs?.verification, assistantPrefix: dto.assistantPrefix,
-                controlTokenPolicy: controlTokenPolicy), headers: request.headers)
+                controlTokenPolicy: controlTokenPolicy,
+                latentReasoning: dto.latentReasoning), headers: request.headers)
             if anti.xrayTrace == true, !stream {
                 if request.headers[APIKeyAuthenticator<BasicRequestContext>.budgetKeyHeader] != nil {
                     throw pipeline.rejection(.forbidden, "Forbidden: virtual keys cannot request xray_trace attribution.")
@@ -83,6 +84,7 @@ extension OpenAIController {
         var controlTokensPolicy: String? = nil
         var systemControlTokensPolicy: String? = nil
         var n: Int? = nil
+        var latentReasoning: LatentReasoningConfig? = nil
 
         var thinkingSwitch: Bool? { enableThinking ?? chatTemplateKwargs?.enableThinking }
 
@@ -125,6 +127,7 @@ extension OpenAIController {
             case controlTokensPolicy = "control_tokens_policy"
             case systemControlTokensPolicy = "system_control_tokens_policy"
             case n
+            case latentReasoning = "latent_reasoning"
         }
 
         func sampling(_ antiRepetition: ChatPipeline.AntiRepetition) -> ChatPipeline.Sampling {
@@ -145,11 +148,13 @@ extension OpenAIController {
         let usage: Usage
         var basaltReceipt: PipelineReceipt? = nil
         var reasoningMonitor: ReasoningMonitorVerdict? = nil
+        var stepJEPATrace: StepJEPARolloutTrace? = nil
 
         enum CodingKeys: String, CodingKey {
             case id, object, created, model, choices, usage
             case basaltReceipt = "basalt_receipt"
             case reasoningMonitor = "reasoning_monitor"
+            case stepJEPATrace = "step_jepa_trace"
         }
 
         struct ChoiceLogprobs: Codable, Sendable {
@@ -206,7 +211,8 @@ extension OpenAIController.ChatCompletionResponse {
                 completionTokensDetails: OpenAIController.ReasoningTokens(
                     reasoningTokens: result.reasoningTokens ?? 0, reasoningTruncated: result.reasoningTruncated ? true : nil)),
             basaltReceipt: basaltReceipt,
-            reasoningMonitor: result.reasoningMonitor)
+            reasoningMonitor: result.reasoningMonitor,
+            stepJEPATrace: result.stepJEPATrace)
     }
 }
 

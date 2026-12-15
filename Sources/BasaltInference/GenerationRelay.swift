@@ -25,6 +25,7 @@ struct GenerationRelay: Sendable {
         var specialClosers: Set<String> = []
         var closesThinking = false
         var ringFailure: RingFailureAlarm? = nil
+        var stepJEPATrace: StepJEPARolloutTrace? = nil
     }
 
     let setup: Setup
@@ -136,7 +137,7 @@ struct GenerationRelay: Sendable {
             degenerate: health.verdict(answerExpected: gate.admitted == 0 && finishReason != .length),
             draftSource: setup.draftSource, modelModified: modelModified,
             confidence: confidence
-        )
+        ).withStepJEPATrace(setup.stepJEPATrace)
     }
 
     func attachInitial(into continuation: AsyncStream<StreamChunk>.Continuation, now: ContinuousClock.Instant) -> ContinuousClock.Instant? {

@@ -134,6 +134,7 @@ struct LaunchOptions {
     var promptTokens: [Int] = []
     var reasoningPolicy: ReasoningPolicy? = nil
     var defaultReasoningEffort: String? = nil
+    var latentReasoning: LatentReasoningConfig? = nil
 }
 
 struct MTPRequest {

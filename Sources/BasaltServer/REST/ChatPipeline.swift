@@ -66,6 +66,7 @@ struct ChatPipeline: Sendable {
         var templateVerification: Bool? = nil
         var assistantPrefix: String? = nil
         var controlTokenPolicy: ControlTokenPolicy? = nil
+        var latentReasoning: LatentReasoningConfig? = nil
     }
 
     struct Prepared: Sendable {
@@ -206,6 +207,7 @@ struct ChatPipeline: Sendable {
         built.templateVerification = input.templateVerification
         built.assistantPrefix = input.assistantPrefix
         built.controlTokenPolicy = input.controlTokenPolicy
+        built.latentReasoning = input.latentReasoning
         built.responseFormat = input.responseFormat
         built.dryMultiplier = input.sampling.antiRepetition.dryMultiplier
         built.dryBase = input.sampling.antiRepetition.dryBase

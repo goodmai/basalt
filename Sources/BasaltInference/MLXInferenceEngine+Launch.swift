@@ -82,6 +82,7 @@ extension MLXInferenceEngine {
         var ringFailure: RingFailureAlarm? = nil
         var sharedAPrefill: SharedAPrefillPayload? = nil
         var pagedUsage: PagedKVUsage? = nil
+        var stepJEPATrace: StepJEPARolloutTrace? = nil
     }
 
     static func launch(input: LMInput, prompt: CachedPrompt, options: LaunchOptions, context: ModelContext) throws -> GenerationLaunch {
@@ -142,14 +143,18 @@ extension MLXInferenceEngine {
                 keepsCache: options.keepsCache)
         }
         if let shards = options.ringShards, !carriesMoreThanTokens(input) { return try start.sharded(prompt, shards: shards, keepsCache: options.keepsCache) }
-        return try PromptCacheBudget.withPrefillCacheFloor {
+        var launch = try PromptCacheBudget.withPrefillCacheFloor {
             guard options.keepsCache else { return try start.fresh(FreshCache.plan(options: options), batch: options.batch, lookup: options.lookup) }
             var cachedPrompt = prompt
             cachedPrompt.prefillScratch = blockedD512Scratch
             return try start.cached(cachedPrompt, batch: options.batch, lookup: options.lookup, options: options, rows: options.kEqVRow)
         }
+        launch.stepJEPATrace = StepJEPARolloutEngine.rolloutTraceIfEnabled(input: input, options: options, context: context)
+        return launch
     }
+}
 
+extension MLXInferenceEngine {
     static func carriesMoreThanTokens(_ input: LMInput) -> Bool {
         input.image != nil || input.video != nil || input.audio != nil
             || input.text.mask.map { !all($0).item(Bool.self) } ?? false
