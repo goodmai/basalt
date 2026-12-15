@@ -352,6 +352,63 @@ struct GigaChat4ForwardAndParityTests {
         #expect(!(modules["model.layers.0.linear_attn.conv1d"] is any Quantized))
         #expect(GigaChat4Fixtures.maxAbsDiff(qLoaded(probe, cache: nil), qRef(probe, cache: nil)) < 1e-5)
     }
+
+    @Test("HF GigaChat4GatedDeltaNet schema decodes, sanitizes gate_proj, runs pre_post GatedNorm + clamped SwiGLU + DSA + streaming")
+    func hfGatedDeltaNetSchemaAndStreamingParity() async throws {
+        let hfJSON = """
+            {"model_type": "gigachat4", "vocab_size": 256, "hidden_size": 64, "num_hidden_layers": 4,
+             "intermediate_size": 128, "num_attention_heads": 4, "num_key_value_heads": 4,
+             "kv_lora_rank": 32, "q_lora_rank": 32, "qk_nope_head_dim": 16, "qk_rope_head_dim": 16, "v_head_dim": 16,
+             "linear_attention_type": "GigaChat4GatedDeltaNet", "linear_num_key_heads": 2, "linear_num_value_heads": 4,
+             "linear_key_head_dim": 16, "linear_value_head_dim": 16, "linear_conv_kernel_dim": 4,
+             "linear_gating_type": "gated_rmsnorm_sigmoid", "linear_sigmoid_gate_scale": 2.0, "linear_attn_o_norm_eps": 1e-6,
+             "full_attention_layers": [3], "dense_attention_layers": [],
+             "gated_attention": true, "use_mla_scaling_factor": true,
+             "norm_type": "GatedNorm", "layernorm_type": "pre_post", "layernorm_gating_weight": 2.0,
+             "index_n_heads": 4, "index_head_dim": 32, "index_topk": 6,
+             "n_routed_experts": 8, "num_experts_per_tok": 2, "n_shared_experts": 1, "moe_intermediate_size": 64,
+             "first_k_dense_replace": 1, "norm_topk_prob": true, "routed_scaling_factor": 2.5,
+             "swiglu_limit": 10.0, "final_logit_softcapping": 30.0,
+             "rms_norm_eps": 1e-6, "rope_theta": 100000.0,
+             "rope_scaling": {"factor": 32.0, "beta_fast": 32, "beta_slow": 1, "mscale": 1.0, "mscale_all_dim": 1.0, "original_max_position_embeddings": 32768, "type": "yarn"},
+             "max_position_embeddings": 1048576, "tie_word_embeddings": false,
+             "quantization": {"bits": 4, "group_size": 64, "mode": "affine"}}
+            """
+        let cfg = try JSONDecoder.json5().decode(GigaChat4Configuration.self, from: Data(hfJSON.utf8)).validated()
+        #expect(cfg.scoringFunc == "sigmoid" && cfg.usesExpertBias && cfg.usesGatedNorm && cfg.usesPreNorm && cfg.usesPostNorm)
+        #expect(cfg.usesFusedLinearProj && cfg.usesLinearSigmoidGate && cfg.usesDSAIndexer(at: 3) && cfg.layerKind(at: 0) == .linearAttention)
+
+        let ref = try GigaChat4Fixtures.makeModel(hfJSON, seed: 901)
+        let refCache = try ref.newCache(parameters: nil)
+        #expect(refCache[0] is ArraysCache && refCache[3] is DSALatentKVCache)
+        let (expectedTokens, expectedLogits) = try GigaChat4Fixtures.greedyDecode(ref, prompt: Array(GigaChat4Fixtures.tokens.prefix(10)), steps: 4)
+        #expect(expectedTokens.count == 4 && expectedLogits.allSatisfy { $0.isFinite && abs($0) <= 30.001 })
+
+        var hfWeights: [String: MLXArray] = [:]
+        for (k, v) in Dictionary(uniqueKeysWithValues: ref.parameters().flattened()) {
+            let raw = k.replacingOccurrences(of: ".linear_attn.", with: ".self_attn.")
+                .replacingOccurrences(of: ".self_attn.g_proj.", with: ".self_attn.gate_proj.")
+            hfWeights[raw] = v
+        }
+        let restored = try GigaChat4Model(configurationData: Data(hfJSON.utf8))
+        let sanitized = restored.sanitize(weights: hfWeights)
+        try restored.update(parameters: ModuleParameters.unflattened(sanitized), verify: [.all])
+        eval(restored)
+        let (restoredTokens, restoredLogits) = try GigaChat4Fixtures.greedyDecode(restored, prompt: Array(GigaChat4Fixtures.tokens.prefix(10)), steps: 4)
+        #expect(restoredTokens == expectedTokens)
+        #expect(zip(restoredLogits, expectedLogits).map { abs($0 - $1) }.max() ?? 1 < 1e-4)
+
+        await GigaChat4Model.registerAliases()
+        let directory = try GigaChat4Fixtures.saveFixtureDirectory(config: hfJSON, model: ref)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let residentOut = try await ExpertStreamingParityTests.outputs(
+            try await loadModelContainer(from: directory, using: ByteTokenizerLoader())
+        )
+        let streamed = try await ExpertStreamingParityTests.streamed(directory, cache: ByteCount(1))
+        let streamedOut = try await ExpertStreamingParityTests.outputs(streamed)
+        #expect(streamedOut.tokens == residentOut.tokens)
+        #expect(zip(streamedOut.logits, residentOut.logits).map { abs($0 - $1) }.max() ?? 1 < 1e-4)
+    }
 }
 
 @Suite("DeepseekV1 (deepseek, GigaChat-20B-A3B) completion verification: prefix reuse, 4-bit/8-bit KV parity, and capabilities (#896)", .serialized)

@@ -58,7 +58,9 @@ public struct GigaChat4Footprint: Sendable, Equatable {
 public struct GigaChat4Configuration: Sendable, Equatable {
     public static let modelType = "gigachat4"
     public static let supportedModelTypes = [modelType, "gigachat-4", "gigachat_4"]
-    public static let supportedLinearTypes: Set<String> = ["gated_delta", "gated_deltanet", "linear_attention"]
+    public static let supportedLinearTypes: Set<String> = [
+        "gated_delta", "gated_deltanet", "linear_attention", "gigachat4gateddeltanet",
+    ]
 
     public var modelType: String = GigaChat4Configuration.modelType
     public var vocabSize: Int = 131_072
@@ -102,6 +104,20 @@ public struct GigaChat4Configuration: Sendable, Equatable {
     public var ropeInterleave: Bool = true
     public var ropeScaling: [String: GigaChat4ConfigScalar]? = nil
     public var tieWordEmbeddings: Bool = false
+    public var normType: String = "RMSNorm"
+    public var layernormType: String = "pre"
+    public var layernormGatingWeight: Float = 2.0
+    public var normLowRank: Int = 16
+    public var useMLAScalingFactor: Bool = false
+    public var linearGatingType: String = "silu"
+    public var linearSigmoidGateScale: Float = 1.0
+    public var linearAttnONormEps: Float? = nil
+    public var swigluLimit: Float = 0.0
+    public var finalLogitSoftcapping: Float? = nil
+    public var indexNHeads: Int? = nil
+    public var indexHeadDim: Int? = nil
+    public var indexTopK: Int? = nil
+    public var denseAttentionLayers: [Int]? = nil
     public var dflashConfig: GigaChat4DFlashConfig? = nil
     public var quantization: GigaChat4QuantizationConfig? = nil
 
@@ -141,6 +157,14 @@ extension GigaChat4Configuration: Codable {
         case routerExpertBias = "router_expert_bias", maxPositionEmbeddings = "max_position_embeddings"
         case rmsNormEps = "rms_norm_eps", ropeTheta = "rope_theta", ropeInterleave = "rope_interleave"
         case ropeScaling = "rope_scaling", tieWordEmbeddings = "tie_word_embeddings"
+        case normType = "norm_type", layernormType = "layernorm_type"
+        case layernormGatingWeight = "layernorm_gating_weight", normLowRank = "norm_low_rank"
+        case useMLAScalingFactor = "use_mla_scaling_factor", linearGatingType = "linear_gating_type"
+        case linearSigmoidGateScale = "linear_sigmoid_gate_scale"
+        case linearAttnONormEps = "linear_attn_o_norm_eps"
+        case swigluLimit = "swiglu_limit", finalLogitSoftcapping = "final_logit_softcapping"
+        case indexNHeads = "index_n_heads", indexHeadDim = "index_head_dim", indexTopK = "index_topk"
+        case denseAttentionLayers = "dense_attention_layers"
         case dflashConfig = "dflash_config", quantization
     }
 
@@ -167,6 +191,11 @@ extension GigaChat4Configuration: Codable {
 
     public func encode(to encoder: any Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
+        try encodeCoreFields(into: &c)
+        try encodeMoEAndMetaFields(into: &c)
+    }
+
+    private func encodeCoreFields(into c: inout KeyedEncodingContainer<CodingKeys>) throws {
         try c.encode(modelType, forKey: .modelType)
         try c.encode(vocabSize, forKey: .vocabSize)
         try c.encode(hiddenSize, forKey: .hiddenSize)
@@ -190,6 +219,17 @@ extension GigaChat4Configuration: Codable {
         try c.encodeIfPresent(layerTypes, forKey: .layerTypes)
         try c.encode(attentionGate, forKey: .attentionGate)
         try c.encode(attentionBias, forKey: .attentionBias)
+        try c.encode(normType, forKey: .normType)
+        try c.encode(layernormType, forKey: .layernormType)
+        try c.encode(layernormGatingWeight, forKey: .layernormGatingWeight)
+        try c.encode(normLowRank, forKey: .normLowRank)
+        try c.encode(useMLAScalingFactor, forKey: .useMLAScalingFactor)
+        try c.encode(linearGatingType, forKey: .linearGatingType)
+        try c.encode(linearSigmoidGateScale, forKey: .linearSigmoidGateScale)
+        try c.encodeIfPresent(linearAttnONormEps, forKey: .linearAttnONormEps)
+    }
+
+    private func encodeMoEAndMetaFields(into c: inout KeyedEncodingContainer<CodingKeys>) throws {
         try c.encode(nRoutedExperts, forKey: .nRoutedExperts)
         try c.encode(numExpertsPerTok, forKey: .numExpertsPerTok)
         try c.encode(nSharedExperts, forKey: .nSharedExperts)
@@ -209,6 +249,12 @@ extension GigaChat4Configuration: Codable {
         try c.encode(ropeInterleave, forKey: .ropeInterleave)
         try c.encodeIfPresent(ropeScaling, forKey: .ropeScaling)
         try c.encode(tieWordEmbeddings, forKey: .tieWordEmbeddings)
+        try c.encode(swigluLimit, forKey: .swigluLimit)
+        try c.encodeIfPresent(finalLogitSoftcapping, forKey: .finalLogitSoftcapping)
+        try c.encodeIfPresent(indexNHeads, forKey: .indexNHeads)
+        try c.encodeIfPresent(indexHeadDim, forKey: .indexHeadDim)
+        try c.encodeIfPresent(indexTopK, forKey: .indexTopK)
+        try c.encodeIfPresent(denseAttentionLayers, forKey: .denseAttentionLayers)
         try c.encodeIfPresent(dflashConfig, forKey: .dflashConfig)
         try c.encodeIfPresent(quantization, forKey: .quantization)
     }
@@ -263,11 +309,26 @@ fileprivate extension GigaChat4Configuration {
             ?? a.decodeIfPresent(Int.self, forKey: .linearVHeadDim) ?? vHeadDim
         linearConvKernelDim = try c.decodeIfPresent(Int.self, forKey: .linearConvKernelDim)
             ?? a.decodeIfPresent(Int.self, forKey: .convKernelSize) ?? 4
-        fullAttentionLayers = try c.decodeIfPresent([Int].self, forKey: .fullAttentionLayers)
-            ?? a.decodeIfPresent([Int].self, forKey: .denseAttentionLayers)
+        let explicitFull = try c.decodeIfPresent([Int].self, forKey: .fullAttentionLayers)
+        let aliasDense = try a.decodeIfPresent([Int].self, forKey: .denseAttentionLayers)
+        fullAttentionLayers = explicitFull ?? aliasDense
+        denseAttentionLayers = explicitFull != nil ? aliasDense : nil
         fullAttentionInterval = try c.decodeIfPresent(Int.self, forKey: .fullAttentionInterval)
             ?? a.decodeIfPresent(Int.self, forKey: .layerGroupSize) ?? 4
         layerTypes = try c.decodeIfPresent([String].self, forKey: .layerTypes)
+        normType = try c.decodeIfPresent(String.self, forKey: .normType) ?? "RMSNorm"
+        layernormType = try c.decodeIfPresent(String.self, forKey: .layernormType) ?? "pre"
+        layernormGatingWeight = try c.decodeIfPresent(Float.self, forKey: .layernormGatingWeight) ?? 2.0
+        normLowRank = try c.decodeIfPresent(Int.self, forKey: .normLowRank) ?? 16
+        useMLAScalingFactor = try c.decodeIfPresent(Bool.self, forKey: .useMLAScalingFactor) ?? false
+        linearGatingType = (try c.decodeIfPresent(String.self, forKey: .linearGatingType) ?? "silu").lowercased()
+        linearSigmoidGateScale = try c.decodeIfPresent(Float.self, forKey: .linearSigmoidGateScale) ?? 1.0
+        linearAttnONormEps = try c.decodeIfPresent(Float.self, forKey: .linearAttnONormEps)
+        swigluLimit = try c.decodeIfPresent(Float.self, forKey: .swigluLimit) ?? 0.0
+        finalLogitSoftcapping = try c.decodeIfPresent(Float.self, forKey: .finalLogitSoftcapping)
+        indexNHeads = try c.decodeIfPresent(Int.self, forKey: .indexNHeads)
+        indexHeadDim = try c.decodeIfPresent(Int.self, forKey: .indexHeadDim)
+        indexTopK = try c.decodeIfPresent(Int.self, forKey: .indexTopK)
         nRoutedExperts = try c.decodeIfPresent(Int.self, forKey: .nRoutedExperts)
             ?? a.decodeIfPresent(Int.self, forKey: .numExperts) ?? 192
         numExpertsPerTok = try c.decodeIfPresent(Int.self, forKey: .numExpertsPerTok)
@@ -279,8 +340,10 @@ fileprivate extension GigaChat4Configuration {
             ?? a.decodeIfPresent(Int.self, forKey: .moeSharedExpertIntermediateSize)
         firstKDenseReplace = try c.decodeIfPresent(Int.self, forKey: .firstKDenseReplace) ?? 1
         moeLayerFreq = try c.decodeIfPresent(Int.self, forKey: .moeLayerFreq) ?? 1
+        let defaultScoring = (usesGatedNorm || linearAttentionType == "gigachat4gateddeltanet" || indexTopK != nil)
+            ? "sigmoid" : "softmax"
         scoringFunc = (try c.decodeIfPresent(String.self, forKey: .scoringFunc)
-            ?? a.decodeIfPresent(String.self, forKey: .routerScoreFunction) ?? "softmax").lowercased()
+            ?? a.decodeIfPresent(String.self, forKey: .routerScoreFunction) ?? defaultScoring).lowercased()
         normTopkProb = try c.decodeIfPresent(Bool.self, forKey: .normTopkProb) ?? true
         routedScalingFactor = try c.decodeIfPresent(Float.self, forKey: .routedScalingFactor) ?? 1.0
         nGroup = try c.decodeIfPresent(Int.self, forKey: .nGroup)
@@ -311,6 +374,17 @@ fileprivate extension GigaChat4Configuration {
 
 extension GigaChat4Configuration {
     public var qkHeadDim: Int { qkNopeHeadDim + qkRopeHeadDim }
+    public var usesGatedNorm: Bool { normType == "GatedNorm" || normType == "ZeroCenteredGatedNorm" }
+    public var usesZeroCenteredNorm: Bool { normType == "ZeroCenteredGatedNorm" || normType == "ZeroCenteredRMSNorm" }
+    public var alphaQ: Float { useMLAScalingFactor ? sqrt(Float(hiddenSize) / Float(max(1, qLoraRank ?? hiddenSize))) : 1.0 }
+    public var alphaKV: Float { useMLAScalingFactor ? sqrt(Float(hiddenSize) / Float(max(1, kvLoraRank))) : 1.0 }
+    public var usesLinearSigmoidGate: Bool { linearGatingType.contains("sigmoid") }
+    public var usesFusedLinearProj: Bool { linearAttentionType == "gigachat4gateddeltanet" }
+    public var usesPreNorm: Bool { layernormType == "pre" || layernormType == "pre_post" }
+    public var usesPostNorm: Bool { layernormType == "post" || layernormType == "pre_post" }
+    public func usesDSAIndexer(at index: Int) -> Bool {
+        indexTopK != nil && !(denseAttentionLayers?.contains(index) ?? false)
+    }
 
     public var resolvedSharedExpertIntermediateSize: Int {
         sharedExpertIntermediateSize ?? (moeIntermediateSize * max(0, nSharedExperts))
@@ -488,6 +562,17 @@ extension GigaChat4Configuration {
     }
 
     private func validateOptionalMetadata(path: String) throws(BasaltError) {
+        guard swigluLimit.isFinite, swigluLimit >= 0,
+              layernormGatingWeight.isFinite, layernormGatingWeight > 0, normLowRank > 0,
+              linearSigmoidGateScale.isFinite, linearSigmoidGateScale > 0 else {
+            throw .modelConfigurationInvalid(path: path, reason: "gigachat4 norm/activation parameters must be valid")
+        }
+        if let cap = finalLogitSoftcapping, (!cap.isFinite || cap <= 0) {
+            throw .modelConfigurationInvalid(path: path, reason: "gigachat4 final_logit_softcapping must be positive when set")
+        }
+        if let topK = indexTopK, topK <= 0 {
+            throw .modelConfigurationInvalid(path: path, reason: "gigachat4 index_topk must be positive when set")
+        }
         if let q = quantization {
             guard [2, 3, 4, 5, 6, 8].contains(q.bits), q.groupSize > 0, q.hasValidBlockSize else {
                 throw .modelConfigurationInvalid(path: path, reason: "gigachat4 invalid quantization bits (\(q.bits)) or group_size (\(q.groupSize))")
