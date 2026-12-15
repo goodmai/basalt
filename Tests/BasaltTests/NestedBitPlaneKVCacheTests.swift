@@ -202,6 +202,9 @@ struct NestedBitPlaneKVCacheTests {
         #expect(MLX.abs(gpuSplit - cpuSplit).max().item(Float.self) < 1e-2)
     }
 
+}
+
+extension NestedBitPlaneKVCacheTests {
     @Test("NestedBitPlaneKVCache runs through KVCacheAttentionProtocol on TinyModel (#228)")
     func tinyModelEndToEndCompatibility() throws {
         let model128 = try TinyModel.make(.qwen3, adding: "\"head_dim\": 128, ")
@@ -235,9 +238,7 @@ struct NestedBitPlaneKVCacheTests {
         let gemmaTokens = Array(try TokenIterator(input: LMInput(tokens: MLXArray([Int32](repeating: 4, count: 24))), model: gemma, cache: gemmaCaches, parameters: params))
         #expect(gemmaTokens.count == 4)
     }
-}
 
-extension NestedBitPlaneKVCacheTests {
     private static func plantedBlockKeysValues(
         query: MLXArray, hQ: Int, hKV: Int, tokens: Int, rng: MLXRandom.RandomState
     ) -> (MLXArray, MLXArray) {
