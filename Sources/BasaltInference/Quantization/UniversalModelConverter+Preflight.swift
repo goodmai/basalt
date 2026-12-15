@@ -38,7 +38,7 @@ extension UniversalModelConverter {
 
     static func isResidentTarget(_ target: QuantizationTarget) -> Bool {
         switch target {
-        case .denseBF16, .denseFP16, .affine, .mixed, .mxfp4, .nvfp4, .nf4, .lamqTrellis, .lamqLloydMax:
+        case .denseBF16, .denseFP16, .affine, .mixed, .mxfp4, .nvfp4, .nf4, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax:
             return false
         case .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqMXFP4, .macaqMoEBudget,
              .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .gaugeRoPE, .tucker3dGaugeRoPE:

@@ -583,10 +583,14 @@
 "Unique Positions" = "Unique Positions";
 "Dry Run" = "Dry Run";
 "LAMQ Trellis (rtr / ht)" = "LAMQ Trellis (rtr / ht)";
+"LAMQ Trellis (rtr / ht / rtr0p5)" = "LAMQ Trellis (rtr / ht / rtr0p5)";
 "LAMQ Lloyd-Max (lm)" = "LAMQ Lloyd-Max (lm)";
 "Trellis Variant" = "Trellis Variant";
 "Row Trellis (rtr)" = "Row Trellis (rtr)";
 "Hash Trellis (ht)" = "Hash Trellis (ht)";
+"Row Trellis 0.5-bit (rtr0p5)" = "Row Trellis 0.5-bit (rtr0p5)";
+"0.5-bit (rtr0p5)" = "0.5-bit (rtr0p5)";
+"Sub-1-bit 2D row-trellis (0.5 bpw) with 16-lane Metal GEMV." = "Sub-1-bit 2D row-trellis (0.5 bpw) with 16-lane Metal GEMV.";
 "Quant Plan" = "Quant Plan";
 "Uniform" = "Uniform";
 "KL Knapsack" = "KL Knapsack";

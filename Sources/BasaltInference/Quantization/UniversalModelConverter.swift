@@ -469,7 +469,7 @@ extension UniversalModelConverter {
             let res = try await encodeCalibratedTarget(
                 request: request, workingSource: workingSource, outputURL: outputURL, onProgress: onProgress)
             return EncodedTargetSummary(shards: res.shards, bytesAfter: res.bytesAfter)
-        case .lamqTrellis, .lamqLloydMax:
+        case .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax:
             let res = try await LAMQUniversalConverter.convertDirectory(request: request, sourceURL: workingSource, outputURL: outputURL, onProgress: onProgress)
             return EncodedTargetSummary(shards: res.shards, bytesAfter: res.bytesAfter)
         }

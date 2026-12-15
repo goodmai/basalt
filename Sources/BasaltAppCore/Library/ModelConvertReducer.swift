@@ -40,7 +40,7 @@ public enum ConversionTargetFamily: String, Sendable, CaseIterable, Identifiable
         case .qtipBudget: "QTIP Mixed Budget"
         case .gsqRCO: "GSQ-RCO Mixed"
         case .ggufQ2_0: "GGUF Q2_0 (64-Block 2-Bit)"
-        case .lamqTrellis: "LAMQ Trellis (rtr / ht)"
+        case .lamqTrellis: "LAMQ Trellis (rtr / ht / rtr0p5)"
         case .lamqLloydMax: "LAMQ Lloyd-Max (lm)"
         case .dense: "Dense (BF16 / FP16)"
         case .gaugeRoPE: "GaugeRoPE KV Codec (Weights Unchanged)"
@@ -143,7 +143,9 @@ public struct ConversionDraft: Sendable, Equatable {
         case .ggufQ2_0:
             .ggufQ2_0
         case .lamqTrellis:
-            .lamqTrellis(bits: lamqTrellisVariant.allowedBits.contains(bits) ? bits : 3, variant: lamqTrellisVariant)
+            lamqTrellisVariant == .rtr0p5
+                ? .lamqRowTrellis05
+                : .lamqTrellis(bits: lamqTrellisVariant.allowedBits.contains(bits) ? bits : 3, variant: lamqTrellisVariant)
         case .lamqLloydMax:
             .lamqLloydMax(bits: [4, 5, 6, 8].contains(bits) ? bits : 6)
         case .dense:
