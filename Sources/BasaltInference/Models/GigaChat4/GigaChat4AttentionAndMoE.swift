@@ -39,15 +39,16 @@ package final class GigaChat4MLAAttention: Module {
 
     @ModuleInfo(key: "q_proj") var qProj: Linear?
     @ModuleInfo(key: "q_a_proj") var qAProj: Linear?
-    @ModuleInfo(key: "q_a_layernorm") var qALayerNorm: RMSNorm?
+    @ModuleInfo(key: "q_a_layernorm") var qALayerNorm: GigaChat4Norm?
     @ModuleInfo(key: "q_b_proj") var qBProj: Linear?
     @ModuleInfo(key: "kv_a_proj_with_mqa") var kvAProjWithMqa: Linear
-    @ModuleInfo(key: "kv_a_layernorm") var kvALayerNorm: RMSNorm
+    @ModuleInfo(key: "kv_a_layernorm") var kvALayerNorm: GigaChat4Norm
     @ModuleInfo(key: "embed_q") var embedQ: Module?
     @ModuleInfo(key: "unembed_out") var unembedOut: Module?
     @ModuleInfo(key: "kv_b_proj") var kvBProj: Linear?
     @ModuleInfo(key: "g_proj") var gProj: Linear?
     @ModuleInfo(key: "o_proj") var oProj: Linear
+    @ModuleInfo(key: "indexer") var indexer: DSALightningIndexer?
 
     package init(_ config: GigaChat4Configuration, layerIdx: Int) {
         self.layerIdx = layerIdx
@@ -71,19 +72,35 @@ package final class GigaChat4MLAAttention: Module {
         let bias = config.attentionBias
         if let qLoraRank {
             self._qAProj.wrappedValue = Linear(hidden, qLoraRank, bias: bias)
-            self._qALayerNorm.wrappedValue = RMSNorm(dimensions: qLoraRank, eps: config.rmsNormEps)
+            self._qALayerNorm.wrappedValue = GigaChat4Norm(dimensions: qLoraRank, config: config, scale: config.alphaQ)
             self._qBProj.wrappedValue = Linear(qLoraRank, numHeads * qHeadDim, bias: false)
         } else {
             self._qProj.wrappedValue = Linear(hidden, numHeads * qHeadDim, bias: bias)
         }
         self._kvAProjWithMqa.wrappedValue = Linear(hidden, kvLoraRank + qkRopeHeadDim, bias: bias)
-        self._kvALayerNorm.wrappedValue = RMSNorm(dimensions: kvLoraRank, eps: config.rmsNormEps)
+        self._kvALayerNorm.wrappedValue = GigaChat4Norm(dimensions: kvLoraRank, config: config, scale: config.alphaKV)
         self._embedQ.wrappedValue = BasaltMultiLinear(inputDims: qkNopeHeadDim, outputDims: kvLoraRank, numHeads: numHeads)
         self._unembedOut.wrappedValue = BasaltMultiLinear(inputDims: kvLoraRank, outputDims: vHeadDim, numHeads: numHeads)
         if config.attentionGate {
             self._gProj.wrappedValue = Linear(hidden, numHeads * vHeadDim, bias: false)
         }
         self._oProj.wrappedValue = Linear(numHeads * vHeadDim, hidden, bias: bias)
+        if config.usesDSAIndexer(at: layerIdx), let topK = config.indexTopK {
+            var idxCfg = DSALightningIndexer.Config(
+                indexHeads: config.indexNHeads ?? 64,
+                indexHeadDim: config.indexHeadDim ?? 128,
+                topK: topK,
+                ropeHeadDim: qkRopeHeadDim,
+                useMetal: true
+            )
+            idxCfg.ropeTheta = config.ropeTheta
+            idxCfg.ropeInterleave = false
+            idxCfg.rmsNormEps = config.rmsNormEps
+            idxCfg.useRMSNormForKeys = true
+            idxCfg.maxPositionEmbeddings = config.maxPositionEmbeddings
+            idxCfg.ropeScaling = ropeScaling
+            self._indexer.wrappedValue = DSALightningIndexer(hiddenSize: hidden, qInputDim: qLoraRank, config: idxCfg)
+        }
         self.rope = initializeRope(
             dims: qkRopeHeadDim,
             base: config.ropeTheta,
@@ -119,18 +136,15 @@ package final class GigaChat4MLAAttention: Module {
         probe: (any ForwardProbe)? = nil
     ) -> MLXArray {
         let (batch, length) = (x.dim(0), x.dim(1))
-        let offset = cache?.ropeOffset
-        let (qNope, qPe) = projectQuery(x, batch: batch, length: length, offset: offset)
-        let (kvLatent, kPe) = projectLatentKV(x, batch: batch, length: length, offset: offset)
-        let (latent, pe) = cache?.update(keys: kvLatent, values: kPe) ?? (kvLatent, kPe)
-        var attended = mla.attention(
-            qNope: qNope,
-            qPe: qPe,
-            latent: latent,
-            pe: pe,
-            mask: mask,
-            projections: checkedProjections()
-        )
+        let prevOffset = cache?.offset ?? 0
+        let ropeOffset = cache?.ropeOffset
+        let (qNope, qPe, qLatent) = projectQuery(x, batch: batch, length: length, offset: ropeOffset)
+        let (kvLatent, kPe) = projectLatentKV(x, batch: batch, length: length, offset: ropeOffset)
+        let currentProj = checkedProjections()
+        var attended = attend(GigaChat4AttendContext(
+            qNope: qNope, qPe: qPe, qLatent: qLatent, kvLatent: kvLatent, kPe: kPe,
+            x: x, mask: mask, prevOffset: prevOffset, cache: cache, projections: currentProj
+        ))
         attended = GigaChat4ProbeHelper.applyHeadProbe(attended, layerIdx: layerIdx, heads: numHeads, probe: probe)
         var merged = attended.transposed(0, 2, 1, 3).reshaped(batch, length, -1)
         if let gProj {
@@ -139,23 +153,47 @@ package final class GigaChat4MLAAttention: Module {
         return oProj(merged)
     }
 
+    private func attend(_ ctx: GigaChat4AttendContext) -> MLXArray {
+        if let indexer {
+            let dsaCache = ctx.cache as? DSALatentKVCache
+            let totalLen = (dsaCache?.cachedKIndex?.dim(1) ?? 0) + ctx.x.dim(1)
+            if totalLen > indexer.config.topK {
+                let isCausal: Bool = if case .causal = ctx.mask { true } else { false }
+                let topIdx = indexer.selectTopK(x: ctx.x, qInput: ctx.qLatent, cache: dsaCache, causal: isCausal, qOffset: ctx.prevOffset).indices
+                let (latent, pe) = ctx.cache?.update(keys: ctx.kvLatent, values: ctx.kPe) ?? (ctx.kvLatent, ctx.kPe)
+                let latentOut = DSALightningIndexerMetal.sparseLatentAttention(
+                    DSALightningIndexerMetal.SparseLatentInputs(qAbsorbed: ctx.projections.absorbQuery(ctx.qNope, mla), qPe: ctx.qPe, cKV: latent, kPe: pe, topIndices: topIdx, valueHeadGate: nil),
+                    options: DSALightningIndexerMetal.SparseLatentOptions(scale: mla.scale, causal: isCausal, qOffset: ctx.prevOffset, useMetal: indexer.config.useMetal && !training)
+                )
+                return ctx.projections.unembed(latentOut, mla)
+            }
+            indexer.recordKeysOnly(x: ctx.x, cache: dsaCache, offset: ctx.prevOffset)
+        }
+        let (latent, pe) = ctx.cache?.update(keys: ctx.kvLatent, values: ctx.kPe) ?? (ctx.kvLatent, ctx.kPe)
+        return mla.attention(qNope: ctx.qNope, qPe: ctx.qPe, latent: latent, pe: pe, mask: ctx.mask, projections: ctx.projections)
+    }
+
     private func projectQuery(
         _ x: MLXArray,
         batch: Int,
         length: Int,
         offset: RoPEOffset?
-    ) -> (qNope: MLXArray, qPe: MLXArray) {
+    ) -> (qNope: MLXArray, qPe: MLXArray, qLatent: MLXArray?) {
+        let qLatent: MLXArray?
         let qRaw: MLXArray
         if let qAProj, let qALayerNorm, let qBProj {
-            qRaw = qBProj(qALayerNorm(qAProj(x)))
+            let latent = qALayerNorm(qAProj(x))
+            qLatent = latent
+            qRaw = qBProj(latent)
         } else if let qProj {
+            qLatent = nil
             qRaw = qProj(x)
         } else {
             preconditionFailure("GigaChat4MLAAttention missing query projection")
         }
         let shaped = qRaw.reshaped(batch, length, numHeads, qHeadDim).transposed(0, 2, 1, 3)
         let parts = split(shaped, indices: [qkNopeHeadDim], axis: -1)
-        return (parts[0], applyRotaryPosition(rope, to: parts[1], offset: offset))
+        return (parts[0], applyRotaryPosition(rope, to: parts[1], offset: offset), qLatent)
     }
 
     private func projectLatentKV(
@@ -199,14 +237,26 @@ package final class GigaChat4MLAAttention: Module {
 package final class GigaChat4RMSNormGated: Module {
     @ParameterInfo(key: "weight") var weight: MLXArray
     let eps: Float
+    let useSigmoidGate: Bool
+    let gateScale: Float
 
-    package init(dimensions: Int, eps: Float) {
+    package init(dimensions: Int, eps: Float, useSigmoidGate: Bool = false, gateScale: Float = 1.0) {
         self.eps = eps
+        self.useSigmoidGate = useSigmoidGate
+        self.gateScale = gateScale
         self._weight.wrappedValue = MLXArray.ones([dimensions])
         super.init()
     }
 
     package func callAsFunction(_ hiddenStates: MLXArray, gate: MLXArray? = nil) -> MLXArray {
+        if useSigmoidGate {
+            var y = MLXFast.rmsNorm(hiddenStates.asType(.float32), weight: weight.asType(.float32), eps: eps)
+            if let gate {
+                y = y * sigmoid(gate.asType(.float32))
+            }
+            let cast = y.asType(hiddenStates.dtype)
+            return gateScale == 1.0 ? cast : (cast * gateScale).asType(hiddenStates.dtype)
+        }
         var x = MLXFast.rmsNorm(hiddenStates, weight: weight, eps: eps)
         if let gate {
             x = (silu(gate.asType(.float32)) * x.asType(.float32)).asType(hiddenStates.dtype)
@@ -228,10 +278,12 @@ package final class GigaChat4LinearAttention: Module {
     let convDim: Int
 
     @ModuleInfo(key: "conv1d") var conv1d: Conv1d
-    @ModuleInfo(key: "in_proj_qkv") var inProjQKV: Linear
-    @ModuleInfo(key: "in_proj_z") var inProjZ: Linear
-    @ModuleInfo(key: "in_proj_b") var inProjB: Linear
-    @ModuleInfo(key: "in_proj_a") var inProjA: Linear
+    @ModuleInfo(key: "in_proj_qkv") var inProjQKV: Linear?
+    @ModuleInfo(key: "in_proj_z") var inProjZ: Linear?
+    @ModuleInfo(key: "in_proj_b") var inProjB: Linear?
+    @ModuleInfo(key: "in_proj_a") var inProjA: Linear?
+    @ModuleInfo(key: "in_proj_qkvz") var inProjQKVZ: Linear?
+    @ModuleInfo(key: "in_proj_ba") var inProjBA: Linear?
     @ParameterInfo(key: "dt_bias") var dtBias: MLXArray
     @ParameterInfo(key: "A_log") var aLog: MLXArray
     @ModuleInfo(key: "norm") var norm: GigaChat4RMSNormGated
@@ -250,22 +302,26 @@ package final class GigaChat4LinearAttention: Module {
         self.convDim = keyDim * 2 + valueDim
 
         self._conv1d.wrappedValue = Conv1d(
-            inputChannels: convDim,
-            outputChannels: convDim,
-            kernelSize: convKernelSize,
-            stride: 1,
-            padding: 0,
-            dilation: 1,
-            groups: convDim,
-            bias: false
+            inputChannels: convDim, outputChannels: convDim, kernelSize: convKernelSize,
+            stride: 1, padding: 0, dilation: 1, groups: convDim, bias: false
         )
-        self._inProjQKV.wrappedValue = Linear(hiddenSize, convDim, bias: false)
-        self._inProjZ.wrappedValue = Linear(hiddenSize, valueDim, bias: false)
-        self._inProjB.wrappedValue = Linear(hiddenSize, numVHeads, bias: false)
-        self._inProjA.wrappedValue = Linear(hiddenSize, numVHeads, bias: false)
+        if config.usesFusedLinearProj {
+            self._inProjQKVZ.wrappedValue = Linear(hiddenSize, convDim + valueDim, bias: false)
+            self._inProjBA.wrappedValue = Linear(hiddenSize, numVHeads * 2, bias: false)
+        } else {
+            self._inProjQKV.wrappedValue = Linear(hiddenSize, convDim, bias: false)
+            self._inProjZ.wrappedValue = Linear(hiddenSize, valueDim, bias: false)
+            self._inProjB.wrappedValue = Linear(hiddenSize, numVHeads, bias: false)
+            self._inProjA.wrappedValue = Linear(hiddenSize, numVHeads, bias: false)
+        }
         self._dtBias.wrappedValue = MLXArray.ones([numVHeads], dtype: .float32)
         self._aLog.wrappedValue = log(MLXRandom.uniform(low: 0.01, high: 16, [numVHeads], dtype: .float32))
-        self._norm.wrappedValue = GigaChat4RMSNormGated(dimensions: headVDim, eps: config.rmsNormEps)
+        self._norm.wrappedValue = GigaChat4RMSNormGated(
+            dimensions: headVDim,
+            eps: config.linearAttnONormEps ?? config.rmsNormEps,
+            useSigmoidGate: config.usesLinearSigmoidGate,
+            gateScale: config.linearSigmoidGateScale
+        )
         self._outProj.wrappedValue = Linear(valueDim, hiddenSize, bias: false)
     }
 
@@ -278,46 +334,49 @@ package final class GigaChat4LinearAttention: Module {
         let steps = x.dim(1)
         guard steps > 0 else { return MLXArray.zeros([batch, 0, hiddenSize], dtype: x.dtype) }
         let ssmMask = cache?.makeMask(N: steps)
-        let (convOut, newConvState) = convolveQKV(x, batch: batch, cache: cache, mask: ssmMask)
+        let (qkv, z, b, a) = projectInputs(x, batch: batch, steps: steps)
+        let (convOut, newConvState) = convolveQKV(qkv, batch: batch, cache: cache, mask: ssmMask)
         let (qNormed, kNormed, v) = normalizeQKV(convOut, batch: batch, steps: steps)
         let (out, newRecState) = gatedDeltaUpdate(
-            q: qNormed,
-            k: kNormed,
-            v: v,
-            a: inProjA(x),
-            b: inProjB(x),
-            aLog: aLog,
-            dtBias: dtBias,
-            state: cache?[1],
-            mask: ssmMask,
-            useKernel: !training
+            q: qNormed, k: kNormed, v: v, a: a, b: b, aLog: aLog, dtBias: dtBias,
+            state: cache?[1], mask: ssmMask, useKernel: !training
         )
         if let cache {
             cache[0] = newConvState
             cache[1] = newRecState
             cache.advance(steps)
         }
-        let z = inProjZ(x).reshaped(batch, steps, numVHeads, headVDim)
         var gated = norm(out, gate: z)
         if let probe {
             let perHead = GigaChat4ProbeHelper.applyHeadProbe(
-                gated.transposed(0, 2, 1, 3),
-                layerIdx: layerIdx,
-                heads: numVHeads,
-                probe: probe
+                gated.transposed(0, 2, 1, 3), layerIdx: layerIdx, heads: numVHeads, probe: probe
             )
             gated = perHead.transposed(0, 2, 1, 3)
         }
         return outProj(gated.reshaped(batch, steps, -1))
     }
 
+    private func projectInputs(_ x: MLXArray, batch: Int, steps: Int) -> (qkv: MLXArray, z: MLXArray, b: MLXArray, a: MLXArray) {
+        if let inProjQKVZ, let inProjBA {
+            let vPerK = numVHeads / max(1, numKHeads)
+            let parts = MLX.split(inProjQKVZ(x).reshaped(batch, steps, numKHeads, -1), indices: [headKDim, 2 * headKDim, 2 * headKDim + vPerK * headVDim], axis: -1)
+            let ba = MLX.split(inProjBA(x).reshaped(batch, steps, numKHeads, -1), indices: [vPerK], axis: -1)
+            let mixed = concatenated([parts[0].reshaped(batch, steps, keyDim), parts[1].reshaped(batch, steps, keyDim), parts[2].reshaped(batch, steps, valueDim)], axis: -1)
+            return (mixed, parts[3].reshaped(batch, steps, numVHeads, headVDim), ba[0].reshaped(batch, steps, numVHeads), ba[1].reshaped(batch, steps, numVHeads))
+        }
+        guard let inProjQKV, let inProjZ, let inProjB, let inProjA else {
+            preconditionFailure("GigaChat4LinearAttention missing input projections")
+        }
+        return (inProjQKV(x), inProjZ(x).reshaped(batch, steps, numVHeads, headVDim), inProjB(x), inProjA(x))
+    }
+
     private func convolveQKV(
-        _ x: MLXArray,
+        _ qkvRaw: MLXArray,
         batch: Int,
         cache: ArraysCache?,
         mask: MLXArray?
     ) -> (convOut: MLXArray, newState: MLXArray) {
-        var qkv = inProjQKV(x)
+        var qkv = qkvRaw
         if let mask {
             qkv = MLX.where(mask[.ellipsis, .newAxis], qkv, 0)
         }
@@ -343,184 +402,19 @@ package final class GigaChat4LinearAttention: Module {
 }
 
 package final class GigaChat4MLP: Module, UnaryLayer {
+    let swigluLimit: Float
     @ModuleInfo(key: "gate_proj") var gateProj: Linear
     @ModuleInfo(key: "up_proj") var upProj: Linear
     @ModuleInfo(key: "down_proj") var downProj: Linear
 
-    package init(hiddenSize: Int, intermediateSize: Int, bias: Bool = false) {
+    package init(hiddenSize: Int, intermediateSize: Int, swigluLimit: Float = 0, bias: Bool = false) {
+        self.swigluLimit = swigluLimit
         self._gateProj.wrappedValue = Linear(hiddenSize, intermediateSize, bias: bias)
         self._upProj.wrappedValue = Linear(hiddenSize, intermediateSize, bias: bias)
         self._downProj.wrappedValue = Linear(intermediateSize, hiddenSize, bias: bias)
     }
 
     package func callAsFunction(_ x: MLXArray) -> MLXArray {
-        downProj(silu(gateProj(x)) * upProj(x))
-    }
-}
-
-package enum GigaChat4Router {
-    package struct Config: Sendable, Equatable {
-        package let topK: Int
-        package let nGroup: Int
-        package let topkGroup: Int
-        package let normTopkProb: Bool
-        package let routedScalingFactor: Float
-        package let scoringFunc: String
-
-        package init(_ config: GigaChat4Configuration) {
-            self.topK = config.numExpertsPerTok
-            self.nGroup = config.nGroup ?? 1
-            self.topkGroup = config.topkGroup ?? 1
-            self.normTopkProb = config.normTopkProb
-            self.routedScalingFactor = config.routedScalingFactor
-            self.scoringFunc = config.scoringFunc
-        }
-    }
-
-    package static func route(
-        logits: MLXArray,
-        expertBias: MLXArray?,
-        config: Config,
-        expertMask: MLXArray? = nil
-    ) -> FusedMoERouterOutput {
-        let k = min(max(1, config.topK), max(1, logits.dim(-1)))
-        if config.scoringFunc == "softmax",
-           expertBias == nil,
-           expertMask == nil,
-           config.nGroup <= 1 || config.nGroup <= config.topkGroup,
-           FusedMoERouterKernel.supports(logits, k: k)
-        {
-            return FusedMoERouterKernel.routeScaledSoftmax(
-                logits, k: k, normTopkProb: config.normTopkProb, scale: config.routedScalingFactor
-            )
-        }
-        let z = logits.asType(.float32)
-        var safeZ = MLX.where(isNaN(z), MLXArray(-Float.infinity, dtype: .float32), z)
-        if config.scoringFunc == "softmax" {
-            if let expertMask {
-                safeZ = MLX.where(expertMask .> 0, safeZ, MLXArray(-Float.infinity, dtype: .float32))
-            }
-            let scores = FusedMoERouterKernel.safeSoftmax(safeZ)
-            return selectTopK(scores: scores, expertBias: expertBias, config: config, k: k, expertMask: expertMask)
-        }
-        let scores = sigmoid(safeZ)
-        return selectTopK(scores: scores, expertBias: expertBias, config: config, k: k, expertMask: expertMask)
-    }
-
-    private static func selectTopK(
-        scores rawScores: MLXArray,
-        expertBias: MLXArray?,
-        config: Config,
-        k: Int,
-        expertMask: MLXArray?
-    ) -> FusedMoERouterOutput {
-        var scores = rawScores
-        var choice = expertBias.map { scores + sanitizedBias($0) } ?? scores
-        if let expertMask {
-            let keep = expertMask .> 0
-            scores = MLX.where(keep, scores, MLXArray(Float(0), dtype: .float32))
-            choice = MLX.where(keep, choice, MLXArray(-Float.infinity, dtype: .float32))
-        }
-        if config.nGroup > 1, config.nGroup > config.topkGroup {
-            choice = maskInactiveGroups(choice, nGroup: config.nGroup, topkGroup: config.topkGroup)
-        }
-        let indices = stopGradient(argSort(-choice, axis: -1)[.ellipsis, ..<k]).asType(.int32)
-        var selected = takeAlong(scores, indices, axis: -1)
-        if config.normTopkProb {
-            let denom = selected.sum(axis: -1, keepDims: true) + MLXArray(Float(1e-20), dtype: .float32)
-            selected = selected / denom
-        }
-        let weighted = config.routedScalingFactor == 1.0 ? selected : (selected * config.routedScalingFactor)
-        return FusedMoERouterOutput(indices: indices, weights: weighted)
-    }
-
-    private static func maskInactiveGroups(_ choice: MLXArray, nGroup: Int, topkGroup: Int) -> MLXArray {
-        let experts = choice.dim(-1)
-        let perGroup = experts / max(1, nGroup)
-        let prefix = Array(choice.shape.dropLast())
-        let grouped = choice.reshaped(prefix + [nGroup, perGroup])
-        let groupScores = MLX.top(grouped, k: min(2, perGroup), axis: -1).sum(axis: -1, keepDims: true)
-        let dropCount = nGroup - topkGroup
-        let dropIdx = stopGradient(argPartition(groupScores, kth: dropCount - 1, axis: -2)[.ellipsis, ..<dropCount, 0...])
-        let expandedDrop = broadcast(dropIdx, to: prefix + [dropCount, perGroup])
-        let masked = putAlong(grouped, expandedDrop, values: MLXArray(-Float.infinity, dtype: grouped.dtype), axis: -2)
-        return masked.reshaped(choice.shape)
-    }
-
-    private static func sanitizedBias(_ expertBias: MLXArray) -> MLXArray {
-        let bias = expertBias.asType(.float32)
-        return MLX.where(isFinite(bias), bias, MLXArray(Float(0), dtype: .float32))
-    }
-}
-
-package final class GigaChat4MoEGate: Module {
-    let routerConfig: GigaChat4Router.Config
-
-    @ParameterInfo(key: "weight") var weight: MLXArray
-    @ParameterInfo(key: "e_score_correction_bias") var eScoreCorrectionBias: MLXArray?
-
-    package init(_ config: GigaChat4Configuration) {
-        self.routerConfig = GigaChat4Router.Config(config)
-        self._weight.wrappedValue = MLXRandom.normal([config.nRoutedExperts, config.hiddenSize], dtype: .float32) * Float(0.02)
-        if config.usesExpertBias {
-            self._eScoreCorrectionBias.wrappedValue = MLXArray.zeros([config.nRoutedExperts], dtype: .float32)
-        }
-    }
-
-    package func callAsFunction(
-        _ x: MLXArray,
-        layerIdx: Int = 0,
-        probe: (any ForwardProbe)? = nil
-    ) -> FusedMoERouterOutput {
-        let logits = matmul(x.asType(.float32), weight.asType(.float32).T)
-        probe?.routerLogits(layer: layerIdx, logits)
-        let routed = GigaChat4Router.route(
-            logits: logits,
-            expertBias: eScoreCorrectionBias,
-            config: routerConfig,
-            expertMask: probe?.expertMask(layer: layerIdx)
-        )
-        probe?.routerTopK(layer: layerIdx, indices: routed.indices, gates: routed.weights)
-        return routed
-    }
-}
-
-package final class GigaChat4SparseMoE: Module, UnaryLayer {
-    let layerIdx: Int
-
-    @ModuleInfo(key: "gate") var gate: GigaChat4MoEGate
-    @ModuleInfo(key: "switch_mlp") var switchMLP: SwitchGLU
-    @ModuleInfo(key: "shared_experts") var sharedExperts: GigaChat4MLP?
-
-    package init(_ config: GigaChat4Configuration, layerIdx: Int = 0) {
-        self.layerIdx = layerIdx
-        self._gate.wrappedValue = GigaChat4MoEGate(config)
-        self._switchMLP.wrappedValue = SwitchGLU(
-            inputDims: config.hiddenSize,
-            hiddenDims: config.moeIntermediateSize,
-            numExperts: config.nRoutedExperts
-        )
-        if config.nSharedExperts > 0 {
-            self._sharedExperts.wrappedValue = GigaChat4MLP(
-                hiddenSize: config.hiddenSize,
-                intermediateSize: config.resolvedSharedExpertIntermediateSize
-            )
-        }
-    }
-
-    package func callAsFunction(_ x: MLXArray) -> MLXArray {
-        callAsFunction(x, probe: nil)
-    }
-
-    package func callAsFunction(_ x: MLXArray, probe: (any ForwardProbe)?) -> MLXArray {
-        let routed = gate(x, layerIdx: layerIdx, probe: probe)
-        let expertOut = switchMLP(x, routed.indices)
-        var out = (expertOut.asType(.float32) * routed.weights.expandedDimensions(axis: -1))
-            .sum(axis: -2)
-            .asType(x.dtype)
-        if let sharedExperts {
-            out = out + sharedExperts(x)
-        }
-        return out
+        downProj(GigaChat4Activation.clampedSwiGLU(gate: gateProj(x), up: upProj(x), limit: swigluLimit))
     }
 }

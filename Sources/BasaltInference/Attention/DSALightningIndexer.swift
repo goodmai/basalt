@@ -13,6 +13,9 @@ package final class DSALightningIndexer: Module {
         package var ropeInterleave: Bool
         package var rmsNormEps: Float
         package var useMetal: Bool
+        package var useRMSNormForKeys: Bool
+        package var maxPositionEmbeddings: Int
+        package var ropeScaling: [String: StringOrNumber]?
 
         package init(
             indexHeads: Int,
@@ -29,6 +32,9 @@ package final class DSALightningIndexer: Module {
             self.ropeInterleave = false
             self.rmsNormEps = 1e-6
             self.useMetal = useMetal
+            self.useRMSNormForKeys = false
+            self.maxPositionEmbeddings = 131_072
+            self.ropeScaling = nil
         }
     }
 
@@ -38,7 +44,7 @@ package final class DSALightningIndexer: Module {
 
     @ModuleInfo(key: "wq_b") package var wqB: Linear
     @ModuleInfo(key: "wk") package var wk: Linear
-    @ModuleInfo(key: "k_norm") package var kNorm: LayerNorm
+    @ModuleInfo(key: "k_norm") package var kNorm: Module
     @ModuleInfo(key: "weights_proj") package var weightsProj: Linear
 
     package init(hiddenSize: Int, qInputDim: Int? = nil, config: Config) {
@@ -47,15 +53,17 @@ package final class DSALightningIndexer: Module {
         let qDim = qInputDim ?? hiddenSize
         self._wqB.wrappedValue = Linear(qDim, config.indexHeads * config.indexHeadDim, bias: false)
         self._wk.wrappedValue = Linear(hiddenSize, config.indexHeadDim, bias: false)
-        self._kNorm.wrappedValue = LayerNorm(dimensions: config.indexHeadDim, eps: config.rmsNormEps)
+        self._kNorm.wrappedValue = config.useRMSNormForKeys
+            ? RMSNorm(dimensions: config.indexHeadDim, eps: config.rmsNormEps)
+            : LayerNorm(dimensions: config.indexHeadDim, eps: config.rmsNormEps)
         self._weightsProj.wrappedValue = Linear(hiddenSize, config.indexHeads, bias: false)
         if config.ropeHeadDim > 0 {
             self.rope = initializeRope(
                 dims: config.ropeHeadDim,
                 base: config.ropeTheta,
                 traditional: config.ropeInterleave,
-                scalingConfig: nil,
-                maxPositionEmbeddings: 131_072)
+                scalingConfig: config.ropeScaling,
+                maxPositionEmbeddings: config.maxPositionEmbeddings)
         } else {
             self.rope = nil
         }
@@ -86,6 +94,19 @@ package final class DSALightningIndexer: Module {
         return (indices, scores)
     }
 
+    package func recordKeysOnly(
+        x: MLXArray,
+        cache: DSALatentKVCache?,
+        offset: Int
+    ) {
+        let batch = x.dim(0)
+        let length = x.dim(1)
+        let ropeOffset: RoPEOffset? = offset > 0 ? .scalar(offset) : nil
+        let rawK = (kNorm as? any UnaryLayer)?(wk(x)) ?? wk(x)
+        let (_, kRot) = applyIndexerRoPE(q: MLXArray.zeros([batch, length, 1, config.indexHeadDim], dtype: rawK.dtype), k: rawK, offset: ropeOffset)
+        _ = cache?.updateIndexerKeys(kRot)
+    }
+
     package func projectInputs(
         x: MLXArray,
         qInput: MLXArray? = nil,
@@ -94,7 +115,7 @@ package final class DSALightningIndexer: Module {
         offset: RoPEOffset?
     ) -> (q: MLXArray, k: MLXArray, weights: MLXArray) {
         let rawQ = wqB(qInput ?? x).reshaped(batch, length, config.indexHeads, config.indexHeadDim)
-        let rawK = kNorm(wk(x))
+        let rawK = (kNorm as? any UnaryLayer)?(wk(x)) ?? wk(x)
         let (qRot, kRot) = applyIndexerRoPE(q: rawQ, k: rawK, offset: offset)
         let weights = weightsProj(x).asType(.float32) * weightScale
         return (qRot, kRot, weights)

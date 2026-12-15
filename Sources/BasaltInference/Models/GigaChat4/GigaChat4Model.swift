@@ -8,16 +8,20 @@ import MLXNN
 package final class GigaChat4DecoderLayer: Module {
     let layerIdx: Int
     let isFullAttention: Bool
+    let usePre: Bool
 
     @ModuleInfo(key: "self_attn") var selfAttn: GigaChat4MLAAttention?
     @ModuleInfo(key: "linear_attn") var linearAttn: GigaChat4LinearAttention?
     @ModuleInfo(key: "mlp") var mlp: Module
-    @ModuleInfo(key: "input_layernorm") var inputLayerNorm: RMSNorm
-    @ModuleInfo(key: "post_attention_layernorm") var postAttentionLayerNorm: RMSNorm
+    @ModuleInfo(key: "input_layernorm") var inputLayerNorm: GigaChat4Norm
+    @ModuleInfo(key: "post_self_attn_layernorm") var postSelfAttnLayerNorm: GigaChat4Norm?
+    @ModuleInfo(key: "post_attention_layernorm") var postAttentionLayerNorm: GigaChat4Norm
+    @ModuleInfo(key: "post_feedforward_layernorm") var postFeedforwardLayerNorm: GigaChat4Norm?
 
     package init(_ config: GigaChat4Configuration, layerIdx: Int) {
         self.layerIdx = layerIdx
         self.isFullAttention = config.layerKind(at: layerIdx) == .fullAttention
+        self.usePre = config.usesPreNorm
         if isFullAttention {
             self._selfAttn.wrappedValue = GigaChat4MLAAttention(config, layerIdx: layerIdx)
         } else {
@@ -26,10 +30,18 @@ package final class GigaChat4DecoderLayer: Module {
         if config.isMoELayer(layerIdx) {
             self._mlp.wrappedValue = GigaChat4SparseMoE(config, layerIdx: layerIdx)
         } else {
-            self._mlp.wrappedValue = GigaChat4MLP(hiddenSize: config.hiddenSize, intermediateSize: config.intermediateSize)
+            self._mlp.wrappedValue = GigaChat4MLP(
+                hiddenSize: config.hiddenSize,
+                intermediateSize: config.intermediateSize,
+                swigluLimit: config.swigluLimit
+            )
         }
-        self._inputLayerNorm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
-        self._postAttentionLayerNorm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
+        self._inputLayerNorm.wrappedValue = GigaChat4Norm(dimensions: config.hiddenSize, config: config)
+        self._postAttentionLayerNorm.wrappedValue = GigaChat4Norm(dimensions: config.hiddenSize, config: config)
+        if config.usesPostNorm {
+            self._postSelfAttnLayerNorm.wrappedValue = GigaChat4Norm(dimensions: config.hiddenSize, config: config)
+            self._postFeedforwardLayerNorm.wrappedValue = GigaChat4Norm(dimensions: config.hiddenSize, config: config)
+        }
     }
 
     package func callAsFunction(
@@ -38,33 +50,46 @@ package final class GigaChat4DecoderLayer: Module {
         cache: KVCache?,
         probe: (any ForwardProbe)? = nil
     ) -> MLXArray {
-        let normedInput = inputLayerNorm(x)
-        let attnOut: MLXArray
+        let attnIn = usePre ? inputLayerNorm(x) : x
+        var attnOut: MLXArray
         if let selfAttn {
-            attnOut = selfAttn(normedInput, mask: mask, cache: cache, probe: probe)
+            attnOut = selfAttn(attnIn, mask: mask, cache: cache, probe: probe)
         } else if let linearAttn {
-            attnOut = linearAttn(normedInput, cache: cache as? ArraysCache, probe: probe)
+            attnOut = linearAttn(attnIn, cache: cache as? ArraysCache, probe: probe)
         } else {
             preconditionFailure("GigaChat4DecoderLayer missing attention module")
         }
-        let hidden = x + attnOut
-        let normedPost = postAttentionLayerNorm(hidden)
-        let mlpOut: MLXArray
+        if let postSelfAttnLayerNorm {
+            attnOut = postSelfAttnLayerNorm(attnOut)
+        }
+        var hidden = x + attnOut
+        if !usePre {
+            hidden = inputLayerNorm(hidden)
+        }
+        let mlpIn = usePre ? postAttentionLayerNorm(hidden) : hidden
+        var mlpOut: MLXArray
         if let moe = mlp as? GigaChat4SparseMoE {
-            mlpOut = moe(normedPost, probe: probe)
+            mlpOut = moe(mlpIn, probe: probe)
         } else if let dense = mlp as? GigaChat4MLP {
-            mlpOut = dense(normedPost)
+            mlpOut = dense(mlpIn)
         } else {
             preconditionFailure("GigaChat4DecoderLayer missing MLP module")
         }
-        return hidden + mlpOut
+        if let postFeedforwardLayerNorm {
+            mlpOut = postFeedforwardLayerNorm(mlpOut)
+        }
+        var out = hidden + mlpOut
+        if !usePre {
+            out = postAttentionLayerNorm(out)
+        }
+        return out
     }
 }
 
 public final class GigaChat4ModelInner: Module {
     @ModuleInfo(key: "embed_tokens") public var embedTokens: Embedding
     @ModuleInfo(key: "layers") var layers: [GigaChat4DecoderLayer]
-    @ModuleInfo(key: "norm") var norm: RMSNorm
+    @ModuleInfo(key: "norm") var norm: GigaChat4Norm
 
     let firstFullAttentionIndex: Int?
 
@@ -72,7 +97,7 @@ public final class GigaChat4ModelInner: Module {
         self._embedTokens.wrappedValue = Embedding(embeddingCount: config.vocabSize, dimensions: config.hiddenSize)
         let builtLayers = (0 ..< config.numHiddenLayers).map { GigaChat4DecoderLayer(config, layerIdx: $0) }
         self._layers.wrappedValue = builtLayers
-        self._norm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
+        self._norm.wrappedValue = GigaChat4Norm(dimensions: config.hiddenSize, config: config)
         self.firstFullAttentionIndex = builtLayers.firstIndex(where: \.isFullAttention)
     }
 
@@ -137,10 +162,11 @@ public final class GigaChat4Model: Module, LLMModel, KVCacheDimensionProvider, B
     }
 
     public func projectLogits(_ hidden: MLXArray) -> MLXArray {
-        if let lmHead {
-            return lmHead(hidden)
+        let logits = lmHead.map { $0(hidden) } ?? model.embedTokens.asLinear(hidden)
+        guard let cap = configuration.finalLogitSoftcapping, cap > 0 else {
+            return logits
         }
-        return model.embedTokens.asLinear(hidden)
+        return (tanh(logits.asType(.float32) / cap) * cap).asType(logits.dtype)
     }
 
     public func forwardHiddenAndLogits(
@@ -183,8 +209,10 @@ public final class GigaChat4Model: Module, LLMModel, KVCacheDimensionProvider, B
     }
 
     public func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {
-        try model.layers.map { layer in
-            layer.isFullAttention ? try makeAttentionKVCache(parameters: parameters) : ArraysCache(size: 2)
+        try model.layers.enumerated().map { index, layer in
+            guard layer.isFullAttention else { return ArraysCache(size: 2) }
+            if configuration.usesDSAIndexer(at: index) { return DSALatentKVCache() }
+            return try makeAttentionKVCache(parameters: parameters)
         }
     }
 
@@ -199,7 +227,10 @@ public final class GigaChat4Model: Module, LLMModel, KVCacheDimensionProvider, B
     }
 
     public static func isProtectedFromQuantization(_ path: String) -> Bool {
-        if path == "lm_head" || path.hasPrefix("lm_head.") || path.contains(".conv1d") {
+        if path == "lm_head" || path.hasPrefix("lm_head.")
+            || path.contains(".conv1d")
+            || path.contains(".gate_up_projection")
+            || path.contains(".gate_down_projection") {
             return true
         }
         return !WeightConverter.isLinearPath(path + ".weight")
@@ -318,6 +349,7 @@ enum GigaChat4Checkpoint {
         } else {
             out = out.replacingOccurrences(of: ".attention.", with: ".self_attn.")
                 .replacingOccurrences(of: ".self_attn.dense.", with: ".self_attn.o_proj.")
+                .replacingOccurrences(of: ".self_attn.gate_proj.", with: ".self_attn.g_proj.")
         }
         return out
     }
