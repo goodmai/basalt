@@ -7,21 +7,43 @@ public struct ExpertCacheStats: Sendable, Equatable, Codable {
     public var warmed = 0
     public var prefetched = 0
     public var prefetchHits = 0
+    public var ramHits = 0
+    public var ramPromotions = 0
+    public var ramDemotions = 0
     public var bytesRead = ByteCount.zero
 
     public init() {}
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        hits = try c.decodeIfPresent(Int.self, forKey: .hits) ?? 0
+        misses = try c.decodeIfPresent(Int.self, forKey: .misses) ?? 0
+        evictions = try c.decodeIfPresent(Int.self, forKey: .evictions) ?? 0
+        warmed = try c.decodeIfPresent(Int.self, forKey: .warmed) ?? 0
+        prefetched = try c.decodeIfPresent(Int.self, forKey: .prefetched) ?? 0
+        prefetchHits = try c.decodeIfPresent(Int.self, forKey: .prefetchHits) ?? 0
+        ramHits = try c.decodeIfPresent(Int.self, forKey: .ramHits) ?? 0
+        ramPromotions = try c.decodeIfPresent(Int.self, forKey: .ramPromotions) ?? 0
+        ramDemotions = try c.decodeIfPresent(Int.self, forKey: .ramDemotions) ?? 0
+        bytesRead = try c.decodeIfPresent(ByteCount.self, forKey: .bytesRead) ?? .zero
+    }
 
     public var hitRate: Double { hits + misses > 0 ? Double(hits) / Double(hits + misses) : 0 }
     public var prefetchHitRate: Double { prefetched > 0 ? Double(prefetchHits) / Double(prefetched) : 0 }
 
     public var summary: String {
-        let base = String(
+        var text = String(
             format: "hit rate %.1f%% (%d hits, %d misses, %d evictions, %@ read)",
             hitRate * 100, hits, misses, evictions, formatRAMBytes(bytesRead.rawValue))
-        guard warmed > 0 || prefetched > 0 else { return base }
-        return String(
-            format: "%@, warmed %d, prefetch %d/%d (%.1f%%)",
-            base, warmed, prefetchHits, prefetched, prefetchHitRate * 100)
+        if warmed > 0 || prefetched > 0 {
+            text = String(
+                format: "%@, warmed %d, prefetch %d/%d (%.1f%%)",
+                text, warmed, prefetchHits, prefetched, prefetchHitRate * 100)
+        }
+        if ramHits > 0 || ramPromotions > 0 || ramDemotions > 0 {
+            text += ", ram \(ramHits) hits (\(ramPromotions) up/\(ramDemotions) down)"
+        }
+        return text
     }
 }
 

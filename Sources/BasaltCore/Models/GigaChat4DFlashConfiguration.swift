@@ -69,6 +69,11 @@ public struct GigaChat4DFlashConfig: Codable, Sendable, Equatable {
     public var rmsNormEps: Float? = nil
     public var ropeTheta: Float? = nil
     public var maskTokenId: Int = 0
+    public var convKernelSize: Int? = nil
+    public var convGroupSize: Int? = nil
+    public var selectorRank: Int? = nil
+    public var selectorTopK: Int? = nil
+    public var finalLogitSoftcapping: Float? = nil
 
     enum CodingKeys: String, CodingKey {
         case numDraftLayers = "num_draft_layers"
@@ -85,6 +90,11 @@ public struct GigaChat4DFlashConfig: Codable, Sendable, Equatable {
         case rmsNormEps = "rms_norm_eps"
         case ropeTheta = "rope_theta"
         case maskTokenId = "mask_token_id"
+        case convKernelSize = "conv_kernel_size"
+        case convGroupSize = "conv_group_size"
+        case selectorRank = "selector_rank"
+        case selectorTopK = "selector_top_k"
+        case finalLogitSoftcapping = "final_logit_softcapping"
     }
 
     public init(_ configure: (inout Self) -> Void = { _ in }) {
@@ -123,6 +133,11 @@ public struct GigaChat4DFlashConfig: Codable, Sendable, Equatable {
         rmsNormEps = try c.decodeIfPresent(Float.self, forKey: .rmsNormEps)
         ropeTheta = try c.decodeIfPresent(Float.self, forKey: .ropeTheta)
         maskTokenId = try c.decodeIfPresent(Int.self, forKey: .maskTokenId) ?? 0
+        convKernelSize = try c.decodeIfPresent(Int.self, forKey: .convKernelSize)
+        convGroupSize = try c.decodeIfPresent(Int.self, forKey: .convGroupSize)
+        selectorRank = try c.decodeIfPresent(Int.self, forKey: .selectorRank)
+        selectorTopK = try c.decodeIfPresent(Int.self, forKey: .selectorTopK)
+        finalLogitSoftcapping = try c.decodeIfPresent(Float.self, forKey: .finalLogitSoftcapping)
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -138,6 +153,11 @@ public struct GigaChat4DFlashConfig: Codable, Sendable, Equatable {
         try c.encodeIfPresent(rmsNormEps, forKey: .rmsNormEps)
         try c.encodeIfPresent(ropeTheta, forKey: .ropeTheta)
         try c.encode(maskTokenId, forKey: .maskTokenId)
+        try c.encodeIfPresent(convKernelSize, forKey: .convKernelSize)
+        try c.encodeIfPresent(convGroupSize, forKey: .convGroupSize)
+        try c.encodeIfPresent(selectorRank, forKey: .selectorRank)
+        try c.encodeIfPresent(selectorTopK, forKey: .selectorTopK)
+        try c.encodeIfPresent(finalLogitSoftcapping, forKey: .finalLogitSoftcapping)
     }
 
     public var numLayers: Int {

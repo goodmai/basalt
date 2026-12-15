@@ -56,6 +56,18 @@ struct ExpertStreamingOptions: ParsableArguments {
     )
     var tailSkip: Double?
 
+    @Option(
+        name: .customLong("expert-ram-tier-gb"),
+        help: "With --expert-streaming: host RAM warm-slab size in GiB before spilling to SSD pread (0 disables)"
+    )
+    var ramTierGB: Double?
+
+    @Option(
+        name: .customLong("expert-prefetch-depth"),
+        help: "With --expert-streaming: lookahead prefetch depth across upcoming MoE layers (1...4)"
+    )
+    var prefetchDepth: Int?
+
     @Flag(
         name: .customLong("no-wire-arena"),
         help: "Disable mlock wiring of hot expert arena slot buffers on 64 GB+ systems (#639)"
@@ -68,7 +80,8 @@ struct ExpertStreamingOptions: ParsableArguments {
             routePrior: routePrior ?? 0,
             routeMargin: routeMargin,
             prefetchSteeredRouting: psr,
-            tailSkipThreshold: tailSkip
+            tailSkipThreshold: tailSkip,
+            prefetchDepth: prefetchDepth ?? 1
         )
         guard enabled, !disabled else { return nil }
         var config = ExpertStreaming(
@@ -77,6 +90,7 @@ struct ExpertStreamingOptions: ParsableArguments {
             residentFraction: residentFraction,
             evictionPolicy: resolvedPolicy
         )
+        config.ramTierBytes = ramTierGB.map { ByteCount(Int64($0 * 1_073_741_824)) }
         config.routingSteering = steering
         return config
     }
@@ -116,16 +130,22 @@ struct ExpertStreamingOptions: ParsableArguments {
     }
 
     private func validateRoutingOptions() throws {
-        if routePrior != nil || routeMargin != nil || psr || tailSkip != nil {
+        if routePrior != nil || routeMargin != nil || psr || tailSkip != nil || ramTierGB != nil || prefetchDepth != nil {
             guard enabled, !disabled else {
-                throw ValidationError("--expert-route-prior/--expert-route-margin/--expert-psr/--expert-tail-skip need --expert-streaming")
+                throw ValidationError("--expert-ram-tier-gb/--expert-prefetch-depth/--expert-route-prior/--expert-route-margin/--expert-psr/--expert-tail-skip need --expert-streaming")
+            }
+        }
+        if let ramTierGB {
+            guard ramTierGB > 0, ramTierGB <= 65_536, ramTierGB.isFinite else {
+                throw ValidationError("--expert-ram-tier-gb must be in (0, 65536], got \(ramTierGB)")
             }
         }
         let steering = ExpertRouteSteering(
             routePrior: routePrior ?? 0,
             routeMargin: routeMargin,
             prefetchSteeredRouting: psr,
-            tailSkipThreshold: tailSkip
+            tailSkipThreshold: tailSkip,
+            prefetchDepth: prefetchDepth ?? 1
         )
         do { try steering.validate() } catch {
             throw ValidationError(error.localizedDescription)

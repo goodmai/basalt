@@ -24,11 +24,13 @@ extension ComposeSpec {
         public var mtpDraftExperts: Int?
         public var expertStreaming = false
         public var expertCacheGB: Double?
+        public var expertRamTierGB: Double?
         public var expertEvictionPolicy: String?
         public var expertRoutePrior: Double?
         public var expertRouteMargin: Double?
         public var expertPsr = false
         public var expertTailSkip: Double?
+        public var expertPrefetchDepth: Int?
         public var expertRoutingTelemetry = false
         public var kvHeadSplit: Double?
         public var questTopK: Int?
@@ -101,32 +103,8 @@ extension ComposeSpec {
         if let k = experimental.mtpDraftExperts, k < 1 {
             issues.append(Issue("experimental.mtp_draft_experts", "must be at least 1"))
         }
-        appendExpertRoutingIssues(into: &issues)
+        experimental.appendExpertRoutingIssues(into: &issues)
         return issues
-    }
-
-    private func appendExpertRoutingIssues(into issues: inout [Issue]) {
-        if let policy = experimental.expertEvictionPolicy,
-           ExpertEvictionPolicy(rawValue: policy.lowercased()) == nil {
-            issues.append(Issue("experimental.expert_eviction_policy", "must be one of \(ExpertEvictionPolicy.allCases.map(\.rawValue).joined(separator: ", "))"))
-        }
-        let hasRoutingTuning = experimental.expertEvictionPolicy != nil
-            || experimental.expertRoutePrior != nil
-            || experimental.expertRouteMargin != nil
-            || experimental.expertPsr
-            || experimental.expertTailSkip != nil
-        if hasRoutingTuning && !experimental.expertStreaming {
-            issues.append(Issue("experimental.expert_streaming", "expert eviction/routing options need experimental.expert_streaming: true"))
-        }
-        let steering = ExpertRouteSteering(
-            routePrior: experimental.expertRoutePrior ?? 0,
-            routeMargin: experimental.expertRouteMargin,
-            prefetchSteeredRouting: experimental.expertPsr,
-            tailSkipThreshold: experimental.expertTailSkip
-        )
-        do { try steering.validate() } catch {
-            issues.append(Issue("experimental.expert_route_prior", error.localizedDescription))
-        }
     }
 
     var imageTokenBudgetIssues: [Issue] {
@@ -196,10 +174,12 @@ extension ComposeSpec {
             arguments += ["--experimental-reasoning-repetition-penalty", String(penalty)]
         }
         if let cacheGB = experimental.expertCacheGB { arguments += ["--expert-cache-gb", String(cacheGB)] }
+        if let ramGB = experimental.expertRamTierGB { arguments += ["--expert-ram-tier-gb", String(ramGB)] }
         if let policy = experimental.expertEvictionPolicy { arguments += ["--expert-eviction-policy", policy] }
         if let prior = experimental.expertRoutePrior { arguments += ["--expert-route-prior", String(prior)] }
         if let margin = experimental.expertRouteMargin { arguments += ["--expert-route-margin", String(margin)] }
         if let tailSkip = experimental.expertTailSkip { arguments += ["--expert-tail-skip", String(tailSkip)] }
+        if let depth = experimental.expertPrefetchDepth { arguments += ["--expert-prefetch-depth", String(depth)] }
         if let split = experimental.kvHeadSplit { arguments += ["--kv-head-split", String(split)] }
         if let topK = experimental.questTopK { arguments += ["--quest-top-k", String(topK)] }
         if let factor = experimental.ropeYarn { arguments += ["--rope-yarn", String(factor)] }
@@ -247,11 +227,13 @@ extension ComposeSpec {
             (experimental.reasoningRepetitionPenalty != next.experimental.reasoningRepetitionPenalty, "experimental.reasoning_repetition_penalty is bound to the engine configuration at start"),
             (experimental.expertStreaming != next.experimental.expertStreaming
                 || experimental.expertCacheGB != next.experimental.expertCacheGB
+                || experimental.expertRamTierGB != next.experimental.expertRamTierGB
                 || experimental.expertEvictionPolicy != next.experimental.expertEvictionPolicy
                 || experimental.expertRoutePrior != next.experimental.expertRoutePrior
                 || experimental.expertRouteMargin != next.experimental.expertRouteMargin
                 || experimental.expertPsr != next.experimental.expertPsr
-                || experimental.expertTailSkip != next.experimental.expertTailSkip,
+                || experimental.expertTailSkip != next.experimental.expertTailSkip
+                || experimental.expertPrefetchDepth != next.experimental.expertPrefetchDepth,
              "experimental.expert_streaming is bound to the engine configuration at start"),
             (experimental.expertRoutingTelemetry != next.experimental.expertRoutingTelemetry,
              "experimental.expert_routing_telemetry is bound to the model load at start"),
@@ -262,5 +244,37 @@ extension ComposeSpec {
             (mcp != next.mcp, "mcp options are bound to the server transport at start"),
         ]
         return checks.first(where: \.0)?.1
+    }
+}
+
+private extension ComposeSpec.Experimental {
+    func appendExpertRoutingIssues(into issues: inout [ComposeSpec.Issue]) {
+        if let policy = expertEvictionPolicy,
+           ExpertEvictionPolicy(rawValue: policy.lowercased()) == nil {
+            issues.append(ComposeSpec.Issue("experimental.expert_eviction_policy", "must be one of \(ExpertEvictionPolicy.allCases.map(\.rawValue).joined(separator: ", "))"))
+        }
+        if let ramGB = expertRamTierGB, !(ramGB.isFinite && ramGB > 0 && ramGB <= 65_536) {
+            issues.append(ComposeSpec.Issue("experimental.expert_ram_tier_gb", "must be in (0, 65536]"))
+        }
+        let hasRoutingTuning = expertEvictionPolicy != nil
+            || expertRamTierGB != nil
+            || expertRoutePrior != nil
+            || expertRouteMargin != nil
+            || expertPsr
+            || expertTailSkip != nil
+            || expertPrefetchDepth != nil
+        if hasRoutingTuning && !expertStreaming {
+            issues.append(ComposeSpec.Issue("experimental.expert_streaming", "expert eviction/routing options need experimental.expert_streaming: true"))
+        }
+        let steering = ExpertRouteSteering(
+            routePrior: expertRoutePrior ?? 0,
+            routeMargin: expertRouteMargin,
+            prefetchSteeredRouting: expertPsr,
+            tailSkipThreshold: expertTailSkip,
+            prefetchDepth: expertPrefetchDepth ?? 1
+        )
+        do { try steering.validate() } catch {
+            issues.append(ComposeSpec.Issue("experimental.expert_route_prior", error.localizedDescription))
+        }
     }
 }

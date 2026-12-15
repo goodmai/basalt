@@ -147,6 +147,7 @@ extension ExpertStore {
         gpuSlotMaps.invalidateAll()
         cacheMaskBank.invalidateAll()
         optimisticTracker.reset()
+        rebuildRAMTiers()
     }
 
     func readBias(module: Int) -> MLXArray? {

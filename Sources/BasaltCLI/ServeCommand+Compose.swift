@@ -72,16 +72,22 @@ extension ServeCommand {
         if exp.samplers { sampling.experimentalSamplers = true }
         if exp.mtpDraftHead { speculative.mtpDraftHead = true }
         if speculative.mtpDraftExperts == nil, let k = exp.mtpDraftExperts { speculative.mtpDraftExperts = k }
+        applyComposeExpertStreaming(exp)
+        if kvCache.headSplit == nil, let split = exp.kvHeadSplit { kvCache.headSplit = split }
+        if kvCache.questTopK == nil, let topK = exp.questTopK { kvCache.questTopK = topK }
+        if kvCache.ropeYarn == nil, let factor = exp.ropeYarn { kvCache.ropeYarn = factor }
+    }
+
+    private mutating func applyComposeExpertStreaming(_ exp: ComposeSpec.Experimental) {
         if exp.expertStreaming { expertStreaming.enabled = true }
         if expertStreaming.cacheGB == nil, let cacheGB = exp.expertCacheGB { expertStreaming.cacheGB = cacheGB }
+        if expertStreaming.ramTierGB == nil, let ramGB = exp.expertRamTierGB { expertStreaming.ramTierGB = ramGB }
         if expertStreaming.evictionPolicy == nil, let policy = exp.expertEvictionPolicy { expertStreaming.evictionPolicy = policy }
         if expertStreaming.routePrior == nil, let prior = exp.expertRoutePrior { expertStreaming.routePrior = prior }
         if expertStreaming.routeMargin == nil, let margin = exp.expertRouteMargin { expertStreaming.routeMargin = margin }
         if exp.expertPsr { expertStreaming.psr = true }
         if expertStreaming.tailSkip == nil, let tailSkip = exp.expertTailSkip { expertStreaming.tailSkip = tailSkip }
-        if kvCache.headSplit == nil, let split = exp.kvHeadSplit { kvCache.headSplit = split }
-        if kvCache.questTopK == nil, let topK = exp.questTopK { kvCache.questTopK = topK }
-        if kvCache.ropeYarn == nil, let factor = exp.ropeYarn { kvCache.ropeYarn = factor }
+        if expertStreaming.prefetchDepth == nil, let depth = exp.expertPrefetchDepth { expertStreaming.prefetchDepth = depth }
     }
 
     private mutating func applyComposeMCP(_ specMCP: ComposeSpec.MCP) {
