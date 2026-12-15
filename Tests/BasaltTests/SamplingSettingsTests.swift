@@ -104,7 +104,7 @@ struct SamplingRequestValidationTests {
     func fieldsSurviveCopies() throws {
         let json = #"{"prompt": "p", "topK": 20, "presencePenalty": 1.5, "repetitionPenalty": 1.05, "thinkingBudget": 5000}"#
         let decoded = try JSONDecoder().decode(GenerationRequest.self, from: Data(json.utf8))
-        for request in [decoded, decoded.withMaxTokens(9000), decoded.withCacheKey("k"), try decoded.validated()] {
+        for request in [decoded, decoded.withMaxTokens(9000), decoded.withCacheKey("k"), try decoded.validated(defaultMaxTokens: 9000)] {
             #expect(request.topK == 20)
             #expect(request.presencePenalty == 1.5)
             #expect(request.repetitionPenalty == 1.05)

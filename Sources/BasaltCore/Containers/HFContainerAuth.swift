@@ -164,7 +164,7 @@ public actor HFContainerAuth {
         var request = URLRequest(url: tokenURL)
         request.httpMethod = "GET"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let hfToken = resolvedToken() {
+        if Self.isCredentialRealmAllowed(tokenURL), let hfToken = resolvedToken() {
             let basic = Data("hf:\(hfToken)".utf8).base64EncodedString()
             request.setValue("Basic \(basic)", forHTTPHeaderField: "Authorization")
         }
@@ -182,6 +182,20 @@ public actor HFContainerAuth {
         let ttl = max(30, min(decoded.expiresIn ?? 300, 3600) - 15)
         cache[key] = CachedToken(token: issued, expiresAt: ContinuousClock.now + .seconds(ttl))
         return issued
+    }
+
+    public static func isCredentialRealmAllowed(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased() else {
+            return false
+        }
+        if scheme == "http" {
+            return host == "127.0.0.1" || host == "localhost" || host == "::1"
+        }
+        guard scheme == "https" else { return false }
+        return host == "huggingface.co"
+            || host.hasSuffix(".huggingface.co")
+            || host == "hf.co"
+            || host.hasSuffix(".hf.co")
     }
 
     public static func isAllowedAuthURL(_ url: URL) -> Bool {

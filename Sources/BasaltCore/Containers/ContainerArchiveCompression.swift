@@ -1,7 +1,9 @@
+import Compression
 import CryptoKit
 import Foundation
 
 public enum ContainerArchiveCompression {
+    public static let defaultMaxDecompressedBytes = 512 * 1024 * 1024
     private static let crcTable: [UInt32] = (0..<256).map { index in
         var value = UInt32(index)
         for _ in 0..<8 {
@@ -25,10 +27,11 @@ public enum ContainerArchiveCompression {
     }
 
     public static func sha256Digest(ofFileAt url: URL) throws -> (digest: String, size: Int64) {
+        let resolved = url.resolvingSymlinksInPath()
         var hasher = SHA256()
-        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+        let attrs = try FileManager.default.attributesOfItem(atPath: resolved.path)
         let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-        try HubDigest.feed(&hasher, fileAt: url)
+        try HubDigest.feed(&hasher, fileAt: resolved)
         return ("sha256:\(HubDigest.hexString(hasher.finalize()))", size)
     }
 
@@ -50,7 +53,7 @@ public enum ContainerArchiveCompression {
         return out
     }
 
-    public static func gunzip(_ compressed: Data) throws(ContainerArchiveError) -> Data {
+    public static func gunzip(_ compressed: Data, maxBytes: Int = defaultMaxDecompressedBytes) throws(ContainerArchiveError) -> Data {
         let bytes = [UInt8](compressed)
         guard bytes.count >= 18, bytes[0] == 0x1f, bytes[1] == 0x8b, bytes[2] == 0x08 else {
             throw .invalidArchive("Not a valid gzip stream")
@@ -59,19 +62,59 @@ public enum ContainerArchiveCompression {
         guard payloadOffset + 8 <= bytes.count else {
             throw .invalidArchive("Truncated gzip trailer")
         }
-        let inflated: Data
-        do {
-            let slice = Data(bytes[payloadOffset ..< (bytes.count - 8)])
-            inflated = try (slice as NSData).decompressed(using: .zlib) as Data
-        } catch {
-            throw .compressionFailed(error.localizedDescription)
-        }
+        let inflated = try inflateRawDeflate(Data(bytes[payloadOffset ..< (bytes.count - 8)]), maxBytes: maxBytes)
         let expectedCRC = readLittleEndianUInt32(bytes, at: bytes.count - 8)
         let expectedSize = readLittleEndianUInt32(bytes, at: bytes.count - 4)
         guard crc32(inflated) == expectedCRC, UInt32(truncatingIfNeeded: inflated.count) == expectedSize else {
             throw .invalidArchive("Gzip CRC or uncompressed size mismatch")
         }
         return inflated
+    }
+
+    public static func inflateRawDeflate(_ compressed: Data, maxBytes: Int) throws(ContainerArchiveError) -> Data {
+        let cap = max(1, maxBytes)
+        var stream = compression_stream(
+            dst_ptr: UnsafeMutablePointer<UInt8>(bitPattern: 1)!,
+            dst_size: 0,
+            src_ptr: UnsafePointer<UInt8>(bitPattern: 1)!,
+            src_size: 0,
+            state: nil
+        )
+        guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
+            throw .compressionFailed("Failed to initialize zlib decoder")
+        }
+        defer { compression_stream_destroy(&stream) }
+        let chunkBytes = min(65_536, cap)
+        var chunk = [UInt8](repeating: 0, count: chunkBytes)
+        var output = Data()
+        return try compressed.withUnsafeBytes { rawSrc -> Result<Data, ContainerArchiveError> in
+            let base = rawSrc.bindMemory(to: UInt8.self).baseAddress ?? UnsafePointer<UInt8>(bitPattern: 1)!
+            stream.src_ptr = base
+            stream.src_size = rawSrc.count
+            while true {
+                let status = chunk.withUnsafeMutableBufferPointer { dstBuf -> compression_status in
+                    stream.dst_ptr = dstBuf.baseAddress!
+                    stream.dst_size = dstBuf.count
+                    return compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                }
+                let produced = chunkBytes - stream.dst_size
+                if produced > 0 {
+                    guard output.count + produced <= cap else {
+                        return .failure(.compressionFailed("Decompressed stream exceeds \(cap) byte limit"))
+                    }
+                    output.append(contentsOf: chunk[0 ..< produced])
+                }
+                if status == COMPRESSION_STATUS_END {
+                    return .success(output)
+                }
+                guard status == COMPRESSION_STATUS_OK else {
+                    return .failure(.compressionFailed("Corrupted deflate stream"))
+                }
+                if produced == 0 && stream.src_size == 0 {
+                    return .failure(.compressionFailed("Truncated deflate stream"))
+                }
+            }
+        }.get()
     }
 
     private static func gzipPayloadOffset(_ bytes: [UInt8]) throws(ContainerArchiveError) -> Int {

@@ -227,6 +227,7 @@ private extension RubricJSONSchemaValidator {
             if let maxLen = numberValue(schema["maxLength"]), Double(text.count) > maxLen { return false }
             if case .scalar(let patternQuoted)? = schema["pattern"] {
                 let pattern = OrderedJSON.Reader.decoded(patternQuoted)
+                guard (try? GrammarSafetyGuard.validateRegex(pattern)) != nil else { return false }
                 if !RubricEvaluator.matchesRegex(text, pattern: pattern, caseSensitive: true) { return false }
             }
             return true

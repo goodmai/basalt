@@ -46,21 +46,20 @@ package enum SageMXAttentionMetal {
         var exp = Int((bits >> 23) & 255)
         if (bits & 0x7f_ffff) != 0, exp < 254 { exp += 1 }
         exp = min(max(exp, 0), 254)
-        let sc = Float(bitPattern: UInt32(exp) << 23)
-        let inv = sc > 0 ? (1.0 / sc) : 0
+        let sc = exp == 0 ? Float(bitPattern: 0x0040_0000) : Float(bitPattern: UInt32(exp) << 23)
         let lut: [Float] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
         return block.map { v in
-            let sv = v * inv
+            let sv = v / sc
             let sgn: Float = sv < 0 ? -1.0 : 1.0
             let a = abs(sv)
             let idx: Int
-            if a >= 5.0 { idx = 7 }
+            if a > 5.0 { idx = 7 }
             else if a >= 3.5 { idx = 6 }
-            else if a >= 2.5 { idx = 5 }
+            else if a > 2.5 { idx = 5 }
             else if a >= 1.75 { idx = 4 }
-            else if a >= 1.25 { idx = 3 }
+            else if a > 1.25 { idx = 3 }
             else if a >= 0.75 { idx = 2 }
-            else if a >= 0.25 { idx = 1 }
+            else if a > 0.25 { idx = 1 }
             else { idx = 0 }
             return sgn * lut[idx] * sc
         }
@@ -342,7 +341,7 @@ private let sageMXSource = """
             q_quant[b] = NAN;
         } else if (qmax > 0.0f) {
             const float qsc = basalt_e8m0_scale(basalt_compute_e8m0(qmax, grid_max));
-            q_quant[b] = (qsc > 0.0f) ? (basalt_e2m1_val(basalt_quant_e2m1(qv, 1.0f / qsc)) * qsc) : 0.0f;
+            q_quant[b] = (qsc > 0.0f) ? (basalt_e2m1_val(basalt_quant_e2m1(qv / qsc, 1.0f)) * qsc) : 0.0f;
         } else {
             q_quant[b] = 0.0f;
         }
@@ -363,7 +362,7 @@ private let sageMXSource = """
                 kq = NAN;
             } else if (kmax > 0.0f) {
                 const float ksc = basalt_e8m0_scale(basalt_compute_e8m0(kmax, grid_max));
-                kq = (ksc > 0.0f) ? (basalt_e2m1_val(basalt_quant_e2m1(kv, 1.0f / ksc)) * ksc) : 0.0f;
+                kq = (ksc > 0.0f) ? (basalt_e2m1_val(basalt_quant_e2m1(kv / ksc, 1.0f)) * ksc) : 0.0f;
             }
             dot_part = fma(q_quant[b], kq, dot_part);
         }

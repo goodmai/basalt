@@ -36,6 +36,10 @@ public final class AskAITalkAIViewModel {
         self.captureScreenAction = captureScreen
     }
 
+    isolated deinit {
+        streamTask?.cancel()
+    }
+
     public var mode: OverlayMode {
         lifecycle.activeMode ?? .askAI
     }
@@ -54,6 +58,24 @@ public final class AskAITalkAIViewModel {
         lifecycle = .open(newMode)
         isListening = false
         errorMessage = nil
+    }
+
+    private static func makeSubmitSnapshot(prompt: String, modelID: String, capture: Data?) -> ConversationSnapshot {
+        var parts: [MessagePart] = [.text(prompt)]
+        if let capture, !capture.isEmpty {
+            parts.append(
+                .attachment(
+                    AttachmentPart(
+                        name: "screen-capture.png",
+                        kind: "image/png",
+                        perceived: "Screen capture PNG (\(capture.count) bytes) attached."
+                    )
+                )
+            )
+        }
+        var snapshot = ConversationSnapshot(id: ConversationID(), model: modelID)
+        snapshot.messages = [MessageSnapshot(id: MessageID(), role: .user, parts: parts)]
+        return snapshot
     }
 
     public func handleEscape() {
@@ -110,6 +132,7 @@ public final class AskAITalkAIViewModel {
         errorMessage = nil
         let targetModel = modelID
         let provider = engineProvider
+        let snapshot = Self.makeSubmitSnapshot(prompt: prompt, modelID: targetModel, capture: screenCaptureBytes)
         streamTask = Task { [weak self] in
             guard let client = await provider() else {
                 await MainActor.run {
@@ -119,8 +142,6 @@ public final class AskAITalkAIViewModel {
                 }
                 return
             }
-            var snapshot = ConversationSnapshot(id: ConversationID(), model: targetModel)
-            snapshot.messages = [MessageSnapshot(id: MessageID(), role: .user, parts: [.text(prompt)])]
             let request = ChatRequest(snapshot)
             do {
                 for try await delta in client.chat(request) {

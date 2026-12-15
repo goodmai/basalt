@@ -68,15 +68,8 @@ extension MCPServer {
         guard let source = args?["source"] as? String, !source.isEmpty else {
             throw .invalidParams("Missing required argument: source")
         }
-        let expanded = NSString(string: source).expandingTildeInPath
-        var isDir: ObjCBool = false
-        let sourceURL: URL
-        if FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir), isDir.boolValue {
-            sourceURL = URL(fileURLWithPath: expanded)
-        } else if let cached = ModelCache.resolve(repoId: source, root: containerOps.hubRoot) {
-            sourceURL = cached
-        } else {
-            throw .invalidParams("Source checkpoint '\(source)' not found.")
+        guard let sourceURL = ContainerPathValidator.resolveContainedSourceDirectory(source, hubRoot: containerOps.hubRoot) else {
+            throw .invalidParams("Source checkpoint '\(source)' not found or outside allowed hub root.")
         }
         let isPrivate = (args?["private"] as? Bool) ?? false
         let preserveDigests = (args?["preserveDigests"] as? Bool) ?? false

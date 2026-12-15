@@ -635,3 +635,11 @@
 "Run zero-data Marchenko–Pastur and HTSR power-law α diagnostics." = "Run zero-data Marchenko–Pastur and HTSR power-law α diagnostics.";
 "Explore M-PHATE / PCA-3D checkpoint evolution with metric guard." = "Explore M-PHATE / PCA-3D checkpoint evolution with metric guard.";
 "Compare SmoothQuant / MACaQ outlier flattening across activations and weights." = "Compare SmoothQuant / MACaQ outlier flattening across activations and weights.";
+"Mode" = "Mode";
+"Saddle Barrier: %@" = "Saddle Barrier: %@";
+"Cyclic Score: %@" = "Cyclic Score: %@";
+"Fragments: %lld" = "Fragments: %lld";
+"Mean Power-Law α: %@" = "Mean Power-Law α: %@";
+"SmoothQuant / MACaQ α = %@" = "SmoothQuant / MACaQ α = %@";
+"Peak Reduction: %@" = "Peak Reduction: %@";
+"MoE-GS Spatial (x, y, z, t) Frame %lld" = "MoE-GS Spatial (x, y, z, t) Frame %lld";

@@ -52,6 +52,12 @@ struct InspectorView: View {
         }
         .formStyle(.grouped)
         .onAppear { prompt = store.state.conversation.systemPrompt ?? "" }
+        .onChange(of: store.state.conversation.id) { _, _ in
+            prompt = store.state.conversation.systemPrompt ?? ""
+        }
+        .onChange(of: store.state.conversation.systemPrompt) { _, next in
+            prompt = next ?? ""
+        }
     }
 }
 

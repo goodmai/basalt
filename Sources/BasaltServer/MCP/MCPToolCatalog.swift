@@ -236,7 +236,7 @@ extension MCPToolCatalog {
         includeVideoTools: Bool = false
     ) -> MCPToolsList {
         let research = ResearchTool.allCases.map { MCPToolDescriptor(name: $0.rawValue, description: $0.summary, inputSchema: $0.schema) }
-        let candidates = list.tools + [generateVideo] + research + containerDescriptors + MCPTool1196.descriptors + [
+        let candidates = list.tools + [generateVideo] + research + containerDescriptors + MCPTool1196.descriptors + weightVizDescriptors + [
             introspectDescriptor, phasorProbeDescriptor, depthDiagnosticsTool,
             outlierProfileDescriptor, causalSweepDescriptor, rewardSHAPDescriptor,
             explainInteractionsDescriptor, explainMetagameDescriptor, fanovaDescriptor,

@@ -337,6 +337,10 @@ extension MCPServer {
         case additiveModel = "additive_model"
         case additiveNeural = "additive_neural"
         case xrayFaithfulness = "xray_faithfulness"
+        case xrayLossLandscape = "xray_loss_landscape"
+        case xrayTDAMapper = "xray_tda_mapper"
+        case xrayRMTSpectrum = "xray_rmt_spectrum"
+        case xrayTrajectory3D = "xray_trajectory_3d"
         case vlmAttribution = "vlm_attribution"
         case overlayExport = "overlay_export"
         case overlayImport = "overlay_import"
@@ -395,18 +399,8 @@ extension MCPServer {
         case .verifyCheckpoint: try await verifyCheckpoint(args)
         case .conceptControl, .decontaminateCorpus, .researchVaultEval, .dataValuation:
             try await runWave13Diagnostic(tool, args: args)
-        case .explainIndices1196, .explainMetagame, .explainFANOVA, .explainVerify, .explainCausalSHAP, .composeExplainGraph, .visionConcepts, .explainSurvival, .additiveModel, .additiveNeural:
+        case .explainIndices1196, .explainMetagame, .explainFANOVA, .explainVerify, .explainCausalSHAP, .composeExplainGraph, .visionConcepts, .explainSurvival, .additiveModel, .additiveNeural, .xrayLossLandscape, .xrayTDAMapper, .xrayRMTSpectrum, .xrayTrajectory3D:
             try await runWave14Diagnostic(tool, args: args)
-        default: throw .methodNotFound("Unknown tool: \(tool.rawValue)")
-        }
-    }
-
-    private func runWave13Diagnostic(_ tool: ExtraDiagnosticTool, args: [String: Any]?) async throws(MCPFailure) -> ToolResult {
-        switch tool {
-        case .conceptControl: try await conceptControl(args)
-        case .decontaminateCorpus: try await decontaminateCorpus(args)
-        case .researchVaultEval: try await researchVaultEval(args)
-        case .dataValuation: try await dataValuation(args)
         default: throw .methodNotFound("Unknown tool: \(tool.rawValue)")
         }
     }

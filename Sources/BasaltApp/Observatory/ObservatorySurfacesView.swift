@@ -72,16 +72,17 @@ struct LossLandscapeCanvasView: View {
 
     private func drawSurface(ctx: GraphicsContext, size: CGSize) {
         let n = landscape.surface.count
-        guard n >= 2, landscape.surface[0].count >= 2 else { return }
+        let cols = landscape.surface.map(\.count).min() ?? 0
+        guard n >= 2, cols >= 2 else { return }
         let span = max(1e-6, landscape.maxLoss - landscape.minLoss)
         func normPos(_ r: Int, _ c: Int) -> CGPoint {
             let x = (Double(r) / Double(n - 1) - 0.5) * 2.0
-            let z = (Double(c) / Double(n - 1) - 0.5) * 2.0
+            let z = (Double(c) / Double(cols - 1) - 0.5) * 2.0
             let y = ((landscape.surface[r][c] - landscape.minLoss) / span - 0.5) * 1.4
             return ObservatoryProjection.project3D(x: x, y: y, z: z, yaw: yaw, pitch: pitch, size: size)
         }
         for r in 0 ..< (n - 1) {
-            for c in 0 ..< (n - 1) {
+            for c in 0 ..< (cols - 1) {
                 var path = Path()
                 path.move(to: normPos(r, c))
                 path.addLine(to: normPos(r + 1, c))
@@ -162,8 +163,10 @@ struct RMTSpectrumView: View {
                     .background(Color.green.opacity(0.16), in: .capsule)
             }
             if let first = spectrum.layers.first {
+                let count = min(first.esdBins.count, first.esdDensities.count, first.mpDensities.count)
                 Chart {
-                    ForEach(Array(first.esdBins.enumerated()), id: \.offset) { idx, lam in
+                    ForEach(0 ..< count, id: \.self) { idx in
+                        let lam = first.esdBins[idx]
                         BarMark(x: .value("λ", lam), y: .value("ESD", first.esdDensities[idx]))
                             .foregroundStyle(.indigo.opacity(0.7))
                         LineMark(x: .value("λ", lam), y: .value("MP", first.mpDensities[idx]))
@@ -285,7 +288,7 @@ struct OutlierCompare4PanelView: View {
         }
     }
 
-    private func miniGrid(_ title: String, grid: [[Double]]) -> some View {
+    private func miniGrid(_ title: LocalizedStringKey, grid: [[Double]]) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title).font(.caption2.weight(.semibold))
             Canvas { ctx, size in

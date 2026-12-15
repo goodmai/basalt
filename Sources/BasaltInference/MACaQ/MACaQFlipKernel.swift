@@ -71,9 +71,9 @@ private enum MACaQFlipKernelMSL {
         const int max_level = params[1];
         const float rtol = rtolp[0];
         const size_t row_off = size_t(row) * size_t(n);
-        const device int* qr = q + row_off;
-        const device float* gr = g + row_off;
-        const device float* sr = se + row_off;
+        const auto qr = q + row_off;
+        const auto gr = g + row_off;
+        const auto sr = se + row_off;
 
         float best = -INFINITY;
         int bj = 0x7fffffff;
@@ -177,7 +177,7 @@ private enum MACaQFlipKernelMSL {
         }
         device int* qo = q_out + row_off;
         device float* go = g_out + row_off;
-        const device float* hj = valid_j ? (hf + size_t(j) * size_t(n)) : hf;
+        const auto hj = valid_j ? (hf + size_t(j) * size_t(n)) : hf;
         for (int c = tid; c < n; c += 256) {
             go[c] = accept ? (gr[c] - delta * hj[c]) : gr[c];
             qo[c] = qr[c] + ((c == j) ? dir : 0);

@@ -124,7 +124,14 @@ public struct GraphTopologyInput: Sendable, Equatable, Codable {
     public init(composeGraph: ComposeGraphSpec, nodeFeatures customFeatures: [[Double]]? = nil, directed: Bool = true) throws(BasaltError) {
         let count = composeGraph.steps.count
         guard (1 ... Graph1200Limits.maxNodes).contains(count) else { throw .invalidRequestStructure(details: "composeGraph steps count out of range") }
-        let indexByID = Dictionary(uniqueKeysWithValues: composeGraph.steps.enumerated().map { ($1.id, $0) })
+        var indexByID: [String: Int] = [:]
+        indexByID.reserveCapacity(count)
+        for (idx, step) in composeGraph.steps.enumerated() {
+            guard indexByID[step.id] == nil else {
+                throw .invalidRequestStructure(details: "composeGraph contains duplicate step id '\(step.id)'")
+            }
+            indexByID[step.id] = idx
+        }
         var builtEdges: [GraphEdge1200] = [], inDeg = Array(repeating: 0, count: count), outDeg = Array(repeating: 0, count: count)
         for (targetIdx, step) in composeGraph.steps.enumerated() {
             for dep in step.needs {
@@ -583,13 +590,11 @@ public enum GraphExplain1200Core: Sendable {
         let gnan = try GNANModel(parameters: params).explain(topology: request.topology, kernel: kernelMatrix)
         let labels = request.topology.resolvedNodeLabels()
         if request.method == .gnan {
-            return GraphExplainReport(method: .gnan, kernelKind: request.kernel.kind, nodeCount: request.topology.nodeCount, nodeLabels: labels, gnan: gnan)
-                .withMetrics(interactions: nil, evaluationsUsed: 1, naiveEvaluations: 1, mobiusTermCount: request.topology.nodeCount, maxReceptiveFieldSize: 1)
+            return GraphExplainReport(method: .gnan, kernelKind: request.kernel.kind, nodeCount: request.topology.nodeCount, nodeLabels: labels, gnan: gnan).withMetrics(interactions: nil, evaluationsUsed: 1, naiveEvaluations: 1, mobiusTermCount: request.topology.nodeCount, maxReceptiveFieldSize: 1)
         }
         let game = try DeterministicMPNNGame(topology: request.topology, hops: request.mpnnLayers ?? request.hops, seed: request.seed)
         let iq = try GraphSHAPIQ.solve(game: game, index: request.index, maxOrder: request.order, banzhafP: request.banzhafP)
         let report = InteractionExplainReport(method: .polySHAP, featureLabels: labels, explanation: iq.explanation, topK: request.topK)
-        return GraphExplainReport(method: .graphShapIQ, kernelKind: request.kernel.kind, nodeCount: request.topology.nodeCount, nodeLabels: labels, gnan: gnan)
-            .withMetrics(interactions: report, evaluationsUsed: iq.evaluationsUsed, naiveEvaluations: iq.naiveEvaluations, mobiusTermCount: iq.mobiusTermCount, maxReceptiveFieldSize: iq.maxReceptiveFieldSize)
+        return GraphExplainReport(method: .graphShapIQ, kernelKind: request.kernel.kind, nodeCount: request.topology.nodeCount, nodeLabels: labels, gnan: gnan).withMetrics(interactions: report, evaluationsUsed: iq.evaluationsUsed, naiveEvaluations: iq.naiveEvaluations, mobiusTermCount: iq.mobiusTermCount, maxReceptiveFieldSize: iq.maxReceptiveFieldSize)
     }
 }

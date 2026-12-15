@@ -113,11 +113,16 @@ extension AppModel {
 }
 
 extension AppModel {
+    @concurrent
+    private static func readComposeFileText(_ url: URL) async throws -> String {
+        try String(contentsOf: url, encoding: .utf8)
+    }
+
     @discardableResult
     public func applyComposeFile(_ url: URL, client override: EngineClient? = nil) async throws -> Bool {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-        let yaml = try String(contentsOf: url, encoding: .utf8)
+        let yaml = try await Self.readComposeFileText(url)
         return try await applyComposeYAML(yaml, base: url.deletingLastPathComponent().path, filePath: url.path, client: override)
     }
 

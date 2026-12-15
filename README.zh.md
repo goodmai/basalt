@@ -129,7 +129,7 @@
 
 详情：[Compose 参考](docs/compose.md) · [流水线](docs/pipelines.md) · [云端决策](docs/cloud-decisions.md)
 
-## 研究：模型 X-Ray（玻璃盒）（`xray` / `glassbox`）
+## 研究：模型 X-Ray（玻璃盒）/ Model X-Ray (Glass-Box)（`xray` / `glassbox`）
 
 - **实时内省与专题论文 3（`28 / 28`）。** 通过 `basalt xray`（`glassbox`）、`POST /v1/xray/*` 与 MCP（`model_describe`、`model_tensors`、`model_tensor`、`kv_inspect`、`trace_run`、`trace_tokens`、`SARM`、`SHAP-RM`、`Poly/Odd/ProxySHAP`、`TN-SHAP`、`TextGenSHAP`、`FIxLIP`、`CausalPC`、`BasaltAdditiveMLX`、Belnap `SIXTEEN_3` 认知状态、Marchenko–Pastur 谱、OpenMetrics）检查运行中的模型。
 - **可逆外科手术（`--research-tools`）。** `intervene`、`weights_delta`、`tensor_pack`/`tensor_unpack`、`activation_contrast`、`steer_search`/`steer_commit`、`experiment_compare` 与 `introspect`——每次修改均为带有 TTL 与审计日志的可撤销内存叠加层；磁盘上的权重文件绝不会被修改。

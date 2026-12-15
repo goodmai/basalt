@@ -55,7 +55,10 @@ public actor EngineSupervisor {
     public func start() async {
         guard state.isIdle else { return }
         let epoch = state.epoch
-        if let record = environment.records.load(), record.version == HealthResponse.version, record.arguments == launch.arguments,
+        if let record = environment.records.load(),
+           (1 ... 65535).contains(record.port),
+           record.version == HealthResponse.version,
+           record.arguments == launch.arguments,
            environment.isAlive(record.pid) {
             let ok = await environment.probe(.loopback(port: record.port, token: record.token))
             guard state.epoch == epoch, state.isIdle else { return }
@@ -143,7 +146,10 @@ public actor EngineSupervisor {
     func spawn(_ epoch: Int) {
         let process = Process()
         process.executableURL = launch.executable
-        process.arguments = launch.arguments + ["--host", "127.0.0.1", "--port", "0", "--announce-ready"]
+        process.arguments = launch.arguments + [
+            "--host", "127.0.0.1", "--port", "0", "--announce-ready",
+            "--mcp-enable", "xray_loss_landscape,xray_tda_mapper,xray_rmt_spectrum,xray_trajectory_3d,outlier_profile",
+        ]
         process.environment = ProcessInfo.processInfo.environment.merging(launch.environment) { $1 }.merging(["BASALT_API_KEY": token]) { $1 }
         let (output, errors) = (Pipe(), Pipe())
         (process.standardOutput, process.standardError) = (output, errors)
@@ -181,7 +187,7 @@ public actor EngineSupervisor {
     func line(_ text: String, epoch: Int, announces: Bool) {
         guard announces, text.hasPrefix(HelperLaunch.readyPrefix) else { return record([text]) }
         let json = (try? JSONSerialization.jsonObject(with: Data(text.dropFirst(HelperLaunch.readyPrefix.count).utf8))) as? [String: Any]
-        guard let port = json?["port"] as? Int else { return record([text]) }
+        guard let port = json?["port"] as? Int, (1 ... 65535).contains(port) else { return record([text]) }
         send(.handshake(epoch: epoch, port: port))
     }
 

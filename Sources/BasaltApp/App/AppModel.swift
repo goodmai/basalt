@@ -46,6 +46,8 @@ public final class AppModel {
     @ObservationIgnored private var listening = false
     @ObservationIgnored var composeEventsTask: Task<Void, Never>?
     @ObservationIgnored var updateCheckEpoch: UInt64 = 0
+    @ObservationIgnored var cachedAskTalkViewModel: AskAITalkAIViewModel?
+    @ObservationIgnored var cachedWelcomeWizardModel: WelcomeWizardModel?
 
     @ObservationIgnored public var answered: @MainActor (ConversationSnapshot) -> Void = { _ in }
     @ObservationIgnored public var updateFound: @MainActor (AvailableUpdate) -> Void = { _ in }

@@ -117,23 +117,43 @@ extension EditOpExecutor {
             next.train(nf4.training)
             return next
         }
+        if let raon = layer as? Raon1GlobalScaledLinear {
+            let pack = QuantAlignedQuantizer.quantize(
+                editedFloat32, format: .nvfp4, dtype: .bfloat16, directGlobalScale: true
+            )
+            let next = Raon1GlobalScaledLinear(
+                weight: pack.wq,
+                scales: pack.scales,
+                globalScale: pack.globalScale ?? raon.globalScale,
+                bias: raon.bias
+            )
+            next.train(raon.training)
+            return next
+        }
         if let smallM = layer as? SmallMQuantizedLinear {
             let target = editedFloat32.asType(computeType(of: smallM))
-            let quantized = QuantizedLinear(
-                weight: target, bias: smallM.bias, groupSize: smallM.groupSize,
-                bits: smallM.bits, mode: smallM.mode, globalScale: smallM.globalScale
-            )
+            let quantized = smallM.mode == .nvfp4 && smallM.globalScale != nil
+                ? BasisLayerSupport.fusedQuantizedMergedLinear(smallM, merged: editedFloat32)
+                : QuantizedLinear(
+                    weight: target, bias: smallM.bias, groupSize: smallM.groupSize,
+                    bits: smallM.bits, mode: smallM.mode, globalScale: smallM.globalScale
+                )
             let next = SmallMQuantizedLinear(replacing: quantized)
             next.train(smallM.training)
             return next
         }
         if let quantized = layer as? QuantizedLinear,
            ObjectIdentifier(type(of: quantized)) == ObjectIdentifier(QuantizedLinear.self) {
-            let target = editedFloat32.asType(computeType(of: quantized))
-            let next = QuantizedLinear(
-                weight: target, bias: quantized.bias, groupSize: quantized.groupSize,
-                bits: quantized.bits, mode: quantized.mode, globalScale: quantized.globalScale
-            )
+            let next: QuantizedLinear
+            if quantized.mode == .nvfp4, quantized.globalScale != nil {
+                next = BasisLayerSupport.fusedQuantizedMergedLinear(quantized, merged: editedFloat32)
+            } else {
+                let target = editedFloat32.asType(computeType(of: quantized))
+                next = QuantizedLinear(
+                    weight: target, bias: quantized.bias, groupSize: quantized.groupSize,
+                    bits: quantized.bits, mode: quantized.mode, globalScale: quantized.globalScale
+                )
+            }
             next.train(quantized.training)
             next.freeze()
             return next

@@ -216,9 +216,7 @@ extension SpecTrAndResidualRaceMetal {
             if q[tok] <= 0 ? (pRes[tok] > 0) : (uAcc * q[tok] <= pRes[tok]) {
                 return (true, Int32(tok))
             }
-            let sumPos = subtractResidualHost(&pRes, draft: q)
-            if sumPos <= 1e-12 {
-                if pRes[tok] > 0 { return (true, Int32(tok)) }
+            guard let sumPos = checkedSubtractResidualHost(&pRes, draft: q) else {
                 break
             }
             let inv = 1.0 / sumPos
@@ -228,13 +226,16 @@ extension SpecTrAndResidualRaceMetal {
         return (false, sampled)
     }
 
-    private static func subtractResidualHost(_ pRes: inout [Float], draft q: [Float]) -> Float {
+    private static func checkedSubtractResidualHost(_ pRes: inout [Float], draft q: [Float]) -> Float? {
         var sumPos: Float = 0
         for v in 0 ..< pRes.count {
             let qv = v < q.count ? q[v] : 0
-            let diff = max(0, pRes[v] - qv)
-            pRes[v] = diff
-            sumPos += diff
+            sumPos += max(0, pRes[v] - qv)
+        }
+        guard sumPos > 1e-12 else { return nil }
+        for v in 0 ..< pRes.count {
+            let qv = v < q.count ? q[v] : 0
+            pRes[v] = max(0, pRes[v] - qv)
         }
         return sumPos
     }
@@ -465,20 +466,16 @@ private let verifySource = """
             }
             float pos_sum = 0.0f;
             for (int v = int(lane); v < V; v += 32) {
-                float diff = max(0.0f, p_res[v] - q_buf[v]);
-                p_res[v] = diff;
-                pos_sum += diff;
+                pos_sum += max(0.0f, p_res[v] - q_buf[v]);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
             pos_sum = simd_sum(pos_sum);
             if (pos_sum <= 1e-12f) {
-                if (p_res[tok] > 0.0f) {
-                    accepted_tok = tok;
-                }
                 break;
             }
             float inv_pos = 1.0f / pos_sum;
-            for (int v = int(lane); v < V; v += 32) { p_res[v] *= inv_pos; }
+            for (int v = int(lane); v < V; v += 32) {
+                p_res[v] = max(0.0f, p_res[v] - q_buf[v]) * inv_pos;
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 

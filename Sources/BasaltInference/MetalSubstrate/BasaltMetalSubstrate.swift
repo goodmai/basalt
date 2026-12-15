@@ -53,13 +53,13 @@ package enum BasaltMetalSubstrate {
             const uint sign = (sv < 0.0f) ? 8u : 0u;
             const float a = fabs(sv);
             uint code = 0u;
-            if (a >= 5.0f) { code = 7u; }
+            if (a > 5.0f) { code = 7u; }
             else if (a >= 3.5f) { code = 6u; }
-            else if (a >= 2.5f) { code = 5u; }
+            else if (a > 2.5f) { code = 5u; }
             else if (a >= 1.75f) { code = 4u; }
-            else if (a >= 1.25f) { code = 3u; }
+            else if (a > 1.25f) { code = 3u; }
             else if (a >= 0.75f) { code = 2u; }
-            else if (a >= 0.25f) { code = 1u; }
+            else if (a > 0.25f) { code = 1u; }
             return sign | code;
         }
 

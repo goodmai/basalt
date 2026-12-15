@@ -126,15 +126,23 @@ public enum ImagePNGCodec {
         targetWidth: Int? = nil,
         targetHeight: Int? = nil
     ) throws(BasaltError) -> DecodedImageBuffer {
-        guard !data.isEmpty,
-              let source = CGImageSourceCreateWithData(data as CFData, nil),
+        guard !data.isEmpty else {
+            throw .invalidRequestStructure(details: "image codec: input bytes are not a valid decodable image")
+        }
+        try ImageInput.checkPixels(data)
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             throw .invalidRequestStructure(details: "image codec: input bytes are not a valid decodable image")
         }
         let outW = targetWidth ?? image.width
         let outH = targetHeight ?? image.height
-        guard outW > 0, outH > 0 else {
-            throw .invalidRequestStructure(details: "image codec: decoded target dimensions must be positive")
+        let pixelProduct = outW.multipliedReportingOverflow(by: outH)
+        guard outW > 0, outH > 0,
+              outW <= ImageInput.maxPixels,
+              outH <= ImageInput.maxPixels,
+              !pixelProduct.overflow,
+              pixelProduct.partialValue <= ImageInput.maxPixels else {
+            throw .invalidRequestStructure(details: "image codec: decoded target dimensions out of bounds")
         }
         return try renderBilinearRGBA(image, width: outW, height: outH)
     }

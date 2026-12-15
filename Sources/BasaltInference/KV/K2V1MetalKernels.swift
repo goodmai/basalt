@@ -233,7 +233,7 @@ extension K2V1MetalKernels {
         let (headDim, prefix) = (tensor.dim(-1), Array(tensor.shape.dropLast()))
         let groups = headDim / 32
         let reshaped = tensor.asType(.float32).reshaped([-1, groups, 32])
-        let scales = maximum(abs(reshaped).max(axis: -1, keepDims: true) / Float(127.0), Float(1e-6)).asType(.float16)
+        let scales = clip(abs(reshaped).max(axis: -1, keepDims: true) / Float(127.0), min: Float(1e-6), max: Float(Float16.greatestFiniteMagnitude)).asType(.float16)
         let q = clip(round(reshaped / scales.asType(.float32)), min: Float(-127.0), max: Float(127.0)).asType(.int8)
         return K2V1Q8Tensor(codes: q.reshaped(prefix + [headDim]), scales: scales.reshaped(prefix + [groups]))
     }
@@ -264,8 +264,8 @@ extension K2V1MetalKernels {
         for h in 0 ..< totalHeads {
             let base = h * headDim
             let (kRot, vRot) = (rht32Host(Array(kHost[base ..< (base + headDim)]), inverse: false), rht32Host(Array(vHost[base ..< (base + headDim)]), inverse: false))
-            k2S[h] = Float16(max((kRot.reduce(0) { $0 + $1 * $1 } / Float(headDim)).squareRoot(), 1e-6))
-            v1S[h] = Float16(max(vRot.reduce(0) { $0 + abs($1) } / Float(headDim), 1e-6))
+            k2S[h] = Float16(min(max((kRot.reduce(0) { $0 + $1 * $1 } / Float(headDim)).squareRoot(), 1e-6), Float(Float16.greatestFiniteMagnitude)))
+            v1S[h] = Float16(min(max(vRot.reduce(0) { $0 + abs($1) } / Float(headDim), 1e-6), Float(Float16.greatestFiniteMagnitude)))
             let (kf, vf) = (Float(k2S[h]), Float(v1S[h]))
             for b in 0 ..< blocks {
                 var (w0, w1, vw) = (UInt32(0), UInt32(0), UInt32(0))
@@ -448,7 +448,7 @@ private let q8QuantizeSource = """
     const ulong idx = ulong(block) * 32ul + ulong(lane);
     const float v = float(x[idx]); float am = fabs(v);
     for (ushort off = 1u; off <= 16u; off <<= 1u) { am = max(am, simd_shuffle_xor(am, off)); }
-    const half sc_h = half(max(am / 127.0f, 1e-6f));
+    const half sc_h = half(clamp(am / 127.0f, 1e-6f, 65504.0f));
     q_out[idx] = int8_t(clamp(int(metal::rint(v / float(sc_h))), -127, 127));
     if (lane == 0u) { sc_out[block] = sc_h; }
     """
@@ -471,7 +471,7 @@ private let k2v1QuantizeSource = """
         k_sq = fma(k_rot[b], k_rot[b], k_sq); v_abs += fabs(v_rot[b]);
     }
     const float d_f = float(BLOCKS * 32);
-    const half ksc_h = half(max(metal::precise::sqrt(simd_sum(k_sq) / d_f), 1e-6f)), vsc_h = half(max(simd_sum(v_abs) / d_f, 1e-6f));
+    const half ksc_h = half(clamp(metal::precise::sqrt(simd_sum(k_sq) / d_f), 1e-6f, 65504.0f)), vsc_h = half(clamp(simd_sum(v_abs) / d_f, 1e-6f, 65504.0f));
     if (lane == 0u) { k2_sc[head_idx] = ksc_h; v1_sc[head_idx] = vsc_h; }
     for (uint b = 0u; b < uint(BLOCKS); ++b) {
         uint kp = k2v1_quant_b2(k_rot[b] / float(ksc_h)) << ((lane & 15u) * 2u);

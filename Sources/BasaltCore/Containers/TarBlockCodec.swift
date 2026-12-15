@@ -26,7 +26,10 @@ enum TarBlockCodec {
         let name = pax["path"] ?? baseName
         let linkName = pax["linkpath"] ?? parseCString(bytes[157..<257])
         let size: Int
-        if let paxSize = pax["size"].flatMap(Int.init) {
+        if let paxSizeRaw = pax["size"] {
+            guard let paxSize = Int(paxSizeRaw), paxSize >= 0, paxSize <= ContainerArchive.maxUnpackedBytes else {
+                throw .invalidArchive("Invalid or oversized PAX entry size '\(paxSizeRaw)'")
+            }
             size = paxSize
         } else {
             size = try parseSize(bytes[124..<136])
@@ -97,13 +100,25 @@ enum TarBlockCodec {
     private static func parseOctal(_ bytes: ArraySlice<UInt8>) throws(ContainerArchiveError) -> Int {
         let str = parseCString(bytes).trimmingCharacters(in: CharacterSet(charactersIn: " \0"))
         if str.isEmpty { return 0 }
-        guard let val = Int(str, radix: 8) else { throw .invalidArchive("Malformed octal field '\(str)'") }
+        guard let val = Int(str, radix: 8), val >= 0, val <= ContainerArchive.maxUnpackedBytes else {
+            throw .invalidArchive("Malformed or negative octal field '\(str)'")
+        }
         return val
     }
 
     private static func parseSize(_ bytes: ArraySlice<UInt8>) throws(ContainerArchiveError) -> Int {
         if let first = bytes.first, first & 0x80 != 0 {
-            return bytes.dropFirst().reduce(0) { ($0 << 8) | Int($1) }
+            var acc: UInt64 = UInt64(first & 0x7F)
+            for byte in bytes.dropFirst() {
+                if acc > UInt64(ContainerArchive.maxUnpackedBytes >> 8) {
+                    throw .invalidArchive("Tar base-256 entry size overflows bounds")
+                }
+                acc = (acc << 8) | UInt64(byte)
+            }
+            guard acc <= UInt64(ContainerArchive.maxUnpackedBytes) else {
+                throw .invalidArchive("Tar entry size exceeds archive limit")
+            }
+            return Int(acc)
         }
         return try parseOctal(bytes)
     }

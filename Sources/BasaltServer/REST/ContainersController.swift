@@ -195,12 +195,7 @@ struct ContainersController: Sendable {
     }
 
     func resolveSourceDirectory(_ raw: String) -> URL? {
-        let expanded = NSString(string: raw).expandingTildeInPath
-        var isDir: ObjCBool = false
-        if FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir), isDir.boolValue {
-            return URL(fileURLWithPath: expanded)
-        }
-        return ModelCache.resolve(repoId: raw, root: operations.hubRoot)
+        ContainerPathValidator.resolveContainedSourceDirectory(raw, hubRoot: operations.hubRoot)
     }
 
     func mapRegistryError(_ error: Error) -> Response {

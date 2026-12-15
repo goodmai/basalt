@@ -337,7 +337,18 @@ public struct GraniteDoclingConfiguration: Codable, Sendable, Equatable {
         }
         if let list = try? c.decode([Int].self, forKey: .intermediateFusionLayers) {
             let step = max(1, visionLayers / max(1, list.count + 1))
-            return Dictionary(uniqueKeysWithValues: list.enumerated().map { (min(visionLayers - 1, ($0.offset + 1) * step - 1), $0.element) })
+            var mapped: [Int: Int] = [:]
+            for (offset, value) in list.enumerated() {
+                let key = max(0, min(max(0, visionLayers - 1), (offset + 1) * step - 1))
+                guard mapped[key] == nil else {
+                    throw DecodingError.dataCorruptedError(
+                        forKey: .intermediateFusionLayers, in: c,
+                        debugDescription: "Duplicate mapped fusion layer index '\(key)'"
+                    )
+                }
+                mapped[key] = value
+            }
+            return mapped
         }
         return [:]
     }

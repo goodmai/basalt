@@ -41,7 +41,9 @@ public struct EngineEndpoint: Sendable, Equatable {
     public init(base: URL, token: String? = nil) { (self.base, self.token) = (base, token) }
 
     public static func loopback(port: Int, token: String?) -> EngineEndpoint {
-        EngineEndpoint(base: URL(string: "http://127.0.0.1:\(port)")!, token: token)
+        let validPort = (1 ... 65535).contains(port) ? port : 8080
+        let url = URL(string: "http://127.0.0.1:\(validPort)") ?? URL(fileURLWithPath: "/")
+        return EngineEndpoint(base: url, token: token)
     }
 
     func request(_ path: String, method: String = "GET", body: Data? = nil, contentType: String = "application/json") -> URLRequest {

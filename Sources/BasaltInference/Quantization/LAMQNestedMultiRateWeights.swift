@@ -364,8 +364,8 @@ extension LAMQNestedMultiRateWeights {
             }
         }
         let flat = wf.reshaped([rows, cols])
-        let scalesF16 = maximum(sqrt(mean(square(flat), axis: -1)), Float(1e-8)).asType(.float16)
-        let normalized = flat / maximum(scalesF16.asType(.float32), Float(1e-8)).reshaped([rows, 1])
+        let scalesF16 = clip(sqrt(mean(square(flat), axis: -1)), min: Float(1e-6), max: Float(Float16.greatestFiniteMagnitude)).asType(.float16)
+        let normalized = flat / scalesF16.asType(.float32).reshaped([rows, 1])
         let tables = nestedTables(top: config.topBits, rates: config.rates, alpha: config.alpha)
         let idx = try multirateSweep(
             matrix: normalized, hessian: rotH, tables: tables, weights: config.rateWeights, damp: config.damp)

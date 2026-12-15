@@ -143,7 +143,10 @@ public enum QualityReference {
         let size = bytes[(bytes.count - 4)...].reversed().reduce(UInt32(0)) { $0 << 8 | UInt32($1) }
         let inflated: Data
         do {
-            inflated = try (Data(bytes[offset ..< (bytes.count - 8)]) as NSData).decompressed(using: .zlib) as Data
+            inflated = try ContainerArchiveCompression.inflateRawDeflate(
+                Data(bytes[offset ..< (bytes.count - 8)]),
+                maxBytes: 64 * 1024 * 1024
+            )
         } catch {
             throw invalid
         }

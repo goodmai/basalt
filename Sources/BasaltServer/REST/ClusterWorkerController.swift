@@ -155,9 +155,13 @@ package struct ClusterWorkerController: Sendable {
         } catch {
             return errorResponse(.malformedFrame("invalid disconnect body"))
         }
-        let peerId = String(decoding: bodyData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         do {
-            try await ops.disconnect(peerId)
+            if let disconnectFrame = ops.disconnectFrame {
+                try await disconnectFrame(bodyData)
+            } else {
+                let peerId = String(decoding: bodyData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                try await ops.disconnect(peerId)
+            }
             return Response(status: .noContent)
         } catch let err {
             return errorResponse(err)

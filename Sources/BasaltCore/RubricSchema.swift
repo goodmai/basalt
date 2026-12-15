@@ -251,9 +251,10 @@ extension RubricCriterionSpec {
                 throw .invalidRequestStructure(details: "\(prefix): criterion '\(criterionID)' regex pattern exceeds \(RubricEvaluator.maxRegexPatternLength) characters")
             }
             do {
+                _ = try GrammarSafetyGuard.validateRegex(pattern)
                 _ = try NSRegularExpression(pattern: pattern)
             } catch {
-                throw .invalidRequestStructure(details: "\(prefix): criterion '\(criterionID)' has invalid regex '\(pattern)': \(error.localizedDescription)")
+                throw .invalidRequestStructure(details: "\(prefix): criterion '\(criterionID)' has invalid or unsafe regex '\(pattern)': \(error.localizedDescription)")
             }
         case .jsonSchema(let schema, let strict, _):
             guard !schema.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {

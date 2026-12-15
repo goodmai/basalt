@@ -147,6 +147,9 @@ public enum GrammarSafetyGuard {
         guard depth <= limits.maxRecursionDepth else {
             throw .recursionDepthExceeded(depth: depth, limit: limits.maxRecursionDepth)
         }
+        if hasNestedQuantifier(in: pattern) {
+            throw .dfaStateExplosion(estimated: limits.maxDFAStates + 1, limit: limits.maxDFAStates)
+        }
         let estimatedStates = estimateDFAStates(source: pattern, ruleCount: 1, maxQuantifier: maxQuantifier)
         guard estimatedStates <= limits.maxDFAStates else {
             throw .dfaStateExplosion(estimated: estimatedStates, limit: limits.maxDFAStates)
@@ -301,5 +304,114 @@ extension GrammarSafetyGuard {
         let branchFactor = alternations * 16 + repeats * 12
         let quantifierCost = maxQuantifier > 0 ? maxQuantifier * max(1, alternations + 1) : 0
         return base + branchFactor + quantifierCost
+    }
+}
+
+private extension GrammarSafetyGuard {
+    struct QuantifierInfo {
+        let endIndex: Int
+        let repeats: Bool
+        let wideOrUnbounded: Bool
+    }
+
+    struct GroupQuantifierState {
+        var hasAny = false
+        var hasWideOrUnbounded = false
+    }
+
+    static func scanDigits(from start: Int, in scalars: [UnicodeScalar]) -> (nextIndex: Int, value: Int, count: Int) {
+        var i = start
+        var value = 0
+        var count = 0
+        while i < scalars.count, scalars[i].value >= 48, scalars[i].value <= 57 {
+            value = min(1_000_000, value * 10 + Int(scalars[i].value - 48))
+            count += 1
+            i += 1
+        }
+        return (i, value, count)
+    }
+
+    static func classifyQuantifier(at index: Int, in scalars: [UnicodeScalar]) -> QuantifierInfo? {
+        guard index < scalars.count else { return nil }
+        let scalar = scalars[index]
+        if scalar == "*" || scalar == "+" {
+            return QuantifierInfo(endIndex: index, repeats: true, wideOrUnbounded: true)
+        }
+        guard scalar == "{" else { return nil }
+        let minScan = scanDigits(from: index + 1, in: scalars)
+        guard minScan.count > 0, minScan.nextIndex < scalars.count else { return nil }
+        if scalars[minScan.nextIndex] == "}" {
+            return QuantifierInfo(endIndex: minScan.nextIndex, repeats: minScan.value > 1, wideOrUnbounded: false)
+        }
+        guard scalars[minScan.nextIndex] == "," else { return nil }
+        let maxScan = scanDigits(from: minScan.nextIndex + 1, in: scalars)
+        guard maxScan.nextIndex < scalars.count, scalars[maxScan.nextIndex] == "}" else { return nil }
+        let wide = maxScan.count == 0 || (maxScan.value > minScan.value && maxScan.value > 4)
+        let repeats = maxScan.count == 0 || maxScan.value > 1
+        return QuantifierInfo(endIndex: maxScan.nextIndex, repeats: repeats, wideOrUnbounded: wide)
+    }
+
+    static func markCurrentGroup(_ stack: inout [GroupQuantifierState], info: QuantifierInfo) {
+        guard !stack.isEmpty else { return }
+        let last = stack.count - 1
+        stack[last].hasAny = true
+        if info.wideOrUnbounded {
+            stack[last].hasWideOrUnbounded = true
+        }
+    }
+
+    static func handleClosingParen(
+        at index: Int,
+        in scalars: [UnicodeScalar],
+        stack: inout [GroupQuantifierState]
+    ) -> (nested: Bool, nextIndex: Int) {
+        guard let inner = stack.popLast() else {
+            return (false, index + 1)
+        }
+        guard let outer = classifyQuantifier(at: index + 1, in: scalars) else {
+            if inner.hasAny, !stack.isEmpty {
+                let last = stack.count - 1
+                stack[last].hasAny = true
+                if inner.hasWideOrUnbounded { stack[last].hasWideOrUnbounded = true }
+            }
+            return (false, index + 1)
+        }
+        if (outer.wideOrUnbounded && inner.hasAny) || (outer.repeats && inner.hasWideOrUnbounded) {
+            return (true, outer.endIndex + 1)
+        }
+        markCurrentGroup(&stack, info: outer)
+        if inner.hasWideOrUnbounded, !stack.isEmpty {
+            stack[stack.count - 1].hasWideOrUnbounded = true
+        }
+        return (false, outer.endIndex + 1)
+    }
+
+    static func hasNestedQuantifier(in source: String) -> Bool {
+        let scalars = Array(source.unicodeScalars)
+        var escaped = false
+        var inCharClass = false
+        var stack: [GroupQuantifierState] = []
+        var index = 0
+        while index < scalars.count {
+            let scalar = scalars[index]
+            if escaped { escaped = false; index += 1; continue }
+            if scalar == "\\" { escaped = true; index += 1; continue }
+            if inCharClass { if scalar == "]" { inCharClass = false }; index += 1; continue }
+            if scalar == "[" { inCharClass = true; index += 1; continue }
+            if scalar == "(" { stack.append(GroupQuantifierState()); index += 1; continue }
+            if scalar == ")" {
+                let result = handleClosingParen(at: index, in: scalars, stack: &stack)
+                if result.nested { return true }
+                index = result.nextIndex
+                continue
+            }
+            if let q = classifyQuantifier(at: index, in: scalars) {
+                markCurrentGroup(&stack, info: q)
+                index = q.endIndex + 1
+                continue
+            }
+            index += 1
+        }
+        return false
     }
 }

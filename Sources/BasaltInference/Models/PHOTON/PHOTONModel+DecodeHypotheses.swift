@@ -252,7 +252,8 @@ extension PHOTONModel {
             guard SylvesterPaleyRHT.supports(inFeatures) else { return nil }
             let weight = MLX.dequantized(
                 qLinear.weight, scales: qLinear.scales, biases: qLinear.biases,
-                groupSize: qLinear.groupSize, bits: qLinear.bits, mode: qLinear.mode, dtype: .float32
+                groupSize: qLinear.groupSize, bits: qLinear.bits, mode: qLinear.mode,
+                globalScale: qLinear.globalScale, dtype: .float32
             )
             let replaced = LAMQTrellisLinear.quantize(weight: weight, bias: qLinear.bias, format: .rtr2, seed: seed)
             return (replaced, quantizedLinearByteCount(qLinear), trellisByteCount(replaced))
