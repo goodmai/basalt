@@ -136,7 +136,7 @@ extension ConvertModelSheet {
             recipePicker(draft)
         case .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .dense, .gaugeRoPE, .tucker3dGaugeRoPE:
             rateBudgetAndKVParameters(draft)
-        case .lamqTrellis, .lamqLloydMax:
+        case .lamqTrellis, .lamqLloydMax, .lamqNested4:
             lamqParameters(draft)
         }
     }
@@ -446,6 +446,10 @@ extension ConvertModelSheet {
         }
         if draft.family == .lamqTrellis && draft.lamqTrellisVariant == .rtr0p5 {
             Text("Sub-1-bit 2D row-trellis (0.5 bpw) with 16-lane Metal GEMV.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        } else if draft.family == .lamqNested4 {
+            Text("Nested 4→3→2 bpw Gaussian compander with O(1) bit-plane truncation.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         } else {

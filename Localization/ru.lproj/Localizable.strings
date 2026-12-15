@@ -585,6 +585,8 @@
 "LAMQ Trellis (rtr / ht)" = "LAMQ Решётка (rtr / ht)";
 "LAMQ Trellis (rtr / ht / rtr0p5)" = "LAMQ Решётка (rtr / ht / rtr0p5)";
 "LAMQ Lloyd-Max (lm)" = "LAMQ Ллойд-Макс (lm)";
+"LAMQ Nested (nested4)" = "LAMQ Вложенный (nested4)";
+"Nested 4→3→2 bpw Gaussian compander with O(1) bit-plane truncation." = "Вложенный 4→3→2 bpw гауссов компандер с O(1) отсечением битовых плоскостей.";
 "Trellis Variant" = "Вариант решётки";
 "Row Trellis (rtr)" = "Строчная (rtr)";
 "Hash Trellis (ht)" = "Хэш-решётка (ht)";

@@ -326,6 +326,9 @@ extension LAMQCodebooks {
             eval(codes, scales)
             return ["\(base).lamq_codes": codes, "\(base).lamq_scales": scales]
         }
+        if entry.method == "nested4" {
+            return try encodeNestedLinear(base: base, weight: wf, entry: entry)
+        }
         let signs = rhtSigns(length: wf.dim(-1), seed: entry.seed)
         let rotated = MACaQFusedKernels.blockHadamard(wf, scaleVector: signs, blockSize: entry.rhtBlock, isInverse: false)
         let (codes, scales): (MLXArray, MLXArray)
@@ -343,6 +346,9 @@ extension LAMQCodebooks {
     package static func decodeLinear(codes: MLXArray, scales: MLXArray, entry: LAMQLayerEntry, dtype: DType) throws(BasaltError) -> MLXArray {
         if entry.method == "lm" {
             return decodeLloydMax(codes: codes, scales: scales, shape: entry.shape, bits: entry.bits, groupSize: entry.groupSize, dtype: dtype)
+        }
+        if entry.method == "nested4" {
+            return try decodeNestedLinear(codes: codes, scales: scales, entry: entry, dtype: dtype)
         }
         let inDim = entry.shape.last ?? 1
         let rotated: MLXArray = if entry.method == "rtr0p5" {

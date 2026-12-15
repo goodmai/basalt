@@ -147,7 +147,11 @@ package enum LAMQUniversalConverter {
 
     private static func averageBPW(for manifest: LAMQPackedManifest) -> Double {
         let entries = Array(manifest.layers.values)
-        let fallback = manifest.method == "rtr0p5" ? 0.55 : (Double(manifest.bits) + 0.15)
+        let fallback: Double = switch manifest.method {
+        case "rtr0p5": 0.55
+        case "nested4": 4.08
+        default: Double(manifest.bits) + 0.15
+        }
         guard !entries.isEmpty else {
             return fallback
         }
@@ -157,6 +161,8 @@ package enum LAMQUniversalConverter {
             let count = Double(max(1, entry.shape.reduce(1, *)))
             let bpw: Double = if entry.method == "rtr0p5" {
                 0.5 + 16.0 / Double(max(64, entry.shape.last ?? 64))
+            } else if entry.method == "nested4" {
+                4.0 + 16.0 / Double(max(8, entry.shape.last ?? 64))
             } else {
                 Double(entry.bits) + 16.0 / Double(max(8, entry.groupSize))
             }
@@ -226,6 +232,13 @@ extension LAMQUniversalConverter {
                 method: "lm",
                 bits: b,
                 allowedBits: [4, 5, 6, 8]
+            )
+        case .lamqNested4:
+            return TargetSpec(
+                targetString: target.specString,
+                method: "nested4",
+                bits: 4,
+                allowedBits: [4]
             )
         default:
             throw .invalidRequestStructure(details: "convert: expected lamq:* target, got \(target.specString)")
@@ -464,6 +477,9 @@ extension LAMQUniversalConverter {
         }
         if entry.method == "rtr0p5" {
             return (2 ... 3).contains(entry.shape.count) && inDim >= 64 && inDim.isMultiple(of: 64) && entry.bits == 0
+        }
+        if entry.method == "nested4" {
+            return (2 ... 3).contains(entry.shape.count) && inDim.isMultiple(of: 8) && [2, 3, 4].contains(entry.bits)
         }
         return inDim.isMultiple(of: 8)
             && inDim.isMultiple(of: entry.groupSize)
