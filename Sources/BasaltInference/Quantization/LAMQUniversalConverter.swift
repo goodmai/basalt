@@ -54,7 +54,7 @@ package struct LAMQSplitManifest: Codable, Sendable, Equatable {
     }
 }
 
-package struct LAMQManifest: Codable, Sendable, Equatable {
+package struct LAMQPackedManifest: Codable, Sendable, Equatable {
     package var format: String
     package var target: String
     package var method: String
@@ -93,10 +93,24 @@ package enum LAMQUniversalConverter {
         guard FileManager.default.fileExists(atPath: url.path) else {
             return nil
         }
-        let manifest: LAMQManifest
+        let data: Data
         do {
-            let data = try Data(contentsOf: url)
-            manifest = try JSONDecoder().decode(LAMQManifest.self, from: data)
+            data = try Data(contentsOf: url)
+        } catch {
+            throw .modelConfigurationInvalid(path: url.path, reason: "Invalid \(manifestFileName): \(error.localizedDescription)")
+        }
+        if isUpstreamLAMQFormat(data: data) {
+            let upstream = try LAMQFormatDetector.parseLAMQManifest(data: data, path: url.path)
+            return DetectedSourceCheckpoint(
+                format: "lamq:upstream",
+                effectiveBPW: averageUpstreamBPW(for: upstream),
+                totalBytes: bytes,
+                requiresCanonicalDecode: true
+            )
+        }
+        let manifest: LAMQPackedManifest
+        do {
+            manifest = try JSONDecoder().decode(LAMQPackedManifest.self, from: data)
             _ = try QuantizationTarget.parse(manifest.target)
         } catch let err as BasaltError {
             throw err
@@ -112,7 +126,26 @@ package enum LAMQUniversalConverter {
         )
     }
 
-    private static func averageBPW(for manifest: LAMQManifest) -> Double {
+    private static func isUpstreamLAMQFormat(data: Data) -> Bool {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let format = obj["format"] as? String else {
+            return false
+        }
+        return format == BasaltCore::LAMQManifest.formatIdentifier
+    }
+
+    private static func averageUpstreamBPW(for manifest: BasaltCore::LAMQManifest) -> Double {
+        var weightedBits = 0.0
+        var totalParams = 0.0
+        for spec in manifest.matrices.values {
+            let count = Double(max(1, spec.rows * spec.columns))
+            weightedBits += count * Double(spec.bits)
+            totalParams += count
+        }
+        return totalParams > 0 ? (weightedBits / totalParams) : 4.0
+    }
+
+    private static func averageBPW(for manifest: LAMQPackedManifest) -> Double {
         let entries = Array(manifest.layers.values)
         guard !entries.isEmpty else {
             return Double(manifest.bits) + 0.15
@@ -285,7 +318,7 @@ extension LAMQUniversalConverter {
             )
             try encoder.encode(split).write(to: outputURL.appending(component: splitFileName))
         }
-        let manifest = LAMQManifest(
+        let manifest = LAMQPackedManifest(
             format: formatIdentifier,
             target: spec.targetString,
             method: spec.method,
@@ -311,7 +344,10 @@ extension LAMQUniversalConverter {
     ) throws -> WeightConverter.Summary {
         let manifestURL = source.appending(component: manifestFileName)
         let manifestData = try Data(contentsOf: manifestURL)
-        let manifest = try JSONDecoder().decode(LAMQManifest.self, from: manifestData)
+        if isUpstreamLAMQFormat(data: manifestData) {
+            return try exportUpstreamDense(from: source, to: output, dtype: dtype, onStep: onStep)
+        }
+        let manifest = try JSONDecoder().decode(LAMQPackedManifest.self, from: manifestData)
         try UniversalSourceReader.prepareCleanDenseConfigAndSidecars(from: source, to: output, dtype: dtype)
         let shards = UniversalSourceReader.shardNames(in: source)
         var companions = ShardCompanions(shards: shards.map { source.appending(component: $0) })
@@ -333,10 +369,34 @@ extension LAMQUniversalConverter {
         return summary
     }
 
+    private static func exportUpstreamDense(
+        from source: URL,
+        to output: URL,
+        dtype: DType,
+        onStep: (@Sendable (String) -> Void)?
+    ) throws -> WeightConverter.Summary {
+        try UniversalSourceReader.prepareCleanDenseConfigAndSidecars(from: source, to: output, dtype: dtype)
+        let (_, weights) = try LAMQPackReader.loadLAMQModelWeights(directory: source, dtype: dtype)
+        var writer = ShardWriter(directory: output, maxBytes: 5 << 30, metadata: ["format": "mlx"])
+        var summary = WeightConverter.Summary()
+        summary.bytesBefore = Int(UniversalSourceReader.directoryWeightBytes(source))
+        for key in weights.keys.sorted() {
+            guard let tensor = weights[key] else { continue }
+            eval(tensor)
+            summary.tensors += 1
+            summary.outputTensors += 1
+            summary.bytesAfter += tensor.nbytes
+            try writer.add([key: tensor])
+        }
+        summary.shards = try writer.finish()
+        onStep?("canonical upstream LAMQ decode wrote \(summary.outputTensors) tensor(s) in \(summary.shards) shard(s)")
+        return summary
+    }
+
     private struct ShardDecodeContext {
         let arrays: [String: MLXArray]
         let shard: URL
-        let manifest: LAMQManifest
+        let manifest: LAMQPackedManifest
         let dtype: DType
     }
 

@@ -43,12 +43,12 @@ private enum LAMQTestOracle {
 
     static func swapLinears(
         in model: Module,
-        transform: (String, Linear) -> Module
+        transform: (String, Linear) throws -> Module
     ) throws {
         var replacements: [(String, Module)] = []
         for (path, module) in model.leafModules().flattened() {
             if let linear = module as? Linear, type(of: module) == Linear.self {
-                replacements.append((path, transform(path, linear)))
+                replacements.append((path, try transform(path, linear)))
             }
         }
         model.update(modules: ModuleChildren.unflattened(replacements))
@@ -295,14 +295,18 @@ struct LAMQTrellisLinearParityTests {
     }
 
     private func assertLinearParity(format: LAMQFormat, width: Int) throws {
-        let outFeatures = 32
-        let weight = withRandomState(MLXRandom.RandomState(seed: UInt64(width + format.bitsPerWeight))) {
-            MLXRandom.normal([outFeatures, width]) * Float(0.05)
-        }
+        let outFeatures = width == 256 ? 16 : 32
         let bias = MLXArray((0 ..< outFeatures).map { Float($0) * 0.01 - 0.15 })
         let outRot = (format == .ht2 || format == .rtr4)
-        let layer = LAMQTrellisLinear.quantize(
-            weight: weight, bias: bias, format: format, seed: 1384, outRot: outRot)
+        let layer: LAMQTrellisLinear
+        if width == 256 {
+            let weight = withRandomState(MLXRandom.RandomState(seed: UInt64(width + format.bitsPerWeight))) {
+                MLXRandom.normal([outFeatures, width]) * Float(0.05)
+            }
+            layer = LAMQTrellisLinear.quantize(weight: weight, bias: bias, format: format, seed: 1384, outRot: outRot)
+        } else {
+            layer = try makePackedLinear(format: format, outFeatures: outFeatures, width: width, bias: bias, outRot: outRot)
+        }
         let wFP32 = layer.decodedWeight(dtype: .float32)
         eval(wFP32)
 
@@ -323,6 +327,37 @@ struct LAMQTrellisLinearParityTests {
         }
     }
 
+    private func makePackedLinear(
+        format: LAMQFormat,
+        outFeatures: Int,
+        width: Int,
+        bias: MLXArray?,
+        outRot: Bool
+    ) throws -> LAMQTrellisLinear {
+        let inFact = try #require(SylvesterPaleyRHT.factors(dimension: width, seed: 1384))
+        let outFact = outRot ? SylvesterPaleyRHT.factors(dimension: outFeatures, seed: 228) : nil
+        if outRot {
+            #expect(outFact != nil)
+        }
+        let bits = format.bitsPerWeight
+        let scales = MLXArray((0 ..< outFeatures).map { Float(0.02 + 0.004 * Double($0 % 7)) }).asType(.float16)
+        let lut: MLXArray
+        let codes: MLXArray
+        if format.isTrellis {
+            let wpr = (width * bits) / 32
+            codes = MLXArray(LAMQTestOracle.randomUInt32Words(count: outFeatures * wpr, seed: UInt64(width + bits)), [outFeatures, wpr])
+            lut = LAMQCodebook.defaultEMeansLUT(format: format, seed: 1384)
+        } else {
+            let idx = MLXArray((0 ..< (outFeatures * width)).map { UInt8(($0 * 13 + $0 / width) % (1 << bits)) }, [outFeatures, width])
+            codes = TrellisSRAMMetalKernels.packLloydMaxCodes(idx, bits: bits)
+            lut = MLXArray(LAMQCodebook.defaultLloydMaxLevels(bits: bits))
+        }
+        let spec = LAMQTrellisLayerSpec(
+            format: format, inFeatures: width, outFeatures: outFeatures,
+            signsIn: inFact.signs, signsOut: outFact?.signs)
+        return LAMQTrellisLinear(packed: LAMQTrellisPackedWeights(codes: codes, scales: scales, lut: lut, bias: bias), spec: spec)
+    }
+
     @Test("LAMQTrellisLinear update(parameters:) refreshes cached RHT sign factors")
     func updateParametersRefreshesSigns() throws {
         let layer = LAMQTrellisLinear.quantize(
@@ -333,20 +368,30 @@ struct LAMQTrellisLinearParityTests {
         #expect(LAMQTestOracle.maxAbsDiff(layer.inFactors.signs, newIn) == 0)
     }
 
-    @Test("TinyModel(.qwen3) with LAMQTrellisLinear layers matches FP32 dequantized model logits and greedy tokens (#228)",
+    @Test("TinyModel(.qwen3Small) with LAMQTrellisLinear layers matches FP32 dequantized model logits and greedy tokens (#228)",
           arguments: [LAMQFormat.ht2, .ht3, .rtr2, .rtr4, .lm4, .lm6, .lm8])
     func tinyModelQwen3Parity(format: LAMQFormat) throws {
-        let quantizedModel = try TinyModel.make(.qwen3)
+        let quantizedModel = try TinyModel.make(.qwen3Small)
         var capturedWeights: [String: (weight: MLXArray, bias: MLXArray?)] = [:]
         try LAMQTestOracle.swapLinears(in: quantizedModel) { path, linear in
             if path == "lm_head" { return linear }
-            let layer = LAMQTrellisLinear.quantize(linear, format: format, seed: 228, outRot: true)
+            let layer: LAMQTrellisLinear
+            if format == .rtr4 || format.isLloydMax {
+                layer = LAMQTrellisLinear.quantize(linear, format: format, seed: 228, outRot: true)
+            } else {
+                layer = try makePackedLinear(
+                    format: format,
+                    outFeatures: linear.weight.dim(0),
+                    width: linear.weight.dim(1),
+                    bias: linear.bias,
+                    outRot: true)
+            }
             capturedWeights[path] = (layer.decodedWeight(dtype: .float32), layer.bias)
             return layer
         }
         quantizedModel.train(false)
 
-        let refModel = try TinyModel.make(.qwen3)
+        let refModel = try TinyModel.make(.qwen3Small)
         try LAMQTestOracle.swapLinears(in: refModel) { path, linear in
             guard let pair = capturedWeights[path] else { return linear }
             return Linear(weight: pair.weight, bias: pair.bias)

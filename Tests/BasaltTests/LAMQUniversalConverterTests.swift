@@ -195,7 +195,7 @@ struct LAMQUniversalConverterE2ETests {
         #expect(detLAMQ.format == "lamq:rtr3" && detLAMQ.requiresCanonicalDecode)
 
         let manifestData = try Data(contentsOf: lamqDir.appending(component: "lamq.json"))
-        let manifest = try JSONDecoder().decode(LAMQManifest.self, from: manifestData)
+        let manifest = try JSONDecoder().decode(LAMQPackedManifest.self, from: manifestData)
         #expect(manifest.target == "lamq:rtr3" && manifest.quantPlan == "knapsack" && manifest.embedBuckets)
         #expect(manifest.splitFile == "split.json")
         #expect(!(manifest.embeddingBuckets ?? [:]).isEmpty)

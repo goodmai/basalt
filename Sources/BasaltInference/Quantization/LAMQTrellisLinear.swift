@@ -377,9 +377,13 @@ private extension LAMQCodebook {
         let b = g * k
         let steps = n / g
         let totalBits = n * k
-        let keepCount = b <= 2 ? 256 : 64
-        var cost = [Float](repeating: 0, count: 4096)
+        let maxPrefixes = b >= 6 ? 8 : (b >= 3 ? 16 : 32)
+        var cost = [Float](repeating: .infinity, count: 4096)
+        var nextCost = [Float](repeating: .infinity, count: 4096)
         var backptr = [UInt16](repeating: 0, count: steps * 4096)
+        var active = Array(0 ..< 4096)
+        var nextActive: [Int] = []
+        nextActive.reserveCapacity(1024)
         let initCol = n - g
         for s in 0 ..< 4096 {
             cost[s] = groupSquaredError(rowNorm, col: initCol, state: s, g: g, table: table)
@@ -387,23 +391,47 @@ private extension LAMQCodebook {
         for step in 1 ..< steps {
             let col = n - (step + 1) * g
             let validTopBits = max(0, min(b, totalBits - (step * b + 12 - b)))
-            let candidates = topStateIndices(cost: cost, limit: keepCount)
-            var nextCost = [Float](repeating: .infinity, count: 4096)
+            let candidates = bestPrefixStates(active: active, cost: cost, b: b, limit: maxPrefixes)
+            nextActive.removeAll(keepingCapacity: true)
             for sPrev in candidates {
-                let baseNext = sPrev >> b
-                let prevCost = cost[sPrev]
-                for nb in 0 ..< (1 << validTopBits) {
-                    let sNext = baseNext | (nb << (12 - b))
-                    let cand = prevCost + groupSquaredError(rowNorm, col: col, state: sNext, g: g, table: table)
-                    if cand < nextCost[sNext] {
-                        nextCost[sNext] = cand
-                        backptr[step * 4096 + sNext] = UInt16(sPrev)
-                    }
-                }
+                expandTrellisState(
+                    sPrev: sPrev, prevCost: cost[sPrev], step: step, col: col, b: b, g: g,
+                    validTopBits: validTopBits, rowNorm: rowNorm, table: table,
+                    nextCost: &nextCost, nextActive: &nextActive, backptr: &backptr)
             }
-            cost = nextCost
+            for idx in active { cost[idx] = .infinity }
+            swap(&cost, &nextCost)
+            swap(&active, &nextActive)
         }
         return packViterbiPath(cost: cost, backptr: backptr, steps: steps, bitsPerStep: b, wpr: wpr)
+    }
+
+    static func expandTrellisState(
+        sPrev: Int,
+        prevCost: Float,
+        step: Int,
+        col: Int,
+        b: Int,
+        g: Int,
+        validTopBits: Int,
+        rowNorm: [Float],
+        table: [Float],
+        nextCost: inout [Float],
+        nextActive: inout [Int],
+        backptr: inout [UInt16]
+    ) {
+        let baseNext = sPrev >> b
+        let shift = 12 - b
+        let rowOffset = step * 4096
+        for nb in 0 ..< (1 << validTopBits) {
+            let sNext = baseNext | (nb << shift)
+            let cand = prevCost + groupSquaredError(rowNorm, col: col, state: sNext, g: g, table: table)
+            if cand < nextCost[sNext] {
+                if nextCost[sNext].isInfinite { nextActive.append(sNext) }
+                nextCost[sNext] = cand
+                backptr[rowOffset + sNext] = UInt16(sPrev)
+            }
+        }
     }
 
     static func groupSquaredError(
@@ -413,6 +441,10 @@ private extension LAMQCodebook {
         g: Int,
         table: [Float]
     ) -> Float {
+        if g == 1 {
+            let diff = rowNorm[col] - table[state]
+            return diff * diff
+        }
         var err: Float = 0
         for u in 0 ..< g {
             let diff = rowNorm[col + u] - table[state * g + u]
@@ -421,13 +453,27 @@ private extension LAMQCodebook {
         return err
     }
 
-    static func topStateIndices(cost: [Float], limit: Int) -> [Int] {
-        if limit >= 4096 { return Array(0 ..< 4096) }
-        return (0 ..< 4096)
-            .filter { cost[$0].isFinite }
-            .sorted { cost[$0] < cost[$1] }
-            .prefix(limit)
-            .map { $0 }
+    static func bestPrefixStates(active: [Int], cost: [Float], b: Int, limit: Int) -> [Int] {
+        let prefixCount = 1 << max(0, 12 - b)
+        var bestState = [Int](repeating: -1, count: prefixCount)
+        var usedPrefixes: [Int] = []
+        usedPrefixes.reserveCapacity(min(prefixCount, active.count))
+        for sPrev in active {
+            let c = cost[sPrev]
+            guard c.isFinite else { continue }
+            let prefix = sPrev >> b
+            let cur = bestState[prefix]
+            if cur < 0 {
+                usedPrefixes.append(prefix)
+                bestState[prefix] = sPrev
+            } else if c < cost[cur] {
+                bestState[prefix] = sPrev
+            }
+        }
+        var states = usedPrefixes.map { bestState[$0] }
+        if states.count <= limit { return states }
+        states.sort { cost[$0] < cost[$1] }
+        return Array(states.prefix(limit))
     }
 
     static func packViterbiPath(
