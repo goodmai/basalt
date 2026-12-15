@@ -3,7 +3,7 @@ import Foundation
 public enum GGMLType: UInt32, Sendable, Equatable, CaseIterable {
     case f32 = 0, f16 = 1, q4_0 = 2, q8_0 = 8, q2K = 10, q3K = 11, q4K = 12, q5K = 13, q6K = 14
     case iq2XXS = 16, iq2XS = 17, iq3XXS = 18, iq1S = 19, iq4NL = 20, iq3S = 21, iq2S = 22, iq4XS = 23, iq1M = 29, bf16 = 30
-    case q2_0 = 42
+    case q2_0 = 42, mxfp4 = 39
 
     public var block: (elements: Int, bytes: Int) {
         switch self {
@@ -12,6 +12,7 @@ public enum GGMLType: UInt32, Sendable, Equatable, CaseIterable {
         case .q4_0: (32, 18)
         case .q8_0: (32, 34)
         case .q2_0: (64, 18)
+        case .mxfp4: (32, 17)
         case .iq4NL: (32, 18)
         case .q2K: (256, 84)
         case .q3K: (256, 110)

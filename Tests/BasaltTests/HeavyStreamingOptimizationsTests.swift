@@ -122,4 +122,36 @@ struct HeavyStreamingOptimizationsTests {
         #expect(abs(g4.weights - refWeights).max().item(Float.self) < 1e-5)
         #expect(abs(ds.weights - refWeights).max().item(Float.self) < 1e-5)
     }
+
+    @Test("GGMLType.mxfp4 (type 39) CPU dequant matches Metal dequant and matvec across normal and subnormal E8M0 scales")
+    func ggmlMXFP4CPUAndMetalParity() throws {
+        #expect(GGMLType(rawValue: 39) == .mxfp4)
+        #expect(GGMLType.mxfp4.block == (32, 17))
+        let rows = 8
+        let blocksPerRow = 4
+        let cols = blocksPerRow * 32
+        var raw = [UInt8](repeating: 0, count: rows * blocksPerRow * 17)
+        let exponents: [UInt8] = [0, 1, 2, 120, 125, 127, 128, 130]
+        for r in 0 ..< rows {
+            for b in 0 ..< blocksPerRow {
+                let base = (r * blocksPerRow + b) * 17
+                raw[base] = exponents[(r + b) % exponents.count]
+                for j in 0 ..< 16 {
+                    let lo = UInt8((j + r) & 15)
+                    let hi = UInt8((15 - j + b) & 15)
+                    raw[base + 1 + j] = lo | (hi << 4)
+                }
+            }
+        }
+        let cpuFloats = GGUFDequant.floats(Data(raw), type: .mxfp4, count: rows * cols)
+        let packed = MLXArray(raw, [rows, blocksPerRow * 17])
+        let gpuDequant = GGUFKernels.dequantize(packed, type: .mxfp4, columns: cols, dtype: .float32)
+        let cpuArray = MLXArray(cpuFloats, [rows, cols])
+        let x = withRandomState(MLXRandom.RandomState(seed: 39)) { MLXRandom.normal([1, cols], dtype: .float32) }
+        let gpuMV = GGUFKernels.matvec(x, packed, type: .mxfp4)
+        let refMV = matmul(x, cpuArray.T)
+        eval(gpuDequant, gpuMV, refMV)
+        #expect(abs(gpuDequant - cpuArray).max().item(Float.self) < 1e-36)
+        #expect(abs(gpuMV - refMV).max().item(Float.self) < 1e-4)
+    }
 }

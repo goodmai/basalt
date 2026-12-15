@@ -13,6 +13,7 @@ public enum GGUFMetalSource {
         + table("gguf_iq3xxs", "uint", ggmlIQ3XXSGrid, suffix: "u") + table("gguf_iq3s", "uint", ggmlIQ3SGrid, suffix: "u")
         + table("gguf_ksigns", "uchar", ggmlSignsIQ2XS)
         + "constant float gguf_kvalues[16] = {\(ggmlValuesIQ4NL.map { "\($0).0f" }.joined(separator: ","))};\n"
+        + "constant float gguf_mxfp4[16] = {0.0f,1.0f,2.0f,3.0f,4.0f,6.0f,8.0f,12.0f,0.0f,-1.0f,-2.0f,-3.0f,-4.0f,-6.0f,-8.0f,-12.0f};\n"
 
     static let helpers = """
         #include <metal_stdlib>
@@ -22,6 +23,7 @@ public enum GGUFMetalSource {
         inline float gguf_h16(device const uchar* b, uint o) { return float(as_type<half>(ushort(gguf_u16(b, o)))); }
         inline float gguf_byte(ulong v, uint j) { return float((v >> (8 * j)) & 0xff); }
         inline float gguf_signed(float v, uint signs, uint bit) { return ((signs >> bit) & 1) ? -v : v; }
+        inline float gguf_e8m0_half(uint e) { return as_type<float>(e < 2u ? (0x00200000u << e) : ((e - 1u) << 23u)); }
 
         """
 
@@ -77,6 +79,13 @@ public enum GGUFMetalSource {
                     y[4u * j + 1u] = d * float(int((q >> 2u) & 3u) - 1);
                     y[4u * j + 2u] = d * float(int((q >> 4u) & 3u) - 1);
                     y[4u * j + 3u] = d * float(int((q >> 6u) & 3u) - 1);
+                }
+            } else if (Q == 39) {
+                float d = gguf_e8m0_half(uint(b[0]));
+                for (uint j = 0; j < 16; ++j) {
+                    uint q = b[1 + j];
+                    y[j] = d * gguf_mxfp4[q & 15u];
+                    y[j + 16] = d * gguf_mxfp4[q >> 4u];
                 }
             } else if (Q == 8) {
                 float d = gguf_h16(b, 0);
