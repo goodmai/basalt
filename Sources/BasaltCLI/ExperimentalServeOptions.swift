@@ -6,6 +6,8 @@ import BasaltSpeech
 
 extension MACaQActivationMode: ExpressibleByArgument {}
 extension RingTransportBackend: ExpressibleByArgument {}
+extension PHOTONParallelL0Mode: ExpressibleByArgument {}
+extension PHOTONTrunkQuantMode: ExpressibleByArgument {}
 
 struct ExperimentalServeOptions: ParsableArguments {
     @Flag(
@@ -158,6 +160,24 @@ struct ExperimentalServeOptions: ParsableArguments {
     )
     var wscAdapter = false
 
+    @Option(
+        name: .customLong("photon-lm-head-shortlist"),
+        help: "PHOTON hypothesis H1: project decoded logits over the first K vocabulary tokens + special/added tokens with 1/8 OOV prompt auto-fallback (default: off)"
+    )
+    var photonLMHeadShortlist: Int?
+
+    @Option(
+        name: .customLong("photon-parallel-l0"),
+        help: "PHOTON hypothesis H2: Level-0 chunk decode mode across C_1 tokens: off (default), verify (lossless batched greedy verify), or direct (single parallel L0 pass upper bound)"
+    )
+    var photonParallelL0: PHOTONParallelL0Mode = .off
+
+    @Option(
+        name: .customLong("photon-trunk-quant"),
+        help: "PHOTON hypothesis H3: quantize only top-level trunk (levels.last) linear layers at load time: none (default) or lamq:rtr2"
+    )
+    var photonTrunkQuant: PHOTONTrunkQuantMode = .none
+
     func applyKernelEnvironment(_ set: (String, String) -> Void = { setenv($0, $1, 1) }) {
         if macaqActivations != .fp16 { set("BASALT_MACAQ_ACTIVATIONS", macaqActivations.rawValue) }
         if let loopExit { set("BASALT_LOOP_EXIT", String(loopExit)) }
@@ -183,6 +203,9 @@ struct ExperimentalServeOptions: ParsableArguments {
         }
         if let aneVisionTower, !CoreAIVisionTower.isBundle(URL(fileURLWithPath: aneVisionTower)) {
             throw ValidationError("--ane-vision-tower \(aneVisionTower) is not a Core AI vision tower bundle (metadata.json and tower.aimodel)")
+        }
+        if let photonLMHeadShortlist, photonLMHeadShortlist <= 0 {
+            throw ValidationError("--photon-lm-head-shortlist must be positive, got \(photonLMHeadShortlist)")
         }
     }
 

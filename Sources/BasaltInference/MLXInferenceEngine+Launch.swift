@@ -124,6 +124,17 @@ extension MLXInferenceEngine {
                 model: model, input: input, maxTokens: options.params.maxTokens, config: diffusion,
                 stopTokenIds: DiffusionTokenIterator.stopTokens(context.configuration, tokenizer: context.tokenizer, extra: model.additionalStopTokens)))
         }
+        if let photon = context.model as? PHOTONModel,
+           photon.decodeBoostRuntime?.options.requiresCustomIterator == true,
+           !carriesMoreThanTokens(input),
+           options.batch == nil,
+           !options.mtp,
+           options.ringShards == nil
+        {
+            return start.uncached(try PHOTONDecodeBoostTokenIterator(
+                input: input, model: photon, parameters: launchParams,
+                components: options.components, forwardProbe: context.probe))
+        }
         if options.mtp, let drafter = context.mtpDrafter, !carriesMoreThanTokens(input) {
             return try start.mtp(
                 MTPRequest(drafter: drafter, blockSize: options.mtpBlockSize ?? MTPSidecar.defaultBlockSize(for: drafter), prefix: options.mtpPrefix), prompt: prompt,
