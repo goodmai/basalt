@@ -226,6 +226,7 @@ extension ServeConfigFile {
         "serve.experimental_ring_attention": .int("--experimental-ring-attention"),
         "serve.experimental_ring_kv": .int("--experimental-ring-attention"),
         "serve.experimental_ring_hostfile": .text("--experimental-ring-hostfile"),
+        "serve.vocab_codec": .text("--vocab-codec"),
         "serve.speculative.experimental_mtp_draft_head": .flag(on: "--experimental-mtp-draft-head", off: nil),
         "serve.speculative.experimental_mtp_draft_experts": .int("--experimental-mtp-draft-experts"),
         "serve.experimental_adaptive_thinking_budget": .flag(on: "--experimental-adaptive-thinking-budget", off: nil),

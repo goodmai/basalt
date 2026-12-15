@@ -3,6 +3,52 @@ import BasaltCore
 import BasaltInference
 import Foundation
 
+extension LAMQQuantPlan: ExpressibleByArgument {
+    public init?(argument: String) {
+        guard let parsed = try? LAMQQuantPlan.parse(argument) else { return nil }
+        self = parsed
+    }
+}
+
+struct LAMQConvertOptions: ParsableArguments {
+    @Option(name: .customLong("quant-plan"), help: "LAMQ bit-allocation plan (#1389): uniform (default), knapsack, or accuracy-first")
+    var quantPlan: LAMQQuantPlan?
+
+    @Flag(name: .customLong("embed-buckets"), help: "LAMQ frequency-bucketed mixed-width embeddings (#1389)")
+    var embedBuckets = false
+
+    @Option(name: .customLong("flash-split"), help: "LAMQ flash-split hot RAM fraction in (0, 1] writing split.json (#1389)")
+    var flashSplit: Double?
+
+    func validate(target: QuantizationTarget) throws {
+        let req = LAMQConversionOptions(
+            quantPlan: quantPlan ?? .uniform,
+            embedBuckets: embedBuckets,
+            flashSplitHotFraction: flashSplit
+        )
+        if quantPlan != nil, !target.isLAMQ {
+            throw ValidationError("--quant-plan requires a lamq:* --to target")
+        }
+        do {
+            try req.validate(target: target)
+        } catch {
+            throw ValidationError(error.localizedDescription)
+        }
+    }
+
+    func validateLegacyAbsent() throws {
+        if quantPlan != nil || embedBuckets || flashSplit != nil {
+            throw ValidationError("--quant-plan, --embed-buckets, and --flash-split require --to lamq:<rtr2..4|ht2..3|lm4..8>")
+        }
+    }
+
+    func apply(to request: inout ModelConversionRequest) {
+        request.quantPlan = quantPlan
+        request.embedBuckets = embedBuckets
+        request.flashSplitHotFraction = flashSplit
+    }
+}
+
 extension ConvertSubcommand {
     var usesPVTune: Bool { pvTune || experimentalPvTune }
 
@@ -80,6 +126,7 @@ extension ConvertSubcommand {
             throw ValidationError("--pv-tune is not supported for target '\(target.specString)'")
         }
         try qat.validate(target: target)
+        try lamq.validate(target: target)
         if pvTeacher != nil, !usesPVTune && !experimentalMacaqRefine && !qatRefine {
             throw ValidationError("--pv-teacher requires --pv-tune, --qat-refine, or --experimental-macaq-refine")
         }
@@ -140,6 +187,7 @@ extension ConvertSubcommand {
         req.adapterMergeMode = quantAligned.adapterMergeMode
         req.assumeResidualBase = quantAligned.assumeResidualBase
         surgeryOptions.apply(to: &req)
+        lamq.apply(to: &req)
         req.expertPack = expertPack
         req.containerFormat = out.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasSuffix(".bslt") ? .bslt : container
         return req

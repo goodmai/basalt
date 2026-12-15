@@ -136,6 +136,8 @@ extension ConvertModelSheet {
             recipePicker(draft)
         case .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .dense, .gaugeRoPE, .tucker3dGaugeRoPE:
             rateBudgetAndKVParameters(draft)
+        case .lamqTrellis, .lamqLloydMax:
+            lamqParameters(draft)
         }
     }
 
@@ -428,5 +430,37 @@ extension ConvertModelSheet {
                 if refreshOutput { next.refreshSuggestedOutputId() }
                 store.send(.updateConvertDraft(next))
             })
+    }
+}
+
+extension ConvertModelSheet {
+    @ViewBuilder
+    fileprivate func lamqParameters(_ draft: ConversionDraft) -> some View {
+        if draft.family == .lamqTrellis {
+            Picker("Trellis Variant", selection: binding(draft, \.lamqTrellisVariant, refreshOutput: true)) {
+                Text("Row Trellis (rtr)").tag(LAMQTrellisVariant.rtr)
+                Text("Hash Trellis (ht)").tag(LAMQTrellisVariant.ht)
+            }
+            .pickerStyle(.segmented)
+        }
+        Picker("Bit-width", selection: binding(draft, \.bits, refreshOutput: true)) {
+            ForEach(draft.supportedBits, id: \.self) { b in Text("\(b)-bit").tag(b) }
+        }
+        .pickerStyle(.segmented)
+        Picker("Quant Plan", selection: binding(draft, \.lamqQuantPlan)) {
+            ForEach(LAMQQuantPlan.allCases, id: \.self) { plan in
+                Text(LocalizedStringKey(plan.displayTitle)).tag(plan)
+            }
+        }
+        .pickerStyle(.segmented)
+        Toggle("Frequency-Bucketed Embeddings", isOn: binding(draft, \.lamqEmbedBuckets))
+        Toggle("Flash Split (RAM + SSD Tiers)", isOn: binding(draft, \.lamqFlashSplit))
+        if draft.lamqFlashSplit {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Hot RAM Fraction: \(Int((draft.lamqFlashSplitHotFraction * 100).rounded()))%")
+                    .font(.caption)
+                Slider(value: binding(draft, \.lamqFlashSplitHotFraction), in: 0.1 ... 1.0, step: 0.05)
+            }
+        }
     }
 }

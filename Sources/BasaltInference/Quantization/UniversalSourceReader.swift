@@ -26,6 +26,7 @@ package enum UniversalSourceReader {
         Tucker3DGaugeConfig.configKey,
         StaticW4A8NativeLoader.configKey,
         QuantAlignedInitManifest.configKey,
+        LAMQUniversalConverter.configKey,
     ]
 
     private static func detectContainerFileIfPresent(at directory: URL) throws(BasaltError) -> DetectedSourceCheckpoint? {
@@ -43,6 +44,7 @@ package enum UniversalSourceReader {
         let (json, specialDet) = try readSourceConfigJSON(at: directory)
         if let specialDet { return specialDet }
         let bytes = directoryWeightBytes(directory)
+        if let lamq = try LAMQUniversalConverter.detect(at: directory, bytes: bytes) { return lamq }
         if let macaq = json["macaq_quantization"] as? [String: Any],
            let det = detectMACaQ(macaq, bytes: bytes) {
             return det
@@ -264,6 +266,7 @@ extension UniversalSourceReader {
         if detected.format.hasPrefix("bslt:") {
             return try await exportBSLTDense(from: source, to: output, dtype: dtype, onStep: onStep)
         }
+        if detected.format.hasPrefix("lamq:") { return try LAMQUniversalConverter.exportCanonicalDense(from: source, to: output, dtype: dtype, onStep: onStep) }
         if detected.format.hasPrefix("modelopt:") {
             return try await exportModelOptDense(from: source, to: output, dtype: dtype, onStep: onStep)
         }
@@ -413,8 +416,8 @@ extension UniversalSourceReader {
         for name in try fm.contentsOfDirectory(atPath: source.path) where !name.hasPrefix(".") {
             let lower = name.lowercased()
             guard lower != "config.json",
-                  lower != GaugeRoPECodecStore.fileName,
-                  lower != Tucker3DGaugeConfig.codecFileName,
+                  lower != GaugeRoPECodecStore.fileName, lower != Tucker3DGaugeConfig.codecFileName,
+                  !LAMQUniversalConverter.isManifestFile(lower),
                   !lower.hasSuffix(".safetensors"),
                   !lower.hasSuffix(".safetensors.index.json"),
                   !lower.hasSuffix(".gguf"),

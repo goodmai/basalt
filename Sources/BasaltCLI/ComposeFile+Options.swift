@@ -41,6 +41,7 @@ extension ComposeFile.Walk {
         out.questTopK = integer(field["quest_top_k"], "\(path).quest_top_k")
         out.ropeYarn = number(field["rope_yarn"], "\(path).rope_yarn")
         out.ringAttention = integer(field["ring_attention"], "\(path).ring_attention")
+        out.vocabCodec = text(field["vocab_codec"], "\(path).vocab_codec")
         spec.experimental = out
     }
 

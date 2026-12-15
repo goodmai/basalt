@@ -36,6 +36,7 @@ extension ComposeSpec {
         public var questTopK: Int?
         public var ropeYarn: Double?
         public var ringAttention: Int?
+        public var vocabCodec: String?
 
         public init() {}
     }
@@ -102,6 +103,10 @@ extension ComposeSpec {
         }
         if let k = experimental.mtpDraftExperts, k < 1 {
             issues.append(Issue("experimental.mtp_draft_experts", "must be at least 1"))
+        }
+        if let codec = experimental.vocabCodec, VocabCodec.canonical(codec) == nil {
+            let expected = VocabCodec.allCases.map(\.rawValue).joined(separator: ", ")
+            issues.append(Issue("experimental.vocab_codec", "must be one of \(expected)"))
         }
         experimental.appendExpertRoutingIssues(into: &issues)
         return issues
@@ -184,6 +189,9 @@ extension ComposeSpec {
         if let topK = experimental.questTopK { arguments += ["--quest-top-k", String(topK)] }
         if let factor = experimental.ropeYarn { arguments += ["--rope-yarn", String(factor)] }
         if let shards = experimental.ringAttention { arguments += ["--experimental-ring-attention", String(shards)] }
+        if let rawCodec = experimental.vocabCodec {
+            arguments += ["--vocab-codec", VocabCodec.canonical(rawCodec)?.rawValue ?? rawCodec]
+        }
         if let draftExperts = experimental.mtpDraftExperts { arguments += ["--experimental-mtp-draft-experts", String(draftExperts)] }
         arguments += mcp.enable.flatMap { ["--mcp-enable", $0] }
         arguments += mcp.disable.flatMap { ["--mcp-disable", $0] }
@@ -241,6 +249,7 @@ extension ComposeSpec {
             (experimental.questTopK != next.experimental.questTopK, "experimental.quest_top_k is bound to the engine configuration at start"),
             (experimental.ropeYarn != next.experimental.ropeYarn, "experimental.rope_yarn is bound to the model load at start"),
             (experimental.ringAttention != next.experimental.ringAttention, "experimental.ring_attention is bound to the engine configuration at start"),
+            ((experimental.vocabCodec.flatMap(VocabCodec.canonical) ?? .full) != (next.experimental.vocabCodec.flatMap(VocabCodec.canonical) ?? .full), "experimental.vocab_codec is bound to the model load at start"),
             (mcp != next.mcp, "mcp options are bound to the server transport at start"),
         ]
         return checks.first(where: \.0)?.1

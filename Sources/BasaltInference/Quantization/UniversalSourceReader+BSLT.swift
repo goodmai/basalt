@@ -46,6 +46,11 @@ extension UniversalSourceReader {
         cfgData: Data?, manifest: BSLTArtifactManifest, source: URL, bytes: Int64
     ) -> DetectedSourceCheckpoint {
         if let cfgData, let json = (try? JSONSerialization.jsonObject(with: cfgData)) as? [String: Any] {
+            if let lamq = json[LAMQUniversalConverter.configKey] as? [String: Any],
+               let target = lamq["target"] as? String,
+               let parsed = try? QuantizationTarget.parse(target) {
+                return DetectedSourceCheckpoint(format: parsed.specString, effectiveBPW: parsed.effectiveBitsPerWeight, totalBytes: bytes, requiresCanonicalDecode: true)
+            }
             if let macaq = json["macaq_quantization"] as? [String: Any], let det = detectMACaQ(macaq, bytes: bytes) { return det }
             if let basis = detectBasisManifest(json, bytes: bytes) { return basis }
             if let qtip = json["qtip_quantization"] as? [String: Any] {
