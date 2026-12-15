@@ -135,6 +135,7 @@ extension UniversalModelConverter {
         }
         try validateMACaQParameters(request)
         try validateSurgeryRequest(request)
+        try request.validateLAMQ()
         let detected = try UniversalSourceReader.detect(at: sourceURL)
         try validateConversionRecipeAndMerge(request: request, detected: detected)
         let validatedPeers = try validateClusterPeers(request.clusterPeers)
@@ -442,6 +443,9 @@ extension UniversalModelConverter {
 
     package static func needsCanonicalStaging(detected: DetectedSourceCheckpoint, target: QuantizationTarget) -> Bool {
         if detected.requiresCanonicalDecode { return true }
+        if target.isLAMQ {
+            return !detected.format.hasPrefix("dense:")
+        }
         switch target {
         case .nf4:
             return detected.format.hasPrefix("affine:") && !detected.format.hasPrefix("affine:4:")
@@ -464,6 +468,9 @@ extension UniversalModelConverter {
         case .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqMXFP4, .macaqMoEBudget, .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .tucker3dGaugeRoPE:
             let res = try await encodeCalibratedTarget(
                 request: request, workingSource: workingSource, outputURL: outputURL, onProgress: onProgress)
+            return EncodedTargetSummary(shards: res.shards, bytesAfter: res.bytesAfter)
+        case .lamqTrellis, .lamqLloydMax:
+            let res = try await LAMQUniversalConverter.convertDirectory(request: request, sourceURL: workingSource, outputURL: outputURL, onProgress: onProgress)
             return EncodedTargetSummary(shards: res.shards, bytesAfter: res.bytesAfter)
         }
     }

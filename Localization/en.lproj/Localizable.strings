@@ -582,3 +582,15 @@
 "DoRA Batches" = "DoRA Batches";
 "Unique Positions" = "Unique Positions";
 "Dry Run" = "Dry Run";
+"LAMQ Trellis (rtr / ht)" = "LAMQ Trellis (rtr / ht)";
+"LAMQ Lloyd-Max (lm)" = "LAMQ Lloyd-Max (lm)";
+"Trellis Variant" = "Trellis Variant";
+"Row Trellis (rtr)" = "Row Trellis (rtr)";
+"Hash Trellis (ht)" = "Hash Trellis (ht)";
+"Quant Plan" = "Quant Plan";
+"Uniform" = "Uniform";
+"KL Knapsack" = "KL Knapsack";
+"Accuracy-First" = "Accuracy-First";
+"Frequency-Bucketed Embeddings" = "Frequency-Bucketed Embeddings";
+"Flash Split (RAM + SSD Tiers)" = "Flash Split (RAM + SSD Tiers)";
+"Hot RAM Fraction: %lld%%" = "Hot RAM Fraction: %lld%%";

@@ -39,7 +39,8 @@ public enum QuantizationRecipe: String, Sendable, CaseIterable, Codable, Equatab
             return true
         case .denseBF16, .denseFP16, .gaugeRoPE, .tucker3dGaugeRoPE,
              .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqMXFP4, .macaqMoEBudget,
-             .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0:
+             .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0,
+             .lamqTrellis, .lamqLloydMax:
             return false
         }
     }
@@ -52,7 +53,8 @@ extension QuantizationTarget {
         case .denseBF16, .denseFP16, .gaugeRoPE, .tucker3dGaugeRoPE,
              .mxfp4, .nvfp4, .nf4,
              .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqMXFP4, .macaqMoEBudget,
-             .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0:
+             .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0,
+             .lamqTrellis, .lamqLloydMax:
             false
         }
     }
