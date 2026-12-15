@@ -396,9 +396,12 @@ extension ExpertStore {
         for state in groups {
             defer { state.prefillCounts.removeAll(keepingCapacity: true) }
             guard warmStart, !skipping, !state.prefillCounts.isEmpty else { continue }
-            let ranked = state.prefillCounts.sorted { ($0.value, -$0.key) > ($1.value, -$1.key) }.map(\.key)
+            let sortedCounts = state.prefillCounts.sorted { ($0.value, -$0.key) > ($1.value, -$1.key) }
+            let ranked = sortedCounts.map(\.key)
+            let hotCap = min(16, max(1, modules[state.entry].table.capacity / 8))
+            let hot = sortedCounts.prefix(hotCap).compactMap { $0.value >= 2 ? $0.key : nil }
             for member in state.modules {
-                let placement = modules[member].table.warm(ranked)
+                let placement = modules[member].table.warmPrefill(ranked, hot: hot)
                 if !placement.loads.isEmpty, seenDirty.insert(member).inserted { dirtyModules.append(member) }
                 loadRequests += requests(module: member, placement.loads)
                 stats.warmed += placement.loads.count

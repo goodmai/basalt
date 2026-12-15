@@ -206,11 +206,12 @@ extension ExpertReader {
         }
         var batches = buildSpanBatches(requests)
         guard !batches.isEmpty else { return }
-        if batches.count == 1 && batches[0].targets.count == 1 {
+        if batches.count == 1 {
             let single = batches[0].request
             let buffer = UnsafeMutableRawBufferPointer(start: single.destination, count: single.count)
             let read = ExpertReader.pread(single.descriptor, into: buffer, at: single.offset)
             precondition(read == single.count, "expert streaming: read \(read) of \(single.count) bytes at \(single.offset)")
+            batches[0].scatterAndRelease()
             return
         }
         for start in stride(from: 0, to: batches.count, by: window) {
