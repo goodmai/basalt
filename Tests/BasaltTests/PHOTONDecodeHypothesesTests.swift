@@ -174,6 +174,15 @@ struct PHOTONDecodeHypothesesTests {
             let logitsFinite = logits.asArray(Float.self).allSatisfy(\.isFinite)
             #expect(logitsFinite)
         }
+
+        let macaqModel = try Self.makeTinyPHOTON(decodingMode: .recGen)
+        let macaqSpec = MACaQLayerSpec(bits: 4, groupSize: 64, mode: .affine, hadamardBlock: 64)
+        let firstEncMLP = try #require(macaqModel.levels[1].encoder.layers[0].mlp as? PHOTONMLP)
+        let firstEncReplacement = MACaQQuantizedLinear(replacing: firstEncMLP.up, spec: macaqSpec)
+        firstEncMLP.update(modules: ModuleChildren.unflattened([("up_proj", firstEncReplacement)]))
+        try macaqModel.installDecodeBoost(PHOTONDecodeBoostOptions(trunkQuant: .lamqRTR2))
+        let replacedLayer = try #require(macaqModel.levels[1].encoder.layers[0].mlp as? PHOTONMLP).up
+        #expect(replacedLayer is LAMQTrellisLinear)
     }
 
     @Test("Combined H1 shortlist + H2 parallel-l0 verify + H3 trunk lamq:rtr2 runs end-to-end")

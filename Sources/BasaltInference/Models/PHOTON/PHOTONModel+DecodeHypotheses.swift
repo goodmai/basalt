@@ -229,15 +229,11 @@ extension PHOTONModel {
         seed: UInt64
     ) -> (layer: LAMQTrellisLinear, bytesBefore: Int64, bytesAfter: Int64)? {
         if let macaq = module as? MACaQQuantizedLinear {
-            guard macaq.levels == nil, macaq.codebook == nil, macaq.hadamardBlock == 0 else { return nil }
             let (_, inFeatures) = macaq.shape
             guard SylvesterPaleyRHT.supports(inFeatures) else { return nil }
-            let weight = MLX.dequantized(
-                macaq.weight, scales: macaq.scales, biases: macaq.biases,
-                groupSize: macaq.groupSize, bits: macaq.bits, mode: macaq.mode, dtype: .float32
-            )
+            let weight = macaq.unrotatedDenseWeight()
             let replaced = LAMQTrellisLinear.quantize(weight: weight, bias: macaq.bias, format: .rtr2, seed: seed)
-            return (replaced, quantizedLinearByteCount(macaq), trellisByteCount(replaced))
+            return (replaced, macaqLinearByteCount(macaq), trellisByteCount(replaced))
         }
         if let qLinear = module as? QuantizedLinear {
             let (_, inFeatures) = qLinear.shape
@@ -254,6 +250,12 @@ extension PHOTONModel {
         let replaced = LAMQTrellisLinear.quantize(linear, format: .rtr2, seed: seed)
         let bytesBefore = Int64(linear.weight.nbytes + (linear.bias?.nbytes ?? 0))
         return (replaced, bytesBefore, trellisByteCount(replaced))
+    }
+
+    private func macaqLinearByteCount(_ layer: MACaQQuantizedLinear) -> Int64 {
+        quantizedLinearByteCount(layer)
+            + Int64(layer.preScale.nbytes + (layer.rowScale?.nbytes ?? 0))
+            + Int64((layer.levels?.nbytes ?? 0) + (layer.codebook?.nbytes ?? 0))
     }
 
     private func quantizedLinearByteCount(_ layer: QuantizedLinear) -> Int64 {
