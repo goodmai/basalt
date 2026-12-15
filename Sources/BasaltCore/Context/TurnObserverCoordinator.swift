@@ -65,6 +65,10 @@ public actor TurnObserverCoordinator {
                     resolved = deterministic
                 }
             }
+            guard !Task.isCancelled else {
+                state.cancelEvaluation(epoch: epoch)
+                return nil
+            }
             guard epoch == state.resetEpoch else {
                 return nil
             }

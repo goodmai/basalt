@@ -160,7 +160,8 @@ private extension SessionScratchpadResolver {
                 section: section
             )
         }
-        let candidate = URL(fileURLWithPath: absolutePath).standardizedFileURL.path
+        let expanded = URL(fileURLWithPath: absolutePath).standardizedFileURL.path
+        let candidate = SessionSecureFileIO.canonicalPath(expanded) ?? expanded
         if candidate == rootPath {
             return ResolvedScratchpadPath(
                 rawInput: rawInput,

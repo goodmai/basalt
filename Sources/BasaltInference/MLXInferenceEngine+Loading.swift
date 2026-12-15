@@ -188,7 +188,7 @@ extension MLXInferenceEngine {
             let modelConfig = ModelCache.config(at: directory)
             let computedActiveBytes = try await prepareLoadedModel(loaded, config: modelConfig, modelPath: modelPath, directory: source)
             try await probe(loaded, directory: source, modelPath: modelPath)
-            let supportsBatch = await loaded.perform { BatchedTokenIterator.supportsBatchedDecode($0.model) }
+            let (supportsBatch, specialClosers) = await loaded.perform { (BatchedTokenIterator.supportsBatchedDecode($0.model), Self.specialThinkingClosers($0.tokenizer)) }
             let capabilities = ModelCapabilities.of(modelType: modelType)?.resolving(supportsBatchedDecode: supportsBatch)
             let drafts = await loadMTPDrafterIfEnabled(for: loaded, directory: source, modelPath: modelPath, capabilities: capabilities, plan: assistantPlan)
             let keepsState = drafts ? await loaded.perform { $0.mtpDrafter is any StatefulMTPDrafterModel } : false
@@ -199,7 +199,7 @@ extension MLXInferenceEngine {
             let facts = ModelFacts(
                 profile: resolvedProfile,
                 samplingDefaults: SamplingDefaults(generationConfig: ModelCache.generationConfig(at: directory)),
-                controlTokens: ControlTokenGuard(modelDirectory: directory, profileName: resolvedProfile.name, modelType: modelType, modelID: modelPath),
+                controlTokens: ControlTokenGuard(modelDirectory: directory, profileName: resolvedProfile.name, modelType: modelType, modelID: modelPath), specialThinkingClosers: specialClosers,
                 fingerprint: promptCacheDisk == nil ? nil : PromptCacheDiskStore.fingerprint(modelDirectory: source),
                 description: modelPath, hasMTPDrafter: drafts, mtpDrafterKeepsState: keepsState, expertReserve: await Self.expertReserve(loaded), capabilities: capabilities ?? .conservative,
                 imageToken: Self.imageToken(in: modelConfig),
@@ -283,10 +283,13 @@ extension MLXInferenceEngine {
     ) async {
         record(.loadStarted(path: modelDescription))
         let steering = await Self.reasoningEffortSteering(in: container)
-        let supportsBatch = await container.perform { BatchedTokenIterator.supportsBatchedDecode($0.model) }
+        let (supportsBatch, specialClosers) = await container.perform {
+            (BatchedTokenIterator.supportsBatchedDecode($0.model), Self.specialThinkingClosers($0.tokenizer))
+        }
         let capabilities = ModelCapabilities.unrestricted.resolving(supportsBatchedDecode: supportsBatch)
         attach(container, facts: ModelFacts(
             profile: profile, samplingDefaults: samplingDefaults, controlTokens: controlTokens,
+            specialThinkingClosers: specialClosers,
             fingerprint: fingerprint, description: modelDescription, capabilities: capabilities,
             reasoningEffortSteering: steering), epoch: modelEpoch)
     }

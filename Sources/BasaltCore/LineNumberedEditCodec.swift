@@ -219,6 +219,11 @@ extension LineNumberedEditCodec {
                 }
             }
         }
+        for after in inserts {
+            if let conflicting = ranges.first(where: { after >= $0.lowerBound && after < $0.upperBound }) {
+                throw .overlappingOperations("insert after line \(after) inside \(conflicting)")
+            }
+        }
     }
 
     private static func applySingle(_ op: EditOp, to lines: inout [String], hadTrailingNewline: inout Bool) {

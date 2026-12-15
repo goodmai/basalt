@@ -38,12 +38,12 @@ public enum BoundedToolCallGrammar {
             lines.append("root ::= ws call_1 ws")
         case (.auto, .xmlFunction):
             lines.append("root ::= xml_prose | xml_prose call_1 ws")
-            lines.append(#"xml_prose ::= ([^<] | "<" ([^t] | "t" [^o]))*"#)
+            appendXMLProseRules(rootRule: "xml_prose", into: &lines)
         case (.required, .jsonObject):
             lines.append("root ::= ws call_1 ws")
         case (.auto, .jsonObject):
             lines.append("root ::= json_prose | json_prose call_1 ws")
-            lines.append(#"json_prose ::= [^{]*"#)
+            appendJSONProseRules(rootRule: "json_prose", into: &lines)
         }
         appendCountdownChain(maxCalls: maxCalls, into: &lines)
         let ruleNames = validTools.indices.map { "tool_\($0)" }
@@ -82,12 +82,29 @@ public enum BoundedToolCallGrammar {
 
 extension BoundedToolCallGrammar {
     private static func zeroCallsGrammar(syntax: Syntax) -> String {
+        var lines: [String] = []
         switch syntax {
         case .xmlFunction:
-            return #"root ::= ([^<] | "<" ([^t] | "t" [^o]))*"#
+            appendXMLProseRules(rootRule: "root", into: &lines)
         case .jsonObject:
-            return #"root ::= [^{]*"#
+            appendJSONProseRules(rootRule: "root", into: &lines)
         }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func appendXMLProseRules(rootRule: String, into lines: inout [String]) {
+        lines.append(#"\#(rootRule) ::= ([^<] | "<" xml_after_lt)*"#)
+        lines.append(#"xml_after_lt ::= [^<t] | "<" xml_after_lt | "t" xml_after_t"#)
+        lines.append(#"xml_after_t ::= [^<o] | "<" xml_after_lt | "o" xml_after_to"#)
+        lines.append(#"xml_after_to ::= [^<o] | "<" xml_after_lt | "o" xml_after_too"#)
+        lines.append(#"xml_after_too ::= [^<l] | "<" xml_after_lt | "l" xml_after_tool"#)
+        lines.append(#"xml_after_tool ::= [^<_] | "<" xml_after_lt | "_" xml_after_tool_"#)
+        lines.append(#"xml_after_tool_ ::= [^<c] | "<" xml_after_lt"#)
+    }
+
+    private static func appendJSONProseRules(rootRule: String, into lines: inout [String]) {
+        lines.append(#"\#(rootRule) ::= ([^\x7B] | "\x7B" json_after_lb)*"#)
+        lines.append(#"json_after_lb ::= [^\x7B\x22 \t\n\r] | "\x7B" json_after_lb"#)
     }
 
     private static func appendCountdownChain(maxCalls: Int, into lines: inout [String]) {
@@ -113,7 +130,10 @@ extension BoundedToolCallGrammar {
             lines.append(#"xml_param_name ::= [A-Za-z0-9_.-]+"#)
         }
         if needsParamValue {
-            lines.append(#"xml_param_value ::= ([^<] | "<" [^/])*"#)
+            lines.append(#"xml_param_value ::= ([^<] | "<" xml_pv_lt)*"#)
+            lines.append(#"xml_pv_lt ::= [^</] | "<" xml_pv_lt | "/" xml_pv_slash"#)
+            lines.append(#"xml_pv_slash ::= [^<p] | "<" xml_pv_lt | "p" xml_pv_p"#)
+            lines.append(#"xml_pv_p ::= [^<a] | "<" xml_pv_lt"#)
         }
     }
 
@@ -125,16 +145,23 @@ extension BoundedToolCallGrammar {
         needsValue: inout Bool
     ) -> String {
         guard let json = tool.parametersJSON,
-              let obj = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
-              let props = obj["properties"] as? [String: Any] else {
+              let obj = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else {
+            needsAny = true
+            needsValue = true
+            return " xml_any_param* "
+        }
+        guard let props = obj["properties"] as? [String: Any] else {
+            if (obj["additionalProperties"] as? Bool) == false {
+                return " "
+            }
             needsAny = true
             needsValue = true
             return " xml_any_param* "
         }
         let required = Set((obj["required"] as? [String]) ?? [])
         let names = Set(props.keys).union(required).sorted()
+        let allowExtra = (obj["additionalProperties"] as? Bool) != false
         guard !names.isEmpty else {
-            let allowExtra = (obj["additionalProperties"] as? Bool) == true
             if allowExtra { needsAny = true; needsValue = true; return " xml_any_param* " }
             return " "
         }
@@ -146,7 +173,7 @@ extension BoundedToolCallGrammar {
             lines.append(#"\#(rule) ::= "<parameter=\#(escapedParam)>\n" xml_param_value "\n</parameter>\n""#)
             refs.append(required.contains(name) ? rule : "\(rule)?")
         }
-        if (obj["additionalProperties"] as? Bool) == true {
+        if allowExtra {
             needsAny = true
             needsValue = true
             refs.append("xml_any_param*")
@@ -156,14 +183,15 @@ extension BoundedToolCallGrammar {
 
     private static func appendJSONTools(_ tools: [ToolDefinition], into lines: inout [String]) {
         for (index, tool) in tools.enumerated() {
-            let escapedName = escapeLiteral(tool.name)
-            lines.append(#"tool_\#(index) ::= "{" ws "\"name\"" ws ":" ws "\"\#(escapedName)\"" ws "," ws "\"arguments\"" ws ":" ws json_obj ws "}""#)
+            let doubleEscapedName = escapeLiteral(escapeLiteral(tool.name))
+            lines.append(#"tool_\#(index) ::= "{" ws "\"name\"" ws ":" ws "\"\#(doubleEscapedName)\"" ws "," ws "\"arguments\"" ws ":" ws json_obj ws "}""#)
         }
         lines.append(#"json_obj ::= "{" ws (json_pair (ws "," ws json_pair)*)? ws "}""#)
         lines.append(#"json_pair ::= json_str ws ":" ws json_val"#)
         lines.append(#"json_arr ::= "[" ws (json_val (ws "," ws json_val)*)? ws "]""#)
         lines.append(#"json_val ::= json_str | json_num | json_obj | json_arr | "true" | "false" | "null""#)
-        lines.append(#"json_str ::= "\"" ([^"\\] | "\\" ["\\/bfnrtu0-9a-fA-F])* "\""#)
+        lines.append(#"json_escape ::= ["\\/bfnrt] | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F]"#)
+        lines.append(#"json_str ::= "\x22" ([^\x22\\\x00-\x1F] | "\\" json_escape)* "\x22""#)
         lines.append(#"json_num ::= "-"? ("0" | [1-9] [0-9]*) ("." [0-9]+)? ([eE] [+-]? [0-9]+)?"#)
     }
 }

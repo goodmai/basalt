@@ -43,7 +43,7 @@ public struct JSONNestingLimitMiddleware<Context: RequestContext>: RouterMiddlew
     }
 
     private static var smallControlPaths: Set<String> {
-        ["/v1/models/download", "/v1/models/publish"]
+        ["/v1/models/download", "/v1/models/publish", "/v1/models/sleep", "/v1/models/wake", "/v1/memory/cap"]
     }
 
     private static var containerTransferPaths: Set<String> {

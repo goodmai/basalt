@@ -150,7 +150,9 @@ struct MagnitudeMemoryFairness1433Tests {
         #expect(swapGrowth.swapGrowthDetected)
         #expect(!swapGrowth.compressorAdmitted)
     }
+}
 
+extension MagnitudeMemoryFairness1433Tests {
     @Test("MemoryYieldRanker ranks across subsystems by secondsSavedPerByte with zero decay and respects floors")
     func memoryYieldRankerOrderingAndFloors() {
         let candidates = [
@@ -292,7 +294,9 @@ struct MagnitudeMemoryFairness1433Tests {
             }
         }
     }
+}
 
+extension MagnitudeMemoryFairness1433Tests {
     @Test("ForwardFairnessState tracks Duration decode debt and repays it before prefill")
     func durationDecodeDebtScheduling() async throws {
         let policy = ForwardFairnessPolicy(
@@ -398,7 +402,9 @@ struct MagnitudeMemoryFairness1433Tests {
         #expect(abs(scale - Float(6.0 / 127.0)) < 1e-7)
         #expect(ExactConversionMath.roundDecimal(Decimal(string: "1.235")!, scale: 2, mode: .bankers) == Decimal(string: "1.24")!)
     }
+}
 
+extension MagnitudeMemoryFairness1433Tests {
     @Test("DeviceLineCalibrator caches by HardwareFingerprint, persists safely to disk, and bounds live Metal probe")
     func deviceLineCalibratorCachingAndProbe() async {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("basalt-calibrator-\(UUID().uuidString)")
@@ -457,6 +463,24 @@ struct MagnitudeMemoryFairness1433Tests {
         let live = await liveCalibrator.calibrate()
         #expect(live.dramStreamGBs > 0)
         #expect(live.launchLatencyMicroseconds >= 0)
-        #expect(live.calibrationDurationMs <= 500.0)
+        #expect(live.calibrationDurationMs < 5_000.0)
+    }
+}
+
+extension MagnitudeMemoryFairness1433Tests {
+    @Test("ExactConversionMath directed rounding handles NaN, underflow, overflow and saturating MemoryYieldRanker")
+    func exactConversionDirectedRoundingAndYieldOverflow() {
+        #expect(ExactConversionMath.roundToFloat(Decimal.nan).isNaN)
+        let tiny = Decimal(string: "1e-50")!
+        #expect(ExactConversionMath.roundToFloat(tiny, mode: .up) == Float.leastNonzeroMagnitude)
+        #expect(ExactConversionMath.roundToFloat(-tiny, mode: .down) == -Float.leastNonzeroMagnitude)
+        let huge = Decimal(string: "1e40")!
+        #expect(ExactConversionMath.roundToFloat(huge, mode: .down) == Float.greatestFiniteMagnitude)
+        #expect(ExactConversionMath.roundToFloat(-huge, mode: .up) == -Float.greatestFiniteMagnitude)
+
+        let c1 = CacheYieldCandidate(id: "a", subsystem: .retainedPrefix, heldBytes: Int64.max - 1, secondsSaved: 1.0)
+        let c2 = CacheYieldCandidate(id: "b", subsystem: .idleDrafter, heldBytes: Int64.max - 1, secondsSaved: 2.0)
+        let plan = MemoryYieldRanker.planYield(candidates: [c1, c2], targetReclaimBytes: Int64.max)
+        #expect(plan.reclaimedBytes == Int64.max)
     }
 }

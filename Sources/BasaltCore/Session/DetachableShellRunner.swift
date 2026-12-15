@@ -1,4 +1,5 @@
 import Darwin
+import Dispatch
 import Foundation
 import Synchronization
 
@@ -93,6 +94,7 @@ fileprivate final class ProcessCompletionBox: Sendable {
         var continuation: CheckedContinuation<Int32?, Never>?
         var done = false
         var code: Int32 = -1
+        var exitSource: (any DispatchSourceProcess)?
     }
 
     let state = Mutex(State())
@@ -101,15 +103,53 @@ fileprivate final class ProcessCompletionBox: Sendable {
         state.withLock { ($0.done, $0.done ? $0.code : nil) }
     }
 
+    func attachExitSource(_ source: any DispatchSourceProcess) {
+        let shouldCancel = state.withLock { s -> Bool in
+            if s.done { return true }
+            s.exitSource = source
+            return false
+        }
+        if shouldCancel { source.cancel() }
+    }
+
     func finish(code: Int32) {
-        let pending: CheckedContinuation<Int32?, Never>? = state.withLock { s in
-            guard !s.done else { return nil }
+        let (pending, source) = state.withLock { s -> (CheckedContinuation<Int32?, Never>?, (any DispatchSourceProcess)?) in
+            guard !s.done else { return (nil, nil) }
             s.done = true
             s.code = code
             let cont = s.continuation
             s.continuation = nil
-            return cont
+            let src = s.exitSource
+            s.exitSource = nil
+            return (cont, src)
         }
+        source?.cancel()
+        pending?.resume(returning: code)
+    }
+
+    func reapAndFinish(pid: Int32, normalize: (Int32) -> Int32) {
+        let outcome = state.withLock { s -> (CheckedContinuation<Int32?, Never>?, (any DispatchSourceProcess)?, Int32)? in
+            guard !s.done else { return nil }
+            var status: Int32 = 0
+            let waited = Darwin.waitpid(pid, &status, WNOHANG)
+            let code: Int32
+            if waited == pid {
+                code = normalize(status)
+            } else if waited < 0 && errno == ECHILD {
+                code = -1
+            } else {
+                return nil
+            }
+            s.done = true
+            s.code = code
+            let cont = s.continuation
+            s.continuation = nil
+            let src = s.exitSource
+            s.exitSource = nil
+            return (cont, src, code)
+        }
+        guard let (pending, source, code) = outcome else { return }
+        source?.cancel()
         pending?.resume(returning: code)
     }
 
@@ -125,12 +165,13 @@ fileprivate final class ProcessCompletionBox: Sendable {
     func waitForCompletion() async -> Int32? {
         await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                let finishedCode: Int32? = state.withLock { s in
-                    if s.done { return s.code }
+                let finishedCode: (done: Bool, code: Int32?) = state.withLock { s in
+                    if s.done { return (true, s.code) }
+                    if Task.isCancelled { return (true, nil) }
                     s.continuation = continuation
-                    return nil
+                    return (false, nil)
                 }
-                if let finishedCode { continuation.resume(returning: finishedCode) }
+                if finishedCode.done { continuation.resume(returning: finishedCode.code) }
             }
         } onCancel: {
             cancelWait()
@@ -171,12 +212,13 @@ public actor DetachableShellRunner {
     }
 
     public static func scrubbedEnvironment(
-        base: [String: String] = ProcessInfo.processInfo.environment,
+        base: [String: String]? = nil,
         overrides: [String: String] = [:]
     ) -> [String: String] {
+        let source = base ?? BasaltEnvironment.live.filtered(keys: Set(allowedEnvKeys))
         var clean: [String: String] = ["PATH": defaultPATH]
         for key in allowedEnvKeys {
-            if let value = base[key], !value.isEmpty { clean[key] = value }
+            if let value = source[key], !value.isEmpty { clean[key] = value }
         }
         for (key, value) in overrides where !key.isEmpty && !key.contains("=") {
             clean[key] = value
@@ -185,6 +227,7 @@ public actor DetachableShellRunner {
     }
 
     public func run(_ request: ShellLaunchRequest) async throws -> ShellRunOutcome {
+        try Task.checkCancellation()
         let runID = UUID()
         let stdoutRel = "\(runID.uuidString)/stdout.log"
         let stderrRel = "\(runID.uuidString)/stderr.log"
@@ -317,39 +360,39 @@ private extension DetachableShellRunner {
         stderrRelative: String
     ) throws(DetachableShellError) -> (pid: Int32, pgid: Int32, ownGroup: Bool, box: ProcessCompletionBox) {
         let (executablePath, arguments) = try resolveExecutableAndArgs(request.command)
-        let outHandle: FileHandle
-        let errHandle: FileHandle
+        let (outHandle, errHandle) = try openLogPair(stdoutRelative: stdoutRelative, stderrRelative: stderrRelative)
+        defer {
+            try? outHandle.close()
+            try? errHandle.close()
+        }
+        let nullFD = Darwin.open("/dev/null", O_RDONLY | O_CLOEXEC)
+        guard nullFD >= 0 else {
+            throw .launchFailed("Failed opening /dev/null: \(PosixIO.errnoMessage())")
+        }
+        defer { Darwin.close(nullFD) }
+        let env = Self.scrubbedEnvironment(overrides: request.environmentOverrides)
+        let pid = try Self.spawnPosixProcessGroup(
+            executablePath: executablePath,
+            arguments: arguments,
+            environment: env,
+            workingDirectory: request.workingDirectory?.path,
+            fds: SpawnFileDescriptors(stdin: nullFD, stdout: outHandle.fileDescriptor, stderr: errHandle.fileDescriptor)
+        )
+        let box = Self.observeProcessExit(pid: pid)
+        return (pid, pid, true, box)
+    }
+
+    func openLogPair(
+        stdoutRelative: String,
+        stderrRelative: String
+    ) throws(DetachableShellError) -> (FileHandle, FileHandle) {
         do {
-            outHandle = try SessionSecureFileIO.openNewLogFile(root: logRoot, relativePath: stdoutRelative)
-            errHandle = try SessionSecureFileIO.openNewLogFile(root: logRoot, relativePath: stderrRelative)
+            let outHandle = try SessionSecureFileIO.openNewLogFile(root: logRoot, relativePath: stdoutRelative)
+            let errHandle = try SessionSecureFileIO.openNewLogFile(root: logRoot, relativePath: stderrRelative)
+            return (outHandle, errHandle)
         } catch {
             throw .ioFailure(error)
         }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executablePath)
-        process.arguments = arguments
-        process.currentDirectoryURL = request.workingDirectory
-        process.environment = Self.scrubbedEnvironment(overrides: request.environmentOverrides)
-        process.standardOutput = outHandle
-        process.standardError = errHandle
-        process.standardInput = FileHandle.nullDevice
-        let box = ProcessCompletionBox()
-        process.terminationHandler = { finished in
-            box.finish(code: finished.terminationStatus)
-        }
-        do {
-            try process.run()
-        } catch {
-            try? outHandle.close()
-            try? errHandle.close()
-            throw .launchFailed(error.localizedDescription)
-        }
-        try? outHandle.close()
-        try? errHandle.close()
-        let pid = process.processIdentifier
-        let ownGroup = pid > 0 && Darwin.setpgid(pid, pid) == 0
-        let pgid = ownGroup ? pid : Darwin.getpgid(pid)
-        return (pid, pgid, ownGroup, box)
     }
 
     func resolveExecutableAndArgs(
@@ -447,5 +490,89 @@ private extension DetachableShellRunner {
             _ = Darwin.kill(-pgid, signal)
         }
         _ = Darwin.kill(pid, signal)
+    }
+}
+
+private extension DetachableShellRunner {
+    struct SpawnFileDescriptors {
+        let stdin: Int32
+        let stdout: Int32
+        let stderr: Int32
+    }
+
+    static func spawnPosixProcessGroup(
+        executablePath: String,
+        arguments: [String],
+        environment: [String: String],
+        workingDirectory: String?,
+        fds: SpawnFileDescriptors
+    ) throws(DetachableShellError) -> Int32 {
+        var actions: posix_spawn_file_actions_t?
+        guard Darwin.posix_spawn_file_actions_init(&actions) == 0 else {
+            throw .launchFailed("posix_spawn_file_actions_init failed")
+        }
+        defer { _ = Darwin.posix_spawn_file_actions_destroy(&actions) }
+        _ = Darwin.posix_spawn_file_actions_adddup2(&actions, fds.stdin, STDIN_FILENO)
+        _ = Darwin.posix_spawn_file_actions_adddup2(&actions, fds.stdout, STDOUT_FILENO)
+        _ = Darwin.posix_spawn_file_actions_adddup2(&actions, fds.stderr, STDERR_FILENO)
+        if let workingDirectory, !workingDirectory.isEmpty {
+            _ = Darwin.posix_spawn_file_actions_addchdir(&actions, workingDirectory)
+        }
+
+        var attr: posix_spawnattr_t?
+        guard Darwin.posix_spawnattr_init(&attr) == 0 else {
+            throw .launchFailed("posix_spawnattr_init failed")
+        }
+        defer { _ = Darwin.posix_spawnattr_destroy(&attr) }
+        _ = Darwin.posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT))
+        _ = Darwin.posix_spawnattr_setpgroup(&attr, 0)
+
+        let argvStrings = [executablePath] + arguments
+        let envStrings = environment.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
+        let argv = makeCStringArray(argvStrings)
+        let envp = makeCStringArray(envStrings)
+        defer {
+            freeCStringArray(argv)
+            freeCStringArray(envp)
+        }
+
+        var pid: pid_t = 0
+        let rc = Darwin.posix_spawn(&pid, executablePath, &actions, &attr, argv, envp)
+        guard rc == 0, pid > 0 else {
+            throw .launchFailed("posix_spawn failed: \(PosixIO.errnoMessage(rc))")
+        }
+        return pid
+    }
+
+    static func observeProcessExit(pid: Int32) -> ProcessCompletionBox {
+        let box = ProcessCompletionBox()
+        let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: nil)
+        box.attachExitSource(source)
+        source.setEventHandler { [weak box] in
+            box?.reapAndFinish(pid: pid, normalize: normalizedExitStatus)
+        }
+        source.resume()
+        box.reapAndFinish(pid: pid, normalize: normalizedExitStatus)
+        return box
+    }
+
+    static func normalizedExitStatus(_ rawStatus: Int32) -> Int32 {
+        let low7 = rawStatus & 0x7F
+        if low7 == 0 {
+            return (rawStatus >> 8) & 0xFF
+        }
+        return -low7
+    }
+
+    static func makeCStringArray(_ strings: [String]) -> [UnsafeMutablePointer<CChar>?] {
+        var result = strings.map { strdup($0) }
+        result.append(nil)
+        return result
+    }
+
+    static func freeCStringArray(_ ptrs: [UnsafeMutablePointer<CChar>?]) {
+        for ptr in ptrs {
+            if let ptr { Darwin.free(ptr) }
+        }
     }
 }

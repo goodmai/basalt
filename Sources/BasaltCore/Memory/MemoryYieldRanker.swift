@@ -180,7 +180,8 @@ public enum MemoryYieldRanker {
             let take = candidate.canTrimPartially ? min(evictable, remaining) : evictable
             guard take > 0 else { continue }
             remaining = max(0, remaining - take)
-            totalReclaimed += take
+            let (nextTotal, overflow) = totalReclaimed.addingReportingOverflow(take)
+            totalReclaimed = overflow ? Int64.max : nextTotal
             actions.append(CacheYieldAction(
                 id: candidate.id,
                 subsystem: candidate.subsystem,

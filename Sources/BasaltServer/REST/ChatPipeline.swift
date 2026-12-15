@@ -134,11 +134,6 @@ struct ChatPipeline: Sendable {
         }
     }
 
-    func decodeFailure(_ error: any Error, _ failure: String, bodyBytes: Int) -> Rejection {
-        fputs("🔴 [\(label)] decode error: \(error) (body: \(bodyBytes) bytes)\n", stderr)
-        return rejection(.badRequest, "\(failure): \(error.localizedDescription)")
-    }
-
     static func object(in data: Data) -> [String: Any]? {
         try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     }
@@ -234,6 +229,13 @@ struct ChatPipeline: Sendable {
         let restModel = input.model.map(ModelsController.restModel(from:))
         if restModel == .path { throw rejection(.badRequest, ModelsController.pathRejected) }
         return Prepared(request: request, requestedModel: service.isService ? nil : restModel?.repoId)
+    }
+}
+
+extension ChatPipeline {
+    private func decodeFailure(_ error: any Error, _ failure: String, bodyBytes: Int) -> Rejection {
+        fputs("🔴 [\(label)] decode error: \(error) (body: \(bodyBytes) bytes)\n", stderr)
+        return rejection(.badRequest, "\(failure): \(error.localizedDescription)")
     }
 }
 

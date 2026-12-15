@@ -29,19 +29,10 @@ extension BasaltFoundationTransport {
         var response = BasaltFoundationResponse()
         var parsers: [String: StreamingToolFieldParser] = [:]
         var names: [String: String] = [:]
-        var fallbackIndex = 0
         for try await delta in stream(request) {
             apply(delta, into: &response)
             guard case .toolCall(let incoming) = delta else { continue }
-            let key: String
-            if !incoming.id.isEmpty {
-                key = incoming.id
-            } else if let last = response.toolCalls.last {
-                key = last.id
-            } else {
-                key = "call_\(fallbackIndex)"
-                fallbackIndex += 1
-            }
+            guard let key = !incoming.id.isEmpty ? incoming.id : response.toolCalls.last?.id else { continue }
             if !incoming.name.isEmpty { names[key] = incoming.name }
             let resolvedName = names[key] ?? response.toolCalls.first(where: { $0.id == key })?.name ?? ""
             var parser = parsers[key] ?? StreamingToolFieldParser()

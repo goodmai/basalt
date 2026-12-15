@@ -9,7 +9,7 @@ public struct ShellClassificationResult: Sendable, Equatable {
 public enum ShellCommandClassifier: Sendable {
     fileprivate static let readonlyCommands: Set<String> = [
         "ls", "ll", "la", "cat", "head", "tail", "less", "more", "grep", "egrep", "fgrep",
-        "rg", "ag", "ack", "fd", "pwd", "echo", "printf", "wc", "sort", "uniq", "cut", "tr",
+        "rg", "ag", "ack", "fd", "pwd", "echo", "printf", "wc", "uniq", "cut", "tr",
         "paste", "join", "comm", "diff", "cmp", "which", "whereis", "type", "env", "printenv",
         "uname", "whoami", "id", "hostname", "date", "stat", "file", "readlink", "realpath",
         "basename", "dirname", "md5", "md5sum", "shasum", "sha256sum", "jq", "yq", "tree",
@@ -207,8 +207,12 @@ extension ShellCommandClassifier {
                 if case .simple(let simple) = stage, let cmd = simple.words.first?.literal {
                     let base = Self.commandBasename(cmd)
                     if base == "curl" || base == "wget" { hasRemoteFetch = true }
-                    if index > 0 && hasRemoteFetch && (ShellCommandClassifier.shellWrappers.contains(base) || base == "eval") {
-                        raise(.forbidden, reason: "piped remote script execution")
+                    if index > 0 && (ShellCommandClassifier.shellWrappers.contains(base) || base == "eval") {
+                        if hasRemoteFetch {
+                            raise(.forbidden, reason: "piped remote script execution")
+                        } else {
+                            raise(.normal, reason: "piped shell execution \(base)")
+                        }
                     }
                 }
             }
@@ -238,6 +242,15 @@ extension ShellCommandClassifier.ClassificationState {
             }
         }
         guard !simple.words.isEmpty else { return }
+        let baseCmd = Self.commandBasename(simple.words[0].literal)
+        if ShellCommandClassifier.shellWrappers.contains(baseCmd) || baseCmd == "eval" {
+            for redirect in simple.redirects where redirect.kind == .heredoc || redirect.kind == .read {
+                raise(.normal, reason: "shell reading script from redirect \(redirect.target.raw)")
+                if !redirect.target.literal.isEmpty {
+                    evaluateCommandString(redirect.target.literal, depth: depth + 1)
+                }
+            }
+        }
         evaluateCommandWords(simple.words, depth: depth)
     }
 
@@ -246,7 +259,7 @@ extension ShellCommandClassifier.ClassificationState {
         let args = Array(words.dropFirst())
         let argLiterals = args.map(\.literal)
 
-        if words[0].hasDynamicExpansion && cmdName.isEmpty {
+        if words[0].hasDynamicExpansion {
             raise(.forbidden, reason: "dynamic command name")
             writesWithin = false
             return
@@ -276,32 +289,87 @@ extension ShellCommandClassifier.ClassificationState {
     }
 
     private mutating func evaluateShellWrapper(_ shell: String, args: [ShellWord], depth: Int) {
-        if let flagIdx = args.firstIndex(where: { $0.literal == "-c" || $0.literal == "-lc" || $0.literal == "-ic" }),
-           flagIdx + 1 < args.count {
-            let script = args[flagIdx + 1]
-            if script.hasDynamicExpansion && script.substitutions.isEmpty {
-                raise(.forbidden, reason: "dynamic \(shell) -c script")
-                writesWithin = false
-            } else {
-                evaluateCommandString(script.literal, depth: depth + 1)
+        if let flagIdx = args.firstIndex(where: {
+            let l = $0.literal
+            return l == "-c" || (l.hasPrefix("-") && !l.hasPrefix("--") && l.dropFirst().contains("c"))
+        }) {
+            var scriptIdx = flagIdx + 1
+            if scriptIdx < args.count && args[scriptIdx].literal == "--" {
+                scriptIdx += 1
             }
-            return
+            if scriptIdx < args.count {
+                let script = args[scriptIdx]
+                if script.hasDynamicExpansion {
+                    raise(.forbidden, reason: "dynamic \(shell) -c script")
+                    writesWithin = false
+                }
+                if !script.literal.isEmpty {
+                    evaluateCommandString(script.literal, depth: depth + 1)
+                }
+                return
+            }
         }
         raise(.normal, reason: "subshell invocation \(shell)")
+    }
+
+    private static func passthroughFlagTakesValue(wrapper: String, flag: String) -> Bool {
+        let envFlags = ["-u", "-C", "-P", "--unset", "--chdir"]
+        let niceFlags = ["-n", "--adjustment"]
+        return (wrapper == "env" && envFlags.contains(flag))
+            || (wrapper == "nice" && niceFlags.contains(flag))
     }
 
     private mutating func evaluatePassthrough(_ wrapper: String, args: [ShellWord], depth: Int) {
         var idx = 0
         while idx < args.count {
             let lit = args[idx].literal
-            if wrapper == "env" && lit.contains("=") { idx += 1; continue }
-            if lit.hasPrefix("-") { idx += 1; continue }
+            if wrapper == "env" && lit.contains("=") && !lit.hasPrefix("-") { idx += 1; continue }
+            if lit == "--" { idx += 1; break }
+            if wrapper == "env", evaluateEnvSplitString(args: args, index: idx, depth: depth) {
+                return
+            }
+            if lit.hasPrefix("-") {
+                idx += (Self.passthroughFlagTakesValue(wrapper: wrapper, flag: lit) && idx + 1 < args.count) ? 2 : 1
+                continue
+            }
             break
         }
         guard idx < args.count else { return }
         evaluateCommandWords(Array(args[idx...]), depth: depth)
     }
 
+    private mutating func evaluateEnvSplitString(args: [ShellWord], index idx: Int, depth: Int) -> Bool {
+        if let inlineSplit = Self.envSplitStringInline(args[idx].literal) {
+            if args[idx].hasDynamicExpansion {
+                raise(.forbidden, reason: "dynamic env -S script")
+                writesWithin = false
+            }
+            if !inlineSplit.isEmpty { evaluateCommandString(inlineSplit, depth: depth + 1) }
+            return true
+        }
+        let lit = args[idx].literal
+        guard (lit == "-S" || lit == "--split-string"), idx + 1 < args.count else { return false }
+        let target = args[idx + 1]
+        if target.hasDynamicExpansion {
+            raise(.forbidden, reason: "dynamic env -S script")
+            writesWithin = false
+        }
+        if !target.literal.isEmpty { evaluateCommandString(target.literal, depth: depth + 1) }
+        return true
+    }
+
+    private static func envSplitStringInline(_ literal: String) -> String? {
+        if literal.hasPrefix("--split-string=") {
+            return String(literal.dropFirst("--split-string=".count))
+        }
+        if literal.hasPrefix("-S") && literal.count > 2 {
+            return String(literal.dropFirst(2))
+        }
+        return nil
+    }
+}
+
+extension ShellCommandClassifier.ClassificationState {
     private mutating func classifyBuiltinOrExternal(
         _ cmdName: String,
         args: [ShellWord],
@@ -313,9 +381,14 @@ extension ShellCommandClassifier.ClassificationState {
         case "dd": classifyDD(args: args)
         case "find": classifyFind(args: args, argLiterals: argLiterals, depth: depth)
         case "sed":
-            if argLiterals.contains(where: { $0 == "-i" || $0.hasPrefix("-i") || $0 == "--in-place" }) {
-                raise(.normal, reason: "in-place sed")
-                checkFileArgs(args.filter { !$0.literal.hasPrefix("-") }.suffix(1))
+            let inPlace = argLiterals.contains { $0 == "-i" || $0.hasPrefix("-i") || $0 == "--in-place" }
+            let writeTargets = argLiterals.flatMap { ShellCommandClassifier.sedWriteTargets(in: $0) }
+            if inPlace || !writeTargets.isEmpty {
+                raise(.normal, reason: inPlace ? "in-place sed" : "sed write command")
+                checkFileArgs(ShellCommandClassifier.sedFileArgs(from: args))
+                for path in writeTargets {
+                    checkWriteTarget(ShellWord(raw: path, literal: path, hasDynamicExpansion: false, isQuoted: false, substitutions: []))
+                }
             }
         case "awk":
             if argLiterals.joined(separator: " ").contains("system(") {
@@ -341,7 +414,15 @@ extension ShellCommandClassifier.ClassificationState {
             if argLiterals.contains("0") { raise(.massDestructive, reason: "truncate to zero") }
             checkFileArgs(fileArgs)
         case "cp", "ln", "install":
-            if let dest = fileArgs.last { checkWriteTarget(dest) }
+            if let tIdx = args.firstIndex(where: { $0.literal == "-t" || $0.literal == "--target-directory" }),
+               tIdx + 1 < args.count {
+                checkWriteTarget(args[tIdx + 1])
+            } else if let targetEq = argLiterals.first(where: { $0.hasPrefix("--target-directory=") }) {
+                let path = String(targetEq.dropFirst("--target-directory=".count))
+                checkWriteTarget(ShellWord(raw: path, literal: path, hasDynamicExpansion: false, isQuoted: false, substitutions: []))
+            } else if let dest = fileArgs.last {
+                checkWriteTarget(dest)
+            }
         default:
             checkFileArgs(fileArgs)
         }
@@ -391,8 +472,8 @@ extension ShellCommandClassifier.ClassificationState {
             writesWithin = false
             return
         }
-        for execFlag in ["-exec", "-execdir", "-ok", "-okdir"] {
-            if let idx = argLiterals.firstIndex(of: execFlag), idx + 1 < args.count {
+        for idx in argLiterals.indices where ["-exec", "-execdir", "-ok", "-okdir"].contains(argLiterals[idx]) {
+            if idx + 1 < args.count {
                 let tail = args[(idx + 1)...].prefix { $0.literal != ";" && $0.literal != "+" }
                 if !tail.isEmpty {
                     evaluateCommandWords(Array(tail), depth: depth + 1)
@@ -469,5 +550,47 @@ extension ShellCommandClassifier.ClassificationState {
 
     private static func path(_ candidate: String, isInside root: String) -> Bool {
         candidate == root || candidate.hasPrefix(root == "/" ? "/" : root + "/")
+    }
+}
+
+extension ShellCommandClassifier {
+    fileprivate static func sedFileArgs(from args: [ShellWord]) -> [ShellWord] {
+        var result: [ShellWord] = []
+        var skipEmptyBackupExt = false
+        for word in args {
+            let lit = word.literal
+            if skipEmptyBackupExt {
+                skipEmptyBackupExt = false
+                if lit.isEmpty { continue }
+            }
+            if lit == "-i" || lit == "--in-place" {
+                skipEmptyBackupExt = true
+                continue
+            }
+            if !lit.hasPrefix("-") {
+                result.append(word)
+            }
+        }
+        return result
+    }
+
+    fileprivate static func sedWriteTargets(in script: String) -> [String] {
+        var targets: [String] = []
+        for rawPart in script.split(whereSeparator: { $0 == ";" || $0 == "\n" }) {
+            let part = rawPart.trimmingCharacters(in: .whitespaces)
+            guard !part.isEmpty else { continue }
+            if let first = part.first, first == "w" || first == "W" {
+                let target = part.dropFirst().trimmingCharacters(in: .whitespaces)
+                if !target.isEmpty { targets.append(target) }
+                continue
+            }
+            if part.hasPrefix("s"), let delim = part.dropFirst().first,
+               let flags = part.split(separator: delim, omittingEmptySubsequences: false).last,
+               let wIdx = flags.firstIndex(where: { $0 == "w" || $0 == "W" }) {
+                let target = flags[flags.index(after: wIdx)...].trimmingCharacters(in: .whitespaces)
+                if !target.isEmpty { targets.append(target) }
+            }
+        }
+        return targets
     }
 }

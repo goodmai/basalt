@@ -6,6 +6,7 @@ import Testing
 @testable import BasaltBench
 @testable import BasaltCLI
 @testable import BasaltCore
+@testable import BasaltHarness
 @testable import BasaltInference
 @testable import BasaltServer
 
@@ -131,7 +132,9 @@ struct MagnitudeVerify1438Tests {
         let parsedCmd = try VerifyPublishSubcommand.parse([ggufDir.path, "--json", "--strict-warnings", "--skip-tokenizer-runtime"])
         #expect(parsedCmd.source == ggufDir.path && parsedCmd.json && parsedCmd.strictWarnings && parsedCmd.skipTokenizerRuntime)
     }
+}
 
+extension MagnitudeVerify1438Tests {
     @Test("Finding #22: TerminalTelemetryInvariant enforces exact algebraic usage, timing, choices==[], and draft bounds")
     func terminalTelemetryAlgebraicChecks() throws {
         let valid = TerminalUsageSnapshot(
@@ -244,7 +247,9 @@ struct MagnitudeVerify1438Tests {
         #expect(delta.reqBytesHidden == ByteCount(900) && delta.reqBytesExposed == ByteCount(300) && delta.reqCarryoverWasted == ByteCount(128))
         #expect(abs(delta.hiddenFraction - 0.75) < 1e-6)
     }
+}
 
+extension MagnitudeVerify1438Tests {
     @Test("Finding #24: ATIFIncrementalWriter persists per step atomically, FaultPlan supports counted/delayed faults, and TestClock.drainAll() drives retries deterministically")
     func atifIncrementalAndCountedFaultPlan() async throws {
         let dir = try makeTempDir("mag24-atif")
@@ -297,5 +302,16 @@ struct MagnitudeVerify1438Tests {
         #expect(deduped.components(separatedBy: "#include <metal_stdlib>").count == 2)
         #expect(LAMQPagedFlashSDPAMSL.header.contains("basalt_softcap"))
         #expect(NestedBitPlaneMSL.rht128Header.contains("basalt_load_u32"))
+
+        let breakdown = GGUFHeaderInfo(
+            version: 3, metadata: [:], alignment: 32, dataStartOffset: 0,
+            tensors: [
+                GGUFRawTensorInfo(name: "w0", rawType: 0, dims: [1 << 31, 1 << 31], relativeOffset: 0, byteOffset: 0),
+                GGUFRawTensorInfo(name: "w1", rawType: 0, dims: [1 << 31, 1 << 31], relativeOffset: 0, byteOffset: 0),
+            ]
+        ).quantBreakdown()
+        #expect(breakdown.entries.first?.elementCount == Int64.max)
+        #expect(ShadowCheckpointCore.isProtectedVCSPath(".GIT/HEAD"))
+        #expect(ShadowCheckpointCore.isProtectedVCSPath("sub/.Jj/repo"))
     }
 }

@@ -69,7 +69,16 @@ extension ChatPipeline {
             guard yyjson_is_int(maxVal) else {
                 throw ControlError(message: "max_tool_calls must be an integer")
             }
-            let rawInt = yyjson_is_sint(maxVal) ? Int(yyjson_get_sint(maxVal)) : Int(yyjson_get_uint(maxVal))
+            let rawInt: Int
+            if yyjson_is_sint(maxVal) {
+                rawInt = Int(yyjson_get_sint(maxVal))
+            } else {
+                let rawUInt = yyjson_get_uint(maxVal)
+                guard let exact = Int(exactly: rawUInt) else {
+                    throw ControlError(message: "max_tool_calls is out of range")
+                }
+                rawInt = exact
+            }
             guard rawInt >= 0 else {
                 throw ControlError(message: "max_tool_calls must be >= 0")
             }

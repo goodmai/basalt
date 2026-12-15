@@ -234,7 +234,9 @@ public struct AlternatingABRunner: Sendable {
         } catch {
             throw .inferenceError("A/B arm failed at round \(index): \(error.localizedDescription)")
         }
-        metrics.thermalLevel = thermal
+        if Self.severity(metrics.thermalLevel) < Self.severity(thermal) {
+            metrics.thermalLevel = thermal
+        }
         return metrics
     }
 

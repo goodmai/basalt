@@ -194,15 +194,16 @@ public enum SafetensorsIndexResolver {
         let resolvedRootURL = root.resolvingSymlinksInPath().standardizedFileURL
         let snapshotsDir = resolvedRootURL.deletingLastPathComponent()
         let repoHub = snapshotsDir.deletingLastPathComponent()
-        let blobsDir = repoHub.appending(component: "blobs").standardizedFileURL.path + "/"
-        if targetResolved.hasPrefix(blobsDir) { return }
-        if snapshotsDir.lastPathComponent == "snapshots",
-           repoHub.lastPathComponent.hasPrefix("models--") {
-            let sharedHubBlobs = repoHub
-                .deletingLastPathComponent()
-                .appending(component: "blobs")
-                .standardizedFileURL.path + "/"
-            if targetResolved.hasPrefix(sharedHubBlobs) { return }
+        if snapshotsDir.lastPathComponent == "snapshots" {
+            let blobsDir = repoHub.appending(component: "blobs").standardizedFileURL.path + "/"
+            if targetResolved.hasPrefix(blobsDir) { return }
+            if repoHub.lastPathComponent.hasPrefix("models--") {
+                let sharedHubBlobs = repoHub
+                    .deletingLastPathComponent()
+                    .appending(component: "blobs")
+                    .standardizedFileURL.path + "/"
+                if targetResolved.hasPrefix(sharedHubBlobs) { return }
+            }
         }
         throw .modelConfigurationInvalid(
             path: url.path,

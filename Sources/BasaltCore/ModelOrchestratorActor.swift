@@ -355,7 +355,9 @@ extension ModelOrchestratorActor {
         await applyMemoryDirective()
         return (plan.request, ticket, ContinuousClock.now - queued)
     }
+}
 
+extension ModelOrchestratorActor {
     private func capped(
         _ request: GenerationRequest
     ) async throws(BasaltError) -> (request: GenerationRequest, promptTokens: Int, epoch: Int) {

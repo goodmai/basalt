@@ -138,18 +138,23 @@ public struct ToolCallStreamAccumulator: Sendable {
         guard !text.isEmpty else { return [] }
         let limit = max(1, maxBytes)
         guard text.utf8.count > limit else { return [text] }
+        let scalars = text.unicodeScalars
         var slices: [String] = []
-        var cursor = text.startIndex
-        while cursor < text.endIndex {
-            let chunk = DegenerateReasoningWatchdog.safeUTF8Prefix(String(text[cursor...]), maxUTF8Bytes: limit)
-            if chunk.isEmpty {
-                let next = text.unicodeScalars.index(after: cursor)
-                slices.append(String(text[cursor ..< next]))
-                cursor = next
-            } else {
-                slices.append(chunk)
-                cursor = text.index(cursor, offsetBy: chunk.count)
+        var sliceStart = scalars.startIndex
+        var cursor = sliceStart
+        var bytesInSlice = 0
+        while cursor < scalars.endIndex {
+            let scalarBytes = scalars[cursor].utf8.count
+            if bytesInSlice > 0 && bytesInSlice + scalarBytes > limit {
+                slices.append(String(scalars[sliceStart ..< cursor]))
+                sliceStart = cursor
+                bytesInSlice = 0
             }
+            bytesInSlice += scalarBytes
+            cursor = scalars.index(after: cursor)
+        }
+        if sliceStart < scalars.endIndex {
+            slices.append(String(scalars[sliceStart ..< scalars.endIndex]))
         }
         return slices
     }

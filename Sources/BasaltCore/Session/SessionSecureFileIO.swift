@@ -100,7 +100,12 @@ public enum SessionSecureFileIO {
               (verifiedStat.st_mode & S_IFMT) == S_IFDIR else {
             throw .symlinkBlocked(resolved)
         }
-        _ = Darwin.chmod(resolved, mode_t(permissions))
+        let dirFD = Darwin.open(resolved, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard dirFD >= 0 else {
+            throw .symlinkBlocked(resolved)
+        }
+        defer { _ = Darwin.close(dirFD) }
+        _ = Darwin.fchmod(dirFD, mode_t(permissions))
         return URL(fileURLWithPath: resolved, isDirectory: true)
     }
 
@@ -142,8 +147,9 @@ public extension SessionSecureFileIO {
         guard opened.size >= 0, opened.size <= maxBytes else {
             throw .fileTooLarge(path: relativePath, maxBytes: maxBytes)
         }
+        let readLimit = maxBytes >= Int64(Int.max) ? Int.max : Int(maxBytes) + 1
         do {
-            let data = try opened.handle.read(upToCount: Int(maxBytes) + 1) ?? Data()
+            let data = try opened.handle.read(upToCount: readLimit) ?? Data()
             guard Int64(data.count) <= maxBytes else {
                 throw SessionFileError.fileTooLarge(path: relativePath, maxBytes: maxBytes)
             }
@@ -162,8 +168,9 @@ public extension SessionSecureFileIO {
     ) throws(SessionFileError) -> (data: Data, truncated: Bool) {
         let cap = max(0, maxBytes)
         let opened = try openContainedRegularFile(root: root, relativePath: relativePath)
+        let readLimit = cap == Int.max ? cap : cap + 1
         do {
-            let raw = try opened.handle.read(upToCount: cap + 1) ?? Data()
+            let raw = try opened.handle.read(upToCount: readLimit) ?? Data()
             if raw.count > cap {
                 return (Data(raw.prefix(cap)), true)
             }
@@ -223,14 +230,19 @@ extension SessionSecureFileIO {
         guard currentFD >= 0 else {
             throw mapOpenError(errno, path: root.path)
         }
-        for segment in directorySegments {
-            let nextFD = try stepDirectorySegment(
-                parentFD: currentFD,
-                segment: segment,
-                createMissing: createMissing
-            )
+        do {
+            for segment in directorySegments {
+                let nextFD = try stepDirectorySegment(
+                    parentFD: currentFD,
+                    segment: segment,
+                    createMissing: createMissing
+                )
+                _ = Darwin.close(currentFD)
+                currentFD = nextFD
+            }
+        } catch {
             _ = Darwin.close(currentFD)
-            currentFD = nextFD
+            throw error
         }
         return currentFD
     }

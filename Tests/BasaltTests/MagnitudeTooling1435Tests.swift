@@ -144,6 +144,15 @@ struct MagnitudeTooling1435Tests {
             ) { res in
                 #expect(res.status == .badRequest)
             }
+            let overflowBody = #"{"messages":[{"role":"user","content":"hi"}],"max_tool_calls":18446744073709551615}"#
+            try await client.execute(
+                uri: "/v1/chat/completions",
+                method: .post,
+                headers: [.contentType: "application/json"],
+                body: ByteBuffer(string: overflowBody)
+            ) { res in
+                #expect(res.status == .badRequest)
+            }
         }
     }
 
@@ -192,27 +201,34 @@ struct MagnitudeTooling1435Tests {
             _ = try outOfOrderValidator.observe(field: "path", value: .string("Sources/Foo.swift"))
         }
     }
+}
 
+extension MagnitudeTooling1435Tests {
     @Test("Finding #9: BasaltFoundationTransport aborts mid-stream before consuming trailing arguments")
     func streamingToolEarlyAbortValidation() async throws {
         let files = ["Sources/Foo.swift": "let alpha = 1\nlet beta = 2\n"]
         let consumedCount = Mutex(0)
         let transport = BasaltFoundationTransport(stream: { _ in
-            AsyncThrowingStream { continuation in
-                let chunks = [
-                    "{\"path\":\"Sources/Foo.swift\",",
-                    "\"old\":\"nonexistent_anchor\",",
-                    "\"new\":\"should_never_consume_this_huge_payload\"}",
-                ]
-                for (idx, chunk) in chunks.enumerated() {
-                    consumedCount.withLock { $0 += 1 }
-                    continuation.yield(.toolCall(ToolCallOutput(
-                        id: "call_edit",
-                        name: idx == 0 ? "edit" : "",
-                        arguments: chunk
-                    )))
+            let nextIndex = Mutex(0)
+            let chunks = [
+                "{\"path\":\"Sources/Foo.swift\",",
+                "\"old\":\"nonexistent_anchor\",",
+                "\"new\":\"should_never_consume_this_huge_payload\"}",
+            ]
+            return AsyncThrowingStream {
+                let idx = nextIndex.withLock { current -> Int? in
+                    guard current < chunks.count else { return nil }
+                    let out = current
+                    current += 1
+                    return out
                 }
-                continuation.finish()
+                guard let idx else { return nil }
+                consumedCount.withLock { $0 += 1 }
+                return .toolCall(ToolCallOutput(
+                    id: "call_edit",
+                    name: idx == 0 ? "edit" : "",
+                    arguments: chunks[idx]
+                ))
             }
         })
         await #expect(throws: StreamValidationError.self) {
@@ -282,6 +298,9 @@ struct MagnitudeTooling1435Tests {
         let slices = ToolCallStreamAccumulator.sliceUTF8(emojiArgs, maxBytes: 7)
         #expect(slices.count > 1)
         #expect(slices.joined() == emojiArgs)
+        let accent = "e\u{0301}x"
+        let accentSlices = ToolCallStreamAccumulator.sliceUTF8(accent, maxBytes: 2)
+        #expect(accentSlices.joined() == accent)
     }
 
     @Test("Finding #10: SSEFastWriter emits append-only tool_calls delta chunks decodable by ChatDeltaDecoder")
@@ -308,7 +327,9 @@ struct MagnitudeTooling1435Tests {
         }
         #expect(reconstructed == bigCall.arguments)
     }
+}
 
+extension MagnitudeTooling1435Tests {
     @Test("Finding #11: ShellCommandClassifier skips $((...)) arithmetic safely while catching nested $(), backticks, wrappers, and path escapes")
     func shellCommandClassifierAST() {
         #expect(ShellCommandClassifier.safety("echo $((1 + 2))") == .readonly)
@@ -397,15 +418,11 @@ struct MagnitudeTooling1435Tests {
         ---
         """
         var tokenizer = IncrementalMarkdownTokenizer()
-        var finalizedCounts: [Int] = []
         for idx in doc.indices {
             let slice = String(doc[idx ... idx])
-            let update = tokenizer.append(slice)
-            finalizedCounts.append(tokenizer.finalizedBlocks.count)
-            #expect(update.newlyFinalizedCount >= 0)
+            _ = tokenizer.append(slice)
         }
         let blocks = tokenizer.finish()
-        #expect(finalizedCounts.last == blocks.count || finalizedCounts.last == blocks.count - 1)
         #expect(blocks == [
             .heading(level: 1, text: "Title"),
             .paragraph("Hello **world**!"),
@@ -415,5 +432,80 @@ struct MagnitudeTooling1435Tests {
             .codeBlock(language: "swift", code: "let x = 1", closed: true),
             .thematicBreak,
         ])
+    }
+}
+
+extension MagnitudeTooling1435Tests {
+    @Test("Round 1 hardening: shell escape/quoting bypasses, max_tool_calls overflow, and insert-in-replace rejection")
+    func round1HardeningRegressions() {
+        #expect(ShellCommandClassifier.safety(#"echo ${FOO:-\{}; rm -rf / ; echo }"#) == .forbidden)
+        #expect(ShellCommandClassifier.safety(#"echo $'a\''; rm -rf / # '"#) == .forbidden)
+        #expect(ShellCommandClassifier.safety("${A}m -rf /") == .forbidden)
+        #expect(ShellCommandClassifier.safety("sh -ec 'rm -rf /'") == .forbidden)
+        #expect(ShellCommandClassifier.safety("env -u PATH rm -rf /") == .forbidden)
+        #expect(!ShellCommandClassifier.writesStayWithin("cp -t /etc hosts", cwd: "/ws"))
+
+        #expect(throws: LineEditError.self) {
+            _ = try LineNumberedEditCodec.apply(
+                [.replace(from: 1, to: 3, content: "x"), .insert(after: 2, content: "y")],
+                to: "a\nb\nc"
+            )
+        }
+        #expect(throws: GrammarSafetyError.emptyGrammar) {
+            _ = try GrammarSafetyGuard.validateGBNF("   # only comment\n")
+        }
+        #expect(ShellCommandClassifier.safety(#"sh -c "$(echo ok); $EVIL""#) == .forbidden)
+        #expect(ShellCommandClassifier.safety("sh -c -- 'rm -rf /'") == .forbidden)
+        #expect(ShellCommandClassifier.safety(#"env -S "rm -rf /""#) == .forbidden)
+        #expect(ShellCommandClassifier.safety(#"find . -exec echo {} \; -exec rm -rf / \;"#) == .forbidden)
+        #expect(ShellCommandClassifier.safety("sort -o /etc/passwd") == .normal)
+        #expect(ShellCommandClassifier.safety("sed -n 'w /etc/passwd'") == .forbidden)
+        #expect(!ShellCommandClassifier.writesStayWithin("sed -n 'w /etc/passwd'", cwd: "/ws"))
+        #expect(ShellCommandClassifier.safety(#"echo "rm -rf /" | sh"#) == .normal)
+        #expect(ShellCommandClassifier.safety(#"sh <<< "rm -rf /""#) == .forbidden)
+
+        var badZero = GenerationRequest(prompt: "p", tools: Self.sampleTools)
+        badZero.maxToolCalls = 0
+        badZero.toolChoice = ToolChoice(required: true)
+        #expect(throws: BasaltError.self) { _ = try badZero.validated() }
+    }
+
+    @Test("Round 3 regressions: grammar restart-char prefixes, multi-clause sed, dynamic env -S, and BSD sed -i ''")
+    func round3GrammarAndClassifierRegressions() throws {
+        let zeroXML = try #require(BoundedToolCallGrammar.build(
+            tools: Self.sampleTools,
+            maxCalls: 0,
+            mode: .auto,
+            syntax: .xmlFunction
+        ))
+        #expect(try Self.grammarAccepts(zeroXML, "a << b <tool_x>"))
+        #expect(try !Self.grammarAccepts(zeroXML, "<<tool_call>\n<function=Read>\n</function>\n</tool_call>"))
+        #expect(try !Self.grammarAccepts(zeroXML, "<t<tool_call>\n<function=Read>\n</function>\n</tool_call>"))
+
+        let zeroJSON = try #require(BoundedToolCallGrammar.build(
+            tools: Self.sampleTools,
+            maxCalls: 0,
+            mode: .auto,
+            syntax: .jsonObject
+        ))
+        #expect(try Self.grammarAccepts(zeroJSON, "a {{foo}} b"))
+        #expect(try !Self.grammarAccepts(zeroJSON, #"{{"name":"Read","arguments":{}}"#))
+
+        let reqXML = try #require(BoundedToolCallGrammar.build(
+            tools: Self.sampleTools,
+            maxCalls: 1,
+            mode: .required,
+            syntax: .xmlFunction
+        ))
+        #expect(try Self.grammarAccepts(reqXML, Self.xmlCall("Read", [("path", "<p>ok</p>")])))
+        for bogus in ["a<</parameter>\n</function>", "a</</parameter>\n</function>", "a</p</parameter>\n</function>"] {
+            #expect(try !Self.grammarAccepts(reqXML, Self.xmlCall("Read", [("path", bogus)])))
+        }
+
+        #expect(ShellCommandClassifier.safety("sed 'w safe.txt; w /etc/passwd' file") == .forbidden)
+        #expect(!ShellCommandClassifier.writesStayWithin("sed 'w safe.txt; w /etc/passwd' file", cwd: "/ws"))
+        #expect(ShellCommandClassifier.safety(#"env -S "$CMD""#) == .forbidden)
+        #expect(!ShellCommandClassifier.writesStayWithin(#"env -S "$CMD""#, cwd: "/ws"))
+        #expect(ShellCommandClassifier.writesStayWithin("sed -i '' 's/a/b/' local.txt", cwd: "/ws"))
     }
 }

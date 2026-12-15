@@ -150,6 +150,7 @@ struct OrchestratorState: Sendable {
     var isSleeping = false
     var sleepingModel: (path: String, modelId: String)?
     var memoryCapBytes: Int64?
+    var memoryCapEpoch: UInt64 = 0
 
     func checkInvariants(after previous: OrchestratorState) -> [String] {
         modelEpoch < previous.modelEpoch ? ["the model epoch went back from \(previous.modelEpoch) to \(modelEpoch)"] : []
@@ -205,6 +206,7 @@ struct OrchestratorState: Sendable {
             next.sleepingModel = nil
         case .memoryCapUpdated(let bytes):
             next.memoryCapBytes = bytes
+            next.memoryCapEpoch &+= 1
         default:
             break
         }

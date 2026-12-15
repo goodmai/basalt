@@ -179,7 +179,9 @@ struct MagnitudeContext1436Tests {
         let staleResult = try await staleTask.value
         #expect(staleResult == nil)
     }
+}
 
+extension MagnitudeContext1436Tests {
     @Test("TurnObserverAnalyzer deterministically detects stuck loops, tool churn, difficulty spikes, and frustration")
     func detectsDeterministicChurnSignals() {
         let nominal = TurnObserverAnalyzer.analyze([
@@ -258,7 +260,9 @@ struct MagnitudeContext1436Tests {
         let secondClaim = await coordinator.turnStarted()
         #expect(secondClaim == nil)
     }
+}
 
+extension MagnitudeContext1436Tests {
     @Test("PrefixStableWindowRenderer aligns boundaries to minutes, coalesces adjacent user turns, and keeps KV prefixes invariant")
     func windowRendererPreservesMinuteAlignedPrefixes() {
         let minuteBase = Date(timeIntervalSince1970: 1_700_000_040)
@@ -374,5 +378,56 @@ struct MagnitudeContext1436Tests {
         let truncatedPlain = ShapeAwareJSONTruncator.truncate(plain, config: ShapeTruncationConfig(maxTokens: TokenCount(25), charsPerToken: 4))
         #expect(truncatedPlain.count <= 100)
         #expect(truncatedPlain.contains("<string, 400 chars"))
+    }
+}
+
+extension MagnitudeContext1436Tests {
+    @Test("TurnObserverCoordinator disable mid-evaluation resets isEvaluating so re-enable works")
+    func turnObserverDisableResetsEvaluation() async {
+        let gate = AsyncGate()
+        let coordinator = TurnObserverCoordinator { history in
+            if history.count == 1 {
+                await gate.waitInside()
+            }
+            return TurnObservationAssessment(
+                signals: [.toolChurn],
+                severity: .escalate,
+                requiresAdvisor: true,
+                reason: "turn \(history.count)",
+                recommendedPrompt: "retry"
+            )
+        }
+        let fail1 = TurnOutcomeRecord(turnIndex: 1, toolCalls: [TurnToolInvocation(name: "run", argumentsDigest: "1", succeeded: false)])
+        let fail2 = TurnOutcomeRecord(turnIndex: 2, toolCalls: [TurnToolInvocation(name: "run", argumentsDigest: "2", succeeded: false)])
+        let inflight = Task { await coordinator.observeTurnOutcome(fail1) }
+        await gate.waitUntilEntered()
+        await coordinator.setEnabled(false)
+        await gate.release()
+        _ = await inflight.value
+        await coordinator.setEnabled(true)
+        let afterReenable = await coordinator.observeTurnOutcome(fail2)
+        #expect(afterReenable?.requiresAdvisor == true)
+    }
+
+    @Test("CompactionCore plan walks backward to prefixCount so no orphaned tool turn remains")
+    func compactionPlanNoOrphanToolTurn() {
+        let msgs = [
+            ChatMessageInput(role: .system, text: "sys"),
+            ChatMessageInput(role: .user, text: "initial prompt"),
+            ChatMessageInput(role: .assistant, text: String(repeating: "call ", count: 200)),
+            ChatMessageInput(role: .tool, text: String(repeating: "result ", count: 200)),
+        ]
+        let config = CompactionConfig(contextLimitTokens: TokenCount(100), softCapRatio: 0.5, retainedTailRatio: 0.5)
+        let plan = CompactionCore.plan(messages: msgs, config: config)
+        #expect(plan.preservedPrefixCount == 2)
+        #expect(plan.retainedTailRange.lowerBound == 2)
+    }
+
+    @Test("Round 3 regression: ShapeAwareJSONTruncator respects tight maxChars with extreme size skew")
+    func shapeAwareTightBudgetRespectsMaxChars() {
+        let json = #"{"huge":"\#(String(repeating: "x", count: 120))","small":"abcdef"}"#
+        let cfg = ShapeTruncationConfig(maxTokens: TokenCount(10), charsPerToken: 4)
+        let truncated = ShapeAwareJSONTruncator.truncate(json, config: cfg)
+        #expect(truncated.count <= cfg.maxChars)
     }
 }

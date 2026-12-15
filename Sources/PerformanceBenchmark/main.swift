@@ -184,46 +184,7 @@ struct Benchmark: AsyncParsableCommand {
             return
         }
 
-        if !noWarmup {
-            print("Warmup… ", terminator: ""); fflush(stdout)
-            _ = try await orchestrator.generate(request: request())
-            print("done\n")
-        }
-
-        let runs = try await timedRuns(orchestrator)
-        printSummary(runs)
-
-        let last: GenerationResponse
-        if let existing = runs.last {
-            last = existing
-        } else {
-            last = try await orchestrator.generate(request: request())
-        }
-        let memMB = last.memory.activeBytes / 1_048_576
-        if printOutput {
-            let text = last.generatedText.isEmpty ? last.reasoningText.map { "[reasoning]\n" + $0 } ?? "" : last.generatedText
-            print("\n--- OUTPUT ---\n\(text)\n--- END OUTPUT ---")
-        }
-        print(String(format: "\n  Memory (active): %d MB", memMB))
-
-        let tpsMean = Self.mean(runs.map(\.tokensPerSecond))
-        let ttftMean = Self.mean(runs.map(\.timeToFirstToken))
-        let chip = SystemProfiler.detectChipModel()
-        let prefilled = Int(Self.mean(runs.map { Double($0.promptTokens - $0.cachedPromptTokens) }))
-        await recordProfile(tps: tpsMean, ttft: ttftMean, chip: chip, promptTokens: prefilled)
-
-        if share {
-            printShareExport(BenchmarkShareExport(
-                basalt_version: HealthResponse.version,
-                model: model,
-                quant: quant,
-                chip: chip,
-                tps_avg: (tpsMean * 100).rounded() / 100,
-                ttft_avg: (ttftMean * 1000).rounded() / 1000,
-                memory_active_mb: memMB,
-                timestamp: Date()
-            ))
-        }
+        try await runTimedBenchmark(orchestrator)
     }
 
     private func request() -> GenerationRequest {
@@ -379,6 +340,51 @@ extension Benchmark {
             let acceptedDraftTokens = runs.reduce(0) { $0 + ($1.acceptedDraftTokens ?? 0) }
             let rate = draftTokens == 0 ? 0 : Double(acceptedDraftTokens) / Double(draftTokens)
             print(String(format: "  Drafts      accepted %d of %d (α = %.3f)", acceptedDraftTokens, draftTokens, rate))
+        }
+    }
+}
+
+extension Benchmark {
+    private func runTimedBenchmark(_ orchestrator: ModelOrchestratorActor<MLXInferenceEngine>) async throws {
+        if !noWarmup {
+            print("Warmup… ", terminator: ""); fflush(stdout)
+            _ = try await orchestrator.generate(request: request())
+            print("done\n")
+        }
+
+        let runs = try await timedRuns(orchestrator)
+        printSummary(runs)
+
+        let last: GenerationResponse
+        if let existing = runs.last {
+            last = existing
+        } else {
+            last = try await orchestrator.generate(request: request())
+        }
+        let memMB = last.memory.activeBytes / 1_048_576
+        if printOutput {
+            let text = last.generatedText.isEmpty ? last.reasoningText.map { "[reasoning]\n" + $0 } ?? "" : last.generatedText
+            print("\n--- OUTPUT ---\n\(text)\n--- END OUTPUT ---")
+        }
+        print(String(format: "\n  Memory (active): %d MB", memMB))
+
+        let tpsMean = Self.mean(runs.map(\.tokensPerSecond))
+        let ttftMean = Self.mean(runs.map(\.timeToFirstToken))
+        let chip = SystemProfiler.detectChipModel()
+        let prefilled = Int(Self.mean(runs.map { Double($0.promptTokens - $0.cachedPromptTokens) }))
+        await recordProfile(tps: tpsMean, ttft: ttftMean, chip: chip, promptTokens: prefilled)
+
+        if share {
+            printShareExport(BenchmarkShareExport(
+                basalt_version: HealthResponse.version,
+                model: model,
+                quant: quant,
+                chip: chip,
+                tps_avg: (tpsMean * 100).rounded() / 100,
+                ttft_avg: (ttftMean * 1000).rounded() / 1000,
+                memory_active_mb: memMB,
+                timestamp: Date()
+            ))
         }
     }
 

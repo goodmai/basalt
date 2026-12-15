@@ -3,6 +3,49 @@ import Foundation
 import MLX
 import MLXNN
 
+package final class SharedOpGraphRHTStage {
+    package let factors: SylvesterPaleyRHTFactors
+    private weak var lastInput: MLXArray?
+    private var cachedRotated: MLXArray?
+    private var memberCount = 0
+    private var unconsumedMask = 0
+
+    package init(factors: SylvesterPaleyRHTFactors) {
+        self.factors = factors
+    }
+
+    package func registerMember() -> Int {
+        let index = memberCount
+        memberCount += 1
+        return index
+    }
+
+    package func invalidate() {
+        lastInput = nil
+        cachedRotated = nil
+        unconsumedMask = 0
+    }
+
+    package func forward(_ x: MLXArray, memberIndex: Int) -> MLXArray {
+        if memberCount > 1, let cachedRotated, lastInput === x {
+            unconsumedMask &= ~(1 << memberIndex)
+            if unconsumedMask == 0 {
+                invalidate()
+            }
+            return cachedRotated
+        }
+        let rotated = SylvesterPaleyRHT.forward(x, factors: factors, outputDType: x.dtype)
+        if memberCount > 1 && memberCount <= 30 && memberIndex >= 0 && memberIndex < memberCount {
+            lastInput = x
+            cachedRotated = rotated
+            unconsumedMask = ((1 << memberCount) - 1) & ~(1 << memberIndex)
+        } else {
+            invalidate()
+        }
+        return rotated
+    }
+}
+
 extension LAMQOpGraphNativeLoader {
     static func buildQuantizedTableEmbedding(
         _ spec: OpGraphMatrixSpec,

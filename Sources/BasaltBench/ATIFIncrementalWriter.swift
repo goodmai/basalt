@@ -72,6 +72,11 @@ public actor ATIFIncrementalWriter {
         do {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.nonConformingFloatEncodingStrategy = .convertToString(
+                positiveInfinity: "inf",
+                negativeInfinity: "-inf",
+                nan: "nan"
+            )
             data = try encoder.encode(current)
         } catch {
             throw .invalidRequestStructure(details: "atif: cannot encode trajectory: \(error.localizedDescription)")
@@ -84,6 +89,7 @@ public actor ATIFIncrementalWriter {
             (ch.isASCII && (ch.isLetter || ch.isNumber || ch == "-" || ch == "_")) ? ch : "_"
         }
         let result = String(cleaned).trimmingCharacters(in: CharacterSet(charactersIn: "_"))
-        return result.isEmpty ? "task" : result
+        let bounded = result.count > 128 ? String(result.prefix(128)) : result
+        return bounded.isEmpty ? "task" : bounded
     }
 }

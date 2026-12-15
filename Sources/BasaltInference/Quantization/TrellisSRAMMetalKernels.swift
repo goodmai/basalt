@@ -60,7 +60,7 @@ package enum TrellisSRAMMetalKernels {
             [("T", outType), ("TS", scalesClean.dtype), ("TL", tableClean.dtype)] + spec.template
         if tokens == 1 {
             let ntg = threadgroupCount(blocks: (outFeatures + rowsPerHalfWarp - 1) / rowsPerHalfWarp)
-            let mArr = spec.meta.flatMap { $0.size >= 2 ? $0 : nil } ?? MLXArray([UInt32(outFeatures), UInt32(ntg)])
+            let mArr = spec.meta.flatMap { $0.size >= 8 ? $0 : nil } ?? MLXArray([UInt32(outFeatures), UInt32(ntg), 0, 0, 0, 0, 0, 0])
             let out = spec.matvec(
                 [xClean.reshaped(-1), codesClean, scalesClean, tableClean, mArr],
                 template: baseTemplate + [("RPS", rowsPerHalfWarp)],
@@ -70,7 +70,7 @@ package enum TrellisSRAMMetalKernels {
             return (out.dtype == x.dtype ? out : out.asType(x.dtype)).reshaped(leading + [outFeatures])
         }
         let ntg = threadgroupCount(blocks: outFeatures)
-        let mArr = spec.meta.flatMap { $0.size >= 2 ? $0 : nil } ?? MLXArray([UInt32(outFeatures), UInt32(ntg)])
+        let mArr = spec.meta.flatMap { $0.size >= 8 ? $0 : nil } ?? MLXArray([UInt32(outFeatures), UInt32(ntg), 0, 0, 0, 0, 0, 0])
         var parts: [MLXArray] = []
         for t0 in stride(from: 0, to: tokens, by: 8) {
             let tb = min(8, tokens - t0)
@@ -129,7 +129,7 @@ extension TrellisSRAMMetalKernels {
             let scalesClean = contiguous(cleanFloat(scales).reshaped(outFeatures))
             let lutClean = contiguous(cleanFloat(lut).reshaped(-1))
             let out = trellisDecodeKernel(
-                [contiguous(codes.reshaped(-1)), scalesClean, lutClean, MLXArray([UInt32(outFeatures), UInt32(ntg)])],
+                [contiguous(codes.reshaped(-1)), scalesClean, lutClean, MLXArray([UInt32(outFeatures), UInt32(ntg), 0, 0, 0, 0, 0, 0])],
                 template: [
                     ("T", outType), ("TS", scalesClean.dtype), ("TL", lutClean.dtype),
                     ("K", format.bitsPerWeight), ("G", format.groupSize), ("N", inFeatures),
@@ -187,6 +187,10 @@ extension TrellisSRAMMetalKernels {
         format: LAMQFormat, meta: MLXArray? = nil
     ) -> MLXArray {
         precondition(format.isTrellis && x.ndim >= 1 && codes.ndim >= 2)
+        let (outFeatures, inFeatures) = (codes.dim(0), x.dim(-1))
+        let wpr = (inFeatures * format.bitsPerWeight) / 32
+        precondition(codes.size == outFeatures * wpr && scales.size == outFeatures)
+        precondition(lut.size == format.lutEntries * format.groupSize)
         return onCPUIfFloat64([x.dtype, codes.dtype, scales.dtype, lut.dtype]) {
             let (inFeatures, outFeatures, leading) = (x.dim(-1), codes.dim(0), Array(x.shape.dropLast()))
             let tokens = inFeatures > 0 ? x.size / inFeatures : 0
@@ -194,8 +198,18 @@ extension TrellisSRAMMetalKernels {
                 return MLXArray.zeros(leading + [max(0, outFeatures)], dtype: x.dtype)
             }
             guard Device.defaultDevice() == .gpu, codes.dtype == .uint32,
-                  supports(format: format, inFeatures: inFeatures, outFeatures: outFeatures), tokens <= 32
+                  supports(format: format, inFeatures: inFeatures, outFeatures: outFeatures)
             else {
+                return chunkedMatmul(x, outFeatures: outFeatures) { start, end, outType in
+                    dequantizeTrellis(
+                        codes: codes[start ..< end], scales: scales[start ..< end],
+                        lut: lut, format: format, inFeatures: inFeatures, dtype: outType)
+                }
+            }
+            if tokens > 32, x.dtype == .float16 || x.dtype == .bfloat16 {
+                if inFeatures.isMultiple(of: 32) {
+                    return dispatchTrellisGemmSimd(x: x, codes: codes, scales: scales, lut: lut, format: format)
+                }
                 return chunkedMatmul(x, outFeatures: outFeatures) { start, end, outType in
                     dequantizeTrellis(
                         codes: codes[start ..< end], scales: scales[start ..< end],
@@ -281,8 +295,9 @@ extension TrellisSRAMMetalKernels {
             let ntg = threadgroupCount(blocks: outFeatures)
             let scalesClean = contiguous(cleanFloat(scales).reshaped(outFeatures))
             let levelsClean = contiguous(cleanFloat(levels).reshaped(1 << bits))
+            let meta = MLXArray([UInt32(outFeatures), UInt32(ntg), 0, 0, 0, 0, 0, 0])
             let out = lmDecodeKernel(
-                [contiguous(codes.reshaped(-1)), scalesClean, levelsClean, MLXArray([UInt32(outFeatures), UInt32(ntg)])],
+                [contiguous(codes.reshaped(-1)), scalesClean, levelsClean, meta],
                 template: [
                     ("T", outType), ("TS", scalesClean.dtype), ("TL", levelsClean.dtype),
                     ("K", bits), ("N", inFeatures), ("CH", ch), ("LUT_K", 1 << bits), ("SG", simdgroups)
@@ -342,7 +357,7 @@ extension TrellisSRAMMetalKernels {
     }
 }
 
-private enum TrellisSRAMMetalSource {
+enum TrellisSRAMMetalSource {
     static let sharedHelpers = """
         #include <metal_simdgroup>
         inline float hw_sum(float v) {

@@ -309,19 +309,9 @@ public actor DeviceLineCalibrator {
     }
 
     private func loadFromDisk(matching fingerprint: HardwareFingerprint) -> DeviceLineCalibration? {
-        guard let cacheFileURL else { return nil }
-        let fd = Darwin.open(cacheFileURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        guard fd >= 0 else { return nil }
-        defer { Darwin.close(fd) }
-        var statBuf = stat()
-        guard Darwin.fstat(fd, &statBuf) == 0,
-              (statBuf.st_mode & S_IFMT) == S_IFREG,
-              statBuf.st_size > 0,
-              statBuf.st_size <= 1_048_576 else {
-            return nil
-        }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-        guard let data = try? handle.readToEnd(),
+        guard let cacheFileURL,
+              let fd = try? PosixIO.openRegularReadOnly(path: cacheFileURL.path),
+              let data = try? fd.readAll(maxBytes: 1_048_576, path: cacheFileURL.path),
               let decoded = try? JSONDecoder().decode(DeviceLineCalibration.self, from: data),
               decoded.fingerprint == fingerprint else {
             return nil

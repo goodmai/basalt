@@ -197,7 +197,7 @@ public enum CompactionCore {
         }
         let tailCount = min(bodyCount - 1, max(1, Int((Double(bodyCount) * config.retainedTailRatio).rounded(.up))))
         var tailStart = messages.count - tailCount
-        while tailStart > prefixCount + 1, messages[tailStart].role == .tool {
+        while tailStart > prefixCount, messages[tailStart].role == .tool {
             tailStart -= 1
         }
         return CompactionPlan(

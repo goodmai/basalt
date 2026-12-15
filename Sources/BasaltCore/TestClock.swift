@@ -96,7 +96,9 @@ public final class TestClock: Sendable {
     }
 
     public func drainAll(maxSteps: Int = 10_000) async {
-        await Task.yield()
+        for _ in 0 ..< 2 {
+            await Task.yield()
+        }
         var steps = 0
         while steps < maxSteps {
             let ready: [CheckedContinuation<Void, any Error>] = state.withLock { current in
@@ -114,7 +116,9 @@ public final class TestClock: Sendable {
             for continuation in ready {
                 continuation.resume()
             }
-            await Task.yield()
+            for _ in 0 ..< 2 {
+                await Task.yield()
+            }
             steps += 1
         }
     }

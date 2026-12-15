@@ -42,22 +42,16 @@ extension GGUFHeaderInfo {
         var totalElements: Int64 = 0
         var totalBits: Double = 0
         for tensor in tensors {
-            let elems = tensor.dims.reduce(Int64(1)) { $0 * Int64(max(1, $1)) }
+            let elems = Self.saturatingElements(dims: tensor.dims)
             let typeName = tensor.ggmlType?.name ?? "raw_\(tensor.rawType)"
             let bpw = tensor.ggmlType?.bitsPerWeight ?? 0
-            let byteSize: Int64
-            if let ggml = tensor.ggmlType {
-                let block = ggml.block
-                byteSize = (elems / Int64(max(1, block.elements))) * Int64(block.bytes)
-            } else {
-                byteSize = 0
-            }
+            let byteSize = Self.tensorByteSize(elements: elems, ggml: tensor.ggmlType)
             var bucket = counts[typeName, default: (0, 0, 0, bpw)]
             bucket.tensors += 1
-            bucket.elements += elems
-            bucket.bytes += byteSize
+            bucket.elements = Self.saturatingAdd(bucket.elements, elems)
+            bucket.bytes = Self.saturatingAdd(bucket.bytes, byteSize)
             counts[typeName] = bucket
-            totalElements += elems
+            totalElements = Self.saturatingAdd(totalElements, elems)
             totalBits += Double(elems) * bpw
         }
         let entries = counts.keys.sorted().map { key in
@@ -115,6 +109,26 @@ extension GGUFHeaderInfo {
         22: "iq3XXS", 24: "iq4NL", 25: "iq3S", 26: "iq2S", 27: "iq4XS",
         32: "bf16", 36: "mxfp4",
     ]
+
+    private static func saturatingElements(dims: [Int]) -> Int64 {
+        dims.reduce(Int64(1)) { acc, dim in
+            let (product, overflow) = acc.multipliedReportingOverflow(by: Int64(max(1, dim)))
+            return overflow ? Int64.max : product
+        }
+    }
+
+    private static func saturatingAdd(_ lhs: Int64, _ rhs: Int64) -> Int64 {
+        let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+        return overflow ? Int64.max : sum
+    }
+
+    private static func tensorByteSize(elements: Int64, ggml: GGMLType?) -> Int64 {
+        guard let ggml else { return 0 }
+        let block = ggml.block
+        let blockCount = elements / Int64(max(1, block.elements))
+        let (product, overflow) = blockCount.multipliedReportingOverflow(by: Int64(block.bytes))
+        return overflow ? Int64.max : product
+    }
 
     private static func expectedTypeName(forFileType ftype: UInt32) -> String? {
         fileTypeTable[ftype]

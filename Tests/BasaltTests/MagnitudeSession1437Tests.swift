@@ -124,7 +124,9 @@ struct MagnitudeSession1437Tests {
         #expect(result.rejected[0].reason == "parent_escape")
         #expect(result.rejected[1].reason == "absolute_path")
     }
+}
 
+extension MagnitudeSession1437Tests {
     @Test("ShadowCheckpointStore rejects protected .git/.jj paths and symlinks via O_NOFOLLOW")
     func shadowCheckpointProtectedVCSAndSymlinkRejection() async throws {
         let root = try makeTempDirectory()
@@ -276,7 +278,9 @@ struct MagnitudeSession1437Tests {
         #expect(transcript.count <= 2000)
         #expect(transcript.contains("turn-10"))
     }
+}
 
+extension MagnitudeSession1437Tests {
     @Test("DetachableShellRunner caps foreground output, scrubs environment, and detaches/terminates background processes")
     func detachableShellRunnerLifecycle() async throws {
         let root = try makeTempDirectory()
@@ -393,5 +397,46 @@ struct MagnitudeSession1437Tests {
         #expect(await reloaded.count() == 2)
         #expect(await reloaded.lookup("call-1") == nil)
         #expect(await reloaded.lookup("call-3")?.output == "3")
+    }
+}
+
+extension MagnitudeSession1437Tests {
+    @Test("ShadowGlobMatcher handles empty segments without crashing and DetachableShellRunner owns PGID")
+    func globEmptySegmentsAndPosixSpawnGroup() async throws {
+        #expect(!ShadowGlobMatcher.matches(pattern: "", path: "a.swift"))
+        #expect(!ShadowGlobMatcher.matches(pattern: "src/", path: "src/a.swift"))
+        #expect(!ShadowGlobMatcher.matches(pattern: "src//a.swift", path: "src/a.swift"))
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("pgid-r2-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runner = try DetachableShellRunner(logRoot: root)
+        let outcome = try await runner.run(ShellLaunchRequest(
+            command: .shell("sleep 10"),
+            detachAfter: .milliseconds(50)
+        ))
+        guard case .detached(let info) = outcome else {
+            Issue.record("expected detached outcome")
+            return
+        }
+        #expect(info.pgid == info.pid)
+        #expect(await runner.terminateDetached(id: info.id))
+    }
+
+    @Test("Round 3 regression: DetachableShellRunner reaps rapid-exit processes without ECHILD -1 races")
+    func rapidProcessExitStatusDeterminism() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("rapid-exit-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runner = try DetachableShellRunner(logRoot: root)
+        for idx in 0 ..< 10 {
+            let outcome = try await runner.run(ShellLaunchRequest(
+                command: .shell(idx.isMultiple(of: 2) ? "exit 7" : "true"),
+                detachAfter: .seconds(5)
+            ))
+            guard case .completed(let res) = outcome else {
+                Issue.record("expected completed outcome for rapid exit \(idx)")
+                return
+            }
+            #expect(res.exitCode == (idx.isMultiple(of: 2) ? 7 : 0))
+        }
     }
 }

@@ -246,6 +246,9 @@ public struct GenerationRequest: Codable, Sendable {
         try Self.require(xtcProbability, in: 0.0...1.0, "xtc_probability must be in [0.0, 1.0]")
         try Self.require(topLogprobs, in: 0...20, "top_logprobs must be in [0, 20]")
         try Self.require(maxToolCalls, in: 0...Self.maximumTokens, "max_tool_calls must be >= 0")
+        if maxToolCalls == 0, toolChoice?.required == true {
+            throw .invalidRequestStructure(details: "max_tool_calls == 0 conflicts with required tool_choice")
+        }
         try ImageTokenBudget.check(imageTokenBudget)
         if let latentReasoning { _ = try latentReasoning.validated() }
         if thinkingBudget != nil, answerTokenLimit == nil, !requestDisablesThinking, maxT - Self.thinkingAnswerReserve(maxTokens: maxT) < Self.thinkingTransitionHeadroom {

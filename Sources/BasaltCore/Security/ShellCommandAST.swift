@@ -389,6 +389,11 @@ extension ShellCommandParser {
         dynamic: inout Bool,
         substitutions: inout [String]
     ) {
+        if peek(1) == "'" {
+            dynamic = true
+            readAnsiCQuoted(raw: &raw)
+            return
+        }
         if peek(1) == "(" && peek(2) == "(" {
             dynamic = true
             readArithmeticExpansion(raw: &raw, substitutions: &substitutions)
@@ -414,7 +419,9 @@ extension ShellCommandParser {
         literal.append("$")
         pos += 1
     }
+}
 
+extension ShellCommandParser {
     private mutating func consumeSimpleVariable(raw: inout String) -> Bool {
         let specialVars: Set<Character> = ["_", "?", "$", "#", "@", "*"]
         guard let next = peek(1), next.isLetter || next.isNumber || specialVars.contains(next) else {
@@ -428,16 +435,36 @@ extension ShellCommandParser {
         }
         return true
     }
+
+    private mutating func readAnsiCQuoted(raw: inout String) {
+        raw += "$'"
+        pos += 2
+        while pos < chars.count {
+            let ch = chars[pos]
+            raw.append(ch)
+            pos += 1
+            if ch == "\\" {
+                if pos < chars.count { raw.append(chars[pos]); pos += 1 }
+                continue
+            }
+            if ch == "'" { return }
+        }
+        hasError = true
+    }
 }
 
 extension ShellCommandParser {
-
     private mutating func readArithmeticExpansion(raw: inout String, substitutions: inout [String]) {
         raw += "$(("
         pos += 3
         var parenDepth = 0
         while pos < chars.count {
             let ch = chars[pos]
+            if ch == "\\" {
+                raw.append(ch); pos += 1
+                if pos < chars.count { raw.append(chars[pos]); pos += 1 }
+                continue
+            }
             if ch == "'" { var ign = ""; readSingleQuoted(raw: &raw, literal: &ign); continue }
             if ch == "\"" { var ign = ""; var dyn = false; readDoubleQuoted(raw: &raw, literal: &ign, dynamic: &dyn, substitutions: &substitutions); continue }
             if ch == "$" && peek(1) == "(" {
@@ -513,6 +540,11 @@ extension ShellCommandParser {
         var depth = 1
         while pos < chars.count {
             let ch = chars[pos]
+            if ch == "\\" {
+                raw.append(ch); pos += 1
+                if pos < chars.count { raw.append(chars[pos]); pos += 1 }
+                continue
+            }
             if ch == "'" { var ign = ""; readSingleQuoted(raw: &raw, literal: &ign); continue }
             if ch == "\"" { var ign = ""; var dyn = false; readDoubleQuoted(raw: &raw, literal: &ign, dynamic: &dyn, substitutions: &substitutions); continue }
             if ch == "$" && peek(1) == "(" {

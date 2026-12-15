@@ -1,18 +1,6 @@
 import Darwin
 import Foundation
 
-public struct SwapUsageSnapshot: Sendable, Equatable, Codable {
-    public let totalBytes: UInt64
-    public let availableBytes: UInt64
-    public let usedBytes: UInt64
-
-    public init(totalBytes: UInt64, availableBytes: UInt64, usedBytes: UInt64) {
-        self.totalBytes = totalBytes
-        self.availableBytes = availableBytes
-        self.usedBytes = usedBytes
-    }
-}
-
 public enum DarwinSysctl {
     public static func string(_ name: String) -> String? {
         var size: size_t = 0
@@ -42,17 +30,6 @@ public enum DarwinSysctl {
         var size = MemoryLayout<UInt64>.size
         guard sysctlbyname(name, &value, &size, nil, 0) == 0 else { return nil }
         return value
-    }
-
-    public static func swapUsage() -> SwapUsageSnapshot? {
-        var usage = xsw_usage()
-        var size = MemoryLayout<xsw_usage>.size
-        guard sysctlbyname("vm.swapusage", &usage, &size, nil, 0) == 0 else { return nil }
-        return SwapUsageSnapshot(
-            totalBytes: usage.xsu_total,
-            availableBytes: usage.xsu_avail,
-            usedBytes: usage.xsu_used
-        )
     }
 
     public static func hostVMStatistics64() -> vm_statistics64? {

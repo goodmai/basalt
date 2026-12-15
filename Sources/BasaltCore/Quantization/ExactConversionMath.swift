@@ -76,7 +76,7 @@ public enum ExactConversionMath {
         maxQuantLevel: Decimal,
         mode: ExactConversionRoundingMode = .bankers
     ) -> Float {
-        guard !maxQuantLevel.isZero, maxAbs >= 0 else { return 0 }
+        guard !maxAbs.isNaN, !maxQuantLevel.isNaN, maxQuantLevel > 0, maxAbs >= 0 else { return 0 }
         let ratio = divide(maxAbs, maxQuantLevel, mode: mode)
         return roundToFloat(ratio, binaryScale: 0, mode: mode)
     }
@@ -115,11 +115,12 @@ public enum ExactConversionMath {
         binaryScale: Int = 0,
         mode: ExactConversionRoundingMode = .bankers
     ) -> Float {
+        if value.isNaN { return .nan }
         if value.isZero { return 0 }
         let negative = value < 0
         let (mag, exp2) = normalizeBinary(negative ? -value : value, initialScale: binaryScale)
-        if exp2 > 127 { return negative ? -.infinity : .infinity }
-        if exp2 < -150 { return negative ? -0.0 : 0.0 }
+        if exp2 > 127 { return overflowFloat(negative: negative, mode: mode) }
+        if exp2 < -150 { return underflowFloat(negative: negative, mode: mode) }
         let shiftBits = exp2 >= -126 ? 23 : (23 + (exp2 + 126))
         let scaled = shiftDecimalByPow2(mag, shiftBits: shiftBits)
         var floored = Decimal()
@@ -130,7 +131,19 @@ public enum ExactConversionMath {
         if shouldRoundUp(frac: frac, significand: significand, negative: negative, mode: mode) {
             significand += 1
         }
-        return assembleFloat32(significand: significand, exp2: exp2, negative: negative)
+        return assembleFloat32(significand: significand, exp2: exp2, negative: negative, mode: mode)
+    }
+
+    private static func overflowFloat(negative: Bool, mode: ExactConversionRoundingMode) -> Float {
+        let clampFinite = (mode == .down && !negative) || (mode == .up && negative)
+        let mag: Float = clampFinite ? .greatestFiniteMagnitude : .infinity
+        return negative ? -mag : mag
+    }
+
+    private static func underflowFloat(negative: Bool, mode: ExactConversionRoundingMode) -> Float {
+        let roundAwayFromZero = (mode == .up && !negative) || (mode == .down && negative)
+        let mag: Float = roundAwayFromZero ? .leastNonzeroMagnitude : 0.0
+        return negative ? -mag : mag
     }
 
     private static func normalizeBinary(_ value: Decimal, initialScale: Int) -> (Decimal, Int) {
@@ -186,7 +199,12 @@ public enum ExactConversionMath {
         }
     }
 
-    private static func assembleFloat32(significand: UInt64, exp2: Int, negative: Bool) -> Float {
+    private static func assembleFloat32(
+        significand: UInt64,
+        exp2: Int,
+        negative: Bool,
+        mode: ExactConversionRoundingMode
+    ) -> Float {
         var q = significand
         var bits: UInt32
         if exp2 >= -126 {
@@ -195,7 +213,9 @@ public enum ExactConversionMath {
                 q >>= 1
                 biased += 1
             }
-            if biased >= 255 { return negative ? -.infinity : .infinity }
+            if biased >= 255 {
+                return overflowFloat(negative: negative, mode: mode)
+            }
             bits = (UInt32(biased) << 23) | UInt32(q & 0x7F_FFFF)
         } else if q >= (1 << 23) {
             bits = (1 << 23) | UInt32(q & 0x7F_FFFF)
@@ -205,7 +225,9 @@ public enum ExactConversionMath {
         if negative { bits |= 0x8000_0000 }
         return Float(bitPattern: bits)
     }
+}
 
+extension ExactConversionMath {
     private static func taylorExp(_ r: Decimal) -> Decimal {
         var sum = Decimal(1)
         var term = Decimal(1)

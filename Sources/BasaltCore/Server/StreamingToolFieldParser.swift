@@ -383,7 +383,7 @@ public struct StreamingToolEditValidator: Sendable {
     }
 
     public static let diskReader: @Sendable (String) -> String? = { path in
-        guard FileManager.default.fileExists(atPath: path) else { return nil }
-        return try? String(contentsOfFile: path, encoding: .utf8)
+        guard let data = try? PosixIO.readRegularFile(path: path, maxBytes: 16 * 1024 * 1024) else { return nil }
+        return String(data: data, encoding: .utf8)
     }
 }

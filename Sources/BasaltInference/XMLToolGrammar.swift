@@ -89,7 +89,7 @@ enum XMLToolGrammar {
         }
         let mode: BoundedToolCallGrammar.Mode = request.toolChoice?.required == true ? .required : .auto
         let syntax: BoundedToolCallGrammar.Syntax = toolCallFormat == .xmlFunction ? .xmlFunction : .jsonObject
-        guard maxCalls <= GrammarSafetyLimits.standard.maxRecursionDepth - 4,
+        guard maxCalls <= GrammarSafetyLimits.standard.maxRecursionDepth - 6,
               let grammar = BoundedToolCallGrammar.build(tools: tools, maxCalls: maxCalls, mode: mode, syntax: syntax),
               (try? GrammarSafetyGuard.validateGBNF(grammar)) != nil else {
             return .none
@@ -98,24 +98,7 @@ enum XMLToolGrammar {
     }
 
     static func escapeLiteral(_ text: String) -> String {
-        var escaped = ""
-        escaped.reserveCapacity(text.utf8.count)
-        for scalar in text.unicodeScalars {
-            switch scalar.value {
-            case 0x5C: escaped += "\\\\"
-            case 0x22: escaped += "\\\""
-            case 0x0A: escaped += "\\n"
-            case 0x0D: escaped += "\\r"
-            case 0x09: escaped += "\\t"
-            case 0x00: escaped += "\\0"
-            case 0x01 ... 0x1F, 0x7F:
-                let hex = String(scalar.value, radix: 16, uppercase: true)
-                escaped += "\\u" + String(repeating: "0", count: 4 - hex.count) + hex
-            default:
-                escaped.unicodeScalars.append(scalar)
-            }
-        }
-        return escaped
+        BoundedToolCallGrammar.escapeLiteral(text)
     }
 }
 

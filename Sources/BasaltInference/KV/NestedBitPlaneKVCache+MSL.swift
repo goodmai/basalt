@@ -85,8 +85,14 @@ enum NestedBitPlaneMSL {
         }
         inline void nested_merge_4splits(threadgroup const float* tg_m, threadgroup const float* tg_l, threadgroup const float4* tg_a, uint lane, thread float& m_all, thread float& l_all, thread float4& a_all) {
             m_all = -INFINITY; l_all = 0.0f; a_all = float4(0.0f);
+            bool any_nan = false;
             for (uint s = 0u; s < 4u; ++s) {
-                if (tg_l[s] > 0.0f && nested_is_finite(tg_m[s])) { m_all = max(m_all, tg_m[s]); }
+                if (nested_is_nan(tg_m[s]) || nested_is_nan(tg_l[s])) { any_nan = true; }
+                else if (tg_l[s] > 0.0f && nested_is_finite(tg_m[s])) { m_all = max(m_all, tg_m[s]); }
+            }
+            if (any_nan) {
+                m_all = NAN; l_all = NAN; a_all = float4(NAN);
+                return;
             }
             if (m_all > -INFINITY) {
                 for (uint s = 0u; s < 4u; ++s) {
@@ -313,10 +319,13 @@ extension NestedBitPlaneMSL {
         const uint h = gid % H_q, tmp = gid / H_q, lt = tmp % seqT, b = tmp / seqT;
         const uint simd = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
         float m_s = -INFINITY, l_s = 0.0f; float4 a_s = float4(0.0f);
+        bool split_nan = false;
         for (uint s = simd; s < n_splits; s += 4u) {
             const ulong idx = ((ulong(s) * ulong(B) + ulong(b)) * ulong(seqT) + ulong(lt)) * ulong(H_q) + ulong(h);
             const float ms = nested_load_f32(part_m, idx), ls = nested_load_f32(part_l, idx);
-            if (ls > 0.0f && nested_is_finite(ms)) {
+            if (nested_is_nan(ms) || nested_is_nan(ls)) {
+                split_nan = true;
+            } else if (ls > 0.0f && nested_is_finite(ms)) {
                 const float m_new = max(m_s, ms);
                 const float al = (l_s > 0.0f) ? ((m_s == m_new) ? 1.0f : exp2(clamp(m_s - m_new, -80.0f, 0.0f))) : 0.0f;
                 const float be = (ms == m_new) ? 1.0f : exp2(clamp(ms - m_new, -80.0f, 0.0f));
@@ -325,6 +334,7 @@ extension NestedBitPlaneMSL {
                 m_s = m_new;
             }
         }
+        if (split_nan) { m_s = NAN; l_s = NAN; }
         threadgroup float tg_m[4], tg_l[4]; threadgroup float4 tg_a[128];
         if (lane == 0u) { tg_m[simd] = m_s; tg_l[simd] = l_s; }
         tg_a[simd * 32u + lane] = a_s;
@@ -332,7 +342,7 @@ extension NestedBitPlaneMSL {
         if (simd == 0u) {
             float m_all, l_all; float4 a_all;
             nested_merge_4splits(tg_m, tg_l, tg_a, lane, m_all, l_all, a_all);
-            const float4 res = nested_irht128_vec((l_all > 0.0f) ? (a_all / l_all) : float4(0.0f), lane);
+            const float4 res = nested_is_nan(m_all) ? float4(NAN) : nested_irht128_vec((l_all > 0.0f) ? (a_all / l_all) : float4(0.0f), lane);
             const ulong out_off = ((ulong(b) * ulong(H_q) + ulong(h)) * ulong(seqT) + ulong(lt)) * 128ul + ulong(lane) * 4ul;
             out[out_off] = static_cast<T>(res.x); out[out_off + 1ul] = static_cast<T>(res.y);
             out[out_off + 2ul] = static_cast<T>(res.z); out[out_off + 3ul] = static_cast<T>(res.w);

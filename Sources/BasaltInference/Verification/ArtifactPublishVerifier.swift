@@ -88,6 +88,11 @@ public enum ArtifactPublishVerifier: Sendable {
         var totalTensors = 0
         var lastBreakdown: GGUFQuantBreakdown?
         for file in files {
+            guard HubPathContainment.isContainedOrHubBlob(file, under: directory) else {
+                errors.append("\(file.lastPathComponent): escapes artifact root via symlink")
+                checks.append(ArtifactPublishCheck(name: "gguf:\(file.lastPathComponent)", passed: false, detail: "escapes root"))
+                continue
+            }
             do {
                 let (header, _) = try GGUFHeaderInfo.read(from: file)
                 totalTensors += header.tensors.count
@@ -271,6 +276,10 @@ extension ArtifactPublishVerifier {
         for key in ["bos_token_id", "eos_token_id", "pad_token_id"] {
             if let tokenID = configJSON?[key] as? Int, vocabLimit > 0, !(0 ..< vocabLimit).contains(tokenID) {
                 errors.append("config.json \(key)=\(tokenID) is outside [0, \(vocabLimit))")
+            } else if let tokenIDs = configJSON?[key] as? [Int], vocabLimit > 0 {
+                for tokenID in tokenIDs where !(0 ..< vocabLimit).contains(tokenID) {
+                    errors.append("config.json \(key)=\(tokenID) is outside [0, \(vocabLimit))")
+                }
             }
         }
         return errors

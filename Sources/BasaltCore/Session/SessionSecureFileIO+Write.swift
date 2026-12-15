@@ -199,6 +199,9 @@ private extension SessionSecureFileIO {
                 if errno == EINTR { continue }
                 throw .ioFailure("write failed for '\(label)': \(posixMessage(errno))")
             }
+            if written == 0 {
+                throw .ioFailure("write returned zero bytes for '\(label)'")
+            }
             offset += written
         }
     }

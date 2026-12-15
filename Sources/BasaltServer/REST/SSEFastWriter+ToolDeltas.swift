@@ -32,7 +32,7 @@ extension SSEFastWriter {
         Self.writeDecimal(created, into: &buffer)
         buffer.writeStaticString(",\"model\":\"")
         Self.writeEscaped(model, into: &buffer)
-        buffer.writeStaticString("\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":")
+        buffer.writeStaticString("\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":")
         Self.writeDecimal(index, into: &buffer)
         buffer.writeStaticString(",\"function\":{\"arguments\":\"")
         Self.writeEscaped(argumentsDelta, into: &buffer)

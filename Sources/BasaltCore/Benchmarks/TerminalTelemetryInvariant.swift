@@ -60,19 +60,20 @@ public struct TerminalUsageSnapshot: Sendable, Equatable, Codable {
     }
 
     public init(response: GenerationResponse) {
+        let details = Details(
+            reasoningTokens: response.reasoningTokens,
+            draftTokens: response.draftTokens,
+            acceptedDraftTokens: response.acceptedDraftTokens,
+            promptMs: response.prefillSeconds.map { $0 * 1000.0 },
+            predictedMs: response.generationTime * 1000.0
+        )
         self.init(
             promptTokens: response.promptTokens,
             cachedTokens: response.cachedPromptTokens,
             uncachedPromptTokens: response.promptTokens - response.cachedPromptTokens,
             completionTokens: response.completionTokens,
             totalTokens: response.promptTokens + response.completionTokens,
-            details: Details(
-                reasoningTokens: response.reasoningTokens,
-                draftTokens: response.draftTokens,
-                acceptedDraftTokens: response.acceptedDraftTokens,
-                promptMs: response.prefillSeconds.map { $0 * 1000.0 },
-                predictedMs: response.generationTime * 1000.0
-            )
+            details: details
         )
     }
 }

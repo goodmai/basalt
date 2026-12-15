@@ -25,8 +25,8 @@ package struct OpGraphTrellisGroup {
         self.codes = codes
         self.scales = scales
         self.lut = lut
-        self.matvecMeta = MLXArray([UInt32(rows), UInt32(mvNtg)])
-        self.denseMeta = MLXArray([UInt32(rows), UInt32(dnNtg)])
+        self.matvecMeta = MLXArray([UInt32(rows), UInt32(mvNtg), 0, 0, 0, 0, 0, 0])
+        self.denseMeta = MLXArray([UInt32(rows), UInt32(dnNtg), 0, 0, 0, 0, 0, 0])
         eval(codes, scales, lut, matvecMeta, denseMeta)
     }
 }
@@ -37,22 +37,44 @@ package final class LAMQOpGraphGroupedTrellisLinear: Linear, Quantized {
     public let mode: QuantizationMode = .affine
     package let inFeatures: Int
     package let outFeatures: Int
-    private let inFactors: SylvesterPaleyRHTFactors
+    private let rhtStage: SharedOpGraphRHTStage
+    private let rhtMemberIndex: Int
     private let groups: [OpGraphTrellisGroup]
     private let inverseRowPermutation: MLXArray?
 
     public override var shape: (Int, Int) { (outFeatures, inFeatures) }
 
-    package init(
+    package convenience init(
         inFeatures: Int,
         outFeatures: Int,
         inFactors: SylvesterPaleyRHTFactors,
         groups: [OpGraphTrellisGroup],
         rowOrder: [Int32]?
     ) {
+        let stage = SharedOpGraphRHTStage(factors: inFactors)
+        let idx = stage.registerMember()
+        self.init(
+            inFeatures: inFeatures,
+            outFeatures: outFeatures,
+            rhtStage: stage,
+            rhtMemberIndex: idx,
+            groups: groups,
+            rowOrder: rowOrder
+        )
+    }
+
+    package init(
+        inFeatures: Int,
+        outFeatures: Int,
+        rhtStage: SharedOpGraphRHTStage,
+        rhtMemberIndex: Int,
+        groups: [OpGraphTrellisGroup],
+        rowOrder: [Int32]?
+    ) {
         self.inFeatures = inFeatures
         self.outFeatures = outFeatures
-        self.inFactors = inFactors
+        self.rhtStage = rhtStage
+        self.rhtMemberIndex = rhtMemberIndex
         self.groups = groups
         self.bits = groups.first?.format.bitsPerWeight ?? 2
         if let rowOrder, rowOrder.count == outFeatures,
@@ -72,11 +94,11 @@ package final class LAMQOpGraphGroupedTrellisLinear: Linear, Quantized {
         train(false)
     }
 
-    override package func callAsFunction(_ x: MLXArray) -> MLXArray {
+    package override func callAsFunction(_ x: MLXArray) -> MLXArray {
         guard x.size > 0 else {
             return MLXArray.zeros(x.shape.dropLast() + [outFeatures], dtype: x.dtype)
         }
-        let rotated = SylvesterPaleyRHT.forward(x, factors: inFactors, outputDType: .float16)
+        let rotated = rhtStage.forward(x, memberIndex: rhtMemberIndex)
         let tokens = rotated.size / max(1, inFeatures)
         var pieces: [MLXArray] = []
         pieces.reserveCapacity(groups.count)
@@ -129,18 +151,18 @@ package final class LAMQOpGraphTableLinear: Linear {
         train(false)
     }
 
-    override package func callAsFunction(_ x: MLXArray) -> MLXArray {
+    package override func callAsFunction(_ x: MLXArray) -> MLXArray {
         guard x.size > 0 else {
             return MLXArray.zeros(x.shape.dropLast() + [outFeatures], dtype: x.dtype)
         }
-        let xHalf = x.asType(.float16)
         var pieces: [MLXArray] = []
         pieces.reserveCapacity((scalarWeight != nil ? 1 : 0) + trellisBuckets.count)
         if let scalarWeight {
-            pieces.append(matmul(xHalf, scalarWeight.T))
+            let scaledW = scalarWeight.dtype == x.dtype ? scalarWeight : scalarWeight.asType(x.dtype)
+            pieces.append(matmul(x, scaledW.T))
         }
         for bucket in trellisBuckets {
-            pieces.append(bucket(xHalf))
+            pieces.append(bucket(x))
         }
         let joined = pieces.count == 1 ? pieces[0] : MLX.concatenated(pieces, axis: -1)
         let ordered = inverseRowPermutation.map { joined.take($0, axis: -1) } ?? joined
@@ -186,7 +208,7 @@ package final class LAMQOpGraphTableEmbedding: Embedding {
         train(false)
     }
 
-    override package func callAsFunction(_ x: MLXArray) -> MLXArray {
+    package override func callAsFunction(_ x: MLXArray) -> MLXArray {
         let outShape = x.shape + [dimensions]
         let flat = x.asType(.int32).reshaped(-1)
         eval(flat)
@@ -214,10 +236,12 @@ package final class LAMQOpGraphTableEmbedding: Embedding {
     private func decodeBucketRows(_ bucket: OpGraphHostBucket, localRows: [Int]) -> [Float] {
         var rotVals = [Float](repeating: 0, count: localRows.count * dimensions)
         bucket.wordsData.withUnsafeBytes { rawBuf in
-            let ptr = rawBuf.bindMemory(to: UInt32.self)
+            let stride = MemoryLayout<UInt32>.stride
             for (rowOut, localRow) in localRows.enumerated() {
                 let startWord = localRow * bucket.wordsPerRow
-                let rowWords = Array(ptr[startWord ..< (startWord + bucket.wordsPerRow)])
+                let rowWords = (0 ..< bucket.wordsPerRow).map { offset in
+                    rawBuf.loadUnaligned(fromByteOffset: (startWord + offset) * stride, as: UInt32.self)
+                }
                 let indices: [UInt32]
                 if bucket.kind == "trellis" {
                     indices = (try? LAMQBitStreamCodec.unpackTrellisStates(
@@ -346,7 +370,7 @@ package enum LAMQOpGraphNativeLoader {
             throw BasaltError.weightsCorrupted(path: blobURL.path, reason: "opgraph weights.bin missing or outside bundle")
         }
         let reader = try OpGraphBlobReader(manifest: manifest, blobURL: blobURL.resolvingSymlinksInPath())
-        let hasLMHead = manifest.matrices?["lm_head.weight"] != nil
+        let hasLMHead = manifest.matrices?["lm_head.weight"] != nil || manifest.matrices?["language_model.lm_head.weight"] != nil
         let (configData, config) = try LAMQTurbo4NativeLoader.loadQwen35Configuration(from: directory, untieHead: hasLMHead)
         let model = Qwen35Model(config)
         try installAll(into: model, manifest: manifest, reader: reader)
@@ -368,6 +392,7 @@ package enum LAMQOpGraphNativeLoader {
         }
         let sanitizedDense = model.sanitize(weights: denseRaw)
 
+        var rhtStages: [String: SharedOpGraphRHTStage] = [:]
         var modules: [(String, Module)] = []
         for (name, spec) in (manifest.matrices ?? [:]).sorted(by: { $0.key < $1.key }) {
             let modulePath = resolveModulePath(for: name)
@@ -376,12 +401,12 @@ package enum LAMQOpGraphNativeLoader {
                     throw .modelConfigurationInvalid(path: name, reason: "opgraph grouped matrix missing signs")
                 }
                 let groupedSpec = OpGraphGroupedMatrixSpec(shape: spec.shape, signs: signsKey, groups: spec.groups ?? [])
-                modules.append((modulePath, try buildGroupedLinear(groupedSpec, reader: reader)))
+                modules.append((modulePath, try buildGroupedLinear(groupedSpec, reader: reader, rhtStages: &rhtStages)))
             } else if spec.kind == "table" {
-                if name == "model.embed_tokens.weight" {
+                if Self.isTableEmbeddingPath(modulePath) {
                     modules.append((modulePath, try buildQuantizedTableEmbedding(spec, reader: reader)))
                 } else {
-                    modules.append((modulePath, try buildTableLinear(spec, reader: reader)))
+                    modules.append((modulePath, try buildTableLinear(spec, reader: reader, rhtStages: &rhtStages)))
                 }
             }
         }
@@ -394,6 +419,10 @@ package enum LAMQOpGraphNativeLoader {
         }
     }
 
+    package static func isTableEmbeddingPath(_ modulePath: String) -> Bool {
+        modulePath == "model.embed_tokens" || modulePath == "language_model.model.embed_tokens"
+    }
+
     private static func resolveModulePath(for weightName: String) -> String {
         let trimmed = weightName.hasSuffix(".weight") ? String(weightName.dropLast(7)) : weightName
         return trimmed.hasPrefix("language_model.") ? trimmed : "language_model.\(trimmed)"
@@ -402,20 +431,38 @@ package enum LAMQOpGraphNativeLoader {
 
 extension LAMQOpGraphNativeLoader {
 
+    private static func resolveRHTStage(
+        signsKey: String,
+        cols: Int,
+        reader: OpGraphBlobReader,
+        rhtStages: inout [String: SharedOpGraphRHTStage]
+    ) throws(BasaltError) -> SharedOpGraphRHTStage {
+        let canonical = try reader.resolveSpec(for: signsKey).canonical
+        let cacheKey = "\(canonical)|\(cols)"
+        if let existing = rhtStages[cacheKey] {
+            return existing
+        }
+        let signsArr = try reader.readArray(signsKey, cacheAlias: true, castTo: .float32)
+        guard let inFactors = SylvesterPaleyRHT.factors(dimension: cols, signs: signsArr) else {
+            throw .modelConfigurationInvalid(path: signsKey, reason: "unsupported RHT width \(cols)")
+        }
+        let stage = SharedOpGraphRHTStage(factors: inFactors)
+        rhtStages[cacheKey] = stage
+        return stage
+    }
+
     private static func buildGroupedLinear(
         _ spec: OpGraphGroupedMatrixSpec,
         reader: OpGraphBlobReader,
+        rhtStages: inout [String: SharedOpGraphRHTStage],
         includeRowOrder: Bool = true
     ) throws(BasaltError) -> LAMQOpGraphGroupedTrellisLinear {
         guard spec.shape.count == 2, !spec.signs.isEmpty else {
             throw .modelConfigurationInvalid(path: "grouped", reason: "invalid opgraph grouped matrix spec")
         }
-        let signsKey = spec.signs
         let (rows, cols) = (spec.shape[0], spec.shape[1])
-        let signsArr = try reader.readArray(signsKey, cacheAlias: true, castTo: .float32)
-        guard let inFactors = SylvesterPaleyRHT.factors(dimension: cols, signs: signsArr) else {
-            throw .modelConfigurationInvalid(path: signsKey, reason: "unsupported RHT width \(cols)")
-        }
+        let stage = try resolveRHTStage(signsKey: spec.signs, cols: cols, reader: reader, rhtStages: &rhtStages)
+        let memberIndex = stage.registerMember()
         var groups: [OpGraphTrellisGroup] = []
         var rowOrder: [Int32] = []
         rowOrder.reserveCapacity(rows)
@@ -434,7 +481,8 @@ extension LAMQOpGraphNativeLoader {
         return LAMQOpGraphGroupedTrellisLinear(
             inFeatures: cols,
             outFeatures: rows,
-            inFactors: inFactors,
+            rhtStage: stage,
+            rhtMemberIndex: memberIndex,
             groups: groups,
             rowOrder: rowOrder.count == rows ? rowOrder : nil
         )
@@ -442,7 +490,8 @@ extension LAMQOpGraphNativeLoader {
 
     private static func buildTableLinear(
         _ spec: OpGraphMatrixSpec,
-        reader: OpGraphBlobReader
+        reader: OpGraphBlobReader,
+        rhtStages: inout [String: SharedOpGraphRHTStage]
     ) throws(BasaltError) -> LAMQOpGraphTableLinear {
         guard spec.shape.count == 2 else {
             throw .modelConfigurationInvalid(path: "table", reason: "invalid opgraph table shape")
@@ -458,7 +507,7 @@ extension LAMQOpGraphNativeLoader {
             guard let bSpec = bucket.matrix else { continue }
             let bucketRowIDs = try reader.readUInt32Array(bucket.rows).map(Int32.init)
             if bSpec.groups.allSatisfy({ $0.kind == "trellis" }) {
-                trellisBuckets.append(try buildGroupedLinear(bSpec, reader: reader, includeRowOrder: false))
+                trellisBuckets.append(try buildGroupedLinear(bSpec, reader: reader, rhtStages: &rhtStages, includeRowOrder: false))
                 rowOrder.append(contentsOf: bucketRowIDs)
             } else {
                 scalarChunks.append(try decodeScalarBucketDense(bSpec, reader: reader))

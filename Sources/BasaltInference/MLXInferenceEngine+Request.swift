@@ -120,7 +120,8 @@ extension MLXInferenceEngine {
         let echoedPrefix = carries || rendered.prefill != nil ? nil : request.assistantPrefix.flatMap { $0.isEmpty ? nil : $0 }
         let renderedTokens = rendered.input.text.tokens.asArray(Int.self)
         let tailIds = Array(renderedTokens.suffix(16))
-        let (renderedTail, specialClosers) = await container.perform { ($0.tokenizer.decode(tokenIds: tailIds, skipSpecialTokens: false), Self.specialThinkingClosers($0.tokenizer)) }
+        let specialClosers = modelFacts.specialThinkingClosers
+        let renderedTail = await container.perform { $0.tokenizer.decode(tokenIds: tailIds, skipSpecialTokens: false) }
         let controlTokens = controlTokens
         let assistantPrefix = rendered.prefill.map { Self.guardedPrefill($0, after: renderedTail, controlTokens: controlTokens) } ?? echoedPrefix
         var input = rendered.input
@@ -176,12 +177,13 @@ extension MLXInferenceEngine {
 
 extension MLXInferenceEngine {
     func claimCache(
-        _ namespace: String?, baseNamespace: String? = nil, plan: GenerationPlan, tokens: [Int], mediaEnd: Int
+        _ namespace: String?, baseNamespace: String? = nil, plan: GenerationPlan, tokens: [Int], mediaEnd: Int, boundary: Int = 0
     ) throws -> CacheClaim {
         var lease = leaseIfValid(namespace: namespace, plan: plan, tokens: tokens, mediaEnd: mediaEnd)
         let (sharedHit, sharedCapture, effectiveLeased) = resolveSharedAClaim(
             baseNamespace: baseNamespace, plan: plan, tokens: tokens, mediaEnd: mediaEnd, exactLease: &lease)
-        let storedPrefix = resolveMTPPrefix(namespace: namespace, plan: plan, tokens: tokens, leasedCount: effectiveLeased, exactLease: &lease)
+        let storedPrefix = resolveMTPPrefix(
+            namespace: namespace, plan: plan, tokens: tokens, leasedCount: effectiveLeased, boundary: boundary, exactLease: &lease)
         let activeReused = sharedHit?.reusedTokens ?? lease?.reusedTokens ?? 0
         let rawFork = (mediaEnd > 0 || sharedHit != nil) ? nil : namespace.map { promptCaches.storedPrefix(of: tokens, in: $0) }
         let fork: Int? = if let rawFork, modelIsHybrid == true {
@@ -212,16 +214,42 @@ extension MLXInferenceEngine {
     }
 
     private func resolveMTPPrefix(
-        namespace: String?, plan: GenerationPlan, tokens: [Int], leasedCount: Int, exactLease: inout PromptCacheLease?
+        namespace: String?, plan: GenerationPlan, tokens: [Int], leasedCount: Int, boundary: Int, exactLease: inout PromptCacheLease?
     ) -> MTPPrefix? {
         guard plan.drafts, modelFacts.mtpDrafterKeepsState, let namespace else { return nil }
-        let prefix = Array(tokens.prefix(leasedCount))
-        let stored = mtpPrefixes.last { $0.namespace == namespace && $0.tokens == prefix }?.prefix
-        if leasedCount > 0, stored == nil, exactLease != nil {
+        let (stored, decision) = evaluateDrafterContinuity(
+            namespace: namespace, tokens: tokens, leasedCount: leasedCount, boundary: boundary)
+        switch decision {
+        case .keepCheckpointDevicePrimed:
+            if leasedCount > 0, stored == nil, exactLease != nil {
+                exactLease = nil
+                promptCaches.revokeHit()
+            }
+            return stored
+        case .fallbackToPromptBoundary(let targetTokens, let reason):
+            logger.info("DrafterPrefillContinuityGuard: \(reason)")
             exactLease = nil
             promptCaches.revokeHit()
+            let boundedPrompt = Array(tokens.prefix(min(tokens.count, targetTokens + 1)))
+            if let fallback = promptCaches.lease(namespace, for: boundedPrompt, pagedBlockTokens: nil) {
+                let fallbackTokens = Array(tokens.prefix(fallback.reusedTokens))
+                if let fallbackPrefix = mtpPrefixes.last(where: { $0.namespace == namespace && $0.tokens == fallbackTokens })?.prefix {
+                    exactLease = .some(consume fallback)
+                    return fallbackPrefix
+                }
+                promptCaches.revokeHit()
+            }
+            return nil
+        case .rePrefillFromScratch(let reason):
+            if leasedCount > 0 {
+                logger.info("DrafterPrefillContinuityGuard: \(reason)")
+            }
+            if exactLease != nil {
+                exactLease = nil
+                promptCaches.revokeHit()
+            }
+            return nil
         }
-        return stored
     }
 
     private func resolveSharedAClaim(
@@ -398,7 +426,9 @@ extension MLXInferenceEngine {
             ropeLabel: modelFacts.ropeStatus.ropeLabel,
             usesTucker3DKV: !modelFacts.tucker3dCodecs.isEmpty)
     }
+}
 
+extension MLXInferenceEngine {
     func checkedSampling(_ request: GenerationRequest) async throws(BasaltError) -> (
         GenerateParameters, GenerationComponents, shaping: (@Sendable () -> EntropyDynamicTemperature)?,
         exclusion: (@Sendable () -> ExcludeTopChoices)?, confidenceProbe: ConfidenceProbe?
@@ -412,6 +442,26 @@ extension MLXInferenceEngine {
         let (probed, confidenceProbe) = attachConfidenceProbe(to: components, for: request)
         let fused = await attachingWSCFusion(to: probed)
         return (params, fused, shaping, exclusion, confidenceProbe)
+    }
+
+    func philoxSampler(
+        for request: GenerationRequest,
+        seed: UInt64? = nil,
+        domain: SelectionDomain = .target
+    ) -> PhiloxGumbelSampler {
+        let resolvedSeed = seed ?? request.seed ?? configuration.seed ?? 0
+        let temperature = Float(request.temperature ?? samplingDefaults.temperature ?? 0.7)
+        let topP = Float(request.topP ?? samplingDefaults.topP ?? 0.9)
+        let topK = request.topK ?? configuration.topK ?? samplingDefaults.topK ?? 0
+        let minP = request.minP.map(Float.init) ?? configuration.minP ?? profile.defaultMinP ?? 0
+        return PhiloxGumbelSampler(
+            requestSeed: resolvedSeed,
+            temperature: temperature,
+            topP: topP,
+            topK: topK,
+            minP: minP,
+            domain: domain
+        )
     }
 
     func boundary(_ namespace: String?, _ prompt: PromptInput, _ rendered: RenderedPrompt, container: ModelContainer, epoch: ModelEpoch) async throws -> Int {

@@ -74,6 +74,7 @@ public actor IdempotentToolOutcomeLedger {
     private let persistenceRoot: URL?
     private let fileName: String
     private var state: IdempotentToolOutcomeState
+    private var epoch: UInt64 = 0
     private var inFlight: [String: Task<ToolOutcomeRecord, any Error>] = [:]
 
     public init(
@@ -107,6 +108,7 @@ public actor IdempotentToolOutcomeLedger {
         }
         do {
             let decoded = try JSONDecoder().decode(IdempotentToolOutcomeState.self, from: data)
+            self.epoch &+= 1
             self.state = decoded
         } catch {
             throw .ioFailure("Failed decoding tool outcomes ledger: \(error.localizedDescription)")
@@ -126,11 +128,16 @@ public actor IdempotentToolOutcomeLedger {
             return resolution
         }
         if let existingTask = inFlight[toolCallId] {
-            let outcome = try await existingTask.value
+            let outcome = try await withTaskCancellationHandler {
+                try await existingTask.value
+            } onCancel: {
+                existingTask.cancel()
+            }
             let resolution = ToolExecutionResolution(outcome: outcome, wasReplayed: true)
             if let afterExecute { await afterExecute(resolution) }
             return resolution
         }
+        let callEpoch = epoch
         let task = Task<ToolOutcomeRecord, any Error> {
             let result = try await operation()
             return ToolOutcomeRecord(
@@ -143,8 +150,15 @@ public actor IdempotentToolOutcomeLedger {
         }
         inFlight[toolCallId] = task
         do {
-            let outcome = try await task.value
+            let outcome = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
+            }
             inFlight.removeValue(forKey: toolCallId)
+            guard callEpoch == epoch else {
+                throw CancellationError()
+            }
             var nextState = state
             nextState.record(outcome)
             try persistState(nextState)
@@ -176,6 +190,7 @@ public actor IdempotentToolOutcomeLedger {
     public func clear() throws(SessionFileError) {
         let nextState = IdempotentToolOutcomeState(maxEntries: state.maxEntries)
         try persistState(nextState)
+        epoch &+= 1
         state = nextState
     }
 }

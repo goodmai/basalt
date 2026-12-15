@@ -41,9 +41,9 @@ public actor AgenticCompactionCoordinator {
         var attempts = 0
         var validPayload: CompactionSummaryPayload?
         for attempt in 1...config.maxCompactionAttempts {
-            try Task.checkCancellation()
             attempts = attempt
             do {
+                try Task.checkCancellation()
                 if let candidate = try await runCompactionTurn(request), candidate.isValid {
                     validPayload = candidate
                     break
@@ -54,6 +54,10 @@ public actor AgenticCompactionCoordinator {
             } catch {
                 continue
             }
+        }
+        if Task.isCancelled {
+            state.cancelIfEpoch(callEpoch)
+            throw CancellationError()
         }
         let target = CompactionCacheTarget(modelId: modelId, adapterSHA: adapterSHA)
         let outcome = buildOutcome(

@@ -10,6 +10,8 @@ package struct SylvesterPaleyRHTFactors {
     package let bt: MLXArray
     package let invSqrt: MLXArray
     package let signs: MLXArray
+    package let scaledSignsF16: MLXArray
+    package let scaledSignsBF16: MLXArray
 
     package var dimension: Int { factorization.dimension }
     package var aDim: Int { factorization.aDim }
@@ -22,8 +24,12 @@ package struct SylvesterPaleyRHTFactors {
         self.b = MLXArray(factorization.bMatrix, [factorization.bDim, factorization.bDim])
         self.bt = MLXArray(factorization.bTranspose, [factorization.bDim, factorization.bDim])
         self.invSqrt = MLXArray(factorization.inverseSqrtDimension)
-        self.signs = signs.asType(.float32).reshaped(factorization.dimension)
-        eval(a, at, b, bt, invSqrt, self.signs)
+        let signsF32 = signs.asType(.float32).reshaped(factorization.dimension)
+        self.signs = signsF32
+        let scaled = signsF32 * MLXArray(factorization.inverseSqrtDimension)
+        self.scaledSignsF16 = scaled.asType(.float16)
+        self.scaledSignsBF16 = scaled.asType(.bfloat16)
+        eval(a, at, b, bt, invSqrt, self.signs, self.scaledSignsF16, self.scaledSignsBF16)
     }
 }
 
@@ -73,8 +79,13 @@ package enum SylvesterPaleyRHT {
         precondition(x.ndim > 0 && x.dim(-1) == factors.dimension, "SylvesterPaleyRHT.forward shape mismatch")
         guard x.size > 0 else { return cast(x, to: outType) }
         return onCPUIfFloat64([x.dtype, factors.signs.dtype, outType]) {
-            let signed = cast(x, to: .float32) * factors.signs
             let n = factors.dimension
+            if (x.dtype == .float16 && outType == .float16) || (x.dtype == .bfloat16 && outType == .bfloat16),
+               factors.factorization.isPowerOfTwo, n > 1, n <= maxFastHadamardDimension {
+                let scaled = outType == .bfloat16 ? factors.scaledSignsBF16 : factors.scaledSignsF16
+                return hadamardTransform(x * scaled, scale: 1.0)
+            }
+            let signed = cast(x, to: .float32) * factors.signs
             if n == 1 {
                 return cast(signed, to: outType)
             }

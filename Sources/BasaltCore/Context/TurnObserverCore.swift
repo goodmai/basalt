@@ -278,6 +278,8 @@ public struct TurnObserverState: Sendable, Equatable {
     public mutating func setEnabled(_ enabled: Bool) {
         self.enabled = enabled
         if !enabled {
+            isEvaluating = false
+            resetEpoch &+= 1
             pendingAdvisor = nil
             deferredRescan = false
         }
@@ -316,7 +318,6 @@ public struct TurnObserverState: Sendable, Equatable {
     public mutating func cancelEvaluation(epoch: UInt64) {
         guard epoch == resetEpoch else { return }
         isEvaluating = false
-        deferredRescan = false
     }
 
     public mutating func turnStarted() -> TurnObservationAssessment? {

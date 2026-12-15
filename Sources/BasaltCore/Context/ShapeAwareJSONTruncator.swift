@@ -174,9 +174,19 @@ public enum ShapeAwareJSONTruncator {
                 settled.append(index)
             }
             if settled.isEmpty {
+                let minTotal = pending.count * 4
+                let floorVal = remaining >= minTotal ? 4 : max(1, remaining / pending.count)
+                let excess = max(0, remaining - pending.count * floorVal)
                 let sumSizes = max(1, pending.reduce(0) { $0 + max(1, sizes[$1]) })
-                for index in pending {
-                    budgets[index] = max(4, (remaining * max(1, sizes[index])) / sumSizes)
+                var assigned = 0
+                for (offset, index) in pending.enumerated() {
+                    let remainingPending = pending.count - 1 - offset
+                    let shareBudget = offset == pending.count - 1
+                        ? max(floorVal, remaining - assigned)
+                        : floorVal + (excess * max(1, sizes[index])) / sumSizes
+                    let maxAllowed = max(floorVal, remaining - assigned - remainingPending * floorVal)
+                    budgets[index] = min(shareBudget, maxAllowed)
+                    assigned += budgets[index]
                 }
                 break
             }

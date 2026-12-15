@@ -102,7 +102,7 @@ public actor MLXInferenceEngine: InferenceEngine {
             try await restoreIfNeeded(namespace, drafts: plan.drafts, tokens: prompt.tokens, container: container, epoch: guardState.epoch)
             try checkGenerationState(guardState)
             reconcileMemoryLimits()
-            let claim = try claimCache(namespace, baseNamespace: baseNamespace, plan: plan, tokens: prompt.tokens, mediaEnd: prompt.media.end)
+            let claim = try claimCache(namespace, baseNamespace: baseNamespace, plan: plan, tokens: prompt.tokens, mediaEnd: prompt.media.end, boundary: boundary)
             var unreleasedLease: Int? = claim.leaseID
             defer { await releaseClaimedLease(unreleasedLease, tokens: prompt.tokens, epoch: guardState.epoch) }
             let search = AnchorSearch(prompt: prompt.tokens, reused: claim.reuse?.reusedTokens ?? 0, boundary: boundary, limit: effectiveSearchAnchorLimit())
@@ -364,12 +364,12 @@ extension MLXInferenceEngine {
             do {
                 try checkGenerationState(guardState)
             } catch {
-                await Self.settle(launch.task, cancelled: true)
+                await withTaskCancellationShield { await Self.settle(launch.task, cancelled: true) }
                 throw error
             }
             return launch
         } catch {
-            await keep(tokens: prompt.tokens, namespace: nil, releasing: leaseID, epoch: guardState.epoch)
+            await withTaskCancellationShield { await keep(tokens: prompt.tokens, namespace: nil, releasing: leaseID, epoch: guardState.epoch) }
             throw error
         }
     }

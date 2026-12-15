@@ -56,6 +56,7 @@ public struct PromptCacheDiskStore: Sendable {
 
     static let sampledWeightBytes = 1 << 20
     var assumedWriteBytesPerSecond: Double = 1e9
+    var faults: FaultPlan? = nil
 
     func url(_ name: String) -> URL {
         directory.appendingPathComponent(name)
@@ -284,7 +285,7 @@ extension PromptCacheDiskStore {
 
     @discardableResult
     mutating func store(
-        fingerprint: String, model: String, namespace: String, tokens: [Int], cache: PromptCache, keeping kept: Set<String> = [], faults: FaultPlan? = nil
+        fingerprint: String, model: String, namespace: String, tokens: [Int], cache: PromptCache, keeping kept: Set<String> = []
     ) -> String? {
         guard !cache.layers.contains(where: Self.isUnpersistableLayer) else { return nil }
         let name = Self.fileName(fingerprint: fingerprint, namespace: namespace, tokens: tokens)

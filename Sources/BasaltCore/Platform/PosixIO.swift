@@ -153,11 +153,19 @@ public enum PosixIO {
     }
 
     public static func openAppend(path: String, mode: mode_t = S_IRUSR | S_IWUSR) throws(BasaltError) -> PosixFileDescriptor {
-        let fd = Darwin.open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, mode)
+        let fd = Darwin.open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, mode)
         guard fd >= 0 else {
             throw .invalidRequestStructure(details: "posix: cannot open \(path) for append: \(errnoMessage())")
         }
-        return PosixFileDescriptor(rawValue: fd)
+        let descriptor = PosixFileDescriptor(rawValue: fd)
+        var st = stat()
+        guard Darwin.fstat(descriptor.rawValue, &st) == 0 else {
+            throw .invalidRequestStructure(details: "posix: fstat failed for \(path): \(errnoMessage())")
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw .invalidRequestStructure(details: "posix: \(path) is not a regular file")
+        }
+        return descriptor
     }
 
     public static func readRegularFile(
@@ -177,7 +185,7 @@ public enum PosixIO {
             throw .invalidRequestStructure(details: "posix: cannot create directory \(directoryURL.path): \(error.localizedDescription)")
         }
         let dirFD = try openDirectory(path: directoryURL.path, allowSymlinks: true)
-        let tempName = ".tmp-\(UUID().uuidString)-\(url.lastPathComponent)"
+        let tempName = ".tmp-\(UUID().uuidString)"
         let tempFD = try openAt(
             directory: dirFD,
             name: tempName,
@@ -199,5 +207,6 @@ public enum PosixIO {
             _ = Darwin.unlinkat(dirFD.rawValue, tempName, 0)
             throw .invalidRequestStructure(details: "posix: renameat failed for \(url.lastPathComponent): \(errnoMessage())")
         }
+        _ = Darwin.fsync(dirFD.rawValue)
     }
 }

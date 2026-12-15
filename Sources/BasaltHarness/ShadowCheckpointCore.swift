@@ -99,12 +99,12 @@ public enum ShadowGlobMatcher {
     }
 
     private static func matchSegments(_ pat: [String], _ path: [String]) -> Bool {
+        guard !pat.isEmpty else { return path.isEmpty }
         var dp = Array(repeating: Array(repeating: false, count: path.count + 1), count: pat.count + 1)
         dp[0][0] = true
         for i in 1 ... pat.count where pat[i - 1] == "**" {
             dp[i][0] = dp[i - 1][0]
         }
-        guard !pat.isEmpty else { return path.isEmpty }
         for i in 1 ... pat.count {
             let pSeg = pat[i - 1]
             for j in 1 ... path.count {
@@ -121,12 +121,12 @@ public enum ShadowGlobMatcher {
     private static func matchSegmentWildcard(_ pattern: String, _ text: String) -> Bool {
         let p = Array(pattern)
         let t = Array(text)
+        guard !p.isEmpty else { return t.isEmpty }
         var dp = Array(repeating: Array(repeating: false, count: t.count + 1), count: p.count + 1)
         dp[0][0] = true
         for i in 1 ... p.count where p[i - 1] == "*" {
             dp[i][0] = dp[i - 1][0]
         }
-        guard !p.isEmpty else { return t.isEmpty }
         for i in 1 ... p.count {
             for j in 1 ... t.count {
                 if p[i - 1] == "*" {
@@ -142,8 +142,10 @@ public enum ShadowGlobMatcher {
 
 public enum ShadowCheckpointCore {
     public static func isProtectedVCSPath(_ relativePath: String) -> Bool {
-        let segments = relativePath.split(separator: "/")
-        return segments.contains(".git") || segments.contains(".jj")
+        relativePath.split(separator: "/").contains { segment in
+            let lowered = segment.lowercased()
+            return lowered == ".git" || lowered == ".jj"
+        }
     }
 
     public static func formatHMS(

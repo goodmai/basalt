@@ -19,15 +19,8 @@ extension ModelOrchestratorActor {
     }
 
     public func wakeModel() async throws(BasaltError) -> ModelSleepStatus {
-        if !state.isSleeping {
-            if await engine.isLoaded {
-                let loadedId = currentModelId.isEmpty ? nil : currentModelId
-                return ModelSleepStatus(status: "awake", sleeping: false, modelId: loadedId, releasedBytes: 0)
-            }
-            throw BasaltError.modelNotLoaded
-        }
         do {
-            return try await gate.exclusively { try await self.performWake() }
+            return try await gate.exclusively { try await self.performWakeIfNeeded() }
         } catch {
             throw Self.basaltError(error, "Model wake error")
         }
@@ -41,21 +34,39 @@ extension ModelOrchestratorActor {
             throw .invalidRequestStructure(details: "cap_bytes must be non-negative")
         }
         state = .reduce(state, .memoryCapUpdated(bytes))
+        let capEpoch = state.memoryCapEpoch
         let engineLoaded = await engine.isLoaded
-        guard let cap = bytes else {
-            if engineLoaded { _ = await engine.apply(.relaxed) }
+        guard capEpoch == state.memoryCapEpoch else {
             return buildMemoryCapStatus(reclaimedBytes: 0, yieldPlan: nil)
         }
-        let candidateBytes = candidates.reduce(Int64(0)) { $0 + $1.heldBytes }
-        let weightBytes = await currentWeightFootprintBytes()
-        let currentBytes = max(candidateBytes, weightBytes)
-        let plan = MemoryYieldRanker.planToCap(candidates: candidates, currentBytes: currentBytes, capBytes: cap)
-        if engineLoaded && (plan.reclaimedBytes > 0 || cap < currentBytes) {
-            let directive: MemoryDirective = cap == 0 ? .critical : .tight
-            if let limits = await engine.apply(directive) {
+        guard let cap = bytes else {
+            if engineLoaded, let limits = await engine.apply(.relaxed), capEpoch == state.memoryCapEpoch {
                 state = .reduce(state, .limitsApplied(limits))
             }
-            await engine.releaseCaches()
+            return buildMemoryCapStatus(reclaimedBytes: 0, yieldPlan: nil)
+        }
+        let candidateBytes = candidates.reduce(Int64(0)) { acc, cand in
+            let (next, ov) = acc.addingReportingOverflow(max(0, cand.heldBytes))
+            return ov ? Int64.max : next
+        }
+        let weightBytes = await currentWeightFootprintBytes()
+        guard capEpoch == state.memoryCapEpoch else {
+            return buildMemoryCapStatus(reclaimedBytes: 0, yieldPlan: nil)
+        }
+        let currentBytes = max(candidateBytes, weightBytes)
+        let plan = MemoryYieldRanker.planToCap(candidates: candidates, currentBytes: currentBytes, capBytes: cap)
+        let stillLoaded = await engine.isLoaded
+        guard capEpoch == state.memoryCapEpoch else {
+            return buildMemoryCapStatus(reclaimedBytes: 0, yieldPlan: nil)
+        }
+        if stillLoaded && (plan.reclaimedBytes > 0 || cap < currentBytes) {
+            let directive: MemoryDirective = cap == 0 ? .critical : .tight
+            if let limits = await engine.apply(directive), capEpoch == state.memoryCapEpoch {
+                state = .reduce(state, .limitsApplied(limits))
+            }
+            if capEpoch == state.memoryCapEpoch {
+                await engine.releaseCaches()
+            }
         }
         return buildMemoryCapStatus(reclaimedBytes: plan.reclaimedBytes, yieldPlan: plan)
     }
@@ -87,6 +98,17 @@ extension ModelOrchestratorActor {
         state = .reduce(state, .sleepRecorded(path: previous.path, modelId: previous.modelId))
         let reportedId = previous.modelId.isEmpty ? nil : previous.modelId
         return ModelSleepStatus(status: "sleeping", sleeping: true, modelId: reportedId, releasedBytes: releasedBytes)
+    }
+
+    private func performWakeIfNeeded() async throws(BasaltError) -> ModelSleepStatus {
+        if !state.isSleeping {
+            if await engine.isLoaded {
+                let loadedId = currentModelId.isEmpty ? nil : currentModelId
+                return ModelSleepStatus(status: "awake", sleeping: false, modelId: loadedId, releasedBytes: 0)
+            }
+            throw BasaltError.modelNotLoaded
+        }
+        return try await performWake()
     }
 
     private func performWake() async throws(BasaltError) -> ModelSleepStatus {

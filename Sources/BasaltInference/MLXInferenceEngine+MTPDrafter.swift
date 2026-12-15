@@ -22,6 +22,7 @@ enum Gemma4AssistantAdmission: Equatable, Sendable {
         let disableStreaming: Bool
         let environment: [String: String]
         var perLayerTableOnDisk: Bool = false
+        var allowsFrontPassPrefetch: Bool = false
     }
 
     var admitsDrafter: Bool {
@@ -48,6 +49,19 @@ enum Gemma4AssistantAdmission: Equatable, Sendable {
             environment: request.environment
         )
         if streamingWithout != nil {
+            if request.allowsFrontPassPrefetch {
+                let plan = FrontPassPlan.plan(FrontPassBudgetInput(
+                    acceptanceRate: 0.55,
+                    ssdBandwidthBytesPerSecond: 4_000_000_000,
+                    expertBytesPerStep: max(1, Int(request.drafterBytes.rawValue / 16)),
+                    stepComputeSeconds: 0.015,
+                    maxDraftDepth: 3,
+                    availableSlotHeadroom: 8
+                ))
+                if plan.admitSpeculativeStreaming {
+                    return request.isMoE ? .admitMoEExplicit(reserving: request.drafterBytes) : .admit(reserving: request.drafterBytes)
+                }
+            }
             return .skipTargetStreamsExperts
         }
         let reservedBudget = MLXInferenceEngine.fitBudget(request.workingSet, reserving: request.drafterBytes)

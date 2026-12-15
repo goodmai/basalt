@@ -140,13 +140,13 @@ package struct ProbedTokenIterator: TokenIteratorProtocol {
             y = tokens
             let token = Qwen4Model.withPrefillGDNMode(cache) { step(previous: y) }
             y = .init(tokens: token)
-            asyncEval(y.tokens)
+            asyncEval([y.tokens] + cache.flatMap { $0.state })
             let total = input.text.tokens.size
             prefill.progress?(total, total)
         case .logits(let result):
             state = result.state
             y = .init(tokens: convertToToken(logits: result.logits))
-            asyncEval(y.tokens)
+            asyncEval([y.tokens] + cache.flatMap { $0.state })
         }
         quantizeCache()
     }
