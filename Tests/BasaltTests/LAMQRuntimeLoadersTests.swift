@@ -279,6 +279,15 @@ struct LAMQRuntimeE2EContainerTests {
         try writeSyntheticOpGraphBundle(to: dir, dims: dims)
         let container = try #require(try await LAMQOpGraphNativeLoader.loadContainer(from: dir, tokenizerLoader: ByteTokenizerLoader()))
         try await LAMQLoaderTestFixtures.verifyForwardFinite(container, vocab: dims.vocab)
+        let compiledFinite = try await container.perform { context in
+            let caches = try context.model.newCache(parameters: nil)
+            let prefill = context.model(LMInput.Text(tokens: MLXArray([Int32(1), Int32(2)], [1, 2])), cache: caches, state: nil)
+            eval(prefill.logits)
+            let decode = context.model(LMInput.Text(tokens: MLXArray([Int32(3)], [1, 1])), cache: caches, state: prefill.state)
+            eval(decode.logits)
+            return MLX.all(MLX.isFinite(decode.logits)).item(Bool.self)
+        }
+        #expect(compiledFinite)
     }
 
     private func writeSyntheticTurbo4Bundle(to dir: URL, dims: LAMQLoaderTestFixtures.TinyQwen35Dims) throws {
