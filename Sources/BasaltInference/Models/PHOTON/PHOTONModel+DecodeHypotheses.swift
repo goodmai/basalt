@@ -154,8 +154,20 @@ extension PHOTONModel {
         caches: [PHOTONLevelCache],
         mode: PHOTONDecodingMode
     ) -> MLXArray {
+        forwardSingleStepHidden(
+            tokenArray: MLXArray([Int32(token)]).reshaped(1, 1),
+            caches: caches,
+            mode: mode
+        )
+    }
+
+    package func forwardSingleStepHidden(
+        tokenArray: MLXArray,
+        caches: [PHOTONLevelCache],
+        mode: PHOTONDecodingMode
+    ) -> MLXArray {
         ensureInitialized(caches: caches, batchSize: 1, dtype: embedDType)
-        let span = MLXArray([Int32(token)]).reshaped(1, 1)
+        let span = tokenArray.reshaped(1, 1)
         let buffered = caches[0].offset % configuration.chunkFactors[0]
         if (buffered + 1) < configuration.chunkFactors[0] {
             let decEmb = scaledEmbeddings(decoderEmbedTokens(span))

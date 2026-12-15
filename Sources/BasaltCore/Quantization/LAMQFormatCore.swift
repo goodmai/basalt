@@ -251,15 +251,18 @@ public struct Turbo4MTPDrafterSpec: Sendable, Codable, Equatable {
 public struct Turbo4LayerSpec: Sendable, Codable, Equatable {
     public var idx: Int
     public var isFA: Bool
+    public var dnNormEps: Double?
 
     enum CodingKeys: String, CodingKey {
         case idx
         case isFA = "is_fa"
+        case dnNormEps = "dn_norm_eps"
     }
 
-    public init(idx: Int, isFA: Bool) {
+    public init(idx: Int, isFA: Bool, dnNormEps: Double? = nil) {
         self.idx = idx
         self.isFA = isFA
+        self.dnNormEps = dnNormEps
     }
 }
 
@@ -271,7 +274,11 @@ public struct Turbo4PackedManifest: Sendable, Codable, Equatable {
     public var format: String
     public var baseModel: String?
     public var bitsPerWeight: Double?
+    public var groupSize: Int?
     public var vocabSize: Int?
+    public var hiddenSize: Int?
+    public var numHiddenLayers: Int?
+    public var weightsFile: String?
     public var embedFile: String?
     public var ropeScale: Double?
     public var maxPositionEmbeddings: Int?
@@ -287,7 +294,11 @@ public struct Turbo4PackedManifest: Sendable, Codable, Equatable {
         case format, layers, sha256
         case baseModel = "base_model"
         case bitsPerWeight = "bits_per_weight"
+        case groupSize = "group_size"
         case vocabSize = "vocab_size"
+        case hiddenSize = "hidden_size"
+        case numHiddenLayers = "num_hidden_layers"
+        case weightsFile = "weights_file"
         case embedFile = "embed_file"
         case ropeScale = "rope_scale"
         case maxPositionEmbeddings = "max_position_embeddings"

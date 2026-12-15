@@ -163,5 +163,6 @@ public enum RecurrentStateInspector: Sendable {
             || cache is DSALatentKVCache
             || cache is CacheList
             || cache is PagedKVCache
+            || cache is PHOTONLevelCache
     }
 }

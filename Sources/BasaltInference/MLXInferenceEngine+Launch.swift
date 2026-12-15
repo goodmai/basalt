@@ -131,9 +131,10 @@ extension MLXInferenceEngine {
            !options.mtp,
            options.ringShards == nil
         {
-            return start.uncached(try PHOTONDecodeBoostTokenIterator(
+            let iterator = try PHOTONDecodeBoostTokenIterator(
                 input: input, model: photon, parameters: launchParams,
-                components: options.components, forwardProbe: context.probe))
+                components: options.components, forwardProbe: context.probe)
+            return start.uncached(iterator, layers: iterator.cache)
         }
         if options.mtp, let drafter = context.mtpDrafter, !carriesMoreThanTokens(input) {
             return try start.mtp(
