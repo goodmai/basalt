@@ -110,6 +110,20 @@ enum HybridPrefixSnapshot {
 
     static let minForkTokens = 32
     static let minAnchorSpacing = 512
+    static let minSystemAnchorTokens = 128
+
+    static func systemAnchorProbe(_ turns: [ChatMessageInput], hasTools: Bool) -> [ChatMessageInput]? {
+        guard turns.count <= 2 else { return nil }
+        if turns.count == 2, turns[0].role == .system, turns[1].role == .user {
+            let sentinel = turns[1].text.hasPrefix("a") ? "b" : "a"
+            return [turns[0], ChatMessageInput(role: .user, text: sentinel)]
+        }
+        if turns.count == 1, hasTools, turns[0].role == .user {
+            let sentinel = turns[0].text.hasPrefix("a") ? "b" : "a"
+            return [ChatMessageInput(role: .user, text: sentinel)]
+        }
+        return nil
+    }
 
     static func anchorPrefixes(_ turns: [ChatMessageInput]) -> [[ChatMessageInput]] {
         turns.indices.dropFirst().reversed().flatMap { index -> [[ChatMessageInput]] in

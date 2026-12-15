@@ -384,6 +384,16 @@ package enum GigaChat4Router {
         expertMask: MLXArray? = nil
     ) -> FusedMoERouterOutput {
         let k = min(max(1, config.topK), max(1, logits.dim(-1)))
+        if config.scoringFunc == "softmax",
+           expertBias == nil,
+           expertMask == nil,
+           config.nGroup <= 1 || config.nGroup <= config.topkGroup,
+           FusedMoERouterKernel.supports(logits, k: k)
+        {
+            return FusedMoERouterKernel.routeScaledSoftmax(
+                logits, k: k, normTopkProb: config.normTopkProb, scale: config.routedScalingFactor
+            )
+        }
         let z = logits.asType(.float32)
         var safeZ = MLX.where(isNaN(z), MLXArray(-Float.infinity, dtype: .float32), z)
         if config.scoringFunc == "softmax" {

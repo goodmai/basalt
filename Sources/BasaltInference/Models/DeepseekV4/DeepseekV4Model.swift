@@ -83,6 +83,17 @@ package enum DeepseekV4Router {
         expertMask: MLXArray? = nil
     ) -> FusedMoERouterOutput {
         let k = min(max(1, config.numExpertsPerTok), max(1, logits.dim(-1)))
+        let noGroupMask = (config.nGroup ?? 1) <= 1 || (config.nGroup ?? 1) <= (config.topkGroup ?? 1)
+        if config.scoringFunc == "softmax",
+           expertBias == nil,
+           expertMask == nil,
+           noGroupMask,
+           FusedMoERouterKernel.supports(logits, k: k)
+        {
+            return FusedMoERouterKernel.routeScaledSoftmax(
+                logits, k: k, normTopkProb: config.normTopkProb, scale: config.routedScalingFactor
+            )
+        }
         let z = logits.asType(.float32)
         var safeZ = MLX.where(isNaN(z), MLXArray(-Float.infinity, dtype: .float32), z)
         let scores: MLXArray

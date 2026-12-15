@@ -52,6 +52,22 @@ package enum GGUFDequant {
         }
     }
 
+    static let mxfp4Values: [Float] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12]
+
+    static func e8m0Half(_ e: UInt8) -> Float {
+        let bits: UInt32 = e < 2 ? (UInt32(0x0020_0000) << UInt32(e)) : (UInt32(e - 1) << 23)
+        return Float(bitPattern: bits)
+    }
+
+    static func mxfp4(_ b: RawSpan, _ y: inout MutableSpan<Float>) {
+        let d = e8m0Half(b[0])
+        for j in 0 ..< 16 {
+            let q = Int(b[1 + j])
+            y[j] = d * mxfp4Values[q & 0xf]
+            y[j + 16] = d * mxfp4Values[q >> 4]
+        }
+    }
+
     static func decode(_ b: RawSpan, type: GGMLType, into y: inout MutableSpan<Float>) {
         switch type {
         case .f32: y[0] = Float(bitPattern: u32(b, 0))
@@ -59,6 +75,7 @@ package enum GGUFDequant {
         case .bf16: y[0] = Float(bitPattern: UInt32(u16(b, 0)) << 16)
         case .q4_0: q4_0(b, &y)
         case .q2_0: q2_0(b, &y)
+        case .mxfp4: mxfp4(b, &y)
         case .q8_0:
             let d = half(b, 0)
             for j in 0 ..< 32 { y[j] = d * Float(Int8(bitPattern: b[2 + j])) }

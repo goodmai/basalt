@@ -174,6 +174,34 @@ public struct ExpertSlotTable: Sendable, Equatable {
         return placement
     }
 
+    public mutating func warmPrefill(_ ranked: [Int], hot: [Int]) -> Placement {
+        if residentCount == 0 {
+            return warm(ranked)
+        }
+        var loads = fillEmptyRanked(ranked)
+        var evictions = 0
+        if !hot.isEmpty {
+            let promoted = warm(hot)
+            loads.append(contentsOf: promoted.loads)
+            evictions += promoted.evictions
+        }
+        return Placement(slots: [], loads: loads, misses: 0, evictions: evictions)
+    }
+
+    private mutating func fillEmptyRanked(_ ranked: [Int]) -> [Load] {
+        let free = capacity - residentCount
+        guard free > 0 else { return [] }
+        var missing: [Int] = []
+        missing.reserveCapacity(free)
+        var seen: Set<Int> = []
+        for expert in ranked where slotOf[expert] == nil && seen.insert(expert).inserted {
+            missing.append(expert)
+            if missing.count == free { break }
+        }
+        guard !missing.isEmpty else { return [] }
+        return fillEmpty(missing.reversed())
+    }
+
     private var currentEpoch: Int {
         demandSteps > 0 ? (demandSteps - 1) / Self.decayWindow : 0
     }

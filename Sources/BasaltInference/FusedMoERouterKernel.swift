@@ -57,6 +57,14 @@ public enum FusedMoERouterKernel {
         return FusedMoERouterOutput(indices: raw[0].reshaped(outShape), weights: raw[1].reshaped(outShape))
     }
 
+    public static func routeScaledSoftmax(
+        _ logits: MLXArray, k: Int, normTopkProb: Bool = true, scale: Float = 1.0, weightDType: DType? = .float32
+    ) -> FusedMoERouterOutput {
+        let routed = route(logits, k: k, normTopkProb: normTopkProb, softmaxBeforeTopK: true, weightDType: weightDType)
+        let weights = scale == 1.0 ? routed.weights : (routed.weights * scale)
+        return FusedMoERouterOutput(indices: routed.indices, weights: weights)
+    }
+
     static func perLane(_ experts: Int) -> Int {
         [8, 16, 32].first { $0 * 32 >= experts } ?? 32
     }

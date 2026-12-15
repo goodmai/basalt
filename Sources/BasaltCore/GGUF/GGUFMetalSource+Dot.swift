@@ -112,6 +112,15 @@ extension GGUFMetalSource {
                     sumx += x[j].x + x[j].y + x[j].z + x[j].w;
                 }
                 return gguf_h16(b, 0) * float(s) * dotq - gguf_h16(b, 2) * float(m) * sumx;
+            } else if (Q == 39) {
+                float d = gguf_e8m0_half(uint(b[0]));
+                float s = 0.0f;
+                for (uint j = 0; j < 4; ++j) {
+                    uint q0 = b[1 + 4 * j], q1 = b[2 + 4 * j], q2 = b[3 + 4 * j], q3 = b[4 + 4 * j];
+                    s += dot(float4(gguf_mxfp4[q0 & 15u], gguf_mxfp4[q1 & 15u], gguf_mxfp4[q2 & 15u], gguf_mxfp4[q3 & 15u]), x[j]);
+                    s += dot(float4(gguf_mxfp4[q0 >> 4u], gguf_mxfp4[q1 >> 4u], gguf_mxfp4[q2 >> 4u], gguf_mxfp4[q3 >> 4u]), x[j + 4]);
+                }
+                return d * s;
             } else if (Q == 2) {
                 float d = gguf_h16(b, 0);
                 float s = 0.0f, sumx = 0.0f;

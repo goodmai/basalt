@@ -169,7 +169,7 @@ extension ExpertStore {
         guard !dirty.isEmpty else { return }
         synchronizeSlotWrites(modules: dirty)
         if loadDemandFromPack(group: state.group, loadsByModule: allLoads) { return }
-        let overlapSiblings = module == state.entry && !state.singleToken && !siblingLoads.isEmpty
+        let overlapSiblings = module == state.entry && !siblingLoads.isEmpty
         if !overlapSiblings {
             let loadRequests = allLoads.flatMap { requests(module: $0.module, $0.loads) }
             ExpertReader.read(loadRequests)

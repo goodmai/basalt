@@ -22,6 +22,16 @@ struct AnchorSearch: Sendable {
         }
         return true
     }
+
+    mutating func admitSystemPrefix(_ rendered: [Int]) {
+        guard wantsMore else { return }
+        let spacing = HybridPrefixSnapshot.minSystemAnchorTokens
+        let offset = zip(prompt, rendered).prefix { $0 == $1 }.count
+        guard offset - reused >= spacing, boundary - offset >= 1,
+              found.allSatisfy({ abs($0 - offset) >= spacing })
+        else { return }
+        found.append(offset)
+    }
 }
 
 extension MLXInferenceEngine {
@@ -78,14 +88,24 @@ extension MLXInferenceEngine {
         _ prompt: RenderedPrompt, _ search: AnchorSearch, container: ModelContainer, tools: [ToolSpec]?
     ) async -> [Int] {
         var search = search
-        guard search.hasRoom else { return [] }
-        for prefix in HybridPrefixSnapshot.anchorPrefixes(prompt.anchorTurns) where search.wantsMore {
-            guard let rendered = try? await container.prepare(
-                input: UserInput(
-                    chat: Self.chat(prefix, lastText: prefix.last?.text ?? "", images: prompt.images), tools: tools,
-                    additionalContext: prompt.context))
-            else { continue }
-            guard search.admit(rendered.text.tokens.asArray(Int.self)) else { break }
+        if search.hasRoom {
+            for prefix in HybridPrefixSnapshot.anchorPrefixes(prompt.anchorTurns) where search.wantsMore {
+                guard let rendered = try? await container.prepare(
+                    input: UserInput(
+                        chat: Self.chat(prefix, lastText: prefix.last?.text ?? "", images: prompt.images), tools: tools,
+                        additionalContext: prompt.context))
+                else { continue }
+                guard search.admit(rendered.text.tokens.asArray(Int.self)) else { break }
+            }
+        }
+        if search.found.isEmpty, search.wantsMore,
+           let probe = HybridPrefixSnapshot.systemAnchorProbe(prompt.anchorTurns, hasTools: tools?.isEmpty == false),
+           let rendered = try? await container.prepare(
+               input: UserInput(
+                   chat: Self.chat(probe, lastText: probe.last?.text ?? "", images: prompt.images), tools: tools,
+                   additionalContext: prompt.context))
+        {
+            search.admitSystemPrefix(rendered.text.tokens.asArray(Int.self))
         }
         return search.found
     }
