@@ -93,6 +93,8 @@ struct ServeCommand: AsyncParsableCommand {
 
     @OptionGroup var clusteredHead: ClusteredHeadOptions
 
+    @OptionGroup var vocabCodec: VocabCodecOptions
+
     @OptionGroup var experimental: ExperimentalServeOptions
 
     @OptionGroup var wsc: WSCOptions
