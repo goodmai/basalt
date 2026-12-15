@@ -35,7 +35,7 @@ package enum LAMQPlanner {
             for key in arrays.keys.sorted() where key.hasSuffix(".weight") {
                 guard let tensor = arrays[key] else { continue }
                 let base = String(key.dropLast(".weight".count))
-                if isQuantizableLinear(key: key, tensor: tensor) {
+                if isQuantizableLinear(key: key, tensor: tensor, minAlignment: spec.method == "rtr0p5" ? 64 : 8) {
                     candidateWeights.append((base, tensor.shape, importanceScore(key: key, tensor: tensor)))
                 } else if options.embedBuckets, isBucketableEmbedding(key: key, tensor: tensor) {
                     embedBuckets[base] = makeEmbeddingBucketEntry(shape: tensor.shape)
@@ -76,11 +76,11 @@ package enum LAMQPlanner {
         return Plan(layers: layerMap, embeddingBuckets: embedBuckets)
     }
 
-    private static func isQuantizableLinear(key: String, tensor: MLXArray) -> Bool {
+    private static func isQuantizableLinear(key: String, tensor: MLXArray, minAlignment: Int) -> Bool {
         (2 ... 3).contains(tensor.ndim)
             && WeightConverter.isLinearPath(key, allowBareExperts: true)
-            && tensor.dim(-1) >= 8
-            && tensor.dim(-1).isMultiple(of: 8)
+            && tensor.dim(-1) >= minAlignment
+            && tensor.dim(-1).isMultiple(of: minAlignment)
     }
 
     private static func isBucketableEmbedding(key: String, tensor: MLXArray) -> Bool {
@@ -319,7 +319,7 @@ package enum LAMQCodebooks {
 }
 
 extension LAMQCodebooks {
-    package static func encodeLinear(base: String, weight: MLXArray, entry: LAMQLayerEntry) -> [String: MLXArray] {
+    package static func encodeLinear(base: String, weight: MLXArray, entry: LAMQLayerEntry) throws(BasaltError) -> [String: MLXArray] {
         let wf = weight.asType(.float32)
         if entry.method == "lm" {
             let (codes, scales) = encodeLloydMax(wf, bits: entry.bits, groupSize: entry.groupSize)
@@ -328,18 +328,31 @@ extension LAMQCodebooks {
         }
         let signs = rhtSigns(length: wf.dim(-1), seed: entry.seed)
         let rotated = MACaQFusedKernels.blockHadamard(wf, scaleVector: signs, blockSize: entry.rhtBlock, isInverse: false)
-        let (codes, scales) = encodeTrellis(
-            rotated, method: entry.method, bits: entry.bits, groupSize: entry.groupSize, seed: entry.seed)
+        let (codes, scales): (MLXArray, MLXArray)
+        if entry.method == "rtr0p5" {
+            (codes, scales) = try LAMQRowTrellis05Bit.quantize(
+                rotated, lut: LAMQRowTrellis05Bit.defaultLUT(seed: entry.seed))
+        } else {
+            (codes, scales) = encodeTrellis(
+                rotated, method: entry.method, bits: entry.bits, groupSize: entry.groupSize, seed: entry.seed)
+        }
         eval(codes, scales)
         return ["\(base).lamq_codes": codes, "\(base).lamq_scales": scales]
     }
 
-    package static func decodeLinear(codes: MLXArray, scales: MLXArray, entry: LAMQLayerEntry, dtype: DType) -> MLXArray {
+    package static func decodeLinear(codes: MLXArray, scales: MLXArray, entry: LAMQLayerEntry, dtype: DType) throws(BasaltError) -> MLXArray {
         if entry.method == "lm" {
             return decodeLloydMax(codes: codes, scales: scales, shape: entry.shape, bits: entry.bits, groupSize: entry.groupSize, dtype: dtype)
         }
-        let rotated = decodeTrellis(codes: codes, scales: scales, entry: entry)
-        let signs = rhtSigns(length: entry.shape.last ?? 1, seed: entry.seed)
+        let inDim = entry.shape.last ?? 1
+        let rotated: MLXArray = if entry.method == "rtr0p5" {
+            try LAMQRowTrellis05Bit.dequantize(
+                codes: codes, scales: scales, lut: LAMQRowTrellis05Bit.defaultLUT(seed: entry.seed),
+                columns: inDim, dtype: .float32)
+        } else {
+            decodeTrellis(codes: codes, scales: scales, entry: entry)
+        }
+        let signs = rhtSigns(length: inDim, seed: entry.seed)
         let dense = MACaQFusedKernels.blockHadamard(rotated, scaleVector: signs, blockSize: entry.rhtBlock, isInverse: true)
         return dense.asType(dtype)
     }

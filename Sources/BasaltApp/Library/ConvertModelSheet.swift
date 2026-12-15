@@ -440,13 +440,20 @@ extension ConvertModelSheet {
             Picker("Trellis Variant", selection: binding(draft, \.lamqTrellisVariant, refreshOutput: true)) {
                 Text("Row Trellis (rtr)").tag(LAMQTrellisVariant.rtr)
                 Text("Hash Trellis (ht)").tag(LAMQTrellisVariant.ht)
+                Text("0.5-bit (rtr0p5)").tag(LAMQTrellisVariant.rtr0p5)
             }
             .pickerStyle(.segmented)
         }
-        Picker("Bit-width", selection: binding(draft, \.bits, refreshOutput: true)) {
-            ForEach(draft.supportedBits, id: \.self) { b in Text("\(b)-bit").tag(b) }
+        if draft.family == .lamqTrellis && draft.lamqTrellisVariant == .rtr0p5 {
+            Text("Sub-1-bit 2D row-trellis (0.5 bpw) with 16-lane Metal GEMV.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        } else {
+            Picker("Bit-width", selection: binding(draft, \.bits, refreshOutput: true)) {
+                ForEach(draft.supportedBits, id: \.self) { b in Text("\(b)-bit").tag(b) }
+            }
+            .pickerStyle(.segmented)
         }
-        .pickerStyle(.segmented)
         Picker("Quant Plan", selection: binding(draft, \.lamqQuantPlan)) {
             ForEach(LAMQQuantPlan.allCases, id: \.self) { plan in
                 Text(LocalizedStringKey(plan.displayTitle)).tag(plan)

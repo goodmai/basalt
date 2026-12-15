@@ -147,18 +147,23 @@ package enum LAMQUniversalConverter {
 
     private static func averageBPW(for manifest: LAMQPackedManifest) -> Double {
         let entries = Array(manifest.layers.values)
+        let fallback = manifest.method == "rtr0p5" ? 0.55 : (Double(manifest.bits) + 0.15)
         guard !entries.isEmpty else {
-            return Double(manifest.bits) + 0.15
+            return fallback
         }
         var weightedBits = 0.0
         var totalParams = 0.0
         for entry in entries {
             let count = Double(max(1, entry.shape.reduce(1, *)))
-            let overhead = 16.0 / Double(max(8, entry.groupSize))
-            weightedBits += count * (Double(entry.bits) + overhead)
+            let bpw: Double = if entry.method == "rtr0p5" {
+                0.5 + 16.0 / Double(max(64, entry.shape.last ?? 64))
+            } else {
+                Double(entry.bits) + 16.0 / Double(max(8, entry.groupSize))
+            }
+            weightedBits += count * bpw
             totalParams += count
         }
-        return totalParams > 0 ? (weightedBits / totalParams) : (Double(manifest.bits) + 0.15)
+        return totalParams > 0 ? (weightedBits / totalParams) : fallback
     }
 }
 
@@ -204,6 +209,13 @@ extension LAMQUniversalConverter {
                 method: variant.rawValue,
                 bits: b,
                 allowedBits: variant.allowedBits
+            )
+        case .lamqRowTrellis05:
+            return TargetSpec(
+                targetString: target.specString,
+                method: "rtr0p5",
+                bits: 0,
+                allowedBits: [0]
             )
         case .lamqLloydMax(let b):
             guard [4, 5, 6, 8].contains(b) else {
@@ -268,7 +280,7 @@ extension LAMQUniversalConverter {
             let arrays = try loadArrays(url: sourceURL.appending(component: shardName))
             for key in arrays.keys.sorted() {
                 guard let tensor = arrays[key] else { continue }
-                let out = encodeTensor(key: key, tensor: tensor, plan: plan)
+                let out = try encodeTensor(key: key, tensor: tensor, plan: plan)
                 let bytes = Int64(out.values.reduce(0) { $0 + $1.nbytes })
                 totalBytes += bytes
                 let base = key.hasSuffix(".weight") ? String(key.dropLast(".weight".count)) : key
@@ -281,13 +293,13 @@ extension LAMQUniversalConverter {
         return (shardCount, actualBytes > 0 ? actualBytes : totalBytes, layerBytes)
     }
 
-    private static func encodeTensor(key: String, tensor: MLXArray, plan: LAMQPlanner.Plan) -> [String: MLXArray] {
+    private static func encodeTensor(key: String, tensor: MLXArray, plan: LAMQPlanner.Plan) throws(BasaltError) -> [String: MLXArray] {
         guard key.hasSuffix(".weight") else {
             return [key: tensor]
         }
         let base = String(key.dropLast(".weight".count))
         if let entry = plan.layers[base] {
-            return LAMQCodebooks.encodeLinear(base: base, weight: tensor, entry: entry)
+            return try LAMQCodebooks.encodeLinear(base: base, weight: tensor, entry: entry)
         }
         if let bucketEntry = plan.embeddingBuckets[base] {
             return LAMQCodebooks.encodeEmbeddingBuckets(base: base, weight: tensor, entry: bucketEntry)
@@ -419,7 +431,7 @@ extension LAMQUniversalConverter {
                   isValidLayerEntry(entry) else {
                 throw BasaltError.weightsCorrupted(path: context.shard.path, reason: "Invalid or missing LAMQ metadata or scales for \(base)")
             }
-            let w = LAMQCodebooks.decodeLinear(codes: tensor, scales: scales, entry: entry, dtype: context.dtype)
+            let w = try LAMQCodebooks.decodeLinear(codes: tensor, scales: scales, entry: entry, dtype: context.dtype)
             eval(w)
             summary.tensors += 2
             summary.outputTensors += 1
@@ -447,15 +459,15 @@ extension LAMQUniversalConverter {
 
 extension LAMQUniversalConverter {
     private static func isValidLayerEntry(_ entry: LAMQLayerEntry) -> Bool {
-        guard let inDim = entry.shape.last,
-              inDim > 0,
-              entry.groupSize > 0,
-              inDim.isMultiple(of: 8),
-              inDim.isMultiple(of: entry.groupSize),
-              (2 ... 8).contains(entry.bits) else {
+        guard let inDim = entry.shape.last, inDim > 0, entry.groupSize > 0 else {
             return false
         }
-        return true
+        if entry.method == "rtr0p5" {
+            return (2 ... 3).contains(entry.shape.count) && inDim >= 64 && inDim.isMultiple(of: 64) && entry.bits == 0
+        }
+        return inDim.isMultiple(of: 8)
+            && inDim.isMultiple(of: entry.groupSize)
+            && (2 ... 8).contains(entry.bits)
     }
 
     private static func decodeEmbeddingBuckets(

@@ -583,10 +583,14 @@
 "Unique Positions" = "Уникальные позиции";
 "Dry Run" = "Пробный запуск";
 "LAMQ Trellis (rtr / ht)" = "LAMQ Решётка (rtr / ht)";
+"LAMQ Trellis (rtr / ht / rtr0p5)" = "LAMQ Решётка (rtr / ht / rtr0p5)";
 "LAMQ Lloyd-Max (lm)" = "LAMQ Ллойд-Макс (lm)";
 "Trellis Variant" = "Вариант решётки";
 "Row Trellis (rtr)" = "Строчная (rtr)";
 "Hash Trellis (ht)" = "Хэш-решётка (ht)";
+"Row Trellis 0.5-bit (rtr0p5)" = "Строчная 0.5-бит (rtr0p5)";
+"0.5-bit (rtr0p5)" = "0.5-бит (rtr0p5)";
+"Sub-1-bit 2D row-trellis (0.5 bpw) with 16-lane Metal GEMV." = "Суб-1-битная 2D строчная решётка (0.5 bpw) с 16-линейным Metal GEMV.";
 "Quant Plan" = "План квантизации";
 "Uniform" = "Равномерный";
 "KL Knapsack" = "KL-рюкзак";

@@ -17,6 +17,7 @@ struct LAMQUniversalConverterTests {
     @Test("QuantizationTarget parses, validates, and round-trips all lamq:rtr2..4, lamq:ht2..3, and lamq:lm4..8 specs")
     func targetParsingAndRoundTrip() throws {
         let expected: [(String, QuantizationTarget, String)] = [
+            ("lamq:rtr0p5", .lamqRowTrellis05, "LAMQ-RTR0P5"),
             ("lamq:rtr2", .lamqTrellis(bits: 2, variant: .rtr), "LAMQ-RTR2"),
             ("lamq:rtr3", .lamqTrellis(bits: 3, variant: .rtr), "LAMQ-RTR3"),
             ("lamq:rtr4", .lamqTrellis(bits: 4, variant: .rtr), "LAMQ-RTR4"),
@@ -34,6 +35,9 @@ struct LAMQUniversalConverterTests {
             #expect(parsed.suggestedTag == tag)
             #expect(parsed.isLAMQ && !parsed.isDense && !parsed.supportsPVTune && !parsed.supportsQAT)
             #expect(QuantizationTarget.standardCatalogSpecs.contains(spec))
+            if target == .lamqRowTrellis05 {
+                #expect(abs(parsed.effectiveBitsPerWeight - 0.55) < 1e-6)
+            }
             let encoded = try JSONEncoder().encode(parsed)
             let decoded = try JSONDecoder().decode(QuantizationTarget.self, from: encoded)
             #expect(decoded == target)
@@ -65,6 +69,18 @@ struct LAMQUniversalConverterTests {
         #expect(req.flashSplitHotFraction == 0.25)
         try req.validateLAMQ()
 
+        let rtr05JSON = """
+        {
+          "source": "org/model",
+          "output_id": "local/model-rtr0p5",
+          "target": "lamq:rtr0p5",
+          "stream": false
+        }
+        """
+        let rtr05Req = try JSONDecoder().decode(ModelConversionRequest.self, from: Data(rtr05JSON.utf8))
+        #expect(rtr05Req.target == .lamqRowTrellis05)
+        try rtr05Req.validateLAMQ()
+
         var badTarget = ModelConversionRequest(source: "org/m", outputId: "local/m", target: .affine(bits: 4, groupSize: 64))
         badTarget.quantPlan = .knapsack
         #expect(throws: BasaltError.self) { try badTarget.validateLAMQ() }
@@ -89,6 +105,11 @@ struct LAMQUniversalConverterTests {
         #expect(cmd.lamq.quantPlan == .knapsack)
         #expect(cmd.lamq.embedBuckets)
         #expect(cmd.lamq.flashSplit == 0.25)
+
+        let rtr05Cmd = try ConvertSubcommand.parse([
+            root.path, "--to", "lamq:rtr0p5", "--out", root.appending(component: "out-rtr05").path,
+        ])
+        #expect(rtr05Cmd.to == "lamq:rtr0p5")
 
         #expect(throws: (any Error).self) {
             _ = try ConvertSubcommand.parse([root.path, "--to", "affine:4:64", "--quant-plan", "knapsack", "--out", root.path])
@@ -152,6 +173,39 @@ struct LAMQUniversalConverterTests {
                 headers: [.contentType: "application/json"], body: ByteBuffer(bytes: badBody)
             ) { res in
                 #expect(res.status == .badRequest)
+            }
+        }
+    }
+
+    @Test("REST /v1/models/convert/plan and /v1/models/convert validate lamq:rtr0p5 JSON decode")
+    func restConvertRTR05Validation() async throws {
+        let engine = MockInferenceEngine()
+        let orch = ModelOrchestratorActor(engine: engine)
+        try await orch.loadModel(path: "mock")
+        let hub = ModelHubOperations(converter: UniversalConverterTests.StubConversionService()) { _, _ in URL(fileURLWithPath: "/tmp") }
+        let server = RESTServer(orchestrator: orch, config: try ServerConfig(modelPath: "mock")).withModelHub(hub)
+        let app = Application(router: server.makeRouter())
+
+        try await app.test(.router) { client in
+            try await client.execute(
+                uri: "/v1/models/convert/plan?source=org/model&target=lamq:rtr0p5",
+                method: .get
+            ) { res in
+                #expect(res.status == .ok)
+                let plan = try JSONDecoder().decode(ModelConversionPlan.self, from: Data(res.body.readableBytesView))
+                #expect(plan.target == "lamq:rtr0p5" && plan.supportedTargets.contains("lamq:rtr0p5"))
+            }
+
+            let rtr05Body = Data("""
+            {"source":"org/model","output_id":"local/model-rtr0p5","target":"lamq:rtr0p5","stream":false}
+            """.utf8)
+            try await client.execute(
+                uri: "/v1/models/convert", method: .post,
+                headers: [.contentType: "application/json"], body: ByteBuffer(bytes: rtr05Body)
+            ) { res in
+                #expect(res.status == .ok)
+                let decoded = try JSONDecoder().decode(ModelConversionResult.self, from: Data(res.body.readableBytesView))
+                #expect(decoded.outputId == "local/model-rtr0p5")
             }
         }
     }
@@ -264,6 +318,42 @@ struct LAMQUniversalConverterE2ETests {
         #expect(try UniversalSourceReader.detect(at: htBackDir).format == "dense:bf16")
     }
 
+    @Test("End-to-end synthetic BF16 -> lamq:rtr0p5 -> BF16 roundtrip")
+    func endToEndRTR05RoundTrip() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "lamq-e2e-rtr05-\(UUID().uuidString)")
+        let srcDir = root.appending(component: "dense-src")
+        let rtr05Dir = root.appending(component: "lamq-rtr0p5")
+        let backDir = root.appending(component: "back-bf16")
+        try makeTinyQwen3Directory(at: srcDir)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let origWeights = try loadArrays(url: srcDir.appending(component: "model.safetensors"))
+        let req = ModelConversionRequest(source: srcDir.path, outputId: "local/tiny-rtr05", target: .lamqRowTrellis05, stream: false)
+        let res = try await UniversalModelConverter.convertToDirectory(request: req, sourceURL: srcDir, outputURL: rtr05Dir) { _ in }
+        #expect(res.shards >= 1 && res.bytesAfter > 0 && res.bytesAfter < res.bytesBefore)
+
+        let det = try UniversalSourceReader.detect(at: rtr05Dir)
+        #expect(det.format == "lamq:rtr0p5" && det.requiresCanonicalDecode && det.effectiveBPW < 1.0)
+
+        let manifestData = try Data(contentsOf: rtr05Dir.appending(component: "lamq.json"))
+        let manifest = try JSONDecoder().decode(LAMQPackedManifest.self, from: manifestData)
+        #expect(manifest.target == "lamq:rtr0p5" && manifest.method == "rtr0p5" && manifest.bits == 0)
+        #expect(!manifest.layers.isEmpty)
+
+        let backReq = ModelConversionRequest(source: rtr05Dir.path, outputId: "local/tiny-rtr05-bf16", target: .denseBF16, stream: false)
+        let backRes = try await UniversalModelConverter.convertToDirectory(request: backReq, sourceURL: rtr05Dir, outputURL: backDir) { _ in }
+        #expect(backRes.shards >= 1 && backRes.bytesAfter > 0)
+
+        let backWeights = try loadArrays(url: backDir.appending(component: "model.safetensors"))
+        #expect(Set(backWeights.keys) == Set(origWeights.keys))
+        for (key, orig) in origWeights {
+            let rec = try #require(backWeights[key])
+            #expect(rec.shape == orig.shape && rec.dtype == .bfloat16)
+            let relErr = relativeL2Error(original: orig, reconstructed: rec)
+            #expect(relErr.isFinite && relErr < 0.90, "\(key) shape=\(orig.shape) relErr=\(relErr)")
+        }
+    }
+
     @Test("ModelConvertReducer clamps LAMQ variant bits and populates request LAMQ fields")
     func reducerAndDraftState() {
         var state = LibraryState()
@@ -293,6 +383,21 @@ struct LAMQUniversalConverterE2ETests {
         let req = state.convertDraft!.toRequest()
         #expect(req.quantPlan == .knapsack && req.embedBuckets && req.flashSplitHotFraction == 0.35)
 
+        var rtr05Draft = state.convertDraft!
+        rtr05Draft.lamqTrellisVariant = .rtr0p5
+        rtr05Draft.refreshSuggestedOutputId()
+        _ = LibraryReducer.reduce(&state, .updateConvertDraft(rtr05Draft))
+        #expect(state.convertDraft?.bits == 0)
+        #expect(state.convertDraft?.resolvedTarget == .lamqRowTrellis05)
+        #expect(state.convertDraft?.outputId.contains("LAMQ-RTR0P5") == true)
+
+        var restoredRTR = state.convertDraft!
+        restoredRTR.lamqTrellisVariant = .rtr
+        restoredRTR.refreshSuggestedOutputId()
+        _ = LibraryReducer.reduce(&state, .updateConvertDraft(restoredRTR))
+        #expect(state.convertDraft?.bits == 4)
+        #expect(state.convertDraft?.resolvedTarget == .lamqTrellis(bits: 4, variant: .rtr))
+
         var lmDraft = state.convertDraft!
         lmDraft.family = .lamqLloydMax
         _ = LibraryReducer.reduce(&state, .updateConvertDraft(lmDraft))
@@ -309,6 +414,9 @@ struct LAMQUniversalConverterE2ETests {
         for family in [ConversionTargetFamily.lamqTrellis, .lamqLloydMax] {
             var draft = ConversionDraft(sourceId: "Qwen/Qwen3-4B-BF16", sourceBytes: 8_000_000_000)
             draft.family = family
+            if family == .lamqTrellis {
+                draft.lamqTrellisVariant = .rtr0p5
+            }
             draft.lamqFlashSplit = true
             draft.lamqEmbedBuckets = true
             draft.lamqQuantPlan = .knapsack
