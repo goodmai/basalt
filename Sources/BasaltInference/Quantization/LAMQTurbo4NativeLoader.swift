@@ -96,7 +96,7 @@ package enum LAMQTurbo4NativeLoader {
         else {
             throw .weightsCorrupted(path: url.path, reason: "turbo4 artifact missing or outside bundle directory")
         }
-        return url.resolvingSymlinksInPath()
+        return url
     }
 
     package static func loadQwen35Configuration(
