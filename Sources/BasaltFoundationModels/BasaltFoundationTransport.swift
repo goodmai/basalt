@@ -250,7 +250,7 @@ public struct BasaltFoundationTransport: Sendable {
 }
 
 extension BasaltFoundationTransport {
-    private func apply(_ delta: ChatDelta, into response: inout BasaltFoundationResponse) {
+    func apply(_ delta: ChatDelta, into response: inout BasaltFoundationResponse) {
         switch delta {
         case .text(let chunk):
             response.text += chunk

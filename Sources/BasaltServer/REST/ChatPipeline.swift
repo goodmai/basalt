@@ -67,6 +67,8 @@ struct ChatPipeline: Sendable {
         var assistantPrefix: String? = nil
         var controlTokenPolicy: ControlTokenPolicy? = nil
         var latentReasoning: LatentReasoningConfig? = nil
+        var maxToolCalls: Int? = nil
+        var stopStrings: [String]? = nil
     }
 
     struct Prepared: Sendable {
@@ -208,6 +210,8 @@ struct ChatPipeline: Sendable {
         built.assistantPrefix = input.assistantPrefix
         built.controlTokenPolicy = input.controlTokenPolicy
         built.latentReasoning = input.latentReasoning
+        built.maxToolCalls = input.maxToolCalls
+        built.stopStrings = input.stopStrings
         built.responseFormat = input.responseFormat
         built.dryMultiplier = input.sampling.antiRepetition.dryMultiplier
         built.dryBase = input.sampling.antiRepetition.dryBase

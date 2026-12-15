@@ -13,7 +13,9 @@ extension OpenAIController {
             if let choices = dto.n {
                 try pipeline.require((1 ... 16).contains(choices), "n must be in [1, 16]")
             }
-            let tools = try pipeline.tools(parsed.tools)
+            var tools = try pipeline.tools(parsed.tools)
+            let controls = try pipeline.toolStopControls(in: buffer)
+            tools.choice = ChatPipeline.mergingRequired(tools.choice, required: controls.toolChoiceRequired, hasTools: tools.tools != nil)
             let format = try pipeline.responseFormat(parsed.responseFormat)
             let stream = dto.stream == true
             let anti = try pipeline.antiRepetition(parsed.antiRepetition, bodyBytes: buffer.readableBytes)
@@ -34,7 +36,9 @@ extension OpenAIController {
                 imageTokenBudget: dto.imageTokenBudget, imageDetailBudget: detailBudget,
                 templateVerification: dto.chatTemplateKwargs?.verification, assistantPrefix: dto.assistantPrefix,
                 controlTokenPolicy: controlTokenPolicy,
-                latentReasoning: dto.latentReasoning), headers: request.headers)
+                latentReasoning: dto.latentReasoning,
+                maxToolCalls: controls.maxToolCalls,
+                stopStrings: controls.stopStrings), headers: request.headers)
             if anti.xrayTrace == true, !stream {
                 if request.headers[APIKeyAuthenticator<BasicRequestContext>.budgetKeyHeader] != nil {
                     throw pipeline.rejection(.forbidden, "Forbidden: virtual keys cannot request xray_trace attribution.")
@@ -223,7 +227,8 @@ struct OpenAIChatStream: EventStreamEncoder {
     let includeUsage: Bool
     let receiptContext: ChatPipeline.ReceiptContext?
     let writer: SSEFastWriter
-    var toolCallCount = 0
+    var toolAccumulator = ToolCallStreamAccumulator()
+    var toolCallCount: Int { toolAccumulator.count }
     var final: GenerationResponse?
 
     init(
@@ -257,9 +262,9 @@ struct OpenAIChatStream: EventStreamEncoder {
     mutating func emit(_ chunk: StreamChunk, yield: (ByteBuffer) -> Void) {
         switch chunk {
         case .toolCall(let call):
-            let index = toolCallCount
-            toolCallCount += 1
-            yield(writer.toolCallDelta(index: index, call: call))
+            for delta in toolAccumulator.emitCompleted(call) {
+                yield(writer.toolCallDelta(delta))
+            }
         case .text(let text):
             if toolCallCount > 0, text.unicodeScalars.allSatisfy({ CharacterSet.whitespacesAndNewlines.contains($0) }) {
                 return

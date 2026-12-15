@@ -60,8 +60,10 @@ enum XMLToolGrammar {
             request.tools?.first { $0.name == name }
         }
         guard let forcedTool else {
-            guard let format = request.responseFormat else { return .none }
-            return .constrained(format: format, forcedToolName: nil, rawJSONToolName: nil)
+            if let format = request.responseFormat {
+                return .constrained(format: format, forcedToolName: nil, rawJSONToolName: nil)
+            }
+            return resolveBoundedConstraint(for: request, toolCallFormat: toolCallFormat)
         }
         guard toolCallFormat == .xmlFunction else {
             let format = forcedTool.parametersJSON.map { ResponseFormat.jsonSchema($0) } ?? .jsonObject
@@ -73,6 +75,26 @@ enum XMLToolGrammar {
                 reason: "the tool parameters cannot be compiled into an XML tool grammar")
         }
         return .constrained(format: .grammar(grammar), forcedToolName: forcedTool.name, rawJSONToolName: nil)
+    }
+
+    private static func resolveBoundedConstraint(
+        for request: GenerationRequest,
+        toolCallFormat: ToolCallFormat?
+    ) -> ConstraintResolution {
+        guard let maxCalls = request.maxToolCalls,
+              let tools = request.tools,
+              !tools.isEmpty,
+              request.toolChoice?.callsDisabled != true else {
+            return .none
+        }
+        let mode: BoundedToolCallGrammar.Mode = request.toolChoice?.required == true ? .required : .auto
+        let syntax: BoundedToolCallGrammar.Syntax = toolCallFormat == .xmlFunction ? .xmlFunction : .jsonObject
+        guard maxCalls <= GrammarSafetyLimits.standard.maxRecursionDepth - 4,
+              let grammar = BoundedToolCallGrammar.build(tools: tools, maxCalls: maxCalls, mode: mode, syntax: syntax),
+              (try? GrammarSafetyGuard.validateGBNF(grammar)) != nil else {
+            return .none
+        }
+        return .constrained(format: .grammar(grammar), forcedToolName: nil, rawJSONToolName: nil)
     }
 
     static func escapeLiteral(_ text: String) -> String {

@@ -1,10 +1,38 @@
 import Foundation
 
+public struct ToolChoice: Codable, Sendable, Equatable {
+    public let forcedTool: String?
+    public let parallel: Bool
+    public let callsDisabled: Bool
+    public let required: Bool
+
+    public init(
+        forcedTool: String? = nil,
+        parallel: Bool = true,
+        callsDisabled: Bool = false,
+        required: Bool = false
+    ) {
+        self.forcedTool = forcedTool
+        self.parallel = parallel
+        self.callsDisabled = callsDisabled
+        self.required = required
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        forcedTool = try container.decodeIfPresent(String.self, forKey: .forcedTool)
+        parallel = try container.decodeIfPresent(Bool.self, forKey: .parallel) ?? true
+        callsDisabled = try container.decodeIfPresent(Bool.self, forKey: .callsDisabled) ?? false
+        required = try container.decodeIfPresent(Bool.self, forKey: .required) ?? false
+    }
+}
+
 public struct ToolCallGate: Sendable {
     private let declared: Set<String>
     private let forced: String?
     private let parallel: Bool
     private let callsDisabled: Bool
+    private let maxToolCalls: Int?
     public private(set) var admitted = 0
 
     public init(request: GenerationRequest) {
@@ -12,15 +40,18 @@ public struct ToolCallGate: Sendable {
         forced = request.toolChoice?.forcedTool
         parallel = request.toolChoice?.parallel ?? true
         callsDisabled = request.toolChoice?.callsDisabled ?? false
+        maxToolCalls = request.maxToolCalls
     }
 
-    public var isSaturated: Bool { !parallel && admitted > 0 }
+    public var isSaturated: Bool {
+        (!parallel && admitted > 0) || (maxToolCalls.map { admitted >= $0 } ?? false)
+    }
 
     public mutating func admit(_ call: ToolCallOutput) -> StreamChunk? {
-        if callsDisabled { return Self.rejection(call.name, reason: "tool_choice is none") }
+        if callsDisabled || maxToolCalls == 0 { return Self.rejection(call.name, reason: "tool_choice is none") }
         guard declared.contains(call.name) else { return Self.rejection(call.name, reason: "undeclared") }
         if let forced, forced != call.name { return Self.rejection(call.name, reason: "tool_choice is \(forced)") }
-        guard parallel || admitted == 0 else { return nil }
+        guard !isSaturated else { return nil }
         admitted += 1
         return .toolCall(call)
     }
