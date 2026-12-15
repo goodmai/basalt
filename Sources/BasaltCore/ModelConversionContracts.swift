@@ -1,5 +1,82 @@
 import Foundation
 
+public enum LAMQQuantPlan: String, Sendable, CaseIterable, Codable, Equatable {
+    case uniform
+    case knapsack
+    case accuracyFirst = "accuracy-first"
+
+    public var displayTitle: String {
+        switch self {
+        case .uniform: "Uniform"
+        case .knapsack: "KL Knapsack"
+        case .accuracyFirst: "Accuracy-First"
+        }
+    }
+
+    public static func parse(_ raw: String) throws(BasaltError) -> LAMQQuantPlan {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "uniform": return .uniform
+        case "knapsack": return .knapsack
+        case "accuracy-first", "accuracy_first", "accuracyfirst": return .accuracyFirst
+        default:
+            throw .invalidRequestStructure(
+                details: "convert: unsupported quant_plan '\(raw)'. Expected uniform, knapsack, or accuracy-first")
+        }
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self = try Self.parse(raw)
+    }
+}
+
+public struct LAMQConversionOptions: Sendable, Equatable, Codable {
+    public var quantPlan: LAMQQuantPlan
+    public var embedBuckets: Bool
+    public var flashSplitHotFraction: Double?
+
+    public init(
+        quantPlan: LAMQQuantPlan = .uniform,
+        embedBuckets: Bool = false,
+        flashSplitHotFraction: Double? = nil
+    ) {
+        self.quantPlan = quantPlan
+        self.embedBuckets = embedBuckets
+        self.flashSplitHotFraction = flashSplitHotFraction
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case quantPlan = "quant_plan"
+        case embedBuckets = "embed_buckets"
+        case flashSplitHotFraction = "flash_split_hot_fraction"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        quantPlan = try c.decodeIfPresent(LAMQQuantPlan.self, forKey: .quantPlan) ?? .uniform
+        embedBuckets = try c.decodeIfPresent(Bool.self, forKey: .embedBuckets) ?? false
+        flashSplitHotFraction = try c.decodeIfPresent(Double.self, forKey: .flashSplitHotFraction)
+    }
+
+    public func validate(target: QuantizationTarget) throws(BasaltError) {
+        if let hot = flashSplitHotFraction {
+            guard hot.isFinite, hot > 0.0, hot <= 1.0 else {
+                throw .invalidRequestStructure(
+                    details: "convert: flash_split_hot_fraction must be finite in (0, 1], got \(hot)")
+            }
+            guard target.isLAMQ else {
+                throw .invalidRequestStructure(
+                    details: "convert: flash_split_hot_fraction requires a lamq:* target")
+            }
+        }
+        if (quantPlan != .uniform || embedBuckets), !target.isLAMQ {
+            throw .invalidRequestStructure(
+                details: "convert: quant_plan and embed_buckets require a lamq:* target")
+        }
+    }
+}
+
 public struct ModelConversionRequest: Sendable, Equatable, Codable {
     public var source: String
     public var outputId: String
@@ -34,6 +111,9 @@ public struct ModelConversionRequest: Sendable, Equatable, Codable {
     public var surgeryInputRank: Int? = nil
     public var expertPack: Bool = false
     public var containerFormat: ModelContainerFormat = .safetensors
+    public var quantPlan: LAMQQuantPlan? = nil
+    public var embedBuckets: Bool = false
+    public var flashSplitHotFraction: Double? = nil
     public var stream: Bool = true
 
     public var unwiredOptions: [String] {
@@ -87,6 +167,9 @@ public struct ModelConversionRequest: Sendable, Equatable, Codable {
         case surgeryInputRank = "surgery_input_rank"
         case expertPack = "expert_pack"
         case containerFormat = "container_format"
+        case quantPlan = "quant_plan"
+        case embedBuckets = "embed_buckets"
+        case flashSplitHotFraction = "flash_split_hot_fraction"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -124,6 +207,9 @@ public struct ModelConversionRequest: Sendable, Equatable, Codable {
         surgeryInputRank = try c.decodeIfPresent(Int.self, forKey: .surgeryInputRank)
         expertPack = try c.decodeIfPresent(Bool.self, forKey: .expertPack) ?? false
         containerFormat = try c.decodeIfPresent(ModelContainerFormat.self, forKey: .containerFormat) ?? .safetensors
+        quantPlan = try c.decodeIfPresent(LAMQQuantPlan.self, forKey: .quantPlan)
+        embedBuckets = try c.decodeIfPresent(Bool.self, forKey: .embedBuckets) ?? false
+        flashSplitHotFraction = try c.decodeIfPresent(Double.self, forKey: .flashSplitHotFraction)
         stream = try c.decodeIfPresent(Bool.self, forKey: .stream) ?? true
     }
 }
@@ -381,5 +467,20 @@ extension ModelConversionRequest {
             inputRank: surgeryInputRank
         )
         try cfg.validate()
+    }
+
+    public var resolvedLAMQOptions: LAMQConversionOptions {
+        LAMQConversionOptions(
+            quantPlan: quantPlan ?? .uniform,
+            embedBuckets: embedBuckets,
+            flashSplitHotFraction: flashSplitHotFraction
+        )
+    }
+
+    public func validateLAMQ() throws(BasaltError) {
+        if quantPlan != nil, !target.isLAMQ {
+            throw .invalidRequestStructure(details: "convert: quant_plan requires a lamq:* target")
+        }
+        try resolvedLAMQOptions.validate(target: target)
     }
 }

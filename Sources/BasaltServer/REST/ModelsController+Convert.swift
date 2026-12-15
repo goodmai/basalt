@@ -93,6 +93,9 @@ struct ModelsConvertController: Sendable {
         case .success(let parsed): containerFormat = parsed
         case .failure(let err): return err.response
         }
+        if let lamqErr = Self.validateLAMQPlanQuery(request: request, target: target) {
+            return lamqErr
+        }
         guard let sourceId = ModelsController.restModel(from: String(rawSource)).repoId else {
             return ProviderErrorResponse.response(
                 status: .badRequest, message: ModelsController.repoIdRequired, shape: .openAI)
@@ -168,7 +171,7 @@ struct ModelsConvertController: Sendable {
         guard recipe.supports(target: req.target) else {
             return .failure(RejectionError(response: badRequest("Recipe '\(recipe.rawValue)' is not supported for target '\(req.target.specString)'.")))
         }
-        if let msg = validateQATRequest(req) ?? validateQuantAlignedFields(req) ?? validateSurgeryRequest(req) {
+        if let msg = validateQATRequest(req) ?? validateQuantAlignedFields(req) ?? validateSurgeryRequest(req) ?? validateLAMQRequest(req) {
             return .failure(RejectionError(response: badRequest(msg)))
         }
         guard let sourceId = ModelsController.restModel(from: req.source).repoId else {
@@ -209,6 +212,47 @@ extension ModelsConvertController {
             return nil
         } catch {
             return error.localizedDescription
+        }
+    }
+
+    private static func validateLAMQRequest(_ req: ModelConversionRequest) -> String? {
+        do {
+            try req.validateLAMQ()
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    private static func validateLAMQPlanQuery(request: Request, target: QuantizationTarget) -> Response? {
+        let params = request.uri.queryParameters
+        let plan: LAMQQuantPlan
+        if let rawPlan = params.get("quant_plan").map({ String($0) }), !rawPlan.isEmpty {
+            do {
+                plan = try LAMQQuantPlan.parse(rawPlan)
+            } catch {
+                return badRequest(error.localizedDescription)
+            }
+            if !target.isLAMQ {
+                return badRequest("quant_plan requires a lamq:* target.")
+            }
+        } else {
+            plan = .uniform
+        }
+        let embedBuckets = params.get("embed_buckets").map { $0 == "true" || $0 == "1" } ?? false
+        var hotFraction: Double?
+        if let rawHot = params.get("flash_split_hot_fraction").map({ String($0) }) ?? params.get("flash_split").map({ String($0) }),
+           !rawHot.isEmpty {
+            guard let parsed = Double(rawHot) else {
+                return badRequest("flash_split_hot_fraction must be a valid number in (0, 1].")
+            }
+            hotFraction = parsed
+        }
+        do {
+            try LAMQConversionOptions(quantPlan: plan, embedBuckets: embedBuckets, flashSplitHotFraction: hotFraction).validate(target: target)
+            return nil
+        } catch {
+            return badRequest(error.localizedDescription)
         }
     }
 

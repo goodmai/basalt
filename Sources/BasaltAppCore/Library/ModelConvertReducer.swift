@@ -16,6 +16,8 @@ public enum ConversionTargetFamily: String, Sendable, CaseIterable, Identifiable
     case qtipBudget
     case gsqRCO
     case ggufQ2_0
+    case lamqTrellis
+    case lamqLloydMax
     case dense
     case gaugeRoPE
     case tucker3dGaugeRoPE
@@ -38,6 +40,8 @@ public enum ConversionTargetFamily: String, Sendable, CaseIterable, Identifiable
         case .qtipBudget: "QTIP Mixed Budget"
         case .gsqRCO: "GSQ-RCO Mixed"
         case .ggufQ2_0: "GGUF Q2_0 (64-Block 2-Bit)"
+        case .lamqTrellis: "LAMQ Trellis (rtr / ht)"
+        case .lamqLloydMax: "LAMQ Lloyd-Max (lm)"
         case .dense: "Dense (BF16 / FP16)"
         case .gaugeRoPE: "GaugeRoPE KV Codec (Weights Unchanged)"
         case .tucker3dGaugeRoPE: "Tucker-3D + GaugeRoPE Surgery"
@@ -75,6 +79,11 @@ public struct ConversionDraft: Sendable, Equatable {
     public var qatActMode: QATActivationMode = .w4a16
     public var runPostQuantAudit: Bool = false
     public var containerFormat: ModelContainerFormat = .safetensors
+    public var lamqTrellisVariant: LAMQTrellisVariant = .rtr
+    public var lamqQuantPlan: LAMQQuantPlan = .uniform
+    public var lamqEmbedBuckets: Bool = false
+    public var lamqFlashSplit: Bool = false
+    public var lamqFlashSplitHotFraction: Double = 0.25
     public var outputId: String
     public var plan: ModelConversionPlan?
 
@@ -133,6 +142,10 @@ public struct ConversionDraft: Sendable, Equatable {
             .gsqRCO(bpw: budgetBPW)
         case .ggufQ2_0:
             .ggufQ2_0
+        case .lamqTrellis:
+            .lamqTrellis(bits: lamqTrellisVariant.allowedBits.contains(bits) ? bits : 3, variant: lamqTrellisVariant)
+        case .lamqLloydMax:
+            .lamqLloydMax(bits: [4, 5, 6, 8].contains(bits) ? bits : 6)
         case .dense:
             denseFP16 ? .denseFP16 : .denseBF16
         case .gaugeRoPE:
@@ -147,6 +160,8 @@ public struct ConversionDraft: Sendable, Equatable {
         case .macaq: [2, 3, 4]
         case .macaqLearnedLevels, .macaqVectorCodebook: [4]
         case .flatQuant, .lirQuant: [2, 3, 4, 8]
+        case .lamqTrellis: lamqTrellisVariant.allowedBits
+        case .lamqLloydMax: [4, 5, 6, 8]
         case .affine: [2, 3, 4, 5, 6, 8]
         case .macaqMoE, .mxfp4, .nvfp4, .nf4, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .dense, .gaugeRoPE, .tucker3dGaugeRoPE: [bits]
         }
@@ -166,6 +181,7 @@ public struct ConversionDraft: Sendable, Equatable {
         if !AdapterMethod.allowedRanks.contains(next.loftqRank) { next.loftqRank = 16 }
         next.loftqIterations = min(max(1, next.loftqIterations), 20)
         next.vqCodebookSize = min(max(16, next.vqCodebookSize), 65_536)
+        next.lamqFlashSplitHotFraction = min(max(0.05, next.lamqFlashSplitHotFraction), 1.0)
         if !next.resolvedTarget.supportsZeroDequant && next.adapterMergeMode == .zeroDequant {
             next.adapterMergeMode = .auto
         }
@@ -202,9 +218,20 @@ public struct ConversionDraft: Sendable, Equatable {
         req.pvTeacher = pvTeacher.isEmpty ? nil : pvTeacher
         applyAdapterAndQuantAlignedFields(to: &req, effectiveRecipe: effectiveRecipe)
         applyQATFields(to: &req, target: target)
+        applyLAMQFields(to: &req)
         req.auditSuitePath = runPostQuantAudit ? "default" : nil
         req.containerFormat = containerFormat
         return req
+    }
+}
+
+extension ConversionDraft {
+    private func applyLAMQFields(to req: inout ModelConversionRequest) {
+        guard family == .lamqTrellis || family == .lamqLloydMax else { return }
+        let hot = min(max(0.05, lamqFlashSplitHotFraction), 1.0)
+        req.quantPlan = lamqQuantPlan
+        req.embedBuckets = lamqEmbedBuckets
+        req.flashSplitHotFraction = lamqFlashSplit ? hot : nil
     }
 
     private func applyAdapterAndQuantAlignedFields(to req: inout ModelConversionRequest, effectiveRecipe: String) {

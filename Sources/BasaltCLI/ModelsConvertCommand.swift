@@ -31,7 +31,7 @@ struct ConvertSubcommand: AsyncParsableCommand {
     @Option(name: .long, help: "New output directory; required unless --register-cache <org/repo> is supplied")
     var out: String = ""
 
-    @Option(name: .long, help: "Unified any-to-any quantization target (#546, #547, #569, #929): dense:bf16, dense:f16, affine:<b:g>, mixed:<lo:hi:g>, mxfp4, nvfp4, nf4:<g>, macaq:affine:<b:g>, macaq-lv:4:<g>, macaq-vq:<cb>:<g>, macaq:mxfp4, macaq:moe:<bpw>, flatquant:<b:g>, lirquant:<b:g:k>, qtip:<bpw>, qtip-budget:<bpw>, gsq-rco:<bpw>, q2_0, gaugerope, or tucker3d-gaugerope")
+    @Option(name: .long, help: "Unified any-to-any quantization target (#546, #547, #569, #929, #1389): dense:bf16, dense:f16, affine:<b:g>, mixed:<lo:hi:g>, mxfp4, nvfp4, nf4:<g>, macaq:affine:<b:g>, macaq-lv:4:<g>, macaq-vq:<cb>:<g>, macaq:mxfp4, macaq:moe:<bpw>, flatquant:<b:g>, lirquant:<b:g:k>, qtip:<bpw>, qtip-budget:<bpw>, gsq-rco:<bpw>, q2_0, lamq:rtr2..4, lamq:ht2..3, lamq:lm4..8, gaugerope, or tucker3d-gaugerope")
     var to: String?
 
     @OptionGroup
@@ -48,6 +48,9 @@ struct ConvertSubcommand: AsyncParsableCommand {
 
     @OptionGroup
     var qat: QATConvertOptions
+
+    @OptionGroup
+    var lamq: LAMQConvertOptions
 
     var qatRefine: Bool { qat.usesQAT }
 
@@ -175,6 +178,7 @@ struct ConvertSubcommand: AsyncParsableCommand {
         let gsqBPW = try gsqRCOBits()
         try surgeryOptions.validate(toTarget: nil, hasLegacyConflicts: true)
         try qat.validateLegacyAbsent()
+        try lamq.validateLegacyAbsent()
         let recipe = try resolvedSINQRecipe()
         let zeroDequantAllowed = gsqBPW == nil
             && !isGGUFSource

@@ -582,3 +582,15 @@
 "DoRA Batches" = "Батчи DoRA";
 "Unique Positions" = "Уникальные позиции";
 "Dry Run" = "Пробный запуск";
+"LAMQ Trellis (rtr / ht)" = "LAMQ Решётка (rtr / ht)";
+"LAMQ Lloyd-Max (lm)" = "LAMQ Ллойд-Макс (lm)";
+"Trellis Variant" = "Вариант решётки";
+"Row Trellis (rtr)" = "Строчная (rtr)";
+"Hash Trellis (ht)" = "Хэш-решётка (ht)";
+"Quant Plan" = "План квантизации";
+"Uniform" = "Равномерный";
+"KL Knapsack" = "KL-рюкзак";
+"Accuracy-First" = "Приоритет точности";
+"Frequency-Bucketed Embeddings" = "Частотные бакеты эмбеддингов";
+"Flash Split (RAM + SSD Tiers)" = "Flash Split (уровни RAM + SSD)";
+"Hot RAM Fraction: %lld%%" = "Доля горячего слоя в ОЗУ: %lld%%";

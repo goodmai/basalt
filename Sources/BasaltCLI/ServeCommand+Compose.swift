@@ -76,6 +76,9 @@ extension ServeCommand {
         if kvCache.headSplit == nil, let split = exp.kvHeadSplit { kvCache.headSplit = split }
         if kvCache.questTopK == nil, let topK = exp.questTopK { kvCache.questTopK = topK }
         if kvCache.ropeYarn == nil, let factor = exp.ropeYarn { kvCache.ropeYarn = factor }
+        if vocabCodec.vocabCodec == nil, let raw = exp.vocabCodec, let codec = VocabCodec.canonical(raw) {
+            vocabCodec.vocabCodec = codec
+        }
     }
 
     private mutating func applyComposeExpertStreaming(_ exp: ComposeSpec.Experimental) {
