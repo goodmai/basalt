@@ -189,6 +189,20 @@ struct GigaChat4ConfigurationTests {
         #expect(!GigaChat4Model.isProtectedFromQuantization("model.layers.0.linear_attn.in_proj_qkv"))
         #expect(!GigaChat4Model.isProtectedFromQuantization("model.layers.1.mlp.switch_mlp.gate_proj"))
         #expect(!GigaChat4Model.isProtectedFromQuantization("model.layers.3.self_attn.q_a_proj"))
+
+        let realKV = try #require(KVCacheGeometry(config: [
+            "model_type": "gigachat4", "hidden_size": 2560, "num_hidden_layers": 32,
+            "num_attention_heads": 32, "num_key_value_heads": 32,
+            "kv_lora_rank": 512, "qk_nope_head_dim": 128, "qk_rope_head_dim": 64, "v_head_dim": 128,
+            "linear_attention_type": "GigaChat4GatedDeltaNet",
+            "linear_num_key_heads": 16, "linear_num_value_heads": 32,
+            "linear_key_head_dim": 128, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4,
+            "full_attention_layers": [3, 7, 11, 15, 19, 23, 27, 31],
+            "index_head_dim": 128, "index_topk": 2048,
+        ]))
+        let kv8k = realKV.bytes(tokens: TokenCount(8192)).rawValue
+        #expect(kv8k < (200 << 20))
+        #expect(realKV.fixedStateBytes > 0 && realKV.fixedStateBytes < (64 << 20))
     }
 }
 

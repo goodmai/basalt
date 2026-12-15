@@ -251,9 +251,14 @@ public struct KVCacheGeometry: Sendable, Equatable {
     ) -> (heads: Int, keyDim: Int, valueDim: Int) {
         if let rank = c["kv_lora_rank"] as? Int, let rope = c["qk_rope_head_dim"] as? Int {
             let modelType = (c["model_type"] as? String ?? root?["model_type"] as? String ?? "").lowercased()
-            if ["bailing_hybrid", "deepseek_v3", "deepseek-v3"].contains(modelType)
-                || modelType.hasPrefix("raon1") || c["layer_group_size"] is Int {
-                return (1, rank, rope)
+            let mlaTypes: Set<String> = [
+                "bailing_hybrid", "deepseek_v3", "deepseek-v3",
+                "gigachat4", "gigachat-4", "gigachat_4",
+                "gigachat3_5", "gigachat3_5_omni", "gigachat-3.5-omni",
+            ]
+            if mlaTypes.contains(modelType) || modelType.hasPrefix("raon1") || c["layer_group_size"] is Int {
+                let dsaDim = (c["index_topk"] as? Int).map { _ in c["index_head_dim"] as? Int ?? 128 } ?? 0
+                return (1, rank, rope + dsaDim)
             }
             if let nope = c["qk_nope_head_dim"] as? Int {
                 return (heads, nope + rope, c["v_head_dim"] as? Int ?? nope)
@@ -367,6 +372,15 @@ extension KVCacheGeometry {
         if let types = c["layer_types"] as? [String], types.count == layers {
             return types.map(kind(of:))
         }
+        if let patterned = patternLayerKinds(c, layers: layers) { return patterned }
+        return defaultLayerKinds(c, root: root, layers: layers)
+    }
+
+    private static func patternLayerKinds(_ c: [String: Any], layers: Int) -> [LayerKind]? {
+        if let fullLayers = c["full_attention_layers"] as? [Int], c["linear_attention_type"] != nil {
+            let fullSet = Set(fullLayers)
+            return (0..<layers).map { fullSet.contains($0) ? .full : .linear }
+        }
         if let interval = c["full_attention_interval"] as? Int, interval > 0 {
             return (0..<layers).map { ($0 + 1) % interval == 0 ? .full : .linear }
         }
@@ -381,7 +395,7 @@ extension KVCacheGeometry {
         if let pattern = c["sliding_window_pattern"] as? Int, pattern > 0, c["sliding_window"] is Int {
             return (0..<layers).map { ($0 + 1) % pattern == 0 ? .full : .windowed }
         }
-        return defaultLayerKinds(c, root: root, layers: layers)
+        return nil
     }
 
     private static func defaultLayerKinds(_ c: [String: Any], root: [String: Any]?, layers: Int) -> [LayerKind] {
