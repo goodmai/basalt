@@ -6,6 +6,7 @@ import Observation
 public typealias ChatStore = Store<ChatState, ChatAction, ChatEffect>
 public typealias MonitorStore = Store<MonitorState, MonitorAction, MonitorEffect>
 public typealias LibraryStore = Store<LibraryState, LibraryAction, LibraryEffect>
+public typealias ObservatoryStore = Store<ObservatoryState, ObservatoryAction, ObservatoryEffect>
 
 @MainActor
 private final class MainActorCallback<Value: Sendable> {
@@ -33,6 +34,7 @@ public final class AppModel {
     public internal(set) var latestComposeEvent: ComposeStreamEvent?
     public let monitor: MonitorStore
     public let library: LibraryStore
+    public let observatory: ObservatoryStore
     public let composeProfiles: ComposeProfilesStore
     public let voice: AudioSessionController
     public let drafts: DraftStore
@@ -79,6 +81,11 @@ public final class AppModel {
                     await MainActor.run { onChosen.invoke?(id) }
                 })))
         let initialCompose = UserDefaults.standard.string(forKey: EngineChoice.composeKey) ?? ""
+        observatory = Store(
+            ObservatoryState(),
+            reduce: ObservatoryReducer.reduce,
+            handle: ObservatoryReducer.handler(client: { await supervisor.endpoint.map { ObservatoryClient.live($0) } })
+        )
         composeProfiles = Self.makeComposeProfilesStore(
             initialCompose: initialCompose,
             supervisor: supervisor,

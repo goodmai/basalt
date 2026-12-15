@@ -12,14 +12,23 @@ extension MLXInferenceEngine {
         guard modelEpoch == epoch else { throw .inferenceError("the model changed while outlier_profile was prepared; retry") }
         try request.validate(layerCount: anatomy.layers.count)
         let layerFilter = request.layers.map(Set.init)
+        let includeCompare = request.includeMigrationCompare
+        let migrationAlpha = request.migrationAlpha
+        let migrationMethod = request.migrationMethod ?? "smoothquant"
         let report = try await Self.labRun(container, "outlier_profile") { context in
             let batches = try Self.encode(request.prompts, tokenizer: context.tokenizer)
                 .map { MLXArray($0.map(Int32.init)).reshaped(1, -1) }
-            return try Self.measureOutlierProfile(
+            var profile = try Self.measureOutlierProfile(
                 model: context.model, tokenBatches: batches, sinkTokenCount: request.sinkTokenCount,
                 deadNeuronThreshold: request.deadNeuronThreshold, layerFilter: layerFilter,
                 topDonorNeurons: request.topDonorNeurons
             )
+            if includeCompare {
+                profile.migrationComparison = WeightObservatoryEngine.buildMigrationCompare(
+                    model: context.model, alpha: migrationAlpha, method: migrationMethod
+                )
+            }
+            return profile
         }
         guard modelEpoch == epoch else { throw .inferenceError("the model changed while outlier_profile ran; retry") }
         return report

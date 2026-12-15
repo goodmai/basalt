@@ -27,6 +27,10 @@ public protocol ModelLab: ModelResearch {
     func runRewardSHAP(_ request: RewardSHAPRequest) async throws(BasaltError) -> RewardSHAPReport
     func explainInteractions(_ request: InteractionExplainRequest) async throws(BasaltError) -> InteractionExplainReport
     func runDataValuation(_ request: DataValuationRequest) async throws(BasaltError) -> DataValuationReport
+    func runLossLandscape(_ request: LossLandscapeRequest) async throws(BasaltError) -> LossLandscapeResponse
+    func runTDAMapper(_ request: TDAMapperRequest) async throws(BasaltError) -> TDAMapperResponse
+    func runRMTSpectrum(_ request: RMTSpectrumRequest) async throws(BasaltError) -> RMTSpectrumResponse
+    func runTrajectory3D(_ request: Trajectory3DRequest) async throws(BasaltError) -> Trajectory3DResponse
     func verifyCheckpoint(_ request: VerifyCheckpointRequest) async throws(BasaltError) -> VerifyCheckpointReport
     func runVLMAttribution(_ request: CrossModalAttributionRequest) async throws(BasaltError) -> CrossModalAttributionReport
     func trainCorpus(_ request: CorpusTrainRequest, lease: StepLease?) async throws(BasaltError) -> CorpusTrainReport
@@ -50,6 +54,10 @@ extension ModelLab {
     public func train(_ request: TrainRequest) async throws(BasaltError) -> TrainReport { throw Self.unavailable("expert training") }
     public func trainJEPA(_ request: LeJEPATrainRequest) async throws(BasaltError) -> LeJEPATrainReport { throw Self.unavailable("JEPA training") }
     public func trainStepJEPA(_ request: StepJEPATrainRequest) async throws(BasaltError) -> StepJEPATrainReport { throw Self.unavailable("StepJEPA training") }
+    public func runLossLandscape(_ request: LossLandscapeRequest) async throws(BasaltError) -> LossLandscapeResponse { throw Self.unavailable("loss landscape") }
+    public func runTDAMapper(_ request: TDAMapperRequest) async throws(BasaltError) -> TDAMapperResponse { throw Self.unavailable("TDA mapper") }
+    public func runRMTSpectrum(_ request: RMTSpectrumRequest) async throws(BasaltError) -> RMTSpectrumResponse { throw Self.unavailable("RMT spectrum") }
+    public func runTrajectory3D(_ request: Trajectory3DRequest) async throws(BasaltError) -> Trajectory3DResponse { throw Self.unavailable("3D trajectory") }
     public func searchPlatonicViews(_ request: PlatonicViewSearchRequest) async throws(BasaltError) -> PlatonicViewSearchReport {
         throw Self.unavailable("platonic view search")
     }

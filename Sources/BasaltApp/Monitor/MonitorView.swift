@@ -33,6 +33,11 @@ public struct MonitorView: View {
                 if let windows = snapshot.windows, !windows.isEmpty { WindowsSection(windows: windows) }
                 if let decisions = snapshot.decisions, !decisions.isEmpty { DecisionsSection(decisions: decisions) }
                 if let confidence = snapshot.confidence { ConfidenceSection(confidence: confidence) }
+                if let experts = snapshot.experts, !experts.layers.isEmpty {
+                    Section("MoE Routing Heatmap") {
+                        MoELayerExpertHeatmapView(layers: experts.layers)
+                    }
+                }
                 if let compose = store.state.compose { ComposeSection(compose: compose) }
             } else if store.state.problem == nil {
                 ProgressView().accessibilityLabel("Waiting for the engine's statistics")

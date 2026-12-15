@@ -1,9 +1,11 @@
 import BasaltAppCore
+import BasaltCore
 import SwiftUI
 
 struct InspectorView: View {
     let store: ChatStore
     let selected: MessageID?
+    var tokenTraces: [TokenExpertRoutingTrace]? = nil
     @State private var prompt = ""
 
     var answer: MessageSnapshot? {
@@ -29,6 +31,11 @@ struct InspectorView: View {
             }
             if let receipt = answer?.receipt {
                 Section("Answer") { ReceiptDetails(receipt: receipt) }
+            }
+            if let tokenTraces, !tokenTraces.isEmpty {
+                Section("MoE Routing Ribbon") {
+                    TokenRoutingRibbonView(traces: tokenTraces)
+                }
             }
             if let image = answer?.images.last {
                 Section("Image") { GeneratedImageDetails(image: image) }

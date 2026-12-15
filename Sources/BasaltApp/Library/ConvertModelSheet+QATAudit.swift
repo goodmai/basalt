@@ -50,6 +50,11 @@ extension ConvertModelSheet {
             Text("Post-quantization audit runner not wired yet (#616)")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            Label("SmoothQuant / MACaQ Outlier Compare (3D Surface)", systemImage: "cube.transparent")
+                .font(.caption.weight(.medium))
+            Text("Inspect weight/activation channel outlier flattening before quantization in Weight Observatory (⌘⌥O).")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)

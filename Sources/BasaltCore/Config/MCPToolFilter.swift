@@ -41,7 +41,7 @@ public struct MCPToolFilter: Sendable, Equatable {
                     "explain_verify", "explain_causal_shap", "compose_explain_graph", "vision_concepts", "explain_survival",
                     "additive_model", "additive_neural",
                     "circuit_infer", "kl_decompose",
-                    "xray_faithfulness", "vlm_attribution",
+                    "xray_faithfulness", "xray_loss_landscape", "xray_tda_mapper", "xray_rmt_spectrum", "xray_trajectory_3d", "vlm_attribution",
                     "verify_checkpoint", "decontaminate_corpus", "research_vault_eval", "data_valuation",
                 ])
             case .containers:
