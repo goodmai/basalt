@@ -351,6 +351,67 @@ package enum LAMQCodebook {
     }
 }
 
+private struct TrellisBeamState {
+    let rowNorm: [Float]
+    let table: [Float]
+    let b: Int
+    let g: Int
+    let steps: Int
+    let totalBits: Int
+    var cost: [Float]
+    var nextCost: [Float]
+    var backptr: [UInt16]
+    var active: [Int]
+    var nextActive: [Int]
+
+    init(rowNorm: [Float], format: LAMQFormat, table: [Float]) {
+        let g = format.groupSize
+        let k = format.bitsPerWeight
+        let n = rowNorm.count
+        self.rowNorm = rowNorm
+        self.table = table
+        self.b = g * k
+        self.g = g
+        self.steps = n / g
+        self.totalBits = n * k
+        self.cost = [Float](repeating: .infinity, count: 4096)
+        self.nextCost = [Float](repeating: .infinity, count: 4096)
+        self.backptr = [UInt16](repeating: 0, count: (n / g) * 4096)
+        self.active = Array(0 ..< 4096)
+        self.nextActive = []
+        self.nextActive.reserveCapacity(1024)
+        let initCol = n - g
+        for s in 0 ..< 4096 {
+            self.cost[s] = LAMQCodebook.groupSquaredError(rowNorm, col: initCol, state: s, g: g, table: table)
+        }
+    }
+
+    mutating func advance(step: Int, maxPrefixes: Int) {
+        let col = rowNorm.count - (step + 1) * g
+        let validTopBits = max(0, min(b, totalBits - (step * b + 12 - b)))
+        let candidates = LAMQCodebook.bestPrefixStates(active: active, cost: cost, b: b, limit: maxPrefixes)
+        nextActive.removeAll(keepingCapacity: true)
+        let shift = 12 - b
+        let rowOffset = step * 4096
+        for sPrev in candidates {
+            let prevCost = cost[sPrev]
+            let baseNext = sPrev >> b
+            for nb in 0 ..< (1 << validTopBits) {
+                let sNext = baseNext | (nb << shift)
+                let cand = prevCost + LAMQCodebook.groupSquaredError(rowNorm, col: col, state: sNext, g: g, table: table)
+                if cand < nextCost[sNext] {
+                    if nextCost[sNext].isInfinite { nextActive.append(sNext) }
+                    nextCost[sNext] = cand
+                    backptr[rowOffset + sNext] = UInt16(sPrev)
+                }
+            }
+        }
+        for idx in active { cost[idx] = .infinity }
+        swap(&cost, &nextCost)
+        swap(&active, &nextActive)
+    }
+}
+
 private extension LAMQCodebook {
     static func decodedStateTable(format: LAMQFormat, lutHost: [Float]) -> [Float] {
         let g = format.groupSize
@@ -372,66 +433,13 @@ private extension LAMQCodebook {
         table: [Float],
         wpr: Int
     ) -> [UInt32] {
-        let n = rowNorm.count
-        let (g, k) = (format.groupSize, format.bitsPerWeight)
-        let b = g * k
-        let steps = n / g
-        let totalBits = n * k
-        let maxPrefixes = b >= 6 ? 8 : (b >= 3 ? 16 : 32)
-        var cost = [Float](repeating: .infinity, count: 4096)
-        var nextCost = [Float](repeating: .infinity, count: 4096)
-        var backptr = [UInt16](repeating: 0, count: steps * 4096)
-        var active = Array(0 ..< 4096)
-        var nextActive: [Int] = []
-        nextActive.reserveCapacity(1024)
-        let initCol = n - g
-        for s in 0 ..< 4096 {
-            cost[s] = groupSquaredError(rowNorm, col: initCol, state: s, g: g, table: table)
+        var state = TrellisBeamState(rowNorm: rowNorm, format: format, table: table)
+        let maxPrefixes = state.b >= 6 ? 8 : (state.b >= 3 ? 16 : 32)
+        for step in 1 ..< state.steps {
+            state.advance(step: step, maxPrefixes: maxPrefixes)
         }
-        for step in 1 ..< steps {
-            let col = n - (step + 1) * g
-            let validTopBits = max(0, min(b, totalBits - (step * b + 12 - b)))
-            let candidates = bestPrefixStates(active: active, cost: cost, b: b, limit: maxPrefixes)
-            nextActive.removeAll(keepingCapacity: true)
-            for sPrev in candidates {
-                expandTrellisState(
-                    sPrev: sPrev, prevCost: cost[sPrev], step: step, col: col, b: b, g: g,
-                    validTopBits: validTopBits, rowNorm: rowNorm, table: table,
-                    nextCost: &nextCost, nextActive: &nextActive, backptr: &backptr)
-            }
-            for idx in active { cost[idx] = .infinity }
-            swap(&cost, &nextCost)
-            swap(&active, &nextActive)
-        }
-        return packViterbiPath(cost: cost, backptr: backptr, steps: steps, bitsPerStep: b, wpr: wpr)
-    }
-
-    static func expandTrellisState(
-        sPrev: Int,
-        prevCost: Float,
-        step: Int,
-        col: Int,
-        b: Int,
-        g: Int,
-        validTopBits: Int,
-        rowNorm: [Float],
-        table: [Float],
-        nextCost: inout [Float],
-        nextActive: inout [Int],
-        backptr: inout [UInt16]
-    ) {
-        let baseNext = sPrev >> b
-        let shift = 12 - b
-        let rowOffset = step * 4096
-        for nb in 0 ..< (1 << validTopBits) {
-            let sNext = baseNext | (nb << shift)
-            let cand = prevCost + groupSquaredError(rowNorm, col: col, state: sNext, g: g, table: table)
-            if cand < nextCost[sNext] {
-                if nextCost[sNext].isInfinite { nextActive.append(sNext) }
-                nextCost[sNext] = cand
-                backptr[rowOffset + sNext] = UInt16(sPrev)
-            }
-        }
+        return packViterbiPath(
+            cost: state.cost, backptr: state.backptr, steps: state.steps, bitsPerStep: state.b, wpr: wpr)
     }
 
     static func groupSquaredError(
@@ -505,7 +513,9 @@ private extension LAMQCodebook {
         }
         return words
     }
+}
 
+private extension LAMQCodebook {
     static func normalQuantiles(count: Int) -> [Double] {
         (0 ..< count).map { idx in
             inverseNormalCDF((Double(idx) + 0.5) / Double(count))

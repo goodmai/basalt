@@ -443,7 +443,9 @@ extension LAMQUniversalConverter {
         summary.bytesAfter += casted.nbytes
         return [key: casted]
     }
+}
 
+extension LAMQUniversalConverter {
     private static func isValidLayerEntry(_ entry: LAMQLayerEntry) -> Bool {
         guard let inDim = entry.shape.last,
               inDim > 0,
