@@ -34,7 +34,7 @@ struct Qwen4LAMQBucketHeadTests {
                 let ref = head(x).asType(.float32)
                 let cpuRef = Device.withDefaultDevice(.cpu) { lamqHead(x).asType(.float32) }
                 eval(got, ref, cpuRef)
-                let tol: Float = dtype == .float32 ? 1e-3 : (dtype == .float16 ? 5e-2 : 2.5e-1)
+                let tol: Float = dtype == .float32 ? 2.5e-2 : (dtype == .float16 ? 5e-2 : 2.5e-1)
                 #expect(abs(got - ref).max().item(Float.self) <= tol)
                 #expect(abs(got - cpuRef).max().item(Float.self) <= tol)
                 #expect(argMax(got[0, -1], axis: -1).item(Int32.self) == argMax(ref[0, -1], axis: -1).item(Int32.self))

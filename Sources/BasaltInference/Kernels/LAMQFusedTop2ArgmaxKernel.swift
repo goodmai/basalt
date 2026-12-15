@@ -515,39 +515,39 @@ private enum LAMQFusedTop2MSL {
                 }
             }
             for (uint r = 0u; r < uint(RPS); ++r) { for (uint m = 0u; m < m_count; ++m) { acc[r][m] = simd_sum(acc[r][m]); } }
-        #if CS > 1
-            if (lane == 0u) {
-                for (uint r = 0u; r < uint(RPS); ++r) {
-                    const uint red_base = ((rs * uint(CS) + cp) * uint(RPS) + r) * uint(MB);
-                    for (uint m = 0u; m < m_count; ++m) { red[red_base + m] = acc[r][m]; }
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (cp == 0u && lane < uint(RPS)) {
-                const uint local_row = rbase + lane;
-                if (local_row < rows) {
-                    const uint gid = has_row_ids ? lft_load_u32(row_ids, row_ids_off + ulong(local_row)) : (vocab_row_off + local_row);
-                    const float rbias = has_row_bias ? lft_load_f(row_bias, row_bias_off + ulong(local_row)) : 0.0f;
-                    for (uint m = 0u; m < m_count; ++m) {
-                        float total = 0.0f;
-                        for (uint c = 0u; c < uint(CS); ++c) { total += red[((rs * uint(CS) + c) * uint(RPS) + lane) * uint(MB) + m]; }
-                        lft_keep_top2(best[m], ids[m], total + rbias, gid);
+            if (CS > 1) {
+                if (lane == 0u) {
+                    for (uint r = 0u; r < uint(RPS); ++r) {
+                        const uint red_base = ((rs * uint(CS) + cp) * uint(RPS) + r) * uint(MB);
+                        for (uint m = 0u; m < m_count; ++m) { red[red_base + m] = acc[r][m]; }
                     }
                 }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        #else
-            if (lane == 0u) {
-                for (uint r = 0u; r < uint(RPS); ++r) {
-                    const uint local_row = rbase + r;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (cp == 0u && lane < uint(RPS)) {
+                    const uint local_row = rbase + lane;
                     if (local_row < rows) {
                         const uint gid = has_row_ids ? lft_load_u32(row_ids, row_ids_off + ulong(local_row)) : (vocab_row_off + local_row);
                         const float rbias = has_row_bias ? lft_load_f(row_bias, row_bias_off + ulong(local_row)) : 0.0f;
-                        for (uint m = 0u; m < m_count; ++m) { lft_keep_top2(best[m], ids[m], acc[r][m] + rbias, gid); }
+                        for (uint m = 0u; m < m_count; ++m) {
+                            float total = 0.0f;
+                            for (uint c = 0u; c < uint(CS); ++c) { total += red[((rs * uint(CS) + c) * uint(RPS) + lane) * uint(MB) + m]; }
+                            lft_keep_top2(best[m], ids[m], total + rbias, gid);
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            } else {
+                if (lane == 0u) {
+                    for (uint r = 0u; r < uint(RPS); ++r) {
+                        const uint local_row = rbase + r;
+                        if (local_row < rows) {
+                            const uint gid = has_row_ids ? lft_load_u32(row_ids, row_ids_off + ulong(local_row)) : (vocab_row_off + local_row);
+                            const float rbias = has_row_bias ? lft_load_f(row_bias, row_bias_off + ulong(local_row)) : 0.0f;
+                            for (uint m = 0u; m < m_count; ++m) { lft_keep_top2(best[m], ids[m], acc[r][m] + rbias, gid); }
+                        }
                     }
                 }
             }
-        #endif
         }
         for (uint m = 0u; m < m_count; ++m) {
             float2 sg_best = best[m]; uint2 sg_ids = ids[m]; lft_reduce_top2(sg_best, sg_ids);

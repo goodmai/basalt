@@ -49,7 +49,7 @@ enum Qwen4LAMQStagesMSL {
         """
 
     static let bucketHeadProjSource = """
-        const uint nBuckets = q4l_load_u32(params, 0), T = q4l_load_u32(params, 1), D = q4l_load_u32(params, 2);
+        const uint nBuckets = q4l_load_u32(params, 0), seqT = q4l_load_u32(params, 1), D = q4l_load_u32(params, 2);
         const ulong V = ulong(q4l_load_u32(params, 3)), totalBlocks = ulong(q4l_load_u32(params, 4));
         const uint ntg = q4l_load_u32(params, 5), xSliceStride = q4l_load_u32(params, 6);
         const uint tg = uint(threadgroup_position_in_grid.x), sg = uint(simdgroup_index_in_threadgroup);
@@ -69,13 +69,13 @@ enum Qwen4LAMQStagesMSL {
             const ulong localRow = (blk - bStartFound) * ulong(SG) + ulong(sg);
             if (localRow >= rowCount) { continue; }
             const ulong rowWordBase = codeWordOffset + localRow * ulong(wpr), rowScaleBase = scaleOffset + localRow * ulong(spr);
-            const ulong xSliceBase = ulong(inIdx * xSliceStride) * ulong(T) * ulong(D), packedRow = outRowOffset + localRow;
+            const ulong xSliceBase = ulong(inIdx * xSliceStride) * ulong(seqT) * ulong(D), packedRow = outRowOffset + localRow;
             const int rawCol = USE_PERM ? q4l_load_i32(row_to_global, packedRow) : 0;
             if (USE_PERM && (rawCol < 0 || ulong(rawCol) >= V)) { continue; }
             const ulong outCol = USE_PERM ? ulong(rawCol) : packedRow;
             const float bVal = HAS_BIAS ? q4l_load_f(head_bias, outCol) : 0.0f;
-            for (uint t0 = 0u; t0 < T; t0 += 4u) {
-                const uint tCount = min(4u, T - t0);
+            for (uint t0 = 0u; t0 < seqT; t0 += 4u) {
+                const uint tCount = min(4u, seqT - t0);
                 float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
                 for (uint g32 = 0u; g32 < g32Count; ++g32) {
                     const float w = q4l_decode_weight(codes, scales, biases, rowWordBase, rowScaleBase, g32, lane, bits, groupSize);
@@ -101,9 +101,9 @@ enum Qwen4LAMQStagesMSL {
 
     static let gdnPreBatchSource = """
         const uint HK = q4l_load_u32(dims, 0), HV = q4l_load_u32(dims, 1), DK = q4l_load_u32(dims, 2), DV = q4l_load_u32(dims, 3);
-        const uint KS = q4l_load_u32(dims, 4), CD = q4l_load_u32(dims, 5), T = q4l_load_u32(dims, 7), stLen = KS - 1u;
+        const uint KS = q4l_load_u32(dims, 4), CD = q4l_load_u32(dims, 5), seqT = q4l_load_u32(dims, 7), stLen = KS - 1u;
         const uint lane = uint(thread_index_in_simdgroup), seg = uint(threadgroup_position_in_grid.y), row = uint(threadgroup_position_in_grid.z);
-        const uint b = row / T, t = row - b * T;
+        const uint b = row / seqT, t = row - b * seqT;
         const ulong stBase = ulong(b) * ulong(stLen) * ulong(CD);
         const bool isQ = seg < HK, isK = (seg >= HK) && (seg < 2u * HK);
         const uint headDim = (seg < 2u * HK) ? DK : DV;
@@ -115,17 +115,17 @@ enum Qwen4LAMQStagesMSL {
                 const int srcT = int(t) + int(ki) - int(stLen);
                 const float sample = (srcT < 0)
                     ? (HAS_PRIOR ? q4l_load_f(conv_state, stBase + ulong(uint(int(stLen) + srcT)) * ulong(CD) + ulong(ch)) : 0.0f)
-                    : q4l_load_f(mixed_qkv, (ulong(b) * ulong(T) + ulong(srcT)) * ulong(CD) + ulong(ch));
+                    : q4l_load_f(mixed_qkv, (ulong(b) * ulong(seqT) + ulong(srcT)) * ulong(CD) + ulong(ch));
                 conv = fma(sample, q4l_load_f(conv_w, ulong(ch) * ulong(KS) + ulong(ki)), conv);
             }
             const float act = float(static_cast<T>(q4l_safe_silu(conv)));
             if (seg < 2u * HK) { ss = fma(act, act, ss); }
-            if (t == T - 1u) {
+            if (t == seqT - 1u) {
                 for (uint si = 0u; si < stLen; ++si) {
-                    const int srcT = int(T) - int(stLen) + int(si);
+                    const int srcT = int(seqT) - int(stLen) + int(si);
                     const float sv = (srcT < 0)
                         ? (HAS_PRIOR ? q4l_load_f(conv_state, stBase + ulong(uint(int(stLen) + srcT)) * ulong(CD) + ulong(ch)) : 0.0f)
-                        : q4l_load_f(mixed_qkv, (ulong(b) * ulong(T) + ulong(srcT)) * ulong(CD) + ulong(ch));
+                        : q4l_load_f(mixed_qkv, (ulong(b) * ulong(seqT) + ulong(srcT)) * ulong(CD) + ulong(ch));
                     next_state[stBase + ulong(si) * ulong(CD) + ulong(ch)] = static_cast<T>(sv);
                 }
             }
@@ -154,10 +154,10 @@ enum Qwen4LAMQStagesMSL {
 
 extension Qwen4LAMQStagesMSL {
     static let attnQKVNormSource = """
-        const uint NH = q4l_load_u32(dims, 0), NKV = q4l_load_u32(dims, 1), HD = q4l_load_u32(dims, 2), T = q4l_load_u32(dims, 3);
+        const uint NH = q4l_load_u32(dims, 0), NKV = q4l_load_u32(dims, 1), HD = q4l_load_u32(dims, 2), seqT = q4l_load_u32(dims, 3);
         const float eps = as_type<float>(q4l_load_u32(dims, 4));
         const uint lane = uint(thread_index_in_simdgroup), h = uint(threadgroup_position_in_grid.y), row = uint(threadgroup_position_in_grid.z);
-        const uint b = row / T, t = row - b * T;
+        const uint b = row / seqT, t = row - b * seqT;
         const bool isQ = h < NH;
         float ss = 0.0f;
         for (uint c = lane; c < HD; c += 32u) {
@@ -174,11 +174,11 @@ extension Qwen4LAMQStagesMSL {
         for (uint c = lane; c < HD; c += 32u) {
             if (isQ) {
                 const ulong qBase = (ulong(row) * ulong(NH) + ulong(h)) * ulong(HD * 2u);
-                q_out[((ulong(b) * ulong(NH) + ulong(h)) * ulong(T) + ulong(t)) * ulong(HD) + ulong(c)] = static_cast<T>(q4l_load_f(q_raw, qBase + ulong(c)) * inv * (1.0f + q4l_load_f(q_norm_w, c)));
+                q_out[((ulong(b) * ulong(NH) + ulong(h)) * ulong(seqT) + ulong(t)) * ulong(HD) + ulong(c)] = static_cast<T>(q4l_load_f(q_raw, qBase + ulong(c)) * inv * (1.0f + q4l_load_f(q_norm_w, c)));
             } else {
                 const uint kvh = h - NH;
                 const ulong kBase = (ulong(row) * ulong(NKV) + ulong(kvh)) * ulong(HD);
-                k_out[((ulong(b) * ulong(NKV) + ulong(kvh)) * ulong(T) + ulong(t)) * ulong(HD) + ulong(c)] = static_cast<T>(q4l_load_f(k_raw, kBase + ulong(c)) * inv * (1.0f + q4l_load_f(k_norm_w, c)));
+                k_out[((ulong(b) * ulong(NKV) + ulong(kvh)) * ulong(seqT) + ulong(t)) * ulong(HD) + ulong(c)] = static_cast<T>(q4l_load_f(k_raw, kBase + ulong(c)) * inv * (1.0f + q4l_load_f(k_norm_w, c)));
             }
         }
         """
@@ -234,12 +234,12 @@ extension Qwen4LAMQStagesMSL {
         """
 
     static let pleConvSiluAddSource = """
-        const uint T = q4l_load_u32(dims, 1), C = q4l_load_u32(dims, 2), KS = q4l_load_u32(dims, 3);
+        const uint seqT = q4l_load_u32(dims, 1), C = q4l_load_u32(dims, 2), KS = q4l_load_u32(dims, 3);
         const uint DIL = q4l_load_u32(dims, 4), ST = q4l_load_u32(dims, 5), HAS_PRIOR = q4l_load_u32(dims, 6);
         const uint col = uint(thread_position_in_grid.x), row = uint(thread_position_in_grid.y);
         if (col >= C) { return; }
-        const uint b = row / T, t = row - b * T;
-        const ulong bInBase = ulong(b) * ulong(T) * ulong(C), stBase = ulong(b) * ulong(ST) * ulong(C);
+        const uint b = row / seqT, t = row - b * seqT;
+        const ulong bInBase = ulong(b) * ulong(seqT) * ulong(C), stBase = ulong(b) * ulong(ST) * ulong(C);
         float acc = 0.0f;
         for (uint ki = 0u; ki < KS; ++ki) {
             const int srcT = int(t) + int(ki * DIL) - int(ST);
@@ -250,9 +250,9 @@ extension Qwen4LAMQStagesMSL {
         }
         const ulong curOff = ulong(row) * ulong(C) + ulong(col);
         out[curOff] = static_cast<T>(q4l_load_f(gated, curOff) + q4l_safe_silu(acc));
-        if (ST > 0u && t == T - 1u) {
+        if (ST > 0u && t == seqT - 1u) {
             for (uint si = 0u; si < ST; ++si) {
-                const int srcT = int(T) - int(ST) + int(si);
+                const int srcT = int(seqT) - int(ST) + int(si);
                 const float sv = (srcT < 0)
                     ? (HAS_PRIOR ? q4l_load_f(prior, stBase + ulong(uint(int(ST) + srcT)) * ulong(C) + ulong(col)) : 0.0f)
                     : q4l_load_f(conv_in, bInBase + ulong(srcT) * ulong(C) + ulong(col));

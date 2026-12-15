@@ -535,3 +535,40 @@ private extension LAMQFusedDecodeMSL {
         return lines
     }
 }
+
+extension LAMQFusedGemma4Stack {
+    enum RopeScalar: Codable {
+        case number(Float), text(String)
+        var floatValue: Float? { if case .number(let v) = self { v } else { nil } }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.singleValueContainer()
+            if let d = try? c.decode(Float.self) { self = .number(d); return }
+            self = .text(try c.decode(String.self))
+        }
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.singleValueContainer()
+            switch self { case .number(let v): try c.encode(v); case .text(let s): try c.encode(s) }
+        }
+    }
+
+    struct ConfigFields: Codable {
+        var hiddenSize = 1536, numAttentionHeads = 8, headDim = 256, globalHeadDim = 512, numKeyValueHeads = 1
+        var numKvSharedLayers = 20, hiddenSizePerLayerInput = 256, slidingWindow = 512, slidingWindowPattern = 5
+        var numGlobalKeyValueHeads: Int?, layerTypes: [String]?, enableMoEBlock: Bool?
+        var rmsNormEps: Float = 1e-6, finalLogitSoftcapping: Float = 30.0, globalPartialRotaryFactor: Float?
+        var slidingRopeTheta: Float?, fullRopeTheta: Float?, fullPartialRotaryFactor: Float?
+        var ropeParameters: [String: [String: RopeScalar]]?
+        var attentionKeqV = false
+        enum CodingKeys: String, CodingKey {
+            case hiddenSize = "hidden_size", numAttentionHeads = "num_attention_heads", headDim = "head_dim"
+            case globalHeadDim = "global_head_dim", numKeyValueHeads = "num_key_value_heads"
+            case numKvSharedLayers = "num_kv_shared_layers", hiddenSizePerLayerInput = "hidden_size_per_layer_input"
+            case slidingWindow = "sliding_window", slidingWindowPattern = "sliding_window_pattern"
+            case numGlobalKeyValueHeads = "num_global_key_value_heads", rmsNormEps = "rms_norm_eps"
+            case finalLogitSoftcapping = "final_logit_softcapping", attentionKeqV = "attention_k_eq_v"
+            case enableMoEBlock = "enable_moe_block", layerTypes = "layer_types"
+            case globalPartialRotaryFactor = "global_partial_rotary_factor", ropeParameters = "rope_parameters"
+            case slidingRopeTheta, fullRopeTheta, fullPartialRotaryFactor
+        }
+    }
+}

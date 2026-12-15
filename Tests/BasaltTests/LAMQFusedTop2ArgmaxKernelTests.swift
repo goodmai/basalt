@@ -84,8 +84,8 @@ private enum Top2TestOracle {
                 if lhs.score != rhs.score { return lhs.score > rhs.score }
                 return lhs.id < rhs.id
             }
-            let first = pairs.first ?? (-Float.infinity, UInt32.max)
-            let second = pairs.count > 1 ? pairs[1] : (-Float.infinity, UInt32.max)
+            let first: (score: Float, id: UInt32) = pairs.first ?? (-Float.infinity, UInt32.max)
+            let second: (score: Float, id: UInt32) = pairs.count > 1 ? pairs[1] : (-Float.infinity, UInt32.max)
             outScores.append([first.score, second.score])
             outIds.append([first.id, second.id])
         }
@@ -202,7 +202,7 @@ struct LAMQFusedTop2ArgmaxKernelTests {
         let b2 = Top2TestOracle.makeAffineBucket5Bit(rows: 27, inFeatures: k, groupSize: 32, seed: 502)
         let (wq4, sc4, zb4) = quantized(rawW[0 ..< 25].asType(.float16), groupSize: 64, bits: 4, mode: .affine)
         let b3 = LAMQVocabBucket.affine(
-            codes: wq4, scales: sc4, zeroBiases: zb4,
+            codes: wq4, scales: sc4, zeroBiases: try #require(zb4),
             layout: LAMQVocabBucketLayout(bits: 4, inFeatures: k, groupSize: 64)
         )
         let buckets = [b0, b1, b2, b3]
@@ -373,7 +373,7 @@ extension LAMQFusedTop2ArgmaxKernelTests {
         model.train(false)
         let qwen = try #require(model as? Qwen3Model)
         let lmHeadEntry = try #require(qwen.leafModules().flattened().first { $0.0 == "lm_head" }?.1 as? Linear)
-        let qHead = lmHeadEntry.toQuantized(groupSize: 64, bits: 4, mode: .affine)
+        let qHead = try #require(lmHeadEntry.toQuantized(groupSize: 64, bits: 4, mode: .affine) as? QuantizedLinear)
         let deqHead = dequantized(
             qHead.weight, scales: qHead.scales, biases: qHead.biases,
             groupSize: qHead.groupSize, bits: qHead.bits, mode: qHead.mode, dtype: .float32

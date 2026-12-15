@@ -171,7 +171,7 @@ package enum LAMQRowTrellis05Bit {
         let chunk = pairs.isMultiple(of: 128) ? 8 : (pairs.isMultiple(of: 64) ? 4 : 2)
         let blocks = slots * ((m + rowsPerHalfWarp - 1) / rowsPerHalfWarp)
         let ntg = max(1, min(maxThreadgroups, (blocks + 2 * simdgroups - 1) / (2 * simdgroups)))
-        let meta = MLXArray([UInt32(m), UInt32(slots), UInt32(div), UInt32(ntg)])
+        let meta = MLXArray([UInt32(m), UInt32(slots), UInt32(div), UInt32(ntg), 0, 0, 0, 0])
         return rtr0p5HalfWarpMatvecKernel(
             [flat.x, flat.codes, flat.scales, flat.lut, flat.expertIDs, meta],
             template: [
@@ -441,5 +441,5 @@ private let rtr0p5HalfWarpMatvecKernel = MLXFast.metalKernel(
     inputNames: ["x", "codes", "scales", "lut", "expert_ids", "meta"],
     outputNames: ["y"],
     source: rtr0p5HalfWarpMatvecSource,
-    header: "#include <metal_simdgroup>"
+    header: "#include <metal_simdgroup>\n"
 )

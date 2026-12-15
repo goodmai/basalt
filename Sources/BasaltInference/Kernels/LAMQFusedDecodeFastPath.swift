@@ -333,7 +333,9 @@ private extension LAMQFusedStage {
     }
 
     static func referenceMatmul(_ x: MLXArray, matrix: LAMQFusedMatrix) -> MLXArray {
-        let (lead, x2d) = (Array(x.shape.dropLast()), x.reshaped(-1, matrix.inFeatures))
+        let lead = Array(x.shape.dropLast())
+        guard matrix.inFeatures > 0, matrix.outFeatures > 0 else { return MLXArray.zeros(lead + [max(0, matrix.outFeatures)], dtype: .bfloat16) }
+        let x2d = x.reshaped(-1, matrix.inFeatures)
         var y: MLXArray
         switch matrix {
         case .dense(let w, _): y = matmul(x2d.asType(.float32), w.asType(.bfloat16).asType(.float32).T)
@@ -443,16 +445,6 @@ public struct LAMQFusedDecoderLayer {
 }
 
 public struct LAMQFusedGemma4Stack {
-    struct ConfigFields: Codable {
-        var hiddenSize = 1536, numAttentionHeads = 8, headDim = 256, globalHeadDim = 512, numKeyValueHeads = 1
-        var numKvSharedLayers = 20, hiddenSizePerLayerInput = 256, slidingWindow = 512, slidingWindowPattern = 5
-        var numGlobalKeyValueHeads: Int?
-        var rmsNormEps: Float = 1e-6, finalLogitSoftcapping: Float = 30.0, slidingRopeTheta: Float = 10000.0
-        var fullRopeTheta: Float = 1_000_000.0, fullPartialRotaryFactor: Float = 1.0
-        var attentionKeqV = false, enableMoEBlock = false
-        var layerTypes: [String] = []
-    }
-
     public let model: Gemma4TextModel
     public let layers: [LAMQFusedDecoderLayer]
     let config: ConfigFields
@@ -462,11 +454,11 @@ public struct LAMQFusedGemma4Stack {
     public static func from(model: Gemma4TextModel) -> LAMQFusedGemma4Stack? {
         guard let data = try? JSONEncoder().encode(model.model.config),
               let cfg = try? JSONDecoder().decode(ConfigFields.self, from: data),
-              !cfg.enableMoEBlock, !model.model.layers.isEmpty
+              !(cfg.enableMoEBlock ?? false), !model.model.layers.isEmpty
         else { return nil }
         let pat = max(1, cfg.slidingWindowPattern)
-        let types = cfg.layerTypes.count >= model.model.layers.count
-            ? cfg.layerTypes : (0 ..< model.model.layers.count).map { ($0 % pat == pat - 1) ? "full_attention" : "sliding_attention" }
+        let types = (cfg.layerTypes?.count ?? 0) >= model.model.layers.count
+            ? (cfg.layerTypes ?? []) : (0 ..< model.model.layers.count).map { ($0 % pat == pat - 1) ? "full_attention" : "sliding_attention" }
         let prevKVs = buildPreviousKVs(count: model.model.layers.count, sharedCount: cfg.numKvSharedLayers, types: types)
         var (built, prevLayer) = ([LAMQFusedDecoderLayer](), nil as Gemma4DecoderLayer?)
         for (idx, layer) in model.model.layers.enumerated() {
@@ -533,19 +525,26 @@ private extension LAMQFusedGemma4Stack {
         let useKeqV = cfg.attentionKeqV && !isSliding
         let qkvAfter = buildQKVAfterStage(prevLayer: prevLayer, qkvMats: qkvMats, inNorm: core.inNorm, eps: cfg.rmsNormEps)
         let plan = LAMQDecodeStagePlanner.planLayer(layerIndex: index, hasKV: kMat != nil, hasPLE: pleGateMat != nil && pleProjMat != nil, fusesPrecedingTail: qkvAfter != nil)
+        let sTheta = cfg.ropeParameters?["sliding_attention"]?["rope_theta"]?.floatValue ?? cfg.slidingRopeTheta ?? 10000.0
+        let fTheta = cfg.ropeParameters?["full_attention"]?["rope_theta"]?.floatValue ?? cfg.fullRopeTheta ?? 1_000_000.0
+        let fPartial = cfg.ropeParameters?["full_attention"]?["partial_rotary_factor"]?.floatValue ?? cfg.globalPartialRotaryFactor ?? cfg.fullPartialRotaryFactor ?? 0.25
         let rope = isSliding
-            ? initializeRope(dims: effHeadDim, base: cfg.slidingRopeTheta, traditional: false, scalingConfig: nil, maxPositionEmbeddings: nil)
-            : initializeRope(dims: effHeadDim, base: cfg.fullRopeTheta, traditional: false, scalingConfig: ["type": .string("proportional"), "partial_rotary_factor": .float(cfg.fullPartialRotaryFactor)], maxPositionEmbeddings: nil)
+            ? initializeRope(dims: effHeadDim, base: sTheta, traditional: false, scalingConfig: nil, maxPositionEmbeddings: nil)
+            : initializeRope(dims: effHeadDim, base: fTheta, traditional: false, scalingConfig: ["type": .string("proportional"), "partial_rotary_factor": .float(fPartial)], maxPositionEmbeddings: nil)
         return LAMQFusedDecoderLayer(
             plan: plan, qkvFirst: LAMQFusedStage(mode: .norm, matrices: qkvMats, wa: core.inNorm, eps: cfg.rmsNormEps),
-            qkvAfter: qkvAfter, oStage: LAMQFusedStage(mode: .plain, matrices: [core.o], eps: cfg.rmsNormEps),
+            oStage: LAMQFusedStage(mode: .plain, matrices: [core.o], eps: cfg.rmsNormEps),
             gateUp: LAMQFusedStage(mode: .resid(secondNorm: true, hasScale: false), matrices: [core.gate, core.up], wa: core.postAttnNorm, wb: core.preFFNNorm, eps: cfg.rmsNormEps),
             down: LAMQFusedStage(mode: .geglu, matrices: [core.down], eps: cfg.rmsNormEps),
+            qkvAfter: qkvAfter,
             pleGate: pleGateMat.map { LAMQFusedStage(mode: .resid(secondNorm: false, hasScale: false), matrices: [$0], wa: core.postFFNNorm, eps: cfg.rmsNormEps) },
             pleProj: pleProjMat.map { LAMQFusedStage(mode: .geglu, matrices: [$0], eps: cfg.rmsNormEps) },
-            qNormWeight: core.qNormW, kNormWeight: (mods["self_attn.k_norm"] as? RMSNorm)?.weight,
-            postFFNNormWeight: core.postFFNNorm, postPLENormWeight: (mods["post_per_layer_input_norm"] as? RMSNorm)?.weight,
-            layerScalar: params["layer_scalar"] ?? MLXArray.ones([1], dtype: .bfloat16), rope: rope,
+            qNormWeight: core.qNormW,
+            postFFNNormWeight: core.postFFNNorm,
+            layerScalar: params["layer_scalar"] ?? MLXArray.ones([1], dtype: .bfloat16),
+            kNormWeight: (mods["self_attn.k_norm"] as? RMSNorm)?.weight,
+            postPLENormWeight: (mods["post_per_layer_input_norm"] as? RMSNorm)?.weight,
+            rope: rope,
             numHeads: cfg.numAttentionHeads, numKVHeads: (useKeqV ? cfg.numGlobalKeyValueHeads : nil) ?? cfg.numKeyValueHeads,
             headDim: effHeadDim, eps: cfg.rmsNormEps, useKeqV: useKeqV
         )
