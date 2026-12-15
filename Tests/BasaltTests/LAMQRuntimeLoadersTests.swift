@@ -250,13 +250,22 @@ struct LAMQRuntimeLoadersTests {
 struct LAMQRuntimeE2EContainerTests {
     @Test("LAMQTurbo4NativeLoader builds executable Qwen35 container from synthetic pack")
     func turbo4LoadContainerRoundtrip() async throws {
-        let dir = FileManager.default.temporaryDirectory.appending(component: "lamq-turbo4-e2e-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let root = FileManager.default.temporaryDirectory.appending(component: "lamq-turbo4-e2e-\(UUID().uuidString)")
+        let snapshot = root.appending(component: "snapshots").appending(component: "rev1")
+        let blobs = root.appending(component: "blobs")
+        try FileManager.default.createDirectory(at: snapshot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: blobs, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
 
         let dims = LAMQLoaderTestFixtures.TinyQwen35Dims(hidden: 128, inter: 256, vocab: 32, attnHeads: 2, kvHeads: 1, headDim: 64)
-        try writeSyntheticTurbo4Bundle(to: dir, dims: dims)
-        let container = try #require(try await LAMQTurbo4NativeLoader.loadContainer(from: dir, tokenizerLoader: ByteTokenizerLoader()))
+        try writeSyntheticTurbo4Bundle(to: snapshot, dims: dims)
+        for name in ["weights.safetensors", "embed_tokens.safetensors"] {
+            let fileURL = snapshot.appending(component: name)
+            let blobURL = blobs.appending(component: UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())
+            try FileManager.default.moveItem(at: fileURL, to: blobURL)
+            try FileManager.default.createSymbolicLink(atPath: fileURL.path, withDestinationPath: "../../blobs/\(blobURL.lastPathComponent)")
+        }
+        let container = try #require(try await LAMQTurbo4NativeLoader.loadContainer(from: snapshot, tokenizerLoader: ByteTokenizerLoader()))
         try await LAMQLoaderTestFixtures.verifyForwardFinite(container, vocab: dims.vocab)
     }
 
