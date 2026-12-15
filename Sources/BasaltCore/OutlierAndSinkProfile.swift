@@ -16,6 +16,9 @@ public struct OutlierProfileRequest: Sendable, Codable, Equatable {
     public var deadNeuronThreshold: Double
     public var layers: [Int]?
     public var topDonorNeurons: Int
+    public var includeMigrationCompare: Bool
+    public var migrationAlpha: Double
+    public var migrationMethod: String?
 
     public init(
         prompts: [String],
@@ -29,6 +32,9 @@ public struct OutlierProfileRequest: Sendable, Codable, Equatable {
         self.deadNeuronThreshold = deadNeuronThreshold
         self.layers = layers
         self.topDonorNeurons = topDonorNeurons
+        self.includeMigrationCompare = false
+        self.migrationAlpha = 0.5
+        self.migrationMethod = nil
     }
 
     public init(from decoder: any Decoder) throws {
@@ -38,6 +44,9 @@ public struct OutlierProfileRequest: Sendable, Codable, Equatable {
         self.deadNeuronThreshold = try container.decodeIfPresent(Double.self, forKey: .deadNeuronThreshold) ?? 1e-3
         self.layers = try container.decodeIfPresent([Int].self, forKey: .layers)
         self.topDonorNeurons = try container.decodeIfPresent(Int.self, forKey: .topDonorNeurons) ?? 0
+        self.includeMigrationCompare = try container.decodeIfPresent(Bool.self, forKey: .includeMigrationCompare) ?? false
+        self.migrationAlpha = try container.decodeIfPresent(Double.self, forKey: .migrationAlpha) ?? 0.5
+        self.migrationMethod = try container.decodeIfPresent(String.self, forKey: .migrationMethod)
     }
 
     public func validate(layerCount: Int? = nil) throws(BasaltError) {
@@ -68,6 +77,7 @@ public struct OutlierProfileRequest: Sendable, Codable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case prompts, sinkTokenCount, deadNeuronThreshold, layers, topDonorNeurons
+        case includeMigrationCompare, migrationAlpha, migrationMethod
     }
 }
 
@@ -188,6 +198,7 @@ public struct OutlierProfileReport: Sendable, Codable, Equatable {
     public var maxCrestFactorLayer: Int?
     public var sensitiveLayers: [Int]
     public var layers: [LayerOutlierMetrics]
+    public var migrationComparison: OutlierMigrationComparison? = nil
 
     public init(
         promptCount: Int,

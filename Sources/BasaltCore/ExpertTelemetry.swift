@@ -58,6 +58,8 @@ public struct ExpertTelemetry: Codable, Sendable, Equatable {
     public var routingSteering: ExpertRouteSteering?
     public var routingSteeredSteps: Int?
     public var ramTierBytes: ByteCount?
+    public var tokenTraces: [TokenExpertRoutingTrace]? = nil
+    public var spatialFrames: [SpatialMoEFrame]? = nil
 
     public init(
         cache: ExpertCacheStats,
@@ -84,5 +86,40 @@ public struct ExpertTelemetry: Codable, Sendable, Equatable {
         case routingSteering = "routing_steering"
         case routingSteeredSteps = "routing_steered_steps"
         case ramTierBytes = "ram_tier_bytes"
+        case tokenTraces = "token_traces"
+        case spatialFrames = "spatial_frames"
     }
 }
+
+public struct FrontierTelemetryResponse: Sendable, Codable, Equatable {
+    public var loaded: Bool
+    public var modelId: String
+    public var servingSLO: ServingSLOSnapshot?
+    public var experts: ExpertTelemetry?
+    public var stateHealth: RecurrentStateHealthSnapshot?
+    public var reasoning: ReasoningTelemetrySnapshot?
+    public var reasoningMonitor: ReasoningMonitorTelemetry?
+
+    public init(
+        loaded: Bool,
+        modelId: String,
+        servingSLO: ServingSLOSnapshot? = nil,
+        experts: ExpertTelemetry? = nil,
+        stateHealth: RecurrentStateHealthSnapshot? = nil,
+        reasoning: ReasoningTelemetrySnapshot? = nil
+    ) {
+        self.loaded = loaded
+        self.modelId = modelId
+        self.servingSLO = servingSLO
+        self.experts = experts
+        self.stateHealth = stateHealth
+        self.reasoning = reasoning
+    }
+
+    public func withReasoningMonitor(_ monitor: ReasoningMonitorTelemetry?) -> FrontierTelemetryResponse {
+        var copy = self
+        copy.reasoningMonitor = monitor
+        return copy
+    }
+}
+

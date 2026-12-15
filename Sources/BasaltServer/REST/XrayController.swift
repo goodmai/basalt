@@ -3,38 +3,6 @@ import Foundation
 import HTTPTypes
 import Hummingbird
 
-public struct FrontierTelemetryResponse: Sendable, Codable {
-    public var loaded: Bool
-    public var modelId: String
-    public var servingSLO: ServingSLOSnapshot?
-    public var experts: ExpertTelemetry?
-    public var stateHealth: RecurrentStateHealthSnapshot?
-    public var reasoning: ReasoningTelemetrySnapshot?
-    public var reasoningMonitor: ReasoningMonitorTelemetry?
-
-    public init(
-        loaded: Bool,
-        modelId: String,
-        servingSLO: ServingSLOSnapshot? = nil,
-        experts: ExpertTelemetry? = nil,
-        stateHealth: RecurrentStateHealthSnapshot? = nil,
-        reasoning: ReasoningTelemetrySnapshot? = nil
-    ) {
-        self.loaded = loaded
-        self.modelId = modelId
-        self.servingSLO = servingSLO
-        self.experts = experts
-        self.stateHealth = stateHealth
-        self.reasoning = reasoning
-    }
-
-    public func withReasoningMonitor(_ monitor: ReasoningMonitorTelemetry?) -> FrontierTelemetryResponse {
-        var copy = self
-        copy.reasoningMonitor = monitor
-        return copy
-    }
-}
-
 struct XrayController: Sendable {
     static let interactionsBodyLimit = ExplainabilityLimits.interactionsBodyLimit
     let orchestrator: any ModelOrchestrating
@@ -66,6 +34,7 @@ struct XrayController: Sendable {
         group.post("/explain/survival", use: explainSurvival1202)
         group.post("/xray/faithfulness", use: faithfulness)
         group.post("/xray/vlm-attribution", use: vlmAttribution)
+        addWeightVizRoutes(to: group)
         group.get("/telemetry/frontier", use: frontierTelemetry)
     }
 
