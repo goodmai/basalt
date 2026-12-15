@@ -28,9 +28,33 @@ struct ExpertStreamingOptions: ParsableArguments {
 
     @Option(
         name: .customLong("expert-eviction-policy"),
-        help: "With --expert-streaming: expert cache eviction policy (frequency-decay-lru, lru, lfu, s3fifo)"
+        help: "With --expert-streaming: expert cache eviction policy (frequency-decay-lru, lru, lfu, s3fifo, sieve)"
     )
     var evictionPolicy: String?
+
+    @Option(
+        name: .customLong("expert-route-prior"),
+        help: "With --expert-streaming: additive logit prior biasing MoE routing toward resident experts"
+    )
+    var routePrior: Double?
+
+    @Option(
+        name: .customLong("expert-route-margin"),
+        help: "With --expert-streaming: max logit gap allowing cached experts to displace uncached ones"
+    )
+    var routeMargin: Double?
+
+    @Flag(
+        name: [.customLong("expert-psr"), .customLong("expert-prefetch-steered")],
+        help: "With --expert-streaming: enable deterministic Prefetch-Steered Routing (treat prefetched slots as cache-warm)"
+    )
+    var psr = false
+
+    @Option(
+        name: .customLong("expert-tail-skip"),
+        help: "With --expert-streaming: skip uncached tail experts whose router probability falls below threshold in (0, 0.5)"
+    )
+    var tailSkip: Double?
 
     @Flag(
         name: .customLong("no-wire-arena"),
@@ -40,19 +64,32 @@ struct ExpertStreamingOptions: ParsableArguments {
 
     var setting: ExpertStreaming? {
         let resolvedPolicy = evictionPolicy.flatMap { ExpertEvictionPolicy(rawValue: $0.lowercased()) } ?? .frequencyDecayLRU
-        return enabled && !disabled
-            ? ExpertStreaming(
-                cacheBytes: cacheGB.map { ByteCount(Int64($0 * 1_073_741_824)) },
-                wireArena: !noWireArena,
-                residentFraction: residentFraction,
-                evictionPolicy: resolvedPolicy)
-            : nil
+        let steering = ExpertRouteSteering(
+            routePrior: routePrior ?? 0,
+            routeMargin: routeMargin,
+            prefetchSteeredRouting: psr,
+            tailSkipThreshold: tailSkip
+        )
+        guard enabled, !disabled else { return nil }
+        var config = ExpertStreaming(
+            cacheBytes: cacheGB.map { ByteCount(Int64($0 * 1_073_741_824)) },
+            wireArena: !noWireArena,
+            residentFraction: residentFraction,
+            evictionPolicy: resolvedPolicy
+        )
+        config.routingSteering = steering
+        return config
     }
 
     func validate() throws {
         if enabled, disabled {
             throw ValidationError("--expert-streaming and --no-expert-streaming cannot be used together")
         }
+        try validateCapacityOptions()
+        try validateRoutingOptions()
+    }
+
+    private func validateCapacityOptions() throws {
         if let cacheGB {
             guard enabled, !disabled else { throw ValidationError("--expert-cache-gb needs --expert-streaming") }
             guard cacheGB > 0, cacheGB <= 65_536, cacheGB.isFinite else {
@@ -75,6 +112,23 @@ struct ExpertStreamingOptions: ParsableArguments {
                 let choices = ExpertEvictionPolicy.allCases.map(\.rawValue).joined(separator: ", ")
                 throw ValidationError("--expert-eviction-policy must be one of [\(choices)], got '\(evictionPolicy)'")
             }
+        }
+    }
+
+    private func validateRoutingOptions() throws {
+        if routePrior != nil || routeMargin != nil || psr || tailSkip != nil {
+            guard enabled, !disabled else {
+                throw ValidationError("--expert-route-prior/--expert-route-margin/--expert-psr/--expert-tail-skip need --expert-streaming")
+            }
+        }
+        let steering = ExpertRouteSteering(
+            routePrior: routePrior ?? 0,
+            routeMargin: routeMargin,
+            prefetchSteeredRouting: psr,
+            tailSkipThreshold: tailSkip
+        )
+        do { try steering.validate() } catch {
+            throw ValidationError(error.localizedDescription)
         }
     }
 }

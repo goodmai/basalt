@@ -29,6 +29,11 @@ extension ComposeFile.Walk {
         out.mtpDraftExperts = integer(field["mtp_draft_experts"], "\(path).mtp_draft_experts")
         out.expertStreaming = flag(field["expert_streaming"], "\(path).expert_streaming") ?? false
         out.expertCacheGB = number(field["expert_cache_gb"], "\(path).expert_cache_gb")
+        out.expertEvictionPolicy = text(field["expert_eviction_policy"], "\(path).expert_eviction_policy")
+        out.expertRoutePrior = number(field["expert_route_prior"], "\(path).expert_route_prior")
+        out.expertRouteMargin = number(field["expert_route_margin"], "\(path).expert_route_margin")
+        out.expertPsr = flag(field["expert_psr"], "\(path).expert_psr") ?? false
+        out.expertTailSkip = number(field["expert_tail_skip"], "\(path).expert_tail_skip")
         out.expertRoutingTelemetry = flag(field["expert_routing_telemetry"], "\(path).expert_routing_telemetry") ?? false
         out.kvHeadSplit = number(field["kv_head_split"], "\(path).kv_head_split")
         out.questTopK = integer(field["quest_top_k"], "\(path).quest_top_k")

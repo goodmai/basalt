@@ -54,6 +54,9 @@ public struct ExpertTelemetry: Codable, Sendable, Equatable {
     public var layers: [ExpertLayerRouting]
     public var placement: ExpertPlacementStats?
     public var budget: ExpertCacheBudgetPlan?
+    public var evictionPolicy: ExpertEvictionPolicy?
+    public var routingSteering: ExpertRouteSteering?
+    public var routingSteeredSteps: Int?
 
     public init(
         cache: ExpertCacheStats,
@@ -67,10 +70,16 @@ public struct ExpertTelemetry: Codable, Sendable, Equatable {
         self.layers = layers
         self.placement = placement
         self.budget = budget
+        self.evictionPolicy = nil
+        self.routingSteering = nil
+        self.routingSteeredSteps = nil
     }
 
     enum CodingKeys: String, CodingKey {
         case cache, layers, placement, budget
         case capacityBytes = "capacity_bytes"
+        case evictionPolicy = "eviction_policy"
+        case routingSteering = "routing_steering"
+        case routingSteeredSteps = "routing_steered_steps"
     }
 }

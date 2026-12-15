@@ -25,12 +25,14 @@ package enum GigaChat4Router {
 
     package static func route(
         logits: MLXArray,
+        selectionLogits: MLXArray? = nil,
         expertBias: MLXArray?,
         config: Config,
         expertMask: MLXArray? = nil
     ) -> FusedMoERouterOutput {
         let k = min(max(1, config.topK), max(1, logits.dim(-1)))
-        if config.scoringFunc == "softmax",
+        if selectionLogits == nil,
+           config.scoringFunc == "softmax",
            expertBias == nil,
            expertMask == nil,
            config.nGroup <= 1 || config.nGroup <= config.topkGroup,
@@ -42,26 +44,48 @@ package enum GigaChat4Router {
         }
         let z = logits.asType(.float32)
         var safeZ = MLX.where(isNaN(z), MLXArray(-Float.infinity, dtype: .float32), z)
+        let sel = (selectionLogits ?? logits).asType(.float32)
+        let safeSel = MLX.where(isNaN(sel), MLXArray(-Float.infinity, dtype: .float32), sel)
         if config.scoringFunc == "softmax" {
             if let expertMask {
                 safeZ = MLX.where(expertMask .> 0, safeZ, MLXArray(-Float.infinity, dtype: .float32))
             }
             let scores = FusedMoERouterKernel.safeSoftmax(safeZ)
-            return selectTopK(scores: scores, expertBias: expertBias, config: config, k: k, expertMask: expertMask)
+            let choiceScores = selectionLogits == nil ? nil : FusedMoERouterKernel.safeSoftmax(safeSel)
+            return selectTopK(
+                scores: scores,
+                choiceScores: choiceScores,
+                expertBias: expertBias,
+                config: config,
+                k: k,
+                expertMask: expertMask
+            )
         }
         let scores = sigmoid(safeZ)
-        return selectTopK(scores: scores, expertBias: expertBias, config: config, k: k, expertMask: expertMask)
+        let choiceScores = selectionLogits == nil ? nil : sigmoid(safeSel)
+        return selectTopK(
+            scores: scores,
+            choiceScores: choiceScores,
+            expertBias: expertBias,
+            config: config,
+            k: k,
+            expertMask: expertMask
+        )
     }
 
     private static func selectTopK(
         scores rawScores: MLXArray,
+        choiceScores: MLXArray? = nil,
         expertBias: MLXArray?,
         config: Config,
         k: Int,
         expertMask: MLXArray?
     ) -> FusedMoERouterOutput {
         var scores = rawScores
-        var choice = expertBias.map { scores + sanitizedBias($0) } ?? scores
+        var choice = choiceScores ?? rawScores
+        if let expertBias {
+            choice = choice + sanitizedBias(expertBias)
+        }
         if let expertMask {
             let keep = expertMask .> 0
             scores = MLX.where(keep, scores, MLXArray(Float(0), dtype: .float32))
@@ -101,6 +125,7 @@ package enum GigaChat4Router {
 
 package final class GigaChat4MoEGate: Module {
     let routerConfig: GigaChat4Router.Config
+    package var cacheSteeringHook: (() -> (mask: MLXArray, steering: ExpertRouteSteering)?)?
 
     @ParameterInfo(key: "weight") var weight: MLXArray
     @ParameterInfo(key: "e_score_correction_bias") var eScoreCorrectionBias: MLXArray?
@@ -118,10 +143,16 @@ package final class GigaChat4MoEGate: Module {
         layerIdx: Int = 0,
         probe: (any ForwardProbe)? = nil
     ) -> FusedMoERouterOutput {
-        let logits = matmul(x.asType(.float32), weight.asType(.float32).T)
-        probe?.routerLogits(layer: layerIdx, logits)
+        let rawLogits = matmul(x.asType(.float32), weight.asType(.float32).T)
+        probe?.routerLogits(layer: layerIdx, rawLogits)
+        let steeredLogits = cacheSteeringHook?().flatMap {
+            $0.steering.isActive
+                ? CacheAwareLogitTransform.apply(rawLogits: rawLogits, warmMask: $0.mask, steering: $0.steering)
+                : nil
+        }
         let routed = GigaChat4Router.route(
-            logits: logits,
+            logits: rawLogits,
+            selectionLogits: steeredLogits,
             expertBias: eScoreCorrectionBias,
             config: routerConfig,
             expertMask: probe?.expertMask(layer: layerIdx)

@@ -84,8 +84,8 @@ struct ModuleSlots: ~Copyable {
     var slotGlobalScales: [Float]
     private var _positions: UniqueArray<Int>
 
-    init(layout: ExpertLayout, slots: Int) throws(BasaltError) {
-        table = ExpertSlotTable(slots: slots)
+    init(layout: ExpertLayout, slots: Int, evictionPolicy: ExpertEvictionPolicy = .frequencyDecayLRU) throws(BasaltError) {
+        table = ExpertSlotTable(slots: slots, evictionPolicy: evictionPolicy)
         var initialPositions = UniqueArray<Int>()
         initialPositions.reserveCapacity(layout.numExperts)
         for _ in 0 ..< layout.numExperts { initialPositions.append(0) }
@@ -212,7 +212,7 @@ final class LayerState {
 
 final class ExpertStore {
     let layouts: [ExpertLayout]
-    fileprivate let files: [FileHandle]
+    let files: [FileHandle]
     var modules: UniqueArray<ModuleSlots>
     let groups: [LayerState]
     private let groupOfModule: [Int]
@@ -227,8 +227,12 @@ final class ExpertStore {
     var issuedPackRequests = 0
     var macaqShared: [Int: MACaQSharedArrays] = [:]
     var gpuSlotMaps = GPUSlotMapBank()
+    var cacheMaskBank = CacheAwareMaskBank()
     var optimisticTracker = OptimisticWindowTracker()
     var routing = ExpertRouting()
+    var evictionPolicy: ExpertEvictionPolicy = .frequencyDecayLRU
+    var routingSteering = ExpertRouteSteering()
+    var routingSteeredSteps = 0
     var pendingSlotReads: [Int: MLXArray] = [:]
     var hasPendingOptimisticReads = false
     private(set) var capacity: ByteCount
@@ -251,17 +255,22 @@ final class ExpertStore {
         synchronizeAllSlotWrites()
         capacity = newCapacity
         budgetPlan = budget
-        modules = try Self.makeModules(layouts: layouts, capacity: newCapacity)
+        modules = try Self.makeModules(layouts: layouts, capacity: newCapacity, evictionPolicy: evictionPolicy)
         gpuSlotMaps.invalidateAll()
+        cacheMaskBank.invalidateAll()
         optimisticTracker.reset()
     }
 
-    private static func makeModules(layouts: [ExpertLayout], capacity: ByteCount) throws(BasaltError) -> UniqueArray<ModuleSlots> {
+    private static func makeModules(
+        layouts: [ExpertLayout],
+        capacity: ByteCount,
+        evictionPolicy: ExpertEvictionPolicy = .frequencyDecayLRU
+    ) throws(BasaltError) -> UniqueArray<ModuleSlots> {
         let perExpert = layouts.reduce(ByteCount.zero) { $0 + $1.expertBytes }
         let slots = perExpert > .zero ? min(layouts.map(\.numExperts).min() ?? 0, Int(capacity.rawValue / perExpert.rawValue)) : 0
         var builtModules = UniqueArray<ModuleSlots>()
         builtModules.reserveCapacity(layouts.count)
-        for layout in layouts { builtModules.append(try ModuleSlots(layout: layout, slots: slots)) }
+        for layout in layouts { builtModules.append(try ModuleSlots(layout: layout, slots: slots, evictionPolicy: evictionPolicy)) }
         return builtModules
     }
 
@@ -506,26 +515,6 @@ extension ExpertStore {
         }
         let gs = layout.globalScales.map { table in MLXArray(ids.map { table[$0] }, [ids.count]).asType(.float32) }
         return ExpertArrays(weight: parts[0]!, scales: parts[1], biases: parts[2], bias: parts[3], globalScale: gs, preScale: parts[4], levels: parts[5], codebook: parts[6])
-    }
-
-    func readBias(module: Int) -> MLXArray? {
-        let layout = layouts[module]
-        guard let tensor = layout.bias, layout.numExperts > 0, tensor.expertBytes > 0 else { return nil }
-        let totalBytes = layout.numExperts * tensor.expertBytes
-        let padded = SlotBuffer.padded(totalBytes)
-        let pointer = UnsafeMutableRawPointer.allocate(byteCount: padded, alignment: SlotBuffer.page)
-        let loadRequests = (0 ..< layout.numExperts).map { id -> ExpertReader.Request in
-            let loc = tensor.location(expert: id)
-            return ExpertReader.Request(
-                descriptor: files[loc.file].fileDescriptor,
-                offset: loc.offset,
-                destination: pointer + id * tensor.expertBytes,
-                count: tensor.expertBytes)
-        }
-        stats.bytesRead += ByteCount(Int64(totalBytes))
-        ExpertReader.read(loadRequests)
-        let flat = MLXArray(rawPointer: pointer, [padded], dtype: .uint8) { pointer.deallocate() }
-        return flat[0 ..< totalBytes].view(dtype: tensor.dtype).reshaped([layout.numExperts] + tensor.shape)
     }
 }
 

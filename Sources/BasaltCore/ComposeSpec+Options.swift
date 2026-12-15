@@ -24,6 +24,11 @@ extension ComposeSpec {
         public var mtpDraftExperts: Int?
         public var expertStreaming = false
         public var expertCacheGB: Double?
+        public var expertEvictionPolicy: String?
+        public var expertRoutePrior: Double?
+        public var expertRouteMargin: Double?
+        public var expertPsr = false
+        public var expertTailSkip: Double?
         public var expertRoutingTelemetry = false
         public var kvHeadSplit: Double?
         public var questTopK: Int?
@@ -96,7 +101,32 @@ extension ComposeSpec {
         if let k = experimental.mtpDraftExperts, k < 1 {
             issues.append(Issue("experimental.mtp_draft_experts", "must be at least 1"))
         }
+        appendExpertRoutingIssues(into: &issues)
         return issues
+    }
+
+    private func appendExpertRoutingIssues(into issues: inout [Issue]) {
+        if let policy = experimental.expertEvictionPolicy,
+           ExpertEvictionPolicy(rawValue: policy.lowercased()) == nil {
+            issues.append(Issue("experimental.expert_eviction_policy", "must be one of \(ExpertEvictionPolicy.allCases.map(\.rawValue).joined(separator: ", "))"))
+        }
+        let hasRoutingTuning = experimental.expertEvictionPolicy != nil
+            || experimental.expertRoutePrior != nil
+            || experimental.expertRouteMargin != nil
+            || experimental.expertPsr
+            || experimental.expertTailSkip != nil
+        if hasRoutingTuning && !experimental.expertStreaming {
+            issues.append(Issue("experimental.expert_streaming", "expert eviction/routing options need experimental.expert_streaming: true"))
+        }
+        let steering = ExpertRouteSteering(
+            routePrior: experimental.expertRoutePrior ?? 0,
+            routeMargin: experimental.expertRouteMargin,
+            prefetchSteeredRouting: experimental.expertPsr,
+            tailSkipThreshold: experimental.expertTailSkip
+        )
+        do { try steering.validate() } catch {
+            issues.append(Issue("experimental.expert_route_prior", error.localizedDescription))
+        }
     }
 
     var imageTokenBudgetIssues: [Issue] {
@@ -147,6 +177,7 @@ extension ComposeSpec {
             (experimental.samplers, "--experimental-samplers"),
             (experimental.mtpDraftHead, "--experimental-mtp-draft-head"),
             (experimental.expertStreaming, "--experimental-expert-streaming"),
+            (experimental.expertPsr, "--expert-psr"),
             (experimental.expertRoutingTelemetry, "--expert-routing-telemetry"),
             (mcp.enabled, "--mcp"),
             (mcp.rest, "--rest"),
@@ -165,6 +196,10 @@ extension ComposeSpec {
             arguments += ["--experimental-reasoning-repetition-penalty", String(penalty)]
         }
         if let cacheGB = experimental.expertCacheGB { arguments += ["--expert-cache-gb", String(cacheGB)] }
+        if let policy = experimental.expertEvictionPolicy { arguments += ["--expert-eviction-policy", policy] }
+        if let prior = experimental.expertRoutePrior { arguments += ["--expert-route-prior", String(prior)] }
+        if let margin = experimental.expertRouteMargin { arguments += ["--expert-route-margin", String(margin)] }
+        if let tailSkip = experimental.expertTailSkip { arguments += ["--expert-tail-skip", String(tailSkip)] }
         if let split = experimental.kvHeadSplit { arguments += ["--kv-head-split", String(split)] }
         if let topK = experimental.questTopK { arguments += ["--quest-top-k", String(topK)] }
         if let factor = experimental.ropeYarn { arguments += ["--rope-yarn", String(factor)] }
@@ -210,7 +245,13 @@ extension ComposeSpec {
             (experimental.mtpDraftExperts != next.experimental.mtpDraftExperts, "experimental.mtp_draft_experts is bound to the engine configuration at start"),
             (experimental.reasoningLoopThreshold != next.experimental.reasoningLoopThreshold, "experimental.reasoning_loop_threshold is bound to the engine configuration at start"),
             (experimental.reasoningRepetitionPenalty != next.experimental.reasoningRepetitionPenalty, "experimental.reasoning_repetition_penalty is bound to the engine configuration at start"),
-            (experimental.expertStreaming != next.experimental.expertStreaming || experimental.expertCacheGB != next.experimental.expertCacheGB,
+            (experimental.expertStreaming != next.experimental.expertStreaming
+                || experimental.expertCacheGB != next.experimental.expertCacheGB
+                || experimental.expertEvictionPolicy != next.experimental.expertEvictionPolicy
+                || experimental.expertRoutePrior != next.experimental.expertRoutePrior
+                || experimental.expertRouteMargin != next.experimental.expertRouteMargin
+                || experimental.expertPsr != next.experimental.expertPsr
+                || experimental.expertTailSkip != next.experimental.expertTailSkip,
              "experimental.expert_streaming is bound to the engine configuration at start"),
             (experimental.expertRoutingTelemetry != next.experimental.expertRoutingTelemetry,
              "experimental.expert_routing_telemetry is bound to the model load at start"),

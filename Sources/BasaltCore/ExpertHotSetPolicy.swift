@@ -232,7 +232,7 @@ extension ExpertHotSetPolicy {
 
     public mutating func warmStart(from profile: ExpertRoutingProfile, layer: Int) -> StepDecision { warmStart(from: profile.rankedExpertIDs(forLayer: layer).map { ExpertKey(layer: layer, expert: $0) }) }
 
-    private static func deduplicated(_ keys: [ExpertKey]) -> [ExpertKey] {
+    static func deduplicated(_ keys: [ExpertKey]) -> [ExpertKey] {
         var seen: Set<ExpertKey> = [], unique: [ExpertKey] = []
         unique.reserveCapacity(keys.count)
         for key in keys where seen.insert(key).inserted { unique.append(key) }
