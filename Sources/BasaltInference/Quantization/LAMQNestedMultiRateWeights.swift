@@ -28,7 +28,7 @@ package struct LAMQNestedQuantConfig: Sendable, Equatable {
     }
 }
 
-package struct LAMQNestedPackedWeight: Sendable {
+package struct LAMQNestedPackedWeight {
     package let bitPlanes: MLXArray
     package let scales: MLXArray
     package let columns: Int
@@ -86,9 +86,7 @@ package struct LAMQNestedPackedWeight: Sendable {
 
     package func dequantize(bits: Int = 4, dtype: DType = .float32) throws(BasaltError) -> MLXArray {
         if Device.defaultDevice() == .gpu && dtype == .float64 {
-            return try Device.withDefaultDevice(.cpu) {
-                try dequantize(bits: bits, dtype: dtype)
-            }
+            return try runOnCPU { try dequantize(bits: bits, dtype: dtype) }
         }
         let rotated = try dequantizeRotated(bits: bits)
         guard let seed = rhtSeed else {
@@ -102,9 +100,7 @@ package struct LAMQNestedPackedWeight: Sendable {
 
     package func linearForward(x: MLXArray, bits: Int = 4) throws(BasaltError) -> MLXArray {
         if Device.defaultDevice() == .gpu && (x.dtype == .float64 || bias?.dtype == .float64) {
-            return try Device.withDefaultDevice(.cpu) {
-                try linearForward(x: x, bits: bits)
-            }
+            return try runOnCPU { try linearForward(x: x, bits: bits) }
         }
         guard bitPlanes.ndim == 3, x.ndim >= 1, x.dim(-1) == columns else {
             throw .invalidRequestStructure(details: "nested: linearForward shape mismatch for x \(x.shape) and columns \(columns)")
@@ -125,6 +121,13 @@ package struct LAMQNestedPackedWeight: Sendable {
             y = y + bias.asType(.float32)
         }
         return y.asType(x.dtype)
+    }
+
+    private func runOnCPU(_ body: () throws -> MLXArray) throws(BasaltError) -> MLXArray {
+        let result = Device.withDefaultDevice(.cpu) { () -> Result<MLXArray, BasaltError> in
+            do { return .success(try body()) } catch let err as BasaltError { return .failure(err) } catch { return .failure(.invalidRequestStructure(details: "\(error)")) }
+        }
+        return try result.get()
     }
 }
 

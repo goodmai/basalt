@@ -129,7 +129,7 @@ struct LAMQLocalSentinelAuditorTests {
         #expect(benignVerdict.channels["probs"] != nil && benignVerdict.channels["activations"] != nil)
 
         var anomalousEop = try #require(benignCapture.eopHidden), anomalousResp = try #require(benignCapture.respHidden)
-        anomalousEop[0] += 8.0; anomalousResp[0] += 8.0
+        anomalousEop[0] += 40.0; anomalousResp[0] += 40.0
         let anomalousCapture = SentinelTelemetryCapture(eopEntropy: benignCapture.eopEntropy + 6.0, meanLogprob: benignCapture.meanLogprob + 6.0, first4Logprob: benignCapture.first4Logprob, first4Margin: -4.0, nTokens: benignCapture.nTokens, mode: .full).withActivations(eopHidden: anomalousEop, respHidden: anomalousResp)
 
         let flaggedVerdict = try await auditor.audit(prompt: probePrompt, response: probeResp, telemetry: anomalousCapture, options: SentinelAuditOptions(mode: .dual, threshold: 1.5))

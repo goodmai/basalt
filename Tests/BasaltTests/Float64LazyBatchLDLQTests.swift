@@ -224,15 +224,17 @@ private struct TestSplitMix64 {
 }
 
 private extension Float64LazyBatchLDLQTests {
-    func expectInvalidRequest(_ body: () throws(BasaltError) -> Void) {
+    func expectInvalidRequest(_ body: () throws -> Void) {
         do {
             try body()
             Issue.record("Expected BasaltError.invalidRequestStructure")
-        } catch {
+        } catch let error as BasaltError {
             guard case .invalidRequestStructure = error else {
                 Issue.record("Unexpected BasaltError case: \(error)")
                 return
             }
+        } catch {
+            Issue.record("Unexpected error: \(error)")
         }
     }
 

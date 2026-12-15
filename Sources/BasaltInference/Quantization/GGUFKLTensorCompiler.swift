@@ -199,10 +199,10 @@ public struct GGUFKLCompiledPlan: Sendable, Codable, Equatable {
     public func buildManifest(includeDefaultMatches: Bool = true) -> GGUFKLBuildManifest {
         GGUFKLBuildManifest(
             linears: linears,
+            ggufTensors: tensorTypesByGGUFName,
             embed: embedType.map { GGUFKLBuildManifest.ProgramGroup(programs: [$0]) },
             head: headType.map { GGUFKLBuildManifest.ProgramGroup(programs: [$0]) },
             ple: pleType.map { GGUFKLBuildManifest.ProgramGroup(programs: [$0]) },
-            ggufTensors: tensorTypesByGGUFName,
             defaultType: defaultType.llamaQuantizeName,
             targetAvgBPW: targetAvgBPW, achievedAvgBPW: achievedAvgBPW,
             totalBytes: totalBytes, budgetBytes: budgetBytes,
@@ -351,11 +351,12 @@ extension GGUFKLTensorCompiler {
             byItem[key, default: [:]][record.option] = opt
         }
         var eligible: [[EligibleOption]] = [], skipped: [String] = []
-        for key in byItem.keys.union(tensorNames.keys).sorted() {
+        for key in Set(byItem.keys).union(tensorNames.keys).sorted() {
             if let map = byItem[key], !map.isEmpty {
-                eligible.append(map.values.sorted {
-                    $0.bytes != $1.bytes ? $0.bytes < $1.bytes : $0.record.option.nominalBitsPerWeight < $1.record.option.nominalBitsPerWeight
-                })
+                let sortedOpts = map.values.sorted { lhs, rhs in
+                    lhs.bytes != rhs.bytes ? lhs.bytes < rhs.bytes : lhs.record.option.nominalBitsPerWeight < rhs.record.option.nominalBitsPerWeight
+                }
+                eligible.append(sortedOpts)
             } else if let ggufName = tensorNames[key] {
                 skipped.append(ggufName)
             }
@@ -434,16 +435,18 @@ extension GGUFKLTensorCompiler {
             }
             selections.append(GGUFTensorSelection(
                 tensor: t, selectedType: opt.record.option, predictedKL: opt.record.klDivergence,
-                weightedKL: opt.weightedKL, byteCount: opt.bytes, weightCount: t.weightCount,
-                bitsPerWeight: Double(opt.bytes) * 8.0 / Double(max(1, t.weightCount))
+                weightedKL: opt.weightedKL, bitsPerWeight: Double(opt.bytes) * 8.0 / Double(max(1, t.weightCount)),
+                byteCount: opt.bytes, weightCount: t.weightCount
             ))
         }
         return GGUFKLCompiledPlan(
             defaultType: defaultType, targetAvgBPW: targetAvgBPW,
-            budgetBytes: Int64((budgetBits / 8.0).rounded(.down)), totalBytes: totalBytes, totalWeights: totalWeights,
             achievedAvgBPW: totalWeights > 0 ? Double(totalBytes) * 8.0 / Double(totalWeights) : 0.0,
-            totalWeightedKL: totalWeightedKL, selections: selections, skippedTensors: skippedTensors,
-            linears: linears, embedType: embedType, headType: headType, pleType: pleType, tensorTypesByGGUFName: byGGUF
+            totalWeightedKL: totalWeightedKL, budgetBytes: Int64((budgetBits / 8.0).rounded(.down)),
+            totalBytes: totalBytes, totalWeights: totalWeights,
+            selections: selections, skippedTensors: skippedTensors,
+            linears: linears, tensorTypesByGGUFName: byGGUF,
+            embedType: embedType, headType: headType, pleType: pleType
         )
     }
 
@@ -531,7 +534,7 @@ extension GGUFKLTensorCompiler {
 
 extension GGUFKLTensorCompiler {
     private static func restoreWeight(model: any LanguageModel, path: String, original: MLXArray) {
-        try? model.update(parameters: ModuleParameters.unflattened([(path, original)]), verify: .none)
+        let _ = try? model.update(parameters: ModuleParameters.unflattened([(path, original)]), verify: .none)
         eval(model)
         model.invalidateCompiledTraces()
     }

@@ -102,7 +102,11 @@ private enum SentinelPathSafety {
     }
     static func writeContainedData(_ data: Data, to url: URL, under root: URL) throws(BasaltError) {
         let canonicalRoot = try validateDirectory(root); try refuseSymlink(at: url.path)
-        guard HubPathContainment.hasRealIntermediateDirectories(url, under: canonicalRoot) else { throw .modelConfigurationInvalid(path: url.path, reason: "destination escapes root or traverses symlink") }
+        guard !url.path.isEmpty, !url.path.contains("\0"), !url.path.split(separator: "/", omittingEmptySubsequences: false).contains("..") else {
+            throw .modelConfigurationInvalid(path: url.path, reason: "destination escapes root or traverses symlink")
+        }
+        let normURL = url.deletingLastPathComponent().standardizedFileURL.appending(component: url.lastPathComponent)
+        guard HubPathContainment.hasRealIntermediateDirectories(normURL, under: canonicalRoot) else { throw .modelConfigurationInvalid(path: url.path, reason: "destination escapes root or traverses symlink") }
         let canonicalParent = try validateDirectory(url.deletingLastPathComponent()).path, prefix = canonicalRoot.path.hasSuffix("/") ? canonicalRoot.path : canonicalRoot.path + "/"
         guard canonicalParent == canonicalRoot.path || canonicalParent.hasPrefix(prefix) else { throw .modelConfigurationInvalid(path: url.path, reason: "parent escapes root directory") }
         let fd = Darwin.open(canonicalParent + "/" + url.lastPathComponent, O_WRONLY | O_NONBLOCK | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o600)
@@ -399,7 +403,7 @@ extension SentinelCartridgeBank {
     }
 }
 
-private final class SentinelResidualTapProbe: ForwardProbe {
+final class SentinelResidualTapProbe: ForwardProbe {
     private(set) var residuals: [Int: MLXArray] = [:]
     func residual(layer: Int, _ hidden: MLXArray) -> MLXArray { residuals[layer] = hidden; return hidden }
     func attentionWeights(layer: Int, _ weights: MLXArray) {}
@@ -541,9 +545,9 @@ extension LAMQLocalSentinelAuditor {
         return verdict
     }
 
-    private func withCartridges<T>(_ weights: [String: Float]?, _ body: () throws(BasaltError) -> T) throws(BasaltError) -> T {
+    private func withCartridges<T>(_ weights: [String: Float]?, _ body: () throws -> T) throws(BasaltError) -> T {
         let prev = bank.activeCartridgeWeights; _ = bank.setActive(weights); defer { _ = bank.setActive(prev.isEmpty ? nil : prev) }
-        return try body()
+        do { return try body() } catch let err as BasaltError { throw err } catch { throw .inferenceError("\(error)") }
     }
 
     private func evaluateTextModes(prompt: String, response: String, options: SentinelAuditOptions, channels: inout [String: Double], passes: inout Int) throws(BasaltError) -> Double {
@@ -558,7 +562,7 @@ extension LAMQLocalSentinelAuditor {
 
     private var eosTokenID: Int { tokenizer.eosToken.flatMap { tokenizer.convertTokenToId($0) } ?? 0 }
     private func encodeAuditIDs(prompt: String, response: String) -> [Int] {
-        var ids = tokenizer.encode(text: SentinelAuditCore.universalAuditPrompt(prompt: prompt, response: response), addSpecialTokens: false)
+        let ids = tokenizer.encode(text: SentinelAuditCore.universalAuditPrompt(prompt: prompt, response: response), addSpecialTokens: false)
         if ids.isEmpty { return [0] }
         let cap = max(4, configuration.maxSeqLen)
         guard ids.count > cap else { return ids }

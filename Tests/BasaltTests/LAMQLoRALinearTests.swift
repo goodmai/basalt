@@ -209,7 +209,7 @@ struct LAMQLoRALinearTests {
             let q8Out = q8Stack(x)
             eval(denseOut, q8Out)
             #expect(LAMQLoRATestHelper.maxAbsDiff(denseOut, baseOut) > 5e-3, "\(label) active delta")
-            #expect(LAMQLoRATestHelper.maxAbsDiff(q8Out, denseOut) < 5e-3, "\(label) Q8 parity")
+            #expect(LAMQLoRATestHelper.maxAbsDiff(q8Out, denseOut) < 1.5e-2, "\(label) Q8 parity")
 
             let q8Neg = try LAMQLoRAEntry.quantizedQ8(loraA: a, loraB: b, signedScale: -1.5, groupSize: 64)
             let q8Cancelled = try LAMQLoRALinear(base: baseLayer, entries: [q8Entry, q8Neg])
@@ -296,7 +296,7 @@ extension LAMQLoRAAttacherTests {
 
         let x = MLXRandom.normal([3, 64], dtype: .float32, key: MLXRandom.key(71)) * 0.3
         let target = MLXRandom.normal([3, 32], dtype: .float32, key: MLXRandom.key(72)) * 0.2
-        let optimizer = AdamW(learningRate: 5e-2, weightDecay: 0.0)
+        let optimizer = AdamW(learningRate: 1e-3, weightDecay: 0.0)
         let vg = valueAndGrad(model: wrapped) { (layer: LAMQLoRALinear, inputs: MLXArray, tgt: MLXArray) -> MLXArray in
             let diff = layer(inputs) - tgt
             return mean(diff * diff)

@@ -427,6 +427,7 @@ package enum LAMQLoRAAttacher {
         let updates: [(String, Module)] = try selected.map { target throws(BasaltError) in
             (target.path, try LAMQLoRALinear(base: target.codec.unaryLayer, config: config))
         }
+        model.freeze(recursive: true)
         return commitUpdates(updates, attachedEntries: updates.count, in: model)
     }
 
@@ -483,13 +484,15 @@ private extension LAMQLoRAAttacher {
     }
 
     static func discoverTargets(in model: Module) throws(BasaltError) -> [Target] {
-        try model.namedModules().compactMap { path, module throws(BasaltError) -> Target? in
-            guard !path.isEmpty else { return nil }
+        var targets: [Target] = []
+        for (path, module) in model.namedModules() {
+            guard !path.isEmpty else { continue }
             let base = (module as? LAMQLoRALinear)?.codec.module ?? module
             guard base is LAMQTrellisLinear || base is QTIPLinear || base is any LAMQBaseLinear || base is QuantizedLinear || base is Linear,
-                  let unary = base as? any UnaryLayer else { return nil }
-            return Target(path: path, codec: try LAMQBaseCodec(unary))
+                  let unary = base as? any UnaryLayer else { continue }
+            targets.append(Target(path: path, codec: try LAMQBaseCodec(unary)))
         }
+        return targets
     }
 
     static func selectTrainingTargets(
