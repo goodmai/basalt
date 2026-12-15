@@ -19,7 +19,7 @@ package struct PHOTONDecodeBoostTokenIterator: TokenIteratorProtocol {
     private let parallelMode: PHOTONParallelL0Mode
     private let isPlainGreedy: Bool
     private let decodingMode: PHOTONDecodingMode
-    private var pendingToken: Int?
+    private var pendingTokenArray: MLXArray?
     private var queuedTokens: [Int] = []
     private var queuedIndex = 0
     private var finished = false
@@ -98,17 +98,19 @@ package struct PHOTONDecodeBoostTokenIterator: TokenIteratorProtocol {
                 if tokenCount % 256 == 0 { Memory.clearCache() }
                 return token
             }
-            guard let current = pendingToken else {
+            guard let currentArray = pendingTokenArray else {
                 finished = true
                 return nil
             }
             tokenCount += 1
             if let maxTokens, tokenCount >= maxTokens {
-                pendingToken = nil
+                let current = Int(currentArray.item(Int32.self))
+                pendingTokenArray = nil
                 finished = true
+                if tokenCount % 256 == 0 { Memory.clearCache() }
                 return current
             }
-            advanceAfterEmitting(current)
+            let current = emitAndAdvance(currentArray)
             if tokenCount % 256 == 0 { Memory.clearCache() }
             return current
         }
@@ -123,61 +125,68 @@ extension PHOTONDecodeBoostTokenIterator {
         case .tokens(let remaining):
             let batched = remaining.batchedForForward
             let logits = model.forward(batched.tokens, cache: cache, mode: decodingMode)
-            eval(logits)
-            pendingToken = sampleFullVocabularyToken(logits: logits)
+            let tokenArray = sampleFullVocabularyTokenArray(logits: logits)
+            eval(tokenArray)
+            pendingTokenArray = tokenArray
         case .logits(let result):
             state = result.state
-            eval(result.logits)
-            pendingToken = sampleFullVocabularyToken(logits: result.logits)
+            let tokenArray = sampleFullVocabularyTokenArray(logits: result.logits)
+            eval(tokenArray)
+            pendingTokenArray = tokenArray
         }
     }
 
-    private mutating func sampleFullVocabularyToken(logits: MLXArray) -> Int {
+    private mutating func sampleFullVocabularyTokenArray(logits: MLXArray) -> MLXArray {
         let last = logits[0..., -1, 0...]
         let processed = processor?.process(logits: last) ?? last
         let token = sampler.sample(logits: processed)
         processor?.didSample(token: token)
-        eval(token)
-        return Int(token.item(Int32.self))
+        return token
     }
 
-    private mutating func sampleStepToken(hidden: MLXArray) -> Int {
+    private mutating func sampleStepTokenArray(hidden: MLXArray) -> MLXArray {
         let logits = model.projectBoostedLogits(hidden, useShortlist: useShortlist)
         let last = logits[0..., -1, 0...]
         let processed = processor?.process(logits: last) ?? last
         let sampledLocal = sampler.sample(logits: processed)
         let globalToken = (useShortlist ? model.decodeBoostRuntime?.shortlist?.mapShortlistIDsToGlobal(sampledLocal) : nil) ?? sampledLocal
         processor?.didSample(token: globalToken)
-        eval(globalToken)
-        return Int(globalToken.item(Int32.self))
+        return globalToken
     }
 
-    private mutating func advanceAfterEmitting(_ emittedToken: Int) {
+    private mutating func emitAndAdvance(_ currentArray: MLXArray) -> Int {
         let chunkSize = model.configuration.chunkFactors[0]
         let atChunkStart = (levelCaches.first?.offset ?? 0) % chunkSize == 0
         if chunkSize >= 2 && atChunkStart {
             if parallelMode == .verify && isPlainGreedy {
+                let emittedToken = Int(currentArray.item(Int32.self))
                 let result = model.decodeParallelL0ChunkVerify(
                     token0: emittedToken, caches: levelCaches, mode: decodingMode, useShortlist: useShortlist
                 )
                 queuedTokens = result.emitted
                 queuedIndex = 0
-                pendingToken = result.nextPendingToken
-                return
+                pendingTokenArray = MLXArray([Int32(result.nextPendingToken)])
+                return emittedToken
             }
             if parallelMode == .direct && processor == nil {
+                let emittedToken = Int(currentArray.item(Int32.self))
                 let result = model.decodeParallelL0ChunkDirect(
                     token0: emittedToken, caches: levelCaches, mode: decodingMode, useShortlist: useShortlist
                 )
                 queuedTokens = result.emitted
                 queuedIndex = 0
-                pendingToken = result.nextPendingToken
-                return
+                pendingTokenArray = MLXArray([Int32(result.nextPendingToken)])
+                return emittedToken
             }
         }
         queuedTokens = []
         queuedIndex = 0
-        let hidden = model.forwardSingleStepHidden(token: emittedToken, caches: levelCaches, mode: decodingMode)
-        pendingToken = sampleStepToken(hidden: hidden)
+        let hidden = model.forwardSingleStepHidden(
+            tokenArray: currentArray, caches: levelCaches, mode: decodingMode
+        )
+        let nextArray = sampleStepTokenArray(hidden: hidden)
+        asyncEval(nextArray)
+        pendingTokenArray = nextArray
+        return Int(currentArray.item(Int32.self))
     }
 }

@@ -225,4 +225,52 @@ struct PHOTONDecodeHypothesesTests {
             _ = try ServeCommand.parse(["--photon-lm-head-shortlist", "0"])
         }
     }
+
+    @Test("Split-prefix HybridPrefixSnapshot preserves lower encoder chunk state and matches uncached logits")
+    func splitPrefixPrefillMatchesUncached() throws {
+        let model = try Self.makeTinyPHOTON(decodingMode: .recGen)
+        let promptTokens: [Int32] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        let prompt = MLXArray(promptTokens).reshaped(1, -1)
+
+        let uncachedCaches = try model.newCache(parameters: nil)
+        let uncachedPrepared = try model.prepare(
+            LMInput(tokens: prompt[0, 0...]), cache: uncachedCaches, state: nil, prefill: PrefillParameters())
+        let uncachedLogits: MLXArray
+        switch uncachedPrepared {
+        case .logits(let out): uncachedLogits = out.logits
+        case .tokens(let rest): uncachedLogits = model(rest.batchedForForward, cache: uncachedCaches, state: nil).logits
+        }
+        eval(uncachedLogits)
+
+        let splitCaches = try model.newCache(parameters: nil)
+        let promptCache = PromptCache(splitCaches)
+        let boundary = 8
+        let plan = CachedPrompt(reuse: nil, cuts: [boundary], boundary: boundary)
+        let head = try HybridPrefixSnapshot.prefillHead(
+            prompt[0, 0...], into: promptCache, plan: plan, model: model, prefill: PrefillParameters())
+        let keptLevels = try #require(head.kept).layers.compactMap { $0 as? PHOTONLevelCache }
+        #expect(keptLevels.first?.encoderReleased == false)
+        #expect(keptLevels.first?.offset == boundary)
+
+        let tailInput = LMInput(tokens: prompt[0..., boundary...])
+        let tailPrepared = try model.prepare(
+            tailInput, cache: promptCache.layers, state: head.state, prefill: PrefillParameters())
+        let splitLogits: MLXArray
+        switch tailPrepared {
+        case .logits(let out): splitLogits = out.logits
+        case .tokens(let rest): splitLogits = model(rest.batchedForForward, cache: promptCache.layers, state: head.state).logits
+        }
+        eval(splitLogits)
+
+        let uLast = uncachedLogits[0, -1, 0...].asType(.float32)
+        let sLast = splitLogits[0, -1, 0...].asType(.float32)
+        eval(uLast, sLast)
+        let diff = MLX.max(MLX.abs(uLast - sLast)).item(Float.self)
+        #expect(diff < 1e-4)
+
+        let frontier = RecurrentStateInspector.inspect(promptCache.layers)
+        #expect(frontier.saturatedLayerCount == 0)
+        #expect(frontier.totalNonFiniteCount == 0)
+        #expect(frontier.recurrentLayerCount == 0)
+    }
 }

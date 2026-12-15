@@ -32,6 +32,7 @@ extension PromptCache {
             (copy as? AliceAIKDACache)?.offset = count
             (copy as? Qwen4GDNCache)?.offset = count
             (copy as? Qwen4QSACache)?.offset = count
+            (copy as? PHOTONLevelCache)?.offset = count
             if let dsa = copy as? DSALatentKVCache, dsa.offset > count {
                 dsa.trim(dsa.offset - count)
             }
@@ -79,25 +80,27 @@ enum HybridPrefixSnapshot {
         var headPrefill = prefill
         headPrefill.lastRowLogitsOnly = true
         func advance(_ range: Range<Int>) throws -> PromptCache {
-            let first = range.lowerBound == 0
-            let slice = LMInput(text: LMInput.Text(tokens: prompt[.ellipsis, range]), image: first ? media?.image : nil, audio: first ? media?.audio : nil)
-            let prepared: PrepareResult
-            if let scratch = plan.prefillScratch {
-                prepared = try scratch.prepare(
-                    model: model, input: slice, cache: cache.layers, state: &state, prefill: headPrefill)
-            } else {
-                prepared = try model.prepare(slice, cache: cache.layers, state: state, prefill: headPrefill)
-            }
-            switch prepared {
-            case .tokens(let rest):
-                if rest.tokens.size > 0 {
-                    state = model(rest.batchedForForward, cache: cache.layers, state: state).state ?? state
+            try PHOTONModel.deferringLowerEncoderRelease {
+                let first = range.lowerBound == 0
+                let slice = LMInput(text: LMInput.Text(tokens: prompt[.ellipsis, range]), image: first ? media?.image : nil, audio: first ? media?.audio : nil)
+                let prepared: PrepareResult
+                if let scratch = plan.prefillScratch {
+                    prepared = try scratch.prepare(
+                        model: model, input: slice, cache: cache.layers, state: &state, prefill: headPrefill)
+                } else {
+                    prepared = try model.prepare(slice, cache: cache.layers, state: state, prefill: headPrefill)
                 }
-            case .logits(let output):
-                state = output.state ?? state
+                switch prepared {
+                case .tokens(let rest):
+                    if rest.tokens.size > 0 {
+                        state = model(rest.batchedForForward, cache: cache.layers, state: state).state ?? state
+                    }
+                case .logits(let output):
+                    state = output.state ?? state
+                }
+                eval(cache.layers.flatMap { $0.innerState() })
+                return cache.snapshot(at: range.upperBound, state: state, alreadyEvaluated: true)
             }
-            eval(cache.layers.flatMap { $0.innerState() })
-            return cache.snapshot(at: range.upperBound, state: state, alreadyEvaluated: true)
         }
         var start = reused
         var anchors: [PromptCache] = []

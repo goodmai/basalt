@@ -78,8 +78,14 @@ public final class PHOTONModel: Module, LLMModel, KVCacheDimensionProvider {
         }
     }
 
+    @TaskLocal package static var deferLowerEncoderRelease = false
+
+    package static func deferringLowerEncoderRelease<T>(_ body: () throws -> T) rethrows -> T {
+        try $deferLowerEncoderRelease.withValue(true, operation: body)
+    }
+
     public func releaseLowerEncoderCaches(in cache: [any KVCache]) {
-        guard configuration.levels > 1 else { return }
+        guard !Self.deferLowerEncoderRelease, configuration.levels > 1 else { return }
         for idx in 0 ..< (configuration.levels - 1) {
             (cache[idx] as? PHOTONLevelCache)?.releaseEncoderState()
         }

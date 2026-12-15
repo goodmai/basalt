@@ -435,7 +435,7 @@ extension LAMQPackReader {
         return tensors
     }
 
-    private static func makeMLXArray(from slice: Data, spec: OpGraphTensorSpec) -> MLXArray {
+    package static func makeMLXArray(from slice: Data, spec: OpGraphTensorSpec) -> MLXArray {
         let shape = spec.shape
         let raw = slice.bytes
         let count = spec.nbytes / spec.dtype.byteWidth

@@ -268,7 +268,7 @@ extension Qwen35MoEUnfusedLoader {
 }
 
 extension Qwen35MoEUnfusedLoader {
-    fileprivate static func buildModelConfiguration(
+    package static func buildModelConfiguration(
         directory: URL,
         base: BaseConfiguration,
         model: any LanguageModel

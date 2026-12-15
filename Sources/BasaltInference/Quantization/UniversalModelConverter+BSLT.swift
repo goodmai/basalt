@@ -33,7 +33,7 @@ extension UniversalModelConverter {
         let tlvs = buildBSLTTLVs(stagedDir: stagedDir, sourceURL: sourceURL, configData: configData, request: request)
         let bsltURL = try prepareBSLTDestination(from: stagedDir, to: outputURL)
         _ = try BSLTWriter.write(to: bsltURL, tlvs: tlvs, tensors: tensorInputs, quantDescriptors: quantDescriptors)
-        let fileSize = (try? FileManager.default.attributesOfItem(atPath: bsltURL.path)[.size] as? Int64) ?? innerResult.bytesAfter
+        let fileSize = (try? FileManager.default.attributesOfItem(atPath: bsltURL.resolvingSymlinksInPath().path)[.size] as? Int64) ?? innerResult.bytesAfter
         var out = ModelConversionResult(
             outputId: innerResult.outputId,
             bytesBefore: innerResult.bytesBefore,

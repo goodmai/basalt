@@ -23,7 +23,7 @@ extension UniversalSourceReader {
         }
         let manifest = mapping.manifest
         mapping.close()
-        let attrs = try? FileManager.default.attributesOfItem(atPath: bsltURL.path)
+        let attrs = try? FileManager.default.attributesOfItem(atPath: bsltURL.resolvingSymlinksInPath().path)
         let bytes = (attrs?[.size] as? Int64) ?? Int64(manifest.header.payloadBaseOffset + manifest.header.payloadTotalBytes + manifest.header.trailerBytes)
         let cfgData = loadBSLTConfigData(source: url, manifest: manifest)
         let inner = detectBSLTInnerFormat(cfgData: cfgData, manifest: manifest, source: url, bytes: bytes)

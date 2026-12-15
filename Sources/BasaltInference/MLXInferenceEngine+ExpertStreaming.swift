@@ -163,6 +163,14 @@ extension MLXInferenceEngine {
             logger.info("Edge0 pack: \(directory.lastPathComponent) runs group-latent MoE experts with SSD-resident PLE")
             return edge0
         }
+        if let turbo4 = try await LAMQTurbo4NativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
+            logger.info("LAMQ Turbo4 weights: \(directory.lastPathComponent) runs RHT+4bit Metal quantizedMatmul kernels")
+            return turbo4
+        }
+        if let opGraph = try await LAMQOpGraphNativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
+            logger.info("LAMQ OpGraph weights: \(directory.lastPathComponent) runs trellis SRAM Metal kernels")
+            return opGraph
+        }
         if let w4a8 = try await StaticW4A8NativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
             logger.info("Static W4A8 weights: \(directory.lastPathComponent) runs static FP8 activation + affine weight Metal kernels")
             return w4a8
