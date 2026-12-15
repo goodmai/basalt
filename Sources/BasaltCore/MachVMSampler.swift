@@ -11,6 +11,8 @@ public struct MachVMSnapshot: Sendable, Codable, Equatable {
     public var compressions: UInt64 = 0
     public var decompressions: UInt64 = 0
     public var internalBytes: UInt64 = 0
+    public var swapUsedBytes: UInt64 = 0
+    public var swapTotalBytes: UInt64 = 0
 
     public init(
         swapins: UInt64 = 0,
@@ -36,6 +38,13 @@ public struct MachVMSnapshot: Sendable, Codable, Equatable {
         return copy
     }
 
+    public func withSwap(usedBytes: UInt64, totalBytes: UInt64 = 0) -> MachVMSnapshot {
+        var copy = self
+        copy.swapUsedBytes = usedBytes
+        copy.swapTotalBytes = totalBytes
+        return copy
+    }
+
     public var compressorBytes: UInt64 {
         let (total, overflow) = compressorPageCount.multipliedReportingOverflow(by: max(1, pageSizeBytes))
         return overflow ? UInt64.max : total
@@ -48,6 +57,23 @@ public struct MachVMSnapshot: Sendable, Codable, Equatable {
         case physFootprintBytes = "phys_footprint_bytes"
         case compressedBytes = "compressed_bytes"
         case internalBytes = "internal_bytes"
+        case swapUsedBytes = "swap_used_bytes"
+        case swapTotalBytes = "swap_total_bytes"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        swapins = try c.decodeIfPresent(UInt64.self, forKey: .swapins) ?? 0
+        swapouts = try c.decodeIfPresent(UInt64.self, forKey: .swapouts) ?? 0
+        compressorPageCount = try c.decodeIfPresent(UInt64.self, forKey: .compressorPageCount) ?? 0
+        pageSizeBytes = max(1, try c.decodeIfPresent(UInt64.self, forKey: .pageSizeBytes) ?? 16_384)
+        physFootprintBytes = try c.decodeIfPresent(UInt64.self, forKey: .physFootprintBytes) ?? 0
+        compressedBytes = try c.decodeIfPresent(UInt64.self, forKey: .compressedBytes) ?? 0
+        compressions = try c.decodeIfPresent(UInt64.self, forKey: .compressions) ?? 0
+        decompressions = try c.decodeIfPresent(UInt64.self, forKey: .decompressions) ?? 0
+        internalBytes = try c.decodeIfPresent(UInt64.self, forKey: .internalBytes) ?? 0
+        swapUsedBytes = try c.decodeIfPresent(UInt64.self, forKey: .swapUsedBytes) ?? 0
+        swapTotalBytes = try c.decodeIfPresent(UInt64.self, forKey: .swapTotalBytes) ?? 0
     }
 }
 
@@ -74,6 +100,7 @@ public struct MachVMSampler: Sendable {
     public func sampleChecked() throws(MachVMSamplerError) -> MachVMSnapshot {
         let vmStats = try readHostVMStatistics()
         let taskVM = try readTaskVMInfo()
+        let swap = MacOSMemoryReconciler.readSwapUsage()
         let pageSize = UInt64(max(1, Int(getpagesize())))
         return MachVMSnapshot(
             swapins: vmStats.swapins,
@@ -86,6 +113,9 @@ public struct MachVMSampler: Sendable {
             compressions: vmStats.compressions,
             decompressions: vmStats.decompressions,
             internalBytes: taskVM.internal
+        ).withSwap(
+            usedBytes: swap?.usedBytes ?? 0,
+            totalBytes: swap?.totalBytes ?? 0
         )
     }
 

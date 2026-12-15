@@ -66,7 +66,11 @@ public struct ExpertArenaHost: Sendable, Equatable, Codable {
             wiredPages: Int64(vmStats.wire_count),
             compressedPages: Int64(vmStats.compressor_page_count)
         )
-        return reclaimableBytes(totalRAM: totalRAM, pageSize: Int64(getpagesize()), pages: pages)
+        return MacOSMemoryReconciler.reconcileLiveHost(totalRAM: totalRAM, pageSize: Int64(getpagesize()), pages: pages)
+    }
+
+    public static func reconciledReclaimableBytes(_ input: MemoryReconciliationInput) -> MemoryReconciliationResult {
+        MacOSMemoryReconciler.reconcile(input)
     }
 
     public static func reclaimableBytes(totalRAM: Int64, pageSize: Int64, pages: VMPageCounts) -> Int64 {
