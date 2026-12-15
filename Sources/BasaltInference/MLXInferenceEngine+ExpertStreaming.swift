@@ -22,13 +22,17 @@ extension MLXInferenceEngine {
             let profileSaved = expertProfiles.saved || keeperSaved
             return await container.performEvaluating(nonSendable: ()) { context, _ in
                 if let store = ExpertStreamingLoader.store(in: context.model) {
-                    return ExpertTelemetry(
+                    var report = ExpertTelemetry(
                         cache: store.stats,
                         capacityBytes: store.capacity.rawValue,
                         layers: store.routing.layers(expertCounts: store.expertCountsByLayer),
                         placement: store.placementStats(profileSaved: profileSaved),
                         budget: store.budgetPlan
                     )
+                    report.evictionPolicy = store.evictionPolicy
+                    report.routingSteering = store.routingSteering.isActive ? store.routingSteering : nil
+                    report.routingSteeredSteps = store.routingSteeredSteps > 0 ? store.routingSteeredSteps : nil
+                    return report
                 }
                 return ResidentExpertRoutingTap.store(in: context.model)?.snapshot()
             }

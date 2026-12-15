@@ -301,6 +301,7 @@ public enum ExpertStreamingLoader {
             try installed.applyEvictionPolicy(streaming.evictionPolicy)
             installed.applyWiredArenaIfEligible(host: postHost, wireArena: streaming.wireArena)
             installed.attachRouters(in: $0.model)
+            try installed.applyRoutingSteering(streaming.routingSteering, in: $0.model)
         }
     }
 }

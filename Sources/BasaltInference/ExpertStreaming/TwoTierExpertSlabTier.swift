@@ -137,14 +137,36 @@ extension ExpertStore {
     }
 
     func applyEvictionPolicy(_ policy: ExpertEvictionPolicy) throws(BasaltError) {
-        guard policy != .frequencyDecayLRU else { return }
+        guard evictionPolicy != policy else { return }
+        evictionPolicy = policy
         drainAllInFlight()
         for index in 0 ..< modules.count {
             let cap = modules[index].table.capacity
             modules[index].table = ExpertSlotTable(slots: cap, evictionPolicy: policy)
         }
         gpuSlotMaps.invalidateAll()
+        cacheMaskBank.invalidateAll()
         optimisticTracker.reset()
+    }
+
+    func readBias(module: Int) -> MLXArray? {
+        let layout = layouts[module]
+        guard let tensor = layout.bias, layout.numExperts > 0, tensor.expertBytes > 0 else { return nil }
+        let totalBytes = layout.numExperts * tensor.expertBytes
+        let padded = SlotBuffer.padded(totalBytes)
+        let pointer = UnsafeMutableRawPointer.allocate(byteCount: padded, alignment: SlotBuffer.page)
+        let loadRequests = (0 ..< layout.numExperts).map { id -> ExpertReader.Request in
+            let loc = tensor.location(expert: id)
+            return ExpertReader.Request(
+                descriptor: files[loc.file].fileDescriptor,
+                offset: loc.offset,
+                destination: pointer + id * tensor.expertBytes,
+                count: tensor.expertBytes)
+        }
+        stats.bytesRead += ByteCount(Int64(totalBytes))
+        ExpertReader.read(loadRequests)
+        let flat = MLXArray(rawPointer: pointer, [padded], dtype: .uint8) { pointer.deallocate() }
+        return flat[0 ..< totalBytes].view(dtype: tensor.dtype).reshaped([layout.numExperts] + tensor.shape)
     }
 }
 

@@ -7,6 +7,7 @@ public struct ExpertStreaming: Sendable, Equatable {
     public var residentFraction: Double?
     public var ramTierBytes: ByteCount?
     public var evictionPolicy: ExpertEvictionPolicy
+    public var routingSteering: ExpertRouteSteering
 
     public init(
         cacheBytes: ByteCount? = nil,
@@ -22,6 +23,7 @@ public struct ExpertStreaming: Sendable, Equatable {
         self.residentFraction = residentFraction.map(MoEFitToMemoryCalculator.clampFraction)
         self.ramTierBytes = ramTierBytes.map { max(.zero, $0) }
         self.evictionPolicy = evictionPolicy
+        self.routingSteering = ExpertRouteSteering()
     }
 
     public static func isDisabledByEnvironment(

@@ -5,6 +5,7 @@ public enum ExpertEvictionPolicy: String, Sendable, Codable, Equatable, CaseIter
     case lru
     case lfu
     case s3fifo
+    case sieve
 }
 
 public struct MoEFitToMemoryCalculator: Sendable, Equatable {
