@@ -1,27 +1,23 @@
+import BasaltCore
 import Foundation
 import MLX
 
 enum NestedBitPlaneMSL {
-    static let rht128Header = """
-        #include <metal_simdgroup>
-        #include <metal_math>
-        #define NESTED_LOG2E 1.4426950408889634f
+    static let rht128Header = BasaltMetalPrelude.header(
+        features: [.simdgroup, .math, .templatedLoads, .nanMath],
+        extra: """
+        #define NESTED_LOG2E BASALT_LOG2E
         #define NESTED_RHT128_M0 0xc8c7c6f6u
         #define NESTED_RHT128_M1 0x22a48a8bu
         #define NESTED_RHT128_M2 0x2e85fe47u
         #define NESTED_RHT128_M3 0x41b92d24u
-
-        template <typename P> inline uint nested_load_u32(P ptr, ulong idx) { return uint(ptr[idx]); }
-        template <typename P> inline int nested_load_i32(P ptr, ulong idx) { return int(ptr[idx]); }
-        template <typename P> inline float nested_load_f32(P ptr, ulong idx) { return float(ptr[idx]); }
-        template <typename P> inline float4 nested_load_f32x4(P ptr, ulong base_idx) {
-            return float4(float(ptr[base_idx]), float(ptr[base_idx + 1ul]), float(ptr[base_idx + 2ul]), float(ptr[base_idx + 3ul]));
-        }
-        template <typename P> inline uint4 nested_load_u32x4(P ptr, ulong base_idx) {
-            return uint4(uint(ptr[base_idx]), uint(ptr[base_idx + 1ul]), uint(ptr[base_idx + 2ul]), uint(ptr[base_idx + 3ul]));
-        }
-        inline bool nested_is_nan(float x) { return (as_type<uint>(x) & 0x7FFFFFFFu) > 0x7F800000u; }
-        inline bool nested_is_finite(float x) { return (as_type<uint>(x) & 0x7F800000u) != 0x7F800000u; }
+        #define nested_load_u32 basalt_load_u32
+        #define nested_load_i32 basalt_load_i32
+        #define nested_load_f32 basalt_load_f32
+        #define nested_load_f32x4 basalt_load_f32x4
+        #define nested_load_u32x4 basalt_load_u32x4
+        #define nested_is_nan basalt_is_nan
+        #define nested_is_finite basalt_is_finite
 
         inline float4 h128_vec(float4 v, uint lane) {
             const float a0 = v.x + v.y, b0 = v.x - v.y, a1 = v.z + v.w, b1 = v.z - v.w;
@@ -42,7 +38,8 @@ enum NestedBitPlaneMSL {
             return h128_vec(v * s, lane) * s;
         }
         inline float4 nested_irht128_vec(float4 v, uint lane) { return nested_rht128_vec(v, lane); }
-        """ + "\n"
+        """
+    )
 
     static let companderHeader = """
         constant float NESTED4_BOUNDS[15] = {

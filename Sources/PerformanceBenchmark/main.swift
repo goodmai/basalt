@@ -148,6 +148,9 @@ struct Benchmark: AsyncParsableCommand {
     @Flag(name: .customLong("allow-busy-ci"), help: "Allow --metal-kernels while CI Runner.Worker is active")
     var allowBusyCI: Bool = false
 
+    @Option(name: .customLong("ab-rounds"), help: "Run alternating A/B rounds gated on ThermalLevel")
+    var abRounds: Int?
+
     func run() async throws {
         if metalKernels { return try runMetalKernelBench() }
         if metalJson != nil || compare != nil {
@@ -170,6 +173,11 @@ struct Benchmark: AsyncParsableCommand {
         print(" done\n")
 
         if let plan { return try await runFaeScaling(orchestrator, plan: plan) }
+
+        if let abRounds {
+            try await runAlternatingAB(orchestrator, rounds: abRounds)
+            return
+        }
 
         if degradationTest {
             try await runDegradationTest(orchestrator: orchestrator)
@@ -286,6 +294,9 @@ extension Benchmark {
         }
         if let ropeYarn, !(ropeYarn.isFinite && ropeYarn > 1 && ropeYarn <= 64) {
             throw ValidationError("--rope-yarn takes a factor in (1, 64]")
+        }
+        if let abRounds, abRounds < 1 {
+            throw ValidationError("--ab-rounds must be at least 1")
         }
         try validateReasoningControls()
     }

@@ -180,12 +180,19 @@ extension ExpertStore {
         if !overlapSiblings {
             let loadRequests = diskLoads.flatMap { requests(module: $0.module, $0.loads) }
             ExpertReader.read(loadRequests)
+            stats.reqBytesExposed += ByteCount(loadRequests.reduce(Int64(0)) { $0 + Int64($1.count) })
             return
         }
         let entryRequests = filteredEntry.isEmpty ? [] : requests(module: module, filteredEntry)
-        if !entryRequests.isEmpty { ExpertReader.read(entryRequests) }
+        if !entryRequests.isEmpty {
+            ExpertReader.read(entryRequests)
+            stats.reqBytesExposed += ByteCount(entryRequests.reduce(Int64(0)) { $0 + Int64($1.count) })
+        }
         let siblingRequests = filteredSiblings.flatMap { requests(module: $0.module, $0.loads) }
-        if !siblingRequests.isEmpty { state.inFlight = ExpertReader.InFlight(siblingRequests) }
+        if !siblingRequests.isEmpty {
+            stats.reqBytesHidden += ByteCount(siblingRequests.reduce(Int64(0)) { $0 + Int64($1.count) })
+            state.inFlight = ExpertReader.InFlight(siblingRequests)
+        }
     }
 
     func shouldRunNextLayerPrediction(next: LayerState) -> Bool {

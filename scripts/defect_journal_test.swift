@@ -68,7 +68,7 @@ for stage in stages {
 
 let rulesAll = try runCLI(["rules", "--json"])
 let rulesDecoded = (try? JSONSerialization.jsonObject(with: Data(rulesAll.stdout.utf8)) as? [[String: Any]]) ?? []
-expect(rulesAll.status == 0 && rulesDecoded.count == 18, "rules count == 18", rulesAll.stderr)
+expect(rulesAll.status == 0 && rulesDecoded.count == 23, "rules count == 23", rulesAll.stderr)
 
 let ruleDJ3 = try runCLI(["rules", "--id", "DJ-3", "--json"])
 expect(ruleDJ3.status == 0 && ruleDJ3.stdout.contains("resolvingSymlinksInPath"), "rules filter DJ-3")
@@ -94,6 +94,18 @@ let ruleDJ17 = try runCLI(["rules", "--id", "DJ-17", "--json"])
 expect(ruleDJ17.status == 0 && ruleDJ17.stdout.contains("withBasaltForwardProbe"), "rules filter DJ-17")
 let ruleDJ18 = try runCLI(["rules", "--id", "DJ-18", "--json"])
 expect(ruleDJ18.status == 0 && ruleDJ18.stdout.contains("Conv2d"), "rules filter DJ-18")
+let checklistCR = try runCLI(["checklist", "--stage", "all", "--json"])
+expect(
+    checklistCR.status == 0
+        && checklistCR.stdout.contains("#617")
+        && checklistCR.stdout.contains("#586")
+        && checklistCR.stdout.contains("#614")
+        && checklistCR.stdout.contains("#604")
+        && checklistCR.stdout.contains("#609")
+        && checklistCR.stdout.contains("#581/#582")
+        && checklistCR.stdout.contains("#421/#591"),
+    "checklist includes 7 Magnitude rules"
+)
 
 let tempRoot = FileManager.default.temporaryDirectory.appending(path: "defect-journal-test-\(UUID().uuidString)")
 try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
@@ -211,6 +223,9 @@ struct BadAdapter {
     }
     func metalReciprocal() -> String {
         "basalt_quant_e2m1(v, 1.0f / sc)"
+    }
+    func blindGGUF(_ meta: [String: Int]) -> Int? {
+        meta["general.file_type"]
     }
 }
 """.write(to: badAdapter, atomically: true, encoding: .utf8)
@@ -363,7 +378,7 @@ expect(
         && badScan.stdout.contains("dj14-unscrubbed-process-env") && badScan.stdout.contains("dj15-ordered-json-unique-keys")
         && badScan.stdout.contains("dj15-silent-encode-empty-data") && badScan.stdout.contains("dj16-open-without-nonblock")
         && badScan.stdout.contains("dj17-wrong-forward-probe") && badScan.stdout.contains("dj17-shared-parameter-alias")
-        && badScan.stdout.contains("dj18-metal-e8m0-reciprocal"),
+        && badScan.stdout.contains("dj18-metal-e8m0-reciprocal") && badScan.stdout.contains("dj2-blind-gguf-file-type"),
     "scan catches DJ-1..18 violations and all DJ-11..18 scanners",
     badScan.stdout
 )

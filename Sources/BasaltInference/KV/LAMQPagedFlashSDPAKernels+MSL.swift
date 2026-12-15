@@ -1,44 +1,19 @@
+import BasaltCore
 import MLX
 
 enum LAMQPagedFlashSDPAMSL {
-    static let header = """
-        #include <metal_simdgroup>
-        #include <metal_simdgroup_matrix>
-        #include <metal_math>
-
-        constant float LAMQ_LOG2E = 1.4426950408889634f;
-
-        inline bool lamq_is_nan(float x) {
-            return (as_type<uint>(x) & 0x7FFFFFFFu) > 0x7F800000u;
-        }
-
-        inline float lamq_nan_max(float a, float b) {
-            return (lamq_is_nan(a) || lamq_is_nan(b)) ? NAN : max(a, b);
-        }
-
-        inline float lamq_safe_div(float num, float den) {
-            return precise::divide(num, den);
-        }
-
-        inline float lamq_safe_tanh(float x) {
-            if (lamq_is_nan(x)) { return NAN; }
-            if (x >= 20.0f) { return 1.0f; }
-            if (x <= -20.0f) { return -1.0f; }
-            return metal::tanh(x);
-        }
-
-        inline float lamq_softcap(float score, float cap) {
-            return cap * lamq_safe_tanh(lamq_safe_div(score, cap));
-        }
-
-        template <typename P>
-        inline uint lamq_load_u32(P ptr, ulong idx) { return uint(ptr[idx]); }
-
-        template <typename P>
-        inline int lamq_load_i32(P ptr, ulong idx) { return int(ptr[idx]); }
-
-        template <typename P>
-        inline float lamq_load_f32(P ptr, ulong idx) { return float(ptr[idx]); }
+    static let header = BasaltMetalPrelude.header(
+        features: [.simdgroup, .simdgroupMatrix, .math, .templatedLoads, .nanMath, .softcapMath],
+        extra: """
+        #define LAMQ_LOG2E BASALT_LOG2E
+        #define lamq_is_nan basalt_is_nan
+        #define lamq_nan_max basalt_nan_max
+        #define lamq_safe_div basalt_safe_div
+        #define lamq_safe_tanh basalt_safe_tanh
+        #define lamq_softcap basalt_softcap
+        #define lamq_load_u32 basalt_load_u32
+        #define lamq_load_i32 basalt_load_i32
+        #define lamq_load_f32 basalt_load_f32
 
         template <typename PKV, typename PSC>
         inline float lamq_dequant_kv(
@@ -73,7 +48,8 @@ enum LAMQPagedFlashSDPAMSL {
             const ulong head_off = (pt * 2ul + kv_plane) * ulong(n_kv_heads) + ulong(kvh);
             return lamq_dequant_kv(kv_pool, kv_scales, head_off, col, head_dim, n_groups, group_size, kv_mode);
         }
-        """ + "\n"
+        """
+    )
 
     static let splitKDirectKernel = MLXFast.metalKernel(
         name: "lamq_paged_splitk_direct",

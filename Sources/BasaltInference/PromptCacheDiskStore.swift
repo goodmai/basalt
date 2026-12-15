@@ -213,7 +213,8 @@ extension PromptCacheDiskStore {
             in: entries(), fingerprint: fingerprint, namespace: namespace, of: prompt, longerThan: stored, maxBytes: maxBytes)
     }
 
-    func load(_ entry: PromptCacheDiskEntry, layout: [String]) throws -> PromptCache {
+    func load(_ entry: PromptCacheDiskEntry, layout: [String], faults: FaultPlan? = nil) throws -> PromptCache {
+        try faults?.check(.diskRestore)
         let snapshot = try loadPromptCacheSnapshot(url: url(entry.name))
         guard PromptCacheDiskManifest.matches(snapshot: snapshot.metadata, entry) else {
             throw PromptCacheDiskError.unusable("metadata changed after the header was read")
@@ -283,7 +284,7 @@ extension PromptCacheDiskStore {
 
     @discardableResult
     mutating func store(
-        fingerprint: String, model: String, namespace: String, tokens: [Int], cache: PromptCache, keeping kept: Set<String> = []
+        fingerprint: String, model: String, namespace: String, tokens: [Int], cache: PromptCache, keeping kept: Set<String> = [], faults: FaultPlan? = nil
     ) -> String? {
         guard !cache.layers.contains(where: Self.isUnpersistableLayer) else { return nil }
         let name = Self.fileName(fingerprint: fingerprint, namespace: namespace, tokens: tokens)
@@ -299,6 +300,7 @@ extension PromptCacheDiskStore {
         }
         let temporary = url(Self.temporaryPrefix + UUID().uuidString + "." + Self.fileExtension)
         do {
+            try faults?.check(.diskPersist)
             return try withExclusiveLock {
                 guard makeRoom(for: estimate, keeping: kept.union([name])) else {
                     logger.info("Not persisting \(tokens.count) prompt tokens: the hotter files already fill --prompt-cache-disk-mb")

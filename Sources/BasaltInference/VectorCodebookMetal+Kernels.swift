@@ -1,8 +1,10 @@
+import BasaltCore
 import MLX
 
 enum VectorCodebookMetalSource {
-    static let header = """
-        #include <metal_simdgroup>
+    static let header = BasaltMetalPrelude.header(
+        features: [.simdgroup],
+        extra: """
         template <typename CB>
         inline float basalt_vq_dot4(uint code, uint cbMax, thread const float* x, const device CB* cb) {
             const size_t off = size_t(min(code, cbMax)) * 4u;
@@ -25,6 +27,7 @@ enum VectorCodebookMetalSource {
             return acc;
         }
         """
+    )
 
     static let qmv = """
         constexpr int R = 4;

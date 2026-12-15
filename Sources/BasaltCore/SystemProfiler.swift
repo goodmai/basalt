@@ -204,13 +204,7 @@ public actor SystemProfiler {
             return "Unknown"
         }
         
-        var size: size_t = 0
-        sysctlbyname("machdep.cpu.brand_string", nil, &size, nil, 0)
-
-        var cpuBrand = [CChar](repeating: 0, count: size)
-        sysctlbyname("machdep.cpu.brand_string", &cpuBrand, &size, nil, 0)
-
-        let brandString = String(validating: cpuBrand.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self) ?? "Unknown"
+        let brandString = DarwinSysctl.string("machdep.cpu.brand_string") ?? "Unknown"
 
         if let range = brandString.range(of: #"M\d+( (Pro|Max|Ultra))?"#, options: .regularExpression),
            brandString.contains("Apple M") {

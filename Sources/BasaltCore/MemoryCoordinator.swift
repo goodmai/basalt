@@ -30,10 +30,8 @@ public struct SystemMemoryPressure: MemoryPressureSource {
     public init() {}
 
     public static func currentKernelPressure() -> MemoryPressure {
-        var level: Int32 = 0
-        var size = MemoryLayout<Int32>.size
-        let read = sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nil, 0) == 0
-        return read ? MemoryPressure(kernelLevel: level) : .normal
+        DarwinSysctl.int32("kern.memorystatus_vm_pressure_level")
+            .map(MemoryPressure.init(kernelLevel:)) ?? .normal
     }
 
     public func sample() -> MemorySample {

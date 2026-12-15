@@ -1,25 +1,13 @@
+import BasaltCore
 import MLX
 
 enum FusedGPUSamplerMSL {
-    static let header = """
-        #include <metal_atomic>
-        #include <metal_math>
-        #include <metal_simdgroup>
-
-        template <typename P>
-        inline float fgs_load_f(P ptr, ulong idx) {
-            return float(ptr[idx]);
-        }
-
-        template <typename P>
-        inline int fgs_load_i(P ptr, ulong idx) {
-            return int(ptr[idx]);
-        }
-
-        inline bool fgs_is_nan(float x) {
-            const uint bits = as_type<uint>(x);
-            return ((bits & 0x7F800000u) == 0x7F800000u) && ((bits & 0x007FFFFFu) != 0u);
-        }
+    static let header = BasaltMetalPrelude.header(
+        features: [.atomic, .math, .simdgroup, .templatedLoads, .nanMath],
+        extra: """
+        #define fgs_load_f basalt_load_f32
+        #define fgs_load_i basalt_load_i32
+        #define fgs_is_nan basalt_is_nan
 
         inline bool fgs_is_neg_inf(float x) {
             return as_type<uint>(x) == 0xFF800000u;
@@ -65,6 +53,7 @@ enum FusedGPUSamplerMSL {
             return v;
         }
         """
+    )
 
     static let source = """
         constexpr int THREADS = 256;
