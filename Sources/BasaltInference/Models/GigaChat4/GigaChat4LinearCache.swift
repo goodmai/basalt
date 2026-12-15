@@ -179,6 +179,16 @@ extension GigaChat4LinearAttention {
     ) -> (MLXArray, MLXArray) {
         let steps = inputs.q.dim(1)
         guard let linearCache, steps > 1, stepConvs.count == steps else {
+            if !training, M5FullFP32ChunkGDN.supports(steps: steps) {
+                return M5FullFP32ChunkGDN.chunkedUpdate(ChunkedGDNInputs(
+                    q: inputs.q,
+                    k: inputs.k,
+                    v: inputs.v,
+                    gates: ChunkedGDNGates(a: inputs.a, b: inputs.b, aLog: aLog, dtBias: dtBias),
+                    state: inputs.prevRecState,
+                    mask: mask
+                ))
+            }
             return gatedDeltaUpdate(
                 q: inputs.q, k: inputs.k, v: inputs.v, a: inputs.a, b: inputs.b,
                 aLog: aLog, dtBias: dtBias, state: inputs.prevRecState, mask: mask, useKernel: !training
