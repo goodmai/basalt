@@ -20,6 +20,8 @@
 
 📖 **Monograph 6:** [December 2026 Frontier Digest — sub-cubic prefill, sparse attention, sealed KV & safe MoE routing](docs/monograph/frontier-dec2026.en.md) by Aleksei Boklag, in 12 languages ([all](docs/monograph/README.md)) · checklist [#1329](https://github.com/goodmai/basalt/issues/1329)
 
+📖 **Monograph 7:** [3D visualization and projections of weight spaces and MoE architectures (2000–2027)](docs/monograph/weight-viz-3d.en.md) by Aleksei Boklag, in EN & RU ([all](docs/monograph/README.md)) · checklist [#1429](https://github.com/goodmai/basalt/issues/1429)
+
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
 [![Release v0.21.0](https://img.shields.io/badge/release-v0.21.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.21.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)

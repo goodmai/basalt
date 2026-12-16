@@ -20,6 +20,8 @@
 
 📖 **Монография 6:** [Фронтирный дайджест декабря 2026 года — субкубический prefill, разреженное внимание, запечатанный KV и безопасная маршрутизация MoE](docs/monograph/frontier-dec2026.ru.md), автор Алексей Боклаг, на 12 языках ([все](docs/monograph/README.md)) · чек-лист [#1329](https://github.com/goodmai/basalt/issues/1329)
 
+📖 **Монография 7:** [Трёхмерная визуализация и проекции пространств весов и архитектур MoE (2000–2027)](docs/monograph/weight-viz-3d.ru.md), автор Алексей Боклаг, на русском и английском ([все](docs/monograph/README.md)) · чек-лист [#1429](https://github.com/goodmai/basalt/issues/1429)
+
 [![Сайт](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
 [![Релиз v0.21.0](https://img.shields.io/badge/release-v0.21.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.21.0)
 [![CI Release](https://img.shields.io/badge/CI%20Release-passing-brightgreen)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
