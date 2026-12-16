@@ -541,7 +541,28 @@ public actor MoshiPersonaDuplexCoordinator {
         guard case .dispatchToolCall(let call) = effect, let toolExecutor else {
             return effect
         }
-        let result = try await toolExecutor.execute(call)
+        let result: DuplexToolResult
+        do {
+            result = try await toolExecutor.execute(call)
+        } catch {
+            if !closed,
+               state.sessionEpoch == call.sessionEpoch,
+               case .awaitingToolCall(let pending) = state.phase,
+               pending.callID == call.callID {
+                _ = MoshiPersonaDuplexReducer.reduce(
+                    &state,
+                    event: .completeToolCall(
+                        DuplexToolResult(
+                            callID: call.callID,
+                            outputText: "",
+                            succeeded: false,
+                            sessionEpoch: call.sessionEpoch
+                        )
+                    )
+                )
+            }
+            throw error
+        }
         guard !closed else { throw .modelNotLoaded }
         return MoshiPersonaDuplexReducer.reduce(&state, event: .completeToolCall(result))
     }

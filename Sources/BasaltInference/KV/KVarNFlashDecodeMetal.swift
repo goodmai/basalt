@@ -234,7 +234,7 @@ private let flashDecodeSource = """
         }
     }
 
-    const float inv_l = (isnan(l_run) || isnan(m_run)) ? NAN : ((l_run > 0.0f) ? (1.0f / l_run) : 0.0f);
+    const float inv_l = (isnan(l_run) || isnan(m_run)) ? NAN : ((l_run > 0.0f) ? metal::precise::divide(1.0f, l_run) : 0.0f);
     for (int b = 0; b < BLOCKS; ++b) {
         const int col = b * 32 + lane;
         const float v_rot = v_acc[b] * v_s_chan[col] * inv_l;
@@ -254,5 +254,5 @@ private let flashDecodeKernel = MLXFast.metalKernel(
     ],
     outputNames: ["out", "lse"],
     source: flashDecodeSource,
-    header: BasaltMetalSubstrate.combinedHeader
+    header: "#include <metal_math>\n" + BasaltMetalSubstrate.combinedHeader
 )

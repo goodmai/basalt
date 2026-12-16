@@ -9,7 +9,11 @@ extension AdapterComposeRequest {
             throw .invalidParams("mode must be one of \(valid)")
         }
         let parsedSources = try Self.parseMCPSources(args)
-        let output = try MCPArguments.string("output", in: args) ?? ""
+        let rawOutput = try MCPArguments.string("output", in: args)
+        if let rawOutput, rawOutput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw .invalidParams("output must be a non-empty directory or adapter name")
+        }
+        let output = rawOutput ?? ""
         self.init(model: "", outputId: output, mode: parsedMode, sources: parsedSources)
         try applyMCPOptions(args)
         do {
@@ -85,6 +89,30 @@ extension AdapterComposeRequest {
         }
         return out
     }
+
+    mutating func validatePaths(harnessRoots: [URL], adapterRoots: [URL]) throws(MCPFailure) {
+        let trimmedOutput = outputId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedOutput.isEmpty {
+            outputId = try MCPPathSecurity.validateOutputPath(
+                trimmedOutput,
+                allowedRoots: adapterRoots,
+                defaultBase: adapterRoots.first
+            )
+        }
+        for index in sources.indices {
+            sources[index].adapter = try MCPPathSecurity.validateComposeSourceAdapter(
+                sources[index].adapter,
+                adapterRoots: adapterRoots
+            )
+        }
+        if let calibrationPath = calibrationDatasetPath {
+            calibrationDatasetPath = try MCPPathSecurity.validateRegularFile(
+                calibrationPath,
+                allowedRoots: harnessRoots,
+                maxBytes: VerifyLimits.maxCorpusBytes
+            )
+        }
+    }
 }
 
 extension MCPToolCatalog {
@@ -140,10 +168,20 @@ extension MCPToolCatalog {
 
 extension MCPServer {
     func adapterCompose(_ args: [String: Any]?) async throws(MCPFailure) -> ToolResult {
-        let request = try AdapterComposeRequest(mcp: args)
+        try await adapterCompose(args, harnessRoots: harnessRoots, adapterRoots: adapterAllowedRoots)
+    }
+
+    func adapterCompose(
+        _ args: [String: Any]?,
+        harnessRoots: [URL],
+        adapterRoots: [URL]
+    ) async throws(MCPFailure) -> ToolResult {
+        var request = try AdapterComposeRequest(mcp: args)
+        try request.validatePaths(harnessRoots: harnessRoots, adapterRoots: adapterRoots)
+        let validated = request
         do throws(BasaltError) {
             return .json(try await orchestrator.researchIfIdle { model throws(BasaltError) in
-                try await ResearchCall.lab(model).composeAdapters(request)
+                try await ResearchCall.lab(model).composeAdapters(validated)
             })
         } catch {
             throw MCPFailure(error)

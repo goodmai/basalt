@@ -165,8 +165,8 @@ package final class GigaChat35MLAAttention: Module {
     }
 
     private func attend(_ ctx: MLAAttendContext) -> MLXArray {
-        if let indexer {
-            let isCausal: Bool = if case .causal = ctx.mask { true } else { false }
+        if let indexer, !Self.requiresDenseMaskFallback(ctx.mask, cache: ctx.cache) {
+            let isCausal = Self.isCausalMask(ctx.mask)
             let topIdx = indexer.selectTopK(x: ctx.x, qInput: ctx.qLatent, cache: ctx.cache as? DSALatentKVCache, causal: isCausal, qOffset: ctx.prevOffset).indices
             let (latent, pe) = ctx.cache?.update(keys: ctx.kvLatent, values: ctx.kPe) ?? (ctx.kvLatent, ctx.kPe)
             let latentOut = DSALightningIndexerMetal.sparseLatentAttention(
@@ -177,6 +177,29 @@ package final class GigaChat35MLAAttention: Module {
         }
         let (latent, pe) = ctx.cache?.update(keys: ctx.kvLatent, values: ctx.kPe) ?? (ctx.kvLatent, ctx.kPe)
         return mla.attention(qNope: ctx.qNope, qPe: ctx.qPe, latent: latent, pe: pe, mask: ctx.mask, projections: ctx.projections)
+    }
+
+    private static func isCausalMask(_ mask: MLXFast.ScaledDotProductAttentionMaskMode) -> Bool {
+        switch mask {
+        case .causal, .array: true
+        case .none: false
+        case .arrays(let list): !list.isEmpty
+        }
+    }
+
+    private static func requiresDenseMaskFallback(
+        _ mask: MLXFast.ScaledDotProductAttentionMaskMode,
+        cache: KVCache?
+    ) -> Bool {
+        if cache is BatchKVCache || cache is BatchRotatingKVCache { return true }
+        switch mask {
+        case .array:
+            return true
+        case .arrays(let list):
+            return !list.isEmpty
+        case .causal, .none:
+            return false
+        }
     }
 
     private func projectQuery(_ x: MLXArray, batch: Int, length: Int, offset: RoPEOffset?) -> (MLXArray, MLXArray, MLXArray?) {

@@ -509,7 +509,8 @@ extension PlatonicReasoningTests {
         let files = try await Self.makeOfflineBridgeFiles(in: dir)
         let engine = try await TinyModel.engine(.qwen3)
         let capturer = OutputCapturer()
-        let server = MCPServer(orchestrator: ModelOrchestratorActor(engine: engine)) { capturer.capture($0) }.withResearchTools(true)
+        let server = MCPServer(orchestrator: ModelOrchestratorActor(engine: engine), harnessRoots: [dir]) { capturer.capture($0) }
+            .withResearchTools(true)
         let callPayload: [String: Any] = [
             "jsonrpc": "2.0",
             "id": 1,

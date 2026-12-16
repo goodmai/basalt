@@ -184,7 +184,7 @@ private extension LearnedLevelsMetal {
     ) -> Bool {
         guard Device.defaultDevice() == .gpu, !training,
               groupSizes.contains(weights.groupSize), dtypes.contains(x.dtype),
-              weights.codes.dtype == .uint32, dtypes.contains(weights.scales.dtype),
+              weights.codes.dtype == .uint32, weights.codes.size >= 8, dtypes.contains(weights.scales.dtype),
               dtypes.contains(weights.levels.dtype), weights.codes.ndim == 2,
               weights.scales.ndim == 2, weights.scales.dim(0) == outputs,
               weights.levels.ndim == 1, weights.levels.dim(0) == levelCount else {
@@ -201,7 +201,7 @@ private extension LearnedLevelsMetal {
     ) -> Bool {
         guard Device.defaultDevice() == .gpu, !training,
               groupSizes.contains(weights.groupSize), dtypes.contains(x.dtype),
-              weights.codes.dtype == .uint32, dtypes.contains(weights.scales.dtype),
+              weights.codes.dtype == .uint32, weights.codes.size >= 8, dtypes.contains(weights.scales.dtype),
               dtypes.contains(weights.levels.dtype), weights.scales.dim(0) == weights.codes.dim(0),
               weights.scales.dim(1) == outputs else {
             return false

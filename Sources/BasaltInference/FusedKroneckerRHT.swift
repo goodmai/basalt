@@ -348,6 +348,7 @@ extension FusedKroneckerRHT {
 private enum FusedKroneckerRHTMetal {
     static let header = """
         #include <metal_simdgroup>
+        #include <metal_math>
 
         template <int N, int THREADS>
         inline int rht_out_col(int tid, int lane, int sg, int u) {
@@ -454,7 +455,7 @@ private enum FusedKroneckerRHTMetal {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 sq = tg_red[0];
             }
-            inv_rms = metal::precise::rsqrt(sq * (1.0f / float(D)) + float(params[1]));
+            inv_rms = metal::precise::rsqrt(sq * metal::precise::divide(1.0f, float(D)) + float(params[1]));
         }
         float vals[E];
         if (P == 1) {

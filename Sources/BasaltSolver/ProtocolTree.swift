@@ -137,7 +137,7 @@ public struct ProtocolTree<Environment: TaskEnvironment>: Sendable {
 
     mutating func allocateLatentSlot() -> Int {
         let slot = nextLatentSlot
-        if nextLatentSlot + 1 < config.maxNodes { nextLatentSlot += 1 }
+        nextLatentSlot += 1
         return slot
     }
 

@@ -11,7 +11,21 @@ extension AppModel {
     }
 
     public var askTalkViewModel: AskAITalkAIViewModel {
-        if let cachedAskTalkViewModel { return cachedAskTalkViewModel }
+        let currentModel = model
+        if let cachedAskTalkViewModel {
+            if cachedAskTalkViewModel.modelID != currentModel {
+                cachedAskTalkViewModel.modelID = currentModel
+                let existing = cachedAskTalkViewModel.placeholderContext
+                cachedAskTalkViewModel.placeholderContext = PromptPlaceholderContext(
+                    clock: existing.clock,
+                    language: existing.language,
+                    activeApp: existing.activeApp,
+                    activeModel: currentModel,
+                    clipboard: existing.clipboard
+                )
+            }
+            return cachedAskTalkViewModel
+        }
         let created = makeAskAITalkAIViewModel()
         cachedAskTalkViewModel = created
         return created
@@ -57,13 +71,30 @@ extension AppModel {
     public func promoteAskTalkOverlay() async {
         let prompt = askTalkViewModel.resolvedPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let reply = askTalkViewModel.reply.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty || !reply.isEmpty else {
+        let capture = askTalkViewModel.screenCaptureBytes
+        let hasCapture = capture.map { !$0.isEmpty } ?? false
+        guard !prompt.isEmpty || !reply.isEmpty || hasCapture else {
             askTalkViewModel.close()
             return
         }
         var snapshot = ConversationSnapshot(id: ConversationID(), model: askTalkViewModel.modelID)
-        if !prompt.isEmpty {
-            snapshot.messages.append(MessageSnapshot(id: MessageID(), role: .user, parts: [.text(prompt)]))
+        if !prompt.isEmpty || hasCapture {
+            var parts: [MessagePart] = []
+            if !prompt.isEmpty {
+                parts.append(.text(prompt))
+            }
+            if let capture, !capture.isEmpty {
+                parts.append(
+                    .attachment(
+                        AttachmentPart(
+                            name: "screen-capture.png",
+                            kind: "image/png",
+                            perceived: "Screen capture PNG (\(capture.count) bytes) attached."
+                        )
+                    )
+                )
+            }
+            snapshot.messages.append(MessageSnapshot(id: MessageID(), role: .user, parts: parts))
         }
         if !reply.isEmpty {
             snapshot.messages.append(MessageSnapshot(id: MessageID(), role: .assistant, parts: [.text(reply)]))

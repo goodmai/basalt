@@ -134,17 +134,20 @@ extension BatchedDecoder {
         guard let layers = BatchedTokenIterator.batchableLayers(try core.model.newCache(parameters: nil), for: core.model) else {
             throw BasaltError.inferenceError("model cache became unbatchable")
         }
+        var decoding = decoding
         let input = LMInput(tokens: MLXArray(promptIds.map(Int32.init)))
         var state: LMOutput.State?
+        decoding.processor?.prompt(input.text.tokens)
         let first = try core.model.evaluating {
             let logits = try BatchedTokenIterator.prefillLogits(
                 input: input, model: core.model, layers: layers, state: &state, decoding: decoding, probe: nil
             )
             let last = logits[0..., -1, 0...]
-            let firstToken = decoding.sampler.sample(logits: last)
+            let firstToken = decoding.sampler.sample(logits: decoding.processor?.process(logits: last) ?? last)
             eval([firstToken] + layers.flatMap { $0.innerState() })
             return firstToken
         }
+        decoding.processor?.didSample(token: first)
         let row = BatchRow(id: id, first: first, layers: layers, decoding: decoding, stopTokens: stopTokenIds)
         return (row, state != nil)
     }

@@ -8,14 +8,16 @@ package enum Raon1MHCKernel {
         name: "raon1_mhc_route_pre",
         inputNames: ["rows", "z_raw", "params"],
         outputNames: ["norm_out", "h_res", "h_post"],
-        source: Raon1MHCMetal.routePreSource
+        source: Raon1MHCMetal.routePreSource,
+        header: "#include <metal_math>\n"
     )
 
     private static let routePreNormKernel: MLXFast.MLXFastKernel = MLXFast.metalKernel(
         name: "raon1_mhc_route_pre_norm",
         inputNames: ["rows", "z_raw", "params", "norm_w"],
         outputNames: ["norm_out", "h_res", "h_post"],
-        source: Raon1MHCMetal.routePreNormSource
+        source: Raon1MHCMetal.routePreNormSource,
+        header: "#include <metal_math>\n"
     )
 
     private static let combineKernel: MLXFast.MLXFastKernel = MLXFast.metalKernel(
@@ -140,7 +142,7 @@ private enum Raon1MHCMetal {
           auto zp = z_raw + size_t(n) * 17u;
 
           auto sig_fn = [](float x) -> float {
-            return (x >= 0.0f) ? (1.0f / (1.0f + metal::exp(-x))) : (metal::exp(x) / (1.0f + metal::exp(x)));
+            return (x >= 0.0f) ? metal::precise::divide(1.0f, 1.0f + metal::precise::exp(-x)) : (metal::exp(x) / (1.0f + metal::exp(x)));
           };
 
           const float a_pre = params[0];
@@ -190,7 +192,7 @@ private enum Raon1MHCMetal {
             }
           }
 
-          const float inv_one_plus_rho = 1.0f / (1.0f + rho);
+          const float inv_one_plus_rho = metal::precise::divide(1.0f, 1.0f + rho);
           const float gamma = sig_fn(params[20]);
           const float one_minus_gamma = 1.0f - gamma;
           device float* hr_ptr = h_res + size_t(n) * 16u;

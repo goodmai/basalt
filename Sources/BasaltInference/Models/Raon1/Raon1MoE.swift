@@ -345,7 +345,8 @@ private enum Raon1MoERouterKernel {
         name: "raon1_sigmoid_topk",
         inputNames: ["logits", "bias", "scale_arr"],
         outputNames: ["indices", "weights"],
-        source: Raon1MoEMetal.topKSource
+        source: Raon1MoEMetal.topKSource,
+        header: "#include <metal_math>\n"
     )
 
     static func run(
@@ -387,7 +388,7 @@ private enum Raon1MoEMetal {
           uint e = lane + uint(s) * 32u;
           if (e < uint(E)) {
             float x = lp[e];
-            float sc = (x >= 0.0f) ? (1.0f / (1.0f + metal::exp(-x))) : (metal::exp(x) / (1.0f + metal::exp(x)));
+            float sc = (x >= 0.0f) ? metal::precise::divide(1.0f, 1.0f + metal::precise::exp(-x)) : (metal::exp(x) / (1.0f + metal::exp(x)));
             my_score[s] = sc;
             my_rank[s] = sc + bias[e];
             my_idx[s] = e;
@@ -447,7 +448,7 @@ private enum Raon1MoEMetal {
             for (int sel = 0; sel < K; ++sel) {
               denom += chosen_score[sel];
             }
-            inv_sum = 1.0f / denom;
+            inv_sum = metal::precise::divide(1.0f, denom);
           }
           const float r_scale = scale_arr[0];
           device int* oi = indices + size_t(tok) * size_t(K);

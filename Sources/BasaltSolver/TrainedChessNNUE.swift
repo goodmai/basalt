@@ -164,16 +164,36 @@ extension TrainedChessNNUE {
                   let offsets = dict["data_offsets"] as? [Int],
                   offsets.count == 2,
                   offsets[0] >= 0,
-                  offsets[1] >= offsets[0],
-                  bodyStart + offsets[1] <= data.count else {
+                  offsets[1] >= offsets[0] else {
+                throw .invalidSafetensors("Malformed tensor descriptor for \(name)")
+            }
+            _ = try checkedElementCount(shape: shape, name: name)
+            let startSum = bodyStart.addingReportingOverflow(offsets[0])
+            let endSum = bodyStart.addingReportingOverflow(offsets[1])
+            guard !startSum.overflow, !endSum.overflow, endSum.partialValue <= data.count else {
                 throw .invalidSafetensors("Malformed tensor descriptor for \(name)")
             }
             tensors[name] = ParsedTensorInfo(
                 dtype: dtype, shape: shape,
-                startOffset: bodyStart + offsets[0], endOffset: bodyStart + offsets[1]
+                startOffset: startSum.partialValue, endOffset: endSum.partialValue
             )
         }
         return ParsedSafetensorsBlob(data: data, bodyStart: bodyStart, metadata: metadata, tensors: tensors)
+    }
+
+    private static func checkedElementCount(shape: [Int], name: String) throws(TrainedChessNNUEError) -> Int {
+        var count = 1
+        for dim in shape {
+            guard dim >= 0 else {
+                throw .invalidSafetensors("Negative tensor dimension for \(name)")
+            }
+            let prod = count.multipliedReportingOverflow(by: dim)
+            guard !prod.overflow else {
+                throw .invalidSafetensors("Tensor shape overflow for \(name)")
+            }
+            count = prod.partialValue
+        }
+        return count
     }
 
     private static func requireTensor(
@@ -193,8 +213,11 @@ extension TrainedChessNNUE {
         name: String, shape: [Int], from blob: ParsedSafetensorsBlob
     ) throws(TrainedChessNNUEError) -> [SIMD8<Int16>] {
         let info = try requireTensor(name: name, expectedDType: "I16", expectedShape: shape, in: blob)
-        let elementCount = shape.reduce(1, *)
-        guard info.endOffset - info.startOffset == elementCount * 2, elementCount % 8 == 0 else {
+        let elementCount = try checkedElementCount(shape: shape, name: name)
+        let byteLen = elementCount.multipliedReportingOverflow(by: 2)
+        guard !byteLen.overflow,
+              info.endOffset - info.startOffset == byteLen.partialValue,
+              elementCount % 8 == 0 else {
             throw .invalidSafetensors("Byte length mismatch for \(name)")
         }
         let vecCount = elementCount / 8
@@ -221,8 +244,10 @@ extension TrainedChessNNUE {
         name: String, shape: [Int], from blob: ParsedSafetensorsBlob
     ) throws(TrainedChessNNUEError) -> [Int32] {
         let info = try requireTensor(name: name, expectedDType: "I32", expectedShape: shape, in: blob)
-        let elementCount = shape.reduce(1, *)
-        guard info.endOffset - info.startOffset == elementCount * 4 else {
+        let elementCount = try checkedElementCount(shape: shape, name: name)
+        let byteLen = elementCount.multipliedReportingOverflow(by: 4)
+        guard !byteLen.overflow,
+              info.endOffset - info.startOffset == byteLen.partialValue else {
             throw .invalidSafetensors("Byte length mismatch for \(name)")
         }
         return blob.data.withUnsafeBytes { raw in

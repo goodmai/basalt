@@ -1,4 +1,5 @@
 import BasaltCore
+import Foundation
 
 extension LeJEPATrainRequest {
     init(mcp args: [String: Any]?) throws(MCPFailure) {
@@ -20,6 +21,21 @@ extension LeJEPATrainRequest {
         maxGradNorm = try MCPArguments.number("maxGradNorm", in: args) ?? maxGradNorm
         isCausal = try MCPArguments.optionalBoolean("isCausal", in: args) ?? isCausal
         servedSigReg = try MCPArguments.number("servedSigReg", in: args) ?? servedSigReg
+    }
+
+    mutating func validatePaths(harnessRoots: [URL], adapterRoots: [URL]) throws(MCPFailure) {
+        datasetPath = try MCPPathSecurity.validateRegularFile(
+            datasetPath,
+            allowedRoots: harnessRoots,
+            maxBytes: VerifyLimits.maxCorpusBytes
+        )
+        if let outputPath = output {
+            output = try MCPPathSecurity.validateOutputPath(
+                outputPath,
+                allowedRoots: adapterRoots,
+                defaultBase: adapterRoots.first
+            )
+        }
     }
 }
 
@@ -49,6 +65,35 @@ extension PlatonicViewSearchRequest {
             try PlatonicViewSearchCore.validate(self)
         } catch {
             throw .invalidParams(error.localizedDescription)
+        }
+    }
+
+    mutating func validatePaths(harnessRoots: [URL], adapterRoots: [URL]) throws(MCPFailure) {
+        corpusPath = try MCPPathSecurity.validateRegularFile(
+            corpusPath,
+            allowedRoots: harnessRoots,
+            maxBytes: VerifyLimits.maxCorpusBytes
+        )
+        if let anchors = probeAnchorsPath {
+            probeAnchorsPath = try MCPPathSecurity.validateRegularFile(
+                anchors,
+                allowedRoots: harnessRoots,
+                maxBytes: VerifyLimits.maxCorpusBytes
+            )
+        }
+        if let texts = probeTextsPath {
+            probeTextsPath = try MCPPathSecurity.validateRegularFile(
+                texts,
+                allowedRoots: harnessRoots,
+                maxBytes: VerifyLimits.maxCorpusBytes
+            )
+        }
+        if let out = outputPath {
+            outputPath = try MCPPathSecurity.validateOutputPath(
+                out,
+                allowedRoots: harnessRoots + adapterRoots,
+                defaultBase: harnessRoots.first ?? adapterRoots.first
+            )
         }
     }
 }
@@ -89,6 +134,33 @@ extension PlatonicReasonRequest {
         request.nprobe = try MCPArguments.integer("nprobe", in: args, 1...65_536) ?? request.nprobe
         request.maxTokens = try MCPArguments.integer("maxTokens", in: args, 1...2048) ?? request.maxTokens
         request.temperature = try MCPArguments.double("temperature", in: args) ?? request.temperature
+    }
+
+    mutating func validatePaths(harnessRoots: [URL], adapterRoots: [URL]) throws(MCPFailure) {
+        let checkpointRoots = harnessRoots + adapterRoots
+        bridgePath = try MCPPathSecurity.validateDirectory(bridgePath, allowedRoots: checkpointRoots)
+        anchorPath = try MCPPathSecurity.validateRegularFile(
+            anchorPath,
+            allowedRoots: checkpointRoots,
+            maxBytes: VerifyLimits.maxCorpusBytes
+        )
+        if let bank = bankPath {
+            bankPath = try MCPPathSecurity.validateRegularFile(
+                bank,
+                allowedRoots: checkpointRoots,
+                maxBytes: VerifyLimits.maxCorpusBytes
+            )
+        }
+        if let bankEmb = bankEmbeddingsPath {
+            bankEmbeddingsPath = try MCPPathSecurity.validateRegularFile(
+                bankEmb,
+                allowedRoots: checkpointRoots,
+                maxBytes: VerifyLimits.maxCorpusBytes
+            )
+        }
+        if let decoder = decoderPath {
+            decoderPath = try MCPPathSecurity.validateDirectory(decoder, allowedRoots: checkpointRoots)
+        }
     }
 }
 

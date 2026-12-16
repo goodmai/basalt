@@ -249,6 +249,29 @@ public struct Trajectory3DRequest: Codable, Sendable, Equatable {
         kNeighbors = try c.decodeIfPresent(Int.self, forKey: .kNeighbors) ?? 5
         epochLabels = try c.decodeIfPresent([Int].self, forKey: .epochLabels)
     }
+
+    public func validated() throws(BasaltError) -> Trajectory3DRequest {
+        guard kNeighbors >= 1 else {
+            throw .invalidRequestStructure(details: "trajectory_3d.kNeighbors must be >= 1")
+        }
+        if let checkpoints {
+            guard let cols = checkpoints.first?.count, cols > 0 else {
+                throw .invalidRequestStructure(details: "trajectory_3d.checkpoints must be non-empty")
+            }
+            for row in checkpoints {
+                guard row.count == cols else {
+                    throw .invalidRequestStructure(details: "trajectory_3d.checkpoints rows must have equal length")
+                }
+                guard row.allSatisfy(\.isFinite) else {
+                    throw .invalidRequestStructure(details: "trajectory_3d.checkpoints values must be finite")
+                }
+            }
+            if let epochLabels, epochLabels.count != checkpoints.count {
+                throw .invalidRequestStructure(details: "trajectory_3d.epochLabels count must match checkpoints count")
+            }
+        }
+        return self
+    }
 }
 
 public struct TrajectoryPoint3D: Codable, Sendable, Equatable, Identifiable {

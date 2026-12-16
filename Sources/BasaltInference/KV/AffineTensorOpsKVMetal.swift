@@ -304,6 +304,7 @@ extension AffineTensorOpsKVMetal {
 }
 
 private let affineKVAttendHeader = """
+    #include <metal_math>
     template <int BITS, typename PackPtr, typename ScalePtr, typename BiasPtr>
     static inline float affine_unpack_val(
         const ulong word_base,
@@ -447,7 +448,7 @@ private let affineKVAttendSource = """
         }
     }
 
-    const float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+    const float inv_l = (l_run > 0.0f) ? metal::precise::divide(1.0f, l_run) : 0.0f;
     #pragma unroll
     for (int c = 0; c < CHUNKS; ++c) {
         const int col = c * 32 + lane;

@@ -104,8 +104,10 @@ public actor AgentCapabilityAnalyzer {
         let parts = line.dropFirst().trimmingCharacters(in: .whitespaces).components(separatedBy: ":")
         guard parts.count >= 2 else { return nil }
         let nameTypePart = parts[0].trimmingCharacters(in: .whitespaces)
-        guard let startParen = nameTypePart.firstIndex(of: "("), let endParen = nameTypePart.firstIndex(of: ")") else { return nil }
-        let typeParts = String(nameTypePart[nameTypePart.index(after: startParen)..<endParen]).components(separatedBy: ",")
+        guard let startParen = nameTypePart.firstIndex(of: "(") else { return nil }
+        let typeStart = nameTypePart.index(after: startParen)
+        guard let endParen = nameTypePart[typeStart...].firstIndex(of: ")") else { return nil }
+        let typeParts = String(nameTypePart[typeStart..<endParen]).components(separatedBy: ",")
         return Parameter(
             name: String(nameTypePart[..<startParen]).trimmingCharacters(in: .whitespaces),
             type: typeParts[0].trimmingCharacters(in: .whitespaces),

@@ -238,13 +238,14 @@ private let qwen4MoEReduceAddSharedKernel = MLXFast.metalKernel(
         if (HAS_SHARED) {
             float sh = float(shared[size_t(row) * size_t(D) + size_t(col)]);
             if (HAS_GATE) {
-                const float g = 1.0f / (1.0f + exp(-float(shared_gate[row])));
+                const float g = metal::precise::divide(1.0f, 1.0f + metal::precise::exp(-float(shared_gate[row])));
                 sh = float(static_cast<T>(g)) * sh;
             }
             acc += sh;
         }
         out[size_t(row) * size_t(D) + size_t(col)] = static_cast<T>(acc);
-        """
+        """,
+    header: "#include <metal_math>\n"
 )
 
 private let qwen4DepthwiseConv1dStepKernel = MLXFast.metalKernel(

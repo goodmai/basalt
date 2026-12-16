@@ -26,6 +26,7 @@ public final class MCPServer: Service, Sendable {
         var selfEditGPULock: (@Sendable (@escaping @Sendable () async throws -> SelfEditRunOutcome) async throws -> SelfEditRunOutcome)?
         var selfEditEditor: (any EditSessionEditor)?
         var selfEditEditorFactory: (@Sendable (SelfEditRunRequest, String) throws -> (any EditSessionEditor)?)?
+        var adapterAllowedRoots: [URL] = SARMHeadPathPolicy.defaultAllowedRoots()
     }
 
     let orchestrator: any ModelOrchestrating
@@ -59,6 +60,9 @@ public final class MCPServer: Service, Sendable {
     var selfEditEditor: (any EditSessionEditor)? { options.selfEditEditor }
     var selfEditEditorFactory: (@Sendable (SelfEditRunRequest, String) throws -> (any EditSessionEditor)?)? {
         options.selfEditEditorFactory
+    }
+    var adapterAllowedRoots: [URL] {
+        options.adapterAllowedRoots
     }
 
     public init(
@@ -203,6 +207,12 @@ public final class MCPServer: Service, Sendable {
         var next = options
         next.videoSynthesizer = synthesizer
         if let storeDirectory { next.videoStoreDirectory = storeDirectory }
+        return MCPServer(self, options: next)
+    }
+
+    package func withAdapterAllowedRoots(_ roots: [URL]) -> MCPServer {
+        var next = options
+        next.adapterAllowedRoots = roots
         return MCPServer(self, options: next)
     }
 }

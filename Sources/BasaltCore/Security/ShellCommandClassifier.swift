@@ -80,7 +80,7 @@ extension ShellCommandClassifier {
         while index < args.count {
             let arg = args[index]
             if takesValue.contains(arg) {
-                index += 2
+                index += (index + 1 < args.count) ? 2 : 1
                 continue
             }
             if arg.hasPrefix("-") {
@@ -89,7 +89,7 @@ extension ShellCommandClassifier {
             }
             break
         }
-        return Array(args[index...])
+        return index < args.count ? Array(args[index...]) : []
     }
 
     private static func classifyGitSubcommand(_ sub: String, args: [String]) -> ShellCommandSafety {

@@ -26,7 +26,7 @@ public struct CodeSandboxRLVRVerifier: RLVRVerifier {
         guard !trimmed.isEmpty else {
             throw .invalidRequestStructure(details: "grpo: --grpo-verifier code requires an @sha256: pinned container image")
         }
-        let pathHead = trimmed.split(separator: "@", maxSplits: 1)[0]
+        let pathHead = trimmed.split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
         let normalized = pathHead.contains("/") ? trimmed : "docker.io/library/\(trimmed)"
         let ref: ContainerImageRef
         do {

@@ -39,7 +39,8 @@ package enum Raon1RDADecodePreKernel {
         name: "raon1_rda_pre_decode1",
         inputNames: ["qkvg", "prev_conv", "conv_w", "bwfa", "fb_out", "dt_bias", "a_exp", "params"],
         outputNames: ["next_conv", "q_out", "k_out", "v_out", "g_out", "beta_out"],
-        source: packedKernelSource
+        source: packedKernelSource,
+        header: "#include <metal_math>\n"
     )
 
     private static let separateKernel: MLXFast.MLXFastKernel = MLXFast.metalKernel(
@@ -49,7 +50,8 @@ package enum Raon1RDADecodePreKernel {
             "beta_in", "delta_in", "fb_out", "dt_bias", "a_exp", "params",
         ],
         outputNames: ["next_conv", "q_out", "k_out", "v_out", "g_out", "beta_out"],
-        source: separateKernelSource
+        source: separateKernelSource,
+        header: "#include <metal_math>\n"
     )
 
     package static func run(
@@ -142,7 +144,7 @@ package enum Raon1RDADecodePreKernel {
         const uint c_v = 2u * P + c_q;
 
         auto sig = [](float z) -> float {
-          return (z >= 0.0f) ? (1.0f / (1.0f + metal::exp(-z))) : (metal::exp(z) / (1.0f + metal::exp(z)));
+          return (z >= 0.0f) ? metal::precise::divide(1.0f, 1.0f + metal::precise::exp(-z)) : (metal::exp(z) / (1.0f + metal::exp(z)));
         };
         auto sp = [](float z) -> float {
           return (z > 0.0f) ? (z + metal::log(1.0f + metal::exp(-z))) : metal::log(1.0f + metal::exp(z));

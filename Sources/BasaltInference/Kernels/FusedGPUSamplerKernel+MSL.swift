@@ -82,6 +82,7 @@ enum FusedGPUSamplerMSL {
         threadgroup atomic_int tg_keys[2048];
         threadgroup atomic_uint tg_counts[2048];
         threadgroup float tg_sg_v[SIMDGROUPS];
+        threadgroup float sg_evicted[SIMDGROUPS];
         threadgroup int tg_sg_i[SIMDGROUPS];
         threadgroup float tg_top_v[K_CAP];
         threadgroup int tg_top_i[K_CAP];
@@ -155,6 +156,7 @@ enum FusedGPUSamplerMSL {
         float local_sum = 0.0f;
         float lv[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
         int li[4] = {MAX_IDX, MAX_IDX, MAX_IDX, MAX_IDX};
+        float lane_evicted = -INFINITY;
 
         for (ulong col = ulong(tid); col < ulong(V); col += ulong(THREADS)) {
             const uint cnt = (penalty_count > 0) ? fgs_lookup_count(tg_keys, tg_counts, int(col)) : 0u;
@@ -165,6 +167,9 @@ enum FusedGPUSamplerMSL {
                     local_sum += metal::exp(d);
                 }
                 if (v > lv[3] || (v == lv[3] && int(col) < li[3])) {
+                    if (li[3] != MAX_IDX) {
+                        lane_evicted = max(lane_evicted, lv[3]);
+                    }
                     lv[3] = v;
                     li[3] = int(col);
                     for (int j = 3; j > 0; --j) {
@@ -173,13 +178,22 @@ enum FusedGPUSamplerMSL {
                             const int ti = li[j - 1]; li[j - 1] = li[j]; li[j] = ti;
                         }
                     }
+                } else {
+                    lane_evicted = max(lane_evicted, v);
                 }
             }
         }
 
         const float sg_sum = simd_sum(local_sum);
-        if (lane == 0) { tg_sg_v[sg] = sg_sum; }
+        const float sg_ev = simd_max(lane_evicted);
+        if (lane == 0) {
+            tg_sg_v[sg] = sg_sum;
+            sg_evicted[sg] = sg_ev;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float max_evicted = -INFINITY;
+        for (int s = 0; s < SIMDGROUPS; ++s) { max_evicted = max(max_evicted, sg_evicted[s]); }
 
         if (tid == 0) {
             float total = 0.0f;
@@ -239,10 +253,14 @@ enum FusedGPUSamplerMSL {
                 const float last_p = (valid == K_CAP)
                     ? (metal::exp(clamp(tg_top_v[K_CAP - 1] - g_max, -88.0f, 0.0f)) / total_exp)
                     : 0.0f;
+                const float last_v = (valid == K_CAP) ? tg_top_v[K_CAP - 1] : -INFINITY;
+                const bool no_evict = valid > 0 && tg_top_v[valid - 1] >= max_evicted && last_v >= max_evicted;
                 const bool covered = (V <= K_CAP)
-                    || (top_k > 0 && top_k <= K_CAP)
-                    || (top_p > 0.0f && top_p < 1.0f && cum_p >= top_p)
-                    || (min_p > 0.0f && valid == K_CAP && last_p < (min_p / total_exp));
+                    || (no_evict && (
+                           (top_k > 0 && top_k <= K_CAP)
+                        || (top_p > 0.0f && top_p < 1.0f && cum_p >= top_p)
+                        || (min_p > 0.0f && valid == K_CAP && last_p < (min_p / total_exp))
+                    ));
                 if (covered) {
                     int keep = valid;
                     if (top_p > 0.0f && top_p < 1.0f) {
@@ -316,6 +334,27 @@ enum FusedGPUSamplerMSL {
             float tau = (top_p > 0.0f && top_p < 1.0f) ? lo : -INFINITY;
             if (min_p > 0.0f) {
                 tau = max(tau, g_max + metal::log(min_p));
+            }
+            if (top_k > 0) {
+                float k_lo = min(g_max - 80.0f, max_evicted);
+                float k_hi = g_max;
+                for (int it = 0; it < 20; ++it) {
+                    const float mid = 0.5f * (k_lo + k_hi);
+                    int part_c = 0;
+                    for (ulong col = ulong(tid); col < ulong(V); col += ulong(THREADS)) {
+                        const uint cnt = (penalty_count > 0) ? fgs_lookup_count(tg_keys, tg_counts, int(col)) : 0u;
+                        const float v = fgs_adjusted_logit(float(logits[row_base + col]), cnt, rep_pen, pres_pen, freq_pen);
+                        if (v >= mid && !fgs_is_neg_inf(v)) { part_c += 1; }
+                    }
+                    const int sc = simd_sum(part_c);
+                    if (lane == 0) { tg_sg_i[sg] = sc; }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    int sum_c = 0;
+                    for (int s = 0; s < SIMDGROUPS; ++s) { sum_c += tg_sg_i[s]; }
+                    if (sum_c > top_k) { k_lo = mid; } else { k_hi = mid; }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                tau = max(tau, k_hi);
             }
             float local_w = 0.0f;
             for (ulong col = ulong(tid); col < ulong(V); col += ulong(THREADS)) {

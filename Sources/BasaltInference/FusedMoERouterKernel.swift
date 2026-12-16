@@ -212,11 +212,11 @@ private enum FusedMoERouterMetal {
         if (SOFTMAX_FIRST) {
             if (lane < K) {
                 if (row_max == INFINITY) {
-                    my_prob = (my_top_val == INFINITY) ? (1.0f / row_sum) : 0.0f;
+                    my_prob = (my_top_val == INFINITY && row_sum > 0.0f) ? metal::precise::divide(1.0f, row_sum) : 0.0f;
                 } else if (row_max > -INFINITY && row_sum > 0.0f) {
                     my_prob = metal::precise::exp(my_top_val - row_max) / row_sum;
                 } else {
-                    my_prob = 1.0f / float(V);
+                    my_prob = metal::precise::divide(1.0f, float(V));
                 }
             }
             if (NORM_TOPK) {

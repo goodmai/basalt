@@ -16,6 +16,7 @@ private enum FusedPrefillD512MSL {
     static let header = """
         #include <metal_simdgroup>
         #include <metal_simdgroup_matrix>
+        #include <metal_math>
 
         static inline float fused_d512_nan_max(float a, float b) {
             return (isnan(a) || isnan(b)) ? NAN : max(a, b);
@@ -105,10 +106,10 @@ private enum FusedPrefillD512MSL {
             }
         };
 
-        template <typename T, int BK, int LD_KV, int THREADS>
+        template <typename T, int BK, int LD_KV, int THREADS, typename P>
         static inline void fused_d512_load_kv(
             threadgroup T* kv_smem,
-            const device T* base_ptr,
+            P base_ptr,
             int64_t s2,
             int64_t s3,
             int k_base,
@@ -128,7 +129,7 @@ private enum FusedPrefillD512MSL {
                 const int k_idx = k_base + kr;
                 threadgroup T* dst = kv_smem + kr * LD_KV + load_col;
                 if (full_tile || k_idx < N_k) {
-                    const device T* src = base_ptr + int64_t(k_idx) * s2;
+                    P src = base_ptr + int64_t(k_idx) * s2;
                     if (contig) {
                         FusedD512VecIO<T, sizeof(T)>::load_kv_contig(dst, src + load_col);
                     } else {
@@ -381,7 +382,7 @@ private enum FusedPrefillD512MSLLoop {
         }
 
         if (valid_q) {
-            const float inv_l = (isnan(l_run) || isnan(m_run)) ? NAN : ((l_run > 0.0f) ? (1.0f / l_run) : 0.0f);
+            const float inv_l = (isnan(l_run) || isnan(m_run)) ? NAN : ((l_run > 0.0f) ? metal::precise::divide(1.0f, l_run) : 0.0f);
             const size_t o_base = (size_t(bh) * size_t(N_q) + size_t(q_row)) * size_t(D);
             #pragma unroll
             for (int dd = 0; dd < TDH; ++dd) {

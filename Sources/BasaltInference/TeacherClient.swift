@@ -72,6 +72,7 @@ struct TeacherClient: Sendable {
     static let urlVariable = "BASALT_TEACHER_URL"
     static let retries = 6
     static let longestWait = 30.0
+    static let defaultSession = URLSession(configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil)
     let endpoint: URL
     let model: String
     let provider: TeacherProvider
@@ -80,17 +81,15 @@ struct TeacherClient: Sendable {
 
     init(
         _ teacher: String, model: String?, provider: TeacherProvider = .openai,
-        environment: [String: String] = ProcessInfo.processInfo.environment, session: URLSession = .shared
+        environment: [String: String] = ProcessInfo.processInfo.environment, session: URLSession? = nil
     ) throws(BasaltError) {
-        guard var url = URL(string: teacher), ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else {
-            throw .invalidRequestStructure(details: "teacher must be the http(s) URL of an OpenAI-compatible or Anthropic server, e.g. http://127.0.0.1:8080/v1")
-        }
+        var url = try Self.validateURL(teacher, environment: environment)
         let suffix = provider == .anthropic ? "messages" : "chat/completions"
         if !url.path.hasSuffix(suffix) { url.append(path: suffix) }
         endpoint = url
         self.model = model ?? "default"
         self.provider = provider
-        self.session = session
+        self.session = session.flatMap { $0 === URLSession.shared ? nil : $0 } ?? Self.defaultSession
         key = Self.key(for: url, environment: environment)
     }
 
@@ -156,7 +155,7 @@ struct TeacherClient: Sendable {
 
     func send(_ request: URLRequest) async throws(BasaltError) -> (status: Int, data: Data, wait: Double?) {
         do {
-            let (data, response) = try await session.data(for: request)
+            let (data, response) = try await session.data(for: request, delegate: NoRedirects())
             let http = response as? HTTPURLResponse
             let advised = (http?.value(forHTTPHeaderField: "Retry-After") ?? http?.value(forHTTPHeaderField: "x-ratelimit-reset-requests"))
                 .flatMap { Double($0.trimmingCharacters(in: CharacterSet(charactersIn: "s "))) }
@@ -203,5 +202,53 @@ extension TeacherClient {
             throw .invalidRequestStructure(details: "teacher score request: \(error.localizedDescription)")
         }
         return try await retrying(post(scoreEndpoint, body: body)) { try? JSONDecoder().decode(ScoreReport.self, from: $0) }
+    }
+
+    static func validateURL(
+        _ teacher: String,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws(BasaltError) -> URL {
+        guard let url = URL(string: teacher),
+              let scheme = url.scheme?.lowercased(),
+              ["http", "https"].contains(scheme),
+              let rawHost = url.host,
+              !rawHost.isEmpty else {
+            throw .invalidRequestStructure(details: "teacher must be the http(s) URL of an OpenAI-compatible or Anthropic server, e.g. http://127.0.0.1:8080/v1")
+        }
+        let host = normalizedHost(rawHost)
+        if MultimodalURLGuard.isPrivateOrLoopbackHost(host), !matchesTrustedEndpoint(url, environment: environment) {
+            throw .invalidRequestStructure(details: "teacher URL host '\(host)' resolves to a private, loopback, or link-local network (SSRF protection)")
+        }
+        return url
+    }
+
+    private static func matchesTrustedEndpoint(_ url: URL, environment: [String: String]) -> Bool {
+        guard let raw = environment[urlVariable],
+              let trusted = URL(string: raw),
+              let scheme = trusted.scheme?.lowercased(),
+              ["http", "https"].contains(scheme),
+              let trustedHost = trusted.host,
+              !trustedHost.isEmpty,
+              let urlHost = url.host else {
+            return false
+        }
+        return url.scheme?.lowercased() == scheme
+            && normalizedHost(urlHost) == normalizedHost(trustedHost)
+            && effectivePort(for: url, scheme: scheme) == effectivePort(for: trusted, scheme: scheme)
+    }
+
+    private static func effectivePort(for url: URL, scheme: String) -> Int {
+        url.port ?? (scheme == "https" ? 443 : 80)
+    }
+
+    private static func normalizedHost(_ rawHost: String) -> String {
+        var host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if host.hasPrefix("["), host.hasSuffix("]") {
+            host = String(host.dropFirst().dropLast())
+        }
+        if let zone = host.firstIndex(of: "%") {
+            host = String(host[..<zone])
+        }
+        return host
     }
 }

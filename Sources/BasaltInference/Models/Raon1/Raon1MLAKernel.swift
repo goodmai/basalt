@@ -131,6 +131,7 @@ extension Raon1MLAKernel {
 
 private enum Raon1MLAMetal {
     static let header = """
+        #include <metal_math>
         static inline float raon1_mla_nan_max(float a, float b) {
           return (isnan(a) || isnan(b)) ? NAN : max(a, b);
         }
@@ -212,7 +213,7 @@ private enum Raon1MLAMetal {
         const int64_t k_end = K;
         """ + loadQueriesAndLoop + """
         auto out_ptr = out + n * int64_t(Dk);
-        const float inv_l = (isnan(l_sum) || isnan(m_val)) ? NAN : ((l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f);
+        const float inv_l = (isnan(l_sum) || isnan(m_val)) ? NAN : ((l_sum > 0.0f) ? metal::precise::divide(1.0f, l_sum) : 0.0f);
         for (int i = 0; i < N_L; ++i) {
           const int idx = lane + i * 32;
           if (idx < Dk) { out_ptr[idx] = static_cast<InT>(acc[i] * inv_l); }
@@ -287,7 +288,7 @@ private enum Raon1MLAMetal {
         }
 
         auto out_ptr = out + n * int64_t(Dk);
-        const float inv_l = (bad || isnan(l_total)) ? NAN : ((l_total > 0.0f) ? (1.0f / l_total) : 0.0f);
+        const float inv_l = (bad || isnan(l_total)) ? NAN : ((l_total > 0.0f) ? metal::precise::divide(1.0f, l_total) : 0.0f);
         for (int i = 0; i < N_L; ++i) {
           const int idx = lane + i * 32;
           if (idx < Dk) { out_ptr[idx] = static_cast<InT>(acc[i] * inv_l); }

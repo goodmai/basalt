@@ -3,6 +3,7 @@ import MLX
 enum Qwen4DecodeKernelMSL {
     static let header = """
         #include <metal_simdgroup>
+        #include <metal_math>
 
         inline float q4d_wht32(float v, int lane) {
             for (int h = 1; h < 32; h <<= 1) {
@@ -225,7 +226,7 @@ enum Qwen4DecodeKernelMSL {
             if (HAS_SHARED) {
                 float sh = float(shared_out[row]);
                 if (HAS_GATE) {
-                    const float g = 1.0f / (1.0f + exp(-float(shared_gate[0])));
+                    const float g = metal::precise::divide(1.0f, 1.0f + metal::precise::exp(-float(shared_gate[0])));
                     sh = float(static_cast<T>(g)) * sh;
                 }
                 outAcc += sh;

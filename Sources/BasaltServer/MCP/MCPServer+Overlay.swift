@@ -1,11 +1,15 @@
 import BasaltCore
+import BasaltHarness
 import Foundation
 
 struct OverlayImportArguments: Sendable, Equatable {
     let manifest: OverlayManifest
     let gate: GateRequest?
 
-    init(mcp args: [String: Any]?) throws(MCPFailure) {
+    init(
+        mcp args: [String: Any]?,
+        allowedRoots: [URL] = HarnessLoader.allowedRoots() + SARMHeadPathPolicy.defaultAllowedRoots()
+    ) throws(MCPFailure) {
         let jsonArg = MCPArguments.present("json", in: args)
         let manifestArg = MCPArguments.present("manifest", in: args)
         let pathArg = MCPArguments.present("path", in: args)
@@ -24,7 +28,12 @@ struct OverlayImportArguments: Sendable, Equatable {
             guard let path = pathArg as? String, !path.isEmpty else {
                 throw .invalidParams("path must be a non-empty string")
             }
-            manifest = try Self.decode { try OverlayManifest.load(fromFile: path) }
+            let validatedPath = try MCPPathSecurity.validateRegularFile(
+                path,
+                allowedRoots: allowedRoots,
+                maxBytes: OverlayManifest.maxFileBytes
+            )
+            manifest = try Self.decode { try OverlayManifest.load(fromFile: validatedPath) }
         }
         gate = try MCPArguments.present("gate", in: args).map { value throws(MCPFailure) in
             try GateRequest(mcp: value)
@@ -96,7 +105,11 @@ extension MCPServer {
     }
 
     func overlayImport(_ args: [String: Any]?) async throws(MCPFailure) -> ToolResult {
-        let parsed = try OverlayImportArguments(mcp: args)
+        try await overlayImport(args, allowedRoots: harnessRoots + adapterAllowedRoots)
+    }
+
+    func overlayImport(_ args: [String: Any]?, allowedRoots: [URL]) async throws(MCPFailure) -> ToolResult {
+        let parsed = try OverlayImportArguments(mcp: args, allowedRoots: allowedRoots)
         do throws(BasaltError) {
             let verdict = try await orchestrator.researchIfIdle { model throws(BasaltError) in
                 try await ResearchCall.lab(model).importOverlay(parsed.manifest, gate: parsed.gate)

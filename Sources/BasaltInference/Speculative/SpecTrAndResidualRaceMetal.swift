@@ -312,6 +312,7 @@ extension SpecTrAndResidualRaceMetal {
 private let verifyHeader = """
 #include <metal_stdlib>
 #include <metal_simdgroup>
+#include <metal_math>
 using namespace metal;
 
 inline float basalt_spec_u01(uint seed, uint step, uint idx) {
@@ -321,7 +322,7 @@ inline float basalt_spec_u01(uint seed, uint step, uint idx) {
     h ^= h >> 15u;
     h *= 0x846CA68Bu;
     h ^= h >> 16u;
-    float u = (float(h >> 8u) + 0.5f) * (1.0f / 16777216.0f);
+    float u = (float(h >> 8u) + 0.5f) * 0x1.0p-24f;
     return clamp(u, 1e-7f, 1.0f - 1e-7f);
 }
 
@@ -440,7 +441,7 @@ private let verifySource = """
         return;
     }
 
-    const float inv_t = 1.0f / max(temp, 1e-6f);
+    const float inv_t = metal::precise::divide(1.0f, max(temp, 1e-6f));
     int acc = STEPS;
     for (int s = 0; s < STEPS; s++) {
         basalt_spec_softmax(t_logits, size_t(s) * size_t(V), V, inv_t, lane, p_res);
@@ -472,7 +473,7 @@ private let verifySource = """
             if (pos_sum <= 1e-12f) {
                 break;
             }
-            float inv_pos = 1.0f / pos_sum;
+            float inv_pos = metal::precise::divide(1.0f, pos_sum);
             for (int v = int(lane); v < V; v += 32) {
                 p_res[v] = max(0.0f, p_res[v] - q_buf[v]) * inv_pos;
             }

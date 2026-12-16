@@ -57,7 +57,7 @@ final class Llama4Attention: Module {
         let ropeOffset = cache?.ropeOffset
         var queries = qProj(x).reshaped(batch, length, numHeads, headDim).transposed(0, 2, 1, 3)
         var keys = kProj(x).reshaped(batch, length, numKVHeads, headDim).transposed(0, 2, 1, 3)
-        let values = vProj(x).reshaped(batch, length, numKVHeads, headDim).transposed(0, 2, 1, 3)
+        var values = vProj(x).reshaped(batch, length, numKVHeads, headDim).transposed(0, 2, 1, 3)
 
         if let rope {
             queries = applyRotaryPosition(rope, to: queries, offset: ropeOffset)
@@ -72,9 +72,18 @@ final class Llama4Attention: Module {
             queries = (queries.asType(.float32) * attnMultiplier.reshaped(1, 1, length, 1)).asType(queries.dtype)
         }
 
-        let effectiveMask = resolvedMask(baseMask: mask, qOffset: prevOffset, qLen: length)
-        var attended = attentionWithCacheUpdate(
-            queries: queries, keys: keys, values: values, cache: cache, scale: scale, mask: effectiveMask
+        if let cache {
+            (keys, values) = cache.update(keys: keys, values: values)
+        }
+        let effectiveMask = resolvedMask(
+            baseMask: mask,
+            qOffset: prevOffset,
+            qLen: length,
+            kLen: keys.dim(2),
+            cache: cache
+        )
+        var attended = MLXFast.scaledDotProductAttention(
+            queries: queries, keys: keys, values: values, scale: scale, mask: effectiveMask
         )
         if let probe {
             if let hMask = probe.headMask(layer: layerIdx) {
@@ -93,18 +102,60 @@ final class Llama4Attention: Module {
     }
 
     private func resolvedMask(
-        baseMask: MLXFast.ScaledDotProductAttentionMaskMode, qOffset: Int, qLen: Int
+        baseMask: MLXFast.ScaledDotProductAttentionMaskMode,
+        qOffset: Int,
+        qLen: Int,
+        kLen: Int,
+        cache: KVCache?
     ) -> MLXFast.ScaledDotProductAttentionMaskMode {
         guard isChunkedRoPE else { return baseMask }
         let totalLen = qOffset + qLen
         guard totalLen > 1 else { return baseMask }
-        let qPos = MLXArray(Int32(qOffset) ..< Int32(totalLen)).reshaped(qLen, 1)
-        let kPos = MLXArray(Int32(0) ..< Int32(totalLen)).reshaped(1, totalLen)
+        let effKLen: Int = if case .array(let arr) = baseMask { arr.dim(-1) } else { kLen }
         let chunk = Int32(max(1, chunkSize))
+        let (qPos, kPos) = chunkPositions(qOffset: qOffset, qLen: qLen, kLen: effKLen, cache: cache)
         let sameChunk = (qPos / chunk) .== (kPos / chunk)
-        let causal = kPos .<= qPos
-        let allowed = sameChunk .&& causal
+        if case .array(let arr) = baseMask {
+            if arr.dtype == .bool {
+                return .array(arr .&& sameChunk)
+            }
+            return .array(MLX.where(sameChunk, arr, MLXArray(-Float.infinity, dtype: arr.dtype)))
+        }
+        let allowed = sameChunk .&& (kPos .<= qPos)
         return .array(MLX.where(allowed, MLXArray(Float(0)), MLXArray(-Float.infinity)))
+    }
+
+    private func chunkPositions(
+        qOffset: Int,
+        qLen: Int,
+        kLen: Int,
+        cache: KVCache?
+    ) -> (MLXArray, MLXArray) {
+        let totalLen = qOffset + qLen
+        let kStart = totalLen - kLen
+        if let batchCache = cache as? BatchKVCache {
+            let pad = MLXArray(batchCache.leftPadding.map(Int32.init)).reshaped(batchCache.leftPadding.count, 1, 1, 1)
+            let qPos = MLXArray(Int32(qOffset) ..< Int32(totalLen)).reshaped(1, 1, qLen, 1) - pad
+            let kPos = MLXArray(Int32(kStart) ..< Int32(totalLen)).reshaped(1, 1, 1, kLen) - pad
+            return (qPos, kPos)
+        }
+        if let rotating = cache as? RotatingKVCache, qLen == 1 {
+            let meta = rotating.metaState
+            if meta.count >= 7, meta[6] == "true", let keep = Int(meta[0]), let idx = Int(meta[4]), kLen > keep {
+                var positions = [Int32](repeating: 0, count: kLen)
+                for slot in 0 ..< keep { positions[slot] = Int32(slot) }
+                let ringLen = kLen - keep
+                for slot in keep ..< kLen {
+                    let age = (slot - idx + ringLen) % ringLen
+                    positions[slot] = Int32(kStart + keep + age)
+                }
+                let qPos = MLXArray(Int32(qOffset) ..< Int32(totalLen)).reshaped(qLen, 1)
+                return (qPos, MLXArray(positions).reshaped(1, kLen))
+            }
+        }
+        let qPos = MLXArray(Int32(qOffset) ..< Int32(totalLen)).reshaped(qLen, 1)
+        let kPos = MLXArray(Int32(kStart) ..< Int32(totalLen)).reshaped(1, kLen)
+        return (qPos, kPos)
     }
 }
 

@@ -59,13 +59,13 @@ struct StepJEPAEMAState {
     }
 }
 
-private struct StepJEPABuiltSample {
+struct StepJEPABuiltSample {
     let segments: [StepJEPASegmentInput]
     let stepTokenTargets: [[Int32]]
     let answerTargets: [Int32]
 }
 
-private enum StepJEPATrainSupport {
+enum StepJEPATrainSupport {
     static func buildSegments(
         sample: StepJEPASample, tokenizer: any MLXLMCommon.Tokenizer, maxSteps: Int, maxSeqLen: Int
     ) -> StepJEPABuiltSample {
@@ -95,8 +95,8 @@ private enum StepJEPATrainSupport {
         guard let (hidden, ranges) = try? StepJEPAForward.encodeMaskedSegments(
             model: mod.backbone, components: mod.components, inputs: built.segments
         ) else {
-            let z = MLXArray(Float(0))
-            return [z, z, z, z, z, z, z]
+            let nan = MLXArray(Float.nan)
+            return [nan, nan, nan, nan, nan, nan, nan]
         }
         let stepEmbeddings = (0 ..< max(1, ranges.count - 1)).map {
             hidden[0..., ranges[$0], 0...].mean(axis: 1, keepDims: true)
@@ -190,6 +190,12 @@ extension MLXInferenceEngine {
         model: Module,
         tokenizer: any MLXLMCommon.Tokenizer
     ) throws -> StepJEPATrainReport {
+        let backbone = LeJEPABackbone.headlessBackbone(of: model)
+        guard StepJEPAForward.childUnary(of: backbone, key: "embed_tokens") != nil,
+              StepJEPAForward.childUnary(of: backbone, key: "norm") != nil,
+              !LeJEPABackbone.layers(of: backbone).isEmpty else {
+            throw BasaltError.invalidRequestStructure(details: "train_stepjepa: backbone requires embed_tokens, norm, and non-empty transformer layers")
+        }
         let probeIds = Array(tokenizer.encode(text: "step", addSpecialTokens: true).prefix(4).map(Int32.init))
         let arr = MLXArray(probeIds.isEmpty ? [Int32(1)] : probeIds, [1, max(1, probeIds.count)])
         guard let hidden = LeJEPABackbone.encode(model: model, inputIds: arr, isCausal: true).hiddenStates else {

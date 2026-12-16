@@ -1,4 +1,5 @@
 import BasaltCore
+import Foundation
 
 private struct MCPAdapterOptions {
     let qaloraGroupSize: Int?
@@ -311,6 +312,31 @@ extension TrainRequest {
         optimizerOptions = try TrainingOptimizerOptions.fromMCP(args, kind: optimizer)
         output = try MCPArguments.string("output", in: args)
         ulmfit = try MCPClassicPEFTHelper.parseULMFiT(args)
+    }
+
+    mutating func validatePaths(harnessRoots: [URL], adapterRoots: [URL]) throws(MCPFailure) {
+        if case .file(let path) = tasks {
+            let validated = try MCPPathSecurity.validateRegularFile(
+                path,
+                allowedRoots: harnessRoots,
+                maxBytes: VerifyLimits.maxCorpusBytes
+            )
+            tasks = .file(validated)
+        }
+        if let protectedPath = spectralOptions?.cordaProtectedPromptsPath {
+            spectralOptions?.cordaProtectedPromptsPath = try MCPPathSecurity.validateRegularFile(
+                protectedPath,
+                allowedRoots: harnessRoots,
+                maxBytes: VerifyLimits.maxCorpusBytes
+            )
+        }
+        if let outputPath = output {
+            output = try MCPPathSecurity.validateOutputPath(
+                outputPath,
+                allowedRoots: adapterRoots,
+                defaultBase: adapterRoots.first
+            )
+        }
     }
 }
 

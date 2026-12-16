@@ -252,6 +252,7 @@ private enum DualBlockFlashAttentionMSL {
     static let header = """
         #include <metal_simdgroup>
         #include <metal_simdgroup_matrix>
+        #include <metal_math>
 
         static inline float dual_nan_max(float a, float b) {
             return (isnan(a) || isnan(b)) ? NAN : max(a, b);
@@ -461,7 +462,7 @@ private enum DualBlockFlashAttentionMSL {
         }
 
         if (valid_q) {
-            const float inv_l = (isnan(l_run) || isnan(m_run)) ? NAN : ((l_run > 0.0f) ? (1.0f / l_run) : 0.0f);
+            const float inv_l = (isnan(l_run) || isnan(m_run)) ? NAN : ((l_run > 0.0f) ? metal::precise::divide(1.0f, l_run) : 0.0f);
             const size_t o_base = (size_t(bh) * size_t(N_q) + size_t(q_row)) * size_t(D);
             for (int dd = 0; dd < TDH; ++dd) {
                 const int d_col = d_part * DH + dd * 8 + sn;

@@ -392,7 +392,7 @@ private let qwen4GDNDecodeStepKernel = MLXFast.metalKernel(
         }
 
         const float b_f = float(b[n]);
-        const float beta_val = 1.0f / (1.0f + exp(-b_f));
+        const float beta_val = metal::precise::divide(1.0f, 1.0f + metal::precise::exp(-b_f));
         const float a_plus_dt = float(a[n]) + float(dt_bias[hv_idx]);
         const float sp = (a_plus_dt > 0.0f) ? (a_plus_dt + log1p(exp(-a_plus_dt))) : log1p(exp(a_plus_dt));
         const float neg_decay = (sp == 0.0f) ? 0.0f : (-exp(float(a_log[hv_idx])) * sp);
@@ -476,9 +476,10 @@ private let qwen4GDNDecodeStepKernel = MLXFast.metalKernel(
         for (int dv = tid; dv < Dv; dv += TG) {
             const float normed = float(static_cast<T>(vy_shared[dv] * inv_rms)) * float(norm_w[dv]);
             const float gv = float(z[headBase + size_t(dv)]);
-            const float sig = 1.0f / (1.0f + exp(-gv));
+            const float sig = metal::precise::divide(1.0f, 1.0f + metal::precise::exp(-gv));
             const float act = USE_SIGMOID ? sig : ((gv < -88.0f) ? 0.0f : (gv * sig));
             gated_out[headBase + size_t(dv)] = static_cast<T>(normed * act);
         }
-        """
+        """,
+    header: "#include <metal_math>\n"
 )

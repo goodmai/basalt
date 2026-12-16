@@ -381,7 +381,7 @@ private let sageMXSource = """
         }
     }
 
-    const float inv_l = (isnan(l_run) || isnan(m_run)) ? NAN : ((l_run > 0.0f) ? (1.0f / l_run) : 0.0f);
+    const float inv_l = (isnan(l_run) || isnan(m_run)) ? NAN : ((l_run > 0.0f) ? metal::precise::divide(1.0f, l_run) : 0.0f);
     for (int b = 0; b < BLOCKS; ++b) {
         out[q_base + size_t(b * 32 + lane)] = static_cast<T>(o_acc[b] * inv_l);
     }
@@ -392,5 +392,5 @@ private let sageMXFlashKernel = MLXFast.metalKernel(
     inputNames: ["q_c", "k_c", "v_in", "delta_s", "params", "shapes"],
     outputNames: ["out"],
     source: sageMXSource,
-    header: BasaltMetalSubstrate.combinedHeader + SageMXAttentionMetal.onlineSoftmaxPNQHeader
+    header: "#include <metal_math>\n" + BasaltMetalSubstrate.combinedHeader + SageMXAttentionMetal.onlineSoftmaxPNQHeader
 )

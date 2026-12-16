@@ -21,9 +21,12 @@ extension SpectralInitMath {
     ) -> EVASpectrum {
         switch stats {
         case .covariance(let cov, _):
-            let sym = 0.5 * (cov.asType(.float32) + cov.asType(.float32).T)
-            let dim = sym.dim(0)
+            let dim = cov.ndim >= 2 ? min(cov.dim(0), cov.dim(1)) : 0
             let r = min(maxRank, dim)
+            guard dim > 0, r > 0 else {
+                return EVASpectrum(rightVectors: MLXArray.zeros([max(0, dim), 0], dtype: .float32), explainedVariances: [])
+            }
+            let sym = 0.5 * (cov.asType(.float32) + cov.asType(.float32).T)
             if dim > 256 && r < dim / 2 {
                 let diagSum = MLX.diagonal(sym).sum()
                 eval(diagSum)
@@ -39,14 +42,21 @@ extension SpectralInitMath {
             let hostVals = eigVals.asArray(Float.self).map { max(0, $0) }
             let total = max(hostVals.reduce(0, +), 1e-12)
             let descIndices = Array((0 ..< hostVals.count).reversed().prefix(r))
-            let vecs = eigVecs[0..., descIndices.first! ..< descIndices.first! + 1]
+            guard let firstIdx = descIndices.first else {
+                return EVASpectrum(rightVectors: MLXArray.zeros([max(0, dim), 0], dtype: .float32), explainedVariances: [])
+            }
+            let vecs = eigVecs[0..., firstIdx ..< firstIdx + 1]
             let gathered = descIndices.count == 1 ? vecs : MLX.take(eigVecs, MLXArray(descIndices.map(Int32.init)), axis: 1)
             let ratios = descIndices.map { hostVals[$0] / total }
             eval(gathered)
             return EVASpectrum(rightVectors: gathered, explainedVariances: ratios)
         case .samples(let x, _):
             let x32 = x.asType(.float32)
-            let r = min(maxRank, min(x32.dim(0), x32.dim(1)))
+            let dim = x32.ndim >= 2 ? x32.dim(1) : 0
+            let r = min(maxRank, min(x32.ndim >= 2 ? x32.dim(0) : 0, dim))
+            guard dim > 0, r > 0 else {
+                return EVASpectrum(rightVectors: MLXArray.zeros([max(0, dim), 0], dtype: .float32), explainedVariances: [])
+            }
             let svd = RandomizedSVD.decompose(x32, rank: r, oversampling: 8, powerIterations: 4, seed: seed)
             let totalEnergy = max((x32 * x32).sum().item(Float.self), 1e-12)
             let sHost = svd.s.asArray(Float.self)

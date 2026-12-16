@@ -3,11 +3,12 @@ import MLX
 enum Qwen4TierB2MSL {
     static let header = """
         #include <metal_simdgroup>
+        #include <metal_math>
 
         constant float Q4B2_Q3_SCALE16[16] = {
-            1.0f, 0.125f, 1.0f / 64.0f, 1.0f / 512.0f, 1.0f / 4096.0f,
-            1.0f, 0.25f, 1.0f / 32.0f, 1.0f / 256.0f, 1.0f / 2048.0f,
-            1.0f, 0.5f, 1.0f / 16.0f, 1.0f / 128.0f, 1.0f / 1024.0f, 1.0f / 8192.0f
+            1.0f, 0.125f, 0.015625f, 0.001953125f, 0.000244140625f,
+            1.0f, 0.25f, 0.03125f, 0.00390625f, 0.00048828125f,
+            1.0f, 0.5f, 0.0625f, 0.0078125f, 0.0009765625f, 0.0001220703125f
         };
 
         inline float q4b2_wht32(float v, int lane) {
@@ -71,7 +72,8 @@ enum Qwen4TierB2MSL {
             return a;
         }
 
-        inline float q4b2_q3_dot64_tg(const device uint* wPtr, threadgroup const float* xp) {
+        template <typename P>
+        inline float q4b2_q3_dot64_tg(P wPtr, threadgroup const float* xp) {
             const uint w0 = wPtr[0], w1 = wPtr[1], w2 = wPtr[2];
             const uint w3 = wPtr[3], w4 = wPtr[4], w5 = wPtr[5];
             return q4b2_q3_dot16_tg(w0 & 0xffffu, w0 >> 16, w1 & 0xffffu, xp)
@@ -291,7 +293,7 @@ extension Qwen4TierB2MSL {
             if (HAS_SHARED) {
                 float sh = float(shared_out[row]);
                 if (HAS_GATE) {
-                    const float g = 1.0f / (1.0f + exp(-float(shared_gate[0])));
+                    const float g = metal::precise::divide(1.0f, 1.0f + metal::precise::exp(-float(shared_gate[0])));
                     sh = float(static_cast<T>(g)) * sh;
                 }
                 outAcc += sh;
@@ -346,7 +348,7 @@ extension Qwen4TierB2MSL {
             const float uVal = q4b2_sum4_sub(part);
             if (sub == 0) {
                 const float uT = float(static_cast<T>(uVal));
-                const float sig = 1.0f / (1.0f + exp(-uT));
+                const float sig = metal::precise::divide(1.0f, 1.0f + metal::precise::exp(-uT));
                 acc = fma(sig, float(normed[row]), acc);
             }
         }

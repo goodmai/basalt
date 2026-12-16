@@ -16,18 +16,18 @@ private enum ConfigDecode {
     static func value<K: CodingKey, T: Decodable>(
         _ c: KeyedDecodingContainer<K>,
         _ k1: K,
-        fallback: T
+        fallback: @autoclosure () -> T
     ) throws -> T {
-        try c.decodeIfPresent(T.self, forKey: k1) ?? fallback
+        try c.decodeIfPresent(T.self, forKey: k1) ?? fallback()
     }
 
     static func alias<K: CodingKey, T: Decodable>(
         _ c: KeyedDecodingContainer<K>,
         _ k1: K,
         _ k2: K,
-        fallback: T
+        fallback: @autoclosure () -> T
     ) throws -> T {
-        try first(c, k1, k2) ?? fallback
+        try first(c, k1, k2) ?? fallback()
     }
 
     static func required<K: CodingKey, T: Decodable>(
@@ -52,6 +52,15 @@ private enum ConfigDecode {
     static func exactProduct(_ a: Int, _ b: Int, equals target: Int) -> Bool {
         let p = a.multipliedReportingOverflow(by: b)
         return a >= 1 && b >= 1 && !p.overflow && p.partialValue == target
+    }
+
+    static func scaledInt(_ dim: Int, by ratio: Double, minResult: Int? = nil) -> Int? {
+        guard dim >= 1, ratio.isFinite, ratio > 0 else { return nil }
+        let product = (Double(dim) * ratio).rounded()
+        guard product.isFinite, product < Double(Int.max) else { return nil }
+        let raw = Int(product)
+        if let minResult { return max(minResult, raw) }
+        return raw >= 1 ? raw : nil
     }
 }
 
@@ -92,7 +101,9 @@ public struct TTTConfiguration: Decodable, Sendable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         vocabSize = try c.decode(Int.self, forKey: .vocabSize)
         hiddenSize = try c.decode(Int.self, forKey: .hiddenSize)
-        intermediateSize = try ConfigDecode.value(c, .intermediateSize, fallback: hiddenSize * 4)
+        intermediateSize = try ConfigDecode.value(
+            c, .intermediateSize, fallback: ConfigDecode.scaledInt(hiddenSize, by: 4.0) ?? 0
+        )
         numHiddenLayers = try c.decode(Int.self, forKey: .numHiddenLayers)
         numAttentionHeads = try ConfigDecode.required(c, .numAttentionHeads, .numHeads)
         let defaultHeadDim = numAttentionHeads > 0 ? hiddenSize / numAttentionHeads : 0
@@ -173,7 +184,9 @@ public struct TitansConfiguration: Decodable, Sendable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         vocabSize = try c.decode(Int.self, forKey: .vocabSize)
         hiddenSize = try c.decode(Int.self, forKey: .hiddenSize)
-        intermediateSize = try ConfigDecode.value(c, .intermediateSize, fallback: hiddenSize * 4)
+        intermediateSize = try ConfigDecode.value(
+            c, .intermediateSize, fallback: ConfigDecode.scaledInt(hiddenSize, by: 4.0) ?? 0
+        )
         numHiddenLayers = try c.decode(Int.self, forKey: .numHiddenLayers)
         numAttentionHeads = try ConfigDecode.required(c, .numAttentionHeads, .numHeads)
         numKeyValueHeads = try ConfigDecode.value(c, .numKeyValueHeads, fallback: numAttentionHeads)
@@ -204,6 +217,8 @@ public struct TitansConfiguration: Decodable, Sendable, Equatable {
 
     private func validate(in c: KeyedDecodingContainer<CodingKeys>) throws {
         let gqaOK = numKeyValueHeads >= 1 && numAttentionHeads.isMultiple(of: numKeyValueHeads)
+        let memHiddenProd = headDim.multipliedReportingOverflow(by: memoryHiddenMultiplier)
+        let memHiddenOK = memoryHiddenMultiplier >= 1 && !memHiddenProd.overflow
         try ConfigDecode.verify([
             (vocabSize >= 1, .vocabSize, "titans requires vocab_size >= 1"),
             (hiddenSize >= 1, .hiddenSize, "titans requires hidden_size >= 1"),
@@ -212,7 +227,7 @@ public struct TitansConfiguration: Decodable, Sendable, Equatable {
             (ConfigDecode.exactProduct(numAttentionHeads, headDim, equals: hiddenSize), .headDim, "titans requires num_attention_heads * head_dim == hidden_size"),
             (gqaOK, .numKeyValueHeads, "titans requires num_attention_heads divisible by num_key_value_heads"),
             (memoryDepth == 1 || memoryDepth == 2, .memoryDepth, "titans requires memory_depth in {1, 2}"),
-            (memoryHiddenMultiplier >= 1, .memoryHiddenMultiplier, "titans requires memory_hidden_multiplier >= 1"),
+            (memHiddenOK, .memoryHiddenMultiplier, "titans requires memory_hidden_multiplier >= 1 without overflow"),
             (numPersistentTokens >= 0, .numPersistentTokens, "titans requires num_persistent_tokens >= 0"),
             (chunkSize >= 1, .chunkSize, "titans requires chunk_size >= 1"),
             (windowSize >= 1, .windowSize, "titans requires window_size >= 1"),
@@ -266,7 +281,7 @@ public struct LaCTConfiguration: Decodable, Sendable, Equatable {
     public let tieWordEmbeddings: Bool
 
     public var fastWeightHiddenDim: Int {
-        max(1, Int((Float(fastWeightHeadDim) * fastWeightInterMulti).rounded()))
+        ConfigDecode.scaledInt(fastWeightHeadDim, by: Double(fastWeightInterMulti), minResult: 1) ?? 1
     }
 
     enum CodingKeys: String, CodingKey {
@@ -289,7 +304,9 @@ public struct LaCTConfiguration: Decodable, Sendable, Equatable {
         vocabSize = try c.decode(Int.self, forKey: .vocabSize)
         hiddenSize = try c.decode(Int.self, forKey: .hiddenSize)
         let ratio = try ConfigDecode.value(c, .hiddenRatio, fallback: Float(4.0))
-        intermediateSize = try ConfigDecode.value(c, .intermediateSize, fallback: Int((Float(hiddenSize) * ratio).rounded()))
+        intermediateSize = try ConfigDecode.value(
+            c, .intermediateSize, fallback: ConfigDecode.scaledInt(hiddenSize, by: Double(ratio)) ?? 0
+        )
         numHiddenLayers = try c.decode(Int.self, forKey: .numHiddenLayers)
         numAttentionHeads = try ConfigDecode.required(c, .numAttentionHeads, .numAttnHeads, .numHeads)
         numKeyValueHeads = try ConfigDecode.value(c, .numKeyValueHeads, fallback: numAttentionHeads)
@@ -328,6 +345,9 @@ public struct LaCTConfiguration: Decodable, Sendable, Equatable {
         let gqaOK = numKeyValueHeads >= 1 && numAttentionHeads.isMultiple(of: numKeyValueHeads)
         let fwProd = numFastWeightHeads.multipliedReportingOverflow(by: fastWeightHeadDim)
         let fwOK = numFastWeightHeads >= 1 && fastWeightHeadDim >= 1 && !fwProd.overflow && fwProd.partialValue >= 1
+        let fwInterOK = ConfigDecode.scaledInt(
+            fastWeightHeadDim, by: Double(fastWeightInterMulti), minResult: 1
+        ) != nil
         try ConfigDecode.verify([
             (vocabSize >= 1, .vocabSize, "lact requires vocab_size >= 1"),
             (hiddenSize >= 1, .hiddenSize, "lact requires hidden_size >= 1"),
@@ -336,7 +356,7 @@ public struct LaCTConfiguration: Decodable, Sendable, Equatable {
             (ConfigDecode.exactProduct(numAttentionHeads, headDim, equals: hiddenSize), .headDim, "lact requires num_attention_heads * head_dim == hidden_size"),
             (gqaOK, .numKeyValueHeads, "lact requires num_attention_heads divisible by num_key_value_heads"),
             (fwOK, .fastWeightHeadDim, "lact requires positive fast-weight head dimensions"),
-            (fastWeightInterMulti > 0 && fastWeightInterMulti.isFinite, .fastWeightInterMulti, "lact requires positive finite inter_multi"),
+            (fwInterOK, .fastWeightInterMulti, "lact requires positive finite inter_multi within Int bounds"),
             (chunkSize >= 1, .chunkSize, "lact requires chunk_size >= 1"),
             (windowSize >= 1, .windowSize, "lact requires window_size >= 1"),
             (convKernel >= 0, .convKernel, "lact requires conv_kernel >= 0"),

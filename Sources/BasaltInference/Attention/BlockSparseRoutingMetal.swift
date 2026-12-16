@@ -547,7 +547,7 @@ private let mobaSparseSource = """
         }
     }
 
-    const float inv_l = (isnan(l_run) || isnan(m_run)) ? NAN : ((l_run > 0.0f) ? (1.0f / l_run) : 0.0f);
+    const float inv_l = (isnan(l_run) || isnan(m_run)) ? NAN : ((l_run > 0.0f) ? metal::precise::divide(1.0f, l_run) : 0.0f);
     device T* out_ptr = out + (size_t(h) * size_t(LQ) + size_t(qi)) * size_t(D);
     for (int b = 0; b < BLOCKS; ++b) {
         out_ptr[b * 32 + lane] = static_cast<T>(o_acc[b] * inv_l);
@@ -559,5 +559,5 @@ private let mobaSparseKernel = MLXFast.metalKernel(
     inputNames: ["q_in", "k_in", "v_in", "sel_blocks", "params", "shapes"],
     outputNames: ["out"],
     source: mobaSparseSource,
-    header: BasaltMetalSubstrate.combinedHeader
+    header: "#include <metal_math>\n" + BasaltMetalSubstrate.combinedHeader
 )

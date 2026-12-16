@@ -56,6 +56,7 @@ package enum DeepseekV3MoEGateKernel {
             inputNames: ["logits", "bias", "params"],
             outputNames: ["out_indices", "out_scores"],
             source: DeepseekV3MoEMetal.topKSource,
+            header: "#include <metal_math>\n",
             ensureRowContiguous: true
         )
     }
@@ -73,7 +74,7 @@ private enum DeepseekV3MoEMetal {
           const int e = lane + j * 32;
           if (e < E) {
             const float x = float(logits[row * int64_t(E) + int64_t(e)]);
-            const float sig = 1.0f / (1.0f + exp(-x));
+            const float sig = metal::precise::divide(1.0f, 1.0f + metal::precise::exp(-x));
             orig[j] = sig;
             biased[j] = sig + float(bias[e]);
           } else {
@@ -116,7 +117,7 @@ private enum DeepseekV3MoEMetal {
         if (lane == 0) {
           const float scale = params[0];
           const bool renorm = (params[1] > 0.5f) && (K > 1);
-          const float inv_sum = renorm ? (1.0f / sum_w) : 1.0f;
+          const float inv_sum = renorm ? ((sum_w > 0.0f) ? metal::precise::divide(1.0f, sum_w) : 0.0f) : 1.0f;
           for (int slot = 0; slot < K; ++slot) {
             out_indices[row * int64_t(K) + int64_t(slot)] = picked_idx[slot];
             out_scores[row * int64_t(K) + int64_t(slot)] = picked_w[slot] * inv_sum * scale;
