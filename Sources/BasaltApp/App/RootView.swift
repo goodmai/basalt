@@ -31,7 +31,9 @@ public struct RootView: View {
                         if let update = model.visibleUpdate {
                             UpdateBannerView(
                                 update: update,
+                                selfUpdatePhase: model.selfUpdatePhase,
                                 onWhatsNew: { model.showingReleaseNotes = true },
+                                onInstallAndRestart: { Task { await model.installAndRestart() } },
                                 onDismiss: { model.dismissUpdate() }
                             )
                         }
@@ -46,7 +48,11 @@ public struct RootView: View {
         .onChange(of: model.selection) { _, id in restored = id?.raw.uuidString ?? "" }
         .sheet(isPresented: $model.showingReleaseNotes) {
             if let update = model.update {
-                ReleaseNotesSheet(update: update) {
+                ReleaseNotesSheet(
+                    update: update,
+                    selfUpdatePhase: model.selfUpdatePhase,
+                    onInstallAndRestart: { Task { await model.installAndRestart() } }
+                ) {
                     model.showingReleaseNotes = false
                 }
             }

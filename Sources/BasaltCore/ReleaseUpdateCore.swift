@@ -1,25 +1,57 @@
 import Darwin
 import Foundation
 
+public struct ReleaseAsset: Sendable, Equatable, Codable {
+    public var name: String
+    public var downloadURL: URL
+    public var size: Int
+    public var digest: String?
+
+    public init(
+        name: String,
+        downloadURL: URL,
+        size: Int,
+        digest: String? = nil
+    ) {
+        self.name = name
+        self.downloadURL = downloadURL
+        self.size = size
+        self.digest = digest
+    }
+}
+
 public struct ReleaseUpdate: Sendable, Equatable, Codable {
     public var version: String
     public var url: URL
     public var title: String
     public var notes: String
     public var publishedAt: Date?
+    public var assets: [ReleaseAsset]
 
     public init(
         version: String,
         url: URL,
         title: String = "",
         notes: String = "",
-        publishedAt: Date? = nil
+        publishedAt: Date? = nil,
+        assets: [ReleaseAsset] = []
     ) {
         self.version = version
         self.url = url
         self.title = title
         self.notes = notes
         self.publishedAt = publishedAt
+        self.assets = assets
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        version = try container.decode(String.self, forKey: .version)
+        url = try container.decode(URL.self, forKey: .url)
+        title = try container.decodeIfPresent(String.self, forKey: .title) ?? ""
+        notes = try container.decodeIfPresent(String.self, forKey: .notes) ?? ""
+        publishedAt = try container.decodeIfPresent(Date.self, forKey: .publishedAt)
+        assets = try container.decodeIfPresent([ReleaseAsset].self, forKey: .assets) ?? []
     }
 
     public var displayTitle: String {
@@ -51,6 +83,20 @@ public enum ReleaseUpdateCheckCore {
     public static let maxCacheBytes = 256 * 1024
     public static let releasesPageURL = URL(string: "https://github.com/goodmai/basalt/releases")!
     public static let releasesAPIURL = URL(string: "https://api.github.com/repos/goodmai/basalt/releases/latest")!
+    public static let trustedAssetHosts: Set<String> = [
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    ]
+
+    public static func isTrustedAssetURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              trustedAssetHosts.contains(host) else {
+            return false
+        }
+        return true
+    }
 
     public static var defaultCacheURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -116,7 +162,25 @@ public enum ReleaseUpdateCheckCore {
         let title = (payload.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let notes = (payload.body ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let published = payload.publishedAt.flatMap(parseISO8601Date)
-        return ReleaseUpdate(version: version, url: url, title: title, notes: notes, publishedAt: published)
+        let assets = (payload.assets ?? []).compactMap(parseAsset)
+        return ReleaseUpdate(version: version, url: url, title: title, notes: notes, publishedAt: published, assets: assets)
+    }
+
+    private static func parseAsset(_ raw: GitHubReleaseAssetPayload) -> ReleaseAsset? {
+        let name = raw.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty,
+              !name.contains("/"),
+              !name.contains("\\"),
+              name != ".",
+              name != "..",
+              let downloadURL = URL(string: raw.browserDownloadURL),
+              isTrustedAssetURL(downloadURL) else {
+            return nil
+        }
+        let size = max(0, raw.size ?? 0)
+        let digest = raw.digest?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanDigest = (digest?.isEmpty == false) ? digest : nil
+        return ReleaseAsset(name: name, downloadURL: downloadURL, size: size, digest: cleanDigest)
     }
 
     private static func parseISO8601Date(_ raw: String) -> Date? {
@@ -137,17 +201,22 @@ extension ReleaseUpdateCheckCore {
     }
 
     public static func saveCache(_ entry: ReleaseUpdateCacheEntry, at url: URL = defaultCacheURL) {
-        let dir = url.deletingLastPathComponent()
-        let fm = FileManager.default
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.sortedKeys]
         guard let data = try? encoder.encode(entry) else { return }
-        if (try? data.write(to: url, options: .atomic)) != nil {
-            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-        }
+        _ = writeProtectedFile(data, to: url)
+    }
+
+    @discardableResult
+    public static func writeProtectedFile(_ data: Data, to url: URL) -> Bool {
+        let dir = url.deletingLastPathComponent()
+        let fm = FileManager.default
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        guard (try? data.write(to: url, options: .atomic)) != nil else { return false }
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        return true
     }
 
     public static func cachedUpdateIfFresh(
@@ -195,7 +264,9 @@ extension ReleaseUpdateCheckCore {
             return existingValid
         }
     }
+}
 
+extension ReleaseUpdateCheckCore {
     public static func fetchOutcome(
         current: String = HealthResponse.version,
         timeout: TimeInterval = 10,
@@ -287,6 +358,20 @@ extension ReleaseUpdateCheckCore {
     }
 }
 
+private struct GitHubReleaseAssetPayload: Decodable {
+    let name: String
+    let browserDownloadURL: String
+    let size: Int?
+    let digest: String?
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case browserDownloadURL = "browser_download_url"
+        case size
+        case digest
+    }
+}
+
 private struct GitHubReleasePayload: Decodable {
     let tagName: String
     let name: String?
@@ -295,6 +380,7 @@ private struct GitHubReleasePayload: Decodable {
     let publishedAt: String?
     let draft: Bool?
     let prerelease: Bool?
+    let assets: [GitHubReleaseAssetPayload]?
 
     enum CodingKeys: String, CodingKey {
         case tagName = "tag_name"
@@ -304,5 +390,6 @@ private struct GitHubReleasePayload: Decodable {
         case publishedAt = "published_at"
         case draft
         case prerelease
+        case assets
     }
 }

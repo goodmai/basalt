@@ -7,11 +7,14 @@ extension AppModel {
     public var visibleUpdate: AvailableUpdate? { updateNotice.visibleUpdate }
     public var isCheckingForUpdate: Bool { updateNotice.isChecking }
     public var lastUpdateCheck: Date? { updateNotice.lastChecked }
+    public var selfUpdatePhase: SelfUpdatePhase { updateNotice.selfUpdatePhase }
 
     public func checkForUpdate(
         defaults: UserDefaults = .standard,
         now: Date = Date(),
         force: Bool = false,
+        installKind: BasaltInstallKind = AppModel.defaultAppInstallKind(),
+        stager: AppUpdateStager? = nil,
         fetch: @Sendable () async -> AvailableUpdate? = { await UpdateCheck.latest() }
     ) async {
         let last = defaults.object(forKey: UpdateCheck.lastKey) as? Date
@@ -35,6 +38,15 @@ extension AppModel {
             defaults.set(newlyNotified.version, forKey: UpdateCheck.notifiedVersionKey)
             updateFound(newlyNotified)
         }
+        guard let found,
+              UpdateCheck.isAutoInstallEnabled(in: defaults),
+              case .appBundle(let appURL) = installKind,
+              found.hasVerifiedAppAsset,
+              updateNotice.stagedVersion != found.version,
+              stager != nil || SelfUpdateInstaller.isWritableBundle(appURL) else {
+            return
+        }
+        await stageUpdate(found, appURL: appURL, ignoreBackoff: force, stager: stager)
     }
 
     public func dismissUpdate(defaults: UserDefaults = .standard) {

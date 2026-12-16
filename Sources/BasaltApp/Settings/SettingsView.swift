@@ -31,6 +31,7 @@ struct GeneralSettings: View {
     @AppStorage("model") private var selectedModel = AppModel.defaultModel
     @AppStorage("quickAsk") private var quickAsk = true
     @AppStorage(UpdateCheck.enabledKey) private var checkUpdates = true
+    @AppStorage(UpdateCheck.autoInstallKey) private var autoInstallUpdates = true
     @State private var openAtLogin = SMAppService.mainApp.status == .enabled
     @State private var loginError: String?
     @State private var standaloneUpdate: AvailableUpdate?
@@ -41,6 +42,7 @@ struct GeneralSettings: View {
     private var activeUpdate: AvailableUpdate? { model?.update ?? standaloneUpdate }
     private var isChecking: Bool { model?.isCheckingForUpdate ?? standaloneChecking }
     private var checkStatus: UpdateNoticeState.CheckStatus { model?.updateNotice.checkStatus ?? standaloneStatus }
+    private var selfUpdatePhase: SelfUpdatePhase { model?.selfUpdatePhase ?? .idle }
 
     var body: some View {
         Form {
@@ -62,6 +64,7 @@ struct GeneralSettings: View {
                     Text(verbatim: "v\(HealthResponse.version)").monospaced()
                 }
                 Toggle("Check GitHub for new versions once a day", isOn: $checkUpdates)
+                Toggle("Automatically download and install updates", isOn: $autoInstallUpdates)
                 HStack(spacing: 10) {
                     Button("Check for Updates Now") {
                         Task { await checkNow() }
@@ -75,12 +78,19 @@ struct GeneralSettings: View {
                     }
                 }
                 statusView
+                selfUpdateStatusView
             }
         }
         .padding(20)
         .sheet(isPresented: $showingReleaseNotes) {
             if let update = activeUpdate {
-                ReleaseNotesSheet(update: update) {
+                ReleaseNotesSheet(
+                    update: update,
+                    selfUpdatePhase: selfUpdatePhase,
+                    onInstallAndRestart: model.map { activeModel in
+                        { Task { await activeModel.installAndRestart() } }
+                    }
+                ) {
                     showingReleaseNotes = false
                 }
             }
@@ -112,6 +122,53 @@ struct GeneralSettings: View {
             Text("Could not check for updates.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private var selfUpdateStatusView: some View {
+        switch selfUpdatePhase {
+        case .idle, .checking:
+            EmptyView()
+        case .downloading(let progress):
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Downloading update… \(Int((progress * 100).rounded()))%")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                ProgressView(value: progress)
+                    .progressViewStyle(.linear)
+            }
+        case .verifying:
+            Text("Verifying update…")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        case .readyToRestart(let version, _):
+            HStack(spacing: 10) {
+                Text("Update ready: v\(version)")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Color.green)
+                if let model {
+                    Button {
+                        Task { await model.installAndRestart() }
+                    } label: {
+                        Text("Install & Restart")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Color.accentColor, in: .capsule)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        case .installed(let version):
+            Text("Basalt \(version) installed")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Color.green)
+        case .failed(let message):
+            Text("Update failed: \(message)")
+                .font(.caption)
+                .foregroundStyle(Color.orange)
         }
     }
 
