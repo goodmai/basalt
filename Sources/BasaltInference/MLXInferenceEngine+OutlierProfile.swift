@@ -90,12 +90,13 @@ private struct LayerProfileSpec {
         let flat = stopGradient(perHead).transposed(0, 2, 1, 3).reshaped(b, l, -1)
         guard Self.matchesLinearInput(oProj, width: flat.dim(-1)) else { return nil }
         let attnOut = stopGradient(oProj(flat))
-        guard attnOut.shape == prevResidual.shape else { return nil }
+        guard let alignedPrev = OutlierModelInspector.alignResidualWidth(prevResidual, to: attnOut.dim(-1)),
+              attnOut.shape == alignedPrev.shape else { return nil }
         let residualAdd = isGeGLU ? (postAttnNorm.map { stopGradient($0(attnOut)) } ?? attnOut) : attnOut
-        return applyMLPNorm(prevResidual + residualAdd)
+        return applyMLPNorm(alignedPrev + residualAdd)
     }
 
-    func fallbackMLPInput(from residual: MLXArray) -> MLXArray {
+    func fallbackMLPInput(from residual: MLXArray) -> MLXArray? {
         applyMLPNorm(stopGradient(residual))
     }
 
@@ -122,8 +123,12 @@ private struct LayerProfileSpec {
         return sqrt(square(dense).sum(axis: 0))
     }
 
-    private func applyMLPNorm(_ x: MLXArray) -> MLXArray {
+    private func applyMLPNorm(_ x: MLXArray) -> MLXArray? {
         guard let norm = preFFNorm ?? postAttnNorm else { return x }
+        if let expected = OutlierModelInspector.normInputWidth(of: norm) {
+            guard let aligned = OutlierModelInspector.alignResidualWidth(x, to: expected) else { return nil }
+            return stopGradient(norm(aligned))
+        }
         return stopGradient(norm(x))
     }
 
@@ -138,8 +143,8 @@ private struct LayerProfileSpec {
     }
 
     private static func matchesLinearInput(_ layer: any UnaryLayer, width: Int) -> Bool {
-        guard type(of: layer) == Linear.self, let linear = layer as? Linear else { return true }
-        return linear.shape.1 == width
+        if let expected = OutlierModelInspector.linearInputWidth(of: layer) { return expected == width }
+        return true
     }
 }
 
@@ -205,8 +210,9 @@ private final class OutlierProfileProbe: ForwardProbe {
             recordSink(layer: layer, headSum: stats.headSum, headMax: stats.headMax, queryCount: stats.queryCount)
         }
         if !recordedDead.contains(layer), let spec = layerSpecs[layer],
+           let mlpIn = spec.fallbackMLPInput(from: hidden),
            let stats = spec.mlpActivity(
-               forMLPInput: spec.fallbackMLPInput(from: hidden),
+               forMLPInput: mlpIn,
                threshold: deadNeuronThreshold,
                trackNeurons: topDonorNeurons > 0
            ) {
@@ -355,7 +361,7 @@ extension OutlierProfileProbe {
     }
 }
 
-private enum OutlierModelInspector {
+package enum OutlierModelInspector {
     static func validateInputs(
         tokenBatches: [MLXArray],
         sinkTokenCount: Int,
@@ -389,7 +395,7 @@ private enum OutlierModelInspector {
         return !direct.isEmpty ? direct : (childModule(of: model, key: "language_model").map(LeJEPABackbone.layers(of:)) ?? [])
     }
 
-    static func layerSpecs(of model: Module) -> [Int: LayerProfileSpec] {
+    fileprivate static func layerSpecs(of model: Module) -> [Int: LayerProfileSpec] {
         Dictionary(uniqueKeysWithValues: transformerBlocks(of: model).enumerated().map { ($0.offset, layerSpec(for: $0.element)) })
     }
 
@@ -473,13 +479,43 @@ private enum OutlierModelInspector {
 }
 
 extension OutlierModelInspector {
+    package static func linearInputWidth(of layer: any UnaryLayer) -> Int? {
+        if let q = layer as? QuantizedLinear {
+            return q.scales.ndim >= 2 ? q.scales.dim(1) * q.groupSize : nil
+        }
+        if let l = layer as? Linear {
+            return l.weight.ndim >= 2 ? l.weight.dim(1) : nil
+        }
+        return nil
+    }
+
+    package static func normInputWidth(of layer: any UnaryLayer) -> Int? {
+        guard case .value(let w) = layer.parameters()["weight"],
+              w.ndim == 1 else { return nil }
+        return w.dim(0)
+    }
+
+    package static func alignResidualWidth(_ x: MLXArray, to expected: Int) -> MLXArray? {
+        guard x.ndim >= 1, expected > 0 else { return nil }
+        if x.dim(-1) == expected { return x }
+        if x.ndim == 3, x.dim(-1) > expected, x.dim(-1).isMultiple(of: expected) {
+            let streams = x.dim(-1) / expected
+            return x.reshaped([x.dim(0), x.dim(1), streams, expected]).mean(axis: 2)
+        }
+        return nil
+    }
+
     static func qkSinkStats(
         layer: QKAttentionLayer, hidden: MLXArray, sinkTokenCount: Int
     ) -> (headSum: MLXArray, headMax: MLXArray, queryCount: Int)? {
         guard hidden.ndim == 3, hidden.dim(0) > 0, hidden.dim(1) > 0 else { return nil }
         let (b, l) = (hidden.dim(0), hidden.dim(1))
         let (g, c) = (layer.geometry, layer.components)
-        let normed = c.inputNorm.map { stopGradient($0(stopGradient(hidden))) } ?? stopGradient(hidden)
+        let expectedWidth = c.inputNorm.flatMap(normInputWidth) ?? linearInputWidth(of: c.qProj)
+        let baseHidden: MLXArray? = expectedWidth.flatMap { alignResidualWidth(stopGradient(hidden), to: $0) }
+            ?? (expectedWidth == nil ? stopGradient(hidden) : nil)
+        guard let baseHidden else { return nil }
+        let normed = c.inputNorm.map { stopGradient($0(baseHidden)) } ?? baseHidden
         let (qRaw, kRaw) = (stopGradient(c.qProj(normed)), stopGradient(c.kProj(normed)))
         var q = g.isGatedQuery
             ? qRaw.reshaped([b, l, g.qHeads, g.headDim * 2])[0..., 0..., 0..., 0 ..< g.headDim]

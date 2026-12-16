@@ -1,6 +1,7 @@
 import Foundation
 import MLX
 import MLXLMCommon
+import MLXNN
 import Testing
 @testable import BasaltCore
 @testable import BasaltInference
@@ -240,6 +241,22 @@ struct OutlierProfileTinyModelTests {
         await #expect(throws: BasaltError.self) { _ = try await engine.runOutlierProfile(OutlierProfileRequest(prompts: [])) }
         await #expect(throws: BasaltError.self) { _ = try await engine.runOutlierProfile(OutlierProfileRequest(prompts: ["hi"], layers: [99])) }
         await #expect(throws: BasaltError.self) { _ = try await engine.runOutlierProfile(OutlierProfileRequest(prompts: ["hi"], sinkTokenCount: 0)) }
+    }
+
+    @Test("OutlierModelInspector folds 4x Hyper-Connection residuals and inspects QuantizedLinear input width")
+    func hyperConnectionResidualAndQuantizedWidth() {
+        let wide = MLXArray.ones([1, 4, 8192])
+        let aligned = OutlierModelInspector.alignResidualWidth(wide, to: 2048)
+        #expect(aligned?.shape == [1, 4, 2048])
+        #expect(OutlierModelInspector.alignResidualWidth(wide, to: 1536) == nil)
+
+        let norm = RMSNorm(dimensions: 2048)
+        #expect(OutlierModelInspector.normInputWidth(of: norm) == 2048)
+
+        let dense = Linear(2048, 512)
+        #expect(OutlierModelInspector.linearInputWidth(of: dense) == 2048)
+        let quantized = QuantizedLinear(dense, groupSize: 64, bits: 4, mode: .affine)
+        #expect(OutlierModelInspector.linearInputWidth(of: quantized) == 2048)
     }
 
     private static func snapshotWeights(of model: any LanguageModel) -> [String: [Float]] {
