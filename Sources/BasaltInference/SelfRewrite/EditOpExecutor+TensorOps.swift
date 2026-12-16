@@ -96,6 +96,19 @@ extension EditOpExecutor {
             next.train(nf4.training)
             return next
         }
+        if let raon = linear as? Raon1GlobalScaledLinear {
+            guard leafKey == "bias" else {
+                throw WeightCopyError.invalidOperation("shift cannot modify quantized parameter '\(tensorName)'")
+            }
+            let next = Raon1GlobalScaledLinear(
+                weight: raon.weight,
+                scales: raon.scales,
+                globalScale: raon.globalScale,
+                bias: updated
+            )
+            next.train(raon.training)
+            return next
+        }
         if let quantized = linear as? QuantizedLinear {
             guard leafKey == "bias" else {
                 throw WeightCopyError.invalidOperation("shift cannot modify quantized parameter '\(tensorName)'")

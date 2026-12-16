@@ -172,7 +172,7 @@ public struct ObservatoryRootView: View {
         .frame(minWidth: 740, minHeight: 540)
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
-            if store.state.landscape == nil && !store.state.isLoading {
+            if !store.state.hasLoadedActiveTab && !store.state.isLoading {
                 store.send(.refreshActive)
             }
         }

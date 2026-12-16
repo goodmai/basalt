@@ -277,20 +277,7 @@ public enum SoftDisableCalibrationCollector {
     }
 
     private static func extractRouterWeightRows(_ linear: Linear) -> [[Float]] {
-        let matrix: MLXArray
-        if let q = linear as? QuantizedLinear {
-            matrix = dequantized(
-                q.weight,
-                scales: q.scales,
-                biases: q.biases,
-                groupSize: q.groupSize,
-                bits: q.bits,
-                mode: q.mode,
-                globalScale: q.globalScale
-            ).asType(.float32)
-        } else {
-            matrix = linear.weight.asType(.float32)
-        }
+        let matrix = TensorPacker.dense(linear).asType(.float32)
         eval(matrix)
         let rows = matrix.dim(0)
         let cols = matrix.dim(1)

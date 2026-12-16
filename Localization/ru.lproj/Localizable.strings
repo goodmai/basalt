@@ -635,3 +635,11 @@
 "Run zero-data Marchenko–Pastur and HTSR power-law α diagnostics." = "Запустить zero-data анализ Марченко–Пастура и показателя α HTSR.";
 "Explore M-PHATE / PCA-3D checkpoint evolution with metric guard." = "Изучить эволюцию чекпоинтов M-PHATE / PCA-3D с контролем метрик.";
 "Compare SmoothQuant / MACaQ outlier flattening across activations and weights." = "Сравнить сглаживание выбросов SmoothQuant / MACaQ для активаций и весов.";
+"Mode" = "Режим";
+"Saddle Barrier: %@" = "Седловой барьер: %@";
+"Cyclic Score: %@" = "Циклический скор: %@";
+"Fragments: %lld" = "Фрагменты: %lld";
+"Mean Power-Law α: %@" = "Средний показатель α: %@";
+"SmoothQuant / MACaQ α = %@" = "SmoothQuant / MACaQ α = %@";
+"Peak Reduction: %@" = "Снижение пика: %@";
+"MoE-GS Spatial (x, y, z, t) Frame %lld" = "Пространство MoE-GS (x, y, z, t), кадр %lld";

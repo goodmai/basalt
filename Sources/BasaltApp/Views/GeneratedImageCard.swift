@@ -12,6 +12,8 @@ public struct GeneratedImageCard: View {
     @State private var showBoxes = true
     @State private var splitRatio: Double = 0.52
     @State private var showingLightbox = false
+    @State private var loadedActiveImage: NSImage?
+    @State private var loadedBeforeImage: NSImage?
 
     public init(part: GeneratedImagePart, isStreaming: Bool = true, onEdit: @escaping (GeneratedImagePart) -> Void = { _ in }) {
         self.part = part
@@ -20,11 +22,15 @@ public struct GeneratedImageCard: View {
     }
 
     private var activeImage: NSImage? {
-        GeneratedImageIO.loadImage(filePath: part.filePath, fallbackPNG: part.previewPNG)
+        loadedActiveImage ?? GeneratedImageIO.previewImage(fallbackPNG: part.previewPNG)
     }
 
     private var beforeImage: NSImage? {
-        part.beforeFilePath.flatMap { GeneratedImageIO.loadImage(filePath: $0, fallbackPNG: nil) }
+        loadedBeforeImage
+    }
+
+    private var imageLoadToken: String {
+        "\(part.filePath ?? "")|\(part.beforeFilePath ?? "")|\(part.currentStep)|\(part.isStreamingPreview)"
     }
 
     private var aspectRatio: CGFloat {
@@ -37,6 +43,17 @@ public struct GeneratedImageCard: View {
             if !part.isStreamingPreview {
                 actionBar
             }
+        }
+        .task(id: imageLoadToken) {
+            let active = await GeneratedImageIO.loadImageAsync(filePath: part.filePath, fallbackPNG: part.previewPNG)
+            let before: NSImage? = if let beforePath = part.beforeFilePath {
+                await GeneratedImageIO.loadImageAsync(filePath: beforePath, fallbackPNG: nil)
+            } else {
+                nil
+            }
+            guard !Task.isCancelled else { return }
+            loadedActiveImage = active
+            loadedBeforeImage = before
         }
         .contextMenu { contextMenuItems }
         .sheet(isPresented: $showingLightbox) {
@@ -107,10 +124,10 @@ public struct GeneratedImageCard: View {
                 showingLightbox = true
             }
             toolbarButton("Copy Image", systemImage: "doc.on.doc", iconOnly: true) {
-                GeneratedImageIO.copyToPasteboard(part: part)
+                Task { await GeneratedImageIO.copyToPasteboard(part: part) }
             }
             toolbarButton("Save…", systemImage: "square.and.arrow.down") {
-                GeneratedImageIO.saveWithPanel(part: part)
+                Task { await GeneratedImageIO.saveWithPanel(part: part) }
             }
             toolbarButton("Edit Image", systemImage: "wand.and.stars", tint: .accentColor) {
                 onEdit(part)
@@ -175,10 +192,10 @@ public struct GeneratedImageCard: View {
             showingLightbox = true
         }
         Button("Copy Image", systemImage: "doc.on.doc") {
-            GeneratedImageIO.copyToPasteboard(part: part)
+            Task { await GeneratedImageIO.copyToPasteboard(part: part) }
         }
         Button("Save…", systemImage: "square.and.arrow.down") {
-            GeneratedImageIO.saveWithPanel(part: part)
+            Task { await GeneratedImageIO.saveWithPanel(part: part) }
         }
         if !part.isStreamingPreview {
             Button("Edit Image", systemImage: "wand.and.stars") {
@@ -401,10 +418,10 @@ public struct ImageLightboxSheet: View {
                 }
                 Spacer()
                 Button("Copy Image", systemImage: "doc.on.doc") {
-                    GeneratedImageIO.copyToPasteboard(part: part)
+                    Task { await GeneratedImageIO.copyToPasteboard(part: part) }
                 }
                 Button("Save…", systemImage: "square.and.arrow.down") {
-                    GeneratedImageIO.saveWithPanel(part: part)
+                    Task { await GeneratedImageIO.saveWithPanel(part: part) }
                 }
                 Button("Close") { dismiss() }
                     .keyboardShortcut(.cancelAction)
@@ -438,46 +455,60 @@ public struct ImageLightboxSheet: View {
 enum GeneratedImageIO {
     private static var imageCache: [String: NSImage] = [:]
 
-    static func loadImage(filePath: String?, fallbackPNG: Data?) -> NSImage? {
+    static func previewImage(fallbackPNG: Data?) -> NSImage? {
+        guard let fallbackPNG, !fallbackPNG.isEmpty else { return nil }
+        return NSImage(data: fallbackPNG)
+    }
+
+    static func loadImageAsync(filePath: String?, fallbackPNG: Data?) async -> NSImage? {
         if let filePath, !filePath.isEmpty {
             if let cached = imageCache[filePath] { return cached }
-            if let image = NSImage(contentsOfFile: filePath) {
+            if let data = await readData(path: filePath), let image = NSImage(data: data) {
                 if imageCache.count >= 24 { imageCache.removeAll(keepingCapacity: true) }
                 imageCache[filePath] = image
                 return image
             }
         }
-        if let fallbackPNG, !fallbackPNG.isEmpty {
-            return NSImage(data: fallbackPNG)
-        }
-        return nil
+        return previewImage(fallbackPNG: fallbackPNG)
     }
 
-    static func rawPNGData(for part: GeneratedImagePart) -> Data? {
-        if let path = part.filePath, let data = try? Data(contentsOf: URL(fileURLWithPath: path)) {
+    @concurrent
+    static func readData(path: String) async -> Data? {
+        try? Data(contentsOf: URL(fileURLWithPath: path))
+    }
+
+    @concurrent
+    static func writeData(_ data: Data, to url: URL) async {
+        try? data.write(to: url, options: .atomic)
+    }
+
+    static func rawPNGData(for part: GeneratedImagePart) async -> Data? {
+        if let path = part.filePath, let data = await readData(path: path) {
             return data
         }
         return part.previewPNG
     }
 
-    static func copyToPasteboard(part: GeneratedImagePart) {
+    static func copyToPasteboard(part: GeneratedImagePart) async {
+        let data = await rawPNGData(for: part)
+        let image = data == nil ? await loadImageAsync(filePath: part.filePath, fallbackPNG: part.previewPNG) : nil
         let pb = NSPasteboard.general
         pb.clearContents()
-        if let data = rawPNGData(for: part) {
+        if let data {
             pb.setData(data, forType: .png)
-        } else if let image = loadImage(filePath: part.filePath, fallbackPNG: part.previewPNG) {
+        } else if let image {
             pb.writeObjects([image])
         }
     }
 
-    static func saveWithPanel(part: GeneratedImagePart) {
-        guard let data = rawPNGData(for: part) else { return }
+    static func saveWithPanel(part: GeneratedImagePart) async {
+        guard let data = await rawPNGData(for: part) else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.png]
         panel.canCreateDirectories = true
         panel.nameFieldStringValue = part.assetID.isEmpty ? "basalt-image.png" : part.assetID
         if panel.runModal() == .OK, let url = panel.url {
-            try? data.write(to: url, options: .atomic)
+            await writeData(data, to: url)
         }
     }
 }

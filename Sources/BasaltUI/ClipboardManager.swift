@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 #if canImport(Glibc)
 import Glibc
 #endif
@@ -54,29 +55,156 @@ public enum ClipboardTool: String, Sendable {
     }
 }
 
-private struct ClipboardPipePump {
-    static let chunkSize = 65_536
+private struct ClipboardPipeResult: Sendable {
+    var stdout: Data
+    var stderr: Data
+    var terminationStatus: Int32
+}
 
-    var stdinHandle: FileHandle?
-    var stdoutHandle: FileHandle?
-    var stderrHandle: FileHandle?
+private struct ClipboardRelayState: Sendable {
+    let inputBytes: [UInt8]
     var offset = 0
     var stdoutData = Data()
     var stderrData = Data()
+    var stdoutDone = false
+    var stderrDone = false
+    var exited = false
+    var terminationStatus: Int32 = 0
+    var finished = false
+    var stdinClosed = false
+    var continuation: CheckedContinuation<ClipboardPipeResult, any Error>?
+}
 
-    var isActive: Bool {
-        stdinHandle != nil || stdoutHandle != nil || stderrHandle != nil
+private final class ClipboardRelayBox: Sendable {
+    private let state: Mutex<ClipboardRelayState>
+
+    init(inputBytes: [UInt8], hasStdin: Bool) {
+        self.state = Mutex(ClipboardRelayState(inputBytes: inputBytes, stdinClosed: !hasStdin))
     }
 
-    mutating func closeAll() {
-        try? stdinHandle?.close()
-        try? stdoutHandle?.close()
-        try? stderrHandle?.close()
-        stdinHandle = nil
-        stdoutHandle = nil
-        stderrHandle = nil
+    var hasInput: Bool { state.withLock { !$0.inputBytes.isEmpty } }
+
+    func installContinuation(_ continuation: CheckedContinuation<ClipboardPipeResult, any Error>) {
+        enum InstallOutcome {
+            case pending
+            case cancelNow
+            case ready(ClipboardPipeResult)
+        }
+        let outcome = state.withLock { current -> InstallOutcome in
+            if current.finished || Task.isCancelled {
+                current.finished = true
+                return .cancelNow
+            }
+            if current.exited && current.stdoutDone && current.stderrDone {
+                current.finished = true
+                return .ready(Self.snapshot(current))
+            }
+            current.continuation = continuation
+            return .pending
+        }
+        switch outcome {
+        case .pending: break
+        case .cancelNow: continuation.resume(throwing: CancellationError())
+        case .ready(let result): continuation.resume(returning: result)
+        }
     }
 
+    func drainWrite(fd: Int32) -> Bool {
+        state.withLock { current -> Bool in
+            guard !current.stdinClosed else { return false }
+            if current.finished {
+                current.stdinClosed = true
+                return true
+            }
+            while current.offset < current.inputBytes.count {
+                let wrote = current.inputBytes[current.offset...].withUnsafeBytes { raw -> Int in
+                    guard let base = raw.baseAddress, raw.count > 0 else { return 0 }
+                    return write(fd, base, raw.count)
+                }
+                if wrote > 0 { current.offset += wrote; continue }
+                if wrote < 0 && errno == EINTR { continue }
+                if wrote < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) { return false }
+                current.stdinClosed = true
+                return true
+            }
+            current.stdinClosed = true
+            return true
+        }
+    }
+
+    func markStdinClosed() -> Bool {
+        state.withLock { current in
+            guard !current.stdinClosed else { return false }
+            current.stdinClosed = true
+            return true
+        }
+    }
+
+    func append(_ chunk: Data, isError: Bool) {
+        state.withLock { current in
+            if isError { current.stderrData.append(chunk) } else { current.stdoutData.append(chunk) }
+        }
+    }
+
+    func markReadEOF(isError: Bool) {
+        let ready = state.withLock { current -> (CheckedContinuation<ClipboardPipeResult, any Error>, ClipboardPipeResult)? in
+            if isError { current.stderrDone = true } else { current.stdoutDone = true }
+            return Self.takeResultIfReady(&current)
+        }
+        ready?.0.resume(returning: ready!.1)
+    }
+
+    func markExited(status: Int32) {
+        let ready = state.withLock { current -> (CheckedContinuation<ClipboardPipeResult, any Error>, ClipboardPipeResult)? in
+            current.exited = true
+            current.terminationStatus = status
+            return Self.takeResultIfReady(&current)
+        }
+        ready?.0.resume(returning: ready!.1)
+    }
+
+    func fail(_ error: any Error) {
+        let cont = state.withLock { current -> CheckedContinuation<ClipboardPipeResult, any Error>? in
+            guard !current.finished else { return nil }
+            current.finished = true
+            let pending = current.continuation
+            current.continuation = nil
+            return pending
+        }
+        cont?.resume(throwing: error)
+    }
+
+    func cancel() {
+        let cont = state.withLock { current -> CheckedContinuation<ClipboardPipeResult, any Error>? in
+            guard !current.finished else { return nil }
+            current.finished = true
+            let pending = current.continuation
+            current.continuation = nil
+            return pending
+        }
+        cont?.resume(throwing: CancellationError())
+    }
+
+    private static func snapshot(_ current: ClipboardRelayState) -> ClipboardPipeResult {
+        ClipboardPipeResult(
+            stdout: current.stdoutData,
+            stderr: current.stderrData,
+            terminationStatus: current.terminationStatus
+        )
+    }
+
+    private static func takeResultIfReady(
+        _ current: inout ClipboardRelayState
+    ) -> (CheckedContinuation<ClipboardPipeResult, any Error>, ClipboardPipeResult)? {
+        guard !current.finished, current.exited, current.stdoutDone, current.stderrDone else { return nil }
+        guard let continuation = current.continuation else { return nil }
+        current.finished = true
+        current.continuation = nil
+        return (continuation, snapshot(current))
+    }
+}
+
+private enum ClipboardPipeConfig {
     static func configure(_ handle: FileHandle, isWrite: Bool) {
         let fd = handle.fileDescriptor
         let flags = fcntl(fd, F_GETFL)
@@ -90,104 +218,40 @@ private struct ClipboardPipePump {
         #endif
     }
 
-    static func drainStdin(_ handle: FileHandle?, bytes: borrowing Span<UInt8>, offset: inout Int) -> FileHandle? {
-        guard let handle else { return nil }
-        let fd = handle.fileDescriptor
-        while offset < bytes.count {
-            let written = bytes.extracting(offset...).withUnsafeBytes { raw -> Int in
-                guard let base = raw.baseAddress, raw.count > 0 else { return 0 }
-                return write(fd, base, raw.count)
-            }
-            if written > 0 {
-                offset += written
-                continue
-            }
-            if written < 0 && errno == EINTR { continue }
-            if written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) { return handle }
-            try? handle.close()
-            return nil
-        }
-        try? handle.close()
-        return nil
-    }
-
-    static func drainOutput(_ handle: FileHandle?, into data: inout Data, scratch: UnsafeMutableBufferPointer<UInt8>) -> FileHandle? {
-        guard let handle, let base = scratch.baseAddress else { return nil }
-        let fd = handle.fileDescriptor
-        while true {
-            let count = read(fd, base, scratch.count)
-            if count > 0 {
-                data.append(base, count: count)
-                continue
-            }
-            if count == 0 {
-                try? handle.close()
-                return nil
-            }
-            if errno == EINTR { continue }
-            if errno == EAGAIN || errno == EWOULDBLOCK { return handle }
-            try? handle.close()
-            return nil
-        }
-    }
-
-    mutating func step(bytes: borrowing Span<UInt8>, scratch: UnsafeMutableBufferPointer<UInt8>) throws {
-        var fds: [3 of pollfd] = [
-            pollfd(fd: stdinHandle?.fileDescriptor ?? -1, events: Int16(POLLOUT), revents: 0),
-            pollfd(fd: stdoutHandle?.fileDescriptor ?? -1, events: Int16(POLLIN), revents: 0),
-            pollfd(fd: stderrHandle?.fileDescriptor ?? -1, events: Int16(POLLIN), revents: 0),
-        ]
-        var fdSpan = fds.mutableSpan
-        let ready = fdSpan.withUnsafeMutableBufferPointer { ptr in
-            poll(ptr.baseAddress, nfds_t(ptr.count), 50)
-        }
-        if ready == 0 { return }
-        if ready < 0 {
-            if errno == EINTR { return }
-            throw ClipboardError.operationFailed(String(cString: strerror(errno)))
-        }
-        if fds[0].revents & Int16(POLLOUT | POLLHUP | POLLERR) != 0 {
-            stdinHandle = Self.drainStdin(stdinHandle, bytes: bytes, offset: &offset)
-        } else if fds[0].revents & Int16(POLLNVAL) != 0 {
-            stdinHandle = nil
-        }
-        if fds[1].revents & Int16(POLLIN | POLLHUP | POLLERR) != 0 {
-            stdoutHandle = Self.drainOutput(stdoutHandle, into: &stdoutData, scratch: scratch)
-        } else if fds[1].revents & Int16(POLLNVAL) != 0 {
-            stdoutHandle = nil
-        }
-        if fds[2].revents & Int16(POLLIN | POLLHUP | POLLERR) != 0 {
-            stderrHandle = Self.drainOutput(stderrHandle, into: &stderrData, scratch: scratch)
-        } else if fds[2].revents & Int16(POLLNVAL) != 0 {
-            stderrHandle = nil
-        }
-    }
-
-    static func run(
-        stdin writer: FileHandle?,
-        inputBytes: borrowing Span<UInt8>,
-        stdout reader: FileHandle,
-        stderr errorReader: FileHandle
-    ) throws -> (stdout: Data, stderr: Data) {
-        var pump = ClipboardPipePump(stdinHandle: writer, stdoutHandle: reader, stderrHandle: errorReader)
-        defer { pump.closeAll() }
-        if let currentWriter = pump.stdinHandle {
-            if inputBytes.isEmpty {
-                try? currentWriter.close()
-                pump.stdinHandle = nil
+    static func installIOHandlers(
+        box: ClipboardRelayBox,
+        stdin: FileHandle?,
+        stdout: FileHandle,
+        stderr: FileHandle
+    ) {
+        if let stdin {
+            if box.hasInput {
+                configure(stdin, isWrite: true)
+                let stdinFD = stdin.fileDescriptor
+                stdin.writeabilityHandler = { handle in
+                    if box.drainWrite(fd: stdinFD) {
+                        handle.writeabilityHandler = nil
+                        try? handle.close()
+                    }
+                }
             } else {
-                configure(currentWriter, isWrite: true)
+                try? stdin.close()
             }
         }
-        configure(reader, isWrite: false)
-        configure(errorReader, isWrite: false)
-        let scratch = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: chunkSize)
-        defer { scratch.deallocate() }
-        while pump.isActive {
-            try Task.checkCancellation()
-            try pump.step(bytes: inputBytes, scratch: scratch)
+        installReadHandler(stdout, box: box, isError: false)
+        installReadHandler(stderr, box: box, isError: true)
+    }
+
+    private static func installReadHandler(_ handle: FileHandle, box: ClipboardRelayBox, isError: Bool) {
+        handle.readabilityHandler = { readable in
+            let chunk = readable.availableData
+            if chunk.isEmpty {
+                readable.readabilityHandler = nil
+                box.markReadEOF(isError: isError)
+            } else {
+                box.append(chunk, isError: isError)
+            }
         }
-        return (pump.stdoutData, pump.stderrData)
     }
 }
 
@@ -269,45 +333,49 @@ public actor ClipboardManager {
         }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: command[0])
-        if command.count > 1 {
-            process.arguments = Array(command.dropFirst())
-        }
+        if command.count > 1 { process.arguments = Array(command.dropFirst()) }
+        process.environment = [:]
         let inputPipe = input.map { _ in Pipe() }
         let outputPipe = Pipe()
         let errorPipe = Pipe()
-        if let inputPipe {
-            process.standardInput = inputPipe
-        }
+        if let inputPipe { process.standardInput = inputPipe }
         process.standardOutput = outputPipe
         process.standardError = errorPipe
-        var launched = false
+        let stdinHandle = inputPipe?.fileHandleForWriting
+        let stdoutHandle = outputPipe.fileHandleForReading
+        let stderrHandle = errorPipe.fileHandleForReading
+        let box = ClipboardRelayBox(inputBytes: Array((input ?? "").utf8), hasStdin: stdinHandle != nil)
+        ClipboardPipeConfig.installIOHandlers(box: box, stdin: stdinHandle, stdout: stdoutHandle, stderr: stderrHandle)
+        process.terminationHandler = { finished in box.markExited(status: finished.terminationStatus) }
         defer {
-            if launched {
-                if process.isRunning { process.terminate() }
-                process.waitUntilExit()
+            stdoutHandle.readabilityHandler = nil
+            stderrHandle.readabilityHandler = nil
+            if let stdinHandle, box.markStdinClosed() {
+                stdinHandle.writeabilityHandler = nil
+                try? stdinHandle.close()
             }
         }
         do {
             try process.run()
-            launched = true
-            let inputBytes = ContiguousArray((input ?? "").utf8)
-            let (outputData, errorData) = try ClipboardPipePump.run(
-                stdin: inputPipe?.fileHandleForWriting,
-                inputBytes: inputBytes.span,
-                stdout: outputPipe.fileHandleForReading,
-                stderr: errorPipe.fileHandleForReading
-            )
-            process.waitUntilExit()
-            launched = false
-            guard process.terminationStatus == 0 else {
-                throw ClipboardError.operationFailed(String(data: errorData, encoding: .utf8) ?? "Unknown error")
+            let pid = process.processIdentifier
+            let result = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    box.installContinuation(continuation)
+                }
+            } onCancel: {
+                if pid > 0 { kill(pid, SIGTERM) }
+                box.cancel()
             }
-            return String(data: outputData, encoding: .utf8) ?? ""
+            guard result.terminationStatus == 0 else {
+                throw ClipboardError.operationFailed(String(data: result.stderr, encoding: .utf8) ?? "Unknown error")
+            }
+            return String(data: result.stdout, encoding: .utf8) ?? ""
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as ClipboardError {
             throw error
         } catch {
+            box.fail(error)
             throw ClipboardError.operationFailed(error.localizedDescription)
         }
     }

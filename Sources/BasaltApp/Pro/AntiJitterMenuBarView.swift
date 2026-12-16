@@ -35,6 +35,10 @@ public final class AntiJitterMenuBarModel {
         self.statsProvider = statsProvider
     }
 
+    isolated deinit {
+        pollTask?.cancel()
+    }
+
     public func setPopoverVisible(_ visible: Bool) {
         gate.isPopoverVisible = visible
         syncPolling()

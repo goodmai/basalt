@@ -329,7 +329,15 @@ public struct HyMT3LineBenchmarkReport: Sendable, Codable, Equatable {
         spec: HyMT3VariantSpec,
         requiredPairs: [String]
     ) throws(BasaltError) -> HyMT3VariantBenchmarkSummary {
-        let byPair = Dictionary(uniqueKeysWithValues: report.directions.map { ($0.langPair.lowercased(), $0) })
+        var byPair: [String: ChrFPPDirectionSummary] = [:]
+        byPair.reserveCapacity(report.directions.count)
+        for dir in report.directions {
+            let key = dir.langPair.lowercased()
+            guard byPair[key] == nil else {
+                throw .invalidRequestStructure(details: "duplicate Hy-MT3 direction report for '\(key)'")
+            }
+            byPair[key] = dir
+        }
         let enRu = byPair["en-ru"]?.corpusScore
         let ruEn = byPair["ru-en"]?.corpusScore
         let zhEn = byPair["zh-en"]?.corpusScore

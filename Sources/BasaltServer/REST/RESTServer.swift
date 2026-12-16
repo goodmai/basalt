@@ -175,9 +175,8 @@ extension RESTServer {
             ModelsController(orchestrator: orchestrator, defaultModelId: defaultId, embeddingModels: embeddings?.models ?? []),
             readModel: readModel)
         addGenerationRoutes(to: router.group("/v1"), defaultId: defaultId, registry: registry, readModel: readModel)
-        (adminLibrary ?? AdminLibraryController()).add(to: router)
         addDocumentationRoutes(to: router)
-        addWebAdminRoutes(to: router, readModel: readModel)
+        addWebAdminRoutes(to: router, readModel: readModel, adminLibrary: adminLibrary)
         return router
     }
 

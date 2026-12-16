@@ -59,7 +59,11 @@ struct ChatView: View {
         }
         .navigationTitle(store.state.conversation.title.isEmpty ? "New Conversation" : store.state.conversation.title)
         .inspector(isPresented: $inspecting) {
-            InspectorView(store: store, selected: selected).inspectorColumnWidth(min: 260, ideal: 320)
+            InspectorView(
+                store: store,
+                selected: selected,
+                tokenTraces: model?.observatory.state.frontier?.experts?.tokenTraces
+            ).inspectorColumnWidth(min: 260, ideal: 320)
         }
         .toolbar {
             if let model {

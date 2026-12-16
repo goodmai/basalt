@@ -87,7 +87,8 @@ package actor ClusterWorkerNodeActor {
         ClusterWorkerOperations(
             handshake: { [self] challenge throws(ClusterError) in try await self.handleHandshake(challenge) },
             handleFrame: { [self] frame throws(ClusterError) in try await self.handleFrame(frame) },
-            disconnect: { [self] peerId throws(ClusterError) in try await self.handleDisconnect(peerId: peerId) }
+            disconnect: { [self] peerId throws(ClusterError) in try await self.handleDisconnect(peerId: peerId) },
+            disconnectFrame: { [self] frame throws(ClusterError) in try await self.handleSealedDisconnect(frame) }
         )
     }
 
@@ -139,6 +140,20 @@ package actor ClusterWorkerNodeActor {
         nextOutboundSeq += 1
         return try ClusterFrameAuth.sealFrame(
             kind: .tensor, epoch: decoded.epoch, sequence: seq, payload: payload, sessionKey: activeKey)
+    }
+
+    package func handleSealedDisconnect(_ sealedFrame: Data) throws(ClusterError) {
+        guard let key = sessionKey else {
+            throw .unauthenticatedPeer(peerId: identity.peerId)
+        }
+        let decoded = try ClusterFrameAuth.openFrame(
+            sealedFrame.bytes, sessionKey: key, replayWindow: &inboundReplay)
+        guard decoded.kind == .control else {
+            throw .malformedFrame("expected control frame for disconnect on '\(identity.peerId)'")
+        }
+        let peerId = String(decoding: decoded.payload, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        try handleDisconnect(peerId: peerId)
     }
 
     package func handleDisconnect(peerId: String) throws(ClusterError) {

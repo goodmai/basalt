@@ -43,7 +43,10 @@ package struct AdminLibraryController: Sendable {
     }
 
     package func add(to router: Router<BasicRequestContext>) {
-        let admin = router.group("/admin/api")
+        addRoutes(to: router.group("/admin/api"))
+    }
+
+    package func addRoutes(to admin: RouterGroup<BasicRequestContext>) {
         admin.get("/downloads", use: listDownloads)
         admin.post("/downloads", use: enqueueDownload)
         admin.post("/downloads/{id}/pause", use: pauseDownload)
@@ -63,6 +66,9 @@ package struct AdminLibraryController: Sendable {
 
     @Sendable
     func enqueueDownload(request: Request, context: BasicRequestContext) async throws -> Response {
+        guard request.headers[.contentType]?.lowercased().contains("application/json") == true else {
+            return ProviderErrorResponse.response(status: .unsupportedMediaType, message: "Content-Type must be application/json.", shape: .openAI)
+        }
         let data = Data(try await request.body.collect(upTo: Self.maxBodyBytes).readableBytesView)
         guard let dto = try? JSONDecoder().decode(EnqueueDownloadRequest.self, from: data) else {
             return ProviderErrorResponse.response(status: .badRequest, message: "Invalid download enqueue JSON payload.", shape: .openAI)
@@ -75,10 +81,21 @@ package struct AdminLibraryController: Sendable {
             if let mirror = dto.mirrorURL, !mirror.isEmpty {
                 try HubMirrorConfig.validateBaseURL(mirror)
             }
+            for file in dto.selectedFiles ?? [] {
+                try HubMirrorConfig.validateRelativePath(file)
+            }
         } catch {
             return ProviderErrorResponse.response(status: .badRequest, message: error.localizedDescription, shape: .openAI)
         }
-        let destination = dto.destinationPath ?? ModelCache.cacheDir(for: dto.repoId).path
+        let destination: String
+        if let rawDest = dto.destinationPath, !rawDest.isEmpty {
+            guard let resolvedDest = Self.validatedDestinationPath(rawDest) else {
+                return ProviderErrorResponse.response(status: .badRequest, message: "destination_path must reside inside model cache root.", shape: .openAI)
+            }
+            destination = resolvedDest
+        } else {
+            destination = ModelCache.cacheDir(for: dto.repoId).path
+        }
         var job = DownloadJobItem(
             source: source,
             repoId: dto.repoId,
@@ -169,6 +186,9 @@ package struct AdminLibraryController: Sendable {
 
     @Sendable
     func updateSettings(request: Request, context: BasicRequestContext) async throws -> Response {
+        guard request.headers[.contentType]?.lowercased().contains("application/json") == true else {
+            return ProviderErrorResponse.response(status: .unsupportedMediaType, message: "Content-Type must be application/json.", shape: .openAI)
+        }
         let data = Data(try await request.body.collect(upTo: Self.maxBodyBytes).readableBytesView)
         guard let patch = try? JSONDecoder().decode(SettingsPatch.self, from: data) else {
             return ProviderErrorResponse.response(status: .badRequest, message: "Invalid settings JSON payload.", shape: .openAI)
@@ -180,18 +200,53 @@ package struct AdminLibraryController: Sendable {
             return ProviderErrorResponse.response(status: .badRequest, message: error.localizedDescription, shape: .openAI)
         }
     }
+}
 
-    private static func boolQuery(_ request: Request, _ name: String) -> Bool? {
+package extension AdminLibraryController {
+    static func validatedDestinationPath(_ rawPath: String) -> String? {
+        let expanded = NSString(string: rawPath).expandingTildeInPath
+        var probeURL = URL(fileURLWithPath: expanded).standardizedFileURL
+        guard !PosixIO.isSymlink(path: probeURL.path) else { return nil }
+        let cacheRoot = HubPathContainment.canonicalPath(ModelCache.root.path) ?? ModelCache.root.standardizedFileURL.path
+        var trailing: [String] = []
+        while !FileManager.default.fileExists(atPath: probeURL.path) {
+            guard !PosixIO.isSymlink(path: probeURL.path) else { return nil }
+            let path = probeURL.path
+            if path == "/" || path.isEmpty { break }
+            trailing.append(probeURL.lastPathComponent)
+            probeURL.deleteLastPathComponent()
+        }
+        guard let canonicalBase = HubPathContainment.canonicalPath(probeURL.path) else { return nil }
+        var resolved = URL(fileURLWithPath: canonicalBase)
+        for component in trailing.reversed() {
+            resolved.appendPathComponent(component, isDirectory: false)
+        }
+        let candidate = resolved.standardizedFileURL.path
+        return VerifyPathPolicy.isContained(candidate, under: [cacheRoot]) ? candidate : nil
+    }
+}
+
+private extension AdminLibraryController {
+    static func boolQuery(_ request: Request, _ name: String) -> Bool? {
         guard let raw = request.uri.queryParameters.get(name)?.lowercased() else { return nil }
         if raw == "true" || raw == "1" { return true }
         if raw == "false" || raw == "0" { return false }
         return nil
     }
 
-    private static func encodeJSON<T: Encodable>(_ value: T, status: HTTPResponse.Status = .ok) -> Response {
+    static func encodeJSON<T: Encodable>(_ value: T, status: HTTPResponse.Status = .ok) -> Response {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        let data = (try? encoder.encode(value)) ?? Data("{}".utf8)
+        let data: Data
+        do {
+            data = try encoder.encode(value)
+        } catch {
+            return ProviderErrorResponse.response(
+                status: .internalServerError,
+                message: "Failed to encode response JSON: \(error.localizedDescription)",
+                shape: .openAI
+            )
+        }
         return Response(
             status: status,
             headers: [.contentType: "application/json"],

@@ -18,9 +18,16 @@ public actor AsyncCacheRestoreCoordinator<Payload: Sendable> {
         public var inFlight: Int = 0
     }
 
+    private struct ActiveRestore {
+        let id: UUID
+        let epoch: UInt64
+        let task: Task<Payload, any Error>
+        var waiterIDs: Set<UUID>
+    }
+
     private var epoch: UInt64 = 0
     private var stats = Stats()
-    private var activeRestores: [String: Task<Payload, any Error>] = [:]
+    private var activeRestores: [String: ActiveRestore] = [:]
 
     public init() {}
 
@@ -28,12 +35,29 @@ public actor AsyncCacheRestoreCoordinator<Payload: Sendable> {
         epoch &+= 1
         let pending = activeRestores
         activeRestores.removeAll()
-        for task in pending.values {
-            task.cancel()
+        stats.inFlight = 0
+        for entry in pending.values {
+            entry.task.cancel()
         }
     }
 
     public var currentStats: Stats { stats }
+
+    package func waiterCount(for key: String) -> Int {
+        activeRestores[key]?.waiterIDs.count ?? 0
+    }
+
+    private func releaseWaiter(key: String, entryID: UUID, waiterID: UUID) {
+        guard var current = activeRestores[key], current.id == entryID else { return }
+        guard current.waiterIDs.remove(waiterID) != nil else { return }
+        if current.waiterIDs.isEmpty {
+            activeRestores.removeValue(forKey: key)
+            current.task.cancel()
+            stats.inFlight = max(0, stats.inFlight - 1)
+        } else {
+            activeRestores[key] = current
+        }
+    }
 
     public func restore(
         key: String,
@@ -44,12 +68,19 @@ public actor AsyncCacheRestoreCoordinator<Payload: Sendable> {
             stats.skippedNoStore += 1
             return .skippedNoStore
         }
+        if Task.isCancelled {
+            stats.cancelled += 1
+            return .cancelled
+        }
         let expectedEpoch = epoch
+        let waiterID = UUID()
         let task: Task<Payload, any Error>
-        let owner: Bool
-        if let existing = activeRestores[key] {
-            task = existing
-            owner = false
+        let entryID: UUID
+        if var existing = activeRestores[key] {
+            existing.waiterIDs.insert(waiterID)
+            activeRestores[key] = existing
+            task = existing.task
+            entryID = existing.id
         } else {
             stats.started += 1
             stats.inFlight += 1
@@ -57,21 +88,36 @@ public actor AsyncCacheRestoreCoordinator<Payload: Sendable> {
                 try Task.checkCancellation()
                 return try await loader()
             }
-            activeRestores[key] = created
+            entryID = UUID()
+            activeRestores[key] = ActiveRestore(
+                id: entryID,
+                epoch: expectedEpoch,
+                task: created,
+                waiterIDs: [waiterID]
+            )
             task = created
-            owner = true
         }
-        defer {
-            if owner {
-                activeRestores.removeValue(forKey: key)
-                stats.inFlight = max(0, stats.inFlight - 1)
-            }
+        defer { releaseWaiter(key: key, entryID: entryID, waiterID: waiterID) }
+        return await withTaskCancellationHandler {
+            await awaitOutcome(task: task, expectedEpoch: expectedEpoch)
+        } onCancel: {
+            Task { await self.releaseWaiter(key: key, entryID: entryID, waiterID: waiterID) }
+        }
+    }
+
+    private func awaitOutcome(
+        task: Task<Payload, any Error>,
+        expectedEpoch: UInt64
+    ) async -> CacheRestoreOutcome<Payload> {
+        guard !Task.isCancelled else {
+            stats.cancelled += 1
+            return .cancelled
         }
         do {
-            let value = try await withTaskCancellationHandler {
-                try await task.value
-            } onCancel: {
-                if owner { task.cancel() }
+            let value = try await task.value
+            guard !Task.isCancelled else {
+                stats.cancelled += 1
+                return .cancelled
             }
             guard epoch == expectedEpoch else {
                 stats.staleDrops += 1

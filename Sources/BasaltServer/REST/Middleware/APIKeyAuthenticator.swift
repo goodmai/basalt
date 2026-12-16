@@ -69,6 +69,7 @@ public struct APIKeyAuthenticator<Context: RequestContext>: RouterMiddleware {
             "/v1/models/convert", "/api/v1/models/convert",
             "/v1/models/rubric", "/api/v1/models/rubric",
             "/v1/compose/", "/api/v1/compose/", "/v1/mcp/approvals/",
+            "/v1/containers", "/v1/containers/", "/api/v1/containers", "/api/v1/containers/",
             "/v1/xray/", "/api/v1/xray/",
             "/v1/additive/", "/api/v1/additive/",
             "/admin", "/admin/",

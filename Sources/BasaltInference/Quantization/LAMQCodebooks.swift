@@ -382,8 +382,8 @@ extension LAMQCodebooks {
         let leadShape = Array(weight.shape.dropLast())
         let rows = max(1, weight.size / inDim)
         let flat = weight.reshaped([rows, groups, groupSize])
-        let sigma = maximum(sqrt(mean(square(flat), axis: -1, keepDims: true)), Float(1e-8))
-        let z = flat / sigma
+        let scales = clip(sqrt(mean(square(flat), axis: -1, keepDims: true)), min: Float(1e-6), max: Float(Float16.greatestFiniteMagnitude)).asType(.float16)
+        let z = flat / scales.asType(.float32)
         let levels = MLXArray(gaussianCentroids(count: 1 << bits))
         var codeParts: [MLXArray] = []
         let step = 128
@@ -394,8 +394,7 @@ extension LAMQCodebooks {
         }
         let codes = (codeParts.count == 1 ? codeParts[0] : concatenated(codeParts, axis: 0)).reshaped(leadShape + [inDim])
         let packed = packBits(codes, bits: bits)
-        let scales = sigma.reshaped(leadShape + [groups]).asType(.float16)
-        return (packed, scales)
+        return (packed, scales.reshaped(leadShape + [groups]))
     }
 
     package static func decodeLloydMax(
@@ -455,8 +454,8 @@ extension LAMQCodebooks {
         let leadShape = Array(weight.shape.dropLast())
         let rows = max(1, weight.size / inDim)
         let flat = weight.reshaped([rows, groups, groupSize])
-        let sigma = maximum(sqrt(mean(square(flat), axis: -1, keepDims: true)), Float(1e-8))
-        let zChunks = (flat / sigma).reshaped([-1, 8])
+        let scales = clip(sqrt(mean(square(flat), axis: -1, keepDims: true)), min: Float(1e-6), max: Float(Float16.greatestFiniteMagnitude)).asType(.float16)
+        let zChunks = (flat / scales.asType(.float32)).reshaped([-1, 8])
         let edgeLUT = trellisEdgeLUT(method: method, bits: bits, seed: seed)
         let tables = trellisPredecessorTables(bits: bits)
         let predEdgeVals = edgeLUT.take(tables.predEdge.reshaped([-1])).reshaped([16, 1 << bits])
@@ -469,8 +468,7 @@ extension LAMQCodebooks {
         }
         let rawCodes = (codeParts.count == 1 ? codeParts[0] : concatenated(codeParts, axis: 0)).reshaped(leadShape + [inDim])
         let packed = packBits(rawCodes, bits: bits)
-        let scales = sigma.reshaped(leadShape + [groups]).asType(.float16)
-        return (packed, scales)
+        return (packed, scales.reshaped(leadShape + [groups]))
     }
 
     private static func viterbiEncodeChunk(

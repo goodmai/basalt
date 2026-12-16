@@ -108,7 +108,7 @@ struct BasaltMacApp: App {
         .keyboardShortcut("c", modifiers: [.command, .option])
         Window("AskAI / TalkAI", id: "ask-talk-overlay") {
             if let model {
-                AskAITalkAIOverlayView(viewModel: model.makeAskAITalkAIViewModel())
+                AskTalkOverlayHost(model: model)
             }
         }
         .keyboardShortcut("k", modifiers: [.command, .option])
@@ -122,7 +122,7 @@ struct BasaltMacApp: App {
         .keyboardShortcut("t", modifiers: [.command, .option])
         Window("Welcome Wizard", id: "welcome-wizard") {
             if let model {
-                WelcomeWizardView(model: model.makeWelcomeWizardModel())
+                WelcomeWizardView(model: model.welcomeWizardModel)
             }
         }
         .keyboardShortcut("w", modifiers: [.command, .option])
@@ -157,5 +157,26 @@ struct BasaltMacApp: App {
             inBundle ? nil : Bundle.main.executableURL?.deletingLastPathComponent().appending(path: "Basalt"),
         ]
         return candidates.compactMap { $0 }.first { FileManager.default.isExecutableFile(atPath: $0.path) }
+    }
+}
+
+private struct AskTalkOverlayHost: View {
+    let model: AppModel
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismissWindow) private var dismissWindow
+
+    var body: some View {
+        AskAITalkAIOverlayView(
+            viewModel: model.askTalkViewModel,
+            onPromote: {
+                openWindow(id: "main")
+                dismissWindow(id: "ask-talk-overlay")
+                Task { await model.promoteAskTalkOverlay() }
+            },
+            onClose: {
+                model.askTalkViewModel.close()
+                dismissWindow(id: "ask-talk-overlay")
+            }
+        )
     }
 }

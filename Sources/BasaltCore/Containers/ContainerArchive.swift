@@ -71,13 +71,18 @@ public enum ContainerPathValidator {
         return clean
     }
 
-    public static func resolveDestination(root: URL, components: [String], originalPath: String) throws(ContainerArchiveError) -> URL {
+    public static func resolveDestination(
+        root: URL,
+        components: [String],
+        originalPath: String,
+        allowFinalSymlink: Bool = false
+    ) throws(ContainerArchiveError) -> URL {
         let rootURL = root.standardizedFileURL
         let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
         var current = rootURL
         for (idx, component) in components.enumerated() {
             current = current.appendingPathComponent(component)
-            if idx < components.count - 1, isSymbolicLink(at: current) {
+            if (allowFinalSymlink ? idx < components.count - 1 : true), isSymbolicLink(at: current) {
                 throw .symlinkEscape(path: originalPath, target: current.path)
             }
         }
@@ -102,6 +107,7 @@ public enum ContainerPathValidator {
         for component in target.split(separator: "/", omittingEmptySubsequences: false).map(String.init) {
             if component.isEmpty || component == "." { continue }
             if component == ".." {
+                if !isHardlink { throw .symlinkEscape(path: linkPath, target: target) }
                 if stack.isEmpty { throw .symlinkEscape(path: linkPath, target: target) }
                 stack.removeLast()
             } else {
@@ -115,9 +121,43 @@ public enum ContainerPathValidator {
         let values = try? url.resourceValues(forKeys: [.isSymbolicLinkKey])
         return values?.isSymbolicLink == true
     }
+
+    public static func resolveContainedSourceDirectory(_ raw: String, hubRoot: URL) -> URL? {
+        guard !raw.contains("\0") else { return nil }
+        let expanded = NSString(string: raw).expandingTildeInPath
+        let canonicalHub = HubPathContainment.canonicalPath(hubRoot.path)
+        let canonicalContainer = HubPathContainment.canonicalPath(ModelCache.containerCacheRoot(hubRoot: hubRoot).path)
+        let allowedRoots = [canonicalHub, canonicalContainer].compactMap { $0 }
+        if let canonicalHub,
+           let canonicalSource = HubPathContainment.canonicalPath(expanded),
+           VerifyPathPolicy.isContained(canonicalSource, under: [canonicalHub]) {
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: canonicalSource, isDirectory: &isDir),
+               isDir.boolValue,
+               !PosixIO.isSymlink(path: expanded) {
+                return URL(fileURLWithPath: canonicalSource)
+            }
+        }
+        guard isPlainRepoIdentifier(raw) else {
+            return nil
+        }
+        guard let resolved = ModelCache.resolve(repoId: raw, root: hubRoot),
+              !PosixIO.isSymlink(path: resolved.path),
+              let canonicalResolved = HubPathContainment.canonicalPath(resolved.path),
+              VerifyPathPolicy.isContained(canonicalResolved, under: allowedRoots) else {
+            return nil
+        }
+        return URL(fileURLWithPath: canonicalResolved)
+    }
+
+    private static func isPlainRepoIdentifier(_ raw: String) -> Bool {
+        !raw.hasPrefix("/") && !raw.hasPrefix(".") && !raw.hasPrefix("~") && !raw.contains("..")
+    }
 }
 
 public enum ContainerArchive {
+    public static let maxUnpackedBytes = 512 * 1024 * 1024
+
     public static func packDirectory(
         at directory: URL,
         paths: [String]? = nil,
@@ -190,12 +230,20 @@ public enum ContainerArchive {
             offset += blockSize
             if header.allSatisfy({ $0 == 0 }) { break }
             let parsed = try TarBlockCodec.parseHeader(header, pax: paxOverrides)
-            let dataBlocksSize = ((parsed.size + blockSize - 1) / blockSize) * blockSize
-            guard offset + dataBlocksSize <= tarData.count else {
+            guard parsed.size >= 0, parsed.size <= maxUnpackedBytes else {
+                throw ContainerArchiveError.invalidArchive("Invalid entry size for '\(parsed.name)'")
+            }
+            let (padded, padOverflow) = parsed.size.addingReportingOverflow(blockSize - 1)
+            guard !padOverflow else {
+                throw ContainerArchiveError.invalidArchive("Entry size overflow for '\(parsed.name)'")
+            }
+            let dataBlocksSize = (padded / blockSize) * blockSize
+            let (endOffset, endOverflow) = offset.addingReportingOverflow(dataBlocksSize)
+            guard !endOverflow, endOffset <= tarData.count else {
                 throw ContainerArchiveError.invalidArchive("Truncated entry '\(parsed.name)'")
             }
             let payload = tarData[offset ..< (offset + parsed.size)]
-            offset += dataBlocksSize
+            offset = endOffset
             if parsed.typeFlag == 0x78 || parsed.typeFlag == 0x67 {
                 paxOverrides.merge(TarBlockCodec.parsePAX(payload)) { _, new in new }
                 continue
@@ -209,7 +257,12 @@ public enum ContainerArchive {
         let fm = FileManager.default
         if entry.typeFlag == 0x35 && (entry.name == "./" || entry.name == ".") { return }
         let components = try ContainerPathValidator.validateRelativePath(entry.name)
-        let targetURL = try ContainerPathValidator.resolveDestination(root: root, components: components, originalPath: entry.name)
+        let targetURL = try ContainerPathValidator.resolveDestination(
+            root: root,
+            components: components,
+            originalPath: entry.name,
+            allowFinalSymlink: entry.typeFlag == 0x32
+        )
         switch entry.typeFlag {
         case 0x35:
             try fm.createDirectory(at: targetURL, withIntermediateDirectories: true)

@@ -8,7 +8,8 @@ extension RESTServer {
         readModel: ReadModelSource,
         state: WebAdminStateActor = WebAdminStateActor(),
         hardwareProbe: @escaping @Sendable () -> WebAdminHardwareSnapshot = WebAdminHardwareProbe.live,
-        clock: @escaping @Sendable () -> Date = { Date() }
+        clock: @escaping @Sendable () -> Date = { Date() },
+        adminLibrary: AdminLibraryController? = nil
     ) {
         let adminGroup = router.group("/admin")
         adminGroup.add(middleware: WebAdminGuardMiddleware(bindPort: config.restPort, allowedOrigins: config.allowedOrigins))
@@ -19,6 +20,7 @@ extension RESTServer {
             hardwareProbe: hardwareProbe,
             clock: clock
         ).add(to: adminGroup)
+        (adminLibrary ?? AdminLibraryController()).addRoutes(to: adminGroup.group("/api"))
     }
 
     package func makeWebAdminRouter(
@@ -34,7 +36,7 @@ extension RESTServer {
         }
         router.add(middleware: JSONNestingLimitMiddleware(zeroCopyBody: config.experimentalZeroCopyBody))
         let readModel = ReadModelSource(orchestrator: orchestrator, defaultModelId: defaultId)
-        addWebAdminRoutes(to: router, readModel: readModel, state: state, hardwareProbe: hardwareProbe, clock: clock)
+        addWebAdminRoutes(to: router, readModel: readModel, state: state, hardwareProbe: hardwareProbe, clock: clock, adminLibrary: adminLibrary)
         return router
     }
 }

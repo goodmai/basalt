@@ -168,7 +168,14 @@ package protocol ClusterTransport: Sendable {
 
     func sendFrame(peerId: String, sealedFrame: Data) async throws(ClusterError) -> Data
     func disconnect(peerId: String) async
+    func disconnect(peerId: String, sealedFrame: Data?) async
     func shutdown() async
+}
+
+extension ClusterTransport {
+    package func disconnect(peerId: String, sealedFrame: Data?) async {
+        await disconnect(peerId: peerId)
+    }
 }
 
 package actor HTTPClusterTransport: ClusterTransport {
@@ -231,16 +238,23 @@ package actor HTTPClusterTransport: ClusterTransport {
     }
 
     package func disconnect(peerId: String) async {
+        await disconnect(peerId: peerId, sealedFrame: nil)
+    }
+
+    package func disconnect(peerId: String, sealedFrame: Data?) async {
         let removed = peerBaseURLs.removeValue(forKey: peerId)
         guard let base = removed, !isClosed else { return }
         let sess = session
         let bind = bindHost
+        let body = sealedFrame ?? Data(peerId.utf8)
+        let contentType = sealedFrame != nil ? "application/octet-stream" : "text/plain"
         await withTaskCancellationShield {
             var req = URLRequest(url: base.appending(path: "v1/cluster/disconnect"))
             req.httpMethod = "POST"
             req.timeoutInterval = 1.0
             req.setValue(bind, forHTTPHeaderField: "X-Basalt-Bind-Host")
-            req.httpBody = Data(peerId.utf8)
+            req.setValue(contentType, forHTTPHeaderField: "Content-Type")
+            req.httpBody = body
             _ = try? await sess.data(for: req)
         }
     }
@@ -352,6 +366,20 @@ struct CoordinatorValueCore: Sendable {
             peerId: peerId, runId: topology.runId, epoch: decoded.epoch, payload: response)
     }
 
+    mutating func sealDisconnectFrame(for peerId: String) -> Data? {
+        guard var sess = sessions[peerId] else { return nil }
+        let seq = sess.nextOutboundSeq
+        sess.nextOutboundSeq += 1
+        sessions[peerId] = sess
+        return try? ClusterFrameAuth.sealFrame(
+            kind: .control,
+            epoch: topology.stepEpoch,
+            sequence: seq,
+            payload: Data(peerId.utf8),
+            sessionKey: sess.sessionKey
+        )
+    }
+
     mutating func evictPeer(_ failedPeerId: String) throws(ClusterError) -> ClusterTopology {
         sessions.removeValue(forKey: failedPeerId)
         authenticatedPeers.remove(failedPeerId)
@@ -444,10 +472,11 @@ package actor ClusterCoordinatorActor {
     }
 
     package func evictDisconnectedPeer(_ failedPeerId: String) async throws(ClusterError) -> ClusterTopology {
+        let sealed = core.sealDisconnectFrame(for: failedPeerId)
         let updated = try core.evictPeer(failedPeerId)
         let transportRef = transport
         await withTaskCancellationShield {
-            await transportRef.disconnect(peerId: failedPeerId)
+            await transportRef.disconnect(peerId: failedPeerId, sealedFrame: sealed)
         }
         return updated
     }

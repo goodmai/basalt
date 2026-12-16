@@ -101,6 +101,17 @@ public struct ObservatoryState: Sendable, Equatable {
     public var isLoading = false
     public var problem: String?
 
+    public var hasLoadedActiveTab: Bool {
+        switch selectedTab {
+        case .lossLandscape: landscape != nil
+        case .tdaMapper: mapper != nil
+        case .rmtSpectrum: rmt != nil
+        case .trajectory3D: trajectory != nil
+        case .outlierCompare: outliers != nil
+        case .moeSpatial: frontier != nil
+        }
+    }
+
     public init() {}
 }
 
@@ -134,6 +145,7 @@ public enum ObservatoryReducer {
         switch action {
         case .selectTab(let tab):
             state.selectedTab = tab
+            state.isLoading = true
             state.problem = nil
             return [effect(for: tab, state: state)]
         case .setRotation(let yaw, let pitch):
@@ -149,6 +161,7 @@ public enum ObservatoryReducer {
             return []
         case .setMigrationAlpha(let alpha):
             state.migrationAlpha = max(0.0, min(1.0, alpha))
+            state.isLoading = true
             return [.fetchOutliers(alpha: state.migrationAlpha)]
         case .refreshActive:
             state.isLoading = true
@@ -194,9 +207,11 @@ public enum ObservatoryReducer {
         client: @escaping @Sendable () async -> ObservatoryClient?
     ) -> @Sendable (ObservatoryEffect) -> EffectRun<ObservatoryAction> {
         { effect in
-            .run(id: "observatory-\(effect)") { send in
+            .run(id: "observatory-active") { send in
                 guard let api = await client() else {
-                    await send(.failed("Engine is not running"))
+                    if !Task.isCancelled {
+                        await send(.failed("Engine is not running"))
+                    }
                     return
                 }
                 do {
@@ -218,6 +233,11 @@ public enum ObservatoryReducer {
                         await send(.loadedFrontier(try await api.frontierTelemetry()))
                     }
                 } catch {
+                    guard !Task.isCancelled,
+                          !(error is CancellationError),
+                          (error as? URLError)?.code != .cancelled else {
+                        return
+                    }
                     await send(.failed(error.localizedDescription))
                 }
             }

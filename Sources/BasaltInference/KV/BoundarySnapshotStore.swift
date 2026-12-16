@@ -351,7 +351,7 @@ extension BoundarySnapshotStore {
         deltaStart: Int
     ) -> [BoundaryLayerPayload] {
         cache.map { layer in
-            if layer.isSnapshotOnly || !layer.holdsWholeContext {
+            if layer.isSnapshotOnly || !layer.holdsWholeContext || layer is KEqVRowKVCache || layer.state.count != 2 {
                 let copy = layer.copy()
                 (copy as? ArraysCache)?.offset = boundaryOffset
                 (copy as? AliceAIKDACache)?.offset = boundaryOffset
@@ -376,7 +376,6 @@ extension BoundarySnapshotStore {
                 return snapshotCache.copy()
             case .fullAttention:
                 let partsCount = leaf.layers[layerIdx].fullAttentionArrays.count
-                let restored = KVCacheSimple()
                 var joined: [MLXArray] = []
                 joined.reserveCapacity(partsCount)
                 for partIdx in 0 ..< partsCount {
@@ -386,7 +385,10 @@ extension BoundarySnapshotStore {
                     }
                     joined.append(slices.count == 1 ? slices[0] : concatenated(slices, axis: 2))
                 }
-                restored.state = joined
+                let restored = KVCacheSimple()
+                if joined.count == 2 {
+                    restored.state = joined
+                }
                 return restored
             }
         }

@@ -131,10 +131,11 @@ public enum AffineTensorOpsKVMetal {
         let xF32 = tensor.asType(.float32).reshaped(b, h, s, groups, effGroup)
         let minVal = xF32.min(axis: -1, keepDims: true)
         let maxVal = xF32.max(axis: -1, keepDims: true)
-        let scale = maximum((maxVal - minVal) / bits.span, MLXArray(Float(1e-8)))
+        let f16Max = Float(Float16.greatestFiniteMagnitude)
+        let scale = clip((maxVal - minVal) / bits.span, min: Float(1e-6), max: f16Max).asType(.float16).asType(.float32)
         let qMinF = Float(bits.signedMin)
         let qMaxF = Float(bits.signedMax)
-        let bias = minVal - MLXArray(qMinF) * scale
+        let bias = clip(minVal - MLXArray(qMinF) * scale, min: -f16Max, max: f16Max).asType(.float16).asType(.float32)
         let qSigned = clip(round((xF32 - bias) / scale), min: qMinF, max: qMaxF)
         let qUnsigned = (qSigned - MLXArray(qMinF)).asType(.uint32).reshaped(b, h, s, d)
         let packed = packUnsignedCodes(qUnsigned, bits: bits)

@@ -438,8 +438,11 @@ struct ClusterWorkerSecurityTests {
 
         sealedFrame[sealedFrame.count - 1] ^= 0xAA
         #expect(try await postRaw(url: baseURL.appending(path: "v1/cluster/frame"), body: sealedFrame, contentType: "application/octet-stream") == 401)
-        #expect(try await postRaw(url: baseURL.appending(path: "v1/cluster/disconnect"), body: Data("wrong-peer".utf8), contentType: "text/plain") == 401)
-        #expect(try await postRaw(url: baseURL.appending(path: "v1/cluster/disconnect"), body: Data("sec-0".utf8), contentType: "text/plain") == 204)
+        #expect(try await postRaw(url: baseURL.appending(path: "v1/cluster/disconnect"), body: Data("sec-0".utf8), contentType: "text/plain") == 400)
+        let badPeerDisconnect = try ClusterFrameAuth.sealFrame(kind: .control, epoch: 0, sequence: 2, payload: Data("wrong-peer".utf8), sessionKey: sessionKey)
+        #expect(try await postRaw(url: baseURL.appending(path: "v1/cluster/disconnect"), body: badPeerDisconnect, contentType: "application/octet-stream") == 401)
+        let validDisconnect = try ClusterFrameAuth.sealFrame(kind: .control, epoch: 0, sequence: 3, payload: Data("sec-0".utf8), sessionKey: sessionKey)
+        #expect(try await postRaw(url: baseURL.appending(path: "v1/cluster/disconnect"), body: validDisconnect, contentType: "application/octet-stream") == 204)
         #expect(try await postRaw(url: baseURL.appending(path: "v1/cluster/frame"), body: sealedFrame, contentType: "application/octet-stream") == 401)
     }
 

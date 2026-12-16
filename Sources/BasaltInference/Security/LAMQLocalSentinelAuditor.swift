@@ -271,7 +271,7 @@ private final class SentinelQ8LoRALinear: Linear {
     private let slot: SentinelQ8CartridgeSlot
     private let customBase: Linear?
     init(wrapping linear: Linear, slot: SentinelQ8CartridgeSlot) {
-        (self.slot, self.customBase) = (slot, (linear is NF4Linear || linear is Raon1GlobalScaledLinear) ? linear : nil)
+        (self.slot, self.customBase) = (slot, type(of: linear) == Linear.self ? nil : linear)
         super.init(weight: linear.weight, bias: linear.bias); customBase?.train(linear.training); train(linear.training); freeze()
     }
     func reverted() -> Module { customBase ?? Linear(weight: weight, bias: bias) }
@@ -378,7 +378,11 @@ extension SentinelCartridgeBank {
         guard !toWrap.isEmpty else { return }
         let updates: [(String, Module)] = toWrap.map { path, linear in
             let slot = SentinelQ8CartridgeSlot(); slots[path] = slot
-            let wrapped: Module = (linear as? QuantizedLinear).map { SentinelQuantizedQ8LoRALinear(wrapping: $0, slot: slot) } ?? SentinelQ8LoRALinear(wrapping: linear, slot: slot)
+            let wrapped: Module = if type(of: linear) == QuantizedLinear.self, let qLinear = linear as? QuantizedLinear {
+                SentinelQuantizedQ8LoRALinear(wrapping: qLinear, slot: slot)
+            } else {
+                SentinelQ8LoRALinear(wrapping: linear, slot: slot)
+            }
             return (path, wrapped)
         }
         PHMAdapterApplicator.updateLeafModules(in: model, updates: updates); model.invalidateCompiledTraces()

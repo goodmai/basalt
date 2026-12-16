@@ -21,8 +21,10 @@ final class PagedKVPool {
 
     private(set) var table: KVBlockTable
     private var blocks: [BlockID: [MLXArray]] = [:]
-    private var lent: [[MLXArray]] = []
-    private var lentSources: [(id: UInt64, arrays: [MLXArray])] = []
+    private var lent: [Int: [MLXArray]] = [:]
+    private var lentSources: [Int: (id: UInt64, arrays: [MLXArray])] = [:]
+    private var segmentRefCounts: [Int: Int] = [:]
+    private var nextSegmentID = 0
     private var origins: [BlockID: (segment: Int, range: Range<Int>)] = [:]
     private(set) var copiedTokens = 0
 
@@ -62,7 +64,7 @@ final class PagedKVPool {
         for part in parts {
             var pieces: [MLXArray] = []
             for span in spans {
-                guard let source = span.segment.map({ lent[$0][part] }) ?? blocks[span.block]?[part] else { return [] }
+                guard let source = span.segment.flatMap({ lent[$0]?[part] }) ?? blocks[span.block]?[part] else { return [] }
                 pieces.append(source.dim(2) == span.range.count ? source : source[.ellipsis, span.range, 0...])
             }
             gathered.append(pieces.count == 1 ? pieces[0] : concatenated(pieces, axis: 2))
@@ -97,8 +99,7 @@ final class PagedKVPool {
         exported.reserveCapacity(ids.count)
         for (index, id) in ids.enumerated() {
             let used = index == ids.count - 1 ? tail : table.blockTokens
-            if let origin = origins[id], origin.segment < lentSources.count {
-                let source = lentSources[origin.segment]
+            if let origin = origins[id], let source = lentSources[origin.segment] {
                 if source.arrays.count == 2 {
                     let range = origin.range.lowerBound ..< (origin.range.lowerBound + used)
                     exported.append(.shared(
@@ -124,9 +125,11 @@ final class PagedKVPool {
     ) {
         let lengths = segments.map { $0.first?.dim(2) ?? 0 }
         let total = lengths.reduce(0, +)
-        let base = lent.count
-        lent += segments
+        let base = nextSegmentID
+        nextSegmentID += segments.count
         for index in segments.indices {
+            let segmentID = base + index
+            lent[segmentID] = segments[index]
             let id: UInt64
             if let sourceIDs, index < sourceIDs.count {
                 id = sourceIDs[index]
@@ -134,15 +137,17 @@ final class PagedKVPool {
                 id = PromptCacheNode.allocateLayersID()
             }
             let raw = backing.flatMap { index < $0.count ? $0[index] : nil } ?? segments[index]
-            lentSources.append((id: id, arrays: raw))
+            lentSources[segmentID] = (id: id, arrays: raw)
         }
         var position = 0
         while position < total {
             let range = position ..< min(total, position + table.blockTokens)
             let cuts = KVBlockTable.cuts(range, across: lengths)
             if cuts.count == 1, let block = table.borrow(range.count, into: sequence) {
+                let segmentID = base + cuts[0].segment
                 blocks[block] = segments[cuts[0].segment].map { $0[.ellipsis, cuts[0].range, 0...] }
-                origins[block] = (base + cuts[0].segment, cuts[0].range)
+                origins[block] = (segmentID, cuts[0].range)
+                segmentRefCounts[segmentID, default: 0] += 1
             } else if let parts = cuts.first.map({ segments[$0.segment].indices }) {
                 let straddling = parts.map { part in
                     concatenated(cuts.map { segments[$0.segment][part][.ellipsis, $0.range, 0...] }, axis: 2)
@@ -151,6 +156,13 @@ final class PagedKVPool {
                 copiedTokens += range.count
             }
             position = range.upperBound
+        }
+        for index in segments.indices {
+            let segmentID = base + index
+            if (segmentRefCounts[segmentID] ?? 0) == 0 {
+                lent.removeValue(forKey: segmentID)
+                lentSources.removeValue(forKey: segmentID)
+            }
         }
     }
 
@@ -177,7 +189,16 @@ final class PagedKVPool {
     private func forget(_ freed: [BlockID]) {
         for block in freed {
             blocks[block] = nil
-            origins[block] = nil
+            if let origin = origins.removeValue(forKey: block) {
+                let remaining = (segmentRefCounts[origin.segment] ?? 1) - 1
+                if remaining <= 0 {
+                    segmentRefCounts.removeValue(forKey: origin.segment)
+                    lent.removeValue(forKey: origin.segment)
+                    lentSources.removeValue(forKey: origin.segment)
+                } else {
+                    segmentRefCounts[origin.segment] = remaining
+                }
+            }
         }
     }
 
