@@ -41,6 +41,34 @@ final class ShapedLogitsStubModel: Module, LanguageModel {
     func newCache(parameters: GenerateParameters?) -> [any KVCache] { [] }
 }
 
+final class ChunkedNonFiniteStubModel: Module, LanguageModel {
+    var chunkCalls = 0
+    let failingChunk: Int
+
+    init(failingChunk: Int = 2) {
+        self.failingChunk = failingChunk
+        super.init()
+    }
+
+    func prepare(_ input: LMInput, cache: [any KVCache], state: LMOutput.State?, prefill: PrefillParameters) throws -> PrepareResult {
+        .logits(callAsFunction(input.text, cache: cache, state: state))
+    }
+
+    func callAsFunction(_ inputs: LMInput.Text, cache: [any KVCache]?, state: LMOutput.State?) -> LMOutput {
+        chunkCalls += 1
+        let steps = inputs.tokens.dim(-1)
+        let vocab = 16
+        var values = [Float](repeating: 0, count: steps * vocab)
+        if chunkCalls == failingChunk, steps > 0 {
+            values[0] = .nan
+            values[1] = .infinity
+        }
+        return LMOutput(logits: MLXArray(values, [1, steps, vocab]), state: state)
+    }
+
+    func newCache(parameters: GenerateParameters?) -> [any KVCache] { [KVCacheSimple()] }
+}
+
 struct ASCIITokenizer: MLXLMCommon.Tokenizer {
     func encode(text: String, addSpecialTokens: Bool) -> [Int] { text.utf8.map(Int.init) }
     func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
@@ -209,5 +237,37 @@ struct ModelProbeTests {
             #expect(probe.verdict == .pass, "shape \(shape)")
             #expect(probe.findings.isEmpty, "shape \(shape)")
         }
+    }
+
+    @Test("Chunked ModelProbe matches unchunked logits, entropy, perplexity, and known answers across model families", arguments: [
+        TinyModel.Family.qwen3, .gemma4, .qwen35, .raon1Mini,
+    ])
+    func chunkedMatchesUnchunkedParity(family: TinyModel.Family) throws {
+        let model = try TinyModel.make(family)
+        let tokenizer = ASCIITokenizer()
+        let unchunked = try ModelProbe.facts(model: model, tokenizer: tokenizer, stopTokenIds: [4], chunkSize: Int.max)
+        #expect(unchunked.vocabularySize > 0)
+        #expect(unchunked.nonFiniteLogits == 0)
+
+        for chunkSize in [16, 4] {
+            let chunked = try ModelProbe.facts(model: model, tokenizer: tokenizer, stopTokenIds: [4], chunkSize: chunkSize)
+            #expect(chunked.vocabularySize == unchunked.vocabularySize, "\(family.rawValue) chunk \(chunkSize)")
+            #expect(chunked.nonFiniteLogits == unchunked.nonFiniteLogits, "\(family.rawValue) chunk \(chunkSize)")
+            #expect(abs(chunked.meanEntropy - unchunked.meanEntropy) < 1e-4, "\(family.rawValue) chunk \(chunkSize)")
+            let relPPL = abs(chunked.perplexity - unchunked.perplexity) / max(1, unchunked.perplexity)
+            #expect(relPPL < 1e-4, "\(family.rawValue) chunk \(chunkSize)")
+            #expect(chunked.answers == unchunked.answers, "\(family.rawValue) chunk \(chunkSize)")
+        }
+    }
+
+    @Test("Chunked ModelProbe accumulates non-finite logits from later chunks and fails finiteLogits")
+    func chunkedAccumulatesNonFiniteLogits() throws {
+        let stub = ChunkedNonFiniteStubModel(failingChunk: 2)
+        let facts = try ModelProbe.facts(model: stub, tokenizer: ASCIITokenizer(), stopTokenIds: [4], chunkSize: 16)
+        #expect(stub.chunkCalls > 2)
+        #expect(facts.nonFiniteLogits == 2)
+        let probe = ModelProbe(facts)
+        #expect(probe.verdict == .fail)
+        #expect(probe.failure?.check == .finiteLogits)
     }
 }

@@ -64,6 +64,7 @@ package struct ModelProbe: Codable, Sendable {
         (prompt: "2 + 3 = 5\n4 + 4 =", expected: "8"),
     ]
     static let answerTokens = 4
+    static let probeChunkSize = 4
     static let perplexityText = """
         It was the best of times, it was the worst of times, it was the age of wisdom, it was the age of foolishness, \
         it was the epoch of belief, it was the epoch of incredulity, it was the season of Light, it was the season of Darkness, \
@@ -168,34 +169,22 @@ extension ModelProbe {
     static func facts(
         model: any LanguageModel,
         tokenizer: any MLXLMCommon.Tokenizer,
-        stopTokenIds: Set<Int>
+        stopTokenIds: Set<Int>,
+        chunkSize: Int = probeChunkSize
     ) throws -> Facts {
         let text = encoded(perplexityText, tokenizer)
         guard text.count >= 2 else {
             return emptyLogitFacts(tokenizer: tokenizer, stopTokenIds: stopTokenIds)
         }
-        let input = LMInput.Text(tokens: MLXArray(text.map(Int32.init)).reshaped(1, -1))
-        let rawLogits = model(input, cache: try model.newCache(parameters: nil), state: nil).logits
-        guard rawLogits.size > 0, rawLogits.ndim == 3 else {
+        guard let stats = try probeLogitStats(text: text, model: model, chunkSize: chunkSize) else {
             return emptyLogitFacts(tokenizer: tokenizer, stopTokenIds: stopTokenIds)
         }
-        let logits = rawLogits[0].asType(.float32)
-        guard logits.size > 0, logits.ndim == 2, logits.dim(0) > 0, logits.dim(-1) > 0 else {
-            return emptyLogitFacts(tokenizer: tokenizer, stopTokenIds: stopTokenIds)
-        }
-        let logp = logits - logSumExp(logits, axis: -1, keepDims: true)
-        let entropy = EntropyDynamicTemperature.entropy(logits).mean()
-        let steps = min(logits.dim(0), text.count - 1)
-        let targets = MLXArray(text.dropFirst().prefix(steps).map(Int32.init))[0..., .newAxis]
-        let perplexity = exp(-takeAlong(logp[0 ..< steps], targets, axis: -1).mean())
-        let nonFinite = isNaN(logits).sum() + isPosInf(logits).sum()
-        eval(entropy, perplexity, nonFinite)
         return Facts(
             template: template(tokenizer),
             echoed: tokenizer.decode(tokenIds: tokenizer.encode(text: roundTripText, addSpecialTokens: false), skipSpecialTokens: true),
             stopTokens: stopTokenIds.sorted().map { StopToken(id: $0, name: tokenizer.convertIdToToken($0)) },
-            vocabularySize: logits.dim(-1), nonFiniteLogits: nonFinite.item(Int.self),
-            meanEntropy: entropy.item(Float.self), perplexity: perplexity.item(Float.self),
+            vocabularySize: stats.vocabularySize, nonFiniteLogits: stats.nonFiniteLogits,
+            meanEntropy: stats.meanEntropy, perplexity: stats.perplexity,
             answers: try knownAnswers.map { try known($0.prompt, expected: $0.expected, model: model, tokenizer: tokenizer) })
     }
 
@@ -292,6 +281,70 @@ extension ModelProbe {
     }
 }
 
+private extension ModelProbe {
+    struct LogitStats {
+        let vocabularySize: Int
+        let nonFiniteLogits: Int
+        let meanEntropy: Float
+        let perplexity: Float
+    }
+
+    static func probeLogitStats(text: [Int], model: any LanguageModel, chunkSize: Int) throws -> LogitStats? {
+        let cache = try model.newCache(parameters: nil)
+        var state: LMOutput.State? = nil
+        let stepSize = cache.isEmpty ? text.count : max(1, chunkSize)
+        var vocabSize = 0
+        var totalNonFinite = 0
+        var entropySum = 0.0
+        var entropyRows = 0
+        var nllSum = 0.0
+        var nllSteps = 0
+        var offset = 0
+        while offset < text.count {
+            let end = min(offset + stepSize, text.count)
+            let input = LMInput.Text(tokens: MLXArray(text[offset ..< end].map(Int32.init)).reshaped(1, -1))
+            let output = model(input, cache: cache, state: state)
+            state = output.state
+            let rawLogits = output.logits
+            guard rawLogits.size > 0, rawLogits.ndim == 3 else { return nil }
+            let logits = rawLogits[0]
+            guard logits.size > 0, logits.ndim == 2, logits.dim(0) > 0, logits.dim(-1) > 0 else { return nil }
+            vocabSize = logits.dim(-1)
+            let rows = logits.dim(0)
+            let confidence = FusedLogitConfidence.compute(logits)
+            let chunkEntropySum = MLX.where(isFinite(confidence.entropy), confidence.entropy, MLXArray(Float(0))).sum()
+            let chunkNonFinite = isNaN(logits).sum() + isPosInf(logits).sum()
+            let validSteps = min(rows, max(0, text.count - 1 - offset))
+            var chunkNLLSum: MLXArray? = nil
+            if validSteps > 0 {
+                let targets = MLXArray(text[(offset + 1) ..< (offset + 1 + validSteps)].map(Int32.init))[0..., .newAxis]
+                let targetLogits = takeAlong(logits[0 ..< validSteps], targets, axis: -1).squeezed(axis: -1).asType(.float32)
+                chunkNLLSum = (confidence.logSumExp[0 ..< validSteps] - targetLogits).sum()
+            }
+            var toEval: [MLXArray] = [chunkEntropySum, chunkNonFinite]
+            if let chunkNLLSum { toEval.append(chunkNLLSum) }
+            toEval.append(contentsOf: cache.flatMap { $0.innerState() })
+            eval(toEval)
+            totalNonFinite += chunkNonFinite.item(Int.self)
+            entropySum += Double(chunkEntropySum.item(Float.self))
+            entropyRows += rows
+            if let chunkNLLSum {
+                nllSum += Double(chunkNLLSum.item(Float.self))
+                nllSteps += validSteps
+            }
+            if stepSize < text.count { Memory.clearCache() }
+            offset = end
+        }
+        guard vocabSize > 0, entropyRows > 0 else { return nil }
+        return LogitStats(
+            vocabularySize: vocabSize,
+            nonFiniteLogits: totalNonFinite,
+            meanEntropy: Float(entropySum / Double(entropyRows)),
+            perplexity: nllSteps > 0 ? Float(exp(nllSum / Double(nllSteps))) : .nan
+        )
+    }
+}
+
 extension MLXInferenceEngine {
     private static let nonTextProbeTypeIDs: Set<ObjectIdentifier> = [
         ObjectIdentifier(ParakeetModel.self),
@@ -323,6 +376,9 @@ extension MLXInferenceEngine {
     }
 
     func probe(_ container: ModelContainer, directory: URL, modelPath: String) async throws(BasaltError) {
+        let epoch = modelEpoch
+        await wireWorkingSet(epoch: epoch)
+        guard epoch == modelEpoch else { return }
         guard configuration.probesModel else { return }
         guard await !container.perform({ Self.skipsTeacherForcedProbe($0.model) }) else {
             return ModelProbe.logger.info("Model probe skipped: non-autoregressive model has no teacher-forced next-token AR head to probe")
