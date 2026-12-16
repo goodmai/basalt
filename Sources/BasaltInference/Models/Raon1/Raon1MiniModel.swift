@@ -159,7 +159,7 @@ public final class Raon1MiniInnerModel: Module {
 
 public final class Raon1MiniModel: Module, LLMModel, KVCacheDimensionProvider, LoRAModel, BasaltProbableModel {
     public static let modelType = Raon1Configuration.miniModelType
-    private static let maxPrefillChunkSize = 128
+    private static let maxPrefillChunkSize = 512
 
     public let vocabularySize: Int
     public let kvHeads: [Int]
