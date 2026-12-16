@@ -58,6 +58,11 @@ Deep Research frontier synthesis covering `DropKS` Strassen–Winograd sub-cubic
 
 Multilingual synthesis (synthesizing 9 linguistic corpora: 6 UN languages + German, Korean, Japanese) of six 3D weight-space and MoE visualization methods across **static** and **dynamic** analysis: (1) filter-normalized 3D loss landscapes & `Globscope` AE manifolds + `Merge Tree`; (2) $k$-NN density TDA `Mapper` graphs & $H_0/H_1$ persistent homology; (3) data-free RMT / `WeightWatcher` spectral power-law $\alpha$ & Marchenko–Pastur diagnostics; (4) multiscale `M-PHATE` epoch trajectories & `PCA-3D` vs `t-SNE` projection fidelity guards (`Trustworthiness`, `Continuity`, `Stress-1`); (5) `Token × Channel × Magnitude` 3D quantization outlier surfaces & `SmoothQuant` / `AWQ` / `FP8` / `MACaQ` migration; and (6) `DeepSeek-V3` auxiliary-loss-free MoE routing tracing, `MixtureKit` token/layer diagnostics, and `MoE-GS` / `3D-MoE` Gaussian splatting routing. Includes reproducible `PyTorch`/`Plotly`/`Matplotlib` listings (Appendix B), engineering complexity/SLO matrix (Appendix C), and `basalt` / `BasaltMac` GUI implementation mapping (Appendix D), tracked in [#1429](https://github.com/goodmai/basalt/issues/1429). Available in Russian ([weight-viz-3d.ru.md](weight-viz-3d.ru.md)) and English ([weight-viz-3d.en.md](weight-viz-3d.en.md)) only.
 
+<table><tr>
+<td align="center"><img src="images/weight-viz-3d/qwen4-loss-landscape-3d.gif" alt="Qwen4-35B 3D Loss Landscape" width="100%"><br><sub><b>3D Loss Landscape</b> (<code>lm_head.biases</code>, <code>47.5 ms</code>)</sub></td>
+<td align="center"><img src="images/weight-viz-3d/qwen4-moe-routing-domains.gif" alt="Qwen4-35B 6-Domain MoE Routing" width="100%"><br><sub><b>Live 6-Domain MoE Routing</b> (<code>256</code> experts, <code>SIEVE+PSR</code>)</sub></td>
+</tr></table>
+
 ## Terminology Pairing: `Model X-Ray (Glass-Box)` / `xray (glassbox)`
 
 Across `basalt` documentation, CLI (`basalt xray`), MCP (`xray` / `glassbox` tool group), and REST (`/v1/xray/*`, `/v1/explain/*`), **Model X-Ray (Glass-Box)** and **`xray` (`glassbox`)** are paired as unified terminology bridging live mechanistic inspection (activation probes, DLA causal sweeps, Belnap `SIXTEEN_3` gating) and intrinsically interpretable additive / feature-interaction modeling (Monograph 3).

@@ -144,6 +144,17 @@ Details: [compose reference](docs/compose.md) · [pipelines](docs/pipelines.md) 
 - **Reversible surgery (`--research-tools`).** `intervene`, `weights_delta`, `tensor_pack`/`tensor_unpack`, `activation_contrast`, `steer_search`/`steer_commit`, `experiment_compare`, and `introspect` — every change is an undoable in-memory overlay with TTL and audit journal; weights on disk are never touched.
 - **Executable benchmarks.** Official 5-rung coding ladder (including Earth-to-Moon lunar mission), ARC-AGI pass@2, and `TS Solver v3` (**95.0%** 7-bucket mastery).
 
+<table>
+  <tr>
+    <td align="center" width="50%"><img src="docs/monograph/images/weight-viz-3d/qwen4-loss-landscape-3d.gif" alt="Live BasaltMac 3D Loss Landscape on Qwen4-35B-A3B"><br><sub><b>3D Loss Landscape</b> (<code>Qwen4-35B-A3B</code>, <code>47.5 ms</code>)</sub></td>
+    <td align="center" width="50%"><img src="docs/monograph/images/weight-viz-3d/qwen4-trajectory-pca3d.gif" alt="Live BasaltMac PCA-3D Weight Trajectory on Qwen4-35B-A3B"><br><sub><b>3D Trajectory (<code>PCA-3D</code>)</b> (<code>T=0.85, C=0.88</code>)</sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="50%"><img src="docs/monograph/images/weight-viz-3d/qwen4-smoothquant-alpha-sweep.gif" alt="Live BasaltMac SmoothQuant / MACaQ alpha sweep on Qwen4-35B-A3B"><br><sub><b>SmoothQuant / MACaQ α-Sweep</b> (<code>10.54×</code> peak reduction)</sub></td>
+    <td align="center" width="50%"><img src="docs/monograph/images/weight-viz-3d/qwen4-moe-routing-domains.gif" alt="Live BasaltMac 6-Domain MoE Routing on Qwen4-35B-A3B"><br><sub><b>Live 6-Domain MoE Routing</b> (<code>256</code> experts, <code>97.98%</code> SIEVE+PSR)</sub></td>
+  </tr>
+</table>
+
 Details: [Model X-Ray (Glass-Box) & research tools](docs/research-tools.md) · [research foundations (95+ papers)](docs/research-foundations.md) · [benchmarks](docs/benchmarks.md)
 
 ## Basalt for Mac
