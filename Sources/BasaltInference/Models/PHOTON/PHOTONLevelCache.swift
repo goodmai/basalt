@@ -9,21 +9,21 @@ public final class PHOTONLevelCache: KVCache {
     public var numLayers: Int { encoderLayers }
     public let chunkFactor: Int
     public let maxDecoderSpan: Int
-    public private(set) var encoderReleased = false
+    public package(set) var encoderReleased = false
     public var offset = 0
-    private var slots: [MLXArray?]
+    package var slots: [MLXArray?]
     private var pendingSlotIndices: [Int]?
     private var compactSlotsCount: Int?
 
-    private var extraBase: Int { 2 * (encoderLayers + decoderLayers) }
+    package var extraBase: Int { 2 * (encoderLayers + decoderLayers) }
 
-    private enum ExtraSlot {
-        static let encoderChunkBuffer = 0
-        static let decoderReconstructionBuffer = 1
-        static let activeLatent = 2
-        static let lastDecoderOutput = 3
-        static let lastEncoderOutput = 4
-        static let count = 5
+    package enum ExtraSlot {
+        package static let encoderChunkBuffer = 0
+        package static let decoderReconstructionBuffer = 1
+        package static let activeLatent = 2
+        package static let lastDecoderOutput = 3
+        package static let lastEncoderOutput = 4
+        package static let count = 5
     }
 
     public init(configuration: PHOTONConfiguration, levelIndex: Int) {

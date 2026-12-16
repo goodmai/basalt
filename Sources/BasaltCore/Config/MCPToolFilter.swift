@@ -21,7 +21,11 @@ public struct MCPToolFilter: Sendable, Equatable {
             case .media:
                 ["basalt_transcribe", "basalt_systemone_decide", "basalt_ocr", "basalt_pipeline", "basalt_generate_image", "basalt_edit_image", "video_generate"]
             case .harness:
-                ["basalt_add_knowledge", "harness_validate", "harness_optimize", "harness_library_query", "rubric_validate", "rubric_score", "rubric_generate"]
+                [
+                    "basalt_add_knowledge", "harness_validate", "harness_optimize", "harness_library_query",
+                    "rubric_validate", "rubric_score", "rubric_generate",
+                    "rust_verify_online", "formal_verify_lean", "formal_verify_stainless", "audit_verify_contract",
+                ]
             case .xray:
                 ["model_describe", "model_tensors", "model_tensor", "kv_inspect", "trace_run"]
             case .surgery:

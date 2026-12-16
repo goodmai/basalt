@@ -8,12 +8,13 @@ extension PHOTONModel {
         max(1, configuration.chunkFactors.reduce(1, *))
     }
 
-    func prefillVectorizedHierGen(
+    package func prefillVectorizedHierGen(
         text: LMInput.Text,
         total: Int,
         levelCaches: [PHOTONLevelCache],
         state: LMOutput.State?,
-        prefill: PrefillParameters
+        prefill: PrefillParameters,
+        releaseLowerEncoders: Bool = true
     ) throws -> PrepareResult {
         let topSpan = compressionRatio
         let levelCount = configuration.levels
@@ -21,6 +22,45 @@ extension PHOTONModel {
         let macroTarget = min(4096, max(topSpan, prefill.resolvedStepSize() * 4))
         let macroSpan = max(topSpan, (macroTarget / topSpan) * topSpan)
         let batchSize = text.tokens.ndim == 1 ? 1 : text.tokens.dim(0)
+        if alignedTop > 0 {
+            try runVectorizedMacroChunks(
+                text: text,
+                total: total,
+                alignedTop: alignedTop,
+                macroSpan: macroSpan,
+                levelCaches: levelCaches,
+                prefill: prefill
+            )
+            _ = runDownwardCascade(
+                topCompleted: levelCount,
+                topLevel: levelCount,
+                batchSize: batchSize,
+                caches: levelCaches,
+                mode: .hierGen
+            )
+            for levelCache in levelCaches {
+                levelCache.offset = alignedTop
+            }
+        }
+        let tailSlice = slicedBatchTokens(text.tokens, range: alignedTop ..< total)
+        let tailLogits = forwardStreaming(tailSlice, caches: levelCaches, mode: .hierGen)
+        let lastLogits = tailLogits.dim(1) > 0 ? tailLogits[0..., (tailLogits.dim(1) - 1)..., 0...] : tailLogits
+        if releaseLowerEncoders {
+            releaseLowerEncoderCaches(in: levelCaches)
+        }
+        eval(levelCaches)
+        prefill.progress?(total, total)
+        return .logits(LMOutput(logits: lastLogits, state: state))
+    }
+
+    private func runVectorizedMacroChunks(
+        text: LMInput.Text,
+        total: Int,
+        alignedTop: Int,
+        macroSpan: Int,
+        levelCaches: [PHOTONLevelCache],
+        prefill: PrefillParameters
+    ) throws {
         var cursor = 0
         while cursor < alignedTop {
             try Task.checkCancellation()
@@ -32,23 +72,6 @@ extension PHOTONModel {
             prefill.progress?(end, total)
         }
         eval(levelCaches)
-        _ = runDownwardCascade(
-            topCompleted: levelCount,
-            topLevel: levelCount,
-            batchSize: batchSize,
-            caches: levelCaches,
-            mode: .hierGen
-        )
-        for levelCache in levelCaches {
-            levelCache.offset = alignedTop
-        }
-        let tailSlice = slicedBatchTokens(text.tokens, range: alignedTop ..< total)
-        let tailLogits = forwardStreaming(tailSlice, caches: levelCaches, mode: .hierGen)
-        let lastLogits = tailLogits[0..., (tailLogits.dim(1) - 1)..., 0...]
-        releaseLowerEncoderCaches(in: levelCaches)
-        eval(levelCaches)
-        prefill.progress?(total, total)
-        return .logits(LMOutput(logits: lastLogits, state: state))
     }
 
     func forwardParallelUncached(_ tokens: MLXArray) -> MLXArray {
@@ -91,7 +114,9 @@ extension PHOTONModel {
             levelCaches[lvl].lastEncoderOutput = current[0..., (count - 1) ..< count, 0...]
         }
     }
+}
 
+extension PHOTONModel {
     private func encodeHierarchyLevels(_ tokens: MLXArray) -> [MLXArray] {
         var current = scaledEmbeddings(encoderEmbedTokens(tokens))
         var outputs: [MLXArray] = []

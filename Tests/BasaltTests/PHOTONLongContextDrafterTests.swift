@@ -1,0 +1,287 @@
+import Foundation
+import MLX
+import MLXLMCommon
+import Testing
+@testable import BasaltCore
+@testable import BasaltInference
+
+@Suite("PHOTON long-context lossless speculative drafter (#1420, #228)", .serialized)
+struct PHOTONLongContextDrafterTests {
+    private static func makePhoton16xModel(
+        levels: Int = 2,
+        chunks: [Int] = [4, 4],
+        conds: [Int] = [2, 2],
+        mode: PHOTONDecodingMode = .hierGen,
+        vocabSize: Int = 256
+    ) -> PHOTONModel {
+        var cfg = PHOTONConfiguration(
+            vocabSize: vocabSize,
+            levels: levels,
+            chunkFactors: chunks,
+            conditioningLengths: conds,
+            decodingMode: mode,
+            recursiveLossAlpha: 0.3
+        )
+        cfg.hiddenDim = 64
+        cfg.intermediateDim = 128
+        cfg.numLayers = 1
+        cfg.numHeads = 4
+        cfg.numKVHeads = 2
+        cfg.headDim = 16
+        return withRandomState(MLXRandom.RandomState(seed: 1420)) {
+            let model = PHOTONModel(cfg)
+            eval(model)
+            return model
+        }
+    }
+
+    private static func maxAbsDiff(_ a: MLXArray, _ b: MLXArray) -> Float {
+        eval(a, b)
+        return abs(a - b).max().item(Float.self)
+    }
+
+    private static func unspeculatedDenseMultiTurn(
+        model: any LanguageModel,
+        prompt1: [Int],
+        count1: Int,
+        prompt2: [Int],
+        count2: Int
+    ) throws -> (turn1: [Int], turn2: [Int]) {
+        let cache = try model.newCache(parameters: nil)
+        var state: LMOutput.State?
+        func decodeTurn(input: [Int], count: Int) -> [Int] {
+            let tensor = MLXArray(input.map(Int32.init)).reshaped(1, input.count)
+            let pre = model(LMInput.Text(tokens: tensor), cache: cache, state: state)
+            state = pre.state
+            var nextTensor = MLX.argMax(pre.logits[0, -1, 0...], axis: -1)
+            eval(cache.flatMap { $0.innerState() } + [nextTensor])
+            var out: [Int] = []
+            for idx in 0 ..< count {
+                let tok = Int(nextTensor.item(Int32.self))
+                out.append(tok)
+                if idx == count - 1 { break }
+                let step = MLXArray([Int32(tok)]).reshaped(1, 1)
+                let stepOut = model(LMInput.Text(tokens: step), cache: cache, state: state)
+                state = stepOut.state
+                nextTensor = MLX.argMax(stepOut.logits[0, -1, 0...], axis: -1)
+                eval(cache.flatMap { $0.innerState() } + [nextTensor])
+            }
+            return out
+        }
+        let t1 = decodeTurn(input: prompt1, count: count1)
+        let t2 = decodeTurn(input: [t1[t1.count - 1]] + prompt2, count: count2)
+        return (t1, t2)
+    }
+
+    @Test("PHOTONLevelCache snapshot/restore preserves bit-exact logits across chunk boundaries 4 and 16 (#228)", arguments: [PHOTONDecodingMode.hierGen, .recGen])
+    func snapshotRestoreBitExactAcross4And16(mode: PHOTONDecodingMode) throws {
+        let model = Self.makePhoton16xModel(levels: 2, chunks: [4, 4], conds: [2, 2], mode: mode)
+        let seq = (0 ..< 22).map { ($0 * 7 + 5) % 256 }
+        let serialCaches = model.resolveLevelCaches(try model.newCache(parameters: nil))
+        var snapshots: [Int: PHOTONCacheSnapshot] = [:]
+        var serialLogits: [MLXArray] = []
+        for idx in 0 ..< seq.count {
+            let tok = MLXArray([Int32(seq[idx])]).reshaped(1, 1)
+            let out = model.forward(tok, cache: serialCaches, mode: mode)
+            eval(out)
+            serialLogits.append(out)
+            if idx + 1 == 4 {
+                if mode == .recGen {
+                    model.releaseLowerEncoderCaches(in: serialCaches)
+                }
+                snapshots[4] = serialCaches.captureSnapshot()
+            }
+            if [3, 5, 15, 16, 17].contains(idx + 1) {
+                snapshots[idx + 1] = serialCaches.captureSnapshot()
+            }
+        }
+        for checkpoint in [4, 15, 16, 17] {
+            let snap = try #require(snapshots[checkpoint])
+            serialCaches.restore(from: snap)
+            #expect(serialCaches[0].offset == checkpoint)
+            for idx in checkpoint ..< seq.count {
+                let tok = MLXArray([Int32(seq[idx])]).reshaped(1, 1)
+                let replayed = model.forward(tok, cache: serialCaches, mode: mode)
+                #expect(Self.maxAbsDiff(replayed, serialLogits[idx]) == 0)
+            }
+        }
+    }
+
+    @Test("PHOTONLevelCache trim(toTokenOffset:) maintains bit-exact intra-chunk parity across Level-0, Level-1, and Level-2 (#228)")
+    func hierarchicalTrimAcrossThreeLevels() throws {
+        let model = Self.makePhoton16xModel(levels: 3, chunks: [4, 2, 2], conds: [2, 2, 2], mode: .recGen, vocabSize: 64)
+        let seq = (0 ..< 19).map { ($0 * 3 + 1) % 64 }
+        let caches = model.resolveLevelCaches(try model.newCache(parameters: nil))
+        var refLogits: [MLXArray] = []
+        for idx in 0 ..< 16 {
+            let tok = MLXArray([Int32(seq[idx])]).reshaped(1, 1)
+            refLogits.append(model.forward(tok, cache: caches, mode: .hierGen))
+        }
+        model.releaseLowerEncoderCaches(in: caches)
+        for idx in 16 ..< 19 {
+            let tok = MLXArray([Int32(seq[idx])]).reshaped(1, 1)
+            refLogits.append(model.forward(tok, cache: caches, mode: .recGen))
+        }
+        eval(refLogits)
+
+        let intraExact = caches.trim(toTokenOffset: 16)
+        #expect(intraExact == true)
+        #expect(caches.allSatisfy { $0.offset == 16 })
+        #expect(caches[0].encoderKVPositions == 0)
+        #expect(caches[2].encoderKVPositions == 1)
+        #expect(caches[2].bufferedDecoderReconstructionCount == 0)
+        for idx in 16 ..< 19 {
+            let tok = MLXArray([Int32(seq[idx])]).reshaped(1, 1)
+            let afterTrim = model.forward(tok, cache: caches, mode: .recGen)
+            #expect(Self.maxAbsDiff(afterTrim, refLogits[idx]) == 0)
+        }
+
+        let crossed = caches.trim(toTokenOffset: 15)
+        #expect(crossed == false)
+        #expect(caches[0].offset == 19)
+        #expect(caches[2].encoderKVPositions == 1)
+    }
+}
+
+extension PHOTONLongContextDrafterTests {
+    @Test("validateVocabParity accepts 2-level PHOTON with dense Gemma4 and rejects mismatched vocabs or tokenizers (#228)")
+    func vocabParityGuard() throws {
+        let photon = try #require(try TinyModel.make(.photon) as? PHOTONModel)
+        let gemma4 = try TinyModel.make(.gemma4)
+        try PHOTONSpeculativeDrafter.validateVocabParity(drafter: photon, target: gemma4)
+        let drafter = try PHOTONSpeculativeDrafter(drafter: photon, target: gemma4)
+        #expect(drafter.drafter.configuration.levels == 2)
+
+        let mismatchPhoton = Self.makePhoton16xModel(vocabSize: 128)
+        #expect(throws: BasaltError.self) {
+            try PHOTONSpeculativeDrafter.validateVocabParity(drafter: mismatchPhoton, target: gemma4)
+        }
+        #expect(throws: BasaltError.self) {
+            _ = try PHOTONSpeculativeDrafter(drafter: mismatchPhoton, target: gemma4)
+        }
+        #expect(throws: BasaltError.self) {
+            try PHOTONSpeculativeDecodeCore.validateVocabParity(
+                drafterVocabSize: 256,
+                targetVocabSize: 256,
+                tokenizersMatch: false
+            )
+        }
+    }
+
+    @Test("PHOTONSpeculativeDecodeCore adapts chunk-aligned draft lengths across K = 4, 8, 16")
+    func adaptiveChunkAlignedDraftLengths() {
+        #expect(PHOTONSpeculativeConfig.supportedDraftLengths == [4, 8, 16])
+        let cfg = PHOTONSpeculativeConfig(minDraftLength: 4, maxDraftLength: 16, initialDraftLength: 4)
+        var budget = PHOTONSpeculativeBudgetState(config: cfg)
+        #expect(budget.nextDraftLength(chunkFactor: 4, remainingNewTokens: 32, config: cfg) == 4)
+        budget.observeRound(accepted: 4, drafted: 4, verifiedCount: 5, config: cfg)
+        #expect(budget.nextDraftLength(chunkFactor: 4, remainingNewTokens: 32, config: cfg) == 8)
+        budget.observeRound(accepted: 8, drafted: 8, verifiedCount: 9, config: cfg)
+        #expect(budget.nextDraftLength(chunkFactor: 4, remainingNewTokens: 32, config: cfg) == 16)
+        #expect(budget.nextDraftLength(chunkFactor: 4, remainingNewTokens: 10, config: cfg) == 8)
+        #expect(budget.nextDraftLength(chunkFactor: 4, remainingNewTokens: 1, config: cfg) == 0)
+
+        budget.observeRound(accepted: 0, drafted: 16, verifiedCount: 17, config: cfg)
+        #expect(budget.currentDraftLength == 8)
+        budget.observeRound(accepted: 0, drafted: 8, verifiedCount: 9, config: cfg)
+        #expect(budget.currentDraftLength == 4)
+    }
+
+    @Test("TinyModel(.photon) + TinyModel(.gemma4) multi-turn speculative decode matches unspeculated dense target (#228)", arguments: [PHOTONDecodingMode.hierGen, .recGen])
+    func multiTurnParityWithTinyPhotonAndGemma4(mode: PHOTONDecodingMode) throws {
+        let photon = try #require(try TinyModel.make(.photon) as? PHOTONModel)
+        let gemma4 = try TinyModel.make(.gemma4)
+        let prompt1 = (0 ..< 10).map { ($0 * 11 + 3) % 256 }
+        let prompt2 = (0 ..< 7).map { ($0 * 17 + 9) % 256 }
+
+        let stockTurn1 = Array(try TokenIterator(
+            input: LMInput(tokens: MLXArray(prompt1.map(Int32.init))),
+            model: gemma4,
+            cache: try gemma4.newCache(parameters: nil),
+            parameters: GenerateParameters(maxTokens: 14, temperature: 0)
+        ))
+        let baseline = try Self.unspeculatedDenseMultiTurn(
+            model: gemma4,
+            prompt1: prompt1,
+            count1: 14,
+            prompt2: prompt2,
+            count2: 10
+        )
+        #expect(baseline.turn1 == stockTurn1)
+
+        let specConfig = PHOTONSpeculativeConfig(
+            minDraftLength: 4,
+            maxDraftLength: 16,
+            initialDraftLength: 4,
+            decodingMode: mode
+        )
+        let speculative = try PHOTONSpeculativeDrafter(drafter: photon, target: gemma4, config: specConfig)
+        var session = try speculative.beginSession(promptTokens: prompt1, mode: mode)
+        while session.generatedTokens.count < 14 {
+            let remaining = 14 - session.generatedTokens.count
+            if try speculative.stepRound(session: &session, remainingNewTokens: remaining) {
+                break
+            }
+        }
+        #expect(session.generatedTokens == baseline.turn1)
+        #expect(session.drafterCaches[0].offset == session.targetCache[0].offset)
+
+        let turn2 = try speculative.continueTurn(session: &session, userPromptTokens: prompt2, maxNewTokens: 10)
+        #expect(turn2.generatedTokens == baseline.turn2)
+        #expect(turn2.telemetry.roundCount > 0)
+    }
+
+    @Test("Forced rejection rollback across chunk boundaries 4 and 16 preserves HybridTreeVerifier and dense target equivalence (#228)")
+    func forcedRejectionRollbackAcross4And16() throws {
+        let photon16x = Self.makePhoton16xModel(levels: 2, chunks: [4, 4], conds: [2, 2], mode: .hierGen)
+        let gemma4 = try TinyModel.make(.gemma4)
+        let prompt = (0 ..< 14).map { ($0 * 13 + 7) % 256 }
+        let baseline = try Self.unspeculatedDenseMultiTurn(
+            model: gemma4, prompt1: prompt, count1: 24, prompt2: [1, 2], count2: 2
+        )
+        let drafter = try PHOTONSpeculativeDrafter(
+            drafter: photon16x,
+            target: gemma4,
+            config: PHOTONSpeculativeConfig(minDraftLength: 4, maxDraftLength: 16, initialDraftLength: 8, decodingMode: .hierGen)
+        )
+        var session = try drafter.beginSession(promptTokens: prompt, mode: .hierGen)
+        let (draft16, snaps16) = drafter.draftBlock(
+            anchorToken: session.anchor, count: 16, caches: session.drafterCaches, mode: .hierGen
+        )
+        #expect(session.drafterCaches[0].offset == 30)
+        var forced = draft16
+        forced[0] = (baseline.turn1[1] + 1) % 256
+        let topology = try PHOTONSpeculativeDecodeCore.buildLinearTopology(anchorToken: session.anchor, draftTokens: forced)
+        let outcome = try drafter.verify(
+            topology: topology,
+            targetCache: session.targetCache,
+            drafterCaches: session.drafterCaches,
+            drafterSnapshots: snaps16,
+            drafterBaseOffset: 14,
+            mode: .greedy
+        )
+        #expect(outcome.acceptedCount == 0)
+        #expect(session.drafterCaches[0].offset == 15)
+        #expect(session.targetCache[0].offset == 15)
+        session.generatedTokens.append(contentsOf: outcome.emittedTokens)
+        session.anchor = outcome.emittedTokens[outcome.emittedTokens.count - 1]
+
+        let (draft4, snaps4) = drafter.draftBlock(
+            anchorToken: session.anchor, count: 4, caches: session.drafterCaches, mode: .hierGen
+        )
+        var forced4 = draft4
+        let startIdx = session.generatedTokens.count
+        forced4[0] = baseline.turn1[startIdx]
+        forced4[1] = baseline.turn1[startIdx + 1]
+        forced4[2] = (baseline.turn1[startIdx + 2] + 1) % 256
+        _ = try drafter.verifyAndCommit(
+            session: &session, draftTokens: forced4, stepSnapshots: snaps4, eosTokenId: nil, mode: .greedy
+        )
+        #expect(session.generatedTokens == Array(baseline.turn1.prefix(startIdx + 3)))
+        #expect(session.drafterCaches[0].offset == 18)
+
+        let fullRun = try drafter.generate(promptTokens: prompt, maxNewTokens: 24, mode: .hierGen)
+        #expect(fullRun.generatedTokens == baseline.turn1)
+        #expect(!fullRun.draftLengthsUsed.isEmpty)
+    }
+}
