@@ -188,7 +188,8 @@ package final class Qwen4GatedResidual: Module {
             upRot, up.weight, scales: up.scales, biases: up.biases,
             transpose: true, groupSize: up.groupSize, bits: up.bits, mode: up.mode
         )
-        return Qwen4FusedOps.hcMixReduceGPU(upRaw: upRaw, normed: normed, hcCount: hcCount, hiddenSize: hiddenSize)
+        return Qwen4FusedGatedOpsKernel.gatedResidualMix(streams: normed, logits: upRaw, hcCount: hcCount, hiddenSize: hiddenSize)
+            ?? Qwen4FusedOps.hcMixReduceGPU(upRaw: upRaw, normed: normed, hcCount: hcCount, hiddenSize: hiddenSize)
     }
 
     private func resolveFusedInjection(
@@ -212,59 +213,14 @@ package final class Qwen4GatedResidual: Module {
             : rawIn
     }
 
-    package static func combineRaw(
-        hyperInput: MLXArray,
-        sublayerOutput: MLXArray,
-        rawInjection: MLXArray,
-        hcCount: Int
-    ) -> MLXArray {
-        let scale = 1.0 / Float(hcCount)
-        if let fused = Qwen4FusedOps.hcCombineGPU(
-            hyperInput: hyperInput,
-            sublayerOutput: sublayerOutput,
-            injectionWeights: rawInjection,
-            rawInjectionScale: scale
-        ) {
-            return fused
-        }
-        return combine(
-            hyperInput: hyperInput,
-            sublayerOutput: sublayerOutput,
-            injectionWeights: 2.0 * sigmoid(rawInjection * scale)
-        )
-    }
-
-    private static func isFusedDecodeQ4(_ layer: MACaQQuantizedLinear) -> Bool {
-        layer.bits == 4 && layer.groupSize == 64 && layer.mode == .affine && layer.hadamardBlock == 64
-            && layer.bias == nil && layer.rowScale == nil && layer.levels == nil
-            && layer.codebook == nil && layer.activationMode == .fp16 && layer.biases != nil
-    }
-
     private func mixFromNormed(_ normed: MLXArray, batch b: Int, seqLen s: Int) -> MLXArray {
         let scale = 1.0 / Float(hcCount)
         let downIn = inputMixWeightDown(normed)
         let down = Qwen4FusedOps.siluScaleGPU(downIn, scale: scale) ?? silu(downIn * scale)
         let upRaw = inputMixWeightUp(down)
-        return Qwen4FusedOps.hcMixReduceGPU(upRaw: upRaw, normed: normed, hcCount: hcCount, hiddenSize: hiddenSize)
+        return Qwen4FusedGatedOpsKernel.gatedResidualMix(streams: normed, logits: upRaw, hcCount: hcCount, hiddenSize: hiddenSize)
+            ?? Qwen4FusedOps.hcMixReduceGPU(upRaw: upRaw, normed: normed, hcCount: hcCount, hiddenSize: hiddenSize)
             ?? (sigmoid(upRaw).reshaped(b, s, hcCount, hiddenSize) * normed.reshaped(b, s, hcCount, hiddenSize)).mean(axis: -2)
-    }
-
-    package static func combine(
-        hyperInput: MLXArray,
-        sublayerOutput: MLXArray,
-        injectionWeights: MLXArray
-    ) -> MLXArray {
-        if let fused = Qwen4FusedOps.hcCombineGPU(
-            hyperInput: hyperInput, sublayerOutput: sublayerOutput, injectionWeights: injectionWeights
-        ) {
-            return fused
-        }
-        let b = sublayerOutput.dim(0)
-        let s = sublayerOutput.dim(1)
-        let n = injectionWeights.dim(2)
-        let h = sublayerOutput.dim(2)
-        let injected = sublayerOutput.expandedDimensions(axis: -2) * injectionWeights.expandedDimensions(axis: -1)
-        return hyperInput + injected.reshaped(b, s, n * h)
     }
 }
 
@@ -288,7 +244,9 @@ package final class Qwen4MLP: Module, UnaryLayer {
         if let fused = fusedDecodeForward(x) { return fused }
         let gate = gateProj(x)
         let up = upProj(x)
-        let activated = training ? (silu(gate) * up) : compiledQwen4SiluProduct(gate, up)
+        let activated = training
+            ? (silu(gate) * up)
+            : (Qwen4FusedGatedOpsKernel.gatedActMul(gate: gate, value: up) ?? compiledQwen4SiluProduct(gate, up))
         return downProj(activated)
     }
 
@@ -461,4 +419,72 @@ private let compiledQwen4Rope: @Sendable ([MLXArray]) -> [MLXArray] = compile(sh
 
 package let compiledQwen4MulSigmoid: @Sendable (MLXArray, MLXArray) -> MLXArray = compile(shapeless: true) { out, gate in
     out * sigmoid(gate)
+}
+
+extension Qwen4GatedResidual {
+    private static func isFusedDecodeQ4(_ layer: MACaQQuantizedLinear) -> Bool {
+        layer.bits == 4 && layer.groupSize == 64 && layer.mode == .affine && layer.hadamardBlock == 64
+            && layer.bias == nil && layer.rowScale == nil && layer.levels == nil
+            && layer.codebook == nil && layer.activationMode == .fp16 && layer.biases != nil
+    }
+
+    package static func combineRaw(
+        hyperInput: MLXArray,
+        sublayerOutput: MLXArray,
+        rawInjection: MLXArray,
+        hcCount: Int
+    ) -> MLXArray {
+        let scale = 1.0 / Float(hcCount)
+        if let fused = Qwen4FusedGatedOpsKernel.gatedResidualUpdate(
+            streams: hyperInput,
+            injectionLogits: rawInjection,
+            update: sublayerOutput,
+            hcCount: hcCount,
+            rawInjection: true
+        ) {
+            return fused
+        }
+        if let fused = Qwen4FusedOps.hcCombineGPU(
+            hyperInput: hyperInput,
+            sublayerOutput: sublayerOutput,
+            injectionWeights: rawInjection,
+            rawInjectionScale: scale
+        ) {
+            return fused
+        }
+        return combine(
+            hyperInput: hyperInput,
+            sublayerOutput: sublayerOutput,
+            injectionWeights: 2.0 * sigmoid(rawInjection * scale)
+        )
+    }
+
+    package static func combine(
+        hyperInput: MLXArray,
+        sublayerOutput: MLXArray,
+        injectionWeights: MLXArray
+    ) -> MLXArray {
+        if injectionWeights.ndim >= 3,
+           let fused = Qwen4FusedGatedOpsKernel.gatedResidualUpdate(
+               streams: hyperInput,
+               injectionLogits: injectionWeights,
+               update: sublayerOutput,
+               hcCount: injectionWeights.dim(2),
+               rawInjection: false
+           )
+        {
+            return fused
+        }
+        if let fused = Qwen4FusedOps.hcCombineGPU(
+            hyperInput: hyperInput, sublayerOutput: sublayerOutput, injectionWeights: injectionWeights
+        ) {
+            return fused
+        }
+        let b = sublayerOutput.dim(0)
+        let s = sublayerOutput.dim(1)
+        let n = injectionWeights.dim(2)
+        let h = sublayerOutput.dim(2)
+        let injected = sublayerOutput.expandedDimensions(axis: -2) * injectionWeights.expandedDimensions(axis: -1)
+        return hyperInput + injected.reshaped(b, s, n * h)
+    }
 }

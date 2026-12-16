@@ -42,6 +42,7 @@ package final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
     }
 
     package func forward(_ x: MLXArray, layerIdx: Int, probe: (any ForwardProbe)?) -> MLXArray {
+        if !training, probe == nil, let mega = Qwen4MegaMoEKernel.forward(x: x, block: self) { return mega }
         let rawLogits = gate(x)
         let (logits, masked) = probe.map { Qwen4ForwardProbe.maskRouterLogits(rawLogits, layerIdx: layerIdx, probe: $0) } ?? (rawLogits, false)
         let (indices, weights): (MLXArray, MLXArray)
@@ -177,8 +178,10 @@ package final class Qwen4ExpDecoderLayer: Module {
             return hyperStates + engramPLE(hyperStates, tokenIds: tokenIds, cache: cache)
         }
         if let legacyPLE = ple as? Qwen4ExpPLEBlock, let tokenIds {
-            let previousTokens = (cache as? any Qwen4PLEHistoryCache)?.pleHistory.rows ?? []
-            let pleOut = legacyPLE(tokenIds, previousTokens: previousTokens, dtype: dtype)
+            let pleHistory = (cache as? any Qwen4PLEHistoryCache)?.pleHistory
+            let previousTokens = legacyPLE.hasAttachedRowStore ? (pleHistory?.rows ?? []) : []
+            let gpuHistory = legacyPLE.hasAttachedRowStore ? nil : pleHistory?.gpuHistoryArray()
+            let pleOut = legacyPLE(tokenIds, previousTokens: previousTokens, gpuHistory: gpuHistory, dtype: dtype)
             return hyperStates + MLX.tiled(pleOut, repetitions: [1, 1, hcCount])
         }
         return hyperStates
@@ -349,8 +352,9 @@ public final class Qwen4ExpTextModel: Module {
             return nil
         }
         let pleCache = cache.flatMap { pleIndex < $0.count ? $0[pleIndex] : nil } as? any Qwen4PLEHistoryCache
-        let previousTokens = pleCache?.pleHistory.rows ?? []
-        legacyPLE.beginStepPrefetch(tokenIds: tokenIds, previousTokens: previousTokens)
+        if legacyPLE.hasAttachedRowStore {
+            legacyPLE.beginStepPrefetch(tokenIds: tokenIds, previousTokens: pleCache?.pleHistory.rows ?? [])
+        }
         return pleCache
     }
 

@@ -293,21 +293,39 @@ package final class Qwen4MoePLEBlock: Module {
         if embeddings.dtype != dtype {
             embeddings = embeddings.asType(dtype)
         }
-        let key = normKey(keyProj(embeddings)).reshaped(batch, seqLen, hcCount, hiddenSize)
+        let kRaw = keyProj(embeddings)
         let value = valueProj(embeddings)
-        let query = normQuery(hyperStates).reshaped(batch, seqLen, hcCount, hiddenSize)
         let gated: MLXArray
-        if let fusedGate = Qwen4FusedOps.pleGateGPU(key: key, query: query, value: value, hcCount: hcCount, hiddenSize: hiddenSize) {
-            gated = fusedGate
+        let convIn: MLXArray
+        if !training,
+           let fusedGate = Qwen4NGramInjectionKernel.ngramGate(Qwen4NGramGateInputs(
+               keys: kRaw,
+               stream: hyperStates,
+               values: value,
+               keyScales: normKey.weight,
+               queryScales: normQuery.weight,
+               convScales: normConv.weight,
+               hcCount: hcCount,
+               hiddenSize: hiddenSize,
+               eps: normKey.eps
+           ))
+        {
+            (gated, convIn) = fusedGate
         } else {
-            let invSqrtH = Float(1.0 / Double(hiddenSize).squareRoot())
-            let gate = (key.asType(.float32) * query.asType(.float32)).sum(axis: -1, keepDims: true) * invSqrtH
-            let signedGate = sqrt(maximum(abs(gate), Float(1e-6))) * sign(gate)
-            gated = (sigmoid(signedGate) * value.asType(.float32).expandedDimensions(axis: -2))
-                .asType(dtype)
-                .reshaped(batch, seqLen, hcCount * hiddenSize)
+            let key = normKey(kRaw).reshaped(batch, seqLen, hcCount, hiddenSize)
+            let query = normQuery(hyperStates).reshaped(batch, seqLen, hcCount, hiddenSize)
+            if let fusedGate = Qwen4FusedOps.pleGateGPU(key: key, query: query, value: value, hcCount: hcCount, hiddenSize: hiddenSize) {
+                gated = fusedGate
+            } else {
+                let invSqrtH = Float(1.0 / Double(hiddenSize).squareRoot())
+                let gate = (key.asType(.float32) * query.asType(.float32)).sum(axis: -1, keepDims: true) * invSqrtH
+                let signedGate = sqrt(maximum(abs(gate), Float(1e-6))) * sign(gate)
+                gated = (sigmoid(signedGate) * value.asType(.float32).expandedDimensions(axis: -2))
+                    .asType(dtype)
+                    .reshaped(batch, seqLen, hcCount * hiddenSize)
+            }
+            convIn = normConv(gated)
         }
-        let convIn = normConv(gated)
         let convOut = applyDilatedShortConv(convIn, cache: cache)
         return Qwen4FusedOps.addSiluGPU(gated, convOut) ?? (gated + silu(convOut))
     }
