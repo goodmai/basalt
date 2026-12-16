@@ -43,6 +43,21 @@ extension TelemetryExport {
             "Active serving compute regime (1 for current regime, 0 otherwise).",
             ServingComputeRegime.allCases.map { ("regime=\"\($0.rawValue)\"", $0 == slo.regime ? 1.0 : 0.0) },
             into: &lines)
+        if let hw = slo.hardwareTelemetry {
+            appendSLOMetric("gpu_active_seconds", "Total GPU kernel execution time observed from hardware timestamps.", [
+                ("", hw.gpuActiveSeconds),
+            ], into: &lines)
+            if let joules = hw.totalJoules {
+                appendSLOMetric("gpu_energy_joules", "Total GPU energy consumed over the serving SLO window.", [
+                    ("", joules),
+                ], into: &lines)
+            }
+            if let watts = hw.meanWatts {
+                appendSLOMetric("gpu_mean_watts", "Mean GPU power draw during active execution.", [
+                    ("", watts),
+                ], into: &lines)
+            }
+        }
     }
 
     private static func appendSLOMetric(

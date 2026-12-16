@@ -7,6 +7,41 @@ public enum ServingComputeRegime: String, Sendable, Codable, Equatable, CaseIter
     case unknown = "unknown"
 }
 
+public struct UzuHardwareEnergyTelemetry: Sendable, Codable, Equatable {
+    public var gpuActiveSeconds: Double
+    public var totalJoules: Double?
+    public var inputJoulesPerToken: Double?
+    public var outputJoulesPerToken: Double?
+    public var meanWatts: Double?
+
+    public init(
+        gpuActiveSeconds: Double = 0,
+        totalJoules: Double? = nil,
+        inputJoulesPerToken: Double? = nil,
+        outputJoulesPerToken: Double? = nil,
+        meanWatts: Double? = nil
+    ) {
+        self.gpuActiveSeconds = gpuActiveSeconds.isFinite && gpuActiveSeconds >= 0 ? gpuActiveSeconds : 0
+        self.totalJoules = Self.cleanOptional(totalJoules)
+        self.inputJoulesPerToken = Self.cleanOptional(inputJoulesPerToken)
+        self.outputJoulesPerToken = Self.cleanOptional(outputJoulesPerToken)
+        self.meanWatts = Self.cleanOptional(meanWatts)
+    }
+
+    private static func cleanOptional(_ value: Double?) -> Double? {
+        guard let value, value.isFinite, value >= 0 else { return nil }
+        return value
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case gpuActiveSeconds = "gpu_active_seconds"
+        case totalJoules = "total_joules"
+        case inputJoulesPerToken = "input_joules_per_token"
+        case outputJoulesPerToken = "output_joules_per_token"
+        case meanWatts = "mean_watts"
+    }
+}
+
 public struct ServingSLOSnapshot: Sendable, Codable, Equatable {
     public var sampleCount: Int = 0
     public var itlSampleCount: Int = 0
@@ -26,6 +61,7 @@ public struct ServingSLOSnapshot: Sendable, Codable, Equatable {
     public var memoryBandwidthUtilization: Double = 0
     public var bandwidthAbovePeakRequests: Int = 0
     public var regime: ServingComputeRegime = .idle
+    public var hardwareTelemetry: UzuHardwareEnergyTelemetry?
 
     public init() {}
 
@@ -49,6 +85,7 @@ public struct ServingSLOSnapshot: Sendable, Codable, Equatable {
         memoryBandwidthUtilization = try Self.decodeMetric(c, .memoryBandwidthUtilization)
         bandwidthAbovePeakRequests = try Self.decodeCount(c, .bandwidthAbovePeakRequests)
         regime = try c.decodeIfPresent(ServingComputeRegime.self, forKey: .regime) ?? .idle
+        hardwareTelemetry = try c.decodeIfPresent(UzuHardwareEnergyTelemetry.self, forKey: .hardwareTelemetry)
     }
 
     private static func decodeCount(_ c: KeyedDecodingContainer<CodingKeys>, _ key: CodingKeys) throws -> Int {
@@ -79,6 +116,7 @@ public struct ServingSLOSnapshot: Sendable, Codable, Equatable {
         case memoryBandwidthUtilization = "memory_bandwidth_utilization"
         case bandwidthAbovePeakRequests = "bandwidth_above_peak_requests"
         case regime
+        case hardwareTelemetry = "hardware_telemetry"
     }
 }
 
@@ -91,6 +129,7 @@ public struct ServingSLORecord: Sendable, Equatable {
     public var decodeSeconds: Double
     public var itlSamplesSeconds: [Double]
     public var weightTraffic: DecodeWeightTraffic
+    public var hardwareTelemetry: UzuHardwareEnergyTelemetry?
 
     public init(
         queueWaitSeconds: Double = 0,
@@ -108,6 +147,7 @@ public struct ServingSLORecord: Sendable, Equatable {
         self.decodeSeconds = decodeSeconds
         self.itlSamplesSeconds = []
         self.weightTraffic = DecodeWeightTraffic(targetWeightBytes: 0, targetForwards: 0)
+        self.hardwareTelemetry = nil
     }
 
     public func withDecodeDetail(
@@ -123,6 +163,12 @@ public struct ServingSLORecord: Sendable, Equatable {
     public func withWeightTraffic(_ traffic: DecodeWeightTraffic) -> ServingSLORecord {
         var copy = self
         copy.weightTraffic = traffic
+        return copy
+    }
+
+    public func withHardwareTelemetry(_ telemetry: UzuHardwareEnergyTelemetry) -> ServingSLORecord {
+        var copy = self
+        copy.hardwareTelemetry = telemetry
         return copy
     }
 }
@@ -256,6 +302,7 @@ public struct ServingSLOReducer: Sendable, Equatable {
         let decodeTokens: Int
         let decodeSeconds: Double
         let weightGigabytesRead: Double
+        let hardwareTelemetry: UzuHardwareEnergyTelemetry?
 
         init(_ record: ServingSLORecord) {
             queueWaitSeconds = Self.nonNegative(record.queueWaitSeconds)
@@ -269,6 +316,7 @@ public struct ServingSLOReducer: Sendable, Equatable {
             decodeTokens = dSec > 0 ? dTok : 0
             decodeSeconds = dTok > 0 ? dSec : 0
             weightGigabytesRead = dTok > 0 && dSec > 0 ? record.weightTraffic.gigabytesRead : 0
+            hardwareTelemetry = record.hardwareTelemetry
         }
 
         private static func nonNegative(_ value: Double) -> Double? {
@@ -348,7 +396,26 @@ public struct ServingSLOReducer: Sendable, Equatable {
         out.regime = AppleSiliconBandwidthTable.classifyRegime(
             achievedGBps: out.achievedMemoryBandwidthGBps, peakGBps: peak,
             prefillTokPerSec: out.prefillTokensPerSecond, decodeTokPerSec: out.decodeTokensPerSecond)
+        out.hardwareTelemetry = aggregateHardwareTelemetry(totals: totals)
         return out
+    }
+
+    private func aggregateHardwareTelemetry(totals: Totals) -> UzuHardwareEnergyTelemetry? {
+        let items = requests.elements.compactMap(\.hardwareTelemetry)
+        guard !items.isEmpty else { return nil }
+        let gpuSeconds = items.reduce(0.0) { $0 + $1.gpuActiveSeconds }
+        let jouleValues = items.compactMap(\.totalJoules)
+        let totalJoules = jouleValues.isEmpty ? nil : jouleValues.reduce(0.0, +)
+        let inputJ = totalJoules.flatMap { totals.prefillTokens > 0 ? $0 / Double(totals.prefillTokens + max(1, totals.decodeTokens)) : nil }
+        let outputJ = totalJoules.flatMap { totals.decodeTokens > 0 ? $0 / Double(totals.decodeTokens) : nil }
+        let watts = totalJoules.flatMap { gpuSeconds > 0 ? $0 / gpuSeconds : nil }
+        return UzuHardwareEnergyTelemetry(
+            gpuActiveSeconds: gpuSeconds,
+            totalJoules: totalJoules,
+            inputJoulesPerToken: inputJ,
+            outputJoulesPerToken: outputJ,
+            meanWatts: watts
+        )
     }
 
     public static func nearestRankQuantile(_ values: [Double], quantile: Double) -> Double {
