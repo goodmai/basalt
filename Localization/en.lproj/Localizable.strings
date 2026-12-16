@@ -643,3 +643,14 @@
 "SmoothQuant / MACaQ α = %@" = "SmoothQuant / MACaQ α = %@";
 "Peak Reduction: %@" = "Peak Reduction: %@";
 "MoE-GS Spatial (x, y, z, t) Frame %lld" = "MoE-GS Spatial (x, y, z, t) Frame %lld";
+"Automatically download and install updates" = "Automatically download and install updates";
+"Install & Restart" = "Install & Restart";
+"Basalt %@ is ready to install" = "Basalt %@ is ready to install";
+"Downloading Basalt %@… %lld%%" = "Downloading Basalt %@… %lld%%";
+"Verifying Basalt %@…" = "Verifying Basalt %@…";
+"Basalt %@ installed" = "Basalt %@ installed";
+"Verified v%@ → v%@" = "Verified v%@ → v%@";
+"Update failed: %@" = "Update failed: %@";
+"Update ready: v%@" = "Update ready: v%@";
+"Downloading update… %lld%%" = "Downloading update… %lld%%";
+"Verifying update…" = "Verifying update…";

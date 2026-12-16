@@ -5,7 +5,9 @@ import SwiftUI
 public struct UpdateBannerView: View {
     public let update: AvailableUpdate
     public let currentVersion: String
+    public let selfUpdatePhase: SelfUpdatePhase
     public let onWhatsNew: () -> Void
+    public let onInstallAndRestart: (() -> Void)?
     public let onDismiss: () -> Void
 
     @Namespace private var glassNamespace
@@ -15,58 +17,31 @@ public struct UpdateBannerView: View {
     public init(
         update: AvailableUpdate,
         currentVersion: String = HealthResponse.version,
+        selfUpdatePhase: SelfUpdatePhase = .idle,
         onWhatsNew: @escaping () -> Void,
+        onInstallAndRestart: (() -> Void)? = nil,
         onDismiss: @escaping () -> Void
     ) {
         self.update = update
         self.currentVersion = currentVersion
+        self.selfUpdatePhase = selfUpdatePhase
         self.onWhatsNew = onWhatsNew
+        self.onInstallAndRestart = onInstallAndRestart
         self.onDismiss = onDismiss
     }
 
     public var body: some View {
         GlassEffectContainer(spacing: 8) {
             HStack(spacing: 12) {
-                Image(systemName: "arrow.down.circle.fill")
-                    .font(.title3)
-                    .foregroundStyle(Color.accentColor)
+                leadingIcon
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Basalt \(update.version) is available")
+                    Text(headlineText)
                         .font(.callout.weight(.semibold))
                         .lineLimit(1)
-                    Text("Installed: v\(currentVersion)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    subtitleView
                 }
                 Spacer(minLength: 8)
-                Button(action: onWhatsNew) {
-                    Text("What's New")
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(Color.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 5)
-                        .background(Color.accentColor, in: .capsule)
-                }
-                .buttonStyle(.plain)
-                Link(destination: update.url) {
-                    Text("Download")
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(colorScheme == .dark ? Color.white : Color.primary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 5)
-                        .background(
-                            colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.07),
-                            in: .capsule
-                        )
-                        .overlay {
-                            Capsule().strokeBorder(
-                                colorScheme == .dark ? Color.white.opacity(0.22) : Color.black.opacity(0.14),
-                                lineWidth: 0.75
-                            )
-                        }
-                }
-                .buttonStyle(.plain)
+                actionButtons
                 Button(action: onDismiss) {
                     Image(systemName: "xmark")
                         .font(.caption.weight(.semibold))
@@ -87,20 +62,152 @@ public struct UpdateBannerView: View {
         .padding(.top, 8)
         .padding(.bottom, 4)
     }
+
+    @ViewBuilder
+    private var leadingIcon: some View {
+        switch selfUpdatePhase {
+        case .readyToRestart, .installed:
+            Image(systemName: "checkmark.circle.fill")
+                .font(.title3)
+                .foregroundStyle(Color.green)
+        case .failed:
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.title3)
+                .foregroundStyle(Color.orange)
+        default:
+            Image(systemName: "arrow.down.circle.fill")
+                .font(.title3)
+                .foregroundStyle(Color.accentColor)
+        }
+    }
+
+    private var headlineText: LocalizedStringKey {
+        switch selfUpdatePhase {
+        case .readyToRestart(let version, _):
+            return "Basalt \(version) is ready to install"
+        case .downloading(let progress):
+            return "Downloading Basalt \(update.version)… \(Int((progress * 100).rounded()))%"
+        case .verifying:
+            return "Verifying Basalt \(update.version)…"
+        case .installed(let version):
+            return "Basalt \(version) installed"
+        default:
+            return "Basalt \(update.version) is available"
+        }
+    }
+
+    @ViewBuilder
+    private var subtitleView: some View {
+        switch selfUpdatePhase {
+        case .downloading(let progress):
+            ProgressView(value: progress)
+                .progressViewStyle(.linear)
+                .frame(maxWidth: 220)
+        case .readyToRestart(let version, _):
+            Text("Verified v\(currentVersion) → v\(version)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        case .failed(let message):
+            Text("Update failed: \(message)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        default:
+            Text("Installed: v\(currentVersion)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
+
+    @ViewBuilder
+    private var actionButtons: some View {
+        if case .readyToRestart = selfUpdatePhase, let onInstallAndRestart {
+            Button(action: onInstallAndRestart) {
+                Text("Install & Restart")
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(Color.accentColor, in: .capsule)
+            }
+            .buttonStyle(.plain)
+            secondaryButton("What's New", action: onWhatsNew)
+        } else {
+            Button(action: onWhatsNew) {
+                Text("What's New")
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(Color.accentColor, in: .capsule)
+            }
+            .buttonStyle(.plain)
+            if !selfUpdatePhase.isBusy {
+                Link(destination: update.url) {
+                    Text("Download")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(colorScheme == .dark ? Color.white : Color.primary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(secondaryFill, in: .capsule)
+                        .overlay { Capsule().strokeBorder(secondaryStroke, lineWidth: 0.75) }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func secondaryButton(_ title: LocalizedStringKey, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.callout.weight(.medium))
+                .foregroundStyle(colorScheme == .dark ? Color.white : Color.primary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(secondaryFill, in: .capsule)
+                .overlay { Capsule().strokeBorder(secondaryStroke, lineWidth: 0.75) }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var secondaryFill: Color {
+        colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.07)
+    }
+
+    private var secondaryStroke: Color {
+        colorScheme == .dark ? Color.white.opacity(0.22) : Color.black.opacity(0.14)
+    }
+}
+
+private extension SelfUpdatePhase {
+    var isBusy: Bool {
+        switch self {
+        case .checking, .downloading, .verifying: return true
+        default: return false
+        }
+    }
 }
 
 public struct ReleaseNotesSheet: View {
     public let update: AvailableUpdate
     public let currentVersion: String
+    public let selfUpdatePhase: SelfUpdatePhase
+    public let onInstallAndRestart: (() -> Void)?
     public let onDismiss: () -> Void
 
     public init(
         update: AvailableUpdate,
         currentVersion: String = HealthResponse.version,
+        selfUpdatePhase: SelfUpdatePhase = .idle,
+        onInstallAndRestart: (() -> Void)? = nil,
         onDismiss: @escaping () -> Void
     ) {
         self.update = update
         self.currentVersion = currentVersion
+        self.selfUpdatePhase = selfUpdatePhase
+        self.onInstallAndRestart = onInstallAndRestart
         self.onDismiss = onDismiss
     }
 
@@ -177,15 +284,27 @@ public struct ReleaseNotesSheet: View {
             Link("View on GitHub", destination: update.url)
                 .font(.callout)
             Spacer()
-            Link(destination: update.url) {
-                Text("Download")
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(Color.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
-                    .background(Color.accentColor, in: .rect(cornerRadius: 7))
+            if case .readyToRestart = selfUpdatePhase, let onInstallAndRestart {
+                Button(action: onInstallAndRestart) {
+                    Text("Install & Restart")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(Color.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background(Color.accentColor, in: .rect(cornerRadius: 7))
+                }
+                .buttonStyle(.plain)
+            } else {
+                Link(destination: update.url) {
+                    Text("Download")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(Color.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background(Color.accentColor, in: .rect(cornerRadius: 7))
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
             Button("Close", action: onDismiss)
                 .keyboardShortcut(.cancelAction)
         }
