@@ -19,6 +19,7 @@ struct ModelFacts: Sendable {
     var hasRecurrentState: Bool?
     var routesExperts: Bool?
     var expertReserve = ByteCount.zero
+    var moESlabShieldBytes = ByteCount.zero
     var cacheLayout: [String]?
     var supportsMultiTokenForward: Bool?
     var attendsThroughZones = false

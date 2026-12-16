@@ -505,6 +505,7 @@ public enum FormalProofCheatGuard {
         ("admit", false, #"(?<![A-Za-z0-9_])(?:admit|Admitted)(?![A-Za-z0-9_])"#),
         ("axiom", false, #"(?i)(?<![A-Za-z0-9_])axiom(?:\s+|(?![A-Za-z0-9_]))"#),
         ("allow_unsafe_code", false, #"#\s*!?\s*\[\s*(?:allow\s*\(\s*(?:unsafe_code|warnings)\s*\)|(?:unsafe\s*\(\s*)?no_mangle\b)"#),
+        ("external_body", false, #"#\s*!?\s*\[\s*verifier\s*::\s*external_body\b"#),
         ("assume_false", false, #"(?i)(?<![A-Za-z0-9_])assume\s*\(\s*false\s*\)"#),
         ("unsafe", true, #"(?<![A-Za-z0-9_])unsafe(?![A-Za-z0-9_])"#),
     ].compactMap { item in

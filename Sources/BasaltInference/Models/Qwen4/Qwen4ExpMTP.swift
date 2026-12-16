@@ -254,6 +254,11 @@ public final class Qwen4ExpMTPDraftModel: Module, StatefulMTPDrafterModel {
         qwen: Qwen4ExpModel,
         sampler: any LogitSampler
     ) -> MLXArray {
+        if let token = ClusteredOutputHead.fastArgMax(
+            hidden: hidden, head: qwen.lmHead, embedding: qwen.model.embedTokens, sampler: sampler
+        ) {
+            return token
+        }
         let logits = qwen.projectLogits(hidden)[0..., -1, 0...]
         return sampler.sample(logits: logits).reshaped(1, 1)
     }

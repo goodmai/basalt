@@ -70,7 +70,7 @@ package enum CacheAwareLogitTransform {
     }
 }
 
-final class CacheAwareRouterLinear: Linear {
+final class CacheAwareRouterLinear: Linear, BasaltUntracedModuleMarker {
     let store: ExpertStore
     let group: Int
 
@@ -117,6 +117,9 @@ extension ExpertStore {
         routingSteering = steering
         routingSteeredSteps = 0
         cacheMaskBank.invalidateAll()
+        if steering.prefetchSteeredRouting {
+            nextLayerPrefetch = true
+        }
         guard steering.isActive else { return }
         let moduleMap = Dictionary(model.namedModules(), uniquingKeysWith: { first, _ in first })
         var updates: [(String, Module)] = []
@@ -148,7 +151,7 @@ extension ExpertStore {
     }
 }
 
-final class CacheAwareQuantizedRouterLinear: QuantizedLinear {
+final class CacheAwareQuantizedRouterLinear: QuantizedLinear, BasaltUntracedModuleMarker {
     let store: ExpertStore
     let group: Int
 

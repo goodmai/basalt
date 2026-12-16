@@ -18,7 +18,7 @@ struct WeightHandleSnapshot: Equatable {
     }
 }
 
-final class ClusteredDraftHeadLinear: Linear {
+final class ClusteredDraftHeadLinear: Linear, BasaltUntracedModuleMarker {
     let clusteredHead: ClusteredOutputHead
 
     init(_ clusteredHead: ClusteredOutputHead) {
@@ -33,11 +33,11 @@ final class ClusteredDraftHeadLinear: Linear {
     }
 
     override func callAsFunction(_ x: MLXArray) -> MLXArray {
-        clusteredHead.sparseLogits(x).asType(x.dtype)
+        clusteredHead.sparseLogits(x, dtype: x.dtype)
     }
 }
 
-final class ClusteredDraftEmbedding: Embedding {
+final class ClusteredDraftEmbedding: Embedding, BasaltUntracedModuleMarker {
     private let original: Embedding
     let clusteredHead: ClusteredOutputHead
 
@@ -58,7 +58,7 @@ final class ClusteredDraftEmbedding: Embedding {
     }
 
     override func asLinear(_ x: MLXArray) -> MLXArray {
-        clusteredHead.sparseLogits(x).asType(x.dtype)
+        clusteredHead.sparseLogits(x, dtype: x.dtype)
     }
 }
 
@@ -161,10 +161,10 @@ struct ResolvedOutputHead {
             return try body()
         }
         owner.update(modules: ModuleChildren.unflattened([(path, draft)]))
-        owner.invalidateCompiledTraces()
+        draft.invalidateCompiledTraces()
         defer {
             owner.update(modules: ModuleChildren.unflattened([(path, current)]))
-            owner.invalidateCompiledTraces()
+            current.invalidateCompiledTraces()
         }
         return try body()
     }
@@ -290,6 +290,17 @@ extension ClusteredOutputHead {
         }
         if (inner as? Qwen35MTPDraftModel)?.draftHead != nil { return nil }
         return ResolvedOutputHead.resolve(in: target as Module, isTargetHead: true)
+    }
+
+    static func fastArgMax(hidden: MLXArray, head: Linear?, embedding: Embedding?, sampler: any LogitSampler) -> MLXArray? {
+        guard sampler is ArgMaxSampler, hidden.size == hidden.dim(-1) else { return nil }
+        if let clustered = head as? ClusteredDraftHeadLinear {
+            return clustered.clusteredHead.argMax(hidden).reshaped(1, 1)
+        }
+        if head == nil, let clustered = embedding as? ClusteredDraftEmbedding {
+            return clustered.clusteredHead.argMax(hidden).reshaped(1, 1)
+        }
+        return nil
     }
 
     static func wrap(drafter: any MTPDrafterModel, head: ClusteredOutputHead, target: any LanguageModel) -> (any MTPDrafterModel)? {

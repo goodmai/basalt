@@ -231,6 +231,11 @@ public final class NemotronHMTPDraftModel: Module, StatefulMTPDrafterModel {
     private static func projectAndSample(
         _ hidden: MLXArray, embed: Embedding, lmHead: Linear?, sampler: any LogitSampler
     ) -> MLXArray {
+        if let token = ClusteredOutputHead.fastArgMax(
+            hidden: hidden, head: lmHead, embedding: embed, sampler: sampler
+        ) {
+            return token
+        }
         let logits = (lmHead.map { $0(hidden) } ?? embed.asLinear(hidden))[0..., -1, 0...]
         return sampler.sample(logits: logits).reshaped(1, 1)
     }

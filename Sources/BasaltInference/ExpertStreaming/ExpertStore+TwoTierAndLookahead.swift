@@ -166,11 +166,28 @@ extension ExpertStore {
 }
 
 extension ExpertStore {
+    func lookaheadHiddens(for x: MLXArray) -> (hyper: MLXArray, standard: MLXArray, requiresHyperRouter: Bool)? {
+        let width = x.dim(-1)
+        guard x.size > 0, width > 0 else { return nil }
+        if x.size == width {
+            let flat = x.reshaped(1, width)
+            return (flat, flat, false)
+        }
+        guard x.ndim >= 2, x.shape.dropLast(2).reduce(1, *) == 1, x.dim(-2) > 1 else {
+            return nil
+        }
+        let hyper = x.reshaped(1, x.size)
+        let standard = x.mean(axis: -2).reshaped(1, width)
+        return (hyper, standard, true)
+    }
+
     func lookaheadPredictions(from state: LayerState, x: MLXArray, topK: Int) -> [(group: Int, indices: MLXArray)] {
-        guard nextLayerPrefetch, topK > 0, x.size == x.dim(-1) else { return [] }
+        guard nextLayerPrefetch || routingSteering.prefetchSteeredRouting,
+              topK > 0,
+              let hiddens = lookaheadHiddens(for: x)
+        else { return [] }
         let depth = max(1, min(4, routingSteering.prefetchDepth))
-        let baseHidden = x.reshaped(1, x.dim(-1))
-        let unnormedHidden = state.normWeight.map { LayerRouter.unnormForLookahead(baseHidden, weight: $0) } ?? baseHidden
+        let unnormedHidden = state.normWeight.map { LayerRouter.unnormForLookahead(hiddens.standard, weight: $0) } ?? hiddens.standard
         var predictions: [(group: Int, indices: MLXArray)] = []
         predictions.reserveCapacity(depth)
         for offset in 1 ... depth {
@@ -180,12 +197,13 @@ extension ExpertStore {
             guard next.layer == state.layer + offset else { break }
             guard next.inFlight == nil, next.packFlight == nil,
                   let router = next.router,
+                  !hiddens.requiresHyperRouter || router.expectsHyperInput,
                   modules[next.entry].table.capacity >= topK * 2,
                   shouldRunNextLayerPrediction(next: next)
             else {
                 continue
             }
-            let inputHidden = router.expectsHyperInput ? baseHidden : unnormedHidden
+            let inputHidden = router.expectsHyperInput ? hiddens.hyper : unnormedHidden
             guard let scores = router.scores(inputHidden) else { continue }
             let count = min(topK, scores.dim(-1))
             guard count > 0 else { continue }
@@ -195,6 +213,20 @@ extension ExpertStore {
             predictions.append((group: nextGroup, indices: idx))
         }
         return predictions
+    }
+
+    func evaluateIndicesWithLookahead(
+        group: Int,
+        x: MLXArray,
+        indices: MLXArray
+    ) -> (routed: [Int], predictions: [(group: Int, indices: MLXArray)]) {
+        let predictions = lookaheadPredictions(from: groups[group], x: x, topK: indices.dim(-1))
+        if !predictions.isEmpty {
+            eval([indices] + predictions.map(\.indices))
+        } else {
+            eval(indices)
+        }
+        return (indices.asType(.int32).asArray(Int32.self).map(Int.init), predictions)
     }
 
     func scheduleLookaheadPrefetches(_ predictions: [(group: Int, indices: MLXArray)]) {

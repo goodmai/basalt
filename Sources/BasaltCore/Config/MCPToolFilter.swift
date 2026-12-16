@@ -25,6 +25,7 @@ public struct MCPToolFilter: Sendable, Equatable {
                     "basalt_add_knowledge", "harness_validate", "harness_optimize", "harness_library_query",
                     "rubric_validate", "rubric_score", "rubric_generate",
                     "rust_verify_online", "formal_verify_lean", "formal_verify_stainless", "audit_verify_contract",
+                    "surgery_certify_subspace", "surgery_challenge_verify", "quant_certify_e8m0",
                 ]
             case .xray:
                 ["model_describe", "model_tensors", "model_tensor", "kv_inspect", "trace_run"]

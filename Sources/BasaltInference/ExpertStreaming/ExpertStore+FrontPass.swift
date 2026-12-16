@@ -75,18 +75,18 @@ extension ExpertStore {
         rawVerdicts.reserveCapacity(maxSteps * 2)
         for stepOffset in 1 ... maxSteps {
             let hidden = frontHiddenRows[stepOffset - 1]
-            guard hidden.size == hidden.dim(-1), hidden.dim(-1) > 0 else { continue }
-            let row = hidden.reshaped(1, hidden.dim(-1))
+            guard let hiddens = lookaheadHiddens(for: hidden) else { continue }
             let baseGroup = state.group
             let nextGroup = min(groups.count - 1, baseGroup + 1)
             for g in baseGroup ... nextGroup {
                 let target = groups[g]
                 guard let router = target.router,
+                      !hiddens.requiresHyperRouter || router.expectsHyperInput,
                       modules[target.entry].table.capacity >= topK * 2
                 else { continue }
                 let input = router.expectsHyperInput
-                    ? row
-                    : (target.normWeight.map { LayerRouter.unnormForLookahead(row, weight: $0) } ?? row)
+                    ? hiddens.hyper
+                    : (target.normWeight.map { LayerRouter.unnormForLookahead(hiddens.standard, weight: $0) } ?? hiddens.standard)
                 guard let scores = router.scores(input) else { continue }
                 let k = min(topK, scores.dim(-1))
                 guard k > 0 else { continue }

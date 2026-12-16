@@ -361,6 +361,9 @@ extension MCPServer {
         case formalVerifyLean = "formal_verify_lean"
         case formalVerifyStainless = "formal_verify_stainless"
         case auditVerifyContract = "audit_verify_contract"
+        case surgeryCertifySubspace = "surgery_certify_subspace"
+        case surgeryChallengeVerify = "surgery_challenge_verify"
+        case quantCertifyE8M0 = "quant_certify_e8m0"
     }
 
     static func extraDiagnosticTool(_ name: String) -> ExtraDiagnosticTool? {
@@ -387,6 +390,12 @@ extension MCPServer {
             try await runFormalVerificationTool(.formalVerifyStainless, args: args)
         case .auditVerifyContract:
             try await runFormalVerificationTool(.auditVerifyContract, args: args)
+        case .surgeryCertifySubspace:
+            try runMathFrontierTool(.surgeryCertifySubspace, args: args)
+        case .surgeryChallengeVerify:
+            try runMathFrontierTool(.surgeryChallengeVerify, args: args)
+        case .quantCertifyE8M0:
+            try runMathFrontierTool(.quantCertifyE8M0, args: args)
         default:
             nil
         }

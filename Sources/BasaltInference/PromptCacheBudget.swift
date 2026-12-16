@@ -110,15 +110,31 @@ struct HeadroomPolicy: Sendable, Equatable {
         guard effectiveDirective < .critical else { return 0 }
         let uncachedActive = max(0, activeMemory - promptCacheBytes)
         let cacheReserve = ByteCount(cacheLimitBytes ?? 0)
-        let shielded = MoESlabAntiEvictionShield(protectedSlabBytes: moESlabShieldBytes).clampPromptCacheBudget(
+        let shield = MoESlabAntiEvictionShield(protectedSlabBytes: moESlabShieldBytes)
+        let safeRoom = max(0, workingSet - uncachedActive - cacheReserve - Self.decodeScratchReserve)
+        let criticalCeiling = max(0, workingSet - uncachedActive - Self.criticalMargin)
+        let requested: ByteCount
+        if effectiveDirective == .tight, fullPromptCacheBudget > 0, observedSnapshotBytes > 0 {
+            let shieldAllowed = shield.clampPromptCacheBudget(
+                workingSet: workingSet,
+                uncachedActive: uncachedActive,
+                requestedPromptBudget: observedSnapshotBytes,
+                cacheReserve: cacheReserve,
+                scratchReserve: Self.decodeScratchReserve
+            )
+            let snapshotCeiling = min(shieldAllowed, min(safeRoom, criticalCeiling))
+            requested = snapshotCeiling >= observedSnapshotBytes ? max(scaled, observedSnapshotBytes) : scaled
+        } else {
+            requested = scaled
+        }
+        let shielded = shield.clampPromptCacheBudget(
             workingSet: workingSet,
             uncachedActive: uncachedActive,
-            requestedPromptBudget: scaled,
+            requestedPromptBudget: requested,
             cacheReserve: cacheReserve,
             scratchReserve: Self.decodeScratchReserve
         )
         guard wiresWorkingSet || headroom < Self.tightMargin else { return shielded }
-        let safeRoom = max(0, workingSet - uncachedActive - cacheReserve - Self.decodeScratchReserve)
         return min(shielded, safeRoom)
     }
 
@@ -176,7 +192,8 @@ extension MLXInferenceEngine {
             wiresWorkingSet: configuration.wiresWorkingSet,
             coordinatorDirective: coordinatorDirective,
             currentDirective: appliedMemoryDirective,
-            observedSnapshotBytes: observedSnapshotBytes)
+            observedSnapshotBytes: observedSnapshotBytes,
+            moESlabShieldBytes: state.attached?.facts.moESlabShieldBytes ?? .zero)
     }
 
     func effectiveSearchAnchorLimit() -> Int {
