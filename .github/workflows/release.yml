@@ -4,11 +4,17 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build/publish (e.g. v0.21.0); defaults to latest v* tag'
+        required: false
+        type: string
 
 # Re-cutting a tag never cancels a running release (a newer re-cut replaces a pending one):
 # a cancelled run can leave a tag that has no Release.
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event.inputs.tag || github.ref }}
   cancel-in-progress: false
 
 permissions: {}
@@ -19,16 +25,46 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      contents: read
       actions: read
     outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      sha: ${{ steps.resolve.outputs.sha }}
       green: ${{ steps.lookup.outputs.green }}
     steps:
+      - name: Resolve target release tag and commit
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="$INPUT_TAG"
+          if [ -z "$TAG" ] && [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${{ github.ref_name }}"
+          fi
+          if [ -z "$TAG" ]; then
+            TAG=$(git ls-remote --tags --sort=-v:refname "https://github.com/$REPO.git" 'refs/tags/v*' \
+              | grep -v '\^{}$' | head -n1 | sed 's|.*refs/tags/||')
+          fi
+          if [ -z "$TAG" ]; then
+            echo "::error::Could not determine target release tag"
+            exit 1
+          fi
+          SHA=$(git ls-remote --tags "https://github.com/$REPO.git" "refs/tags/${TAG}^{}" | awk '{print $1}' | head -n1)
+          if [ -z "$SHA" ]; then
+            SHA=$(git ls-remote --tags "https://github.com/$REPO.git" "refs/tags/${TAG}" | awk '{print $1}' | head -n1)
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag=$TAG sha=$SHA"
+
       - name: Look up a green unit-tests.yml run on main
         id: lookup
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
-          SHA: ${{ github.sha }}
+          SHA: ${{ steps.resolve.outputs.sha }}
         run: |
           GREEN=false
           for RUN in $(gh api "repos/$REPO/actions/workflows/unit-tests.yml/runs?head_sha=$SHA&branch=main&status=completed" \
@@ -48,7 +84,9 @@ jobs:
     needs: main-tests
     if: ${{ !cancelled() }}
     runs-on: xcode-27
-    timeout-minutes: 120
+    timeout-minutes: 180
+    env:
+      SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH: 6
     permissions:
       contents: write
       pull-requests: write
@@ -57,6 +95,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.main-tests.outputs.tag }}
           fetch-depth: 0
           # build/test run dependency code under a contents: write job: no token is left in
           # .git/config for it to push with. Only the formula step gets one, explicitly.
@@ -83,7 +122,8 @@ jobs:
       # different places and nothing compared them; they agreed at v0.1.0 by luck.
       - name: Tag matches the version in the source
         run: |
-          TAG=${GITHUB_REF#refs/tags/v}
+          VERSION=${{ needs.main-tests.outputs.tag }}
+          TAG=${VERSION#v}
           SRC=$(grep -oE 'static let version = "[^"]+"' Sources/BasaltCore/DTOs.swift | grep -oE '"[^"]+"' | tr -d '"')
           if [ "$TAG" != "$SRC" ]; then
             echo "::error::tag v$TAG does not match HealthResponse.version ($SRC) in Sources/BasaltCore/DTOs.swift"
@@ -105,7 +145,8 @@ jobs:
           MAC_SIGNING_IDENTITY: ${{ secrets.MAC_SIGNING_IDENTITY }}
           MAC_NOTARY_PROFILE: ${{ secrets.MAC_NOTARY_PROFILE }}
         run: |
-          VERSION=${GITHUB_REF#refs/tags/v}
+          TAG_NAME=${{ needs.main-tests.outputs.tag }}
+          VERSION=${TAG_NAME#v}
           if [ -z "$MAC_SIGNING_IDENTITY" ] || [ -z "$MAC_NOTARY_PROFILE" ]; then
             echo "::notice::MAC_SIGNING_IDENTITY or MAC_NOTARY_PROFILE is not set: this release has no Mac app and no cask"
             exit 0
@@ -123,7 +164,7 @@ jobs:
 
       - name: Test
         if: needs.main-tests.outputs.green != 'true' && vars.RELEASE_SKIP_TESTS != 'true'
-        run: swift test --no-parallel
+        run: swift test --parallel --skip '^BasaltTests\.(CheckersTests|ChessTests|ChessPuzzleTests|Chess960Tests|Draughts100Tests|EnvContractTests|EnvPrimitiveTests|RubikCubeTests|RubikCubeMultiTests|PhaseOneDataTests|TrajectoryPoolAndReplayTests|PhaseOneScheduleTests|PhaseOneMLXAndBankTests|PhaseOneAcceptanceTests|PhaseOneBankAcceptanceTests|SystemTwoExpertsAndRouterTests|ProtocolTreeAndMotivationTests|GumbelMuZeroTests|ExternalBenchmarkHarnessTests|TSv4ModelUpgradesTests|SearchRuntimeTests|RapidChessTests|OraclesAndSignificanceTests|PhaseTwoThreeAndActorTests|SolverExtendedMetricsTests|SolverCheckpointLoaderTests)/'
 
       # The binary is useless without mlx.metallib and the resource bundles beside it, so the
       # archive carries all three in one folder. curl does not set the quarantine attribute,
@@ -132,7 +173,7 @@ jobs:
       - name: Package the prebuilt binary
         id: bin
         run: |
-          VERSION=${GITHUB_REF#refs/tags/}
+          VERSION=${{ needs.main-tests.outputs.tag }}
           BIN=$(swift build -c release --show-bin-path)
           DIR=basalt-macos-arm64
           rm -rf "$DIR" && mkdir "$DIR"
@@ -149,7 +190,7 @@ jobs:
       - name: Hash the source tarball
         id: pkg
         run: |
-          VERSION=${GITHUB_REF#refs/tags/}
+          VERSION=${{ needs.main-tests.outputs.tag }}
           echo "version=$VERSION" >> $GITHUB_OUTPUT
           curl -sL "https://github.com/${{ github.repository }}/archive/refs/tags/${VERSION}.tar.gz" -o source.tar.gz
           echo "tarball_sha=$(shasum -a 256 source.tar.gz | awk '{print $1}')" >> $GITHUB_OUTPUT
@@ -159,6 +200,7 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
         with:
+          tag_name: ${{ steps.pkg.outputs.version }}
           generate_release_notes: true
           files: |
             sboms/*

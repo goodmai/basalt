@@ -27,8 +27,8 @@
 [![CI Release](https://img.shields.io/badge/CI%20Release-passing-brightgreen.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Auditoría de seguridad](https://img.shields.io/badge/Security%20Audit-passing-brightgreen.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![Licencia: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
-[![Modelos en HF](https://img.shields.io/badge/%F0%9F%A4%97%20Models-goodmai%20%2865%2B%29-black.svg)](https://huggingface.co/collections/goodmai/basalt-inference-and-quantization-stack-6af94bed95c64cce97e188fc)
-[![mlx-community LLM/VLM cargables](https://img.shields.io/badge/mlx--community%20LLM%2FVLM-82%25%20loadable-0A84FF.svg)](scripts/hf_model_coverage.swift)
+[![Modelos en HF](https://img.shields.io/badge/%F0%9F%A4%97%20Models-goodmai%20%2895%2B%29-black.svg)](https://huggingface.co/collections/goodmai/basalt-inference-and-quantization-stack-6af94bed95c64cce97e188fc)
+[![mlx-community LLM/VLM cargables](https://img.shields.io/badge/mlx--community%20LLM%2FVLM-84%25%20loadable-0A84FF.svg)](scripts/hf_model_coverage.swift)
 [![Ejecutar con Basalt](https://img.shields.io/badge/%E2%96%B6%20Run%20with%20Basalt-1--click-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?lang=en)
 
 [![Plataforma](https://img.shields.io/badge/platform-macOS%2027%2B%20%C2%B7%20Apple%20Silicon-black.svg)](docs/install.md#requirements)
@@ -70,14 +70,15 @@
 - **Tokens de control universales, paridad visual de LTX-2.5, CSA+HCA/PhaseKV, Voz/Omni y Linear-SSM con pesos reales, implante SwiGLU y ciclo de vida modular de expertos ([#1311](https://github.com/goodmai/basalt/issues/1311), [#1254](https://github.com/goodmai/basalt/issues/1254), [#1294](https://github.com/goodmai/basalt/issues/1294), [#1298](https://github.com/goodmai/basalt/issues/1298), [#1296](https://github.com/goodmai/basalt/issues/1296), [#1293](https://github.com/goodmai/basalt/issues/1293), [#1302](https://github.com/goodmai/basalt/issues/1302), [#1328](https://github.com/goodmai/basalt/issues/1328), [#1341](https://github.com/goodmai/basalt/pull/1341)).** Autodescubrimiento de tokenizador desde el día 0, corrección de 7 errores de paridad visual/3D-VAE en LTX-2.5, retropropagación BF16 FlashAttn ICLR 2027 y FP8/MXFP8 por canal `#546`, F5-TTS/CosyVoice3/Moshi/Omni, paridad con pesos reales para RetNet/xLSTM/TTT/Titans/LaCT/Mamba-3/GDN-2, implantación condicional de neuronas SwiGLU, **6 monografías de investigación en 11 idiomas (incluidos portugués y coreano)** y **READMEs en 12 locales**.
 - **Expansión multijuego de TS Solver v3 (`1919` Elo en Blitz de Lichess, ajedrez/damas/narde en 10 tableros y autoentrenamiento por repetición `TS-23`, [#1318](https://github.com/goodmai/basalt/issues/1318), [#1319](https://github.com/goodmai/basalt/issues/1319), [#1323](https://github.com/goodmai/basalt/issues/1323), [#1330](https://github.com/goodmai/basalt/issues/1330)).** Fusión sin sobrecarga `TS-20` `rsLoRA` DoRA (`100%` de victorias hasta 1754 Elo, juego simultáneo en 10 tableros), Narde corto y largo (`BackgammonNardeEnv` + Expectiminimax de 21 tiradas + 10 tableros) y reetiquetado autónomo DAgger de repeticiones de Lichess + `SPRTShadowGate` de 3 niveles.
 
----|---|---|
+| Modelo | Arquitectura | Referencia |
+|---|---|---|
 | [`mlx-community/gemma-4-26B-A4B-it-qat-4bit`](https://huggingface.co/mlx-community/gemma-4-26B-A4B-it-qat-4bit) | ventana deslizante + atención completa, MoE | [golden](Tests/BasaltTests/Fixtures/golden/mlx-community--gemma-4-26B-A4B-it-qat-4bit.json) |
 | [`lukaskremla/Qwen3.8-27B-3bit-MLX-TextOnly`](https://huggingface.co/lukaskremla/Qwen3.8-27B-3bit-MLX-TextOnly) | atención híbrida lineal/completa, denso | [golden](Tests/BasaltTests/Fixtures/golden/lukaskremla--Qwen3.8-27B-3bit-MLX-TextOnly.json) |
 | [`LiquidAI/LFM2.5-24B-A2B-MLX-4bit`](https://huggingface.co/LiquidAI/LFM2.5-24B-A2B-MLX-4bit) | híbrido conv + atención, MoE | [golden](Tests/BasaltTests/Fixtures/golden/LiquidAI--LFM2.5-24B-A2B-MLX-4bit.json) |
 | [`KRAFTON/Raon-1-nano-mlx`](https://huggingface.co/KRAFTON/Raon-1-nano-mlx) | RDA híbrido + MLA con compuerta NoPE + Helmert mHC + PLE v2, denso | [golden](Tests/BasaltTests/Fixtures/golden/KRAFTON--Raon-1-nano-mlx.json) |
 | [`KRAFTON/Raon-1-mini-mlx`](https://huggingface.co/KRAFTON/Raon-1-mini-mlx) | RDA híbrido + MLA con compuerta NoPE + Helmert mHC + SiTU, MoE (128 expertos, top-6) | [golden](Tests/BasaltTests/Fixtures/golden/KRAFTON--Raon-1-mini-mlx.json) |
 
-### Lanzamiento en un clic (`Run with Basalt` · 65+ paquetes verificados en [`huggingface.co/goodmai`](https://huggingface.co/collections/goodmai/basalt-inference-and-quantization-stack-6af94bed95c64cce97e188fc))
+### Lanzamiento en un clic (`Run with Basalt` · 95+ paquetes verificados en [`huggingface.co/goodmai`](https://huggingface.co/collections/goodmai/basalt-inference-and-quantization-stack-6af94bed95c64cce97e188fc))
 
 Cada ficha de modelo incluye un botón **Run with Basalt** ([`goodmai-run-with-basalt.static.hf.space`](https://goodmai-run-with-basalt.static.hf.space/?lang=en)) que abre `Basalt.app` mediante `basalt://run?model=...` o imprime el comando CLI exacto:
 
