@@ -85,7 +85,9 @@ extension UzuSplitKVAttentionKernel {
         )
         return outs[0]
     }
+}
 
+extension UzuSplitKVAttentionKernel {
     package static func applyRotatedOutput(
         inputs: UzuRotatedOutputInputs,
         params: UzuAttentionParams,
