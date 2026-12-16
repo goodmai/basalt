@@ -36,6 +36,15 @@ public struct UzuPendingDiskEmbeddingLookup: Sendable, Equatable {
     }
 }
 
+public struct UzuDiskEmbeddingRows: Sendable, Equatable {
+    public let shape: [Int]
+    public let values: [Float]
+
+    public func toMLXArray() -> MLXArray {
+        MLXArray(values, shape)
+    }
+}
+
 public actor UzuDiskEmbeddingTable {
     private let store: NGramRowStore
 
@@ -63,11 +72,13 @@ public actor UzuDiskEmbeddingTable {
         return UzuPendingDiskEmbeddingLookup(plan: plan)
     }
 
-    public func finishLookup(_ pending: UzuPendingDiskEmbeddingLookup) throws(BasaltError) -> MLXArray {
-        try store.lookup(pending.plan.requestedRowIDs)
+    public func finishLookup(_ pending: UzuPendingDiskEmbeddingLookup) throws(BasaltError) -> UzuDiskEmbeddingRows {
+        let rows = try store.lookup(pending.plan.requestedRowIDs).asType(.float32)
+        eval(rows)
+        return UzuDiskEmbeddingRows(shape: rows.shape, values: rows.asArray(Float.self))
     }
 
-    public func lookup(_ rowIDs: [Int]) throws(BasaltError) -> MLXArray {
+    public func lookup(_ rowIDs: [Int]) throws(BasaltError) -> UzuDiskEmbeddingRows {
         let pending = try startLookup(rowIDs: rowIDs)
         return try finishLookup(pending)
     }

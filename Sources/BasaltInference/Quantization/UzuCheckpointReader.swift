@@ -197,11 +197,11 @@ extension UzuCheckpointReader {
                     spec: spec, prefix: prefix, expectedCols: expectedCols,
                     dtype: dtype, preserveInputOutputForEmbedding: isEmbed)
                 decoded = try decodeSpecMatrix(request, arrays: arrays, consumed: &acc.consumed)
-            } catch let err as BasaltError {
-                if case .modelConfigurationInvalid(let path, _) = err, !arrays.keys.contains(path), path.contains(".") {
+            } catch {
+                if case .modelConfigurationInvalid(let path, _) = error, !arrays.keys.contains(path), path.contains(".") {
                     acc.missing.insert(path)
                 }
-                throw err
+                throw error
             }
             let outBase = canonicalOutputBase(for: prefix)
             var outDict: [String: MLXArray] = ["\(outBase).weight": decoded]

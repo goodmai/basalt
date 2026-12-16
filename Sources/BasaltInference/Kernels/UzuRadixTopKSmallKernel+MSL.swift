@@ -13,12 +13,16 @@ enum UzuRadixTopKSmallMSL {
             return ((bits & 0x80000000u) != 0u) ? ~bits : (bits ^ 0x80000000u);
         }
 
-        template <typename T>
-        inline uint uzu_topk_key(T val) {
-            if (sizeof(T) == 2u) {
-                return uzu_topk_key_16(as_type<ushort>(val));
-            }
-            return uzu_topk_key_32(as_type<uint>(float(val)));
+        inline uint uzu_topk_key(half val) {
+            return uzu_topk_key_16(as_type<ushort>(val));
+        }
+
+        inline uint uzu_topk_key(bfloat16_t val) {
+            return uzu_topk_key_16(as_type<ushort>(val));
+        }
+
+        inline uint uzu_topk_key(float val) {
+            return uzu_topk_key_32(as_type<uint>(val));
         }
 
         inline uint2 uzu_tg_prefix_sum(

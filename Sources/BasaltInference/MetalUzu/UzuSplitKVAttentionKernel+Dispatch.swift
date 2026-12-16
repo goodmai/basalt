@@ -162,8 +162,9 @@ extension UzuSplitKVAttentionKernel {
         queries: Int,
         splitKV: Bool
     ) -> [(String, any KernelTemplateArg)] {
-        [
-            ("T", splitKV ? DType.bfloat16 : inputs.outputDType),
+        let splitDType: DType = inputs.outputDType == .float32 ? .float32 : .bfloat16
+        return [
+            ("T", splitKV ? splitDType : inputs.outputDType),
             ("HEAD_DIM", params.headDim),
             ("QUERIES", queries),
             ("SPLIT_KV", splitKV),

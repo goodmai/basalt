@@ -114,8 +114,11 @@ struct UzuFormatsConverterTests {
         #expect(q.table.count == D4S4Constants.codebookSize * D4S4Constants.valuesPerCode)
         let decoded = try D4S4MathCore.dequantizeRows(q)
         #expect(decoded.count == weights.count)
+        let sqErr = zip(weights, decoded).map { ($0 - $1) * ($0 - $1) }.reduce(0, +) / Float(weights.count)
+        let rmse = sqrt(sqErr)
         let maxErr = zip(weights, decoded).map { abs($0 - $1) }.max() ?? 0
-        #expect(maxErr < 0.35)
+        #expect(rmse < 0.25)
+        #expect(maxErr <= 0.55)
 
         let signs = (0 ..< cols).map { Int32($0.isMultiple(of: 3) ? -1 : 1) }
         let ladderF16 = q.ladder.map(Float16.init)

@@ -216,12 +216,12 @@ enum UzuActivationTransformMSL {
             const uint even_c = is_odd ? neighbor : packed;
             const uint odd_c = is_odd ? packed : neighbor;
             if (in_bounds) {
-                const uint sh = 8u * is_odd;
+                const uint sh = 16u * is_odd;
                 const ulong dst = row_base + ulong((first_idx & ~7u) + 4u * is_odd);
                 q_out[dst] = static_cast<int8_t>(char(even_c >> sh));
-                q_out[dst + 1ul] = static_cast<int8_t>(char(even_c >> (sh + 16u)));
-                q_out[dst + 2ul] = static_cast<int8_t>(char(odd_c >> sh));
-                q_out[dst + 3ul] = static_cast<int8_t>(char(odd_c >> (sh + 16u)));
+                q_out[dst + 1ul] = static_cast<int8_t>(char(odd_c >> sh));
+                q_out[dst + 2ul] = static_cast<int8_t>(char(even_c >> (sh + 8u)));
+                q_out[dst + 3ul] = static_cast<int8_t>(char(odd_c >> (sh + 8u)));
             }
         } else if (in_bounds) {
             const ulong dst = row_base + ulong(first_idx);

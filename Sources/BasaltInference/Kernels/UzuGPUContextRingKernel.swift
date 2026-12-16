@@ -4,7 +4,7 @@ import MLX
 
 enum UzuGPUContextRingMSL {
     static let header = BasaltMetalPrelude.header(
-        features: [.math, .templatedLoads],
+        features: [.math, .templatedLoads, .softcapMath],
         extra: ""
     )
 

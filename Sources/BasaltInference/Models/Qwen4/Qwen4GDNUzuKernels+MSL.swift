@@ -201,20 +201,22 @@ enum Qwen4GDNUzuMSL {
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            simdgroup_float8x8 ma_q[2];
-            simdgroup_float8x8 ma_k[2];
-            for (uint r8 = 0u; r8 < 2u; ++r8) {
-                const uint r_off = (sg * 16u + r8 * 8u) * 16u;
-                simdgroup_load(ma_q[r8], tg_work + r_off, 16, ulong2(0, 0), false);
-                simdgroup_load(ma_k[r8], tg_work + 1024u + r_off, 16, ulong2(0, 0), false);
-            }
-            const uint col_frags = (sg + 1u) * 2u;
-            for (uint c8 = 0u; c8 < col_frags; ++c8) {
-                simdgroup_float8x8 mb_k;
-                simdgroup_load(mb_k, tg_work + 1024u + (c8 * 8u) * 16u, 16, ulong2(0, 0), true);
+            for (uint k8 = 0u; k8 < 2u; ++k8) {
+                simdgroup_float8x8 ma_q[2];
+                simdgroup_float8x8 ma_k[2];
                 for (uint r8 = 0u; r8 < 2u; ++r8) {
-                    simdgroup_multiply_accumulate(kk_acc[r8][c8], ma_k[r8], mb_k, kk_acc[r8][c8]);
-                    simdgroup_multiply_accumulate(qk_acc[r8][c8], ma_q[r8], mb_k, qk_acc[r8][c8]);
+                    const uint r_off = (sg * 16u + r8 * 8u) * 16u + k8 * 8u;
+                    simdgroup_load(ma_q[r8], tg_work + r_off, 16, ulong2(0, 0), false);
+                    simdgroup_load(ma_k[r8], tg_work + 1024u + r_off, 16, ulong2(0, 0), false);
+                }
+                const uint col_frags = (sg + 1u) * 2u;
+                for (uint c8 = 0u; c8 < col_frags; ++c8) {
+                    simdgroup_float8x8 mb_k;
+                    simdgroup_load(mb_k, tg_work + 1024u + (c8 * 8u) * 16u + k8 * 8u, 16, ulong2(0, 0), true);
+                    for (uint r8 = 0u; r8 < 2u; ++r8) {
+                        simdgroup_multiply_accumulate(kk_acc[r8][c8], ma_k[r8], mb_k, kk_acc[r8][c8]);
+                        simdgroup_multiply_accumulate(qk_acc[r8][c8], ma_q[r8], mb_k, qk_acc[r8][c8]);
+                    }
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);

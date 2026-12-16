@@ -32,7 +32,7 @@ public enum UzuEmbeddingTable {
     )
 }
 
-public struct UzuEmbeddingLookupConfig: Sendable {
+public struct UzuEmbeddingLookupConfig {
     public let rowPositions: MLXArray?
     public let firstRow: Int
     public let zeroBeyondRows: Bool

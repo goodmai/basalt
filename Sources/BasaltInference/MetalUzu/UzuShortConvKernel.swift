@@ -33,7 +33,7 @@ public struct UzuShortConvOutput {
     }
 }
 
-private struct NormalizedShortConvInputs {
+struct NormalizedShortConvInputs {
     let inProj3D: MLXArray
     let state3D: MLXArray?
     let batch: Int

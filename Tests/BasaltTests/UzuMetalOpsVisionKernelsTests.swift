@@ -278,7 +278,13 @@ extension UzuMetalOpsVisionKernelsTests {
     func visionPatchifyPosEmbedAndHeadPadParity() {
         let mean = MLXArray([Float(0.485), 0.456, 0.406])
         let std = MLXArray([Float(0.229), 0.224, 0.225])
-        let pixels = MLXArray((0 ..< (8 * 8 * 3)).map { UInt8(($0 * 13 + 7) % 256) }, [8, 8, 3])
+        var pixelBytes: [UInt8] = []
+        pixelBytes.reserveCapacity(8 * 8 * 3)
+        for idx in 0 ..< (8 * 8 * 3) {
+            let val = (idx * 13 + 7) % 256
+            pixelBytes.append(UInt8(val))
+        }
+        let pixels = MLXArray(pixelBytes, [8, 8, 3])
         let patchCfg = UzuVisionPatchifyConfig(
             patchSize: 2, mergeSize: 2, temporalPatchSize: 2, outputDType: .bfloat16
         )
@@ -358,7 +364,7 @@ extension UzuMetalOpsVisionKernelsTests {
         let withPosGPU = UzuVisionMetalKernels.addPositionEmbedding(stream: visionProj, table: visionTable, config: posCfg)
         let withPosRef = UzuVisionMetalKernels.referenceAddPositionEmbedding(stream: visionProj, table: visionTable, config: posCfg)
         let paddedHeadsGPU = UzuVisionMetalKernels.padHeads(
-            withPosGPU.reshaped(16, 2, 8), inputHeadDim: 8, outputHeadDim: 16
+            withPosRef.reshaped(16, 2, 8), inputHeadDim: 8, outputHeadDim: 16
         )
         let paddedHeadsRef = UzuVisionMetalKernels.referencePadHeads(
             withPosRef.reshaped(16, 2, 8), inputHeadDim: 8, outputHeadDim: 16

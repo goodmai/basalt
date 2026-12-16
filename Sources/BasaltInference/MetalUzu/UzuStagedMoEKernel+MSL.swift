@@ -114,6 +114,7 @@ enum UzuStagedMoEMSL {
     static let selectExpertsSource = """
         const uint batch = uzu_moe_u32(dims, 0ul);
         const uint num_experts = uzu_moe_u32(dims, 1ul);
+        const float w_scale = as_type<float>(uzu_moe_u32(dims, 2ul));
         const uint token = threadgroup_position_in_grid.y;
         const uint lane = thread_index_in_simdgroup;
         if (token >= batch) { return; }
@@ -221,7 +222,7 @@ enum UzuStagedMoEMSL {
                 }
                 const float denom = simd_sum(my_prob);
                 if (lane < uint(TOP_K)) {
-                    my_prob = (denom > 0.0f) ? ((my_prob / denom) * W_SCALE) : 0.0f;
+                    my_prob = (denom > 0.0f) ? ((my_prob / denom) * w_scale) : 0.0f;
                 }
             } else {
                 if (lane < uint(TOP_K)) {
@@ -232,16 +233,16 @@ enum UzuStagedMoEMSL {
                     } else {
                         my_prob = 1.0f / float(num_experts);
                     }
-                    my_prob *= W_SCALE;
+                    my_prob *= w_scale;
                 }
             }
         } else {
             if (lane < uint(TOP_K)) { my_prob = my_val; }
             if (NORM_TOPK) {
                 const float denom = simd_sum(my_prob) + 1e-6f;
-                if (lane < uint(TOP_K)) { my_prob = (my_prob / denom) * W_SCALE; }
+                if (lane < uint(TOP_K)) { my_prob = (my_prob / denom) * w_scale; }
             } else if (lane < uint(TOP_K)) {
-                my_prob *= W_SCALE;
+                my_prob *= w_scale;
             }
         }
 

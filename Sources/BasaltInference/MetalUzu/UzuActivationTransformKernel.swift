@@ -309,7 +309,7 @@ extension UzuActivationTransformKernel {
         else {
             return referencePackHalf(input, rhtFactors: rhtFactors, config: config)
         }
-        let paddedBatch = ((batch + 1) / 2) * 2
+        let paddedBatch = max(8, ((batch + 7) / 8) * 8)
         let groupWords = 32 * (config.sumGroupSize / 8) + 16
         let totalWords = (elems / config.sumGroupSize) * groupWords
         let factorsArr = (rhtFactors?.asType(.int32).reshaped(-1))
@@ -435,9 +435,9 @@ extension UzuActivationTransformKernel {
                     : nil
             )
         }
-        let transformed = referenceTransformFP(
-            input, rhtFactors: rhtFactors, op: .inputRht, hadamardSize: config.hadamardSize
-        ).asType(.float32).reshaped(batch, scaleGroups, config.activationScaleGroupSize)
+        let transformed = applyRHTFloat32(
+            input, rhtFactors: rhtFactors, hadamardSize: config.hadamardSize
+        ).reshaped(batch, scaleGroups, config.activationScaleGroupSize)
         let absMax = abs(MLX.where(isNaN(transformed), MLXArray(Float(0)), transformed))
             .max(axis: -1, keepDims: true)
         let scales = MLX.where(isFinite(absMax) .&& (absMax .> 0), absMax / Float(127.0), MLXArray(Float(1.0)))
@@ -453,6 +453,23 @@ extension UzuActivationTransformKernel {
             scales: scales.reshaped(lead + [scaleGroups]),
             groupSums: groupSums
         )
+    }
+
+    private static func applyRHTFloat32(
+        _ input: MLXArray,
+        rhtFactors: MLXArray?,
+        hadamardSize: Int
+    ) -> MLXArray {
+        let elems = input.dim(-1)
+        var cur = input.asType(.float32).reshaped(-1, elems)
+        if hadamardSize > 0 {
+            let blocks = elems / hadamardSize
+            let factors = (rhtFactors?.asType(.float32) ?? MLXArray.ones([elems], dtype: .float32))
+                .reshaped(1, blocks, hadamardSize)
+            cur = cur.reshaped(-1, blocks, hadamardSize) * factors
+            cur = hadamardTransform(cur, scale: 1.0 / sqrt(Float(hadamardSize))).reshaped(-1, elems)
+        }
+        return cur
     }
 
     private static func reorderGroupedByNibble(_ q: MLXArray, batch: Int, elems: Int) -> MLXArray {

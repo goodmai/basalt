@@ -85,7 +85,7 @@ package struct UzuKVLayoutShape: Sendable, Equatable {
         let keyInBlock = row % Self.laneKeys
         let panelTiles = 2
         let pairKeys = 2
-        let slicePanels = Self.sliceDims / (panelTiles * Self.tileDims)
+        let slicePanels = max(1, min(Self.sliceDims, headDim) / (panelTiles * Self.tileDims))
         let blockFragBytes = (Self.tileDims / Self.laneCols) * Self.laneBytes
         let tileLaneBytes = Self.laneBytes / panelTiles
         return blockRegion(block: key / Self.tileKeys, kvHead: kvHead)

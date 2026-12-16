@@ -3,7 +3,7 @@ import MLX
 
 enum UzuInt8KVAttentionMSL {
     static let header = BasaltMetalPrelude.header(
-        features: [.math, .simdgroup, .templatedLoads, .nanMath],
+        features: [.math, .simdgroup, .templatedLoads, .nanMath, .softcapMath],
         extra: """
         inline float uzu_kv_rot_sign(uint ch) {
             return ((ch & 1u) != 0u) ? -1.0f : 1.0f;

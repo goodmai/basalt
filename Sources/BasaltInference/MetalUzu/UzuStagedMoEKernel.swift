@@ -261,14 +261,13 @@ extension UzuStagedMoEKernel {
         }
         let biasArr = expertBias?.asType(.float32).reshaped(numExperts)
             ?? MLXArray.zeros([max(8, numExperts)], dtype: .float32)
-        let selectDims = MLXArray([UInt32(batch), UInt32(numExperts), 0, 0, 0, 0, 0, 0])
+        let selectDims = MLXArray([UInt32(batch), UInt32(numExperts), config.weightScale.bitPattern, 0, 0, 0, 0, 0])
         let routed = selectExpertsKernel(
             [logits.reshaped(batch, numExperts), biasArr, selectDims],
             template: [
                 ("TOP_K", topK),
                 ("MODE", Int(config.routingMode.rawValue)),
                 ("NORM_TOPK", config.normTopkProb),
-                ("W_SCALE", config.weightScale),
             ],
             grid: (32, batch, 1),
             threadGroup: (32, 1, 1),
@@ -331,7 +330,6 @@ extension UzuStagedMoEKernel {
     ) -> MLXArray {
         let modelDim = x.ndim > 0 ? x.dim(-1) : 0
         let batch = modelDim > 0 ? x.size / modelDim : 0
-        let topK = plan.expertIds.dim(-1)
         let numExperts = weights.gateWeight.dim(0)
         let hiddenDim = weights.gateWeight.dim(1)
         guard useMetal,
@@ -375,7 +373,7 @@ extension UzuStagedMoEKernel {
                 plan.bucketedPairs, plan.chunkTable.chunks, plan.chunkTable.chunkCount, guDims,
             ],
             template: [("T", x.dtype)],
-            grid: (32 * ((hiddenDim + 3) / 4), maxChunks, 1),
+            grid: (32 * ((hiddenDim + 3) / 4), maxChunks * 4, 1),
             threadGroup: (32, 4, 1),
             outputShapes: [[batch * topK, hiddenDim]],
             outputDTypes: [x.dtype]
@@ -387,7 +385,7 @@ extension UzuStagedMoEKernel {
                 plan.bucketedPairs, plan.chunkTable.chunks, plan.chunkTable.chunkCount,
                 plan.expertScores.asType(.float32).reshaped(batch * topK), dnDims,
             ],
-            grid: (32 * ((modelDim + 3) / 4), maxChunks, 1),
+            grid: (32 * ((modelDim + 3) / 4), maxChunks * 4, 1),
             threadGroup: (32, 4, 1),
             outputShapes: [[batch * topK, modelDim]],
             outputDTypes: [.float32]
@@ -413,7 +411,8 @@ extension UzuStagedMoEKernel {
         guard let shared else { return routedOut }
         let g = MLX.matmul(x, shared.gateWeight.T)
         let u = MLX.matmul(x, shared.upWeight.T)
-        let h = silu(g.asType(.float32)).asType(x.dtype) * u
+        let gf = g.asType(.float32)
+        let h = (gf * sigmoid(gf)).asType(x.dtype) * u
         let sharedOut = MLX.matmul(h, shared.downWeight.T)
         if let routerGate = shared.routerGateWeight {
             let gateVal = sigmoid(MLX.matmul(x, routerGate.T).asType(.float32)).asType(x.dtype)

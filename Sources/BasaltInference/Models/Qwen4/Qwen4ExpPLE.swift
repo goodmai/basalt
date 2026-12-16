@@ -64,7 +64,7 @@ package protocol Qwen4PLEHistoryCache: AnyObject {
     var pleHistory: Qwen4PLETokenHistory { get set }
 }
 
-package struct Qwen4PLETokenHistory: Sendable {
+package struct Qwen4PLETokenHistory {
     private var gpuStorage: MLXArray?
     private var hostStorage: [[Int32]] = []
 

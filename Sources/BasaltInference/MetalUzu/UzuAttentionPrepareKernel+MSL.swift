@@ -98,10 +98,11 @@ enum UzuAttentionPrepareMSL {
             const uint slice_channel = channel % 64u;
             const uint tile = slice_channel / 16u;
             const uint key_in_block = row % 4u;
+            const uint slice_panels = metal::max(1u, metal::min(64u, head_dim) / 32u);
             return uzu_kv_block_region(key / 32u, kv_head, head_dim, num_kv_heads)
                 + ulong(row / 4u) * ulong(4u * head_dim)
                 + ulong(channel / 64u) * ulong(4u * 64u)
-                + ulong((key_in_block / 2u) * 2u + tile / 2u) * 64ul
+                + ulong((key_in_block / 2u) * slice_panels + tile / 2u) * 64ul
                 + ulong((slice_channel % 16u) / 4u) * 16ul
                 + ulong(tile % 2u) * 8ul
                 + ulong(key_in_block % 2u) * 4ul

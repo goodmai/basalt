@@ -45,7 +45,7 @@ public struct UzuTrellisFormat: Sendable, Equatable {
     }
 }
 
-public struct UzuTrellisCodebook: Sendable, Equatable {
+public struct UzuTrellisGemmCodebook: Sendable, Equatable {
     public let scale: Float
     public let offsets: SIMD4<Float>
 
@@ -61,9 +61,9 @@ public struct UzuTrellisCodebook: Sendable, Equatable {
 
 public struct UzuTrellisSpec: Sendable, Equatable {
     public let format: UzuTrellisFormat
-    public let codebook: UzuTrellisCodebook
+    public let codebook: UzuTrellisGemmCodebook
 
-    public init(format: UzuTrellisFormat, codebook: UzuTrellisCodebook = .init()) {
+    public init(format: UzuTrellisFormat, codebook: UzuTrellisGemmCodebook = .init()) {
         self.format = format
         self.codebook = codebook
     }
@@ -77,7 +77,7 @@ public struct UzuTrellisGemmInputs {
     public let rowScales: MLXArray
     public let spec: UzuTrellisSpec
 
-    public var codebook: UzuTrellisCodebook { spec.codebook }
+    public var codebook: UzuTrellisGemmCodebook { spec.codebook }
     public var format: UzuTrellisFormat { spec.format }
 
     public init(
@@ -465,7 +465,7 @@ extension UzuTrellisGemmKernels {
     public static func dequantizeWeights(
         codes: MLXArray,
         rowScales: MLXArray,
-        codebook: UzuTrellisCodebook,
+        codebook: UzuTrellisGemmCodebook,
         format: UzuTrellisFormat,
         k: Int
     ) -> MLXArray {

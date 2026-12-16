@@ -195,9 +195,9 @@ struct Qwen4UzuGDNParityTests {
     @Test("GDN treeVerify and stateAdvance match step-by-step tree execution and TinyModel.qwen4 prefill/decode parity")
     func treeVerifyAndTinyQwen4Parity() throws {
         let geom = Qwen4GDNGeometry(numKHeads: 2, numVHeads: 4, headKDim: 32, headVDim: 16, convKernelSize: 4)
-        let parents = MLXArray([Int32(-1), 0, 0, 1, 2])
+        let parents = MLXArray([Int32(-1), 0, 1, 0, 3])
         let trieStart = MLXArray([UInt32(0), 1, 2, 3, 4])
-        let trieEnd = MLXArray([UInt32(4), 3, 4, 3, 4])
+        let trieEnd = MLXArray([UInt32(4), 2, 2, 4, 4])
         let qkv = MLXRandom.normal([1, 5, geom.convDim], scale: 0.3, key: MLXRandom.key(146800)).asType(.bfloat16)
         let z = MLXRandom.normal([1, 5, geom.numVHeads, geom.headVDim], scale: 0.3, key: MLXRandom.key(146801)).asType(.bfloat16)
         let a = MLXRandom.normal([1, 5, geom.numVHeads], scale: 0.3, key: MLXRandom.key(146802)).asType(.bfloat16)
@@ -215,7 +215,7 @@ struct Qwen4UzuGDNParityTests {
             eps: 1e-6, useSigmoid: true
         ), geometry: geom))
 
-        let path = [0, 2, 4]
+        let path = [0, 3, 4]
         var curConv: MLXArray? = prior
         var curRec: MLXArray? = state
         var pathOuts: [MLXArray] = []
@@ -237,7 +237,7 @@ struct Qwen4UzuGDNParityTests {
             acceptedIndices: MLXArray(path.map(UInt32.init)), recState: state,
             qkv: qkv, convState: prior, convKernelSize: geom.convKernelSize
         )))
-        let tvPath = concatenated([tv.gated[0..., 0 ..< 1], tv.gated[0..., 2 ..< 3], tv.gated[0..., 4 ..< 5]], axis: 1)
+        let tvPath = concatenated([tv.gated[0..., 0 ..< 1], tv.gated[0..., 3 ..< 4], tv.gated[0..., 4 ..< 5]], axis: 1)
         let refPath = concatenated(pathOuts, axis: 1)
         eval(tvPath, refPath, adv.nextRecState, adv.nextConvState, curRec!, curConv!)
         #expect(abs(tvPath.asType(.float32) - refPath.asType(.float32)).max().item(Float.self) <= 0.05)
@@ -287,8 +287,9 @@ struct Qwen4UzuGatedOpsAndMegaMoETests {
         let inj = MLXRandom.normal([2, 3, 4], key: MLXRandom.key(146963)).asType(.bfloat16)
         let upd = MLXRandom.normal([2, 3, 17], key: MLXRandom.key(146964)).asType(.bfloat16)
         let resOut = try #require(Qwen4FusedGatedOpsKernel.gatedResidualUpdate(streams: streams, injectionLogits: inj, update: upd, hcCount: 4))
-        let resRef = (streams.asType(.float32) + upd.asType(.float32).expandedDimensions(axis: -2)
-            .reshaped(2, 3, 1, 17) * (2.0 * sigmoid(inj.asType(.float32) / 4.0)).expandedDimensions(axis: -1)).reshaped(2, 3, 4 * 17)
+        let resRef = (streams.asType(.float32).reshaped(2, 3, 4, 17)
+            + upd.asType(.float32).reshaped(2, 3, 1, 17)
+            * (2.0 * sigmoid(inj.asType(.float32) / 4.0)).expandedDimensions(axis: -1)).reshaped(2, 3, 4 * 17)
         eval(resOut, resRef)
         #expect(abs(resOut.asType(.float32) - resRef).max().item(Float.self) <= 0.05)
 
@@ -322,7 +323,9 @@ struct Qwen4UzuGatedOpsAndMegaMoETests {
         #expect(abs(fastOut.asType(.float32) - refOut.asType(.float32)).max().item(Float.self) <= 0.08)
 
         let q4Block = Qwen4ExpSparseMoeBlock(cfg)
-        quantize(model: q4Block, groupSize: 32, bits: 4, mode: .affine)
+        quantize(model: q4Block, groupSize: 32, bits: 4, mode: .affine) { path, _ in
+            path.contains("switch_mlp")
+        }
         let kids = q4Block.switchMLP.children()
         guard case .value(let upM)? = kids["up_proj"],
               case .value(let gateM)? = kids["gate_proj"],

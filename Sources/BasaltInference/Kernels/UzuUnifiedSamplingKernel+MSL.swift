@@ -3,7 +3,7 @@ import MLX
 
 enum UzuUnifiedSamplingMSL {
     static let header = BasaltMetalPrelude.header(
-        features: [.math, .simdgroup, .templatedLoads, .nanMath],
+        features: [.math, .simdgroup, .templatedLoads, .nanMath, .softcapMath],
         extra: """
         inline float uzu_philox_gumbel(
             uint vid,

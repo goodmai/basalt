@@ -180,7 +180,7 @@ extension UzuStagedMoEKernel {
         let dW = weights.downWeight.asType(.float32)[ids.reshaped(-1)].reshaped(batch, topK, modelDim, -1)
         let g = MLX.matmul(x2d, gW.swappedAxes(-1, -2)).squeezed(axis: -2)
         let u = MLX.matmul(x2d, uW.swappedAxes(-1, -2)).squeezed(axis: -2)
-        let h = (silu(g) * u).expandedDimensions(axis: -2)
+        let h = ((g * sigmoid(g)) * u).expandedDimensions(axis: -2)
         let d = MLX.matmul(h, dW.swappedAxes(-1, -2)).squeezed(axis: -2)
         let scores = plan.expertScores.asType(.float32).reshaped(batch, topK, 1)
         let routed = sum(d * scores, axis: 1).asType(x.dtype).reshaped(x.shape)

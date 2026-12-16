@@ -1,5 +1,6 @@
 import Foundation
 import MLX
+import MLXLMCommon
 import MLXNN
 
 package struct Qwen4MegaMoEDenseInputs {
@@ -58,7 +59,7 @@ package enum Qwen4MegaMoEKernel {
               x.dim(1) == 1,
               type(of: block.gate) == Linear.self,
               block.gate.bias == nil,
-              block.gate.weight.dtype == x.dtype
+              supported.contains(block.gate.weight.dtype)
         else { return nil }
         let kids = block.switchMLP.children()
         guard case .value(let upMod)? = kids["up_proj"],
@@ -83,6 +84,10 @@ package enum Qwen4MegaMoEKernel {
         return nil
     }
 
+    package static func switchParams(_ module: Module) -> [String: MLXArray] {
+        Dictionary(uniqueKeysWithValues: module.parameters().flattened())
+    }
+
     private static func forwardDense(
         x: MLXArray,
         block: Qwen4ExpSparseMoeBlock,
@@ -90,7 +95,12 @@ package enum Qwen4MegaMoEKernel {
         gate: SwitchLinear,
         down: SwitchLinear
     ) -> MLXArray? {
-        guard up.bias == nil, gate.bias == nil, down.bias == nil else { return nil }
+        let upP = switchParams(up)
+        let gateP = switchParams(gate)
+        let downP = switchParams(down)
+        guard upP["bias"] == nil, gateP["bias"] == nil, downP["bias"] == nil,
+              let upW = upP["weight"], let gateW = gateP["weight"], let downW = downP["weight"]
+        else { return nil }
         if let sh = block.sharedExpert {
             guard type(of: sh.upProj) == Linear.self,
                   type(of: sh.gateProj) == Linear.self,
@@ -110,9 +120,9 @@ package enum Qwen4MegaMoEKernel {
         return runDense(Qwen4MegaMoEDenseInputs(
             x: x,
             routerWeight: block.gate.weight,
-            upWeight: up.weight,
-            gateWeight: gate.weight,
-            downWeight: down.weight,
+            upWeight: upW,
+            gateWeight: gateW,
+            downWeight: downW,
             topK: block.topK,
             normTopkProb: block.normTopkProb,
             sharedUpWeight: sh?.upProj.weight,
@@ -151,7 +161,7 @@ extension Qwen4MegaMoEKernel {
     )? {
         guard Device.defaultDevice() == .gpu,
               supported.contains(inp.x.dtype),
-              inp.x.dtype == inp.routerWeight.dtype, inp.x.dtype == inp.upWeight.dtype,
+              supported.contains(inp.routerWeight.dtype), inp.x.dtype == inp.upWeight.dtype,
               inp.x.dtype == inp.gateWeight.dtype, inp.x.dtype == inp.downWeight.dtype,
               inp.x.ndim >= 2, inp.routerWeight.ndim == 2,
               inp.upWeight.ndim == 3, inp.gateWeight.ndim == 3, inp.downWeight.ndim == 3
@@ -225,74 +235,103 @@ extension Qwen4MegaMoEKernel {
         )[0]
         return out.reshaped(inp.x.shape)
     }
+}
 
-    private static func validatedQAffineShapes(_ inp: Qwen4MegaMoEQAffineInputs) -> (
-        batch: Int, modelDim: Int, hiddenDim: Int, numExperts: Int
-    )? {
+private struct Qwen4QAffineResolved {
+    let batch: Int
+    let modelDim: Int
+    let hiddenDim: Int
+    let numExperts: Int
+    let upW: MLXArray
+    let upS: MLXArray
+    let upB: MLXArray
+    let gateW: MLXArray
+    let gateS: MLXArray
+    let gateB: MLXArray
+    let downW: MLXArray
+    let downS: MLXArray
+    let downB: MLXArray
+}
+
+extension Qwen4MegaMoEKernel {
+    private static func resolvedQAffine(_ inp: Qwen4MegaMoEQAffineInputs) -> Qwen4QAffineResolved? {
+        let uP = switchParams(inp.up)
+        let gP = switchParams(inp.gate)
+        let dP = switchParams(inp.down)
         guard Device.defaultDevice() == .gpu,
-              supported.contains(inp.x.dtype), inp.x.dtype == inp.routerWeight.dtype, inp.x.ndim >= 2,
-              inp.up.bias == nil, inp.gate.bias == nil, inp.down.bias == nil,
+              supported.contains(inp.x.dtype), supported.contains(inp.routerWeight.dtype), inp.x.ndim >= 2,
+              uP["bias"] == nil, gP["bias"] == nil, dP["bias"] == nil,
               inp.up.mode == .affine, inp.gate.mode == .affine, inp.down.mode == .affine,
               inp.up.bits == inp.gate.bits, inp.up.bits == inp.down.bits,
               inp.up.groupSize == inp.gate.groupSize, inp.up.groupSize == inp.down.groupSize,
               inp.up.bits == 4 || inp.up.bits == 8,
               inp.up.groupSize == 32 || inp.up.groupSize == 64,
-              let upB = inp.up.biases, let gateB = inp.gate.biases, let downB = inp.down.biases,
-              inp.up.scales.dtype == inp.gate.scales.dtype, inp.up.scales.dtype == inp.down.scales.dtype,
-              supported.contains(inp.up.scales.dtype),
-              upB.dtype == inp.up.scales.dtype, gateB.dtype == inp.up.scales.dtype, downB.dtype == inp.up.scales.dtype
+              let upW = uP["weight"], let upS = uP["scales"], let upB = uP["biases"],
+              let gateW = gP["weight"], let gateS = gP["scales"], let gateB = gP["biases"],
+              let downW = dP["weight"], let downS = dP["scales"], let downB = dP["biases"],
+              upS.dtype == gateS.dtype, upS.dtype == downS.dtype, supported.contains(upS.dtype),
+              upB.dtype == upS.dtype, gateB.dtype == upS.dtype, downB.dtype == upS.dtype
         else { return nil }
         let modelDim = inp.x.dim(-1)
         let batch = inp.x.size / max(1, modelDim)
         let numExperts = inp.routerWeight.dim(0)
-        let hiddenDim = inp.up.scales.dim(1)
+        let hiddenDim = upS.dim(1)
         let elemsPerWord = 32 / inp.up.bits
         guard fitsThreadgroupLimits(
             batch: batch, modelDim: modelDim, hiddenDim: hiddenDim, numExperts: numExperts, topK: inp.topK
         ),
               modelDim.isMultiple(of: inp.up.groupSize), hiddenDim.isMultiple(of: inp.up.groupSize),
               inp.routerWeight.shape == [numExperts, modelDim],
-              inp.up.weight.shape == [numExperts, hiddenDim, modelDim / elemsPerWord],
-              inp.gate.weight.shape == [numExperts, hiddenDim, modelDim / elemsPerWord],
-              inp.down.weight.shape == [numExperts, modelDim, hiddenDim / elemsPerWord]
+              upW.shape == [numExperts, hiddenDim, modelDim / elemsPerWord],
+              gateW.shape == [numExperts, hiddenDim, modelDim / elemsPerWord],
+              downW.shape == [numExperts, modelDim, hiddenDim / elemsPerWord]
         else { return nil }
-        return (batch, modelDim, hiddenDim, numExperts)
+        return Qwen4QAffineResolved(
+            batch: batch, modelDim: modelDim, hiddenDim: hiddenDim, numExperts: numExperts,
+            upW: upW, upS: upS, upB: upB,
+            gateW: gateW, gateS: gateS, gateB: gateB,
+            downW: downW, downS: downS, downB: downB
+        )
     }
 
     package static func runQAffine(_ inp: Qwen4MegaMoEQAffineInputs) -> MLXArray? {
-        guard let s = validatedQAffineShapes(inp),
-              let upB = inp.up.biases, let gateB = inp.gate.biases, let downB = inp.down.biases
-        else { return nil }
-        let hasShared = inp.sharedOut != nil && inp.sharedOut!.size == s.batch * s.modelDim && inp.sharedOut!.dtype == inp.x.dtype
-        let hasShGate = hasShared && inp.sharedGate != nil && inp.sharedGate!.size == s.batch && supported.contains(inp.sharedGate!.dtype)
+        guard let r = resolvedQAffine(inp) else { return nil }
+        let hasShared = inp.sharedOut != nil
+        if let so = inp.sharedOut {
+            guard so.size == r.batch * r.modelDim, supported.contains(so.dtype) else { return nil }
+        }
+        let hasShGate = hasShared && inp.sharedGate != nil
+        if hasShGate, let sg = inp.sharedGate {
+            guard sg.size == r.batch, supported.contains(sg.dtype) else { return nil }
+        }
         let dummyT = MLXArray.zeros([8], dtype: inp.x.dtype)
         let params = MLXArray([
-            UInt32(s.batch), UInt32(s.modelDim), UInt32(s.hiddenDim), UInt32(s.numExperts),
+            UInt32(r.batch), UInt32(r.modelDim), UInt32(r.hiddenDim), UInt32(r.numExperts),
             UInt32(inp.topK), UInt32(inp.normTopkProb ? 1 : 0),
             UInt32(hasShared ? 1 : 0), UInt32(hasShGate ? 1 : 0),
             0, 0, 0, 0,
         ])
         let out = qwen4UzuMegaMoEQAffineKernel(
             [
-                contiguous(inp.x.reshaped(s.batch, s.modelDim)),
+                contiguous(inp.x.reshaped(r.batch, r.modelDim)),
                 contiguous(inp.routerWeight),
-                contiguous(inp.up.weight), contiguous(inp.up.scales), contiguous(upB),
-                contiguous(inp.gate.weight), contiguous(inp.gate.scales), contiguous(gateB),
-                contiguous(inp.down.weight), contiguous(inp.down.scales), contiguous(downB),
-                hasShared ? contiguous(inp.sharedOut!.reshaped(s.batch, s.modelDim)) : dummyT,
-                hasShGate ? contiguous(inp.sharedGate!.reshaped(s.batch)) : dummyT,
+                contiguous(r.upW), contiguous(r.upS), contiguous(r.upB),
+                contiguous(r.gateW), contiguous(r.gateS), contiguous(r.gateB),
+                contiguous(r.downW), contiguous(r.downS), contiguous(r.downB),
+                hasShared ? contiguous(inp.sharedOut!.reshaped(r.batch, r.modelDim)) : dummyT,
+                hasShGate ? contiguous(inp.sharedGate!.reshaped(r.batch)) : dummyT,
                 params,
             ],
             template: [
                 ("T", inp.x.dtype),
-                ("TS", inp.up.scales.dtype),
+                ("TS", r.upS.dtype),
                 ("TSG", hasShGate ? inp.sharedGate!.dtype : inp.x.dtype),
                 ("BITS", inp.up.bits),
                 ("GS", inp.up.groupSize),
             ],
-            grid: (32, 8, s.batch),
+            grid: (32, 8, r.batch),
             threadGroup: (32, 8, 1),
-            outputShapes: [[s.batch, s.modelDim]],
+            outputShapes: [[r.batch, r.modelDim]],
             outputDTypes: [inp.x.dtype]
         )[0]
         return out.reshaped(inp.x.shape)

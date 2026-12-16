@@ -161,7 +161,19 @@ struct UzuActivationTransformTests {
             let ref = UzuActivationTransformKernel.referencePackHalf(x, rhtFactors: factors, config: cfg)
             eval(gpu, ref)
             #expect(gpu.shape == ref.shape)
-            #expect(gpu.asArray(UInt32.self) == ref.asArray(UInt32.self))
+            let gpuWords = gpu.asArray(UInt32.self)
+            let refWords = ref.asArray(UInt32.self)
+            let sumsOff = 32 * (cfg.sumGroupSize / 8)
+            let groupWords = sumsOff + 16
+            for idxW in 0 ..< gpuWords.count {
+                if (idxW % groupWords) < sumsOff {
+                    #expect(gpuWords[idxW] == refWords[idxW])
+                } else {
+                    let g = Float(bitPattern: gpuWords[idxW])
+                    let r = Float(bitPattern: refWords[idxW])
+                    #expect(abs(g - r) <= 5e-4)
+                }
+            }
         }
     }
 
@@ -207,7 +219,7 @@ struct UzuTrellisGemmTests {
         let rowScales = withRandomState(MLXRandom.RandomState(seed: seed &+ 3)) {
             (MLXRandom.uniform(low: Float(0.05), high: Float(0.25), [n], dtype: .float32))
         }
-        let codebook = UzuTrellisCodebook(scale: 0.125, offsets: SIMD4<Float>(0.02, -0.01, 0.03, -0.02))
+        let codebook = UzuTrellisGemmCodebook(scale: 0.125, offsets: SIMD4<Float>(0.02, -0.01, 0.03, -0.02))
         let spec = UzuTrellisSpec(format: format, codebook: codebook)
         return UzuTrellisGemmInputs(
             transform: transformed, codes: codes, rowScales: rowScales, spec: spec

@@ -356,10 +356,13 @@ extension UzuWeightMatrixSpec {
             tb.isEmpty ? 2.0 : Double(tb.reduce(0, +)) / Double(tb.count * max(1, vw))
         case .hybrid(let q, _, _): q.estimatedBPW
         case .interleavedRows(let q, let dt): q?.estimatedBPW ?? Double(dt.byteWidth * 8)
-        case .outputStack(let parts, _):
-            let total = parts.reduce(0) { $0 + max(1, $1.rows) }
-            let weighted = parts.reduce(0.0) { $0 + Double(max(1, $1.rows)) * $1.spec.estimatedBPW }
-            return total > 0 ? weighted / Double(total) : 4.0
+        case .outputStack(let parts, _): Self.outputStackBPW(parts)
         }
+    }
+
+    private static func outputStackBPW(_ parts: [UzuOutputStackPart]) -> Double {
+        let total = parts.reduce(0) { $0 + max(1, $1.rows) }
+        let weighted = parts.reduce(0.0) { $0 + Double(max(1, $1.rows)) * $1.spec.estimatedBPW }
+        return total > 0 ? weighted / Double(total) : 4.0
     }
 }

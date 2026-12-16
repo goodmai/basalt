@@ -46,7 +46,7 @@ enum UzuSplitKVAttentionMSL {
         constant uint UZU_INVALID_POS = 0x7FFFFFFFu;
 
         inline uint uzu_oldest_visible(uint prefix_len, uint query_pos, uint behind, bool is_sliding) {
-            return is_sliding ? (prefix_len - behind + query_pos) : 0u;
+            return is_sliding ? (metal::max(prefix_len + query_pos, behind) - behind) : 0u;
         }
 
         inline uint uzu_tile_oldest_visible(uint prefix_len, uint first_query, uint behind, bool is_sliding) {
@@ -293,7 +293,8 @@ enum UzuSplitKVAttentionMSL {
                 for (uint i = 0u; i < KEYS_PER_LANE; ++i) {
                     const uint key = first_key + key_row + i * KEY_ROWS;
                     const bool in_trie = !(IS_TRIE && IS_CAUSAL) || (q_pos[q] >= trie_first[i] && q_pos[q] <= trie_last[i]);
-                    const bool vis = (key < k_len) && uzu_window_sees(oldest_vis[q], key_positions[i], win_span) && in_trie;
+                    const bool causal_ok = (!IS_CAUSAL || IS_TRIE) || (key_positions[i] <= (prefix_len + q_pos[q]));
+                    const bool vis = (key < k_len) && causal_ok && uzu_window_sees(oldest_vis[q], key_positions[i], win_span) && in_trie;
                     const uint sc_idx = vis ? uzu_kv_scale_index(key, kv_head, uint(NUM_KV_HEADS), 0u) : 0u;
                     scores[q][i] = vis ? (scores[q][i] * q_scale[q] * basalt_load_f32(key_scales, ulong(sc_idx))) : -INFINITY;
                     v_scale[i] = vis ? basalt_load_f32(value_scales, ulong(sc_idx)) : 0.0f;

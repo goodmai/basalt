@@ -213,12 +213,12 @@ extension D4S4MathCore {
             groupMax[g] = localMax
             rowAbsMax = max(rowAbsMax, localMax)
         }
-        let rowScale = max(rowAbsMax / 2.25, 1e-6)
+        let rowScale = max(rowAbsMax / 2.0, 1e-6)
         ws.rowScales[row] = rowScale
         let codeRowStart = row * (columns / D4S4Constants.valuesPerCode)
         let ladderRowStart = row * (groupsPerRow / 2)
         for g in 0 ..< groupsPerRow {
-            let targetRatio = groupMax[g] / (2.25 * rowScale)
+            let targetRatio = groupMax[g] / (2.0 * rowScale)
             let ladderIdx = bestLadderIndex(targetRatio: targetRatio, ladder: ws.ladder)
             if (g & 1) == 0 {
                 ws.ladderIndices[ladderRowStart + (g >> 1)] = UInt8(ladderIdx & 0x0F)

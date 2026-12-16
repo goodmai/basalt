@@ -344,7 +344,8 @@ enum UzuSplitKVAttentionMatrixMSL {
                             key_pos = prefix_len + basalt_load_u32(trie, nb + 2ul);
                         }
                     }
-                    vis = uzu_window_sees(oldest_vis, key_pos, win_span) && in_trie;
+                    const bool causal_ok = (!IS_CAUSAL || IS_TRIE) || (key_pos <= (prefix_len + q_height));
+                    vis = causal_ok && uzu_window_sees(oldest_vis, key_pos, win_span) && in_trie;
                 }
                 const float sc = vis ? (dot_sum * q_scale_lane * tg_key_scales[col]) : -INFINITY;
                 sc_vec[j] = sc;

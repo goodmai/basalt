@@ -287,6 +287,7 @@ package enum UzuSplitKVAttentionKernel {
         let groups = (totalRows + 4 * queriesPerSG - 1) / (4 * queriesPerSG)
         let (oStrideH, oStrideQ) = outputStrides(for: params)
         let dummy = makeVectorDummies(inputs: inputs, params: params, oStrideH: oStrideH, oStrideQ: oStrideQ, numSplits: numSplits)
+        let partialDType: DType = inputs.outputDType == .float32 ? .float32 : .bfloat16
         let outputs = vectorKernel(
             [
                 inputs.qCodes, inputs.qScales, inputs.kCodes, inputs.kScales,
@@ -301,7 +302,7 @@ package enum UzuSplitKVAttentionKernel {
                 [numSplits, params.numKVHeads, groupedRows],
                 [numSplits, params.numKVHeads, groupedRows],
             ],
-            outputDTypes: [.bfloat16, .float32, .float32]
+            outputDTypes: [partialDType, .float32, .float32]
         )
         return UzuSplitKVPartials(values: outputs[0], maxs: outputs[1], sums: outputs[2])
     }

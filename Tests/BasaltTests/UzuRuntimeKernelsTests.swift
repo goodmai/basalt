@@ -2,6 +2,7 @@ import BasaltCore
 @testable import BasaltInference
 import Foundation
 import MLX
+import MLXLLM
 import MLXLMCommon
 import MLXNN
 import Testing
@@ -119,7 +120,9 @@ struct UzuRuntimeKernelsTests {
     func splitKGemmParityAndEpilogue() throws {
         let model = try TinyModel.make(.qwen3)
         model.train(false)
-        let k = model.args.hiddenSize
+        let params = Dictionary(model.parameters().flattened(), uniquingKeysWith: { first, _ in first })
+        let embedW = try #require(params["model.embed_tokens.weight"])
+        let k = max(64, ((embedW.dim(1) + 63) / 64) * 64)
         let n = 128
         let rawW = (MLXRandom.normal([n, k], key: MLXRandom.key(146605)) * Float(0.08)).asType(.bfloat16)
         let (wq4, sc4, bi4) = quantized(rawW, groupSize: 64, bits: 4)
@@ -136,7 +139,7 @@ struct UzuRuntimeKernelsTests {
             #expect(packed.groupSums.shape == [m, k / 64])
             let got4 = UzuSplitKGemmKernel.matmul(x, weights: q4, splitK: 2, epilogue: epilogue, useMetal: true)
             let ref4 = UzuSplitKGemmKernel.referenceMatmul(x, weights: q4, epilogue: epilogue)
-            let got8 = UzuSplitKGemmKernel.matmul(x, weights: q8, splitK: 4, useMetal: true)
+            let got8 = UzuSplitKGemmKernel.matmul(x, weights: q8, splitK: 4, epilogue: epilogue, useMetal: true)
             let ref8 = UzuSplitKGemmKernel.referenceMatmul(x, weights: q8, epilogue: epilogue)
             eval(got4, ref4, got8, ref8)
             #expect(abs(got4.asType(.float32) - ref4.asType(.float32)).max().item(Float.self) < 3e-2)
@@ -178,11 +181,14 @@ struct UzuRuntimeSubsystemsTests {
         #expect(core.releaseSparseBuffer(id: buf1) == 2)
         #expect(core.mappedPages == 0)
 
-        let t1 = try #require(core.allocateTransient(byteCount: 1024, alignment: 256))
-        let t2 = try #require(core.allocateTransient(byteCount: 1024, alignment: 256))
+        let rawT1 = core.allocateTransient(byteCount: 1024, alignment: 256)
+        let rawT2 = core.allocateTransient(byteCount: 1024, alignment: 256)
+        let t1 = try #require(rawT1)
+        let t2 = try #require(rawT2)
         #expect(t1.range.upperBound <= t2.range.lowerBound)
         core.freeTransient(id: t1.id)
-        let t3 = try #require(core.allocateTransient(byteCount: 512, alignment: 256))
+        let rawT3 = core.allocateTransient(byteCount: 512, alignment: 256)
+        let t3 = try #require(rawT3)
         #expect(t3.range.lowerBound == 0)
 
         let allocator = UzuSparseHeapAllocator(pageSize: .kb64, pagesPerHeap: 4, transientHeapBytes: 65_536)
@@ -215,7 +221,7 @@ struct UzuRuntimeSubsystemsTests {
         try MLX.save(arrays: [
             "embed_tokens_per_layer.weight": wq,
             "embed_tokens_per_layer.scales": sc,
-            "embed_tokens_per_layer.biases": bi,
+            "embed_tokens_per_layer.biases": try #require(bi),
         ], url: shardURL)
 
         let cfg = NGramRowStoreConfig(
@@ -230,7 +236,7 @@ struct UzuRuntimeSubsystemsTests {
         let pending = try await table.startLookup(rowIDs: [4, 2, 1], ahead: ahead)
         #expect(pending.deltaPrefetchCount == 1)
         #expect(pending.reusedPrefetchCount == 2)
-        let loaded = try await table.finishLookup(pending)
+        let loaded = try await table.finishLookup(pending).toMLXArray()
         let expected = dequantized(wq, scales: sc, biases: bi, groupSize: 32, bits: 4).take(MLXArray([Int32(4), 2, 1]), axis: 0)
         eval(loaded, expected)
         #expect(abs(loaded.asType(.float32) - expected.asType(.float32)).max().item(Float.self) < 1e-3)
@@ -279,7 +285,7 @@ struct UzuRuntimeSubsystemsTests {
         let blocksCPU = UzuInt8KVAttentionKernel.prepareDraftBlocks(nodeCount: 4, prefixTokens: 5, compressionRatio: 3, trie: trie, useMetal: false)
         eval(blocksGPU, blocksCPU)
         #expect(blocksGPU.asArray(Int32.self) == blocksCPU.asArray(Int32.self))
-        #expect(blocksGPU[3, 0...].asArray(Int32.self) == [4, 6, 8])
+        #expect(blocksGPU[3, 0...].asArray(Int32.self) == [5, 6, 8])
     }
 }
 

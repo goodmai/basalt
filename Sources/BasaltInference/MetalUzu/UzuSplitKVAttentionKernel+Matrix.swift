@@ -92,7 +92,6 @@ extension UzuSplitKVAttentionKernel {
         let paddedRows = isSparse ? (gqa * params.qLen) : (queryTiles * blockRows)
         let splits = resolvedMatrixSplits(params: params, isSparse: isSparse)
         let isSplit = splits > 1
-        let outDType = isSplit ? DType.bfloat16 : inputs.outputDType
         let outs = dispatchMatrixKernel(
             inputs: inputs, params: params, queryTiles: queryTiles,
             paddedRows: paddedRows, splits: splits, compressionRatio: compressionRatio
@@ -118,7 +117,8 @@ extension UzuSplitKVAttentionKernel {
         let gqa = params.numQHeads / params.numKVHeads
         let (oStrideH, oStrideQ) = outputStrides(for: params)
         let gateStride = params.gateRowStride ?? (params.numQHeads * params.headDim)
-        let outDType = isSplit ? DType.bfloat16 : inputs.outputDType
+        let splitDType: DType = inputs.outputDType == .float32 ? .float32 : .bfloat16
+        let outDType = isSplit ? splitDType : inputs.outputDType
         let dummyT = MLXArray.zeros([8], dtype: outDType)
         let shapes = MLXArray([
             UInt32(params.qLen), UInt32(params.kLen), UInt32(params.qOffset), UInt32(gqa),
@@ -154,8 +154,9 @@ extension UzuSplitKVAttentionKernel {
         isSparse: Bool,
         isSplit: Bool
     ) -> [(String, any KernelTemplateArg)] {
-        [
-            ("T", isSplit ? DType.bfloat16 : inputs.outputDType),
+        let splitDType: DType = inputs.outputDType == .float32 ? .float32 : .bfloat16
+        return [
+            ("T", isSplit ? splitDType : inputs.outputDType),
             ("HEAD_DIM", params.headDim),
             ("NUM_KV_HEADS", params.numKVHeads),
             ("IS_SPARSE", isSparse),
