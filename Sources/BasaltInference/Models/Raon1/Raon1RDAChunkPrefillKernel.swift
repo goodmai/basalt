@@ -3,10 +3,15 @@ import MLX
 
 package enum Raon1RDAChunkPrefillKernel {
     package static let disableEnvKey = "BASALT_DISABLE_RAON1_RDA_CHUNK_PREFILL"
+    package static let enableWYEnvKey = "BASALT_ENABLE_RAON1_RDA_WY_PREFILL"
     package static let chunkSize = 16
 
     package static var isDisabled: Bool {
         ProcessInfo.processInfo.environment[disableEnvKey] == "1"
+    }
+
+    package static var isWYEnabled: Bool {
+        ProcessInfo.processInfo.environment[enableWYEnvKey] == "1"
     }
 
     private static let wyChunkKernel = MLXFast.metalKernel(
@@ -33,6 +38,9 @@ package enum Raon1RDAChunkPrefillKernel {
         }
         let (batch, steps, hk, dk) = (inputs.q.dim(0), inputs.q.dim(1), inputs.q.dim(2), inputs.q.dim(3))
         let hv = inputs.v.dim(2)
+        guard isWYEnabled || dk != 128 else {
+            return false
+        }
         return steps >= chunkSize
             && dk <= 128
             && dk.isMultiple(of: 32)
