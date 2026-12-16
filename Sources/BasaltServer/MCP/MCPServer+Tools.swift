@@ -357,6 +357,10 @@ extension MCPServer {
         case decontaminateCorpus = "decontaminate_corpus"
         case researchVaultEval = "research_vault_eval"
         case dataValuation = "data_valuation"
+        case rustVerifyOnline = "rust_verify_online"
+        case formalVerifyLean = "formal_verify_lean"
+        case formalVerifyStainless = "formal_verify_stainless"
+        case auditVerifyContract = "audit_verify_contract"
     }
 
     static func extraDiagnosticTool(_ name: String) -> ExtraDiagnosticTool? {
@@ -367,7 +371,25 @@ extension MCPServer {
         if let result = try await runAttributionExtraDiagnostic(tool, args: args) {
             return result
         }
+        if let result = try await runFormalVerificationDiagnostic(tool, args: args) {
+            return result
+        }
         return try await runControlExtraDiagnostic(tool, args: args)
+    }
+
+    private func runFormalVerificationDiagnostic(_ tool: ExtraDiagnosticTool, args: [String: Any]?) async throws(MCPFailure) -> ToolResult? {
+        switch tool {
+        case .rustVerifyOnline:
+            try await runFormalVerificationTool(.rustVerifyOnline, args: args)
+        case .formalVerifyLean:
+            try await runFormalVerificationTool(.formalVerifyLean, args: args)
+        case .formalVerifyStainless:
+            try await runFormalVerificationTool(.formalVerifyStainless, args: args)
+        case .auditVerifyContract:
+            try await runFormalVerificationTool(.auditVerifyContract, args: args)
+        default:
+            nil
+        }
     }
 
     private func runAttributionExtraDiagnostic(_ tool: ExtraDiagnosticTool, args: [String: Any]?) async throws(MCPFailure) -> ToolResult? {
@@ -404,7 +426,9 @@ extension MCPServer {
         default: throw .methodNotFound("Unknown tool: \(tool.rawValue)")
         }
     }
+}
 
+extension MCPServer {
     private func phasorProbe(_ args: [String: Any]?) async throws(MCPFailure) -> ToolResult {
         let request = try PhasorProbeRequest(mcp: args)
         do throws(BasaltError) {

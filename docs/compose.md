@@ -198,6 +198,8 @@ pipeline:
 
 Bundled 4-stage `FLUX.3` presets (`basalt compose up <preset>`): `flux3-16gb-fast`, `flux3-24gb-balanced`, `flux3-36gb-moe-vision`, `flux3-64gb-studio-base`, and `flux3-128gb-reference`.
 
+Bundled `v0.21` refreshed presets (`basalt compose up <preset>`): `16gb-lamq-turbo4-fast`, `24gb-photon-16x-ultrafast`, `24gb-photon-gemma4-speculative`, `24gb-gigachat4-dflash2-sieve`, `24gb-qwen3-coder-next-audit`, `48gb-qwen3-coder-next-4bit`, and `24gb-video-ltx25-diff4diff`.
+
 ### Version 2: variables and profiles
 `version: 2` adds two blocks, so that one file serves several Macs. A version 1 file keeps working; using either block in it is refused with "needs version: 2".
 

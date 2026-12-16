@@ -44,8 +44,12 @@ struct ComposeProfilesMatrixTests {
         let bundledKeys = ComposeFile.bundled.keys.sorted()
         #expect(ComposeProfileCatalog.flux3Combinations.count == 5)
         #expect(ComposeProfileCatalog.videoCombinations.count == 5)
-        #expect(ComposeProfileCatalog.v22Specialists.count == 32)
+        #expect(ComposeProfileCatalog.v22Specialists.count == 39)
         #expect(bundledKeys.count == 117 + 3 * 13 + 3 + 5 + 5 + ComposeProfileCatalog.v22Specialists.count)
+        for v23 in ComposeProfileCatalog.v23RefreshSpecialists {
+            let resolved = try #require(ComposeProfileCatalog.resolve(id: v23.id))
+            #expect(resolved.primaryModel == v23.primaryModel)
+        }
         for key in bundledKeys {
             let spec = try ComposeFile.load(key)
             #expect(spec.issues.isEmpty, "Bundled profile \(key) had issues: \(spec.issues)")

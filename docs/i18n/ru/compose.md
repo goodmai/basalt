@@ -198,6 +198,8 @@ pipeline:
 
 Встроенные 4-стадийные пресеты `FLUX.3` (`basalt compose up <preset>`): `flux3-16gb-fast`, `flux3-24gb-balanced`, `flux3-36gb-moe-vision`, `flux3-64gb-studio-base` и `flux3-128gb-reference`.
 
+Обновлённые пресеты `v0.21` (`basalt compose up <preset>`): `16gb-lamq-turbo4-fast`, `24gb-photon-16x-ultrafast`, `24gb-photon-gemma4-speculative`, `24gb-gigachat4-dflash2-sieve`, `24gb-qwen3-coder-next-audit`, `48gb-qwen3-coder-next-4bit` и `24gb-video-ltx25-diff4diff`.
+
 ### Версия 2: переменные и профили
 `version: 2` добавляет два блока, чтобы один файл обслуживал несколько Mac. Файл версии 1 продолжает работать; использование любого из этих блоков в нём отклоняется с ошибкой `"needs version: 2"`.
 
