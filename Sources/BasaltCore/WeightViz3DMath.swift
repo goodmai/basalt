@@ -298,3 +298,120 @@ public enum SmoothQuantGridMath: Sendable {
         )
     }
 }
+
+public enum PCA3DMath: Sendable {
+    public static func projectJoint(
+        foreground: [[Double]],
+        background: [[Double]]
+    ) -> (foreground: [[Double]], background: [[Double]]) {
+        let allRows = background + foreground
+        let dims = max(1, allRows.compactMap(\.count).min() ?? 1)
+        guard allRows.count >= 2 else {
+            return (
+                foreground.map { padOrTrim($0, to: 3) },
+                background.map { padOrTrim($0, to: 3) }
+            )
+        }
+        let centeredAll = centerRows(allRows, dims: dims)
+        let cov = covarianceMatrix(centeredAll, dims: dims)
+        let axes = extractTop3Axes(from: cov, dims: dims)
+        let mean = columnMean(allRows, dims: dims)
+        return (
+            projectRows(foreground, mean: mean, axes: axes, dims: dims),
+            projectRows(background, mean: mean, axes: axes, dims: dims)
+        )
+    }
+
+    private static func padOrTrim(_ row: [Double], to dims: Int) -> [Double] {
+        (0 ..< dims).map { row.indices.contains($0) ? row[$0] : 0.0 }
+    }
+
+    private static func columnMean(_ rows: [[Double]], dims: Int) -> [Double] {
+        let count = Double(max(1, rows.count))
+        return (0 ..< dims).map { d in
+            rows.reduce(0.0) { $0 + ($1.indices.contains(d) ? $1[d] : 0.0) } / count
+        }
+    }
+
+    private static func centerRows(_ rows: [[Double]], dims: Int) -> [[Double]] {
+        let mean = columnMean(rows, dims: dims)
+        return rows.map { row in (0 ..< dims).map { (row.indices.contains($0) ? row[$0] : 0.0) - mean[$0] } }
+    }
+
+    private static func covarianceMatrix(_ centered: [[Double]], dims: Int) -> [[Double]] {
+        let invN = 1.0 / Double(max(1, centered.count))
+        var cov = Array(repeating: Array(repeating: 0.0, count: dims), count: dims)
+        for row in centered {
+            for i in 0 ..< dims {
+                let xi = row[i]
+                for j in i ..< dims { cov[i][j] += xi * row[j] }
+            }
+        }
+        for i in 0 ..< dims {
+            for j in i ..< dims {
+                cov[i][j] *= invN
+                cov[j][i] = cov[i][j]
+            }
+        }
+        return cov
+    }
+
+    private static func extractTop3Axes(from covariance: [[Double]], dims: Int) -> [[Double]] {
+        var mat = covariance
+        var axes: [[Double]] = []
+        for component in 0 ..< 3 {
+            var v = (0 ..< dims).map { d in cos(Double((d + 1) * (component + 1)) * 0.73) }
+            orthogonalize(&v, against: axes)
+            v = normalizeVector(v, fallbackIndex: component % dims)
+            for _ in 0 ..< 30 {
+                var next = matVec(mat, v)
+                orthogonalize(&next, against: axes)
+                v = normalizeVector(next, fallbackIndex: component % dims)
+            }
+            let av = matVec(mat, v)
+            let lambda = max(0.0, dot(v, av))
+            for i in 0 ..< dims {
+                for j in 0 ..< dims { mat[i][j] -= lambda * v[i] * v[j] }
+            }
+            axes.append(v)
+        }
+        return axes
+    }
+
+    private static func projectRows(
+        _ rows: [[Double]],
+        mean: [Double],
+        axes: [[Double]],
+        dims: Int
+    ) -> [[Double]] {
+        rows.map { row in
+            let centered = (0 ..< dims).map { (row.indices.contains($0) ? row[$0] : 0.0) - mean[$0] }
+            return axes.map { dot(centered, $0) }
+        }
+    }
+
+    private static func orthogonalize(_ v: inout [Double], against basis: [[Double]]) {
+        for axis in basis {
+            let proj = dot(v, axis)
+            for i in v.indices { v[i] -= proj * axis[i] }
+        }
+    }
+
+    private static func normalizeVector(_ v: [Double], fallbackIndex: Int) -> [Double] {
+        let norm = v.reduce(0.0) { $0 + $1 * $1 }.squareRoot()
+        guard norm > 1e-12 else {
+            var unit = Array(repeating: 0.0, count: v.count)
+            if unit.indices.contains(fallbackIndex) { unit[fallbackIndex] = 1.0 }
+            return unit
+        }
+        return v.map { $0 / norm }
+    }
+
+    private static func matVec(_ mat: [[Double]], _ v: [Double]) -> [Double] {
+        mat.map { row in dot(row, v) }
+    }
+
+    private static func dot(_ a: [Double], _ b: [Double]) -> Double {
+        zip(a, b).reduce(0.0) { $0 + $1.0 * $1.1 }
+    }
+}
