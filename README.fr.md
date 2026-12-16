@@ -20,6 +20,8 @@
 
 📖 **Monographie 6 :** [Synthèse frontière de décembre 2026 — préremplissage sous-cubique, attention éparse, KV scellé et routage MoE sûr](docs/monograph/frontier-dec2026.fr.md) par Aleksei Boklag, en 12 langues ([toutes](docs/monograph/README.md)) · liste de contrôle [#1329](https://github.com/goodmai/basalt/issues/1329)
 
+📖 **Monographie 7 :** [Visualisation 3D et projections des espaces de poids et architectures MoE (2000–2027)](docs/monograph/weight-viz-3d.en.md) par Aleksei Boklag, en EN et RU ([toutes](docs/monograph/README.md)) · liste de contrôle [#1429](https://github.com/goodmai/basalt/issues/1429)
+
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
 [![Release v0.21.0](https://img.shields.io/badge/release-v0.21.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.21.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)

@@ -20,6 +20,8 @@
 
 📖 **Monografia 6:** [Muhtasari wa Mipaka ya Desemba 2026 — prefill chini ya kipimo cha mchemraba, umakini mwembamba, KV iliyofungwa na uelekezaji salama wa MoE](docs/monograph/frontier-dec2026.sw.md) na Aleksei Boklag, katika lugha 12 ([zote](docs/monograph/README.md)) · orodha hakiki [#1329](https://github.com/goodmai/basalt/issues/1329)
 
+📖 **Monografia 7:** [Taswira ya 3D na makadirio ya nafasi za uzito na miundo ya MoE (2000–2027)](docs/monograph/weight-viz-3d.en.md) na Aleksei Boklag, katika EN na RU ([zote](docs/monograph/README.md)) · orodha hakiki [#1429](https://github.com/goodmai/basalt/issues/1429)
+
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
 [![Release v0.21.0](https://img.shields.io/badge/release-v0.21.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.21.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)

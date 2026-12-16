@@ -20,6 +20,8 @@
 
 📖 **モノグラフ 6:** [2026 年 12 月フロンティアダイジェスト — サブキュービック・プリフィル、スパースアテンション、シール済み KV および安全な MoE ルーティング](docs/monograph/frontier-dec2026.ja.md)（Aleksei Boklag 著、12 言語対応（[一覧](docs/monograph/README.md)） · チェックリスト [#1329](https://github.com/goodmai/basalt/issues/1329)）
 
+📖 **モノグラフ 7:** [重み空間と MoE アーキテクチャの 3D 可視化と射影（2000–2027）](docs/monograph/weight-viz-3d.en.md)（Aleksei Boklag 著、EN・RU 対応（[一覧](docs/monograph/README.md)） · チェックリスト [#1429](https://github.com/goodmai/basalt/issues/1429)）
+
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
 [![Release v0.21.0](https://img.shields.io/badge/release-v0.21.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.21.0)
 [![CI Release](https://img.shields.io/badge/actions-release-0A84FF.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
