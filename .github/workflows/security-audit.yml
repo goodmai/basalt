@@ -16,6 +16,7 @@ jobs:
     name: Security & Dependency Audit
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: xcode-27
+    timeout-minutes: 20
     permissions:
       contents: read
     
@@ -57,8 +58,8 @@ jobs:
           swift --version >> security-report.md 2>&1 || true
           echo "" >> security-report.md
           echo "## Dependencies" >> security-report.md
-          swift package show-dependencies >> security-report.md 2>&1 \
-            || echo "(dependency tree unavailable: $(swift --version 2>&1 | head -1))" >> security-report.md
+          jq -r '.pins[] | "- \(.identity) (\(.location)) @ \(.state.version // .state.revision[0:12])"' Package.resolved >> security-report.md 2>&1 \
+            || echo "(Package.resolved unavailable)" >> security-report.md
           echo "" >> security-report.md
           echo "## Audit Output (source checks + OSV)" >> security-report.md
           # The audit step's output already holds the OSV results: no second round of queries.
@@ -70,6 +71,7 @@ jobs:
           fi
       
       - name: Generate Software Bill of Materials (SBOM)
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: |
           mkdir -p sboms
           swift package generate-sbom --sbom-spec cyclonedx --sbom-spec spdx --sbom-output-dir sboms || true

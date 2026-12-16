@@ -27,8 +27,8 @@
 [![CI Release](https://img.shields.io/badge/actions-release-0A84FF.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Security Audit](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
-[![Models on HF](https://img.shields.io/badge/%F0%9F%A4%97%20Models-goodmai%20%2865%2B%29-black.svg)](https://huggingface.co/collections/goodmai/basalt-inference-and-quantization-stack-6af94bed95c64cce97e188fc)
-[![mlx-community LLM/VLM loadable](https://img.shields.io/badge/mlx--community%20LLM%2FVLM-82%25%20loadable-0A84FF.svg)](scripts/hf_model_coverage.swift)
+[![Models on HF](https://img.shields.io/badge/%F0%9F%A4%97%20Models-goodmai%20%2895%2B%29-black.svg)](https://huggingface.co/collections/goodmai/basalt-inference-and-quantization-stack-6af94bed95c64cce97e188fc)
+[![mlx-community LLM/VLM loadable](https://img.shields.io/badge/mlx--community%20LLM%2FVLM-84%25%20loadable-0A84FF.svg)](scripts/hf_model_coverage.swift)
 [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6%20Run%20with%20Basalt-1--click-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?lang=en)
 
 [![Platform](https://img.shields.io/badge/platform-macOS%2027%2B%20%C2%B7%20Apple%20Silicon-black.svg)](docs/install.md#requirements)
@@ -70,7 +70,8 @@
 - **ユニバーサル制御トークン、LTX-2.5 視覚パリティ、CSA+HCA/PhaseKV、実重み音声/Omni & Linear-SSM、SwiGLU インプラントおよびモジュラーエキスパートライフサイクル（[#1311](https://github.com/goodmai/basalt/issues/1311)、[#1254](https://github.com/goodmai/basalt/issues/1254)、[#1294](https://github.com/goodmai/basalt/issues/1294)、[#1298](https://github.com/goodmai/basalt/issues/1298)、[#1296](https://github.com/goodmai/basalt/issues/1296)、[#1293](https://github.com/goodmai/basalt/issues/1293)、[#1302](https://github.com/goodmai/basalt/issues/1302)、[#1328](https://github.com/goodmai/basalt/issues/1328)、[#1341](https://github.com/goodmai/basalt/pull/1341)）。** トークナイザーの Day-0 自動検出、LTX-2.5 の 7 つの視覚/3D-VAE パリティバグ修正、ICLR 2027 BF16 FlashAttn バックワードおよびチャネル単位 FP8/MXFP8 `#546`、F5-TTS/CosyVoice3/Moshi/Omni、RetNet/xLSTM/TTT/Titans/LaCT/Mamba-3/GDN-2 の実重みパリティ、SwiGLU 条件付きニューロンインプラント、**11 言語対応の 6 本の研究モノグラフ（ポルトガル語・韓国語を含む）**、および **12 ロケール README**。
 - **TS Solver v3 マルチゲーム拡張（Lichess Blitz レーティング `1919`、10 面チェス/ドラフツ/ナルデおよび `TS-23` リプレイ自動学習、[#1318](https://github.com/goodmai/basalt/issues/1318)、[#1319](https://github.com/goodmai/basalt/issues/1319)、[#1323](https://github.com/goodmai/basalt/issues/1323)、[#1330](https://github.com/goodmai/basalt/issues/1330)）。** `TS-20` `rsLoRA` DoRA ゼロオーバーヘッドマージ（Elo 1754 まで勝率 `100%`、10 面同時対局）、ショート＆ロング・ナルデ（`BackgammonNardeEnv` + 21 出目 Expectiminimax + 10 面）、および自律型 Lichess リプレイ DAgger 再ラベリング + 3 層 `SPRTShadowGate`。
 
----|---|---|
+| モデル | アーキテクチャ | 基準 |
+|---|---|---|
 | [`mlx-community/gemma-4-26B-A4B-it-qat-4bit`](https://huggingface.co/mlx-community/gemma-4-26B-A4B-it-qat-4bit) | スライディングウィンドウ + フルアテンション、MoE | [golden](Tests/BasaltTests/Fixtures/golden/mlx-community--gemma-4-26B-A4B-it-qat-4bit.json) |
 | [`lukaskremla/Qwen3.8-27B-3bit-MLX-TextOnly`](https://huggingface.co/lukaskremla/Qwen3.8-27B-3bit-MLX-TextOnly) | ハイブリッド線形/フルアテンション、デンス | [golden](Tests/BasaltTests/Fixtures/golden/lukaskremla--Qwen3.8-27B-3bit-MLX-TextOnly.json) |
 | [`LiquidAI/LFM2.5-24B-A2B-MLX-4bit`](https://huggingface.co/LiquidAI/LFM2.5-24B-A2B-MLX-4bit) | ハイブリッド畳み込み + アテンション、MoE | [golden](Tests/BasaltTests/Fixtures/golden/LiquidAI--LFM2.5-24B-A2B-MLX-4bit.json) |

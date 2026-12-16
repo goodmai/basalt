@@ -27,8 +27,8 @@
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Security Audit](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
-[![Models on HF](https://img.shields.io/badge/%F0%9F%A4%97%20Models-goodmai%20%2865%2B%29-black.svg)](https://huggingface.co/collections/goodmai/basalt-inference-and-quantization-stack-6af94bed95c64cce97e188fc)
-[![mlx-community LLM/VLM loadable](https://img.shields.io/badge/mlx--community%20LLM%2FVLM-82%25%20loadable-0A84FF.svg)](scripts/hf_model_coverage.swift)
+[![Models on HF](https://img.shields.io/badge/%F0%9F%A4%97%20Models-goodmai%20%2895%2B%29-black.svg)](https://huggingface.co/collections/goodmai/basalt-inference-and-quantization-stack-6af94bed95c64cce97e188fc)
+[![mlx-community LLM/VLM loadable](https://img.shields.io/badge/mlx--community%20LLM%2FVLM-84%25%20loadable-0A84FF.svg)](scripts/hf_model_coverage.swift)
 [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6%20Run%20with%20Basalt-1--click-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?lang=en)
 
 [![Platform](https://img.shields.io/badge/platform-macOS%2027%2B%20%C2%B7%20Apple%20Silicon-black.svg)](docs/install.md#requirements)
@@ -70,14 +70,15 @@
 - **Tokeni za Udhibiti za Ulimwengu Wote, Usawa wa Kuona wa LTX-2.5, CSA+HCA/PhaseKV, Hotuba/Omni ya Uzito Halisi na Linear-SSM, Upandikizaji wa SwiGLU na Mzunguko wa Maisha wa Mtaalamu wa Kawaida ([#1311](https://github.com/goodmai/basalt/issues/1311), [#1254](https://github.com/goodmai/basalt/issues/1254), [#1294](https://github.com/goodmai/basalt/issues/1294), [#1298](https://github.com/goodmai/basalt/issues/1298), [#1296](https://github.com/goodmai/basalt/issues/1296), [#1293](https://github.com/goodmai/basalt/issues/1293), [#1302](https://github.com/goodmai/basalt/issues/1302), [#1328](https://github.com/goodmai/basalt/issues/1328), [#1341](https://github.com/goodmai/basalt/pull/1341)).** Ugunduzi wa kiotomatiki wa tokenizer siku ya 0, marekebisho ya hitilafu 7 za usawa wa kuona/3D-VAE za LTX-2.5, ICLR 2027 BF16 FlashAttn backward na FP8/MXFP8 ya kila chaneli `#546`, F5-TTS/CosyVoice3/Moshi/Omni, usawa wa uzito halisi wa RetNet/xLSTM/TTT/Titans/LaCT/Mamba-3/GDN-2, upandikizaji wa neva wenye masharti wa SwiGLU, **monografia 6 za utafiti katika lugha 11 (ikijumuisha Kireno na Kikorea)**, na **README katika lugha 12**.
 - **Upanuzi wa Michezo Mingi wa TS Solver v3 (`1919` Iliyokadiriwa Lichess Blitz, Bodi 10 za Chess/Draughts/Narde na `TS-23` Mafunzo ya Kiotomatiki ya Marudio, [#1318](https://github.com/goodmai/basalt/issues/1318), [#1319](https://github.com/goodmai/basalt/issues/1319), [#1323](https://github.com/goodmai/basalt/issues/1323), [#1330](https://github.com/goodmai/basalt/issues/1330)).** Uunganishaji bila mzigo wa ziada wa `TS-20` `rsLoRA` DoRA (`100%` ushindi hadi Elo 1754, mchezo wa bodi 10 kwa wakati mmoja), Narde Fupi na Ndefu (`BackgammonNardeEnv` + Expectiminimax ya kete-21 + bodi 10), na uwekaji lebo upya wa DAgger wa marudio ya Lichess unaojitegemea + `SPRTShadowGate` ya ngazi 3.
 
----|---|---|
+| Modeli | Muundo | Kiwango |
+|---|---|---|
 | [`mlx-community/gemma-4-26B-A4B-it-qat-4bit`](https://huggingface.co/mlx-community/gemma-4-26B-A4B-it-qat-4bit) | umakini wa dirisha-la-kuteleza + kamili, MoE | [golden](Tests/BasaltTests/Fixtures/golden/mlx-community--gemma-4-26B-A4B-it-qat-4bit.json) |
 | [`lukaskremla/Qwen3.8-27B-3bit-MLX-TextOnly`](https://huggingface.co/lukaskremla/Qwen3.8-27B-3bit-MLX-TextOnly) | umakini mseto wa mstari/kamili, mnene | [golden](Tests/BasaltTests/Fixtures/golden/lukaskremla--Qwen3.8-27B-3bit-MLX-TextOnly.json) |
 | [`LiquidAI/LFM2.5-24B-A2B-MLX-4bit`](https://huggingface.co/LiquidAI/LFM2.5-24B-A2B-MLX-4bit) | mseto wa conv + umakini, MoE | [golden](Tests/BasaltTests/Fixtures/golden/LiquidAI--LFM2.5-24B-A2B-MLX-4bit.json) |
 | [`KRAFTON/Raon-1-nano-mlx`](https://huggingface.co/KRAFTON/Raon-1-nano-mlx) | Mseto wa RDA + NoPE Gated MLA + Helmert mHC + PLE v2, mnene | [golden](Tests/BasaltTests/Fixtures/golden/KRAFTON--Raon-1-nano-mlx.json) |
 | [`KRAFTON/Raon-1-mini-mlx`](https://huggingface.co/KRAFTON/Raon-1-mini-mlx) | Mseto wa RDA + NoPE Gated MLA + Helmert mHC + SiTU, MoE (wataalamu 128, top-6) | [golden](Tests/BasaltTests/Fixtures/golden/KRAFTON--Raon-1-mini-mlx.json) |
 
-### Uzinduzi kwa kubofya mara moja (`Run with Basalt` · vifurushi 65+ vilivyothibitishwa kwenye [`huggingface.co/goodmai`](https://huggingface.co/collections/goodmai/basalt-inference-and-quantization-stack-6af94bed95c64cce97e188fc))
+### Uzinduzi kwa kubofya mara moja (`Run with Basalt` · vifurushi 95+ vilivyothibitishwa kwenye [`huggingface.co/goodmai`](https://huggingface.co/collections/goodmai/basalt-inference-and-quantization-stack-6af94bed95c64cce97e188fc))
 
 Kila kadi ya modeli ina kitufe cha **Run with Basalt** ([`goodmai-run-with-basalt.static.hf.space`](https://goodmai-run-with-basalt.static.hf.space/?lang=en)) kinachofungua `Basalt.app` kupitia `basalt://run?model=...` au kuchapisha amri halisi ya CLI:
 

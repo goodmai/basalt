@@ -27,8 +27,8 @@
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Security Audit](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
-[![Models on HF](https://img.shields.io/badge/%F0%9F%A4%97%20Models-goodmai%20%2865%2B%29-black.svg)](https://huggingface.co/collections/goodmai/basalt-inference-and-quantization-stack-6af94bed95c64cce97e188fc)
-[![mlx-community LLM/VLM loadable](https://img.shields.io/badge/mlx--community%20LLM%2FVLM-82%25%20loadable-0A84FF.svg)](scripts/hf_model_coverage.swift)
+[![Models on HF](https://img.shields.io/badge/%F0%9F%A4%97%20Models-goodmai%20%2895%2B%29-black.svg)](https://huggingface.co/collections/goodmai/basalt-inference-and-quantization-stack-6af94bed95c64cce97e188fc)
+[![mlx-community LLM/VLM loadable](https://img.shields.io/badge/mlx--community%20LLM%2FVLM-84%25%20loadable-0A84FF.svg)](scripts/hf_model_coverage.swift)
 [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6%20Run%20with%20Basalt-1--click-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?lang=en)
 
 [![Platform](https://img.shields.io/badge/platform-macOS%2027%2B%20%C2%B7%20Apple%20Silicon-black.svg)](docs/install.md#requirements)
@@ -70,7 +70,8 @@
 - **범용 제어 토큰, LTX-2.5 시각적 패리티, CSA+HCA/PhaseKV, 실가중치 음성/옴니 및 Linear-SSM, SwiGLU 임플란트 및 모듈형 전문가 수명 주기 ([#1311](https://github.com/goodmai/basalt/issues/1311), [#1254](https://github.com/goodmai/basalt/issues/1254), [#1294](https://github.com/goodmai/basalt/issues/1294), [#1298](https://github.com/goodmai/basalt/issues/1298), [#1296](https://github.com/goodmai/basalt/issues/1296), [#1293](https://github.com/goodmai/basalt/issues/1293), [#1302](https://github.com/goodmai/basalt/issues/1302), [#1328](https://github.com/goodmai/basalt/issues/1328), [#1341](https://github.com/goodmai/basalt/pull/1341)).** 데이제로(Day-0) 토크나이저 자동 탐색, LTX-2.5 7개 버그 시각/3D-VAE 패리티 수정, ICLR 2027 BF16 FlashAttn 역전파 및 채널별 FP8/MXFP8 `#546`, F5-TTS/CosyVoice3/Moshi/Omni, RetNet/xLSTM/TTT/Titans/LaCT/Mamba-3/GDN-2 실가중치 패리티, SwiGLU 조건부 뉴런 이식, **11개 언어로 된 6편의 연구 모노그래프(포르투갈어 및 한국어 포함)**, 그리고 **12개 로케일 README**.
 - **TS Solver v3 멀티 게임 확장 (`1919` 레이팅 Lichess 블리츠, 10보드 체스/체커/나르드 및 `TS-23` 리플레이 자동 학습, [#1318](https://github.com/goodmai/basalt/issues/1318), [#1319](https://github.com/goodmai/basalt/issues/1319), [#1323](https://github.com/goodmai/basalt/issues/1323), [#1330](https://github.com/goodmai/basalt/issues/1330)).** `TS-20` `rsLoRA` DoRA 제로 오버헤드 병합(1754 Elo까지 `100%` 승리, 10보드 동시 플레이), 쇼트 및 롱 나르드(`BackgammonNardeEnv` + 21-주사위 Expectiminimax + 10보드), 그리고 자율 Lichess 리플레이 DAgger 재라벨링 + 3계층 `SPRTShadowGate`.
 
----|---|---|
+| 모델 | 아키텍처 | 골든 |
+|---|---|---|
 | [`mlx-community/gemma-4-26B-A4B-it-qat-4bit`](https://huggingface.co/mlx-community/gemma-4-26B-A4B-it-qat-4bit) | 슬라이딩 윈도우 + 전체 어텐션, MoE | [golden](Tests/BasaltTests/Fixtures/golden/mlx-community--gemma-4-26B-A4B-it-qat-4bit.json) |
 | [`lukaskremla/Qwen3.8-27B-3bit-MLX-TextOnly`](https://huggingface.co/lukaskremla/Qwen3.8-27B-3bit-MLX-TextOnly) | 하이브리드 선형/전체 어텐션, 밀집(dense) | [golden](Tests/BasaltTests/Fixtures/golden/lukaskremla--Qwen3.8-27B-3bit-MLX-TextOnly.json) |
 | [`LiquidAI/LFM2.5-24B-A2B-MLX-4bit`](https://huggingface.co/LiquidAI/LFM2.5-24B-A2B-MLX-4bit) | 하이브리드 합성곱 + 어텐션, MoE | [golden](Tests/BasaltTests/Fixtures/golden/LiquidAI--LFM2.5-24B-A2B-MLX-4bit.json) |

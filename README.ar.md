@@ -27,8 +27,8 @@
 [![إصدار CI](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![التدقيق الأمني](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![الترخيص: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
-[![النماذج على HF](https://img.shields.io/badge/%F0%9F%A4%97%20Models-goodmai%20%2865%2B%29-black.svg)](https://huggingface.co/collections/goodmai/basalt-inference-and-quantization-stack-6af94bed95c64cce97e188fc)
-[![قابلية تحميل mlx-community LLM/VLM](https://img.shields.io/badge/mlx--community%20LLM%2FVLM-82%25%20loadable-0A84FF.svg)](scripts/hf_model_coverage.swift)
+[![النماذج على HF](https://img.shields.io/badge/%F0%9F%A4%97%20Models-goodmai%20%2895%2B%29-black.svg)](https://huggingface.co/collections/goodmai/basalt-inference-and-quantization-stack-6af94bed95c64cce97e188fc)
+[![قابلية تحميل mlx-community LLM/VLM](https://img.shields.io/badge/mlx--community%20LLM%2FVLM-84%25%20loadable-0A84FF.svg)](scripts/hf_model_coverage.swift)
 [![تشغيل باستخدام Basalt](https://img.shields.io/badge/%E2%96%B6%20Run%20with%20Basalt-1--click-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?lang=en)
 
 [![المنصة](https://img.shields.io/badge/platform-macOS%2027%2B%20%C2%B7%20Apple%20Silicon-black.svg)](docs/install.md#requirements)
@@ -70,7 +70,8 @@
 - **رموز تحكم شاملة، وتكافؤ بصري لـ LTX-2.5، وCSA+HCA/PhaseKV، وكلام/شمولي بأوزان حقيقية وLinear-SSM، وزراعة SwiGLU ودورة حياة الخبراء المعياريين ([#1311](https://github.com/goodmai/basalt/issues/1311)، [#1254](https://github.com/goodmai/basalt/issues/1254)، [#1294](https://github.com/goodmai/basalt/issues/1294)، [#1298](https://github.com/goodmai/basalt/issues/1298)، [#1296](https://github.com/goodmai/basalt/issues/1296)، [#1293](https://github.com/goodmai/basalt/issues/1293)، [#1302](https://github.com/goodmai/basalt/issues/1302)، [#1328](https://github.com/goodmai/basalt/issues/1328)، [#1341](https://github.com/goodmai/basalt/pull/1341)).** الاكتشاف التلقائي للمجزّئ في اليوم الأول، وإصلاح تكافؤ بصري/3D-VAE لـ 7 أخطاء في LTX-2.5، وتمرير عكسي ICLR 2027 BF16 FlashAttn وFP8/MXFP8 لكل قناة `#546`، وF5-TTS/CosyVoice3/Moshi/Omni، وتكافؤ بأوزان حقيقية لـ RetNet/xLSTM/TTT/Titans/LaCT/Mamba-3/GDN-2، وزراعة عصبونات SwiGLU الشرطية، و**6 دراسات بحثية بـ 11 لغة (بما في ذلك البرتغالية والكورية)**، و**ملفات README بـ 12 لغة**.
 - **توسيع حلّال TS Solver v3 متعدد الألعاب (`1919` تصنيف Lichess Blitz، و10 رقعات شطرنج/داما/طاولة نرد وتدريب ذاتي عبر إعادة التشغيل `TS-23`، [#1318](https://github.com/goodmai/basalt/issues/1318)، [#1319](https://github.com/goodmai/basalt/issues/1319)، [#1323](https://github.com/goodmai/basalt/issues/1323)، [#1330](https://github.com/goodmai/basalt/issues/1330)).** دمج `TS-20` `rsLoRA` DoRA دون أي عبء إضافي (`100%` انتصارات حتى تصنيف 1754 Elo، لعب متزامن على 10 رقعات)، والنرد القصير والطويل (`BackgammonNardeEnv` + Expectiminimax لـ 21 رمية + 10 رقعات)، وإعادة توسيم DAgger التلقائية لإعادات Lichess + بوابة `SPRTShadowGate` ثلاثية المستويات.
 
----|---|---|
+| النموذج | البنية | المرجع |
+|---|---|---|
 | [`mlx-community/gemma-4-26B-A4B-it-qat-4bit`](https://huggingface.co/mlx-community/gemma-4-26B-A4B-it-qat-4bit) | نافذة منزلقة + انتباه كامل، MoE | [golden](Tests/BasaltTests/Fixtures/golden/mlx-community--gemma-4-26B-A4B-it-qat-4bit.json) |
 | [`lukaskremla/Qwen3.8-27B-3bit-MLX-TextOnly`](https://huggingface.co/lukaskremla/Qwen3.8-27B-3bit-MLX-TextOnly) | انتباه هجين خطي/كامل، كثيف | [golden](Tests/BasaltTests/Fixtures/golden/lukaskremla--Qwen3.8-27B-3bit-MLX-TextOnly.json) |
 | [`LiquidAI/LFM2.5-24B-A2B-MLX-4bit`](https://huggingface.co/LiquidAI/LFM2.5-24B-A2B-MLX-4bit) | التفاف هجين + انتباه، MoE | [golden](Tests/BasaltTests/Fixtures/golden/LiquidAI--LFM2.5-24B-A2B-MLX-4bit.json) |
