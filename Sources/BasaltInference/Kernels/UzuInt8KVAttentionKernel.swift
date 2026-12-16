@@ -139,7 +139,10 @@ public enum UzuInt8KVAttentionKernel {
         let rows = queries.dim(0)
         let numHeads = queries.dim(1)
         let headDim = queries.dim(2)
-        guard rows > 0, numHeads > 0, headDim > 0 else { return queries }
+        guard rows > 0, numHeads > 0, headDim > 0,
+              !inputs.prefixK.offset128, !inputs.nodeK.offset128,
+              inputs.prefixV.offset128, inputs.nodeV.offset128
+        else { return queries }
         if useMetal,
            Device.defaultDevice() == .gpu,
            headDim <= maxHeadDim,
@@ -320,7 +323,7 @@ extension UzuInt8KVAttentionKernel {
         }
         var out = [Int32](repeating: -1, count: nodeCount * compressionRatio)
         for node in 0 ..< nodeCount {
-            let height = heights.map { Int($0[node]) } ?? node
+            let height = (heights != nil && node < heights!.count) ? Int(heights![node]) : node
             var ancestor = node
             var tokenPos = prefixTokens + height
             for offset in stride(from: compressionRatio - 1, through: 0, by: -1) {

@@ -386,8 +386,11 @@ struct UzuSplitKVAttentionParityTests {
         spInputs.selectedBlocks = MLXArray(spBlockIds, [qLen, 2])
         spInputs.blocksPerQuery = 2
         let spOut = UzuSplitKVAttentionKernel.attendMatrix(inputs: spInputs, params: mParams, compressionRatio: 2)
-        eval(spOut)
-        #expect(spOut.shape == [numQ, qLen, headDim] && spOut.asArray(Float.self).allSatisfy(\.isFinite))
+        let spCPU = Device.withDefaultDevice(.cpu) {
+            UzuSplitKVAttentionKernel.attendMatrix(inputs: spInputs, params: mParams, compressionRatio: 2)
+        }
+        eval(spOut, spCPU)
+        #expect(spOut.shape == [numQ, qLen, headDim] && UzuTestHelpers.maxAbsError(spOut, spCPU) <= 1e-2)
     }
 
     @Test("Rotated output helper with attention sinks and sigmoid gate matches CPU reference")

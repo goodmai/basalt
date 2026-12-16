@@ -449,6 +449,8 @@ extension UniversalModelConverter {
         switch target {
         case .nf4:
             return detected.format.hasPrefix("affine:") && !detected.format.hasPrefix("affine:4:")
+        case .d4s4:
+            return !detected.format.hasPrefix("dense:")
         default:
             return false
         }

@@ -113,19 +113,23 @@ enum UzuUnifiedSamplingMSL {
 
         for (uint col = tid; col < vocab; col += TG) {
             float raw = float(logits[row_base + ulong(col)]);
-            if (basalt_is_nan(raw) || (isinf(raw) && raw > 0.0f)) {
-                has_invalid = 1u;
-                continue;
-            }
             if (HAS_BITMASK) {
                 const uint word = basalt_load_u32(bitmask, mask_base + ulong(col >> 5u));
                 if (((word >> (col & 31u)) & 1u) == 0u) {
                     raw = -INFINITY;
                 }
             }
+            if (basalt_is_nan(raw) || (isinf(raw) && raw > 0.0f)) {
+                has_invalid = 1u;
+                continue;
+            }
             if (raw == -INFINITY) { continue; }
-            has_finite = 1u;
             const float scaled = HAS_TEMP ? basalt_safe_div(raw, temp) : raw;
+            if (!isfinite(scaled)) {
+                has_invalid = 1u;
+                continue;
+            }
+            has_finite = 1u;
             if (HAS_TOP_P) {
                 const float next_max = metal::max(thread_pre_max, scaled);
                 const float scale_prev = (thread_pre_norm == 0.0f) ? 0.0f : metal::exp(thread_pre_max - next_max);
@@ -268,9 +272,13 @@ enum UzuUnifiedSamplingMSL {
                 if (HAS_TOP_K && total_above >= top_k) { passed = false; }
                 if (HAS_TOP_P && total_mass >= top_p) { passed = false; }
                 if (HAS_MIN_P && cand_pre < global_pre_max + log_min_p) { passed = false; }
-                if (passed || iter == MAX_ITERS - 1u || out_next_idx < 0) {
+                if (passed || out_next_idx < 0) {
                     tokens[row] = cand_idx;
                     invalid[row] = 0u;
+                    shared_ints[2] = 1;
+                } else if (iter == MAX_ITERS - 1u) {
+                    tokens[row] = 0;
+                    invalid[row] = 2u;
                     shared_ints[2] = 1;
                 } else {
                     shared_ints[2] = 0;

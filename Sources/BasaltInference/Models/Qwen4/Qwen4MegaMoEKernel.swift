@@ -139,6 +139,18 @@ package enum Qwen4MegaMoEKernel {
         gate: QuantizedSwitchLinear,
         down: QuantizedSwitchLinear
     ) -> MLXArray? {
+        let probeInputs = Qwen4MegaMoEQAffineInputs(
+            x: x,
+            routerWeight: block.gate.weight,
+            up: up,
+            gate: gate,
+            down: down,
+            topK: block.topK,
+            normTopkProb: block.normTopkProb,
+            sharedOut: nil,
+            sharedGate: nil
+        )
+        guard resolvedQAffine(probeInputs) != nil else { return nil }
         let sharedOut = block.sharedExpert?(x)
         let sharedGate = sharedOut != nil ? block.sharedExpertGate?(x) : nil
         return runQAffine(Qwen4MegaMoEQAffineInputs(

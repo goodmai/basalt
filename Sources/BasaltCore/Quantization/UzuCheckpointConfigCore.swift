@@ -176,9 +176,27 @@ public enum UzuCheckpointConfigDetector {
         return false
     }
 
+    public static func containedFileURL(_ file: URL, inside directory: URL) -> URL? {
+        let root = directory.resolvingSymlinksInPath().standardizedFileURL.path
+        let prefix = root.hasSuffix("/") ? root : root + "/"
+        let resolved = file.resolvingSymlinksInPath().standardizedFileURL
+        guard resolved.path == root || resolved.path.hasPrefix(prefix) else { return nil }
+        return resolved
+    }
+
+    public static func readContainedJSONData(at file: URL, inside directory: URL, maxBytes: Int = 64_000_000) -> Data? {
+        guard let resolved = containedFileURL(file, inside: directory),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: resolved.resolvingSymlinksInPath().path),
+              let size = (attrs[.size] as? NSNumber)?.intValue,
+              size > 0, size <= maxBytes else {
+            return nil
+        }
+        return try? Data(contentsOf: resolved)
+    }
+
     public static func parseLanguageModelConfig(at directory: URL) throws(BasaltError) -> UzuLanguageModelConfig {
         guard let url = configFileURL(in: directory),
-              let data = try? Data(contentsOf: url) else {
+              let data = readContainedJSONData(at: url, inside: directory) else {
             throw .modelConfigurationInvalid(path: directory.path, reason: "missing Uzu model_config.json or config.json")
         }
         do {

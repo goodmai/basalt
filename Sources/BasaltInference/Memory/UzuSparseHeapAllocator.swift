@@ -123,11 +123,23 @@ public struct UzuSparseHeapCore: Sendable, Equatable {
         )
     }
 
+    public static func alignUp(_ value: Int, alignment: Int) -> Int {
+        let step = max(1, alignment)
+        let clamped = max(1, value)
+        let rem = clamped % step
+        if rem == 0 { return clamped }
+        let (sum, ov) = clamped.addingReportingOverflow(step - rem)
+        return ov ? (Int.max - (Int.max % step)) : sum
+    }
+
+    public func virtualCapacityBytes(for bufferID: UInt64) -> Int? {
+        sparseCapacities[bufferID]
+    }
+
     public mutating func registerSparseBuffer(capacityBytes: Int) -> UInt64 {
         let id = nextHandleID
         nextHandleID &+= 1
-        let pageBytes = pageSize.byteCount
-        let aligned = ((max(1, capacityBytes) + pageBytes - 1) / pageBytes) * pageBytes
+        let aligned = Self.alignUp(capacityBytes, alignment: pageSize.byteCount)
         sparseCapacities[id] = aligned
         sparseMappings[id] = []
         sparseMappedCounts[id] = 0
@@ -142,7 +154,7 @@ public struct UzuSparseHeapCore: Sendable, Equatable {
         guard let capacity = sparseCapacities[bufferID] else { return ([], 0, []) }
         let clampedBytes = min(max(0, targetBytes), capacity)
         let pageBytes = pageSize.byteCount
-        let targetPages = (clampedBytes + pageBytes - 1) / pageBytes
+        let targetPages = clampedBytes == 0 ? 0 : ((clampedBytes - 1) / pageBytes + 1)
         let currentPages = sparseMappedCounts[bufferID, default: 0]
         guard targetPages > currentPages else { return ([], currentPages, []) }
         let needed = targetPages - currentPages
@@ -150,6 +162,19 @@ public struct UzuSparseHeapCore: Sendable, Equatable {
         sparseMappings[bufferID, default: []].append(contentsOf: allocations)
         sparseMappedCounts[bufferID] = targetPages
         return (allocations, currentPages, createdHeaps)
+    }
+
+    public mutating func rollbackMapPages(bufferID: UInt64, allocations: [UzuHeapPageAllocation], previousPageCount: Int) {
+        guard !allocations.isEmpty, sparseCapacities[bufferID] != nil else { return }
+        let dropCount = allocations.count
+        if var existing = sparseMappings[bufferID], existing.count >= dropCount {
+            existing.removeLast(dropCount)
+            sparseMappings[bufferID] = existing
+        }
+        sparseMappedCounts[bufferID] = previousPageCount
+        for alloc in allocations {
+            freePages(alloc)
+        }
     }
 
     public mutating func releaseSparseBuffer(id: UInt64) -> Int {
@@ -165,12 +190,13 @@ public struct UzuSparseHeapCore: Sendable, Equatable {
 
     public mutating func allocateTransient(byteCount: Int, alignment: Int = 256) -> (id: UInt64, range: Range<Int>)? {
         let safeAlign = max(1, alignment)
-        let alignedSize = ((max(1, byteCount) + safeAlign - 1) / safeAlign) * safeAlign
+        let alignedSize = Self.alignUp(byteCount, alignment: safeAlign)
         for idx in transientFreeRanges.indices {
             let candidate = transientFreeRanges[idx]
-            let alignedStart = ((candidate.lowerBound + safeAlign - 1) / safeAlign) * safeAlign
-            let end = alignedStart + alignedSize
-            guard end <= candidate.upperBound else { continue }
+            let rem = candidate.lowerBound % safeAlign
+            let alignedStart = rem == 0 ? candidate.lowerBound : (candidate.lowerBound + (safeAlign - rem))
+            let (end, endOv) = alignedStart.addingReportingOverflow(alignedSize)
+            guard !endOv, end <= candidate.upperBound else { continue }
             let id = nextHandleID
             nextHandleID &+= 1
             let allocated = alignedStart ..< end
@@ -290,8 +316,7 @@ public actor UzuSparseHeapAllocator {
 
     public func createSparseBuffer(capacityBytes: Int) -> UzuSparseBufferHandle {
         let id = core.registerSparseBuffer(capacityBytes: capacityBytes)
-        let pageBytes = core.pageSize.byteCount
-        let aligned = ((max(1, capacityBytes) + pageBytes - 1) / pageBytes) * pageBytes
+        let aligned = core.virtualCapacityBytes(for: id) ?? UzuSparseHeapCore.alignUp(capacityBytes, alignment: core.pageSize.byteCount)
         var mode: UzuHeapBackingMode = .trackedVirtualOnly
         if let device,
            sparseQueue != nil,
@@ -314,16 +339,24 @@ public actor UzuSparseHeapAllocator {
     }
 
     public func mapSparseBuffer(id: UInt64, upToBytes: Int) throws(BasaltError) -> UzuSparseBufferHandle {
+        guard let virtualCap = core.virtualCapacityBytes(for: id) else {
+            throw .inferenceError("UzuSparseHeapAllocator unknown sparse buffer id \(id)")
+        }
         let plan = core.planMapPages(bufferID: id, targetBytes: upToBytes)
         let mode = backingModes[id] ?? .trackedVirtualOnly
         if mode == .metal4PlacementSparse,
            let device,
            let queue = sparseQueue,
            let buffer = sparseBuffers[id] {
+            var createdHeaps: [(Int, any MTLHeap)] = []
             for heapID in plan.newHeapsNeeded {
                 guard let heap = makeSparsePlacementHeap(device: device) else {
+                    core.rollbackMapPages(bufferID: id, allocations: plan.allocations, previousPageCount: plan.startPageIndex)
                     throw .inferenceError("UzuSparseHeapAllocator failed to allocate placement MTLHeap")
                 }
+                createdHeaps.append((heapID, heap))
+            }
+            for (heapID, heap) in createdHeaps {
                 sparseHeaps[heapID] = heap
             }
             var pageCursor = plan.startPageIndex
@@ -341,7 +374,7 @@ public actor UzuSparseHeapAllocator {
         let mappedBytes = (plan.startPageIndex + plan.allocations.reduce(0) { $0 + $1.pageRange.count }) * core.pageSize.byteCount
         return UzuSparseBufferHandle(
             id: id,
-            virtualCapacityBytes: mappedBytes,
+            virtualCapacityBytes: virtualCap,
             mappedBytes: mappedBytes,
             pageSize: core.pageSize,
             backingMode: mode

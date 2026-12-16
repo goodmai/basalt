@@ -165,9 +165,7 @@ enum UzuEmbeddingPoolingMSL {
 
         if (HADAMARD_SIZE == 0) {
             if (out_of_range) {
-                if (ZERO_BEYOND_ROWS) {
-                    output[output_idx] = static_cast<T>(0.0f);
-                }
+                output[output_idx] = static_cast<T>(0.0f);
                 return;
             }
             const uint token_id = uint(pos - int64_t(first_row));
@@ -199,10 +197,8 @@ enum UzuEmbeddingPoolingMSL {
         const float4 transformed = uzu_emb_hadamard_dispatch(ushort(lane), loaded, uint(HADAMARD_SIZE));
         if (in_bounds) {
             if (out_of_range) {
-                if (ZERO_BEYOND_ROWS) {
-                    for (uint k = 0u; k < 4u; ++k) {
-                        output[output_idx + size_t(k)] = static_cast<T>(0.0f);
-                    }
+                for (uint k = 0u; k < 4u; ++k) {
+                    output[output_idx + size_t(k)] = static_cast<T>(0.0f);
                 }
             } else {
                 for (uint k = 0u; k < 4u; ++k) {

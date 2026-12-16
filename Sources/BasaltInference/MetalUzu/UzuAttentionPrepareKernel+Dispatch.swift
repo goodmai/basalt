@@ -64,7 +64,19 @@ extension UzuAttentionPrepareKernel {
         let rawRows = tailRows + suffixLen
         let rawKeysIn = inputs.existingRawKeys ?? MLXArray.zeros([max(1, tailRows), config.headDim], dtype: inputs.qkv.dtype)
         let rawRopeIn = inputs.existingRawRoPECoordinates ?? MLXArray.zeros([max(1, tailRows), 3], dtype: .uint32)
-        let blockRows = (inputs.blockTokenRows ?? MLXArray.zeros([8], dtype: .int32)).asType(.uint32)
+        let ratio = max(1, config.compressionRatio)
+        let defaultRows: MLXArray = {
+            var vals: [Int32] = []
+            vals.reserveCapacity(suffixLen * ratio)
+            for t in 0 ..< suffixLen {
+                let end = config.prefixTokens + t
+                for off in stride(from: ratio - 1, through: 0, by: -1) {
+                    vals.append(Int32(end - off))
+                }
+            }
+            return MLXArray(vals, [suffixLen, ratio])
+        }()
+        let blockRows = (inputs.blockTokenRows ?? defaultRows).asType(.int32)
         let qCodesShape = [config.numKVHeads, queryRows, config.headDim]
         let qScalesShape = [config.numKVHeads, queryRows]
         let kCodesShape = layoutShape.codesShape(tokenCapacity: suffixLen)

@@ -33,6 +33,7 @@ public enum QuantizationRecipe: String, Sendable, CaseIterable, Codable, Equatab
     }
 
     public func supports(target: QuantizationTarget) -> Bool {
+        if target == .d4s4 { return self == .rtn }
         guard isQuantAligned else { return true }
         switch target {
         case .affine, .mixed, .mxfp4, .nvfp4, .nf4:

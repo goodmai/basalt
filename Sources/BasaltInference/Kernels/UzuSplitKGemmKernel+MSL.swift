@@ -131,6 +131,9 @@ enum UzuSplitKGemmMSL {
                     acc += basalt_load_f32(partials, ulong(p) * elem_u + ulong(idx));
                 }
             }
+            if (HAS_LINEAR_BIAS) {
+                acc += basalt_load_f32(linear_bias, col);
+            }
             if (HAS_SCALE) {
                 acc *= output_scale;
             }

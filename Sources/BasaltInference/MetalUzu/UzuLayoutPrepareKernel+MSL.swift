@@ -12,12 +12,12 @@ enum UzuLayoutPrepareMSL {
 
         template <typename P>
         inline uint uzu_codes_in_activation_order_w2(P source, ulong base_idx, uint column) {
-            constexpr uint CODES_PER_BYTE = 4u;
-            const uint source_byte = column / CODES_PER_BYTE;
+            constexpr uint QUANTS_PER_BYTE = 4u;
+            const uint source_byte = column / QUANTS_PER_BYTE;
             uint packed = 0u;
-            for (uint sw = 0u; sw < CODES_PER_BYTE; ++sw) {
+            for (uint sw = 0u; sw < QUANTS_PER_BYTE; ++sw) {
                 const uint codes = uzu_lp_u32(source, base_idx + ulong(sw)) >> (8u * source_byte);
-                for (uint code = 0u; code < CODES_PER_BYTE; ++code) {
+                for (uint code = 0u; code < QUANTS_PER_BYTE; ++code) {
                     packed |= ((codes >> (2u * code)) & 3u) << (8u * code + 2u * sw);
                 }
             }

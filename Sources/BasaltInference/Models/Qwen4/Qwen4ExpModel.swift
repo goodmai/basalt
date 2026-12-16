@@ -322,7 +322,8 @@ public final class Qwen4ExpTextModel: Module {
         )
         let (cos, sin) = rotaryEmb.cosSin(positions: pos, dtype: embeds.dtype)
 
-        var hyper = MLX.tiled(embeds, repetitions: [1, 1, hcCount])
+        var hyper = (!training ? Qwen4FusedGatedOpsKernel.gatedResidualExpand(embeds, hcCount: hcCount) : nil)
+            ?? MLX.tiled(embeds, repetitions: [1, 1, hcCount])
         if let loopBridge, loopBridge.config.numPasses > 1 {
             let loopInputs = LoopedForwardInputs(
                 cos: cos, sin: sin, tokenIds: pleInputIds, dtype: embeds.dtype, cache: cache, probe: probe

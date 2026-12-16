@@ -341,17 +341,20 @@ extension UzuCheckpointReader {
             throw .modelConfigurationInvalid(path: prefix, reason: "OutputStackSpec requires non-empty parts with positive rows")
         }
         let totalRows = parts.reduce(0) { $0 + $1.rows }
-        let layout = parts[0].spec.layout
         var decodedParts: [MLXArray] = []
         decodedParts.reserveCapacity(parts.count)
         for (index, part) in parts.enumerated() {
             let partPrefix = joinKey(prefix, "parts.\(index)")
             let decoded = try decodeToOutputInput(
                 spec: part.spec, prefix: partPrefix, expectedCols: expectedCols, arrays: arrays, consumed: &consumed)
+            if let firstCols = decodedParts.first?.dim(1), decoded.dim(1) != firstCols {
+                throw .modelConfigurationInvalid(
+                    path: partPrefix,
+                    reason: "OutputStackSpec column width \(decoded.dim(1)) differs from \(firstCols)")
+            }
             decodedParts.append(decoded)
         }
-        let concatAxis = layout == .outputInput ? 0 : 1
-        let packed = decodedParts.count == 1 ? decodedParts[0] : concatenated(decodedParts, axis: concatAxis)
+        let packed = decodedParts.count == 1 ? decodedParts[0] : concatenated(decodedParts, axis: 0)
         guard hasRowPositions else { return packed }
         let rowPos = try requireTensor(joinKey(prefix, "row_positions"), in: arrays, consumed: &consumed)
         guard rowPos.ndim == 1, rowPos.dim(0) == totalRows else {
@@ -368,9 +371,6 @@ extension UzuCheckpointReader {
             }
             seen[idx] = true
         }
-        if layout == .outputInput {
-            return packed.take(indices, axis: 0)
-        }
-        return packed.swappedAxes(0, 1).take(indices, axis: 0).swappedAxes(0, 1)
+        return packed.take(indices, axis: 0)
     }
 }

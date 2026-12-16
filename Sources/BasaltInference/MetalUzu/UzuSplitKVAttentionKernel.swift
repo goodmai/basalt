@@ -231,6 +231,7 @@ package enum UzuSplitKVAttentionKernel {
               supportedDTypes.contains(inputs.outputDType),
               params.qLen > 0,
               params.kLen > 0,
+              (params.slidingWindowSize ?? 1) > 0,
               params.numKVHeads > 0,
               params.numQHeads >= params.numKVHeads,
               params.numQHeads.isMultiple(of: params.numKVHeads),

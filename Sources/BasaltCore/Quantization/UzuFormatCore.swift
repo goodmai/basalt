@@ -30,6 +30,11 @@ public enum UzuIncoherenceSpec: Sendable, Equatable, Codable {
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        guard decoder.codingPath.count <= 32 else {
+            throw DecodingError.dataCorrupted(DecodingError.Context(
+                codingPath: decoder.codingPath,
+                debugDescription: "UzuWeightMatrixSpec nesting exceeds limit"))
+        }
         let typeName = try c.decode(String.self, forKey: .type)
         let mode = try c.decode(UzuIncoherenceProcessingMode.self, forKey: .processingMode)
         switch typeName {
@@ -151,6 +156,11 @@ extension UzuWeightMatrixSpec: Decodable {
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        guard decoder.codingPath.count <= 32 else {
+            throw DecodingError.dataCorrupted(DecodingError.Context(
+                codingPath: decoder.codingPath,
+                debugDescription: "UzuWeightMatrixSpec nesting exceeds limit"))
+        }
         let typeName = try c.decode(String.self, forKey: .type)
         if let scalar = try Self.decodeScalarSpec(typeName: typeName, from: c) {
             self = scalar

@@ -200,7 +200,7 @@ enum UzuSplitKVAttentionMatrixMSL {
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const uint win = IS_SLIDING ? window_size : UZU_INVALID_POS;
+        const uint win = IS_SLIDING ? metal::max(1u, window_size) : UZU_INVALID_POS;
         const uint win_behind = IS_CAUSAL ? (win - 1u) : (win / 2u);
         const uint win_span = win_behind + (IS_CAUSAL ? 0u : (win / 2u)) + 1u;
         const uint tile_q_last = metal::min(tile_first + BLOCK_ROWS - 1u, grouped_rows - 1u);

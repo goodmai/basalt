@@ -456,13 +456,24 @@ enum UzuAttentionPrepareMSL {
             float sums[VALUES_PER_LANE];
             for (ushort vi = 0; vi < VALUES_PER_LANE; ++vi) { sums[vi] = 0.0f; }
             for (uint i = 0u; i < uint(COMPRESSION_RATIO); ++i) {
-                const uint slot = basalt_load_u32(block_token_rows, ulong(token_idx) * ulong(COMPRESSION_RATIO) + ulong(i));
+                const int raw_slot = basalt_load_i32(block_token_rows, ulong(token_idx) * ulong(COMPRESSION_RATIO) + ulong(i));
+                if (raw_slot < 0) { continue; }
+                const uint slot = uint(raw_slot);
                 for (ushort vi = 0; vi < VALUES_PER_LANE; ++vi) {
                     const uint ch = uint(vi) * 32u + lane;
-                    const T v = slot >= prefix_tokens
-                        ? qkvg[ulong(slot - prefix_tokens) * ulong(input_row_stride) + ulong(head_idx) * ulong(HEAD_DIM) + ulong(ch)]
-                        : raw_keys_in[ulong(slot - block_start) * ulong(HEAD_DIM) + ulong(ch)];
-                    sums[vi] += float(v);
+                    float v = 0.0f;
+                    if (slot >= prefix_tokens) {
+                        const uint suffix_idx = slot - prefix_tokens;
+                        if (suffix_idx < suffix_length) {
+                            v = float(qkvg[ulong(suffix_idx) * ulong(input_row_stride) + ulong(head_idx) * ulong(HEAD_DIM) + ulong(ch)]);
+                        }
+                    } else if (slot >= block_start) {
+                        const uint in_idx = slot - block_start;
+                        if (in_idx < tail_rows) {
+                            v = float(raw_keys_in[ulong(in_idx) * ulong(HEAD_DIM) + ulong(ch)]);
+                        }
+                    }
+                    sums[vi] += v;
                 }
             }
             for (ushort vi = 0; vi < VALUES_PER_LANE; ++vi) {

@@ -248,11 +248,12 @@ struct UniversalConverterVisualTests {
             let bmp = try OffscreenSceneRenderer.render(
                 ConvertModelSheet(store: store), spec: .init(id: .libraryMixed, width: 580, height: 630), variant: .darkStandard)
             #expect(bmp.width == 1_160 && !bmp.png.isEmpty)
-            if fam == .macaqMoE, let outDir {
+            if fam == .macaqMoE || fam == .d4s4, let outDir {
+                let slug = fam == .d4s4 ? "d4s4" : "moe"
                 for variant in [TraitVariant.lightStandard, .darkStandard, .darkRussian] {
                     let vBmp = try OffscreenSceneRenderer.render(
                         ConvertModelSheet(store: store), spec: .init(id: .libraryMixed, width: 580, height: 630), variant: variant)
-                    try vBmp.png.write(to: outDir.appending(component: "gui_569_convert_moe_sheet__\(variant.slug).png"), options: .atomic)
+                    try vBmp.png.write(to: outDir.appending(component: "gui_569_convert_\(slug)_sheet__\(variant.slug).png"), options: .atomic)
                 }
             }
         }

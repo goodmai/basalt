@@ -53,7 +53,15 @@ enum UzuGPUContextRingMSL {
         const uint token_count = basalt_load_u32(meta, 4ul);
         const float penalty = basalt_load_f32(params, 0ul);
 
-        if (sample_index >= sampling_length || vocab_size == 0u) { return; }
+        if (sample_index >= sampling_length) {
+            if (vocab_size == 0u) { return; }
+            const ulong row_base = ulong(sample_index) * ulong(vocab_size);
+            for (uint col = tid; col < vocab_size; col += TG) {
+                logits_out[row_base + ulong(col)] = original_logits[row_base + ulong(col)];
+            }
+            return;
+        }
+        if (vocab_size == 0u) { return; }
 
         const ulong row_base = ulong(sample_index) * ulong(vocab_size);
         for (uint col = tid; col < vocab_size; col += TG) {
@@ -64,9 +72,9 @@ enum UzuGPUContextRingMSL {
         if (capacity == 0u || penalty == 1.0f || penalty <= 0.0f) { return; }
 
         const uint ring_offset = basalt_load_u32(ring, 0ul);
-        const uint ring_length = basalt_load_u32(ring, 1ul);
+        const uint ring_length = metal::min(basalt_load_u32(ring, 1ul), capacity);
         const uint batch_index = sampling_start + sample_index;
-        const uint batch_height = IS_TRIE
+        const uint batch_height = (IS_TRIE && batch_index < token_count)
             ? basalt_load_u32(trie_heights, ulong(batch_index))
             : batch_index;
         const uint batch_prefix_len = (token_count == 0u) ? 0u : (batch_height + 1u);
@@ -213,7 +221,7 @@ public enum UzuGPUContextRingKernel {
         let count = flat.size
         guard count > 0 else { return ring }
         if useMetal, Device.defaultDevice() == .gpu {
-            let ringArg = padMin8U32(ring)
+            let ringArg = padU32(ring, minCount: cap + 2)
             let tokensArg = padMin8U32(flat)
             let meta = MLXArray([UInt32(cap), UInt32(count), 0, 0, 0, 0, 0, 0])
             return updateKernel(
@@ -253,12 +261,13 @@ public enum UzuGPUContextRingKernel {
                 0, 0, 0,
             ])
             let params = MLXArray([request.repetitionPenalty, 0, 0, 0, 0, 0, 0, 0])
-            let parentsArg = padMin8I32(request.trie?.parents)
-            let heightsArg = padMin8U32(request.trie?.heights)
+            let trieLen = max(8, max(flatTokens.size, request.samplingStart + sampleRows))
+            let parentsArg = padI32(request.trie?.parents, minCount: trieLen)
+            let heightsArg = padU32(request.trie?.heights, minCount: trieLen)
             let out = penaltyKernel(
                 [
                     contiguous(logits.reshaped(rows, vocab)),
-                    padMin8U32(request.ring),
+                    padU32(request.ring, minCount: max(8, request.capacity + 2)),
                     padMin8U32(flatTokens),
                     parentsArg,
                     heightsArg,
@@ -266,7 +275,7 @@ public enum UzuGPUContextRingKernel {
                     meta,
                 ],
                 template: [("T", logits.dtype), ("IS_TRIE", isTrie)],
-                grid: (256, sampleRows, 1),
+                grid: (256, rows, 1),
                 threadGroup: (256, 1, 1),
                 outputShapes: [[rows, vocab]],
                 outputDTypes: [logits.dtype]
@@ -279,18 +288,24 @@ public enum UzuGPUContextRingKernel {
 
 extension UzuGPUContextRingKernel {
     private static func padMin8U32(_ array: MLXArray?) -> MLXArray {
-        guard let array else { return MLXArray.zeros([8], type: UInt32.self) }
+        padU32(array, minCount: 8)
+    }
+
+    private static func padU32(_ array: MLXArray?, minCount: Int) -> MLXArray {
+        let floorCount = max(8, minCount)
+        guard let array else { return MLXArray.zeros([floorCount], type: UInt32.self) }
         let flat = contiguous(array.dtype == .uint32 ? array : array.asType(.uint32)).reshaped(-1)
-        guard flat.size < 8 else { return flat }
-        let pad = MLXArray.zeros([8 - flat.size], type: UInt32.self)
+        guard flat.size < floorCount else { return flat }
+        let pad = MLXArray.zeros([floorCount - flat.size], type: UInt32.self)
         return flat.size == 0 ? pad : concatenated([flat, pad], axis: 0)
     }
 
-    private static func padMin8I32(_ array: MLXArray?) -> MLXArray {
-        guard let array else { return MLXArray.zeros([8], type: Int32.self) }
+    private static func padI32(_ array: MLXArray?, minCount: Int) -> MLXArray {
+        let floorCount = max(8, minCount)
+        guard let array else { return MLXArray.zeros([floorCount], type: Int32.self) }
         let flat = contiguous(array.dtype == .int32 ? array : array.asType(.int32)).reshaped(-1)
-        guard flat.size < 8 else { return flat }
-        let pad = MLXArray.zeros([8 - flat.size], type: Int32.self)
+        guard flat.size < floorCount else { return flat }
+        let pad = MLXArray.zeros([floorCount - flat.size], type: Int32.self)
         return flat.size == 0 ? pad : concatenated([flat, pad], axis: 0)
     }
 

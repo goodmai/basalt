@@ -48,7 +48,7 @@ public struct UzuDiskEmbeddingRows: Sendable, Equatable {
 public actor UzuDiskEmbeddingTable {
     private let store: NGramRowStore
 
-    public init(store: NGramRowStore) {
+    public init(store: sending NGramRowStore) {
         self.store = store
     }
 

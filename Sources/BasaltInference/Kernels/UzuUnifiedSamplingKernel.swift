@@ -187,12 +187,25 @@ extension UzuUnifiedSamplingKernel {
             outputShapes: [[rows], [rows]],
             outputDTypes: [.int32, .uint32]
         )
-        let invalid = outputs[1]
-        eval(invalid)
-        if invalid.asArray(UInt32.self).contains(where: { $0 != 0 }) {
+        let invalidFlags = outputs[1].asArray(UInt32.self)
+        if invalidFlags.contains(where: { $0 == 1 }) {
             throw .inferenceError("non-finite or all-masked logits in UzuUnifiedSamplingKernel")
         }
-        return outputs[0]
+        guard invalidFlags.contains(where: { $0 == 2 }) else { return outputs[0] }
+        let cpuTokens = try cpuSampleBatch(
+            logits: logits, seeds: seeds, positions: positions,
+            bitmask: bitmask, vocabIDs: vocabIDs, config: config
+        )
+        return mergeRejectedRows(gpu: outputs[0], cpu: cpuTokens, flags: invalidFlags, rows: rows)
+    }
+
+    private static func mergeRejectedRows(gpu: MLXArray, cpu: MLXArray, flags: [UInt32], rows: Int) -> MLXArray {
+        var merged = gpu.asArray(Int32.self)
+        let cpuArr = cpu.asArray(Int32.self)
+        for idx in flags.indices where flags[idx] == 2 {
+            merged[idx] = cpuArr[idx]
+        }
+        return MLXArray(merged, [rows])
     }
 }
 

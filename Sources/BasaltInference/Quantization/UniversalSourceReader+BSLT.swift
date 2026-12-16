@@ -58,6 +58,10 @@ extension UniversalSourceReader {
                 return DetectedSourceCheckpoint(format: String(format: "qtip:%.2f", bpw), effectiveBPW: bpw, totalBytes: bytes, requiresCanonicalDecode: true)
             }
             if let quant = (json["quantization"] as? [String: Any]) ?? (json["quantization_config"] as? [String: Any]) {
+                let qMethod = (quant["quant_method"] as? String)?.lowercased()
+                if qMethod == "d4s4" || qMethod == "lattice:d4" {
+                    return DetectedSourceCheckpoint(format: "d4s4", effectiveBPW: 2.125, totalBytes: bytes, requiresCanonicalDecode: true)
+                }
                 return detectStandardQuant(quant, json: json, at: source, bytes: bytes)
             }
             return DetectedSourceCheckpoint(format: detectDenseDType(json), effectiveBPW: 16.0, totalBytes: bytes, requiresCanonicalDecode: true)

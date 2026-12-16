@@ -204,7 +204,7 @@ enum UzuSplitKVAttentionMSL {
         const uint key_row = lane / CHANNEL_LANES;
         const uint channel_group = lane % CHANNEL_LANES;
         const uint kv_head = row / (q_len * gqa_factor);
-        const uint win = IS_SLIDING ? window_size : UZU_INVALID_POS;
+        const uint win = IS_SLIDING ? metal::max(1u, window_size) : UZU_INVALID_POS;
         const uint win_behind = IS_CAUSAL ? (win - 1u) : (win / 2u);
         const uint win_span = win_behind + (IS_CAUSAL ? 0u : (win / 2u)) + 1u;
 

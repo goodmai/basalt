@@ -62,7 +62,7 @@ public enum UzuSplitKGemmKernel {
 
     private static let reduceKernel = MLXFast.metalKernel(
         name: "basalt_uzu_split_k_reduce",
-        inputNames: ["partials", "output_bias", "rht_factors", "scalars", "dims"],
+        inputNames: ["partials", "linear_bias", "output_bias", "rht_factors", "scalars", "dims"],
         outputNames: ["output"],
         source: UzuSplitKGemmMSL.reduceSource,
         header: UzuSplitKGemmMSL.header,
@@ -95,7 +95,13 @@ public enum UzuSplitKGemmKernel {
               weights.scales.dim(1) == columns / weights.groupSize,
               weights.weight.shape == [n, (columns * weights.bits) / 32]
         else { return false }
-        if epilogue.rhtFactors != nil, !n.isMultiple(of: 32) {
+        if let linearBias = weights.bias, linearBias.size != n {
+            return false
+        }
+        if let epiBias = epilogue.bias, epiBias.size != n {
+            return false
+        }
+        if let rht = epilogue.rhtFactors, (!n.isMultiple(of: 32) || rht.size != n) {
             return false
         }
         return true
@@ -137,15 +143,13 @@ public enum UzuSplitKGemmKernel {
         let outDType: DType = x.dtype == weights.scales.dtype ? x.dtype : .float32
         let reduced = reducePartials(
             partials,
-            rows: rows,
-            columns: n,
-            partitions: partitions,
-            outDType: outDType,
-            epilogue: epilogue
+            config: UzuSplitKReduceConfig(
+                rows: rows, columns: n, partitions: partitions,
+                outDType: outDType, linearBias: weights.bias, epilogue: epilogue
+            )
         )
         NativeKernelStatus.recordMetalHit(.verifyGemm)
-        let finalOut = weights.bias.map { reduced + $0.asType(outDType) } ?? reduced
-        return finalOut.reshaped(outShape)
+        return reduced.reshaped(outShape)
     }
 
     public static func referenceMatmul(
@@ -179,30 +183,38 @@ public enum UzuSplitKGemmKernel {
     }
 }
 
+private struct UzuSplitKReduceConfig {
+    let rows: Int
+    let columns: Int
+    let partitions: Int
+    let outDType: DType
+    let linearBias: MLXArray?
+    let epilogue: UzuSplitKGemmEpilogue
+}
+
 extension UzuSplitKGemmKernel {
     private static func reducePartials(
         _ partials: MLXArray,
-        rows: Int,
-        columns: Int,
-        partitions: Int,
-        outDType: DType,
-        epilogue: UzuSplitKGemmEpilogue
+        config: UzuSplitKReduceConfig
     ) -> MLXArray {
-        let elementCount = rows * columns
+        let elementCount = config.rows * config.columns
         let tgCount = (elementCount + 255) / 256
-        let hasScale = epilogue.scale != 1.0
-        let hasBias = epilogue.bias != nil
-        let hasSoftCap = (epilogue.softCap ?? 0) > 0
-        let hasRHT = epilogue.rhtFactors != nil
-        let biasArg = padMin8F32(epilogue.bias)
-        let rhtArg = padMin8I32(epilogue.rhtFactors)
-        let scalars = MLXArray([epilogue.scale, epilogue.softCap ?? 0, 0, 0, 0, 0, 0, 0])
-        let dims = MLXArray([UInt32(elementCount), UInt32(partitions), UInt32(columns), 0, 0, 0, 0, 0])
+        let hasScale = config.epilogue.scale != 1.0
+        let hasLinearBias = config.linearBias != nil
+        let hasBias = config.epilogue.bias != nil
+        let hasSoftCap = (config.epilogue.softCap ?? 0) > 0
+        let hasRHT = config.epilogue.rhtFactors != nil
+        let linearBiasArg = padMin8F32(config.linearBias)
+        let biasArg = padMin8F32(config.epilogue.bias)
+        let rhtArg = padMin8I32(config.epilogue.rhtFactors)
+        let scalars = MLXArray([config.epilogue.scale, config.epilogue.softCap ?? 0, 0, 0, 0, 0, 0, 0])
+        let dims = MLXArray([UInt32(elementCount), UInt32(config.partitions), UInt32(config.columns), 0, 0, 0, 0, 0])
         return reduceKernel(
-            [partials, biasArg, rhtArg, scalars, dims],
+            [partials, linearBiasArg, biasArg, rhtArg, scalars, dims],
             template: [
-                ("T", outDType),
-                ("TWO_PARTITIONS", partitions == 2),
+                ("T", config.outDType),
+                ("TWO_PARTITIONS", config.partitions == 2),
+                ("HAS_LINEAR_BIAS", hasLinearBias),
                 ("HAS_SCALE", hasScale),
                 ("HAS_BIAS", hasBias),
                 ("HAS_SOFT_CAP", hasSoftCap),
@@ -210,8 +222,8 @@ extension UzuSplitKGemmKernel {
             ],
             grid: (tgCount * 256, 1, 1),
             threadGroup: (256, 1, 1),
-            outputShapes: [[rows, columns]],
-            outputDTypes: [outDType]
+            outputShapes: [[config.rows, config.columns]],
+            outputDTypes: [config.outDType]
         )[0]
     }
 

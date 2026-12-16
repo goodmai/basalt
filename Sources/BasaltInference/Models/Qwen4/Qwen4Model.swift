@@ -115,7 +115,9 @@ public final class Qwen4TextModel: Module {
         )
         let (cos, sin) = rotaryEmb.cosSin(positions: pos, dtype: embeds.dtype)
 
-        var hyper = MLX.tiled(embeds, repetitions: [1, 1, hcCount])
+        let useFastExpand = !(useKernel == false)
+        var hyper = (useFastExpand ? Qwen4FusedGatedOpsKernel.gatedResidualExpand(embeds, hcCount: hcCount) : nil)
+            ?? MLX.tiled(embeds, repetitions: [1, 1, hcCount])
         for (index, layer) in layers.enumerated() {
             let layerCache = cache.flatMap { index < $0.count ? $0[index] : nil }
             hyper = layer(hyper, cos: cos, sin: sin, cache: layerCache, useKernel: useKernel, probe: probe)

@@ -13,8 +13,11 @@ private struct AttentionCPUData {
     let gqa: Int
     let groupedRows: Int
     let log2Scale: Float
+    let selectedBlocks: [Int32]?
+    let blocksPerQuery: Int
+    let compressionRatio: Int
 
-    init(inputs: UzuSplitKVAttentionInputs, params: UzuAttentionParams) {
+    init(inputs: UzuSplitKVAttentionInputs, params: UzuAttentionParams, compressionRatio: Int = 1) {
         self.qCodes = inputs.qCodes.asArray(Int8.self)
         self.qScales = inputs.qScales.asType(.float32).asArray(Float.self)
         self.kCodes = inputs.kCodes.asArray(Int8.self)
@@ -25,6 +28,32 @@ private struct AttentionCPUData {
         self.gqa = params.numQHeads / max(1, params.numKVHeads)
         self.groupedRows = self.gqa * params.qLen
         self.log2Scale = params.scale * Float(1.4426950408889634)
+        self.selectedBlocks = inputs.selectedBlocks?.asType(.int32).asArray(Int32.self)
+        self.blocksPerQuery = max(0, inputs.blocksPerQuery)
+        self.compressionRatio = max(1, compressionRatio)
+    }
+
+    func sparseKeys(qPos: Int, params: UzuAttentionParams) -> [Int] {
+        guard let selectedBlocks else { return [] }
+        let spTokens = params.qOffset + qPos + 1
+        let contigBlocks = spTokens / compressionRatio
+        let partialCount = spTokens % compressionRatio
+        var keys: [Int] = []
+        keys.reserveCapacity(blocksPerQuery * compressionRatio + partialCount)
+        for b in 0 ..< blocksPerQuery {
+            let blk = Int(selectedBlocks[qPos * blocksPerQuery + b])
+            if blk >= 0, blk < contigBlocks {
+                for off in 0 ..< compressionRatio {
+                    let slot = blk * compressionRatio + off
+                    if slot < params.kLen { keys.append(slot) }
+                }
+            }
+        }
+        for off in 0 ..< partialCount {
+            let slot = contigBlocks * compressionRatio + off
+            if slot < params.kLen { keys.append(slot) }
+        }
+        return keys
     }
 }
 
@@ -34,9 +63,10 @@ extension UzuSplitKVAttentionKernel {
         params: UzuAttentionParams,
         compressionRatio: Int = 1
     ) -> MLXArray {
-        _ = compressionRatio
         let splits = 1
-        let partials = vectorSplitFallback(inputs: inputs, params: params, numSplits: splits)
+        let partials = vectorSplitFallback(
+            inputs: inputs, params: params, numSplits: splits, compressionRatio: compressionRatio
+        )
         let gqa = params.numQHeads / max(1, params.numKVHeads)
         return combineSplitsFallback(
             partials: partials,
@@ -51,9 +81,10 @@ extension UzuSplitKVAttentionKernel {
     static func vectorSplitFallback(
         inputs: UzuSplitKVAttentionInputs,
         params: UzuAttentionParams,
-        numSplits: Int
+        numSplits: Int,
+        compressionRatio: Int = 1
     ) -> UzuSplitKVPartials {
-        let data = AttentionCPUData(inputs: inputs, params: params)
+        let data = AttentionCPUData(inputs: inputs, params: params, compressionRatio: compressionRatio)
         let totalRows = params.numKVHeads * data.groupedRows
         var values = [Float](repeating: 0, count: numSplits * totalRows * params.headDim)
         var maxs = [Float](repeating: -Float.infinity, count: numSplits * totalRows)
@@ -95,10 +126,15 @@ extension UzuSplitKVAttentionKernel {
         var acc = [Float](repeating: 0, count: params.headDim)
         let win = params.slidingWindowSize ?? Int.max
         let ring = params.ringOffset ?? 0
-        for key in kRange {
-            let keyPos = keyPositionCPU(key: key, kLen: params.kLen, prefixLen: params.qOffset, ringOffset: ring)
-            guard isKeyVisibleCPU(qPos: qPos, keyPos: keyPos, prefixLen: params.qOffset, isCausal: params.isCausal, window: win) else {
-                continue
+        let keys = data.selectedBlocks != nil
+            ? (kRange.lowerBound == 0 ? data.sparseKeys(qPos: qPos, params: params) : [])
+            : Array(kRange)
+        for key in keys {
+            if data.selectedBlocks == nil {
+                let keyPos = keyPositionCPU(key: key, kLen: params.kLen, prefixLen: params.qOffset, ringOffset: ring)
+                guard isKeyVisibleCPU(qPos: qPos, keyPos: keyPos, prefixLen: params.qOffset, isCausal: params.isCausal, window: win) else {
+                    continue
+                }
             }
             let scIdx = data.layout.scaleIndex(key: key, kvHead: kvHead)
             let dot = dotQKCPU(data: data, qIdx: qIdx, key: key, kvHead: kvHead, headDim: params.headDim)

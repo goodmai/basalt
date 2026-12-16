@@ -54,6 +54,15 @@ struct UzuRuntimeKernelsTests {
         for tok in gpuIDs {
             #expect(allowedTokens.contains(Int(tok)))
         }
+
+        var noisyHost = logits.asType(.float32).asArray(Float.self)
+        noisyHost[0] = .nan
+        noisyHost[1] = .infinity
+        let noisyLogits = MLXArray(noisyHost, [3, 128]).asType(.bfloat16)
+        let noisyGPU = try UzuUnifiedSamplingKernel.sample(logits: noisyLogits, config: cfg, inputs: inputs, useMetal: true)
+        let noisyCPU = try UzuUnifiedSamplingKernel.sample(logits: noisyLogits, config: cfg, inputs: inputs, useMetal: false)
+        eval(noisyGPU, noisyCPU)
+        #expect(noisyGPU.asArray(Int32.self) == noisyCPU.asArray(Int32.self))
     }
 
     @Test("RadixTopKSmall matches reference top-k across sorted, unsorted, dtypes, and large multi-slice vocabularies")
@@ -114,6 +123,16 @@ struct UzuRuntimeKernelsTests {
         eval(gpuOut, cpuOut)
         let diff = abs(gpuOut.asType(.float32) - cpuOut.asType(.float32)).max().item(Float.self)
         #expect(diff < 1e-3)
+
+        var partialReq = UzuRepetitionWindowRequest(
+            ring: gpuRing.packedRing, capacity: 6, tokenIDs: treeTokens,
+            repetitionPenalty: 1.3, samplingStart: 0
+        )
+        partialReq.samplingLength = 1
+        let partialGPU = UzuGPUContextRingKernel.applyRepetitionPenalty(logits: logits, request: partialReq, useMetal: true)
+        let partialCPU = UzuGPUContextRingKernel.applyRepetitionPenalty(logits: logits, request: partialReq, useMetal: false)
+        eval(partialGPU, partialCPU)
+        #expect(abs(partialGPU.asType(.float32) - partialCPU.asType(.float32)).max().item(Float.self) < 1e-3)
     }
 
     @Test("Split-K small-batch quantized GEMM matches stock quantizedMM and fused epilogue for M=2..32")
@@ -129,6 +148,11 @@ struct UzuRuntimeKernelsTests {
         let (wq8, sc8, bi8) = quantized(rawW, groupSize: 32, bits: 8)
         let q4 = AffineQuantizedWeights(weight: wq4, scales: sc4, biases: bi4, groupSize: 64, bits: 4)
         let q8 = AffineQuantizedWeights(weight: wq8, scales: sc8, biases: bi8, groupSize: 32, bits: 8)
+        let q8Biased = AffineQuantizedWeights(
+            weight: wq8, scales: sc8, biases: bi8,
+            bias: (MLXRandom.normal([n], key: MLXRandom.key(146619)) * Float(0.2)).asType(.bfloat16),
+            groupSize: 32, bits: 8
+        )
         let bias = (MLXRandom.normal([n], key: MLXRandom.key(146606)) * Float(0.05)).asType(.float32)
         let rht = MLXArray((0 ..< n).map { ($0 & 1) == 0 ? Int32(1) : Int32(-1) })
         let epilogue = UzuSplitKGemmEpilogue(scale: 0.5, bias: bias, softCap: 15.0, rhtFactors: rht)
@@ -139,11 +163,12 @@ struct UzuRuntimeKernelsTests {
             #expect(packed.groupSums.shape == [m, k / 64])
             let got4 = UzuSplitKGemmKernel.matmul(x, weights: q4, splitK: 2, epilogue: epilogue, useMetal: true)
             let ref4 = UzuSplitKGemmKernel.referenceMatmul(x, weights: q4, epilogue: epilogue)
-            let got8 = UzuSplitKGemmKernel.matmul(x, weights: q8, splitK: 4, epilogue: epilogue, useMetal: true)
-            let ref8 = UzuSplitKGemmKernel.referenceMatmul(x, weights: q8, epilogue: epilogue)
+            let got8 = UzuSplitKGemmKernel.matmul(x, weights: q8Biased, splitK: 4, epilogue: epilogue, useMetal: true)
+            let ref8 = UzuSplitKGemmKernel.referenceMatmul(x, weights: q8Biased, epilogue: epilogue)
             eval(got4, ref4, got8, ref8)
             #expect(abs(got4.asType(.float32) - ref4.asType(.float32)).max().item(Float.self) < 3e-2)
             #expect(abs(got8.asType(.float32) - ref8.asType(.float32)).max().item(Float.self) < 3e-2)
+            _ = q8
         }
     }
 
@@ -194,7 +219,7 @@ struct UzuRuntimeSubsystemsTests {
         let allocator = UzuSparseHeapAllocator(pageSize: .kb64, pagesPerHeap: 4, transientHeapBytes: 65_536)
         let handle = await allocator.createSparseBuffer(capacityBytes: 131_072)
         let mapped = try await allocator.mapSparseBuffer(id: handle.id, upToBytes: 65_536)
-        #expect(mapped.mappedBytes == 65_536)
+        #expect(mapped.mappedBytes == 65_536 && mapped.virtualCapacityBytes == 131_072)
         let transient = try await allocator.allocateTransientBuffer(byteCount: 2048, alignment: 256)
         #expect(transient.sizeBytes == 2048)
         await allocator.releaseTransientBuffer(id: transient.id)

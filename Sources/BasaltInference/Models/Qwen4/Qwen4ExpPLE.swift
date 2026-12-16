@@ -150,7 +150,7 @@ package struct Qwen4PLETokenHistory {
         return MLXArray(flat, [rows.count, maxLen])
     }
 
-    private static func materializeRows(from array: MLXArray?) -> [[Int32]] {
+    package static func materializeRows(from array: MLXArray?) -> [[Int32]] {
         guard let array, array.ndim == 2, array.dim(0) > 0, array.dim(1) > 0 else { return [] }
         let batch = array.dim(0)
         let steps = array.dim(1)
@@ -268,7 +268,10 @@ package final class Qwen4ExpPLEBlock: Module {
         let steps = normalized.dim(1)
         let rows: MLXArray
         if let rowStore {
-            let indices = computeRowIndices(tokenIds: normalized, previousToken: previousToken, previousTokens: previousTokens)
+            let effectivePrevious = previousTokens.isEmpty
+            ? Qwen4PLETokenHistory.materializeRows(from: gpuHistory)
+            : previousTokens
+        let indices = computeRowIndices(tokenIds: normalized, previousToken: previousToken, previousTokens: effectivePrevious)
             if let pending = pendingPrefetch, pending.indices == indices {
                 pendingPrefetch = nil
                 rows = try rowStore.consumePrefetch(pending.flight).reshaped(batch, steps, pleEmbeddingDim)
@@ -338,7 +341,10 @@ package final class Qwen4ExpPLEBlock: Module {
         {
             return gpuIndices
         }
-        let indices = computeRowIndices(tokenIds: normalized, previousToken: previousToken, previousTokens: previousTokens)
+        let effectivePrevious = previousTokens.isEmpty
+            ? Qwen4PLETokenHistory.materializeRows(from: gpuHistory)
+            : previousTokens
+        let indices = computeRowIndices(tokenIds: normalized, previousToken: previousToken, previousTokens: effectivePrevious)
         return MLXArray(indices.map(Int32.init))
     }
 }

@@ -25,7 +25,7 @@ package enum UzuCheckpointReader {
         let (metadata, tensorKeys) = try readAllSafetensorsMetadata(in: directory, shards: shards)
         let specs = try UzuCheckpointConfigDetector.parseMetadataSpecs(metadata)
         let cfgURL = UzuCheckpointConfigDetector.configFileURL(in: directory)
-        let rawConfig = cfgURL.flatMap { try? Data(contentsOf: $0) }
+        let rawConfig = cfgURL.flatMap { UzuCheckpointConfigDetector.readContainedJSONData(at: $0, inside: directory) }
             .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
         let isUzuCfg = rawConfig.map(UzuCheckpointConfigDetector.isUzuConfig) ?? false
         let isD4S4Quant = isD4S4QuantConfig(rawConfig)
@@ -92,8 +92,10 @@ package enum UzuCheckpointReader {
         var tensorKeys: Set<String> = []
         let fm = FileManager.default
         for name in shards {
-            let url = directory.appending(component: name).resolvingSymlinksInPath()
-            let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
+            guard let url = UzuCheckpointConfigDetector.containedFileURL(directory.appending(component: name), inside: directory) else {
+                throw .modelConfigurationInvalid(path: directory.appending(component: name).path, reason: "shard symlink escapes checkpoint root")
+            }
+            let size = (try? fm.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)[.size] as? Int64) ?? 0
             switch ModelInspector.readSafetensors(at: url, fileSize: size) {
             case .success(let header):
                 for (k, v) in header.metadata { metadata[k] = v }
@@ -173,8 +175,8 @@ extension UzuCheckpointReader {
                   !lower.hasSuffix(".safetensors.index.json"),
                   !lower.hasSuffix(".gguf"),
                   !lower.hasSuffix(".bslt") else { continue }
-            let file = source.appending(component: name).resolvingSymlinksInPath()
-            guard (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+            guard let file = UzuCheckpointConfigDetector.containedFileURL(source.appending(component: name), inside: source),
+                  (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
             try fm.copyItem(at: file, to: output.appending(component: name))
         }
     }

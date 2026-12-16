@@ -115,8 +115,11 @@ public enum D4S4MathCore {
                 path: "d4s4",
                 reason: "D4S4 requires positive rows and columns divisible by \(D4S4Constants.columnsPerLadderIndexByte), got \(rows)x\(columns)")
         }
-        let expectedCodes = rows * (columns / D4S4Constants.valuesPerCode)
-        let expectedLadderIdx = rows * (columns / D4S4Constants.columnsPerLadderIndexByte)
+        let (expectedCodes, codesOv) = rows.multipliedReportingOverflow(by: columns / D4S4Constants.valuesPerCode)
+        let (expectedLadderIdx, ladderOv) = rows.multipliedReportingOverflow(by: columns / D4S4Constants.columnsPerLadderIndexByte)
+        guard !codesOv, !ladderOv else {
+            throw .modelConfigurationInvalid(path: "d4s4", reason: "D4S4 tensor dimensions overflow Int for \(rows)x\(columns)")
+        }
         let expectedTable = D4S4Constants.codebookSize * D4S4Constants.valuesPerCode
         guard payload.codes.count == expectedCodes,
               payload.rowScales.count == rows,
@@ -164,12 +167,18 @@ public enum D4S4MathCore {
         rows: Int,
         columns: Int
     ) throws(BasaltError) -> D4S4Payload {
-        guard rows > 0, columns > 0,
+        let (totalWeights, weightOv) = rows.multipliedReportingOverflow(by: columns)
+        guard rows > 0, columns > 0, !weightOv,
               columns.isMultiple(of: D4S4Constants.columnsPerLadderIndexByte),
-              weights.count == rows * columns else {
+              weights.count == totalWeights else {
             throw .modelConfigurationInvalid(
                 path: "d4s4",
                 reason: "D4S4 quantization requires \(rows)x\(columns) with columns divisible by \(D4S4Constants.columnsPerLadderIndexByte)")
+        }
+        guard weights.allSatisfy(\.isFinite) else {
+            throw .modelConfigurationInvalid(
+                path: "d4s4",
+                reason: "D4S4 quantization rejects non-finite (NaN/Inf) weights")
         }
         let table = canonicalCodebook()
         let ladder = canonicalLadder()
@@ -345,6 +354,11 @@ public enum QtipGaussianMathCore {
         return levels
     }
 
+    private static func validateAnyLayout(_ layout: QtipTapeLayout) throws(BasaltError) {
+        if (try? validate(layout, allowExpertRange: true)) != nil { return }
+        try validate(layout, allowExpertRange: false)
+    }
+
     public static func extractStates(
         codes: [UInt8],
         rows: Int,
@@ -352,7 +366,15 @@ public enum QtipGaussianMathCore {
         columns: Int,
         layout: QtipTapeLayout
     ) -> [UInt16] {
+        guard (try? validateAnyLayout(layout)) != nil,
+              rows > 0, rowBytes > 0, columns > 0,
+              codes.count >= rows * rowBytes else {
+            return []
+        }
         let blockColumns = layout.restartColumns == 0 ? columns : layout.restartColumns
+        guard columns.isMultiple(of: blockColumns), blockColumns.isMultiple(of: layout.vectorWidth) else {
+            return []
+        }
         let stepsPerRow = columns / layout.vectorWidth
         let stepsPerBlock = blockColumns / layout.vectorWidth
         let blockBits = stateBits + (stepsPerBlock - 1) * layout.transitionBits
@@ -384,14 +406,19 @@ public enum QtipGaussianMathCore {
         layout: QtipTapeLayout,
         codebook: UzuTrellisCodebook
     ) throws(BasaltError) -> [Float] {
+        try validateAnyLayout(layout)
         let rowBytes = try codeRowBytes(layout, columns: columns)
-        guard codes.count == rows * rowBytes, rowScales.count == rows else {
+        let (expectedCodes, ov) = rows.multipliedReportingOverflow(by: rowBytes)
+        guard rows > 0, !ov, codes.count == expectedCodes, rowScales.count == rows else {
             throw .modelConfigurationInvalid(
                 path: "qtip_gaussian",
                 reason: "Expected \(rows * rowBytes) code bytes and \(rows) scales, got \(codes.count) and \(rowScales.count)")
         }
         let states = extractStates(codes: codes, rows: rows, rowBytes: rowBytes, columns: columns, layout: layout)
         let levels = statesToLevels(states, vectorWidth: layout.vectorWidth)
+        guard levels.count == rows * columns else {
+            throw .modelConfigurationInvalid(path: "qtip_gaussian", reason: "QTIP state decoding produced unexpected length \(levels.count)")
+        }
         var output = [Float](repeating: 0, count: rows * columns)
         for row in 0 ..< rows {
             let rowScale = rowScales[row]
@@ -409,7 +436,14 @@ public enum QtipGaussianMathCore {
         layout: QtipTapeLayout,
         columns: Int
     ) throws(BasaltError) -> [UInt8] {
+        try validateAnyLayout(layout)
         let rowBytes = try codeRowBytes(layout, columns: columns)
+        let stepsPerRow = columns / layout.vectorWidth
+        guard states.count == stepsPerRow else {
+            throw .modelConfigurationInvalid(
+                path: "qtip_gaussian",
+                reason: "Expected \(stepsPerRow) QTIP tape states for \(columns) columns, got \(states.count)")
+        }
         let blockColumns = layout.restartColumns == 0 ? columns : layout.restartColumns
         let stepsPerBlock = blockColumns / layout.vectorWidth
         let blockBits = stateBits + (stepsPerBlock - 1) * layout.transitionBits

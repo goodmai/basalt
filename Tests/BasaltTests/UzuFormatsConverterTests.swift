@@ -445,6 +445,19 @@ extension UzuFormatsConverterTests {
         _ = try await UniversalModelConverter.convertToDirectory(request: req3, sourceURL: d4Dir, outputURL: affineDir) { _ in }
         let detAffine = try UniversalSourceReader.detect(at: affineDir)
         #expect(detAffine.format == "affine:4:32")
+
+        let inspectorReport = await ModelInspector().inspect(modelIdOrPath: d4Dir.path)
+        #expect(inspectorReport.detectedBitWidth == 2 && inspectorReport.quantizationMode == "d4s4")
+        #expect(!QuantizationRecipe.sinq.supports(target: .d4s4))
+        #expect(QuantizationRecipe.rtn.supports(target: .d4s4))
+        #expect(throws: BasaltError.self) {
+            _ = try D4S4MathCore.quantizeRows([Float](repeating: .nan, count: 16), rows: 1, columns: 16)
+        }
+
+        let affineToD4Dir = rootDir.appending(component: "affine-to-d4s4")
+        let req4 = ModelConversionRequest(source: affineDir.path, outputId: "local/aff-d4s4", target: .d4s4, stream: false)
+        _ = try await UniversalModelConverter.convertToDirectory(request: req4, sourceURL: affineDir, outputURL: affineToD4Dir) { _ in }
+        #expect(try UniversalSourceReader.detect(at: affineToD4Dir).format == "d4s4")
     }
 
     @Test("UzuUnreadTensorsAudit refuses unread and missing tensors via BasaltEnvironment strictUnreadCheck toggle")

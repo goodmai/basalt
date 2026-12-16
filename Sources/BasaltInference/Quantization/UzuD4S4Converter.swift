@@ -63,8 +63,10 @@ package enum UzuD4S4Converter {
         encoder.outputFormatting = [.sortedKeys]
         let fm = FileManager.default
         for shard in shards {
-            let url = sourceURL.appending(component: shard).resolvingSymlinksInPath()
-            let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
+            guard let url = UzuCheckpointConfigDetector.containedFileURL(sourceURL.appending(component: shard), inside: sourceURL) else {
+                throw .modelConfigurationInvalid(path: sourceURL.appending(component: shard).path, reason: "shard symlink escapes checkpoint root")
+            }
+            let size = (try? fm.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)[.size] as? Int64) ?? 0
             guard case .success(let header) = ModelInspector.readSafetensors(at: url, fileSize: size) else {
                 continue
             }
