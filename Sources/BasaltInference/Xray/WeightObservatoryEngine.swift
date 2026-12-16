@@ -128,31 +128,53 @@ public enum WeightObservatoryEngine {
     }
 
     public static func trajectory3D(model: Module, request: Trajectory3DRequest) -> Trajectory3DResponse {
-        let (matrix, epochLabels) = resolveTrajectoryMatrix(model: model, request: request)
-        let n = matrix.count
+        let (matrix, epochLabels, isCheckpoint) = resolveTrajectoryMatrix(model: model, request: request)
         let dims = matrix.first?.count ?? 3
+        let (bgRows, bgLabels) = resolveSharedLayerBackground(model: model, targetDims: dims)
         let projected: [[Double]]
+        let bgProjected: [[Double]]
         let optTime: Double
         switch request.method {
-        case .pca3d, .randproj3d:
-            projected = linear3DProject(matrix, dims: dims, salt: request.method == .pca3d ? 1 : 17)
+        case .pca3d:
+            let joint = PCA3DMath.projectJoint(foreground: matrix, background: bgRows)
+            projected = joint.foreground
+            bgProjected = joint.background
+            optTime = 1.0
+        case .randproj3d:
+            projected = linear3DProject(matrix, dims: dims, salt: 17)
+            bgProjected = linear3DProject(bgRows, dims: dims, salt: 17)
             optTime = 1.0
         case .mphate:
             let (coords, tOpt) = mphateDiffuse3D(matrix)
             projected = coords
+            bgProjected = PCA3DMath.projectJoint(foreground: matrix, background: bgRows).background
             optTime = tOpt
         case .tsne3d:
             projected = collapsedRingProject(matrix)
+            bgProjected = PCA3DMath.projectJoint(foreground: matrix, background: bgRows).background
             optTime = 2.0
         }
         let faithfulness = EmbeddingFaithfulnessMath.evaluate(highDim: matrix, lowDim: projected, k: request.kNeighbors)
-        let points = (0 ..< n).map { i in
-            let p = projected[i]
-            let e = i < epochLabels.count ? epochLabels[i] : i
-            let rowEnergy = matrix[i].reduce(0.0) { $0 + abs($1) } / Double(max(1, matrix[i].count))
-            return TrajectoryPoint3D(id: i, epoch: e, unitIndex: i, label: "E\(e)", coordinates: p, entropy: rowEnergy)
+        let points = buildTrajectoryPoints(coords: projected, rows: matrix, labels: epochLabels.map { "E\($0)" }, baseID: 0, isBackground: false)
+        let bgPoints = buildTrajectoryPoints(coords: bgProjected, rows: bgRows, labels: bgLabels, baseID: 10_000, isBackground: true)
+        let _ = isCheckpoint
+        return Trajectory3DResponse(
+            method: request.method, optimalDiffusionTime: optTime,
+            points: points, faithfulness: faithfulness, backgroundPoints: bgPoints
+        )
+    }
+
+    private static func buildTrajectoryPoints(
+        coords: [[Double]], rows: [[Double]], labels: [String], baseID: Int, isBackground: Bool
+    ) -> [TrajectoryPoint3D] {
+        coords.indices.map { i in
+            let rowEnergy = rows[i].reduce(0.0) { $0 + abs($1) } / Double(max(1, rows[i].count))
+            let label = labels.indices.contains(i) ? labels[i] : "P\(i)"
+            return TrajectoryPoint3D(
+                id: baseID + i, epoch: isBackground ? i : i, unitIndex: i,
+                label: label, coordinates: coords[i], entropy: rowEnergy
+            )
         }
-        return Trajectory3DResponse(method: request.method, optimalDiffusionTime: optTime, points: points, faithfulness: faithfulness)
     }
 
     private static func measureEigenvalues(rows: Int, columns: Int, block: (Range<Int>) -> MLXArray) -> [Double]? {
@@ -204,22 +226,80 @@ extension WeightObservatoryEngine {
         return Double(energy.item(Float.self))
     }
 
-    private static func resolveTrajectoryMatrix(model: Module, request: Trajectory3DRequest) -> ([[Double]], [Int]) {
+    private static func resolveTrajectoryMatrix(model: Module, request: Trajectory3DRequest) -> ([[Double]], [Int], Bool) {
         if let provided = request.checkpoints, !provided.isEmpty {
             let labels = request.epochLabels ?? Array(0 ..< provided.count)
-            return (provided, labels)
+            return (provided, labels, true)
         }
-        let views = WeightView.all(in: model).filter { $0.shape.count == 2 }
-        if let view = request.layerIndex.flatMap({ idx in views.indices.contains(idx) ? views[idx] : nil }) ?? views.first {
+        let views = WeightView.all(in: model)
+            .filter { $0.shape.count == 2 }
+            .sorted { $0.name < $1.name }
+        let preferred = request.layerIndex.flatMap { idx in views.indices.contains(idx) ? views[idx] : nil }
+            ?? views.first { $0.name.contains("layers.") && !$0.name.contains(".scales") && !$0.name.contains(".biases") && $0.shape[0] >= 24 && $0.shape[1] >= 16 }
+            ?? views.first { $0.name.contains("layers.") && !$0.name.contains(".scales") && !$0.name.contains(".biases") }
+            ?? views.first
+        if let view = preferred {
             let n = min(24, view.shape[0]), d = min(16, view.shape[1])
             let slice = view.rows(0 ..< n)[0..., 0 ..< d].asType(.float32)
             eval(slice)
             let flat = slice.asArray(Float.self).map(Double.init)
-            let rows = (0 ..< n).map { Array(flat[($0 * d) ..< (($0 + 1) * d)]) }
-            return (rows, Array(0 ..< n))
+            let rows = (0 ..< n).map { normalizeVector(Array(flat[($0 * d) ..< (($0 + 1) * d)])) }
+            return (rows, Array(0 ..< n), false)
         }
-        let fallback = (0 ..< 12).map { i in (0 ..< 8).map { d in cos(Double(i * d + 1)) } }
-        return (fallback, Array(0 ..< 12))
+        let fallback = (0 ..< 12).map { i in normalizeVector((0 ..< 8).map { d in cos(Double(i * d + 1)) }) }
+        return (fallback, Array(0 ..< 12), false)
+    }
+
+    private static func resolveSharedLayerBackground(
+        model: Module,
+        targetDims: Int,
+        maxLayers: Int = 48
+    ) -> (rows: [[Double]], labels: [String]) {
+        let candidates = WeightView.all(in: model).filter {
+            $0.shape.count == 2
+                && !$0.name.contains("switch_mlp")
+                && !$0.name.contains("experts.")
+                && !$0.name.contains(".scales")
+                && !$0.name.contains(".biases")
+        }.sorted { $0.name < $1.name }
+        var seen: Set<String> = []
+        var picked: [(order: Int, label: String, view: WeightView)] = []
+        for view in candidates {
+            let (order, label) = sharedLayerDescriptor(for: view.name)
+            guard seen.insert(label).inserted else { continue }
+            picked.append((order, label, view))
+        }
+        picked.sort { ($0.order, $0.label) < ($1.order, $1.label) }
+        var rows: [[Double]] = []
+        var labels: [String] = []
+        for item in picked.prefix(maxLayers) {
+            let r = min(32, item.view.shape[0])
+            let c = min(targetDims, item.view.shape[1])
+            guard r > 0, c > 0 else { continue }
+            let meanVec = item.view.rows(0 ..< r)[0..., 0 ..< c].asType(.float32).mean(axis: 0)
+            eval(meanVec)
+            let vals = meanVec.asArray(Float.self).map(Double.init)
+            let padded = (0 ..< targetDims).map { vals.indices.contains($0) ? vals[$0] : 0.0 }
+            rows.append(normalizeVector(padded))
+            labels.append(item.label)
+        }
+        return (rows, labels)
+    }
+
+    private static func sharedLayerDescriptor(for name: String) -> (Int, String) {
+        if let range = name.range(of: "layers.") {
+            let tail = name[range.upperBound...]
+            let digits = tail.prefix(while: \.isNumber)
+            if let idx = Int(digits) { return (idx, "L\(idx)") }
+        }
+        if name.contains("embed") { return (-1, "embed") }
+        if name.contains("lm_head") { return (Int.max - 1, "lm_head") }
+        return (Int.max - 2, String(name.split(separator: ".").last ?? Substring(name)))
+    }
+
+    private static func normalizeVector(_ v: [Double]) -> [Double] {
+        let norm = v.reduce(0.0) { $0 + $1 * $1 }.squareRoot()
+        return norm > 1e-12 ? v.map { $0 / norm } : v
     }
 
     private static func linear3DProject(_ mat: [[Double]], dims: Int, salt: Int) -> [[Double]] {

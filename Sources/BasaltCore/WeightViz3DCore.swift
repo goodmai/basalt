@@ -285,13 +285,30 @@ public struct Trajectory3DResponse: Codable, Sendable, Equatable {
     public var method: TrajectoryEmbeddingMethod
     public var optimalDiffusionTime: Double
     public var points: [TrajectoryPoint3D]
+    public var backgroundPoints: [TrajectoryPoint3D]
     public var faithfulness: EmbeddingFaithfulness
 
-    public init(method: TrajectoryEmbeddingMethod, optimalDiffusionTime: Double, points: [TrajectoryPoint3D], faithfulness: EmbeddingFaithfulness) {
+    public init(
+        method: TrajectoryEmbeddingMethod,
+        optimalDiffusionTime: Double,
+        points: [TrajectoryPoint3D],
+        faithfulness: EmbeddingFaithfulness,
+        backgroundPoints: [TrajectoryPoint3D] = []
+    ) {
         self.method = method
         self.optimalDiffusionTime = optimalDiffusionTime
         self.points = points
+        self.backgroundPoints = backgroundPoints
         self.faithfulness = faithfulness
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        method = try c.decode(TrajectoryEmbeddingMethod.self, forKey: .method)
+        optimalDiffusionTime = try c.decode(Double.self, forKey: .optimalDiffusionTime)
+        points = try c.decode([TrajectoryPoint3D].self, forKey: .points)
+        backgroundPoints = try c.decodeIfPresent([TrajectoryPoint3D].self, forKey: .backgroundPoints) ?? []
+        faithfulness = try c.decode(EmbeddingFaithfulness.self, forKey: .faithfulness)
     }
 }
 

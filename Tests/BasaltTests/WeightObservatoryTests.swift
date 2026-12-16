@@ -47,6 +47,12 @@ struct WeightObservatoryTests {
 
         let mapper = TDAMapperMath.buildMapperAndBarcodes(points: cloud, kNeighbors: 4, resolution: 4, gain: 0.35)
         #expect(!mapper.nodes.isEmpty && !mapper.h0Bars.isEmpty)
+
+        let bg = (0 ..< 6).map { i in (0 ..< 8).map { d in sin(Double(i + d) * 0.5) } }
+        let joint = PCA3DMath.projectJoint(foreground: cloud, background: bg)
+        #expect(joint.foreground.count == cloud.count && joint.background.count == bg.count)
+        #expect(joint.foreground.allSatisfy { $0.count == 3 && $0.allSatisfy(\.isFinite) })
+        #expect(joint.background.allSatisfy { $0.count == 3 && $0.allSatisfy(\.isFinite) })
     }
 
     @Test("#228 TinyModel engine executes Loss Landscape, TDA Mapper, RMT Spectrum, Trajectory3D, and SmoothQuant compare")
@@ -63,7 +69,9 @@ struct WeightObservatoryTests {
         #expect(!rmt.layers.isEmpty && rmt.zeroDataAudit)
 
         let mphate = try await engine.runTrajectory3D(Trajectory3DRequest(method: .mphate))
-        #expect(!mphate.points.isEmpty)
+        #expect(!mphate.points.isEmpty && !mphate.backgroundPoints.isEmpty)
+        let pca = try await engine.runTrajectory3D(Trajectory3DRequest(method: .pca3d))
+        #expect(!pca.points.isEmpty && !pca.backgroundPoints.isEmpty)
         let tsne = try await engine.runTrajectory3D(Trajectory3DRequest(method: .tsne3d))
         #expect(!tsne.faithfulness.faithful || tsne.faithfulness.warning != nil)
 
