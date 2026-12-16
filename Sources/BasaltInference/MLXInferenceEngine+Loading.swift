@@ -267,7 +267,7 @@ extension MLXInferenceEngine {
         learnPolarGeometry(ModelCache.config(at: effectiveSource), epoch: epoch)
         await probeKVZones(epoch: epoch)
         guard epoch == modelEpoch else { return }
-        await wireWorkingSet(epoch: epoch)
+        if wiredTicket == nil { await wireWorkingSet(epoch: epoch) }
         guard epoch == modelEpoch else { return }
         await probeKVHeads(directory: effectiveSource, epoch: epoch)
         guard epoch == modelEpoch else { return }
