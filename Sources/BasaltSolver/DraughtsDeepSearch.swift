@@ -51,6 +51,10 @@ public struct DraughtsSearchResult: Sendable, Equatable {
     }
 }
 
+private final class DraughtsMoveSlot {
+    var buffer = DraughtsMoveBuffer()
+}
+
 private struct DraughtsMoveBuffer {
     var actions = InlineArray<192, Int16>(repeating: 0)
     var scores = InlineArray<192, Int32>(repeating: 0)
@@ -114,7 +118,7 @@ private struct ChildMoveFrame {
 }
 
 private struct DraughtsSearchState<Board: DraughtsSearchBoard> {
-    static var maxPly: Int { 96 }
+    static var maxPly: Int { 64 }
     static var infinity: Int { 30_000 }
     static var winScore: Int { DraughtsTranspositionTable.winScore }
     static var winThreshold: Int { DraughtsTranspositionTable.winThreshold }
@@ -122,15 +126,16 @@ private struct DraughtsSearchState<Board: DraughtsSearchBoard> {
     let config: DraughtsSearchConfig
     let deadline: ContinuousClock.Instant
     let historyHashes: [UInt64]
-    var incrementalNNUE: DraughtsIncrementalNNUE?
+    let moveSlots: [DraughtsMoveSlot]
+    let incrementalNNUE: DraughtsIncrementalNNUE?
     var nodes = 0
     var stopped = false
     var allowStop = false
     var rootBestAction = -1
-    var searchPath = InlineArray<96, UInt64>(repeating: 0)
-    var searchPathValid = InlineArray<96, Bool>(repeating: false)
-    var killer1 = InlineArray<96, Int16>(repeating: -1)
-    var killer2 = InlineArray<96, Int16>(repeating: -1)
+    var searchPath = InlineArray<64, UInt64>(repeating: 0)
+    var searchPathValid = InlineArray<64, Bool>(repeating: false)
+    var killer1 = InlineArray<64, Int16>(repeating: -1)
+    var killer2 = InlineArray<64, Int16>(repeating: -1)
     var historyTable: [Int32]
 
     init(
@@ -142,23 +147,24 @@ private struct DraughtsSearchState<Board: DraughtsSearchBoard> {
         self.config = config
         self.deadline = deadline
         self.historyHashes = historyHashes
+        self.moveSlots = (0 ..< Self.maxPly).map { _ in DraughtsMoveSlot() }
         self.incrementalNNUE = variantNNUE.map { DraughtsIncrementalNNUE(variant: $0, maxPly: Self.maxPly) }
         self.historyTable = [Int32](repeating: 0, count: Board.actionSpaceSize)
     }
 
     mutating func run(position: Board, table: inout DraughtsTranspositionTable) -> DraughtsSearchResult {
         let start = ContinuousClock.now
-        var rootMoves = DraughtsMoveBuffer()
-        rootMoves.populate(from: position.legalMask, wordCount: Board.maskWordCount)
-        guard position.outcome == .ongoing, rootMoves.count > 0 else {
+        let rootSlot = moveSlots[0]
+        rootSlot.buffer.populate(from: position.legalMask, wordCount: Board.maskWordCount)
+        guard position.outcome == .ongoing, rootSlot.buffer.count > 0 else {
             return DraughtsSearchResult(bestAction: nil, score: 0, depth: 0, nodes: 0, elapsedSeconds: 0)
         }
         incrementalNNUE?.setRoot(position.nnuePlanes)
         table.newSearch()
-        var bestAction = Int(rootMoves.actions[0])
+        var bestAction = Int(rootSlot.buffer.actions[0])
         var bestScore = 0
         var completedDepth = 0
-        let targetDepth = rootMoves.count == 1 ? 1 : config.maxDepth
+        let targetDepth = rootSlot.buffer.count == 1 ? 1 : config.maxDepth
 
         for depth in 1 ... targetDepth {
             allowStop = depth > config.minDepth
@@ -234,31 +240,31 @@ private struct DraughtsSearchState<Board: DraughtsSearchBoard> {
             return pruned
         }
 
-        var moves = DraughtsMoveBuffer()
-        moves.populate(from: position.legalMask, wordCount: Board.maskWordCount)
-        if moves.count == 0 { return -Self.winScore + ply }
+        let slot = moveSlots[ply]
+        slot.buffer.populate(from: position.legalMask, wordCount: Board.maskWordCount)
+        if slot.buffer.count == 0 { return -Self.winScore + ply }
 
-        scoreMoves(&moves, position: position, ttAction: probe.bestAction, ply: ply)
+        scoreMoves(&slot.buffer, position: position, ttAction: probe.bestAction, ply: ply)
         searchPath[ply] = repHash
         searchPathValid[ply] = !position.isMidCaptureChain
-        let extensionPly = (moves.count == 1 && !position.isMidCaptureChain && ply < 32) ? 1 : 0
+        let extensionPly = (slot.buffer.count == 1 && !position.isMidCaptureChain && ply < 32) ? 1 : 0
         let frame = SearchFrame(
             depth: depth, ply: ply, alpha: alpha, beta: beta, extensionPly: extensionPly, key: key)
-        return searchMoves(position: position, moves: &moves, frame: frame, table: &table)
+        return searchMoves(position: position, slot: slot, frame: frame, table: &table)
     }
 
     private mutating func searchMoves(
         position: Board,
-        moves: inout DraughtsMoveBuffer,
+        slot: DraughtsMoveSlot,
         frame: SearchFrame,
         table: inout DraughtsTranspositionTable
     ) -> Int {
         var low = frame.alpha
         var best = -Self.infinity
-        var bestMove = Int(moves.actions[0])
+        var bestMove = Int(slot.buffer.actions[0])
 
-        for idx in 0 ..< moves.count {
-            let action = moves.pickBest(startingAt: idx)
+        for idx in 0 ..< slot.buffer.count {
+            let action = slot.buffer.pickBest(startingAt: idx)
             let child = ChildMoveFrame(
                 action: action, moveIndex: idx, depth: frame.depth, ply: frame.ply,
                 low: low, beta: frame.beta, extensionPly: frame.extensionPly)
@@ -282,31 +288,37 @@ private struct DraughtsSearchState<Board: DraughtsSearchBoard> {
 }
 
 extension DraughtsSearchState {
+    @inline(never)
+    private func advanceChild(position: Board, action: Int, ply: Int) -> (next: Board, sideToMoveChanged: Bool)? {
+        var next = position
+        guard let step = try? next.step(action) else { return nil }
+        incrementalNNUE?.pushChild(
+            ply: ply, from: position.nnuePlanes, to: next.nnuePlanes, sideToMoveChanged: step.sideToMoveChanged
+        )
+        return (next, step.sideToMoveChanged)
+    }
+
     private mutating func evaluateChild(
         position: Board,
         child: ChildMoveFrame,
         table: inout DraughtsTranspositionTable
     ) -> Int {
-        var next = position
-        guard let step = try? next.step(child.action) else { return -Self.infinity }
-        if incrementalNNUE != nil {
-            incrementalNNUE?.pushChild(
-                ply: child.ply, from: position.nnuePlanes, to: next.nnuePlanes, sideToMoveChanged: step.sideToMoveChanged
-            )
+        guard let stepped = advanceChild(position: position, action: child.action, ply: child.ply) else {
+            return -Self.infinity
         }
-        if !step.sideToMoveChanged {
+        if !stepped.sideToMoveChanged {
             return searchNode(
-                position: next, depth: child.depth, ply: child.ply + 1,
+                position: stepped.next, depth: child.depth, ply: child.ply + 1,
                 alpha: child.low, beta: child.beta, table: &table)
         }
         let nextDepth = max(0, child.depth - 1 + child.extensionPly)
         if child.moveIndex == 0 {
             return -searchNode(
-                position: next, depth: nextDepth, ply: child.ply + 1,
+                position: stepped.next, depth: nextDepth, ply: child.ply + 1,
                 alpha: -child.beta, beta: -child.low, table: &table)
         }
         let reduction = lmrReduction(position: position, child: child)
-        return searchLateChild(next: next, child: child, nextDepth: nextDepth, reduction: reduction, table: &table)
+        return searchLateChild(next: stepped.next, child: child, nextDepth: nextDepth, reduction: reduction, table: &table)
     }
 
     private func lmrReduction(position: Board, child: ChildMoveFrame) -> Int {
@@ -358,36 +370,29 @@ extension DraughtsSearchState {
             return evaluateLeaf(position, ply: ply)
         }
 
-        var moves = DraughtsMoveBuffer()
-        moves.populate(from: position.legalMask, wordCount: Board.maskWordCount)
-        if moves.count == 0 { return -Self.winScore + ply }
+        let slot = moveSlots[ply]
+        slot.buffer.populate(from: position.legalMask, wordCount: Board.maskWordCount)
+        if slot.buffer.count == 0 { return -Self.winScore + ply }
 
         let frame = SearchFrame(depth: qDepth, ply: ply, alpha: low, beta: beta, extensionPly: forcedCapture ? 1 : 0, key: 0)
-        return searchQuiescenceMoves(position: position, moves: &moves, frame: frame)
+        return searchQuiescenceMoves(position: position, slot: slot, frame: frame)
     }
 
     private mutating func searchQuiescenceMoves(
         position: Board,
-        moves: inout DraughtsMoveBuffer,
+        slot: DraughtsMoveSlot,
         frame: SearchFrame
     ) -> Int {
         let forcedCapture = frame.extensionPly == 1
         var currentLow = frame.alpha
         var best = forcedCapture ? -Self.infinity : frame.alpha
-        for idx in 0 ..< moves.count {
-            let action = Int(moves.actions[idx])
+        for idx in 0 ..< slot.buffer.count {
+            let action = Int(slot.buffer.actions[idx])
             if !forcedCapture && !position.isTactical(action) { continue }
-            var next = position
-            guard let step = try? next.step(action) else { continue }
-            if incrementalNNUE != nil {
-                incrementalNNUE?.pushChild(
-                    ply: frame.ply, from: position.nnuePlanes, to: next.nnuePlanes,
-                    sideToMoveChanged: step.sideToMoveChanged
-                )
-            }
-            let score = step.sideToMoveChanged
-                ? -quiescence(position: next, qDepth: frame.depth - 1, ply: frame.ply + 1, alpha: -frame.beta, beta: -currentLow)
-                : quiescence(position: next, qDepth: frame.depth, ply: frame.ply + 1, alpha: currentLow, beta: frame.beta)
+            guard let stepped = advanceChild(position: position, action: action, ply: frame.ply) else { continue }
+            let score = stepped.sideToMoveChanged
+                ? -quiescence(position: stepped.next, qDepth: frame.depth - 1, ply: frame.ply + 1, alpha: -frame.beta, beta: -currentLow)
+                : quiescence(position: stepped.next, qDepth: frame.depth, ply: frame.ply + 1, alpha: currentLow, beta: frame.beta)
             if stopped { return 0 }
             if score > best { best = score }
             if score > currentLow { currentLow = score }
