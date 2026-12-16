@@ -144,6 +144,17 @@
 - **Обратимая хирургия (`--research-tools`).** `intervene`, `weights_delta`, `tensor_pack`/`tensor_unpack`, `activation_contrast`, `steer_search`/`steer_commit`, `experiment_compare` и `introspect` — любое изменение представляет собой отменяемое наложение в памяти с TTL и журналом аудита; веса на диске никогда не затрагиваются.
 - **Исполняемые бенчмарки.** Официальная 5-ступенчатая лестница программирования (включая лунную миссию Земля–Луна), ARC-AGI pass@2 и `TS Solver v3` (**95.0%** мастерства по 7 бакетам).
 
+<table>
+  <tr>
+    <td align="center" width="50%"><img src="docs/monograph/images/weight-viz-3d/qwen4-loss-landscape-3d.gif" alt="Живой 3D Loss Landscape в BasaltMac на Qwen4-35B-A3B"><br><sub><b>3D Loss Landscape</b> (<code>Qwen4-35B-A3B</code>, <code>47.5 мс</code>)</sub></td>
+    <td align="center" width="50%"><img src="docs/monograph/images/weight-viz-3d/qwen4-trajectory-pca3d.gif" alt="Живая 3D-траектория PCA-3D в BasaltMac на Qwen4-35B-A3B"><br><sub><b>3D-траектория (<code>PCA-3D</code>)</b> (<code>T=0.85, C=0.88</code>)</sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="50%"><img src="docs/monograph/images/weight-viz-3d/qwen4-smoothquant-alpha-sweep.gif" alt="Живой SmoothQuant / MACaQ свип альфы в BasaltMac на Qwen4-35B-A3B"><br><sub><b>Свип SmoothQuant / MACaQ α</b> (<code>10.54×</code> снижение пиков)</sub></td>
+    <td align="center" width="50%"><img src="docs/monograph/images/weight-viz-3d/qwen4-moe-routing-domains.gif" alt="Живая маршрутизация MoE по 6 доменам в BasaltMac на Qwen4-35B-A3B"><br><sub><b>Живой роутинг MoE (6 доменов)</b> (<code>256</code> экспертов, <code>97.98%</code> SIEVE+PSR)</sub></td>
+  </tr>
+</table>
+
 Подробнее: [Model X-Ray (Glass-Box) и инструменты исследований](docs/research-tools.md) · [научные основы (95+ статей)](docs/research-foundations.md) · [бенчмарки](docs/benchmarks.md)
 
 ## Basalt для Mac

@@ -86,6 +86,23 @@ Comparing the log-log slope exponent $\alpha$ distinguishes four physical states
 
 Applied to MoE architectures, plotting layer-wise distributions of exponents $\alpha_e$ across all experts in a layer yields a fast, data-free degradation indicator: when the main group of experts lies in $2 < \alpha_e < 3$ while individual experts remain in the Gaussian bulk $\alpha_e > 3.5$ or fall below $\alpha_e < 2.0$, this identifies under-trained ("dead") experts and experts overfitted to a narrow token subset, respectively.
 
+### Live `BasaltMac` Captures on `Qwen4-35B-A3B` (Methods 1–3)
+
+Captured live on Apple M4 Pro (24 GB) via `BasaltMac` `ObservatoryRootView` (`POST /v1/xray/{loss-landscape,tda-mapper,rmt-spectrum}`) on [`goodmai/Qwen4-35B-A3B-PV-MACaQ-3bit-Affine-MLX`](https://huggingface.co/goodmai/Qwen4-35B-A3B-PV-MACaQ-3bit-Affine-MLX):
+
+| Method 1: 3D Loss Landscape (`47.5 ms`, `11×11`, `saddleBarrier = 0.0000`) | Method 2: TDA Mapper & $H_0/H_1$ (`9.6 ms`, `28` nodes, `60` edges, `Cyclic Score = 1.000`) |
+| :---: | :---: |
+| ![Qwen4-35B 3D Loss Landscape spin](images/weight-viz-3d/qwen4-loss-landscape-3d.gif) | ![Qwen4-35B TDA Mapper and H0/H1 persistence barcodes](images/weight-viz-3d/qwen4-tda-mapper.png) |
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/weight-viz-3d/qwen4-rmt-spectrum-dark.png">
+    <img src="images/weight-viz-3d/qwen4-rmt-spectrum-light.png" alt="Method 3: RMT / HTSR eigenvalue spectrum on Qwen4-35B-A3B (meanAlpha = 2.0028, Zero-Data RMT Audit)" width="78%">
+  </picture>
+  <br>
+  <sub><b>Method 3 (Zero-Data RMT Audit, 34.5 ms):</b> 12 layers analyzed on Qwen4-35B-A3B, yielding <code>meanAlpha = 2.0028</code> right at the critical HTSR boundary (3 <code>healthy_htsr</code> layers at α=2.01–2.54, 9 <code>spin_glass</code> layers).</sub>
+</p>
+
 ## Chapter 3. Nonlinear Projections of Training Dynamics and 3D Tensor Quantization Geometry
 
 When a diagnostic task requires tracking the joint evolution of hidden units across all layers over training epochs, evaluating geometric divergence of expert subnetworks, or preparing Transformer weights and activations for low-bit deployment, static slices are complemented by multislice diffusion geometry and 3D tensor channel profiling.
@@ -125,6 +142,14 @@ The migration strength parameter $\alpha \in [0, 1]$ balances peak heights betwe
 
 Aligning the two 3D landscapes preserves FP16 accuracy at the scale of `OPT-175B`, `MT-NLG 530B`, `Llama-1/2/3`, `Falcon`, `Mistral`, and sparse MoE `Mixtral 8x7B`, delivering up to 1.51× inference speedup in `PyTorch` and up to 1.96× memory savings on `NVIDIA A100/H100` and `AMD Instinct MI300X` accelerators (whereas mixed-precision outlier isolation in `LLM.int8()` typically runs slower than baseline FP16 due to exception-routing overhead).
 
+### Live `BasaltMac` Dynamics on `Qwen4-35B-A3B` (Methods 4–5)
+
+| Method 4: `PCA-3D` Epoch Trajectory (`7.8 ms`, `T=0.845, C=0.877, Stress-1=0.597`) | Method 5: `SmoothQuant / MACaQ` `α = 0.0 ↔ 1.0` Sweep (`10.54×` peak reduction @ `α=0.50`) |
+| :---: | :---: |
+| ![Qwen4-35B PCA-3D epoch trajectory](images/weight-viz-3d/qwen4-trajectory-pca3d.gif) | ![Qwen4-35B SmoothQuant alpha sweep across 3 prompts](images/weight-viz-3d/qwen4-smoothquant-alpha-sweep.gif) |
+
+<sub>Note: On the same Qwen4-35B-A3B weights, `t-SNE-3D` dropped to `Trustworthiness = 0.605, Continuity = 0.649, Stress-1 = 6.568` (flagged automatically by the faithfulness guard), confirming this monograph's central methodological finding on a live 35B MoE model. Across 3 diverse prompts (`POST /v1/xray/outliers`, `1009.7 ms`), Layer 15 exhibited peak activation outliers (`excessKurtosis = 303.46`, `crestFactor = 84.10`) while Layer 3 showed strong attention sinks (`0.635`).</sub>
+
 ## Chapter 4. Visualizing Routing, Specialization, and Spatial 3D Intelligence in Mixture-of-Experts (MoE) Models
 
 In sparse Mixture-of-Experts Transformers, the dense feed-forward network (FFN) block is replaced by a bank of $E$ parallel expert subnetworks $\{f_e\}_{e=1}^E$ (augmented in modern architectures with $K_s$ permanently active shared experts) and a router activating only a small subset of experts for each input token. The router forms the model's control plane: it determines which parameters receive gradient signal, whether functional specialization emerges or expert collapse occurs, and how network traffic is distributed across cluster GPU nodes.
@@ -148,6 +173,16 @@ At the third, systems-engineering level, metrics of the distributed `All-to-All`
 | **1. Control-Plane Loop** *(`DeepSeek-V3` Control Plane)* | Token vector $\mathbf{h}_t$ branches into a permanently active shared expert and a sigmoid router with a non-gradient thermostat bias feedback loop $b_i$ to the routed expert pool | Shared expert — neutral dark gray; active selected experts — saturated blue, teal, warm orange, magenta; inactive experts — pale gray dashed | **Normal:** dynamic $b_i \pm \gamma$ adjustment keeps all branches active with zero token drop (`drop = 0%`). **Pathology:** breaking feedback shuts down $>90\%$ of the pool. |
 | **2. Two-Tier Token & Layer Tracing** *(`MixtureKit`, `ACL 2026`)* | Top tier: text ribbon with individual highlighting of each token and expert index. Bottom tier: `Layer l × Expert i` matrix of normalized load $f_i^{(l)}$ | Tokens inherit the categorical color of their primary expert; layer matrix uses a diverging scale centered on $f_i = 1.0$ (blue-green balance $\to$ bright red overload) | **Healthy specialization:** stable color separation by language/script and mosaic coverage of the layer map. **Expert collapse:** a single bright red vertical stripe against empty gray columns. |
 | **3. Spatio-Temporal 3D Scene** *(`MoE-GS`, `ICLR 2026` / `3D-MoE`)* | 3D cloud of 3D Gaussian ellipsoids or voxel regions $(x, y, z, t)$ weighted by an adaptive router according to local motion type | Saturated blue — static 3D background expert; teal — smooth deformation expert; warm orange / magenta — fast rotational and articulated dynamics expert | **Normal:** smooth spatial transitions of expert weights along moving 3D object boundaries. **Pathology:** high-frequency flickering of assignments across neighboring 3D Gaussians. |
+
+### Live 6-Domain MoE Routing Dynamics on `Qwen4-35B-A3B` (Method 6)
+
+Captured live via `GET /v1/telemetry/frontier` across 6 sequential domain prompts (`40` layers × `256` experts, `SIEVE + RoutePrior + PSR` expert streaming with `97.98%` hit rate vs `95.38%` LRU):
+
+<p align="center">
+  <img src="images/weight-viz-3d/qwen4-moe-routing-domains.gif" alt="Live Qwen4-35B-A3B 256-expert MoE routing delta heatmaps across 6 prompt domains" width="78%">
+  <br>
+  <sub><b>Method 6 (Live MoE Specialization):</b> Per-prompt delta routing across L0–L7 shifts top activated experts cleanly between Metal/GPU (<code>116, 204, 36</code>), Russian Math (<code>35, 100, 43</code>), Rust Code (<code>25, 126, 116</code>), Japanese (<code>116, 8, 100</code>), PostgreSQL (<code>96, 116, 36</code>), and Creative Haiku (<code>116, 100, 8</code>).</sub>
+</p>
 
 ## Appendix A. Summary Multilingual Bibliographic and Terminological Registry (9 Languages, 2000–2027)
 
