@@ -10,28 +10,10 @@ package enum RubricFileReader {
         maxBytes: Int = defaultMaxBytes
     ) throws(BasaltError) -> Data {
         let expanded = (path as NSString).expandingTildeInPath
-        let fd = Darwin.open(expanded, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        if fd < 0 {
-            let code = errno
-            let reason = code == ELOOP ? "symbolic links are not permitted" : String(cString: strerror(code))
-            throw .invalidRequestStructure(details: "\(prefix): cannot open file \(expanded): \(reason)")
-        }
-        var statBuf = stat()
-        guard Darwin.fstat(fd, &statBuf) == 0, (statBuf.st_mode & S_IFMT) == S_IFREG else {
-            _ = Darwin.close(fd)
-            throw .invalidRequestStructure(details: "\(prefix): \(expanded) must be a regular file")
-        }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        do {
-            let data = try handle.read(upToCount: maxBytes + 1) ?? Data()
-            guard data.count <= maxBytes else {
-                throw BasaltError.invalidRequestStructure(details: "\(prefix): file \(expanded) exceeds \(maxBytes >> 20) MiB limit")
-            }
-            return data
-        } catch let error as BasaltError {
-            throw error
+        do throws(BasaltError) {
+            return try PosixIO.readRegularFile(path: expanded, maxBytes: maxBytes)
         } catch {
-            throw .invalidRequestStructure(details: "\(prefix): cannot read file \(expanded): \(error.localizedDescription)")
+            throw .invalidRequestStructure(details: "\(prefix): \(error.localizedDescription)")
         }
     }
 }

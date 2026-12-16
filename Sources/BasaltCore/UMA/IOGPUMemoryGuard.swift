@@ -93,15 +93,11 @@ public struct IOGPUMemoryGuard: Sendable, Equatable {
     }
 
     public static func querySysctlWiredLimitBytes() -> Int64? {
-        var megabytes: UInt64 = 0
-        var size = MemoryLayout<UInt64>.size
-        if sysctlbyname("iogpu.wired_limit_mb", &megabytes, &size, nil, 0) == 0, megabytes > 0 {
+        if let megabytes = DarwinSysctl.uint64("iogpu.wired_limit_mb"), megabytes > 0 {
             let (bytes, overflow) = Int64(clamping: megabytes).multipliedReportingOverflow(by: 1_048_576)
             return overflow ? Int64.max : bytes
         }
-        var mb32: UInt32 = 0
-        var size32 = MemoryLayout<UInt32>.size
-        if sysctlbyname("iogpu.wired_limit_mb", &mb32, &size32, nil, 0) == 0, mb32 > 0 {
+        if let mb32 = DarwinSysctl.uint32("iogpu.wired_limit_mb"), mb32 > 0 {
             return Int64(mb32) * 1_048_576
         }
         return nil

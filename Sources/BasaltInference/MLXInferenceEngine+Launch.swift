@@ -181,7 +181,6 @@ extension MLXInferenceEngine {
         promptTokenCount: Int, context: ModelContext, iterator: consuming T, tools: [ToolSpec]?,
         toolCallPolicy: ToolCallPolicy, since started: ContinuousClock.Instant = .now
     ) -> (AsyncStream<Generation>, Task<Void, Never>, TimeInterval, OnyxReasoningBox?) {
-        Stream.defaultStream.synchronize()
         let prefill = (ContinuousClock.now - started).inSeconds
         var config = context.configuration
         if config.toolCallFormat == nil { config.toolCallFormat = context.model.toolCallFormat }

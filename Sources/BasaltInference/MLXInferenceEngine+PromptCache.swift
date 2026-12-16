@@ -35,6 +35,32 @@ struct AnchorSearch: Sendable {
 }
 
 extension MLXInferenceEngine {
+    func evaluateDrafterContinuity(
+        namespace: String?,
+        tokens: [Int],
+        leasedCount: Int,
+        boundary: Int
+    ) -> (prefix: MTPPrefix?, decision: DrafterContinuityDecision) {
+        guard let namespace, leasedCount > 0 else {
+            return (nil, .rePrefillFromScratch(reason: "no reusable checkpoint"))
+        }
+        let prefixTokens = Array(tokens.prefix(leasedCount))
+        let stored = mtpPrefixes.last { $0.namespace == namespace && $0.tokens == prefixTokens }?.prefix
+        let residency: DrafterTailResidency = stored.map { $0.isDeviceResident ? .deviceResident : .hostResident } ?? .missing
+        let kind: ContinuityCheckpointKind = leasedCount > boundary ? .terminalPostGeneration : .promptBoundary
+        let boundaryPrefixTokens = Array(tokens.prefix(min(boundary, leasedCount)))
+        let hasBoundaryPrefix = boundary > 0 && boundary < leasedCount
+            && mtpPrefixes.contains { $0.namespace == namespace && $0.tokens == boundaryPrefixTokens && $0.prefix.isDeviceResident }
+        let decision = DrafterPrefillContinuityGuard.evaluate(DrafterContinuityInput(
+            checkpointKind: kind,
+            tailResidency: residency,
+            reusedTokens: leasedCount,
+            appendedTokens: max(0, tokens.count - leasedCount),
+            promptBoundaryTokens: hasBoundaryPrefix ? boundary : 0
+        ))
+        return (stored, decision)
+    }
+
     func restoreIfNeeded(_ namespace: String?, drafts: Bool, tokens: [Int], container: ModelContainer, epoch: ModelEpoch) async throws {
         await noteRetokenizedPrefix(namespace, tokens: tokens, container: container, epoch: epoch)
         guard let namespace, !drafts || !modelFacts.mtpDrafterKeepsState else { return }
@@ -109,7 +135,9 @@ extension MLXInferenceEngine {
         }
         return search.found
     }
+}
 
+extension MLXInferenceEngine {
     func restoreFromDisk(_ namespace: String, prompt: [Int], container: ModelContainer, epoch: ModelEpoch) async {
         guard promptCacheDisk != nil, modelFingerprint != nil, !kvSharedRowApplies,
               promptCaches.storedPrefix(of: prompt, in: namespace) < prompt.count - 1,

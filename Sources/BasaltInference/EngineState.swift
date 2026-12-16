@@ -9,6 +9,7 @@ struct ModelFacts: Sendable {
     var samplingDefaults = SamplingDefaults()
     var controlTokens = ControlTokenGuard.none
     var controlTokenMetrics = ControlTokenTelemetry()
+    var specialThinkingClosers: Set<String> = []
     var fingerprint: String?
     var description = ""
     var hasMTPDrafter = false

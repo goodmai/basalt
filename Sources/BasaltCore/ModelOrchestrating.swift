@@ -68,6 +68,10 @@ public protocol ModelOrchestrating: Actor {
         unloadingModel unloads: Bool, _ body: @escaping @Sendable () async throws(BasaltError) -> T
     ) async throws(BasaltError) -> (value: T, swap: Duration)
     func sharedImagePromptEmbedding(_ prompt: String, dimension: Int) async throws -> [Float]?
+    func sleepModel() async throws(BasaltError) -> ModelSleepStatus
+    func wakeModel() async throws(BasaltError) -> ModelSleepStatus
+    func applyMemoryCap(bytes: Int64?, candidates: [CacheYieldCandidate]) async throws(BasaltError) -> MemoryCapStatus
+    func memoryCapStatus() async -> MemoryCapStatus
 }
 
 extension ModelOrchestrating {
@@ -81,6 +85,37 @@ extension ModelOrchestrating {
 
     public func sharedImagePromptEmbedding(_ prompt: String, dimension: Int) async throws -> [Float]? {
         nil
+    }
+
+    public func sleepModel() async throws(BasaltError) -> ModelSleepStatus {
+        ModelSleepStatus(status: "sleeping", sleeping: true, modelId: nil, releasedBytes: 0)
+    }
+
+    public func wakeModel() async throws(BasaltError) -> ModelSleepStatus {
+        ModelSleepStatus(status: "awake", sleeping: false, modelId: currentModelId.isEmpty ? nil : currentModelId, releasedBytes: 0)
+    }
+
+    public func applyMemoryCap(bytes: Int64?, candidates: [CacheYieldCandidate]) async throws(BasaltError) -> MemoryCapStatus {
+        let plan = bytes.map { MemoryYieldRanker.planToCap(candidates: candidates, currentBytes: 0, capBytes: $0) }
+        return MemoryCapStatus(
+            capBytes: bytes,
+            isSleeping: false,
+            sleepingModelId: nil,
+            activeModelId: currentModelId.isEmpty ? nil : currentModelId,
+            reclaimedBytes: plan?.reclaimedBytes ?? 0,
+            yieldPlan: plan
+        )
+    }
+
+    public func memoryCapStatus() async -> MemoryCapStatus {
+        MemoryCapStatus(
+            capBytes: nil,
+            isSleeping: false,
+            sleepingModelId: nil,
+            activeModelId: currentModelId.isEmpty ? nil : currentModelId,
+            reclaimedBytes: 0,
+            yieldPlan: nil
+        )
     }
 
     public func researchIfIdle<T: Sendable>(

@@ -92,6 +92,10 @@ public struct BasaltEnvironment: Sendable, Equatable {
         }.filter { !$0.isEmpty }
     }
 
+    public func filtered(keys: Set<String>) -> [String: String] {
+        values.filter { keys.contains($0.key) && !$0.value.isEmpty }
+    }
+
     public var apiKey: String? { string(.apiKey) }
     public var strictNonHealthAuth: Bool { bool(.strictNonHealthAuth, default: false) }
     public var hfEndpoint: String? { string(.hfEndpoint) }

@@ -67,6 +67,8 @@ struct ChatPipeline: Sendable {
         var assistantPrefix: String? = nil
         var controlTokenPolicy: ControlTokenPolicy? = nil
         var latentReasoning: LatentReasoningConfig? = nil
+        var maxToolCalls: Int? = nil
+        var stopStrings: [String]? = nil
     }
 
     struct Prepared: Sendable {
@@ -130,11 +132,6 @@ struct ChatPipeline: Sendable {
         } catch {
             throw decodeFailure(error, failure, bodyBytes: data.count)
         }
-    }
-
-    func decodeFailure(_ error: any Error, _ failure: String, bodyBytes: Int) -> Rejection {
-        fputs("🔴 [\(label)] decode error: \(error) (body: \(bodyBytes) bytes)\n", stderr)
-        return rejection(.badRequest, "\(failure): \(error.localizedDescription)")
     }
 
     static func object(in data: Data) -> [String: Any]? {
@@ -208,6 +205,8 @@ struct ChatPipeline: Sendable {
         built.assistantPrefix = input.assistantPrefix
         built.controlTokenPolicy = input.controlTokenPolicy
         built.latentReasoning = input.latentReasoning
+        built.maxToolCalls = input.maxToolCalls
+        built.stopStrings = input.stopStrings
         built.responseFormat = input.responseFormat
         built.dryMultiplier = input.sampling.antiRepetition.dryMultiplier
         built.dryBase = input.sampling.antiRepetition.dryBase
@@ -230,6 +229,13 @@ struct ChatPipeline: Sendable {
         let restModel = input.model.map(ModelsController.restModel(from:))
         if restModel == .path { throw rejection(.badRequest, ModelsController.pathRejected) }
         return Prepared(request: request, requestedModel: service.isService ? nil : restModel?.repoId)
+    }
+}
+
+extension ChatPipeline {
+    private func decodeFailure(_ error: any Error, _ failure: String, bodyBytes: Int) -> Rejection {
+        fputs("🔴 [\(label)] decode error: \(error) (body: \(bodyBytes) bytes)\n", stderr)
+        return rejection(.badRequest, "\(failure): \(error.localizedDescription)")
     }
 }
 

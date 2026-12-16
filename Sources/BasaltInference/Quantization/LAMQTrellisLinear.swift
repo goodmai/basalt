@@ -142,8 +142,8 @@ package final class LAMQTrellisLinear: Linear, Quantized {
             / TrellisSRAMMetalKernels.rowsPerHalfWarp
         let mvNtg = TrellisSRAMMetalKernels.threadgroupCount(blocks: mvBlocks)
         let dnNtg = TrellisSRAMMetalKernels.threadgroupCount(blocks: spec.outFeatures)
-        self.matvecMeta = MLXArray([UInt32(spec.outFeatures), UInt32(mvNtg)])
-        self.denseMeta = MLXArray([UInt32(spec.outFeatures), UInt32(dnNtg)])
+        self.matvecMeta = MLXArray([UInt32(spec.outFeatures), UInt32(mvNtg), 0, 0, 0, 0, 0, 0])
+        self.denseMeta = MLXArray([UInt32(spec.outFeatures), UInt32(dnNtg), 0, 0, 0, 0, 0, 0])
         self._scales.wrappedValue = packed.scales
         self._lut.wrappedValue = packed.lut
         self._signsIn.wrappedValue = inFact!.signs

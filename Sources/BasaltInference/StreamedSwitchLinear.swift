@@ -369,7 +369,9 @@ final class ExpertStore {
         state.inFlight.take()?.finish()
         if let flight = state.packFlight {
             state.packFlight = nil
-            stats.bytesRead += flight.finish(into: &modules, layouts: layouts)
+            let readBytes = flight.finish(into: &modules, layouts: layouts)
+            stats.bytesRead += readBytes
+            stats.reqBytesHidden += readBytes
         }
     }
 
@@ -388,6 +390,7 @@ final class ExpertStore {
                 if let ahead = modules[sibling].table.place(ids, prefetch: true) {
                     siblingLoads.append((sibling, ahead.loads))
                     stats.evictions += ahead.evictions
+                    recordCarryoverWaste(module: sibling, wastedSlots: ahead.carryoverWasted)
                 }
             }
         }
@@ -396,6 +399,7 @@ final class ExpertStore {
         stats.misses += placement.misses
         stats.evictions += placement.evictions
         stats.prefetchHits += placement.prefetchHits
+        recordCarryoverWaste(module: module, wastedSlots: placement.carryoverWasted)
         return placement.slots
     }
 }
@@ -422,10 +426,13 @@ extension ExpertStore {
                 loadRequests += requests(module: member, remaining)
                 stats.warmed += placement.loads.count
                 stats.evictions += placement.evictions
+                recordCarryoverWaste(module: member, wastedSlots: placement.carryoverWasted)
             }
         }
         synchronizeSlotWrites(modules: dirtyModules)
         ExpertReader.read(loadRequests)
+        let warmedBytes = loadRequests.reduce(Int64(0)) { $0 + Int64($1.count) }
+        stats.reqBytesHidden += ByteCount(warmedBytes)
     }
 
     func observePrediction(on state: LayerState, actual: [Int]) {
@@ -448,6 +455,7 @@ extension ExpertStore {
             aheadByModule.append((member, ahead.loads))
             stats.prefetched += ahead.loads.count
             stats.evictions += ahead.evictions
+            recordCarryoverWaste(module: member, wastedSlots: ahead.carryoverWasted)
         }
         guard !aheadByModule.allSatisfy(\.loads.isEmpty) else { return }
         synchronizeSlotWrites(modules: aheadByModule.compactMap { $0.loads.isEmpty ? nil : $0.module })
@@ -461,6 +469,8 @@ extension ExpertStore {
         }
         let loadRequests = diskByModule.flatMap { requests(module: $0.module, $0.loads) }
         guard !loadRequests.isEmpty else { return }
+        let prefetchedBytes = loadRequests.reduce(Int64(0)) { $0 + Int64($1.count) }
+        stats.reqBytesHidden += ByteCount(prefetchedBytes)
         next.inFlight = ExpertReader.InFlight(loadRequests)
     }
 
@@ -470,6 +480,11 @@ extension ExpertStore {
             state.cachedStep = nil
             state.lastPredicted.removeAll(keepingCapacity: true)
         }
+    }
+
+    func recordCarryoverWaste(module: Int, wastedSlots: Int) {
+        guard wastedSlots > 0 else { return }
+        stats.reqCarryoverWasted += layouts[module].expertBytes * Int64(wastedSlots)
     }
 
     func requests(module: Int, _ loads: [ExpertSlotTable.Load]) -> [ExpertReader.Request] {
@@ -494,7 +509,9 @@ extension ExpertStore {
         }
         let loadRequests = zip(tensors, pointers).flatMap { tensor, pointer -> [ExpertReader.Request] in
             guard let tensor, let pointer else { return [] }
-            stats.bytesRead += ByteCount(Int64(ids.count * tensor.expertBytes))
+            let readSize = ByteCount(Int64(ids.count * tensor.expertBytes))
+            stats.bytesRead += readSize
+            stats.reqBytesExposed += readSize
             return ids.enumerated().map { index, id in
                 let loc = tensor.location(expert: id)
                 return ExpertReader.Request(

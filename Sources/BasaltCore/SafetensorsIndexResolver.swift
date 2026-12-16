@@ -164,52 +164,25 @@ public enum SafetensorsIndexResolver {
         under root: URL,
         maxBytes: Int
     ) throws(BasaltError) -> Data? {
-        var lstatInfo = Darwin.stat()
-        guard Darwin.lstat(url.path, &lstatInfo) == 0 else {
+        guard PosixIO.lstat(path: url.path) != nil else {
             if errno == ENOENT { return nil }
             throw .modelConfigurationInvalid(path: url.path, reason: "cannot stat \(url.lastPathComponent)")
         }
         try verifyContainedPath(url, under: root)
-        let fd = Darwin.open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
-        guard fd >= 0 else {
-            throw .modelConfigurationInvalid(path: url.path, reason: "cannot open \(url.lastPathComponent)")
+        do throws(BasaltError) {
+            return try PosixIO.readRegularFile(path: url.path, maxBytes: maxBytes, allowSymlinks: true)
+        } catch {
+            throw .modelConfigurationInvalid(path: url.path, reason: error.localizedDescription)
         }
-        defer { _ = Darwin.close(fd) }
-        var info = Darwin.stat()
-        guard Darwin.fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
-            throw .modelConfigurationInvalid(path: url.path, reason: "\(url.lastPathComponent) is not a regular file")
-        }
-        guard info.st_size >= 0, info.st_size <= Int64(maxBytes) else {
-            throw .modelConfigurationInvalid(path: url.path, reason: "\(url.lastPathComponent) exceeds size cap")
-        }
-        let count = Int(info.st_size)
-        guard count > 0 else { return Data() }
-        var bytes = [UInt8](repeating: 0, count: count)
-        var offset = 0
-        while offset < count {
-            let n = bytes.withUnsafeMutableBytes { raw -> Int in
-                guard let base = raw.baseAddress else { return -1 }
-                return Darwin.read(fd, base + offset, count - offset)
-            }
-            if n < 0, errno == EINTR { continue }
-            guard n > 0 else {
-                throw .modelConfigurationInvalid(path: url.path, reason: "short read on \(url.lastPathComponent)")
-            }
-            offset += n
-        }
-        return Data(bytes)
     }
 
     private static func verifyContainedRegularShard(at url: URL, under root: URL) throws(BasaltError) {
         try verifyContainedPath(url, under: root)
-        let fd = Darwin.open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
-        guard fd >= 0 else {
-            throw .modelConfigurationInvalid(path: url.path, reason: "indexed shard '\(url.lastPathComponent)' is missing or unreadable")
-        }
-        defer { _ = Darwin.close(fd) }
-        var info = Darwin.stat()
-        guard Darwin.fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
-            throw .modelConfigurationInvalid(path: url.path, reason: "indexed shard '\(url.lastPathComponent)' is not a regular file")
+        do throws(BasaltError) {
+            let fd = try PosixIO.openRegularReadOnly(path: url.path, allowSymlinks: true)
+            fd.close()
+        } catch {
+            throw .modelConfigurationInvalid(path: url.path, reason: "indexed shard '\(url.lastPathComponent)' is missing or not a regular file")
         }
     }
 
@@ -221,15 +194,16 @@ public enum SafetensorsIndexResolver {
         let resolvedRootURL = root.resolvingSymlinksInPath().standardizedFileURL
         let snapshotsDir = resolvedRootURL.deletingLastPathComponent()
         let repoHub = snapshotsDir.deletingLastPathComponent()
-        let blobsDir = repoHub.appending(component: "blobs").standardizedFileURL.path + "/"
-        if targetResolved.hasPrefix(blobsDir) { return }
-        if snapshotsDir.lastPathComponent == "snapshots",
-           repoHub.lastPathComponent.hasPrefix("models--") {
-            let sharedHubBlobs = repoHub
-                .deletingLastPathComponent()
-                .appending(component: "blobs")
-                .standardizedFileURL.path + "/"
-            if targetResolved.hasPrefix(sharedHubBlobs) { return }
+        if snapshotsDir.lastPathComponent == "snapshots" {
+            let blobsDir = repoHub.appending(component: "blobs").standardizedFileURL.path + "/"
+            if targetResolved.hasPrefix(blobsDir) { return }
+            if repoHub.lastPathComponent.hasPrefix("models--") {
+                let sharedHubBlobs = repoHub
+                    .deletingLastPathComponent()
+                    .appending(component: "blobs")
+                    .standardizedFileURL.path + "/"
+                if targetResolved.hasPrefix(sharedHubBlobs) { return }
+            }
         }
         throw .modelConfigurationInvalid(
             path: url.path,

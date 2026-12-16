@@ -81,7 +81,7 @@ public enum FusedGPUSamplerKernel {
               config.minP.isFinite
         else { return false }
         let vocab = logits.dim(-1)
-        return vocab > 0 && vocab <= Int(Int32.max)
+        return vocab > 0 && vocab <= Int(Int32.max) && config.topK <= 64
     }
 
     public static func sample(

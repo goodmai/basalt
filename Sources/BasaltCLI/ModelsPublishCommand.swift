@@ -1,5 +1,6 @@
 import ArgumentParser
 import BasaltCore
+import BasaltInference
 import Foundation
 
 struct PublishSubcommand: AsyncParsableCommand {
@@ -32,11 +33,21 @@ struct PublishSubcommand: AsyncParsableCommand {
     @Option(name: .long, help: "Maximum concurrent file uploads")
     var concurrency: Int = 3
 
+    @Flag(name: .customLong("skip-verify"), help: "Skip pre-publish artifact verification gate")
+    var skipVerify: Bool = false
+
     mutating func run() async throws {
         guard repo != nil || container != nil else {
             throw ValidationError("Specify --repo <owner/name>, --container <cr.hf.co/org/repo:tag>, or both.")
         }
         let directory = try Self.resolveSourceDirectory(source)
+        if !skipVerify {
+            let verification = await ArtifactPublishVerifier.verify(at: directory)
+            guard verification.passed else {
+                let summary = verification.errors.joined(separator: "; ")
+                throw ValidationError("Pre-publish verification failed: \(summary)")
+            }
+        }
         if let repo {
             guard HuggingFaceHub.isRepoId(repo), repo.contains("/") else {
                 throw ValidationError("Target --repo must be a valid owner/name Hugging Face repository id.")

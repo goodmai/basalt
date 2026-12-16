@@ -24,18 +24,6 @@ public struct ToolCallOutput: Codable, Sendable, Equatable {
     }
 }
 
-public struct ToolChoice: Codable, Sendable, Equatable {
-    public let forcedTool: String?
-    public let parallel: Bool
-    public let callsDisabled: Bool
-
-    public init(forcedTool: String? = nil, parallel: Bool = true, callsDisabled: Bool = false) {
-        self.forcedTool = forcedTool
-        self.parallel = parallel
-        self.callsDisabled = callsDisabled
-    }
-}
-
 public enum ResponseFormat: Codable, Sendable, Equatable {
     case jsonObject
     case jsonSchema(String, strict: Bool = false)
@@ -120,6 +108,8 @@ public struct GenerationRequest: Codable, Sendable {
     public var templateVerification: Bool? = nil
     public var controlTokenPolicy: ControlTokenPolicy? = nil
     public var latentReasoning: LatentReasoningConfig? = nil
+    public var maxToolCalls: Int? = nil
+    public var stopStrings: [String]? = nil
 
     public var templateContext: [String: any Sendable] {
         var context = ocrMode?.templateContext ?? [:]
@@ -134,6 +124,8 @@ public struct GenerationRequest: Codable, Sendable {
         case grammarJumpForward = "grammar_jump_forward"
         case dryMultiplier, dryBase, dryAllowedLength, drySequenceBreakers, xtcThreshold, xtcProbability
         case logprobs, topLogprobs = "top_logprobs", reasoningLoopThreshold, reasoningRepetitionPenalty, controlTokenPolicy, latentReasoning = "latent_reasoning"
+        case maxToolCalls = "max_tool_calls"
+        case stopStrings = "stop"
     }
 
     public init(
@@ -253,6 +245,10 @@ public struct GenerationRequest: Codable, Sendable {
         try Self.require(xtcThreshold, in: 0.0...1.0, "xtc_threshold must be in [0.0, 1.0]")
         try Self.require(xtcProbability, in: 0.0...1.0, "xtc_probability must be in [0.0, 1.0]")
         try Self.require(topLogprobs, in: 0...20, "top_logprobs must be in [0, 20]")
+        try Self.require(maxToolCalls, in: 0...Self.maximumTokens, "max_tool_calls must be >= 0")
+        if maxToolCalls == 0, toolChoice?.required == true {
+            throw .invalidRequestStructure(details: "max_tool_calls == 0 conflicts with required tool_choice")
+        }
         try ImageTokenBudget.check(imageTokenBudget)
         if let latentReasoning { _ = try latentReasoning.validated() }
         if thinkingBudget != nil, answerTokenLimit == nil, !requestDisablesThinking, maxT - Self.thinkingAnswerReserve(maxTokens: maxT) < Self.thinkingTransitionHeadroom {

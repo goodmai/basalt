@@ -1,44 +1,19 @@
+import BasaltCore
 import MLX
 
 enum LAMQPagedFlashSDPAMSL {
-    static let header = """
-        #include <metal_simdgroup>
-        #include <metal_simdgroup_matrix>
-        #include <metal_math>
-
-        constant float LAMQ_LOG2E = 1.4426950408889634f;
-
-        inline bool lamq_is_nan(float x) {
-            return (as_type<uint>(x) & 0x7FFFFFFFu) > 0x7F800000u;
-        }
-
-        inline float lamq_nan_max(float a, float b) {
-            return (lamq_is_nan(a) || lamq_is_nan(b)) ? NAN : max(a, b);
-        }
-
-        inline float lamq_safe_div(float num, float den) {
-            return precise::divide(num, den);
-        }
-
-        inline float lamq_safe_tanh(float x) {
-            if (lamq_is_nan(x)) { return NAN; }
-            if (x >= 20.0f) { return 1.0f; }
-            if (x <= -20.0f) { return -1.0f; }
-            return metal::tanh(x);
-        }
-
-        inline float lamq_softcap(float score, float cap) {
-            return cap * lamq_safe_tanh(lamq_safe_div(score, cap));
-        }
-
-        template <typename P>
-        inline uint lamq_load_u32(P ptr, ulong idx) { return uint(ptr[idx]); }
-
-        template <typename P>
-        inline int lamq_load_i32(P ptr, ulong idx) { return int(ptr[idx]); }
-
-        template <typename P>
-        inline float lamq_load_f32(P ptr, ulong idx) { return float(ptr[idx]); }
+    static let header = BasaltMetalPrelude.header(
+        features: [.simdgroup, .simdgroupMatrix, .math, .templatedLoads, .nanMath, .softcapMath],
+        extra: """
+        #define LAMQ_LOG2E BASALT_LOG2E
+        #define lamq_is_nan basalt_is_nan
+        #define lamq_nan_max basalt_nan_max
+        #define lamq_safe_div basalt_safe_div
+        #define lamq_safe_tanh basalt_safe_tanh
+        #define lamq_softcap basalt_softcap
+        #define lamq_load_u32 basalt_load_u32
+        #define lamq_load_i32 basalt_load_i32
+        #define lamq_load_f32 basalt_load_f32
 
         template <typename PKV, typename PSC>
         inline float lamq_dequant_kv(
@@ -59,13 +34,22 @@ enum LAMQPagedFlashSDPAMSL {
             return float(int(nibble) - 8) * sc;
         }
 
+        template <typename PBT>
+        inline bool lamq_valid_paged_blk(
+            PBT block_table, ulong bt_row, uint k_idx, uint block_size, uint max_blocks
+        ) {
+            const uint blk_idx = k_idx / block_size;
+            return (blk_idx < max_blocks) && (lamq_load_i32(block_table, bt_row + ulong(blk_idx)) >= 0);
+        }
+
         template <typename PKV, typename PSC, typename PBT>
         inline float lamq_load_paged_kv(
             PKV kv_pool, PSC kv_scales, PBT block_table,
-            ulong bt_row, uint k_idx, uint block_size, uint n_kv_heads, uint kvh,
+            ulong bt_row, uint k_idx, uint block_size, uint max_blocks, uint n_kv_heads, uint kvh,
             ulong kv_plane, uint col, uint head_dim, uint n_groups, uint group_size, int kv_mode
         ) {
             const uint blk_idx = k_idx / block_size;
+            if (blk_idx >= max_blocks) { return 0.0f; }
             const uint blk_off = k_idx - blk_idx * block_size;
             const int phys_blk = lamq_load_i32(block_table, bt_row + ulong(blk_idx));
             if (phys_blk < 0) { return 0.0f; }
@@ -73,7 +57,8 @@ enum LAMQPagedFlashSDPAMSL {
             const ulong head_off = (pt * 2ul + kv_plane) * ulong(n_kv_heads) + ulong(kvh);
             return lamq_dequant_kv(kv_pool, kv_scales, head_off, col, head_dim, n_groups, group_size, kv_mode);
         }
-        """ + "\n"
+        """
+    )
 
     static let splitKDirectKernel = MLXFast.metalKernel(
         name: "lamq_paged_splitk_direct",
@@ -156,13 +141,14 @@ extension LAMQPagedFlashSDPAMSL {
 
         constexpr uint TG_STRIDE = uint(D_CHUNKS) * 32u;
         threadgroup float tg_k[TILE_K * D_CHUNKS * 32], tg_v[TILE_K * D_CHUNKS * 32];
+        threadgroup uint tg_valid[TILE_K];
 
         for (uint tile0 = sbeg; tile0 < send; tile0 += uint(TILE_K)) {
             const uint r_hi = min(uint(TILE_K), send - tile0);
             for (uint r = simd; r < r_hi; r += 4u) {
                 const uint j_cur = tile0 + r;
                 const uint blk_idx = j_cur / block_size, blk_off = j_cur - blk_idx * block_size;
-                const int phys_blk = lamq_load_i32(block_table, bt_row + ulong(blk_idx));
+                const int phys_blk = (blk_idx < max_blocks) ? lamq_load_i32(block_table, bt_row + ulong(blk_idx)) : -1;
                 const ulong pt = (phys_blk >= 0) ? (ulong(phys_blk) * ulong(block_size) + ulong(blk_off)) : 0ul;
                 const ulong k_head = (pt * 2ul) * ulong(n_kv_heads) + ulong(kvh);
                 const ulong v_head = (pt * 2ul + 1ul) * ulong(n_kv_heads) + ulong(kvh);
@@ -172,10 +158,12 @@ extension LAMQPagedFlashSDPAMSL {
                     tg_k[r * TG_STRIDE + col] = ok ? lamq_dequant_kv(kv_pool, kv_scales, k_head, col, uint(HEAD_DIM), n_groups, group_size, KV_MODE) : 0.0f;
                     tg_v[r * TG_STRIDE + col] = ok ? lamq_dequant_kv(kv_pool, kv_scales, v_head, col, uint(HEAD_DIM), n_groups, group_size, KV_MODE) : 0.0f;
                 }
+                if (lane == 0u) { tg_valid[r] = (phys_blk >= 0) ? 1u : 0u; }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             for (uint r = simd; r < r_hi; r += 4u) {
+                const bool k_valid = (tg_valid[r] != 0u);
                 for (uint g = 0u; g < g_count; ++g) {
                     float dot_part = 0.0f;
                     for (uint c = 0u; c < uint(D_CHUNKS); ++c) {
@@ -183,7 +171,7 @@ extension LAMQPagedFlashSDPAMSL {
                     }
                     float score = simd_sum(dot_part);
                     if (HAS_SOFTCAP != 0) { score = lamq_softcap(score, softcap); }
-                    score *= LAMQ_LOG2E;
+                    score = k_valid ? (score * LAMQ_LOG2E) : -INFINITY;
                     const float m_prev = m_loc[g], m_new = lamq_nan_max(m_prev, score);
                     const bool bad = lamq_is_nan(m_new), active = bad || (m_new > -INFINITY);
                     const float alpha = bad ? NAN : ((m_prev > -INFINITY && active) ? exp2(clamp(m_prev - m_new, -80.0f, 0.0f)) : 0.0f);
@@ -382,7 +370,7 @@ extension LAMQPagedFlashSDPAMSL {
             for (uint idx = tid; idx < uint(BK) * D_PAD; idx += 128u) {
                 const uint kt_l = idx / D_PAD, col = idx - kt_l * D_PAD, kj = k0 + kt_l;
                 const bool ok = (kj < k_hi) && (col < uint(HEAD_DIM));
-                const float kv = ok ? lamq_load_paged_kv(kv_pool, kv_scales, block_table, bt_row, kj, block_size, n_kv_heads, kvh, 0ul, col, uint(HEAD_DIM), n_groups, group_size, KV_MODE) : 0.0f;
+                const float kv = ok ? lamq_load_paged_kv(kv_pool, kv_scales, block_table, bt_row, kj, block_size, max_blocks, n_kv_heads, kvh, 0ul, col, uint(HEAD_DIM), n_groups, group_size, KV_MODE) : 0.0f;
                 tg_kv[kt_l * LD_KV + col] = half(kv);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -401,8 +389,8 @@ extension LAMQPagedFlashSDPAMSL {
             float2 sv[TK];
             for (uint kb = 0u; kb < TK; ++kb) {
                 const uint k_a = k0 + kb * 8u + fn, k_b = k_a + 1u;
-                const bool valid_a = (q_t < seqQ) && (k_a < k_hi) && (IS_CAUSAL == 0 || k_a <= q_pos) && (HAS_WINDOW == 0 || (int(q_pos) - int(k_a)) < int(window_size));
-                const bool valid_b = (q_t < seqQ) && (k_b < k_hi) && (IS_CAUSAL == 0 || k_b <= q_pos) && (HAS_WINDOW == 0 || (int(q_pos) - int(k_b)) < int(window_size));
+                const bool valid_a = (q_t < seqQ) && (k_a < k_hi) && (IS_CAUSAL == 0 || k_a <= q_pos) && (HAS_WINDOW == 0 || (int(q_pos) - int(k_a)) < int(window_size)) && lamq_valid_paged_blk(block_table, bt_row, k_a, block_size, max_blocks);
+                const bool valid_b = (q_t < seqQ) && (k_b < k_hi) && (IS_CAUSAL == 0 || k_b <= q_pos) && (HAS_WINDOW == 0 || (int(q_pos) - int(k_b)) < int(window_size)) && lamq_valid_paged_blk(block_table, bt_row, k_b, block_size, max_blocks);
                 float sa = valid_a ? (S[kb].thread_elements()[0] * attn_scale) : 0.0f;
                 float sb = valid_b ? (S[kb].thread_elements()[1] * attn_scale) : 0.0f;
                 if (HAS_SOFTCAP != 0) {
@@ -440,7 +428,7 @@ extension LAMQPagedFlashSDPAMSL {
             for (uint idx = tid; idx < uint(BK) * D_PAD; idx += 128u) {
                 const uint kt_l = idx / D_PAD, col = idx - kt_l * D_PAD, kj = k0 + kt_l;
                 const bool ok = (kj < k_hi) && (col < uint(HEAD_DIM));
-                const float vv = ok ? lamq_load_paged_kv(kv_pool, kv_scales, block_table, bt_row, kj, block_size, n_kv_heads, kvh, 1ul, col, uint(HEAD_DIM), n_groups, group_size, KV_MODE) : 0.0f;
+                const float vv = ok ? lamq_load_paged_kv(kv_pool, kv_scales, block_table, bt_row, kj, block_size, max_blocks, n_kv_heads, kvh, 1ul, col, uint(HEAD_DIM), n_groups, group_size, KV_MODE) : 0.0f;
                 tg_kv[kt_l * LD_KV + col] = half(vv);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);

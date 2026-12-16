@@ -261,7 +261,9 @@ extension ExpertStore {
             targets: targets
         )
         issuedPackRequests += orderedExperts.count
-        stats.bytesRead += flight.finish(into: &modules, layouts: layouts)
+        let readBytes = flight.finish(into: &modules, layouts: layouts)
+        stats.bytesRead += readBytes
+        stats.reqBytesExposed += readBytes
         return true
     }
 

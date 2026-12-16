@@ -1,27 +1,23 @@
+import BasaltCore
 import Foundation
 import MLX
 
 enum NestedBitPlaneMSL {
-    static let rht128Header = """
-        #include <metal_simdgroup>
-        #include <metal_math>
-        #define NESTED_LOG2E 1.4426950408889634f
+    static let rht128Header = BasaltMetalPrelude.header(
+        features: [.simdgroup, .math, .templatedLoads, .nanMath],
+        extra: """
+        #define NESTED_LOG2E BASALT_LOG2E
         #define NESTED_RHT128_M0 0xc8c7c6f6u
         #define NESTED_RHT128_M1 0x22a48a8bu
         #define NESTED_RHT128_M2 0x2e85fe47u
         #define NESTED_RHT128_M3 0x41b92d24u
-
-        template <typename P> inline uint nested_load_u32(P ptr, ulong idx) { return uint(ptr[idx]); }
-        template <typename P> inline int nested_load_i32(P ptr, ulong idx) { return int(ptr[idx]); }
-        template <typename P> inline float nested_load_f32(P ptr, ulong idx) { return float(ptr[idx]); }
-        template <typename P> inline float4 nested_load_f32x4(P ptr, ulong base_idx) {
-            return float4(float(ptr[base_idx]), float(ptr[base_idx + 1ul]), float(ptr[base_idx + 2ul]), float(ptr[base_idx + 3ul]));
-        }
-        template <typename P> inline uint4 nested_load_u32x4(P ptr, ulong base_idx) {
-            return uint4(uint(ptr[base_idx]), uint(ptr[base_idx + 1ul]), uint(ptr[base_idx + 2ul]), uint(ptr[base_idx + 3ul]));
-        }
-        inline bool nested_is_nan(float x) { return (as_type<uint>(x) & 0x7FFFFFFFu) > 0x7F800000u; }
-        inline bool nested_is_finite(float x) { return (as_type<uint>(x) & 0x7F800000u) != 0x7F800000u; }
+        #define nested_load_u32 basalt_load_u32
+        #define nested_load_i32 basalt_load_i32
+        #define nested_load_f32 basalt_load_f32
+        #define nested_load_f32x4 basalt_load_f32x4
+        #define nested_load_u32x4 basalt_load_u32x4
+        #define nested_is_nan basalt_is_nan
+        #define nested_is_finite basalt_is_finite
 
         inline float4 h128_vec(float4 v, uint lane) {
             const float a0 = v.x + v.y, b0 = v.x - v.y, a1 = v.z + v.w, b1 = v.z - v.w;
@@ -42,7 +38,8 @@ enum NestedBitPlaneMSL {
             return h128_vec(v * s, lane) * s;
         }
         inline float4 nested_irht128_vec(float4 v, uint lane) { return nested_rht128_vec(v, lane); }
-        """ + "\n"
+        """
+    )
 
     static let companderHeader = """
         constant float NESTED4_BOUNDS[15] = {
@@ -88,8 +85,14 @@ enum NestedBitPlaneMSL {
         }
         inline void nested_merge_4splits(threadgroup const float* tg_m, threadgroup const float* tg_l, threadgroup const float4* tg_a, uint lane, thread float& m_all, thread float& l_all, thread float4& a_all) {
             m_all = -INFINITY; l_all = 0.0f; a_all = float4(0.0f);
+            bool any_nan = false;
             for (uint s = 0u; s < 4u; ++s) {
-                if (tg_l[s] > 0.0f && nested_is_finite(tg_m[s])) { m_all = max(m_all, tg_m[s]); }
+                if (nested_is_nan(tg_m[s]) || nested_is_nan(tg_l[s])) { any_nan = true; }
+                else if (tg_l[s] > 0.0f && nested_is_finite(tg_m[s])) { m_all = max(m_all, tg_m[s]); }
+            }
+            if (any_nan) {
+                m_all = NAN; l_all = NAN; a_all = float4(NAN);
+                return;
             }
             if (m_all > -INFINITY) {
                 for (uint s = 0u; s < 4u; ++s) {
@@ -316,10 +319,13 @@ extension NestedBitPlaneMSL {
         const uint h = gid % H_q, tmp = gid / H_q, lt = tmp % seqT, b = tmp / seqT;
         const uint simd = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
         float m_s = -INFINITY, l_s = 0.0f; float4 a_s = float4(0.0f);
+        bool split_nan = false;
         for (uint s = simd; s < n_splits; s += 4u) {
             const ulong idx = ((ulong(s) * ulong(B) + ulong(b)) * ulong(seqT) + ulong(lt)) * ulong(H_q) + ulong(h);
             const float ms = nested_load_f32(part_m, idx), ls = nested_load_f32(part_l, idx);
-            if (ls > 0.0f && nested_is_finite(ms)) {
+            if (nested_is_nan(ms) || nested_is_nan(ls)) {
+                split_nan = true;
+            } else if (ls > 0.0f && nested_is_finite(ms)) {
                 const float m_new = max(m_s, ms);
                 const float al = (l_s > 0.0f) ? ((m_s == m_new) ? 1.0f : exp2(clamp(m_s - m_new, -80.0f, 0.0f))) : 0.0f;
                 const float be = (ms == m_new) ? 1.0f : exp2(clamp(ms - m_new, -80.0f, 0.0f));
@@ -328,6 +334,7 @@ extension NestedBitPlaneMSL {
                 m_s = m_new;
             }
         }
+        if (split_nan) { m_s = NAN; l_s = NAN; }
         threadgroup float tg_m[4], tg_l[4]; threadgroup float4 tg_a[128];
         if (lane == 0u) { tg_m[simd] = m_s; tg_l[simd] = l_s; }
         tg_a[simd * 32u + lane] = a_s;
@@ -335,7 +342,7 @@ extension NestedBitPlaneMSL {
         if (simd == 0u) {
             float m_all, l_all; float4 a_all;
             nested_merge_4splits(tg_m, tg_l, tg_a, lane, m_all, l_all, a_all);
-            const float4 res = nested_irht128_vec((l_all > 0.0f) ? (a_all / l_all) : float4(0.0f), lane);
+            const float4 res = nested_is_nan(m_all) ? float4(NAN) : nested_irht128_vec((l_all > 0.0f) ? (a_all / l_all) : float4(0.0f), lane);
             const ulong out_off = ((ulong(b) * ulong(H_q) + ulong(h)) * ulong(seqT) + ulong(lt)) * 128ul + ulong(lane) * 4ul;
             out[out_off] = static_cast<T>(res.x); out[out_off + 1ul] = static_cast<T>(res.y);
             out[out_off + 2ul] = static_cast<T>(res.z); out[out_off + 3ul] = static_cast<T>(res.w);

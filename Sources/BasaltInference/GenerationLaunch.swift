@@ -323,31 +323,29 @@ struct GenerationLauncher {
     func cached(_ prompt: CachedPrompt, batch: BatchedDecoder?, lookup: LookupOptions, options: LaunchOptions? = nil, rows: KEqVRowLayout? = nil) throws -> MLXInferenceEngine.GenerationLaunch {
         try components.validate(parameters: params)
         let resolved = try resolvedPromptCache(prompt, rows: rows)
-        var (cache, reused) = (resolved.cache, resolved.reused)
+        let reused = resolved.reused
         let capturedSharedA = try captureSharedPayloadIfNeeded(prompt)
-        if resolved.prompt.blend != nil { cache = PromptCache.unwrappedFusedD512(cache) }
-        let blended = cache.isHybrid ? nil : resolved.prompt.blend.flatMap {
-            $0.store.extend(
-                cache, prompt: input.text.tokens.asArray(Int.self), from: reused, namespace: $0.namespace,
-                model: context.model, tokenizer: context.tokenizer, prefill: params.prefill)
-        }
+        let blendOutcome = applyCacheBlend(resolved.cache, prompt: resolved.prompt, reused: reused)
+        var cache = blendOutcome.cache
         try Task.checkCancellation()
-        if let blended {
-            cache = blended.cache
-            if blended.reused > 0 {
-                BasaltLogger(module: "CacheBlend").info(
-                    "Blended \(blended.tokens) prompt tokens: \(blended.reused) from cached chunks, \(blended.recomputed) of them recomputed")
-            }
-        }
-        let plan = prefillKVPlan(layers: cache.layers, reusedTokens: blended.map { reused + $0.tokens } ?? reused)
+        let plan = prefillKVPlan(layers: cache.layers, reusedTokens: blendOutcome.addedTokens.map { reused + $0 } ?? reused)
         plan.apply(to: cache.layers)
         defer { plan.restore(cache.layers) }
         let launchParams = parameters(for: plan)
         cache = applyingFusedPrefillD512(
             to: cache, launchParams: launchParams, extraPatchResiduals: options?.patchResiduals ?? [:])
-        let head = try blended.map { (anchors: [PromptCache](), kept: $0.cache as PromptCache?, start: reused + $0.tokens, state: $0.cache.state) }
-            ?? HybridPrefixSnapshot.prefillHead(
+        let patchResiduals = options?.patchResiduals ?? [:]
+        let singlePassRotating = blendOutcome.addedTokens == nil && batch == nil && !lookup.requested && patchResiduals.isEmpty
+            && HybridPrefixSnapshot.supportsSinglePassRotatingSnapshot(
+                cache: cache, promptLength: input.text.tokens.dim(-1), plan: resolved.prompt, parameters: launchParams)
+        let head: (anchors: [PromptCache], kept: PromptCache?, start: Int, state: LMOutput.State?) = if singlePassRotating {
+            (anchors: [], kept: nil, start: 0, state: cache.state)
+        } else if let added = blendOutcome.addedTokens {
+            (anchors: [], kept: cache, start: reused + added, state: cache.state)
+        } else {
+            try HybridPrefixSnapshot.prefillHead(
                 input.text.tokens, into: cache, plan: resolved.prompt, model: context.model, prefill: launchParams.prefill, media: input)
+        }
         let first = head.start == 0
         let tail = LMInput(
             text: LMInput.Text(tokens: input.text.tokens[.ellipsis, head.start...]), image: first ? input.image : nil, audio: first ? input.audio : nil)
@@ -355,15 +353,14 @@ struct GenerationLauncher {
             PromptAnchoredProcessor(base: $0, prompt: input.text.tokens)
         }
         let hybrid = cache.isHybrid
-        func launching(_ iterator: some TokenIteratorProtocol, ownsStateLayers: Bool = true, pagedUsage: PagedKVUsage? = nil) -> MLXInferenceEngine.GenerationLaunch {
+        func launching(_ iterator: some TokenIteratorProtocol, keptOverride: PromptCache? = nil, ownsStateLayers: Bool = true, pagedUsage: PagedKVUsage? = nil) -> MLXInferenceEngine.GenerationLaunch {
             let keepable = iterator.state == nil || hybrid
             let (stream, task, prefill, onyx) = handing(iterator, promptTokens: input.text.tokens.dim(-1) - reused)
             return MLXInferenceEngine.GenerationLaunch(
-                stream: stream, task: task, cache: keepable ? head.kept : nil, anchors: keepable ? head.anchors : [],
-                reusedTokens: TokenCount(reused), exactTokens: TokenCount(blended?.exactPrefix ?? Int.max), prefillSeconds: prefill,
+                stream: stream, task: task, cache: keepable ? (keptOverride ?? head.kept) : nil, anchors: keepable ? head.anchors : [],
+                reusedTokens: TokenCount(reused), exactTokens: TokenCount(blendOutcome.exactPrefix ?? Int.max), prefillSeconds: prefill,
                 onyxReasoning: onyx, stateLayers: ownsStateLayers ? cache.layers : nil, sharedAPrefill: capturedSharedA, pagedUsage: pagedUsage)
         }
-        let patchResiduals = options?.patchResiduals ?? [:]
         if let batch, head.state == nil, patchResiduals.isEmpty, !MLXInferenceEngine.carriesMoreThanTokens(tail),
            let layers = BatchedTokenIterator.batchableLayers(cache.layers, for: context.model),
            let seat = batch.seat(in: context, kvBits: launchParams.kvBits, paged: layers.contains { $0 is PagedKVCache }) {
@@ -382,8 +379,29 @@ struct GenerationLauncher {
         let patchGraph = patchResiduals.isEmpty ? nil : CoDesignModelGraph(context.model, hints: options?.coDesignHints)
         var decoding = decodingSettings(processor: processor, parameters: launchParams.lastRowPrefill)
         decoding.patchKV = patchGraph.map { PatchKVRuntime(graph: $0, residuals: patchResiduals) }
-        return launching(try ProbedTokenIterator(
-            input: tail, model: context.model, cache: cache.layers, state: head.state, decoding: decoding))
+        let iterator = try ProbedTokenIterator(
+            input: tail, model: context.model, cache: cache.layers, state: head.state, decoding: decoding)
+        return launching(
+            iterator,
+            keptOverride: singlePassRotating ? cache.trimmedRotatingSnapshot(at: resolved.prompt.boundary, state: iterator.state) : nil,
+            ownsStateLayers: iterator.state != nil && !singlePassRotating)
+    }
+
+    private func applyCacheBlend(
+        _ cache: PromptCache, prompt: CachedPrompt, reused: Int
+    ) -> (cache: PromptCache, addedTokens: Int?, exactPrefix: Int?) {
+        guard let blend = prompt.blend else { return (cache, nil, nil) }
+        let unwrapped = PromptCache.unwrappedFusedD512(cache)
+        guard !unwrapped.isHybrid,
+              let blended = blend.store.extend(
+                  unwrapped, prompt: input.text.tokens.asArray(Int.self), from: reused, namespace: blend.namespace,
+                  model: context.model, tokenizer: context.tokenizer, prefill: params.prefill)
+        else { return (unwrapped, nil, nil) }
+        if blended.reused > 0 {
+            BasaltLogger(module: "CacheBlend").info(
+                "Blended \(blended.tokens) prompt tokens: \(blended.reused) from cached chunks, \(blended.recomputed) of them recomputed")
+        }
+        return (blended.cache, blended.tokens, blended.exactPrefix)
     }
 }
 

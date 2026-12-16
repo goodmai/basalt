@@ -72,6 +72,19 @@ public struct VocabSlicedLMHead {
         let topLogits = takeAlong(compactLogits, compactTopIdx, axis: -1)
         return (remapToCanonical(compactTopIdx), topLogits)
     }
+
+    public func samplePhilox(
+        hidden: MLXArray,
+        sampler: PhiloxGumbelSampler,
+        position: UInt32? = nil,
+        domain: SelectionDomain = .target
+    ) throws(BasaltError) -> MLXArray {
+        let compactLogits = project(hidden)
+        let pos = position ?? sampler.consumePosition()
+        let vocabIDs = plan.isIdentity ? nil : keptIndices.asType(.uint32)
+        let compactChoice = try sampler.sample(logits: compactLogits, position: pos, domain: domain, vocabIDs: vocabIDs)
+        return remapToCanonical(compactChoice)
+    }
 }
 
 extension VocabSlicedLMHead {

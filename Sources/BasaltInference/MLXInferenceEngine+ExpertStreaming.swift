@@ -33,6 +33,9 @@ extension MLXInferenceEngine {
                     report.routingSteering = store.routingSteering.isActive || store.routingSteering.prefetchDepth > 1 ? store.routingSteering : nil
                     report.routingSteeredSteps = store.routingSteeredSteps > 0 ? store.routingSteeredSteps : nil
                     report.ramTierBytes = store.allocatedRAMTierBytes > .zero ? store.allocatedRAMTierBytes : nil
+                    report.reqBytesHidden = store.stats.reqBytesHidden > .zero ? store.stats.reqBytesHidden : nil
+                    report.reqBytesExposed = store.stats.reqBytesExposed > .zero ? store.stats.reqBytesExposed : nil
+                    report.reqCarryoverWasted = store.stats.reqCarryoverWasted > .zero ? store.stats.reqCarryoverWasted : nil
                     return report
                 }
                 return ResidentExpertRoutingTap.store(in: context.model)?.snapshot()

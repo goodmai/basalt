@@ -14,6 +14,7 @@ struct ModelsCommand: AsyncParsableCommand {
             PullSubcommand.self,
             DiscoverSubcommand.self,
             PublishSubcommand.self,
+            VerifyPublishSubcommand.self,
             InfoSubcommand.self,
             CacheSubcommand.self,
             CheckSubcommand.self,

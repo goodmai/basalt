@@ -50,14 +50,7 @@ public struct ExpertArenaHost: Sendable, Equatable, Codable {
     }
 
     public static func availableMemoryIncludingPurgeable(totalRAM: Int64) -> Int64 {
-        var vmStats = vm_statistics64()
-        var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.size / MemoryLayout<integer_t>.size)
-        let status = withUnsafeMutablePointer(to: &vmStats) {
-            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
-            }
-        }
-        guard status == KERN_SUCCESS else {
+        guard let vmStats = DarwinSysctl.hostVMStatistics64() else {
             return max(0, totalRAM / 2)
         }
         let pages = VMPageCounts(
@@ -66,7 +59,11 @@ public struct ExpertArenaHost: Sendable, Equatable, Codable {
             wiredPages: Int64(vmStats.wire_count),
             compressedPages: Int64(vmStats.compressor_page_count)
         )
-        return reclaimableBytes(totalRAM: totalRAM, pageSize: Int64(getpagesize()), pages: pages)
+        return MacOSMemoryReconciler.reconcileLiveHost(totalRAM: totalRAM, pageSize: Int64(getpagesize()), pages: pages)
+    }
+
+    public static func reconciledReclaimableBytes(_ input: MemoryReconciliationInput) -> MemoryReconciliationResult {
+        MacOSMemoryReconciler.reconcile(input)
     }
 
     public static func reclaimableBytes(totalRAM: Int64, pageSize: Int64, pages: VMPageCounts) -> Int64 {

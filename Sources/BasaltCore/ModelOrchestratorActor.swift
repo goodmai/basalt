@@ -3,7 +3,7 @@ import os
 
 public actor ModelOrchestratorActor<Engine: InferenceEngine>: ModelOrchestrating {
     let engine: Engine
-    private var state: OrchestratorState
+    var state: OrchestratorState
     let logger = BasaltLogger(module: "ModelOrchestrator")
     nonisolated public let gate: GenerationGate
     nonisolated public let sessionLog: SessionLogWriter?
@@ -19,6 +19,7 @@ public actor ModelOrchestratorActor<Engine: InferenceEngine>: ModelOrchestrating
     private var adaptiveThinkingBudget = false
     private var reasoningMonitorPolicy = ReasoningMonitorPolicy()
     private var pinsModel = false
+    let fairness = ForwardFairnessCoordinator()
     var media = MediaFallbacks()
 
     public typealias KVOptions = OrchestratorKVOptions
@@ -323,8 +324,9 @@ extension ModelOrchestratorActor {
         } else {
             ByteCount(Int64(Double(freeMemory()) * TokenBudgetCalculator.safetyMargin))
         }
-        guard let state = await memory?.state, state.directive.limitsAdmission else { return budget }
-        return min(budget, ByteCount(Int64(Double(state.sample.availableBytes) * TokenBudgetCalculator.safetyMargin)))
+        let capped = state.memoryCapBytes.map { min(budget, ByteCount($0)) } ?? budget
+        guard let memState = await memory?.state, memState.directive.limitsAdmission else { return capped }
+        return min(capped, ByteCount(Int64(Double(memState.sample.availableBytes) * TokenBudgetCalculator.safetyMargin)))
     }
 
     private func generationRoom(for request: GenerationRequest) async -> KVRoom {
@@ -353,7 +355,9 @@ extension ModelOrchestratorActor {
         await applyMemoryDirective()
         return (plan.request, ticket, ContinuousClock.now - queued)
     }
+}
 
+extension ModelOrchestratorActor {
     private func capped(
         _ request: GenerationRequest
     ) async throws(BasaltError) -> (request: GenerationRequest, promptTokens: Int, epoch: Int) {
@@ -392,7 +396,10 @@ extension ModelOrchestratorActor {
         let budget = await kvBudget()
         let bytes = kv.reservationBytes(promptTokens: promptTokens, for: request)
         state = .reduce(state, .reserved(ticket: ticket, bytes: bytes, budget: budget, epoch: epoch))
-        guard state.reservations.bytes[ticket] == nil else { return }
+        guard state.reservations.bytes[ticket] == nil else {
+            await fairness.enqueue(id: String(ticket), promptTokens: promptTokens)
+            return
+        }
         let reservations = state.reservations
         logger.warn("Refused with 503: this request needs \(bytes.rawValue >> 20) MB of KV cache and \(reservations.bytes.count) running requests hold \(reservations.held.rawValue >> 20) MB of the \(budget.rawValue >> 20) MB room; retry when one finishes.")
         await withTaskCancellationShield { await gate.release(ticket) }
@@ -401,6 +408,7 @@ extension ModelOrchestratorActor {
 
     func finish(_ ticket: Int) async {
         state = .reduce(state, .released(ticket))
+        await finishFairness(ticket)
         await applyMemoryDirective()
         await gate.release(ticket)
     }
@@ -491,8 +499,10 @@ extension ModelOrchestratorActor {
         let work = Task { try await self.withTimeout(seconds: seconds) { try await self.engine.generate(request: validated) } }
         await gate.onCancel(ticket) { work.cancel() }
         await telemetry.requestStarted()
+        let fairnessStart = ContinuousClock.now
         do {
             let rawResponse = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+            await fairness.recordObservedDuration(id: String(ticket), isDecode: true, elapsed: ContinuousClock.now - fairnessStart)
             let response = Self.applyingReasoningMonitor(rawResponse, prompt: validated.prompt, policy: reasoningMonitorPolicy)
             await telemetry.requestFinished(with: response, queueWaitSeconds: Self.durationSeconds(queueWait))
             await cloudFallback?.recordLocalOutcome(request, response: response, localModel: routingModelKey)
@@ -573,25 +583,5 @@ extension ModelOrchestratorActor {
 
     private static func durationSeconds(_ duration: Duration) -> Double {
         Double(duration.components.seconds) + Double(duration.components.attoseconds) * 1e-18
-    }
-
-    private func withTimeout<T: Sendable>(
-        seconds: UInt64,
-        operation: @escaping @Sendable () async throws -> T
-    ) async throws -> T {
-        let ns = seconds * 1_000_000_000
-        return try await withThrowingTaskGroup(of: T.self) { group in
-            group.addTask { try await operation() }
-            group.addTask {
-                try await Task.sleep(nanoseconds: ns)
-                try Task.checkCancellation()
-                throw BasaltError.inferenceError("Timeout after \(seconds)s")
-            }
-            guard let result = try await group.next() else {
-                throw BasaltError.inferenceError("Operation produced no result")
-            }
-            group.cancelAll()
-            return result
-        }
     }
 }

@@ -150,9 +150,11 @@ extension MLXInferenceEngine {
 
 extension MLXInferenceEngine {
     fileprivate func resolvedToolCallFormat(for request: GenerationRequest) async -> ToolCallFormat? {
-        guard let name = request.toolChoice?.forcedTool,
-              request.tools?.contains(where: { $0.name == name }) == true,
-              let container else {
+        let hasForced = request.toolChoice?.forcedTool.flatMap { name in
+            request.tools?.contains { $0.name == name } == true ? name : nil
+        } != nil
+        let hasBounded = request.maxToolCalls != nil && request.tools?.isEmpty == false
+        guard hasForced || hasBounded, let container else {
             return nil
         }
         return await container.perform { $0.configuration.toolCallFormat ?? $0.model.toolCallFormat }

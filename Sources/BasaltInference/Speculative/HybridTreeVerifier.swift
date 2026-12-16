@@ -9,6 +9,7 @@ package enum HybridTreeVerificationMode: Sendable {
     case greedy
     case stochastic(temperature: Float, seed: UInt64, draftProbs: [Int: [Float]] = [:])
     case stochasticChildProbs(temperature: Float, seed: UInt64, childDraftProbs: [Float])
+    case philoxStochastic(temperature: Float, seed: UInt64, basePosition: UInt32 = 0)
 }
 
 package struct HybridTreeVerificationOutcome {
@@ -365,10 +366,31 @@ private extension HybridTreeVerifier {
                     childDraftProbs: childDraftProbs,
                     rng: &rng
                 )
+            case .philoxStochastic(let temperature, let seed, let basePosition):
+                return try verifyPhiloxGumbel(rows: rows, topology: topology, temperature: temperature, seed: seed, basePosition: basePosition)
             }
         } catch {
             throw BasaltError.inferenceError("Dynamic tree verification error: \(error)")
         }
+    }
+
+    static func verifyPhiloxGumbel(
+        rows: MLXArray,
+        topology: DynamicTreeTopology,
+        temperature: Float,
+        seed: UInt64,
+        basePosition: UInt32
+    ) throws -> DynamicTreeVerificationResult {
+        let sampler = PhiloxGumbelSampler(requestSeed: seed, temperature: temperature, domain: .verify)
+        let nodeCount = rows.dim(0)
+        let seeds = MLXArray([UInt64](repeating: seed, count: nodeCount))
+        let positions = MLXArray((0 ..< nodeCount).map { basePosition &+ UInt32(topology.depths[$0]) })
+        let picked = try sampler.sampleBatch(logits: rows, seeds: seeds, positions: positions, domain: .verify)
+        eval(picked)
+        return try DynamicTreeVerifierCore.verifyGreedy(
+            topology: topology,
+            targetArgmaxTokens: picked.asArray(Int32.self).map(Int.init)
+        )
     }
 
     static func hostProbabilities(rows: MLXArray, temperature: Float) -> [[Float]] {

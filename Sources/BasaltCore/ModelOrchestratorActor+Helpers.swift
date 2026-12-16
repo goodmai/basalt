@@ -84,6 +84,26 @@ extension ModelOrchestratorActor {
     static func resolvedDirectorySize(at url: URL) -> Int64 {
         OrchestratorPolicy.resolvedDirectorySize(at: url)
     }
+
+    func withTimeout<T: Sendable>(
+        seconds: UInt64,
+        operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        let ns = seconds * 1_000_000_000
+        return try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask { try await operation() }
+            group.addTask {
+                try await Task.sleep(nanoseconds: ns)
+                try Task.checkCancellation()
+                throw BasaltError.inferenceError("Timeout after \(seconds)s")
+            }
+            guard let result = try await group.next() else {
+                throw BasaltError.inferenceError("Operation produced no result")
+            }
+            group.cancelAll()
+            return result
+        }
+    }
 }
 
 public struct CachedModelInfo: Sendable {
@@ -112,6 +132,9 @@ enum OrchestratorEvent {
     case refusedForMemory
     case trainingStarted
     case trainingEnded
+    case sleepRecorded(path: String, modelId: String)
+    case wakeCleared
+    case memoryCapUpdated(Int64?)
 }
 
 struct OrchestratorState: Sendable {
@@ -124,6 +147,10 @@ struct OrchestratorState: Sendable {
     var memoryLimits: MemoryLimits?
     var memoryRefusals = 0
     var training = false
+    var isSleeping = false
+    var sleepingModel: (path: String, modelId: String)?
+    var memoryCapBytes: Int64?
+    var memoryCapEpoch: UInt64 = 0
 
     func checkInvariants(after previous: OrchestratorState) -> [String] {
         modelEpoch < previous.modelEpoch ? ["the model epoch went back from \(previous.modelEpoch) to \(modelEpoch)"] : []
@@ -136,6 +163,8 @@ struct OrchestratorState: Sendable {
             next.modelPath = path
             next.modelId = modelId ?? state.modelId
             next.modelEpoch += 1
+            next.isSleeping = false
+            next.sleepingModel = nil
             next.kv.geometry = geometry
             (next.kv.takesZones, next.kv.takesEviction, next.kv.takesQuantization, next.kv.takesFullPrecisionEviction) = takes
         case .named(let id):
@@ -153,6 +182,14 @@ struct OrchestratorState: Sendable {
             _ = next.reservations.reserve(bytes, for: ticket, within: budget)
         case .released(let ticket):
             next.reservations.release(ticket)
+        case .limitsApplied, .refusedForMemory, .trainingStarted, .trainingEnded, .sleepRecorded, .wakeCleared, .memoryCapUpdated:
+            reduceLifecycle(&next, event)
+        }
+        return next
+    }
+
+    private static func reduceLifecycle(_ next: inout OrchestratorState, _ event: OrchestratorEvent) {
+        switch event {
         case .limitsApplied(let limits):
             next.memoryLimits = limits
         case .refusedForMemory:
@@ -161,7 +198,17 @@ struct OrchestratorState: Sendable {
             next.training = true
         case .trainingEnded:
             next.training = false
+        case .sleepRecorded(let path, let modelId):
+            next.isSleeping = true
+            next.sleepingModel = path.isEmpty ? nil : (path, modelId)
+        case .wakeCleared:
+            next.isSleeping = false
+            next.sleepingModel = nil
+        case .memoryCapUpdated(let bytes):
+            next.memoryCapBytes = bytes
+            next.memoryCapEpoch &+= 1
+        default:
+            break
         }
-        return next
     }
 }

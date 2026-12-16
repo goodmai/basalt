@@ -167,23 +167,10 @@ public enum SelfRewriteLineageLedger {
             encoder.outputFormatting = [.sortedKeys]
             var data = try encoder.encode(entry)
             data.append(0x0A)
-            let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_APPEND, S_IRUSR | S_IWUSR)
-            guard fd >= 0 else {
-                throw CocoaError(.fileWriteUnknown)
-            }
-            defer { Darwin.close(fd) }
-            try data.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return }
-                var written = 0
-                while written < raw.count {
-                    let step = Darwin.write(fd, base.advanced(by: written), raw.count - written)
-                    guard step >= 0 else {
-                        throw CocoaError(.fileWriteUnknown)
-                    }
-                    written += step
-                }
-            }
-            _ = Darwin.fsync(fd)
+            let fd = try PosixIO.openAppend(path: url.path)
+            try fd.writeAll(data, path: url.path)
+            _ = Darwin.fsync(fd.rawValue)
+            fd.close()
             try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         }
     }

@@ -220,6 +220,7 @@ extension RESTServer {
         oai.get("/models/control-tokens") { try await controller.controlTokens(request: $0, context: $1) }
         oai.get("/models/preview") { try await controller.previewModel(request: $0, context: $1) }
         oai.post("/models/load", use: controller.loadModel)
+        MemoryCapController(orchestrator: orchestrator).add(to: oai)
         addModelSubcontrollers(to: oai, readModel: readModel)
     }
 
@@ -428,6 +429,9 @@ extension RESTServer {
         "/v1/models/control-tokens": { "get": { "summary": "Active model resolved control-token catalog, families, token IDs, FIM triplet, reasoning mode, and active policy" } },
         "/v1/models/preview":      { "get":  { "summary": "Memory a model would need, without loading it (?model_id=&context=), or the compute plan of a pipeline preset (?pipeline_preset=document-qa|voice-agent|support-triage&pipeline_memory=auto|resident|sequential)" } },
         "/v1/models/load":         { "post": { "summary": "Hot-swap model at runtime" } },
+        "/v1/models/sleep":        { "post": { "summary": "Park resident model weights and caches to free Metal memory" } },
+        "/v1/models/wake":         { "post": { "summary": "Restore a sleeping model back into Metal memory" } },
+        "/v1/memory/cap":          { "get":  { "summary": "Inspect active runtime memory cap and sleep state" }, "post": { "summary": "Set or clear dynamic runtime memory cap with yield-ranked cache eviction" } },
         "/v1/models/compose":      { "post": { "summary": "Compose cached LoRA/DoRA adapters (block-stack, task-arithmetic, ties, dare-linear, dare-ties, cat, moe)" } },
         "/v1/models/rubric/validate": { "post": { "summary": "Validate a declarative weighted Auto-Rubric JSON schema" } },
         "/v1/models/rubric/score":    { "post": { "summary": "Score a response against a declarative weighted rubric" } },

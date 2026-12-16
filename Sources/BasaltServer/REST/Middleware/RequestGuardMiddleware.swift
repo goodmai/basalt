@@ -15,6 +15,7 @@ public struct RequestGuardMiddleware: RouterMiddleware {
         "/v1/audio/duplex", "/api/v1/audio/duplex",
         "/v1/xray", "/api/v1/xray",
         "/v1/graphql", "/api/v1/graphql",
+        "/v1/models/sleep", "/v1/models/wake", "/v1/memory/cap",
     ]
 
     static func isPrivilegedLocalPath(_ path: String) -> Bool {

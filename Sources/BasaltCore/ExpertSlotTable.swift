@@ -11,6 +11,9 @@ public struct ExpertCacheStats: Sendable, Equatable, Codable {
     public var ramPromotions = 0
     public var ramDemotions = 0
     public var bytesRead = ByteCount.zero
+    public var reqBytesHidden = ByteCount.zero
+    public var reqBytesExposed = ByteCount.zero
+    public var reqCarryoverWasted = ByteCount.zero
 
     public init() {}
 
@@ -26,6 +29,20 @@ public struct ExpertCacheStats: Sendable, Equatable, Codable {
         ramPromotions = try c.decodeIfPresent(Int.self, forKey: .ramPromotions) ?? 0
         ramDemotions = try c.decodeIfPresent(Int.self, forKey: .ramDemotions) ?? 0
         bytesRead = try c.decodeIfPresent(ByteCount.self, forKey: .bytesRead) ?? .zero
+        reqBytesHidden = try c.decodeIfPresent(ByteCount.self, forKey: .reqBytesHidden) ?? .zero
+        reqBytesExposed = try c.decodeIfPresent(ByteCount.self, forKey: .reqBytesExposed) ?? .zero
+        reqCarryoverWasted = try c.decodeIfPresent(ByteCount.self, forKey: .reqCarryoverWasted) ?? .zero
+    }
+
+    public func attributionDelta(since baseline: ExpertCacheStats) -> ExpertRequestAttribution {
+        ExpertRequestAttribution(
+            reqBytesHidden: ByteCount(max(0, reqBytesHidden.rawValue - baseline.reqBytesHidden.rawValue)),
+            reqBytesExposed: ByteCount(max(0, reqBytesExposed.rawValue - baseline.reqBytesExposed.rawValue)),
+            reqCarryoverWasted: ByteCount(max(0, reqCarryoverWasted.rawValue - baseline.reqCarryoverWasted.rawValue)),
+            hits: max(0, hits - baseline.hits),
+            misses: max(0, misses - baseline.misses),
+            prefetchHits: max(0, prefetchHits - baseline.prefetchHits)
+        )
     }
 
     public var hitRate: Double { hits + misses > 0 ? Double(hits) / Double(hits + misses) : 0 }
@@ -84,6 +101,7 @@ public struct ExpertSlotTable: Sendable, Equatable {
         public var misses: Int
         public var evictions: Int
         public var prefetchHits = 0
+        public var carryoverWasted = 0
     }
 
     public struct Load: Sendable, Equatable {
@@ -160,7 +178,7 @@ public struct ExpertSlotTable: Sendable, Equatable {
         var placement = Placement(slots: [], loads: [], misses: 0, evictions: 0)
         for expert in experts where slotOf[expert] == nil {
             let slot = selectDemandVictim(excluding: pinned)
-            evictIfOccupied(slot: slot, evictions: &placement.evictions)
+            evictIfOccupied(slot: slot, evictions: &placement.evictions, carryoverWasted: &placement.carryoverWasted)
             let promotedFromGhost = ghostSet.remove(expert) != nil
             (expertIn[slot], slotOf[expert], lastUse[slot], insertOrder[slot]) = (expert, slot, clock, clock)
             slotHits[slot] = promotedFromGhost ? 1 : 0
@@ -192,7 +210,7 @@ public struct ExpertSlotTable: Sendable, Equatable {
         var placement = Placement(slots: [], loads: [], misses: 0, evictions: 0)
         for (rank, expert) in target.enumerated() where slotOf[expert] == nil {
             let slot = selectDemandVictim(excluding: pinned)
-            evictIfOccupied(slot: slot, evictions: &placement.evictions)
+            evictIfOccupied(slot: slot, evictions: &placement.evictions, carryoverWasted: &placement.carryoverWasted)
             (expertIn[slot], slotOf[expert], lastUse[slot], insertOrder[slot]) = (expert, slot, base + target.count - rank, clock)
             recordSieveInsert(slot: slot)
             mutationVersion &+= 1
@@ -242,7 +260,7 @@ extension ExpertSlotTable {
         let pinned = Set(candidates)
         for expert in candidates where slotOf[expert] == nil {
             guard let slot = selectSpeculativeVictim(excluding: pinned) else { continue }
-            evictIfOccupied(slot: slot, evictions: &placement.evictions)
+            evictIfOccupied(slot: slot, evictions: &placement.evictions, carryoverWasted: &placement.carryoverWasted)
             (expertIn[slot], slotOf[expert], lastUse[slot], insertOrder[slot]) = (expert, slot, clock, clock)
             slotHits[slot] = 0
             recordSieveInsert(slot: slot)
@@ -268,7 +286,7 @@ extension ExpertSlotTable {
         totalCounts[expert, default: 0] += 1
     }
 
-    mutating func evictIfOccupied(slot: Int, evictions: inout Int) {
+    mutating func evictIfOccupied(slot: Int, evictions: inout Int, carryoverWasted: inout Int) {
         guard let old = expertIn[slot] else { return }
         if evictionPolicy == .s3fifo, slotHits[slot] == 0, capacity > 0 {
             recordGhost(old)
@@ -276,7 +294,9 @@ extension ExpertSlotTable {
         slotOf[old] = nil
         mutationVersion &+= 1
         prefetched.remove(old)
-        speculative.remove(old)
+        if speculative.remove(old) != nil {
+            carryoverWasted += 1
+        }
         evictions += 1
     }
 
@@ -298,7 +318,8 @@ extension ExpertSlotTable {
     public mutating func replace(_ victim: Int, with expert: Int) -> Load? {
         guard let slot = slotOf[victim], slotOf[expert] == nil else { return nil }
         var evictions = 0
-        evictIfOccupied(slot: slot, evictions: &evictions)
+        var wasted = 0
+        evictIfOccupied(slot: slot, evictions: &evictions, carryoverWasted: &wasted)
         (expertIn[slot], slotOf[expert], lastUse[slot], insertOrder[slot], lastDemandStep[slot]) = (expert, slot, clock, clock, demandSteps)
         slotHits[slot] = 0
         recordSieveInsert(slot: slot)

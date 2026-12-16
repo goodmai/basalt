@@ -33,7 +33,7 @@ struct GenerationRelay: Sendable {
     private var splitter: ThinkingSplitter
     private var gate: ToolCallGate
     private var scanner: TextToolCallScanner?
-    private var stopper: StopStringMatcher?
+    private var stopper: BoundedStopLookbehindFilter?
     private var repetition: RepetitionGuard?
     private var health: DegenerateOutputDetector
     private var forcedArguments: String
@@ -56,7 +56,7 @@ struct GenerationRelay: Sendable {
         gate = ToolCallGate(request: setup.request)
         let toolStyle = setup.textToolCallStyle ?? (setup.scansToolCallText ? .nemotron : .none)
         scanner = TextToolCallScanner(style: toolStyle)
-        stopper = StopStringMatcher(stops: setup.stopStrings)
+        stopper = BoundedStopLookbehindFilter(userStops: setup.request.stopStrings ?? [], templateStops: setup.stopStrings)
         repetition = setup.guardsRepetition ? RepetitionGuard() : nil
         health = DegenerateOutputDetector(controlTokens: setup.controlTokens)
         forcedArguments = setup.prefixAnswer
@@ -172,10 +172,10 @@ extension GenerationRelay {
 
     private mutating func handleChunk(_ raw: String, prefix: [StreamChunk]) -> (chunks: [StreamChunk], stops: Bool) {
         tokenCount += 1
-        let (text, hitStop) = stopper?.feed(raw) ?? (raw, false)
+        let (text, hit) = stopper?.feed(raw) ?? (raw, nil)
         let wasThinking = splitter.isThinking
         let chunks = prefix + route(splitter.feed(text))
-        if hitStop {
+        if hit != nil {
             stoppedOnStopString = true
             return (chunks, true)
         }

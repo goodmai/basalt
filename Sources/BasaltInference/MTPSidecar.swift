@@ -38,6 +38,10 @@ struct MTPPrefix: Sendable {
         self.carryHidden = carryHidden.materialized()
     }
 
+    var isDeviceResident: Bool {
+        carryHidden.ndim > 0 && carryHidden.size > 0
+    }
+
     var state: MTPDrafterState {
         MTPDrafterState(
             cache: zip(kinds, layers).map(Self.cache),

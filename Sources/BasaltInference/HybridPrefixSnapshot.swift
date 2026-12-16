@@ -49,6 +49,19 @@ extension PromptCache {
         }
         return kept
     }
+
+    func trimmedRotatingSnapshot(at count: Int, state: LMOutput.State?) -> PromptCache {
+        let kept = PromptCache(layers.map { layer in
+            let copy = layer.copy()
+            if copy.offset > count {
+                _ = copy.trim(copy.offset - count)
+            }
+            return copy
+        })
+        kept.state = state
+        eval(kept.layers.flatMap { $0.innerState() })
+        return kept
+    }
 }
 
 struct RecurrentSnapshot {
@@ -69,6 +82,23 @@ struct RecurrentSnapshot {
 }
 
 enum HybridPrefixSnapshot {
+    static func supportsSinglePassRotatingSnapshot(
+        cache: PromptCache,
+        promptLength: Int,
+        plan: CachedPrompt,
+        parameters: GenerateParameters
+    ) -> Bool {
+        let reused = plan.reuse?.reusedTokens ?? 0
+        guard cache.isHybrid, cache.state == nil, reused == 0, plan.cuts.isEmpty,
+              parameters.kvBits == nil, parameters.kvScheme == nil,
+              plan.boundary > 0, plan.boundary < promptLength,
+              cache.layers.allSatisfy({ $0.holdsWholeContext || type(of: $0) == RotatingKVCache.self })
+        else { return false }
+        let windows = cache.layers.compactMap { ($0 as? RotatingKVCache)?.maxSize }
+        guard let minWindow = windows.min() else { return false }
+        return promptLength < minWindow
+    }
+
     static func prefillHead(
         _ prompt: MLXArray, into cache: PromptCache, plan: CachedPrompt, model: any LanguageModel, prefill: PrefillParameters,
         media: LMInput? = nil

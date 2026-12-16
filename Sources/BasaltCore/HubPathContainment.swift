@@ -97,20 +97,8 @@ public enum HubPathContainment {
               let resolvedPath = canonicalPath(fileURL.path) else {
             throw .modelConfigurationInvalid(path: fileURL.path, reason: "config path escapes model directory")
         }
-        let fd = Darwin.open(resolvedPath, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else {
-            throw .modelConfigurationInvalid(path: fileURL.path, reason: String(cString: strerror(errno)))
-        }
-        defer { _ = Darwin.close(fd) }
-        var st = stat()
-        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
-            throw .modelConfigurationInvalid(path: fileURL.path, reason: "config path must be a regular file")
-        }
-        guard st.st_size >= 0, st.st_size <= Int64(maxBytes) else {
-            throw .modelConfigurationInvalid(path: fileURL.path, reason: "config file exceeds \(maxBytes) byte limit")
-        }
-        do {
-            return try FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: maxBytes + 1) ?? Data()
+        do throws(BasaltError) {
+            return try PosixIO.readRegularFile(path: resolvedPath, maxBytes: maxBytes)
         } catch {
             throw .modelConfigurationInvalid(path: fileURL.path, reason: error.localizedDescription)
         }

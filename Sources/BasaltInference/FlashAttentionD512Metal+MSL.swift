@@ -1,3 +1,4 @@
+import BasaltCore
 import Foundation
 import MLX
 
@@ -22,45 +23,19 @@ extension FlashAttentionD512Metal {
 }
 
 private enum FlashAttentionD512MSL {
-    static let header = """
-        #include <metal_simdgroup>
-
-        static inline float flash_d512_nan_max(float a, float b) {
-            return (isnan(a) || isnan(b)) ? NAN : max(a, b);
-        }
-
-        static inline float flash_d512_simd_nan_max(float v) {
-            v = flash_d512_nan_max(v, simd_shuffle_xor(v, ushort(16)));
-            v = flash_d512_nan_max(v, simd_shuffle_xor(v, ushort(8)));
-            v = flash_d512_nan_max(v, simd_shuffle_xor(v, ushort(4)));
-            v = flash_d512_nan_max(v, simd_shuffle_xor(v, ushort(2)));
-            v = flash_d512_nan_max(v, simd_shuffle_xor(v, ushort(1)));
-            return v;
-        }
-
+    static let header = BasaltMetalPrelude.header(
+        features: [.simdgroup, .math, .templatedLoads, .nanMath, .softcapMath],
+        extra: """
+        #define flash_d512_nan_max basalt_nan_max
+        #define flash_d512_simd_nan_max basalt_simd_nan_max
+        #define flash_d512_safe_div basalt_safe_div
+        #define flash_d512_softcap basalt_softcap
         template <typename P>
-        static inline float flash_d512_load_f(P ptr, size_t idx) {
-            return float(ptr[idx]);
-        }
-
+        static inline float flash_d512_load_f(P ptr, size_t idx) { return basalt_load_f32(ptr, ulong(idx)); }
         template <typename P>
-        static inline int flash_d512_load_i(P ptr, size_t idx) {
-            return int(ptr[idx]);
-        }
-
-        static inline float flash_d512_safe_div(float num, float den) {
-            return precise::divide(num, den);
-        }
-
-        static inline float flash_d512_softcap(float score, float cap) {
-            const float x = flash_d512_safe_div(score, cap);
-            if (isnan(x)) {
-                return NAN;
-            }
-            const float t = (abs(x) > 20.0f) ? copysign(1.0f, x) : tanh(x);
-            return cap * t;
-        }
+        static inline int flash_d512_load_i(P ptr, size_t idx) { return basalt_load_i32(ptr, ulong(idx)); }
         """
+    )
 
     static let softmaxSource = """
         constexpr float kLog2E = 1.4426950408889634f;

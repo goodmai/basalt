@@ -12,14 +12,17 @@ extension OpenAIController {
             let conversation = try pipeline.parsed(dto.conversation)
             try pipeline.require(!conversation.isEmpty, "input or messages must not be empty")
             let json = ChatPipeline.object(in: data)
-            let tools = try pipeline.tools(in: json)
+            var tools = try pipeline.tools(in: json)
+            let controls = try pipeline.toolStopControls(in: json)
+            tools.choice = ChatPipeline.mergingRequired(tools.choice, required: controls.toolChoiceRequired, hasTools: tools.tools != nil)
             let format = try pipeline.responseFormat(in: json, data: data)
             let stream = dto.stream == true
             let prepared = try pipeline.prepare(ChatPipeline.Input(
                 chat: dto.instructionMessages + conversation,
                 maxTokens: dto.maxOutputTokens ?? dto.maxTokens, sampling: dto.sampling(try pipeline.antiRepetition(body.antiRepetition, bodyBytes: data.count)),
                 reasoningEffort: dto.effectiveReasoningEffort, tools: tools, thinkingBudget: dto.thinkingBudget,
-                responseFormat: format, model: dto.model, stream: stream, reservesThinking: true), headers: request.headers)
+                responseFormat: format, model: dto.model, stream: stream, reservesThinking: true,
+                maxToolCalls: controls.maxToolCalls, stopStrings: controls.stopStrings), headers: request.headers)
             if stream { try await pipeline.admitStream(prepared.request) }
             let model = dto.model ?? modelId
             return await pipeline.respond(to: prepared, stream: stream) { chunks in

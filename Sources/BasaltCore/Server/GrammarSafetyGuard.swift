@@ -103,6 +103,7 @@ public enum GrammarSafetyGuard {
             throw .byteLimitExceeded(actual: byteCount, limit: limits.maxBytes)
         }
         let rules = parseGBNFRules(source)
+        guard !rules.isEmpty else { throw .emptyGrammar }
         guard rules.count <= limits.maxRules else {
             throw .ruleLimitExceeded(actual: rules.count, limit: limits.maxRules)
         }
@@ -249,12 +250,16 @@ extension GrammarSafetyGuard {
         var depth = 0
         var deepest = 0
         var inQuote = false
+        var inClass = false
         var escaped = false
         for ch in source {
             if escaped { escaped = false; continue }
             if ch == "\\" { escaped = true; continue }
-            if ch == "\"" { inQuote.toggle(); continue }
+            if ch == "\"" && !inClass { inQuote.toggle(); continue }
             if inQuote { continue }
+            if ch == "[" { inClass = true; continue }
+            if ch == "]" { inClass = false; continue }
+            if inClass { continue }
             if ch == "(" { depth += 1; deepest = max(deepest, depth) }
             else if ch == ")" { depth = max(0, depth - 1) }
         }

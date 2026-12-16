@@ -48,6 +48,44 @@ public struct ExpertRouting: Sendable, Equatable {
     }
 }
 
+public struct ExpertRequestAttribution: Codable, Sendable, Equatable {
+    public var reqBytesHidden: ByteCount
+    public var reqBytesExposed: ByteCount
+    public var reqCarryoverWasted: ByteCount
+    public var hits: Int
+    public var misses: Int
+    public var prefetchHits: Int
+
+    public init(
+        reqBytesHidden: ByteCount = .zero,
+        reqBytesExposed: ByteCount = .zero,
+        reqCarryoverWasted: ByteCount = .zero,
+        hits: Int = 0,
+        misses: Int = 0,
+        prefetchHits: Int = 0
+    ) {
+        self.reqBytesHidden = reqBytesHidden
+        self.reqBytesExposed = reqBytesExposed
+        self.reqCarryoverWasted = reqCarryoverWasted
+        self.hits = hits
+        self.misses = misses
+        self.prefetchHits = prefetchHits
+    }
+
+    public var hiddenFraction: Double {
+        let total = reqBytesHidden.rawValue + reqBytesExposed.rawValue
+        return total > 0 ? Double(reqBytesHidden.rawValue) / Double(total) : 0
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case hits, misses
+        case reqBytesHidden = "req_bytes_hidden"
+        case reqBytesExposed = "req_bytes_exposed"
+        case reqCarryoverWasted = "req_carryover_wasted"
+        case prefetchHits = "prefetch_hits"
+    }
+}
+
 public struct ExpertTelemetry: Codable, Sendable, Equatable {
     public var cache: ExpertCacheStats
     public var capacityBytes: Int64
@@ -60,6 +98,9 @@ public struct ExpertTelemetry: Codable, Sendable, Equatable {
     public var ramTierBytes: ByteCount?
     public var tokenTraces: [TokenExpertRoutingTrace]? = nil
     public var spatialFrames: [SpatialMoEFrame]? = nil
+    public var reqBytesHidden: ByteCount? = nil
+    public var reqBytesExposed: ByteCount? = nil
+    public var reqCarryoverWasted: ByteCount? = nil
 
     public init(
         cache: ExpertCacheStats,
@@ -88,6 +129,9 @@ public struct ExpertTelemetry: Codable, Sendable, Equatable {
         case ramTierBytes = "ram_tier_bytes"
         case tokenTraces = "token_traces"
         case spatialFrames = "spatial_frames"
+        case reqBytesHidden = "req_bytes_hidden"
+        case reqBytesExposed = "req_bytes_exposed"
+        case reqCarryoverWasted = "req_carryover_wasted"
     }
 }
 

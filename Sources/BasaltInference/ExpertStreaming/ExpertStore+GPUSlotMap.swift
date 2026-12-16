@@ -166,6 +166,7 @@ extension ExpertStore {
             stats.misses += placement.misses
             stats.evictions += placement.evictions
             stats.prefetchHits += placement.prefetchHits
+            recordCarryoverWaste(module: member, wastedSlots: placement.carryoverWasted)
             if !placement.loads.isEmpty {
                 dirtyModules.append(member)
                 batch += requests(module: member, placement.loads)
@@ -174,6 +175,7 @@ extension ExpertStore {
         if !batch.isEmpty {
             synchronizeSlotWrites(modules: dirtyModules)
             ExpertReader.read(batch)
+            stats.reqBytesExposed += ByteCount(batch.reduce(Int64(0)) { $0 + Int64($1.count) })
         }
         return true
     }
