@@ -127,9 +127,12 @@ struct TrainedChessNNUEAndSearchTests {
 
     @Test("Real TS-21 chess_nnue.safetensors loads and evaluates material imbalance accurately when cached")
     func realTS21WeightsSanityWhenCached() throws {
-        let url = FileManager.default.homeDirectoryForCurrentUser
-            .appending(path: ".cache/basalt/ts21/chess_nnue.safetensors")
-        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let candidates = [
+            home.appending(path: ".cache/basalt/ts21/chess_nnue.safetensors"),
+            home.appending(path: ".cache/huggingface/hub/models--goodmai--basalt-ts-v3-solver/snapshots/ff531e3ec867c15d960357487f640e538122051d/chess_nnue.safetensors"),
+        ]
+        guard let url = candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }) else { return }
         let nnue = try TrainedChessNNUE.load(from: url)
         let start = Chess()
         let startCp = nnue.evaluateCentipawns(position: start)
@@ -139,6 +142,21 @@ struct TrainedChessNNUEAndSearchTests {
         let downQueen = try Chess(fen: "4k3/8/8/8/8/8/4Q3/4K3 b - - 0 1")
         #expect(nnue.evaluateCentipawns(position: upQueen) > 500)
         #expect(nnue.evaluateCentipawns(position: downQueen) < -500)
+    }
+
+    @Test("TrainedChessNNUE refuses corrupted and truncated safetensors data explicitly without fallback (#1322, DJ-3)")
+    func corruptSafetensorsExplicitRefusal() throws {
+        #expect(throws: TrainedChessNNUEError.self) {
+            _ = try TrainedChessNNUE.load(fromSafetensorsData: Data([0x01, 0x02, 0x03]))
+        }
+        let header = Data("{\"halfka.ft.weight\":{\"dtype\":\"I16\",\"shape\":[2,8],\"data_offsets\":[0,32]}}".utf8)
+        var truncated = Data()
+        var len = UInt64(header.count).littleEndian
+        withUnsafeBytes(of: &len) { truncated.append(contentsOf: $0) }
+        truncated.append(header)
+        #expect(throws: TrainedChessNNUEError.self) {
+            _ = try TrainedChessNNUE.load(fromSafetensorsData: truncated)
+        }
     }
 }
 
@@ -178,9 +196,12 @@ struct TrainedChessHalfKAIncrementalAndSMPTests {
 
     @Test("HalfKAAccumStack matches cached TS-21 weights at 0 cp drift when available")
     func halfKAAccumStackMatchesCachedTS21ExactZeroDrift() throws {
-        let cachedURL = FileManager.default.homeDirectoryForCurrentUser
-            .appending(path: ".cache/basalt/ts21/chess_nnue.safetensors")
-        guard FileManager.default.fileExists(atPath: cachedURL.path) else { return }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let candidates = [
+            home.appending(path: ".cache/basalt/ts21/chess_nnue.safetensors"),
+            home.appending(path: ".cache/huggingface/hub/models--goodmai--basalt-ts-v3-solver/snapshots/ff531e3ec867c15d960357487f640e538122051d/chess_nnue.safetensors"),
+        ]
+        guard let cachedURL = candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }) else { return }
         let realNNUE = try TrainedChessNNUE.load(from: cachedURL)
         var pos = Chess()
         var stack = HalfKAAccumStack(maxPly: 16)

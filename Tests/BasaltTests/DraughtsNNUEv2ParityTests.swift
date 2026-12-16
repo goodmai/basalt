@@ -32,9 +32,12 @@ struct DraughtsNNUEv2ParityTests {
         var evaluators: [DraughtsNNUE] = [
             try DraughtsNNUE.load(fromSafetensorsData: try Self.makeSyntheticV2Blob(d100Hidden: 512, d100Buckets: 8)),
         ]
-        let cachedURL = FileManager.default.homeDirectoryForCurrentUser
-            .appending(path: ".cache/basalt/ts21/draughts_nnue.safetensors")
-        if FileManager.default.fileExists(atPath: cachedURL.path) {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let candidates = [
+            home.appending(path: ".cache/basalt/ts21/draughts_nnue.safetensors"),
+            home.appending(path: ".cache/huggingface/hub/models--goodmai--basalt-ts-v3-solver/snapshots/ff531e3ec867c15d960357487f640e538122051d/draughts_nnue.safetensors"),
+        ]
+        if let cachedURL = candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }) {
             evaluators.append(try DraughtsNNUE.load(from: cachedURL))
         }
 
@@ -75,6 +78,9 @@ struct DraughtsNNUEv2ParityTests {
         let nnue = try DraughtsNNUE.load(
             fromSafetensorsData: try Self.makeSyntheticV2Blob(d100Hidden: 512, d100Buckets: 8)
         )
+        #expect(throws: DraughtsNNUEError.self) {
+            _ = try DraughtsNNUE.load(fromSafetensorsData: Data([0xFF, 0x00, 0xAA]))
+        }
         let kingEndgame = Draughts100(
             ownMen: 1 << 35,
             ownKings: 1 << 20,

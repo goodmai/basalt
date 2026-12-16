@@ -252,8 +252,20 @@ enum SolverUCICLIHelper {
         movetimeMs: Int
     ) async throws -> (selector: any LichessMoveSelector, cleanup: @Sendable () async -> Void) {
         let lower = spec.lowercased()
-        if lower == "basalt" {
+        if lower == "basalt" || lower == "basalt-pesto" {
             return (LichessDeepChessSelector(fixedMoveBudgetMs: movetimeMs), {})
+        }
+        if lower.hasPrefix("basalt-nnue:") {
+            let rawPath = String(spec.dropFirst("basalt-nnue:".count))
+            let expanded = (rawPath as NSString).expandingTildeInPath
+            let loaded = try TrainedChessNNUE.load(from: URL(fileURLWithPath: expanded))
+            return (
+                LichessDeepChessSelector(
+                    searchConfig: ChessDeepSearchConfig(nnue: loaded),
+                    fixedMoveBudgetMs: movetimeMs
+                ),
+                {}
+            )
         }
         if lower.hasPrefix("native:") {
             let rawPath = String(spec.dropFirst("native:".count))
@@ -262,12 +274,27 @@ enum SolverUCICLIHelper {
             let selector = NativeChessMoveSelector(actor: actor, defaultMoveTimeMs: movetimeMs)
             return (selector, { await selector.releaseResources() })
         }
-        let resolved = try resolveEngine(spec: spec)
+        var engineSpec = spec
+        var limitElo: Int?
+        if lower.hasPrefix("stockfish:elo="), let elo = Int(lower.dropFirst("stockfish:elo=".count)) {
+            engineSpec = "stockfish"
+            limitElo = elo
+        }
+        let resolved = try resolveEngine(spec: engineSpec)
         let limit = UCIChessSearchLimits(moveTimeMs: movetimeMs)
+        var extConfig = ExternalUCIChessConfig(
+            engineName: spec,
+            isChess960: config.isChess960,
+            defaultLimits: limit
+        )
+        if let limitElo {
+            extConfig.limitStrength = true
+            extConfig.targetElo = limitElo
+        }
         let ext = ExternalUCIChessEngine(
             executablePath: resolved.path,
             arguments: resolved.arguments,
-            config: ExternalUCIChessConfig(engineName: spec, isChess960: config.isChess960, defaultLimits: limit)
+            config: extConfig
         )
         return (ext, { await ext.close() })
     }

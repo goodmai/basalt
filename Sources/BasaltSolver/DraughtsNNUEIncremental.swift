@@ -176,39 +176,49 @@ extension DraughtsVariantNNUE {
     }
 }
 
-internal struct DraughtsIncrementalNNUE: Sendable {
+private final class DraughtsNNUEBox {
+    var acc: DraughtsNNUEAccumulator
+
+    init(_ acc: DraughtsNNUEAccumulator) {
+        self.acc = acc
+    }
+}
+
+internal struct DraughtsIncrementalNNUE {
     let variant: DraughtsVariantNNUE
-    var stack: ContiguousArray<DraughtsNNUEAccumulator>
+    private let slots: [DraughtsNNUEBox]
 
     init(variant: DraughtsVariantNNUE, maxPly: Int = 96) {
         self.variant = variant
-        self.stack = ContiguousArray(
-            repeating: DraughtsNNUEAccumulator(activeVecs: variant.spec.hiddenVecs),
-            count: max(2, maxPly)
-        )
+        let vecs = variant.spec.hiddenVecs
+        self.slots = (0 ..< max(2, maxPly)).map { _ in
+            DraughtsNNUEBox(DraughtsNNUEAccumulator(activeVecs: vecs))
+        }
     }
 
-    mutating func setRoot(_ planes: DraughtsBoardPlanes) {
-        stack[0] = variant.buildAccumulator(
+    @inline(never)
+    func setRoot(_ planes: DraughtsBoardPlanes) {
+        slots[0].acc = variant.buildAccumulator(
             ownMen: planes.ownMen, ownKings: planes.ownKings, oppMen: planes.oppMen, oppKings: planes.oppKings
         )
     }
 
-    mutating func pushChild(ply: Int, from prev: DraughtsBoardPlanes, to next: DraughtsBoardPlanes, sideToMoveChanged: Bool) {
+    @inline(never)
+    func pushChild(ply: Int, from prev: DraughtsBoardPlanes, to next: DraughtsBoardPlanes, sideToMoveChanged: Bool) {
         let nextPly = ply + 1
-        guard ply >= 0, nextPly < stack.count else { return }
-        let parent = stack[ply]
+        guard ply >= 0, nextPly < slots.count else { return }
         variant.writeUpdatedAccumulator(
-            parent: parent, into: &stack[nextPly], from: prev, to: next, sideToMoveChanged: sideToMoveChanged
+            parent: slots[ply].acc, into: &slots[nextPly].acc, from: prev, to: next, sideToMoveChanged: sideToMoveChanged
         )
     }
 
+    @inline(never)
     func evaluate(ply: Int, planes: DraughtsBoardPlanes) -> Int {
-        guard ply >= 0, ply < stack.count else {
+        guard ply >= 0, ply < slots.count else {
             return variant.evaluate(
                 ownMen: planes.ownMen, ownKings: planes.ownKings, oppMen: planes.oppMen, oppKings: planes.oppKings
             )
         }
-        return variant.evaluate(accumulator: stack[ply], totalPieces: planes.totalPieces)
+        return variant.evaluate(accumulator: slots[ply].acc, totalPieces: planes.totalPieces)
     }
 }
