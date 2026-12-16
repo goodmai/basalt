@@ -64,7 +64,8 @@ extension Qwen4ExpTextModel {
         guard !training,
               let cache,
               cache.count >= layers.count,
-              let store = resolveStreamingExpertStore()
+              let store = resolveStreamingExpertStore(),
+              !store.routingSteering.isActive
         else { return nil }
         store.prepareForOptimisticDecode()
         let allResident = store.allGroupsFullyResident
@@ -429,9 +430,8 @@ extension Qwen4ExpSparseMoeBlock {
               Self.supportsFusedUpGateQ3(triple.gate, topK: topK),
               triple.down.supportsFusedDownReduce(topK: topK)
         else { return nil }
-        eval(indices)
-        let routed = indices.asType(.int32).asArray(Int32.self).map(Int.init)
-        guard store.preloadGroupForMiss(group: group, routed: routed),
+        let prepared = store.evaluateIndicesWithLookahead(group: group, x: x, indices: indices)
+        guard store.preloadGroupForMiss(group: group, routed: prepared.routed),
               let views = resolveExpertViews(store: store, dtype: x.dtype),
               let upGate = Qwen4TierB2Kernels.moeUpGateQ3Silu(Qwen4MoEUpGateInputs(
                   x: x, expertIndices: indices, up: views.up, gate: views.gate
@@ -441,6 +441,8 @@ extension Qwen4ExpSparseMoeBlock {
                   down: views.down, shared: shared
               ))
         else { return nil }
+        store.observePrediction(on: store.groups[group], actual: prepared.routed)
+        store.scheduleLookaheadPrefetches(prepared.predictions)
         return down.out
     }
 

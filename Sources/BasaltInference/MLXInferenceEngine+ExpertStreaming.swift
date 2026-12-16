@@ -328,6 +328,10 @@ extension MLXInferenceEngine {
     static func expertReserve(_ container: ModelContainer) async -> ByteCount {
         await container.perform { ExpertStreamingLoader.store(in: $0.model)?.unclaimedReserve } ?? .zero
     }
+
+    static func moESlabShieldBytes(_ container: ModelContainer) async -> ByteCount {
+        await container.perform { ExpertStreamingLoader.store(in: $0.model)?.moESlabShieldBytes } ?? .zero
+    }
 }
 
 extension MLXInferenceEngine {

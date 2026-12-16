@@ -1,7 +1,7 @@
 import BasaltEnvs
 import Foundation
 
-internal enum SolverSafetensorsError: Error, Sendable, Equatable {
+package enum SolverSafetensorsError: Error, Sendable, Equatable {
     case invalidFormat(String)
     case missingTensor(String)
     case unexpectedShape(name: String, expected: [Int], actual: [Int])
@@ -9,21 +9,21 @@ internal enum SolverSafetensorsError: Error, Sendable, Equatable {
     case nonFiniteValue(String)
 }
 
-internal struct SolverTensorDescriptor: Sendable, Equatable {
-    let dtype: String
-    let shape: [Int]
-    let startOffset: Int
-    let endOffset: Int
+package struct SolverTensorDescriptor: Sendable, Equatable {
+    package let dtype: String
+    package let shape: [Int]
+    package let startOffset: Int
+    package let endOffset: Int
 }
 
-internal struct SolverSafetensorsHeader: Sendable, Equatable {
-    let bodyStart: Int
-    let metadata: [String: String]
-    let tensors: [String: SolverTensorDescriptor]
+package struct SolverSafetensorsHeader: Sendable, Equatable {
+    package let bodyStart: Int
+    package let metadata: [String: String]
+    package let tensors: [String: SolverTensorDescriptor]
 
     static let maxHeaderBytes = 16 * 1024 * 1024
 
-    static func parseHeader(from url: URL) throws(SolverSafetensorsError) -> SolverSafetensorsHeader {
+    package static func parseHeader(from url: URL) throws(SolverSafetensorsError) -> SolverSafetensorsHeader {
         let handle: FileHandle
         do {
             handle = try FileHandle(forReadingFrom: url)
@@ -56,7 +56,7 @@ internal struct SolverSafetensorsHeader: Sendable, Equatable {
         return try decodeHeaderJSON(headerData, bodyStart: 8 + headerLen, totalBytes: Int(fileSize))
     }
 
-    static func parseHeader(data: Data) throws(SolverSafetensorsError) -> SolverSafetensorsHeader {
+    package static func parseHeader(data: Data) throws(SolverSafetensorsError) -> SolverSafetensorsHeader {
         let headerLen = try parseHeaderLength(data, totalBytes: UInt64(data.count))
         let bodyStart = 8 + headerLen
         return try decodeHeaderJSON(data.subdata(in: 8 ..< bodyStart), bodyStart: bodyStart, totalBytes: data.count)

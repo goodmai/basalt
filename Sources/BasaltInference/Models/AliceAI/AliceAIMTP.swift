@@ -300,6 +300,11 @@ public final class AliceAIMTPDraftModel: Module, StatefulMTPDrafterModel {
         alice: AliceAIModel,
         sampler: any LogitSampler
     ) -> MLXArray {
+        if let token = ClusteredOutputHead.fastArgMax(
+            hidden: hidden, head: alice.lmHead, embedding: alice.model.embedTokens, sampler: sampler
+        ) {
+            return token
+        }
         let logits = alice.projectLogits(hidden)[0..., -1, 0...]
         return sampler.sample(logits: logits).reshaped(1, 1)
     }

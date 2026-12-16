@@ -119,14 +119,14 @@ struct LayerRouter {
     }
 
     private static func mixHyperResidual(_ hidden: MLXArray, hc: Qwen4GatedResidual) -> MLXArray? {
-        let width = hidden.dim(-1)
-        guard width > 0, hidden.size == width else { return nil }
         let expected = hc.hcCount * hc.hiddenSize
+        guard expected > 0, hidden.dim(-1) > 0 else { return nil }
         let hyper3D: MLXArray
-        if width == expected {
+        if hidden.size == expected,
+           hidden.dim(-1) == expected || (hidden.ndim >= 2 && hidden.dim(-2) == hc.hcCount && hidden.dim(-1) == hc.hiddenSize) {
             hyper3D = hidden.reshaped(1, 1, expected)
-        } else if width == hc.hiddenSize {
-            hyper3D = MLX.tiled(hidden.reshaped(1, 1, width), repetitions: [1, 1, hc.hcCount])
+        } else if hidden.size == hc.hiddenSize, hidden.dim(-1) == hc.hiddenSize {
+            hyper3D = MLX.tiled(hidden.reshaped(1, 1, hc.hiddenSize), repetitions: [1, 1, hc.hcCount])
         } else {
             return nil
         }
