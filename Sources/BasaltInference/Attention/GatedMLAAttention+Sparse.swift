@@ -124,15 +124,16 @@ extension GatedMLAAttention {
         qOffset: Int,
         forceExpanded: Bool
     ) -> MLXArray {
+        let useDenseFallback = Self.requiresDenseMaskFallback(mask)
         if !forceExpanded, usesAbsorbedPath {
-            if ctx.topIndices != nil, let sparse = attendSparseAbsorbed(ctx, mask: mask, qOffset: qOffset) {
+            if !useDenseFallback, ctx.topIndices != nil, let sparse = attendSparseAbsorbed(ctx, mask: mask, qOffset: qOffset) {
                 return sparse
             }
-            if ctx.topIndices == nil, let dense = attendDenseAbsorbed(ctx, mask: mask) {
+            if ctx.topIndices == nil || useDenseFallback, let dense = attendDenseAbsorbed(ctx, mask: mask) {
                 return dense
             }
         }
-        if ctx.topIndices != nil {
+        if !useDenseFallback, ctx.topIndices != nil {
             return attendSparseExpanded(ctx, mask: mask, qOffset: qOffset)
         }
         return attendDenseExpanded(ctx, mask: mask)
@@ -165,7 +166,7 @@ extension GatedMLAAttention {
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
         qOffset: Int
     ) -> MLXArray? {
-        guard let topIndices = ctx.topIndices else { return nil }
+        guard !Self.requiresDenseMaskFallback(mask), let topIndices = ctx.topIndices else { return nil }
         let qAbsorbed: MLXArray
         if let qNope = ctx.qNope, config.qkNopeHeadDim > 0 {
             guard let embedded = BailingHybridMLAAbsorption.embedQuery(
@@ -218,9 +219,23 @@ extension GatedMLAAttention {
         let flatIdx = stopGradient(safeIdx.reshaped(batch, 1, lQ * topK, 1))
         let kSel = takeAlong(keys, flatIdx, axis: 2).reshaped(batch, heads, lQ, topK, qkDim)
         let vSel = takeAlong(values, flatIdx, axis: 2).reshaped(batch, heads, lQ, topK, config.vHeadDim)
-        let logits = matmul(queries.asType(.float32).expandedDimensions(axis: -2), kSel.asType(.float32).swappedAxes(-1, -2))
+        var logits = matmul(queries.asType(.float32).expandedDimensions(axis: -2), kSel.asType(.float32).swappedAxes(-1, -2))
             .squeezed(axis: -2) * scale
-        let activeValid = valid.expandedDimensions(axis: 1) .&& (logits .!= MLXArray(-Float.infinity))
+        var activeValid = valid.expandedDimensions(axis: 1)
+        if case .array(let maskArr) = mask, maskArr.dim(-1) == lK {
+            let padded = maskArr.ndim < 4 ? maskArr.reshaped([Int](repeating: 1, count: 4 - maskArr.ndim) + maskArr.shape) : maskArr
+            let target = [batch, padded.dim(1), lQ, lK]
+            if zip(padded.shape, target).allSatisfy({ $0 == 1 || $0 == $1 }) {
+                let bMask = broadcast(padded, to: target)
+                let gathered = takeAlong(bMask, stopGradient(safeIdx.reshaped(batch, 1, lQ, topK)), axis: 3)
+                if gathered.dtype == .bool {
+                    activeValid = activeValid .&& gathered
+                } else {
+                    logits = logits + gathered.asType(.float32)
+                }
+            }
+        }
+        activeValid = activeValid .&& (logits .!= MLXArray(-Float.infinity))
         let anyValid = activeValid.any(axis: -1).expandedDimensions(axis: -1)
         let masked = MLX.where(activeValid, logits, MLXArray(-Float.infinity))
         let probs = MLX.where(anyValid, softmax(MLX.where(anyValid, masked, MLXArray(Float(0))), axis: -1), MLXArray(Float(0)))
@@ -284,8 +299,22 @@ extension GatedMLAAttention {
     }
 
     static func isCausalMask(_ mask: MLXFast.ScaledDotProductAttentionMaskMode) -> Bool {
-        if case .causal = mask { return true }
-        return false
+        switch mask {
+        case .causal, .array: true
+        case .none: false
+        case .arrays(let list): !list.isEmpty
+        }
+    }
+
+    static func requiresDenseMaskFallback(_ mask: MLXFast.ScaledDotProductAttentionMaskMode) -> Bool {
+        switch mask {
+        case .array:
+            return true
+        case .arrays(let list):
+            return !list.isEmpty
+        case .causal, .none:
+            return false
+        }
     }
 
     static func applyMask(

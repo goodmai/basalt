@@ -175,7 +175,7 @@ private enum FlintSigmoidRouterMetal {
             const int col = lane + 32 * slot;
             if (col < V) {
                 const float raw = float(logits[base + size_t(col)]);
-                const float s = isnan(raw) ? 0.0f : (1.0f / (1.0f + metal::precise::exp(-raw)));
+                const float s = isnan(raw) ? 0.0f : metal::precise::divide(1.0f, 1.0f + metal::precise::exp(-raw));
                 const float b = float(expert_bias[col]);
                 raw_scores[slot] = s;
                 choice_vals[slot] = s + ((isnan(b) || isinf(b)) ? 0.0f : b);

@@ -77,14 +77,20 @@ extension ProtocolTree {
         let alive = children.filter { nodes[$0].status != .dead }
         let pool = alive.isEmpty ? children : alive
         if temperature > 1e-6 {
-            let weights = pool.map { pow(Double(max(1, nodes[$0].visits)), 1.0 / Double(temperature)) }
-            let sum = weights.reduce(0, +)
-            var pick = Double.random(in: 0 ..< max(1e-9, sum), using: &rng)
-            for (idx, w) in weights.enumerated() {
-                pick -= w
-                if pick <= 0 { return nodes[pool[idx]].action }
+            let invTemp = 1.0 / Double(temperature)
+            let logWeights = pool.map { log(Double(max(1, nodes[$0].visits))) * invTemp }
+            if let maxLog = logWeights.max(), maxLog.isFinite {
+                let weights = logWeights.map { exp($0 - maxLog) }
+                let sum = weights.reduce(0, +)
+                if sum.isFinite && sum > 0 {
+                    var pick = Double.random(in: 0 ..< sum, using: &rng)
+                    for (idx, w) in weights.enumerated() {
+                        pick -= w
+                        if pick <= 0 { return nodes[pool[idx]].action }
+                    }
+                    return pool.last.map { nodes[$0].action }
+                }
             }
-            return pool.last.map { nodes[$0].action }
         }
         let chosen = pool.max { a, b in
             let na = nodes[a], nb = nodes[b]

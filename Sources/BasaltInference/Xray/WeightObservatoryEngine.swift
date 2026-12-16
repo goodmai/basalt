@@ -30,8 +30,9 @@ extension MLXInferenceEngine {
 
     public func runTrajectory3D(_ request: Trajectory3DRequest) async throws(BasaltError) -> Trajectory3DResponse {
         guard let container else { throw .modelNotLoaded }
+        let validated = try request.validated()
         return try await Self.labRun(container, "trajectory_3d") { context in
-            WeightObservatoryEngine.trajectory3D(model: context.model, request: request)
+            try WeightObservatoryEngine.trajectory3D(model: context.model, request: validated)
         }
     }
 }
@@ -127,14 +128,15 @@ public enum WeightObservatoryEngine {
         return RMTSpectrumResponse(layers: layerDiags, perExpert: expertDiags, meanAlpha: meanAlpha, zeroDataAudit: true)
     }
 
-    public static func trajectory3D(model: Module, request: Trajectory3DRequest) -> Trajectory3DResponse {
-        let (matrix, epochLabels, isCheckpoint) = resolveTrajectoryMatrix(model: model, request: request)
+    public static func trajectory3D(model: Module, request: Trajectory3DRequest) throws(BasaltError) -> Trajectory3DResponse {
+        let validated = try request.validated()
+        let (matrix, epochLabels, isCheckpoint) = resolveTrajectoryMatrix(model: model, request: validated)
         let dims = matrix.first?.count ?? 3
         let (bgRows, bgLabels) = resolveSharedLayerBackground(model: model, targetDims: dims)
         let projected: [[Double]]
         let bgProjected: [[Double]]
         let optTime: Double
-        switch request.method {
+        switch validated.method {
         case .pca3d:
             let joint = PCA3DMath.projectJoint(foreground: matrix, background: bgRows)
             projected = joint.foreground
@@ -154,12 +156,12 @@ public enum WeightObservatoryEngine {
             bgProjected = PCA3DMath.projectJoint(foreground: matrix, background: bgRows).background
             optTime = 2.0
         }
-        let faithfulness = EmbeddingFaithfulnessMath.evaluate(highDim: matrix, lowDim: projected, k: request.kNeighbors)
+        let faithfulness = EmbeddingFaithfulnessMath.evaluate(highDim: matrix, lowDim: projected, k: validated.kNeighbors)
         let points = buildTrajectoryPoints(coords: projected, rows: matrix, labels: epochLabels.map { "E\($0)" }, baseID: 0, isBackground: false)
         let bgPoints = buildTrajectoryPoints(coords: bgProjected, rows: bgRows, labels: bgLabels, baseID: 10_000, isBackground: true)
         let _ = isCheckpoint
         return Trajectory3DResponse(
-            method: request.method, optimalDiffusionTime: optTime,
+            method: validated.method, optimalDiffusionTime: optTime,
             points: points, faithfulness: faithfulness, backgroundPoints: bgPoints
         )
     }
@@ -312,7 +314,9 @@ extension WeightObservatoryEngine {
 
     private static func mphateDiffuse3D(_ mat: [[Double]]) -> ([[Double]], Double) {
         let n = mat.count
-        guard n >= 2 else { return (mat.map { _ in [0, 0, 0] }, 1.0) }
+        guard n >= 2, let cols = mat.first?.count, cols > 0, mat.allSatisfy({ $0.count == cols }) else {
+            return (mat.map { _ in [0, 0, 0] }, 1.0)
+        }
         var diffused = mat
         for _ in 0 ..< 2 {
             var next: [[Double]] = []

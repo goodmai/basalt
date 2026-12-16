@@ -159,6 +159,7 @@ package enum Raon1SiTUKernel {
 
 private enum Raon1SiTUMetal {
     static let header = """
+        #include <metal_math>
         static inline float raon1_safe_tanh(float x) {
           if (x >= 20.0f) { return 1.0f; }
           if (x <= -20.0f) { return -1.0f; }
@@ -178,7 +179,7 @@ private enum Raon1SiTUMetal {
           const float gf = g * gs;
           const float uf = u * us;
           const float sig = (gf >= 0.0f)
-            ? (1.0f / (1.0f + metal::exp(-gf)))
+            ? metal::precise::divide(1.0f, 1.0f + metal::precise::exp(-gf))
             : (metal::exp(gf) / (1.0f + metal::exp(gf)));
           const float act_g = gb * raon1_safe_tanh(gf / gb) * sig;
           const float act_u = (has_up != 0) ? (ub * raon1_safe_tanh(uf / ub)) : uf;

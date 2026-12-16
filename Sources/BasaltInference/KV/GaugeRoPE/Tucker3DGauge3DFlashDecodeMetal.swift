@@ -146,6 +146,7 @@ package enum Tucker3DGauge3DFlashDecodeMetal {
 private let gauge3dFlashDecodeHeader = """
     #include <metal_simdgroup>
     #include <metal_simdgroup_matrix>
+    #include <metal_math>
 
     static inline float gauge3d_nan_max(float a, float b) {
         return (isnan(a) || isnan(b)) ? NAN : max(a, b);
@@ -313,7 +314,7 @@ private let gauge3dFlashDecodeSource = """
     }
 
     if (valid_q) {
-        const float inv_l = (isnan(l_run) || isnan(m_run)) ? NAN : ((l_run > 0.0f) ? (1.0f / l_run) : 0.0f);
+        const float inv_l = (isnan(l_run) || isnan(m_run)) ? NAN : ((l_run > 0.0f) ? metal::precise::divide(1.0f, l_run) : 0.0f);
         const size_t o_base = (size_t(split_id) * size_t(H_q) + size_t(q_row)) * size_t(D_v);
         for (int dd = 0; dd < DV_TILES; ++dd) {
             const int d_col = dd * 8 + sn;

@@ -547,7 +547,8 @@ extension DFlashBlockDrafter {
 
         let (roundEmitted, hitEOS) = clampEmitted(verification.emittedTokens, remaining: remaining, eosTokenId: eosTokenId)
         session.generated.append(contentsOf: roundEmitted)
-        session.anchor = roundEmitted[roundEmitted.count - 1]
+        guard let lastEmitted = roundEmitted.last else { return true }
+        session.anchor = lastEmitted
         session.rounds += 1
         session.draftedCount += blockLen
         session.acceptedCount += accepted

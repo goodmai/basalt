@@ -82,7 +82,8 @@ public enum MultimodalURLGuard {
 
     private static func parseIPv4(_ host: String) -> UInt32? {
         var addr = in_addr()
-        guard host.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 else {
+        let parsed = host.withCString { inet_pton(AF_INET, $0, &addr) == 1 || inet_aton($0, &addr) != 0 }
+        guard parsed else {
             return nil
         }
         return UInt32(bigEndian: addr.s_addr)
@@ -112,16 +113,20 @@ public enum MultimodalURLGuard {
         guard bytes.count == 16 else { return true }
         let allZero = bytes.allSatisfy { $0 == 0 }
         let isLoopback = bytes[0 ..< 15].allSatisfy { $0 == 0 } && bytes[15] == 1
-        if allZero || isLoopback { return true }
         let isULA = (bytes[0] & 0xFE) == 0xFC
         let isLinkLocal = bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80
         let isMulticast = bytes[0] == 0xFF
-        if isULA || isLinkLocal || isMulticast { return true }
-        let isIPv4Mapped = bytes[0 ..< 10].allSatisfy { $0 == 0 } && bytes[10] == 0xFF && bytes[11] == 0xFF
-        if isIPv4Mapped {
-            let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
-            return isPrivateIPv4(v4)
-        }
+        if allZero || isLoopback || isULA || isLinkLocal || isMulticast { return true }
+        if let v4 = embeddedIPv4(bytes) { return isPrivateIPv4(v4) }
         return false
+    }
+
+    private static func embeddedIPv4(_ bytes: [UInt8]) -> UInt32? {
+        let prefixZero10 = bytes[0 ..< 10].allSatisfy { $0 == 0 }
+        let isMapped = prefixZero10 && bytes[10] == 0xFF && bytes[11] == 0xFF
+        let isCompat = prefixZero10 && bytes[10] == 0 && bytes[11] == 0
+        let isNAT64 = bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B && bytes[4 ..< 12].allSatisfy { $0 == 0 }
+        guard isMapped || isCompat || isNAT64 else { return nil }
+        return (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
     }
 }

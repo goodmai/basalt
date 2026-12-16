@@ -64,6 +64,34 @@ public final class StepJEPAComponents: Module {
         config.haltThreshold = 0.85
         return config
     }
+
+    static func loadIfPresent(from directory: URL, hiddenDim: Int) throws(BasaltError) -> StepJEPAComponents? {
+        let resolved = directory.resolvingSymlinksInPath()
+        let weightsURL = resolved.appending(component: StepJEPAConfig.weightsFileName)
+        guard FileManager.default.fileExists(atPath: weightsURL.path) else { return nil }
+        let weights: [String: MLXArray]
+        do {
+            weights = try MLX.loadArrays(url: weightsURL, stream: .cpu)
+        } catch {
+            throw .weightsCorrupted(path: weightsURL.path, reason: "stepjepa: failed to load \(StepJEPAConfig.weightsFileName): \(error.localizedDescription)")
+        }
+        for (name, tensor) in weights {
+            let finite = MLX.all(MLX.isFinite(tensor.asType(.float32)))
+            eval(finite)
+            guard finite.item(Bool.self) else {
+                throw .weightsCorrupted(path: weightsURL.path, reason: "stepjepa: weight '\(name)' contains NaN or Inf")
+            }
+        }
+        let bottleneck = weights["pred_down.weight"]?.dim(0)
+        let comps = StepJEPAComponents(hiddenDim: hiddenDim, bottleneckDim: bottleneck)
+        do {
+            try comps.update(parameters: ModuleParameters.unflattened(weights), verify: [.noUnusedKeys, .shapeMismatch])
+            eval(comps)
+        } catch {
+            throw .weightsCorrupted(path: weightsURL.path, reason: "stepjepa: incompatible \(StepJEPAConfig.weightsFileName): \(error.localizedDescription)")
+        }
+        return comps
+    }
 }
 
 public struct StepJEPASegmentInput: Sendable {
@@ -120,12 +148,14 @@ public enum StepJEPAForward {
             throw .invalidRequestStructure(details: "stepjepa: model backbone lacks embed_tokens/norm")
         }
         let blocks = LeJEPABackbone.layers(of: backbone)
+        let kvHeads = (model as? KVCacheDimensionProvider)?.kvHeads
         var hidden = embed(idsArray)
         let roleBias = components.roleEmbeddings(rolesArray).asType(hidden.dtype)
         hidden = hidden + roleBias
         let mask = additiveAttentionMask(segments: descriptors, dtype: hidden.dtype)
-        for block in blocks {
-            hidden = forwardBlock(block, hidden, mask: .array(mask), positionOffset: 0)
+        for (idx, block) in blocks.enumerated() {
+            let kvHint = kvHeads.flatMap { idx < $0.count ? $0[idx] : nil }
+            hidden = forwardBlock(block, hidden, mask: .array(mask), positionOffset: 0, kvHeadsHint: kvHint)
         }
         return (norm(hidden), ranges)
     }
@@ -174,9 +204,11 @@ public enum StepJEPAForward {
             throw .invalidRequestStructure(details: "stepjepa: model backbone lacks embed_tokens/norm")
         }
         let blocks = LeJEPABackbone.layers(of: backbone)
+        let kvHeads = (model as? KVCacheDimensionProvider)?.kvHeads
         var hidden = embed(idsArray) + components.roleEmbeddings(rolesArray).asType(embed(idsArray).dtype)
-        for block in blocks {
-            hidden = forwardBlock(block, hidden, mask: .causal, positionOffset: 0)
+        for (idx, block) in blocks.enumerated() {
+            let kvHint = kvHeads.flatMap { idx < $0.count ? $0[idx] : nil }
+            hidden = forwardBlock(block, hidden, mask: .causal, positionOffset: 0, kvHeadsHint: kvHint)
         }
         let normed = norm(hidden)
         return normed[0..., targetSliceStart ..< concatIds.count, 0...]
@@ -210,7 +242,8 @@ public enum StepJEPAForward {
         _ x: MLXArray,
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
         positionOffset: Int,
-        ropeCache: KVCache? = nil
+        ropeCache: KVCache? = nil,
+        kvHeadsHint: Int? = nil
     ) -> MLXArray {
         guard let inputNorm = childUnary(of: block, key: "input_layernorm"),
               let postAttnNorm = childUnary(of: block, key: "post_attention_layernorm"),
@@ -218,36 +251,107 @@ public enum StepJEPAForward {
               let mlpMod = childModule(of: block, key: "mlp") else {
             return x
         }
-        let r = forwardAttention(attn, inputNorm(x), mask: mask, positionOffset: positionOffset, cache: ropeCache)
+        let r = StepJEPAAttentionSupport.forwardAttention(
+            attn,
+            inputNorm(x),
+            mask: mask,
+            positionOffset: positionOffset,
+            cache: ropeCache,
+            kvHeadsHint: kvHeadsHint
+        )
         if let preFF = childUnary(of: block, key: "pre_feedforward_layernorm"),
            let postFF = childUnary(of: block, key: "post_feedforward_layernorm") {
             let h = x + postAttnNorm(r)
-            return h + postFF(forwardMLP(mlpMod, preFF(h)))
+            return h + postFF(StepJEPAAttentionSupport.forwardMLP(mlpMod, preFF(h)))
         }
         let h = x + r
-        return h + forwardMLP(mlpMod, postAttnNorm(h))
+        return h + StepJEPAAttentionSupport.forwardMLP(mlpMod, postAttnNorm(h))
     }
 
-    private static func forwardAttention(
+    static func resolveHeadDim(
+        attn: Module,
+        qNorm: Module?,
+        kNorm: Module? = nil,
+        qOutDim: Int = 0,
+        kOutDim: Int = 0,
+        kvHeadsHint: Int? = nil
+    ) -> Int {
+        StepJEPAAttentionSupport.resolveHeadDim(
+            attn: attn,
+            qNorm: qNorm,
+            kNorm: kNorm,
+            qOutDim: qOutDim,
+            kOutDim: kOutDim,
+            kvHeadsHint: kvHeadsHint
+        )
+    }
+}
+
+private struct StepJEPAAttentionHints {
+    var headDim: Int?
+    var kvHeads: Int?
+    var qHeads: Int?
+    var scale: Float?
+
+    static func inspect(_ attn: Module) -> StepJEPAAttentionHints {
+        var hints = StepJEPAAttentionHints()
+        collect(from: attn, into: &hints)
+        for child in Mirror(reflecting: attn).children where child.label == "args" || child.label == "config" {
+            collect(from: child.value, into: &hints)
+        }
+        return hints
+    }
+
+    private static func collect(from value: Any, into hints: inout StepJEPAAttentionHints) {
+        for child in Mirror(reflecting: value).children {
+            guard let label = child.label else { continue }
+            switch label {
+            case "effectiveHeadDim", "headDim", "headDimensions", "head_dim", "resolvedHeadDimensions":
+                if hints.headDim == nil, let v = child.value as? Int, v > 0 { hints.headDim = v }
+            case "nKvHeads", "kvHeads", "numKeyValueHeads", "nKVHeads", "numKVHeads":
+                if hints.kvHeads == nil, let v = child.value as? Int, v > 0 { hints.kvHeads = v }
+            case "nHeads", "attentionHeads", "numHeads", "numAttentionHeads":
+                if hints.qHeads == nil, let v = child.value as? Int, v > 0 { hints.qHeads = v }
+            case "scale":
+                if hints.scale == nil, let v = child.value as? Float, v.isFinite, v > 0 { hints.scale = v }
+            default:
+                break
+            }
+        }
+    }
+}
+
+private enum StepJEPAAttentionSupport {
+    static func forwardAttention(
         _ attn: Module,
         _ x: MLXArray,
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
         positionOffset: Int,
-        cache: KVCache?
+        cache: KVCache?,
+        kvHeadsHint: Int?
     ) -> MLXArray {
-        guard let wq = childUnary(of: attn, key: "q_proj"),
-              let wk = childUnary(of: attn, key: "k_proj"),
-              let wv = childUnary(of: attn, key: "v_proj"),
-              let wo = childUnary(of: attn, key: "o_proj") ?? childUnary(of: attn, key: "out_proj"),
-              let rope = childModule(of: attn, key: "rope") as? any OffsetLayer else {
+        guard let wq = StepJEPAForward.childUnary(of: attn, key: "q_proj"),
+              let wk = StepJEPAForward.childUnary(of: attn, key: "k_proj"),
+              let wv = StepJEPAForward.childUnary(of: attn, key: "v_proj"),
+              let wo = StepJEPAForward.childUnary(of: attn, key: "o_proj") ?? StepJEPAForward.childUnary(of: attn, key: "out_proj"),
+              let rope = StepJEPAForward.childModule(of: attn, key: "rope") as? any OffsetLayer else {
             return x
         }
         let (b, l) = (x.dim(0), x.dim(1))
-        let qNorm = childUnary(of: attn, key: "q_norm") ?? childUnary(of: attn, key: "q_layernorm")
-        let kNorm = childUnary(of: attn, key: "k_norm") ?? childUnary(of: attn, key: "k_layernorm")
-        let headDim = resolveHeadDim(attn: attn, qNorm: qNorm)
-        var q = wq(x).reshaped(b, l, -1, headDim)
-        var k = wk(x).reshaped(b, l, -1, headDim)
+        let qNorm = StepJEPAForward.childUnary(of: attn, key: "q_norm") ?? StepJEPAForward.childUnary(of: attn, key: "q_layernorm")
+        let kNorm = StepJEPAForward.childUnary(of: attn, key: "k_norm") ?? StepJEPAForward.childUnary(of: attn, key: "k_layernorm")
+        let qProjOut = wq(x)
+        let kProjOut = wk(x)
+        let headDim = resolveHeadDim(
+            attn: attn,
+            qNorm: qNorm,
+            kNorm: kNorm,
+            qOutDim: qProjOut.dim(-1),
+            kOutDim: kProjOut.dim(-1),
+            kvHeadsHint: kvHeadsHint
+        )
+        var q = qProjOut.reshaped(b, l, -1, headDim)
+        var k = kProjOut.reshaped(b, l, -1, headDim)
         let v = wv(x).reshaped(b, l, -1, headDim).transposed(0, 2, 1, 3)
         if let qNorm { q = qNorm(q) }
         if let kNorm { k = kNorm(k) }
@@ -262,25 +366,45 @@ public enum StepJEPAForward {
         return wo(attended)
     }
 
-    private static func resolveHeadDim(attn: Module, qNorm: Module?) -> Int {
-        if let weight = qNorm?.parameters().flattened().first?.1 {
-            return weight.dim(0)
+    static func resolveHeadDim(
+        attn: Module,
+        qNorm: Module?,
+        kNorm: Module?,
+        qOutDim: Int,
+        kOutDim: Int,
+        kvHeadsHint: Int?
+    ) -> Int {
+        if let weight = qNorm?.parameters().flattened().first?.1, weight.dim(-1) > 0 {
+            return weight.dim(-1)
         }
-        if let rope = childModule(of: attn, key: "rope") {
-            for child in Mirror(reflecting: rope).children where child.label == "dimensions" || child.label == "dims" {
-                if let dims = child.value as? Int { return dims }
+        if let weight = kNorm?.parameters().flattened().first?.1, weight.dim(-1) > 0 {
+            return weight.dim(-1)
+        }
+        let hints = StepJEPAAttentionHints.inspect(attn)
+        if let explicit = hints.headDim { return explicit }
+        if let kv = kvHeadsHint ?? hints.kvHeads, kv > 0, kOutDim > 0, kOutDim.isMultiple(of: kv) {
+            return kOutDim / kv
+        }
+        if let qh = hints.qHeads, qh > 0, qOutDim > 0, qOutDim.isMultiple(of: qh) {
+            return qOutDim / qh
+        }
+        if let scale = hints.scale {
+            let derived = Int((1.0 / (scale * scale)).rounded())
+            if derived > 0, kOutDim == 0 || kOutDim.isMultiple(of: derived) {
+                return derived
             }
         }
+        if kOutDim > 0, !kOutDim.isMultiple(of: 64) { return kOutDim }
         return 64
     }
 
-    private static func forwardMLP(_ mlp: Module, _ x: MLXArray) -> MLXArray {
+    static func forwardMLP(_ mlp: Module, _ x: MLXArray) -> MLXArray {
         if let unary = mlp as? any UnaryLayer {
             return unary(x)
         }
-        if let gate = childUnary(of: mlp, key: "gate_proj"),
-           let up = childUnary(of: mlp, key: "up_proj"),
-           let down = childUnary(of: mlp, key: "down_proj") {
+        if let gate = StepJEPAForward.childUnary(of: mlp, key: "gate_proj"),
+           let up = StepJEPAForward.childUnary(of: mlp, key: "up_proj"),
+           let down = StepJEPAForward.childUnary(of: mlp, key: "down_proj") {
             return down(silu(gate(x)) * up(x))
         }
         return x

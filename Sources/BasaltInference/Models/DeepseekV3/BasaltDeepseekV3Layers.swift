@@ -79,6 +79,21 @@ public struct BasaltDeepseekV3Configuration: Codable, Sendable, ModelConfigurati
                 "deepseek_v3 needs a positive q_lora_rank or null, got \(qLoraRank)"
             )
         }
+        if let nGroup, nGroup <= 0 {
+            throw ModelFactoryError.invalidConfiguration(
+                "deepseek_v3 needs a positive n_group or null, got \(nGroup)"
+            )
+        }
+        if let topkGroup, topkGroup <= 0 {
+            throw ModelFactoryError.invalidConfiguration(
+                "deepseek_v3 needs a positive topk_group or null, got \(topkGroup)"
+            )
+        }
+        if let nGroup, let topkGroup, topkGroup > nGroup {
+            throw ModelFactoryError.invalidConfiguration(
+                "deepseek_v3 needs topk_group (\(topkGroup)) <= n_group (\(nGroup))"
+            )
+        }
     }
 }
 
@@ -394,8 +409,15 @@ final class BasaltDeepseekV3MoEGate: Module {
             scores = unflatten(scores, axis: -1, shape: [nGroup, -1])
             let groupScores = top(scores, k: 2, axis: -1).sum(axis: -1, keepDims: true)
             let dropCount = nGroup - (topkGroup ?? 1)
-            let groupIdx = argPartition(groupScores, kth: dropCount - 1, axis: -2)[.ellipsis, ..<dropCount, 0...]
-            scores = putAlong(scores, stopGradient(groupIdx), values: MLXArray(0.0), axis: -2)
+            if dropCount > 0 {
+                let groupIdx = argPartition(groupScores, kth: dropCount - 1, axis: -2)[.ellipsis, ..<dropCount, 0...]
+                scores = putAlong(
+                    scores,
+                    stopGradient(groupIdx),
+                    values: MLXArray(-Float.infinity, dtype: scores.dtype),
+                    axis: -2
+                )
+            }
             scores = flattened(scores, start: -2, end: -1)
         }
         let inds = argPartition(-scores, kth: topK - 1, axis: -1)[.ellipsis, ..<topK]

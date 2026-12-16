@@ -84,7 +84,11 @@ public struct GatedDeltaNet2Configuration: Codable, Sendable, Equatable {
         vocabSize = try c.decode(Int.self, forKey: .vocabSize)
         hiddenSize = try Self.decodeRequiredInt(c, .hiddenSize, a, .nEmbd)
         numHiddenLayers = try Self.decodeRequiredInt(c, .numHiddenLayers, a, .nLayer)
-        intermediateSize = try c.decodeIfPresent(Int.self, forKey: .intermediateSize) ?? (hiddenSize * 4)
+        if let explicitIntermediate = try c.decodeIfPresent(Int.self, forKey: .intermediateSize) {
+            intermediateSize = explicitIntermediate
+        } else {
+            intermediateSize = Self.scaledInt(hiddenSize, by: 4.0) ?? 0
+        }
 
         let primaryHeads = try Self.firstInt(c, [.numHeads], a, [.numKeyHeads, .linearNumKeyHeads, .nHead])
         let decodedHeads = try primaryHeads ?? c.decodeIfPresent(Int.self, forKey: .numAttentionHeads) ?? 4
@@ -93,9 +97,12 @@ public struct GatedDeltaNet2Configuration: Codable, Sendable, Equatable {
         let decodedHeadDim = try Self.firstInt(c, [.headDim], a, [.linearKeyHeadDim])
             ?? (decodedHeads > 0 ? hiddenSize / decodedHeads : 0)
         headDim = decodedHeadDim
-        let expandV = try a.decodeIfPresent(Float.self, forKey: .expandV) ?? 1.0
-        let defaultVDim = max(1, Int((Float(decodedHeadDim) * expandV).rounded()))
-        headVDim = try Self.firstInt(c, [.headVDim], a, [.valueHeadDim, .linearValueHeadDim]) ?? defaultVDim
+        if let explicitVDim = try Self.firstInt(c, [.headVDim], a, [.valueHeadDim, .linearValueHeadDim]) {
+            headVDim = explicitVDim
+        } else {
+            let expandV = try a.decodeIfPresent(Float.self, forKey: .expandV) ?? 1.0
+            headVDim = Self.scaledInt(decodedHeadDim, by: Double(expandV), minResult: 1) ?? 0
+        }
 
         allowNegEigval = try c.decodeIfPresent(Bool.self, forKey: .allowNegEigval) ?? false
         betaGuard = try c.decodeIfPresent(Bool.self, forKey: .betaGuard) ?? false
@@ -118,6 +125,15 @@ public struct GatedDeltaNet2Configuration: Codable, Sendable, Equatable {
         slidingWindow = try c.decodeIfPresent(Int.self, forKey: .slidingWindow)
             ?? a.decodeIfPresent(Int.self, forKey: .slidingWindowSize)
         ropeTheta = try c.decodeIfPresent(Float.self, forKey: .ropeTheta) ?? 10_000.0
+    }
+
+    private static func scaledInt(_ dim: Int, by ratio: Double, minResult: Int? = nil) -> Int? {
+        guard dim >= 1, ratio.isFinite, ratio > 0 else { return nil }
+        let product = (Double(dim) * ratio).rounded()
+        guard product.isFinite, product < Double(Int.max) else { return nil }
+        let raw = Int(product)
+        if let minResult { return max(minResult, raw) }
+        return raw >= 1 ? raw : nil
     }
 
     private static func firstInt(
@@ -218,7 +234,10 @@ extension GatedDeltaNet2Configuration {
                 reason: "gdn2 requires positive vocab_size, hidden_size, num_hidden_layers and intermediate_size"
             )
         }
-        guard numHeads > 0, numVHeads >= numHeads, numVHeads.isMultiple(of: numHeads), headDim > 0, headVDim > 0 else {
+        let qkProd = numHeads.multipliedReportingOverflow(by: headDim)
+        let vProd = numVHeads.multipliedReportingOverflow(by: headVDim)
+        guard numHeads > 0, numVHeads >= numHeads, numVHeads.isMultiple(of: numHeads),
+              headDim > 0, headVDim > 0, !qkProd.overflow, !vProd.overflow else {
             throw .modelConfigurationInvalid(
                 path: modelType,
                 reason: "gdn2 requires num_v_heads (\(numVHeads)) divisible by num_heads (\(numHeads)) and positive head_dim/head_v_dim"

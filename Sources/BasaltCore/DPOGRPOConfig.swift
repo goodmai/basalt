@@ -444,7 +444,10 @@ public struct GRPOConfig: Sendable, Equatable {
         }
         if let image = sandboxImage {
             let trimmed = image.trimmingCharacters(in: .whitespacesAndNewlines)
-            let pathHead = trimmed.split(separator: "@", maxSplits: 1)[0]
+            guard !trimmed.isEmpty else {
+                throw .invalidRequestStructure(details: "\(prefix): sandboxImage must use an @sha256: pinned digest")
+            }
+            let pathHead = trimmed.split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
             let normalized = pathHead.contains("/") ? trimmed : "docker.io/library/\(trimmed)"
             guard let ref = try? ContainerImageRef.parse(normalized, defaultRegistry: "docker.io"),
                   ref.isPinnedDigest, ref.digest?.hasPrefix("sha256:") == true else {

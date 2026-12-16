@@ -20,11 +20,18 @@ struct PreemptibleTrainingServerTests {
         let gate = GenerationGate(maxConcurrent: 1, maxQueue: 0)
         let orchestrator = ModelOrchestratorActor(engine: try await TinyModel.engine(.qwen3), telemetry: TelemetryTracker(), gate: gate)
         let capturer = OutputCapturer()
-        let server = MCPServer(orchestrator: orchestrator) { capturer.capture($0) }.withResearchTools(true)
+        let scratch = try DistillTests.scratch()
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let badPrompts = scratch.appending(path: "bad.jsonl")
+        try Data("not-json\n".utf8).write(to: badPrompts)
+        let server = MCPServer(orchestrator: orchestrator, harnessRoots: [scratch]) { capturer.capture($0) }
+            .withResearchTools(true)
+            .withAdapterAllowedRoots([scratch])
         let held = try await gate.admit()
+        let outDir = scratch.appending(path: "x").path
         let arguments: [String: Any] = [
-            "prompts": "/nonexistent-\(UUID().uuidString).jsonl", "teacherUrl": "https://teacher.invalid/v1", "teacherModel": "t",
-            "heldOut": ["Hello."], "checkpointEvery": 7, "resume": true, "output": "/tmp/x",
+            "prompts": badPrompts.path, "teacherUrl": "https://teacher.invalid/v1", "teacherModel": "t",
+            "heldOut": ["Hello."], "checkpointEvery": 7, "resume": true, "output": outDir,
         ]
         let call: [String: Any] = ["jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": ["name": "distill", "arguments": arguments]]
         await server.dispatch(String(decoding: try JSONSerialization.data(withJSONObject: call), as: UTF8.self))
@@ -32,10 +39,10 @@ struct PreemptibleTrainingServerTests {
         await gate.release(held)
         let lines = capturer.lines
         #expect(lines.count == 2)
-        #expect(lines.first?.contains("could not read the prompts") == true, "\(lines.first ?? "")")
+        #expect(lines.first?.contains("prompts is not") == true, "\(lines.first ?? "")")
         #expect(lines.last?.contains("busy") == true || lines.last?.contains("503") == true, "\(lines.last ?? "")")
         let request = try DistillRequest(mcp: arguments)
-        #expect(request.checkpointEvery == 7 && request.resume && request.output == "/tmp/x")
+        #expect(request.checkpointEvery == 7 && request.resume && request.output == outDir)
         #expect(DistillRequest(prompts: "", teacher: TeacherSpec(url: "u", model: "m"), gate: GateRequest(heldOut: [])).checkpointEvery == 50)
     }
 

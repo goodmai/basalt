@@ -78,8 +78,9 @@ public enum HFInt4PackOrder: String, Sendable, Codable, Equatable, CaseIterable 
     public static func packWord(_ values: [UInt8], order: HFInt4PackOrder) -> UInt32 {
         let perm = order.packPermutation
         var word: UInt32 = 0
-        for nibbleIndex in 0 ..< min(8, values.count) {
-            let value = UInt32(values[perm[nibbleIndex]] & 0x0F)
+        for nibbleIndex in 0 ..< 8 {
+            let srcIndex = perm[nibbleIndex]
+            let value = srcIndex < values.count ? UInt32(values[srcIndex] & 0x0F) : 0
             word |= value << (4 * nibbleIndex)
         }
         return word

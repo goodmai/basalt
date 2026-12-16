@@ -453,7 +453,7 @@ private let dsaSparseLatentSource = """
         }
     }
 
-    const float inv_l = (isnan(l_run) || isnan(m_run)) ? NAN : ((l_run > 0.0f) ? (1.0f / l_run) : 0.0f);
+    const float inv_l = (isnan(l_run) || isnan(m_run)) ? NAN : ((l_run > 0.0f) ? metal::precise::divide(1.0f, l_run) : 0.0f);
     device T* out_ptr = out + (size_t(bh) * size_t(LQ) + size_t(qi)) * size_t(DC);
     for (int blk = 0; blk < DC_BLOCKS; ++blk) {
         const int col = blk * 32 + lane;
@@ -468,7 +468,7 @@ private let dsaIndexerScoreKernel = MLXFast.metalKernel(
     inputNames: ["q_in", "k_in", "w_in", "shapes"],
     outputNames: ["scores"],
     source: dsaIndexerScoreSource,
-    header: BasaltMetalSubstrate.combinedHeader
+    header: "#include <metal_math>\n" + BasaltMetalSubstrate.combinedHeader
 )
 
 private let dsaSparseLatentKernel = MLXFast.metalKernel(
@@ -476,5 +476,5 @@ private let dsaSparseLatentKernel = MLXFast.metalKernel(
     inputNames: ["q_abs", "q_pe", "c_kv", "k_pe", "top_idx", "v_gate", "params", "shapes"],
     outputNames: ["out"],
     source: dsaSparseLatentSource,
-    header: BasaltMetalSubstrate.combinedHeader
+    header: "#include <metal_math>\n" + BasaltMetalSubstrate.combinedHeader
 )

@@ -1,6 +1,7 @@
 import MLX
 
 private let pagedAttnHeader = """
+    #include <metal_math>
     template <typename T, int VEC_W, int CHUNKS, bool FULL_SIMD, bool K_EQ_V, typename KPtr, typename VPtr>
     static inline void paged_attn_accumulate_block(
         KPtr k_blk,
@@ -147,7 +148,7 @@ private let pagedDecodeDirectSource = """
         batch_idx, h_q, h_kv, H_q, H_kv, D, block_tokens, max_blocks, shared_len,
         0, seq_len, params[0], lane, o_acc, m_run, l_run);
 
-    const float inv_l = (isnan(l_run) || isnan(m_run)) ? NAN : ((l_run > 0.0f) ? (1.0f / l_run) : 0.0f);
+    const float inv_l = (isnan(l_run) || isnan(m_run)) ? NAN : ((l_run > 0.0f) ? metal::precise::divide(1.0f, l_run) : 0.0f);
     const size_t out_base = (size_t(batch_idx) * size_t(H_q) + size_t(h_q)) * size_t(D);
     #pragma unroll
     for (int c = 0; c < CHUNKS; ++c) {
@@ -261,7 +262,7 @@ private let pagedDecodeReduceSource = """
         }
     }
 
-    const float inv_l = bad ? NAN : ((l_global > 0.0f) ? (1.0f / l_global) : 0.0f);
+    const float inv_l = bad ? NAN : ((l_global > 0.0f) ? metal::precise::divide(1.0f, l_global) : 0.0f);
     const size_t out_base = (size_t(batch_idx) * size_t(H_q) + size_t(h_q)) * size_t(D);
     #pragma unroll
     for (int c = 0; c < CHUNKS; ++c) {
@@ -297,6 +298,7 @@ extension PagedAttentionMetal {
         name: "paged_attn_decode_reduce",
         inputNames: ["p_out", "p_m", "p_l", "shapes"],
         outputNames: ["out"],
-        source: pagedDecodeReduceSource
+        source: pagedDecodeReduceSource,
+        header: pagedAttnHeader
     )
 }

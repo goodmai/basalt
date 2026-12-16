@@ -89,10 +89,12 @@ package final class BailingHybridMLAAttention: Module {
         let ropeOffset = cache?.ropeOffset
         let (qNope, qPe, qLatent) = projectAndRotateQuery(x, batch: batch, length: length, offset: ropeOffset)
         let (kvLatent, kPe) = projectAndRotateLatentKV(x, batch: batch, length: length, offset: ropeOffset)
-        let topIndices = indexer?.selectTopK(
-            x: x, qInput: qLatent, cache: cache as? DSALatentKVCache,
-            causal: Self.isCausal(mask), qOffset: prevOffset
-        ).indices
+        let topIndices = Self.requiresDenseMaskFallback(mask, cache: cache)
+            ? nil
+            : indexer?.selectTopK(
+                x: x, qInput: qLatent, cache: cache as? DSALatentKVCache,
+                causal: Self.isCausal(mask), qOffset: prevOffset
+            ).indices
         let (cachedLatent, cachedKPe) = updateLatentCache(cache, kvLatent: kvLatent, kPe: kPe)
         let ctx = LatentContext(
             qNope: qNope, qPe: qPe, cachedLatent: cachedLatent,
@@ -295,7 +297,10 @@ extension BailingHybridMLAAttention {
         _ ctx: LatentContext,
         mask: MLXFast.ScaledDotProductAttentionMaskMode
     ) -> MLXArray? {
-        guard let topIndices = ctx.topIndices, BailingHybridMLAAbsorption.canAbsorb(kvBProj) else { return nil }
+        guard !Self.requiresDenseMaskFallback(mask, cache: nil),
+              let topIndices = ctx.topIndices,
+              BailingHybridMLAAbsorption.canAbsorb(kvBProj)
+        else { return nil }
         let qAbs: MLXArray
         if let qNope = ctx.qNope, qkNopeHeadDim > 0 {
             guard let embedded = BailingHybridMLAAbsorption.embedQuery(
@@ -359,9 +364,22 @@ extension BailingHybridMLAAttention {
         let flatIdx = safeIdx.reshaped(batch, 1, lQ * topK, 1)
         let kSel = takeAlong(keys, flatIdx, axis: 2).reshaped(batch, numHeads, lQ, topK, qkHeadDim)
         let vSel = takeAlong(values, flatIdx, axis: 2).reshaped(batch, numHeads, lQ, topK, vHeadDim)
-        let logits = matmul(queries.asType(.float32).expandedDimensions(axis: -2), kSel.asType(.float32).swappedAxes(-1, -2))
+        var logits = matmul(queries.asType(.float32).expandedDimensions(axis: -2), kSel.asType(.float32).swappedAxes(-1, -2))
             .squeezed(axis: -2) * scale
-        let validMask = valid.expandedDimensions(axis: 1)
+        var validMask = valid.expandedDimensions(axis: 1)
+        if case .array(let maskArr) = mask, maskArr.dim(-1) == total {
+            let padded = maskArr.ndim < 4 ? maskArr.reshaped([Int](repeating: 1, count: 4 - maskArr.ndim) + maskArr.shape) : maskArr
+            let target = [batch, padded.dim(1), lQ, total]
+            if zip(padded.shape, target).allSatisfy({ $0 == 1 || $0 == $1 }) {
+                let bMask = broadcast(padded, to: target)
+                let gathered = takeAlong(bMask, stopGradient(safeIdx.reshaped(batch, 1, lQ, topK)), axis: 3)
+                if gathered.dtype == .bool {
+                    validMask = validMask .&& gathered
+                } else {
+                    logits = logits + gathered.asType(.float32)
+                }
+            }
+        }
         let anyValid = validMask.any(axis: -1).expandedDimensions(axis: -1)
         let masked = MLX.where(validMask, logits, MLXArray(-Float.infinity))
         let probs = MLX.where(anyValid, softmax(MLX.where(anyValid, masked, MLXArray(Float(0))), axis: -1), MLXArray(Float(0)))
@@ -398,8 +416,26 @@ extension BailingHybridMLAAttention {
     }
 
     private static func isCausal(_ mask: MLXFast.ScaledDotProductAttentionMaskMode) -> Bool {
-        if case .causal = mask { return true }
-        return false
+        switch mask {
+        case .causal, .array: true
+        case .none: false
+        case .arrays(let list): !list.isEmpty
+        }
+    }
+
+    private static func requiresDenseMaskFallback(
+        _ mask: MLXFast.ScaledDotProductAttentionMaskMode,
+        cache: KVCache?
+    ) -> Bool {
+        if cache is BatchKVCache || cache is BatchRotatingKVCache { return true }
+        switch mask {
+        case .array:
+            return true
+        case .arrays(let list):
+            return !list.isEmpty
+        case .causal, .none:
+            return false
+        }
     }
 
     func finalizeOutput(

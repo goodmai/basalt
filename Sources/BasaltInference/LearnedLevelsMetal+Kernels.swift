@@ -3,8 +3,8 @@ import MLX
 enum LearnedLevelsMetalSource {
     static let header = """
         #include <metal_simdgroup>
-        template <typename T>
-        inline float basalt_lv_dot8(uint32_t word, thread const float* x, const device T* lut) {
+        template <typename P>
+        inline float basalt_lv_dot8(uint32_t word, thread const float* x, P lut) {
             return float(lut[word & 15u]) * x[0]
                 + float(lut[(word >> 4) & 15u]) * x[1]
                 + float(lut[(word >> 8) & 15u]) * x[2]
@@ -14,8 +14,8 @@ enum LearnedLevelsMetalSource {
                 + float(lut[(word >> 24) & 15u]) * x[6]
                 + float(lut[word >> 28]) * x[7];
         }
-        template <typename T>
-        inline void basalt_lv_unpack8(uint32_t word, float scale, const device T* lut, thread float* dst) {
+        template <typename P>
+        inline void basalt_lv_unpack8(uint32_t word, float scale, P lut, thread float* dst) {
             dst[0] = float(lut[word & 15u]) * scale;
             dst[1] = float(lut[(word >> 4) & 15u]) * scale;
             dst[2] = float(lut[(word >> 8) & 15u]) * scale;

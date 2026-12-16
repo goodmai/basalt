@@ -15,7 +15,7 @@ enum Qwen4LAMQStagesMSL {
             return ulong(ptr[wordIdx]) | (ulong(ptr[wordIdx + 1u]) << 32u);
         }
         inline float q4l_safe_sigmoid(float v) {
-            const float z = 1.0f / (1.0f + metal::precise::exp(metal::abs(v)));
+            const float z = metal::precise::divide(1.0f, 1.0f + metal::precise::exp(metal::abs(v)));
             return v < 0.0f ? z : (1.0f - z);
         }
         inline float q4l_safe_silu(float v) { return v * q4l_safe_sigmoid(v); }

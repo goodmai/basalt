@@ -462,7 +462,11 @@ extension CSAHCAAttention {
         let (queries, keys) = assembleQK(qNope: prep.qNope, qPe: prep.qPe, kNope: kNope, kPe: fullPe, batch: batch, total: total)
         let isCausal = Self.isCausal(mask)
         if config.topK == nil, prep.coarseLatent == nil {
-            let sdpaMask: MLXFast.ScaledDotProductAttentionMaskMode = isCausal && queries.dim(2) > 1 ? .causal : .none
+            let sdpaMask: MLXFast.ScaledDotProductAttentionMaskMode = switch mask {
+            case .array, .arrays: mask
+            case .causal: queries.dim(2) > 1 ? .causal : .none
+            case .none: .none
+            }
             return MLXFast.scaledDotProductAttention(
                 queries: queries, keys: keys, values: values, scale: scale, mask: sdpaMask)
         }
@@ -546,7 +550,10 @@ extension CSAHCAAttention {
     }
 
     private static func isCausal(_ mask: MLXFast.ScaledDotProductAttentionMaskMode) -> Bool {
-        if case .causal = mask { return true }
-        return false
+        switch mask {
+        case .causal, .array: true
+        case .none: false
+        case .arrays(let list): !list.isEmpty
+        }
     }
 }

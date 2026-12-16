@@ -1,4 +1,5 @@
 import BasaltCore
+import Foundation
 
 extension DistillRequest {
     init(mcp args: [String: Any]?) throws(MCPFailure) {
@@ -60,5 +61,27 @@ extension DistillRequest {
         checkpointEvery = try MCPArguments.integer("checkpointEvery", in: args, ResearchCall.nonNegative) ?? checkpointEvery
         resume = try MCPArguments.optionalBoolean("resume", in: args) ?? resume
         ulmfit = try MCPClassicPEFTHelper.parseULMFiT(args)
+    }
+
+    mutating func validatePaths(harnessRoots: [URL], adapterRoots: [URL]) throws(MCPFailure) {
+        prompts = try MCPPathSecurity.validateRegularFile(
+            prompts,
+            allowedRoots: harnessRoots,
+            maxBytes: VerifyLimits.maxCorpusBytes
+        )
+        if let protectedPath = spectralOptions?.cordaProtectedPromptsPath {
+            spectralOptions?.cordaProtectedPromptsPath = try MCPPathSecurity.validateRegularFile(
+                protectedPath,
+                allowedRoots: harnessRoots,
+                maxBytes: VerifyLimits.maxCorpusBytes
+            )
+        }
+        if let outputPath = output {
+            output = try MCPPathSecurity.validateOutputPath(
+                outputPath,
+                allowedRoots: adapterRoots,
+                defaultBase: adapterRoots.first
+            )
+        }
     }
 }

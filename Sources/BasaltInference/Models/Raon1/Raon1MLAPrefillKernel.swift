@@ -218,6 +218,7 @@ extension Raon1MLAKernel {
 
 private enum Raon1MLAPrefillMetal {
     static let header = """
+        #include <metal_math>
         static inline float raon1_mla_p_nan_max(float a, float b) {
           return (isnan(a) || isnan(b)) ? NAN : max(a, b);
         }
@@ -391,7 +392,7 @@ private enum Raon1MLAPrefillMetal {
         }
 
         if (valid_q) {
-          const float inv_l = (isnan(l_run) || isnan(m_run)) ? NAN : ((l_run > 0.0f) ? (1.0f / l_run) : 0.0f);
+          const float inv_l = (isnan(l_run) || isnan(m_run)) ? NAN : ((l_run > 0.0f) ? metal::precise::divide(1.0f, l_run) : 0.0f);
           const int64_t o_base = (int64_t(bh) * int64_t(N_q) + int64_t(q_row)) * int64_t(Dk);
           for (int i = 0; i < N_L; ++i) {
             const int idx = lane + i * 32;

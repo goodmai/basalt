@@ -259,6 +259,7 @@ extension MoELoRASurfaceTests {
         let capturer = OutputCapturer()
         let server = MCPServer(orchestrator: ModelOrchestratorActor(engine: engine)) { capturer.capture($0) }
             .withResearchTools(true)
+            .withAdapterAllowedRoots([FileManager.default.temporaryDirectory])
         let payload: [String: Any] = [
             "jsonrpc": "2.0",
             "id": 7,

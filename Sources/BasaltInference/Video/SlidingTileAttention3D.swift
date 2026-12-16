@@ -582,7 +582,7 @@ private enum STA3DMetal {
             }
         }
         if (qt < brick_vol) {
-            const float inv_sum = active_q ? ((isnan(row_sum) || isnan(row_max)) ? NAN : ((row_sum > 0.0f) ? (1.0f / row_sum) : 0.0f)) : 0.0f;
+            const float inv_sum = active_q ? ((isnan(row_sum) || isnan(row_max)) ? NAN : ((row_sum > 0.0f) ? metal::precise::divide(1.0f, row_sum) : 0.0f)) : 0.0f;
             for (int e = 0; e < E; ++e) {
                 const int d = e * 32 + lane;
                 if (d < D) { out[q_base + size_t(d)] = static_cast<T>(active_q ? (acc[e] * inv_sum) : 0.0f); }
@@ -596,5 +596,5 @@ private let sta3DBrickAttentionKernel = MLXFast.metalKernel(
     inputNames: ["q", "k", "v", "sink_k", "sink_v", "csr_offsets", "csr_indices", "valid_flags", "meta", "scale_arr"],
     outputNames: ["out"],
     source: STA3DMetal.source,
-    header: STA3DMetal.header
+    header: "#include <metal_math>\n" + STA3DMetal.header
 )

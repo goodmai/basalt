@@ -22,6 +22,7 @@ package enum FLUNGTopPKernel {
         package let topWeights: MLXArray
         package let argmaxIds: MLXArray
         package let top1Probs: MLXArray
+        package let overflow: MLXArray
     }
 
     package static func run(logits: MLXArray, temperature: Float, topP: Float) -> Output {
@@ -34,14 +35,15 @@ package enum FLUNGTopPKernel {
             template: [("T", logits.dtype), ("K", topK)],
             grid: (length * 256, 1, 1),
             threadGroup: (256, 1, 1),
-            outputShapes: [[1, length, topK], [1, length, topK], [length], [length]],
-            outputDTypes: [.uint32, .float32, .uint32, .float32]
+            outputShapes: [[1, length, topK], [1, length, topK], [length], [length], [length]],
+            outputDTypes: [.uint32, .float32, .uint32, .float32, .uint32]
         )
         return Output(
             topIndices: out[0],
             topWeights: out[1],
             argmaxIds: out[2],
-            top1Probs: out[3]
+            top1Probs: out[3],
+            overflow: out[4]
         )
     }
 
@@ -49,8 +51,9 @@ package enum FLUNGTopPKernel {
         MLXFast.metalKernel(
             name: "flung_topp_sparse_confidence",
             inputNames: ["logits", "params"],
-            outputNames: ["top_idx", "top_w", "argmax_id", "top1_prob"],
+            outputNames: ["top_idx", "top_w", "argmax_id", "top1_prob", "overflow"],
             source: FLUNGTopPMetal.source,
+            header: "#include <metal_math>\n",
             ensureRowContiguous: true
         )
     }
@@ -89,30 +92,44 @@ private enum FLUNGTopPMetal {
           }
         }
         if (tid == 0) { argmax_id[row] = g_arg; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         float local_sum = 0.0f;
         float top_v[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
         uint top_i[4] = {0, 0, 0, 0};
+        float evicted_max = -INFINITY;
         for (int64_t i = tid; i < V; i += 256) {
           float v = float(row_ptr[i]);
           float scaled = (v - g_max) * inv_temp;
           if (scaled > -80.0f) {
             local_sum += exp2(scaled * kLog2E);
             if (v > top_v[3]) {
+              evicted_max = max(evicted_max, top_v[3]);
               top_v[3] = v; top_i[3] = uint(i);
               for (int k = 3; k > 0 && (top_v[k] > top_v[k - 1] || (top_v[k] == top_v[k - 1] && top_i[k] < top_i[k - 1])); --k) {
                 float tv = top_v[k - 1]; top_v[k - 1] = top_v[k]; top_v[k] = tv;
                 uint ti = top_i[k - 1]; top_i[k - 1] = top_i[k]; top_i[k] = ti;
               }
+            } else {
+              evicted_max = max(evicted_max, v);
             }
           }
         }
         float sg_sum = simd_sum(local_sum);
-        if (lane == 0) { sh_max[sg] = sg_sum; }
+        float sg_evicted = simd_max(evicted_max);
+        threadgroup float sh_evicted[8];
+        if (lane == 0) {
+          sh_max[sg] = sg_sum;
+          sh_evicted[sg] = sg_evicted;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float total_exp = 0.0f;
-        for (int s = 0; s < 8; ++s) { total_exp += sh_max[s]; }
-        float inv_total = total_exp > 0.0f ? (1.0f / total_exp) : 0.0f;
+        float g_evicted = -INFINITY;
+        for (int s = 0; s < 8; ++s) {
+          total_exp += sh_max[s];
+          g_evicted = max(g_evicted, sh_evicted[s]);
+        }
+        float inv_total = total_exp > 0.0f ? metal::precise::divide(1.0f, total_exp) : 0.0f;
         if (tid == 0) { top1_prob[row] = inv_total; }
 
         threadgroup float cand_v[8];
@@ -122,6 +139,7 @@ private enum FLUNGTopPMetal {
         int ptr = 0;
         float cum = 0.0f;
         float kept_sum = 0.0f;
+        float last_retained_val = -INFINITY;
         for (int slot = 0; slot < K; ++slot) {
           float bv = ptr < 4 ? top_v[ptr] : -INFINITY;
           uint bi = ptr < 4 ? top_i[ptr] : 0xFFFFFFFFu;
@@ -144,16 +162,22 @@ private enum FLUNGTopPMetal {
             out_w_buf[slot] = include ? p : 0.0f;
             if (include) { kept_sum += p; }
             cum += p;
+            if (slot == K - 1) { last_retained_val = bm; }
           }
           threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         if (tid == 0) {
+          bool all_fit = (last_retained_val == -INFINITY) && (g_evicted == -INFINITY);
+          bool covered = (top_p >= 1.0f)
+              ? all_fit
+              : (all_fit || (cum >= top_p && last_retained_val >= g_evicted));
           sh_max[0] = kept_sum;
+          overflow[row] = covered ? 0u : 1u;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < K) {
           float total_kept = sh_max[0];
-          float norm = total_kept > 1e-12f ? (1.0f / total_kept) : 1.0f;
+          float norm = total_kept > 1e-12f ? metal::precise::divide(1.0f, total_kept) : 1.0f;
           top_idx[row * K + tid] = out_i_buf[tid];
           top_w[row * K + tid] = out_w_buf[tid] * norm;
         }

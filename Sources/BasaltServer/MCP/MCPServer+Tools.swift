@@ -91,7 +91,10 @@ extension MCPServer {
     }
 
     private func research(_ tool: ResearchTool, _ args: [String: Any]?) async throws(MCPFailure) -> ToolResult {
-        let call = try ResearchCall(tool, args)
+        let call = try ResearchCall(tool, args).validated(
+            harnessRoots: harnessRoots,
+            adapterRoots: adapterAllowedRoots
+        )
         if case .tensor(let request) = call, request.spectrum, !toolFilter.allowsSpectrum(researchTools: researchTools) {
             throw .methodNotFound("model_tensor spectrum holds the model for seconds: start the server with serve --research-tools to use it")
         }

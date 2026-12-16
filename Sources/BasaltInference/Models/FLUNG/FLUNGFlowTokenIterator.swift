@@ -294,10 +294,12 @@ extension FLUNGFlowTokenIterator {
             ).asType(.float32)
             let nextX = advanceFlowState(
                 x: x, x0: x0, flowResidual: flowResidual, t: t, tNext: tNext, stepNoise: stepNoise)
-            eval(nextX, x0, top.argmaxIds, top.top1Probs)
-            hint = x0
-            x = nextX
-            return (top.argmaxIds.asArray(UInt32.self).map(Int.init), top.top1Probs.asArray(Float.self))
+            eval(nextX, x0, top.argmaxIds, top.top1Probs, top.overflow)
+            if !top.overflow.asArray(UInt32.self).contains(where: { $0 != 0 }) {
+                hint = x0
+                x = nextX
+                return (top.argmaxIds.asArray(UInt32.self).map(Int.init), top.top1Probs.asArray(Float.self))
+            }
         }
         let safeTemp = Swift.max(temperature, Float(1e-4))
         let probs = softmax(logits.asType(.float32) / safeTemp, axis: -1)

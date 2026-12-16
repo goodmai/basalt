@@ -304,11 +304,12 @@ private let qwen4RMSNormGatedKernel = MLXFast.metalKernel(
         for (int c = tid; c < D; c += TG) {
             const float normed = float(static_cast<T>(float(x_row[c]) * inv)) * float(w[c]);
             const float gv = float(g_row[c]);
-            const float sig = 1.0f / (1.0f + exp(-gv));
+            const float sig = metal::precise::divide(1.0f, 1.0f + metal::precise::exp(-gv));
             const float act = USE_SIGMOID ? sig : (gv * sig);
             out_row[c] = static_cast<T>(normed * act);
         }
-        """
+        """,
+    header: "#include <metal_math>\n"
 )
 
 private let qwen4HCMixReduceKernel = MLXFast.metalKernel(
@@ -327,11 +328,12 @@ private let qwen4HCMixReduceKernel = MLXFast.metalKernel(
         for (int h = 0; h < HC; ++h) {
             const size_t idx = base + size_t(h) * size_t(D);
             const float u = float(up_raw[idx]);
-            const float sig = 1.0f / (1.0f + exp(-u));
+            const float sig = metal::precise::divide(1.0f, 1.0f + metal::precise::exp(-u));
             acc = fma(sig, float(normed[idx]), acc);
         }
         out[size_t(row) * size_t(D) + size_t(col)] = static_cast<T>(acc / float(HC));
-        """
+        """,
+    header: "#include <metal_math>\n"
 )
 
 private let qwen4HCCombineKernel = MLXFast.metalKernel(
@@ -394,11 +396,12 @@ private let qwen4PLEGateKernel = MLXFast.metalKernel(
         }
         const float g = dot * invSqrtH;
         const float sg = (g == 0.0f) ? 0.0f : ((g > 0.0f ? 1.0f : -1.0f) * sqrt(max(fabs(g), 1e-6f)));
-        const float alpha = 1.0f / (1.0f + exp(-sg));
+        const float alpha = metal::precise::divide(1.0f, 1.0f + metal::precise::exp(-sg));
         for (int c = tid; c < D; c += TG) {
             out_row[c] = static_cast<T>(alpha * float(v_row[c]));
         }
-        """
+        """,
+    header: "#include <metal_math>\n"
 )
 
 private let qwen4AddSiluKernel = MLXFast.metalKernel(
