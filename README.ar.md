@@ -21,7 +21,7 @@
 📖 **الدراسة البحثية 6:** [موجز الطليعة لشهر ديسمبر 2026 — التعبئة المسبقة دون التكعيبية، والانتباه المتناثر، وKV المختوم، وتوجيه MoE الآمن](docs/monograph/frontier-dec2026.ar.md) بقلم Aleksei Boklag، بـ 12 لغة ([الكل](docs/monograph/README.md)) · قائمة التحقق [#1329](https://github.com/goodmai/basalt/issues/1329)
 
 [![الموقع الإلكتروني](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![الإصدار v0.20.0](https://img.shields.io/badge/release-v0.20.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.20.0)
+[![الإصدار v0.21.0](https://img.shields.io/badge/release-v0.21.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.21.0)
 [![إصدار CI](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![التدقيق الأمني](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![الترخيص: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
@@ -48,6 +48,12 @@
 <p align="center"><sub>يشغّل النماذج مفتوحة الأوزان على Apple Silicon. العائلات المُتحقق من لوجيتاتها أدناه؛ وتوجد الحزم المُتحقق منها في <a href="https://huggingface.co/goodmai">huggingface.co/goodmai</a> (انظر <a href="docs/models.md#verified-models">docs/models.md</a>). نماذج Anthropic مغلقة الأوزان وليست ضمن الخلية؛ بينما واجهة برمجة تطبيقات Anthropic <i>API</i> مدعومة بحيث يتواصل Claude Code مباشرة مع النماذج المحلية.</sub></p>
 
 **خمسة أشياء في مستودع واحد:** خادم استدلال محلي يتحدث OpenAI/Anthropic/MCP، وتكميم شامل من أي صيغة إلى أي صيغة وتدريب LoRA/PV-MACaQ، وأداة `basalt compose` التصريحية متعددة النماذج، ومجهر حي **Model X-Ray (Glass-Box)** (`xray` / `glassbox`)، وتطبيق macOS 27 Liquid Glass أصلي.
+
+### ما الجديد في v0.21.0 ([سجل التغييرات](CHANGELOG.md))
+
+- **LookAtMyQuant (الموجات 1–4) وتكافؤ الأداء على M4 Pro ([#1381](https://github.com/goodmai/basalt/issues/1381), [#1422](https://github.com/goodmai/basalt/pull/1422), [#1424](https://github.com/goodmai/basalt/pull/1424), [#1426](https://github.com/goodmai/basalt/pull/1426), [#1427](https://github.com/goodmai/basalt/pull/1427), [#1439](https://github.com/goodmai/basalt/pull/1439)).** مترجم الحقيبة KL، وتضمينات Softmax-Fisher، ومعايرة مسارات التفكير، ونوى Metal لـ RHT Sylvester×Paley و SRAM trellis، وتفريغ NVMe لـ `k2v1`/`k2v1_disk`، وFloat64 LDLQ، والتحقق الشجري GDN، ومحملات `OpGraph`/`Turbo4` الأصلية (**`83.30 tok/s`** على `Turbo4-3.6GB` بنسبة **`96.6%`**؛ و **`124.09 tok/s`** على `gemma-4-e2b-it-4bit` متفوقاً على `donor-omlx` `121.44 tok/s`).
+- **مرصد الأوزان ثلاثي الأبعاد، Step-JEPA وفرضيات PHOTON ([#1425](https://github.com/goodmai/basalt/pull/1440), [#1428](https://github.com/goodmai/basalt/pull/1428), [#1429](https://github.com/goodmai/basalt/pull/1441), [#1430](https://github.com/goodmai/basalt/pull/1430)).** مرصد `BasaltMac` ثلاثي الأبعاد لتضاريس الأوزان وتوجيه MoE (6 أساليب) + 4 أدوات MCP `xray_*` (`90` إجمالاً / `55` تجريبية)، ونظام Step-JEPA الموحد، وتسريعات `H1`/`H2` (`141.75 tok/s` SLO على PHOTON-16x MACaQ 4-bit).
+- **تحصين Magnitude، مراجعة `main` و GigaChat4 DFlash2 + SIEVE/PSR ([#1377](https://github.com/goodmai/basalt/pull/1379)–[#1380](https://github.com/goodmai/basalt/pull/1380), [#1443](https://github.com/goodmai/basalt/pull/1443), [#1447](https://github.com/goodmai/basalt/pull/1447)).** نموذج GigaChat4-37B-A4B مع DFlash2 (قبول `70.2%`، `26.33 tok/s` SLO، تقليل قراءة SSD بنسبة `-59.3%`)، وسياسات SIEVE/LFU/LRU/S3-FIFO + Route Prior + PSR (`Qwen3-Coder-Next` `14.74 tok/s` SLO)، وحماية الروابط الرمزية (`DJ-16`) و I/O غير حاصر (`DJ-9`) وحماية ReDoS (`DJ-21`).
 
 ### ما الجديد في v0.20.0 ([سجل التغييرات](CHANGELOG.md))
 

@@ -21,7 +21,7 @@
 📖 **Monografia 6:** [Muhtasari wa Mipaka ya Desemba 2026 — prefill chini ya kipimo cha mchemraba, umakini mwembamba, KV iliyofungwa na uelekezaji salama wa MoE](docs/monograph/frontier-dec2026.sw.md) na Aleksei Boklag, katika lugha 12 ([zote](docs/monograph/README.md)) · orodha hakiki [#1329](https://github.com/goodmai/basalt/issues/1329)
 
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Release v0.20.0](https://img.shields.io/badge/release-v0.20.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.20.0)
+[![Release v0.21.0](https://img.shields.io/badge/release-v0.21.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.21.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Security Audit](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
@@ -48,6 +48,12 @@
 <p align="center"><sub>Huendesha modeli zenye uzito huria kwenye Apple Silicon. Familia zilizothibitishwa kwa logit ziko hapa chini; vifurushi vilivyothibitishwa viko katika <a href="https://huggingface.co/goodmai">huggingface.co/goodmai</a> (tazama <a href="docs/models.md#verified-models">docs/models.md</a>). Modeli za Anthropic zina uzito funge na haziko kwenye mzinga; <i>API</i> ya Anthropic inaungwa mkono ili Claude Code iwasiliane moja kwa moja na modeli za ndani.</sub></p>
 
 **Vitu vitano katika hazina moja:** seva ya ubashiri ya ndani inayozungumza OpenAI/Anthropic/MCP, quantization ya ulimwengu wote ya aina-yoyote-kwenda-yoyote na mafunzo ya LoRA/PV-MACaQ, `basalt compose` ya kutangaza modeli nyingi, darubini hai ya **Model X-Ray (Glass-Box)** (`xray` / `glassbox`), na programu asili ya macOS 27 Liquid Glass.
+
+### Mambo mapya katika v0.21.0 ([orodha ya mabadiliko](CHANGELOG.md))
+
+- **LookAtMyQuant (Waves 1–4) na Usawa wa M4 Pro ([#1381](https://github.com/goodmai/basalt/issues/1381), [#1422](https://github.com/goodmai/basalt/pull/1422), [#1424](https://github.com/goodmai/basalt/pull/1424), [#1426](https://github.com/goodmai/basalt/pull/1426), [#1427](https://github.com/goodmai/basalt/pull/1427), [#1439](https://github.com/goodmai/basalt/pull/1439)).** Kikusanya mkoba cha KL, upachikaji wa Softmax-Fisher, urekebishaji wa fikra, RHT Sylvester×Paley na kokwa za Metal SRAM trellis, hifadhi ya NVMe `k2v1`/`k2v1_disk`, Float64 LDLQ, uthibitishaji wa mti wa GDN, na vipakiaji asili vya `OpGraph`/`Turbo4` (**`83.30 tok/s`** kwenye `Turbo4-3.6GB` — **`96.6%`** ya mfadhili `86.26 tok/s`; **`124.09 tok/s`** kwenye `gemma-4-e2b-it-4bit` mbele ya `donor-omlx` `121.44 tok/s`).
+- **Mtazamo wa 3D wa Uzito, Step-JEPA na Nadharia za PHOTON ([#1425](https://github.com/goodmai/basalt/pull/1440), [#1428](https://github.com/goodmai/basalt/pull/1428), [#1429](https://github.com/goodmai/basalt/pull/1441), [#1430](https://github.com/goodmai/basalt/pull/1430)).** Mtazamo mwingiliano wa `BasaltMac` (mbinu 6 za Monograph 7) + zana 4 za MCP `xray_*` (`90` jumla / `55` za majaribio), Step-JEPA ya uti mmoja, na kasi ya `H1`/`H2` (`141.75 tok/s` SLO kwenye PHOTON-16x MACaQ 4-bit).
+- **Uimarishaji wa Magnitude, Ukaguzi wa `main` na GigaChat4 DFlash2 + SIEVE/PSR ([#1377](https://github.com/goodmai/basalt/pull/1379)–[#1380](https://github.com/goodmai/basalt/pull/1380), [#1443](https://github.com/goodmai/basalt/pull/1443), [#1447](https://github.com/goodmai/basalt/pull/1447)).** DFlash2 kwenye GigaChat4-37B-A4B (`70.2%` kukubalika, `26.33 tok/s` SLO, usomaji wa SSD `-59.3%`), sera za akiba SIEVE/LFU/LRU/S3-FIFO + Route Prior + PSR (`Qwen3-Coder-Next` `14.74 tok/s` SLO), ulinzi wa symlink (`DJ-16`), I/O isiyokwama ya Mutex (`DJ-9`), na ulinzi wa ReDoS (`DJ-21`).
 
 ### Mambo mapya katika v0.20.0 ([orodha ya mabadiliko](CHANGELOG.md))
 

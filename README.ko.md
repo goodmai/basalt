@@ -21,7 +21,7 @@
 📖 **모노그래프 6:** Aleksei Boklag 저 [2026년 12월 프런티어 다이제스트 — 서브큐빅 프리필, 희소 어텐션, 봉인 KV 및 안전 MoE 라우팅](docs/monograph/frontier-dec2026.ko.md), 12개 언어 지원([전체 보기](docs/monograph/README.md)) · 체크리스트 [#1329](https://github.com/goodmai/basalt/issues/1329)
 
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Release v0.20.0](https://img.shields.io/badge/release-v0.20.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.20.0)
+[![Release v0.21.0](https://img.shields.io/badge/release-v0.21.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.21.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Security Audit](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
@@ -48,6 +48,12 @@
 <p align="center"><sub>Apple Silicon에서 오픈 웨이트(open-weight) 모델을 실행합니다. 로짓 검증을 통과한 모델 계열은 아래와 같으며, 검증된 팩은 <a href="https://huggingface.co/goodmai">huggingface.co/goodmai</a>에 있습니다(<a href="docs/models.md#verified-models">docs/models.md</a> 참조). Anthropic의 모델은 클로즈드 웨이트이므로 하이브에 포함되지 않지만, Anthropic <i>API</i>를 지원하므로 Claude Code가 로컬 모델과 직접 통신할 수 있습니다.</sub></p>
 
 **하나의 저장소에 담긴 다섯 가지 기능:** OpenAI/Anthropic/MCP를 지원하는 로컬 추론 서버, 범용 any-to-any 양자화 및 LoRA/PV-MACaQ 학습, 선언형 멀티 모델 `basalt compose`, 실시간 **Model X-Ray (Glass-Box)** (`xray` / `glassbox`) 현미경, 그리고 네이티브 macOS 27 Liquid Glass 앱.
+
+### v0.21.0의 새로운 기능 ([변경 로그](CHANGELOG.md))
+
+- **LookAtMyQuant (Wave 1–4) 및 M4 Pro 단독 비교 패리티 ([#1381](https://github.com/goodmai/basalt/issues/1381), [#1422](https://github.com/goodmai/basalt/pull/1422), [#1424](https://github.com/goodmai/basalt/pull/1424), [#1426](https://github.com/goodmai/basalt/pull/1426), [#1427](https://github.com/goodmai/basalt/pull/1427), [#1439](https://github.com/goodmai/basalt/pull/1439)).** KL 배낭 컴파일러, Softmax-Fisher 버킷 임베딩, 추론 트레이스 캘리브레이션, Sylvester×Paley RHT 및 SRAM 트렐리스 Metal 커널, `k2v1`/`k2v1_disk` NVMe KV 스필, Float64 LDLQ, GDN 트리 검증, 네이티브 `OpGraph`/`Turbo4` 로더(`Turbo4-3.6GB` plain **`83.30 tok/s`**, 도너 대비 **`96.6%`**; `gemma-4-e2b-it-4bit` **`124.09 tok/s`**로 `donor-omlx` `121.44 tok/s` 추월).
+- **3D Weight Observatory, Step-JEPA 및 PHOTON 디코드 가설 ([#1425](https://github.com/goodmai/basalt/pull/1440), [#1428](https://github.com/goodmai/basalt/pull/1428), [#1429](https://github.com/goodmai/basalt/pull/1441), [#1430](https://github.com/goodmai/basalt/pull/1430)).** `BasaltMac` 대화형 3D 가중치·MoE 라우팅 관측소(Monograph 7 6대 기법) + 4개 `xray_*` MCP 도구(총 90 / 실험 55), 단일 백본 Step-JEPA, `H1`/`H2` PHOTON 가속(PHOTON-16x MACaQ 4-bit `141.75 tok/s` SLO).
+- **Magnitude 강화, `main` 감사 및 GigaChat4 DFlash2 + SIEVE/PSR ([#1377](https://github.com/goodmai/basalt/pull/1379)–[#1380](https://github.com/goodmai/basalt/pull/1380), [#1443](https://github.com/goodmai/basalt/pull/1443), [#1447](https://github.com/goodmai/basalt/pull/1447)).** GigaChat4-37B-A4B DFlash2 `70.2%` 수락률(`26.33 tok/s` SLO, SSD 읽기 `-59.3%`), SIEVE/LFU/LRU/S3-FIFO + Route Prior + PSR(`Qwen3-Coder-Next` `14.74 tok/s` SLO), 유한 tool-call DFA, 심볼릭 링크 격리(`DJ-16`), 논블로킹 Mutex 파이프 I/O(`DJ-9`), ReDoS 가드(`DJ-21`).
 
 ### v0.20.0의 새로운 기능 ([변경 로그](CHANGELOG.md))
 

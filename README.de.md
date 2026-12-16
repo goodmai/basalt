@@ -21,7 +21,7 @@
 📖 **Monographie 6:** [Frontier Digest Dezember 2026 — subkubisches Prefill, Sparse Attention, versiegelter KV & sicheres MoE-Routing](docs/monograph/frontier-dec2026.de.md) von Aleksei Boklag, in 12 Sprachen ([alle](docs/monograph/README.md)) · Checkliste [#1329](https://github.com/goodmai/basalt/issues/1329)
 
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Release v0.20.0](https://img.shields.io/badge/release-v0.20.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.20.0)
+[![Release v0.21.0](https://img.shields.io/badge/release-v0.21.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.21.0)
 [![CI-Release](https://img.shields.io/badge/ci-release-blue)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Sicherheitsaudit](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![Lizenz: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
@@ -48,6 +48,12 @@
 <p align="center"><sub>Führt Open-Weight-Modelle auf Apple Silicon aus. Logit-verifizierte Familien unten; verifizierte Pakete liegen auf <a href="https://huggingface.co/goodmai">huggingface.co/goodmai</a> (siehe <a href="docs/models.md#verified-models">docs/models.md</a>). Die Modelle von Anthropic sind Closed-Weight und nicht im Hive enthalten; die Anthropic-<i>API</i> wird unterstützt, sodass Claude Code direkt mit lokalen Modellen kommuniziert.</sub></p>
 
 **Fünf Dinge in einem Repository:** ein lokaler Inferenzserver für OpenAI/Anthropic/MCP, universelle Any-to-Any-Quantisierung & LoRA/PV-MACaQ-Training, deklaratives Multi-Modell-`basalt compose`, ein Live-**Model X-Ray (Glass-Box)** (`xray` / `glassbox`)-Mikroskop sowie eine native macOS-27-Liquid-Glass-App.
+
+### Neuigkeiten in v0.21.0 ([Änderungsprotokoll](CHANGELOG.md))
+
+- **LookAtMyQuant (Waves 1–4) & Solo-M4-Pro-Parität ([#1381](https://github.com/goodmai/basalt/issues/1381), [#1422](https://github.com/goodmai/basalt/pull/1422), [#1424](https://github.com/goodmai/basalt/pull/1424), [#1426](https://github.com/goodmai/basalt/pull/1426), [#1427](https://github.com/goodmai/basalt/pull/1427), [#1439](https://github.com/goodmai/basalt/pull/1439)).** KL-Rucksack-Compiler, Softmax-Fisher-Embeddings, Thinking-Trace-Kalibrierung, Sylvester×Paley-RHT & SRAM-Trellis-Metal-Kernels, `k2v1`/`k2v1_disk` NVMe-KV-Spill, Float64-LDLQ, GDN-Baumverifikation sowie native `OpGraph`/`Turbo4`-Loader (**`83.30 tok/s`** Plain-REST auf `Turbo4-3.6GB` = **`96.6%`** Donor-Parität; **`124.09 tok/s`** auf `gemma-4-e2b-it-4bit` vor `donor-omlx` `121.44 tok/s`).
+- **3D Weight Observatory, Step-JEPA & PHOTON-Decode-Hypothesen ([#1425](https://github.com/goodmai/basalt/pull/1440), [#1428](https://github.com/goodmai/basalt/pull/1428), [#1429](https://github.com/goodmai/basalt/pull/1441), [#1430](https://github.com/goodmai/basalt/pull/1430)).** Interaktives `BasaltMac` 3D-Weight-Space- & MoE-Routing-Observatorium (6 Monograph-7-Verfahren) + 4 `xray_*` MCP-Tools (`90` gesamt / `55` experimentell), Single-Backbone Step-JEPA und `H1`/`H2` PHOTON-Hypothesen (`141.75 tok/s` SLO auf PHOTON-16x MACaQ 4-bit).
+- **Magnitude-Hardening, `main`-Audit & GigaChat4 DFlash2 + SIEVE/PSR ([#1377](https://github.com/goodmai/basalt/pull/1379)–[#1380](https://github.com/goodmai/basalt/pull/1380), [#1443](https://github.com/goodmai/basalt/pull/1443), [#1447](https://github.com/goodmai/basalt/pull/1447)).** GigaChat4-37B-A4B DFlash2 `70.2%` Akzeptanz (`26.33 tok/s` SLO, `-59.3%` SSD-Reads), SIEVE/LFU/LRU/S3-FIFO + Route Prior + PSR (`Qwen3-Coder-Next` `14.74 tok/s` SLO), begrenztes Tool-Call-DFA, Container-/Symlink-Schutz (`DJ-16`), Mutex-Pipe-I/O (`DJ-9`) und ReDoS-Guards (`DJ-21`).
 
 ### Neuigkeiten in v0.20.0 ([Änderungsprotokoll](CHANGELOG.md))
 

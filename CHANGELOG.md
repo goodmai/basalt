@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+## 0.21.0 — 2026-12-16
+
+Measured on Mac16,8 (M4 Pro, 24 GB / 273 GB/s), Swift 6.4 (`strict concurrency .v6`), `3,505` Swift files (`916,578` LOC), `7,394` Swift Testing `@Test` cases, `0` unallowlisted concurrency hatches, `11/11` Security Audit (`0` OSV CVEs).
+
+### LookAtMyQuant Waves 1–4 & Native Inference Head-to-Head Parity (`#1381`, `#1382`–`#1410`, `#1422`, `#1424`, `#1426`, `#1427`, `#1431`, `#1432`, `#1439`)
+- **Complete LookAtMyQuant Compiler, Metal Kernels & Foreign Pack Loaders (`#1381`, closes `#1382`–`#1410`).** Landed KL multiple-choice knapsack compiler + Softmax-Fisher frequency-bucketed embeddings (`--embed-buckets`), accuracy-first thinking-trace calibration + 3-stage exact-byte allocator + mid-PV reallocation, Sylvester×Paley Kronecker RHT & half-warp SRAM LUT trellis Metal kernels (`rtr0p5`/`rtr1..4`/`ht1..3`/`lm4..8`), nested multi-rate `4->3->2` weights/KV, Float64 lazy-batch GPU LDLQ solver, two-tier `k2v1`/`k2v1_disk` NVMe KV spill + delta-chain disk prompt cache, opt-in `--vocab-codec`, fused `simd_max/min` top-2 argmax, dynamic beam-tree GDN/Attention verification, and native `LAMQOpGraphNativeLoader` + `LAMQTurbo4NativeLoader` with load-time 8-bit `QuantizedEmbedding`.
+- **Solo M4 Pro Head-to-Head Release Benchmarks (Zero Concurrent GPU Load):**
+  - `shinmegamiboson/Qwen3.5-4B-LookAtMyQuant-Turbo4-3.6GB` (`128` tok, `enable_thinking=false`, `T=0.0`): Basalt plain REST **`83.30 tok/s`** (`83.76 / 82.80 / 83.35`, `3.73 GB` GPU active, `59.3%` BW util, `0` non-finite states) — **`96.6%` parity** vs `donor-lookatmyquant` plain Python (`86.26 tok/s`; `96.49 tok/s` with bundled `autodyn16` EAGLE-3 v5 drafter).
+  - `mlx-community/gemma-4-e2b-it-4bit` (`128` tok, `T=0.0`): Basalt **`124.09 tok/s`** client mean decode (`125.50 tok/s` server p50, `ttft_p50 = 0.036s`, `3.55 GB` GPU peak, `100%` native kernels) vs `donor-omlx` `121.44 tok/s` (**`+2.2%`** faster in Basalt, identical greedy outputs).
+  - Real-weight Wave I–4 `OpGraph` check (`shinmegamiboson/Qwen3.8-27B-LookAtMyQuant-7.2GB`, `--prompt-cache-mb 256 --no-wired-limit`): `5.43 tok/s` decode SLO, `23.57 GB` GPU peak, `ModelProbe` PPL `1.66`.
+
+### Magnitude Hardening & Main Branch Security/Concurrency Audit (`#1433`–`#1438`, `#1443`, `#1447`)
+- **Production Engine, Tooling, Compaction & Session Hardening (`#1443`).** Bounded tool-call DFA grammar & streaming parser, `DetachableShellRunner` atomic `waitpid`/PGID isolation (`DJ-14`), `ShellCommandClassifier` split-string & multi-clause checks, `ShapeAwareJSONTruncator` floor reservation, centralized `BasaltEnvironment.filtered(keys:)`, and `OSSGovernanceGates` parity.
+- **Main Branch Audit (`#1447`, `DJ-6`/`DJ-9`/`DJ-16`/`DJ-21`).** Restricted `ContainerPathValidator.resolveContainedSourceDirectory` to canonical cache roots, hardened `AdminLibraryController.validatedDestinationPath` with missing-ancestor walk & `PosixIO.isSymlink` (`lstat`), added `Mutex`-coordinated non-blocking pipe I/O in `ClipboardManager`, fixed `AsyncCacheRestoreCoordinator` cancellation & `bumpEpoch` `inFlight` tracking, rejected ReDoS nested quantifiers while allowing bounded JSON schemas in `GrammarSafetyGuard`, lazy `SSEStream` producer startup inside `ResponseBody`, `ObservatoryReducer` cancellation filtering, `BoundarySnapshotStore` non-2-tensor guard, and `.hf.co` realm suffix checks.
+
+### 3D Weight Observatory, Step-JEPA & PHOTON Decode Speedups (`#1425`, `#1428`–`#1430`, `#1440`, `#1441`)
+- **BasaltMac 3D Weight-Space & MoE Routing Observatory (`#1429`, `#1430`, `#1441`).** Added interactive SwiftUI Observatory (`ObservatoryRootView`, `ObservatoryStore` + `ObservatoryReducer`) covering 6 Monograph 7 methods (Loss Landscape, TDA Mapper, RMT Spectrum, M-PHATE 3D Trajectory, Outlier Compare, MoE & Spatial), RU/EN Monograph 7, and 4 Observatory `xray_*` MCP tools (`90` total / `55` experiment MCP tools).
+- **Single-Backbone Step-JEPA & PHOTON Stack (`#1425`, `#1428`, `#1440`).** Added Step-JEPA latent reasoning + adaptive halting + PHOTON trunk integration and opt-in PHOTON decode hypotheses (`H1` shortlist + `H2` parallel L0 achieving `141.75 tok/s` SLO / `167.08 tok/s` peak on Phase 7 `gemma-4-12b-it-PHOTON-16x-MACaQ-4bit-MLX`).
+
+### MoE Cache Policies, GigaChat4 DFlash2 & Frontier Runtime (`#1371`–`#1380`)
+- **GigaChat4-37B-A4B DFlash2 + SIEVE/PSR & Qwen3-Coder-Next Streaming (`#1377`–`#1380`).** Fixed `DFlash2` shift-label/conv ordering (`70.2%` acceptance, `17.23 -> 26.33 tok/s` SLO decode, `35.76 tok/s` peak req, `-59.3%` SSD reads on `18.2 GB` 3-bit PV-MACaQ), shipped full `LRU`/`LFU`/`SIEVE`/`S3-FIFO` + Route Prior + PSR + Two-Tier RAM slab (`Qwen3-Coder-Next` PV-MACaQ 3-bit `11.44 -> 14.74 tok/s` SLO, `19.93 tok/s` peak req), and expanded heavy model architectures (`Llama 4 Vision`, `DeepSeek-V4.1`, `GigaChat3.5-Omni`).
+
 ## 0.20.0 — 2026-12-14
 
 Measured on Mac16,8 (M4 Pro, 24 GB / 273 GB/s), Swift 6.4 (`strict concurrency .v6`), `3,311` Swift files (`849,514` LOC), `7,078` Swift Testing `@Test` cases, `0` concurrency hatches.
