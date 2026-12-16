@@ -21,7 +21,7 @@
 📖 **Monographie 6 :** [Synthèse frontière de décembre 2026 — préremplissage sous-cubique, attention éparse, KV scellé et routage MoE sûr](docs/monograph/frontier-dec2026.fr.md) par Aleksei Boklag, en 12 langues ([toutes](docs/monograph/README.md)) · liste de contrôle [#1329](https://github.com/goodmai/basalt/issues/1329)
 
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Release v0.20.0](https://img.shields.io/badge/release-v0.20.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.20.0)
+[![Release v0.21.0](https://img.shields.io/badge/release-v0.21.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.21.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Security Audit](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
@@ -48,6 +48,12 @@
 <p align="center"><sub>Exécute des modèles à poids ouverts sur Apple Silicon. Familles vérifiées par logits ci-dessous ; les packs vérifiés se trouvent dans <a href="https://huggingface.co/goodmai">huggingface.co/goodmai</a> (voir <a href="docs/models.md#verified-models">docs/models.md</a>). Les modèles d'Anthropic sont à poids fermés et ne figurent pas dans la ruche ; l'<i>API</i> Anthropic est prise en charge afin que Claude Code dialogue directement avec les modèles locaux.</sub></p>
 
 **Cinq éléments dans un seul dépôt :** un serveur d'inférence local parlant OpenAI/Anthropic/MCP, la quantification universelle de n'importe quel format vers n'importe quel autre et l'entraînement LoRA/PV-MACaQ, le déclaratif multi-modèles `basalt compose`, un microscope en direct **Model X-Ray (Glass-Box)** (`xray` / `glassbox`), et une application native macOS 27 Liquid Glass.
+
+### Nouveautés de la v0.21.0 ([journal des modifications](CHANGELOG.md))
+
+- **LookAtMyQuant (Waves 1–4) et parité solo sur M4 Pro ([#1381](https://github.com/goodmai/basalt/issues/1381), [#1422](https://github.com/goodmai/basalt/pull/1422), [#1424](https://github.com/goodmai/basalt/pull/1424), [#1426](https://github.com/goodmai/basalt/pull/1426), [#1427](https://github.com/goodmai/basalt/pull/1427), [#1439](https://github.com/goodmai/basalt/pull/1439)).** Compilateur sac-à-dos KL, embeddings Softmax-Fisher, calibration de raisonnement, RHT Sylvester×Paley et noyaux Metal trellis SRAM, `k2v1`/`k2v1_disk` sur NVMe, LDLQ Float64, vérification arborescente GDN et chargeurs natifs `OpGraph`/`Turbo4` (**`83.30 tok/s`** sur `Turbo4-3.6GB`, soit **`96.6%`** du débit donneur `86.26 tok/s` ; **`124.09 tok/s`** sur `gemma-4-e2b-it-4bit`, devant `donor-omlx` `121.44 tok/s`).
+- **Observatoire 3D des Poids, Step-JEPA et hypothèses PHOTON ([#1425](https://github.com/goodmai/basalt/pull/1440), [#1428](https://github.com/goodmai/basalt/pull/1428), [#1429](https://github.com/goodmai/basalt/pull/1441), [#1430](https://github.com/goodmai/basalt/pull/1430)).** Observatoire interactif `BasaltMac` (6 méthodes de la Monographie 7) + 4 outils MCP `xray_*` (`90` au total / `55` expérimentaux), Step-JEPA à tronc commun et accélérations `H1`/`H2` (`141.75 tok/s` SLO sur PHOTON-16x MACaQ 4-bit).
+- **Durcissement Magnitude, audit `main` et GigaChat4 DFlash2 + SIEVE/PSR ([#1377](https://github.com/goodmai/basalt/pull/1379)–[#1380](https://github.com/goodmai/basalt/pull/1380), [#1443](https://github.com/goodmai/basalt/pull/1443), [#1447](https://github.com/goodmai/basalt/pull/1447)).** DFlash2 GigaChat4-37B-A4B (`70.2%` d'acceptation, `26.33 tok/s` SLO, `-59.3%` lectures SSD), SIEVE/LFU/LRU/S3-FIFO + Route Prior + PSR (`Qwen3-Coder-Next` `14.74 tok/s` SLO), grammaire DFA bornée, confinement des liens symboliques (`DJ-16`), I/O pipe Mutex non bloquant (`DJ-9`) et gardes ReDoS (`DJ-21`).
 
 ### Nouveautés de la v0.20.0 ([journal des modifications](CHANGELOG.md))
 

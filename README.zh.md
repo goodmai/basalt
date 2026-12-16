@@ -21,7 +21,7 @@
 📖 **专题论文 6：** [2026 年 12 月前沿文摘 — 亚三次方 Prefill、稀疏注意力、封装 KV 与安全 MoE 路由](docs/monograph/frontier-dec2026.zh.md)，作者 Aleksei Boklag，提供 12 种语言版本（[全部版本](docs/monograph/README.md)） · 清单 [#1329](https://github.com/goodmai/basalt/issues/1329)
 
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Release v0.20.0](https://img.shields.io/badge/release-v0.20.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.20.0)
+[![Release v0.21.0](https://img.shields.io/badge/release-v0.21.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.21.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Security Audit](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
@@ -48,6 +48,12 @@
 <p align="center"><sub>在 Apple Silicon 上运行开放权重模型。以下为经过 Logit 验证的家族；已验证模型包位于 <a href="https://huggingface.co/goodmai">huggingface.co/goodmai</a>（参见 <a href="docs/models.md#verified-models">docs/models.md</a>）。Anthropic 的模型为闭源权重且不在支持矩阵中；但本项目支持 Anthropic <i>API</i>，因此 Claude Code 可直接对接本地模型。</sub></p>
 
 **一个仓库包含五大核心能力：** 支持 OpenAI/Anthropic/MCP 的本地推理服务器、通用任意格式互转量化与 LoRA/PV-MACaQ 训练、声明式多模型编排 `basalt compose`、实时**模型 X-Ray（玻璃盒）**（`xray` / `glassbox`）显微镜，以及原生 macOS 27 Liquid Glass 应用。
+
+### v0.21.0 更新亮点（[更新日志](CHANGELOG.md)）
+
+- **LookAtMyQuant（Wave 1–4）与 M4 Pro 单机对比实测（[#1381](https://github.com/goodmai/basalt/issues/1381), [#1422](https://github.com/goodmai/basalt/pull/1422), [#1424](https://github.com/goodmai/basalt/pull/1424), [#1426](https://github.com/goodmai/basalt/pull/1426), [#1427](https://github.com/goodmai/basalt/pull/1427), [#1439](https://github.com/goodmai/basalt/pull/1439)）。** KL 背包编译器、Softmax-Fisher 分桶词嵌入、思维链校准、Sylvester×Paley RHT 与 SRAM 网格 Metal 内核、`k2v1`/`k2v1_disk` NVMe KV 溢写、嵌套多比特权重/KV、Float64 LDLQ、GDN 树状投机验证以及原生 `OpGraph`/`Turbo4` 加载器（`Turbo4-3.6GB` 纯解码 **`83.30 tok/s`**，达原版 **`96.6%`**；`gemma-4-e2b-it-4bit` **`124.09 tok/s`** 领先 `donor-omlx` 的 `121.44 tok/s`）。
+- **3D 权重观测台、Step-JEPA 与 PHOTON 解码假设（[#1425](https://github.com/goodmai/basalt/pull/1440), [#1428](https://github.com/goodmai/basalt/pull/1428), [#1429](https://github.com/goodmai/basalt/pull/1441), [#1430](https://github.com/goodmai/basalt/pull/1430)）。** `BasaltMac` 交互式 3D 权重空间与 MoE 路由观测台（Loss Landscape、TDA Mapper、RMT Spectrum、M-PHATE 轨迹、异常值对比、MoE 与空间分布）+ 4 个 `xray_*` MCP 工具（总计 90 / 实验 55），单主干 Step-JEPA 潜空间推理，以及 `H1`/`H2` PHOTON 加速（PHOTON-16x MACaQ 4-bit 达 `141.75 tok/s` SLO）。
+- **Magnitude 生产加固、`main` 全量审计与 GigaChat4 DFlash2 + SIEVE/PSR（[#1377](https://github.com/goodmai/basalt/pull/1379)–[#1380](https://github.com/goodmai/basalt/pull/1380), [#1443](https://github.com/goodmai/basalt/pull/1443), [#1447](https://github.com/goodmai/basalt/pull/1447)）。** GigaChat4-37B-A4B DFlash2 接受率 `70.2%`（`26.33 tok/s` SLO，峰值 `35.76 tok/s`，SSD 读取 `-59.3%`）、SIEVE/LFU/LRU/S3-FIFO + Route Prior + PSR（`Qwen3-Coder-Next` `14.74 tok/s` SLO）、有界 tool-call DFA、PGID 隔离、符号链接容器防逃逸（`DJ-16`）、无锁阻塞 Mutex 管道 I/O（`DJ-9`）与 ReDoS 防护（`DJ-21`）。
 
 ### v0.20.0 更新亮点（[更新日志](CHANGELOG.md)）
 

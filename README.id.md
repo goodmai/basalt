@@ -21,7 +21,7 @@
 📖 **Monograf 6:** [Intisari Frontier Desember 2026 — prefill sub-kubik, atensi jarang, KV tersegel & perutean MoE aman](docs/monograph/frontier-dec2026.id.md) oleh Aleksei Boklag, dalam 12 bahasa ([semua](docs/monograph/README.md)) · daftar periksa [#1329](https://github.com/goodmai/basalt/issues/1329)
 
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Release v0.20.0](https://img.shields.io/badge/release-v0.20.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.20.0)
+[![Release v0.21.0](https://img.shields.io/badge/release-v0.21.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.21.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Security Audit](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
@@ -48,6 +48,12 @@
 <p align="center"><sub>Menjalankan model open-weight di Apple Silicon. Keluarga terverifikasi logit ada di bawah; paket terverifikasi tersedia di <a href="https://huggingface.co/goodmai">huggingface.co/goodmai</a> (lihat <a href="docs/models.md#verified-models">docs/models.md</a>). Model Anthropic bersifat closed-weight dan tidak ada di dalam hive; <i>API</i> Anthropic didukung sehingga Claude Code dapat berkomunikasi langsung dengan model lokal.</sub></p>
 
 **Lima hal dalam satu repositori:** server inferensi lokal yang berbicara OpenAI/Anthropic/MCP, kuantisasi universal any-to-any & pelatihan LoRA/PV-MACaQ, `basalt compose` multi-model deklaratif, mikroskop **Model X-Ray (Glass-Box)** (`xray` / `glassbox`) langsung, dan aplikasi native macOS 27 Liquid Glass.
+
+### Yang baru di v0.21.0 ([catatan perubahan](CHANGELOG.md))
+
+- **LookAtMyQuant (Wave 1–4) & Paritas Solo M4 Pro ([#1381](https://github.com/goodmai/basalt/issues/1381), [#1422](https://github.com/goodmai/basalt/pull/1422), [#1424](https://github.com/goodmai/basalt/pull/1424), [#1426](https://github.com/goodmai/basalt/pull/1426), [#1427](https://github.com/goodmai/basalt/pull/1427), [#1439](https://github.com/goodmai/basalt/pull/1439)).** Kompilator knapsack KL, embedding Softmax-Fisher, kalibrasi jejak berpikir, RHT Sylvester×Paley & kernel Metal trellis SRAM, spill NVMe `k2v1`/`k2v1_disk`, Float64 LDLQ, verifikasi pohon GDN, serta loader natif `OpGraph`/`Turbo4` (**`83.30 tok/s`** plain di `Turbo4-3.6GB` — **`96.6%`** dari donor `86.26 tok/s`; **`124.09 tok/s`** di `gemma-4-e2b-it-4bit`, mengungguli `donor-omlx` `121.44 tok/s`).
+- **Observatorium Bobot 3D, Step-JEPA & Hipotesis PHOTON ([#1425](https://github.com/goodmai/basalt/pull/1440), [#1428](https://github.com/goodmai/basalt/pull/1428), [#1429](https://github.com/goodmai/basalt/pull/1441), [#1430](https://github.com/goodmai/basalt/pull/1430)).** Observatorium interaktif `BasaltMac` (6 metode Monografi 7) + 4 alat MCP `xray_*` (`90` total / `55` eksperimental), Step-JEPA tulang punggung tunggal, dan percepatan `H1`/`H2` (`141.75 tok/s` SLO di PHOTON-16x MACaQ 4-bit).
+- **Penguatan Magnitude, Audit `main` & GigaChat4 DFlash2 + SIEVE/PSR ([#1377](https://github.com/goodmai/basalt/pull/1379)–[#1380](https://github.com/goodmai/basalt/pull/1380), [#1443](https://github.com/goodmai/basalt/pull/1443), [#1447](https://github.com/goodmai/basalt/pull/1447)).** DFlash2 GigaChat4-37B-A4B (penerimaan `70.2%`, `26.33 tok/s` SLO, baca SSD `-59.3%`), kebijakan cache SIEVE/LFU/LRU/S3-FIFO + Route Prior + PSR (`Qwen3-Coder-Next` `14.74 tok/s` SLO), penahanan symlink (`DJ-16`), I/O pipe Mutex non-blocking (`DJ-9`), dan penjaga ReDoS (`DJ-21`).
 
 ### Yang baru di v0.20.0 ([catatan perubahan](CHANGELOG.md))
 

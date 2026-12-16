@@ -21,7 +21,7 @@
 📖 **Монография 6:** [Фронтирный дайджест декабря 2026 года — субкубический prefill, разреженное внимание, запечатанный KV и безопасная маршрутизация MoE](docs/monograph/frontier-dec2026.ru.md), автор Алексей Боклаг, на 12 языках ([все](docs/monograph/README.md)) · чек-лист [#1329](https://github.com/goodmai/basalt/issues/1329)
 
 [![Сайт](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Релиз v0.20.0](https://img.shields.io/badge/release-v0.20.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.20.0)
+[![Релиз v0.21.0](https://img.shields.io/badge/release-v0.21.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.21.0)
 [![CI Release](https://img.shields.io/badge/CI%20Release-passing-brightgreen)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Аудит безопасности](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![Лицензия: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
@@ -48,6 +48,12 @@
 <p align="center"><sub>Запускает модели с открытыми весами на Apple Silicon. Семейства с верификацией по логитам перечислены ниже; проверенные сборки размещены на <a href="https://huggingface.co/goodmai">huggingface.co/goodmai</a> (см. <a href="docs/models.md#verified-models">docs/models.md</a>). Модели Anthropic имеют закрытые веса и не входят в набор; <i>API</i> Anthropic поддерживается, поэтому Claude Code общается напрямую с локальными моделями.</sub></p>
 
 **Пять возможностей в одном репозитории:** локальный сервер инференса с поддержкой OpenAI/Anthropic/MCP, универсальное квантование «из любого формата в любой» и обучение LoRA/PV-MACaQ, декларативная мультимодельная оркестрация `basalt compose`, живой микроскоп **Model X-Ray (Glass-Box)** (`xray` / `glassbox`) и нативное приложение для macOS 27 Liquid Glass.
+
+### Что нового в v0.21.0 ([список изменений](CHANGELOG.md))
+
+- **LookAtMyQuant (волны 1–4) и сольный паритет на M4 Pro ([#1381](https://github.com/goodmai/basalt/issues/1381), [#1422](https://github.com/goodmai/basalt/pull/1422), [#1424](https://github.com/goodmai/basalt/pull/1424), [#1426](https://github.com/goodmai/basalt/pull/1426), [#1427](https://github.com/goodmai/basalt/pull/1427), [#1439](https://github.com/goodmai/basalt/pull/1439)).** KL-компилятор ранца, частотно-корзинные эмбеддинги Softmax-Fisher, калибровка thinking-трасс, RHT Сильвестра×Пэли и SRAM-треллис ядра Metal, NVMe-сброс KV `k2v1`/`k2v1_disk`, вложенные веса/KV `4→3→2`, Float64 LDLQ, древовидная верификация GDN и нативные загрузчики `OpGraph`/`Turbo4` (**`83.30 tok/s`** plain на `Turbo4-3.6GB` — **`96.6%`** от скорости донора `86.26 tok/s`; **`124.09 tok/s`** на `gemma-4-e2b-it-4bit`, быстрее `donor-omlx` `121.44 tok/s`).
+- **3D Weight Observatory, Step-JEPA и гипотезы декодирования PHOTON ([#1425](https://github.com/goodmai/basalt/pull/1440), [#1428](https://github.com/goodmai/basalt/pull/1428), [#1429](https://github.com/goodmai/basalt/pull/1441), [#1430](https://github.com/goodmai/basalt/pull/1430)).** Интерактивная 3D-обсерватория весов и MoE-маршрутизации в `BasaltMac` (Loss Landscape, TDA Mapper, RMT Spectrum, M-PHATE Trajectory, Outlier Compare, MoE & Spatial) + 4 `xray_*` MCP-инструмента (`90` всего / `55` экспериментальных), единый бэкбон Step-JEPA и гипотезы `H1`/`H2` (`141.75 tok/s` SLO на PHOTON-16x MACaQ 4-bit).
+- **Укрепление Magnitude, аудит `main` и GigaChat4 DFlash2 + SIEVE/PSR ([#1377](https://github.com/goodmai/basalt/pull/1379)–[#1380](https://github.com/goodmai/basalt/pull/1380), [#1443](https://github.com/goodmai/basalt/pull/1443), [#1447](https://github.com/goodmai/basalt/pull/1447)).** DFlash2 на GigaChat4-37B-A4B (принятие `70.2%`, `26.33 tok/s` SLO, `35.76 tok/s` пик, чтение SSD `-59.3%`), кэш-политики SIEVE/LFU/LRU/S3-FIFO + Route Prior + PSR (`Qwen3-Coder-Next` `14.74 tok/s` SLO), ограниченные DFA-грамматики tool-call, изоляция PGID, защита симлинков и путей (`DJ-16`), неблокирующий Mutex pipe I/O (`DJ-9`) и ReDoS-фильтры (`DJ-21`).
 
 ### Что нового в v0.20.0 ([список изменений](CHANGELOG.md))
 

@@ -21,7 +21,7 @@
 📖 **モノグラフ 6:** [2026 年 12 月フロンティアダイジェスト — サブキュービック・プリフィル、スパースアテンション、シール済み KV および安全な MoE ルーティング](docs/monograph/frontier-dec2026.ja.md)（Aleksei Boklag 著、12 言語対応（[一覧](docs/monograph/README.md)） · チェックリスト [#1329](https://github.com/goodmai/basalt/issues/1329)）
 
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Release v0.20.0](https://img.shields.io/badge/release-v0.20.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.20.0)
+[![Release v0.21.0](https://img.shields.io/badge/release-v0.21.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.21.0)
 [![CI Release](https://img.shields.io/badge/actions-release-0A84FF.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Security Audit](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
@@ -48,6 +48,12 @@
 <p align="center"><sub>Apple Silicon 上でオープンウェイトモデルを実行します。ロジット検証済みファミリーは以下の通りで、検証済みパックは <a href="https://huggingface.co/goodmai">huggingface.co/goodmai</a> にあります（<a href="docs/models.md#verified-models">docs/models.md</a> を参照）。Anthropic のモデルはクローズドウェイトでありハイブには含まれませんが、Anthropic <i>API</i> をサポートしているため、Claude Code からローカルモデルへ直接接続できます。</sub></p>
 
 **1 つのリポジトリに 5 つの機能:** OpenAI/Anthropic/MCP に対応するローカル推論サーバー、汎用 any-to-any 量子化および LoRA/PV-MACaQ 学習、宣言的マルチモデル `basalt compose`、ライブ **Model X-Ray (Glass-Box)**（`xray` / `glassbox`）顕微鏡、そしてネイティブの macOS 27 Liquid Glass アプリ。
+
+### v0.21.0 の新機能（[変更履歴](CHANGELOG.md)）
+
+- **LookAtMyQuant（Wave 1–4）と M4 Pro 実測パリティ（[#1381](https://github.com/goodmai/basalt/issues/1381), [#1422](https://github.com/goodmai/basalt/pull/1422), [#1424](https://github.com/goodmai/basalt/pull/1424), [#1426](https://github.com/goodmai/basalt/pull/1426), [#1427](https://github.com/goodmai/basalt/pull/1427), [#1439](https://github.com/goodmai/basalt/pull/1439)）。** KL ナップサックコンパイラ、Softmax-Fisher バケット埋め込み、推論トレース較正、Sylvester×Paley RHT & SRAM トレリス Metal カーネル、`k2v1`/`k2v1_disk` NVMe KV スピル、Float64 LDLQ、GDN ツリー投機検証、ネイティブ `OpGraph`/`Turbo4` ローダー（`Turbo4-3.6GB` で **`83.30 tok/s`**、ドナー `86.26 tok/s` の **`96.6%`**；`gemma-4-e2b-it-4bit` で **`124.09 tok/s`** と `donor-omlx` `121.44 tok/s` を上回る）。
+- **3D Weight Observatory、Step-JEPA と PHOTON デコード仮説（[#1425](https://github.com/goodmai/basalt/pull/1440), [#1428](https://github.com/goodmai/basalt/pull/1428), [#1429](https://github.com/goodmai/basalt/pull/1441), [#1430](https://github.com/goodmai/basalt/pull/1430)）。** `BasaltMac` 対話型 3D 重み空間・MoE ルーティング観測所（Monograph 7 の 6 手法）＋ `xray_*` MCP ツール 4 種（合計 90 / 実験 55）、単一バックボーン Step-JEPA、`H1`/`H2` PHOTON 高速化（PHOTON-16x MACaQ 4-bit で `141.75 tok/s` SLO）。
+- **Magnitude 強化、`main` 監査と GigaChat4 DFlash2 + SIEVE/PSR（[#1377](https://github.com/goodmai/basalt/pull/1379)–[#1380](https://github.com/goodmai/basalt/pull/1380), [#1443](https://github.com/goodmai/basalt/pull/1443), [#1447](https://github.com/goodmai/basalt/pull/1447)）。** GigaChat4-37B-A4B DFlash2（採用率 `70.2%`、`26.33 tok/s` SLO、SSD 読込 `-59.3%`）、SIEVE/LFU/LRU/S3-FIFO + Route Prior + PSR（`Qwen3-Coder-Next` `14.74 tok/s` SLO）、有界 tool-call DFA、シンボリックリンク格納保護（`DJ-16`）、非ブロッキング Mutex パイプ I/O（`DJ-9`）、ReDoS ガード（`DJ-21`）。
 
 ### v0.20.0 の新機能（[変更履歴](CHANGELOG.md)）
 
