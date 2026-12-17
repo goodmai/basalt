@@ -22,26 +22,24 @@ extension UniversalModelConverter {
         Int64((Double(detected.totalBytes) * 16 / max(1, detected.effectiveBPW)).rounded())
     }
 
+    private static let canonicalStreamPrefixes = [
+        "nf4:", "flatquant:", "lirquant:", "affine:", "lamq:", "uzu:", "strata:", "strata-sk:", "dense:",
+    ]
+
+    private static let canonicalStreamExact: Set<String> = [
+        "hf:mxfp8", "mxfp4", "mxfp8", "d4s4", "uzu",
+    ]
+
     static func streamsCanonicalOnDisk(_ format: String) -> Bool {
-        format == "hf:mxfp8"
-            || UniversalSourceReader.isExternalHFQuantFormat(format)
-            || format == "mxfp4"
-            || format == "mxfp8"
+        canonicalStreamExact.contains(format)
             || format.hasPrefix("nvfp4")
-            || format.hasPrefix("nf4:")
-            || format.hasPrefix("flatquant:")
-            || format.hasPrefix("lirquant:")
-            || format.hasPrefix("affine:")
-            || format.hasPrefix("lamq:")
-            || format == "d4s4"
-            || format == "uzu"
-            || format.hasPrefix("uzu:")
-            || format.hasPrefix("dense:")
+            || UniversalSourceReader.isExternalHFQuantFormat(format)
+            || canonicalStreamPrefixes.contains(where: { format.hasPrefix($0) })
     }
 
     static func isResidentTarget(_ target: QuantizationTarget) -> Bool {
         switch target {
-        case .denseBF16, .denseFP16, .affine, .mixed, .mxfp4, .nvfp4, .nf4, .d4s4, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4:
+        case .denseBF16, .denseFP16, .affine, .mixed, .mxfp4, .nvfp4, .nf4, .d4s4, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK:
             return false
         case .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqMXFP4, .macaqMoEBudget,
              .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .gaugeRoPE, .tucker3dGaugeRoPE:

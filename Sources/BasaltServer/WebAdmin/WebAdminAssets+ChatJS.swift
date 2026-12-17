@@ -28,6 +28,13 @@ extension WebAdminAssets {
       .replace(/'/g, "&#39;");
   }
 
+  function resolveToolMediaURL(url) {
+    if (typeof url === "string" && url.indexOf("basalt-tool-media:") === 0) {
+      return "/tool-media/" + encodeURIComponent(url.slice("basalt-tool-media:".length));
+    }
+    return url;
+  }
+
   function renderSafeRichText(container, rawText) {
     container.textContent = "";
     const parts = String(rawText || "").split("```");

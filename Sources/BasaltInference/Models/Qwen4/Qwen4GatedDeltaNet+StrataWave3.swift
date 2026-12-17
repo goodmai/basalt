@@ -22,6 +22,7 @@ extension Qwen4GDNCache {
             offset = win.baseOffset
             verifyWindow = nil
             pleHistory.trim(n)
+            loopPhaseTracker?.rewind(to: offset)
             return n
         }
         guard let committed = Qwen4GDNMetalKernel.multiStep(
@@ -42,6 +43,7 @@ extension Qwen4GDNCache {
             geometry: win.geometry
         )
         pleHistory.trim(n)
+        loopPhaseTracker?.rewind(to: offset)
         return n
     }
 }

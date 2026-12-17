@@ -158,28 +158,15 @@ extension UniversalModelConverter {
         }
 
         do {
-            let effectiveOut: URL
-            var bsltStage: URL?
-            if resolvedRequest.containerFormat == .bslt {
-                let stage = FileManager.default.temporaryDirectory.appending(path: "basalt-bslt-stage-\(UUID().uuidString)")
-                bsltStage = stage
-                effectiveOut = stage
-            } else {
-                effectiveOut = outputURL
-            }
-            defer {
-                if let bsltStage { try? FileManager.default.removeItem(at: bsltStage) }
-            }
-            let innerResult = try await executeConversion(
-                request: resolvedRequest, detected: detected,
-                paths: ConversionPaths(source: sourceURL, output: effectiveOut, teacher: teacherURL),
-                stagingURL: &stagingURL, onProgress: onProgress)
-            if resolvedRequest.containerFormat == .bslt {
-                return try packageDirectoryAsBSLT(
-                    from: effectiveOut, sourceURL: sourceURL, to: outputURL,
+            return try await executePackagedConversion(request: resolvedRequest, outputURL: outputURL) { effectiveOut in
+                let innerResult = try await executeConversion(
+                    request: resolvedRequest, detected: detected,
+                    paths: ConversionPaths(source: sourceURL, output: effectiveOut, teacher: teacherURL),
+                    stagingURL: &stagingURL, onProgress: onProgress)
+                return try finalizePackagedOutputIfNeeded(
+                    stagedDir: effectiveOut, sourceURL: sourceURL, to: outputURL,
                     request: resolvedRequest, innerResult: innerResult, onProgress: onProgress)
             }
-            return innerResult
         } catch {
             if !existedBefore, outputURL != sourceURL {
                 try? FileManager.default.removeItem(at: outputURL)
@@ -476,6 +463,9 @@ extension UniversalModelConverter {
             return EncodedTargetSummary(shards: res.shards, bytesAfter: res.bytesAfter)
         case .d4s4:
             let res = try await UzuD4S4Converter.convertDirectory(request: request, sourceURL: workingSource, outputURL: outputURL, onProgress: onProgress)
+            return EncodedTargetSummary(shards: res.shards, bytesAfter: res.bytesAfter)
+        case .strataSK(let bpw):
+            let res = try await encodeStrataSKTarget(request: request, bpw: bpw, workingSource: workingSource, outputURL: outputURL, onProgress: onProgress)
             return EncodedTargetSummary(shards: res.shards, bytesAfter: res.bytesAfter)
         }
     }

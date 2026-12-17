@@ -244,6 +244,11 @@ extension ExternalMetalKernelAdmission {
         let manifest = bundle.manifest
         let grid = manifest.dispatch.grid
         let tg = manifest.dispatch.threadgroup
+        BasaltMetalMSLDumper.dumpIfConfigured(
+            kernelName: manifest.kernelName,
+            header: manifest.headerSource ?? "",
+            source: bundle.metalSource
+        )
         let kernel = MLXFast.metalKernel(
             name: manifest.kernelName,
             inputNames: manifest.inputSpecs.map(\.name),

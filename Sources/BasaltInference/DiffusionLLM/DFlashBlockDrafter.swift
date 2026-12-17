@@ -15,6 +15,11 @@ public struct DFlashConfig: Codable, Equatable, Sendable {
     public var maskTokenId: Int
     public var rmsNormEps: Float
     public var ropeTheta: Float
+    public var useDynamicConv: Bool = false
+    public var convGroupSize: Int = 16
+    public var causalWithinBlock: Bool = false
+    public var attentionWindow: Int = 2048
+    public var ringSize: Int = 2064
 
     public init(
         hiddenSize: Int = 64,
@@ -48,6 +53,10 @@ final class DFlashAttention: Module {
     let headDim: Int
     let scale: Float
     let rope: RoPE
+    let attentionWindow: Int
+    let causalWithinBlock: Bool
+    let rmsNormEps: Float
+    let ropeTheta: Float
 
     @ModuleInfo(key: "q_proj") var wq: Linear
     @ModuleInfo(key: "k_proj") var wk: Linear
@@ -66,6 +75,10 @@ final class DFlashAttention: Module {
         self.headDim = dim
         self.scale = 1.0 / Float(dim).squareRoot()
         self.rope = RoPE(dimensions: dim, traditional: false, base: config.ropeTheta)
+        self.attentionWindow = max(1, config.attentionWindow)
+        self.causalWithinBlock = config.causalWithinBlock
+        self.rmsNormEps = config.rmsNormEps
+        self.ropeTheta = config.ropeTheta
         self._wq.wrappedValue = Linear(config.hiddenSize, heads * dim, bias: false)
         self._wk.wrappedValue = Linear(config.hiddenSize, kvHeads * dim, bias: false)
         self._wv.wrappedValue = Linear(config.hiddenSize, kvHeads * dim, bias: false)
@@ -87,7 +100,18 @@ extension DFlashAttention {
         let rawK = kNorm(wk(joint).reshaped(batch, totalLen, numKVHeads, headDim)).transposed(0, 2, 1, 3)
         let k = applyJointRoPE(rawK, ctxLen: ctxLen, queryOffset: queryOffset)
         let v = wv(joint).reshaped(batch, totalLen, numKVHeads, headDim).transposed(0, 2, 1, 3)
-        let attended = MLXFast.scaledDotProductAttention(queries: q, keys: k, values: v, scale: scale, mask: .none)
+        let maskMode = Self.blockAttentionMask(
+            BlockMaskSpec(
+                blockLen: blockLen,
+                ctxLen: ctxLen,
+                queryOffset: queryOffset,
+                floorPos: 0,
+                window: attentionWindow,
+                causalWithinBlock: causalWithinBlock,
+                dtype: q.dtype
+            )
+        )
+        let attended = MLXFast.scaledDotProductAttention(queries: q, keys: k, values: v, scale: scale, mask: maskMode)
         return wo(attended.transposed(0, 2, 1, 3).reshaped(batch, blockLen, -1))
     }
 
@@ -120,20 +144,26 @@ final class DFlashMLP: Module, UnaryLayer {
 
 final class DFlashLayer: Module {
     @ModuleInfo(key: "self_attn") var attention: DFlashAttention
+    @ModuleInfo(key: "attention_conv") var attentionConv: DFlash2DynamicConv2Tap?
     @ModuleInfo(key: "mlp") var mlp: DFlashMLP
+    @ModuleInfo(key: "mlp_conv") var mlpConv: DFlash2DynamicConv2Tap?
     @ModuleInfo(key: "input_layernorm") var inputLayerNorm: RMSNorm
     @ModuleInfo(key: "post_attention_layernorm") var postAttentionLayerNorm: RMSNorm
 
     init(_ config: DFlashConfig) {
         self._attention.wrappedValue = DFlashAttention(config)
+        self._attentionConv.wrappedValue = config.useDynamicConv
+            ? DFlash2DynamicConv2Tap(hiddenSize: config.hiddenSize, groupSize: config.convGroupSize) : nil
         self._mlp.wrappedValue = DFlashMLP(config)
+        self._mlpConv.wrappedValue = config.useDynamicConv
+            ? DFlash2DynamicConv2Tap(hiddenSize: config.hiddenSize, groupSize: config.convGroupSize) : nil
         self._inputLayerNorm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
         self._postAttentionLayerNorm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
     }
 
     func callAsFunction(_ x: MLXArray, context: MLXArray, queryOffset: Int) -> MLXArray {
-        let h = x + attention(inputLayerNorm(x), context: context, queryOffset: queryOffset)
-        return h + mlp(postAttentionLayerNorm(h))
+        let h = forwardAttentionBranch(x, context: context, queryOffset: queryOffset)
+        return forwardMLPBranch(h)
     }
 }
 
@@ -380,47 +410,6 @@ public protocol DFlashTargetModel {
     func newCache() throws -> [any KVCache]
     func forwardWithHidden(tokens: MLXArray, cache: [any KVCache]?) -> (logits: MLXArray, hiddenStates: MLXArray)
     func trimCache(_ cache: [any KVCache], count: Int)
-}
-
-final class DFlashResidualProbe: ForwardProbe {
-    private(set) var lastResidual: MLXArray?
-
-    func residual(layer _: Int, _ hidden: MLXArray) -> MLXArray {
-        lastResidual = hidden
-        return hidden
-    }
-
-    func attentionWeights(layer _: Int, _: MLXArray) {}
-    func wantsAttention(layer _: Int) -> Bool { false }
-    func headMask(layer _: Int) -> MLXArray? { nil }
-    func routerLogits(layer _: Int, _: MLXArray) {}
-    func expertMask(layer _: Int) -> MLXArray? { nil }
-}
-
-public struct LanguageModelDFlashTarget: DFlashTargetModel {
-    public let model: any LanguageModel
-    public let hiddenSize: Int
-
-    public init(_ model: any LanguageModel, hiddenSize: Int) {
-        self.model = model
-        self.hiddenSize = max(1, hiddenSize)
-    }
-
-    public func newCache() throws -> [any KVCache] { try model.newCache(parameters: nil) }
-
-    public func forwardWithHidden(tokens: MLXArray, cache: [any KVCache]?) -> (logits: MLXArray, hiddenStates: MLXArray) {
-        let probe = DFlashResidualProbe()
-        let output = withForwardProbe(probe) { model(LMInput.Text(tokens: tokens), cache: cache, state: nil) }
-        if let residual = probe.lastResidual {
-            return (output.logits, residual)
-        }
-        return (output.logits, MLXArray.zeros([tokens.dim(0), tokens.dim(-1), hiddenSize], type: Float.self))
-    }
-
-    public func trimCache(_ cache: [any KVCache], count: Int) {
-        guard count > 0 else { return }
-        _ = trimPromptCache(cache, numTokens: count)
-    }
 }
 
 public struct DFlashGenerationResult: Equatable, Sendable {

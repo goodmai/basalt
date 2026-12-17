@@ -55,6 +55,8 @@ struct GenerationPlan: Equatable, Sendable {
         var defaultReasoningEffort: String? = nil
         var ropeLabel: String? = nil
         var usesTucker3DKV = false
+        var lookupChain = false
+        var loopCacheTag: String? = nil
     }
 
     struct Facts: Sendable {
@@ -135,11 +137,19 @@ struct GenerationPlan: Equatable, Sendable {
         let canAutoMTP = standardTokens && settings.capabilities.allows(.mtp)
             && drafts(plan, request, precision: precision, settings: settings, facts)
         let allowAutoLookup = standardTokens && autoLookupEligible(plan, request, precision: precision, settings: settings)
-        plan.drafts = explicitLookup ? canAutoMTP : (!settings.disableMTP && canAutoMTP)
+        let allowChainLookup = allowsLookupChain(plan: plan, standardTokens: standardTokens, precision: precision, settings: settings)
+        plan.drafts = (explicitLookup && !settings.lookupChain) ? canAutoMTP : (!settings.disableMTP && canAutoMTP)
         plan.speculativeLookup = explicitLookup
             ? (standardTokens && settings.capabilities.allows(.speculativeLookup))
-            : (!plan.drafts && allowAutoLookup)
+            : ((!plan.drafts && allowAutoLookup) || (plan.drafts && allowChainLookup))
         applyAnchorsAndBlend(to: &plan, standardTokens: standardTokens, settings: settings, facts: facts)
+    }
+
+    private static func allowsLookupChain(
+        plan: GenerationPlan, standardTokens: Bool, precision: KVPrecision?, settings: Settings
+    ) -> Bool {
+        settings.lookupChain && standardTokens && settings.capabilities.allows(.speculativeLookup)
+            && precision == nil && plan.kvZones == nil && settings.questTopK == nil && !settings.disableSpeculativeLookup
     }
 
     private static func applyAnchorsAndBlend(
@@ -262,10 +272,11 @@ extension GenerationPlan {
         }
         let adapted = includeAdapter ? (adapterTag.map { "\(key)|adapter:\($0)" } ?? key) : key
         let roped = settings.ropeLabel.map { "\(adapted)|rope:\($0)" } ?? adapted
+        let looped = settings.loopCacheTag.map { "\(roped)|\($0)" } ?? roped
         guard let alpha = resolvedEffortAlpha(
             request, steering: settings.reasoningEffortSteering,
             defaultReasoningEffort: settings.defaultReasoningEffort, policy: policy)
-        else { return roped }
-        return "\(roped)|effort:\(alpha)"
+        else { return looped }
+        return "\(looped)|effort:\(alpha)"
     }
 }

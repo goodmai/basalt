@@ -289,20 +289,29 @@ struct Qwen4LoopedAdapterTests {
         #expect(GGUFKernelTests.relativeError(step, full) < 2e-3)
     }
 
-    @Test("Adapter rejects non-zero LoRA weights while accepting zeroed LoRA placeholders")
-    func rejectsNonZeroLoRA() throws {
+    @Test("Adapter loads paired non-zero LoRA weights while rejecting unpaired LoRA tensors")
+    func loadsNonZeroLoRAAndRejectsUnpairedLoRA() throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "q4-loop-lora-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
         let params = Qwen4LoopedTestFixtures.makeParams()
-        let dir = root.appending(path: "nonzero")
-        try Qwen4LoopedTestFixtures.writeRawCheckpoint(to: dir, params: params, spec: .init(numPasses: 3, coreStart: 2, coreEnd: 3))
-        let url = dir.appending(path: "ckpt_best.safetensors")
-        var arrays = try MLX.loadArrays(url: url)
-        arrays["model.layers.3.mlp.gate_proj.lora_a"] = MLXArray.zeros([4, 64])
-        arrays["model.layers.3.mlp.gate_proj.lora_b"] = MLXArray.ones([64, 4])
-        try MLX.save(arrays: arrays, url: url)
-        #expect(throws: BasaltError.self) { _ = try LoopedQwen4AdapterContainer.from(directory: dir) }
+        let okDir = root.appending(path: "nonzero-ok")
+        try Qwen4LoopedTestFixtures.writeRawCheckpoint(to: okDir, params: params, spec: .init(numPasses: 3, coreStart: 2, coreEnd: 3))
+        let okUrl = okDir.appending(path: "ckpt_best.safetensors")
+        var okArrays = try MLX.loadArrays(url: okUrl)
+        okArrays["model.layers.3.mlp.gate_proj.lora_a"] = MLXRandom.normal([4, 64], scale: 0.05, key: MLXRandom.key(7701)).asType(.bfloat16)
+        okArrays["model.layers.3.mlp.gate_proj.lora_b"] = MLXRandom.normal([64, 4], scale: 0.05, key: MLXRandom.key(7702)).asType(.bfloat16)
+        try MLX.save(arrays: okArrays, url: okUrl)
+        let adapter = try LoopedQwen4AdapterContainer.from(directory: okDir)
+        #expect(!adapter.bridge.loraHooks.isEmpty)
+
+        let badDir = root.appending(path: "unpaired-bad")
+        try Qwen4LoopedTestFixtures.writeRawCheckpoint(to: badDir, params: params, spec: .init(numPasses: 3, coreStart: 2, coreEnd: 3))
+        let badUrl = badDir.appending(path: "ckpt_best.safetensors")
+        var badArrays = try MLX.loadArrays(url: badUrl)
+        badArrays["model.layers.3.mlp.gate_proj.lora_b"] = MLXArray.ones([64, 4])
+        try MLX.save(arrays: badArrays, url: badUrl)
+        #expect(throws: BasaltError.self) { _ = try LoopedQwen4AdapterContainer.from(directory: badDir) }
     }
 }

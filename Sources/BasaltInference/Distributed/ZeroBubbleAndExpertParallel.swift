@@ -4,6 +4,41 @@ import MLX
 import MLXLLM
 import MLXLMCommon
 import MLXNN
+import Synchronization
+
+public final class PeerExpertOwnershipRegistry: ExpertTierOwnershipQuery {
+    private let residentsByLayer = Mutex<[Int: Set<Int>]>([:])
+
+    public init() {}
+
+    public func setResidents(_ experts: Set<Int>, forLayer layer: Int) {
+        residentsByLayer.withLock { map in
+            if experts.isEmpty {
+                map.removeValue(forKey: layer)
+            } else {
+                map[layer] = experts
+            }
+        }
+    }
+
+    public func insert(layer: Int, expert: Int) {
+        residentsByLayer.withLock { map in
+            _ = map[layer, default: []].insert(expert)
+        }
+    }
+
+    public func remove(layer: Int, expert: Int) {
+        residentsByLayer.withLock { map in
+            _ = map[layer]?.remove(expert)
+        }
+    }
+
+    public func holds(layer: Int, expert: Int) -> Bool {
+        residentsByLayer.withLock { map in
+            map[layer]?.contains(expert) ?? false
+        }
+    }
+}
 
 private struct DecoderLayerOps {
     let inputNorm: UnaryLayer

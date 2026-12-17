@@ -74,6 +74,16 @@ public struct EngineConfiguration: Sendable {
     public var kvaConfig = KVAPrefillConfig()
     public var inklingKVMode: Inkling2KVMode = .auto
     public var inklingTailSkip: Inkling2TailSkipConfig = .off
+    public var draftCostsPath: String? = nil
+    public var draftPolicyMargin: Double = 0.05
+    public var lookupChain = false
+    public var loopDirectT1 = false
+    public var loopRequest: LoopedRequestConfig? = nil
+    public var determinismMode: DeterminismMode = .disabled
+    public var batchMTP: BatchMTPConfig = BatchMTPConfig()
+    public var splitServe: SplitServeConfig = SplitServeConfig()
+    public var mtpDraftVocabPath: String? = nil
+    public var mtpDraftMinP: Float = 0.0
 }
 
 public enum SpeculativePolicy: String, Sendable, CaseIterable, Codable {
@@ -119,7 +129,33 @@ extension EngineConfiguration {
         configuration.nsaWindow = max(1, nsaWindow)
         configuration.questTopK = questTopK.map { max(1, $0) }
         configuration.ringShards = ringShards.map { max(1, $0) }
+        configuration.draftPolicyMargin = max(0.0, min(2.0, draftPolicyMargin))
         return configuration
+    }
+
+    var loopCacheTag: String? {
+        loopCacheTag(for: nil)
+    }
+
+    func mergedLoopRequest(_ request: LoopedRequestConfig?) -> LoopedRequestConfig? {
+        guard request != nil || loopRequest != nil || loopDirectT1 else { return nil }
+        var req = loopRequest ?? LoopedRequestConfig()
+        if let passes = request?.loopPasses { req.loopPasses = passes }
+        if let omega = request?.loopCDOmega { req.loopCDOmega = omega }
+        if let thinking = request?.loopCDThinking { req.loopCDThinking = thinking }
+        if let direct = request?.loopDirectT1 { req.loopDirectT1 = direct } else if loopDirectT1 { req.loopDirectT1 = true }
+        if req.reasoningEffort == nil { req.reasoningEffort = request?.reasoningEffort ?? reasoningEffort }
+        return req
+    }
+
+    func loopCacheTag(for request: LoopedRequestConfig?) -> String? {
+        guard let req = mergedLoopRequest(request) else { return nil }
+        return req.resolved(
+            defaultPasses: req.loopPasses ?? 3,
+            maxPasses: 8,
+            defaultCDOmega: req.loopCDOmega ?? 0,
+            defaultCDThinking: req.loopCDThinking ?? false
+        ).cacheTag
     }
 
     var attentionBackendLogDetail: String {

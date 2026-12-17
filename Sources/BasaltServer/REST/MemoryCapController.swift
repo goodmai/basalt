@@ -24,6 +24,8 @@ struct MemoryCapController: Sendable {
     func add(to group: RouterGroup<BasicRequestContext>) {
         group.get("/memory/cap") { try await self.getMemoryCap(request: $0, context: $1) }
         group.post("/memory/cap") { try await self.setMemoryCap(request: $0, context: $1) }
+        group.post("/vram") { try await self.setElasticVRAM(request: $0, context: $1) }
+        group.post("/memory/elastic") { try await self.setElasticVRAM(request: $0, context: $1) }
         group.post("/models/sleep") { try await self.sleepModel(request: $0, context: $1) }
         group.post("/models/wake") { try await self.wakeModel(request: $0, context: $1) }
     }

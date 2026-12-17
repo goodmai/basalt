@@ -21,6 +21,9 @@ public struct Qwen4LoopBridgeConfig: Sendable, Equatable, Codable {
     public var loopCDRef: String = "first"
     public var loopCDRmsMode: String = "per_stream"
     public var loopCDRmsMatch: Bool = true
+    public var loopCDThinking: Bool = false
+    public var isDualCoda: Bool = false
+    public var codaSelection: String = "universal"
     public var loraRank: Int = 0
     public var codaLoraRank: Int = 0
     public var gateLoraRank: Int = 0
@@ -31,6 +34,8 @@ public struct Qwen4LoopBridgeConfig: Sendable, Equatable, Codable {
     public var adaptiveThinkDepth: Bool = false
     public var thinkStartTokenId: Int32? = nil
     public var thinkEndTokenId: Int32? = nil
+
+    public static let recommendedLoopCDOmega: Float = 0.15
 
     public init(
         coreStart: Int,
@@ -117,6 +122,55 @@ public struct Qwen4LoopBridge: Sendable {
         public let passes: [Int: MixerPass]
     }
 
+    public struct DualCodaMixer: Sendable {
+        public let normWeight: MaterializedArray
+        public let mixAT: MaterializedArray
+        public let mixBT: MaterializedArray
+        public let gateSig: MaterializedArray
+    }
+
+    public enum LoRATarget: Int, Sendable, Hashable {
+        case gdnQKV = 0
+        case gdnZ = 1
+        case gdnA = 2
+        case gdnB = 3
+        case gdnOut = 4
+        case qsaQ = 5
+        case qsaK = 6
+        case qsaV = 7
+        case qsaO = 8
+        case moeGate = 9
+        case shGate = 10
+        case shUp = 11
+        case shDown = 12
+        case dualAttn = 13
+        case dualMLP = 14
+    }
+
+    public struct LoRAHookKey: Sendable, Hashable {
+        public let pass: Int
+        public let layer: Int
+        public let target: LoRATarget
+
+        public init(pass: Int, layer: Int, target: LoRATarget) {
+            self.pass = pass
+            self.layer = layer
+            self.target = target
+        }
+    }
+
+    public struct LoRAHook: Sendable {
+        public let a: MaterializedArray
+        public let bEff: MaterializedArray
+        public let codaOmega: Float?
+
+        public init(a: MaterializedArray, bEff: MaterializedArray, codaOmega: Float? = nil) {
+            self.a = a
+            self.bEff = bEff
+            self.codaOmega = codaOmega
+        }
+    }
+
     public let config: Qwen4LoopBridgeConfig
     public let normSWeight: MaterializedArray
     public let normAWeight: MaterializedArray
@@ -124,11 +178,116 @@ public struct Qwen4LoopBridge: Sendable {
     public let entryBT: MaterializedArray
     public let workspacePasses: [Int: WorkspacePass]
     public let mixers: [Int: MixerLayer]
+    public internal(set) var isDualCoda: Bool = false
+    public internal(set) var dualMixers: [Int: DualCodaMixer] = [:]
+    public internal(set) var loraHooks: [LoRAHookKey: LoRAHook] = [:]
+
+    public struct WorkspaceEntryWeights {
+        public let normSWeight: MaterializedArray
+        public let normAWeight: MaterializedArray
+        public let entryAT: MaterializedArray
+        public let entryBT: MaterializedArray
+
+        public init(
+            normSWeight: MaterializedArray,
+            normAWeight: MaterializedArray,
+            entryAT: MaterializedArray,
+            entryBT: MaterializedArray
+        ) {
+            self.normSWeight = normSWeight
+            self.normAWeight = normAWeight
+            self.entryAT = entryAT
+            self.entryBT = entryBT
+        }
+    }
+
+    public init(
+        config: Qwen4LoopBridgeConfig,
+        entry: WorkspaceEntryWeights,
+        workspacePasses: [Int: WorkspacePass],
+        mixers: [Int: MixerLayer]
+    ) {
+        self.config = config
+        self.normSWeight = entry.normSWeight
+        self.normAWeight = entry.normAWeight
+        self.entryAT = entry.entryAT
+        self.entryBT = entry.entryBT
+        self.workspacePasses = workspacePasses
+        self.mixers = mixers
+    }
+
+    public init(
+        config: Qwen4LoopBridgeConfig,
+        dualMixers: [Int: DualCodaMixer],
+        loraHooks: [LoRAHookKey: LoRAHook]
+    ) {
+        let empty = MLX.materialize(MLXArray.zeros([1], dtype: .float32))
+        self.config = config
+        self.normSWeight = empty
+        self.normAWeight = empty
+        self.entryAT = empty
+        self.entryBT = empty
+        self.workspacePasses = [:]
+        self.mixers = [:]
+        self.isDualCoda = true
+        self.dualMixers = dualMixers
+        self.loraHooks = loraHooks
+    }
 
     public var isLayerTapMixer: Bool { config.mixerSource == "layer_tap" }
+}
+
+extension Qwen4LoopBridge {
+    public func hasBlockLoRA(pass: Int, layer: Int) -> Bool {
+        loraHooks[LoRAHookKey(pass: pass, layer: layer, target: .dualAttn)] != nil
+            || loraHooks[LoRAHookKey(pass: pass, layer: layer, target: .dualMLP)] != nil
+    }
+
+    public func applyBlockLoRA(
+        pass: Int,
+        layer: Int,
+        target: LoRATarget,
+        input: MLXArray,
+        output: MLXArray,
+        afterCloseFlags: MLXArray? = nil
+    ) -> MLXArray {
+        guard let hook = loraHooks[LoRAHookKey(pass: pass, layer: layer, target: target)] else {
+            return output
+        }
+        let flags: MLXArray? = hook.codaOmega != nil ? afterCloseFlags : nil
+        if let fused = Qwen4LoopMetalKernels.loraAddGPU(
+            x: input, hook: hook, y: output, gateFlags: flags
+        ) {
+            return fused
+        }
+        let hidden = matmul(input.asType(.float32), hook.a.asType(.float32).transposed())
+        let delta = matmul(hidden, hook.bEff.asType(.float32).transposed())
+        let scaled: MLXArray
+        if let flags, let omega = hook.codaOmega {
+            let weights = MLX.where(flags.reshaped(-1, 1) .> 0.5, MLXArray(omega), MLXArray(Float(1.0)))
+            scaled = delta.reshaped(-1, delta.dim(-1)) * weights
+            return (output.asType(.float32) + scaled.reshaped(output.shape)).asType(output.dtype)
+        }
+        return (output.asType(.float32) + delta).asType(output.dtype)
+    }
 
     public func applyWorkspaceEntry(pass: Int, anchor: MLXArray, previous: MLXArray) -> MLXArray {
+        if isDualCoda { return anchor }
         guard let gates = workspacePasses[pass] else { return anchor }
+        if !config.sushiCompat {
+            let rmsMode = (config.sHatMode == "mul_ref_rms" ? 0 : 1) | (config.deltaRMSMatch ? 2 : 0)
+            if let fused = Qwen4LoopMetalKernels.workspaceEntryV4GPU(
+                bridge: self, anchor: anchor, previous: previous, gates: gates, rmsMode: rmsMode
+            ) {
+                return fused
+            }
+        }
+        return applyWorkspaceEntryReference(pass: pass, anchor: anchor, previous: previous, gates: gates)
+    }
+}
+
+extension Qwen4LoopBridge {
+    func applyWorkspaceEntryReference(pass: Int, anchor: MLXArray, previous: MLXArray, gates: WorkspacePass) -> MLXArray {
         let prefix = Array(anchor.shape.dropLast())
         let streamShape = prefix + [config.hcCount, config.hiddenSize]
         let af = anchor.asType(.float32).reshaped(streamShape)
@@ -157,7 +316,40 @@ public struct Qwen4LoopBridge: Sendable {
     }
 
     public func applyMixer(pass: Int, layerIdx: Int, current: MLXArray, source: MLXArray) -> MLXArray {
+        if isDualCoda, let dual = dualMixers[layerIdx] {
+            if let fused = Qwen4LoopMetalKernels.dualCodaMixerGPU(
+                current: current, source: source, dual: dual,
+                hcCount: config.hcCount, hiddenSize: config.hiddenSize
+            ) {
+                return fused
+            }
+            return Self.applyDualCodaReference(current: current, source: source, dual: dual)
+        }
         guard let mixer = mixers[layerIdx], let gates = mixer.passes[pass] else { return current }
+        if !config.sushiCompat,
+           let fused = Qwen4LoopMetalKernels.mixerV4GPU(
+               bridge: self, current: current, source: source, mixer: mixer, gates: gates
+           ) {
+            return fused
+        }
+        return applyMixerReference(current: current, source: source, mixer: mixer, gates: gates)
+    }
+
+    static func applyDualCodaReference(current: MLXArray, source: MLXArray, dual: DualCodaMixer, eps: Float = 1e-6) -> MLXArray {
+        let hcDim = dual.normWeight.size
+        let reshapeBack = current.ndim >= 2 && dual.normWeight.ndim == 1 && current.dim(-1) * current.dim(-2) == hcDim
+        let flatShape = Array(current.shape.dropLast(2)) + [hcDim]
+        let cur = (reshapeBack ? current.reshaped(flatShape) : current).asType(.float32)
+        let src = (reshapeBack ? source.reshaped(flatShape) : source).asType(.float32)
+        let diff = src - cur
+        let inv = rsqrt((diff * diff).mean(axis: -1, keepDims: true) + eps)
+        let dn = diff * inv * (Float(1.0) + dual.normWeight.asType(.float32))
+        let delta = matmul(silu(matmul(dn, dual.mixAT.asType(.float32))), dual.mixBT.asType(.float32))
+        let out = cur + dual.gateSig.asType(.float32) * delta
+        return (reshapeBack ? out.reshaped(current.shape) : out).asType(current.dtype)
+    }
+
+    func applyMixerReference(current: MLXArray, source: MLXArray, mixer: MixerLayer, gates: MixerPass) -> MLXArray {
         let prefix = Array(current.shape.dropLast())
         let streamShape = prefix + [config.hcCount, config.hiddenSize]
         let flatDim = config.hcCount * config.hiddenSize
@@ -178,21 +370,61 @@ public struct Qwen4LoopBridge: Sendable {
         return out4.reshaped(current.shape).asType(current.dtype)
     }
 
-    public func applyLoopCD(finalState: MLXArray, firstPass: MLXArray, penultimatePass: MLXArray) -> MLXArray {
-        let omega = config.loopCDOmega
-        guard omega != 0.0, config.numPasses >= 2 else { return finalState }
+    public func applyLoopCD(
+        finalState: MLXArray,
+        firstPass: MLXArray,
+        penultimatePass: MLXArray,
+        omegaPerToken: [Float]? = nil,
+        omegaOverride: Float? = nil
+    ) -> MLXArray {
+        let omega = omegaOverride ?? config.loopCDOmega
+        let hasPerTok = omegaPerToken?.contains(where: { $0 != 0.0 }) == true
+        guard (omega != 0.0 || hasPerTok), config.numPasses >= 2 else { return finalState }
         let ref = config.loopCDRef == "first" ? firstPass : penultimatePass
+        let flatDim = config.hcCount * config.hiddenSize
+        let nTok = finalState.size / max(1, flatDim)
+        if config.loopCDRmsMode != "global", config.loopCDRmsMatch, nTok > 0, nTok * flatDim == finalState.size {
+            let weights = omegaPerToken ?? [Float](repeating: omega, count: nTok)
+            if weights.count == nTok,
+               let fused = Qwen4LoopMetalKernels.loopCDHiddenPerTokGPU(
+                   current: finalState, reference: ref,
+                   omegaPerToken: MLXArray(weights),
+                   hcCount: config.hcCount, hiddenSize: config.hiddenSize
+               ) {
+                return fused
+            }
+        }
+        return applyLoopCDReference(
+            finalState: finalState, ref: ref, omega: omega, omegaPerToken: omegaPerToken
+        )
+    }
+}
+
+extension Qwen4LoopBridge {
+    func applyLoopCDReference(
+        finalState: MLXArray,
+        ref: MLXArray,
+        omega: Float,
+        omegaPerToken: [Float]? = nil
+    ) -> MLXArray {
+        let omegaArray: MLXArray
+        if let omegaPerToken, omegaPerToken.count == finalState.dim(1) {
+            omegaArray = MLXArray(omegaPerToken).reshaped(1, omegaPerToken.count, 1)
+        } else {
+            omegaArray = MLXArray(omega)
+        }
         if config.loopCDRmsMode == "global" {
             let mf = finalState.asType(.float32)
             let rf = ref.asType(.float32)
-            let shifted = mf + omega * (mf - rf)
+            let shifted = mf + omegaArray * (mf - rf)
             let res = config.loopCDRmsMatch ? Self.rmsMatch(shifted, ref: mf) : shifted
             return res.asType(finalState.dtype)
         }
         let streamShape = Array(finalState.shape.dropLast()) + [config.hcCount, config.hiddenSize]
         let mf4 = finalState.asType(.float32).reshaped(streamShape)
         let rf4 = ref.asType(.float32).reshaped(streamShape)
-        let shifted4 = mf4 + omega * (mf4 - rf4)
+        let streamOmega = omegaPerToken != nil ? omegaArray.expandedDimensions(axis: -1) : omegaArray
+        let shifted4 = mf4 + streamOmega * (mf4 - rf4)
         let res4 = config.loopCDRmsMatch ? Self.rmsMatch(shifted4, ref: mf4) : shifted4
         return res4.reshaped(finalState.shape).asType(finalState.dtype)
     }
@@ -266,6 +498,8 @@ extension Qwen4ExpTextModel {
         let dtype: DType
         let cache: [KVCache]?
         let probe: (any ForwardProbe)?
+        var loopRequest: LoopedRequestConfig? = nil
+        var prefillPassOverride: Int? = nil
     }
 
     func forwardLooped(
@@ -273,8 +507,9 @@ extension Qwen4ExpTextModel {
         initialHyper: MLXArray,
         inputs: LoopedForwardInputs
     ) -> MLXArray {
-        if bridge.config.usesWave4LoopFeatures {
-            return forwardLoopedWave4(bridge, initialHyper: initialHyper, inputs: inputs)
+        if bridge.config.usesWave8LoopFeatures || bridge.isDualCoda || !bridge.loraHooks.isEmpty
+            || inputs.loopRequest != nil || Qwen4LoopRequestContext.current != nil || inputs.prefillPassOverride != nil {
+            return forwardLoopedWave8(bridge, initialHyper: initialHyper, inputs: inputs)
         }
         let cfg = bridge.config
         let coreCount = cfg.coreEnd - cfg.coreStart

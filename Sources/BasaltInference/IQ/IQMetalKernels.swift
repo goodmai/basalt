@@ -140,7 +140,8 @@ package enum IQMetalKernels {
         _ x: MLXArray,
         _ packed: MLXArray,
         type: GGMLType,
-        useConstantLUT: Bool? = nil
+        useConstantLUT: Bool? = nil,
+        dispatchPolicy: SmallMDispatchPolicy? = nil
     ) -> MLXArray {
         precondition(x.ndim == 2, "IQMetalKernels.smallM requires 2D input, got ndim=\(x.ndim)")
         precondition(packed.ndim == 2, "IQMetalKernels.smallM requires 2D packed weights, got ndim=\(packed.ndim)")
@@ -159,6 +160,12 @@ package enum IQMetalKernels {
         }
         guard let entry = kernels[type], smallMRows.contains(rows), gridFits(outputs) else {
             return GGUFKernels.matmul(x, packed, type: type, columns: columns)
+        }
+        if let dispatchPolicy {
+            let choice = dispatchPolicy.choice(type: type, m: rows, outputRows: outputs)
+            if choice.rowsPerSimdgroup > 0 {
+                return smallMInterleaved(x, packed, type: type, choice: choice, useConstantLUT: useConstantLUT)
+            }
         }
         if rows >= 4 && columns.isMultiple(of: 128) {
             return dispatchSmallMMMA(

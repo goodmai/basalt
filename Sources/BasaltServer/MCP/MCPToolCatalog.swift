@@ -11,11 +11,22 @@ struct MCPInitializeResult: Encodable, Sendable {
     let capabilities: [String: [String: AnyCodable]]
     let serverInfo: ServerInfo
 
+    static let supportedVersions = ["2025-06-18", "2025-03-26", "2024-11-05"]
+
     static let current = MCPInitializeResult(
         protocolVersion: "2024-11-05",
         capabilities: ["tools": [:]],
         serverInfo: ServerInfo(name: "Basalt", version: HealthResponse.version)
     )
+
+    static func negotiated(_ requested: String?) -> MCPInitializeResult {
+        let version = requested.flatMap { supportedVersions.contains($0) ? $0 : nil } ?? "2025-06-18"
+        return MCPInitializeResult(
+            protocolVersion: version,
+            capabilities: ["tools": [:]],
+            serverInfo: ServerInfo(name: "Basalt", version: HealthResponse.version)
+        )
+    }
 }
 
 struct MCPToolDescriptor: Encodable, Sendable {

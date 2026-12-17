@@ -9,11 +9,18 @@ public final class DFlashSidecarAdapter: Module, StatefulMTPDrafterModel {
     public let draftModel: DFlash2DraftModel
     public let confidenceHead: UzuConfidenceHead?
     public let targetHiddenSize: Int
+    public let shortlist: DraftShortlistVocabulary?
 
-    public init(draftModel: DFlash2DraftModel, targetHiddenSize: Int, confidenceHead: UzuConfidenceHead? = nil) {
+    public init(
+        draftModel: DFlash2DraftModel,
+        targetHiddenSize: Int,
+        confidenceHead: UzuConfidenceHead? = nil,
+        shortlist: DraftShortlistVocabulary? = nil
+    ) {
         self.draftModel = draftModel
         self.targetHiddenSize = max(1, targetHiddenSize)
         self.confidenceHead = confidenceHead
+        self.shortlist = shortlist
         super.init()
     }
 
@@ -34,11 +41,11 @@ public final class DFlashSidecarAdapter: Module, StatefulMTPDrafterModel {
     }
 
     public func makeState(parameters _: GenerateParameters?) -> MTPDrafterState {
-        MTPDrafterState(cache: [])
+        MTPDrafterState(cache: [draftModel.makeRingCache()])
     }
 
     public func prepareDrafterState(target _: any LanguageModel, input: MTPPrefillInput, state: inout MTPDrafterState, sampler _: any LogitSampler) {
-        appendCarry(input.targetHidden, state: &state)
+        appendContextToState(input.targetHidden, state: &state)
     }
 
     public func draftBlock(target: any LanguageModel, input: MTPDraftInput, sampler: any LogitSampler) -> MLXArray {
@@ -47,27 +54,60 @@ public final class DFlashSidecarAdapter: Module, StatefulMTPDrafterModel {
     }
 
     public func draftBlock(target: any LanguageModel, input: MTPDraftInput, state: inout MTPDrafterState, sampler: any LogitSampler) -> MLXArray {
-        guard let io = Qwen4SharedTargetIO.from(model: target) else {
+        guard let io = Qwen4SharedTargetIO.from(model: target, shortlist: shortlist) else {
             preconditionFailure("DFlashSidecarAdapter requires target embeddings and logit head")
         }
         let drafts = max(1, min(draftModel.config.blockSize, input.blockSize - 1))
         let anchor = input.lastToken.ndim == 1 ? input.lastToken.reshaped(-1, 1) : input.lastToken
-        let aux = state.carryHidden ?? Self.ensureRank3(input.lastHidden)
-        let queryOffset = max(0, state.nextPosition - aux.dim(1))
-        let draftHidden = draftModel.encodeDraftHidden(
-            anchorTokens: anchor, auxHidden: aux, targetIO: io, queryOffset: queryOffset, draftCount: drafts)
-        let logits = io.projectLogits(draftHidden)
-        return selectTokens(logits: logits, sampler: sampler, drafts: drafts)
+        let draftHidden: MLXArray
+        if let ring = state.cache.first as? DFlashRingKVCache, ring.offset > 0 {
+            draftHidden = draftModel.encodeDraftHiddenIncremental(
+                anchorTokens: anchor,
+                ringCache: ring,
+                targetIO: io,
+                queryOffset: ring.offset,
+                draftCount: drafts
+            )
+        } else {
+            let aux = state.carryHidden ?? Self.ensureRank3(input.lastHidden)
+            let queryOffset = max(0, state.nextPosition - aux.dim(1))
+            draftHidden = draftModel.encodeDraftHidden(
+                anchorTokens: anchor, auxHidden: aux, targetIO: io, queryOffset: queryOffset, draftCount: drafts)
+        }
+        let projected = io.projectDraftLogits(draftHidden)
+        return selectTokens(
+            anchor: anchor,
+            draftHidden: draftHidden,
+            logits: projected.logits,
+            vocabMap: projected.shortlistToGlobal,
+            sampler: sampler,
+            drafts: drafts
+        )
     }
 
     public func commitDrafterState(target _: any LanguageModel, input: MTPCommitInput, state: inout MTPDrafterState, sampler _: any LogitSampler) {
         let committed = min(input.targetHidden.dim(1), input.acceptedCount + 1)
         guard committed > 0 else { return }
-        appendCarry(input.targetHidden[0..., ..<committed, 0...], state: &state)
+        appendContextToState(input.targetHidden[0..., ..<committed, 0...], state: &state)
     }
 
-    private func selectTokens(logits: MLXArray, sampler: any LogitSampler, drafts: Int) -> MLXArray {
+    private func selectTokens(
+        anchor: MLXArray,
+        draftHidden: MLXArray,
+        logits: MLXArray,
+        vocabMap: MLXArray?,
+        sampler: any LogitSampler,
+        drafts: Int
+    ) -> MLXArray {
         let batch = logits.dim(0)
+        if let selector = draftModel.candidateSelector, batch == 1 {
+            return selector.select(
+                seedToken: anchor,
+                hidden: draftHidden,
+                unaryLogits: logits,
+                vocabMap: vocabMap
+            ).tokens
+        }
         if let confidenceHead, batch == 1, logits.dim(-1) > 1 {
             let k = max(1, min(confidenceHead.config.candidates, logits.dim(-1) - 1))
             let topIDs = argPartition(-logits[0], kth: k - 1, axis: -1)[0..., ..<k]
@@ -78,18 +118,26 @@ public final class DFlashSidecarAdapter: Module, StatefulMTPDrafterModel {
             let scores = confidenceHead.scoreEdges(poolFeatures: feats)
             let pickedRel = argMax(scores, axis: -1).reshaped(1, drafts, 1)
             let chosen = takeAlong(topIDs.reshaped(1, drafts, k), pickedRel, axis: -1).reshaped(1, drafts)
-            return chosen
+            return vocabMap.map { $0.take(chosen, axis: 0) } ?? chosen
         }
         var picked: [MLXArray] = []
         picked.reserveCapacity(drafts)
         for step in 0 ..< drafts {
-            picked.append(sampler.sample(logits: logits[0..., step, 0...]).reshaped(batch, 1))
+            let local = sampler.sample(logits: logits[0..., step, 0...]).reshaped(batch, 1)
+            picked.append(vocabMap.map { $0.take(local, axis: 0) } ?? local)
         }
         return concatenated(picked, axis: 1)
     }
 
-    private func appendCarry(_ raw: MLXArray, state: inout MTPDrafterState) {
+    private func appendContextToState(_ raw: MLXArray, state: inout MTPDrafterState) {
         let added = Self.ensureRank3(raw)
+        if let ring = state.cache.first as? DFlashRingKVCache {
+            let startPos = ring.offset
+            draftModel.ingestContext(auxHidden: added, startPos: startPos, ringCache: ring)
+            state.nextPosition = ring.offset
+            state.carryHidden = added[0..., (-1)..., 0...]
+            return
+        }
         let maxWindow = max(128, draftModel.config.blockSize * 16)
         let combined: MLXArray = if let existing = state.carryHidden {
             concatenated([existing, added], axis: 1)
@@ -147,9 +195,13 @@ extension DFlashSidecarAdapter {
             for shard in shards {
                 for (k, v) in try loadArrays(url: shard) { rawWeights[k] = v }
             }
+            let shortlist = Self.loadShortlistIfPresent(subDir: subDir, rootDir: directory, target: target)
             let adapter = DFlashSidecarAdapter(
-                draftModel: draft, targetHiddenSize: parsed.config.targetHiddenSize,
-                confidenceHead: parsed.confidenceConfig.flatMap { loadConfidenceHead(config: $0, weights: rawWeights) })
+                draftModel: draft,
+                targetHiddenSize: parsed.config.targetHiddenSize,
+                confidenceHead: parsed.confidenceConfig.flatMap { loadConfidenceHead(config: $0, weights: rawWeights) },
+                shortlist: shortlist
+            )
             let weights = adapter.sanitize(weights: rawWeights)
             try MTPSidecar.validateQuantizedWeights(in: draft, weights: weights)
             FlintModel.quantizeModulesMatchingPackedWeights(in: draft, weights: weights)
@@ -199,6 +251,7 @@ extension DFlashSidecarAdapter {
         if let theta = (dflashDict["rope_theta"] as? NSNumber)?.floatValue ?? (root["rope_theta"] as? NSNumber)?.floatValue {
             cfg.ropeTheta = theta
         }
+        applyWave7DFlashConfigFields(&cfg, dflashDict: dflashDict, root: root)
         let confidenceCfg: UzuConfidenceHeadConfig? = if let rawConf = root["confidence_head_config"],
             let confData = try? JSONSerialization.data(withJSONObject: rawConf) {
             try? JSONDecoder().decode(UzuConfidenceHeadConfig.self, from: confData)

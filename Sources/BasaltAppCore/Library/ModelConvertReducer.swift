@@ -15,6 +15,7 @@ public enum ConversionTargetFamily: String, Sendable, CaseIterable, Identifiable
     case qtip
     case qtipBudget
     case gsqRCO
+    case strataSK
     case ggufQ2_0
     case d4s4
     case lamqTrellis
@@ -41,6 +42,7 @@ public enum ConversionTargetFamily: String, Sendable, CaseIterable, Identifiable
         case .qtip: "QTIP Trellis"
         case .qtipBudget: "QTIP Mixed Budget"
         case .gsqRCO: "GSQ-RCO Mixed"
+        case .strataSK: "Strata S_K (Mixed-Rate + FWHT-128)"
         case .ggufQ2_0: "GGUF Q2_0 (64-Block 2-Bit)"
         case .d4s4: "D4S4 Lattice (2.1 bpw)"
         case .lamqTrellis: "LAMQ Trellis (rtr / ht / rtr0p5)"
@@ -66,6 +68,7 @@ public struct ConversionDraft: Sendable, Equatable {
     public var moeBudgetBPW: Double = 2.8
     public var qtipRate: Double = 2.5
     public var budgetBPW: Double = 3.0
+    public var strataBPW: Double = 3.0
     public var denseFP16: Bool = false
     public var tuckerLatentHeads: Int = 2
     public var recipe: String = "sinq"
@@ -144,6 +147,8 @@ public struct ConversionDraft: Sendable, Equatable {
             .qtipBudget(bpw: budgetBPW)
         case .gsqRCO:
             .gsqRCO(bpw: budgetBPW)
+        case .strataSK:
+            .strataSK(bpw: strataBPW)
         case .ggufQ2_0:
             .ggufQ2_0
         case .d4s4:
@@ -174,7 +179,7 @@ public struct ConversionDraft: Sendable, Equatable {
         case .lamqLloydMax: [4, 5, 6, 8]
         case .lamqNested4: [4]
         case .affine: [2, 3, 4, 5, 6, 8]
-        case .macaqMoE, .mxfp4, .nvfp4, .nf4, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .d4s4, .dense, .gaugeRoPE, .tucker3dGaugeRoPE: [bits]
+        case .macaqMoE, .mxfp4, .nvfp4, .nf4, .qtip, .qtipBudget, .gsqRCO, .strataSK, .ggufQ2_0, .d4s4, .dense, .gaugeRoPE, .tucker3dGaugeRoPE: [bits]
         }
     }
 
@@ -206,7 +211,11 @@ public struct ConversionDraft: Sendable, Equatable {
             .replacingOccurrences(of: "-8bit", with: "")
             .replacingOccurrences(of: "-bf16", with: "")
         let suffix = (pvTune && resolvedTarget.supportsPVTune) ? "-PV" : ""
-        let containerSuffix = containerFormat == .bslt ? "-bslt" : ""
+        let containerSuffix = switch containerFormat {
+        case .safetensors: ""
+        case .bslt: "-bslt"
+        case .strata: "-strata"
+        }
         outputId = "local/\(stripped)-\(resolvedTarget.suggestedTag)\(suffix)\(containerSuffix)"
     }
 

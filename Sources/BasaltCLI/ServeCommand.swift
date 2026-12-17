@@ -97,6 +97,8 @@ struct ServeCommand: AsyncParsableCommand {
 
     @OptionGroup var experimental: ExperimentalServeOptions
 
+    @OptionGroup var wave9: StrataWave9ServeOptions
+
     @OptionGroup var wsc: WSCOptions
 
     @OptionGroup var thinking: ThinkingOptions
@@ -220,6 +222,7 @@ struct ServeCommand: AsyncParsableCommand {
         config.harnessRouting = try harnessRoutingTable()
         config.tls = try self.network.resolveTLSConfig()
         config.strictNonHealthAuth = self.network.strictAuth || BasaltEnvironment.live.strictNonHealthAuth
+        wave9.apply(to: &config)
 
         BasaltLogger.globalLevel = config.logLevel.basaltLevel
 

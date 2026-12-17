@@ -110,6 +110,9 @@ public struct GenerationRequest: Codable, Sendable {
     public var latentReasoning: LatentReasoningConfig? = nil
     public var maxToolCalls: Int? = nil
     public var stopStrings: [String]? = nil
+    public var logitBias: ValidatedLogitBias? = nil
+    public var deterministic: Bool? = nil
+    public var loopRequest: LoopedRequestConfig? = nil
 
     public var templateContext: [String: any Sendable] {
         var context = ocrMode?.templateContext ?? [:]
@@ -126,6 +129,9 @@ public struct GenerationRequest: Codable, Sendable {
         case logprobs, topLogprobs = "top_logprobs", reasoningLoopThreshold, reasoningRepetitionPenalty, controlTokenPolicy, latentReasoning = "latent_reasoning"
         case maxToolCalls = "max_tool_calls"
         case stopStrings = "stop"
+        case logitBias = "logit_bias"
+        case deterministic
+        case loopRequest = "loop_request"
     }
 
     public init(

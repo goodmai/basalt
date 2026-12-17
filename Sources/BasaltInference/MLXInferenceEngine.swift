@@ -98,7 +98,7 @@ public actor MLXInferenceEngine: InferenceEngine {
                 unbudgeted, request, rendered.policy, endsWithThinking: prompt.endsWithThinking, params: sampledParams, container: container)
             try checkGenerationState(guardState)
             reconcileMemoryLimits()
-            let settings = planSettings
+            let settings = resolvedPlanSettings(for: request)
             let cacheEnabled = promptCaches.byteBudget > 0 && !modelModified && activeServedAdapter?.usesCoDesignRuntime != true
             let namespace = GenerationPlan.cacheNamespace(request, settings, cacheEnabled: cacheEnabled, media: prompt.media, sameEpoch: guardState.epoch == modelEpoch, reasoningPolicy: rendered.policy)
             let baseNamespace = GenerationPlan.baseCacheNamespace(request, settings, cacheEnabled: cacheEnabled, media: prompt.media, sameEpoch: guardState.epoch == modelEpoch, reasoningPolicy: rendered.policy)
@@ -121,6 +121,7 @@ public actor MLXInferenceEngine: InferenceEngine {
             options.promptTokens = prompt.tokens
             options.latentReasoning = request.latentReasoning
             options.prefillHeadAlias = configuration.prefillHeadAlias
+            options.loopRequest = configuration.mergedLoopRequest(request.loopRequest)
             try await route(&options, plan, jumpForward: constraint?.fastForward == true, mtpPrefix: claim.mtpPrefix, container: container, epoch: guardState.epoch)
             let blend = plan.blends && guardState.epoch == modelEpoch ? namespace.flatMap { space in cacheBlend.map { ($0, space) } } : nil
             let cuts = resolvedCuts(base: (claim.fork.map { [$0] } ?? []) + anchors, tokens: prompt.tokens, resume: claim.reuse?.reusedTokens ?? 0, boundary: boundary)

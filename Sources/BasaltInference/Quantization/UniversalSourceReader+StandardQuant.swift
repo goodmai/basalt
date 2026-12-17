@@ -37,6 +37,25 @@ extension UniversalSourceReader {
                 requiresCanonicalDecode: true
             )
         }
+        return detectStrataNVFP4OrExternal(quantMethod: quantMethod, mode: mode, quant: quant, at: directory, bytes: bytes)
+    }
+
+    private static func detectStrataNVFP4OrExternal(
+        quantMethod: String,
+        mode: String,
+        quant: [String: Any],
+        at directory: URL,
+        bytes: Int64
+    ) -> DetectedSourceCheckpoint? {
+        if quantMethod == "strata-sk" || mode == "strata-sk" {
+            let bpw = (quant["bpw"] as? NSNumber)?.doubleValue ?? 3.0
+            return DetectedSourceCheckpoint(
+                format: String(format: "strata-sk:%.2f", bpw),
+                effectiveBPW: bpw,
+                totalBytes: bytes,
+                requiresCanonicalDecode: true
+            )
+        }
         if mode == "nvfp4" {
             let hasGlobal = hasGlobalScale(in: directory, quant: quant)
             return DetectedSourceCheckpoint(

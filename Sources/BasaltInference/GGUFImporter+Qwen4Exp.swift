@@ -183,3 +183,67 @@ private extension GGUFImporter {
             arrays: arrays, native: nil, layerQuant: (base, LayerQuant(bits: bits, groupSize: effectiveGroup)))
     }
 }
+
+package enum Qwen4MTPSidecarImporter {
+    package static func splitEHProj(_ weight: MLXArray) throws(BasaltError) -> (fcEmbedding: MLXArray, fcHidden: MLXArray) {
+        guard weight.ndim == 2 else {
+            throw .invalidRequestStructure(details: "nextn.eh_proj must be 2D, got \(weight.shape)")
+        }
+        let rows = weight.dim(0)
+        let cols = weight.dim(1)
+        if cols == 2 * rows {
+            return (weight[0..., ..<rows], weight[0..., rows...])
+        }
+        if rows == 2 * cols {
+            return (weight[..<cols, 0...], weight[cols..., 0...])
+        }
+        throw .invalidRequestStructure(details: "nextn.eh_proj shape \(weight.shape) is not [2N, N] or [N, 2N]")
+    }
+
+    package static func remapTensorName(_ name: String, trunkLayers: Int = 40) -> String? {
+        switch name {
+        case "nextn.enorm.weight": return "mtp.pre_fc_norm_embedding.weight"
+        case "nextn.hnorm.weight": return "mtp.pre_fc_norm_hidden.weight"
+        case "nextn.shared_head.norm.weight": return "mtp.norm.weight"
+        case "nextn.hc_head_norm.weight": return "hyper_connection_mixer.hc_norm.weight"
+        case "nextn.hc_head_down.weight": return "hyper_connection_mixer.input_mix_weight_down.weight"
+        case "nextn.hc_head_up.weight": return "hyper_connection_mixer.input_mix_weight_up.weight"
+        case "nextn.hc_head_inject.weight": return "hyper_connection_mixer.block_inject_weight.weight"
+        default: break
+        }
+        let parts = name.split(separator: ".", maxSplits: 2)
+        guard parts.count == 3, parts[0] == "blk", let blk = Int(parts[1]), blk >= trunkLayers else {
+            return nil
+        }
+        let suffix = String(parts[2])
+        let mappedSuffix: String = switch suffix {
+        case "attn_norm.weight": "input_layernorm.weight"
+        case "ffn_norm.weight", "post_attention_norm.weight": "post_attention_layernorm.weight"
+        default:
+            GGUFQwen4ExpLayout.sharedNames[suffix]
+                ?? GGUFQwen4ExpLayout.indexedNames[suffix]
+                ?? GGUFQwen4ExpLayout.linearNames[suffix]
+                ?? suffix
+        }
+        return "mtp.layers.\(blk - trunkLayers).\(mappedSuffix)"
+    }
+
+    package static func importSidecar(from url: URL, trunkLayers: Int = 40) throws(BasaltError) -> [String: MLXArray] {
+        let file = try GGUFFile(url: url)
+        var out: [String: MLXArray] = [:]
+        for tensor in file.tensors {
+            let shape = tensor.dims.count == 1 ? [tensor.count] : Array(tensor.dims.reversed())
+            let arr = MLXArray(file.floats(tensor), shape).asType(.bfloat16)
+            if tensor.name == "nextn.eh_proj.weight" || tensor.name == "nextn.eh_proj" {
+                let (emb, hid) = try splitEHProj(arr)
+                out["mtp.fc_embedding.weight"] = emb
+                out["mtp.fc_hidden.weight"] = hid
+                continue
+            }
+            if let mapped = remapTensorName(tensor.name, trunkLayers: trunkLayers) {
+                out[mapped] = arr
+            }
+        }
+        return out
+    }
+}

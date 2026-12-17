@@ -11,7 +11,7 @@ public actor ModelOrchestratorActor<Engine: InferenceEngine>: ModelOrchestrating
     private var shutdownTask: Task<Void, Never>?
     private var cloudFallback: (any CloudFallback)?
     private var arbiter = HybridArbiter()
-    private var freeMemory: @Sendable () -> Int64 = { SystemProfiler.availableSystemMemory() }
+    var freeMemory: @Sendable () -> Int64 = { SystemProfiler.availableSystemMemory() }
     private var memory: MemoryCoordinator?
     private var memoryTask: Task<Void, Never>?
     private var thermal = ThermalLevel.current

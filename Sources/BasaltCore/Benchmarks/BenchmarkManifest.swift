@@ -64,6 +64,8 @@ public struct BenchmarkManifest: Sendable, Equatable, Codable {
     public var endpoint: String?
     public var adapters: [String]
     public var targets: [String]
+    public var protocolID: String?
+    public var corpusSHA256: String?
 
     public init(
         runID: String, composeName: String, suite: String,
@@ -78,6 +80,8 @@ public struct BenchmarkManifest: Sendable, Equatable, Codable {
         self.endpoint = endpoint
         self.adapters = []
         self.targets = []
+        self.protocolID = nil
+        self.corpusSHA256 = nil
     }
 
     enum CodingKeys: String, CodingKey {
@@ -85,6 +89,8 @@ public struct BenchmarkManifest: Sendable, Equatable, Codable {
         case runID = "run_id"
         case composeName = "compose_name"
         case suite, seed, temperature, endpoint, adapters, targets
+        case protocolID = "protocol_id"
+        case corpusSHA256 = "corpus_sha256"
     }
 }
 

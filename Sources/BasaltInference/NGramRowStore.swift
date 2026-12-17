@@ -470,11 +470,17 @@ extension NGramRowStore {
     }
 
     static func decodeBatch(scratch: [UInt8], layout: BatchLayout, index: NGramTableIndex) -> MLXArray {
+        if let pleTag = index.pleFormatTag {
+            return decodePLEQ4Batch(scratch: scratch, weightBytes: layout.weightBytes, uniqueCount: layout.uniqueCount, index: index, tag: pleTag)
+        }
         if let fp8Scale = index.fp8Scale {
             return decodeFP8Batch(scratch: scratch, weightBytes: layout.weightBytes, uniqueCount: layout.uniqueCount, index: index, fp8Scale: fp8Scale)
         }
         if let ggmlType = index.ggmlType {
             return decodeGGUFBatch(scratch: scratch, weightBytes: layout.weightBytes, uniqueCount: layout.uniqueCount, index: index, type: ggmlType)
+        }
+        if let legacyType = index.legacyGGMLType {
+            return decodeLegacyGGUFBatch(scratch: scratch, weightBytes: layout.weightBytes, uniqueCount: layout.uniqueCount, index: index, type: legacyType)
         }
         let weights = MLXArray(Data(scratch[0 ..< layout.weightBytes]), [layout.uniqueCount, index.weightCols], dtype: index.weightDType)
         guard let quant = index.quantization, let scalesDType = index.scalesDType else { return weights }

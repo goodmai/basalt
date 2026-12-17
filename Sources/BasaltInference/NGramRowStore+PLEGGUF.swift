@@ -76,52 +76,23 @@ extension NGramRowStore {
         quantizedPLEGGUF url: URL,
         config: NGramRowStoreConfig
     ) throws(BasaltError) {
-        let tableIndex = try Self.makeQuantizedPLEIndex(url: url)
+        let tableIndex = try PLEQuantizedGGUF.makeIndex(url: url)
         try self.init(preindexed: tableIndex, urls: [url], config: config)
     }
 
-    private static func makeQuantizedPLEIndex(url: URL) throws(BasaltError) -> NGramTableIndex {
-        let gguf = try GGUFFile(url: url)
-        guard let tensor = gguf.tensors.first(where: {
-            $0.dims.count == 2 && ($0.type == .iq4NL || $0.type == .q8_0)
-        }) else {
-            throw .inferenceError("ngram row store: \(url.lastPathComponent) has no FP8, IQ4_NL, or Q8_0 2D PLE tensor")
-        }
-        let embedDim = tensor.dims[0]
-        let totalRows = tensor.dims[1]
-        let (be, bb) = tensor.type.block
-        guard embedDim > 0, totalRows > 0, embedDim.isMultiple(of: be) else {
-            throw .inferenceError("ngram row store: invalid \(tensor.type.name) PLE dimensions [\(totalRows), \(embedDim)]")
-        }
-        let rowBytes = (embedDim / be) * bb
-        let span = NGramShardSpan(
-            logicalShard: 0,
-            rowStart: 0,
-            rowCount: totalRows,
-            weightFileIndex: 0,
-            weightOffset: Int64(tensor.offset),
-            scalesFileIndex: nil,
-            scalesOffset: nil,
-            biasesFileIndex: nil,
-            biasesOffset: nil
+    package static func decodeLegacyGGUFBatch(
+        scratch: [UInt8],
+        weightBytes: Int,
+        uniqueCount: Int,
+        index: NGramTableIndex,
+        type: GGUFLegacyOrTernaryType
+    ) -> MLXArray {
+        let floats = GGUFDequant.floats(
+            scratch.span.extracting(0 ..< weightBytes).bytes,
+            legacyOrTernary: type,
+            count: uniqueCount * index.embedDim
         )
-        return NGramTableIndex(
-            tablePrefix: tensor.name,
-            totalRows: totalRows,
-            embedDim: embedDim,
-            weightCols: rowBytes,
-            groupCount: 1,
-            weightDType: .uint8,
-            scalesDType: nil,
-            biasesDType: nil,
-            quantization: nil,
-            rowWeightBytes: rowBytes,
-            rowScalesBytes: 0,
-            rowBiasesBytes: 0,
-            shards: [span],
-            fp8Scale: nil,
-            ggmlType: tensor.type
-        )
+        return MLXArray(floats, [uniqueCount, index.embedDim]).asType(index.outputDType)
     }
 
     package static func decodeGGUFBatch(
@@ -154,6 +125,67 @@ extension NGramRowStore {
             scales: scales,
             blockSize: index.embedDim,
             outputDType: index.outputDType
+        )
+    }
+}
+
+private enum PLEQuantizedGGUF {
+    static func makeIndex(url: URL) throws(BasaltError) -> NGramTableIndex {
+        let (header, fileSize) = try GGUFHeaderInfo.read(from: url)
+        guard let tensor = header.tensors.first(where: { raw in
+            guard raw.dims.count == 2 else { return false }
+            if let ggml = raw.ggmlType { return ggml == .iq4NL || ggml == .q8_0 }
+            if let legacy = GGUFLegacyOrTernaryType(rawValue: raw.rawType) {
+                return legacy == .q5_0 || legacy == .q5_1
+            }
+            return false
+        }) else {
+            throw .inferenceError("ngram row store: \(url.lastPathComponent) has no FP8, IQ4_NL, Q8_0, Q5_0, or Q5_1 2D PLE tensor")
+        }
+        let embedDim = tensor.dims[0]
+        let totalRows = tensor.dims[1]
+        let ggmlType = tensor.ggmlType
+        let legacyType = ggmlType == nil ? GGUFLegacyOrTernaryType(rawValue: tensor.rawType) : nil
+        guard let (be, bb) = ggmlType?.block ?? legacyType?.block else {
+            throw .inferenceError("ngram row store: unsupported PLE raw type \(tensor.rawType)")
+        }
+        let typeName = ggmlType?.name ?? legacyType?.name ?? "raw_\(tensor.rawType)"
+        guard embedDim > 0, totalRows > 0, embedDim.isMultiple(of: be) else {
+            throw .inferenceError("ngram row store: invalid \(typeName) PLE dimensions [\(totalRows), \(embedDim)]")
+        }
+        let rowBytes = (embedDim / be) * bb
+        let totalPayload = Int64(totalRows) * Int64(rowBytes)
+        guard tensor.byteOffset >= 0, tensor.byteOffset + totalPayload <= fileSize else {
+            throw .inferenceError("ngram row store: \(typeName) PLE tensor extends past \(url.lastPathComponent) EOF")
+        }
+        let span = NGramShardSpan(
+            logicalShard: 0,
+            rowStart: 0,
+            rowCount: totalRows,
+            weightFileIndex: 0,
+            weightOffset: tensor.byteOffset,
+            scalesFileIndex: nil,
+            scalesOffset: nil,
+            biasesFileIndex: nil,
+            biasesOffset: nil
+        )
+        return NGramTableIndex(
+            tablePrefix: tensor.name,
+            totalRows: totalRows,
+            embedDim: embedDim,
+            weightCols: rowBytes,
+            groupCount: 1,
+            weightDType: .uint8,
+            scalesDType: nil,
+            biasesDType: nil,
+            quantization: nil,
+            rowWeightBytes: rowBytes,
+            rowScalesBytes: 0,
+            rowBiasesBytes: 0,
+            shards: [span],
+            fp8Scale: nil,
+            ggmlType: ggmlType,
+            legacyGGMLType: legacyType
         )
     }
 }

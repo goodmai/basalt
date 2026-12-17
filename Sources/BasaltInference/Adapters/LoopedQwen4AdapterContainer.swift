@@ -23,10 +23,14 @@ public final class LoopedQwen4AdapterContainer: ModelAdapter, Sendable {
         let configData = try Data(contentsOf: files.config)
         let parsed = try LoopedQwen4Manifest.parseBridgeConfig(from: configData, isSidecar: files.isSidecar)
         let rawWeights = try MLX.loadArrays(url: files.weights)
-        try LoopedQwen4Builder.rejectNonZeroLoRAs(rawWeights, config: parsed)
+        if parsed.isDualCoda || rawWeights["meta.cd_omega"] != nil {
+            let bridge = try LoopedQwen4LoRABuilder.buildDualCodaBridge(config: parsed, raw: rawWeights)
+            return LoopedQwen4AdapterContainer(bridge: bridge)
+        }
+        let hooks = try LoopedQwen4LoRABuilder.extractLoRAHooks(raw: rawWeights, config: parsed)
         let bridge = files.isSidecar
-            ? try LoopedQwen4Builder.buildFromSidecar(config: parsed, raw: rawWeights)
-            : try LoopedQwen4Builder.buildFromCheckpoint(config: parsed, raw: rawWeights)
+            ? try LoopedQwen4Builder.buildFromSidecar(config: parsed, raw: rawWeights, loraHooks: hooks)
+            : try LoopedQwen4Builder.buildFromCheckpoint(config: parsed, raw: rawWeights, loraHooks: hooks)
         return LoopedQwen4AdapterContainer(bridge: bridge)
     }
 
@@ -184,8 +188,10 @@ private enum LoopedQwen4Manifest {
 
     static func parseBridgeConfig(from data: Data, isSidecar: Bool) throws -> Qwen4LoopBridgeConfig {
         let decoder = JSONDecoder.json5()
-        if isSidecar { return parseSidecar(try decoder.decode(SidecarJSON.self, from: data)) }
-        return parseCheckpoint(try decoder.decode(CheckpointJSON.self, from: data))
+        let parsed = isSidecar
+            ? parseSidecar(try decoder.decode(SidecarJSON.self, from: data))
+            : parseCheckpoint(try decoder.decode(CheckpointJSON.self, from: data))
+        return parsed.applyingEnvironmentOverrides()
     }
 
     private static func parseSidecar(_ s: SidecarJSON) -> Qwen4LoopBridgeConfig {
@@ -206,6 +212,7 @@ private enum LoopedQwen4Manifest {
         cfg.loopCDRef = s.loopCDRef ?? "first"
         cfg.loopCDRmsMode = s.loopCDRmsMode ?? "per_stream"
         cfg.loopCDRmsMatch = s.loopCDRmsMatch ?? true
+        cfg.isDualCoda = s.format == "strata_dual_coda_loop_v1"
         cfg.gateLoraRank = s.gateLoraRank ?? 0
         cfg.codaGateLoraRank = s.codaGateLoraRank ?? 0
         return cfg
@@ -230,6 +237,7 @@ private enum LoopedQwen4Manifest {
         cfg.loopCDRef = lc.loopCDRef ?? "first"
         cfg.loopCDRmsMode = lc.loopCDRmsMode ?? (c.version == 3 ? "global" : "per_stream")
         cfg.loopCDRmsMatch = lc.loopCDRmsMatch ?? true
+        cfg.isDualCoda = c.format == "strata_dual_coda_loop_v1"
         cfg.loraRank = lc.loraRank ?? 0
         cfg.codaLoraRank = lc.codaLoraRank ?? 0
         cfg.gateLoraRank = lc.gateLoraRank ?? lc.routerLoraRank ?? 0
@@ -239,25 +247,11 @@ private enum LoopedQwen4Manifest {
 }
 
 private enum LoopedQwen4Builder {
-    static func rejectNonZeroLoRAs(_ raw: [String: MLXArray], config: Qwen4LoopBridgeConfig) throws {
-        for (key, tensor) in raw where key.hasSuffix(".lora_b") || key.hasSuffix(".b_eff_t") {
-            let peak = abs(tensor.asType(.float32)).max()
-            eval(peak)
-            if peak.item(Float.self) > 0 {
-                throw BasaltError.invalidRequestStructure(
-                    details: "looped_qwen4: non-zero LoRA tensor '\(key)' is not supported; only zero-LoRA pure-recurrence adapters are supported"
-                )
-            }
-        }
-        let hasLoRAKeys = raw.keys.contains { $0.hasSuffix(".lora_a") || $0.hasSuffix(".a_t") }
-        if !hasLoRAKeys, config.loraRank > 0 || config.codaLoraRank > 0 {
-            throw BasaltError.invalidRequestStructure(
-                details: "looped_qwen4: config declares lora_rank > 0 without LoRA weights"
-            )
-        }
-    }
-
-    static func buildFromSidecar(config: Qwen4LoopBridgeConfig, raw: [String: MLXArray]) throws -> Qwen4LoopBridge {
+    static func buildFromSidecar(
+        config: Qwen4LoopBridgeConfig,
+        raw: [String: MLXArray],
+        loraHooks: [Qwen4LoopBridge.LoRAHookKey: Qwen4LoopBridge.LoRAHook] = [:]
+    ) throws -> Qwen4LoopBridge {
         var workspacePasses: [Int: Qwen4LoopBridge.WorkspacePass] = [:]
         for pass in 1 ..< max(1, config.numPasses) {
             let gs = try requireTensor(raw, key: "pass.\(pass).workspace_entry.gs_tanh").asType(.float32)
@@ -274,18 +268,25 @@ private enum LoopedQwen4Builder {
                 passes: layerPasses
             )
         }
-        return Qwen4LoopBridge(
-            config: config,
+        let entry = Qwen4LoopBridge.WorkspaceEntryWeights(
             normSWeight: materialized(try requireTensor(raw, key: "workspace_entry.norm_s.weight")),
             normAWeight: materialized(try requireTensor(raw, key: "workspace_entry.norm_a.weight")),
             entryAT: materialized(try requireTensor(raw, key: "workspace_entry.entry_a_t")),
-            entryBT: materialized(try requireTensor(raw, key: "workspace_entry.entry_b_t")),
+            entryBT: materialized(try requireTensor(raw, key: "workspace_entry.entry_b_t"))
+        )
+        return Qwen4LoopBridge(
+            config: config,
+            entry: entry,
             workspacePasses: workspacePasses,
             mixers: mixers
-        )
+        ).with(loraHooks: loraHooks)
     }
 
-    static func buildFromCheckpoint(config: Qwen4LoopBridgeConfig, raw: [String: MLXArray]) throws -> Qwen4LoopBridge {
+    static func buildFromCheckpoint(
+        config: Qwen4LoopBridgeConfig,
+        raw: [String: MLXArray],
+        loraHooks: [Qwen4LoopBridge.LoRAHookKey: Qwen4LoopBridge.LoRAHook] = [:]
+    ) throws -> Qwen4LoopBridge {
         let workspacePasses = try buildCheckpointWorkspacePasses(config: config, raw: raw)
         var mixers: [Int: Qwen4LoopBridge.MixerLayer] = [:]
         for lid in config.mixerLayers {
@@ -298,15 +299,18 @@ private enum LoopedQwen4Builder {
                 passes: layerPasses
             )
         }
-        return Qwen4LoopBridge(
-            config: config,
+        let entry = Qwen4LoopBridge.WorkspaceEntryWeights(
             normSWeight: materialized(try requireTensor(raw, key: "workspace_entry.norm_s.weight")),
             normAWeight: materialized(try requireTensor(raw, key: "workspace_entry.norm_a.weight")),
             entryAT: materialized(try requireTensor(raw, key: "workspace_entry.entry_a").transposed()),
-            entryBT: materialized(try requireTensor(raw, key: "workspace_entry.entry_b").transposed()),
+            entryBT: materialized(try requireTensor(raw, key: "workspace_entry.entry_b").transposed())
+        )
+        return Qwen4LoopBridge(
+            config: config,
+            entry: entry,
             workspacePasses: workspacePasses,
             mixers: mixers
-        )
+        ).with(loraHooks: loraHooks)
     }
 
     private static func buildSidecarMixerPasses(

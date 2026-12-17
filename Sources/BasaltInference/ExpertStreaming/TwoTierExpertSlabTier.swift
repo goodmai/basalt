@@ -66,9 +66,11 @@ struct TwoTierModuleSlabs: ~Copyable {
 
     mutating func fetch(
         experts: [Int],
-        descriptors: [Int32]
+        descriptors: [Int32],
+        layer: Int = 0,
+        peerOwnership: (any ExpertTierOwnershipQuery)? = nil
     ) throws(BasaltError) -> TwoTierExpertCacheCore.StepDecision {
-        guard let decision = cache.step(experts) else {
+        guard let decision = cache.step(experts, layer: layer, peerOwnership: peerOwnership) else {
             throw .inferenceError("two-tier expert slabs: requested \(experts.count) experts exceeds GPU slot capacity \(cache.gpuCapacity)")
         }
         if !ramBuffer.isEmpty {

@@ -72,6 +72,9 @@ public protocol ModelOrchestrating: Actor {
     func wakeModel() async throws(BasaltError) -> ModelSleepStatus
     func applyMemoryCap(bytes: Int64?, candidates: [CacheYieldCandidate]) async throws(BasaltError) -> MemoryCapStatus
     func memoryCapStatus() async -> MemoryCapStatus
+    func setElasticVRAM(reserveMiB: Int?, device: Int?) async throws(BasaltError) -> ElasticVRAMStatus
+    func beginVisionElasticBorrow(borrowMiB: Int?, nowNanos: UInt64) async throws(BasaltError) -> ElasticVRAMStatus
+    func tickVisionElasticIdle(nowNanos: UInt64) async throws(BasaltError) -> ElasticVRAMStatus?
 }
 
 extension ModelOrchestrating {
@@ -116,6 +119,25 @@ extension ModelOrchestrating {
             reclaimedBytes: 0,
             yieldPlan: nil
         )
+    }
+
+    public func setElasticVRAM(reserveMiB: Int?, device: Int?) async throws(BasaltError) -> ElasticVRAMStatus {
+        _ = device
+        return ElasticVRAMStatus(
+            status: "not loaded",
+            reserveMiB: reserveMiB,
+            note: "applied when the model loads"
+        )
+    }
+
+    public func beginVisionElasticBorrow(borrowMiB: Int?, nowNanos: UInt64) async throws(BasaltError) -> ElasticVRAMStatus {
+        _ = nowNanos
+        return try await setElasticVRAM(reserveMiB: borrowMiB ?? ElasticVRAMConfig.defaultVisionBorrowMiB, device: nil)
+    }
+
+    public func tickVisionElasticIdle(nowNanos: UInt64) async throws(BasaltError) -> ElasticVRAMStatus? {
+        _ = nowNanos
+        return nil
     }
 
     public func researchIfIdle<T: Sendable>(

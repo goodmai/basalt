@@ -7,6 +7,7 @@ extension ExpertStore {
         placement = ExpertPlacement(counts: counts, swapsPerStep: swapsPerStep)
         guard let profile else { return 0 }
         placement?.counts.seed(from: profile)
+        seedColdStartFrequencyPriors(from: profile)
         placement?.stats.profileLoaded = true
         let warmed = prewarm()
         placement?.stats.profileWarmed = warmed
@@ -77,7 +78,18 @@ extension ExpertStore {
         self.placement?.stats.steps += 1
         guard let placement, placement.swapsPerStep > 0 else { return }
         let resident = groups.map { modules[$0.entry].table.residents }
-        let swaps = placement.counts.swaps(resident: resident, pinned: [pinned], limit: placement.swapsPerStep)
+        let peerQuery = peerOwnershipQuery
+        let swaps = placement.counts.swaps(
+            resident: resident,
+            pinned: [pinned],
+            limit: placement.swapsPerStep,
+            excludingPeerOwned: peerQuery.map { query in
+                { group, expert in
+                    guard group >= 0, group < self.groups.count else { return false }
+                    return query.holds(layer: self.groups[group].layer, expert: expert)
+                }
+            }
+        )
         var batches = [[ExpertReader.Request]](repeating: [], count: groups.count)
         var done = 0
         for swap in swaps {

@@ -1,0 +1,208 @@
+import BasaltCore
+import Foundation
+import MLX
+import MLXLMCommon
+import MLXNN
+
+extension Qwen4ExpTextModel {
+    @TaskLocal static var loopPrefillPassOverride: Int? = nil
+
+    static func withLoopPrefillPasses<R>(_ passes: Int?, operation: () throws -> R) rethrows -> R {
+        try $loopPrefillPassOverride.withValue(passes, operation: operation)
+    }
+
+    func preparePLEChunkPrefetchPipeline(
+        nextTokens: MLXArray,
+        historyByLayer: inout [Int: [Int64]]
+    ) {
+        let flat = nextTokens.flattened().asType(.int64)
+        eval(flat)
+        let ids = flat.asArray(Int64.self)
+        guard !ids.isEmpty else { return }
+        for (idx, layer) in layers.enumerated() {
+            guard let engram = layer.ple as? Qwen4MoePLEBlock,
+                  engram.hasAttachedRowStore else { continue }
+            let prev = historyByLayer[idx] ?? []
+            historyByLayer[idx] = engram.pleEmbedding.startNextChunkPrefetch(tokens: ids, previousHistory: prev)
+        }
+    }
+}
+
+extension Qwen4ExpDecoderLayer {
+    func applyPLE(_ hyperStates: MLXArray, tokenIds: MLXArray?, dtype: DType, cache: KVCache?) -> MLXArray {
+        if let engramPLE = ple as? Qwen4MoePLEBlock, let tokenIds {
+            prepareSingleOrPrefillCheckpoint(steps: hyperStates.dim(1), cache: cache)
+            return hyperStates + engramPLE(hyperStates, tokenIds: tokenIds, cache: cache)
+        }
+        if let legacyPLE = ple as? Qwen4ExpPLEBlock, let tokenIds {
+            let pleHistory = (cache as? any Qwen4PLEHistoryCache)?.pleHistory
+            let previousTokens = legacyPLE.hasAttachedRowStore ? (pleHistory?.rows ?? []) : []
+            let gpuHistory = legacyPLE.hasAttachedRowStore ? nil : pleHistory?.gpuHistoryArray()
+            let pleOut = legacyPLE(tokenIds, previousTokens: previousTokens, gpuHistory: gpuHistory, dtype: dtype)
+            return hyperStates + MLX.tiled(pleOut, repetitions: [1, 1, hcCount])
+        }
+        return hyperStates
+    }
+
+    func applyMLP(_ afterAttn: MLXArray, probe: (any ForwardProbe)?) -> MLXArray {
+        let mlpMix = mlpHyperConnection.mixRawInjection(afterAttn)
+        let mlpOut = Qwen4ForwardProbe.forwardMLP(mlp, input: mlpMix.mixed, layerIdx: layerIdx, probe: probe)
+        return Qwen4GatedResidual.combineRaw(
+            hyperInput: afterAttn,
+            sublayerOutput: mlpOut,
+            rawInjection: mlpMix.rawInjection!,
+            hcCount: hcCount
+        )
+    }
+
+    func forwardMultiStepEngramVectorized(
+        _ hyperStates: MLXArray,
+        engramPLE: Qwen4MoePLEBlock,
+        tokenIds: MLXArray,
+        linearAttn: Qwen4GatedDeltaNet,
+        gdnCache: Qwen4GDNCache,
+        probe: (any ForwardProbe)?
+    ) -> MLXArray {
+        let steps = hyperStates.dim(1)
+        let savedConv = gdnCache[2]
+        let savedNgram = gdnCache[3]
+        gdnCache.resetCheckpoints(savingCurrent: true)
+        let hWithPLE = engramPLE.forwardWindow(
+            hyperStates, tokenIds: tokenIds, cache: gdnCache, residual: hyperStates
+        )
+        let endConv = gdnCache[2]
+        let endNgram = gdnCache[3]
+        gdnCache[2] = savedConv
+        gdnCache[3] = savedNgram
+        gdnCache.resetCheckpoints(savingCurrent: true)
+        var afterAttnPieces: [MLXArray] = []
+        afterAttnPieces.reserveCapacity(steps)
+        for idx in 0 ..< steps {
+            let hSlice = hWithPLE[0..., idx ..< (idx + 1), 0...]
+            let attnMix = attnHyperConnection.mix(hSlice)
+            let attnOut = linearAttn.forwardStep(attnMix.mixed, cache: gdnCache, mask: nil, useKernel: nil)
+            afterAttnPieces.append(
+                Qwen4GatedResidual.combine(
+                    hyperInput: hSlice,
+                    sublayerOutput: attnOut,
+                    injectionWeights: attnMix.injectionWeights!
+                )
+            )
+            if idx == steps - 1 {
+                gdnCache[2] = endConv
+                gdnCache[3] = endNgram
+            }
+            gdnCache.pushCheckpoint()
+        }
+        let afterAttn = concatenated(afterAttnPieces, axis: 1)
+        let mlpMix = mlpHyperConnection.mixRawInjection(afterAttn)
+        let mlpOut = Qwen4ForwardProbe.forwardMLP(mlp, input: mlpMix.mixed, layerIdx: layerIdx, probe: probe)
+        return Qwen4GatedResidual.combineRaw(
+            hyperInput: afterAttn,
+            sublayerOutput: mlpOut,
+            rawInjection: mlpMix.rawInjection!,
+            hcCount: hcCount
+        )
+    }
+}
+
+extension Qwen4ExpModel {
+    private func buildPrefillChunkRanges(
+        total: Int,
+        stepSize: Int,
+        reserved: Int,
+        tailTokens: Int,
+        tailStart: Int
+    ) -> [Range<Int>] {
+        if total <= stepSize {
+            return (tailTokens > 0 && tailStart > 0 && tailStart < total - 1) ? [0 ..< tailStart] : []
+        }
+        var ranges: [Range<Int>] = []
+        var cursor = 0
+        while total - cursor > reserved {
+            let nextEnd = min(cursor + stepSize, total - reserved)
+            if tailTokens > 0, cursor < tailStart, nextEnd > tailStart {
+                ranges.append(cursor ..< tailStart)
+                ranges.append(tailStart ..< nextEnd)
+            } else {
+                ranges.append(cursor ..< nextEnd)
+            }
+            cursor = nextEnd
+        }
+        return ranges
+    }
+
+    func runChunkedPrefillWave8(
+        flatTokens: MLXArray,
+        flatMask: MLXArray?,
+        singleRow: Bool,
+        total: Int,
+        cache: [any KVCache],
+        prefill: PrefillParameters
+    ) throws -> Int {
+        let stepSize = prefill.resolvedStepSize()
+        let activeCache = cache.isEmpty ? nil : cache
+        let tailTokens = model.loopBridge.flatMap { $0.config.numPasses > 1 ? $0.config.prefillTailTokens : nil } ?? 0
+        let tailStart = (tailTokens > 0 && total > tailTokens) ? (total - tailTokens) : total
+        let reserved = prefill.chunking == .remainder ? stepSize : 1
+        let ranges = buildPrefillChunkRanges(
+            total: total, stepSize: stepSize, reserved: reserved, tailTokens: tailTokens, tailStart: tailStart
+        )
+        guard !ranges.isEmpty else { return 0 }
+        var cloned = false
+        var pleHistoryByLayer: [Int: [Int64]] = [:]
+        var processed = 0
+        for (idx, range) in ranges.enumerated() {
+            let isT1Prefix = tailTokens > 0 && range.upperBound <= tailStart
+            if !isT1Prefix && !cloned && tailTokens > 0 && total > tailTokens, let bridge = model.loopBridge {
+                model.clonePass0State(bridge: bridge, cache: activeCache)
+                cloned = true
+            }
+            let chunkSlice = PrefillChunkSlice(
+                range: range,
+                nextRange: idx + 1 < ranges.count ? ranges[idx + 1] : nil,
+                flatTokens: flatTokens,
+                flatMask: flatMask,
+                singleRow: singleRow,
+                isT1Prefix: isT1Prefix
+            )
+            processPrefillChunk(chunkSlice, activeCache: activeCache, cache: cache, pleHistoryByLayer: &pleHistoryByLayer)
+            processed = range.upperBound
+            prefill.progress?(processed, total)
+        }
+        if tailTokens > 0, total > tailTokens, !cloned, processed >= tailStart, let bridge = model.loopBridge {
+            model.clonePass0State(bridge: bridge, cache: activeCache)
+        }
+        return processed
+    }
+
+    private struct PrefillChunkSlice {
+        let range: Range<Int>
+        let nextRange: Range<Int>?
+        let flatTokens: MLXArray
+        let flatMask: MLXArray?
+        let singleRow: Bool
+        let isT1Prefix: Bool
+    }
+
+    private func processPrefillChunk(
+        _ slice: PrefillChunkSlice,
+        activeCache: [any KVCache]?,
+        cache: [any KVCache],
+        pleHistoryByLayer: inout [Int: [Int64]]
+    ) {
+        let chunk = Qwen4Model.slicedTextInput(
+            tokens: slice.flatTokens, mask: slice.flatMask, singleRow: slice.singleRow, range: slice.range
+        ).batchedForForward
+        _ = Qwen4ExpTextModel.withLoopPrefillPasses(slice.isT1Prefix ? 1 : nil) {
+            model(chunk.tokens, cache: activeCache, probe: currentBasaltForwardProbe)
+        }
+        asyncEval(cache)
+        if let nextRange = slice.nextRange, slice.singleRow {
+            let nextChunk = Qwen4Model.slicedTextInput(
+                tokens: slice.flatTokens, mask: slice.flatMask, singleRow: slice.singleRow, range: nextRange
+            ).batchedForForward
+            model.preparePLEChunkPrefetchPipeline(nextTokens: nextChunk.tokens, historyByLayer: &pleHistoryByLayer)
+        }
+    }
+}

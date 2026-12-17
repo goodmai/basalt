@@ -33,6 +33,8 @@ package struct RESTServer: Sendable {
     private(set) var tokenizeOps = TokenizeOperations.utf8ScalarFallback()
     private(set) var adminLibrary: AdminLibraryController?
     private(set) var solverChessProvider: (any SolverChessServiceProvider)?
+    private(set) var toolMediaCache = ToolMediaCache(rootDirectory: FileManager.default.temporaryDirectory.appendingPathComponent("basalt-tool-media"))
+    private(set) var telemetryV1Buffer = TelemetryV1EventBuffer()
 
     let shutdownDeadline: Duration
     let handleSignals: Bool
@@ -125,7 +127,7 @@ package struct RESTServer: Sendable {
     }
 
     private var hasAuth: Bool {
-        !(config.apiKey ?? "").isEmpty || !config.virtualKeys.isEmpty
+        !(config.apiKey ?? "").isEmpty || !config.virtualKeys.isEmpty || !(config.telemetryKey ?? "").isEmpty
     }
 
     private func logStartup() {
@@ -177,6 +179,8 @@ extension RESTServer {
         addGenerationRoutes(to: router.group("/v1"), defaultId: defaultId, registry: registry, readModel: readModel)
         addDocumentationRoutes(to: router)
         addWebAdminRoutes(to: router, readModel: readModel, adminLibrary: adminLibrary)
+        addToolMediaRoutes(to: router, cache: toolMediaCache)
+        addTelemetryV1Route(to: router.group("/v1"), buffer: telemetryV1Buffer)
         return router
     }
 
@@ -188,7 +192,8 @@ extension RESTServer {
             router.add(middleware: APIKeyAuthenticator(
                 apiKey: config.apiKey ?? "",
                 virtualKeys: config.virtualKeys,
-                strictHealthOnly: config.strictNonHealthAuth
+                strictHealthOnly: config.strictNonHealthAuth,
+                telemetryKey: config.telemetryKey
             ))
         }
         if let limit = config.rateLimitPerMinute {

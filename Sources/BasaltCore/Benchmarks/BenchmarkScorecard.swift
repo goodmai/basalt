@@ -26,6 +26,8 @@ public struct BenchmarkScorecard: Sendable, Equatable, Codable {
     public var totalCompletionTokens: Int
     public var totalCostUSD: Double
     public var passed: Bool
+    public var conformanceStatus: String?
+    public var missingPointers: [String: String]?
 
     public init(
         metrics: [String: Double] = [:], gates: [BenchmarkGateResult] = [],
@@ -39,6 +41,8 @@ public struct BenchmarkScorecard: Sendable, Equatable, Codable {
         self.totalCompletionTokens = 0
         self.totalCostUSD = 0
         self.passed = passed
+        self.conformanceStatus = nil
+        self.missingPointers = nil
     }
 
     enum CodingKeys: String, CodingKey {
@@ -49,6 +53,8 @@ public struct BenchmarkScorecard: Sendable, Equatable, Codable {
         case totalCompletionTokens = "total_completion_tokens"
         case totalCostUSD = "total_cost_usd"
         case passed
+        case conformanceStatus = "conformance_status"
+        case missingPointers = "missing"
     }
 
     public static func evaluate(

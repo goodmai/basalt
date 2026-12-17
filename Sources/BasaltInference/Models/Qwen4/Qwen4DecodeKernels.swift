@@ -87,7 +87,8 @@ package enum Qwen4DecodeKernels {
         else { return nil }
         let k = gate.dim(-1)
         let n = packed.weight.dim(0)
-        guard k == 512, packed.weight.dim(1) == 64, packed.scales.dim(1) == 8 else { return nil }
+        guard k >= 64, k <= 1024, k.isMultiple(of: 64),
+              packed.weight.dim(1) == k / 8, packed.scales.dim(1) == k / 64 else { return nil }
         let numTGs = (n + 15) / 16
         let out = qwen4SiluWHTQMV4512Kernel(
             [gate.reshaped(k), up.reshaped(k), preScale.reshaped(k), packed.weight, packed.scales, biases],
@@ -157,8 +158,9 @@ package enum Qwen4DecodeKernels {
         let topK = inp.routing.slotIndices.size
         let k = inp.xGate.dim(-1)
         let n = inp.packed.weight.dim(1)
-        guard k == 512, topK > 0, inp.xGate.size == topK * k, inp.xUp.size == topK * k,
-              inp.packed.weight.dim(2) == 48, inp.packed.scales.dim(2) == 8
+        guard k >= 64, k <= 1024, k.isMultiple(of: 64),
+              topK > 0, inp.xGate.size == topK * k, inp.xUp.size == topK * k,
+              inp.packed.weight.dim(2) == (k * 3) / 32, inp.packed.scales.dim(2) == k / 64
         else { return nil }
         let hasShared = inp.shared != nil && inp.shared!.output.size == n
         let hasGate = hasShared && inp.shared?.gate != nil && inp.shared!.gate!.size == 1

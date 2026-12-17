@@ -347,7 +347,10 @@ extension MLXInferenceEngine {
             jumpForward: jumpForward,
             routesExperts: expertRouting,
             wscArchive: wscArchive,
-            warmsWSCTier1OnCommit: wscArchive != nil)
+            warmsWSCTier1OnCommit: wscArchive != nil,
+            lookupChain: configuration.lookupChain,
+            draftPolicyMargin: configuration.draftPolicyMargin,
+            draftCostsPath: configuration.draftCostsPath)
         (options.kvZones, options.kvHeadMask, options.questTopK, options.kvPrecision) = (plan.kvZones, plan.kvHeadMask, plan.questTopK, plan.kvPrecision)
         (options.attentionBackend, options.mobaTopK, options.nsaWindow) = (plan.attentionBackend, plan.mobaTopK, plan.nsaWindow)
         (options.kEqVRow, options.gaugeRoPE, options.gaugeRoPECodecs, options.tucker3dCodecs) = (
@@ -397,10 +400,20 @@ extension MLXInferenceEngine {
             logger.warn(warning)
         }
         return try await container.performEvaluating(nonSendable: (input, prompt)) { context, values in
-            var launch = try Self.launch(input: values.0, prompt: values.1, options: options, context: context)
-            launch.reasoningConfig = context.configuration.reasoningConfig
-            return launch
+            try Qwen4LoopRequestContext.withRequest(options.loopRequest) {
+                var launch = try Self.launch(input: values.0, prompt: values.1, options: options, context: context)
+                launch.reasoningConfig = context.configuration.reasoningConfig
+                return launch
+            }
         }
+    }
+
+    func resolvedPlanSettings(for request: GenerationRequest) -> GenerationPlan.Settings {
+        var settings = planSettings
+        if let req = request.loopRequest {
+            settings.loopCacheTag = configuration.loopCacheTag(for: req)
+        }
+        return settings
     }
 
     var planSettings: GenerationPlan.Settings {
@@ -427,7 +440,9 @@ extension MLXInferenceEngine {
             reasoningEffortSteering: modelFacts.reasoningEffortSteering,
             defaultReasoningEffort: configuration.reasoningEffort,
             ropeLabel: modelFacts.ropeStatus.ropeLabel,
-            usesTucker3DKV: !modelFacts.tucker3dCodecs.isEmpty)
+            usesTucker3DKV: !modelFacts.tucker3dCodecs.isEmpty,
+            lookupChain: configuration.lookupChain,
+            loopCacheTag: configuration.loopCacheTag)
     }
 }
 

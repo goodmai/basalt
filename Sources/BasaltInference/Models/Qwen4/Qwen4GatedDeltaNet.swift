@@ -16,6 +16,7 @@ public final class Qwen4GDNCache: KVCache, Qwen4PLEHistoryCache {
     package var pleHistory = Qwen4PLETokenHistory()
     package var suppressMultiStepCheckpoints = false
     package var verifyWindow: Qwen4GDNVerifyWindow?
+    package var loopPhaseTracker: LoopThinkingPhaseTracker? = nil
     public var offset: Int = 0
     public var maxSize: Int? { nil }
 
@@ -68,6 +69,7 @@ public final class Qwen4GDNCache: KVCache, Qwen4PLEHistoryCache {
         slots = restored.slots
         offset = restored.offset
         pleHistory.trim(n)
+        loopPhaseTracker?.rewind(to: offset)
         return n
     }
 
@@ -124,6 +126,7 @@ public final class Qwen4GDNCache: KVCache, Qwen4PLEHistoryCache {
         copied.offset = offset
         copied.pleHistory = pleHistory
         copied.verifyWindow = verifyWindow
+        copied.loopPhaseTracker = loopPhaseTracker
         return copied
     }
 }

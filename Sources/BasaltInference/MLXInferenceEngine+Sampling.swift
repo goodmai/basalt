@@ -38,9 +38,10 @@ extension MLXInferenceEngine {
         let effectiveSeed = request.seed ?? configuration.seed
         params.seed = effectiveSeed
 
-        let components = BaseSamplingStages(request: request, breakers: breakers).map { stages in
+        let baseComponents = BaseSamplingStages(request: request, breakers: breakers).map { stages in
             GenerationComponents(logitProcessorFactory: { stages.build() })
         } ?? GenerationComponents()
+        let components = applyingLogitBias(request, to: baseComponents)
 
         var exclusion: (@Sendable () -> ExcludeTopChoices)?
         if let probability = request.xtcProbability.map(Float.init), probability > 0, temperature > 0 {
