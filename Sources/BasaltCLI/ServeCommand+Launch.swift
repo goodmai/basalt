@@ -98,7 +98,7 @@ extension ServeCommand {
         var configuration = EngineConfiguration.standard
         sampling.configure(&configuration)
         promptCache.configure(&configuration)
-        speculative.configure(&configuration)
+        speculative.configure(&configuration, dflash: experimental.dflash)
         try clusteredHead.configure(&configuration)
         controlTokens.configure(&configuration)
         (configuration.kvPrecision, configuration.kvZones) = (kvCache.bits?.fixedPrecision, kvCache.zones)

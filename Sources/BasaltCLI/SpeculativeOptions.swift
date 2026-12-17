@@ -1,7 +1,33 @@
 import ArgumentParser
 import BasaltInference
 
+extension SpeculativePolicy: ExpressibleByArgument {}
+
 struct SpeculativeOptions: ParsableArguments {
+    @Option(
+        name: .customLong("speculative"),
+        help: "Default speculative decoding policy for serving and chat: auto (default: auto-load MTP/DFlash sidecars when present and fit RAM, otherwise prompt-lookup + token recycling where supported), always, or off"
+    )
+    var speculative: SpeculativePolicy = .auto
+
+    @Flag(
+        name: .customLong("no-speculative"),
+        help: "Disable automatic MTP/DFlash and prompt-lookup speculative decoding"
+    )
+    var noSpeculative = false
+
+    @Flag(
+        name: .customLong("no-mtp"),
+        help: "Disable automatic MTP and DFlash drafter loading while leaving prompt lookup configurable"
+    )
+    var noMtp = false
+
+    @Flag(
+        name: .customLong("no-speculative-lookup"),
+        help: "Disable automatic prompt-lookup and token-recycling drafting"
+    )
+    var noSpeculativeLookup = false
+
     @Flag(
         name: .customLong("speculative-lookup"),
         help: "Draft up to 16 tokens per step by matching the last 3-5 tokens against the prompt and output, verified in one forward pass (faster when the answer copies its context, slower on free prose; greedy output can differ at floating-point near-ties; attention-only models and dense recurrent hybrids such as Qwen3.5 or Nemotron-H, without --kv-bits)"
@@ -50,15 +76,40 @@ struct SpeculativeOptions: ParsableArguments {
     )
     var grammarJumpForward = false
 
-    mutating func validate() throws {
+    func validate() throws {
         if let experts = mtpDraftExperts, experts < 1 {
             throw ValidationError("--experimental-mtp-draft-experts must be at least 1")
         }
+        if noSpeculative && (mtp || speculativeLookup || speculativeRecycling) {
+            throw ValidationError("--no-speculative cannot be combined with --mtp, --speculative-lookup or --speculative-recycling")
+        }
+        if noMtp && mtp {
+            throw ValidationError("--no-mtp cannot be combined with --mtp")
+        }
+        if noSpeculativeLookup && speculativeLookup {
+            throw ValidationError("--no-speculative-lookup cannot be combined with --speculative-lookup")
+        }
+        if speculative == .off && (mtp || speculativeLookup || speculativeRecycling) {
+            throw ValidationError("--speculative off cannot be combined with --mtp, --speculative-lookup or --speculative-recycling")
+        }
     }
 
-    func configure(_ configuration: inout EngineConfiguration) {
-        (configuration.speculativeLookup, configuration.speculativeRecycling) = (speculativeLookup, speculativeRecycling)
-        (configuration.mtp, configuration.mtpBlockSize, configuration.mtpDraftHead) = (mtp, mtpBlock, mtpDraftHead)
+    func configure(_ configuration: inout EngineConfiguration, dflash: Bool = false) {
+        let policy: SpeculativePolicy = noSpeculative ? .off : speculative
+        let lookupDisabled = noSpeculative || noSpeculativeLookup
+        let mtpDisabled = noSpeculative || noMtp
+        configuration.speculativePolicy = policy
+        configuration.disableSpeculativeLookup = lookupDisabled
+        configuration.disableMTP = mtpDisabled
+        if policy == .always {
+            configuration.speculativeLookup = !lookupDisabled
+            configuration.speculativeRecycling = !lookupDisabled
+            configuration.mtp = !mtpDisabled
+            configuration.dflash = !mtpDisabled
+        } else {
+            (configuration.speculativeLookup, configuration.speculativeRecycling) = (speculativeLookup, speculativeRecycling)
+            (configuration.mtp, configuration.dflash, configuration.mtpBlockSize, configuration.mtpDraftHead) = (mtp || dflash, dflash, mtpBlock, mtpDraftHead)
+        }
         configuration.mtpDraftExperts = mtpDraftExperts
         configuration.mtpModel = mtpModel
         configuration.grammarJumpForward = grammarJumpForward

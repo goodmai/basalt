@@ -75,7 +75,7 @@ struct ExpertStreamingOptions: ParsableArguments {
     var noWireArena = false
 
     var setting: ExpertStreaming? {
-        let resolvedPolicy = evictionPolicy.flatMap { ExpertEvictionPolicy(rawValue: $0.lowercased()) } ?? .frequencyDecayLRU
+        let resolvedPolicy = evictionPolicy.flatMap { ExpertEvictionPolicy(rawValue: $0.lowercased()) } ?? .s3fifo
         let steering = ExpertRouteSteering(
             routePrior: routePrior ?? 0,
             routeMargin: routeMargin,

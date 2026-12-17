@@ -137,6 +137,7 @@ public final class Qwen4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAM
     public let vocabularySize: Int
     public let kvHeads: [Int]
     public let configuration: Qwen4Configuration
+    package var dflashTargetLayerIds: [Int]? = nil
 
     @ModuleInfo(key: "model") public var model: Qwen4TextModel
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
@@ -173,6 +174,25 @@ public final class Qwen4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAM
         projectLogits(model(inputs, cache: cache, probe: nil, useKernel: useKernel))
     }
 
+    public func callAsFunction(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?) -> LMOutput {
+        let ids = input.tokens.ndim == 1 ? input.tokens[.newAxis] : input.tokens
+        let emitMTP = state?[mtpEmitFlagKey] ?? false
+        let targetIds = emitMTP ? (dflashTargetLayerIds ?? []) : []
+        let auxProbe = targetIds.isEmpty ? nil : DFlash2AuxHiddenProbe(targetLayerIds: targetIds, targetHiddenSize: configuration.hiddenSize)
+        let activeProbe: (any ForwardProbe)? = auxProbe ?? currentBasaltForwardProbe
+        let hidden = model(ids, cache: cache, probe: activeProbe)
+        let logits = projectLogits(hidden)
+        guard emitMTP else { return LMOutput(logits: logits, state: state) }
+        var outState = state ?? LMOutput.State()
+        outState[mtpLastHiddenStatesKey] = auxProbe?.fusedAuxHidden(
+            fallbackHiddenSize: configuration.hiddenSize, batch: ids.dim(0), seqLen: ids.dim(-1)
+        ) ?? hidden
+        outState[mtpSharedKVStatesKey] = [:]
+        outState[mtpSharedKVOffsetsKey] = [:]
+        outState[mtpSharedKVSourceIndicesKey] = [:]
+        return LMOutput(logits: logits, state: outState)
+    }
+
     package func projectLogits(_ hidden: MLXArray) -> MLXArray {
         if let lmHead {
             return lmHead(hidden)
@@ -183,7 +203,7 @@ public final class Qwen4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAM
     public func newCache(parameters _: GenerateParameters?) throws -> [any KVCache] {
         model.layers.map { layer in
             if layer.isLinear {
-                return MambaCache()
+                return dflashTargetLayerIds == nil ? MambaCache() : Qwen4GDNCache()
             }
             return Qwen4QSACache(compressRatio: configuration.indexerCompressRatio)
         }
@@ -297,5 +317,11 @@ extension MLXInferenceEngine {
             let config = try JSONDecoder.json5().decode(Qwen4Configuration.self, from: data).validated()
             return config.visionConfig != nil ? Qwen4VLModel(config) : Qwen4Model(config)
         }
+    }
+}
+
+extension Qwen4Model: SpeculativeCacheRewindModel {
+    public var maximumNativeTargetCacheRewind: Int {
+        dflashTargetLayerIds == nil ? 0 : min(Qwen4GDNCache.maximumRewind, Qwen4QSACache.maximumRewind)
     }
 }

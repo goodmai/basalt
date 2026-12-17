@@ -343,7 +343,7 @@ extension MLXInferenceEngine {
         let wscArchive = wscRuntime.archive
         options.lookup = LookupOptions(
             speculative: plan.speculativeLookup,
-            recycling: configuration.speculativeRecycling,
+            recycling: configuration.effectiveSpeculativeRecycling,
             jumpForward: jumpForward,
             routesExperts: expertRouting,
             wscArchive: wscArchive,
@@ -412,6 +412,9 @@ extension MLXInferenceEngine {
             attentionBackend: questApplies ? configuration.attentionBackend : .standard, mobaTopK: configuration.mobaTopK,
             nsaWindow: configuration.nsaWindow,
             speculativeLookup: configuration.speculativeLookup,
+            autoSpeculative: configuration.allowsAutoSpeculative,
+            disableSpeculativeLookup: configuration.disableSpeculativeLookup,
+            disableMTP: configuration.disableMTP,
             capabilities: modelFacts.capabilities, adapter: adapterNamespace,
             sharedALoRAKV: configuration.peftKVCoDesign.sharedALoRAKV,
             sharedALoRAApprox: configuration.peftKVCoDesign.sharedALoRAApprox,

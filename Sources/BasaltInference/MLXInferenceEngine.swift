@@ -348,7 +348,8 @@ extension MLXInferenceEngine {
             penalized: penalizes(request), blendAvailable: cacheBlend != nil,
             sharedAKVAvailable: modelFacts.adapter != nil && activeServedAdapter?.sharedALoRA != nil,
             modelIsHybrid: modelIsHybrid, modelHasRecurrentState: modelHasRecurrentState,
-            quantizedKVStart: configuration.quantizedKVStart))
+            quantizedKVStart: configuration.quantizedKVStart,
+            latentReasoning: request.latentReasoning?.enabled == true))
     }
 
     func startLaunch(

@@ -15,7 +15,7 @@ public struct ExpertStreaming: Sendable, Equatable {
         ngramRowCacheBytes: ByteCount? = nil,
         residentFraction: Double? = nil,
         ramTierBytes: ByteCount? = nil,
-        evictionPolicy: ExpertEvictionPolicy = .frequencyDecayLRU
+        evictionPolicy: ExpertEvictionPolicy = .s3fifo
     ) {
         self.cacheBytes = cacheBytes
         self.wireArena = wireArena

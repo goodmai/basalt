@@ -41,6 +41,8 @@ struct ChatCommand: AsyncParsableCommand {
 
     @OptionGroup var controlTokens: ControlTokenOptions
 
+    @OptionGroup var speculative: SpeculativeOptions
+
     @Flag(name: .long, help: "Display release notes and exit")
     var changelog: Bool = false
 
@@ -61,6 +63,7 @@ struct ChatCommand: AsyncParsableCommand {
 
     func validate() throws {
         try KVCacheOptions.validateRopeYarn(ropeYarn)
+        try speculative.validate()
         try promptCacheDisk.validate(sessionLog: sessionLog)
         if latentReasoning {
             _ = try LatentReasoningConfig(
@@ -132,6 +135,7 @@ struct ChatCommand: AsyncParsableCommand {
         var configuration = EngineConfiguration.standard
         configuration.ropeYarn = ropeYarn
         controlTokens.configure(&configuration)
+        speculative.configure(&configuration)
         let engine = MLXInferenceEngine(configuration, promptCacheDisk: try promptCacheDisk.store())
         let orchestrator = ModelOrchestratorActor(engine: engine, maxTokens: Self.orchestratorMaxTokens(for: maxTokens), sessionLog: writer)
 

@@ -34,6 +34,9 @@ struct GenerationPlan: Equatable, Sendable {
         var mobaTopK = 8
         var nsaWindow = 256
         var speculativeLookup = false
+        var autoSpeculative = false
+        var disableSpeculativeLookup = false
+        var disableMTP = false
         var capabilities = ModelCapabilities.unrestricted
         var adapter: String?
         var adapterSHA: String?
@@ -68,6 +71,7 @@ struct GenerationPlan: Equatable, Sendable {
         var modelIsHybrid: Bool?
         var modelHasRecurrentState: Bool?
         var quantizedKVStart = 0
+        var latentReasoning = false
     }
 
     var kvZones: KVZones?
@@ -126,12 +130,36 @@ struct GenerationPlan: Equatable, Sendable {
     private static func applySpeculative(
         to plan: inout GenerationPlan, _ request: GenerationRequest, precision: KVPrecision?, _ settings: Settings, _ facts: Facts
     ) {
-        let standardTokens = !facts.carriesMoreThanTokens && !settings.adapterUsesCoDesignRuntime
-        let capabilities = settings.capabilities
-        plan.speculativeLookup = standardTokens && capabilities.allows(.speculativeLookup) && (request.speculativeLookup ?? settings.speculativeLookup)
-        plan.drafts = standardTokens && capabilities.allows(.mtp) && drafts(plan, request, precision: precision, settings: settings, facts)
+        let standardTokens = isStandardTokenGeneration(settings: settings, facts: facts)
+        let explicitLookup = request.speculativeLookup ?? settings.speculativeLookup
+        let canAutoMTP = standardTokens && settings.capabilities.allows(.mtp)
+            && drafts(plan, request, precision: precision, settings: settings, facts)
+        let allowAutoLookup = standardTokens && autoLookupEligible(plan, request, precision: precision, settings: settings)
+        plan.drafts = explicitLookup ? canAutoMTP : (!settings.disableMTP && canAutoMTP)
+        plan.speculativeLookup = explicitLookup
+            ? (standardTokens && settings.capabilities.allows(.speculativeLookup))
+            : (!plan.drafts && allowAutoLookup)
+        applyAnchorsAndBlend(to: &plan, standardTokens: standardTokens, settings: settings, facts: facts)
+    }
+
+    private static func applyAnchorsAndBlend(
+        to plan: inout GenerationPlan, standardTokens: Bool, settings: Settings, facts: Facts
+    ) {
         plan.findsAnchors = standardTokens && facts.namespace != nil && !plan.drafts && facts.modelHasRecurrentState == true
-        plan.blends = standardTokens && capabilities.allows(.cacheBlend) && facts.namespace != nil && facts.modelIsHybrid == false && facts.blendAvailable
+        plan.blends = standardTokens && facts.blendAvailable && facts.namespace != nil
+            && facts.modelIsHybrid == false && settings.capabilities.allows(.cacheBlend)
+    }
+
+    private static func isStandardTokenGeneration(settings: Settings, facts: Facts) -> Bool {
+        !facts.carriesMoreThanTokens && !settings.adapterUsesCoDesignRuntime && !facts.latentReasoning
+    }
+
+    private static func autoLookupEligible(
+        _ plan: GenerationPlan, _ request: GenerationRequest, precision: KVPrecision?, settings: Settings
+    ) -> Bool {
+        guard settings.autoSpeculative, !settings.disableSpeculativeLookup, request.speculativeLookup == nil else { return false }
+        guard precision == nil, plan.kvZones == nil, settings.questTopK == nil else { return false }
+        return settings.attentionBackend == .standard && settings.capabilities.allows(.speculativeLookup)
     }
 
     private static func applyCoDesign(

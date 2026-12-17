@@ -18,9 +18,13 @@ public struct EngineConfiguration: Sendable {
     public var minP: Float? = nil
     public var seed: UInt64? = nil
     public var cacheBlendRatio: Float? = nil
+    public var speculativePolicy: SpeculativePolicy = .off
+    public var disableSpeculativeLookup = false
+    public var disableMTP = false
     public var speculativeLookup = false
     public var speculativeRecycling = false
     public var mtp = false
+    public var dflash = false
     public var mtpBlockSize: Int?
     public var mtpDraftHead = false
     public var mtpDraftExperts: Int? = nil
@@ -62,10 +66,38 @@ public struct EngineConfiguration: Sendable {
     public var photonDecodeBoost: PHOTONDecodeBoostOptions = .disabled
 }
 
+public enum SpeculativePolicy: String, Sendable, CaseIterable, Codable {
+    case auto
+    case always
+    case off
+}
+
 extension EngineConfiguration {
     public static let standard = EngineConfiguration()
 
+    public static let served = EngineConfiguration(speculativePolicy: .auto)
+
     static let conversion = EngineConfiguration(promptCacheBytes: 0, disableExpertStreaming: true)
+
+    var allowsAutoSpeculative: Bool {
+        speculativePolicy != .off && batchSlots <= 1 && !dllm && !pagedKV && ringShards == nil
+    }
+
+    var allowsAutoMTP: Bool {
+        allowsAutoSpeculative && !disableMTP && kvPrecision == nil && kvZones == nil && !kvSharedRow && !kvUnrotatedKey
+    }
+
+    var mtpRequested: Bool {
+        mtp || dflash || allowsAutoMTP
+    }
+
+    var dflashRequested: Bool {
+        dflash || allowsAutoMTP
+    }
+
+    var effectiveSpeculativeRecycling: Bool {
+        speculativeRecycling || (allowsAutoSpeculative && !disableSpeculativeLookup)
+    }
 
     var normalized: EngineConfiguration {
         var configuration = self

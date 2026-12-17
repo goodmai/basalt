@@ -103,6 +103,7 @@ public final class Inkling2Model: Module, LLMModel, LoRAModel, BasaltProbableMod
 
     public let vocabularySize: Int
     let config: Inkling2Configuration
+    package var dflashTargetLayerIds: [Int]? = nil
     @ModuleInfo(key: "model") var model: Inkling2Inner
     @ModuleInfo(key: "lm_head") var lmHead: Linear
 
@@ -141,7 +142,7 @@ public final class Inkling2Model: Module, LLMModel, LoRAModel, BasaltProbableMod
     }
 
     func draftFeatures(_ tokens: MLXArray, cache: [KVCache]?) -> (hidden: MLXArray, features: MLXArray) {
-        let taps = Set(config.draftTaps ?? [config.visitOrder.count])
+        let taps = Set(dflashTargetLayerIds ?? config.draftTaps ?? [config.visitOrder.count])
         let length = tokens.dim(-1)
         let chunkSize = min(Self.draftChunk, prefillStepCap(keys: (cache?.first?.offset ?? 0) + length) ?? Self.draftChunk)
         guard length > chunkSize else {

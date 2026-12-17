@@ -263,3 +263,21 @@ public final class Qwen4ExpMTPDraftModel: Module, StatefulMTPDrafterModel {
         return sampler.sample(logits: logits).reshaped(1, 1)
     }
 }
+
+extension Qwen4ExpModel: SpeculativeCacheRewindModel {
+    public var maximumNativeTargetCacheRewind: Int {
+        min(Qwen4GDNCache.maximumRewind, Qwen4QSACache.maximumRewind)
+    }
+}
+
+extension Qwen4PLEHost {
+    var hasAttachedNGramRowStore: Bool {
+        if let textHost = self as? Qwen4ExpModel {
+            return textHost.model.hasAttachedNGramRowStore
+        }
+        if let vlHost = self as? Qwen4MoeVLModel {
+            return vlHost.model.languageModel.hasAttachedNGramRowStore
+        }
+        return false
+    }
+}

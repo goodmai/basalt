@@ -422,6 +422,7 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Lo
     public let vocabularySize: Int
     public let kvHeads: [Int]
     public let configuration: Qwen4ExpConfiguration
+    package var dflashTargetLayerIds: [Int]? = nil
 
     @ModuleInfo(key: "model") public var model: Qwen4ExpTextModel
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
@@ -468,11 +469,18 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Lo
     }
 
     public func callAsFunction(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?) -> LMOutput {
-        let hidden = model(input.tokens, cache: cache, probe: currentBasaltForwardProbe)
+        let ids = input.tokens.ndim == 1 ? input.tokens[.newAxis] : input.tokens
+        let emitMTP = state?[mtpEmitFlagKey] ?? false
+        let targetIds = emitMTP ? (dflashTargetLayerIds ?? []) : []
+        let auxProbe = targetIds.isEmpty ? nil : DFlash2AuxHiddenProbe(targetLayerIds: targetIds, targetHiddenSize: configuration.base.hiddenSize)
+        let activeProbe: (any ForwardProbe)? = auxProbe ?? currentBasaltForwardProbe
+        let hidden = model(ids, cache: cache, probe: activeProbe)
         let logits = projectLogits(hidden)
-        guard state?[mtpEmitFlagKey] ?? false else { return LMOutput(logits: logits) }
+        guard emitMTP else { return LMOutput(logits: logits, state: state) }
         var outState = state ?? LMOutput.State()
-        outState[mtpLastHiddenStatesKey] = hidden
+        outState[mtpLastHiddenStatesKey] = auxProbe?.fusedAuxHidden(
+            fallbackHiddenSize: configuration.base.hiddenSize, batch: ids.dim(0), seqLen: ids.dim(-1)
+        ) ?? hidden
         outState[mtpSharedKVStatesKey] = [:]
         outState[mtpSharedKVOffsetsKey] = [:]
         outState[mtpSharedKVSourceIndicesKey] = [:]
@@ -576,23 +584,5 @@ extension Qwen4ExpModel: Qwen4LoopedBridgeHost {
             )
         }
         model.loopBridge = bridge
-    }
-}
-
-extension Qwen4ExpModel: SpeculativeCacheRewindModel {
-    public var maximumNativeTargetCacheRewind: Int {
-        min(Qwen4GDNCache.maximumRewind, Qwen4QSACache.maximumRewind)
-    }
-}
-
-extension Qwen4PLEHost {
-    var hasAttachedNGramRowStore: Bool {
-        if let textHost = self as? Qwen4ExpModel {
-            return textHost.model.hasAttachedNGramRowStore
-        }
-        if let vlHost = self as? Qwen4MoeVLModel {
-            return vlHost.model.languageModel.hasAttachedNGramRowStore
-        }
-        return false
     }
 }

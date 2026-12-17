@@ -137,7 +137,7 @@ extension MLXInferenceEngine {
     }
 
     func mtpAssistants(target directory: URL, modelPath: String, root: URL = ModelCache.root) -> [URL] {
-        guard configuration.mtp else { return [] }
+        guard configuration.mtpRequested else { return [] }
         let named = configuration.mtpModel
         guard let text = Gemma4AssistantDrafter.textConfiguration(at: directory) else {
             if let named {
@@ -152,7 +152,7 @@ extension MLXInferenceEngine {
     func mtpAssistantPlan(
         target directory: URL, source: URL, modelPath: String, root: URL = ModelCache.root, workingSet: ByteCount? = nil
     ) -> MTPAssistantPlan {
-        guard configuration.mtp else { return .plain }
+        guard configuration.mtpRequested else { return .plain }
         let candidates = mtpAssistants(target: directory, modelPath: modelPath, root: root)
         guard let text = Gemma4AssistantDrafter.textConfiguration(at: directory) else { return .plain }
         let explicitModel = configuration.mtpModel != nil
@@ -172,9 +172,18 @@ extension MLXInferenceEngine {
             explicitStreaming: configuration.expertStreaming,
             disableStreaming: configuration.disableExpertStreaming,
             environment: ProcessInfo.processInfo.environment,
-            perLayerTableOnDisk: perLayerTableOnDisk
+            perLayerTableOnDisk: perLayerTableOnDisk,
+            allowsFrontPassPrefetch: (explicitModel || !text.enableMoEBlock)
+                && (configuration.expertStreaming?.routingSteering.prefetchDepth ?? 2) >= 2
+                && budget >= ByteCount(24 << 30)
         ))
-        if let warning = admission.warning(modelPath: modelPath) { logger.warn(warning) }
+        if let warning = admission.warning(modelPath: modelPath) {
+            if configuration.mtp || configuration.dflash || explicitModel {
+                logger.warn(warning)
+            } else {
+                logger.debug(warning)
+            }
+        }
         return MTPAssistantPlan(
             assistants: admission.admitsDrafter ? candidates : [],
             reserveBytes: admission.reserveBytes,
@@ -185,8 +194,8 @@ extension MLXInferenceEngine {
     func loadMTPDrafterIfEnabled(
         for loaded: ModelContainer, directory: URL, modelPath: String, capabilities: ModelCapabilities?, plan: MTPAssistantPlan
     ) async -> Bool {
-        guard configuration.mtp, !plan.skipDrafterLoad else {
-            if configuration.clusteredHead.enabled, !configuration.mtp {
+        guard configuration.mtpRequested, !plan.skipDrafterLoad else {
+            if configuration.clusteredHead.enabled, !configuration.mtpRequested {
                 recordSkippedClusteredHead(
                     reason: "--clustered-head-* requires --mtp speculative drafting at serve time; decoding stays dense",
                     epoch: modelEpoch
@@ -201,48 +210,58 @@ extension MLXInferenceEngine {
     func loadMTPDrafter(
         for loaded: ModelContainer, directory: URL, modelPath: String, capabilities: ModelCapabilities?, assistants: [URL]
     ) async -> Bool {
-        let logger = self.logger, speculativeLookup = configuration.speculativeLookup, draftHead = configuration.mtpDraftHead, draftExperts = configuration.mtpDraftExperts, named = configuration.mtpModel, clusteredHeadSpec = configuration.clusteredHead
+        let spec = configuration, logger = self.logger, epoch = modelEpoch
+        let explicitMTP = spec.mtp || spec.dflash || spec.speculativePolicy == .always || spec.mtpModel != nil
         guard capabilities?.allows(.mtp) == true else {
-            logger.warn("--mtp: \(modelPath) is not a model family with a verified MTP path; decoding stays plain")
+            let msg = "--mtp: \(modelPath) is not a model family with a verified MTP path; decoding stays plain"
+            if explicitMTP { logger.warn(msg) } else { logger.debug(msg) }
             return false
         }
-        let epoch = modelEpoch
         let attached = await useMTPDrafter(in: loaded) { context in
-            if context.model is Qwen4ExpModel, ExpertStreamingLoader.isStreamingModel(context.model) {
-                if ProcessInfo.processInfo.physicalMemory < 96 * 1_073_741_824 {
-                    logger.warn("--mtp is off while streaming \(modelPath) below 96 GB so RAM goes to the expert arena; decoding stays plain")
-                    return nil
-                }
-            }
-            if Gemma4AssistantDrafter.drafts(for: context.model), ExpertStreamingLoader.store(in: context.model) != nil {
-                if let warning = Gemma4AssistantAdmission.skipTargetStreamsExperts.warning(modelPath: modelPath) {
-                    logger.warn(warning)
-                }
-                return nil
-            }
-            do {
-                guard let found = try MTPSidecar.drafter(
-                    directory: directory, assistants: assistants, strict: named != nil, target: context.model, draftHead: draftHead, draftExperts: draftExperts) else {
-                    logger.warn(Gemma4AssistantDrafter.drafts(for: context.model)
-                        ? Gemma4AssistantDrafter.refusal(named: named, targetPath: modelPath, target: context.model)
-                        : "--mtp: \(modelPath) has no MTP head this build can use (a Qwen3.5-family, Qwen4Exp, AliceAI, Nemotron Lightning or Inkling 2 target plus mtp.safetensors or in-shard mtp.* tensors); decoding stays plain")
-                    return nil
-                }
-                let effectiveDrafter: any MTPDrafterModel = (context.model is Qwen4ExpModel && ExpertStreamingLoader.isStreamingModel(context.model))
-                    ? MTPSidecar.capped(found.drafter, maximumBlockSize: 3)
-                    : found.drafter
-                logger.info("MTP head loaded from \(found.source.path); requests without constraints, lookup or --kv-bits and prompts up to \(Self.mtpPromptLimit) tokens draft with it")
-                if speculativeLookup {
-                    logger.warn("--mtp with --speculative-lookup: lookup wins, so the MTP head drafts only for requests that set speculative_lookup to false")
-                }
-                return ClusteredOutputHeadRuntime.attachIfEnabled(
-                    to: effectiveDrafter, target: context.model, spec: clusteredHeadSpec, logger: logger)
-            } catch {
-                logger.warn("--mtp: the MTP head of \(modelPath) did not load (\(error.localizedDescription)); decoding stays plain")
-                return nil
-            }
+            Self.attachMTPDrafter(
+                context: context, directory: directory, modelPath: modelPath, assistants: assistants,
+                spec: spec, logger: logger)
         }
         await recordClusteredHeadOutcome(from: loaded, epoch: epoch)
         return attached
+    }
+
+    private static func attachMTPDrafter(
+        context: ModelContext, directory: URL, modelPath: String, assistants: [URL],
+        spec: EngineConfiguration, logger: BasaltLogger
+    ) -> (any MTPDrafterModel)? {
+        let explicitMTP = spec.mtp || spec.dflash || spec.speculativePolicy == .always || spec.mtpModel != nil
+        let logSkip: @Sendable (String) -> Void = { message in
+            if explicitMTP { logger.warn(message) } else { logger.debug(message) }
+        }
+        if context.model is Qwen4ExpModel, ExpertStreamingLoader.isStreamingModel(context.model),
+           ProcessInfo.processInfo.physicalMemory < 96 * 1_073_741_824 {
+            logSkip("--mtp is off while streaming \(modelPath) below 96 GB so RAM goes to the expert arena; decoding stays plain")
+            return nil
+        }
+        if Gemma4AssistantDrafter.drafts(for: context.model), ExpertStreamingLoader.store(in: context.model) != nil {
+            if let warning = Gemma4AssistantAdmission.skipTargetStreamsExperts.warning(modelPath: modelPath) { logSkip(warning) }
+            return nil
+        }
+        do {
+            guard let found = try MTPSidecar.drafter(
+                directory: directory, assistants: assistants, strict: spec.mtpModel != nil, target: context.model,
+                draftHead: spec.mtpDraftHead, draftExperts: spec.mtpDraftExperts) else {
+                logSkip(Gemma4AssistantDrafter.drafts(for: context.model)
+                    ? Gemma4AssistantDrafter.refusal(named: spec.mtpModel, targetPath: modelPath, target: context.model)
+                    : "--mtp: \(modelPath) has no MTP head this build can use (a Qwen3.5-family, Qwen4Exp, AliceAI, Nemotron Lightning or Inkling 2 target plus mtp.safetensors or in-shard mtp.* tensors); decoding stays plain")
+                return nil
+            }
+            let effective: any MTPDrafterModel = (context.model is Qwen4ExpModel && ExpertStreamingLoader.isStreamingModel(context.model))
+                ? MTPSidecar.capped(found.drafter, maximumBlockSize: 3) : found.drafter
+            logger.info("MTP head loaded from \(found.source.path); requests without constraints, lookup or --kv-bits and prompts up to \(Self.mtpPromptLimit) tokens draft with it")
+            if spec.speculativeLookup {
+                logger.warn("--mtp with --speculative-lookup: lookup wins, so the MTP head drafts only for requests that set speculative_lookup to false")
+            }
+            return ClusteredOutputHeadRuntime.attachIfEnabled(to: effective, target: context.model, spec: spec.clusteredHead, logger: logger)
+        } catch {
+            logger.warn("--mtp: the MTP head of \(modelPath) did not load (\(error.localizedDescription)); decoding stays plain")
+            return nil
+        }
     }
 }
