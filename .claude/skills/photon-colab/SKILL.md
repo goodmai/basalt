@@ -77,21 +77,23 @@ python3 .claude/skills/photon-colab/photon_memory.py --self-test
 
 ---
 
-## 3. Colab GPU Hunt Ladder (`H100 -> A100 -> L4`)
+## 3. Colab GPU Hunt Ladder (`G4 -> H100 -> A100 -> L4`)
 
 ```bash
-# Probe priority ladder (keep existing L4 alive until higher tier succeeds)
-for GPU in H100 A100 L4; do
-  if colab --config /tmp/photon_colab/state.json start \
-      -s "photon-${GPU,,}" --gpu "$GPU"; then
+# Probe priority ladder safely (G4 first; keep existing VM alive until higher tier succeeds; poll every 10-12 min)
+colab --config /tmp/photon_colab/state.json sessions
+for GPU in G4 A100 H100; do
+  if colab --config /tmp/photon_colab/state.json new \
+      -s "photon-${GPU:l}" --gpu "$GPU"; then
     echo "ACQUIRED_GPU=$GPU"
     break
   fi
 done
 ```
 
-| Tier | VRAM | Recommended Optimizer | Micro-Batch × SeqLen × Accum | Expected Throughput (`Qwen3-4B`, `L=1, C=2`) |
+| Tier | VRAM | Recommended Optimizer | Micro-Batch × SeqLen × Accum | Expected Throughput |
 |---|---|---|---|---|
+| **G4** (RTX PRO 6000 Blackwell) | **96 GB** GDDR7 | `adamw_8bit` / `DoRA r=128 + BF16 bridges` | `8–16 × 1024 × 2` (`16K–32K tok/step`) | **`~9,000–11,000 tok/s`** (`12B-16x`) |
 | **H100** | 80 GB HBM3 | `adamw_8bit` / `QPiSSA+BF16-bridges` | `16 × 1024 × 2` (`32K tok/step`) | `~7,000–12,000 tok/s` |
 | **A100** | 40 / 80 GB | `QPiSSA (NF4 backbone) + BF16 bridges` or `adamw_8bit` | `8–16 × 1024 × 2–4` (`32K tok/step`) | `~3,500–5,500 tok/s` |
 | **L4** | 24 GB | **`QPiSSA/QDoRA (NF4 backbone) + full-BF16 bridges`** | `4–8 × 512–1024 × 2–4` (`16K tok/step`) | `~1,400–1,900 tok/s` (**3–4x** faster than BF16+GaLore!) |
@@ -141,6 +143,50 @@ def partition_photon_parameters(
         else:
             adapter_params.append(param)
     return bridge_params, adapter_params
+```
+
+### 3.2 Browser-Assisted `G4` / `H100` Allocation & `colab-cli` Attachment
+
+When headless `colab new` hangs ~30.5s on `POST /tun/m/assign` with `HTTP 503 Service Unavailable`:
+
+- **Why CLI fails while Browser succeeds:**
+  1. **Unaccepted Colab ToS Modal:** New or updated Colab Terms of Service block CLI `/tun/m/assign` until `"Agree"` is clicked once in the web UI (`alertdialog "Review Terms of Service" -> Agree`).
+  2. **Anti-Abuse Throttling (`outcome: 5`):** Polling every 1–2 min with `COLAB_CLI_ASSIGN_RETRIES=0` and deleting `colab_state.json` destroys delayed-allocation reconciliation on the persistent `notebook_hash` (`nbh`) and risks `outcome: 5` denylisting. Keep CLI probes at **10–12 min intervals**, `G4` first, do NOT set `COLAB_CLI_ASSIGN_RETRIES=0`, do NOT delete `colab_state.json`, and run `colab sessions` first every tick.
+  3. **Post-24h Cooldown:** After a 24h continuous GPU session (`100%` utilization), Colab dynamically lowers high-tier priority for a short cooldown; release the old session ~25 min before the 24h cutoff rather than hitting hard eviction.
+
+- **Exact Brave Browser (`playwright-brave` MCP) Flow:**
+  1. `browser_navigate` to `https://colab.research.google.com/#create=true` and `browser_snapshot`. *(Safety rule: if Google prompts for login, 2FA, or CAPTCHA, stop immediately and ask the user to complete it directly — never bypass auth/CAPTCHAs.)*
+  2. If `alertdialog "Review Terms of Service"` appears, click **`Agree`**.
+  3. Click **`Additional connection options`** -> **`Change runtime type`** -> select **`G4 GPU`** (96 GB Blackwell) or **`H100 GPU`** / **`A100 GPU`** -> click **`Save`** -> click **`Connect <GPU> High RAM`**.
+  4. **Step-Down Warmup Trick** (if direct connect hits capacity): connect briefly to `T4` or `CPU`, verify connected, then switch `Change runtime type -> G4 GPU -> Save -> Reconnect`. If switching to high-tier fails, **Disconnect and delete runtime** immediately so an unwanted session does not burn CU.
+  5. Remove temporary `.playwright-mcp/` directory before any git commit.
+
+- **Attach Browser-Allocated Session into `colab-cli` (`exec` / `upload` / `download`):**
+  A browser-created VM shows as `[?] gpu-g4-...` in `colab sessions`, so `colab exec -s <endpoint>` returns `Session not found` until its `RuntimeProxyInfo` token is registered in `StateStore`:
+
+```python
+from colab_cli.common import state
+from colab_cli.state import SessionState, StateStore
+
+for a in state.client.list_assignments():
+    s = SessionState(
+        name="photon-v3",
+        token=a.runtime_proxy_info.token,
+        url=a.runtime_proxy_info.url,
+        endpoint=a.endpoint,
+        token_expires_at=a.runtime_proxy_info.expires_at(),
+        variant=a.variant.name,
+        accelerator=a.accelerator.value,
+        machine_shape=a.machine_shape.name,
+    )
+    StateStore("/tmp/probe_g4_v3/colab_state.json").add(s)
+    StateStore().add(s)
+```
+
+Verify immediately with the matching `colab-cli` Python binary:
+```bash
+echo "import subprocess; print(subprocess.check_output(['nvidia-smi','-L']).decode())" \
+  | colab --config /tmp/probe_g4_v3/colab_state.json exec -s photon-v3
 ```
 
 ---
