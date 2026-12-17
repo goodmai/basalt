@@ -327,9 +327,10 @@ public final class DFlash2DraftModel: Module {
         queryOffset: Int = 0,
         draftCount: Int? = nil
     ) -> MLXArray {
-        let count = max(1, draftCount ?? config.blockSize)
+        let count = max(1, draftCount ?? max(1, config.blockSize - 1))
+        let maskCount = max(count, max(1, config.blockSize - 1))
         let anchor = anchorTokens.ndim == 1 ? anchorTokens.reshaped(-1, 1) : anchorTokens
-        let masks = MLXArray.full([anchor.dim(0), count], values: MLXArray(Int32(config.maskTokenId)))
+        let masks = MLXArray.full([anchor.dim(0), maskCount], values: MLXArray(Int32(config.maskTokenId)))
         let blockInput = concatenated([anchor.asType(.int32), masks], axis: 1)
 
         var hidden = targetIO.embedTokens(blockInput)
@@ -337,7 +338,7 @@ public final class DFlash2DraftModel: Module {
         for layer in layers {
             hidden = layer(hidden, context: context, queryOffset: queryOffset)
         }
-        return norm(hidden[0..., 1..., 0...])
+        return norm(hidden[0..., 1 ..< (1 + count), 0...])
     }
 
     public func propose(

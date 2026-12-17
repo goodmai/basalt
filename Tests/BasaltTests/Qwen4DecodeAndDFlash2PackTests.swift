@@ -131,6 +131,33 @@ struct Qwen4DecodeAndDFlash2PackTests {
         let allFinite = flat.allSatisfy(\.isFinite)
         #expect(allFinite)
     }
+
+    @Test("Quantized DFlash2 ingestContext preserves signed float auxHidden and fixed-block invariance")
+    func quantizedIngestAndFixedBlockInvariance() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "df2p-inv-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let packURL = dir.appending(component: "test.pack")
+        try Self.writeSyntheticDF2PPack(to: packURL)
+        let draft = try DFlash2PackLoader.loadDraftModel(from: packURL, targetHiddenSize: 64)
+        #expect(draft.fc is QuantizedLinear)
+
+        let io = TinyTargetIO(vocabSize: 64, hiddenSize: 64)
+        let aux = MLXArray((0 ..< 128).map { Float($0 % 17 - 8) * Float(0.07) }, [1, 2, 64])
+        let ring = draft.makeRingCache()
+        draft.ingestContext(auxHidden: aux, startPos: 0, ringCache: ring)
+        let anchor = MLXArray([Int32(2)]).reshaped(1, 1)
+        let inc3 = draft.encodeDraftHiddenIncremental(anchorTokens: anchor, ringCache: ring, targetIO: io, queryOffset: 2, draftCount: 3)
+        let inc1 = draft.encodeDraftHiddenIncremental(anchorTokens: anchor, ringCache: ring, targetIO: io, queryOffset: 2, draftCount: 1)
+        let full3 = draft.encodeDraftHidden(anchorTokens: anchor, auxHidden: aux, targetIO: io, queryOffset: 2, draftCount: 3)
+        eval(inc3, inc1, full3)
+
+        let diffSlice = MLX.abs(inc1.asType(.float32) - inc3[0..., 0 ..< 1, 0...].asType(.float32)).max().item(Float.self)
+        let diffFull = MLX.abs(inc3.asType(.float32) - full3.asType(.float32)).max().item(Float.self)
+        #expect(diffSlice < 1e-4)
+        #expect(diffFull < 2e-2)
+    }
 }
 
 private extension Qwen4DecodeAndDFlash2PackTests {

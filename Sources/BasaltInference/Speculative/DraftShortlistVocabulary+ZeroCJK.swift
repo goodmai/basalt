@@ -223,6 +223,9 @@ extension DraftShortlistVocabulary {
         guard supportedBits.contains(bits), supportedGroups.contains(groupSize) else {
             throw .invalidRequestStructure(details: "unsupported draft head quant bits=\(bits) groupSize=\(groupSize)")
         }
+        if draftHead is MACaQQuantizedLinear {
+            return self
+        }
         let dense: MLXArray
         if let qHead = draftHead as? QuantizedLinear {
             dense = dequantized(

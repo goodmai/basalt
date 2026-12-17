@@ -28,7 +28,7 @@ public final class DFlashSidecarAdapter: Module, StatefulMTPDrafterModel {
     public var requiresSharedTargetKV: Bool { false }
     public var requiresPromptPrefill: Bool { true }
     public var requiresGreedySampling: Bool { false }
-    public var draftWidthCost: Double? { 0.25 }
+    public var draftWidthCost: Double? { 0.04 }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         var out: [String: MLXArray] = [:]
