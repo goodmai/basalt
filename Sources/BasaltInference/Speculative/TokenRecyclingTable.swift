@@ -102,6 +102,7 @@ struct DraftBackoff {
     private(set) var probing = true
     private(set) var draftLimit = maxDraftLimit
     private(set) var acceptanceEMA = SpeculativeAcceptanceEMA()
+    private(set) var consecutiveZeroRounds = 0
     private var nextPause = 1
 
     var allowsDraft: Bool { pause == 0 }
@@ -147,8 +148,18 @@ struct DraftBackoff {
             isProfitable = acceptedDrafts > 0
         }
         probing = !isProfitable
+        if acceptedDrafts > 0 {
+            consecutiveZeroRounds = 0
+        } else {
+            consecutiveZeroRounds += 1
+        }
         if isProfitable {
+            pause = 0
             nextPause = 1
+        } else if consecutiveZeroRounds >= 3, acceptanceEMA.value < 0.40 {
+            draftLimit = Self.minDraftLimit
+            nextPause = Self.longestPause
+            pause = Self.longestPause * pauseScale
         } else {
             pause = nextPause * pauseScale
             nextPause = Swift.min(nextPause * 2, Self.longestPause)

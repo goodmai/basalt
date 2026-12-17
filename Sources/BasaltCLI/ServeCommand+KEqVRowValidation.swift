@@ -24,10 +24,17 @@ extension ServeCommand {
     }
 
     func validateMTPCombination() throws {
-        if speculative.mtpModel != nil, !speculative.mtp {
+        if speculative.mtpModel != nil, !speculative.mtp && !experimental.dflash && speculative.speculative != .always {
             throw ValidationError("--mtp-model names a drafter for --mtp; it does nothing without --mtp")
         }
-        if speculative.mtp, experimental.kvSharedRow || experimental.kvUnrotatedKey {
+        if speculative.noSpeculative, experimental.dflash {
+            throw ValidationError("--no-speculative cannot be combined with --experimental-dflash")
+        }
+        if speculative.noMtp, experimental.dflash {
+            throw ValidationError("--no-mtp cannot be combined with --experimental-dflash")
+        }
+        if (speculative.mtp || experimental.dflash || speculative.speculative == .always),
+           experimental.kvSharedRow || experimental.kvUnrotatedKey {
             throw ValidationError("--experimental-kv-shared-row and --experimental-kv-unrotated-key do not combine with --mtp: drafting requests build a stock KV cache and would silently lose the shared K=V row")
         }
     }

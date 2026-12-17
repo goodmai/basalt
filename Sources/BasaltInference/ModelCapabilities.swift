@@ -276,7 +276,7 @@ struct ModelCapabilities: Equatable, Sendable {
             (FrontierSparseMoEConfiguration.supportedModelTypes, ModelCapabilities(verified: [.batchedDecode, .promptCacheReuse, .grammarJumpForward])),
             (["gigachat3_5_omni", "gigachat3_5", "gigachat-3.5-omni"], mamba3),
             (["deepseek_v4", "deepseek_v41", "deepseek-v4", "deepseek-v4.1"], ModelCapabilities(verified: [.mtp, .promptCacheReuse, .grammarJumpForward])),
-            (Qwen4Model.supportedModelTypes, mamba3),
+            (Qwen4Model.supportedModelTypes, ModelCapabilities(verified: [.mtp, .promptCacheReuse, .grammarJumpForward])),
             (Qwen4ExpModel.supportedModelTypes, ModelCapabilities(verified: [.mtp, .promptCacheReuse, .grammarJumpForward])),
             (AliceAIModel.supportedModelTypes, ModelCapabilities(verified: [.mtp, .promptCacheReuse, .grammarJumpForward])),
             (["deepseek_v3", "deepseek-v3"] + KimiK2Model.supportedModelTypes, ModelCapabilities(verified: [.speculativeLookup, .batchedDecode, .promptCacheReuse, .grammarJumpForward])),

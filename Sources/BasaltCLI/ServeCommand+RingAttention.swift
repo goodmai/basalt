@@ -18,7 +18,7 @@ extension ServeCommand {
         if experimental.kvSharedRow || experimental.kvUnrotatedKey {
             throw ValidationError("--experimental-ring-attention does not combine with --experimental-kv-shared-row or --experimental-kv-unrotated-key")
         }
-        if speculative.mtp {
+        if speculative.mtp || experimental.dflash || speculative.speculative == .always {
             throw ValidationError("--experimental-ring-attention does not combine with --mtp: drafting requests build a stock KV cache and would not be sharded")
         }
     }

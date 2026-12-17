@@ -244,17 +244,27 @@ extension MTPSidecar {
             return (try loadAliceAI(weights: inShard.weights, target: alice, draftExperts: draftExperts), inShard.source)
         }
         if let qwen4Exp = target as? Qwen4ExpModel {
-            guard let inShard = try inShardWeights(in: directory) else { return nil }
-            return (try loadQwen4Exp(weights: inShard.weights, target: qwen4Exp, draftExperts: draftExperts), inShard.source)
+            if let inShard = try inShardWeights(in: directory) {
+                return (try loadQwen4Exp(weights: inShard.weights, target: qwen4Exp, draftExperts: draftExperts), inShard.source)
+            }
+            return try DFlashSidecarAdapter.loadFromSubdirectory(directory, target: qwen4Exp)
+        }
+        if let qwen4 = target as? Qwen4Model {
+            return try DFlashSidecarAdapter.loadFromSubdirectory(directory, target: qwen4)
+        }
+        if let inkling = target as? Inkling2Model {
+            return try DFlashSidecarAdapter.loadFromSubdirectory(directory, target: inkling)
         }
         if let g4 = target as? GigaChat4Model {
             return try GigaChat4DFlash2DraftModel.loadFromSubdirectory(directory, target: g4)
         }
-        guard isQwen35Target(target), let inShard = try inShardWeights(in: directory) else { return nil }
-        let drafter = try loadQwen35(
-            directory: directory, weights: inShard.weights, sourceLabel: inShard.source.lastPathComponent,
-            target: target, draftHead: draftHead, draftExperts: draftExperts)
-        return (drafter, inShard.source)
+        if isQwen35Target(target), let inShard = try inShardWeights(in: directory) {
+            let drafter = try loadQwen35(
+                directory: directory, weights: inShard.weights, sourceLabel: inShard.source.lastPathComponent,
+                target: target, draftHead: draftHead, draftExperts: draftExperts)
+            return (drafter, inShard.source)
+        }
+        return try DFlashSidecarAdapter.loadFromSubdirectory(directory, target: target)
     }
 
     private static func isQwen35Target(_ target: any LanguageModel) -> Bool {
@@ -302,7 +312,9 @@ extension MTPSidecar {
         }
         return GreedyDraftingMTPDrafter(model)
     }
+}
 
+extension MTPSidecar {
     private static func loadNemotron(url: URL, target: NemotronLightningModel) throws -> any MTPDrafterModel {
         let model = NemotronHMTPDraftModel(target.configuration, moeLatentSize: target.moeLatentSize)
         var weights = try loadArrays(url: url)

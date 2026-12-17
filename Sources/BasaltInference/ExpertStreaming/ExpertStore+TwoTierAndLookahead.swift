@@ -196,6 +196,7 @@ extension ExpertStore {
             let next = groups[nextGroup]
             guard next.layer == state.layer + offset else { break }
             guard next.inFlight == nil, next.packFlight == nil,
+                  next.speculativeCooldown == 0,
                   let router = next.router,
                   !hiddens.requiresHyperRouter || router.expectsHyperInput,
                   modules[next.entry].table.capacity >= topK * 2,

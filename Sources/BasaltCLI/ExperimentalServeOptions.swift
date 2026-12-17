@@ -150,7 +150,7 @@ struct ExperimentalServeOptions: ParsableArguments {
 
     @Flag(
         name: .customLong("experimental-dflash"),
-        help: "Draft 8-16 tokens in one parallel block-diffusion forward pass conditioned on target hidden states (DFlash) and verify losslessly against the target model (#574). Off by default until real-model speedup is measured"
+        help: "Draft in parallel through a loaded DFlash/DFlare sidecar (dflash_draft/ or speculator/) conditioned on target hidden states and verify losslessly against the target model (#574)"
     )
     var dflash = false
 
@@ -197,9 +197,6 @@ struct ExperimentalServeOptions: ParsableArguments {
         }
         if dllm, dflash {
             throw ValidationError("--experimental-dllm and --experimental-dflash cannot be combined: Fast-dLLM decodes a diffusion language model directly while DFlash drafts for an autoregressive target")
-        }
-        if dflash {
-            throw ValidationError("--experimental-dflash is not wired to the engine yet (#574): generation would run on the standard decode path")
         }
         if let aneVisionTower, !CoreAIVisionTower.isBundle(URL(fileURLWithPath: aneVisionTower)) {
             throw ValidationError("--ane-vision-tower \(aneVisionTower) is not a Core AI vision tower bundle (metadata.json and tower.aimodel)")

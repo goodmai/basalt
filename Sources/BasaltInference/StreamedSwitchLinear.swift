@@ -170,6 +170,8 @@ final class LayerState {
     var normWeight: MLXArray?
     var gate = ExpertPrefetchGate(topK: 0)
     var prefetchProbeCountdown = 0
+    var speculativeMissStreak = 0
+    var speculativeCooldown = 0
     var lastPredicted: [Int] = []
     var prefillCounts: [Int: Int] = [:]
     var singleToken = false
@@ -230,7 +232,7 @@ final class ExpertStore {
     var cacheMaskBank = CacheAwareMaskBank()
     var optimisticTracker = OptimisticWindowTracker()
     var routing = ExpertRouting()
-    var evictionPolicy: ExpertEvictionPolicy = .frequencyDecayLRU
+    var evictionPolicy: ExpertEvictionPolicy = .s3fifo
     var routingSteering = ExpertRouteSteering()
     var routingSteeredSteps = 0
     var pendingSlotReads: [Int: MLXArray] = [:]
@@ -267,7 +269,7 @@ final class ExpertStore {
     private static func makeModules(
         layouts: [ExpertLayout],
         capacity: ByteCount,
-        evictionPolicy: ExpertEvictionPolicy = .frequencyDecayLRU
+        evictionPolicy: ExpertEvictionPolicy = .s3fifo
     ) throws(BasaltError) -> UniqueArray<ModuleSlots> {
         let perExpert = layouts.reduce(ByteCount.zero) { $0 + $1.expertBytes }
         let slots = perExpert > .zero ? min(layouts.map(\.numExperts).min() ?? 0, Int(capacity.rawValue / perExpert.rawValue)) : 0
@@ -401,96 +403,6 @@ final class ExpertStore {
         stats.prefetchHits += placement.prefetchHits
         recordCarryoverWaste(module: module, wastedSlots: placement.carryoverWasted)
         return placement.slots
-    }
-}
-
-extension ExpertStore {
-    func warmFromPrefill() {
-        hasPrefill = false
-        let skipping = skipsNextWarmStart
-        skipsNextWarmStart = false
-        var loadRequests: [ExpertReader.Request] = []
-        var dirtyModules: [Int] = []
-        var seenDirty: Set<Int> = []
-        for state in groups {
-            defer { state.prefillCounts.removeAll(keepingCapacity: true) }
-            guard warmStart, !skipping, !state.prefillCounts.isEmpty else { continue }
-            let sortedCounts = state.prefillCounts.sorted { ($0.value, -$0.key) > ($1.value, -$1.key) }
-            let ranked = sortedCounts.map(\.key)
-            let hotCap = min(16, max(1, modules[state.entry].table.capacity / 8))
-            let hot = sortedCounts.prefix(hotCap).compactMap { $0.value >= 2 ? $0.key : nil }
-            for member in state.modules {
-                let placement = modules[member].table.warmPrefill(ranked, hot: hot)
-                if !placement.loads.isEmpty, seenDirty.insert(member).inserted { dirtyModules.append(member) }
-                let remaining = resolveLoadsThroughRAMTier(module: member, loads: placement.loads)
-                loadRequests += requests(module: member, remaining)
-                stats.warmed += placement.loads.count
-                stats.evictions += placement.evictions
-                recordCarryoverWaste(module: member, wastedSlots: placement.carryoverWasted)
-            }
-        }
-        synchronizeSlotWrites(modules: dirtyModules)
-        ExpertReader.read(loadRequests)
-        let warmedBytes = loadRequests.reduce(Int64(0)) { $0 + Int64($1.count) }
-        stats.reqBytesHidden += ByteCount(warmedBytes)
-    }
-
-    func observePrediction(on state: LayerState, actual: [Int]) {
-        guard !state.lastPredicted.isEmpty else { return }
-        if state.gate.scores.isEmpty { state.gate = ExpertPrefetchGate(topK: state.lastPredicted.count) }
-        state.gate.observe(predicted: state.lastPredicted, actual: Set(actual))
-        state.lastPredicted.removeAll(keepingCapacity: true)
-    }
-
-    func startPrefetch(group: Int, predicted: [Int]) {
-        let next = groups[group]
-        finishInFlight(next)
-        if next.gate.scores.isEmpty { next.gate = ExpertPrefetchGate(topK: predicted.count) }
-        next.lastPredicted = predicted
-        let candidates = next.gate.select(predicted)
-        guard !candidates.isEmpty else { return }
-        var aheadByModule: [(module: Int, loads: [ExpertSlotTable.Load])] = []
-        for member in next.modules {
-            guard let ahead = modules[member].table.place(candidates, prefetch: true, speculative: true) else { continue }
-            aheadByModule.append((member, ahead.loads))
-            stats.prefetched += ahead.loads.count
-            stats.evictions += ahead.evictions
-            recordCarryoverWaste(module: member, wastedSlots: ahead.carryoverWasted)
-        }
-        guard !aheadByModule.allSatisfy(\.loads.isEmpty) else { return }
-        synchronizeSlotWrites(modules: aheadByModule.compactMap { $0.loads.isEmpty ? nil : $0.module })
-        let diskByModule = aheadByModule.compactMap { item -> (module: Int, loads: [ExpertSlotTable.Load])? in
-            let remaining = resolveLoadsThroughRAMTier(module: item.module, loads: item.loads)
-            return remaining.isEmpty ? nil : (item.module, remaining)
-        }
-        guard !diskByModule.isEmpty else { return }
-        if startPackPrefetch(group: group, experts: candidates, aheadByModule: diskByModule) {
-            return
-        }
-        let loadRequests = diskByModule.flatMap { requests(module: $0.module, $0.loads) }
-        guard !loadRequests.isEmpty else { return }
-        let prefetchedBytes = loadRequests.reduce(Int64(0)) { $0 + Int64($1.count) }
-        stats.reqBytesHidden += ByteCount(prefetchedBytes)
-        next.inFlight = ExpertReader.InFlight(loadRequests)
-    }
-
-    func drainAllInFlight() {
-        for state in groups {
-            finishInFlight(state)
-            state.cachedStep = nil
-            state.lastPredicted.removeAll(keepingCapacity: true)
-        }
-    }
-
-    func recordCarryoverWaste(module: Int, wastedSlots: Int) {
-        guard wastedSlots > 0 else { return }
-        stats.reqCarryoverWasted += layouts[module].expertBytes * Int64(wastedSlots)
-    }
-
-    func requests(module: Int, _ loads: [ExpertSlotTable.Load]) -> [ExpertReader.Request] {
-        var batch: [ExpertReader.Request] = []
-        stats.bytesRead += modules[module].appendRequests(for: loads, files: files, into: &batch)
-        return batch
     }
 }
 

@@ -128,4 +128,112 @@ extension ExpertStore {
         }
         return scheduledCount
     }
+
+    func warmFromPrefill() {
+        hasPrefill = false
+        let skipping = skipsNextWarmStart
+        skipsNextWarmStart = false
+        var loadRequests: [ExpertReader.Request] = []
+        var dirtyModules: [Int] = []
+        var seenDirty: Set<Int> = []
+        for state in groups {
+            defer { state.prefillCounts.removeAll(keepingCapacity: true) }
+            guard warmStart, !skipping, !state.prefillCounts.isEmpty else { continue }
+            let sortedCounts = state.prefillCounts.sorted { ($0.value, -$0.key) > ($1.value, -$1.key) }
+            let ranked = sortedCounts.map(\.key)
+            let hotCap = min(64, max(16, modules[state.entry].table.capacity / 4))
+            let hot = sortedCounts.prefix(hotCap).compactMap { $0.value >= 2 ? $0.key : nil }
+            for member in state.modules {
+                let placement = modules[member].table.warmPrefill(ranked, hot: hot)
+                if !placement.loads.isEmpty, seenDirty.insert(member).inserted { dirtyModules.append(member) }
+                let remaining = resolveLoadsThroughRAMTier(module: member, loads: placement.loads)
+                loadRequests += requests(module: member, remaining)
+                stats.warmed += placement.loads.count
+                stats.evictions += placement.evictions
+                recordCarryoverWaste(module: member, wastedSlots: placement.carryoverWasted)
+            }
+        }
+        synchronizeSlotWrites(modules: dirtyModules)
+        ExpertReader.read(loadRequests)
+        let warmedBytes = loadRequests.reduce(Int64(0)) { $0 + Int64($1.count) }
+        stats.reqBytesHidden += ByteCount(warmedBytes)
+    }
+
+    func observePrediction(on state: LayerState, actual: [Int]) {
+        guard !state.lastPredicted.isEmpty else { return }
+        if state.gate.scores.isEmpty { state.gate = ExpertPrefetchGate(topK: state.lastPredicted.count) }
+        let actualSet = Set(actual)
+        let hitCount = state.lastPredicted.reduce(0) { $0 + (actualSet.contains($1) ? 1 : 0) }
+        let hadHit = hitCount * 3 >= max(1, state.lastPredicted.count)
+        state.gate.observe(predicted: state.lastPredicted, actual: actualSet)
+        state.lastPredicted.removeAll(keepingCapacity: true)
+        if hadHit {
+            state.speculativeMissStreak = 0
+            state.speculativeCooldown = 0
+        } else {
+            state.speculativeMissStreak += 1
+            if state.speculativeMissStreak >= 3 {
+                state.speculativeCooldown = min(16, 1 << min(4, state.speculativeMissStreak - 2))
+            }
+        }
+    }
+}
+
+extension ExpertStore {
+    func startPrefetch(group: Int, predicted: [Int]) {
+        let next = groups[group]
+        finishInFlight(next)
+        if next.speculativeCooldown > 0 {
+            next.speculativeCooldown -= 1
+            return
+        }
+        if next.gate.scores.isEmpty { next.gate = ExpertPrefetchGate(topK: predicted.count) }
+        next.lastPredicted = predicted
+        let candidates = next.gate.select(predicted).filter { id in
+            next.modules.contains { modules[$0].table.slot(of: id) == nil }
+        }
+        guard !candidates.isEmpty else { return }
+        var aheadByModule: [(module: Int, loads: [ExpertSlotTable.Load])] = []
+        for member in next.modules {
+            guard let ahead = modules[member].table.place(candidates, prefetch: true, speculative: true) else { continue }
+            aheadByModule.append((member, ahead.loads))
+            stats.prefetched += ahead.loads.count
+            stats.evictions += ahead.evictions
+            recordCarryoverWaste(module: member, wastedSlots: ahead.carryoverWasted)
+        }
+        guard !aheadByModule.allSatisfy(\.loads.isEmpty) else { return }
+        synchronizeSlotWrites(modules: aheadByModule.compactMap { $0.loads.isEmpty ? nil : $0.module })
+        let diskByModule = aheadByModule.compactMap { item -> (module: Int, loads: [ExpertSlotTable.Load])? in
+            let remaining = resolveLoadsThroughRAMTier(module: item.module, loads: item.loads)
+            return remaining.isEmpty ? nil : (item.module, remaining)
+        }
+        guard !diskByModule.isEmpty else { return }
+        if startPackPrefetch(group: group, experts: candidates, aheadByModule: diskByModule) {
+            return
+        }
+        let loadRequests = diskByModule.flatMap { requests(module: $0.module, $0.loads) }
+        guard !loadRequests.isEmpty else { return }
+        let prefetchedBytes = loadRequests.reduce(Int64(0)) { $0 + Int64($1.count) }
+        stats.reqBytesHidden += ByteCount(prefetchedBytes)
+        next.inFlight = ExpertReader.InFlight(loadRequests)
+    }
+
+    func drainAllInFlight() {
+        for state in groups {
+            finishInFlight(state)
+            state.cachedStep = nil
+            state.lastPredicted.removeAll(keepingCapacity: true)
+        }
+    }
+
+    func recordCarryoverWaste(module: Int, wastedSlots: Int) {
+        guard wastedSlots > 0 else { return }
+        stats.reqCarryoverWasted += layouts[module].expertBytes * Int64(wastedSlots)
+    }
+
+    func requests(module: Int, _ loads: [ExpertSlotTable.Load]) -> [ExpertReader.Request] {
+        var batch: [ExpertReader.Request] = []
+        stats.bytesRead += modules[module].appendRequests(for: loads, files: files, into: &batch)
+        return batch
+    }
 }

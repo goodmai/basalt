@@ -1,0 +1,228 @@
+import BasaltCore
+import Foundation
+import MLX
+import MLXLLM
+import MLXLMCommon
+import MLXNN
+
+public final class DFlashSidecarAdapter: Module, StatefulMTPDrafterModel {
+    public let draftModel: DFlash2DraftModel
+    public let confidenceHead: UzuConfidenceHead?
+    public let targetHiddenSize: Int
+
+    public init(draftModel: DFlash2DraftModel, targetHiddenSize: Int, confidenceHead: UzuConfidenceHead? = nil) {
+        self.draftModel = draftModel
+        self.targetHiddenSize = max(1, targetHiddenSize)
+        self.confidenceHead = confidenceHead
+        super.init()
+    }
+
+    public var maximumBlockSize: Int? { max(2, draftModel.config.blockSize) }
+    public var requiresSharedTargetKV: Bool { false }
+    public var requiresPromptPrefill: Bool { true }
+    public var requiresGreedySampling: Bool { false }
+    public var draftWidthCost: Double? { 0.25 }
+
+    public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+        var out: [String: MLXArray] = [:]
+        out.reserveCapacity(weights.count)
+        for (raw, value) in weights {
+            guard let normalized = normalizeKey(raw) else { continue }
+            out[normalized] = value
+        }
+        return out
+    }
+
+    public func makeState(parameters _: GenerateParameters?) -> MTPDrafterState {
+        MTPDrafterState(cache: [])
+    }
+
+    public func prepareDrafterState(target _: any LanguageModel, input: MTPPrefillInput, state: inout MTPDrafterState, sampler _: any LogitSampler) {
+        appendCarry(input.targetHidden, state: &state)
+    }
+
+    public func draftBlock(target: any LanguageModel, input: MTPDraftInput, sampler: any LogitSampler) -> MLXArray {
+        var state = makeState(parameters: nil)
+        return draftBlock(target: target, input: input, state: &state, sampler: sampler)
+    }
+
+    public func draftBlock(target: any LanguageModel, input: MTPDraftInput, state: inout MTPDrafterState, sampler: any LogitSampler) -> MLXArray {
+        guard let io = Qwen4SharedTargetIO.from(model: target) else {
+            preconditionFailure("DFlashSidecarAdapter requires target embeddings and logit head")
+        }
+        let drafts = max(1, min(draftModel.config.blockSize, input.blockSize - 1))
+        let anchor = input.lastToken.ndim == 1 ? input.lastToken.reshaped(-1, 1) : input.lastToken
+        let aux = state.carryHidden ?? Self.ensureRank3(input.lastHidden)
+        let queryOffset = max(0, state.nextPosition - aux.dim(1))
+        let draftHidden = draftModel.encodeDraftHidden(
+            anchorTokens: anchor, auxHidden: aux, targetIO: io, queryOffset: queryOffset, draftCount: drafts)
+        let logits = io.projectLogits(draftHidden)
+        return selectTokens(logits: logits, sampler: sampler, drafts: drafts)
+    }
+
+    public func commitDrafterState(target _: any LanguageModel, input: MTPCommitInput, state: inout MTPDrafterState, sampler _: any LogitSampler) {
+        let committed = min(input.targetHidden.dim(1), input.acceptedCount + 1)
+        guard committed > 0 else { return }
+        appendCarry(input.targetHidden[0..., ..<committed, 0...], state: &state)
+    }
+
+    private func selectTokens(logits: MLXArray, sampler: any LogitSampler, drafts: Int) -> MLXArray {
+        let batch = logits.dim(0)
+        if let confidenceHead, batch == 1, logits.dim(-1) > 1 {
+            let k = max(1, min(confidenceHead.config.candidates, logits.dim(-1) - 1))
+            let topIDs = argPartition(-logits[0], kth: k - 1, axis: -1)[0..., ..<k]
+            let gathered = takeAlong(logits[0], topIDs, axis: -1)
+            let feats = confidenceHead.poolFeatures(
+                candidateLogits: gathered, candidateIDs: topIDs,
+                depthSeeds: Array(repeating: 0, count: drafts), noiseScale: 0)
+            let scores = confidenceHead.scoreEdges(poolFeatures: feats)
+            let pickedRel = argMax(scores, axis: -1).reshaped(1, drafts, 1)
+            let chosen = takeAlong(topIDs.reshaped(1, drafts, k), pickedRel, axis: -1).reshaped(1, drafts)
+            return chosen
+        }
+        var picked: [MLXArray] = []
+        picked.reserveCapacity(drafts)
+        for step in 0 ..< drafts {
+            picked.append(sampler.sample(logits: logits[0..., step, 0...]).reshaped(batch, 1))
+        }
+        return concatenated(picked, axis: 1)
+    }
+
+    private func appendCarry(_ raw: MLXArray, state: inout MTPDrafterState) {
+        let added = Self.ensureRank3(raw)
+        let maxWindow = max(128, draftModel.config.blockSize * 16)
+        let combined: MLXArray = if let existing = state.carryHidden {
+            concatenated([existing, added], axis: 1)
+        } else {
+            added
+        }
+        let len = combined.dim(1)
+        state.carryHidden = len > maxWindow ? combined[0..., (len - maxWindow)..., 0...] : combined
+        state.nextPosition += added.dim(1)
+    }
+
+    private static func ensureRank3(_ hidden: MLXArray) -> MLXArray {
+        if hidden.ndim >= 3 { return hidden }
+        if hidden.ndim == 2 { return hidden[.newAxis] }
+        return hidden.reshaped(1, 1, -1)
+    }
+
+    private func normalizeKey(_ raw: String) -> String? {
+        var key = raw
+        for prefix in ["draft_model.", "model.", "dflash."] {
+            if key.hasPrefix(prefix) {
+                key = String(key.dropFirst(prefix.count))
+                break
+            }
+        }
+        if key.hasPrefix("context_projection.") {
+            key = "fc." + key.dropFirst("context_projection.".count)
+        } else if key.hasPrefix("context_norm.") {
+            key = "hidden_norm." + key.dropFirst("context_norm.".count)
+        } else if key.hasPrefix("output_norm.") {
+            key = "norm." + key.dropFirst("output_norm.".count)
+        }
+        if key.hasPrefix("confidence_head.") { return nil }
+        return key
+    }
+}
+
+extension DFlashSidecarAdapter {
+    static func loadFromSubdirectory(
+        _ directory: URL,
+        target: any LanguageModel
+    ) throws -> (drafter: any MTPDrafterModel, source: URL)? {
+        let subdirs = target is Inkling2Model ? ["speculator"] : ["dflash_draft", "speculator"]
+        for sub in subdirs {
+            let subDir = directory.appending(component: sub)
+            let configURL = subDir.appending(component: "config.json")
+            guard FileManager.default.fileExists(atPath: configURL.path) else { continue }
+            let shards = ModelFitAnalyzer.safetensorsShards(in: subDir)
+            guard let firstShard = shards.first else { continue }
+            let data = try Data(contentsOf: configURL)
+            let parsed = try parseDFlashConfig(data: data, directory: directory, target: target, subdirName: sub)
+            let draft = DFlash2DraftModel(parsed.config)
+            if parsed.config.loadTimeQuantBits != nil { _ = draft.quantizeDraftLayersAtLoad() }
+            var rawWeights: [String: MLXArray] = [:]
+            for shard in shards {
+                for (k, v) in try loadArrays(url: shard) { rawWeights[k] = v }
+            }
+            let adapter = DFlashSidecarAdapter(
+                draftModel: draft, targetHiddenSize: parsed.config.targetHiddenSize,
+                confidenceHead: parsed.confidenceConfig.flatMap { loadConfidenceHead(config: $0, weights: rawWeights) })
+            let weights = adapter.sanitize(weights: rawWeights)
+            try MTPSidecar.validateQuantizedWeights(in: draft, weights: weights)
+            FlintModel.quantizeModulesMatchingPackedWeights(in: draft, weights: weights)
+            try draft.update(parameters: ModuleParameters.unflattened(weights), verify: [.all])
+            eval(draft)
+            attachTargetLayerIds(parsed.config.targetLayerIds, to: target)
+            return (GreedyDraftingMTPDrafter(adapter), shards.count == 1 ? firstShard : subDir)
+        }
+        return nil
+    }
+
+    private static func attachTargetLayerIds(_ layerIds: [Int], to target: any LanguageModel) {
+        if let q4 = target as? Qwen4Model { q4.dflashTargetLayerIds = layerIds }
+        if let q4Exp = target as? Qwen4ExpModel { q4Exp.dflashTargetLayerIds = layerIds }
+        if let ink = target as? Inkling2Model { ink.dflashTargetLayerIds = layerIds }
+    }
+
+    private static func parseDFlashConfig(
+        data: Data, directory: URL, target: any LanguageModel, subdirName: String
+    ) throws -> (config: DFlash2Config, confidenceConfig: UzuConfidenceHeadConfig?) {
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw MTPSidecarError.malformed("\(subdirName)/config.json is not a JSON object")
+        }
+        let dflashDict = (root["dflash_config"] as? [String: Any])
+            ?? (root["draft_config"] as? [String: Any])
+            ?? root
+        let hidden = (dflashDict["hidden_size"] as? Int) ?? (dflashDict["model_dim"] as? Int)
+            ?? (root["hidden_size"] as? Int) ?? inferredTargetHiddenSize(target, directory: directory)
+        let layers = (dflashDict["num_hidden_layers"] as? Int) ?? (dflashDict["num_draft_layers"] as? Int)
+            ?? ((dflashDict["layer_configs"] as? [Any])?.count) ?? (root["num_hidden_layers"] as? Int) ?? 1
+        let heads = (dflashDict["num_attention_heads"] as? Int) ?? (root["num_attention_heads"] as? Int) ?? max(1, hidden / 64)
+        let kvHeads = (dflashDict["num_key_value_heads"] as? Int) ?? (root["num_key_value_heads"] as? Int) ?? heads
+        let intermediate = (dflashDict["intermediate_size"] as? Int) ?? (dflashDict["hidden_dim"] as? Int)
+            ?? (root["intermediate_size"] as? Int) ?? (hidden * 2)
+        let blockSize = (dflashDict["block_size"] as? Int) ?? (root["block_size"] as? Int) ?? 8
+        let maskTokenId = (dflashDict["mask_token_id"] as? Int) ?? (root["mask_token_id"] as? Int) ?? 0
+        let layerIds = (dflashDict["target_layer_ids"] as? [Int]) ?? [0]
+        var cfg = DFlash2Config(
+            hiddenSize: hidden, numHiddenLayers: layers, numAttentionHeads: heads,
+            blockSize: blockSize, maskTokenId: maskTokenId, targetLayerIds: layerIds)
+        cfg.targetHiddenSize = (dflashDict["target_hidden_size"] as? Int) ?? inferredTargetHiddenSize(target, directory: directory)
+        cfg.numKeyValueHeads = kvHeads
+        cfg.intermediateSize = intermediate
+        if let eps = (dflashDict["rms_norm_eps"] as? NSNumber)?.floatValue ?? (root["rms_norm_eps"] as? NSNumber)?.floatValue {
+            cfg.rmsNormEps = eps
+        }
+        if let theta = (dflashDict["rope_theta"] as? NSNumber)?.floatValue ?? (root["rope_theta"] as? NSNumber)?.floatValue {
+            cfg.ropeTheta = theta
+        }
+        let confidenceCfg: UzuConfidenceHeadConfig? = if let rawConf = root["confidence_head_config"],
+            let confData = try? JSONSerialization.data(withJSONObject: rawConf) {
+            try? JSONDecoder().decode(UzuConfidenceHeadConfig.self, from: confData)
+        } else { nil }
+        return (cfg, confidenceCfg)
+    }
+
+    private static func inferredTargetHiddenSize(_ target: any LanguageModel, directory: URL) -> Int {
+        if let q4 = target as? Qwen4Model { return q4.configuration.hiddenSize }
+        if let q4Exp = target as? Qwen4ExpModel { return q4Exp.configuration.base.hiddenSize }
+        if let ink = target as? Inkling2Model { return ink.config.hiddenSize }
+        if let cfg = ModelCache.config(at: directory) {
+            if let text = cfg["text_config"] as? [String: Any], let h = text["hidden_size"] as? Int { return h }
+            if let h = cfg["hidden_size"] as? Int { return h }
+        }
+        return 64
+    }
+
+    private static func loadConfidenceHead(config: UzuConfidenceHeadConfig, weights: [String: MLXArray]) -> UzuConfidenceHead? {
+        guard let ew = weights["confidence_head.entry.weight"] ?? weights["confidence_head.entryWeights"],
+              let eb = weights["confidence_head.entry.bias"] ?? weights["confidence_head.entryBiases"],
+              let rw = weights["confidence_head.readout.weight"] ?? weights["confidence_head.readoutWeights"],
+              let rb = weights["confidence_head.readout.bias"] ?? weights["confidence_head.readoutBias"]
+        else { return nil }
+        return UzuConfidenceHead(config: config, entryWeights: ew, entryBiases: eb, readoutWeights: rw, readoutBias: rb)
+    }
+}
