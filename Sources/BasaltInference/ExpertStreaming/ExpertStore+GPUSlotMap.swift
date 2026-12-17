@@ -26,9 +26,9 @@ struct OptimisticWindowTracker: Sendable, Equatable {
         let alpha = min(0.35, Double(observed) * 0.025)
         let sample = hadMiss ? (1.0 / Double(observed)) : 0.0
         emaMissRate = (1.0 - alpha) * emaMissRate + alpha * sample
-        if emaMissRate >= 0.14 {
+        if emaMissRate >= 0.18 {
             windowSize = Self.minWindow
-        } else if emaMissRate >= 0.075 {
+        } else if emaMissRate >= 0.09 {
             windowSize = 2
         } else {
             let opt = Int((0.60 / max(emaMissRate, 1e-4)).squareRoot())
@@ -111,7 +111,9 @@ extension ExpertStore {
             warmFromPrefill()
         }
         drainAllInFlight()
-        synchronizeAllSlotWrites()
+        if !pendingSlotReads.isEmpty || hasPendingOptimisticReads {
+            synchronizeAllSlotWrites()
+        }
     }
 
     func synchronizeSlotWrites(modules targetModules: [Int]) {
@@ -195,7 +197,15 @@ extension ExpertStore {
         }
         if !batch.isEmpty {
             synchronizeSlotWrites(modules: dirtyModules)
-            ExpertReader.read(batch)
+            if batch.count >= 24 {
+                do {
+                    try ExpertReader.readBatchedDMA(batch)
+                } catch {
+                    ExpertReader.read(batch)
+                }
+            } else {
+                ExpertReader.read(batch)
+            }
             stats.reqBytesExposed += ByteCount(batch.reduce(Int64(0)) { $0 + Int64($1.count) })
         }
         return true

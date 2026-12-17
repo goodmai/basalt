@@ -230,6 +230,26 @@ extension MLXInferenceEngine {
         context: ModelContext, directory: URL, modelPath: String, assistants: [URL],
         spec: EngineConfiguration, logger: BasaltLogger
     ) -> (any MTPDrafterModel)? {
+        switch DFlash2PackLoader.resolveAndLoadPackDrafter(spec: spec, target: context.model, logger: logger) {
+        case .loaded(let drafter):
+            logLookupOverride(spec: spec, logger: logger)
+            return ClusteredOutputHeadRuntime.attachIfEnabled(
+                to: drafter, target: context.model, spec: spec.clusteredHead, logger: logger)
+        case .stop:
+            return nil
+        case .fallback:
+            return attachStandardMTPDrafter(
+                context: context, directory: directory, modelPath: modelPath,
+                assistants: assistants, spec: spec, logger: logger)
+        }
+    }
+}
+
+private extension MLXInferenceEngine {
+    static func attachStandardMTPDrafter(
+        context: ModelContext, directory: URL, modelPath: String, assistants: [URL],
+        spec: EngineConfiguration, logger: BasaltLogger
+    ) -> (any MTPDrafterModel)? {
         let explicitMTP = spec.mtp || spec.dflash || spec.speculativePolicy == .always || spec.mtpModel != nil
         let logSkip: @Sendable (String) -> Void = { message in
             if explicitMTP { logger.warn(message) } else { logger.debug(message) }
@@ -263,7 +283,7 @@ extension MLXInferenceEngine {
         }
     }
 
-    private static func logLookupOverride(spec: EngineConfiguration, logger: BasaltLogger) {
+    static func logLookupOverride(spec: EngineConfiguration, logger: BasaltLogger) {
         if spec.speculativeLookup && !spec.lookupChain {
             logger.warn("--mtp with --speculative-lookup: lookup wins, so the MTP head drafts only for requests that set speculative_lookup to false")
         } else if spec.lookupChain {

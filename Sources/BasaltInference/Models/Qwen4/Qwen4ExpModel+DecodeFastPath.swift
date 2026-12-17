@@ -212,9 +212,7 @@ private extension Qwen4ExpTextModel {
     ) -> (hyper: MLXArray, cursor: Int) {
         let missedAll = concatenated(run.records.map(\.missed), axis: 0)
         let routedAll = concatenated(run.records.map(\.routed), axis: 0)
-        var toEval: [MLXArray] = [missedAll, routedAll, run.hyper]
-        toEval.append(contentsOf: run.layerInputs)
-        eval(toEval)
+        eval([missedAll, routedAll, run.hyper])
         let missedHost = missedAll.asArray(Int32.self)
         let routedHost = routedAll.asArray(Int32.self)
         if let badOffset = missedHost.firstIndex(where: { $0 != 0 }) {

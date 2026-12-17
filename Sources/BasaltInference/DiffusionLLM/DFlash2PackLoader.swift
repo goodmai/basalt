@@ -1,0 +1,366 @@
+import BasaltCore
+import Foundation
+import MLX
+import MLXLLM
+import MLXLMCommon
+import MLXNN
+
+public struct DF2PTensorEntry: Sendable, Equatable {
+    public let name: String
+    public let dtype: String
+    public let rows: Int
+    public let cols: Int
+    public let offset: Int
+    public let bytes: Int
+}
+
+public struct DF2PIndex: Sendable, Equatable {
+    public let metadata: [String: String]
+    public let tensors: [DF2PTensorEntry]
+    public let dataBaseOffset: Int
+}
+
+public enum DFlash2PackLoader {
+    public static let magicBytes: [UInt8] = [0x44, 0x46, 0x32, 0x50]
+
+    public static func defaultCachePackURL() -> URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appending(component: ".cache")
+            .appending(component: "basalt")
+            .appending(component: "dflash2")
+            .appending(component: "dflash2-q4_0-sel4.pack")
+    }
+
+    public static func defaultCacheDraftVocabURL() -> URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appending(component: ".cache")
+            .appending(component: "basalt")
+            .appending(component: "dflash2")
+            .appending(component: "qwen4-draft-vocab-85k.bin")
+    }
+
+    public static func parseIndex(data: Data) throws(BasaltError) -> DF2PIndex {
+        guard data.count >= 12, Array(data.prefix(4)) == magicBytes else {
+            throw .weightsCorrupted(path: "dflash2.pack", reason: "Not a valid DF2P binary pack")
+        }
+        let raw = data.bytes
+        let version = UInt32(littleEndian: raw.unsafeLoadUnaligned(fromByteOffset: 4, as: UInt32.self))
+        guard version == 1 else {
+            throw .weightsCorrupted(path: "dflash2.pack", reason: "Unsupported DF2P version \(version)")
+        }
+        let indexLen = Int(UInt32(littleEndian: raw.unsafeLoadUnaligned(fromByteOffset: 8, as: UInt32.self)))
+        guard indexLen > 0, 12 + indexLen <= data.count else {
+            throw .weightsCorrupted(path: "dflash2.pack", reason: "Invalid DF2P index length \(indexLen)")
+        }
+        let textData = data[12 ..< (12 + indexLen)]
+        guard let text = String(data: textData, encoding: .utf8) else {
+            throw .weightsCorrupted(path: "dflash2.pack", reason: "DF2P index is not valid UTF-8")
+        }
+        var meta: [String: String] = [:]
+        var tensors: [DF2PTensorEntry] = []
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let parts = rawLine.split(separator: " ", omittingEmptySubsequences: true)
+            guard let tag = parts.first else { continue }
+            if tag == "cfg", parts.count >= 3 {
+                meta[String(parts[1])] = String(parts[2])
+            } else if tag == "t", parts.count >= 7,
+                      let rows = Int(parts[3]),
+                      let cols = Int(parts[4]),
+                      let off = Int(parts[5]),
+                      let byteLen = Int(parts[6]) {
+                tensors.append(DF2PTensorEntry(
+                    name: String(parts[1]),
+                    dtype: String(parts[2]),
+                    rows: rows,
+                    cols: cols,
+                    offset: off,
+                    bytes: byteLen
+                ))
+            }
+        }
+        return DF2PIndex(metadata: meta, tensors: tensors, dataBaseOffset: 12 + indexLen)
+    }
+
+    public static func makeConfig(from index: DF2PIndex, targetHiddenSize: Int) -> DFlash2Config {
+        let m = index.metadata
+        let hidden = Int(m["hidden"] ?? "") ?? max(64, targetHiddenSize)
+        let layers = Int(m["layers"] ?? "") ?? 5
+        let heads = Int(m["heads"] ?? "") ?? max(1, hidden / 128)
+        let kvHeads = Int(m["kv_heads"] ?? "") ?? heads
+        let inter = Int(m["inter"] ?? "") ?? (hidden * 3)
+        let window = Int(m["window"] ?? "") ?? 2048
+        let block = Int(m["block"] ?? "") ?? 8
+        let maskToken = Int(m["mask_token"] ?? "") ?? 0
+        let convGroup = Int(m["conv_group"] ?? "") ?? 0
+        let rank = Int(m["rank"] ?? "") ?? 0
+        let topK = Int(m["top_k"] ?? "") ?? 16
+        let vocab = Int(m["vocab"] ?? "") ?? 0
+        let taps = (m["taps"] ?? "").split(separator: ",").compactMap { Int($0) }
+        var cfg = DFlash2Config(
+            hiddenSize: hidden,
+            numHiddenLayers: layers,
+            numAttentionHeads: heads,
+            blockSize: block,
+            maskTokenId: maskToken,
+            targetLayerIds: taps.isEmpty ? [0] : taps
+        )
+        cfg.targetHiddenSize = max(1, targetHiddenSize)
+        cfg.numKeyValueHeads = max(1, kvHeads)
+        cfg.intermediateSize = max(1, inter)
+        cfg.attentionWindow = max(1, window)
+        cfg.ringSize = max(cfg.attentionWindow + 16, 2064)
+        if let eps = Float(m["eps"] ?? "") { cfg.rmsNormEps = eps }
+        if let theta = Float(m["rope_theta"] ?? "") { cfg.ropeTheta = theta }
+        cfg.tapStyle = .blockInput
+        if convGroup > 0 {
+            cfg.convGroupSize = convGroup
+            cfg.useDynamicConv = true
+        }
+        if rank > 0, vocab > 0 {
+            cfg.selectorRank = rank
+            cfg.selectorTopK = topK
+            cfg.selectorVocabSize = vocab
+            cfg.useCandidateSelector = true
+        }
+        return cfg
+    }
+}
+
+extension DFlash2PackLoader {
+    public static func loadDraftModel(
+        from url: URL,
+        targetHiddenSize: Int,
+        weightDType: DType = .bfloat16
+    ) throws(BasaltError) -> DFlash2DraftModel {
+        let data: Data
+        do {
+            data = try Data(contentsOf: url, options: [.mappedIfSafe])
+        } catch {
+            throw .weightsCorrupted(path: url.path, reason: error.localizedDescription)
+        }
+        let index = try parseIndex(data: data)
+        let config = makeConfig(from: index, targetHiddenSize: targetHiddenSize)
+        let draft = DFlash2DraftModel(config)
+        var weights: [String: MLXArray] = [:]
+        weights.reserveCapacity(index.tensors.count * 3)
+        var predQ4: MLXArray?
+        var succQ4: MLXArray?
+
+        for entry in index.tensors {
+            let start = index.dataBaseOffset + entry.offset
+            let end = start + entry.bytes
+            guard start >= index.dataBaseOffset, entry.bytes >= 0, end <= data.count else {
+                throw .weightsCorrupted(path: url.path, reason: "Out-of-bounds tensor \(entry.name)")
+            }
+            let slice = data[start ..< end]
+            if entry.name == "candidate_selector.predecessor_codebook", entry.dtype == "q4_0" {
+                predQ4 = rawQ4Array(slice: slice, rows: entry.rows, cols: entry.cols)
+                continue
+            }
+            if entry.name == "candidate_selector.successor_codebook", entry.dtype == "q4_0" {
+                succQ4 = rawQ4Array(slice: slice, rows: entry.rows, cols: entry.cols)
+                continue
+            }
+            try insertTensor(slice: slice, entry: entry, weightDType: weightDType, into: &weights)
+        }
+
+        FlintModel.quantizeModulesMatchingPackedWeights(in: draft, weights: weights)
+        do {
+            try draft.update(parameters: ModuleParameters.unflattened(weights), verify: [.noUnusedKeys])
+        } catch {
+            throw .weightsCorrupted(path: url.path, reason: "DF2P weight apply failed: \(error.localizedDescription)")
+        }
+        if let predQ4, let succQ4, let selector = draft.candidateSelector {
+            selector.setQ4Codebooks(predecessorQ4: predQ4, successorQ4: succQ4)
+        }
+        eval(draft)
+        let q4Codebooks = [predQ4, succQ4].compactMap { $0 }
+        if !q4Codebooks.isEmpty { eval(q4Codebooks) }
+        Stream.defaultStream.synchronize()
+        return draft
+    }
+
+    static func loadSidecarDrafter(
+        packURL: URL,
+        target: any LanguageModel,
+        draftVocabURL: URL? = nil
+    ) throws(BasaltError) -> (drafter: any MTPDrafterModel, source: URL) {
+        let targetHidden = inferredHiddenSize(for: target)
+        let draft = try loadDraftModel(from: packURL, targetHiddenSize: targetHidden)
+        let shortlist = loadShortlist(packURL: packURL, draftVocabURL: draftVocabURL, target: target)
+        let adapter = DFlashSidecarAdapter(
+            draftModel: draft,
+            targetHiddenSize: targetHidden,
+            shortlist: shortlist
+        )
+        DFlashSidecarAdapter.attachTargetConfiguration(draft.config, to: target)
+        return (GreedyDraftingMTPDrafter(adapter), packURL)
+    }
+
+    private static func inferredHiddenSize(for target: any LanguageModel) -> Int {
+        if let q4Exp = target as? Qwen4ExpModel { return q4Exp.configuration.base.hiddenSize }
+        if let q4 = target as? Qwen4Model { return q4.configuration.hiddenSize }
+        if let ink = target as? Inkling2Model { return ink.config.hiddenSize }
+        return 2048
+    }
+
+    private static func loadShortlist(
+        packURL: URL,
+        draftVocabURL: URL?,
+        target: any LanguageModel
+    ) -> DraftShortlistVocabulary? {
+        let fallback = packURL.deletingLastPathComponent().appending(component: "qwen4-draft-vocab-85k.bin")
+        let candidate = draftVocabURL ?? fallback
+        guard FileManager.default.fileExists(atPath: candidate.path) else { return nil }
+        return DFlashSidecarAdapter.loadShortlist(from: candidate, target: target, requantizeBits: 8)
+    }
+}
+
+extension DFlash2PackLoader {
+    private static func rawQ4Array(slice: Data, rows: Int, cols: Int) -> MLXArray {
+        let blockBytes = (cols / 32) * 18
+        return MLXArray(Array(slice), [rows, blockBytes])
+    }
+
+    private static func insertTensor(
+        slice: Data,
+        entry: DF2PTensorEntry,
+        weightDType: DType,
+        into weights: inout [String: MLXArray]
+    ) throws(BasaltError) {
+        switch entry.dtype {
+        case "f32":
+            weights[entry.name] = decodeFloat32(slice: slice, entry: entry)
+        case "bf16":
+            weights[entry.name] = decodeBFloat16(slice: slice, entry: entry)
+        case "q4_0":
+            let prefix = entry.name.hasSuffix(".weight") ? String(entry.name.dropLast(".weight".count)) : entry.name
+            let affine = convertQ4_0ToAffine4Bit(slice: slice, rows: entry.rows, cols: entry.cols, scaleDType: weightDType)
+            weights["\(prefix).weight"] = affine.weight
+            weights["\(prefix).scales"] = affine.scales
+            weights["\(prefix).biases"] = affine.biases
+        case "q8_0":
+            let floats = GGUFDequant.floats(slice.bytes, type: .q8_0, count: entry.rows * entry.cols)
+            weights[entry.name] = MLXArray(floats, [entry.rows, entry.cols]).asType(weightDType)
+        default:
+            throw .weightsCorrupted(path: entry.name, reason: "Unsupported DF2P tensor dtype \(entry.dtype)")
+        }
+    }
+
+    private static func decodeFloat32(slice: Data, entry: DF2PTensorEntry) -> MLXArray {
+        let count = entry.rows * entry.cols
+        let raw = slice.bytes
+        var vals = [Float](repeating: 0, count: count)
+        for i in 0 ..< count {
+            let bits = UInt32(littleEndian: raw.unsafeLoadUnaligned(fromByteOffset: i * 4, as: UInt32.self))
+            vals[i] = Float(bitPattern: bits)
+        }
+        if entry.cols == 1 { return MLXArray(vals, [entry.rows]) }
+        if entry.name.hasSuffix(".base_kernel"), entry.rows == 4 {
+            return MLXArray(vals, [2, 2, entry.cols])
+        }
+        return MLXArray(vals, [entry.rows, entry.cols])
+    }
+
+    private static func decodeBFloat16(slice: Data, entry: DF2PTensorEntry) -> MLXArray {
+        let count = entry.rows * entry.cols
+        let raw = slice.bytes
+        var vals = [Float](repeating: 0, count: count)
+        for i in 0 ..< count {
+            let bits = UInt16(littleEndian: raw.unsafeLoadUnaligned(fromByteOffset: i * 2, as: UInt16.self))
+            vals[i] = Float(bitPattern: UInt32(bits) << 16)
+        }
+        let shape = entry.cols == 1 ? [entry.rows] : [entry.rows, entry.cols]
+        return MLXArray(vals, shape).asType(.bfloat16)
+    }
+
+    static func convertQ4_0ToAffine4Bit(
+        slice: Data,
+        rows: Int,
+        cols: Int,
+        scaleDType: DType = .bfloat16
+    ) -> (weight: MLXArray, scales: MLXArray, biases: MLXArray) {
+        let blocksPerRow = cols / 32
+        let wordsPerRow = cols / 8
+        var packed = [UInt32](repeating: 0, count: rows * wordsPerRow)
+        var scales = [Float](repeating: 0, count: rows * blocksPerRow)
+        var biases = [Float](repeating: 0, count: rows * blocksPerRow)
+        let raw = slice.bytes
+        for r in 0 ..< rows {
+            for b in 0 ..< blocksPerRow {
+                let off = (r * blocksPerRow + b) * 18
+                let dBits = UInt16(littleEndian: raw.unsafeLoadUnaligned(fromByteOffset: off, as: UInt16.self))
+                let d = Float(Float16(bitPattern: dBits))
+                let sbIdx = r * blocksPerRow + b
+                scales[sbIdx] = d
+                biases[sbIdx] = -8.0 * d
+                let wBase = r * wordsPerRow + b * 4
+                var w0: UInt32 = 0
+                var w1: UInt32 = 0
+                var w2: UInt32 = 0
+                var w3: UInt32 = 0
+                for j in 0 ..< 8 {
+                    let b0 = raw[off + 2 + j]
+                    let b1 = raw[off + 10 + j]
+                    let sh = UInt32(j * 4)
+                    w0 |= UInt32(b0 & 0x0F) << sh
+                    w1 |= UInt32(b1 & 0x0F) << sh
+                    w2 |= UInt32(b0 >> 4) << sh
+                    w3 |= UInt32(b1 >> 4) << sh
+                }
+                packed[wBase] = w0
+                packed[wBase + 1] = w1
+                packed[wBase + 2] = w2
+                packed[wBase + 3] = w3
+            }
+        }
+        return (
+            MLXArray(packed, [rows, wordsPerRow]),
+            MLXArray(scales, [rows, blocksPerRow]).asType(scaleDType),
+            MLXArray(biases, [rows, blocksPerRow]).asType(scaleDType)
+        )
+    }
+}
+
+enum DFlash2PackAttachResult {
+    case loaded(any MTPDrafterModel)
+    case stop
+    case fallback
+}
+
+extension DFlash2PackLoader {
+    static func resolveAndLoadPackDrafter(
+        spec: EngineConfiguration,
+        target: any LanguageModel,
+        logger: BasaltLogger
+    ) -> DFlash2PackAttachResult {
+        guard let packURL = resolvedDFlashPackURL(spec: spec) else {
+            return .fallback
+        }
+        do {
+            let vocabURL = spec.mtpDraftVocabPath.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
+            let loaded = try loadSidecarDrafter(
+                packURL: packURL,
+                target: target,
+                draftVocabURL: vocabURL
+            )
+            logger.info("DFlash2 DF2P pack loaded from \(loaded.source.path)")
+            return .loaded(loaded.drafter)
+        } catch {
+            logger.warn("--dflash-pack: failed to load \(packURL.path) (\(error.localizedDescription)); falling back")
+            return spec.dflashPackPath != nil ? .stop : .fallback
+        }
+    }
+
+    private static func resolvedDFlashPackURL(spec: EngineConfiguration) -> URL? {
+        if let raw = spec.dflashPackPath, !raw.isEmpty {
+            let expanded = (raw as NSString).expandingTildeInPath
+            if FileManager.default.fileExists(atPath: expanded) {
+                return URL(fileURLWithPath: expanded)
+            }
+        }
+        guard spec.dflash else { return nil }
+        let cached = defaultCachePackURL()
+        return FileManager.default.fileExists(atPath: cached.path) ? cached : nil
+    }
+}

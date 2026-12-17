@@ -63,7 +63,9 @@ extension DFlash2SpeculativeRunner {
         )
         let fed = [state.anchor] + proposal.tokens
         let fedTensor = MLXArray(fed.map { Int32($0) })[.newAxis, 0...]
-        let needsSnapshotRollback = state.cache.contains { !$0.isTrimmable || $0.isSnapshotOnly }
+        let needsSnapshotRollback = state.cache.contains {
+            (!$0.isTrimmable && !$0.isTrimmable(after: blockLen + 1)) || $0.isSnapshotOnly
+        }
         let checkpoint = needsSnapshotRollback ? state.cache.map { $0.copy() } : nil
         let (verifyLogits, verifyHidden) = target.forwardWithHidden(tokens: fedTensor, cache: state.cache)
         let (emitted, accepted, hitEOS) = verifyWithProcessor(

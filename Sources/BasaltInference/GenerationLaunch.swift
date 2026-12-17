@@ -319,6 +319,12 @@ struct GenerationLauncher {
             input: LMInput(tokens: input.text.tokens[.ellipsis, start...]), mainModel: context.model,
             drafter: drafter, mainCache: mainCache, drafterState: drafterState, parameters: params,
             blockSize: request.blockSize, components: components)
+        for layer in mainCache {
+            (layer as? Qwen4GDNCache)?.resetCheckpoints(savingCurrent: false)
+        }
+        let liveCacheArrays = mainCache.flatMap { $0.innerState() }
+        if !liveCacheArrays.isEmpty { eval(liveCacheArrays) }
+        Stream.defaultStream.synchronize()
         let (stream, task, prefill, onyx) = handing(iterator, promptTokens: input.text.tokens.dim(-1) - (staged ? reused : 0))
         return MLXInferenceEngine.GenerationLaunch(
             stream: stream, task: task, cache: kept?.cache, reusedTokens: TokenCount(staged ? reused : 0),
@@ -388,7 +394,9 @@ struct GenerationLauncher {
             keptOverride: singlePassRotating ? cache.trimmedRotatingSnapshot(at: resolved.prompt.boundary, state: iterator.state) : nil,
             ownsStateLayers: iterator.state != nil && !singlePassRotating)
     }
+}
 
+extension GenerationLauncher {
     private func applyCacheBlend(
         _ cache: PromptCache, prompt: CachedPrompt, reused: Int
     ) -> (cache: PromptCache, addedTokens: Int?, exactPrefix: Int?) {
@@ -405,22 +413,24 @@ struct GenerationLauncher {
         }
         return (blended.cache, blended.tokens, blended.exactPrefix)
     }
-}
 
-extension GenerationLauncher {
     func stage(
         _ prompt: PromptCache, drafter: any StatefulMTPDrafterModel, state: inout MTPDrafterState, tokens: Range<Int>
     ) -> (cache: PromptCache, prefix: MTPPrefix)? {
         let head = input.text.tokens[.ellipsis, tokens]
+        let batchedHead = head.ndim == 1 ? head[.newAxis] : head
         var emit = LMOutput.State()
         emit[mtpEmitFlagKey] = true
-        let output = context.model(LMInput.Text(tokens: head)[text: .newAxis], cache: prompt.layers, state: emit)
+        let output = Qwen4Model.withPrefillGDNMode(prompt.layers) {
+            context.model(LMInput.Text(tokens: batchedHead), cache: prompt.layers, state: emit)
+        }
         if let hidden = output.state?[mtpLastHiddenStatesKey] {
             drafter.prepareDrafterState(
                 target: context.model, input: MTPPrefillInput(promptTokens: head, targetHidden: hidden, firstBonus: nil),
                 state: &state, sampler: ArgMaxSampler())
         }
         eval(prompt.layers.flatMap { $0.innerState() } + state.cache.flatMap { $0.innerState() })
+        Stream.defaultStream.synchronize()
         return MTPPrefix(state).map { (prompt.snapshot(at: tokens.upperBound, state: nil), $0) }
     }
 

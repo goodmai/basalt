@@ -154,7 +154,15 @@ extension ExpertStore {
             }
         }
         synchronizeSlotWrites(modules: dirtyModules)
-        ExpertReader.read(loadRequests)
+        if loadRequests.count >= 24 {
+            do {
+                try ExpertReader.readBatchedDMA(loadRequests)
+            } catch {
+                ExpertReader.read(loadRequests)
+            }
+        } else if !loadRequests.isEmpty {
+            ExpertReader.read(loadRequests)
+        }
         let warmedBytes = loadRequests.reduce(Int64(0)) { $0 + Int64($1.count) }
         stats.reqBytesHidden += ByteCount(warmedBytes)
     }
