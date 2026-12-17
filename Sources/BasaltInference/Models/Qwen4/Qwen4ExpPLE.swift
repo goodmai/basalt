@@ -64,46 +64,100 @@ package protocol Qwen4PLEHistoryCache: AnyObject {
     var pleHistory: Qwen4PLETokenHistory { get set }
 }
 
-package struct Qwen4PLETokenHistory: Sendable {
-    package var rows: [[Int32]] = []
+package struct Qwen4PLETokenHistory {
+    private var gpuStorage: MLXArray?
+    private var hostStorage: [[Int32]] = []
+
+    package var rows: [[Int32]] {
+        get {
+            if !hostStorage.isEmpty || gpuStorage == nil {
+                return hostStorage
+            }
+            return Self.materializeRows(from: gpuStorage)
+        }
+        set {
+            hostStorage = newValue
+            gpuStorage = nil
+        }
+    }
 
     package init() {}
 
+    package func gpuHistoryArray() -> MLXArray? {
+        if let gpuStorage {
+            return gpuStorage
+        }
+        guard !hostStorage.isEmpty else { return nil }
+        return Self.packRows(hostStorage)
+    }
+
     package mutating func append(_ tokens: MLXArray, limit: Int) {
-        let normalized = tokens.ndim == 1 ? tokens.reshaped(1, -1) : tokens
+        let normalized = (tokens.ndim == 1 ? tokens.reshaped(1, -1) : tokens).asType(.int32)
         let batch = normalized.dim(0)
         let steps = normalized.dim(1)
         guard batch > 0, steps > 0, limit > 0 else { return }
-        let flat = normalized.asType(.int32).asArray(Int32.self)
-        if rows.count < batch {
-            rows.append(contentsOf: Array(repeating: [], count: batch - rows.count))
+        if gpuStorage == nil && !hostStorage.isEmpty {
+            gpuStorage = Self.packRows(hostStorage)
         }
-        for b in 0 ..< batch {
-            let start = b * steps
-            rows[b].append(contentsOf: flat[start ..< (start + steps)])
-            if rows[b].count > limit {
-                rows[b].removeFirst(rows[b].count - limit)
-            }
+        hostStorage.removeAll(keepingCapacity: true)
+        let updated: MLXArray
+        if let existing = gpuStorage, existing.dim(0) == batch {
+            let combined = concatenated([existing, normalized], axis: 1)
+            let total = combined.dim(1)
+            updated = total > limit ? contiguous(combined[0..., (total - limit)...]) : combined
+        } else {
+            updated = steps > limit ? contiguous(normalized[0..., (steps - limit)...]) : contiguous(normalized)
         }
+        gpuStorage = updated
     }
 
     package mutating func trim(_ n: Int) {
         guard n > 0 else { return }
-        for b in rows.indices {
-            rows[b].removeLast(min(n, rows[b].count))
+        if let existing = gpuStorage {
+            let keep = max(0, existing.dim(1) - n)
+            gpuStorage = keep > 0 ? contiguous(existing[0..., 0 ..< keep]) : nil
+        }
+        for b in hostStorage.indices {
+            hostStorage[b].removeLast(min(n, hostStorage[b].count))
         }
     }
 
     package func encodedMeta() -> String? {
-        guard !rows.isEmpty else { return nil }
-        return "ple:" + rows.map { $0.map(String.init).joined(separator: ",") }.joined(separator: ";")
+        let current = rows
+        guard !current.isEmpty else { return nil }
+        return "ple:" + current.map { $0.map(String.init).joined(separator: ",") }.joined(separator: ";")
     }
 
     package mutating func decodeMeta(from metaState: [String]) {
         guard let entry = metaState.first(where: { $0.hasPrefix("ple:") }) else { return }
         let payload = entry.dropFirst(4)
-        rows = payload.split(separator: ";", omittingEmptySubsequences: false).map { row in
+        hostStorage = payload.split(separator: ";", omittingEmptySubsequences: false).map { row in
             row.isEmpty ? [] : row.split(separator: ",").compactMap { Int32($0) }
+        }
+        gpuStorage = nil
+    }
+
+    private static func packRows(_ rows: [[Int32]]) -> MLXArray? {
+        guard let maxLen = rows.map(\.count).max(), maxLen > 0 else { return nil }
+        var flat: [Int32] = []
+        flat.reserveCapacity(rows.count * maxLen)
+        for row in rows {
+            if row.count < maxLen {
+                flat.append(contentsOf: repeatElement(Int32(0), count: maxLen - row.count))
+            }
+            flat.append(contentsOf: row)
+        }
+        return MLXArray(flat, [rows.count, maxLen])
+    }
+
+    package static func materializeRows(from array: MLXArray?) -> [[Int32]] {
+        guard let array, array.ndim == 2, array.dim(0) > 0, array.dim(1) > 0 else { return [] }
+        let batch = array.dim(0)
+        let steps = array.dim(1)
+        let flat = array.asType(.int32).asArray(Int32.self)
+        return (0 ..< batch).map { b in
+            let start = b * steps
+            return Array(flat[start ..< (start + steps)])
         }
     }
 }
@@ -132,6 +186,8 @@ package final class Qwen4ExpPLEBlock: Module {
         self._pleNorm.wrappedValue = Qwen4RMSNorm(dimensions: config.base.hiddenSize, eps: config.base.rmsNormEps)
         super.init()
     }
+
+    package var hasAttachedRowStore: Bool { rowStore != nil }
 
     package func attachRowStore(_ store: NGramRowStore?) {
         self.pendingPrefetch = nil
@@ -204,14 +260,18 @@ package final class Qwen4ExpPLEBlock: Module {
         tokenIds: MLXArray,
         previousToken: Int32 = 0,
         previousTokens: [[Int32]] = [],
+        gpuHistory: MLXArray? = nil,
         dtype: DType
     ) throws(BasaltError) -> MLXArray {
         let normalized = tokenIds.ndim == 1 ? tokenIds.reshaped(1, -1) : tokenIds
         let batch = normalized.dim(0)
         let steps = normalized.dim(1)
-        let indices = computeRowIndices(tokenIds: normalized, previousToken: previousToken, previousTokens: previousTokens)
         let rows: MLXArray
         if let rowStore {
+            let effectivePrevious = previousTokens.isEmpty
+            ? Qwen4PLETokenHistory.materializeRows(from: gpuHistory)
+            : previousTokens
+        let indices = computeRowIndices(tokenIds: normalized, previousToken: previousToken, previousTokens: effectivePrevious)
             if let pending = pendingPrefetch, pending.indices == indices {
                 pendingPrefetch = nil
                 rows = try rowStore.consumePrefetch(pending.flight).reshaped(batch, steps, pleEmbeddingDim)
@@ -220,7 +280,12 @@ package final class Qwen4ExpPLEBlock: Module {
                 rows = try rowStore.lookup(indices).reshaped(batch, steps, pleEmbeddingDim)
             }
         } else {
-            let idxArray = MLXArray(indices.map(Int32.init))
+            let idxArray = resolveResidentIndices(
+                normalized: normalized,
+                previousToken: previousToken,
+                previousTokens: previousTokens,
+                gpuHistory: gpuHistory
+            )
             rows = pleEmbedding.ngramEmbedding.lookup(idxArray).reshaped(batch, steps, pleEmbeddingDim)
         }
         return pleNorm(pleProj(rows.asType(dtype)))
@@ -230,20 +295,56 @@ package final class Qwen4ExpPLEBlock: Module {
         _ tokenIds: MLXArray,
         previousToken: Int32 = 0,
         previousTokens: [[Int32]] = [],
+        gpuHistory: MLXArray? = nil,
         dtype: DType
     ) -> MLXArray {
         do {
-            return try forward(tokenIds: tokenIds, previousToken: previousToken, previousTokens: previousTokens, dtype: dtype)
+            return try forward(
+                tokenIds: tokenIds,
+                previousToken: previousToken,
+                previousTokens: previousTokens,
+                gpuHistory: gpuHistory,
+                dtype: dtype
+            )
         } catch {
             BasaltLogger(module: "Qwen4ExpPLE").warn("Falling back to resident table after rowStore error: \(error)")
             let normalized = tokenIds.ndim == 1 ? tokenIds.reshaped(1, -1) : tokenIds
             let batch = normalized.dim(0)
             let steps = normalized.dim(1)
-            let indices = computeRowIndices(tokenIds: normalized, previousToken: previousToken, previousTokens: previousTokens)
+            let idxArray = resolveResidentIndices(
+                normalized: normalized,
+                previousToken: previousToken,
+                previousTokens: previousTokens,
+                gpuHistory: gpuHistory
+            )
             let rows = pleEmbedding.ngramEmbedding
-                .lookup(MLXArray(indices.map(Int32.init)))
+                .lookup(idxArray)
                 .reshaped(batch, steps, pleEmbeddingDim)
             return pleNorm(pleProj(rows.asType(dtype)))
         }
+    }
+
+    private func resolveResidentIndices(
+        normalized: MLXArray,
+        previousToken: Int32,
+        previousTokens: [[Int32]],
+        gpuHistory: MLXArray?
+    ) -> MLXArray {
+        if previousTokens.isEmpty,
+           let gpuIndices = Qwen4NGramInjectionKernel.hashRowIndicesGPU(
+               tokenIds: normalized,
+               gpuHistory: gpuHistory,
+               previousToken: previousToken,
+               pleVocabSize: pleVocabSize,
+               pleNGramSize: pleNGramSize
+           )
+        {
+            return gpuIndices
+        }
+        let effectivePrevious = previousTokens.isEmpty
+            ? Qwen4PLETokenHistory.materializeRows(from: gpuHistory)
+            : previousTokens
+        let indices = computeRowIndices(tokenIds: normalized, previousToken: previousToken, previousTokens: effectivePrevious)
+        return MLXArray(indices.map(Int32.init))
     }
 }

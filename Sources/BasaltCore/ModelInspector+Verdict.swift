@@ -78,24 +78,9 @@ extension ModelInspector {
         init(json: [String: Any]?) {
             guard let json else { return }
             if let quantization = json["quantization"] as? [String: Any] {
-                bits = quantization["bits"] as? Int
-                groupSize = quantization["group_size"] as? Int
-                mode = quantization["quant_method"] as? String == "nf4" ? "nf4" : quantization["mode"] as? String
-                for (layer, value) in quantization {
-                    if let override = value as? [String: Any], let size = override["group_size"] as? Int {
-                        layerGroupSizes[layer] = size
-                    }
-                }
+                applyQuantizationSection(quantization, isLegacy: false)
             } else if let quantization = json["quantization_config"] as? [String: Any] {
-                bits = quantization["bits"] as? Int ?? quantization["weight_bits"] as? Int
-                groupSize = quantization["group_size"] as? Int
-                let quantMethod = quantization["quant_method"] as? String
-                mode = (quantMethod == nil || quantMethod == "mlx") ? (quantization["mode"] as? String) : quantMethod
-                for (layer, value) in quantization {
-                    if let override = value as? [String: Any], let size = override["group_size"] as? Int {
-                        layerGroupSizes[layer] = size
-                    }
-                }
+                applyQuantizationSection(quantization, isLegacy: true)
             }
             if let qtip = json["qtip_quantization"] as? [String: Any], let bpw = qtip["bpw"] as? Double {
                 qtipBPW = bpw
@@ -106,6 +91,27 @@ extension ModelInspector {
             applyModuleManifest(json, key: "flatquant_quantization", modeName: "flatquant")
             applyModuleManifest(json, key: "lirquant_quantization", modeName: "lirquant")
             dtype = json["torch_dtype"] as? String
+        }
+
+        private mutating func applyQuantizationSection(_ quantization: [String: Any], isLegacy: Bool) {
+            let qMethod = (quantization["quant_method"] as? String)?.lowercased()
+            let isD4S4 = qMethod == "d4s4" || qMethod == "lattice:d4"
+            bits = (quantization["bits"] as? Int)
+                ?? (isLegacy ? quantization["weight_bits"] as? Int : nil)
+                ?? (isD4S4 ? 2 : nil)
+            groupSize = quantization["group_size"] as? Int
+            if isD4S4 {
+                mode = "d4s4"
+            } else if !isLegacy {
+                mode = qMethod == "nf4" ? "nf4" : quantization["mode"] as? String
+            } else {
+                mode = (qMethod == nil || qMethod == "mlx") ? (quantization["mode"] as? String) : quantization["quant_method"] as? String
+            }
+            for (layer, value) in quantization {
+                if let override = value as? [String: Any], let size = override["group_size"] as? Int {
+                    layerGroupSizes[layer] = size
+                }
+            }
         }
 
         private mutating func applyModuleManifest(_ json: [String: Any], key: String, modeName: String) {
@@ -172,6 +178,8 @@ extension ModelInspector {
             return BitWidth(bits: bits, description: "\(bits)-bit quantized (from config.json; no packed layers to measure)")
         } else if config.mode?.lowercased() == "mxfp4" {
             return BitWidth(bits: 4, description: "4-bit quantized (MXFP4)")
+        } else if config.mode?.lowercased() == "d4s4" {
+            return BitWidth(bits: 2, description: "2-bit quantized (D4S4)")
         } else if dtypes.contains("I8") || dtypes.contains("U8") {
             return BitWidth(bits: 8, description: "8-bit quantized")
         } else if dtypes.contains("F16") || dtypes.contains("BF16") || configDtype?.contains("float16") == true {

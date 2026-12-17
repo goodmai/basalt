@@ -16,6 +16,7 @@ public enum ConversionTargetFamily: String, Sendable, CaseIterable, Identifiable
     case qtipBudget
     case gsqRCO
     case ggufQ2_0
+    case d4s4
     case lamqTrellis
     case lamqLloydMax
     case lamqNested4
@@ -41,6 +42,7 @@ public enum ConversionTargetFamily: String, Sendable, CaseIterable, Identifiable
         case .qtipBudget: "QTIP Mixed Budget"
         case .gsqRCO: "GSQ-RCO Mixed"
         case .ggufQ2_0: "GGUF Q2_0 (64-Block 2-Bit)"
+        case .d4s4: "D4S4 Lattice (2.1 bpw)"
         case .lamqTrellis: "LAMQ Trellis (rtr / ht / rtr0p5)"
         case .lamqLloydMax: "LAMQ Lloyd-Max (lm)"
         case .lamqNested4: "LAMQ Nested (nested4)"
@@ -144,6 +146,8 @@ public struct ConversionDraft: Sendable, Equatable {
             .gsqRCO(bpw: budgetBPW)
         case .ggufQ2_0:
             .ggufQ2_0
+        case .d4s4:
+            .d4s4
         case .lamqTrellis:
             lamqTrellisVariant == .rtr0p5
                 ? .lamqRowTrellis05
@@ -170,7 +174,7 @@ public struct ConversionDraft: Sendable, Equatable {
         case .lamqLloydMax: [4, 5, 6, 8]
         case .lamqNested4: [4]
         case .affine: [2, 3, 4, 5, 6, 8]
-        case .macaqMoE, .mxfp4, .nvfp4, .nf4, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .dense, .gaugeRoPE, .tucker3dGaugeRoPE: [bits]
+        case .macaqMoE, .mxfp4, .nvfp4, .nf4, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .d4s4, .dense, .gaugeRoPE, .tucker3dGaugeRoPE: [bits]
         }
     }
 

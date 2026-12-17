@@ -249,10 +249,25 @@ package final class Qwen4GatedDeltaNet: Module {
         let (qNorm, kNorm, v, newConvState) = computeConvAndQKV(
             qkv: qkv, convState: convState, batch: b, seqLen: s, dtype: dtype
         )
-        let (y, newRecState) = gatedDeltaUpdate(
-            q: qNorm, k: kNorm, v: v, a: aIn, b: betaIn,
-            aLog: aLog, dtBias: dtBias, state: gdnCache?[1] ?? arraysCache?[1],
-            mask: effectiveMask, useKernel: allowKernel
+        if s == 1, effectiveMask == nil, allowKernel,
+           let upd = Qwen4GDNUzuKernels.deltaNetUpdate(Qwen4GDNUpdateInputs(
+               q: qNorm, k: kNorm, v: v, z: z, a: aIn, b: betaIn,
+               aLog: aLog, dtBias: dtBias, normWeight: norm.weight,
+               state: gdnCache?[1] ?? arraysCache?[1], eps: norm.eps, useSigmoid: norm.useSigmoid
+           ))
+        {
+            storeCacheState(
+                convState: newConvState, recState: upd.nextState, steps: s,
+                gdnCache: gdnCache, arraysCache: arraysCache
+            )
+            return finishOutput(upd.gated, batch: b, steps: s, layerIdx: layerIdx, probe: probe)
+        }
+        let chunkedInputs = Qwen4GDNChunkedInputs(
+            q: qNorm, k: kNorm, v: v, a: aIn, b: betaIn, aLog: aLog, dtBias: dtBias,
+            state: gdnCache?[1] ?? arraysCache?[1]
+        )
+        let (y, newRecState) = runGDNRecurrence(
+            chunkedInputs, mask: effectiveMask, allowKernel: allowKernel, steps: s
         )
         storeCacheState(
             convState: newConvState, recState: newRecState, steps: s,
@@ -260,6 +275,24 @@ package final class Qwen4GatedDeltaNet: Module {
         )
         let gated = norm(y, gate: z)
         return finishOutput(gated, batch: b, steps: s, layerIdx: layerIdx, probe: probe)
+    }
+
+    private func runGDNRecurrence(
+        _ inputs: Qwen4GDNChunkedInputs,
+        mask: MLXArray?,
+        allowKernel: Bool,
+        steps: Int
+    ) -> (MLXArray, MLXArray) {
+        if steps > 1, mask == nil, allowKernel,
+           let chunked = Qwen4GDNUzuKernels.chunkedPrefill(inputs)
+        {
+            return chunked
+        }
+        return gatedDeltaUpdate(
+            q: inputs.q, k: inputs.k, v: inputs.v, a: inputs.a, b: inputs.b,
+            aLog: inputs.aLog, dtBias: inputs.dtBias, state: inputs.state,
+            mask: mask, useKernel: allowKernel
+        )
     }
 
     private func projectInputs(
@@ -474,5 +507,51 @@ extension Qwen4GatedDeltaNet {
             finalGated = perHead.transposed(0, 2, 1, 3)
         }
         return outProj(finalGated.reshaped(batch, steps, valueDim))
+    }
+
+    package func treeVerifyForward(
+        _ x: MLXArray,
+        parents: MLXArray,
+        trieStart: MLXArray,
+        trieEnd: MLXArray,
+        cache: (any KVCache)?
+    ) -> (output: MLXArray, verify: Qwen4GDNTreeVerifyResult, qkv: MLXArray)? {
+        guard !training, conv1d.bias == nil, conv1d.groups == convDim,
+              conv1d.padding == 0, conv1d.stride == 1, conv1d.dilation == 1
+        else { return nil }
+        let (b, s) = (x.dim(0), x.dim(1))
+        let (qkv, z, aIn, betaIn) = projectInputs(x, batch: b, steps: s)
+        let arraysCache = cache as? ArraysCache
+        let gdnCache = cache as? Qwen4GDNCache
+        let inputs = Qwen4GDNTreeVerifyInputs(
+            qkv: qkv, z: z, a: aIn, b: betaIn, convWeight: conv1d.weight,
+            aLog: aLog, dtBias: dtBias, normWeight: norm.weight,
+            priorConv: gdnCache?[0] ?? arraysCache?[0], recState: gdnCache?[1] ?? arraysCache?[1],
+            parents: parents, trieStart: trieStart, trieEnd: trieEnd,
+            eps: norm.eps, useSigmoid: norm.useSigmoid
+        )
+        guard let res = Qwen4GDNUzuKernels.treeVerify(inputs, geometry: gdnGeometry) else { return nil }
+        return (outProj(res.gated.reshaped(b, s, valueDim)), res, qkv)
+    }
+
+    package func commitTreeVerify(
+        _ verify: Qwen4GDNTreeVerifyResult,
+        qkv: MLXArray,
+        acceptedIndices: MLXArray,
+        cache: (any KVCache)?
+    ) -> Bool {
+        let arraysCache = cache as? ArraysCache
+        let gdnCache = cache as? Qwen4GDNCache
+        let inputs = Qwen4GDNStateAdvanceInputs(
+            k: verify.k, v: verify.v, logDecay: verify.logDecay, beta: verify.beta,
+            acceptedIndices: acceptedIndices, recState: gdnCache?[1] ?? arraysCache?[1],
+            qkv: qkv, convState: gdnCache?[0] ?? arraysCache?[0], convKernelSize: convKernelSize
+        )
+        guard let adv = Qwen4GDNUzuKernels.stateAdvance(inputs) else { return false }
+        storeCacheState(
+            convState: adv.nextConvState, recState: adv.nextRecState,
+            steps: acceptedIndices.size, gdnCache: gdnCache, arraysCache: arraysCache
+        )
+        return true
     }
 }

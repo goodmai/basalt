@@ -33,12 +33,15 @@ extension UniversalModelConverter {
             || format.hasPrefix("lirquant:")
             || format.hasPrefix("affine:")
             || format.hasPrefix("lamq:")
+            || format == "d4s4"
+            || format == "uzu"
+            || format.hasPrefix("uzu:")
             || format.hasPrefix("dense:")
     }
 
     static func isResidentTarget(_ target: QuantizationTarget) -> Bool {
         switch target {
-        case .denseBF16, .denseFP16, .affine, .mixed, .mxfp4, .nvfp4, .nf4, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4:
+        case .denseBF16, .denseFP16, .affine, .mixed, .mxfp4, .nvfp4, .nf4, .d4s4, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4:
             return false
         case .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqMXFP4, .macaqMoEBudget,
              .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .gaugeRoPE, .tucker3dGaugeRoPE:

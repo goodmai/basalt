@@ -4,6 +4,7 @@ enum Qwen4DecodeKernelMSL {
     static let header = """
         #include <metal_simdgroup>
         #include <metal_math>
+        \(Qwen4UzuCacheControlMSL.header)
 
         inline float q4d_wht32(float v, int lane) {
             for (int h = 1; h < 32; h <<= 1) {
@@ -161,10 +162,22 @@ enum Qwen4DecodeKernelMSL {
         const device uint4* wRow = reinterpret_cast<const device uint4*>(w + size_t(row) * size_t(64));
         const int kOff = sub * 64;
         float xsum = 0.0f;
-        const float dq = q4d_dot32_u4_tg(wRow[sub * 2], tg_x + kOff, xsum)
-                       + q4d_dot32_u4_tg(wRow[sub * 2 + 1], tg_x + kOff + 32, xsum);
+        const float dq = q4d_dot32_u4_tg(
+                               load_cache_control<CachePolicy::BypassL1L2>(wRow + sub * 2),
+                               tg_x + kOff,
+                               xsum
+                           )
+                       + q4d_dot32_u4_tg(
+                               load_cache_control<CachePolicy::BypassL1L2>(wRow + sub * 2 + 1),
+                               tg_x + kOff + 32,
+                               xsum
+                           );
         const size_t sgOff = size_t(row) * size_t(8) + size_t(sub);
-        const float part = fma(dq, float(scales[sgOff]), xsum * float(biases[sgOff]));
+        const float part = fma(
+            dq,
+            float(load_cache_control<CachePolicy::BypassL1>(scales + sgOff)),
+            xsum * float(load_cache_control<CachePolicy::BypassL1>(biases + sgOff))
+        );
         const float total = q4d_sum8_sub(part);
         if (sub == 0) { out[row] = static_cast<T>(total); }
         """
@@ -211,10 +224,26 @@ enum Qwen4DecodeKernelMSL {
                 const device uint* wPtr = w + rIdx * size_t(48) + size_t(sub * 6);
                 const int kOff = sub * 64;
                 float xsum = 0.0f;
-                const float dq = q4d_dot32_q3_tg(wPtr[0], wPtr[1], wPtr[2], tg_x + kOff, xsum)
-                               + q4d_dot32_q3_tg(wPtr[3], wPtr[4], wPtr[5], tg_x + kOff + 32, xsum);
+                const float dq = q4d_dot32_q3_tg(
+                                       load_cache_control<CachePolicy::BypassL1L2>(wPtr + 0),
+                                       load_cache_control<CachePolicy::BypassL1L2>(wPtr + 1),
+                                       load_cache_control<CachePolicy::BypassL1L2>(wPtr + 2),
+                                       tg_x + kOff,
+                                       xsum
+                                   )
+                               + q4d_dot32_q3_tg(
+                                       load_cache_control<CachePolicy::BypassL1L2>(wPtr + 3),
+                                       load_cache_control<CachePolicy::BypassL1L2>(wPtr + 4),
+                                       load_cache_control<CachePolicy::BypassL1L2>(wPtr + 5),
+                                       tg_x + kOff + 32,
+                                       xsum
+                                   );
                 const size_t sgOff = rIdx * size_t(8) + size_t(sub);
-                const float part = fma(dq, float(scales[sgOff]), xsum * float(biases[sgOff]));
+                const float part = fma(
+                    dq,
+                    float(load_cache_control<CachePolicy::BypassL1>(scales + sgOff)),
+                    xsum * float(load_cache_control<CachePolicy::BypassL1>(biases + sgOff))
+                );
                 const float dotVal = q4d_sum8_sub(part);
                 if (sub == 0) {
                     outAcc = fma(float(static_cast<T>(dotVal)), float(router_w[t]), outAcc);

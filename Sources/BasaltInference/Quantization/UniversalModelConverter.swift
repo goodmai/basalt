@@ -449,6 +449,8 @@ extension UniversalModelConverter {
         switch target {
         case .nf4:
             return detected.format.hasPrefix("affine:") && !detected.format.hasPrefix("affine:4:")
+        case .d4s4:
+            return !detected.format.hasPrefix("dense:")
         default:
             return false
         }
@@ -471,6 +473,9 @@ extension UniversalModelConverter {
             return EncodedTargetSummary(shards: res.shards, bytesAfter: res.bytesAfter)
         case .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4:
             let res = try await LAMQUniversalConverter.convertDirectory(request: request, sourceURL: workingSource, outputURL: outputURL, onProgress: onProgress)
+            return EncodedTargetSummary(shards: res.shards, bytesAfter: res.bytesAfter)
+        case .d4s4:
+            let res = try await UzuD4S4Converter.convertDirectory(request: request, sourceURL: workingSource, outputURL: outputURL, onProgress: onProgress)
             return EncodedTargetSummary(shards: res.shards, bytesAfter: res.bytesAfter)
         }
     }

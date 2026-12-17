@@ -38,20 +38,14 @@ package enum UniversalSourceReader {
     }
 
     package static func detect(at directory: URL) throws(BasaltError) -> DetectedSourceCheckpoint {
-        if let container = try detectContainerFileIfPresent(at: directory) {
-            return container
-        }
+        if let container = try detectContainerFileIfPresent(at: directory) { return container }
+        let bytes = directoryWeightBytes(directory)
+        if let uzu = try UzuCheckpointReader.detect(at: directory, bytes: bytes) { return uzu }
         let (json, specialDet) = try readSourceConfigJSON(at: directory)
         if let specialDet { return specialDet }
-        let bytes = directoryWeightBytes(directory)
         if let lamq = try LAMQUniversalConverter.detect(at: directory, bytes: bytes) { return lamq }
-        if let macaq = json["macaq_quantization"] as? [String: Any],
-           let det = detectMACaQ(macaq, bytes: bytes) {
-            return det
-        }
-        if let basis = detectBasisManifest(json, bytes: bytes) {
-            return basis
-        }
+        if let macaq = json["macaq_quantization"] as? [String: Any], let det = detectMACaQ(macaq, bytes: bytes) { return det }
+        if let basis = detectBasisManifest(json, bytes: bytes) { return basis }
         if let tucker = try? Tucker3DNativeLoader.manifest(in: directory) {
             return DetectedSourceCheckpoint(
                 format: "tucker3d-gaugerope:\(tucker.latentHeads)",
@@ -263,9 +257,10 @@ extension UniversalSourceReader {
         dtype: DType,
         onStep: (@Sendable (String) -> Void)?
     ) async throws -> WeightConverter.Summary? {
-        if detected.format.hasPrefix("bslt:") {
-            return try await exportBSLTDense(from: source, to: output, dtype: dtype, onStep: onStep)
+        if detected.format == "d4s4" || detected.format == "uzu" || detected.format.hasPrefix("uzu:") {
+            return try await UzuCheckpointReader.exportCanonicalDense(from: source, to: output, dtype: dtype, onStep: onStep)
         }
+        if detected.format.hasPrefix("bslt:") { return try await exportBSLTDense(from: source, to: output, dtype: dtype, onStep: onStep) }
         if detected.format.hasPrefix("lamq:") { return try LAMQUniversalConverter.exportCanonicalDense(from: source, to: output, dtype: dtype, onStep: onStep) }
         if detected.format.hasPrefix("modelopt:") {
             return try await exportModelOptDense(from: source, to: output, dtype: dtype, onStep: onStep)

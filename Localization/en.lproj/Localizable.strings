@@ -262,6 +262,8 @@
 "GSQ-RCO Mixed" = "GSQ-RCO Mixed";
 "GGUF Q2_0 (64-Block 2-Bit)" = "GGUF Q2_0 (64-Block 2-Bit)";
 "Packs Linear and SwitchLinear weights into 64-element GGUF Q2_0 blocks (2.25 bpw) for native Metal kernels." = "Packs Linear and SwitchLinear weights into 64-element GGUF Q2_0 blocks (2.25 bpw) for native Metal kernels.";
+"D4S4 Lattice (2.1 bpw)" = "D4S4 Lattice (2.1 bpw)";
+"Packs weights into lookup-only D4 lattice codes (4 cols/code, 64 cols/ladder scale) with a 256×4 int8 codebook." = "Packs weights into lookup-only D4 lattice codes (4 cols/code, 64 cols/ladder scale) with a 256×4 int8 codebook.";
 "Dense (BF16 / FP16)" = "Dense (BF16 / FP16)";
 "GaugeRoPE KV Codec (Weights Unchanged)" = "GaugeRoPE KV Codec (Weights Unchanged)";
 "Copies the weights unchanged and stores a calibrated KV codec for --kv-bits gaugerope (Qwen 3.5, 3.6 and 3.8)." = "Copies the weights unchanged and stores a calibrated KV codec for --kv-bits gaugerope (Qwen 3.5, 3.6 and 3.8).";

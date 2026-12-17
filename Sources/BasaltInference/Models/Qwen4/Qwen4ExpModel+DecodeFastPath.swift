@@ -365,8 +365,10 @@ extension Qwen4ExpDecoderLayer {
             return hyperStates + engramPLE(hyperStates, tokenIds: tokenIds, cache: cache)
         }
         if let legacyPLE = ple as? Qwen4ExpPLEBlock, let tokenIds {
-            let prev = (cache as? any Qwen4PLEHistoryCache)?.pleHistory.rows ?? []
-            return hyperStates + MLX.tiled(legacyPLE(tokenIds, previousTokens: prev, dtype: hyperStates.dtype), repetitions: [1, 1, hcCount])
+            let pleHistory = (cache as? any Qwen4PLEHistoryCache)?.pleHistory
+            let prev = legacyPLE.hasAttachedRowStore ? (pleHistory?.rows ?? []) : []
+            let gpuHist = legacyPLE.hasAttachedRowStore ? nil : pleHistory?.gpuHistoryArray()
+            return hyperStates + MLX.tiled(legacyPLE(tokenIds, previousTokens: prev, gpuHistory: gpuHist, dtype: hyperStates.dtype), repetitions: [1, 1, hcCount])
         }
         return hyperStates
     }

@@ -134,7 +134,7 @@ extension ConvertModelSheet {
             recipePicker(draft)
         case .mxfp4, .nvfp4:
             recipePicker(draft)
-        case .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .dense, .gaugeRoPE, .tucker3dGaugeRoPE:
+        case .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .d4s4, .dense, .gaugeRoPE, .tucker3dGaugeRoPE:
             rateBudgetAndKVParameters(draft)
         case .lamqTrellis, .lamqLloydMax, .lamqNested4:
             lamqParameters(draft)
@@ -163,7 +163,7 @@ extension ConvertModelSheet {
                 Text("FP16").tag(true)
             }
             .pickerStyle(.segmented)
-        case .ggufQ2_0, .gaugeRoPE:
+        case .ggufQ2_0, .d4s4, .gaugeRoPE:
             fixedCaptionParameters(draft)
         case .tucker3dGaugeRoPE:
             tucker3dGaugeRoPEParameters(draft)
@@ -186,9 +186,14 @@ extension ConvertModelSheet {
     }
 
     private func fixedCaptionParameters(_ draft: ConversionDraft) -> some View {
-        let message: LocalizedStringKey = draft.family == .ggufQ2_0
-            ? "Packs Linear and SwitchLinear weights into 64-element GGUF Q2_0 blocks (2.25 bpw) for native Metal kernels."
-            : "Copies the weights unchanged and stores a calibrated KV codec for --kv-bits gaugerope (Qwen 3.5, 3.6 and 3.8)."
+        let message: LocalizedStringKey = switch draft.family {
+        case .ggufQ2_0:
+            "Packs Linear and SwitchLinear weights into 64-element GGUF Q2_0 blocks (2.25 bpw) for native Metal kernels."
+        case .d4s4:
+            "Packs weights into lookup-only D4 lattice codes (4 cols/code, 64 cols/ladder scale) with a 256×4 int8 codebook."
+        default:
+            "Copies the weights unchanged and stores a calibrated KV codec for --kv-bits gaugerope (Qwen 3.5, 3.6 and 3.8)."
+        }
         return Text(message)
             .font(.caption2)
             .foregroundStyle(.secondary)

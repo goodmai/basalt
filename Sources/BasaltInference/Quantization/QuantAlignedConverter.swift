@@ -322,6 +322,10 @@ extension UniversalModelConverter {
                 details: "convert: recipe \(recipe.rawValue) does not support target \(request.target.specString)"
             )
         }
+        if request.target == .d4s4, request.containerFormat == .bslt {
+            throw BasaltError.invalidRequestStructure(
+                details: "convert: d4s4 target requires safetensors output format")
+        }
         if recipe == .loftq || recipe == .qpissa {
             try LoftQConfig(
                 iterations: recipe == .qpissa ? 1 : (request.loftqIterations ?? 5),

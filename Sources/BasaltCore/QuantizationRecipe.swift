@@ -33,13 +33,14 @@ public enum QuantizationRecipe: String, Sendable, CaseIterable, Codable, Equatab
     }
 
     public func supports(target: QuantizationTarget) -> Bool {
+        if target == .d4s4 { return self == .rtn }
         guard isQuantAligned else { return true }
         switch target {
         case .affine, .mixed, .mxfp4, .nvfp4, .nf4:
             return true
         case .denseBF16, .denseFP16, .gaugeRoPE, .tucker3dGaugeRoPE,
              .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqMXFP4, .macaqMoEBudget,
-             .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0,
+             .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .d4s4,
              .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4:
             return false
         }
@@ -53,7 +54,7 @@ extension QuantizationTarget {
         case .denseBF16, .denseFP16, .gaugeRoPE, .tucker3dGaugeRoPE,
              .mxfp4, .nvfp4, .nf4,
              .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqMXFP4, .macaqMoEBudget,
-             .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0,
+             .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .d4s4,
              .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4:
             false
         }

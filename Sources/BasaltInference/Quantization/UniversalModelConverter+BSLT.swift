@@ -252,7 +252,7 @@ extension UniversalModelConverter {
         case .macaqMXFP4: .macaqMXFP4
         case .flatQuant: .flatQuant
         case .lirQuant: .lirQuant
-        case .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4: .affine
+        case .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .d4s4, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4: .affine
         }
     }
 
@@ -266,7 +266,7 @@ extension UniversalModelConverter {
         case .nvfp4: return (4, 16)
         case .lamqTrellis(let b, _), .lamqLloydMax(let b): return (b, 64)
         case .lamqNested4: return (4, 64)
-        case .lamqRowTrellis05: return (0, 64)
+        case .lamqRowTrellis05, .d4s4: return (request.target == .d4s4 ? 2 : 0, 64)
         default:
             let q = (config["quantization"] as? [String: Any]) ?? (config["quantization_config"] as? [String: Any])
             return ((q?["bits"] as? Int) ?? 4, (q?["group_size"] as? Int) ?? 64)

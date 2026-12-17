@@ -83,6 +83,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
     case qtipBudget(bpw: Double)
     case gsqRCO(bpw: Double)
     case ggufQ2_0
+    case d4s4
     case gaugeRoPE
     case tucker3dGaugeRoPE(latentHeads: Int, ropeRank: Int?, valueRank: Int?)
     case lamqTrellis(bits: Int, variant: LAMQTrellisVariant)
@@ -110,6 +111,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
         case .qtipBudget(let bpw): String(format: "qtip-budget:%.2f", bpw)
         case .gsqRCO(let bpw): String(format: "gsq-rco:%.2f", bpw)
         case .ggufQ2_0: "q2_0"
+        case .d4s4: "d4s4"
         case .gaugeRoPE: "gaugerope"
         case .tucker3dGaugeRoPE(let rH, let rr, let rv):
             if rr == nil && rv == nil {
@@ -144,6 +146,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
         case .qtipBudget(let bpw): String(format: "QTIP-%.2fbpw", bpw)
         case .gsqRCO(let bpw): String(format: "GSQ-%.2fbpw", bpw)
         case .ggufQ2_0: "Q2_0"
+        case .d4s4: "D4S4"
         case .gaugeRoPE: "GaugeRoPE"
         case .tucker3dGaugeRoPE(let rH, _, _): "Tucker3D-GaugeRoPE-rH\(rH)"
         case .lamqTrellis(let b, let variant): "LAMQ-\(variant.rawValue.uppercased())\(b)"
@@ -169,7 +172,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
 
     public var supportsPVTune: Bool {
         switch self {
-        case .denseBF16, .denseFP16, .macaqLearnedLevels, .macaqVectorCodebook, .gsqRCO, .ggufQ2_0, .gaugeRoPE, .tucker3dGaugeRoPE, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4: false
+        case .denseBF16, .denseFP16, .macaqLearnedLevels, .macaqVectorCodebook, .gsqRCO, .ggufQ2_0, .d4s4, .gaugeRoPE, .tucker3dGaugeRoPE, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4: false
         default: true
         }
     }
@@ -178,7 +181,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
         switch self {
         case .affine, .mixed, .mxfp4, .nvfp4, .nf4, .macaqAffine, .macaqLearnedLevels, .macaqMXFP4, .macaqMoEBudget:
             true
-        case .denseBF16, .denseFP16, .macaqVectorCodebook, .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .gaugeRoPE, .tucker3dGaugeRoPE, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4:
+        case .denseBF16, .denseFP16, .macaqVectorCodebook, .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .d4s4, .gaugeRoPE, .tucker3dGaugeRoPE, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4:
             false
         }
     }
@@ -196,6 +199,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
         case .macaqVectorCodebook(_, let g): 4.0 + 16.0 / Double(g) + 0.08
         case .macaqMXFP4: 4.27
         case .ggufQ2_0: 2.25
+        case .d4s4: 2.125
         case .flatQuant(let b, let g): Double(b) + 32.0 / Double(g) + 0.02
         case .lirQuant(let b, let g, _): Double(b) + 32.0 / Double(g) + 0.03
         case .macaqMoEBudget(let bpw), .qtip(let bpw), .qtipBudget(let bpw), .gsqRCO(let bpw): bpw
@@ -212,7 +216,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
             "mixed:3:4:64", "mxfp4", "nvfp4", "nf4:64",
             "macaq:affine:2:64", "macaq:affine:3:64", "macaq:affine:4:64", "macaq-lv:4:64", "macaq-vq:65536:64", "macaq:mxfp4", "macaq:moe:2.8",
             "flatquant:3:64", "flatquant:4:64", "lirquant:3:64:128", "lirquant:4:64:128",
-            "qtip:2.0", "qtip:2.5", "qtip:3.0", "qtip-budget:2.75", "gsq-rco:3.0", "q2_0",
+            "qtip:2.0", "qtip:2.5", "qtip:3.0", "qtip-budget:2.75", "gsq-rco:3.0", "q2_0", "d4s4",
             "lamq:rtr0p5", "lamq:rtr2", "lamq:rtr3", "lamq:rtr4", "lamq:ht2", "lamq:ht3",
             "lamq:lm4", "lamq:lm5", "lamq:lm6", "lamq:lm8", "lamq:nested4",
             "dense:bf16", "dense:f16", "gaugerope", "tucker3d-gaugerope",
@@ -292,6 +296,9 @@ extension QuantizationTarget {
         "nvfp4": .nvfp4,
         "q2_0": .ggufQ2_0,
         "gguf:q2_0": .ggufQ2_0,
+        "d4s4": .d4s4,
+        "lattice:d4": .d4s4,
+        "uzu:d4s4": .d4s4,
     ]
     private static func parseStandard(head: String, parts: [String]) -> QuantizationTarget? {
         if let fixed = fixedTargets[parts.joined(separator: ":")] {

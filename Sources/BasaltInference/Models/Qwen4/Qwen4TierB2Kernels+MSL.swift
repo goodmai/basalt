@@ -4,6 +4,7 @@ enum Qwen4TierB2MSL {
     static let header = """
         #include <metal_simdgroup>
         #include <metal_math>
+        \(Qwen4UzuCacheControlMSL.header)
 
         constant float Q4B2_Q3_SCALE16[16] = {
             1.0f, 0.125f, 0.015625f, 0.001953125f, 0.000244140625f,
@@ -74,8 +75,12 @@ enum Qwen4TierB2MSL {
 
         template <typename P>
         inline float q4b2_q3_dot64_tg(P wPtr, threadgroup const float* xp) {
-            const uint w0 = wPtr[0], w1 = wPtr[1], w2 = wPtr[2];
-            const uint w3 = wPtr[3], w4 = wPtr[4], w5 = wPtr[5];
+            const uint w0 = load_cache_control<CachePolicy::BypassL1L2>(wPtr + 0);
+            const uint w1 = load_cache_control<CachePolicy::BypassL1L2>(wPtr + 1);
+            const uint w2 = load_cache_control<CachePolicy::BypassL1L2>(wPtr + 2);
+            const uint w3 = load_cache_control<CachePolicy::BypassL1L2>(wPtr + 3);
+            const uint w4 = load_cache_control<CachePolicy::BypassL1L2>(wPtr + 4);
+            const uint w5 = load_cache_control<CachePolicy::BypassL1L2>(wPtr + 5);
             return q4b2_q3_dot16_tg(w0 & 0xffffu, w0 >> 16, w1 & 0xffffu, xp)
                  + q4b2_q3_dot16_tg(w1 >> 16, w2 & 0xffffu, w2 >> 16, xp + 16)
                  + q4b2_q3_dot16_tg(w3 & 0xffffu, w3 >> 16, w4 & 0xffffu, xp + 32)
@@ -182,16 +187,22 @@ extension Qwen4TierB2MSL {
                 for (int r = 0; r <= last; ++r) {
                     const size_t upRow = size_t(upSlot) * size_t(N) + size_t(n0 + r);
                     const device uint* wp = up_w + upRow * size_t(wpr) + size_t(g * 6 + wPair);
-                    const uint h0 = hiHalf ? (wp[1] >> 16) : (wp[0] & 0xffffu);
-                    const uint h1 = hiHalf ? (wp[2] & 0xffffu) : (wp[0] >> 16);
-                    const uint h2 = hiHalf ? (wp[2] >> 16) : (wp[1] & 0xffffu);
+                    const uint wA = load_cache_control<CachePolicy::BypassL1L2>(wp + (hiHalf ? 1 : 0));
+                    const uint wB = load_cache_control<CachePolicy::BypassL1L2>(wp + (hiHalf ? 2 : 1));
+                    const uint h0 = hiHalf ? (wA >> 16) : (wA & 0xffffu);
+                    const uint h1 = hiHalf ? (wB & 0xffffu) : (wA >> 16);
+                    const uint h2 = hiHalf ? (wB >> 16) : (wB & 0xffffu);
                     dqU[r] += q4b2_q3_dot16_reg(h0, h1, h2, xv);
                 }
             }
             for (int r = 0; r <= last; ++r) {
                 const size_t upRow = size_t(upSlot) * size_t(N) + size_t(n0 + r);
                 const size_t sgOff = upRow * size_t(numGroups) + size_t(g);
-                accU[r] += fma(dqU[r], float(up_scales[sgOff]), uSum * float(up_biases[sgOff]));
+                accU[r] += fma(
+                    dqU[r],
+                    float(load_cache_control<CachePolicy::BypassL1>(up_scales + sgOff)),
+                    uSum * float(load_cache_control<CachePolicy::BypassL1>(up_biases + sgOff))
+                );
             }
             float dqG[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             float gSum = 0.0f;
@@ -208,16 +219,22 @@ extension Qwen4TierB2MSL {
                 for (int r = 0; r <= last; ++r) {
                     const size_t gateRow = size_t(gateSlot) * size_t(N) + size_t(n0 + r);
                     const device uint* wp = gate_w + gateRow * size_t(wpr) + size_t(g * 6 + wPair);
-                    const uint h0 = hiHalf ? (wp[1] >> 16) : (wp[0] & 0xffffu);
-                    const uint h1 = hiHalf ? (wp[2] & 0xffffu) : (wp[0] >> 16);
-                    const uint h2 = hiHalf ? (wp[2] >> 16) : (wp[1] & 0xffffu);
+                    const uint wA = load_cache_control<CachePolicy::BypassL1L2>(wp + (hiHalf ? 1 : 0));
+                    const uint wB = load_cache_control<CachePolicy::BypassL1L2>(wp + (hiHalf ? 2 : 1));
+                    const uint h0 = hiHalf ? (wA >> 16) : (wA & 0xffffu);
+                    const uint h1 = hiHalf ? (wB & 0xffffu) : (wA >> 16);
+                    const uint h2 = hiHalf ? (wB >> 16) : (wB & 0xffffu);
                     dqG[r] += q4b2_q3_dot16_reg(h0, h1, h2, xv);
                 }
             }
             for (int r = 0; r <= last; ++r) {
                 const size_t gateRow = size_t(gateSlot) * size_t(N) + size_t(n0 + r);
                 const size_t sgOff = gateRow * size_t(numGroups) + size_t(g);
-                accG[r] += fma(dqG[r], float(gate_scales[sgOff]), gSum * float(gate_biases[sgOff]));
+                accG[r] += fma(
+                    dqG[r],
+                    float(load_cache_control<CachePolicy::BypassL1>(gate_scales + sgOff)),
+                    gSum * float(load_cache_control<CachePolicy::BypassL1>(gate_biases + sgOff))
+                );
             }
         }
         for (int r = 0; r <= last; ++r) {
@@ -281,7 +298,11 @@ extension Qwen4TierB2MSL {
                 const device uint* wPtr = w + rIdx * size_t(48) + size_t(sub * 6);
                 const float dq = q4b2_q3_dot64_tg(wPtr, tg_x + sub * 64);
                 const size_t sgOff = rIdx * size_t(8) + size_t(sub);
-                const float part = fma(dq, float(scales[sgOff]), tg_xsum[sub] * float(biases[sgOff]));
+                const float part = fma(
+                    dq,
+                    float(load_cache_control<CachePolicy::BypassL1>(scales + sgOff)),
+                    tg_xsum[sub] * float(load_cache_control<CachePolicy::BypassL1>(biases + sgOff))
+                );
                 const float dotVal = q4b2_sum8_sub(part);
                 if (sub == 0) {
                     outAcc = fma(float(static_cast<T>(dotVal)), float(router_w[t]), outAcc);
@@ -340,10 +361,20 @@ extension Qwen4TierB2MSL {
             float part = 0.0f;
             for (int g = sub; g < numGroups; g += 4) {
                 const int kOff = g * 64;
-                const float dq = q4b2_u4_dot32_nosum(wRow[g * 2], tg_x + kOff)
-                               + q4b2_u4_dot32_nosum(wRow[g * 2 + 1], tg_x + kOff + 32);
+                const float dq = q4b2_u4_dot32_nosum(
+                                       load_cache_control<CachePolicy::BypassL1L2>(wRow + g * 2),
+                                       tg_x + kOff
+                                   )
+                               + q4b2_u4_dot32_nosum(
+                                       load_cache_control<CachePolicy::BypassL1L2>(wRow + g * 2 + 1),
+                                       tg_x + kOff + 32
+                                   );
                 const size_t sgOff = row * size_t(numGroups) + size_t(g);
-                part += fma(dq, float(scales[sgOff]), tg_xsum[g] * float(biases[sgOff]));
+                part += fma(
+                    dq,
+                    float(load_cache_control<CachePolicy::BypassL1>(scales + sgOff)),
+                    tg_xsum[g] * float(load_cache_control<CachePolicy::BypassL1>(biases + sgOff))
+                );
             }
             const float uVal = q4b2_sum4_sub(part);
             if (sub == 0) {
