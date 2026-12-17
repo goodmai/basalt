@@ -134,7 +134,7 @@ extension Qwen4GatedDeltaNet {
         layerIdx: Int,
         probe: (any ForwardProbe)?
     ) -> MLXArray? {
-        guard !training, useKernel != false, probe == nil, supportsFusedConvKernel else { return nil }
+        guard !training, useKernel != false, supportsFusedConvKernel else { return nil }
         let (b, steps) = (x.dim(0), x.dim(1))
         let baseSlots = [gdnCache[0], gdnCache[1], gdnCache[2], gdnCache[3]]
         let baseOffset = gdnCache.offset
@@ -155,7 +155,7 @@ extension Qwen4GatedDeltaNet {
         gdnCache.verifyWindow = Qwen4GDNVerifyWindow(
             baseSlots: baseSlots, baseOffset: baseOffset, steps: steps, inputs: inputs, geometry: gdnGeometry
         )
-        return finishOutput(result.gated, batch: b, steps: steps, layerIdx: layerIdx, probe: nil)
+        return finishOutput(result.gated, batch: b, steps: steps, layerIdx: layerIdx, probe: probe)
     }
 
     func forwardBatchedStep(

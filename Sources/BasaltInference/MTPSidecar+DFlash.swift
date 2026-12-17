@@ -46,6 +46,11 @@ public final class DFlashSidecarAdapter: Module, StatefulMTPDrafterModel {
 
     public func prepareDrafterState(target _: any LanguageModel, input: MTPPrefillInput, state: inout MTPDrafterState, sampler _: any LogitSampler) {
         appendContextToState(input.targetHidden, state: &state)
+        var toEval: [MLXArray] = [input.targetHidden]
+        toEval.append(contentsOf: state.cache.flatMap { $0.innerState() })
+        if let carry = state.carryHidden { toEval.append(carry) }
+        eval(toEval)
+        Stream.defaultStream.synchronize()
     }
 
     public func draftBlock(target: any LanguageModel, input: MTPDraftInput, sampler: any LogitSampler) -> MLXArray {
@@ -207,16 +212,19 @@ extension DFlashSidecarAdapter {
             FlintModel.quantizeModulesMatchingPackedWeights(in: draft, weights: weights)
             try draft.update(parameters: ModuleParameters.unflattened(weights), verify: [.all])
             eval(draft)
-            attachTargetLayerIds(parsed.config.targetLayerIds, to: target)
+            attachTargetConfiguration(parsed.config, to: target)
             return (GreedyDraftingMTPDrafter(adapter), shards.count == 1 ? firstShard : subDir)
         }
         return nil
     }
 
-    private static func attachTargetLayerIds(_ layerIds: [Int], to target: any LanguageModel) {
-        if let q4 = target as? Qwen4Model { q4.dflashTargetLayerIds = layerIds }
-        if let q4Exp = target as? Qwen4ExpModel { q4Exp.dflashTargetLayerIds = layerIds }
-        if let ink = target as? Inkling2Model { ink.dflashTargetLayerIds = layerIds }
+    static func attachTargetConfiguration(_ config: DFlash2Config, to target: any LanguageModel) {
+        if let q4 = target as? Qwen4Model { q4.dflashTargetLayerIds = config.targetLayerIds }
+        if let q4Exp = target as? Qwen4ExpModel {
+            q4Exp.dflashTargetLayerIds = config.targetLayerIds
+            q4Exp.dflashTapStyle = config.tapStyle
+        }
+        if let ink = target as? Inkling2Model { ink.dflashTargetLayerIds = config.targetLayerIds }
     }
 
     private static func parseDFlashConfig(

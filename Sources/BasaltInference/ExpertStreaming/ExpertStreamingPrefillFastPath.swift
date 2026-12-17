@@ -221,14 +221,24 @@ extension ExpertStore {
     private func readAndRecordWait(_ loadRequests: [ExpertReader.Request], mode: ExpertIOMode, hadDemandMiss: Bool) {
         guard !loadRequests.isEmpty else { return }
         let waitStart = DispatchTime.now().uptimeNanoseconds
-        ExpertReader.read(loadRequests)
+        if loadRequests.count >= 24 {
+            do {
+                try ExpertReader.readBatchedDMA(loadRequests)
+            } catch {
+                ExpertReader.read(loadRequests)
+            }
+        } else {
+            ExpertReader.read(loadRequests)
+        }
         let waitMs = Double(DispatchTime.now().uptimeNanoseconds - waitStart) / 1_000_000.0
         let readBytes = loadRequests.reduce(Int64(0)) { $0 + Int64($1.count) }
         stats.reqBytesExposed += ByteCount(readBytes)
         if mode == .decode { stats.decodeSSDDeliveredBytes += ByteCount(readBytes) }
         stats.recordWaitCut(mode: mode, waitMs: waitMs, hadDemandMiss: hadDemandMiss)
     }
+}
 
+extension ExpertStore {
     func shouldRunNextLayerPrediction(next: LayerState) -> Bool {
         let table = modules[next.entry].table
         let numExperts = layouts[next.entry].numExperts

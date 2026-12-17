@@ -423,6 +423,12 @@ public struct DFlash2TargetAdapter: DFlashTargetModel {
 
     public func trimCache(_ cache: [any KVCache], count: Int) {
         guard count > 0 else { return }
+        if cache.allSatisfy({ $0.isTrimmable || $0.isTrimmable(after: count) }) {
+            for entry in cache {
+                _ = entry.trim(count)
+            }
+            return
+        }
         _ = trimPromptCache(cache, numTokens: count)
     }
 }

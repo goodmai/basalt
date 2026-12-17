@@ -368,6 +368,7 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Lo
     public let kvHeads: [Int]
     public let configuration: Qwen4ExpConfiguration
     package var dflashTargetLayerIds: [Int]? = nil
+    package var dflashTapStyle: DFlashTapStyle = .output
     package var kvaConfig = KVAPrefillConfig()
     let lmHeadAliasSlot = LMHeadAliasSlot()
 
@@ -419,7 +420,17 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Lo
         let ids = input.tokens.ndim == 1 ? input.tokens[.newAxis] : input.tokens
         let emitMTP = state?[mtpEmitFlagKey] ?? false
         let targetIds = emitMTP ? (dflashTargetLayerIds ?? []) : []
-        let auxProbe = targetIds.isEmpty ? nil : DFlash2AuxHiddenProbe(targetLayerIds: targetIds, targetHiddenSize: configuration.base.hiddenSize)
+        let tapStyle = dflashTapStyle
+        let modelLayers = model.layers
+        let auxProbe = targetIds.isEmpty ? nil : DFlash2AuxHiddenProbe(
+            targetLayerIds: targetIds,
+            targetHiddenSize: configuration.base.hiddenSize,
+            tapStyle: tapStyle,
+            blockInputTransform: tapStyle == .blockInput ? { nextLayer, hyper in
+                guard nextLayer >= 0, nextLayer < modelLayers.count else { return hyper }
+                return modelLayers[nextLayer].attnHyperConnection.mixRawInjection(hyper).mixed
+            } : nil
+        )
         let activeProbe: (any ForwardProbe)? = auxProbe ?? currentBasaltForwardProbe
         let reqConfig = state?[loopedRequestConfigStateKey] ?? Qwen4LoopRequestContext.current
         let hidden = Qwen4LoopRequestContext.withRequest(reqConfig) {

@@ -154,6 +154,12 @@ struct ExperimentalServeOptions: ParsableArguments {
     )
     var dflash = false
 
+    @Option(
+        name: .customLong("dflash-pack"),
+        help: "Path to a DF2P v1 DFlash2 binary pack (.pack) to load for speculative drafting"
+    )
+    var dflashPack: String?
+
     @Flag(
         name: .customLong("experimental-wsc-adapter"),
         help: "Enable Mode B co-trained sparse .bwst residual embedding adapters (#1038). Adapters of type wsc_residual are refused without this flag"

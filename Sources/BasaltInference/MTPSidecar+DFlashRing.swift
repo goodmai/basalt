@@ -70,6 +70,14 @@ extension DFlashSidecarAdapter {
         guard let binURL = candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }) else {
             return nil
         }
+        return loadShortlist(from: binURL, target: target, requantizeBits: requantizeBits)
+    }
+
+    static func loadShortlist(
+        from binURL: URL,
+        target: any LanguageModel,
+        requantizeBits: Int? = 8
+    ) -> DraftShortlistVocabulary? {
         let headSlot = target.namedModules().first { $0.0.hasSuffix("lm_head") && $0.1 is Linear }?.1 as? Linear
         let embedSlot = target.namedModules().first { $0.0.hasSuffix("embed_tokens") && $0.1 is Embedding }?.1 as? Embedding
         if let headSlot {

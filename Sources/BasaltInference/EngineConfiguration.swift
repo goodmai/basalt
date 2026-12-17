@@ -83,6 +83,7 @@ public struct EngineConfiguration: Sendable {
     public var batchMTP: BatchMTPConfig = BatchMTPConfig()
     public var splitServe: SplitServeConfig = SplitServeConfig()
     public var mtpDraftVocabPath: String? = nil
+    public var dflashPackPath: String? = nil
     public var mtpDraftMinP: Float = 0.0
 }
 
