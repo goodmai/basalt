@@ -97,4 +97,29 @@ extension ExpertSlotTable {
             return (sieveVisited[slot] ? 1 : 0, insertOrder[slot])
         }
     }
+
+    public func checkInvariants() -> String? {
+        guard slotOf.count <= capacity else {
+            return "resident count \(slotOf.count) exceeds capacity \(capacity)"
+        }
+        var seenExperts: Set<Int> = []
+        for slot in 0 ..< capacity {
+            guard let expert = expertIn[slot] else { continue }
+            guard seenExperts.insert(expert).inserted else {
+                return "expert \(expert) occupies multiple slots"
+            }
+            guard slotOf[expert] == slot else {
+                return "slot \(slot) holds expert \(expert) but slotOf maps to \(String(describing: slotOf[expert]))"
+            }
+        }
+        for (expert, slot) in slotOf {
+            guard slot >= 0, slot < capacity else {
+                return "slotOf[\(expert)] = \(slot) is outside 0..<\(capacity)"
+            }
+            guard expertIn[slot] == expert else {
+                return "slotOf[\(expert)] = \(slot) disagrees with expertIn[\(slot)] = \(String(describing: expertIn[slot]))"
+            }
+        }
+        return nil
+    }
 }

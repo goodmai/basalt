@@ -7,7 +7,8 @@ extension TrellisSRAMMetalKernels {
         codes: MLXArray,
         scales: MLXArray,
         lut: MLXArray,
-        format: LAMQFormat
+        format: LAMQFormat,
+        options: LAMQMPPOptions = .init()
     ) -> MLXArray {
         let (inFeatures, outFeatures, leading) = (x.dim(-1), codes.dim(0), Array(x.shape.dropLast()))
         let tokens = x.size / inFeatures
@@ -27,6 +28,8 @@ extension TrellisSRAMMetalKernels {
                 ("K", format.bitsPerWeight), ("G", format.groupSize), ("N", inFeatures),
                 ("CH", ch), ("LUT_K", format.lutEntries), ("SHIFT", format.lutShift),
                 ("USE_HASH", format.hashMultiplier != 0),
+                ("HAS_RESIDUAL", options.splitResidual),
+                ("TWO_LEVEL_SUM", options.twoLevelSum),
             ],
             grid: (mTiles * 128, tTiles, 1),
             threadGroup: (128, 1, 1),
@@ -52,7 +55,9 @@ private let trellisGemmSimdSource = """
     for (uint idx = tid; idx < uint(LUT_K * G); idx += 128u) { tg_lut[idx] = half(float(lut[idx])); }
     threadgroup half ws[32 * 32];
     threadgroup half xs[32 * 32];
+    threadgroup half xs_lo[32 * 32];
     threadgroup float ys[32 * 32];
+    static_assert(sizeof(tg_lut) + sizeof(ws) + sizeof(xs) + sizeof(xs_lo) + sizeof(ys) <= 32768, "TG > 32KB");
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint sg_t = (sg >> 1u) * 16u;
@@ -87,12 +92,23 @@ private let trellisGemmSimdSource = """
             const uint xs_base = t_loc * 32u + k4;
             if (tg_row < t_rows) {
                 const ulong x_off = ulong(tg_row) * ulong(N) + ulong(s * 32u + k4);
-                for (uint q = 0u; q < 4u; ++q) { xs[xs_base + q] = half(x[x_off + ulong(q)]); }
+                for (uint q = 0u; q < 4u; ++q) {
+                    const float xv = float(x[x_off + ulong(q)]);
+                    const half h = half(clamp(xv, -65504.0f, 65504.0f));
+                    xs[xs_base + q] = h;
+                    if (HAS_RESIDUAL) { xs_lo[xs_base + q] = half(clamp(xv - float(h), -65504.0f, 65504.0f)); }
+                }
             } else {
-                for (uint q = 0u; q < 4u; ++q) { xs[xs_base + q] = half(0.0h); }
+                for (uint q = 0u; q < 4u; ++q) { xs[xs_base + q] = half(0.0h); if (HAS_RESIDUAL) { xs_lo[xs_base + q] = half(0.0h); } }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 step_acc[2][2];
+        if (TWO_LEVEL_SUM) {
+            for (uint ti = 0u; ti < 2u; ++ti) {
+                for (uint mi = 0u; mi < 2u; ++mi) { step_acc[ti][mi] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); }
+            }
+        }
         for (uint ks = 0u; ks < 32u; ks += 8u) {
             simdgroup_half8x8 a_mat[2], b_mat[2];
             for (uint ti = 0u; ti < 2u; ++ti) {
@@ -103,7 +119,35 @@ private let trellisGemmSimdSource = """
             }
             for (uint ti = 0u; ti < 2u; ++ti) {
                 for (uint mi = 0u; mi < 2u; ++mi) {
-                    simdgroup_multiply_accumulate(acc[ti][mi], a_mat[ti], b_mat[mi], acc[ti][mi]);
+                    if (TWO_LEVEL_SUM) {
+                        simdgroup_multiply_accumulate(step_acc[ti][mi], a_mat[ti], b_mat[mi], step_acc[ti][mi]);
+                    } else {
+                        simdgroup_multiply_accumulate(acc[ti][mi], a_mat[ti], b_mat[mi], acc[ti][mi]);
+                    }
+                }
+            }
+            if (HAS_RESIDUAL) {
+                for (uint ti = 0u; ti < 2u; ++ti) {
+                    simdgroup_load(a_mat[ti], xs_lo + (sg_t + ti * 8u) * 32u + ks, 32u, ulong2(0ul, 0ul), false);
+                }
+                for (uint ti = 0u; ti < 2u; ++ti) {
+                    for (uint mi = 0u; mi < 2u; ++mi) {
+                        if (TWO_LEVEL_SUM) {
+                            simdgroup_multiply_accumulate(step_acc[ti][mi], a_mat[ti], b_mat[mi], step_acc[ti][mi]);
+                        } else {
+                            simdgroup_multiply_accumulate(acc[ti][mi], a_mat[ti], b_mat[mi], acc[ti][mi]);
+                        }
+                    }
+                }
+            }
+        }
+        if (TWO_LEVEL_SUM) {
+            for (uint ti = 0u; ti < 2u; ++ti) {
+                for (uint mi = 0u; mi < 2u; ++mi) {
+                    thread auto& a_el = acc[ti][mi].thread_elements();
+                    thread auto& s_el = step_acc[ti][mi].thread_elements();
+                    a_el[0] += s_el[0];
+                    a_el[1] += s_el[1];
                 }
             }
         }

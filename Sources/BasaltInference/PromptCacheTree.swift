@@ -45,6 +45,7 @@ final class PromptCacheNode {
     var lastUse: Int
     var pins = 0
     var orphanOffset: Int?
+    var isTailCheckpoint = false
 
     init(tokens: [Int], layers: [[MLXArray]], lastUse: Int) {
         self.tokens = tokens
@@ -101,6 +102,9 @@ struct PromptCacheTree {
     var pagedKV = PagedKVUsage()
     var sharedA = SharedAPrefixTrie()
     var prefixPins: PrefixPinStore
+    var tailEvictFirst = false
+    var spreadEviction = false
+    var rewindKeepMaxSuffix = 0
 
     init(
         byteBudget: ByteCount,
@@ -297,6 +301,13 @@ extension PromptCacheTree {
         let overBytes = byteCount > byteBudget
         let overBudget = overBytes || leafCount > leafLimit
         let overSnapshots = needsSnapshotEviction
+        if tailEvictFirst || spreadEviction {
+            return stratumEvictionVictim(
+                overBytes: overBytes,
+                overBudget: overBudget,
+                overSnapshots: overSnapshots
+            )
+        }
         var victim: (node: PromptCacheNode, rank: (Int, Int, Int, Int))?
         var pending = roots.values.map { (node: $0, depth: 0) }
         while let (node, depth) = pending.popLast() {
@@ -383,6 +394,9 @@ extension PromptCacheTree {
             if let last = path.last { keepSnapshot(snapshot, at: last) }
             return
         }
+        guard !shouldSkipRewindStore(under: path, incoming: tokens, matched: matched, maxSuffix: rewindKeepMaxSuffix) else {
+            return
+        }
         guard admitsLeaf(after: path) else { return }
         let range = matched ..< tokens.count
         let snapshotBytes = snapshot?.bytes ?? 0
@@ -403,6 +417,7 @@ extension PromptCacheTree {
             layers: Self.extractLayers(from: cache, range: range, drainSource: drainSource),
             lastUse: 0)
         leaf.snapshot = snapshot
+        markTailIfNeeded(leaf, totalTokens: tokens.count, matched: matched)
         insert(leaf, under: root, along: path, mergeParent: splitOrphan)
         tieredKV.recordStore(namespace: namespace, tokens: tokens, bytes: recordedBytes, layerCount: cache.layers.count)
     }

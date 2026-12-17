@@ -68,7 +68,20 @@ final class Inkling2SparseMoE: Module {
         _experts.wrappedValue = Inkling2Experts(config)
     }
 
-    func callAsFunction(_ x: MLXArray, probe: (any ForwardProbe)? = nil, layer: Int = 0) -> MLXArray {
+    func callAsFunction(
+        _ x: MLXArray,
+        probe: (any ForwardProbe)? = nil,
+        layer: Int = 0,
+        visitContext: Inkling2VisitContext? = nil
+    ) -> MLXArray {
+        if let ctx = visitContext, ctx.isTailSkipActive {
+            let routed = router.routeWithTailSkip(
+                x, config: ctx.tailSkip, visit: ctx.visit, residentMask: ctx.residentMask
+            )
+            ctx.collector?.record(routed.stats)
+            probe?.routerTopK(layer: layer, indices: routed.indices, gates: routed.weights)
+            return experts.forwardWithTailSkip(x, indices: routed.indices, weights: routed.weights)
+        }
         let (indices, weights) = router(x)
         probe?.routerTopK(layer: layer, indices: indices, gates: weights)
         return compiledCombine(experts(x, indices: indices), weights, x)

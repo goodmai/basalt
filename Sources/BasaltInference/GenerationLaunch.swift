@@ -135,6 +135,7 @@ struct LaunchOptions {
     var reasoningPolicy: ReasoningPolicy? = nil
     var defaultReasoningEffort: String? = nil
     var latentReasoning: LatentReasoningConfig? = nil
+    var prefillHeadAlias = false
 }
 
 struct MTPRequest {
@@ -338,14 +339,11 @@ struct GenerationLauncher {
         let singlePassRotating = blendOutcome.addedTokens == nil && batch == nil && !lookup.requested && patchResiduals.isEmpty
             && HybridPrefixSnapshot.supportsSinglePassRotatingSnapshot(
                 cache: cache, promptLength: input.text.tokens.dim(-1), plan: resolved.prompt, parameters: launchParams)
-        let head: (anchors: [PromptCache], kept: PromptCache?, start: Int, state: LMOutput.State?) = if singlePassRotating {
-            (anchors: [], kept: nil, start: 0, state: cache.state)
-        } else if let added = blendOutcome.addedTokens {
-            (anchors: [], kept: cache, start: reused + added, state: cache.state)
-        } else {
-            try HybridPrefixSnapshot.prefillHead(
-                input.text.tokens, into: cache, plan: resolved.prompt, model: context.model, prefill: launchParams.prefill, media: input)
-        }
+        let head = try resolveWave4PrefillHead(Wave4PrefillHeadRequest(
+            singlePassRotating: singlePassRotating, addedTokens: blendOutcome.addedTokens,
+            cache: cache, prompt: resolved.prompt, reused: reused,
+            prefill: launchParams.prefill, prefillHeadAlias: options?.prefillHeadAlias == true
+        ))
         let first = head.start == 0
         let tail = LMInput(
             text: LMInput.Text(tokens: input.text.tokens[.ellipsis, head.start...]), image: first ? input.image : nil, audio: first ? input.audio : nil)

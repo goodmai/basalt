@@ -287,8 +287,14 @@ extension ExternalMetalKernelAdmission {
             throw .inferenceHardwareFailure(reason: "Metal GPU device unavailable")
         }
         do {
-            let library = try device.makeLibrary(source: bundle.metalSource, options: nil)
-            let hasEntry = library.makeFunction(name: manifest.kernelName) != nil
+            let library = try BasaltMetalSafety.compileSafeLibrary(device: device, source: bundle.metalSource)
+            let fn = library.makeFunction(name: manifest.kernelName)
+            let hasEntry = fn != nil
+            if let fn {
+                let pso = try device.makeComputePipelineState(function: fn)
+                let tgThreads = manifest.dispatch.threadgroup.reduce(1, *)
+                try BasaltMetalSafety.validateFits(pso: pso, threads: tgThreads, context: manifest.kernelName)
+            }
             let reason = hasEntry ? nil : "entry function '\(manifest.kernelName)' not found in Metal library"
             return ExternalKernelAdmissionReceipt(
                 kernelName: manifest.kernelName,

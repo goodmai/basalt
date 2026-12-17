@@ -25,6 +25,12 @@ public struct Qwen4LoopBridgeConfig: Sendable, Equatable, Codable {
     public var codaLoraRank: Int = 0
     public var gateLoraRank: Int = 0
     public var codaGateLoraRank: Int = 0
+    public var shareQSAMode: Int = 0
+    public var shareQSAIds: Bool = false
+    public var prefillTailTokens: Int = 0
+    public var adaptiveThinkDepth: Bool = false
+    public var thinkStartTokenId: Int32? = nil
+    public var thinkEndTokenId: Int32? = nil
 
     public init(
         coreStart: Int,
@@ -78,6 +84,16 @@ public struct Qwen4LoopBridgeConfig: Sendable, Equatable, Codable {
         guard pleLayerIndices.allSatisfy({ $0 < coreStart }) else {
             throw .invalidRequestStructure(
                 details: "looped_qwen4: PLE layers \(pleLayerIndices) must reside in prelude 0..<\(coreStart)"
+            )
+        }
+        guard (0 ... 2).contains(shareQSAMode) else {
+            throw .invalidRequestStructure(
+                details: "looped_qwen4: shareQSAMode must be 0, 1, or 2, got \(shareQSAMode)"
+            )
+        }
+        guard prefillTailTokens >= 0 else {
+            throw .invalidRequestStructure(
+                details: "looped_qwen4: prefillTailTokens must be >= 0, got \(prefillTailTokens)"
             )
         }
     }
@@ -210,14 +226,34 @@ extension Qwen4ExpTextModel {
     func loopedLayerCaches(bridge: Qwen4LoopBridge) -> [any KVCache] {
         let coreStart = bridge.config.coreStart
         let coreEnd = bridge.config.coreEnd
+        let shareMode = bridge.config.shareQSAMode
         func makeCache(_ idx: Int) -> any KVCache {
             layers[idx].isLinear
                 ? Qwen4GDNCache()
                 : Qwen4QSACache(compressRatio: configuration.base.indexerCompressRatio)
         }
         var caches: [any KVCache] = (0 ..< coreStart).map(makeCache)
-        for _ in 0 ..< bridge.config.numPasses {
-            caches.append(contentsOf: (coreStart ..< coreEnd).map(makeCache))
+        var pass0QSA: [Int: any KVCache] = [:]
+        var pass1QSA: [Int: any KVCache] = [:]
+        for pass in 0 ..< bridge.config.numPasses {
+            for idx in coreStart ..< coreEnd {
+                if !layers[idx].isLinear {
+                    if shareMode == 1, pass >= 1, let shared = pass0QSA[idx] {
+                        caches.append(shared)
+                        continue
+                    }
+                    if shareMode == 2, pass >= 2, let shared = pass1QSA[idx] {
+                        caches.append(shared)
+                        continue
+                    }
+                }
+                let created = makeCache(idx)
+                if !layers[idx].isLinear {
+                    if pass == 0 { pass0QSA[idx] = created }
+                    if pass == 1 { pass1QSA[idx] = created }
+                }
+                caches.append(created)
+            }
         }
         caches.append(contentsOf: (coreEnd ..< layers.count).map(makeCache))
         return caches
@@ -237,6 +273,9 @@ extension Qwen4ExpTextModel {
         initialHyper: MLXArray,
         inputs: LoopedForwardInputs
     ) -> MLXArray {
+        if bridge.config.usesWave4LoopFeatures {
+            return forwardLoopedWave4(bridge, initialHyper: initialHyper, inputs: inputs)
+        }
         let cfg = bridge.config
         let coreCount = cfg.coreEnd - cfg.coreStart
         var hyper = runRange(0 ..< cfg.coreStart, slotOffset: 0, hyper: initialHyper, inputs: inputs, useTokens: true)

@@ -10,12 +10,32 @@ struct PackFieldTarget: Sendable {
 }
 
 final class ContiguousExpertPack {
+    enum PackFormat {
+        case fixed(FixedRecordExpertPackHeader)
+        case strx(StrxPackHeader)
+    }
+
     let url: URL
     let handle: FileHandle
-    let header: FixedRecordExpertPackHeader
+    let format: PackFormat
     let targetsByGroup: [Int: [PackFieldTarget]]
 
-    init?(directory: URL, groups: [LayerState], layouts: [ExpertLayout]) {
+    var header: FixedRecordExpertPackHeader {
+        switch format {
+        case .fixed(let h):
+            return h
+        case .strx(let s):
+            let stride = Int(s.layers.map(\.expertBytes).max() ?? 64)
+            let aligned = FixedRecordExpertPackHeader.alignUp(stride, to: 64) ?? stride
+            return FixedRecordExpertPackHeader(
+                geometry: .init(layerCount: s.layerCount, expertsPerLayer: s.expertsPerLayer),
+                layout: .init(headerBytes: s.headerBytes, recordStrideBytes: aligned, payloadBytesPerRecord: stride, fields: []),
+                quantization: .init(bits: 4, groupSize: 32)
+            )
+        }
+    }
+
+    init?(directory: URL, groups: [LayerState], layouts: [ExpertLayout], sourceFiles: [FileHandle] = []) {
         let candidate = Self.locatePackFile(in: directory)
         guard let url = candidate,
               let size = (try? FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)[.size] as? Int64),
@@ -23,44 +43,182 @@ final class ContiguousExpertPack {
             return nil
         }
         _ = Darwin.fcntl(handle.fileDescriptor, F_NOCACHE, 1)
+        _ = Darwin.fcntl(handle.fileDescriptor, F_RDAHEAD, 0)
         let prefixLen = min(Int(size), 65_536)
         guard prefixLen >= FixedRecordExpertPackHeader.fixedPrefixBytes,
-              let headData = try? handle.read(upToCount: prefixLen),
-              let header = try? FixedRecordExpertPackHeader.decodeHeader(from: headData, fileSize: size),
-              header.layerCount == groups.count else {
+              let headData = try? handle.read(upToCount: prefixLen) else {
             try? handle.close()
             return nil
         }
-        var mapped: [Int: [PackFieldTarget]] = [:]
-        for (layerIdx, group) in groups.enumerated() {
-            guard layouts[group.entry].numExperts == header.expertsPerLayer else {
+        if let fixedHeader = try? FixedRecordExpertPackHeader.decodeHeader(from: headData, fileSize: size),
+           let mapped = Self.buildFixedTargets(header: fixedHeader, groups: groups, layouts: layouts) {
+            guard Self.spotCheckFixed(handle: handle, header: fixedHeader, groups: groups, layouts: layouts, sourceFiles: sourceFiles) else {
                 try? handle.close()
                 return nil
             }
+            self.url = url
+            self.handle = handle
+            self.format = .fixed(fixedHeader)
+            self.targetsByGroup = mapped
+            return
+        }
+        if let strxHeader = try? StrxPackHeader.decode(from: headData, fileSize: size),
+           Self.verifyStrxSourceSize(strxHeader, sourceFiles: sourceFiles),
+           let mapped = Self.buildStrxTargets(header: strxHeader, groups: groups, layouts: layouts),
+           Self.spotCheckStrx(handle: handle, header: strxHeader, groups: groups, layouts: layouts, sourceFiles: sourceFiles) {
+            self.url = url
+            self.handle = handle
+            self.format = .strx(strxHeader)
+            self.targetsByGroup = mapped
+            return
+        }
+        try? handle.close()
+        return nil
+    }
+
+    func payloadBytes(forGroup group: Int) -> Int {
+        switch format {
+        case .fixed(let h):
+            return h.payloadBytesPerRecord
+        case .strx(let s):
+            guard group >= 0, group < s.layers.count else { return 0 }
+            return Int(s.layers[group].expertBytes)
+        }
+    }
+
+    func payloadRange(layer: Int, expert: Int) -> Range<Int64>? {
+        switch format {
+        case .fixed(let h):
+            return h.payloadRange(layer: layer, expert: expert)
+        case .strx(let s):
+            return s.expertRange(layer: layer, expert: expert)
+        }
+    }
+}
+
+extension ContiguousExpertPack {
+    private static func buildFixedTargets(
+        header: FixedRecordExpertPackHeader,
+        groups: [LayerState],
+        layouts: [ExpertLayout]
+    ) -> [Int: [PackFieldTarget]]? {
+        guard header.layerCount == groups.count else { return nil }
+        var mapped: [Int: [PackFieldTarget]] = [:]
+        for (layerIdx, group) in groups.enumerated() {
+            guard layouts[group.entry].numExperts == header.expertsPerLayer else { return nil }
             let items = ExpertPackWriter.fieldMapping(for: group, layouts: layouts)
             var targets: [PackFieldTarget] = []
             for item in items {
                 guard let desc = header.field(for: item.kind),
-                      let bufIdx = Self.bufferIndex(for: item.kind, layout: layouts[item.module]),
+                      let bufIdx = bufferIndex(for: item.kind, layout: layouts[item.module]),
                       desc.byteCount == item.tensor.expertBytes else {
-                    try? handle.close()
                     return nil
                 }
                 targets.append(PackFieldTarget(field: desc, module: item.module, bufferIndex: bufIdx))
             }
             mapped[layerIdx] = targets
         }
-        self.url = url
-        self.handle = handle
-        self.header = header
-        self.targetsByGroup = mapped
+        return mapped
     }
 
-    private static func locatePackFile(in directory: URL) -> URL? {
-        let preferred = directory.appending(component: ExpertPackWriter.defaultFilename)
-        if FileManager.default.fileExists(atPath: preferred.path) { return preferred }
-        let items = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
-        return items.filter { $0.pathExtension == "experts" }.sorted { $0.lastPathComponent < $1.lastPathComponent }.first
+    private static func buildStrxTargets(
+        header: StrxPackHeader,
+        groups: [LayerState],
+        layouts: [ExpertLayout]
+    ) -> [Int: [PackFieldTarget]]? {
+        guard header.layerCount == groups.count else { return nil }
+        var mapped: [Int: [PackFieldTarget]] = [:]
+        for (layerIdx, group) in groups.enumerated() {
+            guard layouts[group.entry].numExperts == header.expertsPerLayer else { return nil }
+            let sizes = ExpertPackWriter.layerSliceSizes(group: group, layouts: layouts)
+            let entry = header.layers[layerIdx]
+            guard entry.gateBytes == sizes.gate, entry.upBytes == sizes.up, entry.downBytes == sizes.down else {
+                return nil
+            }
+            let items = ExpertPackWriter.fieldMapping(for: group, layouts: layouts)
+            var targets: [PackFieldTarget] = []
+            var offset = 0
+            for item in items {
+                guard let bufIdx = bufferIndex(for: item.kind, layout: layouts[item.module]) else { return nil }
+                let desc = FixedRecordFieldDescriptor(kind: item.kind, byteOffset: offset, byteCount: item.tensor.expertBytes)
+                targets.append(PackFieldTarget(field: desc, module: item.module, bufferIndex: bufIdx))
+                offset += item.tensor.expertBytes
+            }
+            mapped[layerIdx] = targets
+        }
+        return mapped
+    }
+
+    private static func verifyStrxSourceSize(_ header: StrxPackHeader, sourceFiles: [FileHandle]) -> Bool {
+        guard !sourceFiles.isEmpty, header.sourceTotalBytes > 0 else { return true }
+        var total: UInt64 = 0
+        for file in sourceFiles {
+            var st = Darwin.stat()
+            guard Darwin.fstat(file.fileDescriptor, &st) == 0 else { return false }
+            total += UInt64(max(0, st.st_size))
+        }
+        return total == header.sourceTotalBytes
+    }
+
+    private static func spotCheckFixed(
+        handle: FileHandle,
+        header: FixedRecordExpertPackHeader,
+        groups: [LayerState],
+        layouts: [ExpertLayout],
+        sourceFiles: [FileHandle]
+    ) -> Bool {
+        guard !sourceFiles.isEmpty, !groups.isEmpty, header.expertsPerLayer > 0 else { return true }
+        let checkPairs = [(0, 0), (groups.count - 1, header.expertsPerLayer - 1)]
+        for (layerIdx, expertIdx) in checkPairs {
+            guard let range = header.payloadRange(layer: layerIdx, expert: expertIdx) else { return false }
+            let count = Int(range.upperBound - range.lowerBound)
+            var packBuf = [UInt8](repeating: 0, count: count)
+            let readPack = packBuf.withUnsafeMutableBytes { ExpertReader.pread(handle.fileDescriptor, into: $0, at: range.lowerBound) }
+            guard readPack == count else { return false }
+            let items = ExpertPackWriter.fieldMapping(for: groups[layerIdx], layouts: layouts)
+            for item in items {
+                guard let desc = header.field(for: item.kind) else { return false }
+                let loc = item.tensor.location(expert: expertIdx)
+                guard loc.file >= 0, loc.file < sourceFiles.count else { return false }
+                var srcBuf = [UInt8](repeating: 0, count: desc.byteCount)
+                let readSrc = srcBuf.withUnsafeMutableBytes { ExpertReader.pread(sourceFiles[loc.file].fileDescriptor, into: $0, at: loc.offset) }
+                guard readSrc == desc.byteCount else { return false }
+                let slice = Array(packBuf[desc.byteOffset ..< desc.byteOffset + desc.byteCount])
+                if slice != srcBuf { return false }
+            }
+        }
+        return true
+    }
+
+    private static func spotCheckStrx(
+        handle: FileHandle,
+        header: StrxPackHeader,
+        groups: [LayerState],
+        layouts: [ExpertLayout],
+        sourceFiles: [FileHandle]
+    ) -> Bool {
+        guard !sourceFiles.isEmpty, !groups.isEmpty, header.expertsPerLayer > 0 else { return true }
+        let checkPairs = [(0, 0), (groups.count - 1, header.expertsPerLayer - 1)]
+        for (layerIdx, expertIdx) in checkPairs {
+            guard let range = header.expertRange(layer: layerIdx, expert: expertIdx) else { return false }
+            let count = Int(range.upperBound - range.lowerBound)
+            var packBuf = [UInt8](repeating: 0, count: count)
+            let readPack = packBuf.withUnsafeMutableBytes { ExpertReader.pread(handle.fileDescriptor, into: $0, at: range.lowerBound) }
+            guard readPack == count else { return false }
+            let items = ExpertPackWriter.fieldMapping(for: groups[layerIdx], layouts: layouts)
+            var cursor = 0
+            for item in items {
+                let bytes = item.tensor.expertBytes
+                let loc = item.tensor.location(expert: expertIdx)
+                guard loc.file >= 0, loc.file < sourceFiles.count else { return false }
+                var srcBuf = [UInt8](repeating: 0, count: bytes)
+                let readSrc = srcBuf.withUnsafeMutableBytes { ExpertReader.pread(sourceFiles[loc.file].fileDescriptor, into: $0, at: loc.offset) }
+                guard readSrc == bytes else { return false }
+                if Array(packBuf[cursor ..< cursor + bytes]) != srcBuf { return false }
+                cursor += bytes
+            }
+        }
+        return true
     }
 
     private static func bufferIndex(for kind: FixedRecordFieldDescriptor.Kind, layout: ExpertLayout) -> Int? {
@@ -73,6 +231,15 @@ final class ContiguousExpertPack {
             guard layout.biases != nil else { return nil }
             return layout.scales != nil ? 2 : 1
         }
+    }
+}
+
+extension ContiguousExpertPack {
+    private static func locatePackFile(in directory: URL) -> URL? {
+        let preferred = directory.appending(component: ExpertPackWriter.defaultFilename)
+        if FileManager.default.fileExists(atPath: preferred.path) { return preferred }
+        let items = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        return items.filter { $0.pathExtension == "experts" }.sorted { $0.lastPathComponent < $1.lastPathComponent }.first
     }
 }
 
@@ -94,7 +261,7 @@ final class PackPrefetchFlight {
         targets: [PackFieldTarget]
     ) {
         self.group = group
-        self.payloadBytes = pack.header.payloadBytesPerRecord
+        self.payloadBytes = pack.payloadBytes(forGroup: group)
         self.experts = experts
         self.slotsByModule = slotsByModule
         self.targets = targets
@@ -111,7 +278,7 @@ final class PackPrefetchFlight {
                 guard let slotList = slotsByModule[target.module], idx < slotList.count else { return false }
                 return slotList[idx] >= 0
             }
-            guard needsSlot, let range = pack.header.payloadRange(layer: group, expert: expert) else { continue }
+            guard needsSlot, let range = pack.payloadRange(layer: group, expert: expert) else { continue }
             valid[idx] = true
             reqs.append(ExpertReader.Request(
                 descriptor: fd,
@@ -187,7 +354,7 @@ extension ModuleSlots {
 
 extension ExpertStore {
     func attachExpertPack(in directory: URL) -> Bool {
-        guard let pack = ContiguousExpertPack(directory: directory, groups: groups, layouts: layouts) else {
+        guard let pack = ContiguousExpertPack(directory: directory, groups: groups, layouts: layouts, sourceFiles: files) else {
             return false
         }
         packSource = pack

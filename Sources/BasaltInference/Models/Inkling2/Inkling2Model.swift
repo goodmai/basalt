@@ -13,6 +13,7 @@ final class Inkling2TextModel: Module {
     @ModuleInfo(key: "norm") var norm: RMSNorm
     @ModuleInfo(key: "message_input") var messageInput: Inkling2MessageInput?
     var loopExitThreshold = LoopExit.environmentThreshold
+    package var tailSkipConfig: Inkling2TailSkipConfig = .off
     private(set) var exitSteps = 0
     private(set) var exitPasses = 0
 
@@ -32,8 +33,17 @@ final class Inkling2TextModel: Module {
         forward(tokens, cache: cache).hidden
     }
 
-    func forward(_ tokens: MLXArray, cache: [KVCache]?, capturing: Set<Int> = [], probe: (any ForwardProbe)? = nil) -> (hidden: MLXArray, captured: [MLXArray]) {
+    func forward(
+        _ tokens: MLXArray,
+        cache: [KVCache]?,
+        capturing: Set<Int> = [],
+        probe: (any ForwardProbe)? = nil,
+        tailSkip: Inkling2ForwardTailSkip? = nil
+    ) -> (hidden: MLXArray, captured: [MLXArray]) {
         let embedded = embedNorm(embedTokens(tokens))
+        let activeTailSkip = tailSkip?.config ?? tailSkipConfig
+        let masks = tailSkip?.residentMaskByVisit ?? [:]
+        let collector = tailSkip?.collector
         var captured = [MLXArray]()
         var visit = 0
         func run(_ range: Range<Int>, _ hidden: MLXArray, _ blocks: MLXArray?, bank: (blocks: MLXArray, partial: MLXArray)?) -> (MLXArray, MLXArray?) {
@@ -43,8 +53,15 @@ final class Inkling2TextModel: Module {
                 let attentionCache = cache?[2 * visit]
                 let convCache = cache?[2 * visit + 1] as? ArraysCache
                 if capturing.contains(visit) { captured.append(h.asType(embedded.dtype)) }
-                (h, b) = layers[index](h, blocks: b, cache: attentionCache, conv: convCache, messages: messages, probe: probe)
-                if let probe { h = probe.residual(layer: index, h) }
+                let ctx = activeTailSkip.enabled
+                    ? Inkling2VisitContext(visit: visit, tailSkip: activeTailSkip, residentMask: masks[visit], collector: collector)
+                    : nil
+                if let probe {
+                    (h, b) = layers[index](h, blocks: b, cache: attentionCache, conv: convCache, messages: messages, probe: probe)
+                    h = probe.residual(layer: index, h)
+                } else {
+                    (h, b) = layers[index](h, blocks: b, cache: attentionCache, conv: convCache, messages: messages, visitContext: ctx)
+                }
                 visit += 1
             }
             return (h, b)
@@ -104,6 +121,9 @@ public final class Inkling2Model: Module, LLMModel, LoRAModel, BasaltProbableMod
     public let vocabularySize: Int
     let config: Inkling2Configuration
     package var dflashTargetLayerIds: [Int]? = nil
+    package var kvMode: Inkling2KVMode = .auto
+    package var zeroWrapSWA: Bool = false
+    let lmHeadAliasSlot = LMHeadAliasSlot()
     @ModuleInfo(key: "model") var model: Inkling2Inner
     @ModuleInfo(key: "lm_head") var lmHead: Linear
 
@@ -181,8 +201,17 @@ public final class Inkling2Model: Module, LLMModel, LoRAModel, BasaltProbableMod
 
     public func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {
         let local = Set(config.localLayers)
+        let resolvedMode = kvMode == .auto ? Inkling2KVAutoRule.resolve(.metalDefault).kind : kvMode
+        let useFP8 = resolvedMode == .fp8
         return config.visitOrder.flatMap { index -> [any KVCache] in
-            let attention: any KVCache = local.contains(index) ? Inkling2WindowKVCache(window: config.slidingWindow) : KVCacheSimple()
+            let attention: any KVCache
+            if local.contains(index) {
+                attention = (zeroWrapSWA || useFP8)
+                    ? Inkling2ZeroWrapSWACache(window: config.slidingWindow, useFP8: useFP8)
+                    : Inkling2WindowKVCache(window: config.slidingWindow)
+            } else {
+                attention = useFP8 ? Inkling2FP8KVCache() : KVCacheSimple()
+            }
             return [attention, ConvolutionStatesCache(slots: 4, stateLength: config.shortConvKernel - 1)]
         }
     }

@@ -10,27 +10,19 @@ public enum LAMQStageFormat: UInt32, Sendable, CaseIterable {
 
     public var bitsPerWeight: Int {
         switch self {
-        case .ht1, .rtr1: 1
-        case .ht2, .rtr2: 2
-        case .ht3, .rtr3: 3
-        case .rtr4, .u4b8: 4
+        case .ht1, .rtr1: 1; case .ht2, .rtr2: 2; case .ht3, .rtr3: 3; case .rtr4, .u4b8: 4
         }
     }
 
     public var groupSize: Int {
         switch self {
-        case .ht1, .ht2: 4
-        case .ht3: 2
-        default: 1
+        case .ht1, .ht2: 4; case .ht3: 2; default: 1
         }
     }
 
     public var lutEntries: Int {
         switch self {
-        case .ht1, .ht2: 512
-        case .ht3: 1024
-        case .rtr1, .rtr2, .rtr3, .rtr4: 4096
-        case .u4b8: 0
+        case .ht1, .ht2: 512; case .ht3: 1024; case .rtr1, .rtr2, .rtr3, .rtr4: 4096; case .u4b8: 0
         }
     }
 
@@ -41,27 +33,16 @@ public enum LAMQStageFormat: UInt32, Sendable, CaseIterable {
 package extension LAMQStageFormat {
     init?(lamqFormat: LAMQFormat) {
         switch lamqFormat {
-        case .ht1: self = .ht1
-        case .ht2: self = .ht2
-        case .ht3: self = .ht3
-        case .rtr1: self = .rtr1
-        case .rtr2: self = .rtr2
-        case .rtr3: self = .rtr3
-        case .rtr4: self = .rtr4
+        case .ht1: self = .ht1; case .ht2: self = .ht2; case .ht3: self = .ht3
+        case .rtr1: self = .rtr1; case .rtr2: self = .rtr2; case .rtr3: self = .rtr3; case .rtr4: self = .rtr4
         case .lm4, .lm5, .lm6, .lm7, .lm8: return nil
         }
     }
 
     var lamqFormat: LAMQFormat? {
         switch self {
-        case .ht1: .ht1
-        case .ht2: .ht2
-        case .ht3: .ht3
-        case .rtr1: .rtr1
-        case .rtr2: .rtr2
-        case .rtr3: .rtr3
-        case .rtr4: .rtr4
-        case .u4b8: nil
+        case .ht1: .ht1; case .ht2: .ht2; case .ht3: .ht3
+        case .rtr1: .rtr1; case .rtr2: .rtr2; case .rtr3: .rtr3; case .rtr4: .rtr4; case .u4b8: nil
         }
     }
 }
@@ -75,6 +56,7 @@ enum LAMQMetal4MSL {
         template <typename P> inline half lamq_load_h(P ptr, ulong idx) { return half(ptr[idx]); }
         template <typename P> inline uint lamq_load_u32(P ptr, ulong idx) { return uint(ptr[idx]); }
         template <typename P> inline ulong lamq_load_u64(P ptr, ulong idx) { return ulong(ptr[idx]); }
+        inline half lamq_hsat(float v) { return half(clamp(v, -65504.0f, 65504.0f)); }
         inline half4 u16_to_h4(uint w, half sc) {
             ushort4 n = ushort4(w & 15u, (w >> 4u) & 15u, (w >> 8u) & 15u, (w >> 12u) & 15u);
             return (as_type<half4>(ushort4(0x6400u) | n) - half4(1032.0h)) * sc;
@@ -129,11 +111,12 @@ enum LAMQMetal4MSL {
         #include <metal_tensor>
         #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
         using namespace mpp::tensor_ops;
+        #define LAMQ_TG_FITS(BYTES) static_assert((BYTES) <= 32768, "TG > 32KB")
         """ + "\n" + commonHeader
 
     static let moeMPPHeader = mppHeader + "\n" + """
         template <
-            int B_TILE, int N, int R, int M,
+            bool TWO_LEVEL_SUM, int B_TILE, int N, int R, int M,
             typename PX, typename PCode, typename PScale, typename PLut,
             typename POS, typename PXR, typename PY
         >
@@ -145,7 +128,9 @@ enum LAMQMetal4MSL {
             constexpr auto md = matmul2d_descriptor(
                 64, B_TILE, 32, false, true, false,
                 matmul2d_descriptor::mode::multiply_accumulate);
+            constexpr auto md_ow = matmul2d_descriptor(64, B_TILE, 32, false, true, false);
             matmul2d<md, execution_simdgroups<4>> op;
+            matmul2d<md_ow, execution_simdgroups<4>> op_ow;
             using WE = metal::extents<int, 32, 64>;
             using XE = metal::extents<int, 32, B_TILE>;
             using WT = metal::tensor<threadgroup half, WE, metal::tensor_inline>;
@@ -175,7 +160,11 @@ enum LAMQMetal4MSL {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 WT tw((threadgroup half*)wp, WE{});
                 XT tx((threadgroup half*)xp, XE{});
-                op.run(tw, tx, ct);
+                if (TWO_LEVEL_SUM) {
+                    auto p = op_ow.template get_destination_cooperative_tensor<WT, XT, float>();
+                    op_ow.run(tw, tx, p);
+                    for (uint16_t i = 0u; i < p.get_capacity(); ++i) { if (p.is_valid_element(i)) { ct[i] += p[i]; } }
+                } else { op.run(tw, tx, ct); }
             }
             for (uint16_t i = 0u; i < ct.get_capacity(); ++i) {
                 if (ct.is_valid_element(i)) {
@@ -325,11 +314,14 @@ extension LAMQMetal4MSL {
 
     static let denseStageMPPSource = denseStageHeader(
         tileDecl: """
+        LAMQ_TG_FITS(sizeof(table4) + sizeof(half4) * ((M_TILE * K_TILE) / 4 + (T_TILE * K_TILE) / 4));
         threadgroup half4 ws[(M_TILE * K_TILE) / 4];
         threadgroup half4 xs[(T_TILE * K_TILE) / 4];
         constexpr auto desc = matmul2d_descriptor(M_TILE, T_TILE, K_TILE, false, true, false,
                                                   matmul2d_descriptor::mode::multiply_accumulate);
+        constexpr auto desc_ow = matmul2d_descriptor(M_TILE, T_TILE, K_TILE, false, true, false);
         matmul2d<desc, execution_simdgroups<SG>> op;
+        matmul2d<desc_ow, execution_simdgroups<SG>> op_ow;
         using EW = metal::extents<int, K_TILE, M_TILE>;
         using EX = metal::extents<int, K_TILE, T_TILE>;
         auto wt = metal::tensor<threadgroup half, EW, metal::tensor_inline>((threadgroup half*)ws, EW());
@@ -353,7 +345,11 @@ extension LAMQMetal4MSL {
                 xs[j] = (u < tokens) ? ((const device half4*)(xin + x_off))[0] : half4(0.0h);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            op.run(wt, xt, dst);
+            if (TWO_LEVEL_SUM) {
+                auto p = op_ow.template get_destination_cooperative_tensor<decltype(wt), decltype(xt), float>();
+                op_ow.run(wt, xt, p);
+                for (uint16_t i = 0u; i < p.get_capacity(); ++i) { if (p.is_valid_element(i)) { dst[i] += p[i]; } }
+            } else { op.run(wt, xt, dst); }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         for (uint16_t i = 0u; i < dst.get_capacity(); ++i) {
@@ -416,7 +412,7 @@ extension LAMQMetal4MSL {
         if direct {
             return """
             const uint e = lamq_load_u32(ids, ulong(unit));
-            if (e >= 128u) {
+            if (e >= uint(SENTINEL)) {
                 for (uint j = tid; j < uint(MT); j += uint(\(ntExpr))) {
                     const uint r = rb + j;
                     if (r < uint(R)) { y[ulong(unit) * ulong(M) + ulong(rg) * ulong(R) + ulong(r)] = 0.0f; }
@@ -427,8 +423,10 @@ extension LAMQMetal4MSL {
         }
         return """
         if (unit >= lamq_load_u32(desc, 0ul)) { return; }
-        const uint pk = lamq_load_u32(desc, 1ul + ulong(unit)), e = pk & 255u, cnt = pk >> 8u;
-        if (e == 128u) {
+        const uint pk = lamq_load_u32(desc, 1ul + ulong(unit));
+        const uint e = (SENTINEL <= 128) ? (pk & 255u) : (pk & 0xFFFu);
+        const uint cnt = (SENTINEL <= 128) ? (pk >> 8u) : (pk >> 12u);
+        if (e == uint(SENTINEL)) {
             for (uint i = tid; i < cnt * uint(MT); i += uint(\(ntExpr))) {
                 const uint slot = lamq_load_u32(order, ulong(unit) * ulong(\(vSpan)) + ulong(i / uint(MT)));
                 const uint r = rb + (i % uint(MT));
@@ -542,12 +540,11 @@ extension LAMQMetal4MSL {
     static let moeLargeMPPSource = moeSetup(direct: false, ntExpr: "128", vSpan: 32, hasStore: true)
         .replacingOccurrences(of: "uint(MT - 1)", with: "63u")
         .replacingOccurrences(of: "uint(MT)", with: "64u") + """
+        LAMQ_TG_FITS(sizeof(store) + sizeof(wstore) + sizeof(xstore) + sizeof(os) + sizeof(xr));
         if (cnt <= 16u) {
-            lamq_moe_mpp_run<16, N, R, M>(
-                tid, rb, rg, cnt, fid, group_size, x, ec, scales, so_base, lt, os, xr, y, wstore, xstore);
+            lamq_moe_mpp_run<TWO_LEVEL_SUM, 16, N, R, M>(tid, rb, rg, cnt, fid, group_size, x, ec, scales, so_base, lt, os, xr, y, wstore, xstore);
         } else {
-            lamq_moe_mpp_run<32, N, R, M>(
-                tid, rb, rg, cnt, fid, group_size, x, ec, scales, so_base, lt, os, xr, y, wstore, xstore);
+            lamq_moe_mpp_run<TWO_LEVEL_SUM, 32, N, R, M>(tid, rb, rg, cnt, fid, group_size, x, ec, scales, so_base, lt, os, xr, y, wstore, xstore);
         }
         """
 

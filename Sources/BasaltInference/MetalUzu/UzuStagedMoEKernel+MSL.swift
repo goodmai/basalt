@@ -43,6 +43,20 @@ enum UzuStagedMoEMSL {
         inline float uzu_moe_silu(float x) {
             return x * uzu_moe_sigmoid(x);
         }
+
+        template <typename T>
+        inline T uzu_moe_sat_impl(float v, T) {
+            return static_cast<T>(v);
+        }
+
+        inline half uzu_moe_sat_impl(float v, half) {
+            return half(clamp(v, -65504.0f, 65504.0f));
+        }
+
+        template <typename T>
+        inline T uzu_moe_sat(float v) {
+            return uzu_moe_sat_impl(v, T{});
+        }
         """
 
     static let prepareRouterSource = """
@@ -390,7 +404,7 @@ enum UzuStagedMoEMSL {
                 const float u_sum = simd_sum(u_acc[t]);
                 if (lane == 0u) {
                     const ulong dst = (ulong(tok[t]) * ulong(top_k) + ulong(slot[t])) * ulong(hidden_dim) + ulong(h);
-                    hidden[dst] = static_cast<T>(uzu_moe_silu(g_sum) * u_sum);
+                    hidden[dst] = uzu_moe_sat<T>(uzu_moe_silu(g_sum) * u_sum);
                 }
             }
         }

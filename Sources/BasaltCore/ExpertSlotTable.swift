@@ -1,5 +1,11 @@
 import Foundation
 
+public enum ExpertIOMode: UInt8, Sendable, Equatable, Codable {
+    case initialFill = 0
+    case decode = 1
+    case prefill = 2
+}
+
 public struct ExpertCacheStats: Sendable, Equatable, Codable {
     public var hits = 0
     public var misses = 0
@@ -7,10 +13,25 @@ public struct ExpertCacheStats: Sendable, Equatable, Codable {
     public var warmed = 0
     public var prefetched = 0
     public var prefetchHits = 0
+    public var prefetchDropped = 0
+    public var prefetchLate = 0
     public var ramHits = 0
     public var ramPromotions = 0
     public var ramDemotions = 0
     public var bytesRead = ByteCount.zero
+    public var decodeDemandedBytes = ByteCount.zero
+    public var decodeDemandMissBytes = ByteCount.zero
+    public var decodeSSDDeliveredBytes = ByteCount.zero
+    public var demandMissWaitMs: Double = 0
+    public var latePrefetchWaitMs: Double = 0
+    public var hostOverheadMs: Double = 0
+    public var demandMissCuts = 0
+    public var latePrefetchCuts = 0
+    public var prefillChunks = 0
+    public var prefillLookups = 0
+    public var prefillMisses = 0
+    public var prefillWaitMs: Double = 0
+    public var prefillHostMs: Double = 0
     public var reqBytesHidden = ByteCount.zero
     public var reqBytesExposed = ByteCount.zero
     public var reqCarryoverWasted = ByteCount.zero
@@ -25,10 +46,25 @@ public struct ExpertCacheStats: Sendable, Equatable, Codable {
         warmed = try c.decodeIfPresent(Int.self, forKey: .warmed) ?? 0
         prefetched = try c.decodeIfPresent(Int.self, forKey: .prefetched) ?? 0
         prefetchHits = try c.decodeIfPresent(Int.self, forKey: .prefetchHits) ?? 0
+        prefetchDropped = try c.decodeIfPresent(Int.self, forKey: .prefetchDropped) ?? 0
+        prefetchLate = try c.decodeIfPresent(Int.self, forKey: .prefetchLate) ?? 0
         ramHits = try c.decodeIfPresent(Int.self, forKey: .ramHits) ?? 0
         ramPromotions = try c.decodeIfPresent(Int.self, forKey: .ramPromotions) ?? 0
         ramDemotions = try c.decodeIfPresent(Int.self, forKey: .ramDemotions) ?? 0
         bytesRead = try c.decodeIfPresent(ByteCount.self, forKey: .bytesRead) ?? .zero
+        decodeDemandedBytes = try c.decodeIfPresent(ByteCount.self, forKey: .decodeDemandedBytes) ?? .zero
+        decodeDemandMissBytes = try c.decodeIfPresent(ByteCount.self, forKey: .decodeDemandMissBytes) ?? .zero
+        decodeSSDDeliveredBytes = try c.decodeIfPresent(ByteCount.self, forKey: .decodeSSDDeliveredBytes) ?? .zero
+        demandMissWaitMs = try c.decodeIfPresent(Double.self, forKey: .demandMissWaitMs) ?? 0
+        latePrefetchWaitMs = try c.decodeIfPresent(Double.self, forKey: .latePrefetchWaitMs) ?? 0
+        hostOverheadMs = try c.decodeIfPresent(Double.self, forKey: .hostOverheadMs) ?? 0
+        demandMissCuts = try c.decodeIfPresent(Int.self, forKey: .demandMissCuts) ?? 0
+        latePrefetchCuts = try c.decodeIfPresent(Int.self, forKey: .latePrefetchCuts) ?? 0
+        prefillChunks = try c.decodeIfPresent(Int.self, forKey: .prefillChunks) ?? 0
+        prefillLookups = try c.decodeIfPresent(Int.self, forKey: .prefillLookups) ?? 0
+        prefillMisses = try c.decodeIfPresent(Int.self, forKey: .prefillMisses) ?? 0
+        prefillWaitMs = try c.decodeIfPresent(Double.self, forKey: .prefillWaitMs) ?? 0
+        prefillHostMs = try c.decodeIfPresent(Double.self, forKey: .prefillHostMs) ?? 0
         reqBytesHidden = try c.decodeIfPresent(ByteCount.self, forKey: .reqBytesHidden) ?? .zero
         reqBytesExposed = try c.decodeIfPresent(ByteCount.self, forKey: .reqBytesExposed) ?? .zero
         reqCarryoverWasted = try c.decodeIfPresent(ByteCount.self, forKey: .reqCarryoverWasted) ?? .zero
@@ -47,6 +83,61 @@ public struct ExpertCacheStats: Sendable, Equatable, Codable {
 
     public var hitRate: Double { hits + misses > 0 ? Double(hits) / Double(hits + misses) : 0 }
     public var prefetchHitRate: Double { prefetched > 0 ? Double(prefetchHits) / Double(prefetched) : 0 }
+    public var effectiveByteHitRate: Double {
+        decodeDemandedBytes.rawValue > 0
+            ? max(0, 1.0 - Double(decodeDemandMissBytes.rawValue) / Double(decodeDemandedBytes.rawValue))
+            : 0
+    }
+    public var arenaOnlyByteHitRate: Double {
+        decodeDemandedBytes.rawValue > 0
+            ? 1.0 - Double(decodeSSDDeliveredBytes.rawValue) / Double(decodeDemandedBytes.rawValue)
+            : 0
+    }
+    public var totalDecodeWaitMs: Double { demandMissWaitMs + latePrefetchWaitMs }
+    public var pureHostBookkeepingMs: Double { max(0, hostOverheadMs - totalDecodeWaitMs) }
+
+    public mutating func recordDecodeDemand(demandedBytes: Int64, demandMissBytes: Int64) {
+        decodeDemandedBytes += ByteCount(max(0, demandedBytes))
+        decodeDemandMissBytes += ByteCount(max(0, demandMissBytes))
+    }
+
+    public mutating func recordIOCompletion(mode: ExpertIOMode, deliveredBytes: Int64) {
+        let clamped = max(0, deliveredBytes)
+        bytesRead += ByteCount(clamped)
+        if mode == .decode {
+            decodeSSDDeliveredBytes += ByteCount(clamped)
+        }
+    }
+
+    public mutating func recordWaitCut(mode: ExpertIOMode, waitMs: Double, hadDemandMiss: Bool) {
+        let clamped = waitMs.isFinite ? max(0, waitMs) : 0
+        switch mode {
+        case .initialFill:
+            break
+        case .decode:
+            if hadDemandMiss {
+                demandMissWaitMs += clamped
+                demandMissCuts += 1
+            } else {
+                latePrefetchWaitMs += clamped
+                latePrefetchCuts += 1
+            }
+        case .prefill:
+            prefillWaitMs += clamped
+        }
+    }
+
+    public mutating func recordHostTime(mode: ExpertIOMode, hostMs: Double) {
+        let clamped = hostMs.isFinite ? max(0, hostMs) : 0
+        switch mode {
+        case .initialFill:
+            break
+        case .decode:
+            hostOverheadMs += clamped
+        case .prefill:
+            prefillHostMs += clamped
+        }
+    }
 
     public var summary: String {
         var text = String(

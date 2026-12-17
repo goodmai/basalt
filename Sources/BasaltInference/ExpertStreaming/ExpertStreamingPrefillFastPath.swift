@@ -26,6 +26,7 @@ struct StreamedForwardInput {
     let sortedIndices: Bool
     let quantized: Bool
     let needsOriginalExpertIndices: Bool
+    var allowsSplitDecode: Bool = true
 
     init(
         module: Int,
@@ -41,6 +42,12 @@ struct StreamedForwardInput {
         self.sortedIndices = sortedIndices
         self.quantized = quantized
         self.needsOriginalExpertIndices = needsOriginalExpertIndices
+    }
+
+    func disablingSplitDecode() -> StreamedForwardInput {
+        var copy = self
+        copy.allowsSplitDecode = false
+        return copy
     }
 }
 
@@ -118,6 +125,7 @@ extension ExpertStore {
         _ input: StreamedForwardInput,
         project: @escaping (StreamedProjectCall) -> MLXArray
     ) -> MLXArray {
+        let hostStart = DispatchTime.now().uptimeNanoseconds
         let projector = ExpertProjector(run: project)
         let layout = layouts[input.module]
         let (routed, ids) = stepRouted(
@@ -126,14 +134,27 @@ extension ExpertStore {
             indices: input.indices,
             sortedIndices: input.sortedIndices
         )
+        let state = groups[groupIndex(module: input.module)]
+        let mode: ExpertIOMode = state.singleToken ? .decode : .prefill
+        defer {
+            let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - hostStart) / 1_000_000.0
+            stats.recordHostTime(mode: mode, hostMs: elapsedMs)
+            if input.module == state.exit { state.cachedSort = nil }
+        }
+        if mode == .prefill && input.module == state.entry && input.module == groups[0].entry {
+            stats.prefillChunks += 1
+        }
+        if let split = canUseSplitDecodeOverlap(input: input, routed: routed, ids: ids),
+           let splitOutput = executeSplitDecodeOverlap(input: input, routed: routed, ids: ids, split: split, project: project) {
+            if state.inFlight != nil || input.module == state.exit { asyncEval(splitOutput) }
+            return splitOutput
+        }
         let sorted = StreamedSwitchLinear.residentKernel(
             sorted: input.sortedIndices,
             assignments: input.indices.size,
             experts: layout.numExperts,
             quantized: input.quantized
         )
-        let state = groups[groupIndex(module: input.module)]
-        defer { if input.module == state.exit { state.cachedSort = nil } }
         let output: MLXArray
         if let slots = slots(module: input.module, ids), let arrays = slotArrays(module: input.module) {
             let mapped = mapRouted(module: input.module, routed, ids: ids, slots: slots)
@@ -150,6 +171,7 @@ extension ExpertStore {
                 projector: projector
             ), state: state)
             pendingSlotReads[input.module] = output
+            advanceLayerFenceHandshake(module: input.module, pinnedSlots: slots)
         } else {
             let batch = OverflowBatch(input: input, routed: routed, ids: ids)
             output = forwardOverflow(batch: batch, projector: projector)
@@ -164,6 +186,7 @@ extension ExpertStore {
         entryLoads: [ExpertSlotTable.Load],
         siblingLoads: [(module: Int, loads: [ExpertSlotTable.Load])]
     ) {
+        let mode: ExpertIOMode = state.singleToken ? .decode : .prefill
         let allLoads = [(module: module, loads: entryLoads)] + siblingLoads
         let dirty = allLoads.compactMap { $0.loads.isEmpty ? nil : $0.module }
         guard !dirty.isEmpty else { return }
@@ -179,20 +202,31 @@ extension ExpertStore {
         let overlapSiblings = module == state.entry && !filteredSiblings.isEmpty
         if !overlapSiblings {
             let loadRequests = diskLoads.flatMap { requests(module: $0.module, $0.loads) }
-            ExpertReader.read(loadRequests)
-            stats.reqBytesExposed += ByteCount(loadRequests.reduce(Int64(0)) { $0 + Int64($1.count) })
+            readAndRecordWait(loadRequests, mode: mode, hadDemandMiss: !filteredEntry.isEmpty)
             return
         }
         let entryRequests = filteredEntry.isEmpty ? [] : requests(module: module, filteredEntry)
         if !entryRequests.isEmpty {
-            ExpertReader.read(entryRequests)
-            stats.reqBytesExposed += ByteCount(entryRequests.reduce(Int64(0)) { $0 + Int64($1.count) })
+            readAndRecordWait(entryRequests, mode: mode, hadDemandMiss: true)
         }
         let siblingRequests = filteredSiblings.flatMap { requests(module: $0.module, $0.loads) }
         if !siblingRequests.isEmpty {
-            stats.reqBytesHidden += ByteCount(siblingRequests.reduce(Int64(0)) { $0 + Int64($1.count) })
+            let hiddenBytes = siblingRequests.reduce(Int64(0)) { $0 + Int64($1.count) }
+            stats.reqBytesHidden += ByteCount(hiddenBytes)
+            if mode == .decode { stats.decodeSSDDeliveredBytes += ByteCount(hiddenBytes) }
             state.inFlight = ExpertReader.InFlight(siblingRequests)
         }
+    }
+
+    private func readAndRecordWait(_ loadRequests: [ExpertReader.Request], mode: ExpertIOMode, hadDemandMiss: Bool) {
+        guard !loadRequests.isEmpty else { return }
+        let waitStart = DispatchTime.now().uptimeNanoseconds
+        ExpertReader.read(loadRequests)
+        let waitMs = Double(DispatchTime.now().uptimeNanoseconds - waitStart) / 1_000_000.0
+        let readBytes = loadRequests.reduce(Int64(0)) { $0 + Int64($1.count) }
+        stats.reqBytesExposed += ByteCount(readBytes)
+        if mode == .decode { stats.decodeSSDDeliveredBytes += ByteCount(readBytes) }
+        stats.recordWaitCut(mode: mode, waitMs: waitMs, hadDemandMiss: hadDemandMiss)
     }
 
     func shouldRunNextLayerPrediction(next: LayerState) -> Bool {

@@ -15,26 +15,32 @@ public final class Qwen4QSACache: KVCache, Qwen4PLEHistoryCache {
     }
 
     public let compressRatio: Int
+    public let kvQuantMode: Qwen4QSAKVQuantMode
     public var offset: Int = 0
     public var maxSize: Int? { nil }
     private var kv: KVCacheSimple
-    fileprivate(set) public var compressedKeys: MLXArray?
-    fileprivate(set) public var tailKeys: MLXArray?
-    fileprivate(set) public var tailCos: MLXArray?
-    fileprivate(set) public var tailSin: MLXArray?
+    package var quantKV: Qwen4QuantizedKVStorage?
+    package(set) public var compressedKeys: MLXArray?
+    package(set) public var tailKeys: MLXArray?
+    package(set) public var tailCos: MLXArray?
+    package(set) public var tailSin: MLXArray?
     private var checkpoints: [Checkpoint] = []
     package var pleHistory = Qwen4PLETokenHistory()
 
-    public init(compressRatio: Int = 16) {
+    public init(compressRatio: Int = 16, kvQuantMode: Qwen4QSAKVQuantMode = .fp16) {
         self.compressRatio = max(1, compressRatio)
+        self.kvQuantMode = kvQuantMode
         self.kv = KVCacheSimple()
     }
 
     public func innerState() -> [MLXArray] {
-        kv.innerState() + [compressedKeys, tailKeys, tailCos, tailSin].compactMap { $0 }
+        (quantKV?.innerState() ?? kv.innerState()) + [compressedKeys, tailKeys, tailCos, tailSin].compactMap { $0 }
     }
 
     public func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
+        if kvQuantMode != .fp16, updateQuantized(keys: keys, values: values) {
+            return (keys, values)
+        }
         let pair = kv.update(keys: keys, values: values)
         self.offset = kv.offset
         return pair
@@ -87,7 +93,7 @@ public final class Qwen4QSACache: KVCache, Qwen4PLEHistoryCache {
     @discardableResult
     public func trim(_ n: Int) -> Int {
         guard n > 0, checkpoints.count > n else { return 0 }
-        let trimmed = kv.trim(n)
+        let trimmed = kvQuantMode != .fp16 ? (quantKV?.trim(n) ?? 0) : kv.trim(n)
         guard trimmed == n else { return 0 }
         checkpoints.removeLast(n)
         guard let restored = checkpoints.last else { return 0 }
@@ -117,20 +123,16 @@ public final class Qwen4QSACache: KVCache, Qwen4PLEHistoryCache {
 
     package func takeDecodeSnapshot() -> DecodeSnapshot {
         DecodeSnapshot(
-            offset: offset,
-            kvOffset: kv.offset,
-            compressedKeys: compressedKeys,
-            tailKeys: tailKeys,
-            tailCos: tailCos,
-            tailSin: tailSin,
-            checkpoints: checkpoints,
-            pleHistory: pleHistory
+            offset: offset, kvOffset: kvQuantMode != .fp16 ? offset : kv.offset,
+            compressedKeys: compressedKeys, tailKeys: tailKeys, tailCos: tailCos, tailSin: tailSin,
+            checkpoints: checkpoints, pleHistory: pleHistory
         )
     }
 
     package func restoreDecodeSnapshot(_ snapshot: DecodeSnapshot) {
-        let delta = kv.offset - snapshot.kvOffset
-        if delta > 0 { _ = kv.trim(delta) }
+        let curKVOffset = kvQuantMode != .fp16 ? (quantKV?.length ?? offset) : kv.offset
+        let delta = curKVOffset - snapshot.kvOffset
+        if delta > 0 { _ = kvQuantMode != .fp16 ? (quantKV?.trim(delta) ?? 0) : kv.trim(delta) }
         offset = snapshot.offset
         compressedKeys = snapshot.compressedKeys
         tailKeys = snapshot.tailKeys
@@ -141,17 +143,8 @@ public final class Qwen4QSACache: KVCache, Qwen4PLEHistoryCache {
     }
 
     public func copy() -> any KVCache {
-        let cloned = Qwen4QSACache(compressRatio: compressRatio)
-        let kvState = kv.state
-        if !kvState.isEmpty {
-            cloned.kv.state = kvState.map { contiguous($0) }
-        }
-        cloned.offset = kv.offset
-        cloned.compressedKeys = compressedKeys?[.ellipsis]
-        cloned.tailKeys = tailKeys?[.ellipsis]
-        cloned.tailCos = tailCos?[.ellipsis]
-        cloned.tailSin = tailSin?[.ellipsis]
-        cloned.pleHistory = pleHistory
+        let cloned = Qwen4QSACache(compressRatio: compressRatio, kvQuantMode: kvQuantMode)
+        copyStorage(into: cloned, kv: kv, clonedKV: cloned.kv)
         return cloned
     }
 
@@ -344,7 +337,7 @@ package final class Qwen4QSAIndexer: Module {
         return .array(boolMask)
     }
 
-    private func compressedBlocks(
+    package func compressedBlocks(
         kRaw: MLXArray,
         cos: MLXArray,
         sin: MLXArray,
@@ -367,7 +360,7 @@ package final class Qwen4QSAIndexer: Module {
         return compressGroupTensor(blocks, groupCos: gCos, groupSin: gSin)
     }
 
-    private func compressGroupTensor(_ blocks: MLXArray, groupCos: MLXArray, groupSin: MLXArray) -> MLXArray {
+    package func compressGroupTensor(_ blocks: MLXArray, groupCos: MLXArray, groupSin: MLXArray) -> MLXArray {
         let pooled = blocks.asType(.float32).mean(axis: 2).asType(blocks.dtype)
         let normed = kLayerNorm(pooled)
         let rotated = Qwen4RotaryEmbedding.apply(
@@ -376,7 +369,7 @@ package final class Qwen4QSAIndexer: Module {
             sin: groupSin,
             unsqueezeAxis: 2
         )
-        return rotated.squeezed(axis: 2)
+        return rotated.squeezed(axis: 2).asType(.float16)
     }
 
     private func sparseMask(
@@ -466,7 +459,6 @@ package final class Qwen4Attention: Module {
         layerIdx: Int = 0,
         probe: (any ForwardProbe)? = nil
     ) -> MLXArray {
-        let b = hiddenStates.dim(0)
         let s = hiddenStates.dim(1)
         let (qRot, kRot, v, gate, preIdxRot) = projectQKV(hiddenStates, cos: cos, sin: sin)
 
@@ -475,39 +467,20 @@ package final class Qwen4Attention: Module {
             qsaCache.prepareStepCheckpoints(tokenCount: s, pastOffset: pastOffset)
         }
         let (keys, values) = cache?.update(keys: kRot, values: v) ?? (kRot, v)
-        let qsaMask = indexer.selectMask(
-            qk: indexer.projectQK(hiddenStates, preRotated: preIdxRot),
-            cos: cos,
-            sin: sin,
-            pastOffset: pastOffset,
-            kvLength: keys.dim(2),
-            cache: cache as? Qwen4QSACache
-        )
-
-        var attended: MLXArray
-        if let probe, probe.wantsAttention(layer: layerIdx) {
-            attended = Qwen4ForwardProbe.explicitAttention(
-                Qwen4ForwardProbe.AttentionInputs(
-                    queries: qRot, keys: keys, values: values, scale: scale, mask: qsaMask
-                ),
-                layerIdx: layerIdx,
-                probe: probe
-            )
-        } else {
-            attended = MLXFast.scaledDotProductAttention(
-                queries: qRot,
-                keys: keys,
-                values: values,
-                scale: scale,
-                mask: qsaMask
-            )
+        if !training, probe == nil,
+           let sparseOut = sparseMetalForward(Qwen4QSASparseForwardInputs(
+               hiddenStates: hiddenStates, qRot: qRot, keys: keys, values: values,
+               gate: gate, preIdxRot: preIdxRot, cos: cos, sin: sin,
+               pastOffset: pastOffset, cache: cache as? Qwen4QSACache
+           ))
+        {
+            return oProj(sparseOut)
         }
-        if let probe {
-            attended = Qwen4ForwardProbe.applyHeadMask(attended, layerIdx: layerIdx, probe: probe)
-        }
-        let out = attended.transposed(0, 2, 1, 3).reshaped(b, s, numHeads * headDim)
-        let gated = training ? (out * sigmoid(gate)) : compiledQwen4MulSigmoid(out, gate)
-        return oProj(gated)
+        return denseAttentionForward(Qwen4QSADenseForwardInputs(
+            hiddenStates: hiddenStates, qRot: qRot, keys: keys, values: values,
+            gate: gate, preIdxRot: preIdxRot, cos: cos, sin: sin,
+            pastOffset: pastOffset, cache: cache as? Qwen4QSACache, layerIdx: layerIdx, probe: probe
+        ))
     }
 
     private func projectQKV(

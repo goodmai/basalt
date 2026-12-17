@@ -59,7 +59,7 @@ enum UzuMXUTiledGemvMSL {
         const uint groups_per_row = in_vec_size / uint(G);
         const uint out_row = block * 32u + lane;
 
-        threadgroup float shared_x[K_SPLIT * 32u];
+        threadgroup float shared_x[2u * K_SPLIT * 32u];
         threadgroup float shared_results[K_SPLIT * 32u];
 
         for (uint m = 0u; m < batch_rows; ++m) {
@@ -67,43 +67,84 @@ enum UzuMXUTiledGemvMSL {
             const ulong a_row_base = ulong(m) * ulong(in_vec_size);
             const ulong sb_row_base = ulong(out_row) * ulong(groups_per_row);
 
-            for (uint chunk = k_slice; chunk < chunks; chunk += K_SPLIT) {
-                const uint k_base = chunk * CHUNK_VALUES;
-                shared_x[k_slice * 32u + lane] = basalt_load_f32(a, a_row_base + ulong(k_base + lane));
+            for (uint chunk = k_slice; chunk < chunks; chunk += K_SPLIT * 2u) {
+                const uint chunk1 = chunk + K_SPLIT;
+                const bool has1 = chunk1 < chunks;
+                const uint k_base0 = chunk * CHUNK_VALUES;
+                shared_x[k_slice * 32u + lane] = basalt_load_f32(a, a_row_base + ulong(k_base0 + lane));
+                if (has1) {
+                    const uint k_base1 = chunk1 * CHUNK_VALUES;
+                    shared_x[(K_SPLIT + k_slice) * 32u + lane] = basalt_load_f32(a, a_row_base + ulong(k_base1 + lane));
+                }
                 simdgroup_barrier(mem_flags::mem_threadgroup);
 
-                const ulong g_idx = ulong(k_base / uint(G));
-                const float sc = basalt_load_f32(scales, sb_row_base + g_idx);
-                const float bi = basalt_load_f32(biases, sb_row_base + g_idx);
-                const ulong w_base = (ulong(block) * ulong(chunks) + ulong(chunk))
-                    * 32ul * ulong(WORDS_PER_CHUNK)
-                    + ulong(lane) * ulong(WORDS_PER_CHUNK);
+                const ulong g_idx0 = ulong(k_base0 / uint(G));
+                const float sc0 = basalt_load_f32(scales, sb_row_base + g_idx0);
+                const float bi0 = basalt_load_f32(biases, sb_row_base + g_idx0);
+                const ulong w_base0 = (ulong(block) * ulong(chunks) + ulong(chunk))
+                    * 32ul * ulong(WORDS_PER_CHUNK) + ulong(lane) * ulong(WORDS_PER_CHUNK);
 
-                float dot = 0.0f;
-                float xsum = 0.0f;
-                const uint x_off = k_slice * 32u;
+                uint w0[8];
+                for (uint w = 0u; w < WORDS_PER_CHUNK; ++w) { w0[w] = basalt_load_u32(b, w_base0 + ulong(w)); }
+
+                float sc1 = 0.0f, bi1 = 0.0f;
+                uint w1[8];
+                if (has1) {
+                    const ulong g_idx1 = ulong((chunk1 * CHUNK_VALUES) / uint(G));
+                    sc1 = basalt_load_f32(scales, sb_row_base + g_idx1);
+                    bi1 = basalt_load_f32(biases, sb_row_base + g_idx1);
+                    const ulong w_base1 = (ulong(block) * ulong(chunks) + ulong(chunk1))
+                        * 32ul * ulong(WORDS_PER_CHUNK) + ulong(lane) * ulong(WORDS_PER_CHUNK);
+                    for (uint w = 0u; w < WORDS_PER_CHUNK; ++w) { w1[w] = basalt_load_u32(b, w_base1 + ulong(w)); }
+                }
+
+                float dot0 = 0.0f, xsum0 = 0.0f;
+                const uint x_off0 = k_slice * 32u;
                 if (B == 4) {
                     for (uint w = 0u; w < 4u; ++w) {
-                        const uint word = basalt_load_u32(b, w_base + ulong(w));
-                        const uint x_word = x_off + w * 8u;
+                        const uint word = w0[w], x_word = x_off0 + w * 8u;
                         for (uint j = 0u; j < 8u; ++j) {
                             const float xv = shared_x[x_word + j];
-                            xsum += xv;
-                            dot = fma(float((word >> (4u * j)) & 0xFu), xv, dot);
+                            xsum0 += xv;
+                            dot0 = fma(float((word >> (4u * j)) & 0xFu), xv, dot0);
                         }
                     }
                 } else {
                     for (uint w = 0u; w < 8u; ++w) {
-                        const uint word = basalt_load_u32(b, w_base + ulong(w));
-                        const uint x_word = x_off + w * 4u;
+                        const uint word = w0[w], x_word = x_off0 + w * 4u;
                         for (uint j = 0u; j < 4u; ++j) {
                             const float xv = shared_x[x_word + j];
-                            xsum += xv;
-                            dot = fma(float((word >> (8u * j)) & 0xFFu), xv, dot);
+                            xsum0 += xv;
+                            dot0 = fma(float((word >> (8u * j)) & 0xFFu), xv, dot0);
                         }
                     }
                 }
-                acc += fma(sc, dot, bi * xsum);
+                acc += fma(sc0, dot0, bi0 * xsum0);
+
+                if (has1) {
+                    float dot1 = 0.0f, xsum1 = 0.0f;
+                    const uint x_off1 = (K_SPLIT + k_slice) * 32u;
+                    if (B == 4) {
+                        for (uint w = 0u; w < 4u; ++w) {
+                            const uint word = w1[w], x_word = x_off1 + w * 8u;
+                            for (uint j = 0u; j < 8u; ++j) {
+                                const float xv = shared_x[x_word + j];
+                                xsum1 += xv;
+                                dot1 = fma(float((word >> (4u * j)) & 0xFu), xv, dot1);
+                            }
+                        }
+                    } else {
+                        for (uint w = 0u; w < 8u; ++w) {
+                            const uint word = w1[w], x_word = x_off1 + w * 4u;
+                            for (uint j = 0u; j < 4u; ++j) {
+                                const float xv = shared_x[x_word + j];
+                                xsum1 += xv;
+                                dot1 = fma(float((word >> (8u * j)) & 0xFFu), xv, dot1);
+                            }
+                        }
+                    }
+                    acc += fma(sc1, dot1, bi1 * xsum1);
+                }
             }
 
             shared_results[k_slice * 32u + lane] = acc;

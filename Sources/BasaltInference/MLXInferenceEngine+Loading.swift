@@ -218,6 +218,7 @@ extension MLXInferenceEngine {
             Memory.clearCache()
             try await connectDistributedRingIfNeeded(loaded, directory: source, epoch: epoch)
             guard epoch == modelEpoch else { return }
+            await startResidencyKeepAliveIfNeeded()
             record(.warmed(epoch))
             logLoadedSummary(directory: directory)
         } catch {
@@ -227,26 +228,28 @@ extension MLXInferenceEngine {
             throw failure
         }
     }
+}
 
-    static func validateLoadedModel(_ model: any LanguageModel, modelPath: String) throws(BasaltError) {
-        guard let deepseek = model as? any LatentMLACacheModel else { return }
-        do {
-            try deepseek.prepare()
-        } catch {
-            throw .modelConfigurationInvalid(path: modelPath, reason: "deepseek_v3 MLA projection validation failed: \(error.localizedDescription)")
-        }
-    }
-
+extension MLXInferenceEngine {
     private func prepareLoadedModel(_ loaded: ModelContainer, config: [String: Any]?, modelPath: String, directory: URL? = nil) async throws -> UInt64 {
         let cfg = configuration
         let installExpertTap = cfg.expertRoutingTelemetry && telemetry != nil
         let expertsPerToken = config.flatMap(ActiveWeightEstimator.resolveExpertsPerToken)
-        return try await loaded.perform {
+        let (activeBytes, turnToken) = try await loaded.perform {
             try Self.validateLoadedModel($0.model, modelPath: modelPath)
             try PrismHadamard.prepareLoaded($0.model)
             MACaQSwitchLinear.runInScaleDType($0.model)
             if let photon = $0.model as? PHOTONModel, cfg.photonDecodeBoost.isActive {
                 try photon.installDecodeBoost(cfg.photonDecodeBoost, tokenizer: $0.tokenizer, modelDirectory: directory)
+            }
+            if let qwen4Exp = $0.model as? Qwen4ExpModel {
+                qwen4Exp.kvaConfig = cfg.kvaConfig
+            } else if let qwen4VL = $0.model as? Qwen4MoeVLModel {
+                qwen4VL.kvaConfig = cfg.kvaConfig
+            }
+            if let inkling2 = $0.model as? Inkling2Model {
+                inkling2.kvMode = cfg.inklingKVMode
+                inkling2.model.languageModel.tailSkipConfig = cfg.inklingTailSkip
             }
             SmallMQuantizedLinear.installIfEnabled(in: $0.model, enabled: cfg.smallMKernel)
             ThreeBitQMV.installIfEnabled(in: $0.model, enabled: cfg.q3Kernel)
@@ -256,8 +259,10 @@ extension MLXInferenceEngine {
             if installExpertTap {
                 ResidentExpertRoutingTap.installIfNeeded(in: $0.model)
             }
-            return activeBytes
+            return (activeBytes, Self.resolveTurnToken(in: $0.tokenizer))
         }
+        resolvedMessageTurnToken = turnToken
+        return activeBytes
     }
 
     func warmUp(_ loaded: ModelContainer, directory: URL, source: URL? = nil, epoch: ModelEpoch) async {

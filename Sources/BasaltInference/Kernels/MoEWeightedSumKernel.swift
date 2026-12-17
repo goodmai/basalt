@@ -113,7 +113,10 @@ public enum MoEWeightedSumKernel {
 
     public static func referenceCombine(expertOutputs: MLXArray, weights: MLXArray) -> MLXArray {
         let w = expandedDimensions(weights.asType(.float32), axis: -1)
-        return sum(expertOutputs.asType(.float32) * w, axis: -2).asType(expertOutputs.dtype)
+        let e = expertOutputs.asType(.float32)
+        let finite = isFinite(e) .&& isFinite(w)
+        let terms = MLX.where(finite, e * w, MLXArray(Float(0)))
+        return sum(terms, axis: -2).asType(expertOutputs.dtype)
     }
 
     public static func referenceCombineIndexed(
@@ -123,6 +126,20 @@ public enum MoEWeightedSumKernel {
     ) -> MLXArray {
         let gathered = expertTable.take(indices.asType(.int32), axis: 0)
         return referenceCombine(expertOutputs: gathered, weights: weights)
+    }
+
+    public static func combineAndRMSNorm(
+        expertOutputs: MLXArray,
+        weights: MLXArray,
+        residual: MLXArray,
+        normWeight: MLXArray,
+        eps: Float = 1e-6,
+        useMetal: Bool = true
+    ) -> BasaltMoECombineRMSNormOutput {
+        BasaltGemvRMSNormKernel.moeCombineAndRMSNorm(
+            expertOutputs: expertOutputs, weights: weights, residual: residual,
+            normWeight: normWeight, eps: eps, useMetal: useMetal
+        )
     }
 }
 
@@ -154,11 +171,20 @@ enum MoEWeightedSumMSL {
         const ulong e_batch_base = b * k_u * d_u;
 
         float acc = 0.0f;
-        for (int k = 0; k < K; ++k) {
-            const ulong ku = ulong(k);
-            const float wk = mws_load_f(weights, w_base + ku);
-            const float ev = mws_load_f(experts, e_batch_base + ku * d_u + d);
-            acc = fma(wk, ev, acc);
+        for (int base = 0; base < K; base += 16) {
+            const int chunk = min(16, K - base);
+            float wk_buf[16];
+            float ev_buf[16];
+            for (int j = 0; j < chunk; ++j) {
+                const ulong ku = ulong(base + j);
+                wk_buf[j] = mws_load_f(weights, w_base + ku);
+                ev_buf[j] = mws_load_f(experts, e_batch_base + ku * d_u + d);
+            }
+            for (int j = 0; j < chunk; ++j) {
+                if (isfinite(wk_buf[j]) && isfinite(ev_buf[j])) {
+                    acc = fma(wk_buf[j], ev_buf[j], acc);
+                }
+            }
         }
         out[b * d_u + d] = static_cast<T>(acc);
         """
@@ -176,13 +202,24 @@ enum MoEWeightedSumMSL {
         const ulong bk_base = b * k_u;
 
         float acc = 0.0f;
-        for (int k = 0; k < K; ++k) {
-            const ulong ku = ulong(k);
-            const int e_idx = mws_load_i(indices, bk_base + ku);
-            if (e_idx >= 0 && e_idx < E) {
-                const float wk = mws_load_f(weights, bk_base + ku);
-                const float ev = mws_load_f(expert_table, ulong(e_idx) * d_u + d);
-                acc = fma(wk, ev, acc);
+        for (int base = 0; base < K; base += 16) {
+            const int chunk = min(16, K - base);
+            int idx_buf[16];
+            float wk_buf[16];
+            float ev_buf[16];
+            for (int j = 0; j < chunk; ++j) {
+                const ulong ku = ulong(base + j);
+                idx_buf[j] = mws_load_i(indices, bk_base + ku);
+                wk_buf[j] = mws_load_f(weights, bk_base + ku);
+            }
+            for (int j = 0; j < chunk; ++j) {
+                const int e_idx = idx_buf[j];
+                ev_buf[j] = (e_idx >= 0 && e_idx < E) ? mws_load_f(expert_table, ulong(e_idx) * d_u + d) : 0.0f;
+            }
+            for (int j = 0; j < chunk; ++j) {
+                if (idx_buf[j] >= 0 && idx_buf[j] < E && isfinite(wk_buf[j]) && isfinite(ev_buf[j])) {
+                    acc = fma(wk_buf[j], ev_buf[j], acc);
+                }
             }
         }
         out[b * d_u + d] = static_cast<T>(acc);

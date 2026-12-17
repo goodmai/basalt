@@ -239,6 +239,11 @@ final class ExpertStore {
     var hasPendingOptimisticReads = false
     var ramTierBytes: ByteCount = .zero
     var ramTiers: UniqueArray<ModuleRAMTier> = UniqueArray()
+    var fenceTrackers: [SlotFenceTracker] = []
+    var fenceLag: UInt64 = 0
+    var pooledArena: PooledExpertArena?
+    var ioPool: PriorityExpertIOPool?
+    var lastPostFillCapAudit: PostFillCapAudit?
     private(set) var capacity: ByteCount
     private(set) var budgetPlan: ExpertCacheBudgetPlan?
 
@@ -246,12 +251,14 @@ final class ExpertStore {
         files = try urls.map { url in
             let handle = try FileHandle(forReadingFrom: url)
             _ = fcntl(handle.fileDescriptor, F_NOCACHE, 1)
+            _ = fcntl(handle.fileDescriptor, F_RDAHEAD, 0)
             return handle
         }
         self.layouts = layouts
         self.capacity = capacity
         modules = try Self.makeModules(layouts: layouts, capacity: capacity)
         (groups, groupOfModule) = LayerState.partition(layouts)
+        fenceTrackers = Self.makeFenceTrackers(modules: modules, fenceLag: 0)
     }
 
     func configureSlots(capacity newCapacity: ByteCount, budget: ExpertCacheBudgetPlan? = nil) throws(BasaltError) {
@@ -260,10 +267,20 @@ final class ExpertStore {
         capacity = newCapacity
         budgetPlan = budget
         modules = try Self.makeModules(layouts: layouts, capacity: newCapacity, evictionPolicy: evictionPolicy)
+        fenceTrackers = Self.makeFenceTrackers(modules: modules, fenceLag: fenceLag)
         rebuildRAMTiers()
         gpuSlotMaps.invalidateAll()
         cacheMaskBank.invalidateAll()
         optimisticTracker.reset()
+    }
+
+    private static func makeFenceTrackers(modules: borrowing UniqueArray<ModuleSlots>, fenceLag: UInt64) -> [SlotFenceTracker] {
+        var trackers: [SlotFenceTracker] = []
+        trackers.reserveCapacity(modules.count)
+        for index in 0 ..< modules.count {
+            trackers.append(SlotFenceTracker(slotCount: modules[index].table.capacity, fenceLag: fenceLag))
+        }
+        return trackers
     }
 
     private static func makeModules(
@@ -281,6 +298,7 @@ final class ExpertStore {
 
     deinit {
         drainAllInFlight()
+        ioPool?.shutdown()
     }
 
     var expertBytes: ByteCount { layouts.reduce(.zero) { $0 + $1.totalBytes } }
@@ -295,6 +313,67 @@ final class ExpertStore {
         Dictionary(groups.map { ($0.layer, layouts[$0.entry].numExperts) }, uniquingKeysWith: { first, _ in first })
     }
 
+    func groupIndex(module: Int) -> Int { groupOfModule[module] }
+
+    func resetStats() {
+        drainAllInFlight()
+        synchronizeAllSlotWrites()
+        stats = ExpertCacheStats()
+    }
+
+    func slotArrays(module: Int) -> ExpertArrays? {
+        guard let base = modules[module].arrays else { return nil }
+        let scales = modules[module].slotGlobalScales
+        guard !scales.isEmpty else { return base }
+        return ExpertArrays(
+            weight: base.weight, scales: base.scales, biases: base.biases, bias: base.bias,
+            globalScale: MLXArray(scales, [scales.count]).asType(.float32), preScale: base.preScale, levels: base.levels, codebook: base.codebook)
+    }
+
+    func finishInFlight(_ state: LayerState) {
+        state.inFlight.take()?.finish()
+        if let flight = state.packFlight {
+            state.packFlight = nil
+            let readBytes = flight.finish(into: &modules, layouts: layouts)
+            stats.recordIOCompletion(mode: state.singleToken ? .decode : .prefill, deliveredBytes: readBytes.rawValue)
+            stats.reqBytesHidden += readBytes
+        }
+    }
+
+    func slots(module: Int, _ ids: [Int]) -> [Int]? {
+        let state = groups[groupOfModule[module]]
+        finishInFlight(state)
+        let mode: ExpertIOMode = state.singleToken ? .decode : .prefill
+        guard let placement = modules[module].table.place(ids) else { return nil }
+        var siblingLoads: [(module: Int, loads: [ExpertSlotTable.Load])] = []
+        if module == state.entry || !placement.loads.isEmpty {
+            for sibling in state.modules where sibling != module {
+                if let ahead = modules[sibling].table.place(ids, prefetch: true) {
+                    siblingLoads.append((sibling, ahead.loads))
+                    stats.evictions += ahead.evictions
+                    recordCarryoverWaste(module: sibling, wastedSlots: ahead.carryoverWasted)
+                }
+            }
+        }
+        loadSlotDemand(state: state, module: module, entryLoads: placement.loads, siblingLoads: siblingLoads)
+        let hitCount = ids.count - placement.misses
+        stats.hits += hitCount
+        stats.misses += placement.misses
+        stats.evictions += placement.evictions
+        stats.prefetchHits += placement.prefetchHits
+        if mode == .decode {
+            let expBytes = layouts[module].expertBytes.rawValue
+            stats.recordDecodeDemand(
+                demandedBytes: Int64(ids.count) * expBytes,
+                demandMissBytes: Int64(placement.misses) * expBytes
+            )
+        }
+        recordCarryoverWaste(module: module, wastedSlots: placement.carryoverWasted)
+        return placement.slots
+    }
+}
+
+extension ExpertStore {
     func attachRouters(in model: Module) {
         let moduleMap = Dictionary(model.namedModules(), uniquingKeysWith: { first, _ in first })
         let parameterMap = Dictionary(model.parameters().flattened(), uniquingKeysWith: { first, _ in first })
@@ -317,25 +396,13 @@ final class ExpertStore {
         }
     }
 
-    func groupIndex(module: Int) -> Int { groupOfModule[module] }
-
-    func resetStats() {
-        drainAllInFlight()
-        synchronizeAllSlotWrites()
-        stats = ExpertCacheStats()
-    }
-
-    func slotArrays(module: Int) -> ExpertArrays? {
-        guard let base = modules[module].arrays else { return nil }
-        let scales = modules[module].slotGlobalScales
-        guard !scales.isEmpty else { return base }
-        return ExpertArrays(
-            weight: base.weight, scales: base.scales, biases: base.biases, bias: base.bias,
-            globalScale: MLXArray(scales, [scales.count]).asType(.float32), preScale: base.preScale, levels: base.levels, codebook: base.codebook)
-    }
-
     func step(module: Int, x: MLXArray, indices: MLXArray, sortedIndices: Bool = false) -> [Int] {
         stepRouted(module: module, x: x, indices: indices, sortedIndices: sortedIndices).routed
+    }
+
+    func isSingleTokenExit(module: Int) -> Bool {
+        let state = groups[groupOfModule[module]]
+        return module == state.exit && state.singleToken
     }
 
     func computeEntryStep(state: LayerState, x: MLXArray, indices: MLXArray, sortedIndices: Bool) -> [Int] {
@@ -365,44 +432,6 @@ final class ExpertStore {
         observePrediction(on: state, actual: routed)
         scheduleLookaheadPrefetches(predictions)
         return routed
-    }
-
-    func finishInFlight(_ state: LayerState) {
-        state.inFlight.take()?.finish()
-        if let flight = state.packFlight {
-            state.packFlight = nil
-            let readBytes = flight.finish(into: &modules, layouts: layouts)
-            stats.bytesRead += readBytes
-            stats.reqBytesHidden += readBytes
-        }
-    }
-
-    func isSingleTokenExit(module: Int) -> Bool {
-        let state = groups[groupOfModule[module]]
-        return module == state.exit && state.singleToken
-    }
-
-    func slots(module: Int, _ ids: [Int]) -> [Int]? {
-        let state = groups[groupOfModule[module]]
-        finishInFlight(state)
-        guard let placement = modules[module].table.place(ids) else { return nil }
-        var siblingLoads: [(module: Int, loads: [ExpertSlotTable.Load])] = []
-        if module == state.entry || !placement.loads.isEmpty {
-            for sibling in state.modules where sibling != module {
-                if let ahead = modules[sibling].table.place(ids, prefetch: true) {
-                    siblingLoads.append((sibling, ahead.loads))
-                    stats.evictions += ahead.evictions
-                    recordCarryoverWaste(module: sibling, wastedSlots: ahead.carryoverWasted)
-                }
-            }
-        }
-        loadSlotDemand(state: state, module: module, entryLoads: placement.loads, siblingLoads: siblingLoads)
-        stats.hits += ids.count - placement.misses
-        stats.misses += placement.misses
-        stats.evictions += placement.evictions
-        stats.prefetchHits += placement.prefetchHits
-        recordCarryoverWaste(module: module, wastedSlots: placement.carryoverWasted)
-        return placement.slots
     }
 }
 

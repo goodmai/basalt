@@ -112,7 +112,7 @@ final class MACaQStreamedSwitchLinear: SwitchLinear, UntracedModule {
             sortedIndices: false,
             quantized: true,
             needsOriginalExpertIndices: needsOrig
-        )
+        ).disablingSplitDecode()
         return store.forwardStreamed(input) { call in
             self.projectFusedDownReduce(
                 call, xGate: xGate, xUp: xUp,

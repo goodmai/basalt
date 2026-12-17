@@ -59,10 +59,16 @@ public enum ExpertPackWriter {
     ) throws -> ExpertPackWriteOutcome {
         let layouts = plan.layouts
         let expertsPerLayer = layouts[groups[0].entry].numExperts
-        guard expertsPerLayer > 0,
-              let header = try buildHeader(groups: groups, layouts: layouts, expertsPerLayer: expertsPerLayer),
+        guard expertsPerLayer > 0 else { return .skippedNoExperts }
+        guard let header = try buildHeader(groups: groups, layouts: layouts, expertsPerLayer: expertsPerLayer),
               let expectedBytes = header.expectedFileBytes else {
-            return .skippedNoExperts
+            return try writeStrxFromPlan(
+                plan: plan,
+                groups: groups,
+                shards: shards,
+                to: outputURL,
+                freeDiskMarginBytes: freeDiskMarginBytes
+            )
         }
         let parentDir = outputURL.deletingLastPathComponent()
         let available = availableCapacity(at: parentDir)
@@ -74,13 +80,15 @@ public enum ExpertPackWriter {
         var fds = UniqueArray<OwnedFileDescriptor>()
         fds.reserveCapacity(shards.count)
         for shard in shards {
-            fds.append(try OwnedFileDescriptor(opening: shard.url, noCache: false))
+            fds.append(try OwnedFileDescriptor(opening: shard.url, noCache: true))
         }
         defer {
             while !fds.isEmpty {
                 fds.removeLast().close()
             }
         }
+        let lockURL = try RepackLockGuard.acquireLock(for: outputURL)
+        defer { RepackLockGuard.releaseLock(lockURL) }
         try writePackFile(
             to: outputURL,
             header: header,
@@ -168,14 +176,19 @@ public enum ExpertPackWriter {
         layouts: [ExpertLayout],
         fds: inout UniqueArray<OwnedFileDescriptor>
     ) throws {
-        FileManager.default.createFile(atPath: outputURL.path, contents: nil)
-        let outHandle = try FileHandle(forWritingTo: outputURL)
-        defer { try? outHandle.close() }
+        let partURL = outputURL.deletingLastPathComponent().appending(component: outputURL.lastPathComponent + ".part")
+        let fd = Darwin.open(partURL.path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw BasaltError.inferenceError("expert pack: cannot open \(partURL.lastPathComponent)")
+        }
+        _ = Darwin.fcntl(fd, F_NOCACHE, 1)
+        defer { _ = Darwin.close(fd) }
         let headerData = header.encodeHeader()
-        try outHandle.write(contentsOf: headerData)
+        try RepackLockGuard.writeAll(fd: fd, data: headerData)
         var recordScratch = [UInt8](repeating: 0, count: header.recordStrideBytes)
         let expertsPerLayer = header.expertsPerLayer
-        for (layerIdx, group) in groups.enumerated() {
+        var sinceSync: Int64 = Int64(headerData.count)
+        for group in groups {
             let mapping = fieldMapping(for: group, layouts: layouts)
             for expert in 0 ..< expertsPerLayer {
                 recordScratch.withUnsafeMutableBytes { buf in
@@ -189,11 +202,18 @@ public enum ExpertPackWriter {
                         precondition(read == desc.byteCount, "expert pack: short read \(read) of \(desc.byteCount)")
                     }
                 }
-                try outHandle.write(contentsOf: recordScratch)
+                try RepackLockGuard.writeAll(fd: fd, data: Data(recordScratch))
+                sinceSync += Int64(recordScratch.count)
+                if sinceSync >= syncIntervalBytes {
+                    _ = Darwin.fsync(fd)
+                    sinceSync = 0
+                }
             }
-            if (layerIdx + 1).isMultiple(of: 8) {
-                try? outHandle.synchronize()
-            }
+        }
+        _ = Darwin.fsync(fd)
+        guard Darwin.rename(partURL.path, outputURL.path) == 0 else {
+            try? FileManager.default.removeItem(at: partURL)
+            throw BasaltError.inferenceError("expert pack: atomic rename failed (\(errno))")
         }
     }
 }

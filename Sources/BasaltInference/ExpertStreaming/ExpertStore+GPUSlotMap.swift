@@ -46,18 +46,34 @@ final class GPUSlotMapBank {
     }
 
     private var entries: [Int: Entry] = [:]
+    private var reservedExperts: [Int: [Int: Int]] = [:]
 
     func invalidateAll() {
         entries.removeAll(keepingCapacity: true)
+        reservedExperts.removeAll(keepingCapacity: true)
+    }
+
+    func reserveSlot(module: Int, expert: Int, slot: Int) {
+        reservedExperts[module, default: [:]][expert] = slot
+    }
+
+    func publishSlot(module: Int, expert: Int) {
+        reservedExperts[module]?.removeValue(forKey: expert)
+    }
+
+    func isReserved(module: Int, expert: Int) -> Bool {
+        reservedExperts[module]?[expert] != nil
     }
 
     func slotMap(module: Int, table: ExpertSlotTable, numExperts: Int) -> MLXArray {
         let ver = table.mutationVersion
-        if let existing = entries[module], existing.version == ver, existing.numExperts == numExperts {
+        let pending = reservedExperts[module]
+        if pending?.isEmpty != false, let existing = entries[module], existing.version == ver, existing.numExperts == numExperts {
             return existing.array
         }
         var host = [Int32](repeating: -1, count: max(8, numExperts))
         for expert in 0 ..< numExperts {
+            if pending?[expert] != nil { continue }
             if let slot = table.slot(of: expert) {
                 host[expert] = Int32(slot)
             }
@@ -109,7 +125,12 @@ extension ExpertStore {
         if !pending.isEmpty {
             eval(pending)
         }
-        if hasPendingOptimisticReads {
+        let allFenceCleared = fenceLag > 0 && targetModules.allSatisfy { mod in
+            guard mod >= 0, mod < fenceTrackers.count else { return false }
+            let tracker = fenceTrackers[mod]
+            return (0 ..< tracker.slotCount).allSatisfy { tracker.isEvictable(slot: $0) }
+        }
+        if hasPendingOptimisticReads && !allFenceCleared {
             hasPendingOptimisticReads = false
             Stream.defaultStream.synchronize()
         }
@@ -188,5 +209,71 @@ extension ExpertStore {
         }
         unique.sort()
         return unique
+    }
+}
+
+extension ExpertStore {
+    func setFenceLag(_ lag: UInt64) {
+        fenceLag = lag
+        for idx in fenceTrackers.indices {
+            fenceTrackers[idx].fenceLag = lag
+        }
+        pooledArena?.setFenceLag(lag)
+    }
+
+    func advanceLayerFenceHandshake(module: Int, pinnedSlots: [Int]) {
+        guard module >= 0, module < fenceTrackers.count else { return }
+        fenceTrackers[module].advanceHandshake()
+        for slot in pinnedSlots {
+            fenceTrackers[module].pin(slot: slot)
+        }
+        pooledArena?.advanceHandshake()
+    }
+
+    func buildPooledArena(budgetBytes: Int64, minSlots: Int = 64, maxWaste: Double = ExpertSizeClassPlanner.defaultMaxWaste) -> Bool {
+        guard !groups.isEmpty else { return false }
+        let layerBytes = groups.map { group in
+            group.modules.reduce(0) { $0 + layouts[$1].expertBytes.rawValue }
+        }.map { Int(max(1, $0)) }
+        let expertsPerLayer = groups.map { layouts[$0.entry].numExperts }.min() ?? 0
+        guard let arena = PooledExpertArena(
+            layerBytes: layerBytes,
+            expertsPerLayer: expertsPerLayer,
+            budgetBytes: budgetBytes,
+            minSlots: minSlots,
+            maxWaste: maxWaste,
+            fenceLag: fenceLag
+        ) else {
+            return false
+        }
+        pooledArena = arena
+        return true
+    }
+
+    func borrowRegion(bytes: Int64, forceStandalone: Bool = false) -> PromptScratchAllocation? {
+        drainAllInFlight()
+        return pooledArena?.borrowRegion(bytes: bytes, forceStandalone: forceStandalone)
+    }
+
+    func releaseRegion() {
+        pooledArena?.releaseRegion()
+    }
+
+    func checkInvariants() -> String? {
+        if let arenaErr = pooledArena?.checkInvariants() {
+            return arenaErr
+        }
+        for idx in 0 ..< modules.count {
+            if let tableErr = modules[idx].table.checkInvariants() {
+                return "module \(idx): \(tableErr)"
+            }
+            if idx < fenceTrackers.count {
+                let tracker = fenceTrackers[idx]
+                for slot in 0 ..< tracker.slotCount where tracker.ioState(of: slot) != .idle {
+                    return "module \(idx) slot \(slot) not idle"
+                }
+            }
+        }
+        return nil
     }
 }

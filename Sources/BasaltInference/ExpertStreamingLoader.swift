@@ -205,6 +205,9 @@ public enum ExpertStreamingLoader {
         tokenizerLoader: any TokenizerLoader
     ) async throws -> ModelContainer? {
         await MLXInferenceEngine.registerAliases()
+        if let activePID = RepackLockGuard.activeRepackPID(in: directory) {
+            throw BasaltError.inferenceError("expert streaming: active repack/prepare lock held by PID \(activePID) in \(directory.lastPathComponent)")
+        }
         let configuration = try Data(contentsOf: directory.appending(component: "config.json"))
         let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: configuration)
         let resolvedKV = kvBytes ?? ModelFitAnalyzer.estimatedKVBytes(directory: directory)
@@ -289,12 +292,22 @@ public enum ExpertStreamingLoader {
     ) async throws {
         let postHost = ExpertArenaHost.current()
         let activeDelta = Int64(Memory.activeMemory) - baselineActive
-        let finalBudget = reconcilePostLoadBudget(
+        let preSample = Int64(clamping: MachVMSampler().sample()?.physFootprintBytes ?? 0)
+        let initialBudget = reconcilePostLoadBudget(
             inputs: inputs,
             streaming: streaming,
             postLoadHost: postHost,
-            activeDeltaBytes: activeDelta
+            activeDeltaBytes: activeDelta,
+            taskPhysFootprintBytes: preSample
         )
+        let finalBudget = recheckBudgetWithRetries(
+            initialPlan: initialBudget,
+            inputs: inputs,
+            streaming: streaming,
+            host: postHost
+        ) {
+            ByteCount(FileCacheAwareAvailability.liveCleanAvailableBytes(totalRAM: postHost.totalRAMBytes.rawValue))
+        }
         try await container.perform {
             guard let installed = Self.store(in: $0.model) else { return }
             try installed.configureSlots(capacity: finalBudget.cacheBytes, budget: finalBudget)
@@ -303,6 +316,7 @@ public enum ExpertStreamingLoader {
             installed.applyWiredArenaIfEligible(host: postHost, wireArena: streaming.wireArena)
             installed.attachRouters(in: $0.model)
             try installed.applyRoutingSteering(streaming.routingSteering, in: $0.model)
+            installed.lastPostFillCapAudit = auditPostFillCap(workingSetCapBytes: finalBudget.workingSetCapBytes)
         }
     }
 }
@@ -474,34 +488,22 @@ extension ExpertStreamingLoader {
         streaming: ExpertStreaming,
         host: ExpertArenaHost = .current()
     ) -> ExpertCacheBudgetPlan {
-        let scratch = ExpertStreaming.derivedScratchBytes(
-            denseWeights: inputs.denseWeights,
-            expertBytes: inputs.expertBytes,
-            host: host,
-            maxLayerExpertBytes: inputs.maxLayerExpertBytes
-        )
-        let ngramBytes = inputs.ssdResident > .zero ? ModelFitAnalyzer.defaultNGramRowCacheBytes : .zero
-        let workload = ExpertArenaWorkload(
-            denseWeightsBytes: max(.zero, inputs.denseWeights),
-            kvCacheBytes: max(.zero, inputs.kvBytes),
-            scratchOverheadBytes: scratch,
-            expertBytesTotal: max(.zero, inputs.expertBytes),
-            ngramRowCacheBytes: ngramBytes
-        )
-        return streaming.budgetPlan(workload: workload, host: host)
+        streaming.budgetPlan(workload: makeWorkload(inputs: inputs, streaming: streaming, host: host), host: host)
     }
 
     static func reconcilePostLoadCapacity(
         inputs: CapacityInputs,
         streaming: ExpertStreaming,
         postLoadHost: ExpertArenaHost,
-        activeDeltaBytes: Int64
+        activeDeltaBytes: Int64,
+        taskPhysFootprintBytes: Int64 = 0
     ) -> ByteCount {
         reconcilePostLoadBudget(
             inputs: inputs,
             streaming: streaming,
             postLoadHost: postLoadHost,
-            activeDeltaBytes: activeDeltaBytes
+            activeDeltaBytes: activeDeltaBytes,
+            taskPhysFootprintBytes: taskPhysFootprintBytes
         ).cacheBytes
     }
 
@@ -509,12 +511,18 @@ extension ExpertStreamingLoader {
         inputs: CapacityInputs,
         streaming: ExpertStreaming,
         postLoadHost: ExpertArenaHost,
-        activeDeltaBytes: Int64
+        activeDeltaBytes: Int64,
+        taskPhysFootprintBytes: Int64 = 0
     ) -> ExpertCacheBudgetPlan {
+        let workload = makeWorkload(inputs: inputs, streaming: streaming, host: postLoadHost)
+        let effectiveBase = workload.effectiveBaseBytes(
+            mlxActiveBytes: activeDeltaBytes,
+            taskPhysFootprintBytes: taskPhysFootprintBytes
+        )
         let clampedDense = max(0, inputs.denseWeights.rawValue)
         let maxDelta = clampedDense > Int64.max / 2 ? Int64.max : clampedDense * 2
-        let boundedDelta = ByteCount(min(max(0, activeDeltaBytes), maxDelta))
-        let adjustedDense = max(inputs.denseWeights, boundedDelta)
+        let boundedBase = ByteCount(min(effectiveBase.rawValue, maxDelta))
+        let adjustedDense = max(inputs.denseWeights, boundedBase)
         let adjustedInputs = CapacityInputs(
             denseWeights: adjustedDense,
             expertBytes: inputs.expertBytes,

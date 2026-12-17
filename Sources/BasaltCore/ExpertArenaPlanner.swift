@@ -5,15 +5,18 @@ public struct ExpertArenaHost: Sendable, Equatable, Codable {
     public var totalRAMBytes: ByteCount
     public var availableMemoryBytes: ByteCount
     public var metalWorkingSetBytes: ByteCount
+    public var fileCacheMinBytes: ByteCount
 
     public init(
         totalRAMBytes: ByteCount,
         availableMemoryBytes: ByteCount,
-        metalWorkingSetBytes: ByteCount
+        metalWorkingSetBytes: ByteCount,
+        fileCacheMinBytes: ByteCount = .zero
     ) {
         self.totalRAMBytes = totalRAMBytes
         self.availableMemoryBytes = availableMemoryBytes
         self.metalWorkingSetBytes = metalWorkingSetBytes
+        self.fileCacheMinBytes = max(.zero, fileCacheMinBytes)
     }
 
     public init(resources: SystemProfiler.SystemResources) {
@@ -28,10 +31,12 @@ public struct ExpertArenaHost: Sendable, Equatable, Codable {
         let total = Int64(clamping: ProcessInfo.processInfo.physicalMemory)
         let available = availableMemoryIncludingPurgeable(totalRAM: total)
         let metal = MTLCreateSystemDefaultDevice().map { Int64(clamping: $0.recommendedMaxWorkingSetSize) } ?? 0
+        let fileCacheMin = FileCacheAwareAvailability.sysctlFileCacheMinBytes()
         return ExpertArenaHost(
             totalRAMBytes: ByteCount(total),
             availableMemoryBytes: ByteCount(available),
-            metalWorkingSetBytes: ByteCount(metal)
+            metalWorkingSetBytes: ByteCount(metal),
+            fileCacheMinBytes: ByteCount(fileCacheMin)
         )
     }
 
@@ -100,6 +105,10 @@ public struct ExpertArenaWorkload: Sendable, Equatable, Codable {
         self.scratchOverheadBytes = scratchOverheadBytes
         self.expertBytesTotal = expertBytesTotal
         self.ngramRowCacheBytes = ngramRowCacheBytes
+    }
+
+    public func effectiveBaseBytes(mlxActiveBytes: Int64, taskPhysFootprintBytes: Int64) -> ByteCount {
+        ByteCount(max(max(0, mlxActiveBytes), max(0, taskPhysFootprintBytes)))
     }
 }
 
@@ -176,7 +185,12 @@ public enum ExpertArenaPlanner {
         let reserve = macOSReserve(for: total)
         let ramMinusOS = clampedSubtract(total, reserve)
         let residentTierCap = residentCap(total: total, ramMinusOS: ramMinusOS)
-        let streamingTierCap = streamingCap(total: total, ramMinusOS: ramMinusOS, residentCap: residentTierCap)
+        let streamingTierCap = streamingCap(
+            total: total,
+            ramMinusOS: ramMinusOS,
+            residentCap: residentTierCap,
+            fileCacheMin: input.host.fileCacheMinBytes
+        )
         let metalCap = input.metalWorkingSetBytes > .zero ? input.metalWorkingSetBytes : ramMinusOS
         let availCap = min(total, max(.zero, input.availableMemoryBytes))
         let fixed = saturatingSum([
@@ -290,7 +304,8 @@ public enum ExpertArenaPlanner {
     private static func streamingCap(
         total: ByteCount,
         ramMinusOS: ByteCount,
-        residentCap: ByteCount
+        residentCap: ByteCount,
+        fileCacheMin: ByteCount = .zero
     ) -> ByteCount {
         if total <= tier24GB {
             return min(cap24GB, ramMinusOS)
@@ -298,7 +313,17 @@ public enum ExpertArenaPlanner {
         if total < tier64GB {
             return min(residentCap, clampedSubtract(ramMinusOS, appsHeadroomBelow64GB))
         }
-        return min(scaleBytes(total, by: streamingShareAt64GBPlus), ramMinusOS)
+        let shareCap = scaleBytes(total, by: streamingShareAt64GBPlus)
+        guard fileCacheMin > .zero else {
+            return min(shareCap, ramMinusOS)
+        }
+        let protectedLeave = FileCacheAwareAvailability.fileCacheProtectedLeaveBytes(
+            totalRAMBytes: total.rawValue,
+            baseReserveBytes: macOSReserve(for: total).rawValue,
+            fileCacheMinBytes: fileCacheMin.rawValue,
+            leaveShare: 1.0 - streamingShareAt64GBPlus
+        )
+        return min(shareCap, min(clampedSubtract(total, ByteCount(protectedLeave)), ramMinusOS))
     }
 
     private static func scaleBytes(_ value: ByteCount, by ratio: Double) -> ByteCount {
@@ -319,5 +344,19 @@ public enum ExpertArenaPlanner {
             total = overflow ? Int64.max : next
         }
         return ByteCount(total)
+    }
+}
+
+extension ExpertArenaPlanner {
+    public static func arenaShrink(
+        planned: ByteCount,
+        input: ExpertArenaInput,
+        availableNow: ByteCount
+    ) -> ByteCount {
+        if input.explicitOverrideGB != nil { return planned }
+        var shrunkHost = input.host
+        shrunkHost.availableMemoryBytes = max(.zero, availableNow)
+        let updated = plan(ExpertArenaInput(host: shrunkHost, workload: input.workload, explicitOverrideGB: nil))
+        return min(planned, updated.arenaBytes)
     }
 }

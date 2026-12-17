@@ -44,6 +44,7 @@ public struct LAMQDenseStageRequest {
     public let inFeatures: Int
     public let totalOut: Int
     public let backend: LAMQDenseStageBackend
+    public var mppOptions: LAMQMPPOptions
 
     public init(
         x: MLXArray, weights: LAMQDenseWeights, slices: [LAMQDenseStageSlice],
@@ -51,6 +52,13 @@ public struct LAMQDenseStageRequest {
     ) {
         self.x = x; self.weights = weights; self.slices = slices
         self.inFeatures = inFeatures; self.totalOut = totalOut; self.backend = backend
+        self.mppOptions = LAMQMPPOptions()
+    }
+
+    public func withMPPOptions(_ mppOptions: LAMQMPPOptions) -> LAMQDenseStageRequest {
+        var copy = self
+        copy.mppOptions = mppOptions
+        return copy
     }
 }
 
@@ -91,9 +99,13 @@ public struct LAMQMoEGeometry: Sendable, Equatable {
 public struct LAMQMoEDispatchOptions {
     public let plan: LAMQMoEWorkPlan?
     public let backend: LAMQDenseStageBackend
+    public let mppOptions: LAMQMPPOptions
 
-    public init(plan: LAMQMoEWorkPlan? = nil, backend: LAMQDenseStageBackend = .automatic) {
-        (self.plan, self.backend) = (plan, backend)
+    public init(
+        plan: LAMQMoEWorkPlan? = nil, backend: LAMQDenseStageBackend = .automatic,
+        mppOptions: LAMQMPPOptions = .init()
+    ) {
+        (self.plan, self.backend, self.mppOptions) = (plan, backend, mppOptions)
     }
 }
 
@@ -126,6 +138,10 @@ public struct LAMQMetal4KernelTelemetry: Sendable, Equatable {
     public var moeLargeMPPHits: UInt64 = 0
     public var moeLargeSIMDHits: UInt64 = 0
     public var moeFallbackHits: UInt64 = 0
+    public var denseStageCoopMPPHits: UInt64 = 0
+    public var moeRaggedMPPHits: UInt64 = 0
+    public var splitResidualPasses: UInt64 = 0
+    public var twoLevelSumPasses: UInt64 = 0
 }
 
 public enum LAMQMetal4DenseAndMoEKernels {
@@ -168,9 +184,9 @@ public enum LAMQMetal4DenseAndMoEKernels {
     public static func isMetal4Supported(device: MTLDevice?) -> Bool { device?.supportsFamily(.metal4) ?? false }
     public static func telemetrySnapshot() -> LAMQMetal4KernelTelemetry { telemetry.withLock { $0 } }
     public static func resetTelemetry() { telemetry.withLock { $0 = LAMQMetal4KernelTelemetry() } }
-    private static func record(_ update: (inout LAMQMetal4KernelTelemetry) -> Void) { telemetry.withLock { update(&$0) } }
+    static func record(_ update: (inout LAMQMetal4KernelTelemetry) -> Void) { telemetry.withLock { update(&$0) } }
 
-    private static func padMin8(_ array: MLXArray, dtype: DType, fill: UInt32 = 0) -> MLXArray {
+    static func padMin8(_ array: MLXArray, dtype: DType, fill: UInt32 = 0) -> MLXArray {
         let flat = contiguous(array.dtype == dtype ? array : array.asType(dtype)).reshaped(-1)
         guard flat.size < 8 else { return flat }
         let padCount = 8 - flat.size
@@ -307,7 +323,7 @@ extension LAMQMetal4DenseAndMoEKernels {
 }
 
 extension LAMQMetal4DenseAndMoEKernels {
-    private static func buildDenseInputs(_ req: LAMQDenseStageRequest, tokens: Int) -> [MLXArray] {
+    static func buildDenseInputs(_ req: LAMQDenseStageRequest, tokens: Int) -> [MLXArray] {
         let dims = MLXArray(req.slices.flatMap { s in
             [
                 s.format.rawValue, UInt32(s.rows), UInt32(s.format.wordsPerRow(inFeatures: req.inFeatures)),
@@ -326,6 +342,9 @@ extension LAMQMetal4DenseAndMoEKernels {
     }
 
     private static func dispatchDenseStage(_ req: LAMQDenseStageRequest, plan: DenseTilePlan, tokens: Int) -> MLXArray {
+        if plan.useMPP && req.mppOptions.useCooperativeTensor {
+            return dispatchDenseStageCoopMPP(req, tokens: tokens, splits: plan.splits)
+        }
         let inputs = buildDenseInputs(req, tokens: tokens)
         if plan.useDot {
             let nt = plan.sg * 32
@@ -344,9 +363,15 @@ extension LAMQMetal4DenseAndMoEKernels {
         let nt = plan.useMPP ? plan.sg * 32 : 128
         let kernel = plan.useMPP ? denseStageMPPKernel : denseStageSIMDKernel
         let template: [(String, any KernelTemplateArg)] = plan.useMPP
-            ? [("N", req.inFeatures), ("M_TILE", plan.mTile), ("T_TILE", plan.tTile), ("K_TILE", plan.kTile), ("SG", plan.sg), ("SPLITS", plan.splits)]
+            ? [("N", req.inFeatures), ("M_TILE", plan.mTile), ("T_TILE", plan.tTile), ("K_TILE", plan.kTile),
+               ("SG", plan.sg), ("SPLITS", plan.splits), ("TWO_LEVEL_SUM", req.mppOptions.twoLevelSum)]
             : [("N", req.inFeatures), ("SPLITS", plan.splits)]
-        record { if plan.useMPP { $0.denseStageMPPHits &+= 1 } else { $0.denseStageSIMDHits &+= 1 } }
+        record {
+            if plan.useMPP {
+                $0.denseStageMPPHits &+= 1
+                if req.mppOptions.twoLevelSum { $0.twoLevelSumPasses &+= 1 }
+            } else { $0.denseStageSIMDHits &+= 1 }
+        }
         let out = kernel(inputs, template: template, grid: (plan.blocks * nt, ty, plan.splits), threadGroup: (nt, 1, 1), outputShapes: [outShape], outputDTypes: [.float32])[0]
         return plan.splits == 1 ? out : out.sum(axis: 0)
     }
@@ -369,7 +394,7 @@ extension LAMQMetal4DenseAndMoEKernels {
         return MLXArray(acc, [tok, request.totalOut])
     }
 
-    private static func dequantizeMatrixReference(
+    static func dequantizeMatrixReference(
         slice: LAMQDenseStageSlice, weights: LAMQDenseWeights, inFeatures: Int
     ) -> MLXArray {
         let words = slice.rows * slice.format.wordsPerRow(inFeatures: inFeatures)
@@ -389,10 +414,11 @@ extension LAMQMetal4DenseAndMoEKernels {
 }
 
 extension LAMQMetal4DenseAndMoEKernels {
-    private static func sanitizeExpertIDs(_ expertIndices: MLXArray, numExperts: Int) -> MLXArray {
-        let clampedLimit = Int32(min(max(1, numExperts), 128))
+    static func sanitizeExpertIDs(_ expertIndices: MLXArray, numExperts: Int) -> MLXArray {
+        let clampedLimit = Int32(min(max(1, numExperts), 1024))
+        let sentinel = UInt32(numExperts <= 128 ? 128 : 1024)
         let i32 = (expertIndices.dtype == .int32 ? expertIndices : expertIndices.asType(.int32)).reshaped(-1)
-        return MLX.where((i32 .>= Int32(0)) .&& (i32 .< clampedLimit), i32.asType(.uint32), MLXArray(UInt32(128)))
+        return MLX.where((i32 .>= Int32(0)) .&& (i32 .< clampedLimit), i32.asType(.uint32), MLXArray(sentinel))
     }
 
     public static func planUnifiedMoEEvolved(
@@ -401,10 +427,11 @@ extension LAMQMetal4DenseAndMoEKernels {
         let ns = eidsFlat.size
         guard ns > 8 else { return nil }
         let v = ns <= 256 ? 4 : 32
+        if numExperts > 128 { return planUnifiedMoE1024(eidsFlat: eidsFlat, numExperts: min(1024, numExperts), v: v, useMetal: useMetal) }
         let cap = min(ns, (ns + 129 * (v - 1)) / v)
         let safeIDs = sanitizeExpertIDs(eidsFlat, numExperts: numExperts)
         guard useMetal, Device.defaultDevice() == .gpu else {
-            return cpuPlanUnifiedMoE(safeIDs: safeIDs, capacity: cap, bucketSpan: v, slotCount: ns)
+            return cpuPlanUnifiedMoE(safeIDs: safeIDs, numExperts: numExperts, capacity: cap, bucketSpan: v, slotCount: ns)
         }
         let outputs = moePlan129Kernel(
             [safeIDs, MLXArray([UInt32(ns), 0, 0, 0, 0, 0, 0, 0])], template: [("V", v)],
@@ -412,30 +439,6 @@ extension LAMQMetal4DenseAndMoEKernels {
             outputShapes: [[cap + 1], [cap * v]], outputDTypes: [.uint32, .uint32])
         record { $0.moePlanHits &+= 1 }
         return LAMQMoEWorkPlan(desc: outputs[0], order: outputs[1], capacity: cap, bucketSpan: v, slotCount: ns)
-    }
-
-    private static func cpuPlanUnifiedMoE(
-        safeIDs: MLXArray, capacity: Int, bucketSpan: Int, slotCount: Int
-    ) -> LAMQMoEWorkPlan {
-        eval(safeIDs)
-        var buckets = [[UInt32]](repeating: [], count: 129)
-        for (slot, raw) in safeIDs.asArray(UInt32.self).enumerated() { buckets[Int(min(raw, 128))].append(UInt32(slot)) }
-        var desc = [UInt32](repeating: 0, count: capacity + 1)
-        var order = [UInt32](repeating: 0, count: capacity * bucketSpan)
-        var unit = 0
-        for bucket in 0 ..< 129 {
-            let slots = buckets[bucket]
-            var start = 0
-            while start < slots.count {
-                let count = min(bucketSpan, slots.count - start)
-                desc[1 + unit] = UInt32(bucket) | (UInt32(count) << 8)
-                for j in 0 ..< count { order[unit * bucketSpan + j] = slots[start + j] }
-                unit += 1
-                start += bucketSpan
-            }
-        }
-        desc[0] = UInt32(unit)
-        return LAMQMoEWorkPlan(desc: MLXArray(desc), order: MLXArray(order), capacity: capacity, bucketSpan: bucketSpan, slotCount: slotCount)
     }
 
     public static func canUseUnifiedMoEEvolved(geometry: LAMQMoEGeometry, slotCount: Int) -> Bool {
@@ -461,12 +464,15 @@ extension LAMQMetal4DenseAndMoEKernels {
             record { $0.moeFallbackHits &+= 1 }
             return referenceUnifiedMoE(request)
         }
+        if request.options.mppOptions.useRaggedSubtiles && request.options.backend != .metal3SIMD && supportsMetal4 {
+            return dispatchRaggedMoEMPP(request, ns: ns)
+        }
         return v == 1 ? dispatchMoEDirect(request, ns: ns) : dispatchMoEPlanned(request, ns: ns, v: v)
     }
 }
 
 extension LAMQMetal4DenseAndMoEKernels {
-    private static func buildMoEBaseArgs(_ req: LAMQUnifiedMoERequest, ns: Int) -> (args: [MLXArray], meta: MLXArray, numExperts: Int) {
+    static func buildMoEBaseArgs(_ req: LAMQUnifiedMoERequest, ns: Int) -> (args: [MLXArray], meta: MLXArray, numExperts: Int) {
         let g = req.geometry
         let numExperts = max(1, req.expertMap.formatIDs.size / max(1, g.rowGroups))
         let meta = MLXArray([
@@ -491,12 +497,13 @@ extension LAMQMetal4DenseAndMoEKernels {
         let mt = rowsPerGroup < (nt / lpr) * 4 ? 32 : (nt / lpr) * 4
         let totalBlocks = ((rowsPerGroup + mt - 1) / mt) * g.rowGroups
         let (baseArgs, meta, numExperts) = buildMoEBaseArgs(req, ns: ns)
-        let safeIDs = padMin8(sanitizeExpertIDs(req.expertIndices, numExperts: numExperts), dtype: .uint32, fill: 128)
+        let sentinel = numExperts <= 128 ? 128 : 1024
+        let safeIDs = padMin8(sanitizeExpertIDs(req.expertIndices, numExperts: numExperts), dtype: .uint32, fill: UInt32(sentinel))
         record { $0.moeDirectHits &+= 1 }
         return moeDirectKernel(
             baseArgs + [safeIDs, meta],
             template: [
-                ("M", g.outFeatures), ("R", rowsPerGroup), ("N", g.inFeatures),
+                ("M", g.outFeatures), ("R", rowsPerGroup), ("N", g.inFeatures), ("SENTINEL", sentinel),
                 ("DIV", g.xDivisor), ("GROUPS", g.rowGroups), ("NT", nt), ("MT", mt), ("LPR", lpr),
             ],
             grid: (totalBlocks * nt, ns, 1), threadGroup: (nt, 1, 1),
@@ -520,9 +527,10 @@ extension LAMQMetal4DenseAndMoEKernels {
         let mt = v == 32 ? 64 : (rowsPerGroup < (nt / 8) * 4 ? 32 : (nt / 8) * 4)
         let totalBlocks = ((rowsPerGroup + mt - 1) / mt) * g.rowGroups
         let args = baseArgs + [plan.desc, plan.order, meta]
+        let sentinel = numExperts <= 128 ? 128 : 1024
         let template: [(String, any KernelTemplateArg)] = [
             ("M", g.outFeatures), ("R", rowsPerGroup), ("N", g.inFeatures),
-            ("DIV", g.xDivisor), ("GROUPS", g.rowGroups),
+            ("DIV", g.xDivisor), ("GROUPS", g.rowGroups), ("SENTINEL", sentinel),
         ]
         if v == 4 {
             record { $0.moeGroupedHits &+= 1 }
@@ -531,52 +539,24 @@ extension LAMQMetal4DenseAndMoEKernels {
                 grid: (totalBlocks * nt, plan.capacity, 1), threadGroup: (nt, 1, 1),
                 outputShapes: [[ns, g.outFeatures]], outputDTypes: [.float32])[0]
         }
-        let useMPP = req.options.backend == .metal4MPP || (req.options.backend == .automatic && supportsMetal4)
-        let kernel = useMPP ? moeLargeMPPKernel : moeLargeSIMDKernel
-        record { if useMPP { $0.moeLargeMPPHits &+= 1 } else { $0.moeLargeSIMDHits &+= 1 } }
-        return kernel(
-            args, template: template, grid: (totalBlocks * 128, plan.capacity, 1), threadGroup: (128, 1, 1),
-            outputShapes: [[ns, g.outFeatures]], outputDTypes: [.float32])[0]
+        return dispatchMoELarge(req, args: args, template: template, capacity: plan.capacity, totalBlocks: totalBlocks, ns: ns)
     }
 
-    public static func referenceUnifiedMoE(_ request: LAMQUnifiedMoERequest) -> MLXArray {
-        let g = request.geometry, ns = request.expertIndices.size
-        guard ns > 0, g.outFeatures > 0 else { return MLXArray.zeros([max(0, ns), max(0, g.outFeatures)], dtype: .float32) }
-        let rowsPerGroup = g.outFeatures / g.rowGroups
-        let numExperts = max(1, request.expertMap.formatIDs.size / max(1, g.rowGroups))
-        let xF16 = (request.x.dtype == .float16 ? request.x : request.x.asType(.float16)).reshaped(-1, g.inFeatures)
-        let eidArr = request.expertIndices.asType(.int32).reshaped(-1)
-        let kfArr = request.expertMap.formatIDs.asType(.uint32).reshaped(-1)
-        let coArr = request.expertMap.codeOffsets.asType(.uint64).reshaped(-1)
-        let soArr = request.expertMap.scaleOffsets.asType(.uint64).reshaped(-1)
-        let loArr = request.expertMap.lutOffsets.asType(.uint64).reshaped(-1)
-        eval(xF16, eidArr, kfArr, coArr, soArr, loArr)
-        let (eids, kfs) = (eidArr.asArray(Int32.self), kfArr.asArray(UInt32.self))
-        let (cos, sos, los) = (coArr.asArray(UInt64.self), soArr.asArray(UInt64.self), loArr.asArray(UInt64.self))
-        var cachedWeights: [Int: MLXArray] = [:]
-        var out = [Float](repeating: 0, count: ns * g.outFeatures)
-        for slot in 0 ..< ns {
-            let e = Int(eids[slot])
-            guard e >= 0 && e < numExperts && e < 128 else { continue }
-            let xRow = xF16[slot / g.xDivisor].asType(.float32).reshaped(1, g.inFeatures)
-            for rg in 0 ..< g.rowGroups {
-                let idx = e * g.rowGroups + rg
-                let w = cachedWeights[idx] ?? {
-                    let fmt = LAMQStageFormat(rawValue: kfs[idx]) ?? .rtr4
-                    let slice = LAMQDenseStageSlice(
-                        format: fmt, rows: rowsPerGroup,
-                        offsets: LAMQSliceOffsets(code: cos[idx], scale: sos[idx], lut: Int(los[idx])))
-                    let mat = dequantizeMatrixReference(slice: slice, weights: request.weights, inFeatures: g.inFeatures).asType(.float32)
-                    cachedWeights[idx] = mat
-                    return mat
-                }()
-                let yPart = matmul(xRow, w.T).reshaped(-1)
-                eval(yPart)
-                let vals = yPart.asArray(Float.self)
-                let dstBase = slot * g.outFeatures + rg * rowsPerGroup
-                for r in 0 ..< rowsPerGroup { out[dstBase + r] = vals[r] }
-            }
+    private static func dispatchMoELarge(
+        _ req: LAMQUnifiedMoERequest, args: [MLXArray], template: [(String, any KernelTemplateArg)],
+        capacity: Int, totalBlocks: Int, ns: Int
+    ) -> MLXArray {
+        let useMPP = req.options.backend == .metal4MPP || (req.options.backend == .automatic && supportsMetal4)
+        let kernel = useMPP ? moeLargeMPPKernel : moeLargeSIMDKernel
+        let extra: [(String, any KernelTemplateArg)] = useMPP ? [("TWO_LEVEL_SUM", req.options.mppOptions.twoLevelSum)] : []
+        record {
+            if useMPP {
+                $0.moeLargeMPPHits &+= 1
+                if req.options.mppOptions.twoLevelSum { $0.twoLevelSumPasses &+= 1 }
+            } else { $0.moeLargeSIMDHits &+= 1 }
         }
-        return MLXArray(out, [ns, g.outFeatures])
+        return kernel(
+            args, template: template + extra, grid: (totalBlocks * 128, capacity, 1), threadGroup: (128, 1, 1),
+            outputShapes: [[ns, req.geometry.outFeatures]], outputDTypes: [.float32])[0]
     }
 }
