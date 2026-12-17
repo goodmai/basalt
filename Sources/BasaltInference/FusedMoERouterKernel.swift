@@ -119,6 +119,16 @@ public enum FusedMoERouterKernel {
         let selected = safeSoftmax(selectedLogits)
         return FusedMoERouterOutput(indices: indices, weights: selected.asType(outType))
     }
+
+    public static func routeAndPlanFromHidden(
+        _ hidden: MLXArray, routerWeight: MLXArray, topK: Int,
+        normTopkProb: Bool = true, softmaxBeforeTopK: Bool = true, useMetal: Bool = true
+    ) -> BasaltRouterRoutePlanOutput {
+        BasaltRouterGemvRoutePlanKernel.routeAndPlan(
+            x: hidden, routerWeight: routerWeight, topK: topK,
+            normTopkProb: normTopkProb, softmaxBeforeTopK: softmaxBeforeTopK, useMetal: useMetal
+        )
+    }
 }
 
 private enum FusedMoERouterMetal {

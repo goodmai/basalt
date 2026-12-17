@@ -284,15 +284,55 @@ struct SlotBuffer: ~Copyable {
 
     @discardableResult
     mutating func lockMemory(bytes: Int) -> Int {
-        let pageAligned = (min(max(0, bytes), allocationBytes) / Self.page) * Self.page
-        guard pageAligned > 0 else { return 0 }
+        lockMemoryStriped(bytes: bytes)
+    }
+
+    @discardableResult
+    mutating func lockMemoryStriped(bytes: Int, stripeBytes: Int = 64 << 20) -> Int {
+        let target = (min(max(0, bytes), allocationBytes) / Self.page) * Self.page
+        guard target > 0 else { return 0 }
         if wiredBytes > 0 {
             _ = Darwin.munlock(pointer, wiredBytes)
             wiredBytes = 0
         }
-        guard Darwin.mlock(pointer, pageAligned) == 0 else { return 0 }
-        wiredBytes = pageAligned
-        return pageAligned
+        if Darwin.mlock(pointer, target) == 0 {
+            wiredBytes = target
+            return target
+        }
+        let step = max(Self.page, (stripeBytes / Self.page) * Self.page)
+        var locked = 0
+        for off in Swift.stride(from: 0, to: target, by: step) {
+            let len = min(step, target - off)
+            if Darwin.mlock(pointer + off, len) == 0 {
+                locked += len
+            }
+        }
+        wiredBytes = locked
+        return locked
+    }
+
+    @discardableResult
+    mutating func lockSlotRange(_ range: Range<Int>) -> Int {
+        let lo = max(0, range.lowerBound)
+        let hi = min(slots, range.upperBound)
+        guard hi > lo else { return 0 }
+        let offset = (lo * stride / Self.page) * Self.page
+        let endRaw = hi * stride
+        let alignedEnd = min(allocationBytes, ((endRaw + Self.page - 1) / Self.page) * Self.page)
+        let len = alignedEnd - offset
+        guard len > 0 else { return 0 }
+        if Darwin.mlock(pointer + offset, len) == 0 {
+            wiredBytes = min(allocationBytes, wiredBytes + len)
+            return len
+        }
+        return 0
+    }
+
+    mutating func unlockMemory() {
+        if wiredBytes > 0 {
+            _ = Darwin.munlock(pointer, wiredBytes)
+            wiredBytes = 0
+        }
     }
 
     deinit {

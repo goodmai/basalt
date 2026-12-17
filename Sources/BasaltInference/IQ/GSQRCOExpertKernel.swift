@@ -106,7 +106,9 @@ package enum GSQRCOExpertEncoder {
 }
 
 package enum GSQRCOExpertMetal {
-    package static let supportedTypes: [GGMLType] = IQMetalKernels.supportedTypes + [.q8_0]
+    package static let supportedTypes: [GGMLType] = IQMetalKernels.supportedTypes.contains(.q8_0)
+        ? IQMetalKernels.supportedTypes
+        : IQMetalKernels.supportedTypes + [.q8_0]
     package static let supportedDTypes: Set<DType> = [.float32, .float16, .bfloat16]
     private static let simdgroups = GSQRCOExpertShaders.simdgroups
     private static let rowsPerSimdgroup = GSQRCOExpertShaders.rowsPerSimdgroup
@@ -387,7 +389,7 @@ private enum GSQRCOExpertShaders {
     static let rowsPerSimdgroup = 4
 
     static func header(for type: GGMLType) -> String {
-        type == .q8_0 ? IQMetalShaders.header(for: .q8_0) + q8_0Functions : IQMetalShaders.header(for: type)
+        IQMetalShaders.header(for: type)
     }
 
     private static func lutConfig(for type: GGMLType) -> (decls: String, load: String, args: String) {
@@ -455,21 +457,6 @@ private enum GSQRCOExpertShaders {
             }
             """
     }
-
-    private static let q8_0Functions = """
-        inline float iq_dot32(device const uchar* b, uint g, thread const float4* xr) {
-            (void)g;
-            float s = 0.0f;
-            for (uint j = 0u; j < 8u; ++j) {
-                const uint o = 2u + 4u * j;
-                float4 q = float4(float(as_type<char>(b[o])), float(as_type<char>(b[o + 1u])),
-                                  float(as_type<char>(b[o + 2u])), float(as_type<char>(b[o + 3u])));
-                s += dot(q, xr[j]);
-            }
-            return iq_h16(b, 0u) * s;
-        }
-
-        """
 }
 
 package final class GSQRCOSwitchLinear: SwitchLinear {

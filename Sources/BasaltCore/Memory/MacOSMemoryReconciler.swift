@@ -103,6 +103,7 @@ public enum MacOSMemoryReconciler {
         pageSize: Int64,
         pages: ExpertArenaHost.VMPageCounts
     ) -> Int64 {
+        let baseAvail: Int64
         if let snapshot = MachVMSampler().sample() {
             let pressure = SystemMemoryPressure.currentKernelPressure()
             let wiredLimit = IOGPUMemoryGuard.querySysctlWiredLimitBytes() ?? 0
@@ -113,9 +114,15 @@ public enum MacOSMemoryReconciler {
                 snapshot: snapshot,
                 pressure: pressure
             ).withWiredGrant(limitBytes: wiredLimit)
-            return reconcile(input).availableRAMBytes
+            baseAvail = reconcile(input).availableRAMBytes
+        } else {
+            baseAvail = ExpertArenaHost.reclaimableBytes(totalRAM: totalRAM, pageSize: pageSize, pages: pages)
         }
-        return ExpertArenaHost.reclaimableBytes(totalRAM: totalRAM, pageSize: pageSize, pages: pages)
+        if let vm = DarwinSysctl.hostVMStatistics64() {
+            let cleanAvail = FileCacheAwareAvailability.cleanAvailableBytes(vm: vm, pageSize: pageSize)
+            return min(baseAvail, cleanAvail)
+        }
+        return baseAvail
     }
 
     public static func readSwapUsage() -> SwapUsageReading? {

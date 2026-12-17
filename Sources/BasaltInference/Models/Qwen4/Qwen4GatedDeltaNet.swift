@@ -15,6 +15,7 @@ public final class Qwen4GDNCache: KVCache, Qwen4PLEHistoryCache {
     private var checkpoints: [Checkpoint] = []
     package var pleHistory = Qwen4PLETokenHistory()
     package var suppressMultiStepCheckpoints = false
+    package var verifyWindow: Qwen4GDNVerifyWindow?
     public var offset: Int = 0
     public var maxSize: Int? { nil }
 
@@ -42,6 +43,7 @@ public final class Qwen4GDNCache: KVCache, Qwen4PLEHistoryCache {
     public var hasCheckpoints: Bool { !checkpoints.isEmpty }
 
     public func resetCheckpoints(savingCurrent: Bool) {
+        verifyWindow = nil
         checkpoints.removeAll(keepingCapacity: true)
         if savingCurrent {
             checkpoints.append(Checkpoint(slots: slots, offset: offset))
@@ -49,6 +51,7 @@ public final class Qwen4GDNCache: KVCache, Qwen4PLEHistoryCache {
     }
 
     public func pushCheckpoint() {
+        verifyWindow = nil
         checkpoints.append(Checkpoint(slots: slots, offset: offset))
         let limit = Self.maximumRewind + 1
         if checkpoints.count > limit {
@@ -58,6 +61,7 @@ public final class Qwen4GDNCache: KVCache, Qwen4PLEHistoryCache {
 
     @discardableResult
     public func trim(_ n: Int) -> Int {
+        if let trimmed = trimVerifyWindow(n) { return trimmed }
         guard n > 0, checkpoints.count > n else { return 0 }
         checkpoints.removeLast(n)
         guard let restored = checkpoints.last else { return 0 }
@@ -119,6 +123,7 @@ public final class Qwen4GDNCache: KVCache, Qwen4PLEHistoryCache {
         copied.slots = slots.map { $0?[.ellipsis] }
         copied.offset = offset
         copied.pleHistory = pleHistory
+        copied.verifyWindow = verifyWindow
         return copied
     }
 }
@@ -195,15 +200,12 @@ package final class Qwen4GatedDeltaNet: Module {
            steps <= Qwen4GDNCache.maximumRewind,
            gdnCache.offset > 0
         {
-            gdnCache.resetCheckpoints(savingCurrent: true)
-            var pieces: [MLXArray] = []
-            pieces.reserveCapacity(steps)
-            for idx in 0 ..< steps {
-                let slice = x[0..., idx ..< (idx + 1), 0...]
-                pieces.append(forwardStep(slice, cache: cache, mask: nil, useKernel: useKernel))
-                gdnCache.pushCheckpoint()
+            if mask == nil,
+               let fused = forwardVerifyWindow(x, gdnCache: gdnCache, useKernel: useKernel, layerIdx: layerIdx, probe: probe)
+            {
+                return fused
             }
-            return concatenated(pieces, axis: 1)
+            return forwardVerifyLoopFallback(x, gdnCache: gdnCache, useKernel: useKernel, layerIdx: layerIdx, probe: probe)
         }
         if let gdnCache = cache as? Qwen4GDNCache {
             if steps == 1 {
@@ -229,55 +231,27 @@ package final class Qwen4GatedDeltaNet: Module {
         layerIdx: Int = 0,
         probe: (any ForwardProbe)? = nil
     ) -> MLXArray {
-        let (b, s, dtype) = (x.dim(0), x.dim(1), x.dtype)
-        var (qkv, z, aIn, betaIn) = projectInputs(x, batch: b, steps: s)
+        let (b, s) = (x.dim(0), x.dim(1))
         let arraysCache = cache as? ArraysCache
         let gdnCache = cache as? Qwen4GDNCache
         let effectiveMask = mask ?? arraysCache?.makeMask(N: s)
         let allowKernel = useKernel ?? !training
         if s == 1, effectiveMask == nil, allowKernel,
-           let fused = tryFusedDecodeStep(
-               qkv: qkv, z: z, a: aIn, b: betaIn,
-               gdnCache: gdnCache, arraysCache: arraysCache
-           ) {
-            return finishOutput(fused, batch: b, steps: s, layerIdx: layerIdx, probe: probe)
+           let batchCache = cache as? BatchQwen4GDNCache,
+           let batched = forwardBatchedStep(x, batchCache: batchCache) {
+            return finishOutput(batched, batch: b, steps: s, layerIdx: layerIdx, probe: probe)
         }
-        if let effectiveMask {
-            qkv = MLX.where(effectiveMask[.ellipsis, .newAxis], qkv, 0)
+        if s > 1, effectiveMask == nil, allowKernel,
+           let fusedPrefill = forwardPrefillFused(x, gdnCache: gdnCache, arraysCache: arraysCache) {
+            return finishOutput(fusedPrefill, batch: b, steps: s, layerIdx: layerIdx, probe: probe)
         }
-        let convState = gdnCache?[0] ?? arraysCache?[0]
-        let (qNorm, kNorm, v, newConvState) = computeConvAndQKV(
-            qkv: qkv, convState: convState, batch: b, seqLen: s, dtype: dtype
+        return forwardStepStandard(
+            x, cache: cache, effectiveMask: effectiveMask, allowKernel: allowKernel,
+            layerIdx: layerIdx, probe: probe
         )
-        if s == 1, effectiveMask == nil, allowKernel,
-           let upd = Qwen4GDNUzuKernels.deltaNetUpdate(Qwen4GDNUpdateInputs(
-               q: qNorm, k: kNorm, v: v, z: z, a: aIn, b: betaIn,
-               aLog: aLog, dtBias: dtBias, normWeight: norm.weight,
-               state: gdnCache?[1] ?? arraysCache?[1], eps: norm.eps, useSigmoid: norm.useSigmoid
-           ))
-        {
-            storeCacheState(
-                convState: newConvState, recState: upd.nextState, steps: s,
-                gdnCache: gdnCache, arraysCache: arraysCache
-            )
-            return finishOutput(upd.gated, batch: b, steps: s, layerIdx: layerIdx, probe: probe)
-        }
-        let chunkedInputs = Qwen4GDNChunkedInputs(
-            q: qNorm, k: kNorm, v: v, a: aIn, b: betaIn, aLog: aLog, dtBias: dtBias,
-            state: gdnCache?[1] ?? arraysCache?[1]
-        )
-        let (y, newRecState) = runGDNRecurrence(
-            chunkedInputs, mask: effectiveMask, allowKernel: allowKernel, steps: s
-        )
-        storeCacheState(
-            convState: newConvState, recState: newRecState, steps: s,
-            gdnCache: gdnCache, arraysCache: arraysCache
-        )
-        let gated = norm(y, gate: z)
-        return finishOutput(gated, batch: b, steps: s, layerIdx: layerIdx, probe: probe)
     }
 
-    private func runGDNRecurrence(
+    package func runGDNRecurrence(
         _ inputs: Qwen4GDNChunkedInputs,
         mask: MLXArray?,
         allowKernel: Bool,
@@ -295,7 +269,7 @@ package final class Qwen4GatedDeltaNet: Module {
         )
     }
 
-    private func projectInputs(
+    package func projectInputs(
         _ x: MLXArray,
         batch b: Int,
         steps s: Int
@@ -332,7 +306,7 @@ package final class Qwen4GatedDeltaNet: Module {
 }
 
 extension Qwen4GatedDeltaNet {
-    fileprivate func computeConvAndQKV(
+    package func computeConvAndQKV(
         qkv: MLXArray,
         convState: MLXArray?,
         batch b: Int,
@@ -399,7 +373,7 @@ extension Qwen4GatedDeltaNet {
 }
 
 extension Qwen4GatedDeltaNet {
-    private var gdnGeometry: Qwen4GDNGeometry {
+    package var gdnGeometry: Qwen4GDNGeometry {
         Qwen4GDNGeometry(
             numKHeads: numKHeads,
             numVHeads: numVHeads,
@@ -409,7 +383,7 @@ extension Qwen4GatedDeltaNet {
         )
     }
 
-    private func tryFusedDecodeStep(
+    package func tryFusedDecodeStep(
         qkv: MLXArray,
         z: MLXArray,
         a: MLXArray,
@@ -450,7 +424,7 @@ extension Qwen4GatedDeltaNet {
         return result.gated
     }
 
-    private func storeCacheState(
+    package func storeCacheState(
         convState: MLXArray,
         recState: MLXArray,
         steps: Int,
@@ -490,7 +464,7 @@ extension Qwen4GatedDeltaNet {
         return (outProj(result.gated.reshaped(1, 1, valueDim)), result.nextConvState, result.nextRecState)
     }
 
-    private func finishOutput(
+    package func finishOutput(
         _ gated: MLXArray,
         batch: Int,
         steps: Int,

@@ -28,10 +28,38 @@ struct PromptCacheOptions: ParsableArguments {
 
     @OptionGroup var coDesign: KVCoDesignServeOptions
 
+    @Flag(
+        name: .customLong("prompt-cache-tail"),
+        help: "Save at most one non-splitting near-tail checkpoint at an already-reached prefill chunk boundary and evict it first"
+    )
+    var promptCacheTail = false
+
+    @Flag(
+        name: .customLong("prompt-cache-spread"),
+        help: "Rank prompt-cache eviction victims by geometric spacing so checkpoints stay denser near the tail"
+    )
+    var promptCacheSpread = false
+
+    @Option(
+        name: .customLong("prompt-cache-rewind-keep"),
+        help: "Skip parking a live KV snapshot when a follow-up drops at most this many trailing reasoning tokens (default: 0, off)"
+    )
+    var promptCacheRewindKeep = 0
+
+    @Flag(
+        name: .customLong("cache-message-boundary"),
+        help: "Scan backward from the last turn token within max-tail 1024 to insert an anticipatory checkpoint cut"
+    )
+    var cacheMessageBoundary = false
+
     func configure(_ configuration: inout EngineConfiguration) {
         configuration.promptCacheBytes = promptCacheMB.map { min(max(0, $0), 1 << 30) << 20 }
         configuration.cacheBlendRatio = cacheBlend ? min(max(0, cacheBlendRatio), 1) : nil
         configuration.hybridAnchors = max(0, hybridAnchors)
+        configuration.promptCacheTail = promptCacheTail
+        configuration.promptCacheSpread = promptCacheSpread
+        configuration.promptCacheRewindKeepTokens = max(0, promptCacheRewindKeep)
+        configuration.cacheMessageBoundary = cacheMessageBoundary
         coDesign.configure(&configuration)
     }
 }

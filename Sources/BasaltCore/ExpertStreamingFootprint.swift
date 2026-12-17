@@ -8,6 +8,7 @@ public struct ExpertStreaming: Sendable, Equatable {
     public var ramTierBytes: ByteCount?
     public var evictionPolicy: ExpertEvictionPolicy
     public var routingSteering: ExpertRouteSteering
+    public var aliasesPromptScratch: Bool = false
 
     public init(
         cacheBytes: ByteCount? = nil,
@@ -24,6 +25,12 @@ public struct ExpertStreaming: Sendable, Equatable {
         self.ramTierBytes = ramTierBytes.map { max(.zero, $0) }
         self.evictionPolicy = evictionPolicy
         self.routingSteering = ExpertRouteSteering()
+    }
+
+    public func withAliasedPromptScratch(_ enabled: Bool = true) -> ExpertStreaming {
+        var copy = self
+        copy.aliasesPromptScratch = enabled
+        return copy
     }
 
     public static func isDisabledByEnvironment(
@@ -90,7 +97,9 @@ public struct ExpertStreaming: Sendable, Equatable {
         kvBytes: ByteCount = .zero,
         host: ExpertArenaHost = .current()
     ) -> ExpertCacheBudgetPlan {
-        let scratch = Self.derivedScratchBytes(denseWeights: denseWeights, expertBytes: expertBytes, host: host)
+        let scratch = aliasesPromptScratch
+            ? .zero
+            : Self.derivedScratchBytes(denseWeights: denseWeights, expertBytes: expertBytes, host: host)
         let workload = ExpertArenaWorkload(
             denseWeightsBytes: max(.zero, denseWeights),
             kvCacheBytes: max(.zero, kvBytes),

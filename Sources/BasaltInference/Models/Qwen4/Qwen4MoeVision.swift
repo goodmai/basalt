@@ -20,6 +20,7 @@ public final class Qwen4MoeVLModel: Module, VLMModel, KVCacheDimensionProvider, 
     public let vocabularySize: Int
     public let kvHeads: [Int]
     public let configuration: Qwen4ExpConfiguration
+    package var kvaConfig = KVAPrefillConfig()
 
     @ModuleInfo(key: "model") public var model: Qwen4MoeMultimodalInnerModel
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
@@ -60,6 +61,14 @@ public final class Qwen4MoeVLModel: Module, VLMModel, KVCacheDimensionProvider, 
         prefill: PrefillParameters
     ) throws -> PrepareResult {
         try Qwen4Model.withPrefillGDNMode(cache) {
+            if input.image == nil,
+               let kvaResult = model.languageModel.runKVAPrefill(
+                   config: kvaConfig, input: input, cache: cache, state: nil, prefill: prefill,
+                   projectLogits: { projectLogits($0) }
+               )
+            {
+                return kvaResult
+            }
             let tokens = input.text.tokens.ndim == 1 ? input.text.tokens.expandedDimensions(axis: 0) : input.text.tokens
             let embeds = try mergedEmbeddings(inputIds: tokens, pixelValues: input.image?.pixels, frames: input.image?.frames ?? [])
             let totalPositions = embeds.dim(1)

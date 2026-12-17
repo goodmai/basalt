@@ -19,6 +19,20 @@ enum Qwen4MegaMoEMSL {
             return (x < -88.0f) ? 0.0f : (x * q4mm_sigmoid(x));
         }
 
+        template <typename T>
+        inline T q4mm_sat_impl(float v, T) {
+            return static_cast<T>(v);
+        }
+
+        inline half q4mm_sat_impl(float v, half) {
+            return half(clamp(v, -65504.0f, 65504.0f));
+        }
+
+        template <typename T>
+        inline T q4mm_sat(float v) {
+            return q4mm_sat_impl(v, T{});
+        }
+
         inline float q4mm_simd_max(float v) {
             v = metal::max(v, simd_shuffle_xor(v, ushort(16)));
             v = metal::max(v, simd_shuffle_xor(v, ushort(8)));
@@ -157,7 +171,7 @@ enum Qwen4MegaMoEMSL {
                 if (lane == 0u) {
                     const float gt = float(static_cast<T>(g));
                     const float ut = float(static_cast<T>(u));
-                    tg_act[h] = float(static_cast<T>(q4mm_silu(gt) * ut));
+                    tg_act[h] = float(q4mm_sat<T>(q4mm_silu(gt) * ut));
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -204,7 +218,7 @@ enum Qwen4MegaMoEMSL {
                 if (lane == 0u) {
                     const float gt = float(static_cast<T>(g));
                     const float ut = float(static_cast<T>(u));
-                    tg_act[h] = float(static_cast<T>(q4mm_silu(gt) * ut));
+                    tg_act[h] = float(q4mm_sat<T>(q4mm_silu(gt) * ut));
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -313,7 +327,7 @@ enum Qwen4MegaMoEMSL {
                 if (lane == 0u) {
                     const float gt = float(static_cast<T>(g));
                     const float ut = float(static_cast<T>(u));
-                    tg_act[h] = float(static_cast<T>(q4mm_silu(gt) * ut));
+                    tg_act[h] = float(q4mm_sat<T>(q4mm_silu(gt) * ut));
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);

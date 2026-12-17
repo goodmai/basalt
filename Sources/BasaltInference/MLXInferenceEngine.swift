@@ -55,6 +55,8 @@ public actor MLXInferenceEngine: InferenceEngine {
     var wscRuntime: (config: WSCFusionConfig?, archive: (any WSCArchiveLookup)?) = (nil, nil)
     var wscReasoningSpec: WSCReasoningSpec?
     var sarmSteerOverrides: (epoch: ModelEpoch, generation: UInt64, byHead: [String: [Int: Float]]) = (ModelEpoch(0), 0, [:])
+    var residencyKeepAlive: MetalResidencyKeepAlive?
+    var resolvedMessageTurnToken: Int?
 
     public init(
         _ configuration: EngineConfiguration = .standard,
@@ -66,6 +68,9 @@ public actor MLXInferenceEngine: InferenceEngine {
         self.telemetry = telemetry
         self.wscRuntime = (configuration.wscFusion, configuration.wscArchiveLookup)
         promptCaches = PromptCacheTree(byteBudget: ByteCount(configuration.promptCacheBytes ?? 0), anchorLimit: max(1, configuration.hybridAnchors), prefixPinPolicy: configuration.prefixPinPolicy)
+        promptCaches.tailEvictFirst = configuration.promptCacheTail
+        promptCaches.spreadEviction = configuration.promptCacheSpread
+        promptCaches.rewindKeepMaxSuffix = configuration.promptCacheRewindKeepTokens
         promptCacheFullBudget = ByteCount(configuration.promptCacheBytes ?? 0)
     }
 
@@ -79,6 +84,7 @@ public actor MLXInferenceEngine: InferenceEngine {
             throw .inferenceHardwareFailure(reason: "MLX engine not initialized — call load() first")
         }
         var request = Self.withDefaultLogitProbe(request)
+        await noteResidencyKeepAliveActivity()
         try checkAdapter(request.adapter)
         let guardState = GenerationGuard(
             epoch: modelEpoch, container: container, expectedFence: modelFacts.cacheFence, adapter: request.adapter)
@@ -114,9 +120,11 @@ public actor MLXInferenceEngine: InferenceEngine {
             var options = LaunchOptions(params: params, components: constrained, tools: constraint?.toolName == nil ? toolSpecs : nil, keepsCache: namespace != nil || claim.sharedAHit != nil || claim.sharedACapture != nil, reasoningPolicy: rendered.policy, defaultReasoningEffort: configuration.reasoningEffort)
             options.promptTokens = prompt.tokens
             options.latentReasoning = request.latentReasoning
+            options.prefillHeadAlias = configuration.prefillHeadAlias
             try await route(&options, plan, jumpForward: constraint?.fastForward == true, mtpPrefix: claim.mtpPrefix, container: container, epoch: guardState.epoch)
             let blend = plan.blends && guardState.epoch == modelEpoch ? namespace.flatMap { space in cacheBlend.map { ($0, space) } } : nil
-            let cached = CachedPrompt(reuse: claim.reuse, cuts: (claim.fork.map { [$0] } ?? []) + anchors, boundary: boundary, blend: blend, sharedAHit: claim.sharedAHit, sharedACapture: claim.sharedACapture)
+            let cuts = resolvedCuts(base: (claim.fork.map { [$0] } ?? []) + anchors, tokens: prompt.tokens, resume: claim.reuse?.reusedTokens ?? 0, boundary: boundary)
+            let cached = CachedPrompt(reuse: claim.reuse, cuts: cuts, boundary: boundary, blend: blend, sharedAHit: claim.sharedAHit, sharedACapture: claim.sharedACapture)
             unreleasedLease = nil
             let launch = try await startLaunch(guardState, prompt: prompt, cached: cached, options: options, leaseID: claim.leaseID)
             launches[claim.leaseID] = launch
@@ -127,6 +135,16 @@ public actor MLXInferenceEngine: InferenceEngine {
         } catch {
             throw error is CancellationError ? .cancelled : .inferenceHardwareFailure(reason: error.localizedDescription)
         }
+    }
+
+    private func resolvedCuts(base: [Int], tokens: [Int], resume: Int, boundary: Int) -> [Int] {
+        let configuredTurn = configuration.cacheMessageTurnToken ?? resolvedMessageTurnToken
+        guard configuration.cacheMessageBoundary, let turnToken = configuredTurn else {
+            return base
+        }
+        return MessageBoundarySelector.insertIntoCuts(
+            base, tokens: tokens, resume: resume, boundaryLimit: boundary, turnToken: turnToken
+        )
     }
 
     private func releaseClaimedLease(_ leaseID: Int?, tokens: [Int], epoch: ModelEpoch) async {
@@ -202,6 +220,9 @@ extension MLXInferenceEngine {
         appliedMemoryDirective = .relaxed
         observedSnapshotBytes = .zero
         promptCaches = PromptCacheTree(byteBudget: promptCacheFullBudget, anchorLimit: max(1, configuration.hybridAnchors), prefixPinPolicy: configuration.prefixPinPolicy)
+        promptCaches.tailEvictFirst = configuration.promptCacheTail
+        promptCaches.spreadEviction = configuration.promptCacheSpread
+        promptCaches.rewindKeepMaxSuffix = configuration.promptCacheRewindKeepTokens
         mtpPrefixes.removeAll()
         cacheBlend = configuration.cacheBlendRatio.map { CacheBlendStore(ratio: $0, byteBudget: Int(blendBytes.rawValue)) }
         templateSuffixes = [:]
@@ -211,6 +232,7 @@ extension MLXInferenceEngine {
     }
 
     public func unload() async {
+        defer { await stopResidencyKeepAlive() }
         await unloadCurrentModel()
         if let archive = wscRuntime.archive {
             await archive.close()
@@ -232,11 +254,13 @@ extension MLXInferenceEngine {
     }
 
     func unloadCurrentModel() async {
+        await stopResidencyKeepAlive()
         await persistPromptCache(within: Self.modelSwitchPersistDeadline)
         await persistExpertProfile()
         await shutdownDistributedRing()
         state = .reduce(state, .unloaded)
         batchDecoder = nil
+        resolvedMessageTurnToken = nil
         wscReasoningSpec = nil
         sarmSteerOverrides = (epoch: ModelEpoch(0), generation: sarmSteerOverrides.generation &+ 1, byHead: [:])
         recurrentBaselineNorms.removeAll()

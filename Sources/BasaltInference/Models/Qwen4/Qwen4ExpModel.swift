@@ -346,7 +346,7 @@ public final class Qwen4ExpTextModel: Module {
         return hyperConnectionMixer.mix(hyper).mixed
     }
 
-    private func prepareLegacyPLE(tokenIds: MLXArray?, cache: [KVCache]?) -> (any Qwen4PLEHistoryCache)? {
+    func prepareLegacyPLE(tokenIds: MLXArray?, cache: [KVCache]?) -> (any Qwen4PLEHistoryCache)? {
         guard configuration.pleMode == .legacySharded, let tokenIds else { return nil }
         let pleIndex = configuration.pleLayerIdx
         guard pleIndex >= 0, pleIndex < layers.count, let legacyPLE = layers[pleIndex].ple as? Qwen4ExpPLEBlock else {
@@ -423,6 +423,8 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Lo
     public let kvHeads: [Int]
     public let configuration: Qwen4ExpConfiguration
     package var dflashTargetLayerIds: [Int]? = nil
+    package var kvaConfig = KVAPrefillConfig()
+    let lmHeadAliasSlot = LMHeadAliasSlot()
 
     @ModuleInfo(key: "model") public var model: Qwen4ExpTextModel
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
@@ -512,7 +514,10 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Lo
             return try Qwen4Model.prepareTextInput(model: self, input: input, cache: cache, state: state, prefill: prefill)
         }
         return try Qwen4Model.withPrefillGDNMode(cache) {
-            try runPrefillPrepare(input: input, cache: cache, state: state, prefill: prefill)
+            if let kvaResult = try runKVAPrefillIfEligible(input: input, cache: cache, state: state, prefill: prefill) {
+                return kvaResult
+            }
+            return try runPrefillPrepare(input: input, cache: cache, state: state, prefill: prefill)
         }
     }
 

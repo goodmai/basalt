@@ -64,6 +64,16 @@ public struct EngineConfiguration: Sendable {
     public var prefixPinPolicy: PrefixPinPolicy = .disabled
     public var controlTokenPolicy: ControlTokenPolicy = ControlTokenPolicy()
     public var photonDecodeBoost: PHOTONDecodeBoostOptions = .disabled
+    public var prefillHeadAlias = false
+    public var promptCacheTail = false
+    public var promptCacheSpread = false
+    public var promptCacheRewindKeepTokens = 0
+    public var cacheMessageBoundary = false
+    public var cacheMessageTurnToken: Int? = nil
+    public var kvPrefetch = false
+    public var kvaConfig = KVAPrefillConfig()
+    public var inklingKVMode: Inkling2KVMode = .auto
+    public var inklingTailSkip: Inkling2TailSkipConfig = .off
 }
 
 public enum SpeculativePolicy: String, Sendable, CaseIterable, Codable {

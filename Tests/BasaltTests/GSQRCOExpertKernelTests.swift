@@ -83,8 +83,10 @@ struct GSQRCOExpertKernelTests {
         #expect(throws: BasaltError.self) {
             _ = try GSQRCOSwitchSpec(numExperts: 4, outputDims: 32, inputDims: 256, type: .f32)
         }
+        let validQ6K = try GSQRCOSwitchSpec(numExperts: 4, outputDims: 32, inputDims: 256, type: .q6K)
+        #expect(validQ6K.blockSize == 256 && validQ6K.packedRowBytes == 210)
         #expect(throws: BasaltError.self) {
-            _ = try GSQRCOSwitchSpec(numExperts: 4, outputDims: 32, inputDims: 256, type: .q6K)
+            _ = try GSQRCOSwitchSpec(numExperts: 4, outputDims: 32, inputDims: 256, type: .q4_0)
         }
     }
 

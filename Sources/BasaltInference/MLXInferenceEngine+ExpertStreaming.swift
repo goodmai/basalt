@@ -82,11 +82,14 @@ extension MLXInferenceEngine {
                 logger.warn("--experimental-ple-on-disk: \(directory.lastPathComponent) streams its routed experts, and an expert-streaming load keeps any per-layer token table resident")
             }
         }
-        if let details = await loaded.perform({ context -> (ByteCount, String?)? in
-            ExpertStreamingLoader.store(in: context.model).map { ($0.capacity, $0.budgetPlan?.summary) }
+        if let details = await loaded.perform({ context -> (ByteCount, String?, PostFillCapAudit?)? in
+            ExpertStreamingLoader.store(in: context.model).map { ($0.capacity, $0.budgetPlan?.summary, $0.lastPostFillCapAudit) }
         }) {
             let suffix = details.1.map { " (\($0))" } ?? ""
             logger.info("Expert streaming: routed experts stay in the safetensors shards and load on demand into \(formatRAMBytes(details.0.rawValue)) of expert slots\(suffix)")
+            if let audit = details.2, audit.overCap {
+                logger.warn("Expert streaming post-fill footprint \(formatRAMBytes(audit.physFootprintBytes.rawValue)) exceeded cap \(formatRAMBytes(audit.workingSetCapBytes.rawValue))")
+            }
         }
         return loaded
     }

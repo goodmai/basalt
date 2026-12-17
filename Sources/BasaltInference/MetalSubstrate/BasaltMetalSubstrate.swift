@@ -123,7 +123,7 @@ package enum BasaltMetalSubstrate {
 
     package static var combinedHeader: String {
         "#include <metal_simdgroup>\n#include <metal_simdgroup_matrix>\n"
-            + simdTransformHeader + "\n" + dualScaleEpilogueHeader + "\n"
+            + simdTransformHeader + "\n" + dualScaleEpilogueHeader + "\n" + wave2Header + "\n"
     }
 }
 

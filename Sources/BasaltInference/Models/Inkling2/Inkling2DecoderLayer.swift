@@ -59,18 +59,49 @@ final class Inkling2DecoderLayer: Module {
     }
 
     func callAsFunction(
-        _ hidden: MLXArray, blocks: MLXArray?, cache: KVCache?, conv: ArraysCache?, messages: MLXArray?, probe: (any ForwardProbe)? = nil
+        _ hidden: MLXArray,
+        blocks: MLXArray?,
+        cache: KVCache?,
+        conv: ArraysCache?,
+        messages: MLXArray?,
+        probe: (any ForwardProbe)? = nil
     ) -> (MLXArray, MLXArray?) {
-        if probe == nil, (1 ... Self.compiledRows).contains(hidden.dim(1)), !training,
+        let ctx = probe.map { Inkling2VisitContext(probe: $0) }
+        return callAsFunction(
+            hidden, blocks: blocks, cache: cache, conv: conv,
+            messages: messages, visitContext: ctx
+        )
+    }
+
+    func callAsFunction(
+        _ hidden: MLXArray,
+        blocks: MLXArray?,
+        cache: KVCache?,
+        conv: ArraysCache?,
+        messages: MLXArray?,
+        visitContext: Inkling2VisitContext?
+    ) -> (MLXArray, MLXArray?) {
+        let skipActive = visitContext?.isTailSkipActive == true
+        let probe = visitContext?.probe
+        if probe == nil, !skipActive, (1 ... Self.compiledRows).contains(hidden.dim(1)), !training,
            let out = compiledDecode(hidden, blocks: blocks, cache: cache, conv: conv, messages: messages) { return out }
-        return eager(hidden, blocks: blocks, cache: cache, conv: conv, messages: messages, probe: probe)
+        return eager(
+            hidden, blocks: blocks, cache: cache, conv: conv,
+            messages: messages, visitContext: visitContext
+        )
     }
 
     static let compiledRows = 8
 
     func eager(
-        _ hidden: MLXArray, blocks: MLXArray?, cache: KVCache?, conv: ArraysCache?, messages: MLXArray?, probe: (any ForwardProbe)? = nil
+        _ hidden: MLXArray,
+        blocks: MLXArray?,
+        cache: KVCache?,
+        conv: ArraysCache?,
+        messages: MLXArray?,
+        visitContext: Inkling2VisitContext? = nil
     ) -> (MLXArray, MLXArray?) {
+        let probe = visitContext?.probe
         let dtype = hidden.dtype
         var states: [MLXArray?] = (0 ..< 4).map { conv?[$0] }
         let normedResidual = Inkling2Ops.unitRMS(hidden)
@@ -88,7 +119,10 @@ final class Inkling2DecoderLayer: Module {
         }
         var x = mlpInput(blocks!, Inkling2Ops.unitRMS(residual))[.ellipsis, 0, 0...]
         if let mlpGate, let messages { x = mlpGate(x, message: messages[.ellipsis, 3, 0...]) }
-        let (afterMLP, mlpWindow) = postMLPConv(mlp(postAttentionNorm(x).asType(dtype), probe: probe, layer: index), state: states[3])
+        let (afterMLP, mlpWindow) = postMLPConv(
+            mlp(postAttentionNorm(x).asType(dtype), probe: probe, layer: index, visitContext: visitContext),
+            state: states[3]
+        )
         states[3] = mlpWindow
         if let conv {
             let windows = states.compactMap { $0 }

@@ -66,6 +66,7 @@ struct Inkling2Prepared {
     var bias: MLXArray
     var sinks: MLXArray
     var gate: MLXArray
+    var relative: MLXArray? = nil
 }
 
 struct Inkling2AttentionInputs {
@@ -139,6 +140,10 @@ final class Inkling2Attention: Module {
             let (keys, values) = window.update(keys: k, values: v)
             return (keys, values, window.lastKeyStart)
         }
+        if let zeroWrap = cache as? Inkling2ZeroWrapSWACache {
+            let (keys, values) = zeroWrap.update(keys: k, values: v)
+            return (keys, values, zeroWrap.lastKeyStart)
+        }
         if let cache {
             let (keys, values) = cache.update(keys: k, values: v)
             return (keys, values, 0)
@@ -163,16 +168,54 @@ final class Inkling2Attention: Module {
             keys: Inkling2Ops.l2Clip(keys.reshaped(batch, length, kvHeads, headDim), scale: nil, threshold: config.qkClip).transposed(0, 2, 1, 3),
             values: Inkling2Ops.unitRMS(values.reshaped(batch, length, kvHeads, headDim), eps: config.rmsNormEps).asType(values.dtype).transposed(0, 2, 1, 3),
             bias: matmul(relative, relativeLogits.proj.asType(relative.dtype)),
-            sinks: sinkProj(hidden), gate: gateProj(hidden))
+            sinks: sinkProj(hidden), gate: gateProj(hidden),
+            relative: relative)
         return (prepared, keyWindow, valueWindow)
     }
 
     func finish(_ prepared: Inkling2Prepared, keys: MLXArray, values: MLXArray, positions: Inkling2Positions) -> MLXArray {
         let (batch, length) = (prepared.queries.dim(0), prepared.queries.dim(2))
-        let mask = additiveMask(bias: prepared.bias, length: length, keysCount: keys.dim(2), positions: positions).asType(prepared.queries.dtype)
-        let out = sdpa(prepared.queries, keys, values, mask: mask, sinks: prepared.sinks)
+        let out: MLXArray
+        if !training,
+           keys.dim(2) > 0,
+           let relative = prepared.relative,
+           let fused = attendFusedRelPos(
+               queries: prepared.queries,
+               keys: keys,
+               values: values,
+               relative: relative,
+               sinks: prepared.sinks,
+               positions: positions
+           )
+        {
+            out = fused
+        } else {
+            let mask = additiveMask(bias: prepared.bias, length: length, keysCount: keys.dim(2), positions: positions).asType(prepared.queries.dtype)
+            out = sdpa(prepared.queries, keys, values, mask: mask, sinks: prepared.sinks)
+        }
         let gated = out.reshaped(batch, length, -1).asType(.float32) * sigmoid(prepared.gate.asType(.float32))
         return oProj(gated.asType(prepared.gate.dtype))
+    }
+
+    func attendFusedRelPos(
+        queries: MLXArray,
+        keys: MLXArray,
+        values: MLXArray,
+        relative: MLXArray,
+        sinks: MLXArray,
+        positions: Inkling2Positions
+    ) -> MLXArray? {
+        Inkling2RelPosFlashKernel.attend(Inkling2RelPosFlashRequest(
+            queries: queries,
+            keys: keys,
+            values: values,
+            relative: relative,
+            relProj: relativeLogits.proj,
+            sinks: sinks,
+            positions: positions,
+            window: window,
+            scale: scale
+        ))
     }
 
     func sdpa(_ q: MLXArray, _ k: MLXArray, _ v: MLXArray, mask: MLXArray, sinks: MLXArray) -> MLXArray {

@@ -139,11 +139,11 @@ public struct IQBlockDescriptor: Sendable, Equatable, Hashable {
 
     public static let q5K = IQBlockDescriptor(
         ggmlType: .q5K, family: .kQuant, hasImportanceMatrixSupport: true,
-        lutSizeBytes: 0, distortionFactor: 0.95, supportsFusedKernel: false)
+        lutSizeBytes: 0, distortionFactor: 0.95, supportsFusedKernel: true)
 
     public static let q6K = IQBlockDescriptor(
         ggmlType: .q6K, family: .kQuant, hasImportanceMatrixSupport: true,
-        lutSizeBytes: 0, distortionFactor: 0.94, supportsFusedKernel: false)
+        lutSizeBytes: 0, distortionFactor: 0.94, supportsFusedKernel: true)
 
     public static let q2_0 = IQBlockDescriptor(
         ggmlType: .q2_0, family: .blockQuant, hasImportanceMatrixSupport: false,
@@ -151,7 +151,7 @@ public struct IQBlockDescriptor: Sendable, Equatable, Hashable {
 
     public static let q8_0 = IQBlockDescriptor(
         ggmlType: .q8_0, family: .blockQuant, hasImportanceMatrixSupport: false,
-        lutSizeBytes: 0, distortionFactor: 0.92, supportsFusedKernel: false)
+        lutSizeBytes: 0, distortionFactor: 0.92, supportsFusedKernel: true)
 
     public static let iqFormats: [IQBlockDescriptor] = [
         .iq1S, .iq1M, .iq2XXS, .iq2XS, .iq2S, .iq3XXS, .iq3S, .iq4XS, .iq4NL,

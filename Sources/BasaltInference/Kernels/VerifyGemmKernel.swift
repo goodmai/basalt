@@ -102,6 +102,13 @@ public enum VerifyGemmKernel {
         }
         let n = weights.scales.dim(0)
         let outDType: DType = x.dtype == weights.scales.dtype ? x.dtype : .float32
+        if let wave1Out = dispatchWave1Quantized(
+            x.reshaped(rows, k), weights: weights, dims: VerifyGemmDims(rows: rows, k: k, n: n), outDType: outDType
+        ) {
+            NativeKernelStatus.recordMetalHit(.verifyGemm)
+            let shaped = wave1Out.reshaped(Array(x.shape.dropLast()) + [n])
+            return weights.bias.map { shaped + $0 } ?? shaped
+        }
         let dims = MLXArray([Int32(k), Int32(n), Int32(rows), Int32(0), Int32(0), Int32(0), Int32(0), Int32(0)])
         let out = quantizedKernel(
             [x.reshaped(rows, k), weights.weight, weights.scales, biases, dims],
