@@ -3,11 +3,13 @@ import Foundation
 public enum ModelContainerFormat: String, Sendable, CaseIterable, Codable, Equatable {
     case safetensors
     case bslt
+    case strata
 
     public var displayTitle: String {
         switch self {
         case .safetensors: "Safetensors"
         case .bslt: "BSLT (.bslt)"
+        case .strata: "Strata (.strata)"
         }
     }
 }
@@ -90,6 +92,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
     case lamqRowTrellis05
     case lamqLloydMax(bits: Int)
     case lamqNested4
+    case strataSK(bpw: Double)
 
     public var specString: String {
         switch self {
@@ -123,6 +126,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
         case .lamqRowTrellis05: "lamq:rtr0p5"
         case .lamqLloydMax(let b): "lamq:lm\(b)"
         case .lamqNested4: "lamq:nested4"
+        case .strataSK(let bpw): String(format: "strata-sk:%.2f", bpw)
         }
     }
 
@@ -153,6 +157,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
         case .lamqRowTrellis05: "LAMQ-RTR0P5"
         case .lamqLloydMax(let b): "LAMQ-LM\(b)"
         case .lamqNested4: "LAMQ-Nested4"
+        case .strataSK(let bpw): String(format: "Strata-SK-%.2fbpw", bpw)
         }
     }
 
@@ -172,7 +177,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
 
     public var supportsPVTune: Bool {
         switch self {
-        case .denseBF16, .denseFP16, .macaqLearnedLevels, .macaqVectorCodebook, .gsqRCO, .ggufQ2_0, .d4s4, .gaugeRoPE, .tucker3dGaugeRoPE, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4: false
+        case .denseBF16, .denseFP16, .macaqLearnedLevels, .macaqVectorCodebook, .gsqRCO, .ggufQ2_0, .d4s4, .gaugeRoPE, .tucker3dGaugeRoPE, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK: false
         default: true
         }
     }
@@ -181,7 +186,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
         switch self {
         case .affine, .mixed, .mxfp4, .nvfp4, .nf4, .macaqAffine, .macaqLearnedLevels, .macaqMXFP4, .macaqMoEBudget:
             true
-        case .denseBF16, .denseFP16, .macaqVectorCodebook, .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .d4s4, .gaugeRoPE, .tucker3dGaugeRoPE, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4:
+        case .denseBF16, .denseFP16, .macaqVectorCodebook, .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .d4s4, .gaugeRoPE, .tucker3dGaugeRoPE, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK:
             false
         }
     }
@@ -202,7 +207,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
         case .d4s4: 2.125
         case .flatQuant(let b, let g): Double(b) + 32.0 / Double(g) + 0.02
         case .lirQuant(let b, let g, _): Double(b) + 32.0 / Double(g) + 0.03
-        case .macaqMoEBudget(let bpw), .qtip(let bpw), .qtipBudget(let bpw), .gsqRCO(let bpw): bpw
+        case .macaqMoEBudget(let bpw), .qtip(let bpw), .qtipBudget(let bpw), .gsqRCO(let bpw), .strataSK(let bpw): bpw
         case .lamqTrellis(let b, _): Double(b) + 0.08
         case .lamqRowTrellis05: 0.55
         case .lamqLloydMax(let b): Double(b) + 0.25
@@ -216,7 +221,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
             "mixed:3:4:64", "mxfp4", "nvfp4", "nf4:64",
             "macaq:affine:2:64", "macaq:affine:3:64", "macaq:affine:4:64", "macaq-lv:4:64", "macaq-vq:65536:64", "macaq:mxfp4", "macaq:moe:2.8",
             "flatquant:3:64", "flatquant:4:64", "lirquant:3:64:128", "lirquant:4:64:128",
-            "qtip:2.0", "qtip:2.5", "qtip:3.0", "qtip-budget:2.75", "gsq-rco:3.0", "q2_0", "d4s4",
+            "qtip:2.0", "qtip:2.5", "qtip:3.0", "qtip-budget:2.75", "gsq-rco:3.0", "strata-sk:3.0", "q2_0", "d4s4",
             "lamq:rtr0p5", "lamq:rtr2", "lamq:rtr3", "lamq:rtr4", "lamq:ht2", "lamq:ht3",
             "lamq:lm4", "lamq:lm5", "lamq:lm6", "lamq:lm8", "lamq:nested4",
             "dense:bf16", "dense:f16", "gaugerope", "tucker3d-gaugerope",
@@ -239,7 +244,8 @@ extension QuantizationTarget {
         if let parsed = parseStandard(head: head, parts: parts)
             ?? parseBasisTransform(head: head, parts: parts)
             ?? parseCalibrated(head: head, parts: parts)
-            ?? parseLAMQ(head: head, parts: parts) {
+            ?? parseLAMQ(head: head, parts: parts)
+            ?? parseStrataSK(head: head, parts: parts) {
             return parsed
         }
         throw .invalidRequestStructure(details: "convert: unsupported target '\(raw)'")
@@ -359,6 +365,13 @@ extension QuantizationTarget {
 }
 
 extension QuantizationTarget {
+    private static func parseStrataSK(head: String, parts: [String]) -> QuantizationTarget? {
+        guard head == "strata-sk" || head == "strata" else { return nil }
+        if parts.count == 1 { return .strataSK(bpw: 3.0) }
+        guard parts.count == 2, let bpw = Double(parts[1]), bpw.isFinite, (1.5 ... 8.5).contains(bpw) else { return nil }
+        return .strataSK(bpw: bpw)
+    }
+
     private static let lamqTargets: [String: QuantizationTarget] = [
         "rtr0p5": .lamqRowTrellis05,
         "rtr2": .lamqTrellis(bits: 2, variant: .rtr),

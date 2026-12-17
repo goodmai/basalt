@@ -71,8 +71,12 @@ public struct DynamicTreeBudget: Sendable, Codable, Equatable {
         thermalLevel: ThermalLevel,
         isLowPowerModeEnabled: Bool = false,
         acceptanceEMA: Double,
-        activeBatchSize: Int = 1
+        activeBatchSize: Int = 1,
+        deterministic: Bool = false
     ) -> DynamicTreeBudget {
+        if deterministic {
+            return DynamicTreeBudget(depth: 4, width: 1)
+        }
         let alpha = SpeculativeAcceptanceEMA.clampUnit(acceptanceEMA, fallback: 0)
         let base = baseBudget(for: alpha)
         let thermal = thermalPenalty(for: thermalLevel)

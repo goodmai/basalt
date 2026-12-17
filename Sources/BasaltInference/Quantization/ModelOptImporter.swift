@@ -25,7 +25,13 @@ package struct ModelOptImporter: Sendable {
     }
 
     static let supported = ["NVFP4", "MIXED_PRECISION", "FP8", "FP8_PER_CHANNEL_PER_TOKEN", "MXFP8"]
-    static let companions = [".weight_scale", ".weight_scale_2", ".weight_scale_inv", ".input_scale", ".k_scale", ".v_scale"]
+    static let companions = [
+        ".weight_scale", ".weight_scale_2", ".weight_scale_inv",
+        ".input_scale", ".k_scale", ".v_scale",
+        ".nvfp4_csf_fixed", ".nvfp4_csf_exceptions",
+    ]
+    static let csfFixedSuffix = ".weight_scale.nvfp4_csf_fixed"
+    static let csfExceptionsSuffix = ".weight_scale.nvfp4_csf_exceptions"
     static let globalScaleFactor: Float = 448 * 6
     static let fp8GroupSize = 64
 
@@ -61,7 +67,10 @@ package struct ModelOptImporter: Sendable {
     }
 
     static func kind(stem: String, in arrays: [String: MLXArray]) -> Kind {
-        if arrays[stem + ".weight_scale_2"] != nil, arrays[stem + ".weight_scale"] != nil { return .nvfp4 }
+        if arrays[stem + ".weight_scale_2"] != nil,
+           arrays[stem + ".weight_scale"] != nil || hasCSFScale(stem: stem, in: arrays) {
+            return .nvfp4
+        }
         guard let weight = arrays[stem + ".weight"], weight.dtype == .uint8,
               let scale = scaleTensor(stem: stem, in: arrays) else {
             return .plain
@@ -70,6 +79,74 @@ package struct ModelOptImporter: Sendable {
         if isPerChannelFP8Scale(scale, for: weight) { return .fp8PerChannel }
         if isMXFP8Scale(scale, for: weight) { return .mxfp8 }
         return .plain
+    }
+
+    static func hasCSFScale(stem: String, in arrays: [String: MLXArray]) -> Bool {
+        (arrays[stem + csfFixedSuffix] != nil && arrays[stem + csfExceptionsSuffix] != nil)
+            || (arrays[stem + ".nvfp4_csf_fixed"] != nil && arrays[stem + ".nvfp4_csf_exceptions"] != nil)
+    }
+
+    static func resolveNVFP4Scale(stem: String, in arrays: [String: MLXArray]) throws(Refused) -> MLXArray? {
+        if let direct = arrays[stem + ".weight_scale"] {
+            return direct
+        }
+        if let fixed = arrays[stem + csfFixedSuffix],
+           let exc = arrays[stem + csfExceptionsSuffix] {
+            return try decodeCSFScales(fixed: fixed, exceptions: exc, stem: stem)
+        }
+        if let fixed = arrays[stem + ".nvfp4_csf_fixed"],
+           let exc = arrays[stem + ".nvfp4_csf_exceptions"] {
+            return try decodeCSFScales(fixed: fixed, exceptions: exc, stem: stem)
+        }
+        return nil
+    }
+
+    package static func decodeCSFScales(
+        fixed: MLXArray,
+        exceptions: MLXArray,
+        stem: String = "csf"
+    ) throws(Refused) -> MLXArray {
+        guard fixed.dtype == .uint8, fixed.ndim == 2,
+              fixed.dim(1) >= 32, fixed.dim(1).isMultiple(of: 16),
+              exceptions.dtype == .uint32 else {
+            throw Refused(description: "\(stem) has invalid CSF stream shape or dtype")
+        }
+        let slabs = fixed.dim(0)
+        let rows = slabs * 16
+        let cols = (fixed.dim(1) / 16 - 1) * 2
+        let fArr = contiguous(fixed)
+        let eArr = contiguous(exceptions.reshaped(-1))
+        eval(fArr, eArr)
+        let fBytes = fArr.asArray(UInt8.self)
+        let excWords = eArr.asArray(UInt32.self)
+        var out = [UInt8](repeating: 0, count: rows * cols)
+        let strideBytes = fixed.dim(1)
+        let halfCols = cols / 2
+        for s in 0 ..< slabs {
+            let slabBase = s * strideBytes
+            for rLocal in 0 ..< 16 {
+                let baseVal = Int(fBytes[slabBase + rLocal])
+                guard baseVal <= 240 else {
+                    throw Refused(description: "\(stem) CSF row base \(baseVal) exceeds 240")
+                }
+                let row = s * 16 + rLocal
+                let packStart = slabBase + 16 + rLocal * halfCols
+                let outRow = row * cols
+                for hc in 0 ..< halfCols {
+                    let packed = Int(fBytes[packStart + hc])
+                    out[outRow + 2 * hc] = UInt8(clamping: baseVal + (packed & 0x0F))
+                    out[outRow + 2 * hc + 1] = UInt8(clamping: baseVal + (packed >> 4))
+                }
+            }
+        }
+        for word in excWords {
+            let pos = Int(word & 0xFF_FFFF)
+            guard pos < out.count else {
+                throw Refused(description: "\(stem) CSF exception position \(pos) exceeds \(out.count)")
+            }
+            out[pos] = UInt8(truncatingIfNeeded: word >> 24)
+        }
+        return MLXArray(out, [rows, cols])
     }
 
     static func isCompanion(_ key: String) -> Bool {

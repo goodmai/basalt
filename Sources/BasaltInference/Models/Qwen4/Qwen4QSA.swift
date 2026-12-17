@@ -26,6 +26,7 @@ public final class Qwen4QSACache: KVCache, Qwen4PLEHistoryCache {
     package(set) public var tailSin: MLXArray?
     private var checkpoints: [Checkpoint] = []
     package var pleHistory = Qwen4PLETokenHistory()
+    package var loopPhaseTracker: LoopThinkingPhaseTracker? = nil
 
     public init(compressRatio: Int = 16, kvQuantMode: Qwen4QSAKVQuantMode = .fp16) {
         self.compressRatio = max(1, compressRatio)
@@ -103,6 +104,7 @@ public final class Qwen4QSACache: KVCache, Qwen4PLEHistoryCache {
         tailCos = restored.tailCos
         tailSin = restored.tailSin
         pleHistory.trim(trimmed)
+        loopPhaseTracker?.rewind(to: offset)
         return trimmed
     }
 
@@ -145,6 +147,7 @@ public final class Qwen4QSACache: KVCache, Qwen4PLEHistoryCache {
     public func copy() -> any KVCache {
         let cloned = Qwen4QSACache(compressRatio: compressRatio, kvQuantMode: kvQuantMode)
         copyStorage(into: cloned, kv: kv, clonedKV: cloned.kv)
+        cloned.loopPhaseTracker = loopPhaseTracker
         return cloned
     }
 

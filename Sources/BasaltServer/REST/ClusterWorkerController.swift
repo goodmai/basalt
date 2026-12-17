@@ -43,7 +43,10 @@ package struct ClusterWorkerController: Sendable {
         return trimmed
     }
 
-    package func makeRouter() -> Router<BasicRequestContext> {
+    package func makeRouter(
+        splitServeRouter: SplitServeRouter? = nil,
+        expectedFingerprint: (@Sendable () -> SessionHandoverFingerprint)? = nil
+    ) -> Router<BasicRequestContext> {
         let router = Router(context: BasicRequestContext.self)
         let ops = operations
         router.get("/health/live") { _, _ in
@@ -58,6 +61,13 @@ package struct ClusterWorkerController: Sendable {
         }
         cluster.post("/disconnect") { request, _ in
             await Self.handleDisconnect(request: request, ops: ops)
+        }
+        if let splitServeRouter, let expectedFingerprint {
+            Self.addSplitServeRoutes(
+                to: cluster,
+                router: splitServeRouter,
+                expectedFingerprint: expectedFingerprint
+            )
         }
         return router
     }

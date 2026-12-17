@@ -45,6 +45,7 @@ public struct SelfUpdateState: Sendable, Equatable, Codable {
     public var lastInstalledVersion: String?
     public var lastInstalledAt: Date?
     public var lastError: String?
+    public var lastAcceptedFeedSequence: UInt64?
 
     public init() {
         self.lastAttemptAt = nil
@@ -54,6 +55,7 @@ public struct SelfUpdateState: Sendable, Equatable, Codable {
         self.lastInstalledVersion = nil
         self.lastInstalledAt = nil
         self.lastError = nil
+        self.lastAcceptedFeedSequence = nil
     }
 }
 

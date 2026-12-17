@@ -29,7 +29,8 @@ package final class Qwen4MoePLEEmbedding: Module {
     let headVocabSizes: [Int]
     let headOffsets: [Int]
     let layerMultipliers: [Int64]
-    private var rowStore: NGramRowStore?
+    package var rowStore: NGramRowStore?
+    package let pendingChunkPrefetch = Qwen4PLEChunkPrefetchSlot()
 
     package init(_ config: Qwen4ExpConfiguration, pleLayerIndex: Int) {
         self.ngramSize = config.pleNGramSize
@@ -105,6 +106,9 @@ package final class Qwen4MoePLEEmbedding: Module {
     }
 
     package func callAsFunction(tokenIds: MLXArray, cache: KVCache?) -> MLXArray {
+        if let prefetched = consumeMatchingChunkPrefetch(tokenIds: tokenIds, cache: cache) {
+            return prefetched
+        }
         if let rowStore, tokenIds.size == 1, let fast = lookupSingleTokenFromRowStore(
             tokenIds: tokenIds, cache: cache, rowStore: rowStore
         ) {
@@ -229,7 +233,7 @@ extension Qwen4MoePLEEmbedding {
         return shifted
     }
 
-    fileprivate static func engramArraysCache(_ cache: KVCache?) -> (any Qwen4SlotCache)? {
+    static func engramArraysCache(_ cache: KVCache?) -> (any Qwen4SlotCache)? {
         guard !(cache is MambaCache) else { return nil }
         return cache as? any Qwen4SlotCache
     }
@@ -286,6 +290,31 @@ package final class Qwen4MoePLEBlock: Module {
         tokenIds: MLXArray,
         cache: KVCache?
     ) -> MLXArray {
+        let (gated, convIn) = computeGatedAndConvIn(hyperStates, tokenIds: tokenIds, cache: cache)
+        let engramCache = Qwen4MoePLEEmbedding.engramArraysCache(cache)
+        if !training, shortConvStateLen > 0, conv1d.bias == nil, conv1d.groups == hcCount * hiddenSize,
+           conv1d.padding == 0, conv1d.stride == 1, conv1d.dilation >= 1,
+           (conv1d.weight.dim(1) - 1) * conv1d.dilation == shortConvStateLen,
+           let fused = Qwen4PLEConvAddKernel.pleConvSiluAddWindowGPU(.init(
+               prior: engramCache?[2],
+               convIn: convIn,
+               gated: gated,
+               weight: conv1d.weight,
+               kernelSize: conv1d.weight.dim(1),
+               dilation: conv1d.dilation
+           )) {
+            if let engramCache { engramCache[2] = fused.nextState }
+            return fused.out
+        }
+        let convOut = applyDilatedShortConv(convIn, cache: cache)
+        return Qwen4FusedOps.addSiluGPU(gated, convOut) ?? (gated + silu(convOut))
+    }
+
+    package func computeGatedAndConvIn(
+        _ hyperStates: MLXArray,
+        tokenIds: MLXArray,
+        cache: KVCache?
+    ) -> (gated: MLXArray, convIn: MLXArray) {
         let batch = hyperStates.dim(0)
         let seqLen = hyperStates.dim(1)
         let dtype = hyperStates.dtype
@@ -326,11 +355,10 @@ package final class Qwen4MoePLEBlock: Module {
             }
             convIn = normConv(gated)
         }
-        let convOut = applyDilatedShortConv(convIn, cache: cache)
-        return Qwen4FusedOps.addSiluGPU(gated, convOut) ?? (gated + silu(convOut))
+        return (gated, convIn)
     }
 
-    private func applyDilatedShortConv(_ x: MLXArray, cache: KVCache?) -> MLXArray {
+    package func applyDilatedShortConv(_ x: MLXArray, cache: KVCache?) -> MLXArray {
         guard shortConvStateLen > 0 else { return conv1d(x) }
         let batch = x.dim(0)
         let hcHidden = x.dim(2)

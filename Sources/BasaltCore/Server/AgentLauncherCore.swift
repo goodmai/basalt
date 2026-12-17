@@ -125,6 +125,16 @@ public struct LauncherPlan: Sendable, Equatable {
         return LauncherPlan(target: target, executable: target.executableName, arguments: args, environment: env, catalogJSON: data)
     }
 
+    public func childProcessEnvironment(
+        inheriting base: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String: String] {
+        var merged = AgentEnvironmentSanitizer.scrubbedEnvironment(base)
+        for (key, value) in environment {
+            merged[key] = value
+        }
+        return merged
+    }
+
     public static func pickModel(from candidates: [String], input: String?) -> String? {
         guard !candidates.isEmpty, let raw = input else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)

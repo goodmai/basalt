@@ -40,9 +40,68 @@ public enum GGMLType: UInt32, Sendable, Equatable, CaseIterable {
     }
 }
 
-public struct GGUFTensor: Sendable, Equatable {
+public enum GGUFGyroTrellisType: UInt32, Sendable, Equatable, CaseIterable {
+    case tq2T = 144
+    case tqk6 = 145
+    case tqk7 = 146
+    case tqp5 = 147
+    case tqp6 = 148
+    case tqp7 = 149
+
+    public var block: (elements: Int, bytes: Int) {
+        switch self {
+        case .tq2T: (128, 34)
+        case .tqk6: (128, 26)
+        case .tqk7: (128, 30)
+        case .tqp5: (128, 42)
+        case .tqp6: (128, 50)
+        case .tqp7: (128, 58)
+        }
+    }
+
+    public var kBits: Int {
+        switch self {
+        case .tq2T: 8
+        case .tqk6: 6
+        case .tqk7: 7
+        case .tqp5: 5
+        case .tqp6: 6
+        case .tqp7: 7
+        }
+    }
+
+    public var isPairTrellis: Bool {
+        switch self {
+        case .tqp5, .tqp6, .tqp7: true
+        case .tq2T, .tqk6, .tqk7: false
+        }
+    }
+
+    public var bitsPerWeight: Double { Double(block.bytes * 8) / Double(block.elements) }
+
+    public var name: String {
+        switch self {
+        case .tq2T: "TQ2_T"
+        case .tqk6: "TQK6"
+        case .tqk7: "TQK7"
+        case .tqp5: "TQP5"
+        case .tqp6: "TQP6"
+        case .tqp7: "TQP7"
+        }
+    }
+
+    public init?(name: String) {
+        let upper = name.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard let match = Self.allCases.first(where: { $0.name == upper || String(describing: $0).uppercased() == upper }) else {
+            return nil
+        }
+        self = match
+    }
+}
+
+public struct GGUFGyroTrellisTensor: Sendable, Equatable {
     public let name: String
-    public let type: GGMLType
+    public let type: GGUFGyroTrellisType
     public let dims: [Int]
     public let offset: Int
 
@@ -51,6 +110,37 @@ public struct GGUFTensor: Sendable, Equatable {
     public var byteCount: Int { count / type.block.elements * type.block.bytes }
 
     func validatedEnd(in fileBytes: Int) -> Int? {
+        GGUFTensor.validatedEnd(dims: dims, offset: offset, block: type.block, in: fileBytes)
+    }
+}
+
+public struct GGUFTensor: Sendable, Equatable {
+    public let name: String
+    public let type: GGMLType
+    public let dims: [Int]
+    public let offset: Int
+
+    public init(name: String, type: GGMLType, dims: [Int], offset: Int) {
+        self.name = name
+        self.type = type
+        self.dims = dims
+        self.offset = offset
+    }
+
+    public var count: Int { dims.reduce(1, *) }
+    public var rowLength: Int { dims.first ?? 0 }
+    public var byteCount: Int { count / type.block.elements * type.block.bytes }
+
+    func validatedEnd(in fileBytes: Int) -> Int? {
+        Self.validatedEnd(dims: dims, offset: offset, block: type.block, in: fileBytes)
+    }
+
+    static func validatedEnd(
+        dims: [Int],
+        offset: Int,
+        block: (elements: Int, bytes: Int),
+        in fileBytes: Int
+    ) -> Int? {
         guard !dims.isEmpty, offset >= 0 else { return nil }
         var total = 1
         for dim in dims {
@@ -59,7 +149,6 @@ public struct GGUFTensor: Sendable, Equatable {
             guard !overflow else { return nil }
             total = prod
         }
-        let block = type.block
         guard total % block.elements == 0 else { return nil }
         let blocks = total / block.elements
         let (bytes, bytesOverflow) = blocks.multipliedReportingOverflow(by: block.bytes)
@@ -86,6 +175,7 @@ public struct GGUFFile: Sendable {
     public let version: UInt32
     public let metadata: [String: GGUFValue]
     public let tensors: [GGUFTensor]
+    public let gyroTrellisTensors: [GGUFGyroTrellisTensor]
     let data: Data
 
     public init(url: URL) throws(BasaltError) {
@@ -102,28 +192,49 @@ public struct GGUFFile: Sendable {
         let (tensorCount, keyCount) = (try reader.count(), try reader.count())
         var metadata: [String: GGUFValue] = [:]
         for _ in 0 ..< keyCount { metadata[try reader.string()] = try reader.value(type: try reader.u32()) }
-        var infos: [(name: String, type: GGMLType, dims: [Int], offset: Int)] = []
-        for _ in 0 ..< tensorCount { infos.append(try reader.tensorInfo()) }
+        var infos: [GGUFReader.ParsedTensorInfo] = []
+        for _ in 0 ..< tensorCount { infos.append(try reader.parsedTensorInfo()) }
         let alignment = try Self.validatedAlignment(metadata["general.alignment"], path: url.path)
         let (padded, padOverflow) = reader.position.addingReportingOverflow(alignment - 1)
         guard !padOverflow else {
             throw .modelConfigurationInvalid(path: url.path, reason: "GGUF header alignment overflows file bounds")
         }
         let start = (padded / alignment) * alignment
+        let (tensors, gyroTensors) = try Self.resolveTensors(infos: infos, start: start, fileBytes: data.count, path: url.path)
+        (self.url, self.version, self.metadata, self.tensors, self.gyroTrellisTensors, self.data) =
+            (url, version, metadata, tensors, gyroTensors, data)
+    }
+
+    private static func resolveTensors(
+        infos: [GGUFReader.ParsedTensorInfo],
+        start: Int,
+        fileBytes: Int,
+        path: String
+    ) throws(BasaltError) -> ([GGUFTensor], [GGUFGyroTrellisTensor]) {
         var tensors: [GGUFTensor] = []
+        var gyroTensors: [GGUFGyroTrellisTensor] = []
         tensors.reserveCapacity(infos.count)
         for info in infos {
             let (absOffset, offOverflow) = start.addingReportingOverflow(info.offset)
             guard !offOverflow else {
-                throw .modelConfigurationInvalid(path: url.path, reason: "tensor \(info.name) offset overflows file bounds")
+                throw .modelConfigurationInvalid(path: path, reason: "tensor \(info.name) offset overflows file bounds")
             }
-            let tensor = GGUFTensor(name: info.name, type: info.type, dims: info.dims, offset: absOffset)
-            guard tensor.validatedEnd(in: data.count) != nil else {
-                throw .modelConfigurationInvalid(path: url.path, reason: "tensor \(tensor.name) does not fit the file or its blocks")
+            switch info.kind {
+            case .standard(let type):
+                let tensor = GGUFTensor(name: info.name, type: type, dims: info.dims, offset: absOffset)
+                guard tensor.validatedEnd(in: fileBytes) != nil else {
+                    throw .modelConfigurationInvalid(path: path, reason: "tensor \(tensor.name) does not fit the file or its blocks")
+                }
+                tensors.append(tensor)
+            case .gyroTrellis(let gyroType):
+                let tensor = GGUFGyroTrellisTensor(name: info.name, type: gyroType, dims: info.dims, offset: absOffset)
+                guard tensor.validatedEnd(in: fileBytes) != nil else {
+                    throw .modelConfigurationInvalid(path: path, reason: "tensor \(tensor.name) does not fit the file or its blocks")
+                }
+                gyroTensors.append(tensor)
             }
-            tensors.append(tensor)
         }
-        (self.url, self.version, self.metadata, self.tensors, self.data) = (url, version, metadata, tensors, data)
+        return (tensors, gyroTensors)
     }
 
     private static func validatedAlignment(_ raw: GGUFValue?, path: String) throws(BasaltError) -> Int {
@@ -138,10 +249,22 @@ public struct GGUFFile: Sendable {
 
     public func tensor(_ name: String) -> GGUFTensor? { tensors.first { $0.name == name } }
 
+    public func gyroTrellisTensor(_ name: String) -> GGUFGyroTrellisTensor? {
+        gyroTrellisTensors.first { $0.name == name }
+    }
+
     public func payload(_ tensor: GGUFTensor) -> Data { data.subdata(in: tensor.offset ..< tensor.offset + tensor.byteCount) }
+
+    public func gyroPayload(_ tensor: GGUFGyroTrellisTensor) -> Data {
+        data.subdata(in: tensor.offset ..< tensor.offset + tensor.byteCount)
+    }
 
     public func floats(_ tensor: GGUFTensor) -> [Float] {
         GGUFDequant.floats(data.bytes.extracting(tensor.offset ..< tensor.offset + tensor.byteCount), type: tensor.type, count: tensor.count)
+    }
+
+    public func gyroFloats(_ tensor: GGUFGyroTrellisTensor) -> [Float] {
+        GGUFDequant.floats(data.bytes.extracting(tensor.offset ..< tensor.offset + tensor.byteCount), gyroTrellis: tensor.type, count: tensor.count)
     }
 }
 
@@ -153,6 +276,7 @@ public struct GGUFRawTensorInfo: Sendable, Equatable {
     public let byteOffset: Int64
 
     public var ggmlType: GGMLType? { GGMLType(rawValue: rawType) }
+    public var gyroTrellisType: GGUFGyroTrellisType? { GGUFGyroTrellisType(rawValue: rawType) }
 }
 
 public struct GGUFHeaderInfo: Sendable, Equatable {
@@ -333,14 +457,29 @@ struct GGUFReader {
         return (name, raw, dims, offset)
     }
 
-    mutating func tensorInfo() throws(BasaltError) -> (name: String, type: GGMLType, dims: [Int], offset: Int) {
+    enum ParsedTensorKind {
+        case standard(GGMLType)
+        case gyroTrellis(GGUFGyroTrellisType)
+    }
+
+    struct ParsedTensorInfo {
+        let name: String
+        let kind: ParsedTensorKind
+        let dims: [Int]
+        let offset: Int
+    }
+
+    mutating func parsedTensorInfo() throws(BasaltError) -> ParsedTensorInfo {
         let raw = try rawTensorInfo()
-        guard let type = GGMLType(rawValue: raw.rawType) else {
-            throw .modelConfigurationInvalid(path: path, reason: "tensor \(raw.name) has GGML type \(raw.rawType), which basalt does not dequantize")
-        }
         guard let offset = Int(exactly: raw.offset) else {
             throw .modelConfigurationInvalid(path: path, reason: "tensor \(raw.name) has an invalid byte offset")
         }
-        return (raw.name, type, raw.dims, offset)
+        if let type = GGMLType(rawValue: raw.rawType) {
+            return ParsedTensorInfo(name: raw.name, kind: .standard(type), dims: raw.dims, offset: offset)
+        }
+        if let gyroType = GGUFGyroTrellisType(rawValue: raw.rawType) {
+            return ParsedTensorInfo(name: raw.name, kind: .gyroTrellis(gyroType), dims: raw.dims, offset: offset)
+        }
+        throw .modelConfigurationInvalid(path: path, reason: "tensor \(raw.name) has GGML type \(raw.rawType), which basalt does not dequantize")
     }
 }

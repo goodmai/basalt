@@ -91,6 +91,7 @@ public struct ConvertModelSheet: View {
             Picker("Container Format", selection: binding(draft, \.containerFormat, refreshOutput: true)) {
                 Text("Safetensors").tag(ModelContainerFormat.safetensors)
                 Text("BSLT (.bslt)").tag(ModelContainerFormat.bslt)
+                Text("Strata (.strata)").tag(ModelContainerFormat.strata)
             }
             .pickerStyle(.segmented)
         }
@@ -134,7 +135,7 @@ extension ConvertModelSheet {
             recipePicker(draft)
         case .mxfp4, .nvfp4:
             recipePicker(draft)
-        case .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .d4s4, .dense, .gaugeRoPE, .tucker3dGaugeRoPE:
+        case .qtip, .qtipBudget, .gsqRCO, .strataSK, .ggufQ2_0, .d4s4, .dense, .gaugeRoPE, .tucker3dGaugeRoPE:
             rateBudgetAndKVParameters(draft)
         case .lamqTrellis, .lamqLloydMax, .lamqNested4:
             lamqParameters(draft)
@@ -157,6 +158,8 @@ extension ConvertModelSheet {
                     .font(.caption)
                 Slider(value: binding(draft, \.budgetBPW, refreshOutput: true), in: 2.0 ... 4.0, step: 0.25)
             }
+        case .strataSK:
+            strataSKParameters(draft)
         case .dense:
             Picker("Precision", selection: binding(draft, \.denseFP16, refreshOutput: true)) {
                 Text("BF16").tag(false)
@@ -478,5 +481,19 @@ extension ConvertModelSheet {
                 Slider(value: binding(draft, \.lamqFlashSplitHotFraction), in: 0.1 ... 1.0, step: 0.05)
             }
         }
+    }
+}
+
+extension ConvertModelSheet {
+    @ViewBuilder
+    fileprivate func strataSKParameters(_ draft: ConversionDraft) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Target Budget: \(String(format: "%.2f", draft.strataBPW)) bpw")
+                .font(.caption)
+            Slider(value: binding(draft, \.strataBPW, refreshOutput: true), in: 1.5 ... 8.0, step: 0.25)
+        }
+        Text("Packs MoE weights into mixed-rate S1.5..S8_K superblocks (FWHT-128 rotated domain + FP16 S_xd).")
+            .font(.caption2)
+            .foregroundStyle(.secondary)
     }
 }

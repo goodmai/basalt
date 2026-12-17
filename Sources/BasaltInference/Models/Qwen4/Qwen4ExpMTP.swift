@@ -105,16 +105,48 @@ public final class Qwen4ExpMTPDraftModel: Module, StatefulMTPDrafterModel {
     public let requiresSharedTargetKV = false
     public let requiresPromptPrefill = true
     public let requiresGreedySampling = true
+    public let isHyperStream: Bool
+    public var shortlist: DraftShortlistVocabulary? = nil
+    public var draftMinP: Float = 0.0
+    public var usesCompiledChain: Bool = true
 
-    @ModuleInfo(key: "mtp") var mtp: Qwen4ExpMTPPredictor
+    @ModuleInfo(key: "mtp") var mtpStorage: Module
 
-    public init(_ configuration: Qwen4ExpConfiguration, numLayers: Int = 1) {
+    var legacyPredictor: Qwen4ExpMTPPredictor? { mtpStorage as? Qwen4ExpMTPPredictor }
+    var hyperPredictor: Qwen4ExpHyperMTPPredictor? { mtpStorage as? Qwen4ExpHyperMTPPredictor }
+
+    public init(_ configuration: Qwen4ExpConfiguration, numLayers: Int = 1, isHyper: Bool = false) {
         self.configuration = configuration
-        self._mtp.wrappedValue = Qwen4ExpMTPPredictor(configuration, numLayers: numLayers)
+        self.isHyperStream = isHyper
+        if isHyper {
+            self._mtpStorage.wrappedValue = Qwen4ExpHyperMTPPredictor(configuration, numLayers: numLayers)
+        } else {
+            self._mtpStorage.wrappedValue = Qwen4ExpMTPPredictor(configuration, numLayers: numLayers)
+        }
     }
 
     public func makeState(parameters _: GenerateParameters?) -> MTPDrafterState {
-        MTPDrafterState(cache: mtp.newCache())
+        let cache = hyperPredictor?.newCache() ?? legacyPredictor?.newCache() ?? []
+        return MTPDrafterState(cache: cache)
+    }
+
+    func forwardPredictor(
+        inputsEmbeds: MLXArray,
+        hiddenStates: MLXArray,
+        cache: [any KVCache]
+    ) -> (normedHidden: MLXArray, nextHyper: MLXArray) {
+        if let hyperPredictor {
+            let res = hyperPredictor.forwardWithHyper(inputsEmbeds: inputsEmbeds, hiddenStates: hiddenStates, cache: cache)
+            return (res.normedHidden, res.hyperStates)
+        }
+        if let legacyPredictor {
+            let hiddenInput = hiddenStates.dim(-1) > configuration.base.hiddenSize
+                ? hiddenStates.reshaped(hiddenStates.dim(0), hiddenStates.dim(1), configuration.base.hcCount, configuration.base.hiddenSize).mean(axis: -2)
+                : hiddenStates
+            let out = legacyPredictor(inputsEmbeds: inputsEmbeds, hiddenStates: hiddenInput, cache: cache)
+            return (out, out)
+        }
+        return (inputsEmbeds, hiddenStates)
     }
 
     public func prepareDrafterState(
@@ -134,12 +166,12 @@ public final class Qwen4ExpMTPDraftModel: Module, StatefulMTPDrafterModel {
         state.carryHidden = input.firstBonus == nil ? hiddenRows[0..., (-1)..., 0...] : nil
         guard shifted.dim(1) > 0 else { return }
         let hidden = hiddenRows[0..., ..<shifted.dim(1), 0...]
-        let mtpHidden = mtp(inputsEmbeds: qwen.model.embedTokens(shifted), hiddenStates: hidden, cache: state.cache)
+        let stepOut = forwardPredictor(inputsEmbeds: qwen.model.embedTokens(shifted), hiddenStates: hidden, cache: state.cache)
         state.nextPosition += shifted.dim(1)
         guard input.firstBonus != nil else { return }
-        let seedHidden = mtpHidden[0..., (-1)..., 0...]
-        state.seedHidden = seedHidden
-        state.seedToken = Self.projectAndSample(seedHidden, qwen: qwen, sampler: sampler)
+        let seedHidden = stepOut.normedHidden[0..., (-1)..., 0...]
+        state.seedHidden = stepOut.nextHyper[0..., (-1)..., 0...]
+        state.seedToken = pickWithProb(seedHidden, qwen: qwen, sampler: sampler).token.reshaped(1, 1)
         state.proposalAppended = 0
     }
 
@@ -165,28 +197,14 @@ public final class Qwen4ExpMTPDraftModel: Module, StatefulMTPDrafterModel {
             (c as? Qwen4QSACache)?.resetCheckpoints(savingCurrent: true)
         }
         let targetDrafts = max(1, input.blockSize - 1)
-        var drafted: [MLXArray] = []
-        drafted.reserveCapacity(targetDrafts)
-        var hidden = input.lastHidden
-        if let seed = state.seedToken, let seedHidden = state.seedHidden {
-            drafted.append(seed.reshaped(1, 1))
-            hidden = seedHidden
-            state.seedToken = nil
-            state.seedHidden = nil
-            state.proposalAppended = 0
-        }
-        var lastToken = drafted.last ?? input.lastToken.reshaped(1, 1)
-        while drafted.count < targetDrafts {
-            let nextHidden = mtp(inputsEmbeds: qwen.model.embedTokens(lastToken), hiddenStates: hidden, cache: state.cache)
-            state.proposalAppended += 1
-            state.nextPosition += 1
-            let tail = nextHidden[0..., (-1)..., 0...]
-            let tok = Self.projectAndSample(tail, qwen: qwen, sampler: sampler)
-            drafted.append(tok)
-            lastToken = tok
-            hidden = tail
-        }
-        return drafted.count == 1 ? drafted[0] : concatenated(drafted, axis: 1)
+        let chained = runCompiledOrChainedSteps(
+            qwen: qwen,
+            input: input,
+            state: &state,
+            maxSteps: targetDrafts,
+            sampler: sampler
+        )
+        return chained.tokens.reshaped(1, targetDrafts)
     }
 
     public func commitDrafterState(
@@ -215,19 +233,27 @@ public final class Qwen4ExpMTPDraftModel: Module, StatefulMTPDrafterModel {
         hiddens.append(input.targetHidden[0..., accepted ..< (accepted + 1), 0...])
         let committedTok = concatenated(tokens, axis: 1)
         let committedHid = concatenated(hiddens, axis: 1)
-        let mtpHidden = mtp(inputsEmbeds: qwen.model.embedTokens(committedTok), hiddenStates: committedHid, cache: state.cache)
+        let stepOut = forwardPredictor(inputsEmbeds: qwen.model.embedTokens(committedTok), hiddenStates: committedHid, cache: state.cache)
         state.nextPosition += committedTok.dim(1)
-        let seedHidden = mtpHidden[0..., (-1)..., 0...]
-        state.seedHidden = seedHidden
-        state.seedToken = Self.projectAndSample(seedHidden, qwen: qwen, sampler: sampler)
+        let seedHidden = stepOut.normedHidden[0..., (-1)..., 0...]
+        state.seedHidden = stepOut.nextHyper[0..., (-1)..., 0...]
+        state.seedToken = pickWithProb(seedHidden, qwen: qwen, sampler: sampler).token.reshaped(1, 1)
         state.proposalAppended = 0
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
-        var out = weights.filter { $0.key.hasPrefix("mtp.") }
+        if isHyperStream {
+            return sanitizeHyperWeights(weights)
+        }
+        return stackExpertSlices(weights.filter { $0.key.hasPrefix("mtp.") })
+    }
+
+    func stackExpertSlices(_ raw: [String: MLXArray]) -> [String: MLXArray] {
+        var out = raw
         let count = configuration.numExperts
+        let layerCount = hyperPredictor?.layers.count ?? legacyPredictor?.layers.count ?? 1
         guard count > 0 else { return out }
-        for layerIdx in 0 ..< mtp.layers.count {
+        for layerIdx in 0 ..< layerCount {
             let prefix = "mtp.layers.\(layerIdx)"
             for proj in ["gate_proj", "up_proj", "down_proj"] {
                 for suffix in ["weight", "scales", "biases"] {
@@ -247,20 +273,6 @@ public final class Qwen4ExpMTPDraftModel: Module, StatefulMTPDrafterModel {
             }
         }
         return out
-    }
-
-    private static func projectAndSample(
-        _ hidden: MLXArray,
-        qwen: Qwen4ExpModel,
-        sampler: any LogitSampler
-    ) -> MLXArray {
-        if let token = ClusteredOutputHead.fastArgMax(
-            hidden: hidden, head: qwen.lmHead, embedding: qwen.model.embedTokens, sampler: sampler
-        ) {
-            return token
-        }
-        let logits = qwen.projectLogits(hidden)[0..., -1, 0...]
-        return sampler.sample(logits: logits).reshaped(1, 1)
     }
 }
 

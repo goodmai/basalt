@@ -57,7 +57,7 @@ extension ComposeProfileCatalog {
     ]
 
     public static let qwen4ExpProfiles: [V22ComposeSpecialist] =
-        (streamingQwen4ExpSpecs + residentQwen4ExpSpecs).map(makeQwen4ExpProfile)
+        (streamingQwen4ExpSpecs + residentQwen4ExpSpecs).map(makeQwen4ExpProfile) + StrataPresetCatalog.composeSpecialists
 
     private static func makeQwen4ExpProfile(_ spec: Qwen4ExpTierSpec) -> V22ComposeSpecialist {
         let streamingBlock: String

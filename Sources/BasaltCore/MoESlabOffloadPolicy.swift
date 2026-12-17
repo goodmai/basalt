@@ -212,6 +212,41 @@ public struct MoESlabAntiEvictionShield: Sendable, Equatable, Codable {
     }
 }
 
+public protocol ExpertTierOwnershipQuery: Sendable {
+    func holds(layer: Int, expert: Int) -> Bool
+}
+
+public struct ExchangeSlotRing: Sendable, Equatable {
+    private var freeSparesByClass: [[Int]]
+    public private(set) var rotatedCount = 0
+    public private(set) var avoidedMemcpyBytes: Int64 = 0
+
+    public init(sparesByClass: [[Int]]) {
+        self.freeSparesByClass = sparesByClass
+    }
+
+    public func spareCount(sizeClass: Int) -> Int {
+        freeSparesByClass.indices.contains(sizeClass) ? freeSparesByClass[sizeClass].count : 0
+    }
+
+    public mutating func rotate(
+        sizeClass: Int,
+        incomingSlot: Int,
+        evictedSlot: Int,
+        payloadBytes: Int = 0
+    ) -> Int {
+        guard freeSparesByClass.indices.contains(sizeClass),
+              !freeSparesByClass[sizeClass].isEmpty
+        else { return -1 }
+        let nextSpare = freeSparesByClass[sizeClass].removeFirst()
+        freeSparesByClass[sizeClass].append(incomingSlot)
+        rotatedCount += 1
+        if payloadBytes > 0 { avoidedMemcpyBytes += Int64(payloadBytes) }
+        _ = evictedSlot
+        return nextSpare
+    }
+}
+
 public struct TwoTierExpertCacheCore: Sendable, Equatable {
     public enum Tier: Sendable, Equatable {
         case gpu(slot: Int)
@@ -278,27 +313,28 @@ public struct TwoTierExpertCacheCore: Sendable, Equatable {
     public var gpuResidentCount: Int { gpuTable.residentCount }
     public var ramResidentCount: Int { ramTable.residentCount }
 
-    public mutating func step(_ experts: [Int]) -> StepDecision? {
+    public mutating func step(
+        _ experts: [Int],
+        layer: Int = 0,
+        peerOwnership: (any ExpertTierOwnershipQuery)? = nil
+    ) -> StepDecision? {
         guard experts.count <= gpuCapacity, Set(experts).count == experts.count else { return nil }
         let priorGPUBySlot = snapshotResidents(in: gpuTable)
         let priorRAMSlotByExpert = Dictionary(uniqueKeysWithValues: experts.compactMap { id in
             ramTable.slot(of: id).map { (id, $0) }
         })
-        guard let placed = gpuTable.place(experts) else { return nil }
+        let allowed = peerOwnership.map { query in
+            experts.filter { gpuTable.slot(of: $0) != nil || !query.holds(layer: layer, expert: $0) }
+        } ?? experts
+        guard let placed = gpuTable.place(allowed) else { return nil }
         var decision = StepDecision()
         decision.gpuSlots = placed.slots
         decision.gpuEvictions = placed.evictions
         var newlyLoaded: Set<Int> = []
         for load in placed.loads {
             newlyLoaded.insert(load.expert)
-            if let victim = priorGPUBySlot[load.slot], victim != load.expert, ramCapacity > 0 {
-                if let demoted = ramTable.place([victim]), let ramSlot = demoted.slots.first {
-                    decision.demotionsToRAM.append(Demotion(expert: victim, gpuSlot: load.slot, ramSlot: ramSlot))
-                    decision.ramEvictions += demoted.evictions
-                    totalDemotionsToRAM += 1
-                }
-            }
             if let ramSlot = priorRAMSlotByExpert[load.expert] {
+                _ = ramTable.remove(load.expert)
                 decision.ramPromotions.append(Promotion(expert: load.expert, ramSlot: ramSlot, gpuSlot: load.slot))
                 decision.ramHits += 1
                 totalRAMHits += 1
@@ -308,8 +344,15 @@ public struct TwoTierExpertCacheCore: Sendable, Equatable {
                 decision.diskMisses += 1
                 totalDiskMisses += 1
             }
+            if let victim = priorGPUBySlot[load.slot], victim != load.expert, ramCapacity > 0 {
+                if let demoted = ramTable.place([victim]), let ramSlot = demoted.slots.first {
+                    decision.demotionsToRAM.append(Demotion(expert: victim, gpuSlot: load.slot, ramSlot: ramSlot))
+                    decision.ramEvictions += demoted.evictions
+                    totalDemotionsToRAM += 1
+                }
+            }
         }
-        decision.gpuHits = experts.count - newlyLoaded.count
+        decision.gpuHits = allowed.count - newlyLoaded.count
         totalGPUHits += decision.gpuHits
         return decision
     }

@@ -2,9 +2,9 @@ import MLX
 import MLXLMCommon
 
 final class BatchKVCache: KVCache {
-    private var keys: MLXArray?
-    private var values: MLXArray?
-    private(set) var leftPadding: [Int] = []
+    var keys: MLXArray?
+    var values: MLXArray?
+    var leftPadding: [Int] = []
     private(set) var offset = 0
     let step = 256
     var maxSize: Int? { nil }

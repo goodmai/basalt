@@ -103,6 +103,8 @@ public struct BasaltCLI: AsyncParsableCommand {
             SolverCommand.self,
             WSCCommand.self,
             RingWorkerCommand.self,
+            ManagementBridgeCommand.self,
+            MCPManageCommand.self,
             ChangelogCommand.self,
             UpdateCommand.self,
         ],

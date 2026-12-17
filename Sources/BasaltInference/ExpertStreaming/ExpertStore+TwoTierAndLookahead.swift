@@ -99,16 +99,23 @@ extension ExpertStore {
     private func promoteFromRAM(module: Int, incoming: Int, ramSlot: Int, gpuSlot: Int, evicted: Int?) {
         stats.ramHits += 1
         stats.ramPromotions += 1
+        _ = ramTiers[module].table.remove(incoming)
         guard let evicted, evicted != incoming, ramTiers[module].table.slot(of: evicted) == nil else {
-            copyRAMToGPU(module: module, ramSlot: ramSlot, gpuSlot: gpuSlot)
-            ramTiers[module].table.touchResidents([incoming])
+            if !rotateRAMToGPU(module: module, ramSlot: ramSlot, gpuSlot: gpuSlot) {
+                copyRAMToGPU(module: module, ramSlot: ramSlot, gpuSlot: gpuSlot)
+            }
             return
         }
         guard let demoteSlot = ramTiers[module].table.place([evicted])?.loads.first?.slot else {
-            copyRAMToGPU(module: module, ramSlot: ramSlot, gpuSlot: gpuSlot)
+            if !rotateRAMToGPU(module: module, ramSlot: ramSlot, gpuSlot: gpuSlot) {
+                copyRAMToGPU(module: module, ramSlot: ramSlot, gpuSlot: gpuSlot)
+            }
             return
         }
         stats.ramDemotions += 1
+        if rotateExchangeBetweenTiers(module: module, gpuSlot: gpuSlot, ramSlot: ramSlot, demoteSlot: demoteSlot) {
+            return
+        }
         if demoteSlot == ramSlot {
             swapGPUAndRAM(module: module, gpuSlot: gpuSlot, ramSlot: ramSlot)
         } else {
@@ -119,7 +126,9 @@ extension ExpertStore {
 
     private func demoteToRAM(module: Int, expert: Int, gpuSlot: Int) {
         guard let demoteSlot = ramTiers[module].table.place([expert])?.loads.first?.slot else { return }
-        copyGPUToRAM(module: module, gpuSlot: gpuSlot, ramSlot: demoteSlot)
+        if !rotateGPUToRAM(module: module, gpuSlot: gpuSlot, ramSlot: demoteSlot) {
+            copyGPUToRAM(module: module, gpuSlot: gpuSlot, ramSlot: demoteSlot)
+        }
         stats.ramDemotions += 1
     }
 

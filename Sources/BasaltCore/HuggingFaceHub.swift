@@ -360,6 +360,7 @@ extension HuggingFaceHub {
     }
 
     package func fetch(repoId: String, path: String, range: ClosedRange<Int>? = nil, token: String? = nil) async throws -> (data: Data, fileSize: Int64) {
+        try requireAcquisitionAllowed("fetch(\(repoId)/\(path))")
         guard Self.isRepoId(repoId), Self.isRelativePath(path),
               let url = HubRequest.resolveURL(endpoint: baseURL, repoId: repoId, path: path) else {
             throw HFError.invalidRepoId("\(repoId)/\(path)")
@@ -399,6 +400,7 @@ extension HuggingFaceHub {
         cacheRoot: URL = ModelCache.root,
         onFile: @escaping Progress
     ) async throws -> URL {
+        try requireAcquisitionAllowed("download(\(repoId))")
         let resolvedToken = resolveToken(explicit: token)
         if !usesCustomProtocols, !requireVerified, baseURL == "https://huggingface.co" {
             let nativeDir: URL?

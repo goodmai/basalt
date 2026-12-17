@@ -156,7 +156,7 @@ public struct GGUFQwen4ExpLayout: GGUFTensorLayout, Equatable {
 }
 
 extension GGUFQwen4ExpLayout {
-    static let sharedNames: [String: String] = [
+    package static let sharedNames: [String: String] = [
         "hc_attn_norm.weight": "attn_hyper_connection.hc_norm.weight",
         "hc_attn_down.weight": "attn_hyper_connection.input_mix_weight_down.weight",
         "hc_attn_down_inject.weight": "attn_hyper_connection.input_mix_weight_down.weight",
@@ -188,7 +188,7 @@ extension GGUFQwen4ExpLayout {
         "ple_norm_query.weight": "ple.norm_query.weight",
     ]
 
-    static let linearNames: [String: String] = [
+    package static let linearNames: [String: String] = [
         "attn_qkv.weight": "linear_attn.in_proj_qkv.weight",
         "attn_qkv_gate.weight": "linear_attn.in_proj_qkv.weight",
         "attn_gate.weight": "linear_attn.in_proj_z.weight",
@@ -202,7 +202,7 @@ extension GGUFQwen4ExpLayout {
         "ssm_out.weight": "linear_attn.out_proj.weight",
     ]
 
-    static let indexedNames: [String: String] = [
+    package static let indexedNames: [String: String] = [
         "attn_q.weight": "self_attn.q_proj.weight",
         "attn_k.weight": "self_attn.k_proj.weight",
         "attn_v.weight": "self_attn.v_proj.weight",
@@ -235,4 +235,123 @@ extension GGUFQwen4ExpLayout {
         "ple.norm_key.weight",
         "ple.norm_query.weight",
     ]
+}
+
+public enum PLEConvKernelWeightPlan: Sendable, Equatable {
+    case fileF16
+    case narrowF32
+    case narrowBF16
+    case unsupported
+
+    public static func plan(for type: GGMLType) -> PLEConvKernelWeightPlan {
+        switch type {
+        case .f16: .fileF16
+        case .f32: .narrowF32
+        case .bf16: .narrowBF16
+        default: .unsupported
+        }
+    }
+
+    public static func elementCount(for type: GGMLType, byteCount: Int) -> Int {
+        guard byteCount >= 0 else { return 0 }
+        return switch plan(for: type) {
+        case .fileF16, .narrowBF16: byteCount / 2
+        case .narrowF32: byteCount / 4
+        case .unsupported: 0
+        }
+    }
+
+    public static func bf16BitsToF32(_ bits: UInt16) -> Float {
+        Float(bitPattern: UInt32(bits) << 16)
+    }
+
+    public static func f32ToF16BitsRNE(_ value: Float) -> UInt16 {
+        let bits = value.bitPattern
+        let sign = UInt16((bits >> 16) & 0x8000)
+        let exp = Int((bits >> 23) & 0xff)
+        let mant = bits & 0x007f_ffff
+        if exp == 255 {
+            return mant == 0 ? (sign | 0x7c00) : (sign | 0x7e00 | UInt16(mant >> 13))
+        }
+        let unbiased = exp - 127
+        if unbiased > 15 {
+            return sign | 0x7c00
+        }
+        if unbiased < -24 {
+            return sign
+        }
+        if unbiased < -14 {
+            let full = mant | 0x0080_0000
+            let shift = -14 - unbiased + 13
+            let rounded = roundShiftRightEven(full, by: shift)
+            return sign | UInt16(rounded)
+        }
+        let newExp = unbiased + 15
+        let rounded = roundShiftRightEven(mant, by: 13)
+        if rounded >= 0x0400 {
+            let nextExp = newExp + 1
+            return nextExp >= 31 ? (sign | 0x7c00) : (sign | UInt16(nextExp << 10))
+        }
+        return sign | UInt16(newExp << 10) | UInt16(rounded)
+    }
+
+    private static func roundShiftRightEven(_ value: UInt32, by shift: Int) -> UInt32 {
+        let truncated = value >> shift
+        let halfBit = UInt32(1) << (shift - 1)
+        let rem = value & ((UInt32(1) << shift) - 1)
+        if rem > halfBit || (rem == halfBit && (truncated & 1) != 0) {
+            return truncated + 1
+        }
+        return truncated
+    }
+
+    public static func narrowToF16Bits(type: GGMLType, raw: RawSpan, count: Int) throws(BasaltError) -> [UInt16] {
+        let resolved = plan(for: type)
+        guard resolved != .unsupported else {
+            throw .modelConfigurationInvalid(
+                path: "ple_conv1d.weight",
+                reason: "unsupported PLE conv1d kernel weight type \(type.name); expected F16, F32, or BF16"
+            )
+        }
+        let neededBytes = count * (resolved == .narrowF32 ? 4 : 2)
+        guard count >= 0, raw.byteCount >= neededBytes else {
+            throw .modelConfigurationInvalid(
+                path: "ple_conv1d.weight",
+                reason: "PLE conv1d weight byte length \(raw.byteCount) < required \(neededBytes)"
+            )
+        }
+        var out = [UInt16](repeating: 0, count: count)
+        switch resolved {
+        case .fileF16:
+            for i in 0 ..< count {
+                out[i] = UInt16(littleEndian: raw.unsafeLoadUnaligned(fromByteOffset: i * 2, as: UInt16.self))
+            }
+        case .narrowF32:
+            for i in 0 ..< count {
+                let rawBits = UInt32(littleEndian: raw.unsafeLoadUnaligned(fromByteOffset: i * 4, as: UInt32.self))
+                out[i] = f32ToF16BitsRNE(Float(bitPattern: rawBits))
+            }
+        case .narrowBF16:
+            for i in 0 ..< count {
+                let bf16 = UInt16(littleEndian: raw.unsafeLoadUnaligned(fromByteOffset: i * 2, as: UInt16.self))
+                out[i] = f32ToF16BitsRNE(bf16BitsToF32(bf16))
+            }
+        case .unsupported:
+            break
+        }
+        return out
+    }
+}
+
+extension GGUFQwen4ExpLayout {
+    public func validatedPLEConvWeight(_ tensor: GGUFTensor) throws(BasaltError) -> PLEConvKernelWeightPlan {
+        let resolved = PLEConvKernelWeightPlan.plan(for: tensor.type)
+        guard resolved != .unsupported else {
+            throw .modelConfigurationInvalid(
+                path: tensor.name,
+                reason: "unsupported ple_conv1d.weight dtype \(tensor.type.name); expected F16, F32, or BF16"
+            )
+        }
+        return resolved
+    }
 }

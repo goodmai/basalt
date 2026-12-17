@@ -49,6 +49,9 @@ public struct ServerConfig: Sendable {
     public let virtualKeys: [VirtualKey]
     public var tls: TLSServerConfig? = nil
     public var strictNonHealthAuth = false
+    public var telemetryKey: String? = nil
+    public var deterministic = false
+    public var splitServe = SplitServeConfig()
 
     /// Applied off loopback when no `--rate-limit` is given.
     public static let defaultRateLimitPerMinute = 120

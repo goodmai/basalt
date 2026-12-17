@@ -94,6 +94,10 @@ public struct DraftShortlistVocabulary {
         self.sourcePath = sourcePath
     }
 
+    package init(mask: DraftShortlistMask, prebuiltHead: Linear, sourcePath: String?) {
+        self.init(mask: mask, draftHead: prebuiltHead, sourcePath: sourcePath)
+    }
+
     public init(head: Linear, mask: DraftShortlistMask, sourcePath: String? = nil) throws(BasaltError) {
         let sliced = try DraftShortlistHeadSlicer.sliceLinear(head, mask: mask, path: sourcePath ?? "lm_head")
         self.init(mask: mask, draftHead: sliced, sourcePath: sourcePath)

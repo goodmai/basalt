@@ -125,10 +125,15 @@ struct ModuleSlots: ~Copyable {
                 for (rank, id) in ids.enumerated() { span[id] = rank }
             }
         }
-        let span = _positions.span
         var mapped: [UInt32] = []
         mapped.reserveCapacity(routed.count)
-        for id in routed { mapped.append(UInt32(span[id])) }
+        do {
+            let span = _positions.span
+            let limit = span.count
+            for id in routed {
+                mapped.append(id >= 0 && id < limit ? UInt32(span[id]) : UInt32.max)
+            }
+        }
         return mapped
     }
 
@@ -244,6 +249,9 @@ final class ExpertStore {
     var pooledArena: PooledExpertArena?
     var ioPool: PriorityExpertIOPool?
     var lastPostFillCapAudit: PostFillCapAudit?
+    var peerOwnershipQuery: (any ExpertTierOwnershipQuery)?
+    var rotatedExchangeState: RotatedExchangeState?
+    var elasticArena: ElasticExpertArena?
     private(set) var capacity: ByteCount
     private(set) var budgetPlan: ExpertCacheBudgetPlan?
 
@@ -411,6 +419,7 @@ extension ExpertStore {
         )
         state.singleToken = single
         guard single else {
+            setStreamingMode(.prefill)
             drainAllInFlight()
             let routed = indices.asType(.int32).asArray(Int32.self).map(Int.init)
             routing.record(module: state.layer, routed)
@@ -418,6 +427,8 @@ extension ExpertStore {
             hasPrefill = true
             return routed
         }
+        setStreamingMode(.decode)
+        if state.group == 0 { advanceCoreDecodeWindow() }
         let predictions = lookaheadPredictions(from: state, x: x, topK: indices.dim(-1))
         if !predictions.isEmpty {
             eval([indices] + predictions.map(\.indices))

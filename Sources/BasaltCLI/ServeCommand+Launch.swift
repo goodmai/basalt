@@ -118,6 +118,12 @@ extension ServeCommand {
         configuration.learnedLevelsKernel = experimental.learnedLevelsKernel
         configuration.vectorCodebookKernel = experimental.vectorCodebookKernel
         configuration.pleOnDisk = experimental.pleOnDisk
+        configuration.determinismMode = wave9.determinismMode
+        configuration.batchMTP = wave9.batchMTPConfig
+        configuration.splitServe = wave9.splitServeConfig
+        if configuration.determinismMode.enabled {
+            configuration.expertPlacement = nil
+        }
         configuration.kvSharedRow = experimental.kvSharedRow
         configuration.kvUnrotatedKey = experimental.kvUnrotatedKey
         configuration.pagedKV = experimental.pagedKV

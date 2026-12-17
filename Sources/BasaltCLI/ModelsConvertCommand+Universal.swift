@@ -189,7 +189,14 @@ extension ConvertSubcommand {
         surgeryOptions.apply(to: &req)
         lamq.apply(to: &req)
         req.expertPack = expertPack
-        req.containerFormat = out.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasSuffix(".bslt") ? .bslt : container
+        let loweredOut = out.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if loweredOut.hasSuffix(".bslt") {
+            req.containerFormat = .bslt
+        } else if loweredOut.hasSuffix(".strata") {
+            req.containerFormat = .strata
+        } else {
+            req.containerFormat = container
+        }
         return req
     }
 

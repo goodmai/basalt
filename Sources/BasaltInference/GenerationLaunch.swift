@@ -66,6 +66,9 @@ struct LookupOptions {
     var maxDraftTokens: Int?
     var wscArchive: (any WSCArchiveLookup)? = nil
     var warmsWSCTier1OnCommit = false
+    var lookupChain = false
+    var draftPolicyMargin: Double = 0.05
+    var draftCostsPath: String? = nil
 
     var requested: Bool { speculative || jumpForward }
 }
@@ -128,6 +131,7 @@ struct LaunchOptions {
     var fusedPrefillD512Plan: FusedPrefillD512Plan? = nil
     var diffusion: BlockDiffusionConfig?
     var ringShards: Int?
+    var loopRequest: LoopedRequestConfig? = nil
     var patchResiduals: [Int: PatchKVLowRankResidual] = [:]
     var coDesignHints: CoDesignModelHints? = nil
     var servedAdapterWeights: (any ModelAdapter)? = nil

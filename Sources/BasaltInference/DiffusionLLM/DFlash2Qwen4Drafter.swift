@@ -5,6 +5,11 @@ import MLXLLM
 import MLXLMCommon
 import MLXNN
 
+public enum DFlashTapStyle: String, Codable, Equatable, Sendable {
+    case output
+    case blockInput = "block-input"
+}
+
 public struct DFlash2Config: Codable, Equatable, Sendable {
     public var hiddenSize: Int
     public var targetHiddenSize: Int
@@ -20,6 +25,16 @@ public struct DFlash2Config: Codable, Equatable, Sendable {
     public var loadTimeQuantBits: Int?
     public var loadTimeQuantGroupSize: Int
     public var poolReleaseInterval: Int
+    public var tapStyle: DFlashTapStyle = .output
+    public var useDynamicConv: Bool = false
+    public var convGroupSize: Int = 16
+    public var causalWithinBlock: Bool = false
+    public var attentionWindow: Int = 2048
+    public var ringSize: Int = 2064
+    public var useCandidateSelector: Bool = false
+    public var selectorRank: Int = 256
+    public var selectorTopK: Int = 16
+    public var selectorVocabSize: Int = 0
 
     public init(
         hiddenSize: Int = 64,
@@ -54,13 +69,16 @@ public struct DFlash2Config: Codable, Equatable, Sendable {
             numAttentionHeads: 16,
             blockSize: 16,
             maskTokenId: 151_669,
-            targetLayerIds: [1, 10, 19, 28, 37]
+            targetLayerIds: [19, 23, 27, 31, 35]
         )
         cfg.numKeyValueHeads = 4
         cfg.intermediateSize = 6144
         cfg.ropeTheta = 10_000_000.0
         cfg.loadTimeQuantBits = 4
         cfg.loadTimeQuantGroupSize = 64
+        cfg.tapStyle = .blockInput
+        cfg.attentionWindow = 2048
+        cfg.ringSize = 2064
         return cfg
     }()
 
@@ -80,6 +98,11 @@ public struct DFlash2Config: Codable, Equatable, Sendable {
         cfg.intermediateSize = intermediateSize
         cfg.rmsNormEps = rmsNormEps
         cfg.ropeTheta = ropeTheta
+        cfg.useDynamicConv = useDynamicConv
+        cfg.convGroupSize = convGroupSize
+        cfg.causalWithinBlock = causalWithinBlock
+        cfg.attentionWindow = attentionWindow
+        cfg.ringSize = ringSize
         return cfg
     }
 }
@@ -92,25 +115,37 @@ public protocol DFlashSharedTargetIO {
 public struct Qwen4SharedTargetIO: DFlashSharedTargetIO {
     private let embedFn: (MLXArray) -> MLXArray
     private let projectFn: (MLXArray) -> MLXArray
+    public let shortlist: DraftShortlistVocabulary?
 
-    public init(_ model: Qwen4Model) {
+    public init(_ model: Qwen4Model, shortlist: DraftShortlistVocabulary? = nil) {
         self.embedFn = { model.model.embedTokens($0) }
         self.projectFn = { model.projectLogits($0) }
+        self.shortlist = shortlist
     }
 
-    public init(_ model: Qwen4ExpModel) {
+    public init(_ model: Qwen4ExpModel, shortlist: DraftShortlistVocabulary? = nil) {
         self.embedFn = { model.model.embedTokens($0) }
         self.projectFn = { model.projectLogits($0) }
+        self.shortlist = shortlist
     }
 
-    public init(embed: @escaping (MLXArray) -> MLXArray, project: @escaping (MLXArray) -> MLXArray) {
+    public init(
+        embed: @escaping (MLXArray) -> MLXArray,
+        project: @escaping (MLXArray) -> MLXArray,
+        shortlist: DraftShortlistVocabulary? = nil
+    ) {
         self.embedFn = embed
         self.projectFn = project
+        self.shortlist = shortlist
     }
 
-    public static func from(model: any LanguageModel) -> Qwen4SharedTargetIO? {
-        if let q4 = model as? Qwen4Model { return Qwen4SharedTargetIO(q4) }
-        if let q4Exp = model as? Qwen4ExpModel { return Qwen4SharedTargetIO(q4Exp) }
+    public func withShortlist(_ shortlist: DraftShortlistVocabulary?) -> Qwen4SharedTargetIO {
+        Qwen4SharedTargetIO(embed: embedFn, project: projectFn, shortlist: shortlist)
+    }
+
+    public static func from(model: any LanguageModel, shortlist: DraftShortlistVocabulary? = nil) -> Qwen4SharedTargetIO? {
+        if let q4 = model as? Qwen4Model { return Qwen4SharedTargetIO(q4, shortlist: shortlist) }
+        if let q4Exp = model as? Qwen4ExpModel { return Qwen4SharedTargetIO(q4Exp, shortlist: shortlist) }
         var foundEmbed: Embedding?
         var foundHead: Linear?
         for (name, module) in model.namedModules() {
@@ -126,34 +161,81 @@ public struct Qwen4SharedTargetIO: DFlashSharedTargetIO {
             project: { hidden in
                 if let foundHead { return foundHead(hidden) }
                 return embed.asLinear(hidden)
-            }
+            },
+            shortlist: shortlist
         )
     }
 
     public func embedTokens(_ tokens: MLXArray) -> MLXArray { embedFn(tokens) }
     public func projectLogits(_ hidden: MLXArray) -> MLXArray { projectFn(hidden) }
+
+    public func projectDraftLogits(_ hidden: MLXArray) -> (logits: MLXArray, shortlistToGlobal: MLXArray?) {
+        if let shortlist {
+            return (shortlist.shortlistLogits(hidden), shortlist.shortlistToGlobalArray)
+        }
+        return (projectFn(hidden), nil)
+    }
 }
 
 public final class DFlash2AuxHiddenProbe: ForwardProbe {
+    public typealias BlockInputTransform = (Int, MLXArray) -> MLXArray
     public let targetLayerIds: [Int]
     public let targetHiddenSize: Int
+    public let tapStyle: DFlashTapStyle
+    public let expectedLoopPasses: Int
+    public let loopCoreRange: Range<Int>?
+    private let blockInputTransform: BlockInputTransform?
     public private(set) var capturedByLayer: [Int: MLXArray] = [:]
     public private(set) var lastResidual: MLXArray?
+    private var visitCounts: [Int: Int] = [:]
     private let targetSet: Set<Int>
 
-    public init(targetLayerIds: [Int], targetHiddenSize: Int = 0) {
+    public init(
+        targetLayerIds: [Int],
+        targetHiddenSize: Int = 0,
+        tapStyle: DFlashTapStyle = .output,
+        expectedLoopPasses: Int = 1,
+        loopCoreRange: Range<Int>? = nil,
+        blockInputTransform: BlockInputTransform? = nil
+    ) {
         self.targetLayerIds = targetLayerIds
         self.targetHiddenSize = max(0, targetHiddenSize)
+        self.tapStyle = tapStyle
+        self.expectedLoopPasses = max(1, expectedLoopPasses)
+        self.loopCoreRange = loopCoreRange
+        self.blockInputTransform = blockInputTransform
         self.targetSet = Set(targetLayerIds)
+    }
+
+    public func blockInput(layer: Int, _ mixed: MLXArray) {
+        guard tapStyle == .blockInput else { return }
+        let req = layer - 1
+        guard targetSet.contains(req) else { return }
+        if shouldGatePass(for: req) { return }
+        capturedByLayer[req] = Self.copyTap(mixed, targetHiddenSize: targetHiddenSize)
     }
 
     public func residual(layer: Int, _ hidden: MLXArray) -> MLXArray {
         let collapsed = Self.collapseToHidden(hidden, targetHiddenSize: targetHiddenSize)
         lastResidual = collapsed
-        if targetSet.contains(layer) {
+        guard targetSet.contains(layer) else { return hidden }
+        visitCounts[layer, default: 0] += 1
+        if shouldGatePass(for: layer) { return hidden }
+        if tapStyle == .blockInput {
+            if capturedByLayer[layer] == nil {
+                let raw = blockInputTransform?(layer + 1, hidden) ?? collapsed
+                capturedByLayer[layer] = Self.copyTap(raw, targetHiddenSize: targetHiddenSize)
+            }
+        } else {
             capturedByLayer[layer] = collapsed
         }
         return hidden
+    }
+
+    private func shouldGatePass(for layer: Int) -> Bool {
+        guard expectedLoopPasses > 1 else { return false }
+        if let loopCoreRange, !loopCoreRange.contains(layer) { return false }
+        return (visitCounts[layer] ?? 0) < expectedLoopPasses
     }
 
     public func attentionWeights(layer _: Int, _: MLXArray) {}
@@ -167,6 +249,11 @@ public final class DFlash2AuxHiddenProbe: ForwardProbe {
         let parts = targetLayerIds.map { capturedByLayer[$0] ?? fallback }
         guard parts.count > 1 else { return parts.first ?? fallback }
         return concatenated(parts, axis: -1)
+    }
+
+    private static func copyTap(_ tensor: MLXArray, targetHiddenSize: Int) -> MLXArray {
+        let collapsed = collapseToHidden(tensor, targetHiddenSize: targetHiddenSize)
+        return DFlash2MetalKernels.tapCopy(src: collapsed) ?? contiguous(collapsed)
     }
 
     private static func collapseToHidden(_ hidden: MLXArray, targetHiddenSize: Int) -> MLXArray {
@@ -189,6 +276,9 @@ public final class DFlash2DraftModel: Module {
     @ModuleInfo(key: "hidden_norm") public var hiddenNorm: RMSNorm
     @ModuleInfo(key: "layers") var layers: [DFlashLayer]
     @ModuleInfo(key: "norm") public var norm: RMSNorm
+    @ModuleInfo(key: "candidate_selector") public var candidateSelector: DFlash2CandidateSelector?
+    package let planCache = DFlash2PerWidthPlanCache()
+    package var mmaPack: DFlash2MMAPack? = nil
 
     public init(_ config: DFlash2Config) {
         self.config = config
@@ -202,6 +292,16 @@ public final class DFlash2DraftModel: Module {
         }
         self._layers.wrappedValue = builtLayers
         self._norm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
+        if config.useCandidateSelector, config.selectorVocabSize > 0 {
+            self._candidateSelector.wrappedValue = DFlash2CandidateSelector(
+                vocabSize: config.selectorVocabSize,
+                hiddenSize: config.hiddenSize,
+                rank: config.selectorRank,
+                topK: config.selectorTopK
+            )
+        } else {
+            self._candidateSelector.wrappedValue = nil
+        }
         super.init()
     }
 
@@ -255,10 +355,7 @@ public final class DFlash2DraftModel: Module {
             queryOffset: queryOffset,
             draftCount: draftCount
         )
-        let logits = targetIO.projectLogits(draftHidden)
-        let greedy = MLX.argMax(logits[0], axis: -1)
-        eval(logits, greedy)
-        return DFlashProposal(tokens: greedy.asArray(Int32.self).map { Int($0) }, logits: logits)
+        return selectProposal(anchor: anchor, draftHidden: draftHidden, targetIO: targetIO)
     }
 }
 
@@ -266,11 +363,18 @@ public struct DFlash2TargetAdapter: DFlashTargetModel {
     public let model: any LanguageModel
     public let hiddenSize: Int
     public let targetLayerIds: [Int]
+    public let tapStyle: DFlashTapStyle
 
-    public init(_ model: any LanguageModel, hiddenSize: Int, targetLayerIds: [Int]) {
+    public init(
+        _ model: any LanguageModel,
+        hiddenSize: Int,
+        targetLayerIds: [Int],
+        tapStyle: DFlashTapStyle = .output
+    ) {
         self.model = model
         self.hiddenSize = max(1, hiddenSize)
         self.targetLayerIds = targetLayerIds.isEmpty ? [0] : targetLayerIds
+        self.tapStyle = tapStyle
     }
 
     public func newCache() throws -> [any KVCache] {
@@ -278,7 +382,7 @@ public struct DFlash2TargetAdapter: DFlashTargetModel {
     }
 
     public func forwardWithHidden(tokens: MLXArray, cache: [any KVCache]?) -> (logits: MLXArray, hiddenStates: MLXArray) {
-        let probe = DFlash2AuxHiddenProbe(targetLayerIds: targetLayerIds, targetHiddenSize: hiddenSize)
+        let probe = makeProbe()
         let output = withForwardProbe(probe) {
             withBasaltForwardProbe(probe) {
                 model(LMInput.Text(tokens: tokens), cache: cache, state: nil)
@@ -290,6 +394,31 @@ public struct DFlash2TargetAdapter: DFlashTargetModel {
             seqLen: tokens.dim(-1)
         )
         return (output.logits, fused)
+    }
+
+    private func makeProbe() -> DFlash2AuxHiddenProbe {
+        guard let qwen4Exp = model as? Qwen4ExpModel else {
+            return DFlash2AuxHiddenProbe(
+                targetLayerIds: targetLayerIds,
+                targetHiddenSize: hiddenSize,
+                tapStyle: tapStyle
+            )
+        }
+        let bridge = qwen4Exp.model.loopBridge
+        let layers = qwen4Exp.model.layers
+        let transform: ((Int, MLXArray) -> MLXArray)? = tapStyle == .blockInput
+            ? { nextLayer, hyper in
+                guard nextLayer >= 0, nextLayer < layers.count else { return hyper }
+                return layers[nextLayer].attnHyperConnection.mixRawInjection(hyper).mixed
+            } : nil
+        return DFlash2AuxHiddenProbe(
+            targetLayerIds: targetLayerIds,
+            targetHiddenSize: hiddenSize,
+            tapStyle: tapStyle,
+            expectedLoopPasses: bridge?.config.numPasses ?? 1,
+            loopCoreRange: bridge.map { $0.config.coreStart ..< $0.config.coreEnd },
+            blockInputTransform: transform
+        )
     }
 
     public func trimCache(_ cache: [any KVCache], count: Int) {
@@ -400,170 +529,5 @@ public enum DFlash2SpeculativeRunner {
             eval(cache.flatMap(\.state) + [nextTensor])
         }
         return request.promptTokens + generated
-    }
-}
-
-extension DFlash2SpeculativeRunner {
-    fileprivate struct SessionState {
-        var cache: [any KVCache]
-        var processor: (any LogitProcessor)?
-        var anchor: Int
-        var generated: [Int]
-        var auxHidden: MLXArray
-        var currentOffset: Int
-        var rounds = 0
-        var drafted = 0
-        var accepted = 0
-        var verified = 0
-        var poolReleases = 0
-    }
-
-    private static func beginSession(
-        target: some DFlashTargetModel,
-        request: Request
-    ) throws -> SessionState {
-        let cache = try request.initialCache ?? target.newCache()
-        let startIdx = min(request.reusedPrefixTokens, max(0, request.promptTokens.count - 1))
-        let suffixTokens = Array(request.promptTokens[startIdx...])
-        let promptTensor = MLXArray(suffixTokens.map { Int32($0) })[.newAxis, 0...]
-        var processor = request.logitProcessor
-        processor?.prompt(MLXArray(request.promptTokens.map { Int32($0) }))
-        let (prefillLogits, prefillHidden) = target.forwardWithHidden(tokens: promptTensor, cache: cache)
-        let firstRow = applyProcessor(prefillLogits[0, -1, 0...].reshaped(1, -1), processor: processor)
-        let firstTensor = MLX.argMax(firstRow[0], axis: -1)
-        eval(cache.flatMap(\.state) + [firstTensor, prefillHidden])
-        let firstToken = Int(firstTensor.item(Int32.self))
-        processor?.didSample(token: MLXArray(Int32(firstToken)))
-        return SessionState(
-            cache: cache,
-            processor: processor,
-            anchor: firstToken,
-            generated: [firstToken],
-            auxHidden: prefillHidden,
-            currentOffset: request.promptTokens.count
-        )
-    }
-
-    private static func stepDraftCycle(
-        target: some DFlashTargetModel,
-        drafter: DFlash2DraftModel,
-        targetIO: some DFlashSharedTargetIO,
-        state: inout SessionState,
-        maxNewTokens: Int,
-        eosTokenId: Int?
-    ) -> Bool {
-        let remaining = maxNewTokens - state.generated.count
-        let blockLen = min(max(1, drafter.config.blockSize), remaining)
-        let proposal = drafter.propose(
-            anchorToken: state.anchor,
-            auxHidden: state.auxHidden,
-            targetIO: targetIO,
-            queryOffset: state.currentOffset,
-            draftCount: blockLen
-        )
-        let fed = [state.anchor] + proposal.tokens
-        let fedTensor = MLXArray(fed.map { Int32($0) })[.newAxis, 0...]
-        let needsSnapshotRollback = state.cache.contains { !$0.isTrimmable || $0.isSnapshotOnly }
-        let checkpoint = needsSnapshotRollback ? state.cache.map { $0.copy() } : nil
-        let (verifyLogits, verifyHidden) = target.forwardWithHidden(tokens: fedTensor, cache: state.cache)
-        let (emitted, accepted, hitEOS) = verifyWithProcessor(
-            draftTokens: proposal.tokens,
-            targetLogits: verifyLogits,
-            processor: &state.processor,
-            remaining: remaining,
-            eosTokenId: eosTokenId
-        )
-        let trimCount = max(0, proposal.tokens.count - accepted)
-        if trimCount > 0 {
-            if let checkpoint {
-                state.cache = checkpoint
-                let committed = Array(fed.prefix(accepted + 1))
-                let replayTensor = MLXArray(committed.map { Int32($0) })[.newAxis, 0...]
-                let (_, replayHidden) = target.forwardWithHidden(tokens: replayTensor, cache: state.cache)
-                state.auxHidden = replayHidden
-            } else {
-                target.trimCache(state.cache, count: trimCount)
-                state.auxHidden = verifyHidden[0..., 0 ... accepted, 0...]
-            }
-        } else {
-            state.auxHidden = verifyHidden[0..., 0 ... accepted, 0...]
-        }
-        eval(state.cache.flatMap { $0.innerState() } + [state.auxHidden])
-        state.currentOffset += accepted + 1
-        state.generated.append(contentsOf: emitted)
-        if let last = emitted.last { state.anchor = last }
-        state.rounds += 1
-        state.drafted += blockLen
-        state.accepted += accepted
-        state.verified += fed.count
-        return hitEOS || state.generated.count >= maxNewTokens
-    }
-}
-
-extension DFlash2SpeculativeRunner {
-    fileprivate static func verifyWithProcessor(
-        draftTokens: [Int],
-        targetLogits: MLXArray,
-        processor: inout (any LogitProcessor)?,
-        remaining: Int,
-        eosTokenId: Int?
-    ) -> (emitted: [Int], accepted: Int, hitEOS: Bool) {
-        let rows = targetLogits.ndim == 3 ? targetLogits[0] : targetLogits
-        let limit = min(draftTokens.count, max(0, rows.dim(0) - 1))
-        var emitted: [Int] = []
-        emitted.reserveCapacity(min(remaining, limit + 1))
-        var accepted = 0
-        for index in 0 ..< limit {
-            guard emitted.count < remaining else { return (emitted, accepted, false) }
-            let row = applyProcessor(rows[index].reshaped(1, -1), processor: processor)
-            let tokenTensor = MLX.argMax(row[0], axis: -1)
-            eval(tokenTensor)
-            let token = Int(tokenTensor.item(Int32.self))
-            processor?.didSample(token: MLXArray(Int32(token)))
-            emitted.append(token)
-            if token == eosTokenId { return (emitted, accepted, true) }
-            if token == draftTokens[index] {
-                accepted += 1
-            } else {
-                return (emitted, accepted, false)
-            }
-        }
-        if accepted == limit, limit < rows.dim(0), emitted.count < remaining {
-            let bonusRow = applyProcessor(rows[limit].reshaped(1, -1), processor: processor)
-            let bonusTensor = MLX.argMax(bonusRow[0], axis: -1)
-            eval(bonusTensor)
-            let bonus = Int(bonusTensor.item(Int32.self))
-            processor?.didSample(token: MLXArray(Int32(bonus)))
-            emitted.append(bonus)
-            if bonus == eosTokenId { return (emitted, accepted, true) }
-        }
-        return (emitted, accepted, false)
-    }
-
-    fileprivate static func applyProcessor(_ logits: MLXArray, processor: (any LogitProcessor)?) -> MLXArray {
-        guard let processor else { return logits }
-        return processor.process(logits: logits)
-    }
-
-    fileprivate static func buildResult(
-        promptTokens: [Int],
-        reused: Int,
-        state: SessionState
-    ) -> DFlash2RunResult {
-        DFlash2RunResult(
-            tokens: promptTokens + state.generated,
-            generatedTokens: state.generated,
-            telemetry: SpeculativeDecodingTelemetry(
-                roundCount: state.rounds,
-                draftTokenCount: state.drafted,
-                acceptedDraftTokenCount: state.accepted,
-                targetModelCallCount: state.rounds,
-                draftModelCallCount: state.rounds,
-                targetVerifiedTokenCount: state.verified,
-                emittedTokenCount: state.generated.count
-            ),
-            poolReleaseCount: state.poolReleases,
-            reusedPrefixTokens: reused
-        )
     }
 }

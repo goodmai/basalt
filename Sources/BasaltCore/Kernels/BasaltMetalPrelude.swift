@@ -109,6 +109,23 @@ public enum BasaltMetalPrelude: Sendable {
         return sections.joined(separator: "\n") + "\n"
     }
 
+    public static func headerAndRecordDump(
+        kernelName: String,
+        features: Feature,
+        source: String,
+        extra: String = "",
+        templateDefines: [String: String] = [:]
+    ) -> String {
+        let built = header(features: features, extra: extra)
+        BasaltMetalMSLDumper.dumpIfConfigured(
+            kernelName: kernelName,
+            header: built,
+            source: source,
+            templateDefines: templateDefines
+        )
+        return built
+    }
+
     public static func deduplicateIncludes(_ source: String) -> String {
         var seenIncludes: Set<String> = []
         var kept: [String] = []

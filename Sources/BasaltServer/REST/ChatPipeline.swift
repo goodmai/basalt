@@ -21,6 +21,7 @@ struct ChatPipeline: Sendable {
         var grammarJumpForward: Bool?
         var antiRepetition = AntiRepetition()
         var seed: UInt64? = nil
+        var logitBias: ValidatedLogitBias? = nil
     }
 
     struct AntiRepetition: Decodable, Sendable {
@@ -69,6 +70,8 @@ struct ChatPipeline: Sendable {
         var latentReasoning: LatentReasoningConfig? = nil
         var maxToolCalls: Int? = nil
         var stopStrings: [String]? = nil
+        var deterministic: Bool? = nil
+        var loopRequest: LoopedRequestConfig? = nil
     }
 
     struct Prepared: Sendable {
@@ -137,7 +140,9 @@ struct ChatPipeline: Sendable {
     static func object(in data: Data) -> [String: Any]? {
         try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     }
+}
 
+extension ChatPipeline {
     func require(_ condition: Bool, _ message: String) throws {
         guard condition else { throw rejection(.badRequest, message) }
     }
@@ -207,6 +212,9 @@ struct ChatPipeline: Sendable {
         built.latentReasoning = input.latentReasoning
         built.maxToolCalls = input.maxToolCalls
         built.stopStrings = input.stopStrings
+        built.logitBias = input.sampling.logitBias
+        built.deterministic = input.deterministic
+        built.loopRequest = input.loopRequest
         built.responseFormat = input.responseFormat
         built.dryMultiplier = input.sampling.antiRepetition.dryMultiplier
         built.dryBase = input.sampling.antiRepetition.dryBase

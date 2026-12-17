@@ -255,13 +255,92 @@ extension MLXInferenceEngine {
             let effective: any MTPDrafterModel = (context.model is Qwen4ExpModel && ExpertStreamingLoader.isStreamingModel(context.model))
                 ? MTPSidecar.capped(found.drafter, maximumBlockSize: 3) : found.drafter
             logger.info("MTP head loaded from \(found.source.path); requests without constraints, lookup or --kv-bits and prompts up to \(Self.mtpPromptLimit) tokens draft with it")
-            if spec.speculativeLookup {
-                logger.warn("--mtp with --speculative-lookup: lookup wins, so the MTP head drafts only for requests that set speculative_lookup to false")
-            }
+            logLookupOverride(spec: spec, logger: logger)
             return ClusteredOutputHeadRuntime.attachIfEnabled(to: effective, target: context.model, spec: spec.clusteredHead, logger: logger)
         } catch {
             logger.warn("--mtp: the MTP head of \(modelPath) did not load (\(error.localizedDescription)); decoding stays plain")
             return nil
+        }
+    }
+
+    private static func logLookupOverride(spec: EngineConfiguration, logger: BasaltLogger) {
+        if spec.speculativeLookup && !spec.lookupChain {
+            logger.warn("--mtp with --speculative-lookup: lookup wins, so the MTP head drafts only for requests that set speculative_lookup to false")
+        } else if spec.lookupChain {
+            logger.info("MTP+suffix lookup chaining enabled (margin=\(spec.draftPolicyMargin))")
+        }
+    }
+}
+
+public struct MTPLookupChainSession: Sendable, Equatable {
+    public private(set) var suffixIndex: TrigramSuffixIndex
+    public private(set) var costPolicy: SpeculativeCostPolicy
+    public let costsURL: URL?
+    public let costKey: String
+
+    public init(
+        margin: Double = 0.05,
+        costsPath: String? = nil,
+        costKey: String = "default",
+        seedTokens: [Int] = [],
+        capacityTokens: Int = 16_384
+    ) {
+        self.suffixIndex = TrigramSuffixIndex(capacityTokens: max(seedTokens.count * 2, capacityTokens))
+        self.costPolicy = SpeculativeCostPolicy.loadConfigured(path: costsPath, margin: margin, key: costKey)
+        self.costPolicy.learning = true
+        self.costsURL = costsPath.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
+        self.costKey = costKey
+        if !seedTokens.isEmpty {
+            self.suffixIndex.append(seedTokens)
+        }
+    }
+
+    public mutating func observeHistory(_ tokens: [Int]) {
+        suffixIndex.append(tokens)
+    }
+
+    public mutating func proposeChainedSuffix(
+        after neuralTokens: [Int],
+        mtpJointProb: Double,
+        contextPosition: Int,
+        maxTotalDraft: Int = SpeculativeCostPolicy.maxT
+    ) -> (chained: [Int], matchLength: Int) {
+        guard !neuralTokens.isEmpty, maxTotalDraft > neuralTokens.count else {
+            return ([], 0)
+        }
+        costPolicy.setContext(position: contextPosition)
+        let maxSuffix = maxTotalDraft - neuralTokens.count
+        let proposal = suffixIndex.proposeAfter(neuralTokens, maxCount: maxSuffix)
+        guard !proposal.tokens.isEmpty else {
+            return ([], proposal.matchLength)
+        }
+        let suffixCount = costPolicy.chain(
+            mtpWidth: neuralTokens.count,
+            mtpJointProb: mtpJointProb,
+            suffixAvailable: proposal.tokens.count,
+            matchLength: proposal.matchLength
+        )
+        return (Array(proposal.tokens.prefix(suffixCount)), proposal.matchLength)
+    }
+
+    public mutating func observeRound(
+        mtpWidth: Int,
+        suffixCount: Int,
+        accepted: Int,
+        matchLength: Int,
+        roundMs: Double,
+        contextPosition: Int
+    ) {
+        costPolicy.setContext(position: contextPosition)
+        costPolicy.observeChain(
+            mtpWidth: mtpWidth,
+            suffixCount: suffixCount,
+            accepted: accepted,
+            matchLength: matchLength,
+            roundMs: roundMs
+        )
+        if let url = costsURL, let file = costPolicy.learner.toCostFile(key: costKey, minN: 3) {
+            try? file.write(to: url)
         }
     }
 }

@@ -90,6 +90,10 @@ extension ExpertReader {
         return coalesced
     }
 
+    static func buildDirectDMARequests(_ requests: Span<Request>) -> [Request] {
+        coalesceContiguous(requests)
+    }
+
     static func buildSpanBatches(_ requests: Span<Request>) -> [SpanBatch] {
         let coalesced = coalesceContiguous(requests)
         guard let first = coalesced.first else { return [] }

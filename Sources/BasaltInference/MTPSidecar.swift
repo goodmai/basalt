@@ -10,6 +10,7 @@ struct MTPPrefix: Sendable {
     private enum CacheKind: Sendable {
         case simple
         case qwen4QSA(compressRatio: Int)
+        case dflashRing(layerCount: Int, ringSize: Int, kvHeads: Int, headDim: Int, hiddenSize: Int, window: Int, floor: Int, offset: Int)
     }
 
     let layers: [[MaterializedArray]]
@@ -18,7 +19,9 @@ struct MTPPrefix: Sendable {
     let carryHidden: MaterializedArray
 
     init?(_ state: MTPDrafterState) {
-        guard let carryHidden = state.carryHidden else { return nil }
+        let hasDFlashRing = state.cache.contains { $0 is DFlashRingKVCache }
+        let rawCarry = state.carryHidden ?? (hasDFlashRing ? MLXArray.zeros([1, 1, 1], dtype: .float16) : nil)
+        guard let carryHidden = rawCarry else { return nil }
         var kinds: [CacheKind] = []
         kinds.reserveCapacity(state.cache.count)
         for layer in state.cache {
@@ -26,6 +29,17 @@ struct MTPPrefix: Sendable {
                 kinds.append(.simple)
             } else if let qsa = layer as? Qwen4QSACache {
                 kinds.append(.qwen4QSA(compressRatio: qsa.compressRatio))
+            } else if let ring = layer as? DFlashRingKVCache {
+                kinds.append(.dflashRing(
+                    layerCount: ring.layerCount,
+                    ringSize: ring.ringSize,
+                    kvHeads: ring.kvHeads,
+                    headDim: ring.headDim,
+                    hiddenSize: ring.hiddenSize,
+                    window: ring.window,
+                    floor: ring.floor,
+                    offset: ring.offset
+                ))
             } else {
                 return nil
             }
@@ -54,6 +68,20 @@ struct MTPPrefix: Sendable {
         var cache: any KVCache = switch kind {
         case .simple: KVCacheSimple()
         case .qwen4QSA(let compressRatio): Qwen4QSACache(compressRatio: compressRatio)
+        case .dflashRing(let layers, let ringSize, let kvHeads, let headDim, let hiddenSize, let window, let floor, let offset):
+            {
+                var cfg = DFlashRingKVCache.Configuration(
+                    layers: layers,
+                    ringSize: ringSize,
+                    kvHeads: kvHeads,
+                    headDim: headDim,
+                    hiddenSize: hiddenSize,
+                    window: window
+                )
+                cfg.floor = floor
+                cfg.offset = offset
+                return DFlashRingKVCache(cfg)
+            }()
         }
         if !state.isEmpty { cache.state = state.map { $0[.ellipsis] } }
         return cache
@@ -348,16 +376,7 @@ extension MTPSidecar {
         guard url.pathExtension.lowercased() == "gguf" else {
             return normalizeMTPWeights(try loadArrays(url: url))
         }
-        let gguf = try GGUFFile(url: url)
-        var out: [String: MLXArray] = [:]
-        out.reserveCapacity(gguf.tensors.count)
-        for tensor in gguf.tensors {
-            let shape = tensor.dims.count == 1 ? [tensor.count] : Array(tensor.dims.reversed())
-            let array = MLXArray(gguf.floats(tensor), shape).asType(.bfloat16)
-            let normalized = normalizedMTPKey(tensor.name) ?? (tensor.name.hasPrefix("mtp.") ? tensor.name : "mtp.\(tensor.name)")
-            out[normalized] = array
-        }
-        return out
+        return try loadQwen4ExpGGUFArrays(url: url)
     }
 
     private static func loadQwen4Exp(
@@ -370,7 +389,8 @@ extension MTPSidecar {
                 "--experimental-mtp-draft-experts: pruned Qwen4Exp MTP router active experts from \(config.numExpertsPerToken) to \(clamped)")
             config.numExpertsPerToken = clamped
         }
-        let model = Qwen4ExpMTPDraftModel(config)
+        let isHyper = Qwen4ExpMTPSidecarNormalizer.isHyperStreamWeights(rawWeights)
+        let model = Qwen4ExpMTPDraftModel(config, isHyper: isHyper)
         let weights = model.sanitize(weights: rawWeights)
         try validateQuantizedWeights(in: model, weights: weights)
         FlintModel.quantizeModulesMatchingPackedWeights(in: model, weights: weights)

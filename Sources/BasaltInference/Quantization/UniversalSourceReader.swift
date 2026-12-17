@@ -34,6 +34,7 @@ package enum UniversalSourceReader {
             let size = (try? FileManager.default.attributesOfItem(atPath: directory.resolvingSymlinksInPath().path)[.size] as? Int64) ?? 0
             return DetectedSourceCheckpoint(format: "gguf", effectiveBPW: 4.5, totalBytes: size, requiresCanonicalDecode: true)
         }
+        if let strata = try detectStrataIfPresent(at: directory) { return strata }
         return try detectBSLTIfPresent(at: directory)
     }
 
@@ -187,28 +188,31 @@ package enum UniversalSourceReader {
     }
 
     static func directoryWeightBytes(_ directory: URL) -> Int64 {
+        let ext = directory.pathExtension.lowercased()
+        if ext == "bslt" || ext == "strata" {
+            return fileSizeBytes(directory)
+        }
+        let primary = sumWeightFiles(in: [directory, directory.appending(component: "transformer"), directory.appending(component: "diffusion_models")])
+        if primary > 0 { return primary }
+        for subName in ["model", "checkpoints"] {
+            let subBytes = sumWeightFiles(in: [directory.appending(component: subName)])
+            if subBytes > 0 { return subBytes }
+        }
+        return 0
+    }
+
+    private static func fileSizeBytes(_ url: URL) -> Int64 {
+        (try? FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)[.size] as? Int64) ?? 0
+    }
+
+    private static func sumWeightFiles(in directories: [URL]) -> Int64 {
         let fm = FileManager.default
-        if directory.pathExtension.lowercased() == "bslt" {
-            let path = directory.resolvingSymlinksInPath().path
-            return (try? fm.attributesOfItem(atPath: path)[.size] as? Int64) ?? 0
-        }
+        let exts = [".safetensors", ".gguf", ".bslt", ".strata"]
         var total: Int64 = 0
-        for sub in [directory, directory.appending(component: "transformer"), directory.appending(component: "diffusion_models")] {
+        for sub in directories {
             guard let names = try? fm.contentsOfDirectory(atPath: sub.path) else { continue }
-            for name in names where name.hasSuffix(".safetensors") || name.hasSuffix(".gguf") || name.hasSuffix(".bslt") {
-                let path = sub.appending(component: name).resolvingSymlinksInPath().path
-                total += (try? fm.attributesOfItem(atPath: path)[.size] as? Int64) ?? 0
-            }
-        }
-        if total == 0 {
-            for subName in ["model", "checkpoints"] {
-                let subDir = directory.appending(component: subName)
-                guard let names = try? fm.contentsOfDirectory(atPath: subDir.path) else { continue }
-                for name in names where name.hasSuffix(".safetensors") || name.hasSuffix(".gguf") || name.hasSuffix(".bslt") {
-                    let path = subDir.appending(component: name).resolvingSymlinksInPath().path
-                    total += (try? fm.attributesOfItem(atPath: path)[.size] as? Int64) ?? 0
-                }
-                if total > 0 { break }
+            for name in names where exts.contains(where: { name.hasSuffix($0) }) {
+                total += fileSizeBytes(sub.appending(component: name))
             }
         }
         return total
@@ -261,6 +265,7 @@ extension UniversalSourceReader {
             return try await UzuCheckpointReader.exportCanonicalDense(from: source, to: output, dtype: dtype, onStep: onStep)
         }
         if detected.format.hasPrefix("bslt:") { return try await exportBSLTDense(from: source, to: output, dtype: dtype, onStep: onStep) }
+        if detected.format.hasPrefix("strata:") { return try await exportStrataDense(from: source, to: output, dtype: dtype, onStep: onStep) }
         if detected.format.hasPrefix("lamq:") { return try LAMQUniversalConverter.exportCanonicalDense(from: source, to: output, dtype: dtype, onStep: onStep) }
         if detected.format.hasPrefix("modelopt:") {
             return try await exportModelOptDense(from: source, to: output, dtype: dtype, onStep: onStep)
@@ -416,7 +421,8 @@ extension UniversalSourceReader {
                   !lower.hasSuffix(".safetensors"),
                   !lower.hasSuffix(".safetensors.index.json"),
                   !lower.hasSuffix(".gguf"),
-                  !lower.hasSuffix(".bslt") else { continue }
+                  !lower.hasSuffix(".bslt"),
+                  !lower.hasSuffix(".strata") else { continue }
             let file = source.appending(component: name).resolvingSymlinksInPath()
             guard (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
             try fm.copyItem(at: file, to: output.appending(component: name))

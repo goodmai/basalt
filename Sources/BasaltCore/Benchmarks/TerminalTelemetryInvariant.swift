@@ -297,3 +297,48 @@ extension TerminalTelemetryInvariant {
         }
     }
 }
+
+public struct StandardBenchmarkTiming: Sendable, Codable, Equatable {
+    public let prefillTPS: Double
+    public let decodeTPS: Double
+    public let firstAnswerSeconds: Double
+    public let reasoningTokens: Int
+    public let decodeTokens: Int
+
+    public init(
+        prefillTPS: Double,
+        decodeTPS: Double,
+        firstAnswerSeconds: Double,
+        reasoningTokens: Int,
+        decodeTokens: Int
+    ) {
+        self.prefillTPS = prefillTPS
+        self.decodeTPS = decodeTPS
+        self.firstAnswerSeconds = firstAnswerSeconds
+        self.reasoningTokens = reasoningTokens
+        self.decodeTokens = decodeTokens
+    }
+}
+
+extension TerminalTelemetryInvariant {
+    public static func timingViolations(
+        timing: StandardBenchmarkTiming,
+        completionTokens: Int,
+        prefillSeconds: Double
+    ) -> [String] {
+        var issues: [String] = []
+        if !timing.firstAnswerSeconds.isFinite || timing.firstAnswerSeconds < prefillSeconds {
+            issues.append("first_answer_s (\(timing.firstAnswerSeconds)) must be finite and >= prefill_s (\(prefillSeconds))")
+        }
+        if timing.decodeTokens < 0 || timing.decodeTokens > completionTokens {
+            issues.append("decode_tokens (\(timing.decodeTokens)) must be in 0...\(completionTokens)")
+        }
+        if timing.reasoningTokens < 0 || timing.reasoningTokens > completionTokens {
+            issues.append("reasoning_tokens (\(timing.reasoningTokens)) must be in 0...\(completionTokens)")
+        }
+        if timing.decodeTokens > 0 && (!timing.decodeTPS.isFinite || timing.decodeTPS <= 0) {
+            issues.append("decode_tps (\(timing.decodeTPS)) must be positive when decode_tokens > 0")
+        }
+        return issues
+    }
+}

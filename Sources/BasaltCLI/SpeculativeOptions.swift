@@ -76,10 +76,24 @@ struct SpeculativeOptions: ParsableArguments {
     )
     var grammarJumpForward = false
 
+    @Option(
+        name: .customLong("mtp-draft-vocab"),
+        help: "Path to a sorted uint32 binary draft shortlist vocabulary (.bin) for DFlash 2 and Qwen4 MTP"
+    )
+    var mtpDraftVocab: String?
+
+    @Option(
+        name: .customLong("draft-conf"),
+        help: "Minimum softmax confidence threshold (min_p) for early MTP draft cutoff (0.0...1.0)"
+    )
+    var draftConf: Float?
+
+    @OptionGroup
+    var draftPolicy: DraftPolicyOptions
+
     func validate() throws {
-        if let experts = mtpDraftExperts, experts < 1 {
-            throw ValidationError("--experimental-mtp-draft-experts must be at least 1")
-        }
+        try validateDraftOptions()
+        try draftPolicy.validate()
         if noSpeculative && (mtp || speculativeLookup || speculativeRecycling) {
             throw ValidationError("--no-speculative cannot be combined with --mtp, --speculative-lookup or --speculative-recycling")
         }
@@ -91,6 +105,15 @@ struct SpeculativeOptions: ParsableArguments {
         }
         if speculative == .off && (mtp || speculativeLookup || speculativeRecycling) {
             throw ValidationError("--speculative off cannot be combined with --mtp, --speculative-lookup or --speculative-recycling")
+        }
+    }
+
+    private func validateDraftOptions() throws {
+        if let experts = mtpDraftExperts, experts < 1 {
+            throw ValidationError("--experimental-mtp-draft-experts must be at least 1")
+        }
+        if let conf = draftConf, !conf.isFinite || !(0.0 ... 1.0).contains(conf) {
+            throw ValidationError("--draft-conf must be between 0.0 and 1.0")
         }
     }
 
@@ -113,5 +136,10 @@ struct SpeculativeOptions: ParsableArguments {
         configuration.mtpDraftExperts = mtpDraftExperts
         configuration.mtpModel = mtpModel
         configuration.grammarJumpForward = grammarJumpForward
+        configuration.mtpDraftVocabPath = mtpDraftVocab
+        if let draftConf {
+            configuration.mtpDraftMinP = draftConf
+        }
+        draftPolicy.configure(&configuration)
     }
 }

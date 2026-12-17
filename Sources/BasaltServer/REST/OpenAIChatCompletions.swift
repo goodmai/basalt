@@ -26,10 +26,11 @@ extension OpenAIController {
             let controlTokenPolicy = try pipeline.parsed { () throws(BasaltError) in
                 try ControlTokenPolicy.parseREST(user: dto.controlTokensPolicy, system: dto.systemControlTokensPolicy)
             }
+            let (sampling, loopRequest) = try pipeline.samplingAndLoop(from: dto, anti: anti, in: buffer)
             let model = dto.model ?? modelId
             let prepared = try pipeline.prepare(ChatPipeline.Input(
                 chat: chat, maxTokens: dto.maxTokens,
-                sampling: dto.sampling(anti),
+                sampling: sampling,
                 reasoningEffort: dto.reasoningEffort, tools: tools, thinkingBudget: dto.thinkingBudget,
                 responseFormat: format, model: dto.model, stream: stream,
                 enableThinking: dto.thinkingSwitch, reservesThinking: true,
@@ -38,7 +39,8 @@ extension OpenAIController {
                 controlTokenPolicy: controlTokenPolicy,
                 latentReasoning: dto.latentReasoning,
                 maxToolCalls: controls.maxToolCalls,
-                stopStrings: controls.stopStrings), headers: request.headers)
+                stopStrings: controls.stopStrings,
+                loopRequest: loopRequest), headers: request.headers)
             if anti.xrayTrace == true, !stream {
                 if request.headers[APIKeyAuthenticator<BasicRequestContext>.budgetKeyHeader] != nil {
                     throw pipeline.rejection(.forbidden, "Forbidden: virtual keys cannot request xray_trace attribution.")

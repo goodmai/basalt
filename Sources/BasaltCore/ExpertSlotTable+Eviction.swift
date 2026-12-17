@@ -5,6 +5,25 @@ extension ExpertSlotTable {
         slotOf[expert] != nil
     }
 
+    public func totalUseCount(of expert: Int) -> Int {
+        totalCounts[expert] ?? 0
+    }
+
+    @discardableResult
+    public mutating func remove(_ expert: Int) -> Int? {
+        guard let slot = slotOf.removeValue(forKey: expert) else { return nil }
+        expertIn[slot] = nil
+        lastUse[slot] = -1
+        lastDemandStep[slot] = -Self.prefetchProtectStepsValue
+        insertOrder[slot] = -1
+        slotHits[slot] = 0
+        sieveVisited[slot] = false
+        prefetched.remove(expert)
+        speculative.remove(expert)
+        mutationVersion &+= 1
+        return slot
+    }
+
     public func isSpeculative(_ expert: Int) -> Bool {
         speculative.contains(expert)
     }
@@ -22,6 +41,10 @@ extension ExpertSlotTable {
             return slot
         }
         guard capacity > 0 else { return nil }
+        if let state = coreState,
+           let coreVictim = selectCoreAwareVictim(excluding: pinned, protectRecent: protectRecent, state: state) {
+            return coreVictim
+        }
         if evictionPolicy == .sieve {
             return selectSieveVictim(excluding: pinned, protectRecent: protectRecent)
         }
@@ -38,7 +61,7 @@ extension ExpertSlotTable {
         return bestSlot
     }
 
-    private func isBlocked(expert: Int, slot: Int, pinned: Set<Int>, protectRecent: Bool) -> Bool {
+    func isBlocked(expert: Int, slot: Int, pinned: Set<Int>, protectRecent: Bool) -> Bool {
         if pinned.contains(expert) { return true }
         guard protectRecent else { return false }
         return !speculative.contains(expert) && demandSteps - lastDemandStep[slot] < Self.prefetchProtectStepsValue

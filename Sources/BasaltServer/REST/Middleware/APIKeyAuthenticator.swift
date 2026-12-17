@@ -8,9 +8,11 @@ public struct APIKeyAuthenticator<Context: RequestContext>: RouterMiddleware {
     public let apiKey: String
     public let virtualKeys: [VirtualKey]
     public let strictHealthOnly: Bool
+    public let telemetryKey: String?
     static var budgetKeyHeader: HTTPField.Name { HTTPField.Name("x-basalt-budget-key")! }
     static var rateKeyHeader: HTTPField.Name { HTTPField.Name("x-basalt-rate-key")! }
     private let virtualKeyDigests: [(digest: SHA256.Digest, id: String)]
+    private let telemetryKeyDigest: SHA256.Digest?
 
     public static var healthOnlyPaths: Set<String> {
         ["/api/v1/health", "/v1/health/live", "/v1/health/ready"]
@@ -21,12 +23,20 @@ public struct APIKeyAuthenticator<Context: RequestContext>: RouterMiddleware {
     }
     private let apiKeyDigest: SHA256.Digest
 
-    public init(apiKey: String, virtualKeys: [VirtualKey] = [], strictHealthOnly: Bool = false) {
+    public init(
+        apiKey: String,
+        virtualKeys: [VirtualKey] = [],
+        strictHealthOnly: Bool = false,
+        telemetryKey: String? = nil
+    ) {
         self.apiKey = apiKey
         self.virtualKeys = virtualKeys
         self.strictHealthOnly = strictHealthOnly
+        let trimmedTelemetry = telemetryKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.telemetryKey = (trimmedTelemetry?.isEmpty == false) ? trimmedTelemetry : nil
         self.apiKeyDigest = SHA256.hash(data: Data(apiKey.utf8))
         self.virtualKeyDigests = virtualKeys.map { (SHA256.hash(data: Data($0.key.utf8)), $0.id) }
+        self.telemetryKeyDigest = self.telemetryKey.map { SHA256.hash(data: Data($0.utf8)) }
     }
 
     static func normalizedPath(_ path: String) -> String {
@@ -107,11 +117,19 @@ public struct APIKeyAuthenticator<Context: RequestContext>: RouterMiddleware {
         }
     }
 
-    /// Compares SHA-256 digests with a full XOR fold, so the time spent does not depend
-    /// on how many leading bytes of the candidate match the key.
     func matches(_ candidate: String) -> Bool {
         let digest = SHA256.hash(data: Data(candidate.utf8))
         return zip(digest, apiKeyDigest).reduce(UInt8(0)) { $0 | ($1.0 ^ $1.1) } == 0
+    }
+
+    func matchesTelemetryKey(_ candidate: String) -> Bool {
+        guard let telemetryKeyDigest else { return false }
+        let digest = SHA256.hash(data: Data(candidate.utf8))
+        return zip(digest, telemetryKeyDigest).reduce(UInt8(0)) { $0 | ($1.0 ^ $1.1) } == 0
+    }
+
+    static func isTelemetryReadRequest(_ request: Request) -> Bool {
+        request.method == .get && normalizedPath(request.uri.path) == "/v1/telemetry"
     }
 
     public func handle(
@@ -148,6 +166,16 @@ public struct APIKeyAuthenticator<Context: RequestContext>: RouterMiddleware {
                     )
                 }
                 return try await next(Self.request(request, budgetKey: id, rateKey: "vk:\(id)"), context)
+            }
+            if matchesTelemetryKey(candidate) {
+                guard Self.isTelemetryReadRequest(request) else {
+                    return ProviderErrorResponse.response(
+                        status: .forbidden,
+                        message: "Forbidden: telemetry keys are read-only for GET /v1/telemetry.",
+                        path: request.uri.path
+                    )
+                }
+                return try await next(Self.request(request, budgetKey: nil, rateKey: "telemetry"), context)
             }
         }
 

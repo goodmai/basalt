@@ -57,10 +57,7 @@ private enum Wave4TestFixtures {
         )
         return Qwen4LoopBridge(
             config: cfg,
-            normSWeight: normS,
-            normAWeight: normA,
-            entryAT: entryAT,
-            entryBT: entryBT,
+            entry: .init(normSWeight: normS, normAWeight: normA, entryAT: entryAT, entryBT: entryBT),
             workspacePasses: wsPasses,
             mixers: [spec.coreStart: mixer]
         )

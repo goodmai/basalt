@@ -126,12 +126,16 @@ typealias BatchDelivery = (id: Int, token: Int, finished: Bool)
 final class BatchCore {
     let decoder: BatchedDecoder
     let model: any LanguageModel
-    private var rows: [BatchRow] = []
+    var rows: [BatchRow] = []
     private var typedLayers: [BatchedLayer] = []
-    private var layers: [KVCache] = []
-    private var pending: MLXArray?
-    private var steps = 0
+    var layers: [KVCache] = []
+    var pending: MLXArray?
+    var steps = 0
     private var cachedRoutePaged: Bool?
+    var handoffState = SoloBatchHandoffState()
+    var retainedSlots: [RetainedSlotState] = []
+    var mtpRotation = BatchMTPRotationWindow()
+    var mtpSlots: [Int: BatchMTPSlotState] = [:]
 
     init(model: any LanguageModel, slots: Int) {
         self.model = model
@@ -175,7 +179,7 @@ final class BatchCore {
         return zip(rows, tokens).map { ($0.id, $1, $0.deliver($1)) }
     }
 
-    private func forwardStep(_ tokens: MLXArray, probe: (any ForwardProbe)?) -> MLXArray {
+    func forwardStep(_ tokens: MLXArray, probe: (any ForwardProbe)?) -> MLXArray {
         guard let probe else {
             return model(tokens, cache: layers)
         }

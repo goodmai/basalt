@@ -246,6 +246,7 @@
 "Container Format" = "Container Format";
 "Safetensors" = "Safetensors";
 "BSLT (.bslt)" = "BSLT (.bslt)";
+"Strata (.strata)" = "Strata (.strata)";
 "MACaQ (Hadamard + Flip)" = "MACaQ (Hadamard + Flip)";
 "MACaQ Learned Levels (16-LUT)" = "MACaQ Learned Levels (16-LUT)";
 "MACaQ Vector Codebook (4D VQ)" = "MACaQ Vector Codebook (4D VQ)";
@@ -260,6 +261,8 @@
 "QTIP Trellis" = "QTIP Trellis";
 "QTIP Mixed Budget" = "QTIP Mixed Budget";
 "GSQ-RCO Mixed" = "GSQ-RCO Mixed";
+"Strata S_K (Mixed-Rate + FWHT-128)" = "Strata S_K (Mixed-Rate + FWHT-128)";
+"Packs MoE weights into mixed-rate S1.5..S8_K superblocks (FWHT-128 rotated domain + FP16 S_xd)." = "Packs MoE weights into mixed-rate S1.5..S8_K superblocks (FWHT-128 rotated domain + FP16 S_xd).";
 "GGUF Q2_0 (64-Block 2-Bit)" = "GGUF Q2_0 (64-Block 2-Bit)";
 "Packs Linear and SwitchLinear weights into 64-element GGUF Q2_0 blocks (2.25 bpw) for native Metal kernels." = "Packs Linear and SwitchLinear weights into 64-element GGUF Q2_0 blocks (2.25 bpw) for native Metal kernels.";
 "D4S4 Lattice (2.1 bpw)" = "D4S4 Lattice (2.1 bpw)";

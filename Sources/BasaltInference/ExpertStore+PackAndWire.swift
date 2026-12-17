@@ -243,15 +243,23 @@ extension ContiguousExpertPack {
     }
 }
 
+struct DirectPackBatchSpec {
+    let group: Int
+    let experts: [Int]
+    let slotsByModule: [Int: [Int]]
+    let targets: [PackFieldTarget]
+}
+
 final class PackPrefetchFlight {
     let group: Int
     let payloadBytes: Int
     let experts: [Int]
     let slotsByModule: [Int: [Int]]
-    private let buffer: UnsafeMutableRawPointer
+    private let buffer: UnsafeMutableRawPointer?
     private var inFlight: ExpertReader.InFlight?
     private let targets: [PackFieldTarget]
     private let validRecords: [Bool]
+    private var directMetalFlight: MetalIOBatchFlight?
 
     init(
         pack: ContiguousExpertPack,
@@ -284,16 +292,81 @@ final class PackPrefetchFlight {
                 descriptor: fd,
                 offset: range.lowerBound,
                 destination: ptr + idx * payloadBytes,
-                count: payloadBytes
+                count: payloadBytes,
+                fileURL: pack.url
             ))
         }
         self.validRecords = valid
+        self.directMetalFlight = nil
         self.inFlight = reqs.isEmpty ? nil : ExpertReader.InFlight(reqs)
     }
 
+    init(
+        pack: ContiguousExpertPack,
+        spec: DirectPackBatchSpec,
+        directModules: borrowing UniqueArray<ModuleSlots>,
+        batchMode: MetalIOBatchMode
+    ) {
+        self.group = spec.group
+        self.payloadBytes = pack.payloadBytes(forGroup: spec.group)
+        self.experts = spec.experts
+        self.slotsByModule = spec.slotsByModule
+        self.targets = spec.targets
+        var directReqs: [ExpertReader.Request] = []
+        let fd = pack.handle.fileDescriptor
+        for (idx, expert) in spec.experts.enumerated() {
+            guard let range = pack.payloadRange(layer: spec.group, expert: expert) else { continue }
+            for target in spec.targets {
+                guard let slotList = spec.slotsByModule[target.module], idx < slotList.count else { continue }
+                let slot = slotList[idx]
+                guard slot >= 0, target.bufferIndex < directModules[target.module].buffers.count else { continue }
+                let dst = directModules[target.module].buffers[target.bufferIndex].destination(slot: slot)
+                directReqs.append(ExpertReader.Request(
+                    descriptor: fd,
+                    offset: range.lowerBound + Int64(target.field.byteOffset),
+                    destination: dst,
+                    count: target.field.byteCount,
+                    fileURL: pack.url
+                ))
+            }
+        }
+        if let flight = MetalIOBatchQueue.shared.submitAsync(directReqs, mode: batchMode) {
+            self.buffer = nil
+            self.validRecords = []
+            self.inFlight = nil
+            self.directMetalFlight = flight
+            return
+        }
+        self.buffer = nil
+        self.validRecords = []
+        self.directMetalFlight = nil
+        self.inFlight = directReqs.isEmpty ? nil : ExpertReader.InFlight(directReqs)
+    }
+
     func finish(into modules: inout UniqueArray<ModuleSlots>, layouts: [ExpertLayout]) -> ByteCount {
+        if let directMetalFlight {
+            self.directMetalFlight = nil
+            do {
+                try directMetalFlight.waitAndVerify()
+            } catch {
+                preconditionFailure("pack prefetch Metal IO failed: \(error.localizedDescription)")
+            }
+            for target in targets {
+                guard let slotList = slotsByModule[target.module],
+                      let expertScales = modules[target.module].expertGlobalScales
+                else { continue }
+                for (idx, expert) in experts.enumerated() where idx < slotList.count {
+                    let slot = slotList[idx]
+                    if slot >= 0, slot < modules[target.module].slotGlobalScales.count {
+                        modules[target.module].slotGlobalScales[slot] = expertScales[expert]
+                    }
+                }
+            }
+            return ByteCount(directMetalFlight.byteCount)
+        }
         guard let active = inFlight.take() else { return .zero }
         active.finish()
+        guard let buffer else { return .zero }
         var copied: Int64 = 0
         for (idx, expert) in experts.enumerated() {
             guard validRecords[idx] else { continue }
@@ -318,8 +391,9 @@ final class PackPrefetchFlight {
     }
 
     deinit {
+        directMetalFlight?.cancel()
         inFlight.take()?.finish()
-        buffer.deallocate()
+        buffer?.deallocate()
     }
 }
 

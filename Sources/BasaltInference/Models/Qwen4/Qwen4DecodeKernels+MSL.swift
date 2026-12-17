@@ -1,5 +1,43 @@
 import MLX
 
+public enum ModelGeometryMSLPrelude {
+    public static func macros(
+        for configuration: Qwen4Configuration,
+        defaults: Qwen4ModelGeometry = .flashNext
+    ) -> String {
+        macros(for: Qwen4ModelGeometry(configuration: configuration), defaults: defaults)
+    }
+
+    public static func macros(
+        for geometry: Qwen4ModelGeometry,
+        defaults: Qwen4ModelGeometry = .flashNext
+    ) -> String {
+        var lines: [String] = []
+        func emit(_ name: String, _ value: Int, _ defaultValue: Int) {
+            if value != defaultValue {
+                lines.append("#define \(name) \(value)")
+            }
+        }
+        emit("GEO_N", geometry.hiddenSize, defaults.hiddenSize)
+        emit("GEO_HC", geometry.hcCount, defaults.hcCount)
+        emit("GEO_LR", geometry.hcLowrank, defaults.hcLowrank)
+        emit("GEO_NFF", geometry.moeIntermediateSize, defaults.moeIntermediateSize)
+        emit("GEO_TOPK", geometry.numExpertsPerToken, defaults.numExpertsPerToken)
+        emit("GEO_NEXP", geometry.numExperts, defaults.numExperts)
+        emit("GEO_NL", geometry.numHiddenLayers, defaults.numHiddenLayers)
+        emit("GEO_QH", geometry.numAttentionHeads, defaults.numAttentionHeads)
+        emit("GEO_QKV", geometry.numKeyValueHeads, defaults.numKeyValueHeads)
+        emit("GEO_QD", geometry.headDim, defaults.headDim)
+        emit("GEO_BUD", geometry.selectionBudgetCells, defaults.selectionBudgetCells)
+        emit("GEO_NJ", geometry.hiddenSize / 256, defaults.hiddenSize / 256)
+        emit("GEO_GRU_NU", (geometry.hcLowrank / 32 + 3) / 4, (defaults.hcLowrank / 32 + 3) / 4)
+        emit("GEO_CONV", geometry.ssmConvChannels, defaults.ssmConvChannels)
+        emit("GEO_ZV", geometry.ssmValueDim, defaults.ssmValueDim)
+        emit("GEO_GDN_FUSED", geometry.gdnFusedRows, defaults.gdnFusedRows)
+        return lines.isEmpty ? "" : lines.joined(separator: "\n") + "\n"
+    }
+}
+
 enum Qwen4DecodeKernelMSL {
     static let header = """
         #include <metal_simdgroup>
@@ -140,11 +178,14 @@ enum Qwen4DecodeKernelMSL {
 
     static let siluWHTQMV4512Source = """
         const int N = int(w_shape[0]);
+        const int K = int(x_gate_shape[0]);
+        const int BLKS = K >> 6;
+        const int ROW_U4 = K >> 3;
         const int tid = int(thread_index_in_threadgroup);
         const int sg = int(simdgroup_index_in_threadgroup);
         const int lane = int(thread_index_in_simdgroup);
-        threadgroup float tg_x[512];
-        for (int blk = sg; blk < 8; blk += 4) {
+        threadgroup float tg_x[1024];
+        for (int blk = sg; blk < BLKS; blk += 4) {
             const int c0 = blk * 64 + lane;
             const int c1 = c0 + 32;
             const float g0 = float(x_gate[c0]), g1 = float(x_gate[c1]);
@@ -156,34 +197,40 @@ enum Qwen4DecodeKernelMSL {
             tg_x[c1] = float(static_cast<T>((a0 - a1) * 0.125f));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const int sub = lane & 7;
         const int row = int(threadgroup_position_in_grid.y) * 16 + (tid >> 3);
         if (row >= N) { return; }
-        const device uint4* wRow = reinterpret_cast<const device uint4*>(w + size_t(row) * size_t(64));
-        const int kOff = sub * 64;
-        float xsum = 0.0f;
-        const float dq = q4d_dot32_u4_tg(
-                               load_cache_control<CachePolicy::BypassL1L2>(wRow + sub * 2),
-                               tg_x + kOff,
-                               xsum
-                           )
-                       + q4d_dot32_u4_tg(
-                               load_cache_control<CachePolicy::BypassL1L2>(wRow + sub * 2 + 1),
-                               tg_x + kOff + 32,
-                               xsum
-                           );
-        const size_t sgOff = size_t(row) * size_t(8) + size_t(sub);
-        const float part = fma(
-            dq,
-            float(load_cache_control<CachePolicy::BypassL1>(scales + sgOff)),
-            xsum * float(load_cache_control<CachePolicy::BypassL1>(biases + sgOff))
-        );
+        const device uint4* wRow = reinterpret_cast<const device uint4*>(w + size_t(row) * size_t(ROW_U4));
+        const int sub = lane & 7;
+        float part = 0.0f;
+        for (int g = sub; g < BLKS; g += 8) {
+            const int kOff = g * 64;
+            float xsum = 0.0f;
+            const float dq = q4d_dot32_u4_tg(
+                                   load_cache_control<CachePolicy::BypassL1L2>(wRow + g * 2),
+                                   tg_x + kOff,
+                                   xsum
+                               )
+                           + q4d_dot32_u4_tg(
+                                   load_cache_control<CachePolicy::BypassL1L2>(wRow + g * 2 + 1),
+                                   tg_x + kOff + 32,
+                                   xsum
+                               );
+            const size_t sgOff = size_t(row) * size_t(BLKS) + size_t(g);
+            part += fma(
+                dq,
+                float(load_cache_control<CachePolicy::BypassL1>(scales + sgOff)),
+                xsum * float(load_cache_control<CachePolicy::BypassL1>(biases + sgOff))
+            );
+        }
         const float total = q4d_sum8_sub(part);
         if (sub == 0) { out[row] = static_cast<T>(total); }
         """
 
     static let moeDownQ3ReduceSource = """
         const int TOPK = int(x_gate_shape[0]);
+        const int K = int(x_gate_shape[1]);
+        const int BLKS = K >> 6;
+        const int ROW_Q3 = (K * 3) >> 5;
         const int E = int(w_shape[0]);
         const int N = int(w_shape[1]);
         const int E_PRE = PER_EXPERT_PRE ? int(pre_scale_shape[0]) : 1;
@@ -193,15 +240,15 @@ enum Qwen4DecodeKernelMSL {
         const int sub = lane & 7;
         const int row = int(threadgroup_position_in_grid.y) * 16 + (tid >> 3);
         const bool active = row < N;
-        threadgroup float tg_x[512];
+        threadgroup float tg_x[1024];
         float outAcc = 0.0f;
         for (int t = 0; t < TOPK; ++t) {
             const int64_t slotE = int64_t(slot_idx[t]);
             const int64_t preE = int64_t(pre_idx[t]);
             const bool validPre = !PER_EXPERT_PRE || (preE >= 0 && preE < int64_t(E_PRE));
-            const size_t preBase = (PER_EXPERT_PRE && validPre) ? (size_t(preE) * size_t(512)) : size_t(0);
-            const size_t inBase = size_t(t) * size_t(512);
-            for (int blk = sg; blk < 8; blk += 4) {
+            const size_t preBase = (PER_EXPERT_PRE && validPre) ? (size_t(preE) * size_t(K)) : size_t(0);
+            const size_t inBase = size_t(t) * size_t(K);
+            for (int blk = sg; blk < BLKS; blk += 4) {
                 const int c0 = blk * 64 + lane;
                 const int c1 = c0 + 32;
                 float r0 = 0.0f, r1 = 0.0f;
@@ -221,29 +268,32 @@ enum Qwen4DecodeKernelMSL {
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (active && slotE >= 0 && slotE < int64_t(E) && validPre) {
                 const size_t rIdx = size_t(slotE) * size_t(N) + size_t(row);
-                const device uint* wPtr = w + rIdx * size_t(48) + size_t(sub * 6);
-                const int kOff = sub * 64;
-                float xsum = 0.0f;
-                const float dq = q4d_dot32_q3_tg(
-                                       load_cache_control<CachePolicy::BypassL1L2>(wPtr + 0),
-                                       load_cache_control<CachePolicy::BypassL1L2>(wPtr + 1),
-                                       load_cache_control<CachePolicy::BypassL1L2>(wPtr + 2),
-                                       tg_x + kOff,
-                                       xsum
-                                   )
-                               + q4d_dot32_q3_tg(
-                                       load_cache_control<CachePolicy::BypassL1L2>(wPtr + 3),
-                                       load_cache_control<CachePolicy::BypassL1L2>(wPtr + 4),
-                                       load_cache_control<CachePolicy::BypassL1L2>(wPtr + 5),
-                                       tg_x + kOff + 32,
-                                       xsum
-                                   );
-                const size_t sgOff = rIdx * size_t(8) + size_t(sub);
-                const float part = fma(
-                    dq,
-                    float(load_cache_control<CachePolicy::BypassL1>(scales + sgOff)),
-                    xsum * float(load_cache_control<CachePolicy::BypassL1>(biases + sgOff))
-                );
+                float part = 0.0f;
+                for (int g = sub; g < BLKS; g += 8) {
+                    const device uint* wPtr = w + rIdx * size_t(ROW_Q3) + size_t(g * 6);
+                    const int kOff = g * 64;
+                    float xsum = 0.0f;
+                    const float dq = q4d_dot32_q3_tg(
+                                           load_cache_control<CachePolicy::BypassL1L2>(wPtr + 0),
+                                           load_cache_control<CachePolicy::BypassL1L2>(wPtr + 1),
+                                           load_cache_control<CachePolicy::BypassL1L2>(wPtr + 2),
+                                           tg_x + kOff,
+                                           xsum
+                                       )
+                                   + q4d_dot32_q3_tg(
+                                           load_cache_control<CachePolicy::BypassL1L2>(wPtr + 3),
+                                           load_cache_control<CachePolicy::BypassL1L2>(wPtr + 4),
+                                           load_cache_control<CachePolicy::BypassL1L2>(wPtr + 5),
+                                           tg_x + kOff + 32,
+                                           xsum
+                                       );
+                    const size_t sgOff = rIdx * size_t(BLKS) + size_t(g);
+                    part += fma(
+                        dq,
+                        float(load_cache_control<CachePolicy::BypassL1>(scales + sgOff)),
+                        xsum * float(load_cache_control<CachePolicy::BypassL1>(biases + sgOff))
+                    );
+                }
                 const float dotVal = q4d_sum8_sub(part);
                 if (sub == 0) {
                     outAcc = fma(float(static_cast<T>(dotVal)), float(router_w[t]), outAcc);

@@ -23,6 +23,7 @@ public protocol InferenceEngine: AudioTranscriber {
     func persistExpertProfile() async
     func shutdownDistributedRing() async
     func apply(_ directive: MemoryDirective) async -> MemoryLimits?
+    func adjustElasticVRAM(reserveMiB: Int?, freeMemoryBytes: Int64) async throws(BasaltError) -> ElasticVRAMStatus?
     func pace(with pacer: PrefillPacer) async
     var adapterNames: [String] { get async }
     var activeAdapter: String? { get async }
@@ -57,6 +58,7 @@ extension InferenceEngine {
     public func persistExpertProfile() async {}
     public func shutdownDistributedRing() async {}
     public func apply(_ directive: MemoryDirective) async -> MemoryLimits? { nil }
+    public func adjustElasticVRAM(reserveMiB: Int?, freeMemoryBytes: Int64) async throws(BasaltError) -> ElasticVRAMStatus? { nil }
     public func pace(with pacer: PrefillPacer) async {}
     public var adapterNames: [String] { get async { [] } }
     public var activeAdapter: String? { get async { nil } }

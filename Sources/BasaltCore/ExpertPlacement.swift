@@ -113,7 +113,12 @@ public struct ExpertRoutingCounts: Sendable, Equatable {
         return row.indices.filter { row[$0] > 0 }.sorted { (row[$0], -$0) > (row[$1], -$1) }
     }
 
-    public func swaps(resident: [[Int]], pinned: [Set<Int>] = [], limit: Int) -> [ExpertSwap] {
+    public func swaps(
+        resident: [[Int]],
+        pinned: [Set<Int>] = [],
+        limit: Int,
+        excludingPeerOwned: ((_ group: Int, _ expert: Int) -> Bool)? = nil
+    ) -> [ExpertSwap] {
         guard limit > 0 else { return [] }
         var found: [(score: Double, swap: ExpertSwap)] = []
         for (group, held) in resident.enumerated() where scores.indices.contains(group) {
@@ -123,8 +128,11 @@ public struct ExpertRoutingCounts: Sendable, Equatable {
             let occupied = Set(held)
             let victims = occupied.filter { !keep.contains($0) }.sorted { (score($0), $0) < (score($1), $1) }
             guard let coldest = victims.first else { continue }
-            let candidates = row.indices.filter { !occupied.contains($0) && row[$0] > score(coldest) + Self.hysteresis }
-                .sorted { (row[$0], -$0) > (row[$1], -$1) }
+            let candidates = row.indices.filter { expert in
+                !occupied.contains(expert)
+                    && row[expert] > score(coldest) + Self.hysteresis
+                    && !(excludingPeerOwned?(group, expert) ?? false)
+            }.sorted { (row[$0], -$0) > (row[$1], -$1) }
             for (promote, evict) in zip(candidates.prefix(limit), victims) where row[promote] > score(evict) + Self.hysteresis {
                 found.append((row[promote], ExpertSwap(group: group, promote: promote, evict: evict)))
             }

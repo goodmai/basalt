@@ -135,6 +135,8 @@ enum OrchestratorEvent {
     case sleepRecorded(path: String, modelId: String)
     case wakeCleared
     case memoryCapUpdated(Int64?)
+    case elasticVRAMUpdated(Int?)
+    case visionBorrowUpdated(ElasticVisionBorrowState)
 }
 
 struct OrchestratorState: Sendable {
@@ -151,6 +153,8 @@ struct OrchestratorState: Sendable {
     var sleepingModel: (path: String, modelId: String)?
     var memoryCapBytes: Int64?
     var memoryCapEpoch: UInt64 = 0
+    var elasticReserveMiB: Int?
+    var visionBorrowState = ElasticVisionBorrowState()
 
     func checkInvariants(after previous: OrchestratorState) -> [String] {
         modelEpoch < previous.modelEpoch ? ["the model epoch went back from \(previous.modelEpoch) to \(modelEpoch)"] : []
@@ -182,7 +186,7 @@ struct OrchestratorState: Sendable {
             _ = next.reservations.reserve(bytes, for: ticket, within: budget)
         case .released(let ticket):
             next.reservations.release(ticket)
-        case .limitsApplied, .refusedForMemory, .trainingStarted, .trainingEnded, .sleepRecorded, .wakeCleared, .memoryCapUpdated:
+        case .limitsApplied, .refusedForMemory, .trainingStarted, .trainingEnded, .sleepRecorded, .wakeCleared, .memoryCapUpdated, .elasticVRAMUpdated, .visionBorrowUpdated:
             reduceLifecycle(&next, event)
         }
         return next
@@ -207,6 +211,15 @@ struct OrchestratorState: Sendable {
         case .memoryCapUpdated(let bytes):
             next.memoryCapBytes = bytes
             next.memoryCapEpoch &+= 1
+        case .elasticVRAMUpdated(let reserveMiB):
+            next.elasticReserveMiB = reserveMiB
+            if let reserveMiB {
+                _ = next.visionBorrowState.setBaseReserve(reserveMiB)
+            } else {
+                _ = next.visionBorrowState.setBaseReserve(0)
+            }
+        case .visionBorrowUpdated(let borrowState):
+            next.visionBorrowState = borrowState
         default:
             break
         }

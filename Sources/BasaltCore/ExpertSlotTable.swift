@@ -212,7 +212,7 @@ public struct ExpertSlotTable: Sendable, Equatable {
 
     public let capacity: Int
     public let evictionPolicy: ExpertEvictionPolicy
-    public private(set) var mutationVersion: UInt64 = 0
+    public internal(set) var mutationVersion: UInt64 = 0
     var slotOf: [Int: Int] = [:]
     var expertIn: [Int?]
     var lastUse: [Int]
@@ -230,6 +230,7 @@ public struct ExpertSlotTable: Sendable, Equatable {
     var totalCounts: [Int: Int] = [:]
     var demandSteps = 0
     var clock = 0
+    public var coreState: LoopedCoreTableState? = nil
 
     public init(slots: Int, evictionPolicy: ExpertEvictionPolicy = .frequencyDecayLRU) {
         capacity = max(0, slots)
@@ -375,6 +376,7 @@ extension ExpertSlotTable {
         let next = decayedScore(of: expert) + 1.0
         frequencies[expert] = FrequencyEntry(score: min(next, 1e9), epoch: epoch)
         totalCounts[expert, default: 0] += 1
+        coreState?.recordHit(expert)
     }
 
     mutating func evictIfOccupied(slot: Int, evictions: inout Int, carryoverWasted: inout Int) {

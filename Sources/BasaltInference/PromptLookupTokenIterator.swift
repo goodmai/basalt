@@ -73,6 +73,12 @@ struct PromptLookupTokenIterator: TokenIteratorProtocol {
         self.maxTokens = decoding.maxTokens
         self.history = prompt.history
         self.forwardProbe = decoding.forwardProbe
+        if lookup.draftCostsPath != nil || lookup.lookupChain {
+            self.backoffs.costPolicy = SpeculativeCostPolicy.loadConfigured(
+                path: lookup.draftCostsPath,
+                margin: lookup.draftPolicyMargin
+            )
+        }
         if let archive = lookup.wscArchive,
            WSCSpeculativeDrafter.supports(cache, routesExperts: Self.routesExperts(model)),
            WSCSpeculativeDrafter.canSampleTarget(sampling: decoding.sampling, sampler: decoding.sampler) {
@@ -225,10 +231,18 @@ private extension PromptLookupTokenIterator {
         }
     }
 
-    func lookupDraft(remaining: Int) -> [Int] {
+    mutating func lookupDraft(remaining: Int) -> [Int] {
         guard speculativeLookup && backoffs.lookup.allowsDraft else { return [] }
         let limit = replaysRejections && backoffs.lookup.probing ? Self.replayedProbeLimit : backoffs.lookup.effectiveLimit(lookupOptions.draftConditions ?? .live)
-        return Self.draft(after: history, limit: Swift.min(limit, remaining - 1, draftRoom))
+        let raw = Self.draft(after: history, limit: Swift.min(limit, remaining - 1, draftRoom))
+        guard !raw.isEmpty, backoffs.costPolicy != nil else { return raw }
+        let keep = backoffs.adaptiveLookupLimit(
+            contextPosition: history.count,
+            availableLookup: raw.count,
+            matchLength: raw.count,
+            fallback: raw.count
+        )
+        return Array(raw.prefix(keep))
     }
 
     mutating func decode(remaining: Int) {
@@ -432,6 +446,16 @@ extension PromptLookupTokenIterator {
             break
         }
         backoffs.recordRound(tier: plan.tier, acceptedDrafts: matchedDrafts, draftCount: draftCount, replayed: replayed)
+        if backoffs.costPolicy != nil {
+            backoffs.recordCostObservation(
+                lookup: plan.tier == .promptLookup,
+                contextPosition: history.count,
+                drafted: draftCount,
+                accepted: acceptedDrafts,
+                matchLength: draftCount,
+                roundMs: 0.0
+            )
+        }
         ConfidenceProbeRecorder.recordDraftRound(through: processor, accepted: matchedDrafts, drafted: draftCount)
         rounds += 1
         drafted += draftCount

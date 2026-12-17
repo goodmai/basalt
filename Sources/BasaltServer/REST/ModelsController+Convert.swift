@@ -151,7 +151,7 @@ struct ModelsConvertController: Sendable {
         }
         let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard let parsed = ModelContainerFormat(rawValue: cleaned) else {
-            return .failure(RejectionError(response: badRequest("Unsupported container_format '\(raw)'. Expected safetensors or bslt.")))
+            return .failure(RejectionError(response: badRequest("Unsupported container_format '\(raw)'. Expected safetensors, bslt, or strata.")))
         }
         return .success(parsed)
     }

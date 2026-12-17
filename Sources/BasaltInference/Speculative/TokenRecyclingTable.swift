@@ -50,6 +50,7 @@ struct DrafterBackoffs {
     var lookup = DraftBackoff()
     var wsc = DraftBackoff()
     var recycling = DraftBackoff()
+    var costPolicy: SpeculativeCostPolicy? = nil
 
     mutating func tick() {
         lookup.tick()

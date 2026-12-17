@@ -8,6 +8,21 @@ enum ExpertReader {
         let offset: Int64
         let destination: UnsafeMutableRawPointer
         let count: Int
+        let fileURL: URL?
+
+        init(
+            descriptor: Int32,
+            offset: Int64,
+            destination: UnsafeMutableRawPointer,
+            count: Int,
+            fileURL: URL? = nil
+        ) {
+            self.descriptor = descriptor
+            self.offset = offset
+            self.destination = destination
+            self.count = count
+            self.fileURL = fileURL
+        }
     }
 
     static let batch = 16
@@ -17,8 +32,18 @@ enum ExpertReader {
         private var batches: [ExpertReader.SpanBatch]
         private var blocks: UnsafeMutableBufferPointer<aiocb>?
         private var submitted: [Bool]
+        private var metalFlight: MetalIOBatchFlight?
 
-        init(_ requests: Span<Request>) {
+        init(_ requests: Span<Request>, batchMode: MetalIOBatchMode = .disabled) {
+            if batchMode != .disabled {
+                let direct = ExpertReader.buildDirectDMARequests(requests)
+                if direct.count >= MetalIOBatchQueue.minBatchCount,
+                   direct.count <= MetalIOBatchQueue.maxBatchCount,
+                   let flight = MetalIOBatchQueue.shared.submitAsync(direct, mode: batchMode) {
+                    self.init(metalFlight: flight)
+                    return
+                }
+            }
             var planned = ExpertReader.buildSpanBatches(requests)
             if planned.count > ExpertReader.window {
                 let split = planned.count - ExpertReader.window
@@ -34,8 +59,15 @@ enum ExpertReader {
             self.init(ownedBatches: &planned)
         }
 
-        init(_ requests: [Request]) {
-            self.init(requests.span)
+        private init(metalFlight: MetalIOBatchFlight) {
+            batches = []
+            blocks = nil
+            submitted = []
+            self.metalFlight = metalFlight
+        }
+
+        init(_ requests: [Request], batchMode: MetalIOBatchMode = .disabled) {
+            self.init(requests.span, batchMode: batchMode)
         }
 
         init(ownedBatches: inout [ExpertReader.SpanBatch]) {
@@ -45,6 +77,7 @@ enum ExpertReader {
                 batches = []
                 blocks = nil
                 submitted = []
+                metalFlight = nil
                 return
             }
             let buffer = UnsafeMutableBufferPointer<aiocb>.allocate(capacity: owned.count)
@@ -76,6 +109,7 @@ enum ExpertReader {
             batches = owned
             blocks = buffer
             submitted = accepted
+            metalFlight = nil
         }
 
         private static func takeSlice(_ planned: inout [ExpertReader.SpanBatch], range: Range<Int>) -> [ExpertReader.SpanBatch] {
@@ -85,6 +119,15 @@ enum ExpertReader {
         }
 
         mutating func drain() {
+            if let flight = metalFlight {
+                metalFlight = nil
+                do {
+                    try flight.waitAndVerify()
+                } catch {
+                    preconditionFailure("expert streaming Metal IO batch error: \(error.localizedDescription)")
+                }
+                return
+            }
             guard let buffer = blocks else { return }
             blocks = nil
             defer {
@@ -119,6 +162,7 @@ enum ExpertReader {
         }
 
         deinit {
+            metalFlight?.cancel()
             if let buffer = blocks {
                 for index in 0 ..< buffer.count where submitted[index] {
                     ExpertReader.cancelAndWait(buffer.baseAddress! + index)
@@ -224,6 +268,35 @@ extension ExpertReader {
 
     static func read(_ requests: [Request]) {
         read(requests.span)
+    }
+
+    static func readBatchedDMA(
+        _ requests: [Request],
+        mode: MetalIOBatchMode = .batchedOverlapCompute,
+        queue: MetalIOBatchQueue = .shared
+    ) throws(BasaltError) {
+        let direct = buildDirectDMARequests(requests.span)
+        guard !direct.isEmpty else { return }
+        guard mode != .disabled,
+              direct.count >= MetalIOBatchQueue.minBatchCount,
+              queue.isAvailable
+        else {
+            queue.recordFallback()
+            read(requests)
+            return
+        }
+        for start in stride(from: 0, to: direct.count, by: MetalIOBatchQueue.maxBatchCount) {
+            let end = min(direct.count, start + MetalIOBatchQueue.maxBatchCount)
+            let chunk = Array(direct[start ..< end])
+            if chunk.count < MetalIOBatchQueue.minBatchCount {
+                queue.recordFallback()
+                read(chunk)
+                continue
+            }
+            if !(try queue.submitAndWait(chunk, mode: mode)) {
+                read(chunk)
+            }
+        }
     }
 
     static func pread(_ descriptor: Int32, into buffer: UnsafeMutableRawBufferPointer, at offset: Int64) -> Int {
