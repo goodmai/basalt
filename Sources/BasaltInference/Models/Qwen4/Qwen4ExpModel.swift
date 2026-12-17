@@ -155,6 +155,9 @@ package final class Qwen4ExpDecoderLayer: Module {
         }
         let current = applyPLE(hyperStates, tokenIds: tokenIds, dtype: hyperStates.dtype, cache: cache)
         let attnMix = attnHyperConnection.mixRawInjection(current)
+        if let auxProbe = probe as? DFlash2AuxHiddenProbe {
+            auxProbe.blockInput(layer: layerIdx, attnMix.mixed)
+        }
         let attnOut: MLXArray
         if let linearAttn {
             attnOut = linearAttn(attnMix.mixed, cache: cache, layerIdx: layerIdx, probe: probe)
@@ -422,11 +425,12 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Lo
         let targetIds = emitMTP ? (dflashTargetLayerIds ?? []) : []
         let tapStyle = dflashTapStyle
         let modelLayers = model.layers
+        let needsTailTransform = tapStyle == .blockInput && targetIds.contains { $0 + 1 >= modelLayers.count }
         let auxProbe = targetIds.isEmpty ? nil : DFlash2AuxHiddenProbe(
             targetLayerIds: targetIds,
             targetHiddenSize: configuration.base.hiddenSize,
             tapStyle: tapStyle,
-            blockInputTransform: tapStyle == .blockInput ? { nextLayer, hyper in
+            blockInputTransform: needsTailTransform ? { nextLayer, hyper in
                 guard nextLayer >= 0, nextLayer < modelLayers.count else { return hyper }
                 return modelLayers[nextLayer].attnHyperConnection.mixRawInjection(hyper).mixed
             } : nil

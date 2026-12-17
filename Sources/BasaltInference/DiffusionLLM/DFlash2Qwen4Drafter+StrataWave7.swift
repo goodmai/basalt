@@ -83,7 +83,9 @@ extension DFlash2DraftModel {
     ) {
         let count = auxHidden.dim(1)
         guard count > 0 else { return }
-        let fcOut = fc(auxHidden.asType(fc.weight.dtype))
+        let actDType: DType = (fc as? QuantizedLinear)?.scales.dtype
+            ?? (fc.weight.dtype.isFloatingPoint ? fc.weight.dtype : .bfloat16)
+        let fcOut = fc(auxHidden.asType(actDType))
         let hNorm = hiddenNorm(fcOut)
         ringCache.writeRowLog(hiddenNormRows: hNorm[0], startPos: startPos)
         projectContextRowsFromHiddenNorm(hNorm, startPos: startPos, ringCache: ringCache)
@@ -109,9 +111,10 @@ extension DFlash2DraftModel {
         draftCount: Int? = nil,
         useMetalAttention: Bool = true
     ) -> MLXArray {
-        let count = max(1, min(planCache.ndraftCap, draftCount ?? config.blockSize))
+        let count = max(1, min(planCache.ndraftCap, draftCount ?? max(1, config.blockSize - 1)))
+        let maskCount = max(count, max(1, config.blockSize - 1))
         let anchor = anchorTokens.ndim == 1 ? anchorTokens.reshaped(-1, 1) : anchorTokens
-        let masks = MLXArray.full([anchor.dim(0), count], values: MLXArray(Int32(config.maskTokenId)))
+        let masks = MLXArray.full([anchor.dim(0), maskCount], values: MLXArray(Int32(config.maskTokenId)))
         let blockInput = concatenated([anchor.asType(.int32), masks], axis: 1)
         var hidden = targetIO.embedTokens(blockInput)
         for (idx, layer) in layers.enumerated() {
@@ -123,7 +126,7 @@ extension DFlash2DraftModel {
                 useMetalAttention: useMetalAttention
             )
         }
-        return norm(hidden[0..., 1..., 0...])
+        return norm(hidden[0..., 1 ..< (1 + count), 0...])
     }
 
     public func preparePerWidthPlans(
