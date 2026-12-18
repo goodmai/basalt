@@ -148,10 +148,7 @@ struct AdaLoRARuntimeParityTests {
     @Test("QuantizedAdaLoRALinear supports NVFP4 globalScale on Raon-1-mini (#228)")
     func quantizedAdaLoRAWithGlobalScaleIdentityTrainRevert() throws {
         let model = try TinyModel.make(.raon1Mini)
-        quantize(model: model, groupSize: 16, bits: 4, mode: .nvfp4) { _, mod in
-            (mod as? Linear).map { $0.weight.dim(-1).isMultiple(of: 16) } ?? false
-        }
-        eval(model)
+        TinyModel.quantizeNVFP4Linears(in: model)
         let before = model(Self.tokens, cache: nil)
         eval(before)
         _ = try MLXInferenceEngine.attachConfiguredAdapter(
@@ -160,7 +157,7 @@ struct AdaLoRARuntimeParityTests {
             method: .adalora(initRank: 4, targetAverageRank: 2, scale: 8.0),
             keys: nil
         )
-        #expect(model.namedModules().contains { $0.1 is QuantizedAdaLoRALinear })
+        #expect(model.namedModules().contains { ($0.1 as? QuantizedAdaLoRALinear)?.globalScale != nil })
         #expect(Self.maxAbsDiff(before, model(Self.tokens, cache: nil)) < 1e-4)
 
         let optimizer = TrainingOptimizerFactory.make(.adamw, learningRate: 5e-3)

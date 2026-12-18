@@ -138,7 +138,8 @@ extension ExpertStore {
         guard group >= 0, group < groups.count, !routed.isEmpty else { return nil }
         let state = groups[group]
         let unique = Self.uniqueSortedExperts(routed)
-        guard modules[state.entry].table.capacity >= unique.count else { return nil }
+        let valid = 0 ..< layouts[state.entry].numExperts
+        guard modules[state.entry].table.capacity >= unique.count, unique.allSatisfy(valid.contains) else { return nil }
         finishInFlight(state)
         routing.record(module: state.layer, routed)
         observeDecode(group: group, routed: routed)

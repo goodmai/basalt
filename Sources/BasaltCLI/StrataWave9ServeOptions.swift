@@ -70,7 +70,7 @@ struct StrataWave9ServeOptions: ParsableArguments {
     }
 
     func resolvedTelemetryKey(
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = BasaltEnvironment.processValues
     ) -> String? {
         telemetryKey ?? environment["BASALT_TELEMETRY_KEY"] ?? environment["STRATA_TELEMETRY_KEY"]
     }

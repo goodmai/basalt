@@ -80,7 +80,10 @@ public enum FourierFTMath: Sendable {
         let halfReal = MLXArray.zeros([plan.rows * halfN], dtype: .float32)
             .at[plan.dstFlat].add(values)
             .reshaped([plan.rows, halfN])
-        let reconstructed = MLXFFT.irfft2(halfReal.asType(.complex64), s: [plan.rows, plan.cols], axes: [-2, -1], norm: .ortho)
+        let evenShape = plan.rows.isMultiple(of: 2) && plan.cols.isMultiple(of: 2)
+        let reconstructed = MLXFFT.irfft2(
+            halfReal.asType(.complex64), s: [plan.rows, plan.cols], axes: [-2, -1],
+            norm: .ortho, stream: evenShape ? .default : .cpu)
         return MLXArray(scale) * reconstructed
     }
 

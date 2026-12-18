@@ -225,7 +225,9 @@ struct PEFTAuditMathRegressionTests {
         let w = AuditTestSupport.seededNormal([16, 32], dtype: .bfloat16, seed: 53, scale: 0.2)
         let base = AuditTestSupport.makeNVFP4Linear(weight: w, bias: nil)
         let origGS = try #require(base.globalScale).item(Float.self)
-        let ada = try QuantizedAdaLoRALinear(linear: base, rank: 4, scale: 8.0)
+        let ada = try withRandomState(MLXRandom.RandomState(seed: 55)) {
+            try QuantizedAdaLoRALinear(linear: base, rank: 4, scale: 8.0)
+        }
         try ada.update(parameters: ModuleParameters.unflattened([
             "lora_b": MLXArray.ones([4, 16], dtype: .float32) * Float(0.5),
             "lora_e": MLXArray.ones([4], dtype: .float32) * Float(2.0),
@@ -340,7 +342,7 @@ struct PEFTAuditLifecycleRegressionTests {
             let fusedOut = fused(x)
             eval(live, fusedOut)
             if matchesLiveFused {
-                #expect(AuditTestSupport.maxAbsDiff(live, fusedOut) < 1e-4)
+                #expect(AuditTestSupport.maxAbsDiff(live, fusedOut) < 1e-4, "\(type(of: mod))")
             } else if let moe = mod as? MoELoRALinear, let fusedLinear = fused as? Linear {
                 let expectedWeight = weight + moe.materializeDeltaWeight()
                 eval(expectedWeight, fusedLinear.weight)

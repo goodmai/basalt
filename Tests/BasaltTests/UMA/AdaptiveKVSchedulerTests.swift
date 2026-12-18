@@ -59,14 +59,17 @@ private actor ObserverRecorder {
     func recordSpeculative(_ directive: AdaptiveKVDirective) { speculative.append(directive) }
     func recordGeneral(_ directive: AdaptiveKVDirective) { general.append(directive) }
 
-    func makeObservers() -> AdaptiveKVSubsystemObservers {
+    func makeObservers(completed: AsyncStream<AdaptiveKVRegime>.Continuation) -> AdaptiveKVSubsystemObservers {
         AdaptiveKVSubsystemObservers(
             onTieredKV: { [self] in await self.recordTieredKV($0) },
             onKVarN: { [self] in await self.recordKVarN($0) },
             onPrefill: { [self] in await self.recordPrefill($0) },
             onCacheBlend: { [self] in await self.recordCacheBlend($0) },
             onSpeculative: { [self] in await self.recordSpeculative($0) },
-            onDirective: { [self] in await self.recordGeneral($0) }
+            onDirective: { [self] directive in
+                await self.recordGeneral(directive)
+                completed.yield(directive.regime)
+            }
         )
     }
 }
@@ -90,50 +93,37 @@ struct AdaptiveKVSchedulerCoreTests {
         #expect(state.recentTransitions.isEmpty)
     }
 
-    @Test("Fair thermal, serious thermal, or warning memory pressure escalates immediately to elevated with KVarN 8-bit, halved prefill, and halved draft width", arguments: [
-        (ThermalLevel.fair, MemoryPressure.normal),
-        (.serious, .normal),
-        (.nominal, .warning),
-        (.serious, .warning),
+    @Test("Thermal and memory samples immediately apply the expected escalation policy", arguments: [
+        (ThermalLevel.fair, MemoryPressure.normal, AdaptiveKVRegime.elevated),
+        (.serious, .normal, .elevated),
+        (.nominal, .warning, .elevated),
+        (.serious, .warning, .elevated),
+        (.critical, .normal, .critical),
+        (.nominal, .critical, .critical),
+        (.serious, .critical, .critical),
     ])
-    func elevatedEscalationTriggersAndLevers(thermal: ThermalLevel, pressure: MemoryPressure) {
-        var state = AdaptiveKVSchedulerState(config: AdaptiveKVSchedulerConfig(baseSpeculativeDraftWidth: 6))
-        let transition = state.reduce(event: .sample(thermal: thermal, pressure: pressure, availableBytes: 4 << 30, atNs: 1_000))
-        #expect(transition != nil)
-        #expect(transition?.fromRegime == .nominal)
-        #expect(transition?.toRegime == .elevated)
-        #expect(transition?.isEscalation == true)
+    func escalationPolicy(thermal: ThermalLevel, pressure: MemoryPressure, expected: AdaptiveKVRegime) throws {
+        let critical = expected == .critical
+        let available: Int64 = critical ? 512 << 20 : 4 << 30
+        let event = AdaptiveKVEvent.sample(thermal: thermal, pressure: pressure, availableBytes: available, atNs: critical ? 2_000 : 1_000)
+        var state = AdaptiveKVSchedulerState(config: AdaptiveKVSchedulerConfig(baseSpeculativeDraftWidth: critical ? 8 : 6))
+        let result = state.reduce(event: event)
+        let transition = try #require(result)
+        #expect(transition.fromRegime == .nominal)
+        #expect(transition.toRegime == expected)
+        #expect(transition.isEscalation)
         #expect(state.epoch == 1)
-        #expect(state.regime == .elevated)
-        #expect(state.directive.kvL0Bits == 16)
-        #expect(state.directive.kvarnCompressToL1Bits == 8)
-        #expect(state.directive.prefillChunkFraction == 0.5)
-        #expect(state.directive.cacheBlendEnabled)
-        #expect(!state.directive.evictColdToNVMeL2)
-        #expect(state.directive.speculativeDraftWidth == 3)
-        #expect(!state.directive.paceCommandSubmissions)
-        #expect(state.availableMemoryBytes == 4 << 30)
-    }
-
-    @Test("Critical thermal or critical memory pressure escalates immediately to critical with 4-bit KVarN, L2 NVMe eviction, CacheBlend disabled, zero draft width, and command pacing", arguments: [
-        (ThermalLevel.critical, MemoryPressure.normal),
-        (.nominal, .critical),
-        (.serious, .critical),
-    ])
-    func criticalEscalationTriggersAndLevers(thermal: ThermalLevel, pressure: MemoryPressure) {
-        var state = AdaptiveKVSchedulerState(config: AdaptiveKVSchedulerConfig(baseSpeculativeDraftWidth: 8))
-        let transition = state.reduce(event: .sample(thermal: thermal, pressure: pressure, availableBytes: 512 << 20, atNs: 2_000))
-        #expect(transition?.toRegime == .critical)
-        #expect(state.epoch == 1)
-        #expect(state.regime == .critical)
-        #expect(state.directive.kvL0Bits == 8)
-        #expect(state.directive.kvarnCompressToL1Bits == 4)
-        #expect(state.directive.prefillChunkFraction == 0.25)
-        #expect(!state.directive.cacheBlendEnabled)
-        #expect(state.directive.evictColdToNVMeL2)
-        #expect(state.directive.speculativeDraftWidth == 0)
-        #expect(state.directive.isSpeculativeSuspended)
-        #expect(state.directive.paceCommandSubmissions)
+        #expect(state.regime == expected)
+        #expect(state.availableMemoryBytes == available)
+        let directive = state.directive
+        #expect(directive.kvL0Bits == (critical ? 8 : 16))
+        #expect(directive.kvarnCompressToL1Bits == (critical ? 4 : 8))
+        #expect(directive.prefillChunkFraction == (critical ? 0.25 : 0.5))
+        #expect(directive.cacheBlendEnabled == !critical)
+        #expect(directive.evictColdToNVMeL2 == critical)
+        #expect(directive.speculativeDraftWidth == (critical ? 0 : 3))
+        #expect(directive.isSpeculativeSuspended == critical)
+        #expect(directive.paceCommandSubmissions == critical)
     }
 
     @Test("Hysteresis recovery steps down one regime per cooldown window and resets on renewed pressure")
@@ -212,6 +202,8 @@ struct AdaptiveKVSchedulerActorTests {
     func injectedStreamsDriveRegimeTransitionsAndAllSubsystemObservers() async {
         let clock = VirtualClockNs()
         let recorder = ObserverRecorder()
+        let (completed, completion) = AsyncStream.makeStream(of: AdaptiveKVRegime.self)
+        var completions = completed.makeAsyncIterator()
         let (thermalStream, thermalCont) = AsyncStream.makeStream(of: ThermalLevel.self)
         let (pressureStream, pressureCont) = AsyncStream.makeStream(of: MemoryPressure.self)
         let scheduler = AdaptiveKVScheduler(
@@ -219,7 +211,7 @@ struct AdaptiveKVSchedulerActorTests {
             nowNs: { clock.nowNs },
             thermalStream: thermalStream,
             pressureStream: pressureStream,
-            observers: await recorder.makeObservers()
+            observers: await recorder.makeObservers(completed: completion)
         )
         await scheduler.start()
         var directivesIterator = scheduler.directives.makeAsyncIterator()
@@ -230,6 +222,7 @@ struct AdaptiveKVSchedulerActorTests {
         #expect(first?.kvarnCompressToL1Bits == 8)
         #expect(first?.prefillChunkFraction == 0.5)
         #expect(first?.speculativeDraftWidth == 2)
+        #expect(await completions.next() == .elevated)
         clock.advance(seconds: 1)
         pressureCont.yield(.critical)
         let second = await directivesIterator.next()

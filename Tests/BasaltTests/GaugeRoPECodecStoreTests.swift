@@ -147,9 +147,11 @@ struct GaugeRoPECodecStoreTests {
         let directory = try Self.temporary()
         defer { try? FileManager.default.removeItem(at: directory) }
         try Data(#"{"model_type": "qwen3_5_text"}"#.utf8).write(to: directory.appending(component: "config.json"))
-        try Data(count: 2 << 20).write(to: directory.appending(component: "model.safetensors"))
+        let weights = directory.appending(component: "model.safetensors")
+        try save(arrays: ["weight": MLXArray.zeros([1024, 1024], dtype: .bfloat16)], url: weights)
+        let bytes = try #require(weights.resourceValues(forKeys: [.fileSizeKey]).fileSize)
         let plan = try await UniversalModelConverter().plan(source: directory.path, target: .gaugeRoPE, budgetGB: nil, pvTune: false)
-        #expect(plan.target == "gaugerope" && plan.sourceBytes == 2 << 20 && plan.estimatedOutputBytes == plan.sourceBytes && !plan.supportsPVTune)
+        #expect(plan.target == "gaugerope" && plan.sourceBytes == Int64(bytes) && plan.estimatedOutputBytes == plan.sourceBytes && !plan.supportsPVTune)
     }
 
     @Test("Converting a tiny Qwen 3.5 directory to gaugerope copies the weights byte for byte and writes a sidecar that loads against the output's fingerprint")

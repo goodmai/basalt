@@ -134,12 +134,13 @@ struct MoELoRAMathAndTrainingTests {
 
     @Test("Switch-style topK == 1 routing produces non-zero moe_gate gradients and load-balance weight increases entropy")
     func switchTopOneGradientAndLoadBalanceEntropy() throws {
-        let base = Linear(16, 16, bias: false)
+        let base = withRandomState(MLXRandom.RandomState(seed: 16)) { Linear(16, 16, bias: false) }
         let cfg = MoELoRAConfig(rank: 2, numExperts: 4, topK: 1, sharedA: true, scale: 4.0, loadBalanceWeight: 0.0)
         let layer = try withRandomState(MLXRandom.RandomState(seed: 17)) { try MoELoRALinear(linear: base, config: cfg) }
         let nonZeroB = withRandomState(MLXRandom.RandomState(seed: 18)) { MLXRandom.normal(layer.loraB.shape) * Float(0.1) }
         layer.update(parameters: ModuleParameters.unflattened([("moe_b", nonZeroB)]))
         let x = withRandomState(MLXRandom.RandomState(seed: 19)) { MLXRandom.normal([1, 4, 16]) }
+        eval(layer, x)
         let (_, grads) = valueAndGrad(model: layer) { (m: MoELoRALinear, inp: MLXArray) in
             let out = m(inp)
             return [(out * out).mean()]
@@ -198,7 +199,7 @@ struct MoELoRAMathAndTrainingTests {
     }
 
     private static func trainSkewedRouterEntropy(loadBalanceWeight: Float) throws -> Float {
-        let base = Linear(16, 16, bias: false)
+        let base = withRandomState(MLXRandom.RandomState(seed: 30)) { Linear(16, 16, bias: false) }
         let cfg = MoELoRAConfig(rank: 2, numExperts: 4, topK: 1, sharedA: true, scale: 1.0, loadBalanceWeight: loadBalanceWeight)
         let layer = try withRandomState(MLXRandom.RandomState(seed: 31)) { try MoELoRALinear(linear: base, config: cfg) }
         let biasRow = MLXArray([Float(1.8), -0.6, -0.6, -0.6], [1, 4])
@@ -211,6 +212,7 @@ struct MoELoRAMathAndTrainingTests {
         let xFeatures = withRandomState(MLXRandom.RandomState(seed: 33)) { MLXRandom.normal([1, 32, 15], dtype: .float32) }
         let x = concatenated([xBias, xFeatures], axis: -1)
         let target = base(x)
+        eval(layer, x, target)
         let opt = AdamW(learningRate: 0.15)
         let step = valueAndGrad(model: layer) { (m: MoELoRALinear, inp: MLXArray) in
             let (task, aux) = MoELoRAMath.withLoadBalanceCapture(in: m) {
@@ -490,11 +492,13 @@ struct MoELoRAServingAndConverterTests {
         request.layers = [2, 3]
         request.method = .moeLoRA(MoELoRAConfig(rank: 2, numExperts: 3, topK: 2, sharedA: true, scale: 8.0, loadBalanceWeight: 0.02))
         request.iterations = 12
-        request.learningRate = 2e-2
+        request.learningRate = 5e-3
         let pairs = TrainingTask.arithmetic(count: 4, seed: 3)
         let before = await DistillTests.baseWeights(container)
         let run = try await container.performEvaluating(nonSendable: ()) { [request] context, _ in
-            try MLXInferenceEngine.trainAdapter(pairs, heldOut: Array(pairs.prefix(1)), request: request, directory: sftDir, context: context)
+            try withRandomState(MLXRandom.RandomState(seed: 3)) {
+                try MLXInferenceEngine.trainAdapter(pairs, heldOut: Array(pairs.prefix(1)), request: request, directory: sftDir, context: context)
+            }
         }
         let first = try #require(run.losses.first)
         let last = try #require(run.losses.last)

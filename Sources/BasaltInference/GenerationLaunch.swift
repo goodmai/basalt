@@ -392,7 +392,7 @@ struct GenerationLauncher {
         return launching(
             iterator,
             keptOverride: singlePassRotating ? cache.trimmedRotatingSnapshot(at: resolved.prompt.boundary, state: iterator.state) : nil,
-            ownsStateLayers: iterator.state != nil && !singlePassRotating)
+            ownsStateLayers: !singlePassRotating)
     }
 }
 

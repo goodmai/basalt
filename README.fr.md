@@ -23,7 +23,7 @@
 📖 **Monographie 7 :** [Visualisation 3D et projections des espaces de poids et architectures MoE (2000–2027)](docs/monograph/weight-viz-3d.en.md) par Aleksei Boklag, en EN et RU ([toutes](docs/monograph/README.md)) · liste de contrôle [#1429](https://github.com/goodmai/basalt/issues/1429)
 
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Release v0.21.0](https://img.shields.io/badge/release-v0.21.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.21.0)
+[![Release v0.22.0](https://img.shields.io/badge/release-v0.22.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.22.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Security Audit](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
@@ -50,6 +50,10 @@
 <p align="center"><sub>Exécute des modèles à poids ouverts sur Apple Silicon. Familles vérifiées par logits ci-dessous ; les packs vérifiés se trouvent dans <a href="https://huggingface.co/goodmai">huggingface.co/goodmai</a> (voir <a href="docs/models.md#verified-models">docs/models.md</a>). Les modèles d'Anthropic sont à poids fermés et ne figurent pas dans la ruche ; l'<i>API</i> Anthropic est prise en charge afin que Claude Code dialogue directement avec les modèles locaux.</sub></p>
 
 **Cinq éléments dans un seul dépôt :** un serveur d'inférence local parlant OpenAI/Anthropic/MCP, la quantification universelle de n'importe quel format vers n'importe quel autre et l'entraînement LoRA/PV-MACaQ, le déclaratif multi-modèles `basalt compose`, un microscope en direct **Model X-Ray (Glass-Box)** (`xray` / `glassbox`), et une application native macOS 27 Liquid Glass.
+
+### Nouveautés de la v0.22.0 ([journal des modifications](CHANGELOG.md))
+
+- **Qwen4-35B-A3B · PV-MACaQ 3-bit · 9 GB expert cache** — DFlash2 atteint 79,18 tokens/s en moyenne sur trois tâches. Pour la même modification de code, le débit passe de 31,68 à 74,94 tokens/s avec DFlash2.
 
 ### Nouveautés de la v0.21.0 ([journal des modifications](CHANGELOG.md))
 

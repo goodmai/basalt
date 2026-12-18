@@ -94,7 +94,7 @@ public enum CLIUpdatePolicy {
 
     public static func shouldCheck(
         arguments: [String],
-        environment: [String: String] = ProcessInfo.processInfo.environment,
+        environment: [String: String] = BasaltEnvironment.processValues,
         isStderrTTY: Bool = TerminalUI.isStderrTTY
     ) -> Bool {
         guard isStderrTTY else { return false }
@@ -127,7 +127,7 @@ public enum CLIUpdatePolicy {
 
     public static func shouldAutoUpdate(
         arguments: [String],
-        environment: [String: String] = ProcessInfo.processInfo.environment,
+        environment: [String: String] = BasaltEnvironment.processValues,
         isStderrTTY: Bool = TerminalUI.isStderrTTY,
         installKind: BasaltInstallKind = defaultInstallKind()
     ) -> Bool {
@@ -174,7 +174,7 @@ public enum CLIUpdateNotifier {
 
         public init(
             arguments: [String],
-            environment: [String: String] = ProcessInfo.processInfo.environment,
+            environment: [String: String] = BasaltEnvironment.processValues,
             isStderrTTY: Bool = TerminalUI.isStderrTTY,
             currentVersion: String = HealthResponse.version,
             now: Date = Date(),

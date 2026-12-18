@@ -62,7 +62,7 @@ public struct SlotAffinityPolicy: Sendable, Equatable {
     }
 
     public static func fromEnvironment(
-        _ env: [String: String] = ProcessInfo.processInfo.environment
+        _ env: [String: String] = BasaltEnvironment.processValues
     ) -> SlotAffinityPolicy {
         let soloEnabled = env["STRATA_PARALLEL_SOLO"] != "0" && env["BASALT_PARALLEL_SOLO"] != "0"
         let keepIdle = env["STRATA_INKLING_KEEP_IDLE_S"].flatMap(Double.init) ?? 600

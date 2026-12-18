@@ -23,7 +23,7 @@
 📖 **الدراسة البحثية 7:** [التصور ثلاثي الأبعاد وإسقاطات فضاءات الأوزان ومعماريات MoE ‏(2000–2027)](docs/monograph/weight-viz-3d.en.md) بقلم Aleksei Boklag، بالإنجليزية والروسية ([الكل](docs/monograph/README.md)) · قائمة التحقق [#1429](https://github.com/goodmai/basalt/issues/1429)
 
 [![الموقع الإلكتروني](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![الإصدار v0.21.0](https://img.shields.io/badge/release-v0.21.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.21.0)
+[![الإصدار v0.22.0](https://img.shields.io/badge/release-v0.22.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.22.0)
 [![إصدار CI](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![التدقيق الأمني](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![الترخيص: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
@@ -50,6 +50,10 @@
 <p align="center"><sub>يشغّل النماذج مفتوحة الأوزان على Apple Silicon. العائلات المُتحقق من لوجيتاتها أدناه؛ وتوجد الحزم المُتحقق منها في <a href="https://huggingface.co/goodmai">huggingface.co/goodmai</a> (انظر <a href="docs/models.md#verified-models">docs/models.md</a>). نماذج Anthropic مغلقة الأوزان وليست ضمن الخلية؛ بينما واجهة برمجة تطبيقات Anthropic <i>API</i> مدعومة بحيث يتواصل Claude Code مباشرة مع النماذج المحلية.</sub></p>
 
 **خمسة أشياء في مستودع واحد:** خادم استدلال محلي يتحدث OpenAI/Anthropic/MCP، وتكميم شامل من أي صيغة إلى أي صيغة وتدريب LoRA/PV-MACaQ، وأداة `basalt compose` التصريحية متعددة النماذج، ومجهر حي **Model X-Ray (Glass-Box)** (`xray` / `glassbox`)، وتطبيق macOS 27 Liquid Glass أصلي.
+
+### ما الجديد في v0.22.0 ([سجل التغييرات](CHANGELOG.md))
+
+- **Qwen4-35B-A3B · PV-MACaQ 3-bit · 9 GB expert cache** — بلغ متوسط سرعة DFlash2 في ثلاث مهام 79.18 رمزًا في الثانية. وفي مهمة تعديل الشيفرة نفسها زادت السرعة من 31.68 إلى 74.94 رمزًا في الثانية عند تفعيله.
 
 ### ما الجديد في v0.21.0 ([سجل التغييرات](CHANGELOG.md))
 

@@ -74,6 +74,11 @@ struct TwoTierModuleSlabs: ~Copyable {
             throw .inferenceError("two-tier expert slabs: requested \(experts.count) experts exceeds GPU slot capacity \(cache.gpuCapacity)")
         }
         if !ramBuffer.isEmpty {
+            let destinations = Set(decision.demotionsToRAM.map(\.ramSlot))
+            var incoming: [Int: Data] = [:]
+            for promo in decision.ramPromotions where destinations.contains(promo.ramSlot) {
+                incoming[promo.ramSlot] = Data(bytes: ramBuffer.address(slot: promo.ramSlot), count: tensor.expertBytes)
+            }
             for demotion in decision.demotionsToRAM {
                 ramBuffer.address(slot: demotion.ramSlot).copyMemory(
                     from: gpuBuffer.destination(slot: demotion.gpuSlot),
@@ -82,10 +87,12 @@ struct TwoTierModuleSlabs: ~Copyable {
                 ramDemotionsCount += 1
             }
             for promo in decision.ramPromotions {
-                gpuBuffer.destination(slot: promo.gpuSlot).copyMemory(
-                    from: ramBuffer.address(slot: promo.ramSlot),
-                    byteCount: tensor.expertBytes
-                )
+                let destination = gpuBuffer.destination(slot: promo.gpuSlot)
+                if let saved = incoming[promo.ramSlot] {
+                    saved.copyBytes(to: UnsafeMutableRawBufferPointer(start: destination, count: tensor.expertBytes))
+                } else {
+                    destination.copyMemory(from: ramBuffer.address(slot: promo.ramSlot), byteCount: tensor.expertBytes)
+                }
                 ramPromotionsCount += 1
             }
         }

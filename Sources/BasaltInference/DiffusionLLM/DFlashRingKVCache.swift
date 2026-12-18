@@ -199,7 +199,7 @@ extension DFlashRingKVCache {
         writeSlotRowsToRing(layer: layer, keys: kRows, values: vRows, startPos: startPos)
     }
 
-    private func flushRowLogToRing() {
+    func flushRowLogToRing() {
         guard !pendingRowLog.isEmpty else { return }
         let items = pendingRowLog
         pendingRowLog.removeAll(keepingCapacity: true)
@@ -217,19 +217,24 @@ extension DFlashRingKVCache {
         guard layer >= 0, layer < layerCount else { return }
         let count = keys.dim(0)
         guard count > 0 else { return }
-        let kB16 = keys.asType(.bfloat16).reshaped(count, kvHeads, headDim).transposed(1, 0, 2).expandedDimensions(axis: 0)
-        let vB16 = values.asType(.bfloat16).reshaped(count, kvHeads, headDim).transposed(1, 0, 2).expandedDimensions(axis: 0)
+        if count > ringSize {
+            let skip = count - ringSize
+            writeSlotRows(layer: layer, keys: keys[skip...], values: values[skip...], startPos: startPos + skip)
+            return
+        }
+        let keyRows = keys.reshaped(count, kvHeads, headDim).transposed(1, 0, 2).expandedDimensions(axis: 0)
+        let valueRows = values.reshaped(count, kvHeads, headDim).transposed(1, 0, 2).expandedDimensions(axis: 0)
         if let curK = linearKeys[layer], let curV = linearValues[layer] {
             let base = linearStarts[layer]
             let end = base + curK.dim(2)
             if startPos >= base, startPos <= end {
                 let prefixLen = startPos - base
-                var nextK = prefixLen == curK.dim(2) ? concatenated([curK, kB16], axis: 2)
-                    : (prefixLen > 0 ? concatenated([curK[0..., 0..., ..<prefixLen, 0...], kB16], axis: 2) : kB16)
-                var nextV = prefixLen == curV.dim(2) ? concatenated([curV, vB16], axis: 2)
-                    : (prefixLen > 0 ? concatenated([curV[0..., 0..., ..<prefixLen, 0...], vB16], axis: 2) : vB16)
+                var nextK = prefixLen == curK.dim(2) ? concatenated([curK, keyRows], axis: 2)
+                    : (prefixLen > 0 ? concatenated([curK[0..., 0..., ..<prefixLen, 0...], keyRows], axis: 2) : keyRows)
+                var nextV = prefixLen == curV.dim(2) ? concatenated([curV, valueRows], axis: 2)
+                    : (prefixLen > 0 ? concatenated([curV[0..., 0..., ..<prefixLen, 0...], valueRows], axis: 2) : valueRows)
                 if nextK.dim(2) > ringSize {
-                    let drop = nextK.dim(2) - window
+                    let drop = nextK.dim(2) - ringSize
                     linearStarts[layer] = base + drop
                     nextK = nextK[0..., 0..., drop..., 0...]
                     nextV = nextV[0..., 0..., drop..., 0...]
@@ -241,8 +246,8 @@ extension DFlashRingKVCache {
             flushLayerToRing(layer)
         } else if startPos >= floor, offset == 0 || startPos == floor {
             linearStarts[layer] = startPos
-            linearKeys[layer] = kB16
-            linearValues[layer] = vB16
+            linearKeys[layer] = keyRows
+            linearValues[layer] = valueRows
             return
         }
         writeSlotRowsToRing(layer: layer, keys: keys, values: values, startPos: startPos)
@@ -278,8 +283,9 @@ extension DFlashRingKVCache {
     public func writeRowLog(hiddenNormRows: MLXArray, startPos: Int) {
         let count = hiddenNormRows.dim(0)
         guard count > 0, hiddenNormRows.dim(-1) == hiddenSize else { return }
-        let rowsF16 = hiddenNormRows.asType(.float16).reshaped(count, hiddenSize)
-        pendingRowLog.append((startPos: startPos, rows: rowsF16))
+        let skip = max(0, count - ringSize)
+        let rowsF16 = hiddenNormRows[skip...].asType(.float16).reshaped(count - skip, hiddenSize)
+        pendingRowLog.append((startPos: startPos + skip, rows: rowsF16))
         if pendingRowLog.count > 256 {
             flushRowLogToRing()
         }

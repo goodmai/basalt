@@ -17,7 +17,7 @@ struct FeatureMatrixTests {
             case .cacheBlend: [.qwen3, .qwen3HeadDim32].contains(family)
             case .kvZones: [.qwen3HeadDim32, .qwen3Next, .hunyuanV1Dense, .gemma4KEqV, .gemma4KEqV512, .deepseekVLV2].contains(family)
             case .headSplit, .headSplitZoned: [.qwen3HeadDim32, .qwen3Next, .hunyuanV1Dense, .deepseekVLV2].contains(family)
-            case .quest: ![.gemma4, .gemma4Moe, .gemma4Unified, .flint, .inkling2Loop, .bailingHybrid, .rwkv7, .retnet, .xlstm, .mamba3Siso, .mamba3Mimo, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .deepseekV4, .kimiK2, .frontierSparseMoE, .gigachatAudio, .gigachat4, .gigachat35Omni, .raon1Nano, .raon1Mini, .qwen4, .qwen4Exp, .qwen4ExpLatent, .qwen4Moe, .photon, .mirage].contains(family)
+            case .quest: ![.gemma4, .gemma4Moe, .gemma4Unified, .flint, .inkling2Loop, .bailingHybrid, .rwkv7, .retnet, .xlstm, .mamba3Siso, .mamba3Mimo, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .deepseekV4, .llama4, .kimiK2, .frontierSparseMoE, .gigachatAudio, .gigachat4, .gigachat35Omni, .raon1Nano, .raon1Mini, .qwen4, .qwen4Exp, .qwen4ExpLatent, .qwen4Moe, .photon, .mirage].contains(family)
             case .kvSharedRow: [.gemma4KEqV, .gemma4KEqV512].contains(family)
             }
         }

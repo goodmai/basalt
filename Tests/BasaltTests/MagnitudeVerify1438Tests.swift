@@ -204,7 +204,7 @@ extension MagnitudeVerify1438Tests {
                     queue.count > 1 ? queue.removeFirst() : (queue.first ?? .nominal)
                 }
             },
-            sleep: { duration in try await clock.sleep(for: duration) }
+            sleep: { duration in clock.advance(by: duration) }
         )
         let orderLog = Mutex<[String]>([])
         let cfg = AlternatingABConfig(
@@ -212,21 +212,18 @@ extension MagnitudeVerify1438Tests {
             flipOrderPerRound: true,
             thermalGate: ABThermalGateConfig(maxThermalLevel: .fair, maxCooldownRetries: 3, cooldownDelay: .seconds(5))
         )
-        let reportTask = Task {
-            try await runner.run(
-                config: cfg,
-                runBaseline: { round in
-                    orderLog.withLock { $0.append("A\(round)") }
-                    return ABArmMetrics(tps: 40, ttftMs: 50, bytesHidden: 1000, bytesExposed: 500, carryoverWasted: 200)
-                },
-                runCandidate: { round in
-                    orderLog.withLock { $0.append("B\(round)") }
-                    return ABArmMetrics(tps: 52, ttftMs: 42, bytesHidden: 1600, bytesExposed: 200, carryoverWasted: 50)
-                }
-            )
-        }
-        await clock.drainAll()
-        let report = try await reportTask.value
+        let report = try await runner.run(
+            config: cfg,
+            runBaseline: { round in
+                orderLog.withLock { $0.append("A\(round)") }
+                return ABArmMetrics(tps: 40, ttftMs: 50, bytesHidden: 1000, bytesExposed: 500, carryoverWasted: 200)
+            },
+            runCandidate: { round in
+                orderLog.withLock { $0.append("B\(round)") }
+                return ABArmMetrics(tps: 52, ttftMs: 42, bytesHidden: 1600, bytesExposed: 200, carryoverWasted: 50)
+            }
+        )
+        #expect(clock.currentInstant() == .seconds(5))
         #expect(orderLog.withLock { $0 } == ["A0", "B0", "B1", "A1"])
         #expect(report.rounds.map(\.order) == ["A-B", "B-A"])
         #expect(abs(report.meanTPSDelta - 12.0) < 1e-6)
@@ -250,7 +247,7 @@ extension MagnitudeVerify1438Tests {
 }
 
 extension MagnitudeVerify1438Tests {
-    @Test("Finding #24: ATIFIncrementalWriter persists per step atomically, FaultPlan supports counted/delayed faults, and TestClock.drainAll() drives retries deterministically")
+    @Test("Finding #24: ATIFIncrementalWriter persists each step atomically and FaultPlan delays only the specified hit")
     func atifIncrementalAndCountedFaultPlan() async throws {
         let dir = try makeTempDir("mag24-atif")
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -265,19 +262,17 @@ extension MagnitudeVerify1438Tests {
 
         let clock = BasaltCore.TestClock()
         let exactFault = FaultPlan(point: .diskPersist, fault: .metalTimeout, exactCount: 2, delay: .seconds(3))
-        try await exactFault.checkAsync(.diskPersist, sleep: clock.sleep)
-        let failingTask = Task {
-            do {
-                try await exactFault.checkAsync(.diskPersist, sleep: clock.sleep)
-                return false
-            } catch FaultPlan.Fault.metalTimeout {
-                return true
-            }
+        let advance: @Sendable (Duration) async throws -> Void = { clock.advance(by: $0) }
+        try await exactFault.checkAsync(.diskPersist, sleep: advance)
+        #expect(clock.currentInstant() == .zero)
+        do {
+            try await exactFault.checkAsync(.diskPersist, sleep: advance)
+            Issue.record("Expected timeout on the second hit")
+        } catch FaultPlan.Fault.metalTimeout {
+            #expect(clock.currentInstant() == .seconds(3))
         }
-        await clock.drainAll()
-        #expect(try await failingTask.value)
+        try await exactFault.checkAsync(.diskPersist, sleep: advance)
         #expect(clock.currentInstant() == .seconds(3))
-        try await exactFault.checkAsync(.diskPersist, sleep: clock.sleep)
         #expect(exactFault.hitCount(for: .diskPersist) == 3)
     }
 

@@ -14,7 +14,7 @@ public enum BasaltMetalMSLDumper {
         header: String,
         source: String,
         templateDefines: [String: String] = [:],
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = BasaltEnvironment.processValues
     ) {
         guard let rawDir = environment["BASALT_MSL_DUMP_DIR"] ?? environment["STRATA_METAL_MSL_DUMP"],
               !rawDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {

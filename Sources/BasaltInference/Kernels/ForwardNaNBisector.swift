@@ -1,3 +1,4 @@
+import BasaltCore
 import Foundation
 import MLX
 
@@ -43,7 +44,7 @@ public struct NaNBisectionReport: Sendable, Equatable {
 #if DEBUG
 public enum ForwardNaNBisector {
     public static func isEnabled(
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = BasaltEnvironment.processValues
     ) -> Bool {
         environment["BASALT_METAL_NANSCAN"] == "1" || environment["STRATA_METAL_NANSCAN"] == "1"
     }

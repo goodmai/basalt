@@ -154,7 +154,7 @@ extension PPOTrainer {
             responseIds: responseIds
         )
         guard let values else {
-            throw .inferenceError("ppo: architecture reported no residual hidden states for value critic")
+            throw .inferenceError("ppo: missing or incompatible residual hidden states for value critic")
         }
         return (logProbs, values)
     }
@@ -191,7 +191,10 @@ extension PPOTrainer {
         let responseLogits = logits[0..., (pLen - 1) ..< (pLen - 1 + rLen), 0...].reshaped([rLen, logits.dim(-1)]).asType(.float32)
         let targets = MLXArray(responseIds.map(Int32.init)).reshaped([rLen, 1])
         let logProbs = takeAlong(responseLogits, targets, axis: -1).reshaped([rLen]) - logSumExp(responseLogits, axis: -1)
-        guard let residual = maybeResidual else {
+        guard let residual = maybeResidual, residual.ndim == 3, residual.dim(-1) == valueHead.inputDim else {
+            return (logProbs, nil)
+        }
+        if let rms = norm as? RMSNorm, rms.weight.size != valueHead.inputDim {
             return (logProbs, nil)
         }
         let hiddenSlice = stopGradient(residual[0..., (pLen - 1) ..< (pLen - 1 + rLen), 0...]).reshaped([rLen, residual.dim(-1)])

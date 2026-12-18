@@ -114,6 +114,10 @@ struct ComposeV22SchemaAndPlannerTests {
             #expect(resolved.id == item.id)
             let parsed = try ComposeFile.load(item.id)
             #expect(parsed.issues.isEmpty)
+            if let preset = StrataPresetCatalog.preset(id: item.id) {
+                #expect(parsed.models["chat"]?.source == .local(preset.primaryModel))
+                #expect(parsed.models["chat"]?.speculative?.mode == (preset.mtpSpeculate ? "mtp" : nil))
+            }
         }
     }
 

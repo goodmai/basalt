@@ -23,7 +23,7 @@
 📖 **Monografia 7:** [Visualização 3D e projeções de espaços de pesos e arquiteturas MoE (2000–2027)](docs/monograph/weight-viz-3d.en.md) por Aleksei Boklag, em EN e RU ([todos](docs/monograph/README.md)) · checklist [#1429](https://github.com/goodmai/basalt/issues/1429)
 
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Release v0.21.0](https://img.shields.io/badge/release-v0.21.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.21.0)
+[![Release v0.22.0](https://img.shields.io/badge/release-v0.22.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.22.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Security Audit](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
@@ -50,6 +50,10 @@
 <p align="center"><sub>Executa modelos de pesos abertos no Apple Silicon. Famílias verificadas por logits abaixo; pacotes verificados ficam em <a href="https://huggingface.co/goodmai">huggingface.co/goodmai</a> (veja <a href="docs/models.md#verified-models">docs/models.md</a>). Os modelos da Anthropic são de pesos fechados e não estão na colmeia; a <i>API</i> Anthropic é suportada para que o Claude Code fale diretamente com modelos locais.</sub></p>
 
 **Cinco coisas em um único repositório:** um servidor de inferência local que fala OpenAI/Anthropic/MCP, quantização universal any-to-any e treinamento LoRA/PV-MACaQ, `basalt compose` declarativo multimodelo, um microscópio ao vivo **Model X-Ray (Glass-Box)** (`xray` / `glassbox`) e um app nativo macOS 27 Liquid Glass.
+
+### Novidades na v0.22.0 ([changelog](CHANGELOG.md))
+
+- **Qwen4-35B-A3B · PV-MACaQ 3-bit · 9 GB expert cache** — O DFlash2 atingiu em média 79,18 tokens/s em três tarefas. Na mesma edição de código, a taxa passou de 31,68 para 74,94 tokens/s com o DFlash2.
 
 ### Novidades na v0.21.0 ([changelog](CHANGELOG.md))
 

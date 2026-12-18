@@ -23,7 +23,7 @@
 📖 **모노그래프 7:** Aleksei Boklag 저 [가중치 공간 및 MoE 아키텍처의 3D 시각화와 투영 (2000–2027)](docs/monograph/weight-viz-3d.en.md), EN·RU 지원([전체 보기](docs/monograph/README.md)) · 체크리스트 [#1429](https://github.com/goodmai/basalt/issues/1429)
 
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Release v0.21.0](https://img.shields.io/badge/release-v0.21.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.21.0)
+[![Release v0.22.0](https://img.shields.io/badge/release-v0.22.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.22.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Security Audit](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
@@ -50,6 +50,10 @@
 <p align="center"><sub>Apple Silicon에서 오픈 웨이트(open-weight) 모델을 실행합니다. 로짓 검증을 통과한 모델 계열은 아래와 같으며, 검증된 팩은 <a href="https://huggingface.co/goodmai">huggingface.co/goodmai</a>에 있습니다(<a href="docs/models.md#verified-models">docs/models.md</a> 참조). Anthropic의 모델은 클로즈드 웨이트이므로 하이브에 포함되지 않지만, Anthropic <i>API</i>를 지원하므로 Claude Code가 로컬 모델과 직접 통신할 수 있습니다.</sub></p>
 
 **하나의 저장소에 담긴 다섯 가지 기능:** OpenAI/Anthropic/MCP를 지원하는 로컬 추론 서버, 범용 any-to-any 양자화 및 LoRA/PV-MACaQ 학습, 선언형 멀티 모델 `basalt compose`, 실시간 **Model X-Ray (Glass-Box)** (`xray` / `glassbox`) 현미경, 그리고 네이티브 macOS 27 Liquid Glass 앱.
+
+### v0.22.0의 새로운 기능 ([변경 로그](CHANGELOG.md))
+
+- **Qwen4-35B-A3B · PV-MACaQ 3-bit · 9 GB expert cache** — DFlash2는 세 작업에서 평균 79.18토큰/초를 기록했습니다. 같은 코드 편집 작업에서 DFlash2를 켜면 31.68에서 74.94토큰/초로 빨라졌습니다.
 
 ### v0.21.0의 새로운 기능 ([변경 로그](CHANGELOG.md))
 

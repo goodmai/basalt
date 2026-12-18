@@ -122,7 +122,7 @@ extension LAMQMetal4DenseAndMoEKernels {
 
     public static func probeCoopK4(useMetal: Bool = true, override: Bool? = nil) -> Bool {
         if let override { return override }
-        if let env = ProcessInfo.processInfo.environment["BASALT_COOP_K4"] {
+        if let env = BasaltEnvironment.processValues["BASALT_COOP_K4"] {
             return env != "0"
         }
         guard useMetal, Device.defaultDevice() == .gpu, supportsMetal4 else { return false }

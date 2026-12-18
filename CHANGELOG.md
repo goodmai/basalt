@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.22.0 — 2026-12-18
+
+- Qwen4 verification groups Q3 expert work and overlaps resident computation with missing expert loads. DFlash2 supports BF16 drafts and DF2P packs.
+- On the local Qwen4-35B-A3B PV-MACaQ 3-bit run with expert streaming and a 9 GB expert cache, DFlash2 decoded at 80.25, 82.36 and 74.94 tokens/s for LRU code, modular arithmetic and a code edit respectively (unweighted mean 79.18). The same code edit without drafting reached 31.68 tokens/s. These are individual runs, not a comparison with v0.21.0.
+- Compose 2.2 now loads bundled Strata profiles and selects MTP through the model's speculative settings. Strata metadata is available as Compose variables, which do not set process environment variables.
+- Added background updates for CLI and app, Uzu inference improvements, and joint PCA trajectories in the weight observatory.
+- Fixed DFlash rollback after cache wraparound, streamed expert slot reuse and decode-layer telemetry. Paired evaluations now honor sampling seeds. PPO rejects incompatible critic dimensions before normalization.
+
 ## 0.21.0 — 2026-12-16
 
 Measured on Mac16,8 (M4 Pro, 24 GB / 273 GB/s), Swift 6.4 (`strict concurrency .v6`), `3,505` Swift files (`916,578` LOC), `7,394` Swift Testing `@Test` cases, `0` unallowlisted concurrency hatches, `11/11` Security Audit (`0` OSV CVEs).

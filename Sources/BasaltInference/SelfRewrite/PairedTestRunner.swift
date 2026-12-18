@@ -179,7 +179,7 @@ extension PairedTestRunner {
                 pairSeeds.append(seed)
             }
         }
-        if let batched = try BatchedDecoder.generateBatch(
+        if spec.config.temperature == 0, let batched = try BatchedDecoder.generateBatch(
             prompts: pairPrompts,
             model: model,
             maxTokens: spec.config.maxTokens,

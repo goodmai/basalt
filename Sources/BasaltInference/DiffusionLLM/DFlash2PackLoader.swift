@@ -194,7 +194,7 @@ extension DFlash2PackLoader {
             shortlist: shortlist
         )
         DFlashSidecarAdapter.attachTargetConfiguration(draft.config, to: target)
-        if ProcessInfo.processInfo.environment["BASALT_DISABLE_SMALLM_KERNEL"] != "1" {
+        if BasaltEnvironment.processValues["BASALT_DISABLE_SMALLM_KERNEL"] != "1" {
             SmallMQuantizedLinear.install(in: target)
         }
         return (GreedyDraftingMTPDrafter(adapter), packURL)

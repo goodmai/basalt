@@ -1,3 +1,4 @@
+import BasaltCore
 import Foundation
 import MLX
 import MLXLMCommon
@@ -43,7 +44,7 @@ package final class Raon1MLA: Module {
     package let qLoraRank: Int
     package let scale: Float
     package var useFusedDecodeKernel: Bool = true
-    package var useFusedPrefillKernel: Bool = ProcessInfo.processInfo.environment["BASALT_ENABLE_RAON1_MLA_PREFILL_KERNEL"] == "1"
+    package var useFusedPrefillKernel: Bool = BasaltEnvironment.processValues["BASALT_ENABLE_RAON1_MLA_PREFILL_KERNEL"] == "1"
     package var useFusedProjections: Bool = true
 
     @ModuleInfo(key: "q_a_proj") package var qAProj: Linear

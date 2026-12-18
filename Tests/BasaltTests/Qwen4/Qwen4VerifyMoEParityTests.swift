@@ -8,6 +8,28 @@ import Testing
 
 @Suite("Qwen4 Verify Multi-Token Grouped MoE Kernels Parity (#228)", .serialized)
 struct Qwen4VerifyMoEParityTests {
+    @Test("Split reduction matches the stock TinyModel Qwen4 MoE block")
+    func tinySplitParity() throws {
+        let model = try TinyModel.make(.qwen4Moe)
+        let block = try #require(model.namedModules().compactMap { $0.1 as? Qwen4ExpSparseMoeBlock }.first)
+        block.train(true)
+        let input = MLXRandom.normal([1, 4, 64], key: MLXRandom.key(149010)).asType(.bfloat16)
+        let reference = block(input)
+        block.train(false)
+        let route = LatentMoEReduction.routeSoftmax(
+            logits: block.gate(input), topK: block.topK, normTopkProb: block.normTopkProb
+        )
+        let experts = block.switchMLP(input, route.indices).reshaped(8, 64)
+        let result = try #require(Qwen4VerifyMoEKernels.splitReduceGPU(
+            yeRes: experts[MLXArray([Int32(0), 2, 4, 6])],
+            yeMiss: experts[MLXArray([Int32(1), 3, 5, 7])],
+            combineInv: [0, 4, 1, 5, 2, 6, 3, 7],
+            weights: route.weights, sharedOut: block.sharedExpert?(input), sharedGate: block.sharedExpertGate?(input)
+        ))
+        let difference = abs(result.asType(.float32) - reference.asType(.float32)).max().item(Float.self)
+        #expect(difference <= 0.02)
+    }
+
     @Test("upGateQ3SiluGrouped and downQ3Grouped match unfused MLX reference across repeated experts, odd N, and P < 8")
     func groupedUpGateAndDownParity() {
         let cases: [(steps: Int, topK: Int, kIn: Int, inter: Int, nOut: Int, seed: UInt64)] = [
@@ -153,6 +175,27 @@ struct Qwen4VerifyMoEParityTests {
                 #expect(diff <= 0.02, "branch=\(branch) hasRes=\(res != nil) diff=\(diff)")
             }
         }
+    }
+
+}
+
+extension Qwen4VerifyMoEParityTests {
+    @Test("DFlash retains the rollback margin across wraparound", arguments: [8, 10])
+    func ringRollback(firstCount: Int) {
+        let ring = DFlashRingKVCache(layers: 1, ringSize: 8, kvHeads: 1, headDim: 16, hiddenSize: 16, window: 5)
+        let rows = MLXRandom.normal([10, 1, 16], key: MLXRandom.key(149450)).asType(.bfloat16)
+        let prefix = rows[..<firstCount]
+        ring.writeSlotRows(layer: 0, keys: prefix, values: -prefix, startPos: 0)
+        if firstCount < 10 {
+            let suffix = rows[firstCount...]
+            ring.writeSlotRows(layer: 0, keys: suffix, values: -suffix, startPos: firstCount)
+        }
+        ring.advancePosition(to: 10)
+        #expect(ring.trim(4) == 4)
+        let expected = rows[2 ..< 6].reshaped(1, 1, 4, 16).asType(.float32)
+        let actual = ring.readWindowedKV(layer: 0, anchorPos: ring.offset)
+        #expect(abs(actual.keys.asType(.float32) - expected).max().item(Float.self) == 0)
+        #expect(abs(actual.values.asType(.float32) + expected).max().item(Float.self) == 0)
     }
 
     @Test("DFlashRingKVCache fast linear bfloat16 append, trim, and lazy rowLog flush match state and gatherRowLog")

@@ -44,7 +44,8 @@ struct ComposeProfilesMatrixTests {
         let bundledKeys = ComposeFile.bundled.keys.sorted()
         #expect(ComposeProfileCatalog.flux3Combinations.count == 5)
         #expect(ComposeProfileCatalog.videoCombinations.count == 5)
-        #expect(ComposeProfileCatalog.v22Specialists.count == 39)
+        #expect(StrataPresetCatalog.allPresets.count == 3)
+        #expect(ComposeProfileCatalog.v22Specialists.count == 39 + StrataPresetCatalog.allPresets.count)
         #expect(bundledKeys.count == 117 + 3 * 13 + 3 + 5 + 5 + ComposeProfileCatalog.v22Specialists.count)
         for v23 in ComposeProfileCatalog.v23RefreshSpecialists {
             let resolved = try #require(ComposeProfileCatalog.resolve(id: v23.id))

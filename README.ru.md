@@ -23,7 +23,7 @@
 📖 **Монография 7:** [Трёхмерная визуализация и проекции пространств весов и архитектур MoE (2000–2027)](docs/monograph/weight-viz-3d.ru.md), автор Алексей Боклаг, на русском и английском ([все](docs/monograph/README.md)) · чек-лист [#1429](https://github.com/goodmai/basalt/issues/1429)
 
 [![Сайт](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Релиз v0.21.0](https://img.shields.io/badge/release-v0.21.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.21.0)
+[![Релиз v0.22.0](https://img.shields.io/badge/release-v0.22.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.22.0)
 [![CI Release](https://img.shields.io/badge/CI%20Release-passing-brightgreen)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Аудит безопасности](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![Лицензия: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
@@ -50,6 +50,10 @@
 <p align="center"><sub>Запускает модели с открытыми весами на Apple Silicon. Семейства с верификацией по логитам перечислены ниже; проверенные сборки размещены на <a href="https://huggingface.co/goodmai">huggingface.co/goodmai</a> (см. <a href="docs/models.md#verified-models">docs/models.md</a>). Модели Anthropic имеют закрытые веса и не входят в набор; <i>API</i> Anthropic поддерживается, поэтому Claude Code общается напрямую с локальными моделями.</sub></p>
 
 **Пять возможностей в одном репозитории:** локальный сервер инференса с поддержкой OpenAI/Anthropic/MCP, универсальное квантование «из любого формата в любой» и обучение LoRA/PV-MACaQ, декларативная мультимодельная оркестрация `basalt compose`, живой микроскоп **Model X-Ray (Glass-Box)** (`xray` / `glassbox`) и нативное приложение для macOS 27 Liquid Glass.
+
+### Что нового в v0.22.0 ([список изменений](CHANGELOG.md))
+
+- **Qwen4-35B-A3B · PV-MACaQ 3-bit · 9 GB expert cache** — С DFlash2 средняя скорость на трёх заданиях составила 79,18 токена/с. На одной и той же правке кода получили 74,94 токена/с против 31,68 без черновой модели.
 
 ### Что нового в v0.21.0 ([список изменений](CHANGELOG.md))
 

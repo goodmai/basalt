@@ -144,6 +144,8 @@ struct OnlineFormalVerifierCoreTests {
         #expect(profile.contains("(deny default)"))
         #expect(!profile.contains("(allow default)"))
         #expect(profile.contains("(deny network*)"))
+        #expect(!profile.contains("(subpath \"/tmp\")"))
+        #expect(!profile.contains("(subpath \"/private/tmp\")"))
         #expect(profile.contains("(allow file-write* (subpath \""))
         #expect(profile.contains("(allow file-write* (literal \"/dev/null\"))"))
         #expect(throws: FormalVerificationError.self) {

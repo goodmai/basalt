@@ -211,7 +211,7 @@ extension GGUFImportTests {
         #expect(GGUFKernelTests.relativeError(restored, expected) < 1e-3)
     }
 
-    @Test("GGUFImporter.run on qwen3_next repacks 3D q4_0 expert banks in both grids, quantizes non-q4_0 3D banks under native, and skips out-of-range blk.N MTP tensors (#642)")
+    @Test("GGUFImporter.run on qwen3_next repacks Q4 experts, preserves native Q8 blocks and skips out-of-range MTP tensors (#642)")
     func qwen3NextEndToEndImport() throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: "gguf-qwen3next-e2e-\(UUID().uuidString)")
         let template = folder.appending(path: "template")
@@ -240,11 +240,14 @@ extension GGUFImportTests {
         let nativeOut = folder.appending(path: "native")
         let nativeSummary = try GGUFImporter(file: gguf, layout: layout, grid: .native, groupSize: 64, minimumBits: 2).run(output: nativeOut, template: template)
         #expect(nativeSummary.skipped == ["blk.4.attn_norm.weight", "mtp.fc.weight"])
-        #expect(nativeSummary.tensors == 3 && nativeSummary.bits == [4: 1, 8: 1] && nativeSummary.types == ["q8_0": 1])
+        #expect(nativeSummary.tensors == 3 && nativeSummary.bits == [4: 1] && nativeSummary.types == ["q8_0": 2])
         let nativeWeights = try Self.loadSafetensors(in: nativeOut)
         try Self.expectRepackedQ4ExpertBank(nativeWeights, expected: expectedQ4)
-        #expect(nativeWeights["model.layers.0.mlp.switch_mlp.up_proj.weight"]?.shape == [16, 32, 16])
-        #expect(nativeWeights["model.layers.0.mlp.switch_mlp.up_proj.scales"]?.shape == [16, 32, 1])
+        let nativeBank = try #require(nativeWeights["model.layers.0.mlp.switch_mlp.up_proj.weight"])
+        #expect(nativeBank.shape == [16, 32, 68])
+        #expect(nativeBank.dtype == .uint8)
+        #expect(nativeBank.asArray(UInt8.self) == q8ExpBytes)
+        #expect(nativeWeights["model.layers.0.mlp.switch_mlp.up_proj.scales"] == nil)
         #expect(!nativeWeights.keys.contains { $0.contains("layers.4.") })
 
         let affineOut = folder.appending(path: "affine")

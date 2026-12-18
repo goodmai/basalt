@@ -23,7 +23,7 @@
 📖 **Monograf 7:** [Visualisasi 3D dan proyeksi ruang bobot serta arsitektur MoE (2000–2027)](docs/monograph/weight-viz-3d.en.md) oleh Aleksei Boklag, dalam EN & RU ([semua](docs/monograph/README.md)) · daftar periksa [#1429](https://github.com/goodmai/basalt/issues/1429)
 
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Release v0.21.0](https://img.shields.io/badge/release-v0.21.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.21.0)
+[![Release v0.22.0](https://img.shields.io/badge/release-v0.22.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.22.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Security Audit](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
@@ -50,6 +50,10 @@
 <p align="center"><sub>Menjalankan model open-weight di Apple Silicon. Keluarga terverifikasi logit ada di bawah; paket terverifikasi tersedia di <a href="https://huggingface.co/goodmai">huggingface.co/goodmai</a> (lihat <a href="docs/models.md#verified-models">docs/models.md</a>). Model Anthropic bersifat closed-weight dan tidak ada di dalam hive; <i>API</i> Anthropic didukung sehingga Claude Code dapat berkomunikasi langsung dengan model lokal.</sub></p>
 
 **Lima hal dalam satu repositori:** server inferensi lokal yang berbicara OpenAI/Anthropic/MCP, kuantisasi universal any-to-any & pelatihan LoRA/PV-MACaQ, `basalt compose` multi-model deklaratif, mikroskop **Model X-Ray (Glass-Box)** (`xray` / `glassbox`) langsung, dan aplikasi native macOS 27 Liquid Glass.
+
+### Yang baru di v0.22.0 ([catatan perubahan](CHANGELOG.md))
+
+- **Qwen4-35B-A3B · PV-MACaQ 3-bit · 9 GB expert cache** — DFlash2 mencapai rata-rata 79,18 token/detik pada tiga tugas. Pada penyuntingan kode yang sama, DFlash2 meningkatkan laju dari 31,68 menjadi 74,94 token/detik.
 
 ### Yang baru di v0.21.0 ([catatan perubahan](CHANGELOG.md))
 

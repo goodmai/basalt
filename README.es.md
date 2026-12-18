@@ -23,7 +23,7 @@
 📖 **Monografía 7:** [Visualización 3D y proyecciones de espacios de pesos y arquitecturas MoE (2000–2027)](docs/monograph/weight-viz-3d.en.md) por Aleksei Boklag, en EN y RU ([todos](docs/monograph/README.md)) · lista de verificación [#1429](https://github.com/goodmai/basalt/issues/1429)
 
 [![Sitio web](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Versión v0.21.0](https://img.shields.io/badge/release-v0.21.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.21.0)
+[![Versión v0.22.0](https://img.shields.io/badge/release-v0.22.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.22.0)
 [![CI Release](https://img.shields.io/badge/CI%20Release-passing-brightgreen.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Auditoría de seguridad](https://img.shields.io/badge/Security%20Audit-passing-brightgreen.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![Licencia: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
@@ -50,6 +50,10 @@
 <p align="center"><sub>Ejecuta modelos de pesos abiertos en Apple Silicon. Familias verificadas por logits más abajo; los paquetes verificados viven en <a href="https://huggingface.co/goodmai">huggingface.co/goodmai</a> (ver <a href="docs/models.md#verified-models">docs/models.md</a>). Los modelos de Anthropic son de pesos cerrados y no están en la colmena; la <i>API</i> de Anthropic es compatible para que Claude Code hable directamente con modelos locales.</sub></p>
 
 **Cinco cosas en un solo repositorio:** un servidor de inferencia local que habla OpenAI/Anthropic/MCP, cuantización universal de cualquiera a cualquiera y entrenamiento LoRA/PV-MACaQ, `basalt compose` declarativo multimodelo, un microscopio en vivo **Model X-Ray (Glass-Box)** (`xray` / `glassbox`) y una app nativa de macOS 27 Liquid Glass.
+
+### Novedades de v0.22.0 ([registro de cambios](CHANGELOG.md))
+
+- **Qwen4-35B-A3B · PV-MACaQ 3-bit · 9 GB expert cache** — DFlash2 promedió 79,18 tokens/s en tres tareas. En la misma edición de código pasó de 31,68 a 74,94 tokens/s al activar DFlash2.
 
 ### Novedades de v0.21.0 ([registro de cambios](CHANGELOG.md))
 

@@ -23,7 +23,7 @@
 📖 **Monografia 7:** [Taswira ya 3D na makadirio ya nafasi za uzito na miundo ya MoE (2000–2027)](docs/monograph/weight-viz-3d.en.md) na Aleksei Boklag, katika EN na RU ([zote](docs/monograph/README.md)) · orodha hakiki [#1429](https://github.com/goodmai/basalt/issues/1429)
 
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Release v0.21.0](https://img.shields.io/badge/release-v0.21.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.21.0)
+[![Release v0.22.0](https://img.shields.io/badge/release-v0.22.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.22.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Security Audit](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
@@ -50,6 +50,10 @@
 <p align="center"><sub>Huendesha modeli zenye uzito huria kwenye Apple Silicon. Familia zilizothibitishwa kwa logit ziko hapa chini; vifurushi vilivyothibitishwa viko katika <a href="https://huggingface.co/goodmai">huggingface.co/goodmai</a> (tazama <a href="docs/models.md#verified-models">docs/models.md</a>). Modeli za Anthropic zina uzito funge na haziko kwenye mzinga; <i>API</i> ya Anthropic inaungwa mkono ili Claude Code iwasiliane moja kwa moja na modeli za ndani.</sub></p>
 
 **Vitu vitano katika hazina moja:** seva ya ubashiri ya ndani inayozungumza OpenAI/Anthropic/MCP, quantization ya ulimwengu wote ya aina-yoyote-kwenda-yoyote na mafunzo ya LoRA/PV-MACaQ, `basalt compose` ya kutangaza modeli nyingi, darubini hai ya **Model X-Ray (Glass-Box)** (`xray` / `glassbox`), na programu asili ya macOS 27 Liquid Glass.
+
+### Mambo mapya katika v0.22.0 ([orodha ya mabadiliko](CHANGELOG.md))
+
+- **Qwen4-35B-A3B · PV-MACaQ 3-bit · 9 GB expert cache** — DFlash2 ilifikia wastani wa tokeni 79.18 kwa sekunde katika kazi tatu. Katika uhariri uleule wa msimbo, DFlash2 iliongeza kasi kutoka tokeni 31.68 hadi 74.94 kwa sekunde.
 
 ### Mambo mapya katika v0.21.0 ([orodha ya mabadiliko](CHANGELOG.md))
 

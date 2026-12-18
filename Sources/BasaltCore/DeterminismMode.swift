@@ -32,7 +32,7 @@ public struct DeterminismMode: Sendable, Codable, Equatable {
     public var fixedSpeculativeWindow: Int? { enabled ? fixedSpeculativeDepth * fixedSpeculativeWidth : nil }
 
     public static func fromEnvironment(
-        _ env: [String: String] = ProcessInfo.processInfo.environment
+        _ env: [String: String] = BasaltEnvironment.processValues
     ) -> DeterminismMode {
         let enabled = env["BASALT_DETERMINISTIC"] == "1" || env["STRATA_DETERMINISTIC"] == "1"
         let stateHash = enabled && (env["BASALT_STATE_HASH"] == "1" || env["STRATA_STATE_HASH"] == "1")

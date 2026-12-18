@@ -97,6 +97,10 @@ final class BasaltDeepseekV3DecoderLayer: Module {
         let latentOut = MLXFast.scaledDotProductAttention(
             queries: qAbs, keys: latent, values: latent, scale: selfAttn.mla.scale, mask: .array(peScores)
         )
+        if let moe = mlp as? BasaltDeepseekV3MoE, moe.switchMLP.gateProj is UntracedModule {
+            let hidden = x + selfAttn.finishDecodeOutput(latentOut)
+            return hidden + moe(postAttentionLayerNorm(hidden))
+        }
         return postAttnTrace(self, [x, latentOut])[0]
     }
 }

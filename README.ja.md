@@ -23,7 +23,7 @@
 📖 **モノグラフ 7:** [重み空間と MoE アーキテクチャの 3D 可視化と射影（2000–2027）](docs/monograph/weight-viz-3d.en.md)（Aleksei Boklag 著、EN・RU 対応（[一覧](docs/monograph/README.md)） · チェックリスト [#1429](https://github.com/goodmai/basalt/issues/1429)）
 
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Release v0.21.0](https://img.shields.io/badge/release-v0.21.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.21.0)
+[![Release v0.22.0](https://img.shields.io/badge/release-v0.22.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.22.0)
 [![CI Release](https://img.shields.io/badge/actions-release-0A84FF.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Security Audit](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
@@ -50,6 +50,10 @@
 <p align="center"><sub>Apple Silicon 上でオープンウェイトモデルを実行します。ロジット検証済みファミリーは以下の通りで、検証済みパックは <a href="https://huggingface.co/goodmai">huggingface.co/goodmai</a> にあります（<a href="docs/models.md#verified-models">docs/models.md</a> を参照）。Anthropic のモデルはクローズドウェイトでありハイブには含まれませんが、Anthropic <i>API</i> をサポートしているため、Claude Code からローカルモデルへ直接接続できます。</sub></p>
 
 **1 つのリポジトリに 5 つの機能:** OpenAI/Anthropic/MCP に対応するローカル推論サーバー、汎用 any-to-any 量子化および LoRA/PV-MACaQ 学習、宣言的マルチモデル `basalt compose`、ライブ **Model X-Ray (Glass-Box)**（`xray` / `glassbox`）顕微鏡、そしてネイティブの macOS 27 Liquid Glass アプリ。
+
+### v0.22.0 の新機能（[変更履歴](CHANGELOG.md)）
+
+- **Qwen4-35B-A3B · PV-MACaQ 3-bit · 9 GB expert cache** — DFlash2 は3タスク平均で 79.18 トークン/秒を記録。同じコード編集では無効時の 31.68 から 74.94 トークン/秒に向上しました。
 
 ### v0.21.0 の新機能（[変更履歴](CHANGELOG.md)）
 

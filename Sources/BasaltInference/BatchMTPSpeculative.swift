@@ -24,7 +24,7 @@ public struct BatchMTPConfig: Sendable, Equatable {
     }
 
     public static func fromEnvironment(
-        _ env: [String: String] = ProcessInfo.processInfo.environment
+        _ env: [String: String] = BasaltEnvironment.processValues
     ) -> BatchMTPConfig {
         let enabled = env["STRATA_BATCH_MTP"] == "1" || env["BASALT_BATCH_MTP"] == "1"
         let groups = env["BASALT_BATCH_GROUPS"].flatMap(Int.init) ?? 1

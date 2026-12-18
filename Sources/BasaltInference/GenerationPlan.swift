@@ -133,15 +133,14 @@ struct GenerationPlan: Equatable, Sendable {
         to plan: inout GenerationPlan, _ request: GenerationRequest, precision: KVPrecision?, _ settings: Settings, _ facts: Facts
     ) {
         let standardTokens = isStandardTokenGeneration(settings: settings, facts: facts)
-        let explicitLookup = request.speculativeLookup ?? settings.speculativeLookup
+        let explicitLookup = (request.speculativeLookup ?? settings.speculativeLookup)
+            && standardTokens && settings.capabilities.allows(.speculativeLookup)
         let canAutoMTP = standardTokens && settings.capabilities.allows(.mtp)
             && drafts(plan, request, precision: precision, settings: settings, facts)
         let allowAutoLookup = standardTokens && autoLookupEligible(plan, request, precision: precision, settings: settings)
         let allowChainLookup = allowsLookupChain(plan: plan, standardTokens: standardTokens, precision: precision, settings: settings)
-        plan.drafts = (explicitLookup && !settings.lookupChain) ? canAutoMTP : (!settings.disableMTP && canAutoMTP)
-        plan.speculativeLookup = explicitLookup
-            ? (standardTokens && settings.capabilities.allows(.speculativeLookup))
-            : ((!plan.drafts && allowAutoLookup) || (plan.drafts && allowChainLookup))
+        plan.drafts = !settings.disableMTP && canAutoMTP && (!explicitLookup || allowChainLookup)
+        plan.speculativeLookup = explicitLookup || (!plan.drafts && allowAutoLookup) || (plan.drafts && allowChainLookup)
         applyAnchorsAndBlend(to: &plan, standardTokens: standardTokens, settings: settings, facts: facts)
     }
 
