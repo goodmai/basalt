@@ -6,6 +6,7 @@ import MLXNN
 package final class Qwen4CompiledDecodeTrace: CompiledTraceInvalidating {
     private var gdnStep: (([MLXArray]) -> [MLXArray])?
     private var qsaPostStep: (([MLXArray]) -> [MLXArray])?
+    weak var nextVerifyGate: Linear?
 
     package init() {}
 

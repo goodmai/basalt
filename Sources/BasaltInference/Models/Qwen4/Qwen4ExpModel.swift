@@ -55,6 +55,7 @@ package final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
         }
         probe?.routerTopK(layer: layerIdx, indices: indices, gates: weights)
         if let fused = fusedDecodeForward(x, indices: indices, weights: weights) { return fused }
+        if let fusedVerify = fusedVerifyForward(x, indices: indices, weights: weights) { return fusedVerify }
         let expertOut = switchMLP(x, indices)
         let sharedOut = sharedExpert?(x)
         let sharedGateLogit = sharedOut != nil ? sharedExpertGate?(x) : nil
@@ -210,6 +211,9 @@ public final class Qwen4ExpTextModel: Module {
             dimensions: config.base.hiddenSize
         )
         let built = (0 ..< config.base.numHiddenLayers).map { Qwen4ExpDecoderLayer(config, layerIdx: $0) }
+        for idx in 0 ..< max(0, built.count - 1) {
+            built[idx].compiledDecode.nextVerifyGate = (built[idx + 1].mlp as? Qwen4ExpSparseMoeBlock)?.gate
+        }
         self._layers.wrappedValue = built
         self._hyperConnectionMixer.wrappedValue = Qwen4GatedResidual(config.base, useCombine: false)
         self.firstIndexedIndex = built.firstIndex { !$0.isLinear }

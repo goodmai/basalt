@@ -3,6 +3,36 @@ import Foundation
 import MLX
 
 package enum DFlash2MetalKernels {
+    private static let convSingleKernel = MLXFast.metalKernel(
+        name: "df2_conv_single",
+        inputNames: ["x", "dyn", "base", "resid", "meta"],
+        outputNames: ["out"],
+        source: """
+        const uint i = thread_position_in_grid.x;
+        const uint rows = basalt_load_u32(meta, 0ul);
+        const uint H = basalt_load_u32(meta, 1ul);
+        const uint group = basalt_load_u32(meta, 2ul);
+        const uint dyn_stride = basalt_load_u32(meta, 3ul);
+        const uint has_resid = basalt_load_u32(meta, 4ul);
+        const uint branch_off = basalt_load_u32(meta, 5ul);
+        if (i >= rows * H) { return; }
+        const uint b = i / H;
+        const uint c = i % H;
+        const uint groups = H / group;
+        float acc = 0.0f;
+        for (uint o = 0u; o < 2u; ++o) {
+            if (b < o) { continue; }
+            const float bv = float(base[o * H + c]);
+            const float dv = float(dyn[b * dyn_stride + branch_off + o * groups + c / group]);
+            const float k = bv + dv;
+            acc = fma(k, float(x[(b - o) * H + c]), acc);
+        }
+        const float v = has_resid != 0u ? (float(resid[i]) + acc) : acc;
+        out[i] = static_cast<T>(v);
+        """,
+        header: DFlash2MetalMSL.header
+    )
+
     private static let convDualKernel = MLXFast.metalKernel(
         name: "df2_conv_h",
         inputNames: ["x", "dyn", "base", "resid", "meta"],
@@ -119,7 +149,30 @@ extension DFlash2MetalKernels {
     }
 
     package static func conv(_ inputs: ConvInputs) -> MLXArray? {
-        convDual(inputs)?.f32
+        guard Device.defaultDevice() == .gpu, inputs.x.ndim == 3, inputs.x.dim(0) == 1 else { return nil }
+        let rows = inputs.x.dim(1)
+        let hidden = inputs.x.dim(2)
+        guard rows > 0, hidden > 0, inputs.groupSize > 0, hidden.isMultiple(of: inputs.groupSize) else { return nil }
+        let groups = hidden / inputs.groupSize
+        let dynStride = 4 * groups
+        let branchOffset = inputs.branch == 0 ? 0 : 2 * groups
+        let total = rows * hidden
+        let hasResid: UInt32 = inputs.residual != nil ? 1 : 0
+        let outDType = inputs.x.dtype
+        let resid = contiguous((inputs.residual ?? MLXArray.zeros([8], dtype: outDType)).reshaped(-1))
+        let meta = MLXArray([
+            UInt32(rows), UInt32(hidden), UInt32(inputs.groupSize),
+            UInt32(dynStride), hasResid, UInt32(branchOffset), 0, 0,
+        ])
+        let grid = (((total + 255) / 256) * 256, 1, 1)
+        return convSingleKernel(
+            [contiguous(inputs.x.reshaped(-1)), contiguous(inputs.dyn.reshaped(-1)), contiguous(inputs.base.reshaped(-1)), resid, meta],
+            template: [("T", outDType)],
+            grid: grid,
+            threadGroup: (256, 1, 1),
+            outputShapes: [[1, rows, hidden]],
+            outputDTypes: [outDType]
+        )[0]
     }
 
     package static func convDual(_ inputs: ConvInputs) -> (f32: MLXArray, f16: MLXArray)? {
@@ -140,7 +193,7 @@ extension DFlash2MetalKernels {
         let grid = (((total + 255) / 256) * 256, 1, 1)
         let outs = convDualKernel(
             [contiguous(inputs.x.reshaped(-1)), contiguous(inputs.dyn.reshaped(-1)), contiguous(inputs.base.reshaped(-1)), resid, meta],
-            template: [("DUAL_H", 1)],
+            template: [("T", DType.float32), ("DUAL_H", 1)],
             grid: grid,
             threadGroup: (256, 1, 1),
             outputShapes: [[1, rows, hidden], [1, rows, hidden]],
@@ -365,6 +418,7 @@ extension DFlash2MetalKernels {
         let topk = req.unaryValues.dim(1)
         guard rows > 0, topk > 0, topk <= 16 else { return nil }
         let meta = MLXArray([UInt32(req.rank), UInt32(rows), UInt32(topk), 0, 0, 0, 0, 0])
+        let anchorPadded = concatenated([req.anchorToken.asType(.int32).reshaped(1), MLXArray.zeros([7], dtype: .int32)], axis: 0)
         let outs = selectKernel(
             [
                 contiguous(req.hiddenProj.asType(.float32).reshaped(-1)),
@@ -372,7 +426,7 @@ extension DFlash2MetalKernels {
                 contiguous(req.candidateTokens.asType(.int32).reshaped(-1)),
                 contiguous(req.predecessorCodebook.reshaped(-1)),
                 contiguous(req.successorCodebook.reshaped(-1)),
-                contiguous(req.anchorToken.asType(.int32).reshaped(-1)),
+                anchorPadded,
                 meta,
             ],
             template: [("IS_Q4", req.isQ4 ? 1 : 0)],

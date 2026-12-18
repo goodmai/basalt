@@ -85,8 +85,11 @@ extension DFlashSidecarAdapter {
                   let shortlist = try? DraftShortlistVocabulary(head: headSlot, mask: mask, sourcePath: binURL.path) else {
                 return nil
             }
-            if let bits = requantizeBits, let req = try? shortlist.requantizedHead(bits: bits, groupSize: 32) {
-                return req
+            if let bits = requantizeBits {
+                let alreadyCompact = (shortlist.draftHead as? QuantizedLinear).map { $0.bits <= bits } ?? false
+                if !alreadyCompact, let req = try? shortlist.requantizedHead(bits: bits, groupSize: 32) {
+                    return req
+                }
             }
             return shortlist
         }
@@ -95,8 +98,11 @@ extension DFlashSidecarAdapter {
                   let shortlist = try? DraftShortlistVocabulary(embedding: embedSlot, mask: mask, sourcePath: binURL.path) else {
                 return nil
             }
-            if let bits = requantizeBits, let req = try? shortlist.requantizedHead(bits: bits, groupSize: 32) {
-                return req
+            if let bits = requantizeBits {
+                let alreadyCompact = (shortlist.draftHead as? QuantizedLinear).map { $0.bits <= bits } ?? false
+                if !alreadyCompact, let req = try? shortlist.requantizedHead(bits: bits, groupSize: 32) {
+                    return req
+                }
             }
             return shortlist
         }

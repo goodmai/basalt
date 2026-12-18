@@ -2,6 +2,16 @@ import BasaltCore
 import Foundation
 import MLX
 
+struct VerifySplitLoadResult {
+    let group: Int
+    let hasFlight: Bool
+    let residentPairs: [Int]
+    let missingPairs: [Int]
+    let combineInv: [Int32]
+
+    var hasSplit: Bool { !residentPairs.isEmpty && !missingPairs.isEmpty }
+}
+
 struct OptimisticWindowTracker: Sendable, Equatable {
     static let defaultWindow = 4
     static let minWindow = 1
@@ -116,6 +126,120 @@ extension ExpertStore {
         }
     }
 
+    func recordPendingSlotReads(modules targetModules: [Int], output: MLXArray) {
+        for module in targetModules {
+            pendingSlotReads[module] = output
+        }
+    }
+}
+
+extension ExpertStore {
+    func beginSplitVerifyLoad(group: Int, routed: [Int]) -> VerifySplitLoadResult? {
+        guard group >= 0, group < groups.count, !routed.isEmpty else { return nil }
+        let state = groups[group]
+        let unique = Self.uniqueSortedExperts(routed)
+        guard modules[state.entry].table.capacity >= unique.count else { return nil }
+        finishInFlight(state)
+        routing.record(module: state.layer, routed)
+        observeDecode(group: group, routed: routed)
+        var residentPairs: [Int] = []
+        var missingPairs: [Int] = []
+        residentPairs.reserveCapacity(routed.count)
+        for (pairIdx, expId) in routed.enumerated() {
+            let isRes = state.modules.allSatisfy { modules[$0].table.slot(of: expId) != nil }
+            if isRes { residentPairs.append(pairIdx) } else { missingPairs.append(pairIdx) }
+        }
+        if missingPairs.isEmpty {
+            for member in state.modules {
+                modules[member].table.touchResidents(unique)
+                stats.hits += unique.count
+            }
+            return VerifySplitLoadResult(group: group, hasFlight: false, residentPairs: residentPairs, missingPairs: [], combineInv: [])
+        }
+        var batch: [ExpertReader.Request] = []
+        var dirtyModules: [Int] = []
+        for member in state.modules {
+            guard let placement = modules[member].table.place(unique) else { return nil }
+            stats.hits += unique.count - placement.misses
+            stats.misses += placement.misses
+            stats.evictions += placement.evictions
+            stats.prefetchHits += placement.prefetchHits
+            recordCarryoverWaste(module: member, wastedSlots: placement.carryoverWasted)
+            if !placement.loads.isEmpty {
+                dirtyModules.append(member)
+                let rem = resolveLoadsThroughRAMTier(module: member, loads: placement.loads)
+                if !rem.isEmpty { batch += requests(module: member, rem) }
+            }
+        }
+        if batch.isEmpty {
+            return VerifySplitLoadResult(group: group, hasFlight: false, residentPairs: [], missingPairs: [], combineInv: [])
+        }
+        synchronizeSlotWrites(modules: dirtyModules)
+        let totalBytes = batch.reduce(Int64(0)) { $0 + Int64($1.count) }
+        stats.bytesRead += ByteCount(totalBytes)
+        if residentPairs.isEmpty {
+            ExpertReader.InFlight(batch).finish()
+            stats.reqBytesExposed += ByteCount(totalBytes)
+            return VerifySplitLoadResult(group: group, hasFlight: false, residentPairs: [], missingPairs: [], combineInv: [])
+        }
+        state.inFlight = ExpertReader.InFlight(batch)
+        stats.reqBytesHidden += ByteCount(totalBytes)
+        var combInv = [Int32](repeating: 0, count: routed.count)
+        let resCount = residentPairs.count
+        for (i, p) in residentPairs.enumerated() { combInv[p] = Int32(i) }
+        for (i, p) in missingPairs.enumerated() { combInv[p] = Int32(resCount + i) }
+        return VerifySplitLoadResult(group: group, hasFlight: true, residentPairs: residentPairs, missingPairs: missingPairs, combineInv: combInv)
+    }
+
+    func finishSplitVerifyLoad(_ result: VerifySplitLoadResult) {
+        guard result.hasFlight, result.group >= 0, result.group < groups.count else { return }
+        finishInFlight(groups[result.group])
+    }
+
+    func beginNextLayerVerifyPrefetch(group: Int, predicted: [Int], maxMissing: Int = 2, minVotes: Int = 2) {
+        guard nextLayerPrefetch, maxMissing > 0,
+              group >= 0, group < groups.count, !predicted.isEmpty
+        else { return }
+        let state = groups[group]
+        guard state.inFlight == nil, state.packFlight == nil else { return }
+        let numExp = layouts[state.entry].numExperts
+        var counts = [Int](repeating: 0, count: numExp)
+        var missingCandidates: [Int] = []
+        missingCandidates.reserveCapacity(16)
+        for expId in predicted where expId >= 0 && expId < numExp {
+            if counts[expId] == 0 {
+                let isRes = state.modules.allSatisfy { modules[$0].table.slot(of: expId) != nil }
+                if !isRes { missingCandidates.append(expId) }
+            }
+            counts[expId] += 1
+        }
+        let filtered = missingCandidates.filter { counts[$0] >= minVotes }
+        guard !filtered.isEmpty else { return }
+        let chosen = filtered.count > maxMissing
+            ? Array(filtered.sorted { counts[$0] > counts[$1] }.prefix(maxMissing))
+            : filtered
+        var batch: [ExpertReader.Request] = []
+        var dirtyModules: [Int] = []
+        for member in state.modules {
+            guard let placement = modules[member].table.place(chosen, prefetch: true) else { continue }
+            stats.evictions += placement.evictions
+            if !placement.loads.isEmpty {
+                dirtyModules.append(member)
+                let rem = resolveLoadsThroughRAMTier(module: member, loads: placement.loads)
+                if !rem.isEmpty { batch += requests(module: member, rem) }
+            }
+        }
+        guard !batch.isEmpty else { return }
+        synchronizeSlotWrites(modules: dirtyModules)
+        let totalBytes = batch.reduce(Int64(0)) { $0 + Int64($1.count) }
+        stats.bytesRead += ByteCount(totalBytes)
+        stats.reqBytesHidden += ByteCount(totalBytes)
+        stats.prefetched += chosen.count * state.modules.count
+        state.inFlight = ExpertReader.InFlight(batch)
+    }
+}
+
+extension ExpertStore {
     func synchronizeSlotWrites(modules targetModules: [Int]) {
         guard !targetModules.isEmpty else { return }
         var pending: [MLXArray] = []

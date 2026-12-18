@@ -16,7 +16,7 @@ public struct DFlash2PlanKey: Hashable, Sendable {
     }
 }
 
-public final class DFlash2PerWidthPlanCache {
+public final class DFlash2PerWidthPlanCache: CompiledTraceInvalidating {
     public private(set) var ndraftCap: Int
     private var compiledByKey: [DFlash2PlanKey: ([MLXArray]) -> [MLXArray]] = [:]
 

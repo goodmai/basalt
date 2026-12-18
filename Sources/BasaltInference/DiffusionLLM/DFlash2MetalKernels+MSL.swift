@@ -30,7 +30,7 @@ enum DFlash2MetalMSL {
             acc = fma(k, float(x[(b - o) * H + c]), acc);
         }
         const float v = has_resid != 0u ? (float(resid[i]) + acc) : acc;
-        out[i] = v;
+        out[i] = static_cast<T>(v);
         if (DUAL_H != 0) {
             outh[i] = half(v);
         }

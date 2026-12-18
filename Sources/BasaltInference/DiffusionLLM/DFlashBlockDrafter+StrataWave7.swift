@@ -90,31 +90,9 @@ extension DFlashAttention {
     ) {
         let count = context.dim(1)
         guard count > 0 else { return }
-        let projK = wk(context).reshaped(count, numKVHeads * headDim)
+        let rawK = kNorm(wk(context).reshaped(1, count, numKVHeads, headDim)).transposed(0, 2, 1, 3)
+        let kRoped = rope(rawK, offset: startPos)[0].transposed(1, 0, 2)
         let projV = wv(context).reshaped(count, numKVHeads, headDim)
-        let positions = Array(startPos ..< (startPos + count))
-        let kRoped: MLXArray
-        if Device.defaultDevice() == .gpu, headDim <= 128, headDim.isMultiple(of: 2) {
-            let table = DFlashRingKVCache.ropeTable(positions: positions, headDim: headDim, theta: ropeTheta)
-            if let gpuK = DFlash2MetalKernels.normRope(
-                DFlash2MetalKernels.NormRopeRequest(
-                    input: projK,
-                    gamma: kNorm.weight,
-                    cosSinTable: table,
-                    heads: numKVHeads,
-                    headDim: headDim,
-                    eps: rmsNormEps
-                )
-            ) {
-                kRoped = gpuK
-            } else {
-                let rawK = kNorm(projK.reshaped(1, count, numKVHeads, headDim)).transposed(0, 2, 1, 3)
-                kRoped = rope(rawK, offset: startPos)[0].transposed(1, 0, 2)
-            }
-        } else {
-            let rawK = kNorm(projK.reshaped(1, count, numKVHeads, headDim)).transposed(0, 2, 1, 3)
-            kRoped = rope(rawK, offset: startPos)[0].transposed(1, 0, 2)
-        }
         ringCache.writeSlotRows(layer: layerIndex, keys: kRoped, values: projV, startPos: startPos)
     }
 
@@ -132,7 +110,7 @@ extension DFlashAttention {
         let kBlk = rope(rawKBlk, offset: max(0, queryOffset))
         let vBlk = wv(x).reshaped(batch, blockLen, numKVHeads, headDim).transposed(0, 2, 1, 3)
         let (kCtx, vCtx) = ringCache.readWindowedKV(layer: layerIndex, anchorPos: queryOffset)
-        if useMetalAttention, batch == 1, blockLen <= 8, headDim <= 128,
+        if useMetalAttention, kCtx.dtype != .bfloat16, batch == 1, blockLen <= 8, headDim <= 128,
            let gpuOut = DFlash2MetalKernels.windowedAttentionDual(
                DFlash2MetalKernels.WindowedAttentionRequest(
                    q: q[0].transposed(1, 0, 2),
@@ -149,8 +127,10 @@ extension DFlashAttention {
             return wo(gpuOut.f32.reshaped(1, blockLen, -1).asType(x.dtype))
         }
         let ctxLen = kCtx.dim(2)
-        let kAll = ctxLen > 0 ? concatenated([kCtx.asType(kBlk.dtype), kBlk], axis: 2) : kBlk
-        let vAll = ctxLen > 0 ? concatenated([vCtx.asType(vBlk.dtype), vBlk], axis: 2) : vBlk
+        let kCtxCast = kCtx.dtype == kBlk.dtype ? kCtx : kCtx.asType(kBlk.dtype)
+        let vCtxCast = vCtx.dtype == vBlk.dtype ? vCtx : vCtx.asType(vBlk.dtype)
+        let kAll = ctxLen > 0 ? concatenated([kCtxCast, kBlk], axis: 2) : kBlk
+        let vAll = ctxLen > 0 ? concatenated([vCtxCast, vBlk], axis: 2) : vBlk
         let maskMode = Self.blockAttentionMask(
             BlockMaskSpec(
                 blockLen: blockLen,

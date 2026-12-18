@@ -46,7 +46,14 @@ extension Qwen4ExpDecoderLayer {
 
     func applyMLP(_ afterAttn: MLXArray, probe: (any ForwardProbe)?) -> MLXArray {
         let mlpMix = mlpHyperConnection.mixRawInjection(afterAttn)
-        let mlpOut = Qwen4ForwardProbe.forwardMLP(mlp, input: mlpMix.mixed, layerIdx: layerIdx, probe: probe)
+        let mlpOut: MLXArray
+        if (probe == nil || probe is DFlash2AuxHiddenProbe),
+           let moe = mlp as? Qwen4ExpSparseMoeBlock,
+           let fast = moe.forwardVerifyWithNextGate(mlpMix.mixed, nextGate: compiledDecode.nextVerifyGate) {
+            mlpOut = fast
+        } else {
+            mlpOut = Qwen4ForwardProbe.forwardMLP(mlp, input: mlpMix.mixed, layerIdx: layerIdx, probe: probe)
+        }
         return Qwen4GatedResidual.combineRaw(
             hyperInput: afterAttn,
             sublayerOutput: mlpOut,

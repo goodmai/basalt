@@ -16,6 +16,10 @@ public final class DFlashRingKVCache: KVCache, Evaluatable {
     public private(set) var keysRing: [MLXArray]
     public private(set) var valuesRing: [MLXArray]
     public private(set) var compactRowLog: MLXArray
+    private var linearKeys: [MLXArray?]
+    private var linearValues: [MLXArray?]
+    private var linearStarts: [Int]
+    private var pendingRowLog: [(startPos: Int, rows: MLXArray)] = []
     public var floor: Int
     public var offset: Int
     public var nextPosition: Int { offset }
@@ -89,12 +93,19 @@ public final class DFlashRingKVCache: KVCache, Evaluatable {
             MLXArray.zeros([safeRing, safeHeads, safeDim], dtype: .float32)
         }
         self.compactRowLog = MLXArray.zeros([safeRing, safeHidden], dtype: .float16)
+        self.linearKeys = Array(repeating: nil, count: safeLayers)
+        self.linearValues = Array(repeating: nil, count: safeLayers)
+        self.linearStarts = Array(repeating: 0, count: safeLayers)
     }
 
     public var state: [MLXArray] {
-        get { keysRing + valuesRing + [compactRowLog] }
+        get {
+            flushAllToRing()
+            return keysRing + valuesRing + [compactRowLog]
+        }
         set {
             guard newValue.count >= layerCount * 2 + 1 else { return }
+            clearFastLinearState()
             keysRing = Array(newValue[0 ..< layerCount])
             valuesRing = Array(newValue[layerCount ..< (2 * layerCount)])
             compactRowLog = newValue[2 * layerCount]
@@ -111,7 +122,23 @@ public final class DFlashRingKVCache: KVCache, Evaluatable {
         }
     }
 
-    public func innerState() -> [MLXArray] { state }
+    public func innerState() -> [MLXArray] {
+        var out: [MLXArray] = []
+        out.reserveCapacity(layerCount * 2 + pendingRowLog.count)
+        var anyLinear = false
+        for idx in 0 ..< layerCount {
+            if let k = linearKeys[idx], let v = linearValues[idx] {
+                out.append(k)
+                out.append(v)
+                anyLinear = true
+            }
+        }
+        if anyLinear {
+            for item in pendingRowLog { out.append(item.rows) }
+            return out
+        }
+        return state
+    }
 
     public func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
         let len = keys.dim(-2)
@@ -133,6 +160,7 @@ public final class DFlashRingKVCache: KVCache, Evaluatable {
     }
 
     public func copy() -> any KVCache {
+        flushAllToRing()
         var cfg = Configuration(
             layers: layerCount,
             ringSize: ringSize,
@@ -152,8 +180,75 @@ public final class DFlashRingKVCache: KVCache, Evaluatable {
 }
 
 extension DFlashRingKVCache {
+    private func clearFastLinearState() {
+        for idx in 0 ..< layerCount {
+            linearKeys[idx] = nil
+            linearValues[idx] = nil
+            linearStarts[idx] = 0
+        }
+        pendingRowLog.removeAll(keepingCapacity: true)
+    }
+
+    private func flushLayerToRing(_ layer: Int) {
+        guard let linK = linearKeys[layer], let linV = linearValues[layer] else { return }
+        let startPos = linearStarts[layer]
+        let kRows = linK[0].transposed(1, 0, 2)
+        let vRows = linV[0].transposed(1, 0, 2)
+        linearKeys[layer] = nil
+        linearValues[layer] = nil
+        writeSlotRowsToRing(layer: layer, keys: kRows, values: vRows, startPos: startPos)
+    }
+
+    private func flushRowLogToRing() {
+        guard !pendingRowLog.isEmpty else { return }
+        let items = pendingRowLog
+        pendingRowLog.removeAll(keepingCapacity: true)
+        for item in items {
+            writeRowLogToRing(rowsF16: item.rows, startPos: item.startPos)
+        }
+    }
+
+    private func flushAllToRing() {
+        for idx in 0 ..< layerCount { flushLayerToRing(idx) }
+        flushRowLogToRing()
+    }
+
     public func writeSlotRows(layer: Int, keys: MLXArray, values: MLXArray, startPos: Int) {
         guard layer >= 0, layer < layerCount else { return }
+        let count = keys.dim(0)
+        guard count > 0 else { return }
+        let kB16 = keys.asType(.bfloat16).reshaped(count, kvHeads, headDim).transposed(1, 0, 2).expandedDimensions(axis: 0)
+        let vB16 = values.asType(.bfloat16).reshaped(count, kvHeads, headDim).transposed(1, 0, 2).expandedDimensions(axis: 0)
+        if let curK = linearKeys[layer], let curV = linearValues[layer] {
+            let base = linearStarts[layer]
+            let end = base + curK.dim(2)
+            if startPos >= base, startPos <= end {
+                let prefixLen = startPos - base
+                var nextK = prefixLen == curK.dim(2) ? concatenated([curK, kB16], axis: 2)
+                    : (prefixLen > 0 ? concatenated([curK[0..., 0..., ..<prefixLen, 0...], kB16], axis: 2) : kB16)
+                var nextV = prefixLen == curV.dim(2) ? concatenated([curV, vB16], axis: 2)
+                    : (prefixLen > 0 ? concatenated([curV[0..., 0..., ..<prefixLen, 0...], vB16], axis: 2) : vB16)
+                if nextK.dim(2) > ringSize {
+                    let drop = nextK.dim(2) - window
+                    linearStarts[layer] = base + drop
+                    nextK = nextK[0..., 0..., drop..., 0...]
+                    nextV = nextV[0..., 0..., drop..., 0...]
+                }
+                linearKeys[layer] = nextK
+                linearValues[layer] = nextV
+                return
+            }
+            flushLayerToRing(layer)
+        } else if startPos >= floor, offset == 0 || startPos == floor {
+            linearStarts[layer] = startPos
+            linearKeys[layer] = kB16
+            linearValues[layer] = vB16
+            return
+        }
+        writeSlotRowsToRing(layer: layer, keys: keys, values: values, startPos: startPos)
+    }
+
+    private func writeSlotRowsToRing(layer: Int, keys: MLXArray, values: MLXArray, startPos: Int) {
         let count = keys.dim(0)
         guard count > 0 else { return }
         let posArray = MLXArray((startPos ..< (startPos + count)).map { Int32($0) })
@@ -177,11 +272,21 @@ extension DFlashRingKVCache {
         keysRing[layer] = clearedK.at[slotIdx].add(kF32)
         valuesRing[layer] = clearedV.at[slotIdx].add(vF32)
     }
+}
 
+extension DFlashRingKVCache {
     public func writeRowLog(hiddenNormRows: MLXArray, startPos: Int) {
         let count = hiddenNormRows.dim(0)
         guard count > 0, hiddenNormRows.dim(-1) == hiddenSize else { return }
         let rowsF16 = hiddenNormRows.asType(.float16).reshaped(count, hiddenSize)
+        pendingRowLog.append((startPos: startPos, rows: rowsF16))
+        if pendingRowLog.count > 256 {
+            flushRowLogToRing()
+        }
+    }
+
+    private func writeRowLogToRing(rowsF16: MLXArray, startPos: Int) {
+        let count = rowsF16.dim(0)
         let posArray = MLXArray((startPos ..< (startPos + count)).map { Int32($0) })
         if let scattered = DFlash2MetalKernels.scatterRingRows(
             existing: compactRowLog, updates: rowsF16, positions: posArray, ringSize: ringSize
@@ -195,6 +300,7 @@ extension DFlashRingKVCache {
     }
 
     public func gatherRowLog(startPos: Int, count: Int) -> MLXArray {
+        flushRowLogToRing()
         guard count > 0 else { return MLXArray.zeros([0, hiddenSize], dtype: .float16) }
         let posArray = MLXArray((startPos ..< (startPos + count)).map { Int32($0) })
         if let gathered = DFlash2MetalKernels.gatherRingRows(
@@ -229,6 +335,17 @@ extension DFlashRingKVCache {
                 MLXArray.zeros([1, kvHeads, 0, headDim], dtype: .float32),
                 MLXArray.zeros([1, kvHeads, 0, headDim], dtype: .float32)
             )
+        }
+        if let linK = linearKeys[layer], let linV = linearValues[layer] {
+            let base = linearStarts[layer]
+            let end = base + linK.dim(2)
+            if lo >= base, anchorPos <= end {
+                return (
+                    linK[0..., 0..., (lo - base) ..< (anchorPos - base), 0...],
+                    linV[0..., 0..., (lo - base) ..< (anchorPos - base), 0...]
+                )
+            }
+            flushLayerToRing(layer)
         }
         let posArray = MLXArray((lo ..< anchorPos).map { Int32($0) })
         let kFlat = DFlash2MetalKernels.gatherRingRows(log: keysRing[layer], positions: posArray, ringSize: ringSize)

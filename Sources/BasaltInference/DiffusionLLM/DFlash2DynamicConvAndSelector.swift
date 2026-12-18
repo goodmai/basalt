@@ -44,7 +44,7 @@ public final class DFlash2DynamicConv2Tap: Module {
            let gpuOut = DFlash2MetalKernels.conv(DFlash2MetalKernels.ConvInputs(
                x: x, dyn: dyn, base: branchBase, residual: residual, groupSize: groupSize, branch: branch
            )) {
-            return gpuOut.asType(x.dtype)
+            return gpuOut
         }
         return applyBranchReference(x, branch: branch, dyn: dyn, residual: residual)
     }
@@ -114,14 +114,14 @@ public final class DFlash2CandidateSelector: Module {
         useMetalKernel: Bool = true
     ) -> (tokens: MLXArray, probs: MLXArray) {
         let rows = unaryLogits.dim(1)
-        let logits2D = unaryLogits[0].asType(.float32)
+        let logits2D = unaryLogits[0]
         let k = min(topK, logits2D.dim(1))
         let topCandidates: (values: MLXArray, tokens: MLXArray)
         if useMetalKernel,
            let gpuTopK = DFlash2MetalKernels.topK16(logits: logits2D, vocabMap: vocabMap, k: k) {
             topCandidates = gpuTopK
         } else {
-            topCandidates = referenceTopK(logits2D: logits2D, vocabMap: vocabMap, k: k)
+            topCandidates = referenceTopK(logits2D: logits2D.asType(.float32), vocabMap: vocabMap, k: k)
         }
         let hp = hiddenProjection(hidden[0])[0 ..< rows, 0...]
         let seedVal = seedToken.reshaped(1).asType(.int32)
