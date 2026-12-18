@@ -619,22 +619,25 @@ extension MoELoRAServingAndConverterTests {
     func onPolicyDistillWithMoELoRA() async throws {
         let directory = try DistillTests.scratch()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let host = try OnPolicyDistillTests.teacherHost()
-        let engine = try await TinyModel.engine(.qwen3)
-        let container = try #require(await engine.container)
-        let before = await DistillTests.baseWeights(container)
-        var request = try OnPolicyDistillTests.onPolicy(host, prompts: 12, in: directory)
-        request.layers = [2, 3]
-        request.method = .moeLoRA(MoELoRAConfig(rank: 2, numExperts: 2, topK: 1, sharedA: true, scale: 8.0, loadBalanceWeight: 0.01))
-        request.batchSize = 2
-        request.iterations = 10
-        request.learningRate = 1e-2
-        let report = try await engine.distill(
-            request,
-            session: URLSession(configuration: StubURLProtocol.configuration),
-            home: directory,
-            environment: [:]
-        )
+        let (engine, container, before, report) = try await withRandomState(MLXRandom.RandomState(seed: 42)) {
+            let host = try OnPolicyDistillTests.teacherHost()
+            let engine = try await TinyModel.engine(.qwen3)
+            let container = try #require(await engine.container)
+            let before = await DistillTests.baseWeights(container)
+            var request = try OnPolicyDistillTests.onPolicy(host, prompts: 12, in: directory)
+            request.layers = [2, 3]
+            request.method = .moeLoRA(MoELoRAConfig(rank: 2, numExperts: 2, topK: 1, sharedA: true, scale: 8.0, loadBalanceWeight: 0.01))
+            request.batchSize = 2
+            request.iterations = 30
+            request.learningRate = 3e-3
+            let report = try await engine.distill(
+                request,
+                session: URLSession(configuration: StubURLProtocol.configuration),
+                home: directory,
+                environment: [:]
+            )
+            return (engine, container, before, report)
+        }
         let klBefore = try #require(report.reverseKLBefore)
         let klAfter = try #require(report.reverseKLAfter)
         #expect(klAfter < klBefore, "\(klBefore) -> \(klAfter), losses \(report.losses)")

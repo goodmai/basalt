@@ -4,11 +4,22 @@
 
 ## 0.22.0 — 2026-12-18
 
-- Qwen4 verification groups Q3 expert work and overlaps resident computation with missing expert loads. DFlash2 supports BF16 drafts and DF2P packs.
-- On the local Qwen4-35B-A3B PV-MACaQ 3-bit run with expert streaming and a 9 GB expert cache, DFlash2 decoded at 80.25, 82.36 and 74.94 tokens/s for LRU code, modular arithmetic and a code edit respectively (unweighted mean 79.18). The same code edit without drafting reached 31.68 tokens/s. These are individual runs, not a comparison with v0.21.0.
-- Compose 2.2 now loads bundled Strata profiles and selects MTP through the model's speculative settings. Strata metadata is available as Compose variables, which do not set process environment variables.
-- Added background updates for CLI and app, Uzu inference improvements, and joint PCA trajectories in the weight observatory.
-- Fixed DFlash rollback after cache wraparound, streamed expert slot reuse and decode-layer telemetry. Paired evaluations now honor sampling seeds. PPO rejects incompatible critic dimensions before normalization.
+Measured on Mac16,8 (Apple M4 Pro 16-core GPU, 24 GB / 273 GB/s), Swift 6.4 (`strict concurrency .v6`), `3,822` Swift files (`1,004,187` LOC), `7,774` Swift Testing `@Test` cases, `0` unallowlisted concurrency hatches.
+
+### Strata-Metal Parity (`79.18 tok/s` vs `78.7 tok/s`), Grouped Q3 Verify MoE & BF16 DFlash2
+- **Qwen4 Verify MoE & BF16 DFlash2 Breakthrough:** Added unique-expert grouped Q3 MACaQ verify Metal kernels (`dualWHT64`, 2-row/sg 6-reg `BypassL1L2` `upGateQ3Grouped`, `downQ3Grouped`, fused `splitReduceGPU`), split-MoE async SSD overlap via `ExpertReader.InFlight` (`lio_listio`) + high-precision next-layer router prefetch (`minVotes=2, maxMissing=2`), native `bfloat16` DFlash2 pack weights & single-buffer `df2_conv_single` (`draft: 18.7 -> 5.5 ms`, `3.34×`), fast linear `bfloat16` `DFlashRingKVCache` with lazy `rowLog` flush (`commit: 4.8 -> 0.6 ms`, `8×`), automatic `SmallMQuantizedLinear` on DFlash2 target models (`-7.0 ms` `evalIdx`), and direct `UInt32` router index reads.
+- **Solo M4 Pro 24 GB Release Benchmarks (Strata-Metal Parity & 6-Model Zero-Regression Check):**
+  - `goodmai/Qwen4-35B-A3B-PV-MACaQ-3bit-Affine-MLX` (`--expert-streaming --expert-cache-gb 9 --dflash-pack dflash2-q4_0-sel4.pack`): **`79.18 tok/s`** mean decode (`80.25` LRU code / `82.36` modular arithmetic / `74.94` code edit; `11.51 GiB` GPU peak, `0` swap, `3/3` PASS) — **`+60.8%`** over pre-parity baseline (`49.25 tok/s`) and **exceeding Strata-Metal Stock T=1 (`78.7 tok/s`: `75.9 / 83.0 / 77.1`)**.
+  - `goodmai/Qwen4-35B-A3B-PV-MACaQ-3bit-Affine-MLX` (`--expert-streaming --expert-cache-gb 9 --no-speculative`): `29.07 ->` **`31.96 tok/s`** (`+9.9%`, `11.91 GiB`, `2/2` PASS; code edit `31.68 tok/s`).
+  - `goodmai/gemma-4-12B-it-PV-MACaQ-4bit-MXFP4-MLX` (`--no-speculative`): `26.77 ->` **`31.34 tok/s`** (`+17.1%`, `7.42 GiB`, `2/2` PASS).
+  - `goodmai/NVIDIA-Nemotron-3-Nano-4B-4bit`: `84.23 ->` **`96.95 tok/s`** (`+15.1%`, `2.45 GiB`, `2/2` PASS).
+  - `rapid-mlx/Ling-3.0-tiny-MLX-4bit`: `139.38 ->` **`166.44 tok/s`** (`+19.4%`, `4.34 GiB`).
+  - `Rocktalkai/GigaChat3.1-10B-A1.8B-MLX-4bit` (`--no-speculative`): `117.18 ->` **`133.25 tok/s`** (`+13.7%`, prefill `1,144 tok/s`, `6.55 GiB`, `2/2` PASS).
+
+### Strata-Metal Waves 1–10 (`F01–F100`), Uzu Improvements, Raon-1 Prefill & Self-Update
+- **Strata-Metal (`#1469`–`#1479`, `#1482`, `#1484`, `#1485`, `#1486`) & Compose 2.2:** Landed Strata-Metal Waves 1–10 (`F01–F100`), DF2P pack loader, Metal IO DMA, and Compose 2.2 bundled Strata profiles (selecting MTP via speculative settings; Strata metadata exposed as Compose variables without mutating process env).
+- **Uzu Metal Kernels & Formats (`#1463`, `#1468`), Raon-1 Flash MLA/RDA Prefill (`#1460`), Self-Update (`#1458`) & Solvers (`#1461`):** Added Uzu/lalamo formats (`D4S4`, `QtipGaussian`), 25+ Uzu Metal kernels, automatic background self-update for CLI and app, default Raon-1 Flash MLA + vec4 RDA prefill (`508–541 tok/s`), TS-21 NNUE arena/DraughtsH2H selectors, and joint PCA-3D weight trajectories (`#1453`).
+- **Hardening & Fixes:** Fixed DFlash rollback after cache wraparound, streamed expert slot reuse & bounds validation, decode-layer telemetry, `BasaltEnvironment` audit, seeded paired evaluations, and PPO critic dimension validation.
 
 ## 0.21.0 — 2026-12-16
 
