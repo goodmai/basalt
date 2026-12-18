@@ -190,10 +190,9 @@ enum Raon1MHCWave2MSL {
         if (tid == 0u) {
             for (uint i = 0u; i < hc; ++i) {
                 pre_out[ulong(tok) * ulong(hc) + ulong(i)] = pre[i];
-                if (post_gate != 0u) {
-                    post_out[ulong(tok) * ulong(hc) + ulong(i)] =
-                        r1w2_sigmoid(m[hc + i] * scale[1] + base[hc + i]) * hc_mag + hc_eps;
-                }
+                post_out[ulong(tok) * ulong(hc) + ulong(i)] = post_gate != 0u
+                    ? r1w2_sigmoid(m[hc + i] * scale[1] + base[hc + i]) * hc_mag + hc_eps
+                    : 0.0f;
             }
         }
         const device float* xr = x + ulong(tok) * ulong(hc) * ulong(n);

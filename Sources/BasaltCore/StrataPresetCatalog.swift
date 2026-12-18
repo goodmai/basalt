@@ -14,9 +14,12 @@ public struct StrataTurnkeyPreset: Sendable, Codable, Equatable, Identifiable {
     public let badges: [String]
 
     public func toComposeSpecialist() -> V22ComposeSpecialist {
-        let envYAML = envOverrides
+        var variables = envOverrides
+        variables["STRATA_KV_QUANT"] = kvQuantMode
+        variables["STRATA_ZERO_CJK_DRAFT"] = zeroCJKDraft ? "1" : "0"
+        let envYAML = variables
             .sorted { $0.key < $1.key }
-            .map { "      \($0.key): \"\($0.value)\"" }
+            .map { "  \($0.key.lowercased()): \"\($0.value)\"" }
             .joined(separator: "\n")
         return V22ComposeSpecialist(
             id: id,
@@ -29,15 +32,11 @@ public struct StrataTurnkeyPreset: Sendable, Codable, Equatable, Identifiable {
                 version: "2.2"
                 name: \(id)
                 memory: auto
-                experimental:
-                  kv_cache_quant: \(kvQuantMode)
-                  mtp_speculate: \(mtpSpeculate)
-                  zero_cjk_draft: \(zeroCJKDraft)
-                  env:
+                variables:
                 \(envYAML)
                 models:
                   chat:
-                    source: \(primaryModel)
+                    source: \(primaryModel)\(mtpSpeculate ? "\n    speculative:\n      mode: mtp" : "")
                 pipeline:
                   answer: chat
                 """

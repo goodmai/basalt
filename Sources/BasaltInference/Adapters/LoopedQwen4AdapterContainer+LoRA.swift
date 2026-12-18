@@ -8,7 +8,7 @@ struct Qwen4LoopVHeadTileSpec: Sendable, Equatable {
     let headDim: Int
 
     static func fromEnvironment(
-        _ environment: [String: String] = ProcessInfo.processInfo.environment
+        _ environment: [String: String] = BasaltEnvironment.processValues
     ) -> Qwen4LoopVHeadTileSpec? {
         guard environment["STRATA_METAL_LOOP_VHEAD_TILE"] == "1" else { return nil }
         let hk = Int(environment["STRATA_METAL_GDN_KEY_HEADS"] ?? "") ?? 16

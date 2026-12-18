@@ -65,8 +65,6 @@ final class MetalIOBatchQueue: Sendable {
     }
 
     private struct MutableState {
-        var handlesByFD: [Int32: any MTLIOFileHandle] = [:]
-        var handlesByPath: [String: any MTLIOFileHandle] = [:]
         var eventCounter: UInt64 = 0
         var stats = MetalIOBatchStats()
     }
@@ -118,10 +116,14 @@ final class MetalIOBatchQueue: Sendable {
 
         var resolved: [(req: ExpertReader.Request, handle: any MTLIOFileHandle)] = []
         resolved.reserveCapacity(requests.count)
+        var handles: [URL: any MTLIOFileHandle] = [:]
+        var paths: [Int32: URL] = [:]
         for req in requests where req.count > 0 {
-            guard let handle = fileHandle(descriptor: req.descriptor, url: req.fileURL) else {
+            guard let url = req.fileURL ?? paths[req.descriptor] ?? Self.resolveURL(forFD: req.descriptor),
+                  let handle = fileHandle(url, handles: &handles) else {
                 return nil
             }
+            paths[req.descriptor] = url
             resolved.append((req, handle))
         }
         guard resolved.count >= Self.minBatchCount else { return nil }
@@ -170,8 +172,9 @@ final class MetalIOBatchQueue: Sendable {
         }
         var resolved: [(entry: BufferCopyRequest, handle: any MTLIOFileHandle)] = []
         resolved.reserveCapacity(entries.count)
+        var handles: [URL: any MTLIOFileHandle] = [:]
         for entry in entries where entry.size > 0 {
-            guard let handle = fileHandle(descriptor: -1, url: entry.sourceURL) else {
+            guard let handle = fileHandle(entry.sourceURL, handles: &handles) else {
                 recordFallback()
                 return false
             }
@@ -226,28 +229,10 @@ final class MetalIOBatchQueue: Sendable {
         return true
     }
 
-    private func fileHandle(descriptor: Int32, url: URL?) -> (any MTLIOFileHandle)? {
-        guard let device else { return nil }
-        if descriptor >= 0, let cached = state.withLock({ $0.handlesByFD[descriptor] }) {
-            return cached
-        }
-        guard let resolvedURL = url ?? Self.resolveURL(forFD: descriptor) else {
-            return nil
-        }
-        let path = resolvedURL.path
-        if let cached = state.withLock({ $0.handlesByPath[path] }) {
-            if descriptor >= 0 {
-                state.withLock { $0.handlesByFD[descriptor] = cached }
-            }
-            return cached
-        }
-        guard let handle = try? device.makeIOFileHandle(url: resolvedURL) else {
-            return nil
-        }
-        state.withLock { st in
-            st.handlesByPath[path] = handle
-            if descriptor >= 0 { st.handlesByFD[descriptor] = handle }
-        }
+    private func fileHandle(_ url: URL, handles: inout [URL: any MTLIOFileHandle]) -> (any MTLIOFileHandle)? {
+        if let cached = handles[url] { return cached }
+        guard let device, let handle = try? device.makeIOFileHandle(url: url) else { return nil }
+        handles[url] = handle
         return handle
     }
 

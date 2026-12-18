@@ -194,6 +194,9 @@ extension DFlash2PackLoader {
             shortlist: shortlist
         )
         DFlashSidecarAdapter.attachTargetConfiguration(draft.config, to: target)
+        if BasaltEnvironment.processValues["BASALT_DISABLE_SMALLM_KERNEL"] != "1" {
+            SmallMQuantizedLinear.install(in: target)
+        }
         return (GreedyDraftingMTPDrafter(adapter), packURL)
     }
 
@@ -230,7 +233,8 @@ extension DFlash2PackLoader {
     ) throws(BasaltError) {
         switch entry.dtype {
         case "f32":
-            weights[entry.name] = decodeFloat32(slice: slice, entry: entry)
+            let arr = decodeFloat32(slice: slice, entry: entry)
+            weights[entry.name] = entry.name.hasSuffix("norm.weight") ? arr.asType(weightDType) : arr
         case "bf16":
             weights[entry.name] = decodeBFloat16(slice: slice, entry: entry)
         case "q4_0":

@@ -263,7 +263,7 @@ struct DoRAQDoRANVFP4Tests {
         let tokens = MLXArray([Int32(1), 5, 9, 13], [1, 4])
         for method in [AdapterMethod.lora(rank: 4, scale: 8.0), .dora(rank: 4, scale: 8.0)] {
             let model = try TinyModel.make(.raon1Mini)
-            quantizeNVFP4Linears(in: model)
+            TinyModel.quantizeNVFP4Linears(in: model)
             let beforeBits = snapshotUInt32(model)
             let baseLogits = model(tokens, cache: nil).asType(.float32)
             eval(baseLogits)
@@ -304,25 +304,6 @@ struct DoRAQDoRANVFP4Tests {
             eval(afterRevert)
             #expect(MLX.abs(afterRevert - baseLogits).max().item(Float.self) == 0)
         }
-    }
-
-    private func quantizeNVFP4Linears(in model: Module) {
-        var updates: [(String, Module)] = []
-        for (path, module) in model.namedModules() where !path.isEmpty {
-            guard ObjectIdentifier(type(of: module)) == ObjectIdentifier(Linear.self),
-                  let linear = module as? Linear,
-                  linear.shape.1.isMultiple(of: 16),
-                  path.hasPrefix("model.layers.") else { continue }
-            let global = MLX.maximum(MLX.abs(linear.weight.asType(.float32)).max(), MLXArray(Float(1e-6)))
-            let quantized = QuantizedLinear(
-                weight: linear.weight, bias: linear.bias, groupSize: 16,
-                bits: 4, mode: .nvfp4, globalScale: global
-            )
-            #expect(MLXInferenceEngine.restorable(quantized))
-            updates.append((path, quantized))
-        }
-        PHMAdapterApplicator.updateLeafModules(in: model, updates: updates)
-        MLXInferenceEngine.settle(model)
     }
 
     private func snapshotUInt32(_ model: Module) -> [String: [UInt32]] {

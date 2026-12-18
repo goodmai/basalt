@@ -23,7 +23,7 @@
 📖 **专题论文 7：** [权重空间与 MoE 架构的三维可视化与投影（2000–2027）](docs/monograph/weight-viz-3d.en.md)，作者 Aleksei Boklag，提供英/俄双语版本（[全部版本](docs/monograph/README.md)） · 清单 [#1429](https://github.com/goodmai/basalt/issues/1429)
 
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Release v0.21.0](https://img.shields.io/badge/release-v0.21.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.21.0)
+[![Release v0.22.0](https://img.shields.io/badge/release-v0.22.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.22.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Security Audit](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
@@ -50,6 +50,10 @@
 <p align="center"><sub>在 Apple Silicon 上运行开放权重模型。以下为经过 Logit 验证的家族；已验证模型包位于 <a href="https://huggingface.co/goodmai">huggingface.co/goodmai</a>（参见 <a href="docs/models.md#verified-models">docs/models.md</a>）。Anthropic 的模型为闭源权重且不在支持矩阵中；但本项目支持 Anthropic <i>API</i>，因此 Claude Code 可直接对接本地模型。</sub></p>
 
 **一个仓库包含五大核心能力：** 支持 OpenAI/Anthropic/MCP 的本地推理服务器、通用任意格式互转量化与 LoRA/PV-MACaQ 训练、声明式多模型编排 `basalt compose`、实时**模型 X-Ray（玻璃盒）**（`xray` / `glassbox`）显微镜，以及原生 macOS 27 Liquid Glass 应用。
+
+### v0.22.0 更新亮点（[更新日志](CHANGELOG.md)）
+
+- **Qwen4-35B-A3B · PV-MACaQ 3-bit · 9 GB expert cache** — DFlash2 在三项任务中的平均速度为 79.18 token/秒。同一代码编辑任务中，启用 DFlash2 后速度从 31.68 提升至 74.94 token/秒。
 
 ### v0.21.0 更新亮点（[更新日志](CHANGELOG.md)）
 

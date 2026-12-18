@@ -106,7 +106,7 @@ extension Qwen4LoopBridgeConfig {
     }
 
     public func applyingEnvironmentOverrides(
-        _ environment: [String: String] = ProcessInfo.processInfo.environment
+        _ environment: [String: String] = BasaltEnvironment.processValues
     ) -> Qwen4LoopBridgeConfig {
         var copy = self
         if environment["STRATA_METAL_LOOP_ADAPTIVE"] == "1" {

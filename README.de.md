@@ -23,7 +23,7 @@
 📖 **Monographie 7:** [3D-Visualisierung und Projektionen von Gewichtsräumen und MoE-Architekturen (2000–2027)](docs/monograph/weight-viz-3d.en.md) von Aleksei Boklag, auf EN & RU ([alle](docs/monograph/README.md)) · Checkliste [#1429](https://github.com/goodmai/basalt/issues/1429)
 
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Release v0.21.0](https://img.shields.io/badge/release-v0.21.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.21.0)
+[![Release v0.22.0](https://img.shields.io/badge/release-v0.22.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.22.0)
 [![CI-Release](https://img.shields.io/badge/ci-release-blue)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Sicherheitsaudit](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![Lizenz: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
@@ -50,6 +50,10 @@
 <p align="center"><sub>Führt Open-Weight-Modelle auf Apple Silicon aus. Logit-verifizierte Familien unten; verifizierte Pakete liegen auf <a href="https://huggingface.co/goodmai">huggingface.co/goodmai</a> (siehe <a href="docs/models.md#verified-models">docs/models.md</a>). Die Modelle von Anthropic sind Closed-Weight und nicht im Hive enthalten; die Anthropic-<i>API</i> wird unterstützt, sodass Claude Code direkt mit lokalen Modellen kommuniziert.</sub></p>
 
 **Fünf Dinge in einem Repository:** ein lokaler Inferenzserver für OpenAI/Anthropic/MCP, universelle Any-to-Any-Quantisierung & LoRA/PV-MACaQ-Training, deklaratives Multi-Modell-`basalt compose`, ein Live-**Model X-Ray (Glass-Box)** (`xray` / `glassbox`)-Mikroskop sowie eine native macOS-27-Liquid-Glass-App.
+
+### Neuigkeiten in v0.22.0 ([Änderungsprotokoll](CHANGELOG.md))
+
+- **Qwen4-35B-A3B · PV-MACaQ 3-bit · 9 GB expert cache** — DFlash2 erreichte im Mittel 79,18 Token/s bei drei Aufgaben. Bei derselben Codeänderung waren es 74,94 statt 31,68 Token/s ohne Entwurfsmodell.
 
 ### Neuigkeiten in v0.21.0 ([Änderungsprotokoll](CHANGELOG.md))
 

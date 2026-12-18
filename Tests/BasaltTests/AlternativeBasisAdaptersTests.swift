@@ -195,7 +195,7 @@ struct AlternativeBasisAdaptersTests {
 
     @Test("FourierFT irfft2 matches explicit orthonormal cosine DFT within < 1e-4 across even & odd shapes")
     func fourierFTOracleParity() throws {
-        for shape in [(16, 16), (17, 24), (24, 15)] {
+        for shape in [(16, 16), (17, 24), (24, 15), (19, 13)] {
             let linear = Linear(shape.1, shape.0, bias: false)
             let cfg = FourierFTConfig(n: 20, scale: 3.5, seed: 99)
             let layer = try FourierFTLinear(linear: linear, config: cfg, layerSeed: 99)

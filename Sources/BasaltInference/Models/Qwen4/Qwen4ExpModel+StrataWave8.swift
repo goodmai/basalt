@@ -46,7 +46,14 @@ extension Qwen4ExpDecoderLayer {
 
     func applyMLP(_ afterAttn: MLXArray, probe: (any ForwardProbe)?) -> MLXArray {
         let mlpMix = mlpHyperConnection.mixRawInjection(afterAttn)
-        let mlpOut = Qwen4ForwardProbe.forwardMLP(mlp, input: mlpMix.mixed, layerIdx: layerIdx, probe: probe)
+        let mlpOut: MLXArray
+        if (probe == nil || probe is DFlash2AuxHiddenProbe),
+           let moe = mlp as? Qwen4ExpSparseMoeBlock,
+           let fast = moe.forwardVerifyWithNextGate(mlpMix.mixed, nextGate: compiledDecode.nextVerifyGate) {
+            mlpOut = fast
+        } else {
+            mlpOut = Qwen4ForwardProbe.forwardMLP(mlp, input: mlpMix.mixed, layerIdx: layerIdx, probe: probe)
+        }
         return Qwen4GatedResidual.combineRaw(
             hyperInput: afterAttn,
             sublayerOutput: mlpOut,
@@ -67,14 +74,19 @@ extension Qwen4ExpDecoderLayer {
         let savedConv = gdnCache[2]
         let savedNgram = gdnCache[3]
         gdnCache.resetCheckpoints(savingCurrent: true)
-        let hWithPLE = engramPLE.forwardWindow(
+        let (hWithPLE, convInput) = engramPLE.forwardWindow(
             hyperStates, tokenIds: tokenIds, cache: gdnCache, residual: hyperStates
         )
         let endConv = gdnCache[2]
         let endNgram = gdnCache[3]
-        gdnCache[2] = savedConv
-        gdnCache[3] = savedNgram
-        gdnCache.resetCheckpoints(savingCurrent: true)
+        let convLength = engramPLE.shortConvStateLen
+        let embedding = engramPLE.pleEmbedding
+        let tokenLength = embedding.contextLen
+        let priorConv = savedConv ?? MLXArray.zeros([convInput.dim(0), convLength, convInput.dim(2)], dtype: convInput.dtype)
+        let priorTokens = savedNgram ?? MLXArray.zeros([convInput.dim(0), tokenLength], dtype: .int64)
+        let encoded = MLX.bitwiseXOr(tokenIds.reshaped(-1, steps).asType(.int64), MLXArray(embedding.eosTokenId))
+        let convHistory = concatenated([priorConv, convInput], axis: 1)
+        let tokenHistory = concatenated([priorTokens, encoded], axis: 1)
         var afterAttnPieces: [MLXArray] = []
         afterAttnPieces.reserveCapacity(steps)
         for idx in 0 ..< steps {
@@ -91,6 +103,12 @@ extension Qwen4ExpDecoderLayer {
             if idx == steps - 1 {
                 gdnCache[2] = endConv
                 gdnCache[3] = endNgram
+            } else {
+                let start = idx + 1
+                if convLength > 0 {
+                    gdnCache[2] = contiguous(convHistory[0..., start ..< (start + convLength), 0...])
+                }
+                gdnCache[3] = contiguous(tokenHistory[0..., start ..< (start + tokenLength)])
             }
             gdnCache.pushCheckpoint()
         }

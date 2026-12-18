@@ -269,6 +269,9 @@ public enum DFlashVerifier: Sendable {
     }
 
     public static func verifyGreedy(draftTokens: [Int], targetLogits: MLXArray) -> DFlashVerificationResult {
+        guard targetLogits.size > 0 else {
+            return DFlashVerificationResult(acceptedDraftCount: 0, emittedTokens: [], cacheTrimCount: draftTokens.count)
+        }
         let rows = targetLogits.ndim == 3 ? targetLogits[0] : targetLogits
         let greedyTensor = MLX.argMax(rows, axis: -1)
         eval(greedyTensor)

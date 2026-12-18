@@ -48,12 +48,14 @@ public enum BasaltEnvironmentKey: String, Sendable, CaseIterable, Hashable {
 public struct BasaltEnvironment: Sendable, Equatable {
     private let values: [String: String]
 
-    public init(_ values: [String: String] = ProcessInfo.processInfo.environment) {
+    public static var processValues: [String: String] { ProcessInfo.processInfo.environment }
+
+    public init(_ values: [String: String] = BasaltEnvironment.processValues) {
         self.values = values
     }
 
     public static var live: BasaltEnvironment {
-        BasaltEnvironment(ProcessInfo.processInfo.environment)
+        BasaltEnvironment()
     }
 
     public func string(_ key: BasaltEnvironmentKey) -> String? {

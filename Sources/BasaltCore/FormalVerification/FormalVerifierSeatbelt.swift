@@ -65,9 +65,9 @@ public enum FormalCounterexampleExtractor {
 public enum SeatbeltProfileBuilder {
     private static let fixedReadRoots = [
         "/usr", "/System", "/Library", "/Applications", "/opt/homebrew",
-        "/private/var/db", "/private/var/select", "/private/etc/ssl", "/dev", "/tmp", "/private/tmp",
+        "/private/var/db", "/private/var/select", "/private/etc/ssl", "/dev",
     ]
-    private static let fixedReadLiterals = ["/etc", "/var", "/tmp", "/"]
+    private static let fixedReadLiterals = ["/etc", "/var", "/"]
 
     public static func build(sandboxDirectory: URL, extraReadRoots: [String] = []) throws(FormalVerificationError) -> String {
         let escapedRun = escapePath(try validateAndCanonicalize(sandboxDirectory.path))

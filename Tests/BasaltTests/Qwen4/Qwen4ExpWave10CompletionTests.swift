@@ -233,7 +233,8 @@ extension Qwen4ExpWave10CompletionTests {
         #expect(isQwen4Exp)
 
         let tiers = ComposeProfileCatalog.qwen4ExpProfiles
-        #expect(tiers.count == 8)
+        #expect(tiers.count == 8 + StrataPresetCatalog.allPresets.count)
+        #expect(Set(tiers.map(\.id)).count == tiers.count)
         #expect(Set(tiers.map(\.tier)) == [.gb24, .gb36, .gb48, .gb64, .gb96, .gb128, .gb192, .gb256])
         for profile in tiers {
             #expect(ComposeProfileCatalog.v22YAML[profile.id] != nil)

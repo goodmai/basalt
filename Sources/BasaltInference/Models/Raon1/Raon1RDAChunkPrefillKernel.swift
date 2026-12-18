@@ -1,3 +1,4 @@
+import BasaltCore
 import Foundation
 import MLX
 
@@ -7,11 +8,11 @@ package enum Raon1RDAChunkPrefillKernel {
     package static let chunkSize = 16
 
     package static var isDisabled: Bool {
-        ProcessInfo.processInfo.environment[disableEnvKey] == "1"
+        BasaltEnvironment.processValues[disableEnvKey] == "1"
     }
 
     package static var isWYEnabled: Bool {
-        ProcessInfo.processInfo.environment[enableWYEnvKey] == "1"
+        BasaltEnvironment.processValues[enableWYEnvKey] == "1"
     }
 
     private static let wyChunkKernel = MLXFast.metalKernel(

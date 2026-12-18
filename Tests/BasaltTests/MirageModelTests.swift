@@ -325,10 +325,14 @@ struct MirageModelTests {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         try Data(MirageTestFixtures.officialConfigJSON.utf8).write(to: dir.appending(component: "config.json"))
-        try Data(repeating: 0, count: 64).write(to: dir.appending(component: "mirage.safetensors"))
+        let weights = dir.appending(component: "mirage.safetensors")
+        try Data(repeating: 0, count: 64).write(to: weights)
+        #expect(throws: BasaltError.self) { try UniversalSourceReader.detect(at: dir) }
+        try save(arrays: ["weight": MLXArray.zeros([32], dtype: .bfloat16)], url: weights)
+        let bytes = try Data(contentsOf: weights).count
         let detected = try UniversalSourceReader.detect(at: dir)
         #expect(detected.format == "dense:bf16")
-        #expect(detected.totalBytes == 64)
+        #expect(detected.totalBytes == Int64(bytes))
     }
 
     @Test("MirageLoader loads mirage.safetensors without tokenizer.json, falls back to byte tokenizer, and runs forward/decode (#1258)")

@@ -287,7 +287,7 @@ struct PPOAndRLHFEngineTests {
         defer { try? FileManager.default.removeItem(at: scratch) }
         let fixtures = try Self.writeFixtures(in: scratch)
 
-        let engine = try await TinyModel.engine(.retnet)
+        let engine = try await TinyModel.engine(.moshi)
         let container = try #require(await engine.container)
         let beforeBits = await Self.parameterBits(container)
 

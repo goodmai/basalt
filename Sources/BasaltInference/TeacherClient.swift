@@ -81,7 +81,7 @@ struct TeacherClient: Sendable {
 
     init(
         _ teacher: String, model: String?, provider: TeacherProvider = .openai,
-        environment: [String: String] = ProcessInfo.processInfo.environment, session: URLSession? = nil
+        environment: [String: String] = BasaltEnvironment.processValues, session: URLSession? = nil
     ) throws(BasaltError) {
         var url = try Self.validateURL(teacher, environment: environment)
         let suffix = provider == .anthropic ? "messages" : "chat/completions"
@@ -206,7 +206,7 @@ extension TeacherClient {
 
     static func validateURL(
         _ teacher: String,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = BasaltEnvironment.processValues
     ) throws(BasaltError) -> URL {
         guard let url = URL(string: teacher),
               let scheme = url.scheme?.lowercased(),

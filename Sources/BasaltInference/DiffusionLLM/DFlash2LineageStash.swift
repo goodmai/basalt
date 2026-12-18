@@ -153,6 +153,7 @@ public final class DFlash2LineageStash {
 
     private func stashCurrentIfNeeded(ringCache: DFlashRingKVCache) {
         guard stashMax > 0, highWaterPos > 0, !currentHistory.isEmpty else { return }
+        ringCache.flushRowLogToRing()
         eval(ringCache.compactRowLog)
         tick += 1
         entries.append(DFlashLineageEntry(

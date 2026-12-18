@@ -265,7 +265,7 @@ extension Qwen4MoePLEBlock {
         cache: KVCache?,
         slotIds: MLXArray? = nil,
         residual: MLXArray? = nil
-    ) -> MLXArray {
+    ) -> (hidden: MLXArray, convInput: MLXArray) {
         let (gated, convIn) = computeGatedAndConvIn(hyperStates, tokenIds: tokenIds, cache: cache)
         let engramCache = Qwen4MoePLEEmbedding.engramArraysCache(cache)
         if !training, shortConvStateLen > 0, conv1d.bias == nil, conv1d.groups == hcCount * hiddenSize,
@@ -284,10 +284,10 @@ extension Qwen4MoePLEBlock {
             if slotIds == nil, let engramCache {
                 engramCache[2] = fused.nextState
             }
-            return fused.out
+            return (fused.out, convIn)
         }
         let convOut = applyDilatedShortConv(convIn, cache: cache)
         let added = Qwen4FusedOps.addSiluGPU(gated, convOut) ?? (gated + silu(convOut))
-        return residual.map { $0 + added } ?? added
+        return (residual.map { $0 + added } ?? added, convIn)
     }
 }

@@ -126,7 +126,7 @@ public struct LauncherPlan: Sendable, Equatable {
     }
 
     public func childProcessEnvironment(
-        inheriting base: [String: String] = ProcessInfo.processInfo.environment
+        inheriting base: [String: String] = BasaltEnvironment.processValues
     ) -> [String: String] {
         var merged = AgentEnvironmentSanitizer.scrubbedEnvironment(base)
         for (key, value) in environment {

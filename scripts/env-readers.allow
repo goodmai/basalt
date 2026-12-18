@@ -7,7 +7,6 @@ Sources/BasaltBench/GPULock.swift:1: legacy caller pending BasaltEnvironment mig
 Sources/BasaltBench/HFE/HFEBenchmarkAdapter.swift:1: legacy caller pending BasaltEnvironment migration
 Sources/BasaltCLI/AppCommand.swift:2: legacy caller pending BasaltEnvironment migration
 Sources/BasaltCLI/BenchCommand+HFE.swift:1: legacy caller pending BasaltEnvironment migration
-Sources/BasaltCLI/CLIUpdateNotifier.swift:2: legacy caller pending BasaltEnvironment migration
 Sources/BasaltCLI/CloudCommand.swift:1: legacy caller pending BasaltEnvironment migration
 Sources/BasaltCLI/ClusterCommand+Worker.swift:1: legacy caller pending BasaltEnvironment migration
 Sources/BasaltCLI/ComposeCommand+Bench.swift:1: legacy caller pending BasaltEnvironment migration
@@ -52,11 +51,9 @@ Sources/BasaltInference/MetallibOverride.swift:1: legacy caller pending BasaltEn
 Sources/BasaltInference/Models/DeepseekV3/DeepseekV3MLAKernel.swift:1: legacy caller pending BasaltEnvironment migration
 Sources/BasaltInference/Models/LoopExit.swift:1: legacy caller pending BasaltEnvironment migration
 Sources/BasaltInference/Models/Raon1/Raon1MLAKernel.swift:1: legacy caller pending BasaltEnvironment migration
-Sources/BasaltInference/Models/Raon1/Raon1RDAChunkPrefillKernel.swift:1: legacy caller pending BasaltEnvironment migration
 Sources/BasaltInference/Models/Raon1/Raon1SiTUKernel.swift:1: legacy caller pending BasaltEnvironment migration
 Sources/BasaltInference/SmallMQuantizedLinear.swift:2: legacy caller pending BasaltEnvironment migration
 Sources/BasaltInference/TTS/F5TTSSynthesizer+Serving.swift:1: legacy caller pending BasaltEnvironment migration
-Sources/BasaltInference/TeacherClient.swift:1: legacy caller pending BasaltEnvironment migration
 Sources/BasaltInference/ThreeBitQMV.swift:1: legacy caller pending BasaltEnvironment migration
 Sources/BasaltInference/VectorCodebookMetal.swift:1: legacy caller pending BasaltEnvironment migration
 Sources/BasaltInference/Verification/VerifyTokenizerWorker.swift:1: legacy caller pending BasaltEnvironment migration

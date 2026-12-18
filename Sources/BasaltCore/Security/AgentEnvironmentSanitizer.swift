@@ -15,7 +15,7 @@ public enum AgentEnvironmentSanitizer: Sendable {
     }
 
     public static func scrubbedEnvironment(
-        _ environment: [String: String] = ProcessInfo.processInfo.environment,
+        _ environment: [String: String] = BasaltEnvironment.processValues,
         allowlist: Set<String> = []
     ) -> [String: String] {
         var filtered: [String: String] = [:]
@@ -31,14 +31,14 @@ public enum AgentEnvironmentSanitizer: Sendable {
 
 public enum EgressServingLock: Sendable {
     public static func isNoAcquireActive(
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = BasaltEnvironment.processValues
     ) -> Bool {
         environment["BASALT_NO_ACQUIRE"] == "1" || environment["STRATA_NO_ACQUIRE"] == "1"
     }
 
     public static func requireNetworkAcquisitionAllowed(
         operation: String,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = BasaltEnvironment.processValues
     ) throws(BasaltError) {
         guard !isNoAcquireActive(environment: environment) else {
             throw .invalidRequestStructure(
