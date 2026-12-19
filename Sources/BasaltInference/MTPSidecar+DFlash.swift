@@ -269,6 +269,9 @@ extension DFlashSidecarAdapter {
             SmallMQuantizedLinear.install(in: draft)
         }
         let nativeRewind = (target as? any SpeculativeCacheRewindModel)?.maximumNativeTargetCacheRewind ?? 0
+        if nativeRewind > 0 {
+            draft.setDraftCap(min(draft.config.blockSize, nativeRewind))
+        }
         let blockCap: Int? = nativeRewind > 0 ? min(draft.config.blockSize, nativeRewind + 1) : nil
         return (GreedyDraftingMTPDrafter(adapter, maximumBlockSize: blockCap), shards.count == 1 ? firstShard : subDir)
     }

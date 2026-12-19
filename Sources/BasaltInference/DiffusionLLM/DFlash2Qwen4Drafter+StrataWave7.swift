@@ -115,7 +115,7 @@ extension DFlash2DraftModel {
         useMetalAttention: Bool = true
     ) -> MLXArray {
         let count = max(1, min(planCache.ndraftCap, draftCount ?? max(1, config.blockSize - 1)))
-        let maskCount = count
+        let maskCount = max(count, min(planCache.ndraftCap, max(1, config.blockSize - 1)))
         let anchor = anchorTokens.ndim == 1 ? anchorTokens.reshaped(-1, 1) : anchorTokens
         let masks = MLXArray.full([anchor.dim(0), maskCount], values: MLXArray(Int32(config.maskTokenId)))
         let blockInput = concatenated([anchor.asType(.int32), masks], axis: 1)

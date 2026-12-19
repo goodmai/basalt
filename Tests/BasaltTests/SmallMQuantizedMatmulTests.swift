@@ -86,8 +86,10 @@ struct SmallMQuantizedMatmulTests {
         let stock = model(window, cache: nil)
         eval(stock)
         let installed = SmallMQuantizedLinear.install(in: model)
-        #expect(installed == model.leafModules().flattened().filter { $0.1 is SmallMQuantizedLinear }.count)
-        #expect(installed == 4 * 7 + 1)
+        #expect(installed == model.leafModules().flattened().filter {
+            $0.1 is SmallMQuantizedLinear || $0.1 is SmallMQuantizedEmbedding
+        }.count)
+        #expect(installed == 4 * 7 + 2)
         let actual = model(window, cache: nil)
         let error = Self.relativeError(actual, stock)
         #expect(error < 2e-2, "relative max error \(error)")
