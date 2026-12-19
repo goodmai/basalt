@@ -47,6 +47,16 @@ struct ReviewedProbeTests {
         #expect(abs(baseline - 0.8420734774715619) < 1e-10)
     }
 
+    @Test
+    func calibrationRankUsesTrainingRows() throws {
+        let grid = grid()
+        let rows = Array(grid.prefix(32)) + [grid[32], grid[35]]
+        let report = try evaluate("leace", rows)
+        #expect(report["budget"] == 2)
+        #expect(report["train_count"] == 24)
+        #expect(report["rank_removed"] == 1)
+    }
+
     @Test(arguments: ["inlp", "rlace", "leace"])
     func disjointSplitsAndFiniteFeatures(_ method: String) {
         var rows = grid()

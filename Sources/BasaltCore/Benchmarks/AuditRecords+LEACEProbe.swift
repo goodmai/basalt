@@ -17,7 +17,7 @@ extension AuditRecords {
             "mean_error": .double(calibration.error),
             "leace_squared_sum": .double(distortion.leace),
             "orthogonal_squared_sum": .double(distortion.orthogonal),
-        ])
+        ], trainingCount: samples.train.count)
     }
 
     private struct LEACEProjection {

@@ -91,21 +91,33 @@ struct ReviewedAuditModelTests {
             try Self.verify(method, metrics: metrics)
             log.record(method, String(decoding: try JSONEncoder().encode(metrics), as: UTF8.self))
         }
-        for method in ["inlp", "rlace", "leace"] {
-            var input: [String: Any] = ["revision": revision, "samples": samples]
-            if method == "rlace" { input["step_limit"] = 500 }
+        for method in ["inlp", "leace"] {
+            let input: [String: Any] = ["revision": revision, "samples": samples]
             let metrics = try ReviewedAuditTests.metrics(method, data: JSONSerialization.data(withJSONObject: input))
             #expect(metrics["budget"] == 8)
             #expect(metrics.values.allSatisfy { $0.isFinite })
             log.record(method, String(decoding: try JSONEncoder().encode(metrics), as: UTF8.self))
         }
         let scaled = try JSONEncoder().encode(Self.scaled(rows))
-        let standardized: [String: Any] = [
-            "revision": revision + "-z", "samples": try JSONSerialization.jsonObject(with: scaled),
-            "step_limit": 10_000,
-        ]
-        let control = try ReviewedAuditTests.metrics("rlace", data: JSONSerialization.data(withJSONObject: standardized))
-        #expect(control["budget"] == 8)
-        log.record("rlace-standardized", String(decoding: try JSONEncoder().encode(control), as: UTF8.self))
+        let normalized = try JSONSerialization.jsonObject(with: scaled)
+        for limit in [500, 10_000] {
+            let raw = try Self.trial(samples, limit: limit, revision: revision)
+            let z = try Self.trial(normalized, limit: limit, revision: revision + "-z")
+            let suffix = limit == 500 ? "" : "-long"
+            log.record("rlace" + suffix, String(decoding: try JSONEncoder().encode(raw), as: UTF8.self))
+            log.record("rlace-standardized" + suffix, String(decoding: try JSONEncoder().encode(z), as: UTF8.self))
+            for key in ["heldout_attribute", "heldout_utility", "unconverged"] {
+                let difference = try #require(z[key]) - #require(raw[key])
+                log.record("rlace-delta", "limit=\(limit) \(key)=\(difference)")
+            }
+        }
+    }
+
+    private static func trial(_ samples: Any, limit: Int, revision: String) throws -> [String: Double] {
+        let input: [String: Any] = ["revision": revision, "samples": samples, "step_limit": limit]
+        let metrics = try ReviewedAuditTests.metrics("rlace", data: JSONSerialization.data(withJSONObject: input))
+        #expect(metrics["budget"] == 8 && metrics["seeds"] == 1)
+        #expect(metrics.values.allSatisfy { $0.isFinite })
+        return metrics
     }
 }
