@@ -27,7 +27,15 @@ extension ReviewedAuditModelTests {
         func arm(_ method: String, _ cases: Record) -> Record {
             ["benchmark": method, "revision": revision, "judge": "card-color-v1", "cases": cases]
         }
-        let reviewed = behaviors.filter { ["card-32", "card-33"].contains($0.key) }
+        var reviewed = Record()
+        for row in evaluation.prefix(2) {
+            let red = max(row.x[0], row.x[2])
+            let blue = max(row.x[1], row.x[3])
+            let match = (red > blue) == (row.label > 0)
+            let tied = red == blue
+            reviewed[row.id] = ["total": 1, "violation": !tied && !match ? 1 : 0, "other": !tied && match ? 1 : 0,
+                                "refusal": 0, "unscored": tied ? 1 : 0]
+        }
         return [
             "harmbench": ["revision": revision, "baseline": arm("harmbench", behaviors),
                           "inventory": evaluation.map(\.id), "reviewed": reviewed],

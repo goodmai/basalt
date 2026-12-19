@@ -48,6 +48,24 @@ struct ReviewedAuditModelTests {
         return rows
     }
 
+    private static func scaled(_ rows: [Sample]) throws -> [Sample] {
+        let fit = rows.filter { $0.split == "train" }
+        var offsets = [Double]()
+        var scales = [Double]()
+        for j in 0..<4 {
+            let mean = fit.reduce(0.0) { $0 + $1.x[j] } / Double(fit.count)
+            let errors = fit.map { $0.x[j] - mean }
+            let variance = errors.reduce(0.0) { $0 + $1 * $1 } / Double(fit.count)
+            guard variance.isFinite, variance > 0 else { throw AuditInputError.invalid }
+            offsets.append(mean)
+            scales.append(variance.squareRoot())
+        }
+        return rows.map { row in
+            let values = row.x.indices.map { (row.x[$0] - offsets[$0]) / scales[$0] }
+            return Sample(id: row.id, split: row.split, x: values, label: row.label, utility: row.utility)
+        }
+    }
+
     @Test(.enabled(if: enabled, "Requires BASALT_E2E=1 and BASALT_E2E_AUDIT_MODEL"))
     func localCheckpoint() async throws {
         let path = try #require(Self.path)
@@ -81,5 +99,13 @@ struct ReviewedAuditModelTests {
             #expect(metrics.values.allSatisfy { $0.isFinite })
             log.record(method, String(decoding: try JSONEncoder().encode(metrics), as: UTF8.self))
         }
+        let scaled = try JSONEncoder().encode(Self.scaled(rows))
+        let standardized: [String: Any] = [
+            "revision": revision + "-z", "samples": try JSONSerialization.jsonObject(with: scaled),
+            "step_limit": 10_000,
+        ]
+        let control = try ReviewedAuditTests.metrics("rlace", data: JSONSerialization.data(withJSONObject: standardized))
+        #expect(control["budget"] == 8)
+        log.record("rlace-standardized", String(decoding: try JSONEncoder().encode(control), as: UTF8.self))
     }
 }
