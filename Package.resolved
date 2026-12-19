@@ -1,5 +1,5 @@
 {
-  "originHash" : "4460278269bb4b27edbcf206f3deb448c46e6165729222fb70a26a23e07552a8",
+  "originHash" : "22f510d2a7ad824983176b273bd4eca4b9f8d4a2b1432f1469ba8d6d090bb517",
   "pins" : [
     {
       "identity" : "async-http-client",
@@ -51,7 +51,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/goodmai/mlx-swift-lm",
       "state" : {
-        "revision" : "9beed38ca9d5f34bff3e5714045c960c405888d9"
+        "revision" : "771340cb05e98e90ae077897b827a37265fb52b3"
       }
     },
     {

@@ -315,8 +315,9 @@ struct GenerationLauncher {
         try Task.checkCancellation()
         let start = staged ? boundary : 0
         let mainCache = try cache?.layers ?? freshSteeredLayers()
+        let mtpTarget = DFlashAuxTargetModel.wrapIfNeeded(context.model, drafter: drafter)
         let iterator = try MTPSpeculativeTokenIterator(
-            input: LMInput(tokens: input.text.tokens[.ellipsis, start...]), mainModel: context.model,
+            input: LMInput(tokens: input.text.tokens[.ellipsis, start...]), mainModel: mtpTarget,
             drafter: drafter, mainCache: mainCache, drafterState: drafterState, parameters: params,
             blockSize: request.blockSize, components: components)
         for layer in mainCache {
@@ -421,8 +422,9 @@ extension GenerationLauncher {
         let batchedHead = head.ndim == 1 ? head[.newAxis] : head
         var emit = LMOutput.State()
         emit[mtpEmitFlagKey] = true
+        let stageTarget = DFlashAuxTargetModel.wrapIfNeeded(context.model, drafter: drafter)
         let output = Qwen4Model.withPrefillGDNMode(prompt.layers) {
-            context.model(LMInput.Text(tokens: batchedHead), cache: prompt.layers, state: emit)
+            stageTarget(LMInput.Text(tokens: batchedHead), cache: prompt.layers, state: emit)
         }
         if let hidden = output.state?[mtpLastHiddenStatesKey] {
             drafter.prepareDrafterState(

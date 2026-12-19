@@ -98,6 +98,22 @@ public final class DFlashRingKVCache: KVCache, Evaluatable {
         self.linearStarts = Array(repeating: 0, count: safeLayers)
     }
 
+    var liveArraysWithoutFlushing: [MLXArray] {
+        var out: [MLXArray] = []
+        out.reserveCapacity(layerCount * 2 + pendingRowLog.count)
+        for idx in 0 ..< layerCount {
+            if let k = linearKeys[idx], let v = linearValues[idx] {
+                out.append(k)
+                out.append(v)
+            } else {
+                out.append(keysRing[idx])
+                out.append(valuesRing[idx])
+            }
+        }
+        for item in pendingRowLog { out.append(item.rows) }
+        return out
+    }
+
     public var state: [MLXArray] {
         get {
             flushAllToRing()
@@ -213,26 +229,29 @@ extension DFlashRingKVCache {
         flushRowLogToRing()
     }
 
-    public func writeSlotRows(layer: Int, keys: MLXArray, values: MLXArray, startPos: Int) {
+    public func writeLinearRows(layer: Int, keys: MLXArray, values: MLXArray, startPos: Int) {
         guard layer >= 0, layer < layerCount else { return }
-        let count = keys.dim(0)
+        let count = keys.dim(2)
         guard count > 0 else { return }
         if count > ringSize {
             let skip = count - ringSize
-            writeSlotRows(layer: layer, keys: keys[skip...], values: values[skip...], startPos: startPos + skip)
+            writeLinearRows(
+                layer: layer,
+                keys: keys[0..., 0..., skip..., 0...],
+                values: values[0..., 0..., skip..., 0...],
+                startPos: startPos + skip
+            )
             return
         }
-        let keyRows = keys.reshaped(count, kvHeads, headDim).transposed(1, 0, 2).expandedDimensions(axis: 0)
-        let valueRows = values.reshaped(count, kvHeads, headDim).transposed(1, 0, 2).expandedDimensions(axis: 0)
         if let curK = linearKeys[layer], let curV = linearValues[layer] {
             let base = linearStarts[layer]
             let end = base + curK.dim(2)
             if startPos >= base, startPos <= end {
                 let prefixLen = startPos - base
-                var nextK = prefixLen == curK.dim(2) ? concatenated([curK, keyRows], axis: 2)
-                    : (prefixLen > 0 ? concatenated([curK[0..., 0..., ..<prefixLen, 0...], keyRows], axis: 2) : keyRows)
-                var nextV = prefixLen == curV.dim(2) ? concatenated([curV, valueRows], axis: 2)
-                    : (prefixLen > 0 ? concatenated([curV[0..., 0..., ..<prefixLen, 0...], valueRows], axis: 2) : valueRows)
+                var nextK = prefixLen == curK.dim(2) ? concatenated([curK, keys], axis: 2)
+                    : (prefixLen > 0 ? concatenated([curK[0..., 0..., ..<prefixLen, 0...], keys], axis: 2) : keys)
+                var nextV = prefixLen == curV.dim(2) ? concatenated([curV, values], axis: 2)
+                    : (prefixLen > 0 ? concatenated([curV[0..., 0..., ..<prefixLen, 0...], values], axis: 2) : values)
                 if nextK.dim(2) > ringSize {
                     let drop = nextK.dim(2) - ringSize
                     linearStarts[layer] = base + drop
@@ -246,11 +265,30 @@ extension DFlashRingKVCache {
             flushLayerToRing(layer)
         } else if startPos >= floor, offset == 0 || startPos == floor {
             linearStarts[layer] = startPos
-            linearKeys[layer] = keyRows
-            linearValues[layer] = valueRows
+            linearKeys[layer] = keys
+            linearValues[layer] = values
             return
         }
-        writeSlotRowsToRing(layer: layer, keys: keys, values: values, startPos: startPos)
+        writeSlotRowsToRing(
+            layer: layer,
+            keys: keys[0].transposed(1, 0, 2),
+            values: values[0].transposed(1, 0, 2),
+            startPos: startPos
+        )
+    }
+
+    public func writeSlotRows(layer: Int, keys: MLXArray, values: MLXArray, startPos: Int) {
+        guard layer >= 0, layer < layerCount else { return }
+        let count = keys.dim(0)
+        guard count > 0 else { return }
+        if count > ringSize {
+            let skip = count - ringSize
+            writeSlotRows(layer: layer, keys: keys[skip...], values: values[skip...], startPos: startPos + skip)
+            return
+        }
+        let keyRows = keys.reshaped(count, kvHeads, headDim).transposed(1, 0, 2).expandedDimensions(axis: 0)
+        let valueRows = values.reshaped(count, kvHeads, headDim).transposed(1, 0, 2).expandedDimensions(axis: 0)
+        writeLinearRows(layer: layer, keys: keyRows, values: valueRows, startPos: startPos)
     }
 
     private func writeSlotRowsToRing(layer: Int, keys: MLXArray, values: MLXArray, startPos: Int) {

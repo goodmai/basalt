@@ -10,17 +10,20 @@ public final class DFlashSidecarAdapter: Module, StatefulMTPDrafterModel {
     public let confidenceHead: UzuConfidenceHead?
     public let targetHiddenSize: Int
     public let shortlist: DraftShortlistVocabulary?
+    private let tiedSmallMHead: QuantizedLinear?
 
     public init(
         draftModel: DFlash2DraftModel,
         targetHiddenSize: Int,
         confidenceHead: UzuConfidenceHead? = nil,
-        shortlist: DraftShortlistVocabulary? = nil
+        shortlist: DraftShortlistVocabulary? = nil,
+        tiedSmallMHead: QuantizedLinear? = nil
     ) {
         self.draftModel = draftModel
         self.targetHiddenSize = max(1, targetHiddenSize)
         self.confidenceHead = confidenceHead
         self.shortlist = shortlist
+        self.tiedSmallMHead = tiedSmallMHead
         super.init()
     }
 
@@ -47,7 +50,13 @@ public final class DFlashSidecarAdapter: Module, StatefulMTPDrafterModel {
     public func prepareDrafterState(target _: any LanguageModel, input: MTPPrefillInput, state: inout MTPDrafterState, sampler _: any LogitSampler) {
         appendContextToState(input.targetHidden, state: &state)
         var toEval: [MLXArray] = [input.targetHidden]
-        toEval.append(contentsOf: state.cache.flatMap { $0.innerState() })
+        for cache in state.cache {
+            if let ring = cache as? DFlashRingKVCache {
+                toEval.append(contentsOf: ring.liveArraysWithoutFlushing)
+            } else {
+                toEval.append(contentsOf: cache.innerState())
+            }
+        }
         if let carry = state.carryHidden { toEval.append(carry) }
         eval(toEval)
         Stream.defaultStream.synchronize()
@@ -58,10 +67,19 @@ public final class DFlashSidecarAdapter: Module, StatefulMTPDrafterModel {
         return draftBlock(target: target, input: input, state: &state, sampler: sampler)
     }
 
+    func makeTargetIO(for target: any LanguageModel) -> Qwen4SharedTargetIO? {
+        let headFn: ((MLXArray) -> MLXArray)? = tiedSmallMHead.map { head in { head($0) } }
+        return Qwen4SharedTargetIO.from(model: target, shortlist: shortlist, tiedHeadOverride: headFn)
+    }
+
     public func draftBlock(target: any LanguageModel, input: MTPDraftInput, state: inout MTPDrafterState, sampler: any LogitSampler) -> MLXArray {
-        guard let io = Qwen4SharedTargetIO.from(model: target, shortlist: shortlist) else {
+        guard let io = makeTargetIO(for: target) else {
             preconditionFailure("DFlashSidecarAdapter requires target embeddings and logit head")
         }
+        return draftBlock(target: target, targetIO: io, input: input, state: &state, sampler: sampler)
+    }
+
+    func draftBlock(target _: any LanguageModel, targetIO io: Qwen4SharedTargetIO, input: MTPDraftInput, state: inout MTPDrafterState, sampler: any LogitSampler) -> MLXArray {
         let drafts = max(1, min(draftModel.config.blockSize, input.blockSize - 1))
         let anchor = input.lastToken.ndim == 1 ? input.lastToken.reshaped(-1, 1) : input.lastToken
         let draftHidden: MLXArray
@@ -125,6 +143,10 @@ public final class DFlashSidecarAdapter: Module, StatefulMTPDrafterModel {
             let chosen = takeAlong(topIDs.reshaped(1, drafts, k), pickedRel, axis: -1).reshaped(1, drafts)
             return vocabMap.map { $0.take(chosen, axis: 0) } ?? chosen
         }
+        if sampler is ArgMaxSampler {
+            let local = argMax(logits, axis: -1).reshaped(batch, drafts)
+            return vocabMap.map { $0.take(local, axis: 0) } ?? local
+        }
         var picked: [MLXArray] = []
         picked.reserveCapacity(drafts)
         for step in 0 ..< drafts {
@@ -183,41 +205,113 @@ public final class DFlashSidecarAdapter: Module, StatefulMTPDrafterModel {
 extension DFlashSidecarAdapter {
     static func loadFromSubdirectory(
         _ directory: URL,
-        target: any LanguageModel
+        target: any LanguageModel,
+        useSmallM: Bool = false
     ) throws -> (drafter: any MTPDrafterModel, source: URL)? {
         let subdirs = target is Inkling2Model ? ["speculator"] : ["dflash_draft", "speculator"]
         for sub in subdirs {
             let subDir = directory.appending(component: sub)
-            let configURL = subDir.appending(component: "config.json")
-            guard FileManager.default.fileExists(atPath: configURL.path) else { continue }
-            let shards = ModelFitAnalyzer.safetensorsShards(in: subDir)
-            guard let firstShard = shards.first else { continue }
-            let data = try Data(contentsOf: configURL)
-            let parsed = try parseDFlashConfig(data: data, directory: directory, target: target, subdirName: sub)
-            let draft = DFlash2DraftModel(parsed.config)
-            if parsed.config.loadTimeQuantBits != nil { _ = draft.quantizeDraftLayersAtLoad() }
-            var rawWeights: [String: MLXArray] = [:]
-            for shard in shards {
-                for (k, v) in try loadArrays(url: shard) { rawWeights[k] = v }
+            if let loaded = try loadFromDirectory(
+                subDir, rootDir: directory, target: target, quantizeUnquantized: false, useSmallM: useSmallM
+            ) {
+                return loaded
             }
-            let shortlist = Self.loadShortlistIfPresent(subDir: subDir, rootDir: directory, target: target)
-            let adapter = DFlashSidecarAdapter(
-                draftModel: draft,
-                targetHiddenSize: parsed.config.targetHiddenSize,
-                confidenceHead: parsed.confidenceConfig.flatMap { loadConfidenceHead(config: $0, weights: rawWeights) },
-                shortlist: shortlist
-            )
-            let weights = adapter.sanitize(weights: rawWeights)
-            try MTPSidecar.validateQuantizedWeights(in: draft, weights: weights)
-            FlintModel.quantizeModulesMatchingPackedWeights(in: draft, weights: weights)
-            try draft.update(parameters: ModuleParameters.unflattened(weights), verify: [.all])
-            eval(draft)
-            attachTargetConfiguration(parsed.config, to: target)
-            return (GreedyDraftingMTPDrafter(adapter), shards.count == 1 ? firstShard : subDir)
         }
         return nil
     }
 
+    static func loadFromDirectory(
+        _ subDir: URL,
+        rootDir: URL,
+        target: any LanguageModel,
+        draftVocabURL: URL? = nil,
+        quantizeUnquantized: Bool = true,
+        useSmallM: Bool = false
+    ) throws -> (drafter: any MTPDrafterModel, source: URL)? {
+        let configURL = subDir.appending(component: "config.json")
+        guard FileManager.default.fileExists(atPath: configURL.path) else { return nil }
+        let shards = ModelFitAnalyzer.safetensorsShards(in: subDir)
+        guard let firstShard = shards.first else { return nil }
+        let data = try Data(contentsOf: configURL)
+        let parsed = try parseDFlashConfig(data: data, directory: rootDir, target: target, subdirName: subDir.lastPathComponent)
+        let draft = DFlash2DraftModel(parsed.config)
+        if !quantizeUnquantized, parsed.config.loadTimeQuantBits != nil {
+            _ = draft.quantizeDraftLayersAtLoad()
+        }
+        var rawWeights: [String: MLXArray] = [:]
+        for shard in shards {
+            for (k, v) in try loadArrays(url: shard) { rawWeights[k] = v }
+        }
+        let enableSmallM = useSmallM && BasaltEnvironment.processValues["BASALT_DISABLE_SMALLM_KERNEL"] != "1"
+        let prefixRows = BasaltEnvironment.processValues["BASALT_DFLASH_DRAFT_PREFIX_ROWS"].flatMap(Int.init).flatMap { $0 > 0 ? $0 : nil }
+        let baseTarget = (target as? DFlashAuxTargetModel)?.inner ?? target
+        let shortlist = draftVocabURL.flatMap { Self.loadShortlist(from: $0, target: baseTarget, requantizeBits: 8) }
+            ?? Self.loadShortlistIfPresent(subDir: subDir, rootDir: rootDir, target: baseTarget)
+            ?? prefixRows.flatMap { try? DraftShortlistBuilder.build(fromModel: baseTarget, prefixRows: $0) }
+        if enableSmallM, let shortlistHead = shortlist?.draftHead {
+            SmallMQuantizedLinear.install(in: shortlistHead)
+        }
+        let tiedSmallMHead = enableSmallM ? Self.makeTiedSmallMHead(for: target) : nil
+        let adapter = DFlashSidecarAdapter(
+            draftModel: draft,
+            targetHiddenSize: parsed.config.targetHiddenSize,
+            confidenceHead: parsed.confidenceConfig.flatMap { loadConfidenceHead(config: $0, weights: rawWeights) },
+            shortlist: shortlist,
+            tiedSmallMHead: tiedSmallMHead
+        )
+        let weights = castFloat32NormWeights(adapter.sanitize(weights: rawWeights))
+        try MTPSidecar.validateQuantizedWeights(in: draft, weights: weights)
+        FlintModel.quantizeModulesMatchingPackedWeights(in: draft, weights: weights)
+        try draft.update(parameters: ModuleParameters.unflattened(weights), verify: [.all])
+        if quantizeUnquantized, !weights.keys.contains(where: { $0.hasSuffix(".scales") }) {
+            _ = draft.quantizeDraftLayersAtLoad(bits: parsed.config.loadTimeQuantBits ?? 4, groupSize: parsed.config.loadTimeQuantGroupSize)
+        }
+        eval(draft)
+        attachTargetConfiguration(parsed.config, to: target)
+        if enableSmallM {
+            SmallMQuantizedLinear.install(in: target)
+            SmallMQuantizedLinear.install(in: draft)
+        }
+        let nativeRewind = (target as? any SpeculativeCacheRewindModel)?.maximumNativeTargetCacheRewind ?? 0
+        if nativeRewind > 0 {
+            draft.setDraftCap(min(draft.config.blockSize, nativeRewind))
+        }
+        let blockCap: Int? = nativeRewind > 0 ? min(draft.config.blockSize, nativeRewind + 1) : nil
+        return (GreedyDraftingMTPDrafter(adapter, maximumBlockSize: blockCap), shards.count == 1 ? firstShard : subDir)
+    }
+
+    private static func makeTiedSmallMHead(for target: any LanguageModel) -> SmallMQuantizedLinear? {
+        let baseModel = (target as? DFlashAuxTargetModel)?.inner ?? target
+        var foundEmbed: QuantizedEmbedding?
+        for (name, module) in baseModel.namedModules() {
+            if name.hasSuffix("lm_head") { return nil }
+            if foundEmbed == nil, name.hasSuffix("embed_tokens"), let qEmb = module as? QuantizedEmbedding {
+                foundEmbed = qEmb
+            }
+        }
+        guard let qEmb = foundEmbed, qEmb.mode == .affine, qEmb.bits == 4, let biases = qEmb.biases else {
+            return nil
+        }
+        let proxy = QuantizedLinear(
+            weight: qEmb.weight, bias: nil, scales: qEmb.scales, biases: biases,
+            groupSize: qEmb.groupSize, bits: qEmb.bits, mode: .affine
+        )
+        guard SmallMQuantizedMatmul.fits(proxy) else { return nil }
+        return SmallMQuantizedLinear(replacing: proxy)
+    }
+
+    private static func castFloat32NormWeights(_ weights: [String: MLXArray]) -> [String: MLXArray] {
+        var out = weights
+        for (key, value) in weights where value.dtype == .float32 {
+            if key.hasSuffix("norm.weight") || key.contains("layernorm") {
+                out[key] = value.asType(.bfloat16)
+            }
+        }
+        return out
+    }
+}
+
+extension DFlashSidecarAdapter {
     static func attachTargetConfiguration(_ config: DFlash2Config, to target: any LanguageModel) {
         if let q4 = target as? Qwen4Model { q4.dflashTargetLayerIds = config.targetLayerIds }
         if let q4Exp = target as? Qwen4ExpModel {
@@ -253,10 +347,16 @@ extension DFlashSidecarAdapter {
         cfg.targetHiddenSize = (dflashDict["target_hidden_size"] as? Int) ?? inferredTargetHiddenSize(target, directory: directory)
         cfg.numKeyValueHeads = kvHeads
         cfg.intermediateSize = intermediate
+        if let headDim = (dflashDict["head_dim"] as? Int) ?? (root["head_dim"] as? Int), headDim > 0 {
+            cfg.headDimOverride = headDim
+        }
         if let eps = (dflashDict["rms_norm_eps"] as? NSNumber)?.floatValue ?? (root["rms_norm_eps"] as? NSNumber)?.floatValue {
             cfg.rmsNormEps = eps
         }
-        if let theta = (dflashDict["rope_theta"] as? NSNumber)?.floatValue ?? (root["rope_theta"] as? NSNumber)?.floatValue {
+        let ropeParams = (dflashDict["rope_parameters"] as? [String: Any]) ?? (root["rope_parameters"] as? [String: Any])
+        if let theta = (dflashDict["rope_theta"] as? NSNumber)?.floatValue
+            ?? (root["rope_theta"] as? NSNumber)?.floatValue
+            ?? (ropeParams?["rope_theta"] as? NSNumber)?.floatValue {
             cfg.ropeTheta = theta
         }
         applyWave7DFlashConfigFields(&cfg, dflashDict: dflashDict, root: root)
@@ -271,6 +371,15 @@ extension DFlashSidecarAdapter {
         if let q4 = target as? Qwen4Model { return q4.configuration.hiddenSize }
         if let q4Exp = target as? Qwen4ExpModel { return q4Exp.configuration.base.hiddenSize }
         if let ink = target as? Inkling2Model { return ink.config.hiddenSize }
+        for (name, module) in target.namedModules() where name.hasSuffix("embed_tokens") {
+            if let qEmb = module as? QuantizedEmbedding {
+                let packedDim = qEmb.weight.dim(-1)
+                return (packedDim * 32) / max(1, qEmb.bits)
+            }
+            if let emb = module as? Embedding {
+                return emb.weight.dim(-1)
+            }
+        }
         if let cfg = ModelCache.config(at: directory) {
             if let text = cfg["text_config"] as? [String: Any], let h = text["hidden_size"] as? Int { return h }
             if let h = cfg["hidden_size"] as? Int { return h }

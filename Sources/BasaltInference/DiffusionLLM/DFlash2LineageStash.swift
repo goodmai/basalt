@@ -64,9 +64,12 @@ public final class DFlash2LineageStash {
     ) -> DFlashLineageRestoreOutcome {
         let clampedResume = max(0, min(resume, tokenIDs.count))
         let lcp = longestCommonPrefix(currentHistory, tokenIDs, limit: clampedResume)
+        let replacedUnresumed = clampedResume == 0 && highWaterPos > 0 && !currentHistory.isEmpty
+            && (tokenIDs.count < highWaterPos || !currentHistory.prefix(highWaterPos).elementsEqual(tokenIDs.prefix(highWaterPos)))
         let stale = (highWaterPos > lcp && lcp < clampedResume)
             || (!currentHistory.isEmpty && lcp < clampedResume)
             || (currentHistory.isEmpty && !entries.isEmpty && clampedResume > 0)
+            || replacedUnresumed
         var outcome = DFlashLineageRestoreOutcome(
             rebuiltRows: 0,
             activeFloor: ringCache.floor,
@@ -166,6 +169,7 @@ public final class DFlash2LineageStash {
     }
 
     private func bestMatchingStashIndex(tokenIDs: [Int], resume: Int, lo: Int, ringSize: Int) -> Int? {
+        guard resume > 0 else { return nil }
         var bestIdx: Int?
         for (idx, entry) in entries.enumerated() {
             if entry.highWaterPos + 256 < resume { continue }
