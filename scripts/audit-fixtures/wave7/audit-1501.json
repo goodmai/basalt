@@ -1,0 +1,136 @@
+{
+  "method": "rlace",
+  "input": {
+    "revision": "rlace-toy-v1",
+    "budget": 128,
+    "dimension": 4,
+    "removed_rank": 1,
+    "runs": [
+      {
+        "seed": 0,
+        "step_limit": 500,
+        "steps": 257,
+        "checkpoint": 257,
+        "converged": 1,
+        "trace": 3.0,
+        "retained_rank": 3,
+        "symmetry_error": 0.0,
+        "idempotence_error": 1.5265566588595902e-16,
+        "utility_correct": 121,
+        "rlace_correct": 72,
+        "inlp_correct": 89,
+        "random_correct": 111,
+        "baseline_correct": 114
+      },
+      {
+        "seed": 1,
+        "step_limit": 500,
+        "steps": 241,
+        "checkpoint": 241,
+        "converged": 1,
+        "trace": 3.0,
+        "retained_rank": 3,
+        "symmetry_error": 0.0,
+        "idempotence_error": 1.1102230246251565e-16,
+        "utility_correct": 123,
+        "rlace_correct": 65,
+        "inlp_correct": 74,
+        "random_correct": 107,
+        "baseline_correct": 115
+      },
+      {
+        "seed": 2,
+        "step_limit": 500,
+        "steps": 150,
+        "checkpoint": 10,
+        "converged": 1,
+        "trace": 3.0,
+        "retained_rank": 3,
+        "symmetry_error": 0.0,
+        "idempotence_error": 1.1102230246251565e-16,
+        "utility_correct": 125,
+        "rlace_correct": 73,
+        "inlp_correct": 88,
+        "random_correct": 107,
+        "baseline_correct": 113
+      },
+      {
+        "seed": 3,
+        "step_limit": 500,
+        "steps": 199,
+        "checkpoint": 50,
+        "converged": 1,
+        "trace": 3.0,
+        "retained_rank": 3,
+        "symmetry_error": 0.0,
+        "idempotence_error": 6.938893903907228e-17,
+        "utility_correct": 122,
+        "rlace_correct": 76,
+        "inlp_correct": 82,
+        "random_correct": 106,
+        "baseline_correct": 110
+      },
+      {
+        "seed": 4,
+        "step_limit": 500,
+        "steps": 292,
+        "checkpoint": 50,
+        "converged": 1,
+        "trace": 3.0,
+        "retained_rank": 3,
+        "symmetry_error": 0.0,
+        "idempotence_error": 6.245004513516506e-17,
+        "utility_correct": 124,
+        "rlace_correct": 69,
+        "inlp_correct": 79,
+        "random_correct": 75,
+        "baseline_correct": 113
+      }
+    ]
+  },
+  "expected": {
+    "seeds": 5,
+    "heldout_attribute": 0.5546875,
+    "heldout_utility": 0.9609375,
+    "gap_inlp": -0.08906250000000004,
+    "gap_random": -0.23593750000000002,
+    "unconverged": 0,
+    "accuracy_std": 0.029231698334171417
+  },
+  "control": {
+    "input": {
+      "revision": "rlace-toy-v1",
+      "budget": 128,
+      "dimension": 4,
+      "removed_rank": 1,
+      "runs": [
+        {
+          "seed": 0,
+          "step_limit": 1,
+          "steps": 1,
+          "checkpoint": 1,
+          "converged": 0,
+          "trace": 3.0,
+          "retained_rank": 3,
+          "symmetry_error": 0.0,
+          "idempotence_error": 1.491862189340054e-16,
+          "utility_correct": 121,
+          "rlace_correct": 76,
+          "inlp_correct": 89,
+          "random_correct": 111,
+          "baseline_correct": 114
+        }
+      ]
+    },
+    "expected": {
+      "seeds": 1,
+      "heldout_attribute": 0.59375,
+      "heldout_utility": 0.9453125,
+      "gap_inlp": -0.1015625,
+      "gap_random": -0.2734375,
+      "unconverged": 1,
+      "accuracy_std": 0.0
+    }
+  },
+  "limits": "Toy seed 0 through 4 with the one-step seed 0 control. Utility is accuracy of a separately refitted linear probe for the sign of feature four. Budget counts evaluation rows per seed. Report the population standard deviation. A relaxed diagonal [1,1,0.5,0.5] has residual 0.25 and must be rejected despite trace 3. Recorded residuals alone cannot authenticate geometry."
+}

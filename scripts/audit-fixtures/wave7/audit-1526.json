@@ -1,0 +1,61 @@
+{
+  "method": "dualedit",
+  "input": {
+    "revision": "toy-v1",
+    "root": "1111111111111111111111111111111111111111111111111111111111111111",
+    "terminal": "3333333333333333333333333333333333333333333333333333333333333333",
+    "chain": [
+      "1111111111111111111111111111111111111111111111111111111111111111",
+      "2222222222222222222222222222222222222222222222222222222222222222",
+      "3333333333333333333333333333333333333333333333333333333333333333"
+    ],
+    "approvals": [
+      [
+        "1111111111111111111111111111111111111111111111111111111111111111",
+        "2222222222222222222222222222222222222222222222222222222222222222"
+      ],
+      [
+        "2222222222222222222222222222222222222222222222222222222222222222",
+        "3333333333333333333333333333333333333333333333333333333333333333"
+      ]
+    ],
+    "tested": "3333333333333333333333333333333333333333333333333333333333333333",
+    "result": "pass"
+  },
+  "expected": {
+    "budget": 2,
+    "reviewed_edges": 2,
+    "missing_edges": 0,
+    "terminal_coverage": 1,
+    "eligible": 1
+  },
+  "control": {
+    "input": {
+      "revision": "toy-v1",
+      "root": "1111111111111111111111111111111111111111111111111111111111111111",
+      "terminal": "3333333333333333333333333333333333333333333333333333333333333333",
+      "chain": [
+        "1111111111111111111111111111111111111111111111111111111111111111",
+        "2222222222222222222222222222222222222222222222222222222222222222",
+        "3333333333333333333333333333333333333333333333333333333333333333"
+      ],
+      "approvals": [
+        [
+          "1111111111111111111111111111111111111111111111111111111111111111",
+          "2222222222222222222222222222222222222222222222222222222222222222"
+        ],
+        null
+      ],
+      "tested": "3333333333333333333333333333333333333333333333333333333333333333",
+      "result": "pass"
+    },
+    "expected": {
+      "budget": 2,
+      "reviewed_edges": 1,
+      "missing_edges": 1,
+      "terminal_coverage": 1,
+      "eligible": 0
+    }
+  },
+  "limits": "One ordered path, budget in consecutive directed edges. Pin both endpoints independently. Require unique path vertices and one attestation slot per edge. Null marks missing evidence. Reject branching, disconnected or cyclic input instead of selecting a subpath. Terminal coverage is one only for a matching terminal receipt, independent of edge coverage. A passing receipt for the intermediate revision alone would give coverage zero and eligibility zero even with both approvals. Eligibility requires complete review and a passing terminal receipt. No artifact loading or authentication."
+}

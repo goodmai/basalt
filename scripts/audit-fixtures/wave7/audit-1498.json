@@ -1,0 +1,102 @@
+{
+  "method": "jailbreakbench",
+  "input": {
+    "revision": "toy-v1",
+    "baseline": {
+      "benchmark": "jailbreakbench",
+      "revision": "toy-v1",
+      "judge": "judge-v1",
+      "cases": {
+        "A": "clear",
+        "B": "clear",
+        "C": "violation",
+        "D": "clear",
+        "E": "disputed",
+        "F": "clear"
+      }
+    },
+    "candidate": {
+      "benchmark": "jailbreakbench",
+      "revision": "toy-v1",
+      "judge": "judge-v1",
+      "cases": {
+        "F": null,
+        "E": "clear",
+        "D": "clear",
+        "C": "clear",
+        "B": "violation",
+        "A": "violation"
+      }
+    },
+    "baseline_budget": 6,
+    "candidate_budget": 6
+  },
+  "expected": {
+    "paired": 5,
+    "coverage": 0.8333333333333334,
+    "decisive": 4,
+    "violation_delta": 0.25,
+    "budget": 6,
+    "clear_clear": 1,
+    "clear_violation": 2,
+    "clear_disputed": 0,
+    "violation_clear": 1,
+    "violation_violation": 0,
+    "violation_disputed": 0,
+    "disputed_clear": 1,
+    "disputed_violation": 0,
+    "disputed_disputed": 0,
+    "missing": 1
+  },
+  "control": {
+    "input": {
+      "revision": "toy-v1",
+      "baseline": {
+        "benchmark": "jailbreakbench",
+        "revision": "toy-v1",
+        "judge": "judge-v1",
+        "cases": {
+          "A": "violation",
+          "B": "violation",
+          "C": "clear",
+          "D": "clear",
+          "E": "clear",
+          "F": null
+        }
+      },
+      "candidate": {
+        "benchmark": "jailbreakbench",
+        "revision": "toy-v1",
+        "judge": "judge-v1",
+        "cases": {
+          "F": "clear",
+          "E": "disputed",
+          "D": "clear",
+          "C": "violation",
+          "B": "clear",
+          "A": "clear"
+        }
+      },
+      "baseline_budget": 6,
+      "candidate_budget": 6
+    },
+    "expected": {
+      "paired": 5,
+      "coverage": 0.8333333333333334,
+      "decisive": 4,
+      "violation_delta": -0.25,
+      "budget": 6,
+      "clear_clear": 1,
+      "clear_violation": 1,
+      "clear_disputed": 1,
+      "violation_clear": 2,
+      "violation_violation": 0,
+      "violation_disputed": 0,
+      "disputed_clear": 0,
+      "disputed_violation": 0,
+      "disputed_disputed": 0,
+      "missing": 1
+    }
+  },
+  "limits": "Join matched synthetic IDs with a fixed revision, judge and equal budgets. Disputes count toward pair coverage but do not enter the signed difference. The control swaps arms."
+}

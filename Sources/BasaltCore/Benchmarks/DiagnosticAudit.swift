@@ -40,7 +40,9 @@ struct DiagnosticAudit {
         case "rlhf": votes()
         case "dpo": preferences()
         case "refusal-geometry": transitions()
-        default: EvidenceMethod(rawValue: method).flatMap { evidence($0) }
+        default:
+            EvidenceMethod(rawValue: method).flatMap { evidence($0) }
+                ?? ReviewedMethod(rawValue: method)?.metrics(self)
         }
     }
 

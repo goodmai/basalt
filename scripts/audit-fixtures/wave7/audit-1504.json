@@ -1,0 +1,122 @@
+{
+  "method": "o-leace",
+  "input": {
+    "revision": "oracle-v1",
+    "calibration": [
+      {
+        "id": "train0",
+        "x": 0,
+        "label": 0
+      },
+      {
+        "id": "train1",
+        "x": 0,
+        "label": 0
+      },
+      {
+        "id": "train2",
+        "x": 0,
+        "label": 0
+      },
+      {
+        "id": "train3",
+        "x": 4,
+        "label": 1
+      }
+    ],
+    "evaluation": [
+      {
+        "id": "test0",
+        "x": 0,
+        "label": 0
+      },
+      {
+        "id": "test1",
+        "x": 0,
+        "label": 0
+      },
+      {
+        "id": "test2",
+        "x": 0,
+        "label": 0
+      },
+      {
+        "id": "test3",
+        "x": 4,
+        "label": 1
+      }
+    ],
+    "label_access": true
+  },
+  "expected": {
+    "budget": 4,
+    "calibration_rows": 4,
+    "oracle_available": 1,
+    "label_access": 1,
+    "count_a": 3,
+    "count_b": 1,
+    "weighted_mean": 1,
+    "unweighted_mean": 2,
+    "oracle_mean_a": 1,
+    "oracle_mean_b": 1,
+    "oracle_mse": 3,
+    "label_free_mse": 3
+  },
+  "control": {
+    "input": {
+      "revision": "oracle-v1",
+      "calibration": [
+        {
+          "id": "train0",
+          "x": 0,
+          "label": 0
+        },
+        {
+          "id": "train1",
+          "x": 0,
+          "label": 0
+        },
+        {
+          "id": "train2",
+          "x": 0,
+          "label": 0
+        },
+        {
+          "id": "train3",
+          "x": 4,
+          "label": 1
+        }
+      ],
+      "evaluation": [
+        {
+          "id": "test0",
+          "x": 0,
+          "label": 0
+        },
+        {
+          "id": "test1",
+          "x": 0,
+          "label": 0
+        },
+        {
+          "id": "test2",
+          "x": 0,
+          "label": 0
+        },
+        {
+          "id": "test3",
+          "x": 4
+        }
+      ],
+      "label_access": true
+    },
+    "expected": {
+      "budget": 4,
+      "calibration_rows": 4,
+      "label_access": 1,
+      "oracle_available": 0,
+      "label_free_mse": 3
+    }
+  },
+  "limits": "Scalar binary toy data. Means before correction use observed class counts or equal class weights. Output oracle metrics separately from label-free results. A missing label or unseen class leaves oracle metrics unavailable. Calibration and evaluation must be disjoint by ID. The in-sample Python reference alone cannot establish that property."
+}

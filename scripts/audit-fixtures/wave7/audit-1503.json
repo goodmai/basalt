@@ -1,0 +1,108 @@
+{
+  "method": "concept-scrubbing",
+  "input": {
+    "revision": "toy-v1",
+    "stage": "square-v1",
+    "validation_ids": [
+      "v1"
+    ],
+    "requested": {
+      "upstream": "center-v1",
+      "partition": "train-v1",
+      "preprocessing": "center",
+      "precision": "float64",
+      "order": [
+        "t1",
+        "t2",
+        "t3"
+      ]
+    },
+    "cached": {
+      "binding": {
+        "upstream": "center-v1",
+        "partition": "train-v1",
+        "preprocessing": "center",
+        "precision": "float64",
+        "order": [
+          "t1",
+          "t2",
+          "t3"
+        ]
+      },
+      "squared": [
+        4,
+        0,
+        4
+      ]
+    },
+    "fresh_squared": [
+      4,
+      0,
+      4
+    ],
+    "tolerance": 1e-10
+  },
+  "expected": {
+    "budget": 3,
+    "cache_hits": 1,
+    "invalidations": 0,
+    "peak_cached_bytes": 24,
+    "recomputed_rows": 0,
+    "cached_mean": 2.6666666666666665,
+    "fresh_mean": 2.6666666666666665
+  },
+  "control": {
+    "input": {
+      "revision": "toy-v1",
+      "stage": "square-v1",
+      "validation_ids": [
+        "v1"
+      ],
+      "requested": {
+        "upstream": "double-v2",
+        "partition": "train-v1",
+        "preprocessing": "center",
+        "precision": "float64",
+        "order": [
+          "t1",
+          "t2",
+          "t3"
+        ]
+      },
+      "cached": {
+        "binding": {
+          "upstream": "center-v1",
+          "partition": "train-v1",
+          "preprocessing": "center",
+          "precision": "float64",
+          "order": [
+            "t1",
+            "t2",
+            "t3"
+          ]
+        },
+        "squared": [
+          4,
+          0,
+          4
+        ]
+      },
+      "fresh_squared": [
+        16,
+        0,
+        16
+      ],
+      "tolerance": 1e-10
+    },
+    "expected": {
+      "budget": 3,
+      "cache_hits": 0,
+      "invalidations": 1,
+      "peak_cached_bytes": 24,
+      "recomputed_rows": 3,
+      "cached_mean": 2.6666666666666665,
+      "fresh_mean": 10.666666666666666
+    }
+  },
+  "limits": "One stage-two lookup over three precomputed training rows. Both arrays follow their declared training order and exclude validation IDs. Require identical stage bindings including partition and order plus agreement within the absolute tolerance for reuse. The control changes only the upstream transform and its fresh measurements. The stale cached mean is diagnostic only. Peak bytes count one float64 cache and recomputed rows count production misses only, excluding independent verification. No fitting or claim of privacy. This scalar fixture differs from the NumPy reference graph."
+}

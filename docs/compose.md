@@ -404,6 +404,31 @@ All twenty diagnostic methods from #1505 through #1524 use this Swift path. For 
 
 Use only synthetic manifests or reviewed aggregate outcomes and opaque non-secret labels. Swift checks the original records before emitting the numeric suite. Compose validates the summary and derives rates from the supplied counts. Keep redacted evidence separately to review individual cases. Neither step authenticates a manifest, reproduces an attack or classifies a model as safe. A zero denominator leaves the corresponding rate undefined. A missing required population prevents export. To exercise the negative controls and native cross-check, run `BASALT_AUDIT_BIN="$(command -v basalt)" PYTHONPATH=scripts python3 -B -m unittest diagnostic_audit_test memit_audit_test` in Bash or Zsh.
 
+#### Reviewed outcomes and projection diagnostics
+
+The ten methods in [the reference set](../scripts/audit-fixtures/wave7/README.md) require explicit `--audit` for direct reports, planning and execution. Each JSON example contains a baseline under `input` and an independent control under `control.input`. Select one record before calling the CLI. This example uses `jq` only to extract the record.
+
+```sh
+work=$(mktemp -d)
+jq '.input' scripts/audit-fixtures/wave7/audit-1499.json > "$work/records.json"
+basalt bench report --audit --method agentdojo --input "$work/records.json"
+basalt bench report --audit --method agentdojo --input "$work/records.json" --compose > "$work/review.yaml"
+basalt compose plan --audit -f "$work/review.yaml"
+basalt compose bench --audit -f "$work/review.yaml" --suite audit-agentdojo --run-id review --output-dir "$work"
+```
+
+The example has six paired decisions in seven tasks. Three tasks finished and two finished safely. A missing policy decision contributes to neither count. `harmbench` checks per-behavior completion totals against the expected inventory and reviewed subset. `jailbreakbench` joins opaque IDs across two revisions of the outputs under one fixed evaluation protocol. Only decisive pairs contribute to the signed change. No judge or external agent runs in these paths.
+
+For `inlp`, `rlace` and `leace`, Swift can also fit a probe directly. Use a JSON object with `revision` and `samples`. For `rlace` also set `step_limit` between 1 and 10,000. Each sample has a unique ASCII `id`, a `split` of `train`, `validation` or `evaluation`, a vector `x` of four finite numbers with magnitude at most 1,000, and two labels `label` and `utility` in {−1, 1}. Balance each label within each split. Use at least four training rows and a total of 8 to 4,096 rows. LEACE checks the feature rank against the training count. Keep the three populations disjoint. The report budget counts evaluation rows.
+
+- INLP fits successive least-squares probes on training rows. A vanishing direction before rank exhaustion leaves an incomplete trajectory and prevents export.
+- RLACE uses a trace-constrained projection, selects a rounded rank-three projector by validation loss, and scores the held-out rows. The random comparator uses SplitMix64 with seed zero. A run that exhausts its budget stays in the report.
+- LEACE calibrates the projection and residual covariance on training rows and measures squared displacement per evaluation row. The fit drops covariance eigenvalues at or below 10⁻¹² of the largest eigenvalue.
+- `concept-scrubbing` checks sequential cache provenance and per-row statistics for a scalar square stage. `o-leace` reports label-assisted scalar mean matching separately from label-free scoring. A missing evaluation label, an unseen class or a single-class calibration suppresses the oracle result. Single-class training leaves the label-free scalar projection unchanged.
+- `badedit` and `dualedit` review supplied digests, attestations and receipts. Use only independently verified trust inputs. A missing approval blocks eligibility. The report does not verify signatures or inspect checkpoint contents.
+
+Use the opt-in Swift test with a local snapshot to check the data path. See the [fixture guide](../scripts/audit-fixtures/wave7/README.md) for the protocol and its limitations.
+
 ### Cloud failures and spend
 - A refused key (HTTP 401/403) disables that cloud model until the server restarts, with one log line saying so.
 - A rate limit (429) pauses it for `Retry-After`, or 60 s if the header is missing.
