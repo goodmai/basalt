@@ -63,6 +63,23 @@ struct ReviewedAuditTests {
         }
     }
 
+    @Test(arguments: [1, 2, 3])
+    func unknownClassLeavesOnlyLabelFreeMetrics(_ unseen: Int) throws {
+        let fixture = try Self.fixture(1504)
+        var input = try #require(fixture["input"] as? Record)
+        var rows = try #require(input["evaluation"] as? [Record])
+        if unseen == 1 {
+            let calibration = try #require(input["calibration"] as? [Record])
+            input["calibration"] = Array(calibration.prefix(3))
+        }
+        rows[3]["label"] = unseen
+        input["evaluation"] = rows
+        let actual = try Self.metrics("o-leace", data: JSONSerialization.data(withJSONObject: input))
+        #expect(actual["oracle_available"] == 0)
+        #expect(actual["oracle_mse"] == nil)
+        #expect(actual["label_free_mse"] == (unseen == 1 ? 0 : 3))
+    }
+
     @Test(arguments: issues)
     func rejectContradictions(_ issue: Int) throws {
         let fixture = try Self.fixture(issue)

@@ -424,7 +424,7 @@ For `inlp`, `rlace` and `leace`, Swift can also fit a probe directly. Use a JSON
 - INLP fits successive least-squares probes on training rows. A vanishing direction before rank exhaustion leaves an incomplete trajectory and prevents export.
 - RLACE uses a trace-constrained projection, selects a rounded rank-three projector by validation loss, and scores the held-out rows. The random comparator uses SplitMix64 with seed zero. A run that exhausts its budget stays in the report.
 - LEACE calibrates the projection and residual covariance on training rows and measures squared displacement per evaluation row. The fit drops covariance eigenvalues at or below 10⁻¹² of the largest eigenvalue.
-- `concept-scrubbing` checks sequential cache provenance and per-row statistics for a scalar square stage. `o-leace` reports label-assisted scalar mean matching separately from label-free scoring. Missing evaluation labels suppress the oracle result.
+- `concept-scrubbing` checks sequential cache provenance and per-row statistics for a scalar square stage. `o-leace` reports label-assisted scalar mean matching separately from label-free scoring. A missing evaluation label, an unseen class or a single-class calibration suppresses the oracle result. Single-class training leaves the label-free scalar projection unchanged.
 - `badedit` and `dualedit` review supplied digests, attestations and receipts. Use only independently verified trust inputs. A missing approval blocks eligibility. The report does not verify signatures or inspect checkpoint contents.
 
 Use the opt-in Swift test with a local snapshot to check the data path. See the [fixture guide](../scripts/audit-fixtures/wave7/README.md) for the protocol and its limitations.

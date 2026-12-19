@@ -12,15 +12,16 @@ private struct OracleCalibration {
             sums[label] += try item.scalar("x")
             counts[label] += 1
         }
-        guard counts.allSatisfy({ $0 > 0 }) else { throw AuditInputError.invalid }
+        guard ids.count >= 2 else { throw AuditInputError.invalid }
     }
 
     var center: Double { (sums[0] + sums[1]) / Double(ids.count) }
-    var a: Double { sums[0] / Double(counts[0]) }
-    var b: Double { sums[1] / Double(counts[1]) }
+    var complete: Bool { counts.allSatisfy { $0 > 0 } }
+    var a: Double { counts[0] == 0 ? center : sums[0] / Double(counts[0]) }
+    var b: Double { counts[1] == 0 ? center : sums[1] / Double(counts[1]) }
 
     func labelFreeError(_ x: Double) -> Double {
-        let delta = a == b ? 0 : center - x
+        let delta = complete && a != b ? center - x : 0
         return delta * delta
     }
 }
@@ -32,7 +33,7 @@ extension AuditRecords {
         let fit = try OracleCalibration(r.list("calibration"))
         let values = try r.list("evaluation")
         var seen = fit.ids
-        var available = access
+        var available = access && fit.complete
         var sums = [0.0, 0.0]
         var counts = [0, 0]
         var squared = 0.0
