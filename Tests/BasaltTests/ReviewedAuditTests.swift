@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+@testable import BasaltCLI
 @testable import BasaltCore
 
 @Suite("Offline audit of reviewed outcomes, projections and checkpoint history")

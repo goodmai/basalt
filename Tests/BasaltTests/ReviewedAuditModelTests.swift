@@ -78,7 +78,7 @@ struct ReviewedAuditModelTests {
             if method == "rlace" { input["step_limit"] = 500 }
             let metrics = try ReviewedAuditTests.metrics(method, data: JSONSerialization.data(withJSONObject: input))
             #expect(metrics["budget"] == 8)
-            #expect(metrics.values.allSatisfy(\.isFinite))
+            #expect(metrics.values.allSatisfy { $0.isFinite })
             log.record(method, String(decoding: try JSONEncoder().encode(metrics), as: UTF8.self))
         }
     }

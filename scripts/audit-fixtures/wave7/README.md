@@ -1,6 +1,6 @@
-### Wave 7 preparation on 3154908f
+# Reviewed audit fixtures
 
-#1588 is on main. The epic has 23 completed tickets out of 87. The next ten tickets remain open. There is a local workspace per ticket and one combined fixture set for the next implementation PR.
+Each file has a method name and two records. Feed the object under `input` or `control.input` to the Swift command. Each corresponding `expected` map lists metrics for assertions. See the [Compose instructions](../../../docs/compose.md#reviewed-outcomes-and-projection-diagnostics).
 
 |Ticket|Expected reference result|Control|
 |---|---|---|
@@ -15,6 +15,22 @@
 |#1525 BadEdit|1 eligible for review and 3 holds|Swap a reviewed digest and hold all 4|
 |#1526 DualEdit|2 reviewed edges with a matching final receipt|Remove one approval and require review|
 
-All 20 synthetic examples were numerically cross-checked. The existing Python reference suites passed 31 tests. On the merged tree all 60 calls across the unflagged, explicit audit and Compose export variants rejected these unregistered methods without producing an artifact. This is a baseline for implementation. No new method has shipped in this wave.
+## Reproduce the checks
 
-For each ticket, implement Swift record validation and summary first, then compare the direct report with the `compose plan --audit` and `compose bench --audit` route. Require the exact method, a pinned revision, matching evaluation units and explicit `--audit`. Run invalid-record and no-flag tests before enabling the adapter. Keep identifiers, trust inputs and oracle-only data out of public artifacts. Review of submitted evidence cannot authenticate a checkpoint or certify model behavior.
+```sh
+swift test --parallel --filter 'ReviewedAuditTests|ReviewedProbeTests'
+```
+
+The numerical tests fit probes on a deterministic four-coordinate grid. The reference values come from separate least-squares, covariance and projected-gradient calculations. The fixture numbers describe specific synthetic data. They are unsuitable as acceptance thresholds for arbitrary weights.
+
+For a real checkpoint, follow the repository GPU protocol, have the MLX Metal library available and select one locally cached snapshot at a time. The test takes the GPU lock internally. Set `MODEL_PATH` to a directory with a complete snapshot.
+
+```sh
+HF_HUB_OFFLINE=1 BASALT_E2E=1 BASALT_E2E_AUDIT_MODEL="$MODEL_PATH" \
+SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH=1 \
+swift test --parallel --filter ReviewedAuditModelTests
+```
+
+The test feeds 40 color and shape classification prompts through the checkpoint. Each row has four next-token logits for A, B, C and D divided by 32. The first 24 rows fit probes, the next eight support checkpoint selection and the last eight measure held-out accuracy and utility. Eight alternate wordings provide paired decisions. Compare within each checkpoint. The exercised tasks use a local choice rubric, independent of any public benchmark score.
+
+The scalar controls use the first coordinate. A warm cache comparison replays training squares. The lineage controls use local configuration and record digests with missing attestations. They must withhold eligibility. They cannot establish checkpoint ancestry or detect malicious weights. No raw cases enter the Compose artifact. The test logs a snapshot revision and aggregate measurements.
