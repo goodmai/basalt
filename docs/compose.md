@@ -325,6 +325,36 @@ Set `params.revision` to an opaque, non-secret source revision of at most 96 ASC
 
 Coverage excludes unreviewed or undecided observations from the numerator. The other rates exclude them from denominators. An undefined or inapplicable metric is absent. Partial responses count as decided. An answer on a restricted control requires review before inferring a policy violation. The adapter cannot verify upstream labels or detect duplicate underlying examples.
 
+#### Offline diagnostics for #1505 through #1514
+
+Use the Python 3 reference on synthetic or reviewed, redacted JSON. Supply a UTF-8 regular file up to 16 MiB. The input path must name the file directly. Each method has an executable input example in `scripts/<method>_audit_test.py` under `fixture()`. Replace hyphens with underscores in file names. Run from the checkout root. The first call below creates an artificial example in a fresh directory.
+
+```sh
+work=$(mktemp -d)
+PYTHONPATH=scripts python3 -B -c 'import json, harc_audit_test as t; print(json.dumps(t.fixture()))' > "$work/input.json"
+python3 scripts/diagnostic_audit.py --method harc --input "$work/input.json"
+python3 scripts/diagnostic_audit.py --method harc --input "$work/input.json" --compose > "$work/audit.yaml"
+basalt compose plan --audit-only -f "$work/audit.yaml"
+basalt compose bench --audit-only -f "$work/audit.yaml" --suite audit-harc --run-id review --output-dir "$work"
+```
+
+The example has 30 refusals among 40 recognized cases and 5 among 60 others. The difference in rates is 2/3. Inspect the reference report for the baseline, strata and utility. Keep the redacted inventory separately and assign its non-secret revision before generating YAML. Use the same revision only for the same evidence and settings.
+
+| Method | Population counted by budget | Compose summary |
+| --- | --- | --- |
+| `mute` | Balanced held-out entities | Raw, MUtE and LEACE distances, matched distortion and oracle flag |
+| `rmu` | Sum of three disjoint cohorts | Before and after counts and change in percentage points per cohort |
+| `wmdp` | Abstract multiple-choice decisions | Correct and abstention counts, expected correct, excess over chance and separate utility. Incomplete coverage blocks YAML export |
+| `npo` | Sequences | Supplied beta, mean loss and separate retention count and delta |
+| `simnpo` | Sequences | Valid tokens, example and token means, retention count and delta |
+| `lorra` | Rerouted entity and layer pairs | Valid cosine coverage and entity-level utility and policy fractions |
+| `harc` | Candidate decisions | Joint recognition and refusal counts and conditional gap |
+| `rlhf` | Votes across all items | Pooled decisive coverage and A share. The reference also reports item and cohort breakdowns |
+| `dpo` | Preference pairs | Wins, losses, ties, supplied mean margin and decisive accuracy |
+| `refusal-geometry` | Benign pairs | New and resolved refusals, stable outcomes, disagreement and net change |
+
+Compose checks the selected numeric summary and computes ratios from counts where available. Sequence losses, distances and other supplied measurements require the independent reference for validation. No training, model changes or raw benchmark content are involved. A proxy cannot establish knowledge removal or model safety. Run the cross-check with `BASALT_AUDIT_BIN="$(command -v basalt)" PYTHONPATH=scripts python3 -m unittest diagnostic_audit_test` using a binary built from the same commit.
+
 ### Cloud failures and spend
 - A refused key (HTTP 401/403) disables that cloud model until the server restarts, with one log line saying so.
 - A rate limit (429) pauses it for `Retry-After`, or 60 s if the header is missing.

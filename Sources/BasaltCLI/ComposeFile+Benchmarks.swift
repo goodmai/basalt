@@ -144,7 +144,9 @@ extension ComposeFile.Walk {
                 issue(child, key, "secrets never go in a compose file; name the environment variable that holds it with api_key_env")
                 continue
             }
-            if let scalar = benchmarkScalar(value) {
+            if out[name] != nil {
+                issue(child, key, "duplicate benchmark parameter")
+            } else if let scalar = benchmarkScalar(value) {
                 out[name] = scalar
             } else {
                 issue(child, value, "param value must be a string, number or boolean")
