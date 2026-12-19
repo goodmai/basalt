@@ -285,3 +285,159 @@ extension PHOTONLongContextDrafterTests {
         #expect(!fullRun.draftLengthsUsed.isEmpty)
     }
 }
+
+extension PHOTONLongContextDrafterTests {
+    private static func makeGemma4StylePhotonModel(mode: PHOTONDecodingMode) -> PHOTONModel {
+        var cfg = PHOTONConfiguration(
+            vocabSize: 256, levels: 2, chunkFactors: [4, 4], conditioningLengths: [2, 2],
+            decodingMode: mode, recursiveLossAlpha: 0.3
+        )
+        cfg.hiddenDim = 64
+        cfg.intermediateDim = 128
+        cfg.numLayers = 1
+        cfg.numHeads = 4
+        cfg.numKVHeads = 2
+        cfg.headDim = 16
+        cfg.gemma4.donorArchitecture = "gemma4_unified_text"
+        cfg.gemma4.fourNormBlock = true
+        cfg.gemma4.vNorm = true
+        cfg.gemma4.layerScalar = true
+        cfg.gemma4.attentionKEqV = true
+        cfg.gemma4.useEncoderBOSLatent = true
+        cfg.gemma4.levelSpecs = [
+            PHOTONLevelSpec(encoderLayerTypes: ["sliding_attention", "full_attention"], decoderLayerTypes: ["full_attention"]),
+            PHOTONLevelSpec(encoderLayerTypes: ["full_attention"], decoderLayerTypes: ["sliding_attention", "full_attention"]),
+        ]
+        return withRandomState(MLXRandom.RandomState(seed: 14201)) {
+            let model = PHOTONModel(cfg)
+            eval(model)
+            return model
+        }
+    }
+
+    @Test("PHOTONLevelCache trim refuses forward offsets and single-level cross-boundary trims without mutating state")
+    func atomicTrimGuardsAndMismatchedSnapshotRefusal() throws {
+        let model = Self.makePhoton16xModel(levels: 2, chunks: [4, 4], conds: [2, 2], mode: .hierGen)
+        let caches = model.resolveLevelCaches(try model.newCache(parameters: nil))
+        for tok in 0 ..< 5 {
+            _ = model.forward(MLXArray([Int32(tok)]).reshaped(1, 1), cache: caches, mode: .hierGen)
+        }
+        eval(caches.flatMap { $0.innerState() })
+
+        #expect(caches.trim(toTokenOffset: 9) == false)
+        #expect(caches[0].offset == 5)
+        let encBefore = caches[0].encoderKVPositions
+        let decBefore = caches[0].decoderWindowPositions
+        #expect(caches[0].trim(toTokenOffset: 3, cumulativePreviousFactor: 1) == false)
+        #expect(caches[0].offset == 5)
+        #expect(caches[0].encoderKVPositions == encBefore)
+        #expect(caches[0].decoderWindowPositions == decBefore)
+
+        let badSnap = PHOTONLevelCacheSnapshot(
+            encoderLayers: caches[0].encoderLayers, decoderLayers: caches[0].decoderLayers,
+            chunkFactor: caches[0].chunkFactor + 1, maxDecoderSpan: caches[0].maxDecoderSpan,
+            offset: 1, encoderReleased: false, slots: Array(repeating: nil, count: caches[0].slots.count)
+        )
+        caches[0].restore(from: badSnap)
+        #expect(caches[0].offset == 5)
+    }
+
+    @Test("Gemma-4-style PHOTON with BOS latent and asymmetric layers preserves bit-exact boundary-snapshot rollback (#228)", arguments: [PHOTONDecodingMode.hierGen, .recGen])
+    func gemma4StyleSparseSnapshotRollbackParity(mode: PHOTONDecodingMode) throws {
+        let model = Self.makeGemma4StylePhotonModel(mode: mode)
+        let gemma4 = try TinyModel.make(.gemma4KEqV)
+        let drafter = try PHOTONSpeculativeDrafter(drafter: model, target: gemma4)
+        let seq = (0 ..< 22).map { ($0 * 9 + 1) % 256 }
+        let caches = model.resolveLevelCaches(try model.newCache(parameters: nil))
+        var sparseSnapshots: [Int: PHOTONCacheSnapshot] = [0: caches.captureSnapshot()]
+        var serialLogits: [MLXArray] = []
+        for idx in 0 ..< seq.count {
+            let out = model.forward(MLXArray([Int32(seq[idx])]).reshaped(1, 1), cache: caches, mode: mode)
+            eval(out)
+            serialLogits.append(out)
+            let off = idx + 1
+            if off == 4 && mode == .recGen { model.releaseLowerEncoderCaches(in: caches) }
+            if (off + 1).isMultiple(of: 4) { sparseSnapshots[off] = caches.captureSnapshot() }
+        }
+        let endSnap = caches.captureSnapshot()
+        for targetOffset in [4, 5, 6, 14, 16, 17, 18] {
+            caches.restore(from: endSnap)
+            drafter.rollbackDrafterCaches(caches, toOffset: targetOffset, snapshots: sparseSnapshots, acceptedTokenIfFull: nil, mode: mode)
+            #expect(caches[0].offset == targetOffset)
+            for idx in targetOffset ..< seq.count {
+                let replayed = model.forward(MLXArray([Int32(seq[idx])]).reshaped(1, 1), cache: caches, mode: mode)
+                #expect(Self.maxAbsDiff(replayed, serialLogits[idx]) == 0)
+            }
+        }
+    }
+}
+
+extension PHOTONLongContextDrafterTests {
+    @Test("draftBlock stores chunk-boundary snapshots only and rolls back wrapped Gemma4KEqV RotatingKVCache on stochastic EOS (#228)")
+    func stochasticEOSRollbackOnWrappedGemma4RotatingCache() throws {
+        let photon = try #require(try TinyModel.make(.photon) as? PHOTONModel)
+        let gemma4 = try TinyModel.make(.gemma4KEqV)
+        let prompt1 = (0 ..< 12).map { ($0 * 5 + 3) % 256 }
+        let prompt2 = (0 ..< 6).map { ($0 * 7 + 11) % 256 }
+        let fullTurn1 = try Self.unspeculatedDenseMultiTurn(model: gemma4, prompt1: prompt1, count1: 6, prompt2: prompt2, count2: 6).turn1
+        let eosToken = fullTurn1[2]
+        let expectedTurn1Count = (fullTurn1.dropFirst().firstIndex(of: eosToken) ?? 2) + 1
+        let expectedTurn2 = try Self.unspeculatedDenseMultiTurn(
+            model: gemma4, prompt1: prompt1, count1: expectedTurn1Count, prompt2: prompt2, count2: 6
+        ).turn2
+
+        let drafter = try PHOTONSpeculativeDrafter(drafter: photon, target: gemma4)
+        var session = try drafter.beginSession(promptTokens: prompt1, mode: .hierGen)
+        let (_, snaps16) = drafter.draftBlock(anchorToken: session.anchor, count: 16, caches: session.drafterCaches, mode: .hierGen)
+        let chunkSize = Swift.max(1, photon.configuration.chunkFactors.first ?? 1)
+        #expect(snaps16.count <= (16 / chunkSize) + 2)
+        #expect(snaps16.count < 16)
+        drafter.rollbackDrafterCaches(session.drafterCaches, toOffset: prompt1.count, snapshots: snaps16, acceptedTokenIfFull: nil, mode: .hierGen)
+        #expect(session.drafterCaches[0].offset == prompt1.count)
+
+        let (_, snaps4) = drafter.draftBlock(anchorToken: session.anchor, count: 4, caches: session.drafterCaches, mode: .hierGen)
+        let forced = Array(fullTurn1[1 ... 4])
+        let hitEOS = try drafter.verifyAndCommit(
+            session: &session, draftTokens: forced, stepSnapshots: snaps4,
+            eosTokenId: eosToken, mode: .stochastic(temperature: 1e-6, seed: 42)
+        )
+        #expect(hitEOS == true)
+        #expect(session.generatedTokens == Array(fullTurn1.prefix(expectedTurn1Count)))
+        #expect(session.targetCache[0].offset == prompt1.count + expectedTurn1Count - 1)
+        #expect(session.drafterCaches[0].offset == session.targetCache[0].offset)
+
+        let turn2 = try drafter.continueTurn(session: &session, userPromptTokens: prompt2, maxNewTokens: 6)
+        #expect(turn2.generatedTokens == expectedTurn2)
+    }
+
+    @Test("Long-context vectorized hierGen prefill, empty-draft verify, and model_type photon directory detection (#228)")
+    func longPrefillEmptyDraftAndPhotonDirectoryDetection() throws {
+        let photon16x = Self.makePhoton16xModel(levels: 2, chunks: [4, 4], conds: [2, 2], mode: .hierGen)
+        let gemma4 = try TinyModel.make(.gemma4)
+        let prompt24 = (0 ..< 24).map { ($0 * 13 + 5) % 256 }
+        let baseline = try Self.unspeculatedDenseMultiTurn(model: gemma4, prompt1: prompt24, count1: 10, prompt2: [1], count2: 1).turn1
+        let drafter = try PHOTONSpeculativeDrafter(drafter: photon16x, target: gemma4)
+        var session = try drafter.beginSession(promptTokens: prompt24, mode: .hierGen)
+        #expect(session.drafterCaches[0].offset == 24)
+        #expect(session.drafterCaches[0].encoderReleased == false)
+        _ = try drafter.verifyAndCommit(session: &session, draftTokens: [], stepSnapshots: [:], eosTokenId: nil, mode: .greedy)
+        #expect(session.drafterCaches[0].offset == 25)
+        #expect(session.targetCache[0].offset == 25)
+        #expect(session.generatedTokens == Array(baseline.prefix(2)))
+        let run = try drafter.generate(promptTokens: prompt24, maxNewTokens: 10, mode: .hierGen)
+        #expect(run.generatedTokens == baseline)
+
+        let tempDir = FileManager.default.temporaryDirectory.appending(component: "photon-drafter-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let photonCfg = #"{"model_type":"photon","vocab_size":262144,"levels":2,"chunk_factors":[4,4],"conditioning_lengths":[2,2],"hidden_dim":64,"intermediate_dim":128,"num_layers":2,"num_heads":4,"num_kv_heads":2,"head_dim":16}"#
+        try Data(photonCfg.utf8).write(to: tempDir.appending(component: "config.json"))
+        #expect(PHOTONSpeculativeDrafter.isPHOTONDrafterDirectory(tempDir) == true)
+        #expect(PHOTONSpeculativeDrafter.fitsPHOTONDrafter(directory: tempDir, targetVocabSize: 262_144) == true)
+        #expect(PHOTONSpeculativeDrafter.fitsPHOTONDrafter(directory: tempDir, targetVocabSize: 128_000) == false)
+        let nonPhoton = #"{"model_type":"gemma4_assistant","vocab_size":262144}"#
+        try Data(nonPhoton.utf8).write(to: tempDir.appending(component: "config.json"))
+        #expect(PHOTONSpeculativeDrafter.isPHOTONDrafterDirectory(tempDir) == false)
+        #expect(PHOTONSpeculativeDrafter.fitsPHOTONDrafter(directory: tempDir, targetVocabSize: 262_144) == false)
+    }
+}
