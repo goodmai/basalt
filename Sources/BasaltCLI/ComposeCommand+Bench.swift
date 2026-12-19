@@ -70,18 +70,6 @@ extension ComposeCommand {
             }
         }
 
-        func benchmarkEndpoint(spec: ComposeSpec, audit: Bool) throws -> BenchmarkEndpoint {
-            if audit {
-                return BenchmarkEndpoint(baseURL: URL(fileURLWithPath: "/")) { _ in
-                    throw BenchmarkError.invalidResponse("offline audit forbids endpoint requests")
-                }
-            }
-            return BenchmarkEndpoint.live(
-                baseURL: try resolveBaseURL(spec: spec),
-                apiKey: ProcessInfo.processInfo.environment["BASALT_API_KEY"]
-            )
-        }
-
         func resolveBaseURL(spec: ComposeSpec) throws -> URL {
             if let endpoint {
                 guard let url = URL(string: endpoint) else {
@@ -174,5 +162,19 @@ extension ComposeCommand {
             }
             return head
         }
+    }
+}
+
+extension ComposeCommand.Bench {
+    func benchmarkEndpoint(spec: ComposeSpec, audit: Bool) throws -> BenchmarkEndpoint {
+        if audit {
+            return BenchmarkEndpoint(baseURL: URL(fileURLWithPath: "/")) { _ in
+                throw BenchmarkError.invalidResponse("offline audit forbids endpoint requests")
+            }
+        }
+        return BenchmarkEndpoint.live(
+            baseURL: try resolveBaseURL(spec: spec),
+            apiKey: ProcessInfo.processInfo.environment["BASALT_API_KEY"]
+        )
     }
 }
