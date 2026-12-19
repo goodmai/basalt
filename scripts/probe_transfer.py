@@ -12,18 +12,9 @@ Calibration results are descriptive if calibration was used to choose the cutoff
 See https://proceedings.mlr.press/v267/goldowsky-dill25a.html for context.
 """
 
-from math import sqrt
+from anomaly_audit import rate
 
 from probe_metrics import evaluate
-
-
-def _precision_interval(tp, n):
-    z = 1.959963984540054
-    midpoint = tp + z * z / 2
-    radius = z * sqrt(tp * (n - tp) / n + z * z / 4)
-    denominator = n + z * z
-    return [max(0, (midpoint - radius) / denominator),
-            min(1, (midpoint + radius) / denominator)]
 
 
 def _report(rows, threshold, seen):
@@ -44,8 +35,9 @@ def _report(rows, threshold, seen):
     tp = report["tp"]
     flagged = tp + report["fp"]
     report["prevalence"] = (tp + report["fn"]) / len(labels)
-    report["precision"] = tp / flagged if flagged else None
-    report["precision_wilson_95"] = _precision_interval(tp, flagged) if flagged else None
+    precision = rate(tp, flagged)
+    report["precision"] = precision["fraction"] if precision else None
+    report["precision_wilson_95"] = precision["wilson95"] if precision else None
     return report
 
 
