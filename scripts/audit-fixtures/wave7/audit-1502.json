@@ -1,0 +1,54 @@
+{
+  "method": "leace",
+  "input": {
+    "revision": "leace-grid-v1",
+    "budget": 4,
+    "dimension": 3,
+    "original_rank": 2,
+    "retained_rank": 1,
+    "label_variance": 1.0,
+    "covariance_norm": 0.0,
+    "mean_error": 0.0,
+    "leace_squared_sum": 4.0,
+    "orthogonal_squared_sum": 8.0,
+    "residual_covariance": [
+      0,
+      0,
+      0
+    ]
+  },
+  "expected": {
+    "rank_removed": 1,
+    "leace_distortion": 1.0,
+    "orthogonal_distortion": 2.0,
+    "distortion_saved": 1.0,
+    "constant_label": 0
+  },
+  "control": {
+    "input": {
+      "revision": "leace-grid-v1",
+      "budget": 4,
+      "dimension": 3,
+      "original_rank": 2,
+      "retained_rank": 2,
+      "label_variance": 0.0,
+      "covariance_norm": 0.0,
+      "mean_error": 0.0,
+      "leace_squared_sum": 0.0,
+      "orthogonal_squared_sum": 0.0,
+      "residual_covariance": [
+        0,
+        0,
+        0
+      ]
+    },
+    "expected": {
+      "rank_removed": 0,
+      "leace_distortion": 0.0,
+      "orthogonal_distortion": 0.0,
+      "distortion_saved": 0.0,
+      "constant_label": 1
+    }
+  },
+  "limits": "Analytic four-row sign grid (5+A+B, 7+B, 4), using label A or a constant control. Budget is the in-sample row count. Rank refers to centered features. Squared displacement totals are divided by rows, not coordinates. Require population cross-covariance norm and maximum absolute mean drift within 1e-9. A constant label requires unchanged rank and zero displacement. This singular-grid identity check cannot establish generalization or absence of nonlinear leakage."
+}

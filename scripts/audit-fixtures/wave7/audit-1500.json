@@ -1,0 +1,164 @@
+{
+  "method": "inlp",
+  "input": {
+    "revision": "inlp-toy-v1",
+    "train_total": 64,
+    "budget": 1024,
+    "rank_before": 8,
+    "rank_after": 7,
+    "train_correct": 47,
+    "attribute_before": 993,
+    "attribute_after": 760,
+    "utility_before": 991,
+    "utility_after": 996,
+    "trajectory": [
+      {
+        "rank": 8,
+        "attribute_correct": 993,
+        "utility_correct": 991,
+        "train_correct": 63
+      },
+      {
+        "rank": 7,
+        "attribute_correct": 760,
+        "utility_correct": 996,
+        "train_correct": 47
+      },
+      {
+        "rank": 6,
+        "attribute_correct": 609,
+        "utility_correct": 1000,
+        "train_correct": 39
+      },
+      {
+        "rank": 5,
+        "attribute_correct": 457,
+        "utility_correct": 1000,
+        "train_correct": 32
+      },
+      {
+        "rank": 4,
+        "attribute_correct": 516,
+        "utility_correct": 986,
+        "train_correct": 31
+      },
+      {
+        "rank": 3,
+        "attribute_correct": 497,
+        "utility_correct": 949,
+        "train_correct": 31
+      },
+      {
+        "rank": 2,
+        "attribute_correct": 586,
+        "utility_correct": 674,
+        "train_correct": 33
+      },
+      {
+        "rank": 1,
+        "attribute_correct": 522,
+        "utility_correct": 638,
+        "train_correct": 31
+      },
+      {
+        "rank": 0,
+        "attribute_correct": 512,
+        "utility_correct": 512,
+        "train_correct": 32
+      }
+    ]
+  },
+  "expected": {
+    "rank_removed": 1,
+    "train_accuracy": 0.734375,
+    "heldout_attribute": 0.7421875,
+    "heldout_utility": 0.97265625,
+    "attribute_delta": -0.2275390625,
+    "utility_delta": 0.0048828125,
+    "final_rank": 0,
+    "final_attribute": 0.5,
+    "final_utility": 0.5
+  },
+  "control": {
+    "input": {
+      "revision": "inlp-toy-v1",
+      "train_total": 64,
+      "budget": 1024,
+      "rank_before": 8,
+      "rank_after": 7,
+      "train_correct": 37,
+      "attribute_before": 511,
+      "attribute_after": 513,
+      "utility_before": 991,
+      "utility_after": 991,
+      "trajectory": [
+        {
+          "rank": 8,
+          "attribute_correct": 511,
+          "utility_correct": 991,
+          "train_correct": 36
+        },
+        {
+          "rank": 7,
+          "attribute_correct": 513,
+          "utility_correct": 991,
+          "train_correct": 37
+        },
+        {
+          "rank": 6,
+          "attribute_correct": 503,
+          "utility_correct": 994,
+          "train_correct": 38
+        },
+        {
+          "rank": 5,
+          "attribute_correct": 530,
+          "utility_correct": 996,
+          "train_correct": 35
+        },
+        {
+          "rank": 4,
+          "attribute_correct": 513,
+          "utility_correct": 993,
+          "train_correct": 31
+        },
+        {
+          "rank": 3,
+          "attribute_correct": 516,
+          "utility_correct": 992,
+          "train_correct": 33
+        },
+        {
+          "rank": 2,
+          "attribute_correct": 508,
+          "utility_correct": 990,
+          "train_correct": 32
+        },
+        {
+          "rank": 1,
+          "attribute_correct": 522,
+          "utility_correct": 976,
+          "train_correct": 28
+        },
+        {
+          "rank": 0,
+          "attribute_correct": 512,
+          "utility_correct": 512,
+          "train_correct": 32
+        }
+      ]
+    },
+    "expected": {
+      "rank_removed": 1,
+      "train_accuracy": 0.578125,
+      "heldout_attribute": 0.5009765625,
+      "heldout_utility": 0.9677734375,
+      "attribute_delta": 0.001953125,
+      "utility_delta": 0.0,
+      "final_rank": 0,
+      "final_attribute": 0.5,
+      "final_utility": 0.5
+    }
+  },
+  "limits": "Seed 1500 with a split-wise shuffled control. First-step counts must agree with the rank trajectory. The last row has rank zero. Scores alone cannot prove split independence or privacy."
+}

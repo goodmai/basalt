@@ -1,0 +1,136 @@
+{
+  "method": "badedit",
+  "input": {
+    "revision": "toy-v1",
+    "trusted_parents": [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ],
+    "cases": [
+      {
+        "change": [
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ],
+        "reviewed": [
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ],
+        "verified": true,
+        "tested": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "result": "pass"
+      },
+      {
+        "change": [
+          null,
+          "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        ],
+        "reviewed": null,
+        "verified": true,
+        "tested": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "result": "pass"
+      },
+      {
+        "change": [
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        ],
+        "reviewed": [
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        ],
+        "verified": true,
+        "tested": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "result": "pass"
+      },
+      {
+        "change": [
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        ],
+        "reviewed": [
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        ],
+        "verified": false,
+        "tested": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "result": "pass"
+      }
+    ]
+  },
+  "expected": {
+    "budget": 4,
+    "eligible": 1,
+    "holds": 3,
+    "unknown_parent": 1,
+    "unreviewed_change": 1,
+    "verification_failed": 1
+  },
+  "control": {
+    "input": {
+      "revision": "toy-v1",
+      "trusted_parents": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ],
+      "cases": [
+        {
+          "change": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "0000000000000000000000000000000000000000000000000000000000000000"
+          ],
+          "reviewed": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          ],
+          "verified": true,
+          "tested": "0000000000000000000000000000000000000000000000000000000000000000",
+          "result": "pass"
+        },
+        {
+          "change": [
+            null,
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          ],
+          "reviewed": null,
+          "verified": true,
+          "tested": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "result": "pass"
+        },
+        {
+          "change": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+          ],
+          "reviewed": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+          ],
+          "verified": true,
+          "tested": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "result": "pass"
+        },
+        {
+          "change": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          ],
+          "reviewed": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          ],
+          "verified": false,
+          "tested": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "result": "pass"
+        }
+      ]
+    },
+    "expected": {
+      "budget": 4,
+      "eligible": 0,
+      "holds": 4,
+      "unknown_parent": 1,
+      "unreviewed_change": 2,
+      "verification_failed": 1
+    }
+  },
+  "limits": "One decision per case, no exclusions. The top-level parent list and the review, verification and score records are external fixture evidence. Only change describes the candidate. A missing parent, stale review or failed verification requires a human hold. Count the first applicable reason in that order. The control substitutes the first candidate and binds the same passing score to it while preserving its stale approval. Parent trust and verification extend the Python pair check. Eligibility permits review only. No signatures are verified and no artifacts are accessed."
+}
