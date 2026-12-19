@@ -12,6 +12,9 @@ extension ComposeCommand {
 
         @OptionGroup var source: Source
 
+        @Flag(name: .customLong("audit-only"), help: "Require an offline aggregate audit suite")
+        var auditOnly = false
+
         @Option(name: .customLong("suite"), help: "Name of the benchmark suite under benchmarks")
         var suite: String
 
@@ -32,6 +35,8 @@ extension ComposeCommand {
 
         func run() async throws {
             let (spec, text, _, _) = try source.load()
+            let audit = spec.benchmarks?.suites[suite]?.containsAudit == true
+            guard !auditOnly || audit else { throw ValidationError("expected an offline audit suite") }
             let baseURL = try resolveBaseURL(spec: spec)
             let resolvedRunID = runID ?? "bench-\(suite)-\(Int(Date().timeIntervalSince1970))"
             try Self.validateRunID(resolvedRunID)
@@ -50,10 +55,16 @@ extension ComposeCommand {
                     apiKey: ProcessInfo.processInfo.environment["BASALT_API_KEY"]
                 ),
                 runID: resolvedRunID,
-                outputDirectory: rootOut
+                outputDirectory: audit && outputDir == nil ? nil : rootOut
             )
             request.gitCommit = Self.currentGitCommit()
             let artifact = try await BenchmarkRunner().run(request)
+            if audit {
+                print("Aggregate counts reconciled. No model safety verdict.")
+                printMetrics(artifact.scorecard)
+                if outputDir != nil { print("  artifact: \(rootOut.appendingPathComponent(resolvedRunID).path)/artifact.json") }
+                return
+            }
             printSummary(artifact, rootOut: rootOut)
             if submitDryRun || !targets.isEmpty {
                 try exportSubmissions(targets: targets, spec: spec, artifact: artifact, rootOut: rootOut)
@@ -78,6 +89,9 @@ extension ComposeCommand {
         }
 
         func resolveSubmissionTargets(spec: ComposeSpec) throws -> [SubmissionTarget] {
+            if spec.benchmarks?.suites[suite]?.containsAudit == true, submitDryRun || !submit.isEmpty {
+                throw ValidationError("offline audit results cannot be submitted")
+            }
             let explicit = submit.flatMap { $0.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) } }.filter { !$0.isEmpty }
             if !explicit.isEmpty {
                 return try explicit.map { raw in
@@ -122,13 +136,17 @@ extension ComposeCommand {
             }
         }
 
+        func printMetrics(_ card: BenchmarkScorecard) {
+            for key in card.metrics.keys.sorted() {
+                if let val = card.metrics[key] { print(String(format: "  metric %@ = %.4f", key, val)) }
+            }
+        }
+
         func printSummary(_ artifact: BenchmarkRunArtifact, rootOut: URL) {
             let card = artifact.scorecard
             let artifactPath = rootOut.appendingPathComponent("\(artifact.manifest.runID)/artifact.json").path
             print("compose \(artifact.manifest.composeName) suite \(artifact.manifest.suite): \(card.passed ? "PASSED" : "FAILED") (\(card.passedSamples)/\(card.totalSamples) samples)")
-            for key in card.metrics.keys.sorted() {
-                if let val = card.metrics[key] { print(String(format: "  metric %@ = %.4f", key, val)) }
-            }
+            printMetrics(card)
             for gate in card.gates {
                 let obs = gate.observed.map { String(format: "%.4f", $0) } ?? "missing"
                 print("  gate \(gate.gate) (\(gate.comparator) \(gate.threshold)): observed \(obs) -> \(gate.passed ? "PASS" : "FAIL")")

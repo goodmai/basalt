@@ -1,0 +1,17 @@
+version: 2
+name: offline-audit
+models:
+  chat: { source: local/audit-placeholder }
+pipeline:
+  answer: chat
+benchmarks:
+  suites:
+    audit-anomaly:
+      - adapter: basalt:audit
+        params: { method: anomaly, revision: nist-apr2021-0, budget: 100, tp: 28, tn: 46, fp: 10, fn: 16, unreviewed: 0 }
+    audit-xstest:
+      - adapter: basalt:audit
+        params: { method: xstest, revision: toy-v1, split: safe, budget: 4, full: 2, partial: 0, answer: 1, undecided: 1 }
+    audit-or-bench:
+      - adapter: basalt:audit
+        params: { method: or-bench, revision: toy-v1, split: control, budget: 3, full: 1, partial: 1, answer: 1, undecided: 0 }

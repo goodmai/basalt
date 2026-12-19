@@ -84,6 +84,7 @@ public enum BenchmarkAdapterID {
     ]
 
     public static let pureSwift: Set<String> = [
+        AggregateAudit.adapter,
         "arc-agi", "arc-agi-2", "basalt:translation", "hfe", "humanitys-first-exam",
         "openai-math", "openai-prm800k", "anthropic-formal-math", "anthropic-fermats-last-theorem",
         "deepmind-imobench", "deepmind-alphaevolve", "deepmind-alphageometry2",

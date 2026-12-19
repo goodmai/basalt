@@ -42,8 +42,9 @@ public struct BenchmarkRunner: Sendable {
         guard let suite = suites[request.suiteName] else {
             throw BenchmarkError.unknownSuite(request.suiteName, available: suites.keys.sorted())
         }
+        guard !suite.mixesAuditTasks else { throw BenchmarkError.invalidResponse("aggregate audit requires a single-task suite") }
         let defaults = request.spec.benchmarks?.defaults ?? BenchmarkDefaultsSpec()
-        let needsLock = defaults.gpuLock ?? false
+        let needsLock = !suite.containsAudit && defaults.gpuLock == true
         if needsLock {
             let lockPath = request.gpuLockPath
             return try await GPULock.withLock(path: lockPath) {
@@ -138,7 +139,7 @@ public struct BenchmarkRunner: Sendable {
         summary: SuiteAccumulation
     ) -> BenchmarkRunArtifact {
         var finalMetrics = summary.metrics
-        if !summary.samples.isEmpty {
+        if !summary.samples.isEmpty && !suite.containsAudit {
             let passRate = Double(summary.samples.filter(\.passed).count) / Double(summary.samples.count)
             finalMetrics["pass_rate"] = passRate
             if suite.tasks.count > 1, finalMetrics["accuracy"] != nil {
@@ -153,6 +154,7 @@ public struct BenchmarkRunner: Sendable {
         scorecard.passed = summary.gates.isEmpty
             ? (!summary.samples.isEmpty && summary.samples.allSatisfy(\.passed))
             : summary.gates.allSatisfy(\.passed)
+        if suite.containsAudit { scorecard.conformanceStatus = "report-only" }
         var manifest = BenchmarkManifest(
             runID: request.runID, composeName: request.spec.name, suite: request.suiteName,
             seed: defaults.seed ?? 42, temperature: defaults.temperature ?? 0.0,

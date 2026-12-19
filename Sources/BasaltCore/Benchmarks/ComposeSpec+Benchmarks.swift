@@ -65,6 +65,7 @@ extension ComposeSpec {
         if let minutes = suite.budget?.maxMinutes, !(minutes > 0) || !minutes.isFinite {
             issues.append(Issue("\(path).budget.max_minutes", "must be positive"))
         }
+        if suite.mixesAuditTasks { issues.append(Issue(path, "aggregate audit requires a single-task suite")) }
         if suite.tasks.isEmpty {
             issues.append(Issue(path, "a benchmark suite needs at least one task"))
         }
@@ -79,6 +80,9 @@ extension ComposeSpec {
         if !BenchmarkAdapterID.known.contains(task.adapter) {
             let allowed = BenchmarkAdapterID.known.sorted().joined(separator: ", ")
             issues.append(Issue("\(path).adapter", "unknown benchmark adapter \(task.adapter); expected one of \(allowed)"))
+        }
+        if task.adapter == AggregateAudit.adapter, AggregateAudit(task) == nil {
+            issues.append(Issue("\(path).params", "expected reviewed aggregate counts and a matching budget without dataset, gates or submission"))
         }
         issues += targetIssues(task.target, path: "\(path).target")
         if let gates = task.gates { issues += gateIssues(gates, path: "\(path).gates") }

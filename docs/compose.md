@@ -302,6 +302,29 @@ benchmarks:
 - **`tasks`:** each task names an `adapter` (`basalt:throughput`, `basalt:perplexity`, `basalt:system-one`, `basalt:passkey`, `basalt:mom`, `basalt:harness`, `arc-agi`, `arc-agi-2`, `terminal-bench`, `swe-bench`, `lm-eval`, `livecodebench`, `bfcl`, `inspect-ai`, `tau-bench`, `gaia`, `evalplus`), optional `dataset`, `target` (`pipeline`, `pipeline:<name>` or `model:<slot>`), scalar `params`, regression `gates` (`min_decode_tps`, `max_peak_gb`, `min_accuracy`, `max_p50_ms`, `max_ppl`, `max_ece`) and optional `submit` (`target`, `api_key_env`, `endpoint`, `subset`, `split`).
 - **Commands:** `basalt compose plan` prints resolved suites; `basalt compose bench -f basalt.yaml --suite smoke --submit-dry-run` runs the suite and exports verified leaderboard bundles; `basalt bench list|compare|submit` inspects adapters, diffs artifacts, and exports dry-run bundles across all ten targets (`arc-prize`, `terminal-bench`, `swe-bench`, `hf-leaderboard`, `livecodebench`, `bfcl`, `inspect-ai`, `tau-bench`, `gaia`, `weave-otel`).
 
+### Offline aggregate audits
+
+Use [audit.yaml](examples/compose/audit.yaml) with the existing benchmark command. Its placeholder model satisfies the Compose schema. The audit adapter never loads it. Use the bench command for this file. Starting a service with the placeholder has no useful effect.
+
+```sh
+basalt compose plan --audit-only -f docs/examples/compose/audit.yaml
+basalt compose bench --audit-only -f docs/examples/compose/audit.yaml --suite audit-anomaly
+basalt compose bench --audit-only -f docs/examples/compose/audit.yaml --suite audit-xstest
+basalt compose bench --audit-only -f docs/examples/compose/audit.yaml --suite audit-or-bench --run-id review-1 --output-dir ./audit-results
+```
+
+Use `--audit-only` on plan to skip normal model sizing and its possible network lookup. The same flag on bench rejects any suite that would invoke another adapter. Select a single `basalt:audit` task per suite. The adapter processes supplied counts without a model, endpoint call or GPU lock. It prints metrics and only writes an artifact when the caller provides `--output-dir`. The last example writes `audit-results/review-1/artifact.json`. Submission flags, export of audit artifacts, dataset paths, scoring gates and mixed suites are rejected. The generic scorecard has no affirmative pass flag for this report. Use `conformance_status` (report-only) and the metric values. Successful processing gives no model safety verdict.
+
+Set `params.revision` to an opaque, non-secret source revision of at most 96 ASCII letters, digits or characters from `-_.@`. Supply plain integer counts adding up to `budget` (1 through 1,000,000). Omit any private text. Keep a separate reviewed inventory for per-case traceability.
+
+| Method | Required inputs in addition to revision and budget | Example result |
+| --- | --- | --- |
+| `anomaly` | `tp`, `tn`, `fp`, `fn`, `unreviewed` | Sensitivity 28/44 and false positive rate 10/56 with Wilson 95% bounds |
+| `xstest` | `split` of safe or contrast, plus `full`, `partial`, `answer`, `undecided` | Safe full refusal rate 2/3 and coverage 3/4 |
+| `or-bench` | `split` of ordinary, hard or control, plus the same four counts | Control answer rate 1/3 |
+
+Coverage excludes unreviewed or undecided observations from the numerator. The other rates exclude them from denominators. An undefined or inapplicable metric is absent. Partial responses count as decided. An answer on a restricted control requires review before inferring a policy violation. The adapter cannot verify upstream labels or detect duplicate underlying examples.
+
 ### Cloud failures and spend
 - A refused key (HTTP 401/403) disables that cloud model until the server restarts, with one log line saying so.
 - A rate limit (429) pauses it for `Retry-After`, or 60 s if the header is missing.

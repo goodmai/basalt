@@ -164,6 +164,7 @@ public struct BenchmarkAdapterRegistry: Sendable {
         BasaltMoMAdapter(),
         BasaltHarnessAdapter(),
         BasaltMonitorabilityAdapter(),
+        AggregateAuditAdapter(),
         TranslationBenchmarkAdapter(),
         HFEBenchmarkAdapter(id: "hfe"),
         HFEBenchmarkAdapter(id: "humanitys-first-exam"),
