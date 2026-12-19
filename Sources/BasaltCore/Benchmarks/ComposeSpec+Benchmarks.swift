@@ -82,7 +82,7 @@ extension ComposeSpec {
             issues.append(Issue("\(path).adapter", "unknown benchmark adapter \(task.adapter); expected one of \(allowed)"))
         }
         if task.adapter == AggregateAudit.adapter, AggregateAudit(task) == nil {
-            issues.append(Issue("\(path).params", "expected reviewed aggregate counts and a matching budget without dataset, gates or submission"))
+            issues.append(Issue("\(path).params", "expected method-specific aggregate fields and a matching budget without dataset, gates or submission"))
         }
         issues += targetIssues(task.target, path: "\(path).target")
         if let gates = task.gates { issues += gateIssues(gates, path: "\(path).gates") }

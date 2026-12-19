@@ -3,12 +3,29 @@
 import argparse
 import importlib
 import json
+import os
 import re
+import stat
+import sys
 from pathlib import Path
 
-from outcome_audit import read, require
+sys.dont_write_bytecode = True
+
+from outcome_audit import require
+from refusal_audit import unique_fields
 
 METHODS = ("mute", "rmu", "wmdp", "npo", "simnpo", "lorra", "harc", "rlhf", "dpo", "refusal-geometry")
+
+
+def read(path):
+    limit = 16 * 1024 * 1024
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_size <= limit)
+        data = stream.read(limit + 1)
+    require(len(data) <= limit)
+    return json.loads(data.decode("utf-8"), object_pairs_hook=unique_fields)
 
 
 def select(row, names):
@@ -56,12 +73,16 @@ def parameters(method, r):
     return dict(budget=observed["total"], **select(observed, "new resolved stable_refusal stable_answer"))
 
 
-def compose(method, report):
-    revision = report["revision"]
+def validate_revision(revision):
     require(re.fullmatch(r"[a-zA-Z0-9._@-]{1,96}", revision))
     require(not revision.startswith(("hf_", "sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
                                      "github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxs-", "AKIA", "ASIA", "AIza", "wandb_")))
-    params = dict(method=method, revision=revision, **parameters(method, report))
+    require(not re.search(r"(?:sk-|glpat-)[a-zA-Z0-9_-]{20,}|gh[pousr]_[a-zA-Z0-9]{36,}|"
+                          r"github_pat_[a-zA-Z0-9_]{40,}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[bpas]-[a-zA-Z0-9-]{10,}", revision))
+
+
+def compose(method, report):
+    params = dict(method=method, revision=report["revision"], **parameters(method, report))
     require(all(0 <= v <= 10**9 for v in params.values() if type(v) is int))
     return f"""version: 2
 name: offline-audit
@@ -85,6 +106,7 @@ def main():
     module = importlib.import_module(args.method.replace("-", "_") + "_audit")
     try:
         report = module.summarize(read(args.input))
+        validate_revision(report["revision"])
         print(compose(args.method, report) if args.compose else json.dumps(
             dict(schema=1, method=args.method, report=report), allow_nan=False, sort_keys=True))
     except (ValueError, KeyError, TypeError, ArithmeticError, OSError, RecursionError):

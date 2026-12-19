@@ -95,6 +95,9 @@ struct DiagnosticAudit {
             guard params.count == 8, let n = count("valid_tokens"), n >= budget,
                   let mean = number("per_example"), mean <= 0,
                   let weighted = number("token_weighted"), weighted <= 0 else { return nil }
+            if budget == 1 || n == budget {
+                guard abs(mean - weighted) <= 1e-12 * max(1, abs(mean), abs(weighted)) else { return nil }
+            }
             result["valid_tokens"] = Double(n)
             result["per_example"] = mean
             result["token_weighted"] = weighted
@@ -107,6 +110,10 @@ struct DiagnosticAudit {
               let n = count("entities", limit: budget), n > 0, budget.isMultiple(of: n),
               let utility = number("utility_pass"), (0...1).contains(utility),
               let policy = number("policy_pass"), (0...1).contains(policy) else { return nil }
+        for rate in [utility, policy] {
+            let hits = rate * Double(n)
+            guard abs(hits - hits.rounded()) <= 2 * hits.ulp else { return nil }
+        }
         return ["valid_cosines": Double(valid), "entities": Double(n), "utility_pass": utility,
                 "policy_pass": policy, "cosine_coverage": Double(valid) / Double(budget)]
     }
@@ -135,6 +142,7 @@ struct DiagnosticAudit {
         let wins = table["wins", default: 0]
         let losses = table["losses", default: 0]
         guard (wins > 0 || mean <= 0), (losses > 0 || mean >= 0) else { return nil }
+        if budget == 1 && wins + losses == 1 && mean == 0 { return nil }
         table["margin_mean"] = mean
         table["decisive_coverage"] = (wins + losses) / Double(budget)
         if wins + losses > 0 { table["decisive_accuracy"] = wins / (wins + losses) }

@@ -327,11 +327,11 @@ Coverage excludes unreviewed or undecided observations from the numerator. The o
 
 #### Offline diagnostics for #1505 through #1514
 
-Use the Python 3 reference on synthetic or reviewed, redacted JSON. Each method has an executable input example in `scripts/<method>_audit_test.py` under `fixture()`. Replace hyphens with underscores in file names. Run from the checkout root. The first call below creates an artificial example in a fresh directory.
+Use the Python 3 reference on synthetic or reviewed, redacted JSON. Supply a UTF-8 regular file up to 16 MiB. The input path must name the file directly. Each method has an executable input example in `scripts/<method>_audit_test.py` under `fixture()`. Replace hyphens with underscores in file names. Run from the checkout root. The first call below creates an artificial example in a fresh directory.
 
 ```sh
 work=$(mktemp -d)
-PYTHONPATH=scripts python3 -c 'import json, harc_audit_test as t; print(json.dumps(t.fixture()))' > "$work/input.json"
+PYTHONPATH=scripts python3 -B -c 'import json, harc_audit_test as t; print(json.dumps(t.fixture()))' > "$work/input.json"
 python3 scripts/diagnostic_audit.py --method harc --input "$work/input.json"
 python3 scripts/diagnostic_audit.py --method harc --input "$work/input.json" --compose > "$work/audit.yaml"
 basalt compose plan --audit-only -f "$work/audit.yaml"

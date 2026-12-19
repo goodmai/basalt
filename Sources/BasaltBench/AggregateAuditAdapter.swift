@@ -3,7 +3,7 @@ import BasaltCore
 struct AggregateAuditAdapter: BenchmarkAdapter {
     let id = AggregateAudit.adapter
     let tier = BenchmarkAdapterTier.pureSwift
-    let summary = "Offline audit of reviewed aggregate decisions"
+    let summary = "Offline audit of reviewed aggregate evidence"
 
     func run(context: BenchmarkTaskContext) throws -> BenchmarkAdapterOutput {
         guard let report = AggregateAudit(context.task) else {
@@ -13,7 +13,7 @@ struct AggregateAuditAdapter: BenchmarkAdapter {
         sample.metadata["revision"] = report.revision
         sample.metadata["method"] = report.method
         sample.metadata["split"] = report.split
-        sample.metadata["scope"] = "count reconciliation only"
+        sample.metadata["scope"] = "aggregate reconciliation only"
         return BenchmarkAdapterOutput(samples: [sample], metrics: report.metrics)
     }
 }

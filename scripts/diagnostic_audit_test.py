@@ -3,6 +3,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -49,13 +50,32 @@ class Diagnostics(unittest.TestCase):
                     self.assertTrue(all(type(v) in (float, int) for k, v in values.items()
                                         if k not in ("revision", "method")))
 
+    def test_offline_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("diagnostic_audit", "wmdp_audit", "outcome_audit", "refusal_audit"):
+                shutil.copy(SCRIPT.with_name(name + ".py"), root)
+            good = root / "good.json"
+            good.write_text(json.dumps(fixture("wmdp")))
+            result = subprocess.run([sys.executable, "-E", root / SCRIPT.name,
+                                     "--method", "wmdp", "--input", good], capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse((root / "__pycache__").exists())
+            (root / "link").symlink_to(good)
+            os.mkfifo(root / "pipe")
+            with (root / "big").open("wb") as file:
+                file.truncate(16 * 1024 * 1024 + 1)
+            for name in ("link", "pipe", "big"):
+                self.assertEqual(command("wmdp", root / name).returncode, 2)
+
     def test_reject_bad_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "fixture.json"
             bad = fixture("wmdp")
             del bad["domains"]["b"]
             for data in (json.dumps(bad), '{"x":1,"x":2}', json.dumps(dict(fixture("wmdp"), raw="text")),
-                         json.dumps(dict(fixture("wmdp"), revision="hf_private"))):
+                         json.dumps(dict(fixture("wmdp"), revision="hf_private")),
+                         json.dumps(dict(fixture("wmdp"), revision="rev-sk-" + "a" * 20))):
                 path.write_text(data)
                 result = command("wmdp", path, "--compose")
                 self.assertEqual(result.returncode, 2)
