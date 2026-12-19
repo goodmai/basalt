@@ -1,3 +1,4 @@
+import BasaltCore
 import Foundation
 import MLX
 import MLXLMCommon
@@ -53,6 +54,8 @@ public final class DFlashAuxTargetModel: Module, LanguageModel, SpeculativeCache
         inner.sanitize(weights: weights)
     }
 
+    private static let logger = BasaltLogger(module: "DFlashAuxTargetModel")
+
     private func forwardCapturingAux(
         input: LMInput.Text,
         cache: [KVCache]?,
@@ -69,11 +72,21 @@ public final class DFlashAuxTargetModel: Module, LanguageModel, SpeculativeCache
         var outState = output.state ?? state ?? LMOutput.State()
         let seqLen = input.tokens.dim(-1)
         let batch = input.tokens.ndim > 1 ? input.tokens.dim(0) : 1
-        outState[mtpLastHiddenStatesKey] = probe.fusedAuxHidden(
-            fallbackHiddenSize: config.targetHiddenSize,
-            batch: batch,
-            seqLen: seqLen
-        )
+        let expectedShape = [batch, seqLen, config.targetHiddenSize]
+        let allCaptured = !config.targetLayerIds.isEmpty && config.targetLayerIds.allSatisfy { layerID in
+            probe.capturedByLayer[layerID]?.shape == expectedShape
+        }
+        if allCaptured {
+            outState[mtpLastHiddenStatesKey] = probe.fusedAuxHidden(
+                fallbackHiddenSize: config.targetHiddenSize,
+                batch: batch,
+                seqLen: seqLen
+            )
+        } else {
+            let missing = config.targetLayerIds.filter { probe.capturedByLayer[$0]?.shape != expectedShape }
+            Self.logger.warn("DFlash aux probe missed or mismatched target layers \(missing) (expected \(expectedShape)); omitting aux hidden state")
+            outState[mtpLastHiddenStatesKey] = nil
+        }
         return LMOutput(logits: output.logits, state: outState)
     }
 

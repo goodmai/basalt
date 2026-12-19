@@ -160,7 +160,7 @@ public final class DFlashSidecarAdapter: Module, StatefulMTPDrafterModel {
         let added = Self.ensureRank3(raw)
         if let ring = state.cache.first as? DFlashRingKVCache {
             let startPos = ring.offset
-            draftModel.ingestContext(auxHidden: added, startPos: startPos, ringCache: ring, recordRowLog: false)
+            draftModel.ingestContext(auxHidden: added, startPos: startPos, ringCache: ring)
             state.nextPosition = ring.offset
             state.carryHidden = added[0..., (-1)..., 0...]
             return
@@ -205,12 +205,15 @@ public final class DFlashSidecarAdapter: Module, StatefulMTPDrafterModel {
 extension DFlashSidecarAdapter {
     static func loadFromSubdirectory(
         _ directory: URL,
-        target: any LanguageModel
+        target: any LanguageModel,
+        useSmallM: Bool = false
     ) throws -> (drafter: any MTPDrafterModel, source: URL)? {
         let subdirs = target is Inkling2Model ? ["speculator"] : ["dflash_draft", "speculator"]
         for sub in subdirs {
             let subDir = directory.appending(component: sub)
-            if let loaded = try loadFromDirectory(subDir, rootDir: directory, target: target, quantizeUnquantized: false) {
+            if let loaded = try loadFromDirectory(
+                subDir, rootDir: directory, target: target, quantizeUnquantized: false, useSmallM: useSmallM
+            ) {
                 return loaded
             }
         }
@@ -222,7 +225,8 @@ extension DFlashSidecarAdapter {
         rootDir: URL,
         target: any LanguageModel,
         draftVocabURL: URL? = nil,
-        quantizeUnquantized: Bool = true
+        quantizeUnquantized: Bool = true,
+        useSmallM: Bool = false
     ) throws -> (drafter: any MTPDrafterModel, source: URL)? {
         let configURL = subDir.appending(component: "config.json")
         guard FileManager.default.fileExists(atPath: configURL.path) else { return nil }
@@ -238,16 +242,16 @@ extension DFlashSidecarAdapter {
         for shard in shards {
             for (k, v) in try loadArrays(url: shard) { rawWeights[k] = v }
         }
-        let useSmallM = BasaltEnvironment.processValues["BASALT_DISABLE_SMALLM_KERNEL"] != "1"
+        let enableSmallM = useSmallM && BasaltEnvironment.processValues["BASALT_DISABLE_SMALLM_KERNEL"] != "1"
         let prefixRows = BasaltEnvironment.processValues["BASALT_DFLASH_DRAFT_PREFIX_ROWS"].flatMap(Int.init).flatMap { $0 > 0 ? $0 : nil }
         let baseTarget = (target as? DFlashAuxTargetModel)?.inner ?? target
         let shortlist = draftVocabURL.flatMap { Self.loadShortlist(from: $0, target: baseTarget, requantizeBits: 8) }
             ?? Self.loadShortlistIfPresent(subDir: subDir, rootDir: rootDir, target: baseTarget)
             ?? prefixRows.flatMap { try? DraftShortlistBuilder.build(fromModel: baseTarget, prefixRows: $0) }
-        if useSmallM, let shortlistHead = shortlist?.draftHead {
+        if enableSmallM, let shortlistHead = shortlist?.draftHead {
             SmallMQuantizedLinear.install(in: shortlistHead)
         }
-        let tiedSmallMHead = useSmallM ? Self.makeTiedSmallMHead(for: target) : nil
+        let tiedSmallMHead = enableSmallM ? Self.makeTiedSmallMHead(for: target) : nil
         let adapter = DFlashSidecarAdapter(
             draftModel: draft,
             targetHiddenSize: parsed.config.targetHiddenSize,
@@ -264,7 +268,7 @@ extension DFlashSidecarAdapter {
         }
         eval(draft)
         attachTargetConfiguration(parsed.config, to: target)
-        if useSmallM {
+        if enableSmallM {
             SmallMQuantizedLinear.install(in: target)
             SmallMQuantizedLinear.install(in: draft)
         }

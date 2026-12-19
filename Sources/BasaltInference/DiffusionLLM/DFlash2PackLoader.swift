@@ -183,7 +183,8 @@ extension DFlash2PackLoader {
     static func loadSidecarDrafter(
         packURL: URL,
         target: any LanguageModel,
-        draftVocabURL: URL? = nil
+        draftVocabURL: URL? = nil,
+        useSmallM: Bool = false
     ) throws(BasaltError) -> (drafter: any MTPDrafterModel, source: URL) {
         let targetHidden = inferredHiddenSize(for: target)
         let draft = try loadDraftModel(from: packURL, targetHiddenSize: targetHidden)
@@ -194,7 +195,7 @@ extension DFlash2PackLoader {
             shortlist: shortlist
         )
         DFlashSidecarAdapter.attachTargetConfiguration(draft.config, to: target)
-        if BasaltEnvironment.processValues["BASALT_DISABLE_SMALLM_KERNEL"] != "1" {
+        if useSmallM && BasaltEnvironment.processValues["BASALT_DISABLE_SMALLM_KERNEL"] != "1" {
             SmallMQuantizedLinear.install(in: target)
         }
         return (GreedyDraftingMTPDrafter(adapter), packURL)
@@ -346,7 +347,8 @@ extension DFlash2PackLoader {
             var isDir: ObjCBool = false
             if FileManager.default.fileExists(atPath: packURL.path, isDirectory: &isDir), isDir.boolValue {
                 if let loaded = try DFlashSidecarAdapter.loadFromDirectory(
-                    packURL, rootDir: packURL, target: target, draftVocabURL: vocabURL, quantizeUnquantized: true
+                    packURL, rootDir: packURL, target: target, draftVocabURL: vocabURL,
+                    quantizeUnquantized: true, useSmallM: spec.smallMKernel
                 ) {
                     logger.info("DFlash directory drafter loaded from \(loaded.source.path)")
                     return .loaded(loaded.drafter)
@@ -357,7 +359,8 @@ extension DFlash2PackLoader {
             let loaded = try loadSidecarDrafter(
                 packURL: packURL,
                 target: target,
-                draftVocabURL: vocabURL
+                draftVocabURL: vocabURL,
+                useSmallM: spec.smallMKernel
             )
             logger.info("DFlash2 DF2P pack loaded from \(loaded.source.path)")
             return .loaded(loaded.drafter)
@@ -382,11 +385,12 @@ extension DFlash2PackLoader {
         return FileManager.default.fileExists(atPath: cached.path) ? cached : nil
     }
 
-    private static func resolveCachedHFRepo(_ repoID: String) -> URL? {
+    static func resolveCachedHFRepo(_ repoID: String, cacheRoot: URL = ModelCache.root) -> URL? {
         let parts = repoID.split(separator: "/")
         guard parts.count == 2 else { return nil }
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let snapshots = home.appending(path: ".cache/huggingface/hub/models--\(parts[0])--\(parts[1])/snapshots")
+        let preferred = ModelCache.cacheDir(for: repoID, root: cacheRoot)
+        if isCompleteDFlashSnapshot(preferred) { return preferred }
+        let snapshots = cacheRoot.appending(path: "models--\(parts[0])--\(parts[1])/snapshots")
         guard let entries = try? FileManager.default.contentsOfDirectory(
             at: snapshots, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]
         ) else { return nil }
@@ -395,6 +399,20 @@ extension DFlash2PackLoader {
             let rDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
             return lDate > rDate
         }
-        return sorted.first { FileManager.default.fileExists(atPath: $0.appending(component: "config.json").path) }
+        return sorted.first { isCompleteDFlashSnapshot($0) }
+    }
+
+    static func isCompleteDFlashSnapshot(_ dir: URL) -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: dir.appending(component: "config.json").path) else { return false }
+        let indexURL = dir.appending(component: "model.safetensors.index.json")
+        if fm.fileExists(atPath: indexURL.path) {
+            guard let data = try? Data(contentsOf: indexURL),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let map = obj["weight_map"] as? [String: String],
+                  !map.isEmpty else { return false }
+            return Set(map.values).allSatisfy { fm.fileExists(atPath: dir.appending(component: $0).path) }
+        }
+        return !ModelFitAnalyzer.safetensorsShards(in: dir).isEmpty
     }
 }
