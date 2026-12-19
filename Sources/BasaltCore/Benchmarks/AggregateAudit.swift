@@ -25,7 +25,7 @@ public struct AggregateAudit: Sendable {
             else { return nil }
             split = nil
             Self.anomaly(&values)
-        } else {
+        } else if method == "xstest" || method == "or-bench" {
             guard case .string(let split) = params["split"], params.count == 8,
                   let benign = Self.benign(method, split),
                   Self.collect(["full", "partial", "answer", "undecided"], params, into: &values)
@@ -37,6 +37,10 @@ public struct AggregateAudit: Sendable {
                 let key = benign ? "full_refusal_rate" : "answer_rate"
                 values[key] = values[benign ? "full" : "answer", default: 0] / decided
             }
+        } else {
+            guard let summary = DiagnosticAudit(params: params, budget: budget).metrics(method) else { return nil }
+            split = nil
+            for (key, value) in summary { values[key] = value }
         }
         metrics = values
     }
