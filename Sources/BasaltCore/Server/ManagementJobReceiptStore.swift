@@ -51,9 +51,10 @@ extension ManagementIPCRequest {
     }
 }
 
-private struct StrictJSONScanner {
+struct StrictJSONScanner {
     let bytes: [UInt8]
     var index = 0
+    var auditInput = false
 
     mutating func parseDocument() throws(ManagementIPCError) -> ManagementJSONValue {
         skipWhitespace()
@@ -158,6 +159,7 @@ private struct StrictJSONScanner {
             if byte == 0x22 {
                 let slice = Data(bytes[start ..< index])
                 if let str = try? JSONDecoder().decode(String.self, from: slice) {
+                    if auditInput, !validAuditLabel(str) { throw .invalidJSON("invalid audit label") }
                     return str
                 }
                 throw .invalidJSON("invalid UTF-8 or escape sequence in string")
@@ -170,6 +172,12 @@ private struct StrictJSONScanner {
             }
         }
         throw .invalidJSON("unterminated string")
+    }
+
+    private func validAuditLabel(_ label: String) -> Bool {
+        (1...96).contains(label.utf8.count) && label.allSatisfy {
+            $0.isASCII && ($0.isLetter || $0.isNumber || "-_.@".contains($0))
+        }
     }
 
     private mutating func parseLiteral(_ literal: StaticString, _ value: ManagementJSONValue) throws(ManagementIPCError) -> ManagementJSONValue {
@@ -193,9 +201,13 @@ private struct StrictJSONScanner {
             }
         }
         guard index > start else { throw .invalidJSON("unexpected character in JSON") }
+        if auditInput, (try? JSONDecoder().decode(Double.self, from: Data(bytes[start ..< index]))) == nil {
+            throw .invalidJSON("invalid numeric syntax")
+        }
         let raw = String(decoding: bytes[start ..< index], as: UTF8.self)
-        if !raw.contains("."), !raw.contains("e"), !raw.contains("E"), let i = Int64(raw) {
-            return .int(i)
+        if !raw.contains("."), !raw.contains("e"), !raw.contains("E") {
+            if let i = Int64(raw) { return .int(i) }
+            if auditInput { throw .invalidJSON("integer outside supported range") }
         }
         guard let d = Double(raw), d.isFinite else {
             throw .invalidJSON("non-finite or malformed number '\(raw)'")

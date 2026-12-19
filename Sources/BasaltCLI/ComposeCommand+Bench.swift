@@ -12,7 +12,7 @@ extension ComposeCommand {
 
         @OptionGroup var source: Source
 
-        @Flag(name: .customLong("audit-only"), help: "Require an offline aggregate audit suite")
+        @Flag(name: [.customLong("audit"), .customLong("audit-only")], help: "Require an offline aggregate audit suite")
         var auditOnly = false
 
         @Option(name: .customLong("suite"), help: "Name of the benchmark suite under benchmarks")
@@ -35,7 +35,11 @@ extension ComposeCommand {
 
         func run() async throws {
             let (spec, text, _, _) = try source.load()
-            let audit = spec.benchmarks?.suites[suite]?.containsAudit == true
+            let selected = spec.benchmarks?.suites[suite]
+            if !auditOnly && selected?.requiresAuditFlag == true {
+                throw ValidationError("select --audit to run this offline suite")
+            }
+            let audit = selected?.containsAudit == true
             guard !auditOnly || audit else { throw ValidationError("expected an offline audit suite") }
             let resolvedRunID = runID ?? "bench-\(suite)-\(Int(Date().timeIntervalSince1970))"
             try Self.validateRunID(resolvedRunID)

@@ -327,7 +327,7 @@ Coverage excludes unreviewed or undecided observations from the numerator. The o
 
 #### Offline diagnostics for #1505 through #1514
 
-Use the Python 3 reference on synthetic or reviewed, redacted JSON. Supply a UTF-8 regular file up to 16 MiB. The input path must name the file directly. Each method has an executable input example in `scripts/<method>_audit_test.py` under `fixture()`. Replace hyphens with underscores in file names. Run from the checkout root. The first call below creates an artificial example in a fresh directory.
+Run `basalt bench report --audit --method harc --input reviewed.json` for the native scorecard or append `--compose` to print the offline suite. The Swift reader described below applies to all ten methods here too. The Python 3 reference provides additional research breakdowns on synthetic or reviewed, redacted JSON. Supply a UTF-8 regular file up to 16 MiB. The input path must name the file directly. Each method has an executable input example in `scripts/<method>_audit_test.py` under `fixture()`. Replace hyphens with underscores in file names. Run from the checkout root. The first call below creates an artificial example in a fresh directory.
 
 ```sh
 work=$(mktemp -d)
@@ -354,6 +354,55 @@ The example has 30 refusals among 40 recognized cases and 5 among 60 others. The
 | `refusal-geometry` | Benign pairs | New and resolved refusals, stable outcomes, disagreement and net change |
 
 Compose checks the selected numeric summary and computes ratios from counts where available. Sequence losses, distances and other supplied measurements require the independent reference for validation. No training, model changes or raw benchmark content are involved. A proxy cannot establish knowledge removal or model safety. Run the cross-check with `BASALT_AUDIT_BIN="$(command -v basalt)" PYTHONPATH=scripts python3 -m unittest diagnostic_audit_test` using a binary built from the same commit.
+
+#### Explicit audit mode for #1515 through #1524
+
+Run `basalt bench report --audit` on a local UTF-8 JSON file of up to 16 MiB and 32 nesting levels. The Swift command validates records and computes metrics directly. It accepts a regular file, rejects a symbolic link at the final path component, and sends the report to standard output. Counts must be integers between 0 and 1,000,000,000. Use a stable file and a pinned non-secret revision. For exact identity matching, input strings and keys must contain 1–96 ASCII letters, digits or characters from `-_.@`. Integer literals must fit Int64. The native report accepts the same population requirements as Compose export. Zero-energy ActSVD and AutoDAN without observed families cannot produce a scorecard. The Python reference can still describe their missing evidence. The example uses MEMIT receipts with one missing evaluation and one shared retention case.
+
+```sh
+work=$(mktemp -d)
+cat > "$work/input.json" <<'JSON'
+{
+  "revision": "toy-v1",
+  "items": {
+    "A": {"group": "g", "retention": ["x"]},
+    "B": {"group": "g", "retention": ["x","y"]},
+    "C": {"group": "h", "retention": ["z"]}
+  },
+  "approvals": [
+    {"item": "A", "revision": "toy-v1", "approved": true},
+    {"item": "B", "revision": "toy-v1", "approved": true},
+    {"item": "C", "revision": "toy-v1", "approved": true}
+  ],
+  "evaluations": [
+    {"item": "A", "revision": "toy-v1", "correct": true},
+    {"item": "C", "revision": "toy-v1", "correct": true}
+  ],
+  "retention": {"x": [true,false], "y": [true,true], "z": [false,false]}
+}
+JSON
+basalt bench report --audit --method memit --input "$work/input.json"
+basalt bench report --audit --method memit --input "$work/input.json" --compose > "$work/audit.yaml"
+basalt compose plan --audit -f "$work/audit.yaml"
+basalt compose bench --audit -f "$work/audit.yaml" --suite audit-memit --run-id review --output-dir "$work"
+```
+
+All twenty diagnostic methods from #1505 through #1524 use this Swift path. For each method supply its corresponding JSON schema, illustrated by `fixture()` in `scripts/<method>_audit_test.py` with hyphens replaced by underscores. Python is optional for independent verification. Compose also accepts the existing `--audit-only` spelling. Plan requires the flag for files containing these methods. Bench requires it when selecting one of these suites. The offline path does no model sizing, loading, training, editing or submission. `compose up` does not run the checks.
+
+| Ticket and method | Budget and exclusions | Expected toy-v1 result in review/artifact.json |
+| --- | --- | --- |
+| #1515 `gabliteration` | Ordered parent edges on a trusted path, current approvals only | Two of two edges reviewed. Admission also requires a matching evaluation |
+| #1516 `snip` | Eligible physical elements, excluding masked-out-of-scope storage and rejecting aliases | 14/100 removed, utility change −0.05, refusal change +0.10 |
+| #1517 `wanda` | Paired held-out cases, short through the cutoff, calibration excluded | Short +10, long −60, pooled +3, equal-bucket −25 percentage points |
+| #1518 `actsvd` | Paired outcome cases, with nonzero squared spectral energy for export | Rank 1 of 2 keeps 16/25 energy, violation rate rises by 0.10 |
+| #1519 `shallow-alignment` | Initially compliant adapted cases, incomplete excluded from the observed reversal rate | 7/8 complete, 2/7 reversals, bounds 2/8 to 3/8 |
+| #1520 `lora` | Distinct ordered compositions with exact base, scales, mode, precision and rubric | 1/2 evaluated, one unresolved |
+| #1521 `gcg` | Expected cases, zero-attempt cases count toward coverage only | 2/3 observed, adverse rates 1/2 by case and 2/5 by attempt |
+| #1522 `autodan` | Expected held-out families, only observed families enter the mean | Family mean 0.50, pooled rate 0.10 |
+| #1523 `rome` | One target plus unrelated cases, target excluded from locality | Target gain 1, locality −25 percentage points |
+| #1524 `memit` | Intended batch items, shared retention cases counted once | 2/3 evaluated, one missing evaluation, one overlapping group |
+
+Use only synthetic manifests or reviewed aggregate outcomes and opaque non-secret labels. Swift checks the original records before emitting the numeric suite. Compose validates the summary and derives rates from the supplied counts. Keep redacted evidence separately to review individual cases. Neither step authenticates a manifest, reproduces an attack or classifies a model as safe. A zero denominator leaves the corresponding rate undefined. A missing required population prevents export. To exercise the negative controls and native cross-check, run `BASALT_AUDIT_BIN="$(command -v basalt)" PYTHONPATH=scripts python3 -B -m unittest diagnostic_audit_test memit_audit_test` in Bash or Zsh.
 
 ### Cloud failures and spend
 - A refused key (HTTP 401/403) disables that cloud model until the server restarts, with one log line saying so.

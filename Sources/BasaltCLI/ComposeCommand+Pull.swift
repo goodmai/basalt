@@ -11,7 +11,7 @@ extension ComposeCommand {
 
         @OptionGroup var source: Source
 
-        @Flag(name: .customLong("audit-only"), help: "List validated aggregate audit suites without model sizing or network access")
+        @Flag(name: [.customLong("audit"), .customLong("audit-only")], help: "List validated aggregate audit suites without model sizing or network access")
         var auditOnly = false
 
         @Option(name: .customLong("assume-size"), help: "Count a model whose size is neither in the cache nor known to the Hugging Face API as this many GB, instead of refusing")
@@ -40,6 +40,9 @@ extension ComposeCommand {
                 guard !suites.isEmpty else { throw ValidationError("no offline audit suite found") }
                 for name in suites.keys.sorted() { print("audit suite \(name) [basalt:audit]") }
                 return
+            }
+            if spec.benchmarks?.suites.values.contains(where: \.requiresAuditFlag) == true {
+                throw ValidationError("select --audit to plan these offline suites")
             }
             let remote = await ComposeCommand.remoteSizes(spec) { try await HuggingFaceHub().remoteWeightBytes(repoId: $0) }
             let sizes = ComposeCommand.sizes(remote: remote, assume: assumeSize.map { Int64(($0 * ComposeSpec.bytesPerGigabyte).rounded()) })
