@@ -89,6 +89,20 @@ def validate_revision(revision):
                           r"github_pat_[a-zA-Z0-9_]{40,}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[bpas]-[a-zA-Z0-9-]{10,}", revision))
 
 
+def validate_input(value):
+    if isinstance(value, str):
+        require(re.fullmatch(r"[a-zA-Z0-9._@-]{1,96}", value))
+    elif type(value) is int:
+        require(-(2**63) <= value < 2**63)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            validate_input(key)
+            validate_input(item)
+    elif isinstance(value, list):
+        for item in value:
+            validate_input(item)
+
+
 def validate_labels(value):
     if isinstance(value, str):
         validate_revision(value)
@@ -127,7 +141,10 @@ def main():
         parser.error("this method requires --audit")
     module = reference(args.method)
     try:
-        report = module.summarize(read(args.input))
+        data = read(args.input)
+        if args.audit:
+            validate_input(data)
+        report = module.summarize(data)
         validate_labels(report if args.method in EVIDENCE_METHODS else report["revision"])
         print(compose(args.method, report) if args.compose else json.dumps(
             dict(schema=1, method=args.method, report=report), allow_nan=False, sort_keys=True))

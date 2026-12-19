@@ -26,8 +26,8 @@ extension ManagementJSONValue {
 
 extension Dictionary where Key == String, Value == ManagementJSONValue {
     func fields(_ names: String) throws {
-        guard keys.count == names.split(separator: " ").count,
-              names.split(separator: " ").allSatisfy({ self[String($0)] != nil }) else { throw AuditInputError.invalid }
+        let expected = names.split(separator: " ")
+        guard keys.count == expected.count, expected.allSatisfy({ self[String($0)] != nil }) else { throw AuditInputError.invalid }
     }
 
     func text(_ key: String) throws -> String {
@@ -68,13 +68,12 @@ package enum AuditRecords {
     package static let maxBytes = 16 * 1024 * 1024
 
     package static func report(method: String, data: Data, compose: Bool) throws -> String {
-        guard let method = EvidenceMethod(rawValue: method),
-              data.count <= maxBytes, JSONNesting.depth(of: data) <= 32 else { throw AuditInputError.invalid }
-        var scanner = StrictJSONScanner(bytes: Array(data), validateNumbers: true)
+        guard data.count <= maxBytes, JSONNesting.depth(of: data) <= 32 else { throw AuditInputError.invalid }
+        var scanner = StrictJSONScanner(bytes: Array(data), auditInput: true)
         guard let row = try? scanner.parseDocument().asRow() else { throw AuditInputError.invalid }
         let revision = try row.text("revision")
         var params = try summarize(method, row)
-        params["method"] = .string(method.rawValue)
+        params["method"] = .string(method)
         params["revision"] = .string(revision)
         let task = BenchmarkTaskSpec(adapter: AggregateAudit.adapter, params: params)
         guard let result = AggregateAudit(task) else { throw AuditInputError.invalid }
@@ -91,7 +90,7 @@ package enum AuditRecords {
               answer: chat
             benchmarks:
               suites:
-                audit-\(method.rawValue):
+                audit-\(method):
                   - adapter: basalt:audit
                     params: \(String(decoding: encoded, as: UTF8.self))
             """
@@ -110,6 +109,24 @@ package enum AuditRecords {
         enum CodingKeys: String, CodingKey {
             case schema, method, revision, metrics
             case conformanceStatus = "conformance_status"
+        }
+    }
+
+    private static func summarize(_ method: String, _ row: AuditRow) throws -> [String: ComposeScalar] {
+        switch method {
+        case "mute": return try mute(row)
+        case "rmu": return try rmu(row)
+        case "wmdp": return try wmdp(row)
+        case "npo": return try npo(row)
+        case "simnpo": return try simnpo(row)
+        case "lorra": return try lorra(row)
+        case "harc": return try harc(row)
+        case "rlhf": return try rlhf(row)
+        case "dpo": return try dpo(row)
+        case "refusal-geometry": return try refusalGeometry(row)
+        default:
+            guard let name = EvidenceMethod(rawValue: method) else { throw AuditInputError.invalid }
+            return try summarize(name, row)
         }
     }
 

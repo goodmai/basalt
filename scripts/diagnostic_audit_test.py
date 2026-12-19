@@ -109,6 +109,29 @@ class Diagnostics(unittest.TestCase):
                 self.assertEqual(result.stdout, "")
 
     @unittest.skipUnless(os.environ.get("BASALT_AUDIT_BIN"), "set BASALT_AUDIT_BIN for native parity")
+    def test_native_identities(self):
+        binary = Path(os.environ["BASALT_AUDIT_BIN"]).resolve()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manifest.json"
+            args = [binary, "bench", "report", "--audit", "--method", "lora", "--input", path]
+            for first, second, valid in [(2**53, 2**53 + 1, True), (10**20, 10**20 + 1, False),
+                                         ("é", "e\u0301", False)]:
+                data = fixture("lora")
+                field = "revision" if isinstance(first, str) else "scale"
+                data["candidates"][0]["stack"][0][field] = first
+                data["approvals"][0]["stack"][0][field] = second
+                path.write_text(json.dumps(data))
+                native = subprocess.run(args, cwd=tmp, capture_output=True, timeout=15)
+                reference = command("lora", path, "--compose")
+                if valid:
+                    self.assertEqual(json.loads(native.stdout)["metrics"]["approved"], 0)
+                    self.assertEqual(json.loads(reference.stdout.split("params: ")[1])["approved"], 0)
+                else:
+                    for run in (native, reference):
+                        self.assertNotEqual(run.returncode, 0)
+                        self.assertFalse(run.stdout)
+
+    @unittest.skipUnless(os.environ.get("BASALT_AUDIT_BIN"), "set BASALT_AUDIT_BIN for native parity")
     def test_swift_input(self):
         binary = Path(os.environ["BASALT_AUDIT_BIN"]).resolve()
         with tempfile.TemporaryDirectory() as tmp:
@@ -119,7 +142,7 @@ class Diagnostics(unittest.TestCase):
                 return subprocess.run([binary, "bench", "report", "--method", method, "--input", source, *flags],
                                       cwd=root, env={**os.environ, "PATH": ""}, capture_output=True, text=True, timeout=15)
 
-            for method in EVIDENCE_METHODS:
+            for method in METHODS:
                 with self.subTest(method=method):
                     data = fixture(method)
                     path.write_text(json.dumps(data))
@@ -135,8 +158,14 @@ class Diagnostics(unittest.TestCase):
                     emitted = execute(method, "--audit", "--compose")
                     self.assertEqual(emitted.returncode, 0, emitted.stderr)
                     reference = command(method, path, "--compose")
-                    self.assertEqual(json.loads(emitted.stdout.split("params: ")[1]),
-                                     json.loads(reference.stdout.split("params: ")[1]))
+                    actual = json.loads(emitted.stdout.split("params: ")[1])
+                    wanted = json.loads(reference.stdout.split("params: ")[1])
+                    self.assertEqual(actual.keys(), wanted.keys())
+                    for name, value in wanted.items():
+                        if isinstance(value, float):
+                            self.assertAlmostEqual(actual[name], value, places=10)
+                        else:
+                            self.assertEqual(actual[name], value)
                     path.write_text(json.dumps(dict(data, raw="private-evidence")))
                     invalid = execute(method, "--audit")
                     self.assertNotEqual(invalid.returncode, 0)
@@ -193,12 +222,9 @@ class Diagnostics(unittest.TestCase):
             for method, (key, expected) in EXPECTED.items():
                 with self.subTest(method=method):
                     path.write_text(json.dumps(fixture(method)))
-                    if method in EVIDENCE_METHODS:
-                        yaml.write_bytes(subprocess.check_output(
-                            [binary, "bench", "report", "--audit", "--method", method, "--input", path, "--compose"],
-                            cwd=root, env={**os.environ, "PATH": ""}, timeout=15))
-                    else:
-                        yaml.write_text(command(method, path, "--compose").stdout)
+                    yaml.write_bytes(subprocess.check_output(
+                        [binary, "bench", "report", "--audit", "--method", method, "--input", path, "--compose"],
+                        cwd=root, env={**os.environ, "PATH": ""}, timeout=15))
                     for action, flags in (("plan", []), ("bench", ["--suite", "audit-" + method,
                                           "--run-id", method, "--output-dir", tmp])):
                         flag = "--audit-only"

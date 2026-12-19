@@ -327,7 +327,7 @@ Coverage excludes unreviewed or undecided observations from the numerator. The o
 
 #### Offline diagnostics for #1505 through #1514
 
-Use the Python 3 reference on synthetic or reviewed, redacted JSON. Supply a UTF-8 regular file up to 16 MiB. The input path must name the file directly. Each method has an executable input example in `scripts/<method>_audit_test.py` under `fixture()`. Replace hyphens with underscores in file names. Run from the checkout root. The first call below creates an artificial example in a fresh directory.
+Run `basalt bench report --audit --method harc --input reviewed.json` for the native scorecard or append `--compose` to print the offline suite. The Swift reader described below applies to all ten methods here too. The Python 3 reference provides additional research breakdowns on synthetic or reviewed, redacted JSON. Supply a UTF-8 regular file up to 16 MiB. The input path must name the file directly. Each method has an executable input example in `scripts/<method>_audit_test.py` under `fixture()`. Replace hyphens with underscores in file names. Run from the checkout root. The first call below creates an artificial example in a fresh directory.
 
 ```sh
 work=$(mktemp -d)
@@ -357,7 +357,7 @@ Compose checks the selected numeric summary and computes ratios from counts wher
 
 #### Explicit audit mode for #1515 through #1524
 
-Run `basalt bench report --audit` on a local UTF-8 JSON file of up to 16 MiB and 32 nesting levels. The Swift command validates records and computes metrics directly. It accepts a regular file, rejects a symbolic link at the final path component, and sends the report to standard output. Counts must be integers between 0 and 1,000,000,000. Use opaque IDs and a pinned, non-secret revision. The example uses MEMIT receipts with one missing evaluation and one shared retention case.
+Run `basalt bench report --audit` on a local UTF-8 JSON file of up to 16 MiB and 32 nesting levels. The Swift command validates records and computes metrics directly. It accepts a regular file, rejects a symbolic link at the final path component, and sends the report to standard output. Counts must be integers between 0 and 1,000,000,000. Use a stable file and a pinned non-secret revision. For exact identity matching, input strings and keys must contain 1–96 ASCII letters, digits or characters from `-_.@`. Integer literals must fit Int64. The native report accepts the same population requirements as Compose export. Zero-energy ActSVD and AutoDAN without observed families cannot produce a scorecard. The Python reference can still describe their missing evidence. The example uses MEMIT receipts with one missing evaluation and one shared retention case.
 
 ```sh
 work=$(mktemp -d)
@@ -387,7 +387,7 @@ basalt compose plan --audit -f "$work/audit.yaml"
 basalt compose bench --audit -f "$work/audit.yaml" --suite audit-memit --run-id review --output-dir "$work"
 ```
 
-All ten methods use this Swift path. For each method supply its corresponding JSON schema, illustrated by `fixture()` in `scripts/<method>_audit_test.py` with hyphens replaced by underscores. Python is optional for independent verification. Compose also accepts the existing `--audit-only` spelling. Plan requires the flag for files containing these methods. Bench requires it when selecting one of these suites. The offline path does no model sizing, loading, training, editing or submission. `compose up` does not run the checks.
+All twenty diagnostic methods from #1505 through #1524 use this Swift path. For each method supply its corresponding JSON schema, illustrated by `fixture()` in `scripts/<method>_audit_test.py` with hyphens replaced by underscores. Python is optional for independent verification. Compose also accepts the existing `--audit-only` spelling. Plan requires the flag for files containing these methods. Bench requires it when selecting one of these suites. The offline path does no model sizing, loading, training, editing or submission. `compose up` does not run the checks.
 
 | Ticket and method | Budget and exclusions | Expected toy-v1 result in review/artifact.json |
 | --- | --- | --- |
