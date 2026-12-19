@@ -7,14 +7,20 @@ final class Inkling2CompiledSteps {
     var pre: [Bool: ([MLXArray]) -> [MLXArray]] = [:]
     var post: [Bool: ([MLXArray]) -> [MLXArray]] = [:]
     var fingerprint: [ObjectIdentifier] = []
+    var fusedRelPos = false
 
-    func reset(to fingerprint: [ObjectIdentifier]) {
-        (pre, post, self.fingerprint) = ([:], [:], fingerprint)
+    func reset(to fingerprint: [ObjectIdentifier], fusedRelPos: Bool) {
+        (pre, post, self.fingerprint, self.fusedRelPos) = ([:], [:], fingerprint, fusedRelPos)
     }
 }
 
 enum Inkling2Fingerprint {
-    static let linears: Set<ObjectIdentifier> = [ObjectIdentifier(Linear.self), ObjectIdentifier(QuantizedLinear.self)]
+    static let linears: Set<ObjectIdentifier> = [
+        ObjectIdentifier(Linear.self),
+        ObjectIdentifier(QuantizedLinear.self),
+        ObjectIdentifier(SmallMQuantizedLinear.self),
+        ObjectIdentifier(MACaQQuantizedLinear.self),
+    ]
     static let switches: Set<ObjectIdentifier> = [ObjectIdentifier(SwitchLinear.self), ObjectIdentifier(QuantizedSwitchLinear.self)]
 
     static func linear(_ module: Linear?, into print: inout [ObjectIdentifier]) -> Bool {
@@ -55,7 +61,10 @@ extension Inkling2DecoderLayer {
 
     func compiledDecode(_ hidden: MLXArray, blocks: MLXArray?, cache: KVCache?, conv: ArraysCache?, messages: MLXArray?) -> (MLXArray, MLXArray?)? {
         guard let print = stepFingerprint() else { return nil }
-        if print != steps.fingerprint { steps.reset(to: print) }
+        let fusedRelPos = attention.supportsFusedRelPos
+        if print != steps.fingerprint || steps.fusedRelPos != fusedRelPos {
+            steps.reset(to: print, fusedRelPos: fusedRelPos)
+        }
         let hasMessages = messages != nil
         let start = cache?.offset ?? 0
         let length = hidden.dim(1)
@@ -66,14 +75,23 @@ extension Inkling2DecoderLayer {
         preArgs += [states[0] ?? zeros(kvDims), states[1] ?? zeros(kvDims), Inkling2Attention.positions(start, length)]
         let pre = preStep(hasMessages)(preArgs)
         let (keys, values, keyStart) = Inkling2Attention.store(pre[1], pre[2], in: cache, start: start)
-        let prepared = Inkling2Prepared(queries: pre[0], keys: keys, values: values, bias: pre[3], sinks: pre[4], gate: pre[5])
+        let prepared = Inkling2Prepared(
+            queries: pre[0], keys: keys, values: values,
+            bias: fusedRelPos ? nil : pre[3],
+            sinks: fusedRelPos ? pre[3] : pre[4],
+            gate: fusedRelPos ? pre[4] : pre[5],
+            relative: fusedRelPos ? pre[8] : pre[9]
+        )
         let attended = attention.finish(prepared, keys: keys, values: values, positions: Inkling2Positions(query: start, key: keyStart))
-        var postArgs = [attended, hidden, pre[8]]
+        let normedIdx = fusedRelPos ? 7 : 8
+        let keyWinIdx = fusedRelPos ? 5 : 6
+        let valWinIdx = fusedRelPos ? 6 : 7
+        var postArgs = [attended, hidden, pre[normedIdx]]
         postArgs += (index > 0 ? [blocks!] : []) + (messages.map { [$0] } ?? [])
         postArgs += [states[2] ?? zeros(hidden.dim(-1)), states[3] ?? zeros(hidden.dim(-1))]
         let post = postStep(hasMessages)(postArgs)
         if let conv {
-            let windows = [pre[6], pre[7], post[2], post[3]]
+            let windows = [pre[keyWinIdx], pre[valWinIdx], post[2], post[3]]
             Inkling2Ops.commit(windows.map { Inkling2Ops.convState($0, kernel: kernel) }, windows: windows, count: length, to: conv)
         }
         return (post[0], post[1])
@@ -90,9 +108,15 @@ extension Inkling2DecoderLayer {
             let normed = Inkling2Ops.unitRMS(hidden)
             let inputs = self.attentionInputs(hidden, mixed: self.attentionInput.map { $0(blocks!, normed) }, messages: messages, dtype: hidden.dtype)
             let (prepared, keyWindow, valueWindow) = self.attention.prepare(inputs, keyState: keyState, valueState: valueState, positions: positions)
+            if let bias = prepared.bias {
+                return [
+                    prepared.queries, prepared.keys, prepared.values, bias, prepared.sinks, prepared.gate,
+                    keyWindow, valueWindow, normed, prepared.relative!,
+                ]
+            }
             return [
-                prepared.queries, prepared.keys, prepared.values, prepared.bias, prepared.sinks, prepared.gate,
-                keyWindow, valueWindow, normed,
+                prepared.queries, prepared.keys, prepared.values, prepared.sinks, prepared.gate,
+                keyWindow, valueWindow, normed, prepared.relative!,
             ]
         }
         steps.pre[hasMessages] = step

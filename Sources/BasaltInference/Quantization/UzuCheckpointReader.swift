@@ -152,6 +152,7 @@ extension UzuCheckpointReader {
     ) throws {
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
         try copyUzuNonWeightSidecars(from: source, to: output)
+        try synthesizeTokenizerConfigIfMissing(from: source, to: output)
         let dtypeName = dtype == .float16 ? "float16" : "bfloat16"
         var configObj: [String: Any]
         if let uzuCfg = inspection.config {
@@ -190,6 +191,7 @@ extension UzuCheckpointReader {
         acc: inout ExportAccumulator
     ) throws {
         let expectedCols = inspection.config?.decoderConfig.transformerConfig.modelDim
+        let family = UzuMiraiFamily.detect(from: inspection.config)
         for prefix in inspection.specs.keys.sorted() {
             if prefix.hasSuffix(".quantized"),
                inspection.specs.keys.contains(String(prefix.dropLast(".quantized".count))) {
@@ -210,7 +212,7 @@ extension UzuCheckpointReader {
                 throw error
             }
             let outBase = canonicalOutputBase(for: prefix)
-            var outDict: [String: MLXArray] = ["\(outBase).weight": decoded]
+            var outDict = mapMiraiMatrix(base: outBase, decoded: decoded, config: inspection.config, family: family)
             let biasKey = prefix.hasSuffix(".weights")
                 ? String(prefix.dropLast(".weights".count)) + ".biases"
                 : (prefix.isEmpty ? "biases" : "\(prefix).biases")
@@ -233,18 +235,24 @@ extension UzuCheckpointReader {
         acc: inout ExportAccumulator
     ) throws {
         let layerCount = inspection.config?.decoderConfig.transformerConfig.layerConfigs.count
+        let family = UzuMiraiFamily.detect(from: inspection.config)
         for key in arrays.keys.sorted() where !acc.consumed.contains(key) {
             guard isAllowedNonSpecTensor(key, layerCount: layerCount), let tensor = arrays[key] else {
                 continue
             }
             acc.consumed.insert(key)
-            let casted = tensor.dtype.isFloatingPoint ? tensor.asType(dtype) : tensor
-            eval(casted)
-            let outKey = canonicalPassThroughKey(key)
-            acc.summary.tensors += 1
-            acc.summary.outputTensors += 1
-            acc.summary.bytesAfter += casted.nbytes
-            try acc.writer.add([outKey: casted])
+            let mapped: [String: MLXArray]
+            if let mirai = mapMiraiPassThrough(key: key, tensor: tensor, family: family, dtype: dtype) {
+                mapped = mirai
+            } else {
+                let casted = tensor.dtype.isFloatingPoint ? tensor.asType(dtype) : tensor
+                mapped = [canonicalPassThroughKey(key): casted]
+            }
+            eval(Array(mapped.values))
+            acc.summary.tensors += mapped.count
+            acc.summary.outputTensors += mapped.count
+            acc.summary.bytesAfter += mapped.values.reduce(0) { $0 + $1.nbytes }
+            try acc.writer.add(mapped)
         }
     }
 

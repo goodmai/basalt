@@ -63,7 +63,7 @@ struct Inkling2Prepared {
     var queries: MLXArray
     var keys: MLXArray
     var values: MLXArray
-    var bias: MLXArray
+    var bias: MLXArray?
     var sinks: MLXArray
     var gate: MLXArray
     var relative: MLXArray? = nil
@@ -151,6 +151,11 @@ final class Inkling2Attention: Module {
         return (k, v, start)
     }
 
+    var supportsFusedRelPos: Bool {
+        !training && Device.defaultDevice() == .gpu && config.relativeDim > 0 && config.relativeDim <= 32
+            && relativeLogits.proj.dim(1) > 0
+    }
+
     func prepare(_ inputs: Inkling2AttentionInputs, keyState: MLXArray?, valueState: MLXArray?, positions: MLXArray) -> (Inkling2Prepared, MLXArray, MLXArray) {
         let (batch, length) = (inputs.query.dim(0), inputs.query.dim(1))
         let hidden = inputs.query
@@ -163,11 +168,12 @@ final class Inkling2Attention: Module {
             queries = (queries.asType(.float32) * tau).asType(queries.dtype)
             relative = (relative.asType(.float32) * tau).asType(relative.dtype)
         }
+        let bias: MLXArray? = supportsFusedRelPos ? nil : matmul(relative, relativeLogits.proj.asType(relative.dtype))
         let prepared = Inkling2Prepared(
             queries: queries.transposed(0, 2, 1, 3),
             keys: Inkling2Ops.l2Clip(keys.reshaped(batch, length, kvHeads, headDim), scale: nil, threshold: config.qkClip).transposed(0, 2, 1, 3),
             values: Inkling2Ops.unitRMS(values.reshaped(batch, length, kvHeads, headDim), eps: config.rmsNormEps).asType(values.dtype).transposed(0, 2, 1, 3),
-            bias: matmul(relative, relativeLogits.proj.asType(relative.dtype)),
+            bias: bias,
             sinks: sinkProj(hidden), gate: gateProj(hidden),
             relative: relative)
         return (prepared, keyWindow, valueWindow)
@@ -190,7 +196,8 @@ final class Inkling2Attention: Module {
         {
             out = fused
         } else {
-            let mask = additiveMask(bias: prepared.bias, length: length, keysCount: keys.dim(2), positions: positions).asType(prepared.queries.dtype)
+            let bias = prepared.bias ?? matmul(prepared.relative!, relativeLogits.proj.asType(prepared.relative!.dtype))
+            let mask = additiveMask(bias: bias, length: length, keysCount: keys.dim(2), positions: positions).asType(prepared.queries.dtype)
             out = sdpa(prepared.queries, keys, values, mask: mask, sinks: prepared.sinks)
         }
         let gated = out.reshaped(batch, length, -1).asType(.float32) * sigmoid(prepared.gate.asType(.float32))

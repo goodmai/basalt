@@ -355,8 +355,10 @@ extension WeightConverter {
         guard path.last == "weight" || bareExpert else { return false }
         let parents = bareExpert ? path[...] : path.dropLast()
         if MACaQRefiner.isExcludedTargetPath(parents.joined(separator: ".")) { return false }
+        let leafParent = parents.last
         return !parents.contains { part in
-            part == "gate" || part == "per_layer_inputs" || part == "conv" || part == "conv1d"
+            part == "gate" || part == "per_layer_inputs" || part == "conv1d"
+                || (part == "conv" && leafParent != "in_proj" && leafParent != "out_proj")
                 || ["embed", "norm", "router", "vision", "visual", "audio"].contains { part.contains($0) }
         }
     }

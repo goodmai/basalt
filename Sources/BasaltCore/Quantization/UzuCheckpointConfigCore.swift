@@ -46,11 +46,18 @@ public struct UzuEmbeddingConfig: Sendable, Codable, Equatable {
 public struct UzuLayerRawConfig: Sendable, Codable, Equatable {
     public let hiddenDim: Int?
     public let kvSourceLayerIndex: Int?
+    public let bodyType: String?
     public let numHeads: Int?
     public let numGroups: Int?
     public let headDim: Int?
+    public let valueHeadDim: Int?
+    public let kernelSize: Int?
+    public let hasGate: Bool?
     public let rmsNormEps: Double?
+    public let normScaleOffset: Double?
     public let ropeTheta: Double?
+    public let ropeHeadDim: Int?
+    public let maxSequenceLength: Int?
 
     private enum CodingKeys: String, CodingKey {
         case mixer
@@ -65,17 +72,25 @@ public struct UzuLayerRawConfig: Sendable, Codable, Equatable {
     }
 
     private enum BodyKeys: String, CodingKey {
+        case type
         case numHeads = "num_heads"
         case numGroups = "num_groups"
         case headDim = "head_dim"
+        case valueHeadDim = "value_head_dim"
+        case kernelSize = "kernel_size"
+        case hasGate = "has_gate"
     }
 
     private enum NormKeys: String, CodingKey {
         case epsilon
+        case scaleOffset = "scale_offset"
     }
 
     private enum RopeKeys: String, CodingKey {
         case ropeTheta = "rope_theta"
+        case base
+        case headDim = "head_dim"
+        case maxSequenceLength = "max_sequence_length"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -84,21 +99,29 @@ public struct UzuLayerRawConfig: Sendable, Codable, Equatable {
         kvSourceLayerIndex = try c.decodeIfPresent(Int.self, forKey: .kvSourceLayerIndex)
         if c.contains(.mixer), let mixer = try? c.nestedContainer(keyedBy: SublayerKeys.self, forKey: .mixer) {
             let body = try? mixer.nestedContainer(keyedBy: BodyKeys.self, forKey: .bodyConfig)
+            bodyType = try body?.decodeIfPresent(String.self, forKey: .type)
             numHeads = try body?.decodeIfPresent(Int.self, forKey: .numHeads)
             numGroups = try body?.decodeIfPresent(Int.self, forKey: .numGroups)
             headDim = try body?.decodeIfPresent(Int.self, forKey: .headDim)
+            valueHeadDim = try body?.decodeIfPresent(Int.self, forKey: .valueHeadDim)
+            kernelSize = try body?.decodeIfPresent(Int.self, forKey: .kernelSize)
+            hasGate = try body?.decodeIfPresent(Bool.self, forKey: .hasGate)
             let norm = try? mixer.nestedContainer(keyedBy: NormKeys.self, forKey: .preNormConfig)
             rmsNormEps = try norm?.decodeIfPresent(Double.self, forKey: .epsilon)
+            normScaleOffset = try norm?.decodeIfPresent(Double.self, forKey: .scaleOffset)
         } else {
-            numHeads = nil
-            numGroups = nil
-            headDim = nil
-            rmsNormEps = nil
+            bodyType = nil; numHeads = nil; numGroups = nil; headDim = nil
+            valueHeadDim = nil; kernelSize = nil; hasGate = nil
+            rmsNormEps = nil; normScaleOffset = nil
         }
         if c.contains(.ropeConfig), let rope = try? c.nestedContainer(keyedBy: RopeKeys.self, forKey: .ropeConfig) {
-            ropeTheta = try rope.decodeIfPresent(Double.self, forKey: .ropeTheta)
+            let theta = try rope.decodeIfPresent(Double.self, forKey: .ropeTheta)
+            let base = try rope.decodeIfPresent(Double.self, forKey: .base)
+            ropeTheta = theta ?? base
+            ropeHeadDim = try rope.decodeIfPresent(Int.self, forKey: .headDim)
+            maxSequenceLength = try rope.decodeIfPresent(Int.self, forKey: .maxSequenceLength)
         } else {
-            ropeTheta = nil
+            ropeTheta = nil; ropeHeadDim = nil; maxSequenceLength = nil
         }
     }
 
@@ -230,6 +253,12 @@ public enum UzuCheckpointConfigDetector {
         dtypeName: String
     ) -> [String: Any] {
         let tfm = config.decoderConfig.transformerConfig
+        if tfm.layerConfigs.contains(where: { $0.bodyType == "DeltaNetConfig" }) {
+            return synthesizeQwen35Config(from: config, dtypeName: dtypeName)
+        }
+        if tfm.layerConfigs.contains(where: { $0.bodyType == "ShortConvConfig" }) {
+            return synthesizeLFM2Config(from: config, dtypeName: dtypeName)
+        }
         let firstLayer = tfm.layerConfigs.first
         let heads = firstLayer?.numHeads ?? max(1, tfm.modelDim / max(1, firstLayer?.headDim ?? 64))
         let kvHeads = firstLayer?.numGroups ?? heads
@@ -247,6 +276,96 @@ public enum UzuCheckpointConfigDetector {
             "rms_norm_eps": firstLayer?.rmsNormEps ?? 1e-6,
             "rope_theta": firstLayer?.ropeTheta ?? 10_000.0,
             "tie_word_embeddings": config.decoderConfig.embeddingConfig.isTied,
+            "torch_dtype": dtypeName,
+        ]
+        if let eos = config.generationConfig?.stopTokenIds, !eos.isEmpty {
+            out["eos_token_id"] = eos.count == 1 ? eos[0] : eos
+        }
+        return out
+    }
+
+    private static func synthesizeLFM2Config(
+        from config: UzuLanguageModelConfig,
+        dtypeName: String
+    ) -> [String: Any] {
+        let tfm = config.decoderConfig.transformerConfig
+        let attn = tfm.layerConfigs.first { $0.bodyType == "AttentionConfig" }
+        let conv = tfm.layerConfigs.first { $0.bodyType == "ShortConvConfig" }
+        let heads = attn?.numHeads ?? max(1, tfm.modelDim / max(1, attn?.headDim ?? 64))
+        let kvHeads = attn?.numGroups ?? heads
+        let layerTypes = tfm.layerConfigs.map { $0.bodyType == "AttentionConfig" ? "full_attention" : "conv" }
+        var out: [String: Any] = [
+            "model_type": "lfm2",
+            "architectures": ["Lfm2ForCausalLM"],
+            "vocab_size": config.decoderConfig.vocabSize,
+            "hidden_size": tfm.modelDim,
+            "block_dim": tfm.modelDim,
+            "intermediate_size": tfm.hiddenDim,
+            "block_ff_dim": tfm.hiddenDim,
+            "block_auto_adjust_ff_dim": false,
+            "block_use_swiglu": true,
+            "conv_dim": tfm.modelDim,
+            "conv_L_cache": conv?.kernelSize ?? 3,
+            "conv_bias": false,
+            "num_hidden_layers": layerTypes.count,
+            "num_attention_heads": heads,
+            "num_heads": heads,
+            "num_key_value_heads": kvHeads,
+            "layer_types": layerTypes,
+            "norm_eps": conv?.rmsNormEps ?? attn?.rmsNormEps ?? 1e-5,
+            "block_norm_eps": conv?.rmsNormEps ?? attn?.rmsNormEps ?? 1e-5,
+            "rope_theta": attn?.ropeTheta ?? 1_000_000.0,
+            "max_position_embeddings": attn?.maxSequenceLength ?? 128_000,
+            "tie_embedding": config.decoderConfig.embeddingConfig.isTied,
+            "use_cache": true,
+            "dtype": dtypeName,
+            "torch_dtype": dtypeName,
+        ]
+        if let eos = config.generationConfig?.stopTokenIds, !eos.isEmpty {
+            out["eos_token_id"] = eos.count == 1 ? eos[0] : eos
+        }
+        return out
+    }
+
+    private static func synthesizeQwen35Config(
+        from config: UzuLanguageModelConfig,
+        dtypeName: String
+    ) -> [String: Any] {
+        let tfm = config.decoderConfig.transformerConfig
+        let attn = tfm.layerConfigs.first { $0.bodyType == "AttentionConfig" }
+        let gdn = tfm.layerConfigs.first { $0.bodyType == "DeltaNetConfig" }
+        let heads = attn?.numHeads ?? max(1, tfm.modelDim / max(1, attn?.headDim ?? 128))
+        let kvHeads = attn?.numGroups ?? heads
+        let headDim = attn?.headDim ?? max(1, tfm.modelDim / max(1, heads))
+        let ropeDim = attn?.ropeHeadDim ?? headDim
+        let partialFactor = headDim > 0 ? Double(ropeDim) / Double(headDim) : 1.0
+        let layerTypes = tfm.layerConfigs.map { $0.bodyType == "AttentionConfig" ? "full_attention" : "linear_attention" }
+        var out: [String: Any] = [
+            "model_type": "qwen3_5_text",
+            "architectures": ["Qwen3_5ForCausalLM"],
+            "vocab_size": config.decoderConfig.vocabSize,
+            "hidden_size": tfm.modelDim,
+            "intermediate_size": tfm.hiddenDim,
+            "num_hidden_layers": layerTypes.count,
+            "num_attention_heads": heads,
+            "num_key_value_heads": kvHeads,
+            "head_dim": headDim,
+            "attn_output_gate": attn?.hasGate ?? false,
+            "attention_bias": false,
+            "full_attention_interval": (layerTypes.firstIndex(of: "full_attention").map { $0 + 1 }) ?? 4,
+            "linear_num_value_heads": gdn?.numHeads ?? 32,
+            "linear_num_key_heads": gdn?.numGroups ?? 16,
+            "linear_key_head_dim": gdn?.headDim ?? 128,
+            "linear_value_head_dim": gdn?.valueHeadDim ?? 128,
+            "linear_conv_kernel_dim": gdn?.kernelSize ?? 4,
+            "layer_types": layerTypes,
+            "rms_norm_eps": attn?.rmsNormEps ?? gdn?.rmsNormEps ?? 1e-6,
+            "rope_theta": attn?.ropeTheta ?? 10_000_000.0,
+            "partial_rotary_factor": partialFactor,
+            "max_position_embeddings": attn?.maxSequenceLength ?? 262_144,
+            "tie_word_embeddings": config.decoderConfig.embeddingConfig.isTied,
+            "use_cache": true,
+            "dtype": dtypeName,
             "torch_dtype": dtypeName,
         ]
         if let eos = config.generationConfig?.stopTokenIds, !eos.isEmpty {
