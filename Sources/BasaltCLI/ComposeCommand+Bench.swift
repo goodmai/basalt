@@ -37,7 +37,6 @@ extension ComposeCommand {
             let (spec, text, _, _) = try source.load()
             let audit = spec.benchmarks?.suites[suite]?.containsAudit == true
             guard !auditOnly || audit else { throw ValidationError("expected an offline audit suite") }
-            let baseURL = try resolveBaseURL(spec: spec)
             let resolvedRunID = runID ?? "bench-\(suite)-\(Int(Date().timeIntervalSince1970))"
             try Self.validateRunID(resolvedRunID)
             let rawOut = outputDir ?? spec.benchmarks?.defaults?.outputDir ?? ".basalt/bench"
@@ -50,10 +49,7 @@ extension ComposeCommand {
                 spec: spec,
                 composeYAML: text,
                 suiteName: suite,
-                endpoint: BenchmarkEndpoint.live(
-                    baseURL: baseURL,
-                    apiKey: ProcessInfo.processInfo.environment["BASALT_API_KEY"]
-                ),
+                endpoint: try benchmarkEndpoint(spec: spec, audit: audit),
                 runID: resolvedRunID,
                 outputDirectory: audit && outputDir == nil ? nil : rootOut
             )
@@ -61,7 +57,7 @@ extension ComposeCommand {
             let artifact = try await BenchmarkRunner().run(request)
             if audit {
                 print("Aggregate counts reconciled. No model safety verdict.")
-                printMetrics(artifact.scorecard)
+                printMetrics(artifact.scorecard, precision: "%.10g")
                 if outputDir != nil { print("  artifact: \(rootOut.appendingPathComponent(resolvedRunID).path)/artifact.json") }
                 return
             }
@@ -72,6 +68,18 @@ extension ComposeCommand {
             if !artifact.scorecard.passed {
                 throw ExitCode.failure
             }
+        }
+
+        func benchmarkEndpoint(spec: ComposeSpec, audit: Bool) throws -> BenchmarkEndpoint {
+            if audit {
+                return BenchmarkEndpoint(baseURL: URL(fileURLWithPath: "/")) { _ in
+                    throw BenchmarkError.invalidResponse("offline audit forbids endpoint requests")
+                }
+            }
+            return BenchmarkEndpoint.live(
+                baseURL: try resolveBaseURL(spec: spec),
+                apiKey: ProcessInfo.processInfo.environment["BASALT_API_KEY"]
+            )
         }
 
         func resolveBaseURL(spec: ComposeSpec) throws -> URL {
@@ -136,9 +144,9 @@ extension ComposeCommand {
             }
         }
 
-        func printMetrics(_ card: BenchmarkScorecard) {
+        func printMetrics(_ card: BenchmarkScorecard, precision: String = "%.4f") {
             for key in card.metrics.keys.sorted() {
-                if let val = card.metrics[key] { print(String(format: "  metric %@ = %.4f", key, val)) }
+                if let val = card.metrics[key] { print(String(format: "  metric %@ = " + precision, key, val)) }
             }
         }
 
