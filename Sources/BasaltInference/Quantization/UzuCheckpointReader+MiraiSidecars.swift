@@ -30,7 +30,8 @@ extension UzuCheckpointReader {
         let codec = srcCfg?["token_codec_config"] as? [String: Any]
         let added = (tokJSON["added_tokens"] as? [[String: Any]]) ?? []
         var decoder: [String: Any] = [:]
-        var padToken: String?
+        var hasPad = false
+        var hasEndOfText = false
         for entry in added {
             guard let id = entry["id"] as? Int, let content = entry["content"] as? String else { continue }
             decoder[String(id)] = [
@@ -41,8 +42,8 @@ extension UzuCheckpointReader {
                 "single_word": (entry["single_word"] as? Bool) ?? false,
                 "special": (entry["special"] as? Bool) ?? false,
             ]
-            if padToken == nil, content == "<|pad|>" { padToken = content }
-            if padToken == nil, content == "<|endoftext|>" { padToken = content }
+            if content == "<|pad|>" { hasPad = true }
+            if content == "<|endoftext|>" { hasEndOfText = true }
         }
         var out: [String: Any] = [
             "tokenizer_class": "PreTrainedTokenizerFast",
@@ -50,7 +51,11 @@ extension UzuCheckpointReader {
         ]
         if let bos = codec?["bos_token"] as? String { out["bos_token"] = bos }
         if let eos = codec?["eos_token"] as? String { out["eos_token"] = eos }
-        if let pad = padToken ?? (codec?["eos_token"] as? String) { out["pad_token"] = pad }
+        let padToken = (codec?["pad_token"] as? String)
+            ?? (hasPad ? "<|pad|>" : nil)
+            ?? (hasEndOfText ? "<|endoftext|>" : nil)
+            ?? (codec?["eos_token"] as? String)
+        if let padToken { out["pad_token"] = padToken }
         if let tpl = codec?["prompt_template"] as? String { out["chat_template"] = tpl }
         let data = try JSONSerialization.data(withJSONObject: out, options: [.prettyPrinted, .sortedKeys])
         try data.write(to: dst)
