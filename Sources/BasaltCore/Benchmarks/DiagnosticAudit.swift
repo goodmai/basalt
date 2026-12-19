@@ -96,7 +96,7 @@ struct DiagnosticAudit {
                   let mean = number("per_example"), mean <= 0,
                   let weighted = number("token_weighted"), weighted <= 0 else { return nil }
             if budget == 1 || n == budget {
-                guard abs(mean - weighted) <= 1e-12 * max(1, abs(mean), abs(weighted)) else { return nil }
+                guard mean == weighted else { return nil }
             }
             result["valid_tokens"] = Double(n)
             result["per_example"] = mean

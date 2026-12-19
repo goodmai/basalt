@@ -72,7 +72,7 @@ struct DiagnosticAuditTests {
             try parse("lorra", "budget: 1, valid_cosines: 1, entities: 1, utility_pass: 0.75, policy_pass: 1")
         }
         #expect(throws: (any Error).self) {
-            try parse("simnpo", "budget: 1, valid_tokens: 1, per_example: 0, token_weighted: -1, retention_count: 2, retention_delta: 0")
+            try parse("simnpo", "budget: 1, valid_tokens: 1, per_example: 0, token_weighted: -0.0000000000001, retention_count: 2, retention_delta: 0")
         }
     }
 
