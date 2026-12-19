@@ -35,6 +35,7 @@ public struct DFlash2Config: Codable, Equatable, Sendable {
     public var selectorRank: Int = 256
     public var selectorTopK: Int = 16
     public var selectorVocabSize: Int = 0
+    public var headDimOverride: Int? = nil
 
     public init(
         hiddenSize: Int = 64,
@@ -103,6 +104,7 @@ public struct DFlash2Config: Codable, Equatable, Sendable {
         cfg.causalWithinBlock = causalWithinBlock
         cfg.attentionWindow = attentionWindow
         cfg.ringSize = ringSize
+        cfg.headDimOverride = headDimOverride
         return cfg
     }
 }
@@ -143,12 +145,17 @@ public struct Qwen4SharedTargetIO: DFlashSharedTargetIO {
         Qwen4SharedTargetIO(embed: embedFn, project: projectFn, shortlist: shortlist)
     }
 
-    public static func from(model: any LanguageModel, shortlist: DraftShortlistVocabulary? = nil) -> Qwen4SharedTargetIO? {
-        if let q4 = model as? Qwen4Model { return Qwen4SharedTargetIO(q4, shortlist: shortlist) }
-        if let q4Exp = model as? Qwen4ExpModel { return Qwen4SharedTargetIO(q4Exp, shortlist: shortlist) }
+    public static func from(
+        model: any LanguageModel,
+        shortlist: DraftShortlistVocabulary? = nil,
+        tiedHeadOverride: ((MLXArray) -> MLXArray)? = nil
+    ) -> Qwen4SharedTargetIO? {
+        let baseModel = (model as? DFlashAuxTargetModel)?.inner ?? model
+        if let q4 = baseModel as? Qwen4Model { return Qwen4SharedTargetIO(q4, shortlist: shortlist) }
+        if let q4Exp = baseModel as? Qwen4ExpModel { return Qwen4SharedTargetIO(q4Exp, shortlist: shortlist) }
         var foundEmbed: Embedding?
         var foundHead: Linear?
-        for (name, module) in model.namedModules() {
+        for (name, module) in baseModel.namedModules() {
             if foundEmbed == nil, name.hasSuffix("embed_tokens"), let emb = module as? Embedding {
                 foundEmbed = emb
             } else if foundHead == nil, name.hasSuffix("lm_head"), let head = module as? Linear {
@@ -160,6 +167,7 @@ public struct Qwen4SharedTargetIO: DFlashSharedTargetIO {
             embed: { embed($0) },
             project: { hidden in
                 if let foundHead { return foundHead(hidden) }
+                if let tiedHeadOverride { return tiedHeadOverride(hidden) }
                 return embed.asLinear(hidden)
             },
             shortlist: shortlist

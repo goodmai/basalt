@@ -191,6 +191,10 @@ extension UzuCheckpointReader {
     ) throws {
         let expectedCols = inspection.config?.decoderConfig.transformerConfig.modelDim
         for prefix in inspection.specs.keys.sorted() {
+            if prefix.hasSuffix(".quantized"),
+               inspection.specs.keys.contains(String(prefix.dropLast(".quantized".count))) {
+                continue
+            }
             guard let spec = inspection.specs[prefix] else { continue }
             let isEmbed = isEmbeddingPrefix(prefix)
             let decoded: MLXArray

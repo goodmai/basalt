@@ -324,7 +324,12 @@ extension MLXInferenceEngine {
         } else if let unfused = try await Qwen35MoEUnfusedLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
             return unfused
         } else {
-            return try await ModelContainerLoadRequest.loadResidentContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader())
+            let preferTextLLM = configuration.dflashPackPath != nil
+            return try await ModelContainerLoadRequest.loadResidentContainer(
+                from: directory,
+                tokenizerLoader: DefaultTokenizerLoader(),
+                preferTextLLM: preferTextLLM
+            )
         }
     }
 

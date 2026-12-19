@@ -91,9 +91,9 @@ extension DFlashAttention {
         let count = context.dim(1)
         guard count > 0 else { return }
         let rawK = kNorm(wk(context).reshaped(1, count, numKVHeads, headDim)).transposed(0, 2, 1, 3)
-        let kRoped = rope(rawK, offset: startPos)[0].transposed(1, 0, 2)
-        let projV = wv(context).reshaped(count, numKVHeads, headDim)
-        ringCache.writeSlotRows(layer: layerIndex, keys: kRoped, values: projV, startPos: startPos)
+        let kRoped = rope(rawK, offset: startPos)
+        let projV = wv(context).reshaped(1, count, numKVHeads, headDim).transposed(0, 2, 1, 3)
+        ringCache.writeLinearRows(layer: layerIndex, keys: kRoped, values: projV, startPos: startPos)
     }
 
     func forwardWithRing(

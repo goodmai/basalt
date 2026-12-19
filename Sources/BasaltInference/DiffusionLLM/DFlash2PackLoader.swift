@@ -343,6 +343,17 @@ extension DFlash2PackLoader {
         }
         do {
             let vocabURL = spec.mtpDraftVocabPath.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: packURL.path, isDirectory: &isDir), isDir.boolValue {
+                if let loaded = try DFlashSidecarAdapter.loadFromDirectory(
+                    packURL, rootDir: packURL, target: target, draftVocabURL: vocabURL, quantizeUnquantized: true
+                ) {
+                    logger.info("DFlash directory drafter loaded from \(loaded.source.path)")
+                    return .loaded(loaded.drafter)
+                }
+                logger.warn("--dflash-pack: \(packURL.path) has no config.json + safetensors; falling back")
+                return spec.dflashPackPath != nil ? .stop : .fallback
+            }
             let loaded = try loadSidecarDrafter(
                 packURL: packURL,
                 target: target,
@@ -362,9 +373,28 @@ extension DFlash2PackLoader {
             if FileManager.default.fileExists(atPath: expanded) {
                 return URL(fileURLWithPath: expanded)
             }
+            if let cachedRepo = resolveCachedHFRepo(raw) {
+                return cachedRepo
+            }
         }
         guard spec.dflash else { return nil }
         let cached = defaultCachePackURL()
         return FileManager.default.fileExists(atPath: cached.path) ? cached : nil
+    }
+
+    private static func resolveCachedHFRepo(_ repoID: String) -> URL? {
+        let parts = repoID.split(separator: "/")
+        guard parts.count == 2 else { return nil }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let snapshots = home.appending(path: ".cache/huggingface/hub/models--\(parts[0])--\(parts[1])/snapshots")
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: snapshots, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]
+        ) else { return nil }
+        let sorted = entries.sorted { lhs, rhs in
+            let lDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let rDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return lDate > rDate
+        }
+        return sorted.first { FileManager.default.fileExists(atPath: $0.appending(component: "config.json").path) }
     }
 }

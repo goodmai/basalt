@@ -79,7 +79,8 @@ extension DFlash2DraftModel {
     public func ingestContext(
         auxHidden: MLXArray,
         startPos: Int,
-        ringCache: DFlashRingKVCache
+        ringCache: DFlashRingKVCache,
+        recordRowLog: Bool = true
     ) {
         let count = auxHidden.dim(1)
         guard count > 0 else { return }
@@ -87,7 +88,9 @@ extension DFlash2DraftModel {
             ?? (fc.weight.dtype.isFloatingPoint ? fc.weight.dtype : .bfloat16)
         let fcOut = fc(auxHidden.asType(actDType))
         let hNorm = hiddenNorm(fcOut)
-        ringCache.writeRowLog(hiddenNormRows: hNorm[0], startPos: startPos)
+        if recordRowLog {
+            ringCache.writeRowLog(hiddenNormRows: hNorm[0], startPos: startPos)
+        }
         projectContextRowsFromHiddenNorm(hNorm, startPos: startPos, ringCache: ringCache)
         ringCache.advancePosition(to: startPos + count)
     }
@@ -112,7 +115,7 @@ extension DFlash2DraftModel {
         useMetalAttention: Bool = true
     ) -> MLXArray {
         let count = max(1, min(planCache.ndraftCap, draftCount ?? max(1, config.blockSize - 1)))
-        let maskCount = max(count, max(1, config.blockSize - 1))
+        let maskCount = count
         let anchor = anchorTokens.ndim == 1 ? anchorTokens.reshaped(-1, 1) : anchorTokens
         let masks = MLXArray.full([anchor.dim(0), maskCount], values: MLXArray(Int32(config.maskTokenId)))
         let blockInput = concatenated([anchor.asType(.int32), masks], axis: 1)

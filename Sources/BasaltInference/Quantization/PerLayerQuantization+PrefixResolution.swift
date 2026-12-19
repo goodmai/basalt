@@ -39,7 +39,8 @@ struct ModelContainerLoadRequest {
 
     static func loadResidentContainer(
         from directory: URL,
-        tokenizerLoader: any TokenizerLoader
+        tokenizerLoader: any TokenizerLoader,
+        preferTextLLM: Bool = false
     ) async throws -> ModelContainer {
         let configURL = directory.appending(component: "config.json")
         if let rawConfig = try? Data(contentsOf: configURL),
@@ -47,10 +48,14 @@ struct ModelContainerLoadRequest {
             let perLayer = base.perLayerQuantization
             let headerSummary = BaseConfiguration.PerLayerQuantization.safetensorsHeaderSummary(in: directory)
             let hasOverrides = perLayer.map { !$0.perLayerQuantization.isEmpty } ?? false
-            if hasOverrides || headerSummary.needsVLMQwen35SanitizeWithMLXFormat {
+            let useTextForDFlash = preferTextLLM && ["qwen3_5", "qwen3_5_moe"].contains(base.modelType)
+            if hasOverrides || headerSummary.needsVLMQwen35SanitizeWithMLXFormat || useTextForDFlash {
                 await MLXInferenceEngine.registerAliases()
+                let orderedFamilies = useTextForDFlash
+                    ? Array(ExpertStreamingLoader.families.reversed())
+                    : ExpertStreamingLoader.families
                 var failure: (any Error)?
-                for family in ExpertStreamingLoader.families where await family.types.contains(base.modelType) {
+                for family in orderedFamilies where await family.types.contains(base.modelType) {
                     do {
                         let model = try await family.types.createModel(configuration: rawConfig, modelType: base.modelType)
                         let handledBySanitizedPath = model is MLXVLM.Qwen35 && headerSummary.needsVLMQwen35SanitizeWithMLXFormat

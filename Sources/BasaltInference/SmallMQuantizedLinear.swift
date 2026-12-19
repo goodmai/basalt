@@ -269,6 +269,13 @@ final class SmallMQuantizedLinear: QuantizedLinear {
                 macaqCount += 1
                 return nil
             }
+            if let qEmb = module as? QuantizedEmbedding, type(of: qEmb) == QuantizedEmbedding.self,
+               qEmb.mode == .affine, qEmb.bits == 4, qEmb.globalScale == nil, let biases = qEmb.biases,
+               SmallMQuantizedMatmul.fits(QuantizedLinear(
+                   weight: qEmb.weight, bias: nil, scales: qEmb.scales, biases: biases,
+                   groupSize: qEmb.groupSize, bits: qEmb.bits, mode: .affine)) {
+                return (path, SmallMQuantizedEmbedding(replacing: qEmb))
+            }
             guard let layer = module as? QuantizedLinear, type(of: layer) == QuantizedLinear.self,
                   SmallMQuantizedMatmul.fits(layer) else { return nil }
             return (path, SmallMQuantizedLinear(replacing: layer))
@@ -294,6 +301,47 @@ final class SmallMQuantizedLinear: QuantizedLinear {
         super.init(
             weight: layer.weight, bias: layer.bias, scales: layer.scales, biases: layer.biases,
             groupSize: layer.groupSize, bits: layer.bits, mode: layer.mode, globalScale: layer.globalScale)
+        freeze()
+        train(false)
+    }
+}
+
+final class SmallMQuantizedEmbedding: QuantizedEmbedding {
+    private let cachedInputs: Int
+    private let cachedFits: Bool
+    private let cachedScaleDType: DType?
+
+    override func asLinear(_ x: MLXArray) -> MLXArray {
+        let xd = x.dtype
+        guard !training, x.ndim > 0, x.size > 0, let expectedScaleDType = cachedScaleDType,
+              xd == expectedScaleDType, let biases, Device.defaultDevice() == .gpu else {
+            return super.asLinear(x)
+        }
+        let inputs = x.dim(-1)
+        let rowCount = inputs > 0 ? x.size / inputs : 0
+        guard SmallMQuantizedMatmul.rows.contains(rowCount), inputs == cachedInputs, cachedFits else {
+            return super.asLinear(x)
+        }
+        return SmallMQuantizedMatmul.matmul(x, weight: weight, scales: scales, biases: biases, groupSize: groupSize)
+    }
+
+    init(replacing embedding: QuantizedEmbedding) {
+        let dts = SmallMQuantizedMatmul.dtypes
+        let sDType = embedding.scales.dtype
+        let bDType = embedding.biases?.dtype
+        let outputs = embedding.weight.ndim > 0 ? embedding.weight.dim(0) : 0
+        let inputs = embedding.weight.ndim > 1 ? embedding.weight.dim(1) * 32 / max(1, embedding.bits) : 0
+        self.cachedInputs = inputs
+        self.cachedFits = embedding.mode == .affine && embedding.bits == 4 && embedding.globalScale == nil && embedding.biases != nil
+            && outputs % (8 * SmallMQuantizedMatmul.tilesPerSimdgroup) == 0
+            && inputs % SmallMQuantizedMatmul.chunk == 0
+            && inputs % embedding.groupSize == 0
+            && SmallMQuantizedMatmul.groupSizes.contains(embedding.groupSize)
+        self.cachedScaleDType = (dts.contains(sDType) && bDType == sDType) ? sDType : nil
+        super.init(
+            weight: embedding.weight, scales: embedding.scales, biases: embedding.biases,
+            groupSize: embedding.groupSize, bits: embedding.bits, mode: embedding.mode,
+            globalScale: embedding.globalScale)
         freeze()
         train(false)
     }

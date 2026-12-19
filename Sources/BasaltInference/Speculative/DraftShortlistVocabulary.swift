@@ -541,7 +541,8 @@ private enum DraftShortlistHeadSlicer {
             sliced.train(false)
             return sliced
         }
-        if let quantized = embedding as? QuantizedEmbedding, type(of: quantized) == QuantizedEmbedding.self {
+        if let quantized = embedding as? QuantizedEmbedding,
+           type(of: quantized) == QuantizedEmbedding.self || type(of: quantized) == SmallMQuantizedEmbedding.self {
             let weight = mask.isFullVocabulary ? quantized.weight : quantized.weight.take(keptIndices, axis: 0)
             let scales = mask.isFullVocabulary ? quantized.scales : quantized.scales.take(keptIndices, axis: 0)
             let biases = mask.isFullVocabulary ? quantized.biases : quantized.biases?.take(keptIndices, axis: 0)

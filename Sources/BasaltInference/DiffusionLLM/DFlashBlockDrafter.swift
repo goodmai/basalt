@@ -20,6 +20,7 @@ public struct DFlashConfig: Codable, Equatable, Sendable {
     public var causalWithinBlock: Bool = false
     public var attentionWindow: Int = 2048
     public var ringSize: Int = 2064
+    public var headDimOverride: Int? = nil
 
     public init(
         hiddenSize: Int = 64,
@@ -44,7 +45,7 @@ public struct DFlashConfig: Codable, Equatable, Sendable {
         self.ropeTheta = 10_000.0
     }
 
-    public var headDim: Int { max(1, hiddenSize / max(1, numAttentionHeads)) }
+    public var headDim: Int { headDimOverride ?? max(1, hiddenSize / max(1, numAttentionHeads)) }
 }
 
 final class DFlashAttention: Module {
