@@ -71,12 +71,10 @@ public enum ARCGridValidator {
 }
 
 public enum SubmissionFormatter {
-    public static func build(
-        target: SubmissionTarget,
-        artifact: BenchmarkRunArtifact,
-        submit: BenchmarkSubmitSpec? = nil
+    private static func format(
+        target: SubmissionTarget, artifact: BenchmarkRunArtifact, submit: BenchmarkSubmitSpec?
     ) -> SubmissionPlan {
-        var plan: SubmissionPlan = switch target {
+        switch target {
         case .arcPrize: buildARCPrize(artifact, submit: submit)
         case .terminalBench: buildTerminalBench(artifact, submit: submit)
         case .sweBench: buildSWEBench(artifact, submit: submit)
@@ -90,6 +88,17 @@ public enum SubmissionFormatter {
         case .mtLeaderboard: buildMTLeaderboard(artifact, submit: submit)
         case .kaggleHFE: buildKaggleHFE(artifact, submit: submit)
         }
+    }
+
+    public static func build(
+        target: SubmissionTarget,
+        artifact: BenchmarkRunArtifact,
+        submit: BenchmarkSubmitSpec? = nil
+    ) -> SubmissionPlan {
+        if artifact.manifest.adapters.contains(AggregateAudit.adapter) || artifact.samples.contains(where: { $0.adapter == AggregateAudit.adapter }) {
+            return SubmissionPlan(target: target, validationErrors: ["offline audit reports cannot be submitted"])
+        }
+        var plan = format(target: target, artifact: artifact, submit: submit)
         if let env = submit?.apiKeyEnv, let issue = BenchmarkSecretGuard.apiKeyEnvIssue(env, path: "submit.api_key_env") {
             plan.validationErrors.append(issue.message)
         }
