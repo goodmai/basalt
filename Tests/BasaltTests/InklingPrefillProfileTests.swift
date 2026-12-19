@@ -63,11 +63,12 @@ struct InklingPrefillProfileTests {
         let (prepared, _, _) = layer.attention.prepare(inputs, keyState: nil, valueState: nil, positions: Inkling2Attention.positions(start, chunk))
         let copy = kv.copy()
         let (keys, values, keyStart) = Inkling2Attention.store(prepared.keys, prepared.values, in: copy, start: start)
-        eval(keys, values, prepared.queries, prepared.bias, prepared.sinks)
+        let bias = prepared.bias ?? matmul(prepared.relative!, layer.attention.relativeLogits.proj.asType(prepared.relative!.dtype))
+        eval(keys, values, prepared.queries, bias, prepared.sinks)
         let distance = Inkling2Attention.distance(query: start, length: chunk, key: keyStart, count: keys.dim(2))
         Self.time("\(label) prepare only") { layer.attention.prepare(inputs, keyState: nil, valueState: nil, positions: Inkling2Attention.positions(start, chunk)).0.queries }
-        Self.time("\(label) mask only (\(keys.dim(2)) keys)") { layer.attention.additiveMask(bias: prepared.bias, length: chunk, keysCount: keys.dim(2), positions: Inkling2Positions(query: start, key: keyStart)) }
-        let mask = layer.attention.additiveMask(bias: prepared.bias, length: chunk, keysCount: keys.dim(2), positions: Inkling2Positions(query: start, key: keyStart)).asType(prepared.queries.dtype)
+        Self.time("\(label) mask only (\(keys.dim(2)) keys)") { layer.attention.additiveMask(bias: bias, length: chunk, keysCount: keys.dim(2), positions: Inkling2Positions(query: start, key: keyStart)) }
+        let mask = layer.attention.additiveMask(bias: bias, length: chunk, keysCount: keys.dim(2), positions: Inkling2Positions(query: start, key: keyStart)).asType(prepared.queries.dtype)
         eval(mask)
         Self.time("\(label) sdpa with mask + sink column") { layer.attention.sdpa(prepared.queries, keys, values, mask: mask, sinks: prepared.sinks) }
         Self.time("\(label) sdpa causal, no mask (lower bound)") {
