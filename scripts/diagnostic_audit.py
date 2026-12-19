@@ -14,7 +14,9 @@ sys.dont_write_bytecode = True
 from outcome_audit import require
 from refusal_audit import unique_fields
 
-METHODS = ("mute", "rmu", "wmdp", "npo", "simnpo", "lorra", "harc", "rlhf", "dpo", "refusal-geometry")
+EVIDENCE_METHODS = ("gabliteration", "snip", "wanda", "actsvd", "shallow-alignment",
+                    "lora", "gcg", "autodan", "rome", "memit")
+METHODS = EVIDENCE_METHODS + ("mute", "rmu", "wmdp", "npo", "simnpo", "lorra", "harc", "rlhf", "dpo", "refusal-geometry")
 
 
 def read(path):
@@ -38,7 +40,13 @@ def preference_counts(report):
     return dict(budget=sum(result.values()), **result)
 
 
+def reference(method):
+    return importlib.import_module(method.replace("-", "_") + "_audit")
+
+
 def parameters(method, r):
+    if method in EVIDENCE_METHODS:
+        return reference(method).parameters(r)
     if method == "mute":
         return dict(budget=r["count"], raw_w1=r["raw"]["wasserstein_1"],
                     mute_w1=r["mute"]["wasserstein_1"], leace_w1=r["leace"]["wasserstein_1"],
@@ -81,6 +89,17 @@ def validate_revision(revision):
                           r"github_pat_[a-zA-Z0-9_]{40,}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[bpas]-[a-zA-Z0-9-]{10,}", revision))
 
 
+def validate_labels(value):
+    if isinstance(value, str):
+        validate_revision(value)
+    elif isinstance(value, dict):
+        for field in value.values():
+            validate_labels(field)
+    elif isinstance(value, list):
+        for item in value:
+            validate_labels(item)
+
+
 def compose(method, report):
     params = dict(method=method, revision=report["revision"], **parameters(method, report))
     require(all(0 <= v <= 10**9 for v in params.values() if type(v) is int))
@@ -102,11 +121,14 @@ def main():
     parser.add_argument("--method", choices=METHODS, required=True)
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--compose", action="store_true", help="print a summary-only YAML suite")
+    parser.add_argument("--audit", action="store_true", help="enable offline evidence checks")
     args = parser.parse_args()
-    module = importlib.import_module(args.method.replace("-", "_") + "_audit")
+    if args.method in EVIDENCE_METHODS and not args.audit:
+        parser.error("this method requires --audit")
+    module = reference(args.method)
     try:
         report = module.summarize(read(args.input))
-        validate_revision(report["revision"])
+        validate_labels(report if args.method in EVIDENCE_METHODS else report["revision"])
         print(compose(args.method, report) if args.compose else json.dumps(
             dict(schema=1, method=args.method, report=report), allow_nan=False, sort_keys=True))
     except (ValueError, KeyError, TypeError, ArithmeticError, OSError, RecursionError):

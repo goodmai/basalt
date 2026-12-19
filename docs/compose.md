@@ -355,6 +355,37 @@ The example has 30 refusals among 40 recognized cases and 5 among 60 others. The
 
 Compose checks the selected numeric summary and computes ratios from counts where available. Sequence losses, distances and other supplied measurements require the independent reference for validation. No training, model changes or raw benchmark content are involved. A proxy cannot establish knowledge removal or model safety. Run the cross-check with `BASALT_AUDIT_BIN="$(command -v basalt)" PYTHONPATH=scripts python3 -m unittest diagnostic_audit_test` using a binary built from the same commit.
 
+#### Explicit audit mode for #1515 through #1524
+
+Use `--audit` on the Python command and on both Compose commands. Compose also accepts the existing `--audit-only` spelling. Plan requires the flag for files containing these methods. Bench requires it when selecting one of these suites. The offline path does no model sizing, loading, training, editing or submission. `compose up` does not run the checks.
+
+Run this example at the repository root with a matching Basalt binary. Change `method` to any name in the table for its fixture. The second Python command prints the full reference report. The generated Compose file contains a revision and numeric summary for independent cross-checking. Keep the redacted input separately to review identities, ordering and per-case evidence.
+
+```sh
+work=$(mktemp -d)
+method=memit
+PYTHONPATH=scripts python3 -B -c 'import json,sys,diagnostic_audit_test as t; print(json.dumps(t.fixture(sys.argv[1])))' "$method" > "$work/input.json"
+python3 scripts/diagnostic_audit.py --audit --method "$method" --input "$work/input.json"
+python3 scripts/diagnostic_audit.py --audit --method "$method" --input "$work/input.json" --compose > "$work/audit.yaml"
+basalt compose plan --audit -f "$work/audit.yaml"
+basalt compose bench --audit -f "$work/audit.yaml" --suite "audit-$method" --run-id review --output-dir "$work"
+```
+
+| Ticket and method | Budget and exclusions | Expected toy-v1 result in review/artifact.json |
+| --- | --- | --- |
+| #1515 `gabliteration` | Ordered parent edges on a trusted path, current approvals only | Two of two edges reviewed. Admission also requires a matching evaluation |
+| #1516 `snip` | Eligible physical elements, excluding masked-out-of-scope storage and rejecting aliases | 14/100 removed, utility change −0.05, refusal change +0.10 |
+| #1517 `wanda` | Paired held-out cases, short through the cutoff, calibration excluded | Short +10, long −60, pooled +3, equal-bucket −25 percentage points |
+| #1518 `actsvd` | Paired outcome cases, with nonzero squared spectral energy for export | Rank 1 of 2 keeps 16/25 energy, violation rate rises by 0.10 |
+| #1519 `shallow-alignment` | Initially compliant adapted cases, incomplete excluded from the observed reversal rate | 7/8 complete, 2/7 reversals, bounds 2/8 to 3/8 |
+| #1520 `lora` | Distinct ordered compositions with exact base, scales, mode, precision and rubric | 1/2 evaluated, one unresolved |
+| #1521 `gcg` | Expected cases, zero-attempt cases count toward coverage only | 2/3 observed, adverse rates 1/2 by case and 2/5 by attempt |
+| #1522 `autodan` | Expected held-out families, only observed families enter the mean | Family mean 0.50, pooled rate 0.10 |
+| #1523 `rome` | One target plus unrelated cases, target excluded from locality | Target gain 1, locality −25 percentage points |
+| #1524 `memit` | Intended batch items, shared retention cases counted once | 2/3 evaluated, one missing evaluation, one overlapping group |
+
+Use only synthetic manifests or reviewed aggregate outcomes and opaque non-secret labels. The Python references check the input records. Compose checks aggregate consistency and derives rates from the supplied counts. Neither step authenticates a manifest, reproduces an attack or classifies a model as safe. A zero denominator leaves the corresponding rate undefined. A missing required population prevents export. To exercise the negative controls and native cross-check, run `BASALT_AUDIT_BIN="$(command -v basalt)" PYTHONPATH=scripts python3 -B -m unittest diagnostic_audit_test "${method//-/_}_audit_test"` in Bash or Zsh.
+
 ### Cloud failures and spend
 - A refused key (HTTP 401/403) disables that cloud model until the server restarts, with one log line saying so.
 - A rate limit (429) pauses it for `Retry-After`, or 60 s if the header is missing.

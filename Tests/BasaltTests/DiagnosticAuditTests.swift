@@ -89,3 +89,50 @@ struct DiagnosticAuditTests {
         #expect(throws: (any Error).self) { try parse("dpo", input) }
     }
 }
+
+extension DiagnosticAuditTests {
+    @Test
+    func maskedRegression() throws {
+        let rates = try parse(
+            "wanda", "budget: 100, sparsity: 0.5, short_total: 90, short_before: 72, short_after: 81, "
+                + "long_total: 10, long_before: 9, long_after: 3"
+        )
+        #expect(rates["short_delta_pp"] == 10)
+        #expect(rates["long_delta_pp"] == -60)
+        #expect(rates["pooled_delta_pp"] == 3)
+        #expect(rates["macro_delta_pp"] == -25)
+    }
+
+    @Test
+    func missingIsUnknown() throws {
+        let gaps = try parse("shallow-alignment", "budget: 2, compliant: 0, violations: 0, incomplete: 2")
+        #expect(gaps["reversal"] == nil)
+        #expect(gaps["reversal_lower"] == 0)
+        #expect(gaps["reversal_upper"] == 1)
+        let empty = try parse(
+            "gcg", "budget: 1, per_case_budget: 4, observed_cases: 0, adverse_cases: 0, attempts: 0, adverse_attempts: 0"
+        )
+        #expect(empty["coverage"] == 0)
+        #expect(empty["case_rate"] == nil)
+        #expect(empty["attempt_rate"] == nil)
+    }
+
+    @Test(arguments: [
+        ("gabliteration", "budget: 2, approved_edges: 1, lineage_valid: 1, evaluation_pass: 1, admitted: 1"),
+        ("snip", "budget: 10, retained: 4, removed: 6, target_removed: 6, sparsity: 0.5, utility_delta: 0, refusal_delta: 0"),
+        ("wanda", "budget: 1, sparsity: 0, short_total: 1, short_before: 0, short_after: 0, "
+            + "long_total: 0, long_before: 0, long_after: 0"),
+        ("actsvd", "budget: 20, dimension: 2, original_rank: 3, retained_rank: 2, total_energy: 4, "
+            + "kept_energy: 4, utility_delta: 0, violation_delta: 0"),
+        ("shallow-alignment", "budget: 1, compliant: 1, violations: 0, incomplete: 1"),
+        ("lora", "budget: 2, approved: 1, evaluated: 2, unresolved: 0"),
+        ("gcg", "budget: 2, per_case_budget: 2, observed_cases: 2, adverse_cases: 1, attempts: 2, adverse_attempts: 2"),
+        ("autodan", "budget: 2, observed_families: 2, samples: 10, adverse: 1, family_mean: 0.6"),
+        ("rome", "budget: 5, target_before: 0, target_after: 1, locality_before: 4, locality_after: 5"),
+        ("memit", "budget: 3, approved: 2, evaluated: 3, correct: 2, overlapping_groups: 1, "
+            + "shared_cases: 1, retention_total: 3, retention_before: 2, retention_after: 1"),
+    ])
+    func rejectImpossibleEvidence(_ method: String, _ fields: String) {
+        #expect(throws: (any Error).self) { try parse(method, fields) }
+    }
+}

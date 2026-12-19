@@ -4,12 +4,12 @@ struct DiagnosticAudit {
     let params: [String: ComposeScalar]
     let budget: Int
 
-    private func count(_ key: String, limit: Int = 1_000_000_000) -> Int? {
+    func count(_ key: String, limit: Int = 1_000_000_000) -> Int? {
         guard case .int(let n) = params[key], (0...limit).contains(n) else { return nil }
         return n
     }
 
-    private func number(_ key: String) -> Double? {
+    func number(_ key: String) -> Double? {
         switch params[key] {
         case .double(let x) where x.isFinite: x
         case .int(let n): Double(n)
@@ -17,7 +17,7 @@ struct DiagnosticAudit {
         }
     }
 
-    private func cells(_ keys: [String], extra: Int = 0) -> [String: Double]? {
+    func cells(_ keys: [String], extra: Int = 0) -> [String: Double]? {
         guard params.count == keys.count + 3 + extra else { return nil }
         var result = [String: Double]()
         var total = 0
@@ -40,7 +40,7 @@ struct DiagnosticAudit {
         case "rlhf": votes()
         case "dpo": preferences()
         case "refusal-geometry": transitions()
-        default: nil
+        default: EvidenceMethod(rawValue: method).flatMap { evidence($0) }
         }
     }
 

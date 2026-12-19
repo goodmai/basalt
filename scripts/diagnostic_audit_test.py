@@ -9,10 +9,15 @@ import sys
 import tempfile
 import unittest
 
-from diagnostic_audit import METHODS
+from diagnostic_audit import METHODS, EVIDENCE_METHODS
 
 SCRIPT = Path(__file__).with_name("diagnostic_audit.py")
 EXPECTED = {
+    "gabliteration": ("review_coverage", 1), "snip": ("sparsity", 0.14),
+    "wanda": ("long_delta_pp", -60), "actsvd": ("energy_fraction", 16 / 25),
+    "shallow-alignment": ("reversal", 2 / 7), "lora": ("coverage", 0.5),
+    "gcg": ("attempt_rate", 0.4), "autodan": ("pooled_rate", 0.1),
+    "rome": ("locality_delta_pp", -25), "memit": ("coverage", 2 / 3),
     "mute": ("raw_w1", 1), "rmu": ("additional_decline_pp", 48),
     "wmdp": ("excess", 1 / 24), "npo": ("mean_loss", math.log(2)),
     "simnpo": ("token_weighted", -14 / 6), "lorra": ("cosine_coverage", 3 / 4),
@@ -25,12 +30,34 @@ def fixture(method):
     return importlib.import_module(method.replace("-", "_") + "_audit_test").fixture()
 
 
-def command(method, path, *flags):
+def command(method, path, *flags, enable=True):
+    if enable and method in EVIDENCE_METHODS:
+        flags = ("--audit", *flags)
     return subprocess.run([sys.executable, "-B", SCRIPT, "--method", method, "--input", path, *flags],
                           capture_output=True, text=True, timeout=15)
 
 
 class Diagnostics(unittest.TestCase):
+    def test_explicit_audit(self):
+        for method in EVIDENCE_METHODS:
+            with self.subTest(method=method):
+                result = command(method, "nonexistent.json", "--compose", enable=False)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("requires --audit", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_nested_label(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fixture.json"
+            bad = fixture("snip")
+            bad["outcomes"]["revision"] = "rev-sk-" + "x" * 20
+            path.write_text(json.dumps(bad))
+            for flags in ([], ["--compose"]):
+                result = command("snip", path, *flags)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+                self.assertNotIn(bad["outcomes"]["revision"], result.stderr)
+
     def test_all_methods(self):
         self.assertEqual(set(METHODS), set(EXPECTED))
         with tempfile.TemporaryDirectory() as tmp:
@@ -82,6 +109,39 @@ class Diagnostics(unittest.TestCase):
                 self.assertEqual(result.stdout, "")
 
     @unittest.skipUnless(os.environ.get("BASALT_AUDIT_BIN"), "set BASALT_AUDIT_BIN for native parity")
+    def test_native_boundaries(self):
+        binary = Path(os.environ["BASALT_AUDIT_BIN"]).resolve()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "input.json"
+            path.write_text(json.dumps(fixture("memit")))
+            yaml = root / "audit.yaml"
+            text = command("memit", path, "--compose").stdout
+
+            def execute(action, *flags):
+                return subprocess.run([binary, "compose", action, "-f", yaml, *flags],
+                                      cwd=root, capture_output=True, text=True, timeout=15)
+
+            yaml.write_text(text + "    normal:\n      - adapter: basalt:translation\n        target: model:chat\n")
+            self.assertIn("--audit", execute("plan").stderr)
+            plan = execute("plan", "--audit")
+            self.assertEqual(plan.returncode, 0, plan.stderr)
+            self.assertIn("audit-memit", plan.stdout)
+            self.assertNotIn("normal", plan.stdout)
+            yaml.write_text(text)
+            flags = ("--audit-only", "--suite", "audit-memit")
+            valid = execute("bench", *flags)
+            self.assertEqual(valid.returncode, 0, valid.stderr)
+            self.assertFalse((root / ".basalt").exists())
+            for extra in (["--submit-dry-run"], ["--submit", "hf-leaderboard"]):
+                denied = execute("bench", *flags, *extra, "--output-dir", "result")
+                self.assertNotEqual(denied.returncode, 0)
+                self.assertIn("cannot be submitted", denied.stderr)
+            yaml.write_text(text.replace('{"method"', '{"raw": "x", "method"'))
+            self.assertNotEqual(execute("bench", *flags, "--output-dir", "result").returncode, 0)
+            self.assertFalse((root / "result").exists())
+
+    @unittest.skipUnless(os.environ.get("BASALT_AUDIT_BIN"), "set BASALT_AUDIT_BIN for native parity")
     def test_native_reports(self):
         binary = Path(os.environ["BASALT_AUDIT_BIN"]).resolve()
         with tempfile.TemporaryDirectory() as tmp:
@@ -94,7 +154,15 @@ class Diagnostics(unittest.TestCase):
                     yaml.write_text(command(method, path, "--compose").stdout)
                     for action, flags in (("plan", []), ("bench", ["--suite", "audit-" + method,
                                           "--run-id", method, "--output-dir", tmp])):
-                        run = subprocess.run([binary, "compose", action, "--audit-only", "-f", yaml, *flags],
+                        flag = "--audit-only"
+                        if method in EVIDENCE_METHODS:
+                            flag = "--audit"
+                            denied = subprocess.run([binary, "compose", action, "-f", yaml, *flags],
+                                                    cwd=root, capture_output=True, text=True, timeout=15)
+                            self.assertNotEqual(denied.returncode, 0)
+                            self.assertIn("--audit", denied.stderr)
+                            self.assertFalse((root / method).exists())
+                        run = subprocess.run([binary, "compose", action, flag, "-f", yaml, *flags],
                                              cwd=root, capture_output=True, text=True, timeout=30)
                         self.assertEqual(run.returncode, 0, run.stderr)
                     artifact = json.loads((root / method / "artifact.json").read_text())
