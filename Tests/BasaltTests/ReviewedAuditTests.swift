@@ -17,9 +17,15 @@ struct ReviewedAuditTests {
 
     static func metrics(_ method: String, data: Data) throws -> [String: Double] {
         let report = try AuditRecords.report(method: method, data: data, compose: false)
-        let object = try #require(JSONSerialization.jsonObject(with: Data(report.utf8)) as? Record)
-        #expect(object["conformance_status"] as? String == "report-only")
-        let direct = try #require(object["metrics"] as? [String: Double])
+        struct Report: Decodable {
+            let conformanceStatus: String
+            let metrics: [String: Double]
+        }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let object = try decoder.decode(Report.self, from: Data(report.utf8))
+        #expect(object.conformanceStatus == "report-only")
+        let direct = object.metrics
         let yaml = try AuditRecords.report(method: method, data: data, compose: true)
         let file = try ComposeFile.parse(yaml, file: "review.yaml")
         let suite = try #require(file.benchmarks?.suites["audit-\(method)"])
