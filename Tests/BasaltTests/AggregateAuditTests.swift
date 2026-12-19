@@ -45,6 +45,24 @@ struct AggregateAuditTests {
     }
 
     @Test
+    func reportNeverCertifiesModel() throws {
+        let spec = try ComposeFile.parse(Self.yaml, file: "audit.yaml")
+        let suite = try #require(spec.benchmarks?.suites["audit-anomaly"])
+        let request = BenchmarkSuiteRunRequest(
+            spec: spec, composeYAML: Self.yaml, suiteName: "audit-anomaly",
+            endpoint: .mock { _ in throw BenchmarkError.invalidResponse("unexpected network request") }
+        )
+        let sample = BenchmarkSampleRecord(id: "test", adapter: AggregateAudit.adapter, score: 1)
+        let artifact = BenchmarkRunner().buildArtifact(
+            request: request, suite: suite, defaults: BenchmarkDefaultsSpec(),
+            summary: .init(samples: [sample], metrics: [:], gates: [], extraCost: 0, wallSeconds: 0, lockHeld: false)
+        )
+        #expect(!artifact.scorecard.passed)
+        #expect(artifact.scorecard.conformanceStatus == "report-only")
+        #expect(artifact.scorecard.metrics["pass_rate"] == nil)
+    }
+
+    @Test
     func standaloneExportRejected() {
         var artifact = SubmissionTestFixture.makeArtifact()
         artifact.manifest.adapters = [AggregateAudit.adapter]

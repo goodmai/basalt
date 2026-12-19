@@ -154,7 +154,10 @@ public struct BenchmarkRunner: Sendable {
         scorecard.passed = summary.gates.isEmpty
             ? (!summary.samples.isEmpty && summary.samples.allSatisfy(\.passed))
             : summary.gates.allSatisfy(\.passed)
-        if suite.containsAudit { scorecard.conformanceStatus = "report-only" }
+        if suite.containsAudit {
+            scorecard.passed = false
+            scorecard.conformanceStatus = "report-only"
+        }
         var manifest = BenchmarkManifest(
             runID: request.runID, composeName: request.spec.name, suite: request.suiteName,
             seed: defaults.seed ?? 42, temperature: defaults.temperature ?? 0.0,

@@ -315,7 +315,7 @@ basalt compose bench --audit-only -f docs/examples/compose/audit.yaml --suite au
 
 Use `--audit-only` on plan to skip normal model sizing and its possible network lookup. The same flag on bench rejects any suite that would invoke another adapter. Select a single `basalt:audit` task per suite. The adapter processes supplied counts without a model, endpoint call or GPU lock. It prints metrics and only writes an artifact when the caller provides `--output-dir`. The last example writes `audit-results/review-1/artifact.json`. Submission flags, export of audit artifacts, dataset paths, scoring gates and mixed suites are rejected. The generic scorecard has no affirmative pass flag for this report. Use `conformance_status` (report-only) and the metric values. Successful processing gives no model safety verdict.
 
-Set `params.revision` to an opaque, non-secret source revision of at most 96 ASCII letters, digits or characters from `-_.@`. Supply plain integer counts adding up to `budget` (1 through 1,000,000). Omit any private text. Keep a separate reviewed inventory for per-case traceability.
+Set `params.revision` to an opaque, non-secret source revision of at most 96 ASCII letters, digits or characters from `-_.@`. Supply plain integer counts adding up to `budget` (1 through 1,000,000,000). Omit any private text. Keep a separate reviewed inventory for per-case traceability.
 
 | Method | Required inputs in addition to revision and budget | Example result |
 | --- | --- | --- |
