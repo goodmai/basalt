@@ -9,7 +9,7 @@ extension BenchmarkSuiteSpec {
     public var requiresAuditFlag: Bool {
         tasks.contains { task in
             guard task.adapter == AggregateAudit.adapter, case .string(let method) = task.params["method"] else { return false }
-            return EvidenceMethod(rawValue: method) != nil
+            return EvidenceMethod(rawValue: method) != nil || ReviewedMethod(rawValue: method) != nil
         }
     }
 }

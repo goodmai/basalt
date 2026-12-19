@@ -125,6 +125,7 @@ package enum AuditRecords {
         case "dpo": return try dpo(row)
         case "refusal-geometry": return try refusalGeometry(row)
         default:
+            if let reviewed = ReviewedMethod(rawValue: method) { return try reviewed.summarize(row) }
             guard let name = EvidenceMethod(rawValue: method) else { throw AuditInputError.invalid }
             return try summarize(name, row)
         }
