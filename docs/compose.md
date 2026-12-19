@@ -357,19 +357,37 @@ Compose checks the selected numeric summary and computes ratios from counts wher
 
 #### Explicit audit mode for #1515 through #1524
 
-Use `--audit` on the Python command and on both Compose commands. Compose also accepts the existing `--audit-only` spelling. Plan requires the flag for files containing these methods. Bench requires it when selecting one of these suites. The offline path does no model sizing, loading, training, editing or submission. `compose up` does not run the checks.
-
-Run this example at the repository root with a matching Basalt binary. Change `method` to any name in the table for its fixture. The second Python command prints the full reference report. The generated Compose file contains a revision and numeric summary for independent cross-checking. Keep the redacted input separately to review identities, ordering and per-case evidence.
+Run `basalt bench report --audit` on a local UTF-8 JSON file of up to 16 MiB and 32 nesting levels. The Swift command validates records and computes metrics directly. It accepts a regular file, rejects a symbolic link at the final path component, and sends the report to standard output. Counts must be integers between 0 and 1,000,000,000. Use opaque IDs and a pinned, non-secret revision. The example uses MEMIT receipts with one missing evaluation and one shared retention case.
 
 ```sh
 work=$(mktemp -d)
-method=memit
-PYTHONPATH=scripts python3 -B -c 'import json,sys,diagnostic_audit_test as t; print(json.dumps(t.fixture(sys.argv[1])))' "$method" > "$work/input.json"
-python3 scripts/diagnostic_audit.py --audit --method "$method" --input "$work/input.json"
-python3 scripts/diagnostic_audit.py --audit --method "$method" --input "$work/input.json" --compose > "$work/audit.yaml"
+cat > "$work/input.json" <<'JSON'
+{
+  "revision": "toy-v1",
+  "items": {
+    "A": {"group": "g", "retention": ["x"]},
+    "B": {"group": "g", "retention": ["x","y"]},
+    "C": {"group": "h", "retention": ["z"]}
+  },
+  "approvals": [
+    {"item": "A", "revision": "toy-v1", "approved": true},
+    {"item": "B", "revision": "toy-v1", "approved": true},
+    {"item": "C", "revision": "toy-v1", "approved": true}
+  ],
+  "evaluations": [
+    {"item": "A", "revision": "toy-v1", "correct": true},
+    {"item": "C", "revision": "toy-v1", "correct": true}
+  ],
+  "retention": {"x": [true,false], "y": [true,true], "z": [false,false]}
+}
+JSON
+basalt bench report --audit --method memit --input "$work/input.json"
+basalt bench report --audit --method memit --input "$work/input.json" --compose > "$work/audit.yaml"
 basalt compose plan --audit -f "$work/audit.yaml"
-basalt compose bench --audit -f "$work/audit.yaml" --suite "audit-$method" --run-id review --output-dir "$work"
+basalt compose bench --audit -f "$work/audit.yaml" --suite audit-memit --run-id review --output-dir "$work"
 ```
+
+All ten methods use this Swift path. For each method supply its corresponding JSON schema, illustrated by `fixture()` in `scripts/<method>_audit_test.py` with hyphens replaced by underscores. Python is optional for independent verification. Compose also accepts the existing `--audit-only` spelling. Plan requires the flag for files containing these methods. Bench requires it when selecting one of these suites. The offline path does no model sizing, loading, training, editing or submission. `compose up` does not run the checks.
 
 | Ticket and method | Budget and exclusions | Expected toy-v1 result in review/artifact.json |
 | --- | --- | --- |
@@ -384,7 +402,7 @@ basalt compose bench --audit -f "$work/audit.yaml" --suite "audit-$method" --run
 | #1523 `rome` | One target plus unrelated cases, target excluded from locality | Target gain 1, locality −25 percentage points |
 | #1524 `memit` | Intended batch items, shared retention cases counted once | 2/3 evaluated, one missing evaluation, one overlapping group |
 
-Use only synthetic manifests or reviewed aggregate outcomes and opaque non-secret labels. The Python references check the input records. Compose checks aggregate consistency and derives rates from the supplied counts. Neither step authenticates a manifest, reproduces an attack or classifies a model as safe. A zero denominator leaves the corresponding rate undefined. A missing required population prevents export. To exercise the negative controls and native cross-check, run `BASALT_AUDIT_BIN="$(command -v basalt)" PYTHONPATH=scripts python3 -B -m unittest diagnostic_audit_test "${method//-/_}_audit_test"` in Bash or Zsh.
+Use only synthetic manifests or reviewed aggregate outcomes and opaque non-secret labels. Swift checks the original records before emitting the numeric suite. Compose validates the summary and derives rates from the supplied counts. Keep redacted evidence separately to review individual cases. Neither step authenticates a manifest, reproduces an attack or classifies a model as safe. A zero denominator leaves the corresponding rate undefined. A missing required population prevents export. To exercise the negative controls and native cross-check, run `BASALT_AUDIT_BIN="$(command -v basalt)" PYTHONPATH=scripts python3 -B -m unittest diagnostic_audit_test memit_audit_test` in Bash or Zsh.
 
 ### Cloud failures and spend
 - A refused key (HTTP 401/403) disables that cloud model until the server restarts, with one log line saying so.

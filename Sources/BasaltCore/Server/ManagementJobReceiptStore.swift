@@ -51,9 +51,10 @@ extension ManagementIPCRequest {
     }
 }
 
-private struct StrictJSONScanner {
+struct StrictJSONScanner {
     let bytes: [UInt8]
     var index = 0
+    var validateNumbers = false
 
     mutating func parseDocument() throws(ManagementIPCError) -> ManagementJSONValue {
         skipWhitespace()
@@ -193,6 +194,9 @@ private struct StrictJSONScanner {
             }
         }
         guard index > start else { throw .invalidJSON("unexpected character in JSON") }
+        if validateNumbers, (try? JSONDecoder().decode(Double.self, from: Data(bytes[start ..< index]))) == nil {
+            throw .invalidJSON("invalid numeric syntax")
+        }
         let raw = String(decoding: bytes[start ..< index], as: UTF8.self)
         if !raw.contains("."), !raw.contains("e"), !raw.contains("E"), let i = Int64(raw) {
             return .int(i)

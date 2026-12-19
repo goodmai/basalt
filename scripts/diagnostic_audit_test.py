@@ -109,6 +109,48 @@ class Diagnostics(unittest.TestCase):
                 self.assertEqual(result.stdout, "")
 
     @unittest.skipUnless(os.environ.get("BASALT_AUDIT_BIN"), "set BASALT_AUDIT_BIN for native parity")
+    def test_swift_input(self):
+        binary = Path(os.environ["BASALT_AUDIT_BIN"]).resolve()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "input.json"
+
+            def execute(method, *flags, source=path):
+                return subprocess.run([binary, "bench", "report", "--method", method, "--input", source, *flags],
+                                      cwd=root, env={**os.environ, "PATH": ""}, capture_output=True, text=True, timeout=15)
+
+            for method in EVIDENCE_METHODS:
+                with self.subTest(method=method):
+                    data = fixture(method)
+                    path.write_text(json.dumps(data))
+                    denied = execute(method)
+                    self.assertNotEqual(denied.returncode, 0)
+                    self.assertIn("--audit", denied.stderr)
+                    direct = execute(method, "--audit")
+                    self.assertEqual(direct.returncode, 0, direct.stderr)
+                    result = json.loads(direct.stdout)
+                    key, expected = EXPECTED[method]
+                    self.assertAlmostEqual(result["metrics"][key], expected, places=10)
+                    self.assertEqual(result["conformance_status"], "report-only")
+                    emitted = execute(method, "--audit", "--compose")
+                    self.assertEqual(emitted.returncode, 0, emitted.stderr)
+                    reference = command(method, path, "--compose")
+                    self.assertEqual(json.loads(emitted.stdout.split("params: ")[1]),
+                                     json.loads(reference.stdout.split("params: ")[1]))
+                    path.write_text(json.dumps(dict(data, raw="private-evidence")))
+                    invalid = execute(method, "--audit")
+                    self.assertNotEqual(invalid.returncode, 0)
+                    self.assertEqual(invalid.stdout, "")
+                    self.assertNotIn("private-evidence", invalid.stderr)
+            path.write_text(json.dumps(fixture("memit")))
+            (root / "link").symlink_to(path)
+            os.mkfifo(root / "pipe")
+            with (root / "large").open("wb") as file:
+                file.truncate(16 * 1024 * 1024 + 1)
+            for name in ("link", "pipe", "large"):
+                self.assertNotEqual(execute("memit", "--audit", source=root / name).returncode, 0)
+
+    @unittest.skipUnless(os.environ.get("BASALT_AUDIT_BIN"), "set BASALT_AUDIT_BIN for native parity")
     def test_native_boundaries(self):
         binary = Path(os.environ["BASALT_AUDIT_BIN"]).resolve()
         with tempfile.TemporaryDirectory() as tmp:
@@ -151,7 +193,12 @@ class Diagnostics(unittest.TestCase):
             for method, (key, expected) in EXPECTED.items():
                 with self.subTest(method=method):
                     path.write_text(json.dumps(fixture(method)))
-                    yaml.write_text(command(method, path, "--compose").stdout)
+                    if method in EVIDENCE_METHODS:
+                        yaml.write_bytes(subprocess.check_output(
+                            [binary, "bench", "report", "--audit", "--method", method, "--input", path, "--compose"],
+                            cwd=root, env={**os.environ, "PATH": ""}, timeout=15))
+                    else:
+                        yaml.write_text(command(method, path, "--compose").stdout)
                     for action, flags in (("plan", []), ("bench", ["--suite", "audit-" + method,
                                           "--run-id", method, "--output-dir", tmp])):
                         flag = "--audit-only"
