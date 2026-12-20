@@ -482,7 +482,9 @@ extension PHOTONWeaverTests {
         #expect(completed.chunkCompleted == true)
         #expect(completed.nextPendingToken != nil)
     }
+}
 
+extension PHOTONWeaverTests {
     @Test("PHOTON Weaver rejects out-of-range token IDs and mismatched marginal logits without mutating caches")
     func weaverRejectsInvalidTokenIDsAndVocabMismatch() throws {
         let base = try #require(try TinyModel.make(.photon) as? PHOTONModel)
