@@ -135,7 +135,11 @@ extension PHOTONLevel0DFlashAndUltraFastTests {
         )
         #expect(specNormal.tokens == expected)
         #expect(specForcedMismatch.tokens == expected)
-        #expect(specForcedMismatch.trimmedTotal > 0)
+        if chunkFactor0 > 2 {
+            #expect(specForcedMismatch.trimmedTotal > 0)
+        } else {
+            #expect(specForcedMismatch.trimmedTotal == 0)
+        }
 
         let caches = model.resolveLevelCaches(try model.newCache(parameters: nil))
         _ = model.forward(MLXArray(prompt.map(Int32.init)).reshaped(1, prompt.count), cache: caches, mode: mode)
@@ -155,7 +159,7 @@ extension PHOTONLevel0DFlashAndUltraFastTests {
         )
         #expect(intraRes.chunkCompleted == false)
         #expect(intraRes.acceptedDraftCount == 0)
-        #expect(intraRes.trimmedKVPositions == chunkFactor0 - 1)
+        #expect(intraRes.trimmedKVPositions == max(0, chunkFactor0 - 2))
         #expect(caches[1].encoderKVPositions == l1EncBefore)
         #expect(caches[1].decoderWindowPositions == l1DecBefore)
         #expect(caches[1].bufferedEncoderCount == l1EncBufBefore)
@@ -204,6 +208,7 @@ extension PHOTONLevel0DFlashAndUltraFastTests {
             completeBoundary: false
         )
         #expect(acceptRes.acceptedDraftCount == 3)
+        #expect(acceptRes.trimmedKVPositions == 0)
         #expect(acceptRes.emittedTokens == fixture.perfectDrafts)
 
         let rejectCaches = model.resolveLevelCaches(try model.newCache(parameters: nil))
@@ -226,7 +231,7 @@ extension PHOTONLevel0DFlashAndUltraFastTests {
             completeBoundary: false
         )
         #expect(rejectRes.acceptedDraftCount == 0)
-        #expect(rejectRes.trimmedKVPositions == 3)
+        #expect(rejectRes.trimmedKVPositions == 2)
         #expect(rejectCaches[0].decoderWindowPositions == savedKV + 1)
         #expect(rejectRes.emittedTokens.count == 1)
         #expect(rejectRes.emittedTokens[0] != badDraft)
@@ -351,8 +356,136 @@ extension PHOTONLevel0DFlashAndUltraFastTests {
             completeBoundary: true
         )
         #expect(res.acceptedDraftCount == 4)
+        #expect(res.trimmedKVPositions == 0)
         #expect(res.emittedTokens == Array(expected[0 ..< 4]))
         #expect(res.chunkCompleted == true)
         #expect(res.nextPendingToken == expected[4])
+    }
+
+    @Test("PHOTONLevel0DFlashConfig decodes snake_case and nested dflash_l0 Gemma-4 16x config.json")
+    func dflashConfigSnakeCaseAndNestedDecode() throws {
+        let gemma16xJSON = """
+        {
+          "dflash_l0": {
+            "hidden_dim": 3840,
+            "chunk_factor": 4,
+            "num_layers": 2,
+            "num_heads": 16,
+            "num_kv_heads": 8,
+            "head_dim": 256,
+            "intermediate_dim": 7680,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10000.0,
+            "qk_norm": true,
+            "use_gelu_tanh": true
+          }
+        }
+        """
+        let decoded = try PHOTONLevel0DFlashConfig.decode(from: Data(gemma16xJSON.utf8)).validated()
+        #expect(decoded.hiddenDim == 3840)
+        #expect(decoded.headDim == 256)
+        #expect(decoded.numHeads == 16)
+        #expect(decoded.numKVHeads == 8)
+        #expect(decoded.intermediateDim == 7680)
+        #expect(decoded.qkNorm == true)
+        #expect(decoded.useGeluTanh == true)
+        let roundTrip = try JSONDecoder().decode(PHOTONLevel0DFlashConfig.self, from: try JSONEncoder().encode(decoded))
+        #expect(roundTrip == decoded)
+    }
+}
+
+extension PHOTONLevel0DFlashAndUltraFastTests {
+    @Test("PHOTONLevel0DFlashDrafter round-trips dense and 4-bit quantized photon_l0_draft safetensors sidecars")
+    func dflashSafetensorsSidecarRoundTrip() throws {
+        let base = try #require(try TinyModel.make(.photon) as? PHOTONModel)
+        let model = Self.makeDFlash4Variant(from: base, chunkFactors: [4, 2], mode: .hierGen)
+        let config = PHOTONLevel0DFlashConfig(photonConfig: model.configuration, numLayers: 2)
+        let drafter = PHOTONLevel0DFlashDrafter(config)
+        let latent = MLXRandom.normal([1, 1, config.hiddenDim]) * 0.2
+        let prefix = MLXArray([Int32(3)]).reshaped(1, 1)
+        let expectedLogits = drafter.draftLogits(model: model, activeLatent: latent, prefixTokens: prefix, draftCount: 3)
+        eval(expectedLogits)
+
+        let rootDir = FileManager.default.temporaryDirectory.appending(component: "photon-dflash-sidecar-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: rootDir) }
+        let sidecarDir = rootDir.appending(component: "photon_l0_draft")
+        try FileManager.default.createDirectory(at: sidecarDir, withIntermediateDirectories: true)
+        try JSONEncoder().encode(config).write(to: sidecarDir.appending(component: "config.json"))
+        let weights = Dictionary(
+            drafter.parameters().flattened().map { ("dflash_l0.\($0)", $1) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        try MLX.save(arrays: weights, metadata: ["format": "mlx"], url: sidecarDir.appending(component: "model.safetensors"))
+
+        let reloaded = try #require(try PHOTONLevel0DFlashDrafter.loadSidecar(in: rootDir))
+        let reloadedLogits = reloaded.draftLogits(model: model, activeLatent: latent, prefixTokens: prefix, draftCount: 3)
+        eval(reloadedLogits)
+        #expect(MLX.max(MLX.abs(expectedLogits.asType(.float32) - reloadedLogits.asType(.float32))).item(Float.self) < 1e-5)
+
+        let qDrafter = PHOTONLevel0DFlashDrafter(config)
+        MLXNN.quantize(model: qDrafter, groupSize: 32, bits: 4)
+        let qLogits = qDrafter.draftLogits(model: model, activeLatent: latent, prefixTokens: prefix, draftCount: 3)
+        eval(qLogits)
+        let qDir = rootDir.appending(component: "q4_sidecar")
+        try FileManager.default.createDirectory(at: qDir, withIntermediateDirectories: true)
+        try JSONEncoder().encode(config).write(to: qDir.appending(component: "config.json"))
+        let qWeights = Dictionary(qDrafter.parameters().flattened(), uniquingKeysWith: { _, latest in latest })
+        try MLX.save(arrays: qWeights, metadata: ["format": "mlx"], url: qDir.appending(component: "model.safetensors"))
+        let qReloaded = try PHOTONLevel0DFlashDrafter.load(from: qDir)
+        let qReloadedLogits = qReloaded.draftLogits(model: model, activeLatent: latent, prefixTokens: prefix, draftCount: 3)
+        eval(qReloadedLogits)
+        #expect(MLX.max(MLX.abs(qLogits.asType(.float32) - qReloadedLogits.asType(.float32))).item(Float.self) < 1e-5)
+    }
+
+    @Test("Partial mismatch rewind keeps L0 KV, lastDecoderOutput, and stochastic draftChunkSampled consistent across split chunks")
+    func partialMismatchAndMidChunkConsistency() throws {
+        let base = try #require(try TinyModel.make(.photon) as? PHOTONModel)
+        let model = Self.makeDFlash4Variant(from: base, chunkFactors: [4, 2], mode: .hierGen)
+        let drafter = PHOTONLevel0DFlashDrafter(photonConfig: model.configuration, numLayers: 2)
+        let prompt = [1, 2, 3, 4, 5, 6, 7, 8]
+        let expected = try Self.sequentialGreedyStepTokens(model: model, prompt: prompt, count: 6, mode: .hierGen)
+
+        let caches = model.resolveLevelCaches(try model.newCache(parameters: nil))
+        _ = model.forward(MLXArray(prompt.map(Int32.init)).reshaped(1, prompt.count), cache: caches, mode: .hierGen)
+        let savedKV = caches[0].decoderWindowPositions
+        let badAtTwo = (expected[2] + 5) % model.vocabularySize
+        let part1 = model.verifyDFlash4Chunk(
+            anchorToken: expected[0],
+            draftTokens: [expected[1], badAtTwo, expected[3]],
+            caches: caches,
+            mode: .hierGen,
+            sampling: .greedy,
+            completeBoundary: true
+        )
+        #expect(part1.acceptedDraftCount == 1)
+        #expect(part1.emittedTokens == [expected[1], expected[2]])
+        #expect(part1.nextPendingToken == expected[2])
+        #expect(part1.trimmedKVPositions == 1)
+        #expect(caches[0].decoderWindowPositions == savedKV + 2)
+        #expect(caches[0].offset == prompt.count + 2)
+
+        let part2 = model.verifyDFlash4Chunk(
+            anchorToken: nil,
+            draftTokens: [expected[2], expected[3]],
+            caches: caches,
+            mode: .hierGen,
+            sampling: .greedy,
+            completeBoundary: true
+        )
+        #expect(part2.acceptedDraftCount == 2)
+        #expect(part2.chunkCompleted == true)
+        #expect(part2.emittedTokens == [expected[2], expected[3]])
+        #expect(part2.nextPendingToken == expected[4])
+
+        let sampled = drafter.draftChunkSampled(
+            model: model,
+            activeLatent: try #require(caches[0].activeLatent),
+            prefixTokens: [expected[4]],
+            draftCount: 3,
+            temperature: 0.7,
+            uniforms: [0.15, 0.55, 0.85]
+        )
+        #expect(sampled.tokens.count == 3)
+        #expect(sampled.tokens.allSatisfy { $0 >= 0 && $0 < model.vocabularySize })
     }
 }

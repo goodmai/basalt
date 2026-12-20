@@ -147,7 +147,8 @@ public struct PVMACaQProtectedBridgeSpec: Codable, Sendable, Equatable, Hashable
         let lower = key.lowercased()
         let staticProtectedFragments = [
             "embed", "lm_head", "engram",
-            "chunker", "converter", "start_latent", "l0_bridge", "l1_bridge",
+            "chunker", "converter", "start_latent", "bos_latent", "l0_bridge", "l1_bridge",
+            "sparse_copy_bypass", "gate_alpha", "sink_logit", "layer_scalar", "hc_trunk",
             "router", "e_loop", "loop_adaln", "adaln", "loop_gate",
             "stable_stop", "block_attn_res", "attn_res", "attnres", "norm"
         ]

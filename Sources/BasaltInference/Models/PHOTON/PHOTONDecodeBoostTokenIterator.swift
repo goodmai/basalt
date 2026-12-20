@@ -2,6 +2,7 @@ import BasaltCore
 import Foundation
 import MLX
 import MLXLMCommon
+import MLXNN
 
 package struct PHOTONDecodeBoostTokenIterator: TokenIteratorProtocol {
     package var evaluatedModel: (any LanguageModel)? { model }
@@ -14,25 +15,37 @@ package struct PHOTONDecodeBoostTokenIterator: TokenIteratorProtocol {
     package let maxTokens: Int?
     package var tokenCount = 0
     package var promptPrefillTime: TimeInterval = 0
+    package private(set) var fusedTop2Calls = 0
 
     private let useShortlist: Bool
+    private let useFusedTop2: Bool
+    private let fusedTop2Bucket: LAMQVocabBucket?
     private let parallelMode: PHOTONParallelL0Mode
     private let isPlainGreedy: Bool
     private let decodingMode: PHOTONDecodingMode
+    private let startParallelChunks: Int
+    private let startParallelDrafted: Int
+    private let startParallelAccepted: Int
+    private let startParallelVerifyPasses: Int
     private var pendingTokenArray: MLXArray?
     private var queuedTokens: [Int] = []
     private var queuedIndex = 0
     private var finished = false
 
     package var speculativeDecodingTelemetry: SpeculativeDecodingTelemetry? {
-        guard let runtime = model.decodeBoostRuntime, runtime.parallelChunksAttempted > 0 else { return nil }
+        guard let runtime = model.decodeBoostRuntime else { return nil }
+        let rounds = runtime.parallelChunksAttempted - startParallelChunks
+        guard rounds > 0 else { return nil }
+        let drafted = Swift.max(0, runtime.parallelDraftedTokens - startParallelDrafted)
+        let accepted = Swift.max(0, runtime.parallelAcceptedTokens - startParallelAccepted)
+        let verifyPasses = Swift.max(0, runtime.parallelVerifyPasses - startParallelVerifyPasses)
         return SpeculativeDecodingTelemetry(
-            roundCount: runtime.parallelChunksAttempted,
-            draftTokenCount: runtime.parallelDraftedTokens,
-            acceptedDraftTokenCount: runtime.parallelAcceptedTokens,
-            targetModelCallCount: runtime.parallelChunksAttempted + runtime.parallelVerifyPasses,
+            roundCount: rounds,
+            draftTokenCount: drafted,
+            acceptedDraftTokenCount: accepted,
+            targetModelCallCount: rounds + verifyPasses,
             draftModelCallCount: 0,
-            targetVerifiedTokenCount: runtime.parallelAcceptedTokens,
+            targetVerifiedTokenCount: accepted,
             emittedTokenCount: tokenCount
         )
     }
@@ -42,7 +55,7 @@ package struct PHOTONDecodeBoostTokenIterator: TokenIteratorProtocol {
         model: PHOTONModel,
         cache: [any KVCache]? = nil,
         parameters: GenerateParameters,
-        components: GenerationComponents = .init(),
+        components: GenerationComponents = GenerationComponents(),
         forwardProbe: (any ForwardProbe)? = nil
     ) throws {
         try components.validate(parameters: parameters)
@@ -63,7 +76,14 @@ package struct PHOTONDecodeBoostTokenIterator: TokenIteratorProtocol {
     ) throws {
         let rawCache = try cache ?? model.newCache(parameters: nil)
         let typedCaches = model.resolveLevelCaches(rawCache)
-        let promptIDs = input.text.tokens.reshaped(-1).asArray(Int32.self).map(Int.init)
+        let promptIDs = input.text.tokens.reshaped(-1).asArray(Int32.self).map { Int($0) }
+        let runtime = model.decodeBoostRuntime
+        let plainGreedy = decoding.processor == nil && decoding.sampler is ArgMaxSampler
+        let shortlistActive = runtime?.prepareRequest(
+            promptTokens: promptIDs,
+            hasLogitProcessor: decoding.processor != nil
+        ) ?? false
+        let fusedRequested = runtime?.options.useFusedTop2Argmax ?? false
         self.model = model
         self.cache = typedCaches
         self.levelCaches = typedCaches
@@ -72,12 +92,17 @@ package struct PHOTONDecodeBoostTokenIterator: TokenIteratorProtocol {
         self.sampler = decoding.sampler
         self.maxTokens = decoding.maxTokens
         self.decodingMode = state?[PHOTONModel.decodingModeStateKey] ?? model.configuration.decodingMode
-        self.isPlainGreedy = decoding.processor == nil && decoding.sampler is ArgMaxSampler
-        self.parallelMode = model.decodeBoostRuntime?.options.parallelL0 ?? .off
-        self.useShortlist = model.decodeBoostRuntime?.prepareRequest(
-            promptTokens: promptIDs,
-            hasLogitProcessor: decoding.processor != nil
-        ) ?? false
+        self.isPlainGreedy = plainGreedy
+        self.parallelMode = runtime?.options.parallelL0 ?? .off
+        self.useShortlist = shortlistActive
+        self.useFusedTop2 = fusedRequested
+        self.fusedTop2Bucket = (plainGreedy && fusedRequested)
+            ? Self.resolveFusedTop2Bucket(model: model, useShortlist: shortlistActive)
+            : nil
+        self.startParallelChunks = runtime?.parallelChunksAttempted ?? 0
+        self.startParallelDrafted = runtime?.parallelDraftedTokens ?? 0
+        self.startParallelAccepted = runtime?.parallelAcceptedTokens ?? 0
+        self.startParallelVerifyPasses = runtime?.parallelVerifyPasses ?? 0
 
         let started = ContinuousClock.now
         try preparePrompt(input: input, prefill: decoding.prefill)
@@ -145,6 +170,19 @@ extension PHOTONDecodeBoostTokenIterator {
     }
 
     private mutating func sampleStepTokenArray(hidden: MLXArray) -> MLXArray {
+        if isPlainGreedy,
+           useFusedTop2,
+           let bucket = fusedTop2Bucket
+        {
+            let lastHidden = hidden.ndim == 3 && hidden.dim(1) > 1
+                ? hidden[0..., (hidden.dim(1) - 1) ..< hidden.dim(1), 0...]
+                : hidden
+            if LAMQFusedTop2ArgmaxKernel.isEligible(x: lastHidden, buckets: [bucket]) {
+                fusedTop2Calls += 1
+                let top2 = LAMQFusedTop2ArgmaxKernel.top2(lastHidden, buckets: [bucket], useMetal: true)
+                return top2.top1Id.reshaped(1).asType(.int32)
+            }
+        }
         let logits = model.projectBoostedLogits(hidden, useShortlist: useShortlist)
         let last = logits[0..., -1, 0...]
         let processed = processor?.process(logits: last) ?? last
@@ -155,10 +193,13 @@ extension PHOTONDecodeBoostTokenIterator {
     }
 
     private mutating func emitAndAdvance(_ currentArray: MLXArray) -> Int {
-        let chunkSize = model.configuration.chunkFactors[0]
-        let atChunkStart = (levelCaches.first?.offset ?? 0) % chunkSize == 0
-        if chunkSize >= 2 && atChunkStart {
-            if parallelMode == .verify && isPlainGreedy {
+        let chunkSize = Swift.max(1, model.configuration.chunkFactors.first ?? 1)
+        let remainingBudget = maxTokens.map { $0 - tokenCount } ?? chunkSize
+        let atChunkStart = chunkSize >= 2
+            && remainingBudget >= (chunkSize - 1)
+            && (levelCaches.first.map { $0.offset % chunkSize == 0 } ?? false)
+        if atChunkStart && isPlainGreedy {
+            if parallelMode == .verify {
                 let emittedToken = Int(currentArray.item(Int32.self))
                 let result = model.decodeParallelL0ChunkVerify(
                     token0: emittedToken, caches: levelCaches, mode: decodingMode, useShortlist: useShortlist
@@ -168,7 +209,7 @@ extension PHOTONDecodeBoostTokenIterator {
                 pendingTokenArray = MLXArray([Int32(result.nextPendingToken)])
                 return emittedToken
             }
-            if parallelMode == .direct && processor == nil {
+            if parallelMode == .direct {
                 let emittedToken = Int(currentArray.item(Int32.self))
                 let result = model.decodeParallelL0ChunkDirect(
                     token0: emittedToken, caches: levelCaches, mode: decodingMode, useShortlist: useShortlist
@@ -188,5 +229,17 @@ extension PHOTONDecodeBoostTokenIterator {
         asyncEval(nextArray)
         pendingTokenArray = nextArray
         return Int(currentArray.item(Int32.self))
+    }
+
+    private static func resolveFusedTop2Bucket(model: PHOTONModel, useShortlist: Bool) -> LAMQVocabBucket? {
+        if useShortlist, let shortlist = model.decodeBoostRuntime?.shortlist {
+            let rowIDs = shortlist.isFullVocabulary ? nil : shortlist.shortlistToGlobalArray.asType(.uint32)
+            return PHOTONUltraFastEvaluator.buildAffineVocabBucket(
+                model: model,
+                head: shortlist.draftHead,
+                rowIDs: rowIDs
+            )
+        }
+        return PHOTONUltraFastEvaluator.buildAffineVocabBucket(model: model, head: nil, rowIDs: nil)
     }
 }

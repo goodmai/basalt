@@ -99,14 +99,19 @@ extension PHOTONModel {
             return handleEmptyAnchoredDraft(anchor: anchor, options: options)
         }
         let savedKV = options.caches[0].decoderWindowPositions
-        let decOut = runLevel0DecoderBatch(tokens: [anchor] + verifyDrafts, cache: options.caches[0])
-        let targetLogits = projectLogits(decOut[0..., ..<verifyDrafts.count, 0...])
+        let hitsBoundary = verifyDrafts.count == maxDrafts
+        let decoderTokens = hitsBoundary
+            ? ([anchor] + Array(verifyDrafts.dropLast()))
+            : ([anchor] + verifyDrafts)
+        let decOut = runLevel0DecoderBatch(tokens: decoderTokens, cache: options.caches[0])
+        let targetHidden = hitsBoundary ? decOut : decOut[0..., ..<verifyDrafts.count, 0...]
+        let targetLogits = projectLogits(targetHidden)
         let outcome = evaluateDFlash4Acceptances(
             draftTokens: verifyDrafts,
             targetLogits: targetLogits,
             sampling: options.sampling
         )
-        let reachedChunkEnd = outcome.acceptedCount == verifyDrafts.count && verifyDrafts.count == maxDrafts
+        let reachedChunkEnd = outcome.acceptedCount == verifyDrafts.count && hitsBoundary
         let decoderKept = reachedChunkEnd ? maxDrafts : (1 + outcome.acceptedCount)
         let trimmed = rewindLevel0AfterVerify(
             savedKV: savedKV,
@@ -114,7 +119,11 @@ extension PHOTONModel {
             caches: options.caches,
             mode: options.mode
         )
-        let tailHidden = decOut[0..., verifyDrafts.count ..< (verifyDrafts.count + 1), 0...]
+        if !reachedChunkEnd, decoderKept > 0, decoderKept <= decOut.dim(1) {
+            options.caches[0].lastDecoderOutput = decOut[0..., (decoderKept - 1) ..< decoderKept, 0...]
+        }
+        let tailIndex = decOut.dim(1) - 1
+        let tailHidden = decOut[0..., tailIndex ..< (tailIndex + 1), 0...]
         return finalizeDFlash4Result(DFlash4FinalizeContext(
             verifyDrafts: verifyDrafts,
             outcome: outcome,
@@ -171,18 +180,23 @@ extension PHOTONModel {
         let savedKV = options.caches[0].decoderWindowPositions
         let boundaryHidden = options.caches[0].lastDecoderOutput
             ?? MLXArray.zeros([1, 1, configuration.hiddenDim], dtype: embedDType)
-        let decOut = runLevel0DecoderBatch(tokens: verifyDrafts, cache: options.caches[0])
-        let verifyHidden = verifyDrafts.count > 1
-            ? concatenated([boundaryHidden, decOut[0..., ..<(verifyDrafts.count - 1), 0...]], axis: 1)
-            : boundaryHidden
-        let targetLogits = projectLogits(verifyHidden)
+        let hitsBoundary = verifyDrafts.count == options.remainingCapacity
+        let decoderTokens = hitsBoundary ? Array(verifyDrafts.dropLast()) : verifyDrafts
+        let decOut: MLXArray? = decoderTokens.isEmpty
+            ? nil
+            : runLevel0DecoderBatch(tokens: decoderTokens, cache: options.caches[0])
+        let (verifyHidden, tailHidden) = unanchoredHiddenSlices(
+            boundaryHidden: boundaryHidden,
+            decOut: decOut,
+            draftCount: verifyDrafts.count,
+            hitsBoundary: hitsBoundary
+        )
         let outcome = evaluateDFlash4Acceptances(
             draftTokens: verifyDrafts,
-            targetLogits: targetLogits,
+            targetLogits: projectLogits(verifyHidden),
             sampling: options.sampling
         )
-        let reachedChunkEnd = outcome.acceptedCount == verifyDrafts.count
-            && verifyDrafts.count == options.remainingCapacity
+        let reachedChunkEnd = outcome.acceptedCount == verifyDrafts.count && hitsBoundary
         let decoderKept = reachedChunkEnd ? (options.remainingCapacity - 1) : outcome.acceptedCount
         let trimmed = rewindLevel0AfterVerify(
             savedKV: savedKV,
@@ -190,7 +204,9 @@ extension PHOTONModel {
             caches: options.caches,
             mode: options.mode
         )
-        let tailHidden = decOut[0..., (verifyDrafts.count - 1) ..< verifyDrafts.count, 0...]
+        if !reachedChunkEnd, decoderKept > 0, let decOut, decoderKept <= decOut.dim(1) {
+            options.caches[0].lastDecoderOutput = decOut[0..., (decoderKept - 1) ..< decoderKept, 0...]
+        }
         return finalizeDFlash4Result(DFlash4FinalizeContext(
             verifyDrafts: verifyDrafts,
             outcome: outcome,
@@ -199,6 +215,24 @@ extension PHOTONModel {
             trimmed: trimmed,
             options: options
         ))
+    }
+
+    private func unanchoredHiddenSlices(
+        boundaryHidden: MLXArray,
+        decOut: MLXArray?,
+        draftCount: Int,
+        hitsBoundary: Bool
+    ) -> (verifyHidden: MLXArray, tailHidden: MLXArray) {
+        guard let decOut else { return (boundaryHidden, boundaryHidden) }
+        let verifyHidden: MLXArray = if hitsBoundary {
+            concatenated([boundaryHidden, decOut], axis: 1)
+        } else if draftCount > 1 {
+            concatenated([boundaryHidden, decOut[0..., ..<(draftCount - 1), 0...]], axis: 1)
+        } else {
+            boundaryHidden
+        }
+        let tailIndex = decOut.dim(1) - 1
+        return (verifyHidden, decOut[0..., tailIndex ..< (tailIndex + 1), 0...])
     }
 
     private func finalizeDFlash4Result(_ ctx: DFlash4FinalizeContext) -> PHOTONDFlash4VerificationResult {
@@ -328,6 +362,7 @@ extension PHOTONModel {
         let qProbs = MLX.softmax(dRows, axis: -1)
         eval(pProbs, qProbs)
         let vocab = pProbs.dim(-1)
+        precondition(qProbs.dim(-1) == vocab, "Draft and target logits must share vocabulary size")
         precondition(pProbs.dim(0) >= draftTokens.count && qProbs.dim(0) >= draftTokens.count, "Logit rows must cover all drafted tokens")
         precondition(acceptanceUniforms.count >= draftTokens.count, "acceptanceUniforms must cover all drafted tokens")
         precondition(resampleUniforms.count > draftTokens.count, "resampleUniforms must cover rejection and boundary steps")
@@ -379,27 +414,36 @@ extension PHOTONModel {
     }
 
     private func sampleResidualToken(pSlice: ArraySlice<Float>, qSlice: ArraySlice<Float>, uniform: Float) -> Int {
-        var residual = [Float](repeating: 0, count: pSlice.count)
-        var sum: Float = 0
-        for (idx, (p, q)) in zip(pSlice, qSlice).enumerated() {
-            let diff = max(Float(0), p - q)
-            residual[idx] = diff
-            sum += diff
+        var sum = 0.0
+        for (p, q) in zip(pSlice, qSlice) where p.isFinite && q.isFinite {
+            let diff = Double(p) - Double(q)
+            if diff > 0 { sum += diff }
         }
         guard sum > 1e-12 else { return sampleCategoricalToken(probs: pSlice, uniform: uniform) }
-        let invSum = 1.0 / sum
-        for idx in 0 ..< residual.count { residual[idx] *= invSum }
-        return sampleCategoricalToken(probs: residual[...], uniform: uniform)
+        let target = Double(min(max(uniform, 0), 0.99999994)) * sum
+        var cumulative = 0.0
+        var lastPositive = 0
+        for (idx, (p, q)) in zip(pSlice, qSlice).enumerated() where p.isFinite && q.isFinite {
+            let diff = Double(p) - Double(q)
+            if diff > 0 {
+                cumulative += diff
+                lastPositive = idx
+                if target < cumulative { return idx }
+            }
+        }
+        return lastPositive
     }
 
     private func sampleCategoricalToken(probs: ArraySlice<Float>, uniform: Float) -> Int {
         guard !probs.isEmpty else { return 0 }
-        let target = min(max(uniform, 0), 0.99999994)
-        var cumulative: Float = 0
-        for (offset, prob) in probs.enumerated() {
-            cumulative += max(0, prob)
+        let target = Double(min(max(uniform, 0), 0.99999994))
+        var cumulative = 0.0
+        var lastPositive = 0
+        for (offset, prob) in probs.enumerated() where prob.isFinite && prob > 0 {
+            cumulative += Double(prob)
+            lastPositive = offset
             if target < cumulative { return offset }
         }
-        return probs.count - 1
+        return lastPositive
     }
 }

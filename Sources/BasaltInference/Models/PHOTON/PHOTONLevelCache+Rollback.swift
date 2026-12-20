@@ -22,6 +22,23 @@ package struct PHOTONCacheSnapshot {
     package var tokenOffset: Int {
         levels.first?.offset ?? 0
     }
+
+    package func canTrimExact(toTokenOffset targetOffset: Int) -> Bool {
+        guard !levels.isEmpty else { return true }
+        var prevCum = 1
+        for level in levels {
+            if !PHOTONLevelCache.canTrimExact(
+                from: level.offset,
+                to: targetOffset,
+                chunkFactor: level.chunkFactor,
+                cumulativePreviousFactor: prevCum
+            ) {
+                return false
+            }
+            prevCum *= Swift.max(1, level.chunkFactor)
+        }
+        return true
+    }
 }
 
 extension PHOTONLevelCache {
@@ -40,6 +57,8 @@ extension PHOTONLevelCache {
     package func restore(from snapshot: PHOTONLevelCacheSnapshot) {
         guard snapshot.encoderLayers == encoderLayers,
               snapshot.decoderLayers == decoderLayers,
+              snapshot.chunkFactor == chunkFactor,
+              snapshot.maxDecoderSpan == maxDecoderSpan,
               snapshot.slots.count == slots.count
         else {
             return
@@ -79,11 +98,15 @@ extension PHOTONLevelCache {
         }
     }
 
-    package func canTrimExact(toTokenOffset targetOffset: Int, cumulativePreviousFactor: Int = 1) -> Bool {
-        let currentOffset = offset
+    package static func canTrimExact(
+        from currentOffset: Int,
+        to targetOffset: Int,
+        chunkFactor: Int,
+        cumulativePreviousFactor: Int = 1
+    ) -> Bool {
+        if targetOffset > currentOffset { return false }
         let target = max(0, targetOffset)
-        guard target < currentOffset else { return true }
-        if target == 0 { return true }
+        if target == currentOffset || target == 0 { return true }
         let factor = max(1, chunkFactor)
         let prevCum = max(1, cumulativePreviousFactor)
         let cumFactor = prevCum * factor
@@ -91,11 +114,23 @@ extension PHOTONLevelCache {
         return sameChunk && ((target / prevCum) == (currentOffset / prevCum) || prevCum == 1)
     }
 
+    package func canTrimExact(toTokenOffset targetOffset: Int, cumulativePreviousFactor: Int = 1) -> Bool {
+        Self.canTrimExact(
+            from: offset,
+            to: targetOffset,
+            chunkFactor: chunkFactor,
+            cumulativePreviousFactor: cumulativePreviousFactor
+        )
+    }
+
     @discardableResult
     package func trim(toTokenOffset targetOffset: Int, cumulativePreviousFactor: Int = 1) -> Bool {
+        guard canTrimExact(toTokenOffset: targetOffset, cumulativePreviousFactor: cumulativePreviousFactor) else {
+            return false
+        }
         let currentOffset = offset
         let target = max(0, targetOffset)
-        guard target < currentOffset else { return true }
+        if target == currentOffset { return true }
         if target == 0 {
             slots = Array(repeating: nil, count: slots.count)
             offset = 0
@@ -106,46 +141,19 @@ extension PHOTONLevelCache {
         let prevCum = max(1, cumulativePreviousFactor)
         let cumFactor = prevCum * factor
         let condLen = max(0, maxDecoderSpan - factor)
-        let prevUnitsCurrent = currentOffset / prevCum
         let prevUnitsTarget = target / prevCum
         let selfUnitsCurrent = currentOffset / cumFactor
         let selfUnitsTarget = target / cumFactor
         let subUnitsTarget = prevUnitsTarget % factor
-        let sameChunk = selfUnitsTarget == selfUnitsCurrent
         if !encoderReleased {
             let bosOffset = max(0, encoderKVPositions - selfUnitsCurrent)
             trimEncoderKV(to: bosOffset + selfUnitsTarget)
         }
-        trimDecoderAndBuffers(
-            sameChunk: sameChunk,
-            condLen: condLen,
-            subUnitsTarget: subUnitsTarget,
-            selfUnitsTarget: selfUnitsTarget
-        )
+        trimDecoderKV(to: condLen + subUnitsTarget)
+        trimSlotBuffer(at: ExtraSlot.encoderChunkBuffer, to: subUnitsTarget)
+        trimSlotBuffer(at: ExtraSlot.decoderReconstructionBuffer, to: subUnitsTarget)
         offset = target
-        return sameChunk && (prevUnitsTarget == prevUnitsCurrent || prevCum == 1)
-    }
-
-    private func trimDecoderAndBuffers(
-        sameChunk: Bool,
-        condLen: Int,
-        subUnitsTarget: Int,
-        selfUnitsTarget: Int
-    ) {
-        if sameChunk {
-            trimDecoderKV(to: condLen + subUnitsTarget)
-            trimSlotBuffer(at: ExtraSlot.encoderChunkBuffer, to: subUnitsTarget)
-            trimSlotBuffer(at: ExtraSlot.decoderReconstructionBuffer, to: subUnitsTarget)
-            return
-        }
-        resetDecoder()
-        self[extraBase + ExtraSlot.encoderChunkBuffer] = nil
-        self[extraBase + ExtraSlot.decoderReconstructionBuffer] = nil
-        if selfUnitsTarget == 0 {
-            activeLatent = nil
-            lastDecoderOutput = nil
-            lastEncoderOutput = nil
-        }
+        return true
     }
 }
 

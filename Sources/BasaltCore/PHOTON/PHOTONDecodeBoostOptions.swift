@@ -15,25 +15,43 @@ public struct PHOTONDecodeBoostOptions: Sendable, Equatable, Codable {
     public var lmHeadShortlistSize: Int?
     public var parallelL0: PHOTONParallelL0Mode
     public var trunkQuant: PHOTONTrunkQuantMode
+    public var useFusedTop2Argmax: Bool
 
     public static let disabled = PHOTONDecodeBoostOptions()
+
+    enum CodingKeys: String, CodingKey {
+        case lmHeadShortlistSize
+        case parallelL0
+        case trunkQuant
+        case useFusedTop2Argmax
+    }
 
     public init(
         lmHeadShortlistSize: Int? = nil,
         parallelL0: PHOTONParallelL0Mode = .off,
-        trunkQuant: PHOTONTrunkQuantMode = .none
+        trunkQuant: PHOTONTrunkQuantMode = .none,
+        useFusedTop2Argmax: Bool = false
     ) {
         self.lmHeadShortlistSize = lmHeadShortlistSize
         self.parallelL0 = parallelL0
         self.trunkQuant = trunkQuant
+        self.useFusedTop2Argmax = useFusedTop2Argmax
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        lmHeadShortlistSize = try c.decodeIfPresent(Int.self, forKey: .lmHeadShortlistSize)
+        parallelL0 = try c.decodeIfPresent(PHOTONParallelL0Mode.self, forKey: .parallelL0) ?? .off
+        trunkQuant = try c.decodeIfPresent(PHOTONTrunkQuantMode.self, forKey: .trunkQuant) ?? .none
+        useFusedTop2Argmax = try c.decodeIfPresent(Bool.self, forKey: .useFusedTop2Argmax) ?? false
     }
 
     public var isActive: Bool {
-        lmHeadShortlistSize != nil || parallelL0 != .off || trunkQuant != .none
+        lmHeadShortlistSize != nil || parallelL0 != .off || trunkQuant != .none || useFusedTop2Argmax
     }
 
     public var requiresCustomIterator: Bool {
-        lmHeadShortlistSize != nil || parallelL0 != .off
+        lmHeadShortlistSize != nil || parallelL0 != .off || useFusedTop2Argmax
     }
 
     public func validated() throws(BasaltError) -> PHOTONDecodeBoostOptions {
