@@ -9,8 +9,9 @@ package final class MuseGlimmerPatchEmbedder: Module {
     @ModuleInfo(key: "patch_embedding") var patchEmbedding: Linear
     @ModuleInfo(key: "position_embedding_table") var positionEmbeddingTable: Embedding
     let side: Int
+    let useIJPosEncoding: Bool
 
-    package init(_ config: MuseGlimmerVisionConfiguration) {
+    package init(_ config: MuseGlimmerVisionConfiguration, useIJPosEncoding: Bool = false) {
         let patchDim = config.patchTemporal * 3 * config.patchSize * config.patchSize
         self._patchEmbedding.wrappedValue = Linear(patchDim, config.hiddenSize, bias: false)
         self._positionEmbeddingTable.wrappedValue = Embedding(
@@ -18,12 +19,17 @@ package final class MuseGlimmerPatchEmbedder: Module {
             dimensions: config.hiddenSize
         )
         self.side = config.positionEmbeddingHeight
+        self.useIJPosEncoding = useIJPosEncoding
         super.init()
     }
 
     package func callAsFunction(_ pixelValues: MLXArray, grid: [THW]) -> MLXArray {
         let embeddings = patchEmbedding(pixelValues)
-        let positions = MuseGlimmerVisionMath.interpolatedPositions(grid: grid, side: side) {
+        let positions = MuseGlimmerVisionMath.interpolatedPositions(
+            grid: grid,
+            side: side,
+            useIJPosEncoding: useIJPosEncoding
+        ) {
             positionEmbeddingTable($0)
         }.asType(embeddings.dtype)
         return embeddings + positions
@@ -123,11 +129,19 @@ package final class MuseGlimmerVisionTower: Module {
     @ModuleInfo(key: "ln_post") var lnPost: LayerNorm
 
     let config: MuseGlimmerVisionConfiguration
+    let visionMetadata: MuseGlimmerVisionMetadata
     private let ropeSpatialDim: Int
 
-    package init(_ config: MuseGlimmerVisionConfiguration) {
+    package init(
+        _ config: MuseGlimmerVisionConfiguration,
+        visionMetadata: MuseGlimmerVisionMetadata = MuseGlimmerVisionMetadata()
+    ) {
         self.config = config
-        self._patchEmbedder.wrappedValue = MuseGlimmerPatchEmbedder(config)
+        self.visionMetadata = visionMetadata
+        self._patchEmbedder.wrappedValue = MuseGlimmerPatchEmbedder(
+            config,
+            useIJPosEncoding: visionMetadata.useIJPosEncoding
+        )
         self._lnPre.wrappedValue = LayerNorm(dimensions: config.hiddenSize, eps: config.layerNormEps)
         self._layers.wrappedValue = (0 ..< config.hiddenLayers).map { _ in MuseGlimmerVisionBlock(config) }
         self._lnPost.wrappedValue = LayerNorm(dimensions: config.hiddenSize, eps: config.layerNormEps)
@@ -144,7 +158,27 @@ package final class MuseGlimmerVisionTower: Module {
         return (cos(freqs), sin(freqs))
     }
 
-    package func callAsFunction(_ pixelValues: MLXArray, grid: [THW]) -> MLXArray {
+    func preflight(
+        _ pixelValues: MLXArray,
+        grid: [THW],
+        isVideo: Bool = false
+    ) throws -> (pool: Int, plan: MuseGlimmerVisionMath.VisionGridPlan) {
+        let pool = isVideo ? try visionMetadata.validated().videoPoolFactor : 1
+        let plan = try MuseGlimmerVisionMath.validateVisionInput(
+            pixelValues: pixelValues,
+            grid: grid,
+            config: config,
+            spatialPoolFactor: pool
+        )
+        return (pool, plan)
+    }
+
+    package func callAsFunction(_ pixelValues: MLXArray, grid: [THW], isVideo: Bool = false) throws -> MLXArray {
+        let (pool, _) = try preflight(pixelValues, grid: grid, isVideo: isVideo)
+        return try encodeValidated(pixelValues, grid: grid, pool: pool)
+    }
+
+    package func encodeValidated(_ pixelValues: MLXArray, grid: [THW], pool: Int) throws -> MLXArray {
         let fullSplit = Array(MuseGlimmerVisionMath.cuSeqlens(grid).dropFirst().dropLast())
         let (windowIndex, windowBounds) = MuseGlimmerVisionMath.windowIndex(grid, windowSize: config.positionEmbeddingHeight)
         let windowSplit = Array(windowBounds.dropFirst().dropLast())
@@ -163,7 +197,12 @@ package final class MuseGlimmerVisionTower: Module {
         if let windowIndex {
             hidden = hidden[argSort(windowIndex, axis: 0)]
         }
-        return MuseGlimmerVisionMath.pixelShuffle(lnPost(hidden), grid: grid, mergeSize: config.mergeSize)
+        return try MuseGlimmerVisionMath.pixelShuffle(
+            lnPost(hidden),
+            grid: grid,
+            mergeSize: config.mergeSize,
+            spatialPoolFactor: pool
+        )
     }
 }
 
@@ -205,43 +244,102 @@ public final class MuseGlimmerVLM: Module, VLMModel, KVCacheDimensionProvider, L
         self.config = config
         self.visionMetadata = visionMetadata
         self._languageModel.wrappedValue = MuseGlimmerTextModel(config.textConfiguration)
-        self._visionTower.wrappedValue = MuseGlimmerVisionTower(config.visionConfiguration)
+        self._visionTower.wrappedValue = MuseGlimmerVisionTower(
+            config.visionConfiguration,
+            visionMetadata: visionMetadata
+        )
         self._visionAdapter.wrappedValue = MuseGlimmerVisionAdapter(config)
         self._visionProjection.wrappedValue = Linear(config.projectorHiddenSize, config.textConfiguration.hiddenSize, bias: false)
         self._perceptionEmbNorm.wrappedValue = MuseGlimmerScalelessRMSNorm(eps: config.textConfiguration.rmsNormEps)
         super.init()
     }
+}
 
+extension MuseGlimmerVLM {
     public func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {
         try languageModel.newCache(parameters: parameters)
     }
 
-    private func inputEmbeddings(inputIds: MLXArray, pixelValues: MLXArray?, grid: [THW]) throws -> MLXArray {
-        let ids = inputIds.ndim == 1 ? inputIds.expandedDimensions(axis: 0) : inputIds
-        var embeddings = languageModel.model.embedNorm(languageModel.model.embedTokens(ids))
-        if embeddings.ndim == 2 { embeddings = embeddings.expandedDimensions(axis: 0) }
-        guard let pixelValues else { return embeddings }
-
+    private func projectVision(_ pixelValues: MLXArray, grid: [THW], pool: Int) throws -> MLXArray {
         let dtype = (visionTower.patchEmbedder.patchEmbedding as? QuantizedLinear)?.scales.dtype
             ?? visionTower.patchEmbedder.patchEmbedding.weight.dtype
-        let projected = perceptionEmbNorm(visionProjection(visionAdapter(visionTower(pixelValues.asType(dtype), grid: grid))))
-            .asType(embeddings.dtype)
+        let features = try visionTower.encodeValidated(pixelValues.asType(dtype), grid: grid, pool: pool)
+        return perceptionEmbNorm(visionProjection(visionAdapter(features)))
+    }
 
-        let positions = ids.asArray(Int.self).enumerated().compactMap { index, id in
-            (id == config.imageTokenId || id == config.videoTokenId) ? Int32(index) : nil
+    package func encodeVision(_ pixelValues: MLXArray, grid: [THW], isVideo: Bool = false) throws -> MLXArray {
+        let (pool, _) = try visionTower.preflight(pixelValues, grid: grid, isVideo: isVideo)
+        return try projectVision(pixelValues, grid: grid, pool: pool)
+    }
+
+    private struct ValidatedMedia {
+        let mask: MLXArray
+        let pixels: MLXArray
+        let grid: [THW]
+        let pool: Int
+        let count: Int
+    }
+
+    private func validateMediaSlice(
+        pixels: MLXArray?,
+        grid: [THW],
+        placeholderId: Int,
+        isVideo: Bool,
+        ids: MLXArray
+    ) throws -> ValidatedMedia? {
+        let mask = ids .== placeholderId
+        let tokenCount = mask.asType(.int32).sum().item(Int.self)
+        let label = isVideo ? "Video" : "Image"
+        guard let pixels else {
+            guard tokenCount == 0 else {
+                throw VLMError.processing("\(label) features and \(label.lowercased()) tokens do not match: tokens=\(tokenCount), features=0")
+            }
+            return nil
         }
-        guard positions.count == projected.dim(0) else {
-            throw VLMError.processing("Image features and image tokens do not match: tokens=\(positions.count), features=\(projected.dim(0))")
+        let (pool, plan) = try visionTower.preflight(pixels, grid: grid, isVideo: isVideo)
+        guard tokenCount == plan.projectedTokens else {
+            throw VLMError.processing("\(label) features and \(label.lowercased()) tokens do not match: tokens=\(tokenCount), features=\(plan.projectedTokens)")
         }
-        guard !positions.isEmpty else { return embeddings }
-        embeddings[0..., MLXArray(positions), 0...] = projected.expandedDimensions(axis: 0)
+        return ValidatedMedia(mask: mask, pixels: pixels, grid: grid, pool: pool, count: tokenCount)
+    }
+
+    private func spliceMedia(_ media: ValidatedMedia, into embeddings: MLXArray) throws -> MLXArray {
+        guard media.count > 0 else { return embeddings }
+        let projected = try projectVision(media.pixels, grid: media.grid, pool: media.pool).asType(embeddings.dtype)
+        let slotIndices = maximum(
+            cumsum(media.mask.reshaped(-1).asType(.int32), axis: 0) - 1,
+            0
+        ).reshaped(media.mask.shape)
+        return which(media.mask[.ellipsis, .newAxis], projected.take(slotIndices, axis: 0), embeddings)
+    }
+
+    private func inputEmbeddings(
+        inputIds: MLXArray,
+        image: LMInput.ProcessedImage?,
+        video: LMInput.ProcessedVideo?
+    ) throws -> MLXArray {
+        let ids = inputIds.ndim == 1 ? inputIds.expandedDimensions(axis: 0) : inputIds
+        guard ids.ndim == 2 else {
+            throw VLMError.processing("Muse Glimmer inputIds must be 1D or 2D, got shape \(inputIds.shape)")
+        }
+        let hasMedia = image != nil || video != nil
+        let imageMedia = hasMedia
+            ? try validateMediaSlice(pixels: image?.pixels, grid: image?.frames ?? [], placeholderId: config.imageTokenId, isVideo: false, ids: ids)
+            : nil
+        let videoMedia = hasMedia
+            ? try validateMediaSlice(pixels: video?.pixels, grid: video?.frames ?? [], placeholderId: config.videoTokenId, isVideo: true, ids: ids)
+            : nil
+        var embeddings = languageModel.model.embedNorm(languageModel.model.embedTokens(ids))
+        if embeddings.ndim == 2 { embeddings = embeddings.expandedDimensions(axis: 0) }
+        if let imageMedia { embeddings = try spliceMedia(imageMedia, into: embeddings) }
+        if let videoMedia { embeddings = try spliceMedia(videoMedia, into: embeddings) }
         return embeddings
     }
 
     public func prepare(_ input: LMInput, cache: [any KVCache], state: LMOutput.State?, prefill: PrefillParameters) throws -> PrepareResult {
         let converted = cache.compactMap { $0 as KVCache }
         let tokens = input.text.tokens.ndim == 1 ? input.text.tokens.expandedDimensions(axis: 0) : input.text.tokens
-        let embeddings = try inputEmbeddings(inputIds: tokens, pixelValues: input.image?.pixels, grid: input.image?.frames ?? [])
+        let embeddings = try inputEmbeddings(inputIds: tokens, image: input.image, video: input.video)
         let totalPositions = embeddings.dim(1)
         let processed = try prefill.forEachChunk(total: totalPositions) { range in
             _ = languageModel.forward(inputs: nil, cache: converted, inputEmbedding: embeddings[0..., range, 0...])

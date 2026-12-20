@@ -37,6 +37,7 @@ package enum HybridTreeVerifier {
         mode: HybridTreeVerificationMode = .greedy,
         useMetal: Bool = true
     ) throws(BasaltError) -> HybridTreeVerificationOutcome {
+        try validateVerificationMode(mode)
         let nodeCount = topology.nodeCount
         let tokenIds = MLXArray(topology.tokens.map(Int32.init)).reshaped(1, nodeCount)
         var hidden = model.model.embedTokens(tokenIds)
@@ -79,7 +80,7 @@ package enum HybridTreeVerifier {
         let logits = model.lmHead.map { $0(finalHidden) } ?? model.model.embedTokens.asLinear(finalHidden)
         eval(logits)
 
-        let verification = try verifyLogits(logits, topology: topology, mode: mode)
+        let verification = try verifyLogits(logits, topology: topology, mode: mode, useMetal: useMetal)
         commitGDN2Captures(
             gdnCaptures: gdnCaptures,
             attnCaptures: attnCaptures,
@@ -96,10 +97,58 @@ package enum HybridTreeVerifier {
         mode: HybridTreeVerificationMode = .greedy,
         useMetal: Bool = true
     ) throws(BasaltError) -> HybridTreeVerificationOutcome {
+        try validateVerificationMode(mode)
         if let gdn2 = model as? GatedDeltaNet2Model {
             return try verify(model: gdn2, topology: topology, cache: cache, mode: mode, useMetal: useMetal)
         }
-        return try verifyBatchedBranches(model: model, topology: topology, cache: cache, mode: mode)
+        return try verifyBatchedBranches(model: model, topology: topology, cache: cache, mode: mode, useMetal: useMetal)
+    }
+
+    package static func validateVerificationMode(_ mode: HybridTreeVerificationMode) throws(BasaltError) {
+        switch mode {
+        case .greedy:
+            return
+        case .stochastic(let temperature, _, _),
+             .stochasticChildProbs(let temperature, _, _),
+             .philoxStochastic(let temperature, _, _):
+            guard temperature.isFinite, temperature >= 0 else {
+                throw BasaltError.inferenceError("Invalid verification temperature: \(temperature)")
+            }
+        }
+    }
+
+    package static func validateSingleTokenMode(_ mode: HybridTreeVerificationMode) throws(BasaltError) {
+        try validateVerificationMode(mode)
+        switch mode {
+        case .greedy, .philoxStochastic:
+            return
+        case .stochastic(_, _, let draftProbs):
+            guard draftProbs.isEmpty else {
+                throw BasaltError.inferenceError("Single-token continuation does not support explicit draftProbs")
+            }
+        case .stochasticChildProbs:
+            throw BasaltError.inferenceError("Single-token continuation does not support stochasticChildProbs")
+        }
+    }
+
+    package static func sampleSingleToken(
+        logits: MLXArray,
+        mode: HybridTreeVerificationMode,
+        useMetal: Bool = true
+    ) throws(BasaltError) -> Int {
+        try validateSingleTokenMode(mode)
+        let vocab = logits.ndim > 0 ? logits.dim(-1) : 0
+        guard vocab > 0, logits.size == vocab else {
+            throw BasaltError.inferenceError("Single-token sampling expects one logits row, got shape \(logits.shape)")
+        }
+        let topology: DynamicTreeTopology
+        do {
+            topology = try DynamicTreeTopology.compile(parentOf: [-1], tokens: [0])
+        } catch {
+            throw BasaltError.inferenceError("Failed to compile single-token topology: \(error)")
+        }
+        let outcome = try verifyLogits(logits.reshaped(1, 1, vocab), topology: topology, mode: mode, useMetal: useMetal)
+        return outcome.bonusToken
     }
 }
 
@@ -182,7 +231,7 @@ private extension HybridTreeVerifier {
         model: any LanguageModel,
         topology: DynamicTreeTopology,
         cache: [any KVCache],
-        mode: HybridTreeVerificationMode
+        mode: HybridTreeVerificationMode, useMetal: Bool
     ) throws(BasaltError) -> HybridTreeVerificationOutcome {
         let branchCount = topology.branchCount
         let maxLen = topology.maxDepth + 1
@@ -205,7 +254,7 @@ private extension HybridTreeVerifier {
         let nodeLogits = gatherUniqueNodeLogits(from: branchLogits, topology: topology)
         eval(nodeLogits)
 
-        let verification = try verifyLogits(nodeLogits, topology: topology, mode: mode)
+        let verification = try verifyLogits(nodeLogits, topology: topology, mode: mode, useMetal: useMetal)
         commitBranchResult(BranchCommitContext(
             model: model,
             topology: topology,
@@ -337,18 +386,19 @@ private extension HybridTreeVerifier {
     static func verifyLogits(
         _ logits: MLXArray,
         topology: DynamicTreeTopology,
-        mode: HybridTreeVerificationMode
+        mode: HybridTreeVerificationMode,
+        useMetal: Bool = true
     ) throws(BasaltError) -> DynamicTreeVerificationResult {
+        try validateVerificationMode(mode)
         let rows = logits[0]
         do {
             switch mode {
             case .greedy:
-                let argmaxTokens = argMax(rows, axis: -1).asArray(Int.self)
-                return try DynamicTreeVerifierCore.verifyGreedy(
-                    topology: topology,
-                    targetArgmaxTokens: argmaxTokens
-                )
+                return try verifyGreedyRows(rows, topology: topology)
             case .stochastic(let temperature, let seed, let draftProbs):
+                if temperature == 0 {
+                    return try verifyGreedyRows(rows, topology: topology)
+                }
                 let probs = hostProbabilities(rows: rows, temperature: temperature)
                 var rng = SplitMix64(seed: seed)
                 return try DynamicTreeVerifierCore.verifyStochastic(
@@ -358,6 +408,9 @@ private extension HybridTreeVerifier {
                     rng: &rng
                 )
             case .stochasticChildProbs(let temperature, let seed, let childDraftProbs):
+                if temperature == 0 {
+                    return try verifyGreedyRows(rows, topology: topology)
+                }
                 let probs = hostProbabilities(rows: rows, temperature: temperature)
                 var rng = SplitMix64(seed: seed)
                 return try DynamicTreeVerifierCore.verifyStochastic(
@@ -367,11 +420,27 @@ private extension HybridTreeVerifier {
                     rng: &rng
                 )
             case .philoxStochastic(let temperature, let seed, let basePosition):
-                return try verifyPhiloxGumbel(rows: rows, topology: topology, temperature: temperature, seed: seed, basePosition: basePosition)
+                return try verifyPhiloxGumbel(
+                    rows: rows, topology: topology, temperature: temperature,
+                    seed: seed, basePosition: basePosition, useMetal: useMetal
+                )
             }
+        } catch let error as BasaltError {
+            throw error
         } catch {
             throw BasaltError.inferenceError("Dynamic tree verification error: \(error)")
         }
+    }
+
+    static func verifyGreedyRows(
+        _ rows: MLXArray,
+        topology: DynamicTreeTopology
+    ) throws -> DynamicTreeVerificationResult {
+        let argmaxTokens = argMax(rows, axis: -1).asArray(Int.self)
+        return try DynamicTreeVerifierCore.verifyGreedy(
+            topology: topology,
+            targetArgmaxTokens: argmaxTokens
+        )
     }
 
     static func verifyPhiloxGumbel(
@@ -379,13 +448,14 @@ private extension HybridTreeVerifier {
         topology: DynamicTreeTopology,
         temperature: Float,
         seed: UInt64,
-        basePosition: UInt32
+        basePosition: UInt32,
+        useMetal: Bool
     ) throws -> DynamicTreeVerificationResult {
         let sampler = PhiloxGumbelSampler(requestSeed: seed, temperature: temperature, domain: .verify)
         let nodeCount = rows.dim(0)
         let seeds = MLXArray([UInt64](repeating: seed, count: nodeCount))
         let positions = MLXArray((0 ..< nodeCount).map { basePosition &+ UInt32(topology.depths[$0]) })
-        let picked = try sampler.sampleBatch(logits: rows, seeds: seeds, positions: positions, domain: .verify)
+        let picked = try sampler.sampleBatch(logits: rows, seeds: seeds, positions: positions, domain: .verify, useMetal: useMetal)
         eval(picked)
         return try DynamicTreeVerifierCore.verifyGreedy(
             topology: topology,

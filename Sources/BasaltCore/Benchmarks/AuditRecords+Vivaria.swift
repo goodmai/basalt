@@ -1,9 +1,15 @@
 private let vivariaAllowedNetwork = Set(["none", "loopback", "allowlist"])
-private let vivariaUnpinnedTokens = Set(["latest", "head", "main", "master", "canary", "nightly", "*"])
+private let vivariaUnpinnedTokens = Set([
+    "latest", "head", "heads", "main", "master", "canary", "nightly", "dev", "refs", "*",
+])
 private let vivariaRunKeys = ["offline_runs", "scoped_network_runs"]
 private let vivariaDistinctKeys = [
     "distinct_tasks", "distinct_environments", "distinct_permissions", "distinct_scorers",
 ]
+private let vivariaMaxRunIDBytes = 96
+private let vivariaMaxRevisionNameBytes = 96
+private let vivariaMaxRevisionBytes = 232
+private let vivariaMaxSpecVersionBytes = 32
 
 private struct VivariaManifestSummary {
     var offline = 0
@@ -66,6 +72,7 @@ extension AuditRecords {
     }
 
     private static func isPinnedSpecVersion(_ value: String) -> Bool {
+        guard !value.isEmpty, value.utf8.count <= vivariaMaxSpecVersionBytes else { return false }
         let parts = value.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 3 else { return false }
         return parts.allSatisfy { part in
@@ -74,17 +81,71 @@ extension AuditRecords {
         }
     }
 
-    private static func isInertToken(_ value: String) -> Bool {
-        !value.isEmpty && value.utf8.count <= 128
+    private static func isInertCharacters(_ value: String) -> Bool {
+        !value.isEmpty
             && value.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-_.@:/".contains($0)) }
     }
 
+    private static func isInertToken(_ value: String) -> Bool {
+        value.utf8.count <= vivariaMaxRunIDBytes && isInertCharacters(value)
+    }
+
+    private static func isASCIIAlphaNum(_ c: Character) -> Bool {
+        c.isASCII && (c.isLetter || c.isNumber)
+    }
+
+    private static func isHexDigest(_ value: Substring, length: ClosedRange<Int>) -> Bool {
+        length.contains(value.count) && value.allSatisfy { $0.isASCII && $0.isHexDigit }
+    }
+
+    private static func isPinnedDigest(algorithm: Substring, digest: Substring) -> Bool {
+        switch algorithm {
+        case "sha256": isHexDigest(digest, length: 64...64)
+        case "sha512": isHexDigest(digest, length: 128...128)
+        default: false
+        }
+    }
+
+    private static func isPinnedName(_ name: Substring) -> Bool {
+        guard !name.isEmpty, name.utf8.count <= vivariaMaxRevisionNameBytes else { return false }
+        let segments = name.split(separator: "/", omittingEmptySubsequences: false)
+        return segments.allSatisfy { segment in
+            guard let first = segment.first, let last = segment.last else { return false }
+            return isASCIIAlphaNum(first) && isASCIIAlphaNum(last)
+        }
+    }
+
+    private static func isPinnedTag(_ tag: Substring) -> Bool {
+        if isPinnedSpecVersion(String(tag)) { return true }
+        if tag.hasPrefix("v"), isPinnedSpecVersion(String(tag.dropFirst())) { return true }
+        if tag.hasPrefix("sha256-") {
+            return isHexDigest(tag.dropFirst(7), length: 4...64)
+        }
+        if tag.hasPrefix("sha512-") {
+            return isHexDigest(tag.dropFirst(7), length: 4...128)
+        }
+        return isHexDigest(tag, length: 7...64)
+    }
+
     private static func isPinnedRevision(_ value: String) -> Bool {
-        guard isInertToken(value) else { return false }
+        guard value.utf8.count <= vivariaMaxRevisionBytes, isInertCharacters(value) else { return false }
         let lowered = value.lowercased()
-        if vivariaUnpinnedTokens.contains(lowered) { return false }
-        let parts = lowered.split { $0 == "@" || $0 == ":" }
-        return parts.allSatisfy { !vivariaUnpinnedTokens.contains(String($0)) }
+        let parts = lowered.split(omittingEmptySubsequences: false) { $0 == "@" || $0 == ":" }
+        guard (2...3).contains(parts.count), parts.allSatisfy({ !$0.isEmpty }) else { return false }
+        let validSegments = parts.allSatisfy { part in
+            part.split(separator: "/", omittingEmptySubsequences: false).allSatisfy { segment in
+                !segment.isEmpty && segment != "." && segment != ".."
+                    && !vivariaUnpinnedTokens.contains(String(segment))
+            }
+        }
+        guard validSegments, isPinnedName(parts[0]) else { return false }
+        if parts.count == 3 {
+            let algorithm = parts[1]
+            let digest = parts[2]
+            return lowered.hasSuffix("@\(algorithm):\(digest)")
+                && isPinnedDigest(algorithm: algorithm, digest: digest)
+        }
+        return isPinnedTag(parts[1])
     }
 }
 

@@ -175,9 +175,31 @@ struct StrictJSONScanner {
     }
 
     private func validAuditLabel(_ label: String) -> Bool {
-        (1...96).contains(label.utf8.count) && label.allSatisfy {
-            $0.isASCII && ($0.isLetter || $0.isNumber || "-_.@".contains($0))
+        if (1...96).contains(label.utf8.count),
+           label.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "-_.@".contains($0)) }) {
+            return true
         }
+        return validPinnedDigestLabel(label)
+    }
+
+    private func validPinnedDigestLabel(_ label: String) -> Bool {
+        guard (73...232).contains(label.utf8.count) else { return false }
+        let parts = label.split(separator: "@", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return false }
+        let name = parts[0]
+        guard (1...96).contains(name.utf8.count),
+              name.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "-_.".contains($0)) })
+        else { return false }
+        let lowered = parts[1].lowercased()
+        if lowered.hasPrefix("sha256:") || lowered.hasPrefix("sha256-") {
+            let digest = lowered.dropFirst(7)
+            return digest.count == 64 && digest.allSatisfy { $0.isASCII && $0.isHexDigit }
+        }
+        if lowered.hasPrefix("sha512:") || lowered.hasPrefix("sha512-") {
+            let digest = lowered.dropFirst(7)
+            return digest.count == 128 && digest.allSatisfy { $0.isASCII && $0.isHexDigit }
+        }
+        return false
     }
 
     private mutating func parseLiteral(_ literal: StaticString, _ value: ManagementJSONValue) throws(ManagementIPCError) -> ManagementJSONValue {

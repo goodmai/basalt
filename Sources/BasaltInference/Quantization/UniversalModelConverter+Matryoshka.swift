@@ -3,8 +3,6 @@ import Foundation
 import MLX
 
 extension UniversalModelConverter {
-    private static let supportedMatryoshkaQuantModes: Set<String> = ["affine", "mxfp4", "nvfp4"]
-    private static let supportedMatryoshkaQuantBits: Set<Int> = [2, 3, 4, 5, 6, 8]
     private static let sidecarFileNames = [
         "tokenizer.json",
         "tokenizer_config.json",
@@ -22,24 +20,19 @@ extension UniversalModelConverter {
         let resolvedDest = try validateDistinctOutputDirectory(sourceDir: sourceDir, outputDir: outputDir)
         let configURL = sourceDir.appending(component: "config.json")
         let (parentConfig, rawParentJSON) = try loadParentConfig(at: configURL)
-        let targetSlice = try parentConfig.resolveSlice(for: granularity)
-        let childQuantMetadata = try validateAndFilterQuantizationMetadata(
-            from: rawParentJSON,
-            retainedLayers: targetSlice.depth,
-            configPath: configURL.path
-        )
+        let quantMetadata = try parseMatryoshkaQuantizationMetadata(from: rawParentJSON, configPath: configURL.path)
         let sourceWeights = try loadMatryoshkaWeights(from: sourceDir)
-        let hasPackedWeights = sourceWeights.keys.contains { $0.hasSuffix(".scales") }
-        if hasPackedWeights && childQuantMetadata.isEmpty {
-            throw .modelConfigurationInvalid(
-                path: configURL.path,
-                reason: "Quantized Matryoshka weights require valid quantization metadata in config.json."
-            )
-        }
         let extracted = try MatFormerModel.extractSubmodelWeights(
             sourceWeights,
             config: parentConfig,
             granularity: granularity
+        )
+        let childQuantMetadata = try validateAndFilterMatryoshkaQuantMetadata(
+            quantMetadata,
+            sourceWeights: sourceWeights,
+            extractedWeights: extracted.weights,
+            childConfig: extracted.config,
+            configPath: configURL.path
         )
         try writeMatryoshkaSubmodelAtomically(
             weights: extracted.weights,
@@ -99,106 +92,100 @@ extension UniversalModelConverter {
 }
 
 extension UniversalModelConverter {
-    private static func validateAndFilterQuantizationMetadata(
-        from rawJSON: [String: Any],
-        retainedLayers: Int,
-        configPath: String
-    ) throws(BasaltError) -> [String: Any] {
-        var result: [String: Any] = [:]
-        for key in ["quantization", "quantization_config"] {
-            guard let section = rawJSON[key] else { continue }
-            guard let dict = section as? [String: Any] else {
-                throw .modelConfigurationInvalid(path: configPath, reason: "Expected dictionary for \(key).")
-            }
-            result[key] = try validateQuantizationSection(
-                dict,
-                retainedLayers: retainedLayers,
-                configPath: configPath
-            )
-        }
-        return result
-    }
-
-    private static func validateQuantizationSection(
-        _ section: [String: Any],
-        retainedLayers: Int,
-        configPath: String
-    ) throws(BasaltError) -> [String: Any] {
-        if let method = (section["quant_method"] as? String)?.lowercased(),
-           !supportedMatryoshkaQuantModes.contains(method)
-        {
-            throw .modelConfigurationInvalid(
-                path: configPath,
-                reason: "Unsupported Matryoshka quantization quant_method '\(method)'."
-            )
-        }
-        try validateQuantizationSpec(section, path: configPath)
-        var filtered: [String: Any] = [:]
-        for (entryKey, value) in section {
-            if let layerIdx = parseQuantLayerIndex(from: entryKey), layerIdx >= retainedLayers {
-                continue
-            }
-            if let nested = value as? [String: Any] {
-                try validateQuantizationSpec(nested, path: "\(configPath):\(entryKey)")
-            }
-            filtered[entryKey] = value
-        }
-        return filtered
-    }
-
-    private static func validateQuantizationSpec(
-        _ spec: [String: Any],
-        path: String
-    ) throws(BasaltError) {
-        if let mode = (spec["mode"] as? String)?.lowercased(),
-           !supportedMatryoshkaQuantModes.contains(mode)
-        {
-            throw .modelConfigurationInvalid(
-                path: path,
-                reason: "Unsupported Matryoshka quantization mode '\(mode)'."
-            )
-        }
-        if let bits = spec["bits"] as? Int, !supportedMatryoshkaQuantBits.contains(bits) {
-            throw .modelConfigurationInvalid(path: path, reason: "Unsupported Matryoshka quantization bits \(bits).")
-        }
-        if let gs = spec["group_size"] as? Int, gs <= 0 {
-            throw .modelConfigurationInvalid(path: path, reason: "Invalid Matryoshka quantization group_size \(gs).")
-        }
-    }
-
-    private static func parseQuantLayerIndex(from key: String) -> Int? {
-        guard let range = key.range(of: "layers.") else { return nil }
-        let rest = key[range.upperBound...]
-        let token = rest.split(separator: ".", maxSplits: 1).first ?? rest
-        return Int(token)
-    }
-}
-
-extension UniversalModelConverter {
     private static func loadMatryoshkaWeights(from directory: URL) throws(BasaltError) -> [String: MLXArray] {
-        let files: [URL]
-        do {
-            files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-                .filter { $0.pathExtension.lowercased() == "safetensors" }
-                .sorted { $0.lastPathComponent < $1.lastPathComponent }
-        } catch {
-            throw .modelNotFound(identifier: "Failed to scan weights in \(directory.path): \(error.localizedDescription)")
+        let manifest = try SafetensorsIndexResolver.resolve(in: directory)
+        if manifest.isIndexDriven, let weightMap = manifest.weightMap {
+            return try loadIndexedMatryoshkaWeights(manifest: manifest, weightMap: weightMap, directory: directory)
         }
-        guard !files.isEmpty else {
-            throw .modelNotFound(identifier: "No .safetensors files found in \(directory.path)")
+        return try loadUnindexedMatryoshkaWeights(shardURLs: manifest.shardURLs, directory: directory)
+    }
+
+    private static func loadIndexedMatryoshkaWeights(
+        manifest: SafetensorsIndexManifest,
+        weightMap: [String: String],
+        directory: URL
+    ) throws(BasaltError) -> [String: MLXArray] {
+        for url in manifest.shardURLs {
+            guard ModelFitAnalyzer.isIndexedSafetensorsShardName(url.lastPathComponent) else {
+                throw .modelConfigurationInvalid(
+                    path: manifest.indexURL?.path ?? directory.path,
+                    reason: "Invalid MatFormer indexed shard name '\(url.lastPathComponent)'."
+                )
+            }
         }
+        let primaryShards = manifest.shardURLs.filter { ModelFitAnalyzer.isPrimarySafetensorsShardName($0.lastPathComponent) }
+        guard !primaryShards.isEmpty else {
+            throw .modelConfigurationInvalid(
+                path: manifest.indexURL?.path ?? directory.path,
+                reason: "MatFormer index references no primary .safetensors shards."
+            )
+        }
+        let expectedByShard = manifest.allowedKeysByShard ?? [:]
         var weights: [String: MLXArray] = [:]
-        for file in files {
-            do {
-                let loaded = try MLX.loadArrays(url: file)
-                for (key, tensor) in loaded { weights[key] = tensor }
-            } catch {
-                throw .modelConfigurationInvalid(path: file.path, reason: error.localizedDescription)
+        for file in primaryShards {
+            let shardName = file.lastPathComponent
+            let expectedKeys = expectedByShard[shardName] ?? []
+            let loaded = try loadShardArrays(at: file)
+            for (key, tensor) in loaded {
+                if let mappedShard = weightMap[key], mappedShard != shardName {
+                    throw .modelConfigurationInvalid(
+                        path: file.path,
+                        reason: "Duplicate tensor in MatFormer source: '\(key)'."
+                    )
+                }
+                guard expectedKeys.contains(key) else { continue }
+                guard weights[key] == nil else {
+                    throw .modelConfigurationInvalid(
+                        path: file.path,
+                        reason: "Duplicate tensor in MatFormer source: '\(key)'."
+                    )
+                }
+                weights[key] = tensor
+            }
+            for expectedKey in expectedKeys.sorted() where weights[expectedKey] == nil {
+                throw .modelConfigurationInvalid(
+                    path: file.path,
+                    reason: "Missing indexed tensor '\(expectedKey)' in \(shardName)."
+                )
             }
         }
         return weights
     }
 
+    private static func loadUnindexedMatryoshkaWeights(
+        shardURLs: [URL],
+        directory: URL
+    ) throws(BasaltError) -> [String: MLXArray] {
+        let primaryShards = shardURLs.filter { ModelFitAnalyzer.isPrimarySafetensorsShardName($0.lastPathComponent) }
+        guard !primaryShards.isEmpty else {
+            throw .modelNotFound(identifier: "No primary .safetensors files found in \(directory.path)")
+        }
+        var weights: [String: MLXArray] = [:]
+        for file in primaryShards {
+            let loaded = try loadShardArrays(at: file)
+            for (key, tensor) in loaded {
+                guard weights[key] == nil else {
+                    throw .modelConfigurationInvalid(
+                        path: file.path,
+                        reason: "Duplicate tensor in MatFormer source: '\(key)'."
+                    )
+                }
+                weights[key] = tensor
+            }
+        }
+        return weights
+    }
+
+    private static func loadShardArrays(at file: URL) throws(BasaltError) -> [String: MLXArray] {
+        do {
+            return try MLX.loadArrays(url: file)
+        } catch {
+            throw .modelConfigurationInvalid(path: file.path, reason: error.localizedDescription)
+        }
+    }
+}
+
+extension UniversalModelConverter {
     private static func writeMatryoshkaSubmodelAtomically(
         weights: [String: MLXArray],
         config: MatFormerConfiguration,

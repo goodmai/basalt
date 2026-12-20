@@ -240,3 +240,308 @@ extension Frontier2027IntegrationTests {
         return (parent, rawJSON)
     }
 }
+
+extension Frontier2027IntegrationTests {
+    @Test("extractMatryoshkaSubmodel rejects stale same-shaped duplicate tensors across unindexed and indexed shards without publishing child")
+    func extractMatryoshkaRejectsDuplicateTensorsAcrossShards() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appending(component: "frontier2027-mat-dup-\(UUID().uuidString)")
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let parent = try #require(try TinyModel.make(.matformer) as? MatFormerModel)
+        let configData = Data(TinyModel.Family.matformer.config.utf8)
+        let (shard1, shard2, dupKey) = try Self.splitMatFormerWeights(for: parent)
+        let origTensor = try #require(shard1[dupKey])
+        var shard2WithDup = shard2
+        shard2WithDup[dupKey] = MLXArray.zeros(like: origTensor)
+
+        let unindexedDir = tmp.appending(component: "unindexed_dup")
+        let unindexedDst = tmp.appending(component: "unindexed_dup_child")
+        try Self.writeShardedFixture(
+            to: unindexedDir,
+            configData: configData,
+            shard1: shard1,
+            shard2: shard2WithDup,
+            indexWeightMap: nil
+        )
+        #expect(throws: BasaltError.self) {
+            _ = try UniversalModelConverter.extractMatryoshkaSubmodel(from: unindexedDir, to: unindexedDst, granularityRaw: "small")
+        }
+        #expect(!fm.fileExists(atPath: unindexedDst.path))
+
+        let indexedDir = tmp.appending(component: "indexed_dup")
+        let indexedDst = tmp.appending(component: "indexed_dup_child")
+        let weightMap = Self.makeWeightMap(shard1Keys: shard1.keys, shard2Keys: shard2.keys)
+        try Self.writeShardedFixture(
+            to: indexedDir,
+            configData: configData,
+            shard1: shard1,
+            shard2: shard2WithDup,
+            indexWeightMap: weightMap
+        )
+        #expect(throws: BasaltError.self) {
+            _ = try UniversalModelConverter.extractMatryoshkaSubmodel(from: indexedDir, to: indexedDst, granularityRaw: "small")
+        }
+        #expect(!fm.fileExists(atPath: indexedDst.path))
+
+        let cleanDir = tmp.appending(component: "indexed_clean")
+        let cleanDst = tmp.appending(component: "indexed_clean_child")
+        try Self.writeShardedFixture(
+            to: cleanDir,
+            configData: configData,
+            shard1: shard1,
+            shard2: shard2,
+            indexWeightMap: weightMap
+        )
+        let subConfig = try UniversalModelConverter.extractMatryoshkaSubmodel(from: cleanDir, to: cleanDst, granularityRaw: "small")
+        #expect(subConfig.hiddenSize < parent.configuration.hiddenSize)
+    }
+
+    @Test("extractMatryoshkaSubmodel ignores mtp.safetensors sidecar and rejects missing indexed shards or tensors without publishing child")
+    func extractMatryoshkaIgnoresSidecarAndRejectsMissingIndexedShard() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appending(component: "frontier2027-mat-sidecar-\(UUID().uuidString)")
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let parent = try #require(try TinyModel.make(.matformer) as? MatFormerModel)
+        let configData = Data(TinyModel.Family.matformer.config.utf8)
+        let allWeights = Dictionary(uniqueKeysWithValues: parent.parameters().flattened())
+        let qProjKey = "model.layers.0.self_attn.q_proj.weight"
+        let qProj = try #require(allWeights[qProjKey])
+
+        let sidecarDir = tmp.appending(component: "with_sidecar")
+        let sidecarDst = tmp.appending(component: "with_sidecar_child")
+        try fm.createDirectory(at: sidecarDir, withIntermediateDirectories: true)
+        try configData.write(to: sidecarDir.appending(component: "config.json"))
+        try MLX.save(arrays: allWeights, url: sidecarDir.appending(component: "model.safetensors"))
+        try MLX.save(arrays: [qProjKey: MLXArray.zeros(like: qProj)], url: sidecarDir.appending(component: "mtp.safetensors"))
+
+        let subConfig = try UniversalModelConverter.extractMatryoshkaSubmodel(from: sidecarDir, to: sidecarDst, granularityRaw: "small")
+        let child = MatFormerModel(subConfig)
+        let loaded = try MLX.loadArrays(url: sidecarDst.appending(component: "model.safetensors"))
+        try child.update(parameters: ModuleParameters.unflattened(loaded), verify: .noUnusedKeys)
+        let prompt = MLXArray([Int32(3), 7, 11, 15]).reshaped(1, 4)
+        let expectedLogits = try parent.forward(prompt, granularity: .small, cache: nil)
+        let actualLogits = try child.forward(prompt, granularity: .extraLarge, cache: nil)
+        eval(expectedLogits, actualLogits)
+        #expect(abs(expectedLogits - actualLogits).max().item(Float.self) < 1e-4)
+
+        let (shard1, shard2, _) = try Self.splitMatFormerWeights(for: parent)
+        let weightMap = Self.makeWeightMap(shard1Keys: shard1.keys, shard2Keys: shard2.keys)
+        let missingShardDir = tmp.appending(component: "missing_shard")
+        let missingShardDst = tmp.appending(component: "missing_shard_child")
+        try Self.writeShardedFixture(to: missingShardDir, configData: configData, shard1: shard1, shard2: nil, indexWeightMap: weightMap)
+        #expect(throws: BasaltError.self) {
+            _ = try UniversalModelConverter.extractMatryoshkaSubmodel(from: missingShardDir, to: missingShardDst, granularityRaw: "small")
+        }
+        #expect(!fm.fileExists(atPath: missingShardDst.path))
+
+        var truncatedShard2 = shard2
+        truncatedShard2.removeValue(forKey: try #require(truncatedShard2.keys.sorted().first))
+        let missingTensorDir = tmp.appending(component: "missing_tensor")
+        let missingTensorDst = tmp.appending(component: "missing_tensor_child")
+        try Self.writeShardedFixture(to: missingTensorDir, configData: configData, shard1: shard1, shard2: truncatedShard2, indexWeightMap: weightMap)
+        #expect(throws: BasaltError.self) {
+            _ = try UniversalModelConverter.extractMatryoshkaSubmodel(from: missingTensorDir, to: missingTensorDst, granularityRaw: "small")
+        }
+        #expect(!fm.fileExists(atPath: missingTensorDst.path))
+    }
+}
+
+extension Frontier2027IntegrationTests {
+    @Test("extractMatryoshkaSubmodel rejects empty quant metadata, mistyped bits string, and mismatched packing alongside 4-bit affine control")
+    func extractMatryoshkaRejectsInvalidOrMismatchedQuantMetadata() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appending(component: "frontier2027-mat-qmeta-\(UUID().uuidString)")
+        let controlDir = tmp.appending(component: "control_q4")
+        let controlDst = tmp.appending(component: "control_q4_child")
+        try fm.createDirectory(at: controlDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let (parent, rawJSON) = try Self.writeQuantizedMatFormerFixture(to: controlDir)
+        _ = try UniversalModelConverter.extractMatryoshkaSubmodel(
+            from: controlDir, to: controlDst, granularityRaw: "custom:0.5,0.5,0.5"
+        )
+        let childConfigData = try Data(contentsOf: controlDst.appending(component: "config.json"))
+        let baseConfig = try JSONDecoder.json5().decode(BaseConfiguration.self, from: childConfigData)
+        let perLayer = try #require(baseConfig.perLayerQuantization)
+        let child = try MatFormerModel(configurationData: childConfigData)
+        try loadWeights(modelDirectory: controlDst, model: child, perLayerQuantization: perLayer)
+        let prompt = MLXArray([Int32(2), 5, 9, 13]).reshaped(1, 4)
+        let parentLogits = try parent.forward(prompt, granularity: .custom(widthRatio: 0.5, ffnRatio: 0.5, depthRatio: 0.5), cache: nil)
+        let childLogits = try child.forward(prompt, granularity: .extraLarge, cache: nil)
+        eval(parentLogits, childLogits)
+        #expect(abs(parentLogits - childLogits).max().item(Float.self) < 1e-4)
+
+        let invalidPayloads: [(String, [String: Any])] = [
+            ("empty_quant", [:]),
+            ("string_bits", ["bits": "4", "group_size": 32, "mode": "affine"]),
+            ("mismatch_bits", ["bits": 8, "group_size": 32, "mode": "affine"]),
+            ("mismatch_group_size", ["bits": 4, "group_size": 64, "mode": "affine"]),
+            ("mismatch_mode", ["bits": 4, "group_size": 32, "mode": "mxfp4"]),
+            ("mismatch_override", [
+                "bits": 4, "group_size": 32, "mode": "affine",
+                "model.layers.0.mlp.gate_proj": ["bits": 4, "group_size": 32, "mode": "affine"] as [String: Any],
+            ]),
+        ]
+        let sourceWeightsURL = controlDir.appending(component: "model.safetensors")
+        for (label, quantPayload) in invalidPayloads {
+            let badDir = tmp.appending(component: "bad_\(label)")
+            let badDst = tmp.appending(component: "child_\(label)")
+            try fm.createDirectory(at: badDir, withIntermediateDirectories: true)
+            try fm.copyItem(at: sourceWeightsURL, to: badDir.appending(component: "model.safetensors"))
+            var badJSON = rawJSON
+            badJSON["quantization"] = quantPayload
+            try JSONSerialization.data(withJSONObject: badJSON).write(to: badDir.appending(component: "config.json"))
+            #expect(throws: BasaltError.self) {
+                _ = try UniversalModelConverter.extractMatryoshkaSubmodel(
+                    from: badDir, to: badDst, granularityRaw: "custom:0.5,0.5,0.5"
+                )
+            }
+            #expect(!fm.fileExists(atPath: badDst.path))
+        }
+        let leftovers = try fm.contentsOfDirectory(atPath: tmp.path).filter { $0.contains(".staging-") }
+        #expect(leftovers.isEmpty)
+    }
+}
+
+extension Frontier2027IntegrationTests {
+    private static func splitMatFormerWeights(
+        for model: MatFormerModel
+    ) throws -> (shard1: [String: MLXArray], shard2: [String: MLXArray], dupKey: String) {
+        let flat = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+        let dupKey = "model.layers.0.self_attn.q_proj.weight"
+        let dupTensor = try #require(flat[dupKey])
+        var shard1: [String: MLXArray] = [dupKey: dupTensor]
+        var shard2: [String: MLXArray] = [:]
+        let remaining = flat.keys.filter { $0 != dupKey }.sorted()
+        let midpoint = remaining.count / 2
+        for (idx, key) in remaining.enumerated() {
+            if idx < midpoint {
+                shard1[key] = flat[key]
+            } else {
+                shard2[key] = flat[key]
+            }
+        }
+        return (shard1, shard2, dupKey)
+    }
+
+    private static func makeWeightMap(
+        shard1Keys: Dictionary<String, MLXArray>.Keys,
+        shard2Keys: Dictionary<String, MLXArray>.Keys
+    ) -> [String: String] {
+        var map: [String: String] = [:]
+        for key in shard1Keys { map[key] = "model-00001-of-00002.safetensors" }
+        for key in shard2Keys { map[key] = "model-00002-of-00002.safetensors" }
+        return map
+    }
+
+    private static func writeShardedFixture(
+        to dir: URL,
+        configData: Data,
+        shard1: [String: MLXArray],
+        shard2: [String: MLXArray]?,
+        indexWeightMap: [String: String]?
+    ) throws {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try configData.write(to: dir.appending(component: "config.json"))
+        try MLX.save(arrays: shard1, url: dir.appending(component: "model-00001-of-00002.safetensors"))
+        if let shard2 {
+            try MLX.save(arrays: shard2, url: dir.appending(component: "model-00002-of-00002.safetensors"))
+        }
+        if let indexWeightMap {
+            let indexJSON: [String: Any] = ["metadata": [String: String](), "weight_map": indexWeightMap]
+            let data = try JSONSerialization.data(withJSONObject: indexJSON, options: [.sortedKeys])
+            try data.write(to: dir.appending(component: "model.safetensors.index.json"))
+        }
+    }
+}
+
+extension Frontier2027IntegrationTests {
+    @Test("extractMatryoshkaSubmodel rejects fallback packed-width overflow on unrecognized retained prefix without publishing child")
+    func extractMatryoshkaFallbackPackedWidthOverflowRejected() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appending(component: "frontier2027-mat-qoverflow-\(UUID().uuidString)")
+        let badDir = tmp.appending(component: "parent_overflow")
+        let badDst = tmp.appending(component: "child_overflow")
+        try fm.createDirectory(at: badDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let parent = try #require(try TinyModel.make(.matformer) as? MatFormerModel)
+        var rawJSON = try #require(
+            JSONSerialization.jsonObject(with: Data(TinyModel.Family.matformer.config.utf8)) as? [String: Any]
+        )
+        rawJSON["quantization"] = ["bits": 4, "group_size": 1 << 62, "mode": "affine"]
+        try JSONSerialization.data(withJSONObject: rawJSON, options: [.sortedKeys])
+            .write(to: badDir.appending(component: "config.json"))
+
+        var weights = Dictionary(uniqueKeysWithValues: parent.parameters().flattened())
+        weights["aux.weight"] = MLXArray([UInt32(0)]).reshaped(1, 1)
+        weights["aux.scales"] = MLXArray([Float(1)]).reshaped(1, 1)
+        weights["aux.biases"] = MLXArray([Float(0)]).reshaped(1, 1)
+        try MLX.save(arrays: weights, url: badDir.appending(component: "model.safetensors"))
+
+        let caught = #expect(throws: BasaltError.self) {
+            _ = try UniversalModelConverter.extractMatryoshkaSubmodel(
+                from: badDir, to: badDst, granularityRaw: "small"
+            )
+        }
+        guard case .modelConfigurationInvalid(let path, _)? = caught else {
+            Issue.record("Expected modelConfigurationInvalid, got \(String(describing: caught))")
+            return
+        }
+        #expect(path == "aux")
+        #expect(!fm.fileExists(atPath: badDst.path))
+        let leftovers = try fm.contentsOfDirectory(atPath: tmp.path).filter { $0.contains(".staging-") }
+        #expect(leftovers.isEmpty)
+
+        let overflowSpec = MatryoshkaQuantSpec(bits: 4, groupSize: 1 << 62, mode: "affine")
+        let validSpec = MatryoshkaQuantSpec(bits: 4, groupSize: 32, mode: "affine")
+        #expect(!UniversalModelConverter.matchesFallbackPackedWidth(weightCols: 1, scaleCols: 1, spec: overflowSpec))
+        #expect(!UniversalModelConverter.matchesFallbackPackedWidth(weightCols: 1, scaleCols: 2, spec: overflowSpec))
+        #expect(!UniversalModelConverter.matchesFallbackPackedWidth(weightCols: Int.max, scaleCols: 1, spec: validSpec))
+        #expect(UniversalModelConverter.matchesFallbackPackedWidth(weightCols: 4, scaleCols: 1, spec: validSpec))
+    }
+
+    @Test("extractMatryoshkaSubmodel publishes child for valid packed unrecognized retained prefix")
+    func extractMatryoshkaFallbackPackedWidthValidControl() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appending(component: "frontier2027-mat-qvalid-\(UUID().uuidString)")
+        let srcDir = tmp.appending(component: "parent_valid")
+        let dstDir = tmp.appending(component: "child_valid")
+        try fm.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let parent = try #require(try TinyModel.make(.matformer) as? MatFormerModel)
+        var rawJSON = try #require(
+            JSONSerialization.jsonObject(with: Data(TinyModel.Family.matformer.config.utf8)) as? [String: Any]
+        )
+        rawJSON["quantization"] = ["bits": 4, "group_size": 32, "mode": "affine"]
+        try JSONSerialization.data(withJSONObject: rawJSON, options: [.sortedKeys])
+            .write(to: srcDir.appending(component: "config.json"))
+
+        var weights = Dictionary(uniqueKeysWithValues: parent.parameters().flattened())
+        weights["aux.weight"] = MLXArray([UInt32(1), 2, 3, 4]).reshaped(1, 4)
+        weights["aux.scales"] = MLXArray([Float(1)]).reshaped(1, 1)
+        weights["aux.biases"] = MLXArray([Float(0)]).reshaped(1, 1)
+        try MLX.save(arrays: weights, url: srcDir.appending(component: "model.safetensors"))
+
+        let subConfig = try UniversalModelConverter.extractMatryoshkaSubmodel(
+            from: srcDir, to: dstDir, granularityRaw: "small"
+        )
+        #expect(subConfig.hiddenSize < parent.configuration.hiddenSize)
+        let loaded = try MLX.loadArrays(url: dstDir.appending(component: "model.safetensors"))
+        let auxWeight = try #require(loaded["aux.weight"])
+        #expect(auxWeight.dtype == .uint32)
+        #expect(auxWeight.shape == [1, 4])
+        #expect(loaded["aux.scales"]?.shape == [1, 1])
+        #expect(loaded["aux.biases"]?.shape == [1, 1])
+        let childConfigData = try Data(contentsOf: dstDir.appending(component: "config.json"))
+        let childRaw = try #require(JSONSerialization.jsonObject(with: childConfigData) as? [String: Any])
+        let childQuant = try #require(childRaw["quantization"] as? [String: Any])
+        #expect(childQuant["bits"] as? Int == 4)
+        #expect(childQuant["group_size"] as? Int == 32)
+    }
+}
