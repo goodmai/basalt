@@ -504,21 +504,25 @@ private enum MatFormerWeightSlicer {
             consumed.insert(k)
         }
         if let w = weights[wKey], let s = weights[sKey] {
-            let groupSize = rule.fullIn / max(1, s.dim(1))
-            let bits = (w.dim(1) * 32) / max(1, rule.fullIn)
-            guard groupSize > 0, rule.inWidth % groupSize == 0, (rule.inWidth * bits) % 32 == 0 else {
-                throw .modelConfigurationInvalid(
-                    path: prefix,
-                    reason: "Quantized slice width \(rule.inWidth) is not aligned to groupSize \(groupSize)."
-                )
+            guard w.dtype == .uint32, w.ndim == 2, s.ndim == 2,
+                  w.dim(0) == rule.fullOut, s.dim(0) == rule.fullOut,
+                  s.dim(1) > 0, rule.fullIn % s.dim(1) == 0, (w.dim(1) * 32) % rule.fullIn == 0
+            else {
+                throw .modelConfigurationInvalid(path: prefix, reason: "Unsupported packed quantization tensor layout for \(prefix).")
+            }
+            let groupSize = rule.fullIn / s.dim(1)
+            let bits = (w.dim(1) * 32) / rule.fullIn
+            guard [2, 3, 4, 5, 6, 8].contains(bits),
+                  groupSize > 0, rule.inWidth % groupSize == 0, (rule.inWidth * bits) % 32 == 0,
+                  weights[bKey].map({ $0.shape == s.shape }) ?? true
+            else {
+                throw .modelConfigurationInvalid(path: prefix, reason: "Quantized slice width \(rule.inWidth) is incompatible with bits=\(bits), groupSize=\(groupSize).")
             }
             let packedIn = (rule.inWidth * bits) / 32
             let groups = rule.inWidth / groupSize
             extracted[wKey] = stopGradient(w[0 ..< rule.outWidth, 0 ..< packedIn])
             extracted[sKey] = stopGradient(s[0 ..< rule.outWidth, 0 ..< groups])
-            if let b = weights[bKey] {
-                extracted[bKey] = stopGradient(b[0 ..< rule.outWidth, 0 ..< groups])
-            }
+            if let b = weights[bKey] { extracted[bKey] = stopGradient(b[0 ..< rule.outWidth, 0 ..< groups]) }
         } else if let w = weights[wKey] {
             extracted[wKey] = stopGradient(w[0 ..< rule.outWidth, 0 ..< rule.inWidth])
         }
@@ -534,17 +538,26 @@ private enum MatFormerWeightSlicer {
         }
     }
 
-    private static func detectQuantizedGroupSize(
-        in weights: [String: MLXArray],
-        config: MatFormerConfiguration
-    ) -> Int {
-        for suffix in ["model.layers.0.self_attn.q_proj.scales", "layers.0.self_attn.q_proj.scales"] {
-            if let scales = weights[suffix], scales.ndim == 2, scales.dim(1) > 0 {
-                let gs = config.hiddenSize / scales.dim(1)
-                if gs > 0, config.hiddenSize % gs == 0 { return gs }
+    private static func detectQuantizedGroupSize(in weights: [String: MLXArray], config: MatFormerConfiguration) -> Int {
+        var resolved = 0
+        for (key, scales) in weights where key.hasSuffix(".scales") && scales.ndim == 2 && scales.dim(1) > 0 {
+            let p = String(key.dropLast(".scales".count))
+            let fullIn: Int? = p.hasSuffix(".down_proj") ? config.intermediateSize
+                : p.hasSuffix(".o_proj") ? (config.numAttentionHeads * config.resolvedHeadDim)
+                : (p.hasSuffix(".q_proj") || p.hasSuffix(".k_proj") || p.hasSuffix(".v_proj") || p.hasSuffix(".gate_proj") || p.hasSuffix(".up_proj") || p.hasSuffix("embed_tokens") || p == "lm_head") ? config.hiddenSize
+                : nil
+            if let fullIn, fullIn % scales.dim(1) == 0 {
+                let gs = fullIn / scales.dim(1)
+                resolved = resolved == 0 ? gs : lcm(resolved, gs)
             }
         }
-        return 0
+        return resolved
+    }
+
+    private static func lcm(_ a: Int, _ b: Int) -> Int {
+        var x = abs(a), y = abs(b)
+        while y != 0 { (x, y) = (y, x % y) }
+        return x == 0 ? 0 : (a / x) * b
     }
 
     private static func tensorPrefix(for key: String) -> String {

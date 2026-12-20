@@ -293,6 +293,49 @@ struct HNetInferenceTests {
         #expect(hnetCache.innerState().isEmpty)
     }
 
+    @Test("HNetCache marks snapshot-only, refuses mid-batch trim, invalidates stale history on restore, and matches fresh 5-token replay")
+    func cacheSnapshotOnlyAndMidBatchSpeculativeReplay() throws {
+        let cfg = try Self.makeTinyConfig(stages: 2)
+        let model = HNetModel(cfg)
+        let cache = try model.newCache(parameters: nil)
+        let hnetCache = try #require(cache.hnetCache)
+        #expect(hnetCache.isTrimmable == false)
+        #expect(hnetCache.isTrimmable(after: 1) == false)
+        #expect(hnetCache.isSnapshotOnly == true)
+
+        let prefix4: [Int32] = [254, 72, 101, 108]
+        let batch3: [Int32] = [108, 111, 33]
+        let probe: [Int32] = [63]
+        _ = model(MLXArray(prefix4).reshaped(1, 4), cache: cache)
+        eval(cache)
+        let snap4 = hnetCache.captureSnapshot()
+        #expect(hnetCache.offset == 4)
+
+        _ = model(MLXArray(batch3).reshaped(1, 3), cache: cache)
+        eval(cache)
+        #expect(hnetCache.offset == 7)
+        #expect(hnetCache.trim(2) == 0)
+        #expect(hnetCache.offset == 7)
+
+        hnetCache.restore(from: snap4)
+        #expect(hnetCache.offset == 4)
+        #expect(hnetCache.rollbackPointCount == 0)
+        _ = model(MLXArray([batch3[0]]).reshaped(1, 1), cache: cache)
+        let nextAfterReplay = model(MLXArray(probe).reshaped(1, 1), cache: cache)
+        eval(nextAfterReplay)
+        #expect(hnetCache.offset == 6)
+
+        let freshCache = try model.newCache(parameters: nil)
+        let fiveTokens = prefix4 + [batch3[0]]
+        _ = model(MLXArray(fiveTokens).reshaped(1, 5), cache: freshCache)
+        let freshNext = model(MLXArray(probe).reshaped(1, 1), cache: freshCache)
+        eval(freshNext)
+        #expect(freshCache.hnetCache?.offset == 6)
+
+        let diff = abs(nextAfterReplay - freshNext).max().item(Float.self)
+        #expect(diff < 1e-4)
+    }
+
     @Test("Sanitize transposes PyTorch conv1d weights and drops rotary buffers")
     func sanitizeCartesiaWeights() throws {
         let cfg = try Self.makeTinyConfig(stages: 1)

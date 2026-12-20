@@ -92,8 +92,8 @@ public final class HNetCache: KVCache {
     }
 
     public var maxSize: Int? { nil }
-    public var isTrimmable: Bool { offset == 0 || !history.isEmpty }
-    public func isTrimmable(after positions: Int) -> Bool { true }
+    public var isTrimmable: Bool { false }
+    public func isTrimmable(after _: Int) -> Bool { false }
     public var rollbackPointCount: Int { history.count }
 
     public func innerState() -> [MLXArray] {
@@ -156,7 +156,7 @@ public final class HNetCache: KVCache {
 
     public func copy() -> any KVCache {
         let copied = HNetCache(configuration: configuration, maxRollbackHistory: maxRollbackHistory)
-        copied.restore(from: captureSnapshot())
+        copied.applySnapshot(captureSnapshot())
         copied.history = history.map { snap in
             HNetCacheSnapshot(
                 tokenOffset: snap.tokenOffset,
@@ -178,15 +178,22 @@ extension HNetCache {
     }
 
     public func restore(from snapshot: HNetCacheSnapshot) {
+        guard applySnapshot(snapshot) else { return }
+        history.removeAll(keepingCapacity: true)
+    }
+
+    @discardableResult
+    private func applySnapshot(_ snapshot: HNetCacheSnapshot) -> Bool {
         guard snapshot.stages.count == stages.count,
               snapshot.trunkState.count == trunkState.count
         else {
-            return
+            return false
         }
         let nextStages = snapshot.stages.map { $0.detachedCopy() }
         let nextTrunk = snapshot.trunkState.map { $0.detachedCopy() }
         stages = nextStages
         trunkState = nextTrunk
+        return true
     }
 
     public func recordRollbackPoint() {
@@ -220,7 +227,7 @@ extension HNetCache {
             return false
         }
         let targetSnap = history[matchIdx]
-        restore(from: targetSnap)
+        applySnapshot(targetSnap)
         if matchIdx + 1 < history.count {
             history.removeSubrange((matchIdx + 1) ..< history.count)
         }

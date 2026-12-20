@@ -109,3 +109,130 @@ struct Frontier2027IntegrationTests {
         #expect(maxDiff < 1e-4)
     }
 }
+
+extension Frontier2027IntegrationTests {
+    @Test("extractMatryoshkaSubmodel guards parent/existing destinations and cleans staging on copy failure")
+    func extractMatryoshkaDestinationGuardsAndAtomicRollback() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appending(component: "frontier2027-mat-guards-\(UUID().uuidString)")
+        let srcDir = tmp.appending(component: "parent")
+        let aliasDir = tmp.appending(component: "parent_alias")
+        let populatedDir = tmp.appending(component: "existing_child")
+        try fm.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: populatedDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let parent = try #require(try TinyModel.make(.matformer) as? MatFormerModel)
+        let configData = Data(TinyModel.Family.matformer.config.utf8)
+        let configURL = srcDir.appending(component: "config.json")
+        let weightsURL = srcDir.appending(component: "model.safetensors")
+        try configData.write(to: configURL)
+        try MLX.save(arrays: Dictionary(uniqueKeysWithValues: parent.parameters().flattened()), url: weightsURL)
+        try fm.createSymbolicLink(at: aliasDir, withDestinationURL: srcDir)
+        let origConfigBytes = try Data(contentsOf: configURL)
+        let origWeightsBytes = try Data(contentsOf: weightsURL)
+
+        #expect(throws: BasaltError.self) {
+            _ = try UniversalModelConverter.extractMatryoshkaSubmodel(from: srcDir, to: srcDir, granularityRaw: "small")
+        }
+        #expect(throws: BasaltError.self) {
+            _ = try UniversalModelConverter.extractMatryoshkaSubmodel(from: srcDir, to: aliasDir, granularityRaw: "small")
+        }
+        #expect(throws: BasaltError.self) {
+            _ = try UniversalModelConverter.extractMatryoshkaSubmodel(from: srcDir, to: populatedDir, granularityRaw: "small")
+        }
+
+        let unreadableSidecar = srcDir.appending(component: "tokenizer.json")
+        try Data("{}".utf8).write(to: unreadableSidecar)
+        try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: unreadableSidecar.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: unreadableSidecar.path) }
+        let failedChild = tmp.appending(component: "failed_child")
+        #expect(throws: BasaltError.self) {
+            _ = try UniversalModelConverter.extractMatryoshkaSubmodel(from: srcDir, to: failedChild, granularityRaw: "small")
+        }
+        #expect(!fm.fileExists(atPath: failedChild.path))
+        let leftovers = try fm.contentsOfDirectory(atPath: tmp.path).filter { $0.contains(".staging-") }
+        #expect(leftovers.isEmpty)
+        #expect(try Data(contentsOf: configURL) == origConfigBytes)
+        #expect(try Data(contentsOf: weightsURL) == origWeightsBytes)
+    }
+
+    @Test("extractMatryoshkaSubmodel preserves 4-bit affine quantization with layer overrides and reloads through normal loader")
+    func extractQuantizedMatryoshkaSubmodelAndReload() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appending(component: "frontier2027-mat-quant-\(UUID().uuidString)")
+        let srcDir = tmp.appending(component: "parent_q4")
+        let dstDir = tmp.appending(component: "child_q4_small")
+        try fm.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let (parent, rawJSON) = try Self.writeQuantizedMatFormerFixture(to: srcDir)
+        let subConfig = try UniversalModelConverter.extractMatryoshkaSubmodel(
+            from: srcDir, to: dstDir, granularityRaw: "custom:0.5,0.5,0.5"
+        )
+        #expect(subConfig.hiddenSize == 32)
+        #expect(subConfig.numHiddenLayers == 1)
+
+        let childConfigData = try Data(contentsOf: dstDir.appending(component: "config.json"))
+        let childRaw = try #require(JSONSerialization.jsonObject(with: childConfigData) as? [String: Any])
+        let childQuant = try #require(childRaw["quantization"] as? [String: Any])
+        #expect(childQuant["bits"] as? Int == 4)
+        #expect(childQuant["group_size"] as? Int == 32)
+        #expect(childQuant["model.layers.0.mlp.gate_proj"] != nil)
+        #expect(childQuant["model.layers.1.mlp.gate_proj"] == nil)
+
+        let baseConfig = try JSONDecoder.json5().decode(BaseConfiguration.self, from: childConfigData)
+        let perLayer = try #require(baseConfig.perLayerQuantization)
+        let child = try MatFormerModel(configurationData: childConfigData)
+        try loadWeights(modelDirectory: dstDir, model: child, perLayerQuantization: perLayer)
+
+        let prompt = MLXArray([Int32(2), 5, 9, 13]).reshaped(1, 4)
+        let parentSliced = try parent.forward(prompt, granularity: .custom(widthRatio: 0.5, ffnRatio: 0.5, depthRatio: 0.5), cache: nil)
+        let childFull = try child.forward(prompt, granularity: .extraLarge, cache: nil)
+        eval(parentSliced, childFull)
+        #expect(abs(parentSliced - childFull).max().item(Float.self) < 1e-4)
+        #expect(MLX.argMax(parentSliced, axis: -1).asArray(Int32.self) == MLX.argMax(childFull, axis: -1).asArray(Int32.self))
+
+        let badDir = tmp.appending(component: "parent_nf4")
+        try fm.createDirectory(at: badDir, withIntermediateDirectories: true)
+        var badJSON = rawJSON
+        badJSON["quantization"] = ["bits": 4, "group_size": 32, "mode": "nf4"]
+        try JSONSerialization.data(withJSONObject: badJSON).write(to: badDir.appending(component: "config.json"))
+        let badDst = tmp.appending(component: "child_nf4")
+        #expect(throws: BasaltError.self) {
+            _ = try UniversalModelConverter.extractMatryoshkaSubmodel(from: badDir, to: badDst, granularityRaw: "small")
+        }
+        #expect(!fm.fileExists(atPath: badDst.path))
+    }
+
+    private static func writeQuantizedMatFormerFixture(to srcDir: URL) throws -> (MatFormerModel, [String: Any]) {
+        let parentCfg = MatFormerConfiguration {
+            $0.hiddenSize = 64
+            $0.numHiddenLayers = 2
+            $0.intermediateSize = 128
+            $0.numAttentionHeads = 4
+            $0.numKeyValueHeads = 2
+            $0.headDim = 16
+            $0.vocabSize = 128
+            $0.matformerFactors = [1.0, 0.5]
+        }
+        let parent = MatFormerModel(parentCfg)
+        eval(parent)
+        quantize(model: parent) { path, module in
+            guard module is Linear else { return nil }
+            if path.hasSuffix(".mlp.gate_proj") { return (groupSize: 32, bits: 8, mode: .affine) }
+            return (groupSize: 32, bits: 4, mode: .affine)
+        }
+        eval(parent)
+        var rawJSON = try #require(JSONSerialization.jsonObject(with: try JSONEncoder().encode(parentCfg)) as? [String: Any])
+        rawJSON["quantization"] = [
+            "bits": 4, "group_size": 32, "mode": "affine",
+            "model.layers.0.mlp.gate_proj": ["bits": 8, "group_size": 32, "mode": "affine"],
+            "model.layers.1.mlp.gate_proj": ["bits": 8, "group_size": 32, "mode": "affine"],
+        ] as [String: Any]
+        try JSONSerialization.data(withJSONObject: rawJSON, options: [.prettyPrinted, .sortedKeys])
+            .write(to: srcDir.appending(component: "config.json"))
+        try MLX.save(arrays: Dictionary(uniqueKeysWithValues: parent.parameters().flattened()), url: srcDir.appending(component: "model.safetensors"))
+        return (parent, rawJSON)
+    }
+}
