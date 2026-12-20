@@ -11,6 +11,18 @@ public enum MatryoshkaDynamicSlicer {
         inWidth: Int,
         outWidth: Int
     ) -> MLXArray {
+        if let macaq = linear as? MACaQQuantizedLinear {
+            return applyMACaQLinear(macaq, input: input, inWidth: inWidth, outWidth: outWidth)
+        }
+        if let nf4 = linear as? NF4Linear {
+            return applyNF4Linear(nf4, input: input, inWidth: inWidth, outWidth: outWidth)
+        }
+        if let ql = linear as? QuantizedLinear {
+            return applyQuantizedLinear(ql, input: input, inWidth: inWidth, outWidth: outWidth)
+        }
+        let fullOut = linear.weight.dim(0)
+        let fullIn = linear.weight.dim(1)
+        precondition(inWidth > 0 && outWidth > 0 && inWidth <= fullIn && outWidth <= fullOut)
         let weightSlice = linear.weight[0 ..< outWidth, 0 ..< inWidth]
         let output = matmul(input, weightSlice.T)
         if let bias = linear.bias {
@@ -24,6 +36,7 @@ public enum MatryoshkaDynamicSlicer {
         input: MLXArray,
         width: Int
     ) -> MLXArray {
+        precondition(width > 0 && width <= norm.weight.dim(0))
         let weightSlice = norm.weight[0 ..< width]
         return MLXFast.rmsNorm(input, weight: weightSlice, eps: norm.eps)
     }
@@ -33,7 +46,23 @@ public enum MatryoshkaDynamicSlicer {
         tokens: MLXArray,
         width: Int
     ) -> MLXArray {
-        take(embedding.weight[0..., 0 ..< width], tokens, axis: 0)
+        if let qe = embedding as? QuantizedEmbedding {
+            return applyQuantizedEmbedding(qe, tokens: tokens, width: width)
+        }
+        precondition(width > 0 && width <= embedding.weight.dim(1))
+        return take(embedding.weight[0..., 0 ..< width], tokens, axis: 0)
+    }
+
+    public static func applyEmbeddingAsLinear(
+        _ embedding: Embedding,
+        input: MLXArray,
+        width: Int
+    ) -> MLXArray {
+        if let qe = embedding as? QuantizedEmbedding {
+            return applyQuantizedEmbeddingAsLinear(qe, input: input, width: width)
+        }
+        precondition(width > 0 && width <= embedding.weight.dim(1))
+        return matmul(input, embedding.weight[0..., 0 ..< width].T)
     }
 
     public static func applySwiGLUMLP(
@@ -47,6 +76,164 @@ public enum MatryoshkaDynamicSlicer {
         let gated = silu(applyLinear(gate, input: input, inWidth: width, outWidth: intermediateWidth))
         let upProj = applyLinear(up, input: input, inWidth: width, outWidth: intermediateWidth)
         return applyLinear(down, input: gated * upProj, inWidth: intermediateWidth, outWidth: width)
+    }
+}
+
+extension MatryoshkaDynamicSlicer {
+    private static func applyQuantizedLinear(
+        _ ql: QuantizedLinear,
+        input: MLXArray,
+        inWidth: Int,
+        outWidth: Int
+    ) -> MLXArray {
+        let (fullOut, fullIn) = ql.shape
+        precondition(inWidth > 0 && outWidth > 0 && inWidth <= fullIn && outWidth <= fullOut)
+        let scalarOrNoGS = ql.globalScale == nil || ql.globalScale!.size == 1
+        if inWidth % ql.groupSize == 0, (inWidth * ql.bits) % 32 == 0, scalarOrNoGS {
+            let packedIn = (inWidth * ql.bits) / 32
+            let groups = inWidth / ql.groupSize
+            let wSlice = ql.weight[0 ..< outWidth, 0 ..< packedIn]
+            let sSlice = ql.scales[0 ..< outWidth, 0 ..< groups]
+            let bSlice = ql.biases.map { $0[0 ..< outWidth, 0 ..< groups] }
+            var output = quantizedMM(
+                input, wSlice, scales: sSlice, biases: bSlice,
+                transpose: true, groupSize: ql.groupSize, bits: ql.bits, mode: ql.mode
+            )
+            if let gs = ql.globalScale {
+                output = (output * (gs.asType(.float32) / Float(448 * 6))).asType(output.dtype)
+            }
+            return ql.bias.map { output + $0[0 ..< outWidth] } ?? output
+        }
+        let q = BaseConfiguration.Quantization(groupSize: ql.groupSize, bits: ql.bits, mode: ql.mode)
+        let rowGS = ql.globalScale.map { gs in
+            UniversalSourceReader.isPerLeadingSliceGlobalScale(gs, count: fullOut) ? gs[0 ..< outWidth] : gs
+        }
+        let dense = UniversalSourceReader.dequantizeWithGlobalScale(
+            ql.weight[0 ..< outWidth, 0...],
+            scales: ql.scales[0 ..< outWidth, 0...],
+            biases: ql.biases.map { $0[0 ..< outWidth, 0...] },
+            globalScale: rowGS,
+            quantization: q,
+            dtype: input.dtype
+        )
+        let output = matmul(input, dense[0..., 0 ..< inWidth].T)
+        return ql.bias.map { output + $0[0 ..< outWidth] } ?? output
+    }
+
+    private static func applyNF4Linear(
+        _ nf4: NF4Linear,
+        input: MLXArray,
+        inWidth: Int,
+        outWidth: Int
+    ) -> MLXArray {
+        let (fullOut, fullIn) = nf4.shape
+        precondition(inWidth > 0 && outWidth > 0 && inWidth <= fullIn && outWidth <= fullOut)
+        if inWidth % nf4.groupSize == 0, inWidth % 8 == 0 {
+            let packedIn = inWidth / 8
+            let groups = inWidth / nf4.groupSize
+            let output = NF4Metal.matmul(
+                input,
+                codes: nf4.weight[0 ..< outWidth, 0 ..< packedIn],
+                scales: nf4.scales[0 ..< outWidth, 0 ..< groups],
+                groupSize: nf4.groupSize,
+                training: nf4.training
+            )
+            return nf4.bias.map { output + $0[0 ..< outWidth] } ?? output
+        }
+        let dense = NF4Metal.dequantized(
+            nf4.weight[0 ..< outWidth, 0...],
+            scales: nf4.scales[0 ..< outWidth, 0...],
+            groupSize: nf4.groupSize,
+            dtype: input.dtype
+        )
+        let output = matmul(input, dense[0..., 0 ..< inWidth].T)
+        return nf4.bias.map { output + $0[0 ..< outWidth] } ?? output
+    }
+
+    private static func applyMACaQLinear(
+        _ macaq: MACaQQuantizedLinear,
+        input: MLXArray,
+        inWidth: Int,
+        outWidth: Int
+    ) -> MLXArray {
+        let (fullOut, fullIn) = macaq.shape
+        precondition(inWidth > 0 && outWidth > 0 && inWidth <= fullIn && outWidth <= fullOut)
+        if inWidth == fullIn, outWidth == fullOut {
+            return macaq(input)
+        }
+        let dense = macaq.unrotatedDenseWeight()[0 ..< outWidth, 0 ..< inWidth].asType(input.dtype)
+        let output = matmul(input, dense.T)
+        return macaq.bias.map { output + $0[0 ..< outWidth] } ?? output
+    }
+}
+
+extension MatryoshkaDynamicSlicer {
+    private static func applyQuantizedEmbedding(
+        _ qe: QuantizedEmbedding,
+        tokens: MLXArray,
+        width: Int
+    ) -> MLXArray {
+        let (_, fullWidth) = qe.shape
+        precondition(width > 0 && width <= fullWidth)
+        let flat = tokens.flattened()
+        let q = BaseConfiguration.Quantization(groupSize: qe.groupSize, bits: qe.bits, mode: qe.mode)
+        let outDType: DType = qe.scales.dtype.isFloatingPoint ? qe.scales.dtype : .float32
+        if width % qe.groupSize == 0, (width * qe.bits) % 32 == 0 {
+            let packedW = (width * qe.bits) / 32
+            let groups = width / qe.groupSize
+            let rows = UniversalSourceReader.dequantizeWithGlobalScale(
+                qe.weight[flat, 0 ..< packedW],
+                scales: qe.scales[flat, 0 ..< groups],
+                biases: qe.biases.map { $0[flat, 0 ..< groups] },
+                globalScale: qe.globalScale,
+                quantization: q,
+                dtype: outDType
+            )
+            return rows.reshaped(tokens.shape + [width])
+        }
+        let rows = UniversalSourceReader.dequantizeWithGlobalScale(
+            qe.weight[flat],
+            scales: qe.scales[flat],
+            biases: qe.biases.map { $0[flat] },
+            globalScale: qe.globalScale,
+            quantization: q,
+            dtype: outDType
+        )
+        return rows.reshaped(tokens.shape + [fullWidth])[.ellipsis, 0 ..< width]
+    }
+
+    private static func applyQuantizedEmbeddingAsLinear(
+        _ qe: QuantizedEmbedding,
+        input: MLXArray,
+        width: Int
+    ) -> MLXArray {
+        let (_, fullWidth) = qe.shape
+        precondition(width > 0 && width <= fullWidth)
+        let scalarOrNoGS = qe.globalScale == nil || qe.globalScale!.size == 1
+        if width % qe.groupSize == 0, (width * qe.bits) % 32 == 0, scalarOrNoGS {
+            let packedW = (width * qe.bits) / 32
+            let groups = width / qe.groupSize
+            var output = quantizedMM(
+                input,
+                qe.weight[0..., 0 ..< packedW],
+                scales: qe.scales[0..., 0 ..< groups],
+                biases: qe.biases.map { $0[0..., 0 ..< groups] },
+                transpose: true,
+                groupSize: qe.groupSize,
+                bits: qe.bits,
+                mode: qe.mode
+            )
+            if let gs = qe.globalScale {
+                output = (output * (gs.asType(.float32) / Float(448 * 6))).asType(output.dtype)
+            }
+            return output
+        }
+        let q = BaseConfiguration.Quantization(groupSize: qe.groupSize, bits: qe.bits, mode: qe.mode)
+        let dense = UniversalSourceReader.dequantizeWithGlobalScale(
+            qe.weight, scales: qe.scales, biases: qe.biases,
+            globalScale: qe.globalScale, quantization: q, dtype: input.dtype
+        )
+        return matmul(input, dense[0..., 0 ..< width].T)
     }
 }
 
@@ -69,25 +256,35 @@ public final class MatryoshkaAttention: Module {
         _wo.wrappedValue = Linear(dimensions.heads * dimensions.headDim, dimensions.hiddenSize, bias: bias)
     }
 
-    public func callAsFunction(_ x: MLXArray, slice: MatryoshkaSliceSpec) -> MLXArray {
+    public func callAsFunction(
+        _ x: MLXArray,
+        slice: MatryoshkaSliceSpec,
+        cache: KVCache? = nil
+    ) -> MLXArray {
         let (batch, length) = (x.dim(0), x.dim(1))
         let headDim = fullDimensions.headDim
         let qOut = slice.heads * headDim
         let kvOut = slice.kvHeads * headDim
+        let mask = createAttentionMask(h: x, cache: cache)
+        let offset = cache?.offset ?? 0
         let q = rope(
             MatryoshkaDynamicSlicer.applyLinear(wq, input: x, inWidth: slice.width, outWidth: qOut)
                 .reshaped(batch, length, slice.heads, headDim)
-                .transposed(0, 2, 1, 3)
+                .transposed(0, 2, 1, 3),
+            offset: offset
         )
-        let k = rope(
+        var k = rope(
             MatryoshkaDynamicSlicer.applyLinear(wk, input: x, inWidth: slice.width, outWidth: kvOut)
                 .reshaped(batch, length, slice.kvHeads, headDim)
-                .transposed(0, 2, 1, 3)
+                .transposed(0, 2, 1, 3),
+            offset: offset
         )
-        let v = MatryoshkaDynamicSlicer.applyLinear(wv, input: x, inWidth: slice.width, outWidth: kvOut)
+        var v = MatryoshkaDynamicSlicer.applyLinear(wv, input: x, inWidth: slice.width, outWidth: kvOut)
             .reshaped(batch, length, slice.kvHeads, headDim)
             .transposed(0, 2, 1, 3)
-        let mask: MLXFast.ScaledDotProductAttentionMaskMode = length > 1 ? .causal : .none
+        if let cache {
+            (k, v) = cache.update(keys: k, values: v)
+        }
         let attended = MLXFast.scaledDotProductAttention(queries: q, keys: k, values: v, scale: scale, mask: mask)
         let merged = attended.transposed(0, 2, 1, 3).reshaped(batch, length, qOut)
         return MatryoshkaDynamicSlicer.applyLinear(wo, input: merged, inWidth: qOut, outWidth: slice.width)
@@ -116,9 +313,13 @@ public final class MatryoshkaDecoderLayer: Module {
         _down.wrappedValue = Linear(dimensions.intermediateSize, dimensions.hiddenSize, bias: bias)
     }
 
-    public func callAsFunction(_ x: MLXArray, slice: MatryoshkaSliceSpec) -> MLXArray {
+    public func callAsFunction(
+        _ x: MLXArray,
+        slice: MatryoshkaSliceSpec,
+        cache: KVCache? = nil
+    ) -> MLXArray {
         let normed = MatryoshkaDynamicSlicer.applyRMSNorm(inputNorm, input: x, width: slice.width)
-        let h = x + attention(normed, slice: slice)
+        let h = x + attention(normed, slice: slice, cache: cache)
         let mlpInput = MatryoshkaDynamicSlicer.applyRMSNorm(postAttentionNorm, input: h, width: slice.width)
         let mlpOut = MatryoshkaDynamicSlicer.applySwiGLUMLP(
             gate: gate,
@@ -175,22 +376,25 @@ public final class MatryoshkaTransformerModel: Module {
 
     public func hiddenStates(
         _ tokens: MLXArray,
-        slice: MatryoshkaSliceSpec? = nil
+        slice: MatryoshkaSliceSpec? = nil,
+        cache: [KVCache]? = nil
     ) throws(MatryoshkaSliceError) -> MLXArray {
         let resolved = try (slice ?? fullSliceSpec).validated(against: dimensions)
         var h = MatryoshkaDynamicSlicer.applyEmbedding(embedTokens, tokens: tokens, width: resolved.width)
         for index in 0 ..< resolved.depth {
-            h = layers[index](h, slice: resolved)
+            let layerCache = cache.flatMap { index < $0.count ? $0[index] : nil }
+            h = layers[index](h, slice: resolved, cache: layerCache)
         }
         return MatryoshkaDynamicSlicer.applyRMSNorm(norm, input: h, width: resolved.width)
     }
 
     public func callAsFunction(
         _ tokens: MLXArray,
-        slice: MatryoshkaSliceSpec? = nil
+        slice: MatryoshkaSliceSpec? = nil,
+        cache: [KVCache]? = nil
     ) throws(MatryoshkaSliceError) -> MLXArray {
         let resolved = try (slice ?? fullSliceSpec).validated(against: dimensions)
-        let hidden = try hiddenStates(tokens, slice: resolved)
+        let hidden = try hiddenStates(tokens, slice: resolved, cache: cache)
         return MatryoshkaDynamicSlicer.applyLinear(lmHead, input: hidden, inWidth: resolved.width, outWidth: vocabularySize)
     }
 }

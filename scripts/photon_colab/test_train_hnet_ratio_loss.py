@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+import numpy as np
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import train_hnet_ratio_loss as hnet
+
+
+class HNetRatioLossAndConverterTests(unittest.TestCase):
+    def test_ratio_loss_exact_minimum_at_one_over_n(self) -> None:
+        for n in (2.0, 4.0, 8.0):
+            inv_n = 1.0 / n
+            steps = int(n) * 4
+            probs = [inv_n] * steps
+            mask = [(i % int(n)) == 0 for i in range(steps)]
+            opt = hnet.compute_ratio_loss(probs, mask, target_ratio=n)
+            self.assertAlmostEqual(opt, 1.0, places=9)
+            for alt_f_frac in (0.0, 0.5, 1.0):
+                if abs(alt_f_frac - inv_n) < 1e-6:
+                    continue
+                alt_probs = [alt_f_frac] * steps
+                alt_mask = [i < int(round(alt_f_frac * steps)) for i in range(steps)]
+                val = hnet.compute_ratio_loss(alt_probs, alt_mask, target_ratio=n)
+                self.assertGreater(val, opt)
+
+    def test_boundary_decision_math_and_non_finite_guard(self) -> None:
+        probs, mask = hnet.compute_boundary_decision([0.9, 1.0, 0.0, -1.0, float("nan")], force_first_boundary=True)
+        self.assertAlmostEqual(probs[0], 1.0, places=6)
+        self.assertAlmostEqual(probs[1], 0.0, places=6)
+        self.assertAlmostEqual(probs[2], 0.5, places=6)
+        self.assertAlmostEqual(probs[3], 1.0, places=6)
+        self.assertAlmostEqual(probs[4], 1.0, places=6)
+        self.assertEqual(mask, [True, False, True, True, True])
+
+    def test_utf8_byte_round_trip_multilingual(self) -> None:
+        samples = [
+            "Hello, H-Net 1D/2D/3D!",
+            "Привет, Базальт! Динамическое разбиение.",
+            "动态分块层次序列建模 2026",
+            "🚀🔥🧪👩🏽‍🔬",
+            "",
+        ]
+        for text in samples:
+            ids = hnet.encode_utf8_bytes(text, add_bos=True, add_eos=True)
+            self.assertEqual(ids[0], hnet.BOS_BYTE_ID)
+            self.assertEqual(ids[-1], hnet.EOS_BYTE_ID)
+            self.assertTrue(all(0 <= tid <= 255 for tid in ids))
+            self.assertEqual(hnet.decode_utf8_bytes(ids), text)
+
+    def test_cartesia_pt_key_mapping_1stage_and_2stage(self) -> None:
+        cases = {
+            "embeddings.weight": "embeddings.weight",
+            "lm_head.weight": "lm_head.weight",
+            "backbone.norm_f.weight": "norm_f.weight",
+            "backbone.routing_module.q_proj_layer.weight": "stages.0.routing_module.q_proj_layer.weight",
+            "backbone.routing_module.k_proj_layer.weight": "stages.0.routing_module.k_proj_layer.weight",
+            "backbone.residual_proj.weight": "stages.0.dechunk.residual_proj.weight",
+            "backbone.pad_dimension": "stages.0.pad_dimension",
+            "backbone.encoder.layers.0.norm1.weight": "stages.0.encoder.layers.0.ssm.norm.weight",
+            "backbone.encoder.layers.0.mixer.in_proj.weight": "stages.0.encoder.layers.0.ssm.in_proj.weight",
+            "backbone.encoder.layers.0.mixer.conv1d.weight": "stages.0.encoder.layers.0.ssm.conv_weight",
+            "backbone.encoder.layers.0.mixer.dt_proj.weight": "stages.0.encoder.layers.0.ssm.dt_proj.weight",
+            "backbone.encoder.layers.0.mixer.in_proj_ba.weight": "stages.0.encoder.layers.0.ssm.in_proj_ba.weight",
+            "backbone.encoder.layers.0.mixer.out_proj.weight": "stages.0.encoder.layers.0.ssm.out_proj.weight",
+            "backbone.decoder.layers.1.mixer.A_log": "stages.0.decoder.layers.1.ssm.A_log",
+            "backbone.main_network.layers.0.norm1.weight": "trunk.layers.0.attn.input_layernorm.weight",
+            "backbone.main_network.layers.0.mixer.q_proj.weight": "trunk.layers.0.attn.q_proj.weight",
+            "backbone.main_network.layers.0.mixer.out_proj.weight": "trunk.layers.0.attn.o_proj.weight",
+            "backbone.main_network.layers.0.mlp.fc1.weight": "trunk.layers.0.attn.gate_proj.weight",
+            "backbone.main_network.routing_module.q_proj_layer.weight": "stages.1.routing_module.q_proj_layer.weight",
+            "backbone.main_network.residual_proj.weight": "stages.1.dechunk.residual_proj.weight",
+            "backbone.main_network.main_network.layers.2.mlp.fc2.weight": "trunk.layers.2.attn.down_proj.weight",
+            "backbone.main_network.layers.0.rotary_emb.inv_freq": None,
+        }
+        for raw, expected in cases.items():
+            self.assertEqual(hnet.map_cartesia_pt_key(raw), expected, msg=f"key={raw}")
+
+    def test_protected_weight_keys(self) -> None:
+        self.assertTrue(hnet.is_protected_hnet_weight_key("stages.0.routing_module.q_proj_layer.weight"))
+        self.assertTrue(hnet.is_protected_hnet_weight_key("stages.1.dechunk.residual_proj.weight"))
+        self.assertTrue(hnet.is_protected_hnet_weight_key("stages.0.encoder.layers.0.ssm.in_proj_ba.weight"))
+        self.assertTrue(hnet.is_protected_hnet_weight_key("stages.0.decoder.layers.0.ssm.dt_proj.weight"))
+        self.assertFalse(hnet.is_protected_hnet_weight_key("trunk.layers.0.attn.q_proj.weight"))
+        self.assertFalse(hnet.is_protected_hnet_weight_key("trunk.layers.0.attn.down_proj.weight"))
+
+    def test_build_basalt_config_nested_arch_layout(self) -> None:
+        raw_1 = {
+            "d_model": [1024, 1536],
+            "d_intermediate": [2048, 4096],
+            "arch_layout": ["m4", ["T22"], "m4"],
+            "vocab_size": 256,
+        }
+        cfg_1 = hnet.build_basalt_hnet_config(raw_1)
+        self.assertEqual(cfg_1["model_type"], "hnet")
+        self.assertEqual(cfg_1["stages"], 1)
+        self.assertEqual(cfg_1["arch_layout"], ["m4", "T22", "m4"])
+        self.assertEqual(cfg_1["target_ratios"], [4.0])
+
+        raw_2 = {
+            "d_model": [512, 1024, 1536],
+            "arch_layout": ["m4", ["m4", ["T22"], "m4"], "m4"],
+        }
+        cfg_2 = hnet.build_basalt_hnet_config(raw_2)
+        self.assertEqual(cfg_2["stages"], 2)
+        self.assertEqual(cfg_2["arch_layout"], ["m4", "m4", "T22", "m4", "m4"])
+        self.assertEqual(cfg_2["target_ratios"], [4.0, 2.0])
+
+    @unittest.skipUnless(hnet.HAS_SAFETENSORS, "safetensors not installed")
+    def test_convert_and_export_mlx_safetensors(self) -> None:
+        from safetensors.numpy import load_file
+
+        raw_sd = {
+            "embeddings.weight": np.zeros((256, 32), dtype=np.float32),
+            "backbone.encoder.layers.0.mixer.conv1d.weight": np.arange(32 * 4, dtype=np.float32).reshape(32, 1, 4),
+            "backbone.routing_module.q_proj_layer.weight": np.eye(32, dtype=np.float32),
+            "backbone.main_network.layers.0.rotary_emb.inv_freq": np.ones((8,), dtype=np.float32),
+        }
+        mlx_sd = hnet.convert_state_dict_to_mlx_arrays(raw_sd)
+        self.assertIn("stages.0.encoder.layers.0.ssm.conv_weight", mlx_sd)
+        self.assertEqual(mlx_sd["stages.0.encoder.layers.0.ssm.conv_weight"].shape, (4, 32))
+        self.assertNotIn("trunk.layers.0.rotary_emb.inv_freq", mlx_sd)
+
+        cfg = hnet.build_basalt_hnet_config({"d_model": [32, 64], "num_heads": [4, 8], "arch_layout": ["m1", ["T1"], "m1"]})
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = hnet.export_mlx_safetensors(mlx_sd, cfg, Path(tmp))
+            self.assertTrue(out_path.exists())
+            reloaded = load_file(str(out_path))
+            self.assertEqual(reloaded["stages.0.encoder.layers.0.ssm.conv_weight"].shape, (4, 32))
+            saved_cfg = json.loads((Path(tmp) / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_cfg["model_type"], "hnet")
+
+    @unittest.skipUnless(hnet.HAS_TORCH, "PyTorch not installed")
+    def test_torch_ratio_loss_trainer_step(self) -> None:
+        import torch
+
+        cfg = hnet.HNetTrainConfig(
+            stages=1,
+            d_model=(32, 64),
+            d_intermediate=(64, 128),
+            arch_layout=("m1", "T1", "m1"),
+            num_heads=(4, 8),
+            num_key_value_heads=(4, 8),
+            target_ratios=(4.0,),
+        ).validate()
+        trainer = hnet.TorchHNetRatioLossTrainer(cfg, device="cpu")
+        logits = torch.randn(2, 8, 256, requires_grad=True)
+        targets = torch.randint(0, 256, (2, 8))
+        hidden = torch.randn(2, 8, 32, requires_grad=True)
+        out = trainer.compute_step_loss(logits, targets, [hidden])
+        out["total_loss"].backward()
+        self.assertTrue(math.isfinite(float(out["total_loss"].item())))
+        self.assertTrue(math.isfinite(float(out["ratio_loss"].item())))
+
+
+if __name__ == "__main__":
+    unittest.main()

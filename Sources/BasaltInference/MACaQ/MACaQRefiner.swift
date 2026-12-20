@@ -541,8 +541,9 @@ package enum MACaQRefiner {
 
 extension MACaQRefiner {
     private static let excludedLeafNames: Set<Substring> = [
-        "b_proj", "rda_w_proj", "attn_res_proj", "mlp_res_proj", "res_proj",
+        "a_proj", "b_proj", "rda_w_proj", "attn_res_proj", "mlp_res_proj", "res_proj",
         "shared_expert_gate", "in_proj_ba", "block_inject_weight",
+        "expert_bias", "q_conv1d", "k_conv1d", "v_conv1d", "o_norm", "dt_bias", "A_log",
     ]
 
     private static let excludedInProjSuffixes = ["in_proj_b", "in_proj_a", "in_proj_ba"]
@@ -559,6 +560,9 @@ extension MACaQRefiner {
 
     static func isExcludedTargetPath(_ path: String) -> Bool {
         let clean = path.hasSuffix(".weight") ? String(path.dropLast(".weight".count)) : path
+        if HNetRoutingCore.isProtectedHNetWeightKey(clean) {
+            return true
+        }
         if MoERWPipeline.isRouterPath(clean) || excludedInProjSuffixes.contains(where: clean.hasSuffix) {
             return true
         }

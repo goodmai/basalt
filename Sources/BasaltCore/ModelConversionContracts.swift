@@ -114,6 +114,7 @@ public struct ModelConversionRequest: Sendable, Equatable, Codable {
     public var quantPlan: LAMQQuantPlan? = nil
     public var embedBuckets: Bool = false
     public var flashSplitHotFraction: Double? = nil
+    public var matryoshkaGranularity: String? = nil
     public var stream: Bool = true
 
     public var unwiredOptions: [String] {
@@ -170,6 +171,7 @@ public struct ModelConversionRequest: Sendable, Equatable, Codable {
         case quantPlan = "quant_plan"
         case embedBuckets = "embed_buckets"
         case flashSplitHotFraction = "flash_split_hot_fraction"
+        case matryoshkaGranularity = "matryoshka_granularity"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -210,6 +212,7 @@ public struct ModelConversionRequest: Sendable, Equatable, Codable {
         quantPlan = try c.decodeIfPresent(LAMQQuantPlan.self, forKey: .quantPlan)
         embedBuckets = try c.decodeIfPresent(Bool.self, forKey: .embedBuckets) ?? false
         flashSplitHotFraction = try c.decodeIfPresent(Double.self, forKey: .flashSplitHotFraction)
+        matryoshkaGranularity = try c.decodeIfPresent(String.self, forKey: .matryoshkaGranularity)
         stream = try c.decodeIfPresent(Bool.self, forKey: .stream) ?? true
     }
 }

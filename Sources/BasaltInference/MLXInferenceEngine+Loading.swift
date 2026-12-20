@@ -105,6 +105,7 @@ extension MLXInferenceEngine {
         await Flux3KleinModel.registerAliases()
         await KandinskyImageSR2Model.registerAliases()
         await MagentaRealtime3Model.registerAliases()
+        await registerFrontier2027Aliases()
     }
 
     private static func registerPHOTONAliases() async {
