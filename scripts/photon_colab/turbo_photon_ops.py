@@ -486,7 +486,7 @@ if HAS_TRITON:
                     mask=mask_n[:, None] & mask_k[None, :],
                     other=0.0,
                 )
-                acc = tl.dot(h_blk, tl.trans(w_blk), acc)
+                acc = tl.dot(h_blk, tl.trans(w_blk), acc, input_precision="ieee")
 
             if HAS_SOFTCAP:
                 u = acc / softcap
