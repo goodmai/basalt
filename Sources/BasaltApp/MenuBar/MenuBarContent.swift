@@ -2,6 +2,7 @@ import BasaltAppCore
 import SwiftUI
 
 public struct MenuBarContent: View {
+    @AppStorage(AppSettings.workspaceKey) private var mode: UIExperienceMode = .simple
     let model: AppModel
     let quickAsk: () -> Void
     @Environment(\.openWindow) private var openWindow
@@ -32,8 +33,12 @@ public struct MenuBarContent: View {
                 }
             }
             Divider()
-            menuRow("Models", systemImage: "square.stack.3d.up") { openWindow(id: "library") }
-            menuRow("Monitor", systemImage: "gauge.with.dots.needle.33percent") { openWindow(id: "monitor") }
+            if mode.policy.allows(.launcher) {
+                menuRow("Models", systemImage: "square.stack.3d.up") { openWindow(id: "library") }
+            }
+            if mode.policy.allows(.monitor) {
+                menuRow("Monitor", systemImage: "gauge.with.dots.needle.33percent") { openWindow(id: "monitor") }
+            }
             SettingsLink { Label("Settings…", systemImage: "gearshape") }
                 .buttonStyle(.plain)
             menuRow("Quit Basalt", systemImage: "power") { NSApplication.shared.terminate(nil) }

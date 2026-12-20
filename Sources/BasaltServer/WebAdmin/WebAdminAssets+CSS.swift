@@ -210,5 +210,6 @@ body {
 .composer-input-row { display: flex; gap: 10px; align-items: flex-end; }
 .composer-input-row textarea { flex: 1; resize: vertical; }
 .composer-actions { display: flex; flex-direction: column; gap: 6px; }
+\#(workspaceCSS)
 """#
 }

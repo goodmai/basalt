@@ -4,6 +4,7 @@ import ServiceManagement
 import SwiftUI
 
 public struct SettingsView: View {
+    @AppStorage(AppSettings.workspaceKey) private var mode: UIExperienceMode = .simple
     let keychain: KeychainClient
     let model: AppModel?
     let restart: @MainActor ([String]) async -> Void
@@ -19,8 +20,12 @@ public struct SettingsView: View {
     public var body: some View {
         TabView {
             Tab("General", systemImage: "gearshape") { GeneralSettings(model: model) }
-            Tab("Engine", systemImage: "cpu") { EngineSettings(restart: restart) }
-            Tab("Cloud Keys", systemImage: "key") { CloudKeySettings(keychain: keychain) }
+            if mode.policy.allows(.rawCompose) {
+                Tab("Engine", systemImage: "cpu") { EngineSettings(restart: restart) }
+            }
+            if mode.policy.allows(.studio) {
+                Tab("Cloud Keys", systemImage: "key") { CloudKeySettings(keychain: keychain) }
+            }
         }
         .frame(width: 480)
     }
@@ -29,6 +34,7 @@ public struct SettingsView: View {
 struct GeneralSettings: View {
     let model: AppModel?
     @AppStorage("model") private var selectedModel = AppModel.defaultModel
+    @AppStorage(AppSettings.keepEngineOnQuitKey) private var keepEngineOnQuit = false
     @AppStorage("quickAsk") private var quickAsk = true
     @AppStorage(UpdateCheck.enabledKey) private var checkUpdates = true
     @AppStorage(UpdateCheck.autoInstallKey) private var autoInstallUpdates = true
@@ -48,6 +54,7 @@ struct GeneralSettings: View {
         Form {
             TextField("Model", text: $selectedModel)
             Text("The engine loads this model at its next start.").font(.caption).foregroundStyle(.secondary)
+            Toggle("Keep the engine running on quit", isOn: $keepEngineOnQuit)
             Toggle("Quick ask on ⌥Space", isOn: $quickAsk)
             Toggle("Open at login", isOn: $openAtLogin)
                 .onChange(of: openAtLogin) { _, on in
@@ -229,7 +236,6 @@ struct EngineSettings: View {
     let restart: @MainActor ([String]) async -> Void
     @AppStorage(EngineChoice.modelKey) private var model = AppModel.defaultModel
     @AppStorage(EngineChoice.composeKey) private var compose = ""
-    @AppStorage(AppSettings.keepEngineOnQuitKey) private var keepEngineOnQuit = false
     @State private var choosing = false
 
     var arguments: [String] { EngineChoice.arguments(model: model, compose: compose) }
@@ -276,7 +282,6 @@ struct EngineSettings: View {
                 LabeledContent("Compose file", value: compose)
                 Button("Choose Another…") { choosing = true }
             }
-            Toggle("Keep the engine running on quit", isOn: $keepEngineOnQuit)
             Text("basalt \(arguments.joined(separator: " "))").font(.caption.monospaced()).foregroundStyle(.secondary)
             Button("Restart the Engine with This") { Task { await restart(arguments) } }
         }

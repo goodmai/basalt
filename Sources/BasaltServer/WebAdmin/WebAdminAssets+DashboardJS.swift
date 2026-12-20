@@ -2,6 +2,7 @@ import Foundation
 
 extension WebAdminAssets {
     public static let dashboardJS = #"""
+\#(workspaceJS)
 (function () {
   "use strict";
 

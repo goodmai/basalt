@@ -72,10 +72,15 @@ struct MenuBarLabel: View {
 @main
 struct BasaltMacApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    @AppStorage(AppSettings.workspaceKey) private var mode: UIExperienceMode = .simple
     @State private var arenaStore = ArenaStore()
     @State private var settingsSearchModel = SettingsSearchModel()
     @State private var themeStudioModel = OKLCHThemeStudioModel()
     private var model: AppModel? { delegate.model }
+
+    private var restrictedWorkspace: some View {
+        ContentUnavailableView("Choose another workspace in the main window", systemImage: "rectangle.3.group")
+    }
 
     var body: some Scene {
         WindowGroup("Basalt", id: "main") {
@@ -86,24 +91,49 @@ struct BasaltMacApp: App {
                                        description: Text("Basalt.app carries its engine in Contents/Helpers/basalt. Set BASALT_HELPER to run from a build folder."))
             }
         }
+        .commands { WorkspaceCommands() }
         Window("Arena", id: "arena") {
-            ArenaRootView(store: arenaStore)
+            if mode.policy.allows(.studio) {
+                ArenaRootView(store: arenaStore)
+            } else {
+                restrictedWorkspace
+            }
         }
         .keyboardShortcut("a", modifiers: [.command, .option])
         Window("Monitor", id: "monitor") {
-            if let model { MonitorView(store: model.monitor) }
+            if mode.policy.allows(.monitor) {
+                if let model { MonitorView(store: model.monitor) }
+            } else {
+                restrictedWorkspace
+            }
         }
         .keyboardShortcut("m", modifiers: [.command, .option])
         Window("Models", id: "library") {
-            if let model { LibraryView(store: model.library) }
+            if let model, mode.policy.allows(.studio) {
+                LibraryView(store: model.library)
+            } else if let model, mode.policy.allows(.launcher) {
+                WorkspaceLauncher(model: model, presets: false)
+            } else {
+                restrictedWorkspace
+            }
         }
         .keyboardShortcut("l", modifiers: [.command, .option])
         Window("Weight Observatory", id: "observatory") {
-            if let model { ObservatoryRootView(store: model.observatory) }
+            if mode.policy.allows(.observatory) {
+                if let model { ObservatoryRootView(store: model.observatory) }
+            } else {
+                restrictedWorkspace
+            }
         }
         .keyboardShortcut("o", modifiers: [.command, .option])
         Window("Compose Profiles", id: "compose") {
-            if let model { ComposeProfilesView(store: model.composeProfiles) }
+            if let model, mode.policy.allows(.rawCompose) {
+                ComposeProfilesView(store: model.composeProfiles)
+            } else if let model, mode.policy.allows(.launcher) {
+                WorkspaceLauncher(model: model, presets: true)
+            } else {
+                restrictedWorkspace
+            }
         }
         .keyboardShortcut("c", modifiers: [.command, .option])
         Window("AskAI / TalkAI", id: "ask-talk-overlay") {
@@ -113,7 +143,11 @@ struct BasaltMacApp: App {
         }
         .keyboardShortcut("k", modifiers: [.command, .option])
         Window("Settings Search", id: "settings-search") {
-            SettingsSearchView(model: settingsSearchModel)
+            if mode.policy.allows(.studio) {
+                SettingsSearchView(model: settingsSearchModel)
+            } else {
+                restrictedWorkspace
+            }
         }
         .keyboardShortcut("/", modifiers: [.command, .option])
         Window("OKLCH Theme Studio", id: "theme-studio") {

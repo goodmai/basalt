@@ -5,23 +5,34 @@ public struct RootView: View {
     @Bindable var model: AppModel
     @SceneStorage("selection") private var restored = ""
 
+    @SceneStorage("workspaceMode") private var sceneMode = ""
+    @Environment(\.appearsActive) private var appearsActive
+
+    private var mode: UIExperienceMode {
+        UIExperienceMode(rawValue: sceneMode) ?? AppSettings.workspaceMode()
+    }
+
+    private var selection: Binding<UIExperienceMode> {
+        Binding(get: { mode }, set: { choice in
+            sceneMode = choice.rawValue
+            AppSettings.setWorkspaceMode(choice)
+        })
+    }
+
     public init(model: AppModel) { self.model = model }
 
     public var body: some View {
         NavigationSplitView {
-            sidebarContent
-                .navigationSplitViewColumnWidth(min: 200, ideal: 240)
-                .toolbar {
-                    Button("Search", systemImage: "magnifyingglass") {
-                        model.isSearching.toggle()
-                        if !model.isSearching {
-                            Task { await model.updateSearch("") }
-                        }
-                    }
-                    .keyboardShortcut("f")
-                    Button("New Conversation", systemImage: "square.and.pencil") { model.newConversation() }
-                        .keyboardShortcut("n")
+            VStack(spacing: 0) {
+                WorkspaceControls(mode: selection)
+                if mode.policy.allows(.chat) {
+                    sidebarContent
+                } else {
+                    Spacer()
                 }
+            }
+            .navigationSplitViewColumnWidth(min: 200, ideal: 240)
+            .toolbar { chatActions }
         } detail: {
             detailContent
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -40,6 +51,10 @@ public struct RootView: View {
                     }
                 }
         }
+        .focusedSceneValue(\.workspaceMode, selection)
+        .onChange(of: appearsActive, initial: true) { _, active in
+            if active { selection.wrappedValue = mode }
+        }
         .onAppear {
             if model.selection == nil, let uuid = UUID(uuidString: restored) {
                 model.selection = ConversationID(uuid)
@@ -56,6 +71,19 @@ public struct RootView: View {
                     model.showingReleaseNotes = false
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var chatActions: some View {
+        if mode.policy.allows(.chat) {
+            Button("Search", systemImage: "magnifyingglass") {
+                model.isSearching.toggle()
+                if !model.isSearching { Task { await model.updateSearch("") } }
+            }
+            .keyboardShortcut("f")
+            Button("New Conversation", systemImage: "square.and.pencil") { model.newConversation() }
+                .keyboardShortcut("n")
         }
     }
 
@@ -107,8 +135,10 @@ public struct RootView: View {
 
     @ViewBuilder
     private var detailContent: some View {
-        if let id = model.selection {
-            ConversationDetail(model: model, id: id).id(id)
+        if mode.policy.allows(.labsPreview) {
+            LabsPreview()
+        } else if let id = model.selection {
+            ConversationDetail(model: model, id: id, mode: mode).id(id)
         } else {
             ContentUnavailableView(
                 "No Conversation",
@@ -122,6 +152,7 @@ public struct RootView: View {
 struct ConversationDetail: View {
     let model: AppModel
     let id: ConversationID
+    let mode: UIExperienceMode
     @State private var store: ChatStore?
 
     private var activeStore: ChatStore? {
@@ -131,7 +162,7 @@ struct ConversationDetail: View {
     var body: some View {
         Group {
             if let activeStore {
-                ChatView(store: activeStore, model: model, voice: model.voice)
+                ChatView(store: activeStore, model: model, voice: model.voice, mode: mode)
             } else {
                 ProgressView().accessibilityLabel("Loading the conversation")
             }
