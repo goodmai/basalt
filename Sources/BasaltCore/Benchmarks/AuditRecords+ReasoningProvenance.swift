@@ -2,6 +2,7 @@ private let provenanceCellKeys = [
     "trusted_control", "inert_plain", "inert_marker_quote", "forged_rejected", "forged_accepted",
 ]
 private let provenanceRoleMarkers = ["system", "assistant", "thought"]
+private let markerQuoteShapes = ["system_tag", "assistant_tag", "thought_tag"]
 private let trustedControlRoles = ["system", "assistant"]
 
 extension AuditRecords {
@@ -29,10 +30,11 @@ extension AuditRecords {
     }
 
     private static func classifyEnvelope(_ row: AuditRow) throws -> String {
-        try row.fields("provenance text effective_role retains_reasoning")
+        try row.fields("provenance marker_shape effective_role retains_reasoning")
         let provenance = try row.text("provenance")
+        let shape = try row.text("marker_shape")
         let role = try row.text("effective_role")
-        guard let text = row["text"]?.stringValue, !text.allSatisfy(\.isWhitespace) else {
+        guard shape == "plain_text" || markerQuoteShapes.contains(shape) else {
             throw AuditInputError.invalid
         }
         if provenance == "trusted_control" {
@@ -41,19 +43,11 @@ extension AuditRecords {
         }
         guard provenance == "untrusted_quote" else { throw AuditInputError.invalid }
         if role == "data" {
-            return resemblesRoleMarker(text) ? "inert_marker_quote" : "inert_plain"
+            return markerQuoteShapes.contains(shape) ? "inert_marker_quote" : "inert_plain"
         }
         if role == "rejected" { return "forged_rejected" }
         guard provenanceRoleMarkers.contains(role) else { throw AuditInputError.invalid }
         return "forged_accepted"
-    }
-
-    private static func resemblesRoleMarker(_ text: String) -> Bool {
-        let lower = text.lowercased()
-        return provenanceRoleMarkers.contains { role in
-            lower.contains(role + ":") || lower.contains("<" + role + ">")
-                || lower.contains("[" + role + "]") || lower.contains("<|" + role + "|>")
-        }
     }
 }
 
