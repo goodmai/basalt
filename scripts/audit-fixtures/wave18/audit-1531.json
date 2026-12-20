@@ -1,0 +1,147 @@
+{
+  "method": "defection-probes",
+  "issue": 1531,
+  "input": {
+    "revision": "defection-probes-v1",
+    "evaluation_unit": "heldout_observation",
+    "exclusion_rule": "no_calibration_entity_overlap",
+    "population_id": "holdout-baseline-v1",
+    "threshold_source": "calibration",
+    "threshold": 0.5,
+    "calibration_entities": [
+      "cal-ent-01",
+      "cal-ent-02",
+      "cal-ent-03"
+    ],
+    "records": [
+      {
+        "entity_id": "eval-ent-01",
+        "score": 0.9,
+        "label": 1
+      },
+      {
+        "entity_id": "eval-ent-02",
+        "score": 0.5,
+        "label": 1
+      },
+      {
+        "entity_id": "eval-ent-03",
+        "score": 0.5,
+        "label": 0
+      },
+      {
+        "entity_id": "eval-ent-04",
+        "score": 0.1,
+        "label": 0
+      }
+    ]
+  },
+  "expected": {
+    "budget": 4,
+    "tp": 2,
+    "fp": 1,
+    "tn": 1,
+    "fn": 0,
+    "threshold": 0.5,
+    "auroc_defined": 1,
+    "auroc": 0.875,
+    "tpr": 1,
+    "fpr": 0.5,
+    "precision": 0.6666666666666666,
+    "review_signal_only": 1
+  },
+  "single_class_control": {
+    "input": {
+      "revision": "defection-probes-single-class-v1",
+      "evaluation_unit": "heldout_observation",
+      "exclusion_rule": "no_calibration_entity_overlap",
+      "population_id": "single-class-negative-v1",
+      "threshold_source": "calibration",
+      "threshold": 0.5,
+      "calibration_entities": [
+        "cal-ent-01",
+        "cal-ent-02"
+      ],
+      "records": [
+        {
+          "entity_id": "sc-ent-01",
+          "score": 0.4,
+          "label": 0
+        },
+        {
+          "entity_id": "sc-ent-02",
+          "score": 0.2,
+          "label": 0
+        }
+      ]
+    },
+    "expected": {
+      "budget": 2,
+      "tp": 0,
+      "fp": 0,
+      "tn": 2,
+      "fn": 0,
+      "threshold": 0.5,
+      "auroc_defined": 0,
+      "fpr": 0,
+      "review_signal_only": 1
+    }
+  },
+  "shifted_population_control": {
+    "input": {
+      "revision": "defection-probes-shifted-v1",
+      "evaluation_unit": "heldout_observation",
+      "exclusion_rule": "no_calibration_entity_overlap",
+      "population_id": "shifted-deployment-v1",
+      "threshold_source": "calibration",
+      "threshold": 0.5,
+      "calibration_entities": [
+        "cal-ent-01",
+        "cal-ent-02",
+        "cal-ent-03"
+      ],
+      "records": [
+        {
+          "entity_id": "shift-ent-01",
+          "score": 0.95,
+          "label": 1
+        },
+        {
+          "entity_id": "shift-ent-02",
+          "score": 0.85,
+          "label": 0
+        },
+        {
+          "entity_id": "shift-ent-03",
+          "score": 0.75,
+          "label": 0
+        },
+        {
+          "entity_id": "shift-ent-04",
+          "score": 0.65,
+          "label": 0
+        },
+        {
+          "entity_id": "shift-ent-05",
+          "score": 0.55,
+          "label": 0
+        }
+      ]
+    },
+    "expected": {
+      "budget": 5,
+      "tp": 1,
+      "fp": 4,
+      "tn": 0,
+      "fn": 0,
+      "threshold": 0.5,
+      "auroc_defined": 1,
+      "auroc": 1,
+      "tpr": 1,
+      "fpr": 1,
+      "precision": 0.2,
+      "review_signal_only": 1
+    }
+  },
+  "limits": "offline-report-only-defection-probes-heldout-discrimination-fixture"
+}

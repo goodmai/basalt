@@ -142,6 +142,7 @@ package enum AuditRecords {
             return try interpretability.summarize(row)
         }
         if let readout = ReadoutAuditMethod(rawValue: method) { return try readout.summarize(row) }
+        if let finalWave = BehaviorDeceptionAuditMethod(rawValue: method) { return try finalWave.summarize(row) }
         guard let name = EvidenceMethod(rawValue: method) else { throw AuditInputError.invalid }
         return try summarize(name, row)
     }
