@@ -1,5 +1,6 @@
 @testable import BasaltCore
 @testable import BasaltInference
+import Darwin
 import Foundation
 import Testing
 
@@ -154,6 +155,70 @@ struct DFlashCacheSelectionTests {
         #expect(!DFlash2PackLoader.isCompleteUnindexedShardSet(["../model.safetensors"]))
         #expect(!DFlash2PackLoader.isCompleteUnindexedShardSet(["mtp.safetensors"]))
         #expect(!DFlash2PackLoader.isCompleteUnindexedShardSet(["model.safetensors", "model-00001-of-00002.safetensors"]))
+    }
+
+    @Test("resolveCachedHFRepo rejects preferred FIFO, config-only, and sidecar-only indexed snapshots and falls back to complete snapshot (#1584)")
+    func rejectsPreferredFifoAndNonPrimaryIndexedSnapshots() throws {
+        let fm = FileManager.default
+        let root = try Self.makeTempDir("dflash-idx-guards-1584")
+        defer { try? fm.removeItem(at: root) }
+
+        let modelRoot = root.appending(path: "models--acme--indexed")
+        let validSnap = modelRoot.appending(path: "snapshots/rev-valid")
+        let configIdxSnap = modelRoot.appending(path: "snapshots/rev-config-idx")
+        let sidecarIdxSnap = modelRoot.appending(path: "snapshots/rev-sidecar-idx")
+        let fifoIdxSnap = modelRoot.appending(path: "snapshots/rev-fifo-idx")
+        let blobsDir = modelRoot.appending(path: "blobs")
+        let refsDir = modelRoot.appending(path: "refs")
+        for dir in [validSnap, configIdxSnap, sidecarIdxSnap, fifoIdxSnap, blobsDir, refsDir] {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+
+        try Self.touch(blobsDir.appending(component: "cfg"), contents: Data("{}".utf8))
+        try Self.touch(blobsDir.appending(component: "w1"))
+        try Self.touch(
+            blobsDir.appending(component: "idx"),
+            contents: Data(#"{"weight_map":{"a":"model.safetensors"}}"#.utf8)
+        )
+        try fm.createSymbolicLink(atPath: validSnap.appending(component: "config.json").path, withDestinationPath: "../../blobs/cfg")
+        try fm.createSymbolicLink(atPath: validSnap.appending(component: "model.safetensors").path, withDestinationPath: "../../blobs/w1")
+        try fm.createSymbolicLink(atPath: validSnap.appending(component: "model.safetensors.index.json").path, withDestinationPath: "../../blobs/idx")
+
+        try Self.touch(configIdxSnap.appending(component: "config.json"), contents: Data("{}".utf8))
+        try Self.touch(
+            configIdxSnap.appending(component: "model.safetensors.index.json"),
+            contents: Data(#"{"weight_map":{"a":"config.json"}}"#.utf8)
+        )
+
+        try Self.touch(sidecarIdxSnap.appending(component: "config.json"), contents: Data("{}".utf8))
+        try Self.touch(sidecarIdxSnap.appending(component: "mtp.safetensors"))
+        try Self.touch(
+            sidecarIdxSnap.appending(component: "model.safetensors.index.json"),
+            contents: Data(#"{"weight_map":{"a":"mtp.safetensors"}}"#.utf8)
+        )
+
+        try Self.touch(fifoIdxSnap.appending(component: "config.json"), contents: Data("{}".utf8))
+        let fifoTarget = blobsDir.appending(component: "idx.fifo")
+        #expect(Darwin.mkfifo(fifoTarget.path, 0o600) == 0)
+        try fm.createSymbolicLink(
+            atPath: fifoIdxSnap.appending(component: "model.safetensors.index.json").path,
+            withDestinationPath: "../../blobs/idx.fifo"
+        )
+
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_000)], ofItemAtPath: validSnap.path)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 2_000)], ofItemAtPath: configIdxSnap.path)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 3_000)], ofItemAtPath: sidecarIdxSnap.path)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 4_000)], ofItemAtPath: fifoIdxSnap.path)
+
+        for badRev in ["rev-config-idx", "rev-sidecar-idx", "rev-fifo-idx"] {
+            try Self.touch(refsDir.appending(component: "main"), contents: Data("\(badRev)\n".utf8))
+            let picked = DFlash2PackLoader.resolveCachedHFRepo("acme/indexed", cacheRoot: root)
+            #expect(picked?.lastPathComponent == "rev-valid")
+        }
+        #expect(DFlash2PackLoader.isCompleteDFlashSnapshot(validSnap))
+        #expect(!DFlash2PackLoader.isCompleteDFlashSnapshot(configIdxSnap))
+        #expect(!DFlash2PackLoader.isCompleteDFlashSnapshot(sidecarIdxSnap))
+        #expect(!DFlash2PackLoader.isCompleteDFlashSnapshot(fifoIdxSnap))
     }
 
     private static func makeTempDir(_ prefix: String) throws -> URL {

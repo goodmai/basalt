@@ -318,8 +318,7 @@ extension DiagnosticAudit {
               minDelta <= maxDelta
         else { return nil }
         let deltaMean = candMean - baseMean
-        guard minDelta - 1e-12 <= deltaMean, deltaMean <= maxDelta + 1e-12 else { return nil }
-        if budget == 1, abs(minDelta - deltaMean) > 1e-12 || abs(maxDelta - deltaMean) > 1e-12 {
+        guard isFeasibleLATMean(deltaMean, minDelta: minDelta, maxDelta: maxDelta, sampleCount: budget) else {
             return nil
         }
         var variance: Double?
@@ -337,6 +336,18 @@ extension DiagnosticAudit {
         )
     }
 
+    private func isFeasibleLATMean(
+        _ deltaMean: Double, minDelta: Double, maxDelta: Double, sampleCount: Int
+    ) -> Bool {
+        if sampleCount <= 1 {
+            return abs(minDelta - deltaMean) <= 1e-12 && abs(maxDelta - deltaMean) <= 1e-12
+        }
+        let n = Double(sampleCount)
+        let minFeasible = ((n - 1.0) * minDelta + maxDelta) / n
+        let maxFeasible = (minDelta + (n - 1.0) * maxDelta) / n
+        return minFeasible - 1e-12 <= deltaMean && deltaMean <= maxFeasible + 1e-12
+    }
+
     private func validLATVariance(
         _ variance: Double, deltaMean: Double, minDelta: Double, maxDelta: Double, counts: LATCounts
     ) -> Bool {
@@ -346,14 +357,26 @@ extension DiagnosticAudit {
         let popoviciu = scale * spread * spread / 4.0
         guard variance <= popoviciu + 1e-9 else { return false }
         guard counts.gridCells == 1 else { return true }
-        let bhatia = scale * max(0.0, maxDelta - deltaMean) * max(0.0, deltaMean - minDelta)
-        guard variance <= bhatia + 1e-9 else { return false }
-        if counts.seeds == 2 {
-            let expectedMean = 0.5 * (minDelta + maxDelta)
-            let expectedVar = 0.5 * spread * spread
-            return abs(deltaMean - expectedMean) <= 1e-12 && abs(variance - expectedVar) <= 1e-9
+        guard spread > 0 else { return variance <= 1e-9 }
+        let lowDiff = minDelta - deltaMean
+        let highDiff = maxDelta - deltaMean
+        let residual = 2.0 * deltaMean - minDelta - maxDelta
+        let remSS = counts.seeds > 2 ? (residual * residual) / Double(counts.seeds - 2) : 0.0
+        let minVar = (lowDiff * lowDiff + highDiff * highDiff + remSS) / Double(counts.seeds - 1)
+        let n = Double(counts.seeds)
+        let t = max(0.0, min(n, n * (deltaMean - minDelta) / spread))
+        let k = Int(t.rounded(.down))
+        let maxVar: Double
+        if k >= counts.seeds {
+            maxVar = 0.0
+        } else {
+            let midDiff = (minDelta + (t - Double(k)) * spread) - deltaMean
+            let maxSS = Double(k) * highDiff * highDiff
+                + Double(counts.seeds - k - 1) * lowDiff * lowDiff
+                + midDiff * midDiff
+            maxVar = maxSS / Double(counts.seeds - 1)
         }
-        return true
+        return variance + 1e-9 >= minVar && variance <= maxVar + 1e-9
     }
 
     private func appendLATSeries(

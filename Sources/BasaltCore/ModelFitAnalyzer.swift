@@ -291,14 +291,19 @@ extension ModelFitAnalyzer {
 }
 
 extension ModelFitAnalyzer {
+    public static let maxIndexFileBytes = 64 * 1024 * 1024
+
     public static func safetensorsShards(in directory: URL) -> [URL] {
         let index = directory.appending(component: "model.safetensors.index.json")
-        if isRegularFile(at: index),
-           let data = try? Data(contentsOf: index),
+        if let data = try? PosixIO.readRegularFile(path: index.path, maxBytes: maxIndexFileBytes, allowSymlinks: true),
            let map = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["weight_map"] as? [String: String] {
             let names = Set(map.values).sorted()
-            let urls = names.map { directory.appending(component: $0) }
-            if !names.isEmpty, names.allSatisfy(isSafeShardName), urls.allSatisfy({ isRegularFile(at: $0) }) { return urls }
+            let primaryNames = names.filter(isPrimarySafetensorsShardName)
+            if !primaryNames.isEmpty,
+               names.allSatisfy(isIndexedSafetensorsShardName),
+               names.allSatisfy({ isRegularFile(at: directory.appending(component: $0)) }) {
+                return primaryNames.map { directory.appending(component: $0) }
+            }
         }
         let entries = ((try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [])
             .filter { $0.pathExtension == "safetensors" && isRegularFile(at: $0) }
@@ -307,13 +312,21 @@ extension ModelFitAnalyzer {
     }
 
     public static func isRegularFile(at url: URL) -> Bool {
-        var isDir: ObjCBool = false
-        return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && !isDir.boolValue
+        PosixIO.isRegularFile(path: url.path)
     }
 
     public static func isDirectory(at url: URL) -> Bool {
-        var isDir: ObjCBool = false
-        return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
+        PosixIO.isDirectory(path: url.path)
+    }
+
+    public static func isIndexedSafetensorsShardName(_ name: String) -> Bool {
+        isSafeShardName(name)
+            && name.hasSuffix(".safetensors")
+            && name.count > ".safetensors".count
+    }
+
+    public static func isPrimarySafetensorsShardName(_ name: String) -> Bool {
+        isIndexedSafetensorsShardName(name) && !isSidecarSafetensorsName(name)
     }
 
     public static func isSafeShardName(_ name: String) -> Bool {

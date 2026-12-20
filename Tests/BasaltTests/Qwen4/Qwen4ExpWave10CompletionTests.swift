@@ -574,6 +574,14 @@ extension Qwen4ExpWave10CompletionTests {
                 == .skippedInsufficientDisk(requiredBytes: .max, availableBytes: 7_490_000_000)
         )
         #expect(
+            ExpertPackWriter.diskSpaceGuard(expectedBytes: 131_072, freeDiskMarginBytes: .max, availableBytes: .max)
+                == .skippedInsufficientDisk(requiredBytes: .max, availableBytes: .max)
+        )
+        #expect(
+            ExpertPackWriter.diskSpaceGuard(expectedBytes: 131_072, freeDiskMarginBytes: margin, availableBytes: nil)
+                == .skippedInsufficientDisk(requiredBytes: 10_000_131_072, availableBytes: 0)
+        )
+        #expect(
             ExpertPackWriter.diskSpaceGuard(expectedBytes: 131_072, freeDiskMarginBytes: -1_000, availableBytes: 65_536)
                 == .skippedInsufficientDisk(requiredBytes: 131_072, availableBytes: 65_536)
         )

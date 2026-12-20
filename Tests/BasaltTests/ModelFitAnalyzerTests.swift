@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import BasaltCore
@@ -90,5 +91,49 @@ struct ModelFitAnalyzerTests {
         #expect(!ModelFitAnalyzer.isSafeShardName("sub/model.safetensors"))
         #expect(!ModelFitAnalyzer.isSafeShardName("sub\\model.safetensors"))
         #expect(!ModelFitAnalyzer.isSafeShardName("model\0.safetensors"))
+    }
+
+    @Test("ModelFitAnalyzer rejects FIFOs, FIFO symlinks, and config/sidecar-only indexes while accepting valid blob symlinks (#1584)")
+    func fifoSymlinkAndIndexPrimaryShardGuards() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(path: "fit-fifo-1584-\(UUID().uuidString)")
+        let blobs = root.appending(path: "blobs")
+        let snap = root.appending(path: "snap")
+        try fm.createDirectory(at: blobs, withIntermediateDirectories: true)
+        try fm.createDirectory(at: snap, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let fifoURL = root.appending(component: "pipe.fifo")
+        #expect(Darwin.mkfifo(fifoURL.path, 0o600) == 0)
+        let fifoLink = snap.appending(component: "fifo-link")
+        try fm.createSymbolicLink(atPath: fifoLink.path, withDestinationPath: fifoURL.path)
+        #expect(!ModelFitAnalyzer.isRegularFile(at: fifoURL))
+        #expect(!ModelFitAnalyzer.isRegularFile(at: fifoLink))
+
+        let blobShard = blobs.appending(component: "blob-shard")
+        try Data([0]).write(to: blobShard)
+        let shardLink = snap.appending(component: "model.safetensors")
+        try fm.createSymbolicLink(atPath: shardLink.path, withDestinationPath: "../blobs/blob-shard")
+        #expect(ModelFitAnalyzer.isRegularFile(at: shardLink))
+
+        let configOnlyDir = root.appending(path: "idx-config-only")
+        try fm.createDirectory(at: configOnlyDir, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: configOnlyDir.appending(component: "config.json"))
+        try Data(#"{"weight_map":{"a":"config.json"}}"#.utf8)
+            .write(to: configOnlyDir.appending(component: "model.safetensors.index.json"))
+        #expect(ModelFitAnalyzer.safetensorsShards(in: configOnlyDir).isEmpty)
+
+        let sidecarOnlyDir = root.appending(path: "idx-sidecar-only")
+        try fm.createDirectory(at: sidecarOnlyDir, withIntermediateDirectories: true)
+        try Data([0]).write(to: sidecarOnlyDir.appending(component: "mtp.safetensors"))
+        try Data(#"{"weight_map":{"a":"mtp.safetensors"}}"#.utf8)
+            .write(to: sidecarOnlyDir.appending(component: "model.safetensors.index.json"))
+        #expect(ModelFitAnalyzer.safetensorsShards(in: sidecarOnlyDir).isEmpty)
+
+        let fifoIndexDir = root.appending(path: "idx-fifo")
+        try fm.createDirectory(at: fifoIndexDir, withIntermediateDirectories: true)
+        let fifoIndex = fifoIndexDir.appending(component: "model.safetensors.index.json")
+        #expect(Darwin.mkfifo(fifoIndex.path, 0o600) == 0)
+        #expect(ModelFitAnalyzer.safetensorsShards(in: fifoIndexDir).isEmpty)
     }
 }

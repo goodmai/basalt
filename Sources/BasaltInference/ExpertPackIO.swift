@@ -168,20 +168,23 @@ public enum ExpertPackWriter {
 }
 
 extension ExpertPackWriter {
-    static func availableCapacity(at url: URL) -> Int64 {
+    static func availableCapacity(at url: URL) -> Int64? {
         (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
-            .volumeAvailableCapacityForImportantUsage ?? .max
+            .volumeAvailableCapacityForImportantUsage
     }
 
     static func diskSpaceGuard(
         expectedBytes: Int64,
         freeDiskMarginBytes: Int64,
-        availableBytes: Int64
+        availableBytes: Int64?
     ) -> ExpertPackWriteOutcome? {
         let margin = max(0, freeDiskMarginBytes)
         let (required, ov) = expectedBytes.addingReportingOverflow(margin)
         let needed = ov ? Int64.max : required
-        return availableBytes < needed
+        guard let availableBytes else {
+            return .skippedInsufficientDisk(requiredBytes: needed, availableBytes: 0)
+        }
+        return (ov || availableBytes < needed)
             ? .skippedInsufficientDisk(requiredBytes: needed, availableBytes: availableBytes)
             : nil
     }

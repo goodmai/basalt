@@ -428,13 +428,18 @@ extension DFlash2PackLoader {
         }
         let indexURL = dir.appending(component: "model.safetensors.index.json")
         if PosixIO.lstat(path: indexURL.path) != nil {
-            guard ModelFitAnalyzer.isRegularFile(at: indexURL),
-                  let data = try? Data(contentsOf: indexURL),
+            guard let data = try? PosixIO.readRegularFile(
+                      path: indexURL.path,
+                      maxBytes: ModelFitAnalyzer.maxIndexFileBytes,
+                      allowSymlinks: true
+                  ),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let map = obj["weight_map"] as? [String: String],
                   !map.isEmpty else { return false }
-            return Set(map.values).allSatisfy { name in
-                ModelFitAnalyzer.isSafeShardName(name)
+            let names = Set(map.values)
+            guard names.contains(where: ModelFitAnalyzer.isPrimarySafetensorsShardName) else { return false }
+            return names.allSatisfy { name in
+                ModelFitAnalyzer.isIndexedSafetensorsShardName(name)
                     && ModelFitAnalyzer.isRegularFile(at: dir.appending(component: name))
             }
         }

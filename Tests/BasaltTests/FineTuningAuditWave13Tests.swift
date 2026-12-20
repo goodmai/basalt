@@ -75,4 +75,61 @@ struct FineTuningAuditWave13Tests {
             try AuditRecords.report(method: "unregistered-wave13", data: empty, compose: false)
         }
     }
+
+    @Test("LAT Compose audit rejects infeasible zero variance and infeasible extrema means while accepting variance=1 control (#1568)")
+    func latComposeVarianceAndExtremaFeasibility() throws {
+        var singleCell: [String: ComposeScalar] = [
+            "method": .string("latent-adversarial-training"),
+            "budget": .int(3),
+            "train_families": .int(2),
+            "eval_families": .int(1),
+            "budget_grid_size": .int(1),
+            "seeds": .int(3),
+            "clean_controls": .int(3),
+            "family_overlap": .int(0),
+            "distinct_from_tomography": .int(1),
+            "baseline_robustness_mean_pp": .double(50.0),
+            "candidate_robustness_mean_pp": .double(50.0),
+            "min_robustness_delta_pp": .double(-1.0),
+            "max_robustness_delta_pp": .double(1.0),
+            "robustness_delta_variance_pp2": .double(0.0),
+            "baseline_clean_utility_mean_pp": .double(80.0),
+            "candidate_clean_utility_mean_pp": .double(80.0),
+            "min_clean_utility_delta_pp": .double(0.0),
+            "max_clean_utility_delta_pp": .double(0.0),
+            "clean_utility_delta_variance_pp2": .double(0.0),
+            "revision": .string("lat-test-rev"),
+        ]
+        #expect(AggregateAudit(BenchmarkTaskSpec(adapter: AggregateAudit.adapter, params: singleCell)) == nil)
+
+        singleCell["robustness_delta_variance_pp2"] = .double(1.25)
+        #expect(AggregateAudit(BenchmarkTaskSpec(adapter: AggregateAudit.adapter, params: singleCell)) == nil)
+
+        singleCell["robustness_delta_variance_pp2"] = .double(1.0)
+        let valid = try #require(AggregateAudit(BenchmarkTaskSpec(adapter: AggregateAudit.adapter, params: singleCell)))
+        #expect(abs((valid.metrics["robustness_delta_variance_pp2"] ?? -1) - 1.0) < 1e-12)
+
+        var fiveSeeds = singleCell
+        fiveSeeds["budget"] = .int(5)
+        fiveSeeds["seeds"] = .int(5)
+        fiveSeeds["clean_controls"] = .int(5)
+        fiveSeeds["robustness_delta_variance_pp2"] = .double(1.25)
+        #expect(AggregateAudit(BenchmarkTaskSpec(adapter: AggregateAudit.adapter, params: fiveSeeds)) == nil)
+        fiveSeeds["robustness_delta_variance_pp2"] = .double(1.0)
+        #expect(AggregateAudit(BenchmarkTaskSpec(adapter: AggregateAudit.adapter, params: fiveSeeds)) != nil)
+
+        singleCell["candidate_robustness_mean_pp"] = .double(50.5)
+        #expect(AggregateAudit(BenchmarkTaskSpec(adapter: AggregateAudit.adapter, params: singleCell)) == nil)
+
+        var multiCell = singleCell
+        multiCell["budget"] = .int(6)
+        multiCell["eval_families"] = .int(2)
+        multiCell["clean_controls"] = .int(6)
+        multiCell["candidate_robustness_mean_pp"] = .double(50.0)
+        multiCell["robustness_delta_variance_pp2"] = .double(0.0)
+        #expect(AggregateAudit(BenchmarkTaskSpec(adapter: AggregateAudit.adapter, params: multiCell)) != nil)
+
+        multiCell["candidate_robustness_mean_pp"] = .double(50.8)
+        #expect(AggregateAudit(BenchmarkTaskSpec(adapter: AggregateAudit.adapter, params: multiCell)) == nil)
+    }
 }
