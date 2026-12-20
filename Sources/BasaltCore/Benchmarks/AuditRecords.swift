@@ -69,7 +69,10 @@ package enum AuditRecords {
 
     package static func report(method: String, data: Data, compose: Bool) throws -> String {
         guard data.count <= maxBytes, JSONNesting.depth(of: data) <= 32 else { throw AuditInputError.invalid }
-        var scanner = StrictJSONScanner(bytes: Array(data), auditInput: true)
+        let pinnedDigestKeys: Set<String> = method == "vivaria"
+            ? ["task_revision", "environment_revision", "permission_revision", "scorer_revision"]
+            : []
+        var scanner = StrictJSONScanner(bytes: Array(data), auditInput: true, pinnedDigestKeys: pinnedDigestKeys)
         guard let row = try? scanner.parseDocument().asRow() else { throw AuditInputError.invalid }
         let revision = try row.text("revision")
         var params = try summarize(method, row)

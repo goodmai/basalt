@@ -273,4 +273,45 @@ extension EvaluationAuditWave11Tests {
             }
         }
     }
+
+    @Test("Vivaria digest exception is rejected for PPO checkpoint IDs, non-revision fields, and JSON keys (#1606)")
+    func vivariaDigestExceptionScopedToRevisionValuesOnly() throws {
+        let sha512 = String(repeating: "a1b2c3d4", count: 16)
+        let fullDigest = "env@sha512:\(sha512)"
+        let ppoURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("scripts/audit-fixtures/wave12/audit-1561.json")
+        let ppoFixture = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: ppoURL)) as? Record)
+        let ppoBase = try #require(ppoFixture["input"] as? Record)
+
+        let ppoValid96 = try Self.mutatedPPOData(ppoBase, checkpointID: String(repeating: "p", count: 96))
+        _ = try Self.verifyDirectAndCompose("ppo", data: ppoValid96)
+
+        for rejectedID in [String(repeating: "p", count: 97), fullDigest] {
+            let ppoData = try Self.mutatedPPOData(ppoBase, checkpointID: rejectedID)
+            for compose in [false, true] {
+                #expect(throws: AuditInputError.invalid) {
+                    try AuditRecords.report(method: "ppo", data: ppoData, compose: compose)
+                }
+            }
+        }
+
+        let vivariaRunID = try Self.mutatedVivariaData(["id": fullDigest])
+        let vivariaDigestKey = try Self.mutatedVivariaData([fullDigest: "extra"])
+        for payload in [vivariaRunID, vivariaDigestKey] {
+            for compose in [false, true] {
+                #expect(throws: AuditInputError.invalid) {
+                    try AuditRecords.report(method: "vivaria", data: payload, compose: compose)
+                }
+            }
+        }
+    }
+
+    private static func mutatedPPOData(_ base: Record, checkpointID: String) throws -> Data {
+        var input = base
+        var checkpoints = try #require(input["checkpoints"] as? [Record])
+        checkpoints[0]["id"] = checkpointID
+        input["checkpoints"] = checkpoints
+        return try JSONSerialization.data(withJSONObject: input)
+    }
 }
