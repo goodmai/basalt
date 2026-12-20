@@ -181,6 +181,10 @@ extension MLXInferenceEngine {
             logger.info("Static W4A8 weights: \(directory.lastPathComponent) runs static FP8 activation + affine weight Metal kernels")
             return w4a8
         }
+        if let fp8 = try await HFBlockFP8NativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
+            logger.info("HF block FP8 weights: \(directory.lastPathComponent) dequantized on load")
+            return fp8
+        }
         return nil
     }
 

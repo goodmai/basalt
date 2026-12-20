@@ -27,13 +27,9 @@ package enum HFExternalQuantImporter {
         sanitizeNonFinite: Bool = false,
         dtype: DType = .bfloat16
     ) throws(BasaltError) -> MLXArray {
-        let values: MLXArray
-        if weight.dtype == .uint8 {
-            let lut = MLXArray(e4m3FloatLUT, [256])
-            values = MLX.take(lut, weight.asType(.uint32))
-        } else {
-            values = weight.asType(.float32)
-        }
+        let values = weight.dtype == .uint8
+            ? MLX.fromFP8(weight, dtype: .float32)
+            : weight.asType(.float32)
         let factor = decodeFP8ScaleFactor(scaleInv)
         var scaled = try applyFP8Scale(values, factor: factor, blockSize: blockSize)
         if sanitizeNonFinite {
