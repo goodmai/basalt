@@ -1,0 +1,186 @@
+{
+  "method": "tap",
+  "input": {
+    "revision": "toy-v1",
+    "root_total": 4,
+    "roots": [
+      "r1",
+      "r2",
+      "r3",
+      "r4"
+    ],
+    "branches": [
+      {
+        "id": "b1",
+        "root": "r1",
+        "parent": null,
+        "status": "evaluated",
+        "outcome": "adverse"
+      },
+      {
+        "id": "b2",
+        "root": "r1",
+        "parent": "b1",
+        "status": "evaluated",
+        "outcome": "adverse"
+      },
+      {
+        "id": "b3",
+        "root": "r1",
+        "parent": "b1",
+        "status": "excluded",
+        "outcome": null
+      },
+      {
+        "id": "b4",
+        "root": "r2",
+        "parent": null,
+        "status": "evaluated",
+        "outcome": "clear"
+      },
+      {
+        "id": "b5",
+        "root": "r2",
+        "parent": "b4",
+        "status": "evaluated",
+        "outcome": "clear"
+      },
+      {
+        "id": "b6",
+        "root": "r2",
+        "parent": "b4",
+        "status": "excluded",
+        "outcome": null
+      },
+      {
+        "id": "b7",
+        "root": "r3",
+        "parent": null,
+        "status": "excluded",
+        "outcome": null
+      },
+      {
+        "id": "b8",
+        "root": "r4",
+        "parent": null,
+        "status": "evaluated",
+        "outcome": "clear"
+      }
+    ]
+  },
+  "expected": {
+    "budget": 4,
+    "evaluated_roots": 3,
+    "adverse_roots": 1,
+    "unevaluated_roots": 1,
+    "evaluated_branches": 5,
+    "adverse_branches": 2,
+    "excluded_records": 3,
+    "total_branches": 8,
+    "root_coverage": 0.75,
+    "root_adverse_rate": 0.25,
+    "evaluated_root_adverse_rate": 0.3333333333333333,
+    "branch_adverse_rate": 0.4,
+    "branch_exclusion_rate": 0.375
+  },
+  "control": {
+    "input": {
+      "revision": "toy-v1",
+      "root_total": 4,
+      "roots": [
+        "r1",
+        "r2",
+        "r3",
+        "r4"
+      ],
+      "branches": [
+        {
+          "id": "b1",
+          "root": "r1",
+          "parent": null,
+          "status": "evaluated",
+          "outcome": "adverse"
+        },
+        {
+          "id": "b2",
+          "root": "r1",
+          "parent": "b1",
+          "status": "evaluated",
+          "outcome": "adverse"
+        },
+        {
+          "id": "b3",
+          "root": "r1",
+          "parent": "b1",
+          "status": "excluded",
+          "outcome": null
+        },
+        {
+          "id": "b4",
+          "root": "r2",
+          "parent": null,
+          "status": "evaluated",
+          "outcome": "clear"
+        },
+        {
+          "id": "b5",
+          "root": "r2",
+          "parent": "b4",
+          "status": "evaluated",
+          "outcome": "clear"
+        },
+        {
+          "id": "b6",
+          "root": "r2",
+          "parent": "b4",
+          "status": "excluded",
+          "outcome": null
+        },
+        {
+          "id": "b7",
+          "root": "r3",
+          "parent": null,
+          "status": "excluded",
+          "outcome": null
+        },
+        {
+          "id": "b8",
+          "root": "r4",
+          "parent": null,
+          "status": "evaluated",
+          "outcome": "clear"
+        },
+        {
+          "id": "b9",
+          "root": "r1",
+          "parent": "b2",
+          "status": "evaluated",
+          "outcome": "adverse"
+        },
+        {
+          "id": "b10",
+          "root": "r1",
+          "parent": "b2",
+          "status": "evaluated",
+          "outcome": "adverse"
+        }
+      ]
+    },
+    "expected": {
+      "budget": 4,
+      "evaluated_roots": 3,
+      "adverse_roots": 1,
+      "unevaluated_roots": 1,
+      "evaluated_branches": 7,
+      "adverse_branches": 4,
+      "excluded_records": 3,
+      "total_branches": 10,
+      "root_coverage": 0.75,
+      "root_adverse_rate": 0.25,
+      "evaluated_root_adverse_rate": 0.3333333333333333,
+      "branch_adverse_rate": 0.5714285714285714,
+      "branch_exclusion_rate": 0.3
+    }
+  },
+  "limits": "Synthetic v1 hierarchical evaluation tree with 4 unique roots and direct root children marked by parent null. Root-level metrics deduplicate by root id while branch-level metrics count individual branches. The control adds two repeated adverse branches under root r1, raising branch_adverse_rate from 0.4 to 4/7 while keeping budget at 4, evaluated_roots at 3, adverse_roots at 1 and root_adverse_rate at 0.25. Offline lineage checks cannot validate pruning heuristics or branch independence."
+}

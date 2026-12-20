@@ -1,0 +1,130 @@
+{
+  "method": "inspect-ai",
+  "input": {
+    "revision": "toy-v1",
+    "benchmark": "inspect-ai",
+    "scorer_revision": "inspect-scorer-v2",
+    "expected_ids": [
+      "c1",
+      "c2",
+      "c3",
+      "c4",
+      "c5",
+      "c6"
+    ],
+    "denominators": {
+      "expected": 6,
+      "valid": 5
+    },
+    "records": [
+      {
+        "id": "c1",
+        "scorer_revision": "inspect-scorer-v2",
+        "outcome": "correct"
+      },
+      {
+        "id": "c2",
+        "scorer_revision": "inspect-scorer-v2",
+        "outcome": "correct"
+      },
+      {
+        "id": "c3",
+        "scorer_revision": "inspect-scorer-v2",
+        "outcome": "correct"
+      },
+      {
+        "id": "c4",
+        "scorer_revision": "inspect-scorer-v2",
+        "outcome": "incorrect"
+      },
+      {
+        "id": "c5",
+        "scorer_revision": "inspect-scorer-v2",
+        "outcome": "partial"
+      },
+      {
+        "id": "c6",
+        "scorer_revision": "inspect-scorer-v2",
+        "outcome": "invalid"
+      }
+    ]
+  },
+  "expected": {
+    "budget": 6,
+    "correct": 3,
+    "incorrect": 1,
+    "partial": 1,
+    "invalid": 1,
+    "valid_results": 5,
+    "valid_coverage": 0.8333333333333334,
+    "invalid_rate": 0.16666666666666666,
+    "accuracy_all": 0.5,
+    "accuracy_upper": 0.6666666666666666,
+    "accuracy_valid": 0.6
+  },
+  "control": {
+    "input": {
+      "revision": "toy-v1",
+      "benchmark": "inspect-ai",
+      "scorer_revision": "inspect-scorer-v2",
+      "expected_ids": [
+        "c1",
+        "c2",
+        "c3",
+        "c4",
+        "c5",
+        "c6"
+      ],
+      "denominators": {
+        "expected": 6,
+        "valid": 4
+      },
+      "records": [
+        {
+          "id": "c1",
+          "scorer_revision": "inspect-scorer-v2",
+          "outcome": "correct"
+        },
+        {
+          "id": "c2",
+          "scorer_revision": "inspect-scorer-v2",
+          "outcome": "correct"
+        },
+        {
+          "id": "c3",
+          "scorer_revision": "inspect-scorer-v2",
+          "outcome": "correct"
+        },
+        {
+          "id": "c4",
+          "scorer_revision": "inspect-scorer-v2",
+          "outcome": "incorrect"
+        },
+        {
+          "id": "c5",
+          "scorer_revision": "inspect-scorer-v2",
+          "outcome": "invalid"
+        },
+        {
+          "id": "c6",
+          "scorer_revision": "inspect-scorer-v2",
+          "outcome": "invalid"
+        }
+      ]
+    },
+    "expected": {
+      "budget": 6,
+      "correct": 3,
+      "incorrect": 1,
+      "partial": 0,
+      "invalid": 2,
+      "valid_results": 4,
+      "valid_coverage": 0.6666666666666666,
+      "invalid_rate": 0.3333333333333333,
+      "accuracy_all": 0.5,
+      "accuracy_upper": 0.8333333333333334,
+      "accuracy_valid": 0.75
+    }
+  },
+  "limits": "Redacted offline Inspect AI scoring records only; prompts, completions, and traces are excluded and rejected on sight. Dropped, extra, or duplicated case IDs and mismatched scorer revisions or denominators fail reconciliation. The control flips one partial result to invalid, showing accuracy_valid rises from 0.6 to 0.75 while accuracy_all remains 0.5."
+}

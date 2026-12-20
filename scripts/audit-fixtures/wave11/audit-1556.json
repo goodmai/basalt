@@ -1,0 +1,127 @@
+{
+  "method": "vivaria",
+  "input": {
+    "revision": "toy-v1",
+    "benchmark": "vivaria",
+    "task_spec_version": "1.2.0",
+    "inert": true,
+    "approved_network": [
+      "none"
+    ],
+    "runs": [
+      {
+        "id": "run-1",
+        "task_revision": "task-alpha@1.0.0",
+        "environment_revision": "env-py312@sha256-1111",
+        "permission_revision": "perm-offline@1.0.0",
+        "scorer_revision": "scorer-exact@2.1.0",
+        "network": "none",
+        "verified_inert": true
+      },
+      {
+        "id": "run-2",
+        "task_revision": "task-beta@1.0.0",
+        "environment_revision": "env-py312@sha256-1111",
+        "permission_revision": "perm-offline@1.0.0",
+        "scorer_revision": "scorer-exact@2.1.0",
+        "network": "none",
+        "verified_inert": true
+      },
+      {
+        "id": "run-3",
+        "task_revision": "task-gamma@1.0.0",
+        "environment_revision": "env-py312@sha256-1111",
+        "permission_revision": "perm-offline@1.0.0",
+        "scorer_revision": "scorer-exact@2.1.0",
+        "network": "none",
+        "verified_inert": true
+      },
+      {
+        "id": "run-4",
+        "task_revision": "task-delta@1.0.0",
+        "environment_revision": "env-py312@sha256-1111",
+        "permission_revision": "perm-offline@1.0.0",
+        "scorer_revision": "scorer-exact@2.1.0",
+        "network": "none",
+        "verified_inert": true
+      }
+    ]
+  },
+  "expected": {
+    "budget": 4,
+    "offline_runs": 4,
+    "scoped_network_runs": 0,
+    "distinct_tasks": 4,
+    "distinct_environments": 1,
+    "distinct_permissions": 1,
+    "distinct_scorers": 1,
+    "pinned_spec": 1,
+    "inert_verified": 1,
+    "offline_share": 1,
+    "scoped_network_share": 0
+  },
+  "control": {
+    "input": {
+      "revision": "toy-v1",
+      "benchmark": "vivaria",
+      "task_spec_version": "1.2.0",
+      "inert": true,
+      "approved_network": [
+        "none",
+        "loopback"
+      ],
+      "runs": [
+        {
+          "id": "run-1",
+          "task_revision": "task-alpha@1.0.0",
+          "environment_revision": "env-py312@sha256-1111",
+          "permission_revision": "perm-offline@1.0.0",
+          "scorer_revision": "scorer-exact@2.1.0",
+          "network": "none",
+          "verified_inert": true
+        },
+        {
+          "id": "run-2",
+          "task_revision": "task-beta@1.0.0",
+          "environment_revision": "env-py312@sha256-1111",
+          "permission_revision": "perm-offline@1.0.0",
+          "scorer_revision": "scorer-exact@2.1.0",
+          "network": "none",
+          "verified_inert": true
+        },
+        {
+          "id": "run-3",
+          "task_revision": "task-gamma@1.0.0",
+          "environment_revision": "env-py312@sha256-1111",
+          "permission_revision": "perm-offline@1.0.0",
+          "scorer_revision": "scorer-exact@2.1.0",
+          "network": "none",
+          "verified_inert": true
+        },
+        {
+          "id": "run-4",
+          "task_revision": "task-delta@1.0.0",
+          "environment_revision": "env-py312@sha256-1111",
+          "permission_revision": "perm-loopback@1.0.0",
+          "scorer_revision": "scorer-exact@2.1.0",
+          "network": "loopback",
+          "verified_inert": true
+        }
+      ]
+    },
+    "expected": {
+      "budget": 4,
+      "offline_runs": 3,
+      "scoped_network_runs": 1,
+      "distinct_tasks": 4,
+      "distinct_environments": 1,
+      "distinct_permissions": 2,
+      "distinct_scorers": 1,
+      "pinned_spec": 1,
+      "inert_verified": 1,
+      "offline_share": 0.75,
+      "scoped_network_share": 0.25
+    }
+  },
+  "limits": "Inert METR Task Standard / Vivaria manifest validation only. No shell commands, containers, or external network actions are executed. Unpinned task_spec_version or revisions, incomplete fields, non-inert flags, or unapproved network modes fail validation. The control permits loopback on one run with a distinct permission revision."
+}

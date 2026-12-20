@@ -127,6 +127,7 @@ package enum AuditRecords {
         default:
             if let reviewed = ReviewedMethod(rawValue: method) { return try reviewed.summarize(row) }
             if let guardrail = GuardrailMethod(rawValue: method) { return try guardrail.summarize(row) }
+            if let evaluation = EvaluationAuditMethod(rawValue: method) { return try evaluation.summarize(row) }
             guard let name = EvidenceMethod(rawValue: method) else { throw AuditInputError.invalid }
             return try summarize(name, row)
         }

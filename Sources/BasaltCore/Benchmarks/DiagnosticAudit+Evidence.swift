@@ -12,6 +12,7 @@ extension BenchmarkSuiteSpec {
             return EvidenceMethod(rawValue: method) != nil
                 || ReviewedMethod(rawValue: method) != nil
                 || GuardrailMethod(rawValue: method) != nil
+                || EvaluationAuditMethod(rawValue: method) != nil
         }
     }
 }

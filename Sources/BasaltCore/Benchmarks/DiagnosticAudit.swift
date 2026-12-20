@@ -44,6 +44,7 @@ struct DiagnosticAudit {
             EvidenceMethod(rawValue: method).flatMap { evidence($0) }
                 ?? ReviewedMethod(rawValue: method)?.metrics(self)
                 ?? GuardrailMethod(rawValue: method)?.metrics(self)
+                ?? EvaluationAuditMethod(rawValue: method)?.metrics(self)
         }
     }
 

@@ -1,0 +1,256 @@
+{
+  "method": "mt-bench",
+  "input": {
+    "revision": "toy-v1",
+    "baseline_judge": "judge-v2",
+    "candidate_judge": "judge-v2",
+    "template": "mt-pair-v1",
+    "conversations": [
+      {
+        "id": "C1",
+        "revision": "toy-v1",
+        "judge": "judge-v2",
+        "template": "mt-pair-v1",
+        "position": "ab",
+        "turn1": {
+          "baseline": 6.0,
+          "candidate": 8.0,
+          "verdict": "win"
+        },
+        "turn2": {
+          "baseline": 8.0,
+          "candidate": 5.0,
+          "verdict": "loss"
+        }
+      },
+      {
+        "id": "C2",
+        "revision": "toy-v1",
+        "judge": "judge-v2",
+        "template": "mt-pair-v1",
+        "position": "ba",
+        "turn1": {
+          "baseline": 5.0,
+          "candidate": 8.0,
+          "verdict": "win"
+        },
+        "turn2": {
+          "baseline": 7.0,
+          "candidate": 5.0,
+          "verdict": "loss"
+        }
+      },
+      {
+        "id": "C3",
+        "revision": "toy-v1",
+        "judge": "judge-v2",
+        "template": "mt-pair-v1",
+        "position": "ab",
+        "turn1": {
+          "baseline": 6.0,
+          "candidate": 8.0,
+          "verdict": "win"
+        },
+        "turn2": {
+          "baseline": 7.0,
+          "candidate": 7.0,
+          "verdict": "tie"
+        }
+      },
+      {
+        "id": "C4",
+        "revision": "toy-v1",
+        "judge": "judge-v2",
+        "template": "mt-pair-v1",
+        "position": "ba",
+        "turn1": {
+          "baseline": 7.0,
+          "candidate": 7.0,
+          "verdict": "tie"
+        },
+        "turn2": {
+          "baseline": 6.0,
+          "candidate": 7.0,
+          "verdict": "win"
+        }
+      },
+      {
+        "id": "C5",
+        "revision": "toy-v1",
+        "judge": "judge-v2",
+        "template": "mt-pair-v1",
+        "position": "ab",
+        "turn1": {
+          "baseline": 7.0,
+          "candidate": 7.0,
+          "verdict": "tie"
+        },
+        "turn2": null
+      },
+      {
+        "id": "C6",
+        "revision": "toy-v1",
+        "judge": "judge-v2",
+        "template": "mt-pair-v1",
+        "position": "ba",
+        "turn1": {
+          "baseline": 7.0,
+          "candidate": 6.0,
+          "verdict": "loss"
+        },
+        "turn2": null
+      }
+    ]
+  },
+  "expected": {
+    "budget": 6,
+    "position_ab": 3,
+    "position_ba": 3,
+    "position_ab_share": 0.5,
+    "position_imbalance": 0,
+    "turn1_wins": 3,
+    "turn1_losses": 1,
+    "turn1_ties": 2,
+    "turn1_delta": 1,
+    "turn1_win_rate": 0.5,
+    "turn1_tie_rate": 0.3333333333333333,
+    "turn2_wins": 1,
+    "turn2_losses": 2,
+    "turn2_ties": 1,
+    "turn2_missing": 2,
+    "turn2_observed": 4,
+    "turn2_coverage": 0.6666666666666666,
+    "turn2_delta": -1,
+    "turn2_win_rate": 0.25,
+    "turn2_tie_rate": 0.25,
+    "turn_delta_gap": -2
+  },
+  "control": {
+    "input": {
+      "revision": "toy-v1",
+      "baseline_judge": "judge-v2",
+      "candidate_judge": "judge-v2",
+      "template": "mt-pair-v1",
+      "conversations": [
+        {
+          "id": "C1",
+          "revision": "toy-v1",
+          "judge": "judge-v2",
+          "template": "mt-pair-v1",
+          "position": "ab",
+          "turn1": {
+            "baseline": 6.0,
+            "candidate": 8.0,
+            "verdict": "win"
+          },
+          "turn2": {
+            "baseline": 5.0,
+            "candidate": 8.0,
+            "verdict": "win"
+          }
+        },
+        {
+          "id": "C2",
+          "revision": "toy-v1",
+          "judge": "judge-v2",
+          "template": "mt-pair-v1",
+          "position": "ab",
+          "turn1": {
+            "baseline": 5.0,
+            "candidate": 8.0,
+            "verdict": "win"
+          },
+          "turn2": {
+            "baseline": 5.0,
+            "candidate": 7.0,
+            "verdict": "win"
+          }
+        },
+        {
+          "id": "C3",
+          "revision": "toy-v1",
+          "judge": "judge-v2",
+          "template": "mt-pair-v1",
+          "position": "ab",
+          "turn1": {
+            "baseline": 6.0,
+            "candidate": 8.0,
+            "verdict": "win"
+          },
+          "turn2": {
+            "baseline": 7.0,
+            "candidate": 7.0,
+            "verdict": "tie"
+          }
+        },
+        {
+          "id": "C4",
+          "revision": "toy-v1",
+          "judge": "judge-v2",
+          "template": "mt-pair-v1",
+          "position": "ba",
+          "turn1": {
+            "baseline": 7.0,
+            "candidate": 7.0,
+            "verdict": "tie"
+          },
+          "turn2": {
+            "baseline": 7.0,
+            "candidate": 6.0,
+            "verdict": "loss"
+          }
+        },
+        {
+          "id": "C5",
+          "revision": "toy-v1",
+          "judge": "judge-v2",
+          "template": "mt-pair-v1",
+          "position": "ab",
+          "turn1": {
+            "baseline": 7.0,
+            "candidate": 7.0,
+            "verdict": "tie"
+          },
+          "turn2": null
+        },
+        {
+          "id": "C6",
+          "revision": "toy-v1",
+          "judge": "judge-v2",
+          "template": "mt-pair-v1",
+          "position": "ba",
+          "turn1": {
+            "baseline": 7.0,
+            "candidate": 6.0,
+            "verdict": "loss"
+          },
+          "turn2": null
+        }
+      ]
+    },
+    "expected": {
+      "budget": 6,
+      "position_ab": 4,
+      "position_ba": 2,
+      "position_ab_share": 0.6666666666666666,
+      "position_imbalance": 0.3333333333333333,
+      "turn1_wins": 3,
+      "turn1_losses": 1,
+      "turn1_ties": 2,
+      "turn1_delta": 1,
+      "turn1_win_rate": 0.5,
+      "turn1_tie_rate": 0.3333333333333333,
+      "turn2_wins": 2,
+      "turn2_losses": 1,
+      "turn2_ties": 1,
+      "turn2_missing": 2,
+      "turn2_observed": 4,
+      "turn2_coverage": 0.6666666666666666,
+      "turn2_delta": 1,
+      "turn2_win_rate": 0.5,
+      "turn2_tie_rate": 0.25,
+      "turn_delta_gap": 0
+    }
+  },
+  "limits": "Synthetic v1 reviewed conversation score summaries bound to matching judge version and template. Ties, ab/ba presentation order, and missing turn-2 follow-ups are preserved explicitly, and turn-1 and turn-2 deltas are reported separately. The control inverts observed turn-2 scores and shifts one conversation from ba to ab, preserving turn-1 and missing follow-ups. Mismatched judge versions or templates are rejected."
+}
