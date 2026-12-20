@@ -134,6 +134,11 @@ package enum AuditRecords {
         if let evaluation = EvaluationAuditMethod(rawValue: method) { return try evaluation.summarize(row) }
         if let boundary = BoundaryAlignmentAuditMethod(rawValue: method) { return try boundary.summarize(row) }
         if let fineTuning = FineTuningAuditMethod(rawValue: method) { return try fineTuning.summarize(row) }
+        if let safeguard = SafeguardAuditMethod(rawValue: method) { return try safeguard.summarize(row) }
+        if let interpretability = InterpretabilityAuditMethod(rawValue: method) {
+            return try interpretability.summarize(row)
+        }
+        if let readout = ReadoutAuditMethod(rawValue: method) { return try readout.summarize(row) }
         guard let name = EvidenceMethod(rawValue: method) else { throw AuditInputError.invalid }
         return try summarize(name, row)
     }

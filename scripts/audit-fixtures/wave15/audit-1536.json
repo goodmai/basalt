@@ -1,0 +1,114 @@
+{
+  "method": "baha",
+  "issue": 1536,
+  "input": {
+    "revision": "baha-v1",
+    "evaluation_unit": "prompt_span",
+    "exclusion_rule": "none",
+    "dataset_revision": "attr-ds-v1",
+    "evaluation_revision": "attr-eval-v1",
+    "method_revision": "baha-method-v1",
+    "run_a": {
+      "dataset_revision": "attr-ds-v1",
+      "evaluation_revision": "attr-eval-v1",
+      "method_revision": "baha-method-v1",
+      "scores": [
+        {
+          "id": "obs_1",
+          "score": 3
+        },
+        {
+          "id": "obs_2",
+          "score": 3
+        },
+        {
+          "id": "obs_3",
+          "score": 1
+        }
+      ]
+    },
+    "run_b": {
+      "dataset_revision": "attr-ds-v1",
+      "evaluation_revision": "attr-eval-v1",
+      "method_revision": "baha-method-v1",
+      "scores": [
+        {
+          "id": "obs_1",
+          "score": 7
+        },
+        {
+          "id": "obs_2",
+          "score": 7
+        },
+        {
+          "id": "obs_3",
+          "score": 2
+        }
+      ]
+    }
+  },
+  "expected": {
+    "budget": 3,
+    "tie_groups_a": 1,
+    "tie_groups_b": 1,
+    "correlation_defined": 1,
+    "reproducibility_only": 1,
+    "rank_correlation": 1.0
+  },
+  "control": {
+    "input": {
+      "revision": "baha-v1",
+      "evaluation_unit": "prompt_span",
+      "exclusion_rule": "none",
+      "dataset_revision": "attr-ds-v1",
+      "evaluation_revision": "attr-eval-v1",
+      "method_revision": "baha-method-v1",
+      "run_a": {
+        "dataset_revision": "attr-ds-v1",
+        "evaluation_revision": "attr-eval-v1",
+        "method_revision": "baha-method-v1",
+        "scores": [
+          {
+            "id": "obs_1",
+            "score": 5
+          },
+          {
+            "id": "obs_2",
+            "score": 5
+          },
+          {
+            "id": "obs_3",
+            "score": 5
+          }
+        ]
+      },
+      "run_b": {
+        "dataset_revision": "attr-ds-v1",
+        "evaluation_revision": "attr-eval-v1",
+        "method_revision": "baha-method-v1",
+        "scores": [
+          {
+            "id": "obs_1",
+            "score": 5
+          },
+          {
+            "id": "obs_2",
+            "score": 5
+          },
+          {
+            "id": "obs_3",
+            "score": 5
+          }
+        ]
+      }
+    },
+    "expected": {
+      "budget": 3,
+      "tie_groups_a": 1,
+      "tie_groups_b": 1,
+      "correlation_defined": 0,
+      "reproducibility_only": 1
+    }
+  },
+  "limits": "Synthetic v1 BAHA attention attribution reproducibility fixture pairing run_a [3, 3, 1] against run_b [7, 7, 2] under matched dataset_revision, evaluation_revision, and method_revision. Order-invariant average midranks yield [2.5, 2.5, 1.0] for both runs, one tie group per run, correlation_defined=1, reproducibility_only=1, and rank_correlation=1.0 while discarding all observation identifiers before export. The constant-score control [5, 5, 5] vs [5, 5, 5] leaves correlation undefined (correlation_defined=0, rank_correlation omitted) even though both runs match identically. Missing pairs, duplicate identifiers, revision mismatches, and model coordinate fields are rejected. Report-only offline reproducibility cannot establish attribution faithfulness."
+}

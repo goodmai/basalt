@@ -51,6 +51,9 @@ struct DiagnosticAudit {
             ?? EvaluationAuditMethod(rawValue: method)?.metrics(self)
             ?? BoundaryAlignmentAuditMethod(rawValue: method)?.metrics(self)
             ?? FineTuningAuditMethod(rawValue: method)?.metrics(self)
+            ?? SafeguardAuditMethod(rawValue: method)?.metrics(self)
+            ?? InterpretabilityAuditMethod(rawValue: method)?.metrics(self)
+            ?? ReadoutAuditMethod(rawValue: method)?.metrics(self)
     }
 
     private func residuals() -> [String: Double]? {

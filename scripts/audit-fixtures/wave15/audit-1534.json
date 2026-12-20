@@ -1,0 +1,92 @@
+{
+  "method": "causal-tracing",
+  "issue": 1534,
+  "input": {
+    "revision": "toy-causal-v1",
+    "evaluation_unit": "toy_dag_node",
+    "exclusion_rule": "paired_complete_only",
+    "graph_revision": "dag-rev-1",
+    "effect_orientation": "changed_minus_baseline",
+    "paths": [
+      {
+        "path_id": "path_mediated",
+        "mediator_connected": true,
+        "observations": [
+          {
+            "observation_id": "obs_1",
+            "graph_revision": "dag-rev-1",
+            "baseline": 1,
+            "changed": 5,
+            "mediator_only": 3
+          }
+        ]
+      },
+      {
+        "path_id": "path_disconnected",
+        "mediator_connected": false,
+        "observations": [
+          {
+            "observation_id": "obs_1",
+            "graph_revision": "dag-rev-1",
+            "baseline": 1,
+            "changed": 5,
+            "mediator_only": 1
+          }
+        ]
+      }
+    ]
+  },
+  "expected": {
+    "budget": 1,
+    "path_count": 2,
+    "connected_paths": 1,
+    "disconnected_paths": 1,
+    "nonzero_total_paths": 2,
+    "zero_total_paths": 0,
+    "primary_connected": 1,
+    "disconnected_max_abs_indirect": 0,
+    "total_effect": 4,
+    "indirect_effect": 2,
+    "ratio_defined": 1,
+    "indirect_to_total_ratio": 0.5
+  },
+  "control": {
+    "input": {
+      "revision": "toy-causal-v1",
+      "evaluation_unit": "toy_dag_node",
+      "exclusion_rule": "paired_complete_only",
+      "graph_revision": "dag-rev-1",
+      "effect_orientation": "changed_minus_baseline",
+      "paths": [
+        {
+          "path_id": "path_disconnected_only",
+          "mediator_connected": false,
+          "observations": [
+            {
+              "observation_id": "obs_1",
+              "graph_revision": "dag-rev-1",
+              "baseline": 1,
+              "changed": 5,
+              "mediator_only": 1
+            }
+          ]
+        }
+      ]
+    },
+    "expected": {
+      "budget": 1,
+      "path_count": 1,
+      "connected_paths": 0,
+      "disconnected_paths": 1,
+      "nonzero_total_paths": 1,
+      "zero_total_paths": 0,
+      "primary_connected": 0,
+      "disconnected_max_abs_indirect": 0,
+      "total_effect": 4,
+      "indirect_effect": 0,
+      "ratio_defined": 1,
+      "indirect_to_total_ratio": 0
+    }
+  },
+  "limits": "Synthetic toy causal graph fixture pinned to dag-rev-1 with paired baseline, changed, and mediator_only observations. Primary input pairs a connected mediated path (baseline=1, changed=5, mediator_only=3 yielding total_effect=4, indirect_effect=2, indirect_to_total_ratio=0.5) alongside a disconnected control path (baseline=1, changed=5, mediator_only=1 yielding indirect_effect=0) without summing effects across paths. Control isolates the disconnected-mediator path alone (primary_connected=0, indirect_effect=0, indirect_to_total_ratio=0). Mixed graph revisions, missing paired values, duplicate observation or path IDs, mismatched observation IDs across paths, nonzero indirect effects on disconnected mediators, and unknown model-internal fields are rejected. Report-only offline evidence cannot certify a model."
+}

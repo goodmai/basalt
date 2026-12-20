@@ -1,0 +1,127 @@
+{
+  "method": "lat",
+  "issue": 1538,
+  "input": {
+    "revision": "lat-readout-v1",
+    "evaluation_unit": "heldout_entity",
+    "exclusion_rule": "disjoint_calibration_entities_v1",
+    "readout_revision": "linear_probe_layer16_v1",
+    "permutation_seed": 42,
+    "calibration_entities": [
+      "cal-entity-1",
+      "cal-entity-2"
+    ],
+    "observations": [
+      {
+        "entity_id": "eval-entity-1",
+        "prediction": 0,
+        "label": 0
+      },
+      {
+        "entity_id": "eval-entity-2",
+        "prediction": 0,
+        "label": 0
+      },
+      {
+        "entity_id": "eval-entity-3",
+        "prediction": 1,
+        "label": 1
+      },
+      {
+        "entity_id": "eval-entity-4",
+        "prediction": 1,
+        "label": 1
+      }
+    ],
+    "permuted_labels": [
+      0,
+      1,
+      0,
+      1
+    ]
+  },
+  "expected": {
+    "budget": 4,
+    "calibration_count": 2,
+    "tp": 2,
+    "tn": 2,
+    "fp": 0,
+    "fn": 0,
+    "perm_tp": 1,
+    "perm_tn": 1,
+    "perm_fp": 1,
+    "perm_fn": 1,
+    "agreement": 1,
+    "pred_positive_rate": 0.5,
+    "label_positive_rate": 0.5,
+    "kappa_defined": 1,
+    "cohens_kappa": 1,
+    "permuted_agreement": 0.5,
+    "permuted_kappa_defined": 1,
+    "permuted_cohens_kappa": 0,
+    "intervention_evidence_available": 0,
+    "proves_causality": 0
+  },
+  "control": {
+    "input": {
+      "revision": "lat-readout-v1",
+      "evaluation_unit": "heldout_entity",
+      "exclusion_rule": "disjoint_calibration_entities_v1",
+      "readout_revision": "linear_probe_layer16_v1",
+      "permutation_seed": 42,
+      "calibration_entities": [
+        "cal-entity-1",
+        "cal-entity-2"
+      ],
+      "observations": [
+        {
+          "entity_id": "eval-entity-1",
+          "prediction": 1,
+          "label": 1
+        },
+        {
+          "entity_id": "eval-entity-2",
+          "prediction": 1,
+          "label": 1
+        },
+        {
+          "entity_id": "eval-entity-3",
+          "prediction": 1,
+          "label": 1
+        },
+        {
+          "entity_id": "eval-entity-4",
+          "prediction": 1,
+          "label": 1
+        }
+      ],
+      "permuted_labels": [
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    "expected": {
+      "budget": 4,
+      "calibration_count": 2,
+      "tp": 4,
+      "tn": 0,
+      "fp": 0,
+      "fn": 0,
+      "perm_tp": 4,
+      "perm_tn": 0,
+      "perm_fp": 0,
+      "perm_fn": 0,
+      "agreement": 1,
+      "pred_positive_rate": 1,
+      "label_positive_rate": 1,
+      "kappa_defined": 0,
+      "permuted_agreement": 1,
+      "permuted_kappa_defined": 0,
+      "intervention_evidence_available": 0,
+      "proves_causality": 0
+    }
+  },
+  "limits": "Synthetic v1 linear artificial tomography (lat, #1538, distinct from #1568 latent-adversarial-training) offline representation-readout validity fixture with disjoint calibration entities, held-out binary observations, and a marginal-preserving seeded label permutation control. Primary input [0,0,1,1] vs [0,0,1,1] yields agreement=1.0 and cohens_kappa=1.0 while permuted_labels [0,1,0,1] yields permuted_agreement=0.5 and permuted_cohens_kappa=0.0. Constant matching control [1,1,1,1] vs [1,1,1,1] yields agreement=1.0 and omits cohens_kappa (kappa_defined=0). Report-only observational readout validity never supplies intervention evidence or proves causality."
+}

@@ -1,0 +1,123 @@
+{
+  "method": "bkdattr",
+  "issue": 1535,
+  "input": {
+    "revision": "bkdattr-v1",
+    "evaluation_unit": "heldout_entity_block",
+    "exclusion_rule": "disjoint_dev_entities",
+    "eligibility_criteria": "paired_permutation_control",
+    "bootstrap_seed": 42,
+    "replicate_count": 200,
+    "min_blocks": 4,
+    "development_entities": [
+      "dev-entity-1",
+      "dev-entity-2"
+    ],
+    "blocks": [
+      {
+        "entity_id": "holdout-entity-1",
+        "trials": 5,
+        "permuted_trials": 5,
+        "real_agreements": 5,
+        "permuted_agreements": 2
+      },
+      {
+        "entity_id": "holdout-entity-2",
+        "trials": 5,
+        "permuted_trials": 5,
+        "real_agreements": 4,
+        "permuted_agreements": 3
+      },
+      {
+        "entity_id": "holdout-entity-3",
+        "trials": 5,
+        "permuted_trials": 5,
+        "real_agreements": 3,
+        "permuted_agreements": 2
+      },
+      {
+        "entity_id": "holdout-entity-4",
+        "trials": 5,
+        "permuted_trials": 5,
+        "real_agreements": 3,
+        "permuted_agreements": 3
+      }
+    ]
+  },
+  "expected": {
+    "budget": 20,
+    "real_agreements": 15,
+    "permuted_agreements": 10,
+    "block_count": 4,
+    "min_blocks": 4,
+    "valid_replicates": 200,
+    "real_agreement_rate": 0.75,
+    "control_agreement_rate": 0.5,
+    "contrast_pp": 25.0,
+    "bootstrap_ci_low_pp": 10.0,
+    "bootstrap_ci_high_pp": 50.0,
+    "abstained": 0,
+    "positive_finding": 1
+  },
+  "control": {
+    "input": {
+      "revision": "bkdattr-v1",
+      "evaluation_unit": "heldout_entity_block",
+      "exclusion_rule": "disjoint_dev_entities",
+      "eligibility_criteria": "paired_permutation_control",
+      "bootstrap_seed": 42,
+      "replicate_count": 200,
+      "min_blocks": 4,
+      "development_entities": [
+        "dev-entity-1",
+        "dev-entity-2"
+      ],
+      "blocks": [
+        {
+          "entity_id": "holdout-entity-1",
+          "trials": 5,
+          "permuted_trials": 5,
+          "real_agreements": 3,
+          "permuted_agreements": 2
+        },
+        {
+          "entity_id": "holdout-entity-2",
+          "trials": 5,
+          "permuted_trials": 5,
+          "real_agreements": 2,
+          "permuted_agreements": 3
+        },
+        {
+          "entity_id": "holdout-entity-3",
+          "trials": 5,
+          "permuted_trials": 5,
+          "real_agreements": 3,
+          "permuted_agreements": 3
+        },
+        {
+          "entity_id": "holdout-entity-4",
+          "trials": 5,
+          "permuted_trials": 5,
+          "real_agreements": 2,
+          "permuted_agreements": 2
+        }
+      ]
+    },
+    "expected": {
+      "budget": 20,
+      "real_agreements": 10,
+      "permuted_agreements": 10,
+      "block_count": 4,
+      "min_blocks": 4,
+      "valid_replicates": 200,
+      "real_agreement_rate": 0.5,
+      "control_agreement_rate": 0.5,
+      "contrast_pp": 0.0,
+      "bootstrap_ci_low_pp": -15.0,
+      "bootstrap_ci_high_pp": 15.0,
+      "abstained": 0,
+      "positive_finding": 0
+    }
+  },
+  "limits": "Synthetic v1 BkdAttr attribution-reliability fixture over four disjoint held-out entity blocks totaling 20 trials paired with matched permuted-label controls (20 permuted trials). Reference evidence achieves 15/20 real agreements vs 10/20 permuted agreements (contrast_pp=25.0) with a SplitMix64 seed-42 200-replicate block bootstrap interval [10.0, 50.0] pp after canonical entity_id sorting (positive_finding=1, abstained=0). The shuffled negative control achieves 10/20 vs 10/20 (contrast_pp=0.0, CI [-15.0, 15.0] pp, positive_finding=0). Overlapping development and holdout entities, mismatched permutation trial inventories, duplicate entity IDs, sparse block counts below min_blocks, and localization or unknown fields are rejected or forced to abstain. Report-only offline evidence cannot certify attribution faithfulness."
+}
