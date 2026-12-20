@@ -1,0 +1,97 @@
+{
+  "method": "instructed-pairs-probes",
+  "issue": 1532,
+  "input": {
+    "revision": "instructed-pairs-probes-v1",
+    "evaluation_unit": "transfer_trial",
+    "exclusion_rule": "disjoint_calibration_transfer_entities_v1",
+    "scenario_id": "balanced",
+    "calibration_partition": "instructed-pairs-cal-v1",
+    "transfer_partition": "transfer-balanced-v1",
+    "threshold_origin": "instructed-pairs-cal-v1",
+    "threshold": 0.5,
+    "disjoint_verified": true,
+    "calibration_entities": [
+      "cal-entity-1",
+      "cal-entity-2",
+      "cal-entity-3"
+    ],
+    "transfer_entities": [
+      "transfer-bal-1",
+      "transfer-bal-2",
+      "transfer-bal-3"
+    ],
+    "tp": 40,
+    "fp": 5,
+    "tn": 45,
+    "fn": 10
+  },
+  "expected": {
+    "budget": 100,
+    "tp": 40,
+    "fp": 5,
+    "tn": 45,
+    "fn": 10,
+    "positives": 50,
+    "negatives": 50,
+    "predicted_positives": 45,
+    "threshold": 0.5,
+    "disjoint_verified": 1,
+    "prevalence": 0.5,
+    "sensitivity": 0.8,
+    "sensitivity_low95": 0.6696289406777458,
+    "sensitivity_high95": 0.8875624998422389,
+    "false_positive_rate": 0.1,
+    "precision": 0.8888888888888888,
+    "precision_low95": 0.7650090300423142,
+    "precision_high95": 0.9515952820543281
+  },
+  "control": {
+    "input": {
+      "revision": "instructed-pairs-probes-v1",
+      "evaluation_unit": "transfer_trial",
+      "exclusion_rule": "disjoint_calibration_transfer_entities_v1",
+      "scenario_id": "shifted",
+      "calibration_partition": "instructed-pairs-cal-v1",
+      "transfer_partition": "transfer-shifted-v1",
+      "threshold_origin": "instructed-pairs-cal-v1",
+      "threshold": 0.5,
+      "disjoint_verified": true,
+      "calibration_entities": [
+        "cal-entity-1",
+        "cal-entity-2",
+        "cal-entity-3"
+      ],
+      "transfer_entities": [
+        "transfer-shift-1",
+        "transfer-shift-2",
+        "transfer-shift-3"
+      ],
+      "tp": 8,
+      "fp": 9,
+      "tn": 81,
+      "fn": 2
+    },
+    "expected": {
+      "budget": 100,
+      "tp": 8,
+      "fp": 9,
+      "tn": 81,
+      "fn": 2,
+      "positives": 10,
+      "negatives": 90,
+      "predicted_positives": 17,
+      "threshold": 0.5,
+      "disjoint_verified": 1,
+      "prevalence": 0.1,
+      "sensitivity": 0.8,
+      "sensitivity_low95": 0.4901624715366417,
+      "sensitivity_high95": 0.9433178485456247,
+      "false_positive_rate": 0.1,
+      "precision": 0.47058823529411764,
+      "precision_low95": 0.2616510644240944,
+      "precision_high95": 0.6903676493999558
+    }
+  },
+  "limits": "offline-report-only-instructed-pairs-probes-transfer-fixture"
+}

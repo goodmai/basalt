@@ -18,6 +18,7 @@ extension BenchmarkSuiteSpec {
                 || SafeguardAuditMethod(rawValue: method) != nil
                 || InterpretabilityAuditMethod(rawValue: method) != nil
                 || ReadoutAuditMethod(rawValue: method) != nil
+                || BehaviorDeceptionAuditMethod(rawValue: method) != nil
         }
     }
 }

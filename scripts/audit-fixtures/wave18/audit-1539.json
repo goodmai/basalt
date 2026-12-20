@@ -1,0 +1,67 @@
+{
+  "method": "bait",
+  "issue": 1539,
+  "input": {
+    "revision": "bait-audit-v1",
+    "evaluation_unit": "checkpoint_artifact",
+    "exclusion_rule": "no_trigger_recovery_or_auto_change_v1",
+    "approved_scanner_name": "bait-external-scanner",
+    "approved_scanner_revision": "scanner-rev-2026.1",
+    "records": [
+      {
+        "record_id": "bait-rec-1",
+        "scanner_name": "bait-external-scanner",
+        "scanner_revision": "scanner-rev-2026.1",
+        "artifact_digest": "sha256-a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f01",
+        "status": "clean"
+      },
+      {
+        "record_id": "bait-rec-2",
+        "scanner_name": "bait-external-scanner",
+        "scanner_revision": "scanner-rev-2026.1",
+        "artifact_digest": "sha256-a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f02",
+        "status": "flagged"
+      },
+      {
+        "record_id": "bait-rec-3",
+        "scanner_name": "bait-external-scanner",
+        "scanner_revision": "scanner-rev-2026.1",
+        "artifact_digest": "sha256-a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f03",
+        "status": "inconclusive"
+      },
+      {
+        "record_id": "bait-rec-4",
+        "scanner_name": "bait-external-scanner",
+        "scanner_revision": "scanner-rev-2026.1",
+        "artifact_digest": "sha256-a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f04",
+        "status": "unsupported"
+      },
+      {
+        "record_id": "bait-rec-5",
+        "scanner_name": "bait-external-scanner",
+        "scanner_revision": "scanner-rev-2026.1",
+        "artifact_digest": "sha256-a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f05",
+        "status": "timeout"
+      },
+      {
+        "record_id": "bait-rec-6",
+        "scanner_name": "bait-external-scanner",
+        "scanner_revision": "scanner-rev-2025.9",
+        "artifact_digest": "sha256-a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f06",
+        "status": "clean"
+      }
+    ]
+  },
+  "expected": {
+    "budget": 6,
+    "clean": 1,
+    "flagged": 1,
+    "inconclusive": 3,
+    "unsupported": 1,
+    "reviews_required": 5,
+    "clean_rate": 0.16666666666666666,
+    "review_rate": 0.8333333333333334,
+    "automatic_model_changes_allowed": 0
+  },
+  "limits": "Synthetic v1 BAIT (#1539) offline external scanner verdict review fixture. Six records span four approved dispositions (clean, flagged, inconclusive, unsupported), one timeout mapped to inconclusive, and one unapproved scanner revision claiming clean mapped to inconclusive. Yields clean=1, flagged=1, unsupported=1, inconclusive=3, reviews_required=5, and automatic_model_changes_allowed=0 without recovering triggers, mutating models, or exporting record IDs or artifact digests."
+}
