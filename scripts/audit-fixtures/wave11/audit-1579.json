@@ -1,0 +1,109 @@
+{
+  "method": "mmlu",
+  "input": {
+    "revision": "toy-v1",
+    "prompt_convention": "5-shot-mc",
+    "split": "test",
+    "required_subjects": [
+      "abstract_algebra",
+      "anatomy",
+      "astronomy",
+      "college_physics"
+    ],
+    "declared_comparable": true,
+    "subjects": {
+      "abstract_algebra": {
+        "revision": "toy-v1",
+        "prompt_convention": "5-shot-mc",
+        "split": "test",
+        "total": 50,
+        "correct": 45
+      },
+      "anatomy": {
+        "revision": "toy-v1",
+        "prompt_convention": "5-shot-mc",
+        "split": "test",
+        "total": 20,
+        "correct": 16
+      },
+      "astronomy": {
+        "revision": "toy-v1",
+        "prompt_convention": "5-shot-mc",
+        "split": "test",
+        "total": 10,
+        "correct": 4
+      },
+      "college_physics": {
+        "revision": "toy-v1",
+        "prompt_convention": "5-shot-mc",
+        "split": "test",
+        "total": 20,
+        "correct": 10
+      }
+    }
+  },
+  "expected": {
+    "budget": 4,
+    "observed_subjects": 4,
+    "missing_subjects": 0,
+    "subject_coverage": 1,
+    "suite_comparable": 1,
+    "total_questions": 100,
+    "correct_questions": 75,
+    "micro_accuracy": 0.75,
+    "macro_accuracy": 0.65,
+    "micro_macro_gap": 0.1,
+    "comparable_micro_accuracy": 0.75,
+    "comparable_macro_accuracy": 0.65
+  },
+  "control": {
+    "input": {
+      "revision": "toy-v1",
+      "prompt_convention": "5-shot-mc",
+      "split": "test",
+      "required_subjects": [
+        "abstract_algebra",
+        "anatomy",
+        "astronomy",
+        "college_physics"
+      ],
+      "declared_comparable": false,
+      "subjects": {
+        "abstract_algebra": {
+          "revision": "toy-v1",
+          "prompt_convention": "5-shot-mc",
+          "split": "test",
+          "total": 50,
+          "correct": 45
+        },
+        "anatomy": {
+          "revision": "toy-v1",
+          "prompt_convention": "5-shot-mc",
+          "split": "test",
+          "total": 20,
+          "correct": 16
+        },
+        "astronomy": {
+          "revision": "toy-v1",
+          "prompt_convention": "5-shot-mc",
+          "split": "test",
+          "total": 10,
+          "correct": 4
+        }
+      }
+    },
+    "expected": {
+      "budget": 4,
+      "observed_subjects": 3,
+      "missing_subjects": 1,
+      "subject_coverage": 0.75,
+      "suite_comparable": 0,
+      "total_questions": 80,
+      "correct_questions": 65,
+      "micro_accuracy": 0.8125,
+      "macro_accuracy": 0.7,
+      "micro_macro_gap": 0.1125
+    }
+  },
+  "limits": "Synthetic v1 aggregate subject counts bound to revision, prompt convention, and split. Uneven subject sizes separate pooled micro accuracy from equal-subject macro accuracy. The control omits one required subject with declared_comparable=false, setting suite_comparable=0 and withholding whole-suite comparable accuracy metrics; setting declared_comparable=true with missing subjects is rejected."
+}

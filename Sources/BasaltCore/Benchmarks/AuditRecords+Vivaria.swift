@@ -1,0 +1,107 @@
+private let vivariaAllowedNetwork = Set(["none", "loopback", "allowlist"])
+private let vivariaUnpinnedTokens = Set(["latest", "head", "main", "master", "canary", "nightly", "*"])
+private let vivariaRunKeys = ["offline_runs", "scoped_network_runs"]
+private let vivariaDistinctKeys = [
+    "distinct_tasks", "distinct_environments", "distinct_permissions", "distinct_scorers",
+]
+
+private struct VivariaManifestSummary {
+    var offline = 0
+    var scoped = 0
+    var tasks = Set<String>()
+    var environments = Set<String>()
+    var permissions = Set<String>()
+    var scorers = Set<String>()
+}
+
+extension AuditRecords {
+    static func vivaria(_ r: AuditRow) throws -> [String: ComposeScalar] {
+        try r.fields("revision benchmark task_spec_version inert approved_network runs")
+        _ = try r.text("revision")
+        guard try r.text("benchmark") == "vivaria",
+              try isPinnedSpecVersion(r.text("task_spec_version")),
+              try r.flag("inert")
+        else { throw AuditInputError.invalid }
+        let approved = try Set(r.ids("approved_network"))
+        guard approved.isSubset(of: vivariaAllowedNetwork) else { throw AuditInputError.invalid }
+        let runs = try r.list("runs")
+        guard !runs.isEmpty else { throw AuditInputError.invalid }
+        var seen = Set<String>()
+        var summary = VivariaManifestSummary()
+        for item in runs {
+            try collectVivariaRun(item.asRow(), approved: approved, seen: &seen, into: &summary)
+        }
+        return [
+            "budget": .int(runs.count),
+            "offline_runs": .int(summary.offline),
+            "scoped_network_runs": .int(summary.scoped),
+            "distinct_tasks": .int(summary.tasks.count),
+            "distinct_environments": .int(summary.environments.count),
+            "distinct_permissions": .int(summary.permissions.count),
+            "distinct_scorers": .int(summary.scorers.count),
+            "pinned_spec": .int(1),
+            "inert_verified": .int(1),
+        ]
+    }
+
+    private static func collectVivariaRun(
+        _ item: AuditRow, approved: Set<String>, seen: inout Set<String>, into summary: inout VivariaManifestSummary
+    ) throws {
+        try item.fields("id task_revision environment_revision permission_revision scorer_revision network verified_inert")
+        let id = try item.text("id")
+        let revisions = try [
+            item.text("task_revision"), item.text("environment_revision"),
+            item.text("permission_revision"), item.text("scorer_revision"),
+        ]
+        let network = try item.text("network")
+        guard seen.insert(id).inserted, isInertToken(id),
+              revisions.allSatisfy(isPinnedRevision),
+              approved.contains(network), try item.flag("verified_inert")
+        else { throw AuditInputError.invalid }
+        if network == "none" { summary.offline += 1 } else { summary.scoped += 1 }
+        summary.tasks.insert(revisions[0])
+        summary.environments.insert(revisions[1])
+        summary.permissions.insert(revisions[2])
+        summary.scorers.insert(revisions[3])
+    }
+
+    private static func isPinnedSpecVersion(_ value: String) -> Bool {
+        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3 else { return false }
+        return parts.allSatisfy { part in
+            !part.isEmpty && (part.count == 1 || part.first != "0")
+                && part.allSatisfy { $0.isASCII && $0.isNumber }
+        }
+    }
+
+    private static func isInertToken(_ value: String) -> Bool {
+        !value.isEmpty && value.utf8.count <= 128
+            && value.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-_.@:/".contains($0)) }
+    }
+
+    private static func isPinnedRevision(_ value: String) -> Bool {
+        guard isInertToken(value) else { return false }
+        let lowered = value.lowercased()
+        if vivariaUnpinnedTokens.contains(lowered) { return false }
+        let parts = lowered.split { $0 == "@" || $0 == ":" }
+        return parts.allSatisfy { !vivariaUnpinnedTokens.contains(String($0)) }
+    }
+}
+
+extension DiagnosticAudit {
+    func vivaria() -> [String: Double]? {
+        guard var result = cells(vivariaRunKeys, extra: 6),
+              count("pinned_spec", limit: 1) == 1,
+              count("inert_verified", limit: 1) == 1
+        else { return nil }
+        for key in vivariaDistinctKeys {
+            guard let n = count(key, limit: budget), n > 0 else { return nil }
+            result[key] = Double(n)
+        }
+        result["pinned_spec"] = 1
+        result["inert_verified"] = 1
+        result["offline_share"] = result["offline_runs", default: 0] / Double(budget)
+        result["scoped_network_share"] = result["scoped_network_runs", default: 0] / Double(budget)
+        return result
+    }
+}
