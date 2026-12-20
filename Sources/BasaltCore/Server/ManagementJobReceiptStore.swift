@@ -55,6 +55,7 @@ struct StrictJSONScanner {
     let bytes: [UInt8]
     var index = 0
     var auditInput = false
+    var pinnedDigestKeys: Set<String> = []
 
     mutating func parseDocument() throws(ManagementIPCError) -> ManagementJSONValue {
         skipWhitespace()
@@ -77,13 +78,13 @@ struct StrictJSONScanner {
         }
     }
 
-    private mutating func parseValue() throws(ManagementIPCError) -> ManagementJSONValue {
+    private mutating func parseValue(allowPinnedDigest: Bool = false) throws(ManagementIPCError) -> ManagementJSONValue {
         skipWhitespace()
         guard index < bytes.count else { throw .invalidJSON("unexpected end of input") }
         switch bytes[index] {
         case 0x7B: return try parseObject()
         case 0x5B: return try parseArray()
-        case 0x22: return .string(try parseString())
+        case 0x22: return .string(try parseString(allowPinnedDigest: allowPinnedDigest))
         case 0x74: return try parseLiteral("true", .bool(true))
         case 0x66: return try parseLiteral("false", .bool(false))
         case 0x6E: return try parseLiteral("null", .null)
@@ -104,14 +105,14 @@ struct StrictJSONScanner {
             guard index < bytes.count, bytes[index] == 0x22 else {
                 throw .invalidJSON("expected object key string")
             }
-            let key = try parseString()
+            let key = try parseString(allowPinnedDigest: false)
             if out[key] != nil { throw .duplicateKey(key) }
             skipWhitespace()
             guard index < bytes.count, bytes[index] == 0x3A else {
                 throw .invalidJSON("expected ':' after object key")
             }
             index += 1
-            out[key] = try parseValue()
+            out[key] = try parseValue(allowPinnedDigest: pinnedDigestKeys.contains(key))
             skipWhitespace()
             guard index < bytes.count else { throw .invalidJSON("unterminated object") }
             if bytes[index] == 0x2C {
@@ -150,7 +151,7 @@ struct StrictJSONScanner {
         }
     }
 
-    private mutating func parseString() throws(ManagementIPCError) -> String {
+    private mutating func parseString(allowPinnedDigest: Bool) throws(ManagementIPCError) -> String {
         let start = index
         index += 1
         while index < bytes.count {
@@ -159,7 +160,9 @@ struct StrictJSONScanner {
             if byte == 0x22 {
                 let slice = Data(bytes[start ..< index])
                 if let str = try? JSONDecoder().decode(String.self, from: slice) {
-                    if auditInput, !validAuditLabel(str) { throw .invalidJSON("invalid audit label") }
+                    if auditInput, !validAuditLabel(str, allowPinnedDigest: allowPinnedDigest) {
+                        throw .invalidJSON("invalid audit label")
+                    }
                     return str
                 }
                 throw .invalidJSON("invalid UTF-8 or escape sequence in string")
@@ -174,12 +177,12 @@ struct StrictJSONScanner {
         throw .invalidJSON("unterminated string")
     }
 
-    private func validAuditLabel(_ label: String) -> Bool {
+    private func validAuditLabel(_ label: String, allowPinnedDigest: Bool) -> Bool {
         if (1...96).contains(label.utf8.count),
            label.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "-_.@".contains($0)) }) {
             return true
         }
-        return validPinnedDigestLabel(label)
+        return allowPinnedDigest && validPinnedDigestLabel(label)
     }
 
     private func validPinnedDigestLabel(_ label: String) -> Bool {
