@@ -367,6 +367,9 @@ extension UniversalSourceReader {
         if let magenta = detectMagentaConfigCheckpoint(rootJSON, at: directory, bytes: bytes) {
             return magenta
         }
+        if let frontier = detectFrontier2027Checkpoint(rootJSON, at: directory, bytes: bytes) {
+            return frontier
+        }
         return DetectedSourceCheckpoint(format: detectDenseDType(rootJSON), effectiveBPW: 16.0, totalBytes: bytes, requiresCanonicalDecode: false)
     }
 
