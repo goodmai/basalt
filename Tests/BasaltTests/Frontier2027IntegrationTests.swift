@@ -73,6 +73,10 @@ struct Frontier2027IntegrationTests {
             "model.layers.0.attn.q_conv1d.weight",
             "model.layers.0.attn.a_proj.weight",
             "model.layers.0.mlp.gate.expert_bias",
+            "sparse_copy_bypass.q_proj.weight",
+            "levels.0.l0_bridge.proj.weight",
+            "model.encoder_engram_0.weight",
+            "model.loop_adaln.proj.weight",
         ]
         for key in protectedKeys {
             #expect(MACaQRefiner.isExcludedTargetPath(key), "Expected MACaQ protection for \(key)")
