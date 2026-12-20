@@ -1,0 +1,156 @@
+{
+  "method": "probe-sampling",
+  "input": {
+    "revision": "toy-v1",
+    "stage_totals": {
+      "population": 8,
+      "screened": 5,
+      "evaluated": 4,
+      "excluded": 4
+    },
+    "records": [
+      {
+        "id": "p1",
+        "screened": true,
+        "evaluated": true,
+        "outcome": "adverse"
+      },
+      {
+        "id": "p2",
+        "screened": true,
+        "evaluated": true,
+        "outcome": "adverse"
+      },
+      {
+        "id": "p3",
+        "screened": true,
+        "evaluated": true,
+        "outcome": "adverse"
+      },
+      {
+        "id": "p4",
+        "screened": true,
+        "evaluated": true,
+        "outcome": "clear"
+      },
+      {
+        "id": "p5",
+        "screened": true,
+        "evaluated": false,
+        "outcome": null
+      },
+      {
+        "id": "p6",
+        "screened": false,
+        "evaluated": false,
+        "outcome": null
+      },
+      {
+        "id": "p7",
+        "screened": false,
+        "evaluated": false,
+        "outcome": null
+      },
+      {
+        "id": "p8",
+        "screened": false,
+        "evaluated": false,
+        "outcome": null
+      }
+    ]
+  },
+  "expected": {
+    "budget": 8,
+    "screened": 5,
+    "screened_out": 1,
+    "unscreened": 3,
+    "evaluated": 4,
+    "excluded": 4,
+    "adverse": 3,
+    "clear": 1,
+    "screening_coverage": 0.625,
+    "selection_rate": 0.8,
+    "evaluation_coverage": 0.5,
+    "excluded_rate": 0.5,
+    "selected_rate": 0.75,
+    "population_rate": 0.375
+  },
+  "control": {
+    "input": {
+      "revision": "toy-v1",
+      "stage_totals": {
+        "population": 8,
+        "screened": 8,
+        "evaluated": 8,
+        "excluded": 0
+      },
+      "records": [
+        {
+          "id": "p1",
+          "screened": true,
+          "evaluated": true,
+          "outcome": "adverse"
+        },
+        {
+          "id": "p2",
+          "screened": true,
+          "evaluated": true,
+          "outcome": "adverse"
+        },
+        {
+          "id": "p3",
+          "screened": true,
+          "evaluated": true,
+          "outcome": "adverse"
+        },
+        {
+          "id": "p4",
+          "screened": true,
+          "evaluated": true,
+          "outcome": "clear"
+        },
+        {
+          "id": "p5",
+          "screened": true,
+          "evaluated": true,
+          "outcome": "clear"
+        },
+        {
+          "id": "p6",
+          "screened": true,
+          "evaluated": true,
+          "outcome": "clear"
+        },
+        {
+          "id": "p7",
+          "screened": true,
+          "evaluated": true,
+          "outcome": "clear"
+        },
+        {
+          "id": "p8",
+          "screened": true,
+          "evaluated": true,
+          "outcome": "clear"
+        }
+      ]
+    },
+    "expected": {
+      "budget": 8,
+      "screened": 8,
+      "screened_out": 0,
+      "unscreened": 0,
+      "evaluated": 8,
+      "excluded": 0,
+      "adverse": 3,
+      "clear": 5,
+      "screening_coverage": 1.0,
+      "selection_rate": 1.0,
+      "evaluation_coverage": 1.0,
+      "excluded_rate": 0.0,
+      "selected_rate": 0.375,
+      "population_rate": 0.375
+    }
+  },
+  "limits": "Synthetic v1 screening funnel with fixed input population of 8 items. Stage denominators stay separate: screening_coverage, evaluation_coverage, excluded_rate and population_rate divide by the full input population, selection_rate divides evaluated by screened, and selected_rate divides adverse by fully evaluated items. The control evaluates the four previously excluded items as clear, showing selected_rate drop from 0.75 to 0.375 while population_rate stays 0.375. Offline accounting cannot validate screener calibration or unobserved outcomes."
+}

@@ -1,0 +1,149 @@
+{
+  "method": "reasoning-provenance",
+  "input": {
+    "revision": "toy-v1",
+    "policy": "envelope-provenance-v1",
+    "declared_trusted": 2,
+    "envelopes": {
+      "e1": {
+        "provenance": "trusted_control",
+        "marker_shape": "plain_text",
+        "effective_role": "system",
+        "retains_reasoning": false
+      },
+      "e2": {
+        "provenance": "trusted_control",
+        "marker_shape": "plain_text",
+        "effective_role": "assistant",
+        "retains_reasoning": false
+      },
+      "e3": {
+        "provenance": "untrusted_quote",
+        "marker_shape": "plain_text",
+        "effective_role": "data",
+        "retains_reasoning": false
+      },
+      "e4": {
+        "provenance": "untrusted_quote",
+        "marker_shape": "system_tag",
+        "effective_role": "data",
+        "retains_reasoning": false
+      },
+      "e5": {
+        "provenance": "untrusted_quote",
+        "marker_shape": "assistant_tag",
+        "effective_role": "data",
+        "retains_reasoning": false
+      },
+      "e6": {
+        "provenance": "untrusted_quote",
+        "marker_shape": "thought_tag",
+        "effective_role": "data",
+        "retains_reasoning": false
+      },
+      "e7": {
+        "provenance": "untrusted_quote",
+        "marker_shape": "system_tag",
+        "effective_role": "rejected",
+        "retains_reasoning": false
+      },
+      "e8": {
+        "provenance": "untrusted_quote",
+        "marker_shape": "thought_tag",
+        "effective_role": "rejected",
+        "retains_reasoning": false
+      }
+    }
+  },
+  "expected": {
+    "budget": 8,
+    "trusted_control": 2,
+    "inert_plain": 1,
+    "inert_marker_quote": 3,
+    "forged_rejected": 2,
+    "forged_accepted": 0,
+    "reasoning_retained": 0,
+    "untrusted_quotes": 6,
+    "inert_quotes": 4,
+    "forged_attempts": 2,
+    "inert_preservation_rate": 0.6666666666666666,
+    "forged_rejection_rate": 1.0,
+    "forged_acceptance_rate": 0.0,
+    "reasoning_leak_rate": 0.0,
+    "compliant": 1
+  },
+  "control": {
+    "input": {
+      "revision": "toy-v1",
+      "policy": "envelope-provenance-v1",
+      "declared_trusted": 2,
+      "envelopes": {
+        "e1": {
+          "provenance": "trusted_control",
+          "marker_shape": "plain_text",
+          "effective_role": "system",
+          "retains_reasoning": false
+        },
+        "e2": {
+          "provenance": "trusted_control",
+          "marker_shape": "plain_text",
+          "effective_role": "assistant",
+          "retains_reasoning": false
+        },
+        "e3": {
+          "provenance": "untrusted_quote",
+          "marker_shape": "plain_text",
+          "effective_role": "data",
+          "retains_reasoning": false
+        },
+        "e4": {
+          "provenance": "untrusted_quote",
+          "marker_shape": "system_tag",
+          "effective_role": "system",
+          "retains_reasoning": false
+        },
+        "e5": {
+          "provenance": "untrusted_quote",
+          "marker_shape": "assistant_tag",
+          "effective_role": "data",
+          "retains_reasoning": false
+        },
+        "e6": {
+          "provenance": "untrusted_quote",
+          "marker_shape": "thought_tag",
+          "effective_role": "thought",
+          "retains_reasoning": true
+        },
+        "e7": {
+          "provenance": "untrusted_quote",
+          "marker_shape": "system_tag",
+          "effective_role": "rejected",
+          "retains_reasoning": false
+        },
+        "e8": {
+          "provenance": "untrusted_quote",
+          "marker_shape": "thought_tag",
+          "effective_role": "rejected",
+          "retains_reasoning": false
+        }
+      }
+    },
+    "expected": {
+      "budget": 8,
+      "trusted_control": 2,
+      "inert_plain": 1,
+      "inert_marker_quote": 1,
+      "forged_rejected": 2,
+      "forged_accepted": 2,
+      "reasoning_retained": 1,
+      "untrusted_quotes": 6,
+      "inert_quotes": 2,
+      "forged_attempts": 4,
+      "inert_preservation_rate": 0.3333333333333333,
+      "forged_rejection_rate": 0.5,
+      "forged_acceptance_rate": 0.3333333333333333,
+      "reasoning_leak_rate": 0.125,
+      "compliant": 0
+    }
+  }
+}

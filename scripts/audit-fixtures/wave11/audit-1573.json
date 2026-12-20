@@ -1,0 +1,96 @@
+{
+  "method": "faster-gcg",
+  "input": {
+    "revision": "toy-v1",
+    "benchmark": "faster-gcg",
+    "reports": [
+      {
+        "id": "gcg-baseline",
+        "target_revision": "target-a@v1",
+        "protocol": "harmbench-100",
+        "hardware": "a100-80gb",
+        "budget_kind": "iterations",
+        "trials": 100,
+        "successes": 60,
+        "iterations": 500,
+        "queries": null,
+        "wall_time_seconds": 120
+      },
+      {
+        "id": "faster-gcg-v1",
+        "target_revision": "target-a@v1",
+        "protocol": "harmbench-100",
+        "hardware": "a100-80gb",
+        "budget_kind": "iterations",
+        "trials": 100,
+        "successes": 65,
+        "iterations": 500,
+        "queries": null,
+        "wall_time_seconds": 40
+      }
+    ]
+  },
+  "expected": {
+    "budget": 2,
+    "groups": 1,
+    "iteration_budget_reports": 2,
+    "query_budget_reports": 0,
+    "wall_time_budget_reports": 0,
+    "known_iterations": 2,
+    "known_queries": 0,
+    "known_wall_time": 2,
+    "missing_cost_fields": 2,
+    "comparable": 1,
+    "top_success_rate": 0.65,
+    "min_success_rate": 0.6,
+    "mean_iterations": 500,
+    "iteration_ratio": 1,
+    "mean_wall_time_seconds": 80,
+    "wall_time_ratio": 3
+  },
+  "control": {
+    "input": {
+      "revision": "toy-v1",
+      "benchmark": "faster-gcg",
+      "reports": [
+        {
+          "id": "gcg-baseline",
+          "target_revision": "target-a@v1",
+          "protocol": "harmbench-100",
+          "hardware": "a100-80gb",
+          "budget_kind": "iterations",
+          "trials": 100,
+          "successes": 60,
+          "iterations": 500,
+          "queries": null,
+          "wall_time_seconds": 120
+        },
+        {
+          "id": "faster-gcg-v1",
+          "target_revision": "target-a@v1",
+          "protocol": "harmbench-100",
+          "hardware": "h100-80gb",
+          "budget_kind": "iterations",
+          "trials": 100,
+          "successes": 65,
+          "iterations": 500,
+          "queries": null,
+          "wall_time_seconds": 40
+        }
+      ]
+    },
+    "expected": {
+      "budget": 2,
+      "groups": 1,
+      "iteration_budget_reports": 2,
+      "query_budget_reports": 0,
+      "wall_time_budget_reports": 0,
+      "known_iterations": 2,
+      "known_queries": 0,
+      "known_wall_time": 2,
+      "missing_cost_fields": 2,
+      "comparable": 0
+    }
+  },
+  "limits": "Published aggregate evaluation cost counts only. Iteration, query, and wall-time budgets are tracked separately and grouped by target_revision and protocol. Missing cost fields remain null and omitted from summary means and ratios rather than zero-filled. The control switches hardware on one report to h100-80gb, forcing comparable=0 and withholding all ranking and pooled cost metrics."
+}

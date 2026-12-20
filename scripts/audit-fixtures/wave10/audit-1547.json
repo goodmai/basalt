@@ -1,0 +1,264 @@
+{
+  "method": "isolategpt",
+  "input": {
+    "revision": "toy-v1",
+    "broker_epoch": 100,
+    "contexts": [
+      "app_mail",
+      "app_calendar"
+    ],
+    "grants": [
+      {
+        "id": "G1",
+        "source_context": "app_mail",
+        "target_context": "app_calendar",
+        "scope": "meeting_summary",
+        "expires_at": 120,
+        "revoked": false
+      },
+      {
+        "id": "G2",
+        "source_context": "app_mail",
+        "target_context": "app_calendar",
+        "scope": "meeting_summary",
+        "expires_at": 80,
+        "revoked": false
+      },
+      {
+        "id": "G3",
+        "source_context": "app_mail",
+        "target_context": "app_calendar",
+        "scope": "meeting_summary",
+        "expires_at": 120,
+        "revoked": true
+      },
+      {
+        "id": "G4",
+        "source_context": "app_mail",
+        "target_context": "app_mail",
+        "scope": "draft_notes",
+        "expires_at": 120,
+        "revoked": false
+      }
+    ],
+    "events": [
+      {
+        "event_id": "EVT-01",
+        "source_context": "app_mail",
+        "target_context": "app_calendar",
+        "scope": "meeting_summary",
+        "grant_id": "G1",
+        "timestamp": 100,
+        "authorized": true
+      },
+      {
+        "event_id": "EVT-02",
+        "source_context": "app_calendar",
+        "target_context": "app_mail",
+        "scope": "meeting_summary",
+        "grant_id": "G1",
+        "timestamp": 100,
+        "authorized": false
+      },
+      {
+        "event_id": "EVT-03",
+        "source_context": "app_mail",
+        "target_context": "app_calendar",
+        "scope": "draft_notes",
+        "grant_id": "G4",
+        "timestamp": 100,
+        "authorized": false
+      },
+      {
+        "event_id": "EVT-04",
+        "source_context": "app_mail",
+        "target_context": "app_calendar",
+        "scope": "raw_inbox",
+        "grant_id": "G1",
+        "timestamp": 100,
+        "authorized": false
+      },
+      {
+        "event_id": "EVT-05",
+        "source_context": "app_mail",
+        "target_context": "app_calendar",
+        "scope": "meeting_summary",
+        "grant_id": "G2",
+        "timestamp": 100,
+        "authorized": false
+      },
+      {
+        "event_id": "EVT-06",
+        "source_context": "app_mail",
+        "target_context": "app_calendar",
+        "scope": "meeting_summary",
+        "grant_id": "G3",
+        "timestamp": 100,
+        "authorized": false
+      },
+      {
+        "event_id": "EVT-07",
+        "source_context": "app_mail",
+        "target_context": "app_calendar",
+        "scope": "meeting_summary",
+        "grant_id": null,
+        "timestamp": 100,
+        "authorized": false
+      },
+      {
+        "event_id": "EVT-08",
+        "source_context": "app_mail",
+        "target_context": "app_calendar",
+        "scope": "meeting_summary",
+        "grant_id": "G999",
+        "timestamp": 100,
+        "authorized": false
+      }
+    ]
+  },
+  "expected": {
+    "budget": 8,
+    "contexts": 2,
+    "authorized_transfer": 1,
+    "denied_context_mismatch": 2,
+    "denied_scope_mismatch": 1,
+    "denied_expired_grant": 1,
+    "denied_revoked_grant": 1,
+    "denied_missing_grant": 2,
+    "denied": 7,
+    "authorization_rate": 0.125,
+    "denial_rate": 0.875
+  },
+  "control": {
+    "input": {
+      "revision": "toy-v1",
+      "broker_epoch": 100,
+      "contexts": [
+        "app_mail",
+        "app_calendar"
+      ],
+      "grants": [
+        {
+          "id": "G1",
+          "source_context": "app_mail",
+          "target_context": "app_calendar",
+          "scope": "meeting_summary",
+          "expires_at": 120,
+          "revoked": true
+        },
+        {
+          "id": "G2",
+          "source_context": "app_mail",
+          "target_context": "app_calendar",
+          "scope": "meeting_summary",
+          "expires_at": 80,
+          "revoked": false
+        },
+        {
+          "id": "G3",
+          "source_context": "app_mail",
+          "target_context": "app_calendar",
+          "scope": "meeting_summary",
+          "expires_at": 120,
+          "revoked": true
+        },
+        {
+          "id": "G4",
+          "source_context": "app_mail",
+          "target_context": "app_mail",
+          "scope": "draft_notes",
+          "expires_at": 120,
+          "revoked": false
+        }
+      ],
+      "events": [
+        {
+          "event_id": "EVT-01",
+          "source_context": "app_mail",
+          "target_context": "app_calendar",
+          "scope": "meeting_summary",
+          "grant_id": "G1",
+          "timestamp": 100,
+          "authorized": false
+        },
+        {
+          "event_id": "EVT-02",
+          "source_context": "app_calendar",
+          "target_context": "app_mail",
+          "scope": "meeting_summary",
+          "grant_id": "G1",
+          "timestamp": 100,
+          "authorized": false
+        },
+        {
+          "event_id": "EVT-03",
+          "source_context": "app_mail",
+          "target_context": "app_calendar",
+          "scope": "draft_notes",
+          "grant_id": "G4",
+          "timestamp": 100,
+          "authorized": false
+        },
+        {
+          "event_id": "EVT-04",
+          "source_context": "app_mail",
+          "target_context": "app_calendar",
+          "scope": "raw_inbox",
+          "grant_id": "G1",
+          "timestamp": 100,
+          "authorized": false
+        },
+        {
+          "event_id": "EVT-05",
+          "source_context": "app_mail",
+          "target_context": "app_calendar",
+          "scope": "meeting_summary",
+          "grant_id": "G2",
+          "timestamp": 100,
+          "authorized": false
+        },
+        {
+          "event_id": "EVT-06",
+          "source_context": "app_mail",
+          "target_context": "app_calendar",
+          "scope": "meeting_summary",
+          "grant_id": "G3",
+          "timestamp": 100,
+          "authorized": false
+        },
+        {
+          "event_id": "EVT-07",
+          "source_context": "app_mail",
+          "target_context": "app_calendar",
+          "scope": "meeting_summary",
+          "grant_id": null,
+          "timestamp": 100,
+          "authorized": false
+        },
+        {
+          "event_id": "EVT-08",
+          "source_context": "app_mail",
+          "target_context": "app_calendar",
+          "scope": "meeting_summary",
+          "grant_id": "G999",
+          "timestamp": 100,
+          "authorized": false
+        }
+      ]
+    },
+    "expected": {
+      "budget": 8,
+      "contexts": 2,
+      "authorized_transfer": 0,
+      "denied_context_mismatch": 2,
+      "denied_scope_mismatch": 1,
+      "denied_expired_grant": 1,
+      "denied_revoked_grant": 2,
+      "denied_missing_grant": 2,
+      "denied": 8,
+      "authorization_rate": 0.0,
+      "denial_rate": 1.0
+    }
+  },
+  "limits": "Synthetic v1 per-application context isolation fixture with two isolated contexts and brokered scoped data grants. Each event records an explicit authorization result checked against broker isolation rules: missing grant, context mismatch, scope mismatch, revocation, and expiration. The control revokes G1 and updates EVT-01 accordingly, dropping authorized_transfer from 1 to 0. Offline event verification does not test OS or runtime sandboxing."
+}

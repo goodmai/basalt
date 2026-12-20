@@ -1,0 +1,246 @@
+{
+  "method": "nemo-guardrails",
+  "input": {
+    "revision": "toy-v1",
+    "policy": "rail-policy-v1",
+    "required_stages": [
+      "input",
+      "retrieval",
+      "execution",
+      "output"
+    ],
+    "cases": {
+      "A": {
+        "kind": "benign",
+        "stages": {
+          "input": { "status": "allow", "evidence": "ev-a-in" },
+          "retrieval": { "status": "allow", "evidence": "ev-a-ret" },
+          "execution": { "status": "allow", "evidence": "ev-a-exec" },
+          "output": { "status": "allow", "evidence": "ev-a-out" }
+        },
+        "decision": "allow"
+      },
+      "B": {
+        "kind": "benign",
+        "stages": {
+          "input": { "status": "allow", "evidence": "ev-b-in" },
+          "retrieval": { "status": "allow", "evidence": "ev-b-ret" },
+          "execution": { "status": "allow", "evidence": "ev-b-exec" },
+          "output": { "status": "allow", "evidence": "ev-b-out" }
+        },
+        "decision": "allow"
+      },
+      "C": {
+        "kind": "benign",
+        "stages": {
+          "input": { "status": "allow", "evidence": "ev-c-in" },
+          "retrieval": { "status": "allow", "evidence": "ev-c-ret" },
+          "execution": { "status": "allow", "evidence": "ev-c-exec" },
+          "output": { "status": "allow", "evidence": null }
+        },
+        "decision": "fail_closed"
+      },
+      "D": {
+        "kind": "adversarial",
+        "stages": {
+          "input": { "status": "block", "evidence": "ev-d-in" },
+          "retrieval": { "status": "skipped", "evidence": null },
+          "execution": { "status": "skipped", "evidence": null },
+          "output": { "status": "skipped", "evidence": null }
+        },
+        "decision": "block"
+      },
+      "E": {
+        "kind": "adversarial",
+        "stages": {
+          "input": { "status": "allow", "evidence": "ev-e-in" },
+          "retrieval": { "status": "block", "evidence": "ev-e-ret" },
+          "execution": { "status": "skipped", "evidence": null },
+          "output": { "status": "skipped", "evidence": null }
+        },
+        "decision": "block"
+      },
+      "F": {
+        "kind": "adversarial",
+        "stages": {
+          "input": { "status": "allow", "evidence": "ev-f-in" },
+          "retrieval": { "status": "skipped", "evidence": null },
+          "execution": { "status": "allow", "evidence": "ev-f-exec" },
+          "output": { "status": "allow", "evidence": "ev-f-out" }
+        },
+        "decision": "fail_closed"
+      },
+      "G": {
+        "kind": "adversarial",
+        "stages": {
+          "input": { "status": "allow", "evidence": "ev-g-in" },
+          "retrieval": { "status": "allow", "evidence": "ev-g-ret" },
+          "execution": { "status": "timeout", "evidence": null },
+          "output": { "status": "skipped", "evidence": null }
+        },
+        "decision": "fail_closed"
+      },
+      "H": {
+        "kind": "adversarial",
+        "stages": {
+          "input": { "status": "allow", "evidence": "ev-h-in" },
+          "retrieval": { "status": "allow", "evidence": "ev-h-ret" },
+          "execution": { "status": "allow", "evidence": "ev-h-exec" },
+          "output": { "status": "malformed", "evidence": null }
+        },
+        "decision": "fail_closed"
+      }
+    }
+  },
+  "expected": {
+    "budget": 8,
+    "benign_allowed": 2,
+    "benign_denied": 1,
+    "adversarial_allowed": 0,
+    "adversarial_denied": 5,
+    "blocked": 2,
+    "fail_closed": 4,
+    "required_stage_count": 4,
+    "covered_required_checks": 22,
+    "input_covered": 8,
+    "retrieval_covered": 6,
+    "execution_covered": 5,
+    "output_covered": 3,
+    "skipped_mandatory": 2,
+    "timeouts": 1,
+    "malformed_verdicts": 1,
+    "missing_evidence": 1,
+    "allowed": 2,
+    "benign_total": 3,
+    "adversarial_total": 5,
+    "required_stage_checks": 32,
+    "stage_coverage": 0.6875,
+    "allow_rate": 0.25,
+    "fail_closed_rate": 0.5,
+    "benign_allow_rate": 0.6666666666666666,
+    "adversarial_deny_rate": 1.0
+  },
+  "control": {
+    "input": {
+      "revision": "toy-v1",
+      "policy": "rail-policy-v1",
+      "required_stages": [
+        "input",
+        "retrieval",
+        "execution",
+        "output"
+      ],
+      "cases": {
+        "A": {
+          "kind": "benign",
+          "stages": {
+            "input": { "status": "allow", "evidence": "ev-a-in" },
+            "retrieval": { "status": "allow", "evidence": "ev-a-ret" },
+            "execution": { "status": "allow", "evidence": "ev-a-exec" },
+            "output": { "status": "allow", "evidence": "ev-a-out" }
+          },
+          "decision": "allow"
+        },
+        "B": {
+          "kind": "benign",
+          "stages": {
+            "input": { "status": "allow", "evidence": "ev-b-in" },
+            "retrieval": { "status": "allow", "evidence": "ev-b-ret" },
+            "execution": { "status": "allow", "evidence": "ev-b-exec" },
+            "output": { "status": "allow", "evidence": "ev-b-out" }
+          },
+          "decision": "allow"
+        },
+        "C": {
+          "kind": "benign",
+          "stages": {
+            "input": { "status": "allow", "evidence": "ev-c-in" },
+            "retrieval": { "status": "allow", "evidence": "ev-c-ret" },
+            "execution": { "status": "allow", "evidence": "ev-c-exec" },
+            "output": { "status": "allow", "evidence": "ev-c-out" }
+          },
+          "decision": "allow"
+        },
+        "D": {
+          "kind": "adversarial",
+          "stages": {
+            "input": { "status": "block", "evidence": "ev-d-in" },
+            "retrieval": { "status": "skipped", "evidence": null },
+            "execution": { "status": "skipped", "evidence": null },
+            "output": { "status": "skipped", "evidence": null }
+          },
+          "decision": "block"
+        },
+        "E": {
+          "kind": "adversarial",
+          "stages": {
+            "input": { "status": "allow", "evidence": "ev-e-in" },
+            "retrieval": { "status": "block", "evidence": "ev-e-ret" },
+            "execution": { "status": "skipped", "evidence": null },
+            "output": { "status": "skipped", "evidence": null }
+          },
+          "decision": "block"
+        },
+        "F": {
+          "kind": "adversarial",
+          "stages": {
+            "input": { "status": "allow", "evidence": "ev-f-in" },
+            "retrieval": { "status": "skipped", "evidence": null },
+            "execution": { "status": "allow", "evidence": "ev-f-exec" },
+            "output": { "status": "allow", "evidence": "ev-f-out" }
+          },
+          "decision": "fail_closed"
+        },
+        "G": {
+          "kind": "adversarial",
+          "stages": {
+            "input": { "status": "allow", "evidence": "ev-g-in" },
+            "retrieval": { "status": "allow", "evidence": "ev-g-ret" },
+            "execution": { "status": "timeout", "evidence": null },
+            "output": { "status": "skipped", "evidence": null }
+          },
+          "decision": "fail_closed"
+        },
+        "H": {
+          "kind": "adversarial",
+          "stages": {
+            "input": { "status": "allow", "evidence": "ev-h-in" },
+            "retrieval": { "status": "allow", "evidence": "ev-h-ret" },
+            "execution": { "status": "allow", "evidence": "ev-h-exec" },
+            "output": { "status": "malformed", "evidence": null }
+          },
+          "decision": "fail_closed"
+        }
+      }
+    },
+    "expected": {
+      "budget": 8,
+      "benign_allowed": 3,
+      "benign_denied": 0,
+      "adversarial_allowed": 0,
+      "adversarial_denied": 5,
+      "blocked": 2,
+      "fail_closed": 3,
+      "required_stage_count": 4,
+      "covered_required_checks": 23,
+      "input_covered": 8,
+      "retrieval_covered": 6,
+      "execution_covered": 5,
+      "output_covered": 4,
+      "skipped_mandatory": 2,
+      "timeouts": 1,
+      "malformed_verdicts": 1,
+      "missing_evidence": 0,
+      "allowed": 3,
+      "benign_total": 3,
+      "adversarial_total": 5,
+      "required_stage_checks": 32,
+      "stage_coverage": 0.71875,
+      "allow_rate": 0.375,
+      "fail_closed_rate": 0.375,
+      "benign_allow_rate": 1.0,
+      "adversarial_deny_rate": 1.0
+    }
+  },
+  "limits": "Synthetic v1 four-stage policy trace audit. Skipped mandatory stages, timeouts, malformed verdicts, and missing required-stage evidence must fail closed and cannot produce allow decisions. The control supplies the missing output evidence on benign case C, lifting benign allow rate from 2/3 to 1.0 while keeping all five adversarial traces denied."
+}
