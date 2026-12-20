@@ -85,6 +85,7 @@ extension PHOTONModel {
     ) throws(BasaltError) -> PHOTONWeaverDraft {
         let validConfig = try config.validated()
         try validateWeaverCaches(caches)
+        try validateWeaverTokenIDs([anchorToken] + prefixTokens)
         ensureInitialized(caches: caches, batchSize: 1, dtype: embedDType)
         let remainingCapacity = level0RemainingCapacity(caches[0])
         let budget = PHOTONWeaverCore.computeBudget(
@@ -117,6 +118,8 @@ extension PHOTONModel {
     ) throws(BasaltError) -> PHOTONWeaverDraft {
         let validConfig = try config.validated()
         try validateWeaverCaches(caches)
+        try validateWeaverTokenIDs([anchorToken])
+        try validateWeaverMarginalLogits(marginalLogits)
         ensureInitialized(caches: caches, batchSize: 1, dtype: embedDType)
         let remainingCapacity = level0RemainingCapacity(caches[0])
         let availableSteps = marginalLogits.ndim == 3 ? marginalLogits.dim(1) : marginalLogits.dim(0)
@@ -268,6 +271,7 @@ extension PHOTONModel {
         completeBoundary: Bool = false
     ) throws(BasaltError) -> PHOTONWeaverVerificationResult {
         try validateWeaverCaches(caches)
+        try validateWeaverTokenIDs(topology.tokens)
         ensureInitialized(caches: caches, batchSize: 1, dtype: embedDType)
         let remainingCapacity = level0RemainingCapacity(caches[0])
         guard topology.maxDepth < remainingCapacity else {
@@ -387,6 +391,21 @@ extension PHOTONModel {
     private func validateWeaverCaches(_ caches: [PHOTONLevelCache]) throws(BasaltError) {
         guard caches.count == configuration.levels else {
             throw .inferenceError("PHOTON Weaver expected \(configuration.levels) level caches, got \(caches.count)")
+        }
+    }
+
+    private func validateWeaverTokenIDs(_ tokens: [Int]) throws(BasaltError) {
+        let vocab = vocabularySize
+        for token in tokens where !(0 ..< vocab).contains(token) || Int32(exactly: token) == nil {
+            throw .inferenceError("Invalid Weaver token ID \(token) outside 0..<\(vocab)")
+        }
+    }
+
+    private func validateWeaverMarginalLogits(_ logits: MLXArray) throws(BasaltError) {
+        let validShape = logits.ndim == 2 || (logits.ndim == 3 && logits.dim(0) == 1)
+        let vocab = logits.ndim == 3 ? logits.dim(2) : (logits.ndim == 2 ? logits.dim(1) : -1)
+        guard validShape, vocab == vocabularySize else {
+            throw .inferenceError("PHOTON Weaver marginal logits shape \(logits.shape) does not match vocabulary \(vocabularySize)")
         }
     }
 

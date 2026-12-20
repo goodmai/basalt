@@ -362,7 +362,7 @@ extension PHOTONLongContextDrafterTests {
         let endSnap = caches.captureSnapshot()
         for targetOffset in [4, 5, 6, 14, 16, 17, 18] {
             caches.restore(from: endSnap)
-            drafter.rollbackDrafterCaches(caches, toOffset: targetOffset, snapshots: sparseSnapshots, acceptedTokenIfFull: nil, mode: mode)
+            try drafter.rollbackDrafterCaches(caches, toOffset: targetOffset, snapshots: sparseSnapshots, acceptedTokenIfFull: nil, mode: mode)
             #expect(caches[0].offset == targetOffset)
             for idx in targetOffset ..< seq.count {
                 let replayed = model.forward(MLXArray([Int32(seq[idx])]).reshaped(1, 1), cache: caches, mode: mode)
@@ -392,7 +392,7 @@ extension PHOTONLongContextDrafterTests {
         let chunkSize = Swift.max(1, photon.configuration.chunkFactors.first ?? 1)
         #expect(snaps16.count <= (16 / chunkSize) + 2)
         #expect(snaps16.count < 16)
-        drafter.rollbackDrafterCaches(session.drafterCaches, toOffset: prompt1.count, snapshots: snaps16, acceptedTokenIfFull: nil, mode: .hierGen)
+        try drafter.rollbackDrafterCaches(session.drafterCaches, toOffset: prompt1.count, snapshots: snaps16, acceptedTokenIfFull: nil, mode: .hierGen)
         #expect(session.drafterCaches[0].offset == prompt1.count)
 
         let (_, snaps4) = drafter.draftBlock(anchorToken: session.anchor, count: 4, caches: session.drafterCaches, mode: .hierGen)
@@ -439,5 +439,52 @@ extension PHOTONLongContextDrafterTests {
         try Data(nonPhoton.utf8).write(to: tempDir.appending(component: "config.json"))
         #expect(PHOTONSpeculativeDrafter.isPHOTONDrafterDirectory(tempDir) == false)
         #expect(PHOTONSpeculativeDrafter.fitsPHOTONDrafter(directory: tempDir, targetVocabSize: 262_144) == false)
+    }
+
+    @Test("Unaligned stochastic full acceptance with EOS on first draft token restores pre-boundary snapshot and matches serial decode (#228)")
+    func unalignedFullStochasticEOSRewindsAcrossBoundary() throws {
+        let photon = Self.makePhoton16xModel(levels: 2, chunks: [4, 4], conds: [2, 2], mode: .hierGen)
+        let gemma4 = try TinyModel.make(.gemma4)
+        let prompt1 = [5]
+        let prompt2 = [7, 11, 13]
+        let fullTurn1 = try Self.unspeculatedDenseMultiTurn(model: gemma4, prompt1: prompt1, count1: 5, prompt2: prompt2, count2: 5).turn1
+        let eosToken = fullTurn1[1]
+        let expectedTurn2 = try Self.unspeculatedDenseMultiTurn(model: gemma4, prompt1: prompt1, count1: 2, prompt2: prompt2, count2: 5).turn2
+
+        let drafter = try PHOTONSpeculativeDrafter(drafter: photon, target: gemma4)
+        var session = try drafter.beginSession(promptTokens: prompt1, mode: .hierGen)
+        #expect(session.drafterCaches[0].offset == 1)
+        let (_, snaps2) = drafter.draftBlock(anchorToken: session.anchor, count: 2, caches: session.drafterCaches, mode: .hierGen)
+        #expect(session.drafterCaches[0].offset == 3)
+        #expect(snaps2[3] != nil)
+
+        let forced = Array(fullTurn1[1 ... 2])
+        let hitEOS = try drafter.verifyAndCommit(
+            session: &session, draftTokens: forced, stepSnapshots: snaps2,
+            eosTokenId: eosToken, mode: .stochastic(temperature: 1e-6, seed: 99)
+        )
+        #expect(hitEOS == true)
+        #expect(session.targetCache[0].offset == 2)
+        #expect(session.drafterCaches[0].offset == 2)
+
+        let refCaches = photon.resolveLevelCaches(try photon.newCache(parameters: nil))
+        for tok in [prompt1[0], fullTurn1[0]] {
+            _ = photon.forward(MLXArray([Int32(tok)]).reshaped(1, 1), cache: refCaches, mode: .hierGen)
+        }
+        let probe = MLXArray([Int32(eosToken)]).reshaped(1, 1)
+        let restoredCopy = photon.resolveLevelCaches(try photon.newCache(parameters: nil))
+        restoredCopy.restore(from: session.drafterCaches.captureSnapshot())
+        let restoredLogits = photon.forward(probe, cache: restoredCopy, mode: .hierGen)
+        let serialLogits = photon.forward(probe, cache: refCaches, mode: .hierGen)
+        #expect(Self.maxAbsDiff(restoredLogits, serialLogits) == 0)
+
+        let turn2 = try drafter.continueTurn(session: &session, userPromptTokens: prompt2, maxNewTokens: 5)
+        #expect(turn2.generatedTokens == expectedTurn2)
+
+        let unrecoverable = photon.resolveLevelCaches(try photon.newCache(parameters: nil))
+        _ = photon.forward(MLXArray([Int32(1), 2, 3, 4]).reshaped(1, 4), cache: unrecoverable, mode: .hierGen)
+        #expect(throws: BasaltError.self) {
+            try drafter.rollbackDrafterCaches(unrecoverable, toOffset: 2, snapshots: [:], acceptedTokenIfFull: nil, mode: .hierGen)
+        }
     }
 }

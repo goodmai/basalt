@@ -393,13 +393,13 @@ extension PHOTONSpeculativeDrafter {
         var snapshots: [Int: PHOTONCacheSnapshot] = [:]
         if let startOffset = caches.first?.offset { snapshots[startOffset] = caches.captureSnapshot() }
         var current = anchorToken
-        for step in 0 ..< count {
+        for _ in 0 ..< count {
             let hidden = drafter.forwardSingleStepHidden(token: current, caches: caches, mode: mode)
             let nextTensor = MLX.argMax(drafter.projectLogits(hidden)[0, -1, 0...], axis: -1)
             eval(nextTensor)
             let nextToken = Int(nextTensor.item(Int32.self))
             drafted.append(nextToken)
-            if step < count - 1, let offset = caches.first?.offset, (offset + 1).isMultiple(of: chunk0) {
+            if let offset = caches.first?.offset, (offset + 1).isMultiple(of: chunk0) {
                 snapshots[offset] = caches.captureSnapshot()
             }
             current = nextToken
@@ -413,14 +413,16 @@ extension PHOTONSpeculativeDrafter {
         snapshots: [Int: PHOTONCacheSnapshot],
         acceptedTokenIfFull: Int?,
         mode: PHOTONDecodingMode
-    ) {
+    ) throws(BasaltError) {
         let currentOffset = caches.first?.offset ?? 0
         if targetOffset == currentOffset { return }
         if targetOffset == currentOffset + 1, let extra = acceptedTokenIfFull {
             _ = drafter.forwardSingleStepHidden(token: extra, caches: caches, mode: mode)
             return
         }
-        guard targetOffset < currentOffset else { return }
+        guard targetOffset < currentOffset else {
+            throw .inferenceError("PHOTON drafter rollback cannot advance from \(currentOffset) to \(targetOffset)")
+        }
         if caches.trim(toTokenOffset: targetOffset) { return }
         if let snapshot = snapshots[targetOffset] {
             caches.restore(from: snapshot)
@@ -432,6 +434,10 @@ extension PHOTONSpeculativeDrafter {
         {
             caches.restore(from: snapshot)
             _ = caches.trim(toTokenOffset: targetOffset)
+        }
+        let actualOffset = caches.first?.offset ?? 0
+        guard actualOffset == targetOffset else {
+            throw .inferenceError("PHOTON drafter rollback failed: offset \(actualOffset) != expected \(targetOffset)")
         }
     }
 }
@@ -457,7 +463,7 @@ extension PHOTONSpeculativeDrafter {
             ? .recGen
             : (config.decodingMode ?? drafter.configuration.decodingMode)
         let effectiveMode: PHOTONDecodingMode = drafter.configuration.levels == 1 ? .hierGen : rawMode
-        rollbackDrafterCaches(
+        try rollbackDrafterCaches(
             drafterCaches, toOffset: committedOffset, snapshots: drafterSnapshots,
             acceptedTokenIfFull: fullLastToken, mode: effectiveMode
         )
@@ -496,7 +502,7 @@ extension PHOTONSpeculativeDrafter {
                     session: &session, savedTarget: savedTarget, savedState: savedState,
                     committedTokens: [session.anchor] + Array(draftTokens.prefix(effectiveAccepted)), trimCount: extra
                 )
-                rollbackDrafterCaches(
+                try rollbackDrafterCaches(
                     session.drafterCaches, toOffset: baseOffset + eosSplit.tokens.count, snapshots: stepSnapshots,
                     acceptedTokenIfFull: nil, mode: session.decodingMode
                 )
@@ -534,7 +540,7 @@ extension PHOTONSpeculativeDrafter {
             session: &session, savedTarget: savedTarget, savedState: savedState,
             committedTokens: Array(fed.prefix(effectiveAccepted + 1)), trimCount: max(0, draftTokens.count - effectiveAccepted)
         )
-        rollbackDrafterCaches(
+        try rollbackDrafterCaches(
             session.drafterCaches, toOffset: baseOffset + effectiveAccepted + 1, snapshots: stepSnapshots,
             acceptedTokenIfFull: effectiveAccepted == draftTokens.count ? (draftTokens.last ?? session.anchor) : nil, mode: session.decodingMode
         )

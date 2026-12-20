@@ -482,4 +482,66 @@ extension PHOTONWeaverTests {
         #expect(completed.chunkCompleted == true)
         #expect(completed.nextPendingToken != nil)
     }
+
+    @Test("PHOTON Weaver rejects out-of-range token IDs and mismatched marginal logits without mutating caches")
+    func weaverRejectsInvalidTokenIDsAndVocabMismatch() throws {
+        let base = try #require(try TinyModel.make(.photon) as? PHOTONModel)
+        let model = Self.makePhotonVariant(from: base, chunkFactors: [4, 2], mode: .hierGen)
+        let drafter = PHOTONLevel0DFlashDrafter(photonConfig: model.configuration, numLayers: 1)
+        let vocab = model.vocabularySize
+        let invalidIDs = [-1, vocab, Int.max]
+        let validMarginals = MLXArray.zeros([1, 2, vocab], dtype: .float32)
+        let badMarginals = MLXArray.zeros([1, 2, Swift.max(1, vocab - 1)], dtype: .float32)
+
+        for bad in invalidIDs {
+            let fresh = model.resolveLevelCaches(try model.newCache(parameters: nil))
+            #expect(throws: BasaltError.self) {
+                _ = try model.draftWeaverTree(anchorToken: bad, drafter: drafter, caches: fresh)
+            }
+            #expect(fresh[0].offset == 0 && fresh[0].activeLatent == nil)
+
+            #expect(throws: BasaltError.self) {
+                _ = try model.draftWeaverTree(anchorToken: 1, drafter: drafter, caches: fresh, prefixTokens: [1, bad])
+            }
+            #expect(fresh[0].offset == 0 && fresh[0].activeLatent == nil)
+
+            #expect(throws: BasaltError.self) {
+                _ = try model.draftWeaverTree(anchorToken: bad, marginalLogits: validMarginals, caches: fresh)
+            }
+            #expect(fresh[0].offset == 0 && fresh[0].activeLatent == nil)
+
+            let badRoot = try DynamicTreeTopology.compile(parentOf: [-1, 0], tokens: [bad, 1])
+            #expect(throws: BasaltError.self) {
+                _ = try model.verifyWeaverTree(topology: badRoot, caches: fresh, mode: .hierGen, sampling: .greedy)
+            }
+            #expect(fresh[0].offset == 0 && fresh[0].activeLatent == nil)
+
+            let badChild = try DynamicTreeTopology.compile(parentOf: [-1, 0], tokens: [1, bad])
+            #expect(throws: BasaltError.self) {
+                _ = try model.verifyWeaverTree(topology: badChild, caches: fresh, mode: .hierGen, sampling: .greedy)
+            }
+            #expect(fresh[0].offset == 0 && fresh[0].activeLatent == nil)
+        }
+
+        let vocabFresh = model.resolveLevelCaches(try model.newCache(parameters: nil))
+        #expect(throws: BasaltError.self) {
+            _ = try model.draftWeaverTree(anchorToken: 1, marginalLogits: badMarginals, caches: vocabFresh)
+        }
+        #expect(vocabFresh[0].offset == 0 && vocabFresh[0].activeLatent == nil)
+
+        let boundaryCaches = model.resolveLevelCaches(try model.newCache(parameters: nil))
+        _ = model.forward(MLXArray([Int32(1), 2, 3]).reshaped(1, 3), cache: boundaryCaches, mode: .hierGen)
+        let kvBefore = boundaryCaches[0].decoderWindowPositions
+        for bad in invalidIDs {
+            let badBoundary = try DynamicTreeTopology.compile(parentOf: [-1], tokens: [bad])
+            for complete in [false, true] {
+                #expect(throws: BasaltError.self) {
+                    _ = try model.verifyWeaverTree(
+                        topology: badBoundary, caches: boundaryCaches, mode: .hierGen, sampling: .greedy, completeBoundary: complete
+                    )
+                }
+                #expect(boundaryCaches[0].offset == 3 && boundaryCaches[0].decoderWindowPositions == kvBefore)
+            }
+        }
+    }
 }
