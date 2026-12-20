@@ -198,7 +198,6 @@ struct HNetInferenceTests {
 
     @Test("1-stage and 2-stage H-Net forward produces finite logits and valid routing metrics", arguments: [1, 2])
     func forwardShapeAndFiniteness(stages: Int) throws {
-        MLXRandom.seed(42 + UInt64(stages))
         let cfg = try Self.makeTinyConfig(stages: stages)
         let model = HNetModel(cfg)
         let tokens = MLXArray(HNetByteTokenizer().encode("Hello H-Net!"))
@@ -215,7 +214,6 @@ struct HNetInferenceTests {
 
     @Test("Token-by-token streaming matches uncached prefill for 1-stage and 2-stage H-Net", arguments: [1, 2])
     func streamingMatchesUncachedPrefill(stages: Int) throws {
-        MLXRandom.seed(101 + UInt64(stages))
         let cfg = try Self.makeTinyConfig(stages: stages)
         let model = HNetModel(cfg)
         let tokenIDs = HNetByteTokenizer().encode("abcXYZ12")
@@ -246,7 +244,6 @@ struct HNetInferenceTests {
 
     @Test("HNetCache snapshot and atomic rollback restore bit-exact logits across speculative steps")
     func cacheSnapshotAndAtomicRollback() throws {
-        MLXRandom.seed(777)
         let cfg = try Self.makeTinyConfig(stages: 2)
         let model = HNetModel(cfg)
         let cache = try model.newCache(parameters: nil)

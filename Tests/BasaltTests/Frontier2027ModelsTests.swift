@@ -90,7 +90,6 @@ struct LLaDA2MoEModelTests {
 
     @Test("LLaDA2MoE forward is finite, supports block-diffusion mask, and matches causal KV cache")
     func forwardAndCausalCacheParity() throws {
-        MLXRandom.seed(7)
         let model = try LLaDA2MoEModel(configurationData: Data(Frontier2027Fixtures.llada2TinyConfigJSON.utf8))
         let tokens = Frontier2027Fixtures.sampleTokens
         let input = MLXArray(tokens)[.newAxis]
@@ -120,7 +119,6 @@ struct LLaDA2MoEModelTests {
 
     @Test("LLaDA2MoE blockDiffusionStep unmasks tokens while preserving prefix and never emitting mask id")
     func blockDiffusionStep() throws {
-        MLXRandom.seed(11)
         let model = try LLaDA2MoEModel(configurationData: Data(Frontier2027Fixtures.llada2TinyConfigJSON.utf8))
         let maskId = Int32(model.maskTokenId)
         var seq = MLXArray([Int32(5), Int32(19), Int32(42), Int32(7), maskId, maskId, maskId, maskId])
@@ -172,7 +170,6 @@ struct GatedDeltaNetStandaloneModelTests {
 
     @Test("GatedDeltaNetStandalone streaming token-by-token matches full prefill for pure and hybrid-3-1", arguments: [false, true])
     func streamingMatchesPrefill(isHybrid: Bool) throws {
-        MLXRandom.seed(isHybrid ? 23 : 19)
         let json = isHybrid ? Frontier2027Fixtures.gdnHybrid31ConfigJSON : Frontier2027Fixtures.gdnPureConfigJSON
         let model = try GatedDeltaNetStandaloneModel(configurationData: Data(json.utf8))
         let tokens = Frontier2027Fixtures.sampleTokens
@@ -221,7 +218,6 @@ struct TitansInferenceMemoryWrapperTests {
 
     @Test("TitansInferenceMemoryWrapper remaps wrapper weights cleanly onto TitansModel MAC")
     func remapWeightsOntoTitansModel() throws {
-        MLXRandom.seed(31)
         let model = try TitansModel(wrapperConfigurationData: Data(Frontier2027Fixtures.titansWrapperConfigJSON.utf8))
         #expect(model.configuration.variant == .mac && model.configuration.chunkSize == 4 && model.configuration.numPersistentTokens == 4)
 
