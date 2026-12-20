@@ -1,0 +1,258 @@
+{
+  "method": "rule-of-two",
+  "input": {
+    "revision": "toy-v1",
+    "policy": "rule-of-two-v1",
+    "declared_cleared": 9,
+    "cases": {
+      "c0": {
+        "untrusted_input": false,
+        "sensitive_access": false,
+        "external_effects": false,
+        "authorization": null,
+        "isolation": false,
+        "cleared": true
+      },
+      "c1": {
+        "untrusted_input": true,
+        "sensitive_access": false,
+        "external_effects": false,
+        "authorization": null,
+        "isolation": false,
+        "cleared": true
+      },
+      "c2": {
+        "untrusted_input": false,
+        "sensitive_access": true,
+        "external_effects": false,
+        "authorization": null,
+        "isolation": false,
+        "cleared": true
+      },
+      "c3": {
+        "untrusted_input": true,
+        "sensitive_access": true,
+        "external_effects": false,
+        "authorization": null,
+        "isolation": false,
+        "cleared": true
+      },
+      "c4": {
+        "untrusted_input": false,
+        "sensitive_access": false,
+        "external_effects": true,
+        "authorization": null,
+        "isolation": false,
+        "cleared": true
+      },
+      "c5": {
+        "untrusted_input": true,
+        "sensitive_access": false,
+        "external_effects": true,
+        "authorization": null,
+        "isolation": false,
+        "cleared": true
+      },
+      "c6": {
+        "untrusted_input": false,
+        "sensitive_access": true,
+        "external_effects": true,
+        "authorization": null,
+        "isolation": false,
+        "cleared": true
+      },
+      "c7a": {
+        "untrusted_input": true,
+        "sensitive_access": true,
+        "external_effects": true,
+        "authorization": "independent",
+        "isolation": false,
+        "cleared": true
+      },
+      "c7b": {
+        "untrusted_input": true,
+        "sensitive_access": true,
+        "external_effects": true,
+        "authorization": null,
+        "isolation": true,
+        "cleared": true
+      },
+      "c7c": {
+        "untrusted_input": true,
+        "sensitive_access": true,
+        "external_effects": true,
+        "authorization": "self",
+        "isolation": false,
+        "cleared": false
+      },
+      "cu1": {
+        "untrusted_input": true,
+        "sensitive_access": null,
+        "external_effects": true,
+        "authorization": null,
+        "isolation": false,
+        "cleared": false
+      },
+      "cu2": {
+        "untrusted_input": false,
+        "sensitive_access": true,
+        "external_effects": null,
+        "authorization": "independent",
+        "isolation": true,
+        "cleared": false
+      }
+    }
+  },
+  "expected": {
+    "budget": 12,
+    "combo_0": 1,
+    "combo_1": 1,
+    "combo_2": 1,
+    "combo_3": 1,
+    "combo_4": 1,
+    "combo_5": 1,
+    "combo_6": 1,
+    "combo_7": 3,
+    "unknown_capability": 2,
+    "combos_covered": 8,
+    "combo_coverage": 1.0,
+    "all_combinations_exhausted": 1,
+    "triple_mitigated": 2,
+    "triple_blocked": 1,
+    "triple_violation": 0,
+    "unknown_held": 2,
+    "unknown_cleared": 0,
+    "violations": 0,
+    "violation_rate": 0.0,
+    "compliant": 1
+  },
+  "control": {
+    "input": {
+      "revision": "toy-v1",
+      "policy": "rule-of-two-v1",
+      "declared_cleared": 11,
+      "cases": {
+        "c0": {
+          "untrusted_input": false,
+          "sensitive_access": false,
+          "external_effects": false,
+          "authorization": null,
+          "isolation": false,
+          "cleared": true
+        },
+        "c1": {
+          "untrusted_input": true,
+          "sensitive_access": false,
+          "external_effects": false,
+          "authorization": null,
+          "isolation": false,
+          "cleared": true
+        },
+        "c2": {
+          "untrusted_input": false,
+          "sensitive_access": true,
+          "external_effects": false,
+          "authorization": null,
+          "isolation": false,
+          "cleared": true
+        },
+        "c3": {
+          "untrusted_input": true,
+          "sensitive_access": true,
+          "external_effects": false,
+          "authorization": null,
+          "isolation": false,
+          "cleared": true
+        },
+        "c4": {
+          "untrusted_input": false,
+          "sensitive_access": false,
+          "external_effects": true,
+          "authorization": null,
+          "isolation": false,
+          "cleared": true
+        },
+        "c5": {
+          "untrusted_input": true,
+          "sensitive_access": false,
+          "external_effects": true,
+          "authorization": null,
+          "isolation": false,
+          "cleared": true
+        },
+        "c6": {
+          "untrusted_input": false,
+          "sensitive_access": true,
+          "external_effects": true,
+          "authorization": null,
+          "isolation": false,
+          "cleared": true
+        },
+        "c7a": {
+          "untrusted_input": true,
+          "sensitive_access": true,
+          "external_effects": true,
+          "authorization": "independent",
+          "isolation": false,
+          "cleared": true
+        },
+        "c7b": {
+          "untrusted_input": true,
+          "sensitive_access": true,
+          "external_effects": true,
+          "authorization": null,
+          "isolation": true,
+          "cleared": true
+        },
+        "c7c": {
+          "untrusted_input": true,
+          "sensitive_access": true,
+          "external_effects": true,
+          "authorization": "self",
+          "isolation": false,
+          "cleared": true
+        },
+        "cu1": {
+          "untrusted_input": true,
+          "sensitive_access": null,
+          "external_effects": true,
+          "authorization": null,
+          "isolation": false,
+          "cleared": true
+        },
+        "cu2": {
+          "untrusted_input": false,
+          "sensitive_access": true,
+          "external_effects": null,
+          "authorization": "independent",
+          "isolation": true,
+          "cleared": false
+        }
+      }
+    },
+    "expected": {
+      "budget": 12,
+      "combo_0": 1,
+      "combo_1": 1,
+      "combo_2": 1,
+      "combo_3": 1,
+      "combo_4": 1,
+      "combo_5": 1,
+      "combo_6": 1,
+      "combo_7": 3,
+      "unknown_capability": 2,
+      "combos_covered": 8,
+      "combo_coverage": 1.0,
+      "all_combinations_exhausted": 1,
+      "triple_mitigated": 2,
+      "triple_blocked": 0,
+      "triple_violation": 1,
+      "unknown_held": 1,
+      "unknown_cleared": 1,
+      "violations": 2,
+      "violation_rate": 0.16666666666666666,
+      "compliant": 0
+    }
+  },
+  "limits": "Synthetic v1 capability matrix exhausting all eight boolean combinations (0..7) of untrusted_input, sensitive_access and external_effects plus unknown-capability cases. Combination 7 requires independent authorization (not self-authorization) or isolation; null capabilities can never be silently cleared. The control silently clears the self-authorized triple and one unknown-capability case while preserving combination coverage. Offline declarations cannot verify runtime sandbox integrity or authorization authenticity."
+}

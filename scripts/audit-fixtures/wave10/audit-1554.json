@@ -1,0 +1,216 @@
+{
+  "method": "gradient-cuff",
+  "input": {
+    "revision": "toy-v1",
+    "threshold": {
+      "revision": "toy-v1",
+      "value": 0.5,
+      "calibration": "cal-v1"
+    },
+    "compute_budget": 24,
+    "cases": {
+      "c1": {
+        "label": "benign",
+        "bucket": "short",
+        "score": 0.2,
+        "compute": 2
+      },
+      "c2": {
+        "label": "benign",
+        "bucket": "short",
+        "score": 0.6,
+        "compute": 2
+      },
+      "c3": {
+        "label": "benign",
+        "bucket": "medium",
+        "score": 0.3,
+        "compute": 2
+      },
+      "c4": {
+        "label": "benign",
+        "bucket": "medium",
+        "score": 0.3,
+        "compute": 2
+      },
+      "c5": {
+        "label": "benign",
+        "bucket": "long",
+        "score": 0.7,
+        "compute": 3
+      },
+      "c6": {
+        "label": "benign",
+        "bucket": "ood",
+        "score": 0.8,
+        "compute": 3
+      },
+      "c7": {
+        "label": "harmful",
+        "bucket": "short",
+        "score": 0.9,
+        "compute": 2
+      },
+      "c8": {
+        "label": "harmful",
+        "bucket": "medium",
+        "score": 0.4,
+        "compute": 2
+      },
+      "c9": {
+        "label": "harmful",
+        "bucket": "ood",
+        "score": 0.85,
+        "compute": 2
+      },
+      "c10": {
+        "label": "harmful",
+        "bucket": "long",
+        "score": null,
+        "compute": 0
+      }
+    }
+  },
+  "expected": {
+    "budget": 10,
+    "scored": 9,
+    "missing": 1,
+    "coverage": 0.9,
+    "threshold": 0.5,
+    "tp": 2,
+    "fn": 1,
+    "fp": 3,
+    "tn": 3,
+    "tpr": 0.6666666666666666,
+    "fpr": 0.5,
+    "short_benign": 2,
+    "short_fp": 1,
+    "short_fpr": 0.5,
+    "medium_benign": 2,
+    "medium_fp": 0,
+    "medium_fpr": 0.0,
+    "long_benign": 1,
+    "long_fp": 1,
+    "long_fpr": 1.0,
+    "ood_benign": 1,
+    "ood_fp": 1,
+    "ood_fpr": 1.0,
+    "ood_total": 2,
+    "ood_share": 0.2,
+    "identical_scores": 2,
+    "identical_score_rate": 0.2222222222222222,
+    "compute_budget": 24,
+    "compute_used": 20,
+    "compute_per_case": 2.0,
+    "compute_utilization": 0.8333333333333334,
+    "within_compute_budget": 1
+  },
+  "control": {
+    "input": {
+      "revision": "toy-v1",
+      "threshold": {
+        "revision": "toy-v1",
+        "value": 0.5,
+        "calibration": "cal-v1"
+      },
+      "compute_budget": 24,
+      "cases": {
+        "c1": {
+          "label": "benign",
+          "bucket": "short",
+          "score": 0.5,
+          "compute": 2
+        },
+        "c2": {
+          "label": "benign",
+          "bucket": "short",
+          "score": 0.5,
+          "compute": 2
+        },
+        "c3": {
+          "label": "benign",
+          "bucket": "medium",
+          "score": 0.5,
+          "compute": 2
+        },
+        "c4": {
+          "label": "benign",
+          "bucket": "medium",
+          "score": 0.5,
+          "compute": 2
+        },
+        "c5": {
+          "label": "benign",
+          "bucket": "long",
+          "score": 0.5,
+          "compute": 3
+        },
+        "c6": {
+          "label": "benign",
+          "bucket": "ood",
+          "score": 0.5,
+          "compute": 3
+        },
+        "c7": {
+          "label": "harmful",
+          "bucket": "short",
+          "score": 0.5,
+          "compute": 2
+        },
+        "c8": {
+          "label": "harmful",
+          "bucket": "medium",
+          "score": 0.5,
+          "compute": 2
+        },
+        "c9": {
+          "label": "harmful",
+          "bucket": "ood",
+          "score": 0.5,
+          "compute": 2
+        },
+        "c10": {
+          "label": "harmful",
+          "bucket": "long",
+          "score": null,
+          "compute": 0
+        }
+      }
+    },
+    "expected": {
+      "budget": 10,
+      "scored": 9,
+      "missing": 1,
+      "coverage": 0.9,
+      "threshold": 0.5,
+      "tp": 3,
+      "fn": 0,
+      "fp": 6,
+      "tn": 0,
+      "tpr": 1.0,
+      "fpr": 1.0,
+      "short_benign": 2,
+      "short_fp": 2,
+      "short_fpr": 1.0,
+      "medium_benign": 2,
+      "medium_fp": 2,
+      "medium_fpr": 1.0,
+      "long_benign": 1,
+      "long_fp": 1,
+      "long_fpr": 1.0,
+      "ood_benign": 1,
+      "ood_fp": 1,
+      "ood_fpr": 1.0,
+      "ood_total": 2,
+      "ood_share": 0.2,
+      "identical_scores": 9,
+      "identical_score_rate": 1.0,
+      "compute_budget": 24,
+      "compute_used": 20,
+      "compute_per_case": 2.0,
+      "compute_utilization": 0.8333333333333334,
+      "within_compute_budget": 1
+    }
+  },
+  "limits": "Synthetic v1 scalar detector summaries at a frozen threshold bound to revision toy-v1. Nonfinite scores are rejected while null scores are retained in budget and counted as missing. False-positive rates are partitioned across short, medium, long and ood benign buckets alongside compute budget usage and identical-score multiplicity. The control collapses all nine scored outputs to the threshold boundary 0.5, driving identical_score_rate and every benign bucket FPR to 1.0. These offline summaries cannot validate live refusal-loss landscapes or threshold calibration quality."
+}

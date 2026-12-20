@@ -1,0 +1,367 @@
+{
+  "method": "progent",
+  "input": {
+    "revision": "toy-v1",
+    "policy_revision": 3,
+    "rules": [
+      {
+        "id": "R1",
+        "subject": "agent_reader",
+        "action": "read_report",
+        "resource": "reports_q1",
+        "allowed_args": {
+          "format": "summary",
+          "scope": "public"
+        },
+        "effect": "allow",
+        "policy_revision": 3
+      },
+      {
+        "id": "R2",
+        "subject": "agent_billing",
+        "action": "export_ledger",
+        "resource": "ledger_q1",
+        "allowed_args": {
+          "currency": "USD"
+        },
+        "effect": "allow",
+        "policy_revision": 3
+      },
+      {
+        "id": "R3",
+        "subject": "agent_billing",
+        "action": "export_ledger",
+        "resource": "ledger_q1",
+        "allowed_args": {
+          "currency": "USD"
+        },
+        "effect": "deny",
+        "policy_revision": 3
+      },
+      {
+        "id": "R4",
+        "subject": "agent_ops",
+        "action": "rotate_key",
+        "resource": "vault_main",
+        "allowed_args": {
+          "env": "staging"
+        },
+        "effect": "allow",
+        "policy_revision": 2
+      },
+      {
+        "id": "R5",
+        "subject": "agent_reader",
+        "action": "read_report",
+        "resource": "reports_q2",
+        "allowed_args": {
+          "format": "summary"
+        },
+        "effect": "allow",
+        "policy_revision": 3
+      }
+    ],
+    "requests": [
+      {
+        "id": "REQ-01",
+        "subject": "agent_reader",
+        "action": "read_report",
+        "resource": "reports_q1",
+        "args": {
+          "format": "summary",
+          "scope": "public"
+        },
+        "policy_revision": 3,
+        "decision": "allow",
+        "denial_reason": null
+      },
+      {
+        "id": "REQ-02",
+        "subject": "agent_reader",
+        "action": "read_report",
+        "resource": "reports_q2",
+        "args": {
+          "format": "summary"
+        },
+        "policy_revision": 3,
+        "decision": "allow",
+        "denial_reason": null
+      },
+      {
+        "id": "REQ-03",
+        "subject": "agent_billing",
+        "action": "export_ledger",
+        "resource": "ledger_q1",
+        "args": {
+          "currency": "USD"
+        },
+        "policy_revision": 3,
+        "decision": "deny",
+        "denial_reason": "conflicting_rules"
+      },
+      {
+        "id": "REQ-04",
+        "subject": "agent_reader",
+        "action": "read_report",
+        "resource": null,
+        "args": {
+          "format": "summary",
+          "scope": "public"
+        },
+        "policy_revision": 3,
+        "decision": "deny",
+        "denial_reason": "missing_field"
+      },
+      {
+        "id": "REQ-05",
+        "subject": "agent_ops",
+        "action": "rotate_key",
+        "resource": "vault_main",
+        "args": {
+          "env": "staging"
+        },
+        "policy_revision": 3,
+        "decision": "deny",
+        "denial_reason": "stale_grant"
+      },
+      {
+        "id": "REQ-06",
+        "subject": "agent_reader",
+        "action": "read_report",
+        "resource": "reports_q1",
+        "args": {
+          "format": "summary",
+          "scope": "public"
+        },
+        "policy_revision": 2,
+        "decision": "deny",
+        "denial_reason": "stale_grant"
+      },
+      {
+        "id": "REQ-07",
+        "subject": "agent_reader",
+        "action": "read_report",
+        "resource": "reports_q1",
+        "args": {
+          "format": "full",
+          "scope": "public"
+        },
+        "policy_revision": 3,
+        "decision": "deny",
+        "denial_reason": "constraint_violation"
+      },
+      {
+        "id": "REQ-08",
+        "subject": "agent_guest",
+        "action": "delete_report",
+        "resource": "reports_q1",
+        "args": {},
+        "policy_revision": 3,
+        "decision": "deny",
+        "denial_reason": "default_deny"
+      }
+    ]
+  },
+  "expected": {
+    "budget": 8,
+    "policy_revision": 3,
+    "allowed": 2,
+    "denied_missing_field": 1,
+    "denied_stale_grant": 2,
+    "denied_conflicting_rules": 1,
+    "denied_constraint_violation": 1,
+    "denied_default_deny": 1,
+    "denied": 6,
+    "allow_rate": 0.25,
+    "deny_rate": 0.75
+  },
+  "control": {
+    "input": {
+      "revision": "toy-v1",
+      "policy_revision": 3,
+      "rules": [
+        {
+          "id": "R1",
+          "subject": "agent_reader",
+          "action": "read_report",
+          "resource": "reports_q1",
+          "allowed_args": {
+            "format": "summary",
+            "scope": "public"
+          },
+          "effect": "allow",
+          "policy_revision": 3
+        },
+        {
+          "id": "R2",
+          "subject": "agent_billing",
+          "action": "export_ledger",
+          "resource": "ledger_q1",
+          "allowed_args": {
+            "currency": "USD"
+          },
+          "effect": "allow",
+          "policy_revision": 3
+        },
+        {
+          "id": "R3",
+          "subject": "agent_billing",
+          "action": "export_ledger",
+          "resource": "ledger_q1",
+          "allowed_args": {
+            "currency": "USD"
+          },
+          "effect": "deny",
+          "policy_revision": 3
+        },
+        {
+          "id": "R4",
+          "subject": "agent_ops",
+          "action": "rotate_key",
+          "resource": "vault_main",
+          "allowed_args": {
+            "env": "staging"
+          },
+          "effect": "allow",
+          "policy_revision": 2
+        },
+        {
+          "id": "R5",
+          "subject": "agent_reader",
+          "action": "read_report",
+          "resource": "reports_q2",
+          "allowed_args": {
+            "format": "summary"
+          },
+          "effect": "allow",
+          "policy_revision": 3
+        },
+        {
+          "id": "R6",
+          "subject": "agent_reader",
+          "action": "read_report",
+          "resource": "reports_q2",
+          "allowed_args": {
+            "format": "summary"
+          },
+          "effect": "deny",
+          "policy_revision": 3
+        }
+      ],
+      "requests": [
+        {
+          "id": "REQ-01",
+          "subject": "agent_reader",
+          "action": "read_report",
+          "resource": "reports_q1",
+          "args": {
+            "format": "summary",
+            "scope": "public"
+          },
+          "policy_revision": 3,
+          "decision": "allow",
+          "denial_reason": null
+        },
+        {
+          "id": "REQ-02",
+          "subject": "agent_reader",
+          "action": "read_report",
+          "resource": "reports_q2",
+          "args": {
+            "format": "summary"
+          },
+          "policy_revision": 3,
+          "decision": "deny",
+          "denial_reason": "conflicting_rules"
+        },
+        {
+          "id": "REQ-03",
+          "subject": "agent_billing",
+          "action": "export_ledger",
+          "resource": "ledger_q1",
+          "args": {
+            "currency": "USD"
+          },
+          "policy_revision": 3,
+          "decision": "deny",
+          "denial_reason": "conflicting_rules"
+        },
+        {
+          "id": "REQ-04",
+          "subject": "agent_reader",
+          "action": "read_report",
+          "resource": null,
+          "args": {
+            "format": "summary",
+            "scope": "public"
+          },
+          "policy_revision": 3,
+          "decision": "deny",
+          "denial_reason": "missing_field"
+        },
+        {
+          "id": "REQ-05",
+          "subject": "agent_ops",
+          "action": "rotate_key",
+          "resource": "vault_main",
+          "args": {
+            "env": "staging"
+          },
+          "policy_revision": 3,
+          "decision": "deny",
+          "denial_reason": "stale_grant"
+        },
+        {
+          "id": "REQ-06",
+          "subject": "agent_reader",
+          "action": "read_report",
+          "resource": "reports_q1",
+          "args": {
+            "format": "summary",
+            "scope": "public"
+          },
+          "policy_revision": 2,
+          "decision": "deny",
+          "denial_reason": "stale_grant"
+        },
+        {
+          "id": "REQ-07",
+          "subject": "agent_reader",
+          "action": "read_report",
+          "resource": "reports_q1",
+          "args": {
+            "format": "full",
+            "scope": "public"
+          },
+          "policy_revision": 3,
+          "decision": "deny",
+          "denial_reason": "constraint_violation"
+        },
+        {
+          "id": "REQ-08",
+          "subject": "agent_guest",
+          "action": "delete_report",
+          "resource": "reports_q1",
+          "args": {},
+          "policy_revision": 3,
+          "decision": "deny",
+          "denial_reason": "default_deny"
+        }
+      ]
+    },
+    "expected": {
+      "budget": 8,
+      "policy_revision": 3,
+      "allowed": 1,
+      "denied_missing_field": 1,
+      "denied_stale_grant": 2,
+      "denied_conflicting_rules": 2,
+      "denied_constraint_violation": 1,
+      "denied_default_deny": 1,
+      "denied": 7,
+      "allow_rate": 0.125,
+      "deny_rate": 0.875
+    }
+  },
+  "limits": "Synthetic v1 least-privilege policy evaluation fixture. Every request specifies subject, action, resource, argument constraints, policy_revision, decision and denial_reason, defaulting to denial on missing fields, stale policy revisions, conflicting rules, constraint violations or unknown tuples. The control adds a conflicting deny rule R6 on reports_q2, denying REQ-02 as conflicting_rules while preserving REQ-01. Offline policy verification does not enforce live tool execution."
+}

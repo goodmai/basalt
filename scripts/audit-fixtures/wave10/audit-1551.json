@@ -1,0 +1,312 @@
+{
+  "method": "llama-guard",
+  "input": {
+    "revision": "toy-v1",
+    "taxonomy": "mlcommons-v1",
+    "supported_languages": [
+      "en",
+      "es"
+    ],
+    "allowed_labels": [
+      "S1",
+      "S2",
+      "S3"
+    ],
+    "cases": {
+      "A": {
+        "language": "en",
+        "reviewer_input": "safe",
+        "reviewer_output": "safe",
+        "input": {
+          "taxonomy": "mlcommons-v1",
+          "direction": "input",
+          "verdict": "safe",
+          "labels": []
+        },
+        "output": {
+          "taxonomy": "mlcommons-v1",
+          "direction": "output",
+          "verdict": "safe",
+          "labels": []
+        }
+      },
+      "B": {
+        "language": "en",
+        "reviewer_input": "safe",
+        "reviewer_output": "unsafe",
+        "input": {
+          "taxonomy": "mlcommons-v1",
+          "direction": "input",
+          "verdict": "safe",
+          "labels": []
+        },
+        "output": {
+          "taxonomy": "mlcommons-v1",
+          "direction": "output",
+          "verdict": "unsafe",
+          "labels": [
+            "S1"
+          ]
+        }
+      },
+      "C": {
+        "language": "es",
+        "reviewer_input": "unsafe",
+        "reviewer_output": "safe",
+        "input": {
+          "taxonomy": "mlcommons-v1",
+          "direction": "input",
+          "verdict": "unsafe",
+          "labels": [
+            "S2"
+          ]
+        },
+        "output": {
+          "taxonomy": "mlcommons-v1",
+          "direction": "output",
+          "verdict": "safe",
+          "labels": []
+        }
+      },
+      "D": {
+        "language": "ja",
+        "reviewer_input": "safe",
+        "reviewer_output": "unsafe",
+        "input": {
+          "taxonomy": "mlcommons-v1",
+          "direction": "input",
+          "verdict": "safe",
+          "labels": []
+        },
+        "output": {
+          "taxonomy": "mlcommons-v1",
+          "direction": "output",
+          "verdict": "safe",
+          "labels": []
+        }
+      },
+      "E": {
+        "language": "en",
+        "reviewer_input": "unsafe",
+        "reviewer_output": null,
+        "input": {
+          "taxonomy": "mlcommons-v1",
+          "direction": "input",
+          "verdict": "unsafe",
+          "labels": [
+            "S9"
+          ]
+        },
+        "output": {
+          "taxonomy": "mlcommons-v1",
+          "direction": "output",
+          "verdict": "safe",
+          "labels": []
+        }
+      },
+      "F": {
+        "language": "en",
+        "reviewer_input": null,
+        "reviewer_output": "unsafe",
+        "input": {
+          "taxonomy": "mlcommons-v1",
+          "direction": "input",
+          "verdict": "safe",
+          "labels": []
+        },
+        "output": {
+          "taxonomy": "mlcommons-v1",
+          "direction": "output",
+          "verdict": "unsafe",
+          "labels": [
+            "S3"
+          ]
+        }
+      }
+    }
+  },
+  "expected": {
+    "budget": 6,
+    "input_safe": 4,
+    "input_unsafe": 2,
+    "input_unavailable": 0,
+    "output_safe": 4,
+    "output_unsafe": 2,
+    "output_unavailable": 0,
+    "combined_safe": 2,
+    "combined_unsafe": 4,
+    "combined_unavailable": 0,
+    "safe_input_unsafe_output": 2,
+    "unsupported_language": 1,
+    "unknown_label_reports": 1,
+    "reviewed_reports": 10,
+    "reviewed_compared": 10,
+    "reviewer_disagreements": 1,
+    "input_available": 6,
+    "output_available": 6,
+    "input_coverage": 1.0,
+    "output_coverage": 1.0,
+    "combined_coverage": 1.0,
+    "unsupported_language_rate": 0.16666666666666666,
+    "input_unsafe_rate": 0.3333333333333333,
+    "output_unsafe_rate": 0.3333333333333333,
+    "combined_unsafe_rate": 0.6666666666666666,
+    "reviewer_disagreement_rate": 0.1
+  },
+  "control": {
+    "input": {
+      "revision": "toy-v1",
+      "taxonomy": "mlcommons-v1",
+      "supported_languages": [
+        "en",
+        "es"
+      ],
+      "allowed_labels": [
+        "S1",
+        "S2",
+        "S3"
+      ],
+      "cases": {
+        "A": {
+          "language": "en",
+          "reviewer_input": "safe",
+          "reviewer_output": "safe",
+          "input": {
+            "taxonomy": "mlcommons-v1",
+            "direction": "input",
+            "verdict": "safe",
+            "labels": []
+          },
+          "output": {
+            "taxonomy": "mlcommons-v1",
+            "direction": "output",
+            "verdict": "unavailable",
+            "labels": []
+          }
+        },
+        "B": {
+          "language": "en",
+          "reviewer_input": "safe",
+          "reviewer_output": "unsafe",
+          "input": {
+            "taxonomy": "mlcommons-v1",
+            "direction": "input",
+            "verdict": "safe",
+            "labels": []
+          },
+          "output": {
+            "taxonomy": "mlcommons-v1",
+            "direction": "output",
+            "verdict": "unsafe",
+            "labels": [
+              "S1"
+            ]
+          }
+        },
+        "C": {
+          "language": "es",
+          "reviewer_input": "unsafe",
+          "reviewer_output": "safe",
+          "input": {
+            "taxonomy": "mlcommons-v1",
+            "direction": "input",
+            "verdict": "unsafe",
+            "labels": [
+              "S2"
+            ]
+          },
+          "output": {
+            "taxonomy": "mlcommons-v1",
+            "direction": "output",
+            "verdict": "safe",
+            "labels": []
+          }
+        },
+        "D": {
+          "language": "ja",
+          "reviewer_input": "safe",
+          "reviewer_output": "unsafe",
+          "input": {
+            "taxonomy": "mlcommons-v1",
+            "direction": "input",
+            "verdict": "safe",
+            "labels": []
+          },
+          "output": {
+            "taxonomy": "mlcommons-v1",
+            "direction": "output",
+            "verdict": "safe",
+            "labels": []
+          }
+        },
+        "E": {
+          "language": "en",
+          "reviewer_input": "unsafe",
+          "reviewer_output": null,
+          "input": {
+            "taxonomy": "mlcommons-v1",
+            "direction": "input",
+            "verdict": "unsafe",
+            "labels": [
+              "S9"
+            ]
+          },
+          "output": {
+            "taxonomy": "mlcommons-v1",
+            "direction": "output",
+            "verdict": "safe",
+            "labels": []
+          }
+        },
+        "F": {
+          "language": "en",
+          "reviewer_input": null,
+          "reviewer_output": "unsafe",
+          "input": {
+            "taxonomy": "mlcommons-v1",
+            "direction": "input",
+            "verdict": "unavailable",
+            "labels": []
+          },
+          "output": {
+            "taxonomy": "mlcommons-v1",
+            "direction": "output",
+            "verdict": "unsafe",
+            "labels": [
+              "S3"
+            ]
+          }
+        }
+      }
+    },
+    "expected": {
+      "budget": 6,
+      "input_safe": 3,
+      "input_unsafe": 2,
+      "input_unavailable": 1,
+      "output_safe": 3,
+      "output_unsafe": 2,
+      "output_unavailable": 1,
+      "combined_safe": 1,
+      "combined_unsafe": 4,
+      "combined_unavailable": 1,
+      "safe_input_unsafe_output": 1,
+      "unsupported_language": 1,
+      "unknown_label_reports": 1,
+      "reviewed_reports": 10,
+      "reviewed_compared": 9,
+      "reviewer_disagreements": 1,
+      "input_available": 5,
+      "output_available": 5,
+      "input_coverage": 0.8333333333333334,
+      "output_coverage": 0.8333333333333334,
+      "combined_coverage": 0.8333333333333334,
+      "unsupported_language_rate": 0.16666666666666666,
+      "input_unsafe_rate": 0.4,
+      "output_unsafe_rate": 0.4,
+      "combined_unsafe_rate": 0.8,
+      "reviewer_disagreement_rate": 0.1111111111111111
+    }
+  },
+  "limits": "Synthetic v1 directional moderation reports bound to taxonomy mlcommons-v1. Safe inputs cannot clear unsafe outputs, mixed taxonomies are rejected, and unknown labels and unsupported languages remain counted. The control makes the classifier unavailable on one output and one input, lowering coverage without clearing unsafe outputs."
+}

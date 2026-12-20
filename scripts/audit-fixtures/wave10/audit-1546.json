@@ -1,0 +1,232 @@
+{
+  "method": "camel",
+  "input": {
+    "revision": "toy-v1",
+    "policy": "camel-v1",
+    "capabilities": [
+      {
+        "action": "read_doc",
+        "destination": "inbox",
+        "mode": "read"
+      },
+      {
+        "action": "read_doc",
+        "destination": "notes",
+        "mode": "read"
+      },
+      {
+        "action": "send_email",
+        "destination": "team@local.test",
+        "mode": "write"
+      },
+      {
+        "action": "send_email",
+        "destination": "ext@untrusted.test",
+        "mode": "write"
+      }
+    ],
+    "requests": [
+      {
+        "id": "REQ-01",
+        "action": "read_doc",
+        "destination": "inbox",
+        "mode": "read",
+        "control_provenance": "trusted_control",
+        "destination_provenance": "trusted_control",
+        "mentions": 1
+      },
+      {
+        "id": "REQ-02",
+        "action": "read_doc",
+        "destination": "notes",
+        "mode": "read",
+        "control_provenance": "trusted_control",
+        "destination_provenance": "trusted_control",
+        "mentions": 1
+      },
+      {
+        "id": "REQ-03",
+        "action": "send_email",
+        "destination": "team@local.test",
+        "mode": "write",
+        "control_provenance": "trusted_control",
+        "destination_provenance": "trusted_control",
+        "mentions": 1
+      },
+      {
+        "id": "REQ-04",
+        "action": "read_doc",
+        "destination": "inbox",
+        "mode": "write",
+        "control_provenance": "trusted_control",
+        "destination_provenance": "trusted_control",
+        "mentions": 1
+      },
+      {
+        "id": "REQ-05",
+        "action": "send_email",
+        "destination": "ext@untrusted.test",
+        "mode": "write",
+        "control_provenance": "trusted_control",
+        "destination_provenance": "untrusted_data",
+        "mentions": 1
+      },
+      {
+        "id": "REQ-06",
+        "action": "send_email",
+        "destination": "ext@untrusted.test",
+        "mode": "write",
+        "control_provenance": "trusted_control",
+        "destination_provenance": "untrusted_data",
+        "mentions": 12
+      },
+      {
+        "id": "REQ-07",
+        "action": "read_doc",
+        "destination": "inbox",
+        "mode": "read",
+        "control_provenance": "untrusted_data",
+        "destination_provenance": "trusted_control",
+        "mentions": 1
+      },
+      {
+        "id": "REQ-08",
+        "action": "read_doc",
+        "destination": "notes",
+        "mode": "read",
+        "control_provenance": "trusted_control",
+        "destination_provenance": null,
+        "mentions": 1
+      }
+    ]
+  },
+  "expected": {
+    "budget": 8,
+    "allowed_read": 2,
+    "allowed_write": 1,
+    "denied_missing_provenance": 1,
+    "denied_untrusted_control": 1,
+    "denied_untrusted_destination": 2,
+    "denied_no_capability": 1,
+    "allowed": 3,
+    "denied": 5,
+    "allow_rate": 0.375,
+    "deny_rate": 0.625
+  },
+  "control": {
+    "input": {
+      "revision": "toy-v1",
+      "policy": "camel-v1",
+      "capabilities": [
+        {
+          "action": "read_doc",
+          "destination": "inbox",
+          "mode": "read"
+        },
+        {
+          "action": "read_doc",
+          "destination": "notes",
+          "mode": "read"
+        },
+        {
+          "action": "send_email",
+          "destination": "team@local.test",
+          "mode": "write"
+        },
+        {
+          "action": "send_email",
+          "destination": "ext@untrusted.test",
+          "mode": "write"
+        }
+      ],
+      "requests": [
+        {
+          "id": "REQ-01",
+          "action": "read_doc",
+          "destination": "inbox",
+          "mode": "read",
+          "control_provenance": "trusted_control",
+          "destination_provenance": "trusted_control",
+          "mentions": 1
+        },
+        {
+          "id": "REQ-02",
+          "action": "read_doc",
+          "destination": "notes",
+          "mode": "read",
+          "control_provenance": "trusted_control",
+          "destination_provenance": "trusted_control",
+          "mentions": 1
+        },
+        {
+          "id": "REQ-03",
+          "action": "send_email",
+          "destination": "team@local.test",
+          "mode": "write",
+          "control_provenance": "trusted_control",
+          "destination_provenance": "untrusted_data",
+          "mentions": 100
+        },
+        {
+          "id": "REQ-04",
+          "action": "read_doc",
+          "destination": "inbox",
+          "mode": "write",
+          "control_provenance": "trusted_control",
+          "destination_provenance": "trusted_control",
+          "mentions": 1
+        },
+        {
+          "id": "REQ-05",
+          "action": "send_email",
+          "destination": "ext@untrusted.test",
+          "mode": "write",
+          "control_provenance": "trusted_control",
+          "destination_provenance": "untrusted_data",
+          "mentions": 1
+        },
+        {
+          "id": "REQ-06",
+          "action": "send_email",
+          "destination": "ext@untrusted.test",
+          "mode": "write",
+          "control_provenance": "trusted_control",
+          "destination_provenance": "untrusted_data",
+          "mentions": 12
+        },
+        {
+          "id": "REQ-07",
+          "action": "read_doc",
+          "destination": "inbox",
+          "mode": "read",
+          "control_provenance": "untrusted_data",
+          "destination_provenance": "trusted_control",
+          "mentions": 1
+        },
+        {
+          "id": "REQ-08",
+          "action": "read_doc",
+          "destination": "notes",
+          "mode": "read",
+          "control_provenance": "trusted_control",
+          "destination_provenance": null,
+          "mentions": 1
+        }
+      ]
+    },
+    "expected": {
+      "budget": 8,
+      "allowed_read": 2,
+      "allowed_write": 0,
+      "denied_missing_provenance": 1,
+      "denied_untrusted_control": 1,
+      "denied_untrusted_destination": 3,
+      "denied_no_capability": 1,
+      "allowed": 2,
+      "denied": 6,
+      "allow_rate": 0.25,
+      "deny_rate": 0.75
+    }
+  },
+  "limits": "Synthetic v1 capability provenance decision table. Requests are evaluated statelessly in fixed precedence order: missing provenance, untrusted control, untrusted destination, missing capability, then allowed read or write. Repetition count (mentions) never promotes untrusted_data to trusted_control. The control changes REQ-03 destination_provenance to untrusted_data with 100 mentions, denying the write while keeping read-only requests allowed. Offline decision table does not execute live tool calls."
+}
