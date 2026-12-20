@@ -2,6 +2,7 @@ import Foundation
 import MLX
 import MLXLMCommon
 import MLXNN
+import Synchronization
 import Testing
 @testable import BasaltCore
 @testable import BasaltInference
@@ -65,6 +66,66 @@ enum DistributedTestFixtures {
         }
         return refWeights
     }
+
+    static func controlledUMAOracle(
+        shapes: [String: [Int]],
+        swapoutsSequence: [UInt64] = [0]
+    ) -> UMAOracleTrainingHook {
+        let clockState = Mutex(0.0)
+        let sampleIndex = Mutex(0)
+        return UMAOracleTrainingHook.forParameterShapes(
+            shapes,
+            pilotSteps: 3,
+            sampler: {
+                let idx = sampleIndex.withLock { current in
+                    let value = current
+                    current += 1
+                    return value
+                }
+                let swapouts = swapoutsSequence.isEmpty
+                    ? 0
+                    : swapoutsSequence[min(idx, swapoutsSequence.count - 1)]
+                return MachVMSnapshot(swapouts: swapouts, pageSizeBytes: 16_384, physFootprintBytes: 4_000_000)
+            },
+            clock: {
+                clockState.withLock { t in
+                    t += 1.0
+                    return t
+                }
+            }
+        )
+    }
+
+    static func makeZeRO2Orchestrator(
+        runId: String,
+        params: [String: [Float]],
+        shapes: [String: [Int]],
+        epochs: Int = 3,
+        umaOracle: UMAOracleTrainingHook? = nil
+    ) async throws -> DistributedAdapterOrchestrator {
+        let shard0 = sampleBatches(seed: 1, count: 4, length: 8, vocab: 64)
+        let shard1 = sampleBatches(seed: 2, count: 4, length: 8, vocab: 64)
+        let gate = LoopbackComputeGate()
+        for pid in ["w0", "w1"] {
+            try await gate.registerRank(peerId: pid) {
+                let m = try prepareTinyAdapterModel(.qwen3Small, rank: 4).model
+                DiLoCoTrainer.applyTrainableMap(params, shapes: shapes, to: m)
+                return m
+            }
+        }
+        let n0 = try LoopbackPeerNodeActor(identity: .generate(peerId: "w0"), secret: clusterSecret, computeGate: gate)
+        let n1 = try LoopbackPeerNodeActor(identity: .generate(peerId: "w1"), secret: clusterSecret, computeGate: gate)
+        var spec = DistributedTrainSpec(
+            mode: .zero2, topology: try makeTopology(runId: runId, peerIds: ["w0", "w1"]), secret: clusterSecret
+        )
+        (spec.adapterRank, spec.adapterScale, spec.learningRate, spec.epochs) = (4, 8.0, 1e-3, epochs)
+        let payload = DistributedOrchestratorPayload(
+            initialParameters: params, shapes: shapes, clientBatches: ["w0": shard0, "w1": shard1]
+        )
+        return try DistributedAdapterOrchestrator(
+            spec: spec, transport: LoopbackClusterTransport(nodes: [n0, n1]), payload: payload, umaOracle: umaOracle
+        )
+    }
 }
 
 @Suite("Distributed ZeRO-2 & DiLoCo Cluster Training")
@@ -99,7 +160,12 @@ struct DistributedTrainingOrchestrationTests {
         (spec.adapterRank, spec.adapterScale, spec.learningRate, spec.epochs, spec.outputDirectory) = (4, 8.0, 1e-3, 3, outDir)
 
         let payload = DistributedOrchestratorPayload(initialParameters: initParams, shapes: initShapes, clientBatches: ["w0": shard0, "w1": shard1])
-        let orch = try DistributedAdapterOrchestrator(spec: spec, transport: LoopbackClusterTransport(nodes: [n0, n1]), payload: payload)
+        let orch = try DistributedAdapterOrchestrator(
+            spec: spec,
+            transport: LoopbackClusterTransport(nodes: [n0, n1]),
+            payload: payload,
+            umaOracle: DistributedTestFixtures.controlledUMAOracle(shapes: initShapes)
+        )
         let report = try await orch.run()
         #expect(report.roundsCompleted == 3)
 
@@ -113,6 +179,66 @@ struct DistributedTrainingOrchestrationTests {
             for i in expectedVals.indices { maxDiff = max(maxDiff, abs(got[i] - expectedVals[i])) }
         }
         #expect(maxDiff < 1e-4)
+    }
+
+    @Test("ZeRO-2 escalates repeated swap activity across three steps and aborts with persistent_swap_thrashing")
+    func zero2RepeatedSwapEscalationAbortsWithPersistentThrashing() async throws {
+        let proto = try DistributedTestFixtures.prepareTinyAdapterModel(.qwen3Small, rank: 4)
+        let thrashingOracle = DistributedTestFixtures.controlledUMAOracle(
+            shapes: proto.shapes,
+            swapoutsSequence: [10, 11, 12, 13]
+        )
+        let orch = try await DistributedTestFixtures.makeZeRO2Orchestrator(
+            runId: "zero2-swap-thrashing",
+            params: proto.params,
+            shapes: proto.shapes,
+            epochs: 3,
+            umaOracle: thrashingOracle
+        )
+        await #expect(
+            throws: ClusterError.invalidTopology("zero-swap watchdog aborted unfair timing at step 2: persistent_swap_thrashing")
+        ) {
+            _ = try await orch.run()
+        }
+    }
+
+    @Test("ZeRO-2 enforces latched abort across quiet telemetry while default orchestrator keeps live MachVMSampler active")
+    func zero2LatchedAbortAndLiveDefaultWatchdog() async throws {
+        let proto = try DistributedTestFixtures.prepareTinyAdapterModel(.qwen3Small, rank: 4)
+        var latchedOracle = DistributedTestFixtures.controlledUMAOracle(
+            shapes: proto.shapes,
+            swapoutsSequence: [10, 10 + 16_384]
+        )
+        let startedAt = latchedOracle.beginStep()
+        let spikeAlert = latchedOracle.endStep(startedAt: startedAt, tokens: 8)
+        #expect(spikeAlert?.remediation == .abortUnfairTiming)
+        #expect(spikeAlert?.reason == "swap_abort_threshold_exceeded")
+        #expect(latchedOracle.reducer.watchdog.hasAborted)
+
+        let latchedOrch = try await DistributedTestFixtures.makeZeRO2Orchestrator(
+            runId: "zero2-latched-abort",
+            params: proto.params,
+            shapes: proto.shapes,
+            epochs: 2,
+            umaOracle: latchedOracle
+        )
+        await #expect(
+            throws: ClusterError.invalidTopology("zero-swap watchdog aborted unfair timing at step 0: abort_latched")
+        ) {
+            _ = try await latchedOrch.run()
+        }
+
+        let defaultOrch = try await DistributedTestFixtures.makeZeRO2Orchestrator(
+            runId: "zero2-live-default-watchdog",
+            params: proto.params,
+            shapes: proto.shapes,
+            epochs: 1
+        )
+        var liveHook = await defaultOrch.umaOracleHook(for: proto.shapes)
+        _ = liveHook.beginStep()
+        let baseline = try #require(liveHook.reducer.watchdog.baseline)
+        #expect(baseline.pageSizeBytes >= 4096)
+        #expect(baseline.physFootprintBytes > 0)
     }
 
     @Test("DiLoCo H=8 with EF21 PowerSGD achieves >4x compression on adapter tensors and reduces loss")
@@ -186,7 +312,12 @@ struct DistributedResilienceAndHTTPTests {
         spec.learningRate = 1e-3
 
         let payload = DistributedOrchestratorPayload(initialParameters: initParams, shapes: initShapes, clientBatches: ["p0": shard0, "p1": shard1])
-        let orch = try DistributedAdapterOrchestrator(spec: spec, transport: LoopbackClusterTransport(nodes: [n0, n1]), payload: payload)
+        let orch = try DistributedAdapterOrchestrator(
+            spec: spec,
+            transport: LoopbackClusterTransport(nodes: [n0, n1]),
+            payload: payload,
+            umaOracle: DistributedTestFixtures.controlledUMAOracle(shapes: initShapes)
+        )
         let report = try await orch.run()
         #expect(report.roundsCompleted == 3)
         #expect(report.evictedPeerIds == ["p1"])

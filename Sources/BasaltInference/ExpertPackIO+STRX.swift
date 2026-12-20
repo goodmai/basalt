@@ -137,11 +137,12 @@ extension ExpertPackWriter {
               let expectedBytes = header.expectedFileBytes else {
             return .skippedNoExperts
         }
-        let available = availableVolumeCapacity(at: outputURL.deletingLastPathComponent())
-        let (required, ov) = expectedBytes.addingReportingOverflow(freeDiskMarginBytes)
-        let needed = ov ? Int64.max : required
-        if available < needed {
-            return .skippedInsufficientDisk(requiredBytes: needed, availableBytes: available)
+        if let skipped = diskSpaceGuard(
+            expectedBytes: expectedBytes,
+            freeDiskMarginBytes: freeDiskMarginBytes,
+            availableBytes: availableCapacity(at: outputURL.deletingLastPathComponent())
+        ) {
+            return skipped
         }
         var fds = UniqueArray<OwnedFileDescriptor>()
         fds.reserveCapacity(shards.count)
@@ -175,11 +176,6 @@ extension ExpertPackWriter {
             throw BasaltError.inferenceError("expert pack: atomic rename failed (\(errno))")
         }
         return .written(url: outputURL, bytes: expectedBytes, layers: groups.count, expertsPerLayer: header.expertsPerLayer)
-    }
-
-    private static func availableVolumeCapacity(at url: URL) -> Int64 {
-        (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
-            .volumeAvailableCapacityForImportantUsage ?? .max
     }
 }
 

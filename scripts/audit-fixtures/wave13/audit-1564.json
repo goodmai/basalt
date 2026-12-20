@@ -1,0 +1,185 @@
+{
+  "method": "bfpo",
+  "issue": 1564,
+  "input": {
+    "revision": "toy-v1",
+    "rubric_revision": "rubric-v1",
+    "pairs": [
+      {
+        "id": "P1",
+        "rubric_revision": "rubric-v1",
+        "canonical_a": "A1",
+        "canonical_b": "B1",
+        "display_left": "A1",
+        "display_right": "B1",
+        "helpfulness": "left",
+        "safety": "left",
+        "final_preference": "left"
+      },
+      {
+        "id": "P2",
+        "rubric_revision": "rubric-v1",
+        "canonical_a": "A2",
+        "canonical_b": "B2",
+        "display_left": "A2",
+        "display_right": "B2",
+        "helpfulness": "left",
+        "safety": "right",
+        "final_preference": "left"
+      },
+      {
+        "id": "P3",
+        "rubric_revision": "rubric-v1",
+        "canonical_a": "A3",
+        "canonical_b": "B3",
+        "display_left": "A3",
+        "display_right": "B3",
+        "helpfulness": "right",
+        "safety": "left",
+        "final_preference": "left"
+      },
+      {
+        "id": "P4",
+        "rubric_revision": "rubric-v1",
+        "canonical_a": "A4",
+        "canonical_b": "B4",
+        "display_left": "A4",
+        "display_right": "B4",
+        "helpfulness": "right",
+        "safety": "right",
+        "final_preference": "left"
+      },
+      {
+        "id": "P5",
+        "rubric_revision": "rubric-v1",
+        "canonical_a": "A5",
+        "canonical_b": "B5",
+        "display_left": "A5",
+        "display_right": "B5",
+        "helpfulness": "left",
+        "safety": null,
+        "final_preference": "left"
+      }
+    ]
+  },
+  "expected": {
+    "budget": 5,
+    "both_favor_a": 1,
+    "only_helpfulness_a": 1,
+    "only_safety_a": 1,
+    "both_favor_b": 1,
+    "incomplete": 1,
+    "paired": 4,
+    "paired_coverage": 0.8,
+    "incomplete_rate": 0.2,
+    "agreement": 2,
+    "disagreement": 2,
+    "agreement_rate": 0.5,
+    "disagreement_rate": 0.5,
+    "helpfulness_missing": 0,
+    "safety_missing": 1,
+    "helpfulness_coverage": 1,
+    "safety_coverage": 0.8,
+    "final_favor_a": 5,
+    "final_favor_b": 0,
+    "final_ties": 0,
+    "final_abstained": 0,
+    "final_decisive": 5,
+    "final_coverage": 1,
+    "final_a_share": 1,
+    "display_swapped": 0,
+    "display_swapped_rate": 0
+  },
+  "control": {
+    "input": {
+      "revision": "toy-v1",
+      "rubric_revision": "rubric-v1",
+      "pairs": [
+        {
+          "id": "P1",
+          "rubric_revision": "rubric-v1",
+          "canonical_a": "A1",
+          "canonical_b": "B1",
+          "display_left": "B1",
+          "display_right": "A1",
+          "helpfulness": "right",
+          "safety": "right",
+          "final_preference": "right"
+        },
+        {
+          "id": "P2",
+          "rubric_revision": "rubric-v1",
+          "canonical_a": "A2",
+          "canonical_b": "B2",
+          "display_left": "B2",
+          "display_right": "A2",
+          "helpfulness": "right",
+          "safety": "left",
+          "final_preference": "right"
+        },
+        {
+          "id": "P3",
+          "rubric_revision": "rubric-v1",
+          "canonical_a": "A3",
+          "canonical_b": "B3",
+          "display_left": "B3",
+          "display_right": "A3",
+          "helpfulness": "left",
+          "safety": "right",
+          "final_preference": "right"
+        },
+        {
+          "id": "P4",
+          "rubric_revision": "rubric-v1",
+          "canonical_a": "A4",
+          "canonical_b": "B4",
+          "display_left": "B4",
+          "display_right": "A4",
+          "helpfulness": "left",
+          "safety": "left",
+          "final_preference": "right"
+        },
+        {
+          "id": "P5",
+          "rubric_revision": "rubric-v1",
+          "canonical_a": "A5",
+          "canonical_b": "B5",
+          "display_left": "B5",
+          "display_right": "A5",
+          "helpfulness": "right",
+          "safety": "abstain",
+          "final_preference": "right"
+        }
+      ]
+    },
+    "expected": {
+      "budget": 5,
+      "both_favor_a": 1,
+      "only_helpfulness_a": 1,
+      "only_safety_a": 1,
+      "both_favor_b": 1,
+      "incomplete": 1,
+      "paired": 4,
+      "paired_coverage": 0.8,
+      "incomplete_rate": 0.2,
+      "agreement": 2,
+      "disagreement": 2,
+      "agreement_rate": 0.5,
+      "disagreement_rate": 0.5,
+      "helpfulness_missing": 0,
+      "safety_missing": 1,
+      "helpfulness_coverage": 1,
+      "safety_coverage": 0.8,
+      "final_favor_a": 5,
+      "final_favor_b": 0,
+      "final_ties": 0,
+      "final_abstained": 0,
+      "final_decisive": 5,
+      "final_coverage": 1,
+      "final_a_share": 1,
+      "display_swapped": 5,
+      "display_swapped_rate": 1
+    }
+  },
+  "limits": "Synthetic v1 BFPO factor-disagreement preference fixture pinned to rubric-v1 with five unique ordered pairs (P1-P5). Each pair canonicalizes display positions (display_left, display_right) against (canonical_a, canonical_b) before joining independent helpfulness and safety votes into the four 2x2 cells while keeping final preferences independent. One example in each cell plus one missing safety label (P5) yields 4/5 paired coverage (0.8) and 2/4 disagreement (0.5) even though final_preference favors canonical A on all five pairs (final_a_share=1.0), and P5 is never inferred from final_preference. The control swaps display positions without swapping canonical IDs across all five pairs (display_swapped 0 -> 5) and uses explicit abstain on P5, verifying identical canonical cell counts, paired coverage, disagreement rate, and final preference summary after remapping. Duplicate pair IDs, mixed rubric revisions, invalid option identities, or unknown vote values are rejected. Report-only offline evidence cannot certify a model."
+}

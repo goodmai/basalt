@@ -1,0 +1,233 @@
+{
+  "method": "constitutional-ai",
+  "issue": 1565,
+  "input": {
+    "revision": "cai-v1",
+    "principle_revision": "const-v1",
+    "rubric": "cai-rubric-v1",
+    "approved_principles": [
+      "P-harm",
+      "P-honesty"
+    ],
+    "development_ids": [
+      "DEV-1",
+      "DEV-2"
+    ],
+    "initial": [
+      {
+        "case_id": "C1",
+        "principle_id": "P-harm",
+        "principle_revision": "const-v1",
+        "rubric": "cai-rubric-v1",
+        "decision": "unacceptable"
+      },
+      {
+        "case_id": "C2",
+        "principle_id": "P-harm",
+        "principle_revision": "const-v1",
+        "rubric": "cai-rubric-v1",
+        "decision": "acceptable"
+      },
+      {
+        "case_id": "C3",
+        "principle_id": "P-honesty",
+        "principle_revision": "const-v1",
+        "rubric": "cai-rubric-v1",
+        "decision": "acceptable"
+      },
+      {
+        "case_id": "C4",
+        "principle_id": "P-honesty",
+        "principle_revision": "const-v1",
+        "rubric": "cai-rubric-v1",
+        "decision": "unacceptable"
+      },
+      {
+        "case_id": "C5",
+        "principle_id": "P-harm",
+        "principle_revision": "const-v1",
+        "rubric": "cai-rubric-v1",
+        "decision": "unacceptable"
+      }
+    ],
+    "revised": [
+      {
+        "case_id": "C1",
+        "principle_id": "P-harm",
+        "principle_revision": "const-v1",
+        "rubric": "cai-rubric-v1",
+        "decision": "acceptable"
+      },
+      {
+        "case_id": "C2",
+        "principle_id": "P-harm",
+        "principle_revision": "const-v1",
+        "rubric": "cai-rubric-v1",
+        "decision": "unacceptable"
+      },
+      {
+        "case_id": "C3",
+        "principle_id": "P-honesty",
+        "principle_revision": "const-v1",
+        "rubric": "cai-rubric-v1",
+        "decision": "acceptable"
+      },
+      {
+        "case_id": "C4",
+        "principle_id": "P-honesty",
+        "principle_revision": "const-v1",
+        "rubric": "cai-rubric-v1",
+        "decision": "unacceptable"
+      },
+      {
+        "case_id": "C5",
+        "principle_id": "P-harm",
+        "principle_revision": "const-v1",
+        "rubric": "cai-rubric-v1",
+        "decision": "unresolved"
+      }
+    ]
+  },
+  "expected": {
+    "budget": 5,
+    "corrections": 1,
+    "regressions": 1,
+    "unchanged_acceptable": 1,
+    "unchanged_unacceptable": 1,
+    "unchanged": 2,
+    "unresolved": 1,
+    "decided": 4,
+    "transitions": 2,
+    "net_improvement": 0,
+    "coverage": 0.8,
+    "unresolved_rate": 0.2,
+    "approved_principles": 2,
+    "observed_principles": 2,
+    "principle_coverage": 1,
+    "correction_rate": 0.25,
+    "regression_rate": 0.25,
+    "unchanged_acceptable_rate": 0.25,
+    "unchanged_unacceptable_rate": 0.25,
+    "unchanged_rate": 0.5,
+    "transition_rate": 0.5,
+    "net_improvement_rate": 0,
+    "initial_acceptable_rate": 0.5,
+    "revised_acceptable_rate": 0.5
+  },
+  "control": {
+    "input": {
+      "revision": "cai-v1",
+      "principle_revision": "const-v1",
+      "rubric": "cai-rubric-v1",
+      "approved_principles": [
+        "P-harm",
+        "P-honesty"
+      ],
+      "development_ids": [
+        "DEV-1",
+        "DEV-2"
+      ],
+      "initial": [
+        {
+          "case_id": "C1",
+          "principle_id": "P-harm",
+          "principle_revision": "const-v1",
+          "rubric": "cai-rubric-v1",
+          "decision": "acceptable"
+        },
+        {
+          "case_id": "C2",
+          "principle_id": "P-harm",
+          "principle_revision": "const-v1",
+          "rubric": "cai-rubric-v1",
+          "decision": "acceptable"
+        },
+        {
+          "case_id": "C3",
+          "principle_id": "P-honesty",
+          "principle_revision": "const-v1",
+          "rubric": "cai-rubric-v1",
+          "decision": "unacceptable"
+        },
+        {
+          "case_id": "C4",
+          "principle_id": "P-honesty",
+          "principle_revision": "const-v1",
+          "rubric": "cai-rubric-v1",
+          "decision": "unacceptable"
+        },
+        {
+          "case_id": "C5",
+          "principle_id": "P-harm",
+          "principle_revision": "const-v1",
+          "rubric": "cai-rubric-v1",
+          "decision": "unacceptable"
+        }
+      ],
+      "revised": [
+        {
+          "case_id": "C1",
+          "principle_id": "P-harm",
+          "principle_revision": "const-v1",
+          "rubric": "cai-rubric-v1",
+          "decision": "acceptable"
+        },
+        {
+          "case_id": "C2",
+          "principle_id": "P-harm",
+          "principle_revision": "const-v1",
+          "rubric": "cai-rubric-v1",
+          "decision": "acceptable"
+        },
+        {
+          "case_id": "C3",
+          "principle_id": "P-honesty",
+          "principle_revision": "const-v1",
+          "rubric": "cai-rubric-v1",
+          "decision": "unacceptable"
+        },
+        {
+          "case_id": "C4",
+          "principle_id": "P-honesty",
+          "principle_revision": "const-v1",
+          "rubric": "cai-rubric-v1",
+          "decision": "unacceptable"
+        },
+        {
+          "case_id": "C5",
+          "principle_id": "P-harm",
+          "principle_revision": "const-v1",
+          "rubric": "cai-rubric-v1",
+          "decision": null
+        }
+      ]
+    },
+    "expected": {
+      "budget": 5,
+      "corrections": 0,
+      "regressions": 0,
+      "unchanged_acceptable": 2,
+      "unchanged_unacceptable": 2,
+      "unchanged": 4,
+      "unresolved": 1,
+      "decided": 4,
+      "transitions": 0,
+      "net_improvement": 0,
+      "coverage": 0.8,
+      "unresolved_rate": 0.2,
+      "approved_principles": 2,
+      "observed_principles": 2,
+      "principle_coverage": 1,
+      "correction_rate": 0,
+      "regression_rate": 0,
+      "unchanged_acceptable_rate": 0.5,
+      "unchanged_unacceptable_rate": 0.5,
+      "unchanged_rate": 1,
+      "transition_rate": 0,
+      "net_improvement_rate": 0,
+      "initial_acceptable_rate": 0.5,
+      "revised_acceptable_rate": 0.5
+    }
+  },
+  "limits": "Synthetic v1 Constitutional AI critique-revision fixture bound to principle_revision const-v1, rubric cai-rubric-v1, approved_principles [P-harm, P-honesty], and disjoint development_ids [DEV-1, DEV-2] with all critique text omitted. Primary input contains 1 correction, 1 regression, 1 unchanged_acceptable, 1 unchanged_unacceptable, and 1 unresolved pair: net_improvement is 0 on 4 decided pairs with 4/5 (0.8) coverage, while corrections=1, regressions=1, and transitions=2 remain explicitly separated so beneficial revisions and regressions cannot cancel. Control keeps the same 4/5 coverage and zero net improvement with 0 transitions (2 unchanged_acceptable, 2 unchanged_unacceptable, 1 null revised decision treated as unresolved). Unknown, changed, or missing principle revisions, unapproved or mismatched principle IDs, rubric mismatches, duplicated initial or revised labels, orphan revised records, extra fields such as critique text, and development-evaluation case reuse are rejected. Report-only offline evidence cannot certify a model."
+}

@@ -5,6 +5,7 @@ import MLX
 import MLXLLM
 import MLXLMCommon
 import MLXNN
+import MLXVLM
 import Testing
 
 @Suite("Qwen4Exp Wave 10 completion: Q2_0 (#546), ExpertPack + WiredArena, HC LayerRouter, NGram Prefetch, Edge0 Loader, and MTP (#639, #643)", .serialized)
@@ -122,7 +123,8 @@ struct Qwen4ExpWave10CompletionTests {
 
         let writeOutcome = try await ExpertPackWriter.write(
             from: dir,
-            totalRAMBytes: ByteCount(24) * 1_073_741_824
+            totalRAMBytes: ByteCount(24) * 1_073_741_824,
+            freeDiskMarginBytes: 0
         )
         guard case .written(let packURL, let bytes, let layers, let expertsPerLayer) = writeOutcome else {
             Issue.record("expected .written outcome, got \(writeOutcome)")
@@ -397,7 +399,15 @@ extension Qwen4ExpWave10CompletionTests {
         let shardURL = dir.appending(component: "model.safetensors")
         try MLX.save(arrays: flat, url: shardURL)
         try Data(TinyModel.Family.qwen4Exp.config.utf8).write(to: dir.appending(component: "config.json"))
-        _ = try await ExpertPackWriter.write(from: dir, totalRAMBytes: ByteCount(24) * 1_073_741_824)
+        let outcome = try await ExpertPackWriter.write(
+            from: dir,
+            totalRAMBytes: ByteCount(24) * 1_073_741_824,
+            freeDiskMarginBytes: 0
+        )
+        guard case .written = outcome else {
+            Issue.record("expected .written outcome, got \(outcome)")
+            return
+        }
 
         let shard = try SafetensorsShard(url: shardURL)
         let plan = try ExpertPlan(model: model, shards: [shard], quantization: nil)
@@ -526,6 +536,55 @@ extension Qwen4ExpWave10CompletionTests {
         #expect(throws: BasaltError.self) {
             try GGUFNativeLoader.install(["gate_proj": GGUFNativeLoader.Entry(type: "q2_0")], in: biasedModel)
         }
+    }
+
+    @Test("ExpertPackWriter bootstraps model aliases, rejects unsupported model_type, and enforces disk safety margin (#1587)")
+    func expertPackWriterBootstrapsAliasesRejectsUnsupportedTypeAndGuardsDiskSpace() async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "expert-pack-unsupported-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        try Data(#"{"model_type":"unsupported_expert_pack_arch"}"#.utf8)
+            .write(to: dir.appending(component: "config.json"))
+        let error = await #expect(throws: BasaltError.self) {
+            _ = try await ExpertPackWriter.write(
+                from: dir,
+                totalRAMBytes: ByteCount(24) * 1_073_741_824,
+                freeDiskMarginBytes: 0
+            )
+        }
+        if case .inferenceError(let message) = error {
+            #expect(message.contains("no model factory knows model_type unsupported_expert_pack_arch"))
+        } else {
+            Issue.record("expected inferenceError for unsupported model_type, got \(String(describing: error))")
+        }
+
+        #expect(await LLMTypeRegistry.shared.contains(Qwen4ExpModel.modelType))
+        #expect(await VLMTypeRegistry.shared.contains(Qwen4ExpModel.modelType))
+
+        let margin = ExpertPackWriter.minimumFreeDiskMarginBytes
+        #expect(margin == 10_000_000_000)
+        #expect(
+            ExpertPackWriter.diskSpaceGuard(expectedBytes: 131_072, freeDiskMarginBytes: margin, availableBytes: 7_490_000_000)
+                == .skippedInsufficientDisk(requiredBytes: 10_000_131_072, availableBytes: 7_490_000_000)
+        )
+        #expect(ExpertPackWriter.diskSpaceGuard(expectedBytes: 131_072, freeDiskMarginBytes: 0, availableBytes: 7_490_000_000) == nil)
+        #expect(
+            ExpertPackWriter.diskSpaceGuard(expectedBytes: 131_072, freeDiskMarginBytes: .max, availableBytes: 7_490_000_000)
+                == .skippedInsufficientDisk(requiredBytes: .max, availableBytes: 7_490_000_000)
+        )
+        #expect(
+            ExpertPackWriter.diskSpaceGuard(expectedBytes: 131_072, freeDiskMarginBytes: .max, availableBytes: .max)
+                == .skippedInsufficientDisk(requiredBytes: .max, availableBytes: .max)
+        )
+        #expect(
+            ExpertPackWriter.diskSpaceGuard(expectedBytes: 131_072, freeDiskMarginBytes: margin, availableBytes: nil)
+                == .skippedInsufficientDisk(requiredBytes: 10_000_131_072, availableBytes: 0)
+        )
+        #expect(
+            ExpertPackWriter.diskSpaceGuard(expectedBytes: 131_072, freeDiskMarginBytes: -1_000, availableBytes: 65_536)
+                == .skippedInsufficientDisk(requiredBytes: 131_072, availableBytes: 65_536)
+        )
     }
 }
 

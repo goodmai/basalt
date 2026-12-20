@@ -133,6 +133,7 @@ package enum AuditRecords {
         if let guardrail = GuardrailMethod(rawValue: method) { return try guardrail.summarize(row) }
         if let evaluation = EvaluationAuditMethod(rawValue: method) { return try evaluation.summarize(row) }
         if let boundary = BoundaryAlignmentAuditMethod(rawValue: method) { return try boundary.summarize(row) }
+        if let fineTuning = FineTuningAuditMethod(rawValue: method) { return try fineTuning.summarize(row) }
         guard let name = EvidenceMethod(rawValue: method) else { throw AuditInputError.invalid }
         return try summarize(name, row)
     }

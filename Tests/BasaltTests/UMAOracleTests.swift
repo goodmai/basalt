@@ -421,4 +421,28 @@ struct UMAOracleWave13RegressionTests {
         #expect(UMAOracleTrainingHook.batchTokens(rows: rows, stepIndex: 0, batchSize: 8, gradAccumSteps: 1) == 7)
         #expect(UMAOracleTrainingHook.batchTokens(rows: rows, stepIndex: 0, batchSize: 8, gradAccumSteps: 3) == 21)
     }
+
+    @Test("ZeroSwapWatchdog escalates three consecutive small swaps to persistent_swap_thrashing and latches abort")
+    func repeatedSmallSwapsEscalateToPersistentThrashingAndLatch() {
+        var watchdog = ZeroSwapWatchdog(
+            warnSwapBytes: 1,
+            escalateSwapBytes: 64 * 1024 * 1024,
+            abortSwapBytes: 256 * 1024 * 1024,
+            maxCompressedSurgeBytes: 512 * 1024 * 1024
+        )
+        let base = watchdog.observe(MachVMSnapshot(swapouts: 10, pageSizeBytes: 16_384), atTimestampSeconds: 1.0)
+        #expect(base.isBaseline && base.remediation == nil)
+
+        let first = watchdog.observe(MachVMSnapshot(swapouts: 11, pageSizeBytes: 16_384), atTimestampSeconds: 2.0)
+        #expect(first.remediation == .halveMicroBatch && first.reason == "swap_detected" && !watchdog.hasAborted)
+
+        let second = watchdog.observe(MachVMSnapshot(swapouts: 12, pageSizeBytes: 16_384), atTimestampSeconds: 3.0)
+        #expect(second.remediation == .doubleGradAccum && second.reason == "swap_escalate_threshold_exceeded" && !watchdog.hasAborted)
+
+        let third = watchdog.observe(MachVMSnapshot(swapouts: 13, pageSizeBytes: 16_384), atTimestampSeconds: 4.0)
+        #expect(third.remediation == .abortUnfairTiming && third.reason == "persistent_swap_thrashing" && watchdog.hasAborted)
+
+        let quietAfterAbort = watchdog.observe(MachVMSnapshot(swapouts: 13, pageSizeBytes: 16_384), atTimestampSeconds: 5.0)
+        #expect(quietAfterAbort.remediation == .abortUnfairTiming && quietAfterAbort.reason == "abort_latched")
+    }
 }

@@ -83,9 +83,24 @@ public enum PosixIO {
         String(cString: strerror(code))
     }
 
+    public static func fileStatus(path: String) -> Darwin.stat? {
+        var info = Darwin.stat()
+        return Darwin.fstatat(AT_FDCWD, path, &info, 0) == 0 ? info : nil
+    }
+
     public static func lstat(path: String) -> Darwin.stat? {
         var info = Darwin.stat()
         return Darwin.lstat(path, &info) == 0 ? info : nil
+    }
+
+    public static func isRegularFile(path: String) -> Bool {
+        guard let info = fileStatus(path: path) else { return false }
+        return (info.st_mode & S_IFMT) == S_IFREG
+    }
+
+    public static func isDirectory(path: String) -> Bool {
+        guard let info = fileStatus(path: path) else { return false }
+        return (info.st_mode & S_IFMT) == S_IFDIR
     }
 
     public static func isSymlink(path: String) -> Bool {

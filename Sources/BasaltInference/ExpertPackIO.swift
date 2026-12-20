@@ -27,6 +27,7 @@ public enum ExpertPackWriter {
         if skipAt96GBPlus, totalRAMBytes >= ExpertArenaPlanner.tier96GB {
             return .skippedHighRAM(ramBytes: totalRAMBytes)
         }
+        await MLXInferenceEngine.registerAliases()
         let configuration = try Data(contentsOf: directory.appending(component: "config.json"))
         let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: configuration)
         var model: (any LanguageModel)?
@@ -71,11 +72,12 @@ public enum ExpertPackWriter {
             )
         }
         let parentDir = outputURL.deletingLastPathComponent()
-        let available = availableCapacity(at: parentDir)
-        let (required, ov) = expectedBytes.addingReportingOverflow(freeDiskMarginBytes)
-        let needed = ov ? Int64.max : required
-        if available < needed {
-            return .skippedInsufficientDisk(requiredBytes: needed, availableBytes: available)
+        if let skipped = diskSpaceGuard(
+            expectedBytes: expectedBytes,
+            freeDiskMarginBytes: freeDiskMarginBytes,
+            availableBytes: availableCapacity(at: parentDir)
+        ) {
+            return skipped
         }
         var fds = UniqueArray<OwnedFileDescriptor>()
         fds.reserveCapacity(shards.count)
@@ -97,11 +99,6 @@ public enum ExpertPackWriter {
             fds: &fds
         )
         return .written(url: outputURL, bytes: expectedBytes, layers: groups.count, expertsPerLayer: expertsPerLayer)
-    }
-
-    private static func availableCapacity(at url: URL) -> Int64 {
-        (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
-            .volumeAvailableCapacityForImportantUsage ?? .max
     }
 
     private static func buildHeader(
@@ -167,6 +164,29 @@ public enum ExpertPackWriter {
             if let b = lay.biases { entries.append((bKind, modIdx, b)) }
         }
         return entries
+    }
+}
+
+extension ExpertPackWriter {
+    static func availableCapacity(at url: URL) -> Int64? {
+        (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+            .volumeAvailableCapacityForImportantUsage
+    }
+
+    static func diskSpaceGuard(
+        expectedBytes: Int64,
+        freeDiskMarginBytes: Int64,
+        availableBytes: Int64?
+    ) -> ExpertPackWriteOutcome? {
+        let margin = max(0, freeDiskMarginBytes)
+        let (required, ov) = expectedBytes.addingReportingOverflow(margin)
+        let needed = ov ? Int64.max : required
+        guard let availableBytes else {
+            return .skippedInsufficientDisk(requiredBytes: needed, availableBytes: 0)
+        }
+        return (ov || availableBytes < needed)
+            ? .skippedInsufficientDisk(requiredBytes: needed, availableBytes: availableBytes)
+            : nil
     }
 
     private static func writePackFile(

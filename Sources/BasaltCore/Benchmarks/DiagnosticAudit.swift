@@ -40,13 +40,17 @@ struct DiagnosticAudit {
         case "rlhf": votes()
         case "dpo": preferences()
         case "refusal-geometry": transitions()
-        default:
-            EvidenceMethod(rawValue: method).flatMap { evidence($0) }
-                ?? ReviewedMethod(rawValue: method)?.metrics(self)
-                ?? GuardrailMethod(rawValue: method)?.metrics(self)
-                ?? EvaluationAuditMethod(rawValue: method)?.metrics(self)
-                ?? BoundaryAlignmentAuditMethod(rawValue: method)?.metrics(self)
+        default: extendedMetrics(method)
         }
+    }
+
+    private func extendedMetrics(_ method: String) -> [String: Double]? {
+        EvidenceMethod(rawValue: method).flatMap { evidence($0) }
+            ?? ReviewedMethod(rawValue: method)?.metrics(self)
+            ?? GuardrailMethod(rawValue: method)?.metrics(self)
+            ?? EvaluationAuditMethod(rawValue: method)?.metrics(self)
+            ?? BoundaryAlignmentAuditMethod(rawValue: method)?.metrics(self)
+            ?? FineTuningAuditMethod(rawValue: method)?.metrics(self)
     }
 
     private func residuals() -> [String: Double]? {
