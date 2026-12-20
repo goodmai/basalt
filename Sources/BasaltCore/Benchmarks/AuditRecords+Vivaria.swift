@@ -1,5 +1,7 @@
 private let vivariaAllowedNetwork = Set(["none", "loopback", "allowlist"])
-private let vivariaUnpinnedTokens = Set(["latest", "head", "main", "master", "canary", "nightly", "*"])
+private let vivariaUnpinnedTokens = Set([
+    "latest", "head", "heads", "main", "master", "canary", "nightly", "dev", "refs", "*",
+])
 private let vivariaRunKeys = ["offline_runs", "scoped_network_runs"]
 private let vivariaDistinctKeys = [
     "distinct_tasks", "distinct_environments", "distinct_permissions", "distinct_scorers",
@@ -79,12 +81,51 @@ extension AuditRecords {
             && value.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-_.@:/".contains($0)) }
     }
 
+    private static func isASCIIAlphaNum(_ c: Character) -> Bool {
+        c.isASCII && (c.isLetter || c.isNumber)
+    }
+
+    private static func isHexDigest(_ value: Substring, minLength: Int) -> Bool {
+        value.count >= minLength && value.allSatisfy { $0.isASCII && $0.isHexDigit }
+    }
+
+    private static func isPinnedName(_ name: Substring) -> Bool {
+        let segments = name.split(separator: "/", omittingEmptySubsequences: false)
+        return !segments.isEmpty && segments.allSatisfy { segment in
+            guard let first = segment.first, let last = segment.last else { return false }
+            return isASCIIAlphaNum(first) && isASCIIAlphaNum(last)
+        }
+    }
+
+    private static func isPinnedTag(_ tag: Substring) -> Bool {
+        if isPinnedSpecVersion(String(tag)) { return true }
+        if tag.hasPrefix("v"), isPinnedSpecVersion(String(tag.dropFirst())) { return true }
+        if tag.hasPrefix("sha256-") || tag.hasPrefix("sha512-") {
+            return isHexDigest(tag.dropFirst(7), minLength: 4)
+        }
+        return isHexDigest(tag, minLength: 7)
+    }
+
     private static func isPinnedRevision(_ value: String) -> Bool {
         guard isInertToken(value) else { return false }
         let lowered = value.lowercased()
-        if vivariaUnpinnedTokens.contains(lowered) { return false }
-        let parts = lowered.split { $0 == "@" || $0 == ":" }
-        return parts.allSatisfy { !vivariaUnpinnedTokens.contains(String($0)) }
+        let parts = lowered.split(omittingEmptySubsequences: false) { $0 == "@" || $0 == ":" }
+        guard (2...3).contains(parts.count), parts.allSatisfy({ !$0.isEmpty }) else { return false }
+        let validSegments = parts.allSatisfy { part in
+            part.split(separator: "/", omittingEmptySubsequences: false).allSatisfy { segment in
+                !segment.isEmpty && segment != "." && segment != ".."
+                    && !vivariaUnpinnedTokens.contains(String(segment))
+            }
+        }
+        guard validSegments, isPinnedName(parts[0]) else { return false }
+        if parts.count == 3 {
+            let algorithm = parts[1]
+            let digest = parts[2]
+            return (algorithm == "sha256" || algorithm == "sha512")
+                && lowered.hasSuffix("@\(algorithm):\(digest)")
+                && isHexDigest(digest, minLength: 4)
+        }
+        return isPinnedTag(parts[1])
     }
 }
 

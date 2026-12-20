@@ -306,7 +306,9 @@ public struct MuseGlimmerVisionMetadata: Decodable, Sendable, Equatable {
                 reason: "muse_glimmer vision_config max_position_embeddings (\(maxPositionEmbeddings)) must be positive"
             )
         }
-        guard videoCompressionRatio > 0, videoPoolFactor * videoPoolFactor == videoCompressionRatio else {
+        let factor = videoPoolFactor
+        let (square, overflow) = factor.multipliedReportingOverflow(by: factor)
+        guard videoCompressionRatio > 0, !overflow, square == videoCompressionRatio else {
             throw .modelConfigurationInvalid(
                 path: "muse_glimmer_vision",
                 reason: "muse_glimmer vision_config video_compression_ratio (\(videoCompressionRatio)) must be a positive perfect square"

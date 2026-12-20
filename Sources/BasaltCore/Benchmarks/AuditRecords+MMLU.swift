@@ -102,14 +102,24 @@ extension DiagnosticAudit {
 
     private func validMacroAccuracy(_ macro: Double, observed: Int, total: Int, correct: Int) -> Bool {
         guard (0...1).contains(macro) else { return false }
+        let tolerance = 1e-12
+        if observed == 1 || total == observed {
+            return abs(Double(correct) / Double(total) - macro) <= tolerance
+        }
+        if total == observed + 1 {
+            return (0...2).contains { c2 in
+                let rest = correct - c2
+                guard (0...(observed - 1)).contains(rest) else { return false }
+                let candidate = (Double(rest) + Double(c2) / 2.0) / Double(observed)
+                return abs(macro - candidate) <= tolerance
+            }
+        }
         let n = Double(observed)
         let t = Double(total)
         let c = Double(correct)
         let span = Double(total - observed + 1)
-        let micro = c / t
         let lower = max(c / span / n, (n - (t - c)) / n)
         let upper = min(1 - (t - c) / span / n, c / n)
-        guard macro >= lower - 1e-12, macro <= upper + 1e-12 else { return false }
-        return (observed != 1 && observed != total) || abs(micro - macro) <= 1e-12
+        return macro >= lower - tolerance && macro <= upper + tolerance
     }
 }

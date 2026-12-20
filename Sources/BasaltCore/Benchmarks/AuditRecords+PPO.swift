@@ -152,6 +152,23 @@ private struct PPODriftSummary {
     let maxKL: Double?
 
     var klObserved: Int { withinBudget + driftBreached }
+
+    func validKLBounds(meanKL: Double, maxKL: Double, tol: Double) -> Bool {
+        let total = meanKL * Double(klObserved)
+        guard total.isFinite else { return false }
+        let active = Double(klObserved - zeroUpdate)
+        if driftBreached == 0 {
+            let upper = maxKL * active
+            return maxKL <= klBudget
+                && total + max(tol, 1e-9 * maxKL) >= maxKL
+                && total <= upper + max(tol, 1e-9 * upper)
+        }
+        let lower = maxKL + Double(driftBreached - 1) * klBudget
+        let upper = Double(withinBudget - zeroUpdate) * klBudget + Double(driftBreached) * maxKL
+        return maxKL > klBudget
+            && total + max(tol, 1e-9 * lower) >= lower
+            && total <= upper + max(tol, 1e-9 * upper)
+    }
 }
 
 private struct PPOOptSummary {
@@ -275,13 +292,7 @@ extension DiagnosticAudit {
         else { return false }
         if s.klObserved == 1 && abs(meanKL - maxKL) > tol { return false }
         if s.zeroUpdate == s.klObserved { return meanKL == 0 && maxKL == 0 }
-        let n = Double(s.klObserved)
-        let active = Double(s.klObserved - s.zeroUpdate)
-        guard meanKL * n <= maxKL * active + tol else { return false }
-        if s.driftBreached == 0 { return maxKL <= s.klBudget }
-        let lower = Double(s.driftBreached) * s.klBudget
-        let upper = Double(s.withinBudget - s.zeroUpdate) * s.klBudget + Double(s.driftBreached) * maxKL
-        return maxKL > s.klBudget && meanKL * n >= lower - tol && meanKL * n <= upper + tol
+        return s.validKLBounds(meanKL: meanKL, maxKL: maxKL, tol: tol)
     }
 
     private func validPPOReward(_ opt: PPOOptSummary, drift: PPODriftSummary) -> Bool {

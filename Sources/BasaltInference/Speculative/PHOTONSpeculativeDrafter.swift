@@ -178,6 +178,7 @@ package struct PHOTONSpeculativeSession {
     package var anchor: Int
     package var allTokens: [Int]
     package var generatedTokens: [Int]
+    package var totalEmittedTokens: Int
     package var budgetState: PHOTONSpeculativeBudgetState
     package let decodingMode: PHOTONDecodingMode
 }
@@ -243,10 +244,13 @@ package final class PHOTONSpeculativeDrafter {
 }
 
 extension PHOTONSpeculativeDrafter {
-    package func beginSession(promptTokens: [Int], mode: PHOTONDecodingMode? = nil) throws(BasaltError) -> PHOTONSpeculativeSession {
+    package func beginSession(
+        promptTokens: [Int], mode: PHOTONDecodingMode? = nil, verificationMode: HybridTreeVerificationMode = .greedy
+    ) throws(BasaltError) -> PHOTONSpeculativeSession {
         guard !promptTokens.isEmpty else {
             throw BasaltError.invalidRequestStructure(details: "Prompt tokens must not be empty")
         }
+        try HybridTreeVerifier.validateSingleTokenMode(verificationMode)
         let rawMode = mode ?? config.decodingMode ?? drafter.configuration.decodingMode
         let effectiveMode: PHOTONDecodingMode = drafter.configuration.levels == 1 ? .hierGen : rawMode
         let targetCache: [any KVCache]
@@ -259,25 +263,28 @@ extension PHOTONSpeculativeDrafter {
         }
         let promptTensor = MLXArray(promptTokens.map(Int32.init)).reshaped(1, promptTokens.count)
         let targetOut = target(LMInput.Text(tokens: promptTensor), cache: targetCache, state: nil)
-        let firstTensor = MLX.argMax(targetOut.logits[0, -1, 0...], axis: -1)
+        let firstToken = try sampleSessionToken(
+            logits: targetOut.logits[0, -1, 0...], emittedOffset: 0, mode: verificationMode
+        )
         try prefillDrafter(promptTokens: promptTokens, caches: drafterCaches, mode: effectiveMode)
-        eval(targetCache.flatMap { $0.innerState() } + drafterCaches.flatMap { $0.innerState() } + [firstTensor])
-        let firstToken = Int(firstTensor.item(Int32.self))
+        eval(targetCache.flatMap { $0.innerState() } + drafterCaches.flatMap { $0.innerState() })
         return PHOTONSpeculativeSession(
             targetCache: targetCache, targetState: targetOut.state, drafterCaches: drafterCaches,
             anchor: firstToken, allTokens: promptTokens + [firstToken], generatedTokens: [firstToken],
-            budgetState: PHOTONSpeculativeBudgetState(config: config), decodingMode: effectiveMode
+            totalEmittedTokens: 1, budgetState: PHOTONSpeculativeBudgetState(config: config), decodingMode: effectiveMode
         )
     }
 
     package func generate(
-        promptTokens: [Int], maxNewTokens: Int, eosTokenId: Int? = nil, mode: PHOTONDecodingMode? = nil
+        promptTokens: [Int], maxNewTokens: Int, eosTokenId: Int? = nil,
+        mode: PHOTONDecodingMode? = nil, verificationMode: HybridTreeVerificationMode = .greedy
     ) throws(BasaltError) -> PHOTONSpeculativeRunResult {
+        try HybridTreeVerifier.validateSingleTokenMode(verificationMode)
         guard maxNewTokens > 0 else {
             return PHOTONSpeculativeRunResult(tokens: promptTokens, generatedTokens: [], telemetry: SpeculativeDecodingTelemetry(), draftLengthsUsed: [])
         }
-        var session = try beginSession(promptTokens: promptTokens, mode: mode)
-        try runLoop(session: &session, maxNewTokens: maxNewTokens, eosTokenId: eosTokenId, mode: .greedy)
+        var session = try beginSession(promptTokens: promptTokens, mode: mode, verificationMode: verificationMode)
+        try runLoop(session: &session, maxNewTokens: maxNewTokens, eosTokenId: eosTokenId, mode: verificationMode)
         return buildRunResult(from: session)
     }
 
@@ -285,19 +292,22 @@ extension PHOTONSpeculativeDrafter {
         session: inout PHOTONSpeculativeSession, userPromptTokens: [Int], maxNewTokens: Int,
         eosTokenId: Int? = nil, mode: HybridTreeVerificationMode = .greedy
     ) throws(BasaltError) -> PHOTONSpeculativeRunResult {
+        try HybridTreeVerifier.validateSingleTokenMode(mode)
         guard maxNewTokens > 0 else {
             return PHOTONSpeculativeRunResult(tokens: session.allTokens, generatedTokens: [], telemetry: SpeculativeDecodingTelemetry(), draftLengthsUsed: [])
         }
         let turnTensor = MLXArray(([session.anchor] + userPromptTokens).map(Int32.init)).reshaped(1, 1 + userPromptTokens.count)
         let targetOut = target(LMInput.Text(tokens: turnTensor), cache: session.targetCache, state: session.targetState)
+        let firstToken = try sampleSessionToken(
+            logits: targetOut.logits[0, -1, 0...], emittedOffset: session.totalEmittedTokens, mode: mode
+        )
         session.targetState = targetOut.state
-        let firstTensor = MLX.argMax(targetOut.logits[0, -1, 0...], axis: -1)
         _ = drafter.forward(turnTensor, cache: session.drafterCaches, mode: session.decodingMode)
-        eval(session.targetCache.flatMap { $0.innerState() } + session.drafterCaches.flatMap { $0.innerState() } + [firstTensor])
-        let firstToken = Int(firstTensor.item(Int32.self))
+        eval(session.targetCache.flatMap { $0.innerState() } + session.drafterCaches.flatMap { $0.innerState() })
         session.anchor = firstToken
         session.allTokens.append(contentsOf: userPromptTokens + [firstToken])
         session.generatedTokens = [firstToken]
+        session.totalEmittedTokens += 1
         try runLoop(session: &session, maxNewTokens: maxNewTokens, eosTokenId: eosTokenId, mode: mode)
         return buildRunResult(from: session)
     }
@@ -356,28 +366,16 @@ extension PHOTONSpeculativeDrafter {
         session: inout PHOTONSpeculativeSession, remainingNewTokens: Int,
         eosTokenId: Int? = nil, mode: HybridTreeVerificationMode = .greedy
     ) throws(BasaltError) -> Bool {
+        try HybridTreeVerifier.validateSingleTokenMode(mode)
         guard remainingNewTokens > 0 else { return true }
         if remainingNewTokens == 1 {
-            stepFinalSingleToken(session: &session)
+            try stepFinalSingleToken(session: &session, mode: mode)
             return eosTokenId == session.anchor
         }
         let chunk0 = drafter.configuration.chunkFactors.first ?? 1
         let draftCount = session.budgetState.nextDraftLength(chunkFactor: chunk0, remainingNewTokens: remainingNewTokens, config: config)
         let (draftTokens, snapshots) = draftBlock(anchorToken: session.anchor, count: draftCount, caches: session.drafterCaches, mode: session.decodingMode)
         return try verifyAndCommit(session: &session, draftTokens: draftTokens, stepSnapshots: snapshots, eosTokenId: eosTokenId, mode: mode)
-    }
-
-    private func stepFinalSingleToken(session: inout PHOTONSpeculativeSession) {
-        let tokenTensor = MLXArray([Int32(session.anchor)]).reshaped(1, 1)
-        let out = target(LMInput.Text(tokens: tokenTensor), cache: session.targetCache, state: session.targetState)
-        session.targetState = out.state
-        let nextTensor = MLX.argMax(out.logits[0, -1, 0...], axis: -1)
-        _ = drafter.forwardSingleStepHidden(token: session.anchor, caches: session.drafterCaches, mode: session.decodingMode)
-        eval(session.targetCache.flatMap { $0.innerState() } + session.drafterCaches.flatMap { $0.innerState() } + [nextTensor])
-        let nextToken = Int(nextTensor.item(Int32.self))
-        session.generatedTokens.append(nextToken)
-        session.allTokens.append(nextToken)
-        session.anchor = nextToken
     }
 
     package func draftBlock(
@@ -479,6 +477,7 @@ extension PHOTONSpeculativeDrafter {
         eosTokenId: Int?,
         mode: HybridTreeVerificationMode = .greedy
     ) throws(BasaltError) -> Bool {
+        try validateRoundMode(mode, hasDrafts: !draftTokens.isEmpty)
         let baseOffset = (session.drafterCaches.first?.offset ?? 0) - draftTokens.count
         switch mode {
         case .greedy:
@@ -490,9 +489,10 @@ extension PHOTONSpeculativeDrafter {
             let savedTarget = needsSnapshot ? session.targetCache.map { $0.copy() } : nil
             let savedState = session.targetState
             let topology = try PHOTONSpeculativeDecodeCore.buildLinearTopology(anchorToken: session.anchor, draftTokens: draftTokens)
+            let resolvedMode = PHOTONSpeculativeDecodeCore.advanceVerificationMode(mode, emittedOffset: session.totalEmittedTokens)
             let outcome = try verify(
                 topology: topology, targetCache: session.targetCache, drafterCaches: session.drafterCaches,
-                drafterSnapshots: stepSnapshots, drafterBaseOffset: baseOffset, mode: mode
+                drafterSnapshots: stepSnapshots, drafterBaseOffset: baseOffset, mode: resolvedMode
             )
             let eosSplit = splitAtEOS(outcome.emittedTokens, eosTokenId: eosTokenId)
             let effectiveAccepted = eosSplit.hitEOS ? min(outcome.acceptedCount, max(0, eosSplit.tokens.count - 1)) : outcome.acceptedCount
@@ -584,6 +584,7 @@ extension PHOTONSpeculativeDrafter {
         session.budgetState.observeRound(accepted: accepted, drafted: draftCount, verifiedCount: 1 + draftCount, config: config)
         session.generatedTokens.append(contentsOf: split.tokens)
         session.allTokens.append(contentsOf: split.tokens)
+        session.totalEmittedTokens += split.tokens.count
         if let last = split.tokens.last { session.anchor = last }
         return split.hitEOS
     }

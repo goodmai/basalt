@@ -75,4 +75,51 @@ struct BoundaryAlignmentAuditWave12Tests {
             try AuditRecords.report(method: "unregistered-wave12", data: empty, compose: false)
         }
     }
+
+    @Test("PPO Compose audit rejects impossible KL mean/max pairs and accepts feasible nonnegative bounds (#1561)")
+    func ppoComposeKLLowerBoundFeasibility() throws {
+        var params: [String: ComposeScalar] = [
+            "method": .string("ppo"),
+            "revision": .string("ppo-kl-bound"),
+            "budget": .int(2),
+            "within_budget": .int(2),
+            "drift_breached": .int(0),
+            "drift_unknown": .int(0),
+            "reward_gain_breached": .int(0),
+            "zero_update_checkpoints": .int(0),
+            "passed": .int(1),
+            "kl_budget": .double(1.0),
+            "mean_kl": .double(0.0),
+            "max_kl": .double(0.5),
+            "mean_reward_delta": .double(0.5),
+            "max_reward_delta": .double(0.5),
+            "total_clipped": .int(0),
+            "total_eligible": .int(40),
+            "mean_clip_fraction": .double(0.0),
+            "max_clip_fraction": .double(0.0),
+            "task_observed": .int(0),
+            "task_missing": .int(2),
+        ]
+        #expect(AggregateAudit(BenchmarkTaskSpec(adapter: AggregateAudit.adapter, params: params)) == nil)
+
+        params["mean_kl"] = .double(0.25)
+        let validWithin = try #require(AggregateAudit(BenchmarkTaskSpec(adapter: AggregateAudit.adapter, params: params)))
+        #expect(abs((validWithin.metrics["mean_kl"] ?? -1) - 0.25) < 1e-12)
+        #expect(abs((validWithin.metrics["max_kl"] ?? -1) - 0.5) < 1e-12)
+
+        var breached = params
+        breached["budget"] = .int(3)
+        breached["within_budget"] = .int(1)
+        breached["drift_breached"] = .int(2)
+        breached["passed"] = .int(0)
+        breached["kl_budget"] = .double(0.1)
+        breached["task_missing"] = .int(3)
+        breached["max_kl"] = .double(0.5)
+        breached["mean_kl"] = .double(0.17)
+        #expect(AggregateAudit(BenchmarkTaskSpec(adapter: AggregateAudit.adapter, params: breached)) == nil)
+
+        breached["mean_kl"] = .double(0.21)
+        let validBreached = try #require(AggregateAudit(BenchmarkTaskSpec(adapter: AggregateAudit.adapter, params: breached)))
+        #expect(abs((validBreached.metrics["mean_kl"] ?? -1) - 0.21) < 1e-12)
+    }
 }

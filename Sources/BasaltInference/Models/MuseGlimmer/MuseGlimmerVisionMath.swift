@@ -124,12 +124,18 @@ package enum MuseGlimmerVisionMath {
         return (low, high, delta, validLow, validHigh)
     }
 
-    static func interpolatedPositions(grid: [THW], side: Int, lookup: (MLXArray) -> MLXArray) -> MLXArray {
-        let total = grid.reduce(0) { $0 + $1.product }
+    static func interpolatedPositions(
+        grid: [THW],
+        side: Int,
+        useIJPosEncoding: Bool = false,
+        lookup: (MLXArray) -> MLXArray
+    ) -> MLXArray {
+        let effectiveGrid = useIJPosEncoding ? grid : grid.map { THW($0.t, $0.w, $0.h) }
+        let total = effectiveGrid.reduce(0) { $0 + $1.product }
         var indices = [Int32](repeating: 0, count: 4 * total)
         var weights = [Float](repeating: 0, count: 4 * total)
         var cursor = 0
-        for frame in grid {
+        for frame in effectiveGrid {
             let (h0, h1, dh, vH0, vH1) = axisInterpolation(frame.h, side: side)
             let (w0, w1, dw, vW0, vW1) = axisInterpolation(frame.w, side: side)
             let frameCount = frame.h * frame.w
@@ -155,18 +161,79 @@ package enum MuseGlimmerVisionMath {
         let table = lookup(MLXArray(indices, [4, total]))
         return (table * expandedDimensions(MLXArray(weights, [4, total]), axis: -1)).sum(axis: 0)
     }
+}
 
-    static func pixelShuffle(_ hiddenStates: MLXArray, grid: [THW], mergeSize merge: Int) -> MLXArray {
-        let dim = hiddenStates.dim(-1)
+extension MuseGlimmerVisionMath {
+    static func pixelShuffle(
+        _ hiddenStates: MLXArray,
+        grid: [THW],
+        mergeSize merge: Int,
+        spatialPoolFactor pool: Int = 1
+    ) throws -> MLXArray {
+        let stride = try validatedShuffleStride(merge: merge, pool: pool)
+        let (mergeArea, mergeOverflow) = merge.multipliedReportingOverflow(by: merge)
+        let (outDim, dimOverflow) = hiddenStates.dim(-1).multipliedReportingOverflow(by: mergeArea)
+        guard !mergeOverflow, !dimOverflow else {
+            throw VLMError.processing("Muse Glimmer vision merge dimension overflow")
+        }
         var outputs = [MLXArray]()
         var offset = 0
         for frame in grid {
+            try validateFrame(frame, stride: stride, offset: offset, total: hiddenStates.dim(0))
             let chunk = hiddenStates[offset ..< (offset + frame.product)]
-                .reshaped(frame.t, frame.h / merge, merge, frame.w / merge, merge, dim)
-                .transposed(0, 1, 3, 5, 2, 4)
-            outputs.append(chunk.reshaped(-1, dim * merge * merge))
+            outputs.append(shuffleFrame(chunk, frame: frame, merge: merge, pool: pool, outDim: outDim))
             offset += frame.product
         }
+        guard offset == hiddenStates.dim(0) else {
+            throw VLMError.processing("Vision grid patches (\(offset)) do not match hidden states (\(hiddenStates.dim(0)))")
+        }
+        if outputs.isEmpty {
+            return MLXArray.zeros([0, outDim], dtype: hiddenStates.dtype)
+        }
         return outputs.count == 1 ? outputs[0] : concatenated(outputs, axis: 0)
+    }
+
+    private static func validatedShuffleStride(merge: Int, pool: Int) throws -> Int {
+        let (stride, overflow) = pool.multipliedReportingOverflow(by: merge)
+        guard merge > 0, pool > 0, !overflow, stride > 0 else {
+            throw VLMError.processing("Invalid Muse Glimmer merge (\(merge)) or pool (\(pool)) factor")
+        }
+        return stride
+    }
+
+    private static func validateFrame(_ frame: THW, stride: Int, offset: Int, total: Int) throws {
+        guard frame.t > 0, frame.h > 0, frame.w > 0,
+              frame.h.isMultiple(of: stride), frame.w.isMultiple(of: stride),
+              offset + frame.product <= total else {
+            throw VLMError.processing(
+                "Vision grid (\(frame.t), \(frame.h), \(frame.w)) must be positive, divisible by \(stride), and fit within \(total) patches"
+            )
+        }
+    }
+
+    private static func shuffleFrame(
+        _ chunk: MLXArray,
+        frame: THW,
+        merge: Int,
+        pool: Int,
+        outDim: Int
+    ) -> MLXArray {
+        let dim = chunk.dim(-1)
+        var features = chunk
+        var height = frame.h
+        var width = frame.w
+        if pool > 1 {
+            height /= pool
+            width /= pool
+            features = features
+                .reshaped(frame.t, height, pool, width, pool, dim)
+                .asType(.float32)
+                .mean(axes: [2, 4])
+                .asType(chunk.dtype)
+        }
+        return features
+            .reshaped(frame.t, height / merge, merge, width / merge, merge, dim)
+            .transposed(0, 1, 3, 5, 2, 4)
+            .reshaped(-1, outDim)
     }
 }
