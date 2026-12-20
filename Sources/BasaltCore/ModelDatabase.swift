@@ -275,7 +275,7 @@ public struct ModelDatabase: Sendable {
                 ramMB: 59500, contextWindow: 131072, quantization: "bfloat16", quality: 0.97,
                 totalParameters: 30.0, activeParameters: 30.0)
         )
-    ] + translateGemmaModels + sageA15Models + drTuluModels + MedGemma2Profile.allCanonicalProfiles.map(\.asModelDefinition)
+    ] + museGlimmer15 + translateGemmaModels + sageA15Models + drTuluModels + MedGemma2Profile.allCanonicalProfiles.map(\.asModelDefinition)
 
     public static func find(id: String) -> ModelDefinition? {
         allModels.first { $0.id == id }
@@ -288,4 +288,21 @@ public struct ModelDatabase: Sendable {
     public static func models(for task: ModelTask) -> [ModelDefinition] {
         allModels.filter { $0.task == task }
     }
+}
+
+extension ModelDatabase {
+    private static let museGlimmer15: [ModelDefinition] = [
+        ModelDefinition(
+            id: "meta-models/Muse-Glimmer-1.5-30B", name: "Meta Muse Glimmer 1.5 30B (BF16)",
+            family: .muse, task: .code, modality: .multimodal,
+            spec: .init(ramMB: 59600, contextWindow: 1_048_576, quantization: "bfloat16", quality: 0.97,
+                        totalParameters: 30, activeParameters: 30)
+        ),
+        ModelDefinition(
+            id: "mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit", name: "Meta Muse Glimmer 1.5 30B (MLX 4-bit)",
+            family: .muse, task: .code, modality: .multimodal,
+            spec: .init(ramMB: 19600, contextWindow: 1_048_576, quantization: "4-bit", quality: 0.95,
+                        totalParameters: 30, activeParameters: 30)
+        )
+    ]
 }

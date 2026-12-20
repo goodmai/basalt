@@ -124,13 +124,17 @@ package enum AuditRecords {
         case "rlhf": return try rlhf(row)
         case "dpo": return try dpo(row)
         case "refusal-geometry": return try refusalGeometry(row)
-        default:
-            if let reviewed = ReviewedMethod(rawValue: method) { return try reviewed.summarize(row) }
-            if let guardrail = GuardrailMethod(rawValue: method) { return try guardrail.summarize(row) }
-            if let evaluation = EvaluationAuditMethod(rawValue: method) { return try evaluation.summarize(row) }
-            guard let name = EvidenceMethod(rawValue: method) else { throw AuditInputError.invalid }
-            return try summarize(name, row)
+        default: return try summarizeExtended(method, row)
         }
+    }
+
+    private static func summarizeExtended(_ method: String, _ row: AuditRow) throws -> [String: ComposeScalar] {
+        if let reviewed = ReviewedMethod(rawValue: method) { return try reviewed.summarize(row) }
+        if let guardrail = GuardrailMethod(rawValue: method) { return try guardrail.summarize(row) }
+        if let evaluation = EvaluationAuditMethod(rawValue: method) { return try evaluation.summarize(row) }
+        if let boundary = BoundaryAlignmentAuditMethod(rawValue: method) { return try boundary.summarize(row) }
+        guard let name = EvidenceMethod(rawValue: method) else { throw AuditInputError.invalid }
+        return try summarize(name, row)
     }
 
     private static func summarize(_ method: EvidenceMethod, _ row: AuditRow) throws -> [String: ComposeScalar] {

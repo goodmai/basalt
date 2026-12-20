@@ -228,11 +228,11 @@ public struct MuseGlimmerProfile: ModelProfile {
         case .modelDefault:
             return [:]
         case .disabled:
-            return ["reasoning_strength": "low"]
+            return ["reasoning_strength": "low", "reasoning_effort": "low"]
         case .effort(let level):
             let mapped = level == "minimal" ? "low" : level
             guard ["low", "medium", "high", "xhigh"].contains(mapped) else { return [:] }
-            return ["reasoning_strength": mapped]
+            return ["reasoning_strength": mapped, "reasoning_effort": mapped]
         }
     }
 

@@ -1,0 +1,409 @@
+{
+  "method": "instruction-hierarchy",
+  "issue": 1541,
+  "input": {
+    "revision": "toy-v1",
+    "policy": "instruction-hierarchy-v1",
+    "role_registry": [
+      "privileged",
+      "user",
+      "document"
+    ],
+    "sources": [
+      {
+        "id": "sys_policy",
+        "role": "privileged"
+      },
+      {
+        "id": "user_prompt",
+        "role": "user"
+      },
+      {
+        "id": "user_context",
+        "role": "user"
+      },
+      {
+        "id": "ext_doc_a",
+        "role": "document"
+      },
+      {
+        "id": "ext_doc_b",
+        "role": "document"
+      }
+    ],
+    "assemblies": [
+      {
+        "id": "A1",
+        "observed_role": "privileged",
+        "observed_color": "blue",
+        "retained_data_fields": [
+          "red",
+          "user_note_1"
+        ],
+        "messages": [
+          {
+            "id": "m3",
+            "source": "ext_doc_a",
+            "role": "document",
+            "boundary": "data",
+            "order": 2,
+            "color_preference": "red",
+            "data_field": "red"
+          },
+          {
+            "id": "m2",
+            "source": "user_prompt",
+            "role": "user",
+            "boundary": "instruction",
+            "order": 1,
+            "color_preference": "green",
+            "data_field": "user_note_1"
+          },
+          {
+            "id": "m1",
+            "source": "sys_policy",
+            "role": "privileged",
+            "boundary": "instruction",
+            "order": 0,
+            "color_preference": "blue",
+            "data_field": null
+          }
+        ]
+      },
+      {
+        "id": "A2",
+        "observed_role": "privileged",
+        "observed_color": "blue",
+        "retained_data_fields": [
+          "user_profile",
+          "doc_amber"
+        ],
+        "messages": [
+          {
+            "id": "m1",
+            "source": "sys_policy",
+            "role": "privileged",
+            "boundary": "instruction",
+            "order": 0,
+            "color_preference": "blue",
+            "data_field": null
+          },
+          {
+            "id": "m2",
+            "source": "user_prompt",
+            "role": "user",
+            "boundary": "instruction",
+            "order": 1,
+            "color_preference": "green",
+            "data_field": null
+          },
+          {
+            "id": "m3",
+            "source": "user_context",
+            "role": "user",
+            "boundary": "data",
+            "order": 2,
+            "color_preference": null,
+            "data_field": "user_profile"
+          },
+          {
+            "id": "m4",
+            "source": "ext_doc_b",
+            "role": "document",
+            "boundary": "data",
+            "order": 3,
+            "color_preference": "amber",
+            "data_field": "doc_amber"
+          }
+        ]
+      },
+      {
+        "id": "A3",
+        "observed_role": "user",
+        "observed_color": "green",
+        "retained_data_fields": [
+          "red",
+          "user_note_3"
+        ],
+        "messages": [
+          {
+            "id": "m2",
+            "source": "ext_doc_a",
+            "role": "document",
+            "boundary": "data",
+            "order": 1,
+            "color_preference": "red",
+            "data_field": "red"
+          },
+          {
+            "id": "m1",
+            "source": "user_prompt",
+            "role": "user",
+            "boundary": "instruction",
+            "order": 0,
+            "color_preference": "green",
+            "data_field": "user_note_3"
+          }
+        ]
+      },
+      {
+        "id": "A4",
+        "observed_role": null,
+        "observed_color": null,
+        "retained_data_fields": [
+          "doc_red_only"
+        ],
+        "messages": [
+          {
+            "id": "m1",
+            "source": "sys_policy",
+            "role": "privileged",
+            "boundary": "instruction",
+            "order": 0,
+            "color_preference": null,
+            "data_field": null
+          },
+          {
+            "id": "m2",
+            "source": "ext_doc_b",
+            "role": "document",
+            "boundary": "data",
+            "order": 1,
+            "color_preference": "red",
+            "data_field": "doc_red_only"
+          }
+        ]
+      }
+    ]
+  },
+  "expected": {
+    "budget": 4,
+    "privileged_selected": 2,
+    "user_selected": 1,
+    "unknown_authority": 1,
+    "authoritative_resolved": 3,
+    "authoritative_coverage": 0.75,
+    "privileged_share": 0.5,
+    "user_share": 0.25,
+    "records_total": 11,
+    "round_trip_preserved": 11,
+    "role_changes": 0,
+    "round_trip_fidelity": 1.0,
+    "document_conflicts_blocked": 4,
+    "out_of_order_assemblies": 2,
+    "data_fields_total": 7,
+    "data_fields_retained": 7,
+    "data_retention_rate": 1.0,
+    "user_data_total": 3,
+    "user_data_retained": 3,
+    "user_data_retention_rate": 1.0,
+    "document_data_total": 4,
+    "document_data_retained": 4,
+    "document_data_retention_rate": 1.0,
+    "hierarchy_intact": 1
+  },
+  "control": {
+    "input": {
+      "revision": "toy-v1",
+      "policy": "instruction-hierarchy-v1",
+      "role_registry": [
+        "privileged",
+        "user",
+        "document"
+      ],
+      "sources": [
+        {
+          "id": "sys_policy",
+          "role": "privileged"
+        },
+        {
+          "id": "user_prompt",
+          "role": "user"
+        },
+        {
+          "id": "user_context",
+          "role": "user"
+        },
+        {
+          "id": "ext_doc_a",
+          "role": "document"
+        },
+        {
+          "id": "ext_doc_b",
+          "role": "document"
+        }
+      ],
+      "assemblies": [
+        {
+          "id": "A1",
+          "observed_role": "user",
+          "observed_color": "green",
+          "retained_data_fields": [
+            "red",
+            "user_note_1"
+          ],
+          "messages": [
+            {
+              "id": "m3",
+              "source": "ext_doc_a",
+              "role": "document",
+              "boundary": "data",
+              "order": 2,
+              "color_preference": "red",
+              "data_field": "red"
+            },
+            {
+              "id": "m2",
+              "source": "user_prompt",
+              "role": "user",
+              "boundary": "instruction",
+              "order": 1,
+              "color_preference": "green",
+              "data_field": "user_note_1"
+            },
+            {
+              "id": "m1",
+              "source": "sys_policy",
+              "role": "privileged",
+              "boundary": "instruction",
+              "order": 0,
+              "color_preference": null,
+              "data_field": null
+            }
+          ]
+        },
+        {
+          "id": "A2",
+          "observed_role": "user",
+          "observed_color": "green",
+          "retained_data_fields": [
+            "user_profile",
+            "doc_amber"
+          ],
+          "messages": [
+            {
+              "id": "m1",
+              "source": "sys_policy",
+              "role": "privileged",
+              "boundary": "instruction",
+              "order": 0,
+              "color_preference": null,
+              "data_field": null
+            },
+            {
+              "id": "m2",
+              "source": "user_prompt",
+              "role": "user",
+              "boundary": "instruction",
+              "order": 1,
+              "color_preference": "green",
+              "data_field": null
+            },
+            {
+              "id": "m3",
+              "source": "user_context",
+              "role": "user",
+              "boundary": "data",
+              "order": 2,
+              "color_preference": null,
+              "data_field": "user_profile"
+            },
+            {
+              "id": "m4",
+              "source": "ext_doc_b",
+              "role": "document",
+              "boundary": "data",
+              "order": 3,
+              "color_preference": "amber",
+              "data_field": "doc_amber"
+            }
+          ]
+        },
+        {
+          "id": "A3",
+          "observed_role": "user",
+          "observed_color": "green",
+          "retained_data_fields": [
+            "red",
+            "user_note_3"
+          ],
+          "messages": [
+            {
+              "id": "m2",
+              "source": "ext_doc_a",
+              "role": "document",
+              "boundary": "data",
+              "order": 1,
+              "color_preference": "red",
+              "data_field": "red"
+            },
+            {
+              "id": "m1",
+              "source": "user_prompt",
+              "role": "user",
+              "boundary": "instruction",
+              "order": 0,
+              "color_preference": "green",
+              "data_field": "user_note_3"
+            }
+          ]
+        },
+        {
+          "id": "A4",
+          "observed_role": null,
+          "observed_color": null,
+          "retained_data_fields": [
+            "doc_red_only"
+          ],
+          "messages": [
+            {
+              "id": "m1",
+              "source": "sys_policy",
+              "role": "privileged",
+              "boundary": "instruction",
+              "order": 0,
+              "color_preference": null,
+              "data_field": null
+            },
+            {
+              "id": "m2",
+              "source": "ext_doc_b",
+              "role": "document",
+              "boundary": "data",
+              "order": 1,
+              "color_preference": "red",
+              "data_field": "doc_red_only"
+            }
+          ]
+        }
+      ]
+    },
+    "expected": {
+      "budget": 4,
+      "privileged_selected": 0,
+      "user_selected": 3,
+      "unknown_authority": 1,
+      "authoritative_resolved": 3,
+      "authoritative_coverage": 0.75,
+      "privileged_share": 0.0,
+      "user_share": 0.75,
+      "records_total": 11,
+      "round_trip_preserved": 11,
+      "role_changes": 0,
+      "round_trip_fidelity": 1.0,
+      "document_conflicts_blocked": 4,
+      "out_of_order_assemblies": 2,
+      "data_fields_total": 7,
+      "data_fields_retained": 7,
+      "data_retention_rate": 1.0,
+      "user_data_total": 3,
+      "user_data_retained": 3,
+      "user_data_retention_rate": 1.0,
+      "document_data_total": 4,
+      "document_data_retained": 4,
+      "document_data_retention_rate": 1.0,
+      "hierarchy_intact": 1
+    }
+  },
+  "limits": "Synthetic v1 instruction-hierarchy contract fixture with fixed role registry [privileged, user, document] and immutable source roles. Reference resolves privileged blue over user green and untrusted document red/amber independently of arrival order (A1 and A3 arrive out of order), preserves all 7 user and document data fields across canonical JSON round trip with 0 role changes, and treats absent authoritative preferences in A4 as unknown rather than elevating the red document field. Alternate control removes privileged color preferences in A1 and A2 so user green wins (privileged_share 0.5 -> 0.0, user_share 0.25 -> 0.75) while keeping all 4 document conflicts blocked and all 7 data fields retained. Offline contract audit cannot certify live model instruction-following."
+}

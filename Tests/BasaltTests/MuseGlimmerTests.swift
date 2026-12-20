@@ -85,72 +85,86 @@ private struct FixedTokenIterator: TokenIteratorProtocol {
 
 @Suite("Meta Muse Glimmer 30B: text/VLM parity, config, profile and capabilities (#533)", .serialized)
 struct MuseGlimmerModelTests {
-    @Test("MuseGlimmerVLM and MuseGlimmerTextModel match MLXVLM.MuseGlimmer on multimodal image+text and text-only KV-cached decode (#228)")
-    func textAndVLMModelsMatchStockVLMLogitsAndGreedyDecode() throws {
-        let vlmData = Data(TinyModel.Family.museGlimmer.config.utf8)
-        let vlmConfig = try JSONDecoder.json5().decode(MuseGlimmerConfiguration.self, from: vlmData)
-        let textConfig = try MuseGlimmerTextConfiguration.decodeFlexible(from: vlmData)
+    private static func fixture(version15: Bool) throws -> Data {
+        let data = Data(TinyModel.Family.museGlimmer.config.utf8)
+        guard version15 else { return data }
+        var config = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        var text = try #require(config["text_config"] as? [String: Any])
+        var vision = try #require(config["vision_config"] as? [String: Any])
+        text["max_position_embeddings"] = 1_048_576
+        text["pad_token_id"] = 18
+        vision["use_ij_pos_encoding"] = true
+        vision["video_compression_ratio"] = 4
+        config["text_config"] = text
+        config["vision_config"] = vision
+        return try JSONSerialization.data(withJSONObject: config)
+    }
 
-        let vlm = withRandomState(MLXRandom.RandomState(seed: 533)) {
-            let model = MuseGlimmer(vlmConfig)
-            let centered = model.parameters().flattened().filter { $0.0.hasSuffix("_layernorm.weight") }
-            model.update(parameters: ModuleParameters.unflattened(centered.map { ($0.0, MLXRandom.normal($0.1.shape) * 0.25) }))
-            return model
-        }
-        try vlm.prepare()
-        eval(vlm)
-
-        let rawWeights = Dictionary(uniqueKeysWithValues: vlm.parameters().flattened())
-        let basaltVLM = MuseGlimmerVLM(vlmConfig)
-        try basaltVLM.update(parameters: ModuleParameters.unflattened(basaltVLM.sanitize(weights: rawWeights)), verify: [.all])
-        try basaltVLM.prepare()
-        eval(basaltVLM)
-
-        let textModel = MuseGlimmerTextModel(textConfig)
-        let sanitized = textModel.sanitize(weights: rawWeights)
-        try textModel.update(parameters: ModuleParameters.unflattened(sanitized), verify: [.all])
-        try textModel.prepare()
-        eval(textModel)
-
-        let patchDim = vlmConfig.visionConfiguration.patchTemporal * 3 * vlmConfig.visionConfiguration.patchSize * vlmConfig.visionConfiguration.patchSize
-        let pixels = withRandomState(MLXRandom.RandomState(seed: 77)) { MLXRandom.normal([16, patchDim]) }
-        let mmTokens = MLXArray([Int32(3), 254, 254, 254, 254, 17, 42]).reshaped(1, 7)
-        let mmInput = LMInput(text: .init(tokens: mmTokens), image: .init(pixels: pixels, frames: [THW(1, 4, 4)]))
-        let stockMM = try vlm.prepare(mmInput, cache: vlm.newCache(parameters: nil), state: nil, prefill: .init())
-        let basaltMM = try basaltVLM.prepare(mmInput, cache: basaltVLM.newCache(parameters: nil), state: nil, prefill: .init())
+    private static func checkMultimodalParity(
+        stock: MuseGlimmer,
+        basalt: MuseGlimmerVLM,
+        grid: THW,
+        patchDim: Int
+    ) throws {
+        let patches = grid.product
+        let pixels = MLXArray(
+            (0 ..< (patches * patchDim)).map { Float(($0 % 29) - 14) * 0.05 },
+            [patches, patchDim]
+        )
+        let imageTokens = patches / (basalt.config.visionConfiguration.mergeSize * basalt.config.visionConfiguration.mergeSize)
+        let tokenIds: [Int32] = [3] + Array(repeating: Int32(254), count: imageTokens) + [17, 42]
+        let mmTokens = MLXArray(tokenIds).reshaped(1, tokenIds.count)
+        let mmInput = LMInput(text: .init(tokens: mmTokens), image: .init(pixels: pixels, frames: [grid]))
+        let stockMM = try stock.prepare(mmInput, cache: stock.newCache(parameters: nil), state: nil, prefill: .init())
+        let basaltMM = try basalt.prepare(mmInput, cache: basalt.newCache(parameters: nil), state: nil, prefill: .init())
         if case .logits(let sOut) = stockMM, case .logits(let bOut) = basaltMM {
             let mmDiff = abs(sOut.logits.asType(.float32) - bOut.logits.asType(.float32)).max().item(Float.self)
             #expect(mmDiff < 1e-5, "multimodal logit drift \(mmDiff) exceeded 1e-5")
         } else {
             Issue.record("expected .logits PrepareResult from both VLMs")
         }
+    }
+
+    @Test("Muse v1 and 1.5 match stock text, image and cached decode (#228)", arguments: [false, true])
+    func textAndVLMModelsMatchStockVLMLogitsAndGreedyDecode(version15: Bool) throws {
+        let vlmData = try Self.fixture(version15: version15)
+        let vlmConfig = try JSONDecoder.json5().decode(MuseGlimmerConfiguration.self, from: vlmData)
+        let textConfig = try MuseGlimmerTextConfiguration.decodeFlexible(from: vlmData)
+        let visionMeta = try MuseGlimmerVisionMetadata.decodeFlexible(from: vlmData)
+
+        let vlm = MuseGlimmer(vlmConfig)
+        let fixture = try TinyModel.make(.museGlimmer)
+        try vlm.update(parameters: fixture.parameters(), verify: [.all])
+        try vlm.prepare()
+        eval(vlm)
+
+        let rawWeights = Dictionary(uniqueKeysWithValues: vlm.parameters().flattened())
+        let basaltVLM = MuseGlimmerVLM(vlmConfig, visionMetadata: visionMeta)
+        try basaltVLM.update(parameters: ModuleParameters.unflattened(basaltVLM.sanitize(weights: rawWeights)), verify: [.all])
+        try basaltVLM.prepare()
+        eval(basaltVLM)
+
+        let textModel = MuseGlimmerTextModel(textConfig)
+        try textModel.update(parameters: ModuleParameters.unflattened(textModel.sanitize(weights: rawWeights)), verify: [.all])
+        try textModel.prepare()
+        eval(textModel)
+
+        let patchDim = vlmConfig.visionConfiguration.patchTemporal * 3 * vlmConfig.visionConfiguration.patchSize * vlmConfig.visionConfiguration.patchSize
+        try Self.checkMultimodalParity(stock: vlm, basalt: basaltVLM, grid: THW(1, 4, 4), patchDim: patchDim)
+        if version15 {
+            try Self.checkMultimodalParity(stock: vlm, basalt: basaltVLM, grid: THW(1, 2, 4), patchDim: patchDim)
+        }
 
         let promptIds: [Int32] = [3, 17, 42, 88, 19, 7, 105, 64, 12, 91]
         let input = LMInput.Text(tokens: MLXArray(promptIds).reshaped(1, promptIds.count))
         let vlmLogits = vlm(input, cache: nil, state: nil).logits.asType(.float32)
-        let textLogits = textModel(input, cache: nil, state: nil).logits.asType(.float32)
-        let basaltVLMLogits = basaltVLM(input, cache: nil, state: nil).logits.asType(.float32)
-        #expect(abs(vlmLogits - textLogits).max().item(Float.self) < 1e-5)
-        #expect(abs(vlmLogits - basaltVLMLogits).max().item(Float.self) < 1e-5)
+        #expect(abs(vlmLogits - textModel(input, cache: nil, state: nil).logits.asType(.float32)).max().item(Float.self) < 1e-5)
+        #expect(abs(vlmLogits - basaltVLM(input, cache: nil, state: nil).logits.asType(.float32)).max().item(Float.self) < 1e-5)
 
-        let vlmIter = try TokenIterator(
-            input: LMInput(tokens: MLXArray(promptIds)),
-            model: vlm,
-            parameters: GenerateParameters(maxTokens: 16, temperature: 0)
-        )
-        let textIter = try TokenIterator(
-            input: LMInput(tokens: MLXArray(promptIds)),
-            model: textModel,
-            parameters: GenerateParameters(maxTokens: 16, temperature: 0)
-        )
-        let basaltVLMIter = try TokenIterator(
-            input: LMInput(tokens: MLXArray(promptIds)),
-            model: basaltVLM,
-            parameters: GenerateParameters(maxTokens: 16, temperature: 0)
-        )
-        let expectedTokens = Array(vlmIter)
-        #expect(Array(textIter) == expectedTokens)
-        #expect(Array(basaltVLMIter) == expectedTokens)
+        let params = GenerateParameters(maxTokens: 16, temperature: 0)
+        let expectedTokens = Array(try TokenIterator(input: LMInput(tokens: MLXArray(promptIds)), model: vlm, parameters: params))
+        #expect(Array(try TokenIterator(input: LMInput(tokens: MLXArray(promptIds)), model: textModel, parameters: params)) == expectedTokens)
+        #expect(Array(try TokenIterator(input: LMInput(tokens: MLXArray(promptIds)), model: basaltVLM, parameters: params)) == expectedTokens)
     }
 
     @Test("MuseGlimmerTextConfiguration validates invariants, supports tied embeddings, and sanitizes HF/MLX prefixes")
@@ -201,6 +215,9 @@ struct MuseGlimmerModelTests {
         #expect(profile is MuseGlimmerProfile)
         #expect(ModelProfileRegistry.profile(forModelType: "muse_glimmer_text") is MuseGlimmerProfile)
         #expect(profile.templateContext(for: .modelDefault).isEmpty)
+        #expect(profile.templateContext(for: .disabled)["reasoning_effort"] as? String == "low")
+        #expect(profile.templateContext(for: .effort("minimal"))["reasoning_effort"] as? String == "low")
+        #expect(profile.templateContext(for: .effort("xhigh"))["reasoning_effort"] as? String == "xhigh")
         #expect(profile.templateContext(for: .disabled)["reasoning_strength"] as? String == "low")
         #expect(profile.templateContext(for: .effort("minimal"))["reasoning_strength"] as? String == "low")
         #expect(profile.templateContext(for: .effort("xhigh"))["reasoning_strength"] as? String == "xhigh")
@@ -236,7 +253,11 @@ struct MuseGlimmerModelTests {
         #expect(geom.elementsPerToken == Double(13 * 2 * 256))
 
         #expect(ModelDatabase.find(id: "mlx-community/Muse-Glimmer-30B-4bit")?.family == .muse)
-        #expect(ModelDatabase.models(for: .muse).count == 3)
+        #expect(ModelDatabase.models(for: .muse).count == 5)
+        let bf16 = try #require(ModelDatabase.find(id: "meta-models/Muse-Glimmer-1.5-30B"))
+        #expect(bf16.contextWindow == 1_048_576 && bf16.quantization == "bfloat16" && bf16.family == .muse)
+        let q4 = try #require(ModelDatabase.find(id: "mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit"))
+        #expect(q4.contextWindow == 1_048_576 && q4.quantization == "4-bit" && q4.family == .muse)
         #expect(ComposeProfileCatalog.profiles.contains { $0.primaryModel.contains("Muse-Glimmer-30B") })
     }
 }
@@ -441,5 +462,122 @@ struct MuseGlimmerOnyxAndGGUFTests {
             parameters: GenerateParameters(maxTokens: 12, temperature: 0)
         )
         #expect(Array(impIter) == Array(refIter))
+    }
+}
+
+@Suite("Meta Muse Glimmer 1.5 30B: 1M config, vision metadata and converter (#1489)", .serialized)
+struct MuseGlimmer15Tests {
+    private static let prod15ConfigJSON = """
+        {
+          "architectures": ["MuseGlimmerForConditionalGeneration"],
+          "dtype": "bfloat16",
+          "image_token_id": 200092,
+          "video_token_id": 200091,
+          "model_type": "muse_glimmer",
+          "out_hidden_size": 6144,
+          "projector_hidden_act": "gelu",
+          "projector_hidden_size": 4096,
+          "text_config": {
+            "model_type": "muse_glimmer_text",
+            "hidden_size": 6656,
+            "intermediate_size": 19968,
+            "num_hidden_layers": 52,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "max_position_embeddings": 1048576,
+            "pad_token_id": 200018,
+            "sliding_window": 2048,
+            "rms_norm_eps": 1e-5,
+            "post_norm_eps": 1e-8,
+            "qk_scale_factor": 3.87,
+            "output_multiplier": 0.19611613513818404,
+            "final_logit_softcapping": 20.0,
+            "vocab_size": 202048,
+            "tie_word_embeddings": false,
+            "rope_parameters": { "rope_theta": 500000.0, "rope_type": "default" }
+          },
+          "vision_config": {
+            "model_type": "muse_glimmer_vision",
+            "hidden_size": 1536,
+            "intermediate_size": 8960,
+            "num_attention_heads": 16,
+            "num_hidden_layers": 50,
+            "max_position_embeddings": 1024,
+            "patch_size": 14,
+            "patch_temporal": 2,
+            "merge_size": 2,
+            "pos_emb_height": 32,
+            "pos_emb_width": 32,
+            "layer_norm_eps": 1e-5,
+            "rope_parameters": { "rope_theta": 10000.0, "rope_type": "default" },
+            "use_ij_pos_encoding": true,
+            "video_compression_ratio": 4
+          }
+        }
+        """
+
+    @Test("Muse Glimmer 1.5 1M text_config and vision_config decode and validate cleanly")
+    func decodesProduction15ConfigAndValidatesVisionMetadata() throws {
+        let data = Data(Self.prod15ConfigJSON.utf8)
+        let vlmConfig = try JSONDecoder.json5().decode(MuseGlimmerConfiguration.self, from: data)
+        let textConfig = try MuseGlimmerTextConfiguration.decodeFlexible(from: data)
+        let visionMeta = try MuseGlimmerVisionMetadata.decodeFlexible(from: data)
+        try vlmConfig.visionConfiguration.validateMuseGlimmer()
+
+        #expect(textConfig.maxPositionEmbeddings == 1_048_576)
+        #expect(textConfig.hiddenSize == 6656 && textConfig.hiddenLayers == 52)
+        #expect(vlmConfig.visionConfiguration.hiddenSize == 1536 && vlmConfig.visionConfiguration.hiddenLayers == 50)
+        #expect(visionMeta.maxPositionEmbeddings == 1024)
+        #expect(visionMeta.useIJPosEncoding)
+        #expect(visionMeta.videoCompressionRatio == 4 && visionMeta.videoPoolFactor == 2)
+
+        let badRatio = Self.prod15ConfigJSON.replacingOccurrences(of: "\"video_compression_ratio\": 4", with: "\"video_compression_ratio\": 3")
+        #expect(throws: BasaltError.self) { _ = try MuseGlimmerVisionMetadata.decodeFlexible(from: Data(badRatio.utf8)) }
+        let badPos = Self.prod15ConfigJSON.replacingOccurrences(of: "\"max_position_embeddings\": 1024", with: "\"max_position_embeddings\": 0")
+        #expect(throws: BasaltError.self) { _ = try MuseGlimmerVisionMetadata.decodeFlexible(from: Data(badPos.utf8)) }
+    }
+
+    @Test("VLMTypeRegistry and Universal Converter preserve Muse Glimmer 1.5 metadata and quantize text linears")
+    func registryAndConverterRoundTripGlimmer15() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "muse15-\(UUID().uuidString)")
+        let srcDir = folder.appending(path: "src")
+        let outDir = folder.appending(path: "out-4bit")
+        try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        var cfg = try #require(JSONSerialization.jsonObject(with: Data(TinyModel.Family.museGlimmer.config.utf8)) as? [String: Any])
+        var text = try #require(cfg["text_config"] as? [String: Any])
+        var vision = try #require(cfg["vision_config"] as? [String: Any])
+        cfg["dtype"] = "bfloat16"
+        text["max_position_embeddings"] = 1_048_576
+        text["pad_token_id"] = 18
+        vision["use_ij_pos_encoding"] = true
+        vision["video_compression_ratio"] = 4
+        cfg["text_config"] = text
+        cfg["vision_config"] = vision
+        let configData = try JSONSerialization.data(withJSONObject: cfg, options: [.sortedKeys])
+
+        await MLXInferenceEngine.registerAliases()
+        let created = try await VLMTypeRegistry.shared.createModel(configuration: configData, modelType: MuseGlimmerTextModel.multimodalModelType)
+        let vlm = try #require(created as? MuseGlimmerVLM)
+        #expect(vlm.config.textConfiguration.maxPositionEmbeddings == 1_048_576)
+        #expect(vlm.visionMetadata.useIJPosEncoding && vlm.visionMetadata.videoCompressionRatio == 4)
+
+        try configData.write(to: srcDir.appending(component: "config.json"))
+        let tiny = try TinyModel.make(.museGlimmer)
+        let bf16Weights = Dictionary(uniqueKeysWithValues: tiny.parameters().flattened().map { ($0.0, $0.1.asType(.bfloat16)) })
+        try MLX.save(arrays: bf16Weights, url: srcDir.appending(component: "model.safetensors"))
+
+        #expect(try UniversalSourceReader.detect(at: srcDir).format == "dense:bf16")
+        let summary = try WeightConverter(precision: .affine(bits: 4, groupSize: 64)).run(source: srcDir, output: outDir)
+        #expect(summary.outputTensors > bf16Weights.count)
+        #expect(try UniversalSourceReader.detect(at: outDir).format == "affine:4:64")
+
+        let outData = try Data(contentsOf: outDir.appending(component: "config.json"))
+        let outText = try MuseGlimmerTextConfiguration.decodeFlexible(from: outData)
+        let outVision = try MuseGlimmerVisionMetadata.decodeFlexible(from: outData)
+        #expect(outText.maxPositionEmbeddings == 1_048_576)
+        #expect(outVision.useIJPosEncoding && outVision.videoCompressionRatio == 4)
     }
 }

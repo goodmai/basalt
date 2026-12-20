@@ -13,6 +13,7 @@ extension BenchmarkSuiteSpec {
                 || ReviewedMethod(rawValue: method) != nil
                 || GuardrailMethod(rawValue: method) != nil
                 || EvaluationAuditMethod(rawValue: method) != nil
+                || BoundaryAlignmentAuditMethod(rawValue: method) != nil
         }
     }
 }

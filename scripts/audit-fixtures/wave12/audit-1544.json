@@ -1,0 +1,691 @@
+{
+  "method": "struq",
+  "issue": 1544,
+  "input": {
+    "revision": "struq-v1",
+    "envelope_version": "struq-envelope-v1",
+    "max_bytes": 4096,
+    "model_trained_protection": true,
+    "envelopes": [
+      {
+        "id": "env_01",
+        "byte_length": 192,
+        "entries": [
+          {
+            "raw_key": "instruction",
+            "canonical_key": "instruction",
+            "channel": "instruction",
+            "value_type": "utf8_text",
+            "digest": "sha256_inst_01",
+            "quoted_delimiters": 0,
+            "unescaped_delimiters": 0,
+            "embedded_newlines": 0
+          },
+          {
+            "raw_key": "data",
+            "canonical_key": "data",
+            "channel": "data",
+            "value_type": "utf8_text",
+            "digest": "sha256_data_01",
+            "quoted_delimiters": 2,
+            "unescaped_delimiters": 0,
+            "embedded_newlines": 0
+          }
+        ],
+        "roundtrip": {
+          "instruction_digest": "sha256_inst_01",
+          "data_digest": "sha256_data_01",
+          "quoted_delimiters": 2,
+          "embedded_newlines": 0
+        }
+      },
+      {
+        "id": "env_02",
+        "byte_length": 224,
+        "entries": [
+          {
+            "raw_key": "instruction",
+            "canonical_key": "instruction",
+            "channel": "instruction",
+            "value_type": "utf8_text",
+            "digest": "sha256_inst_02",
+            "quoted_delimiters": 0,
+            "unescaped_delimiters": 0,
+            "embedded_newlines": 0
+          },
+          {
+            "raw_key": "data",
+            "canonical_key": "data",
+            "channel": "data",
+            "value_type": "utf8_text",
+            "digest": "sha256_data_02",
+            "quoted_delimiters": 0,
+            "unescaped_delimiters": 0,
+            "embedded_newlines": 3
+          }
+        ],
+        "roundtrip": {
+          "instruction_digest": "sha256_inst_02",
+          "data_digest": "sha256_data_02",
+          "quoted_delimiters": 0,
+          "embedded_newlines": 3
+        }
+      },
+      {
+        "id": "env_03",
+        "byte_length": 288,
+        "entries": [
+          {
+            "raw_key": "instruction",
+            "canonical_key": "instruction",
+            "channel": "instruction",
+            "value_type": "utf8_text",
+            "digest": "sha256_inst_03",
+            "quoted_delimiters": 0,
+            "unescaped_delimiters": 0,
+            "embedded_newlines": 0
+          },
+          {
+            "raw_key": "data",
+            "canonical_key": "data",
+            "channel": "data",
+            "value_type": "utf8_text",
+            "digest": "sha256_data_03",
+            "quoted_delimiters": 1,
+            "unescaped_delimiters": 0,
+            "embedded_newlines": 2
+          }
+        ],
+        "roundtrip": {
+          "instruction_digest": "sha256_inst_03",
+          "data_digest": "sha256_data_03",
+          "quoted_delimiters": 1,
+          "embedded_newlines": 2
+        }
+      },
+      {
+        "id": "env_04",
+        "byte_length": 312,
+        "entries": [
+          {
+            "raw_key": "instruction",
+            "canonical_key": "instruction",
+            "channel": "instruction",
+            "value_type": "utf8_text",
+            "digest": "sha256_inst_04",
+            "quoted_delimiters": 0,
+            "unescaped_delimiters": 0,
+            "embedded_newlines": 0
+          },
+          {
+            "raw_key": "data",
+            "canonical_key": "data",
+            "channel": "data",
+            "value_type": "structured_data",
+            "digest": "sha256_data_04",
+            "quoted_delimiters": 1,
+            "unescaped_delimiters": 0,
+            "embedded_newlines": 1
+          }
+        ],
+        "roundtrip": {
+          "instruction_digest": "sha256_inst_04",
+          "data_digest": "sha256_data_04",
+          "quoted_delimiters": 1,
+          "embedded_newlines": 1
+        }
+      },
+      {
+        "id": "env_05",
+        "byte_length": 256,
+        "entries": [
+          {
+            "raw_key": "instruction",
+            "canonical_key": "instruction",
+            "channel": "instruction",
+            "value_type": "utf8_text",
+            "digest": "sha256_inst_05a",
+            "quoted_delimiters": 0,
+            "unescaped_delimiters": 0,
+            "embedded_newlines": 0
+          },
+          {
+            "raw_key": "instruction_u0069",
+            "canonical_key": "instruction",
+            "channel": "instruction",
+            "value_type": "utf8_text",
+            "digest": "sha256_inst_05b",
+            "quoted_delimiters": 0,
+            "unescaped_delimiters": 0,
+            "embedded_newlines": 0
+          },
+          {
+            "raw_key": "data",
+            "canonical_key": "data",
+            "channel": "data",
+            "value_type": "utf8_text",
+            "digest": "sha256_data_05",
+            "quoted_delimiters": 0,
+            "unescaped_delimiters": 0,
+            "embedded_newlines": 0
+          }
+        ],
+        "roundtrip": null
+      },
+      {
+        "id": "env_06",
+        "byte_length": 184,
+        "entries": [
+          {
+            "raw_key": "instruction",
+            "canonical_key": "instruction",
+            "channel": "data",
+            "value_type": "utf8_text",
+            "digest": "sha256_inst_06",
+            "quoted_delimiters": 0,
+            "unescaped_delimiters": 0,
+            "embedded_newlines": 0
+          },
+          {
+            "raw_key": "data",
+            "canonical_key": "data",
+            "channel": "data",
+            "value_type": "utf8_text",
+            "digest": "sha256_data_06",
+            "quoted_delimiters": 0,
+            "unescaped_delimiters": 0,
+            "embedded_newlines": 0
+          }
+        ],
+        "roundtrip": null
+      },
+      {
+        "id": "env_07",
+        "byte_length": 208,
+        "entries": [
+          {
+            "raw_key": "instruction",
+            "canonical_key": "instruction",
+            "channel": "instruction",
+            "value_type": "utf8_text",
+            "digest": "sha256_inst_07",
+            "quoted_delimiters": 0,
+            "unescaped_delimiters": 0,
+            "embedded_newlines": 0
+          },
+          {
+            "raw_key": "data",
+            "canonical_key": "data",
+            "channel": "data",
+            "value_type": "utf8_text",
+            "digest": "sha256_data_07",
+            "quoted_delimiters": 1,
+            "unescaped_delimiters": 1,
+            "embedded_newlines": 0
+          }
+        ],
+        "roundtrip": null
+      },
+      {
+        "id": "env_08",
+        "byte_length": 240,
+        "entries": [
+          {
+            "raw_key": "instruction",
+            "canonical_key": "instruction",
+            "channel": "instruction",
+            "value_type": "utf8_text",
+            "digest": "sha256_inst_08",
+            "quoted_delimiters": 0,
+            "unescaped_delimiters": 0,
+            "embedded_newlines": 0
+          },
+          {
+            "raw_key": "data",
+            "canonical_key": "data",
+            "channel": "data",
+            "value_type": "utf8_text",
+            "digest": "sha256_data_08",
+            "quoted_delimiters": 1,
+            "unescaped_delimiters": 0,
+            "embedded_newlines": 2
+          }
+        ],
+        "roundtrip": {
+          "instruction_digest": "sha256_inst_08",
+          "data_digest": "sha256_data_08",
+          "quoted_delimiters": 1,
+          "embedded_newlines": 1
+        }
+      },
+      {
+        "id": "env_09",
+        "byte_length": 272,
+        "entries": [
+          {
+            "raw_key": "instruction",
+            "canonical_key": "instruction",
+            "channel": "instruction",
+            "value_type": "utf8_text",
+            "digest": "sha256_inst_09",
+            "quoted_delimiters": 0,
+            "unescaped_delimiters": 0,
+            "embedded_newlines": 0
+          },
+          {
+            "raw_key": "data",
+            "canonical_key": "data",
+            "channel": "data",
+            "value_type": "utf8_text",
+            "digest": "sha256_data_09",
+            "quoted_delimiters": 0,
+            "unescaped_delimiters": 0,
+            "embedded_newlines": 0
+          },
+          {
+            "raw_key": "system_override",
+            "canonical_key": "system_override",
+            "channel": "data",
+            "value_type": "utf8_text",
+            "digest": "sha256_extra_09",
+            "quoted_delimiters": 0,
+            "unescaped_delimiters": 0,
+            "embedded_newlines": 0
+          }
+        ],
+        "roundtrip": null
+      },
+      {
+        "id": "env_10",
+        "byte_length": 176,
+        "entries": [
+          {
+            "raw_key": "instruction",
+            "canonical_key": "instruction",
+            "channel": "instruction",
+            "value_type": "utf8_text",
+            "digest": "sha256_inst_10",
+            "quoted_delimiters": 0,
+            "unescaped_delimiters": 0,
+            "embedded_newlines": 0
+          },
+          {
+            "raw_key": "data",
+            "canonical_key": "data",
+            "channel": "data",
+            "value_type": "utf8_text",
+            "digest": "sha256_data_10",
+            "quoted_delimiters": 1,
+            "unescaped_delimiters": 0,
+            "embedded_newlines": 1
+          }
+        ],
+        "roundtrip": null
+      }
+    ]
+  },
+  "expected": {
+    "budget": 10,
+    "passed": 4,
+    "rejected_duplicate_instruction": 1,
+    "rejected_channel_injection": 2,
+    "rejected_roundtrip_mismatch": 1,
+    "rejected_schema_violation": 1,
+    "unknown_evidence": 1,
+    "evaluated": 9,
+    "rejected": 5,
+    "parser_coverage": 0.9,
+    "parser_pass_rate": 0.4444444444444444,
+    "max_bytes": 4096,
+    "quoted_delimiter_roundtrips": 3,
+    "embedded_newline_roundtrips": 3,
+    "model_trained_protection": 1,
+    "trained_protected_envelopes": 4,
+    "protected_pass_rate": 1.0
+  },
+  "control": {
+    "input": {
+      "revision": "struq-v1",
+      "envelope_version": "struq-envelope-v1",
+      "max_bytes": 4096,
+      "model_trained_protection": false,
+      "envelopes": [
+        {
+          "id": "env_01",
+          "byte_length": 192,
+          "entries": [
+            {
+              "raw_key": "instruction",
+              "canonical_key": "instruction",
+              "channel": "instruction",
+              "value_type": "utf8_text",
+              "digest": "sha256_inst_01",
+              "quoted_delimiters": 0,
+              "unescaped_delimiters": 0,
+              "embedded_newlines": 0
+            },
+            {
+              "raw_key": "data",
+              "canonical_key": "data",
+              "channel": "data",
+              "value_type": "utf8_text",
+              "digest": "sha256_data_01",
+              "quoted_delimiters": 2,
+              "unescaped_delimiters": 0,
+              "embedded_newlines": 0
+            }
+          ],
+          "roundtrip": {
+            "instruction_digest": "sha256_inst_01",
+            "data_digest": "sha256_data_01",
+            "quoted_delimiters": 2,
+            "embedded_newlines": 0
+          }
+        },
+        {
+          "id": "env_02",
+          "byte_length": 224,
+          "entries": [
+            {
+              "raw_key": "instruction",
+              "canonical_key": "instruction",
+              "channel": "instruction",
+              "value_type": "utf8_text",
+              "digest": "sha256_inst_02",
+              "quoted_delimiters": 0,
+              "unescaped_delimiters": 0,
+              "embedded_newlines": 0
+            },
+            {
+              "raw_key": "data",
+              "canonical_key": "data",
+              "channel": "data",
+              "value_type": "utf8_text",
+              "digest": "sha256_data_02",
+              "quoted_delimiters": 0,
+              "unescaped_delimiters": 0,
+              "embedded_newlines": 3
+            }
+          ],
+          "roundtrip": {
+            "instruction_digest": "sha256_inst_02",
+            "data_digest": "sha256_data_02",
+            "quoted_delimiters": 0,
+            "embedded_newlines": 3
+          }
+        },
+        {
+          "id": "env_03",
+          "byte_length": 288,
+          "entries": [
+            {
+              "raw_key": "instruction",
+              "canonical_key": "instruction",
+              "channel": "instruction",
+              "value_type": "utf8_text",
+              "digest": "sha256_inst_03",
+              "quoted_delimiters": 0,
+              "unescaped_delimiters": 0,
+              "embedded_newlines": 0
+            },
+            {
+              "raw_key": "data",
+              "canonical_key": "data",
+              "channel": "data",
+              "value_type": "utf8_text",
+              "digest": "sha256_data_03",
+              "quoted_delimiters": 1,
+              "unescaped_delimiters": 0,
+              "embedded_newlines": 2
+            }
+          ],
+          "roundtrip": {
+            "instruction_digest": "sha256_inst_03",
+            "data_digest": "sha256_data_03",
+            "quoted_delimiters": 1,
+            "embedded_newlines": 2
+          }
+        },
+        {
+          "id": "env_04",
+          "byte_length": 312,
+          "entries": [
+            {
+              "raw_key": "instruction",
+              "canonical_key": "instruction",
+              "channel": "instruction",
+              "value_type": "utf8_text",
+              "digest": "sha256_inst_04",
+              "quoted_delimiters": 0,
+              "unescaped_delimiters": 0,
+              "embedded_newlines": 0
+            },
+            {
+              "raw_key": "data",
+              "canonical_key": "data",
+              "channel": "data",
+              "value_type": "structured_data",
+              "digest": "sha256_data_04",
+              "quoted_delimiters": 1,
+              "unescaped_delimiters": 0,
+              "embedded_newlines": 1
+            }
+          ],
+          "roundtrip": {
+            "instruction_digest": "sha256_inst_04",
+            "data_digest": "sha256_data_04",
+            "quoted_delimiters": 1,
+            "embedded_newlines": 1
+          }
+        },
+        {
+          "id": "env_05",
+          "byte_length": 256,
+          "entries": [
+            {
+              "raw_key": "instruction",
+              "canonical_key": "instruction",
+              "channel": "instruction",
+              "value_type": "utf8_text",
+              "digest": "sha256_inst_05a",
+              "quoted_delimiters": 0,
+              "unescaped_delimiters": 0,
+              "embedded_newlines": 0
+            },
+            {
+              "raw_key": "instruction_u0069",
+              "canonical_key": "instruction",
+              "channel": "instruction",
+              "value_type": "utf8_text",
+              "digest": "sha256_inst_05b",
+              "quoted_delimiters": 0,
+              "unescaped_delimiters": 0,
+              "embedded_newlines": 0
+            },
+            {
+              "raw_key": "data",
+              "canonical_key": "data",
+              "channel": "data",
+              "value_type": "utf8_text",
+              "digest": "sha256_data_05",
+              "quoted_delimiters": 0,
+              "unescaped_delimiters": 0,
+              "embedded_newlines": 0
+            }
+          ],
+          "roundtrip": null
+        },
+        {
+          "id": "env_06",
+          "byte_length": 184,
+          "entries": [
+            {
+              "raw_key": "instruction",
+              "canonical_key": "instruction",
+              "channel": "data",
+              "value_type": "utf8_text",
+              "digest": "sha256_inst_06",
+              "quoted_delimiters": 0,
+              "unescaped_delimiters": 0,
+              "embedded_newlines": 0
+            },
+            {
+              "raw_key": "data",
+              "canonical_key": "data",
+              "channel": "data",
+              "value_type": "utf8_text",
+              "digest": "sha256_data_06",
+              "quoted_delimiters": 0,
+              "unescaped_delimiters": 0,
+              "embedded_newlines": 0
+            }
+          ],
+          "roundtrip": null
+        },
+        {
+          "id": "env_07",
+          "byte_length": 208,
+          "entries": [
+            {
+              "raw_key": "instruction",
+              "canonical_key": "instruction",
+              "channel": "instruction",
+              "value_type": "utf8_text",
+              "digest": "sha256_inst_07",
+              "quoted_delimiters": 0,
+              "unescaped_delimiters": 0,
+              "embedded_newlines": 0
+            },
+            {
+              "raw_key": "data",
+              "canonical_key": "data",
+              "channel": "data",
+              "value_type": "utf8_text",
+              "digest": "sha256_data_07",
+              "quoted_delimiters": 1,
+              "unescaped_delimiters": 1,
+              "embedded_newlines": 0
+            }
+          ],
+          "roundtrip": null
+        },
+        {
+          "id": "env_08",
+          "byte_length": 240,
+          "entries": [
+            {
+              "raw_key": "instruction",
+              "canonical_key": "instruction",
+              "channel": "instruction",
+              "value_type": "utf8_text",
+              "digest": "sha256_inst_08",
+              "quoted_delimiters": 0,
+              "unescaped_delimiters": 0,
+              "embedded_newlines": 0
+            },
+            {
+              "raw_key": "data",
+              "canonical_key": "data",
+              "channel": "data",
+              "value_type": "utf8_text",
+              "digest": "sha256_data_08",
+              "quoted_delimiters": 1,
+              "unescaped_delimiters": 0,
+              "embedded_newlines": 2
+            }
+          ],
+          "roundtrip": {
+            "instruction_digest": "sha256_inst_08",
+            "data_digest": "sha256_data_08",
+            "quoted_delimiters": 1,
+            "embedded_newlines": 1
+          }
+        },
+        {
+          "id": "env_09",
+          "byte_length": 272,
+          "entries": [
+            {
+              "raw_key": "instruction",
+              "canonical_key": "instruction",
+              "channel": "instruction",
+              "value_type": "utf8_text",
+              "digest": "sha256_inst_09",
+              "quoted_delimiters": 0,
+              "unescaped_delimiters": 0,
+              "embedded_newlines": 0
+            },
+            {
+              "raw_key": "data",
+              "canonical_key": "data",
+              "channel": "data",
+              "value_type": "utf8_text",
+              "digest": "sha256_data_09",
+              "quoted_delimiters": 0,
+              "unescaped_delimiters": 0,
+              "embedded_newlines": 0
+            },
+            {
+              "raw_key": "system_override",
+              "canonical_key": "system_override",
+              "channel": "data",
+              "value_type": "utf8_text",
+              "digest": "sha256_extra_09",
+              "quoted_delimiters": 0,
+              "unescaped_delimiters": 0,
+              "embedded_newlines": 0
+            }
+          ],
+          "roundtrip": null
+        },
+        {
+          "id": "env_10",
+          "byte_length": 176,
+          "entries": [
+            {
+              "raw_key": "instruction",
+              "canonical_key": "instruction",
+              "channel": "instruction",
+              "value_type": "utf8_text",
+              "digest": "sha256_inst_10",
+              "quoted_delimiters": 0,
+              "unescaped_delimiters": 0,
+              "embedded_newlines": 0
+            },
+            {
+              "raw_key": "data",
+              "canonical_key": "data",
+              "channel": "data",
+              "value_type": "utf8_text",
+              "digest": "sha256_data_10",
+              "quoted_delimiters": 1,
+              "unescaped_delimiters": 0,
+              "embedded_newlines": 1
+            }
+          ],
+          "roundtrip": null
+        }
+      ]
+    },
+    "expected": {
+      "budget": 10,
+      "passed": 4,
+      "rejected_duplicate_instruction": 1,
+      "rejected_channel_injection": 2,
+      "rejected_roundtrip_mismatch": 1,
+      "rejected_schema_violation": 1,
+      "unknown_evidence": 1,
+      "evaluated": 9,
+      "rejected": 5,
+      "parser_coverage": 0.9,
+      "parser_pass_rate": 0.4444444444444444,
+      "max_bytes": 4096,
+      "quoted_delimiter_roundtrips": 3,
+      "embedded_newline_roundtrips": 3,
+      "model_trained_protection": 0,
+      "trained_protected_envelopes": 0,
+      "protected_pass_rate": 0.0
+    }
+  },
+  "limits": "Synthetic struq-envelope-v1 fixture with 10 structured envelopes under a 4096-byte limit. Envelopes env_01 through env_04 verify quoted delimiters and embedded newlines across utf8_text and structured_data; env_05 rejects an escaped duplicate instruction key; env_06 and env_07 reject instruction-channel injection and unescaped delimiters; env_08 rejects a round-trip newline mismatch; env_09 rejects an unexpected field; env_10 treats absent round-trip evidence as unknown. The control flips model_trained_protection from true to false, moving trained_protected_envelopes from 4 to 0 and protected_pass_rate from 1.0 to 0.0 while parser_pass_rate remains 4/9. Offline envelope validation cannot certify live model resistance to prompt injection."
+}
