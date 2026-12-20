@@ -75,8 +75,7 @@ public struct WorkspaceLauncher: View {
                 Text(verbatim: item.id).lineLimit(2)
                 Spacer()
                 if let fit = state.fits[item.id] {
-                    Text(fit.level == FitLevel.moeTieredStreaming.rawValue ? "Expert streaming" :
-                        (fit.fits ? "Fits in memory" : "Too large"))
+                    Text(fit.isExpertStreaming ? "Expert streaming" : (fit.fits ? "Fits in memory" : "Too large"))
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 } else if !state.fitAttempted.contains(item.id) {

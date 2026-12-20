@@ -78,6 +78,11 @@ struct BasaltMacApp: App {
     @State private var themeStudioModel = OKLCHThemeStudioModel()
     private var model: AppModel? { delegate.model }
 
+    private var missingEngine: some View {
+        ContentUnavailableView("The engine is missing", systemImage: "exclamationmark.triangle",
+                               description: Text("Basalt.app carries its engine in Contents/Helpers/basalt. Set BASALT_HELPER to run from a build folder."))
+    }
+
     private var restrictedWorkspace: some View {
         ContentUnavailableView("Choose another workspace in the main window", systemImage: "rectangle.3.group")
     }
@@ -87,8 +92,7 @@ struct BasaltMacApp: App {
             if let model {
                 RootView(model: model).frame(minWidth: 720, minHeight: 480)
             } else {
-                ContentUnavailableView("The engine is missing", systemImage: "exclamationmark.triangle",
-                                       description: Text("Basalt.app carries its engine in Contents/Helpers/basalt. Set BASALT_HELPER to run from a build folder."))
+                missingEngine
             }
         }
         .commands { WorkspaceCommands() }
@@ -109,12 +113,16 @@ struct BasaltMacApp: App {
         }
         .keyboardShortcut("m", modifiers: [.command, .option])
         Window("Models", id: "library") {
-            if let model, mode.policy.allows(.studio) {
-                LibraryView(store: model.library)
-            } else if let model, mode.policy.allows(.launcher) {
-                WorkspaceLauncher(model: model, presets: false)
-            } else {
+            if !mode.policy.allows(.launcher) {
                 restrictedWorkspace
+            } else if let model {
+                if mode.policy.allows(.studio) {
+                    LibraryView(store: model.library)
+                } else {
+                    WorkspaceLauncher(model: model, presets: false)
+                }
+            } else {
+                missingEngine
             }
         }
         .keyboardShortcut("l", modifiers: [.command, .option])
@@ -127,12 +135,16 @@ struct BasaltMacApp: App {
         }
         .keyboardShortcut("o", modifiers: [.command, .option])
         Window("Compose Profiles", id: "compose") {
-            if let model, mode.policy.allows(.rawCompose) {
-                ComposeProfilesView(store: model.composeProfiles)
-            } else if let model, mode.policy.allows(.launcher) {
-                WorkspaceLauncher(model: model, presets: true)
-            } else {
+            if !mode.policy.allows(.launcher) {
                 restrictedWorkspace
+            } else if let model {
+                if mode.policy.allows(.rawCompose) {
+                    ComposeProfilesView(store: model.composeProfiles)
+                } else {
+                    WorkspaceLauncher(model: model, presets: true)
+                }
+            } else {
+                missingEngine
             }
         }
         .keyboardShortcut("c", modifiers: [.command, .option])

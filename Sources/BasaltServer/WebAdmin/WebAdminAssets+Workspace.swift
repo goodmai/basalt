@@ -45,6 +45,7 @@ extension WebAdminAssets {
   });
   document.addEventListener("keydown", event => {
     if (event.defaultPrevented || event.isComposing || event.shiftKey || event.repeat) return;
+    if (event.getModifierState?.("AltGraph")) return;
     const command = event.metaKey && !event.ctrlKey && !event.altKey;
     const alternate = !event.metaKey && event.ctrlKey && event.altKey;
     if (!(command || alternate) || !/^Digit[1-4]$/.test(event.code)) return;
