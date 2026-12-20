@@ -455,10 +455,10 @@ extension GenerationLauncher {
             promptTokenCount: promptTokens, context: context, iterator: iterator, tools: tools, toolCallPolicy: params.toolCallPolicy, since: started)
     }
 
-    func uncached(_ iterator: some TokenIteratorProtocol, layers: [any KVCache]? = nil) -> MLXInferenceEngine.GenerationLaunch {
+    func uncached(_ iterator: some TokenIteratorProtocol, layers: [any KVCache]? = nil, isBlockEmitting: Bool = false) -> MLXInferenceEngine.GenerationLaunch {
         let (stream, task, prefill, onyx) = handing(iterator, promptTokens: input.text.tokens.dim(-1))
         return MLXInferenceEngine.GenerationLaunch(
-            stream: stream, task: task, cache: nil, reusedTokens: 0, prefillSeconds: prefill, onyxReasoning: onyx, stateLayers: layers)
+            stream: stream, task: task, cache: nil, reusedTokens: 0, prefillSeconds: prefill, onyxReasoning: onyx, stateLayers: layers, isBlockEmitting: isBlockEmitting)
     }
 
     private func captureSharedPayloadIfNeeded(_ prompt: CachedPrompt) throws -> SharedAPrefillPayload? {

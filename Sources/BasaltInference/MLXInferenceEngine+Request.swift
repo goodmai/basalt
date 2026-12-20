@@ -502,7 +502,7 @@ extension MLXInferenceEngine {
             guardsRepetition: constraint == nil, draftSource: plan.draftSource, confidenceProbe: route.confidenceProbe,
             onyxReasoning: launch.onyxReasoning, budgetClosing: Self.budgetClosing(request, profile: profile, reasoning: launch.reasoningConfig),
             specialClosers: prompt.specialClosers, closesThinking: route.closesThinking, ringFailure: launch.ringFailure,
-            stepJEPATrace: launch.stepJEPATrace))
+            stepJEPATrace: launch.stepJEPATrace, prefillSeconds: launch.prefillSeconds, isBlockEmitting: launch.isBlockEmitting))
         let inputs = RelayInputs(
             stream: launch.stream, task: launch.task, prefillSeconds: launch.prefillSeconds,
             promptTokens: prompt.tokens, namespace: route.namespace, leaseID: route.leaseID, epoch: route.epoch, constraint: constraint,

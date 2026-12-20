@@ -26,6 +26,8 @@ struct GenerationRelay: Sendable {
         var closesThinking = false
         var ringFailure: RingFailureAlarm? = nil
         var stepJEPATrace: StepJEPARolloutTrace? = nil
+        var prefillSeconds: TimeInterval = 0
+        var isBlockEmitting = false
     }
 
     let setup: Setup
@@ -115,13 +117,21 @@ struct GenerationRelay: Sendable {
             measured.highConfidenceDraftRejections = Swift.max(0, telemetry.draftTokenCount - telemetry.acceptedDraftTokenCount)
             confidence = measured
         }
+        let completionTokens = lastInfo?.generationTokenCount ?? tokenCount
+        let tokensPerSecond = Self.resolveTokensPerSecond(
+            completionTokens: completionTokens,
+            reportedTokensPerSecond: lastInfo?.tokensPerSecond ?? 0,
+            generationTime: generationTime,
+            prefillSeconds: setup.prefillSeconds,
+            isBlockEmitting: setup.isBlockEmitting
+        )
         return GenerationResponse(
             generatedText: "",
             reasoningText: nil,
             promptTokens: lastInfo.map { setup.reusedTokens + $0.promptTokenCount } ?? setup.promptTokens,
             cachedPromptTokens: setup.reusedTokens,
-            completionTokens: lastInfo?.generationTokenCount ?? tokenCount,
-            tokensPerSecond: lastInfo?.tokensPerSecond ?? 0,
+            completionTokens: completionTokens,
+            tokensPerSecond: tokensPerSecond,
             generationTime: generationTime,
             timeToFirstToken: timeToFirstToken,
             memory: memory,
@@ -148,6 +158,21 @@ struct GenerationRelay: Sendable {
 }
 
 extension GenerationRelay {
+    package static func resolveTokensPerSecond(
+        completionTokens: Int,
+        reportedTokensPerSecond: Double,
+        generationTime: Double,
+        prefillSeconds: Double,
+        isBlockEmitting: Bool
+    ) -> Double {
+        guard isBlockEmitting else { return reportedTokensPerSecond }
+        guard completionTokens > 0, generationTime > 0, generationTime.isFinite else { return 0 }
+        let safePrefill = prefillSeconds.isFinite && prefillSeconds > 0 ? prefillSeconds : 0
+        let decodeDuration = generationTime - safePrefill
+        let effectiveDuration = decodeDuration > 0 ? decodeDuration : generationTime
+        return Double(completionTokens) / effectiveDuration
+    }
+
     var isThinkingAtEnd: Bool { splitter.isThinking || insideFrame }
     var completionTokenCount: Int { lastInfo?.generationTokenCount ?? tokenCount }
     var answerTokenCount: Int { answerTokens }

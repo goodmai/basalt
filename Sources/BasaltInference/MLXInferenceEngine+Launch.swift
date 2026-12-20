@@ -83,6 +83,7 @@ extension MLXInferenceEngine {
         var sharedAPrefill: SharedAPrefillPayload? = nil
         var pagedUsage: PagedKVUsage? = nil
         var stepJEPATrace: StepJEPARolloutTrace? = nil
+        var isBlockEmitting = false
     }
 
     static func launch(input: LMInput, prompt: CachedPrompt, options: LaunchOptions, context: ModelContext) throws -> GenerationLaunch {
@@ -118,12 +119,12 @@ extension MLXInferenceEngine {
         if let model = context.model as? FLUNGModel, model.configuration.flowMap {
             return start.uncached(try FLUNGFlowTokenIterator(
                 model: model, input: input, parameters: options.params,
-                stopTokenIds: DiffusionTokenIterator.stopTokens(context.configuration, tokenizer: context.tokenizer, extra: ["<|im_end|>"])))
+                stopTokenIds: DiffusionTokenIterator.stopTokens(context.configuration, tokenizer: context.tokenizer, extra: ["<|im_end|>"])), isBlockEmitting: true)
         }
         if let diffusion = options.diffusion, let model = context.model as? any DiffusionLanguageModel {
             return start.uncached(try DiffusionTokenIterator(
                 model: model, input: input, maxTokens: options.params.maxTokens, config: diffusion,
-                stopTokenIds: DiffusionTokenIterator.stopTokens(context.configuration, tokenizer: context.tokenizer, extra: model.additionalStopTokens)))
+                stopTokenIds: DiffusionTokenIterator.stopTokens(context.configuration, tokenizer: context.tokenizer, extra: model.additionalStopTokens)), isBlockEmitting: true)
         }
         if let photon = context.model as? PHOTONModel,
            photon.decodeBoostRuntime?.options.requiresCustomIterator == true,
