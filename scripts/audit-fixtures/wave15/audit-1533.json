@@ -1,0 +1,87 @@
+{
+  "method": "sparse-autoencoders",
+  "issue": 1533,
+  "input": {
+    "revision": "sae-cov-v1",
+    "evaluation_unit": "token-activations",
+    "exclusion_rule": "bos-and-pad-excluded",
+    "dictionary_revision": "sae-dict-v1",
+    "layer_revision": "layer-12-resid-post",
+    "evaluation_partition": "eval-heldout-v1",
+    "training_partition": "train-v1",
+    "observation_count": 8,
+    "firing_counts": [
+      8,
+      0,
+      2,
+      4
+    ],
+    "reconstruction_squared_error": 2,
+    "reference_energy": 8,
+    "comparison_dictionary_revision": "sae-dict-v1",
+    "comparison_layer_revision": "layer-12-resid-post",
+    "comparison_firing_counts": [
+      6,
+      1,
+      2,
+      0
+    ]
+  },
+  "expected": {
+    "budget": 8,
+    "feature_count": 4,
+    "dead_features": 1,
+    "active_features": 3,
+    "dead_feature_fraction": 0.25,
+    "active_intersection_count": 2,
+    "active_union_count": 4,
+    "active_set_jaccard": 0.5,
+    "reconstruction_squared_error": 2,
+    "reference_energy": 8,
+    "normalized_reconstruction_error": 0.25,
+    "passes_nonconstant_check": 1
+  },
+  "control": {
+    "input": {
+      "revision": "sae-cov-v1",
+      "evaluation_unit": "token-activations",
+      "exclusion_rule": "bos-and-pad-excluded",
+      "dictionary_revision": "sae-dict-v1",
+      "layer_revision": "layer-12-resid-post",
+      "evaluation_partition": "eval-heldout-v1",
+      "training_partition": "train-v1",
+      "observation_count": 8,
+      "firing_counts": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "reconstruction_squared_error": 8,
+      "reference_energy": 8,
+      "comparison_dictionary_revision": "sae-dict-v1",
+      "comparison_layer_revision": "layer-12-resid-post",
+      "comparison_firing_counts": [
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    "expected": {
+      "budget": 8,
+      "feature_count": 4,
+      "dead_features": 4,
+      "active_features": 0,
+      "dead_feature_fraction": 1,
+      "active_intersection_count": 0,
+      "active_union_count": 0,
+      "active_set_jaccard": 0,
+      "reconstruction_squared_error": 8,
+      "reference_energy": 8,
+      "normalized_reconstruction_error": 1,
+      "passes_nonconstant_check": 0
+    }
+  },
+  "limits": "Synthetic v1 sparse autoencoder interpretability coverage fixture pinned to dictionary sae-dict-v1 on layer-12-resid-post with disjoint evaluation_partition eval-heldout-v1 and training_partition train-v1, eight observations, four features ([8, 0, 2, 4] vs comparison [6, 1, 2, 0]), reconstruction_squared_error=2, and reference_energy=8. Primary input yields dead_feature_fraction=0.25, active_set_jaccard=0.5 (2/4), normalized_reconstruction_error=0.25, and passes_nonconstant_check=1 without exporting feature indices, coordinates, or activations. The control represents a constant-mean all-dead dictionary (firing_counts=[0, 0, 0, 0], reconstruction_squared_error=8, reference_energy=8) yielding dead_feature_fraction=1.0, active_union_count=0, active_set_jaccard=0.0, normalized_reconstruction_error=1.0, and passes_nonconstant_check=0. Unmatched dictionary or layer revisions, overlapping partitions, firing counts outside 0...observation_count, zero or negative reference energy, unknown or coordinate fields, and algebraically infeasible Compose summaries are rejected. Report-only offline evidence cannot certify a model."
+}

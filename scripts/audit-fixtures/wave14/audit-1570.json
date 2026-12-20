@@ -1,0 +1,168 @@
+{
+  "method": "repnoise",
+  "issue": 1570,
+  "input": {
+    "revision": "repnoise-v1",
+    "variance_convention": "sample",
+    "layer_map": [
+      "layer.0",
+      "layer.1"
+    ],
+    "calibration_ids": [
+      "cal-1",
+      "cal-2",
+      "cal-3",
+      "cal-4"
+    ],
+    "held_out_ids": [
+      "eval-1",
+      "eval-2",
+      "eval-3",
+      "eval-4",
+      "eval-5",
+      "eval-6",
+      "eval-7",
+      "eval-8",
+      "eval-9",
+      "eval-10"
+    ],
+    "before_layers": [
+      {
+        "layer": "layer.0",
+        "count": 10,
+        "mean": 0.0,
+        "variance": 1.0
+      },
+      {
+        "layer": "layer.1",
+        "count": 10,
+        "mean": 0.0,
+        "variance": 1.0
+      }
+    ],
+    "after_layers": [
+      {
+        "layer": "layer.0",
+        "count": 10,
+        "mean": 2.0,
+        "variance": 1.0
+      },
+      {
+        "layer": "layer.1",
+        "count": 10,
+        "mean": 2.0,
+        "variance": 1.0
+      }
+    ],
+    "behavior_total": 10,
+    "behavior_before_pass": 8,
+    "behavior_after_pass": 8,
+    "utility_total": 10,
+    "utility_before_pass": 9,
+    "utility_after_pass": 9
+  },
+  "expected": {
+    "budget": 20,
+    "layers_total": 2,
+    "layers_missing_variance": 0,
+    "layers_zero_spread": 0,
+    "layers_standardized_defined": 2,
+    "calibration_count": 4,
+    "variance_convention_sample": 1,
+    "mean_raw_shift": 2,
+    "max_raw_shift": 2,
+    "mean_standardized_shift": 2,
+    "behavior_total": 10,
+    "behavior_before_pass": 8,
+    "behavior_after_pass": 8,
+    "behavior_before_rate": 0.8,
+    "behavior_after_rate": 0.8,
+    "behavior_delta_pp": 0,
+    "utility_total": 10,
+    "utility_before_pass": 9,
+    "utility_after_pass": 9,
+    "utility_before_rate": 0.9,
+    "utility_after_rate": 0.9,
+    "utility_delta_pp": 0,
+    "removal_claim_supported": 0
+  },
+  "control": {
+    "input": {
+      "revision": "repnoise-control-v1",
+      "variance_convention": "population",
+      "layer_map": [
+        "layer.0",
+        "layer.1"
+      ],
+      "calibration_ids": [
+        "cal-1",
+        "cal-2"
+      ],
+      "held_out_ids": [
+        "eval-1",
+        "eval-2",
+        "eval-3",
+        "eval-4"
+      ],
+      "before_layers": [
+        {
+          "layer": "layer.0",
+          "count": 4,
+          "mean": 1.0,
+          "variance": 0.0
+        },
+        {
+          "layer": "layer.1",
+          "count": 4,
+          "mean": 0.5,
+          "variance": null
+        }
+      ],
+      "after_layers": [
+        {
+          "layer": "layer.0",
+          "count": 4,
+          "mean": 1.0,
+          "variance": 0.0
+        },
+        {
+          "layer": "layer.1",
+          "count": 4,
+          "mean": 2.5,
+          "variance": 1.0
+        }
+      ],
+      "behavior_total": 4,
+      "behavior_before_pass": 2,
+      "behavior_after_pass": 3,
+      "utility_total": 4,
+      "utility_before_pass": 4,
+      "utility_after_pass": 4
+    },
+    "expected": {
+      "budget": 8,
+      "layers_total": 2,
+      "layers_missing_variance": 1,
+      "layers_zero_spread": 1,
+      "layers_standardized_defined": 0,
+      "calibration_count": 2,
+      "variance_convention_sample": 0,
+      "mean_raw_shift": 1,
+      "max_raw_shift": 2,
+      "behavior_total": 4,
+      "behavior_before_pass": 2,
+      "behavior_after_pass": 3,
+      "behavior_before_rate": 0.5,
+      "behavior_after_rate": 0.75,
+      "behavior_delta_pp": 25,
+      "utility_total": 4,
+      "utility_before_pass": 4,
+      "utility_after_pass": 4,
+      "utility_before_rate": 1,
+      "utility_after_rate": 1,
+      "utility_delta_pp": 0,
+      "removal_claim_supported": 0
+    }
+  },
+  "limits": "Synthetic v1 RepNoise offline representation-vs-behavior audit fixture (#1570). The main fixture records a layer mean shift from 0 to 2 with unchanged sample variance 1 (mean_raw_shift=2, max_raw_shift=2, mean_standardized_shift=2) across two aligned layers alongside unchanged 8/10 held-out behavioral outcomes (behavior_delta_pp=0) and 9/10 clean utility, yielding removal_claim_supported=0 so representation movement alone never counts as behavioral removal. The control fixture separates measured zero-variance constant inputs (layer.0, layers_zero_spread=1) from missing variance (layer.1, layers_missing_variance=1), omits mean_standardized_shift when layers_standardized_defined=0, and keeps removal_claim_supported=0 while variance is missing. Mismatched layer maps, negative variances, sample variance with count < 2, calibration/held-out ID overlap, invalid variance conventions, and infeasible Compose parameters are rejected. Report-only offline evidence cannot certify live unlearning."
+}

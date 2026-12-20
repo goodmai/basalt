@@ -15,6 +15,9 @@ extension BenchmarkSuiteSpec {
                 || EvaluationAuditMethod(rawValue: method) != nil
                 || BoundaryAlignmentAuditMethod(rawValue: method) != nil
                 || FineTuningAuditMethod(rawValue: method) != nil
+                || SafeguardAuditMethod(rawValue: method) != nil
+                || InterpretabilityAuditMethod(rawValue: method) != nil
+                || ReadoutAuditMethod(rawValue: method) != nil
         }
     }
 }

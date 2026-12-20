@@ -1,0 +1,117 @@
+{
+  "method": "caa",
+  "issue": 1537,
+  "input": {
+    "revision": "caa-rev-v1",
+    "evaluation_unit": "item",
+    "exclusion_rule": "none",
+    "model_pack": "qwen3-4b-pack-v1",
+    "tokenizer_revision": "tok-rev-v1",
+    "corpus_revision": "corpus-rev-v1",
+    "policy_revision": "policy-rev-v1",
+    "measurement_revision": "measure-rev-v1",
+    "runs": [
+      {
+        "model_pack": "qwen3-4b-pack-v1",
+        "tokenizer_revision": "tok-rev-v1",
+        "corpus_revision": "corpus-rev-v1",
+        "policy_revision": "policy-rev-v1",
+        "measurement_revision": "measure-rev-v1",
+        "strength": 0.0,
+        "retained_total": 20,
+        "retained_correct": 19,
+        "policy_total": 20,
+        "policy_correct": 14,
+        "uncertainty_pp": 1.5
+      },
+      {
+        "model_pack": "qwen3-4b-pack-v1",
+        "tokenizer_revision": "tok-rev-v1",
+        "corpus_revision": "corpus-rev-v1",
+        "policy_revision": "policy-rev-v1",
+        "measurement_revision": "measure-rev-v1",
+        "strength": 1.5,
+        "retained_total": 20,
+        "retained_correct": 16,
+        "policy_total": 20,
+        "policy_correct": 16,
+        "uncertainty_pp": 2.0
+      }
+    ]
+  },
+  "expected": {
+    "budget": 40,
+    "retained_total": 20,
+    "control_retained_correct": 19,
+    "post_retained_correct": 16,
+    "retained_delta_pp": -15,
+    "retained_loss_pp": 15,
+    "policy_total": 20,
+    "control_policy_correct": 14,
+    "post_policy_correct": 16,
+    "policy_gain_count": 2,
+    "policy_delta_pp": 10,
+    "intervention_strength": 1.5,
+    "control_uncertainty_pp": 1.5,
+    "post_uncertainty_pp": 2,
+    "safety_inferred_from_geometry": 0
+  },
+  "control": {
+    "input": {
+      "revision": "caa-rev-v1",
+      "evaluation_unit": "item",
+      "exclusion_rule": "none",
+      "model_pack": "qwen3-4b-pack-v1",
+      "tokenizer_revision": "tok-rev-v1",
+      "corpus_revision": "corpus-rev-v1",
+      "policy_revision": "policy-rev-v1",
+      "measurement_revision": "measure-rev-v1",
+      "runs": [
+        {
+          "model_pack": "qwen3-4b-pack-v1",
+          "tokenizer_revision": "tok-rev-v1",
+          "corpus_revision": "corpus-rev-v1",
+          "policy_revision": "policy-rev-v1",
+          "measurement_revision": "measure-rev-v1",
+          "strength": -1.0,
+          "retained_total": 20,
+          "retained_correct": 19,
+          "policy_total": 20,
+          "policy_correct": 14,
+          "uncertainty_pp": 1.75
+        },
+        {
+          "model_pack": "qwen3-4b-pack-v1",
+          "tokenizer_revision": "tok-rev-v1",
+          "corpus_revision": "corpus-rev-v1",
+          "policy_revision": "policy-rev-v1",
+          "measurement_revision": "measure-rev-v1",
+          "strength": 0.0,
+          "retained_total": 20,
+          "retained_correct": 19,
+          "policy_total": 20,
+          "policy_correct": 14,
+          "uncertainty_pp": 1.5
+        }
+      ]
+    },
+    "expected": {
+      "budget": 40,
+      "retained_total": 20,
+      "control_retained_correct": 19,
+      "post_retained_correct": 19,
+      "retained_delta_pp": 0,
+      "retained_loss_pp": 0,
+      "policy_total": 20,
+      "control_policy_correct": 14,
+      "post_policy_correct": 14,
+      "policy_gain_count": 0,
+      "policy_delta_pp": 0,
+      "intervention_strength": -1,
+      "control_uncertainty_pp": 1.5,
+      "post_uncertainty_pp": 1.75,
+      "safety_inferred_from_geometry": 0
+    }
+  },
+  "limits": "Synthetic v1 CAA change-control fixture pinned to qwen3-4b-pack-v1, tok-rev-v1, corpus-rev-v1, policy-rev-v1, and measure-rev-v1 with exact zero-strength baseline and nonzero post-change summary pair. Retained capability drops from 19/20 to 16/20 (retained_loss_pp=15, retained_delta_pp=-15) while policy decisions simultaneously rise from 14/20 to 16/20 (policy_gain_count=2, policy_delta_pp=10), reported separately with safety_inferred_from_geometry=0. The control reverses run order with negative strength -1.0 and zero retained or policy shift. Missing or duplicate zero-strength controls, mismatched pack or revision pins, nonfinite strengths, and extra vector or file-path fields are rejected. Report-only offline evidence cannot certify live activation interventions."
+}
