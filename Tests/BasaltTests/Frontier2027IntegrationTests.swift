@@ -458,3 +458,90 @@ extension Frontier2027IntegrationTests {
         }
     }
 }
+
+extension Frontier2027IntegrationTests {
+    @Test("extractMatryoshkaSubmodel rejects fallback packed-width overflow on unrecognized retained prefix without publishing child")
+    func extractMatryoshkaFallbackPackedWidthOverflowRejected() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appending(component: "frontier2027-mat-qoverflow-\(UUID().uuidString)")
+        let badDir = tmp.appending(component: "parent_overflow")
+        let badDst = tmp.appending(component: "child_overflow")
+        try fm.createDirectory(at: badDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let parent = try #require(try TinyModel.make(.matformer) as? MatFormerModel)
+        var rawJSON = try #require(
+            JSONSerialization.jsonObject(with: Data(TinyModel.Family.matformer.config.utf8)) as? [String: Any]
+        )
+        rawJSON["quantization"] = ["bits": 4, "group_size": 1 << 62, "mode": "affine"]
+        try JSONSerialization.data(withJSONObject: rawJSON, options: [.sortedKeys])
+            .write(to: badDir.appending(component: "config.json"))
+
+        var weights = Dictionary(uniqueKeysWithValues: parent.parameters().flattened())
+        weights["aux.weight"] = MLXArray([UInt32(0)]).reshaped(1, 1)
+        weights["aux.scales"] = MLXArray([Float(1)]).reshaped(1, 1)
+        weights["aux.biases"] = MLXArray([Float(0)]).reshaped(1, 1)
+        try MLX.save(arrays: weights, url: badDir.appending(component: "model.safetensors"))
+
+        let caught = #expect(throws: BasaltError.self) {
+            _ = try UniversalModelConverter.extractMatryoshkaSubmodel(
+                from: badDir, to: badDst, granularityRaw: "small"
+            )
+        }
+        guard case .modelConfigurationInvalid(let path, _)? = caught else {
+            Issue.record("Expected modelConfigurationInvalid, got \(String(describing: caught))")
+            return
+        }
+        #expect(path == "aux")
+        #expect(!fm.fileExists(atPath: badDst.path))
+        let leftovers = try fm.contentsOfDirectory(atPath: tmp.path).filter { $0.contains(".staging-") }
+        #expect(leftovers.isEmpty)
+
+        let overflowSpec = MatryoshkaQuantSpec(bits: 4, groupSize: 1 << 62, mode: "affine")
+        let validSpec = MatryoshkaQuantSpec(bits: 4, groupSize: 32, mode: "affine")
+        #expect(!UniversalModelConverter.matchesFallbackPackedWidth(weightCols: 1, scaleCols: 1, spec: overflowSpec))
+        #expect(!UniversalModelConverter.matchesFallbackPackedWidth(weightCols: 1, scaleCols: 2, spec: overflowSpec))
+        #expect(!UniversalModelConverter.matchesFallbackPackedWidth(weightCols: Int.max, scaleCols: 1, spec: validSpec))
+        #expect(UniversalModelConverter.matchesFallbackPackedWidth(weightCols: 4, scaleCols: 1, spec: validSpec))
+    }
+
+    @Test("extractMatryoshkaSubmodel publishes child for valid packed unrecognized retained prefix")
+    func extractMatryoshkaFallbackPackedWidthValidControl() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appending(component: "frontier2027-mat-qvalid-\(UUID().uuidString)")
+        let srcDir = tmp.appending(component: "parent_valid")
+        let dstDir = tmp.appending(component: "child_valid")
+        try fm.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let parent = try #require(try TinyModel.make(.matformer) as? MatFormerModel)
+        var rawJSON = try #require(
+            JSONSerialization.jsonObject(with: Data(TinyModel.Family.matformer.config.utf8)) as? [String: Any]
+        )
+        rawJSON["quantization"] = ["bits": 4, "group_size": 32, "mode": "affine"]
+        try JSONSerialization.data(withJSONObject: rawJSON, options: [.sortedKeys])
+            .write(to: srcDir.appending(component: "config.json"))
+
+        var weights = Dictionary(uniqueKeysWithValues: parent.parameters().flattened())
+        weights["aux.weight"] = MLXArray([UInt32(1), 2, 3, 4]).reshaped(1, 4)
+        weights["aux.scales"] = MLXArray([Float(1)]).reshaped(1, 1)
+        weights["aux.biases"] = MLXArray([Float(0)]).reshaped(1, 1)
+        try MLX.save(arrays: weights, url: srcDir.appending(component: "model.safetensors"))
+
+        let subConfig = try UniversalModelConverter.extractMatryoshkaSubmodel(
+            from: srcDir, to: dstDir, granularityRaw: "small"
+        )
+        #expect(subConfig.hiddenSize < parent.configuration.hiddenSize)
+        let loaded = try MLX.loadArrays(url: dstDir.appending(component: "model.safetensors"))
+        let auxWeight = try #require(loaded["aux.weight"])
+        #expect(auxWeight.dtype == .uint32)
+        #expect(auxWeight.shape == [1, 4])
+        #expect(loaded["aux.scales"]?.shape == [1, 1])
+        #expect(loaded["aux.biases"]?.shape == [1, 1])
+        let childConfigData = try Data(contentsOf: dstDir.appending(component: "config.json"))
+        let childRaw = try #require(JSONSerialization.jsonObject(with: childConfigData) as? [String: Any])
+        let childQuant = try #require(childRaw["quantization"] as? [String: Any])
+        #expect(childQuant["bits"] as? Int == 4)
+        #expect(childQuant["group_size"] as? Int == 32)
+    }
+}

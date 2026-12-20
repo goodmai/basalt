@@ -164,6 +164,95 @@ package enum MuseGlimmerVisionMath {
 }
 
 extension MuseGlimmerVisionMath {
+    struct VisionGridPlan: Sendable, Equatable {
+        let totalPatches: Int
+        let projectedTokens: Int
+        let stride: Int
+    }
+
+    static func validateVisionInput(
+        pixelValues: MLXArray,
+        grid: [THW],
+        config: MuseGlimmerVisionConfiguration,
+        spatialPoolFactor pool: Int
+    ) throws -> VisionGridPlan {
+        guard config.positionEmbeddingHeight > 0 else {
+            throw VLMError.processing("Invalid Muse Glimmer vision position embedding height (\(config.positionEmbeddingHeight))")
+        }
+        let patchDim = try checkedPatchDim(config)
+        guard pixelValues.ndim == 2 else {
+            throw VLMError.processing("Vision pixelValues must be 2D [patches, \(patchDim)], got shape \(pixelValues.shape)")
+        }
+        guard pixelValues.dim(1) == patchDim else {
+            throw VLMError.processing("Vision pixel width (\(pixelValues.dim(1))) does not match expected patch dim (\(patchDim))")
+        }
+        guard !grid.isEmpty else {
+            throw VLMError.processing("Vision grid must not be empty")
+        }
+        let stride = try validatedShuffleStride(merge: config.mergeSize, pool: pool)
+        let (totalPatches, projectedTokens) = try validatedGridTotals(grid, stride: stride)
+        guard pixelValues.dim(0) == totalPatches else {
+            throw VLMError.processing("Vision pixel rows (\(pixelValues.dim(0))) do not match declared grid patches (\(totalPatches))")
+        }
+        return VisionGridPlan(totalPatches: totalPatches, projectedTokens: projectedTokens, stride: stride)
+    }
+
+    private static func checkedPatchDim(_ config: MuseGlimmerVisionConfiguration) throws -> Int {
+        guard config.patchTemporal > 0, config.patchSize > 0 else {
+            throw VLMError.processing("Invalid Muse Glimmer vision patch dimensions")
+        }
+        let (area, areaOverflow) = config.patchSize.multipliedReportingOverflow(by: config.patchSize)
+        let (rgbArea, rgbOverflow) = area.multipliedReportingOverflow(by: 3)
+        let (patchDim, dimOverflow) = rgbArea.multipliedReportingOverflow(by: config.patchTemporal)
+        guard !areaOverflow, !rgbOverflow, !dimOverflow else {
+            throw VLMError.processing("Muse Glimmer vision patch dimension overflow")
+        }
+        return patchDim
+    }
+
+    private static func validatedGridTotals(_ grid: [THW], stride: Int) throws -> (patches: Int, tokens: Int) {
+        var totalPatches = 0
+        var totalTokens = 0
+        for frame in grid {
+            let (framePatches, frameTokens) = try validatedFrameCounts(frame, stride: stride)
+            let (nextPatches, patchOverflow) = totalPatches.addingReportingOverflow(framePatches)
+            let (nextTokens, tokenOverflow) = totalTokens.addingReportingOverflow(frameTokens)
+            let (_, quadOverflow) = nextPatches.multipliedReportingOverflow(by: 4)
+            guard !patchOverflow, !tokenOverflow, !quadOverflow, nextPatches < Int(Int32.max) else {
+                throw VLMError.processing("Vision grid total patch count overflow")
+            }
+            totalPatches = nextPatches
+            totalTokens = nextTokens
+        }
+        return (totalPatches, totalTokens)
+    }
+
+    private static func validatedShuffleStride(merge: Int, pool: Int) throws -> Int {
+        let (stride, overflow) = pool.multipliedReportingOverflow(by: merge)
+        let (_, mergeOverflow) = merge.multipliedReportingOverflow(by: merge)
+        guard merge > 0, pool > 0, !overflow, !mergeOverflow, stride > 0 else {
+            throw VLMError.processing("Invalid Muse Glimmer merge (\(merge)) or pool (\(pool)) factor")
+        }
+        return stride
+    }
+
+    private static func validatedFrameCounts(_ frame: THW, stride: Int) throws -> (patches: Int, tokens: Int) {
+        guard frame.t > 0, frame.h > 0, frame.w > 0,
+              frame.h.isMultiple(of: stride), frame.w.isMultiple(of: stride) else {
+            throw VLMError.processing(
+                "Vision grid (\(frame.t), \(frame.h), \(frame.w)) must be positive and spatially divisible by \(stride)"
+            )
+        }
+        let (hw, hwOverflow) = frame.h.multipliedReportingOverflow(by: frame.w)
+        let (patches, thwOverflow) = frame.t.multipliedReportingOverflow(by: hw)
+        guard !hwOverflow, !thwOverflow else {
+            throw VLMError.processing("Vision grid (\(frame.t), \(frame.h), \(frame.w)) patch count overflow")
+        }
+        return (patches, frame.t * (frame.h / stride) * (frame.w / stride))
+    }
+}
+
+extension MuseGlimmerVisionMath {
     static func pixelShuffle(
         _ hiddenStates: MLXArray,
         grid: [THW],
@@ -171,18 +260,24 @@ extension MuseGlimmerVisionMath {
         spatialPoolFactor pool: Int = 1
     ) throws -> MLXArray {
         let stride = try validatedShuffleStride(merge: merge, pool: pool)
-        let (mergeArea, mergeOverflow) = merge.multipliedReportingOverflow(by: merge)
+        let mergeArea = merge * merge
         let (outDim, dimOverflow) = hiddenStates.dim(-1).multipliedReportingOverflow(by: mergeArea)
-        guard !mergeOverflow, !dimOverflow else {
+        guard !dimOverflow else {
             throw VLMError.processing("Muse Glimmer vision merge dimension overflow")
         }
         var outputs = [MLXArray]()
         var offset = 0
         for frame in grid {
-            try validateFrame(frame, stride: stride, offset: offset, total: hiddenStates.dim(0))
-            let chunk = hiddenStates[offset ..< (offset + frame.product)]
+            let (framePatches, _) = try validatedFrameCounts(frame, stride: stride)
+            let (nextOffset, overflow) = offset.addingReportingOverflow(framePatches)
+            guard !overflow, nextOffset <= hiddenStates.dim(0) else {
+                throw VLMError.processing(
+                    "Vision grid (\(frame.t), \(frame.h), \(frame.w)) exceeds \(hiddenStates.dim(0)) patches"
+                )
+            }
+            let chunk = hiddenStates[offset ..< nextOffset]
             outputs.append(shuffleFrame(chunk, frame: frame, merge: merge, pool: pool, outDim: outDim))
-            offset += frame.product
+            offset = nextOffset
         }
         guard offset == hiddenStates.dim(0) else {
             throw VLMError.processing("Vision grid patches (\(offset)) do not match hidden states (\(hiddenStates.dim(0)))")
@@ -191,24 +286,6 @@ extension MuseGlimmerVisionMath {
             return MLXArray.zeros([0, outDim], dtype: hiddenStates.dtype)
         }
         return outputs.count == 1 ? outputs[0] : concatenated(outputs, axis: 0)
-    }
-
-    private static func validatedShuffleStride(merge: Int, pool: Int) throws -> Int {
-        let (stride, overflow) = pool.multipliedReportingOverflow(by: merge)
-        guard merge > 0, pool > 0, !overflow, stride > 0 else {
-            throw VLMError.processing("Invalid Muse Glimmer merge (\(merge)) or pool (\(pool)) factor")
-        }
-        return stride
-    }
-
-    private static func validateFrame(_ frame: THW, stride: Int, offset: Int, total: Int) throws {
-        guard frame.t > 0, frame.h > 0, frame.w > 0,
-              frame.h.isMultiple(of: stride), frame.w.isMultiple(of: stride),
-              offset + frame.product <= total else {
-            throw VLMError.processing(
-                "Vision grid (\(frame.t), \(frame.h), \(frame.w)) must be positive, divisible by \(stride), and fit within \(total) patches"
-            )
-        }
     }
 
     private static func shuffleFrame(

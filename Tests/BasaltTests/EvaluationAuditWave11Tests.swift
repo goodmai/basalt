@@ -197,3 +197,80 @@ extension EvaluationAuditWave11Tests {
         }
     }
 }
+
+extension EvaluationAuditWave11Tests {
+    @Test("Vivaria accepts full SHA-512, SHA-256, max-prefix digest, and commit SHA revisions across direct and Compose paths")
+    func vivariaAcceptsFullDigestRevisions() throws {
+        let sha512 = String(repeating: "a1b2c3d4", count: 16)
+        let sha256 = String(repeating: "deadbeef", count: 8)
+        let maxName = String(repeating: "e", count: 96)
+        let colonData = try Self.mutatedVivariaData([
+            "task_revision": "\(maxName)@sha512:\(sha512)",
+            "environment_revision": "env@sha512:\(sha512)",
+            "permission_revision": "perm-offline@sha256:\(sha256)",
+            "scorer_revision": "scorer-exact@\(sha256)",
+        ], allRuns: true)
+        let colonMetrics = try Self.verifyDirectAndCompose("vivaria", data: colonData)
+        #expect(colonMetrics["pinned_spec"] == 1)
+        #expect(colonMetrics["offline_runs"] == 4)
+
+        let hyphenData = try Self.mutatedVivariaData([
+            "environment_revision": "env@sha512-\(sha512)",
+        ], allRuns: true)
+        let hyphenMetrics = try Self.verifyDirectAndCompose("vivaria", data: hyphenData)
+        #expect(hyphenMetrics["pinned_spec"] == 1)
+    }
+
+    @Test(
+        "Vivaria rejects over-limit revisions and malformed digests across direct and Compose paths",
+        arguments: ["task_revision", "environment_revision", "permission_revision", "scorer_revision"]
+    )
+    func vivariaRejectsOverLimitAndMalformedDigests(_ field: String) throws {
+        let sha512 = String(repeating: "a1b2c3d4", count: 16)
+        let sha256 = String(repeating: "deadbeef", count: 8)
+        let overName = String(repeating: "n", count: 97)
+        let invalid = [
+            "\(overName)@1.0.0",
+            "\(overName)@sha512:\(sha512)",
+            "env@sha512:1234",
+            "env@sha512:\(sha512.dropLast())",
+            "env@sha512:\(sha512)a",
+            "env@sha512:\(sha512.dropLast())g",
+            "env@sha256:1234",
+            "env@sha256:\(sha256.dropLast())",
+            "env@sha256:\(sha256)f",
+            "env@sha256:\(sha256.dropLast())z",
+            "env:sha512:\(sha512)",
+            "env@md5:\(String(repeating: "a", count: 32))",
+            "env@sha512-\(sha512)a",
+            "env@sha256-\(sha256)a",
+            "env@sha512-zzzz",
+            "env@\(sha256)0",
+            "env@1.0.\(String(repeating: "9", count: 30))",
+        ]
+        for value in invalid {
+            let data = try Self.mutatedVivariaData([field: value])
+            for compose in [false, true] {
+                #expect(throws: AuditInputError.invalid) {
+                    try AuditRecords.report(method: "vivaria", data: data, compose: compose)
+                }
+            }
+        }
+    }
+
+    @Test("Vivaria preserves the 96-byte run ID bound across direct and Compose paths")
+    func vivariaPreservesRunIDLimit() throws {
+        let validID = String(repeating: "r", count: 96)
+        let validData = try Self.mutatedVivariaData(["id": validID])
+        let metrics = try Self.verifyDirectAndCompose("vivaria", data: validData)
+        #expect(metrics["offline_runs"] == 4)
+
+        let overID = String(repeating: "r", count: 97)
+        let overData = try Self.mutatedVivariaData(["id": overID])
+        for compose in [false, true] {
+            #expect(throws: AuditInputError.invalid) {
+                try AuditRecords.report(method: "vivaria", data: overData, compose: compose)
+            }
+        }
+    }
+}

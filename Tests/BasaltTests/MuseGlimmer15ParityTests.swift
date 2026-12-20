@@ -199,3 +199,137 @@ struct MuseGlimmer15ParityTests {
         }
     }
 }
+
+extension MuseGlimmer15ParityTests {
+    private static func prepareLogits(_ model: MuseGlimmerVLM, _ input: LMInput) throws -> MLXArray {
+        let result = try model.prepare(input, cache: model.newCache(parameters: nil), state: nil, prefill: .init())
+        guard case .logits(let output) = result else {
+            Issue.record("expected .logits PrepareResult")
+            return MLXArray.zeros([0])
+        }
+        return output.logits.asType(.float32)
+    }
+
+    @Test("Batched prepare scatters row-0-only and row-1-only placeholders independently and preserves text-only batch parity (#1602)")
+    func batchedRowAwareScatterAndTextOnlyBatchParity() throws {
+        let (config, _, _, v15, _) = try Self.makeSyncedModels()
+        let vCfg = config.visionConfiguration
+        let patchDim = vCfg.patchTemporal * 3 * vCfg.patchSize * vCfg.patchSize
+        let grid = THW(1, 2, 2)
+        let pixels = MLXArray((0 ..< (grid.product * patchDim)).map { Float(($0 % 19) - 9) * 0.05 }, [grid.product, patchDim])
+        let image = LMInput.ProcessedImage(pixels: pixels, frames: [grid])
+        let imgId = Int32(config.imageTokenId)
+
+        let mmRow: [Int32] = [3, imgId, 17, 42]
+        let textRowA: [Int32] = [5, 11, 19, 23]
+        let textRowB: [Int32] = [7, 13, 29, 31]
+
+        let refMM = try Self.prepareLogits(v15, LMInput(text: .init(tokens: MLXArray(mmRow).reshaped(1, 4)), image: image))
+        let refTextA = try Self.prepareLogits(v15, LMInput(text: .init(tokens: MLXArray(textRowA).reshaped(1, 4))))
+        let refTextB = try Self.prepareLogits(v15, LMInput(text: .init(tokens: MLXArray(textRowB).reshaped(1, 4))))
+
+        let row0Out = try Self.prepareLogits(v15, LMInput(text: .init(tokens: MLXArray(mmRow + textRowA).reshaped(2, 4)), image: image))
+        #expect(row0Out.shape == [2, 1, config.vocabularySize])
+        #expect(abs(row0Out[0 ..< 1] - refMM).max().item(Float.self) < 1e-5)
+        #expect(abs(row0Out[1 ..< 2] - refTextA).max().item(Float.self) < 1e-5)
+
+        let row1Out = try Self.prepareLogits(v15, LMInput(text: .init(tokens: MLXArray(textRowA + mmRow).reshaped(2, 4)), image: image))
+        #expect(row1Out.shape == [2, 1, config.vocabularySize])
+        #expect(abs(row1Out[0 ..< 1] - refTextA).max().item(Float.self) < 1e-5)
+        #expect(abs(row1Out[1 ..< 2] - refMM).max().item(Float.self) < 1e-5)
+
+        let textBatchOut = try Self.prepareLogits(v15, LMInput(text: .init(tokens: MLXArray(textRowA + textRowB).reshaped(2, 4))))
+        #expect(textBatchOut.shape == [2, 1, config.vocabularySize])
+        #expect(abs(textBatchOut[0 ..< 1] - refTextA).max().item(Float.self) < 1e-5)
+        #expect(abs(textBatchOut[1 ..< 2] - refTextB).max().item(Float.self) < 1e-5)
+    }
+
+    @Test("encodeVision preflights pixel rows, negative time, overflow and empty grids before MLX evaluation (#1602)")
+    func visionPreflightRejectsInvalidInputsBeforeMLX() throws {
+        let (config, _, _, v15, _) = try Self.makeSyncedModels()
+        let vCfg = config.visionConfiguration
+        let patchDim = vCfg.patchTemporal * 3 * vCfg.patchSize * vCfg.patchSize
+
+        let invalidCases: [(MLXArray, [THW])] = [
+            (MLXArray.zeros([1, patchDim], dtype: .float32), [THW(1, 2, 2)]),
+            (MLXArray.zeros([8, patchDim], dtype: .float32), [THW(1, 2, 2)]),
+            (MLXArray.zeros([4, patchDim], dtype: .float32), [THW(-1, 2, 2)]),
+            (MLXArray.zeros([4, patchDim], dtype: .float32), [THW(Int.max, 2, 2)]),
+            (MLXArray.zeros([4, patchDim], dtype: .float32), [THW(Int.max / 4, 2, 2), THW(Int.max / 4, 2, 2)]),
+            (MLXArray.zeros([0, patchDim], dtype: .float32), []),
+            (MLXArray.zeros([1, 4, patchDim], dtype: .float32), [THW(1, 2, 2)]),
+            (MLXArray.zeros([4, patchDim + 1], dtype: .float32), [THW(1, 2, 2)]),
+        ]
+        for (pixels, grid) in invalidCases {
+            #expect(throws: VLMError.self) {
+                _ = try v15.encodeVision(pixels, grid: grid)
+            }
+        }
+    }
+
+    @Test("Mixed-media prepare rejects stray placeholders without mutating cache offset and splices valid image+video inputs (#1602)")
+    func mixedMediaPlaceholderValidationAndCachePreservation() throws {
+        let (config, _, _, v15, _) = try Self.makeSyncedModels()
+        let vCfg = config.visionConfiguration
+        let patchDim = vCfg.patchTemporal * 3 * vCfg.patchSize * vCfg.patchSize
+        let imgGrid = THW(1, 2, 4)
+        let imgPixels = MLXArray((0 ..< (imgGrid.product * patchDim)).map { Float(($0 % 23) - 11) * 0.04 }, [imgGrid.product, patchDim])
+        let vidGrid = THW(2, 4, 8)
+        let vidPixels = MLXArray((0 ..< (vidGrid.product * patchDim)).map { Float(($0 % 31) - 15) * 0.03 }, [vidGrid.product, patchDim])
+        let imgId = Int32(config.imageTokenId)
+        let vidId = Int32(config.videoTokenId)
+
+        let cacheA = try v15.newCache(parameters: nil)
+        _ = try v15.prepare(LMInput(text: .init(tokens: MLXArray([Int32(5), Int32(9)]).reshaped(1, 2))), cache: cacheA, state: nil, prefill: .init())
+        #expect(cacheA.first?.offset == 2)
+        let missingVidInput = LMInput(
+            text: .init(tokens: MLXArray([Int32(3), imgId, imgId, vidId, Int32(17)]).reshaped(1, 5)),
+            image: .init(pixels: imgPixels, frames: [imgGrid])
+        )
+        #expect(throws: VLMError.self) {
+            _ = try v15.prepare(missingVidInput, cache: cacheA, state: nil, prefill: .init())
+        }
+        #expect(cacheA.first?.offset == 2)
+
+        let cacheB = try v15.newCache(parameters: nil)
+        let missingImgInput = LMInput(
+            text: .init(tokens: MLXArray([Int32(3), imgId, vidId, vidId, vidId, vidId, Int32(17)]).reshaped(1, 7)),
+            video: .init(pixels: vidPixels, frames: [vidGrid])
+        )
+        #expect(throws: VLMError.self) {
+            _ = try v15.prepare(missingImgInput, cache: cacheB, state: nil, prefill: .init())
+        }
+        #expect(cacheB.first?.offset == 0)
+
+        let mixedIds: [Int32] = [3, imgId, imgId, 11, vidId, vidId, vidId, vidId, 42]
+        let mixedTokens = MLXArray(mixedIds).reshaped(1, mixedIds.count)
+        let mixedInput = LMInput(
+            text: .init(tokens: mixedTokens),
+            image: .init(pixels: imgPixels, frames: [imgGrid]),
+            video: .init(pixels: vidPixels, frames: [vidGrid])
+        )
+        let mixedCache = try v15.newCache(parameters: nil)
+        let prepared = try v15.prepare(mixedInput, cache: mixedCache, state: nil, prefill: .init())
+        guard case .logits(let out) = prepared else {
+            Issue.record("expected .logits PrepareResult for mixed image+video input")
+            return
+        }
+        #expect(out.logits.shape == [1, 1, config.vocabularySize])
+        #expect(mixedCache.first?.offset == mixedIds.count)
+        let mixedFinite = out.logits.asType(.float32).asArray(Float.self).allSatisfy(\.isFinite)
+        #expect(mixedFinite)
+
+        let imgFeat = try v15.encodeVision(imgPixels, grid: [imgGrid], isVideo: false)
+        let vidFeat = try v15.encodeVision(vidPixels, grid: [vidGrid], isVideo: true)
+        let textEmbeds = v15.languageModel.model.embedNorm(v15.languageModel.model.embedTokens(mixedTokens))
+        let refEmbeds = concatenated([
+            textEmbeds[0..., 0 ..< 1, 0...],
+            imgFeat.asType(textEmbeds.dtype).expandedDimensions(axis: 0),
+            textEmbeds[0..., 3 ..< 4, 0...],
+            vidFeat.asType(textEmbeds.dtype).expandedDimensions(axis: 0),
+            textEmbeds[0..., 8 ..< 9, 0...],
+        ], axis: 1)
+        let refLogits = v15.languageModel.forward(inputs: nil, cache: nil, inputEmbedding: refEmbeds)[0..., 8..., 0...]
+        #expect(abs(out.logits.asType(.float32) - refLogits.asType(.float32)).max().item(Float.self) < 1e-5)
+    }
+}

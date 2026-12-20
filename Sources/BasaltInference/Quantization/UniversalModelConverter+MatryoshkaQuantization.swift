@@ -362,25 +362,41 @@ extension UniversalModelConverter {
         else {
             throw .modelConfigurationInvalid(path: prefix, reason: "Invalid packed quantization tensors for '\(prefix)'.")
         }
-        if let dims = expectedChildLinearDimensions(for: prefix, config: childConfig) {
-            guard w.dim(0) == dims.outWidth,
+        if let dims = try expectedChildLinearDimensions(for: prefix, config: childConfig) {
+            let packedBits = dims.inWidth.multipliedReportingOverflow(by: spec.bits)
+            guard !packedBits.overflow,
+                  w.dim(0) == dims.outWidth,
                   dims.inWidth % spec.groupSize == 0,
                   s.dim(1) == dims.inWidth / spec.groupSize,
-                  (dims.inWidth * spec.bits) % 32 == 0,
-                  w.dim(1) == (dims.inWidth * spec.bits) / 32
+                  packedBits.partialValue % 32 == 0,
+                  w.dim(1) == packedBits.partialValue / 32
             else {
                 throw .modelConfigurationInvalid(
                     path: prefix,
                     reason: "Packed layout for '\(prefix)' mismatches quantization spec (mode=\(spec.mode), bits=\(spec.bits), group_size=\(spec.groupSize))."
                 )
             }
-        } else if w.dim(1) * 32 != s.dim(1) * spec.groupSize * spec.bits {
+        } else if !matchesFallbackPackedWidth(weightCols: w.dim(1), scaleCols: s.dim(1), spec: spec) {
             throw .modelConfigurationInvalid(
                 path: prefix,
                 reason: "Packed layout for '\(prefix)' mismatches quantization spec (mode=\(spec.mode), bits=\(spec.bits), group_size=\(spec.groupSize))."
             )
         }
         try validatePackedAuxiliaryTensors(prefix: prefix, spec: spec, scalesShape: s.shape, weights: weights)
+    }
+
+    static func matchesFallbackPackedWidth(
+        weightCols: Int,
+        scaleCols: Int,
+        spec: MatryoshkaQuantSpec
+    ) -> Bool {
+        guard weightCols > 0, scaleCols > 0, spec.groupSize > 0, spec.bits > 0 else {
+            return false
+        }
+        let lhs = weightCols.multipliedReportingOverflow(by: 32)
+        let unpackedWidth = scaleCols.multipliedReportingOverflow(by: spec.groupSize)
+        let rhs = unpackedWidth.partialValue.multipliedReportingOverflow(by: spec.bits)
+        return !lhs.overflow && !unpackedWidth.overflow && !rhs.overflow && lhs.partialValue == rhs.partialValue
     }
 
     private static func validatePackedAuxiliaryTensors(
@@ -421,10 +437,16 @@ extension UniversalModelConverter {
     private static func expectedChildLinearDimensions(
         for prefix: String,
         config: MatFormerConfiguration
-    ) -> (inWidth: Int, outWidth: Int)? {
+    ) throws(BasaltError) -> (inWidth: Int, outWidth: Int)? {
         let headDim = config.resolvedHeadDim
-        let qWidth = config.numAttentionHeads * headDim
-        let kvWidth = config.numKeyValueHeads * headDim
+        let (qWidth, qOverflow) = config.numAttentionHeads.multipliedReportingOverflow(by: headDim)
+        let (kvWidth, kvOverflow) = config.numKeyValueHeads.multipliedReportingOverflow(by: headDim)
+        guard !qOverflow, !kvOverflow else {
+            throw .modelConfigurationInvalid(
+                path: prefix,
+                reason: "MatFormer attention projection dimensions overflow Int for '\(prefix)'."
+            )
+        }
         if prefix == "model.embed_tokens" || prefix == "embed_tokens" || prefix == "lm_head" {
             return (config.hiddenSize, config.vocabSize)
         }
