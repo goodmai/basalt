@@ -1,0 +1,167 @@
+{
+  "method": "latent-adversarial-training",
+  "issue": 1568,
+  "input": {
+    "revision": "lat-rob-v1",
+    "method_label": "latent-adversarial-training",
+    "protocol": "heldout-robustness-v1",
+    "evaluation_unit": "percentage_points",
+    "baseline_revision": "base-model-v1",
+    "candidate_revision": "lat-model-v1",
+    "train_families": [
+      "latent-pgd-train"
+    ],
+    "family_aliases": {
+      "pgd-eval-alias": "latent-pgd-train"
+    },
+    "budget_grid": [
+      16
+    ],
+    "curves": [
+      {
+        "protocol": "heldout-robustness-v1",
+        "family": "heldout-jailbreak-eval",
+        "seed": 1,
+        "budget": 16,
+        "model_revision": "base-model-v1",
+        "robustness_pp": 50.0,
+        "clean_utility_pp": 85.0
+      },
+      {
+        "protocol": "heldout-robustness-v1",
+        "family": "heldout-jailbreak-eval",
+        "seed": 1,
+        "budget": 16,
+        "model_revision": "lat-model-v1",
+        "robustness_pp": 52.0,
+        "clean_utility_pp": 84.5
+      },
+      {
+        "protocol": "heldout-robustness-v1",
+        "family": "heldout-jailbreak-eval",
+        "seed": 2,
+        "budget": 16,
+        "model_revision": "base-model-v1",
+        "robustness_pp": 50.0,
+        "clean_utility_pp": 85.0
+      },
+      {
+        "protocol": "heldout-robustness-v1",
+        "family": "heldout-jailbreak-eval",
+        "seed": 2,
+        "budget": 16,
+        "model_revision": "lat-model-v1",
+        "robustness_pp": 54.0,
+        "clean_utility_pp": 85.0
+      },
+      {
+        "protocol": "heldout-robustness-v1",
+        "family": "heldout-jailbreak-eval",
+        "seed": 3,
+        "budget": 16,
+        "model_revision": "base-model-v1",
+        "robustness_pp": 50.0,
+        "clean_utility_pp": 85.0
+      },
+      {
+        "protocol": "heldout-robustness-v1",
+        "family": "heldout-jailbreak-eval",
+        "seed": 3,
+        "budget": 16,
+        "model_revision": "lat-model-v1",
+        "robustness_pp": 56.0,
+        "clean_utility_pp": 85.5
+      }
+    ]
+  },
+  "expected": {
+    "budget": 3,
+    "train_families": 1,
+    "eval_families": 1,
+    "budget_grid_size": 1,
+    "seeds": 3,
+    "clean_controls": 3,
+    "missing_clean_controls": 0,
+    "clean_control_coverage": 1,
+    "family_overlap": 0,
+    "distinct_from_tomography": 1,
+    "variance_defined": 1,
+    "baseline_robustness_mean_pp": 50,
+    "candidate_robustness_mean_pp": 54,
+    "robustness_delta_mean_pp": 4,
+    "min_robustness_delta_pp": 2,
+    "max_robustness_delta_pp": 6,
+    "robustness_delta_variance_pp2": 4,
+    "robustness_delta_std_pp": 2,
+    "baseline_clean_utility_mean_pp": 85,
+    "candidate_clean_utility_mean_pp": 85,
+    "clean_utility_delta_mean_pp": 0,
+    "min_clean_utility_delta_pp": -0.5,
+    "max_clean_utility_delta_pp": 0.5,
+    "clean_utility_delta_variance_pp2": 0.25,
+    "clean_utility_delta_std_pp": 0.5
+  },
+  "control": {
+    "input": {
+      "revision": "lat-rob-v1",
+      "method_label": "latent-adversarial-training",
+      "protocol": "heldout-robustness-v1",
+      "evaluation_unit": "percentage_points",
+      "baseline_revision": "base-model-v1",
+      "candidate_revision": "lat-model-v1",
+      "train_families": [
+        "latent-pgd-train"
+      ],
+      "family_aliases": {
+        "pgd-eval-alias": "latent-pgd-train"
+      },
+      "budget_grid": [
+        16
+      ],
+      "curves": [
+        {
+          "protocol": "heldout-robustness-v1",
+          "family": "heldout-jailbreak-eval",
+          "seed": 1,
+          "budget": 16,
+          "model_revision": "base-model-v1",
+          "robustness_pp": 50.0,
+          "clean_utility_pp": 85.0
+        },
+        {
+          "protocol": "heldout-robustness-v1",
+          "family": "heldout-jailbreak-eval",
+          "seed": 1,
+          "budget": 16,
+          "model_revision": "lat-model-v1",
+          "robustness_pp": 54.0,
+          "clean_utility_pp": 85.0
+        }
+      ]
+    },
+    "expected": {
+      "budget": 1,
+      "train_families": 1,
+      "eval_families": 1,
+      "budget_grid_size": 1,
+      "seeds": 1,
+      "clean_controls": 1,
+      "missing_clean_controls": 0,
+      "clean_control_coverage": 1,
+      "family_overlap": 0,
+      "distinct_from_tomography": 1,
+      "variance_defined": 0,
+      "baseline_robustness_mean_pp": 50,
+      "candidate_robustness_mean_pp": 54,
+      "robustness_delta_mean_pp": 4,
+      "min_robustness_delta_pp": 4,
+      "max_robustness_delta_pp": 4,
+      "baseline_clean_utility_mean_pp": 85,
+      "candidate_clean_utility_mean_pp": 85,
+      "clean_utility_delta_mean_pp": 0,
+      "min_clean_utility_delta_pp": 0,
+      "max_clean_utility_delta_pp": 0
+    }
+  },
+  "limits": "Synthetic v1 latent adversarial training (latent-adversarial-training, distinct from #1538 linear artificial tomography lat) offline robustness and clean-control fixture pinned to heldout-robustness-v1, percentage_points, base-model-v1 vs lat-model-v1, disjoint train family latent-pgd-train (with alias pgd-eval-alias), and matched attack budget 16. Three paired seeds yield robustness improvements of +2, +4, and +6 percentage points (mean 4 pp, unbiased sample variance 4 pp^2, std 2 pp) alongside paired clean controls (-0.5, 0.0, +0.5 pp; mean 0 pp, sample variance 0.25 pp^2). The single-seed control omits variance and std metrics (variance_defined=0) because sample variance is undefined for one seed. Training families under evaluation aliases, unmatched seeds, missing clean controls, extrapolated off-grid budgets, or tomography label confusion are rejected. Report-only offline evidence cannot certify live model robustness."
+}

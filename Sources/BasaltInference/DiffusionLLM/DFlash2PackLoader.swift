@@ -401,22 +401,108 @@ extension DFlash2PackLoader {
         let sorted = entries.sorted { lhs, rhs in
             let lDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
             let rDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            return lDate > rDate
+            if lDate != rDate { return lDate > rDate }
+            return lhs.lastPathComponent > rhs.lastPathComponent
         }
         return sorted.first { isCompleteDFlashSnapshot($0) }
     }
+}
+
+extension DFlash2PackLoader {
+    private enum ParsedShardName {
+        case unnumbered
+        case numbered(prefix: String, index: Int, total: Int)
+        case invalid
+    }
+
+    private struct ShardGroup {
+        let total: Int
+        var count: Int
+        var indices: Set<Int>
+    }
 
     static func isCompleteDFlashSnapshot(_ dir: URL) -> Bool {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: dir.appending(component: "config.json").path) else { return false }
+        guard ModelFitAnalyzer.isDirectory(at: dir),
+              ModelFitAnalyzer.isRegularFile(at: dir.appending(component: "config.json")) else {
+            return false
+        }
         let indexURL = dir.appending(component: "model.safetensors.index.json")
-        if fm.fileExists(atPath: indexURL.path) {
-            guard let data = try? Data(contentsOf: indexURL),
+        if PosixIO.lstat(path: indexURL.path) != nil {
+            guard ModelFitAnalyzer.isRegularFile(at: indexURL),
+                  let data = try? Data(contentsOf: indexURL),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let map = obj["weight_map"] as? [String: String],
                   !map.isEmpty else { return false }
-            return Set(map.values).allSatisfy { fm.fileExists(atPath: dir.appending(component: $0).path) }
+            return Set(map.values).allSatisfy { name in
+                ModelFitAnalyzer.isSafeShardName(name)
+                    && ModelFitAnalyzer.isRegularFile(at: dir.appending(component: name))
+            }
         }
-        return !ModelFitAnalyzer.safetensorsShards(in: dir).isEmpty
+        let shards = ModelFitAnalyzer.safetensorsShards(in: dir)
+        return isCompleteUnindexedShardSet(shards.map(\.lastPathComponent))
+    }
+
+    static func isCompleteUnindexedShardSet(_ shardNames: [String]) -> Bool {
+        guard !shardNames.isEmpty else { return false }
+        var groups: [String: ShardGroup] = [:]
+        for name in shardNames {
+            guard ModelFitAnalyzer.isSafeShardName(name),
+                  !ModelFitAnalyzer.isSidecarSafetensorsName(name) else {
+                return false
+            }
+            switch parseNumberedShardName(name) {
+            case .unnumbered:
+                continue
+            case .invalid:
+                return false
+            case .numbered(let prefix, let index, let total):
+                var group = groups[prefix] ?? ShardGroup(total: total, count: 0, indices: [])
+                guard group.total == total else { return false }
+                group.count += 1
+                group.indices.insert(index)
+                groups[prefix] = group
+            }
+        }
+        return groups.values.allSatisfy { isCompleteShardGroup($0) }
+    }
+
+    private static func isCompleteShardGroup(_ group: ShardGroup) -> Bool {
+        guard group.count == group.total, group.indices.count == group.total,
+              let minIndex = group.indices.min(), let maxIndex = group.indices.max() else {
+            return false
+        }
+        return (minIndex == 1 && maxIndex == group.total)
+            || (minIndex == 0 && maxIndex == group.total - 1)
+    }
+
+    private static func isASCIIDigits(_ slice: Substring) -> Bool {
+        !slice.isEmpty && slice.utf8.allSatisfy { $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9") }
+    }
+
+    private static func parseNumberedShardName(_ name: String) -> ParsedShardName {
+        guard name.hasSuffix(".safetensors") else { return .invalid }
+        let stem = name.dropLast(".safetensors".count)
+        guard let ofRange = stem.range(of: "-of-", options: .backwards) else { return .unnumbered }
+        let totalSlice = stem[ofRange.upperBound...]
+        guard isASCIIDigits(totalSlice) else { return .unnumbered }
+        let beforeOf = stem[..<ofRange.lowerBound]
+        let prefix: String
+        let indexSlice: Substring
+        if let dashRange = beforeOf.range(of: "-", options: .backwards) {
+            let head = beforeOf[..<dashRange.lowerBound]
+            let tail = beforeOf[dashRange.upperBound...]
+            guard isASCIIDigits(tail) else { return .unnumbered }
+            guard !head.isEmpty else { return .invalid }
+            prefix = String(head)
+            indexSlice = tail
+        } else {
+            guard isASCIIDigits(beforeOf) else { return .unnumbered }
+            prefix = ""
+            indexSlice = beforeOf
+        }
+        guard let index = Int(indexSlice), let total = Int(totalSlice), total > 0, index <= total else {
+            return .invalid
+        }
+        return .numbered(prefix: prefix, index: index, total: total)
     }
 }

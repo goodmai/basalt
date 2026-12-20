@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import BasaltCore
 
@@ -55,5 +56,39 @@ struct ModelFitAnalyzerTests {
         let embeddingBytes = Int64(embeddings.reduce(0) { $0 + $1.bytes })
         #expect(summary.residentWeights == ByteCount(fileSize - Int64(expert.bytes)))
         #expect(summary.residentWeights.rawValue >= embeddingBytes)
+    }
+
+    @Test(
+        "ModelFitAnalyzer.safetensorsShards returns empty for sidecar-only directories (#1584)",
+        arguments: ["mtp.safetensors", "model-mtp.safetensors", "mtp-4bit.safetensors", "mtp-8bit.safetensors"]
+    )
+    func sidecarOnlyDirectoryIsRejected(sidecarName: String) throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "fit-sidecar-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data([0]).write(to: dir.appending(component: sidecarName))
+        #expect(ModelFitAnalyzer.safetensorsShards(in: dir).isEmpty)
+    }
+
+    @Test("ModelFitAnalyzer.safetensorsShards rejects directory entries and validates safe shard names (#1584)")
+    func directoryShardsAndUnsafeNamesAreRejected() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "fit-dirs-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir.appending(component: "model.safetensors"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        #expect(ModelFitAnalyzer.safetensorsShards(in: dir).isEmpty)
+
+        let index: [String: Any] = ["weight_map": ["a.weight": "model.safetensors"]]
+        try JSONSerialization.data(withJSONObject: index).write(to: dir.appending(component: "model.safetensors.index.json"))
+        #expect(ModelFitAnalyzer.safetensorsShards(in: dir).isEmpty)
+
+        #expect(ModelFitAnalyzer.isSafeShardName("model.safetensors"))
+        #expect(ModelFitAnalyzer.isSafeShardName("model-00001-of-00002.safetensors"))
+        #expect(!ModelFitAnalyzer.isSafeShardName(""))
+        #expect(!ModelFitAnalyzer.isSafeShardName("."))
+        #expect(!ModelFitAnalyzer.isSafeShardName(".."))
+        #expect(!ModelFitAnalyzer.isSafeShardName("../outside.safetensors"))
+        #expect(!ModelFitAnalyzer.isSafeShardName("sub/model.safetensors"))
+        #expect(!ModelFitAnalyzer.isSafeShardName("sub\\model.safetensors"))
+        #expect(!ModelFitAnalyzer.isSafeShardName("model\0.safetensors"))
     }
 }

@@ -293,20 +293,36 @@ extension ModelFitAnalyzer {
 extension ModelFitAnalyzer {
     public static func safetensorsShards(in directory: URL) -> [URL] {
         let index = directory.appending(component: "model.safetensors.index.json")
-        if let data = try? Data(contentsOf: index),
+        if isRegularFile(at: index),
+           let data = try? Data(contentsOf: index),
            let map = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["weight_map"] as? [String: String] {
             let names = Set(map.values).sorted()
             let urls = names.map { directory.appending(component: $0) }
-            if !names.isEmpty, names.allSatisfy(isSafeShardName), urls.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) { return urls }
+            if !names.isEmpty, names.allSatisfy(isSafeShardName), urls.allSatisfy({ isRegularFile(at: $0) }) { return urls }
         }
         let entries = ((try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [])
-            .filter { $0.pathExtension == "safetensors" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
-        let primary = entries.filter { !isSidecarSafetensorsName($0.lastPathComponent) }
-        return primary.isEmpty ? entries : primary
+            .filter { $0.pathExtension == "safetensors" && isRegularFile(at: $0) }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        return entries.filter { !isSidecarSafetensorsName($0.lastPathComponent) }
+    }
+
+    public static func isRegularFile(at url: URL) -> Bool {
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && !isDir.boolValue
+    }
+
+    public static func isDirectory(at url: URL) -> Bool {
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
     }
 
     public static func isSafeShardName(_ name: String) -> Bool {
-        !name.isEmpty && !name.contains("/") && name != "." && name != ".."
+        !name.isEmpty
+            && !name.contains("/")
+            && !name.contains("\\")
+            && !name.contains("\0")
+            && name != "."
+            && name != ".."
     }
 
     public static func isSidecarSafetensorsName(_ name: String) -> Bool {

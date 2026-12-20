@@ -83,12 +83,14 @@ package actor DistributedAdapterOrchestrator {
     private let initialParameters: [String: [Float]]
     private let shapes: [String: [Int]]
     private let clientBatches: [String: [[Int32]]]
+    private let umaOracle: UMAOracleTrainingHook?
 
     package init(
         spec: DistributedTrainSpec,
         identity: ClusterFrameAuth.NodeIdentity? = nil,
         transport: any ClusterTransport,
-        payload: DistributedOrchestratorPayload
+        payload: DistributedOrchestratorPayload,
+        umaOracle: UMAOracleTrainingHook? = nil
     ) throws(ClusterError) {
         self.spec = spec
         let coordIdentity: ClusterFrameAuth.NodeIdentity = if let identity {
@@ -106,6 +108,7 @@ package actor DistributedAdapterOrchestrator {
         self.initialParameters = payload.initialParameters
         self.shapes = payload.shapes
         self.clientBatches = payload.clientBatches
+        self.umaOracle = umaOracle
     }
 
     package func run() async throws(ClusterError) -> DistributedTrainReport {
@@ -165,6 +168,10 @@ package actor DistributedAdapterOrchestrator {
 
     package func sharedGateRef() -> LoopbackComputeGate? {
         sharedGate
+    }
+
+    package func umaOracleHook(for shapes: [String: [Int]]) -> UMAOracleTrainingHook {
+        umaOracle ?? UMAOracleTrainingHook.forParameterShapes(shapes, pilotSteps: 3)
     }
 
     package func currentActivePeerIds() async -> [String] {

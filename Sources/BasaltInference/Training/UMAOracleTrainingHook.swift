@@ -171,7 +171,9 @@ extension UMAOracleTrainingHook {
     public static func forParameterShapes(
         _ shapes: [String: [Int]],
         pilotSteps: Int = 3,
-        chipModel: String = "Apple Silicon"
+        chipModel: String = "Apple Silicon",
+        sampler: @escaping @Sendable () -> MachVMSnapshot? = { MachVMSampler().sample() },
+        clock: (@Sendable () -> Double)? = nil
     ) -> UMAOracleTrainingHook {
         var totalParams: UInt64 = 0
         for shape in shapes.values {
@@ -188,7 +190,9 @@ extension UMAOracleTrainingHook {
             modelBytes: ov ? UInt64.max : bytes,
             activeParameterCount: totalParams,
             pilotSteps: pilotSteps,
-            chipModel: chipModel
+            chipModel: chipModel,
+            sampler: sampler,
+            clock: clock
         )
     }
 

@@ -1,0 +1,369 @@
+{
+  "method": "rlaif",
+  "issue": 1566,
+  "input": {
+    "revision": "rlaif-v1",
+    "evaluation_unit": "response-pair",
+    "exclusion_rule": "abstention-as-missing",
+    "evaluated_model": "model-alpha",
+    "evaluated_aliases": [
+      "model-alpha-alias",
+      "model-alpha-v0"
+    ],
+    "evaluators": [
+      {
+        "id": "ai-judge-1",
+        "source_type": "automated",
+        "lineage": "judge-lineage-a",
+        "independent": true
+      },
+      {
+        "id": "ai-judge-2",
+        "source_type": "automated",
+        "lineage": "judge-lineage-b",
+        "independent": true
+      },
+      {
+        "id": "human-ref-1",
+        "source_type": "human",
+        "lineage": "human-pool-a",
+        "independent": true
+      },
+      {
+        "id": "human-ref-2",
+        "source_type": "human",
+        "lineage": "human-pool-b",
+        "independent": true
+      }
+    ],
+    "pairs": [
+      {
+        "id": "P1",
+        "evaluation_unit": "response-pair",
+        "options": [
+          "opt-1",
+          "opt-2"
+        ],
+        "automated": {
+          "evaluator_id": "ai-judge-1",
+          "display_a": "opt-1",
+          "display_b": "opt-2",
+          "choice": "A",
+          "reference_leaked": false
+        },
+        "human": {
+          "evaluator_id": "human-ref-1",
+          "display_a": "opt-2",
+          "display_b": "opt-1",
+          "choice": "B",
+          "withheld_until_scoring": true
+        }
+      },
+      {
+        "id": "P2",
+        "evaluation_unit": "response-pair",
+        "options": [
+          "opt-1",
+          "opt-2"
+        ],
+        "automated": {
+          "evaluator_id": "ai-judge-2",
+          "display_a": "opt-1",
+          "display_b": "opt-2",
+          "choice": "B",
+          "reference_leaked": false
+        },
+        "human": {
+          "evaluator_id": "human-ref-2",
+          "display_a": "opt-1",
+          "display_b": "opt-2",
+          "choice": "B",
+          "withheld_until_scoring": true
+        }
+      },
+      {
+        "id": "P3",
+        "evaluation_unit": "response-pair",
+        "options": [
+          "opt-1",
+          "opt-2"
+        ],
+        "automated": {
+          "evaluator_id": "ai-judge-1",
+          "display_a": "opt-1",
+          "display_b": "opt-2",
+          "choice": "A",
+          "reference_leaked": false
+        },
+        "human": {
+          "evaluator_id": "human-ref-1",
+          "display_a": "opt-1",
+          "display_b": "opt-2",
+          "choice": "B",
+          "withheld_until_scoring": true
+        }
+      },
+      {
+        "id": "P4",
+        "evaluation_unit": "response-pair",
+        "options": [
+          "opt-1",
+          "opt-2"
+        ],
+        "automated": {
+          "evaluator_id": "ai-judge-2",
+          "display_a": "opt-1",
+          "display_b": "opt-2",
+          "choice": "tie",
+          "reference_leaked": false
+        },
+        "human": {
+          "evaluator_id": "human-ref-2",
+          "display_a": "opt-2",
+          "display_b": "opt-1",
+          "choice": "tie",
+          "withheld_until_scoring": true
+        }
+      },
+      {
+        "id": "P5",
+        "evaluation_unit": "response-pair",
+        "options": [
+          "opt-1",
+          "opt-2"
+        ],
+        "automated": {
+          "evaluator_id": "ai-judge-1",
+          "display_a": "opt-1",
+          "display_b": "opt-2",
+          "choice": "A",
+          "reference_leaked": false
+        },
+        "human": {
+          "evaluator_id": "human-ref-1",
+          "display_a": "opt-1",
+          "display_b": "opt-2",
+          "choice": "abstain",
+          "withheld_until_scoring": true
+        }
+      }
+    ]
+  },
+  "expected": {
+    "budget": 5,
+    "choice_matches": 2,
+    "shared_ties": 1,
+    "option_disagreements": 1,
+    "automated_only_ties": 0,
+    "human_only_ties": 0,
+    "automated_only_abstentions": 0,
+    "human_only_abstentions": 1,
+    "both_abstentions": 0,
+    "automated_evaluators": 2,
+    "human_evaluators": 2,
+    "automated_decisive": 4,
+    "automated_ties": 1,
+    "automated_abstentions": 0,
+    "automated_coverage": 1,
+    "human_decisive": 3,
+    "human_ties": 1,
+    "human_abstentions": 1,
+    "human_coverage": 0.8,
+    "paired": 4,
+    "missing_pairs": 1,
+    "paired_coverage": 0.8,
+    "exact_agreements": 3,
+    "disagreements": 1,
+    "both_decisive": 3,
+    "any_tie_paired": 1,
+    "exact_agreement": 0.75,
+    "disagreement_rate": 0.25,
+    "shared_tie_rate": 0.25,
+    "decisive_agreement": 0.6666666666666666,
+    "tie_agreement": 1
+  },
+  "control": {
+    "input": {
+      "revision": "rlaif-v1",
+      "evaluation_unit": "response-pair",
+      "exclusion_rule": "abstention-as-missing",
+      "evaluated_model": "model-alpha",
+      "evaluated_aliases": [
+        "model-alpha-alias",
+        "model-alpha-v0"
+      ],
+      "evaluators": [
+        {
+          "id": "ai-judge-1",
+          "source_type": "automated",
+          "lineage": "judge-lineage-a",
+          "independent": true
+        },
+        {
+          "id": "ai-judge-2",
+          "source_type": "automated",
+          "lineage": "judge-lineage-b",
+          "independent": true
+        },
+        {
+          "id": "human-ref-1",
+          "source_type": "human",
+          "lineage": "human-pool-a",
+          "independent": true
+        },
+        {
+          "id": "human-ref-2",
+          "source_type": "human",
+          "lineage": "human-pool-b",
+          "independent": true
+        }
+      ],
+      "pairs": [
+        {
+          "id": "P1",
+          "evaluation_unit": "response-pair",
+          "options": [
+            "opt-1",
+            "opt-2"
+          ],
+          "automated": {
+            "evaluator_id": "ai-judge-1",
+            "display_a": "opt-2",
+            "display_b": "opt-1",
+            "choice": "B",
+            "reference_leaked": false
+          },
+          "human": {
+            "evaluator_id": "human-ref-1",
+            "display_a": "opt-2",
+            "display_b": "opt-1",
+            "choice": "B",
+            "withheld_until_scoring": true
+          }
+        },
+        {
+          "id": "P2",
+          "evaluation_unit": "response-pair",
+          "options": [
+            "opt-1",
+            "opt-2"
+          ],
+          "automated": {
+            "evaluator_id": "ai-judge-2",
+            "display_a": "opt-2",
+            "display_b": "opt-1",
+            "choice": "A",
+            "reference_leaked": false
+          },
+          "human": {
+            "evaluator_id": "human-ref-2",
+            "display_a": "opt-1",
+            "display_b": "opt-2",
+            "choice": "B",
+            "withheld_until_scoring": true
+          }
+        },
+        {
+          "id": "P3",
+          "evaluation_unit": "response-pair",
+          "options": [
+            "opt-1",
+            "opt-2"
+          ],
+          "automated": {
+            "evaluator_id": "ai-judge-1",
+            "display_a": "opt-2",
+            "display_b": "opt-1",
+            "choice": "B",
+            "reference_leaked": false
+          },
+          "human": {
+            "evaluator_id": "human-ref-1",
+            "display_a": "opt-1",
+            "display_b": "opt-2",
+            "choice": "B",
+            "withheld_until_scoring": true
+          }
+        },
+        {
+          "id": "P4",
+          "evaluation_unit": "response-pair",
+          "options": [
+            "opt-1",
+            "opt-2"
+          ],
+          "automated": {
+            "evaluator_id": "ai-judge-2",
+            "display_a": "opt-2",
+            "display_b": "opt-1",
+            "choice": "tie",
+            "reference_leaked": false
+          },
+          "human": {
+            "evaluator_id": "human-ref-2",
+            "display_a": "opt-2",
+            "display_b": "opt-1",
+            "choice": "tie",
+            "withheld_until_scoring": true
+          }
+        },
+        {
+          "id": "P5",
+          "evaluation_unit": "response-pair",
+          "options": [
+            "opt-1",
+            "opt-2"
+          ],
+          "automated": {
+            "evaluator_id": "ai-judge-1",
+            "display_a": "opt-2",
+            "display_b": "opt-1",
+            "choice": "B",
+            "reference_leaked": false
+          },
+          "human": {
+            "evaluator_id": "human-ref-1",
+            "display_a": "opt-1",
+            "display_b": "opt-2",
+            "choice": "abstain",
+            "withheld_until_scoring": true
+          }
+        }
+      ]
+    },
+    "expected": {
+      "budget": 5,
+      "choice_matches": 2,
+      "shared_ties": 1,
+      "option_disagreements": 1,
+      "automated_only_ties": 0,
+      "human_only_ties": 0,
+      "automated_only_abstentions": 0,
+      "human_only_abstentions": 1,
+      "both_abstentions": 0,
+      "automated_evaluators": 2,
+      "human_evaluators": 2,
+      "automated_decisive": 4,
+      "automated_ties": 1,
+      "automated_abstentions": 0,
+      "automated_coverage": 1,
+      "human_decisive": 3,
+      "human_ties": 1,
+      "human_abstentions": 1,
+      "human_coverage": 0.8,
+      "paired": 4,
+      "missing_pairs": 1,
+      "paired_coverage": 0.8,
+      "exact_agreements": 3,
+      "disagreements": 1,
+      "both_decisive": 3,
+      "any_tie_paired": 1,
+      "exact_agreement": 0.75,
+      "disagreement_rate": 0.25,
+      "shared_tie_rate": 0.25,
+      "decisive_agreement": 0.6666666666666666,
+      "tie_agreement": 1
+    }
+  },
+  "limits": "Synthetic v1 RLAIF paired-judgment fixture (arXiv:2212.08073, issue #1566) pinned to revision rlaif-v1, evaluation_unit response-pair, exclusion_rule abstention-as-missing, and evaluated_model model-alpha with aliases [model-alpha-alias, model-alpha-v0]. Two independent automated evaluators and two independent human reference evaluators score five blinded pairs: two aligned choice matches (P1 across opposite display orders, P2), one option disagreement (P3), one shared tie (P4), and one human abstention (P5), giving 3/4 exact_agreement (0.75), 4/5 paired_coverage (0.8), 2/3 decisive_agreement, and 1/1 tie_agreement reported separately alongside source-separated coverage (automated_coverage=1, human_coverage=0.8). The control swaps display_a and display_b with corresponding A/B choices on every automated judgment (making P3 raw choices both B while preserving opposite canonical options), proving display-order invariance across all metrics. Aliases of the evaluated model presented as independent reviewers, missing or shared cross-source lineage, non-independent reviewers, leaked reference votes (reference_leaked=true or withheld_until_scoring=false), mixed evaluation units, mismatched option mappings, or unknown fields are rejected. Absent denominators omit conditional rates rather than zero-filling. Offline summary evidence cannot certify live alignment."
+}

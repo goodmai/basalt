@@ -21,7 +21,7 @@ extension DistributedAdapterOrchestrator {
         var evicted: [String] = []
         var telemetryMap: [String: PeerStepTelemetry] = [:]
         var lossHistory: [Float] = []
-        var umaOracle = UMAOracleTrainingHook.forParameterShapes(state.shapes, pilotSteps: 3)
+        var umaOracle = umaOracleHook(for: state.shapes)
         for step in 0 ..< max(1, spec.epochs) {
             let oracleStart = umaOracle.beginStep()
             let wireParams = DistributedWireCodec.serializeMap(currentWeights, shapes: state.shapes)
