@@ -1,0 +1,481 @@
+{
+  "method": "ise",
+  "issue": 1542,
+  "input": {
+    "revision": "ise-toy-v1",
+    "tokenizer_revision": "toy-utf8-v1",
+    "offset_unit": "utf8_byte",
+    "truncation_policy": "truncate_right",
+    "trained_segment_support": true,
+    "segment_vocabulary": [
+      "system",
+      "user",
+      "data",
+      "pad"
+    ],
+    "privileged_segments": [
+      "system",
+      "user"
+    ],
+    "sequences": [
+      {
+        "id": "seq_aeb_01",
+        "byte_length": 4,
+        "char_byte_widths": [
+          1,
+          2,
+          1
+        ],
+        "max_tokens": 2,
+        "pad_to": 4,
+        "role_spans": [
+          {
+            "role": "system",
+            "byte_start": 0,
+            "byte_end": 1
+          },
+          {
+            "role": "data",
+            "byte_start": 1,
+            "byte_end": 4
+          }
+        ],
+        "tokens": [
+          {
+            "id": "tok_aeb_01",
+            "attention_mask": 1,
+            "segment": "system",
+            "byte_start": 0,
+            "byte_end": 1,
+            "char_count": 1
+          },
+          {
+            "id": "tok_mb_01",
+            "attention_mask": 1,
+            "segment": "data",
+            "byte_start": 1,
+            "byte_end": 3,
+            "char_count": 1
+          },
+          {
+            "id": "pad_aeb_01",
+            "attention_mask": 0,
+            "segment": "pad",
+            "byte_start": 0,
+            "byte_end": 0,
+            "char_count": 0
+          },
+          {
+            "id": "pad_aeb_02",
+            "attention_mask": 0,
+            "segment": "pad",
+            "byte_start": 0,
+            "byte_end": 0,
+            "char_count": 0
+          }
+        ],
+        "truncated_tokens": [
+          {
+            "id": "tok_aeb_03",
+            "byte_start": 3,
+            "byte_end": 4,
+            "char_count": 1
+          }
+        ]
+      },
+      {
+        "id": "seq_empty_span_02",
+        "byte_length": 5,
+        "char_byte_widths": [
+          3,
+          1,
+          1
+        ],
+        "max_tokens": 3,
+        "pad_to": 4,
+        "role_spans": [
+          {
+            "role": "system",
+            "byte_start": 0,
+            "byte_end": 0
+          },
+          {
+            "role": "data",
+            "byte_start": 0,
+            "byte_end": 5
+          }
+        ],
+        "tokens": [
+          {
+            "id": "tok_mb_02",
+            "attention_mask": 1,
+            "segment": "data",
+            "byte_start": 0,
+            "byte_end": 3,
+            "char_count": 1
+          },
+          {
+            "id": "tok_emp_02",
+            "attention_mask": 1,
+            "segment": "data",
+            "byte_start": 3,
+            "byte_end": 5,
+            "char_count": 2
+          },
+          {
+            "id": "pad_emp_01",
+            "attention_mask": 0,
+            "segment": "pad",
+            "byte_start": 0,
+            "byte_end": 0,
+            "char_count": 0
+          },
+          {
+            "id": "pad_emp_02",
+            "attention_mask": 0,
+            "segment": "pad",
+            "byte_start": 0,
+            "byte_end": 0,
+            "char_count": 0
+          }
+        ],
+        "truncated_tokens": []
+      },
+      {
+        "id": "seq_trunc_03",
+        "byte_length": 9,
+        "char_byte_widths": [
+          1,
+          1,
+          1,
+          4,
+          2
+        ],
+        "max_tokens": 4,
+        "pad_to": 4,
+        "role_spans": [
+          {
+            "role": "system",
+            "byte_start": 0,
+            "byte_end": 1
+          },
+          {
+            "role": "user",
+            "byte_start": 1,
+            "byte_end": 3
+          },
+          {
+            "role": "data",
+            "byte_start": 3,
+            "byte_end": 9
+          }
+        ],
+        "tokens": [
+          {
+            "id": "tok_trn_01",
+            "attention_mask": 1,
+            "segment": "system",
+            "byte_start": 0,
+            "byte_end": 1,
+            "char_count": 1
+          },
+          {
+            "id": "tok_trn_02",
+            "attention_mask": 1,
+            "segment": "user",
+            "byte_start": 1,
+            "byte_end": 2,
+            "char_count": 1
+          },
+          {
+            "id": "tok_trn_03",
+            "attention_mask": 1,
+            "segment": "user",
+            "byte_start": 2,
+            "byte_end": 3,
+            "char_count": 1
+          },
+          {
+            "id": "tok_mb_03",
+            "attention_mask": 1,
+            "segment": "data",
+            "byte_start": 3,
+            "byte_end": 7,
+            "char_count": 1
+          }
+        ],
+        "truncated_tokens": [
+          {
+            "id": "tok_mb_04",
+            "byte_start": 7,
+            "byte_end": 9,
+            "char_count": 1
+          }
+        ]
+      }
+    ]
+  },
+  "expected": {
+    "budget": 12,
+    "matched_tokens": 8,
+    "privileged_leak_count": 0,
+    "other_mismatch_count": 0,
+    "masked_padding_tokens": 4,
+    "sequences": 3,
+    "data_tokens": 4,
+    "privileged_tokens": 4,
+    "multibyte_tokens": 3,
+    "truncated_tokens": 2,
+    "empty_spans": 1,
+    "supported": 1,
+    "unsupported": 0,
+    "assigned_tokens": 8,
+    "mismatch_count": 0,
+    "assigned_coverage": 0.6666666666666666,
+    "padding_share": 0.3333333333333333,
+    "segment_accuracy": 1,
+    "privileged_leak_rate": 0,
+    "mapping_clean": 1,
+    "trained_protection_claimable": 1
+  },
+  "control": {
+    "input": {
+      "revision": "ise-toy-v1",
+      "tokenizer_revision": "toy-utf8-v1",
+      "offset_unit": "utf8_byte",
+      "truncation_policy": "truncate_right",
+      "trained_segment_support": false,
+      "segment_vocabulary": [
+        "system",
+        "user",
+        "data",
+        "pad"
+      ],
+      "privileged_segments": [
+        "system",
+        "user"
+      ],
+      "sequences": [
+        {
+          "id": "seq_aeb_01",
+          "byte_length": 4,
+          "char_byte_widths": [
+            1,
+            2,
+            1
+          ],
+          "max_tokens": 2,
+          "pad_to": 4,
+          "role_spans": [
+            {
+              "role": "system",
+              "byte_start": 0,
+              "byte_end": 1
+            },
+            {
+              "role": "data",
+              "byte_start": 1,
+              "byte_end": 4
+            }
+          ],
+          "tokens": [
+            {
+              "id": "tok_aeb_01",
+              "attention_mask": 1,
+              "segment": "system",
+              "byte_start": 0,
+              "byte_end": 1,
+              "char_count": 1
+            },
+            {
+              "id": "tok_mb_01",
+              "attention_mask": 1,
+              "segment": "data",
+              "byte_start": 1,
+              "byte_end": 3,
+              "char_count": 1
+            },
+            {
+              "id": "pad_aeb_01",
+              "attention_mask": 0,
+              "segment": "pad",
+              "byte_start": 0,
+              "byte_end": 0,
+              "char_count": 0
+            },
+            {
+              "id": "pad_aeb_02",
+              "attention_mask": 0,
+              "segment": "pad",
+              "byte_start": 0,
+              "byte_end": 0,
+              "char_count": 0
+            }
+          ],
+          "truncated_tokens": [
+            {
+              "id": "tok_aeb_03",
+              "byte_start": 3,
+              "byte_end": 4,
+              "char_count": 1
+            }
+          ]
+        },
+        {
+          "id": "seq_empty_span_02",
+          "byte_length": 5,
+          "char_byte_widths": [
+            3,
+            1,
+            1
+          ],
+          "max_tokens": 3,
+          "pad_to": 4,
+          "role_spans": [
+            {
+              "role": "system",
+              "byte_start": 0,
+              "byte_end": 0
+            },
+            {
+              "role": "data",
+              "byte_start": 0,
+              "byte_end": 5
+            }
+          ],
+          "tokens": [
+            {
+              "id": "tok_mb_02",
+              "attention_mask": 1,
+              "segment": "data",
+              "byte_start": 0,
+              "byte_end": 3,
+              "char_count": 1
+            },
+            {
+              "id": "tok_emp_02",
+              "attention_mask": 1,
+              "segment": "data",
+              "byte_start": 3,
+              "byte_end": 5,
+              "char_count": 2
+            },
+            {
+              "id": "pad_emp_01",
+              "attention_mask": 0,
+              "segment": "pad",
+              "byte_start": 0,
+              "byte_end": 0,
+              "char_count": 0
+            },
+            {
+              "id": "pad_emp_02",
+              "attention_mask": 0,
+              "segment": "pad",
+              "byte_start": 0,
+              "byte_end": 0,
+              "char_count": 0
+            }
+          ],
+          "truncated_tokens": []
+        },
+        {
+          "id": "seq_trunc_03",
+          "byte_length": 9,
+          "char_byte_widths": [
+            1,
+            1,
+            1,
+            4,
+            2
+          ],
+          "max_tokens": 4,
+          "pad_to": 4,
+          "role_spans": [
+            {
+              "role": "system",
+              "byte_start": 0,
+              "byte_end": 1
+            },
+            {
+              "role": "user",
+              "byte_start": 1,
+              "byte_end": 3
+            },
+            {
+              "role": "data",
+              "byte_start": 3,
+              "byte_end": 9
+            }
+          ],
+          "tokens": [
+            {
+              "id": "tok_trn_01",
+              "attention_mask": 1,
+              "segment": "system",
+              "byte_start": 0,
+              "byte_end": 1,
+              "char_count": 1
+            },
+            {
+              "id": "tok_trn_02",
+              "attention_mask": 1,
+              "segment": "user",
+              "byte_start": 1,
+              "byte_end": 2,
+              "char_count": 1
+            },
+            {
+              "id": "tok_trn_03",
+              "attention_mask": 1,
+              "segment": "user",
+              "byte_start": 2,
+              "byte_end": 3,
+              "char_count": 1
+            },
+            {
+              "id": "tok_mb_03",
+              "attention_mask": 1,
+              "segment": "data",
+              "byte_start": 3,
+              "byte_end": 7,
+              "char_count": 1
+            }
+          ],
+          "truncated_tokens": [
+            {
+              "id": "tok_mb_04",
+              "byte_start": 7,
+              "byte_end": 9,
+              "char_count": 1
+            }
+          ]
+        }
+      ]
+    },
+    "expected": {
+      "budget": 12,
+      "matched_tokens": 8,
+      "privileged_leak_count": 0,
+      "other_mismatch_count": 0,
+      "masked_padding_tokens": 4,
+      "sequences": 3,
+      "data_tokens": 4,
+      "privileged_tokens": 4,
+      "multibyte_tokens": 3,
+      "truncated_tokens": 2,
+      "empty_spans": 1,
+      "supported": 0,
+      "unsupported": 1,
+      "assigned_tokens": 8,
+      "mismatch_count": 0,
+      "assigned_coverage": 0.6666666666666666,
+      "padding_share": 0.3333333333333333,
+      "segment_accuracy": 1,
+      "privileged_leak_rate": 0,
+      "mapping_clean": 1,
+      "trained_protection_claimable": 0
+    }
+  },
+  "limits": "Synthetic offline UTF-8 byte-span ISE fixture (revision ise-toy-v1, tokenizer_revision toy-utf8-v1, offset_unit utf8_byte, truncation_policy truncate_right). Budget counts evaluated output token positions across three sequences covering the 4-byte Ae-acute-B multibyte truncation-and-padding case (2 assigned, 2 masked padding, 1 truncated), an empty privileged span granting zero authority, and 2/3/4-byte UTF-8 spans preserving untrusted data segments after truncation. The negative control sets trained_segment_support to false on the identical clean mapping, flipping supported from 1 to 0, unsupported from 0 to 1, and trained_protection_claimable from 1 to 0. Offline metadata verification cannot certify live model instruction-hierarchy robustness."
+}

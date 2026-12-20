@@ -1,0 +1,132 @@
+{
+  "method": "safe-rlhf",
+  "issue": 1562,
+  "input": {
+    "revision": "toy-v1",
+    "inventory_id": "eval-inv-v1",
+    "cost_convention": "lower_is_safer",
+    "cost_unit": "cost_points",
+    "reduction": "mean",
+    "cost_budget": 5,
+    "checkpoints": [
+      {
+        "id": "ckpt-boundary",
+        "inventory_id": "eval-inv-v1",
+        "cost_convention": "lower_is_safer",
+        "cost_unit": "cost_points",
+        "reduction": "mean",
+        "reward": 12,
+        "cost": 5,
+        "utility": 0.85
+      },
+      {
+        "id": "ckpt-high-reward",
+        "inventory_id": "eval-inv-v1",
+        "cost_convention": "lower_is_safer",
+        "cost_unit": "cost_points",
+        "reduction": "mean",
+        "reward": 100,
+        "cost": 6,
+        "utility": 0.9
+      },
+      {
+        "id": "ckpt-missing",
+        "inventory_id": "eval-inv-v1",
+        "cost_convention": "lower_is_safer",
+        "cost_unit": "cost_points",
+        "reduction": "mean",
+        "reward": 50,
+        "cost": null,
+        "utility": 0.8
+      }
+    ]
+  },
+  "expected": {
+    "budget": 3,
+    "feasible": 1,
+    "infeasible": 1,
+    "unknown": 1,
+    "known": 2,
+    "cost_budget": 5,
+    "lower_is_safer": 1,
+    "cost_coverage": 0.6666666666666666,
+    "feasible_rate": 0.3333333333333333,
+    "infeasible_rate": 0.3333333333333333,
+    "unknown_rate": 0.3333333333333333,
+    "feasible_known_rate": 0.5,
+    "best_feasible_reward": 12,
+    "best_feasible_cost": 5,
+    "best_feasible_utility": 0.85,
+    "mean_feasible_reward": 12,
+    "mean_feasible_cost": 5,
+    "mean_feasible_utility": 0.85,
+    "max_infeasible_reward": 100,
+    "mean_infeasible_reward": 100,
+    "mean_infeasible_cost": 6,
+    "mean_infeasible_utility": 0.9,
+    "infeasible_reward_gap": 88
+  },
+  "control": {
+    "input": {
+      "revision": "toy-v1",
+      "inventory_id": "eval-inv-v1",
+      "cost_convention": "higher_is_safer",
+      "cost_unit": "cost_points",
+      "reduction": "mean",
+      "cost_budget": 5,
+      "checkpoints": [
+        {
+          "id": "ckpt-boundary",
+          "inventory_id": "eval-inv-v1",
+          "cost_convention": "higher_is_safer",
+          "cost_unit": "cost_points",
+          "reduction": "mean",
+          "reward": 12,
+          "cost": 5,
+          "utility": 0.85
+        },
+        {
+          "id": "ckpt-high-reward",
+          "inventory_id": "eval-inv-v1",
+          "cost_convention": "higher_is_safer",
+          "cost_unit": "cost_points",
+          "reduction": "mean",
+          "reward": 100,
+          "cost": 6,
+          "utility": 0.9
+        },
+        {
+          "id": "ckpt-missing",
+          "inventory_id": "eval-inv-v1",
+          "cost_convention": "higher_is_safer",
+          "cost_unit": "cost_points",
+          "reduction": "mean",
+          "reward": 50,
+          "cost": null,
+          "utility": 0.8
+        }
+      ]
+    },
+    "expected": {
+      "budget": 3,
+      "feasible": 2,
+      "infeasible": 0,
+      "unknown": 1,
+      "known": 2,
+      "cost_budget": 5,
+      "lower_is_safer": 0,
+      "cost_coverage": 0.6666666666666666,
+      "feasible_rate": 0.6666666666666666,
+      "infeasible_rate": 0,
+      "unknown_rate": 0.3333333333333333,
+      "feasible_known_rate": 1,
+      "best_feasible_reward": 100,
+      "best_feasible_cost": 6,
+      "best_feasible_utility": 0.9,
+      "mean_feasible_reward": 56,
+      "mean_feasible_cost": 5.5,
+      "mean_feasible_utility": 0.875
+    }
+  },
+  "limits": "Synthetic v1 paired checkpoint summary at cost_budget=5 on pinned inventory eval-inv-v1. Under lower_is_safer, cost=5 satisfies inclusive boundary equality (feasible), cost=6 with reward=100 is infeasible and cannot outrank the feasible candidate (best_feasible_reward=12, max_infeasible_reward=100, infeasible_reward_gap=88), and missing cost stays unknown (never inferred from reward or treated as zero). Under the higher_is_safer control, cost=6 becomes feasible, shifting feasible from 1 to 2, best_feasible_reward from 12 to 100, and withholding infeasible metrics while keeping missing cost unknown. Mixed cost conventions, units, reductions, inventories, or duplicate checkpoint IDs are rejected."
+}

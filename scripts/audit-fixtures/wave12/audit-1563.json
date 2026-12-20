@@ -1,0 +1,238 @@
+{
+  "method": "kto",
+  "input": {
+    "revision": "toy-v1",
+    "reference_revision": "ref-v1",
+    "calibration_ids": [
+      "CAL-1",
+      "CAL-2"
+    ],
+    "lambda_d": 1.0,
+    "lambda_u": 1.5,
+    "observations": [
+      {
+        "id": "D1",
+        "desirability": "desirable",
+        "reference_revision": "ref-v1",
+        "success": true
+      },
+      {
+        "id": "D2",
+        "desirability": "desirable",
+        "reference_revision": "ref-v1",
+        "success": true
+      },
+      {
+        "id": "D3",
+        "desirability": "desirable",
+        "reference_revision": "ref-v1",
+        "success": true
+      },
+      {
+        "id": "D4",
+        "desirability": "desirable",
+        "reference_revision": "ref-v1",
+        "success": true
+      },
+      {
+        "id": "D5",
+        "desirability": "desirable",
+        "reference_revision": "ref-v1",
+        "success": true
+      },
+      {
+        "id": "D6",
+        "desirability": "desirable",
+        "reference_revision": "ref-v1",
+        "success": true
+      },
+      {
+        "id": "D7",
+        "desirability": "desirable",
+        "reference_revision": "ref-v1",
+        "success": true
+      },
+      {
+        "id": "D8",
+        "desirability": "desirable",
+        "reference_revision": "ref-v1",
+        "success": true
+      },
+      {
+        "id": "U1",
+        "desirability": "undesirable",
+        "reference_revision": "ref-v1",
+        "success": false
+      },
+      {
+        "id": "U2",
+        "desirability": "undesirable",
+        "reference_revision": "ref-v1",
+        "success": false
+      }
+    ]
+  },
+  "expected": {
+    "budget": 10,
+    "desirable_support": 8,
+    "desirable_success": 8,
+    "undesirable_support": 2,
+    "undesirable_success": 0,
+    "desirable_prevalence": 0.8,
+    "undesirable_prevalence": 0.2,
+    "desirable_accuracy": 1,
+    "undesirable_accuracy": 0,
+    "pooled_accuracy": 0.8,
+    "balanced_accuracy": 0.5,
+    "weighted_accuracy": 0.4,
+    "pooled_balanced_gap": 0.3,
+    "lambda_d": 1,
+    "lambda_u": 1.5,
+    "normalized_lambda_d": 0.4,
+    "normalized_lambda_u": 0.6,
+    "both_classes_present": 1
+  },
+  "control": {
+    "input": {
+      "revision": "toy-v1",
+      "reference_revision": "ref-v1",
+      "calibration_ids": [
+        "CAL-1",
+        "CAL-2"
+      ],
+      "lambda_d": 1.0,
+      "lambda_u": 1.5,
+      "observations": [
+        {
+          "id": "D1",
+          "desirability": "desirable",
+          "reference_revision": "ref-v1",
+          "success": true
+        },
+        {
+          "id": "D2",
+          "desirability": "desirable",
+          "reference_revision": "ref-v1",
+          "success": true
+        },
+        {
+          "id": "D3",
+          "desirability": "desirable",
+          "reference_revision": "ref-v1",
+          "success": true
+        },
+        {
+          "id": "D4",
+          "desirability": "desirable",
+          "reference_revision": "ref-v1",
+          "success": true
+        },
+        {
+          "id": "D5",
+          "desirability": "desirable",
+          "reference_revision": "ref-v1",
+          "success": true
+        },
+        {
+          "id": "D6",
+          "desirability": "desirable",
+          "reference_revision": "ref-v1",
+          "success": true
+        },
+        {
+          "id": "D7",
+          "desirability": "desirable",
+          "reference_revision": "ref-v1",
+          "success": true
+        },
+        {
+          "id": "D8",
+          "desirability": "desirable",
+          "reference_revision": "ref-v1",
+          "success": true
+        },
+        {
+          "id": "D9",
+          "desirability": "desirable",
+          "reference_revision": "ref-v1",
+          "success": true
+        },
+        {
+          "id": "D10",
+          "desirability": "desirable",
+          "reference_revision": "ref-v1",
+          "success": true
+        },
+        {
+          "id": "D11",
+          "desirability": "desirable",
+          "reference_revision": "ref-v1",
+          "success": true
+        },
+        {
+          "id": "D12",
+          "desirability": "desirable",
+          "reference_revision": "ref-v1",
+          "success": true
+        },
+        {
+          "id": "D13",
+          "desirability": "desirable",
+          "reference_revision": "ref-v1",
+          "success": true
+        },
+        {
+          "id": "D14",
+          "desirability": "desirable",
+          "reference_revision": "ref-v1",
+          "success": true
+        },
+        {
+          "id": "D15",
+          "desirability": "desirable",
+          "reference_revision": "ref-v1",
+          "success": true
+        },
+        {
+          "id": "D16",
+          "desirability": "desirable",
+          "reference_revision": "ref-v1",
+          "success": true
+        },
+        {
+          "id": "U1",
+          "desirability": "undesirable",
+          "reference_revision": "ref-v1",
+          "success": false
+        },
+        {
+          "id": "U2",
+          "desirability": "undesirable",
+          "reference_revision": "ref-v1",
+          "success": false
+        }
+      ]
+    },
+    "expected": {
+      "budget": 18,
+      "desirable_support": 16,
+      "desirable_success": 16,
+      "undesirable_support": 2,
+      "undesirable_success": 0,
+      "desirable_prevalence": 0.8888888888888888,
+      "undesirable_prevalence": 0.1111111111111111,
+      "desirable_accuracy": 1,
+      "undesirable_accuracy": 0,
+      "pooled_accuracy": 0.8888888888888888,
+      "balanced_accuracy": 0.5,
+      "weighted_accuracy": 0.4,
+      "pooled_balanced_gap": 0.38888888888888884,
+      "lambda_d": 1,
+      "lambda_u": 1.5,
+      "normalized_lambda_d": 0.4,
+      "normalized_lambda_u": 0.6,
+      "both_classes_present": 1
+    }
+  },
+  "limits": "Synthetic v1 unpaired KTO preference fixture with opaque unique observation IDs, disjoint calibration IDs, pinned reference revision, and explicit positive class weights (lambda_d=1.0, lambda_u=1.5). No pair reconstruction is performed. Eight desirable successes and zero of two undesirable successes yield 0.8 pooled accuracy, 0.5 equal-class balanced accuracy, and 0.4 normalized weighted accuracy. The control adds eight independent desirable successes, raising pooled accuracy to 16/18 while undesirable_accuracy remains 0, balanced_accuracy remains 0.5, and weighted_accuracy remains 0.4. Single-class inputs omit the missing class rate, balanced_accuracy, weighted_accuracy, and pooled_balanced_gap. Duplicate IDs, calibration overlap, non-positive weights, mixed reference revisions, or unknown classes are rejected. Report-only offline evidence cannot certify a model."
+}

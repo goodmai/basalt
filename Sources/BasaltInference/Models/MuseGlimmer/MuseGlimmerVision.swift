@@ -190,6 +190,7 @@ public final class MuseGlimmerVLM: Module, VLMModel, KVCacheDimensionProvider, L
     @ModuleInfo(key: "perception_emb_norm") var perceptionEmbNorm: MuseGlimmerScalelessRMSNorm
 
     public let config: MuseGlimmerConfiguration
+    public let visionMetadata: MuseGlimmerVisionMetadata
 
     public var vocabularySize: Int { config.vocabularySize }
     public var kvHeads: [Int] { languageModel.kvHeads }
@@ -197,8 +198,12 @@ public final class MuseGlimmerVLM: Module, VLMModel, KVCacheDimensionProvider, L
     public var toolCallFormat: ToolCallFormat? { .atem }
     public var reasoningConfig: ReasoningConfig? { languageModel.reasoningConfig }
 
-    public init(_ config: MuseGlimmerConfiguration) {
+    public init(
+        _ config: MuseGlimmerConfiguration,
+        visionMetadata: MuseGlimmerVisionMetadata = MuseGlimmerVisionMetadata()
+    ) {
         self.config = config
+        self.visionMetadata = visionMetadata
         self._languageModel.wrappedValue = MuseGlimmerTextModel(config.textConfiguration)
         self._visionTower.wrappedValue = MuseGlimmerVisionTower(config.visionConfiguration)
         self._visionAdapter.wrappedValue = MuseGlimmerVisionAdapter(config)

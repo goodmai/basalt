@@ -24,10 +24,11 @@ extension MuseGlimmerTextConfiguration {
     }
 
     public func validated() throws(BasaltError) -> MuseGlimmerTextConfiguration {
-        guard vocabularySize > 0, hiddenSize > 0, intermediateSize > 0, hiddenLayers > 0, headDimensions > 0 else {
+        guard vocabularySize > 0, hiddenSize > 0, intermediateSize > 0, hiddenLayers > 0,
+              headDimensions > 0, maxPositionEmbeddings > 0, slidingWindow > 0 else {
             throw .modelConfigurationInvalid(
                 path: modelType,
-                reason: "muse_glimmer requires positive vocab_size, hidden_size, intermediate_size, head_dim and num_hidden_layers"
+                reason: "muse_glimmer requires positive vocab_size, hidden_size, intermediate_size, head_dim, num_hidden_layers, max_position_embeddings and sliding_window"
             )
         }
         guard attentionHeads > 0, kvHeads > 0, attentionHeads.isMultiple(of: kvHeads) else {
@@ -40,6 +41,12 @@ extension MuseGlimmerTextConfiguration {
             throw .modelConfigurationInvalid(
                 path: modelType,
                 reason: "muse_glimmer layer_types (\(layerTypes.count)) and layer_rope_theta (\(layerRopeTheta.count)) must match num_hidden_layers (\(hiddenLayers))"
+            )
+        }
+        guard layerRopeTheta.allSatisfy({ $0 >= 0 && $0.isFinite }) else {
+            throw .modelConfigurationInvalid(
+                path: modelType,
+                reason: "muse_glimmer layer_rope_theta values must be finite and non-negative"
             )
         }
         if let invalid = layerTypes.first(where: { $0 != "sliding_attention" && $0 != "full_attention" }) {
@@ -237,8 +244,75 @@ extension MLXInferenceEngine {
             let config = try JSONDecoder.json5().decode(MuseGlimmerConfiguration.self, from: data)
             _ = try config.textConfiguration.validated()
             try config.visionConfiguration.validateMuseGlimmer()
-            return MuseGlimmerVLM(config)
+            let visionMetadata = try MuseGlimmerVisionMetadata.decodeFlexible(from: data)
+            return MuseGlimmerVLM(config, visionMetadata: visionMetadata)
         }
+    }
+}
+
+private struct MuseGlimmerVisionEnvelope: Decodable {
+    let visionConfiguration: MuseGlimmerVisionMetadata?
+
+    enum CodingKeys: String, CodingKey {
+        case visionConfiguration = "vision_config"
+    }
+}
+
+public struct MuseGlimmerVisionMetadata: Decodable, Sendable, Equatable {
+    public let maxPositionEmbeddings: Int?
+    public let useIJPosEncoding: Bool
+    public let videoCompressionRatio: Int
+
+    public var videoPoolFactor: Int {
+        guard videoCompressionRatio > 0 else { return 0 }
+        return Int(Double(videoCompressionRatio).squareRoot().rounded())
+    }
+
+    public init(
+        maxPositionEmbeddings: Int? = nil,
+        useIJPosEncoding: Bool = false,
+        videoCompressionRatio: Int = 1
+    ) {
+        self.maxPositionEmbeddings = maxPositionEmbeddings
+        self.useIJPosEncoding = useIJPosEncoding
+        self.videoCompressionRatio = videoCompressionRatio
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case maxPositionEmbeddings = "max_position_embeddings"
+        case useIJPosEncoding = "use_ij_pos_encoding"
+        case videoCompressionRatio = "video_compression_ratio"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.maxPositionEmbeddings = try container.decodeIfPresent(Int.self, forKey: .maxPositionEmbeddings)
+        self.useIJPosEncoding = try container.decodeIfPresent(Bool.self, forKey: .useIJPosEncoding) ?? false
+        self.videoCompressionRatio = try container.decodeIfPresent(Int.self, forKey: .videoCompressionRatio) ?? 1
+    }
+
+    public static func decodeFlexible(from data: Data) throws -> MuseGlimmerVisionMetadata {
+        let decoder = JSONDecoder.json5()
+        if let nested = try decoder.decode(MuseGlimmerVisionEnvelope.self, from: data).visionConfiguration {
+            return try nested.validated()
+        }
+        return try decoder.decode(MuseGlimmerVisionMetadata.self, from: data).validated()
+    }
+
+    public func validated() throws(BasaltError) -> MuseGlimmerVisionMetadata {
+        if let maxPositionEmbeddings, maxPositionEmbeddings <= 0 {
+            throw .modelConfigurationInvalid(
+                path: "muse_glimmer_vision",
+                reason: "muse_glimmer vision_config max_position_embeddings (\(maxPositionEmbeddings)) must be positive"
+            )
+        }
+        guard videoCompressionRatio > 0, videoPoolFactor * videoPoolFactor == videoCompressionRatio else {
+            throw .modelConfigurationInvalid(
+                path: "muse_glimmer_vision",
+                reason: "muse_glimmer vision_config video_compression_ratio (\(videoCompressionRatio)) must be a positive perfect square"
+            )
+        }
+        return self
     }
 }
 

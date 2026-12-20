@@ -45,6 +45,7 @@ struct DiagnosticAudit {
                 ?? ReviewedMethod(rawValue: method)?.metrics(self)
                 ?? GuardrailMethod(rawValue: method)?.metrics(self)
                 ?? EvaluationAuditMethod(rawValue: method)?.metrics(self)
+                ?? BoundaryAlignmentAuditMethod(rawValue: method)?.metrics(self)
         }
     }
 
