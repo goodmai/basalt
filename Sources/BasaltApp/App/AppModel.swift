@@ -34,10 +34,12 @@ public final class AppModel {
     public internal(set) var updateNotice = UpdateNoticeState()
     public var showingReleaseNotes = false
     public internal(set) var latestComposeEvent: ComposeStreamEvent?
+    let benchmarkHistory = BenchmarkHistoryModel()
     public let monitor: MonitorStore
     public let library: LibraryStore
     public let observatory: ObservatoryStore
     public let composeProfiles: ComposeProfilesStore
+    public let studioStores: WorkspaceStudioStores
     public let voice: AudioSessionController
     public let drafts: DraftStore
     @ObservationIgnored let supervisor: EngineSupervisor
@@ -86,16 +88,13 @@ public final class AppModel {
                     await MainActor.run { onChosen.invoke?(id) }
                 })))
         let initialCompose = UserDefaults.standard.string(forKey: EngineChoice.composeKey) ?? ""
-        observatory = Store(
-            ObservatoryState(),
-            reduce: ObservatoryReducer.reduce,
-            handle: ObservatoryReducer.handler(client: { await supervisor.endpoint.map { ObservatoryClient.live($0) } })
-        )
+        observatory = Self.makeObservatoryStore(supervisor: supervisor)
         composeProfiles = Self.makeComposeProfilesStore(
             initialCompose: initialCompose,
             supervisor: supervisor,
             cloudEnvironment: cloudEnvironment
         )
+        studioStores = Self.makeWorkspaceStudioStores(supervisor: supervisor)
         voice = AudioSessionController(engine: { await supervisor.endpoint.map { EngineClient.http($0) } })
         onChosen.invoke = { [weak self] id in self?.configuredModel = id }
         voice.onSubmitTranscript = { [weak self] text in self?.submitVoiceTranscript(text) }
@@ -152,6 +151,7 @@ public final class AppModel {
     }
 
     func engineChanged(_ state: EngineState) async {
+        if engine.epoch != state.epoch || engine.port != state.port { benchmarkHistory.clear() }
         engine = state
         engineLog = await supervisor.log
         watchComposeEvents(for: state)
@@ -206,20 +206,5 @@ public final class AppModel {
         currentWrites[id] = nil
         unsavedChats.remove(id)
         await reload()
-    }
-
-    func makeStore(_ conversation: ConversationSnapshot) -> ChatStore {
-        let supervisor = self.supervisor
-        let environment = ChatEnvironment(
-            engine: { await supervisor.endpoint.map { EngineClient.http($0) } },
-            persist: { [weak self] snapshot in await self?.persist(snapshot) },
-            answered: { [weak self] snapshot in
-                guard await self?.persists(snapshot.id) == true else { return }
-                await self?.handleAnswered(snapshot)
-            })
-        let store = Store(ChatState(conversation: conversation), reduce: ChatReducer.reduce, handle: ChatEffects.handler(environment))
-        let draft = drafts.load(conversation.id)
-        if !draft.isEmpty { store.send(.draftChanged(draft)) }
-        return store
     }
 }

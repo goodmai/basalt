@@ -65,7 +65,7 @@ public enum WebAdminI18n {
         "widget.settings",
         "widget.uma_memory",
         "widget.usage_heatmap",
-    ]
+    ] + historyKeys
 
     public static let locales: [String: [String: String]] = [
         "en": english,
@@ -271,7 +271,7 @@ extension WebAdminI18n {
         "widget.settings": "Atomic Settings Editor",
         "widget.uma_memory": "Unified Memory & GPU",
         "widget.usage_heatmap": "Privacy-First 365-Day Usage Heatmap",
-    ]
+    ].merging(historyEnglish) { original, _ in original }
 
     private static let russian: [String: String] = [
         "workspace.title": "Рабочее пространство",
@@ -323,7 +323,7 @@ extension WebAdminI18n {
         "widget.settings": "Атомарные настройки",
         "widget.uma_memory": "Объединённая память и GPU",
         "widget.usage_heatmap": "Тепловая карта за 365 дней",
-    ]
+    ].merging(historyRussian) { original, _ in original }
 
     private static func merged(_ overrides: [String: String]) -> [String: String] {
         var copyMap = english

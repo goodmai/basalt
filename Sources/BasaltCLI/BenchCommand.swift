@@ -7,7 +7,7 @@ struct BenchCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "bench",
         abstract: "Inspect benchmark adapters, compare run artifacts, and export verified leaderboard submission bundles (#492)",
-        subcommands: [List.self, Report.self, HFEBenchRunCommand.self, Compare.self, Submit.self, Monitorability.self, MathWatch.self, FormalAudit.self, AletheiaBench.self, StrataStandard.self, SpecializerBench.self]
+        subcommands: [List.self, Report.self, HFEBenchRunCommand.self, Compare.self, Submit.self, Monitorability.self, MathWatch.self, FormalAudit.self, AletheiaBench.self, StrataStandard.self, SpecializerBench.self, LeanCorpus.self]
     )
 
     @Flag(name: .customLong("uma-oracle"), help: "Run active UMA hardware oracle & zero-swap probe")

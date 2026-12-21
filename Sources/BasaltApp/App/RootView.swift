@@ -58,6 +58,9 @@ public struct RootView: View {
         .onChange(of: appearsActive, initial: true) { _, active in
             if active { selection.wrappedValue = mode }
         }
+        .onChange(of: mode, initial: true) { _, active in
+            model.studioStores.syncMode(active)
+        }
         .onAppear {
             if model.selection == nil, let uuid = UUID(uuidString: restored) {
                 model.selection = ConversationID(uuid)
@@ -139,7 +142,9 @@ public struct RootView: View {
     @ViewBuilder
     private var detailContent: some View {
         if mode.policy.allows(.labsPreview) {
-            LabsPreview()
+            LabsInteractiveView(store: model.studioStores.labs) { _ in
+                selection.wrappedValue = .simple
+            }
         } else if let id = model.selection {
             ConversationDetail(model: model, id: id, mode: mode).id(id)
         } else {

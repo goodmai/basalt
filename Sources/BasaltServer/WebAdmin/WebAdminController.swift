@@ -47,6 +47,9 @@ struct WebAdminController: Sendable {
         api.post("/cache/clear", use: clearCache)
         api.post("/benchmarks/run", use: runBenchmark)
         api.get("/benchmarks", use: listBenchmarks)
+        api.post("/studio/validate", use: validateStudio)
+        api.post("/compose/blocks/compile", use: compileComposeBlocks)
+        api.get("/labs/campaigns", use: listLabsCampaigns)
         api.get("/i18n") { _, _ in try Self.jsonResponse(.ok, WebAdminI18n.payload(), cacheControl: "no-store") }
     }
 
@@ -190,9 +193,22 @@ struct WebAdminController: Sendable {
     @Sendable
     func listBenchmarks(request: Request, context: BasicRequestContext) async throws -> Response {
         struct BenchList: Codable, Sendable {
+            let session: String
             let runs: [WebAdminBenchmarkReport]
+            let comparison: BenchmarkHistory.Comparison?
         }
-        return try Self.jsonResponse(.ok, BenchList(runs: await state.recentBenchmarks()), cacheControl: "no-store")
+        let runs = await state.recentBenchmarks()
+        let session = state.benchmarkSession
+        let query = request.uri.queryParameters
+        var comparison: BenchmarkHistory.Comparison?
+        if query.get("session").map({ String($0) }) == session,
+           let first = query.get("baseline"), let second = query.get("candidate"), first != second,
+           let baseline = runs.first(where: { $0.id == first }),
+           let candidate = runs.first(where: { $0.id == second }) {
+            comparison = baseline.compare(to: candidate)
+        }
+        let result = BenchList(session: session, runs: runs, comparison: comparison)
+        return try Self.jsonResponse(.ok, result, cacheControl: "no-store")
     }
 }
 

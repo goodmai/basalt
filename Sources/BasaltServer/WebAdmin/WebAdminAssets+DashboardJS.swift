@@ -16,6 +16,10 @@ extension WebAdminAssets {
   let activeScope = "global";
   let i18nCatalog = {};
   let pollTimer = null;
+  let accountVersion = 0;
+  let benchmarkVersion = 0;
+
+\#(historyJS)
 
   function authHeaders(extra) {
     const headers = Object.assign({}, extra || {});
@@ -27,10 +31,13 @@ extension WebAdminAssets {
   }
 
   async function apiFetch(path, options) {
+    const account = accountVersion;
     const opts = Object.assign({}, options || {});
     opts.headers = authHeaders(opts.headers);
     const res = await fetch(path, opts);
-    if (res.status === 401) {
+    if (account === accountVersion && (res.status === 401 || res.status === 403)) {
+      accountVersion++;
+      clearHistory("access");
       authPaused = true;
       const banner = document.getElementById("auth-banner");
       if (banner) { banner.classList.remove("hidden"); }
@@ -53,6 +60,7 @@ extension WebAdminAssets {
       if (key && dict[key]) { el.textContent = dict[key]; }
     });
     localStorage.setItem(LOCALE_KEY, locale);
+    renderHistory();
   }
 
   async function loadI18n() {
@@ -314,39 +322,56 @@ extension WebAdminAssets {
   }
 
   async function runBenchmark(suite) {
+    const account = accountVersion;
+    const version = ++benchmarkVersion;
     const out = document.getElementById("benchmark-output");
     out.textContent = "Running " + suite + "...";
-    const res = await apiFetch("/admin/api/benchmarks/run", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ suite: suite, max_tokens: 32, iterations: 1 })
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      out.textContent = "Error: " + (data.error || res.status);
-      return;
+    try {
+      const res = await apiFetch("/admin/api/benchmarks/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ suite: suite, max_tokens: 32, iterations: 1 })
+      });
+      if (account !== accountVersion || version !== benchmarkVersion) return;
+      if (!res.ok) throw new Error();
+      const data = await res.json();
+      if (account !== accountVersion || version !== benchmarkVersion) return;
+      showBenchmark(out, data);
+      refreshHistory();
+    } catch {
+      if (account === accountVersion && version === benchmarkVersion) out.textContent = historyText("offline");
     }
+  }
+
+  function showBenchmark(out, data) {
     out.textContent = "";
     const table = document.createElement("table");
     table.className = "bench-table mono";
     const head = document.createElement("tr");
-    ["Suite", "Model", "Prefill tok/s", "Decode tok/s", "TTFT ms", "Prefix Hit"].forEach(function (h) {
+    ["suite", "model", "prefill", "decode", "latency", "cache"].forEach(function (key) {
       const th = document.createElement("th");
-      th.textContent = h;
+      th.textContent = historyText(key);
       head.appendChild(th);
     });
     table.appendChild(head);
     const row = document.createElement("tr");
-    [data.suite, data.model, data.prefill_tps.toFixed(1), data.decode_tps.toFixed(1), data.ttft_ms.toFixed(1), (data.prefix_hit_ratio * 100).toFixed(0) + "%"].forEach(function (val) {
+    const name = data.execution?.runtime_model || historyText("unknown");
+    const hits = data.execution?.measured_cache ? (data.prefix_hit_ratio * 100).toFixed(0) + "%" : "—";
+    [data.suite, name, data.prefill_tps.toFixed(1), data.decode_tps.toFixed(1), data.ttft_ms.toFixed(1), hits].forEach(function (val) {
       const td = document.createElement("td");
       td.textContent = String(val);
       row.appendChild(td);
     });
     table.appendChild(row);
-    out.appendChild(table);
+    out.append(table, document.createTextNode(historyText("rates")));
   }
 
   function wireControls() {
+    if (historyPanel) {
+      historyPanel.addEventListener("toggle", refreshHistory);
+      document.getElementById("history-refresh").addEventListener("click", refreshHistory);
+      historySelectors.forEach(select => select.addEventListener("change", refreshHistory));
+    }
     const origin = window.location.origin;
     const claudeCmd = document.getElementById("claude-launch-cmd");
     if (claudeCmd) { claudeCmd.textContent = "ANTHROPIC_BASE_URL=" + origin + " ANTHROPIC_AUTH_TOKEN=local claude"; }
@@ -364,13 +389,19 @@ extension WebAdminAssets {
     });
     document.getElementById("api-key-save").addEventListener("click", function () {
       const val = document.getElementById("api-key-input").value.trim();
-      if (val) {
-        sessionStorage.setItem(TOKEN_KEY, val);
-        authPaused = false;
-        document.getElementById("auth-banner").classList.add("hidden");
-        refreshOverview();
-        refreshHeatmap();
+      accountVersion++;
+      clearHistory("");
+      if (!val) {
+        sessionStorage.removeItem(TOKEN_KEY);
+        authPaused = true;
+        return;
       }
+      sessionStorage.setItem(TOKEN_KEY, val);
+      authPaused = false;
+      refreshHistory();
+      document.getElementById("auth-banner").classList.add("hidden");
+      refreshOverview();
+      refreshHeatmap();
     });
 
     document.querySelectorAll("#settings-tabs .tab").forEach(function (tab) {

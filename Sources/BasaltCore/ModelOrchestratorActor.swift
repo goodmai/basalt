@@ -496,6 +496,8 @@ extension ModelOrchestratorActor {
             }
         }
         let seconds = Self.timeout(for: validated)
+        let servingModel = currentModelId
+        let admission = BenchmarkAdmission(validated, model: servingModel, epoch: state.modelEpoch)
         let work = Task { try await self.withTimeout(seconds: seconds) { try await self.engine.generate(request: validated) } }
         await gate.onCancel(ticket) { work.cancel() }
         await telemetry.requestStarted()
@@ -503,7 +505,10 @@ extension ModelOrchestratorActor {
         do {
             let rawResponse = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
             await fairness.recordObservedDuration(id: String(ticket), isDecode: true, elapsed: ContinuousClock.now - fairnessStart)
-            let response = Self.applyingReasoningMonitor(rawResponse, prompt: validated.prompt, policy: reasoningMonitorPolicy)
+            var response = Self.applyingReasoningMonitor(rawResponse, prompt: validated.prompt, policy: reasoningMonitorPolicy)
+            if let admission, admission.epoch == state.modelEpoch, servingModel == currentModelId {
+                response.benchmarkAdmission = admission
+            }
             await telemetry.requestFinished(with: response, queueWaitSeconds: Self.durationSeconds(queueWait))
             await cloudFallback?.recordLocalOutcome(request, response: response, localModel: routingModelKey)
             return (response, queueWait)

@@ -109,7 +109,7 @@ body {
   gap: 16px;
   padding: 16px 20px 32px;
 }
-@media (max-width: 960px) { .grid-board { grid-template-columns: 1fr; } }
+@media (max-width: 960px) { .grid-board { grid-template-columns: minmax(0, 1fr); } }
 
 .grid-card {
   background: var(--bg-surface);
@@ -122,11 +122,11 @@ body {
 @media (max-width: 960px) { .grid-card.span-2 { grid-column: span 1; } }
 .grid-card.dragging { opacity: 0.6; outline: 2px dashed var(--accent); }
 
-.card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 .card-head h2 { margin: 0; font-size: 15px; }
 
 .hero-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
-@media (max-width: 720px) { .hero-metrics { grid-template-columns: repeat(2, 1fr); } }
+@media (max-width: 720px) { .hero-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); overflow-wrap: anywhere; } }
 .metric-tile { background: var(--bg-elevated); border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 4px; }
 .metric-label { font-size: 11px; letter-spacing: 0.04em; color: var(--text-muted); font-weight: 600; }
 .metric-value { font-size: 20px; }
@@ -211,5 +211,6 @@ body {
 .composer-input-row textarea { flex: 1; resize: vertical; }
 .composer-actions { display: flex; flex-direction: column; gap: 6px; }
 \#(workspaceCSS)
+\#(historyCSS)
 """#
 }

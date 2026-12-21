@@ -441,6 +441,7 @@ public struct GenerationResponse: Codable, Sendable {
     package var prefillSeconds: Double?
     package var itlSamplesSeconds: [Double]?
     package var reasoningTurn: ReasoningTurnRecord?
+    package var benchmarkAdmission: BenchmarkAdmission?
 
     public init(
         generatedText: String,

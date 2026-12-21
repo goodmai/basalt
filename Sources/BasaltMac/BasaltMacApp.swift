@@ -103,6 +103,9 @@ struct BasaltMacApp: App {
 
     @SceneBuilder
     private var engineWindows: some Scene {
+        Window("Benchmark History", id: "benchmark-history") {
+            engineWindow(requiring: .monitor) { BenchmarkHistoryView(model: $0) }
+        }
         Window("Monitor", id: "monitor") {
             engineWindow(requiring: .monitor) { MonitorView(store: $0.monitor) }
         }
@@ -135,6 +138,15 @@ struct BasaltMacApp: App {
             engineWindow(requiring: .chat) { AskTalkOverlayHost(model: $0) }
         }
         .keyboardShortcut("k", modifiers: [.command, .option])
+        Window("Fine-Tuning Studio", id: "finetune-studio") {
+            engineWindow(requiring: .studio) { FineTuningStudioView(store: $0.studioStores.fineTuning) }
+        }
+        Window("Distillation & Compose", id: "distill-studio") {
+            engineWindow(requiring: .studio) { DistillationAndComposeStudioView(store: $0.studioStores.composeBuilder) }
+        }
+        Window("Pro Workstation", id: "pro-workstation") {
+            engineWindow(requiring: .rawCompose) { ProWorkstationView(store: $0.studioStores.proWorkstation) }
+        }
     }
 
     var body: some Scene {

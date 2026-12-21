@@ -117,6 +117,7 @@ public struct WebAdminGuardMiddleware<Context: RequestContext>: RouterMiddleware
 
     private func withSecurityHeaders(_ response: Response) -> Response {
         var headers = response.headers
+        if response.status.code >= 400 { headers[.cacheControl] = "no-store" }
         headers[Self.cspField] = Self.contentSecurityPolicy
         headers[Self.xContentTypeOptionsField] = "nosniff"
         headers[Self.xFrameOptionsField] = "DENY"

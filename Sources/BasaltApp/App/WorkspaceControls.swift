@@ -78,10 +78,18 @@ struct WorkspaceControls: View {
                 Button("Compose Profiles", systemImage: "square.grid.2x2") { openWindow(id: "compose") }
             }
             if mode.policy.allows(.monitor) {
+                Button("Benchmark History", systemImage: "chart.bar.xaxis") { openWindow(id: "benchmark-history") }
                 Button("Monitor", systemImage: "gauge.with.dots.needle.33percent") { openWindow(id: "monitor") }
+            }
+            if mode.policy.allows(.studio) {
+                Button("Fine-Tuning Studio", systemImage: "slider.horizontal.3") { openWindow(id: "finetune-studio") }
+                Button("Distillation & Compose", systemImage: "point.3.connected.trianglepath.dotted") { openWindow(id: "distill-studio") }
             }
             if mode.policy.allows(.observatory) {
                 Button("Weight Observatory", systemImage: "waveform.path.ecg") { openWindow(id: "observatory") }
+            }
+            if mode.policy.allows(.rawCompose) {
+                Button("Pro Workstation", systemImage: "wrench.and.screwdriver") { openWindow(id: "pro-workstation") }
             }
         }
         .buttonStyle(.plain)

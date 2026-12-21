@@ -83,7 +83,7 @@ public enum FrontierMathRepoCatalog {
             id: "openai-math",
             lab: .openai,
             repo: "openai/math",
-            license: "MIT",
+            license: "Apache-2.0",
             trackedArtifacts: ["CONTENTS.md", "preprints", "lean", "reasoning_traces"],
             hypothesisTags: ["H-Q1", "H-Q2", "H-I1", "H-I2", "H-K1"]
         ),
