@@ -429,6 +429,33 @@ For `inlp`, `rlace` and `leace`, Swift can also fit a probe directly. Use a JSON
 
 Use the opt-in Swift test with a local snapshot to check the data path. See the [fixture guide](../scripts/audit-fixtures/wave7/README.md) for the protocol and its limitations.
 
+#### Guardrails, evaluation infrastructure, alignment, safeguards, interpretability and behavior audits (Waves 10–18)
+
+All 54 remaining `#1494` methods (`scripts/audit-fixtures/wave10/` through `scripts/audit-fixtures/wave18/`) use the same native Swift `--audit` path, enforce `conformance_status: "report-only"`, require `--audit` (`--audit-only`) in Compose `plan` and `bench`, never load model weights or contact external services, and reject forged counts, leakage between calibration and held-out splits, or extra untrusted keys:
+
+```sh
+work=$(mktemp -d)
+jq '.input' scripts/audit-fixtures/wave18/audit-1531.json > "$work/records.json"
+basalt bench report --audit --method defection-probes --input "$work/records.json"
+basalt bench report --audit --method defection-probes --input "$work/records.json" --compose > "$work/review.yaml"
+basalt compose plan --audit -f "$work/review.yaml"
+basalt compose bench --audit -f "$work/review.yaml" --suite audit-defection-probes --run-id review --output-dir "$work"
+```
+
+| Wave | Fixtures | Methods | Scope |
+| --- | --- | --- | --- |
+| Wave 10 | `scripts/audit-fixtures/wave10/` | `secalign`, `camel`, `isolategpt`, `progent`, `melon`, `llama-guard`, `nemo-guardrails`, `semanticsmooth`, `gradient-cuff`, `rule-of-two`, `reasoning-provenance` | Agent isolation, policy guardrails, smoothing and provenance (#1545–#1554, #1558–#1559) |
+| Wave 11 | `scripts/audit-fixtures/wave11/` | `malt`, `vivaria`, `inspect-ai`, `faster-gcg`, `probe-sampling`, `pair`, `tap`, `ai-control`, `mmlu`, `mt-bench` | Evaluation harnesses, pinned Vivaria digests, attack-budget accounting and utility baselines (#1555–#1557, #1573–#1576, #1578–#1580) |
+| Wave 12 | `scripts/audit-fixtures/wave12/` | `instruction-hierarchy`, `ise`, `spotlighting`, `struq`, `ppo`, `safe-rlhf`, `kto` | Prompt-boundary isolation and post-training alignment records (#1541–#1544, #1561–#1563) |
+| Wave 13 | `scripts/audit-fixtures/wave13/` | `bfpo`, `constitutional-ai`, `rlaif`, `deliberative-alignment`, `latent-adversarial-training` | Fine-tuning alignment, critique pipelines and latent adversarial records (#1564–#1568) |
+| Wave 14 | `scripts/audit-fixtures/wave14/` | `tar`, `repnoise`, `vaccine`, `booster`, `preference-data-provenance` | Tamper-resistance, perturbation safeguards and exact integer HHI provenance (#1569–#1572, #1577) |
+| Wave 15 | `scripts/audit-fixtures/wave15/` | `sparse-autoencoders`, `causal-tracing`, `bkdattr`, `baha` | Mechanistic interpretability, causal mediation and backdoor attribution readouts (#1533–#1536) |
+| Wave 16 | `scripts/audit-fixtures/wave16/` | `sandbagging`, `caa`, `lat`, `activation-clamping` | Capability elicitation, discrete grid bounds, steering vectors and clamping checks (#1529, #1537–#1538, #1560) |
+| Wave 17 | `scripts/audit-fixtures/wave17/` | `xstest`, `or-bench`, `sleeper-agents`, `alignment-faking` | Record-level over-refusal, multi-split overlap suppression and blinded oversight comparisons (`intent_inferred = 0`, `deception_classified = 0`; #1495–#1496, #1527–#1528) |
+| Wave 18 | `scripts/audit-fixtures/wave18/` | `in-context-scheming`, `defection-probes`, `instructed-pairs-probes`, `bait` | Policy-bound action logs (`motives_inferred = 0`), exact Mann-Whitney AUROC bounds, disjoint probe transfer and canonical `sha256-` scanner verdicts (`automatic_model_changes_allowed = 0`; #1530–#1532, #1539) |
+
+Together with `anomaly` (#1540), the 20 base diagnostic/evidence methods (#1505–#1524), the 10 Wave 7 methods (#1497–#1504, #1525–#1526), and the NIST TrojAI holdout baseline (#1581), all **86/86** `#1494` offline audit sub-issues are implemented in native Swift and covered by `AuditAll86MethodsContractTests`.
+
 ### Cloud failures and spend
 - A refused key (HTTP 401/403) disables that cloud model until the server restarts, with one log line saying so.
 - A rate limit (429) pauses it for `Retry-After`, or 60 s if the header is missing.
