@@ -145,6 +145,12 @@ Shell pipelines lose exit statuses and stderr, `tail` hides a crash in the middl
 
 Measure more than one model family. A claim about speed or quality names the models it was measured on; a feature that disables itself on some architectures (hybrid SSM, sliding-window, multimodal) is also run on one of those to show the fallback gives the same output.
 
+### Replaying cache and projection changes (#1634)
+
+Run `swift test -c release --filter CrashTrapModelTests` with `BASALT_E2E=1` and one snapshot variable at a time. Set `BASALT_CACHE_REPLAY_MODEL` to a local model directory to compare two rows and two decode steps before and after a cache copy. Set `BASALT_CACHE_EXPECT_REFUSAL=1` only for a model expected to decline batched decoding. Set `BASALT_RAON_NVFP4_MODEL` to the four-shard KRAFTON/Raon-1-mini-mlx snapshot for a layer-zero NVFP4 scale check. This last test reads two projections and makes no end-to-end generation claim.
+
+In Swift, keep MLA projection references typed as `BasaltMultiLinearProjection`. To admit a type-erased `Module`, use `try BasaltMLAProjections.checkedPerHead(embedQ:unembedOut:)` or `try callBasaltMultiLinear(_:_:transpose:)`. Rejection happens before matrix evaluation. Existing dense and quantized parameters keep their checkpoint names.
+
 ## Coverage
 
 - **Changed lines are tested.** Build and run tests locally with `--enable-code-coverage`, then run `scripts/check_changed_coverage.swift` to compare the `llvm-cov export` JSON with the diff against the PR base. It lists, per changed file in `Sources/`, the added executable lines no test ran, and fails when fewer than 60% of them ran (#316). 60% leaves room for lines a unit test cannot reach (CLI and UI glue, Metal-only and real-model-only branches); it rises as PRs show the usual numbers:
