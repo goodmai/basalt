@@ -140,11 +140,13 @@ struct TrainSubcommand: AsyncParsableCommand {
     @OptionGroup var classicOptions: ClassicPEFTTrainingOptions
     @OptionGroup var dataValuationOptions: DataValuationOptions
     @OptionGroup var chunkedOptions: ChunkedTrainingCLIOptions
+    @OptionGroup var specializerOptions: SpecializerTrainingOptions
     func validate() throws {
         try optimizerOptions.validate()
         try adapter.validate()
         try validateDataValuation()
         try chunkedOptions.validate()
+        try validateSpecializer()
         try basisOptions.validate(adapterMethod: adapter.adapterMethod)
         try classicOptions.validate(adapterMethod: adapter.adapterMethod)
         try longLoRA.validate()
@@ -471,6 +473,7 @@ extension TrainSubcommand {
     }
 
     private func runCorpusSFT(modelPath: String, dataset: String, method: AdapterMethod?) async throws {
+        if specializerOptions.specialize { try await runSpecializedCorpusSFT(modelPath: modelPath, dataset: dataset, method: method); return }
         let (effectiveDataset, tempValURL) = try await prepareDatasetWithValuation(modelPath: modelPath, sourcePath: dataset)
         defer { if let tempValURL { try? FileManager.default.removeItem(at: tempValURL) } }
         let effectiveLR = try QuantizedLRPolicy.effectiveLearningRate(baseLR: learningRate, weightBits: quantizedBaseBits)

@@ -227,6 +227,42 @@ public enum PosixIO {
 }
 
 extension PosixIO {
+    public static func writeExclusive(data: Data, to url: URL, mode: mode_t = S_IRUSR | S_IWUSR) throws(BasaltError) {
+        let destName = url.lastPathComponent
+        guard !destName.isEmpty, destName != ".", destName != ".." else {
+            throw .invalidRequestStructure(details: "posix: invalid destination filename '\(url.path)'")
+        }
+        let directoryURL = url.deletingLastPathComponent()
+        do {
+            try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        } catch {
+            throw .invalidRequestStructure(details: "posix: cannot create directory \(directoryURL.path): \(error.localizedDescription)")
+        }
+        let dirFD = try openDirectory(path: directoryURL.path, allowSymlinks: true)
+        let tempName = ".tmp-\(UUID().uuidString)"
+        let tempFD = try openAt(
+            directory: dirFD,
+            name: tempName,
+            flags: O_WRONLY | O_CREAT | O_EXCL | O_NONBLOCK,
+            mode: mode
+        )
+        defer { _ = Darwin.unlinkat(dirFD.rawValue, tempName, 0) }
+        do throws(BasaltError) {
+            try tempFD.writeAll(data, path: tempName)
+            guard Darwin.fsync(tempFD.rawValue) == 0 else {
+                throw .invalidRequestStructure(details: "posix: fsync failed on \(tempName): \(errnoMessage())")
+            }
+            tempFD.close()
+        } catch {
+            tempFD.close()
+            throw error
+        }
+        guard Darwin.linkat(dirFD.rawValue, tempName, dirFD.rawValue, destName, 0) == 0 else {
+            throw .invalidRequestStructure(details: "posix: exclusive publish failed for \(url.path): \(errnoMessage())")
+        }
+        _ = Darwin.fsync(dirFD.rawValue)
+    }
+
     package static func openLockFile(path: String) throws(BasaltError) -> PosixFileDescriptor {
         let flags = O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC | O_CREAT
         let fd = Darwin.open(path, flags, 0o644)
