@@ -45,18 +45,10 @@ extension WeightView {
 
 package enum ScultaGeneration {
     package static func request(prompt: String, images: [ImageInput]) -> GenerationRequest {
-        let instruction = """
-        Respond with just a JSON object containing parts, a list of 1 to 32 solid primitives.
-        Each part is exactly seven integers [kind,width,depth,height,x,y,z].
-        Kind 0 is a box, 1 is a vertical cylinder, 2 is an ellipsoid.
-        Dimensions are full extents in mm (1 to 1000). The last three values are centre coordinates
-        in mm (-10000 to 10000). Z is up. Ground is z=0. Use the image as a reference if present.
-        Example of a round base: {"parts":[[1,40,40,6,0,0,3]]}
-        """
         var request = GenerationRequest(
             prompt: prompt, maxTokens: 1024, temperature: 0,
             messages: [
-                ChatMessageInput(role: .system, text: instruction),
+                ChatMessageInput(role: .system, text: ScultaScene.instruction),
                 ChatMessageInput(role: .user, text: prompt, images: images)
             ])
         request.responseFormat = .jsonSchema(ScultaScene.schema, strict: true)

@@ -97,7 +97,7 @@ extension EngineClient {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    let body = try JSONEncoder().encode(request)
+                    let body = try request.chatBody()
                     var urlRequest = endpoint.request("v1/chat/completions", method: "POST", body: body)
                     urlRequest.timeoutInterval = 900
                     let (bytes, response) = try await session.bytes(for: urlRequest)
@@ -106,7 +106,7 @@ extension EngineClient {
                         for try await byte in bytes.prefix(4096) { data.append(byte) }
                         try check(response, data)
                     }
-                    try await relay(bytes, to: continuation)
+                    try await relay(bytes, to: continuation, sculta: request.isSculta)
                     continuation.finish()
                 } catch is CancellationError {
                     continuation.finish(throwing: EngineError.cancelled)
@@ -120,7 +120,7 @@ extension EngineClient {
         }
     }
 
-    static func relay(_ bytes: URLSession.AsyncBytes, to continuation: AsyncThrowingStream<ChatDelta, any Error>.Continuation) async throws {
+    static func relay(_ bytes: URLSession.AsyncBytes, to continuation: AsyncThrowingStream<ChatDelta, any Error>.Continuation, sculta: Bool = false) async throws {
         var parser = SSEParser()
         var pending: [UInt8] = []
         var toolCallIDs: [Int: String] = [:]
@@ -128,7 +128,7 @@ extension EngineClient {
             pending.append(byte)
             guard byte == UInt8(ascii: "\n") else { continue }
             for event in parser.feed(pending) {
-                switch try ChatDeltaDecoder.decode(event, toolCallIDs: &toolCallIDs) {
+                switch try ChatDeltaDecoder.decode(event, toolCallIDs: &toolCallIDs, sculta: sculta) {
                 case .done: return
                 case .deltas(let deltas): for delta in deltas { continuation.yield(delta) }
                 }

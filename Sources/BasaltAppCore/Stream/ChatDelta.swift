@@ -7,6 +7,7 @@ public enum ChatDelta: Sendable, Equatable {
     case toolCall(ToolCallOutput)
     case usage(prompt: Int, completion: Int)
     case finish(String)
+    case observedModel(String)
 }
 
 public enum ChatDeltaDecoder {
@@ -62,6 +63,7 @@ public enum ChatDeltaDecoder {
             var message: String
         }
 
+        var model: String?
         var choices: [Choice]?
         var usage: Usage?
         var error: Failure?
@@ -72,7 +74,7 @@ public enum ChatDeltaDecoder {
         return try decode(event, toolCallIDs: &ids)
     }
 
-    public static func decode(_ event: SSEEvent, toolCallIDs: inout [Int: String]) throws(EngineError) -> Decoded {
+    public static func decode(_ event: SSEEvent, toolCallIDs: inout [Int: String], sculta: Bool = false) throws(EngineError) -> Decoded {
         guard event.data != "[DONE]" else { return .done }
         let frame: Frame
         do {
@@ -89,7 +91,10 @@ public enum ChatDeltaDecoder {
                 let resolvedID = resolveToolCallID(call, in: &toolCallIDs)
                 deltas.append(.toolCall(ToolCallOutput(id: resolvedID, name: call.function?.name ?? "", arguments: call.function?.arguments ?? "")))
             }
-            if let reason = choice.finishReason { deltas.append(.finish(reason)) }
+            if let reason = choice.finishReason {
+                if sculta, let model = frame.model, !model.isEmpty { deltas.append(.observedModel(model)) }
+                deltas.append(.finish(reason))
+            }
         }
         if let usage = frame.usage { deltas.append(.usage(prompt: usage.promptTokens, completion: usage.completionTokens)) }
         return .deltas(deltas)
