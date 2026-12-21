@@ -396,6 +396,9 @@ let unsafeFWEM = sourcesDir.appending(path: "FWEMSchedule.swift")
 let safeCache = sourcesDir.appending(path: "BatchRestoredKVCache.swift")
 let safeFWEM = sourcesDir.appending(path: "FWEMSession.swift")
 try """
+    let first = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+    let safe = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    let guardFD = Darwin.open(path, O_RDONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o644)
     guard var keys, var values else { fatalError("empty") }
     set { preconditionFailure("unsupported") }
     func copy() -> any KVCache { fatalError("unsupported") }
@@ -408,6 +411,7 @@ try """
 try #"fatalError("unexpected projection")"#.write(to: unsafeShim, atomically: true, encoding: .utf8)
 try #"let principal = normalized(input.budgetKey) ?? "anonymous""#.write(to: unsafeFWEM, atomically: true, encoding: .utf8)
 try """
+    let guardFD = open(path, O_RDONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o644)
     let diagnostic = "fatalError(try! ServerConfig("
     set { restore(newValue) }
     func copy() -> any KVCache { clone() }
@@ -423,7 +427,7 @@ try "guard let principal = normalized(input.budgetKey) else { return nil }".writ
 let regressions = try runCLI(["scan", "--json", "--files", unsafeCache.path, unsafeShim.path, unsafeFWEM.path], in: tempRoot.path)
 let hits = (try? JSONSerialization.jsonObject(with: Data(regressions.stdout.utf8)) as? [[String: Any]]) ?? []
 let detectedIDs = hits.compactMap { $0["ruleId"] as? String }.sorted()
-expect(regressions.status == 1 && detectedIDs == ["DJ-25", "DJ-25", "DJ-25", "DJ-26", "DJ-26", "DJ-26", "DJ-26", "DJ-27", "DJ-28"],
+expect(regressions.status == 1 && detectedIDs == ["DJ-16", "DJ-16", "DJ-25", "DJ-25", "DJ-25", "DJ-26", "DJ-26", "DJ-26", "DJ-26", "DJ-27", "DJ-28"],
        "precise findings for cache stubs, forced dispatch, destructive publication and anonymous persistence", regressions.stdout)
 let safeScan = try runCLI(["scan", "--files", safeCache.path, safeFWEM.path], in: tempRoot.path)
 expect(safeScan.status == 0, "safe cache, error handling, independent cleanup and scoped persistence", safeScan.stdout)

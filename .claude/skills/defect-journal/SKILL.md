@@ -410,6 +410,9 @@ items.sort { $0.score > $1.score }
 ```
 
 ### `DJ-16` — Pre-Open Root Containment (`O_NOFOLLOW | O_NONBLOCK`), Pre-Allocation Caps, Throwing Numeric Solvers & Non-Conforming Float JSON
+
+At file admission (#1643), apply the same regular-file and nonblocking checks to bare open, Darwin.open and lock creation with O_CREAT. Check the flags on that exact call. A nearby nonblocking call cannot protect a different descriptor. Test disposable FIFO and symlink cases before entering a lock wait. Keep existing error types, optional missing-file semantics and live PID exclusion.
+
 Never check path containment only after `open`/`Data(contentsOf:)` or open untrusted regular-file paths with blocking `O_RDONLY` (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` + `fstat` `S_IFREG` + parent symlink walk blocks FIFOs, symlinks, and directory escapes before allocation). Verify tensor dimensions and byte sizes against checkpoint headers BEFORE allocating dense weights/images (`CGImageSourceCopyPropertiesAtIndex` dimensions/EXIF before `CGContext`/`CGImage`, safetensors header dims/byte count against expected `inputDim`/`hiddenDim` and `<= 512 MiB` before copying data). Never wrap weighted least-squares / Shapley / explainability solvers in `try?` silent fallbacks, duplicate `weights_vec` kernel weights when importance-sampling, or drop `.nonConformingFloatEncodingStrategy` (`.convertToString(positiveInfinity: "inf", negativeInfinity: "-inf", nan: "nan")`) when REST/MCP/CLI responses encode log-probabilities, KL divergences, or severed circuit weights.
 
 **Avoid:**

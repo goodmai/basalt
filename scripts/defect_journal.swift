@@ -264,7 +264,7 @@ enum JournalScanner {
             (isBareProcessWithoutEnv(ctx), "DJ-14", "[dj14-unscrubbed-process-env] Production Process() in Sources/ must set an explicit scrubbed process.environment (never inherit nil environment)."),
             (isOrderedJSONUniqueKeys(ctx), "DJ-15", "[dj15-ordered-json-unique-keys] Never construct Dictionary(uniqueKeysWithValues:) from OrderedJSON.object members (SIGTRAP on duplicate keys); use uniquingKeysWith:."),
             (isSilentEncodeEmptyData(ctx), "DJ-15", "[dj15-silent-encode-empty-data] Never swallow JSON encoding failures with (try? encoder.encode(...)) ?? Data() (returns silent empty HTTP 200); propagate or return an explicit error."),
-            (isOpenWithoutNonblock(ctx), "DJ-16", "[dj16-open-without-nonblock] Pair O_RDONLY | O_NOFOLLOW Darwin.open calls with O_NONBLOCK | O_CLOEXEC so FIFOs or device nodes cannot block threads."),
+            (isOpenWithoutNonblock(ctx), "DJ-16", "[dj16-open-without-nonblock] Use O_NONBLOCK and O_CLOEXEC on no-follow read opens, including lock files created with O_CREAT."),
             (isWrongForwardProbe(ctx), "DJ-17", "[dj17-wrong-forward-probe] Bind withBasaltForwardProbe (not withForwardProbe) for Basalt-native X-Ray traces."),
             (isSharedParameterInfoAlias(ctx), "DJ-17", "[dj17-shared-parameter-alias] Never share one MLXArray variable across multiple @ParameterInfo fields; Module.update mutates parameter storage in-place."),
             (isMetalE8M0Reciprocal(ctx), "DJ-18", "[dj18-metal-e8m0-reciprocal] Avoid 1.0f / sc reciprocal or unscaled max_abs / 6.0f in Metal E8M0 kernels; pre-scale small normals and divide directly (v / sc)."),
@@ -429,9 +429,9 @@ extension JournalScanner {
         ctx.trimmed.contains("?? Data()") && ctx.trimmed.contains("try?") && ctx.trimmed.contains(".encode(")
     }
     private static func isOpenWithoutNonblock(_ ctx: ScanLineContext) -> Bool {
-        guard ctx.trimmed.contains("Darwin.open("), ctx.forwardWindow.contains("O_NOFOLLOW"),
-              ctx.forwardWindow.contains("O_RDONLY"), !ctx.forwardWindow.contains("O_CREAT") else { return false }
-        return !ctx.surroundingWindow.contains("O_NONBLOCK")
+        guard ctx.trimmed.contains("open("), !ctx.trimmed.hasPrefix("//"),
+              let flags = ctx.forwardWindow.firstMatch(of: #/(?:^|[^\w.])(?:Darwin\.)?open\([^,]*,\s*((?:O_[A-Z_]+\s*\|\s*)*O_[A-Z_]+)\s*[,)]/#)?.1 else { return false }
+        return flags.contains("O_RDONLY") && flags.contains("O_NOFOLLOW") && !flags.contains("O_NONBLOCK")
     }
     private static let paramWrapRx = try! Regex("ParameterInfo\\(wrappedValue:\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*\\)")
     private static func isWrongForwardProbe(_ ctx: ScanLineContext) -> Bool {
