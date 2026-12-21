@@ -1,6 +1,6 @@
 ---
 name: defect-journal
-description: Audit/fix defect journal and anti-recurrence protocol for basalt using jj and Swift CLI (`scripts/defect_journal.swift`). Records verified bugs/fixes into gitignored `.basalt/defect-journal.jsonl` (never committed), enforces engineering rules `DJ-1`..`DJ-23` with Swift 6.4 examples, and provides executable checklists for spec review, code/PR review, post-model Gate C checks, and test-method audits. Use when running audits, fixing regressions, reviewing specs or PRs, validating real models, or auditing tests.
+description: Audit/fix defect journal and anti-recurrence protocol for basalt using jj and Swift CLI (`scripts/defect_journal.swift`). Records verified bugs/fixes into gitignored `.basalt/defect-journal.jsonl` (never committed), enforces engineering rules `DJ-1`..`DJ-30` with Swift 6.4 examples, and provides executable checklists for spec review, code/PR review, post-model Gate C checks, and test-method audits. Use when running audits, fixing regressions, reviewing specs or PRs, validating real models, or auditing tests.
 ---
 
 # Defect Journal & Anti-Recurrence Protocol (`jj` + Swift CLI)
@@ -45,7 +45,7 @@ swift scripts/defect_journal.swift checklist --stage post-model
 swift scripts/defect_journal.swift checklist --stage test-methods
 swift scripts/defect_journal.swift checklist --stage all
 
-# 3. Inspect anti-recurrence rules (`DJ-1`..`DJ-23`)
+# 3. Inspect anti-recurrence rules (`DJ-1`..`DJ-30`)
 swift scripts/defect_journal.swift rules
 swift scripts/defect_journal.swift rules --id DJ-2 --json
 
@@ -72,7 +72,7 @@ swift scripts/defect_journal.swift report --stage audit --rule DJ-1 --format jso
 
 ---
 
-## 3. Anti-Recurrence Rules (`DJ-1`..`DJ-23`) with Swift Examples
+## 3. Anti-Recurrence Rules (`DJ-1`..`DJ-30`) with Swift Examples
 
 *(Remember `CONTRIBUTING.md`: production Swift files and Swift scripts contain zero `//`, `///`, or `/* */` comments.)*
 
@@ -525,6 +525,58 @@ await waiter.waitForSignal()
 
 ---
 
+### `DJ-24` — Admission of model geometry and numeric limits
+
+H-Net plans can use a valid batch maximum and still refer to the padding of a shorter row (#1631). Check topology, causal order, per-row counts, empty rows and canonical padded positions together before gathering. Check ratios after conversion to the precision the loss uses. Account for both sides of mirrored stacks and each actual projection before creating a model or cache (#1636). Bound every derived product, sum and increment, including the final answer and read budgets after configuration overrides (#1635). Use division to check positive products before multiplying.
+
+For MLA (#1640), check rank before axis access, both logical dimensions, group packing, biases, scale dtype and a finite positive attention scale. MLX `isFloatingPoint` also admits complex64 and float64. Limit these real inference paths to FP16, BF16 and FP32. Test the final model admission path as well as the value validator. Keep a positive unrelated model control.
+
+### `DJ-25` — Snapshot rejection, rollback and independent cache copies
+
+Validate all nested stage, layer, batch, tensor, counter and cursor fields before replacing committed state or discarding rollback history (#1633, #1635). A rejected restore must leave both next-step logits and rollback usable. When two nonthrowing setters implement the snapshot protocol, pair state and metadata in either order. The latest same-kind write supersedes its predecessor. Discard a pending half on a normal mutation. Copy only committed state into independently writable array wrappers (#1634).
+
+Check mixed empty rows, prefix sharing, ring wrap, K and V with different widths, page ownership and copy-on-write (#1638). Reserve position space for the next legal generation before converting rotary offsets to Int32. Fork a valid live cache after it starts using that reserve. Compare divergent next-token IDs with independent controls.
+
+### `DJ-26` — Typed dispatch, defaults and safe error propagation
+
+Use a typed projection for the forward pass. Check an erased module at binding time and propagate preparation failures from every model family that owns the projection (#1640). Checkpoint keys must survive quantization. Bind a scaled Raon layer once, apply the scale exactly once and test the ordinary fallback on incompatible layers. Keep development defaults loopback-only and redact the entire nonempty value if the complete pattern set cannot be compiled (#1634).
+
+The README metric counts `fatalError`, `try!` and `as!` in Sources. A zero score still requires review of reachable preconditions, forced optionals, unchecked indexing and integer conversion. Exercise protocol operations on valid inputs and use safe negative controls for errors. Do not trade a counted trap for an uncounted trap or fabricated output.
+
+### `DJ-27` — Stable inputs and atomic file publication
+
+For resident shards (#1641), reject input aliases, nonregular destinations and output symlinks before publication. Preserve supported read-only and symlink inputs. Pin the source and output directory. Inspect and load the same bytes and check for size or modification changes through the last read (#1635). Stage privately beside the output, check permissions and payload, synchronize, then publish atomically. Cleanup may remove only the owned staging entry. A failed operation must preserve the previous output.
+
+Test a disposable nonempty directory with a marker, same-file paths, a hard link, symlinks, a FIFO and a failed replacement. Preserve the source byte for byte. Never use downloaded checkpoints for negative filesystem tests.
+
+### `DJ-28` — Session ownership, retries and mode compatibility
+
+Keep learned memory request-local by default (#1629, #1635). Persistence requires explicit opt-in, a verified principal and session, and permission to store. Exclude no-store and service requests. Distinguish exact retry, extension, divergence and a shorter prompt with zero evictions. Commit after successful writes. A failed replacement leaves the old session intact. Count actual writes even when nothing is persisted.
+
+Probe the capability before attaching to a backbone and undo partial changes on failure. Reject incompatible launch paths with an enabled adapter. A test with the feature disabled cannot demonstrate rejection. Check that the disabled path skips model traversal.
+
+### `DJ-29` — Exact token ties and complete response scoring
+
+Compare direct and dense greedy selection in vocabulary order. With tied logits, use the lowest valid token ID regardless of candidate order or padded slots (#1626). Measure verified target-token equality separately from draft recall, speed and architectural hit counters.
+
+Score all typed fields in the complete REST result (#1627). Include long valid values, wrong keys and types, extra calls, missing calls and truncation. Run reasoning on and off without executing generated tools. Report the numerator, denominator and opt-in skips separately from the test process exit status.
+
+### `DJ-30` — Gradient inputs and test-resource lifetime
+
+Materialize lazy random inputs before tracing gradients. Include a deep deterministic random-state history and check the cooperative worker path as well as the isolated suite (#1628). Use the existing per-case `TrainingScratch` scope for generated adapters and checkpoints (#1632). Recursive Swift Testing traits used on suites and leaf tests must implement both `SuiteTrait` and `TestTrait`. Verify that collection completes, nested and throwing cases unwind, and ten repeats leave no new owned directories. Keep unrelated files and symlink targets untouched.
+
+The scanner recognizes selected cache stubs, forced initialization and casts, pre-delete copies and anonymous persistence. It is a review aid. The semantic checks above require executable tests and, where applicable, model runs.
+
+| Rule | Regression | Targeted suites |
+| --- | --- | --- |
+| DJ-24 | #1631, #1636, #1640 | `HNetSpatialPlanTests`, `HNetLayoutAdmissionTests`, `HNetConstructorAdmissionTests`, `MLAAdmissionTests` |
+| DJ-25 | #1633, #1634, #1638 | `HNetCacheRestoreTests`, `BatchCacheSnapshotTests`, `BatchPagedKVCacheTests` |
+| DJ-26 | #1634, #1640 | `CrashTrapCoreTests`, `CrashTrapProjectionTests`, `MLAAdmissionTests` |
+| DJ-27 | #1641, #1635 | `ResidentShardPublicationTests`, `Qwen4ExpTSanSafeCoreTests` |
+| DJ-28 | #1629, #1635 | `FWEMSecurityAndPolicyTests` |
+| DJ-29 | #1626, #1627 | `ClusteredArgMaxTests`, `ToolReplayTests` |
+| DJ-30 | #1628, #1632 | `TrainingScratchTests`, `KVCoDesignAuditRegressionTests`, `GaussianVAETests` |
+
 ## 4. Checklists by Stage
 
 Run `swift scripts/defect_journal.swift checklist --stage <stage>` to print or emit JSON for any stage below.
@@ -541,6 +593,7 @@ Run `swift scripts/defect_journal.swift checklist --stage <stage>` to print or e
 - [ ] **DJ-17 / DJ-18**: Non-AR-text `skipsTeacherForcedProbe` registration, `withBasaltForwardProbe` + `PromptCache` hybrid hooks, contained HF `snapshots->blobs` symlink validation, checkpoint-wide Conv2d NCHW/OHWI inference, and real-task visual/domain Gate C acceptance criteria are specified up front.
 - [ ] **DJ-19..DJ-22**: Cross-prompt KV isolation, combined `PrefixCache + Speculative + ThinkingBudget` parity, deny-by-default auth & multimodal SSRF bounds, grammar DFA/recursion DoS caps, single-source CLI/config & centralized `ENV` reader, `64-bit` Metal MoE offsets, `metalfe` NAX canary, and shard-before-load cluster contracts are specified up front.
 - [ ] **DJ-23**: Unique `AGENT_NAME` assigned per parallel worker for `bus run`, cross-slot REST routes and public type/signature table frozen before fan-out, cooperative async test synchronization (zero busy-spin loops), dynamic PEM header construction for test fixtures, and Consolidation-First plan (workers skip local cold `Cmlx` builds and run static scripts only; coordinator runs ONE consolidated build+test on warm `.build`).
+- [ ] **DJ-24–30**. Specify admission budgets, failure atomicity, model and session identities, actual score controls and ownership of test files.
 
 ### Stage 2: Code / PR Review (`code-review`)
 - [ ] **DJ-1**: All format/precision/bias/scale combinations handled uniformly (`encodeQuantizedTarget`, unscaled sparse export, biased `.mxfp4`/`.mxfp8`/`.nvfp4` in `resolveBase`, `dequantizeWithGlobalScale`, no direct `.weight` reads on potentially quantized `Embedding`, converter fast paths require `recipe == .rtn && !qatRefine`, odd-width `uint16` codebook packs preserve dtype, `SwitchLinear` masks `bias` on invalid expert indices, re-freeze `Quantized` + `NF4Linear`/`NF4SwitchLinear` via `reFreezeQuantizedModules` after `model.unfreeze()`, validate `[numExperts]` `global_scale` & `0..<E` presence, handle both PyTorch NCHW and MLX NHWC checkpoints).
@@ -563,6 +616,7 @@ Run `swift scripts/defect_journal.swift checklist --stage <stage>` to print or e
 - [ ] **DJ-18**: Checkpoint-wide 4D Conv2d NCHW/OHWI layout inference (never skipping transpose solely on `metadata["format"] == "mlx"`), component-scoped MACaQ/VAE manifest remapping, pre-scaled Metal E8M0 kernels (`max_abs < 1.0f` by `16.0f`, `v / sc` without `1.0f / sc`), exact E2M1 round-half-to-even, 3D MoE MACaQ GGUF untransform, `saveDType` `pre_scale` rounding, and `w4a4`/`w4a8` fallback coverage.
 - [ ] **DJ-19..DJ-22**: Atomic validate-before-mutate settings, `thinking_budget <= max_tokens`, `Origin` check on local privileged routes, `ffmpeg -nostdin` / non-interactive shells, `MLX.Memory.clearCache()` on unload/swap + GDN scratch accounting, 2-secret KV isolation, SSE disconnect cancellation, deny-by-default auth + multimodal SSRF validation, GBNF/JSON-Schema DFA/depth/timeout caps, 64-bit Metal `ulong` offsets, and centralized `ENV` config reader (zero scattered `ProcessInfo.environment` lookups).
 - [ ] **DJ-23**: Unique `AGENT_NAME` per parallel worker on `bus run`, cross-slot REST routes & public types match the frozen spec table, zero busy-spin async `while` loops without `await`/timeout, synthetic test PEM headers constructed dynamically so `scripts/security_audit.sh` passes cleanly, and consolidated multi-worker PR built/tested once on warm `.build` (zero N-way cold `Cmlx` thrashing).
+- [ ] **DJ-24–30**. Trace every admission and restore path through failure. Check typed errors, file publication, session commits, tie order, complete response scoring and gradient inputs.
 
 ### Stage 3: Post-Model / Real-Model Gate C Checks (`post-model`)
 - [ ] **DJ-1 / DJ-3 (`basalt-model-runs`)**: Run Release binary sequentially under GPU lock across >= 2 families + Gemma 4 (e.g. `GigaEdge-LLM`, `LFM3-1.7B-MLX-4bit`, `Raon-1-nano-mlx`, `Nemotron-3-Nano-4B`, `gemma-4-12B-it-qat-4bit`) using HF symlinks cleanly, verifying Gemma 4 explicit `<bos>` scoring and `<|channel>thought` / Qwen `<think>` stripping.
@@ -574,6 +628,7 @@ Run `swift scripts/defect_journal.swift checklist --stage <stage>` to print or e
 - [ ] **DJ-16**: Verify SSD-streamed Engram PLE `[1]` placeholder views and `Qwen4GDNCache` checkpoints pass real-model Gate C, `/v1/xray/*` endpoints appear in `/api/v1/openapi.json` and serialize `-inf`/`nan` cleanly, and outside-root/oversized head paths return structured 400/413 errors.
 - [ ] **DJ-17 / DJ-18**: Run real-task visual/domain Gate C (never HTTP 200 smoke alone): image→scene-graph/OCR (`Mirage`/VLMs), real VAE image decode (`Ideogram-4.6`, `Kandinsky-ImageSR-2.0`), 3D VAE video (`LTX-2.5`), audio waveform (`Magenta-RT3`), masks (`SAM3`/`SAM3DBody`), U-Net topological layer order + non-zero `start_latent` (`PHOTON`), and 2-turn `Model X-Ray (Glass-Box)` `kv_inspect` + `trace_run` on every new model family.
 - [ ] **DJ-19..DJ-22**: Assert active Metal GPU execution + `native_kernel_status` fusion hits (zero silent CPU/unfused fallback), log macOS/Xcode/`metalfe` version + pass 1-token NAX-vs-stock parity canary, run `8+` concurrent request Metal stress + `> 2,048`-step quantized decode + `temp == 0` repeatability, verify `B == 1` fast-path parity and speculative context sweep (`1K..32K`), and confirm VLM image-logit impact + MLX structured output constraint.
+- [ ] **DJ-24–26, DJ-28–29**. Record revision, compatible and refused paths, full logits or token IDs, independent fork behavior, stored and ephemeral writes, denominators and skips.
 
 ### Stage 4: Test Methods Audit (`test-methods`)
 - [ ] **DJ-1**: Parameterized matrix covers non-unit `scale` (`2.5`), `bias != nil` on `.mxfp4`/`.mxfp8`/`.nvfp4`/StaticW4A8 + invalid MoE indices `[-1, E]`, `precision == .source`, quantized `Embedding` + `NF4Linear`/`NF4SwitchLinear` `revert()` freeze state, odd-width `uint16` packing, both PyTorch NCHW and MLX NHWC layouts, extensionless HF symlink blobs, and read-only `0o400` CoW files.
@@ -586,3 +641,4 @@ Run `swift scripts/defect_journal.swift checklist --stage <stage>` to print or e
 - [ ] **DJ-19..DJ-22**: Test 2-secret concurrent KV cache isolation (`SECRET_A`/`SECRET_B`), combined `PrefixCache Hit + Speculative/MTP/DFlash + ThinkingBudget` parity, `RotatingKVCache` multi-token SWA eviction, SSE client-abort zero-zombie cancellation, tight KV-budget (`16 MB`) non-corruption, GBNF/JSON-Schema DoS depth/state/timeout refusals, deny-by-default auth + SSRF refusals, tool calls inside/outside `<think>`, canonical text-block vs string prompt-cache hash parity, and centralized env-reader gate test.
 - [ ] **DJ-23**: Async tests use continuations or bounded `await`/timeout (zero busy-spin loops), synthetic PEM fixtures construct header markers dynamically without tripping `scripts/security_audit.sh`, and parallel `bus run` invocations use unique per-worker `AGENT_NAME`.
 - [ ] **Coverage & Hygiene**: `check_changed_coverage.swift >= 60%`, 0 `XCTestCase`, 0 global `MLXRandom.seed`, 0 comments.
+- [ ] **DJ-24–30**. Include malformed and positive controls, failed writes, retry and branch tests, complete responses and ten repetitions with a temporary-directory inventory.
