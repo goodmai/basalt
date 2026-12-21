@@ -1,3 +1,4 @@
+import BasaltCore
 import MLX
 import MLXLMCommon
 
@@ -10,13 +11,15 @@ final class BatchRotatingKVCache: KVCache {
     private(set) var wrapped = false
     let window: Int
     let step = 256
+    private static let maximumInitialPosition = Int(Int32.max) - GenerationRequest.maximumTokens
 
     init(window: Int) {
-        self.window = window
+        self.window = min(max(1, window), Int(Int32.max))
     }
 
     static func admits(_ layer: KVCache) -> Bool {
         type(of: layer) == RotatingKVCache.self && layer.metaState.first == "0"
+            && (0 ... maximumInitialPosition).contains(layer.offset)
     }
 
     var offset: Int { positions.max() ?? 0 }
@@ -24,7 +27,8 @@ final class BatchRotatingKVCache: KVCache {
     var isTrimmable: Bool { false }
 
     var ropeOffset: RoPEOffset {
-        if let first = positions.first, positions.allSatisfy({ $0 == first }) { return .scalar(first) }
+        guard let first = positions.first else { return .scalar(0) }
+        if positions.allSatisfy({ $0 == first }) { return .scalar(first) }
         return .batch(MLXArray(positions.map(Int32.init)))
     }
 
@@ -32,19 +36,59 @@ final class BatchRotatingKVCache: KVCache {
 
     func innerState() -> [MLXArray] { [keys, values].compactMap { $0 } }
 
+    private var pendingRestore: BatchCacheSnapshot.Part?
+
     var state: [MLXArray] {
-        get { innerState() }
-        set { fatalError("BatchRotatingKVCache is built by append(_:), not restored from state") }
+        get { innerState().map { $0[.ellipsis, ..<live, 0...] } }
+        set { restore(.tensors(newValue)) }
     }
 
     var metaState: [String] {
-        get { [] }
-        set { fatalError("BatchRotatingKVCache is built by append(_:), not restored from state") }
+        get {
+            ["rotating", String(live), String(window), String(idx), String(wrapped)]
+                + leftPadding.map(String.init) + positions.map(String.init)
+        }
+        set { restore(.metadata(newValue)) }
     }
 
     func trim(_ n: Int) -> Int { 0 }
 
-    func copy() -> any KVCache { fatalError("BatchRotatingKVCache is owned by one BatchedDecoder and never copied") }
+    func copy() -> any KVCache {
+        let copy = BatchRotatingKVCache(window: window)
+        copy.keys = keys?[.ellipsis, ..<live, 0...]
+        copy.values = values?[.ellipsis, ..<live, 0...]
+        copy.leftPadding = leftPadding
+        copy.positions = positions
+        copy.idx = idx
+        copy.wrapped = wrapped
+        return copy
+    }
+
+    private func restore(_ part: BatchCacheSnapshot.Part) {
+        guard let snapshot = BatchCacheSnapshot.receive(part, pending: &pendingRestore), snapshot.dense else { return }
+        if snapshot.tensors.isEmpty && snapshot.metadata.isEmpty {
+            filter(rows: [])
+            return
+        }
+        let length = snapshot.length
+        let metadata = snapshot.metadata
+        guard metadata.count >= 5, let cursor = Int(metadata[3]), let rotated = Bool(metadata[4]),
+              rotated ? (length == window && (1 ... window).contains(cursor)) : cursor == length,
+              let padding = snapshot.padding(
+                  after: ["rotating", String(length), String(window), String(cursor), String(rotated)],
+                  withPositions: true)
+        else { return }
+        let absolute = metadata.suffix(snapshot.rows).compactMap(Int.init)
+        guard absolute.count == snapshot.rows, zip(absolute, padding).allSatisfy({
+            $0 >= length - $1 && $0 <= Self.maximumInitialPosition
+        }) else { return }
+        keys = snapshot.tensors.first
+        values = snapshot.tensors.last
+        leftPadding = padding
+        positions = absolute
+        idx = cursor
+        wrapped = rotated
+    }
 
     func makeMask(n: Int, windowSize: Int?, returnArray: Bool) -> MLXFast.ScaledDotProductAttentionMaskMode {
         if n > 1 {
@@ -52,7 +96,8 @@ final class BatchRotatingKVCache: KVCache {
         }
         let excess = (!wrapped && idx > window) ? (idx - window) : 0
         let wraps = wrapped || idx >= window
-        let padding = wraps ? leftPadding.map { max($0 - excess - 1, 0) } : leftPadding
+        let rows = leftPadding.isEmpty ? [0] : leftPadding
+        let padding = wraps ? rows.map { max($0 - excess - 1, 0) } : rows
         guard returnArray || padding.contains(where: { $0 > 0 }) else { return .none }
         let length = wraps ? window : idx + 1
         let oldest = wraps ? (((idx >= window ? 0 : idx) + 1) % window) : 0
@@ -61,12 +106,23 @@ final class BatchRotatingKVCache: KVCache {
     }
 
     func update(keys newKeys: MLXArray, values newValues: MLXArray) -> (MLXArray, MLXArray) {
+        pendingRestore = nil
         let count = newKeys.dim(2)
         guard count > 0 else {
             guard let keys, let values else { return (newKeys, newValues) }
-            return (keys, values)
+            return (keys[.ellipsis, ..<live, 0...], values[.ellipsis, ..<live, 0...])
         }
-        guard var keys, var values else { fatalError("BatchRotatingKVCache updated before any row joined") }
+        guard var keys, var values else {
+            let kept = min(count, window)
+            let batch = newKeys.dim(0)
+            self.keys = newKeys[.ellipsis, (count - kept)..., 0...]
+            self.values = newValues[.ellipsis, (count - kept)..., 0...]
+            leftPadding = Array(repeating: 0, count: batch)
+            positions = Array(repeating: count, count: batch)
+            idx = kept
+            wrapped = count > window
+            return (newKeys, newValues)
+        }
         if count > 1 {
             return updateMultiToken(keys: keys, values: values, newKeys: newKeys, newValues: newValues)
         }
@@ -98,15 +154,21 @@ final class BatchRotatingKVCache: KVCache {
     }
 
     func append(_ joining: [RotatingKVCache]) {
+        pendingRestore = nil
+        guard !joining.isEmpty else { return }
         var rows: [[MLXArray]] = []
+        var joinedPositions: [Int] = []
         if let keys, let values { rows.append(Self.temporal([keys, values], idx: idx, wrapped: wrapped)) }
         for row in joining {
             let meta = row.metaState
-            let ordered = Self.temporal(row.state, idx: Int(meta[4]) ?? 0, wrapped: meta.count > 6 && meta[6] == "true")
+            let state = row.state
+            guard meta.count >= 5, state.count == 2, let index = Int(meta[4]) else { return }
+            let ordered = Self.temporal(state, idx: index, wrapped: meta.count > 6 && meta[6] == "true")
             let kept = min(ordered[0].dim(2), window)
             rows.append(ordered.map { $0[.ellipsis, ($0.dim(2) - kept)..., 0...] })
-            positions.append(row.offset)
+            joinedPositions.append(row.offset)
         }
+        positions += joinedPositions
         let lengths = rows.map { $0[0].dim(2) }
         let width = lengths.max() ?? 0
         if keys != nil { leftPadding = leftPadding.map { $0 + width - lengths[0] } }
@@ -118,6 +180,7 @@ final class BatchRotatingKVCache: KVCache {
     }
 
     func filter(rows kept: [Int]) {
+        pendingRestore = nil
         guard let keys, let values, !kept.isEmpty else {
             self.keys = nil
             self.values = nil
@@ -158,12 +221,12 @@ final class BatchRotatingKVCache: KVCache {
 
 extension BatchRotatingKVCache {
     func makeMultiTokenMask(n: Int, windowSize: Int?) -> MLXFast.ScaledDotProductAttentionMaskMode {
-        let actualWindow = max(1, windowSize ?? window)
         let currentLive = live
         let kept = min(max(0, window - 1), currentLive)
         let trimSize = max(0, currentLive - kept)
         let totalKeys = kept + n
-        let padding = leftPadding.map { max($0 - trimSize, 0) }
+        let actualWindow = min(totalKeys, max(1, windowSize ?? window))
+        let padding = leftPadding.isEmpty ? [0] : leftPadding.map { max($0 - trimSize, 0) }
         let qPos = MLXArray(Int32(kept) ..< Int32(kept + n)).reshaped(1, 1, n, 1)
         let kPos = MLXArray(Int32(0) ..< Int32(totalKeys)).reshaped(1, 1, 1, totalKeys)
         let padArr = MLXArray(padding.map(Int32.init)).reshaped(-1, 1, 1, 1)

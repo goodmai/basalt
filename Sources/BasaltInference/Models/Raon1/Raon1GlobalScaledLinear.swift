@@ -107,13 +107,11 @@ package final class Raon1GlobalScaledLinear: Linear, Quantized {
         return nil
     }
 
-    package static func canFoldOutputScale(_ linear: Linear, dtype: DType) -> Bool {
-        guard ObjectIdentifier(type(of: linear)) == ObjectIdentifier(Raon1GlobalScaledLinear.self),
-              linear.bias == nil
-        else {
-            return false
-        }
-        return dtype == .bfloat16 || dtype == .float32
+    package static func foldableOutput(_ linear: Linear, dtype: DType) -> Raon1GlobalScaledLinear? {
+        guard dtype == .bfloat16 || dtype == .float32,
+              let scaled = linear as? Raon1GlobalScaledLinear,
+              scaled.bias == nil, scaled.globalScale.size == 1 else { return nil }
+        return scaled
     }
 
     package static func install(in root: Module, paths: [String]) {

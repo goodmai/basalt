@@ -43,8 +43,8 @@ package final class GigaChat4MLAAttention: Module {
     @ModuleInfo(key: "q_b_proj") var qBProj: Linear?
     @ModuleInfo(key: "kv_a_proj_with_mqa") var kvAProjWithMqa: Linear
     @ModuleInfo(key: "kv_a_layernorm") var kvALayerNorm: GigaChat4Norm
-    @ModuleInfo(key: "embed_q") var embedQ: Module?
-    @ModuleInfo(key: "unembed_out") var unembedOut: Module?
+    @ModuleInfo(key: "embed_q") var embedQ: BasaltMultiLinearProjection?
+    @ModuleInfo(key: "unembed_out") var unembedOut: BasaltMultiLinearProjection?
     @ModuleInfo(key: "kv_b_proj") var kvBProj: Linear?
     @ModuleInfo(key: "g_proj") var gProj: Linear?
     @ModuleInfo(key: "o_proj") var oProj: Linear
@@ -210,7 +210,8 @@ package final class GigaChat4MLAAttention: Module {
 
     private func checkedProjections() -> BasaltMLAProjections {
         let current = projections
-        if let kvBProj, validatedKvBProj === kvBProj { return current }
+        guard let kvBProj else { return current }
+        if validatedKvBProj === kvBProj { return current }
         do {
             try current.validate(mla, context: "gigachat4")
         } catch {

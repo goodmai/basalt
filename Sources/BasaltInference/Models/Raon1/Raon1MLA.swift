@@ -355,15 +355,15 @@ extension Raon1MLA {
     ) -> MLXArray {
         var reshaped = out.transposed(0, 2, 1, 3).reshaped(batch, length, -1)
         let useCompiled = Device.defaultDevice() == .gpu && reshaped.dtype != .float64 && !training
-        let foldO = useCompiled && Raon1GlobalScaledLinear.canFoldOutputScale(oProj, dtype: reshaped.dtype)
-        let oScale = foldO ? (Raon1GlobalScaledLinear.globalScaleArray(for: oProj) ?? unitScale.array) : unitScale.array
         if useCompiled {
+            let folded = Raon1GlobalScaledLinear.foldableOutput(oProj, dtype: reshaped.dtype)
+            let oScale = folded?.globalScale.asType(.float32).reshaped([]) ?? unitScale.array
             if let gate {
                 reshaped = compiledMLAFinalizeGate([reshaped, gate, gateScale, oScale])[0]
-            } else if foldO {
+            } else if folded != nil {
                 reshaped = compiledMLAFinalizeNoGate(reshaped, oScale)
             }
-            return foldO ? (oProj as! Raon1GlobalScaledLinear).callUnscaled(reshaped) : oProj(reshaped)
+            return folded?.callUnscaled(reshaped) ?? oProj(reshaped)
         }
         if let gate {
             reshaped = reshaped * sigmoid(gate)

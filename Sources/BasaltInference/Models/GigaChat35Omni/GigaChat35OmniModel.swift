@@ -87,8 +87,8 @@ package final class GigaChat35MLAAttention: Module {
     @ModuleInfo(key: "q_b_proj") var qBProj: Linear?
     @ModuleInfo(key: "kv_a_proj_with_mqa") var kvAProjWithMqa: Linear
     @ModuleInfo(key: "kv_a_layernorm") var kvALayerNorm: GigaChat35Norm
-    @ModuleInfo(key: "embed_q") var embedQ: Module?
-    @ModuleInfo(key: "unembed_out") var unembedOut: Module?
+    @ModuleInfo(key: "embed_q") var embedQ: BasaltMultiLinearProjection?
+    @ModuleInfo(key: "unembed_out") var unembedOut: BasaltMultiLinearProjection?
     @ModuleInfo(key: "kv_b_proj") var kvBProj: Linear?
     @ModuleInfo(key: "gate_proj") var gateProj: Linear?
     @ModuleInfo(key: "o_proj") var oProj: Linear
@@ -223,7 +223,8 @@ package final class GigaChat35MLAAttention: Module {
 
     private func checkedProjections() -> BasaltMLAProjections {
         let current = projections
-        if let kvBProj, validatedKvBProj === kvBProj { return current }
+        guard let kvBProj else { return current }
+        if validatedKvBProj === kvBProj { return current }
         do { try current.validate(mla, context: "gigachat3_5") } catch { preconditionFailure("\(error)") }
         validatedKvBProj = kvBProj
         return current
@@ -488,6 +489,12 @@ public final class GigaChat35OmniModel: Module, LLMModel, VLMModel, KVCacheDimen
 }
 
 extension GigaChat35OmniModel {
+    public func prepare() throws {
+        for layer in languageModel.model.layers {
+            try layer.selfAttn?.validateProjections(context: "gigachat3_5")
+        }
+    }
+
     public convenience init(configurationData data: Data) throws {
         self.init(try JSONDecoder.json5().decode(GigaChat35OmniConfiguration.self, from: data).validated())
     }

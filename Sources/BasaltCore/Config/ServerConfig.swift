@@ -136,15 +136,20 @@ public struct ServerConfig: Sendable {
         apiKey:    String?   = nil,
         access:    Access    = Access()
     ) throws {
+        let key = try Self.resolveApiKey(
+            host: host, apiKey: apiKey, autoGenerateKeyIfMissing: access.autoGenerateKeyIfMissing
+        ).key
+        self.init(modelPath: modelPath, restPort: restPort, host: host, resolvedKey: key, access: access)
+    }
+
+    private init(modelPath: String, restPort: Int, host: String, resolvedKey: String?, access: Access) {
         self.modelPath = modelPath
         self.restPort  = restPort
         self.host      = host
         self.allowedOrigins = access.allowedOrigins
         self.virtualKeys = access.virtualKeys
 
-        self.apiKey = try Self.resolveApiKey(
-            host: host, apiKey: apiKey, autoGenerateKeyIfMissing: access.autoGenerateKeyIfMissing
-        ).key
+        self.apiKey = resolvedKey
         self.rateLimitPerMinute = Self.resolveRateLimit(host: host, requested: access.rateLimitPerMinute)
         self.rateBurst = Self.resolveRateBurst(rateLimit: self.rateLimitPerMinute, requestedBurst: access.rateBurst)
     }
@@ -270,5 +275,6 @@ public struct ServerConfig: Sendable {
 }
 
 extension ServerConfig {
-    public static let development = try! ServerConfig(modelPath: "./models/gemma-4-e2b-it-4bit")
+    public static let development = ServerConfig(
+        modelPath: "./models/gemma-4-e2b-it-4bit", restPort: 8080, host: "127.0.0.1", resolvedKey: nil, access: Access())
 }

@@ -108,8 +108,8 @@ package final class Raon1DenseMLP: Module, UnaryLayer {
             let gateUp = fused.callUnscaled(x)
             let parts = MLX.split(gateUp, parts: 2, axis: -1)
             let (gate, up) = (parts[0], parts[1])
-            let foldDown = Raon1GlobalScaledLinear.canFoldOutputScale(downProj, dtype: x.dtype)
-            let outScale = foldDown ? (Raon1GlobalScaledLinear.globalScaleArray(for: downProj) ?? unitScale.array) : unitScale.array
+            let folded = Raon1GlobalScaledLinear.foldableOutput(downProj, dtype: x.dtype)
+            let outScale = folded?.globalScale.asType(.float32).reshaped([]) ?? unitScale.array
             let activated = applyScaledActivation(
                 gate: gate,
                 up: up,
@@ -117,7 +117,7 @@ package final class Raon1DenseMLP: Module, UnaryLayer {
                 upScale: fused.scale(at: 1),
                 outScale: outScale
             )
-            return foldDown ? (downProj as! Raon1GlobalScaledLinear).callUnscaled(activated) : downProj(activated)
+            return folded?.callUnscaled(activated) ?? downProj(activated)
         }
         let gate = gateProj(x)
         let up = upProj(x)

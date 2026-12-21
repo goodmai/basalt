@@ -127,8 +127,8 @@ final class BasaltDeepseekV3Attention: Module {
     @ModuleInfo(key: "o_proj") var oProj: Linear
     @ModuleInfo(key: "kv_a_proj_with_mqa") var kvAProjWithMqa: Linear
     @ModuleInfo(key: "kv_a_layernorm") var kvALayerNorm: RMSNorm
-    @ModuleInfo(key: "embed_q") var embedQ: Module?
-    @ModuleInfo(key: "unembed_out") var unembedOut: Module?
+    @ModuleInfo(key: "embed_q") var embedQ: BasaltMultiLinearProjection?
+    @ModuleInfo(key: "unembed_out") var unembedOut: BasaltMultiLinearProjection?
     @ModuleInfo(key: "kv_b_proj") var kvBProj: Linear?
 
     init(config: BasaltDeepseekV3Configuration) {
@@ -183,13 +183,14 @@ final class BasaltDeepseekV3Attention: Module {
 
     func checkedProjections() -> BasaltMLAProjections {
         let proj = projections
-        if let kvBProj, validatedKvBProj?.kvB === kvBProj { return proj }
+        guard let kvBProj else { return proj }
+        if validatedKvBProj?.kvB === kvBProj { return proj }
         do {
             try proj.validate(mla, context: "deepseek_v3")
         } catch {
             preconditionFailure("\(error)")
         }
-        validatedKvBProj = kvBProj.map(BasaltValidatedKvBProjection.init)
+        validatedKvBProj = BasaltValidatedKvBProjection(kvBProj)
         return proj
     }
 

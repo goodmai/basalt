@@ -60,8 +60,8 @@ extension Raon1RDA {
             cache.advance(1)
         }
         let gateReshaped = gateRaw.reshaped(batch, 1, numHeads, headDim)
-        let foldO = Raon1GlobalScaledLinear.canFoldOutputScale(oProj, dtype: dtype)
-        let oScale = foldO ? (Raon1GlobalScaledLinear.globalScaleArray(for: oProj) ?? unitScale.array) : unitScale.array
+        let folded = Raon1GlobalScaledLinear.foldableOutput(oProj, dtype: dtype)
+        let oScale = folded?.globalScale.asType(.float32).reshaped([]) ?? unitScale.array
         let gated = compiledRDAOEpilogueFast([
             out,
             oNorm.weight,
@@ -70,7 +70,7 @@ extension Raon1RDA {
             gateScale,
             oScale,
         ])[0].reshaped(batch, 1, projSize)
-        return foldO ? (oProj as! Raon1GlobalScaledLinear).callUnscaled(gated) : oProj(gated)
+        return folded?.callUnscaled(gated) ?? oProj(gated)
     }
 
     private func runPreDecode(

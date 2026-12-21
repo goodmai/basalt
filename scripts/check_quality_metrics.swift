@@ -5,7 +5,7 @@ struct Options {
     var root = FileManager.default.currentDirectoryPath
     var badgesDir: String?
     var osvOK = false
-    var maxCrashTraps = 18
+    var maxCrashTraps = 0
     var maxFileLines = 600
 }
 
