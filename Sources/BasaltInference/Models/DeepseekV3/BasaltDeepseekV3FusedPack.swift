@@ -76,6 +76,7 @@ final class DeepseekFusedLinearPair: CompiledTraceInvalidating {
             let parts = split(matmul(x, weightT), indices: [splitDim], axis: -1)
             return (parts[0], parts[1])
         case .quantized(let weight, let scales, let biases, let groupSize, let bits, let mode, let splitDim):
+            guard x.ndim > 0, x.size == x.dim(-1), x.size > 0 else { return nil }
             let combined = quantizedMM(
                 x, weight, scales: scales, biases: biases,
                 transpose: true, groupSize: groupSize, bits: bits, mode: mode
@@ -94,7 +95,7 @@ final class DeepseekFusedLinearPair: CompiledTraceInvalidating {
            q1.globalScale == nil, q2.globalScale == nil,
            q1.groupSize == q2.groupSize, q1.bits == q2.bits, q1.mode == q2.mode,
            q1.weight.dim(1) == q2.weight.dim(1),
-           (q1.biases == nil) == (q2.biases == nil)
+           q1.scales.dtype == q2.scales.dtype, q1.biases?.dtype == q2.biases?.dtype
         {
             let b: MLXArray? = if let b1 = q1.biases, let b2 = q2.biases {
                 concatenated([b1, b2], axis: 0)
@@ -113,7 +114,7 @@ final class DeepseekFusedLinearPair: CompiledTraceInvalidating {
         }
         if ObjectIdentifier(type(of: first)) == ObjectIdentifier(Linear.self),
            ObjectIdentifier(type(of: second)) == ObjectIdentifier(Linear.self),
-           first.weight.dim(1) == second.weight.dim(1)
+           first.weight.dtype == second.weight.dtype, first.weight.dim(1) == second.weight.dim(1)
         {
             return .dense(weightT: concatenated([first.weight, second.weight], axis: 0).transposed(), splitDim: first.weight.dim(0))
         }
