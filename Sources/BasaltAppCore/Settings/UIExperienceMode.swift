@@ -30,8 +30,8 @@ public struct ModeCapabilityPolicy: Sendable {
 extension AppSettings {
     public static let workspaceKey = "workspaceMode"
 
-    public static func workspaceMode(scene: String? = nil, in defaults: UserDefaults = .standard) -> UIExperienceMode {
-        .restored(scene: scene, preference: defaults.string(forKey: workspaceKey))
+    public static func workspaceMode(in defaults: UserDefaults = .standard) -> UIExperienceMode {
+        .restored(scene: nil, preference: defaults.string(forKey: workspaceKey))
     }
 
     public static func setWorkspaceMode(_ mode: UIExperienceMode, in defaults: UserDefaults = .standard) {

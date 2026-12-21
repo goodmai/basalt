@@ -5,17 +5,19 @@ public struct RootView: View {
     @Bindable var model: AppModel
     @SceneStorage("selection") private var restored = ""
 
+    @AppStorage(AppSettings.workspaceKey) private var preferredMode: UIExperienceMode = .simple
     @SceneStorage("workspaceMode") private var sceneMode = ""
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appearsActive) private var appearsActive
 
     private var mode: UIExperienceMode {
-        AppSettings.workspaceMode(scene: sceneMode)
+        UIExperienceMode.restored(scene: sceneMode, preference: preferredMode.rawValue)
     }
 
     private var selection: Binding<UIExperienceMode> {
         Binding(get: { mode }, set: { choice in
             sceneMode = choice.rawValue
-            AppSettings.setWorkspaceMode(choice)
+            preferredMode = choice
         })
     }
 
@@ -31,6 +33,7 @@ public struct RootView: View {
                     Spacer()
                 }
             }
+            .foregroundStyle(colorScheme == .dark ? Color.white : Color.primary)
             .navigationSplitViewColumnWidth(min: 200, ideal: 240)
             .toolbar { chatActions }
         } detail: {

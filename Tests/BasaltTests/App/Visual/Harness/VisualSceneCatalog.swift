@@ -43,11 +43,11 @@ public enum VisualSceneCatalog {
             return try OffscreenSceneRenderer.render(RootView(model: model), spec: spec, variant: variant)
         case .chatConversationRich:
             let (store, _) = VisualSceneFixtures.makeInspectorChatStore()
-            return try OffscreenSceneRenderer.render(ChatView(store: store), spec: spec, variant: variant)
+            return try OffscreenSceneRenderer.render(ChatView(store: store, mode: .pro), spec: spec, variant: variant)
         case .chatInspectorOpen:
             let (store, answerID) = VisualSceneFixtures.makeInspectorChatStore()
             let view = HStack(spacing: 0) {
-                ChatView(store: store)
+                ChatView(store: store, mode: .pro)
                 Divider()
                 InspectorView(store: store, selected: answerID).frame(width: 320)
             }
