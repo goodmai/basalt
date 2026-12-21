@@ -284,7 +284,14 @@ struct ClusteredOutputHead {
 
     func argMax(_ hidden: MLXArray) -> MLXArray {
         let (tokens, logits) = candidates(hidden)
-        return tokens.take(logits.argMax(), axis: 0).reshaped(1)
+        return Self.winningToken(tokens: tokens, logits: logits)
+    }
+
+    static func winningToken(tokens: MLXArray, logits: MLXArray) -> MLXArray {
+        let valid = tokens .>= MLXArray(Int32(0))
+        let scores = which(valid .&& logicalNot(MLX.isNaN(logits)), logits, MLXArray(-Float.infinity))
+        let winners = valid .&& (scores .== scores.max())
+        return which(winners, tokens, MLXArray(Int32.max)).min().reshaped(1)
     }
 
     func sparseLogits(_ hidden: MLXArray, dtype: DType = .float32) -> MLXArray {

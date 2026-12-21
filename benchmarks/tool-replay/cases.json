@@ -1,0 +1,85 @@
+[
+  {
+    "name": "tool_playwright",
+    "prompt": "Open https://example.com in Playwright using browser_navigate.",
+    "tool": "browser_navigate",
+    "needles": [
+      "example.com"
+    ]
+  },
+  {
+    "name": "tool_read",
+    "prompt": "Read lines 1 to 20 of Sources/App.swift using read_file.",
+    "tool": "read_file",
+    "needles": [
+      "App.swift"
+    ]
+  },
+  {
+    "name": "tool_write",
+    "prompt": "Save the text 'hello world' to notes.txt using write_file.",
+    "tool": "write_file",
+    "needles": [
+      "notes.txt",
+      "hello"
+    ]
+  },
+  {
+    "name": "tool_edit",
+    "prompt": "Edit config.swift using edit_file to replace port 8080 with 9090.",
+    "tool": "edit_file",
+    "needles": [
+      "config.swift",
+      "9090"
+    ]
+  },
+  {
+    "name": "tool_diff",
+    "prompt": "Use apply_diff to patch main.swift with a unified diff changing foo to bar.",
+    "tool": "apply_diff",
+    "needles": [
+      "main.swift",
+      "bar"
+    ]
+  },
+  {
+    "name": "tool_grep",
+    "prompt": "Search for 'TODO' inside Sources/ using grep_search.",
+    "tool": "grep_search",
+    "needles": [
+      "TODO",
+      "Sources"
+    ]
+  },
+  {
+    "name": "tool_ls",
+    "prompt": "List the files in Sources/BasaltCore using list_dir.",
+    "tool": "list_dir",
+    "needles": [
+      "BasaltCore"
+    ]
+  },
+  {
+    "name": "tool_shell",
+    "prompt": "Run 'git status' in the workspace using run_command.",
+    "tool": "run_command",
+    "needles": [
+      "git status"
+    ]
+  },
+  {
+    "name": "tool_web_search",
+    "prompt": "Search the web for 'Swift 6.4 Span documentation' using web_search.",
+    "tool": "web_search",
+    "needles": [
+      "swift",
+      "span"
+    ]
+  },
+  {
+    "name": "tool_no_call",
+    "prompt": "Say hello in one short sentence without calling any tool.",
+    "tool": null,
+    "needles": []
+  }
+]
