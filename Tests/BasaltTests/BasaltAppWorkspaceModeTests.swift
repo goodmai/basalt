@@ -1,4 +1,6 @@
+import BasaltApp
 import BasaltAppCore
+import BasaltCore
 import BasaltServer
 import Foundation
 import Testing
@@ -33,6 +35,34 @@ struct BasaltAppWorkspaceModeTests {
             #expect(UIExperienceMode.restored(scene: "advanced", preference: mode.rawValue) == .advanced)
         }
         #expect(UIExperienceMode.restored(scene: nil, preference: nil) == .simple)
+    }
+
+    @Test("Opening the launchers and Labs preserves engine selection and rejects oversized models")
+    @MainActor
+    func launcherWindows() throws {
+        let model = try AppViewRenderTests.model()
+        let profiles = model.composeProfiles.state
+        let library = model.library
+        let empty = AppViewRenderTests.render(WorkspaceLauncher(model: model, presets: false))
+        #expect(empty.width >= 480 && empty.height >= 340)
+        library.send(.listed([
+            LibraryModel(id: "org/model", sizeBytes: 1, isLoaded: true),
+            LibraryModel(id: "org/large", sizeBytes: 4, isLoaded: false),
+            LibraryModel(id: "org/small", sizeBytes: 1, isLoaded: false),
+        ]))
+        let streaming = FitLevel.moeTieredStreaming.rawValue
+        library.send(.fitted("org/large", ModelFit(fits: false, level: streaming, requiredBytes: 4, availableBytes: 2)))
+        library.send(.fitted("org/small", ModelFit(fits: true, level: streaming, requiredBytes: 1, availableBytes: 2)))
+        for presets in [false, true] {
+            let size = AppViewRenderTests.render(WorkspaceLauncher(model: model, presets: presets))
+            #expect(size.width >= 480 && size.height >= 340)
+        }
+        #expect(AppViewRenderTests.render(LabsPreview()).width > 0)
+        #expect(!library.state.canLoad("org/large"))
+        #expect(library.state.canLoad("org/small"))
+        #expect(library.state.loading == nil)
+        #expect(model.configuredModel == "org/model")
+        #expect(model.composeProfiles.state == profiles)
     }
 
     @Test
