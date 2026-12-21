@@ -111,6 +111,33 @@ let checklistCR = try runCLI(["checklist", "--stage", "all", "--json"])
 let items = (try? JSONSerialization.jsonObject(with: Data(checklistCR.stdout.utf8)) as? [[String: String]]) ?? []
 let itemIDs = items.compactMap { $0["id"] }
 expect(items.count == Set(itemIDs).count, "checklist IDs are unique")
+let controls = [
+    (1643, "DJ-16", "lock descriptors", "RegularInputAdmissionTests"),
+    (1644, "DJ-3", "opened file", "OpenedFileIdentityTests"),
+    (1645, "DJ-15", "HTTP 500", "SplitServeResponseTests"),
+    (1646, "DJ-29", "multi-row prefill", "DeepseekV3NumericsTests"),
+    (1647, "DJ-9", "drain stdout", "UtilityOutputTests"),
+    (1647, "DJ-14", "explicit environment", "UtilityOutputTests"),
+    (1648, "DJ-1", "packed exclusions", "AdapterFreezeTests"),
+    (1649, "DJ-15", "whole snapshot", "ConversationWriteTests"),
+    (1649, "DJ-4", "retry action", "ConversationSaveFeedbackTests"),
+    (1650, "DJ-1", "5-bit QAT", "QATGridParityTests"),
+    (1651, "DJ-24", "per-expert scales", "QuantAlignedAdmissionTests"),
+    (1656, "DJ-13", "warm trace", "ModuleSwapTraceTests")
+]
+for (issue, ruleID, phrase, suite) in controls {
+    let record = rulesDecoded.first { $0["id"] as? String == ruleID }
+    let prevention = record?["prevention"] as? String
+    let staged = items.contains {
+        $0["ruleId"] == ruleID && $0["stage"] == "code-review" && $0["prompt"]?.contains(phrase) == true
+    }
+    let documented = guide.split(whereSeparator: \.isNewline).contains {
+        let fields = $0.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+        return fields.count == 3 && fields[0] == ruleID && fields[1] == "#\(issue)" && fields[2].contains("`\(suite)`")
+    }
+    expect(prevention?.contains(phrase) == true && staged && documented, "\(ruleID) review and suite for #\(issue)")
+}
+
 for rule in rulesDecoded.suffix(7) {
     let id = (rule["id"] as? String) ?? ""
     let declared = (rule["checkStages"] as? [String]) ?? []
