@@ -59,8 +59,8 @@ private enum AuditTestSupport {
         }
     }
 
-    static func makeNVFP4Linear(weight: MLXArray, bias: MLXArray?) -> QuantizedLinear {
-        let pack = QuantAlignedQuantizer.quantize(weight, format: .nvfp4, dtype: .bfloat16)
+    static func makeNVFP4Linear(weight: MLXArray, bias: MLXArray?) throws -> QuantizedLinear {
+        let pack = try QuantAlignedQuantizer.quantize(weight, format: .nvfp4, dtype: .bfloat16)
         return QuantizedLinear(
             weight: pack.wq,
             bias: bias,
@@ -83,7 +83,7 @@ struct PEFTAuditMathRegressionTests {
         let x32 = AuditTestSupport.seededNormal([2, 3, 32], dtype: .float32, seed: 18)
 
         for axis in [IA3Axis.output, IA3Axis.input] {
-            let base = AuditTestSupport.makeNVFP4Linear(weight: w, bias: bias)
+            let base = try AuditTestSupport.makeNVFP4Linear(weight: w, bias: bias)
             let xBF16 = x32.asType(.bfloat16)
             let baseOut = base(xBF16)
             let baseOut32 = base(x32)
@@ -164,7 +164,7 @@ struct PEFTAuditMathRegressionTests {
         let wDense = AuditTestSupport.seededNormal([16, 32], dtype: .bfloat16, seed: 41, scale: 0.25)
         let bias = MLXArray((0..<16).map { _ in Float(0.1) }, [16]).asType(.bfloat16)
         let nf4 = NF4Linear(dense: wDense, bias: bias, groupSize: 32)
-        let rgsPack = QuantAlignedQuantizer.quantize(wDense, format: .nvfp4, dtype: .bfloat16, directGlobalScale: true)
+        let rgsPack = try QuantAlignedQuantizer.quantize(wDense, format: .nvfp4, dtype: .bfloat16, directGlobalScale: true)
         let rgs = Raon1GlobalScaledLinear(weight: rgsPack.wq, scales: rgsPack.scales, globalScale: rgsPack.globalScale!, bias: bias)
         let x32 = AuditTestSupport.seededNormal([2, 3, 32], dtype: .float32, seed: 42)
 
@@ -172,7 +172,7 @@ struct PEFTAuditMathRegressionTests {
             let dense = SpectralLoRAMath.baseDenseWeight(of: base)
             let parts = try SpectralLoRAMath.decompose(weight: dense, rank: 4, scale: 4.0, method: .pissa)
             let resFmt = try #require(QuantAlignedTargetFormat.from(linear: base))
-            let resPack = QuantAlignedQuantizer.quantize(parts.residual, format: resFmt.format, dtype: .bfloat16, directGlobalScale: resFmt.directGlobalScale)
+            let resPack = try QuantAlignedQuantizer.quantize(parts.residual, format: resFmt.format, dtype: .bfloat16, directGlobalScale: resFmt.directGlobalScale)
             let factors = SpectralPreparedFactors(a: parts.a, b: parts.b, preparedResidual: .custom(resPack), magnitude: nil)
             let sd = try #require(
                 try SpectralDoRALinear.wrappedPrepared(linear: base, scale: 4.0, initMethod: .pissa, factors: factors) as? SpectralDoRALinear
@@ -198,11 +198,11 @@ struct PEFTAuditMathRegressionTests {
     func spectralDoRANVFP4CustomResidualAndFused() throws {
         let wDense = AuditTestSupport.seededNormal([16, 32], dtype: .bfloat16, seed: 43, scale: 0.25)
         let bias = MLXArray((0..<16).map { _ in Float(0.1) }, [16]).asType(.bfloat16)
-        let nvfp4Base = AuditTestSupport.makeNVFP4Linear(weight: wDense, bias: bias)
+        let nvfp4Base = try AuditTestSupport.makeNVFP4Linear(weight: wDense, bias: bias)
         let origGS = try #require(nvfp4Base.globalScale).item(Float.self)
         let dense0 = SpectralLoRAMath.baseDenseWeight(of: nvfp4Base)
         let p = try SpectralLoRAMath.decompose(weight: dense0, rank: 4, scale: 4.0, method: .pissa)
-        let customPack = QuantAlignedQuantizer.quantize(p.residual * Float(0.5), format: .nvfp4, dtype: .bfloat16)
+        let customPack = try QuantAlignedQuantizer.quantize(p.residual * Float(0.5), format: .nvfp4, dtype: .bfloat16)
         let qdora = try #require(
             try SpectralDoRALinear.wrappedPrepared(
                 linear: nvfp4Base,
@@ -223,7 +223,7 @@ struct PEFTAuditMathRegressionTests {
     @Test("QuantizedAdaLoRALinear.fused updates NVFP4 globalScale when weight scale grows")
     func quantizedAdaLoRANVFP4FusedGlobalScale() throws {
         let w = AuditTestSupport.seededNormal([16, 32], dtype: .bfloat16, seed: 53, scale: 0.2)
-        let base = AuditTestSupport.makeNVFP4Linear(weight: w, bias: nil)
+        let base = try AuditTestSupport.makeNVFP4Linear(weight: w, bias: nil)
         let origGS = try #require(base.globalScale).item(Float.self)
         let ada = try withRandomState(MLXRandom.RandomState(seed: 55)) {
             try QuantizedAdaLoRALinear(linear: base, rank: 4, scale: 8.0)

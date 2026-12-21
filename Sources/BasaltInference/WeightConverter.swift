@@ -518,18 +518,20 @@ extension WeightConverter {
         return (stacked(experts.map(\.0)), stacked(experts.map(\.1)), stacked(experts.map(\.2)))
     }
 
-    static func quantizedDirectGlobalScaleNVFP4(_ weight: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
-        guard weight.ndim == 3 else {
-            let w32 = weight.asType(.float32)
-            let maxAbs = maximum(abs(w32).max(), MLXArray(Float(1e-12)))
-            let directGS = (maxAbs / Float(448 * 6)).reshaped([])
-            let qDType: DType = weight.dtype.isFloatingPoint && weight.dtype != .float64 ? weight.dtype : .bfloat16
-            let scaled = (w32 / maximum(directGS, MLXArray(Float(1e-12)))).asType(qDType)
-            let (wq, scales, _) = MLX.quantized(scaled, groupSize: 16, bits: 4, mode: .nvfp4)
-            return (wq, scales, directGS)
+    static func quantizedDirectGlobalScaleNVFP4(
+        _ weight: MLXArray, dtype: DType? = nil
+    ) -> (MLXArray, MLXArray, MLXArray) {
+        if weight.ndim == 3 {
+            let experts = (0 ..< weight.dim(0)).map { quantizedDirectGlobalScaleNVFP4(weight[$0], dtype: dtype) }
+            return (stacked(experts.map(\.0)), stacked(experts.map(\.1)), stacked(experts.map(\.2)))
         }
-        let experts = (0 ..< weight.dim(0)).map { quantizedDirectGlobalScaleNVFP4(weight[$0]) }
-        return (stacked(experts.map(\.0)), stacked(experts.map(\.1)), stacked(experts.map(\.2)))
+        let w32 = weight.asType(.float32)
+        let maxAbs = maximum(abs(w32).max(), MLXArray(Float(1e-12)))
+        let directGS = (maxAbs / Float(448 * 6)).reshaped([])
+        let fallback: DType = weight.dtype.isFloatingPoint && weight.dtype != .float64 ? weight.dtype : .bfloat16
+        let scaled = (w32 / maximum(directGS, MLXArray(Float(1e-12)))).asType(dtype ?? fallback)
+        let (wq, scales, _) = MLX.quantized(scaled, groupSize: 16, bits: 4, mode: .nvfp4)
+        return (wq, scales, directGS)
     }
 
     func encodeQuantizedTarget(

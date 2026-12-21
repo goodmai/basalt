@@ -263,6 +263,7 @@ public final class NemotronLightningModel: Module, LLMModel, KVCacheDimensionPro
         }
         if !updates.isEmpty {
             backing.model.update(modules: ModuleChildren.unflattened(updates))
+            backing.model.invalidateCompiledTraces()
         }
     }
 

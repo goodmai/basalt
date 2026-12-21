@@ -118,13 +118,13 @@ extension EditOpExecutor {
             return next
         }
         if let raon = layer as? Raon1GlobalScaledLinear {
-            let pack = QuantAlignedQuantizer.quantize(
-                editedFloat32, format: .nvfp4, dtype: .bfloat16, directGlobalScale: true
+            let pack = QuantAlignedQuantizer.repackNVFP4(
+                editedFloat32, dtype: .bfloat16, directGlobalScale: true
             )
             let next = Raon1GlobalScaledLinear(
                 weight: pack.wq,
                 scales: pack.scales,
-                globalScale: pack.globalScale ?? raon.globalScale,
+                globalScale: pack.globalScale,
                 bias: raon.bias
             )
             next.train(raon.training)

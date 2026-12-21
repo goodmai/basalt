@@ -32,6 +32,28 @@ public enum QuantAlignedTargetFormat: Sendable, Equatable {
         }
     }
 
+    func validate(
+        _ weight: MLXArray, dtype: DType, directGlobalScale: Bool, matrix: Bool
+    ) throws(BasaltError) {
+        guard weight.ndim >= 2, !matrix || weight.ndim == 2,
+              weight.shape.allSatisfy({ $0 > 0 }), weight.dtype.isRealInferenceFloat, dtype.isRealInferenceFloat else {
+            throw .invalidRequestStructure(details: "quant-aligned: expected positive dimensions and FP16, BF16 or FP32 tensors")
+        }
+        let supported = switch self {
+        case .affine: PackedLinearLayout(groupSize: groupSize, bits: bits, mode: .affine).supported
+        case .nf4: NF4Metal.groupSizes.contains(groupSize)
+        case .mxfp4, .nvfp4: true
+        }
+        guard supported, !directGlobalScale || self == .nvfp4 else {
+            throw .invalidRequestStructure(details: "quant-aligned: incompatible format, group size or direct global scale")
+        }
+        let width = weight.dim(-1)
+        let alignment = matrix ? requiredInputAlignment : groupSize
+        guard width.isMultiple(of: alignment), width <= Int(Int32.max) / bits else {
+            throw .invalidRequestStructure(details: "quant-aligned: input width must be packable and divisible by \(alignment)")
+        }
+    }
+
     public static func from(linear: Linear) -> (format: QuantAlignedTargetFormat, directGlobalScale: Bool)? {
         if let nf4 = linear as? NF4Linear {
             return (.nf4(groupSize: nf4.groupSize), false)
@@ -94,7 +116,8 @@ public enum QuantAlignedQuantizer {
         format: QuantAlignedTargetFormat,
         dtype: DType = .bfloat16,
         directGlobalScale: Bool = false
-    ) -> QuantizedTensorPack {
+    ) throws(BasaltError) -> QuantizedTensorPack {
+        try format.validate(weight, dtype: dtype, directGlobalScale: directGlobalScale, matrix: false)
         switch format {
         case .affine(let bits, let groupSize):
             let wTyped = weight.asType(dtype)
@@ -111,23 +134,20 @@ public enum QuantAlignedQuantizer {
             eval(wq, scales)
             return QuantizedTensorPack(wq: wq, scales: scales, biases: nil, globalScale: nil, format: format, directGlobalScale: false)
         case .nvfp4:
-            return quantizeNVFP4(weight, dtype: dtype, directGlobalScale: directGlobalScale)
+            let pack = repackNVFP4(weight, dtype: dtype, directGlobalScale: directGlobalScale)
+            return QuantizedTensorPack(wq: pack.wq, scales: pack.scales, biases: nil, globalScale: pack.globalScale,
+                                       format: .nvfp4, directGlobalScale: directGlobalScale)
         }
     }
 
-    private static func quantizeNVFP4(_ weight: MLXArray, dtype: DType, directGlobalScale: Bool) -> QuantizedTensorPack {
-        let w32 = weight.asType(.float32)
-        let maxAbs = maximum(abs(w32).max(), MLXArray(Float(1e-12)))
-        if directGlobalScale {
-            let directGS = (maxAbs / Float(448 * 6)).reshaped([])
-            let scaled = (w32 / maximum(directGS, MLXArray(Float(1e-12)))).asType(dtype)
-            let (wq, scales, _) = MLX.quantized(scaled, groupSize: 16, bits: 4, mode: .nvfp4)
-            eval(wq, scales, directGS)
-            return QuantizedTensorPack(wq: wq, scales: scales, biases: nil, globalScale: directGS, format: .nvfp4, directGlobalScale: true)
-        }
-        let (wq, scales, global) = WeightConverter.quantizedNVFP4(w32.asType(dtype))
+    static func repackNVFP4(
+        _ weight: MLXArray, dtype: DType, directGlobalScale: Bool = false
+    ) -> (wq: MLXArray, scales: MLXArray, globalScale: MLXArray) {
+        let (wq, scales, global) = directGlobalScale
+            ? WeightConverter.quantizedDirectGlobalScaleNVFP4(weight, dtype: dtype)
+            : WeightConverter.quantizedNVFP4(weight.asType(dtype))
         eval(wq, scales, global)
-        return QuantizedTensorPack(wq: wq, scales: scales, biases: nil, globalScale: global, format: .nvfp4, directGlobalScale: false)
+        return (wq, scales, global)
     }
 
     static func svdFactors(
@@ -180,21 +200,15 @@ public enum LoftQInitializer: Sendable {
         directGlobalScale: Bool = false
     ) throws(BasaltError) -> (packed: QuantizedTensorPack, a: MLXArray, b: MLXArray) {
         try config.validate(prefix: "loftq")
-        guard weight.ndim == 2 else {
-            throw .invalidRequestStructure(details: "loftq: expected 2D weight matrix, got \(weight.shape)")
-        }
+        try format.validate(weight, dtype: dtype, directGlobalScale: directGlobalScale, matrix: true)
         let w = weight.asType(.float32)
         let (outDims, inDims) = (w.dim(0), w.dim(1))
-        let requiredAlignment = format.requiredInputAlignment
-        guard inDims.isMultiple(of: requiredAlignment) else {
-            throw .invalidRequestStructure(details: "loftq: inputDim \(inDims) must be divisible by \(requiredAlignment)")
-        }
         var a = MLXArray.zeros([inDims, config.rank], dtype: .float32)
         var b = MLXArray.zeros([config.rank, outDims], dtype: .float32)
         var best: (packed: QuantizedTensorPack, a: MLXArray, b: MLXArray, err: Float)?
         for iter in 0 ..< config.iterations {
             let target = iter == 0 ? w : (w - SpectralLoRAMath.factorProduct(a: a, b: b, scale: config.scale))
-            let packed = QuantAlignedQuantizer.quantize(target, format: format, dtype: dtype, directGlobalScale: directGlobalScale)
+            let packed = try QuantAlignedQuantizer.quantize(target, format: format, dtype: dtype, directGlobalScale: directGlobalScale)
             let qDense = packed.dequantizeToFloat32()
             (a, b) = try QuantAlignedQuantizer.svdFactors(
                 w - qDense,
@@ -207,7 +221,7 @@ public enum LoftQInitializer: Sendable {
             let errTensor = sqrt(mean(square(w - approx)))
             eval(errTensor, a, b)
             let err = errTensor.item(Float.self)
-            if best == nil || (err.isFinite && err <= best!.err) {
+            if err.isFinite, err <= (best?.err ?? .infinity) {
                 best = (packed, a, b, err)
             }
         }
@@ -249,20 +263,17 @@ public enum QPiSSAInitializer: Sendable {
         format: QuantAlignedTargetFormat,
         options: QuantAlignedDecomposeOptions = QuantAlignedDecomposeOptions()
     ) throws(BasaltError) -> (packed: QuantizedTensorPack, a: MLXArray, b: MLXArray) {
-        guard weight.ndim == 2 else {
-            throw .invalidRequestStructure(details: "qpissa: expected 2D weight matrix, got \(weight.shape)")
+        try format.validate(weight, dtype: options.dtype, directGlobalScale: options.directGlobalScale, matrix: true)
+        guard LoftQConfig.allowedRanks.contains(options.rank), LoftQConfig.allowedPowerIterations.contains(options.niterSVD),
+              options.scale.isFinite, options.scale > 0 else {
+            throw .invalidRequestStructure(details: "qpissa: invalid rank, power iteration count or scale")
         }
         let w = weight.asType(.float32)
-        let inDims = w.dim(1)
-        let requiredAlignment = format.requiredInputAlignment
-        guard inDims.isMultiple(of: requiredAlignment) else {
-            throw .invalidRequestStructure(details: "qpissa: inputDim \(inDims) must be divisible by \(requiredAlignment)")
-        }
         let (a, b) = try QuantAlignedQuantizer.svdFactors(
             w, rank: options.rank, scale: options.scale, niterSVD: options.niterSVD, seed: options.seed
         )
         let residual = w - SpectralLoRAMath.factorProduct(a: a, b: b, scale: options.scale)
-        let packed = QuantAlignedQuantizer.quantize(
+        let packed = try QuantAlignedQuantizer.quantize(
             residual, format: format, dtype: options.dtype, directGlobalScale: options.directGlobalScale
         )
         eval(a, b)

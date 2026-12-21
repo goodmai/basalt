@@ -111,7 +111,7 @@ struct LAMQLoRALinearTests {
         let affineQ4 = QuantizedLinear(Linear(weight: wBF16, bias: nil), groupSize: 32, bits: 4, mode: .affine)
         let macaqQ8 = LAMQLoRATestHelper.makeMACaQQ8(inDim: 64, outDim: 64, seed: 11)
         let mxfp4 = QuantizedLinear(Linear(weight: wBF16, bias: nil), groupSize: 32, bits: 4, mode: .mxfp4)
-        let nvfp4Pack = QuantAlignedQuantizer.quantize(wBF16, format: .nvfp4, dtype: .bfloat16)
+        let nvfp4Pack = try QuantAlignedQuantizer.quantize(wBF16, format: .nvfp4, dtype: .bfloat16)
         let nvfp4 = QuantizedLinear(
             weight: nvfp4Pack.wq, bias: nil, scales: nvfp4Pack.scales, biases: nil,
             groupSize: 16, bits: 4, mode: .nvfp4, globalScale: nvfp4Pack.globalScale

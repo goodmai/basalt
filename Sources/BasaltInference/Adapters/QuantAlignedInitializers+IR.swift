@@ -12,21 +12,15 @@ public enum IRQLoRAInitializer: Sendable {
         directGlobalScale: Bool = false
     ) throws(BasaltError) -> QuantizedTensorPack {
         try config.validate(prefix: "ir_qlora")
-        guard weight.ndim == 2 else {
-            throw .invalidRequestStructure(details: "ir_qlora: expected 2D weight matrix, got \(weight.shape)")
-        }
+        try format.validate(weight, dtype: dtype, directGlobalScale: directGlobalScale, matrix: true)
         let w = weight.asType(.float32)
-        let requiredAlignment = format.requiredInputAlignment
-        guard w.dim(1).isMultiple(of: requiredAlignment) else {
-            throw .invalidRequestStructure(details: "ir_qlora: inputDim \(w.dim(1)) must be divisible by \(requiredAlignment)")
-        }
         switch format {
         case .nf4(let groupSize):
-            return elasticNF4(w, groupSize: groupSize, config: config)
+            return try elasticNF4(w, groupSize: groupSize, config: config)
         case .affine(let bits, let groupSize):
-            return elasticAffine(w, bits: bits, groupSize: groupSize, config: config, dtype: dtype)
+            return try elasticAffine(w, bits: bits, groupSize: groupSize, config: config, dtype: dtype)
         case .mxfp4, .nvfp4:
-            return elasticMicroscaled(w, format: format, config: config, dtype: dtype, directGlobalScale: directGlobalScale)
+            return try elasticMicroscaled(w, format: format, config: config, dtype: dtype, directGlobalScale: directGlobalScale)
         }
     }
 
@@ -45,7 +39,7 @@ public enum IRQLoRAInitializer: Sendable {
         _ w: MLXArray,
         groupSize: Int,
         config: IRQLoRAConfig
-    ) -> QuantizedTensorPack {
+    ) throws(BasaltError) -> QuantizedTensorPack {
         let (outDims, inDims) = (w.dim(0), w.dim(1))
         let groups = inDims / groupSize
         let wGroups = w.reshaped([outDims, groups, groupSize])
@@ -88,8 +82,10 @@ public enum IRQLoRAInitializer: Sendable {
                 bestMSE = which(better, mse, prevMSE)
             }
         }
-        let finalWQ = bestCodes!.reshaped([outDims, inDims / 8])
-        let finalScales = bestScales!
+        guard let bestCodes, let finalScales = bestScales else {
+            throw .invalidRequestStructure(details: "ir_qlora: no NF4 candidate")
+        }
+        let finalWQ = bestCodes.reshaped([outDims, inDims / 8])
         eval(finalWQ, finalScales)
         return QuantizedTensorPack(wq: finalWQ, scales: finalScales, biases: nil, globalScale: nil, format: .nf4(groupSize: groupSize), directGlobalScale: false)
     }
@@ -100,7 +96,7 @@ public enum IRQLoRAInitializer: Sendable {
         groupSize: Int,
         config: IRQLoRAConfig,
         dtype: DType
-    ) -> QuantizedTensorPack {
+    ) throws(BasaltError) -> QuantizedTensorPack {
         let (outDims, inDims) = (w.dim(0), w.dim(1))
         let groups = inDims / groupSize
         let wordsPerGroup = (groupSize * bits) / 32
@@ -139,9 +135,12 @@ public enum IRQLoRAInitializer: Sendable {
                 metrics: ElasticMetrics(mse: mse, score: entropy * config.entropyWeight - mse * Float(1e-4), distortionCap: config.distortionCap)
             )
         }
-        let finalWQ = best.wq!.reshaped([outDims, (inDims * bits) / 32])
-        eval(finalWQ, best.scales!, best.biases!)
-        return QuantizedTensorPack(wq: finalWQ, scales: best.scales!, biases: best.biases!, globalScale: nil, format: .affine(bits: bits, groupSize: groupSize), directGlobalScale: false)
+        guard let codes = best.wq, let scales = best.scales, let biases = best.biases else {
+            throw .invalidRequestStructure(details: "ir_qlora: no affine candidate")
+        }
+        let finalWQ = codes.reshaped([outDims, (inDims * bits) / 32])
+        eval(finalWQ, scales, biases)
+        return QuantizedTensorPack(wq: finalWQ, scales: scales, biases: biases, globalScale: nil, format: .affine(bits: bits, groupSize: groupSize), directGlobalScale: false)
     }
 
     private struct ElasticMetrics {
@@ -191,7 +190,7 @@ extension IRQLoRAInitializer {
         config: IRQLoRAConfig,
         dtype: DType,
         directGlobalScale: Bool
-    ) -> QuantizedTensorPack {
+    ) throws(BasaltError) -> QuantizedTensorPack {
         let groupSize = format.groupSize
         let (outDims, inDims) = (w.dim(0), w.dim(1))
         let groups = inDims / groupSize
@@ -201,7 +200,7 @@ extension IRQLoRAInitializer {
         let center0 = Float(0.5) * (wMin + wMax)
         let halfSpan = Float(0.5) * (wMax - wMin)
         let shifts = MLXArray((0 ..< 8).map { UInt32(4 * $0) })
-        let basePack = QuantAlignedQuantizer.quantize(w, format: format, dtype: dtype, directGlobalScale: directGlobalScale)
+        let basePack = try QuantAlignedQuantizer.quantize(w, format: format, dtype: dtype, directGlobalScale: directGlobalScale)
         var best = ElasticSearchState()
         for (idx, clipFrac) in [Float(1.0), 0.96, 0.92].enumerated() {
             let clipped = clip(wGroups, min: center0 - clipFrac * halfSpan, max: center0 + clipFrac * halfSpan).reshaped([outDims, inDims])
@@ -219,9 +218,12 @@ extension IRQLoRAInitializer {
                 metrics: ElasticMetrics(mse: mse, score: entropy * config.entropyWeight - mse * Float(1e-4), distortionCap: config.distortionCap)
             )
         }
-        let finalWQ = best.wq!.reshaped([outDims, inDims / 8])
-        eval(finalWQ, best.scales!)
-        return QuantizedTensorPack(wq: finalWQ, scales: best.scales!, biases: nil, globalScale: basePack.globalScale, format: format, directGlobalScale: directGlobalScale)
+        guard let codes = best.wq, let scales = best.scales else {
+            throw .invalidRequestStructure(details: "ir_qlora: no microscaled candidate")
+        }
+        let finalWQ = codes.reshaped([outDims, inDims / 8])
+        eval(finalWQ, scales)
+        return QuantizedTensorPack(wq: finalWQ, scales: scales, biases: nil, globalScale: basePack.globalScale, format: format, directGlobalScale: directGlobalScale)
     }
 }
 

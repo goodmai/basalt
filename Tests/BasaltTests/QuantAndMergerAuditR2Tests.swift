@@ -66,7 +66,7 @@ private enum AuditR2Fixtures {
         var arrays = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
         let targetDense = target.1.weight.asType(.float32)
         eval(targetDense)
-        let pack = QuantAlignedQuantizer.quantize(targetDense, format: .nvfp4, dtype: .bfloat16, directGlobalScale: true)
+        let pack = try QuantAlignedQuantizer.quantize(targetDense, format: .nvfp4, dtype: .bfloat16, directGlobalScale: true)
         arrays["\(target.0).weight"] = pack.wq
         arrays["\(target.0).scales"] = pack.scales
         arrays["\(target.0).global_scale"] = pack.globalScale
