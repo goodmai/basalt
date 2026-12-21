@@ -248,23 +248,26 @@ private enum ClusteredGateHarness {
     static func exactTop(_ project: (MLXArray) -> MLXArray, hidden: MLXArray) -> [[Int32]] {
         (0 ..< hidden.dim(1)).map { row in
             let logits = project(hidden[0..., row ..< (row + 1), 0...]).reshaped(-1).asType(.float32)
-            let top = argPartition(-logits, kth: topK - 1, axis: -1)[..<topK]
-            let ranked = top.take(argSort(-logits.take(top, axis: 0), axis: -1), axis: 0)
-            return ranked.asType(.int32).asArray(Int32.self)
+            return argSort(-logits, axis: -1)[..<topK].asType(.int32).asArray(Int32.self)
         }
     }
 
-    static func recall(_ head: ClusteredOutputHead, hidden: MLXArray, exact: [[Int32]]) -> (top1: Double, topK: Double, wholeClusters: Double) {
+    static func recall(_ head: ClusteredOutputHead, hidden: MLXArray, exact: [[Int32]]) -> (direct: Double, top1: Double, topK: Double, wholeClusters: Double) {
+        var directHits = 0
         var (first, all, whole) = (0, 0, 0)
         for (row, top) in exact.enumerated() {
             let state = hidden[0..., row ..< (row + 1), 0...]
             let members = Set(head.candidates(state).tokens.asArray(Int32.self))
+            let direct = head.argMax(state).item(Int32.self)
+            let sparse = head.sparseLogits(state).argMax().item(UInt32.self)
+            #expect(Int(direct) == Int(sparse))
+            directHits += direct == top[0] ? 1 : 0
             first += members.contains(top[0]) ? 1 : 0
             all += top.filter { members.contains($0) }.count
             whole += head.probedSlots(state).wholeClusters.item(Int.self)
         }
         let rows = Double(max(1, exact.count))
-        return (Double(first) / rows, Double(all) / Double(max(1, exact.count * topK)), Double(whole) / rows)
+        return (Double(directHits) / rows, Double(first) / rows, Double(all) / Double(max(1, exact.count * topK)), Double(whole) / rows)
     }
 }
 
@@ -301,10 +304,10 @@ struct ClusteredOutputHeadRealModelTests {
         for probes in probesList {
             head.probes = probes
             let micros = ClusteredGateHarness.medianMicros { eval(head.argMax(probe)) }
-            let (top1, topK, whole) = ClusteredGateHarness.recall(head, hidden: dataset.hidden, exact: dataset.exact)
+            let (direct, top1, topK, whole) = ClusteredGateHarness.recall(head, hidden: dataset.hidden, exact: dataset.exact)
             dataset.log.record("recall", String(
-                format: "clusters %d reduction %@ slot budget %d candidates %d whole clusters %.1f | clustered head %.1f us | top-1 %.4f top-%d %.4f over %d rows",
-                clusters, reduction.rawValue, probes, probes * head.layout.slotWidth, whole, micros, top1, ClusteredGateHarness.topK, topK, dataset.exact.count))
+                format: "clusters %d reduction %@ slot budget %d candidates %d whole clusters %.1f | clustered head %.1f us | direct %.4f | candidate top-1 %.4f top-%d %.4f over %d rows",
+                clusters, reduction.rawValue, probes, probes * head.layout.slotWidth, whole, micros, direct, top1, ClusteredGateHarness.topK, topK, dataset.exact.count))
         }
         return head
     }

@@ -197,6 +197,7 @@ extension ClusteredOutputHeadRuntime {
         let denseTopK = Self.topKIndices(in: denseRowLogits, k: topK)
         let sparseTopK = Self.topKIndices(in: sparseRowLogits, k: topK)
         let (tokensArray, candLogitsArray) = head.candidates(rowHidden)
+        let direct = ClusteredOutputHead.winningToken(tokens: tokensArray, logits: candLogitsArray)
         let validPairs = zip(tokensArray.asArray(Int32.self), candLogitsArray.asArray(Float.self)).filter { $0.0 >= 0 }
         let candidateSet = Set(validPairs.map(\.0))
         let deltas = Self.logProbDeltas(
@@ -205,7 +206,7 @@ extension ClusteredOutputHeadRuntime {
             sparseValues: sparseRowLogits.asArray(Float.self)
         )
         return RowConsistency(
-            argMaxMatched: sparseTopK.first == denseTopK.first,
+            argMaxMatched: sparseTopK.first == denseTopK.first && Int(direct.item(Int32.self)) == denseTopK.first,
             topKMatched: sparseTopK == denseTopK,
             top1InCandidates: denseTopK.first.map { candidateSet.contains(Int32($0)) } ?? false,
             topKInCandidates: denseTopK.filter { candidateSet.contains(Int32($0)) }.count,
@@ -239,12 +240,7 @@ extension ClusteredOutputHeadRuntime {
         let flat = rowLogits.reshaped(-1).asType(.float32)
         let count = flat.dim(0)
         let clampedK = min(max(1, k), count)
-        if clampedK == count {
-            return argSort(-flat, axis: -1).asType(.int32).asArray(Int32.self).map(Int.init)
-        }
-        let top = argPartition(-flat, kth: clampedK - 1, axis: -1)[..<clampedK]
-        let ranked = top.take(argSort(-flat.take(top, axis: 0), axis: -1), axis: 0)
-        return ranked.asType(.int32).asArray(Int32.self).map(Int.init)
+        return argSort(-flat, axis: -1)[..<clampedK].asType(.int32).asArray(Int32.self).map(Int.init)
     }
 
     private static func logSoftmaxValues(_ logits: [Float]) -> [Float] {
