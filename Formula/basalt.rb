@@ -1,8 +1,8 @@
 class Basalt < Formula
   desc "Local LLM inference server for Apple Silicon (MLX, MCP + REST)"
   homepage "https://github.com/goodmai/basalt"
-  url "https://github.com/goodmai/basalt/archive/refs/tags/v0.22.0.tar.gz"
-  sha256 "a76456f4c598d503762822c9a8db76e5c3fdb47f7d9dff15c066345118dfd31a"
+  url "https://github.com/goodmai/basalt/archive/refs/tags/v0.23.0.tar.gz"
+  sha256 "dde1e3c03138afbbd1c28ff99a5999cc60cc173d5d473d7ee70056b287912dfc"
   license "MIT"
   head "https://github.com/goodmai/basalt.git", branch: "main"
 
