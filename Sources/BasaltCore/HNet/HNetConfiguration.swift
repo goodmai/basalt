@@ -136,7 +136,7 @@ public struct HNetConfiguration: Codable, Sendable, Equatable {
     ) {
         let clampedStages = Swift.max(1, Swift.min(2, stages))
         let resolvedDModel = dModel ?? (clampedStages == 1 ? [512, 1024] : [512, 1024, 1536])
-        let resolvedIntermediate = dIntermediate ?? resolvedDModel.map { $0 * 2 }
+        let resolvedIntermediate = dIntermediate ?? resolvedDModel.map { $0 > 0 && $0 <= Int.max / 2 ? $0 * 2 : 0 }
         let resolvedLayout = archLayout ?? (clampedStages == 1 ? ["m4", "T12", "m4"] : ["m4", "m4", "T12", "m4", "m4"])
         let resolvedHeads = resolvedDModel.map { Swift.max(1, $0 / 64) }
         self.modelType = Self.modelType
@@ -164,7 +164,7 @@ public struct HNetConfiguration: Codable, Sendable, Equatable {
     }
 
     public func decoderLayout(at stage: Int) -> [HNetLayerSpec] {
-        guard stage >= 0, stage < stages else { return [] }
+        guard (1...2).contains(stages), stage >= 0, stage < stages else { return [] }
         let index = archLayout.count == 2 * stages + 1 ? (2 * stages - stage) : stage
         guard index >= 0, index < archLayout.count else { return [] }
         return (try? HNetLayerSpec.parse(archLayout[index])) ?? []
@@ -324,8 +324,8 @@ extension HNetConfiguration {
 
     private func validateScalarsAndLayout() throws(BasaltError) {
         for ratio in targetRatios {
-            guard ratio.isFinite, ratio > 1.0 else {
-                throw invalid("every target_ratio must be finite and > 1.0, got \(ratio)")
+            guard HNetRoutingCore.isSupportedRatio(ratio) else {
+                throw invalid("every target_ratio must exceed 1 and fit in Float, got \(ratio)")
             }
         }
         guard vocabSize > 0 else {

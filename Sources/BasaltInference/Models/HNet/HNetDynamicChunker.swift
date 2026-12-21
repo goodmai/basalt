@@ -165,12 +165,12 @@ public final class HNetRoutingModule: Module {
         meanProbability: MLXArray,
         targetRatio: Double
     ) -> MLXArray {
-        guard targetRatio.isFinite, targetRatio > 1.0 else {
+        guard HNetRoutingCore.isSupportedRatio(targetRatio) else {
             return MLXArray(Float(0.0))
         }
-        let n = Float(targetRatio)
-        let scale = n / (n - 1.0)
-        let termA = (n - 1.0) * boundaryFraction * meanProbability
+        let excess = targetRatio - 1
+        let scale = Float(targetRatio / excess)
+        let termA = Float(excess) * boundaryFraction * meanProbability
         let termB = (Float(1.0) - boundaryFraction) * (Float(1.0) - meanProbability)
         return scale * (termA + termB)
     }

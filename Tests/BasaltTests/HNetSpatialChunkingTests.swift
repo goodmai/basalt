@@ -247,7 +247,7 @@ struct HNetSpatialStageTrainingTests {
 
         let plan = try stage.selectionPlan(for: inputs)
         let vg = valueAndGrad(model: stage) { mod, arrs -> [MLXArray] in
-            let out = mod.forward(arrs[0], selectionPlan: plan)
+            let out = mod.forwardUnchecked(arrs[0], selectionPlan: plan, forceOriginBoundary: true)
             let task = mean(square(out.output.asType(.float32) - arrs[1].asType(.float32)))
             return [task + MLXArray(Float(config.ratioLossWeight)) * out.routing.ratioLoss]
         }
@@ -358,6 +358,9 @@ struct HNetSpatialStageTrainingTests {
             boundaryFraction: routing.boundaryFraction,
             axisLosses: routing.axisLosses
         )
+        #expect(throws: BasaltError.self) {
+            _ = try chunker.applyPlan(input, routing: badMaskRouting, plan: plan)
+        }
         #expect(throws: BasaltError.self) {
             _ = try dechunker(chunkOutputs: validChunkOutputs, chunked: chunked, routing: badMaskRouting, residual: input)
         }
