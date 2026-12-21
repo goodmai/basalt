@@ -347,14 +347,13 @@ struct OFTFusionBudgetAndCheckpointTests {
     }
 }
 
-@Suite("OFT orthogonal adapters: LabTrain, OnPolicyDistill, X-ray orthogonalityDefect, CLI, MCP, and bench (#363)", .serialized)
+@Suite("OFT orthogonal adapters: LabTrain, OnPolicyDistill, X-ray orthogonalityDefect, CLI, MCP, and bench (#363)", .serialized, TrainingScratch())
 struct OFTTrainingPipelineAndSurfaceTests {
     @Test("LabTrain with .oft(blockSize: 8, .cayley) lowers loss, saves 0700 OFT safetensors, applies and undoes cleanly")
     func labTrainEndToEndWithOFT() async throws {
         let engine = try await TinyModel.engine(.qwen3)
         let container = try #require(await engine.container)
-        let scratch = try LabTrainTests.scratch()
-        defer { try? FileManager.default.removeItem(at: scratch) }
+        let scratch = try TrainingScratch.make()
         let directory = scratch.appending(path: "oft-lab")
         var request = LabTrainTests.request(output: directory)
         request.layers = [1, 3]
@@ -386,8 +385,7 @@ struct OFTTrainingPipelineAndSurfaceTests {
 
     @Test("OnPolicyDistill with .oft(blockSize: 8, .cayley) lowers reverse KL to teacher and leaves base weights bit-identical")
     func onPolicyDistillWithOFT() async throws {
-        let directory = try DistillTests.scratch()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try TrainingScratch.make()
         let host = try OnPolicyDistillTests.teacherHost()
         let engine = try await TinyModel.engine(.qwen3)
         let container = try #require(await engine.container)

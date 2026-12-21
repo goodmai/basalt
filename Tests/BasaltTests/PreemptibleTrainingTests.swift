@@ -6,7 +6,7 @@ import Synchronization
 @testable import BasaltCore
 @testable import BasaltInference
 
-@Suite("Preemptible distillation: one model hold per optimizer step, requests served between steps, checkpoint and resume (#399 phase 2)", .serialized, .timeLimit(.minutes(1)))
+@Suite("Preemptible distillation: one model hold per optimizer step, requests served between steps, checkpoint and resume (#399 phase 2)", .serialized, .timeLimit(.minutes(1)), TrainingScratch())
 struct PreemptibleTrainingTests {
     static let train = (0 ..< 8).map { TrainingTask(prompt: "Name the colour number \($0).", answer: "The colour is blue, as in \($0 % 2 == 0 ? "sky" : "sea").") }
     static let heldOut = (8 ..< 10).map { TrainingTask(prompt: "Name the colour number \($0).", answer: "The colour is blue.") }
@@ -32,7 +32,7 @@ struct PreemptibleTrainingTests {
         let orchestrator = ModelOrchestratorActor(engine: engine, telemetry: TelemetryTracker())
         let container = try #require(await engine.container)
         let before = await DistillTests.baseWeights(container)
-        let request = Self.request(output: try DistillTests.scratch().appending(path: "adapter"), iterations: 8)
+        let request = Self.request(output: try TrainingScratch.make().appending(path: "adapter"), iterations: 8)
         let entered = Mutex(0)
         let gateAtFourth = Mutex<(queued: Int, inFlight: Int)?>(nil)
         let replies = Mutex<[Task<GenerationResponse, any Error>]>([])
@@ -72,7 +72,7 @@ struct PreemptibleTrainingTests {
     @Test("Resumed from its step-2 checkpoint, a run continues the loss curve of the same run left uninterrupted")
     func resumeContinuesTheCurve() async throws {
         let engine = try await TinyModel.engine(.qwen3)
-        let scratch = try DistillTests.scratch()
+        let scratch = try TrainingScratch.make()
         let (full, copy) = (scratch.appending(path: "full"), scratch.appending(path: "resumed"))
         let copied = Mutex(false)
         let snapshot = StepLease(enter: {
@@ -102,7 +102,7 @@ struct PreemptibleTrainingTests {
         let engine = try await TinyModel.engine(.qwen3)
         let container = try #require(await engine.container)
         let before = await DistillTests.baseWeights(container)
-        let output = try DistillTests.scratch().appending(path: "interrupted")
+        let output = try TrainingScratch.make().appending(path: "interrupted")
         let progress = AdapterCheckpoint.directory(in: output).appending(component: "progress.json")
         let cancelling = StepLease(enter: {
             if Self.savedStep(output) == 2 { withUnsafeCurrentTask { $0?.cancel() } }

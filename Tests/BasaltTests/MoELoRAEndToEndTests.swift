@@ -433,7 +433,7 @@ extension MoELoRACompositionAndDoRATests {
     }
 }
 
-@Suite("MoE-LoRA end-to-end serving, MCP overlay, training, and #546 converter parity (#1136, #228)", .serialized)
+@Suite("MoE-LoRA end-to-end serving, MCP overlay, training, and #546 converter parity (#1136, #228)", .serialized, TrainingScratch())
 struct MoELoRAServingAndConverterTests {
     @Test("composeMoELoRA -> loadAdapters -> useAdapter -> generateStream matches direct load and reverts bit-identically")
     func serveMoELoRAAndRevert() async throws {
@@ -485,8 +485,7 @@ struct MoELoRAServingAndConverterTests {
     func labTrainAndStageTwoDPOWithMoELoRA() async throws {
         let engine = try await TinyModel.engine(.qwen3)
         let container = try #require(await engine.container)
-        let scratch = try LabTrainTests.scratch()
-        defer { try? FileManager.default.removeItem(at: scratch) }
+        let scratch = try TrainingScratch.make()
         let sftDir = scratch.appending(path: "moe-sft")
         var request = LabTrainTests.request(output: sftDir)
         request.layers = [2, 3]
@@ -617,8 +616,7 @@ extension MoELoRAServingAndConverterTests {
 
     @Test("OnPolicyDistill with .moeLoRA lowers reverse KL to teacher, saves moe_lora, and leaves base weights bit-identical")
     func onPolicyDistillWithMoELoRA() async throws {
-        let directory = try DistillTests.scratch()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try TrainingScratch.make()
         let (engine, container, before, report) = try await withRandomState(MLXRandom.RandomState(seed: 42)) {
             let host = try OnPolicyDistillTests.teacherHost()
             let engine = try await TinyModel.engine(.qwen3)

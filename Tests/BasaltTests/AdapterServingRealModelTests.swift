@@ -5,7 +5,7 @@ import MLXLMCommon
 @testable import BasaltCore
 @testable import BasaltInference
 
-@Suite("Per-request LoRA adapters on real models: exactness across switches, switch latency, decode speed, resident memory (#179)", .serialized)
+@Suite("Per-request LoRA adapters on real models: exactness across switches, switch latency, decode speed, resident memory (#179)", .serialized, TrainingScratch())
 struct AdapterServingRealModelTests {
     static let environment = ProcessInfo.processInfo.environment
     static var modelPath: String? { environment["BASALT_E2E"] == "1" ? environment["BASALT_E2E_LORA_MODEL_PATH"] : nil }

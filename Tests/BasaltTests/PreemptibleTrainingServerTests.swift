@@ -7,7 +7,7 @@ import Synchronization
 @testable import BasaltInference
 @testable import BasaltServer
 
-@Suite("Preemptible distillation on the server: MCP routing, single flight, model-directory guard, resume hint, divergence and teacher failures (#399 phase 2)", .serialized, .timeLimit(.minutes(1)))
+@Suite("Preemptible distillation on the server: MCP routing, single flight, model-directory guard, resume hint, divergence and teacher failures (#399 phase 2)", .serialized, .timeLimit(.minutes(1)), TrainingScratch())
 struct PreemptibleTrainingServerTests {
     typealias Fixture = PreemptibleTrainingTests
 
@@ -20,8 +20,7 @@ struct PreemptibleTrainingServerTests {
         let gate = GenerationGate(maxConcurrent: 1, maxQueue: 0)
         let orchestrator = ModelOrchestratorActor(engine: try await TinyModel.engine(.qwen3), telemetry: TelemetryTracker(), gate: gate)
         let capturer = OutputCapturer()
-        let scratch = try DistillTests.scratch()
-        defer { try? FileManager.default.removeItem(at: scratch) }
+        let scratch = try TrainingScratch.make()
         let badPrompts = scratch.appending(path: "bad.jsonl")
         try Data("not-json\n".utf8).write(to: badPrompts)
         let server = MCPServer(orchestrator: orchestrator, harnessRoots: [scratch]) { capturer.capture($0) }
@@ -69,7 +68,7 @@ struct PreemptibleTrainingServerTests {
 
     @Test("The model-directory guard follows symlinks: an output under a link to the model, or the link itself, is inside")
     func symlinkGuard() throws {
-        let root = try DistillTests.scratch().resolvingSymlinksInPath()
+        let root = try TrainingScratch.make().resolvingSymlinksInPath()
         let model = root.appending(path: "model")
         try FileManager.default.createDirectory(at: model, withIntermediateDirectories: true)
         try Data("w".utf8).write(to: model.appending(component: "model.safetensors"))
@@ -83,7 +82,7 @@ struct PreemptibleTrainingServerTests {
 
     @Test("A failed run names its checkpoint and how to resume only when one exists, and only for runtime failures")
     func resumeHint() throws {
-        let adapter = try DistillTests.scratch().appending(path: "adapter")
+        let adapter = try TrainingScratch.make().appending(path: "adapter")
         let failure = BasaltError.inferenceError("distillation was cancelled; the model is unchanged")
         #expect(AdapterCheckpoint.withResumeHint(failure, in: adapter).localizedDescription == failure.localizedDescription)
         try FileManager.default.createDirectory(at: AdapterCheckpoint.directory(in: adapter), withIntermediateDirectories: true)
@@ -96,7 +95,7 @@ struct PreemptibleTrainingServerTests {
     @Test("A non-finite loss stops the run and discards the checkpoint, so a resume cannot replay the failing batch")
     func nonFiniteLossDiscardsTheCheckpoint() async throws {
         let engine = try await TinyModel.engine(.qwen3)
-        let output = try DistillTests.scratch().appending(path: "diverged")
+        let output = try TrainingScratch.make().appending(path: "diverged")
         var request = Fixture.request(output: output)
         request.learningRate = 1e35
         let message = await Self.failure { [request] in try await Fixture.run(engine, request) }
@@ -106,7 +105,7 @@ struct PreemptibleTrainingServerTests {
 
     @Test("A run that fails in the teacher phase leaves no output directory behind, so a rerun with the same output can reserve it")
     func teacherFailureLeavesNoDirectory() async throws {
-        let directory = try DistillTests.scratch()
+        let directory = try TrainingScratch.make()
         let host = StubURLProtocol.host { _, _ in (400, [:], Data("bad".utf8)) }
         let engine = try await TinyModel.engine(.qwen3)
         let output = directory.appending(path: "adapter")

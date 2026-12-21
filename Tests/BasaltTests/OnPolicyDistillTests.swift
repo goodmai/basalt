@@ -12,7 +12,7 @@ import Synchronization
 @testable import BasaltInference
 @testable import BasaltServer
 
-@Suite("on-policy distill: the student samples, a basalt teacher scores its tokens on /v1/score, per-token reverse KL under LoRA (#394)", .serialized)
+@Suite("on-policy distill: the student samples, a basalt teacher scores its tokens on /v1/score, per-token reverse KL under LoRA (#394)", .serialized, TrainingScratch())
 struct OnPolicyDistillTests {
     static let logprobTolerance: Float = 1e-4
     static let messages = [["role": "user", "content": "Name a colour."]]
@@ -52,8 +52,7 @@ struct OnPolicyDistillTests {
 
     @Test("OnPolicyRun.sample threads rolloutSeed into GenerateParameters so temperature-1 rollouts are bit-identical across runs and unaffected by global RNG (#752)")
     func seededRolloutSamplingIsBitIdentical() async throws {
-        let directory = try DistillTests.scratch()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try TrainingScratch.make()
         let host = try Self.teacherHost()
         let engine = try await TinyModel.engine(.qwen3)
         let request = try Self.onPolicy(host, prompts: 4, in: directory)
@@ -145,7 +144,7 @@ struct OnPolicyDistillTests {
 
     @Test("A 16-prompt on-policy run on a tiny model lowers the reverse KL to a different tiny teacher on the base student's held-out samples, sends the student's token ids to /v1/score, saves a loadable adapter and leaves the base weights bit-identical")
     func endToEnd() async throws {
-        let directory = try DistillTests.scratch()
+        let directory = try TrainingScratch.make()
         let (host, engine, container, before, request, report) = try await withRandomState(MLXRandom.RandomState(seed: 42)) {
             let host = try Self.teacherHost()
             let engine = try await TinyModel.engine(.qwen3)
@@ -171,7 +170,7 @@ struct OnPolicyDistillTests {
 
     @Test("A teacher with another tokenizer is refused before any training step, with an error that says so; nothing is written and the weights are unchanged")
     func tokenizerMismatch() async throws {
-        let directory = try DistillTests.scratch()
+        let directory = try TrainingScratch.make()
         let host = try Self.teacherHost(tokenizer: "0123456789abcdef")
         let engine = try await TinyModel.engine(.qwen3)
         let container = try #require(await engine.container)
@@ -195,7 +194,7 @@ struct OnPolicyDistillTests {
         for positions in [[outside], [short], [good, good]] {
             #expect(throws: BasaltError.self) { try MLXInferenceEngine.checked(ScoreReport(tokenizer: "t", promptTokens: 3, positions: positions), completion: 1, plan: plan) }
         }
-        let directory = try DistillTests.scratch()
+        let directory = try TrainingScratch.make()
         var request = try Self.onPolicy("unused.test", prompts: 4, in: directory)
         request.teacher.provider = .anthropic
         let engine = try await TinyModel.engine(.qwen3)

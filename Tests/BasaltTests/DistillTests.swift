@@ -7,15 +7,9 @@ import Synchronization
 @testable import BasaltCore
 @testable import BasaltInference
 
-@Suite("distill: a teacher behind an API answers, a LoRA learns its completions only, cached and budgeted (#393)", .serialized)
+@Suite("distill: a teacher behind an API answers, a LoRA learns its completions only, cached and budgeted (#393)", .serialized, TrainingScratch())
 struct DistillTests {
     static let canary = "sk-canary-0123456789abcdef"
-
-    static func scratch() throws -> URL {
-        let directory = FileManager.default.temporaryDirectory.appending(path: "distill-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        return directory
-    }
 
     static func openAI(_ text: String, finish: String = "stop") -> Data {
         Data(#"{"choices": [{"message": {"content": "\#(text)"}, "finish_reason": "\#(finish)"}], "usage": {"prompt_tokens": 10, "completion_tokens": 20}}"#.utf8)
@@ -141,7 +135,7 @@ struct DistillTests {
 
     @Test("A 20-prompt run on a tiny model lowers the held-out teacher NLL, leaves the base weights, saves a loadable adapter, caches every answer and never writes the key")
     func endToEnd() async throws {
-        let directory = try Self.scratch()
+        let directory = try TrainingScratch.make()
         let host = StubURLProtocol.host { _, body in
             let prompt = body.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }.flatMap { ($0["messages"] as? [[String: Any]])?.first?["content"] as? String } ?? ""
             return (200, [:], Self.openAI("The colour is blue, as in \(prompt.count % 3 == 0 ? "sky" : "sea")."))
@@ -173,7 +167,7 @@ struct DistillTests {
 
     @Test("At budgetUSD the run stops calling the teacher, keeps what it has, and says why")
     func budget() async throws {
-        let directory = try Self.scratch()
+        let directory = try TrainingScratch.make()
         let host = StubURLProtocol.host { _, _ in (200, [:], Self.openAI("blue")) }
         var request = Self.request(host, prompts: try Self.prompts(12, in: directory), output: directory.appending(path: "adapter"))
         (request.teacher.maxTokens, request.teacher.outputPricePerMillion, request.teacher.concurrency, request.budgetUSD) = (20, 50_000, 2, 4.5)
