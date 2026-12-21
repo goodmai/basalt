@@ -416,7 +416,7 @@ extension JournalScanner {
         return false
     }
     private static func isBareProcessWithoutEnv(_ ctx: ScanLineContext) -> Bool {
-        guard stripStringLiterals(ctx.trimmed).contains("Process()") else { return false }
+        guard ctx.trimmed.contains("Process"), stripStringLiterals(ctx.trimmed).firstMatch(of: #/(?:^|[^\w.])(?:Foundation\.)?Process\s*\(\s*\)/#) != nil else { return false }
         let after = ctx.lines[ctx.index ..< min(ctx.lines.count, ctx.index + 10)].joined(separator: " ")
         return !after.contains(".environment =")
     }
