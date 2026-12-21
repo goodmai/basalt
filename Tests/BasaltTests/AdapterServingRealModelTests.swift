@@ -20,7 +20,7 @@ struct AdapterServingRealModelTests {
         let blocks = await container.perform { ($0.model as? LoRAModel)?.loraLayers.count ?? 0 }
         var directories: [String: URL] = [:]
         for (name, seed) in [("a", UInt64(1)), ("b", UInt64(2))] {
-            let directory = FileManager.default.temporaryDirectory.appending(path: "basalt-lora-\(name)-\(UUID().uuidString)")
+            let directory = try TrainingScratch.make().appending(path: name)
             var request = TrainRequest(tasks: .arithmetic(count: 16, seed: seed), gate: GateRequest(heldOut: ["x"]))
             (request.layers, request.rank, request.iterations, request.learningRate) = (Array(max(0, blocks - 4) ..< blocks), 8, 30, 1e-4)
             let pairs = TrainingTask.arithmetic(count: 16, seed: seed)
@@ -50,8 +50,11 @@ struct AdapterServingRealModelTests {
           .enabled(if: modelPath != nil, "set BASALT_E2E=1 and BASALT_E2E_LORA_MODEL_PATH"))
     func servesAdapters() async throws {
         let path = try #require(Self.modelPath)
+        let log = try await ModelRunLog("adapter-serving", modelPath: path)
+        defer { log.releaseGPU() }
         let engine = MLXInferenceEngine(EngineConfiguration(promptCacheBytes: 0))
-        try await engine.load(modelPath: path)
+        defer { await withTaskCancellationShield { await engine.unload() } }
+        try await log.step("load") { try await engine.load(modelPath: path) }
         let container = try #require(await engine.container)
         let directories = try await Self.trained(container)
         let orchestrator = ModelOrchestratorActor(engine: engine, telemetry: TelemetryTracker())
@@ -79,18 +82,22 @@ struct AdapterServingRealModelTests {
         let weights = try LoRAContainer.from(directory: try #require(directories["a"]))
         try await container.perform { context in try weights.fuse(with: context.model) }
         let fused = try await engine.generate(request: greedy(Self.prompt, key: nil, maxTokens: 256)).tokensPerSecond
-        print("[#179] \(path): switch median \(Self.percentile(latencies, 0.5)), p90 \(Self.percentile(latencies, 0.9)) over \(Self.switches); decode tok/s base \(plain), unfused \(unfused), fused \(fused) (\(unfused / fused)×); adapters resident +\(resident >> 20) MB")
+        log.record("switch", "median \(Self.percentile(latencies, 0.5)), p90 \(Self.percentile(latencies, 0.9)) over \(Self.switches); decode tok/s base \(plain), unfused \(unfused), fused \(fused) (\(unfused / fused)×); adapters resident +\(resident >> 20) MB")
         #expect(unfused >= 0.9 * fused)
     }
 
     @Test("An adapter whose tensors fit no layer of the base (an LLM-named adapter on Gemma 4 through MLXVLM) is refused at startup, naming the tensor",
           .enabled(if: refusedModelPath != nil, "set BASALT_E2E=1 and BASALT_E2E_LORA_REFUSED_MODEL_PATH"))
     func refusesMismatchedAdapter() async throws {
+        let path = try #require(Self.refusedModelPath)
+        let log = try await ModelRunLog("adapter-serving", modelPath: path)
+        defer { log.releaseGPU() }
         let engine = MLXInferenceEngine(EngineConfiguration(promptCacheBytes: 0))
-        try await engine.load(modelPath: try #require(Self.refusedModelPath))
+        defer { await withTaskCancellationShield { await engine.unload() } }
+        try await log.step("load") { try await engine.load(modelPath: path) }
         let directory = try LabGateTests.adapterDirectory(rank: 2, storedRank: 2)
         let refusal = await #expect(throws: BasaltError.self) { try await engine.loadAdapters(["a": directory]) }
-        print("[#179] refused: \(refusal?.localizedDescription ?? "nothing")")
+        log.record("refused", "\(refusal?.localizedDescription ?? "nothing")")
         #expect(refusal?.localizedDescription.contains("belongs to no linear layer of this model") == true)
         #expect(await engine.adapterNames.isEmpty)
     }
