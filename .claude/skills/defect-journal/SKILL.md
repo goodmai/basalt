@@ -598,6 +598,45 @@ Use the row for the code being changed. For the MLX paths, compare a real checkp
 | DJ-1 | #1650 | Compare deployed affine quantization with the training forward pass for 2, 3, 4, 5, 6 and 8 bits across all supported groups and real dtypes. Check the straight-through gradient separately in `QATGridParityTests`. |
 | DJ-24 | #1651 | Check rank, dtype, packing, group and solver budgets before MLX. With two experts at different amplitudes, compare both NVFP4 scale conventions with independent slice packs in `QuantAlignedAdmissionTests`. |
 | DJ-13 | #1656 | Warm the compiled path before replacing leaf, probe or backing modules. Check that the old trace is invalidated and no-op calls retain the trace. Run `ModuleSwapTraceTests` for the fused norm and audit other installers separately. |
+| DJ-15 | #1663 | Keep JSON integer zero and one distinct from booleans. Reject lossy signed conversions before using dimensions. Run `ExactJSONNumberTests`. |
+| DJ-6 | #1669 | Recheck model, cap and reserve generation after suspension. Finish an older request after a newer one and after unloading. Run `ElasticReserveTransitionTests`. |
+| DJ-24 | #1670 | Compute the remaining cache budget after all prior reservations. Check bounded sums, scale factors and segment alignment against widened arithmetic. Run `MemoryBudgetBoundaryTests`. |
+| DJ-24 | #1678 | Validate paired game counts and positive ply limits before file access. Compare opening ranks with widened arithmetic. Run `DraughtsH2H1358Tests`. |
+| DJ-4 | #1667 | Verify the environment reader inventory when consolidating configuration reads. Test both additions and obsolete allowances. Run `OSSGovernanceGates1332Tests`. |
+| DJ-4 | #1597 | Inspect bundled translations, enabled state, contrast and clipping in the actual native views for both languages and both themes. Check destructive icons independently from ordinary toolbar symbols. Run `Wave17StudioVisualTests`. |
+| DJ-6 | #1597 | Keep only acknowledged edits in undo history. Test concurrent intents, stale replies and a failed acknowledgement. Run `ProWorkstation1597Tests`. |
+| DJ-28 | #1612 | Bind selectors to the serving session and account. Replace the server with one reusing IDs, expire authorization and block delayed responses. Run `BenchmarkHistoryRouteTests`. |
+| DJ-29 | #1612 | Present only the observed workload and serving identity as measured. Withhold comparisons for missing or incompatible data. Check signed deltas and percentage points. Run `BasaltAppBenchmarkHistoryTests`. |
+| DJ-30 | #1668 | Inject deterministic VM samples per training request for numerical parity. Separately force a swap abort and verify rollback. Keep the system sampler in production. Run `FullRankMergeAndOverlayTests`. |
+| DJ-29 | #1668 | Tie each diagnostic to the completed training step. Exercise accumulation, resumed steps and rollback with separately identifiable counters. Run `FullRankBatchTelemetryTests`. |
+| DJ-27 | #1490 | Check shard identity on a retained expert hit and a reopen. Fail the complete selection if any component changed. Run `NemoChonkExpertStreamTests`. |
+| DJ-25 | #1490 | Compare each ordered route to independent reads including duplicates, layer changes and eviction. Separate logical bytes and latency. Run `NemoChonkModelTests`. |
+| DJ-29 | #1664 | Compare adapter throughput with equal prompt and token counts after warmup. Verify the active adapter on every switch, then recheck the base. Run `AdapterServingRealModelTests`. |
+| DJ-27 | #1665 | Pair replay telemetry with a unique run. Verify loaded identity and snapshot. Preserve preexisting outputs and roll back only owned files on failure. Run `ToolReplayEvidenceTests`. |
+| DJ-26 | #1665 | Fail a requested model gate when the actual serving loader rejects a checkpoint or its required assistant. Assert work ran. Run `ClusteredHeadAdmissionTests`. |
+| DJ-29 | #1666 | Check corpus license at a pinned source revision and propagate validation exclusions across dependencies. Test aliases and unknown repositories. Run `FrontierMathLeanCorpusSplitAndCLITests`. |
+| DJ-29 | #1358 | Require evidence of fair paired openings before promotion. Reject duplicate tiers regardless of order. Run `DraughtsSPRTLadder1358Tests`. |
+| DJ-25 | #1367 | Stage each expert fold. If a later layer fails, compare every original weight and routing field after rollback. Run `SolverBTXUpcycling1367Tests`. |
+| DJ-25 | #1420 | Include proposed write length in the rotating cache rollback decision. Compare branch rejection and continued decoding before and after wrap. Run `HybridDynamicTreeSpecTests`. |
+| DJ-29 | #1421 | Count only visible tokens in reported acceptance after EOS. Keep raw attempted work separate and verify the serving path before claiming activation. Run `PHOTONSpeculativeStack1420Tests`. |
+| DJ-24 | #1658 | Bound the expanded attention mask before allocation and validate span lengths, endpoints and ordering even through direct constructors. Run `SpecializerCoreTests`. |
+| DJ-27 | #1658 | Bind tokenizer inputs to the pinned snapshot or its own blob directory. Test size limits with unrelated metadata below the cap. Run `SpecializerHardeningTests`. |
+| DJ-29 | #1658 | Keep held-out documents distinct after normalization and segmentation. Require evidence for each reported gate. Run `SpecializerCoreTests`. |
+| DJ-4 | #1597 | Compute free canvas positions for edges and nodes together. Check sparse deletions, additions, nonfinite coordinates and the minimum panel width. Run `ComposeCanvasLayoutTests`. |
+| DJ-23 | #1597 | Await the actual store effects on success and failure. A fixed number of Task.yield calls cannot prove that the state has settled. Run `DistillationAndComposeStudio1597Tests`. |
+| DJ-25 | #1670 | Probe the rendered prefix after control-token handling. Compare hit with hit and miss with miss across eviction. Measure same-shape greedy agreement and independently bound full-prefill KL. Run `PromptCacheRealModelParityTests`. |
+| DJ-27 | #1665 | Keep account and directory names out of local run labels. Test the default initializer path and explicit replay identity with invalid revisions alongside a pinned hub snapshot. Run `ToolReplayEvidenceTests`. |
+| DJ-6 | #1681 | Detach an old in-flight render on invalidation. An earlier completion must never clear a newer task. Assert that the first post-reset call misses and the next coalesces. Run `WaveH8AuditRegressionTests`. |
+| DJ-23 | #1681 | Use buffered signals or one actor to register and release a waiting task. Check both orders around invalidation without a gap between observing and registering. Run `WaveH8AuditRegressionTests`. |
+| DJ-23 | #474 | Save the actual parallel snapshots separately from the references. Replay the same binary in isolation, check shared application state and keep thresholds unchanged during triage. Run `AppVisualSnapshotTests`. |
+| DJ-30 | #698 | Activate the same training suffix as the optimizer before differentiating MACaQ. Check each scale and bias gradient and restore inference mode. Run `PVContinuousUnfreezeTests`. |
+| DJ-6 | #1658 | Check the scoped lifetime of the validation adapter through rollback and the expiration of an independent public overlay. Run `SpecializerTinyModelE2ETests`. |
+| DJ-29 | #1658 | Verify seeded initialization with stable layer ordering in fresh processes. Compare every adapter tensor and the held-out decision. Run `CorpusAdapterSeedTests`. |
+| DJ-24 | #1592 | Check H-Net dimensions, nested head counts, zero-width disabled MLPs and null defaults in both importers. Run `HNetLayoutAdmissionTests`. |
+| DJ-1 | #1618 | Distinguish standard affine weights from learned codebooks, custom projections and unsupported scales before drawing a weight map. Run `ScultaMetalTests`. |
+| DJ-4 | #1618 | Test relative model paths in direct and Compose commands with an overlapping cache entry. Run `ScultaTests`. |
+| DJ-4 | #1619 | Make an attachment-only follow-up after an empty reply and keep the model ID given only in the first stream frame. Run `ScultaChatTests`. |
+| DJ-6 | #1619 | Reject camera key repeat after resetting the view, losing focus or releasing Option until the next key press. Run `ScultaPreviewTests`. |
 
 ## 4. Checklists by Stage
 

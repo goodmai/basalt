@@ -33,11 +33,11 @@ struct PVContinuousUnfreezeTests {
         let tokens = MLXArray((0 ..< 16).map { Int32(($0 * 7 + 3) % 200) })[.newAxis]
         let step = valueAndGrad(model: root) { _, arrays in [model(arrays[0], cache: nil).asType(.float32).square().mean()] }
         let (_, grads) = step(root, [tokens])
-        let flat = grads.flattened()
-        return Dictionary(uniqueKeysWithValues: suffixes.map { suffix in
-            let norm = flat.filter { $0.0.hasSuffix(suffix) }.reduce(Float.zero) { $0 + abs($1.1).sum().item(Float.self) }
-            return (suffix, norm)
-        })
+        let flat = grads.flattened().filter { key, _ in suffixes.contains { key.hasSuffix($0) } }
+        for suffix in suffixes {
+            #expect(flat.contains { $0.0.hasSuffix(suffix) }, "Missing gradient for \(suffix)")
+        }
+        return Dictionary(flat.map { ($0.0, abs($0.1).sum().item(Float.self)) }, uniquingKeysWith: { first, _ in first })
     }
 
     @Test("Affine QuantizedLinear: scales and biases are trainable, the packed weight is not, and their gradients are non-zero")

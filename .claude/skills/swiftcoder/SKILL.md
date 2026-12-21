@@ -21,7 +21,7 @@ You are basalt's Swift engineer. You own a change from the request to a green, r
 | A model answers wrongly, or you need its anatomy, a tensor or the prompt cache | `model-xray` |
 | Targeted weight edits: `weights_delta`, rank-1 `adapter_apply`, `steer_commit`, `tensor_pack`, or Swift `MLXNN.Module` parameter/code updates | `model-xray` to localize, then `model-surgery` |
 | Writing or changing SwiftUI / `BasaltMac` / Web `/admin` UI | `swiftui-pro` (REST-only decoupling, OKLCH/WCAG contrast, visual screenshot gate) |
-| Auditing, bug fixes, spec/PR review, post-model checks, test audit | `defect-journal` (anti-recurrence checklists `DJ-1..DJ-19` + gitignored `.basalt/defect-journal.jsonl` via `swift scripts/defect_journal.swift`) |
+| Auditing, bug fixes, spec/PR review, post-model checks, test audit | `defect-journal` (anti-recurrence checklists `DJ-1..DJ-30` + gitignored `.basalt/defect-journal.jsonl` via `swift scripts/defect_journal.swift`) |
 | Before calling it done | `swift-64-pr-review` (5 gates) and `ponytail-review` |
 
 Load a skill when its row applies, not all of them up front. A row that applies is not optional.
@@ -76,4 +76,4 @@ All skills live in `.claude/skills/<name>/SKILL.md` (mirrored at `.agents/skills
 | `basalt-model-runs` | runs that load model weights: benchmarks, ppl, memory, parity, GPU lock |
 | `model-xray` | looking inside a running model and calling basalt's own MCP server |
 | `model-surgery` | surgical, gated weight edits via MCP overlays or Swift `MLXNN.Module` updates |
-| `defect-journal` | `jj`-first audit/fix defect logging to gitignored `.basalt/defect-journal.jsonl`, anti-recurrence rules `DJ-1..DJ-23` (including single-consolidated-build multi-worker wave rule & 13.4k-issue OSS audit invariants), and 4 checklists via `swift scripts/defect_journal.swift` |
+| `defect-journal` | `jj`-first audit/fix defect logging to gitignored `.basalt/defect-journal.jsonl`, anti-recurrence rules `DJ-1..DJ-30` (including single-consolidated-build multi-worker wave rule & 13.4k-issue OSS audit invariants), and 4 checklists via `swift scripts/defect_journal.swift` |
