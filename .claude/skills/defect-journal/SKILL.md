@@ -580,6 +580,25 @@ The scanner recognizes selected cache stubs, forced initialization and casts, pr
 | DJ-29 | #1626, #1627 | `ClusteredArgMaxTests`, `ToolReplayTests` |
 | DJ-30 | #1628, #1632 | `TrainingScratchTests`, `KVCoDesignAuditRegressionTests`, `GaussianVAETests` |
 
+### Regression controls for implementation and review
+
+Use the row for the code being changed. For the MLX paths, compare a real checkpoint when changing runtime behavior. Record the reference, precision and input shape. The scanner can flag a suspicious call. The tests below check the actual behavior.
+
+| Rule | Issue | Control and Swift suite |
+| --- | --- | --- |
+| DJ-16 | #1643 | Open and create locks with `O_NONBLOCK` and `O_CLOEXEC`. Check the regular-file type. Retain the owning `PosixFileDescriptor` through the final access, including cancellation and throwing paths. Run `RegularInputAdmissionTests`. |
+| DJ-3 | #1644 | Apply the read limit to the opened file and check identity, bytes read and modification times after reading. Cover snapshot symlinks, disappearing shards and truncated samples with `OpenedFileIdentityTests`. |
+| DJ-15 | #1645 | Return a structured HTTP 500 response if successful SplitServe output cannot be encoded. Exercise a nonfinite value through the router in `SplitServeResponseTests`. |
+| DJ-29 | #1646 | Check full logits against stock MLX on multi-row prefill and one-row decode using fresh caches. Isolate projection grouping, sigmoid rounding and direct division. Run `DeepseekV3NumericsTests` and `MLAAdmissionModelTests` on a packed checkpoint. |
+| DJ-9 | #1647 | Drain captured stdout before waiting, even after reaching the storage cap. Drain or redirect stderr independently. Send more output than a pipe holds in `UtilityOutputTests`. |
+| DJ-14 | #1647 | Pass only the environment a helper needs. Run `UtilityOutputTests` with a synthetic variable and ensure it stays in the parent. |
+| DJ-1 | #1648 | After unfreezing, restore packed exclusions for Quantized, NF4Linear and NF4SwitchLinear. Confirm a dense neighbour stays trainable in `AdapterFreezeTests`. |
+| DJ-15 | #1649 | Validate every message and its owner before mutation. Reject a late encoding error, save an unrelated chat and reopen the first record in `ConversationWriteTests`. |
+| DJ-4 | #1649 | Keep unsaved edits available on failure. Retry only the affected chat. Check stale completions and render the retry action and first message together at narrow widths with the built app's English and Russian strings in both themes. Run `ConversationSaveFeedbackTests`. |
+| DJ-1 | #1650 | Compare deployed affine quantization with the training forward pass for 2, 3, 4, 5, 6 and 8 bits across all supported groups and real dtypes. Check the straight-through gradient separately in `QATGridParityTests`. |
+| DJ-24 | #1651 | Check rank, dtype, packing, group and solver budgets before MLX. With two experts at different amplitudes, compare both NVFP4 scale conventions with independent slice packs in `QuantAlignedAdmissionTests`. |
+| DJ-13 | #1656 | Warm the compiled path before replacing leaf, probe or backing modules. Check that the old trace is invalidated and no-op calls retain the trace. Run `ModuleSwapTraceTests` for the fused norm and audit other installers separately. |
+
 ## 4. Checklists by Stage
 
 Run `swift scripts/defect_journal.swift checklist --stage <stage>` to print or emit JSON for any stage below.
