@@ -275,9 +275,9 @@ extension MLXInferenceEngine {
     ) throws(BasaltError) {
         let keys = parameters.keys ?? []
         let isPlainLoRA = fineTuneType == .lora
-        for index in indices where blocks.indices.contains(index) {
+        for index in indices.sorted() where blocks.indices.contains(index) {
             var update: [(String, Module)] = []
-            for (key, module) in blocks[index].namedModules() {
+            for (key, module) in blocks[index].namedModules().sorted(by: { $0.0 < $1.0 }) {
                 guard keys.contains(key), let linear = module as? Linear,
                       isPlainLoRA ? restorableForLoRA(linear) : restorable(linear) else { continue }
                 let replacement: Module = switch fineTuneType {

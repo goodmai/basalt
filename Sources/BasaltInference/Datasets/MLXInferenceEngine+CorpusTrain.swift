@@ -211,7 +211,7 @@ enum CorpusAdapterRunner {
         method: AdapterMethod,
         optimizer: TrainingOptimizer
     ) -> AdapterState {
-        var state = AdapterState(optimizer: optimizer)
+        var state = AdapterState(optimizer: optimizer, initializationSeed: request.corpus.seed)
         if let sparse = method.sparseConfig, sparse.kind == .fishmask {
             state.calibrationBatches = trainRows.prefix(sparse.calibrationSamples).map {
                 MLXArray($0.tokens).reshaped([1, $0.tokens.count])

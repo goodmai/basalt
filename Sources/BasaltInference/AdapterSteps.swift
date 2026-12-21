@@ -16,6 +16,7 @@ struct AdapterState {
     var calibrationBatches: [MLXArray] = []
     var sparseMasks: [String: (rows: MLXArray, cols: MLXArray)] = [:]
     var referenceSnapshot: GRPOReferenceSnapshot? = nil
+    var initializationSeed: UInt64?
 }
 
 struct SpectralStepConfig: Sendable {
@@ -130,7 +131,15 @@ struct AdapterSteps: Sendable {
 
     func withAdapter<R>(_ state: inout AdapterState, context: ModelContext, _ body: (ModelContext, TrainingOptimizer, ConfiguredAdapter) throws -> R) throws -> R {
         let keys = QKClipController.targetKeysIfNeeded(for: context.model, usesQKClip: state.optimizer.usesQKClip)
-        let configuration = try resolveConfiguration(&state, context: context, keys: keys)
+        let configuration: ConfiguredAdapter
+        switch (method, state.initializationSeed) {
+        case (.lora, let seed?), (.dora, let seed?):
+            configuration = try withRandomState(MLXRandom.RandomState(seed: seed)) {
+                try resolveConfiguration(&state, context: context, keys: keys)
+            }
+        default:
+            configuration = try resolveConfiguration(&state, context: context, keys: keys)
+        }
         var qkRestore: QKClipTrainableRestore?
         defer {
             qkRestore?.restore()
