@@ -165,7 +165,22 @@ struct ConversationDetail: View {
     var body: some View {
         Group {
             if let activeStore {
-                ChatView(store: activeStore, model: model, voice: model.voice, mode: mode)
+                VStack(spacing: 0) {
+                    if model.unsavedChats.contains(id) {
+                        HStack {
+                            Label("Changes to this chat could not be saved.", systemImage: "exclamationmark.triangle")
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer()
+                            Button("Retry") {
+                                Task { await model.persist(activeStore.state.conversation) }
+                            }
+                            .fixedSize()
+                        }
+                        .padding()
+                        .background(.regularMaterial)
+                    }
+                    ChatView(store: activeStore, model: model, voice: model.voice, mode: mode)
+                }
             } else {
                 ProgressView().accessibilityLabel("Loading the conversation")
             }

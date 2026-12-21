@@ -68,6 +68,7 @@
 "Restart Engine" = "Перезапустить движок";
 "Restart the Engine with This" = "Перезапустить движок с этими настройками";
 "Restarting (attempt %lld)" = "Перезапуск (попытка %lld)";
+"Changes to this chat could not be saved." = "Не удалось сохранить изменения в чате.";
 "Retry" = "Повторить";
 "Run" = "Запускать";
 "Save System Prompt" = "Сохранить системный промпт";

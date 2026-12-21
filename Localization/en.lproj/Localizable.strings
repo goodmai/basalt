@@ -68,6 +68,7 @@
 "Restart Engine" = "Restart Engine";
 "Restart the Engine with This" = "Restart the Engine with This";
 "Restarting (attempt %lld)" = "Restarting (attempt %lld)";
+"Changes to this chat could not be saved." = "Changes to this chat could not be saved.";
 "Retry" = "Retry";
 "Run" = "Run";
 "Save System Prompt" = "Save System Prompt";

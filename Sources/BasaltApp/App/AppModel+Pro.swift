@@ -103,7 +103,6 @@ extension AppModel {
         chats[snapshot.id] = store
         selection = snapshot.id
         askTalkViewModel.close()
-        try? await repository.save(snapshot)
-        await reload()
+        await persist(snapshot)
     }
 }
