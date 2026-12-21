@@ -130,7 +130,7 @@ private struct HNetSnapshotLayout {
     private func matches(_ tensor: MLXArray?, _ shape: [Int]?) -> Bool {
         guard let shape else { return tensor == nil }
         guard let tensor else { return false }
-        return tensor.dtype.isFloatingPoint && tensor.shape == shape
+        return [DType.float16, .bfloat16, .float32].contains(tensor.dtype) && tensor.shape == shape
     }
 }
 

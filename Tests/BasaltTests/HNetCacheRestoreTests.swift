@@ -64,6 +64,7 @@ struct HNetCacheRestoreTests {
             modifying(saved) { $0.lastRoutingKey = MLXArray.zeros([2, 1, 16]) },
             modifying(saved) { $0.lastSelectedMainOutput = MLXArray.zeros([1, 16]) },
             modifying(saved) { $0.lastEMAState = MLXArray.zeros([1, 1, 16], dtype: .int32) },
+            modifying(saved) { $0.lastEMAState = MLXArray.zeros([1, 1, 16], dtype: .complex64) },
             modifying(saved) { $0.lastEMAState = nil }
         ]
         for (index, candidate) in candidates.enumerated() {
