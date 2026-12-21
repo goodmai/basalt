@@ -118,20 +118,25 @@ public enum T5RelativePositionCore: Sendable {
         maxDistance: Int = 128
     ) -> [Int32] {
         guard queryLength > 0, keyLength > 0 else { return [] }
+        let minRelative = -(queryOffset + queryLength - 1)
+        let distinctCount = queryLength + keyLength - 1
+        var lookup = [Int32](repeating: 0, count: distinctCount)
+        for idx in 0 ..< distinctCount {
+            lookup[idx] = Int32(
+                bucketIndex(
+                    relativePosition: minRelative + idx,
+                    bidirectional: bidirectional,
+                    numBuckets: numBuckets,
+                    maxDistance: maxDistance
+                )
+            )
+        }
         var grid = [Int32](repeating: 0, count: queryLength * keyLength)
         for queryIdx in 0 ..< queryLength {
-            let queryPos = queryOffset + queryIdx
             let rowStart = queryIdx * keyLength
+            let baseOffset = queryLength - 1 - queryIdx
             for keyIdx in 0 ..< keyLength {
-                let relativePosition = keyIdx - queryPos
-                grid[rowStart + keyIdx] = Int32(
-                    bucketIndex(
-                        relativePosition: relativePosition,
-                        bidirectional: bidirectional,
-                        numBuckets: numBuckets,
-                        maxDistance: maxDistance
-                    )
-                )
+                grid[rowStart + keyIdx] = lookup[baseOffset + keyIdx]
             }
         }
         return grid

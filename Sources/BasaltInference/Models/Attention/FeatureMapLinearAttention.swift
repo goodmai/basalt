@@ -71,21 +71,7 @@ extension FeatureMapLinearAttention {
     }
 
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let batch = x.dim(0)
-        let seqLen = x.dim(1)
-        let (q, k, v) = projectSequence(x, batch: batch, seqLen: seqLen)
-        let phiQ = applyFeatureMap(q)
-        let phiK = applyFeatureMap(k)
-        let v32 = v.dtype == .float32 ? v : v.asType(.float32)
-        let kv = phiK.expandedDimensions(axis: -1) * v32.expandedDimensions(axis: -2)
-        let kvCumSum = cumsum(kv, axis: 2)
-        let kCumSum = cumsum(phiK, axis: 2)
-        let numerator = matmul(phiQ.expandedDimensions(axis: -2), kvCumSum).squeezed(axis: -2)
-        let denominator = (phiQ * kCumSum).sum(axis: -1, keepDims: true) + config.eps
-        let context = (numerator / denominator)
-            .transposed(0, 2, 1, 3)
-            .reshaped(batch, seqLen, config.hiddenSize)
-        return oProj(context.asType(x.dtype))
+        stepMultiToken(x, state: nil).output
     }
 
     public func step(
