@@ -266,26 +266,32 @@ public final class MatryoshkaAttention: Module {
         let qOut = slice.heads * headDim
         let kvOut = slice.kvHeads * headDim
         let mask = createAttentionMask(h: x, cache: cache)
-        let offset = cache?.offset ?? 0
-        let q = rope(
-            MatryoshkaDynamicSlicer.applyLinear(wq, input: x, inWidth: slice.width, outWidth: qOut)
+        let offset = cache?.ropeOffset
+        let q = applyRotaryPosition(
+            rope,
+            to: MatryoshkaDynamicSlicer.applyLinear(wq, input: x, inWidth: slice.width, outWidth: qOut)
                 .reshaped(batch, length, slice.heads, headDim)
                 .transposed(0, 2, 1, 3),
             offset: offset
         )
-        var k = rope(
-            MatryoshkaDynamicSlicer.applyLinear(wk, input: x, inWidth: slice.width, outWidth: kvOut)
+        let k = applyRotaryPosition(
+            rope,
+            to: MatryoshkaDynamicSlicer.applyLinear(wk, input: x, inWidth: slice.width, outWidth: kvOut)
                 .reshaped(batch, length, slice.kvHeads, headDim)
                 .transposed(0, 2, 1, 3),
             offset: offset
         )
-        var v = MatryoshkaDynamicSlicer.applyLinear(wv, input: x, inWidth: slice.width, outWidth: kvOut)
+        let v = MatryoshkaDynamicSlicer.applyLinear(wv, input: x, inWidth: slice.width, outWidth: kvOut)
             .reshaped(batch, length, slice.kvHeads, headDim)
             .transposed(0, 2, 1, 3)
-        if let cache {
-            (k, v) = cache.update(keys: k, values: v)
-        }
-        let attended = MLXFast.scaledDotProductAttention(queries: q, keys: k, values: v, scale: scale, mask: mask)
+        let attended = attentionWithCacheUpdate(
+            queries: q,
+            keys: k,
+            values: v,
+            cache: cache,
+            scale: scale,
+            mask: mask
+        )
         let merged = attended.transposed(0, 2, 1, 3).reshaped(batch, length, qOut)
         return MatryoshkaDynamicSlicer.applyLinear(wo, input: merged, inWidth: qOut, outWidth: slice.width)
     }
