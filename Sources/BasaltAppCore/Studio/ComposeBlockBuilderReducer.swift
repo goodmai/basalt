@@ -39,6 +39,13 @@ public struct ComposeBlockBuilderState: Sendable, Equatable {
     public var canAccessStudio: Bool { mode.policy.allows(.studio) }
     public var canEditRawYAML: Bool { mode.policy.allows(.rawCompose) }
 
+    public func canConnect(from: String, to: String) -> Bool {
+        from != to && !to.isEmpty
+            && graph.nodes.contains { $0.id == from }
+            && graph.nodes.contains { $0.id == to }
+            && !graph.edges.contains { $0.from == from && $0.to == to }
+    }
+
     public init(
         mode: UIExperienceMode = .advanced,
         selectedTab: StudioPanelTab = .distillation,
@@ -382,6 +389,7 @@ private extension ComposeBlockBuilderReducer {
                 state.selectedNodeID = state.graph.nodes.first?.id
             }
         case .addEdge(let edge):
+            guard state.canConnect(from: edge.from, to: edge.to) else { return [] }
             state.graph.edges.append(edge)
         case .removeEdge(let id):
             state.graph.edges.removeAll { $0.id == id }

@@ -343,7 +343,7 @@ struct RawComposeEditorSectionView: View {
                     store.send(.revertCompose)
                 }
                 .buttonStyle(WorkspaceActionStyle())
-                .disabled(!diff.hasChanges)
+                .disabled(!store.state.compose.isDirty)
                 Button(LocalizedStringKey("Apply YAML")) {
                     store.send(.applyCompose)
                 }

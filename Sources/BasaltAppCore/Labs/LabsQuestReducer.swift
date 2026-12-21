@@ -86,6 +86,7 @@ public enum LabsQuestReducer {
         switch action {
         case .setMode(let mode):
             state.mode = mode
+            if state.isLabsEnabled { state.graduatedPayload = nil }
             state.problemKey = nil
             return []
         case .clearProblem:

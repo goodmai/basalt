@@ -481,6 +481,26 @@ extension DistillationAndComposeStudio1597Tests {
 @Suite("Compose canvas placement (#1597)")
 struct ComposeCanvasLayoutTests {
     @Test
+    func staleTargetsCannotMutateTheGraph() {
+        var state = ComposeBlockBuilderState(mode: .pro)
+        let original = state.graph
+        for edge in [
+            ComposeBlockEdge(from: "final_out", to: "final_out"),
+            ComposeBlockEdge(from: "final_out", to: "deleted"),
+            ComposeBlockEdge(from: "deleted", to: "rag_lookup"),
+            ComposeBlockEdge(from: "rag_lookup", to: "primary_llm"),
+        ] {
+            #expect(!state.canConnect(from: edge.from, to: edge.to))
+            _ = ComposeBlockBuilderReducer.reduce(&state, .addEdge(edge))
+            #expect(state.graph == original)
+        }
+        let fresh = ComposeBlockEdge(from: "rag_lookup", to: "final_out")
+        _ = ComposeBlockBuilderReducer.reduce(&state, .addEdge(fresh))
+        #expect(state.graph.edges.last == fresh)
+        #expect(!state.canConnect(from: fresh.from, to: fresh.to))
+    }
+
+    @Test
     func rowsGrowAndReuseDeletedSlots() throws {
         var nodes = ComposeBlockGraph.starterTemplate.nodes
         for n in 4..<17 {

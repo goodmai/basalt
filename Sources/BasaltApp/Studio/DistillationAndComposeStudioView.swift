@@ -321,6 +321,8 @@ struct ComposeBlockCanvasPanelView: View {
                 yamlPreviewCard(state)
             }
         }
+        .onChange(of: state.selectedNodeID) { connectTargetID = "" }
+        .onChange(of: state.graph.nodes.map(\.id)) { connectTargetID = "" }
     }
 
     private func toolbar(_ state: ComposeBlockBuilderState) -> some View {
@@ -490,25 +492,27 @@ private struct ComposeBlockInspectorCard: View {
     }
 
     private func connectionRow(node: ComposeBlockNode, nodes: [ComposeBlockNode]) -> some View {
-        HStack(spacing: 8) {
-            Picker(LocalizedStringKey("studio.compose.connect_to"), selection: $connectTargetID) {
+        let valid = store.state.canConnect(from: node.id, to: connectTargetID)
+        let selection = Binding(get: { valid ? connectTargetID : "" }, set: { connectTargetID = $0 })
+        return HStack(spacing: 8) {
+            Picker(LocalizedStringKey("studio.compose.connect_to"), selection: selection) {
                 Text(LocalizedStringKey("studio.compose.select_target")).tag("")
                 ForEach(nodes.filter { $0.id != node.id }) { target in
                     Text(verbatim: target.id).tag(target.id)
                 }
             }
             .workspaceMenu(
-                "studio.compose.connect_to", value: connectTargetID.isEmpty ? Text("studio.compose.select_target") : Text(verbatim: connectTargetID)
+                "studio.compose.connect_to", value: !valid ? Text("studio.compose.select_target") : Text(verbatim: connectTargetID)
             )
             Button(LocalizedStringKey("studio.compose.connect")) {
-                guard !connectTargetID.isEmpty else { return }
+                guard store.state.selectedNodeID == node.id, store.state.canConnect(from: node.id, to: connectTargetID) else { return }
                 store.send(.addEdge(ComposeBlockEdge(from: node.id, to: connectTargetID)))
                 connectTargetID = ""
             }
-            .disabled(connectTargetID.isEmpty)
+            .disabled(!valid)
             .buttonStyle(WorkspaceActionStyle())
             Button(role: .destructive) {
-                if connectTargetID == node.id { connectTargetID = "" }
+                connectTargetID = ""
                 store.send(.removeNode(id: node.id))
             } label: {
                 Image(systemName: "trash")

@@ -220,6 +220,21 @@ extension ProWorkstation1597Tests {
         #expect(!ide.diagnostics.contains { $0.line == 8 })
     }
 
+    @Test("Revert is available after order-only and byte-only YAML edits")
+    func reorderYAML() {
+        let source = "models:\n  - café\n  - tea\n"
+        var editor = RawComposeEditorState(buffer: source)
+        #expect(!editor.isDirty)
+        for edited in ["models:\n  - tea\n  - café\n", "models:\n  - cafe\u{301}\n  - tea\n"] {
+            editor.buffer = edited
+            #expect(!editor.diffSummary.hasChanges)
+            #expect(editor.isDirty)
+            editor.revertToApplied()
+            #expect(!editor.isDirty)
+            #expect(editor.buffer.utf8.elementsEqual(source.utf8))
+        }
+    }
+
     @Test("RawComposeEditorState tracks line diffs, gates apply on errors, and escapes CLI/MCP mirrors")
     func composeDiffAndShellEscaping() {
         var ide = RawComposeEditorState(

@@ -220,7 +220,7 @@ extension FineTuningStudioView {
                     store.send(.normalizeCorpus)
                 }
                 .buttonStyle(WorkspaceActionStyle())
-                addSourceMenu(state)
+                addSourceMenu
             }
             HStack(spacing: 16) {
                 Toggle(
@@ -249,11 +249,11 @@ extension FineTuningStudioView {
         .adaptiveGlass(.chromeRegular, in: .rect(cornerRadius: 16))
     }
 
-    private func addSourceMenu(_ state: FineTuningStudioState) -> some View {
+    private var addSourceMenu: some View {
         Menu {
             ForEach(CorpusSourceKind.allCases) { kind in
                 Button(LocalizedStringKey(kind.titleKey)) {
-                    let nextID = "\(kind.rawValue)-\(state.corpus.entries.count + 1)"
+                    let nextID = store.state.nextCorpusID(for: kind)
                     store.send(
                         .addCorpusEntry(
                             CorpusSourceEntry(id: nextID, kind: kind, locator: kind.defaultLocator, weight: 0.15)

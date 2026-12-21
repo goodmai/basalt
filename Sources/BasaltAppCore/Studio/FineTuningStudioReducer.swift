@@ -54,6 +54,13 @@ public struct FineTuningStudioState: Sendable, Equatable {
             && !modelId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    public func nextCorpusID(for kind: CorpusSourceKind) -> String {
+        let ids = Set(corpus.entries.map(\.id))
+        var suffix = 1
+        while ids.contains("\(kind.rawValue)-\(suffix)") { suffix += 1 }
+        return "\(kind.rawValue)-\(suffix)"
+    }
+
     public var resourceRequest: FineTuningResourceRequest {
         FineTuningResourceRequest(
             modelParametersBillions: modelParametersBillions,

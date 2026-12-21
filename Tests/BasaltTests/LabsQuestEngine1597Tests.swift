@@ -161,6 +161,13 @@ struct LabsQuestEngine1597Tests {
         #expect(ackEffects == [.notifyModeSwitch(.simple)])
         #expect(state.mode == .simple)
         #expect(state.graduatedPayload == payload)
+        _ = LabsQuestReducer.reduce(&state, .setMode(.labs))
+        #expect(state.graduatedPayload == nil)
+        let repeatEffects = LabsQuestReducer.reduce(&state, .requestGraduation)
+        #expect(repeatEffects == [.graduateToSimple(payload)])
+        let repeated = LabsQuestReducer.reduce(&state, .graduationSucceeded(payload))
+        #expect(repeated == [.notifyModeSwitch(.simple)])
+        #expect(state.graduatedPayload == payload)
         #expect(LabsQuestCatalog.allQuests.allSatisfy { $0.copy.defaultRunSummary.hasPrefix("labs.quest.") })
     }
 

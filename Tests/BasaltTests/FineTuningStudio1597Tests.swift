@@ -46,6 +46,24 @@ struct FineTuningStudio1597Tests {
         #expect(StudioPreset.balanced.hyperparameters(for: .dpo).learningRate < balanced.learningRate)
     }
 
+    @Test("Removing a source leaves a reusable ID even when a higher suffix is present")
+    func reinsertSource() {
+        let kind = CorpusSourceKind.localJSONL
+        var state = FineTuningStudioState(workspaceMode: .advanced, corpus: CorpusSourceMix(entries: []))
+        for _ in 0..<3 {
+            let id = state.nextCorpusID(for: kind)
+            let entry = CorpusSourceEntry(id: id, kind: kind, locator: "\(id).jsonl", weight: 1)
+            _ = FineTuningStudioReducer.reduce(&state, .addCorpusEntry(entry))
+        }
+        let middle = "\(kind.rawValue)-2"
+        _ = FineTuningStudioReducer.reduce(&state, .removeCorpusEntry(id: middle))
+        let replacement = state.nextCorpusID(for: kind)
+        #expect(replacement == middle)
+        let entry = CorpusSourceEntry(id: replacement, kind: kind, locator: "other.jsonl", weight: 1)
+        _ = FineTuningStudioReducer.reduce(&state, .addCorpusEntry(entry))
+        #expect(Set(state.corpus.entries.map(\.id)).count == 3)
+    }
+
     @Test("Corpus normalization scales arbitrary positive weights to unit sum without overflowing")
     func corpusNormalization() throws {
         let mix = CorpusSourceMix(

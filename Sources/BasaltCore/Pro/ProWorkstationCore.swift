@@ -202,6 +202,7 @@ public struct RawComposeEditorState: Sendable, Equatable {
 
     public var diagnostics: [ComposeDiagnostic] { Self.diagnose(buffer) }
     public var hasErrors: Bool { diagnostics.contains { $0.severity == .error } }
+    public var isDirty: Bool { !buffer.utf8.elementsEqual(lastAppliedSnapshot.utf8) }
     public var diffSummary: ComposeLineDiffSummary { Self.diff(from: lastAppliedSnapshot, to: buffer) }
 
     public var cliCommandMirror: String {
