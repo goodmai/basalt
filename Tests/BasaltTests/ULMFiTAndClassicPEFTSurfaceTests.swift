@@ -207,7 +207,7 @@ struct ULMFiTAndClassicPEFTEndToEndTests {
             req.maxSeqLen = 256
             req.checkpointEvery = 0
             req.output = outDir.path
-            let report = try await engine.trainCorpus(req, lease: nil)
+            let report = try await CorpusTrainingFixture.train(engine, req)
             #expect(report.losses.count == 3)
 
             try await engine.loadAdapters([label: outDir])
@@ -255,7 +255,7 @@ struct ULMFiTAndClassicPEFTEndToEndTests {
             discriminative: DiscriminativeLRConfig(divisor: 2.6),
             gradualUnfreeze: GradualUnfreezeConfig(everySteps: 1)
         )
-        let report = try await engine.trainCorpus(req, lease: nil)
+        let report = try await CorpusTrainingFixture.train(engine, req)
         #expect(report.losses.count == 3)
         #expect(FileManager.default.fileExists(atPath: outDir.appending(component: FullRankDeltaAdapterContainer.deltasFile).path))
     }
@@ -340,7 +340,7 @@ struct ULMFiTAndClassicPEFTEndToEndTests {
         prefixReq.maxSeqLen = 128
         prefixReq.checkpointEvery = 0
         prefixReq.output = prefixDir.path
-        _ = try await engine.trainCorpus(prefixReq, lease: nil)
+        _ = try await CorpusTrainingFixture.train(engine, prefixReq)
 
         var mamReq = CorpusTrainRequest(corpus: CorpusSourceSpec(source: corpusURL.path, maxRows: 6))
         mamReq.method = .bottleneck(BottleneckAdapterConfig(variant: .mam, bottleneckDim: 8, scaling: 2.0, prefixLength: 4))
@@ -350,7 +350,7 @@ struct ULMFiTAndClassicPEFTEndToEndTests {
         mamReq.maxSeqLen = 128
         mamReq.checkpointEvery = 0
         mamReq.output = mamDir.path
-        _ = try await engine.trainCorpus(mamReq, lease: nil)
+        _ = try await CorpusTrainingFixture.train(engine, mamReq)
 
         let rowJSON = #"{"id":"q-0","model":"m","revision":"r","tokenizer_sha":"s","prompt_tokens":[5,11,17],"continuation_tokens":[23,29],"topk_ids":[[23,5],[29,11]],"topk_logprobs":[[-0.5,-1.2],[-0.4,-1.5]],"token_logprob":[-0.5,-0.4]}"#
         let row = try JSONDecoder().decode(QualityReferenceRow.self, from: Data(rowJSON.utf8))

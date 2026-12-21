@@ -13,7 +13,7 @@ struct ScultaStage: View {
     @FocusState private var focused: Bool
     @Environment(\.appearsActive) private var activity
 
-    private struct Motion: Equatable {
+    struct Motion: Equatable {
         let direction: SIMD2<Float>
         let held: Bool
         let start = ContinuousClock.now
@@ -66,21 +66,25 @@ struct ScultaStage: View {
     }
 
     private func key(_ event: KeyPress) -> KeyPress.Result {
+        Self.handleOrbitKey(event.key, phase: event.phase, modifiers: event.modifiers, motion: &motion)
+    }
+
+    static func handleOrbitKey(
+        _ key: KeyEquivalent, phase: KeyPress.Phases, modifiers: EventModifiers, motion: inout Motion?
+    ) -> KeyPress.Result {
         let direction: SIMD2<Float>
-        switch event.key {
+        switch key {
         case .leftArrow: direction = [-1, 0]
         case .rightArrow: direction = [1, 0]
         case .upArrow: direction = [0, 1]
         case .downArrow: direction = [0, -1]
         default: return .ignored
         }
-        if event.phase == .up {
+        if phase == .up {
             guard motion?.held == true, motion?.direction == direction else { return .ignored }
             motion = nil
-        } else if event.modifiers.contains(.option) {
-            if event.phase == .down || motion?.held != true || motion?.direction != direction {
-                motion = Motion(direction: direction, held: true)
-            }
+        } else if modifiers.contains(.option) {
+            if phase == .down { motion = Motion(direction: direction, held: true) }
         } else {
             if motion?.held == true { motion = nil }
             return .ignored

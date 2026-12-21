@@ -144,6 +144,7 @@ public struct ChatRequest: Sendable, Equatable, Encodable {
     public var messages: [Message]
     public var stream = true
     public var streamOptions = StreamOptions()
+    let includesCurrentTurn: Bool
     package var scultaAttachments: [ChatAttachment] = []
     package var needsScultaImage = false
 
@@ -154,6 +155,7 @@ public struct ChatRequest: Sendable, Equatable, Encodable {
 
     public init(_ conversation: ConversationSnapshot) {
         model = conversation.model
+        includesCurrentTurn = conversation.messages.last?.prompt.isEmpty == false
         needsScultaImage = conversation.messages.last?.attachments.isEmpty == false
         let system = conversation.systemPrompt.map { [Message(role: .system, content: $0)] } ?? []
         messages = system + conversation.messages.filter { !$0.prompt.isEmpty }.map { Message(role: $0.role, content: $0.prompt) }

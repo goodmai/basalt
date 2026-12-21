@@ -94,6 +94,93 @@ class HNetRatioLossAndConverterTests(unittest.TestCase):
         self.assertFalse(hnet.is_protected_hnet_weight_key("trunk.layers.0.attn.q_proj.weight"))
         self.assertFalse(hnet.is_protected_hnet_weight_key("trunk.layers.0.attn.down_proj.weight"))
 
+    def test_cartesia_l_config_and_zero_width_rejections(self) -> None:
+        for dims, widths, layout in (
+            ([1024, 1536], [0, 4096], ["m4", ["T22"], "m4"]),
+            ([1024, 1024, 1536], [0, 2816, 4096], ["m4", ["T1m4", ["T26"], "m4T1"], "m4"]),
+        ):
+            heads = [16] * len(dims)
+            cfg = hnet.build_basalt_hnet_config({
+                "d_model": dims, "d_intermediate": widths, "arch_layout": layout, "attn_cfg": {"num_heads": heads},
+            })
+            self.assertEqual(cfg["d_intermediate"], widths)
+            self.assertEqual(cfg["num_heads"], heads)
+            self.assertEqual(cfg["num_key_value_heads"], heads)
+        compact = {"d_intermediate": [0, 64], "arch_layout": ["m1", "T1"]}
+        hnet.build_basalt_hnet_config(compact)
+        for layout in (["T1m1", "T1"], ["m1", "T1", "m1T1"], ["M1", "T1"], ["t1", "T1"], ["m0", "T1"]):
+            with self.assertRaises(ValueError):
+                hnet.build_basalt_hnet_config({**compact, "arch_layout": layout})
+        for widths in ([0, 0], [-1, 64], [2**31, 64], [False, 64], [-0.5, 64]):
+            with self.assertRaises(ValueError):
+                hnet.build_basalt_hnet_config({**compact, "d_intermediate": widths})
+
+    def test_cartesia_nested_fields_and_flat_overrides(self) -> None:
+        nested = {"ssm_cfg": {"d_conv": 7}, "attn_cfg": {"num_heads": [4, 8], "num_kv_heads": [2, 4]}, "tie_embeddings": True}
+        cfg = hnet.build_basalt_hnet_config(nested)
+        self.assertEqual(cfg["d_conv"], 7)
+        self.assertEqual(cfg["num_key_value_heads"], [2, 4])
+        self.assertTrue(cfg["tie_word_embeddings"])
+        cfg = hnet.build_basalt_hnet_config({
+            **nested, "d_conv": 3, "num_heads": [8, 16], "num_key_value_heads": [4, 8], "tie_word_embeddings": False,
+        })
+        self.assertEqual(cfg["d_conv"], 3)
+        self.assertEqual(cfg["num_heads"], [8, 16])
+        self.assertEqual(cfg["num_key_value_heads"], [4, 8])
+        self.assertFalse(cfg["tie_word_embeddings"])
+        for invalid in ({"tie_embeddings": "false"}, {"ssm_cfg": {"d_conv": 0}}, {"attn_cfg": []}):
+            with self.assertRaises(ValueError):
+                hnet.build_basalt_hnet_config(invalid)
+
+    def test_missing_optional_nested_sections_and_invalid_overrides(self) -> None:
+        self.assertEqual(
+            hnet.build_basalt_hnet_config({"attn_cfg": None, "ssm_cfg": None}),
+            hnet.build_basalt_hnet_config({}),
+        )
+        for field in ("num_heads", "num_key_value_heads", "num_kv_heads"):
+            for value in (0, [], "", [False, 1], [4, -1], [3, 5], [1.5, 1]):
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    hnet.build_basalt_hnet_config({field: value, "attn_cfg": {"num_heads": [8, 16]}})
+        with self.assertRaises(ValueError):
+            hnet.build_basalt_hnet_config({"stages": 2**40, "num_heads": 4})
+
+    def test_null_intermediate_and_scalar_fallbacks(self) -> None:
+        build = hnet.build_basalt_hnet_config
+        cfg = build({
+            "d_model": [128, 256], "d_intermediate": None, "d_conv": None, "ssm_cfg": {"d_conv": 8},
+            "tie_word_embeddings": None, "tie_embeddings": True,
+        })
+        self.assertEqual(cfg["d_intermediate"], [256, 512])
+        self.assertEqual(cfg["d_conv"], 8)
+        self.assertIs(cfg["tie_word_embeddings"], True)
+        self.assertEqual(build({"ssm_cfg": {"d_conv": None}, "tie_embeddings": None}), build({}))
+        for invalid in (0, 4096, "45", {1: 1, 2: 2}, [], [True, 16], [1.5, 16]):
+            with self.subTest(value=invalid), self.assertRaises(ValueError):
+                build({"d_intermediate": invalid})
+
+    def test_swift_default_geometry_and_explicit_width_types(self) -> None:
+        build = hnet.build_basalt_hnet_config
+        self.assertEqual(build({})["arch_layout"], ["m4", "T12", "m4"])
+        cfg = build({"stages": 2, "d_model": None, "arch_layout": None})
+        self.assertEqual(cfg["d_model"], [512, 1024, 1536])
+        self.assertEqual(cfg["arch_layout"], ["m4", "m4", "T12", "m4", "m4"])
+        self.assertEqual(build({"stages": None})["stages"], 1)
+        for invalid in (0, "64", [True, 128], [64.5, 128], [2**32, 128], {"128": 0, "256": 0}):
+            with self.subTest(value=invalid), self.assertRaises(ValueError):
+                build({"d_model": invalid})
+
+    def test_optional_numbers_and_flags_keep_defaults_but_do_not_coerce(self) -> None:
+        build = hnet.build_basalt_hnet_config
+        fields = ("target_ratios", "vocab_size", "is_byte_level", "modality", "rms_norm_eps", "rope_theta", "ratio_loss_weight")
+        self.assertEqual(build(dict.fromkeys(fields)), build({}))
+        for invalid in (
+            {"target_ratios": 4}, {"target_ratios": ["4"]}, {"target_ratios": [True]},
+            {"is_byte_level": "false"}, {"vocab_size": 256.75}, {"modality": False},
+            {"rms_norm_eps": 0}, {"rope_theta": float("inf")}, {"ratio_loss_weight": True},
+        ):
+            with self.subTest(value=invalid), self.assertRaises(ValueError):
+                build(invalid)
+
     def test_build_basalt_config_nested_arch_layout(self) -> None:
         raw_1 = {
             "d_model": [1024, 1536],

@@ -62,6 +62,11 @@ struct AdapterProgress: Sendable, Codable, Equatable {
         return next
     }
 
+    var nonFiniteLossError: BasaltError? {
+        guard losses.last?.isFinite == false else { return nil }
+        return .inferenceError("train: loss became non-finite at step \(step); checkpoint discarded")
+    }
+
     func checkpointDue(every: Int, of iterations: Int) -> Bool {
         every > 0 && step % every == 0 && step < iterations
     }

@@ -279,6 +279,29 @@ extension HybridDynamicTreeSpecTests {
 }
 
 extension HybridDynamicTreeSpecTests {
+    @Test("Rotating caches commit only the accepted Gemma branch before and after a ring wrap", arguments: [0, 6, 9, 17])
+    func slidingWindowBranches(_ count: Int) throws {
+        let model = try TinyModel.make(.gemma4)
+        let prefix = (0 ..< count).map { Int32(($0 * 7 + 3) % 256) }
+        let base = try replayCache(model: model, tokens: prefix)
+        let reference = try replayCache(model: model, tokens: prefix)
+        #expect(base.contains { $0 is RotatingKVCache })
+        let root = 29
+        let expected = stepSequential(model: model, startToken: root, steps: 4, cache: reference)
+        let wrong = (expected.tokens[0] + 1) % 256
+        let tree = try DynamicTreeTopology.compile(
+            parentOf: [-1, 0, 0, 2, 3],
+            tokens: [root, wrong, expected.tokens[0], expected.tokens[1], (expected.tokens[2] + 1) % 256]
+        )
+        let outcome = try HybridTreeVerifier.verify(model: model, topology: tree, cache: base)
+        #expect(outcome.verification.acceptedNodePath == [0, 2, 3])
+        #expect(outcome.emittedTokens == Array(expected.tokens.prefix(3)))
+        let next = stepSequential(model: model, startToken: expected.tokens[2], steps: 1, cache: base)
+        #expect(next.tokens == [expected.tokens[3]])
+        #expect(MLX.abs(next.logits[0] - expected.logits[3]).max().item(Float.self) < 1e-4)
+        #expect(base.map(\.offset) == reference.map(\.offset))
+    }
+
     @Test("Qwen3.5 MambaCache + KVCacheSimple hybrid tree verification matches sequential greedy decoding and keeps checkpoint invariant (#228)")
     func qwen35HybridTreeMatchesSequentialReference() throws {
         let model = try TinyModel.make(.qwen35)

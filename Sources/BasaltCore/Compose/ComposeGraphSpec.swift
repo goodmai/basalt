@@ -183,11 +183,12 @@ public enum GraphValue: Sendable, Equatable, Codable {
     public static func fromJSON(_ any: Any) -> GraphValue {
         switch any {
         case is NSNull: .null
-        case let b as Bool: .bool(b)
         case let n as NSNumber:
-            CFBooleanGetTypeID() == CFGetTypeID(n)
-                ? .bool(n.boolValue)
-                : (floor(n.doubleValue) == n.doubleValue && abs(n.doubleValue) <= Double(Int.max) ? .int(n.intValue) : .double(n.doubleValue))
+            switch JSONNumber(n) {
+            case .boolean(let value): .bool(value)
+            case .integer(let value): .int(value)
+            case .floating(let value): .double(value)
+            }
         case let s as String: .string(s)
         case let arr as [Any]: .array(arr.map(fromJSON))
         case let dict as [String: Any]: .object(dict.mapValues(fromJSON))

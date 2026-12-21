@@ -2,7 +2,6 @@ import Foundation
 import MLX
 import MLXLMCommon
 import MLXNN
-import MLXVLM
 import Testing
 @testable import BasaltCore
 @testable import BasaltInference
@@ -56,7 +55,7 @@ private struct ClusteredGateRunConfig {
         let probes = parseInts(env["BASALT_E2E_CLUSTERED_HEAD_PROBES"]) ?? [8, 16, 32, 64]
         let reductions = parseReductions(env["BASALT_E2E_CLUSTERED_HEAD_REDUCTIONS"]) ?? ClusteredHeadReduction.allCases
         let decodeTokens = env["BASALT_E2E_CLUSTERED_HEAD_DECODE_TOKENS"].flatMap(Int.init).map { max(16, $0) } ?? 128
-        let assistantPath = env["BASALT_E2E_CLUSTERED_HEAD_ASSISTANT_PATH"].flatMap { $0.isEmpty ? nil : $0 }
+        let assistantPath = env["BASALT_E2E_CLUSTERED_HEAD_ASSISTANT_PATH"]
         return ClusteredGateRunConfig(
             clusters: clusters, probes: probes, reductions: reductions,
             decodeTokens: decodeTokens, assistantPath: assistantPath)
@@ -79,10 +78,34 @@ private struct ClusteredDecodeSummary {
     let tokens: [Int]
     let accepted: Int
     let proposed: Int
+    let passthroughReason: String?
     let seconds: Double
 
     var acceptanceRate: Double { Double(accepted) / Double(max(1, proposed)) }
     var tokensPerSecond: Double { Double(tokens.count) / max(seconds, 1e-6) }
+
+    func checkDispatch(
+        head: ClusteredOutputHead?, quantized: UInt64, dense: UInt64, expanded: UInt64, direct: Int?
+    ) throws {
+        guard let head else {
+            try #require(quantized == 0 && dense == 0 && expanded == 0)
+            return
+        }
+        let hits = head.weight.scales == nil ? dense : quantized
+        try #require(hits >= UInt64(proposed))
+        try #require(quantized == 0 || dense == 0)
+        let needsExpansion = head.probes < head.slotCount && !head.allSingleSlot
+            && (head.probes > 1 || !head.allNonEmpty)
+        if needsExpansion {
+            try #require(head.probes <= ClusteredOutputHeadMetal.maxFusedExpandProbes,
+                         "The requested slot expansion would use the unfused path")
+        }
+        try #require(expanded == (needsExpansion ? hits : 0))
+        if let direct {
+            try #require(direct == proposed)
+            try #require(hits == UInt64(proposed))
+        }
+    }
 }
 
 private enum ClusteredGateHarness {
@@ -109,12 +132,21 @@ private enum ClusteredGateHarness {
         return samples.sorted()[samples.count / 2]
     }
 
-    static func loadDrafter(directory: URL, target: any LanguageModel, assistantPath: String?) throws -> (any MTPDrafterModel)? {
+    static func loadDrafter(directory: URL, target: any LanguageModel, assistantPath: String?) throws -> any MTPDrafterModel {
         if Gemma4AssistantDrafter.drafts(for: target) {
             let candidates = Gemma4AssistantDrafter.candidates(named: assistantPath, targetPath: directory.path)
-            return try Gemma4AssistantDrafter.load(from: candidates, strict: assistantPath != nil, target: target)?.drafter
+            guard let match = try Gemma4AssistantDrafter.load(from: candidates, strict: assistantPath != nil, target: target) else {
+                throw BasaltError.invalidRequestStructure(details: "No compatible Gemma 4 assistant was found")
+            }
+            return match.drafter
         }
-        return try MTPSidecar.load(directory: directory, target: target)
+        guard assistantPath == nil else {
+            throw BasaltError.invalidRequestStructure(details: "Explicit assistants require a Gemma 4 target")
+        }
+        guard let drafter = try MTPSidecar.load(directory: directory, target: target) else {
+            throw BasaltError.invalidRequestStructure(details: "The target has no compatible MTP sidecar")
+        }
+        return drafter
     }
 
     static func targetStates(_ model: any LanguageModel, ids: [Int]) throws -> TargetStates {
@@ -242,7 +274,8 @@ private enum ClusteredGateHarness {
         while let token = iterator.next() { tokens.append(token) }
         let seconds = (ContinuousClock.now - start) / .seconds(1)
         return ClusteredDecodeSummary(
-            tokens: tokens, accepted: iterator.acceptedCount, proposed: iterator.proposedCount, seconds: seconds)
+            tokens: tokens, accepted: iterator.acceptedCount, proposed: iterator.proposedCount,
+            passthroughReason: iterator.passthroughReason, seconds: seconds)
     }
 
     static func exactTop(_ project: (MLXArray) -> MLXArray, hidden: MLXArray) -> [[Int32]] {
@@ -268,6 +301,69 @@ private enum ClusteredGateHarness {
         }
         let rows = Double(max(1, exact.count))
         return (Double(directHits) / rows, Double(first) / rows, Double(all) / Double(max(1, exact.count * topK)), Double(whole) / rows)
+    }
+}
+
+private extension ClusteredGateHarness {
+    static func medianDecode(
+        model: any LanguageModel, drafter: any MTPDrafterModel, head: ClusteredOutputHead?,
+        promptIDs: [Int], decodeTokens: Int, log: ModelRunLog
+    ) throws -> ClusteredDecodeSummary {
+        let arm = head == nil ? "full" : "clustered"
+        let shared = drafter as? ClusteredHeadSharedKVDrafter
+        let needsDirect = head != nil && ClusteredOutputHead.unwrappedAssistant(of: drafter) != nil
+        var reference: [Int] = []
+        var samples: [ClusteredDecodeSummary] = []
+        Memory.clearCache()
+        for pass in 0...3 {
+            try Task.checkCancellation()
+            let before = ClusteredOutputHeadMetal.nativeKernelStatus()
+            let directBefore = shared?.directArgMaxTokenCount ?? 0
+            let sample = try runSpeculativeDecode(
+                model: model, drafter: drafter, promptIDs: promptIDs, decodeTokens: decodeTokens)
+            let after = ClusteredOutputHeadMetal.nativeKernelStatus()
+            try #require(after.quantizedMetalHits >= before.quantizedMetalHits)
+            try #require(after.denseMetalHits >= before.denseMetalHits)
+            try #require(after.slotExpandMetalHits >= before.slotExpandMetalHits)
+            try #require(after.fallbackHits >= before.fallbackHits)
+            let quantized = after.quantizedMetalHits - before.quantizedMetalHits
+            let dense = after.denseMetalHits - before.denseMetalHits
+            let expanded = after.slotExpandMetalHits - before.slotExpandMetalHits
+            let fallbacks = after.fallbackHits - before.fallbackHits
+            let direct = (shared?.directArgMaxTokenCount ?? 0) - directBefore
+            log.record(arm,
+                "pass \(pass) warmup \(pass == 0) tokens \(sample.tokens.count) accepted \(sample.accepted)/\(sample.proposed)"
+                    + " tps \(sample.tokensPerSecond) passthrough \(sample.passthroughReason ?? "none")"
+                    + " quantized \(quantized) dense \(dense) expanded \(expanded) fallbacks \(fallbacks) direct \(direct)")
+            try #require(sample.passthroughReason == nil)
+            try #require(sample.tokens.count == decodeTokens && sample.proposed > 0)
+            try #require(sample.seconds.isFinite && sample.seconds > 0)
+            try #require(fallbacks == 0, "Indexed projection used fallback \(after.lastFallbackReason ?? "unknown")")
+            try sample.checkDispatch(
+                head: head, quantized: quantized, dense: dense, expanded: expanded, direct: needsDirect ? direct : nil)
+            if pass == 0 {
+                reference = sample.tokens
+            } else {
+                try #require(sample.tokens == reference, "Greedy output changed after warmup")
+                samples.append(sample)
+            }
+        }
+        return samples.sorted { $0.tokensPerSecond < $1.tokensPerSecond }[1]
+    }
+}
+
+@Suite("Clustered output head admission")
+struct ClusteredHeadAdmissionTests {
+    @Test(arguments: [TinyModel.Family.qwen3, .gemma4, .gemma4Vision, .gemma4Unified])
+    func unavailableAssistant(_ family: TinyModel.Family) throws {
+        let target = try TinyModel.make(family)
+        let directory = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+        let acceptsAssistant = family == .gemma4Vision || family == .gemma4Unified
+        #expect(Gemma4AssistantDrafter.drafts(for: target) == acceptsAssistant)
+        #expect((Gemma4AssistantDrafter.textConfiguration(of: target) != nil) == acceptsAssistant)
+        #expect(throws: BasaltError.self) {
+            _ = try ClusteredGateHarness.loadDrafter(directory: directory, target: target, assistantPath: directory.path)
+        }
     }
 }
 
@@ -320,14 +416,14 @@ struct ClusteredOutputHeadRealModelTests {
         decodeTokens: Int,
         log: ModelRunLog
     ) throws {
-        guard let wrapped = ClusteredOutputHead.wrap(drafter: drafter, head: head, target: model) else {
-            log.record("kill-criterion-3", "skip: could not wrap drafter with clustered output head")
-            return
-        }
-        let full = try ClusteredGateHarness.runSpeculativeDecode(
-            model: model, drafter: drafter, promptIDs: promptIDs, decodeTokens: decodeTokens)
-        let clustered = try ClusteredGateHarness.runSpeculativeDecode(
-            model: model, drafter: wrapped, promptIDs: promptIDs, decodeTokens: decodeTokens)
+        let wrapped = try #require(
+            ClusteredOutputHead.wrap(drafter: drafter, head: head, target: model),
+            "The drafter cannot run with a clustered projection"
+        )
+        let full = try ClusteredGateHarness.medianDecode(
+            model: model, drafter: drafter, head: nil, promptIDs: promptIDs, decodeTokens: decodeTokens, log: log)
+        let clustered = try ClusteredGateHarness.medianDecode(
+            model: model, drafter: wrapped, head: head, promptIDs: promptIDs, decodeTokens: decodeTokens, log: log)
         let lossless = clustered.tokens == full.tokens
         let speedup = clustered.tokensPerSecond / max(full.tokensPerSecond, 1e-6)
         log.record("kill-criterion-3", String(
@@ -347,18 +443,13 @@ struct ClusteredOutputHeadRealModelTests {
         log: ModelRunLog
     ) throws {
         let model = context.model
-        guard let drafter = try ClusteredGateHarness.loadDrafter(directory: directory, target: model, assistantPath: config.assistantPath) else {
-            log.record("skip", "no compatible MTP or Gemma 4 assistant drafter found for \(type(of: model))")
-            return
-        }
-        guard let found = ClusteredOutputHead.draftOutputHead(for: drafter, target: model) else {
-            log.record("skip", "drafter already ships a clustered head or has no readable lm_head / embed_tokens")
-            return
-        }
-        guard let weight = found.weight else {
-            log.record("skip", "unsupported head type \(found.typeName): its forward is not a plain matmul over its stored rows")
-            return
-        }
+        let drafter = try ClusteredGateHarness.loadDrafter(
+            directory: directory, target: model, assistantPath: config.assistantPath)
+        let found = try #require(
+            ClusteredOutputHead.draftOutputHead(for: drafter, target: model),
+            "The drafter already uses a clustered head or has no readable lm_head or embed_tokens"
+        )
+        let weight = try #require(found.weight, "Unsupported output projection \(found.typeName)")
         let encodedPrompts = prompts.map {
             Array(WhiteningCalibrator.encodeWithBOS($0, tokenizer: context.tokenizer).prefix(ClusteredGateHarness.promptTokens))
         }
@@ -387,11 +478,9 @@ struct ClusteredOutputHeadRealModelTests {
                 }
             }
         }
-        if let e2eHead {
-            try measureEndToEnd(
-                model: model, drafter: drafter, head: e2eHead,
-                promptIDs: encodedPrompts[0], decodeTokens: config.decodeTokens, log: log)
-        }
+        try measureEndToEnd(
+            model: model, drafter: drafter, head: try #require(e2eHead),
+            promptIDs: encodedPrompts[0], decodeTokens: config.decodeTokens, log: log)
         #expect(projection > 0 && draftStep > 0)
     }
 
@@ -400,15 +489,17 @@ struct ClusteredOutputHeadRealModelTests {
     func killCriterion() async throws {
         let path = try #require(Self.modelPath)
         let config = ClusteredGateRunConfig.fromEnvironment()
-        let log = try await ModelRunLog("clustered-head", modelPath: path)
+        let log = try await ModelRunLog("clustered-head", modelPath: path, replayID: UUID())
         defer { log.releaseGPU() }
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let prompts = try ["code", "prose", "reasoning"].map {
             try String(contentsOf: root.appending(path: "benchmarks/speculative-lookup/\($0).txt"), encoding: .utf8)
         }
-        await MLXInferenceEngine.registerAliases()
         let directory = URL(fileURLWithPath: path)
-        let container = try await log.step("load") { try await loadModelContainer(from: directory, using: DefaultTokenizerLoader()) }
+        let engine = MLXInferenceEngine(EngineConfiguration(promptCacheBytes: 0))
+        defer { await withTaskCancellationShield { await engine.unload() } }
+        try await log.step("load") { try await engine.load(modelPath: path) }
+        let container = try #require(await engine.container)
         try await log.step("measure") {
             try await container.perform { context in
                 try Self.measure(context, directory: directory, prompts: prompts, config: config, log: log)

@@ -236,7 +236,8 @@ private extension HybridTreeVerifier {
         let branchCount = topology.branchCount
         let maxLen = topology.maxDepth + 1
         let lengths = topology.rootToLeafPaths.map(\.count)
-        let checkpoint = HybridCacheCheckpoint.capture(cache)
+        let replayOnly = cache.contains { $0 is RotatingKVCache }
+        let checkpoint = replayOnly ? nil : HybridCacheCheckpoint.capture(cache)
 
         var flatPaths: [Int32] = []
         flatPaths.reserveCapacity(branchCount * maxLen)
@@ -305,6 +306,13 @@ private extension HybridTreeVerifier {
                     cloned.state = [tileBatch(state[0], count: branchCount), tileBatch(state[1], count: branchCount)]
                 }
                 result.append(cloned)
+            } else if let rotating = entry as? RotatingKVCache {
+                var cloned = rotating.copy()
+                let state = rotating.state
+                if state.count == 2 {
+                    cloned.state = state.map { tileBatch($0, count: branchCount) }
+                }
+                result.append(cloned)
             } else if branchCount == 1 {
                 result.append(entry.copy())
             } else {
@@ -335,7 +343,7 @@ private extension HybridTreeVerifier {
         let verification: DynamicTreeVerificationResult
         let maxPathLength: Int
         let branchCaches: [any KVCache]
-        let checkpoint: HybridCacheCheckpoint
+        let checkpoint: HybridCacheCheckpoint?
         let targetCache: [any KVCache]
     }
 
@@ -344,8 +352,8 @@ private extension HybridTreeVerifier {
         let acceptedCount = context.verification.committedNodeCount
         let row = winBranch ..< (winBranch + 1)
 
-        var allFastCommitted = context.targetCache.count == context.branchCaches.count
-        for (targetEntry, branchEntry) in zip(context.targetCache, context.branchCaches) {
+        var allFastCommitted = context.checkpoint != nil && context.targetCache.count == context.branchCaches.count
+        for (targetEntry, branchEntry) in zip(context.targetCache, context.branchCaches) where allFastCommitted {
             if let targetMamba = targetEntry as? MambaCache, let branchMamba = branchEntry as? MambaCache {
                 let ok = TreeGDNStateStepper.commitMambaBranch(
                     branchMamba,
@@ -373,7 +381,7 @@ private extension HybridTreeVerifier {
         }
 
         if !allFastCommitted {
-            context.checkpoint.restore(into: context.targetCache)
+            context.checkpoint?.restore(into: context.targetCache)
             let acceptedTokens = context.verification.acceptedNodePath.map { Int32(context.topology.tokens[$0]) }
             let input = MLXArray(acceptedTokens).reshaped(1, acceptedTokens.count)
             _ = context.model(input, cache: context.targetCache)

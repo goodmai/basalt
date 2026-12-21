@@ -96,7 +96,10 @@ struct ScultaOptions: ParsableArguments {
         try Self.publish(scene, in: dir, name: output.lastPathComponent)
     }
 
-    func modelPath(spec: ComposeSpec?) throws -> String {
+    func modelPath(
+        spec: ComposeSpec?, cacheRoot: URL = ModelCache.root,
+        isDirectory: (String) -> Bool = PosixIO.isDirectory(path:)
+    ) throws -> String {
         guard let model else { throw ValidationError("Missing local model") }
         let source: String
         if let spec {
@@ -106,8 +109,13 @@ struct ScultaOptions: ParsableArguments {
             source = model
         }
         let expanded = (source as NSString).expandingTildeInPath
-        if PosixIO.isDirectory(path: expanded) { return expanded }
-        if let path = ModelCache.resolve(repoId: source)?.path, PosixIO.isDirectory(path: path) { return path }
+        if expanded.hasPrefix("/") || expanded.hasPrefix(".") {
+            if isDirectory(expanded) { return expanded }
+        } else if let path = ModelCache.resolve(repoId: source, root: cacheRoot)?.path, isDirectory(path) {
+            return path
+        } else if spec == nil, isDirectory(expanded) {
+            return "./" + expanded
+        }
         throw ValidationError("Model not cached. Download it explicitly or specify a local directory")
     }
 

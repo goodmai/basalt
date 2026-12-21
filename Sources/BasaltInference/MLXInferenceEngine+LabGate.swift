@@ -17,6 +17,14 @@ extension MLXInferenceEngine {
     }
 
     public func applyAdapter(_ source: AdapterSource, gate request: GateRequest?) async throws(BasaltError) -> AdapterVerdict {
+        try await applyAdapter(source, gate: request, defaultLifetime: OverlayRegistry.defaultLifetime)
+    }
+
+    func applyAdapter(
+        _ source: AdapterSource,
+        gate request: GateRequest?,
+        defaultLifetime: TimeInterval?
+    ) async throws(BasaltError) -> AdapterVerdict {
         guard let container else { throw .inferenceHardwareFailure(reason: "MLX engine not initialized — call load() first") }
         if let request { try Self.validate(request) }
         let key = Self.describe(source)
@@ -37,7 +45,7 @@ extension MLXInferenceEngine {
         guard self.container === container, modelEpoch == epoch else {
             throw .inferenceHardwareFailure(reason: "the model was replaced while the adapter was applied; nothing is applied")
         }
-        let info = register(nil, description: key, lifetime: request == nil ? OverlayRegistry.defaultLifetime : nil)
+        let info = register(nil, description: key, lifetime: request == nil ? defaultLifetime : nil)
         weightsChanged { $0.deltas[key] = AppliedDelta(info: info, modules: attached.modules, baseTensors: attached.baseTensors, rankOne: rankOne) }
         scheduleUndo(of: info)
         guard let request else { return AdapterVerdict(overlay: info, report: nil) }
@@ -396,6 +404,7 @@ extension MLXInferenceEngine {
         guard model is LoRAModel else { throw refused("the \(type(of: model)) architecture takes no LoRA adapter") }
         guard loraModules(of: model).isEmpty else { throw refused("another adapter is applied; undo it first") }
         try checkShapes(adapter, in: model, refused)
+        defer { model.train(model.training) }
         if ExtendedLoRAContainer.needsExtendedWrapper(in: model, adapter: adapter) {
             do {
                 try ExtendedLoRAContainer.apply(
@@ -525,7 +534,12 @@ extension MLXInferenceEngine {
     }
 
     static func settle(_ model: Module) {
+        model.train(model.training)
         model.invalidateCompiledTraces()
+        prepareAfterAdapterChange(model)
+    }
+
+    static func prepareAfterAdapterChange(_ model: Module) {
         do {
             try (model as? any LanguageModel)?.prepare()
         } catch {

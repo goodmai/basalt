@@ -303,7 +303,7 @@ struct OfflineDPOAndGRPOEngineTests {
         var sftReq = CorpusTrainRequest(corpus: CorpusSourceSpec(source: sftFile.path, maxRows: 4, includeReasoning: false))
         (sftReq.rank, sftReq.iterations, sftReq.batchSize, sftReq.learningRate, sftReq.maxSeqLen) = (4, 3, 2, 3e-3, 128)
         (sftReq.checkpointEvery, sftReq.output) = (0, sftDir.path)
-        let sftReport = try await engine.trainCorpus(sftReq, lease: nil)
+        let sftReport = try await CorpusTrainingFixture.train(engine, sftReq)
 
         var dpoCfg = OfflineDPOConfig(pairsPath: pairsFile.path, beta: 0.2, iterations: 6, learningRate: 1e-3, batchSize: 2, maxSeqLen: 128)
         dpoCfg.labelSmoothing = 0.05

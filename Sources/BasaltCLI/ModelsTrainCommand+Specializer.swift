@@ -346,6 +346,15 @@ extension TrainSubcommand {
         let orchestrator = ModelOrchestratorActor(engine: engine)
         defer { await withTaskCancellationShield { await orchestrator.shutdown() } }
         try await orchestrator.loadModel(path: input.modelPath)
+        _ = try await executeSpecializedPipeline(engine: engine, input: input, ctx: ctx)
+    }
+
+    @discardableResult
+    static func executeSpecializedPipeline(
+        engine: MLXInferenceEngine,
+        input: SpecializerGPUInput,
+        ctx: SpecializerRunContext
+    ) async throws -> SpecializerStageReceipts {
         let (split, trainEDA, plan) = try await prepareSplitAndPlan(input: input, engine: engine)
         let prov = SpecializerRunProvenance(
             runID: input.runID, modelID: input.modelID,
@@ -382,5 +391,6 @@ extension TrainSubcommand {
                 split: split, plan: plan, eda: trainEDA, ctx: ctx, machine: &machine
             )
         }
+        return machine.receipts
     }
 }

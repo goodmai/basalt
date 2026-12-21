@@ -312,12 +312,13 @@ struct SpecializerHardeningTests {
         #expect(MLXInferenceEngine.tokenizerRevisionFingerprint(modelPath: snapDir.path) == "unavailable")
 
         try Data(repeating: 0x61, count: 64).write(to: blob)
-        #expect(MLXInferenceEngine.tokenizerRevisionFingerprint(modelPath: snapDir.path, maxBytes: 16) == "unavailable")
+        #expect(MLXInferenceEngine.tokenizerRevisionFingerprint(modelPath: snapDir.path, maxBytes: 48) == "unavailable")
 
         try Data(#"{"version":"1"}"#.utf8).write(to: blob)
+        let fpSmallLimit = MLXInferenceEngine.tokenizerRevisionFingerprint(modelPath: snapDir.path, maxBytes: 48)
         let fp1 = MLXInferenceEngine.tokenizerRevisionFingerprint(modelPath: snapDir.path)
         try Data(#"{"version":"2"}"#.utf8).write(to: blob)
         let fp2 = MLXInferenceEngine.tokenizerRevisionFingerprint(modelPath: snapDir.path)
-        #expect(fp1 != "unavailable" && fp2 != "unavailable" && fp1 != fp2)
+        #expect(fpSmallLimit == fp1 && fp1 != "unavailable" && fp2 != "unavailable" && fp1 != fp2)
     }
 }

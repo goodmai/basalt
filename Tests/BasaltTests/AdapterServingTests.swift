@@ -252,3 +252,68 @@ struct AdapterServingTests {
         await #expect(throws: BasaltError.self) { try await engine.generate(request: greedy(Self.prompt, key: nil).withAdapter("a")) }
     }
 }
+
+@Suite("Adapter inference modes after layer replacement", .serialized, TrainingScratch())
+struct AdapterServingModeTests {
+    @Test("Registration and adapter switches keep nonzero dropout disabled for inference", arguments: [false, true])
+    func dropoutDuringServing(quantized: Bool) async throws {
+        let model = try TinyModel.make(.qwen3)
+        if quantized { quantize(model: model, groupSize: 32, bits: 4) }
+        model.train(false)
+        let container = ModelContainer(context: ModelContext(
+            configuration: ModelConfiguration(id: "tiny-dropout"), model: model,
+            processor: ByteInputProcessor(), tokenizer: ByteTokenizer()
+        ))
+        let engine = MLXInferenceEngine()
+        await engine.attach(container)
+        let base = try await WeightDeltaTests.logits(container)
+        let a = try LabGateTests.adapterDirectory(rank: 2, storedRank: 2, seed: 1, dropout: 0.5)
+        let b = try LabGateTests.adapterDirectory(rank: 2, storedRank: 2, seed: 2, dropout: 0.5)
+        try await engine.loadAdapters(["a": a, "b": b])
+        for name in [nil, "a", "b", nil, "a", nil] as [String?] {
+            try await engine.useAdapter(name)
+            let training = await container.perform { context in
+                context.model.namedModules().filter { $0.1.training }.map(\.0)
+            }
+            #expect(training.isEmpty)
+            let first = try await WeightDeltaTests.logits(container)
+            let second = try await WeightDeltaTests.logits(container)
+            #expect(first == second)
+            #expect((first == base) == (name == nil))
+        }
+    }
+
+    @Test("Overlay admission and undo restore evaluation mode on every module")
+    func overlayDropout() async throws {
+        let engine = try await TinyModel.engine(.qwen3)
+        let container = try #require(await engine.container)
+        await container.perform { $0.model.train(false) }
+        let base = try await WeightDeltaTests.logits(container)
+        let dir = try LabGateTests.adapterDirectory(rank: 2, storedRank: 2, seed: 1, dropout: 0.5)
+        let verdict = try await engine.applyAdapter(.directory(dir.path), gate: nil)
+        let overlay = try #require(verdict.overlay)
+        let changed = try await WeightDeltaTests.logits(container)
+        #expect(changed != base)
+        #expect(try await WeightDeltaTests.logits(container) == changed)
+        #expect(await container.perform { $0.model.namedModules().allSatisfy { !$0.1.training } })
+        try await engine.undo(overlay.id)
+        #expect(try await WeightDeltaTests.logits(container) == base)
+        #expect(await container.perform { $0.model.namedModules().allSatisfy { !$0.1.training } })
+    }
+
+    @Test("Fusing and detaching adapters follow the root mode", arguments: [false, true])
+    func rootMode(training: Bool) throws {
+        let model = try TinyModel.make(.qwen3)
+        model.train(training)
+        let dir = try LabGateTests.adapterDirectory(rank: 2, storedRank: 2, seed: 1, dropout: 0.5)
+        _ = try MLXInferenceEngine.attachDirectory(dir, to: model)
+        #expect(model.namedModules().allSatisfy { $0.1.training == training })
+        MLXInferenceEngine.detachLoRA(from: model)
+        #expect(MLXInferenceEngine.loraModules(of: model).isEmpty)
+        #expect(model.namedModules().allSatisfy { $0.1.training == training })
+        _ = try MLXInferenceEngine.attachDirectory(dir, to: model)
+        let fused = PHMAdapterApplicator.fuse(in: model)
+        #expect(!fused.isEmpty)
+        #expect(model.namedModules().allSatisfy { $0.1.training == training })
+    }
+}

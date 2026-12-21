@@ -63,7 +63,8 @@ public actor MLXInferenceEngine: InferenceEngine {
         promptCacheDisk: PromptCacheDiskStore? = nil,
         telemetry: TelemetryTracker? = nil
     ) {
-        self.configuration = configuration.normalized
+        let configuration = configuration.normalized
+        self.configuration = configuration
         self.promptCacheDisk = promptCacheDisk
         self.telemetry = telemetry
         self.wscRuntime = (configuration.wscFusion, configuration.wscArchiveLookup)
@@ -182,7 +183,7 @@ extension MLXInferenceEngine {
         coordinatorDirective = directive
         reconcileMemoryLimits()
         let limits = MemoryLimits(
-            cacheLimitBytes: configuration.gpuCacheLimit.map { Self.cacheLimit($0, under: appliedMemoryDirective) },
+            cacheLimitBytes: configuration.gpuCacheLimit.map { appliedMemoryDirective.scaledCacheBytes($0) },
             promptCacheBudgetBytes: Int(promptCaches.byteBudget.rawValue), promptCacheBytes: Int(promptCaches.byteCount.rawValue),
             promptCacheEvictions: promptCaches.evictions)
         if let telemetry, let delta = promptCaches.takeTelemetryDelta() { await telemetry.recordCache(delta) }
@@ -191,10 +192,6 @@ extension MLXInferenceEngine {
 
     public func pace(with pacer: PrefillPacer) async {
         prefillPacer = pacer
-    }
-
-    static func cacheLimit(_ relaxed: Int, under directive: MemoryDirective) -> Int {
-        Int(Double(relaxed) * directive.cacheLimitShare)
     }
 
     @discardableResult
@@ -208,13 +205,10 @@ extension MLXInferenceEngine {
         sequenceBreakers = nil
         grammarPool = GrammarPool()
         let (workingSet, activeMemory) = currentWorkingSetAndActive()
-        let weights = activeMemory + facts.expertReserve
-        let gpuCacheLimit = ByteCount(configuration.gpuCacheLimit ?? 0)
-        let budget = configuration.promptCacheBytes.map { ByteCount($0) }
-            ?? PromptCacheBudget.automatic(
-                workingSet: workingSet, weights: weights, gpuCacheLimit: gpuCacheLimit, wiresWorkingSet: configuration.wiresWorkingSet)
-        let reservedGPUCache = configuration.wiresWorkingSet || max(0, workingSet - weights) < HeadroomPolicy.tightMargin ? gpuCacheLimit : .zero
-        kvBudget = max(0, workingSet - weights - budget - reservedGPUCache)
+        let initial = PromptCacheBudget.initial(
+            workingSet: workingSet, activeMemory: activeMemory, expertReserve: facts.expertReserve, configuration: configuration)
+        kvBudget = initial.kv
+        let budget = initial.prompt
         let blendBytes = configuration.cacheBlendRatio == nil ? 0 : budget / 2
         promptCacheFullBudget = budget - blendBytes
         coordinatorDirective = .relaxed

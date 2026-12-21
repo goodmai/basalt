@@ -3,6 +3,7 @@ import MLX
 import MLXLLM
 import MLXLMCommon
 import MLXNN
+import Synchronization
 import Testing
 @testable import BasaltCore
 @testable import BasaltInference
@@ -107,7 +108,7 @@ struct FullRankTrainerTests {
         req.checkpointEvery = 0
         req.output = outDir.path
 
-        let report = try await engine.trainCorpus(req, lease: nil)
+        let report = try await CorpusTrainingFixture.train(engine, req)
         #expect(report.losses.count == 12 && report.losses.allSatisfy(\.isFinite))
         #expect(try #require(report.nllAfter) < #require(report.nllBefore))
         #expect(report.provenance?.fullRank == true)
@@ -147,7 +148,7 @@ struct FullRankTrainerTests {
         req.checkpointEvery = 0
         req.output = outDir.path
 
-        let report = try await engine.trainCorpus(req, lease: nil)
+        let report = try await CorpusTrainingFixture.train(engine, req)
         #expect(report.losses.count == 8 && report.losses.allSatisfy(\.isFinite))
         #expect(try #require(report.nllAfter) < #require(report.nllBefore))
         #expect(await DistillTests.baseWeights(container) == beforeWeights)
@@ -167,7 +168,7 @@ struct FullRankTrainerTests {
         let beforeWeights = await DistillTests.baseWeights(container)
 
         let refReq = FullRankTestSupport.qgaloreCorpusRequest(corpusURL: corpusURL, output: refDir, iterations: 6)
-        let refReport = try await engine.trainCorpus(refReq, lease: nil)
+        let refReport = try await CorpusTrainingFixture.train(engine, refReq)
 
         var intReq = FullRankTestSupport.qgaloreCorpusRequest(corpusURL: corpusURL, output: resDir, iterations: 6)
         intReq.checkpointEvery = 3
@@ -187,7 +188,7 @@ struct FullRankTrainerTests {
         )
         let thrown: Bool = await container.perform { ctx in
             do {
-                _ = try FullRankTrainer.trainSync(input, context: ctx)
+                _ = try FullRankTrainer.trainSync(input, context: ctx, sampler: CorpusTrainingFixture.stableSample)
                 return false
             } catch {
                 return true
@@ -198,7 +199,7 @@ struct FullRankTrainerTests {
         #expect(FileManager.default.fileExists(atPath: AdapterCheckpoint.directory(in: resDir).appending(component: "optimizer.safetensors").path))
 
         intReq.resume = true
-        let resReport = try await engine.trainCorpus(intReq, lease: nil)
+        let resReport = try await CorpusTrainingFixture.train(engine, intReq)
         #expect(resReport.resumedAt == 3)
         #expect(abs(try #require(resReport.losses.last) - #require(refReport.losses.last)) < 1e-5)
         #expect(!FileManager.default.fileExists(atPath: AdapterCheckpoint.directory(in: resDir).path))
@@ -262,7 +263,7 @@ struct FullRankMergeAndOverlayTests {
         req.maxSeqLen = 256
         req.checkpointEvery = 0
         req.output = adapterDir.path
-        _ = try await engine.trainCorpus(req, lease: nil)
+        _ = try await CorpusTrainingFixture.train(engine, req)
 
         let verdict = try await engine.applyAdapter(.directory(adapterDir.path), gate: nil)
         let overlay = try #require(verdict.overlay)
@@ -288,6 +289,37 @@ struct FullRankMergeAndOverlayTests {
         #expect(argMax(unfusedLogits, axis: -1).asArray(Int32.self) == argMax(fusedLogits, axis: -1).asArray(Int32.self))
     }
 
+    @Test(TrainingScratch(), arguments: [1, 2])
+    func swapAbortRestoresWeights(abortStep: Int) async throws {
+        let scratch = try TrainingScratch.make()
+        let url = try FullRankTestSupport.writeSampleCorpus(to: scratch, count: 6)
+        let output = scratch.appending(component: "adapter")
+        var request = FullRankTestSupport.qgaloreCorpusRequest(corpusURL: url, output: output, iterations: 3)
+        request.checkpointEvery = abortStep == 1 ? 0 : 1
+        let engine = try await TinyModel.engine(.qwen3Small)
+        let container = try #require(await engine.container)
+        let before = await DistillTests.baseWeights(container)
+        let counter = Mutex(UInt64(0))
+        do {
+            _ = try await engine.trainCorpus(
+                request, transport: URLSessionCorpusTransport(), home: scratch, environment: [:], lease: nil
+            ) {
+                let pages = counter.withLock { count in
+                    count += 1
+                    return count > UInt64(abortStep) ? UInt64(16_384) : 0
+                }
+                return MachVMSnapshot(swapouts: pages, pageSizeBytes: 16_384, physFootprintBytes: 4_000_000)
+            }
+            Issue.record("Training accepted a 256 MiB swap delta")
+        } catch BasaltError.inferenceError(let reason) {
+            #expect(reason == "train: zero-swap watchdog aborted unfair timing at step \(abortStep)")
+        }
+        #expect(await DistillTests.baseWeights(container) == before)
+        let fm = FileManager.default
+        #expect(!fm.fileExists(atPath: output.appending(component: FullRankDeltaAdapterContainer.deltasFile).path))
+        #expect(!fm.fileExists(atPath: AdapterCheckpoint.directory(in: output).path))
+    }
+
     @Test("Layer subset training only updates selected blocks and applyOverlay gates cleanly")
     func layerSubsetAndApplyOverlay() async throws {
         let scratch = FileManager.default.temporaryDirectory.appending(path: "fullrank-layers-\(UUID().uuidString)")
@@ -302,7 +334,7 @@ struct FullRankMergeAndOverlayTests {
         req.layers = [0]
         req.applyOverlay = true
         req.gate = GateRequest(heldOut: CorpusTrainRequest.defaultHeldOutPrompts, maxKL: 100.0, maxPerplexityRise: 100.0)
-        let report = try await engine.trainCorpus(req, lease: nil)
+        let report = try await CorpusTrainingFixture.train(engine, req)
         #expect(report.provenance?.gatePassed == true)
         if let overlayID = report.verdict?.overlay?.id {
             try await engine.undo(overlayID)
@@ -351,7 +383,8 @@ struct FullRankMergeAndOverlayTests {
         let container = try #require(await engine.container)
         let baseWeights = await DistillTests.baseWeights(container)
         let corpusURL = try FullRankTestSupport.writeSampleCorpus(to: root, count: 6)
-        _ = try await engine.trainCorpus(FullRankTestSupport.qgaloreCorpusRequest(corpusURL: corpusURL, output: adapterDir, iterations: 2), lease: nil)
+        let request = FullRankTestSupport.qgaloreCorpusRequest(corpusURL: corpusURL, output: adapterDir, iterations: 2)
+        _ = try await CorpusTrainingFixture.train(engine, request)
         #expect(await DistillTests.baseWeights(container) == baseWeights)
 
         let baseModel = try TinyModel.make(.qwen3Small)
@@ -375,7 +408,8 @@ struct FullRankSINQAndAccumRegressionTests {
         let corpusURL = try FullRankTestSupport.writeSampleCorpus(to: scratch, count: 4)
         let trainedDir = scratch.appending(component: "trained")
         let engine = try await TinyModel.engine(.qwen3Small)
-        _ = try await engine.trainCorpus(FullRankTestSupport.qgaloreCorpusRequest(corpusURL: corpusURL, output: trainedDir, iterations: 1), lease: nil)
+        let request = FullRankTestSupport.qgaloreCorpusRequest(corpusURL: corpusURL, output: trainedDir, iterations: 1)
+        _ = try await CorpusTrainingFixture.train(engine, request)
 
         var composeSpec = ComposeSpec(name: "fullrank-compose", models: ["chat": ComposeSpec.Model(source: .local("org/m"))], answer: "chat")
         var adapterSpec = ComposeAdapterSpec(base: "chat", corpus: CorpusSourceSpec(source: corpusURL.path))
@@ -437,10 +471,44 @@ struct FullRankSINQAndAccumRegressionTests {
         req.optimizerOptions = opts
         req.output = outDir.path
 
-        let report = try await engine.trainCorpus(req, lease: nil)
+        let report = try await CorpusTrainingFixture.train(engine, req)
         #expect(report.losses.count == 2 && report.losses.allSatisfy(\.isFinite))
         #expect(report.provenance?.qkClipCurve?.count == 2)
         #expect(report.provenance?.stabilitySummary != nil)
         #expect(await DistillTests.baseWeights(container) == beforeWeights)
+    }
+}
+
+@Suite("Full-rank telemetry follows the training row window")
+struct FullRankBatchTelemetryTests {
+    @Test(arguments: [Float.nan, .infinity, -.infinity])
+    func invalidLossUsesCompletedStep(_ loss: Float) throws {
+        let request = CorpusTrainRequest(corpus: CorpusSourceSpec(source: "local", maxRows: 4))
+        let initial = AdapterProgress(request, model: "m", data: "data", layerCount: 2)
+        let first = initial.advanced(by: 2)
+        #expect(initial.nonFiniteLossError == nil)
+        #expect(first.nonFiniteLossError == nil)
+        for previous in [initial, first] {
+            let error = try #require(previous.advanced(by: loss).nonFiniteLossError)
+            guard case .inferenceError(let message) = error else {
+                Issue.record("Unexpected error for non-finite loss")
+                return
+            }
+            #expect(message == "train: loss became non-finite at step \(previous.step + 1); checkpoint discarded")
+        }
+    }
+
+    @Test
+    func accumulatedStepsWrapRows() {
+        let rows = [2, 3, 5, 7, 11].map { DistillRow(tokens: Array(repeating: 1, count: $0), promptCount: 1) }
+        var request = CorpusTrainRequest(corpus: CorpusSourceSpec(source: "local", maxRows: rows.count))
+        request.fullRank = true
+        request.batchSize = 2
+        request.gradAccumSteps = 2
+        var hook = UMAOracleTrainingHook(sampler: { nil }, clock: { 3 })
+        _ = hook.finishFullRankStep(startedAt: 1, rows: rows, completedStep: 1, request: request)
+        #expect(hook.reducer.totalTokens == 2 + 3 + 5 + 7)
+        _ = hook.finishFullRankStep(startedAt: 2, rows: rows, completedStep: 2, request: request)
+        #expect(hook.reducer.totalTokens == 17 + 11 + 2 + 3 + 5)
     }
 }

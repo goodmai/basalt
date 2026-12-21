@@ -5,6 +5,8 @@ import argparse
 from dataclasses import asdict, dataclass, field
 import json
 import math
+import re
+import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -79,21 +81,43 @@ class HNetTrainConfig:
         expected = self.stages + 1
         for name, arr in (
             ("d_model", self.d_model),
-            ("d_intermediate", self.d_intermediate),
             ("num_heads", self.num_heads),
             ("num_key_value_heads", self.num_key_value_heads),
         ):
-            if len(arr) != expected or any(v <= 0 for v in arr):
+            if len(arr) != expected or any(type(v) is not int or v <= 0 for v in arr):
                 raise ValueError(f"{name} must have {expected} positive ints")
+        for dim, heads, kv in zip(self.d_model, self.num_heads, self.num_key_value_heads):
+            if heads % kv or dim % heads or (dim // heads) % 2:
+                raise ValueError("invalid attention head dimensions")
+        if len(self.d_intermediate) != expected or any(
+            type(v) is not int or not 0 <= v <= 2_147_483_647 for v in self.d_intermediate
+        ):
+            raise ValueError(f"d_intermediate must have {expected} nonnegative Int32 values")
+        if type(self.tie_word_embeddings) is not bool or type(self.d_conv) is not int or not 1 <= self.d_conv <= 1024:
+            raise ValueError("expected boolean tie_embeddings and integer d_conv in 1...1024")
+        if len(self.arch_layout) not in (expected, 2 * self.stages + 1):
+            raise ValueError("invalid arch_layout length")
+        for index, token in enumerate(self.arch_layout):
+            depth = min(index, 2 * self.stages - index)
+            if self.d_intermediate[depth] == 0 and not re.fullmatch(r"(?:m(?:0*[1-9][0-9]*)?)+", token.strip()):
+                raise ValueError(f"zero d_intermediate at depth {depth} requires only lowercase m blocks")
         if len(self.target_ratios) != self.stages:
             raise ValueError(f"target_ratios must have length {self.stages}")
         for ratio in self.target_ratios:
-            if not math.isfinite(ratio) or ratio <= 1.0:
+            if type(ratio) not in (float, int) or not 1.0 < ratio <= sys.float_info.max:
                 raise ValueError(f"target_ratio must be finite and > 1.0, got {ratio}")
+        if type(self.is_byte_level) is not bool or type(self.vocab_size) is not int:
+            raise ValueError("expected boolean is_byte_level and integer vocab_size")
+        if self.modality not in ("text_1d", "image_2d", "video_3d"):
+            raise ValueError("invalid modality")
+        for value in (self.rms_norm_eps, self.rope_theta, self.ratio_loss_weight):
+            if type(value) not in (float, int) or not 0 <= value <= sys.float_info.max:
+                raise ValueError("expected finite nonnegative model scalars")
+        float_limit = float(np.finfo(np.float32).max)
+        if not 0 < self.rms_norm_eps <= float_limit or not 0 < self.rope_theta <= float_limit:
+            raise ValueError("expected positive finite Float32 scales")
         if self.vocab_size <= 0 or (self.is_byte_level and self.vocab_size < 256):
             raise ValueError(f"invalid vocab_size={self.vocab_size} for is_byte_level={self.is_byte_level}")
-        if not math.isfinite(self.ratio_loss_weight) or self.ratio_loss_weight < 0.0:
-            raise ValueError(f"invalid ratio_loss_weight={self.ratio_loss_weight}")
         return self
 
     def to_basalt_config(self) -> dict[str, Any]:
@@ -284,34 +308,50 @@ def map_cartesia_pt_key(key: str) -> str | None:
     return None
 
 
+def _first_present(*values: Any) -> Any:
+    return next(value for value in values if value is not None)
+
+
+def _head_counts(depths: int, defaults: list[int], *sources: Any) -> list[int]:
+    raw = _first_present(*sources, defaults)
+    if type(raw) is int:
+        return [raw] * depths
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError("expected a head count or a list of head counts")
+    return list(raw)
+
+
 def build_basalt_hnet_config(raw_config: Mapping[str, Any]) -> dict[str, Any]:
-    d_model = [int(v) for v in raw_config.get("d_model", [512, 1024])]
-    stages = int(raw_config.get("stages", max(1, len(d_model) - 1)))
-    d_inter = [int(v) for v in raw_config.get("d_intermediate", [d * 2 for d in d_model])]
-    raw_layout = raw_config.get(
-        "arch_layout",
-        ["m4", "T22", "m4"] if stages == 1 else ["m4", "m4", "T22", "m4", "m4"],
-    )
-    arch_layout = flatten_arch_layout(raw_layout)
-    attn_cfg = raw_config.get("attn_cfg") if isinstance(raw_config.get("attn_cfg"), Mapping) else {}
+    dims = raw_config.get("d_model")
+    if dims is not None and not isinstance(dims, (list, tuple)):
+        raise ValueError("d_model must be an array")
+    stages = _first_present(raw_config.get("stages"), max(1, len(dims) - 1) if dims is not None else 1)
+    if type(stages) is not int or stages not in (1, 2):
+        raise ValueError("stages must be 1 or 2")
+    d_model = _first_present(dims, [512, 1024, 1536][:stages + 1])
+    if len(d_model) != stages + 1 or any(type(d) is not int or not 0 < d <= 2_147_483_647 for d in d_model):
+        raise ValueError("d_model must contain one positive Int32 per depth")
+    d_inter = _first_present(raw_config.get("d_intermediate"), [d * 2 for d in d_model])
+    if not isinstance(d_inter, (list, tuple)):
+        raise ValueError("d_intermediate must be an array")
+    default_layout = ["m4"] * stages + ["T12"] + ["m4"] * stages
+    arch_layout = flatten_arch_layout(_first_present(raw_config.get("arch_layout"), default_layout))
+    attention = raw_config.get("attn_cfg")
+    ssm = raw_config.get("ssm_cfg")
+    attn_cfg = {} if attention is None else attention
+    ssm_cfg = {} if ssm is None else ssm
+    if not isinstance(attn_cfg, Mapping) or not isinstance(ssm_cfg, Mapping):
+        raise ValueError("attn_cfg and ssm_cfg must be objects")
     default_heads = [max(1, d // 64) for d in d_model]
-    raw_heads = raw_config.get("num_heads") or attn_cfg.get("num_heads") or default_heads
-    if isinstance(raw_heads, int):
-        num_heads = [int(raw_heads)] * (stages + 1)
-    else:
-        num_heads = [int(v) for v in raw_heads]
-    raw_kv = (
-        raw_config.get("num_key_value_heads")
-        or raw_config.get("num_kv_heads")
-        or attn_cfg.get("num_kv_heads")
-        or num_heads
+    num_heads = _head_counts(stages + 1, default_heads, raw_config.get("num_heads"), attn_cfg.get("num_heads"))
+    num_kv_heads = _head_counts(
+        stages + 1, num_heads, raw_config.get("num_key_value_heads"), raw_config.get("num_kv_heads"),
+        attn_cfg.get("num_key_value_heads"), attn_cfg.get("num_kv_heads"),
     )
-    if isinstance(raw_kv, int):
-        num_kv_heads = [int(raw_kv)] * (stages + 1)
-    else:
-        num_kv_heads = [int(v) for v in raw_kv]
     default_ratios = [4.0] if stages == 1 else [4.0, 2.0]
-    target_ratios = [float(v) for v in raw_config.get("target_ratios", default_ratios)]
+    target_ratios = _first_present(raw_config.get("target_ratios"), default_ratios)
+    if not isinstance(target_ratios, (list, tuple)):
+        raise ValueError("target_ratios must be an array of numbers")
     cfg = HNetTrainConfig(
         model_type="hnet",
         stages=stages,
@@ -321,14 +361,14 @@ def build_basalt_hnet_config(raw_config: Mapping[str, Any]) -> dict[str, Any]:
         num_heads=tuple(num_heads),
         num_key_value_heads=tuple(num_kv_heads),
         target_ratios=tuple(target_ratios),
-        vocab_size=int(raw_config.get("vocab_size", 256)),
-        is_byte_level=bool(raw_config.get("is_byte_level", True)),
-        rms_norm_eps=float(raw_config.get("rms_norm_eps", 1e-5)),
-        rope_theta=float(raw_config.get("rope_theta", 10_000.0)),
-        modality=str(raw_config.get("modality", "text_1d")),
-        ratio_loss_weight=float(raw_config.get("ratio_loss_weight", 0.03)),
-        tie_word_embeddings=bool(raw_config.get("tie_word_embeddings", False)),
-        d_conv=int(raw_config.get("d_conv", 4)),
+        vocab_size=_first_present(raw_config.get("vocab_size"), 256),
+        is_byte_level=_first_present(raw_config.get("is_byte_level"), True),
+        rms_norm_eps=_first_present(raw_config.get("rms_norm_eps"), 1e-5),
+        rope_theta=_first_present(raw_config.get("rope_theta"), 10_000.0),
+        modality=_first_present(raw_config.get("modality"), "text_1d"),
+        ratio_loss_weight=_first_present(raw_config.get("ratio_loss_weight"), 0.03),
+        tie_word_embeddings=_first_present(raw_config.get("tie_word_embeddings"), raw_config.get("tie_embeddings"), False),
+        d_conv=_first_present(raw_config.get("d_conv"), ssm_cfg.get("d_conv"), 4),
     ).validate()
     return cfg.to_basalt_config()
 

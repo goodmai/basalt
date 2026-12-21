@@ -444,14 +444,6 @@ private extension ComposeGraphValidator {
         return issues
     }
 
-    private static let mappingKeyStart = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
-    private static let mappingKeyBody = mappingKeyStart.union(CharacterSet(charactersIn: "-."))
-
-    static func isValidMappingKey(_ key: String) -> Bool {
-        guard !key.isEmpty, key.count <= 128, let first = key.unicodeScalars.first else { return false }
-        return mappingKeyStart.contains(first) && key.unicodeScalars.allSatisfy(mappingKeyBody.contains)
-    }
-
     static func validateToolStep(_ step: GraphStepSpec, prefix: String) -> [ComposeSpec.Issue] {
         guard let tool = step.tool?.trimmingCharacters(in: .whitespacesAndNewlines), !tool.isEmpty else {
             return [.init("\(prefix).tool", "a tool step needs a basalt MCP tool name")]
@@ -486,6 +478,14 @@ private extension ComposeGraphValidator {
 }
 
 extension ComposeGraphValidator {
+    private static let mappingKeyStart = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
+    private static let mappingKeyBody = mappingKeyStart.union(CharacterSet(charactersIn: "-."))
+
+    static func isValidMappingKey(_ key: String) -> Bool {
+        guard !key.isEmpty, key.count <= 128, let first = key.unicodeScalars.first else { return false }
+        return mappingKeyStart.contains(first) && key.unicodeScalars.allSatisfy(mappingKeyBody.contains)
+    }
+
     static func validateGraphCalls(_ graphs: [String: ComposeGraphSpec]) -> [ComposeSpec.Issue] {
         var issues: [ComposeSpec.Issue] = []
         var memoDepth: [String: Int] = [:]

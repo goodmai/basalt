@@ -49,35 +49,16 @@ extension MemoryCapController {
         }
         let reserveMiB = try parseOptionalWholeInt(dict["reserve_mib"], field: "reserve_mib")
         let device = dict.keys.contains("device") ? try parseOptionalWholeInt(dict["device"], field: "device") : nil
-        if let device {
-            guard reserveMiB != nil else {
-                throw .invalidRequestStructure(details: "device cannot be combined with null reserve_mib")
-            }
-            guard device >= 0 else {
-                throw .invalidRequestStructure(details: "device must be >= 0")
-            }
-        }
-        if let reserveMiB, reserveMiB < 0 {
-            throw .invalidRequestStructure(details: "reserve_mib must be >= 0")
-        }
+        try ElasticVRAMConfig.validate(reserveMiB: reserveMiB, device: device)
         return ElasticVRAMRequest(reserveMiB: reserveMiB, device: device)
     }
 
     private static func parseOptionalWholeInt(_ raw: Any?, field: String) throws(BasaltError) -> Int? {
         guard let raw, !(raw is NSNull) else { return nil }
-        guard let number = raw as? NSNumber else {
+        guard let number = raw as? NSNumber, case .integer(let value) = JSONNumber(number) else {
             throw .invalidRequestStructure(details: "\(field) must be a whole integer or null")
         }
-        if CFGetTypeID(number) == CFBooleanGetTypeID() {
-            throw .invalidRequestStructure(details: "\(field) must be a whole integer, not a boolean")
-        }
-        let doubleValue = number.doubleValue
-        guard doubleValue.isFinite, doubleValue.rounded(.towardZero) == doubleValue,
-              doubleValue >= Double(Int.min), doubleValue <= Double(Int.max)
-        else {
-            throw .invalidRequestStructure(details: "\(field) must be a whole integer")
-        }
-        return number.intValue
+        return value
     }
 
     private func encodeElasticJSON<T: Encodable>(_ value: T, status: HTTPResponse.Status = .ok) -> Response {

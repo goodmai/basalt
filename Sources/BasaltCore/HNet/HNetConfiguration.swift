@@ -125,6 +125,9 @@ public struct HNetConfiguration: Codable, Sendable, Equatable {
         case ratioLossWeight = "ratio_loss_weight"
         case protectedWeightSubstrings = "protected_weight_substrings"
         case tieWordEmbeddings = "tie_word_embeddings"
+        case tieEmbeddings = "tie_embeddings"
+        case attentionConfig = "attn_cfg"
+        case ssmConfig = "ssm_cfg"
         case dConv = "d_conv"
     }
 
@@ -226,12 +229,18 @@ extension HNetConfiguration {
             modality: decodedModality
         )
         self.modelType = try c.decodeIfPresent(String.self, forKey: .modelType) ?? Self.modelType
-        if let heads = try c.decodeIfPresent([Int].self, forKey: .numHeads) {
+        let attention = try Self.section(.attentionConfig, from: c)
+        let ssm = try Self.section(.ssmConfig, from: c)
+        if let heads = try c.decodeIfPresent([Int].self, forKey: .numHeads)
+            ?? attention?.decodeIfPresent([Int].self, forKey: .numHeads)
+        {
             self.numHeads = heads
             self.numKVHeads = heads
         }
         if let kvHeads = try c.decodeIfPresent([Int].self, forKey: .numKVHeads)
             ?? c.decodeIfPresent([Int].self, forKey: .numKVHeadsShort)
+            ?? attention?.decodeIfPresent([Int].self, forKey: .numKVHeads)
+            ?? attention?.decodeIfPresent([Int].self, forKey: .numKVHeadsShort)
         {
             self.numKVHeads = kvHeads
         }
@@ -244,8 +253,10 @@ extension HNetConfiguration {
         self.ratioLossWeight = try c.decodeIfPresent(Double.self, forKey: .ratioLossWeight) ?? 0.03
         self.protectedWeightSubstrings = try c.decodeIfPresent([String].self, forKey: .protectedWeightSubstrings)
             ?? Self.defaultProtectedWeightSubstrings
-        self.tieWordEmbeddings = try c.decodeIfPresent(Bool.self, forKey: .tieWordEmbeddings) ?? false
-        self.dConv = try c.decodeIfPresent(Int.self, forKey: .dConv) ?? 4
+        self.tieWordEmbeddings = try c.decodeIfPresent(Bool.self, forKey: .tieWordEmbeddings)
+            ?? c.decodeIfPresent(Bool.self, forKey: .tieEmbeddings) ?? false
+        self.dConv = try c.decodeIfPresent(Int.self, forKey: .dConv)
+            ?? ssm?.decodeIfPresent(Int.self, forKey: .dConv) ?? 4
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -267,6 +278,14 @@ extension HNetConfiguration {
         try c.encode(protectedWeightSubstrings, forKey: .protectedWeightSubstrings)
         try c.encode(tieWordEmbeddings, forKey: .tieWordEmbeddings)
         try c.encode(dConv, forKey: .dConv)
+    }
+
+    private static func section(
+        _ key: CodingKeys,
+        from container: KeyedDecodingContainer<CodingKeys>
+    ) throws -> KeyedDecodingContainer<CodingKeys>? {
+        guard container.contains(key), try !container.decodeNil(forKey: key) else { return nil }
+        return try container.nestedContainer(keyedBy: CodingKeys.self, forKey: key)
     }
 
     private static func decodeArchLayout(from container: KeyedDecodingContainer<CodingKeys>) throws -> [String]? {
@@ -310,7 +329,7 @@ extension HNetConfiguration {
     private func validateDimensions() throws(BasaltError) {
         for idx in 0 ..< dModel.count {
             guard (1 ... HNetSpatialConfig.maxDModel).contains(dModel[idx]),
-                  (1 ... Int(Int32.max)).contains(dIntermediate[idx]) else {
+                  (0 ... Int(Int32.max)).contains(dIntermediate[idx]) else {
                 throw invalid("d_model or d_intermediate at depth \(idx) is outside the supported range")
             }
             guard numHeads[idx] > 0, numKVHeads[idx] > 0 else {
@@ -367,6 +386,9 @@ extension HNetConfiguration {
         for (index, token) in archLayout.enumerated() {
             let depth = index <= stages ? index : 2 * stages - index
             let copies = compact && depth < stages ? 2 : 1
+            if dIntermediate[depth] == 0, token.contains(where: { $0.isLetter && $0 != "m" }) {
+                throw invalid("zero d_intermediate at depth \(depth) requires only lowercase m blocks")
+            }
             let width = dModel[depth]
             let maxColumns = Self.maxLayerMatrixElements / width
             guard width <= maxColumns else {

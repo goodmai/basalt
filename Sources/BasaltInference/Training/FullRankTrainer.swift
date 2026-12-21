@@ -53,6 +53,7 @@ struct FullRankSession {
     let layerIndices: [Int]
     let ulmfit: ULMFiTController?
     let allCandidateKeys: Set<String>
+    let trainingSampler: UMAOracleTrainingHook.Sampler
 }
 
 public enum FullRankTrainer {
@@ -76,7 +77,7 @@ public enum FullRankTrainer {
             let container = steps.container
             let outcome = await container.perform { context -> Result<FullRankOutcome, BasaltError> in
                 do {
-                    return .success(try trainSync(input, context: context))
+                    return .success(try trainSync(input, context: context, sampler: steps.trainingSampler))
                 } catch let err as BasaltError {
                     return .failure(err)
                 } catch {
@@ -102,7 +103,9 @@ public enum FullRankTrainer {
         }
     }
 
-    static func trainSync(_ input: FullRankTrainInput, context: ModelContext) throws -> FullRankOutcome {
+    static func trainSync(
+        _ input: FullRankTrainInput, context: ModelContext, sampler: @escaping UMAOracleTrainingHook.Sampler
+    ) throws -> FullRankOutcome {
         let rows = try CorpusAdapterRunner.prepareRows(
             split: input.split, markers: input.markers, request: input.request, context: context
         )
@@ -130,18 +133,16 @@ public enum FullRankTrainer {
             paramCount: selection.paramCount,
             layerIndices: selection.layerIndices,
             ulmfit: ulmfitController,
-            allCandidateKeys: candidateKeys
+            allCandidateKeys: candidateKeys,
+            trainingSampler: sampler
         )
         var keepCheckpointOnExit = input.request.checkpointEvery > 0 || input.request.resume
         defer { cleanupModel(context.model, session: session, keepCheckpoint: keepCheckpointOnExit) }
         var progress = try initializeOrResume(context: context, rows: rows, identity: &identity, session: session)
         let resumedAt = input.request.resume ? progress.step : nil
-        let oracleHook = UMAOracleTrainingHook.wrapFullRankStepHook(
-            model: context.model, rows: rows.train, batchSize: input.request.batchSize, inner: input.stepHook
-        )
         let loop = try runLoop(
             context: context, rows: rows.train, session: session,
-            progress: &progress, keepCheckpointOnExit: &keepCheckpointOnExit, stepHook: oracleHook
+            progress: &progress, keepCheckpointOnExit: &keepCheckpointOnExit, stepHook: input.stepHook
         )
         session.ulmfit?.restorePEFTUnfrozen(model: context.model, peftKeys: session.allCandidateKeys)
         let nllAfter = MLXInferenceEngine.nll(rows.heldOut, context.model)

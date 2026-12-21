@@ -1,6 +1,27 @@
 import Foundation
 
 extension ModelOrchestratorActor {
+    func prepareMemoryTransition() async {
+        state = .reduce(state, .memoryTransition(true))
+        await memoryControls.exclusively {}
+    }
+
+    func performUnload(persist: Bool = false) async -> (path: String, modelId: String) {
+        let model = (state.modelPath, state.modelId)
+        await prepareMemoryTransition()
+        defer { state = .reduce(state, .memoryTransition(false)) }
+        if persist {
+            await engine.persistPromptCache(within: .seconds(5))
+            await engine.persistExpertProfile()
+            await engine.releaseCaches()
+        }
+        await engine.unload()
+        state = .reduce(state, .unloaded)
+        await telemetry.setModelMemory(mb: 0)
+        await telemetry.setActiveWeightBytes(0)
+        return model
+    }
+
     public func unloadModel() async {
         await gate.exclusively { _ = await self.performUnload() }
     }

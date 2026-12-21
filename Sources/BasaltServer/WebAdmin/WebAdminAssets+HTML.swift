@@ -217,10 +217,11 @@ public enum WebAdminAssets {
         <div class="btn-row">
           <button class="btn btn-primary bench-btn" data-suite="throughput" type="button">Throughput (PP/TG)</button>
           <button class="btn btn-secondary bench-btn" data-suite="long_context" type="button">Long Context (4K..128K)</button>
-          <button class="btn btn-secondary bench-btn" data-suite="accuracy" type="button">Accuracy Corpus</button>
+          <button class="btn btn-secondary bench-btn" data-suite="accuracy" type="button" data-i18n="history.responses">Response check</button>
         </div>
       </div>
       <div id="benchmark-output" class="bench-table-wrap" aria-live="polite"></div>
+      \#(historyHTML)
     </article>
   </main>
 

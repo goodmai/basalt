@@ -181,6 +181,10 @@ package struct PHOTONSpeculativeSession {
     package var totalEmittedTokens: Int
     package var budgetState: PHOTONSpeculativeBudgetState
     package let decodingMode: PHOTONDecodingMode
+
+    func requiresSnapshot(beforeWriting count: Int) -> Bool {
+        targetCache.contains { $0.isSnapshotOnly || !$0.isTrimmable(after: count) }
+    }
 }
 
 package final class PHOTONSpeculativeDrafter {
@@ -485,7 +489,7 @@ extension PHOTONSpeculativeDrafter {
                 session: &session, draftTokens: draftTokens, stepSnapshots: stepSnapshots, baseOffset: baseOffset, eosTokenId: eosTokenId
             )
         case .stochastic, .stochasticChildProbs, .philoxStochastic:
-            let needsSnapshot = eosTokenId != nil && session.targetCache.contains { !$0.isTrimmable || $0.isSnapshotOnly }
+            let needsSnapshot = eosTokenId != nil && session.requiresSnapshot(beforeWriting: draftTokens.count + 1)
             let savedTarget = needsSnapshot ? session.targetCache.map { $0.copy() } : nil
             let savedState = session.targetState
             let topology = try PHOTONSpeculativeDecodeCore.buildLinearTopology(anchorToken: session.anchor, draftTokens: draftTokens)
@@ -523,7 +527,7 @@ extension PHOTONSpeculativeDrafter {
         eosTokenId: Int?
     ) throws(BasaltError) -> Bool {
         let fed = [session.anchor] + draftTokens
-        let needsSnapshot = session.targetCache.contains { !$0.isTrimmable || $0.isSnapshotOnly }
+        let needsSnapshot = session.requiresSnapshot(beforeWriting: fed.count)
         let savedTarget = needsSnapshot ? session.targetCache.map { $0.copy() } : nil
         let savedState = session.targetState
         let out = target(LMInput.Text(tokens: MLXArray(fed.map(Int32.init)).reshaped(1, fed.count)), cache: session.targetCache, state: session.targetState)
@@ -550,7 +554,7 @@ extension PHOTONSpeculativeDrafter {
         )
     }
 
-    private func rewindTargetCache(
+    func rewindTargetCache(
         session: inout PHOTONSpeculativeSession,
         savedTarget: [any KVCache]?,
         savedState: LMOutput.State?,

@@ -258,7 +258,7 @@ struct AdaLoRARuntimeParityTests {
         req.batchSize = 2
         req.checkpointEvery = 2
         req.output = dir.appending(component: "out").path
-        let report = try await engine.trainCorpus(req, lease: nil)
+        let report = try await CorpusTrainingFixture.train(engine, req)
         #expect(report.losses.count == 4)
         #expect(report.provenance?.adaLoRARanks != nil)
 

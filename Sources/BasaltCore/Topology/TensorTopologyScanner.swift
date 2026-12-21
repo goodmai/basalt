@@ -78,7 +78,10 @@ public struct TensorTopologyScanner: Sendable {
 }
 
 extension TensorTopologyScanner {
-    private func scanWithOverrides(directory: URL, overrides: [String: TopologyConfigValue]) throws(BasaltError) -> CheckpointTopology {
+    func scanWithOverrides(
+        directory: URL, overrides: [String: TopologyConfigValue],
+        observe: ((String, Int32) throws(BasaltError) -> Void)? = nil
+    ) throws(BasaltError) -> CheckpointTopology {
         let dirURL = try TopologyFileGuard.validateDirectory(directory)
         let config = try loadConfig(in: dirURL, overrides: overrides)
         let mediaDir = ArchitectureIntrospector.resolveMediaDiTShardDirectory(dirURL: dirURL, config: config)
@@ -86,7 +89,7 @@ extension TensorTopologyScanner {
             ? ArchitectureIntrospector.resolveMagentaShardDirectory(dirURL: dirURL, config: config)
             : mediaDir
         let shardDir = try TopologyFileGuard.validateDirectory(candidateDir)
-        let discovery = try discoverShards(in: shardDir)
+        let discovery = try discoverShards(in: shardDir, streaming: observe != nil)
         var allDescriptors: [TensorDescriptor] = []
         var mergedMetadata: [String: String] = [:]
         var seenTensorShard: [String: String] = [:]
@@ -99,7 +102,10 @@ extension TensorTopologyScanner {
                 throw .weightsCorrupted(path: shardURL.path, reason: "referenced safetensors shard is missing")
             }
             defer { _ = Darwin.close(opened.fd) }
-            totalBytes += opened.fileSize
+            try observe?(shardName, opened.fd)
+            let (total, overflow) = totalBytes.addingReportingOverflow(opened.fileSize)
+            guard !overflow else { throw .weightsCorrupted(path: dirURL.path, reason: "Checkpoint size overflow") }
+            totalBytes = total
             let header = try SafetensorsHeaderReader.readHeader(
                 fd: opened.fd, fileSize: opened.fileSize, shardID: shardName, path: shardURL.path
             )
@@ -114,6 +120,9 @@ extension TensorTopologyScanner {
         }
 
         if let expectedMap = discovery.weightMap {
+            if observe != nil, expectedMap.count != seenTensorShard.count {
+                throw .modelConfigurationInvalid(path: dirURL.path, reason: "Incomplete streaming checkpoint index")
+            }
             for (tensorName, expectedShard) in expectedMap where seenTensorShard[tensorName] != expectedShard {
                 throw .modelConfigurationInvalid(
                     path: dirURL.path,
@@ -145,11 +154,15 @@ extension TensorTopologyScanner {
         return try loadYAMLConfigFallback(in: dirURL, overrides: overrides)
     }
 
-    private func discoverShards(in dirURL: URL) throws(BasaltError) -> (shardNames: [String], weightMap: [String: String]?) {
-        for indexName in ["model.safetensors.index.json", "diffusion_pytorch_model.safetensors.index.json"] {
+    private func discoverShards(in dirURL: URL, streaming: Bool) throws(BasaltError) -> (shardNames: [String], weightMap: [String: String]?) {
+        let indexes = streaming
+            ? ["model.safetensors.index.json", "consolidated.safetensors.index.json"]
+            : ["model.safetensors.index.json", "diffusion_pytorch_model.safetensors.index.json"]
+        for indexName in indexes {
             let indexURL = dirURL.appending(component: indexName)
             guard let indexData = try TopologyFileGuard.readChildFileNoFollow(at: indexURL, under: dirURL, maxBytes: Self.maxIndexBytes, allowMissing: true) else { continue }
-            guard let json = try? JSONSerialization.jsonObject(with: indexData) as? [String: Any],
+            guard !streaming || OrderedJSON.parse(indexData) != nil,
+                  let json = try? JSONSerialization.jsonObject(with: indexData) as? [String: Any],
                   let weightMap = json["weight_map"] as? [String: String], !weightMap.isEmpty else {
                 throw .modelConfigurationInvalid(path: indexURL.path, reason: "malformed \(indexName)")
             }

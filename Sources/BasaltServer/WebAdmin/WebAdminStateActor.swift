@@ -34,6 +34,7 @@ public actor WebAdminStateActor {
     private var hotCacheOffsetMB: Double = 0
     private var coldCacheOffsetMB: Double = 0
     private var benchmarkCounter: UInt64 = 0
+    nonisolated let benchmarkSession = UUID().uuidString
 
     public init(initialSettings: WebAdminSettings = WebAdminSettings()) {
         self.settings = initialSettings

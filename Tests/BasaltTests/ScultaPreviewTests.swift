@@ -9,6 +9,26 @@ import Testing
 @Suite("Sculta live Metal viewport", .serialized)
 @MainActor
 struct ScultaPreviewTests {
+    @Test("Key repeat cannot restart an orbit stopped by reset or focus loss")
+    func orbitRequiresFreshPress() throws {
+        var motion: ScultaStage.Motion?
+        _ = ScultaStage.handleOrbitKey(.rightArrow, phase: .down, modifiers: .option, motion: &motion)
+        let held = try #require(motion)
+        _ = ScultaStage.handleOrbitKey(.rightArrow, phase: .repeat, modifiers: .option, motion: &motion)
+        #expect(motion == held)
+        _ = ScultaStage.handleOrbitKey(.rightArrow, phase: .repeat, modifiers: [], motion: &motion)
+        #expect(motion == nil)
+        _ = ScultaStage.handleOrbitKey(.rightArrow, phase: .down, modifiers: .option, motion: &motion)
+        #expect(motion?.held == true)
+        motion = nil
+        _ = ScultaStage.handleOrbitKey(.rightArrow, phase: .repeat, modifiers: .option, motion: &motion)
+        #expect(motion == nil)
+        _ = ScultaStage.handleOrbitKey(.rightArrow, phase: .down, modifiers: .option, motion: &motion)
+        #expect(motion?.held == true)
+        _ = ScultaStage.handleOrbitKey(.rightArrow, phase: .up, modifiers: [], motion: &motion)
+        #expect(motion == nil)
+    }
+
     @Test func orbitAndCompare() async throws {
         let a = try #require(ScultaArtifact(ScultaChatTests.message(ScultaChatTests.base)))
         let b = try #require(ScultaArtifact(ScultaChatTests.message(ScultaChatTests.changed)))

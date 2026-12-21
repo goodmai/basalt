@@ -13,7 +13,7 @@ struct ScultaMetalTests {
         if bits > 0 { quantize(model: model, groupSize: 32, bits: bits) }
         let view = try #require(WeightView.all(in: model).first { $0.name == XRayTensorTests.downProj })
         let before = view.array.asData(access: .copy).data
-        let actual = try view.relief(row: 30, column: 95, grid: 3)
+        let actual = try view.relief(in: model, row: 30, column: 95, grid: 3)
         let full = view.rows(0..<64).asType(.float32)
         #expect(actual.cells.count == 9)
         for (i, cell) in actual.cells.enumerated() {
@@ -69,12 +69,96 @@ struct ScultaMetalTests {
         #expect(relief.cells.allSatisfy { $0.mean == 1 && $0.rms == 1 })
     }
 
+    @Test("Sculta distinguishes standard four-bit affine weights from learned MACaQ levels", arguments: [false, true])
+    func affineLayout(_ learned: Bool) throws {
+        let model = try TinyModel.make(.qwen3)
+        let key = XRayTensorTests.downProj
+        if learned {
+            var spec = MACaQLayerSpec(bits: 4, groupSize: 32, mode: .affine, hadamardBlock: 32)
+            spec.levels = true
+            let path = String(key.dropLast(".weight".count))
+            try MACaQNativeLoader.install([path: spec], in: model)
+            let updates = [
+                (path + ".levels", MLXArray(LearnedLevelsMetalTests.sampleLevels).asType(.bfloat16)),
+                (path + ".scales", MLXArray.ones([64, 4], dtype: .bfloat16))
+            ]
+            try model.update(parameters: ModuleParameters.unflattened(updates), verify: .noUnusedKeys)
+        } else {
+            quantize(model: model, groupSize: 32, bits: 4)
+        }
+        model.train(false)
+        let view = try #require(WeightView.all(in: model).first { $0.name == key })
+        guard case .standard(let layer, let scales, let biases, nil)? = view.quantization else {
+            Issue.record("Expected affine storage with no global scale")
+            return
+        }
+        #expect(layer.mode == .affine && layer.bits == 4 && layer.groupSize == 32)
+        #expect(view.array.dtype == .uint32 && view.array.shape == [64, 16])
+        #expect(scales.shape == [64, 4] && biases?.shape == scales.shape)
+        if learned {
+            let custom = try #require(layer as? MACaQQuantizedLinear)
+            let levels = try #require(custom.levels)
+            #expect(levels.shape == [16] && levels[0].item(Float.self) == -1)
+            #expect(throws: BasaltError.self) { try view.relief(in: model, row: 0, column: 0, grid: 1) }
+        } else {
+            let relief = try view.relief(in: model, row: 0, column: 0, grid: 1)
+            #expect(relief.cells.count == 1)
+            let cell = try #require(relief.cells.first)
+            #expect(cell.rms > 0)
+        }
+    }
+
+    @Test("Sculta refuses compressed cores and rotated weights without learned levels", arguments: [false, true])
+    func opaqueLayout(rotated: Bool) throws {
+        let model = try TinyModel.make(.qwen3)
+        let tensor = XRayTensorTests.downProj
+        let path = String(tensor.dropLast(".weight".count))
+        if rotated {
+            let spec = MACaQLayerSpec(bits: 4, groupSize: 32, mode: .affine, hadamardBlock: 32)
+            try MACaQNativeLoader.install([path: spec], in: model)
+        } else {
+            let layer = Tucker3DLinear.placeholder(
+                outFeatures: 64, inFeatures: 128, inputRank: 8, hasBias: false, dtype: .float16
+            )
+            model.update(modules: ModuleChildren.unflattened([(path, layer)]))
+        }
+        let view = try #require(WeightView.all(in: model).first { $0.name == tensor })
+        #expect(throws: BasaltError.self) { try view.relief(in: model, row: 0, column: 0, grid: 1) }
+    }
+
+    @Test("Small-M wrappers and activation-only transforms preserve the standard affine weight layout")
+    func affineWrappers() throws {
+        let model = try TinyModel.make(.qwen3)
+        quantize(model: model, groupSize: 32, bits: 4)
+        let tensor = XRayTensorTests.downProj
+        let path = String(tensor.dropLast(".weight".count))
+        let modules = model.namedModules()
+        let base = try #require(modules.first { $0.0 == path }?.1 as? QuantizedLinear)
+        let embedding = try #require(modules.first { $0.1 is QuantizedEmbedding })
+        let table = try #require(embedding.1 as? QuantizedEmbedding)
+        func cells(_ key: String) throws -> String {
+            let view = try #require(WeightView.all(in: model).first { $0.name == key })
+            return try view.relief(in: model, row: 0, column: 0, grid: 2).render()
+        }
+        let original = try cells(tensor)
+        let embedded = try cells(embedding.0 + ".weight")
+        let replacements: [(String, Module)] = [
+            (path, SmallMQuantizedLinear(replacing: base)),
+            (embedding.0, SmallMQuantizedEmbedding(replacing: table)),
+        ]
+        model.update(modules: ModuleChildren.unflattened(replacements))
+        #expect(try cells(tensor) == original)
+        #expect(try cells(embedding.0 + ".weight") == embedded)
+        model.update(modules: ModuleChildren.unflattened([(path, StaticW4A8Linear(replacing: base))]))
+        #expect(try cells(tensor) == original)
+    }
+
     @Test func nonAffine() throws {
         let model = try TinyModel.make(.qwen3)
         model.train(false)
         quantize(model: model, groupSize: 32, bits: 4, mode: .mxfp4)
         let view = try #require(WeightView.all(in: model).first { $0.name == XRayTensorTests.downProj })
-        #expect(throws: BasaltError.self) { try view.relief(row: 0, column: 0, grid: 1) }
+        #expect(throws: BasaltError.self) { try view.relief(in: model, row: 0, column: 0, grid: 1) }
     }
 
     @Test func invalidValues() throws {
@@ -86,10 +170,11 @@ struct ScultaMetalTests {
         #expect(throws: BasaltError.self) { try ScultaWeightTiles.reduce(MLXArray.ones([2, 1]), window: window) }
     }
 
-    @Test func unsupported() {
+    @Test func unsupported() throws {
+        let model = try TinyModel.make(.qwen3)
         for matrix in [MLXArray.zeros([2]), MLXArray.zeros([2, 2, 3]), MLXArray.zeros([1, 2], dtype: .uint32)] {
             let view = WeightView(name: "not-weight", array: matrix, quantization: nil)
-            #expect(throws: BasaltError.self) { try view.relief(row: 0, column: 0, grid: 1) }
+            #expect(throws: BasaltError.self) { try view.relief(in: model, row: 0, column: 0, grid: 1) }
         }
         #expect(throws: BasaltError.self) { try WeightWindow(shape: [16, 16], row: 0, column: 16, grid: 1) }
         #expect(throws: BasaltError.self) { try WeightWindow(shape: [16, 65_537], row: 0, column: 0, grid: 1) }

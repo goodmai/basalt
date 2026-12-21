@@ -72,6 +72,31 @@ struct ScultaTests {
         #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).count == 3)
     }
 
+    @Test("Direct relative directories and explicit Compose paths have deterministic cache priority", TrainingScratch())
+    func relativeModelDirectory() throws {
+        let root = try TrainingScratch.make()
+        let relative = "org/checkpoint"
+        let args = ["--model", relative, "--prompt", "box", "--out", "box.sculta"]
+        let options = try ScultaCommand.parse(args).options
+        let alias = try ScultaCommand.parse(["--model", "cad", "--prompt", "box", "--out", "box.sculta"]).options
+        let local = ComposeSpec.Model(source: .local(relative))
+        var spec = ComposeSpec(name: "demo", models: ["cad": local], answer: "cad")
+        let cached = ModelCache.cacheDir(for: relative, root: root)
+        func exists(_ path: String) -> Bool {
+            path == relative || path == "./" + relative || PosixIO.isDirectory(path: path)
+        }
+        #expect(try options.modelPath(spec: nil, cacheRoot: root, isDirectory: exists) == "./" + relative)
+        #expect(throws: ValidationError.self) {
+            try alias.modelPath(spec: spec, cacheRoot: root, isDirectory: exists)
+        }
+        try FileManager.default.createDirectory(at: cached, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: cached.appending(path: "config.json"))
+        #expect(try options.modelPath(spec: nil, cacheRoot: root, isDirectory: exists) == cached.path)
+        #expect(try alias.modelPath(spec: spec, cacheRoot: root, isDirectory: exists) == cached.path)
+        spec.models["cad"]?.source = .local("./" + relative)
+        #expect(try alias.modelPath(spec: spec, cacheRoot: root, isDirectory: exists) == "./" + relative)
+    }
+
     @Test func composeAlias() throws {
         let args = ["--model", "cad", "--tensor", "m.weight", "--row", "2", "--out", "tiles.sculta"]
         let direct = try BasaltCLI.parseAsRoot(["sculta"] + args)

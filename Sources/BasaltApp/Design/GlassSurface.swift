@@ -50,7 +50,7 @@ public struct AdaptiveGlassModifier<S: InsettableShape>: ViewModifier {
     }
 
     public func body(content: Content) -> some View {
-        let labelColor = colorScheme == .dark ? Color.white.opacity(0.94) : Color.black.opacity(0.88)
+        let labelColor = colorScheme.glassLabel
         if policy.usesLiquidGlass {
             content
                 .foregroundStyle(labelColor)
@@ -100,13 +100,47 @@ public struct AdaptiveGlassModifier<S: InsettableShape>: ViewModifier {
     }
 }
 
+private extension ColorScheme {
+    var glassLabel: Color {
+        self == .dark ? Color.white.opacity(0.94) : Color.black.opacity(0.88)
+    }
+}
+
+struct WorkspaceActionStyle: ButtonStyle {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
+    var prominent = false
+    private static let lightDanger = OKLCHThemeGenerator.lightPalette(from: OKLCHThemeSeed.presets[0]).danger.swiftUIColor
+    private static let darkDanger = OKLCHThemeGenerator.darkPalette(derivedFrom: OKLCHThemeSeed.presets[0]).danger.swiftUIColor
+
+    static func danger(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? darkDanger : lightDanger
+    }
+
+    func makeBody(configuration: Configuration) -> some View {
+        let emphasized = isEnabled && prominent
+        let label = configuration.role == .destructive ? Self.danger(colorScheme) : colorScheme.glassLabel
+        let fill = emphasized ? Color.accentColor : colorScheme.glassLabel
+        configuration.label
+            .symbolRenderingMode(.monochrome)
+            .foregroundStyle(label)
+            .tint(label)
+            .fontWeight(emphasized ? .semibold : .regular)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(fill.opacity(configuration.isPressed ? 0.28 : emphasized ? 0.18 : 0.08), in: .capsule)
+            .contentShape(.capsule)
+            .opacity(isEnabled ? 1 : 0.55)
+    }
+}
+
 public struct AdaptiveGlassButtonModifier: ViewModifier {
     let prominent: Bool
     @Environment(\.glassSurfacePolicy) private var policy
     @Environment(\.colorScheme) private var colorScheme
 
     public func body(content: Content) -> some View {
-        let labelColor = colorScheme == .dark ? Color.white.opacity(0.94) : Color.black.opacity(0.88)
+        let labelColor = colorScheme.glassLabel
         if policy.usesLiquidGlass {
             if prominent {
                 content.buttonStyle(.glassProminent)

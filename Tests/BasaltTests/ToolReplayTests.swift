@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import HTTPTypes
 import Hummingbird
@@ -7,6 +8,111 @@ import Testing
 @testable import BasaltCore
 @testable import BasaltInference
 @testable import BasaltServer
+
+private enum ToolReplayEvidence {
+    static func save(stats: Data, frontier: Data, model: String, to url: URL) throws {
+        let observed = try JSONDecoder().decode(FrontierTelemetryResponse.self, from: frontier)
+        guard observed.loaded, !model.isEmpty, observed.modelId == model else {
+            throw BasaltError.invalidRequestStructure(details: "Tool replay telemetry does not identify the loaded checkpoint")
+        }
+        let directory = try PosixIO.openDirectory(path: url.deletingLastPathComponent().path)
+        let statsName = url.lastPathComponent + ".stats.json"
+        let frontierName = url.lastPathComponent + ".frontier.json"
+        let exclusive = O_CREAT | O_WRONLY | O_EXCL
+        var committed = false
+        let statsFile = try PosixIO.openAt(directory: directory, name: statsName, flags: exclusive, mode: 0o600)
+        defer { if !committed { rollback(statsFile, in: directory, name: statsName) } }
+        let frontierFile = try PosixIO.openAt(directory: directory, name: frontierName, flags: exclusive, mode: 0o600)
+        defer { if !committed { rollback(frontierFile, in: directory, name: frontierName) } }
+        try statsFile.writeAll(stats)
+        try frontierFile.writeAll(frontier)
+        committed = true
+    }
+
+    private static func rollback(
+        _ file: borrowing PosixFileDescriptor, in directory: borrowing PosixFileDescriptor, name: String
+    ) {
+        var opened = Darwin.stat()
+        var current = Darwin.stat()
+        guard fstat(file.rawValue, &opened) == 0,
+              fstatat(directory.rawValue, name, &current, AT_SYMLINK_NOFOLLOW) == 0,
+              opened.st_dev == current.st_dev, opened.st_ino == current.st_ino else { return }
+        _ = unlinkat(directory.rawValue, name, 0)
+    }
+}
+
+@Suite("Tool replay evidence", TrainingScratch())
+struct ToolReplayEvidenceTests {
+    @Test
+    func checkpointLabels() {
+        let id = UUID()
+        let revision = String(repeating: "a", count: 40)
+        let hub = URL(fileURLWithPath: "/cache/models--org--name/snapshots/" + revision)
+        let known = ModelRunLog.replayIdentity(for: hub, id: id)
+        #expect(known.model == "org/name")
+        #expect(known.revision == revision)
+        for path in [
+            "/Users/example/Models/private-checkpoint", "/private/user/work/model",
+            "/cache/models--org--name/other/" + revision, "/cache/models--org--name/snapshots/local",
+            "/cache/models--..--name/snapshots/" + revision,
+            "/cache/models--wrong--models--org--name/snapshots/" + revision,
+            "/cache/models--org--name/snapshots/" + String(repeating: "Ａ", count: 40)
+        ] {
+            let local = ModelRunLog.replayIdentity(for: URL(fileURLWithPath: path), id: id)
+            #expect(local.model == "local-" + id.uuidString)
+            #expect(local.revision == "unverified")
+        }
+    }
+
+    @Test
+    func ordinaryLocalRunHidesParentDirectory() {
+        let folder = URL(fileURLWithPath: "/Users/example/Models/private-checkpoint")
+        let local = ModelRunLog.replayIdentity(for: folder)
+        #expect(local.model.hasPrefix("local-"))
+        #expect(UUID(uuidString: String(local.model.dropFirst(6))) != nil)
+        #expect(local.revision == "unverified")
+    }
+
+    @Test
+    func differentOrMissingModel() throws {
+        let dir = try TrainingScratch.make()
+        let url = dir.appending(component: "replay")
+        for (loaded, id) in [(true, ""), (false, "test"), (true, "other")] {
+            let frontier = try JSONEncoder().encode(FrontierTelemetryResponse(loaded: loaded, modelId: id))
+            #expect(throws: BasaltError.self) {
+                try ToolReplayEvidence.save(stats: Data(), frontier: frontier, model: "test", to: url)
+            }
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).isEmpty)
+    }
+
+    @Test
+    func restoreAfterFrontierConflict() throws {
+        let url = try TrainingScratch.make().appending(component: "replay")
+        let existing = url.appendingPathExtension("frontier.json")
+        let sentinel = Data("preserve".utf8)
+        try sentinel.write(to: existing, options: .withoutOverwriting)
+        let frontier = try JSONEncoder().encode(FrontierTelemetryResponse(loaded: true, modelId: "test"))
+        #expect(throws: BasaltError.self) {
+            try ToolReplayEvidence.save(stats: Data(), frontier: frontier, model: "test", to: url)
+        }
+        #expect(try Data(contentsOf: existing) == sentinel)
+        #expect(!FileManager.default.fileExists(atPath: url.appendingPathExtension("stats.json").path))
+    }
+
+    @Test
+    func neverReplace() throws {
+        let url = try TrainingScratch.make().appending(component: "replay")
+        let frontier = try JSONEncoder().encode(FrontierTelemetryResponse(loaded: true, modelId: "test"))
+        let stats = Data("{}".utf8)
+        try ToolReplayEvidence.save(stats: stats, frontier: frontier, model: "test", to: url)
+        #expect(throws: BasaltError.self) {
+            try ToolReplayEvidence.save(stats: Data(), frontier: frontier, model: "test", to: url)
+        }
+        #expect(try Data(contentsOf: url.appendingPathExtension("stats.json")) == stats)
+        #expect(try Data(contentsOf: url.appendingPathExtension("frontier.json")) == frontier)
+    }
+}
 
 @Suite("Release tool-call scoring")
 struct ToolReplayTests {
@@ -102,11 +208,13 @@ struct ToolReplayModelTests {
     @Test(.enabled(if: enabled, "Requires BASALT_E2E=1 and BASALT_TOOL_REPLAY_MODEL"))
     func localReplay() async throws {
         let path = try #require(Self.environment["BASALT_TOOL_REPLAY_MODEL"])
-        let log = try await ModelRunLog("tool-replay", modelPath: path)
+        let log = try await ModelRunLog("tool-replay", modelPath: path, replayID: UUID())
         defer { log.releaseGPU() }
         let orchestrator = ModelOrchestratorActor(engine: MLXInferenceEngine(), telemetry: TelemetryTracker())
         defer { await withTaskCancellationShield { await orchestrator.shutdown() } }
         try await log.step("load") { try await orchestrator.loadModel(path: path) }
+        await orchestrator.setModelId(log.model)
+        await orchestrator.telemetry.setModel(log.model)
         let token = UUID().uuidString
         let config = try ServerConfig(modelPath: log.model, restPort: 8080, host: "127.0.0.1", apiKey: token)
         let server = RESTServer(orchestrator: orchestrator, config: config)
@@ -116,12 +224,20 @@ struct ToolReplayModelTests {
             for thinking in [false, true] {
                 try await Self.replay(client, headers: headers, log: log, thinking: thinking)
             }
-            for (name, uri) in [("stats", "/api/v1/stats"), ("frontier", "/v1/telemetry/frontier")] {
-                try await client.execute(uri: uri, method: .get, headers: headers) { response in
-                    try #require(response.status == .ok)
-                    try Data(buffer: response.body).write(to: log.url.appendingPathExtension(name + ".json"), options: .atomic)
-                }
-            }
+            let stats = try await Self.fetch("/api/v1/stats", client: client, headers: headers)
+            let frontier = try await Self.fetch("/v1/telemetry/frontier", client: client, headers: headers)
+            let snapshot = try JSONDecoder().decode(ServerTelemetrySnapshot.self, from: stats)
+            let health = try #require(snapshot.health)
+            let matches = health.drift.keys.allSatisfy { $0 == log.model }
+            try #require(matches, "Tool replay drift includes another model")
+            try ToolReplayEvidence.save(stats: stats, frontier: frontier, model: log.model, to: log.url)
+        }
+    }
+
+    private static func fetch(_ uri: String, client: any TestClientProtocol, headers: HTTPFields) async throws -> Data {
+        try await client.execute(uri: uri, method: .get, headers: headers) { response in
+            try #require(response.status == .ok)
+            return Data(buffer: response.body)
         }
     }
 

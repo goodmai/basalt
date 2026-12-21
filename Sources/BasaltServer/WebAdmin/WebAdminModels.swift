@@ -269,9 +269,10 @@ public struct WebAdminBenchmarkReport: Codable, Sendable, Equatable {
     public let prefixHitRatio: Double
     public let accuracyScore: Double?
     public let samples: [WebAdminBenchmarkSample]
+    package var execution: BenchmarkExecution?
 
     enum CodingKeys: String, CodingKey {
-        case id, suite, model, timestamp, samples
+        case id, suite, model, timestamp, samples, execution
         case prefillTPS = "prefill_tps"
         case decodeTPS = "decode_tps"
         case ttftMs = "ttft_ms"

@@ -5,7 +5,6 @@ Sources/BasaltAppCore/Engine/EngineSupervisor.swift:1: legacy caller pending Bas
 Sources/BasaltBench/FrontierMath/FrontierMathWatcher.swift:2: legacy caller pending BasaltEnvironment migration
 Sources/BasaltBench/GPULock.swift:1: legacy caller pending BasaltEnvironment migration
 Sources/BasaltBench/HFE/HFEBenchmarkAdapter.swift:1: legacy caller pending BasaltEnvironment migration
-Sources/BasaltCLI/AppCommand.swift:2: legacy caller pending BasaltEnvironment migration
 Sources/BasaltCLI/BenchCommand+HFE.swift:1: legacy caller pending BasaltEnvironment migration
 Sources/BasaltCLI/CloudCommand.swift:1: legacy caller pending BasaltEnvironment migration
 Sources/BasaltCLI/ClusterCommand+Worker.swift:1: legacy caller pending BasaltEnvironment migration

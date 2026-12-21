@@ -59,7 +59,10 @@ extension SolverCommand {
             guard lower == "draughts100" || lower == "checkers" else {
                 throw ValidationError("Unsupported --variant '\(variant)'; expected draughts100 or checkers")
             }
-            if pairs < 1 { throw ValidationError("--pairs must be at least 1") }
+            guard (1...Int.max / 2).contains(pairs) else {
+                throw ValidationError("--pairs must be positive with two games per pair fitting in Int")
+            }
+            if maxPlies < 1 { throw ValidationError("--max-plies must be at least 1") }
             if movetimeMs < 5 { throw ValidationError("--movetime-ms must be at least 5") }
             if maxDepth < 1 || maxDepth > 30 { throw ValidationError("--max-depth must be between 1 and 30") }
         }
@@ -108,6 +111,12 @@ extension SolverCommand {
             return (wins, draws, losses)
         }
 
+        static func openingAction(in legal: borrowing ActionMask, seed: Int, ply: Int) -> Int? {
+            let count = legal.count
+            guard count > 0, seed >= 0, (0..<2).contains(ply) else { return nil }
+            return legal.action(atRank: (seed % count * 7 + ply * 11) % count)
+        }
+
         private func playSingle<B: DraughtsH2HBoard>(
             boardType _: B.Type,
             seed: Int,
@@ -116,15 +125,16 @@ extension SolverCommand {
             cfg: DraughtsSearchConfig
         ) throws -> Int {
             var pos = B()
-            for ply in 0 ..< 2 where pos.outcome == .ongoing {
-                let count = pos.legalMask.count
-                guard count > 0, let act = pos.legalMask.action(atRank: (seed * 7 + ply * 11) % count) else { break }
+            for ply in 0 ..< 2 {
+                guard pos.outcome == .ongoing else { break }
+                guard let act = Self.openingAction(in: pos.legalMask, seed: seed, ply: ply) else { break }
                 _ = try pos.step(act)
             }
             var nnueTable = DraughtsTranspositionTable()
             var baseTable = DraughtsTranspositionTable()
             var hashes = [pos.repetitionKey]
-            for _ in 0 ..< maxPlies where pos.outcome == .ongoing {
+            for _ in 0 ..< maxPlies {
+                guard pos.outcome == .ongoing else { break }
                 let useNNUE = pos.firstPlayerToMove == nnueFirst
                 let act = useNNUE
                     ? pos.searchBest(config: cfg, history: hashes, table: &nnueTable, nnue: nnue)

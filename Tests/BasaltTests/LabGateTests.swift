@@ -26,9 +26,9 @@ struct LabGateTests {
         await container.perform { context in context.model.namedModules().filter { $0.1 is LoRALayer }.count }
     }
 
-    static func adapterDirectory(rank: Int, storedRank: Int, seed: UInt64? = nil) throws -> URL {
+    static func adapterDirectory(rank: Int, storedRank: Int, seed: UInt64? = nil, dropout: Float = 0) throws -> URL {
         let directory = try TrainingScratch.make()
-        let config = #"{"fine_tune_type": "lora", "num_layers": 4, "lora_parameters": {"rank": \#(rank), "scale": 2.0, "keys": ["self_attn.q_proj"]}}"#
+        let config = #"{"fine_tune_type": "lora", "num_layers": 4, "lora_parameters": {"rank": \#(rank), "scale": 2.0, "dropout": \#(dropout), "keys": ["self_attn.q_proj"]}}"#
         try Data(config.utf8).write(to: directory.appending(path: "adapter_config.json"))
         var arrays: [String: MLXArray] = [:]
         let keys = MLXRandom.split(key: MLXRandom.key(seed ?? .random(in: 0 ... .max)), into: 8)

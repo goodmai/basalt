@@ -29,8 +29,7 @@ extension AdapterProgress {
 extension MLXInferenceEngine {
     public func trainCorpus(_ request: CorpusTrainRequest, lease: StepLease?) async throws(BasaltError) -> CorpusTrainReport {
         try await trainCorpus(
-            request,
-            transport: URLSessionCorpusTransport(),
+            request, transport: URLSessionCorpusTransport(),
             home: FileManager.default.homeDirectoryForCurrentUser,
             environment: ProcessInfo.processInfo.environment,
             lease: lease
@@ -43,6 +42,18 @@ extension MLXInferenceEngine {
         home: URL = FileManager.default.homeDirectoryForCurrentUser,
         environment: [String: String] = ProcessInfo.processInfo.environment,
         lease: StepLease? = nil
+    ) async throws(BasaltError) -> CorpusTrainReport {
+        try await trainCorpus(
+            request, transport: transport, home: home, environment: environment, lease: lease,
+            sampler: UMAOracleTrainingHook.systemSampler
+        )
+    }
+}
+
+extension MLXInferenceEngine {
+    package func trainCorpus(
+        _ request: CorpusTrainRequest, transport: any CorpusHTTPTransport, home: URL,
+        environment: [String: String], lease: StepLease?, sampler: @escaping UMAOracleTrainingHook.Sampler
     ) async throws(BasaltError) -> CorpusTrainReport {
         try Self.validateCorpusRequest(request)
         let resolvedMethod = request.effectiveMethod
@@ -59,7 +70,7 @@ extension MLXInferenceEngine {
                 assumeResidualBase: request.assumeResidualBase ?? false
             )
         }
-        let steps = try adapterSteps(
+        var steps = try adapterSteps(
             layers: request.layers,
             method: resolvedMethod,
             lease: lease,
@@ -70,6 +81,7 @@ extension MLXInferenceEngine {
                 options: request.spectralOptions ?? SpectralInitOptions()
             )
         )
+        steps.trainingSampler = sampler
         if request.fullRank {
             try await steps.read { try FullRankTrainer.validateDenseModelSupport($0.model, prefix: "train") }
         }
@@ -199,7 +211,7 @@ enum CorpusAdapterRunner {
         method: AdapterMethod,
         optimizer: TrainingOptimizer
     ) -> AdapterState {
-        var state = AdapterState(optimizer: optimizer)
+        var state = AdapterState(optimizer: optimizer, initializationSeed: request.corpus.seed)
         if let sparse = method.sparseConfig, sparse.kind == .fishmask {
             state.calibrationBatches = trainRows.prefix(sparse.calibrationSamples).map {
                 MLXArray($0.tokens).reshaped([1, $0.tokens.count])
@@ -281,7 +293,7 @@ extension CorpusAdapterRunner {
         let trainRows = loopContext.trainRows
         let request = loopContext.request
         let monitor = loopContext.monitor
-        var umaOracle = try await steps.read { UMAOracleTrainingHook.forModel($0.model, pilotSteps: 3) }
+        var umaOracle = try await steps.read { UMAOracleTrainingHook.forTraining($0.model, sampler: steps.trainingSampler) }
         while progress.step < request.iterations {
             let oracleStart = umaOracle.beginStep()
             let input = StepInput(stepIndex: progress.step, rows: trainRows, qadExamples: loopContext.qadExamples, request: request, monitor: monitor, ulmfitController: loopContext.ulmfitController)
@@ -294,11 +306,12 @@ extension CorpusAdapterRunner {
             if let qkClip { qkClipCurve.append(QKClipStepRecord(step: progress.step, maxLogit: qkClip.maxObservedLogit, clippedLayers: qkClip.clippedLayers, clippedHeads: qkClip.clippedHeads)) }
             try await steps.confirm()
             if let alert = umaOracle.finishCorpusStep(startedAt: oracleStart, rows: trainRows, stepIndex: progress.step, batchSize: request.batchSize), alert.remediation == .abortUnfairTiming {
-                AdapterCheckpoint.discard(in: loopContext.directory); throw .inferenceError("train: zero-swap watchdog aborted unfair timing at step \(progress.step)")
-            }
-            guard next.losses.last?.isFinite != false else {
                 AdapterCheckpoint.discard(in: loopContext.directory)
-                throw .inferenceError("train: loss became non-finite at step \(progress.step); checkpoint discarded")
+                throw .inferenceError("train: zero-swap watchdog aborted unfair timing at step \(next.step)")
+            }
+            if let error = next.nonFiniteLossError {
+                AdapterCheckpoint.discard(in: loopContext.directory)
+                throw error
             }
             if next.checkpointDue(every: request.checkpointEvery, of: request.iterations) {
                 try MLXInferenceEngine.checkpoint(state, next, to: loopContext.directory)

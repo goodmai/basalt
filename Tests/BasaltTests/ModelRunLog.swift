@@ -37,21 +37,38 @@ final class ModelRunLog: Sendable {
     private let logLock = Mutex<Void>(())
     private let heldGuard = Mutex<GPULockGuard?>(nil)
 
-    init(_ runner: String, modelPath: String) async throws {
+    static func replayIdentity(for snapshot: URL, id: UUID? = nil) -> (model: String, revision: String) {
+        let parent = snapshot.deletingLastPathComponent()
+        let folder = parent.deletingLastPathComponent().lastPathComponent
+        let revision = snapshot.lastPathComponent
+        let repo = ModelCache.canonicalRepoId(from: folder)
+        let components = repo.split(separator: "/", omittingEmptySubsequences: false)
+        guard parent.lastPathComponent == "snapshots", folder.hasPrefix("models--"),
+              components.count == 2, components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
+              folder == "models--" + components.joined(separator: "--"),
+              repo.utf8.count <= 256, repo.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "-_./".contains($0)) }),
+              SecretRedactor.redact(repo) == repo, revision.count == 40, revision.allSatisfy({ $0.isASCII && $0.isHexDigit }) else {
+            return ("local-" + (id ?? UUID()).uuidString, "unverified")
+        }
+        return (repo, revision)
+    }
+
+    init(_ runner: String, modelPath: String, replayID: UUID? = nil) async throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent()
         let day = Date().ISO8601Format(.iso8601.year().month().day())
         let directory = root.appendingPathComponent("logs")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        url = directory.appendingPathComponent("\(runner)-\(day).log")
+        let suffix = replayID.map { "-" + $0.uuidString } ?? ""
+        url = directory.appendingPathComponent("\(runner)-\(day)\(suffix).log")
         let snapshot = URL(fileURLWithPath: modelPath).resolvingSymlinksInPath()
-        model = snapshot.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent
-            .replacingOccurrences(of: "models--", with: "").replacingOccurrences(of: "--", with: "/")
-        record("start", "commit \(Self.output("/usr/bin/git", ["-C", root.path, "rev-parse", "HEAD"])) revision \(snapshot.lastPathComponent) machine \(SystemProfiler.detectChipModel()) \(ProcessInfo.processInfo.physicalMemory >> 30) GB pid \(getpid())")
+        let revision: String
+        (model, revision) = Self.replayIdentity(for: snapshot, id: replayID)
+        record("start", "commit \(Self.output("/usr/bin/git", ["-C", root.path, "rev-parse", "HEAD"])) revision \(revision) machine \(SystemProfiler.detectChipModel()) \(ProcessInfo.processInfo.physicalMemory >> 30) GB pid \(getpid())")
         let report = await ModelInspector().inspect(modelIdOrPath: snapshot.path)
         guard report.intact else {
-            record("FAIL inspect", report.errors.joined(separator: "; "))
-            throw BasaltError.modelNotFound(identifier: modelPath)
+            record("FAIL inspect", "checkpoint failed \(report.errors.count) checks")
+            throw BasaltError.modelNotFound(identifier: model)
         }
         record("inspect", "intact, \(report.totalShards) shards, \(report.totalSizeFormatted), \(report.bitWidthDescription)")
         try acquireGPU()

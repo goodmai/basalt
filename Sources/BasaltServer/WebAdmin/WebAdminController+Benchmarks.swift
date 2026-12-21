@@ -40,8 +40,13 @@ extension WebAdminController {
         var ttftSeconds = 0.0
         var cacheHits = 0
         var passedCount = 0
+        var admission: BenchmarkAdmission?
+        var measuredCache = true
 
         mutating func add(name: String, response: GenerationResponse) {
+            if samples.isEmpty { admission = response.benchmarkAdmission }
+            if admission != response.benchmarkAdmission { admission = nil }
+            if response.cacheTelemetry == nil { measuredCache = false }
             let ok = !response.generatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             if ok { passedCount += 1 }
             if (response.cacheTelemetry?.hits ?? 0) > 0 { cacheHits += 1 }
@@ -65,8 +70,6 @@ extension WebAdminController {
         let iterations = req.iterations ?? 1
         let maxTokens = req.maxTokens ?? 32
         let runId = await state.nextBenchmarkId()
-        let currentModel = await orchestrator.currentModelId
-        let activeModel = req.model ?? currentModel
         var acc = BenchmarkAccumulator()
 
         for iter in 0 ..< iterations {
@@ -84,7 +87,12 @@ extension WebAdminController {
                 ))
             }
         }
-        return Self.buildReport(id: runId, suite: req.suite, model: activeModel, acc: acc, now: clock())
+        var report = Self.buildReport(id: runId, suite: req.suite, model: acc.admission?.model ?? "local", acc: acc, now: clock())
+        report.execution = BenchmarkExecution(
+            requestedModel: req.model, contextLength: req.contextLength ?? 4096, iterations: iterations,
+            admission: acc.admission, measuredCache: acc.measuredCache
+        )
+        return report
     }
 
     private static func buildReport(

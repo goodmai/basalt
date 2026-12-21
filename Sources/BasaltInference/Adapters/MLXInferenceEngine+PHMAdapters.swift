@@ -410,6 +410,7 @@ extension MLXInferenceEngine {
         guard loraModules(of: model).isEmpty, WSCResidualApplicator.activeLayer(in: model) == nil else {
             throw refused("another adapter is applied; undo it first")
         }
+        defer { model.train(model.training) }
         do {
             try model.load(adapter: custom)
         } catch {
@@ -441,6 +442,7 @@ extension MLXInferenceEngine {
         if !allowExperimentalWSC, probeFineTuneType(directory) == "wsc_residual" {
             throw refused("wsc_residual is experimental; start the server with --experimental-wsc-adapter to use it")
         }
+        defer { model.train(false) }
         let saved = snapshotDirectoryBaseTensors(directory, in: model)
         defer { try? restoreBaseTensors(saved, in: model) }
         guard let custom = try loadCustomAdapter(at: directory, for: model, baseContext: baseContext, refused: refused) else {

@@ -12,6 +12,7 @@ public actor ModelOrchestratorActor<Engine: InferenceEngine>: ModelOrchestrating
     private var cloudFallback: (any CloudFallback)?
     private var arbiter = HybridArbiter()
     var freeMemory: @Sendable () -> Int64 = { SystemProfiler.availableSystemMemory() }
+    nonisolated let memoryControls = GenerationGate(maxQueue: .max)
     private var memory: MemoryCoordinator?
     private var memoryTask: Task<Void, Never>?
     private var thermal = ThermalLevel.current
@@ -101,17 +102,10 @@ extension ModelOrchestratorActor {
         }
     }
 
-    func performUnload() async -> (path: String, modelId: String) {
-        let model = (state.modelPath, state.modelId)
-        await engine.unload()
-        state = .reduce(state, .unloaded)
-        await telemetry.setModelMemory(mb: 0)
-        await telemetry.setActiveWeightBytes(0)
-        return model
-    }
-
     func performLoad(path: String, modelId: String? = nil) async throws(BasaltError) {
         let sizeMB = Int(UInt64(max(0, Self.resolvedDirectorySize(at: URL(fileURLWithPath: path)))) / 1_048_576)
+        await prepareMemoryTransition()
+        defer { state = .reduce(state, .memoryTransition(false)) }
         try await engine.load(modelPath: path)
         let stockGeometry = KVCacheGeometry.forModel(
             path, parameters: ModelDefinition.inferTotalParameters(id: path, name: "", ramMB: Int64(sizeMB))
@@ -182,7 +176,9 @@ extension ModelOrchestratorActor {
         } else {
             task = Task {
                 await withTaskCancellationShield {
+                    await self.memoryControls.shutdown(deadline: .zero)
                     await self.gate.shutdown(deadline: deadline)
+                    await self.memoryControls.exclusively {}
                     await self.engine.persistPromptCache(within: deadline)
                     await self.engine.persistExpertProfile()
                     await self.engine.shutdownDistributedRing()
@@ -300,8 +296,14 @@ extension ModelOrchestratorActor {
 
     private func applyMemoryDirective() async {
         guard let memory else { return }
+        let token = state.elasticUpdateToken
         let directive = await memory.state.directive
-        if let limits = await engine.apply(directive) { state = .reduce(state, .limitsApplied(limits)) }
+        guard self.memory === memory, token == state.elasticUpdateToken else { return }
+        do {
+            try await setMemoryLimits(directive, token: token, releasingCaches: false)
+        } catch {
+            logger.trace("Skipped superseded memory directive: \(error)")
+        }
     }
 
     private func refusal(_ room: KVRoom, under directive: MemoryDirective) -> BasaltError? {
@@ -496,6 +498,8 @@ extension ModelOrchestratorActor {
             }
         }
         let seconds = Self.timeout(for: validated)
+        let servingModel = currentModelId
+        let admission = BenchmarkAdmission(validated, model: servingModel, epoch: state.modelEpoch)
         let work = Task { try await self.withTimeout(seconds: seconds) { try await self.engine.generate(request: validated) } }
         await gate.onCancel(ticket) { work.cancel() }
         await telemetry.requestStarted()
@@ -503,7 +507,10 @@ extension ModelOrchestratorActor {
         do {
             let rawResponse = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
             await fairness.recordObservedDuration(id: String(ticket), isDecode: true, elapsed: ContinuousClock.now - fairnessStart)
-            let response = Self.applyingReasoningMonitor(rawResponse, prompt: validated.prompt, policy: reasoningMonitorPolicy)
+            var response = Self.applyingReasoningMonitor(rawResponse, prompt: validated.prompt, policy: reasoningMonitorPolicy)
+            if let admission, admission.epoch == state.modelEpoch, servingModel == currentModelId {
+                response.benchmarkAdmission = admission
+            }
             await telemetry.requestFinished(with: response, queueWaitSeconds: Self.durationSeconds(queueWait))
             await cloudFallback?.recordLocalOutcome(request, response: response, localModel: routingModelKey)
             return (response, queueWait)

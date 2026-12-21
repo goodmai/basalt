@@ -2,9 +2,30 @@ import Foundation
 import MLX
 import BasaltCore
 
+extension ByteCount {
+    func remaining(after reservation: ByteCount) -> ByteCount {
+        let amount = max(.zero, reservation)
+        return self > amount ? self - amount : .zero
+    }
+}
+
 enum PromptCacheBudget {
+    static func initial(
+        workingSet: ByteCount, activeMemory: ByteCount, expertReserve: ByteCount,
+        configuration: EngineConfiguration
+    ) -> (prompt: ByteCount, kv: ByteCount) {
+        let available = workingSet.remaining(after: expertReserve)
+        let free = available.remaining(after: activeMemory)
+        let gpu = ByteCount(configuration.gpuCacheLimit ?? 0)
+        let prompt = configuration.promptCacheBytes.map { ByteCount(max(0, $0)) }
+            ?? automatic(
+                workingSet: available, weights: activeMemory, gpuCacheLimit: gpu, wiresWorkingSet: configuration.wiresWorkingSet)
+        let reserved = configuration.wiresWorkingSet || free < HeadroomPolicy.tightMargin ? gpu : .zero
+        return (prompt, free.remaining(after: prompt).remaining(after: reserved))
+    }
+
     static func automatic(workingSet: ByteCount, weights: ByteCount) -> ByteCount {
-        max(0, workingSet - weights) / 2
+        workingSet.remaining(after: weights) / 2
     }
 
     static func automatic(
@@ -13,11 +34,11 @@ enum PromptCacheBudget {
         gpuCacheLimit: ByteCount,
         wiresWorkingSet: Bool
     ) -> ByteCount {
-        let free = max(0, workingSet - weights)
+        let free = workingSet.remaining(after: weights)
         guard wiresWorkingSet || free < HeadroomPolicy.tightMargin else {
-            return automatic(workingSet: workingSet, weights: weights)
+            return free / 2
         }
-        return max(0, free - gpuCacheLimit - HeadroomPolicy.decodeScratchReserve) / 2
+        return free.remaining(after: gpuCacheLimit).remaining(after: HeadroomPolicy.decodeScratchReserve) / 2
     }
 
     static func gpuWorkingSet() -> ByteCount {
@@ -46,7 +67,7 @@ enum PromptCacheBudget {
 
     static func withPrefillCacheFloor<T>(_ body: () throws -> T) rethrows -> T {
         let previous = Memory.cacheLimit
-        let headroom = max(0, gpuWorkingSet() - ByteCount(Memory.activeMemory))
+        let headroom = gpuWorkingSet().remaining(after: ByteCount(Memory.activeMemory))
         let raised = previous > 0 && previous < prefillCacheLimitFloor && headroom >= prefillCacheFloorMinHeadroom
         if raised { Memory.cacheLimit = prefillCacheLimitFloor }
         defer {
@@ -78,7 +99,7 @@ struct HeadroomPolicy: Sendable, Equatable {
     var moESlabShieldBytes: ByteCount = .zero
 
     var headroom: ByteCount {
-        max(0, workingSet - activeMemory)
+        workingSet.remaining(after: activeMemory)
     }
 
     var effectiveDirective: MemoryDirective {
@@ -102,17 +123,18 @@ struct HeadroomPolicy: Sendable, Equatable {
     }
 
     var cacheLimitBytes: Int? {
-        configuredGPUCacheLimit.map { Int(Double($0) * effectiveDirective.cacheLimitShare) }
+        configuredGPUCacheLimit.map { effectiveDirective.scaledCacheBytes($0) }
     }
 
     var promptCacheByteBudget: ByteCount {
-        let scaled = ByteCount(Int64(Double(fullPromptCacheBudget.rawValue) * effectiveDirective.promptCacheShare))
+        let scaled = ByteCount(effectiveDirective.scaledCacheBytes(fullPromptCacheBudget.rawValue, prompt: true))
         guard effectiveDirective < .critical else { return 0 }
-        let uncachedActive = max(0, activeMemory - promptCacheBytes)
+        let uncachedActive = activeMemory.remaining(after: promptCacheBytes)
         let cacheReserve = ByteCount(cacheLimitBytes ?? 0)
         let shield = MoESlabAntiEvictionShield(protectedSlabBytes: moESlabShieldBytes)
-        let safeRoom = max(0, workingSet - uncachedActive - cacheReserve - Self.decodeScratchReserve)
-        let criticalCeiling = max(0, workingSet - uncachedActive - Self.criticalMargin)
+        let available = workingSet.remaining(after: uncachedActive)
+        let safeRoom = available.remaining(after: cacheReserve).remaining(after: Self.decodeScratchReserve)
+        let criticalCeiling = available.remaining(after: Self.criticalMargin)
         let requested: ByteCount
         if effectiveDirective == .tight, fullPromptCacheBudget > 0, observedSnapshotBytes > 0 {
             let shieldAllowed = shield.clampPromptCacheBudget(

@@ -250,7 +250,7 @@ struct DoRATests {
         req.checkpointEvery = 0
         req.output = outDir.path
 
-        let report = try await engine.trainCorpus(req, lease: nil)
+        let report = try await CorpusTrainingFixture.train(engine, req)
         #expect(try #require(report.nllAfter) < #require(report.nllBefore))
         #expect(await DistillTests.baseWeights(container) == beforeWeights)
 
@@ -458,7 +458,7 @@ extension AdaLoRATests {
         req.checkpointEvery = 0
         req.output = outDir.path
 
-        let report = try await engine.trainCorpus(req, lease: nil)
+        let report = try await CorpusTrainingFixture.train(engine, req)
         #expect(try #require(report.nllAfter) < #require(report.nllBefore))
         #expect(await DistillTests.baseWeights(container) == beforeWeights)
 
@@ -500,6 +500,47 @@ extension AdaLoRATests {
         #expect(DoRAAdaLoRASupport.maxAbsDiff(fuseTarget(DoRAAdaLoRASupport.inputs, cache: nil), fusedLogits) < 1e-4)
     }
 
+    @Test(TrainingScratch())
+    func adaLoRASwapAbortDiscardsCheckpoint() async throws {
+        let scratch = try TrainingScratch.make()
+        let url = try DoRAAdaLoRASupport.writeSampleCorpus(to: scratch)
+        let output = scratch.appending(component: "adapter")
+        let engine = try await TinyModel.engine(.qwen3)
+        var request = CorpusTrainRequest(corpus: CorpusSourceSpec(source: url.path, maxRows: 8))
+        request.method = .lora(rank: 8, scale: 8)
+        request.adaLoRATargetRank = 4
+        request.iterations = 8
+        request.batchSize = 2
+        request.learningRate = 5e-3
+        request.maxSeqLen = 256
+        request.checkpointEvery = 1
+        request.output = output.path
+
+        let calls = Mutex(0)
+        do {
+            _ = try await engine.trainCorpus(
+                request, transport: URLSessionCorpusTransport(), home: scratch, environment: [:], lease: nil
+            ) {
+                let call = calls.withLock { count in
+                    count += 1
+                    return count
+                }
+                if call < 3 { return CorpusTrainingFixture.stableSample() }
+                let saved = try? AdapterCheckpoint.saved(in: output)
+                #expect(saved?.step == 1)
+                return MachVMSnapshot(swapouts: 16_384, pageSizeBytes: 16_384, physFootprintBytes: 4_000_000)
+            }
+            Issue.record("AdaLoRA accepted a 256 MiB swap delta")
+        } catch BasaltError.inferenceError(let reason) {
+            #expect(reason == "train: zero-swap watchdog aborted unfair timing at step 2")
+        }
+        let count = calls.withLock { $0 }
+        #expect(count == 3)
+        let fm = FileManager.default
+        #expect(!fm.fileExists(atPath: AdapterCheckpoint.directory(in: output).path))
+        #expect(!fm.fileExists(atPath: output.appending(component: "adapters.safetensors").path))
+    }
+
     @Test("AdaLoRA checkpointing writes adalora.json and resuming from step 4 matches uninterrupted rank allocation and NLL (#1075)")
     func adaLoRACheckpointAndResumeParity() async throws {
         let scratch = FileManager.default.temporaryDirectory.appending(path: "adalora-resume-\(UUID().uuidString)")
@@ -530,13 +571,13 @@ extension AdaLoRATests {
             return 0
         }, leave: { _ in })
 
-        let full = try await engine.trainCorpus(req, lease: snapshot)
+        let full = try await CorpusTrainingFixture.train(engine, req, lease: snapshot)
         #expect(copied.withLock { $0 })
 
         var resumeReq = req
         resumeReq.output = resumeOut.path
         resumeReq.resume = true
-        let resumed = try await engine.trainCorpus(resumeReq, lease: nil)
+        let resumed = try await CorpusTrainingFixture.train(engine, resumeReq)
         #expect(resumed.resumedAt == 4)
         #expect(resumed.losses == full.losses)
         #expect(resumed.nllAfter == full.nllAfter)

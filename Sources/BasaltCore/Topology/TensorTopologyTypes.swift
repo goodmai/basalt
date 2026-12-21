@@ -141,8 +141,7 @@ public enum TopologyConfigValue: Sendable, Equatable, Hashable {
     public var intValue: Int? {
         switch self {
         case .int(let value): return value
-        case .double(let value) where value.isFinite && value.rounded(.towardZero) == value:
-            return (value >= Double(Int.min) && value <= Double(Int.max)) ? Int(value) : nil
+        case .double(let value): return Int(exactly: value)
         default: return nil
         }
     }
@@ -213,11 +212,15 @@ extension TopologyConfigValue: Codable {
             return .object(out)
         }
         if let num = raw as? NSNumber {
-            if CFGetTypeID(num) == CFBooleanGetTypeID() { return .bool(num.boolValue) }
-            if let intVal = raw as? Int { return .int(intVal) }
-            let dbl = num.doubleValue
-            guard dbl.isFinite else { throw .modelConfigurationInvalid(path: path, reason: "non-finite number in config") }
-            return .double(dbl)
+            switch JSONNumber(num) {
+            case .boolean(let value): return .bool(value)
+            case .integer(let value): return .int(value)
+            case .floating(let value):
+                guard value.isFinite, Int(exactly: value) == nil else {
+                    throw .modelConfigurationInvalid(path: path, reason: "non-finite or inexact number in config")
+                }
+                return .double(value)
+            }
         }
         throw .modelConfigurationInvalid(path: path, reason: "unsupported JSON type in config")
     }

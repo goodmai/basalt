@@ -2,7 +2,6 @@ import Foundation
 import BasaltCore
 import MLX
 import MLXNN
-import Synchronization
 
 public struct UMAOracleTrainingHook: Sendable {
     public let modelBytes: UInt64
@@ -251,33 +250,20 @@ extension UMAOracleTrainingHook {
         )
     }
 
-    static func wrapFullRankStepHook(
-        model: Module,
-        rows: [DistillRow],
-        batchSize: Int,
-        gradAccumSteps: Int = 1,
-        inner: (@Sendable (Int) throws -> Void)?
-    ) -> @Sendable (Int) throws -> Void {
-        var initialHook = forModel(model).withBatchConfig(microBatchSize: batchSize, gradAccumSteps: gradAccumSteps)
-        let initialStart = initialHook.beginStep()
-        let box = Mutex((hook: initialHook, startedAt: initialStart))
-        return { completedStep in
-            let alert = box.withLock { state -> ZeroSwapAlert? in
-                let stepIdx = max(0, completedStep - 1)
-                let observed = state.hook.finishCorpusStep(
-                    startedAt: state.startedAt,
-                    rows: rows,
-                    stepIndex: stepIdx,
-                    batchSize: batchSize,
-                    gradAccumSteps: gradAccumSteps
-                )
-                state.startedAt = state.hook.currentTime()
-                return observed
-            }
-            if alert?.remediation == .abortUnfairTiming {
-                throw BasaltError.inferenceError("train: zero-swap watchdog aborted unfair timing at step \(completedStep)")
-            }
-            try inner?(completedStep)
-        }
+    package typealias Sampler = @Sendable () -> MachVMSnapshot?
+    package static let systemSampler: Sampler = { MachVMSampler().sample() }
+
+    static func forTraining(_ model: Module, sampler: @escaping Sampler) -> Self {
+        let stats = parameterStats(for: model)
+        return Self(modelBytes: stats.bytes, activeParameterCount: stats.params, sampler: sampler)
+    }
+
+    mutating func finishFullRankStep(
+        startedAt: Double, rows: [DistillRow], completedStep: Int, request: CorpusTrainRequest
+    ) -> ZeroSwapAlert? {
+        finishCorpusStep(
+            startedAt: startedAt, rows: rows, stepIndex: max(1, completedStep) - 1,
+            batchSize: request.batchSize, gradAccumSteps: request.gradAccumSteps
+        )
     }
 }
