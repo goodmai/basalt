@@ -19,13 +19,16 @@ extension ChatRequest {
             let edit = lines[1].trimmingCharacters(in: .whitespacesAndNewlines)
             guard !edit.isEmpty else { throw EngineError.malformed("Add a Sculta edit request") }
             copy.messages = messages.dropLast().filter { $0.role == .system } + [user]
+            let parts = plan.parts.enumerated().map { index, part in
+                let size = part.size
+                let c = part.center
+                return "Part \(index + 1): \(part.kind), width \(size.x), depth \(size.y), height \(size.z), centre x=\(c.x) y=\(c.y) z=\(c.z)."
+            }
             let task = """
                 \(ScultaScene.formatInstruction)
-                Edit this existing assembly of \(plan.parts.count) part(s) in place.
-                \(plan.json)
-                Return only the complete replacement. Keep the same number, order and kind of parts
-                and all unchanged values unless the edit explicitly asks otherwise.
-                Edit request: \(edit)
+                Existing assembly of \(parts.count) part(s). Return just the revised assembly, preserving every field unless changed by the request.
+                \(parts.joined(separator: "\n"))
+                \(edit)
                 """
             copy.messages[copy.messages.count - 1].content = task
         } else {
