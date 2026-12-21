@@ -72,6 +72,68 @@ public struct HNetCacheSnapshot {
     }
 }
 
+private struct HNetSnapshotLayout {
+    let config: HNetConfiguration
+    let batch: Int
+
+    func accepts(_ snapshot: HNetCacheSnapshot) -> Bool {
+        guard (try? config.validated()) != nil, snapshot.stages.count == config.stages,
+              snapshot.tokenOffset >= 0, Int32(exactly: snapshot.tokenOffset) != nil,
+              snapshot.tokenOffset == 0 || batch > 0 else { return false }
+        var offset = snapshot.tokenOffset
+        for (depth, stage) in snapshot.stages.enumerated() {
+            guard stage.tokenOffset == offset, stage.chunkOffset <= offset,
+                  stage.chunkOffset >= (offset == 0 ? 0 : 1),
+                  validRouting(stage, width: config.dModel[depth]),
+                  validLayers(stage.encoderState, config.encoderLayout(at: depth), depth: depth, offset: offset),
+                  validLayers(stage.decoderState, config.decoderLayout(at: depth), depth: depth, offset: offset)
+            else { return false }
+            offset = stage.chunkOffset
+        }
+        return validLayers(snapshot.trunkState, config.trunkLayout(), depth: config.stages, offset: offset)
+    }
+
+    private func validRouting(_ stage: HNetStageState, width: Int) -> Bool {
+        let shape = stage.tokenOffset > 0 ? [batch, 1, width] : nil
+        return matches(stage.lastRoutingKey, shape) && matches(stage.lastEMAState, shape)
+            && matches(stage.lastSelectedMainOutput, shape)
+    }
+
+    private func validLayers(
+        _ states: [HNetLayerState], _ layout: [HNetLayerSpec], depth: Int, offset: Int
+    ) -> Bool {
+        var index = 0
+        for spec in layout {
+            guard spec.count <= states.count - index else { return false }
+            for _ in 0 ..< spec.count {
+                let state = states[index]
+                guard state.offset == offset, validState(state, depth: depth, ssm: spec.isSSM) else { return false }
+                index += 1
+            }
+        }
+        return index == states.count
+    }
+
+    private func validState(_ state: HNetLayerState, depth: Int, ssm: Bool) -> Bool {
+        guard state.offset > 0 else { return state.primary == nil && state.secondary == nil }
+        let width = config.dModel[depth]
+        let heads = config.numHeads[depth]
+        let headDim = width / heads
+        if ssm {
+            let conv = config.dConv > 1 ? [batch, config.dConv - 1, width] : nil
+            return matches(state.convState, conv) && matches(state.ssmState, [batch, 1, heads, headDim])
+        }
+        let shape = [batch, config.numKVHeads[depth], state.offset, headDim]
+        return matches(state.keys, shape) && matches(state.values, shape)
+    }
+
+    private func matches(_ tensor: MLXArray?, _ shape: [Int]?) -> Bool {
+        guard let shape else { return tensor == nil }
+        guard let tensor else { return false }
+        return tensor.dtype.isFloatingPoint && tensor.shape == shape
+    }
+}
+
 public final class HNetCache: KVCache {
     public let configuration: HNetConfiguration
     public var stages: [HNetStageState]
@@ -156,7 +218,7 @@ public final class HNetCache: KVCache {
 
     public func copy() -> any KVCache {
         let copied = HNetCache(configuration: configuration, maxRollbackHistory: maxRollbackHistory)
-        copied.applySnapshot(captureSnapshot())
+        guard copied.applySnapshot(captureSnapshot()) else { return copied }
         copied.history = history.map { snap in
             HNetCacheSnapshot(
                 tokenOffset: snap.tokenOffset,
@@ -184,11 +246,10 @@ extension HNetCache {
 
     @discardableResult
     private func applySnapshot(_ snapshot: HNetCacheSnapshot) -> Bool {
-        guard snapshot.stages.count == stages.count,
-              snapshot.trunkState.count == trunkState.count
-        else {
-            return false
-        }
+        let batch = snapshot.stages.first?.lastRoutingKey?.shape.first ?? 0
+        if snapshot.tokenOffset > 0, let currentBatch = stages.first?.lastRoutingKey?.shape.first,
+           batch != currentBatch { return false }
+        guard HNetSnapshotLayout(config: configuration, batch: batch).accepts(snapshot) else { return false }
         let nextStages = snapshot.stages.map { $0.detachedCopy() }
         let nextTrunk = snapshot.trunkState.map { $0.detachedCopy() }
         stages = nextStages
@@ -227,7 +288,7 @@ extension HNetCache {
             return false
         }
         let targetSnap = history[matchIdx]
-        applySnapshot(targetSnap)
+        guard applySnapshot(targetSnap) else { return false }
         if matchIdx + 1 < history.count {
             history.removeSubrange((matchIdx + 1) ..< history.count)
         }
