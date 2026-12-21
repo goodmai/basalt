@@ -7,7 +7,7 @@ import Synchronization
 @testable import BasaltInference
 @testable import BasaltServer
 
-@Suite("Preemptible distillation guards: arrivals hold the next step, a changed model stops the run, one run per output, resume refuses what does not fit (#399 phase 2)", .serialized, .timeLimit(.minutes(1)))
+@Suite("Preemptible distillation guards: arrivals hold the next step, a changed model stops the run, one run per output, resume refuses what does not fit (#399 phase 2)", .serialized, .timeLimit(.minutes(1)), TrainingScratch())
 struct PreemptibleTrainingGuardTests {
     typealias Fixture = PreemptibleTrainingTests
 
@@ -78,7 +78,7 @@ struct PreemptibleTrainingGuardTests {
             if entered.withLock({ $0 += 1; return $0 }) == 4 { await engine.record(.learned(await engine.modelEpoch) { $0.deltas["probe"] = AppliedDelta() }) }
             return 0
         }, leave: { _ in })
-        let output = try DistillTests.scratch().appending(path: "modified")
+        let output = try TrainingScratch.make().appending(path: "modified")
         let message = await Self.failure { try await Fixture.run(engine, Fixture.request(output: output), lease: modifying) }
         #expect(message.contains("overlay or weights delta"), "\(message)")
         #expect(Fixture.savedStep(output) == 0, "the step-0 checkpoint stays for a resume")
@@ -96,7 +96,7 @@ struct PreemptibleTrainingGuardTests {
         let editing = StepLease(enter: { 0 }, leave: { _ in
             if left.withLock({ $0 += 1; return $0 }) == 6 { await engine.record(.learned(await engine.modelEpoch) { $0.deltas["probe"] = AppliedDelta() }) }
         })
-        let output = try DistillTests.scratch().appending(path: "edited")
+        let output = try TrainingScratch.make().appending(path: "edited")
         let message = await Self.failure { try await Fixture.run(engine, Fixture.request(output: output), lease: editing) }
         #expect(message.contains("overlay or weights delta"), "\(message)")
         #expect(Fixture.savedStep(output) == 0, "step 2 ran on the edited weights, so only the step-0 checkpoint stays")
@@ -112,7 +112,7 @@ struct PreemptibleTrainingGuardTests {
             if entered.withLock({ $0 += 1; return $0 }) == 6 { await engine.record(.unloaded) }
             return 0
         }, leave: { _ in })
-        let output = try DistillTests.scratch().appending(path: "switched")
+        let output = try TrainingScratch.make().appending(path: "switched")
         let message = await Self.failure { try await Fixture.run(engine, Fixture.request(output: output), lease: unloading) }
         #expect(message.contains("was switched"), "\(message)")
         #expect(Fixture.savedStep(output) == 0)
@@ -121,7 +121,7 @@ struct PreemptibleTrainingGuardTests {
     @Test("Two runs cannot reserve one output: of concurrent reservations exactly one wins, the atomic create refuses an existing directory, and resume without a checkpoint is refused")
     func oneRunPerOutput() async throws {
         let engines = [try await TinyModel.engine(.qwen3), try await TinyModel.engine(.qwen3), try await TinyModel.engine(.qwen3), try await TinyModel.engine(.qwen3)]
-        let output = try DistillTests.scratch().appending(path: "adapter").path
+        let output = try TrainingScratch.make().appending(path: "adapter").path
         let wins = await withTaskGroup(of: Bool.self) { group in
             for engine in engines { group.addTask { (try? await engine.reservedDirectory(output)) != nil } }
             return await group.reduce(0) { $0 + ($1 ? 1 : 0) }
@@ -142,7 +142,7 @@ struct PreemptibleTrainingGuardTests {
         #expect(digest != AdapterProgress.digest(Array(rows.reversed())))
 
         let engine = try await TinyModel.engine(.qwen3)
-        let output = try DistillTests.scratch().appending(path: "rows")
+        let output = try TrainingScratch.make().appending(path: "rows")
         _ = try await Self.interrupted(engine, output)
         var changed = Fixture.train
         changed[0].answer = "The colour is green."
@@ -155,7 +155,7 @@ struct PreemptibleTrainingGuardTests {
         let engine = try await TinyModel.engine(.qwen3)
         let container = try #require(await engine.container)
         let before = await DistillTests.baseWeights(container)
-        let output = try DistillTests.scratch().appending(path: "run")
+        let output = try TrainingScratch.make().appending(path: "run")
         let backup = try await Self.interrupted(engine, output)
         let checkpoint = AdapterCheckpoint.directory(in: output)
 

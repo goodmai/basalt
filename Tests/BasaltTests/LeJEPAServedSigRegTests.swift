@@ -8,7 +8,7 @@ import MLXOptimizers
 @testable import BasaltInference
 @testable import BasaltCLI
 
-@Suite("SIGReg on the served embedding, the mean-pooled backbone output the embedder returns, and LoRA on the top layers only (#930)", .serialized)
+@Suite("SIGReg on the served embedding, the mean-pooled backbone output the embedder returns, and LoRA on the top layers only (#930)", .serialized, TrainingScratch())
 struct LeJEPAServedSigRegTests {
     static func unit(_ rows: MLXArray) -> MLXArray {
         rows / MLX.sqrt(MLX.sum(rows * rows, axis: -1, keepDims: true))
@@ -63,7 +63,7 @@ struct LeJEPAServedSigRegTests {
     @Test("train_jepa with servedSigReg reports a finite served term, and loraTopLayers saves LoRA weights on the top layers only")
     func trainerWiring() async throws {
         let container = try TinyModel.container(.qwen3)
-        let directory = try LeJEPATrainTests.scratch().appending(path: "adapter")
+        let directory = try TrainingScratch.make().appending(path: "adapter")
         var request = LeJEPATrainRequest(datasetPath: "-", iterations: 4)
         (request.rank, request.loraTopLayers, request.batchSize, request.maxSeqLen, request.servedSigReg) = (4, 2, 4, 16, 0.5)
         let dataset = try GoodViewDataset.parse(jsonl: LeJEPATrainTests.scenes)

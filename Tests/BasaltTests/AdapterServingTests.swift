@@ -50,7 +50,7 @@ actor SwitchProbe {
     func ran() { runs += 1 }
 }
 
-@Suite("Per-request LoRA adapters on one resident model (#179)", .serialized)
+@Suite("Per-request LoRA adapters on one resident model (#179)", .serialized, TrainingScratch())
 struct AdapterServingTests {
     static let prompt = Conversation.firstTurn
 

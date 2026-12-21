@@ -7,7 +7,7 @@ import MLXLMCommon
 @testable import BasaltInference
 @testable import BasaltServer
 
-@Suite("Quality gate and live adapters: rank-1 and directory LoRA, kept or undone by the gate, restored bit for bit (#332)", .serialized)
+@Suite("Quality gate and live adapters: rank-1 and directory LoRA, kept or undone by the gate, restored bit for bit (#332)", .serialized, TrainingScratch())
 struct LabGateTests {
     static let downProj = "model.layers.0.mlp.down_proj"
     static let heldOut = ["The quick brown fox", "2 + 2 ="]
@@ -27,8 +27,7 @@ struct LabGateTests {
     }
 
     static func adapterDirectory(rank: Int, storedRank: Int, seed: UInt64? = nil) throws -> URL {
-        let directory = FileManager.default.temporaryDirectory.appending(path: "lab-adapter-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let directory = try TrainingScratch.make()
         let config = #"{"fine_tune_type": "lora", "num_layers": 4, "lora_parameters": {"rank": \#(rank), "scale": 2.0, "keys": ["self_attn.q_proj"]}}"#
         try Data(config.utf8).write(to: directory.appending(path: "adapter_config.json"))
         var arrays: [String: MLXArray] = [:]

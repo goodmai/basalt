@@ -5,14 +5,8 @@ import MLXLMCommon
 @testable import BasaltCore
 @testable import BasaltInference
 
-@Suite("Self-training: checkable tasks, verified answers only, a LoRA saved away from the weights (#332)", .serialized)
+@Suite("Self-training: checkable tasks, verified answers only, a LoRA saved away from the weights (#332)", .serialized, TrainingScratch())
 struct LabTrainTests {
-    static func scratch() throws -> URL {
-        let directory = FileManager.default.temporaryDirectory.appending(path: "lab-train-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        return directory
-    }
-
     static func request(output: URL? = nil) -> TrainRequest {
         var request = TrainRequest(tasks: .arithmetic(count: 5, seed: 3), gate: GateRequest(heldOut: ["Name a colour."]))
         request.output = output?.path
@@ -67,7 +61,7 @@ struct LabTrainTests {
 
     @Test("A JSONL task file loads; a malformed line, an empty answer or a single task is refused")
     func taskFile() throws {
-        let directory = try Self.scratch()
+        let directory = try TrainingScratch.make()
         func write(_ name: String, _ text: String) throws -> String {
             let url = directory.appending(path: name)
             try Data(text.utf8).write(to: url)
@@ -85,7 +79,7 @@ struct LabTrainTests {
     @Test("A few LoRA iterations on a tiny model lower the loss, write the adapter in the mlx-lm format (0700), leave the model as it was, and load back")
     func trains() async throws {
         let container = try TinyModel.container(.qwen3)
-        let directory = try Self.scratch().appending(path: "adapter")
+        let directory = try TrainingScratch.make().appending(path: "adapter")
         var request = Self.request(output: directory)
         (request.layers, request.rank, request.iterations, request.learningRate) = ([1, 3], 4, 40, 5e-3)
         let pairs = TrainingTask.arithmetic(count: 4, seed: 1)
@@ -115,7 +109,7 @@ struct LabTrainTests {
         let engine = try await TinyModel.engine(.qwen3)
         let container = try #require(await engine.container)
         let before = await Self.parameterNames(container)
-        let directory = try Self.scratch().appending(path: "never")
+        let directory = try TrainingScratch.make().appending(path: "never")
         let report = try await engine.train(Self.request(output: directory))
         #expect(report.collected == 4 && report.verified == 0 && report.losses.isEmpty)
         #expect(report.accuracyBefore == 0 && report.accuracyAfter == 0)
@@ -138,11 +132,11 @@ struct LabTrainTests {
 
     @Test("An output inside the model directory, per-expert LoRA and out-of-range settings are refused before anything runs; the default goes under ~/.basalt/adapters")
     func refused() async throws {
-        let model = try Self.scratch()
+        let model = try TrainingScratch.make()
         let engine = MLXInferenceEngine()
         await engine.attach(try TinyModel.container(.qwen3), modelDescription: model.path)
         let inside = Self.request(output: model.appending(path: "adapters/run"))
-        let existing = Self.request(output: try Self.scratch())
+        let existing = Self.request(output: try TrainingScratch.make())
         var experts = Self.request()
         experts.experts = [0]
         var rank = Self.request()

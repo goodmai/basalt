@@ -7,7 +7,7 @@ import MLXOptimizers
 @testable import BasaltCore
 @testable import BasaltInference
 
-@Suite("train_jepa: LoRA backbone and projector trained with LeJEPA, clipped and scheduled, saved away from the weights (#386)", .serialized)
+@Suite("train_jepa: LoRA backbone and projector trained with LeJEPA, clipped and scheduled, saved away from the weights (#386)", .serialized, TrainingScratch())
 struct LeJEPATrainTests {
     static let scenes = """
     ["The cat sat on the warm mat by the door.", "A cat is resting on a mat near the doorway.", "On the mat by the door, a cat sits."]
@@ -15,12 +15,6 @@ struct LeJEPATrainTests {
     ["She bought three apples at the market today.", "Today at the market she got three apples.", "Three apples were bought by her at the market."]
     ["The train left the station ten minutes late.", "Ten minutes late, the train departed the station.", "The station saw the train leave late by ten minutes."]
     """
-
-    static func scratch() throws -> URL {
-        let directory = FileManager.default.temporaryDirectory.appending(path: "lab-jepa-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        return directory
-    }
 
     static func weights(_ container: ModelContainer) async -> [String: [Float]] {
         await container.perform { context in
@@ -31,7 +25,7 @@ struct LeJEPATrainTests {
     @Test("20 steps on a tiny model lower the loss, keep base weights bit-identical, save a LoRA that loads and a projector, and report a non-collapsed rank")
     func trains() async throws {
         let container = try TinyModel.container(.qwen3)
-        let directory = try Self.scratch().appending(path: "adapter")
+        let directory = try TrainingScratch.make().appending(path: "adapter")
         var request = LeJEPATrainRequest(datasetPath: "-", iterations: 20)
         (request.rank, request.layers, request.batchSize, request.maxSeqLen, request.learningRate, request.warmupRatio) = (4, [1, 3], 4, 16, 3e-4, 0.1)
         let dataset = try GoodViewDataset.parse(jsonl: Self.scenes)
@@ -63,7 +57,7 @@ struct LeJEPATrainTests {
     @Test("An adapter trained through the chat-model path applies to the headless Qwen3 embedder with no unused key and changes its mean-pooled embeddings (#930)")
     func trainedAdapterLoadsIntoEmbedder() async throws {
         let container = try TinyModel.container(.qwen3)
-        let directory = try Self.scratch().appending(path: "adapter")
+        let directory = try TrainingScratch.make().appending(path: "adapter")
         var request = LeJEPATrainRequest(datasetPath: "-", iterations: 6)
         (request.rank, request.batchSize, request.maxSeqLen, request.learningRate) = (4, 4, 16, 1e-3)
         let dataset = try GoodViewDataset.parse(jsonl: Self.scenes)
@@ -100,7 +94,7 @@ struct LeJEPATrainTests {
 
     @Test("An adapter directory without jepa_config.json has no recorded mode, and one that names another pooling is refused, so serving never pools differently from training (#930)")
     func adapterModeSidecar() throws {
-        let directory = try Self.scratch().appending(path: "mode")
+        let directory = try TrainingScratch.make().appending(path: "mode")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         #expect(try LeJEPAAdapterMode.load(adapter: directory) == nil)
         let url = directory.appending(component: LeJEPAAdapterMode.fileName)
@@ -143,7 +137,7 @@ struct LeJEPATrainTests {
         let container = try TinyModel.container(.qwen35)
         let before = await Self.weights(container)
         let dataset = try GoodViewDataset.parse(jsonl: Self.scenes)
-        let directory = try Self.scratch().appending(path: "never")
+        let directory = try TrainingScratch.make().appending(path: "never")
         var request = LeJEPATrainRequest(datasetPath: "-", iterations: 1)
         request.batchSize = 2
         let error = await #expect(throws: BasaltError.self) {
@@ -160,14 +154,14 @@ struct LeJEPATrainTests {
     @Test("Out-of-range settings, a missing dataset and an existing output are refused before anything runs")
     func refused() async throws {
         let engine = try await TinyModel.engine(.qwen3)
-        let data = try Self.scratch().appending(path: "scenes.jsonl")
+        let data = try TrainingScratch.make().appending(path: "scenes.jsonl")
         try Data(Self.scenes.utf8).write(to: data)
         func request(_ change: (inout LeJEPATrainRequest) -> Void) -> LeJEPATrainRequest {
             var request = LeJEPATrainRequest(datasetPath: data.path, iterations: 1)
             change(&request)
             return request
         }
-        let existing = try Self.scratch().path
+        let existing = try TrainingScratch.make().path
         let cases: [(LeJEPATrainRequest, String)] = [
             (request { $0.rank = 0 }, "rank"), (request { $0.iterations = 0 }, "iterations"), (request { $0.batchSize = 5000 }, "batchSize"),
             (request { $0.maxSeqLen = 2 }, "maxSeqLen"), (request { $0.learningRate = .nan }, "learningRate"), (request { $0.warmupRatio = 2 }, "warmupRatio"),
