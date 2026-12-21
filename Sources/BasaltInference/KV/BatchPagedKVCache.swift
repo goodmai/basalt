@@ -25,6 +25,7 @@ final class BatchPagedKVCache: KVCacheAttentionProtocol {
     private var secondaryOriginByBlock: [BlockID: PagedKVPool.SharedOrigin] = [:]
     private var allKeysEqualValues = true
     private var cachedBlockTable: MLXArray?
+    private var pendingRestore: BatchCacheSnapshot.Part?
     private(set) var metalDecodeSteps = 0
 
     init(
@@ -45,7 +46,8 @@ final class BatchPagedKVCache: KVCacheAttentionProtocol {
 
     var ropeOffset: RoPEOffset {
         let lens = sequences.map { table.tokens(of: $0) }
-        if let first = lens.first, lens.allSatisfy({ $0 == first }) { return .scalar(first) }
+        guard let first = lens.first else { return .scalar(0) }
+        if lens.allSatisfy({ $0 == first }) { return .scalar(first) }
         return .batch(MLXArray(lens.map(Int32.init)))
     }
 
@@ -53,21 +55,22 @@ final class BatchPagedKVCache: KVCacheAttentionProtocol {
 
     var state: [MLXArray] {
         get {
-            guard !sequences.isEmpty else { return [] }
-            let (k, v) = gatheredDenseBatch()
+            guard let (k, v) = gatheredDenseBatch() else { return [] }
             return [k, v]
         }
-        set { preconditionFailure("BatchPagedKVCache is built by append(_:), not restored from state") }
+        set { restore(.tensors(newValue)) }
     }
 
     var metaState: [String] {
-        get { [] }
-        set { preconditionFailure("BatchPagedKVCache is built by append(_:), not restored from state") }
+        get {
+            let width = offset
+            return ["paged-v1", String(blockTokens), String(width)]
+                + sequences.map { String(width - table.tokens(of: $0)) }
+        }
+        set { restore(.metadata(newValue)) }
     }
 
     func trim(_ n: Int) -> Int { 0 }
-
-    func copy() -> any KVCache { preconditionFailure("BatchPagedKVCache is owned by one BatchedDecoder and never copied") }
 
     func makeMask(n: Int, windowSize: Int?, returnArray: Bool) -> MLXFast.ScaledDotProductAttentionMaskMode {
         if requiresAttentionThroughCache, n == 1, !returnArray, windowSize == nil { return .none }
@@ -76,13 +79,13 @@ final class BatchPagedKVCache: KVCacheAttentionProtocol {
         if n == 1, !returnArray, windowSize == nil, leftPadding.allSatisfy({ $0 == 0 }) { return .none }
         let causal = createCausalMask(n: n, offset: width, windowSize: windowSize)
         let columns = MLXArray(Int32(0) ..< Int32(width + n))
-        let padding = MLXArray(leftPadding.map(Int32.init)).reshaped(-1, 1, 1, 1)
+        let padding = MLXArray((leftPadding.isEmpty ? [0] : leftPadding).map(Int32.init)).reshaped(-1, 1, 1, 1)
         return .array(causal & (columns .>= padding))
     }
 
     func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
         ingestStep(keys: keys, values: values)
-        return gatheredDenseBatch()
+        return gatheredDenseBatch() ?? (keys, values)
     }
 
     func updateAndAttend(
@@ -113,12 +116,13 @@ final class BatchPagedKVCache: KVCacheAttentionProtocol {
                 return PagedAttentionMetal.decode(inputs)
             }
         }
-        let (allK, allV) = gatheredDenseBatch()
+        let (allK, allV) = gatheredDenseBatch() ?? (keys, values)
         return MLXFast.scaledDotProductAttention(
             queries: queries, keys: allK, values: allV, scale: scale, mask: resolvedFallbackMask(mask, queries: queries))
     }
 
     func append(_ joining: [any KVCache]) {
+        pendingRestore = nil
         for raw in joining {
             let unwrapped = (raw as? FusedPrefillD512KVCache)?.base ?? raw
             let seq = table.open()
@@ -137,6 +141,7 @@ final class BatchPagedKVCache: KVCacheAttentionProtocol {
     }
 
     func filter(rows kept: [Int]) {
+        pendingRestore = nil
         guard !kept.isEmpty else {
             reset()
             return
@@ -155,6 +160,7 @@ final class BatchPagedKVCache: KVCacheAttentionProtocol {
     }
 
     func reset() {
+        pendingRestore = nil
         table = KVBlockTable(blockTokens: blockTokens)
         sequences = []
         poolK = nil
@@ -243,8 +249,9 @@ extension BatchPagedKVCache {
                 let kSlice = kBack[.ellipsis, origin.range, 0...]
                 let vSlice = vBack[.ellipsis, origin.range, 0...]
                 let slot = allocatePhysicalSlot(for: blockID)
-                ensurePoolCapacity(nextPhysicalSlot, kTemplate: kSlice, vTemplate: vSlice)
-                writeBlockSlice(slot: slot, at: 0, keys: kSlice, values: vSlice)
+                let pool = takePool(keys: kSlice, values: vSlice)
+                writeBlockSlice(pool, slot: slot, at: 0, keys: kSlice, values: vSlice)
+                (poolK, poolV) = pool
                 secondaryBlockByOrigin[origin] = blockID
                 secondaryOriginByBlock[blockID] = origin
                 return
@@ -256,8 +263,12 @@ extension BatchPagedKVCache {
     }
 
     private func ingestStep(keys: MLXArray, values: MLXArray) {
+        pendingRestore = nil
         let added = keys.dim(2)
-        guard added > 0, !sequences.isEmpty else { return }
+        guard added > 0, keys.dim(0) > 0 else { return }
+        if sequences.isEmpty {
+            for _ in 0 ..< keys.dim(0) { sequences.append(table.open()) }
+        }
         allKeysEqualValues = allKeysEqualValues && (keys === values)
         if added == 1 {
             writeSingleTokenStep(keys: keys, values: values)
@@ -304,21 +315,15 @@ extension BatchPagedKVCache {
             pendingFreed.append(contentsOf: change.freed)
         }
 
-        ensurePoolCapacity(nextPhysicalSlot, kTemplate: keys, vTemplate: values)
-        for copy in cowCopies { copyIntoPhysicalSlot(from: copy.from, dstSlot: copy.dstSlot, tokens: copy.tokens) }
+        let pool = takePool(keys: keys, values: values)
+        defer { (poolK, poolV) = pool }
+        for copy in cowCopies { copyIntoPhysicalSlot(pool, from: copy.from, dstSlot: copy.dstSlot, tokens: copy.tokens) }
         reclaim(pendingFreed)
 
         let bIdx = MLXArray(destBlocks)
         let sIdx = MLXArray(destSlots)
-        guard let kPool = poolK, let vPool = poolV else {
-            preconditionFailure("BatchPagedKVCache pool buffers not initialized")
-        }
-        poolK = nil
-        poolV = nil
-        kPool[bIdx, 0..., sIdx, 0...] = keys.squeezed(axis: 2)
-        vPool[bIdx, 0..., sIdx, 0...] = values.squeezed(axis: 2)
-        poolK = kPool
-        poolV = vPool
+        pool.keys[bIdx, 0..., sIdx, 0...] = keys.squeezed(axis: 2)
+        pool.values[bIdx, 0..., sIdx, 0...] = values.squeezed(axis: 2)
         if blockTableChanged { cachedBlockTable = nil }
     }
 }
@@ -339,13 +344,14 @@ extension BatchPagedKVCache {
                 fills.append((slot: slot, at: at, source: source))
             }
         }
-        ensurePoolCapacity(nextPhysicalSlot, kTemplate: keys, vTemplate: values)
-        for copy in cowCopies { copyIntoPhysicalSlot(from: copy.from, dstSlot: copy.dstSlot, tokens: copy.tokens) }
+        let pool = takePool(keys: keys, values: values)
+        defer { (poolK, poolV) = pool }
+        for copy in cowCopies { copyIntoPhysicalSlot(pool, from: copy.from, dstSlot: copy.dstSlot, tokens: copy.tokens) }
         reclaim(change.freed)
         for fill in fills {
             let kPart = fill.source.count == count ? keys : keys[.ellipsis, fill.source, 0...]
             let vPart = fill.source.count == count ? values : values[.ellipsis, fill.source, 0...]
-            writeBlockSlice(slot: fill.slot, at: fill.at, keys: kPart, values: vPart)
+            writeBlockSlice(pool, slot: fill.slot, at: fill.at, keys: kPart, values: vPart)
         }
     }
 
@@ -362,9 +368,16 @@ extension BatchPagedKVCache {
         return slot
     }
 
-    private func ensurePoolCapacity(_ needed: Int, kTemplate: MLXArray, vTemplate: MLXArray) {
+    private typealias Pool = (keys: MLXArray, values: MLXArray)
+
+    private func takePool(keys kTemplate: MLXArray, values vTemplate: MLXArray) -> Pool {
+        let needed = nextPhysicalSlot
+        defer {
+            poolK = nil
+            poolV = nil
+        }
         let current = poolK?.dim(0) ?? 0
-        guard needed > current else { return }
+        if let poolK, let poolV, current >= needed { return (poolK, poolV) }
         let growChunk = max(8, sequences.count * 2)
         let target = ((needed + growChunk - 1) / growChunk) * growChunk
         let kExtra = MLXArray.zeros(
@@ -373,34 +386,19 @@ extension BatchPagedKVCache {
         let vExtra = MLXArray.zeros(
             [target - current, vTemplate.dim(1), blockTokens, vTemplate.dim(3)],
             dtype: vTemplate.dtype)
-        if let existingK = poolK, let existingV = poolV {
-            poolK = nil
-            poolV = nil
-            poolK = concatenated([existingK, kExtra], axis: 0)
-            poolV = concatenated([existingV, vExtra], axis: 0)
-        } else {
-            poolK = kExtra
-            poolV = vExtra
-        }
+        guard let poolK, let poolV else { return (kExtra, vExtra) }
+        return (concatenated([poolK, kExtra], axis: 0), concatenated([poolV, vExtra], axis: 0))
     }
 
-    private func writeBlockSlice(slot: Int, at offset: Int, keys: MLXArray, values: MLXArray) {
+    private func writeBlockSlice(_ pool: Pool, slot: Int, at offset: Int, keys: MLXArray, values: MLXArray) {
         let count = keys.dim(2)
-        guard let kPool = poolK, let vPool = poolV else {
-            preconditionFailure("BatchPagedKVCache pool buffers not initialized")
-        }
-        poolK = nil
-        poolV = nil
-        kPool[slot, 0..., offset ..< (offset + count), 0...] = keys.squeezed(axis: 0)
-        vPool[slot, 0..., offset ..< (offset + count), 0...] = values.squeezed(axis: 0)
-        poolK = kPool
-        poolV = vPool
+        pool.keys[slot, 0..., offset ..< (offset + count), 0...] = keys.squeezed(axis: 0)
+        pool.values[slot, 0..., offset ..< (offset + count), 0...] = values.squeezed(axis: 0)
     }
 
-    private func copyIntoPhysicalSlot(from sourceBlock: BlockID, dstSlot: Int, tokens: Int) {
-        guard tokens > 0, let kPool = poolK, let vPool = poolV else { return }
-        poolK = nil
-        poolV = nil
+    private func copyIntoPhysicalSlot(_ pool: Pool, from sourceBlock: BlockID, dstSlot: Int, tokens: Int) {
+        guard tokens > 0 else { return }
+        let (kPool, vPool) = pool
         if let sharedIdx = primaryIndexByBlock[sourceBlock], let sk = primarySharedK, let sv = primarySharedV {
             let start = sharedIdx * blockTokens
             kPool[dstSlot, 0..., ..<tokens, 0...] = sk[0..., start ..< (start + tokens), 0...]
@@ -409,8 +407,6 @@ extension BatchPagedKVCache {
             kPool[dstSlot, 0..., ..<tokens, 0...] = kPool[srcSlot, 0..., ..<tokens, 0...]
             vPool[dstSlot, 0..., ..<tokens, 0...] = vPool[srcSlot, 0..., ..<tokens, 0...]
         }
-        poolK = kPool
-        poolV = vPool
     }
 
     private func reclaim(_ freed: [BlockID]) {
@@ -450,14 +446,15 @@ extension BatchPagedKVCache {
         return (bt, seqLens, maxSeqLen)
     }
 
-    private func gatheredDenseBatch() -> (MLXArray, MLXArray) {
+    private func gatheredDenseBatch() -> (MLXArray, MLXArray)? {
         let width = offset
+        guard width > 0 else { return nil }
         var keyRows: [MLXArray] = []
         var valueRows: [MLXArray] = []
         keyRows.reserveCapacity(sequences.count)
         valueRows.reserveCapacity(sequences.count)
         for seq in sequences {
-            let (kRow, vRow) = gatherSequence(seq)
+            guard let (kRow, vRow) = gatherSequence(seq) else { return nil }
             let pad = width - kRow.dim(2)
             keyRows.append(Self.leftPadded(kRow, by: pad))
             valueRows.append(Self.leftPadded(vRow, by: pad))
@@ -465,7 +462,7 @@ extension BatchPagedKVCache {
         return (concatenated(keyRows, axis: 0), concatenated(valueRows, axis: 0))
     }
 
-    private func gatherSequence(_ seq: SequenceID) -> (MLXArray, MLXArray) {
+    private func gatherSequence(_ seq: SequenceID) -> (MLXArray, MLXArray)? {
         let ids = table.blocks(of: seq)
         let tail = table.tailTokens(of: seq)
         var kPieces: [MLXArray] = []
@@ -481,6 +478,13 @@ extension BatchPagedKVCache {
                 vPieces.append(pv[slot, 0..., ..<used, 0...].expandedDimensions(axis: 0))
             }
         }
+        guard kPieces.count == ids.count else { return nil }
+        if kPieces.isEmpty {
+            guard let keys = poolK ?? primarySharedK, let values = poolV ?? primarySharedV else { return nil }
+            let k = MLXArray.zeros([1, keys.dim(-3), 0, keys.dim(-1)], dtype: keys.dtype)
+            let v = MLXArray.zeros([1, values.dim(-3), 0, values.dim(-1)], dtype: values.dtype)
+            return (k, v)
+        }
         let kAll = kPieces.count == 1 ? kPieces[0] : concatenated(kPieces, axis: 2)
         let vAll = vPieces.count == 1 ? vPieces[0] : concatenated(vPieces, axis: 2)
         return (kAll, vAll)
@@ -490,7 +494,8 @@ extension BatchPagedKVCache {
         guard count > 0 else { return array }
         var shape = array.shape
         shape[2] = count
-        return concatenated([MLXArray.zeros(shape, dtype: array.dtype), array], axis: 2)
+        let padding = MLXArray.zeros(shape, dtype: array.dtype)
+        return array.dim(2) == 0 ? padding : concatenated([padding, array], axis: 2)
     }
 
     func checkInvariants() -> [String] {
@@ -518,62 +523,41 @@ extension BatchPagedKVCache {
         }
         return problems
     }
-
-    static func modelAttendsThroughCache(_ model: any LanguageModel) throws -> Bool {
-        let caches = try model.newCache(parameters: nil).map {
-            type(of: $0) == KVCacheSimple.self ? PagedAttentionProbeCache() : $0
-        }
-        let probes = caches.compactMap { $0 as? PagedAttentionProbeCache }
-        guard !probes.isEmpty, !model.usesLatentMLACache, LeJEPABackbone.ownsAllLayerCaches(model, caches: caches) else {
-            return false
-        }
-        _ = model(LMInput.Text(tokens: MLXArray([Int32(0)]).reshaped(1, 1)), cache: caches, state: nil)
-        return probes.allSatisfy { !$0.materializedForCaller && $0.attendedThroughCache }
-    }
 }
 
-private final class PagedAttentionProbeCache: KVCacheAttentionProtocol {
-    private let base = KVCacheSimple()
-    private(set) var materializedForCaller = false
-    private(set) var attendedThroughCache = false
-
-    var requiresAttentionThroughCache: Bool { true }
-    var offset: Int { base.offset }
-    var maxSize: Int? { nil }
-    var isTrimmable: Bool { true }
-
-    func innerState() -> [MLXArray] { base.innerState() }
-
-    var state: [MLXArray] {
-        get { base.state }
-        set { base.state = newValue }
+extension BatchPagedKVCache {
+    func copy() -> any KVCache {
+        let other = BatchPagedKVCache(blockTokens: blockTokens, requiresAttentionThroughCache: requiresAttentionThroughCache)
+        other.table = table
+        other.sequences = sequences
+        other.poolK = poolK?[.ellipsis]
+        other.poolV = poolV?[.ellipsis]
+        other.physicalSlot = physicalSlot
+        other.freePhysicalSlots = freePhysicalSlots
+        other.nextPhysicalSlot = nextPhysicalSlot
+        other.primarySourceID = primarySourceID
+        other.primarySharedK = primarySharedK?[.ellipsis]
+        other.primarySharedV = primarySharedV?[.ellipsis]
+        other.primaryBlockByIndex = primaryBlockByIndex
+        other.primaryIndexByBlock = primaryIndexByBlock
+        other.secondaryBlockByOrigin = secondaryBlockByOrigin
+        other.secondaryOriginByBlock = secondaryOriginByBlock
+        other.allKeysEqualValues = allKeysEqualValues
+        return other
     }
 
-    var metaState: [String] {
-        get { base.metaState }
-        set { base.metaState = newValue }
+    private func restore(_ part: BatchCacheSnapshot.Part) {
+        guard let snapshot = BatchCacheSnapshot.receive(part, pending: &pendingRestore),
+              let padding = snapshot.pagedPadding(blockTokens: blockTokens) else { return }
+        reset()
+        allKeysEqualValues = snapshot.tensors.isEmpty
+        for (row, start) in padding.enumerated() {
+            let seq = table.open()
+            sequences.append(seq)
+            guard start < snapshot.length else { continue }
+            appendSingleSequence(
+                seq, keys: snapshot.tensors[0][row ..< row + 1, 0..., start..., 0...],
+                values: snapshot.tensors[1][row ..< row + 1, 0..., start..., 0...])
+        }
     }
-
-    func makeMask(n: Int, windowSize: Int?, returnArray: Bool) -> MLXFast.ScaledDotProductAttentionMaskMode {
-        base.makeMask(n: n, windowSize: windowSize, returnArray: returnArray)
-    }
-
-    func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
-        materializedForCaller = true
-        return base.update(keys: keys, values: values)
-    }
-
-    func updateAndAttend(
-        queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float,
-        mask: MLXFast.ScaledDotProductAttentionMaskMode
-    ) -> MLXArray {
-        attendedThroughCache = true
-        let (k, v) = base.update(keys: keys, values: values)
-        return MLXFast.scaledDotProductAttention(queries: queries, keys: k, values: v, scale: scale, mask: mask)
-    }
-
-    @discardableResult
-    func trim(_ n: Int) -> Int { base.trim(n) }
-
-    func copy() -> any KVCache { PagedAttentionProbeCache() }
 }

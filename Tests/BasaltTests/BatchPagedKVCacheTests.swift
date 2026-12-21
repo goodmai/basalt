@@ -374,3 +374,38 @@ extension BatchPagedKVCacheTests {
             initialTokens: stock.firstTokens, steps: 6, evictStep: nil, evictKept: [], label: "\(family.rawValue) B=\(batchSize)"))
     }
 }
+
+extension BatchPagedKVCacheTests {
+    @Test func copiedPagesKeepSharedPrefixesWhileDecodingIndependently() throws {
+        let model = try TinyModel.make(.qwen3)
+        model.train(false)
+        let prefix = PagedFixture.prompt
+        var tree = try PagedFixture.tree(holding: prefix, of: model)
+        let suffixes: [[Int32]] = [[64, 11], [91, 22, 33], [140]]
+        let stock = try BatchPagedFixture.prepareBatched(
+            model: model, tree: &tree, prefix: prefix, suffixes: suffixes, paged: false)
+        let source = try BatchPagedFixture.prepareBatched(
+            model: model, tree: &tree, prefix: prefix, suffixes: suffixes, paged: true)
+        let layers = source.layers.compactMap { $0 as? BatchPagedKVCache }
+        try #require(!layers.isEmpty && layers.count == source.layers.count)
+        let snapshots = layers.map { $0.state }
+        let fork = try layers.map { try #require($0.copy() as? BatchPagedKVCache) }
+        for (original, copy) in zip(layers, fork) {
+            #expect(copy.hasPrimarySharedPrefix && copy.primaryZeroCopyBlocks == original.primaryZeroCopyBlocks)
+            #expect(copy.allocatedPhysicalSlots == original.allocatedPhysicalSlots)
+            #expect(copy.metaState == original.metaState && copy.checkInvariants().isEmpty)
+        }
+        try #require(source.firstTokens == stock.firstTokens)
+        BatchPagedFixture.verifySteps(BatchPagedFixture.ParityRun(
+            model: model, stock: stock.layers, paged: fork, initialTokens: source.firstTokens,
+            steps: 6, evictStep: 2, evictKept: [2, 0], label: "copied paged Qwen3"))
+        for (original, snapshot) in zip(layers, snapshots) {
+            #expect(original.sequences.count == 3 && original.checkInvariants().isEmpty)
+            let live = original.state
+            try #require(live.count == 2 && snapshot.count == 2)
+            for (tensor, reference) in zip(live, snapshot) {
+                #expect(arrayEqual(tensor, reference).item(Bool.self))
+            }
+        }
+    }
+}

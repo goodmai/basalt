@@ -52,4 +52,16 @@ struct BatchCacheSnapshot {
         guard result.count == rows, result.allSatisfy({ (0 ... length).contains($0) }) else { return nil }
         return result
     }
+
+    func pagedPadding(blockTokens: Int) -> [Int]? {
+        let header = ["paged-v1", String(blockTokens), String(length)]
+        if tensors.isEmpty {
+            if metadata.isEmpty { return [] }
+            guard metadata.starts(with: header),
+                  metadata.dropFirst(header.count).allSatisfy({ $0 == "0" }) else { return nil }
+            return Array(repeating: 0, count: metadata.count - header.count)
+        }
+        guard dense, let result = padding(after: header), result.contains(0) else { return nil }
+        return result
+    }
 }

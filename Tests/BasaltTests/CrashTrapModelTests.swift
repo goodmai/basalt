@@ -36,9 +36,9 @@ struct CrashTrapModelTests {
             log.record("refused", "cache types \(kinds)")
             return false
         }
-        try #require(!initial.contains { $0 is PagedKVCache })
         let prompts = BatchFixture.prompts.prefix(2).map { MLXArray($0.map(Int32.init)) }
-        let resident = BatchProbe.joined(try prompts.map { try BatchProbe.prefilled(model, $0) })
+        let rows = try prompts.map { try BatchProbe.prefilled(model, $0) }
+        let resident = try joined(model, rows: rows)
         let fork = resident.map { $0.copy() }
         let layers = Set(fork.map { String(describing: type(of: $0)) }).sorted()
         log.record("prefill", "lengths \(prompts.map { $0.size }) layers \(resident.count) types \(layers)")
@@ -53,6 +53,18 @@ struct CrashTrapModelTests {
             #expect(same)
         }
         return true
+    }
+
+    private static func joined(_ model: any LanguageModel, rows: [[KVCache]]) throws -> [KVCache] {
+        guard environment["BASALT_CACHE_REPLAY_PAGED"] == "1" else { return BatchProbe.joined(rows) }
+        let first = try #require(rows.first)
+        try #require(!first.isEmpty && first.allSatisfy { type(of: $0) == KVCacheSimple.self })
+        let route = try BatchPagedKVCache.modelAttendsThroughCache(model)
+        return first.indices.map { index in
+            let batch = BatchPagedKVCache(blockTokens: 16, requiresAttentionThroughCache: route)
+            batch.append(rows.map { $0[index] })
+            return batch
+        }
     }
 
     @Test(.enabled(if: mini != nil, "Requires BASALT_E2E=1 and BASALT_RAON_NVFP4_MODEL"))

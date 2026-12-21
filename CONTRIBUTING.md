@@ -147,7 +147,7 @@ Measure more than one model family. A claim about speed or quality names the mod
 
 ### Replaying cache and projection changes (#1634)
 
-Run `swift test -c release --filter CrashTrapModelTests` with `BASALT_E2E=1` and one snapshot variable at a time. Set `BASALT_CACHE_REPLAY_MODEL` to a local model directory to compare two rows and two decode steps before and after a cache copy. Set `BASALT_CACHE_EXPECT_REFUSAL=1` only for a model expected to decline batched decoding. Set `BASALT_RAON_NVFP4_MODEL` to the four-shard KRAFTON/Raon-1-mini-mlx snapshot for a layer-zero NVFP4 scale check. This last test reads two projections and makes no end-to-end generation claim.
+Run `swift test -c release --filter CrashTrapModelTests` with `BASALT_E2E=1` and one snapshot variable at a time. Set `BASALT_CACHE_REPLAY_MODEL` to a local model directory to compare two rows and two decode steps before and after a cache copy. Add `BASALT_CACHE_REPLAY_PAGED=1` for the paged variant on a model with exclusively simple dense KV layers. Set `BASALT_CACHE_EXPECT_REFUSAL=1` only for a model expected to decline batched decoding. Set `BASALT_RAON_NVFP4_MODEL` to the four-shard KRAFTON/Raon-1-mini-mlx snapshot for a layer-zero NVFP4 scale check. This last test reads two projections and makes no end-to-end generation claim.
 
 In Swift, keep MLA projection references typed as `BasaltMultiLinearProjection`. To admit a type-erased `Module`, use `try BasaltMLAProjections.checkedPerHead(embedQ:unembedOut:)` or `try callBasaltMultiLinear(_:_:transpose:)`. Rejection happens before matrix evaluation. Existing dense and quantized parameters keep their checkpoint names.
 

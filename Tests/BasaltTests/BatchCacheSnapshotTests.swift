@@ -37,7 +37,7 @@ struct BatchCacheSnapshotTests {
     }
 
     @Test func emptyOffsetsBroadcastToTheFirstBatch() {
-        let caches: [any KVCache] = [BatchKVCache(), BatchQuantizedKVCache(), BatchRotatingKVCache(window: 8)]
+        let caches: [any KVCache] = [BatchKVCache(), BatchQuantizedKVCache(), BatchRotatingKVCache(window: 8), BatchPagedKVCache()]
         for cache in caches {
             guard case .scalar(let offset) = cache.ropeOffset else {
                 Issue.record("An empty cache must use a scalar position")
@@ -251,5 +251,78 @@ extension BatchCacheSnapshotTests {
         let (keys, values) = cache.update(keys: empty, values: empty)
         #expect(keys.dim(2) == 2 && values.dim(2) == 2)
         #expect(cache.offset == 2)
+    }
+}
+
+extension BatchCacheSnapshotTests {
+    @Test(arguments: [false, true])
+    func pagedEmptyAndMixedRows(metadataFirst: Bool) throws {
+        let source = BatchPagedKVCache(blockTokens: 4)
+        let target = BatchPagedKVCache(blockTokens: 4)
+        for length in [0, 5] {
+            source.reset()
+            source.append([KVCacheSimple(), length == 0 ? KVCacheSimple() : simple(length)])
+            let fields = source.metaState
+            let tensors = source.state
+            #expect(fields == ["paged-v1", "4", String(length), String(length), "0"])
+            if metadataFirst {
+                target.metaState = fields
+                target.state = tensors
+            } else {
+                target.state = tensors
+                target.metaState = fields
+            }
+            try check(target, against: source)
+            #expect(target.sequences.count == 2 && target.checkInvariants().isEmpty)
+            if length == 0 {
+                #expect(tensors.isEmpty && target.allocatedPhysicalSlots == 0)
+            } else {
+                try #require(tensors.count == 2)
+                #expect(arrayEqual(tensors[0][0], MLXArray.zeros([1, length, 64])).item(Bool.self))
+                #expect(arrayEqual(tensors[1][1], data(length, start: 17)[0]).item(Bool.self))
+            }
+            let copy = try #require(source.copy() as? BatchPagedKVCache)
+            let next = data(1, rows: 2, start: 7)
+            _ = copy.update(keys: next, values: next)
+            _ = target.update(keys: next, values: next)
+            try check(copy, against: target)
+            #expect(source.offset == length && copy.offset == length + 1)
+            copy.filter(rows: [0])
+            #expect(copy.offset == 1 && copy.checkInvariants().isEmpty)
+            #expect(source.metaState == fields)
+        }
+    }
+
+    @Test func pagedRestoreRejectsInvalidMetadataAndStaleHalves() throws {
+        let source = BatchPagedKVCache(blockTokens: 4, requiresAttentionThroughCache: false)
+        let keys = data(3, rows: 2)
+        let values = data(3, rows: 2, start: 12)[.ellipsis, ..<32]
+        let (k, v) = source.update(keys: keys, values: values)
+        #expect(arrayEqual(k, keys).item(Bool.self) && arrayEqual(v, values).item(Bool.self))
+        let copy = try #require(source.copy() as? BatchPagedKVCache)
+        #expect(!copy.requiresAttentionThroughCache && copy.blockTokens == 4)
+        let badHeaders = [
+            ["paged-v1", "8", "3", "0", "0"], ["paged-v1", "4", "3", "1", "2"],
+            ["paged-v1", "4", "3", "0", "4"], ["paged-v1", "4", "3", "0"],
+            ["paged-v1", "4", "0", "1", "0"], ["paged-v2", "4", "3", "0", "0"]
+        ]
+        for fields in badHeaders {
+            copy.metaState = fields
+            copy.state = fields[2] == "0" ? [] : [values, keys]
+            try check(copy, against: source)
+        }
+        copy.metaState = source.metaState
+        let next = data(1, rows: 2)
+        _ = copy.update(keys: next, values: next[.ellipsis, ..<32])
+        copy.state = source.state
+        #expect(copy.offset == 4 && copy.checkInvariants().isEmpty)
+        copy.filter(rows: [1])
+        copy.metaState = source.metaState
+        #expect(copy.sequences.count == 1 && copy.offset == 4)
+        copy.reset()
+        copy.state = source.state
+        #expect(copy.sequences.isEmpty && copy.state.isEmpty)
+        copy.metaState = source.metaState
+        try check(copy, against: source)
     }
 }
