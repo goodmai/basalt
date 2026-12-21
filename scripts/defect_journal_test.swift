@@ -399,7 +399,7 @@ try """
     guard var keys, var values else { fatalError("empty") }
     set { preconditionFailure("unsupported") }
     func copy() -> any KVCache { fatalError("unsupported") }
-    let config = try! ServerConfig()
+    if mode == "dev" { let config = try! ServerConfig() }
     let regex = try! NSRegularExpression(pattern: text)
     let layer = module as! Raon1GlobalScaledLinear
     if files.fileExists(atPath: destination.path) { try files.removeItem(at: destination) }
@@ -415,6 +415,8 @@ try """
     let regex = try? NSRegularExpression(pattern: text)
     let layer = module as? Raon1GlobalScaledLinear
     defer { try? files.removeItem(at: staging) }
+    try files.copyItem(at: source, to: staging)
+    try files.removeItem(at: unused)
     try files.copyItem(at: source.resolvingSymlinksInPath(), to: destination)
     """.write(to: safeCache, atomically: true, encoding: .utf8)
 try "guard let principal = normalized(input.budgetKey) else { return nil }".write(to: safeFWEM, atomically: true, encoding: .utf8)

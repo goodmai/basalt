@@ -233,20 +233,21 @@ enum JournalScanner {
         }
         return findings
     }
+    private static func predeletesCopyTarget(_ code: String, _ window: String) -> Bool {
+        guard code.contains(".removeItem("), code.firstMatch(of: deferStartRx) == nil,
+              let target = code.firstMatch(of: #/\.removeItem\(\s*at:\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)/#)?.1 else { return false }
+        return window.matches(of: #/\.copyItem\(\s*at:(?:[^(),]|\([^()]*\))*,\s*to:\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)/#).contains { $0.1 == target }
+    }
     private static func scanSourceLine(_ ctx: ScanLineContext) -> ScanFinding? {
         let line = ctx.trimmed.hasPrefix("//") ? "" : ctx.trimmed
-        let code = line.prefix { $0 != "\"" }
+        let code = stripStringLiterals(line)
         let trap = code.contains("preconditionFailure(") || code.contains("fatalError(")
         let cacheStub = trap && ctx.path.hasSuffix("KVCache.swift") && ctx.path.contains("/Batch")
         let forced = code.contains("try! ServerConfig(") || code.contains("try! NSRegularExpression(") || code.contains("as! Raon1GlobalScaledLinear")
-        let removed = code.contains(".removeItem(") ? code.firstMatch(of: #/\.removeItem\(\s*at:\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)/#)?.1 : nil
-        let predelete = removed.map { target in
-            ctx.forwardWindow.matches(of: #/\.copyItem\(\s*at:(?:[^(),]|\([^()]*\))*,\s*to:\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)/#).contains { $0.1 == target }
-        } ?? false
         let checks: [(Bool, String, String)] = [
             (cacheStub, "DJ-25", "Handle empty and restored rows, implement independent copies and validate paired snapshot setters."),
             (forced || (trap && ctx.path.hasSuffix("/BasaltMLAShim.swift")), "DJ-26", "Validate the projection type or handle initialization errors explicitly."),
-            (predelete, "DJ-27", "Stage and publish the copy atomically. Keep existing output intact on failure."),
+            (predeletesCopyTarget(code, ctx.forwardWindow), "DJ-27", "Stage and publish the copy atomically. Keep existing output intact on failure."),
             (ctx.path.contains("FWEM") && line.contains("principal") && line.contains("?? \"anonymous\""), "DJ-28", "Keep unverified requests ephemeral."),
             (ctx.trimmed.contains("if linear.mode == .affine") && ctx.forwardWindow.contains("super.init("), "DJ-2", "Mode branching in QuantizedLinear init risks dropping bias/globalScale."),
             (isBareNVFP4Quantize(ctx), "DJ-1", "Bare MLX.quantized alongside .nvfp4 may drop .global_scale or directGlobalScale."),
