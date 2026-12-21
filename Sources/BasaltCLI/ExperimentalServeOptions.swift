@@ -185,6 +185,7 @@ struct ExperimentalServeOptions: ParsableArguments {
     var photonTrunkQuant: PHOTONTrunkQuantMode = .none
 
     @OptionGroup var strataWave4: StrataWave4ServeOptions
+    @OptionGroup var fwem: FWEMServeOptions
 
     func applyKernelEnvironment(_ set: (String, String) -> Void = { setenv($0, $1, 1) }) {
         if macaqActivations != .fp16 { set("BASALT_MACAQ_ACTIVATIONS", macaqActivations.rawValue) }
@@ -213,6 +214,7 @@ struct ExperimentalServeOptions: ParsableArguments {
             throw ValidationError("--photon-lm-head-shortlist must be positive, got \(photonLMHeadShortlist)")
         }
         try strataWave4.validate()
+        try fwem.validate(dllm: dllm, dflash: dflash, ringAttention: ringAttention)
     }
 
     enum ImageFallback: String, ExpressibleByArgument {

@@ -140,6 +140,7 @@ extension ServeCommand {
             parallelL0: experimental.photonParallelL0,
             trunkQuant: experimental.photonTrunkQuant)
         try experimental.strataWave4.configure(&configuration)
+        try experimental.fwem.configure(&configuration)
         let engine = MLXInferenceEngine(configuration, promptCacheDisk: try promptCacheDisk.store(), telemetry: telemetry)
         if let ringBackend = experimental.ringBackend {
             engine.configureRingBackend(ringBackend)
