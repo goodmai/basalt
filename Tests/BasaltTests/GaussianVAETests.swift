@@ -345,4 +345,25 @@ extension GaussianVAETests {
         #expect(VAECore.gaussianKLReference(mean: [], logVar: [[1.0]]).isNaN)
         #expect(VAECore.gaussianKLReference(mean: [[1.0, 2.0]], logVar: [[0.0]]).isNaN)
     }
+
+    @Test("GaussianVAE.trainingStep with stochastic epsilon survives a deep lazy RandomState split chain without VJP stack overflow (#1613)")
+    func stochasticStepSurvivesDeepLazyRandomStateChain() throws {
+        let cfg = try GaussianVAEConfiguration(inputDim: 8, hiddenDim: 16, latentDim: 4, beta: 0.5).validated()
+        let vae = try withRandomState(MLXRandom.RandomState(seed: 1613)) {
+            try GaussianVAE(config: cfg)
+        }
+        eval(vae)
+        let batch = MLXArray([Float](repeating: 0.25, count: 32), [4, 8])
+        let optimizer = Adam(learningRate: 1e-2)
+        let deepState = MLXRandom.RandomState(seed: 91613)
+        for _ in 0 ..< 600 {
+            _ = deepState.next()
+        }
+        let report = try withRandomState(deepState) {
+            try GaussianVAE.trainingStep(model: vae, batch: batch, optimizer: optimizer)
+        }
+        #expect(report.totalLoss.isFinite)
+        #expect(report.reconstructionLoss.isFinite)
+        #expect(report.klDivergence.isFinite)
+    }
 }

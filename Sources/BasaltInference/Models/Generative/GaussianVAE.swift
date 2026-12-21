@@ -123,6 +123,7 @@ extension GaussianVAE {
             eps32 = MLXRandom.normal(expectedLatentShape, dtype: .float32)
         }
         let batch32 = batch.dtype == .float32 ? batch : batch.asType(.float32)
+        eval(batch32, eps32)
         let gradFn = valueAndGrad(model: model) { (vae: GaussianVAE, arrays: [MLXArray]) -> [MLXArray] in
             let x = arrays[0]
             let eps = arrays[1]
