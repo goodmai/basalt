@@ -33,7 +33,7 @@ public struct RootView: View {
                     Spacer()
                 }
             }
-            .foregroundStyle(colorScheme == .dark ? Color.white : Color.primary)
+            .foregroundStyle(colorScheme == .dark ? Color.white : Color.black)
             .navigationSplitViewColumnWidth(min: 200, ideal: 240)
             .toolbar { chatActions }
         } detail: {
