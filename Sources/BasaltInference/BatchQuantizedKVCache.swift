@@ -35,25 +35,68 @@ final class BatchQuantizedKVCache: QuantizedKVCacheProtocol {
         return arrays
     }
 
+    private var pendingRestore: BatchCacheSnapshot.Part?
+
     var state: [MLXArray] {
-        get { innerState() }
-        set { fatalError("BatchQuantizedKVCache is built by append(_:), not restored from state") }
+        get { innerState().map { $0[.ellipsis, ..<offset, 0...] } }
+        set { restore(.tensors(newValue)) }
     }
 
     var metaState: [String] {
-        get { [String(step), String(offset), String(groupSize), String(bits)] }
-        set { fatalError("BatchQuantizedKVCache is built by append(_:), not restored from state") }
+        get { header(length: offset) + leftPadding.map(String.init) }
+        set { restore(.metadata(newValue)) }
     }
 
     func trim(_ n: Int) -> Int { 0 }
 
-    func copy() -> any KVCache { fatalError("BatchQuantizedKVCache is owned by one BatchedDecoder and never copied") }
+    func copy() -> any KVCache {
+        let copy = BatchQuantizedKVCache(groupSize: groupSize, bits: bits, mode: mode)
+        copy.state = state
+        copy.metaState = metaState
+        return copy
+    }
+
+    private func header(length: Int) -> [String] {
+        [String(step), String(length), String(groupSize), String(bits), mode.rawValue]
+    }
+
+    private func restore(_ part: BatchCacheSnapshot.Part) {
+        guard let snapshot = BatchCacheSnapshot.receive(part, pending: &pendingRestore),
+              let padding = snapshot.padding(after: header(length: snapshot.length)) else { return }
+        if snapshot.tensors.isEmpty {
+            filter(rows: [])
+            return
+        }
+        let stride = mode == .affine ? 3 : 2
+        guard snapshot.tensors.count == 2 * stride,
+              let nextKeys = unpack(snapshot.tensors, at: 0),
+              let nextValues = unpack(snapshot.tensors, at: stride) else { return }
+        keys = nextKeys
+        values = nextValues
+        leftPadding = padding
+        offset = snapshot.length
+    }
+
+    private func unpack(_ tensors: [MLXArray], at index: Int) -> QuantizedTuple? {
+        let packed = tensors[index]
+        let scales = tensors[index + 1]
+        guard packed.dtype == .uint32, [16, 32, 64, 128].contains(groupSize), (2 ... 8).contains(bits),
+              packed.dim(3) * 32 == scales.dim(3) * groupSize * bits else { return nil }
+        if mode == .affine {
+            let biases = tensors[index + 2]
+            guard scales.dtype.isFloatingPoint, biases.dtype == scales.dtype,
+                  biases.shape == scales.shape else { return nil }
+            return (packed, scales, biases)
+        }
+        guard scales.dtype == .uint8 else { return nil }
+        return (packed, scales, nil)
+    }
 
     func makeMask(n: Int, windowSize: Int?, returnArray: Bool) -> MLXFast.ScaledDotProductAttentionMaskMode {
         if n == 1, !returnArray, windowSize == nil, leftPadding.allSatisfy({ $0 == 0 }) { return .none }
         let causal = createCausalMask(n: n, offset: offset, windowSize: windowSize)
         let columns = MLXArray(Int32(0) ..< Int32(offset + n))
-        let padding = MLXArray(leftPadding.map(Int32.init)).reshaped(-1, 1, 1, 1)
+        let padding = MLXArray((leftPadding.isEmpty ? [0] : leftPadding).map(Int32.init)).reshaped(-1, 1, 1, 1)
         return .array(causal & (columns .>= padding))
     }
 
@@ -79,7 +122,9 @@ final class BatchQuantizedKVCache: QuantizedKVCacheProtocol {
     }
 
     func updateQuantized(keys newKeys: MLXArray, values newValues: MLXArray) -> (QuantizedTuple, QuantizedTuple) {
-        if keys == nil, values == nil, offset == 0,
+        pendingRestore = nil
+        if newKeys.dim(2) == 0, let existing = getQuantizedState() { return existing }
+        if mode == .affine, keys == nil, values == nil, offset == 0,
            let resolved = KVCacheGeometry.quantizedGroupSize(keyDim: newKeys.dim(3), valueDim: newValues.dim(3)) {
             groupSize = resolved
         }
@@ -89,15 +134,20 @@ final class BatchQuantizedKVCache: QuantizedKVCacheProtocol {
         let incomingValues: QuantizedTuple = (qv.wq, qv.scales, qv.biases)
         let previous = offset
         let added = newKeys.dim(2)
-        if previous + added > (keys?.0.dim(2) ?? 0) {
-            let capacity = (previous + added + step - 1) / step * step
-            keys = Self.widened(keys, used: previous, to: capacity, like: incomingKeys)
-            values = Self.widened(values, used: previous, to: capacity, like: incomingValues)
+        guard added > 0 else { return (incomingKeys, incomingValues) }
+        if keys == nil { leftPadding = Array(repeating: 0, count: newKeys.dim(0)) }
+        let end = previous + added
+        var curKeys: QuantizedTuple
+        var curValues: QuantizedTuple
+        if let keys, let values, end <= keys.0.dim(2) {
+            curKeys = keys
+            curValues = values
+        } else {
+            let capacity = (end + step - 1) / step * step
+            curKeys = Self.widened(keys, used: previous, to: capacity, like: incomingKeys)
+            curValues = Self.widened(values, used: previous, to: capacity, like: incomingValues)
         }
-        offset += added
-        guard var curKeys = keys, var curValues = values else {
-            preconditionFailure("BatchQuantizedKVCache buffers not initialized")
-        }
+        offset = end
         Self.assign(&curKeys, range: previous ..< offset, from: incomingKeys)
         Self.assign(&curValues, range: previous ..< offset, from: incomingValues)
         keys = curKeys
@@ -114,6 +164,7 @@ final class BatchQuantizedKVCache: QuantizedKVCacheProtocol {
     }
 
     func append(_ joining: [any KVCache]) {
+        pendingRestore = nil
         let incoming = joining.compactMap { extractQuantized($0) }
         guard !incoming.isEmpty else { return }
         let width = max(offset, incoming.map { $0.0.0.dim(2) }.max() ?? 0)
@@ -137,6 +188,7 @@ final class BatchQuantizedKVCache: QuantizedKVCacheProtocol {
     }
 
     func filter(rows kept: [Int]) {
+        pendingRestore = nil
         guard let keys, let values, !kept.isEmpty else {
             self.keys = nil
             self.values = nil
@@ -163,7 +215,7 @@ extension BatchQuantizedKVCache {
         if let simple = cache as? KVCacheSimple {
             let s = simple.state
             guard s.count == 2 else { return nil }
-            if keys == nil, offset == 0,
+            if mode == .affine, keys == nil, offset == 0,
                let resolved = KVCacheGeometry.quantizedGroupSize(keyDim: s[0].dim(3), valueDim: s[1].dim(3)) {
                 groupSize = resolved
             }
@@ -173,7 +225,7 @@ extension BatchQuantizedKVCache {
         }
         if let affine = cache as? AffineTensorOpsKVCache,
            let (k, v) = affine.materializedKV(dtype: .float16) {
-            if keys == nil, offset == 0,
+            if mode == .affine, keys == nil, offset == 0,
                let resolved = KVCacheGeometry.quantizedGroupSize(keyDim: k.dim(3), valueDim: v.dim(3)) {
                 groupSize = resolved
             }

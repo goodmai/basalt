@@ -3,6 +3,7 @@ import MLXLMCommon
 
 extension BatchKVCache {
     func rollbackRejectedSlot(rowIndex: Int, count: Int = 1) {
+        pendingRestore = nil
         guard count > 0,
               let keys,
               let values,

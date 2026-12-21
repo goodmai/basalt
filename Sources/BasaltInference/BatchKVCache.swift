@@ -17,44 +17,77 @@ final class BatchKVCache: KVCache {
 
     func innerState() -> [MLXArray] { [keys, values].compactMap { $0 } }
 
+    var pendingRestore: BatchCacheSnapshot.Part?
+
     var state: [MLXArray] {
-        get { innerState() }
-        set { fatalError("BatchKVCache is built by append(_:), not restored from state") }
+        get { innerState().map { $0[.ellipsis, ..<offset, 0...] } }
+        set { restore(.tensors(newValue)) }
     }
 
     var metaState: [String] {
-        get { [] }
-        set { fatalError("BatchKVCache is built by append(_:), not restored from state") }
+        get { ["batch", String(offset)] + leftPadding.map(String.init) }
+        set { restore(.metadata(newValue)) }
     }
 
     func trim(_ n: Int) -> Int { 0 }
 
-    func copy() -> any KVCache { fatalError("BatchKVCache is owned by one BatchedDecoder and never copied") }
+    func copy() -> any KVCache {
+        let copy = BatchKVCache()
+        copy.state = state
+        copy.metaState = metaState
+        return copy
+    }
+
+    private func restore(_ part: BatchCacheSnapshot.Part) {
+        guard let snapshot = BatchCacheSnapshot.receive(part, pending: &pendingRestore),
+              snapshot.dense, let padding = snapshot.padding(after: ["batch", String(snapshot.length)])
+        else { return }
+        keys = snapshot.tensors.first
+        values = snapshot.tensors.last
+        leftPadding = padding
+        offset = snapshot.length
+    }
 
     func makeMask(n: Int, windowSize: Int?, returnArray: Bool) -> MLXFast.ScaledDotProductAttentionMaskMode {
         if n == 1, !returnArray, windowSize == nil, leftPadding.allSatisfy({ $0 == 0 }) { return .none }
         let causal = createCausalMask(n: n, offset: offset, windowSize: windowSize)
         let columns = MLXArray(Int32(0) ..< Int32(offset + n))
-        let padding = MLXArray(leftPadding.map(Int32.init)).reshaped(-1, 1, 1, 1)
+        let padding = MLXArray((leftPadding.isEmpty ? [0] : leftPadding).map(Int32.init)).reshaped(-1, 1, 1, 1)
         return .array(causal & (columns .>= padding))
     }
 
     func update(keys newKeys: MLXArray, values newValues: MLXArray) -> (MLXArray, MLXArray) {
+        pendingRestore = nil
         let previous = offset
         let added = newKeys.dim(2)
-        if previous + added > keys?.dim(2) ?? 0 {
-            let capacity = (previous + added + step - 1) / step * step
-            keys = Self.widened(keys, used: previous, to: capacity, like: newKeys)
-            values = Self.widened(values, used: previous, to: capacity, like: newValues)
+        guard added > 0 else {
+            guard let keys, let values else { return (newKeys, newValues) }
+            return (keys[.ellipsis, ..<offset, 0...], values[.ellipsis, ..<offset, 0...])
         }
-        offset += added
-        keys?[.ellipsis, previous ..< offset, 0...] = newKeys
-        values?[.ellipsis, previous ..< offset, 0...] = newValues
-        return (keys![.ellipsis, ..<offset, 0...], values![.ellipsis, ..<offset, 0...])
+        if keys == nil { leftPadding = Array(repeating: 0, count: newKeys.dim(0)) }
+        let end = previous + added
+        let nextKeys: MLXArray
+        let nextValues: MLXArray
+        if let keys, let values, end <= keys.dim(2) {
+            nextKeys = keys
+            nextValues = values
+        } else {
+            let capacity = (end + step - 1) / step * step
+            nextKeys = Self.widened(keys, used: previous, to: capacity, like: newKeys)
+            nextValues = Self.widened(values, used: previous, to: capacity, like: newValues)
+        }
+        nextKeys[.ellipsis, previous ..< end, 0...] = newKeys
+        nextValues[.ellipsis, previous ..< end, 0...] = newValues
+        keys = nextKeys
+        values = nextValues
+        offset = end
+        return (nextKeys[.ellipsis, ..<end, 0...], nextValues[.ellipsis, ..<end, 0...])
     }
 
     func append(_ joining: [KVCacheSimple]) {
+        pendingRestore = nil
         let incoming = joining.map(\.state)
+        guard !incoming.isEmpty, incoming.allSatisfy({ $0.count == 2 }) else { return }
         let width = max(offset, incoming.map { $0[0].dim(2) }.max() ?? 0)
         var keyRows: [MLXArray] = []
         var valueRows: [MLXArray] = []
@@ -76,6 +109,7 @@ final class BatchKVCache: KVCache {
     }
 
     func filter(rows kept: [Int]) {
+        pendingRestore = nil
         guard let keys, let values, !kept.isEmpty else {
             self.keys = nil
             self.values = nil
