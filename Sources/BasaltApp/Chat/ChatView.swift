@@ -8,20 +8,35 @@ struct ChatView: View {
     var mode: UIExperienceMode = .simple
     @State private var selected: MessageID?
     @State private var inspecting = false
+    @State private var inStudio = false
+    @State private var artifact: MessageID?
     @Environment(\.glassSurfacePolicy) private var policy
 
     var body: some View {
+        Group {
+            if inStudio {
+                ScultaTab(store: store, inStudio: $inStudio, selected: $artifact)
+            } else {
+                transcript
+            }
+        }
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                Picker("Conversation view", selection: $inStudio) {
+                    Text("Chat").tag(false)
+                    Text("Sculta").tag(true)
+                }
+                .pickerStyle(.segmented).labelsHidden().fixedSize()
+            }
+        }
+    }
+
+    private var transcript: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 18) {
                     ForEach(store.state.conversation.messages) { message in
-                        messageView(message)
-                            .id(message.id)
-                            .onTapGesture {
-                                if mode.policy.allows(.inspector), message.role == .assistant {
-                                    (selected, inspecting) = (message.id, true)
-                                }
-                            }
+                        transcriptRow(message).id(message.id)
                     }
                 }
                 .padding(.horizontal, 20)
@@ -79,6 +94,28 @@ struct ChatView: View {
             if mode.policy.allows(.inspector) {
                 Button("Inspector", systemImage: "sidebar.trailing") { inspecting.toggle() }
                     .keyboardShortcut("i", modifiers: [.command, .option])
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func transcriptRow(_ message: MessageSnapshot) -> some View {
+        messageView(message)
+            .onTapGesture {
+                if mode.policy.allows(.inspector), message.role == .assistant {
+                    (selected, inspecting) = (message.id, true)
+                }
+            }
+        if message.receipt?.sculta == true, message.state == .complete {
+            if ScultaArtifact(message) != nil {
+                Button("Open in Sculta", systemImage: "cube") {
+                    inspecting = false
+                    artifact = message.id
+                    inStudio = true
+                }
+            } else {
+                Label("Incomplete or invalid 3D plan", systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
     }

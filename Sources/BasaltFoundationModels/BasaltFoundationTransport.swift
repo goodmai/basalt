@@ -261,7 +261,7 @@ extension BasaltFoundationTransport {
         case .usage(let prompt, let completion):
             response.promptTokens = prompt
             response.completionTokens = completion
-        case .finish:
+        case .finish, .observedModel:
             break
         }
     }
