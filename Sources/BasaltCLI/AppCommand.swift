@@ -24,11 +24,12 @@ struct AppCommand: AsyncParsableCommand {
 
     mutating func run() async throws {
         let fm = FileManager.default
+        let environment = BasaltEnvironment.processValues
         let executablePath = Bundle.main.executableURL?.path ?? CommandLine.arguments.first
         guard let target = Self.resolveTarget(
             executablePath: executablePath,
             currentDirectory: fm.currentDirectoryPath,
-            environment: ProcessInfo.processInfo.environment,
+            environment: environment,
             isDirectory: { path in
                 var dir: ObjCBool = false
                 return fm.fileExists(atPath: path, isDirectory: &dir) && dir.boolValue
@@ -37,7 +38,9 @@ struct AppCommand: AsyncParsableCommand {
         ) else {
             throw ValidationError("Basalt.app was not found. Build it with ./scripts/bundle_app.swift or swift build --product BasaltMac.")
         }
-        let process = Self.makeProcess(target: target, model: model, compose: compose, wait: wait)
+        let process = Self.makeProcess(
+            target: target, model: model, compose: compose, wait: wait, environment: environment
+        )
         try process.run()
         if wait || Self.isDirectBinary(target) {
             process.waitUntilExit()

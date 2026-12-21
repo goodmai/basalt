@@ -3,7 +3,7 @@ import Foundation
 
 extension ChatRequest {
     package var isSculta: Bool {
-        guard let last = messages.last, last.role == .user else { return false }
+        guard includesCurrentTurn, let last = messages.last, last.role == .user else { return false }
         let words = last.content.split(maxSplits: 1, whereSeparator: \.isWhitespace)
         return words.count == 2 && words[0] == "/sculta"
     }

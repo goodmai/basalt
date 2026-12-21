@@ -124,13 +124,21 @@ extension EngineClient {
         var parser = SSEParser()
         var pending: [UInt8] = []
         var toolCallIDs: [Int: String] = [:]
+        var observedModel: String?
         for try await byte in bytes {
             pending.append(byte)
             guard byte == UInt8(ascii: "\n") else { continue }
             for event in parser.feed(pending) {
                 switch try ChatDeltaDecoder.decode(event, toolCallIDs: &toolCallIDs, sculta: sculta) {
                 case .done: return
-                case .deltas(let deltas): for delta in deltas { continuation.yield(delta) }
+                case .deltas(let deltas):
+                    for delta in deltas {
+                        if case .observedModel(let model) = delta {
+                            guard observedModel != model else { continue }
+                            observedModel = model
+                        }
+                        continuation.yield(delta)
+                    }
                 }
             }
             pending.removeAll(keepingCapacity: true)

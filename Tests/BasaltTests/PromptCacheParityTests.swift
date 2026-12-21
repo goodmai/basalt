@@ -201,8 +201,13 @@ struct PromptCacheRealModelParityTests {
     @Test("Cached KV slices and same-M split continuation match bit-for-bit, while single-shot cold prefill stays within tight KL",
           .enabled(if: !modelPaths.isEmpty, "set BASALT_E2E=1 and BASALT_E2E_CACHE_MODELS"), arguments: modelPaths)
     func realModelCacheParity(path: String) async throws {
+        let log = try await ModelRunLog("prompt-cache-parity", modelPath: path)
+        defer { log.releaseGPU() }
+        let prior = Memory.cacheLimit
+        defer { Memory.cacheLimit = prior }
         let engine = MLXInferenceEngine()
-        try await engine.load(modelPath: path)
+        defer { await withTaskCancellationShield { await engine.unload() } }
+        try await log.step("load") { try await engine.load(modelPath: path) }
         let container = try #require(await engine.container)
         let promptTokens = try await container.prepare(input: UserInput(chat: [.user(Self.prompt)]))
             .text.tokens.reshaped(-1).asArray(Int32.self).map(Int.init)
@@ -221,13 +226,92 @@ struct PromptCacheRealModelParityTests {
             }
             return (exact, partial)
         }
-        print("[#1590] \(path) exact: \(exact)")
-        print("[#1590] \(path) partial: \(partial)")
+        log.record("exact", "\(exact)")
+        log.record("partial", "\(partial)")
         #expect(exact.sliceMaxAbs == 0, "\(exact)")
         #expect(exact.splitKL < 0.02, "\(exact)")
         #expect(exact.fullKL < 0.02, "\(exact)")
         #expect(partial.sliceMaxAbs == 0, "\(partial)")
         #expect(partial.splitKL < 0.02, "\(partial)")
         #expect(partial.fullKL < 0.02, "\(partial)")
+    }
+
+    private static var pressurePath: String? {
+        let env = ProcessInfo.processInfo.environment
+        return env["BASALT_E2E"] == "1" ? env["BASALT_E2E_CACHE_PRESSURE_PATH"] : nil
+    }
+
+    @Test("An exact hit is evicted at critical pressure and can be rebuilt after release",
+          .enabled(if: pressurePath != nil, "set BASALT_E2E=1 and BASALT_E2E_CACHE_PRESSURE_PATH"))
+    func loadedCachePressure() async throws {
+        let path = try #require(Self.pressurePath)
+        let log = try await ModelRunLog("prompt-cache-pressure", modelPath: path)
+        defer { log.releaseGPU() }
+        let prior = Memory.cacheLimit
+        defer { Memory.cacheLimit = prior }
+        let engine = MLXInferenceEngine(EngineConfiguration(gpuCacheLimit: 512 << 20, promptCacheBytes: 64 << 20))
+        defer { await withTaskCancellationShield { await engine.unload() } }
+        try await log.step("load") { try await engine.load(modelPath: path) }
+        let request = greedy(Self.prompt, key: UUID().uuidString, maxTokens: 24)
+        let report = try await engine.renderedCacheParity(request)
+        log.record("rendered", "\(report)")
+        #expect(report.sliceMaxAbs == 0)
+        #expect(abs(report.splitKL) < 0.001 && abs(report.fullKL) < 0.001)
+        #expect(report.splitGreedyMatches)
+        let cold = try await engine.generate(request: request)
+        let hit = try await engine.generate(request: request)
+        try #require(cold.completionTokens > 0 && cold.cachedPromptTokens == 0 && hit.cachedPromptTokens > 0)
+        let tight = try #require(await engine.apply(.tight))
+        let directive = await engine.appliedMemoryDirective
+        let (working, active) = await engine.currentWorkingSetAndActive()
+        let snapshot = await engine.observedSnapshotBytes
+        log.record("tight", "applied \(directive) working \(working) active \(active) snapshot \(snapshot)")
+        let critical = try #require(await engine.apply(.critical))
+        let relaxed = try #require(await engine.apply(.relaxed))
+        log.record("budgets", "tight \(tight) critical \(critical) relaxed \(relaxed)")
+        #expect(directive == .tight)
+        #expect(tight.cacheLimitBytes == 128 << 20)
+        #expect(tight.promptCacheBudgetBytes == 16 << 20)
+        #expect(critical.cacheLimitBytes == 64 << 20)
+        #expect(critical.promptCacheBudgetBytes == 0 && critical.promptCacheBytes == 0)
+        #expect(critical.promptCacheEvictions > 0)
+        #expect(relaxed.cacheLimitBytes == 512 << 20 && relaxed.promptCacheBudgetBytes == 64 << 20)
+        let fresh = try await engine.generate(request: request)
+        let again = try await engine.generate(request: request)
+        let uncached = try await engine.generate(request: request.withCacheKey(nil))
+        log.record("reuse", "before \(cold.cachedPromptTokens),\(hit.cachedPromptTokens) after \(fresh.cachedPromptTokens),\(again.cachedPromptTokens) of \(cold.promptTokens)")
+        #expect(fresh.cachedPromptTokens == 0)
+        #expect(again.cachedPromptTokens == hit.cachedPromptTokens)
+        #expect(hit.cachedPromptTokens == report.reusedTokens)
+        #expect(uncached.cachedPromptTokens == 0)
+        log.record("cold-vs-hit", "same UTF-8 \(cold.generatedText.utf8.elementsEqual(hit.generatedText.utf8))")
+        for (response, reference) in [(fresh, cold), (again, hit), (uncached, cold)] {
+            #expect(response.promptTokens == reference.promptTokens)
+            #expect(response.completionTokens == reference.completionTokens)
+            #expect(response.finishReason == reference.finishReason)
+            #expect(response.generatedText.utf8.elementsEqual(reference.generatedText.utf8))
+            #expect(response.reasoningTokens == reference.reasoningTokens)
+            #expect((response.reasoningText == nil) == (reference.reasoningText == nil))
+            #expect((response.reasoningText ?? "").utf8.elementsEqual((reference.reasoningText ?? "").utf8))
+        }
+    }
+}
+
+private extension MLXInferenceEngine {
+    func renderedCacheParity(_ request: GenerationRequest) async throws -> PromptCacheParityProbe.HitReport {
+        let epoch = modelEpoch
+        guard let container else { throw CancellationError() }
+        let rendered = try await render(request, tools: nil, images: [:], container: container)
+        guard modelEpoch == epoch, self.container === container else { throw CancellationError() }
+        let tokens = rendered.input.text.tokens.reshaped(-1).asArray(Int32.self).map(Int.init)
+        let report = try await container.perform { context in
+            try withError {
+                try PromptCacheParityProbe.probeHit(
+                    context.model, prompt: tokens, queryPrompt: tokens,
+                    snapshotBoundary: tokens.count - 1, greedySteps: 48)
+            }
+        }
+        guard modelEpoch == epoch, self.container === container else { throw CancellationError() }
+        return report
     }
 }

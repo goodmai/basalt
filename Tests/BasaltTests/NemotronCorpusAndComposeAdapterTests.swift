@@ -203,7 +203,7 @@ struct CorpusTrainAndComposeAdapterTests {
         req.checkpointEvery = 0
         req.output = outDir.path
 
-        let report = try await engine.trainCorpus(req, lease: nil)
+        let report = try await CorpusTrainingFixture.train(engine, req)
         #expect(report.keptRows >= 4 && report.heldOutRows >= 1)
         let beforeNLL = try #require(report.nllBefore)
         let afterNLL = try #require(report.nllAfter)
@@ -310,15 +310,23 @@ struct CorpusTrainAndComposeAdapterTests {
         let spec = try ComposeFile.load(yamlURL.path, context: ComposeContext())
 
         let selected = try ComposeTrainRunner.selectAdapters(in: spec, filter: [])
+        let observed = Mutex(0)
         let env = ComposeTrainEnvironment(
             force: false,
             resume: false,
             home: scratch,
+            trainingSampler: {
+                observed.withLock { $0 += 1 }
+                return CorpusTrainingFixture.stableSample()
+            },
             makeEngine: { _ in try await TinyModel.engine(.qwen3) }
         )
         let firstOutcomes = try await ComposeTrainRunner.trainSelected(selected, in: spec, env: env)
         #expect(firstOutcomes.count == 2 && firstOutcomes.allSatisfy { !$0.skipped })
+        let trainingSamples = observed.withLock { $0 }
+        #expect(trainingSamples == 2 * (4 + 1))
         let secondOutcomes = try await ComposeTrainRunner.trainSelected(selected, in: spec, env: env)
+        #expect(observed.withLock { $0 } == trainingSamples)
         #expect(secondOutcomes.allSatisfy { $0.skipped })
 
         let liveDirs = spec.adapters(forBase: "qwen", home: scratch)

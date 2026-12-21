@@ -233,7 +233,7 @@ struct ULMFiTAndClassicPEFTAdapterParityTests {
             stlr: STLRConfig(cutFrac: 0.25, ratio: 4.0),
             discriminative: DiscriminativeLRConfig(divisor: 2.6)
         )
-        let report = try await engine.trainCorpus(req, lease: nil)
+        let report = try await CorpusTrainingFixture.train(engine, req)
         #expect(report.losses.count == 4)
         #expect(FileManager.default.fileExists(atPath: outDir.appending(component: "adapters.safetensors").path))
 
@@ -288,7 +288,7 @@ struct ULMFiTAndClassicPEFTAdapterParityTests {
         req.maxSeqLen = 256
         req.checkpointEvery = 0
         req.output = outDir.path
-        let report = try await engine.trainCorpus(req, lease: nil)
+        let report = try await CorpusTrainingFixture.train(engine, req)
         #expect(report.losses.count == 4)
 
         let afterWeights = await DistillTests.baseWeights(container)
@@ -327,7 +327,7 @@ struct ULMFiTAndClassicPEFTAdapterParityTests {
         req.maxSeqLen = 256
         req.checkpointEvery = 0
         req.output = outDir.path
-        _ = try await engine.trainCorpus(req, lease: nil)
+        _ = try await CorpusTrainingFixture.train(engine, req)
 
         let afterWeights = await DistillTests.baseWeights(container)
         #expect(PEFTTestHelper.maxWeightDiff(beforeWeights, afterWeights) == 0)

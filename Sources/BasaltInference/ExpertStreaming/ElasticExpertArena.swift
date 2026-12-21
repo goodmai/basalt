@@ -155,7 +155,7 @@ extension ExpertStore {
     ) {
         let perSlot = layouts.reduce(ByteCount.zero) { $0 + $1.expertBytes }.rawValue
         let slotCount = modules.count > 0 ? modules[0].table.capacity : 0
-        let segBytes = customSegmentBytes ?? Int64(max(ElasticVRAMConfig.minSegmentMiB, segmentMiB)) << 20
+        let segBytes = customSegmentBytes ?? ElasticVRAMConfig.byteCount(mib: max(ElasticVRAMConfig.minSegmentMiB, segmentMiB))
         elasticArena = ElasticExpertArena(
             totalSlots: slotCount,
             bytesPerSlotAllModules: max(1, perSlot),
@@ -178,7 +178,7 @@ extension ExpertStore {
                 cache: .init(vramFreeMiB: Int(max(0, freeMemoryBytes) >> 20))
             )
         }
-        let targetReserveBytes = Int64(max(0, reserveMiB ?? 0)) << 20
+        let targetReserveBytes = ElasticVRAMConfig.byteCount(mib: reserveMiB ?? 0)
         let targetSegs: Int
         if reserveMiB == nil {
             targetSegs = arena.totalSegments
@@ -192,13 +192,14 @@ extension ExpertStore {
                 reserveBytes: targetReserveBytes
             )
         }
-        var postFreeBytes = freeMemoryBytes
+        var postFreeBytes = max(0, freeMemoryBytes)
         if targetSegs < arena.activeSegments {
             let released = shrinkElasticArena(arena, toSegments: targetSegs)
-            postFreeBytes += released
+            let (total, overflow) = postFreeBytes.addingReportingOverflow(released)
+            postFreeBytes = overflow ? .max : total
         } else if targetSegs > arena.activeSegments {
             let acquired = growElasticArena(arena, toSegments: targetSegs)
-            postFreeBytes = max(0, postFreeBytes - acquired)
+            postFreeBytes = ByteCount(postFreeBytes).remaining(after: ByteCount(acquired)).rawValue
         }
         return ElasticVRAMStatus(
             status: "ok",
@@ -208,7 +209,7 @@ extension ExpertStore {
                 expertSlotsFull: arena.totalSlots,
                 expertCacheMiB: Int(arena.activeCacheBytes >> 20),
                 expertCacheFullMiB: Int(arena.fullCacheBytes >> 20),
-                vramFreeMiB: Int(max(0, postFreeBytes) >> 20)
+                vramFreeMiB: Int(postFreeBytes >> 20)
             ),
             segments: .init(
                 promptChunk: ElasticVRAMConfig.floorPromptChunkTokens,

@@ -39,6 +39,7 @@ struct AdapterSteps: Sendable {
     let spectralOptions: SpectralInitOptions
     let sourceModelDirectory: URL?
     let qat: QATTrainConfig?
+    var trainingSampler: UMAOracleTrainingHook.Sampler = UMAOracleTrainingHook.systemSampler
 
     func enter() async throws(BasaltError) -> Int? {
         let ticket = try await lease?.enter()
@@ -239,7 +240,8 @@ extension AdapterSteps {
             adapterInit: adapterInit,
             spectralOptions: spectralOptions,
             sourceModelDirectory: sourceModelDirectory,
-            qat: qat
+            qat: qat,
+            trainingSampler: trainingSampler
         )
     }
 

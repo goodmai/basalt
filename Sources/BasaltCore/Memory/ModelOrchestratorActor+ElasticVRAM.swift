@@ -1,28 +1,38 @@
 import Foundation
 
+struct ElasticUpdateToken: Equatable, Sendable {
+    let generation: UInt64
+    let model: Int
+    let cap: UInt64
+
+    func check(_ state: borrowing OrchestratorState) throws(BasaltError) {
+        guard !state.memoryTransition, self == state.elasticUpdateToken else { throw .serverBusy(retryAfterSeconds: nil) }
+    }
+}
+
+extension OrchestratorState {
+    var elasticUpdateToken: ElasticUpdateToken {
+        ElasticUpdateToken(generation: elasticGeneration, model: modelEpoch, cap: memoryCapEpoch)
+    }
+}
+
 extension ModelOrchestratorActor {
     public func setElasticVRAM(
         reserveMiB: Int?,
         device: Int? = nil
     ) async throws(BasaltError) -> ElasticVRAMStatus {
-        if let reserveMiB, reserveMiB < 0 {
-            throw .invalidRequestStructure(details: "reserve_mib must be non-negative")
-        }
-        if let device {
-            guard reserveMiB != nil else {
-                throw .invalidRequestStructure(details: "device requires an explicit reserve_mib")
-            }
-            guard device >= 0 else {
-                throw .invalidRequestStructure(details: "device must be non-negative")
-            }
-        }
+        try ElasticVRAMConfig.validate(
+            reserveMiB: reserveMiB, device: device, borrowingMiB: state.visionBorrowState.activeBorrowMiB
+        )
+        try acceptMemoryControl()
         state = .reduce(state, .elasticVRAMUpdated(reserveMiB))
-        let capEpoch = state.memoryCapEpoch
-        let effectiveReserve = state.visionBorrowState.visionActive
+        let token = state.elasticUpdateToken
+        let effective = state.visionBorrowState.visionActive
             ? state.visionBorrowState.effectiveReserveMiB
             : reserveMiB
-        let engineLoaded = await engine.isLoaded
-        guard engineLoaded else {
+        let loaded = await engine.isLoaded
+        try token.check(state)
+        guard loaded else {
             return ElasticVRAMStatus(
                 status: "not loaded",
                 reserveMiB: reserveMiB,
@@ -30,24 +40,12 @@ extension ModelOrchestratorActor {
                 note: "applied when the model loads"
             )
         }
-        let freeBytes = freeMemory()
-        if let status = try await engine.adjustElasticVRAM(reserveMiB: effectiveReserve, freeMemoryBytes: freeBytes) {
-            return status
-        }
-        guard capEpoch == state.memoryCapEpoch else {
-            return buildFallbackElasticStatus(reserveMiB: reserveMiB, freeBytes: freeBytes)
-        }
-        if let effectiveReserve {
-            let directive: MemoryDirective = effectiveReserve > 0 ? .tight : .relaxed
-            if let limits = await engine.apply(directive), capEpoch == state.memoryCapEpoch {
-                state = .reduce(state, .limitsApplied(limits))
-            }
-            if effectiveReserve > 0, capEpoch == state.memoryCapEpoch {
-                await engine.releaseCaches()
-            }
-        } else if let limits = await engine.apply(.relaxed), capEpoch == state.memoryCapEpoch {
-            state = .reduce(state, .limitsApplied(limits))
-        }
+        let status = try await adjustReserve(effective, token: token)
+        try token.check(state)
+        if let status { return status }
+        let tight = (effective ?? 0) > 0
+        try await setMemoryLimits(tight ? .tight : .relaxed, token: token, releasingCaches: tight)
+        try token.check(state)
         return buildFallbackElasticStatus(reserveMiB: reserveMiB, freeBytes: freeMemory())
     }
 
@@ -55,32 +53,45 @@ extension ModelOrchestratorActor {
         borrowMiB: Int? = nil,
         nowNanos: UInt64 = DispatchTime.now().uptimeNanoseconds
     ) async throws(BasaltError) -> ElasticVRAMStatus {
-        var nextBorrow = state.visionBorrowState
-        let effective = nextBorrow.beginVisionEncode(nowNanos: nowNanos, borrowMiB: borrowMiB)
-        state = .reduce(state, .visionBorrowUpdated(nextBorrow))
-        let freeBytes = freeMemory()
-        if await engine.isLoaded,
-           let status = try await engine.adjustElasticVRAM(reserveMiB: effective, freeMemoryBytes: freeBytes) {
-            return status
-        }
-        return buildFallbackElasticStatus(reserveMiB: effective, freeBytes: freeBytes)
+        var next = state.visionBorrowState
+        try ElasticVRAMConfig.validate(
+            reserveMiB: next.baseReserveMiB, device: nil, borrowingMiB: borrowMiB ?? next.defaultBorrowMiB
+        )
+        let effective = next.beginVisionEncode(nowNanos: nowNanos, borrowMiB: borrowMiB)
+        return try await updateVisionReserve(next, reserveMiB: effective)
     }
 
     public func tickVisionElasticIdle(
         nowNanos: UInt64 = DispatchTime.now().uptimeNanoseconds
     ) async throws(BasaltError) -> ElasticVRAMStatus? {
-        var nextBorrow = state.visionBorrowState
-        guard let restoredBase = nextBorrow.tickIdle(nowNanos: nowNanos) else {
-            return nil
+        var next = state.visionBorrowState
+        guard let base = next.tickIdle(nowNanos: nowNanos) else { return nil }
+        return try await updateVisionReserve(next, reserveMiB: state.elasticReserveMiB ?? (base == 0 ? nil : base))
+    }
+
+    private func updateVisionReserve(
+        _ next: ElasticVisionBorrowState, reserveMiB: Int?
+    ) async throws(BasaltError) -> ElasticVRAMStatus {
+        try acceptMemoryControl()
+        state = .reduce(state, .visionBorrowUpdated(next))
+        let token = state.elasticUpdateToken
+        let loaded = await engine.isLoaded
+        try token.check(state)
+        if loaded {
+            let status = try await adjustReserve(reserveMiB, token: token)
+            try token.check(state)
+            if let status { return status }
         }
-        state = .reduce(state, .visionBorrowUpdated(nextBorrow))
-        let targetReserve = state.elasticReserveMiB ?? (restoredBase == 0 ? nil : restoredBase)
-        let freeBytes = freeMemory()
-        if await engine.isLoaded,
-           let status = try await engine.adjustElasticVRAM(reserveMiB: targetReserve, freeMemoryBytes: freeBytes) {
-            return status
+        return buildFallbackElasticStatus(reserveMiB: reserveMiB, freeBytes: freeMemory())
+    }
+
+    private func adjustReserve(
+        _ reserveMiB: Int?, token: ElasticUpdateToken
+    ) async throws(BasaltError) -> ElasticVRAMStatus? {
+        let probe = freeMemory
+        return try await serializedMemoryControl(token) { (engine: Engine) async throws(BasaltError) -> ElasticVRAMStatus? in
+            try await engine.adjustElasticVRAM(reserveMiB: reserveMiB, freeMemoryBytes: probe())
         }
-        return buildFallbackElasticStatus(reserveMiB: targetReserve, freeBytes: freeBytes)
     }
 
     private func buildFallbackElasticStatus(reserveMiB: Int?, freeBytes: Int64) -> ElasticVRAMStatus {

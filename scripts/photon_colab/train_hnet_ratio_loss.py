@@ -5,6 +5,7 @@ import argparse
 from dataclasses import asdict, dataclass, field
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -79,12 +80,26 @@ class HNetTrainConfig:
         expected = self.stages + 1
         for name, arr in (
             ("d_model", self.d_model),
-            ("d_intermediate", self.d_intermediate),
             ("num_heads", self.num_heads),
             ("num_key_value_heads", self.num_key_value_heads),
         ):
-            if len(arr) != expected or any(v <= 0 for v in arr):
+            if len(arr) != expected or any(type(v) is not int or v <= 0 for v in arr):
                 raise ValueError(f"{name} must have {expected} positive ints")
+        for dim, heads, kv in zip(self.d_model, self.num_heads, self.num_key_value_heads):
+            if heads % kv or dim % heads or (dim // heads) % 2:
+                raise ValueError("invalid attention head dimensions")
+        if len(self.d_intermediate) != expected or any(
+            type(v) is not int or not 0 <= v <= 2_147_483_647 for v in self.d_intermediate
+        ):
+            raise ValueError(f"d_intermediate must have {expected} nonnegative Int32 values")
+        if type(self.tie_word_embeddings) is not bool or type(self.d_conv) is not int or self.d_conv <= 0:
+            raise ValueError("expected boolean tie_embeddings and positive integer d_conv")
+        if len(self.arch_layout) not in (expected, 2 * self.stages + 1):
+            raise ValueError("invalid arch_layout length")
+        for index, token in enumerate(self.arch_layout):
+            depth = min(index, 2 * self.stages - index)
+            if self.d_intermediate[depth] == 0 and not re.fullmatch(r"(?:m(?:0*[1-9][0-9]*)?)+", token.strip()):
+                raise ValueError(f"zero d_intermediate at depth {depth} requires only lowercase m blocks")
         if len(self.target_ratios) != self.stages:
             raise ValueError(f"target_ratios must have length {self.stages}")
         for ratio in self.target_ratios:
@@ -284,32 +299,38 @@ def map_cartesia_pt_key(key: str) -> str | None:
     return None
 
 
+def _head_counts(depths: int, defaults: list[int], *sources: Any) -> list[int]:
+    raw = next((value for value in sources if value is not None), defaults)
+    if type(raw) is int:
+        return [raw] * depths
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError("expected a head count or a list of head counts")
+    return list(raw)
+
+
 def build_basalt_hnet_config(raw_config: Mapping[str, Any]) -> dict[str, Any]:
     d_model = [int(v) for v in raw_config.get("d_model", [512, 1024])]
-    stages = int(raw_config.get("stages", max(1, len(d_model) - 1)))
-    d_inter = [int(v) for v in raw_config.get("d_intermediate", [d * 2 for d in d_model])]
+    stages = raw_config.get("stages", max(1, len(d_model) - 1))
+    if type(stages) is not int or stages not in (1, 2):
+        raise ValueError("stages must be 1 or 2")
+    d_inter = raw_config.get("d_intermediate", [d * 2 for d in d_model])
     raw_layout = raw_config.get(
         "arch_layout",
         ["m4", "T22", "m4"] if stages == 1 else ["m4", "m4", "T22", "m4", "m4"],
     )
     arch_layout = flatten_arch_layout(raw_layout)
-    attn_cfg = raw_config.get("attn_cfg") if isinstance(raw_config.get("attn_cfg"), Mapping) else {}
+    attention = raw_config.get("attn_cfg")
+    ssm = raw_config.get("ssm_cfg")
+    attn_cfg = {} if attention is None else attention
+    ssm_cfg = {} if ssm is None else ssm
+    if not isinstance(attn_cfg, Mapping) or not isinstance(ssm_cfg, Mapping):
+        raise ValueError("attn_cfg and ssm_cfg must be objects")
     default_heads = [max(1, d // 64) for d in d_model]
-    raw_heads = raw_config.get("num_heads") or attn_cfg.get("num_heads") or default_heads
-    if isinstance(raw_heads, int):
-        num_heads = [int(raw_heads)] * (stages + 1)
-    else:
-        num_heads = [int(v) for v in raw_heads]
-    raw_kv = (
-        raw_config.get("num_key_value_heads")
-        or raw_config.get("num_kv_heads")
-        or attn_cfg.get("num_kv_heads")
-        or num_heads
+    num_heads = _head_counts(stages + 1, default_heads, raw_config.get("num_heads"), attn_cfg.get("num_heads"))
+    num_kv_heads = _head_counts(
+        stages + 1, num_heads, raw_config.get("num_key_value_heads"), raw_config.get("num_kv_heads"),
+        attn_cfg.get("num_key_value_heads"), attn_cfg.get("num_kv_heads"),
     )
-    if isinstance(raw_kv, int):
-        num_kv_heads = [int(raw_kv)] * (stages + 1)
-    else:
-        num_kv_heads = [int(v) for v in raw_kv]
     default_ratios = [4.0] if stages == 1 else [4.0, 2.0]
     target_ratios = [float(v) for v in raw_config.get("target_ratios", default_ratios)]
     cfg = HNetTrainConfig(
@@ -327,8 +348,8 @@ def build_basalt_hnet_config(raw_config: Mapping[str, Any]) -> dict[str, Any]:
         rope_theta=float(raw_config.get("rope_theta", 10_000.0)),
         modality=str(raw_config.get("modality", "text_1d")),
         ratio_loss_weight=float(raw_config.get("ratio_loss_weight", 0.03)),
-        tie_word_embeddings=bool(raw_config.get("tie_word_embeddings", False)),
-        d_conv=int(raw_config.get("d_conv", 4)),
+        tie_word_embeddings=raw_config.get("tie_word_embeddings", raw_config.get("tie_embeddings", False)),
+        d_conv=raw_config.get("d_conv", ssm_cfg.get("d_conv", 4)),
     ).validate()
     return cfg.to_basalt_config()
 

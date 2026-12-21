@@ -90,6 +90,7 @@ extension MLXInferenceEngine {
     }
 
     static func swapAdapter(_ current: (any ModelAdapter)?, for next: (any ModelAdapter)?, in model: any LanguageModel) throws {
+        defer { model.train(false) }
         current?.unload(from: model)
         settle(model)
         guard let next else { return }

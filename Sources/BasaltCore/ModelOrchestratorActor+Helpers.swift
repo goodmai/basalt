@@ -134,6 +134,7 @@ enum OrchestratorEvent {
     case trainingEnded
     case sleepRecorded(path: String, modelId: String)
     case wakeCleared
+    case memoryTransition(Bool)
     case memoryCapUpdated(Int64?)
     case elasticVRAMUpdated(Int?)
     case visionBorrowUpdated(ElasticVisionBorrowState)
@@ -151,8 +152,10 @@ struct OrchestratorState: Sendable {
     var training = false
     var isSleeping = false
     var sleepingModel: (path: String, modelId: String)?
+    var memoryTransition = false
     var memoryCapBytes: Int64?
     var memoryCapEpoch: UInt64 = 0
+    var elasticGeneration: UInt64 = 0
     var elasticReserveMiB: Int?
     var visionBorrowState = ElasticVisionBorrowState()
 
@@ -186,7 +189,7 @@ struct OrchestratorState: Sendable {
             _ = next.reservations.reserve(bytes, for: ticket, within: budget)
         case .released(let ticket):
             next.reservations.release(ticket)
-        case .limitsApplied, .refusedForMemory, .trainingStarted, .trainingEnded, .sleepRecorded, .wakeCleared, .memoryCapUpdated, .elasticVRAMUpdated, .visionBorrowUpdated:
+        case .limitsApplied, .refusedForMemory, .trainingStarted, .trainingEnded, .sleepRecorded, .wakeCleared, .memoryTransition, .memoryCapUpdated, .elasticVRAMUpdated, .visionBorrowUpdated:
             reduceLifecycle(&next, event)
         }
         return next
@@ -208,10 +211,14 @@ struct OrchestratorState: Sendable {
         case .wakeCleared:
             next.isSleeping = false
             next.sleepingModel = nil
+        case .memoryTransition(let active):
+            next.memoryTransition = active
+            next.elasticGeneration &+= 1
         case .memoryCapUpdated(let bytes):
             next.memoryCapBytes = bytes
             next.memoryCapEpoch &+= 1
         case .elasticVRAMUpdated(let reserveMiB):
+            next.elasticGeneration &+= 1
             next.elasticReserveMiB = reserveMiB
             if let reserveMiB {
                 _ = next.visionBorrowState.setBaseReserve(reserveMiB)
@@ -219,6 +226,7 @@ struct OrchestratorState: Sendable {
                 _ = next.visionBorrowState.setBaseReserve(0)
             }
         case .visionBorrowUpdated(let borrowState):
+            next.elasticGeneration &+= 1
             next.visionBorrowState = borrowState
         default:
             break

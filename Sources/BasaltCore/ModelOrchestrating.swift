@@ -122,7 +122,7 @@ extension ModelOrchestrating {
     }
 
     public func setElasticVRAM(reserveMiB: Int?, device: Int?) async throws(BasaltError) -> ElasticVRAMStatus {
-        _ = device
+        try ElasticVRAMConfig.validate(reserveMiB: reserveMiB, device: device)
         return ElasticVRAMStatus(
             status: "not loaded",
             reserveMiB: reserveMiB,

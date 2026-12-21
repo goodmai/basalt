@@ -12,7 +12,7 @@ extension MLXInferenceEngine {
             guard let view = WeightView.all(in: context.model).first(where: { $0.name == tensor }) else {
                 throw BasaltError.invalidRequestStructure(details: "Unknown tensor. Use model_tensors for exact names")
             }
-            return try view.relief(row: row, column: column, grid: grid)
+            return try view.relief(in: context.model, row: row, column: column, grid: grid)
         }
         guard epoch == modelEpoch else { throw .inferenceError("Model changed during Sculta export") }
         return relief
@@ -20,15 +20,34 @@ extension MLXInferenceEngine {
 }
 
 extension WeightView {
-    func relief(row: Int, column: Int, grid: Int) throws(BasaltError) -> WeightRelief {
+    private static func usesScultaAffineLayout(_ layer: any Quantized) -> Bool {
+        if let linear = layer as? QuantizedLinear {
+            return type(of: linear) == QuantizedLinear.self || linear is SmallMQuantizedLinear
+                || linear is FusedRMSNormQuantizedLinear || linear is StaticW4A8Linear
+        }
+        guard let embedding = layer as? QuantizedEmbedding else { return false }
+        return type(of: embedding) == QuantizedEmbedding.self || embedding is SmallMQuantizedEmbedding
+    }
+
+    private func usesScultaDenseLayout(in model: Module) -> Bool {
+        guard name.hasSuffix(".weight") else { return name != "weight" }
+        let path = String(name.dropLast(".weight".count))
+        guard let owner = model.namedModules().first(where: { $0.0 == path })?.1 else { return false }
+        if owner is Linear { return type(of: owner) == Linear.self }
+        if owner is Embedding { return type(of: owner) == Embedding.self }
+        return !(owner is any Quantized)
+    }
+
+    func relief(in model: Module, row: Int, column: Int, grid: Int) throws(BasaltError) -> WeightRelief {
         let unsupported = BasaltError.invalidRequestStructure(
             details: "Sculta supports 2D F32, F16, BF16 and affine 4/8-bit model weights")
         guard array.ndim == 2 else { throw unsupported }
         switch quantization {
         case nil:
-            guard [.float16, .float32, .bfloat16].contains(array.dtype) else { throw unsupported }
+            guard [.float16, .float32, .bfloat16].contains(array.dtype), usesScultaDenseLayout(in: model) else { throw unsupported }
         case .standard(let layer, let scales, let biases, let globalScale):
-            guard layer.mode == .affine, [4, 8].contains(layer.bits), globalScale == nil,
+            guard Self.usesScultaAffineLayout(layer),
+                  layer.mode == .affine, [4, 8].contains(layer.bits), globalScale == nil,
                   array.dtype == .uint32, [32, 64, 128].contains(layer.groupSize),
                   shape[1].isMultiple(of: layer.groupSize),
                   scales.shape == [shape[0], shape[1] / layer.groupSize],

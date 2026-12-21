@@ -329,7 +329,7 @@ extension MuonOptimizerTests {
             req.checkpointEvery = 5
             req.output = scratch.appending(component: "lora-\(kind.rawValue)").path
 
-            let report = try await engine.trainCorpus(req, lease: nil)
+            let report = try await CorpusTrainingFixture.train(engine, req)
             #expect(!report.losses.isEmpty && report.losses.allSatisfy(\.isFinite))
             let nllBefore = try #require(report.nllBefore)
             let nllAfter = try #require(report.nllAfter)
@@ -350,7 +350,7 @@ extension MuonOptimizerTests {
             req.maxSeqLen = 256
             req.checkpointEvery = 0
             req.output = scratch.appending(component: "muon-\(tag)").path
-            let report = try await engine.trainCorpus(req, lease: nil)
+            let report = try await CorpusTrainingFixture.train(engine, req)
             #expect(!report.losses.isEmpty && report.losses.allSatisfy(\.isFinite))
             #expect(try #require(report.nllAfter) < (try #require(report.nllBefore)))
             #expect(await DistillTests.baseWeights(container) == beforeWeights)

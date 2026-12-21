@@ -7,7 +7,6 @@ import Foundation
 import HTTPTypes
 import Hummingbird
 import MLX
-import Synchronization
 import Testing
 
 private actor DelayedUCITransport: UCIChessLineTransport {
@@ -267,32 +266,44 @@ extension WaveH8AuditRegressionTests {
 
     @Test("MetricsSnapshotCache discards stale in-flight render when invalidated mid-flight")
     func metricsSnapshotCacheRejectsStaleRenderAfterInvalidate() async {
-        let cache = MetricsSnapshotCache(ttlSeconds: 60.0) { 100.0 }
-        let gate = Mutex<CheckedContinuation<Void, Never>?>(nil)
-        let started = Mutex<CheckedContinuation<Void, Never>?>(nil)
-
-        let task = Task {
+        let (arrivals, clock) = AsyncStream<Void>.makeStream()
+        var ticks = arrivals.makeAsyncIterator()
+        let cache = MetricsSnapshotCache(ttlSeconds: 60) {
+            clock.yield()
+            return 100
+        }
+        let (oldGate, releaseOld) = AsyncStream<Void>.makeStream()
+        let (nextGate, releaseNext) = AsyncStream<Void>.makeStream()
+        let first = Task {
             await cache.render {
-                await withCheckedContinuation { cont in
-                    started.withLock { $0?.resume(); $0 = nil }
-                    gate.withLock { $0 = cont }
-                }
+                for await _ in oldGate { break }
                 return "stale_metrics"
             }
         }
-        await withCheckedContinuation { cont in
-            let already = gate.withLock { $0 != nil }
-            if already { cont.resume() } else { started.withLock { $0 = cont } }
-        }
+        _ = await ticks.next()
         await cache.invalidate()
-        gate.withLock { $0?.resume(); $0 = nil }
-        _ = await task.value
-
-        let fresh = await cache.render { "fresh_metrics" }
-        #expect(fresh == "fresh_metrics")
+        let second = Task {
+            await cache.render {
+                for await _ in nextGate { break }
+                return "fresh_metrics"
+            }
+        }
+        _ = await ticks.next()
+        releaseOld.finish()
+        let old = await first.value
+        let overlapping = Task { await cache.render { "unexpected_duplicate" } }
+        _ = await ticks.next()
+        let pending = await cache.currentStats
+        releaseNext.finish()
+        let fresh = await second.value
+        let shared = await overlapping.value
+        let cached = await cache.render { "unexpected_miss" }
         let stats = await cache.currentStats
-        #expect(stats.hits == 0)
-        #expect(stats.misses == 2)
+        #expect(old == "stale_metrics")
+        #expect(fresh == "fresh_metrics")
+        #expect(shared == fresh && cached == fresh)
+        #expect(pending.coalesced == 1 && pending.misses == 2 && pending.hits == 0)
+        #expect(stats.hits == 1 && stats.misses == 2 && stats.coalesced == 1)
     }
 
     @Test("RequestGuardMiddleware blocks cross-site Sec-Fetch-Site on /api/v1 privileged routes")

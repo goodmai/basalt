@@ -47,22 +47,20 @@ public enum MemoryDirective: Int, Sendable, Codable, Comparable {
     public static let longContextTokens = 8_192
     public static let retryAfterSeconds = 30
 
-    public var cacheLimitShare: Double {
+    private var cacheDivisor: Int {
         switch self {
         case .relaxed: 1
-        case .restoring: 0.5
-        case .tight: 0.25
-        case .critical: 0.125
+        case .restoring: 2
+        case .tight: 4
+        case .critical: 8
         }
     }
 
-    public var promptCacheShare: Double {
-        switch self {
-        case .relaxed: 1
-        case .restoring: 0.5
-        case .tight: 0.25
-        case .critical: 0
-        }
+    public var cacheLimitShare: Double { 1 / Double(cacheDivisor) }
+    public var promptCacheShare: Double { self == .critical ? 0 : cacheLimitShare }
+
+    package func scaledCacheBytes<T: FixedWidthInteger>(_ bytes: T, prompt: Bool = false) -> T {
+        prompt && self == .critical ? 0 : max(0, bytes) / T(cacheDivisor)
     }
 
     public var clearsCache: Bool { self >= .tight }

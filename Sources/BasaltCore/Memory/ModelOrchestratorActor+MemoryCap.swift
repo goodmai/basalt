@@ -33,15 +33,15 @@ extension ModelOrchestratorActor {
         if let bytes, bytes < 0 {
             throw .invalidRequestStructure(details: "cap_bytes must be non-negative")
         }
+        try acceptMemoryControl()
         state = .reduce(state, .memoryCapUpdated(bytes))
-        let capEpoch = state.memoryCapEpoch
-        let engineLoaded = await engine.isLoaded
-        guard capEpoch == state.memoryCapEpoch else {
-            return buildMemoryCapStatus(reclaimedBytes: 0, yieldPlan: nil)
-        }
+        let token = state.elasticUpdateToken
         guard let cap = bytes else {
-            if engineLoaded, let limits = await engine.apply(.relaxed), capEpoch == state.memoryCapEpoch {
-                state = .reduce(state, .limitsApplied(limits))
+            let loaded = await engine.isLoaded
+            try token.check(state)
+            if loaded {
+                try await setMemoryLimits(.relaxed, token: token, releasingCaches: false)
+                try token.check(state)
             }
             return buildMemoryCapStatus(reclaimedBytes: 0, yieldPlan: nil)
         }
@@ -49,24 +49,16 @@ extension ModelOrchestratorActor {
             let (next, ov) = acc.addingReportingOverflow(max(0, cand.heldBytes))
             return ov ? Int64.max : next
         }
-        let weightBytes = await currentWeightFootprintBytes()
-        guard capEpoch == state.memoryCapEpoch else {
-            return buildMemoryCapStatus(reclaimedBytes: 0, yieldPlan: nil)
-        }
+        let weightBytes = try await currentWeightFootprintBytes(token: token)
+        try token.check(state)
         let currentBytes = max(candidateBytes, weightBytes)
         let plan = MemoryYieldRanker.planToCap(candidates: candidates, currentBytes: currentBytes, capBytes: cap)
-        let stillLoaded = await engine.isLoaded
-        guard capEpoch == state.memoryCapEpoch else {
-            return buildMemoryCapStatus(reclaimedBytes: 0, yieldPlan: nil)
-        }
-        if stillLoaded && (plan.reclaimedBytes > 0 || cap < currentBytes) {
+        let loaded = await engine.isLoaded
+        try token.check(state)
+        if loaded && (plan.reclaimedBytes > 0 || cap < currentBytes) {
             let directive: MemoryDirective = cap == 0 ? .critical : .tight
-            if let limits = await engine.apply(directive), capEpoch == state.memoryCapEpoch {
-                state = .reduce(state, .limitsApplied(limits))
-            }
-            if capEpoch == state.memoryCapEpoch {
-                await engine.releaseCaches()
-            }
+            try await setMemoryLimits(directive, token: token, releasingCaches: true)
+            try token.check(state)
         }
         return buildMemoryCapStatus(reclaimedBytes: plan.reclaimedBytes, yieldPlan: plan)
     }
@@ -90,11 +82,8 @@ extension ModelOrchestratorActor {
             state = .reduce(state, .sleepRecorded(path: "", modelId: ""))
             return ModelSleepStatus(status: "sleeping", sleeping: true, modelId: nil, releasedBytes: 0)
         }
-        let releasedBytes = await currentWeightFootprintBytes()
-        await engine.persistPromptCache(within: .seconds(5))
-        await engine.persistExpertProfile()
-        await engine.releaseCaches()
-        let previous = await performUnload()
+        let releasedBytes = try await currentWeightFootprintBytes(token: nil)
+        let previous = await performUnload(persist: true)
         state = .reduce(state, .sleepRecorded(path: previous.path, modelId: previous.modelId))
         let reportedId = previous.modelId.isEmpty ? nil : previous.modelId
         return ModelSleepStatus(status: "sleeping", sleeping: true, modelId: reportedId, releasedBytes: releasedBytes)
@@ -122,9 +111,11 @@ extension ModelOrchestratorActor {
         return ModelSleepStatus(status: "awake", sleeping: false, modelId: activeId, releasedBytes: 0)
     }
 
-    private func currentWeightFootprintBytes() async -> Int64 {
+    private func currentWeightFootprintBytes(token: ElasticUpdateToken?) async throws(BasaltError) -> Int64 {
         let active = Int64(clamping: await engine.activeWeightBytes)
+        try token?.check(state)
         let drafter = Int64(clamping: await engine.drafterWeightBytes)
+        try token?.check(state)
         let (sum, overflow) = active.addingReportingOverflow(drafter)
         return overflow ? Int64.max : sum
     }
@@ -139,5 +130,52 @@ extension ModelOrchestratorActor {
             reclaimedBytes: reclaimedBytes,
             yieldPlan: yieldPlan
         )
+    }
+}
+
+extension ModelOrchestratorActor {
+    func acceptMemoryControl() throws(BasaltError) {
+        guard !Task.isCancelled else { throw .cancelled }
+        guard !state.memoryTransition else { throw .serverBusy(retryAfterSeconds: nil) }
+    }
+
+    func serializedMemoryControl<Value: Sendable>(
+        _ token: ElasticUpdateToken,
+        _ effect: @Sendable (Engine) async throws(BasaltError) -> Value
+    ) async throws(BasaltError) -> Value {
+        try token.check(state)
+        do {
+            let value = try await memoryControls.boundedExclusively {
+                try token.check(await self.state)
+                try Task.checkCancellation()
+                return try await effect(self.engine)
+            }
+            try token.check(state)
+            return value
+        } catch is CancellationError {
+            throw .cancelled
+        } catch {
+            throw Self.basaltError(error, "Memory control error")
+        }
+    }
+
+    func setMemoryLimits(
+        _ directive: MemoryDirective, token: ElasticUpdateToken, releasingCaches: Bool
+    ) async throws(BasaltError) {
+        try await serializedMemoryControl(token) { (engine: Engine) async throws(BasaltError) -> Void in
+            let limits = await engine.apply(directive)
+            try await self.finishMemoryLimits(limits, token: token, releasingCaches: releasingCaches)
+        }
+    }
+
+    private func finishMemoryLimits(
+        _ limits: MemoryLimits?, token: ElasticUpdateToken, releasingCaches: Bool
+    ) async throws(BasaltError) {
+        try token.check(state)
+        if let limits { state = .reduce(state, .limitsApplied(limits)) }
+        if releasingCaches {
+            await engine.releaseCaches()
+            try token.check(state)
+        }
     }
 }

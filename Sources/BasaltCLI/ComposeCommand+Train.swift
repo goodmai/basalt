@@ -10,6 +10,7 @@ struct ComposeTrainEnvironment: Sendable {
     var transport: any CorpusHTTPTransport = URLSessionCorpusTransport()
     var home: URL = FileManager.default.homeDirectoryForCurrentUser
     var environment: [String: String] = ProcessInfo.processInfo.environment
+    var trainingSampler: UMAOracleTrainingHook.Sampler = UMAOracleTrainingHook.systemSampler
     var makeEngine: (@Sendable (String) async throws -> MLXInferenceEngine)? = nil
 }
 
@@ -123,7 +124,9 @@ enum ComposeTrainRunner {
     ) async throws -> ComposeTrainOutcome {
         var request = item.adapter.trainRequest(composeName: composeName, adapterName: item.name, resume: env.resume, home: env.home)
         request.applyOverlay = false
-        let report = try await engine.trainCorpus(request, transport: env.transport, home: env.home, environment: env.environment, lease: nil)
+        let report = try await engine.trainCorpus(
+            request, transport: env.transport, home: env.home, environment: env.environment, lease: nil, sampler: env.trainingSampler
+        )
         if let gateSpec = item.adapter.gate {
             let verdict = try await engine.applyAdapter(.directory(item.dir.path), gate: gateSpec.gateRequest())
             if let overlay = verdict.overlay {

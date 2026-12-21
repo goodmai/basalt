@@ -19,6 +19,7 @@ struct ModelsCommand: AsyncParsableCommand {
             CacheSubcommand.self,
             CheckSubcommand.self,
             InspectSubcommand.self,
+            NanoRouteSubcommand.self,
             ConvertSubcommand.self,
             TrainSubcommand.self,
             TrainJepaSubcommand.self, TrainStepJepaSubcommand.self, EvalJepaSubcommand.self, PlatonicCommand.self,

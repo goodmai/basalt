@@ -46,8 +46,8 @@ package actor MetricsSnapshotCache {
         }
         inFlight = task
         let rendered = await task.value
-        inFlight = nil
         if gen == generation {
+            inFlight = nil
             cachedText = rendered
             cachedAt = clock()
         }
@@ -56,6 +56,7 @@ package actor MetricsSnapshotCache {
 
     package func invalidate() {
         generation &+= 1
+        inFlight = nil
         cachedText = nil
         cachedAt = -.infinity
     }

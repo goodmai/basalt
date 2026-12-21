@@ -84,6 +84,7 @@ public enum ChatDeltaDecoder {
         }
         if let error = frame.error { throw .refused(status: 500, message: error.message) }
         var deltas: [ChatDelta] = []
+        if sculta, let model = frame.model, !model.isEmpty { deltas.append(.observedModel(model)) }
         for choice in frame.choices ?? [] {
             if let reasoning = choice.delta?.reasoning, !reasoning.isEmpty { deltas.append(.reasoning(reasoning)) }
             if let text = choice.delta?.content, !text.isEmpty { deltas.append(.text(text)) }
@@ -91,10 +92,7 @@ public enum ChatDeltaDecoder {
                 let resolvedID = resolveToolCallID(call, in: &toolCallIDs)
                 deltas.append(.toolCall(ToolCallOutput(id: resolvedID, name: call.function?.name ?? "", arguments: call.function?.arguments ?? "")))
             }
-            if let reason = choice.finishReason {
-                if sculta, let model = frame.model, !model.isEmpty { deltas.append(.observedModel(model)) }
-                deltas.append(.finish(reason))
-            }
+            if let reason = choice.finishReason { deltas.append(.finish(reason)) }
         }
         if let usage = frame.usage { deltas.append(.usage(prompt: usage.promptTokens, completion: usage.completionTokens)) }
         return .deltas(deltas)

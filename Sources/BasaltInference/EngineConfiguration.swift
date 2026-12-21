@@ -124,6 +124,8 @@ extension EngineConfiguration {
     var normalized: EngineConfiguration {
         var configuration = self
         configuration.batchSlots = max(1, batchSlots)
+        configuration.gpuCacheLimit = gpuCacheLimit.map { max(0, $0) }
+        configuration.promptCacheBytes = promptCacheBytes.map { max(0, $0) }
         configuration.mtpBlockSize = mtpBlockSize.map { max(2, $0) }
         configuration.mtpDraftExperts = mtpDraftExperts.map { max(1, $0) }
         configuration.clusteredHead = clusteredHead.normalized()

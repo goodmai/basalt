@@ -84,6 +84,59 @@ struct ScultaChatTests {
         #expect(image["url"] == "data:image/png;base64," + pixel)
     }
 
+    @Test("An empty Sculta reply cannot redirect an attachment-only turn", arguments: [false, true])
+    func attachmentAfterSculta(failed: Bool) throws {
+        var state = ChatState(conversation: ConversationSnapshot(id: ConversationID()))
+        let previous = RunID()
+        state.draft = "/sculta make a pedestal"
+        _ = ChatReducer.reduce(&state, .send(message: MessageID(), reply: MessageID(), run: previous))
+        _ = ChatReducer.reduce(&state, failed ? .failed(previous, .notRunning) : .stop)
+        let attachment = try #require(ChatAttachment(name: "notes.pdf", data: Data([1])))
+        _ = ChatReducer.reduce(&state, .attach(attachment))
+        let run = RunID()
+        let effects = ChatReducer.reduce(&state, .send(message: MessageID(), reply: MessageID(), run: run))
+        let call = PipelineCall(attachments: [attachment], task: "Summarize the attached files.")
+        #expect(effects.last == .perceive(run, call))
+        #expect(state.conversation.messages.last?.receipt?.sculta == nil)
+        #expect(ChatRequest(state.conversation).isSculta == false)
+    }
+
+    @Test("Sculta relays model changes once even when the final frame omits the model")
+    func observedModels() async throws {
+        let wire = [
+            #"{"model":"engine-v1","choices":[{"delta":{"content":"1"}}]}"#,
+            #"{"model":"engine-v1","choices":[{"delta":{"content":"2"}}]}"#,
+            #"{"model":"engine-v2","choices":[{"delta":{"content":"3"}}]}"#,
+            #"{"choices":[{"finish_reason":"stop"}]}"#,
+            "[DONE]",
+        ].map { "data: \($0)\n\n" }.joined()
+        let host = StubURLProtocol.host { _, _ in (200, ["Content-Type": "text/event-stream"], Data(wire.utf8)) }
+        let session = URLSession(configuration: StubURLProtocol.configuration)
+        defer {
+            session.invalidateAndCancel()
+            StubURLProtocol.setHandler(for: host, nil)
+        }
+        let url = try #require(URL(string: "http://\(host)"))
+        let client = EngineClient.http(EngineEndpoint(base: url), session: session)
+        var chat = ConversationSnapshot(id: ConversationID())
+        chat.messages = [MessageSnapshot(id: MessageID(), role: .user, parts: [.text("/sculta make a pedestal")])]
+        var output: [ChatDelta] = []
+        for try await delta in client.chat(ChatRequest(chat)) { output.append(delta) }
+        #expect(output == [
+            .observedModel("engine-v1"), .text("1"), .text("2"),
+            .observedModel("engine-v2"), .text("3"), .finish("stop"),
+        ])
+    }
+
+    @Test("Sculta records a model even when only the first frame names it")
+    func earlyModel() throws {
+        let event = SSEEvent(data: #"{"model":"engine-v1","choices":[{"delta":{"content":"part"}}]}"#)
+        var calls: [Int: String] = [:]
+        let metadata = try ChatDeltaDecoder.decode(event, toolCallIDs: &calls, sculta: true)
+        #expect(metadata == .deltas([.observedModel("engine-v1"), .text("part")]))
+        #expect(try ChatDeltaDecoder.decode(event) == .deltas([.text("part")]))
+    }
+
     @Test func stream() throws {
         let event = SSEEvent(data: #"{"model":"engine-v1","choices":[{"finish_reason":"stop"}]}"#)
         var calls: [Int: String] = [:]

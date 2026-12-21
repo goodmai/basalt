@@ -209,7 +209,9 @@ struct LabsQuestEngine1597Tests {
         let size = AppViewRenderTests.render(LabsInteractiveView(store: store))
         #expect(size.width > 0 && size.height > 0)
     }
+}
 
+extension LabsQuestEngine1597Tests {
     private func completeQuest(_ engine: inout LabsQuestEngineCore, id: String) throws {
         if engine.phase(for: id) == .completed { return }
         try engine.lockHypothesis("Hypothesis \(id)", for: id)

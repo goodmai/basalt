@@ -110,6 +110,36 @@ extension MLXInferenceEngine {
         return report
     }
 
+    package func withScopedStagedAdapter<T: Sendable>(
+        adapterDirectory: URL,
+        request: CorpusTrainRequest,
+        _ body: (OverlayInfo) async throws(BasaltError) -> T
+    ) async throws(BasaltError) -> T {
+        let expectedEpoch = modelEpoch
+        let steps = try makeSpecializerAdapterSteps(request: request, lease: nil)
+        let ticket = try await steps.enter()
+        defer { await steps.leave(ticket) }
+        guard modelEpoch == expectedEpoch else { throw .modelNotLoaded }
+        let verdict = try await applyAdapter(.directory(adapterDirectory.path), gate: nil, defaultLifetime: nil)
+        guard let overlay = verdict.overlay else {
+            throw .inferenceError("specializer: staged adapter failed to mount overlay before sealed test evaluation")
+        }
+        var restored = false
+        defer {
+            if !restored {
+                await withTaskCancellationShield { _ = try? await self.undo(overlay.id) }
+            }
+        }
+        guard modelEpoch == expectedEpoch else { throw .modelNotLoaded }
+        let result = try await body(overlay)
+        try await withTaskCancellationShield { () async throws(BasaltError) in
+            try await self.undo(overlay.id)
+        }
+        restored = true
+        guard modelEpoch == expectedEpoch else { throw .modelNotLoaded }
+        return result
+    }
+
     package func evaluateStagedAdapterOnSealedSplit(
         adapterDirectory: URL,
         request: CorpusTrainRequest,
@@ -117,16 +147,11 @@ extension MLXInferenceEngine {
         systemPromptOverride: String?,
         maxSeqLen: Int
     ) async throws(BasaltError) -> [String: Double] {
-        let expectedEpoch = modelEpoch
-        let steps = try makeSpecializerAdapterSteps(request: request, lease: nil)
-        let verdict = try await applyDistilled(adapterDirectory, gate: request.gate, steps: steps)
-        guard verdict.overlay != nil else {
-            throw .inferenceError("specializer: staged adapter failed to mount overlay before sealed test evaluation")
+        try await withScopedStagedAdapter(adapterDirectory: adapterDirectory, request: request) { _ async throws(BasaltError) in
+            try await evaluateSpecializerSplitNLL(
+                records: sealedTest, systemPromptOverride: systemPromptOverride, maxSeqLen: maxSeqLen
+            )
         }
-        guard modelEpoch == expectedEpoch else { throw .modelNotLoaded }
-        return try await evaluateSpecializerSplitNLL(
-            records: sealedTest, systemPromptOverride: systemPromptOverride, maxSeqLen: maxSeqLen
-        )
     }
 
     package static func tokenizerRevisionFingerprint(

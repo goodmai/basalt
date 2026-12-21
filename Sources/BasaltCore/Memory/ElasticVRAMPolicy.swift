@@ -3,6 +3,26 @@ import Foundation
 public struct ElasticVRAMConfig: Sendable, Codable, Equatable {
     public static let defaultSegmentMiB = 512
     public static let minSegmentMiB = 64
+    package static let maxReserveMiB = Int(Int64.max >> 20)
+
+    package static func validate(reserveMiB: Int?, device: Int?, borrowingMiB: Int = 0) throws(BasaltError) {
+        guard (0...maxReserveMiB).contains(borrowingMiB), (0...(maxReserveMiB - borrowingMiB)).contains(reserveMiB ?? 0) else {
+            throw .invalidRequestStructure(details: "reserve_mib and vision borrowing must be non-negative and fit in a signed byte count")
+        }
+        if let device {
+            guard reserveMiB != nil else {
+                throw .invalidRequestStructure(details: "device requires an explicit reserve_mib")
+            }
+            guard device >= 0 else {
+                throw .invalidRequestStructure(details: "device must be non-negative")
+            }
+        }
+    }
+
+    package static func byteCount(mib: Int) -> Int64 {
+        Int64(min(maxReserveMiB, max(0, mib))) << 20
+    }
+
     public static let floorSlots = 128
     public static let floorPromptChunkTokens = 256
     public static let defaultVisionBorrowMiB = 2048
@@ -172,7 +192,9 @@ public struct ElasticVisionBorrowState: Sendable, Equatable {
     }
 
     public var effectiveReserveMiB: Int {
-        baseReserveMiB + (visionActive ? activeBorrowMiB : 0)
+        let maximum = ElasticVRAMConfig.maxReserveMiB
+        let base = min(maximum, max(0, baseReserveMiB))
+        return base + min(maximum - base, visionActive ? activeBorrowMiB : 0)
     }
 
     public mutating func beginVisionEncode(nowNanos: UInt64, borrowMiB: Int? = nil) -> Int {
@@ -195,7 +217,7 @@ public struct ElasticVisionBorrowState: Sendable, Equatable {
         visionActive = false
         activeBorrowMiB = 0
         lastVisionUseNanos = nil
-        return baseReserveMiB
+        return effectiveReserveMiB
     }
 }
 
@@ -211,13 +233,14 @@ public enum ElasticSegmentPlanner {
         guard totalSegments > 0, segmentBytes > 0 else { return 0 }
         let floorSegs = min(totalSegments, max(1, minFloorSegments))
         let clampedActive = min(totalSegments, max(floorSegs, currentActive))
-        if freeBytes < reserveBytes {
-            let shortfall = reserveBytes - freeBytes
-            let toRelease = Int((shortfall + segmentBytes - 1) / segmentBytes)
-            return max(floorSegs, clampedActive - toRelease)
+        let available = max(0, freeBytes)
+        let requested = max(0, reserveBytes)
+        if available < requested {
+            let (whole, extra) = (requested - available).quotientAndRemainder(dividingBy: segmentBytes)
+            let toRelease = Int(whole) + (extra == 0 ? 0 : 1)
+            return clampedActive - min(clampedActive - floorSegs, toRelease)
         }
-        let surplus = freeBytes - reserveBytes
-        let canAdd = Int(surplus / segmentBytes)
-        return min(totalSegments, clampedActive + canAdd)
+        let canAdd = Int((available - requested) / segmentBytes)
+        return clampedActive + min(totalSegments - clampedActive, canAdd)
     }
 }

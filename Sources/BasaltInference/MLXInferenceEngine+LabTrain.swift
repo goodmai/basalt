@@ -304,7 +304,9 @@ extension MLXInferenceEngine {
         }
         model.unfreeze()
         PHMAdapterApplicator.reFreezeQuantizedModules(in: model)
+        model.train(model.training)
         model.invalidateCompiledTraces()
+        prepareAfterAdapterChange(model)
     }
 }
 

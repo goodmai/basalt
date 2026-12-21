@@ -17,7 +17,10 @@ extension FullRankTrainer {
         let monitor = TrainingStabilityMonitor(sampleEvery: session.request.stabilityTelemetryEvery ?? 0)
         var stability = TrainingStabilityAccumulator()
         var qkClipCurve: [QKClipStepRecord] = []
+        var oracle = UMAOracleTrainingHook.forTraining(context.model, sampler: session.trainingSampler)
+            .withBatchConfig(microBatchSize: session.request.batchSize, gradAccumSteps: session.request.gradAccumSteps)
         while progress.step < session.request.iterations {
+            let startedAt = oracle.beginStep()
             if let ulmfit = session.ulmfit {
                 ulmfit.prepareStep(progress.step, model: context.model, optimizer: session.optimizer, peftKeys: session.allCandidateKeys)
             }
@@ -34,9 +37,16 @@ extension FullRankTrainer {
                 ))
             }
             let next = progress.advanced(by: stepOut.loss)
-            guard next.losses.last?.isFinite != false else {
+            if let error = next.nonFiniteLossError {
                 keepCheckpointOnExit = false
-                throw BasaltError.inferenceError("train: loss became non-finite at step \(progress.step); checkpoint discarded")
+                throw error
+            }
+            let alert = oracle.finishFullRankStep(
+                startedAt: startedAt, rows: rows, completedStep: next.step, request: session.request
+            )
+            if alert?.remediation == .abortUnfairTiming {
+                keepCheckpointOnExit = false
+                throw BasaltError.inferenceError("train: zero-swap watchdog aborted unfair timing at step \(next.step)")
             }
             progress = next
             if next.checkpointDue(every: session.request.checkpointEvery, of: session.request.iterations) {
