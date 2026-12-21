@@ -24,7 +24,8 @@ final class BatchQuantizedKVCache: QuantizedKVCacheProtocol {
     var isTrimmable: Bool { false }
 
     var ropeOffset: RoPEOffset {
-        if let first = leftPadding.first, leftPadding.allSatisfy({ $0 == first }) { return .scalar(offset - first) }
+        guard let first = leftPadding.first else { return .scalar(0) }
+        if leftPadding.allSatisfy({ $0 == first }) { return .scalar(offset - first) }
         return .batch(MLXArray(leftPadding.map { Int32(offset - $0) }))
     }
 

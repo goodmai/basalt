@@ -36,6 +36,17 @@ struct BatchCacheSnapshotTests {
         #expect(arrayEqual(left, right).item(Bool.self))
     }
 
+    @Test func emptyOffsetsBroadcastToTheFirstBatch() {
+        let caches: [any KVCache] = [BatchKVCache(), BatchQuantizedKVCache(), BatchRotatingKVCache(window: 8)]
+        for cache in caches {
+            guard case .scalar(let offset) = cache.ropeOffset else {
+                Issue.record("An empty cache must use a scalar position")
+                continue
+            }
+            #expect(offset == 0)
+        }
+    }
+
     @Test func denseRoundTripIsIndependentAndDiscardsIncompleteWrites() throws {
         let source = BatchKVCache()
         source.append([simple(2), simple(5)])

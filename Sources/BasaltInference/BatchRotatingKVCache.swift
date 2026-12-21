@@ -24,7 +24,8 @@ final class BatchRotatingKVCache: KVCache {
     var isTrimmable: Bool { false }
 
     var ropeOffset: RoPEOffset {
-        if let first = positions.first, positions.allSatisfy({ $0 == first }) { return .scalar(first) }
+        guard let first = positions.first else { return .scalar(0) }
+        if positions.allSatisfy({ $0 == first }) { return .scalar(first) }
         return .batch(MLXArray(positions.map(Int32.init)))
     }
 
