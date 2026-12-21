@@ -34,17 +34,29 @@ final class MessageRecord {
 }
 
 enum RecordMapping {
-    static func fill(_ record: MessageRecord, from message: MessageSnapshot, order: Int) {
-        let persistedParts = message.parts.map { part -> MessagePart in
-            guard case .image(let image) = part else { return part }
-            return .image(image.persisted)
+    struct EncodedMessage {
+        let message: MessageSnapshot
+        let parts: Data
+        let receipt: Data?
+
+        init(_ message: MessageSnapshot) throws {
+            self.message = message
+            let encoder = JSONEncoder()
+            parts = try encoder.encode(message.parts.map { part -> MessagePart in
+                guard case .image(let image) = part else { return part }
+                return .image(image.persisted)
+            })
+            receipt = try message.receipt.map { try encoder.encode($0) }
         }
-        record.order = order
-        record.role = message.role.rawValue
-        record.state = message.state.rawValue
-        record.parts = (try? JSONEncoder().encode(persistedParts)) ?? Data()
-        record.receipt = message.receipt.flatMap { try? JSONEncoder().encode($0) }
-        record.text = message.searchableText
+
+        func fill(_ record: MessageRecord, order: Int) {
+            record.order = order
+            record.role = message.role.rawValue
+            record.state = message.state.rawValue
+            record.parts = parts
+            record.receipt = receipt
+            record.text = message.searchableText
+        }
     }
 
     static func snapshot(_ record: MessageRecord) -> MessageSnapshot {

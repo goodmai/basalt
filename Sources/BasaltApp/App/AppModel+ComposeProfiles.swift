@@ -74,8 +74,7 @@ extension AppModel {
         guard let store = quickAsk, !store.state.conversation.messages.isEmpty else { return }
         let id = store.state.conversation.id
         (quickAsk, chats[id], selection) = (nil, store, id)
-        try? await repository.save(store.state.conversation)
-        await reload()
+        await persist(store.state.conversation)
     }
 
     func persists(_ id: ConversationID) -> Bool {

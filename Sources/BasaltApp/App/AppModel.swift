@@ -28,6 +28,8 @@ public final class AppModel {
     public internal(set) var matchedConversationIDs: Set<ConversationID>?
     public var selection: ConversationID?
     public internal(set) var chats: [ConversationID: ChatStore] = [:]
+    private(set) var unsavedChats: Set<ConversationID> = []
+    @ObservationIgnored private var currentWrites: [ConversationID: UUID] = [:]
     public internal(set) var quickAsk: ChatStore?
     public internal(set) var updateNotice = UpdateNoticeState()
     public var showingReleaseNotes = false
@@ -179,21 +181,38 @@ public final class AppModel {
 
     public func delete(_ id: ConversationID) async {
         let store = chats.removeValue(forKey: id)
+        currentWrites[id] = nil
+        unsavedChats.remove(id)
         store?.send(.stop)
         if selection == id { selection = nil }
         try? await repository.delete(id)
         await reload()
     }
 
+    func persist(_ snapshot: ConversationSnapshot) async {
+        let id = snapshot.id
+        guard let store = chats[id], !Task.isCancelled else { return }
+        let write = UUID()
+        currentWrites[id] = write
+        do {
+            try await repository.save(snapshot)
+        } catch {
+            guard currentWrites[id] == write, chats[id] === store else { return }
+            currentWrites[id] = nil
+            unsavedChats.insert(id)
+            return
+        }
+        guard currentWrites[id] == write, chats[id] === store else { return }
+        currentWrites[id] = nil
+        unsavedChats.remove(id)
+        await reload()
+    }
+
     func makeStore(_ conversation: ConversationSnapshot) -> ChatStore {
-        let (supervisor, repository) = (supervisor, repository)
+        let supervisor = self.supervisor
         let environment = ChatEnvironment(
             engine: { await supervisor.endpoint.map { EngineClient.http($0) } },
-            persist: { [weak self] snapshot in
-                guard await self?.persists(snapshot.id) == true else { return }
-                try? await repository.save(snapshot)
-                await self?.reload()
-            },
+            persist: { [weak self] snapshot in await self?.persist(snapshot) },
             answered: { [weak self] snapshot in
                 guard await self?.persists(snapshot.id) == true else { return }
                 await self?.handleAnswered(snapshot)

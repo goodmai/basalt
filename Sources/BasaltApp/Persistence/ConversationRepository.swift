@@ -11,22 +11,51 @@ actor ConversationRepository {
         return try ModelContainer(for: schema, configurations: [configuration])
     }
 
+    enum SaveError: Error {
+        case duplicateMessage
+        case messageInUse
+    }
+
     func save(_ conversation: ConversationSnapshot, at now: Date = Date()) throws {
-        let record = try fetch(conversation.id) ?? insert(conversation.id, now)
-        (record.title, record.model, record.systemPrompt, record.updated) = (conversation.title, conversation.model, conversation.systemPrompt, now)
-        let existing = Dictionary(record.messages.map { ($0.id, $0) }) { first, _ in first }
         let kept = Set(conversation.messages.map(\.id.raw))
+        guard kept.count == conversation.messages.count else { throw SaveError.duplicateMessage }
+        let encoded = try conversation.messages.map(RecordMapping.EncodedMessage.init)
+        let previous = try fetch(conversation.id)
+        let existing = Dictionary((previous?.messages ?? []).map { ($0.id, $0) }) { first, _ in first }
+        try checkOwnership(kept.subtracting(existing.keys))
+        let record = previous ?? insert(conversation.id, now)
+        (record.title, record.model, record.systemPrompt, record.updated) = (conversation.title, conversation.model, conversation.systemPrompt, now)
         for stale in record.messages where !kept.contains(stale.id) { modelContext.delete(stale) }
-        for (order, message) in conversation.messages.enumerated() {
-            let target = existing[message.id.raw] ?? {
-                let created = MessageRecord(id: message.id.raw, order: order)
+        for (order, message) in encoded.enumerated() {
+            let id = message.message.id.raw
+            let target = existing[id] ?? {
+                let created = MessageRecord(id: id, order: order)
                 created.conversation = record
                 modelContext.insert(created)
                 return created
             }()
-            RecordMapping.fill(target, from: message, order: order)
+            message.fill(target, order: order)
         }
-        try modelContext.save()
+        try commit()
+    }
+
+    private func checkOwnership(_ additions: Set<UUID>) throws {
+        var ids = Array(additions)[...]
+        while !ids.isEmpty {
+            let batch = Array(ids.prefix(256))
+            let query = FetchDescriptor<MessageRecord>(predicate: #Predicate { batch.contains($0.id) })
+            guard try modelContext.fetchCount(query) == 0 else { throw SaveError.messageInUse }
+            ids = ids.dropFirst(batch.count)
+        }
+    }
+
+    private func commit() throws {
+        do {
+            try modelContext.save()
+        } catch {
+            modelContext.rollback()
+            throw error
+        }
     }
 
     func load(_ id: ConversationID) throws -> ConversationSnapshot? {
@@ -41,7 +70,7 @@ actor ConversationRepository {
     func delete(_ id: ConversationID) throws {
         guard let record = try fetch(id) else { return }
         modelContext.delete(record)
-        try modelContext.save()
+        try commit()
     }
 
     func search(_ text: String) throws -> [ConversationID] {
@@ -54,7 +83,7 @@ actor ConversationRepository {
         let streaming = MessageSnapshot.State.streaming.rawValue
         let records = try modelContext.fetch(FetchDescriptor<MessageRecord>(predicate: #Predicate { $0.state == streaming }))
         for record in records { record.state = MessageSnapshot.State.stopped.rawValue }
-        try modelContext.save()
+        try commit()
         return records.count
     }
 
