@@ -397,6 +397,11 @@ let safeCache = sourcesDir.appending(path: "BatchRestoredKVCache.swift")
 let safeFWEM = sourcesDir.appending(path: "FWEMSession.swift")
 try """
     let child = Foundation.Process( )
+    let bad = MLX.quantized(w, mode: .nvfp4)
+    let possible = MLX.quantized(w, mode: mode)
+    let mixed = MLX.quantized(x, mode: .nvfp4) + MLX.quantized(y, mode: .affine)
+    let nested = MLX.quantized(MLX.quantized(x, mode: .nvfp4), mode: .mxfp4)
+    let rows = positionEmbedding.weight.dim(0) + positionEmbedding.weight.dim(1)
     let first = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
     let safe = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
     let guardFD = Darwin.open(path, O_RDONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o644)
@@ -414,6 +419,12 @@ try #"let principal = normalized(input.budgetKey) ?? "anonymous""#.write(to: uns
 try """
     let guardFD = open(path, O_RDONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o644)
     let active = identity.matchesLiveProcess()
+    let selected = Mode.nvfp4
+    let diagnosticText = "MLX.quantized(w, mode: .nvfp4) or positionEmbedding.weight.dtype"
+    let (a, b, c) = MLX.quantized(w, groupSize: size, bits: bits, mode: .affine)
+    let f = MLX.quantized(w, mode: .mxfp4)
+    let e = MLX.quantized(w, mode: .mxfp8)
+    let table = positionEmbedding(MLXArray(Int32(0) ..< Int32(positionEmbedding.weight.dim(0))))
     let diagnostic = "fatalError(try! ServerConfig("
     set { restore(newValue) }
     func copy() -> any KVCache { clone() }
@@ -429,7 +440,7 @@ try "guard let principal = normalized(input.budgetKey) else { return nil }".writ
 let regressions = try runCLI(["scan", "--json", "--files", unsafeCache.path, unsafeShim.path, unsafeFWEM.path], in: tempRoot.path)
 let hits = (try? JSONSerialization.jsonObject(with: Data(regressions.stdout.utf8)) as? [[String: Any]]) ?? []
 let detectedIDs = hits.compactMap { $0["ruleId"] as? String }.sorted()
-expect(regressions.status == 1 && detectedIDs == ["DJ-14", "DJ-16", "DJ-16", "DJ-25", "DJ-25", "DJ-25", "DJ-26", "DJ-26", "DJ-26", "DJ-26", "DJ-27", "DJ-28"],
+expect(regressions.status == 1 && detectedIDs == Array(repeating: "DJ-1", count: 5) + ["DJ-14", "DJ-16", "DJ-16", "DJ-25", "DJ-25", "DJ-25", "DJ-26", "DJ-26", "DJ-26", "DJ-26", "DJ-27", "DJ-28"],
        "precise findings for cache stubs, forced dispatch, destructive publication and anonymous persistence", regressions.stdout)
 let safeScan = try runCLI(["scan", "--files", safeCache.path, safeFWEM.path], in: tempRoot.path)
 expect(safeScan.status == 0, "safe cache, error handling, independent cleanup and scoped persistence", safeScan.stdout)

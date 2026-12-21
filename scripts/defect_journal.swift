@@ -208,8 +208,7 @@ enum JournalScanner {
         let inScripts = path.hasPrefix("scripts/") || path.contains("/scripts/")
         let inTests = path.hasPrefix("Tests/") || path.contains("/Tests/")
         let inSources = path.hasPrefix("Sources/") || (isExplicit && !inTests && !inScripts)
-        let hasNVFP4 = content.contains(".nvfp4")
-        let hasMirror = content.contains("Mirror(")
+        let hasNVFP4 = content.contains(".nvfp4"), hasMirror = content.contains("Mirror(")
         let hasGPULock = content.contains("basalt-gpu.lock")
         let hasInvalidateCompiledTraces = content.contains("invalidateCompiledTraces")
         var findings: [ScanFinding] = []
@@ -250,12 +249,12 @@ enum JournalScanner {
             (predeletesCopyTarget(code, ctx.forwardWindow), "DJ-27", "Stage and publish the copy atomically. Keep existing output intact on failure."),
             (ctx.path.contains("FWEM") && line.contains("principal") && line.contains("?? \"anonymous\""), "DJ-28", "Keep unverified requests ephemeral."),
             (ctx.trimmed.contains("if linear.mode == .affine") && ctx.forwardWindow.contains("super.init("), "DJ-2", "Mode branching in QuantizedLinear init risks dropping bias/globalScale."),
-            (isBareNVFP4Quantize(ctx), "DJ-1", "Bare MLX.quantized alongside .nvfp4 may drop .global_scale or directGlobalScale."),
+            (isBareNVFP4Quantize(ctx, code), "DJ-1", "Bare MLX.quantized alongside .nvfp4 may drop .global_scale or directGlobalScale."),
             (isPostInitBiasMutation(ctx), "DJ-3", "Assigning @ParameterInfo layer.bias after init traps at runtime."),
             (ctx.trimmed.contains("attributesOfItem(atPath:") && !ctx.surroundingWindow.contains("resolvingSymlinksInPath"), "DJ-3", "Resolve HF symlinks with resolvingSymlinksInPath() before statting shard files."),
             (isHardcodedDistScale(ctx), "DJ-4", "Do not hardcode scale: 20.0 in distributed CLI builder; forward resolvedLoRAScale."),
             (ctx.trimmed.contains("l2Normalized().asType(.float32)"), "DJ-5", "Cast embeddings to .float32 before l2Normalized() to prevent FP16 norm overflow/NaN."),
-            (ctx.trimmed.contains("positionEmbedding.weight."), "DJ-1", "Do not read positionEmbedding.weight directly; call positionEmbedding(indices) so QuantizedEmbedding dequantizes."),
+            (code.contains("positionEmbedding.weight.") && code.replacingOccurrences(of: "positionEmbedding.weight.dim(0)", with: "").contains("positionEmbedding.weight."), "DJ-1", "Do not read positionEmbedding.weight directly; call positionEmbedding(indices) so QuantizedEmbedding dequantizes."),
             (isIncompleteUnfreezeRefreeze(ctx), "DJ-1", "Re-freeze Quantized, NF4Linear, and NF4SwitchLinear modules (or call reFreezeQuantizedModules) after model.unfreeze()."),
             (isLowercasedIndexReuse(ctx), "DJ-8", "Never subscript an original String with Range<String.Index> from .lowercased(); use range(of:options:.caseInsensitive) on the original String."),
             (isOptionalOptionDefault(ctx), "DJ-4", "Avoid @Option on an Optional property with a default value ('var x: T? = ...'); deprecated in ArgumentParser under -warnings-as-errors."),
@@ -371,8 +370,9 @@ extension JournalScanner {
         }
         return true
     }
-    private static func isBareNVFP4Quantize(_ ctx: ScanLineContext) -> Bool {
-        guard ctx.hasNVFP4, ctx.trimmed.contains("MLX.quantized("), !ctx.path.hasSuffix("WeightConverter.swift") else { return false }
+    private static func isBareNVFP4Quantize(_ ctx: ScanLineContext, _ code: String) -> Bool {
+        guard ctx.hasNVFP4, code.contains("MLX.quantized("), !ctx.path.hasSuffix("WeightConverter.swift") else { return false }
+        if code.components(separatedBy: "MLX.quantized(").count == 2, code.contains(#/MLX\.quantized\([^()]*,\s*mode:\s*\.(?:affine|mxfp4|mxfp8)\s*\)\s*$/#) { return false }
         return !ctx.forwardWindow.contains("globalScale") && !ctx.forwardWindow.contains("encodeQuantizedTarget")
     }
     private static func isPostInitBiasMutation(_ ctx: ScanLineContext) -> Bool {
