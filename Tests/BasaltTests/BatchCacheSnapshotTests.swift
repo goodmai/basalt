@@ -187,3 +187,69 @@ struct BatchCacheSnapshotTests {
         #expect(target.offset == 0 && target.state.isEmpty && target.positions.isEmpty)
     }
 }
+
+extension BatchCacheSnapshotTests {
+    @Test func copiedRowsMatchSoloDecodeAfterTheSourceDiverges() throws {
+        let model = try TinyModel.make()
+        let prompts = BatchFixture.prompts
+        let solo = try prompts.map { try BatchKVCacheTests.Solo(model, $0) }
+        let rows = try prompts.map { try BatchFixture.prefilled(model, $0) }
+        let first = try #require(rows.first)
+        try #require(!first.isEmpty)
+        let layers = first.indices.map { index in
+            let layer = BatchCore.batchLayer(first[index])
+            BatchCore.join(rows.map { $0[index] }, into: layer)
+            return layer
+        }
+        let copies = layers.map { $0.copy() }
+        eval(BatchKVCacheTests.batchStep(model, layers, [11, 12, 13, 14]))
+        for tokens in [[7, 42, 99, 3], [15, 11, 8, 24]] {
+            let actual = BatchKVCacheTests.batchStep(model, copies, tokens)
+            BatchKVCacheTests.expectRowsMatch(actual, zip(solo, tokens).map { $0.step($1) })
+        }
+    }
+
+    @Test func rollbackHandlesDistinctWidthsAndCannotConsumePadding() throws {
+        let source = BatchKVCache()
+        let keys = data(4, rows: 2)
+        let values = keys[.ellipsis, ..<32]
+        _ = source.update(keys: keys, values: values)
+        let copied = try #require(source.copy() as? BatchKVCache)
+        copied.rollbackRejectedSlot(rowIndex: 1, count: 3)
+        #expect(copied.leftPadding == [0, 3])
+        #expect(copied.state[0].shape == [2, 1, 4, 64])
+        #expect(copied.state[1].shape == [2, 1, 4, 32])
+        #expect(arrayEqual(copied.state[1][1, 0, 3], values[1, 0, 0]).item(Bool.self))
+        copied.rollbackRejectedSlot(rowIndex: 1, count: 2)
+        #expect(copied.leftPadding == [0, 3])
+        try check(copied.copy(), against: copied)
+        #expect(source.leftPadding == [0, 0])
+    }
+
+    @Test func packedMicroscalingRoundTripPreservesBothRows() throws {
+        let source = BatchQuantizedKVCache(groupSize: 32, bits: 4, mode: .mxfp4)
+        _ = source.updateQuantized(keys: data(3, rows: 2), values: data(3, rows: 2, start: 5))
+        let restored = try #require(source.copy() as? BatchQuantizedKVCache)
+        #expect(restored.state.count == 4)
+        try check(restored, against: source)
+        let original = try #require(source.dequantizedState())
+        let replay = try #require(restored.dequantizedState())
+        #expect(arrayEqual(original.0, replay.0).item(Bool.self))
+        #expect(arrayEqual(original.1, replay.1).item(Bool.self))
+        let unsupported = BatchQuantizedKVCache(groupSize: 32, bits: 4, mode: .nvfp4)
+        unsupported.state = source.state
+        unsupported.metaState = ["256", "3", "32", "4", "nvfp4", "0", "0"]
+        #expect(unsupported.offset == 0 && unsupported.state.isEmpty)
+    }
+
+    @Test func emptyRotatingStepReturnsOnlyTheLivePrefix() {
+        let cache = BatchRotatingKVCache(window: 8)
+        let step = data(1)
+        _ = cache.update(keys: step, values: step)
+        _ = cache.update(keys: step, values: step)
+        let empty = step[.ellipsis, ..<0, 0...]
+        let (keys, values) = cache.update(keys: empty, values: empty)
+        #expect(keys.dim(2) == 2 && values.dim(2) == 2)
+        #expect(cache.offset == 2)
+    }
+}

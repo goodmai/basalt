@@ -78,10 +78,20 @@ final class BatchQuantizedKVCache: QuantizedKVCacheProtocol {
         offset = snapshot.length
     }
 
+    private var validPacking: Bool {
+        switch mode {
+        case .affine: KVCacheGeometry.supportedQuantizedGroupSizes.contains(groupSize) && [1, 2, 3, 4, 5, 6, 8].contains(bits)
+        case .mxfp4: groupSize == 32 && bits == 4
+        case .mxfp8: groupSize == 32 && bits == 8
+        case .nvfp4: groupSize == 16 && bits == 4
+        @unknown default: false
+        }
+    }
+
     private func unpack(_ tensors: [MLXArray], at index: Int) -> QuantizedTuple? {
         let packed = tensors[index]
         let scales = tensors[index + 1]
-        guard packed.dtype == .uint32, [16, 32, 64, 128].contains(groupSize), (2 ... 8).contains(bits),
+        guard packed.dtype == .uint32, validPacking,
               packed.dim(3) * 32 == scales.dim(3) * groupSize * bits else { return nil }
         if mode == .affine {
             let biases = tensors[index + 2]

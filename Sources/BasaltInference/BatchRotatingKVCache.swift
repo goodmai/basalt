@@ -103,7 +103,7 @@ final class BatchRotatingKVCache: KVCache {
         let count = newKeys.dim(2)
         guard count > 0 else {
             guard let keys, let values else { return (newKeys, newValues) }
-            return (keys, values)
+            return (keys[.ellipsis, ..<live, 0...], values[.ellipsis, ..<live, 0...])
         }
         guard var keys, var values else {
             let kept = min(count, window)

@@ -31,7 +31,7 @@ struct BatchCacheSnapshot {
             return
         }
         let dimensions = first.shape
-        guard dimensions.count == 4, dimensions.allSatisfy({ $0 > 0 }),
+        guard [2, 4, 6].contains(arrays.count), dimensions.count == 4, dimensions.allSatisfy({ $0 > 0 }),
               arrays.allSatisfy({
                   $0.ndim == 4 && $0.dim(3) > 0 && $0.shape.prefix(3) == dimensions.prefix(3)
               }) else { return nil }
