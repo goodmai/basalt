@@ -1,7 +1,7 @@
 import Foundation
 import Testing
 
-struct TrainingScratch: SuiteTrait, TestScoping {
+struct TrainingScratch: SuiteTrait, TestTrait, TestScoping {
     @TaskLocal private static var root: URL?
 
     var isRecursive: Bool { true }
