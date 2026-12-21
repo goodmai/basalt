@@ -26,6 +26,7 @@ extension WebAdminAssets {
   "use strict";
   const key = "basalt.admin.workspace.v1";
   const choices = Array.from(document.querySelectorAll(".workspace [data-mode]"));
+  if (!choices.length) return;
   function select(value, save) {
     const choice = choices.find(item => item.dataset.mode === value) || choices[0];
     document.documentElement.dataset.workspace = choice.dataset.mode;
@@ -49,8 +50,10 @@ extension WebAdminAssets {
     const command = event.metaKey && !event.ctrlKey && !event.altKey;
     const alternate = !event.metaKey && event.ctrlKey && event.altKey;
     if (!(command || alternate) || !/^Digit[1-4]$/.test(event.code)) return;
+    const choice = choices[Number(event.code.slice(-1)) - 1];
+    if (!choice) return;
     event.preventDefault();
-    select(choices[Number(event.code.slice(-1)) - 1].dataset.mode, true);
+    select(choice.dataset.mode, true);
   });
   window.addEventListener("storage", event => {
     if (event.key === key || event.key === null) select(event.newValue, false);

@@ -72,8 +72,8 @@ struct WorkspaceControls: View {
                 }
                 .accessibilityAddTraits(mode == choice ? .isSelected : [])
             }
-            Divider()
             if mode.policy.allows(.launcher) {
+                Divider()
                 Button("Models", systemImage: "square.stack.3d.up") { openWindow(id: "library") }
                 Button("Compose Profiles", systemImage: "square.grid.2x2") { openWindow(id: "compose") }
             }

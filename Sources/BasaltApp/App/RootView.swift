@@ -9,7 +9,7 @@ public struct RootView: View {
     @Environment(\.appearsActive) private var appearsActive
 
     private var mode: UIExperienceMode {
-        UIExperienceMode(rawValue: sceneMode) ?? AppSettings.workspaceMode()
+        AppSettings.workspaceMode(scene: sceneMode)
     }
 
     private var selection: Binding<UIExperienceMode> {

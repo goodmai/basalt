@@ -30,7 +30,7 @@ struct BasaltAppWorkspaceModeTests {
             #expect(AppSettings.workspaceMode(in: defaults) == mode)
             #expect(AppSettings.keepEngineOnQuit(in: defaults))
             #expect(UIExperienceMode.restored(scene: "bad", preference: mode.rawValue) == mode)
-            #expect(UIExperienceMode.restored(scene: "advanced", preference: mode.rawValue) == .advanced)
+            #expect(AppSettings.workspaceMode(scene: "advanced", in: defaults) == .advanced)
         }
         #expect(UIExperienceMode.restored(scene: nil, preference: nil) == .simple)
     }

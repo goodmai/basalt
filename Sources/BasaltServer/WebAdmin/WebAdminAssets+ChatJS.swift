@@ -216,7 +216,10 @@ extension WebAdminAssets {
     });
     const locale = localStorage.getItem("basalt.admin.locale.v1") || "en";
     fetch("/admin/assets/i18n.json", { headers: authHeaders() })
-      .then(response => response.json())
+      .then(response => {
+        if (!response.ok) throw new Error("Localization unavailable");
+        return response.json();
+      })
       .then(({ locales }) => {
         const dict = locales[locale] || locales.en;
         document.documentElement.lang = locales[locale] ? locale : "en";

@@ -18,7 +18,7 @@ struct AppLibraryTests {
         let data = Data(#"{"fit_level":"\#(level)","fits":\#(fits)}"#.utf8)
         let fit = try LibraryClient.fit(data)
         #expect(fit.fits == fits)
-        #expect(fit.isExpertStreaming == (level == "moeTieredStreaming" || level == "Streaming"))
+        #expect(fit.canStreamExperts == (fits && (level == "moeTieredStreaming" || level == "Streaming")))
     }
 
     @Test("Only org/name repo ids with safe characters are accepted")
