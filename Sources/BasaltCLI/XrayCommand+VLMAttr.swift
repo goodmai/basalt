@@ -146,7 +146,7 @@ extension XrayVLMAttrCommand {
     static func readImageFile(at path: String) throws -> ImageInput {
         let expanded = NSString(string: path).expandingTildeInPath
         let logicalExt = URL(fileURLWithPath: expanded).pathExtension.lowercased()
-        let fd = Darwin.open(expanded, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let fd = Darwin.open(expanded, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else {
             let code = errno
             if code == ELOOP {

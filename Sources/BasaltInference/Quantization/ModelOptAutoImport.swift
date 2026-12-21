@@ -24,7 +24,7 @@ package enum ModelOptAutoImport {
         let snapshots = try UniversalModelConverter.cacheSnapshotDirectory(for: outputId, cacheRoot: cacheRoot).deletingLastPathComponent()
         try FileManager.default.createDirectory(at: snapshots, withIntermediateDirectories: true)
         let lock = try await exclusiveLock(snapshots.deletingLastPathComponent().appending(component: ".import.lock"))
-        defer { _ = Darwin.close(lock) }
+        defer { lock.close() }
         if let pack = ModelCache.importedPack(for: repoId, source: source, root: cacheRoot) { return pack }
         return try await importPack(source: source, outputId: outputId, snapshots: snapshots, cacheRoot: cacheRoot, onProgress: onProgress)
     }
@@ -58,17 +58,22 @@ package enum ModelOptAutoImport {
         return final
     }
 
-    static func exclusiveLock(_ path: URL) async throws -> Int32 {
-        let descriptor = Darwin.open(path.path, O_RDONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o644)
-        guard descriptor >= 0 else { throw BasaltError.modelConfigurationInvalid(path: path.path, reason: String(cString: strerror(errno))) }
-        while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
-            do {
-                try await Task.sleep(for: .seconds(1))
-            } catch {
-                _ = Darwin.close(descriptor)
-                throw error
-            }
+    static func exclusiveLock(_ path: URL) async throws -> PosixFileDescriptor {
+        let file: PosixFileDescriptor
+        do {
+            file = try PosixIO.openLockFile(path: path.path)
+        } catch {
+            throw BasaltError.modelConfigurationInvalid(path: path.path, reason: error.localizedDescription)
         }
-        return descriptor
+        while true {
+            try Task.checkCancellation()
+            if flock(file.rawValue, LOCK_EX | LOCK_NB) == 0 { return file }
+            let code = errno
+            if code == EINTR { continue }
+            guard code == EWOULDBLOCK else {
+                throw BasaltError.modelConfigurationInvalid(path: path.path, reason: PosixIO.errnoMessage(code))
+            }
+            try await Task.sleep(for: .seconds(1))
+        }
     }
 }

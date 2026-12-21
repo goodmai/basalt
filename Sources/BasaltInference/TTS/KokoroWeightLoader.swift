@@ -298,23 +298,9 @@ package enum KokoroPhonemizer {
     }
 
     private static func runEspeak(binary: String, lang: String, text: String) -> String? {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: binary)
-        proc.arguments = ["-q", "--ipa=3", "-v", lang, "--", text]
-        let outPipe = Pipe()
-        proc.standardOutput = outPipe
-        proc.standardError = Pipe()
-        do {
-            try proc.run()
-            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-            proc.waitUntilExit()
-            guard proc.terminationStatus == 0, let raw = String(data: data, encoding: .utf8) else { return nil }
-            return raw
-                .replacingOccurrences(of: "\n", with: " ")
-                .replacingOccurrences(of: "_", with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-        } catch {
-            return nil
-        }
+        UtilityOutput.read(binary, ["-q", "--ipa=3", "-v", lang, "--", text])?
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "_", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

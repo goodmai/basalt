@@ -374,8 +374,10 @@ public struct PVMACaQShardProgress: Sendable, Codable, Equatable {
 
     public static func validateRestartability(in directory: URL) throws(BasaltError) -> PVMACaQShardProgress {
         let progURL = directory.appending(component: "progress.json")
-        guard let data = try? Data(contentsOf: progURL) else {
-            throw .modelConfigurationInvalid(path: progURL.path, reason: "missing progress.json")
+        guard let data = try? PosixIO.readRegularFile(
+            path: progURL.path, maxBytes: TensorTopologyScanner.maxIndexBytes, allowSymlinks: true
+        ) else {
+            throw .modelConfigurationInvalid(path: progURL.path, reason: "missing, unreadable or oversized progress.json")
         }
         let prog = try decode(from: data, path: progURL.path)
         guard prog.schemaVersion == 1, prog.hadamardBlock == 64, [2, 3, 4].contains(prog.bits) else {
@@ -387,9 +389,8 @@ public struct PVMACaQShardProgress: Sendable, Codable, Equatable {
                 throw .modelConfigurationInvalid(path: progURL.path, reason: "completed shard \(shard) missing from shard_files")
             }
             let fileURL = directory.appending(component: shard)
-            let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
-            let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-            guard size > 0 else {
+            guard let input = try? PosixIO.openRegularReadOnly(path: fileURL.path, allowSymlinks: true),
+                  let info = try? input.stat(), info.st_size > 0 else {
                 throw .modelConfigurationInvalid(path: fileURL.path, reason: "completed shard \(shard) is missing or empty")
             }
         }

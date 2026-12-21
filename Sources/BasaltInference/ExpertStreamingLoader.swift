@@ -13,13 +13,23 @@ struct SafetensorsShard {
     let entries: [String: Any]
 
     init(url: URL) throws(BasaltError) {
-        self.url = url
         let size = (try? FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)[.size] as? Int64) ?? 0
-        guard let handle = try? FileHandle(forReadingFrom: url), let prefix = try? handle.read(upToCount: 8),
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            throw .inferenceError("expert streaming: \(url.lastPathComponent) has no readable safetensors header")
+        }
+        try self.init(url: url, handle: handle, size: size, checkPayload: false)
+    }
+
+    init(url: URL, handle: FileHandle, size: Int64, checkPayload: Bool) throws(BasaltError) {
+        self.url = url
+        guard let prefix = try? handle.read(upToCount: 8),
               let length = ModelInspector.safetensorsHeaderLength(prefix, fileSize: size),
               let header = try? handle.read(upToCount: length), header.count == length,
               let entries = (try? JSONSerialization.jsonObject(with: header)) as? [String: Any] else {
             throw .inferenceError("expert streaming: \(url.lastPathComponent) has no readable safetensors header")
+        }
+        if checkPayload, case .failure(let issue) = ModelInspector.parseSafetensorsHeader(header, fileSize: size) {
+            throw .inferenceError("ngram row store: \(issue.message)")
         }
         headerLength = length
         fileSize = size

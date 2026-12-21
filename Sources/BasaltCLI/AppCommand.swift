@@ -90,8 +90,12 @@ struct AppCommand: AsyncParsableCommand {
         return nil
     }
 
-    static func makeProcess(target: LaunchTarget, model: String?, compose: String?, wait: Bool) -> Process {
+    static func makeProcess(
+        target: LaunchTarget, model: String?, compose: String?, wait: Bool,
+        environment: [String: String] = BasaltEnvironment.processValues
+    ) -> Process {
         let process = Process()
+        process.environment = launchEnvironment(environment)
         var extraArgs: [String] = []
         if let model, !model.isEmpty { extraArgs += ["-model", model] }
         if let compose { extraArgs += ["-compose", compose] }
@@ -105,12 +109,20 @@ struct AppCommand: AsyncParsableCommand {
         case .binary(let executable, let helper):
             process.executableURL = executable
             process.arguments = extraArgs
-            if let helper {
-                var env = ProcessInfo.processInfo.environment
-                if env["BASALT_HELPER"] == nil { env["BASALT_HELPER"] = helper.path }
-                process.environment = env
+            if let helper, process.environment?["BASALT_HELPER"] == nil {
+                process.environment?["BASALT_HELPER"] = helper.path
             }
         }
         return process
+    }
+
+    private static func launchEnvironment(_ base: [String: String]) -> [String: String] {
+        let allowed: Set<String> = [
+            "PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+            "HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HUB_OFFLINE", "MODELSCOPE_CACHE",
+            "BASALT_HELPER", "BASALT_MODEL_DIRS", "BASALT_METALLIB", "BASALT_GPU_LOCK",
+            "BASALT_NO_ACQUIRE", "STRATA_NO_ACQUIRE", "BASALT_STRICT_AUTH"
+        ]
+        return base.filter { allowed.contains($0.key) }
     }
 }

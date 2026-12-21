@@ -225,3 +225,23 @@ public enum PosixIO {
         _ = Darwin.fsync(dirFD.rawValue)
     }
 }
+
+extension PosixIO {
+    package static func openLockFile(path: String) throws(BasaltError) -> PosixFileDescriptor {
+        let flags = O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC | O_CREAT
+        let fd = Darwin.open(path, flags, 0o644)
+        guard fd >= 0 else {
+            throw .invalidRequestStructure(details: "posix: cannot open lock file (\(errnoMessage()))")
+        }
+        let file = PosixFileDescriptor(rawValue: fd)
+        guard try file.stat().st_mode & S_IFMT == S_IFREG else {
+            throw .invalidRequestStructure(details: "posix: lock must be a regular file")
+        }
+        return file
+    }
+
+    package static func lockOwner(path: String) -> String? {
+        guard let data = try? readRegularFile(path: path, maxBytes: 128) else { return nil }
+        return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}

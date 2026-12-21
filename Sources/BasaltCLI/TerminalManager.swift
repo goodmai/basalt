@@ -53,25 +53,11 @@ public actor TerminalManager {
     }
     
     private func refreshGitAsync() async {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        process.arguments = ["branch", "--show-current"]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        defer { try? pipe.fileHandleForReading.close() }
-        do {
-            try process.run()
-            let data = try pipe.fileHandleForReading.readToEnd()
-            process.waitUntilExit()
-            if let b = data.flatMap({ String(data: $0, encoding: .utf8) })?
-                .trimmingCharacters(in: .whitespacesAndNewlines), !b.isEmpty {
-                if self.gitBranch != b {
-                    self.gitBranch = b
-                    if isRawMode { refreshLine() }
-                }
-            }
-        } catch {}
+        guard let output = UtilityOutput.read("/usr/bin/git", ["branch", "--show-current"]) else { return }
+        let branch = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !branch.isEmpty, gitBranch != branch else { return }
+        gitBranch = branch
+        if isRawMode { refreshLine() }
     }
 
     public func enableRawMode() {

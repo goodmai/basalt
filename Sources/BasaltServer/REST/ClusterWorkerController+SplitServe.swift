@@ -84,12 +84,7 @@ extension ClusterWorkerController {
         }
         cluster.get("/split-serve/metrics") { _, _ in
             let stats = await splitRouter.currentMetrics()
-            let data = (try? JSONEncoder().encode(stats)) ?? Data()
-            return Response(
-                status: .ok,
-                headers: [.contentType: "application/json"],
-                body: ResponseBody(byteBuffer: ByteBuffer(bytes: data))
-            )
+            return jsonResponse(.ok, stats)
         }
     }
 
@@ -105,12 +100,7 @@ extension ClusterWorkerController {
         do {
             try await splitRouter.saveHandover(envelope, expectedFingerprint: expectedFingerprint)
             let payload = ["status": "saved", "session_id": envelope.sessionId]
-            let data = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])) ?? Data()
-            return Response(
-                status: .ok,
-                headers: [.contentType: "application/json"],
-                body: ResponseBody(byteBuffer: ByteBuffer(bytes: data))
-            )
+            return jsonResponse(.ok, payload)
         } catch {
             return Response(status: .conflict)
         }
@@ -131,18 +121,8 @@ extension ClusterWorkerController {
             expectedFingerprint: expectedFingerprint
         ) else {
             let fallback = ["status": "fallback", "session_id": sessionId]
-            let data = (try? JSONSerialization.data(withJSONObject: fallback, options: [.sortedKeys])) ?? Data()
-            return Response(
-                status: .ok,
-                headers: [.contentType: "application/json"],
-                body: ResponseBody(byteBuffer: ByteBuffer(bytes: data))
-            )
+            return jsonResponse(.ok, fallback)
         }
-        let data = (try? JSONEncoder().encode(envelope)) ?? Data()
-        return Response(
-            status: .ok,
-            headers: [.contentType: "application/json"],
-            body: ResponseBody(byteBuffer: ByteBuffer(bytes: data))
-        )
+        return jsonResponse(.ok, envelope)
     }
 }

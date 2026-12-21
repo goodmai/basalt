@@ -78,7 +78,7 @@ private final class MappedFileRegion: Sendable {
 
     init(url: URL) throws(BasaltError) {
         let path = url.path
-        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else {
             throw .inferenceHardwareFailure(reason: "failed to open \(path) for zero-copy mmap")
         }
