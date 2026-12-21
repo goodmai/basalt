@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 import Testing
 
-private enum TopologyTestFixtures {
+enum TopologyTestFixtures {
     struct Entry {
         let name: String
         let dtype: String
