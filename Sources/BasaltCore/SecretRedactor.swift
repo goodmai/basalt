@@ -1,7 +1,9 @@
 import Foundation
 
 public enum SecretRedactor {
-    static let patterns: [(label: String, regex: NSRegularExpression)] = [
+    typealias Pattern = (label: String, regex: NSRegularExpression)
+
+    static let patterns = compile([
         ("anthropic_key", #"sk-ant-[A-Za-z0-9_\-]{20,}"#),
         ("openai_key", #"sk-[A-Za-z0-9_\-]{20,}"#),
         ("gitlab_token", #"glpat-[A-Za-z0-9_\-]{20,}"#),
@@ -9,13 +11,23 @@ public enum SecretRedactor {
         ("aws_access_key", #"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"#),
         ("slack_token", #"xox[bpas]-[A-Za-z0-9\-]{10,}"#),
         ("bearer", #"(?i)\bbearer\s+[A-Za-z0-9._~+/=\-]{16,}"#),
-    ].map { ($0.0, try! NSRegularExpression(pattern: $0.1)) }
+    ])
+
+    static func compile(_ patterns: [(String, String)]) -> [Pattern]? {
+        try? patterns.map { ($0.0, try NSRegularExpression(pattern: $0.1)) }
+    }
 
     static let pemBegin = "-----BEGIN "
     static let pemPrivate = "PRIVATE KEY-----"
     static let pemEnd = "-----END "
 
     public static func redact(_ text: String) -> String {
+        redact(text, using: patterns)
+    }
+
+    static func redact(_ text: String, using patterns: [Pattern]?) -> String {
+        guard !text.isEmpty else { return "" }
+        guard let patterns, !patterns.isEmpty else { return "[REDACTED]" }
         var out = redactingPEM(text)
         for (label, regex) in patterns {
             let range = NSRange(out.startIndex..., in: out)

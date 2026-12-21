@@ -3,12 +3,30 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
-public class BasaltMultiLinear: Module, Quantizable {
+public class BasaltMultiLinearProjection: Module {
+    @ParameterInfo(key: "weight") public var weight: MLXArray
+
+    fileprivate init(weight: MLXArray) {
+        _weight.wrappedValue = weight
+        super.init()
+    }
+
+    public func callAsFunction(_ x: MLXArray, transpose: Bool = true) -> MLXArray {
+        x.matmul(transpose ? weight.swappedAxes(-1, -2) : weight)
+    }
+
+    fileprivate static func checked(_ module: Module) throws(ModelFactoryError) -> BasaltMultiLinearProjection {
+        guard let projection = module as? BasaltMultiLinearProjection else {
+            throw .invalidConfiguration("Expected a dense or quantized Basalt multi-linear projection")
+        }
+        return projection
+    }
+}
+
+public class BasaltMultiLinear: BasaltMultiLinearProjection, Quantizable {
     public let inputDims: Int
     public let outputDims: Int
     public let numHeads: Int
-
-    @ParameterInfo(key: "weight") public var weight: MLXArray
 
     public init(inputDims: Int, outputDims: Int, numHeads: Int) {
         self.inputDims = inputDims
@@ -16,16 +34,12 @@ public class BasaltMultiLinear: Module, Quantizable {
         self.numHeads = numHeads
 
         let scale = sqrt(1.0 / Float(inputDims))
-        _weight.wrappedValue = MLXRandom.uniform(
+        let weight = MLXRandom.uniform(
             low: -scale,
             high: scale,
             [numHeads, outputDims, inputDims]
         )
-        super.init()
-    }
-
-    public func callAsFunction(_ x: MLXArray, transpose: Bool = true) -> MLXArray {
-        x.matmul(transpose ? weight.swappedAxes(-1, -2) : weight)
+        super.init(weight: weight)
     }
 
     public func toQuantized(groupSize: Int, bits: Int, mode: QuantizationMode) -> Module {
@@ -34,12 +48,11 @@ public class BasaltMultiLinear: Module, Quantizable {
     }
 }
 
-public class BasaltQuantizedMultiLinear: Module, Quantized {
+public class BasaltQuantizedMultiLinear: BasaltMultiLinearProjection, Quantized {
     public let groupSize: Int
     public let bits: Int
     public let mode: QuantizationMode
 
-    @ParameterInfo(key: "weight") public var weight: MLXArray
     @ParameterInfo(key: "scales") public var scales: MLXArray
     @ParameterInfo(key: "biases") public var biases: MLXArray?
 
@@ -49,10 +62,9 @@ public class BasaltQuantizedMultiLinear: Module, Quantized {
         self.mode = mode
         let (quantizedWeight, scales, biases) = MLX.quantized(
             weight, groupSize: groupSize, bits: bits, mode: mode)
-        _weight.wrappedValue = quantizedWeight
         _scales.wrappedValue = scales
         _biases.wrappedValue = biases
-        super.init()
+        super.init(weight: quantizedWeight)
         self.freeze()
     }
 
@@ -63,28 +75,29 @@ public class BasaltQuantizedMultiLinear: Module, Quantized {
         self.groupSize = groupSize
         self.bits = bits
         self.mode = mode
-        _weight.wrappedValue = weight
         _scales.wrappedValue = scales
         _biases.wrappedValue = biases
-        super.init()
+        super.init(weight: weight)
         self.freeze()
     }
 
-    public func callAsFunction(_ x: MLXArray, transpose: Bool = true) -> MLXArray {
+    public override func callAsFunction(_ x: MLXArray, transpose: Bool = true) -> MLXArray {
         quantizedMM(
             x, weight, scales: scales, biases: biases, transpose: transpose,
             groupSize: groupSize, bits: bits, mode: mode)
     }
 }
 
-public func callBasaltMultiLinear(_ module: Module, _ x: MLXArray, transpose: Bool = true) -> MLXArray {
-    if let multiLinear = module as? BasaltMultiLinear {
-        return multiLinear(x, transpose: transpose)
-    } else if let quantized = module as? BasaltQuantizedMultiLinear {
-        return quantized(x, transpose: transpose)
-    } else {
-        fatalError("Module must be BasaltMultiLinear or BasaltQuantizedMultiLinear")
-    }
+public func callBasaltMultiLinear(
+    _ module: BasaltMultiLinearProjection, _ x: MLXArray, transpose: Bool = true
+) -> MLXArray {
+    module(x, transpose: transpose)
+}
+
+public func callBasaltMultiLinear(
+    _ module: Module, _ x: MLXArray, transpose: Bool = true
+) throws(ModelFactoryError) -> MLXArray {
+    try BasaltMultiLinearProjection.checked(module)(x, transpose: transpose)
 }
 
 public struct BasaltMLAConfig: Sendable, Equatable {
@@ -139,8 +152,14 @@ public struct BasaltMLAConfig: Sendable, Equatable {
 }
 
 public enum BasaltMLAProjections {
-    case perHead(embedQ: Module, unembedOut: Module)
+    case perHead(embedQ: BasaltMultiLinearProjection, unembedOut: BasaltMultiLinearProjection)
     case combined(Linear)
+
+    public static func checkedPerHead(embedQ: Module, unembedOut: Module) throws(ModelFactoryError) -> Self {
+        .perHead(
+            embedQ: try BasaltMultiLinearProjection.checked(embedQ),
+            unembedOut: try BasaltMultiLinearProjection.checked(unembedOut))
+    }
 
     public func absorbQuery(_ qNope: MLXArray, _ config: BasaltMLAConfig) -> MLXArray {
         switch self {
@@ -166,15 +185,7 @@ public enum BasaltMLAProjections {
     private static let packedKeys: Set<String> = ["weight", "scales", "biases", "bias", "global_scale"]
 
     public func validate(_ config: BasaltMLAConfig, context: String) throws {
-        switch self {
-        case .perHead(let embedQ, let unembedOut):
-            guard [embedQ, unembedOut].allSatisfy({
-                $0 is BasaltMultiLinear || $0 is BasaltQuantizedMultiLinear
-            }) else {
-                throw ModelFactoryError.invalidConfiguration(
-                    "\(context): embed_q and unembed_out must be BasaltMultiLinear or BasaltQuantizedMultiLinear")
-            }
-        case .combined(let kvB):
+        if case .combined(let kvB) = self {
             try Self.validateCombined(kvB, config: config, context: context)
         }
     }

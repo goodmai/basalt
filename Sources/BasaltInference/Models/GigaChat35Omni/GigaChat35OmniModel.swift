@@ -87,8 +87,8 @@ package final class GigaChat35MLAAttention: Module {
     @ModuleInfo(key: "q_b_proj") var qBProj: Linear?
     @ModuleInfo(key: "kv_a_proj_with_mqa") var kvAProjWithMqa: Linear
     @ModuleInfo(key: "kv_a_layernorm") var kvALayerNorm: GigaChat35Norm
-    @ModuleInfo(key: "embed_q") var embedQ: Module?
-    @ModuleInfo(key: "unembed_out") var unembedOut: Module?
+    @ModuleInfo(key: "embed_q") var embedQ: BasaltMultiLinearProjection?
+    @ModuleInfo(key: "unembed_out") var unembedOut: BasaltMultiLinearProjection?
     @ModuleInfo(key: "kv_b_proj") var kvBProj: Linear?
     @ModuleInfo(key: "gate_proj") var gateProj: Linear?
     @ModuleInfo(key: "o_proj") var oProj: Linear

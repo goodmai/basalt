@@ -77,9 +77,12 @@ assertCheck((sc["message"] as? String) == "1/1 SHA · 0 CVEs (2 deps)", "unexpec
 
 let badTrap = makeCleanFixture()
 defer { try? FileManager.default.removeItem(at: badTrap) }
-writeFile(badTrap, "Sources/Core/B.swift", "let x = try! JSONDecoder().decode(Int.self, from: Data())\n")
-let r2 = runChecker([badTrap.path, "--max-crash-traps", "0"])
-assertCheck(r2.status != 0 && r2.output.contains("Crash traps"), "real try! above ceiling should fail: \(r2.output)")
+for trap in ["try! f()", "x as! Int", "fatalError()"] {
+    writeFile(badTrap, "Sources/Core/B.swift", "let x = \(trap)\n")
+    let r2 = runChecker([badTrap.path])
+    assertCheck(r2.status != 0 && r2.output.contains("Crash traps in Sources grew to 1 (ceiling 0"),
+                "\(trap) must trip the default ceiling: \(r2.output)")
+}
 
 let badL10n = makeCleanFixture()
 defer { try? FileManager.default.removeItem(at: badL10n) }

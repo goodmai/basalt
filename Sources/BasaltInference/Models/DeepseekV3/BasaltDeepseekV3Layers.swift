@@ -127,8 +127,8 @@ final class BasaltDeepseekV3Attention: Module {
     @ModuleInfo(key: "o_proj") var oProj: Linear
     @ModuleInfo(key: "kv_a_proj_with_mqa") var kvAProjWithMqa: Linear
     @ModuleInfo(key: "kv_a_layernorm") var kvALayerNorm: RMSNorm
-    @ModuleInfo(key: "embed_q") var embedQ: Module?
-    @ModuleInfo(key: "unembed_out") var unembedOut: Module?
+    @ModuleInfo(key: "embed_q") var embedQ: BasaltMultiLinearProjection?
+    @ModuleInfo(key: "unembed_out") var unembedOut: BasaltMultiLinearProjection?
     @ModuleInfo(key: "kv_b_proj") var kvBProj: Linear?
 
     init(config: BasaltDeepseekV3Configuration) {

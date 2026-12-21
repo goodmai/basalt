@@ -471,12 +471,12 @@ extension Raon1RDA {
     ) -> MLXArray {
         let useCompiled = Device.defaultDevice() == .gpu && dtype != .float64 && !training
         if useCompiled {
-            let foldO = Raon1GlobalScaledLinear.canFoldOutputScale(oProj, dtype: dtype)
-            let oScale = foldO ? (Raon1GlobalScaledLinear.globalScaleArray(for: oProj) ?? unitScale.array) : unitScale.array
+            let folded = Raon1GlobalScaledLinear.foldableOutput(oProj, dtype: dtype)
+            let oScale = folded?.globalScale.asType(.float32).reshaped([]) ?? unitScale.array
             let gated = compiledRDAOEpilogueScaled([
                 out, oNorm.weight, gateRaw, MLXArray(oNorm.eps, dtype: .float32), gateScale, oScale,
             ])[0].reshaped(outShape.batch, outShape.steps, projSize)
-            return foldO ? (oProj as! Raon1GlobalScaledLinear).callUnscaled(gated) : oProj(gated)
+            return folded?.callUnscaled(gated) ?? oProj(gated)
         }
         let normed = MLXFast.rmsNorm(out.asType(.float32), weight: oNorm.weight.asType(.float32), eps: oNorm.eps)
         let gated = (normed * sigmoid(gateRaw.asType(.float32) * gateScale)).asType(dtype)

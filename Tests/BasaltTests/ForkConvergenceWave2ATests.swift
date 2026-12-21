@@ -40,7 +40,7 @@ private enum Wave2AFixtures {
             let sQEmbed = sEmbed.toQuantized(groupSize: 32, bits: 4, mode: .affine)
             let bQUnembed = bUnembed.toQuantized(groupSize: 32, bits: 4, mode: .affine)
             let sQUnembed = sUnembed.toQuantized(groupSize: 32, bits: 4, mode: .affine)
-            return (.perHead(embedQ: bQEmbed, unembedOut: bQUnembed), .perHead(embedQ: sQEmbed, unembedOut: sQUnembed))
+            return (try .checkedPerHead(embedQ: bQEmbed, unembedOut: bQUnembed), .perHead(embedQ: sQEmbed, unembedOut: sQUnembed))
         }
         return (.perHead(embedQ: bEmbed, unembedOut: bUnembed), .perHead(embedQ: sEmbed, unembedOut: sUnembed))
     }
@@ -150,7 +150,7 @@ struct ForkConvergenceWave2ATests {
     func mlaProjectionValidationRejections() {
         let (basalt, _) = Wave2AFixtures.makeConfig()
         #expect(throws: (any Error).self) {
-            try BasaltMLAProjections.perHead(embedQ: Linear(32, 32), unembedOut: Linear(32, 32)).validate(basalt, context: "wrong_type")
+            try BasaltMLAProjections.checkedPerHead(embedQ: Linear(32, 32), unembedOut: Linear(32, 32)).validate(basalt, context: "wrong_type")
         }
         #expect(throws: (any Error).self) {
             try BasaltMLAProjections.combined(Linear(32, 4 * 64, bias: true)).validate(basalt, context: "has_bias")

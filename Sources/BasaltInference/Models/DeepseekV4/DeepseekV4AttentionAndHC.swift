@@ -244,7 +244,7 @@ public final class DeepseekV4MQA512Attention: Module {
     @ModuleInfo(key: "q_b_proj") public var qBProj: Linear?
     @ModuleInfo(key: "k_proj") public var kProj: Linear
     @ModuleInfo(key: "v_proj") public var vProj: Linear
-    @ModuleInfo(key: "o_a_proj") public var oAProj: Module?
+    @ModuleInfo(key: "o_a_proj") public var oAProj: BasaltMultiLinearProjection?
     @ModuleInfo(key: "o_b_proj") public var oBProj: Linear?
     @ModuleInfo(key: "o_proj") public var oProj: Linear?
     @ModuleInfo(key: "indexer") public var indexer: DeepseekV4SparseIndexer?
