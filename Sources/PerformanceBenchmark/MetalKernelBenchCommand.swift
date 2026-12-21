@@ -131,7 +131,7 @@ private enum MetalBenchEnv {
         guard errno == EEXIST, reclaiming else { return false }
         guard PosixIO.isDirectoryNoFollow(path: path),
               let guardFD = try? PosixIO.openLockFile(path: path + ".reclaim") else { return false }
-        defer { guardFD.close() }
+        defer { withExtendedLifetime(guardFD) {} }
         guard flock(guardFD.rawValue, LOCK_EX | LOCK_NB) == 0 else { return false }
         if let ownerStr = PosixIO.lockOwner(path: path + "/owner"),
            let ownerPID = Int32(ownerStr), ownerPID > 0, kill(ownerPID, 0) != 0, errno == ESRCH {

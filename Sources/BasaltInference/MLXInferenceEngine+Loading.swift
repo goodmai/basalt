@@ -263,6 +263,7 @@ extension MLXInferenceEngine {
             return (activeBytes, Self.resolveTurnToken(in: $0.tokenizer))
         }
         resolvedMessageTurnToken = turnToken
+        try await attachFWEMIfConfigured(loaded)
         return activeBytes
     }
 

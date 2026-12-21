@@ -68,7 +68,20 @@ for stage in stages {
 
 let rulesAll = try runCLI(["rules", "--json"])
 let rulesDecoded = (try? JSONSerialization.jsonObject(with: Data(rulesAll.stdout.utf8)) as? [[String: Any]]) ?? []
-expect(rulesAll.status == 0 && rulesDecoded.count == 23, "rules count == 23", rulesAll.stderr)
+let expectedIDs = (1 ... 30).map { "DJ-\($0)" }
+let catalogIDs = rulesDecoded.compactMap { $0["id"] as? String }
+expect(rulesAll.status == 0 && catalogIDs == expectedIDs, "rule IDs and order DJ-1 through DJ-30", rulesAll.stderr)
+let repo = URL(fileURLWithPath: scriptPath).deletingLastPathComponent().deletingLastPathComponent()
+let skill = try Data(contentsOf: repo.appending(path: ".claude/skills/defect-journal/SKILL.md"))
+let mirror = try Data(contentsOf: repo.appending(path: ".agents/skills/defect-journal/SKILL.md"))
+let guide = String(decoding: skill, as: UTF8.self)
+let documentedIDs = guide.split(whereSeparator: \.isNewline).compactMap { line -> String? in
+    guard line.hasPrefix("### `DJ-") else { return nil }
+    return line.split(separator: "`").dropFirst().first.map(String.init)
+}
+expect(skill == mirror && documentedIDs == expectedIDs, "mirrored skill and ordered rule IDs match the CLI")
+let filtered = try runCLI(["rules", "--id", "dj-27"])
+expect(filtered.status == 0 && filtered.stdout.contains("publish atomically"), "filter new rules case-insensitively")
 
 let ruleDJ3 = try runCLI(["rules", "--id", "DJ-3", "--json"])
 expect(ruleDJ3.status == 0 && ruleDJ3.stdout.contains("resolvingSymlinksInPath"), "rules filter DJ-3")
@@ -95,6 +108,18 @@ expect(ruleDJ17.status == 0 && ruleDJ17.stdout.contains("withBasaltForwardProbe"
 let ruleDJ18 = try runCLI(["rules", "--id", "DJ-18", "--json"])
 expect(ruleDJ18.status == 0 && ruleDJ18.stdout.contains("Conv2d"), "rules filter DJ-18")
 let checklistCR = try runCLI(["checklist", "--stage", "all", "--json"])
+let items = (try? JSONSerialization.jsonObject(with: Data(checklistCR.stdout.utf8)) as? [[String: String]]) ?? []
+let itemIDs = items.compactMap { $0["id"] }
+expect(items.count == Set(itemIDs).count, "checklist IDs are unique")
+for rule in rulesDecoded.suffix(7) {
+    let id = (rule["id"] as? String) ?? ""
+    let declared = (rule["checkStages"] as? [String]) ?? []
+    let related = items.filter { $0["ruleId"] == id }
+    let stagesFound = related.compactMap { $0["stage"] }.sorted()
+    let linked = related.allSatisfy { $0["command"]?.hasSuffix("--id \(id)") == true }
+    expect(declared.contains("code-review") && declared.contains("test-methods") && stagesFound == declared.sorted() && linked,
+           "\(id) has entries and commands for each declared stage")
+}
 expect(
     checklistCR.status == 0
         && checklistCR.stdout.contains("#617")
@@ -364,6 +389,61 @@ with open("/tmp/serve.log", "wb") as log:
     server.terminate()
     server.wait()
 """.write(to: cleanPyScript, atomically: true, encoding: .utf8)
+
+let unsafeCache = sourcesDir.appending(path: "BatchKVCache.swift")
+let unsafeShim = sourcesDir.appending(path: "BasaltMLAShim.swift")
+let unsafeFWEM = sourcesDir.appending(path: "FWEMSchedule.swift")
+let safeCache = sourcesDir.appending(path: "BatchRestoredKVCache.swift")
+let safeFWEM = sourcesDir.appending(path: "FWEMSession.swift")
+try """
+    let child = Foundation.Process( )
+    let bad = MLX.quantized(w, mode: .nvfp4)
+    let possible = MLX.quantized(w, mode: mode)
+    let mixed = MLX.quantized(x, mode: .nvfp4) + MLX.quantized(y, mode: .affine)
+    let nested = MLX.quantized(MLX.quantized(x, mode: .nvfp4), mode: .mxfp4)
+    let rows = positionEmbedding.weight.dim(0) + positionEmbedding.weight.dim(1)
+    let first = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+    let safe = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    let guardFD = Darwin.open(path, O_RDONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o644)
+    guard var keys, var values else { fatalError("empty") }
+    set { preconditionFailure("unsupported") }
+    func copy() -> any KVCache { fatalError("unsupported") }
+    if mode == "dev" { let config = try! ServerConfig() }
+    let regex = try! NSRegularExpression(pattern: text)
+    let layer = module as! Raon1GlobalScaledLinear
+    if files.fileExists(atPath: destination.path) { try files.removeItem(at: destination) }
+    try files.copyItem(at: source.resolvingSymlinksInPath(), to: destination)
+    """.write(to: unsafeCache, atomically: true, encoding: .utf8)
+try #"fatalError("unexpected projection")"#.write(to: unsafeShim, atomically: true, encoding: .utf8)
+try #"let principal = normalized(input.budgetKey) ?? "anonymous""#.write(to: unsafeFWEM, atomically: true, encoding: .utf8)
+try """
+    let guardFD = open(path, O_RDONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o644)
+    let active = identity.matchesLiveProcess()
+    let selected = Mode.nvfp4
+    let diagnosticText = "MLX.quantized(w, mode: .nvfp4) or positionEmbedding.weight.dtype"
+    let (a, b, c) = MLX.quantized(w, groupSize: size, bits: bits, mode: .affine)
+    let f = MLX.quantized(w, mode: .mxfp4)
+    let e = MLX.quantized(w, mode: .mxfp8)
+    let table = positionEmbedding(MLXArray(Int32(0) ..< Int32(positionEmbedding.weight.dim(0))))
+    let diagnostic = "fatalError(try! ServerConfig("
+    set { restore(newValue) }
+    func copy() -> any KVCache { clone() }
+    let config = try ServerConfig()
+    let regex = try? NSRegularExpression(pattern: text)
+    let layer = module as? Raon1GlobalScaledLinear
+    defer { try? files.removeItem(at: staging) }
+    try files.copyItem(at: source, to: staging)
+    try files.removeItem(at: unused)
+    try files.copyItem(at: source.resolvingSymlinksInPath(), to: destination)
+    """.write(to: safeCache, atomically: true, encoding: .utf8)
+try "guard let principal = normalized(input.budgetKey) else { return nil }".write(to: safeFWEM, atomically: true, encoding: .utf8)
+let regressions = try runCLI(["scan", "--json", "--files", unsafeCache.path, unsafeShim.path, unsafeFWEM.path], in: tempRoot.path)
+let hits = (try? JSONSerialization.jsonObject(with: Data(regressions.stdout.utf8)) as? [[String: Any]]) ?? []
+let detectedIDs = hits.compactMap { $0["ruleId"] as? String }.sorted()
+expect(regressions.status == 1 && detectedIDs == Array(repeating: "DJ-1", count: 5) + ["DJ-14", "DJ-16", "DJ-16", "DJ-25", "DJ-25", "DJ-25", "DJ-26", "DJ-26", "DJ-26", "DJ-26", "DJ-27", "DJ-28"],
+       "precise findings for cache stubs, forced dispatch, destructive publication and anonymous persistence", regressions.stdout)
+let safeScan = try runCLI(["scan", "--files", safeCache.path, safeFWEM.path], in: tempRoot.path)
+expect(safeScan.status == 0, "safe cache, error handling, independent cleanup and scoped persistence", safeScan.stdout)
 
 let badScan = try runCLI(["scan", "--files", badAdapter.path, badTest.path, badSwiftScript.path, badPyScript.path, "--json"], in: tempRoot.path)
 expect(

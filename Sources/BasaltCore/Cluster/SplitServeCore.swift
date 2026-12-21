@@ -49,7 +49,7 @@ public struct SessionHandoverFingerprint: Codable, Sendable, Equatable {
 
     public static func sampleFileDigest(at url: URL) throws -> String {
         let file = try PosixIO.openRegularReadOnly(path: url.path, allowSymlinks: true)
-        defer { file.close() }
+        defer { withExtendedLifetime(file) {} }
         let before = try file.stat()
         let size = before.st_size
         let sampleSize = 1_048_576

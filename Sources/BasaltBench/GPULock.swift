@@ -72,7 +72,7 @@ public enum GPULock {
         guard let guardDescriptor = try? PosixIO.openLockFile(path: path + ".reclaim") else {
             return .busy(owner: currentOwner(path))
         }
-        defer { guardDescriptor.close() }
+        defer { withExtendedLifetime(guardDescriptor) {} }
         guard flock(guardDescriptor.rawValue, LOCK_EX | LOCK_NB) == 0 else { return .busy(owner: currentOwner(path)) }
         if isRegularFile(path) {
             guard removeFreeFile(path) else { return .busy(owner: legacyOwner(path)) }
@@ -122,7 +122,7 @@ public enum GPULock {
 
     static func removeFreeFile(_ path: String) -> Bool {
         guard let file = try? PosixIO.openRegularReadOnly(path: path) else { return false }
-        defer { file.close() }
+        defer { withExtendedLifetime(file) {} }
         let descriptor = file.rawValue
         guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else { return false }
         var opened = stat(), named = stat()

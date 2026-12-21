@@ -24,7 +24,7 @@ package enum ModelOptAutoImport {
         let snapshots = try UniversalModelConverter.cacheSnapshotDirectory(for: outputId, cacheRoot: cacheRoot).deletingLastPathComponent()
         try FileManager.default.createDirectory(at: snapshots, withIntermediateDirectories: true)
         let lock = try await exclusiveLock(snapshots.deletingLastPathComponent().appending(component: ".import.lock"))
-        defer { lock.close() }
+        defer { withExtendedLifetime(lock) {} }
         if let pack = ModelCache.importedPack(for: repoId, source: source, root: cacheRoot) { return pack }
         return try await importPack(source: source, outputId: outputId, snapshots: snapshots, cacheRoot: cacheRoot, onProgress: onProgress)
     }
