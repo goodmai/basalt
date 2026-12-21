@@ -144,6 +144,43 @@ class HNetRatioLossAndConverterTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             hnet.build_basalt_hnet_config({"stages": 2**40, "num_heads": 4})
 
+    def test_null_intermediate_and_scalar_fallbacks(self) -> None:
+        build = hnet.build_basalt_hnet_config
+        cfg = build({
+            "d_model": [128, 256], "d_intermediate": None, "d_conv": None, "ssm_cfg": {"d_conv": 8},
+            "tie_word_embeddings": None, "tie_embeddings": True,
+        })
+        self.assertEqual(cfg["d_intermediate"], [256, 512])
+        self.assertEqual(cfg["d_conv"], 8)
+        self.assertIs(cfg["tie_word_embeddings"], True)
+        self.assertEqual(build({"ssm_cfg": {"d_conv": None}, "tie_embeddings": None}), build({}))
+        for invalid in (0, 4096, "45", {1: 1, 2: 2}, [], [True, 16], [1.5, 16]):
+            with self.subTest(value=invalid), self.assertRaises(ValueError):
+                build({"d_intermediate": invalid})
+
+    def test_swift_default_geometry_and_explicit_width_types(self) -> None:
+        build = hnet.build_basalt_hnet_config
+        self.assertEqual(build({})["arch_layout"], ["m4", "T12", "m4"])
+        cfg = build({"stages": 2, "d_model": None, "arch_layout": None})
+        self.assertEqual(cfg["d_model"], [512, 1024, 1536])
+        self.assertEqual(cfg["arch_layout"], ["m4", "m4", "T12", "m4", "m4"])
+        self.assertEqual(build({"stages": None})["stages"], 1)
+        for invalid in (0, "64", [True, 128], [64.5, 128], [2**32, 128], {"128": 0, "256": 0}):
+            with self.subTest(value=invalid), self.assertRaises(ValueError):
+                build({"d_model": invalid})
+
+    def test_optional_numbers_and_flags_keep_defaults_but_do_not_coerce(self) -> None:
+        build = hnet.build_basalt_hnet_config
+        fields = ("target_ratios", "vocab_size", "is_byte_level", "modality", "rms_norm_eps", "rope_theta", "ratio_loss_weight")
+        self.assertEqual(build(dict.fromkeys(fields)), build({}))
+        for invalid in (
+            {"target_ratios": 4}, {"target_ratios": ["4"]}, {"target_ratios": [True]},
+            {"is_byte_level": "false"}, {"vocab_size": 256.75}, {"modality": False},
+            {"rms_norm_eps": 0}, {"rope_theta": float("inf")}, {"ratio_loss_weight": True},
+        ):
+            with self.subTest(value=invalid), self.assertRaises(ValueError):
+                build(invalid)
+
     def test_build_basalt_config_nested_arch_layout(self) -> None:
         raw_1 = {
             "d_model": [1024, 1536],
