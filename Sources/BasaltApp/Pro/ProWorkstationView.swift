@@ -108,7 +108,7 @@ public struct ProWorkstationView: View {
         case .weightSurgery:
             WeightSurgerySectionView(store: store)
         case .rawCompose:
-            RawComposeIDESectionView(store: store)
+            RawComposeEditorSectionView(store: store)
         case .auditCenter:
             AuditCenterSectionView(store: store)
         }
@@ -294,7 +294,7 @@ struct WeightSurgerySectionView: View {
     }
 }
 
-struct RawComposeIDESectionView: View {
+struct RawComposeEditorSectionView: View {
     let store: Store<ProWorkstationState, ProWorkstationAction, ProWorkstationEffect>
 
     var body: some View {

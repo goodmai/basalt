@@ -188,7 +188,7 @@ public struct ComposeLineDiffSummary: Sendable, Equatable {
     }
 }
 
-public struct RawComposeIDEState: Sendable, Equatable {
+public struct RawComposeEditorState: Sendable, Equatable {
     public static let defaultTemplate = "version: 1\nserver:\n  port: 8080\nmodels:\n  - id: default\n"
 
     public var buffer: String
@@ -196,7 +196,7 @@ public struct RawComposeIDEState: Sendable, Equatable {
     public var profilePath: String
     public var modelName: String
 
-    public init(buffer: String = RawComposeIDEState.defaultTemplate, profilePath: String = "compose.yaml", modelName: String = "") {
+    public init(buffer: String = RawComposeEditorState.defaultTemplate, profilePath: String = "compose.yaml", modelName: String = "") {
         (self.buffer, self.lastAppliedSnapshot, self.profilePath, self.modelName) = (buffer, buffer, profilePath, modelName)
     }
 
@@ -240,7 +240,7 @@ public struct RawComposeIDEState: Sendable, Equatable {
     }
 }
 
-extension RawComposeIDEState {
+extension RawComposeEditorState {
     private struct LineScan {
         let unclosedQuote: Bool
         let code: Substring

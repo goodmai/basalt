@@ -22,7 +22,7 @@ public struct ProWorkstationState: Sendable, Equatable {
     public var selectedSection: ProWorkstationSection
     public var ledger: SurgeryOverlayLedger
     public var draft: SurgeryDraft
-    public var compose: RawComposeIDEState
+    public var compose: RawComposeEditorState
     public var auditRecords: [AuditMethodRecord]
     public var auditFilter: AuditCenterFilter
     public var gateThresholdKL: Double
@@ -43,7 +43,7 @@ public struct ProWorkstationState: Sendable, Equatable {
         selectedSection: ProWorkstationSection = .weightSurgery,
         ledger: SurgeryOverlayLedger = SurgeryOverlayLedger(),
         draft: SurgeryDraft = SurgeryDraft(),
-        compose: RawComposeIDEState = RawComposeIDEState(),
+        compose: RawComposeEditorState = RawComposeEditorState(),
         auditRecords: [AuditMethodRecord] = AuditMethodCatalog.all
     ) {
         self.mode = mode

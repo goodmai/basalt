@@ -198,7 +198,7 @@ struct ProWorkstation1597Tests {
 }
 
 extension ProWorkstation1597Tests {
-    @Test("RawComposeIDEState flags tabs, unclosed quotes, missing colons, and duplicate top keys")
+    @Test("RawComposeEditorState flags tabs, unclosed quotes, missing colons, and duplicate top keys")
     func composeDiagnostics() {
         let broken = [
             "version: 1",
@@ -210,7 +210,7 @@ extension ProWorkstation1597Tests {
             "İndex: ok # don't flag apostrophe",
             "note_escaped: \"he said \\\"hi\\\"\"",
         ].joined(separator: "\n")
-        let ide = RawComposeIDEState(buffer: broken)
+        let ide = RawComposeEditorState(buffer: broken)
         let codes = Set(ide.diagnostics.map(\.code))
         #expect(codes.contains("unclosed_quote"))
         #expect(codes.contains("missing_colon"))
@@ -220,9 +220,9 @@ extension ProWorkstation1597Tests {
         #expect(!ide.diagnostics.contains { $0.line == 8 })
     }
 
-    @Test("RawComposeIDEState tracks line diffs, gates apply on errors, and escapes CLI/MCP mirrors")
+    @Test("RawComposeEditorState tracks line diffs, gates apply on errors, and escapes CLI/MCP mirrors")
     func composeDiffAndShellEscaping() {
-        var ide = RawComposeIDEState(
+        var ide = RawComposeEditorState(
             buffer: "version: 1\nserver:\n  port: 8080\n",
             profilePath: "/tmp/it's $(id) `uname`;.yaml",
             modelName: "qwen'3"
