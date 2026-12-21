@@ -1,3 +1,4 @@
+import BasaltCore
 import MLX
 import MLXLMCommon
 
@@ -10,6 +11,7 @@ final class BatchRotatingKVCache: KVCache {
     private(set) var wrapped = false
     let window: Int
     let step = 256
+    private static let maximumInitialPosition = Int(Int32.max) - GenerationRequest.maximumTokens
 
     init(window: Int) {
         self.window = min(max(1, window), Int(Int32.max))
@@ -17,6 +19,7 @@ final class BatchRotatingKVCache: KVCache {
 
     static func admits(_ layer: KVCache) -> Bool {
         type(of: layer) == RotatingKVCache.self && layer.metaState.first == "0"
+            && (0 ... maximumInitialPosition).contains(layer.offset)
     }
 
     var offset: Int { positions.max() ?? 0 }
@@ -52,8 +55,12 @@ final class BatchRotatingKVCache: KVCache {
 
     func copy() -> any KVCache {
         let copy = BatchRotatingKVCache(window: window)
-        copy.state = state
-        copy.metaState = metaState
+        copy.keys = keys?[.ellipsis, ..<live, 0...]
+        copy.values = values?[.ellipsis, ..<live, 0...]
+        copy.leftPadding = leftPadding
+        copy.positions = positions
+        copy.idx = idx
+        copy.wrapped = wrapped
         return copy
     }
 
@@ -73,7 +80,7 @@ final class BatchRotatingKVCache: KVCache {
         else { return }
         let absolute = metadata.suffix(snapshot.rows).compactMap(Int.init)
         guard absolute.count == snapshot.rows, zip(absolute, padding).allSatisfy({
-            $0 >= length - $1 && $0 < Int(Int32.max)
+            $0 >= length - $1 && $0 <= Self.maximumInitialPosition
         }) else { return }
         keys = snapshot.tensors.first
         values = snapshot.tensors.last
@@ -214,11 +221,11 @@ final class BatchRotatingKVCache: KVCache {
 
 extension BatchRotatingKVCache {
     func makeMultiTokenMask(n: Int, windowSize: Int?) -> MLXFast.ScaledDotProductAttentionMaskMode {
-        let actualWindow = max(1, windowSize ?? window)
         let currentLive = live
         let kept = min(max(0, window - 1), currentLive)
         let trimSize = max(0, currentLive - kept)
         let totalKeys = kept + n
+        let actualWindow = min(totalKeys, max(1, windowSize ?? window))
         let padding = leftPadding.isEmpty ? [0] : leftPadding.map { max($0 - trimSize, 0) }
         let qPos = MLXArray(Int32(kept) ..< Int32(kept + n)).reshaped(1, 1, n, 1)
         let kPos = MLXArray(Int32(0) ..< Int32(totalKeys)).reshaped(1, 1, 1, totalKeys)

@@ -1,3 +1,4 @@
+import BasaltCore
 import MLX
 import MLXLMCommon
 import Testing
@@ -241,6 +242,38 @@ extension BatchCacheSnapshotTests {
         unsupported.state = source.state
         unsupported.metaState = ["256", "3", "32", "4", "nvfp4", "0", "0"]
         #expect(unsupported.offset == 0 && unsupported.state.isEmpty)
+    }
+
+    @Test func rotatedPositionsReserveOneRequestOfRoPEHeadroom() throws {
+        let ring = BatchRotatingKVCache(window: 1)
+        let token = data(1, rows: 2)
+        _ = ring.update(keys: token, values: token)
+        let cutoff = Int(Int32.max) - GenerationRequest.maximumTokens
+        var metadata = ring.metaState
+        for invalid in [cutoff + 1, Int(Int32.max) - 1, Int.max] {
+            metadata[7] = String(invalid)
+            ring.state = [token, token]
+            ring.metaState = metadata
+            #expect(ring.positions == [1, 1])
+        }
+        metadata[7] = String(cutoff)
+        ring.metaState = metadata
+        ring.state = [token, token]
+        try #require(ring.positions == [cutoff, 1])
+        _ = ring.update(keys: token, values: token)
+        let fork = try #require(ring.copy() as? BatchRotatingKVCache)
+        try check(fork, against: ring)
+        guard case .batch(let offsets) = fork.ropeOffset else {
+            Issue.record("Expected independent RoPE positions")
+            return
+        }
+        #expect(offsets.asArray(Int32.self) == [Int32(cutoff + 1), 2])
+        guard case .array(let wide) = fork.makeMask(n: 2, windowSize: .max, returnArray: true),
+              case .array(let exact) = fork.makeMask(n: 2, windowSize: 2, returnArray: true) else {
+            Issue.record("Expected materialized masks")
+            return
+        }
+        #expect(arrayEqual(wide, exact).item(Bool.self))
     }
 
     @Test func emptyRotatingStepReturnsOnlyTheLivePrefix() {
