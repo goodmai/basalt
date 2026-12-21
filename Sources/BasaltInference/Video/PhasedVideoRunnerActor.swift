@@ -49,6 +49,7 @@ public actor PhasedVideoRunnerActor: VideoSynthesizer {
     private var residentDiT: CausalVideoDiTModule?
     private var residentVAE: Causal3DVAEDecoder?
     public private(set) var recordedPhaseEvents: [VideoPhaseLifecycleEvent] = []
+    public private(set) var lastWan22SNRSchedule: Wan22SNRSchedulePlan?
 
     public nonisolated var discoveredComponentSummary: [String: [String]] {
         componentLayout?.componentSummary ?? [:]
@@ -72,6 +73,7 @@ public actor PhasedVideoRunnerActor: VideoSynthesizer {
         residentTextEncoder = nil
         residentDiT = nil
         residentVAE = nil
+        lastWan22SNRSchedule = nil
         Memory.clearCache()
     }
 
@@ -91,7 +93,9 @@ public actor PhasedVideoRunnerActor: VideoSynthesizer {
         defer { if !handedOff { isGenerating = false } }
         let sessionEpoch = epoch
         let plan = await resolveExecutionPlan(for: request)
+        try checkEpoch(sessionEpoch)
         recordedPhaseEvents.removeAll(keepingCapacity: true)
+        lastWan22SNRSchedule = try? planWan22SNRSchedule(steps: request.steps)
         handedOff = true
         return AsyncThrowingStream { continuation in
             let task = Task {

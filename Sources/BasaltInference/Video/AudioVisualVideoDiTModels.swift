@@ -16,6 +16,32 @@ public struct VideoDiTConfiguration: Codable, Sendable {
     public var audioChannels: Int
     public var numExperts: Int
     public var numExpertsPerTok: Int
+    public var snrBoundaryTimestep: Float?
+
+    public var resolvedSNRBoundaryTimestep: Float {
+        snrBoundaryTimestep ?? Wan22SNRScheduleConfig.defaultBoundaryTimestep
+    }
+
+    public init(
+        modelType: String = "wan_2_2",
+        hiddenSize: Int = 64,
+        numHiddenLayers: Int = 2,
+        numAttentionHeads: Int = 4,
+        videoChannels: Int = 8,
+        snrBoundaryTimestep: Float? = nil
+    ) {
+        self.modelType = modelType
+        self.vocabSize = 256
+        self.hiddenSize = hiddenSize
+        self.numHiddenLayers = numHiddenLayers
+        self.numAttentionHeads = numAttentionHeads
+        self.intermediateSize = hiddenSize * 2
+        self.videoChannels = videoChannels
+        self.audioChannels = 8
+        self.numExperts = 2
+        self.numExpertsPerTok = 1
+        self.snrBoundaryTimestep = snrBoundaryTimestep
+    }
 
     enum CodingKeys: String, CodingKey {
         case modelType = "model_type"
@@ -37,6 +63,8 @@ public struct VideoDiTConfiguration: Codable, Sendable {
         case numExperts = "num_experts"
         case numExpertsPerTok = "num_experts_per_tok"
         case topK = "top_k"
+        case snrBoundaryTimestep = "snr_boundary_timestep"
+        case boundaryRatio = "boundary_ratio"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -70,6 +98,16 @@ public struct VideoDiTConfiguration: Codable, Sendable {
         self.numExpertsPerTok = try c.decodeIfPresent(Int.self, forKey: .numExpertsPerTok)
             ?? c.decodeIfPresent(Int.self, forKey: .topK)
             ?? 2
+        self.snrBoundaryTimestep = try Self.decodeSNRBoundary(from: c)
+    }
+
+    private static func decodeSNRBoundary(
+        from c: KeyedDecodingContainer<CodingKeys>
+    ) throws -> Float? {
+        if let explicit = try c.decodeIfPresent(Float.self, forKey: .snrBoundaryTimestep) {
+            return explicit
+        }
+        return try c.decodeIfPresent(Float.self, forKey: .boundaryRatio)
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -84,6 +122,7 @@ public struct VideoDiTConfiguration: Codable, Sendable {
         try c.encode(audioChannels, forKey: .audioChannels)
         try c.encode(numExperts, forKey: .numExperts)
         try c.encode(numExpertsPerTok, forKey: .numExpertsPerTok)
+        try c.encodeIfPresent(snrBoundaryTimestep, forKey: .snrBoundaryTimestep)
     }
 }
 
