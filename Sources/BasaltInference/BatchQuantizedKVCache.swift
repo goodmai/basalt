@@ -78,29 +78,13 @@ final class BatchQuantizedKVCache: QuantizedKVCacheProtocol {
         offset = snapshot.length
     }
 
-    private var validPacking: Bool {
-        switch mode {
-        case .affine: KVCacheGeometry.supportedQuantizedGroupSizes.contains(groupSize) && [1, 2, 3, 4, 5, 6, 8].contains(bits)
-        case .mxfp4: groupSize == 32 && bits == 4
-        case .mxfp8: groupSize == 32 && bits == 8
-        case .nvfp4: groupSize == 16 && bits == 4
-        @unknown default: false
-        }
-    }
-
     private func unpack(_ tensors: [MLXArray], at index: Int) -> QuantizedTuple? {
         let packed = tensors[index]
         let scales = tensors[index + 1]
-        guard packed.dtype == .uint32, validPacking,
-              packed.dim(3) * 32 == scales.dim(3) * groupSize * bits else { return nil }
-        if mode == .affine {
-            let biases = tensors[index + 2]
-            guard scales.dtype.isFloatingPoint, biases.dtype == scales.dtype,
-                  biases.shape == scales.shape else { return nil }
-            return (packed, scales, biases)
-        }
-        guard scales.dtype == .uint8 else { return nil }
-        return (packed, scales, nil)
+        let biases = mode == .affine ? tensors[index + 2] : nil
+        let layout = PackedLinearLayout(groupSize: groupSize, bits: bits, mode: mode)
+        guard layout.logicalShape(packed, scales: scales, biases: biases) != nil else { return nil }
+        return (packed, scales, biases)
     }
 
     func makeMask(n: Int, windowSize: Int?, returnArray: Bool) -> MLXFast.ScaledDotProductAttentionMaskMode {

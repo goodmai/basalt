@@ -223,7 +223,8 @@ package final class GigaChat35MLAAttention: Module {
 
     private func checkedProjections() -> BasaltMLAProjections {
         let current = projections
-        if let kvBProj, validatedKvBProj === kvBProj { return current }
+        guard let kvBProj else { return current }
+        if validatedKvBProj === kvBProj { return current }
         do { try current.validate(mla, context: "gigachat3_5") } catch { preconditionFailure("\(error)") }
         validatedKvBProj = kvBProj
         return current
@@ -488,6 +489,12 @@ public final class GigaChat35OmniModel: Module, LLMModel, VLMModel, KVCacheDimen
 }
 
 extension GigaChat35OmniModel {
+    public func prepare() throws {
+        for layer in languageModel.model.layers {
+            try layer.selfAttn?.validateProjections(context: "gigachat3_5")
+        }
+    }
+
     public convenience init(configurationData data: Data) throws {
         self.init(try JSONDecoder.json5().decode(GigaChat35OmniConfiguration.self, from: data).validated())
     }

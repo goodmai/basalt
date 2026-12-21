@@ -210,7 +210,8 @@ package final class GigaChat4MLAAttention: Module {
 
     private func checkedProjections() -> BasaltMLAProjections {
         let current = projections
-        if let kvBProj, validatedKvBProj === kvBProj { return current }
+        guard let kvBProj else { return current }
+        if validatedKvBProj === kvBProj { return current }
         do {
             try current.validate(mla, context: "gigachat4")
         } catch {

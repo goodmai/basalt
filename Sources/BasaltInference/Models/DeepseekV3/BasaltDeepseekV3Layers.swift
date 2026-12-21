@@ -183,13 +183,14 @@ final class BasaltDeepseekV3Attention: Module {
 
     func checkedProjections() -> BasaltMLAProjections {
         let proj = projections
-        if let kvBProj, validatedKvBProj?.kvB === kvBProj { return proj }
+        guard let kvBProj else { return proj }
+        if validatedKvBProj?.kvB === kvBProj { return proj }
         do {
             try proj.validate(mla, context: "deepseek_v3")
         } catch {
             preconditionFailure("\(error)")
         }
-        validatedKvBProj = kvBProj.map(BasaltValidatedKvBProjection.init)
+        validatedKvBProj = BasaltValidatedKvBProjection(kvBProj)
         return proj
     }
 

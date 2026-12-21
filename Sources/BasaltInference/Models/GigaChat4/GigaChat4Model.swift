@@ -221,9 +221,7 @@ public final class GigaChat4Model: Module, LLMModel, KVCacheDimensionProvider, B
 
     public func prepare() throws {
         for layer in model.layers {
-            if let selfAttn = layer.selfAttn {
-                try selfAttn.projections.validate(selfAttn.mla, context: "gigachat4")
-            }
+            try layer.selfAttn?.validateProjections(context: "gigachat4")
         }
     }
 

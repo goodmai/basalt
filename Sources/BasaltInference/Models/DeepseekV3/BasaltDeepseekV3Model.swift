@@ -194,7 +194,7 @@ public final class BasaltDeepseekV3Model: Module, LLMModel, KVCacheDimensionProv
 
     public func prepare() throws {
         for layer in model.layers {
-            try layer.selfAttn.projections.validate(args.mla, context: "deepseek_v3")
+            try layer.selfAttn.validateProjections(context: "deepseek_v3")
             layer.prepareFusedPacks()
         }
     }

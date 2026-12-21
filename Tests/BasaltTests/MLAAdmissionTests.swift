@@ -73,3 +73,59 @@ struct MLAAdmissionTests {
         }
     }
 }
+
+extension MLAAdmissionTests {
+    @Test func malformedDimensionsAreRejectedBeforeAxisAccess() {
+        let scalar = BasaltMLAProjections.combined(Linear(weight: MLXArray(Float(0))))
+        #expect(throws: ModelFactoryError.self) { try scalar.validate(config, context: "rank") }
+        let huge = [
+            BasaltMLAConfig(heads: .max, kvLoraRank: 32, qkNopeHeadDim: 64, qkRopeHeadDim: 8, vHeadDim: 16, ropeScaling: nil),
+            BasaltMLAConfig(heads: 2, kvLoraRank: .max, qkNopeHeadDim: .max, qkRopeHeadDim: 8, vHeadDim: 16, ropeScaling: nil),
+            BasaltMLAConfig(heads: 2, kvLoraRank: 32, qkNopeHeadDim: 64, qkRopeHeadDim: 8, vHeadDim: .max, ropeScaling: nil),
+            BasaltMLAConfig(heads: 1 << 29, kvLoraRank: 32, qkNopeHeadDim: 8, qkRopeHeadDim: 8, vHeadDim: 8, ropeScaling: nil)
+        ]
+        for invalid in huge {
+            #expect(throws: ModelFactoryError.self) { try scalar.validate(invalid, context: "axis") }
+        }
+        let q = BasaltMultiLinear(inputDims: 64, outputDims: 32, numHeads: 2)
+        #expect(q.toQuantized(groupSize: 0, bits: 4, mode: .affine) === q)
+    }
+
+    @Test func packedCombinedChecksGroupScaleAndBiasLayout() throws {
+        let weight = MLXArray.zeros([160, 4], dtype: .uint32)
+        let scales = MLXArray.ones([160, 1])
+        let byteScales = scales.asType(.uint8)
+        func combined(
+            _ scale: MLXArray, _ bias: MLXArray?, group: Int = 32, mode: QuantizationMode = .affine
+        ) -> BasaltMLAProjections {
+            .combined(QuantizedLinear(
+                weight: weight, scales: scale, biases: bias, groupSize: group, bits: 4, mode: mode))
+        }
+        try combined(scales, scales).validate(config, context: "affine")
+        try combined(byteScales, nil, mode: .mxfp4).validate(config, context: "mxfp4")
+        try combined(.ones([160, 2], dtype: .uint8), nil, group: 16, mode: .nvfp4).validate(config, context: "nvfp4")
+        let invalid = [
+            combined(scales, nil), combined(byteScales, byteScales), combined(scales, scales, group: 0),
+            combined(scales, .zeros([160, 2])), combined(scales, scales.asType(.float16)),
+            combined(scales, nil, mode: .mxfp4), combined(byteScales, scales, mode: .mxfp4),
+            combined(byteScales, nil, mode: .mxfp8), combined(byteScales, nil, mode: .nvfp4),
+            combined(.ones([159, 1]), .zeros([159, 1])), combined(scales, scales, group: 64)
+        ]
+        for projection in invalid {
+            #expect(throws: ModelFactoryError.self) { try projection.validate(config, context: "packed") }
+        }
+    }
+
+    @Test func packedPerHeadChecksActualWeightAndScaleRanks() throws {
+        let q = BasaltQuantizedMultiLinear(
+            weight: .zeros([2, 32, 8], dtype: .uint32), scales: .ones([2, 32, 2], dtype: .uint8),
+            biases: nil, groupSize: 32, bits: 4, mode: .mxfp4)
+        let out = BasaltQuantizedMultiLinear(
+            weight: .zeros([2, 16, 8], dtype: .uint32), scales: .ones([2, 16, 1], dtype: .uint8),
+            biases: nil, groupSize: 32, bits: 8, mode: .mxfp8)
+        let pair = BasaltMLAProjections.perHead(embedQ: q, unembedOut: out)
+        try pair.validate(config, context: "packed-heads")
+        out.update(parameters: ModuleParameters.unflattened([("scales", MLXArray.zeros([32, 1], dtype: .uint8))]))
+        #expect(throws: ModelFactoryError.self) { try pair.validate(config, context: "scales") }
+    }
+}

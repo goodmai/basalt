@@ -105,7 +105,7 @@ public final class KimiK2Model: Module, LLMModel, KVCacheDimensionProvider, LoRA
 
     public func prepare() throws {
         for layer in model.layers {
-            try layer.selfAttn.projections.validate(args.mla, context: "kimi_k2")
+            try layer.selfAttn.validateProjections(context: "kimi_k2")
             layer.prepareFusedPacks()
         }
     }
