@@ -226,11 +226,13 @@ public struct ScoreSDEPredictorCorrector: Sendable {
         let noiseNorm = Double(sample.size).squareRoot()
         let ratio = (Double(snr) * noiseNorm) / scoreNorm
         let stepSize = 2.0 * Double(alpha) * ratio * ratio
-        guard stepSize.isFinite else {
+        let stepF32 = Float(stepSize)
+        let noiseScaleF32 = Float((2.0 * stepSize).squareRoot())
+        guard stepF32.isFinite, noiseScaleF32.isFinite else {
             return sample
         }
         let z = (noise ?? MLXRandom.normal(sample.shape, dtype: .float32)).asType(.float32)
-        let updated = x + Float(stepSize) * s + Float((2.0 * stepSize).squareRoot()) * z
+        let updated = x + stepF32 * s + noiseScaleF32 * z
         return updated.asType(outDType)
     }
 }

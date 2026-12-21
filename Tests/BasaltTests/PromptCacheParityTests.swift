@@ -69,20 +69,28 @@ enum PromptCacheParityProbe {
     }
 
     static func maxKVDelta(_ lhs: [KVCache], _ rhs: [KVCache], prefixLength: Int) -> Float {
+        guard lhs.count == rhs.count else { return .infinity }
         var worst: Float = 0
         for (a, b) in zip(lhs, rhs) {
             let (sa, sb) = (a.innerState(), b.innerState())
-            guard sa.count == sb.count else { continue }
-            for (ta, tb) in zip(sa, sb) where ta.ndim == tb.ndim {
+            guard sa.count == sb.count else { return .infinity }
+            for (ta, tb) in zip(sa, sb) {
+                guard ta.ndim == tb.ndim else { return .infinity }
                 let delta: Float
-                if ta.ndim == 4 && ta.dim(2) >= prefixLength && tb.dim(2) >= prefixLength {
+                if ta.ndim == 4
+                    && ta.dim(0) == tb.dim(0)
+                    && ta.dim(1) == tb.dim(1)
+                    && ta.dim(3) == tb.dim(3)
+                    && ta.dim(2) >= prefixLength
+                    && tb.dim(2) >= prefixLength
+                {
                     delta = BatchProbe.maxAbs(
                         ta[.ellipsis, ..<prefixLength, 0...].asType(.float32),
                         tb[.ellipsis, ..<prefixLength, 0...].asType(.float32))
                 } else if ta.shape == tb.shape {
                     delta = BatchProbe.maxAbs(ta.asType(.float32), tb.asType(.float32))
                 } else {
-                    continue
+                    return .infinity
                 }
                 worst = Swift.max(worst, delta)
             }

@@ -131,29 +131,18 @@ public enum LinearAttentionCore: Sendable {
 
 extension LinearAttentionCore {
     private struct DeterministicGaussianRNG {
-        private static let gamma: UInt64 = 0x9E37_79B9_7F4A_7C15
-        private static let mix1: UInt64 = 0xBF58_476D_1CE4_E5B9
-        private static let mix2: UInt64 = 0x94D0_49BB_1331_11EB
         private static let invTwoPow53: Double = 1.0 / Double(UInt64(1) << 53)
 
-        private var state: UInt64
+        private var generator: SplitMix64
         private var spare: Double?
 
         init(seed: UInt64) {
-            self.state = seed
+            self.generator = SplitMix64(seed: seed)
             self.spare = nil
         }
 
-        mutating func nextUInt64() -> UInt64 {
-            state &+= Self.gamma
-            var z = state
-            z = (z ^ (z >> 30)) &* Self.mix1
-            z = (z ^ (z >> 27)) &* Self.mix2
-            return z ^ (z >> 31)
-        }
-
         mutating func nextUniform() -> Double {
-            (Double(nextUInt64() >> 11) + 0.5) * Self.invTwoPow53
+            (Double(generator.next() >> 11) + 0.5) * Self.invTwoPow53
         }
 
         mutating func nextGaussian() -> Double {
