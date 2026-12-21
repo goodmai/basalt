@@ -18,10 +18,32 @@ struct WeightHandleSnapshot: Equatable {
     }
 }
 
-final class ClusteredDraftHeadLinear: Linear, BasaltUntracedModuleMarker {
-    let clusteredHead: ClusteredOutputHead
+final class ClusteredArgMaxBox {
+    var token: MLXArray?
+    var directHits: Int = 0
+}
 
-    init(_ clusteredHead: ClusteredOutputHead) {
+private struct ClusteredDirectArgMaxSampler: LogitSampler {
+    let box: ClusteredArgMaxBox
+    private let fallback = ArgMaxSampler()
+
+    func sample(logits: MLXArray) -> MLXArray {
+        if let token = box.token {
+            box.token = nil
+            box.directHits += 1
+            return token
+        }
+        return fallback.sample(logits: logits)
+    }
+}
+
+final class ClusteredDraftHeadLinear: Linear, BasaltUntracedModuleMarker {
+    let original: Linear?
+    let clusteredHead: ClusteredOutputHead
+    var directArgMaxBox: ClusteredArgMaxBox?
+
+    init(_ clusteredHead: ClusteredOutputHead, original: Linear? = nil) {
+        self.original = original
         self.clusteredHead = clusteredHead
         super.init(weight: clusteredHead.weight.weight, bias: nil)
         freeze()
@@ -33,13 +55,18 @@ final class ClusteredDraftHeadLinear: Linear, BasaltUntracedModuleMarker {
     }
 
     override func callAsFunction(_ x: MLXArray) -> MLXArray {
-        clusteredHead.sparseLogits(x, dtype: x.dtype)
+        if let box = directArgMaxBox, x.ndim == 3, x.dim(0) == 1, x.dim(1) == 1 {
+            box.token = clusteredHead.argMax(x)
+            return MLXArray.zeros([1, 1, 1], dtype: x.dtype)
+        }
+        return clusteredHead.sparseLogits(x, dtype: x.dtype)
     }
 }
 
 final class ClusteredDraftEmbedding: Embedding, BasaltUntracedModuleMarker {
-    private let original: Embedding
+    let original: Embedding
     let clusteredHead: ClusteredOutputHead
+    var directArgMaxBox: ClusteredArgMaxBox?
 
     init(wrapping original: Embedding, clusteredHead: ClusteredOutputHead) {
         self.original = original
@@ -58,7 +85,11 @@ final class ClusteredDraftEmbedding: Embedding, BasaltUntracedModuleMarker {
     }
 
     override func asLinear(_ x: MLXArray) -> MLXArray {
-        clusteredHead.sparseLogits(x, dtype: x.dtype)
+        if let box = directArgMaxBox, x.ndim == 3, x.dim(0) == 1, x.dim(1) == 1 {
+            box.token = clusteredHead.argMax(x)
+            return MLXArray.zeros([1, 1, 1], dtype: x.dtype)
+        }
+        return clusteredHead.sparseLogits(x, dtype: x.dtype)
     }
 }
 
@@ -70,6 +101,7 @@ struct ResolvedOutputHead {
 
     let owner: Module
     let slot: Slot
+    let pathSegments: [String]
     let weight: ClusteredHeadWeight?
     let handles: WeightHandleSnapshot?
     let typeName: String
@@ -78,6 +110,10 @@ struct ResolvedOutputHead {
     init(owner: Module, slot: Slot, weight: ClusteredHeadWeight?, typeName: String, isTargetHead: Bool = false) {
         self.owner = owner
         self.slot = slot
+        switch slot {
+        case .linear(let path, _), .tiedEmbedding(let path, _):
+            self.pathSegments = path.split(separator: ".").map(String.init)
+        }
         self.weight = weight
         self.handles = weight.map(WeightHandleSnapshot.init)
         self.typeName = typeName
@@ -106,15 +142,14 @@ struct ResolvedOutputHead {
 
     func makeDraftModule(_ head: ClusteredOutputHead) -> Module {
         switch slot {
-        case .linear: ClusteredDraftHeadLinear(head)
+        case .linear(_, let linear): ClusteredDraftHeadLinear(head, original: linear)
         case .tiedEmbedding(_, let embedding): ClusteredDraftEmbedding(wrapping: embedding, clusteredHead: head)
         }
     }
 
     func liveModule() -> Module? {
         var current: NestedItem<String, Module> = .value(owner)
-        for segment in path.split(separator: ".") {
-            let key = String(segment)
+        for key in pathSegments {
             switch current {
             case .value(let module):
                 guard let next = module.children()[key] else { return nil }
@@ -156,15 +191,70 @@ struct ResolvedOutputHead {
         return current
     }
 
+    private func draftHandlesMatch(_ draft: Module) -> Bool {
+        guard let handles,
+              let origLive = liveWeight(of: originalModule),
+              WeightHandleSnapshot(origLive) == handles
+        else { return false }
+        if let linear = draft as? ClusteredDraftHeadLinear {
+            return UInt(bitPattern: linear.weight.ctx.ctx) == handles.weight && linear.bias == nil
+        }
+        if let embedding = draft as? ClusteredDraftEmbedding {
+            return UInt(bitPattern: embedding.weight.ctx.ctx) == handles.weight
+        }
+        return false
+    }
+
+    private func fallbackModuleAfterDraftMutation(_ draft: Module) -> Module {
+        if let origLive = liveWeight(of: originalModule),
+           let handles,
+           WeightHandleSnapshot(origLive) != handles {
+            return originalModule
+        }
+        if let linear = draft as? ClusteredDraftHeadLinear, type(of: originalModule) == Linear.self {
+            return Linear(weight: linear.weight, bias: nil)
+        }
+        if let embedding = draft as? ClusteredDraftEmbedding, type(of: originalModule) == Embedding.self {
+            return Embedding(weight: embedding.weight)
+        }
+        return originalModule
+    }
+
+    private func replaceSlotModule(_ module: Module) {
+        owner.update(modules: ModuleChildren.unflattened([(path, module)]))
+    }
+
+    func withDrafterModule<R>(_ draft: Module, target: (any LanguageModel)? = nil, _ body: () throws -> R) rethrows -> R {
+        if isTargetHead {
+            return try withDraftModule(draft, target: target, body)
+        }
+        guard let current = liveModule() else {
+            return try body()
+        }
+        if current === draft {
+            if draftHandlesMatch(draft) {
+                return try body()
+            }
+            let replacement = fallbackModuleAfterDraftMutation(draft)
+            replaceSlotModule(replacement)
+            owner.invalidateCompiledTraces()
+            return try body()
+        }
+        guard current === originalModule, liveFreshModule(for: target) != nil else {
+            return try body()
+        }
+        replaceSlotModule(draft)
+        owner.invalidateCompiledTraces()
+        return try body()
+    }
+
     func withDraftModule<R>(_ draft: Module, target: (any LanguageModel)? = nil, _ body: () throws -> R) rethrows -> R {
         guard let current = liveFreshModule(for: target) else {
             return try body()
         }
-        owner.update(modules: ModuleChildren.unflattened([(path, draft)]))
-        draft.invalidateCompiledTraces()
+        replaceSlotModule(draft)
         defer {
-            owner.update(modules: ModuleChildren.unflattened([(path, current)]))
-            current.invalidateCompiledTraces()
+            replaceSlotModule(current)
         }
         return try body()
     }
@@ -175,8 +265,14 @@ struct ResolvedOutputHead {
         let headMatch = preferredHeads.compactMap { key in modules.first { $0.0 == key } }.first
             ?? modules.first { $0.0.split(separator: ".").last == "lm_head" }
         if let (path, module) = headMatch {
-            let typeName = String(describing: type(of: module))
             guard let linear = module as? Linear else { return nil }
+            if let draft = linear as? ClusteredDraftHeadLinear {
+                let base = draft.original ?? linear
+                return ResolvedOutputHead(
+                    owner: root, slot: .linear(path: path, module: base),
+                    weight: draft.clusteredHead.weight, typeName: String(describing: type(of: base)), isTargetHead: isTargetHead)
+            }
+            let typeName = String(describing: type(of: linear))
             return ResolvedOutputHead(
                 owner: root, slot: .linear(path: path, module: linear),
                 weight: ClusteredHeadWeight(head: linear, embedding: nil), typeName: typeName, isTargetHead: isTargetHead)
@@ -185,9 +281,11 @@ struct ResolvedOutputHead {
         let tableMatch = preferredTables.compactMap { key in modules.first { $0.0 == key && $0.1 is Embedding } }.first
             ?? modules.first { $0.0.split(separator: ".").last == "embed_tokens" && $0.1 is Embedding }
         guard let (path, module) = tableMatch, let table = module as? Embedding else { return nil }
+        let baseTable = (table as? ClusteredDraftEmbedding)?.original ?? table
+        let weight = (table as? ClusteredDraftEmbedding)?.clusteredHead.weight ?? ClusteredHeadWeight(head: nil, embedding: baseTable)
         return ResolvedOutputHead(
-            owner: root, slot: .tiedEmbedding(path: path, module: table),
-            weight: ClusteredHeadWeight(head: nil, embedding: table), typeName: "tied \(type(of: table))", isTargetHead: isTargetHead)
+            owner: root, slot: .tiedEmbedding(path: path, module: baseTable),
+            weight: weight, typeName: "tied \(type(of: baseTable))", isTargetHead: isTargetHead)
     }
 }
 
@@ -214,25 +312,25 @@ final class ClusteredHeadStatefulMTPDrafter: Module, StatefulMTPDrafterModel {
     func makeState(parameters: GenerateParameters?) -> MTPDrafterState { inner.makeState(parameters: parameters) }
 
     func prepareDrafterState(target: any LanguageModel, input: MTPPrefillInput, state: inout MTPDrafterState, sampler: any LogitSampler) {
-        resolved.withDraftModule(draftModule, target: target) {
+        resolved.withDrafterModule(draftModule, target: target) {
             inner.prepareDrafterState(target: target, input: input, state: &state, sampler: sampler)
         }
     }
 
     func draftBlock(target: any LanguageModel, input: MTPDraftInput, sampler: any LogitSampler) -> MLXArray {
-        resolved.withDraftModule(draftModule, target: target) {
+        resolved.withDrafterModule(draftModule, target: target) {
             inner.draftBlock(target: target, input: input, sampler: sampler)
         }
     }
 
     func draftBlock(target: any LanguageModel, input: MTPDraftInput, state: inout MTPDrafterState, sampler: any LogitSampler) -> MLXArray {
-        resolved.withDraftModule(draftModule, target: target) {
+        resolved.withDrafterModule(draftModule, target: target) {
             inner.draftBlock(target: target, input: input, state: &state, sampler: sampler)
         }
     }
 
     func commitDrafterState(target: any LanguageModel, input: MTPCommitInput, state: inout MTPDrafterState, sampler: any LogitSampler) {
-        resolved.withDraftModule(draftModule, target: target) {
+        resolved.withDrafterModule(draftModule, target: target) {
             inner.commitDrafterState(target: target, input: input, state: &state, sampler: sampler)
         }
     }
@@ -242,6 +340,7 @@ final class ClusteredHeadSharedKVDrafter: Module, MTPDrafterModel {
     let inner: any MTPDrafterModel
     let resolved: ResolvedOutputHead
     let draftModule: Module
+    private(set) var directArgMaxTokenCount: Int = 0
 
     init(_ inner: any MTPDrafterModel, resolved: ResolvedOutputHead, head: ClusteredOutputHead) {
         self.inner = inner
@@ -259,9 +358,43 @@ final class ClusteredHeadSharedKVDrafter: Module, MTPDrafterModel {
     func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] { inner.sanitize(weights: weights) }
 
     func draftBlock(target: any LanguageModel, input: MTPDraftInput, sampler: any LogitSampler) -> MLXArray {
-        resolved.withDraftModule(draftModule, target: target) {
-            inner.draftBlock(target: target, input: input, sampler: sampler)
+        resolved.withDrafterModule(draftModule, target: target) {
+            if let assistant = directArgMaxAssistant(sampler: sampler) {
+                let box = ClusteredArgMaxBox()
+                let directSampler = ClusteredDirectArgMaxSampler(box: box)
+                if let embedding = draftModule as? ClusteredDraftEmbedding {
+                    embedding.directArgMaxBox = box
+                    defer {
+                        embedding.directArgMaxBox = nil
+                        directArgMaxTokenCount += box.directHits
+                    }
+                    return assistant.draftBlock(target: target, input: input, sampler: directSampler)
+                }
+                if let linear = draftModule as? ClusteredDraftHeadLinear {
+                    linear.directArgMaxBox = box
+                    defer {
+                        linear.directArgMaxBox = nil
+                        directArgMaxTokenCount += box.directHits
+                    }
+                    return assistant.draftBlock(target: target, input: input, sampler: directSampler)
+                }
+            }
+            return inner.draftBlock(target: target, input: input, sampler: sampler)
         }
+    }
+
+    private func directArgMaxAssistant(sampler: any LogitSampler) -> Gemma4AssistantDraftModel? {
+        if let greedy = inner as? GreedySharedKVDrafter,
+           let assistant = greedy.inner as? Gemma4AssistantDraftModel,
+           assistant.maskedEmbedding == nil {
+            return assistant
+        }
+        if sampler is ArgMaxSampler,
+           let assistant = inner as? Gemma4AssistantDraftModel,
+           assistant.maskedEmbedding == nil {
+            return assistant
+        }
+        return nil
     }
 }
 

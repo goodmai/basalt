@@ -176,7 +176,9 @@ struct ClusteredOutputHead {
     let slotCluster: MLXArray
     let slotWithin: MLXArray
     let clusterSlots: MLXArray
+    let clusterFirstSlot: MLXArray
     let slotTokens: MLXArray
+    let slotTokensFlat: MLXArray
     let allNonEmpty: Bool
     let allSingleSlot: Bool
 
@@ -190,7 +192,17 @@ struct ClusteredOutputHead {
         slotCluster = MLXArray(slots.cluster)
         slotWithin = MLXArray(slots.within)
         clusterSlots = MLXArray(slots.perCluster)
-        slotTokens = MLXArray(slots.tokens, [slots.cluster.count, layout.slotWidth])
+        var firstSlots: [Int32] = []
+        firstSlots.reserveCapacity(slots.perCluster.count)
+        var runningSlot: Int32 = 0
+        for count in slots.perCluster {
+            firstSlots.append(runningSlot)
+            runningSlot += count
+        }
+        clusterFirstSlot = MLXArray(firstSlots)
+        let tokenMatrix = MLXArray(slots.tokens, [slots.cluster.count, layout.slotWidth])
+        slotTokens = tokenMatrix
+        slotTokensFlat = tokenMatrix.reshaped(-1)
         let nonEmpty = slots.perCluster.allSatisfy { $0 > 0 }
         self.allNonEmpty = nonEmpty
         self.allSingleSlot = nonEmpty && slots.cluster.count == layout.clusters && slots.perCluster.allSatisfy { $0 == 1 }
@@ -203,29 +215,48 @@ struct ClusteredOutputHead {
         return matmul(aligned, centroidsT).reshaped(-1).asType(.float32)
     }
 
-    private func probedSlotIndices(_ query: MLXArray) -> MLXArray {
+    private func probedTokens(_ query: MLXArray) -> MLXArray {
         let count = max(1, min(probes, slotCount))
-        if allSingleSlot, count >= slotCount {
-            return MLXArray(Int32(0) ..< Int32(slotCount))
+        if count >= slotCount {
+            return slotTokensFlat
         }
         let scores = clusterScores(query)
         if allSingleSlot {
-            if count == 1 { return MLX.argMax(scores, axis: -1).reshaped(1) }
-            return argPartition(-scores, kth: count - 1, axis: -1)[..<count]
+            let slots = count == 1
+                ? MLX.argMax(scores, axis: -1).reshaped(1)
+                : argPartition(-scores, kth: count - 1, axis: -1)[..<count]
+            return slotTokens.take(slots, axis: 0).reshaped(-1)
         }
-        let clusters = layout.clusters
-        let clusterStart: MLXArray
-        if allNonEmpty, count < clusters {
+        if count == 1, allNonEmpty {
+            let slot = clusterFirstSlot.take(MLX.argMax(scores, axis: -1).reshaped(1), axis: 0)
+            return slotTokens.take(slot, axis: 0).reshaped(-1)
+        }
+        let topOrder: MLXArray
+        if allNonEmpty, count < layout.clusters {
             let topClusters = argPartition(-scores, kth: count - 1, axis: -1)[..<count]
-            let topOrder = topClusters.take(argSort(-scores.take(topClusters, axis: 0), axis: -1), axis: 0)
-            let before = cumsum(clusterSlots.take(topOrder, axis: 0), axis: 0, inclusive: false)
-            let sentinel = MLXArray.full([clusters], values: MLXArray(Int32(count)))
-            clusterStart = putAlong(sentinel, topOrder, values: before, axis: 0)
+            topOrder = topClusters.take(argSort(-scores.take(topClusters, axis: 0), axis: -1), axis: 0)
         } else {
-            let order = argSort(-scores, axis: -1)
-            let before = cumsum(clusterSlots.take(order, axis: 0), axis: 0, inclusive: false)
-            clusterStart = putAlong(MLXArray.zeros([clusters], dtype: .int32), order, values: before, axis: 0)
+            topOrder = argSort(-scores, axis: -1)
         }
+        if let fused = ClusteredOutputHeadMetal.expandSlotTokens(
+            topOrder: topOrder,
+            clusterFirstSlot: clusterFirstSlot,
+            clusterSlots: clusterSlots,
+            slotTokens: slotTokens,
+            probeCount: count
+        ) {
+            return fused
+        }
+        return slotTokens.take(fallbackProbedSlotIndices(topOrder: topOrder, count: count), axis: 0).reshaped(-1)
+    }
+
+    private func fallbackProbedSlotIndices(topOrder: MLXArray, count: Int) -> MLXArray {
+        let clusters = layout.clusters
+        let before = cumsum(clusterSlots.take(topOrder, axis: 0), axis: 0, inclusive: false)
+        let base = allNonEmpty && count < clusters
+            ? MLXArray.full([clusters], values: MLXArray(Int32(count)))
+            : MLXArray.zeros([clusters], dtype: .int32)
+        let clusterStart = putAlong(base, topOrder, values: before, axis: 0)
         let key = clusterStart.take(slotCluster, axis: 0) + slotWithin
         return argPartition(key, kth: count - 1, axis: -1)[..<count]
     }
@@ -244,10 +275,11 @@ struct ClusteredOutputHead {
 
     func candidates(_ hidden: MLXArray) -> (tokens: MLXArray, logits: MLXArray) {
         let x = hidden.reshaped(1, -1)
-        let tokens = slotTokens.take(probedSlotIndices(x), axis: 0).reshaped(-1)
-        let valid = tokens .>= MLXArray(Int32(0))
-        let logits = weight.gathered(maximum(tokens, MLXArray(Int32(0)))).logits(x).reshaped(-1).asType(.float32)
-        return (tokens, which(valid, logits, -Float.infinity))
+        let tokens = probedTokens(x)
+        let logits = ClusteredOutputHeadMetal.indexedLogits(
+            weight: weight, hidden: x, tokens: tokens, outputDType: .float32
+        )
+        return (tokens, logits)
     }
 
     func argMax(_ hidden: MLXArray) -> MLXArray {
@@ -273,9 +305,10 @@ struct ClusteredOutputHead {
     }
 
     private func singleRowSparseLogits(_ row: MLXArray, dtype: DType) -> MLXArray {
-        let tokens = slotTokens.take(probedSlotIndices(row), axis: 0).reshaped(-1)
-        let rawScores = weight.gathered(maximum(tokens, MLXArray(Int32(0)))).logits(row).reshaped(-1)
-        let scores = rawScores.dtype == dtype ? rawScores : rawScores.asType(dtype)
+        let tokens = probedTokens(row)
+        let scores = ClusteredOutputHeadMetal.indexedLogits(
+            weight: weight, hidden: row, tokens: tokens, outputDType: dtype
+        )
         let vocab = weight.rows
         let safeIndex = which(tokens .>= MLXArray(Int32(0)), tokens, MLXArray(Int32(vocab)))
         let base = MLXArray.full([vocab + 1], values: MLXArray(-Float.infinity).asType(dtype))

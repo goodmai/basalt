@@ -344,3 +344,23 @@ public actor OmniThinkerTalkerSession {
         return try bridge.step(thinkerStep, state: &state)
     }
 }
+
+extension OmniThinkerTalkerSpec {
+    public func toMLXConfig(
+        audioFeatureDim: Int? = nil,
+        visionFeatureDim: Int? = nil
+    ) -> QwenOmniThinkerTalkerConfig {
+        var config = QwenOmniThinkerTalkerConfig(
+            thinkerHiddenSize: thinkerHiddenSize,
+            talkerHiddenSize: talkerHiddenSize,
+            textVocabSize: textVocabSize,
+            numCodebooks: numCodebooks,
+            codebookSize: codebookSize,
+            samplesPerPacket: samplesPerPacket
+        )
+        config.sampleRate = sampleRate
+        config.audioFeatureDim = audioFeatureDim ?? thinkerHiddenSize
+        config.visionFeatureDim = visionFeatureDim ?? thinkerHiddenSize
+        return config
+    }
+}

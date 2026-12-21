@@ -42,12 +42,20 @@ package enum BlockSparseRoutingMetal {
         package var scale: Float
         package var causal: Bool
         package var qOffset: Int?
+        package var useMetal: Bool
 
-        package init(blockSize: Int, scale: Float, causal: Bool = false, qOffset: Int? = nil) {
+        package init(
+            blockSize: Int,
+            scale: Float,
+            causal: Bool = false,
+            qOffset: Int? = nil,
+            useMetal: Bool = true
+        ) {
             self.blockSize = max(1, blockSize)
             self.scale = scale
             self.causal = causal
             self.qOffset = qOffset
+            self.useMetal = useMetal
         }
     }
 
@@ -227,7 +235,7 @@ extension BlockSparseRoutingMetal {
             precondition(selHeads == geo.totalQHeads || selHeads == geo.totalKVHeads)
             let selGroup = geo.totalQHeads / selHeads
             let effectiveOffset = options.qOffset ?? max(0, geo.lK - geo.lQ)
-            guard Device.defaultDevice() == .gpu,
+            guard options.useMetal, Device.defaultDevice() == .gpu,
                   geo.d.isMultiple(of: 32), geo.d <= maxHeadDim,
                   supportedDTypes.contains(origType),
                   k.dtype == origType,
@@ -373,7 +381,7 @@ extension BlockSparseRoutingMetal {
         return (output, weights, hasCompressed)
     }
 
-    private static func windowBranch(
+    static func windowBranch(
         qGrouped: MLXArray,
         k: MLXArray,
         v: MLXArray,
@@ -404,7 +412,7 @@ extension BlockSparseRoutingMetal {
         return matmul(weights, vWin).reshaped(totalQHeads, lQ, d)
     }
 
-    private static func combineBranches(
+    static func combineBranches(
         comp: MLXArray,
         sel: MLXArray,
         win: MLXArray,

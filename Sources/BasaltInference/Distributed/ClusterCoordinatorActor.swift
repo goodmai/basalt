@@ -137,6 +137,12 @@ package enum ClusterWorkRequest: Sendable, Equatable, Codable {
         federatedMode: FederatedPEFTMode?,
         parameters: [String: SerializedTensor]
     )
+    case expertParallelDispatch(
+        layerIndex: Int,
+        expertIDs: [Int],
+        tokenIndices: [Int],
+        hiddenStates: SerializedTensor
+    )
 }
 
 package enum ClusterWorkResponse: Sendable, Equatable, Codable {
@@ -158,6 +164,10 @@ package enum ClusterWorkResponse: Sendable, Equatable, Codable {
         telemetry: DistributedWorkerTelemetry
     )
     case syncAck(peerId: String)
+    case expertParallelDispatch(
+        outputs: SerializedTensor,
+        peerId: String
+    )
 }
 
 package protocol ClusterTransport: Sendable {

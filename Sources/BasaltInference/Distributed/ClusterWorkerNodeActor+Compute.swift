@@ -206,6 +206,14 @@ package enum ClusterWorkerComputeMath {
                 )
             case .syncSharedParameters(let fedMode, let wireParams):
                 return try runSyncParameters(model: model, fedMode: fedMode, wireParams: wireParams, context: context)
+            case .expertParallelDispatch(let layerIndex, let expertIDs, let tokenIndices, let hiddenStates):
+                let input = ExpertParallelDispatchInput(
+                    layerIndex: layerIndex,
+                    expertIDs: expertIDs,
+                    tokenIndices: tokenIndices,
+                    hiddenStates: hiddenStates
+                )
+                return try ClusterWorkerExpertParallelMath.runDispatch(model: model, input: input, context: context)
             }
         } catch let err as ClusterError {
             throw err
