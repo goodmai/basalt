@@ -58,7 +58,7 @@ package enum ReferenceAudioConditioner {
         maxSeconds: Double = 10.0
     ) throws(BasaltError) -> [Float] {
         try SpeechRequest.validateReferenceAudio(path)
-        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else {
             throw .invalidRequestStructure(details: "speech: reference_audio file cannot be opened at '\(path)'")
         }

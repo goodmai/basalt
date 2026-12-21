@@ -251,23 +251,7 @@ public final class NGramRowStore {
         from sourceURL: URL,
         to destinationURL: URL
     ) throws(BasaltError) -> Set<String> {
-        let shard = try SafetensorsShard(url: sourceURL)
-        let dropped = Set(shard.entries.keys.filter { ModelFitAnalyzer.isSSDResidentPLEKey($0) })
-        let header = try shard.header(placeholders: [:], dropping: dropped)
-        let files = FileManager.default
-        do {
-            if files.fileExists(atPath: destinationURL.path) { try files.removeItem(at: destinationURL) }
-            try files.copyItem(at: sourceURL.resolvingSymlinksInPath(), to: destinationURL)
-            try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destinationURL.path)
-            let handle = try FileHandle(forWritingTo: destinationURL)
-            defer { try? handle.close() }
-            try handle.seek(toOffset: 8)
-            try handle.write(contentsOf: header)
-        } catch {
-            try? files.removeItem(at: destinationURL)
-            throw .inferenceError("ngram row store: failed writing resident shard \(destinationURL.lastPathComponent): \(error.localizedDescription)")
-        }
-        return dropped
+        try ResidentShardPublication(from: sourceURL, to: destinationURL).publish()
     }
 }
 

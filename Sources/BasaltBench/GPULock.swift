@@ -1,3 +1,4 @@
+import BasaltCore
 import Foundation
 import Darwin
 
@@ -68,19 +69,21 @@ public enum GPULock {
     }
 
     static func reclaimingStale(_ path: String, retry: () throws -> GPULockClaim) throws -> GPULockClaim {
-        let guardDescriptor = Darwin.open(path + ".reclaim", O_RDONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o644)
-        guard guardDescriptor >= 0 else { return .busy(owner: currentOwner(path)) }
-        defer { _ = Darwin.close(guardDescriptor) }
-        guard flock(guardDescriptor, LOCK_EX | LOCK_NB) == 0 else { return .busy(owner: currentOwner(path)) }
+        guard let guardDescriptor = try? PosixIO.openLockFile(path: path + ".reclaim") else {
+            return .busy(owner: currentOwner(path))
+        }
+        defer { withExtendedLifetime(guardDescriptor) {} }
+        guard flock(guardDescriptor.rawValue, LOCK_EX | LOCK_NB) == 0 else { return .busy(owner: currentOwner(path)) }
         if isRegularFile(path) {
             guard removeFreeFile(path) else { return .busy(owner: legacyOwner(path)) }
             return try retry()
         }
+        guard PosixIO.isDirectoryNoFollow(path: path) else { return .busy(owner: nil) }
         let holder = owner(path)
         if let holder {
             guard let holderPID = Int32(holder), holderPID > 0, kill(holderPID, 0) != 0, errno == ESRCH else { return .busy(owner: holder) }
             unlink(path + "/owner")
-        } else if !isRegularFile(path + "/.flock") {
+        } else if PosixIO.lstat(path: path + "/owner") != nil || !isRegularFile(path + "/.flock") {
             return .busy(owner: nil)
         }
         guard removeLeftoverFlock(path), rmdir(path) == 0 || errno == ENOENT else { return .busy(owner: holder) }
@@ -100,7 +103,8 @@ public enum GPULock {
     }
 
     static func owner(_ path: String) -> String? {
-        (try? String(contentsOfFile: path + "/owner", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard PosixIO.isDirectoryNoFollow(path: path) else { return nil }
+        return PosixIO.lockOwner(path: path + "/owner")
     }
 
     static func currentOwner(_ path: String) -> String? {
@@ -117,9 +121,9 @@ public enum GPULock {
     }
 
     static func removeFreeFile(_ path: String) -> Bool {
-        let descriptor = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard descriptor >= 0 else { return false }
-        defer { _ = Darwin.close(descriptor) }
+        guard let file = try? PosixIO.openRegularReadOnly(path: path) else { return false }
+        defer { withExtendedLifetime(file) {} }
+        let descriptor = file.rawValue
         guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else { return false }
         var opened = stat(), named = stat()
         guard fstat(descriptor, &opened) == 0, lstat(path, &named) == 0,
@@ -129,7 +133,7 @@ public enum GPULock {
     }
 
     static func legacyOwner(_ path: String) -> String? {
-        (try? String(contentsOfFile: path, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        PosixIO.lockOwner(path: path)
     }
 
     public static func tryAcquire(path: String = defaultPath) throws(BenchmarkError) -> GPULockLease {

@@ -193,12 +193,22 @@ package struct ClusterWorkerController: Sendable {
         return jsonResponse(status, ["error": error.localizedDescription])
     }
 
-    private static func jsonResponse(_ status: HTTPResponse.Status, _ payload: [String: String]) -> Response {
-        let data = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])) ?? Data()
-        return Response(
-            status: status,
-            headers: [.contentType: "application/json"],
-            body: ResponseBody(byteBuffer: ByteBuffer(bytes: data))
-        )
+    static func jsonResponse<T: Encodable>(_ status: HTTPResponse.Status, _ payload: T) -> Response {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        do {
+            let data = try encoder.encode(payload)
+            return Response(
+                status: status,
+                headers: [.contentType: "application/json"],
+                body: ResponseBody(byteBuffer: ByteBuffer(bytes: data))
+            )
+        } catch {
+            return Response(
+                status: .internalServerError,
+                headers: [.contentType: "application/json"],
+                body: ResponseBody(byteBuffer: ByteBuffer(string: #"{"error":"Could not encode response"}"#))
+            )
+        }
     }
 }

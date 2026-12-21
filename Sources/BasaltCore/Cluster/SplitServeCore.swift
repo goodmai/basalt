@@ -48,21 +48,38 @@ public struct SessionHandoverFingerprint: Codable, Sendable, Equatable {
     }
 
     public static func sampleFileDigest(at url: URL) throws -> String {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
-        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let file = try PosixIO.openRegularReadOnly(path: url.path, allowSymlinks: true)
+        defer { withExtendedLifetime(file) {} }
+        let before = try file.stat()
+        let size = before.st_size
         let sampleSize = 1_048_576
+        let handle = FileHandle(fileDescriptor: file.rawValue, closeOnDealloc: false)
         var hasher = SHA256()
         var leSize = size.littleEndian
         withUnsafeBytes(of: &leSize) { hasher.update(bufferPointer: $0) }
-        let head = try handle.read(upToCount: sampleSize) ?? Data()
-        hasher.update(data: head)
+        let length = Int(min(size, Int64(sampleSize)))
+        guard length >= 0 else { throw BasaltError.invalidRequestStructure(details: "Invalid sample size") }
+        if length > 0 {
+            let head = try handle.read(upToCount: length)
+            guard let head, head.count == length else {
+                throw BasaltError.invalidRequestStructure(details: "Incomplete head sample")
+            }
+            hasher.update(data: head)
+        }
         if size > Int64(sampleSize) {
-            let tailOffset = UInt64(max(Int64(0), size - Int64(sampleSize)))
-            try handle.seek(toOffset: tailOffset)
-            let tail = try handle.read(upToCount: sampleSize) ?? Data()
+            try handle.seek(toOffset: UInt64(size - Int64(sampleSize)))
+            guard let tail = try handle.read(upToCount: sampleSize), tail.count == sampleSize else {
+                throw BasaltError.invalidRequestStructure(details: "Incomplete tail sample")
+            }
             hasher.update(data: tail)
+        }
+        let after = try file.stat()
+        guard before.st_dev == after.st_dev, before.st_ino == after.st_ino, size == after.st_size,
+              before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec,
+              before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec,
+              before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec,
+              before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec else {
+            throw BasaltError.invalidRequestStructure(details: "File changed during sampling")
         }
         let hex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
         return "\(size):\(hex)"

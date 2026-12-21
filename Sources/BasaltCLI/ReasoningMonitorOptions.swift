@@ -87,7 +87,7 @@ struct ReasoningMonitorOptions: ParsableArguments {
 
     private static func loadPolicy(from path: String) throws -> ReasoningMonitorPolicy {
         let expanded = (path as NSString).expandingTildeInPath
-        let fd = Darwin.open(expanded, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let fd = Darwin.open(expanded, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         if fd < 0 {
             let code = errno
             let detail = code == ELOOP ? "symbolic links are not permitted" : String(cString: strerror(code))

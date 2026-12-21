@@ -105,41 +105,13 @@ private enum MetalBenchEnv {
     }
 
     static func commandOutput(_ executable: String, _ args: [String]) -> String? {
-        let proc = Process()
-        let pipe = Pipe()
-        proc.executableURL = URL(fileURLWithPath: executable)
-        proc.arguments = args
-        proc.standardOutput = pipe
-        proc.standardError = FileHandle.nullDevice
-        do {
-            try proc.run()
-            proc.waitUntilExit()
-            guard proc.terminationStatus == 0 else { return nil }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            return text?.isEmpty == false ? text : nil
-        } catch {
-            return nil
-        }
+        let text = UtilityOutput.read(executable, args)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text?.isEmpty == false ? text : nil
     }
 
     static func isWorkingTreeDirty() -> Bool {
-        let proc = Process()
-        let pipe = Pipe()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        proc.arguments = ["status", "--porcelain"]
-        proc.standardOutput = pipe
-        proc.standardError = FileHandle.nullDevice
-        do {
-            try proc.run()
-            proc.waitUntilExit()
-            guard proc.terminationStatus == 0 else { return true }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return !text.isEmpty
-        } catch {
-            return true
-        }
+        guard let output = UtilityOutput.read("/usr/bin/git", ["status", "--porcelain"]) else { return true }
+        return !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     static func isCIRunnerBusy() -> Bool {
@@ -157,12 +129,11 @@ private enum MetalBenchEnv {
             }
         }
         guard errno == EEXIST, reclaiming else { return false }
-        let guardFD = Darwin.open(path + ".reclaim", O_RDONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o644)
-        guard guardFD >= 0 else { return false }
-        defer { _ = Darwin.close(guardFD) }
-        guard flock(guardFD, LOCK_EX | LOCK_NB) == 0 else { return false }
-        if let ownerStr = try? String(contentsOfFile: path + "/owner", encoding: .utf8)
-            .trimmingCharacters(in: .whitespacesAndNewlines),
+        guard PosixIO.isDirectoryNoFollow(path: path),
+              let guardFD = try? PosixIO.openLockFile(path: path + ".reclaim") else { return false }
+        defer { withExtendedLifetime(guardFD) {} }
+        guard flock(guardFD.rawValue, LOCK_EX | LOCK_NB) == 0 else { return false }
+        if let ownerStr = PosixIO.lockOwner(path: path + "/owner"),
            let ownerPID = Int32(ownerStr), ownerPID > 0, kill(ownerPID, 0) != 0, errno == ESRCH {
             unlink(path + "/owner")
             if rmdir(path) == 0 || errno == ENOENT {
@@ -173,9 +144,8 @@ private enum MetalBenchEnv {
     }
 
     static func releaseGPULock(_ path: String, pid: Int32) {
-        let owner = (try? String(contentsOfFile: path + "/owner", encoding: .utf8))?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard owner == String(pid) else { return }
+        guard PosixIO.isDirectoryNoFollow(path: path),
+              PosixIO.lockOwner(path: path + "/owner") == String(pid) else { return }
         unlink(path + "/owner")
         rmdir(path)
     }
