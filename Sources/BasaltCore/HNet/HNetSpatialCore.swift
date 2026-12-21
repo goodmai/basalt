@@ -114,14 +114,14 @@ public struct HNetSpatialConfig: Sendable, Equatable, Hashable, Codable {
                 details: "hnet_spatial: dModel must be in 1...\(Self.maxDModel), got \(dModel)"
             )
         }
-        guard targetSpatialRatio.isFinite, targetSpatialRatio > 1.0 else {
+        guard HNetRoutingCore.isSupportedRatio(targetSpatialRatio) else {
             throw BasaltError.invalidRequestStructure(
-                details: "hnet_spatial: targetSpatialRatio must be finite and > 1.0, got \(targetSpatialRatio)"
+                details: "hnet_spatial: targetSpatialRatio must exceed 1 and fit in Float, got \(targetSpatialRatio)"
             )
         }
-        guard targetTemporalRatio.isFinite, targetTemporalRatio > 1.0 else {
+        guard HNetRoutingCore.isSupportedRatio(targetTemporalRatio) else {
             throw BasaltError.invalidRequestStructure(
-                details: "hnet_spatial: targetTemporalRatio must be finite and > 1.0, got \(targetTemporalRatio)"
+                details: "hnet_spatial: targetTemporalRatio must exceed 1 and fit in Float, got \(targetTemporalRatio)"
             )
         }
         guard boundaryThreshold.isFinite, boundaryThreshold > 0.0, boundaryThreshold < 1.0 else {
@@ -129,9 +129,12 @@ public struct HNetSpatialConfig: Sendable, Equatable, Hashable, Codable {
                 details: "hnet_spatial: boundaryThreshold must be in (0, 1), got \(boundaryThreshold)"
             )
         }
-        guard ratioLossWeight.isFinite, ratioLossWeight >= 0.0 else {
+        if axisOrder == .raster, !HNetRoutingCore.isSupportedRatio(targetSpatialRatio * targetTemporalRatio) {
+            throw .invalidRequestStructure(details: "hnet_spatial: combined raster ratio exceeds Float range")
+        }
+        guard ratioLossWeight >= 0.0, ratioLossWeight <= Double(Float.greatestFiniteMagnitude) else {
             throw BasaltError.invalidRequestStructure(
-                details: "hnet_spatial: ratioLossWeight must be finite and >= 0, got \(ratioLossWeight)"
+                details: "hnet_spatial: ratioLossWeight must be nonnegative and fit in Float, got \(ratioLossWeight)"
             )
         }
         return self
@@ -185,6 +188,54 @@ public struct HNetSpatialSelectionPlan: Sendable, Equatable {
         self.perBatchCounts = perBatchCounts
         self.paddedSelectedIndices = paddedSelectedIndices
         self.tokenToChunkIndex = tokenToChunkIndex
+    }
+}
+
+extension HNetSpatialSelectionPlan {
+    package func validate(for expected: HNetSpatialTopology, batch: Int) throws(BasaltError) {
+        guard topology == expected, batchSize == batch else {
+            throw .invalidRequestStructure(details: "hnet_spatial: selection plan topology or batch mismatch")
+        }
+        try Self.validateMap(
+            tokenToChunkIndex, counts: perBatchCounts, maximum: maxSelected, batch: batch,
+            elements: expected.validatedElementCount(), selected: paddedSelectedIndices)
+    }
+
+    package static func validateMap(
+        _ map: [Int32], counts: [Int], maximum: Int, batch: Int, elements: Int, selected: [Int32]? = nil
+    ) throws(BasaltError) {
+        guard elements > 0, batch > 0, batch <= HNetSpatialTopology.maxGridElements / elements,
+              counts.count == batch, (0...elements).contains(maximum), counts.max() == maximum,
+              map.count == batch * elements else {
+            throw .invalidRequestStructure(details: "hnet_spatial: invalid selection dimensions")
+        }
+        if let selected, selected.count != batch * maximum {
+            throw .invalidRequestStructure(details: "hnet_spatial: invalid selected index count")
+        }
+        for (row, count) in counts.enumerated() {
+            let tokens = map[(row * elements)..<((row + 1) * elements)]
+            let positions = selected?[(row * maximum)..<((row + 1) * maximum)]
+            guard validRow(tokens, count: count, positions: positions) else {
+                throw .invalidRequestStructure(details: "hnet_spatial: inconsistent selection indices in row \(row)")
+            }
+        }
+    }
+
+    private static func validRow(_ tokens: ArraySlice<Int32>, count: Int, positions: ArraySlice<Int32>?) -> Bool {
+        var next = 0
+        var last: Int32 = 0
+        for (token, index) in tokens.enumerated() {
+            if Int(index) == next {
+                guard next < count else { return false }
+                last = Int32(token)
+                if let positions, positions[positions.startIndex + next] != last { return false }
+                next += 1
+            } else if Int(index) != next - 1 {
+                return false
+            }
+        }
+        guard next == count else { return false }
+        return positions?.dropFirst(count).allSatisfy { $0 == last } ?? true
     }
 }
 

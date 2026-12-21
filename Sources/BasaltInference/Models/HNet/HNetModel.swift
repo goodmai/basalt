@@ -307,7 +307,8 @@ public final class HNetModel: Module, LLMModel, KVCacheDimensionProvider {
     @ModuleInfo(key: "norm_f") public var finalNorm: RMSNorm
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
 
-    public init(_ config: HNetConfiguration) {
+    public init(_ configuration: HNetConfiguration) throws(BasaltError) {
+        let config = try configuration.validated()
         self.configuration = config
         self.vocabularySize = config.vocabSize
         self.kvHeads = Self.computeKVHeads(config)
@@ -320,8 +321,7 @@ public final class HNetModel: Module, LLMModel, KVCacheDimensionProvider {
     }
 
     public convenience init(configurationData data: Data) throws {
-        let config = try JSONDecoder.json5().decode(HNetConfiguration.self, from: data).validated()
-        self.init(config)
+        try self.init(JSONDecoder.json5().decode(HNetConfiguration.self, from: data))
     }
 
     public var loraLayers: [Module] {
@@ -330,7 +330,7 @@ public final class HNetModel: Module, LLMModel, KVCacheDimensionProvider {
     }
 
     public func newCache(parameters _: GenerateParameters?) throws -> [any KVCache] {
-        [HNetCache(configuration: configuration)]
+        [HNetCache(validated: configuration)]
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {

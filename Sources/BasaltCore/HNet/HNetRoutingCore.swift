@@ -74,6 +74,10 @@ public enum HNetRoutingCore: Sendable {
         )
     }
 
+    package static func isSupportedRatio(_ ratio: Double) -> Bool {
+        ratio > 1 && ratio <= Double(Float.greatestFiniteMagnitude)
+    }
+
     public static func computeRatioLoss(
         probabilities: [Float],
         hardMask: [Bool],

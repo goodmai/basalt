@@ -40,6 +40,17 @@ public struct HNetSpatialRoutingOutput {
         self.boundaryFraction = boundaryFraction
         self.axisLosses = axisLosses
     }
+
+    fileprivate func validate(for states: MLXArray, expectedDim: Int? = nil) throws(BasaltError) -> Int {
+        let grid = try HNetSpatialRoutingModule.inferTopology(for: states, expectedDim: expectedDim)
+        let count = try grid.validatedElementCount()
+        let shape = [states.dim(0), count]
+        guard grid == topology, hardMask.shape == shape, hardMask.dtype == .bool,
+              boundaryProbabilities.shape == shape, boundaryProbabilities.dtype.isFloatingPoint else {
+            throw .invalidRequestStructure(details: "hnet_spatial: routing topology, mask or probability mismatch")
+        }
+        return count
+    }
 }
 
 public struct HNetSpatialChunkedSequence {
@@ -155,7 +166,7 @@ public final class HNetSpatialRoutingModule: Module {
 
     package static func inferTopology(
         for tensor: MLXArray,
-        expectedDim: Int
+        expectedDim: Int?
     ) throws(BasaltError) -> HNetSpatialTopology {
         guard tensor.ndim == 4 || tensor.ndim == 5 else {
             throw BasaltError.invalidRequestStructure(
@@ -167,7 +178,10 @@ public final class HNetSpatialRoutingModule: Module {
             throw BasaltError.invalidRequestStructure(details: "hnet_spatial: batch dimension must be positive")
         }
         let lastDim = tensor.dim(tensor.ndim - 1)
-        guard lastDim == expectedDim else {
+        guard lastDim > 0 else {
+            throw .invalidRequestStructure(details: "hnet_spatial: channel dimension must be positive")
+        }
+        if let expectedDim, lastDim != expectedDim {
             throw BasaltError.invalidRequestStructure(
                 details: "hnet_spatial: channel dim \(lastDim) does not match config dModel \(expectedDim)"
             )
@@ -215,7 +229,7 @@ extension HNetSpatialRoutingModule {
                 .reshaped(batch, elementCount)
             let sLoss = ratioLoss(for: spatialProbs, targetRatio: config.targetSpatialRatio)
             let tLoss = ratioLoss(for: temporalProbs, targetRatio: config.targetTemporalRatio)
-            return (combinedProbs, sLoss, tLoss, Float(0.5) * (sLoss + tLoss))
+            return (combinedProbs, sLoss, tLoss, Float(0.5) * sLoss + Float(0.5) * tLoss)
         }
         let sLoss = ratioLoss(for: spatialProbs, targetRatio: config.targetSpatialRatio)
         return (spatialProbs, sLoss, MLXArray(Float(0.0)), sLoss)
@@ -290,27 +304,8 @@ public final class HNetSpatialChunkLayer: Module {
         _ hiddenStates: MLXArray,
         routing: HNetSpatialRoutingOutput
     ) throws(BasaltError) -> HNetSpatialChunkedSequence {
-        guard hiddenStates.ndim == 4 || hiddenStates.ndim == 5 else {
-            throw BasaltError.invalidRequestStructure(
-                details: "hnet_spatial: expected 4D or 5D hidden states, got rank \(hiddenStates.ndim)"
-            )
-        }
-        let dim = hiddenStates.dim(hiddenStates.ndim - 1)
-        let inferred = try HNetSpatialRoutingModule.inferTopology(for: hiddenStates, expectedDim: dim)
-        guard inferred == routing.topology else {
-            throw BasaltError.invalidRequestStructure(
-                details: "hnet_spatial: chunk hidden topology \(inferred.spatialShape) does not match routing \(routing.topology.spatialShape)"
-            )
-        }
+        _ = try routing.validate(for: hiddenStates)
         let batch = hiddenStates.dim(0)
-        let elementCount = try inferred.validatedElementCount()
-        guard routing.hardMask.shape == [batch, elementCount],
-              routing.hardMask.dtype == .bool,
-              routing.boundaryProbabilities.shape == [batch, elementCount] else {
-            throw BasaltError.invalidRequestStructure(
-                details: "hnet_spatial: routing mask (bool) or probabilities shape/dtype mismatch for batch \(batch) and \(elementCount) elements"
-            )
-        }
         let maskInts = routing.hardMask.asType(.int32)
         eval(maskInts)
         let flatMask = maskInts.asArray(Int32.self).map { $0 != 0 }
@@ -327,56 +322,9 @@ public final class HNetSpatialChunkLayer: Module {
         routing: HNetSpatialRoutingOutput,
         plan: HNetSpatialSelectionPlan
     ) throws(BasaltError) -> HNetSpatialChunkedSequence {
-        guard hiddenStates.ndim == 4 || hiddenStates.ndim == 5 else {
-            throw BasaltError.invalidRequestStructure(
-                details: "hnet_spatial: expected 4D or 5D hidden states, got rank \(hiddenStates.ndim)"
-            )
-        }
-        let dim = hiddenStates.dim(hiddenStates.ndim - 1)
-        let inferred = try HNetSpatialRoutingModule.inferTopology(for: hiddenStates, expectedDim: dim)
-        guard inferred == plan.topology, plan.topology == routing.topology else {
-            throw BasaltError.invalidRequestStructure(
-                details: "hnet_spatial: applyPlan topology mismatch between hidden, routing, and selection plan"
-            )
-        }
-        let batch = hiddenStates.dim(0)
-        let elementCount = try inferred.validatedElementCount()
-        try validatePlanContract(plan: plan, routing: routing, batch: batch, elementCount: elementCount)
+        _ = try routing.validate(for: hiddenStates)
+        try plan.validate(for: routing.topology, batch: hiddenStates.dim(0))
         return applyPlanUnchecked(hiddenStates, routing: routing, plan: plan)
-    }
-
-    private func validatePlanContract(
-        plan: HNetSpatialSelectionPlan,
-        routing: HNetSpatialRoutingOutput,
-        batch: Int,
-        elementCount: Int
-    ) throws(BasaltError) {
-        guard routing.boundaryProbabilities.shape == [batch, elementCount],
-              plan.perBatchCounts.count == batch,
-              plan.maxSelected >= 0 else {
-            throw BasaltError.invalidRequestStructure(
-                details: "hnet_spatial: applyPlan batch or routing shape mismatch"
-            )
-        }
-        let (expectedTokens, tokOverflow) = batch.multipliedReportingOverflow(by: elementCount)
-        let (expectedSelected, selOverflow) = batch.multipliedReportingOverflow(by: plan.maxSelected)
-        guard !tokOverflow, !selOverflow,
-              plan.tokenToChunkIndex.count == expectedTokens,
-              plan.paddedSelectedIndices.count == expectedSelected else {
-            throw BasaltError.invalidRequestStructure(
-                details: "hnet_spatial: applyPlan index buffer sizes do not match batch/topology"
-            )
-        }
-        for idx in plan.paddedSelectedIndices where idx < 0 || Int(idx) >= elementCount {
-            throw BasaltError.invalidRequestStructure(
-                details: "hnet_spatial: selected index \(idx) out of bounds 0..<\(elementCount)"
-            )
-        }
-        for mapIdx in plan.tokenToChunkIndex where mapIdx < -1 || Int(mapIdx) >= plan.maxSelected {
-            throw BasaltError.invalidRequestStructure(
-                details: "hnet_spatial: tokenToChunkIndex \(mapIdx) out of bounds -1..<\(plan.maxSelected)"
-            )
-        }
     }
 
     package func applyPlanUnchecked(
@@ -431,17 +379,9 @@ public final class HNetSpatialDeChunkLayer: Module {
         routing: HNetSpatialRoutingOutput,
         residual: MLXArray
     ) throws(BasaltError) -> MLXArray {
-        let inferred = try HNetSpatialRoutingModule.inferTopology(for: residual, expectedDim: dModel)
-        guard inferred == routing.topology, chunked.topology == routing.topology else {
-            throw BasaltError.invalidRequestStructure(
-                details: "hnet_spatial: dechunk residual/chunked topology does not match routing topology"
-            )
-        }
+        let elementCount = try routing.validate(for: residual, expectedDim: dModel)
         let batch = residual.dim(0)
-        let elementCount = try inferred.validatedElementCount()
-        guard routing.boundaryProbabilities.shape == [batch, elementCount],
-              routing.hardMask.shape == [batch, elementCount],
-              routing.hardMask.dtype == .bool,
+        guard chunked.topology == routing.topology,
               chunked.selectedCount >= 0,
               chunked.tokenToChunkIndex.shape == [batch, elementCount],
               chunked.tokenToChunkIndex.dtype == .int32,
@@ -451,11 +391,9 @@ public final class HNetSpatialDeChunkLayer: Module {
             )
         }
         eval(chunked.tokenToChunkIndex)
-        for mapIdx in chunked.tokenToChunkIndex.asArray(Int32.self) where mapIdx < -1 || Int(mapIdx) >= chunked.selectedCount {
-            throw BasaltError.invalidRequestStructure(
-                details: "hnet_spatial: dechunk tokenToChunkIndex \(mapIdx) out of bounds -1..<\(chunked.selectedCount)"
-            )
-        }
+        try HNetSpatialSelectionPlan.validateMap(
+            chunked.tokenToChunkIndex.asArray(Int32.self), counts: chunked.perBatchCounts,
+            maximum: chunked.selectedCount, batch: batch, elements: elementCount)
         return forwardUnchecked(chunkOutputs: chunkOutputs, chunked: chunked, routing: routing, residual: residual)
     }
 

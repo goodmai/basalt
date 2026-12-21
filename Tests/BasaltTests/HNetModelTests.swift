@@ -199,7 +199,7 @@ struct HNetInferenceTests {
     @Test("1-stage and 2-stage H-Net forward produces finite logits and valid routing metrics", arguments: [1, 2])
     func forwardShapeAndFiniteness(stages: Int) throws {
         let cfg = try Self.makeTinyConfig(stages: stages)
-        let model = HNetModel(cfg)
+        let model = try HNetModel(cfg)
         let tokens = MLXArray(HNetByteTokenizer().encode("Hello H-Net!"))
         let res = model.forwardWithRoutingMetrics(tokens, cache: nil)
         eval(res.logits, res.ratioLoss)
@@ -215,7 +215,7 @@ struct HNetInferenceTests {
     @Test("Token-by-token streaming matches uncached prefill for 1-stage and 2-stage H-Net", arguments: [1, 2])
     func streamingMatchesUncachedPrefill(stages: Int) throws {
         let cfg = try Self.makeTinyConfig(stages: stages)
-        let model = HNetModel(cfg)
+        let model = try HNetModel(cfg)
         let tokenIDs = HNetByteTokenizer().encode("abcXYZ12")
         let fullTokens = MLXArray(tokenIDs).reshaped(1, tokenIDs.count)
 
@@ -245,7 +245,7 @@ struct HNetInferenceTests {
     @Test("HNetCache snapshot and atomic rollback restore bit-exact logits across speculative steps")
     func cacheSnapshotAndAtomicRollback() throws {
         let cfg = try Self.makeTinyConfig(stages: 2)
-        let model = HNetModel(cfg)
+        let model = try HNetModel(cfg)
         let cache = try model.newCache(parameters: nil)
         let hnetCache = try #require(cache.hnetCache)
 
@@ -296,7 +296,7 @@ struct HNetInferenceTests {
     @Test("HNetCache marks snapshot-only, refuses mid-batch trim, invalidates stale history on restore, and matches fresh 5-token replay")
     func cacheSnapshotOnlyAndMidBatchSpeculativeReplay() throws {
         let cfg = try Self.makeTinyConfig(stages: 2)
-        let model = HNetModel(cfg)
+        let model = try HNetModel(cfg)
         let cache = try model.newCache(parameters: nil)
         let hnetCache = try #require(cache.hnetCache)
         #expect(hnetCache.isTrimmable == false)
@@ -339,7 +339,7 @@ struct HNetInferenceTests {
     @Test("Sanitize transposes PyTorch conv1d weights and drops rotary buffers")
     func sanitizeCartesiaWeights() throws {
         let cfg = try Self.makeTinyConfig(stages: 1)
-        let model = HNetModel(cfg)
+        let model = try HNetModel(cfg)
         let rawWeights: [String: MLXArray] = [
             "backbone.encoder.layers.0.mixer.conv1d.weight": MLXArray.zeros([16, 1, 4]),
             "backbone.main_network.layers.0.rotary_emb.inv_freq": MLXArray.ones([4]),

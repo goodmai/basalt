@@ -29,7 +29,7 @@ public final class HNetSpatialStage: Module {
         let d = validConfig.dModel
         let (inner, overflow) = d.multipliedReportingOverflow(by: innerHiddenMultiplier)
         let (matrixElements, prodOverflow) = d.multipliedReportingOverflow(by: inner)
-        guard !overflow, !prodOverflow, inner <= 262_144, matrixElements <= 268_435_456 else {
+        guard !overflow, !prodOverflow, inner <= 262_144, matrixElements <= HNetConfiguration.maxLayerMatrixElements else {
             throw BasaltError.invalidRequestStructure(
                 details: "hnet_spatial: trunk matrix \(d)x\(inner) exceeds parameter limit 268435456"
             )
@@ -81,6 +81,16 @@ public final class HNetSpatialStage: Module {
         _ hiddenStates: MLXArray,
         selectionPlan: HNetSpatialSelectionPlan,
         forceOriginBoundary: Bool = true
+    ) throws(BasaltError) -> HNetSpatialStageOutput {
+        let topology = try HNetSpatialRoutingModule.inferTopology(for: hiddenStates, expectedDim: config.dModel)
+        try selectionPlan.validate(for: topology, batch: hiddenStates.dim(0))
+        return forwardUnchecked(hiddenStates, selectionPlan: selectionPlan, forceOriginBoundary: forceOriginBoundary)
+    }
+
+    package func forwardUnchecked(
+        _ hiddenStates: MLXArray,
+        selectionPlan: HNetSpatialSelectionPlan,
+        forceOriginBoundary: Bool
     ) -> HNetSpatialStageOutput {
         let encoded = encode(hiddenStates)
         let routing = routingModule.forwardUnchecked(
@@ -137,7 +147,7 @@ public enum HNetSpatialTrainer {
         let plan = try stage.selectionPlan(for: inputs, forceOriginBoundary: forceOriginBoundary)
         let ratioWeight = Float(stage.config.ratioLossWeight)
         let stepFn = valueAndGrad(model: stage) { model, arrays -> [MLXArray] in
-            let out = model.forward(arrays[0], selectionPlan: plan, forceOriginBoundary: forceOriginBoundary)
+            let out = model.forwardUnchecked(arrays[0], selectionPlan: plan, forceOriginBoundary: forceOriginBoundary)
             let taskLoss = mean(square(out.output.asType(.float32) - arrays[1].asType(.float32)))
             let ratioLoss = out.routing.ratioLoss.asType(.float32)
             let totalLoss = taskLoss + MLXArray(ratioWeight) * ratioLoss

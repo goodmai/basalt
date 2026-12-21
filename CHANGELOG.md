@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### H-Net validation and Swift migration
+
+- H-Net now checks frozen spatial plans per batch row and rejects incompatible snapshots before changing the resident cache or its rollback history (#1631, #1633).
+- Swift callers now use `try HNetModel(config)`, `try HNetCache(configuration: config)` and `try stage.forward(hiddenStates, selectionPlan: plan)`. These entry points report invalid configurations or plans through `BasaltError`. The JSON model initializer already throws.
+- The model loader admits up to 4,096 expanded layers, counting mirrored stages twice. Active state-space convolutions support up to 1,024 taps. The per-matrix limits are 268,435,456 elements for layers and 2,147,483,647 for the embedding and output table (#1636). Available device memory may impose smaller limits.
+
 ## 0.23.0 — 2026-12-21
 
 Measured on Mac16,8 (Apple M4 Pro 16-core GPU, 24 GB / 273 GB/s), Swift 6.4 (`strict concurrency .v6`), `4,064` Swift files (`1,058,701` LOC), `8,208` Swift Testing `@Test` cases, `0` unallowlisted concurrency hatches, `mlx-swift 0.33.1`.
