@@ -141,7 +141,11 @@ public final class HNetCache: KVCache {
     public let maxRollbackHistory: Int
     private var history: [HNetCacheSnapshot] = []
 
-    public init(configuration: HNetConfiguration, maxRollbackHistory: Int = 64) {
+    public convenience init(configuration: HNetConfiguration, maxRollbackHistory: Int = 64) throws(BasaltError) {
+        self.init(validated: try configuration.validated(), maxRollbackHistory: maxRollbackHistory)
+    }
+
+    package init(validated configuration: HNetConfiguration, maxRollbackHistory: Int = 64) {
         self.configuration = configuration
         self.maxRollbackHistory = Swift.max(1, maxRollbackHistory)
         self.stages = Self.makeEmptyStages(configuration)
@@ -217,7 +221,7 @@ public final class HNetCache: KVCache {
     }
 
     public func copy() -> any KVCache {
-        let copied = HNetCache(configuration: configuration, maxRollbackHistory: maxRollbackHistory)
+        let copied = HNetCache(validated: configuration, maxRollbackHistory: maxRollbackHistory)
         guard copied.applySnapshot(captureSnapshot()) else { return copied }
         copied.history = history.map { snap in
             HNetCacheSnapshot(
@@ -323,7 +327,7 @@ package final class HNetAttentionSlotCache: KVCache {
     weak var owner: HNetCache?
     let target: HNetLayerSlotTarget
 
-    init(owner: HNetCache, target: HNetLayerSlotTarget) {
+    init(owner: HNetCache?, target: HNetLayerSlotTarget) {
         self.owner = owner
         self.target = target
     }
@@ -371,7 +375,7 @@ package final class HNetAttentionSlotCache: KVCache {
     }
 
     package func copy() -> any KVCache {
-        HNetAttentionSlotCache(owner: owner ?? HNetCache(configuration: HNetConfiguration()), target: target)
+        HNetAttentionSlotCache(owner: owner, target: target)
     }
 
     private func readState() -> HNetLayerState? {

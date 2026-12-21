@@ -41,6 +41,7 @@ public struct HNetLayerSpec: Sendable, Codable, Equatable, Hashable {
                 reason: "H-Net arch_layout token must not be empty"
             )
         }
+        var remaining = HNetConfiguration.maxExpandedLayers
         var specs: [HNetLayerSpec] = []
         let chars = Array(trimmed)
         var idx = 0
@@ -65,12 +66,13 @@ public struct HNetLayerSpec: Sendable, Codable, Equatable, Hashable {
                 idx += 1
             }
             let count = digits.isEmpty ? 1 : (Int(digits) ?? 0)
-            guard count > 0 else {
+            guard count > 0, count <= remaining else {
                 throw BasaltError.modelConfigurationInvalid(
                     path: "arch_layout",
                     reason: "Invalid layer count in H-Net arch_layout token '\(trimmed)'"
                 )
             }
+            remaining -= count
             specs.append(HNetLayerSpec(isSSM: isSSM, count: count))
         }
         return specs
@@ -279,6 +281,9 @@ extension HNetConfiguration {
 }
 
 extension HNetConfiguration {
+    fileprivate static let maxExpandedLayers = 4096
+    package static let maxLayerMatrixElements = 268_435_456
+
     public func validated() throws(BasaltError) -> HNetConfiguration {
         guard stages == 1 || stages == 2 else {
             throw invalid("stages must be 1 or 2, got \(stages)")
@@ -298,13 +303,15 @@ extension HNetConfiguration {
         }
         try validateDimensions()
         try validateScalarsAndLayout()
+        try validateAllocations()
         return self
     }
 
     private func validateDimensions() throws(BasaltError) {
         for idx in 0 ..< dModel.count {
-            guard dModel[idx] > 0, dIntermediate[idx] > 0 else {
-                throw invalid("d_model and d_intermediate at depth \(idx) must be positive")
+            guard (1 ... HNetSpatialConfig.maxDModel).contains(dModel[idx]),
+                  (1 ... Int(Int32.max)).contains(dIntermediate[idx]) else {
+                throw invalid("d_model or d_intermediate at depth \(idx) is outside the supported range")
             }
             guard numHeads[idx] > 0, numKVHeads[idx] > 0 else {
                 throw invalid("num_heads and num_key_value_heads at depth \(idx) must be positive")
@@ -343,14 +350,41 @@ extension HNetConfiguration {
         guard ratioLossWeight.isFinite, ratioLossWeight >= 0 else {
             throw invalid("ratio_loss_weight must be finite and non-negative")
         }
-        guard dConv >= 1 else {
-            throw invalid("d_conv must be >= 1, got \(dConv)")
+        guard (1 ... Int(Int32.max)).contains(dConv) else {
+            throw invalid("d_conv must be a positive MLX dimension, got \(dConv)")
         }
         guard archLayout.count == stages + 1 || archLayout.count == 2 * stages + 1 else {
             throw invalid("arch_layout length \(archLayout.count) must be \(stages + 1) or \(2 * stages + 1)")
         }
-        for token in archLayout {
-            _ = try HNetLayerSpec.parse(token)
+    }
+
+    private func validateAllocations() throws(BasaltError) {
+        guard vocabSize <= Int(Int32.max) / dModel[0] else {
+            throw invalid("vocab_size × d_model[0] exceeds the embedding element limit")
+        }
+        let compact = archLayout.count == stages + 1
+        var remaining = Self.maxExpandedLayers
+        for (index, token) in archLayout.enumerated() {
+            let depth = index <= stages ? index : 2 * stages - index
+            let copies = compact && depth < stages ? 2 : 1
+            let width = dModel[depth]
+            let maxColumns = Self.maxLayerMatrixElements / width
+            guard width <= maxColumns else {
+                throw invalid("square projection at depth \(depth) exceeds the layer matrix limit")
+            }
+            for spec in try HNetLayerSpec.parse(token) {
+                guard spec.count <= remaining / copies else {
+                    throw invalid("arch_layout expands beyond \(Self.maxExpandedLayers) layers")
+                }
+                remaining -= copies * spec.count
+                if spec.isSSM {
+                    guard width <= maxColumns / 2, dConv <= 1024, dConv <= maxColumns else {
+                        throw invalid("SSM projection or d_conv at depth \(depth) exceeds the supported limit")
+                    }
+                } else if dIntermediate[depth] > maxColumns {
+                    throw invalid("MLP projection at depth \(depth) exceeds the layer matrix limit")
+                }
+            }
         }
     }
 

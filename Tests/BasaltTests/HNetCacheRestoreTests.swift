@@ -8,9 +8,9 @@ import Testing
 struct HNetCacheRestoreTests {
     @Test func incompatibleLayerCountsPreserveRollbackAndNextLogits() throws {
         var config = try HNetInferenceTests.makeTinyConfig(stages: 1)
-        let foreign = HNetCache(configuration: config)
+        let foreign = try HNetCache(configuration: config)
         config.archLayout = ["m2", "T1", "m2"]
-        let model = HNetModel(try config.validated())
+        let model = try HNetModel(config)
         let resident = try model.newCache(parameters: nil)
         let cache = try #require(resident.hnetCache)
         let prefix = MLXArray([Int32(1), 2, 3, 4]).reshaped(1, 4)
@@ -40,10 +40,10 @@ struct HNetCacheRestoreTests {
 
     @Test func malformedSnapshotsLeaveAllArraysAndHistoryUntouched() throws {
         let config = try HNetInferenceTests.makeTinyConfig(stages: 2)
-        let model = HNetModel(config)
-        let cache = HNetCache(configuration: config)
+        let model = try HNetModel(config)
+        let cache = try HNetCache(configuration: config)
         eval(model(MLXArray([Int32(2), 5, 6]).reshaped(1, 3), cache: [cache]))
-        let otherBatch = HNetCache(configuration: config)
+        let otherBatch = try HNetCache(configuration: config)
         eval(model(MLXArray([Int32(2), 5, 6, 8]).reshaped(2, 2), cache: [otherBatch]))
         let original = cache.innerState()
         let saved = cache.captureSnapshot()
@@ -75,8 +75,8 @@ struct HNetCacheRestoreTests {
 
     @Test func failedInternalRollbackRetainsTheLaterPoint() throws {
         let config = try HNetInferenceTests.makeTinyConfig(stages: 1)
-        let model = HNetModel(config)
-        let cache = HNetCache(configuration: config)
+        let model = try HNetModel(config)
+        let cache = try HNetCache(configuration: config)
         eval(model(MLXArray([Int32(1), 2]).reshaped(1, 2), cache: [cache]))
         let original = cache.stages
         cache.stages[0].decoderState.removeLast()
@@ -92,8 +92,8 @@ struct HNetCacheRestoreTests {
         var config = try HNetInferenceTests.makeTinyConfig(stages: stages)
         config.archLayout[0] = "T1m1"
         config.dConv = 1
-        let model = HNetModel(try config.validated())
-        let cache = HNetCache(configuration: config)
+        let model = try HNetModel(config)
+        let cache = try HNetCache(configuration: config)
         let empty = cache.captureSnapshot()
         eval(model(MLXArray([Int32(3), 4, 5, 6]).reshaped(2, 2), cache: [cache]))
         let saved = cache.captureSnapshot()

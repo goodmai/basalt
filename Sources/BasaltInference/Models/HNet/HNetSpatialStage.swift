@@ -29,7 +29,7 @@ public final class HNetSpatialStage: Module {
         let d = validConfig.dModel
         let (inner, overflow) = d.multipliedReportingOverflow(by: innerHiddenMultiplier)
         let (matrixElements, prodOverflow) = d.multipliedReportingOverflow(by: inner)
-        guard !overflow, !prodOverflow, inner <= 262_144, matrixElements <= 268_435_456 else {
+        guard !overflow, !prodOverflow, inner <= 262_144, matrixElements <= HNetConfiguration.maxLayerMatrixElements else {
             throw BasaltError.invalidRequestStructure(
                 details: "hnet_spatial: trunk matrix \(d)x\(inner) exceeds parameter limit 268435456"
             )

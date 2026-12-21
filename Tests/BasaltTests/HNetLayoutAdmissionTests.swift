@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import BasaltCore
+@testable import BasaltInference
 
 @Suite("H-Net layout and allocation admission (#1636)")
 struct HNetLayoutAdmissionTests {
@@ -65,5 +66,19 @@ struct HNetLayoutAdmissionTests {
         _ = try config.validated()
         config.dModel[0] = 32_768
         #expect(throws: BasaltError.self) { try config.validated() }
+    }
+}
+
+@Suite("H-Net constructor admission (#1636)")
+struct HNetConstructorAdmissionTests {
+    @Test func invalidDimensionsNeverReachModelOrCacheAllocation() throws {
+        let config = HNetConfiguration(archLayout: ["m\(Int.max)", "T1"])
+        let json = try JSONEncoder().encode(config)
+        #expect(throws: BasaltError.self) { try HNetModel(config) }
+        #expect(throws: BasaltError.self) { try HNetModel(configurationData: json) }
+        #expect(throws: BasaltError.self) { try HNetCache(configuration: config) }
+        let empty = HNetConfiguration(dModel: [])
+        #expect(throws: BasaltError.self) { try HNetModel(empty) }
+        #expect(throws: BasaltError.self) { try HNetCache(configuration: empty) }
     }
 }
