@@ -30,6 +30,15 @@ enum ProcessRunner {
 }
 
 enum RulesCatalog {
+    static let inferenceRules: [ProtocolRule] = [
+        ProtocolRule(id: "DJ-24", title: "Validate model geometry and derived limits", prevention: "Bound each expanded layout, per-row gather, logical packed axis, effective scale and combined request budget before allocation. Reserve room for later steps. Check FP16, BF16 and FP32 explicitly.", badPattern: "Admitting a row against the batch maximum or accepting a product based on each factor alone", goodPattern: "Exercise empty and short rows, mirrored counts, wrong ranks, oversized products and scales that overflow after conversion. Reject a bad checkpoint before any decode.", checkStages: ["spec-review", "code-review", "post-model", "test-methods"]),
+        ProtocolRule(id: "DJ-25", title: "Restore caches transactionally and fork independent state", prevention: "Pair tensors and metadata in either order. Check layouts, active lengths, positions, padding, precision, counters and history before replacing committed state.", badPattern: "A trapping cache setter, unconditional history reset or an aliased writable buffer", goodPattern: "Restore both orders, reject stale halves and malformed rows, then compare rollback and divergent copies against the original. Include empty, wrapped and shared-prefix cases.", checkStages: ["spec-review", "code-review", "post-model", "test-methods"]),
+        ProtocolRule(id: "DJ-26", title: "Propagate typed model and configuration failures", prevention: "Check erased modules when binding them. Apply an eligible projection scale exactly once and use the ordinary layer otherwise. Fail closed on redaction and external access.", badPattern: "A forced cast or try, a suppressed preparation failure, or logging raw input if regex setup fails", goodPattern: "Require a typed refusal for incompatible modules, a valid fallback for ineligible layers, conservative redaction and a loopback-only development default.", checkStages: ["spec-review", "code-review", "post-model", "test-methods"]),
+        ProtocolRule(id: "DJ-27", title: "Preserve sources and committed files during publication", prevention: "Pin regular inputs, verify identity and size through the last read, and load the admitted bytes. Stage privately beside the destination, synchronize and publish atomically.", badPattern: "Removing the destination before copying, following an output symlink or reopening an inspected input by name", goodPattern: "Use disposable aliases, hard links, nonempty directories, FIFOs, read-only sources and failed copies. Require unchanged input and prior output, intact payload and no leaked stage.", checkStages: ["spec-review", "code-review", "test-methods"]),
+        ProtocolRule(id: "DJ-28", title: "Bind persistent memory to authorized requests and commit on success", prevention: "Require explicit opt-in, a verified principal and a session. Honor no-store. Refuse incompatible routes, probe the backbone, roll back failures and count ephemeral writes.", badPattern: "Anonymous persistence, stale memory after a shorter branch, early reset before a throwing write or silent fallback", goodPattern: "Test two principals sharing a label, missing identity, no-store, exact retry, branch changes, zero chunks, failed writes, incompatible launch modes and a disabled fast path.", checkStages: ["spec-review", "code-review", "post-model", "test-methods"]),
+        ProtocolRule(id: "DJ-29", title: "Use exact inference and evaluation controls", prevention: "Resolve equal logits by the lowest valid token ID across all candidate orders. Score complete typed responses and report target-token parity independently of speed.", badPattern: "Selecting the first packed slot, treating a preview substring as correct or treating a passing replay harness as a quality score", goodPattern: "Reverse tied candidates, include padding and check dense IDs. Replay wrong-key, wrong-type and long valid responses with thinking on and off. Record actual scores and coverage.", checkStages: ["spec-review", "code-review", "post-model", "test-methods"]),
+        ProtocolRule(id: "DJ-30", title: "Isolate test lifetimes and bound lazy gradient graphs", prevention: "Materialize random inputs before differentiation. Give every test case its own temporary root, including generated adapters, and clean it on success and failure.", badPattern: "An ever-growing global random graph, suite-only recursive scoping or unowned temporary directories", goodPattern: "Test long graph histories and recursive traits on leaf cases. Repeat the affected suites ten times, compare directory inventories, and check nested throws and symlink safety.", checkStages: ["spec-review", "code-review", "test-methods"])
+    ]
     static let all: [ProtocolRule] = [
         ProtocolRule(id: "DJ-1", title: "Combinatorial Format, Bias, Scale & Source-Precision Matrix", prevention: "Preserve quantization mode (including biased .mxfp4/.mxfp8/.nvfp4 in resolveBase), bias, globalScale, directGlobalScale, non-unit scale, precision == .source, and NF4Linear/NF4SwitchLinear re-freeze after model.unfreeze() across converters, adapters, and mergers.", badPattern: "MLX.quantized(weight, groupSize: g, bits: b, mode: .nvfp4), sparseValues * scale on export, or unfreeze() re-freezing only Quantized without NF4Linear", goodPattern: "WeightConverter.encodeQuantizedTarget(..., packed: packed, base: base), unscaled SparseCOO export, and reFreezeQuantizedModules(in: model)", checkStages: ["spec-review", "code-review", "post-model", "test-methods"]),
         ProtocolRule(id: "DJ-2", title: "Single Shared Helper & Bidirectional Key/Format Resolution", prevention: "Never copy-paste if linear.mode == .affine branches, asymmetric language_model. prefix lookups, stale legacy converter paths, or unverified config.json keys; verify exact config keys against native loaders (qtip_quantization, qat_static_activations, quantization_config), and derive tensor-weighted GGUF quantBreakdown() alongside general.file_type so mixed-quant GGUFs are flagged (#609).", badPattern: "if linear.mode == .affine { super.init(..., bias: linear.bias) } else { super.init(...) } or trusting metadata[\"general.file_type\"] blindly", goodPattern: "Unconditional super.init(..., bias: linear.bias, ..., globalScale: linear.globalScale), header.quantBreakdown(), and native loader config key constants", checkStages: ["spec-review", "code-review"]),
@@ -54,7 +63,7 @@ enum RulesCatalog {
         ProtocolRule(id: "DJ-21", title: "Cross-Engine Runtime, IOGPU Panic Guard, Cross-Prompt KV Isolation, Security & Parser Invariants (10.4k OSS Audit)", prevention: "Enforce MemoryGuard <= 0.80 wired_limit_mb, separate vm.swapusage (xsu_used) from swap-free compressor_page_count and reconcile task_vm_info.compressed + unwired headroom (#614), GDN scratch accounting, and Memory.clearCache() on swap; pass 2-secret concurrent KV isolation and combined PrefixCache+Speculative+ThinkingBudget+RotatingKVCache parity; cancel SSE disconnects immediately, enforce Forward Fairness, deny-by-default auth, multimodal SSRF blocks, GBNF/JSON-Schema DFA/depth/timeout DoS caps, non-RGB VLM handling, upper bounds on top_k/logprobs/n, adapter-SHA prefix keys, shared MTP embeddings, tool-calls in <think>, canonical cache hashing, centralized ENV config, and check-api-compat.", badPattern: "Host KV bleed across prompts, subtracting 100% of swap-free compressor_page_count (#614), zombie SSE decode, unbounded top_k/DFA grammar, duplicate MTP embed_tokens, or scattered ProcessInfo.environment reads", goodPattern: "2-secret KV isolation test, vm.swapusage + task_vm_info.compressed reconciliation (#614), SSE cancel test, deny-by-default auth + SSRF/DFA/param caps, adapter-SHA cache key, and centralized ENV config", checkStages: ["spec-review", "code-review", "post-model", "test-methods"]),
         ProtocolRule(id: "DJ-22", title: "Apple Silicon metalfe NAX Canary, 64-Bit Metal MoE Offsets, 8-Way Concurrency & Multi-Mac Cluster Hygiene", prevention: "Log macOS/Xcode/metalfe version and run 1-token NAX-vs-stock parity canary; enforce 64-bit ulong/size_t byte offsets in all Metal MoE shaders and assert fused SDPA/custom hit-rates via native_kernel_status; include all structural shape/tile discriminators (row-tile chunk count, group size, aligned bounds) in compiled kernel/OpGraph group keys across small + 256k contexts (#604); gate releases with 8-way concurrent Metal + >2048-step quantized decode + Cold-L2 rotating-buffer microbenchmarks; stream shard-before-load with RDMA->TCP fallback and localhost multi-node CI.", badPattern: "32-bit uint byte offsets in Metal MoE mul_mat_id, HeadGroupKey omitting indexer_tile_chunks at 262k context (#604), silent unfused SDPA/CPU fallback, or loading full unsharded weights on cluster Node 0", goodPattern: "64-bit ulong Metal offsets, complete structural tile discriminators in OpGraph/kernel cache keys (#604), metalfe NAX parity canary, native_kernel_status CI assertions, and 8-way stress", checkStages: ["spec-review", "code-review", "post-model", "test-methods"]),
         ProtocolRule(id: "DJ-23", title: "Parallel Worker AGENT_NAME Isolation, Frozen Cross-Slot Contracts, Cooperative Async Tests & Dynamic Test PEMs", prevention: "Assign a unique AGENT_NAME per parallel worker on bus run; freeze cross-slot REST routes and public type/signature tables in spec-review before fan-out; forbid busy-spin async tests without await/timeout; and construct synthetic PEM headers dynamically in tests so scripts/security_audit.sh never flags fixtures.", badPattern: "Shared default AGENT_NAME across parallel bus run workers, unfrozen cross-slot REST routes, tight while !done {} spin loops in async tests, or literal PEM header markers in test fixtures", goodPattern: "AGENT_NAME=agy-f7 bus run --claim ..., frozen spec-review route/type table, deterministic continuations or bounded await/timeout, and [\"-----BEGIN\", \"PRIVATE\", \"KEY-----\"].joined(separator: \" \")", checkStages: ["spec-review", "code-review", "test-methods"])
-    ]
+    ] + inferenceRules
 
     static func matching(id: String?) throws -> [ProtocolRule] {
         guard let id, !id.isEmpty else { return all }
@@ -124,8 +133,21 @@ enum ChecklistsCatalog {
         ChecklistItem(id: "TM-8", stage: "test-methods", ruleId: "DJ-17", prompt: "Test distinct @ParameterInfo mutation isolation, ModelProbe empty-logit guards, withBasaltForwardProbe + 2-turn PromptCache reuse, contained HF snapshots->blobs symlinks, ambiguous [128,3,3,3] Conv2d layout inference, Metal E8M0 1e-37/1e35 scales + 7 E2M1 midpoints, and 3D MoE MACaQ GGUF parity (DJ-17/DJ-18).", command: "swift scripts/defect_journal.swift rules --id DJ-18"),
         ChecklistItem(id: "TM-9", stage: "test-methods", ruleId: "DJ-21", prompt: "Test 2-secret KV isolation, PrefixCache+Speculative+ThinkingBudget parity, RotatingKVCache multi-token SWA eviction, SSE zero-zombie cancel, tight KV non-corruption, non-RGB VLM guard, GBNF/JSON-Schema/top_k DoS refusals, deny-by-default auth + SSRF refusals, tool-calls in <think>, canonical cache hash, and centralized ENV gate (DJ-19..DJ-22).", command: "swift scripts/defect_journal.swift rules --id DJ-21"),
         ChecklistItem(id: "TM-10", stage: "test-methods", ruleId: "DJ-23", prompt: "Verify async tests avoid busy-spin loops (use continuations or bounded await/timeout), synthetic PEM fixtures construct headers dynamically, and parallel worker invocations use unique AGENT_NAME.", command: "swift scripts/defect_journal.swift rules --id DJ-23")
-    ]
-
+    ] + inferenceChecks()
+    private static func inferenceChecks() -> [ChecklistItem] {
+        let stages = [("spec-review", "SR", 12), ("code-review", "CR", 27), ("post-model", "PM", 12), ("test-methods", "TM", 11)]
+        var result: [ChecklistItem] = []
+        for (stage, prefix, first) in stages {
+            let rules = RulesCatalog.inferenceRules.filter { $0.checkStages.contains(stage) }
+            for (index, rule) in rules.enumerated() {
+                let verify = stage == "test-methods" || stage == "post-model"
+                let prompt = verify ? rule.goodPattern : rule.prevention
+                result.append(ChecklistItem(id: "\(prefix)-\(first + index)", stage: stage, ruleId: rule.id,
+                    prompt: prompt, command: "swift scripts/defect_journal.swift rules --id \(rule.id)"))
+            }
+        }
+        return result
+    }
     static func forStage(_ stage: String) throws -> [ChecklistItem] {
         if stage == "all" { return items }
         guard let parsed = JournalStage(rawValue: stage), parsed != .audit else {
@@ -134,7 +156,6 @@ enum ChecklistsCatalog {
         return items.filter { $0.stage == parsed.rawValue }
     }
 }
-
 struct ScanLineContext {
     let path: String
     let lines: [String]
@@ -142,7 +163,6 @@ struct ScanLineContext {
     let trimmed, forwardWindow, surroundingWindow: String
     let hasNVFP4, hasMirror, hasGPULock, hasInvalidateCompiledTraces: Bool
 }
-
 enum JournalScanner {
     static let inlineLowerRangeRx = try! Regex("(?:let|var)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*([A-Za-z_][A-Za-z0-9_]*)\\.lowercased\\(\\)\\.range\\(of:")
     static let varRangeOfRx = try! Regex("(?:let|var)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*([A-Za-z_][A-Za-z0-9_]*)\\.range\\(of:")
@@ -163,7 +183,6 @@ enum JournalScanner {
         }
         return findings
     }
-
     private static func discoverFiles(vcs: ScanVCS, base: String?, in root: String) throws -> [String] {
         let useJJ = vcs == .jj || (vcs == .auto && FileManager.default.fileExists(atPath: URL(fileURLWithPath: root).appendingPathComponent(".jj").path))
         let rawList: [String]
@@ -189,8 +208,7 @@ enum JournalScanner {
         let inScripts = path.hasPrefix("scripts/") || path.contains("/scripts/")
         let inTests = path.hasPrefix("Tests/") || path.contains("/Tests/")
         let inSources = path.hasPrefix("Sources/") || (isExplicit && !inTests && !inScripts)
-        let hasNVFP4 = content.contains(".nvfp4")
-        let hasMirror = content.contains("Mirror(")
+        let hasNVFP4 = content.contains(".nvfp4"), hasMirror = content.contains("Mirror(")
         let hasGPULock = content.contains("basalt-gpu.lock")
         let hasInvalidateCompiledTraces = content.contains("invalidateCompiledTraces")
         var findings: [ScanFinding] = []
@@ -214,16 +232,29 @@ enum JournalScanner {
         }
         return findings
     }
-
+    private static func predeletesCopyTarget(_ code: String, _ window: String) -> Bool {
+        guard code.contains(".removeItem("), code.firstMatch(of: deferStartRx) == nil,
+              let target = code.firstMatch(of: #/\.removeItem\(\s*at:\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)/#)?.1 else { return false }
+        return window.matches(of: #/\.copyItem\(\s*at:(?:[^(),]|\([^()]*\))*,\s*to:\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)/#).contains { $0.1 == target }
+    }
     private static func scanSourceLine(_ ctx: ScanLineContext) -> ScanFinding? {
+        let line = ctx.trimmed.hasPrefix("//") ? "" : ctx.trimmed
+        let code = stripStringLiterals(line)
+        let trap = code.contains("preconditionFailure(") || code.contains("fatalError(")
+        let cacheStub = trap && ctx.path.hasSuffix("KVCache.swift") && ctx.path.contains("/Batch")
+        let forced = code.contains("try! ServerConfig(") || code.contains("try! NSRegularExpression(") || code.contains("as! Raon1GlobalScaledLinear")
         let checks: [(Bool, String, String)] = [
+            (cacheStub, "DJ-25", "Handle empty and restored rows, implement independent copies and validate paired snapshot setters."),
+            (forced || (trap && ctx.path.hasSuffix("/BasaltMLAShim.swift")), "DJ-26", "Validate the projection type or handle initialization errors explicitly."),
+            (predeletesCopyTarget(code, ctx.forwardWindow), "DJ-27", "Stage and publish the copy atomically. Keep existing output intact on failure."),
+            (ctx.path.contains("FWEM") && line.contains("principal") && line.contains("?? \"anonymous\""), "DJ-28", "Keep unverified requests ephemeral."),
             (ctx.trimmed.contains("if linear.mode == .affine") && ctx.forwardWindow.contains("super.init("), "DJ-2", "Mode branching in QuantizedLinear init risks dropping bias/globalScale."),
-            (isBareNVFP4Quantize(ctx), "DJ-1", "Bare MLX.quantized alongside .nvfp4 may drop .global_scale or directGlobalScale."),
+            (isBareNVFP4Quantize(ctx, code), "DJ-1", "Bare MLX.quantized alongside .nvfp4 may drop .global_scale or directGlobalScale."),
             (isPostInitBiasMutation(ctx), "DJ-3", "Assigning @ParameterInfo layer.bias after init traps at runtime."),
             (ctx.trimmed.contains("attributesOfItem(atPath:") && !ctx.surroundingWindow.contains("resolvingSymlinksInPath"), "DJ-3", "Resolve HF symlinks with resolvingSymlinksInPath() before statting shard files."),
             (isHardcodedDistScale(ctx), "DJ-4", "Do not hardcode scale: 20.0 in distributed CLI builder; forward resolvedLoRAScale."),
             (ctx.trimmed.contains("l2Normalized().asType(.float32)"), "DJ-5", "Cast embeddings to .float32 before l2Normalized() to prevent FP16 norm overflow/NaN."),
-            (ctx.trimmed.contains("positionEmbedding.weight."), "DJ-1", "Do not read positionEmbedding.weight directly; call positionEmbedding(indices) so QuantizedEmbedding dequantizes."),
+            (code.contains("positionEmbedding.weight.") && code.replacingOccurrences(of: "positionEmbedding.weight.dim(0)", with: "").contains("positionEmbedding.weight."), "DJ-1", "Do not read positionEmbedding.weight directly; call positionEmbedding(indices) so QuantizedEmbedding dequantizes."),
             (isIncompleteUnfreezeRefreeze(ctx), "DJ-1", "Re-freeze Quantized, NF4Linear, and NF4SwitchLinear modules (or call reFreezeQuantizedModules) after model.unfreeze()."),
             (isLowercasedIndexReuse(ctx), "DJ-8", "Never subscript an original String with Range<String.Index> from .lowercased(); use range(of:options:.caseInsensitive) on the original String."),
             (isOptionalOptionDefault(ctx), "DJ-4", "Avoid @Option on an Optional property with a default value ('var x: T? = ...'); deprecated in ArgumentParser under -warnings-as-errors."),
@@ -232,7 +263,7 @@ enum JournalScanner {
             (isBareProcessWithoutEnv(ctx), "DJ-14", "[dj14-unscrubbed-process-env] Production Process() in Sources/ must set an explicit scrubbed process.environment (never inherit nil environment)."),
             (isOrderedJSONUniqueKeys(ctx), "DJ-15", "[dj15-ordered-json-unique-keys] Never construct Dictionary(uniqueKeysWithValues:) from OrderedJSON.object members (SIGTRAP on duplicate keys); use uniquingKeysWith:."),
             (isSilentEncodeEmptyData(ctx), "DJ-15", "[dj15-silent-encode-empty-data] Never swallow JSON encoding failures with (try? encoder.encode(...)) ?? Data() (returns silent empty HTTP 200); propagate or return an explicit error."),
-            (isOpenWithoutNonblock(ctx), "DJ-16", "[dj16-open-without-nonblock] Pair O_RDONLY | O_NOFOLLOW Darwin.open calls with O_NONBLOCK | O_CLOEXEC so FIFOs or device nodes cannot block threads."),
+            (isOpenWithoutNonblock(ctx), "DJ-16", "[dj16-open-without-nonblock] Use O_NONBLOCK and O_CLOEXEC on no-follow read opens, including lock files created with O_CREAT."),
             (isWrongForwardProbe(ctx), "DJ-17", "[dj17-wrong-forward-probe] Bind withBasaltForwardProbe (not withForwardProbe) for Basalt-native X-Ray traces."),
             (isSharedParameterInfoAlias(ctx), "DJ-17", "[dj17-shared-parameter-alias] Never share one MLXArray variable across multiple @ParameterInfo fields; Module.update mutates parameter storage in-place."),
             (isMetalE8M0Reciprocal(ctx), "DJ-18", "[dj18-metal-e8m0-reciprocal] Avoid 1.0f / sc reciprocal or unscaled max_abs / 6.0f in Metal E8M0 kernels; pre-scale small normals and divide directly (v / sc)."),
@@ -243,7 +274,6 @@ enum JournalScanner {
         }
         return nil
     }
-
     private static func scanSwiftScriptLine(_ ctx: ScanLineContext) -> ScanFinding? {
         if ctx.hasGPULock && isSwiftFileGPULock(ctx.trimmed) {
             return ScanFinding(ruleId: "DJ-11", file: ctx.path, line: ctx.index + 1, message: "[dj11-file-gpu-lock] Use canonical directory GPU lock (/private/tmp/basalt-gpu.lock via mkdir + owner PID file), never open()/flock() on basalt-gpu.lock.", excerpt: ctx.trimmed)
@@ -255,7 +285,6 @@ enum JournalScanner {
         }
         return nil
     }
-
     private static func scanPythonScript(path: String, lines: [String], content: String, isExplicit: Bool) -> [ScanFinding] {
         guard path.hasPrefix("scripts/") || path.contains("/scripts/") || isExplicit else { return [] }
         let hasGPULock = content.contains("basalt-gpu.lock")
@@ -282,20 +311,17 @@ enum JournalScanner {
         return findings
     }
 }
-
 extension JournalScanner {
     private static func isSwiftFileGPULock(_ trimmed: String) -> Bool {
         if trimmed.contains("flock(") { return true }
         guard trimmed.contains("basalt-gpu.lock"), !trimmed.contains("owner") else { return false }
         return trimmed.contains("open(") || trimmed.contains("createFile(atPath:") || trimmed.contains("FileHandle(forWritingAtPath:")
     }
-
     private static func isPythonFileGPULock(_ trimmed: String) -> Bool {
         if trimmed.contains("fcntl.flock(") || trimmed.contains(".flock(") { return true }
         guard trimmed.contains("open("), !trimmed.contains("owner") else { return false }
         return trimmed.contains("basalt-gpu.lock") || trimmed.contains("GPU_LOCK") || trimmed.contains("lock_path") || trimmed.contains("lock_file")
     }
-
     private static func stripStringLiterals(_ line: String) -> String {
         var result = "", inString = false, escaped = false
         for ch in line {
@@ -305,7 +331,6 @@ extension JournalScanner {
         }
         return result
     }
-
     private static func scanSwiftScriptExitInDefer(path: String, lines: [String]) -> [ScanFinding] {
         var findings: [ScanFinding] = [], scopeHasDefer = [false], funcStartDepths = [0], pendingFuncBrace = false
         for index in lines.indices {
@@ -328,12 +353,10 @@ extension JournalScanner {
         }
         return findings
     }
-
     private static func isMirrorClosureCast(_ ctx: ScanLineContext) -> Bool {
         guard ctx.hasMirror, ctx.trimmed.firstMatch(of: mirrorClosureCastRx) != nil else { return false }
         return ctx.trimmed.contains(".value") || ctx.surroundingWindow.contains(".children") || ctx.surroundingWindow.contains("Mirror(")
     }
-
     private static func isSwapWithoutInvalidate(_ ctx: ScanLineContext) -> Bool {
         let inInference = ctx.path.hasPrefix("Sources/BasaltInference/") || ctx.path.contains("/Sources/BasaltInference/")
         guard inInference, ctx.trimmed.contains("update(modules:") else { return false }
@@ -347,23 +370,20 @@ extension JournalScanner {
         }
         return true
     }
-
-    private static func isBareNVFP4Quantize(_ ctx: ScanLineContext) -> Bool {
-        guard ctx.hasNVFP4, ctx.trimmed.contains("MLX.quantized("), !ctx.path.hasSuffix("WeightConverter.swift") else { return false }
+    private static func isBareNVFP4Quantize(_ ctx: ScanLineContext, _ code: String) -> Bool {
+        guard ctx.hasNVFP4, code.contains("MLX.quantized("), !ctx.path.hasSuffix("WeightConverter.swift") else { return false }
+        if code.components(separatedBy: "MLX.quantized(").count == 2, code.contains(#/MLX\.quantized\([^()]*,\s*mode:\s*\.(?:affine|mxfp4|mxfp8)\s*\)\s*$/#) { return false }
         return !ctx.forwardWindow.contains("globalScale") && !ctx.forwardWindow.contains("encodeQuantizedTarget")
     }
-
     private static func isPostInitBiasMutation(_ ctx: ScanLineContext) -> Bool {
         let relevantFile = ctx.path.contains("StaticW4A8") || ctx.path.contains("Linear.swift")
         guard relevantFile, ctx.trimmed.contains("layer.bias =") else { return false }
         return !ctx.forwardWindow.contains("bias:") && !ctx.forwardWindow.contains("MLXNN")
     }
-
     private static func isHardcodedDistScale(_ ctx: ScanLineContext) -> Bool {
         let relevantFile = ctx.path.hasPrefix("Sources/BasaltCLI/") || ctx.path.contains("Distributed")
         return relevantFile && ctx.trimmed.contains(".lora(rank:") && ctx.trimmed.contains("scale: 20.0")
     }
-
     private static func isIncompleteUnfreezeRefreeze(_ ctx: ScanLineContext) -> Bool {
         guard ctx.trimmed.contains("model.unfreeze()") else { return false }
         if ctx.forwardWindow.contains("reFreezeQuantizedModules") { return false }
@@ -371,7 +391,6 @@ extension JournalScanner {
         if inInference { return !(ctx.forwardWindow.contains("Quantized") && ctx.forwardWindow.contains("NF4Linear")) }
         return !ctx.forwardWindow.contains("Quantized")
     }
-
     private static func isLowercasedIndexReuse(_ ctx: ScanLineContext) -> Bool {
         guard ctx.trimmed.contains(".range(of:") else { return false }
         let after = ctx.lines[ctx.index ..< min(ctx.lines.count, ctx.index + 8)].joined(separator: "\n")
@@ -387,7 +406,6 @@ extension JournalScanner {
         guard isLower, let subRx = try? Regex("(?:^|[^A-Za-z0-9_])([a-z_][A-Za-z0-9_]*)\\[(?:[^\\]]*[^A-Za-z0-9_])?\(rVar)(?:[^A-Za-z0-9_]|$)") else { return false }
         return after.matches(of: subRx).contains { $0.output[1].substring != target }
     }
-
     private static func isOptionalOptionDefault(_ ctx: ScanLineContext) -> Bool {
         guard ctx.trimmed.contains("@Option(") else { return false }
         for offset in 0 ..< min(5, ctx.lines.count - ctx.index) {
@@ -397,47 +415,38 @@ extension JournalScanner {
         }
         return false
     }
-
     private static func isBareProcessWithoutEnv(_ ctx: ScanLineContext) -> Bool {
-        guard stripStringLiterals(ctx.trimmed).contains("Process()") else { return false }
+        guard ctx.trimmed.contains("Process"), stripStringLiterals(ctx.trimmed).firstMatch(of: #/(?:^|[^\w.])(?:Foundation\.)?Process\s*\(\s*\)/#) != nil else { return false }
         let after = ctx.lines[ctx.index ..< min(ctx.lines.count, ctx.index + 10)].joined(separator: " ")
         return !after.contains(".environment =")
     }
-
     private static func isOrderedJSONUniqueKeys(_ ctx: ScanLineContext) -> Bool {
         guard ctx.trimmed.contains("Dictionary(uniqueKeysWithValues:") else { return false }
         let expr = ctx.lines[ctx.index ..< min(ctx.lines.count, ctx.index + 3)].joined(separator: " ")
         return expr.contains(".members") || expr.contains("OrderedJSON") || (expr.contains("members") && ctx.surroundingWindow.contains("OrderedJSON"))
     }
-
     private static func isSilentEncodeEmptyData(_ ctx: ScanLineContext) -> Bool {
         ctx.trimmed.contains("?? Data()") && ctx.trimmed.contains("try?") && ctx.trimmed.contains(".encode(")
     }
-
     private static func isOpenWithoutNonblock(_ ctx: ScanLineContext) -> Bool {
-        guard ctx.trimmed.contains("Darwin.open("), ctx.forwardWindow.contains("O_NOFOLLOW"),
-              ctx.forwardWindow.contains("O_RDONLY"), !ctx.forwardWindow.contains("O_CREAT") else { return false }
-        return !ctx.surroundingWindow.contains("O_NONBLOCK")
+        guard ctx.trimmed.contains("open("), !ctx.trimmed.hasPrefix("//"),
+              let flags = ctx.forwardWindow.firstMatch(of: #/(?:^|[^\w.])(?:Darwin\.)?open\([^,]*,\s*((?:O_[A-Z_]+\s*\|\s*)*O_[A-Z_]+)\s*[,)]/#)?.1 else { return false }
+        return flags.contains("O_RDONLY") && flags.contains("O_NOFOLLOW") && !flags.contains("O_NONBLOCK")
     }
-
     private static let paramWrapRx = try! Regex("ParameterInfo\\(wrappedValue:\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*\\)")
-
     private static func isWrongForwardProbe(_ ctx: ScanLineContext) -> Bool {
         let inXRay = ctx.path.contains("XRay") || ctx.path.contains("ForwardProbe") || ctx.path.contains("BadAdapter")
         return inXRay && ctx.trimmed.contains("withForwardProbe(") && !ctx.trimmed.contains("withBasaltForwardProbe(")
     }
-
     private static func isSharedParameterInfoAlias(_ ctx: ScanLineContext) -> Bool {
         guard let m = ctx.trimmed.firstMatch(of: paramWrapRx), let varName = m.output[1].substring else { return false }
         let start = max(0, ctx.index - 6)
         return ctx.lines[start ..< ctx.index].contains { $0.contains("ParameterInfo(wrappedValue: \(varName))") }
     }
-
     private static func isMetalE8M0Reciprocal(_ ctx: ScanLineContext) -> Bool {
         if ctx.trimmed.contains("basalt_quant_e2m1(") && ctx.trimmed.contains("1.0f /") { return true }
         return ctx.trimmed.contains("max_abs / 6.0f") && !ctx.surroundingWindow.contains("16.0f")
     }
-
     private static func isBlindGGUFFileType(_ ctx: ScanLineContext) -> Bool {
         guard ctx.trimmed.contains("general.file_type"), !ctx.path.hasSuffix("GGUFQuantBreakdown.swift") else { return false }
         return !ctx.surroundingWindow.contains("quantBreakdown")
@@ -446,7 +455,6 @@ extension JournalScanner {
 
 enum JournalStore {
     static let defaultRelativePath = ".basalt/defect-journal.jsonl"
-
     static func verifyGitignore(journalPath: String, in root: String) throws -> String {
         let tracked = try ProcessRunner.run(["git", "ls-files", "--error-unmatch", journalPath], in: root)
         if tracked.status == 0 { throw CLIError("Refusing: journal path '\(journalPath)' is tracked in git!", exitCode: 2) }
@@ -454,7 +462,6 @@ enum JournalStore {
         if ignored.status != 0 { throw CLIError("Refusing: journal path '\(journalPath)' is NOT ignored by .gitignore!", exitCode: 2) }
         return resolvedPath(journalPath, in: root)
     }
-
     static func appendEntry(_ entry: JournalEntry, to journalPath: String, allowUnignored: Bool, in root: String) throws -> String {
         let fullPath = allowUnignored ? resolvedPath(journalPath, in: root) : try verifyGitignore(journalPath: journalPath, in: root)
         let url = URL(fileURLWithPath: fullPath)
@@ -472,7 +479,6 @@ enum JournalStore {
         }
         return fullPath
     }
-
     static func loadEntries(from journalPath: String, stage: String?, ruleId: String?, in root: String) throws -> [JournalEntry] {
         let fullPath = resolvedPath(journalPath, in: root)
         guard FileManager.default.fileExists(atPath: fullPath) else { return [] }
@@ -483,7 +489,6 @@ enum JournalStore {
             (stage == nil || entry.stage == stage) && (ruleId == nil || entry.ruleId.caseInsensitiveCompare(ruleId ?? "") == .orderedSame)
         }
     }
-
     static func currentCommitAndJJChange(in root: String) -> (commit: String?, jjChange: String?) {
         let head = (try? ProcessRunner.run(["git", "rev-parse", "--short=12", "HEAD"], in: root))
         let sha = head.flatMap { $0.status == 0 ? $0.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : nil }
@@ -493,7 +498,6 @@ enum JournalStore {
         }
         return (sha, jjOut.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
     }
-
     static func resolvedPath(_ path: String, in root: String) -> String { path.hasPrefix("/") ? path : URL(fileURLWithPath: root).appendingPathComponent(path).path }
 }
 

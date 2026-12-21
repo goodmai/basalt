@@ -49,6 +49,21 @@ struct ConversationSaveFeedbackTests {
         #expect(try await model.repository.load(invalid.id) == nil)
     }
 
+    @Test
+    func saveWarningStringsResolveFromShippingCatalogs() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let message = "Changes to this chat could not be saved."
+        for language in ["en", "ru"] {
+            let folder = root.appending(path: "Localization/\(language).lproj")
+            let bundle = try #require(Bundle(url: folder))
+            let warning = bundle.localizedString(forKey: message, value: "missing", table: nil)
+            let retry = bundle.localizedString(forKey: "Retry", value: "missing", table: nil)
+            #expect(warning == (language == "en" ? message : "Не удалось сохранить изменения в чате."))
+            #expect(retry == (language == "en" ? "Retry" : "Повторить"))
+        }
+    }
+
     private func renderFeedback(model: AppModel, id: ConversationID) throws {
         let spec = VisualSceneSpec(id: .chatConversationRich, width: 800, height: 600)
         let variants: [TraitVariant] = [.lightStandard, .darkStandard, .darkRussian, .init(scheme: .light, localeIdentifier: "ru_RU")]

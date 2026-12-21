@@ -127,7 +127,7 @@ public actor MLXInferenceEngine: InferenceEngine {
             let cuts = resolvedCuts(base: (claim.fork.map { [$0] } ?? []) + anchors, tokens: prompt.tokens, resume: claim.reuse?.reusedTokens ?? 0, boundary: boundary)
             let cached = CachedPrompt(reuse: claim.reuse, cuts: cuts, boundary: boundary, blend: blend, sharedAHit: claim.sharedAHit, sharedACapture: claim.sharedACapture)
             unreleasedLease = nil
-            let launch = try await startLaunch(guardState, prompt: prompt, cached: cached, options: options, leaseID: claim.leaseID)
+            let launch = try await FWEMRequestContext.$current.withValue(Self.makeFWEMRequestContext(fwem: configuration.fwem, request: request, allowStore: settings.cacheStorePolicy.allowStore)) { try await startLaunch(guardState, prompt: prompt, cached: cached, options: options, leaseID: claim.leaseID) }
             launches[claim.leaseID] = launch
             let route = RelayRoute(namespace: namespace, leaseID: claim.leaseID, epoch: guardState.epoch, container: container, alarm: alarm, startsThinking: Self.relayStartsThinking(prompt, constrained: constraint != nil, policy: rendered.policy), confidenceProbe: confidenceProbe, closesThinking: closesThinking)
             return relayStream(launch, request, prompt, constraint, plan, route: route)
