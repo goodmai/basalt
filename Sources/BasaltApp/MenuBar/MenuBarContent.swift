@@ -2,6 +2,7 @@ import BasaltAppCore
 import SwiftUI
 
 public struct MenuBarContent: View {
+    @AppStorage(AppSettings.workspaceKey) private var mode: UIExperienceMode = .simple
     let model: AppModel
     let quickAsk: () -> Void
     @Environment(\.openWindow) private var openWindow
@@ -17,23 +18,29 @@ public struct MenuBarContent: View {
                 updateCard(update)
             }
             Divider()
-            menuRow("New Conversation", systemImage: "square.and.pencil") { show { model.newConversation() } }
-            menuRow("Quick Ask  ⌥Space", systemImage: "sparkles", action: quickAsk)
-            if !model.summaries.isEmpty {
-                Divider()
-                ForEach(model.summaries.prefix(5)) { summary in
-                    Button(summary.title.isEmpty ? "New conversation" : summary.title) {
-                        show { model.selection = summary.id }
+            if mode.policy.allows(.chat) {
+                menuRow("New Conversation", systemImage: "square.and.pencil") { show { model.newConversation() } }
+                menuRow("Quick Ask  ⌥Space", systemImage: "sparkles", action: quickAsk)
+                if !model.summaries.isEmpty {
+                    Divider()
+                    ForEach(model.summaries.prefix(5)) { summary in
+                        Button(summary.title.isEmpty ? "New conversation" : summary.title) {
+                            show { model.selection = summary.id }
+                        }
+                        .buttonStyle(.plain)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                     }
-                    .buttonStyle(.plain)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
                 }
+                Divider()
             }
-            Divider()
-            menuRow("Models", systemImage: "square.stack.3d.up") { openWindow(id: "library") }
-            menuRow("Monitor", systemImage: "gauge.with.dots.needle.33percent") { openWindow(id: "monitor") }
+            if mode.policy.allows(.launcher) {
+                menuRow("Models", systemImage: "square.stack.3d.up") { openWindow(id: "library") }
+            }
+            if mode.policy.allows(.monitor) {
+                menuRow("Monitor", systemImage: "gauge.with.dots.needle.33percent") { openWindow(id: "monitor") }
+            }
             SettingsLink { Label("Settings…", systemImage: "gearshape") }
                 .buttonStyle(.plain)
             menuRow("Quit Basalt", systemImage: "power") { NSApplication.shared.terminate(nil) }

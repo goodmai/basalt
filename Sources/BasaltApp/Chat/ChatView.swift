@@ -5,6 +5,7 @@ struct ChatView: View {
     let store: ChatStore
     var model: AppModel? = nil
     var voice: AudioSessionController? = nil
+    var mode: UIExperienceMode = .simple
     @State private var selected: MessageID?
     @State private var inspecting = false
     @Environment(\.glassSurfacePolicy) private var policy
@@ -17,7 +18,7 @@ struct ChatView: View {
                         messageView(message)
                             .id(message.id)
                             .onTapGesture {
-                                if message.role == .assistant {
+                                if mode.policy.allows(.inspector), message.role == .assistant {
                                     (selected, inspecting) = (message.id, true)
                                 }
                             }
@@ -58,6 +59,9 @@ struct ChatView: View {
             return !accepted.isEmpty
         }
         .navigationTitle(store.state.conversation.title.isEmpty ? "New Conversation" : store.state.conversation.title)
+        .onChange(of: mode) { _, next in
+            if !next.policy.allows(.inspector) { inspecting = false }
+        }
         .inspector(isPresented: $inspecting) {
             InspectorView(
                 store: store,
@@ -67,13 +71,15 @@ struct ChatView: View {
         }
         .toolbar {
             if let model {
-                ComposePickerMenu(model: model)
+                ComposePickerMenu(model: model, mode: mode)
             }
             if let voice {
                 VoiceToolbarItems(voice: voice)
             }
-            Button("Inspector", systemImage: "sidebar.trailing") { inspecting.toggle() }
-                .keyboardShortcut("i", modifiers: [.command, .option])
+            if mode.policy.allows(.inspector) {
+                Button("Inspector", systemImage: "sidebar.trailing") { inspecting.toggle() }
+                    .keyboardShortcut("i", modifiers: [.command, .option])
+            }
         }
     }
 
@@ -87,7 +93,8 @@ struct ChatView: View {
             onRegenerate: { store.send(.regenerateFrom(message: message.id, reply: MessageID(), run: RunID())) },
             onEditImage: { part in store.send(.editGeneratedImage(part)) },
             onReadAloud: voice.map { controller in { controller.store.send(.readAloud(message.id, message.text)) } },
-            isSpeaking: speaking
+            isSpeaking: speaking,
+            showStages: mode.policy.allows(.inspector)
         )
     }
 
@@ -175,6 +182,7 @@ struct MessageRow: View {
     var onEditImage: (GeneratedImagePart) -> Void = { _ in }
     var onReadAloud: (() -> Void)? = nil
     var isSpeaking = false
+    var showStages = false
 
     var body: some View {
         content
@@ -228,10 +236,10 @@ struct MessageRow: View {
                 if let branch {
                     HStack(spacing: 10) {
                         BranchSwitcherView(branch: branch, onSelect: onSelectBranch)
-                        ReceiptLine(message: message)
+                        ReceiptLine(message: message, showStages: showStages)
                     }
                 } else {
-                    ReceiptLine(message: message)
+                    ReceiptLine(message: message, showStages: showStages)
                 }
             }
         }
@@ -314,13 +322,14 @@ struct AttachmentChip: View {
 
 struct ReceiptLine: View {
     let message: MessageSnapshot
+    var showStages = false
 
     var body: some View {
         let parts = [
             message.receipt?.model,
             message.receipt?.tokensPerSecond.map { String(format: "%.1f tok/s", $0) },
             message.receipt?.stages.flatMap { stages in stages.contains(where: \.isCloud) ? String(format: "☁︎ cloud $%.4f", stages.compactMap(\.cost).reduce(0, +)) : nil },
-            message.receipt?.stages.map { $0.map { "\($0.stage) \($0.model) \($0.ms) ms" }.joined(separator: ", ") },
+            showStages ? message.receipt?.stages.map { $0.map { "\($0.stage) \($0.model) \($0.ms) ms" }.joined(separator: ", ") } : nil,
             message.state == .stopped ? "stopped" : nil,
             message.state == .failed ? "failed" : nil,
         ].compactMap { $0 }

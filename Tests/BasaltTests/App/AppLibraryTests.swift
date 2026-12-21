@@ -13,6 +13,14 @@ struct AppLibraryTests {
     static let fits = ModelFit(fits: true, level: "comfortable", requiredBytes: 8 << 30, availableBytes: 20 << 30)
     static let tooBig = ModelFit(fits: false, level: "insufficient", requiredBytes: 40 << 30, availableBytes: 20 << 30, warning: "needs 40 GB")
 
+    @Test(arguments: ["moeTieredStreaming", "Streaming", "Perfect", "unrecognized"], [true, false])
+    func expertStreamingPreviewLevels(_ level: String, _ fits: Bool) throws {
+        let data = Data(#"{"fit_level":"\#(level)","fits":\#(fits)}"#.utf8)
+        let fit = try LibraryClient.fit(data)
+        #expect(fit.fits == fits)
+        #expect(fit.canStreamExperts == (fits && (level == "moeTieredStreaming" || level == "Streaming")))
+    }
+
     @Test("Only org/name repo ids with safe characters are accepted")
     func repoIDs() {
         #expect(LibraryReducer.isRepoID("mlx-community/gemma-4-12B-it-qat-4bit"))

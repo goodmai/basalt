@@ -48,6 +48,9 @@ public enum OffscreenSceneRenderer {
     ) throws(VisualTestError) -> RenderedBitmap {
         let suiteName = "app.basalt.visual.\(UUID().uuidString)"
         let defaults = isolatedDefaults(suiteName: suiteName)
+        if spec.id == .menuBarPopover || spec.id == .settingsTabs {
+            AppSettings.setWorkspaceMode(.pro, in: defaults)
+        }
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let colorScheme: ColorScheme = variant.scheme == .dark ? .dark : .light
         let policy = GlassSurfacePolicy(

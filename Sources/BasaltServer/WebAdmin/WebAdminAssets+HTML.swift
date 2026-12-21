@@ -31,6 +31,7 @@ public enum WebAdminAssets {
       <button id="layout-reset" class="btn btn-secondary" type="button" data-i18n="action.reset_layout">Reset Grid</button>
     </div>
   </header>
+  \#(workspaceHTML)
 
   <section id="auth-banner" class="banner banner-warn hidden" role="alert">
     <span data-i18n="auth.required">API key required to poll admin endpoints.</span>
@@ -257,6 +258,7 @@ public enum WebAdminAssets {
       <button id="theme-toggle" class="btn btn-secondary" type="button" data-i18n="action.theme">Theme</button>
     </div>
   </header>
+  \#(workspaceHTML)
 
   <main class="chat-shell" role="main">
     <section id="chat-transcript" class="chat-transcript" aria-live="polite" aria-label="Conversation Transcript"></section>
@@ -272,8 +274,8 @@ public enum WebAdminAssets {
             <option value="high">high</option>
           </select>
         </label>
-        <label class="field-check"><input id="toggle-web-search" type="checkbox" /><span>Web Search</span></label>
-        <label class="field-check"><input id="toggle-mcp" type="checkbox" checked /><span>MCP Tools</span></label>
+        <label class="field-check" id="toggle-search-label"><input id="toggle-web-search" type="checkbox" /><span>Web Search</span></label>
+        <label class="field-check" id="toggle-mcp-label"><input id="toggle-mcp" type="checkbox" checked /><span>MCP Tools</span></label>
         <label class="btn btn-secondary upload-btn">
           <span data-i18n="chat.attach">Attach Image/Audio</span>
           <input id="media-upload" type="file" accept="image/*,audio/*" class="sr-only" />

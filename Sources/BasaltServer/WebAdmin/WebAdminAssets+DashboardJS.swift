@@ -2,6 +2,7 @@ import Foundation
 
 extension WebAdminAssets {
     public static let dashboardJS = #"""
+\#(workspaceJS)
 (function () {
   "use strict";
 
@@ -207,7 +208,7 @@ extension WebAdminAssets {
   }
 
   async function refreshOverview() {
-    if (authPaused || document.visibilityState === "hidden") { return; }
+    if (authPaused || document.visibilityState === "hidden" || document.documentElement.dataset.workspace === "labs") { return; }
     const res = await apiFetch("/admin/api/overview");
     if (!res.ok) { return; }
     const data = await res.json();

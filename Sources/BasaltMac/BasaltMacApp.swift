@@ -72,48 +72,95 @@ struct MenuBarLabel: View {
 @main
 struct BasaltMacApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    @AppStorage(AppSettings.workspaceKey) private var mode: UIExperienceMode = .simple
     @State private var arenaStore = ArenaStore()
     @State private var settingsSearchModel = SettingsSearchModel()
     @State private var themeStudioModel = OKLCHThemeStudioModel()
     private var model: AppModel? { delegate.model }
+
+    private var missingEngine: some View {
+        ContentUnavailableView("The engine is missing", systemImage: "exclamationmark.triangle",
+                               description: Text("Basalt.app carries its engine in Contents/Helpers/basalt. Set BASALT_HELPER to run from a build folder."))
+    }
+
+    private var restrictedWorkspace: some View {
+        ContentUnavailableView("Choose another workspace in the main window", systemImage: "rectangle.3.group")
+    }
+
+    @ViewBuilder
+    private func engineWindow<Content: View>(
+        requiring capability: ModeCapabilityPolicy.Capability,
+        @ViewBuilder content: (AppModel) -> Content
+    ) -> some View {
+        if !mode.policy.allows(capability) {
+            restrictedWorkspace
+        } else if let model {
+            content(model)
+        } else {
+            missingEngine
+        }
+    }
+
+    @SceneBuilder
+    private var engineWindows: some Scene {
+        Window("Monitor", id: "monitor") {
+            engineWindow(requiring: .monitor) { MonitorView(store: $0.monitor) }
+        }
+        .keyboardShortcut("m", modifiers: [.command, .option])
+        Window("Models", id: "library") {
+            engineWindow(requiring: .launcher) { model in
+                if mode.policy.allows(.studio) {
+                    LibraryView(store: model.library)
+                } else {
+                    WorkspaceLauncher(model: model, presets: false)
+                }
+            }
+        }
+        .keyboardShortcut("l", modifiers: [.command, .option])
+        Window("Weight Observatory", id: "observatory") {
+            engineWindow(requiring: .observatory) { ObservatoryRootView(store: $0.observatory) }
+        }
+        .keyboardShortcut("o", modifiers: [.command, .option])
+        Window("Compose Profiles", id: "compose") {
+            engineWindow(requiring: .launcher) { model in
+                if mode.policy.allows(.rawCompose) {
+                    ComposeProfilesView(store: model.composeProfiles)
+                } else {
+                    WorkspaceLauncher(model: model, presets: true)
+                }
+            }
+        }
+        .keyboardShortcut("c", modifiers: [.command, .option])
+        Window("AskAI / TalkAI", id: "ask-talk-overlay") {
+            engineWindow(requiring: .chat) { AskTalkOverlayHost(model: $0) }
+        }
+        .keyboardShortcut("k", modifiers: [.command, .option])
+    }
 
     var body: some Scene {
         WindowGroup("Basalt", id: "main") {
             if let model {
                 RootView(model: model).frame(minWidth: 720, minHeight: 480)
             } else {
-                ContentUnavailableView("The engine is missing", systemImage: "exclamationmark.triangle",
-                                       description: Text("Basalt.app carries its engine in Contents/Helpers/basalt. Set BASALT_HELPER to run from a build folder."))
+                missingEngine
             }
         }
+        .commands { WorkspaceCommands() }
         Window("Arena", id: "arena") {
-            ArenaRootView(store: arenaStore)
+            if mode.policy.allows(.studio) {
+                ArenaRootView(store: arenaStore)
+            } else {
+                restrictedWorkspace
+            }
         }
         .keyboardShortcut("a", modifiers: [.command, .option])
-        Window("Monitor", id: "monitor") {
-            if let model { MonitorView(store: model.monitor) }
-        }
-        .keyboardShortcut("m", modifiers: [.command, .option])
-        Window("Models", id: "library") {
-            if let model { LibraryView(store: model.library) }
-        }
-        .keyboardShortcut("l", modifiers: [.command, .option])
-        Window("Weight Observatory", id: "observatory") {
-            if let model { ObservatoryRootView(store: model.observatory) }
-        }
-        .keyboardShortcut("o", modifiers: [.command, .option])
-        Window("Compose Profiles", id: "compose") {
-            if let model { ComposeProfilesView(store: model.composeProfiles) }
-        }
-        .keyboardShortcut("c", modifiers: [.command, .option])
-        Window("AskAI / TalkAI", id: "ask-talk-overlay") {
-            if let model {
-                AskTalkOverlayHost(model: model)
-            }
-        }
-        .keyboardShortcut("k", modifiers: [.command, .option])
+        engineWindows
         Window("Settings Search", id: "settings-search") {
-            SettingsSearchView(model: settingsSearchModel)
+            if mode.policy.allows(.studio) {
+                SettingsSearchView(model: settingsSearchModel)
+            } else {
+                restrictedWorkspace
+            }
         }
         .keyboardShortcut("/", modifiers: [.command, .option])
         Window("OKLCH Theme Studio", id: "theme-studio") {

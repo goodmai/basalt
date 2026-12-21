@@ -16,6 +16,12 @@ public struct ModelFit: Sendable, Equatable {
     public var availableBytes: Int64
     public var warning: String?
 
+    public var canStreamExperts: Bool {
+        guard fits else { return false }
+        let streaming = FitLevel.moeTieredStreaming
+        return level == streaming.rawValue || level == String(describing: streaming)
+    }
+
     public init(fits: Bool, level: String, requiredBytes: Int64, availableBytes: Int64, warning: String? = nil) {
         (self.fits, self.level, self.requiredBytes, self.availableBytes, self.warning) = (fits, level, requiredBytes, availableBytes, warning)
     }

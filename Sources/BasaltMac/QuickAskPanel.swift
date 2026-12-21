@@ -1,5 +1,6 @@
 import AppKit
 import BasaltApp
+import BasaltAppCore
 import SwiftUI
 
 final class QuickAskPanel: NSPanel {
@@ -43,6 +44,7 @@ final class QuickAskController: NSObject, NSWindowDelegate {
 
     func toggle() {
         if let panel, panel.isVisible { return panel.close() }
+        guard AppSettings.workspaceMode().policy.allows(.chat) else { return }
         let panel = QuickAskPanel()
         panel.delegate = self
         let store = model.openQuickAsk()

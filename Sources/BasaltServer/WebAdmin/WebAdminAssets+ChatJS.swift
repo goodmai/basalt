@@ -2,6 +2,7 @@ import Foundation
 
 extension WebAdminAssets {
     public static let chatJS = #"""
+\#(workspaceJS)
 (function () {
   "use strict";
 
@@ -213,6 +214,21 @@ extension WebAdminAssets {
       }).join("\n\n");
       downloadFile("basalt-chat.md", md, "text/markdown");
     });
+    const locale = localStorage.getItem("basalt.admin.locale.v1") || "en";
+    fetch("/admin/assets/i18n.json", { headers: authHeaders() })
+      .then(response => {
+        if (!response.ok) throw new Error("Localization unavailable");
+        return response.json();
+      })
+      .then(({ locales }) => {
+        const dict = locales[locale] || locales.en;
+        document.documentElement.lang = locales[locale] ? locale : "en";
+        document.documentElement.dir = document.documentElement.lang === "ar" ? "rtl" : "ltr";
+        document.querySelectorAll("[data-i18n]").forEach(element => {
+          const key = element.dataset.i18n;
+          if (Object.hasOwn(dict, key)) element.textContent = dict[key];
+        });
+      }).catch(() => {});
     loadModels();
   });
 })();

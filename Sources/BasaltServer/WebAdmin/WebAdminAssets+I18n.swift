@@ -16,6 +16,18 @@ public enum WebAdminI18n {
     }
 
     public static let canonicalKeys: [String] = [
+        "workspace.title",
+        "workspace.simple",
+        "workspace.advanced",
+        "workspace.pro",
+        "workspace.labs",
+        "workspace.preview",
+        "workspace.forge",
+        "workspace.forgeDetail",
+        "workspace.compression",
+        "workspace.compressionDetail",
+        "workspace.shield",
+        "workspace.shieldDetail",
         "action.apply",
         "action.clear_hot",
         "action.clear_ssd",
@@ -210,6 +222,18 @@ extension WebAdminI18n {
     }
 
     private static let english: [String: String] = [
+        "workspace.title": "Workspace",
+        "workspace.simple": "Simple",
+        "workspace.advanced": "Advanced",
+        "workspace.pro": "Pro",
+        "workspace.labs": "Labs",
+        "workspace.preview": "Labs · Coming soon",
+        "workspace.forge": "Grandmaster’s Forge",
+        "workspace.forgeDetail": "Train chess and draughts adapters, combine them and test them in the arena.",
+        "workspace.compression": "Compression Alchemy",
+        "workspace.compressionDetail": "Compare size and quality at 8, 4, 3 and 2 bits.",
+        "workspace.shield": "Surgeon and Shield",
+        "workspace.shieldDetail": "Inspect an attention head and check the effect of a repair.",
         "action.apply": "Validate & Apply",
         "action.clear_hot": "Clear Hot",
         "action.clear_ssd": "Clear SSD",
@@ -250,6 +274,18 @@ extension WebAdminI18n {
     ]
 
     private static let russian: [String: String] = [
+        "workspace.title": "Рабочее пространство",
+        "workspace.simple": "Простой",
+        "workspace.advanced": "Расширенный",
+        "workspace.pro": "Профи",
+        "workspace.labs": "Лаборатория",
+        "workspace.preview": "Лаборатория · Скоро",
+        "workspace.forge": "Кузница гроссмейстера",
+        "workspace.forgeDetail": "Обучите адаптеры для шахмат и шашек, объедините их и испытайте на арене.",
+        "workspace.compression": "Алхимия сжатия",
+        "workspace.compressionDetail": "Сравните размер и качество при квантовании до 8, 4, 3 и 2 бит.",
+        "workspace.shield": "Хирург и щит",
+        "workspace.shieldDetail": "Изучите голову внимания и проверьте результат исправления.",
         "action.apply": "Проверить и применить",
         "action.clear_hot": "Очистить RAM",
         "action.clear_ssd": "Очистить SSD",
