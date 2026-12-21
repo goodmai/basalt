@@ -87,7 +87,7 @@ extension MLXInferenceEngine {
         }
     }
 
-    private func runCorpusTraining(
+    func runCorpusTraining(
         _ request: CorpusTrainRequest,
         fetched: FetchedCorpus,
         split: PreparedCorpusSplit,
@@ -130,7 +130,7 @@ extension MLXInferenceEngine {
         return report
     }
 
-    private static func validateCorpusRequest(_ request: CorpusTrainRequest) throws(BasaltError) {
+    static func validateCorpusRequest(_ request: CorpusTrainRequest) throws(BasaltError) {
         try request.corpus.validate(prefix: "train")
         try validateCorpusTrainingBounds(request)
         try validateCorpusAdapterConstraints(request)
