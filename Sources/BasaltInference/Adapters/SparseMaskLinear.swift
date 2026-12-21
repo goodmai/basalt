@@ -369,9 +369,11 @@ public enum FishMaskCalibrator: Sendable {
             restores.append((t.fullPath, t.linear))
         }
         PHMAdapterApplicator.updateLeafModules(in: model, updates: swaps)
+        if !swaps.isEmpty { model.invalidateCompiledTraces() }
         defer {
             PHMAdapterApplicator.updateLeafModules(in: model, updates: restores)
             model.unfreeze()
+            PHMAdapterApplicator.reFreezeQuantizedModules(in: model)
             MLXInferenceEngine.settle(model)
         }
         var accum: [String: MLXArray] = [:]

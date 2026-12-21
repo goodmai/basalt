@@ -57,6 +57,7 @@ public final class IA3AdapterContainer: ModelAdapter, Sendable {
         try load(into: model)
         _ = PHMAdapterApplicator.fuse(in: model)
         model.unfreeze()
+        PHMAdapterApplicator.reFreezeQuantizedModules(in: model)
         MLXInferenceEngine.settle(model)
     }
 

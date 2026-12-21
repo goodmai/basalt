@@ -123,9 +123,7 @@ public enum SparseTokenRowAdapter {
         }
         PHMAdapterApplicator.updateLeafModules(in: model, updates: updates)
         model.unfreeze()
-        for (_, module) in model.namedModules() where module is Quantized {
-            module.freeze(recursive: false)
-        }
+        PHMAdapterApplicator.reFreezeQuantizedModules(in: model)
         MLXInferenceEngine.settle(model)
         return updates.map(\.0)
     }

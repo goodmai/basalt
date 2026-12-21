@@ -256,13 +256,13 @@ extension SpectralLoRAApplicator {
         decomp: SpectralDecomposition,
         params: PreparedFactorParams,
         into out: inout PreparedFactorMaps
-    ) {
+    ) throws(BasaltError) {
         out.a[target.fullPath] = decomp.a
         out.b[target.fullPath] = decomp.b
         out.ranks[target.fullPath] = params.rank
         out.scales[target.fullPath] = params.scale
         if params.initMethod.modifiesBaseWeight {
-            out.residuals[target.fullPath] = makePreparedResidual(for: target.linear, denseResidual: decomp.residual)
+            out.residuals[target.fullPath] = try makePreparedResidual(for: target.linear, denseResidual: decomp.residual)
         }
     }
 
@@ -312,7 +312,7 @@ extension SpectralLoRAApplicator {
                     method: params.initMethod, options: params.options
                 )
             }
-            appendDecomposed(target: target, decomp: decomp, params: params, into: &out)
+            try appendDecomposed(target: target, decomp: decomp, params: params, into: &out)
             if index % 8 == 7 { Memory.clearCache() }
         }
         Memory.clearCache()
@@ -375,10 +375,10 @@ extension SpectralLoRAApplicator {
         return out
     }
 
-    private static func makePreparedResidual(for linear: Linear, denseResidual: MLXArray) -> SpectralPreparedResidual {
+    private static func makePreparedResidual(for linear: Linear, denseResidual: MLXArray) throws(BasaltError) -> SpectralPreparedResidual {
         let computeDType = PEFTLoRAReader.computeType(of: linear)
         if let meta = QuantAlignedTargetFormat.from(linear: linear), SpectralLoRALinear.usesCustomBaseWrapper(linear) {
-            let pack = QuantAlignedQuantizer.quantize(
+            let pack = try QuantAlignedQuantizer.quantize(
                 denseResidual, format: meta.format, dtype: computeDType, directGlobalScale: meta.directGlobalScale
             )
             return .custom(pack)
@@ -451,7 +451,7 @@ extension SpectralLoRAApplicator {
                     weight: dense, stats: layerStats, rank: params.rank, scale: params.scale,
                     mode: params.initMethod, options: params.options
                 )
-                appendDecomposed(target: target, decomp: decomp, params: params, into: &out)
+                try appendDecomposed(target: target, decomp: decomp, params: params, into: &out)
                 if index % 8 == 7 { Memory.clearCache() }
             }
         }

@@ -22,7 +22,7 @@ extension QuantizedSpectralLoRALinear {
         switch spec.initMethod {
         case .standard:
             let parts = try SpectralLoRAMath.decompose(weight: dense, rank: spec.rank, scale: spec.scale, method: .standard)
-            let pack = QuantAlignedQuantizer.quantize(
+            let pack = try QuantAlignedQuantizer.quantize(
                 dense, format: spec.format, dtype: spec.computeDType, directGlobalScale: spec.directGlobalScale
             )
             return (pack, parts.a, parts.b)
@@ -40,7 +40,7 @@ extension QuantizedSpectralLoRALinear {
             return (res.packed, res.a, res.b)
         case .olora:
             let parts = try SpectralLoRAMath.decompose(weight: dense, rank: spec.rank, scale: spec.scale, method: .olora)
-            let pack = QuantAlignedQuantizer.quantize(
+            let pack = try QuantAlignedQuantizer.quantize(
                 parts.residual, format: spec.format, dtype: spec.computeDType, directGlobalScale: spec.directGlobalScale
             )
             return (pack, parts.a, parts.b)
@@ -53,7 +53,7 @@ extension QuantizedSpectralLoRALinear {
         default:
             let parts = try SpectralLoRAMath.decompose(weight: dense, rank: spec.rank, scale: spec.scale, method: spec.initMethod)
             let resDense = spec.initMethod.modifiesBaseWeight ? parts.residual : dense
-            let pack = QuantAlignedQuantizer.quantize(
+            let pack = try QuantAlignedQuantizer.quantize(
                 resDense, format: spec.format, dtype: spec.computeDType, directGlobalScale: spec.directGlobalScale
             )
             return (pack, parts.a, parts.b)
@@ -116,7 +116,7 @@ extension QuantizedSpectralLoRALinear {
         let computeDType = PEFTLoRAReader.computeType(of: layer)
         let merged = mergedDense.asType(computeDType)
         if layer.mode == .nvfp4, layer.globalScale != nil {
-            let pack = QuantAlignedQuantizer.quantize(merged, format: .nvfp4, dtype: computeDType)
+            let pack = QuantAlignedQuantizer.repackNVFP4(merged, dtype: computeDType)
             return QuantizedLinear(
                 weight: pack.wq,
                 bias: layer.bias,

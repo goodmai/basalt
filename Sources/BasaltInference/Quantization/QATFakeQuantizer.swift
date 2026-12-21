@@ -12,7 +12,8 @@ public enum QATFakeQuantizer {
         bits: Int = 4,
         groupSize: Int = 64
     ) -> MLXArray {
-        let clampedBits = [2, 3, 4, 8].contains(bits) ? bits : 4
+        guard weight.ndim > 0, weight.size > 0 else { return weight }
+        let clampedBits = QATGridSpec.affineBits.contains(bits) ? bits : 4
         let wf = weight.asType(.float32)
         let dequant = fakeQuantizeUniform(stopGradient(wf), bits: clampedBits, groupSize: groupSize)
         return (wf + stopGradient(dequant - wf)).asType(weight.dtype)
@@ -26,7 +27,9 @@ public enum QATFakeQuantizer {
         alreadyRotated: Bool = false,
         scaleDType: DType = .float32
     ) -> MLXArray {
+        guard weight.ndim > 0, weight.size > 0 else { return weight }
         let isMACaQ = grid.kind == .macaqAffine || grid.kind == .macaqMXFP4 || grid.kind == .macaqLearnedLevels
+        if isMACaQ, (try? grid.validate()) == nil { return weight }
         let workDType: DType = (!isMACaQ && weight.dtype == .bfloat16) ? .bfloat16 : .float32
         let wf = weight.dtype == workDType ? weight : weight.asType(workDType)
         let detached = stopGradient(wf)
@@ -138,8 +141,8 @@ extension QATFakeQuantizer {
         groupSize: Int,
         scaleDType: DType = .float32
     ) -> MLXArray {
-        if w.ndim >= 2, w.dim(-1).isMultiple(of: groupSize), [2, 3, 4, 6, 8].contains(bits) {
-            let src = scaleDType.isFloatingPoint ? w.asType(scaleDType) : w
+        if w.ndim >= 2, QATGridSpec.supportsAffine(bits: bits, groupSize: groupSize), w.dim(-1).isMultiple(of: groupSize) {
+            let src = [DType.float16, .float32, .bfloat16].contains(scaleDType) ? w.asType(scaleDType) : w
             let outDT: DType = w.dtype == .bfloat16 ? .bfloat16 : .float32
             let (wq, scales, biases) = MLX.quantized(src, groupSize: groupSize, bits: bits, mode: .affine)
             return dequantized(wq, scales: scales, biases: biases, groupSize: groupSize, bits: bits, mode: .affine, dtype: outDT)
@@ -214,6 +217,7 @@ extension QATFakeQuantizer {
     }
 
     private static func fakeQuantizeUniform(_ wf: MLXArray, bits: Int, groupSize: Int) -> MLXArray {
+        guard QATGridSpec.affineBits.contains(bits) else { return wf }
         let cols = max(1, wf.dim(-1))
         let effectiveGroup = (groupSize > 0 && cols.isMultiple(of: groupSize)) ? groupSize : cols
         let origShape = wf.shape

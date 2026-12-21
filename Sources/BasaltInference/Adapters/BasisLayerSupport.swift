@@ -130,7 +130,7 @@ enum BasisLayerSupport: Sendable {
     static func fusedQuantizedMergedLinear(_ ql: QuantizedLinear, merged: MLXArray) -> QuantizedLinear {
         let dtype = PEFTLoRAReader.computeType(of: ql)
         if ql.mode == .nvfp4, ql.globalScale != nil {
-            let pack = QuantAlignedQuantizer.quantize(merged, format: .nvfp4, dtype: dtype)
+            let pack = QuantAlignedQuantizer.repackNVFP4(merged, dtype: dtype)
             return QuantizedLinear(
                 weight: pack.wq,
                 bias: ql.bias,
@@ -163,8 +163,8 @@ enum BasisLayerSupport: Sendable {
             return NF4Linear(dense: merged, bias: nf4.bias, groupSize: nf4.groupSize)
         }
         if let rgs = customBase as? Raon1GlobalScaledLinear {
-            let pack = QuantAlignedQuantizer.quantize(merged, format: .nvfp4, dtype: .bfloat16, directGlobalScale: true)
-            return Raon1GlobalScaledLinear(weight: pack.wq, scales: pack.scales, globalScale: pack.globalScale!, bias: rgs.bias)
+            let pack = QuantAlignedQuantizer.repackNVFP4(merged, dtype: .bfloat16, directGlobalScale: true)
+            return Raon1GlobalScaledLinear(weight: pack.wq, scales: pack.scales, globalScale: pack.globalScale, bias: rgs.bias)
         }
         if let ql = customBase as? QuantizedLinear {
             return fusedQuantizedMergedLinear(ql, merged: merged)

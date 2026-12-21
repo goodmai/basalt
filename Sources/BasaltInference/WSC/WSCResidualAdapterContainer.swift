@@ -289,6 +289,7 @@ package enum WSCResidualApplicator {
         }
         PHMAdapterApplicator.updateLeafModules(in: model, updates: updates)
         model.unfreeze()
+        PHMAdapterApplicator.reFreezeQuantizedModules(in: model)
         MLXInferenceEngine.settle(model)
         return updates.map(\.0)
     }

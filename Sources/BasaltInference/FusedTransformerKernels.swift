@@ -1,6 +1,7 @@
 import BasaltCore
 import Foundation
 import MLX
+import MLXLMCommon
 import MLXNN
 
 public enum GatedActivation: Int, Sendable, CaseIterable {
@@ -307,7 +308,9 @@ public final class FusedRMSNormQuantizedLinear: QuantizedLinear {
                 }
             }
         }
+        guard !updates.isEmpty else { return 0 }
         PHMAdapterApplicator.updateLeafModules(in: model, updates: updates)
+        model.invalidateCompiledTraces()
         return fusedCount
     }
 

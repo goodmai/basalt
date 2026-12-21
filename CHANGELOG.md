@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Quant-aligned Swift callers (#1651)** now use `try QuantAlignedQuantizer.quantize(...)` and handle `BasaltError` on incompatible layouts. Raw packs allow leading batch axes. Three-dimensional NVFP4 packs carry one global scale per expert in both conventions. LoftQ, IR-QLoRA and QPiSSA take matrices. QPiSSA validates rank 1–256, power iterations 0–16 and positive finite scale. FP16, BF16 and FP32 remain supported.
+- **Affine QAT (#1650)** uses the deployment quantizer for 2, 3, 4, 5, 6 and 8 bits at group sizes 32, 64 and 128, including the 5-bit path.
+
 ### H-Net validation and Swift migration
 
 - H-Net now checks frozen spatial plans per batch row and rejects incompatible snapshots before changing the resident cache or its rollback history (#1631, #1633).

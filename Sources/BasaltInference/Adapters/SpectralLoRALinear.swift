@@ -230,8 +230,8 @@ extension SpectralLoRALinear {
             return NF4Linear(dense: merged, bias: nf4.bias, groupSize: nf4.groupSize)
         }
         if let rgs = customBase as? Raon1GlobalScaledLinear {
-            let pack = QuantAlignedQuantizer.quantize(merged, format: .nvfp4, dtype: .bfloat16, directGlobalScale: true)
-            return Raon1GlobalScaledLinear(weight: pack.wq, scales: pack.scales, globalScale: pack.globalScale!, bias: rgs.bias)
+            let pack = QuantAlignedQuantizer.repackNVFP4(merged, dtype: .bfloat16, directGlobalScale: true)
+            return Raon1GlobalScaledLinear(weight: pack.wq, scales: pack.scales, globalScale: pack.globalScale, bias: rgs.bias)
         }
         if let ql = customBase as? QuantizedLinear {
             return QuantizedSpectralLoRALinear.quantizedFusedLinear(layer: ql, mergedDense: merged)
@@ -258,7 +258,7 @@ extension SpectralLoRALinear {
             if initMethod.modifiesBaseWeight {
                 let resDense = factors.residual
                     ?? (SpectralLoRAMath.baseDenseWeight(of: linear) - SpectralLoRAMath.factorProduct(a: factors.a, b: factors.b, scale: scale))
-                let pack = QuantAlignedQuantizer.quantize(
+                let pack = try QuantAlignedQuantizer.quantize(
                     resDense, format: customMeta.format, dtype: dtype, directGlobalScale: customMeta.directGlobalScale
                 )
                 base = try makeCustomBase(from: pack, original: linear)

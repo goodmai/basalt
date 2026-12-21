@@ -68,10 +68,16 @@ public struct QATGridSpec: Sendable, Equatable, Codable {
         return try from(target: target)
     }
 
+    package static let affineBits = [2, 3, 4, 5, 6, 8]
+
+    package static func supportsAffine(bits: Int, groupSize: Int) -> Bool {
+        affineBits.contains(bits) && [32, 64, 128].contains(groupSize)
+    }
+
     public func validate() throws(BasaltError) {
         switch kind {
         case .affine:
-            guard [2, 3, 4, 5, 6, 8].contains(bits), [32, 64, 128].contains(groupSize) else {
+            guard Self.supportsAffine(bits: bits, groupSize: groupSize) else {
                 throw .invalidRequestStructure(details: "qat: affine grid requires bits in 2/3/4/5/6/8 and groupSize in 32/64/128")
             }
         case .mxfp4:

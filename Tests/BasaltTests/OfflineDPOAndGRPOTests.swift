@@ -487,7 +487,7 @@ struct OfflineDPOAndGRPOReadinessTests {
         let model = try TinyModel.make(.qwen3)
         let targetPath = "model.layers.3.self_attn.q_proj"
         let orig = try #require(model.namedModules().first { $0.0 == targetPath }?.1 as? Linear)
-        let pack = QuantAlignedQuantizer.quantize(orig.weight.asType(.float32), format: .nvfp4, dtype: .bfloat16, directGlobalScale: true)
+        let pack = try QuantAlignedQuantizer.quantize(orig.weight.asType(.float32), format: .nvfp4, dtype: .bfloat16, directGlobalScale: true)
         let rgs = Raon1GlobalScaledLinear(weight: pack.wq, scales: pack.scales, globalScale: pack.globalScale!, bias: orig.bias)
         try MLXInferenceEngine.replace(targetPath, with: rgs, in: model)
         let probeIn = MLXArray([Int32(5), 19, 42, 7, 13, 21, 9, 31])[.newAxis]

@@ -53,7 +53,7 @@ struct QuantAlignedPEFTTests {
                 .nvfp4,
             ]
             for format in formats {
-                let rtnPack = QuantAlignedQuantizer.quantize(weight, format: format, dtype: .bfloat16)
+                let rtnPack = try QuantAlignedQuantizer.quantize(weight, format: format, dtype: .bfloat16)
                 let rtnDiff = weight - rtnPack.dequantizeToFloat32()
                 let rtnErr = sqrt((rtnDiff * rtnDiff).sum()).item(Float.self)
 
@@ -79,7 +79,7 @@ struct QuantAlignedPEFTTests {
         try withRandomState(MLXRandom.RandomState(seed: 1133)) {
             let weight = (MLXRandom.normal([128, 128]) * 0.2).asType(.float32)
             for format in [QuantAlignedTargetFormat.affine(bits: 4, groupSize: 32), .nf4(groupSize: 32), .mxfp4, .nvfp4] {
-                let rtnPack = QuantAlignedQuantizer.quantize(weight, format: format, dtype: .bfloat16)
+                let rtnPack = try QuantAlignedQuantizer.quantize(weight, format: format, dtype: .bfloat16)
                 let rtnDiff = weight - rtnPack.dequantizeToFloat32()
                 let rtnErr = sqrt((rtnDiff * rtnDiff).sum()).item(Float.self)
                 let qpOpts = QuantAlignedDecomposeOptions(rank: 16, scale: 1.0, dtype: .float32)
@@ -97,13 +97,13 @@ struct QuantAlignedPEFTTests {
             let yNF4 = wNF4(x)
             #expect(yNF4.shape == [1, 4, 64] && !yNF4.asType(.float32).asArray(Float.self).contains { !$0.isFinite })
 
-            let raonPack = QuantAlignedQuantizer.quantize(dense.weight, format: .nvfp4, dtype: .bfloat16, directGlobalScale: true)
+            let raonPack = try QuantAlignedQuantizer.quantize(dense.weight, format: .nvfp4, dtype: .bfloat16, directGlobalScale: true)
             let raon = Raon1GlobalScaledLinear(weight: raonPack.wq, scales: raonPack.scales, globalScale: raonPack.globalScale!)
             let wRaon = try #require(try SpectralLoRALinear.wrappedModule(linear: raon, rank: 4, scale: 4.0, initMethod: .loftq, loftqIterations: 3) as? Linear)
             let yRaon = wRaon(x)
             #expect(yRaon.shape == [1, 4, 64] && !yRaon.asType(.float32).asArray(Float.self).contains { !$0.isFinite })
 
-            let nvPack = QuantAlignedQuantizer.quantize(dense.weight, format: .nvfp4, dtype: .bfloat16, directGlobalScale: false)
+            let nvPack = try QuantAlignedQuantizer.quantize(dense.weight, format: .nvfp4, dtype: .bfloat16, directGlobalScale: false)
             let qNV = QuantizedLinear(
                 weight: nvPack.wq, bias: nil, scales: nvPack.scales, biases: nil,
                 groupSize: 16, bits: 4, mode: .nvfp4, globalScale: nvPack.globalScale
@@ -184,7 +184,7 @@ struct QuantAlignedPEFTTests {
             #expect(throws: BasaltError.self) {
                 _ = try QALoRAConfig(rank: 4, groupSize: 32).validate(inputDim: 48, outputDim: 64)
             }
-            let mxPack = QuantAlignedQuantizer.quantize(dense.weight, format: .mxfp4, dtype: .bfloat16)
+            let mxPack = try QuantAlignedQuantizer.quantize(dense.weight, format: .mxfp4, dtype: .bfloat16)
             let mxQL = QuantizedLinear(weight: mxPack.wq, bias: nil, scales: mxPack.scales, biases: nil, groupSize: 32, bits: 4, mode: .mxfp4)
             let mxQA = try QuantizedQALoRALinear(linear: mxQL, rank: 4, groupSize: 32, scale: 4.0)
             #expect(throws: BasaltError.self) { _ = try mxQA.fusedZeroDequant() }
@@ -231,7 +231,7 @@ extension QuantAlignedPEFTTests {
         try withRandomState(MLXRandom.RandomState(seed: 1135)) {
             let heavy = (MLXRandom.normal([64, 128]) * MLXRandom.normal([64, 128]) * 0.3).asType(.float32)
             for format in [QuantAlignedTargetFormat.nf4(groupSize: 32), .affine(bits: 4, groupSize: 32)] {
-                let rtn = QuantAlignedQuantizer.quantize(heavy, format: format, dtype: .bfloat16)
+                let rtn = try QuantAlignedQuantizer.quantize(heavy, format: format, dtype: .bfloat16)
                 let ieq = try IRQLoRAInitializer.elasticQuantize(weight: heavy, format: format, config: IRQLoRAConfig(entropyWeight: 1.0, distortionCap: 1.02))
                 let rtnErr = heavy - rtn.dequantizeToFloat32()
                 let ieqErr = heavy - ieq.dequantizeToFloat32()
@@ -341,7 +341,7 @@ extension QuantAlignedPEFTTests {
             let denseBias = MLXArray.full([64], values: MLXArray(Float(0.25)), dtype: .bfloat16)
             let x = (MLXRandom.normal([1, 4, 64], dtype: .float32) * 0.25).asType(.bfloat16)
 
-            let nvPack = QuantAlignedQuantizer.quantize(denseWeight, format: .nvfp4, dtype: .bfloat16, directGlobalScale: false)
+            let nvPack = try QuantAlignedQuantizer.quantize(denseWeight, format: .nvfp4, dtype: .bfloat16, directGlobalScale: false)
             let qNV = QuantizedLinear(
                 weight: nvPack.wq, bias: denseBias, scales: nvPack.scales, biases: nil,
                 groupSize: 16, bits: 4, mode: .nvfp4, globalScale: nvPack.globalScale
@@ -357,7 +357,7 @@ extension QuantAlignedPEFTTests {
             let nvDiff = abs(fusedNV(x).asType(.float32) - qaNV(x).asType(.float32)).max().item(Float.self)
             #expect(nvDiff.isFinite && nvDiff < 0.5)
 
-            let mxPack = QuantAlignedQuantizer.quantize(denseWeight, format: .mxfp4, dtype: .bfloat16)
+            let mxPack = try QuantAlignedQuantizer.quantize(denseWeight, format: .mxfp4, dtype: .bfloat16)
             let qMX = QuantizedLinear(
                 weight: mxPack.wq, bias: denseBias, scales: mxPack.scales, biases: nil,
                 groupSize: 32, bits: 4, mode: .mxfp4
