@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+## 0.23.0 — 2026-12-21
+
+Measured on Mac16,8 (Apple M4 Pro 16-core GPU, 24 GB / 273 GB/s), Swift 6.4 (`strict concurrency .v6`), `4,064` Swift files (`1,058,701` LOC), `8,208` Swift Testing `@Test` cases, `0` unallowlisted concurrency hatches, `mlx-swift 0.33.1`.
+
+### Offline Alignment & Safety Audit Ecosystem (`86/86` Complete, `#1494`)
+- **Complete 86-Method Offline Audit Suite behind `--audit` (`#1550`, `#1583`, `#1585`, `#1588`, `#1591`, `#1596`, `#1598`, `#1599`, `#1605`, `#1607`, `#1609`, `#1617`).** Completed all 18 waves (`86/86` methods) of deterministic offline safety, alignment, prompt-boundary, fine-tuning, safeguard, interpretability, readout, behavior, and deception diagnostics across `BasaltCore` and `BasaltCLI` (`basalt compose --audit-only` + direct CLI), documented all Waves 10–18 methods in `docs/compose.md`, scoped Vivaria pinned-digest checks (`#1606`), and locked parity with `AuditAll86MethodsContractTests` (`<= 1e-12` direct-vs-Compose parity, `report-only`, `requiresAuditFlag == true`).
+- **Release CLI `--audit` Verification (`22f1fa4`):** **`64/64 PASS`** (`0` failures) across all Wave 7 and Waves 10–18 offline JSON fixtures using the Release `Basalt` binary.
+
+### Multi-Game Solvers (`#1365`), 6-Axis Frontier Math Apparatus (`#1310`) & Four Workspace Modes (`#1603`)
+- **Multi-Game Search, MCTS & PlayStrategy Bridges (`#1365`, `#1620`).** Added `FairyStockfishSearchAndUCI` (variant search & UCI engine core), `CrazyAraPolicyCodecAndMCTS` (policy/value codec & PUCT MCTS), `PolygamesDilatedUNetAndPUCT` (dilated U-Net policy/value evaluation & PUCT), and `LudiiStdioAndPlayStrategyAdapter` (`MultiGameVariantKey` + stdio/PlayStrategy bridges).
+- **Frontier Math Adapters & 6-Axis Verification Apparatus (`#1310`, `#1620`).** Added `AlphaEvolveBilinearMatmulCore` (Strassen/Winograd bilinear matmul search & verifier), `AlphaEvolveScheduleMutatorCore`, `LeanKernelProofCertificateCore`, and `FrontierMathTriageCore` (92/92 new Swift Testing cases across 18 suites, `0` concurrency hatches).
+- **Four Workspace Modes for macOS & Offline Web Admin (`#1603`, `#1604`).** Shipped four focused workspace modes across `BasaltMac` and offline `/admin`.
+
+### 2027 Frontier Architectures, PHOTON 7-Wave Stack, Uzu/DFlash Parity & Model Loaders
+- **2027 Frontier & Monograph 1 Waves 14–15 (`#1592`, `#1594`, `#1595`, `#1610`, `#1611`, `#1614`, `#1616`).** Landed `MatFormer`/`Matryoshka` (aligned RoPE/Quest cache contract `#1615`), `Cartesia H-Net` (with solo fallback), `LLaDA 2.0 MoE`, `GatedDeltaNet`, `Titans-MAC`, 15 additional Monograph 1 layers/architectures/pipelines (`#816`), Meta Muse Glimmer 1.5 30B (`#1489`), and VAE batch/epsilon materialization before `valueAndGrad` (`#1613`).
+- **PHOTON 7-Wave Orchestration (`#1593`), DFlash2 Uzu Parity (`#1491`, `#1493`), & Upstream HF FP8 (`#1600`, `#1608`).** Landed 7-wave PHOTON Weaver/DFlash-4/UltraFast/LongContext/TurboOps/Engram/Looped bridge stack, `+176%` DFlash speedup beating Uzu on `LFM2.5-1.2B` and `Qwen3.5-4B` `code_lru`, Mirai-M LFM2.5/Qwen3.5 converter + `Inkling2` `fusedRelPos` fix + `mlx-swift 0.33.1`, upstream HF FP8 `weight_scale_inv` loader (`#1600`), diffusion burst decode TPS telemetry fix (`#1601`), DFlash cache (`#1584`), ZeRO-2 UMA oracle (`#1586`), ExpertPack alias/disk guards (`#1587`), and `#1602` post-merge hardening.
+
+### Live Release Real-Model Regression (Gate C + 10/10 Agent Tool-Use + Model X-Ray Glassbox MCP)
+Measured on Release `Basalt` (`22f1fa4`, `mlx-swift 0.33.1` `mlx.metallib`) on Apple M4 Pro 24 GB:
+- **`goodmai/gemma-4-12B-it-PV-MACaQ-4bit-MXFP4-MLX`:** Gate C **`0` failures** (`34.23 tok/s` SLO / `38.11` p50 / `64.70` p95, prefill `59.79 tok/s`, `48.9%` BW util, `8.93 GB` GPU peak, `100%` native kernels, `mtpAcceptance 0.780`, prefix reuse `53/85`, soak `3/3` `rss_delta=0.0 MB`, `606==606` OFF/ON, `0` degenerate outputs); **10/10 Agent Tool-Use `8/10` (OFF) / `8/10` (ON)** (valid JSON on all calls); **Model X-Ray MCP `4/4` PASS** (`model_describe`, `model_tensors`, `kv_inspect`, `trace_run`).
+- **`goodmai/NVIDIA-Nemotron-3-Nano-4B-4bit`:** Gate C **`0` failures** (`69.50 tok/s` SLO / `72.42` mean / `85.49` p95, prefill `121.65 tok/s`, `48.5%` BW util, `3.10 GB` GPU peak, `21/21` Mamba layers healthy with `0` non-finite / `0` saturated, `lookupAcceptance 0.489`, prefix reuse `50/88`, soak `3/3` `rss_delta=0.0 MB`); **10/10 Agent Tool-Use `10/10` (OFF) / `9/10` (ON)** (`61.89 tok/s` decode, `285.37 tok/s` prefill, `100%` native kernels); **Model X-Ray MCP `4/4` PASS**.
+- **`Qwen/Qwen3-0.6B-FP8` (upstream HF FP8 `weight_scale_inv`, `#1600`):** **10/10 Agent Tool-Use `9/10` (OFF) / `9/10` (ON)** (`114.24 tok/s` decode, `600.92 tok/s` prefill, `ttft_p50 0.022s`, `47.1%` BW util, `100%` native kernels, `0` fallbacks); **Model X-Ray MCP `4/4` PASS**.
+
 ## 0.22.0 — 2026-12-18
 
 Measured on Mac16,8 (Apple M4 Pro 16-core GPU, 24 GB / 273 GB/s), Swift 6.4 (`strict concurrency .v6`), `3,822` Swift files (`1,004,187` LOC), `7,774` Swift Testing `@Test` cases, `0` unallowlisted concurrency hatches.

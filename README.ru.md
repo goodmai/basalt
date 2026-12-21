@@ -23,7 +23,7 @@
 📖 **Монография 7:** [Трёхмерная визуализация и проекции пространств весов и архитектур MoE (2000–2027)](docs/monograph/weight-viz-3d.ru.md), автор Алексей Боклаг, на русском и английском ([все](docs/monograph/README.md)) · чек-лист [#1429](https://github.com/goodmai/basalt/issues/1429)
 
 [![Сайт](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Релиз v0.22.0](https://img.shields.io/badge/release-v0.22.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.22.0)
+[![Релиз v0.23.0](https://img.shields.io/badge/release-v0.23.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.23.0)
 [![CI Release](https://img.shields.io/badge/CI%20Release-passing-brightgreen)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Аудит безопасности](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![Лицензия: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
@@ -50,6 +50,12 @@
 <p align="center"><sub>Запускает модели с открытыми весами на Apple Silicon. Семейства с верификацией по логитам перечислены ниже; проверенные сборки размещены на <a href="https://huggingface.co/goodmai">huggingface.co/goodmai</a> (см. <a href="docs/models.md#verified-models">docs/models.md</a>). Модели Anthropic имеют закрытые веса и не входят в набор; <i>API</i> Anthropic поддерживается, поэтому Claude Code общается напрямую с локальными моделями.</sub></p>
 
 **Пять возможностей в одном репозитории:** локальный сервер инференса с поддержкой OpenAI/Anthropic/MCP, универсальное квантование «из любого формата в любой» и обучение LoRA/PV-MACaQ, декларативная мультимодельная оркестрация `basalt compose`, живой микроскоп **Model X-Ray (Glass-Box)** (`xray` / `glassbox`) и нативное приложение для macOS 27 Liquid Glass.
+
+### Что нового в v0.23.0 ([список изменений](CHANGELOG.md))
+
+- **Полный офлайн-аудит `86/86` (`--audit`), мульти-игровые солверы (`#1365`) и 6-осевой математический аппарат (`#1310`).** Завершены все 18 волн (`86/86` методов) офлайн-аудита безопасности, выравнивания, интерпретируемости и поведения (`64/64 PASS` на Release CLI `--audit`, `AuditAll86MethodsContractTests`, `docs/compose.md`), добавлены ядра `Fairy-Stockfish`, `CrazyAra`, `Polygames` и `Ludii`/`PlayStrategy`, а также `AlphaEvolve` (билинейный matmul и мутатор расписаний) и `LeanKernelProofCertificate` (`#1620`), и 4 режима рабочего пространства в `BasaltMac` и офлайн `/admin` (`#1604`).
+- **Модели фронтира 2027, 7-волновой стек PHOTON, паритет Uzu/DFlash (`+176%`) и `mlx-swift 0.33.1`.** Добавлены `MatFormer`/`Matryoshka`, `Cartesia H-Net`, `LLaDA 2.0 MoE`, `GatedDeltaNet`, `Titans-MAC`, Meta Muse Glimmer 1.5 30B (`#1489`), волны 14–15 Монографии 1 (`#1610`, `#1611`), 7-волновая оркестрация PHOTON (`#1593`), ускорение DFlash2 быстрее Uzu на `LFM2.5-1.2B`/`Qwen3.5-4B` (`#1491`) и загрузчик upstream HF FP8 `weight_scale_inv` (`#1600`).
+- **Живая регрессия релиза (Gate C + 10/10 Agent Tool-Use + Model X-Ray Glassbox MCP).** На M4 Pro 24 ГБ (`4,064` Swift-файлов, `8,208` `@Test`, `0` люков конкурентности): `gemma-4-12B-it-PV-MACaQ-4bit-MXFP4-MLX` (`34.23 tok/s` SLO, `8.93 ГБ`, `8/10` tool-use OFF/ON, `4/4` X-Ray MCP), `NVIDIA-Nemotron-3-Nano-4B-4bit` (`69.50 tok/s` SLO, все `21/21` слои Mamba здоровы, **`10/10`** tool-use OFF / `9/10` ON, `4/4` X-Ray MCP) и `Qwen3-0.6B-FP8` (`114.24 tok/s`, `9/10` tool-use OFF/ON, `4/4` X-Ray MCP) — `100%` нативные ядра Metal, `0` фоллбэков.
 
 ### Что нового в v0.22.0 ([список изменений](CHANGELOG.md))
 

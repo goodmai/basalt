@@ -23,7 +23,7 @@
 📖 **모노그래프 7:** Aleksei Boklag 저 [가중치 공간 및 MoE 아키텍처의 3D 시각화와 투영 (2000–2027)](docs/monograph/weight-viz-3d.en.md), EN·RU 지원([전체 보기](docs/monograph/README.md)) · 체크리스트 [#1429](https://github.com/goodmai/basalt/issues/1429)
 
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Release v0.22.0](https://img.shields.io/badge/release-v0.22.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.22.0)
+[![Release v0.23.0](https://img.shields.io/badge/release-v0.23.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.23.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Security Audit](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)

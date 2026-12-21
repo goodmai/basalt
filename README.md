@@ -23,7 +23,7 @@
 📖 **Monograph 7:** [3D visualization and projections of weight spaces and MoE architectures (2000–2027)](docs/monograph/weight-viz-3d.en.md) by Aleksei Boklag, in EN & RU ([all](docs/monograph/README.md)) · checklist [#1429](https://github.com/goodmai/basalt/issues/1429)
 
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Release v0.22.0](https://img.shields.io/badge/release-v0.22.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.22.0)
+[![Release v0.23.0](https://img.shields.io/badge/release-v0.23.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.23.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Security Audit](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
@@ -50,6 +50,12 @@
 <p align="center"><sub>Runs open-weight models on Apple Silicon. Logit-verified families below; verified packs live in <a href="https://huggingface.co/goodmai">huggingface.co/goodmai</a> (see <a href="docs/models.md#verified-models">docs/models.md</a>). Anthropic's models are closed-weight and not in the hive; the Anthropic <i>API</i> is supported so Claude Code talks directly to local models.</sub></p>
 
 **Five things in one repo:** a local inference server speaking OpenAI/Anthropic/MCP, universal any-to-any quantization & LoRA/PV-MACaQ training, declarative multi-model `basalt compose`, a live **Model X-Ray (Glass-Box)** (`xray` / `glassbox`) microscope, and a native macOS 27 Liquid Glass app.
+
+### What's new in v0.23.0 ([changelog](CHANGELOG.md))
+
+- **Complete `86/86` Offline Audit Suite (`--audit`), Multi-Game Solvers (`#1365`) & 6-Axis Math Apparatus (`#1310`).** Finished all 18 waves (`86/86` methods) of offline safety, alignment, safeguard, interpretability, readout, and deception audits (`64/64 PASS` on Release CLI `--audit` fixtures, `AuditAll86MethodsContractTests`, `docs/compose.md`), shipped `Fairy-Stockfish`, `CrazyAra`, `Polygames`, and `Ludii`/`PlayStrategy` multi-game cores plus `AlphaEvolve` bilinear matmul/schedule mutator and `LeanKernelProofCertificate` math cores (`#1620`), and added four workspace modes across `BasaltMac` and offline `/admin` (`#1604`).
+- **2027 Frontier Models, PHOTON 7-Wave Stack, Uzu/DFlash Parity (`+176%`) & `mlx-swift 0.33.1`.** Landed `MatFormer`/`Matryoshka`, `Cartesia H-Net`, `LLaDA 2.0 MoE`, `GatedDeltaNet`, `Titans-MAC`, Meta Muse Glimmer 1.5 30B (`#1489`), Monograph 1 Waves 14–15 (`#1610`, `#1611`), 7-wave PHOTON orchestration (`#1593`), DFlash2 beating Uzu on `LFM2.5-1.2B`/`Qwen3.5-4B` (`#1491`), and upstream HF FP8 `weight_scale_inv` loading (`#1600`).
+- **Verified Live Release Regression (Gate C + 10/10 Agent Tool-Use + Model X-Ray Glassbox MCP).** On M4 Pro 24 GB (`4,064` Swift files, `8,208` `@Test` cases, `0` concurrency hatches): `gemma-4-12B-it-PV-MACaQ-4bit-MXFP4-MLX` (`34.23 tok/s` SLO, `8.93 GB`, `8/10` tool-use OFF/ON, `4/4` X-Ray MCP), `NVIDIA-Nemotron-3-Nano-4B-4bit` (`69.50 tok/s` SLO, `21/21` Mamba layers healthy, **`10/10`** tool-use OFF / `9/10` ON, `4/4` X-Ray MCP), and `Qwen3-0.6B-FP8` (`114.24 tok/s`, `9/10` tool-use OFF/ON, `4/4` X-Ray MCP) — `100%` native Metal kernels, `0` fallbacks.
 
 ### What's new in v0.22.0 ([changelog](CHANGELOG.md))
 
