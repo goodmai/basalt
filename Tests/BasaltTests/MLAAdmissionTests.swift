@@ -14,7 +14,8 @@ struct MLAAdmissionTests {
     @Test func combinedLayoutChecksTheInputAndOutputAxes() throws {
         for weight in [
             MLXArray.zeros([160, 31]), MLXArray.zeros([159, 32]), MLXArray.zeros([160, 32], dtype: .int32),
-            MLXArray.zeros([160, 8, 4])
+            MLXArray.zeros([160, 8, 4]), MLXArray.zeros([160, 32], dtype: .complex64),
+            Device.withDefaultDevice(.cpu) { MLXArray.zeros([160, 32], dtype: .float64) }
         ] {
             let layer = Linear(weight: weight)
             #expect(throws: ModelFactoryError.self) {
@@ -22,6 +23,14 @@ struct MLAAdmissionTests {
             }
         }
         try BasaltMLAProjections.combined(Linear(32, 160, bias: false)).validate(config, context: "combined")
+    }
+
+    @Test func overflowedAttentionScaleIsRejected() {
+        let invalid = BasaltMLAConfig(
+            heads: 2, kvLoraRank: 32, qkNopeHeadDim: 64, qkRopeHeadDim: 8, vHeadDim: 16,
+            ropeScaling: ["factor": .float(2), "mscale_all_dim": .float(Float.greatestFiniteMagnitude)])
+        #expect(!invalid.scale.isFinite)
+        #expect(throws: ModelFactoryError.self) { try invalid.validate(context: "scale") }
     }
 
     @Test func perHeadLayoutChecksBothDirections() throws {
@@ -107,6 +116,7 @@ extension MLAAdmissionTests {
         let invalid = [
             combined(scales, nil), combined(byteScales, byteScales), combined(scales, scales, group: 0),
             combined(scales, .zeros([160, 2])), combined(scales, scales.asType(.float16)),
+            combined(scales.asType(.complex64), scales.asType(.complex64)),
             combined(scales, nil, mode: .mxfp4), combined(byteScales, scales, mode: .mxfp4),
             combined(byteScales, nil, mode: .mxfp8), combined(byteScales, nil, mode: .nvfp4),
             combined(.ones([159, 1]), .zeros([159, 1])), combined(scales, scales, group: 64)

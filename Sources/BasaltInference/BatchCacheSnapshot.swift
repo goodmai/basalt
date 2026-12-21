@@ -41,7 +41,7 @@ struct BatchCacheSnapshot {
     }
 
     var dense: Bool {
-        tensors.isEmpty || (tensors.count == 2 && tensors[0].dtype.isFloatingPoint && tensors[0].dtype == tensors[1].dtype)
+        tensors.isEmpty || (tensors.count == 2 && tensors[0].dtype.isRealInferenceFloat && tensors[0].dtype == tensors[1].dtype)
     }
 
     func padding(after header: [String], withPositions: Bool = false) -> [Int]? {

@@ -156,6 +156,9 @@ public struct BasaltMLAConfig: Sendable, Equatable {
               latentElementsPerToken <= limit, qkNopeHeadDim + vHeadDim <= limit / heads else {
             throw ModelFactoryError.invalidConfiguration("\(context) MLA dimensions exceed the MLX axis limit")
         }
+        guard scale.isFinite, scale > 0 else {
+            throw ModelFactoryError.invalidConfiguration("\(context) MLA attention scale must be positive and finite")
+        }
         guard qkRopeHeadDim.isMultiple(of: 2) else {
             throw ModelFactoryError.invalidConfiguration(
                 "\(context) MLA rotates qk_rope_head_dim in pairs, got \(qkRopeHeadDim)")
@@ -211,7 +214,7 @@ public enum BasaltMLAProjections {
 
     private static func logicalShape(_ projection: BasaltMultiLinearProjection) -> [Int]? {
         guard let q = projection as? BasaltQuantizedMultiLinear else {
-            return projection.weight.dtype.isFloatingPoint ? projection.weight.shape : nil
+            return projection.weight.dtype.isRealInferenceFloat ? projection.weight.shape : nil
         }
         let layout = PackedLinearLayout(groupSize: q.groupSize, bits: q.bits, mode: q.mode)
         return layout.logicalShape(q.weight, scales: q.scales, biases: q.biases)
@@ -236,7 +239,7 @@ public enum BasaltMLAProjections {
             guard layout.logicalShape(q.weight, scales: q.scales, biases: q.biases) == expected else {
                 throw refuse("kv_b_proj packed layout does not match \(expected)")
             }
-        } else if !kvB.weight.dtype.isFloatingPoint || kvB.weight.shape != expected {
+        } else if !kvB.weight.dtype.isRealInferenceFloat || kvB.weight.shape != expected {
             throw refuse("kv_b_proj requires a floating-point matrix with shape \(expected)")
         }
     }

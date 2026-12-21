@@ -1,6 +1,12 @@
 import BasaltCore
 import MLX
 
+extension DType {
+    var isRealInferenceFloat: Bool {
+        self == .float16 || self == .bfloat16 || self == .float32
+    }
+}
+
 struct PackedLinearLayout {
     let groupSize: Int
     let bits: Int
@@ -24,7 +30,7 @@ struct PackedLinearLayout {
         guard weight.dim(-1) * 32 == width * bits else { return nil }
         switch mode {
         case .affine:
-            guard let biases, scales.dtype.isFloatingPoint, biases.dtype == scales.dtype,
+            guard let biases, scales.dtype.isRealInferenceFloat, biases.dtype == scales.dtype,
                   biases.shape == scales.shape else { return nil }
         default:
             guard scales.dtype == .uint8, biases == nil else { return nil }

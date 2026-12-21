@@ -83,7 +83,8 @@ struct BatchCacheSnapshotTests {
         let invalid = [
             [data(5)], [data(5), data(5)], [data(5, rows: 2), data(3, rows: 2)],
             [data(5, rows: 2), MLXArray(Int32(1))],
-            [data(5, rows: 2).asType(.int32), data(5, rows: 2)]
+            [data(5, rows: 2).asType(.int32), data(5, rows: 2)],
+            [data(5, rows: 2).asType(.complex64), data(5, rows: 2).asType(.complex64)]
         ]
         for pair in invalid {
             target.metaState = source.metaState
