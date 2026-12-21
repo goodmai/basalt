@@ -1,0 +1,14 @@
+version: 2
+name: sculta-local
+models:
+  cad:
+    source: goodmai/Qwen3-0.6B-4bit
+  vision:
+    source: mlx-community/gemma-4-e2b-it-4bit
+pipeline:
+  answer:
+    routes:
+      - model: cad
+pipelines:
+  reference:
+    answer: vision
