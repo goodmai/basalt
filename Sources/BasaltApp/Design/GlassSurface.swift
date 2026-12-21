@@ -110,10 +110,16 @@ struct WorkspaceActionStyle: ButtonStyle {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.isEnabled) private var isEnabled
     var prominent = false
+    private static let lightDanger = OKLCHThemeGenerator.lightPalette(from: OKLCHThemeSeed.presets[0]).danger.swiftUIColor
+    private static let darkDanger = OKLCHThemeGenerator.darkPalette(derivedFrom: OKLCHThemeSeed.presets[0]).danger.swiftUIColor
+
+    static func danger(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? darkDanger : lightDanger
+    }
 
     func makeBody(configuration: Configuration) -> some View {
         let emphasized = isEnabled && prominent
-        let label = configuration.role == .destructive ? Color.red : colorScheme.glassLabel
+        let label = configuration.role == .destructive ? Self.danger(colorScheme) : colorScheme.glassLabel
         let fill = emphasized ? Color.accentColor : colorScheme.glassLabel
         configuration.label
             .symbolRenderingMode(.monochrome)

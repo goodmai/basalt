@@ -34,6 +34,15 @@ struct Wave17StudioVisualTests {
         try #require(image.width == 1920 && image.height == 1360)
         let pixels = image.rgba
         try #require(pixels.count == image.width * image.height * 4)
+        var destructive = 0
+        for y in 1104..<1164 {
+            for x in 560..<912 {
+                let offset = (y * image.width + x) * 4
+                let red = Int(pixels[offset])
+                if red > max(Int(pixels[offset + 1]), Int(pixels[offset + 2])) + 64 { destructive += 1 }
+            }
+        }
+        #expect(destructive > 32, "Compose delete action \(variant.slug)")
         let symbols = (0..<6).map { (29 + 43 * $0)..<(71 + 43 * $0) }
         let titles = 510..<930
         for region in symbols + [titles] {
