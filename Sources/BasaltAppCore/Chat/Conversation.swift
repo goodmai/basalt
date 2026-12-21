@@ -67,6 +67,10 @@ public struct Receipt: Sendable, Equatable, Codable {
     public var timeToFirstToken: Duration?
     public var tokensPerSecond: Double?
     public var stages: [StageReceipt]?
+    package var sculta: Bool?
+    package var observedModel: String?
+    package var finishReason: String?
+    package var elapsedSeconds: Double?
 
     public init(model: String? = nil) { self.model = model }
 }
@@ -140,6 +144,8 @@ public struct ChatRequest: Sendable, Equatable, Encodable {
     public var messages: [Message]
     public var stream = true
     public var streamOptions = StreamOptions()
+    package var scultaAttachments: [ChatAttachment] = []
+    package var needsScultaImage = false
 
     enum CodingKeys: String, CodingKey {
         case model, messages, stream
@@ -148,6 +154,7 @@ public struct ChatRequest: Sendable, Equatable, Encodable {
 
     public init(_ conversation: ConversationSnapshot) {
         model = conversation.model
+        needsScultaImage = conversation.messages.last?.attachments.isEmpty == false
         let system = conversation.systemPrompt.map { [Message(role: .system, content: $0)] } ?? []
         messages = system + conversation.messages.filter { !$0.prompt.isEmpty }.map { Message(role: $0.role, content: $0.prompt) }
     }

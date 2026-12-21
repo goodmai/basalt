@@ -4,6 +4,7 @@ import Hummingbird
 import HummingbirdTesting
 import NIOCore
 import Testing
+@testable import BasaltAppCore
 @testable import BasaltCLI
 @testable import BasaltCore
 @testable import BasaltInference
@@ -35,7 +36,7 @@ struct ScultaCheckpointTests {
         }
         let prompt = images.isEmpty
             ? "Build exactly one box. Width 60, depth 30, height 4 mm. Centre at x=0 y=0 z=2. No other parts."
-            : "Recreate the shapes in the reference image as an assembly. Treat the base as 24 mm wide. Use integer mm."
+            : Self.environment["BASALT_SCULTA_REFERENCE_PROMPT"] ?? "Recreate the shapes in the reference image as an assembly. Treat the base as 24 mm wide. Use integer mm."
         let request = ScultaGeneration.request(prompt: prompt, images: images)
         let result = try await log.step("generate") { try await orchestrator.generate(request: request) }
         log.record("output", "stop \(result.finishReason) tokens \(result.completionTokens) reasoning \(result.reasoningTokens ?? 0)")
@@ -57,6 +58,9 @@ struct ScultaCheckpointTests {
         let app = Application(router: server.makeRouter())
         let headers: HTTPFields = [.authorization: "Bearer " + token]
         try await app.test(.router) { client in
+            if environment["BASALT_SCULTA_CHAT"] == "1" {
+                try await chat(client, headers: headers, log: log)
+            }
             for (name, uri) in [("stats", "/api/v1/stats"), ("frontier", "/v1/telemetry/frontier")] {
                 try await client.execute(uri: uri, method: .get, headers: headers) { res in
                     try #require(res.status == .ok)
@@ -64,5 +68,45 @@ struct ScultaCheckpointTests {
                 }
             }
         }
+    }
+
+    private static func chat(_ client: any TestClientProtocol, headers: HTTPFields, log: ModelRunLog) async throws {
+        var state = ChatState(conversation: ConversationSnapshot(id: ConversationID()))
+        state.draft = "/sculta Build exactly one box. Width 60, depth 30, height 4 mm. Centre at x=0 y=0 z=2. No other parts."
+        var http = headers
+        http[.contentType] = "application/json"
+        for width in [60, 80] {
+            let run = RunID()
+            let effects = ChatReducer.reduce(&state, .send(message: MessageID(), reply: MessageID(), run: run))
+            guard case .start(_, let request) = effects.last else {
+                Issue.record("Missing Sculta chat request")
+                return
+            }
+            let bytes = try await client.execute(
+                uri: "/v1/chat/completions", method: .post, headers: http, body: ByteBuffer(bytes: try request.chatBody())
+            ) { response in
+                try #require(response.status == .ok)
+                return Data(buffer: response.body)
+            }
+            var parser = SSEParser()
+            var calls = [Int: String]()
+            var done = false
+            for event in parser.feed(bytes) {
+                switch try ChatDeltaDecoder.decode(event, toolCallIDs: &calls, sculta: true) {
+                case .done: done = true
+                case .deltas(let deltas):
+                    for delta in deltas { _ = ChatReducer.reduce(&state, .delta(run, delta)) }
+                }
+            }
+            try #require(done)
+            _ = ChatReducer.reduce(&state, .finished(run, RunTiming(timeToFirstToken: nil, streaming: .zero)))
+            let item = try #require(state.conversation.messages.last.flatMap(ScultaArtifact.init))
+            log.record("chat", item.plan.json)
+            try item.plan.render().write(to: log.url.appendingPathExtension("chat-\(width).sculta"), atomically: true, encoding: .utf8)
+            #expect(item.plan.json == "{\"parts\":[[0,\(width),30,4,0,0,2]]}")
+            let draft = try #require(state.scultaDraft(editing: item))
+            state.draft = draft + "Change only the width to 80 mm. Keep depth 30, height 4 and centre (0,0,2). Emit the updated plan."
+        }
+        #expect(state.conversation.messages.compactMap(ScultaArtifact.init).count == 2)
     }
 }

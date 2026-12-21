@@ -155,7 +155,7 @@ extension ChatDelta {
     var isContent: Bool {
         switch self {
         case .text, .reasoning, .toolCall: true
-        case .usage, .finish: false
+        case .usage, .finish, .observedModel: false
         }
     }
 }

@@ -25,7 +25,9 @@ public struct ChatState: Sendable, Equatable {
 
     public var canSend: Bool {
         if case .streaming = run { return false }
-        return !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text == "/sculta" { return false }
+        return !text.isEmpty || !attachments.isEmpty
     }
 }
 
@@ -163,7 +165,7 @@ public enum ChatReducer {
         switch delta {
         case .text, .reasoning, .toolCall:
             pin.recordStreamDelta()
-        case .usage, .finish:
+        case .usage, .finish, .observedModel:
             break
         }
     }
@@ -213,7 +215,8 @@ public enum ChatReducer {
         if state.conversation.title.isEmpty { state.conversation.title = String((text.isEmpty ? state.attachments.map(\.name).joined(separator: ", ") : text).prefix(titleLength)) }
         let call = PipelineCall(attachments: state.attachments, task: text.isEmpty ? "Summarize the attached files." : text)
         (state.draft, state.attachments, state.beforeFilePath) = ("", [], nil)
-        let effects = begin(&state, reply: reply, run: run)
+        let effects = begin(&state, reply: reply, run: run, attachments: call.attachments)
+        if state.conversation.messages.last?.receipt?.sculta == true { return effects }
         return call.attachments.isEmpty ? effects : effects.map { if case .start = $0 { .perceive(run, call) } else { $0 } }
     }
 
@@ -221,10 +224,14 @@ public enum ChatReducer {
         if case .streaming(let run) = state.run { run } else { nil }
     }
 
-    static func begin(_ state: inout ChatState, reply: MessageID, run: RunID) -> [ChatEffect] {
-        let request = ChatRequest(state.conversation)
+    static func begin(
+        _ state: inout ChatState, reply: MessageID, run: RunID, attachments: [ChatAttachment] = []
+    ) -> [ChatEffect] {
+        var request = ChatRequest(state.conversation)
+        if request.isSculta { request.scultaAttachments = attachments }
         var answer = MessageSnapshot(id: reply, role: .assistant, state: .streaming)
         answer.receipt = Receipt(model: state.conversation.model)
+        if request.isSculta { answer.receipt?.sculta = true }
         state.conversation.messages.append(answer)
         state.run = .streaming(run)
         state.scrollPin = .pinned
@@ -254,25 +261,38 @@ public enum ChatReducer {
         case (.text(let piece), _): message.parts.append(.text(piece))
         case (.reasoning(let piece), _): message.parts.append(.reasoning(piece))
         case (.toolCall(let call), _):
-            if !call.id.isEmpty, let idx = message.parts.firstIndex(where: {
-                if case .toolCall(let existing) = $0 { return existing.id == call.id }
-                return false
-            }), case .toolCall(let existing) = message.parts[idx] {
-                let mergedName = existing.name.isEmpty ? call.name : existing.name
-                message.parts[idx] = .toolCall(ToolCallOutput(id: existing.id, name: mergedName, arguments: existing.arguments + call.arguments))
-            } else {
-                message.parts.append(.toolCall(call))
-            }
+            message.mergeToolCall(call)
         case (.usage(let prompt, let completion), _):
             message.receipt?.promptTokens = prompt
             message.receipt?.completionTokens = completion
-        case (.finish, _): break
+        case (.finish(let reason), _):
+            if message.receipt?.sculta == true { message.receipt?.finishReason = reason }
+        case (.observedModel(let model), _):
+            if message.receipt?.sculta == true { message.receipt?.observedModel = model }
         }
     }
 
     static func time(_ message: inout MessageSnapshot, _ timing: RunTiming) {
         message.receipt?.timeToFirstToken = timing.timeToFirstToken
+        if message.receipt?.sculta == true {
+            let elapsed = ((timing.timeToFirstToken ?? .zero) + timing.streaming).components
+            message.receipt?.elapsedSeconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+        }
         let seconds = Double(timing.streaming.components.seconds) + Double(timing.streaming.components.attoseconds) / 1e18
         if let tokens = message.receipt?.completionTokens, tokens > 0, seconds > 0 { message.receipt?.tokensPerSecond = Double(tokens) / seconds }
+    }
+}
+
+private extension MessageSnapshot {
+    mutating func mergeToolCall(_ call: ToolCallOutput) {
+        if !call.id.isEmpty, let idx = parts.firstIndex(where: {
+            if case .toolCall(let existing) = $0 { return existing.id == call.id }
+            return false
+        }), case .toolCall(let existing) = parts[idx] {
+            let mergedName = existing.name.isEmpty ? call.name : existing.name
+            parts[idx] = .toolCall(ToolCallOutput(id: existing.id, name: mergedName, arguments: existing.arguments + call.arguments))
+        } else {
+            parts.append(.toolCall(call))
+        }
     }
 }
