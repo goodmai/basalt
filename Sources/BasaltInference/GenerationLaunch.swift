@@ -316,17 +316,10 @@ struct GenerationLauncher {
         let start = staged ? boundary : 0
         let mainCache = try cache?.layers ?? freshSteeredLayers()
         let mtpTarget = DFlashAuxTargetModel.wrapIfNeeded(context.model, drafter: drafter)
-        let iterator = try MTPSpeculativeTokenIterator(
-            input: LMInput(tokens: input.text.tokens[.ellipsis, start...]), mainModel: mtpTarget,
-            drafter: drafter, mainCache: mainCache, drafterState: drafterState, parameters: params,
-            blockSize: request.blockSize, components: components)
-        for layer in mainCache {
-            (layer as? Qwen4GDNCache)?.resetCheckpoints(savingCurrent: false)
-        }
-        let liveCacheArrays = mainCache.flatMap { $0.innerState() }
-        if !liveCacheArrays.isEmpty { eval(liveCacheArrays) }
-        Stream.defaultStream.synchronize()
-        let (stream, task, prefill, onyx) = handing(iterator, promptTokens: input.text.tokens.dim(-1) - (staged ? reused : 0))
+        let handoffOpts = MTPHandoffOptions(blockSize: request.blockSize, promptTokens: input.text.tokens.dim(-1) - (staged ? reused : 0), parameters: params)
+        let (stream, task, prefill, onyx) = try handOffMTP(
+            input: LMInput(tokens: input.text.tokens[.ellipsis, start...]), target: mtpTarget,
+            drafter: drafter, mainCache: mainCache, drafterState: drafterState, options: handoffOpts)
         return MLXInferenceEngine.GenerationLaunch(
             stream: stream, task: task, cache: kept?.cache, reusedTokens: TokenCount(staged ? reused : 0),
             prefillSeconds: prefill, mtpPrefix: kept?.prefix, onyxReasoning: onyx)

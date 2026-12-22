@@ -125,8 +125,20 @@ extension ModelFitAnalyzer {
         var ssdResidentBytes: Int64 = 0
         var sharedExpertBytes: Int64 = 0
         var weightCount = 0
+        var headers: [(entries: [String: Any], headerLength: Int, fileSize: Int64)] = []
+        headers.reserveCapacity(shards.count)
         for url in shards {
-            guard let parsed = inspectShardPartition(at: url) else { return nil }
+            guard let header = readShardHeader(at: url) else { return nil }
+            headers.append(header)
+        }
+        let pairedWeightExperts = collectStackedWeightExperts(from: headers)
+        for header in headers {
+            guard let parsed = partitionHeaderEntries(
+                header.entries,
+                headerLength: header.headerLength,
+                fileSize: header.fileSize,
+                pairedWeightExperts: pairedWeightExperts
+            ) else { return nil }
             totalShardBytes += parsed.fileSize
             expertBytes += parsed.expertBytes
             ssdResidentBytes += parsed.ssdResidentBytes
@@ -222,7 +234,8 @@ extension ModelFitAnalyzer {
     }
 
     static func stackedTensorBytes(
-        key: String, entries: [String: Any], headerLength: Int, fileSize: Int64
+        key: String, entries: [String: Any], headerLength: Int, fileSize: Int64,
+        pairedWeightExperts: [String: Int]? = nil
     ) -> (bytes: Int64, isWeight: Bool)? {
         let payloadLimit = fileSize - 8 - Int64(headerLength)
         guard let value = entries[key],
@@ -236,9 +249,16 @@ extension ModelFitAnalyzer {
         }
         if key.hasSuffix(".pre_scale") {
             let weightKey = String(key.dropLast("pre_scale".count)) + "weight"
-            guard let weight = entries[weightKey] as? [String: Any],
-                  let shape = weight["shape"] as? [Int], shape.count == 3,
-                  canStreamPreScale(parsed, experts: shape[0]) else { return (0, false) }
+            let experts: Int?
+            if let pairedWeightExperts {
+                experts = pairedWeightExperts[weightKey]
+            } else if let weight = entries[weightKey] as? [String: Any],
+                      let shape = weight["shape"] as? [Int], shape.count == 3 {
+                experts = shape[0]
+            } else {
+                experts = nil
+            }
+            guard let experts, canStreamPreScale(parsed, experts: experts) else { return (0, false) }
             return (Int64(parsed.spanBytes), false)
         }
         return auxiliaryStackedBytes(key: key, shape: parsed.shape, spanBytes: parsed.spanBytes)

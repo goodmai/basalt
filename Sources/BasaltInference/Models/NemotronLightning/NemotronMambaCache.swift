@@ -37,8 +37,10 @@ public final class NemotronMambaCache: KVCache {
 
     public func isTrimmable(after positions: Int) -> Bool {
         if positions == 0 { return true }
-        guard rewindArmed, !checkpoints.isEmpty, positions > 0 else { return false }
-        return roundWritten + positions <= Self.maximumRewind
+        guard rewindArmed, !checkpoints.isEmpty, positions > 0, roundWritten <= Self.maximumRewind else {
+            return false
+        }
+        return positions <= Self.maximumRewind - roundWritten && makeSSMMask(N: 1) == nil
     }
 
     package var isRewindArmed: Bool {
@@ -127,9 +129,10 @@ public final class NemotronMambaCache: KVCache {
     }
 
     package func canAcceptArmedWrite(_ count: Int) -> Bool {
-        rewindArmed && !checkpoints.isEmpty && count > 0
-            && roundWritten + count <= Self.maximumRewind
-            && makeSSMMask(N: 1) == nil
+        guard rewindArmed, !checkpoints.isEmpty, count > 0, roundWritten <= Self.maximumRewind else {
+            return false
+        }
+        return count <= Self.maximumRewind - roundWritten && makeSSMMask(N: 1) == nil
     }
 
     package func recordArmedStep() {

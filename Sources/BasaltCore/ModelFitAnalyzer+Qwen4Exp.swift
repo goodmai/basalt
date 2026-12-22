@@ -69,7 +69,7 @@ extension ModelFitAnalyzer {
         return ByteCount(total)
     }
 
-    public static func inspectShardPartition(at url: URL) -> ShardPartitionCounts? {
+    static func readShardHeader(at url: URL) -> (entries: [String: Any], headerLength: Int, fileSize: Int64)? {
         let size = (try? FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)[.size] as? Int64) ?? 0
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
@@ -79,13 +79,36 @@ extension ModelFitAnalyzer {
               let entries = (try? JSONSerialization.jsonObject(with: headerData)) as? [String: Any] else {
             return nil
         }
-        return partitionHeaderEntries(entries, headerLength: headerLen, fileSize: size)
+        return (entries, headerLen, size)
+    }
+
+    static func collectStackedWeightExperts(
+        from shards: [(entries: [String: Any], headerLength: Int, fileSize: Int64)]
+    ) -> [String: Int] {
+        var result: [String: Int] = [:]
+        for shard in shards {
+            for (key, value) in shard.entries where key != "__metadata__" && isStackedExpertKey(key) {
+                guard key.hasSuffix(".weight") || isBareStackedExpertKey(key),
+                      let entry = value as? [String: Any],
+                      let shape = entry["shape"] as? [Int],
+                      shape.count == 3,
+                      shape[0] > 1 else { continue }
+                result[key] = shape[0]
+            }
+        }
+        return result
+    }
+
+    public static func inspectShardPartition(at url: URL) -> ShardPartitionCounts? {
+        guard let header = readShardHeader(at: url) else { return nil }
+        return partitionHeaderEntries(header.entries, headerLength: header.headerLength, fileSize: header.fileSize)
     }
 
     public static func partitionHeaderEntries(
         _ entries: [String: Any],
         headerLength: Int,
-        fileSize: Int64
+        fileSize: Int64,
+        pairedWeightExperts: [String: Int]? = nil
     ) -> ShardPartitionCounts? {
         var expertBytes: Int64 = 0
         var ssdResidentBytes: Int64 = 0
@@ -100,7 +123,13 @@ extension ModelFitAnalyzer {
                 }
                 ssdResidentBytes += span
             } else if isStackedExpertKey(key) {
-                guard let span = stackedTensorBytes(key: key, entries: entries, headerLength: headerLength, fileSize: fileSize) else {
+                guard let span = stackedTensorBytes(
+                    key: key,
+                    entries: entries,
+                    headerLength: headerLength,
+                    fileSize: fileSize,
+                    pairedWeightExperts: pairedWeightExperts
+                ) else {
                     return nil
                 }
                 expertBytes += span.bytes

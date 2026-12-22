@@ -312,15 +312,13 @@ extension NemotronLightningModel {
     }
 
     package static func canAcceptArmedWrite(in cache: [any KVCache], seqLen: Int) -> Bool {
-        guard seqLen > 0, cache.contains(where: { $0 is NemotronMambaCache }) else {
-            return false
+        guard seqLen > 0 else { return false }
+        var foundMamba = false
+        for case let nemotron as NemotronMambaCache in cache {
+            foundMamba = true
+            guard nemotron.canAcceptArmedWrite(seqLen) else { return false }
         }
-        return cache.allSatisfy { layer in
-            if let nemotron = layer as? NemotronMambaCache {
-                return nemotron.canAcceptArmedWrite(seqLen)
-            }
-            return layer.isTrimmable
-        }
+        return foundMamba
     }
 
     static func advanceMambaOffsets(in cache: [any KVCache], by count: Int) {
