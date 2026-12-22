@@ -2,7 +2,7 @@ import BasaltCore
 import Foundation
 import MLX
 
-struct NemoChonkExpertSource: Sendable {
+package struct NemoChonkExpertSource: Sendable {
     private let directory: URL
     private let stamps: [String: StreamingShardStamp]
     private let tensors: [String: TensorDescriptor]
