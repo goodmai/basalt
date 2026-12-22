@@ -200,6 +200,8 @@ Bundled 4-stage `FLUX.3` presets (`basalt compose up <preset>`): `flux3-16gb-fas
 
 Bundled `v0.21` refreshed presets (`basalt compose up <preset>`): `16gb-lamq-turbo4-fast`, `24gb-photon-16x-ultrafast`, `24gb-photon-gemma4-speculative`, `24gb-gigachat4-dflash2-sieve`, `24gb-qwen3-coder-next-audit`, `48gb-qwen3-coder-next-4bit`, and `24gb-video-ltx25-diff4diff`.
 
+Bundled Compose v3 Nemotron Agent Stack presets across all 9 UMA tiers (`#1686`): `16gb-nemotron-stack`, `24gb-nemotron-stack`, `32-36gb-nemotron-stack`, `48gb-nemotron-stack`, `64gb-nemotron-stack`, `96gb-nemotron-stack`, `128gb-nemotron-stack`, `192gb-nemotron-stack`, and `256gb-nemotron-stack`. The `24gb-nemotron-stack` preset keeps `goodmai/NVIDIA-Nemotron-3.5-Decision-8B-PV-MACaQ-3bit` (`~3.5 GB`), `goodmai/Nemotron-Labs-Cascade-3-30B-A3B-PV-MACaQ-3bit` (`~12.5 GB`), and `goodmai/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2-PV-MACaQ-4bit` (`~0.30 GB`) co-resident (`16.3 GB <= 17.5 GB`, zero swap); 48–64 GB tiers promote Decision-8B/Cascade-3 to 4-bit and DFlash2 to 8-bit (`21.7 GB`). See `docs/examples/compose/nemotron-stack-24gb.yaml` and `docs/examples/compose/nemotron-stack-64gb.yaml`.
+
 ### Version 2: variables and profiles
 `version: 2` adds two blocks, so that one file serves several Macs. A version 1 file keeps working; using either block in it is refused with "needs version: 2".
 

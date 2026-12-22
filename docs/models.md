@@ -154,6 +154,7 @@ M4 Pro, 24 GB, release build, November 2026.
 | `Tongyi-MAI/Z-Image-Turbo` (and `FLUX` / `Iris-3B` / `SANA-1.5`) | **Scaffold** (hash-embedding + partial DiT weight match) | — | — | Not real-weight verified yet; real-weight Z-Image-Turbo & FLUX-class DiT tracked in [#824](https://github.com/goodmai/basalt/issues/824) |
 | `Ricursive/Ripple-65B-4bit` | 65B gated-attention sparse MoE (`128` experts, top-8) | ~35 GB (64 GB+ resident, or SSD streaming) | architecture verified | NoPE / partial RoPE (#520, #522) |
 | `nvidia/Nemotron-3.5-Lightning-30B-A3B` | 30B-A3B Mamba-2 + Latently-Routed MoE (`lr_moe`) | ~17 GB (4-bit) | architecture verified | interleaved GQA + Mamba-2 (#521, #522) |
+| `nvidia/Nemotron-Labs-Cascade-3-30B-A3B` + `NVIDIA-Nemotron-3.5-Decision-8B-BF16` + `DFlash2` | Nemotron Compose v3 stack (`nemotron_h`, `nemotron_decision`, `dflash2`) | 16.3 GB co-resident (24 GB: 3-bit+3-bit+4-bit) · 21.7 GB (64 GB: 4-bit+4-bit+8-bit) | compose presets & streamed PV-MACaQ (`#1685`, `#1686`) | 9 UMA tiers (`<tier>-nemotron-stack`); canonical PV-MACaQ IDs (`-3bit`/`-4bit`, DFlash2 `-4bit`/`-8bit`) protect Mamba-2, GQA, router, shared experts, norms, and Decision-8B boundary layers |
 | `meta-models/Muse-Glimmer-30B` (`mlx-community/Muse-Glimmer-30B-4bit`) | 30B hybrid SWA (`2048`) + NoPE full attention + ViT-G/14 VLM | ~18.1 GB (4-bit) · ~19.8 GB (`oQ4e`) | architecture & HF shards verified | Onyx `to=self` reasoning + ATEM tool calls + GGUF de-centered norm import (#533) |
 
 ### Measured for 0.8

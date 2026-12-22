@@ -124,6 +124,58 @@ public enum DFlash2PackLoader {
         }
         return cfg
     }
+
+    private static func validatePackSelectorMetadata(
+        index: DF2PIndex,
+        config: DFlash2Config,
+        url: URL
+    ) throws(BasaltError) {
+        let m = index.metadata
+        let rawRank = m["rank"]
+        let rawVocab = m["vocab"]
+        let rawTopK = m["top_k"]
+        guard rawRank != nil || rawVocab != nil || rawTopK != nil || config.useCandidateSelector else {
+            return
+        }
+        let rank: Int
+        if let rawRank {
+            guard let parsed = Int(rawRank) else {
+                throw .weightsCorrupted(path: url.path, reason: "Invalid DF2P selector rank '\(rawRank)'")
+            }
+            rank = parsed
+        } else {
+            rank = 0
+        }
+        let vocab: Int
+        if let rawVocab {
+            guard let parsed = Int(rawVocab) else {
+                throw .weightsCorrupted(path: url.path, reason: "Invalid DF2P selector vocab '\(rawVocab)'")
+            }
+            vocab = parsed
+        } else {
+            vocab = 0
+        }
+        let topK: Int
+        if let rawTopK {
+            guard let parsed = Int(rawTopK) else {
+                throw .weightsCorrupted(path: url.path, reason: "Invalid DF2P selector top_k '\(rawTopK)'")
+            }
+            topK = parsed
+        } else {
+            topK = config.selectorTopK
+        }
+        guard rank != 0 || vocab != 0 || config.useCandidateSelector else { return }
+        do {
+            try DFlash2CandidateSelector.validateSpec(
+                rank: rank,
+                vocabSize: vocab,
+                topK: topK,
+                hiddenSize: config.hiddenSize
+            )
+        } catch {
+            throw .weightsCorrupted(path: url.path, reason: error.localizedDescription)
+        }
+    }
 }
 
 extension DFlash2PackLoader {
@@ -140,6 +192,7 @@ extension DFlash2PackLoader {
         }
         let index = try parseIndex(data: data)
         let config = makeConfig(from: index, targetHiddenSize: targetHiddenSize)
+        try validatePackSelectorMetadata(index: index, config: config, url: url)
         let draft = DFlash2DraftModel(config)
         var weights: [String: MLXArray] = [:]
         weights.reserveCapacity(index.tensors.count * 3)
@@ -206,9 +259,11 @@ extension DFlash2PackLoader {
     }
 
     private static func inferredHiddenSize(for target: any LanguageModel) -> Int {
-        if let q4Exp = target as? Qwen4ExpModel { return q4Exp.configuration.base.hiddenSize }
-        if let q4 = target as? Qwen4Model { return q4.configuration.hiddenSize }
-        if let ink = target as? Inkling2Model { return ink.config.hiddenSize }
+        let baseTarget = (target as? DFlashAuxTargetModel)?.inner ?? target
+        if let q4Exp = baseTarget as? Qwen4ExpModel { return q4Exp.configuration.base.hiddenSize }
+        if let q4 = baseTarget as? Qwen4Model { return q4.configuration.hiddenSize }
+        if let ink = baseTarget as? Inkling2Model { return ink.config.hiddenSize }
+        if let nemotron = baseTarget as? NemotronLightningModel { return nemotron.configuration.hiddenSize }
         return 2048
     }
 

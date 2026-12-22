@@ -60,6 +60,7 @@
 | Run a local model on Apple Silicon | [Install](docs/install.md) and [choose a checkpoint](docs/models.md) from [Hugging Face](https://huggingface.co/goodmai) or [ModelScope](https://www.modelscope.ai/models/goodmai/Basalt) |
 | Connect an application or coding agent | [REST API](docs/rest-api.md) for OpenAI and Anthropic clients, [integrations](docs/integrations.md) for MCP over standard input and output |
 | Run more than one model | [Compose configuration](docs/compose.md) and [CLI commands](docs/commands.md) |
+| Detect harmful, deceptive, or anomalous models | [Offline aggregate audits](docs/compose.md#offline-aggregate-audits) (`basalt bench report --audit`, 86 methods) and [anomaly audit guide](docs/ANOMALY_AUDIT.md) |
 
 Use the [v0.23.0 documentation](https://github.com/goodmai/basalt/tree/v0.23.0/docs) for the published binaries. These pages follow `main` and also cover later additions such as [Sculta](docs/examples/sculta/README.md).
 

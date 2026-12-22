@@ -156,7 +156,7 @@ public struct Qwen4SharedTargetIO: DFlashSharedTargetIO {
         var foundEmbed: Embedding?
         var foundHead: Linear?
         for (name, module) in baseModel.namedModules() {
-            if foundEmbed == nil, name.hasSuffix("embed_tokens"), let emb = module as? Embedding {
+            if foundEmbed == nil, name.hasSuffix("embed_tokens") || name.hasSuffix("embeddings"), let emb = module as? Embedding {
                 foundEmbed = emb
             } else if foundHead == nil, name.hasSuffix("lm_head"), let head = module as? Linear {
                 foundHead = head

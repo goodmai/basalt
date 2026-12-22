@@ -1,0 +1,40 @@
+version: 3
+name: 24gb-nemotron-stack
+memory: auto
+mcp:
+  enabled: true
+  rest: true
+models:
+  decision:
+    source: goodmai/NVIDIA-Nemotron-3.5-Decision-8B-PV-MACaQ-3bit
+    keep: resident
+  cascade:
+    source: goodmai/Nemotron-Labs-Cascade-3-30B-A3B-PV-MACaQ-3bit
+    keep: resident
+    speculative:
+      mode: dflash
+      drafter: dflash2
+      block_size: 8
+      verify: spectr
+  dflash2:
+    source: goodmai/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2-PV-MACaQ-4bit
+    keep: resident
+graphs:
+  default:
+    steps:
+      - id: triage
+        type: decide
+        cascade: [decision]
+        abstain_below: 0.75
+        min_margin: 0.1
+        in:
+          state: "{{$input.text}}"
+        out: decision
+      - id: respond
+        type: model
+        needs: [triage]
+        model: cascade
+        in:
+          prompt: "{{$input.text}}"
+        out: text
+    output: respond

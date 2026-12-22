@@ -135,6 +135,7 @@ public struct JSONNestingLimitMiddleware<Context: RequestContext>: RouterMiddlew
             || normalized == "/v1/graph"
             || normalized.hasPrefix("/v1/graphs/")
             || normalized == "/v1/systemone"
+            || normalized == "/v1/decide"
     }
 
     private static var exactBodyLimitGroups: [(Set<String>, Int)] {

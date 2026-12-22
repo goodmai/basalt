@@ -28,7 +28,7 @@ extension DFlashSidecarAdapter {
         _ cfg: inout DFlash2Config,
         dflashDict: [String: Any],
         root: [String: Any]
-    ) {
+    ) throws(MTPSidecarError) {
         let tapRaw = (dflashDict["tap_style"] as? String)
             ?? (dflashDict["tap"] as? String)
             ?? (root["tap_style"] as? String)
@@ -55,8 +55,69 @@ extension DFlashSidecarAdapter {
         if let ringSize = dflashDict["ring_size"] as? Int {
             cfg.ringSize = max(2, ringSize)
         }
+        try applyCandidateSelectorFields(&cfg, dflashDict: dflashDict, root: root)
     }
 
+    private static func applyCandidateSelectorFields(
+        _ cfg: inout DFlash2Config,
+        dflashDict: [String: Any],
+        root: [String: Any]
+    ) throws(MTPSidecarError) {
+        let explicit = try parseOptionalExactBool(dflashDict, key: "use_candidate_selector")
+            ?? parseOptionalExactBool(root, key: "use_candidate_selector")
+        if explicit == false {
+            cfg.useCandidateSelector = false
+            return
+        }
+        let selectorRank = try parseOptionalExactInt(dflashDict, key: "selector_rank")
+            ?? parseOptionalExactInt(root, key: "selector_rank")
+        let selectorTopK = try parseOptionalExactInt(dflashDict, key: "selector_top_k")
+            ?? parseOptionalExactInt(root, key: "selector_top_k")
+        let selectorVocab = try parseOptionalExactInt(dflashDict, key: "selector_vocab_size")
+            ?? parseOptionalExactInt(dflashDict, key: "draft_vocab_size")
+            ?? parseOptionalExactInt(root, key: "draft_vocab_size")
+            ?? parseOptionalExactInt(root, key: "vocab_size")
+        guard explicit == true || selectorRank != nil || selectorTopK != nil else { return }
+        guard let rank = selectorRank, let vocab = selectorVocab else {
+            throw .malformed("candidate_selector requires exact selector_rank and selector_vocab_size/draft_vocab_size")
+        }
+        let topK = selectorTopK ?? cfg.selectorTopK
+        try DFlash2CandidateSelector.validateSpec(
+            rank: rank,
+            vocabSize: vocab,
+            topK: topK,
+            hiddenSize: cfg.hiddenSize
+        )
+        cfg.selectorRank = rank
+        cfg.selectorTopK = topK
+        cfg.selectorVocabSize = vocab
+        cfg.useCandidateSelector = true
+    }
+
+    private static func parseOptionalExactInt(_ dict: [String: Any], key: String) throws(MTPSidecarError) -> Int? {
+        guard let raw = dict[key], !(raw is NSNull) else { return nil }
+        guard let num = raw as? NSNumber,
+              CFGetTypeID(num) != CFBooleanGetTypeID(),
+              !CFNumberIsFloatType(num) else {
+            throw .malformed("Field \(key) must be an exact integer")
+        }
+        var value: Int64 = 0
+        guard CFNumberGetValue(num, .sInt64Type, &value), let exact = Int(exactly: value) else {
+            throw .malformed("Field \(key) must fit in Int")
+        }
+        return exact
+    }
+
+    private static func parseOptionalExactBool(_ dict: [String: Any], key: String) throws(MTPSidecarError) -> Bool? {
+        guard let raw = dict[key], !(raw is NSNull) else { return nil }
+        guard let num = raw as? NSNumber, CFGetTypeID(num) == CFBooleanGetTypeID() else {
+            throw .malformed("Field \(key) must be a boolean")
+        }
+        return num.boolValue
+    }
+}
+
+extension DFlashSidecarAdapter {
     static func loadShortlistIfPresent(
         subDir: URL,
         rootDir: URL,

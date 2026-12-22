@@ -51,6 +51,17 @@
 
 **Пять возможностей в одном репозитории:** локальный сервер инференса с поддержкой OpenAI/Anthropic/MCP, универсальное квантование «из любого формата в любой» и обучение LoRA/PV-MACaQ, декларативная мультимодельная оркестрация `basalt compose`, живой микроскоп **Model X-Ray (Glass-Box)** (`xray` / `glassbox`) и нативное приложение для macOS 27 Liquid Glass.
 
+### С чего начать
+
+[Индекс для агентов](llms.txt) · [Веб-справочник](https://bas-alt.vercel.app/llms-full.txt) · [Локальная конфигурация MCP](https://bas-alt.vercel.app/.well-known/mcp.json)
+
+| Я хочу | С чего начать |
+| --- | --- |
+| Запустить локальную модель на Apple Silicon | [Установка](docs/install.md) и [выбор чекпойнта](docs/models.md) на [Hugging Face](https://huggingface.co/goodmai) или [ModelScope](https://www.modelscope.ai/models/goodmai/Basalt) |
+| Подключить приложение или код-агента | [REST API](docs/rest-api.md) для клиентов OpenAI и Anthropic, [интеграции](docs/integrations.md) для MCP через stdin/stdout |
+| Запустить несколько моделей | [Конфигурация Compose](docs/compose.md) и [команды CLI](docs/commands.md) |
+| Распознать вредные, обманчивые или аномальные модели | [Офлайн-аудиты](docs/compose.md#offline-aggregate-audits) (`basalt bench report --audit`, 86 методов) и [руководство по аудиту аномалий](docs/ANOMALY_AUDIT.md) |
+
 ### Что нового в v0.23.0 ([список изменений](CHANGELOG.md))
 
 - **Полный офлайн-аудит `86/86` (`--audit`), мульти-игровые солверы (`#1365`) и 6-осевой математический аппарат (`#1310`).** Завершены все 18 волн (`86/86` методов) офлайн-аудита безопасности, выравнивания, интерпретируемости и поведения (`64/64 PASS` на Release CLI `--audit`, `AuditAll86MethodsContractTests`, `docs/compose.md`), добавлены ядра `Fairy-Stockfish`, `CrazyAra`, `Polygames` и `Ludii`/`PlayStrategy`, а также `AlphaEvolve` (билинейный matmul и мутатор расписаний) и `LeanKernelProofCertificate` (`#1620`), и 4 режима рабочего пространства в `BasaltMac` и офлайн `/admin` (`#1604`).

@@ -1045,3 +1045,6 @@
 "First token (ms)" = "Первый токен (мс)";
 "Cache hit rate (%)" = "Попадания в кеш (%)";
 "Nonempty responses (%)" = "Непустые ответы (%)";
+"compose.preset.nemotron_stack.title" = "Агентный стек Nemotron";
+"compose.preset.nemotron_stack.summary" = "Маршрутизатор Decision-8B и думатель Cascade-3 со спекулятивным декодированием PV-MACaQ DFlash2.";
+"compose.preset.nemotron_stack.badge" = "Compose v3 · без свопа";

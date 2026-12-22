@@ -1045,3 +1045,6 @@
 "First token (ms)" = "First token (ms)";
 "Cache hit rate (%)" = "Cache hit rate (%)";
 "Nonempty responses (%)" = "Nonempty responses (%)";
+"compose.preset.nemotron_stack.title" = "Nemotron Agent Stack";
+"compose.preset.nemotron_stack.summary" = "Decision-8B router and Cascade-3 thinker with PV-MACaQ DFlash2 speculative decoding.";
+"compose.preset.nemotron_stack.badge" = "Compose v3 · 0 swap";

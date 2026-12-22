@@ -88,10 +88,11 @@ public final class DFlash2CandidateSelector: Module {
 
     public init(vocabSize: Int, hiddenSize: Int, rank: Int = 256, topK: Int = 16) {
         let safeVocab = max(1, vocabSize)
-        let safeRank = max(32, ((rank + 31) / 32) * 32)
+        let clampedRank = max(Self.rankAlignment, min(rank, Self.maxRank))
+        let safeRank = ((clampedRank + 31) / 32) * 32
         self.vocabSize = safeVocab
         self.rank = safeRank
-        self.topK = max(1, min(16, min(topK, safeVocab)))
+        self.topK = max(1, min(Self.maxTopK, min(topK, safeVocab)))
         self._predecessorCodebook.wrappedValue = MLXArray.zeros([safeVocab, safeRank], dtype: .bfloat16)
         self._successorCodebook.wrappedValue = MLXArray.zeros([safeVocab, safeRank], dtype: .bfloat16)
         self._hiddenProjection.wrappedValue = Linear(hiddenSize, safeRank, bias: false)
@@ -219,5 +220,50 @@ public final class DFlash2CandidateSelector: Module {
         let rows = cb.dim(0)
         let floats = GGUFDequant.q4_0Floats(Data(bytes).bytes, count: rows * rank)
         return MLXArray(floats, [rows, rank])
+    }
+}
+
+extension DFlash2CandidateSelector {
+    static let rankAlignment = 32
+    static let maxRank = 2048
+    static let maxVocabSize = 524_288
+    static let maxTopK = 16
+    static let maxHiddenSize = 65_536
+    static let maxSelectorBytes = 512 * 1024 * 1024
+
+    static func validateSpec(
+        rank: Int,
+        vocabSize: Int,
+        topK: Int,
+        hiddenSize: Int
+    ) throws(MTPSidecarError) {
+        guard rank >= rankAlignment, rank <= maxRank, rank.isMultiple(of: rankAlignment) else {
+            throw .malformed("candidate_selector rank \(rank) must be a multiple of \(rankAlignment) in \(rankAlignment)...\(maxRank)")
+        }
+        guard vocabSize >= 1, vocabSize <= maxVocabSize else {
+            throw .malformed("candidate_selector vocabSize \(vocabSize) must be in 1...\(maxVocabSize)")
+        }
+        guard topK >= 1, topK <= maxTopK, topK <= vocabSize else {
+            throw .malformed("candidate_selector topK \(topK) must be in 1...\(min(maxTopK, vocabSize))")
+        }
+        guard hiddenSize >= 1, hiddenSize <= maxHiddenSize else {
+            throw .malformed("candidate_selector hiddenSize \(hiddenSize) must be in 1...\(maxHiddenSize)")
+        }
+        let codebookElems = try checkedProduct(vocabSize, rank, label: "codebook elements")
+        let codebookBytes = try checkedProduct(codebookElems, 4, label: "codebook bytes")
+        let projElems = try checkedProduct(hiddenSize, rank, label: "projection elements")
+        let projBytes = try checkedProduct(projElems, 2, label: "projection bytes")
+        let (totalBytes, overflow) = codebookBytes.addingReportingOverflow(projBytes)
+        guard !overflow, totalBytes <= maxSelectorBytes else {
+            throw .malformed("candidate_selector allocation exceeds \(maxSelectorBytes) byte budget")
+        }
+    }
+
+    private static func checkedProduct(_ lhs: Int, _ rhs: Int, label: String) throws(MTPSidecarError) -> Int {
+        let (product, overflow) = lhs.multipliedReportingOverflow(by: rhs)
+        guard !overflow else {
+            throw .malformed("candidate_selector \(label) overflowed")
+        }
+        return product
     }
 }
