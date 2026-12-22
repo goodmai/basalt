@@ -23,7 +23,7 @@
 📖 **Монография 7:** [Трёхмерная визуализация и проекции пространств весов и архитектур MoE (2000–2027)](docs/monograph/weight-viz-3d.ru.md), автор Алексей Боклаг, на русском и английском ([все](docs/monograph/README.md)) · чек-лист [#1429](https://github.com/goodmai/basalt/issues/1429)
 
 [![Сайт](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Релиз v0.23.0](https://img.shields.io/badge/release-v0.23.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.23.0)
+[![Релиз v0.24.0](https://img.shields.io/badge/release-v0.24.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.24.0)
 [![CI Release](https://img.shields.io/badge/CI%20Release-passing-brightgreen)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Аудит безопасности](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![Лицензия: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
@@ -61,6 +61,12 @@
 | Подключить приложение или код-агента | [REST API](docs/rest-api.md) для клиентов OpenAI и Anthropic, [интеграции](docs/integrations.md) для MCP через stdin/stdout |
 | Запустить несколько моделей | [Конфигурация Compose](docs/compose.md) и [команды CLI](docs/commands.md) |
 | Распознать вредные, обманчивые или аномальные модели | [Офлайн-аудиты](docs/compose.md#offline-aggregate-audits) (`basalt bench report --audit`, 86 методов) и [руководство по аудиту аномалий](docs/ANOMALY_AUDIT.md) |
+
+### Что нового в v0.24.0 ([список изменений](CHANGELOG.md))
+
+- **Стек Wave 21 ([#1695](https://github.com/goodmai/basalt/pull/1695)) и ноль краш-ловушек.** Выпущены 10-язычный каталог корпусов и лицензионный гейт EU AI Act (`#1690`, закрыто), офлайн Pro Audit Center (`#1676`, закрыто), контракты Pro Observability/Distillation/Labs/Postiz/Vikado (`35` раундов ревью Codex Astra), **`0` crash traps** (`17 → 0`), **`0` люков конкурентности** на `3,128` файлов (`747,763` LOC), **`9,336` тестов / `1,871` сьют** (`43.8%` test/source) и **`1,462/1,462`** EN/RU.
+- **FWEM (`#1629`), Sculta (`#1621`), специализация корпусов (`#1658`), Nemotron Compose v3 (`#1693`, `#1694`) и шардированный раннер тестов (`#1696`).** Добавлены Fast Weight External Memory (`#1635`), Sculta студия/Metal-веса (`#1623`), 2D/3D H-Net и ClusteredHead GEMV (`#1622`), `--specialize` с гейтом Auditor (`#1680`), Nemotron Decision 8B + Cascade-3/DFlash2 PV-MACaQ + живое редактирование блоков Compose, `DJ-30` и многопроцессный раннер тестов (`scripts/fast_test_runner.swift`).
+- **Проверенный Release Gate C (`86086d9c`, M4 Pro 24 ГБ).** `gemma-4-12B-it-PV-MACaQ-4bit-MXFP4-MLX` (`28.45 tok/s`, TTFT `0.228с`, `6,648 МБ`, `4/4` X-Ray MCP), `NVIDIA-Nemotron-3-Nano-4B-4bit` (`88.65 tok/s`, TTFT `0.066с`, все `25/25` слои Mamba здоровы, `4/4` X-Ray MCP) и `Qwen3-0.6B-FP8` (`162.49 tok/s`, TTFT `0.023с`, `4/4` X-Ray MCP) — `100%` нативные ядра Metal, `0` фоллбэков.
 
 ### Что нового в v0.23.0 ([список изменений](CHANGELOG.md))
 

@@ -23,7 +23,7 @@
 📖 **Monografía 7:** [Visualización 3D y proyecciones de espacios de pesos y arquitecturas MoE (2000–2027)](docs/monograph/weight-viz-3d.en.md) por Aleksei Boklag, en EN y RU ([todos](docs/monograph/README.md)) · lista de verificación [#1429](https://github.com/goodmai/basalt/issues/1429)
 
 [![Sitio web](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Versión v0.22.0](https://img.shields.io/badge/release-v0.23.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.23.0)
+[![Versión v0.24.0](https://img.shields.io/badge/release-v0.24.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.24.0)
 [![CI Release](https://img.shields.io/badge/CI%20Release-passing-brightgreen.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Auditoría de seguridad](https://img.shields.io/badge/Security%20Audit-passing-brightgreen.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![Licencia: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)

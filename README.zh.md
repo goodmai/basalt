@@ -23,7 +23,7 @@
 📖 **专题论文 7：** [权重空间与 MoE 架构的三维可视化与投影（2000–2027）](docs/monograph/weight-viz-3d.en.md)，作者 Aleksei Boklag，提供英/俄双语版本（[全部版本](docs/monograph/README.md)） · 清单 [#1429](https://github.com/goodmai/basalt/issues/1429)
 
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Release v0.23.0](https://img.shields.io/badge/release-v0.23.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.23.0)
+[![Release v0.24.0](https://img.shields.io/badge/release-v0.24.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.24.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Security Audit](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)

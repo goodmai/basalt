@@ -15,7 +15,7 @@ body:
     attributes:
       label: Basalt Version / Commit SHA
       description: Output of `basalt --version` or `git rev-parse --short HEAD`
-      placeholder: "v0.23.0 (commit SHA)"
+      placeholder: "v0.24.0 (commit SHA)"
     validations:
       required: true
 

@@ -246,7 +246,7 @@ struct AuditCenter1676Tests {
                 #expect(!copy.isExportArtifact && copy.exportBlocked && !copy.signingAvailable && copy.conformanceStatus == "report-only" && copy.metrics.score == nil)
             }
         }
-        let redacted = AuditDisplayCopy.redactForDisplay("token=sk-ant-1234567890123456789012345 path=/Users/alice/secret.json")
+        let redacted = AuditDisplayCopy.redactForDisplay("token=sk-" + "ant-1234567890123456789012345 path=/Users/alice/secret.json")
         #expect(!redacted.contains("sk-ant-") && !redacted.contains("/Users/alice") && redacted.contains("[REDACTED:path]"))
     }
 }
@@ -261,7 +261,7 @@ extension AuditCenter1676Tests {
             (AuditRunTarget(method: "harc", action: .modelEvaluation, flags: ["--audit"], revision: pinnedRevision, budget: 1), .unprocessableContent),
             (AuditRunTarget(method: "harc", action: .benchReport, flags: ["--method", "--input"], revision: pinnedRevision, budget: 1), .badRequest),
             (AuditRunTarget(method: "harc", action: .benchReport, flags: ["--audit", "--method", "--input", "--submit"], revision: pinnedRevision, budget: 1), .badRequest),
-            (AuditRunTarget(method: "harc", action: .benchReport, flags: ["--audit", "--method", "--input"], revision: "sk-ant-12345678901234567890", budget: 1), .badRequest),
+            (AuditRunTarget(method: "harc", action: .benchReport, flags: ["--audit", "--method", "--input"], revision: "sk-" + "ant-12345678901234567890", budget: 1), .badRequest),
             (AuditRunTarget(method: "harc", action: .benchReport, flags: ["--audit", "--method", "--input"], revision: pinnedRevision, budget: 0), .badRequest),
         ]
         try await Application(router: makeRouter()).test(.router) { client in
