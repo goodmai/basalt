@@ -437,7 +437,7 @@ extension ComposeBlocksAccessTests {
                 #expect(!String(decoding: data, as: UTF8.self).contains("never_expose"))
                 return try JSONDecoder().decode(ComposeBlockAPI.Preview.self, from: data)
             }
-            #expect(replies.allSatisfy(\.valid))
+            #expect(replies.allSatisfy { $0.valid })
             #expect(replies.map(\.token) == [first, nil, second, nil])
             #expect(replies.map(\.canRollback) == [false, true, true, false])
             _ = try await post(client, "apply", rollback, expecting: .badRequest)
