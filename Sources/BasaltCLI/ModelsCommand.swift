@@ -489,11 +489,12 @@ struct InspectSubcommand: AsyncParsableCommand {
 
     mutating func run() async throws {
         let inspector = ModelInspector()
-        let report = await inspector.inspect(modelIdOrPath: modelId, quant: quant, verifyingWith: verify ? HuggingFaceHub() : nil)
+        let report = await inspector.inspect(
+            modelIdOrPath: modelId, quant: quant, verifyingWith: verify ? HuggingFaceHub() : nil, allowNanoExperts: true
+        )
 
         if json {
             try printJSON(report)
-            // Agents key on the exit status (AGENTS.md §2.2): a broken model must fail here too.
             if !report.errors.isEmpty { throw ExitCode.failure }
         } else {
             print("\n🔬 Weight Inspection for \(bold(report.modelId)):\n")

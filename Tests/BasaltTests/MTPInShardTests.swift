@@ -157,6 +157,35 @@ struct MTPInShardValidationTests {
         #expect(MTPSidecar.normalizedMTPKey("vision_tower.mtp.fc.weight") == nil)
     }
 
+    @Test(arguments: [false, true])
+    func hubShardResolution(indexed: Bool) throws {
+        let root = try MTPInShardTests.makeDirectory(prefix: "mtp-hub")
+        let manager = FileManager.default
+        defer { try? manager.removeItem(at: root) }
+        let snapshot = root.appending(path: "snapshots/abc")
+        let blobs = root.appending(component: "blobs")
+        try manager.createDirectory(at: snapshot, withIntermediateDirectories: true)
+        try manager.createDirectory(at: blobs, withIntermediateDirectories: true)
+        let shard = snapshot.appending(component: "model.safetensors")
+        let blob = blobs.appending(component: String(repeating: "a", count: 64))
+        let key = "language_model.mtp.fc.weight"
+        try save(arrays: [key: MLXArray([Float(7)])], url: shard)
+        try manager.moveItem(at: shard, to: blob)
+        try manager.createSymbolicLink(at: shard, withDestinationURL: blob)
+        if indexed {
+            let index = ["weight_map": [key: "model.safetensors"]]
+            try JSONSerialization.data(withJSONObject: index).write(to: snapshot.appending(component: "model.safetensors.index.json"))
+        }
+        let loaded = try #require(try MTPSidecar.inShardWeights(in: snapshot))
+        let value = try #require(loaded.weights["mtp.fc.weight"])
+        #expect(value.asArray(Float.self) == [7])
+        try manager.removeItem(at: shard)
+        let outside = root.appending(component: "elsewhere.safetensors")
+        try manager.copyItem(at: blob, to: outside)
+        try manager.createSymbolicLink(at: shard, withDestinationURL: outside)
+        #expect(try MTPSidecar.inShardWeights(in: snapshot) == nil)
+    }
+
     @Test("Indexed weight_map skips non-MTP shards on disk and returns nil when no MTP keys are indexed")
     func indexedWeightMapSkipsNonMTPShards() throws {
         let directory = try MTPInShardTests.makeDirectory(prefix: "mtp-indexed")

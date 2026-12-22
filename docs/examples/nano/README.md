@@ -2,6 +2,8 @@
 
 Use `basalt models nano-route` to check a local NemoChonk Nano 95B-A7B checkpoint on disk before connecting a router. The command reads the selected expert tensors, reports logical payload bytes and exits. It does not generate tokens or run the multimodal tower.
 
+For the example and the primary verification run below, set `NANO` to a complete local PV-MACaQ 3-bit checkpoint with `config.json`.
+
 ```sh
 basalt models inspect "$NANO" --json
 basalt models nano-route "$NANO" --cache-mib 27 \
@@ -10,7 +12,9 @@ basalt models nano-route "$NANO" --cache-mib 27 \
   --route 12:31,32,511 --route mtp:511
 ```
 
-Set `NANO` to a complete local directory. Run the same command with `--cache-mib 0` for the uncached path. One invocation shares a single byte limit across decoder layers and the MTP group. Each route accepts one to ten IDs in 0 through 511. The selection preserves order and repeats. Cache identity includes the layer. An invalid route, a changed shard or a missing tensor fails the selection without admitting a partial result.
+For a complete original MXFP4 directory with only `params.json`, `models inspect` and the Nano weight test check the decoder and MTP expert set. The report identifies the 4-bit routed experts and their 32-value groups. This checks the on-disk expert layout. It does not enable generation, Compose startup or automatic downloads. A malformed standard configuration still fails the check. A partial sample belongs in the optional MXFP4 comparison below.
+
+Run the same command with `--cache-mib 0` for the uncached path. One invocation shares a single byte limit across decoder layers and the MTP group. Each route accepts one to ten IDs in 0 through 511. The selection preserves order and repeats. Cache identity includes the layer. Keep the snapshot stable during use. An invalid route, a stamp mismatch on a requested shard or a missing tensor fails the selection without admitting a partial result.
 
 For the 3-bit PV-MACaQ checkpoint, the first route reads 27,622,400 bytes. The next route needs 5,524,480 new bytes if the ten prior pairs fit. An MXFP4 pair uses 3,342,336 bytes, so use at least 32 MiB to hold ten pairs. The byte limit covers retained tensor payload. Caller-owned results, metadata, freshly staged misses and filesystem caching add to process or system memory. A single route can stage at most ten distinct misses.
 
@@ -20,7 +24,7 @@ Use one `NemoChonkExpertStream` value per decoding session in BasaltInference. S
 
 ## Verification
 
-The gated Swift test reads 32 routes on actual local weights. It checks every tensor against a fresh slice from LazyWeightStore and compares cached and uncached reads. A second sequence crosses shards and switches to MTP and another decoder layer. Optionally point `BASALT_E2E_NANO_MXFP4_SAMPLE` at a directory containing complete original MXFP4 w1 and w2 tensors for experts 0 through 11 of layer 12. Header-only files are unsuitable for payload checks.
+The gated Swift test reads 32 routes on actual local weights. It checks every tensor against a fresh slice from LazyWeightStore and compares cached and uncached reads. The readers share the topology scanner. A second sequence requests IDs 31, 32 and 511 on two decoder layers and MTP. Shard crossings depend on how the checkpoint was split. Optionally point `BASALT_E2E_NANO_MXFP4_SAMPLE` at a directory containing complete original MXFP4 w1 and w2 tensors for experts 0 through 11 of layer 12. Header-only files are unsuitable for payload checks. Record the original sample revision separately. The log records the primary checkpoint identity and may show an unverified revision.
 
 When both the full PV3 directory and the original MXFP4 sample are available, the test also evaluates 24 individual projections. It compares each inference-mode MACaQQuantizedLinear on deterministic BF16 inputs of one and eight rows against FP32 multiplication by its own reconstructed weights. The relative RMS error must stay below 0.02 and includes input-path rounding and kernel dispatch. Separately, it compares the reconstructed PV3 weights with the MLX MXFP4 reference for the same layer and expert. The sample threshold is above 14 dB SQNR per projection. Neither measurement establishes generation quality, router correctness, token parity or a whole-model error bound.
 

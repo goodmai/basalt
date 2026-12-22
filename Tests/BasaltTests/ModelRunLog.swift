@@ -53,7 +53,7 @@ final class ModelRunLog: Sendable {
         return (repo, revision)
     }
 
-    init(_ runner: String, modelPath: String, replayID: UUID? = nil) async throws {
+    init(_ runner: String, modelPath: String, replayID: UUID? = nil, allowNanoExperts: Bool = false) async throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent()
         let day = Date().ISO8601Format(.iso8601.year().month().day())
@@ -65,7 +65,9 @@ final class ModelRunLog: Sendable {
         let revision: String
         (model, revision) = Self.replayIdentity(for: snapshot, id: replayID)
         record("start", "commit \(Self.output("/usr/bin/git", ["-C", root.path, "rev-parse", "HEAD"])) revision \(revision) machine \(SystemProfiler.detectChipModel()) \(ProcessInfo.processInfo.physicalMemory >> 30) GB pid \(getpid())")
-        let report = await ModelInspector().inspect(modelIdOrPath: snapshot.path)
+        let report = await ModelInspector().inspect(
+            modelIdOrPath: snapshot.path, verifyingWith: nil, allowNanoExperts: allowNanoExperts
+        )
         guard report.intact else {
             record("FAIL inspect", "checkpoint failed \(report.errors.count) checks")
             throw BasaltError.modelNotFound(identifier: model)

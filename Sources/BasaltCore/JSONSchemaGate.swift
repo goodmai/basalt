@@ -75,6 +75,7 @@ public indirect enum OrderedJSON: Equatable, Sendable {
     struct Cursor {
         var index = 0
         var depth = 0
+        var rejectDuplicateKeys = false
     }
 
     struct Reader {
@@ -156,8 +157,12 @@ extension OrderedJSON {
         skipWhitespace(in: bytes, at: &cursor.index)
         if try current(in: bytes, at: cursor.index) == UInt8(ascii: "}") { cursor.index += 1; return .object([]) }
         var members: [Member] = []
+        var seen = Set<String>()
         while true {
             let keyRange = try scanString(in: bytes, cursor: &cursor)
+            if cursor.rejectDuplicateKeys {
+                guard seen.insert(try unescapeQuoted(bytes.extracting(keyRange))).inserted else { throw Reader.Malformed() }
+            }
             try consumeColon(in: bytes, at: &cursor.index)
             if discarding {
                 _ = try readValue(in: bytes, cursor: &cursor, discarding: true)

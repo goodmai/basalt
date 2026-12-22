@@ -17,7 +17,7 @@ struct NemoChonkModelTests {
     @Test(.enabled(if: path != nil, "Requires BASALT_E2E=1 and BASALT_E2E_NANO_STREAM_MODEL_PATH"))
     func expertRoutes() async throws {
         let path = try #require(Self.path)
-        let log = try await ModelRunLog("nano-experts", modelPath: path)
+        let log = try await ModelRunLog("nano-experts", modelPath: path, allowNanoExperts: true)
         defer { log.releaseGPU() }
         let directory = URL(fileURLWithPath: path)
         let source = try NemoChonkExpertSource(directory: directory)

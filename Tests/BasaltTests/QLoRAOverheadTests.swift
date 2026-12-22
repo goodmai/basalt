@@ -38,7 +38,7 @@ struct QLoRAOverheadTests {
         let container = try #require(await engine.container)
         let supported = await container.perform { $0.model is Qwen3Model || $0.model is LFM2Model }
         try #require(supported && Device.defaultDevice() == .gpu)
-        let directories = try await log.step("adapters") { try await AdapterServingRealModelTests.trained(container) }
+        let directories = try await log.step("adapters") { try await AdapterServingRealModelTests.trained(container, includeB: false) }
         let directory = try #require(directories["a"])
         try await log.step("paired") {
             try await container.performEvaluating(nonSendable: ()) { context, _ in
@@ -65,9 +65,16 @@ struct QLoRAOverheadTests {
             log?.record("mode", "training before eval \(trainingCount) dropout \(weights.configuration.loraParameters.dropout)")
             try #require(trainingCount == 0)
             try checkLayers(model, weights: weights, log: log)
+            let factors = try AdapterServingRealModelTests.factorDigest(model)
+            let digest = try #require(factors)
+            log?.record("adapter", "factor_sha256 a \(digest)")
             let stock = try forward(model, steps: steps)
             try #require(BatchProbe.maxAbs(stock.logits, plain.logits) > 0)
             try pairs(model, stock: stock, plain: plain, steps: steps, log: log)
+            if log == nil || AdapterServingRealModelTests.environment["BASALT_E2E_LORA_OPS"] == "1" {
+                try ProjectionCosts.run(model, scale: weights.configuration.loraParameters.scale, log: log)
+                try match(forward(model, steps: steps), stock)
+            }
         }
         try #require(MLXInferenceEngine.loraModules(of: model).isEmpty)
         try #require(model.namedModules().allSatisfy { !$0.1.training })
@@ -161,5 +168,163 @@ struct QLoRAOverheadTests {
         if let log {
             log.record("on_minus_off", "paired_us_per_step \(deltas) median \(WeightSpectrum.median(deltas.sorted()))")
         }
+    }
+}
+
+private enum ProjectionCosts {
+    enum Arm: String, CaseIterable {
+        case base, promoteInput, first, second, scaled, converted, joined, reuseScale, stock
+    }
+
+    struct Projection {
+        let layer: QLoRALinear
+        let a: MLXArray
+        let b: MLXArray
+        let x: MLXArray
+        let promoted: DType
+        let scale: Float
+        let multiplier: MLXArray
+
+        init(_ layer: QLoRALinear, scale: Float, inputType: DType? = nil) throws {
+            let parameters = layer.parameters().flattened()
+            let a = try #require(parameters.first { $0.0 == "lora_a" }?.1)
+            let b = try #require(parameters.first { $0.0 == "lora_b" }?.1)
+            let values = (0..<layer.shape.1).map { Float(($0 % 31) - 15) / 31 }
+            let x = MLXArray(values).asType(inputType ?? layer.scales.dtype).reshaped(1, 1, -1)
+            let hidden = matmul(x, a)
+            let z = matmul(hidden, b)
+            let scalar = scale.asMLXArray(dtype: z.dtype)
+            eval(x, scalar)
+            self.layer = layer
+            self.a = a
+            self.b = b
+            self.x = x
+            self.promoted = hidden.dtype
+            self.scale = scale
+            self.multiplier = scalar
+        }
+
+        func append(_ arm: Arm, to outputs: inout [MLXArray]) {
+            let y = layer(x)
+            if arm == .base || arm == .stock {
+                outputs.append(y)
+                return
+            }
+            if arm == .promoteInput {
+                outputs.append(y)
+                outputs.append(x.asType(promoted))
+                return
+            }
+            let hidden = matmul(x, a)
+            if arm == .first {
+                outputs.append(y)
+                outputs.append(hidden)
+                return
+            }
+            let z = matmul(hidden, b)
+            if arm == .second {
+                outputs.append(y)
+                outputs.append(z)
+                return
+            }
+            let scaled = arm == .reuseScale ? multiplier * z : scale * z
+            if arm == .scaled {
+                outputs.append(y)
+                outputs.append(scaled)
+                return
+            }
+            let converted = scaled.asType(y.dtype)
+            if arm == .converted {
+                outputs.append(y)
+                outputs.append(converted)
+                return
+            }
+            outputs.append(y + converted)
+        }
+
+        func verifyLiveUpdate() throws {
+            let saved = MLXArray(data: b.asData(access: .copy))
+            let previous = contiguous(layer(x)).asData().data
+            let changed = -saved
+            eval(changed)
+            defer { layer.update(parameters: ModuleParameters.unflattened(["lora_b": saved])) }
+            try layer.update(
+                parameters: ModuleParameters.unflattened(["lora_b": changed]), verify: [.noUnusedKeys, .shapeMismatch])
+            try #require(contiguous(layer(x)).asData().data != previous)
+            try verify()
+        }
+
+        func verify() throws {
+            try #require(layer.loraEnabled && !layer.training)
+            let stock = layer(x)
+            eval(stock)
+            try #require(isFinite(stock).all().item(Bool.self))
+            let bytes = contiguous(stock).asData().data
+            layer.loraEnabled = false
+            defer { layer.loraEnabled = true }
+            for arm in [Arm.joined, .reuseScale] {
+                var outputs: [MLXArray] = []
+                append(arm, to: &outputs)
+                let actual = try #require(outputs.first)
+                try #require(actual.shape == stock.shape && actual.dtype == stock.dtype)
+                try #require(contiguous(actual).asData().data == bytes)
+            }
+        }
+    }
+
+    static func run(_ model: any LanguageModel, scale: Float, log: ModelRunLog?) throws {
+        var items: [Projection] = []
+        for (path, module) in model.namedModules().sorted(by: { $0.0 < $1.0 }) {
+            guard let layer = module as? QLoRALinear else { continue }
+            let item = try Projection(layer, scale: scale)
+            try item.verify()
+            if log == nil {
+                try item.verifyLiveUpdate()
+                try Projection(layer, scale: scale, inputType: .float16).verify()
+                try Projection(layer, scale: scale, inputType: .float32).verify()
+            }
+            items.append(item)
+            log?.record("projection", "\(path) x \(item.x.dtype) xa \(item.promoted) z \(item.multiplier.dtype)")
+        }
+        try #require(!items.isEmpty)
+        guard let log else { return }
+        let arms = Arm.allCases
+        let steps = 32
+        var deltas: [Double] = []
+        for block in 0...8 {
+            let order = block.isMultiple(of: 2) ? arms : Array(arms.reversed())
+            var delta = 0.0
+            for arm in order {
+                try Task.checkCancellation()
+                let micros = timed(arm, items: items, steps: steps)
+                try #require(micros.isFinite && micros > 0)
+                log.record("projections", "block \(block) warmup \(block == 0) arm \(arm.rawValue)"
+                    + " layers \(items.count) repeats \(steps) us_per_sweep \(micros)"
+                    + " active_bytes \(Memory.activeMemory) peak_bytes \(Memory.peakMemory)")
+                if arm == .joined { delta += micros }
+                if arm == .reuseScale { delta -= micros }
+            }
+            if block > 0 { deltas.append(delta) }
+        }
+        log.record("scale", "joined_minus_reuse_us \(deltas) median \(WeightSpectrum.median(deltas.sorted()))")
+    }
+
+    static func timed(_ arm: Arm, items: [Projection], steps: Int) -> Double {
+        for item in items { item.layer.loraEnabled = arm == .stock }
+        defer {
+            for item in items { item.layer.loraEnabled = true }
+        }
+        var outputs: [MLXArray] = []
+        outputs.reserveCapacity(2 * items.count)
+        Stream.defaultStream.synchronize()
+        Memory.peakMemory = 0
+        let start = ContinuousClock.now
+        for _ in 0..<steps {
+            outputs.removeAll(keepingCapacity: true)
+            for item in items { item.append(arm, to: &outputs) }
+            eval(outputs)
+        }
+        Stream.defaultStream.synchronize()
+        return (ContinuousClock.now - start).inSeconds * 1e6 / Double(steps)
     }
 }

@@ -240,7 +240,6 @@ _ATTN_LEAF_MAP: dict[str, str] = {
     "input_layernorm.weight": "input_layernorm.weight",
     "norm2.weight": "post_attention_layernorm.weight",
     "post_attention_layernorm.weight": "post_attention_layernorm.weight",
-    "mixer.Wqkv.weight": "wqkv.weight",
     "mixer.q_proj.weight": "q_proj.weight",
     "self_attn.q_proj.weight": "q_proj.weight",
     "mixer.k_proj.weight": "k_proj.weight",
@@ -261,7 +260,7 @@ _ATTN_LEAF_MAP: dict[str, str] = {
 
 def _map_layer_key(prefix: str, layer_subkey: str, default_ssm: bool) -> str | None:
     parts = layer_subkey.split(".", 2)
-    if len(parts) != 3 or parts[0] != "layers":
+    if len(parts) != 3 or parts[0] != "layers" or not parts[1].isascii() or not parts[1].isdecimal():
         return None
     _, idx, leaf = parts
     layer_base = f"{prefix}layers.{idx}."
@@ -276,8 +275,12 @@ def _map_layer_key(prefix: str, layer_subkey: str, default_ssm: bool) -> str | N
     return None
 
 
+def _is_rotary_table(key: str) -> bool:
+    return key in ("rotary_emb.inv_freq", "freqs_cis") or key.endswith((".rotary_emb.inv_freq", ".freqs_cis"))
+
+
 def map_cartesia_pt_key(key: str) -> str | None:
-    if "rotary_emb.inv_freq" in key or "freqs_cis" in key:
+    if _is_rotary_table(key):
         return None
     if key in ("embeddings.weight", "backbone.embeddings.weight"):
         return "embeddings.weight"
@@ -286,7 +289,7 @@ def map_cartesia_pt_key(key: str) -> str | None:
     if key in ("norm_f.weight", "backbone.norm_f.weight"):
         return "norm_f.weight"
     if not key.startswith("backbone."):
-        return key
+        return None
     rest = key[len("backbone.") :]
     depth = 0
     while rest.startswith("main_network."):
@@ -297,9 +300,9 @@ def map_cartesia_pt_key(key: str) -> str | None:
     if rest == "norm_f.weight":
         return "norm_f.weight"
     stage_prefix = f"stages.{depth}."
-    if rest.startswith("routing_module.") or rest == "pad_dimension":
+    if rest in ("routing_module.q_proj_layer.weight", "routing_module.k_proj_layer.weight", "pad_dimension"):
         return stage_prefix + rest
-    if rest.startswith("residual_proj."):
+    if rest == "residual_proj.weight":
         return stage_prefix + "dechunk." + rest
     if rest.startswith("encoder.layers."):
         return _map_layer_key(stage_prefix + "encoder.", rest[len("encoder.") :], default_ssm=True)
@@ -373,19 +376,44 @@ def build_basalt_hnet_config(raw_config: Mapping[str, Any]) -> dict[str, Any]:
     return cfg.to_basalt_config()
 
 
+def _cartesia_targets(state: Mapping[str, object], tied: bool) -> dict[str, str]:
+    if not isinstance(state, Mapping) or not state:
+        raise ValueError("Expected a nonempty H-Net state dictionary")
+    sources: dict[str, str] = {}
+    errors: list[str] = []
+    for key in state:
+        if not isinstance(key, str) or not key:
+            raise ValueError("Invalid H-Net state key")
+        if _is_rotary_table(key):
+            continue
+        target = map_cartesia_pt_key(key)
+        if ".mixer.Wqkv." in "." + key or ".attn.wqkv." in "." + key:
+            errors.append(f"incompatible projection layout: {key}")
+        elif target is None:
+            errors.append(f"unmapped weight: {key}")
+        elif target in sources:
+            errors.append(f"collision at {target}: {sources[target]} and {key}")
+        else:
+            sources[target] = key
+    if errors:
+        raise ValueError("Invalid H-Net weights: " + "; ".join(sorted(errors)))
+    if tied and "lm_head.weight" in sources:
+        if "embeddings.weight" not in sources:
+            raise ValueError("Tied head requires embeddings.weight")
+        del sources["lm_head.weight"]
+    if not sources:
+        raise ValueError("No H-Net model weights")
+    return {key: target for target, key in sources.items()}
+
+
 def convert_state_dict_to_mlx_arrays(
     state_dict: Mapping[str, np.ndarray],
     *,
     tie_word_embeddings: bool = False,
 ) -> dict[str, np.ndarray]:
     mapped: dict[str, np.ndarray] = {}
-    for raw_key, value in state_dict.items():
-        target = map_cartesia_pt_key(raw_key)
-        if target is None:
-            continue
-        if tie_word_embeddings and target.startswith("lm_head."):
-            continue
-        arr = np.asarray(value)
+    for raw_key, target in _cartesia_targets(state_dict, tie_word_embeddings).items():
+        arr = np.asarray(state_dict[raw_key])
         if target.endswith(".ssm.conv_weight") and arr.ndim == 3 and arr.shape[1] == 1:
             arr = np.ascontiguousarray(arr[:, 0, :].T)
         else:
@@ -418,13 +446,16 @@ def convert_cartesia_pt_checkpoint(
         raise RuntimeError("PyTorch is required to read .pt checkpoints")
     raw_obj = torch.load(str(pt_path), map_location="cpu", weights_only=True)
     raw_sd = raw_obj["state_dict"] if isinstance(raw_obj, Mapping) and "state_dict" in raw_obj else raw_obj
+    if not isinstance(raw_sd, Mapping):
+        raise ValueError("Expected a H-Net state dictionary")
     raw_cfg: dict[str, Any] = {}
     if config_path is not None and config_path.exists():
         raw_cfg = json.loads(config_path.read_text(encoding="utf-8"))
     basalt_cfg = build_basalt_hnet_config(raw_cfg)
+    targets = _cartesia_targets(raw_sd, basalt_cfg["tie_word_embeddings"])
     np_sd: dict[str, np.ndarray] = {}
-    for k, v in raw_sd.items():
-        t = v.detach().cpu()
+    for k in targets:
+        t = raw_sd[k].detach().cpu()
         if t.dtype == torch.bfloat16:
             t = t.float()
         np_sd[k] = t.numpy()

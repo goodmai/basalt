@@ -25,12 +25,18 @@ extension ModelInspector {
                 shards.append(ShardInfo(name: name, sizeBytes: 0, sizeFormatted: "0 B", valid: false))
                 return
             case .present(let size, let header):
-                totalSizeBytes += size
                 guard size > 0 else {
                     errors.append("Weight shard is empty (0 bytes): \(name)")
                     shards.append(ShardInfo(name: name, sizeBytes: 0, sizeFormatted: "0 B", valid: false))
                     return
                 }
+                let (total, overflow) = totalSizeBytes.addingReportingOverflow(size)
+                guard !overflow else {
+                    errors.append("Weight shard size overflow: \(name)")
+                    shards.append(ShardInfo(name: name, sizeBytes: size, sizeFormatted: formatBytes(size), valid: false))
+                    return
+                }
+                totalSizeBytes = total
                 var valid = true
                 switch header {
                 case .failure(let problem):
@@ -60,7 +66,8 @@ extension ModelInspector {
     }
 
     static func requiredShards(index data: Data) -> Set<String>? {
-        guard let indexJSON = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        guard StreamingShardStamp.validMetadata(data),
+              let indexJSON = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let weightMap = indexJSON["weight_map"] as? [String: String] else { return nil }
         return Set(weightMap.values)
     }
@@ -151,13 +158,19 @@ extension ModelInspector {
         let bits: Int
         let description: String
         var mismatch: String? = nil
+
+        static let invalid = BitWidth(bits: 0, description: "Invalid quantization metadata",
+                                      mismatch: "Cannot determine a valid bit width from the supplied metadata")
     }
 
     static func bitWidth(tensors: [String: Tensor], dtypes: Set<String>, config: QuantizationConfig, modelId: String) -> BitWidth {
         if let bpw = config.qtipBPW {
-            return BitWidth(bits: Int(bpw.rounded(.down)), description: String(format: "%.1f-bit QTIP bitshift trellis", bpw))
+            guard bpw.isFinite, bpw >= 1, let bits = Int(exactly: bpw.rounded(.down)) else { return .invalid }
+            return BitWidth(bits: bits, description: String(format: "%.1f-bit QTIP bitshift trellis", bpw))
         }
-        let measured = quantizedBits(tensors: tensors, nf4: config.mode?.lowercased() == "nf4", groupSize: config.groupSize(forLayer:))
+        guard let measured = quantizedBits(
+            tensors: tensors, nf4: config.mode?.lowercased() == "nf4", groupSize: config.groupSize(forLayer:)
+        ) else { return .invalid }
         guard let common = mostCommon(Array(measured.values)) else {
             return unmeasuredBitWidth(dtypes: dtypes, config: config, modelId: modelId)
         }
@@ -194,7 +207,7 @@ extension ModelInspector {
         return BitWidth(bits: 16, description: "16-bit (default)")
     }
 
-    static func quantizedBits(tensors: [String: Tensor], nf4: Bool = false, groupSize: (String) -> Int) -> [String: Int] {
+    static func quantizedBits(tensors: [String: Tensor], nf4: Bool = false, groupSize: (String) -> Int) -> [String: Int]? {
         var bits: [String: Int] = [:]
         for (name, weight) in tensors where name.hasSuffix(".weight") && weight.dtype == "U32" {
             let layer = String(name.dropLast(".weight".count))
@@ -204,9 +217,12 @@ extension ModelInspector {
                 bits[layer] = 4
                 continue
             }
-            let denominator = groups * groupSize(layer)
-            if denominator > 0, (32 * packed) % denominator == 0 {
-                bits[layer] = 32 * packed / denominator
+            let size = groupSize(layer)
+            let (denominator, tooManyGroups) = groups.multipliedReportingOverflow(by: size)
+            let (numerator, tooManyBits) = packed.multipliedReportingOverflow(by: 32)
+            guard groups > 0, size > 0, packed > 0, !tooManyGroups, !tooManyBits else { return nil }
+            if numerator % denominator == 0 {
+                bits[layer] = numerator / denominator
             }
         }
         return bits
@@ -237,13 +253,15 @@ extension ModelInspector.Report {
         )
     }
 
-    init(modelId: String, path: String, scan: ModelInspector.ShardScan, config: [String: Any]?) {
+    init(modelId: String, path: String, scan: ModelInspector.ShardScan, config: [String: Any]?, nanoExperts: Bool = false) {
         let quantization = ModelInspector.QuantizationConfig(json: config)
         var errors = scan.errors
-        if config == nil {
+        if config == nil && !nanoExperts {
             errors.append("config.json is missing or not valid JSON")
         }
-        let bitWidth = ModelInspector.bitWidth(tensors: scan.tensors, dtypes: scan.dtypes, config: quantization, modelId: modelId)
+        let bitWidth = nanoExperts
+            ? ModelInspector.BitWidth(bits: 4, description: "4-bit MXFP4 routed experts only (params.json)")
+            : ModelInspector.bitWidth(tensors: scan.tensors, dtypes: scan.dtypes, config: quantization, modelId: modelId)
         if let mismatch = bitWidth.mismatch {
             errors.append(mismatch)
         }
@@ -257,8 +275,8 @@ extension ModelInspector.Report {
             totalSizeFormatted: formatBytes(scan.totalSizeBytes),
             detectedBitWidth: bitWidth.bits,
             bitWidthDescription: bitWidth.description,
-            quantizationMode: quantization.mode,
-            groupSize: quantization.groupSize,
+            quantizationMode: nanoExperts ? "mxfp4" : quantization.mode,
+            groupSize: nanoExperts ? 32 : quantization.groupSize,
             tensorDtype: primaryDtype.isEmpty ? (quantization.dtype ?? "unknown") : primaryDtype,
             shardFiles: scan.shards,
             errors: errors

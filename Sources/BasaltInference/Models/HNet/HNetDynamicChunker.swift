@@ -311,45 +311,54 @@ public final class HNetDeChunkLayer: Module {
         let expandedSelected = takeAlong(table, broadcast(shiftedIdx, to: [batch, seqLen, dModel]), axis: 1)
         let lastIdx = MLXArray(chunked.perBatchCounts.map(Int32.init)).reshaped(batch, 1, 1)
         let nextSelected = takeAlong(table, broadcast(lastIdx, to: [batch, 1, dModel]), axis: 1)
-        let (zBar, nextEMA) = applyEMASmoothing(
-            selected: expandedSelected,
-            probabilities: routing.boundaryProbabilities,
-            initialEMA: state.emaState
+        let (upsampled, nextEMA) = HNetBoundaryEMA.apply(
+            selected: expandedSelected, probabilities: routing.boundaryProbabilities,
+            boundaries: HNetBoundaryEMA.boundaries(chunked.tokenToChunkIndex), initial: state.emaState
         )
-        let p = routing.boundaryProbabilities.asType(.float32)
-        let confidence = MLX.where(routing.hardMask, p, Float(1.0) - p)
-        let steScale = (confidence + stopGradient(Float(1.0) - confidence)).expandedDimensions(axis: -1)
-        let upsampled = (zBar * steScale).asType(residual.dtype)
-        let output = residualProj(residual) + upsampled
+        let output = residualProj(residual) + upsampled.asType(residual.dtype)
         let nextState = HNetDeChunkState(
             emaState: stopGradient(nextEMA),
             selectedOutput: stopGradient(nextSelected)
         )
         return HNetDeChunkResult(output: output, nextState: nextState)
     }
+}
 
-    private func applyEMASmoothing(
-        selected: MLXArray,
-        probabilities: MLXArray,
-        initialEMA: MLXArray?
-    ) -> (smoothed: MLXArray, finalEMA: MLXArray) {
-        let batch = selected.dim(0)
-        let seqLen = selected.dim(1)
-        let selected32 = selected.asType(.float32)
-        let probs32 = probabilities.asType(.float32).expandedDimensions(axis: -1)
-        var ema = (initialEMA ?? MLXArray.zeros([batch, 1, dModel], dtype: .float32)).asType(.float32)
-        if seqLen == 1 {
-            ema = probs32 * selected32 + (Float(1.0) - probs32) * ema
-            return (ema, ema)
+enum HNetBoundaryEMA {
+    static func boundaries(_ indices: MLXArray) -> MLXArray {
+        let count = indices.dim(1)
+        guard count > 0 else { return MLXArray.zeros(indices.shape, dtype: .bool) }
+        let first = indices[0..., 0 ..< 1] .>= Int32(0)
+        guard count > 1 else { return first }
+        let advances = indices[0..., 1...] .> indices[0..., ..<(count - 1)]
+        return concatenated([first, advances], axis: 1)
+    }
+
+    static func apply(
+        selected: MLXArray, probabilities: MLXArray, boundaries: MLXArray, initial: MLXArray? = nil
+    ) -> (upsampled: MLXArray, finalEMA: MLXArray) {
+        var ema = initial?.asType(.float32) ?? MLXArray.zeros([selected.dim(0), 1, selected.dim(2)], dtype: .float32)
+        let length = selected.dim(1)
+        guard length > 0 else { return (MLXArray.zeros(selected.shape, dtype: .float32), ema) }
+        let p = probabilities.asType(.float32)
+        let confidence = MLX.where(boundaries, p, Float(1) - p)
+        let steScale = (confidence + stopGradient(Float(1) - confidence)).expandedDimensions(axis: -1)
+        let active = boundaries.expandedDimensions(axis: -1)
+        let values = MLX.where(active, selected.asType(.float32), MLXArray(Float(0)))
+        let weights = MLX.clip(p, min: Float(1e-4), max: Float(0.9999)).expandedDimensions(axis: -1)
+        if length == 1 {
+            ema = MLX.where(active, weights * values + (Float(1) - weights) * ema, ema)
+            return (ema * steScale, ema)
         }
         var steps: [MLXArray] = []
-        steps.reserveCapacity(seqLen)
-        for ti in 0 ..< seqLen {
-            let pStep = probs32[0..., ti ..< (ti + 1), 0...]
-            let xStep = selected32[0..., ti ..< (ti + 1), 0...]
-            ema = pStep * xStep + (Float(1.0) - pStep) * ema
+        steps.reserveCapacity(length)
+        for t in 0 ..< length {
+            let slot = t ..< (t + 1)
+            let w = weights[0..., slot, 0...]
+            let value = values[0..., slot, 0...]
+            ema = MLX.where(active[0..., slot, 0...], w * value + (Float(1) - w) * ema, ema)
             steps.append(ema)
         }
-        return (concatenated(steps, axis: 1), ema)
+        return (concatenated(steps, axis: 1) * steScale, ema)
     }
 }

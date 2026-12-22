@@ -411,31 +411,10 @@ public final class HNetSpatialDeChunkLayer: Module {
             : zeroSlot
         let shiftedIdx = (chunked.tokenToChunkIndex + Int32(1)).expandedDimensions(axis: -1)
         let expandedSelected = takeAlong(table, broadcast(shiftedIdx, to: [batch, elementCount, dModel]), axis: 1)
-        let zBar = applyEMASmoothing(selected: expandedSelected, probabilities: routing.boundaryProbabilities)
-        let p = routing.boundaryProbabilities.asType(.float32)
-        let confidence = MLX.where(routing.hardMask, p, Float(1.0) - p)
-        let steScale = (confidence + stopGradient(Float(1.0) - confidence)).expandedDimensions(axis: -1)
-        let upsampled = (zBar * steScale).asType(residual.dtype).reshaped(residual.shape)
-        return residualProj(residual) + upsampled
-    }
-
-    private func applyEMASmoothing(selected: MLXArray, probabilities: MLXArray) -> MLXArray {
-        let batch = selected.dim(0)
-        let seqLen = selected.dim(1)
-        let selected32 = selected.asType(.float32)
-        let probs32 = probabilities.asType(.float32).expandedDimensions(axis: -1)
-        var ema = MLXArray.zeros([batch, 1, dModel], dtype: .float32)
-        if seqLen == 1 {
-            return probs32 * selected32 + (Float(1.0) - probs32) * ema
-        }
-        var steps: [MLXArray] = []
-        steps.reserveCapacity(seqLen)
-        for ti in 0 ..< seqLen {
-            let pStep = probs32[0..., ti ..< (ti + 1), 0...]
-            let xStep = selected32[0..., ti ..< (ti + 1), 0...]
-            ema = pStep * xStep + (Float(1.0) - pStep) * ema
-            steps.append(ema)
-        }
-        return concatenated(steps, axis: 1)
+        let (upsampled, _) = HNetBoundaryEMA.apply(
+            selected: expandedSelected, probabilities: routing.boundaryProbabilities,
+            boundaries: HNetBoundaryEMA.boundaries(chunked.tokenToChunkIndex)
+        )
+        return residualProj(residual) + upsampled.asType(residual.dtype).reshaped(residual.shape)
     }
 }
