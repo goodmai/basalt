@@ -42,6 +42,7 @@ struct LocalStudioPanel: View {
                 actions(state)
                 if state.stage.canStop {
                     Button("studio.finetune.action.cancel", role: .destructive) { intent = .stop(state.generation) }
+                        .buttonStyle(WorkspaceActionStyle())
                         .keyboardShortcut(".", modifiers: .command)
                 }
             }
@@ -120,13 +121,16 @@ struct LocalStudioPanel: View {
         case .uncertain:
             Text("studio.local.uncertain")
             Button("studio.local.retry") { intent = .retry(generation) }
+                .buttonStyle(WorkspaceActionStyle())
         case .exhausted, .tracking: EmptyView()
         case .recovering: ProgressView("studio.local.recovering")
         case .offline:
             Button("studio.local.reconnect") { store.send(.intent(.reconnect)) }
+                .buttonStyle(WorkspaceActionStyle())
         case .stopping: ProgressView("studio.local.stopping")
         case .finished:
             Button("studio.local.reset") { store.send(.reset) }
+                .buttonStyle(WorkspaceActionStyle())
         }
     }
 }

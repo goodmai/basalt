@@ -29,7 +29,19 @@ struct LocalStudioVisualTests {
         let store = Store(state, reduce: LocalStudioState.reduce, handle: { _ in .none })
         let spec = VisualSceneSpec(id: VisualSceneID("studio.local.\(name)"), width: 400, height: height)
         let bitmap = try OffscreenSceneRenderer.render(LocalStudioPanel(store: store), spec: spec, variant: variant)
-        #expect(bitmap.width == 800 && bitmap.height == height * 2)
+        try #require(bitmap.width == 800 && bitmap.height == height * 2)
+        if state.stage.canStop {
+            let rgba = bitmap.rgba
+            try #require(rgba.count == bitmap.width * bitmap.height * 4)
+            var ink = 0
+            for y in height..<bitmap.height {
+                for x in 20..<460 {
+                    let i = (y * bitmap.width + x) * 4
+                    if Int(rgba[i]) > max(Int(rgba[i + 1]), Int(rgba[i + 2])) + 48 { ink += 1 }
+                }
+            }
+            #expect(ink > 32, "Studio stop label \(name) \(variant.slug)")
+        }
         if let directory = Wave17StudioVisualTests.exportDirectory {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try bitmap.png.write(to: directory.appending(component: spec.goldenFilename(for: variant)), options: .atomic)

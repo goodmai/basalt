@@ -275,10 +275,20 @@ public final class NemotronLightningModel: Module, LLMModel, KVCacheDimensionPro
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         syncBackingTopModules()
         let seqLen = inputs.ndim == 1 ? inputs.dim(0) : inputs.dim(1)
-        let logits = backing.model(inputs, cache: cache)
+        let innerCache = Self.backingCache(for: cache)
+        if let cache, seqLen == 1, Self.canCheckpointRewind(cache) {
+            Self.prepareSingleStepCheckpoints(in: cache)
+            let logits = backing.model(inputs, cache: innerCache)
+            Self.pushMambaCheckpoints(in: cache)
+            return logits
+        }
         if let cache {
-            Self.resetMambaCheckpoints(in: cache)
+            Self.resetMambaCheckpoints(in: cache, savingCurrent: false)
+        }
+        let logits = backing.model(inputs, cache: innerCache)
+        if let cache {
             Self.advanceMambaOffsets(in: cache, by: seqLen)
+            Self.resetMambaCheckpoints(in: cache, savingCurrent: true)
         }
         return logits
     }
@@ -291,19 +301,32 @@ public final class NemotronLightningModel: Module, LLMModel, KVCacheDimensionPro
         }
         let ids = input.tokens.ndim == 1 ? input.tokens[.newAxis] : input.tokens
         let auxConfig = resolveAuxCaptureConfig()
-        if let cache, Self.canCheckpointRewind(cache), ids.dim(1) > 1, ids.dim(1) <= Self.maximumNativeRewind + 1 {
+        if let cache, Self.canCheckpointRewind(cache), ids.dim(1) > 1, ids.dim(1) <= Self.maximumNativeRewind {
             return forwardEmittingWithRewind(ids: ids, cache: cache, state: state, auxConfig: auxConfig)
         }
-        if let cache {
-            Self.resetMambaCheckpoints(in: cache)
-            Self.advanceMambaOffsets(in: cache, by: ids.dim(1))
+        if let cache, Self.canCheckpointRewind(cache), ids.dim(1) == 1 {
+            Self.prepareSingleStepCheckpoints(in: cache)
+            let out = forwardEmittingSinglePass(ids: ids, cache: cache, state: state, auxConfig: auxConfig)
+            Self.pushMambaCheckpoints(in: cache)
+            return out
         }
-        return forwardEmittingSinglePass(ids: ids, cache: cache, state: state, auxConfig: auxConfig)
+        if let cache {
+            Self.resetMambaCheckpoints(in: cache, savingCurrent: false)
+        }
+        let out = forwardEmittingSinglePass(ids: ids, cache: cache, state: state, auxConfig: auxConfig)
+        if let cache {
+            Self.advanceMambaOffsets(in: cache, by: ids.dim(1))
+            Self.resetMambaCheckpoints(in: cache, savingCurrent: true)
+        }
+        return out
     }
 
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
         try backing.model.newCache(parameters: parameters).map { layer in
-            layer is MambaCache ? NemotronMambaCache() : layer
+            if let mamba = layer as? MambaCache {
+                return NemotronMambaCache(wrapping: mamba)
+            }
+            return layer
         }
     }
 

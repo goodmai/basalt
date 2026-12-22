@@ -133,7 +133,7 @@ public enum RecurrentStateInspector: Sendable {
     }
 
     private static func knownRecurrentKind(_ cache: any KVCache) -> String? {
-        if cache is MambaCache { return "mamba" }
+        if cache is MambaCache || cache is NemotronMambaCache { return "mamba" }
         if cache is ConvolutionStatesCache { return "conv_states" }
         if cache is ArraysCache { return "arrays" }
         if cache is AliceAIKDACache { return "kda" }

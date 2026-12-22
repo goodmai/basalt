@@ -253,7 +253,7 @@ private struct PrefixCacheSession {
         var freshState: LMOutput.State?
         let logits = MLXInferenceEngine.forward(model, probe: nil, tokens, cache: freshCache, state: &freshState)
         eval(logits)
-        let reusable = usePrefixCache && freshState == nil && freshCache.allSatisfy { $0.isTrimmable && !($0 is ArraysCache) }
+        let reusable = usePrefixCache && freshState == nil && freshCache.allSatisfy { $0.isTrimmable && !($0 is ArraysCache) && !($0 is NemotronMambaCache) }
         cache = reusable ? freshCache : nil
         cachedTokens = reusable ? tokens : []
         prefixState = nil
@@ -262,7 +262,7 @@ private struct PrefixCacheSession {
 
     private func canReuse(_ layers: [KVCache], maxLen: Int, suffixCount: Int) -> Bool {
         layers.allSatisfy { layer in
-            guard layer.isTrimmable, !(layer is ArraysCache) else { return false }
+            guard layer.isTrimmable, !(layer is ArraysCache), !(layer is NemotronMambaCache) else { return false }
             if let maxSize = layer.maxSize, maxLen >= maxSize { return false }
             return layer.isTrimmable(after: suffixCount)
         }

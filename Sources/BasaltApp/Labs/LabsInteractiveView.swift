@@ -277,7 +277,7 @@ private struct LabsActiveQuestCardView: View {
                 Divider()
                 HStack {
                     Label("labs.graduation.ready", systemImage: "crown.fill")
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(.primary)
                         .font(.callout.weight(.semibold))
                     Spacer()
                     SimplePromotionButton(model: model, source: .labs(payload))
@@ -331,7 +331,7 @@ private struct LabsActiveQuestCardView: View {
             .buttonStyle(WorkspaceActionStyle(prominent: true))
         case .completed:
             Label(LocalizedStringKey("labs.phase.completed"), systemImage: "checkmark.seal.fill")
-                .foregroundStyle(.green)
+                .foregroundStyle(.primary)
                 .font(.callout.weight(.semibold))
             Text(verbatim: progress.takeaway).font(.callout).foregroundStyle(.secondary)
         }

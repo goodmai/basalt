@@ -277,6 +277,7 @@ extension PromptCacheDiskStore {
             || layer is XLSTMLayerCache
             || layer is FastWeightLayerCache
             || layer is AliceAIKDACache
+            || layer is NemotronMambaCache
             || layer is Qwen4GDNCache
             || layer is Qwen4QSACache
             || layer is MirageKVCache

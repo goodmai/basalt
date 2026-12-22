@@ -354,6 +354,7 @@ extension BoundarySnapshotStore {
             if layer.isSnapshotOnly || !layer.holdsWholeContext || layer is KEqVRowKVCache || layer.state.count != 2 {
                 let copy = layer.copy()
                 (copy as? ArraysCache)?.offset = boundaryOffset
+                (copy as? NemotronMambaCache)?.offset = boundaryOffset
                 (copy as? AliceAIKDACache)?.offset = boundaryOffset
                 (copy as? Qwen4GDNCache)?.offset = boundaryOffset
                 (copy as? Qwen4QSACache)?.offset = boundaryOffset

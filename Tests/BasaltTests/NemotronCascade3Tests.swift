@@ -102,7 +102,10 @@ struct NemotronCascade3Tests {
         #expect((model as any SpeculativeCacheRewindModel).maximumNativeTargetCacheRewind == 16)
         let baseCache = try model.newCache(parameters: nil)
         #expect(baseCache.contains { $0 is NemotronMambaCache })
-        #expect(baseCache.contains { $0 is MambaCache })
+        #expect(!baseCache.contains { $0 is MambaCache })
+        if let sampleMamba = baseCache.first(where: { $0 is NemotronMambaCache }) as? NemotronMambaCache {
+            #expect(sampleMamba.copy() is NemotronMambaCache)
+        }
         _ = model(prompt, cache: baseCache)
         let baseSnapshot = model.snapshotCache(baseCache)
 
@@ -133,7 +136,7 @@ struct NemotronCascade3Tests {
             #expect(argMax(specNext, axis: -1).asArray(Int.self) == argMax(refNext, axis: -1).asArray(Int.self))
 
             for (lhs, rhs) in zip(specCache, refCache) {
-                if let lm = lhs as? MambaCache, let rm = rhs as? MambaCache {
+                if let lm = lhs as? NemotronMambaCache, let rm = rhs as? NemotronMambaCache {
                     let l0 = try #require(lm[0])
                     let r0 = try #require(rm[0])
                     let l1 = try #require(lm[1])
@@ -146,6 +149,46 @@ struct NemotronCascade3Tests {
                 }
             }
         }
+    }
+
+    @Test("KVCacheStorage staged rollback and rewindLastRound preserve exact NemotronMambaCache state and logits (#228)")
+    func mambaCacheStagedRoundRollbackParity() throws {
+        let model = try TinyModel.makeNemotronCascade3(seed: 16852)
+        let prompt = MLXArray([Int32(2), 5, 9, 13]).reshaped(1, 4)
+        let stagedTokens = [Int32(17), 21, 25, 29]
+        let continuation = MLXArray([Int32(41)]).reshaped(1, 1)
+        var emit = LMOutput.State()
+        emit[mtpEmitFlagKey] = true
+
+        let baseCache = try model.newCache(parameters: nil)
+        _ = model(prompt, cache: baseCache)
+        let baseSnapshot = model.snapshotCache(baseCache)
+
+        let stagedCache = try model.newCache(parameters: nil)
+        model.restoreCache(baseSnapshot, into: stagedCache)
+        let storage = KVCacheStorage(stagedCache)
+        storage.commitProcessedTokens(prompt.dim(1))
+        let probe = try #require(storage.beginRound(maximumPositions: 4))
+        _ = model(LMInput.Text(tokens: MLXArray(stagedTokens).reshaped(1, 4)), cache: probe.caches, state: emit)
+        _ = storage.rollback(probe)
+        #expect(storage.processedTokenCount == prompt.dim(1))
+        #expect(stagedCache.allSatisfy { $0.offset == prompt.dim(1) })
+
+        let round = try #require(storage.beginRound(maximumPositions: 4))
+        _ = model(LMInput.Text(tokens: MLXArray(stagedTokens).reshaped(1, 4)), cache: round.caches, state: emit)
+        _ = storage.commit(round, retaining: 3)
+        #expect(storage.rewindLastRound(2) == 2)
+        #expect(storage.processedTokenCount == prompt.dim(1) + 1)
+        #expect(stagedCache.allSatisfy { $0.offset == prompt.dim(1) + 1 })
+
+        let stagedRef = try model.newCache(parameters: nil)
+        model.restoreCache(baseSnapshot, into: stagedRef)
+        _ = model(MLXArray([stagedTokens[0]]).reshaped(1, 1), cache: stagedRef)
+        let stagedNext = model(continuation, cache: stagedCache)
+        let stagedRefNext = model(continuation, cache: stagedRef)
+        eval(stagedNext, stagedRefNext)
+        #expect(abs(stagedNext.asType(.float32) - stagedRefNext.asType(.float32)).max().item(Float.self) <= 1e-4)
+        #expect(argMax(stagedNext, axis: -1).asArray(Int.self) == argMax(stagedRefNext, axis: -1).asArray(Int.self))
     }
 
     @Test("DFlash2AuxHiddenProbe preset and scaled layer taps match across direct, wrapped, rewind and missing-layer paths (#228)")
