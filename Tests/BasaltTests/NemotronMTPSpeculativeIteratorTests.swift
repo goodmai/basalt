@@ -84,11 +84,12 @@ struct NemotronMTPSpeculativeIteratorTests {
 }
 
 extension NemotronMTPSpeculativeIteratorTests {
-    @Test("Real generateTask cancellation after accepted draft leaves zero lookahead and disarms cache (#1692)")
+    @Test("Real generateTask cancellation leaves zero lookahead and disarms cache for emitted prefix (#1692)")
     func cancellationViaGenerateTaskLeavesNoLookaheadAndDisarms() async throws {
         let model = try TinyModel.makeNemotronCascade3(seed: 16927, pattern: "ME*EM")
         let prompt: [Int32] = (0 ..< 20).map { Int32(3 + ($0 * 5) % 90) }
-        let full = try Self.plainGreedy(model: model, prompt: prompt, count: 6).tokens
+        let maxTokens = 30
+        let full = try Self.plainGreedy(model: model, prompt: prompt, count: maxTokens + 1).tokens
         let oracle = OracleGreedyDrafter(tokens: Array(full[1 ... 3]).map(Int32.init))
         let cache = try model.newCache(parameters: nil)
         let iterator = try NemotronMTPSpeculativeIterator(
@@ -96,7 +97,7 @@ extension NemotronMTPSpeculativeIteratorTests {
             mainModel: model,
             drafter: oracle,
             mainCache: cache,
-            parameters: GenerateParameters(maxTokens: 10, temperature: 0),
+            parameters: GenerateParameters(maxTokens: maxTokens, temperature: 0),
             options: NemotronMTPOptions(blockSize: 4)
         )
         let (stream, task) = generateTask(
@@ -106,23 +107,29 @@ extension NemotronMTPSpeculativeIteratorTests {
             iterator: iterator
         )
         var emitted = ""
+        var completion: GenerateCompletionInfo?
         for await event in stream {
-            if case .chunk(let text) = event {
+            switch event {
+            case .chunk(let text):
                 emitted.append(text)
-                if emitted.unicodeScalars.count >= 2 {
-                    task.cancel()
-                    break
-                }
+                if emitted.unicodeScalars.count >= 2 { task.cancel() }
+            case .info(let info): completion = info
+            case .toolCall, .rejectedToolCall: Issue.record("Unexpected tool call event")
             }
         }
         await task.value
-        #expect(emitted.unicodeScalars.count == 2)
+        let info = try #require(completion)
+        let count = info.generationTokenCount
+        #expect(count >= 2 && count <= maxTokens)
+        #expect(emitted == ByteTokenizer().decode(tokenIds: Array(full.prefix(count)), skipSpecialTokens: false))
         #expect(Self.mambasDisarmed(in: cache))
-        #expect(cache.allSatisfy { $0.offset == prompt.count + 2 })
+        let refCount = try #require(cache.first).offset - prompt.count
+        #expect(refCount == count || refCount == count - 1)
+        #expect(cache.allSatisfy { $0.offset == prompt.count + refCount })
         let refCache = try model.newCache(parameters: nil)
-        let refInput = prompt + [Int32(full[0]), Int32(full[1])]
+        let refInput = prompt + full.prefix(refCount).map(Int32.init)
         eval(model(MLXArray(refInput).reshaped(1, refInput.count), cache: refCache))
-        let continuation = MLXArray([Int32(full[2])]).reshaped(1, 1)
+        let continuation = MLXArray([Int32(full[refCount])]).reshaped(1, 1)
         try NemotronMambaRewindContractTests.assertCachesMatch(cache, refCache, model: model, continuation: continuation)
     }
 
@@ -219,7 +226,7 @@ extension NemotronMTPSpeculativeIteratorTests {
             switch event {
             case .chunk(let text): output.append(text)
             case .info(let info): completion = info
-            case .toolCall: break
+            case .toolCall, .rejectedToolCall: Issue.record("Unexpected tool call event")
             }
         }
         await task.value
