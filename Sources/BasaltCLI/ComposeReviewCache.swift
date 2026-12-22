@@ -14,7 +14,6 @@ struct ComposeReviewCache: Equatable, Sendable {
 
         init(_ file: URL) throws {
             let handle = try PosixIO.openRegularReadOnly(path: file.resolvingSymlinksInPath().path)
-            defer { handle.close() }
             let info = try handle.stat()
             device = info.st_dev
             inode = info.st_ino
