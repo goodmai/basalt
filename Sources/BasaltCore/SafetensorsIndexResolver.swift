@@ -186,7 +186,7 @@ public enum SafetensorsIndexResolver {
         }
     }
 
-    private static func verifyContainedPath(_ url: URL, under root: URL) throws(BasaltError) {
+    package static func verifyContainedPath(_ url: URL, under root: URL) throws(BasaltError) {
         let rootResolved = root.resolvingSymlinksInPath().standardizedFileURL.path
         let targetResolved = url.resolvingSymlinksInPath().standardizedFileURL.path
         let rootPrefix = rootResolved.hasSuffix("/") ? rootResolved : rootResolved + "/"

@@ -134,6 +134,12 @@ enum ComposeBlockYAMLCompiler {
         return lines
     }
 
+    private static func appendReply(id: String, thinking: Bool?, output: String, into lines: inout [String]) {
+        lines.append("        model: \(ComposeBlockYAMLEscaper.scalar(id))")
+        if let thinking { lines.append("        enable_thinking: \(thinking)") }
+        lines.append("        out: \(output.isEmpty ? "text" : output)")
+    }
+
     private static func appendStepFields(
         for node: ComposeBlockNode,
         models: CompiledModels,
@@ -142,15 +148,13 @@ enum ComposeBlockYAMLCompiler {
         let trimmed = node.modelOrRef.trimmingCharacters(in: .whitespacesAndNewlines)
         switch node.kind {
         case .model:
-            lines.append("        model: \(ComposeBlockYAMLEscaper.scalar(node.id))")
-            lines.append("        out: text")
+            appendReply(id: node.id, thinking: node.enableThinking, output: "text", into: &lines)
         case .output:
             guard let primaryID = models.primaryModelID else { throw .missingModelNode }
             guard ["", "text", "json"].contains(trimmed) else {
                 throw .invalidNodeReference(nodeID: node.id, reason: "output must be text or json")
             }
-            lines.append("        model: \(ComposeBlockYAMLEscaper.scalar(primaryID))")
-            lines.append("        out: \(trimmed == "json" ? "json" : "text")")
+            appendReply(id: primaryID, thinking: node.enableThinking, output: trimmed, into: &lines)
         case .router:
             guard let deciderID = models.routerModelIDs[node.id] else {
                 throw .invalidNodeReference(nodeID: node.id, reason: "missing router decider model")

@@ -96,6 +96,7 @@ public enum ComposeBlockBuilderAction: Sendable, Equatable {
     case addNode(ComposeBlockNode)
     case updateNodePosition(id: String, x: Double, y: Double)
     case updateNodeDetails(id: String, label: String, modelOrRef: String)
+    case setNodeThinking(id: String, enabled: Bool?)
     case selectNode(String?)
     case removeNode(id: String)
     case addEdge(ComposeBlockEdge)
@@ -245,6 +246,9 @@ extension ComposeBlockBuilderReducer {
         _ action: ComposeBlockBuilderAction
     ) -> [ComposeBlockBuilderEffect]? {
         switch action {
+        case .selectNode(let id):
+            state.selectedNodeID = id
+            return []
         case .selectTab(let tab):
             state.selectedTab = tab
             return []
@@ -402,9 +406,11 @@ private extension ComposeBlockBuilderReducer {
                 state.graph.nodes[idx].label = label
                 state.graph.nodes[idx].modelOrRef = modelOrRef
             }
-        case .selectNode(let id):
-            state.selectedNodeID = id
-            return []
+        case .setNodeThinking(let id, let enabled):
+            guard let idx = state.graph.nodes.firstIndex(where: { $0.id == id }),
+                  state.graph.nodes[idx].kind.composeStepType == .model,
+                  state.graph.nodes[idx].enableThinking != enabled else { return [] }
+            state.graph.nodes[idx].enableThinking = enabled
         case .removeNode(let id):
             state.graph.nodes.removeAll { $0.id == id }
             state.graph.edges.removeAll { $0.from == id || $0.to == id }

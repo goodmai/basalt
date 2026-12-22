@@ -9,21 +9,28 @@ extension ComposeHost {
         let onDemand = model.keep == .onDemand
         await events.emit(onDemand ? "registered" : "loading", model: name, source)
         guard onDemand else {
-            let loaded = try await services.decider(source)
+            let loaded: any DecisionEngine
+            if let inventory { loaded = try await services.cachedDecider(source, inventory.path(source)) }
+            else { loaded = try await services.decider(source) }
             await events.emit("ready", model: name, source)
             return .decision(loaded)
         }
-        let path = try await services.resolve(source)
+        let path = try await resolveTarget(source)
         let ane = CoreAIDecisionEngine.isBundle(URL(fileURLWithPath: path))
         let decider = services.decider
+        let local = services.cachedDecider
+        let cached = inventory != nil
         return .onDemandDecision(OnDemandDecision(
             modelID: source, path: path, idle: .seconds(model.idleUnload ?? ComposeSpec.defaultIdleUnload),
-            runsBesideDecode: ane, loader: { try await decider(source) }))
+            runsBesideDecode: ane, loader: {
+                if cached { return try await local(source, path) }
+                return try await decider(source)
+            }))
     }
 
     func loadSpeaker(_ name: String, source: String, model: ComposeSpec.Model) async throws -> ComposeHeld {
         let onDemand = model.keep == .onDemand
-        let path = try await services.resolve(source)
+        let path = try await resolveTarget(source)
         await events.emit(onDemand ? "registered" : "loading", model: name, source)
         guard onDemand else {
             let loaded = try await services.speaker(source, path)
@@ -91,7 +98,7 @@ extension ComposeHost {
     }
     func switchChat(_ diff: ComposeDiff, _ next: ComposeSpec) async throws {
         guard diff.chat != nil else { return }
-        try await chat.loadModel(path: try await services.resolve(next.local(next.answer) ?? next.answer))
+        try await chat.loadModel(path: try await resolveTarget(next.local(next.answer) ?? next.answer))
     }
 
     func ensureSelfDecider(_ spec: ComposeSpec) async throws {
@@ -101,7 +108,9 @@ extension ComposeHost {
             graph.steps.contains { $0.type == .decide && $0.cascade.contains(spec.answer) }
         }
         guard inViews || inGraphs else { return }
-        selfDecider = try await services.decider("self")
+        guard inventory == nil else { throw BasaltError.modelNotLoaded }
+        let model = spec.local(spec.answer) ?? spec.answer
+        selfDecider = try services.readout(model, await chat.modelPath)
     }
 
     func localDeciders(_ view: ComposeSpec, of spec: ComposeSpec, held: [String: ComposeHeld]) -> [String: any DecisionEngine] {
@@ -112,13 +121,23 @@ extension ComposeHost {
         }
     }
 
-    func restoreChat(_ path: String) async {
+    enum ChatRecovery { case unchanged, reloaded, failed }
+
+    func restoreChat(_ path: String) async -> ChatRecovery {
         let (loaded, current) = (await chat.isLoaded, await chat.modelPath)
-        guard !loaded || current != path else { return }
+        if path.isEmpty {
+            if loaded { await chat.unloadModel() }
+            return .unchanged
+        }
+        let original = URL(filePath: path).resolvingSymlinksInPath().path
+        if loaded, !current.isEmpty, URL(filePath: current).resolvingSymlinksInPath().path == original { return .unchanged }
         do {
             try await chat.loadModel(path: path)
+            failures[spec.answer] = nil
+            return .reloaded
         } catch {
             failures[spec.answer] = error.localizedDescription
+            return .failed
         }
     }
 }

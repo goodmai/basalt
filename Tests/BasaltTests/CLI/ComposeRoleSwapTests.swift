@@ -38,10 +38,12 @@ struct ComposeRoleSwapTests {
 
     @Test("apply loads the new chat model into the serving orchestrator and keeps the cloud model")
     func switchesChat() async throws {
-        let (host, chat, _) = try await Self.host()
+        let (host, chat, requested) = try await Self.host()
         let diff = try await host.apply(ComposeApply(yaml: Self.chatB))
         #expect(diff.chat == "chat" && diff.restart == nil)
         #expect(await chat.loaded.path == "/models/chat-b")
+        #expect(requested.last == "org/chat-b@/models/chat-b")
+        #expect(await host.registry.system(ComposeSpec.defaultPipeline)?.decisions?.modelID == "self")
         #expect(await chat.isLoaded)
         #expect(await host.spec.models["chat"]?.source == .local("org/chat-b"))
         #expect(await host.status().models.first { $0.name == "chat" }?.state == .ready)
@@ -103,6 +105,10 @@ struct ComposeRoleSwapTests {
             },
             key: { _ in "test-key" },
             cloudLimits: { _ in [:] },
+            readout: { name, path in
+                asked.record("\(name)@\(path)")
+                return NamedDecider(modelID: "self")
+            },
             probe: probe)
         let (_, chat) = try await PipelineSwapEdgeTests.chat()
         let spec = try ComposeFile.parse(yaml, file: "a.yaml")

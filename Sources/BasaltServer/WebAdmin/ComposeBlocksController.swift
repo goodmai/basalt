@@ -21,16 +21,25 @@ struct ComposeBlocksController: Sendable {
         case compile
         case importYAML
         case preview
+        case complete
+        case apply
+        case discover
+        case rollback
     }
 
     let access: ComposeBlockAccess?
     let configured: Bool
+    let editor: ComposeControl.BlockEditor?
     let livePreview: (@Sendable (ComposeApply) async throws(BasaltError) -> ComposeDiff)?
 
     func add(to group: RouterGroup<BasicRequestContext>) {
         group.post("/compile") { request, _ in try await handle(.compile, request) }
         group.post("/import") { request, _ in try await handle(.importYAML, request) }
         group.post("/preview") { request, _ in try await handle(.preview, request) }
+        group.post("/complete") { request, _ in try await handle(.complete, request) }
+        group.post("/apply") { request, _ in try await handle(.apply, request) }
+        group.post("/rollback/preview") { request, _ in try await handle(.discover, request) }
+        group.post("/rollback") { request, _ in try await handle(.rollback, request) }
     }
 
     private func handle(_ action: Action, _ request: Request) async throws -> Response {
@@ -41,14 +50,10 @@ struct ComposeBlocksController: Sendable {
         }
         guard RequestGuardMiddleware.allowsBrowser(request) else { return Self.error(.forbidden, "forbidden") }
         guard request.uri.query == nil else { return Self.error(.badRequest, "unexpected_query") }
-        guard let access else { return Self.error(.serviceUnavailable, "compose_parser_unavailable") }
         do {
             let data = try await WebAdminController.collectJSONBody(request)
             guard data.count <= WebAdminController.bodyLimit else { throw ComposeBlockImportError.tooLarge }
-            switch action {
-            case .compile: return try Self.compile(data, using: access)
-            case .importYAML, .preview: return try await readSource(action, data: data, using: access)
-            }
+            return try await perform(action, data: data)
         } catch let failure as WebAdminController.WebAdminBodyFailure {
             return failure.response(path: request.uri.path)
         } catch let failure as ComposeBlockImportError {
@@ -56,6 +61,23 @@ struct ComposeBlocksController: Sendable {
                 failure == .tooLarge ? .contentTooLarge : .badRequest,
                 ComposeBlockAPI.Rejection(failure), cacheControl: "no-store"
             )
+        }
+    }
+
+    private func perform(_ action: Action, data: Data) async throws -> Response {
+        switch action {
+        case .compile, .importYAML, .preview, .apply:
+            guard let access else { return Self.error(.serviceUnavailable, "compose_parser_unavailable") }
+            if case .compile = action { return try Self.compile(data, using: access) }
+            if case .apply = action { return try await confirm(data, using: access) }
+            return try await readSource(action, data: data, using: access)
+        case .complete: return try Self.complete(data)
+        case .discover:
+            guard OrderedJSON.decodeExact(ComposeBlockAPI.Discover.self, from: data) != nil else {
+                return Self.error(.badRequest, "invalid_confirmation")
+            }
+            return try await review(.previewRollback)
+        case .rollback: return try await rollback(data)
         }
     }
 
@@ -87,6 +109,7 @@ struct ComposeBlocksController: Sendable {
         let document = try access.importSource(source.yaml)
         guard document.yaml.utf8.elementsEqual(source.yaml.utf8) else { throw ComposeBlockImportError.wouldChangeSource }
         if case .preview = action {
+            if editor != nil { return try await review(.preview(document.yaml)) }
             guard let livePreview else { return Self.error(.serviceUnavailable, "compose_unavailable") }
             let diff: ComposeDiff
             do {
@@ -104,11 +127,55 @@ struct ComposeBlocksController: Sendable {
     }
 
     private static func error(_ status: HTTPResponse.Status, _ code: String) -> Response {
-        ProviderErrorResponse.response(status: status, message: code, shape: .native)
+        var response = ProviderErrorResponse.response(status: status, message: code, shape: .native)
+        response.headers[.cacheControl] = "no-store"
+        return response
     }
 }
 
 private extension ComposeBlocksController {
+    static func complete(_ data: Data) throws -> Response {
+        guard let query = ComposeBlockCompletion.Query.decode(data),
+              query.yaml.utf8.count <= 256 << 10, SecretRedactor.redact(query.yaml).utf8.elementsEqual(query.yaml.utf8)
+        else { return error(.badRequest, "invalid_source") }
+        guard let match = ComposeBlockCompletion(query) else {
+            return error(.unprocessableContent, "no_completion")
+        }
+        return try WebAdminController.jsonResponse(.ok, match, cacheControl: "no-store")
+    }
+
+    func rollback(_ data: Data) async throws -> Response {
+        guard let request = OrderedJSON.decodeExact(ComposeBlockAPI.Saved.self, from: data),
+              UUID(uuidString: request.token)?.uuidString == request.token
+        else { return Self.error(.badRequest, "invalid_confirmation") }
+        return try await review(.rollback(request))
+    }
+
+    func confirm(_ data: Data, using access: ComposeBlockAccess) async throws -> Response {
+        guard let request = OrderedJSON.decodeExact(ComposeBlockAPI.Confirmation.self, from: data),
+              UUID(uuidString: request.token)?.uuidString == request.token
+        else { return Self.error(.badRequest, "invalid_confirmation") }
+        let document = try access.importSource(request.yaml)
+        guard document.yaml.utf8.elementsEqual(request.yaml.utf8) else { throw ComposeBlockImportError.wouldChangeSource }
+        return try await review(.apply(request))
+    }
+
+    func review(_ edit: ComposeBlockAPI.Edit) async throws -> Response {
+        guard let editor else { return Self.error(.serviceUnavailable, "compose_unavailable") }
+        let result: ComposeBlockAPI.Preview
+        do {
+            result = try await editor(edit)
+        } catch {
+            switch error {
+            case .changed: return Self.error(.conflict, "compose_changed")
+            case .unavailable: return Self.error(.serviceUnavailable, "compose_unavailable")
+            case .refused: return Self.error(.unprocessableContent, "compose_refused")
+            case .degraded: return Self.error(.internalServerError, "compose_restore_failed")
+            }
+        }
+        return try WebAdminController.jsonResponse(.ok, result, cacheControl: "no-store")
+    }
+
     static func isOptional(_ key: String, in parent: String) -> Bool {
         switch (parent, key) {
         case ("compile", "distillation"), ("edges", "condition"),
@@ -140,6 +207,8 @@ private extension ComposeBlocksController {
         case .emptyGraph: return issue("empty")
         case .emptyNodeID:
             return issue("id", node: graph.nodes.firstIndex { $0.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+        case .unsupportedThinkingPolicy(let id):
+            return issue("thinking", node: graph.nodes.firstIndex { $0.id == id })
         case .invalidNodePosition(let id):
             return issue("position", node: graph.nodes.firstIndex { $0.id == id })
         case .invalidNodeID(let id), .duplicateNodeID(let id):

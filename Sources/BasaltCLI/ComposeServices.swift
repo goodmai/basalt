@@ -10,6 +10,13 @@ struct ComposeServices: Sendable {
     var decisions: @Sendable (_ view: ComposeSpec, _ locals: [String: any DecisionEngine], _ gate: GenerationGate, _ besideDecode: Bool, _ cloudGate: CloudGate) throws -> (any DecisionEngine)?
     var key: @Sendable (_ model: ComposeSpec.Model?) -> String
     var cloudLimits: @Sendable (_ spec: ComposeSpec) -> [String: Double]
+    var readout: @Sendable (_ model: String, _ path: String) throws -> any DecisionEngine = { _, _ in
+        throw BasaltError.modelNotLoaded
+    }
+    var cached: @Sendable (String) -> ComposeReviewCache.Entry? = ComposeReviewCache.Entry.local
+    var cachedDecider: @Sendable (String, String) async throws -> any DecisionEngine = { _, _ in
+        throw BasaltError.modelNotLoaded
+    }
     var probe: @Sendable (_ model: ComposeHeld) async -> String? = { _ in nil }
     var speaker: @Sendable (_ source: String, _ path: String) async throws -> SpeechSynthesizerLoader.LoadedSynthesizer = { source, path in
         try await SpeechSynthesizerLoader.load(identifier: source, directory: URL(fileURLWithPath: path))
@@ -53,6 +60,18 @@ extension ComposeServices {
             },
             key: { ProcessInfo.processInfo.environment[$0?.apiKeyEnv ?? serve.decision.keyEnvironment] ?? "" },
             cloudLimits: { serve.cloudLimits($0) },
+            readout: { model, path in
+                let calibration: SystemOneReadout
+                if path.isEmpty {
+                    calibration = SystemOneReadout.known(model) ?? .uncalibrated
+                } else {
+                    calibration = .calibration(for: model, in: URL(fileURLWithPath: path))
+                }
+                return ReadoutDecisionEngine(engine: chat, modelID: "self", readout: calibration)
+            },
+            cachedDecider: { source, path in
+                try await serve.localDecisions(source, directory: URL(fileURLWithPath: path))
+            },
             probe: ComposeProbe.live,
             speaker: { source, path in
                 try await SpeechSynthesizerLoader.load(identifier: source, directory: URL(fileURLWithPath: path))

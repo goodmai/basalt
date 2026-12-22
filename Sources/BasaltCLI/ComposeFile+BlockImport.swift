@@ -127,7 +127,9 @@ extension ComposeFile {
         case .perceive, .graph:
             throw .unsupportedStep(id: step.id)
         }
-        return ComposeBlockNode(id: step.id, kind: kind, label: step.id, modelOrRef: reference)
+        var node = ComposeBlockNode(id: step.id, kind: kind, label: step.id, modelOrRef: reference)
+        node.enableThinking = step.enableThinking
+        return node
     }
 
     private static func importDistillation(_ node: Node?) throws(ComposeBlockImportError) -> DistillationStudioConfig? {
@@ -156,55 +158,14 @@ extension ComposeFile {
     }
 }
 
-private enum BlockSyntaxLimits {
-    static func admits(_ source: String) -> Bool {
-        guard !source.unicodeScalars.contains(where: {
-            $0 != "\n" && CharacterSet.newlines.contains($0)
-        }) else { return false }
-        for line in source.split(separator: "\n") {
-            let indent = line.prefix(while: { $0 == " " }).count
-            guard indent <= 8, admitsLine(line.dropFirst(indent)) else { return false }
-        }
-        return true
-    }
-
-    private static func admitsLine(_ line: Substring) -> Bool {
-        let body = line.hasPrefix("- id: ") ? line.dropFirst(2) : line
-        var depth = 0
-        var quoted = false
-        var escaped = false
-        var previous: Unicode.Scalar = " "
-        for c in body.unicodeScalars {
-            if quoted {
-                if escaped { escaped = false }
-                else if c == "\\" { escaped = true }
-                else if c == "\"" { quoted = false }
-            } else if c == "#" && previous == " " {
-                break
-            } else if !bounded(c, after: previous, quoted: &quoted, depth: &depth) {
-                return false
-            }
-            previous = c
-        }
-        return depth == 0 && !quoted
-    }
-
-    private static func bounded(
-        _ c: Unicode.Scalar, after previous: Unicode.Scalar, quoted: inout Bool, depth: inout Int
-    ) -> Bool {
-        switch c {
-        case "\"":
-            guard previous == " " || previous == "[" else { return false }
-            quoted = true
-        case "[", "{":
-            depth += 1
-        case "]", "}":
-            depth -= 1
-        case " ":
-            if previous == "-" { return false }
-        case "a"..."z", "A"..."Z", "0"..."9", "-", "_", ".", ":", ",": break
-        default: return false
-        }
-        return (0...3).contains(depth)
+extension ComposeFile {
+    static func editableGraph(_ spec: ComposeSpec) -> Bool {
+        guard spec.version == 3, !spec.hasPipeline, spec.graphs.count == 1, spec.models.count <= 256,
+              !spec.answer.isEmpty, !spec.models.isEmpty, let graph = spec.graphs["default"],
+              graph.steps.count <= 256, !graph.steps.contains(where: { $0.cascade.contains(spec.answer) }),
+              let blocks = try? importGraph(graph, models: spec.models),
+              let yaml = try? blocks.compileComposeV3YAML(name: spec.name),
+              let parsed = try? parse(yaml, file: "blocks") else { return false }
+        return parsed == spec
     }
 }

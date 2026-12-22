@@ -746,8 +746,12 @@ graphs:
 ```
 
 - **Step fields:** `id`, `type` (`perceive`, `decide`, `model`, `tool`, `memory`, `approve`, `graph`), `needs` (earlier step IDs only), `when`, `in` (`$input.*` and `{{step}}` templates), `out` (`text`, `json`, `decision`, `approval`), `timeout`, `retry` (`max`), and `on_error` (`fail`, `skip`, or a later fallback step ID).
-- **Per-type options:** `perceive` (`documents`, `audio`); `decide` (`cascade`, `escalate_below`, `abstain_below`, `min_margin`, `epistemic`); `model` (`model`, `adapter`, `routes`, `max_tokens`, `temperature`); `tool` (in-process MCP tool `tool`); `memory` (`store`: `semantic_cache` or `harness_library`, `operation`: `lookup` or `store`); `graph` (another graph in the same file, depth `<= 4`).
+- **Per-type options:** `perceive` (`documents`, `audio`); `decide` (`cascade`, `escalate_below`, `abstain_below`, `min_margin`, `epistemic`); `model` (`model`, `adapter`, `routes`, `max_tokens`, `temperature`, `enable_thinking`); `tool` (in-process MCP tool `tool`); `memory` (`store`: `semantic_cache` or `harness_library`, `operation`: `lookup` or `store`); `graph` (another graph in the same file, depth `<= 4`).
 - **Lift v2 pipelines:** `basalt compose config --lift -f <file>` prints a `version: 1` or `version: 2` pipeline as the equivalent `version: 3` graph YAML.
+
+For a direct `type: model` step, set `enable_thinking: false` to request an answer without a separate reasoning phase. Use `true` to request reasoning on a model that supports it. Omit the field to inherit the model default. Steps with `in.task` or `in.questions` and other step types reject this setting.
+
+The 16 GB and 24 GB Nemotron presets set `enable_thinking: false` on the Nano reply step. Reasoning can otherwise consume a short `max_tokens` budget before the first visible answer. A direct step that returns only whitespace or empty text fails and retains its token usage. If `on_error` points to a fallback step, the graph returns the fallback output when it succeeds.
 
 ### Split-Plane Research Vault & Run Attestation (`version: 2`)
 

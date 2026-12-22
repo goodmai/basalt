@@ -33,7 +33,9 @@ extension ComposeHost {
             }
             return fresh
         } catch {
-            for model in fresh.values { await Self.unload(model) }
+            await withTaskCancellationShield {
+                for model in fresh.values { await Self.unload(model) }
+            }
             throw error
         }
     }
@@ -44,7 +46,7 @@ extension ComposeHost {
         model: ComposeSpec.Model
     ) async throws -> ComposeHeld {
         let onDemand = model.keep == .onDemand
-        let path = try await services.resolve(source)
+        let path = try await resolveTarget(source)
         await events.emit(onDemand ? "registered" : "ready", model: name, source)
         return .imageDecoder(source: source, path: path)
     }
@@ -57,7 +59,7 @@ extension ComposeHost {
         held: [String: ComposeHeld]
     ) async throws -> ComposeHeld {
         let onDemand = model.keep == .onDemand
-        let path = try await services.resolve(source)
+        let path = try await resolveTarget(source)
         await events.emit(onDemand ? "registered" : "loading", model: name, source)
         let embedder = sharedEmbedder(forGenerator: name, in: spec, held: held)
         let decPath = decoderPath(forGenerator: name, in: spec, held: held)

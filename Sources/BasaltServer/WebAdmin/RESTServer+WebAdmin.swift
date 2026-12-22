@@ -22,7 +22,8 @@ extension RESTServer {
             clock: clock
         ).add(to: adminGroup)
         ComposeBlocksController(
-            access: composeBlockAccess, configured: config.apiKey?.isEmpty == false, livePreview: readModel.compose?.preview
+            access: composeBlockAccess, configured: config.apiKey?.isEmpty == false,
+            editor: readModel.compose?.editBlocks, livePreview: readModel.compose?.preview
         ).add(to: adminGroup.group("/api/compose/blocks"))
         StudioJobsController(
             registry: state.studioJobs, host: studioHost, configured: config.apiKey?.isEmpty == false

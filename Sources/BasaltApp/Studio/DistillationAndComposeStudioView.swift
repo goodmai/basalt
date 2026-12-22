@@ -479,6 +479,9 @@ private struct ComposeBlockInspectorCard: View {
                 )
                 .textFieldStyle(.roundedBorder)
                 .accessibilityLabel(Text(LocalizedStringKey("studio.compose.node_ref")))
+                if node.kind.composeStepType == .model {
+                    ComposeThinkingPicker(store: store, node: node)
+                }
                 connectionRow(node: node, nodes: state.graph.nodes)
             } else {
                 Text(LocalizedStringKey("studio.compose.no_selection"))

@@ -348,3 +348,224 @@ struct ComposeYAMLClientTests {
         }
     }
 }
+
+extension ComposeYAMLReviewTests {
+    private func live(
+        _ state: ComposeBlockBuilderState, _ flow: inout ComposeReviewFlow, token: String
+    ) throws -> ComposeReviewFlow.Ticket {
+        let owner = try target(state)
+        flow.begin(owner)
+        let check = try #require(flow.pending(for: owner))
+        _ = flow.finish(.checked(warnings: 0, source: state.compiledYAML), for: check, current: owner, state: state)
+        flow.preview(check, current: owner)
+        let preview = try #require(flow.pending(for: owner))
+        let ready = ComposeBlockAPI.Preview(ComposeDiff(), operation: .apply, token: token, canRollback: false)
+        _ = flow.finish(.live(ready), for: preview, current: owner, state: state)
+        return preview
+    }
+
+    @Test("Apply needs a fresh matching preview and a ticket has only one dispatch")
+    func singleDispatch() throws {
+        let state = ComposeBlockBuilderState(mode: .pro)
+        let owner = try target(state)
+        let token = UUID().uuidString
+        var flow = ComposeReviewFlow()
+        let preview = try live(state, &flow, token: token)
+        flow.execute(.rollback, offered: preview, current: owner)
+        #expect(flow.pending(for: owner) == nil)
+        flow.execute(.apply, offered: preview, current: try target(state, account: "changed"))
+        #expect(flow.pending(for: owner) == nil)
+        flow.execute(.apply, offered: preview, current: owner)
+        let apply = try #require(flow.pending(for: owner))
+        let endpoint = EngineEndpoint.loopback(port: 8181, token: "admin")
+        let request = try ComposeYAMLClient.deploymentRequest(state, endpoint: endpoint, ticket: apply)
+        #expect(request.url == endpoint.base.appending(path: "admin/api/compose/blocks/apply"))
+        #expect(request.timeoutInterval == 300)
+        #expect(request.value(forHTTPHeaderField: "Cache-Control") == "no-store")
+        let data = try #require(request.httpBody)
+        let body = try JSONDecoder().decode(ComposeBlockAPI.Confirmation.self, from: data)
+        #expect(body == .init(yaml: state.compiledYAML, token: token))
+        let first = flow.take(apply, current: owner)
+        let repeated = flow.take(apply, current: owner)
+        #expect(first && !repeated)
+        let interrupted = flow.detach()
+        #expect(interrupted == owner)
+        let reply = ComposeBlockAPI.Preview(ComposeDiff(), canRollback: true)
+        _ = flow.finish(.live(reply), for: apply, current: owner, state: state)
+        #expect(flow.visible(for: owner) == nil)
+        flow.execute(.apply, offered: preview, current: owner)
+        #expect(flow.pending(for: owner) == nil)
+    }
+
+    @Test("Rollback discovery works with broken draft text and never uploads that text")
+    func restoreWithoutDraft() throws {
+        var state = ComposeBlockBuilderState(mode: .pro)
+        _ = ComposeBlockBuilderReducer.reduce(&state, .editYAML("[broken"))
+        let owner = try target(state)
+        let token = UUID().uuidString
+        let endpoint = EngineEndpoint.loopback(port: 8181, token: "admin")
+        var flow = ComposeReviewFlow()
+        flow.discover(owner)
+        let preview = try #require(flow.pending(for: owner))
+        let check = try ComposeYAMLClient.deploymentRequest(state, endpoint: endpoint, ticket: preview)
+        #expect(check.httpBody == Data("{}".utf8))
+        #expect(check.timeoutInterval == 20)
+        #expect(check.url == endpoint.base.appending(path: "admin/api/compose/blocks/rollback/preview"))
+        let ready = ComposeBlockAPI.Preview(ComposeDiff(), operation: .rollback, token: token, canRollback: true)
+        _ = flow.finish(.live(ready), for: preview, current: owner, state: state)
+        flow.execute(.rollback, offered: preview, current: owner)
+        let restore = try #require(flow.pending(for: owner))
+        let request = try ComposeYAMLClient.deploymentRequest(state, endpoint: endpoint, ticket: restore)
+        let body = try #require(request.httpBody)
+        #expect(request.url == endpoint.base.appending(path: "admin/api/compose/blocks/rollback"))
+        #expect(request.timeoutInterval == 300)
+        #expect(try JSONDecoder().decode([String: String].self, from: body) == ["token": token])
+        let first = flow.take(restore, current: owner)
+        #expect(first)
+        let result = ComposeBlockAPI.Preview(ComposeDiff(), canRollback: false)
+        let data = try JSONEncoder().encode(result)
+        let decoded = ComposeYAMLClient.liveReply(data, status: 200, ticket: restore)
+        let action = flow.finish(decoded, for: restore, current: owner, state: state)
+        #expect(action == nil)
+        #expect(state.yamlDraft == "[broken")
+        guard case .live(let saved)? = flow.visible(for: owner)?.1 else {
+            Issue.record("The rollback receipt vanished")
+            return
+        }
+        #expect(saved.canRollback == false)
+    }
+
+    @Test("An ambiguous mutation reply cannot be interpreted as a safe retry")
+    func unknownOutcome() throws {
+        var flow = ComposeReviewFlow()
+        let state = ComposeBlockBuilderState(mode: .pro)
+        let owner = try target(state)
+        let preview = try live(state, &flow, token: UUID().uuidString)
+        flow.execute(.apply, offered: preview, current: owner)
+        let request = try #require(flow.pending(for: owner))
+        let raw = Data("{}".utf8)
+        let malformed = ComposeYAMLClient.liveReply(raw, status: 200, ticket: request)
+        let interrupted = ComposeYAMLClient.transportFailure(.unavailable, mutation: true)
+        for response in [malformed, interrupted] {
+            guard case .failure(.uncertain) = response else { Issue.record("Unsafe retry"); return }
+        }
+        let sent = flow.take(request, current: owner)
+        #expect(sent)
+        _ = flow.finish(.live(.init(ComposeDiff())), for: request, current: owner, state: state)
+        guard case .failure(.uncertain)? = flow.visible(for: owner)?.1 else { Issue.record("Invalid receipt"); return }
+    }
+
+    @Test("An advanced workspace cannot mutate a deployment through Pro controls")
+    func advanced() throws {
+        let state = ComposeBlockBuilderState(mode: .advanced)
+        let owner = try target(state)
+        var flow = ComposeReviewFlow()
+        let checked = try live(state, &flow, token: UUID().uuidString)
+        flow.execute(.apply, offered: checked, current: owner)
+        #expect(flow.pending(for: owner) == nil)
+        flow.discover(owner)
+        #expect(flow.pending(for: owner) == nil)
+    }
+}
+
+extension ComposeYAMLReviewTests {
+    @MainActor
+    @Test("An interrupted request leaves no spinner or reusable confirmation after remount")
+    func interrupted() throws {
+        let state = ComposeBlockBuilderState(mode: .pro)
+        let owner = try target(state)
+        let other = try target(state, account: "bob")
+        var flow = ComposeReviewFlow()
+        let preview = try live(state, &flow, token: UUID().uuidString)
+        flow.execute(.apply, offered: preview, current: owner)
+        let job = try #require(flow.pending(for: owner))
+        let sent = flow.take(job, current: owner)
+        try #require(sent)
+        let notice = ComposeDeploymentNotice()
+        notice.interrupt(flow.detach())
+        notice.interrupt(flow.detach())
+        #expect(flow.pending(for: owner) == nil)
+        #expect(notice.visible(for: owner))
+        #expect(!notice.visible(for: other))
+        notice.interrupt(other)
+        #expect(notice.visible(for: other))
+        notice.acknowledge(other)
+        #expect(!notice.visible(for: other))
+        #expect(notice.visible(for: owner))
+        var reopened = ComposeReviewFlow()
+        let staleDispatch = reopened.take(job, current: owner)
+        #expect(!staleDispatch)
+        notice.acknowledge(owner)
+        #expect(!notice.visible(for: owner))
+    }
+
+    @Test("A deployment error is distinct from a failure to parse the edited draft")
+    func deploymentErrors() throws {
+        var state = ComposeBlockBuilderState(mode: .pro)
+        _ = ComposeBlockBuilderReducer.reduce(&state, .editYAML("unfinished"))
+        let owner = try target(state)
+        for restoring in [false, true] {
+            var flow = ComposeReviewFlow()
+            flow.discover(owner)
+            let preview = try #require(flow.pending(for: owner))
+            if restoring {
+                let ready = ComposeBlockAPI.Preview(ComposeDiff(), operation: .rollback, token: UUID().uuidString, canRollback: true)
+                _ = flow.finish(.live(ready), for: preview, current: owner, state: state)
+                flow.execute(.rollback, offered: preview, current: owner)
+            }
+            let job = try #require(flow.pending(for: owner))
+            #expect((job.mutation == .rollback) == restoring)
+            let failure = ComposeReviewReply.failure(.source(.tooLarge))
+            let action = flow.finish(failure, for: job, current: owner, state: state)
+            #expect(action == nil)
+            #expect(state.yamlDraft == "unfinished")
+        }
+    }
+
+    @Test("A transport conflict after dispatch has an unknown outcome")
+    func failedMutations() throws {
+        for failure: ComposeReviewFailure in [.changed, .incompatible, .unavailable, .source(.invalid(line: nil, column: nil))] {
+            let before = ComposeYAMLClient.transportFailure(failure, mutation: false)
+            let after = ComposeYAMLClient.transportFailure(failure, mutation: true)
+            guard case .failure(let original) = before, case .failure(.uncertain) = after else {
+                Issue.record("A mutation failure changed retry semantics")
+                continue
+            }
+            #expect(original == failure)
+        }
+        let state = ComposeBlockBuilderState(mode: .pro)
+        var flow = ComposeReviewFlow()
+        let owner = try target(state)
+        let offer = try live(state, &flow, token: UUID().uuidString)
+        flow.execute(.apply, offered: offer, current: owner)
+        let job = try #require(flow.pending(for: owner))
+        let data = Data(#"{"code":500,"error":"compose_restore_failed"}"#.utf8)
+        let degraded = ComposeYAMLClient.liveReply(data, status: 500, ticket: job)
+        let other = ComposeYAMLClient.liveReply(data, status: 502, ticket: job)
+        guard case .failure(.degraded) = degraded, case .failure(.uncertain) = other else {
+            Issue.record("Missing restore failure")
+            return
+        }
+    }
+
+    @Test("A ready rollback offer must specifically authorize rollback")
+    func swappedReply() throws {
+        let state = ComposeBlockBuilderState(mode: .pro)
+        let owner = try target(state)
+        let wrong = ComposeBlockAPI.Preview(ComposeDiff(), operation: .apply, token: UUID().uuidString, canRollback: true)
+        for response in [wrong, ComposeBlockAPI.Preview(ComposeDiff())] {
+            var flow = ComposeReviewFlow()
+            flow.discover(owner)
+            let request = try #require(flow.pending(for: owner))
+            _ = flow.finish(.live(response), for: request, current: owner, state: state)
+            guard case .failure(.incompatible)? = flow.visible(for: owner)?.1 else {
+                Issue.record("Accepted a mismatched rollback offer")
+                continue
+            }
+        }
+        let draft = "🧱e\u{301}x"
+        #expect(ComposeBlockCompletion.index(1, in: draft) == nil)
+        #expect(ComposeBlockCompletion.index(3, in: draft) == nil)
+        #expect(ComposeBlockCompletion.index(4, in: draft) == draft.index(before: draft.endIndex))
+    }
+}

@@ -26,13 +26,14 @@ extension WebAdminAssets {
     const allowed = () => mode() === "advanced" || mode() === "pro";
     const text = key => i18nCatalog[document.documentElement.lang]?.["blocks." + key] || seed.labels["blocks." + key] || "";
     const on = (id, method) => el(id).addEventListener("click", () => {
-      if (active() && ensureOwner() && !el(id).disabled) method();
+      if (active() && (!writing() || id === "stop") && ensureOwner() && !el(id).disabled) method();
     });
-    let draft, selected, drag, pending, compilation, candidate, impact, failure;
+    let draft, selected, drag, pending, compilation, candidate, impact, failure, policyError;
     let owner = "", message = "", line = 0, revision = 0;
     const nodes = () => draft.graph.nodes;
     const edges = () => draft.graph.edges;
     const picked = () => nodes().find(item => item.id === selected);
+    const supportsThinking = node => node?.kind === "model" || node?.kind === "output";
     const impactKeys = ["added", "removed", "reloaded", "kept", "pipelines"];
     const choices = seed.kinds;
     const maxNodes = 256, maxEdges = 1024;
@@ -43,6 +44,8 @@ extension WebAdminAssets {
       element.textContent = value;
       return element;
     };
+
+    \#(composePublicationJS)
 
     function options(input, values, show) {
       const previous = input.value;
@@ -56,12 +59,14 @@ extension WebAdminAssets {
 
     function invalidate(clear = true) {
       revision++;
+      forgetOffers();
       if (pending) pending.controller.abort();
       pending = candidate = impact = failure = drag = null;
       if (clear) compilation = null;
       message = "";
       line = 0;
       el("reference").removeAttribute("aria-invalid");
+      el("thinking").removeAttribute("aria-invalid");
       el("name").removeAttribute("aria-invalid");
     }
 
@@ -74,6 +79,7 @@ extension WebAdminAssets {
 
     function reset(reason) {
       invalidate();
+      reconnect(simple.key());
       owner = simple.key();
       draft = {name: "my-compose", graph: JSON.parse(JSON.stringify(seed.graph))};
       selected = nodes()[0]?.id;
@@ -84,7 +90,7 @@ extension WebAdminAssets {
     }
 
     function move(index, next) {
-      if (!active() || !ensureOwner() || next < 0 || next >= nodes().length || index === next || !nodes()[index]) return;
+      if (!active() || writing() || !ensureOwner() || next < 0 || next >= nodes().length || index === next || !nodes()[index]) return;
       invalidate();
       const entry = nodes().splice(index, 1)[0];
       nodes().splice(next, 0, entry);
@@ -100,14 +106,14 @@ extension WebAdminAssets {
       button.className = "btn btn-secondary";
       button.setAttribute("aria-pressed", String(item.id === selected));
       button.addEventListener("click", () => {
-        if (!ensureOwner() || nodes()[index] !== item) return;
+        if (writing() || !ensureOwner() || nodes()[index] !== item) return;
         selected = item.id;
         render();
         el("reference").focus();
       });
       button.draggable = true;
       button.addEventListener("dragstart", event => {
-        if (!ensureOwner() || nodes()[index] !== item) return event.preventDefault();
+        if (writing() || !ensureOwner() || nodes()[index] !== item) return event.preventDefault();
         drag = index;
         event.dataTransfer?.setData("text/plain", String(index));
       });
@@ -130,7 +136,7 @@ extension WebAdminAssets {
       input.autocomplete = "off";
       input.value = edge.condition ?? "";
       input.addEventListener("input", () => {
-        if (!ensureOwner() || edges()[index] !== edge) return;
+        if (writing() || !ensureOwner() || edges()[index] !== edge) return;
         if (input.value) edge.condition = input.value;
         else delete edge.condition;
         edit();
@@ -140,7 +146,7 @@ extension WebAdminAssets {
       remove.type = "button";
       remove.setAttribute("aria-label", text("disconnect") + " " + edge.from + " → " + edge.to);
       remove.addEventListener("click", () => {
-        if (!ensureOwner() || edges()[index] !== edge) return;
+        if (writing() || !ensureOwner() || edges()[index] !== edge) return;
         edges().splice(index, 1);
         invalidate();
         render();
@@ -162,7 +168,7 @@ extension WebAdminAssets {
       el("dry").disabled = !!pending || !compilation || dirty;
       el("edit").disabled = !compilation || hasDraft || !!pending;
       el("import").disabled = !hasDraft || !!pending;
-      el("discard").disabled = !hasDraft;
+      controlsForLive();
       el("add").disabled = nodes().length >= maxNodes;
       el("result").hidden = !compilation;
       el("source").textContent = compilation?.yaml || "";
@@ -186,7 +192,13 @@ extension WebAdminAssets {
       el("down").disabled = !node || index >= nodes().length - 1;
       el("label").textContent = node ? node.id + " · " + text(node.kind) : "";
       el("reference").value = node?.modelOrRef || "";
-      if (node && node === failure) el("reference").setAttribute("aria-invalid", "true");
+      const invalidPolicy = node && node === failure && policyError;
+      el("policy").hidden = !supportsThinking(node) && !invalidPolicy;
+      el("thinking").value = String(node?.enableThinking ?? "");
+      for (const option of el("thinking").options || []) option.disabled = !!option.value && !supportsThinking(node);
+      if (invalidPolicy) el("thinking").setAttribute("aria-invalid", "true");
+      else el("thinking").removeAttribute("aria-invalid");
+      if (node && node === failure && !invalidPolicy) el("reference").setAttribute("aria-invalid", "true");
       else el("reference").removeAttribute("aria-invalid");
       const available = nodes().map(n => n.id).filter(id =>
         id !== selected && !edges().some(e => e.to === selected && e.from === id));
@@ -251,6 +263,7 @@ extension WebAdminAssets {
       const isEdge = field[1] === "edges";
       failure = (isEdge ? edges() : nodes())[Number(field[2])];
       if (!failure) return "failed";
+      policyError = !isEdge && issue.message === "invalid_thinking";
       selected = isEdge ? failure.to : failure.id;
       return issue.message === "invalid_cycle" ? "cycle" : "invalid";
     }
@@ -260,20 +273,31 @@ extension WebAdminAssets {
       if (sized(body) > 262144) throw "limit";
       if (!valid(op)) throw "stale";
       const path = "/admin/api/compose/blocks/" + name;
+      op.sent = true;
       const response = await apiFetch(path, {
         method:"POST", headers:{"Content-Type":"application/json"}, body, signal:op.controller.signal,
         mode:"same-origin", cache:"no-store", redirect:"error", credentials:"omit"
       });
       if (!valid(op)) throw "stale";
       if (response.redirected || response.url !== window.location.origin + path) throw "failed";
-      if (response.status === 503) throw "unavailable";
+      if (op.write && response.headers.get("cache-control") !== "no-store") throw "failed";
+      if (response.status === 503) throw op.write ? "deployUnavailable" : "unavailable";
       if (response.status === 409) throw "stale";
-      if (response.status === 422) throw "refused";
-      if (response.status === 413) throw "limit";
+      if (response.status === 422) throw name === "complete" ? "noSuggestions" : "refused";
+      if (response.status === 500) {
+        const problem = await read(response, op);
+        if (!valid(op)) throw "stale";
+        if (problem?.code === 500 && problem.error === "compose_restore_failed") throw "degraded";
+        throw "checkFailed";
+      }
+      if (response.status === 413) { op.rejected = true; throw "limit"; }
       if (response.status !== 400 && response.status !== 200) throw "failed";
       const value = await read(response, op);
       if (!valid(op)) throw "stale";
-      if (response.status === 400) throw rejected(value, op.action === "import");
+      if (response.status === 400) {
+        if (!["validation", "import"].includes(op.action)) throw "checkFailed";
+        throw rejected(value, op.action === "import");
+      }
       return value;
     }
 
@@ -285,6 +309,7 @@ extension WebAdminAssets {
       for (const n of graph.nodes) {
         if (!n || !choices.includes(n.kind) || typeof n.id !== "string" || !n.id || ids.has(n.id) ||
             typeof n.modelOrRef !== "string" || /[\r\n]/.test(n.modelOrRef)) throw "loss";
+        if (n.enableThinking !== undefined && (!supportsThinking(n) || typeof n.enableThinking !== "boolean")) throw "loss";
         ids.add(n.id);
       }
       for (const e of graph.edges) {
@@ -325,36 +350,53 @@ extension WebAdminAssets {
         if (yaml === compilation?.yaml) { message = "equal"; return; }
         candidate = {proposal, yaml, revision, owner:op.owner, account:op.account};
         message = "different";
-      } else if (action === "dry") {
-        if (!compilation) throw "previewBlocked";
-        const data = await post("preview", {yaml:compilation.yaml}, op);
-        if (!valid(op)) return;
-        if (!["ready","refused","restart"].includes(data?.status) || typeof data.switchesChat !== "boolean" ||
-            !impactKeys.every(key => Number.isSafeInteger(data[key]) && data[key] >= 0)) throw "failed";
-        impact = data;
-        message = data.status;
+      } else if (action === "complete") {
+        await suggest(op);
+      } else {
+        const route = action === "discover" ? "rollback/preview" : action === "dry" ? "preview" : action;
+        const data = await post(route, op.payload, op);
+        if (!valid(op) || !matches(op)) throw "stale";
+        readImpact(data, op);
       }
     }
 
-    async function run(action) {
-      if (pending || !active() || (action === "import" && mode() !== "pro")) return;
-      if (!ensureOwner()) return;
+    async function run(action, approved) {
+      if (pending || !active() || !ensureOwner()) return;
+      if (!["validation", "dry"].includes(action) && !pro()) return;
+      const write = action === "apply" || action === "rollback";
+      if (write && (!approved || approved.operation !== action || !readyToConfirm(approved))) return;
+      if (action === "dry" && (!compilation || source() && source() !== compilation.yaml)) return;
       if (action === "validation") compilation = null;
-      const op = pending = {controller:new AbortController(), revision, action, owner, account:accountVersion, mode:mode()};
+      let payload = {};
+      if (write) {
+        payload.token = approved.token;
+        if (action === "apply") payload.yaml = approved.yaml;
+      } else if (action === "dry") payload.yaml = compilation.yaml;
+      forgetOffers();
+      const op = pending = {controller:new AbortController(), revision, action, owner, account:accountVersion,
+        mode:mode(), draft:source(), cursor:el("draft").selectionStart, payload, write, sent:false};
       const timer = window.setTimeout?.(() => {
         if (pending !== op || !ensureOwner()) return;
         invalidate(false);
-        message = "failed";
+        message = write ? "" : "failed";
         render();
-      }, 20000);
-      message = "loading";
+      }, write ? 300000 : 20000);
+      message = write ? "sending" : "loading";
       candidate = impact = failure = null;
       line = 0;
       render();
       try {
         await inspect(action, op);
       } catch (reason) {
-        if (valid(op)) message = typeof reason === "string" && Object.hasOwn(seed.labels, "blocks." + reason) ? reason : "failed";
+        if (valid(op)) {
+          const known = typeof reason === "string" && Object.hasOwn(seed.labels, "blocks." + reason);
+          if (write && op.sent && !op.rejected && !["refused","deployUnavailable","degraded"].includes(reason)) {
+            uncertain();
+            line = 0;
+            failure = null;
+            message = "";
+          } else message = known ? reason : "failed";
+        }
       } finally {
         window.clearTimeout?.(timer);
         if (pending === op) {
@@ -364,7 +406,7 @@ extension WebAdminAssets {
           if (active() && failure) {
             const input = el("links").querySelector?.("input[aria-invalid=true]");
             if (edges().includes(failure)) input?.focus();
-            else el("reference").focus();
+            else el(policyError ? "thinking" : "reference").focus();
           }
         }
       }
@@ -416,9 +458,19 @@ extension WebAdminAssets {
       el("links").children[el("links").children.length - 1]?.children[0]?.children[0]?.focus();
     }
 
-    el("reference").addEventListener("input", () => { if (ensureOwner() && picked()) { picked().modelOrRef = el("reference").value; edit(); } });
-    el("name").addEventListener("input", () => { if (ensureOwner()) { draft.name = el("name").value; edit(); } });
-    el("draft").addEventListener("input", () => { if (ensureOwner()) { invalidate(false); paint(); } });
+    el("thinking").addEventListener("change", () => {
+      if (!active() || writing() || !ensureOwner() || !picked()) return;
+      const value = el("thinking").value;
+      if (!supportsThinking(picked()) && !(failure === picked() && policyError && value === "")) return;
+      if (value === "") delete picked().enableThinking;
+      else if (value === "true" || value === "false") picked().enableThinking = value === "true";
+      else return;
+      edit();
+      if (!supportsThinking(picked())) render();
+    });
+    el("reference").addEventListener("input", () => { if (!writing() && ensureOwner() && picked()) { picked().modelOrRef = el("reference").value; edit(); } });
+    el("name").addEventListener("input", () => { if (!writing() && ensureOwner()) { draft.name = el("name").value; edit(); } });
+    el("draft").addEventListener("input", () => { if (!writing() && ensureOwner()) { invalidate(false); paint(); } });
     on("add", add);
     on("remove", remove);
     on("connect", connect);
@@ -439,14 +491,20 @@ extension WebAdminAssets {
       paint();
     });
     on("change", accept);
-    const stop = () => { invalidate(false); message = "untouched"; render(); };
+    const stop = () => {
+      const wasWriting = writing();
+      invalidate(false);
+      message = wasWriting ? "" : "untouched";
+      render();
+    };
+    bindPublication();
     on("keep", stop);
     on("stop", stop);
     function leave() {
       invalidate(false);
       render();
     }
-    panel.addEventListener("toggle", () => { if (panel.open) ensureOwner(); else leave(); });
+    panel.addEventListener("toggle", () => { if (!panel.open) leave(); else if (ensureOwner()) paint(); });
     window.addEventListener("storage", event => { if (event.key === TOKEN_KEY || event.key === null) reset(); });
     window.addEventListener("pagehide", () => reset());
     window.addEventListener("pageshow", event => { if (event.persisted) reset(); });

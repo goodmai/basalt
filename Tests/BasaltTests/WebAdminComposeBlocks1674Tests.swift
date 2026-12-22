@@ -11,11 +11,13 @@ struct WebAdminComposeBlocks1674Tests {
         #expect(WebAdminAssets.dashboardJS.contains(WebAdminAssets.composeBlocksJS))
         #expect(WebAdminI18n.verifyParity().isEmpty)
         #expect(WebAdminI18n.composeBlocksEnglish.keys.sorted() == WebAdminI18n.composeBlocksRussian.keys.sorted())
-        #expect(!WebAdminAssets.composeBlocksJS.contains("/apply"))
+        #expect(WebAdminAssets.composeBlocksJS.contains(WebAdminAssets.composePublicationJS))
+        #expect(WebAdminAssets.composeBlocksHTML.contains("blocks-confirmation"))
+        #expect(!WebAdminAssets.composeBlocksJS.contains("innerHTML"))
     }
 
     @MainActor
-    private func run(_ steps: [String]) throws -> String {
+    func run(_ steps: [String]) throws -> String {
         try WebAdminSimpleSelection1672Tests().run([Self.fixture] + steps)
     }
 
@@ -417,5 +419,168 @@ extension WebAdminComposeBlocks1674Tests {
             #"[root.lang,edge,secret,selected.includes("safety_gate"),toast(),selected === c("label").textContent,c("review").hidden].join(",")"#
         ])
         #expect(result == "ru,true,true,true,Потери,true,true")
+    }
+}
+
+extension WebAdminComposeBlocks1674Tests {
+    @Test
+    @MainActor
+    func publishOnce() throws {
+        let result = try run([
+            #"""
+            const token = "12345678-ABCD-EFFF-ABCD-123456789012";
+            const times = [];
+            window.setTimeout = (method, interval) => { times.push(interval); };
+            validate();
+            """#,
+            #"click("dry"); returns(1,{...impact,canRollback:false,operation:"apply",token});"#,
+            #"""
+            click("confirm");
+            const waiting = calls.length===2 && !c("ask").hidden;
+            click("ask");
+            const previewed = calls.length===2 && !c("confirmation").hidden;
+            click("back"); click("confirm"); click("ask"); click("confirm"); click("confirm");
+            const held = c("draft").readOnly && c("work").inert;
+            returns(2,{...impact, canRollback:true});
+            """#,
+            #"""
+            click("confirm"); click("ask"); click("confirm");
+            [waiting,previewed,held,!c("draft").readOnly,calls.length,calls.every(privateFetch),calls[2].url.endsWith("/apply"),
+             body(2).yaml===yaml,body(2).token===token,c("confirmation").hidden,!c("simple").hidden,
+             times.join("-"),toast().includes(token)].join(",")
+            """#
+        ])
+        #expect(result == "true,true,true,true,3,true,true,true,true,true,true,20000-20000-300000,false")
+    }
+
+    @Test
+    @MainActor
+    func undoIndependently() throws {
+        let result = try run([
+            #"""
+            editGraph(); fire("draft","invalid draft");
+            const token = "12345678-ABCD-EFFF-ABCD-123456789012";
+            click("discover"); returns(0,{...impact,operation:"rollback",token,canRollback:true});
+            """#,
+            #"click("ask"); click("confirm"); returns(1,{...impact,canRollback:false});"#,
+            #"""
+            [calls.length,calls[0].url.endsWith("/rollback/preview"),calls[1].url.endsWith("/rollback"),
+             JSON.stringify(body(0)),Object.keys(body(1)),body(1).token===token,c("draft").value,
+             c("ask").hidden,c("simple").hidden].join(",")
+            """#
+        ])
+        #expect(result == "2,true,true,{},token,true,invalid draft,true,true")
+    }
+
+    @Test
+    @MainActor
+    func interruptedRestore() throws {
+        let result = try run([
+            #"""
+            const offer = {...impact,operation:"rollback",token:"12345678-ABCD-EFFF-ABCD-123456789012",canRollback:true};
+            editGraph(); click("discover"); returns(0,offer);
+            """#,
+            #"click("ask"); click("confirm"); click("stop"); returns(1,{...impact,canRollback:false});"#,
+            #"""
+            const lost = calls[1].opts.signal.aborted && !c("uncertain").hidden && c("ask").hidden;
+            click("confirm"); click("dismiss");
+            const closed = c("uncertain").hidden;
+            click("discover"); returns(2,offer);
+            """#,
+            #"click("ask"); click("confirm"); returns(3,{},409);"#,
+            #"""
+            const unknown = !c("uncertain").hidden;
+            click("dismiss"); click("discover"); returns(4,offer);
+            """#,
+            #"click("ask"); click("confirm"); returns(5,{error:"compose_restore_failed",code:500},500);"#,
+            #"[lost,closed,unknown,calls.length,c("uncertain").hidden,c("ask").hidden,toast().includes("Restart")].join(",")"#
+        ])
+        #expect(result == "true,true,true,6,true,true,true")
+    }
+
+    @Test
+    @MainActor
+    func rejectStaleWrite() throws {
+        let result = try run([
+            #"""
+            const token = "12345678-ABCD-EFFF-ABCD-123456789012";
+            const restore = {...impact,operation:"rollback",token,canRollback:true};
+            const deploy = {...impact,operation:"apply",token,canRollback:false};
+            validate();
+            """#,
+            #"click("dry"); returns(1,restore);"#,
+            #"const wrong = c("ask").hidden; click("discover"); returns(2,deploy);"#,
+            #"const mismatched = c("ask").hidden; click("dry"); returns(3,deploy);"#,
+            #"click("ask"); fire("draft", "changed"); click("confirm"); click("discover"); returns(4,restore);"#,
+            #"""
+            click("ask"); choose("advanced"); click("confirm"); click("discover");
+            [wrong,mismatched,calls.length,c("confirmation").hidden,c("ask").hidden,c("draft").value].join(",")
+            """#
+        ])
+        #expect(result == "true,true,5,true,true,changed")
+    }
+
+    @Test
+    @MainActor
+    func suggestions() throws {
+        let result = try run([
+            #"""
+            if (typeof TextEncoder === "undefined") globalThis.TextEncoder = class { encode(s) { return utf8(s); } };
+            const sample = "# 🧱\ngra";
+            globalThis.crypto = {subtle:{digest:async () => new Uint8Array(32).buffer}};
+            editGraph(); fire("draft", sample);
+            const area = c("draft");
+            area.setSelectionRange = (a,b) => { area.selectionStart = a; area.selectionEnd = b; };
+            area.setSelectionRange(0,3); click("suggest");
+            """#,
+            #"const noSelection = calls.length === 0; area.setSelectionRange(sample.length,sample.length); click("suggest");"#,
+            #"""
+            const suggestion = {start:sample.length-3,end:sample.length,digest:"0".repeat(64),candidates:["graphs:"]};
+            returns(0,suggestion);
+            """#,
+            #"""
+            const old = c("suggestions").children[0];
+            area.setSelectionRange(0,0); area.events.select(); old.events.click();
+            const preserved = area.value === sample;
+            area.setSelectionRange(sample.length,sample.length); click("suggest");
+            """#,
+            #"returns(1,suggestion);"#,
+            #"""
+            c("suggestions").children[0].events.click();
+            [noSelection,preserved,calls.length,body(1).cursor===sample.length,calls[1].url.endsWith("/complete"),
+             area.value==="# 🧱\ngraphs:",area.selectionStart===area.value.length,c("suggestions").hidden].join(",")
+            """#
+        ])
+        #expect(result == "true,true,2,true,true,true,true,true")
+    }
+}
+
+extension WebAdminComposeBlocks1674Tests {
+    @Test
+    @MainActor
+    func keyboardAndTimeout() throws {
+        let result = try run([
+            #"""
+            const callbacks = [];
+            window.setTimeout = fn => { callbacks.push(fn); };
+            const restore = {...impact,operation:"rollback",token:"12345678-ABCD-EFFF-ABCD-123456789012",canRollback:true};
+            editGraph(); click("discover"); returns(0,restore);
+            """#,
+            #"""
+            click("ask");
+            let escaped = false;
+            c("pro").events.keydown({key:"Escape",preventDefault:()=>escaped=true});
+            click("confirm");
+            const back = escaped && calls.length===1 && c("confirmation").hidden && !c("ask").hidden;
+            click("ask"); click("confirm"); callbacks[0]();
+            const sending = c("draft").readOnly;
+            callbacks[1](); returns(1,{...impact,canRollback:false});
+            """#,
+            #"""
+            click("confirm"); click("ask");
+            [back,sending,calls.length,!c("draft").readOnly,!c("uncertain").hidden,c("confirmation").hidden].join(",")
+            """#
+        ])
+        #expect(result == "true,true,2,true,true,true")
     }
 }
