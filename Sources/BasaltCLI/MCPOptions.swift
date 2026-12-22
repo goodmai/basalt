@@ -33,6 +33,24 @@ struct MCPOptions: ParsableArguments {
     )
     var disable: [String] = []
 
+    @Flag(
+        name: .customLong("enable-publish-tools"),
+        help: "With --mcp, expose Postiz publishing tools (default: off; immediate publish stays disabled)"
+    )
+    var enablePublishTools = false
+
+    @Flag(
+        name: .customLong("allow-immediate-mcp-publish"),
+        help: "With --enable-publish-tools, allow immediate publish mode instead of draft/schedule only (default: off)"
+    )
+    var allowImmediateMCPPublish = false
+
+    @Flag(
+        name: .customLong("enable-media-adapter-tools"),
+        help: "With --mcp, expose Vikado video editor and render adapter tools (default: off)"
+    )
+    var enableMediaAdapterTools = false
+
     func validate() throws {
         do {
             _ = try toolFilter()

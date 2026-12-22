@@ -54,19 +54,24 @@ public struct GeneratedVideoPart: Sendable, Codable, Equatable, Identifiable {
 
 public struct InlineVideoPlayerCard: View {
     public let part: GeneratedVideoPart
+    public let endpoint: EngineEndpoint?
     public var onExport: ((GeneratedVideoPart) -> Void)?
 
     @State private var player: AVPlayer?
     @State private var isPlaying = false
     @State private var isMuted = false
     @State private var playheadSeconds: Double = 0.0
+    @State private var showingVikado = false
+    @State private var showingPostiz = false
 
     public init(
         part: GeneratedVideoPart,
         initialPlayheadSeconds: Double = 0.0,
+        endpoint: EngineEndpoint? = nil,
         onExport: ((GeneratedVideoPart) -> Void)? = nil
     ) {
         self.part = part
+        self.endpoint = endpoint
         self._playheadSeconds = State(initialValue: max(0.0, min(initialPlayheadSeconds, part.durationSeconds)))
         self.onExport = onExport
     }
@@ -95,6 +100,25 @@ public struct InlineVideoPlayerCard: View {
         }
         .frame(maxWidth: 580)
         .contextMenu { contextMenuItems }
+        .sheet(isPresented: $showingVikado) {
+            if let endpoint {
+                VikadoRenderSheetContainer(endpoint: endpoint, part: part)
+            } else {
+                Text("Engine connection required").padding(24)
+            }
+        }
+        .sheet(isPresented: $showingPostiz) {
+            if let endpoint {
+                PostizShareSheet(
+                    viewModel: PostizShareViewModel(
+                        text: part.prompt,
+                        client: PostizRESTClient(endpoint: endpoint)
+                    )
+                )
+            } else {
+                Text("Engine connection required").padding(24)
+            }
+        }
         .onDisappear {
             player?.pause()
             isPlaying = false
@@ -120,8 +144,10 @@ public struct InlineVideoPlayerCard: View {
                 .strokeBorder(.primary.opacity(0.14), lineWidth: 0.8)
         }
     }
+}
 
-    private var stillFrameOverlay: some View {
+private extension InlineVideoPlayerCard {
+    var stillFrameOverlay: some View {
         ZStack {
             if let posterImage {
                 Image(nsImage: posterImage)
@@ -172,7 +198,7 @@ public struct InlineVideoPlayerCard: View {
         }
     }
 
-    private var timelineBar: some View {
+    var timelineBar: some View {
         HStack(spacing: 8) {
             Button {
                 togglePlayback()
@@ -206,7 +232,7 @@ public struct InlineVideoPlayerCard: View {
         .background(.primary.opacity(0.05), in: .rect(cornerRadius: 10))
     }
 
-    private var actionBar: some View {
+    var actionBar: some View {
         HStack(spacing: 6) {
             pillButton(
                 isPlaying ? "Pause" : "Play",
@@ -229,6 +255,12 @@ public struct InlineVideoPlayerCard: View {
             pillButton("Export MP4…", systemImage: "square.and.arrow.down", tint: .accentColor) {
                 exportCurrentVideo()
             }
+            pillButton("Vikado…", systemImage: "film.stack") {
+                showingVikado = true
+            }
+            pillButton("Postiz…", systemImage: "paperplane") {
+                showingPostiz = true
+            }
             Spacer(minLength: 4)
             Text(verbatim: part.model)
                 .font(.caption2)
@@ -239,7 +271,7 @@ public struct InlineVideoPlayerCard: View {
     }
 
     @ViewBuilder
-    private var contextMenuItems: some View {
+    var contextMenuItems: some View {
         Button(isPlaying ? "Pause" : "Play", systemImage: isPlaying ? "pause.fill" : "play.fill") {
             togglePlayback()
         }
@@ -249,10 +281,70 @@ public struct InlineVideoPlayerCard: View {
         Button("Export MP4…", systemImage: "square.and.arrow.down") {
             exportCurrentVideo()
         }
+        Button("Edit / Render in Vikado…", systemImage: "film.stack") {
+            showingVikado = true
+        }
+        Button("Share via Postiz…", systemImage: "paperplane") {
+            showingPostiz = true
+        }
     }
 }
 
 extension InlineVideoPlayerCard {
+    private struct VikadoRenderSheetContainer: View {
+        let endpoint: EngineEndpoint
+        let part: GeneratedVideoPart
+        @Environment(\.dismiss) private var dismiss
+        @State private var loadState: LoadState = .loading
+
+        private enum LoadState {
+            case loading
+            case ready([VikadoAssetRef], [VikadoAppUploadAsset])
+            case failed(String)
+        }
+
+        var body: some View {
+            Group {
+                switch loadState {
+                case .loading:
+                    ProgressView("Preparing local video clip…").padding(24)
+                case .ready(let loadedAssets, let loadedUploads):
+                    VikadoRenderSheet(
+                        viewModel: VikadoRenderViewModel(
+                            client: VikadoRESTClient(endpoint: endpoint),
+                            projectID: part.assetID.isEmpty ? "video-project" : part.assetID,
+                            projectName: part.prompt.isEmpty ? "Basalt Video" : String(part.prompt.prefix(48)),
+                            assets: loadedAssets,
+                            uploads: loadedUploads
+                        )
+                    )
+                case .failed(let message):
+                    VStack(alignment: .leading, spacing: 12) {
+                        Label(message, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                        HStack {
+                            Spacer()
+                            Button("Close") { dismiss() }
+                        }
+                    }
+                    .padding(24)
+                    .frame(minWidth: 360)
+                }
+            }
+            .task(id: "\(part.filePath ?? "")|\(part.assetID)") {
+                loadState = .loading
+                let result = await InlineVideoIO.prepareVikadoClip(part: part)
+                guard !Task.isCancelled else { return }
+                switch result {
+                case .success(let prepared):
+                    loadState = .ready([prepared.ref], [prepared.upload])
+                case .failure(let error):
+                    loadState = .failed(error.message)
+                }
+            }
+        }
+    }
+
     private func exportCurrentVideo() {
         if let onExport {
             onExport(part)
@@ -405,6 +497,57 @@ enum InlineVideoIO {
         if panel.runModal() == .OK, let outURL = panel.url {
             Task { try? await copyFile(from: sourceURL, to: outURL) }
         }
+    }
+
+    nonisolated static let maxVikadoRawClipBytes = 20 * 1024 * 1024
+    nonisolated static let maxVikadoEncodedRequestBytes = 32 * 1024 * 1024
+
+    struct ClipPreparationError: Error, Sendable {
+        let message: String
+    }
+
+    struct PreparedVikadoClip: Sendable {
+        let ref: VikadoAssetRef
+        let upload: VikadoAppUploadAsset
+    }
+
+    @concurrent
+    static func prepareVikadoClip(part: GeneratedVideoPart) async -> Result<PreparedVikadoClip, ClipPreparationError> {
+        guard let path = part.filePath?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else {
+            return .failure(ClipPreparationError(message: "Local video file path is missing. Export or regenerate the clip first."))
+        }
+        let url = URL(fileURLWithPath: path)
+        let data: Data
+        do {
+            data = try PosixIO.readRegularFile(path: url.path, maxBytes: maxVikadoRawClipBytes)
+        } catch {
+            return .failure(ClipPreparationError(message: "Unable to read local video clip (missing, unreadable, or exceeds 20 MiB limit)."))
+        }
+        guard !data.isEmpty else {
+            return .failure(ClipPreparationError(message: "Local video clip is empty."))
+        }
+        let base64Length = ((data.count + 2) / 3) * 4
+        guard base64Length < maxVikadoEncodedRequestBytes - 64 * 1024 else {
+            return .failure(ClipPreparationError(message: "Encoded video request exceeds the 32 MiB REST limit."))
+        }
+        let sha = CanonicalManifestDigest.sha256Hex(of: data)
+        let assetID = part.assetID.isEmpty ? "clip-0" : part.assetID
+        let ref = VikadoAssetRef(
+            id: assetID,
+            kind: .video,
+            filename: url.lastPathComponent,
+            sha256Hex: sha,
+            byteCount: Int64(data.count),
+            durationSeconds: part.durationSeconds
+        )
+        let upload = VikadoAppUploadAsset(
+            assetID: assetID,
+            filename: url.lastPathComponent,
+            contentType: "video/mp4",
+            base64Data: data.base64EncodedString(),
+            expectedSHA256: sha
+        )
+        return .success(PreparedVikadoClip(ref: ref, upload: upload))
     }
 
     @concurrent

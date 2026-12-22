@@ -27,6 +27,9 @@ public final class MCPServer: Service, Sendable {
         var selfEditEditor: (any EditSessionEditor)?
         var selfEditEditorFactory: (@Sendable (SelfEditRunRequest, String) throws -> (any EditSessionEditor)?)?
         var adapterAllowedRoots: [URL] = SARMHeadPathPolicy.defaultAllowedRoots()
+        var postizDispatcher: PostizMCPDispatcher?
+        var enableMediaAdapterTools = false
+        var vikadoClient: VikadoClientActor?
     }
 
     let orchestrator: any ModelOrchestrating
@@ -195,7 +198,9 @@ public final class MCPServer: Service, Sendable {
         next.hitlApprovals = approvals
         return MCPServer(self, options: next)
     }
+}
 
+extension MCPServer {
     package func withImageSynthesizer(_ synthesizer: (any ImageSynthesizer)?, storeDirectory: URL? = nil) -> MCPServer {
         var next = options
         next.imageSynthesizer = synthesizer
@@ -215,9 +220,20 @@ public final class MCPServer: Service, Sendable {
         next.adapterAllowedRoots = roots
         return MCPServer(self, options: next)
     }
-}
 
-extension MCPServer {
+    package func withPostizDispatcher(_ dispatcher: PostizMCPDispatcher?) -> MCPServer {
+        var next = options
+        next.postizDispatcher = dispatcher
+        return MCPServer(self, options: next)
+    }
+
+    package func withVikadoTools(enabled: Bool, client: VikadoClientActor? = nil) -> MCPServer {
+        var next = options
+        next.enableMediaAdapterTools = enabled
+        next.vikadoClient = client
+        return MCPServer(self, options: next)
+    }
+
     var graphServices: GraphServices {
         GraphServices(
             toolExecutor: { [weak self] toolName, toolArgs throws(BasaltError) in
@@ -286,12 +302,15 @@ extension MCPServer {
         case .ping(let id): writer(MCPWire.result(id: id, [String: String]()))
         case .initialize(let id): writer(MCPWire.result(id: id, MCPInitializeResult.current))
         case .toolsList(let id):
-            let catalog = MCPToolCatalog.catalog(
+            let base = MCPToolCatalog.catalog(
                 researchTools: researchTools,
                 filter: toolFilter,
                 includeImageTools: imageSynthesizer != nil,
                 includeVideoTools: videoSynthesizer != nil
             )
+            let extra = (options.postizDispatcher?.descriptors() ?? [])
+                + vikadoToolDescriptors(enableMediaAdapterTools: options.enableMediaAdapterTools)
+            let catalog = extra.isEmpty ? base : MCPToolsList(tools: base.tools + extra)
             writer(MCPWire.result(id: id, catalog))
         case .toolsCall(let id, let params): await handleToolsCall(id: id, params: params)
         }

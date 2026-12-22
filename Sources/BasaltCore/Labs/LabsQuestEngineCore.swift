@@ -221,21 +221,17 @@ public struct LabsGraduationPayload: Codable, Equatable, Hashable, Sendable {
     public let quantizationTag: String
     public let artifactTags: [String]
     public let totalXP: UInt64
+    public private(set) var modelID: String?
 
-    public init(
-        campaign: LabsCampaignID,
-        presetID: String,
-        targetModeRawValue: String,
-        quantizationTag: String,
-        artifactTags: [String],
-        totalXP: UInt64
-    ) {
-        self.campaign = campaign
-        self.presetID = presetID
-        self.targetModeRawValue = targetModeRawValue
-        self.quantizationTag = quantizationTag
-        self.artifactTags = artifactTags
-        self.totalXP = totalXP
+    public init(campaign: LabsCampaignID, presetID: String, targetModeRawValue: String, quantizationTag: String, artifactTags: [String], totalXP: UInt64) {
+        self.campaign = campaign; self.presetID = presetID; self.targetModeRawValue = targetModeRawValue
+        self.quantizationTag = quantizationTag; self.artifactTags = artifactTags; self.totalXP = totalXP; self.modelID = nil
+    }
+
+    public func bound(toModelID modelID: String?) -> LabsGraduationPayload {
+        var copy = self
+        copy.modelID = modelID
+        return copy
     }
 }
 

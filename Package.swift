@@ -51,6 +51,7 @@ let package = Package(
         .target(
             name: "BasaltCore",
             dependencies: [
+                "BasaltEnvs",
                 .product(name: "HuggingFace", package: "swift-huggingface"),
                 .product(name: "Xet", package: "swift-xet"),
                 .product(name: "ComplexModule", package: "swift-numerics"),

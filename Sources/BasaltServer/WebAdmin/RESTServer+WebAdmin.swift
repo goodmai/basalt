@@ -32,6 +32,7 @@ extension RESTServer {
         SimpleSelectionController(
             source: readModel, state: state, root: simpleRoot, key: config.apiKey, usesHarness: !config.harnessRouting.isEmpty
         ).add(to: adminGroup.group("/api"))
+        addWave21AdminRoutes(to: adminGroup.group("/api"), state: state)
         let configured = config.apiKey?.isEmpty == false
         let audit = adminGroup.group("/api/audit")
         audit.get("/methods") { request, _ in

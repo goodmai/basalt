@@ -3,9 +3,41 @@ import BasaltCore
 import BasaltHarness
 
 extension MCPServer {
+    private func handleWave21ToolCall(
+        id: JSONRPCId?,
+        name: String,
+        arguments: [String: Any]?
+    ) async throws(MCPFailure) -> Bool {
+        if PostizMCPTool(rawValue: name) != nil {
+            guard let dispatcher = options.postizDispatcher, dispatcher.config.enabled else {
+                throw MCPFailure.methodNotFound("Tool '\(name)' is disabled (start with --enable-publish-tools)")
+            }
+            let output = try await dispatchPostizTool(name, args: arguments, dispatcher: dispatcher)
+            writer(MCPWire.result(id: id, output))
+            return true
+        }
+        if MCPVikadoToolName(rawValue: name) != nil {
+            guard options.enableMediaAdapterTools else {
+                throw MCPFailure.methodNotFound("Tool '\(name)' is disabled (start with --enable-media-adapter-tools)")
+            }
+            let output = try await runVikadoTool(
+                name: name,
+                args: arguments,
+                enableMediaAdapterTools: true,
+                client: options.vikadoClient
+            )
+            writer(MCPWire.result(id: id, output))
+            return true
+        }
+        return false
+    }
+
     func handleToolsCall(id: JSONRPCId?, params: AnyCodable?) async {
         do throws(MCPFailure) {
             let call = try MCPArguments.toolCall(params)
+            if try await handleWave21ToolCall(id: id, name: call.name, arguments: call.arguments) {
+                return
+            }
             let known = MCPTool(name: call.name)
             let extraTool = Self.extraDiagnosticTool(call.name)
             guard known != nil || extraTool != nil else { throw MCPFailure.methodNotFound("Unknown tool: \(call.name)") }

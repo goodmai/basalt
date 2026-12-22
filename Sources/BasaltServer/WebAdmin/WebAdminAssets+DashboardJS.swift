@@ -24,6 +24,83 @@ extension WebAdminAssets {
 \#(historyJS)
 \#(studioJS)
 
+  function bindCorpusSelector() {
+    const out = document.getElementById("corpus-provenance-out"), status = document.getElementById("corpus-status");
+    const commercial = document.getElementById("corpus-commercial-only"), sourceEl = document.getElementById("corpus-source-id");
+    const weightEl = document.getElementById("corpus-source-weight"), splitEl = document.getElementById("corpus-split");
+    const localEl = document.getElementById("corpus-local-path"), listEl = document.getElementById("corpus-sources-list");
+    let corpusRequestGen = 0, corpusController = null, corpusSources = [];
+    const show = (msg, data) => {
+      if (status) status.textContent = msg;
+      if (out) out.textContent = data === undefined ? "" : JSON.stringify(data, null, 2);
+    };
+    const renderSources = () => {
+      if (!listEl) return;
+      listEl.replaceChildren(...corpusSources.map((s, idx) => {
+        const row = document.createElement("div"), btn = document.createElement("button");
+        btn.type = "button"; btn.className = "btn btn-secondary"; btn.textContent = "Remove";
+        btn.addEventListener("click", () => { corpusSources.splice(idx, 1); reset("edit"); renderSources(); });
+        row.textContent = s.sourceID + " · " + s.weight + (s.split ? " · " + s.split : "") + (s.localPath ? " · " + s.localPath : "") + " ";
+        row.appendChild(btn); return row;
+      }));
+    };
+    const resetControls = () => {
+      if (sourceEl) { sourceEl.replaceChildren(); sourceEl.value = ""; }
+      if (weightEl) weightEl.value = "1";
+      if (splitEl) splitEl.value = "train";
+      if (localEl) localEl.value = "";
+      if (commercial) commercial.checked = true;
+    };
+    const reset = (reason) => {
+      corpusRequestGen++; corpusController?.abort(); corpusController = null;
+      if (reason !== "edit") { corpusSources = []; resetControls(); renderSources(); }
+      show(reason === "edit" ? "" : (reason || ""));
+    };
+    const readEntry = () => {
+      const sourceID = (sourceEl?.value || "").trim(), opts = Array.from(sourceEl?.options || []), opt = opts.find(o => o.value === sourceID);
+      if (!sourceID || (opts.length && (!opt || opt.disabled))) return null;
+      const entry = { sourceID, weight: Number(weightEl?.value ?? 1) }, splitVal = (splitEl?.value || "").trim(), localPath = (localEl?.value || "").trim();
+      if (splitVal) entry.split = splitVal; if (localPath) entry.localPath = localPath;
+      return entry;
+    };
+    const mixBody = () => {
+      const splitVal = (splitEl?.value || "").trim() || "train", sources = corpusSources.length ? corpusSources.map(s => Object.assign({}, s)) : [readEntry()].filter(Boolean);
+      if (!sources.length) return null;
+      return {
+        sources,
+        compliance: { commercialOnly: Boolean(commercial?.checked), perRecordRightsPolicy: commercial?.checked ? "failClosedCommercial" : "allowPermissiveResearch", optInAcknowledgements: [], swhidExclusions: [], redactPII: true },
+        sampling: { split: splitVal, tokenizerID: "default", seed: 42, rowBudget: 512, tokenBudget: 262144, algorithm: { samplerID: "splitmix64-quota-v1", orderingRule: "source-id-asc-then-row-id-asc-seeded-shuffle" } }
+      };
+    };
+    const run = async (path, opts, okMsg, onOk) => {
+      corpusController?.abort();
+      const controller = corpusController = new AbortController(), account = accountVersion, gen = ++corpusRequestGen;
+      const isCurrent = () => account === accountVersion && gen === corpusRequestGen && !controller.signal.aborted;
+      try {
+        const resp = await apiFetch(path, Object.assign({ cache: "no-store", signal: controller.signal }, opts || {}));
+        if (!isCurrent()) return;
+        if (resp.status === 401 || resp.status === 403) { show("http_" + resp.status); return; }
+        const data = await resp.json().catch(() => null);
+        if (!isCurrent()) return;
+        if (!resp.ok) { show("http_" + resp.status, data ?? {}); return; }
+        show(okMsg, data ?? {});
+        if (onOk && data) onOk(data);
+      } catch { if (isCurrent()) show("request_failed"); }
+      finally { if (corpusController === controller) corpusController = null; }
+    };
+    document.getElementById("corpus-add-btn")?.addEventListener("click", () => { const entry = readEntry(); if (!entry) { show("source_required"); return; } corpusSources.push(entry); reset("edit"); renderSources(); });
+    [commercial, sourceEl, weightEl, splitEl, localEl].forEach(el => el?.addEventListener("change", () => reset("edit")));
+    document.getElementById("corpus-load-btn")?.addEventListener("click", () => run("/api/v1/datasets/catalog?commercial_only=" + (commercial?.checked ? "true" : "false"), {}, "catalog_loaded", data => {
+      if (!sourceEl || !Array.isArray(data.entries)) return;
+      sourceEl.replaceChildren(...data.entries.map(e => { const opt = document.createElement("option"); opt.value = e.id; opt.textContent = e.available ? e.id : e.id + " (unavailable)"; opt.disabled = !e.available; return opt; }));
+      sourceEl.value = data.entries.find(e => e.available)?.id || "";
+    }));
+    document.getElementById("corpus-validate-btn")?.addEventListener("click", () => { const mix = mixBody(); if (!mix) { show("source_required"); return; } run("/api/v1/datasets/mix/validate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(mix) }, "mix_validated"); });
+    document.getElementById("corpus-inspect-btn")?.addEventListener("click", () => { const mix = mixBody(); if (!mix) { show("source_required"); return; } run("/api/v1/datasets/inspect", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mix, maxPreviewRows: 8 }) }, "mix_inspected"); });
+    return { reset };
+  }
+  const corpusSelector = bindCorpusSelector();
+
   function authHeaders(extra) {
     const headers = Object.assign({}, extra || {});
     const token = sessionStorage.getItem(TOKEN_KEY) || "";
@@ -40,6 +117,7 @@ extension WebAdminAssets {
     sessionStorage.removeItem(TOKEN_KEY);
     document.getElementById("api-key-input").value = "";
     auditCatalog?.clearSession(reason);
+    corpusSelector?.reset(reason);
     composeBlocks.reset(reason);
     studio.reset(reason);
     clearHistory(reason);

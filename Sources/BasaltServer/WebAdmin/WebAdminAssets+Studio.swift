@@ -52,6 +52,25 @@ extension WebAdminAssets {
           <button type="button" class="btn btn-secondary" id="studio-cancel" data-i18n="studio.cancel">Cancel job</button>
         </div>
       </section>
+      <section id="corpus-selector-panel" aria-labelledby="corpus-selector-title">
+        <h3 id="corpus-selector-title" data-i18n="datasets.selector.title">10-Language Corpus &amp; Mix Selector</h3>
+        <div class="studio-row">
+          <label class="field"><span data-i18n="datasets.selector.source">Source ID</span><select id="corpus-source-id"><option value="common-corpus">common-corpus</option><option value="local-jsonl">local-jsonl</option></select></label>
+          <label class="field"><span data-i18n="datasets.selector.weight">Weight</span><input type="number" id="corpus-source-weight" value="1" min="0" max="1" step="any" /></label>
+          <label class="field"><span data-i18n="datasets.selector.split">Split</span><input type="text" id="corpus-split" value="train" maxlength="64" /></label>
+          <label class="field"><span data-i18n="datasets.selector.localPath">Local path</span><input type="text" id="corpus-local-path" value="" maxlength="255" placeholder="train.jsonl" /></label>
+        </div>
+        <div id="corpus-sources-list"></div>
+        <div class="btn-row">
+          <label class="field-check"><input type="checkbox" id="corpus-commercial-only" checked /><span data-i18n="datasets.selector.commercialOnly">Commercial-only license gate</span></label>
+          <button type="button" class="btn btn-secondary" id="corpus-add-btn" data-i18n="datasets.selector.add">Add Source</button>
+          <button type="button" class="btn btn-secondary" id="corpus-load-btn" data-i18n="datasets.selector.load">Load Catalog</button>
+          <button type="button" class="btn btn-secondary" id="corpus-validate-btn" data-i18n="datasets.selector.validate">Validate Mix</button>
+          <button type="button" class="btn btn-secondary" id="corpus-inspect-btn" data-i18n="datasets.selector.inspect">Inspect Sample</button>
+        </div>
+        <p id="corpus-status" role="status" aria-live="polite"></p>
+        <pre id="corpus-provenance-out"></pre>
+      </section>
     </section>
 """#
 
@@ -153,8 +172,15 @@ extension WebAdminI18n {
         "studio.cancelUnknown": "Cancellation is unconfirmed. Reconnect before trying again.",
         "studio.noResponse": "Could not verify the recipe. Check the connection and try again.",
         "studio.secure": "Open Admin over HTTPS or on localhost to start training.",
+        "datasets.selector.source": "Source ID",
+        "datasets.selector.weight": "Weight",
+        "datasets.selector.split": "Split",
+        "datasets.selector.localPath": "Local path",
+        "datasets.selector.add": "Add Source",
     ]
+}
 
+extension WebAdminI18n {
     static let studioRussian: [String: String] = [
         "studio.title": "Локальное обучение",
         "studio.recipe": "1. Подготовьте параметры LoRA",
@@ -225,5 +251,10 @@ extension WebAdminI18n {
         "studio.cancelUnknown": "Отмена не подтверждена. Перед новой попыткой восстановите связь.",
         "studio.noResponse": "Не удалось проверить параметры. Проверьте подключение и повторите попытку.",
         "studio.secure": "Для запуска откройте панель по HTTPS или на localhost.",
+        "datasets.selector.source": "Источник",
+        "datasets.selector.weight": "Вес",
+        "datasets.selector.split": "Выборка",
+        "datasets.selector.localPath": "Локальный путь",
+        "datasets.selector.add": "Добавить источник",
     ]
 }

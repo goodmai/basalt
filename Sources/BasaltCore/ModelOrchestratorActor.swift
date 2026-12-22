@@ -49,6 +49,7 @@ public actor ModelOrchestratorActor<Engine: InferenceEngine>: ModelOrchestrating
 
     public var currentModelId: String { state.modelId }
     public var modelPath: String { state.modelPath }
+    public var modelEpoch: Int { state.modelEpoch }
 
     var kvReservations: [Int: ByteCount] { state.reservations.bytes }
 

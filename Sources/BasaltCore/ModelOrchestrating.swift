@@ -18,6 +18,7 @@ public protocol ModelOrchestrating: Actor {
     nonisolated var telemetry: TelemetryTracker { get }
     var currentModelId: String { get }
     var modelPath: String { get }
+    var modelEpoch: Int { get }
     var modelInfo: String { get }
     var isLoaded: Bool { get async }
     var adapterNames: [String] { get async }
@@ -78,6 +79,8 @@ public protocol ModelOrchestrating: Actor {
 }
 
 extension ModelOrchestrating {
+    public var modelEpoch: Int { 0 }
+
     public var ropeStatus: ModelRoPEStatus {
         get async { .empty }
     }

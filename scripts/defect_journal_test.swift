@@ -165,7 +165,21 @@ let controls = [
     (1618, "DJ-1", "learned codebooks", "ScultaMetalTests"),
     (1618, "DJ-4", "relative model paths", "ScultaTests"),
     (1619, "DJ-4", "attachment-only follow-up", "ScultaChatTests"),
-    (1619, "DJ-6", "camera key repeat", "ScultaPreviewTests")
+    (1619, "DJ-6", "camera key repeat", "ScultaPreviewTests"),
+    (1597, "DJ-3", "outer Testing await", "Vikado1688Tests"),
+    (1597, "DJ-7", "detached git HEAD size check", "Wave17StudioVisualTests"),
+    (1673, "DJ-27", "persist reservation before dispatch", "DistillationRun1673Tests"),
+    (1673, "DJ-6", "completed without manifest", "DistillationRun1673Tests"),
+    (1675, "DJ-6", "atomic model epoch", "ProObservability1675Tests"),
+    (1675, "DJ-24", "dropped sample counts", "ProObservability1675Tests"),
+    (1676, "DJ-29", "reconciled evidence chain", "AuditCenter1676Tests"),
+    (1677, "DJ-28", "model-bound campaign receipts", "LabsCampaign1677Tests"),
+    (1677, "DJ-6", "superseded fetch loading", "LabsCampaign1677Tests"),
+    (1687, "DJ-6", "confirmed channel receipts", "Postiz1687Tests"),
+    (1687, "DJ-27", "ledger reservation headroom", "Postiz1687Tests"),
+    (1688, "DJ-24", "nonfinite timeout and progress", "Vikado1688Tests"),
+    (1688, "DJ-27", "hashed staged filename", "Vikado1688Tests"),
+    (1690, "DJ-29", "verified source identity", "GlobalCorpus1690Tests")
 ]
 for (issue, ruleID, phrase, suite) in controls {
     let record = rulesDecoded.first { $0["id"] as? String == ruleID }
@@ -329,7 +343,28 @@ try """
 func sleepTest() async throws {
     try await Task.sleep(for: .milliseconds(5))
 }
+func asyncThrowsTest() async {
+    #expect(throws: SampleError.self) {
+        try await doAsyncWork()
+    }
+}
+func shortCircuitTest() async throws {
+    #expect(flag && await checkRemote())
+}
 """.write(to: badTest, atomically: true, encoding: .utf8)
+let cleanTest = testsDir.appending(path: "CleanTests.swift")
+try """
+func cleanAsyncTests() async throws {
+    await #expect(throws: SampleError.self) {
+        try await doAsyncWork()
+    }
+    let remoteOK = await checkRemote()
+    #expect(flag && remoteOK)
+    #expect(throws: SampleError.self) {
+        try doSyncWork()
+    }
+}
+""".write(to: cleanTest, atomically: true, encoding: .utf8)
 
 let badSwiftScript = scriptsDir.appending(path: "bad_serve.swift")
 try """
@@ -527,13 +562,14 @@ expect(
         && badScan.stdout.contains("dj14-unscrubbed-process-env") && badScan.stdout.contains("dj15-ordered-json-unique-keys")
         && badScan.stdout.contains("dj15-silent-encode-empty-data") && badScan.stdout.contains("dj16-open-without-nonblock")
         && badScan.stdout.contains("dj17-wrong-forward-probe") && badScan.stdout.contains("dj17-shared-parameter-alias")
-        && badScan.stdout.contains("dj18-metal-e8m0-reciprocal") && badScan.stdout.contains("dj2-blind-gguf-file-type"),
-    "scan catches DJ-1..18 violations and all DJ-11..18 scanners",
+        && badScan.stdout.contains("dj18-metal-e8m0-reciprocal") && badScan.stdout.contains("dj2-blind-gguf-file-type")
+        && badScan.stdout.contains("dj3-expect-async-throws-no-await") && badScan.stdout.contains("dj3-expect-shortcircuit-await-try"),
+    "scan catches DJ-1..18 violations and all DJ-11..18 and Wave 21 test scanners",
     badScan.stdout
 )
 
-let cleanScan = try runCLI(["scan", "--files", cleanFile.path, cleanSwiftScript.path, cleanPyScript.path], in: tempRoot.path)
-expect(cleanScan.status == 0, "scan accepts clean Swift, Swift script, and Python files", cleanScan.stdout)
+let cleanScan = try runCLI(["scan", "--files", cleanFile.path, cleanTest.path, cleanSwiftScript.path, cleanPyScript.path], in: tempRoot.path)
+expect(cleanScan.status == 0, "scan accepts clean Swift, test, Swift script, and Python files", cleanScan.stdout)
 
 let gitScan = try runCLI(["scan", "--vcs", "git", "--base", "main", "--json"], in: tempRoot.path)
 expect(

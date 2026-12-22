@@ -3,6 +3,7 @@ import Foundation
 
 public enum ProWorkstationSection: String, CaseIterable, Sendable, Equatable, Hashable, Identifiable {
     case weightSurgery
+    case observability
     case rawCompose
     case auditCenter
 
@@ -11,6 +12,7 @@ public enum ProWorkstationSection: String, CaseIterable, Sendable, Equatable, Ha
     public var titleKey: String {
         switch self {
         case .weightSurgery: "Weight Surgery"
+        case .observability: "Observability"
         case .rawCompose: "Raw YAML IDE"
         case .auditCenter: "Audit Center"
         }

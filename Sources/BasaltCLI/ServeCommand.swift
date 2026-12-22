@@ -281,6 +281,20 @@ extension ServeCommand {
         .withSelfEditEditorFactory { request, editorSpec in
             try Self.makeMCPCloudEditor(request: request, editorSpec: editorSpec)
         }
+        .withPostizDispatcher(Self.makePostizMCPDispatcher(options: mcpOptions))
+        .withVikadoTools(enabled: mcpOptions.enableMediaAdapterTools, client: mcpOptions.enableMediaAdapterTools ? VikadoClientActor() : nil)
+    }
+
+    private static func makePostizMCPDispatcher(options: MCPOptions) -> PostizMCPDispatcher? {
+        guard options.enablePublishTools,
+              let config = try? PostizConfiguration(allowImmediateMCPPublish: options.allowImmediateMCPPublish) else {
+            return nil
+        }
+        let mcpConfig = PostizMCPConfig(
+            enabled: true,
+            allowImmediatePublish: options.allowImmediateMCPPublish
+        )
+        return PostizMCPDispatcher(client: PostizClientActor(configuration: config), config: mcpConfig)
     }
 
     static func makeMCPCloudEditor(

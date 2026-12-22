@@ -35,6 +35,7 @@ extension RESTServer {
             researchTools: researchTools,
             toolFilter: toolFilter
         ).add(to: v1)
+        addWave21NativeRoutes(to: v1)
     }
 
     func addModelSubcontrollers(to oai: RouterGroup<BasicRequestContext>, readModel: ReadModelSource? = nil) {

@@ -32,6 +32,7 @@ public struct RequestGuardMiddleware: RouterMiddleware {
         "/v1/xray", "/api/v1/xray",
         "/v1/graphql", "/api/v1/graphql",
         "/v1/models/sleep", "/v1/models/wake", "/v1/memory/cap",
+        "/api/v1/datasets", "/api/v1/publish/postiz", "/api/v1/adapters/vikado",
     ]
 
     static func isPrivilegedLocalPath(_ path: String) -> Bool {
@@ -115,13 +116,23 @@ public struct RequestGuardMiddleware: RouterMiddleware {
         return type.isType(mediaType)
     }
 
+    private static let noStorePrefixes: [String] = [
+        "/admin/api", "/api/v1/datasets", "/api/v1/publish/postiz", "/api/v1/adapters/vikado",
+    ]
+
+    static func requiresNoStore(_ path: String) -> Bool {
+        noStorePrefixes.contains { prefix in
+            path == prefix || path.hasPrefix("\(prefix)/")
+        }
+    }
+
     public func handle(
         _ request: Request,
         context: Context,
         next: (Request, Context) async throws -> Response
     ) async throws -> Response {
         let path = APIKeyAuthenticator<Context>.normalizedPath(request.uri.path)
-        guard path == "/admin/api" || path.hasPrefix("/admin/api/") else {
+        guard Self.requiresNoStore(path) else {
             return try await validate(request, context: context, next: next)
         }
         var response: Response

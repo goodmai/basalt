@@ -40,6 +40,8 @@ package struct RESTServer: Sendable {
     private(set) var solverChessProvider: (any SolverChessServiceProvider)?
     private(set) var toolMediaCache = ToolMediaCache(rootDirectory: FileManager.default.temporaryDirectory.appendingPathComponent("basalt-tool-media"))
     private(set) var telemetryV1Buffer = TelemetryV1EventBuffer()
+    let fallbackPrincipalRegistry: ProPrincipalRegistry
+    var wave21 = Wave21Services()
 
     let shutdownDeadline: Duration
     let handleSignals: Bool
@@ -62,6 +64,10 @@ package struct RESTServer: Sendable {
         self.shutdownDeadline = shutdownDeadline
         self.handleSignals = handleSignals
         self.rateClock = rateClock
+        self.fallbackPrincipalRegistry = Self.makeMasterPrincipalRegistry(
+            apiKey: config.apiKey,
+            serverSessionID: webAdminState.benchmarkSession
+        )
     }
 
     package func withDecisions(_ engine: (any DecisionEngine)?) -> RESTServer {
