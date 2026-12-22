@@ -4,7 +4,7 @@ import Foundation
 package struct StreamingShardStamp: Sendable, Equatable {
     private let device: dev_t
     private let inode: ino_t
-    private let size: off_t
+    let size: off_t
     private let modified: Int
     private let modifiedNS: Int
     private let changed: Int
@@ -32,6 +32,17 @@ package struct StreamingShardStamp: Sendable, Equatable {
             throw .weightsCorrupted(path: name, reason: "Missing streaming checkpoint shard")
         }
         return PosixFileDescriptor(rawValue: opened.fd)
+    }
+
+    static func validMetadata(_ data: Data, depthLimit: Int = JSONSchemaGate.depthLimit) -> Bool {
+        let bytes = data.span
+        guard !JSONNesting.containsZero(bytes), JSONNesting.depth(of: bytes) <= depthLimit,
+              (try? UTF8Span(validating: bytes)) != nil else { return false }
+        let bom = bytes.count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF
+        var cursor = OrderedJSON.Cursor(index: bom ? 3 : 0, rejectDuplicateKeys: true)
+        guard (try? OrderedJSON.readValue(in: bytes, cursor: &cursor, discarding: true)) != nil else { return false }
+        OrderedJSON.skipWhitespace(in: bytes, at: &cursor.index)
+        return cursor.index == bytes.count
     }
 
     package static func scan(

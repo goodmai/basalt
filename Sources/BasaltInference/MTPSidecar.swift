@@ -526,7 +526,9 @@ extension MTPSidecar {
               let map = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["weight_map"] as? [String: String],
               !map.isEmpty else { return nil }
         let files = Set(map.values)
-        guard files.allSatisfy({ isSafeShardName($0) && FileManager.default.fileExists(atPath: directory.appending(component: $0).path) }) else {
+        guard files.allSatisfy({
+            isSafeShardName($0) && HubPathContainment.isContainedOrHubBlob(directory.appending(component: $0), under: directory)
+        }) else {
             return nil
         }
         var byFile: [String: [String]] = [:]
@@ -543,8 +545,11 @@ extension MTPSidecar {
     private static func scannedMTPShards(in directory: URL) -> [(shard: URL, keys: [String])] {
         var result: [(shard: URL, keys: [String])] = []
         for shard in ModelFitAnalyzer.safetensorsShards(in: directory) {
-            let size = (try? FileManager.default.attributesOfItem(atPath: shard.resolvingSymlinksInPath().path)[.size] as? Int64) ?? 0
-            guard case .success(let header) = ModelInspector.readSafetensors(at: shard, fileSize: size) else { continue }
+            guard HubPathContainment.isContainedOrHubBlob(shard, under: directory),
+                  let path = HubPathContainment.canonicalPath(shard.path),
+                  let size = PosixIO.lstat(path: path)?.st_size else { continue }
+            let resolved = URL(fileURLWithPath: path)
+            guard case .success(let header) = ModelInspector.readSafetensors(at: resolved, fileSize: size) else { continue }
             let mtpKeys = header.tensors.keys.filter { normalizedMTPKey($0) != nil }
             if !mtpKeys.isEmpty { result.append((shard: shard, keys: mtpKeys)) }
         }

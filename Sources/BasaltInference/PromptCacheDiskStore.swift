@@ -167,10 +167,13 @@ extension PromptCacheDiskStore {
     }
 
     static func isReadable(_ file: URL) -> Bool {
-        let descriptor = open(file.path, O_RDONLY | O_CLOEXEC)
-        guard descriptor >= 0 else { return false }
-        close(descriptor)
-        return true
+        do {
+            let descriptor = try PosixIO.openRegularReadOnly(path: file.path)
+            descriptor.close()
+            return true
+        } catch {
+            return false
+        }
     }
 
     static func flushToDisk(_ file: URL) throws {
@@ -185,8 +188,8 @@ extension PromptCacheDiskStore {
         let files = storedFiles()
         headers = headers.filter { cached in files.contains { $0.name == cached.key && $0.bytes == cached.value.bytes } }
         return files.compactMap { file in
-            if let cached = headers[file.name] { return cached.entry }
             guard Self.isReadable(url(file.name)) else { return nil }
+            if let cached = headers[file.name] { return cached.entry }
             let entry = readEntry(file)
             headers[file.name] = (file.bytes, entry)
             return entry
@@ -244,9 +247,7 @@ extension PromptCacheDiskStore {
     @discardableResult
     mutating func discardIfBroken(_ entry: PromptCacheDiskEntry, after error: any Error) -> Bool {
         let file = url(entry.name)
-        guard Self.isReadable(file) else { return false }
-        let resolvedFile = file.resolvingSymlinksInPath()
-        let size = Int64((try? FileManager.default.attributesOfItem(atPath: resolvedFile.path)[.size] as? Int) ?? 0)
+        guard Self.isReadable(file), let size = PosixIO.lstat(path: file.path)?.st_size else { return false }
         let intact = (try? ModelInspector.readSafetensors(at: file, fileSize: size).get()) != nil
         guard !intact || !Self.isTransient(error) else { return false }
         discard(entry)

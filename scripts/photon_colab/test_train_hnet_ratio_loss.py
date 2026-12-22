@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -85,6 +86,73 @@ class HNetRatioLossAndConverterTests(unittest.TestCase):
         }
         for raw, expected in cases.items():
             self.assertEqual(hnet.map_cartesia_pt_key(raw), expected, msg=f"key={raw}")
+
+    def test_strict_export_allows_both_depths_and_derived_tables(self) -> None:
+        weight = np.eye(4, dtype=np.float32)
+        state = {
+            "embeddings.weight": weight,
+            "lm_head.weight": weight,
+            "backbone.encoder.layers.0.mixer.in_proj.weight": weight,
+            "backbone.main_network.routing_module.q_proj_layer.weight": weight,
+            "backbone.main_network.main_network.layers.2.mlp.fc2.weight": weight,
+            "backbone.encoder.layers.1.rotary_emb.inv_freq": weight,
+            "rotary_emb.inv_freq": weight,
+            "freqs_cis": weight,
+            "backbone.main_network.freqs_cis": weight,
+        }
+        mapped = hnet.convert_state_dict_to_mlx_arrays(state, tie_word_embeddings=True)
+        self.assertEqual(set(mapped), {
+            "embeddings.weight",
+            "stages.0.encoder.layers.0.ssm.in_proj.weight",
+            "stages.1.routing_module.q_proj_layer.weight",
+            "trunk.layers.2.attn.down_proj.weight",
+        })
+        self.assertIn("lm_head.weight", hnet.convert_state_dict_to_mlx_arrays(state))
+
+    def test_strict_export_rejects_unknown_and_colliding_keys(self) -> None:
+        weight = np.eye(2, dtype=np.float32)
+        layer = "backbone.encoder.layers.0."
+        unknown = [
+            layer + "mixer.norm.weight", "backbone.encoder.rmsnorm.weight", "freqs_cis_proj",
+            "other.weight", "backbone.rotary_emb.inv_freq.extra", "backbone.routing_module.extra",
+            "backbone.residual_proj.bias", "backbone.encoder.layers.-1.norm1.weight",
+        ]
+        for name in unknown:
+            with self.subTest(key=name), self.assertRaisesRegex(ValueError, "unmapped weight"):
+                hnet.convert_state_dict_to_mlx_arrays({"embeddings.weight": weight, name: weight})
+        for name in [layer + "mixer.Wqkv.weight", "trunk.layers.0.attn.wqkv.weight"]:
+            with self.subTest(key=name), self.assertRaisesRegex(ValueError, "incompatible projection"):
+                hnet.convert_state_dict_to_mlx_arrays({name: weight})
+        for pair in [
+            ("norm_f.weight", "backbone.norm_f.weight"),
+            (layer + "mixer.dt_proj.bias", layer + "mixer.dt_bias"),
+            (layer + "norm1.weight", layer + "norm.weight"),
+        ]:
+            with self.subTest(keys=pair), self.assertRaisesRegex(ValueError, "collision"):
+                hnet.convert_state_dict_to_mlx_arrays(dict.fromkeys(pair, weight), tie_word_embeddings=True)
+        for state in [{}, {"freqs_cis": weight}, {"lm_head.weight": weight}]:
+            with self.assertRaises(ValueError):
+                hnet.convert_state_dict_to_mlx_arrays(state, tie_word_embeddings=True)
+
+    def test_checkpoint_admission_precedes_tensor_access_and_output(self) -> None:
+        prefix = "backbone.encoder.layers.0."
+        state = dict.fromkeys([
+            prefix + "mixer.Wqkv.weight", prefix + "mixer.norm.weight",
+            prefix + "norm.weight", prefix + "norm1.weight",
+        ], object())
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(hnet, "torch") as loader, \
+                mock.patch.object(hnet, "HAS_TORCH", True):
+            root = Path(tmp)
+            output = root / "export"
+            for invalid in [state, {"state_dict": state}, {"state_dict": []}, {}, 42]:
+                loader.load.return_value = invalid
+                with self.assertRaises(ValueError) as caught:
+                    hnet.convert_cartesia_pt_checkpoint(root / "model.pt", None, output)
+                if invalid is state:
+                    for part in ["unmapped weight", "incompatible projection", "collision"]:
+                        self.assertIn(part, str(caught.exception))
+                loader.load.assert_called_with(str(root / "model.pt"), map_location="cpu", weights_only=True)
+                self.assertFalse(output.exists())
 
     def test_protected_weight_keys(self) -> None:
         self.assertTrue(hnet.is_protected_hnet_weight_key("stages.0.routing_module.q_proj_layer.weight"))

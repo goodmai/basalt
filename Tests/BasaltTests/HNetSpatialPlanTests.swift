@@ -149,3 +149,52 @@ struct HNetSpatialPlanTests {
         }
     }
 }
+
+extension HNetSpatialPlanTests {
+    @Test(arguments: [false, true])
+    func frozenBoundariesDriveEMAAcrossRaggedRows(video: Bool) throws {
+        let grid: HNetSpatialTopology = video ? .grid3D(frames: 2, height: 1, width: 2) : .grid2D(height: 1, width: 4)
+        let shape = video ? [2, 2, 1, 2, 2] : [2, 1, 4, 2]
+        let input = MLXArray.zeros(shape)
+        let plan = try HNetSpatialCore.buildSelectionPlan(
+            hardMask: [true, false, false, true, false, true, false, false], batchSize: 2, topology: grid
+        )
+        let zero = MLXArray(Float(0))
+        let p = MLXArray([Float(0.75), 0.9, 0.25, 0.625, 0.8, 0.5, 0.1, 0.3]).reshaped(2, 4)
+        let routing = HNetSpatialRoutingOutput(
+            topology: grid, boundaryProbabilities: p, hardMask: p .>= Float(0.5), ratioLoss: zero,
+            boundaryFraction: zero, axisLosses: .init(spatial: zero, temporal: zero)
+        )
+        let chunks = try HNetSpatialChunkLayer().applyPlan(input, routing: routing, plan: plan)
+        let values = MLXArray([Float(8), -4, 2, 8, 3, -6, .nan, .infinity]).reshaped(2, 2, 2)
+        let result = try HNetSpatialDeChunkLayer(dModel: 2)(
+            chunkOutputs: values, chunked: chunks, routing: routing, residual: input
+        )
+        let expected: [Float] = [6, -3, 6, -3, 6, -3, 3.5, 3.875, 0, 0, 1.5, -3, 1.5, -3, 1.5, -3]
+        #expect(result.shape == shape)
+        #expect(result.asArray(Float.self) == expected)
+    }
+
+    @Test func emptyReplayPreservesEMA() {
+        let map = MLXArray.zeros([2, 0], dtype: .int32)
+        let empty = HNetBoundaryEMA.apply(
+            selected: MLXArray.zeros([2, 0, 1], dtype: .float16),
+            probabilities: MLXArray.zeros([2, 0], dtype: .float32),
+            boundaries: HNetBoundaryEMA.boundaries(map), initial: MLXArray([Float(2), -4]).reshaped(2, 1, 1)
+        )
+        #expect(empty.upsampled.shape == [2, 0, 1] && empty.upsampled.dtype == .float32)
+        #expect(empty.finalEMA.asArray(Float.self) == [2, -4])
+    }
+
+    @Test func boundaryGradientRetainsTheStraightThroughPath() {
+        let selected = MLXArray([Float(8), .nan, 2]).reshaped(1, 3, 1)
+        let p = MLXArray([Float(0.75), 0.25, 0.625]).reshaped(1, 3)
+        let derivatives = MLX.grad({ (arguments: [MLXArray]) -> [MLXArray] in
+            let active = arguments[1] .>= Float(0.5)
+            let result = HNetBoundaryEMA.apply(selected: arguments[0], probabilities: arguments[1], boundaries: active)
+            return [result.upsampled.sum()]
+        }, argumentNumbers: [0, 1])([selected, p])
+        #expect(derivatives[0].asArray(Float.self) == [1.78125, 0, 0.625])
+        #expect(derivatives[1].asArray(Float.self) == [25, -6, -0.5])
+    }
+}

@@ -83,7 +83,7 @@ extension TensorTopologyScanner {
         observe: ((String, Int32) throws(BasaltError) -> Void)? = nil
     ) throws(BasaltError) -> CheckpointTopology {
         let dirURL = try TopologyFileGuard.validateDirectory(directory)
-        let config = try loadConfig(in: dirURL, overrides: overrides)
+        let config = try loadConfig(in: dirURL, overrides: overrides, streaming: observe != nil)
         let mediaDir = ArchitectureIntrospector.resolveMediaDiTShardDirectory(dirURL: dirURL, config: config)
         let candidateDir = mediaDir == dirURL
             ? ArchitectureIntrospector.resolveMagentaShardDirectory(dirURL: dirURL, config: config)
@@ -137,13 +137,16 @@ extension TensorTopologyScanner {
         )
     }
 
-    private func loadConfig(in dirURL: URL, overrides: [String: TopologyConfigValue]) throws(BasaltError) -> ConfigSnapshot? {
+    private func loadConfig(
+        in dirURL: URL, overrides: [String: TopologyConfigValue], streaming: Bool = false
+    ) throws(BasaltError) -> ConfigSnapshot? {
         for relPath in ["config.json", "transformer/config.json"] {
             let configURL = relPath == "config.json" ? dirURL.appending(component: "config.json") : dirURL.appending(path: relPath)
             guard let data = try TopologyFileGuard.readChildFileNoFollow(
                 at: configURL, under: dirURL, maxBytes: Self.maxConfigBytes, allowMissing: true
             ) else { continue }
-            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            guard !streaming || StreamingShardStamp.validMetadata(data),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 throw .modelConfigurationInvalid(path: configURL.path, reason: "malformed config.json")
             }
             guard case .object(let fields) = try TopologyConfigValue.fromJSONObject(json, path: configURL.path) else {
@@ -161,7 +164,7 @@ extension TensorTopologyScanner {
         for indexName in indexes {
             let indexURL = dirURL.appending(component: indexName)
             guard let indexData = try TopologyFileGuard.readChildFileNoFollow(at: indexURL, under: dirURL, maxBytes: Self.maxIndexBytes, allowMissing: true) else { continue }
-            guard !streaming || OrderedJSON.parse(indexData) != nil,
+            guard !streaming || StreamingShardStamp.validMetadata(indexData),
                   let json = try? JSONSerialization.jsonObject(with: indexData) as? [String: Any],
                   let weightMap = json["weight_map"] as? [String: String], !weightMap.isEmpty else {
                 throw .modelConfigurationInvalid(path: indexURL.path, reason: "malformed \(indexName)")
@@ -184,63 +187,31 @@ extension TensorTopologyScanner {
     }
 }
 
-private enum SafetensorsHeaderReader {
+enum SafetensorsHeaderReader {
     static let maxJSONDepth = 32
 
     static func readHeader(
         fd: Int32, fileSize: Int64, shardID: String, path: String
     ) throws(BasaltError) -> (tensors: [TensorDescriptor], metadata: [String: String]) {
         guard fileSize >= 8 else { throw .weightsCorrupted(path: path, reason: "safetensors file smaller than 8 bytes") }
-        let mapLength = Int(min(fileSize, Int64(8 + TensorTopologyScanner.maxHeaderBytes)))
-        let mapped = Darwin.mmap(nil, mapLength, PROT_READ, MAP_PRIVATE, fd, 0)
-        guard mapped != MAP_FAILED, let base = mapped else {
-            throw .weightsCorrupted(path: path, reason: "mmap failed: errno \(errno)")
-        }
-        defer { _ = Darwin.munmap(base, mapLength) }
-
-        let raw = RawSpan(_unsafeStart: UnsafeRawPointer(base), byteCount: mapLength)
-        let headerLenU64 = UInt64(littleEndian: raw.unsafeLoadUnaligned(fromByteOffset: 0, as: UInt64.self))
-        guard headerLenU64 > 0, headerLenU64 <= UInt64(TensorTopologyScanner.maxHeaderBytes), headerLenU64 <= UInt64(fileSize - 8) else {
-            throw .weightsCorrupted(path: path, reason: "invalid or out-of-bounds safetensors header length")
-        }
-        let headerLen = Int(headerLenU64)
-        let root = try parseHeaderJSON(span: raw.extracting(8 ..< (8 + headerLen)), path: path)
-        let payloadStart = Int64(8 + headerLen)
-        return try parseEntries(root: root, payloadStart: payloadStart, payloadBytes: fileSize - payloadStart, shardID: shardID, path: path)
-    }
-
-    private static func parseHeaderJSON(span: RawSpan, path: String) throws(BasaltError) -> [String: Any] {
-        guard span.withUnsafeBytes({ validateJSONNesting($0) }) else {
-            throw .weightsCorrupted(path: path, reason: "corrupt or excessively nested safetensors JSON header")
-        }
-        let parsed: Any? = span.withUnsafeBytes { buf in
-            guard let ptr = buf.baseAddress else { return nil }
-            return try? JSONSerialization.jsonObject(with: Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: ptr), count: buf.count, deallocator: .none))
-        }
-        guard let root = parsed as? [String: Any] else {
+        let initial = try StreamingShardStamp(fd)
+        guard initial.size == fileSize, let data = ModelInspector.headerData(fd: fd, fileSize: fileSize),
+              let root = decodeHeader(data) else {
             throw .weightsCorrupted(path: path, reason: "malformed safetensors JSON header")
         }
-        return root
+        let payloadStart = Int64(8 + data.count)
+        let contents = try parseEntries(
+            root: root, payloadStart: payloadStart, payloadBytes: fileSize - payloadStart, shardID: shardID, path: path
+        )
+        guard try StreamingShardStamp(fd) == initial else {
+            throw .weightsCorrupted(path: path, reason: "shard changed while reading its header")
+        }
+        return contents
     }
 
-    private static func validateJSONNesting(_ bytes: UnsafeRawBufferPointer) -> Bool {
-        var (depth, inString, escaped) = (0, false, false)
-        for byte in bytes {
-            if inString {
-                if escaped { escaped = false }
-                else if byte == 0x5C { escaped = true }
-                else if byte == 0x22 { inString = false }
-            } else if byte == 0x22 {
-                inString = true
-            } else if byte == 0x7B || byte == 0x5B {
-                depth += 1
-                if depth > maxJSONDepth { return false }
-            } else if byte == 0x7D || byte == 0x5D {
-                depth -= 1
-                if depth < 0 { return false }
-            }
-        }
-        return !inString && depth == 0
+    static func decodeHeader(_ data: Data) -> [String: Any]? {
+        guard StreamingShardStamp.validMetadata(data, depthLimit: maxJSONDepth) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     }
 
     private static func parseEntries(
@@ -299,7 +270,7 @@ private enum SafetensorsHeaderReader {
         return shape
     }
 
-    private static func exactNonNegativeInt64(_ raw: Any) -> Int64? {
+    static func exactNonNegativeInt64(_ raw: Any) -> Int64? {
         guard let num = raw as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID(), let val = raw as? Int64, val >= 0 else { return nil }
         return val
     }

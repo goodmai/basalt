@@ -51,6 +51,18 @@
 
 **Five things in one repo:** a local inference server speaking OpenAI/Anthropic/MCP, universal any-to-any quantization & LoRA/PV-MACaQ training, declarative multi-model `basalt compose`, a live **Model X-Ray (Glass-Box)** (`xray` / `glassbox`) microscope, and a native macOS 27 Liquid Glass app.
 
+### Find the right documentation
+
+[Agent index](llms.txt) · [Web reference](https://bas-alt.vercel.app/llms-full.txt) · [Local MCP configuration](https://bas-alt.vercel.app/.well-known/mcp.json)
+
+| I want to | Start here |
+| --- | --- |
+| Run a local model on Apple Silicon | [Install](docs/install.md) and [choose a checkpoint](docs/models.md) from [Hugging Face](https://huggingface.co/goodmai) or [ModelScope](https://www.modelscope.ai/models/goodmai/Basalt) |
+| Connect an application or coding agent | [REST API](docs/rest-api.md) for OpenAI and Anthropic clients, [integrations](docs/integrations.md) for MCP over standard input and output |
+| Run more than one model | [Compose configuration](docs/compose.md) and [CLI commands](docs/commands.md) |
+
+Use the [v0.23.0 documentation](https://github.com/goodmai/basalt/tree/v0.23.0/docs) for the published binaries. These pages follow `main` and also cover later additions such as [Sculta](docs/examples/sculta/README.md).
+
 ### What's new in v0.23.0 ([changelog](CHANGELOG.md))
 
 - **Complete `86/86` Offline Audit Suite (`--audit`), Multi-Game Solvers (`#1365`) & 6-Axis Math Apparatus (`#1310`).** Finished all 18 waves (`86/86` methods) of offline safety, alignment, safeguard, interpretability, readout, and deception audits (`64/64 PASS` on Release CLI `--audit` fixtures, `AuditAll86MethodsContractTests`, `docs/compose.md`), shipped `Fairy-Stockfish`, `CrazyAra`, `Polygames`, and `Ludii`/`PlayStrategy` multi-game cores plus `AlphaEvolve` bilinear matmul/schedule mutator and `LeanKernelProofCertificate` math cores (`#1620`), and added four workspace modes across `BasaltMac` and offline `/admin` (`#1604`).

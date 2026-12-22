@@ -239,6 +239,7 @@ struct HNetInferenceTests {
             Swift.max(acc, abs(pair.0 - pair.1))
         }
         #expect(maxDiff < 1e-4)
+        #expect(argMax(uncached, axis: -1).asArray(Int32.self) == argMax(streamed, axis: -1).asArray(Int32.self))
         #expect(cache.hnetCache?.offset == tokenIDs.count)
     }
 
@@ -349,5 +350,60 @@ struct HNetInferenceTests {
         #expect(sanitized["stages.0.encoder.layers.0.ssm.conv_weight"]?.shape == [4, 16])
         #expect(sanitized["stages.0.routing_module.q_proj_layer.weight"]?.shape == [16, 16])
         #expect(sanitized.count == 2)
+    }
+}
+
+extension HNetInferenceTests {
+    @Test("Dechunk EMA advances only at boundaries in prefill and cached steps", arguments: [1, 2])
+    func dechunkEMAAtBoundaries(stages: Int) throws {
+        let model: HNetModel
+        if stages == 1 {
+            model = try #require(TinyModel.make(.hnet) as? HNetModel)
+        } else {
+            model = try HNetModel(Self.makeTinyConfig(stages: stages))
+        }
+        try #require(model.stageModules.count == stages)
+        let expected: [Float] = [0, 3, 3, 7.9995]
+        for stage in model.stageModules {
+            let full = dechunk(stage, [0, 4, 99, 8], probabilities: [1, 0.75, 0.25, 1])
+            let error = MLX.abs(full.output - MLXArray(expected).reshaped(1, 4, 1)).max()
+            #expect(error.item(Float.self) < 1e-5)
+            let prefix = dechunk(stage, [0, 4], probabilities: [1, 0.75])
+            let held = dechunk(stage, [99], probabilities: [0.25], state: prefix.nextState)
+            let ema = try #require(held.nextState.emaState)
+            let selected = try #require(held.nextState.selectedOutput)
+            #expect(MLX.abs(held.output - Float(3)).max().item(Float.self) == 0)
+            #expect(MLX.abs(ema - Float(3)).max().item(Float.self) == 0)
+            #expect(MLX.abs(selected - Float(4)).max().item(Float.self) == 0)
+            let next = dechunk(stage, [8], probabilities: [1], state: held.nextState)
+            #expect(MLX.abs(next.output - expected[3]).max().item(Float.self) < 1e-5)
+        }
+    }
+
+    private func dechunk(
+        _ stage: HNetStageModule,
+        _ values: [Float],
+        probabilities: [Float],
+        state: HNetDeChunkState = .init()
+    ) -> HNetDeChunkResult {
+        let shape = [1, values.count, stage.outerDim]
+        let hidden = broadcast(MLXArray(values).reshaped(1, values.count, 1), to: shape)
+        let p = MLXArray(probabilities).reshaped(1, values.count)
+        let mask = p .>= Float(0.5)
+        let routing = HNetRoutingOutput(
+            boundaryProbabilities: p,
+            hardMask: mask,
+            lastKey: MLXArray.zeros([1, 1, stage.outerDim]),
+            ratioLoss: MLXArray(Float(0)),
+            boundaryFraction: mask.asType(.float32).mean()
+        )
+        let chunked = stage.chunkLayer(hidden, routing: routing)
+        return stage.dechunk(
+            chunkOutputs: chunked.selectedHidden,
+            chunked: chunked,
+            routing: routing,
+            residual: MLXArray.zeros(shape),
+            state: state
+        )
     }
 }

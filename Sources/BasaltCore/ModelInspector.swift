@@ -41,7 +41,9 @@ public actor ModelInspector {
         await inspect(modelIdOrPath: modelIdOrPath, quant: quant, verifyingWith: nil)
     }
 
-    package func inspect(modelIdOrPath: String, quant: String? = nil, verifyingWith hub: HuggingFaceHub?) async -> Report {
+    package func inspect(
+        modelIdOrPath: String, quant: String? = nil, verifyingWith hub: HuggingFaceHub?, allowNanoExperts: Bool = false
+    ) async -> Report {
         let (dirURL, resolvedId) = resolveModelDirectory(modelIdOrPath: modelIdOrPath, quant: quant)
         guard let dirURL, FileManager.default.fileExists(atPath: dirURL.path) else {
             return Report(missingDirectory: dirURL?.path ?? modelIdOrPath, modelId: resolvedId)
@@ -51,9 +53,30 @@ public actor ModelInspector {
         var files: [HubFileVerdict]?
         if let hub { files = await HubSnapshot(directory: dirURL).verify(hub: hub) }
         scan.errors += (files ?? []).filter { $0.verified == .mismatch }.map { "Digest mismatch: \($0.name)" }
-        var report = Report(modelId: resolvedId, path: dirURL.path, scan: scan, config: ModelCache.inspectConfig(at: dirURL))
+        let config = ModelCache.inspectConfig(at: dirURL)
+        let expertOnly = allowNanoExperts && config == nil && Self.verifiedNanoExperts(at: dirURL, scan: scan)
+        var report = Report(modelId: resolvedId, path: dirURL.path, scan: scan, config: config, nanoExperts: expertOnly)
         report.files = files
         return report
+    }
+
+    private static func verifiedNanoExperts(at directory: URL, scan: ShardScan) -> Bool {
+        guard scan.errors.isEmpty, !scan.shards.isEmpty,
+              PosixIO.lstat(path: directory.appending(component: "params.json").path) != nil else { return false }
+        let otherConfigs = ["config.json", "transformer/config.json", "unet/config.json", "model_index.json", "model_config.yaml"]
+        for file in otherConfigs {
+            let absent = directory.appending(path: file).path.withCString { path in
+                var info = Darwin.stat()
+                return Darwin.lstat(path, &info) != 0 && errno == ENOENT
+            }
+            guard absent else { return false }
+        }
+        guard let inventory = try? StreamingShardStamp.scan(directory: directory),
+              inventory.topology.config == nil,
+              inventory.topology.totalFileBytes == scan.totalSizeBytes,
+              Set(inventory.topology.shardNames) == Set(scan.shards.map(\.name)),
+              (try? NemoChonkExpertLayout.inspect(inventory.topology)) == .mxFP4 else { return false }
+        return true
     }
 
     private func scanWeights(in dirURL: URL) -> ShardScan {

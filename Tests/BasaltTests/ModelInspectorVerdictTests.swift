@@ -175,3 +175,54 @@ struct ModelInspectorVerdictTests {
         #expect(report.groupSize == 16)
     }
 }
+
+extension ModelInspectorVerdictTests {
+    @Test func invalidQTIPWidth() {
+        for bpw in [Double(Int.max), 1e100, -1.0, 0.0, 0.5, .nan, .infinity] {
+            let config = ["qtip_quantization": ["bpw": bpw]]
+            let report = verdict(Self.quantLayer("a", bits: 4), config)
+            #expect(!report.intact)
+            #expect(report.detectedBitWidth == 0)
+            #expect(!report.errors.isEmpty)
+        }
+    }
+
+    @Test func sizeOverflowDoesNotWrap() {
+        var scan = ModelInspector.ShardScan()
+        scan.totalSizeBytes = Int64.max
+        scan.record("overflow.npz", .present(sizeBytes: 1, header: nil))
+        #expect(scan.totalSizeBytes == Int64.max)
+        #expect(scan.shards.first?.valid == false)
+        #expect(scan.errors.count == 1)
+    }
+
+    @Test(arguments: [
+        #""shape":[true],"data_offsets":[0,1]"#,
+        #""shape":[1],"data_offsets":[false,true]"#,
+        #""shape":[-1],"data_offsets":[0,1]"#,
+        #""shape":[1],"data_offsets":[0,0],"d\u0061ta_offsets":[0,1]"#,
+    ])
+    func ambiguousHeaders(_ fields: String) {
+        let header = Data(#"{"w":{"dtype":"U8",\#(fields)}}"#.utf8)
+        let parsed = ModelInspector.parseSafetensorsHeader(header, fileSize: Int64(9 + header.count))
+        #expect(throws: ModelInspector.ShardProblem.self) { try parsed.get() }
+    }
+
+    @Test(arguments: [(Int.max, 1, 64), (2, Int.max, 64), (2, 2, Int.max), (-1, 1, 64), (2, 1, 0)])
+    func invalidPackingGeometry(packed: Int, groups: Int, size: Int) {
+        let tensors = [
+            "a.weight": Tensor(dtype: "U32", shape: [1, packed], end: 0),
+            "a.scales": Tensor(dtype: "BF16", shape: [1, groups], end: 0),
+        ]
+        let report = verdict(tensors, ["quantization": ["group_size": size]])
+        #expect(!report.intact)
+        #expect(report.detectedBitWidth == 0)
+        #expect(!report.errors.isEmpty)
+    }
+
+    private func verdict(_ tensors: [String: Tensor], _ config: [String: Any]) -> ModelInspector.Report {
+        var scan = ModelInspector.ShardScan()
+        scan.record("m.safetensors", .present(sizeBytes: 4096, header: .success(Self.header(tensors))))
+        return ModelInspector.Report(modelId: "m", path: "/m", scan: scan, config: config)
+    }
+}

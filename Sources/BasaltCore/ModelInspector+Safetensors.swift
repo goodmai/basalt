@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 extension ModelInspector {
@@ -19,38 +20,58 @@ extension ModelInspector {
     }
 
     package static func readSafetensors(at url: URL, fileSize: Int64) -> Result<SafetensorsHeader, ShardProblem> {
-        guard fileSize >= 8, let handle = try? FileHandle(forReadingFrom: url) else {
-            return .failure(.init(message: "Unreadable safetensors file"))
-        }
-        defer { try? handle.close() }
-
-        guard let lenData = try? handle.read(upToCount: 8),
-              let headerLen = safetensorsHeaderLength(lenData, fileSize: fileSize),
-              let headerData = try? handle.read(upToCount: headerLen),
-              headerData.count == headerLen else {
+        guard fileSize >= 8, let opened = try? TopologyFileGuard.openRegularFileNoFollow(
+            at: url, under: nil, allowMissing: false
+        ) else { return .failure(.init(message: "Unreadable safetensors file")) }
+        defer { _ = Darwin.close(opened.fd) }
+        guard opened.fileSize == fileSize, let initial = try? StreamingShardStamp(opened.fd),
+              initial.size == fileSize, let header = headerData(fd: opened.fd, fileSize: fileSize) else {
             return .failure(.malformedHeader)
         }
-        return parseSafetensorsHeader(headerData, fileSize: fileSize)
+        let parsed = parseSafetensorsHeader(header, fileSize: fileSize)
+        guard (try? StreamingShardStamp(opened.fd)) == initial else { return .failure(.malformedHeader) }
+        return parsed
+    }
+
+    static func headerData(fd: Int32, fileSize: Int64) -> Data? {
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        guard let prefix = try? handle.read(upToCount: 8),
+              let length = safetensorsHeaderLength(prefix, fileSize: fileSize),
+              let data = try? handle.read(upToCount: length), data.count == length else { return nil }
+        return data
     }
 
     package static func safetensorsHeaderLength(_ prefix: Data, fileSize: Int64) -> Int? {
         guard prefix.count == 8, fileSize >= 8 else { return nil }
-        let headerLen = RawSpan(elements: Array(prefix).span).load(fromByteOffset: 0, as: UInt64.self).littleEndian
-        guard headerLen > 0, headerLen <= 100_000_000, headerLen <= UInt64(fileSize - 8) else { return nil }
+        let headerLen = prefix.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self).littleEndian }
+        guard headerLen > 0, headerLen <= UInt64(TensorTopologyScanner.maxHeaderBytes),
+              headerLen <= UInt64(fileSize - 8) else { return nil }
         return Int(headerLen)
     }
 
+    private static func nonnegativeIntegers(_ raw: Any?) -> [Int]? {
+        guard let values = raw as? [Any] else { return nil }
+        var result: [Int] = []
+        result.reserveCapacity(values.count)
+        for value in values {
+            guard let n = SafetensorsHeaderReader.exactNonNegativeInt64(value), let integer = Int(exactly: n) else { return nil }
+            result.append(integer)
+        }
+        return result
+    }
+
     package static func parseSafetensorsHeader(_ headerData: Data, fileSize: Int64) -> Result<SafetensorsHeader, ShardProblem> {
-        guard let json = try? JSONSerialization.jsonObject(with: headerData) as? [String: Any] else {
+        guard fileSize >= 8, headerData.count <= TensorTopologyScanner.maxHeaderBytes,
+              let json = SafetensorsHeaderReader.decodeHeader(headerData) else {
             return .failure(.malformedHeader)
         }
 
         var tensors: [String: Tensor] = [:]
         var spans: [(name: String, begin: Int, end: Int)] = []
         for (name, value) in json where name != "__metadata__" {
-            guard let t = value as? [String: Any], let dtype = t["dtype"] as? String,
-                  let shape = t["shape"] as? [Int], let offsets = t["data_offsets"] as? [Int],
-                  offsets.count == 2, 0 <= offsets[0], offsets[0] <= offsets[1] else {
+            guard !name.isEmpty, let t = value as? [String: Any], let dtype = t["dtype"] as? String, !dtype.isEmpty,
+                  let shape = nonnegativeIntegers(t["shape"]), let offsets = nonnegativeIntegers(t["data_offsets"]),
+                  offsets.count == 2, offsets[0] <= offsets[1] else {
                 return .failure(.init(message: "Malformed tensor entry '\(name)' in safetensors header"))
             }
             tensors[name] = Tensor(dtype: dtype, shape: shape, end: offsets[1])

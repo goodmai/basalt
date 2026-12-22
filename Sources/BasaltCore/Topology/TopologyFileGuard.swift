@@ -105,10 +105,13 @@ enum TopologyFileGuard {
         guard fileSize >= 0, fileSize <= Int64(maxBytes) else {
             throw .modelConfigurationInvalid(path: path, reason: "file exceeds \(maxBytes) byte limit")
         }
-        do {
-            return try FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: maxBytes + 1) ?? Data()
-        } catch {
-            throw .modelConfigurationInvalid(path: path, reason: "cannot read file: \(error.localizedDescription)")
+        let initial = try StreamingShardStamp(fd)
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        let bytes = fileSize == 0 ? Data() : (try? file.read(upToCount: Int(fileSize)))
+        guard initial.size == fileSize, let data = bytes,
+              data.count == fileSize, try StreamingShardStamp(fd) == initial else {
+            throw .modelConfigurationInvalid(path: path, reason: "incomplete or changing metadata file")
         }
+        return data
     }
 }

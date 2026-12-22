@@ -61,7 +61,7 @@ package enum NemoChonkExpertLayout: String, Sendable {
         let url = root.appending(component: "params.json")
         guard let data = try TopologyFileGuard.readChildFileNoFollow(
             at: url, under: root, maxBytes: TensorTopologyScanner.maxConfigBytes, allowMissing: false
-        ), OrderedJSON.parse(data) != nil,
+        ), StreamingShardStamp.validMetadata(data),
            let config = try? JSONDecoder().decode([String: TopologyConfigValue].self, from: data) else {
             throw .modelConfigurationInvalid(path: url.path, reason: "Invalid NemoChonk Nano parameters")
         }

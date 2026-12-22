@@ -120,3 +120,19 @@ struct PromptCacheDiskCoreTests {
         #expect(!Selection.supersedes(long, Self.entry(Array(0 ..< 99) + Array(500 ..< 565))))
     }
 }
+
+extension PromptCacheDiskCoreTests {
+    @Test func cacheAdmissionRejectsLinksAndDirectories() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appending(component: UUID().uuidString)
+        try manager.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? manager.removeItem(at: root) }
+        let regular = root.appending(component: "data")
+        try Data([1]).write(to: regular)
+        let link = root.appending(component: "cache.safetensors")
+        try manager.createSymbolicLink(at: link, withDestinationURL: regular)
+        #expect(PromptCacheDiskStore.isReadable(regular))
+        #expect(!PromptCacheDiskStore.isReadable(root))
+        #expect(!PromptCacheDiskStore.isReadable(link))
+    }
+}
