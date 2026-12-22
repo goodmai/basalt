@@ -100,7 +100,7 @@ extension ModelFitAnalyzer {
                 }
                 ssdResidentBytes += span
             } else if isStackedExpertKey(key) {
-                guard let span = stackedTensorBytes(key: key, value: value, headerLength: headerLength, fileSize: fileSize) else {
+                guard let span = stackedTensorBytes(key: key, entries: entries, headerLength: headerLength, fileSize: fileSize) else {
                     return nil
                 }
                 expertBytes += span.bytes

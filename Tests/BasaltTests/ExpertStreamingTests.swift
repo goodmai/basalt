@@ -10,6 +10,18 @@ import MLXLMCommon
 
 @Suite("Expert slot table and the Streaming fit tier behind --experimental-expert-streaming (#225)")
 struct ExpertLRUTests {
+    @Test("Reject invalid MACaQ scale tables before using masked expert indices")
+    func rejectShortPreScaleTables() throws {
+        for shape in [[], [128], [127, 2688], [128, 2687], [128, 1, 2688]] {
+            #expect(throws: BasaltError.self) {
+                try ExpertPlan.validatePreScale(shape, width: 2688, experts: 128)
+            }
+        }
+        for shape in [[2688], [128, 2688], [129, 2688]] {
+            try ExpertPlan.validatePreScale(shape, width: 2688, experts: 128)
+        }
+    }
+
     @Test("A repeat is a hit, a new expert a miss into a free slot, then the least recently used slot is reused; the experts of the current call keep their slots")
     func leastRecentlyUsedSlotGoesFirst() throws {
         var table = ExpertSlotTable(slots: 3)

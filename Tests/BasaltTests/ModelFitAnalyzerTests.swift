@@ -20,6 +20,66 @@ struct ModelFitAnalyzerTests {
         #expect(ModelFitAnalyzer.fitScore(ramRatio: 3.0) == 0.0)
     }
 
+    @Test(
+        "MACaQ pre-scale residency follows the loader byte limit and the expert count",
+        arguments: [
+            (1856, 2, 128, true), (2688, 2, 128, true), (4096, 2, 128, true), (4097, 2, 128, false),
+            (2048, 4, 128, true), (2049, 4, 128, false), (4097, 2, 127, true), (4097, 2, 129, true),
+        ]
+    )
+    func expertPreScaleBytes(columns: Int, itemBytes: Int, rows: Int, resident: Bool) throws {
+        let span = rows * columns * itemBytes
+        let prefix = "backbone.layers.1.mixer.switch_mlp.fc1."
+        let table: [String: Any] = [
+            "shape": [rows, columns], "data_offsets": [0, span], "dtype": itemBytes == 4 ? "F32" : "BF16",
+        ]
+        let weight: [String: Any] = ["shape": [128, 1, 1], "data_offsets": [span, span + 512], "dtype": "U32"]
+        let counts = try #require(ModelFitAnalyzer.partitionHeaderEntries(
+            [prefix + "pre_scale": table, prefix + "weight": weight], headerLength: 256, fileSize: Int64(776 + span)))
+        #expect(counts.expertBytes == (resident ? 0 : Int64(span)) + 512)
+        #expect(counts.weightCount == 1)
+    }
+
+    @Test("Shared, unpaired and NVFP4 scale tables stay resident while per-expert levels stream")
+    func residentScaleTables() throws {
+        let prefix = "model.layers.0.mixer.switch_mlp.fc1."
+        let span = 128 * 4097 * 2
+        let entries: [String: Any] = [
+            prefix + "pre_scale": ["shape": [128, 4097], "data_offsets": [0, span]],
+            prefix + "levels": ["shape": [128, 4], "data_offsets": [span, span + 1024]],
+            "other.switch_mlp.fc2.pre_scale": ["shape": [4097], "data_offsets": [span + 1024, span + 9218]],
+            "nv.switch_mlp.fc2.global_scale": ["shape": [128], "data_offsets": [span + 9218, span + 9730]],
+        ]
+        let counts = try #require(ModelFitAnalyzer.partitionHeaderEntries(
+            entries, headerLength: 512, fileSize: Int64(520 + span + 9730)))
+        #expect(counts.expertBytes == 1024)
+        #expect(counts.weightCount == 0)
+    }
+
+    @Test("Resident NVFP4 scalar and one-element scales are excluded from streamed storage", arguments: [[], [1]])
+    func unfusedGlobalScale(shape: [Int]) throws {
+        let scale = ["shape": shape, "data_offsets": [0, 4]]
+        let counts = try #require(ModelFitAnalyzer.partitionHeaderEntries(
+            ["layer.experts.1.up_proj.global_scale": scale], headerLength: 128, fileSize: 140))
+        #expect(counts.expertBytes == 0)
+    }
+
+    @Test("Invalid scale dimensions fail header classification")
+    func malformedScaleHeaders() {
+        for (key, shape) in [
+            ("layer.switch_mlp.fc1.pre_scale", [128, 0]),
+            ("layer.switch_mlp.fc1.global_scale", [128, 1]),
+            ("layer.switch_mlp.fc2.global_scale", [128, -1]),
+            ("layer.experts.0.up_proj.global_scale", [2]),
+        ] {
+            let scale = ["shape": shape, "data_offsets": [0, 512]]
+            let result = ModelFitAnalyzer.partitionHeaderEntries([key: scale], headerLength: 128, fileSize: 648)
+            #expect(result == nil)
+        }
+        #expect(ExpertStreaming.keepsPreScaleResident(bytesPerExpert: 8192))
+        #expect(!ExpertStreaming.keepsPreScaleResident(bytesPerExpert: 8193))
+    }
+
     @Test("Weights in MiB from decimal billions with 15% overhead")
     func weightMB() {
         #expect(abs(ModelFitAnalyzer.weightMB(parametersBillions: 7.0, bits: 4) - 3838.539) < 0.001)

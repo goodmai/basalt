@@ -222,16 +222,24 @@ extension ModelFitAnalyzer {
     }
 
     static func stackedTensorBytes(
-        key: String, value: Any, headerLength: Int, fileSize: Int64
+        key: String, entries: [String: Any], headerLength: Int, fileSize: Int64
     ) -> (bytes: Int64, isWeight: Bool)? {
         let payloadLimit = fileSize - 8 - Int64(headerLength)
-        guard let parsed = stackedTensorSpanAndShape(value: value, payloadLimit: payloadLimit) else { return nil }
+        guard let value = entries[key],
+              let parsed = stackedTensorSpanAndShape(value: value, payloadLimit: payloadLimit) else { return nil }
         if isDenseOrStackedFeedForwardKey(key) && parsed.shape.count <= 2 {
             return (0, false)
         }
         if key.hasSuffix(".weight") || isBareStackedExpertKey(key) {
             guard parsed.shape.count == 3, parsed.shape[0] > 1, parsed.spanBytes % parsed.shape[0] == 0 else { return nil }
             return (Int64(parsed.spanBytes), true)
+        }
+        if key.hasSuffix(".pre_scale") {
+            let weightKey = String(key.dropLast("pre_scale".count)) + "weight"
+            guard let weight = entries[weightKey] as? [String: Any],
+                  let shape = weight["shape"] as? [Int], shape.count == 3,
+                  canStreamPreScale(parsed, experts: shape[0]) else { return (0, false) }
+            return (Int64(parsed.spanBytes), false)
         }
         return auxiliaryStackedBytes(key: key, shape: parsed.shape, spanBytes: parsed.spanBytes)
     }
@@ -268,6 +276,7 @@ extension ModelFitAnalyzer {
         value: Any, payloadLimit: Int64
     ) -> (spanBytes: Int, shape: [Int])? {
         guard let entry = value as? [String: Any], let shape = entry["shape"] as? [Int],
+              shape.allSatisfy({ $0 > 0 }),
               let offsets = entry["data_offsets"] as? [Int], offsets.count == 2,
               0 <= offsets[0], offsets[0] < offsets[1], Int64(offsets[1]) <= payloadLimit else {
             return nil
@@ -275,14 +284,25 @@ extension ModelFitAnalyzer {
         return (offsets[1] - offsets[0], shape)
     }
 
+    private static func canStreamPreScale(_ table: (spanBytes: Int, shape: [Int]), experts: Int) -> Bool {
+        guard experts > 1, table.shape.count == 2, table.shape[0] == experts, table.spanBytes.isMultiple(of: experts) else {
+            return false
+        }
+        return !ExpertStreaming.keepsPreScaleResident(bytesPerExpert: table.spanBytes / experts)
+    }
+
     private static func auxiliaryStackedBytes(
         key: String, shape: [Int], spanBytes: Int
     ) -> (bytes: Int64, isWeight: Bool)? {
         if [".scales", ".biases", ".bias", ".global_scale", "_proj_scale"].contains(where: key.hasSuffix) {
             guard !shape.isEmpty, shape[0] > 1, spanBytes % shape[0] == 0 else { return nil }
+            if key.hasSuffix(".global_scale") {
+                guard shape.count == 1 else { return nil }
+                return (0, false)
+            }
             return (Int64(spanBytes), false)
         }
-        let expectedRank = key.hasSuffix(".codebook") ? 3 : ([".pre_scale", ".levels"].contains(where: key.hasSuffix) ? 2 : 0)
+        let expectedRank = key.hasSuffix(".codebook") ? 3 : (key.hasSuffix(".levels") ? 2 : 0)
         guard expectedRank > 0, shape.count == expectedRank, shape[0] > 1, spanBytes % shape[0] == 0 else {
             return (0, false)
         }
@@ -363,6 +383,7 @@ extension ModelFitAnalyzer {
     ) -> (bytes: Int64, isWeight: Bool)? {
         let payloadLimit = fileSize - 8 - Int64(headerLength)
         guard let entry = value as? [String: Any], let shape = entry["shape"] as? [Int],
+              shape.allSatisfy({ $0 > 0 }),
               let offsets = entry["data_offsets"] as? [Int], offsets.count == 2,
               0 <= offsets[0], offsets[0] < offsets[1], Int64(offsets[1]) <= payloadLimit else {
             return nil
@@ -373,8 +394,8 @@ extension ModelFitAnalyzer {
             return (spanBytes, true)
         }
         if key.hasSuffix(".global_scale") {
-            guard shape.count <= 1 else { return nil }
-            return (spanBytes, false)
+            guard shape.isEmpty || shape == [1] else { return nil }
+            return (0, false)
         }
         if key.hasSuffix(".scales") || key.hasSuffix(".biases") || key.hasSuffix(".bias") {
             guard !shape.isEmpty else { return nil }

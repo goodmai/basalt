@@ -231,6 +231,13 @@ extension ExpertPlan {
         layout: inout ExpertLayout,
         context: MACaQTensorContext
     ) throws(BasaltError) {
+        if let scale = context.sanitized["\(path).pre_scale"] {
+            let width = layout.dimensions.input
+            guard width == macaq.preScale.shape.last else {
+                throw .inferenceError("expert streaming: \(path) packed input width differs from the model")
+            }
+            try Self.validatePreScale(scale.shape, width: width, experts: experts)
+        }
         let pre = try resolveMACaQTensor(path: path, suffix: "pre_scale", perExpertRank: 2, experts: experts, context: context)
         let lv = try resolveMACaQTensor(path: path, suffix: "levels", perExpertRank: 2, experts: experts, context: context)
         let cb = try resolveMACaQTensor(path: path, suffix: "codebook", perExpertRank: 3, experts: experts, context: context)
@@ -245,7 +252,11 @@ extension ExpertPlan {
         }
     }
 
-    private static let maxResidentPreScaleBytes = 8_192
+    static func validatePreScale(_ shape: [Int], width: Int, experts: Int) throws(BasaltError) {
+        guard shape.last == width, shape.count == 1 || (shape.count == 2 && shape[0] >= experts) else {
+            throw .inferenceError("expert streaming: pre_scale has shape \(shape), expected width \(width) and a shared vector or at least \(experts) rows")
+        }
+    }
 
     private mutating func resolveMACaQTensor(
         path: String,
@@ -267,7 +278,7 @@ extension ExpertPlan {
                 throw .inferenceError("expert streaming: \(source.key) does not hold \(array.nbytes) bytes for \(experts) experts")
             }
             let perExpertBytes = array.nbytes / experts
-            if suffix == "pre_scale", perExpertBytes <= Self.maxResidentPreScaleBytes {
+            if suffix == "pre_scale", ExpertStreaming.keepsPreScaleResident(bytesPerExpert: perExpertBytes) {
                 eval(array)
                 return (nil, array)
             }

@@ -45,6 +45,10 @@ public struct ExpertStreaming: Sendable, Equatable {
         return false
     }
 
+    package static func keepsPreScaleResident(bytesPerExpert: Int) -> Bool {
+        bytesPerExpert <= 8_192
+    }
+
     public static let defaultStreamingScratchBytes = ByteCount(3 * (1 << 28))
 
     public static func derivedScratchBytes(

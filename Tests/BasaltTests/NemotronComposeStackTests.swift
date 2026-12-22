@@ -43,7 +43,7 @@ struct NemotronComposeStackTests {
 
     @Test("16 and 24 GB use Nano instead of promising co-residency beyond the working set")
     func smallTiersUseNano() throws {
-        let minimumGB = Double(6_417_117_184 + 17_284_492_160 + 472_875_776) / 1e9
+        let minimumGB = Double(6_417_117_184 + 17_284_503_936 + 472_875_776) / 1e9
         #expect(minimumGB > ComposeMemoryTier.gb24.workingSetGB)
         for (tier, router, expected) in [
             (ComposeMemoryTier.gb16, ComposeProfileCatalog.nemotronDecision3Bit, 10.7),
@@ -69,10 +69,10 @@ struct NemotronComposeStackTests {
         for (tier, decision, responder, draft) in [
             (ComposeMemoryTier.gb16, 6_417_224_320, 2_237_078_664, 0),
             (.gb24, 7_262_377_320, 2_237_078_664, 0),
-            (.gb36, 6_417_224_320, 17_284_492_160, 472_895_296),
-            (.gb48, 7_262_377_320, 20_956_343_168, 675_893_056),
-            (.gb64, 7_262_377_320, 20_956_343_168, 675_893_056),
-            (.gb96, 16_979_143_792, 20_956_343_168, 675_893_056),
+            (.gb36, 6_417_224_320, 17_284_566_392, 472_895_296),
+            (.gb48, 7_262_377_320, 20_956_417_400, 675_893_056),
+            (.gb64, 7_262_377_320, 20_956_417_400, 675_893_056),
+            (.gb96, 16_979_143_792, 20_956_417_400, 675_893_056),
             (.gb128, 16_979_143_792, 63_156_689_416, 1_056_256_072),
             (.gb192, 16_979_143_792, 63_156_689_416, 1_056_256_072),
             (.gb256, 16_979_143_792, 63_156_689_416, 1_056_256_072),
