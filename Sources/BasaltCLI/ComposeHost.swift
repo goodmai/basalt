@@ -241,8 +241,9 @@ extension ComposeHost {
             await events.emit("applied", diff.lines.joined(separator: "\n"))
             return diff
         } catch {
-            if case .serverBusy = error {} else { await events.emit("refused", "\(error)") }
-            throw error
+            let typed = error as? BasaltError ?? .invalidRequestStructure(details: "compose apply: \(error.localizedDescription)")
+            if case .serverBusy = typed {} else { await events.emit("refused", "\(typed)") }
+            throw typed
         }
     }
 
