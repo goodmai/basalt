@@ -2,9 +2,39 @@ import Foundation
 import MLX
 import MLXLMCommon
 import MLXNN
+import Synchronization
 import Testing
 @testable import BasaltCore
 @testable import BasaltInference
+
+private final class CancelTaskBox: Sendable {
+    let task = Mutex<Task<Void, Never>?>(nil)
+}
+
+private struct ProducerCancelIterator: TokenIteratorProtocol {
+    var base: NemotronMTPSpeculativeIterator
+    let taskBox: CancelTaskBox
+    let triggerCount: Int
+
+    var maxTokens: Int? { base.maxTokens }
+    var tokenCount: Int { base.tokenCount }
+    var promptPrefillTime: TimeInterval { base.promptPrefillTime }
+    var state: LMOutput.State? { base.state }
+    var evaluatedModel: (any LanguageModel)? { base.evaluatedModel }
+    var speculativeDecodingTelemetry: SpeculativeDecodingTelemetry? { base.speculativeDecodingTelemetry }
+
+    mutating func discardGeneratedToken() {
+        base.discardGeneratedToken()
+    }
+
+    mutating func next() -> Int? {
+        if base.tokenCount >= triggerCount, let task = taskBox.task.withLock({ $0 }) {
+            task.cancel()
+            return nil
+        }
+        return base.next()
+    }
+}
 
 private final class OracleGreedyDrafter: Module, MTPDrafterModel {
     let tokens: [Int32]
@@ -100,12 +130,15 @@ extension NemotronMTPSpeculativeIteratorTests {
             parameters: GenerateParameters(maxTokens: maxTokens, temperature: 0),
             options: NemotronMTPOptions(blockSize: 4)
         )
+        let taskBox = CancelTaskBox()
+        let wrapped = ProducerCancelIterator(base: iterator, taskBox: taskBox, triggerCount: 2)
         let (stream, task) = generateTask(
             promptTokenCount: prompt.count,
             modelConfiguration: ModelConfiguration(id: "nemotron-cancel"),
             tokenizer: ByteTokenizer(),
-            iterator: iterator
+            iterator: wrapped
         )
+        taskBox.task.withLock { $0 = task }
         var emitted = ""
         var completion: GenerateCompletionInfo?
         for await event in stream {
@@ -119,6 +152,7 @@ extension NemotronMTPSpeculativeIteratorTests {
         }
         await task.value
         let info = try #require(completion)
+        #expect(info.stopReason == .cancelled)
         let count = info.generationTokenCount
         #expect(count >= 2 && count <= maxTokens)
         #expect(emitted == ByteTokenizer().decode(tokenIds: Array(full.prefix(count)), skipSpecialTokens: false))
@@ -126,6 +160,7 @@ extension NemotronMTPSpeculativeIteratorTests {
         let refCount = try #require(cache.first).offset - prompt.count
         #expect(refCount == count || refCount == count - 1)
         #expect(cache.allSatisfy { $0.offset == prompt.count + refCount })
+        try #require(full.indices.contains(refCount))
         let refCache = try model.newCache(parameters: nil)
         let refInput = prompt + full.prefix(refCount).map(Int32.init)
         eval(model(MLXArray(refInput).reshaped(1, refInput.count), cache: refCache))
