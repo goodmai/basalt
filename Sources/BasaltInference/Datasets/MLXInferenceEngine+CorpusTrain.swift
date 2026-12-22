@@ -317,6 +317,7 @@ extension CorpusAdapterRunner {
                 try MLXInferenceEngine.checkpoint(state, next, to: loopContext.directory)
             }
             progress = next
+            try await steps.report(progress)
         }
         return (stability, qkClipCurve)
     }

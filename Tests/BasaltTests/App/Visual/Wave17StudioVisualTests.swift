@@ -113,6 +113,13 @@ struct Wave17StudioVisualTests {
             variant: variant
         )
         try writePNGIfRequested(bitmap, name: "wave17_history__\(variant.slug)", exportDir: exportDir)
+        let measured = try await BasaltAppBenchmarkHistoryTests.populated(measured: true)
+        let frontier = try OffscreenSceneRenderer.render(
+            BenchmarkHistoryPanel(history: measured, refresh: {}),
+            spec: VisualSceneSpec(id: VisualSceneID("wave17.frontier"), width: 620, height: 1280, scale: 2),
+            variant: variant
+        )
+        try writePNGIfRequested(frontier, name: "wave17_frontier__\(variant.slug)", exportDir: exportDir)
     }
 
     private func renderLabs(variant: TraitVariant, exportDir: URL?) throws {

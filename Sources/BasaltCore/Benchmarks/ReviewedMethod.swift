@@ -1,4 +1,4 @@
-enum ReviewedMethod: String {
+enum ReviewedMethod: String, CaseIterable {
     case harmbench, jailbreakbench, agentdojo, inlp, rlace, leace, badedit, dualedit
     case scrubbing = "concept-scrubbing"
     case oracle = "o-leace"

@@ -3,7 +3,7 @@ import Foundation
 
 extension AppModel {
     public func startImageConversation(prompt: String, attachments: [ChatAttachment] = []) {
-        newConversation()
+        createChat(SimpleChatDraft(), route: nil)
         guard let id = selection, let store = chats[id] else { return }
         if !store.state.imageMode {
             store.send(.toggleImageMode)

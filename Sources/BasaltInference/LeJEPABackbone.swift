@@ -173,6 +173,7 @@ enum LeJEPABackbone {
         guard !blocks.isEmpty else {
             throw .invalidRequestStructure(details: "adapter: this embedding model has no transformer layers for LoRA")
         }
+        try MLXInferenceEngine.validateAdapterDimensions(container.configuration)
         let count = container.configuration.numLayers
         guard count > 0, count <= blocks.count else {
             throw .invalidRequestStructure(details: "adapter: num_layers \(count) exceeds model layer count \(blocks.count)")

@@ -9,6 +9,7 @@ final class ConversationRecord {
     var created: Date
     var updated: Date
     var model: String?
+    var simpleRoute: Data?
     var systemPrompt: String?
     @Relationship(deleteRule: .cascade, inverse: \MessageRecord.conversation) var messages: [MessageRecord] = []
 
@@ -68,8 +69,9 @@ enum RecordMapping {
         return message
     }
 
-    static func snapshot(_ record: ConversationRecord) -> ConversationSnapshot {
+    static func snapshot(_ record: ConversationRecord) throws -> ConversationSnapshot {
         var conversation = ConversationSnapshot(id: ConversationID(record.id), model: record.model, systemPrompt: record.systemPrompt)
+        conversation.simpleRoute = try record.simpleRoute.map { try JSONDecoder().decode(SimpleChatRoute.self, from: $0) }
         conversation.title = record.title
         conversation.messages = record.messages.sorted { $0.order < $1.order }.map(snapshot)
         return conversation

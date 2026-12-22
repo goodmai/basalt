@@ -345,7 +345,7 @@ struct AppImageCanvasVisualShowcaseTests {
         daylightPath: String,
         duskPath: String
     ) throws -> (ChatStore, MessageID) {
-        model.newConversation()
+        model.newConversation(mode: .advanced)
         let chatID = try #require(model.selection)
         let store = try #require(model.chats[chatID])
         let (q1, a1, r1, a2, r2) = (

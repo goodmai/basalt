@@ -209,11 +209,13 @@ public enum ChatReducer {
         if let imageEffects = sendImageIfRequested(&state, message: message, reply: reply, run: run) {
             return imageEffects
         }
+        guard state.allowSimpleAttachments() else { return [] }
         let text = state.draft.trimmingCharacters(in: .whitespacesAndNewlines)
         let attached = state.attachments.map { MessagePart.attachment(AttachmentPart(name: $0.name, kind: $0.kind, filePath: $0.sourcePath)) }
         state.conversation.messages.append(MessageSnapshot(id: message, role: .user, parts: (text.isEmpty ? [] : [.text(text)]) + attached))
         if state.conversation.title.isEmpty { state.conversation.title = String((text.isEmpty ? state.attachments.map(\.name).joined(separator: ", ") : text).prefix(titleLength)) }
-        let call = PipelineCall(attachments: state.attachments, task: text.isEmpty ? "Summarize the attached files." : text)
+        let task = text.isEmpty ? "Summarize the attached files." : text
+        let call = PipelineCall(attachments: state.attachments, task: task, simpleRoute: state.conversation.simpleRoute)
         (state.draft, state.attachments, state.beforeFilePath) = ("", [], nil)
         let effects = begin(&state, reply: reply, run: run, attachments: call.attachments)
         if state.conversation.messages.last?.receipt?.sculta == true { return effects }

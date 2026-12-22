@@ -9,11 +9,15 @@ package struct RESTServer: Sendable {
 
     let orchestrator: any ModelOrchestrating
     let config: ServerConfig
+    let listener: RESTListenerPort
+    var webAdminState = WebAdminStateActor()
+    var studioHost: (any StudioTrainingHost)?
     let embeddings: (any EmbeddingEngine)?
     private(set) var decisions: (any DecisionEngine)?
     private(set) var pipeline = PipelineStages()
     private(set) var pipelines: PipelineRegistry?
     private(set) var compose: ComposeControl?
+    private(set) var composeBlockAccess: ComposeBlockAccess?
     private(set) var speechSynthesizer: (any SpeechSynthesizer)?
     private(set) var duplexSpeechProvider: (any DuplexSpeechProvider)?
     private(set) var imageSynthesizer: (any ImageSynthesizer)?
@@ -23,6 +27,7 @@ package struct RESTServer: Sendable {
     private(set) var videoStoreDirectory: URL?
     private(set) var modelHub = ModelHubOperations.live()
     var containerOps = ContainerOperations.live()
+    var simpleRoot = FileManager.default.homeDirectoryForCurrentUser.appending(component: ".basalt")
     private(set) var hitlApprovals = HITLApprovalActor()
     private(set) var hitlClock: @Sendable () -> Double = { Date().timeIntervalSince1970 }
     private(set) var researchTools = false
@@ -50,6 +55,8 @@ package struct RESTServer: Sendable {
     ) {
         self.orchestrator = orchestrator
         self.config = config
+        self.listener = RESTListenerPort(config.restPort)
+        self.studioHost = orchestrator as? any StudioTrainingHost
         self.embeddings = embeddings
         self.decisions = nil
         self.shutdownDeadline = shutdownDeadline
@@ -87,6 +94,12 @@ package struct RESTServer: Sendable {
         return server
     }
 
+    package func withComposeBlockAccess(_ access: ComposeBlockAccess) -> RESTServer {
+        var server = self
+        server.composeBlockAccess = access
+        return server
+    }
+
     package func withHITLApprovals(
         _ actor: HITLApprovalActor,
         clock: @escaping @Sendable () -> Double = { Date().timeIntervalSince1970 }
@@ -107,14 +120,19 @@ package struct RESTServer: Sendable {
             router: router,
             server: BasaltHTTPServer.http1(),
             configuration: ApplicationConfiguration(address: .hostname(config.host, port: config.restPort)),
-            onServerRunning: { [onReady] channel in
-                if let port = channel.localAddress?.port { onReady?(port) }
+            onServerRunning: { [onReady, listener] channel in
+                if let port = channel.localAddress?.port {
+                    listener.assign(port)
+                    onReady?(port)
+                }
             },
             logger: logger
         )
 
         logStartup()
-        let drain = GenerationDrainService(orchestrator: orchestrator, deadline: shutdownDeadline)
+        let drain = GenerationDrainService(
+            orchestrator: orchestrator, deadline: shutdownDeadline, studio: webAdminState.studioJobs
+        )
         let group = ServiceGroup(configuration: ServiceGroupConfiguration(
             services: [
                 ServiceGroupConfiguration.ServiceConfiguration(service: app),
@@ -178,7 +196,7 @@ extension RESTServer {
             readModel: readModel)
         addGenerationRoutes(to: router.group("/v1"), defaultId: defaultId, registry: registry, readModel: readModel)
         addDocumentationRoutes(to: router)
-        addWebAdminRoutes(to: router, readModel: readModel, adminLibrary: adminLibrary)
+        addWebAdminRoutes(to: router, readModel: readModel, state: webAdminState, adminLibrary: adminLibrary)
         addToolMediaRoutes(to: router, cache: toolMediaCache)
         addTelemetryV1Route(to: router.group("/v1"), buffer: telemetryV1Buffer)
         return router
@@ -186,7 +204,7 @@ extension RESTServer {
 
     private func addMiddleware(to router: Router<BasicRequestContext>) {
         router.add(middleware: LogRequestsMiddleware(.info))
-        router.add(middleware: RequestGuardMiddleware(bindHost: config.host, bindPort: config.restPort, allowedOrigins: config.allowedOrigins))
+        router.add(middleware: RequestGuardMiddleware(bindHost: config.host, listener: listener, allowedOrigins: config.allowedOrigins))
         let hasAuth = self.hasAuth
         if hasAuth {
             router.add(middleware: APIKeyAuthenticator(

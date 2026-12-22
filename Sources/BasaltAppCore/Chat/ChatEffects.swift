@@ -137,7 +137,7 @@ extension ChatEffects {
                 throw .refused(status: 400, message: "Attachment could not be read: \(item.name)")
             }
         }
-        return PipelineCall(attachments: resolved, task: call.task)
+        return PipelineCall(attachments: resolved, task: call.task, simpleRoute: call.simpleRoute)
     }
 
     @concurrent

@@ -28,8 +28,9 @@ extension WebAdminController {
         } catch {
             return ProviderErrorResponse.response(for: error, path: "/admin/api/benchmarks/run")
         }
+        let response = try Self.jsonResponse(.ok, report, cacheControl: "no-store")
         await state.recordBenchmark(report)
-        return try Self.jsonResponse(.ok, report, cacheControl: "no-store")
+        return response
     }
 
     private struct BenchmarkAccumulator {
@@ -40,6 +41,7 @@ extension WebAdminController {
         var ttftSeconds = 0.0
         var cacheHits = 0
         var passedCount = 0
+        var scores = BenchmarkScoring()
         var admission: BenchmarkAdmission?
         var measuredCache = true
 
@@ -74,9 +76,14 @@ extension WebAdminController {
 
         for iter in 0 ..< iterations {
             for item in prompts {
-                let genReq = GenerationRequest(prompt: item.prompt, maxTokens: maxTokens, temperature: 0.0, topP: 1.0)
-                    .withOrigin(RequestOrigin(source: "benchmark", endpoint: "/admin/api/benchmarks/run", stream: false))
+                var genReq = GenerationRequest(prompt: item.prompt, maxTokens: maxTokens, temperature: 0.0, topP: 1.0)
+                    .withOrigin(BenchmarkScoring.origin).withAdapter(req.adapter)
+                if item.answer != nil {
+                    genReq.isServiceRequest = true
+                    genReq.enableThinking = false
+                }
                 let res = try await orchestrator.generate(request: genReq, modelId: req.model)
+                if let answer = item.answer { acc.scores.record(answer, response: res) }
                 acc.add(name: "\(item.name)#\(iter + 1)", response: res)
                 _ = await state.recordUsage(WebAdminUsageEvent(
                     timestamp: clock().timeIntervalSince1970,
@@ -88,9 +95,16 @@ extension WebAdminController {
             }
         }
         var report = Self.buildReport(id: runId, suite: req.suite, model: acc.admission?.model ?? "local", acc: acc, now: clock())
+        if req.suite == .accuracy {
+            report.measurement = try BenchmarkEvidence(
+                acc.scores, completionTokens: acc.completionTokens, admission: acc.admission,
+                device: hardwareProbe().benchmarkDevice,
+                isolated: orchestrator.gate.maxConcurrent == 1
+            )
+        }
         report.execution = BenchmarkExecution(
             requestedModel: req.model, contextLength: req.contextLength ?? 4096, iterations: iterations,
-            admission: acc.admission, measuredCache: acc.measuredCache
+            admission: acc.admission, measuredCache: acc.measuredCache, measurement: report.measurement
         )
         return report
     }
@@ -121,22 +135,19 @@ extension WebAdminController {
         )
     }
 
-    private static func bundledPrompts(for suite: WebAdminBenchmarkSuite, contextLength: Int) -> [(name: String, prompt: String)] {
+    private static func bundledPrompts(for suite: WebAdminBenchmarkSuite, contextLength: Int) -> [(name: String, prompt: String, answer: String?)] {
         switch suite {
         case .throughput:
             return [
-                ("pp_tg_cold", "Summarize unified memory bandwidth on Apple Silicon in two sentences."),
-                ("pp_tg_prefix", "Summarize unified memory bandwidth on Apple Silicon in two sentences. Include GiB units."),
+                ("pp_tg_cold", "Summarize unified memory bandwidth on Apple Silicon in two sentences.", nil),
+                ("pp_tg_prefix", "Summarize unified memory bandwidth on Apple Silicon in two sentences. Include GiB units.", nil),
             ]
         case .longContext:
             let repeatCount = min(64, max(4, contextLength / 256))
             let block = String(repeating: "Basalt KV cache benchmark segment. ", count: repeatCount)
-            return [("long_ctx_\(contextLength)", block + "State the key metric name.")]
+            return [("long_ctx_\(contextLength)", block + "State the key metric name.", nil)]
         case .accuracy:
-            return [
-                ("arith_check", "Compute 17 * 23 and return only the integer."),
-                ("logic_check", "If all metals conduct electricity and copper is a metal, does copper conduct electricity?"),
-            ]
+            return BenchmarkScoring.prompts
         }
     }
 }

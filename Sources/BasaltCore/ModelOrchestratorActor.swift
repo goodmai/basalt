@@ -42,8 +42,9 @@ public actor ModelOrchestratorActor<Engine: InferenceEngine>: ModelOrchestrating
     private var kv: KVPlanner { state.kv }
 
     func markTraining(_ running: Bool) throws(BasaltError) {
+        guard running || state.studio == nil else { return }
         guard !running || !state.training else { throw .invalidRequestStructure(details: "a distillation is already running on this server; wait for it to finish or cancel it before starting another") }
-        state = .reduce(state, running ? .trainingStarted : .trainingEnded)
+        state = .reduce(state, running ? .trainingStarted(nil) : .trainingEnded)
     }
 
     public var currentModelId: String { state.modelId }

@@ -289,6 +289,7 @@ enum TensorPacker {
 extension MLXInferenceEngine {
     public func pack(_ request: PackRequest) async throws(BasaltError) -> PackReport {
         guard let container else { throw .inferenceHardwareFailure(reason: "MLX engine not initialized — call load() first") }
+        try checkAdapter(nil)
         let owner = String(request.tensor.dropLast(".weight".count)) + "."
         guard !modelFacts.deltas.keys.contains(where: { $0 == request.tensor || $0.hasPrefix(owner) }) else {
             throw .invalidRequestStructure(details: "tensor_pack: \(request.tensor) or its layer already carries an active delta or pack; undo it first")

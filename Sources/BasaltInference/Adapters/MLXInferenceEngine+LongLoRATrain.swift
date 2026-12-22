@@ -19,6 +19,12 @@ public struct LongLoRACorpusRequest: Sendable {
     public var resume: Bool = false
     public var output: String?
 
+    var schedule: LongLoRATrainSchedule {
+        LongLoRATrainSchedule(
+            learningRate: learningRate, steps: iterations, batchSize: batchSize,
+            optimizerOptions: optimizerOptions, checkpointEvery: checkpointEvery, resume: resume)
+    }
+
     var fineTuneType: LoRAConfiguration.FineTuneType { useDoRA ? .dora : .lora }
 
     public init(corpus: CorpusSourceSpec, longLoRA: LongLoRAConfig = LongLoRAConfig()) {
@@ -38,7 +44,7 @@ public struct LongLoRACorpusReport: Sendable, Equatable {
 
 extension MLXInferenceEngine {
     public func trainLongLoRA(_ request: LongLoRACorpusRequest) async throws(BasaltError) -> LongLoRACorpusReport {
-        guard let container else { throw .modelNotLoaded }
+        let stamp = try trainingBase()
         try request.corpus.validate(prefix: "longlora")
         try request.longLoRA.validate(prefix: "longlora")
         guard Self.trainingRanks.contains(request.rank) else {
@@ -55,7 +61,7 @@ extension MLXInferenceEngine {
         }
         try request.optimizerOptions.validateAdapterCompatible(prefix: "longlora")
         let hints = modelFacts.coDesignHints
-        try await Self.labRun(container, "longlora support check") { context in
+        try await trainingRun(stamp, "longlora support check") { context in
             guard CoDesignModelGraph(context.model, hints: hints) != nil else {
                 throw BasaltError.invalidRequestStructure(details: "longlora: --longlora-group-size requires dense attention layers and refuses this model architecture")
             }
@@ -66,33 +72,56 @@ extension MLXInferenceEngine {
             home: FileManager.default.homeDirectoryForCurrentUser,
             environment: ProcessInfo.processInfo.environment
         )
+        try validateTrainingBase(stamp)
         let parsed = try NemotronRowMapper.parseJSONLines(fetched.jsonl)
         let split = try NemotronRowMapper.prepare(rows: parsed, spec: request.corpus, heldOutFraction: 0.1)
         let directory = try resolveLongLoRAOutput(request.output, resume: request.resume)
         let checkpointDir = (request.checkpointEvery > 0 || request.resume) ? directory.appending(component: "checkpoint") : nil
         let markers = profile.thinkingMarkers
-        return try await Self.labRun(container, "longlora train") { [request, split, markers, directory, hints, checkpointDir] context in
+        return try await trainingRun(stamp, "longlora train") { [request, split, markers, directory, hints, checkpointDir] context in
             let sequences = try Self.prepareLongLoRASequences(
                 rows: split.train, maxSeqLen: request.maxSeqLen,
                 includeReasoning: request.corpus.includeReasoning, markers: markers, context: context)
-            let config = try Self.attachLoRA(to: context.model, rank: request.rank, fineTuneType: request.fineTuneType)
-            defer { Self.detachLoRA(from: context.model) }
-            let schedule = LongLoRATrainSchedule(
-                learningRate: request.learningRate, steps: request.iterations, batchSize: request.batchSize,
-                optimizerOptions: request.optimizerOptions, checkpointEvery: request.checkpointEvery, resume: request.resume)
-            let outcome = try LongLoRATrainer.train(
-                model: context.model, sequences: sequences, config: request.longLoRA,
-                schedule: schedule, hints: hints, checkpointDirectory: checkpointDir)
-            try Self.saveLongLoRAAdapter(config, model: context.model, to: directory)
-            return LongLoRACorpusReport(
-                losses: outcome.losses,
-                keptRows: sequences.count,
-                normParamsUnfrozen: outcome.normParamsUnfrozen,
-                embeddingParamsUnfrozen: outcome.embeddingParamsUnfrozen,
-                loraParams: outcome.loraParams,
-                adapterDirectory: directory.path
-            )
+            return try Self.withResidentLongLoRA(
+                on: context.model, rank: request.rank, type: request.fineTuneType, config: request.longLoRA
+            ) { config in
+                let outcome = try LongLoRATrainer.train(
+                    model: context.model, sequences: sequences, config: request.longLoRA,
+                    schedule: request.schedule, hints: hints, checkpointDirectory: checkpointDir)
+                try Task.checkCancellation()
+                try Self.saveLongLoRAAdapter(config, model: context.model, to: directory)
+                return LongLoRACorpusReport(
+                    losses: outcome.losses,
+                    keptRows: sequences.count,
+                    normParamsUnfrozen: outcome.normParamsUnfrozen,
+                    embeddingParamsUnfrozen: outcome.embeddingParamsUnfrozen,
+                    loraParams: outcome.loraParams,
+                    adapterDirectory: directory.path
+                )
+            }
         }
+    }
+
+    static func withResidentLongLoRA<R>(
+        on model: Module, rank: Int, type: LoRAConfiguration.FineTuneType, config: LongLoRAConfig,
+        _ body: (LoRAConfiguration) throws -> R
+    ) throws -> R {
+        let adapter = try attachLoRA(to: model, rank: rank, fineTuneType: type)
+        let wasTraining = model.training
+        defer {
+            if model.training != wasTraining { model.train(wasTraining) }
+            detachLoRA(from: model)
+        }
+        _ = LongLoRATrainer.configureTrainableParameters(in: model, config: config)
+        let saved = model.trainableParameters().flattened().compactMap { key, tensor in
+            isLongLoRAParameter(key) ? nil : (key, stopGradient(tensor))
+        }
+        eval(saved.map(\.1))
+        defer {
+            if !saved.isEmpty { model.update(parameters: .unflattened(saved)) }
+        }
+        try Task.checkCancellation()
+        return try body(adapter)
     }
 
     private func resolveLongLoRAOutput(_ output: String?, resume: Bool) throws(BasaltError) -> URL {
@@ -130,17 +159,18 @@ extension MLXInferenceEngine {
         return encoded
     }
 
+    private static func isLongLoRAParameter(_ name: String) -> Bool {
+        name.hasSuffix(".lora_a") || name.hasSuffix(".lora_b") || name.hasSuffix(".m")
+    }
+
     package static func saveLongLoRAAdapter(_ configuration: LoRAConfiguration, model: Module, to directory: URL) throws {
         try withTaskCancellationShield {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try JSONEncoder().encode(configuration).write(to: directory.appending(component: "adapter_config.json"))
             let allTrainable = model.trainableParameters().flattened()
-            let isLoRAParam: (String) -> Bool = {
-                $0.hasSuffix(".lora_a") || $0.hasSuffix(".lora_b") || $0.hasSuffix(".m")
-            }
-            let loraOnly = Dictionary(uniqueKeysWithValues: allTrainable.filter { isLoRAParam($0.0) })
+            let loraOnly = Dictionary(uniqueKeysWithValues: allTrainable.filter { isLongLoRAParameter($0.0) })
             try MLX.save(arrays: loraOnly, url: directory.appending(component: "adapters.safetensors"))
-            let extra = Dictionary(uniqueKeysWithValues: allTrainable.filter { !isLoRAParam($0.0) })
+            let extra = Dictionary(uniqueKeysWithValues: allTrainable.filter { !isLongLoRAParameter($0.0) })
             if !extra.isEmpty {
                 try MLX.save(arrays: extra, url: directory.appending(component: LongLoRAAdapterContainer.extraWeightsFile))
             }

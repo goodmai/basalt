@@ -42,7 +42,7 @@ struct AppIntentActionsTests {
         let model = try AppModel(launch: HelperLaunch(executable: URL(fileURLWithPath: "/usr/bin/false"), arguments: []), model: "org/model", storeURL: nil,
                                  drafts: DraftStore(load: { _ in "" }, save: { _, _ in }))
         let file = try #require(ChatAttachment(name: "bill.pdf", data: Data([1])))
-        model.startConversation(text: "What is the total?", attachments: [file])
+        model.startConversation(text: "What is the total?", attachments: [file], mode: .advanced)
         let id = try #require(model.selection)
         let store = try #require(model.chats[id])
         await store.settle()

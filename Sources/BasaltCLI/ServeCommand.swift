@@ -195,7 +195,8 @@ struct ServeCommand: AsyncParsableCommand {
     static let defaultModel = "AutisticAF/Huihui-Qwen3.8-27B-abliterated-mlx-4Bit"
 
     mutating func run() async throws {
-        let spec = try prepareCompose()
+        let document = try prepareResolvedCompose()
+        let spec = document?.spec
         try validateRingAttention()
         if wiredLimit { MLXInferenceEngine.renewsResidency() }
         experimental.applyKernelEnvironment()
@@ -231,10 +232,17 @@ struct ServeCommand: AsyncParsableCommand {
         try await prepareWSC(for: engine, modelPath: resolvedPath)
         let orchestrator = try await makeOrchestrator(
             engine: engine, maxTokens: config.maxTokens, telemetry: telemetry, composeMonitor: spec?.reasoningMonitor)
-        if let spec, !mcp { return try await runComposed(spec, ComposeBoot(config: config, engine: engine, orchestrator: orchestrator, chatPath: resolvedPath)) }
+        if let spec, !mcp {
+            return try await runComposed(spec, ComposeBoot(
+                config: config, engine: engine, orchestrator: orchestrator, chatPath: resolvedPath, presetRevision: document?.revision
+            ))
+        }
         try await runDirect(
             spec,
-            DirectServeBoot(config: config, engine: engine, orchestrator: orchestrator, resolvedPath: resolvedPath, port: network.port)
+            DirectServeBoot(
+                config: config, engine: engine, orchestrator: orchestrator, resolvedPath: resolvedPath,
+                port: network.port, presetRevision: document?.revision
+            )
         )
     }
 }

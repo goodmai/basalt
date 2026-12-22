@@ -20,10 +20,12 @@ actor ConversationRepository {
         let kept = Set(conversation.messages.map(\.id.raw))
         guard kept.count == conversation.messages.count else { throw SaveError.duplicateMessage }
         let encoded = try conversation.messages.map(RecordMapping.EncodedMessage.init)
+        let simpleRoute = try conversation.simpleRoute.map { try JSONEncoder().encode($0) }
         let previous = try fetch(conversation.id)
         let existing = Dictionary((previous?.messages ?? []).map { ($0.id, $0) }) { first, _ in first }
         try checkOwnership(kept.subtracting(existing.keys))
         let record = previous ?? insert(conversation.id, now)
+        record.simpleRoute = simpleRoute
         (record.title, record.model, record.systemPrompt, record.updated) = (conversation.title, conversation.model, conversation.systemPrompt, now)
         for stale in record.messages where !kept.contains(stale.id) { modelContext.delete(stale) }
         for (order, message) in encoded.enumerated() {

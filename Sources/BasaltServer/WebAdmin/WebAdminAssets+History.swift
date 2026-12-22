@@ -23,6 +23,7 @@ extension WebAdminAssets {
 #history-comparison td { text-align: right; white-space: nowrap; }
 #history-comparison th:not(:first-child) { text-align: right; }
 #history-comparison table { margin-bottom: 8px; }
+#history-comparison li { overflow-wrap: anywhere; margin-block: 0.6em; }
 @container (max-width: 460px) {
   #history-comparison :is(th, td) { padding-inline: 4px; }
   #history-comparison th[abbr] span { display: none; }
@@ -30,6 +31,9 @@ extension WebAdminAssets {
 }
 """#
 
+}
+
+extension WebAdminAssets {
     static let historyJS = #"""
   let historyVersion = 0;
   let historyData = null;
@@ -75,7 +79,8 @@ extension WebAdminAssets {
       return;
     }
     if (pair.reason) out.textContent = historyText(pair.reason);
-    if (!pair.metrics.length) return;
+    if (pair.reason === "invalid") return;
+    if (!Array.isArray(pair.metrics) || !pair.metrics.length) { renderFrontier(out, pair.frontier); return; }
     const table = document.createElement("table");
     table.className = "bench-table";
     const header = table.createTHead().insertRow();
@@ -106,6 +111,43 @@ extension WebAdminAssets {
       }
     }
     out.append(table, document.createTextNode(historyText("points")));
+    renderFrontier(out, pair.frontier);
+  }
+
+  function renderFrontier(out, points) {
+    if (!Array.isArray(points) || !points.length) return;
+    const label = key => historyText("frontier." + key);
+    const locale = document.documentElement.lang;
+    const names = ids => Array.isArray(ids) ? ids.filter(id => typeof id === "string" && id.trim()).join(", ") : "";
+    const list = document.createElement("ul");
+    for (const point of points) {
+      if (typeof point?.id !== "string" || !point.id) continue;
+      const row = document.createElement("li");
+      const data = historyData.runs.find(run => run.id === point.id)?.measurement;
+      const model = data?.checkpoint;
+      const correct = data?.correct;
+      const total = data?.total;
+      const mark = Number.isFinite(point.quality) && Number.isSafeInteger(correct) && correct >= 0
+        && Number.isSafeInteger(total) && total > 0 && correct <= total
+        && point.quality === correct / total ? correct + "/" + total : "—";
+      const rate = point.tokens_per_second;
+      const bytes = point.peak_bytes;
+      const dominated = names(point.dominated_by);
+      const tied = names(point.tied_with);
+      const status = point.status !== "dominated" ? label(point.status)
+        : dominated ? label("dominated") + " " + dominated : label("incomplete");
+      const fields = [point.id, model?.parent && model.model_revision && (model.parent + "@" + model.model_revision),
+        model?.variant, data?.adapter, label("quality") + " " + mark,
+        label("rate") + " " + (Number.isFinite(rate) && rate >= 0 ? rate.toLocaleString(locale, {maximumSignificantDigits: 5}) : "—"),
+        label("peak") + " " + (Number.isSafeInteger(bytes) && bytes > 0 ? bytes.toLocaleString(locale) : "—"),
+        status, point.reason && label(point.reason), tied && (label("tied") + " " + tied)];
+      row.textContent = fields.filter(value => typeof value === "string" && value).join(" · ");
+      list.append(row);
+    }
+    if (!list.children.length) return;
+    const heading = document.createElement("h4");
+    heading.textContent = label("title");
+    out.append(heading, list);
   }
 
   async function refreshHistory() {
@@ -145,6 +187,24 @@ extension WebAdminAssets {
 
 extension WebAdminI18n {
     static let historyKeys: [String] = [
+        "history.frontier.title",
+        "history.frontier.quality",
+        "history.frontier.rate",
+        "history.frontier.peak",
+        "history.frontier.frontier",
+        "history.frontier.dominated",
+        "history.frontier.tied",
+        "history.frontier.unpaired",
+        "history.frontier.incomplete",
+        "history.frontier.incompatible",
+        "history.frontier.score",
+        "history.frontier.timing",
+        "history.frontier.identity",
+        "history.frontier.memory",
+        "history.frontier.device",
+        "history.frontier.reference",
+        "history.frontier.revision",
+        "history.frontier.workload",
         "history.title",
         "history.refresh",
         "history.access",
@@ -173,6 +233,24 @@ extension WebAdminI18n {
     ]
 
     static let historyEnglish: [String: String] = [
+        "history.frontier.title": "Measured runs compared with the baseline",
+        "history.frontier.quality": "Exact answers",
+        "history.frontier.rate": "Output over actual elapsed time (tok/s)",
+        "history.frontier.peak": "Sampled MLX peak (bytes)",
+        "history.frontier.frontier": "On the Pareto frontier",
+        "history.frontier.dominated": "Dominated by",
+        "history.frontier.tied": "Tied with",
+        "history.frontier.unpaired": "No comparable peer",
+        "history.frontier.incomplete": "Incomplete measurement",
+        "history.frontier.incompatible": "Incompatible run",
+        "history.frontier.score": "Missing or invalid score",
+        "history.frontier.timing": "Invalid duration or unknown measurement window",
+        "history.frontier.identity": "Checkpoint or execution unconfirmed",
+        "history.frontier.memory": "No isolated memory measurement",
+        "history.frontier.device": "Device unknown or different",
+        "history.frontier.reference": "Incomplete baseline",
+        "history.frontier.revision": "Different parent or model revision",
+        "history.frontier.workload": "Different workload, scorer, cache or parameters",
         "history.title": "Benchmark History",
         "history.refresh": "Refresh",
         "history.access": "Admin access required",
@@ -191,7 +269,7 @@ extension WebAdminI18n {
         "history.model": "Model",
         "history.rates": "Input rate uses time to first token. Output rate includes that wait.",
         "history.change": "Change",
-        "history.points": "Input rate uses time to first token. Output rate includes that wait. Changes in percentages use percentage points.",
+        "history.points": "Input uses time to first token. Output includes this wait and uses at least 1 ms per response, rounded to 0.01 tok/s. Percentage changes use percentage points.",
         "history.prefill": "Input (tok/s)",
         "history.decode": "Output (tok/s)",
         "history.latency": "First token (ms)",
@@ -201,6 +279,24 @@ extension WebAdminI18n {
     ]
 
     static let historyRussian: [String: String] = [
+        "history.frontier.title": "Замеры относительно базового запуска",
+        "history.frontier.quality": "Точные ответы",
+        "history.frontier.rate": "Вывод по фактическому времени (ток/с)",
+        "history.frontier.peak": "Выборочный пик MLX (байт)",
+        "history.frontier.frontier": "На границе Парето",
+        "history.frontier.dominated": "Уступает",
+        "history.frontier.tied": "Равные показатели",
+        "history.frontier.unpaired": "Нет сравнимого запуска",
+        "history.frontier.incomplete": "Неполный замер",
+        "history.frontier.incompatible": "Несовместимый запуск",
+        "history.frontier.score": "Оценка отсутствует или некорректна",
+        "history.frontier.timing": "Некорректная длительность или неизвестное окно замера",
+        "history.frontier.identity": "Чекпойнт или параметры запуска не подтверждены",
+        "history.frontier.memory": "Нет отдельного замера памяти",
+        "history.frontier.device": "Устройство неизвестно или отличается",
+        "history.frontier.reference": "Базовый замер неполный",
+        "history.frontier.revision": "Другая базовая модель или ревизия",
+        "history.frontier.workload": "Отличается задание, оценка, кеш или параметры",
         "history.title": "История замеров",
         "history.refresh": "Обновить",
         "history.access": "Нужен доступ администратора",
@@ -219,7 +315,7 @@ extension WebAdminI18n {
         "history.model": "Модель",
         "history.rates": "Скорость ввода рассчитана по времени до первого токена, вывода — по полному времени запроса.",
         "history.change": "Изменение",
-        "history.points": "Скорость ввода рассчитана по времени до первого токена, вывода — по полному времени запроса. Разница долей указана в процентных пунктах.",
+        "history.points": "Ввод рассчитан по времени до первого токена. Вывод включает это ожидание, учитывает минимум 1 мс на ответ и округляется до 0,01 ток/с. Изменения долей указаны в процентных пунктах.",
         "history.prefill": "Ввод (ток/с)",
         "history.decode": "Вывод (ток/с)",
         "history.latency": "Первый токен (мс)",

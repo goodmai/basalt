@@ -17,17 +17,8 @@ extension WebAdminController {
         let warnings: [String]
     }
 
-    struct ComposeBlockCompilePayload: Codable, Sendable {
-        let name: String
-        let graph: ComposeBlockGraph
-        let distillation: DistillationStudioConfig?
-    }
-
-    struct ComposeBlockCompileResponse: Codable, Sendable {
-        let yaml: String
-        let topologicalOrder: [String]
-        let warnings: [String]
-    }
+    typealias ComposeBlockCompilePayload = ComposeBlockAPI.Blocks
+    typealias ComposeBlockCompileResponse = ComposeBlockAPI.Compilation
 
     struct LabsCampaignSummary: Codable, Sendable {
         let id: String
@@ -92,46 +83,6 @@ extension WebAdminController {
             )
         } catch {
             return ProviderErrorResponse.response(status: .badRequest, message: "Studio validation failed.", path: path)
-        }
-    }
-
-    @Sendable
-    func compileComposeBlocks(request: Request, context: BasicRequestContext) async throws -> Response {
-        let path = "/admin/api/compose/blocks/compile"
-        let data: Data
-        do {
-            data = try await Self.collectJSONBody(request)
-        } catch let failure as WebAdminBodyFailure {
-            return failure.response(path: path)
-        }
-        guard Self.validateStrictJSONObjectKeys(data, allowed: ["name", "graph", "distillation"]) != nil else {
-            return ProviderErrorResponse.response(
-                status: .badRequest,
-                message: "Unknown or invalid keys in compose blocks payload.",
-                path: path
-            )
-        }
-        guard let payload = try? JSONDecoder().decode(ComposeBlockCompilePayload.self, from: data) else {
-            return ProviderErrorResponse.response(status: .badRequest, message: "Invalid compose blocks payload.", path: path)
-        }
-        do {
-            try payload.distillation?.validate()
-            let ordered = try payload.graph.topologicalOrder().map(\.id)
-            let yaml = try payload.graph.compileComposeV3YAML(name: payload.name, distillation: payload.distillation)
-            let warnings = payload.graph.validate().warnings.map { "\($0)" }
-            return try Self.jsonResponse(.ok, ComposeBlockCompileResponse(yaml: yaml, topologicalOrder: ordered, warnings: warnings), cacheControl: "no-store")
-        } catch let error as ComposeBlockCompileError {
-            return try Self.validationErrorResponse(
-                message: "Compose block graph failed compilation.",
-                errors: [WebAdminFieldError(field: "graph", message: "\(error)")]
-            )
-        } catch let error as DistillationStudioValidationError {
-            return try Self.validationErrorResponse(
-                message: "Invalid distillation configuration.",
-                errors: [WebAdminFieldError(field: "distillation", message: "\(error)")]
-            )
-        } catch {
-            return ProviderErrorResponse.response(status: .badRequest, message: "Compose block compile failed.", path: path)
         }
     }
 

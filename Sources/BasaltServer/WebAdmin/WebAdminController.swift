@@ -48,7 +48,6 @@ struct WebAdminController: Sendable {
         api.post("/benchmarks/run", use: runBenchmark)
         api.get("/benchmarks", use: listBenchmarks)
         api.post("/studio/validate", use: validateStudio)
-        api.post("/compose/blocks/compile", use: compileComposeBlocks)
         api.get("/labs/campaigns", use: listLabsCampaigns)
         api.get("/i18n") { _, _ in try Self.jsonResponse(.ok, WebAdminI18n.payload(), cacheControl: "no-store") }
     }
@@ -205,7 +204,7 @@ struct WebAdminController: Sendable {
            let first = query.get("baseline"), let second = query.get("candidate"), first != second,
            let baseline = runs.first(where: { $0.id == first }),
            let candidate = runs.first(where: { $0.id == second }) {
-            comparison = baseline.compare(to: candidate)
+            comparison = baseline.compare(to: candidate, among: runs)
         }
         let result = BenchList(session: session, runs: runs, comparison: comparison)
         return try Self.jsonResponse(.ok, result, cacheControl: "no-store")
@@ -260,15 +259,19 @@ extension WebAdminController {
         )
     }
 
+    static func encodedJSON<T: Encodable>(_ value: T) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        encoder.nonConformingFloatEncodingStrategy = .convertToString(positiveInfinity: "inf", negativeInfinity: "-inf", nan: "nan")
+        return try encoder.encode(value)
+    }
+
     static func jsonResponse<T: Encodable>(
         _ status: HTTPResponse.Status,
         _ value: T,
         cacheControl: String
     ) throws -> Response {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        encoder.nonConformingFloatEncodingStrategy = .convertToString(positiveInfinity: "inf", negativeInfinity: "-inf", nan: "nan")
-        let data = try encoder.encode(value)
+        let data = try encodedJSON(value)
         return Response(
             status: status,
             headers: [.contentType: "application/json; charset=utf-8", .cacheControl: cacheControl],

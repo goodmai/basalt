@@ -31,6 +31,8 @@ package struct PipelineSystem: Sendable {
 
 package actor PipelineRegistry {
     private var systems: [String: PipelineSystem]
+    var simpleSelections = SimpleSelectionBook()
+    private(set) var simpleGeneration = SelectionPermit()
 
     package init(_ systems: [String: PipelineSystem]) { self.systems = systems }
 
@@ -40,5 +42,10 @@ package actor PipelineRegistry {
 
     package func allSystems() -> [String: PipelineSystem] { systems }
 
-    package func replace(_ next: [String: PipelineSystem]) { systems = next }
+    package func replace(_ next: [String: PipelineSystem], preset: ComposeSpec? = nil, revision: String? = nil) {
+        simpleGeneration.revoke()
+        simpleGeneration = SelectionPermit()
+        systems = next
+        simpleSelections.replacePreset(next[ComposeSpec.defaultPipeline] == nil ? nil : preset, revision: revision)
+    }
 }

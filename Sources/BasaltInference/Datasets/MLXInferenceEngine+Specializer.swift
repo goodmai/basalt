@@ -85,14 +85,16 @@ extension MLXInferenceEngine {
         train: [SpecializerRecord],
         validation: [SpecializerRecord],
         systemPromptOverride: String?,
-        lease: StepLease? = nil
+        lease: StepLease? = nil,
+        sampler: @escaping UMAOracleTrainingHook.Sampler = UMAOracleTrainingHook.systemSampler
     ) async throws(BasaltError) -> CorpusTrainReport {
         try Self.validatePreSplitAdmitted(train: train, validation: validation)
         try Self.validateCorpusRequest(request)
         let expectedEpoch = modelEpoch
         var stagedReq = request
         stagedReq.applyOverlay = false
-        let steps = try makeSpecializerAdapterSteps(request: stagedReq, lease: lease)
+        var steps = try makeSpecializerAdapterSteps(request: stagedReq, lease: lease)
+        steps.trainingSampler = sampler
         let trainExamples = train.map { Self.corpusExample(from: $0, systemPromptOverride: systemPromptOverride) }
         let valExamples = validation.map { Self.corpusExample(from: $0, systemPromptOverride: systemPromptOverride) }
         let split = PreparedCorpusSplit(train: trainExamples, heldOut: valExamples, rejected: [:])
@@ -220,7 +222,7 @@ extension MLXInferenceEngine {
         }
     }
 
-    fileprivate static func corpusExample(from rec: SpecializerRecord, systemPromptOverride: String?) -> CorpusExample {
+    static func corpusExample(from rec: SpecializerRecord, systemPromptOverride: String?) -> CorpusExample {
         var messages: [[String: String]] = []
         if let sys = systemPromptOverride ?? rec.systemPrompt, !sys.isEmpty {
             messages.append(["role": "system", "content": sys])

@@ -121,6 +121,7 @@ public struct ConversationSnapshot: Sendable, Equatable, Identifiable {
     public var title = ""
     public var model: String?
     public var systemPrompt: String?
+    package var simpleRoute: SimpleChatRoute?
     public var messages: [MessageSnapshot] = []
 
     public init(id: ConversationID, model: String? = nil, systemPrompt: String? = nil) {
@@ -147,6 +148,7 @@ public struct ChatRequest: Sendable, Equatable, Encodable {
     let includesCurrentTurn: Bool
     package var scultaAttachments: [ChatAttachment] = []
     package var needsScultaImage = false
+    package var simpleRoute: SimpleChatRoute?
 
     enum CodingKeys: String, CodingKey {
         case model, messages, stream
@@ -154,7 +156,8 @@ public struct ChatRequest: Sendable, Equatable, Encodable {
     }
 
     public init(_ conversation: ConversationSnapshot) {
-        model = conversation.model
+        simpleRoute = conversation.simpleRoute
+        model = simpleRoute?.selection.modelID ?? conversation.model
         includesCurrentTurn = conversation.messages.last?.prompt.isEmpty == false
         needsScultaImage = conversation.messages.last?.attachments.isEmpty == false
         let system = conversation.systemPrompt.map { [Message(role: .system, content: $0)] } ?? []

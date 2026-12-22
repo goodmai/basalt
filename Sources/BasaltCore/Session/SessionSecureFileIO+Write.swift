@@ -97,6 +97,17 @@ public extension SessionSecureFileIO {
     }
 }
 
+extension SessionSecureFileIO {
+    package static func writeAtomicFile(
+        directory: borrowing PosixFileDescriptor, leaf: String, data: Data
+    ) throws(SessionFileError) {
+        guard !leaf.contains("/"), isSafeRelativePath(leaf) else { throw .invalidPath(leaf) }
+        let fd = directory.rawValue
+        try ensureNotSymlinkOrDirectory(dirFD: fd, leaf: leaf, relativePath: leaf)
+        try writeTempAndRename(dirFD: fd, leaf: leaf, data: data, permissions: S_IRUSR | S_IWUSR)
+    }
+}
+
 private extension SessionSecureFileIO {
     static func removeContainedFileBody(
         root: URL,

@@ -11,13 +11,17 @@ extension MLXInferenceEngine {
     }
 
     public func generate(request: GenerationRequest) async throws(BasaltError) -> GenerationResponse {
+        let (epoch, fence) = (modelEpoch, modelFacts.cacheFence)
+        var probe = try benchmarkProbe(for: request)
         let stream = try await generateStream(request: request)
+        probe?.sampleActiveMemory()
         var textChunks: [String] = []
         var reasoningChunks: [String] = []
         var toolCalls: [ToolCallOutput] = []
         var finalResponse: GenerationResponse?
 
         for await chunk in stream {
+            probe?.sampleActiveMemory()
             switch chunk {
             case .text(let t):
                 textChunks.append(t)
@@ -37,7 +41,7 @@ extension MLXInferenceEngine {
         guard finalResponse.finishReason != .error else { throw await generationFailureError() }
 
         let fullReasoning = reasoningChunks.joined()
-        return GenerationResponse(
+        var response = GenerationResponse(
             generatedText: textChunks.joined(),
             reasoningText: fullReasoning.isEmpty ? nil : fullReasoning,
             promptTokens: finalResponse.promptTokens,
@@ -63,6 +67,16 @@ extension MLXInferenceEngine {
             .withTokenTelemetry(finalResponse.tokenTelemetry)
             .withServingTiming(prefillSeconds: finalResponse.prefillSeconds, itlSamplesSeconds: finalResponse.itlSamplesSeconds)
             .withReasoningTurn(finalResponse.reasoningTurn)
+        if let probe, modelEpoch == epoch, modelFacts.cacheFence == fence, !modelModified, adapterNamespace == probe.adapter {
+            response.benchmarkProbe = probe
+        }
+        return response
+    }
+}
+
+private extension BenchmarkProbe {
+    mutating func sampleActiveMemory() {
+        peakBytes = max(peakBytes, Memory.activeMemory)
     }
 }
 

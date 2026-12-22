@@ -198,10 +198,10 @@ extension MLXInferenceEngine {
             let tucker3dCodecs = try Self.loadTucker3DCodecs(at: source)
             let resolvedProfile = ModelProfileRegistry.profile(forModelAt: modelPath)
             let facts = ModelFacts(
-                profile: resolvedProfile,
-                samplingDefaults: SamplingDefaults(generationConfig: ModelCache.generationConfig(at: directory)),
+                profile: resolvedProfile, samplingDefaults: SamplingDefaults(generationConfig: ModelCache.generationConfig(at: directory)),
                 controlTokens: ControlTokenGuard(modelDirectory: directory, profileName: resolvedProfile.name, modelType: modelType, modelID: modelPath), specialThinkingClosers: specialClosers,
                 fingerprint: promptCacheDisk == nil ? nil : PromptCacheDiskStore.fingerprint(modelDirectory: source),
+                benchmarkCheckpoint: BenchmarkCheckpoint(snapshot: source.resolvingSymlinksInPath()),
                 description: modelPath, hasMTPDrafter: drafts, mtpDrafterKeepsState: keepsState, expertReserve: await Self.expertReserve(loaded), moESlabShieldBytes: await Self.moESlabShieldBytes(loaded), capabilities: capabilities ?? .conservative,
                 imageToken: Self.imageToken(in: modelConfig),
                 transcribesAudio: transcribes, prefillScratch: prefillScratch(at: directory),

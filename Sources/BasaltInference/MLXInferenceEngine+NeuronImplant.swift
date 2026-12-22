@@ -26,6 +26,7 @@ extension MLXInferenceEngine {
         try Self.validate(commit.gate)
         try spec.validate()
         let key = "swiglu_neuron:layer.\(commit.layer)"
+        try checkAdapter(nil)
         try checkNeuronSlotAvailable(key)
         let epoch = modelEpoch
         record(.learned(epoch) { $0.deltas[key] = AppliedDelta() })

@@ -12,6 +12,7 @@ struct SavedBaseTensor: Sendable {
 
 struct AppliedDelta: Sendable {
     var info: OverlayInfo?
+    var restoring: OverlayID?
     var slice: [Range<Int>] = []
     var original: [Float] = []
     var modules: [String] = []
@@ -45,6 +46,7 @@ extension MLXInferenceEngine {
 
     public func applyDelta(_ delta: WeightDelta) async throws(BasaltError) -> OverlayInfo {
         guard let container else { throw .inferenceHardwareFailure(reason: "MLX engine not initialized — call load() first") }
+        try checkAdapter(nil)
         guard modelFacts.deltas[delta.tensor] == nil else {
             throw .invalidRequestStructure(details: "weights_delta: \(delta.tensor) already carries an active delta; undo it first")
         }
@@ -76,11 +78,22 @@ extension MLXInferenceEngine {
         return info
     }
 
+    func reserveDeltaUndo(_ id: OverlayID) -> (String, AppliedDelta)? {
+        guard let (tensor, applied) = modelFacts.deltas.first(where: { $0.value.info?.id == id }) else { return nil }
+        record(.learned(modelEpoch) {
+            $0.deltas[tensor]?.info = nil
+            $0.deltas[tensor]?.restoring = id
+        })
+        return (tensor, applied)
+    }
+
     @discardableResult
     func undoDelta(_ id: OverlayID) async throws(BasaltError) -> Bool {
-        guard let container, let (tensor, applied) = modelFacts.deltas.first(where: { $0.value.info?.id == id }) else { return false }
+        guard !modelFacts.deltas.values.contains(where: { $0.restoring == id }) else {
+            throw .inferenceError("the overlay is already being restored")
+        }
+        guard let container, let (tensor, applied) = reserveDeltaUndo(id) else { return false }
         let epoch = modelEpoch
-        record(.learned(epoch) { $0.deltas[tensor] = nil })
         let restored = await container.performEvaluating(nonSendable: applied) { context, applied in
             Result { () throws(BasaltError) in try Self.restore(applied, of: tensor, in: context.model) }
         }
@@ -89,7 +102,7 @@ extension MLXInferenceEngine {
             throw error
         }
         guard self.container === container, modelEpoch == epoch else { return true }
-        weightsChanged { _ in }
+        weightsChanged { $0.deltas[tensor] = nil }
         return true
     }
 
@@ -98,6 +111,7 @@ extension MLXInferenceEngine {
         record(.learned(modelEpoch) {
             change(&$0)
             $0.cacheFence = fence
+            $0.weightRevision &+= 1
             $0.patchKVResiduals.removeAll()
         })
         dropPromptCaches()

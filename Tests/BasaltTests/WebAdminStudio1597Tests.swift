@@ -4,11 +4,15 @@ import Hummingbird
 import HummingbirdTesting
 import NIOCore
 import Testing
+@testable import BasaltCLI
 @testable import BasaltCore
 @testable import BasaltServer
 
 @Suite("Web Admin Studio and Labs endpoints (#1597)")
 struct WebAdminStudio1597Tests {
+    private let composeKey = UUID().uuidString
+    private var composeHeaders: HTTPFields { [.contentType: "application/json", .authorization: "Bearer " + composeKey] }
+
     private func makeApp(apiKey: String? = nil) async throws -> Application<RouterResponder<BasicRequestContext>> {
         let engine = MockInferenceEngine()
         let orch = ModelOrchestratorActor(engine: engine, maxTokens: 65536, telemetry: TelemetryTracker())
@@ -17,6 +21,7 @@ struct WebAdminStudio1597Tests {
         var config = try ServerConfig(modelPath: "org/mock-model", restPort: 8080, host: "127.0.0.1", apiKey: apiKey, access: access)
         config.modelId = "org/mock-model"
         let server = RESTServer(orchestrator: orch, config: config)
+            .withComposeBlockAccess(ServeCommand.composeBlockAccess)
         return Application(router: server.makeWebAdminRouter(state: WebAdminStateActor()))
     }
 
@@ -81,7 +86,7 @@ struct WebAdminStudio1597Tests {
 
     @Test("POST /admin/api/compose/blocks/compile compiles acyclic DAG and rejects cycles with 400")
     func compileComposeBlocksAndRejectCycle() async throws {
-        let app = try await makeApp()
+        let app = try await makeApp(apiKey: composeKey)
         let okBody = try JSONEncoder().encode(
             WebAdminController.ComposeBlockCompilePayload(name: "demo", graph: .starterTemplate, distillation: nil)
         )
@@ -89,7 +94,7 @@ struct WebAdminStudio1597Tests {
             try await client.execute(
                 uri: "/admin/api/compose/blocks/compile",
                 method: .post,
-                headers: [.contentType: "application/json"],
+                headers: composeHeaders,
                 body: ByteBuffer(bytes: okBody)
             ) { response in
                 #expect(response.status == .ok)
@@ -118,7 +123,7 @@ struct WebAdminStudio1597Tests {
             try await client.execute(
                 uri: "/admin/api/compose/blocks/compile",
                 method: .post,
-                headers: [.contentType: "application/json"],
+                headers: composeHeaders,
                 body: ByteBuffer(bytes: badBody)
             ) { response in
                 #expect(response.status == .badRequest)
@@ -129,7 +134,7 @@ struct WebAdminStudio1597Tests {
 
     @Test("POST /admin/api/compose/blocks/compile rejects invalid and duplicate edge conditions with 400")
     func compileComposeBlocksRejectsBadConditions() async throws {
-        let app = try await makeApp()
+        let app = try await makeApp(apiKey: composeKey)
         let model = ComposeBlockNode(id: "m", kind: .model, label: "M", modelOrRef: "repo/m")
         let router = ComposeBlockNode(id: "r", kind: .router, label: "R", modelOrRef: "repo/decider")
         let out = ComposeBlockNode(id: "out", kind: .output, label: "Out", modelOrRef: "text")
@@ -148,7 +153,7 @@ struct WebAdminStudio1597Tests {
                 try await client.execute(
                     uri: "/admin/api/compose/blocks/compile",
                     method: .post,
-                    headers: [.contentType: "application/json"],
+                    headers: composeHeaders,
                     body: ByteBuffer(bytes: body)
                 ) { response in
                     #expect(response.status == .badRequest)
@@ -162,11 +167,13 @@ struct WebAdminStudio1597Tests {
 extension WebAdminStudio1597Tests {
     @Test("Size refusals in both Studio routes prevent caching", arguments: ["/admin/api/studio/validate", "/admin/api/compose/blocks/compile"])
     func studioSizePolicy(_ route: String) async throws {
-        let app = try await makeApp()
+        let blocks = route == "/admin/api/compose/blocks/compile"
+        let app = try await makeApp(apiKey: blocks ? composeKey : nil)
+        let fields: HTTPFields = blocks ? composeHeaders : [.contentType: "application/json"]
         let bytes = [UInt8](repeating: 32, count: WebAdminController.bodyLimit + 1)
         try await app.test(.router) { client in
             try await client.execute(
-                uri: route, method: .post, headers: [.contentType: "application/json"], body: ByteBuffer(bytes: bytes)
+                uri: route, method: .post, headers: fields, body: ByteBuffer(bytes: bytes)
             ) { response in
                 #expect(response.status == .contentTooLarge)
                 #expect(response.headers[.cacheControl] == "no-store")

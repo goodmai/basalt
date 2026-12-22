@@ -34,9 +34,17 @@ public actor WebAdminStateActor {
     private var hotCacheOffsetMB: Double = 0
     private var coldCacheOffsetMB: Double = 0
     private var benchmarkCounter: UInt64 = 0
-    nonisolated let benchmarkSession = UUID().uuidString
+    nonisolated let benchmarkSession: String
+    nonisolated let studioJobs: StudioJobRegistry
 
     public init(initialSettings: WebAdminSettings = WebAdminSettings()) {
+        self.init(initialSettings: initialSettings, studioRoot: FileManager.default.homeDirectoryForCurrentUser.appending(component: ".basalt"))
+    }
+
+    init(initialSettings: WebAdminSettings = WebAdminSettings(), studioRoot: URL) {
+        let session = UUID().uuidString
+        self.benchmarkSession = session
+        self.studioJobs = StudioJobRegistry(sessionID: session, root: studioRoot)
         self.settings = initialSettings
     }
 

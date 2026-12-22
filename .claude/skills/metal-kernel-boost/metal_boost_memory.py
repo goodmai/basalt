@@ -7,6 +7,7 @@ import datetime
 import fcntl
 import io
 import json
+import math
 import pathlib
 import subprocess
 import sys
@@ -374,6 +375,37 @@ class BoostMetricsDict(TypedDict, total=False):
     dispatch_count_after: int
 
 
+def _legacy_record(raw: dict[str, Any]) -> dict[str, Any]:
+    timestamp = raw["timestamp"]
+    kind = raw["kind"]
+    if not isinstance(timestamp, str) or not timestamp.strip() or kind not in ENTRY_KINDS:
+        raise ValueError("invalid legacy timestamp or kind")
+    if not all(isinstance(raw[key], str) and raw[key].strip() for key in ("chip", "model")):
+        raise ValueError("invalid legacy model or chip")
+    chip = raw["chip"].partition("(")[0].strip().removeprefix("Apple ").replace(" ", "_")
+    parts = [raw[key] for key in ("notes", "techniques", "entries") if raw.get(key)]
+    if not parts or not all(isinstance(part, (str, list)) for part in parts):
+        raise ValueError("missing legacy description")
+    if raw.get("branch"):
+        parts.insert(0, str(raw["branch"]))
+    metrics = {}
+    for key, target in (
+        ("decode_tok_s", "decode_tok_s"), ("before_tok_s", "baseline_decode_tok_s"),
+        ("after_tok_s", "decode_tok_s"), ("speedup", "decode_speedup"),
+    ):
+        if key in raw:
+            value = raw[key]
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0 or target in metrics:
+                raise ValueError("invalid or duplicate legacy metric")
+            metrics[target] = value
+    return dict(
+        ts=timestamp, kind=kind, model=raw["model"], chip=chip if chip in CHIPS else "other",
+        regime="unknown", pattern="other", kernel="unknown", metrics=metrics, tags=["legacy"],
+        summary=" ".join(p if isinstance(p, str) else json.dumps(p, ensure_ascii=False) for p in parts),
+        parity_ok=raw.get("parity_ok"),
+    )
+
+
 @dataclass(frozen=True)
 class MetalBoostRecord:
     ts: str
@@ -413,12 +445,18 @@ class MetalBoostRecord:
 
     @classmethod
     def from_json_dict(cls, raw: dict[str, Any]) -> MetalBoostRecord:
+        if not isinstance(raw, dict):
+            raise ValueError("expected an object")
+        if "ts" not in raw and "timestamp" in raw:
+            raw = _legacy_record(raw)
         metrics_raw = raw.get("metrics")
         metrics: BoostMetricsDict = metrics_raw if isinstance(metrics_raw, dict) else {}
         tags_raw = raw.get("tags")
         tags = tuple(str(t) for t in tags_raw) if isinstance(tags_raw, list) else ()
         parity_raw = raw.get("parity_ok")
-        parity_ok: bool | None = bool(parity_raw) if parity_raw is not None else None
+        if parity_raw is not None and not isinstance(parity_raw, bool):
+            raise ValueError("parity_ok must be boolean or null")
+        parity_ok: bool | None = parity_raw
         return cls(
             ts=str(raw["ts"]),
             kind=raw["kind"],
@@ -499,11 +537,14 @@ class JSONLMetalBoostStore:
             return []
         records: list[MetalBoostRecord] = []
         with self.path.open("r", encoding="utf-8") as handle:
-            for raw_line in handle:
+            for number, raw_line in enumerate(handle, 1):
                 stripped = raw_line.strip()
                 if not stripped:
                     continue
-                records.append(MetalBoostRecord.from_json_dict(json.loads(stripped)))
+                try:
+                    records.append(MetalBoostRecord.from_json_dict(json.loads(stripped)))
+                except (KeyError, ValueError, TypeError, OverflowError) as exc:
+                    raise ValueError(f"Invalid Metal record at line {number}") from exc
         return records
 
 
@@ -714,6 +755,29 @@ def run_self_test() -> None:
         assert "2.53x" in summary_text and "DO NOT REPEAT" in summary_text
         query_json = json.loads(format_query_results(dead_only, as_json=True))
         assert len(query_json) == 1 and query_json[0]["kind"] == "dead_end"
+
+        legacy = dict(timestamp=base.ts, kind="win", chip="Apple M4 Pro (24 GB)", model="local",
+                      before_tok_s=2, after_tok_s=3, speedup=1.5, techniques=["bounded tiles"])
+        with store.path.open("a", encoding="utf-8") as handle:
+            for row in [legacy, dict(legacy, kind="dead_end", entries=[{"idea": "oversized batch"}]),
+                        dict(legacy, kind="baseline", notes="stock", parity_ok=False)]:
+                handle.write(json.dumps(row) + "\n")
+        original = store.path.read_bytes()
+        combined = store.load_all()
+        assert store.path.read_bytes() == original and combined[:3] == loaded
+        old = filter_records(combined, tag="legacy")
+        assert len(old) == 3 and old[0].chip == "M4_Pro" and old[0].metrics["decode_speedup"] == 1.5
+        assert old[0].parity_ok is None and old[2].parity_ok is False
+        assert filter_records(old, text="oversized batch") == [old[1]]
+        for damaged in [dict(legacy, speedup=True), dict(legacy, speedup=float("inf")),
+                        dict(legacy, decode_tok_s=3), dict(base.to_json_dict(), parity_ok="false"), {}]:
+            store.path.write_bytes(original + json.dumps(damaged).encode() + b"\n")
+            try:
+                store.load_all()
+            except ValueError as exc:
+                assert "line 7" in str(exc)
+            else:
+                raise AssertionError("invalid record accepted")
 
         repo_dir = tmp_path / "git_guard_test"
         repo_dir.mkdir()
@@ -980,12 +1044,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(format_roofline_result(result, as_json=args.as_json))
         return 0
     store = JSONLMetalBoostStore(memory_path)
-    if args.cmd == "summary":
-        print(format_summary(store.load_all(), model=args.model))
-        return 0
-    if args.cmd == "query":
+    if args.cmd in ("summary", "query"):
+        try:
+            records = store.load_all()
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        if args.cmd == "summary":
+            print(format_summary(records, model=args.model))
+            return 0
         matched = filter_records(
-            store.load_all(),
+            records,
             model=args.model,
             kind=args.kind,
             pattern=args.pattern,

@@ -226,12 +226,12 @@ public struct DistillationStudioConfig: Sendable, Codable, Equatable {
     public func validate() throws(DistillationStudioValidationError) {
         let teacher = teacherModel.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !teacher.isEmpty else { throw .emptyTeacherModel }
-        guard !teacher.contains("\n"), !teacher.contains("\r"), !teacher.contains("${") else {
+        guard !teacherModel.unicodeScalars.contains(where: CharacterSet.newlines.contains), !teacher.contains("${") else {
             throw .invalidModelReference("teacher")
         }
         let student = studentModel.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !student.isEmpty else { throw .emptyStudentModel }
-        guard !student.contains("\n"), !student.contains("\r"), !student.contains("${") else {
+        guard !studentModel.unicodeScalars.contains(where: CharacterSet.newlines.contains), !student.contains("${") else {
             throw .invalidModelReference("student")
         }
         try objective.validate()
@@ -320,6 +320,7 @@ public enum ComposeBlockCompileError: Error, Sendable, Equatable {
     case missingModelNode
     case invalidNodeReference(nodeID: String, reason: String)
     case invalidPresetMetadata
+    case containsSecret
     case invalidDistillation(DistillationStudioValidationError)
 }
 
@@ -407,6 +408,12 @@ public struct ComposeBlockGraph: Sendable, Codable, Equatable {
     }
 
     public func compileComposeV3YAML(name: String, distillation: DistillationStudioConfig? = nil) throws(ComposeBlockCompileError) -> String {
+        try compiled(name: name, distillation: distillation).yaml
+    }
+
+    private func compiled(
+        name: String, distillation: DistillationStudioConfig?
+    ) throws(ComposeBlockCompileError) -> (yaml: String, primaryModel: String?) {
         let ordered = try topologicalOrder()
         if let distillation {
             do { try distillation.validate() } catch { throw .invalidDistillation(error) }
@@ -418,11 +425,13 @@ public struct ComposeBlockGraph: Sendable, Codable, Equatable {
         let cleanID = presetID.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanTitle = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanID.isEmpty, !cleanTitle.isEmpty else { throw .invalidPresetMetadata }
+        guard SecretRedactor.redact(cleanID) == cleanID, SecretRedactor.redact(cleanTitle) == cleanTitle else {
+            throw .containsSecret
+        }
         let report = validate()
         guard report.isValid else { throw .validationFailed(report.errors) }
         guard nodes.contains(where: { $0.kind == .output }) else { throw .missingOutputNode }
-        let yaml = try compileComposeV3YAML(name: cleanID, distillation: distillation)
-        let primaryModel = nodes.first(where: { $0.kind == .model && !$0.modelOrRef.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.modelOrRef
+        let (yaml, primaryModel) = try compiled(name: cleanID, distillation: distillation)
         return SimplePresetPromotionPayload(presetID: cleanID, displayName: cleanTitle, primaryModel: primaryModel, composeYAML: yaml, nodeCount: nodes.count, warnings: report.warnings)
     }
 }

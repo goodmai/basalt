@@ -4,9 +4,11 @@ import SwiftUI
 
 public struct ProWorkstationView: View {
     let store: Store<ProWorkstationState, ProWorkstationAction, ProWorkstationEffect>
+    private let model: AppModel?
 
-    public init(store: Store<ProWorkstationState, ProWorkstationAction, ProWorkstationEffect>) {
+    public init(store: Store<ProWorkstationState, ProWorkstationAction, ProWorkstationEffect>, model: AppModel? = nil) {
         self.store = store
+        self.model = model
     }
 
     public var body: some View {
@@ -45,12 +47,12 @@ public struct ProWorkstationView: View {
             .pickerStyle(.segmented)
             .accessibilityLabel(Text(LocalizedStringKey("Pro Section")))
 
-            if !store.state.remoteOperationsAvailable {
+            if !store.state.remoteOperationsAvailable && store.state.selectedSection == .weightSurgery {
                 Label(LocalizedStringKey("pro.preview.localOnly"), systemImage: "info.circle")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            if let problemKey = store.state.problemKey {
+            if let problemKey = store.state.problemKey, store.state.selectedSection == .weightSurgery {
                 Label {
                     HStack(spacing: 4) {
                         Text(LocalizedStringKey(problemKey))
@@ -61,7 +63,7 @@ public struct ProWorkstationView: View {
                 }
                 .font(.caption)
                 .foregroundStyle(.orange)
-            } else if let statusKey = store.state.statusKey {
+            } else if let statusKey = store.state.statusKey, store.state.selectedSection == .weightSurgery {
                 Label {
                     HStack(spacing: 4) {
                         Text(LocalizedStringKey(statusKey))
@@ -88,7 +90,7 @@ public struct ProWorkstationView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(LocalizedStringKey("Pro Mode Workstation"))
                     .font(.title3.weight(.semibold))
-                Text(LocalizedStringKey("Reversible weight overlays, validated Compose YAML, and safety audit rollups."))
+                Text(LocalizedStringKey("pro.workstation.summary"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -108,9 +110,13 @@ public struct ProWorkstationView: View {
         case .weightSurgery:
             WeightSurgerySectionView(store: store)
         case .rawCompose:
-            RawComposeEditorSectionView(store: store)
+            if let model, model.studioStores.proWorkstation === store {
+                ComposeYAMLPanel(store: model.studioStores.composeBuilder, model: model, workstation: true)
+            } else {
+                Text("Engine is not connected")
+            }
         case .auditCenter:
-            AuditCenterSectionView(store: store)
+            AuditCenterSectionView(store: store, model: model)
         }
     }
 }
@@ -294,136 +300,76 @@ struct WeightSurgerySectionView: View {
     }
 }
 
-struct RawComposeEditorSectionView: View {
-    let store: Store<ProWorkstationState, ProWorkstationAction, ProWorkstationEffect>
-
-    var body: some View {
-        let diagnostics = store.state.compose.diagnostics
-        let diff = store.state.compose.diffSummary
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                TextField(
-                    LocalizedStringKey("Compose file path"),
-                    text: Binding(
-                        get: { store.state.compose.profilePath },
-                        set: { store.send(.updateComposeProfilePath($0)) }
-                    )
-                )
-                .textFieldStyle(.roundedBorder)
-                .accessibilityLabel(Text(LocalizedStringKey("Compose file path")))
-                TextField(
-                    LocalizedStringKey("Model override"),
-                    text: Binding(
-                        get: { store.state.compose.modelName },
-                        set: { store.send(.updateComposeModelName($0)) }
-                    )
-                )
-                .textFieldStyle(.roundedBorder)
-                .accessibilityLabel(Text(LocalizedStringKey("Model override")))
-            }
-            TextEditor(
-                text: Binding(
-                    get: { store.state.compose.buffer },
-                    set: { store.send(.updateComposeBuffer($0)) }
-                )
-            )
-            .font(.callout.monospaced())
-            .frame(minHeight: 190)
-            .padding(6)
-            .background(Color(nsColor: .textBackgroundColor), in: .rect(cornerRadius: 8))
-            .accessibilityLabel(Text(LocalizedStringKey("Compose YAML editor")))
-
-            HStack(spacing: 10) {
-                Text(verbatim: "+\(diff.added) -\(diff.removed) =\(diff.unchanged)")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .accessibilityLabel(Text(LocalizedStringKey("Line diff summary")))
-                Spacer()
-                Button(LocalizedStringKey("Revert")) {
-                    store.send(.revertCompose)
-                }
-                .buttonStyle(WorkspaceActionStyle())
-                .disabled(!store.state.compose.isDirty)
-                Button(LocalizedStringKey("Apply YAML")) {
-                    store.send(.applyCompose)
-                }
-                .buttonStyle(WorkspaceActionStyle(prominent: true))
-                .disabled(store.state.compose.hasErrors || !store.state.remoteOperationsAvailable || store.state.isBusy)
-            }
-            if !diagnostics.isEmpty {
-                Divider()
-                ForEach(diagnostics) { item in
-                    HStack(spacing: 8) {
-                        Text(verbatim: "L\(item.line)")
-                            .font(.caption.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(item.severity == .error ? .red : .orange)
-                        Text(verbatim: item.message)
-                            .font(.caption)
-                            .foregroundStyle(.primary)
-                    }
-                    .accessibilityLabel(Text(verbatim: "Line \(item.line) \(item.message)"))
-                }
-            }
-            Divider()
-            mirrorBlock(titleKey: "CLI Mirror", value: store.state.compose.cliCommandMirror)
-            mirrorBlock(titleKey: "MCP Mirror", value: store.state.compose.mcpCommandMirror)
-        }
-    }
-
-    private func mirrorBlock(titleKey: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(LocalizedStringKey(titleKey))
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-            Text(verbatim: value)
-                .font(.caption.monospaced())
-                .textSelection(.enabled)
-                .padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.secondary.opacity(0.08), in: .rect(cornerRadius: 6))
-                .accessibilityLabel(Text(LocalizedStringKey(titleKey)))
-        }
-    }
-}
-
 struct AuditCenterSectionView: View {
     let store: Store<ProWorkstationState, ProWorkstationAction, ProWorkstationEffect>
+    let model: AppModel?
+    @State private var display = AuditInventoryDisplay()
+    @State private var refresh: UInt64 = 0
 
-    var body: some View {
-        let summary = store.state.auditSummary
-        VStack(alignment: .leading, spacing: 12) {
-            rollupStrip(summary)
-            filterBar
-            Divider()
-            if summary.groups.isEmpty {
-                Text(LocalizedStringKey("No audit methods match the active filters."))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            } else {
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    ForEach(summary.groups) { group in
-                        groupView(group)
-                    }
-                }
-            }
-        }
+    init(store: Store<ProWorkstationState, ProWorkstationAction, ProWorkstationEffect>, model: AppModel?) {
+        self.store = store
+        self.model = model
     }
 
-    private func rollupStrip(_ summary: AuditCenterSummary) -> some View {
-        HStack(spacing: 10) {
-            metricBadge(titleKey: "Total", count: summary.totalCount, color: .primary)
-            metricBadge(titleKey: "Passed", count: summary.passedCount, color: .green)
-            metricBadge(titleKey: "Warn", count: summary.warnCount, color: .orange)
-            metricBadge(titleKey: "Failed", count: summary.failedCount, color: .red)
-            metricBadge(titleKey: "Unrun", count: summary.unrunCount, color: .secondary)
-            Spacer()
-            Text(LocalizedStringKey(summary.overallVerdict.titleKey))
-                .font(.caption.weight(.semibold))
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background(verdictColor(summary.overallVerdict).opacity(0.18), in: .capsule)
-                .foregroundStyle(verdictColor(summary.overallVerdict))
-                .accessibilityLabel(Text(LocalizedStringKey("Overall audit verdict")))
+    private var request: AuditInventoryDisplay.Request? {
+        guard let model, case .ready = model.engine.phase,
+              store.state.canAccessWorkstation, store.state.selectedSection == .auditCenter,
+              let session = model.studioStores.localStudio.state.scope else { return nil }
+        return .init(
+            session: session, model: model.model,
+            loaded: model.library.state.models.first(where: \.isLoaded), refresh: refresh
+        )
+    }
+
+    var body: some View {
+        let target = request
+        VStack(alignment: .leading, spacing: 12) {
+            if let target {
+                if let reply = display.visible(for: target) {
+                    content(reply)
+                } else {
+                    ProgressView("Loading…")
+                }
+            } else if let model, case .ready = model.engine.phase {
+                if model.checkingStudioAccess {
+                    ProgressView("Loading…")
+                } else {
+                    Text("Admin access required")
+                }
+            } else {
+                Text("Engine is not connected")
+            }
+        }
+        .task(id: target) {
+            guard !Task.isCancelled, target == request else { return }
+            let generation = display.begin(target)
+            guard let target, let model else { return }
+            let reply = await model.supervisor.auditInventory(for: target.session)
+            guard !Task.isCancelled else { return }
+            display.finish(reply, generation: generation, current: request)
+        }
+        .onDisappear { _ = display.begin(nil) }
+    }
+
+    @ViewBuilder private func content(_ reply: AuditInventoryReply) -> some View {
+        switch reply {
+        case .success(let inventory):
+            HStack {
+                Text("pro.audit.readOnly").font(.headline)
+                Spacer()
+                Button("Refresh", systemImage: "arrow.clockwise") { refresh &+= 1 }
+            }
+            Text("pro.audit.limits")
+            AuditInventoryContract(inventory: inventory)
+            filterBar
+            AuditInventoryMethods(inventory: inventory, filter: store.state.auditFilter)
+        case .failure(let failure):
+            switch failure {
+            case .access: Text("Admin access required")
+            case .incompatible: Text("pro.audit.incompatible")
+            case .unavailable: Text("pro.audit.unavailable")
+            }
+            Button("Retry") { refresh &+= 1 }
         }
     }
 
@@ -478,66 +424,6 @@ struct AuditCenterSectionView: View {
                 }
             }
             .workspaceMenu("Severity", value: Text(LocalizedStringKey(store.state.auditFilter.minimumSeverity?.titleKey ?? "All Severities")))
-        }
-    }
-
-    private func groupView(_ group: AuditCategoryGroup) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(LocalizedStringKey(group.category.titleKey))
-                    .font(.callout.weight(.semibold))
-                Text(verbatim: "\(group.methods.count)")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text(verbatim: "\(group.passedCount)P / \(group.warnCount)W / \(group.failedCount)F")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-            ForEach(group.methods) { method in
-                HStack(spacing: 8) {
-                    Text(verbatim: method.id)
-                        .font(.caption.monospaced())
-                    Spacer()
-                    Text(LocalizedStringKey(method.severity.titleKey))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    if let metric = method.metric {
-                        Text(verbatim: "\(metric.key): \(String(format: "%.3f", metric.value))")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                    Text(LocalizedStringKey(method.verdict.titleKey))
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(verdictColor(method.verdict))
-                        .frame(width: 56, alignment: .trailing)
-                }
-            }
-        }
-        .padding(8)
-        .background(Color.secondary.opacity(0.06), in: .rect(cornerRadius: 8))
-    }
-
-    private func metricBadge(titleKey: String, count: Int, color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(LocalizedStringKey(titleKey))
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-            Text(verbatim: "\(count)")
-                .font(.callout.monospacedDigit().weight(.semibold))
-                .foregroundStyle(color)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(Color.secondary.opacity(0.08), in: .rect(cornerRadius: 8))
-    }
-
-    private func verdictColor(_ verdict: AuditVerdict) -> Color {
-        switch verdict {
-        case .unrun: .secondary
-        case .passed: .green
-        case .warn: .orange
-        case .failed: .red
         }
     }
 }

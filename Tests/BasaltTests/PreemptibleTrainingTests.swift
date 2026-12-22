@@ -111,7 +111,7 @@ struct PreemptibleTrainingTests {
         let failure = await #expect(throws: BasaltError.self) {
             try await Task { try await Self.run(engine, Self.request(output: output), lease: cancelling) }.value
         }
-        #expect(failure?.localizedDescription.contains("cancelled") == true, "\(String(describing: failure))")
+        #expect(failure?.localizedDescription == BasaltError.cancelled.localizedDescription)
         #expect(await DistillTests.baseWeights(container) == before)
         let saved = try JSONDecoder().decode(AdapterProgress.self, from: Data(contentsOf: progress))
         #expect(saved.step == 2 && saved.losses.count == 2)
