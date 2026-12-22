@@ -56,7 +56,8 @@ struct NemotronComposeStackTests {
             #expect(profile.primaryModel == ComposeProfileCatalog.nemotronNano4Bit)
             #expect(abs(profile.estimatedResidentGB - expected) < 1e-6)
             #expect(!spec.experimental.expertStreaming)
-            #expect(!profile.badges.contains("0 Swap"))
+            let specialist = try #require(ComposeProfileCatalog.nemotronStackProfiles.first { $0.id == profile.id })
+            #expect(!specialist.badges.contains("0 Swap"))
         }
     }
 
