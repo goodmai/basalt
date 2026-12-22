@@ -159,7 +159,7 @@ extension NemotronDecisionLoadingTests {
     ) throws -> URL {
         let dir = FileManager.default.temporaryDirectory.appending(component: "nd-h1-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let model = TinyModel.makeNemotronDecision()
+        let model = try TinyModel.makeNemotronDecision()
         var weights = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
         var cfgObj = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(model.config)) as? [String: Any])
         if quantizeDownProj {

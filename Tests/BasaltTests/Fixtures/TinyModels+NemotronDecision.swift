@@ -20,9 +20,9 @@ extension TinyModel {
         return config
     }()
 
-    static func makeNemotronDecision(config: NemotronDecisionConfig = nemotronDecisionConfig) -> NemotronDecisionModel {
-        let model = withRandomState(MLXRandom.RandomState(seed: 1685)) {
-            NemotronDecisionModel(config)
+    static func makeNemotronDecision(config: NemotronDecisionConfig = nemotronDecisionConfig) throws -> NemotronDecisionModel {
+        let model = try withRandomState(MLXRandom.RandomState(seed: 1685)) {
+            try NemotronDecisionModel(config)
         }
         eval(model)
         return model

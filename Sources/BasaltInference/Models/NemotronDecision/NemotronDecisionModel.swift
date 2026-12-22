@@ -95,7 +95,6 @@ final class NemotronDecisionAttention: Module {
         guard let positions else {
             return rope(tensor, offset: 0)
         }
-        precondition(tensor.dim(0) == 1, "per-token positions require batch size 1")
         let perToken = tensor.squeezed(axis: 0).transposed(1, 0, 2).expandedDimensions(axis: 2)
         let rotated = rope(perToken, offset: positions)
         return rotated.squeezed(axis: 2).transposed(1, 0, 2).expandedDimensions(axis: 0)
@@ -144,7 +143,7 @@ final class NemotronDecisionBlock: Module {
     }
 }
 
-public final class NemotronDecisionInner: Module {
+private final class NemotronDecisionInner: Module {
     let config: NemotronDecisionConfig
 
     @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
@@ -186,11 +185,12 @@ public final class NemotronDecisionInner: Module {
 
 public final class NemotronDecisionModel: Module {
     public let config: NemotronDecisionConfig
-    public let model: NemotronDecisionInner
+    private let model: NemotronDecisionInner
 
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
 
-    public init(_ config: NemotronDecisionConfig) {
+    public init(_ config: NemotronDecisionConfig) throws(BasaltError) {
+        try config.validate(path: "NemotronDecisionModel")
         self.config = config
         model = NemotronDecisionInner(config)
         if !config.tieWordEmbeddings {
@@ -202,8 +202,9 @@ public final class NemotronDecisionModel: Module {
         _ inputs: MLXArray,
         attentionMask: MLXArray? = nil,
         positions: MLXArray? = nil
-    ) -> MLXArray {
-        model(inputs, attentionMask: attentionMask, positions: positions)
+    ) throws(BasaltError) -> MLXArray {
+        try validate(inputs, mask: attentionMask, positions: positions)
+        return model(inputs, attentionMask: attentionMask, positions: positions)
     }
 
     public func readoutLogits(
@@ -211,12 +212,15 @@ public final class NemotronDecisionModel: Module {
         marks: [Int],
         attentionMask: MLXArray? = nil,
         positions: MLXArray? = nil
-    ) -> MLXArray {
-        let hidden = forwardHidden(inputs, attentionMask: attentionMask, positions: positions)
+    ) throws(BasaltError) -> MLXArray {
+        guard inputs.ndim == 2, inputs.dim(0) == 1,
+              marks.allSatisfy({ $0 > 0 && $0 <= inputs.dim(1) }) else {
+            throw .invalidRequestStructure(details: "readout requires one sequence and one-based marks within it")
+        }
+        let hidden = try forwardHidden(inputs, attentionMask: attentionMask, positions: positions)
         guard !marks.isEmpty else {
             return MLXArray.zeros([0, config.vocabSize], dtype: hidden.dtype)
         }
-        precondition(inputs.dim(0) == 1, "readoutLogits expects batch size 1")
         let indices = MLXArray(marks.map { Int32($0 - 1) })
         let gathered = hidden[0].take(indices, axis: 0)
         return projectLogits(gathered)
@@ -226,8 +230,8 @@ public final class NemotronDecisionModel: Module {
         _ inputs: MLXArray,
         attentionMask: MLXArray? = nil,
         positions: MLXArray? = nil
-    ) -> MLXArray {
-        projectLogits(forwardHidden(inputs, attentionMask: attentionMask, positions: positions))
+    ) throws(BasaltError) -> MLXArray {
+        projectLogits(try forwardHidden(inputs, attentionMask: attentionMask, positions: positions))
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
@@ -239,6 +243,33 @@ public final class NemotronDecisionModel: Module {
             sanitized[key] = value
         }
         return sanitized
+    }
+
+    private func validate(
+        _ inputs: MLXArray, mask: MLXArray?, positions: MLXArray?
+    ) throws(BasaltError) {
+        guard inputs.ndim == 2, inputs.dim(0) > 0, inputs.dim(1) > 0,
+              inputs.dim(1) <= config.effectiveMaxLength, inputs.dtype == .int32 else {
+            throw .invalidRequestStructure(details: "expected non-empty Int32 decision inputs [batch, length] within the context")
+        }
+        let batch = inputs.dim(0)
+        let length = inputs.dim(1)
+        if let mask {
+            let square = [length, length]
+            guard mask.dtype == .bool, mask.shape == square || mask.shape == [1, 1] + square ||
+                    mask.shape == [batch, 1] + square else {
+                throw .invalidRequestStructure(details: "expected a square boolean decision mask")
+            }
+        }
+        if let positions {
+            guard batch == 1, positions.shape == [length], positions.dtype == .int32,
+                  positions.min().item(Int32.self) >= 0, positions.max().item(Int32.self) < Int32(config.effectiveMaxLength) else {
+                throw .invalidRequestStructure(details: "expected bounded Int32 positions for one decision sequence")
+            }
+        }
+        guard inputs.min().item(Int32.self) >= 0, inputs.max().item(Int32.self) < Int32(config.vocabSize) else {
+            throw .invalidRequestStructure(details: "decision token outside vocabulary")
+        }
     }
 
     private func projectLogits(_ hidden: MLXArray) -> MLXArray {

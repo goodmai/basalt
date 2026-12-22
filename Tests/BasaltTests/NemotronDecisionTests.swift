@@ -189,8 +189,8 @@ struct NemotronDecisionSpecTests {
 @Suite("Nemotron Decision model parity, engine execution, CLI, and /v1/decide routing (#1685)")
 struct NemotronDecisionRuntimeTests {
     @Test("Tiny fixture parameter names match the Hugging Face safetensors contract and sanitize handles tied heads")
-    func parameterKeysAndSanitize() {
-        let model = TinyModel.makeNemotronDecision()
+    func parameterKeysAndSanitize() throws {
+        let model = try TinyModel.makeNemotronDecision()
         let keys = Set(model.parameters().flattened().map(\.0))
         #expect(keys.count == 3 + model.config.hiddenLayers * 9)
         #expect(keys.contains("lm_head.weight"))
@@ -208,7 +208,7 @@ struct NemotronDecisionRuntimeTests {
 
         var tiedConfig = TinyModel.nemotronDecisionConfig
         tiedConfig.tieWordEmbeddings = true
-        let tied = TinyModel.makeNemotronDecision(config: tiedConfig)
+        let tied = try TinyModel.makeNemotronDecision(config: tiedConfig)
         let dummy = MLXArray.zeros([1])
         let sanitized = tied.sanitize(weights: [
             "lm_head.weight": dummy,
@@ -220,7 +220,7 @@ struct NemotronDecisionRuntimeTests {
 
     @Test("Readout-only lm_head matches full lm_head gathered at marks - 1 across all three layouts")
     func readoutParity() throws {
-        let model = TinyModel.makeNemotronDecision()
+        let model = try TinyModel.makeNemotronDecision()
         for layout in NemotronAttentionLayout.allCases {
             let packed = try NemotronDecisionCore.pack(
                 stateTokens: [10, 11, 12],
@@ -232,8 +232,8 @@ struct NemotronDecisionRuntimeTests {
             let ids = MLXArray(packed.tokenIDs.map(Int32.init)).reshaped(1, length)
             let mask = MLXArray(try NemotronDecisionCore.attentionMask(for: packed)).reshaped(1, 1, length, length)
             let positions: MLXArray? = packed.hasSequentialPositions ? nil : MLXArray(packed.positions.map(Int32.init))
-            let readout = model.readoutLogits(ids, marks: packed.marks, attentionMask: mask, positions: positions).asType(.float32)
-            let full = model.fullLogits(ids, attentionMask: mask, positions: positions).asType(.float32)
+            let readout = try model.readoutLogits(ids, marks: packed.marks, attentionMask: mask, positions: positions).asType(.float32)
+            let full = try model.fullLogits(ids, attentionMask: mask, positions: positions).asType(.float32)
             let indices = MLXArray(packed.marks.map { Int32($0 - 1) })
             let gathered = full[0].take(indices, axis: 0)
             let maxDiff = MLX.abs(readout - gathered).max().item(Float.self)
@@ -243,13 +243,13 @@ struct NemotronDecisionRuntimeTests {
     }
 
     @Test("Bidirectional attention lets earlier tokens observe later tokens in the same segment")
-    func bidirectionalSensitivity() {
-        let model = TinyModel.makeNemotronDecision()
+    func bidirectionalSensitivity() throws {
+        let model = try TinyModel.makeNemotronDecision()
         let first = MLXArray([Int32(1), 10, 11, 12]).reshaped(1, 4)
         let second = MLXArray([Int32(1), 10, 11, 99]).reshaped(1, 4)
         let fullTrue = MLXArray(Array(repeating: true, count: 16)).reshaped(1, 1, 4, 4)
-        let h1 = model.forwardHidden(first, attentionMask: fullTrue)[0, 0].asType(.float32)
-        let h2 = model.forwardHidden(second, attentionMask: fullTrue)[0, 0].asType(.float32)
+        let h1 = try model.forwardHidden(first, attentionMask: fullTrue)[0, 0].asType(.float32)
+        let h2 = try model.forwardHidden(second, attentionMask: fullTrue)[0, 0].asType(.float32)
         #expect(MLX.abs(h1 - h2).max().item(Float.self) > 1e-5)
     }
 
@@ -270,7 +270,7 @@ struct NemotronDecisionRuntimeTests {
         config.modelMaxLength = 1_024
         config.maxPositionEmbeddings = 1_024
         let engine = NemotronDecisionEngine(
-            model: TinyModel.makeNemotronDecision(config: config),
+            model: try TinyModel.makeNemotronDecision(config: config),
             tokenizer: ByteTokenizer(),
             prompt: try NemotronPromptTests.template(),
             manifest: manifest,
@@ -342,5 +342,48 @@ struct NemotronDecisionRuntimeTests {
             #expect(answers["color"]?["choice"] as? String == "red")
         }
         #expect(stub.calls.requests.withLock { $0.count } == 1)
+    }
+}
+
+extension NemotronDecisionRuntimeTests {
+    @Test
+    func publicBoundaries() throws {
+        let model = try TinyModel.makeNemotronDecision()
+        let ids = MLXArray([Int32(1), 2]).reshaped(1, 2)
+        for mark in [Int.min, -1, 0, 3, Int.max] {
+            #expect(throws: BasaltError.self) { try model.readoutLogits(ids, marks: [1, mark]) }
+        }
+        let both = try model.readoutLogits(ids, marks: [1, 2])
+        #expect(both.shape == [2, model.config.vocabSize])
+        let empty = try model.readoutLogits(ids, marks: [])
+        #expect(empty.shape == [0, model.config.vocabSize])
+        let batch = ids.reshaped(2, 1)
+        #expect(throws: BasaltError.self) { try model.readoutLogits(batch, marks: [1]) }
+        #expect(throws: BasaltError.self) { try model.fullLogits(batch, positions: MLXArray([Int32(0)])) }
+        let invalid = [
+            ids.reshaped(2), ids.asType(.float32), MLXArray.zeros([1, 0], dtype: .int32),
+            MLXArray([Int32(-1), 0]).reshaped(1, 2), MLXArray([Int32(0), 256]).reshaped(1, 2),
+        ]
+        for data in invalid {
+            #expect(throws: BasaltError.self) { try model.forwardHidden(data) }
+        }
+    }
+
+    @Test
+    func rejectsBadGeometryBeforeAttention() throws {
+        var config = TinyModel.nemotronDecisionConfig
+        config.hiddenLayers = -1
+        #expect(throws: BasaltError.self) { try NemotronDecisionModel(config) }
+        let model = try TinyModel.makeNemotronDecision()
+        let ids = MLXArray([Int32(1), 2]).reshaped(1, 2)
+        for positions in [ids, MLXArray([Int32(0)]), MLXArray([Float(0), 1]), MLXArray([Int32(-1), 0]), MLXArray([Int32(0), 256])] {
+            #expect(throws: BasaltError.self) { try model.forwardHidden(ids, positions: positions) }
+        }
+        for shape in [[1, 1], [1, 2, 2], [1, 1, 2, 3], [2, 1, 2, 2]] {
+            let mask = MLXArray.zeros(shape, dtype: .bool)
+            #expect(throws: BasaltError.self) { try model.fullLogits(ids, attentionMask: mask) }
+        }
+        let numeric = MLXArray.zeros([2, 2], dtype: .float32)
+        #expect(throws: BasaltError.self) { try model.fullLogits(ids, attentionMask: numeric) }
     }
 }

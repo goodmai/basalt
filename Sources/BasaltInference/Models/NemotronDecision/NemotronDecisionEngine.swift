@@ -33,7 +33,7 @@ public actor NemotronDecisionEngine: DecisionEngine {
         } catch {
             throw .modelConfigurationInvalid(path: resolvedDir.path, reason: "failed to load tokenizer: \(error.localizedDescription)")
         }
-        let net = NemotronDecisionModel(loadedConfig)
+        let net = try NemotronDecisionModel(loadedConfig)
         let loaded = try Self.loadSafetensors(in: resolvedDir)
         let sanitized = net.sanitize(weights: loaded.weights)
         try Self.installAndValidateQuantization(in: resolvedDir, configData: configData, model: net, weights: sanitized)
@@ -144,7 +144,7 @@ extension NemotronDecisionEngine {
             nil
         }
         let positions: MLXArray? = packed.hasSequentialPositions ? nil : MLXArray(packed.positions.map(Int32.init))
-        let logits = model.readoutLogits(inputIDs, marks: packed.marks, attentionMask: mask, positions: positions).asType(.float32)
+        let logits = try model.readoutLogits(inputIDs, marks: packed.marks, attentionMask: mask, positions: positions).asType(.float32)
         var slices: [MLXArray] = []
         slices.reserveCapacity(labelIDsList.count)
         for (row, labelIDs) in labelIDsList.enumerated() {

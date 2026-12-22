@@ -74,7 +74,7 @@ struct NemotronPromptTests {
 
     @Test
     func maskElisionMatchesFullBidirectionalAttention() throws {
-        let model = TinyModel.makeNemotronDecision()
+        let model = try TinyModel.makeNemotronDecision()
         for layout in NemotronAttentionLayout.allCases {
             let packed = try NemotronDecisionCore.pack(
                 stateTokens: [4, 5], questionTokens: [[6, 7]], config: model.config, layout: layout
@@ -84,8 +84,8 @@ struct NemotronPromptTests {
             let n = packed.tokenIDs.count
             let ids = MLXArray(packed.tokenIDs.map(Int32.init)).reshaped(1, n)
             let mask = MLXArray(try NemotronDecisionCore.attentionMask(for: packed)).reshaped(1, 1, n, n)
-            let reference = model.readoutLogits(ids, marks: packed.marks, attentionMask: mask)
-            let fast = model.readoutLogits(ids, marks: packed.marks)
+            let reference = try model.readoutLogits(ids, marks: packed.marks, attentionMask: mask)
+            let fast = try model.readoutLogits(ids, marks: packed.marks)
             let error = MLX.abs(reference - fast).max().item(Float.self)
             #expect(error < 1e-4)
         }
@@ -135,7 +135,7 @@ extension NemotronPromptTests {
     @Test
     func rejectReadoutMismatch() async throws {
         let engine = NemotronDecisionEngine(
-            model: TinyModel.makeNemotronDecision(), tokenizer: ByteTokenizer(),
+            model: try TinyModel.makeNemotronDecision(), tokenizer: ByteTokenizer(),
             prompt: try Self.template(), manifest: .init(labels: [.noul: [.id(1), .id(2)]])
         )
         let request = SystemOneRequest(state: "ready", questions: ["ok": .init(type: .noul, instructions: "OK?")])
@@ -149,7 +149,7 @@ extension NemotronPromptTests {
         let q = SystemOneQuestion(type: .choice, instructions: "Pick", criteria: .named(options))
         let questions = Dictionary(uniqueKeysWithValues: (0 ..< 5).map { (String($0), q) })
         let engine = NemotronDecisionEngine(
-            model: TinyModel.makeNemotronDecision(), tokenizer: ByteTokenizer(),
+            model: try TinyModel.makeNemotronDecision(), tokenizer: ByteTokenizer(),
             prompt: try Self.template(), layout: layout
         )
         let error = await #expect(throws: BasaltError.self) {
