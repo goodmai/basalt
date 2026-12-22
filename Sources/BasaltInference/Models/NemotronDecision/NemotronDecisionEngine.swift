@@ -11,6 +11,7 @@ public actor NemotronDecisionEngine: DecisionEngine {
 
     private let config: NemotronDecisionConfig
     private let manifest: NemotronDecisionManifest
+    private let prompt: NemotronDecisionPrompt
     private var model: NemotronDecisionModel?
     private var tokenizer: (any MLXLMCommon.Tokenizer)?
     private var generation: UInt64 = 0
@@ -25,6 +26,7 @@ public actor NemotronDecisionEngine: DecisionEngine {
         let configData = try HubPathContainment.readContainedFile(configURL, under: resolvedDir)
         let loadedConfig = try NemotronDecisionConfig.decode(from: configData, path: configURL.path)
         let loadedManifest = try NemotronDecisionManifest.load(from: resolvedDir)
+        prompt = try NemotronDecisionPrompt.load(from: resolvedDir, maskTokenID: loadedConfig.maskTokenId)
         let loadedTokenizer: any MLXLMCommon.Tokenizer
         do {
             loadedTokenizer = try await DefaultTokenizerLoader().load(from: resolvedDir)
@@ -52,6 +54,7 @@ public actor NemotronDecisionEngine: DecisionEngine {
     public init(
         model: NemotronDecisionModel,
         tokenizer: any MLXLMCommon.Tokenizer,
+        prompt: NemotronDecisionPrompt,
         manifest: NemotronDecisionManifest = NemotronDecisionManifest(),
         modelID: String = "nemotron-decision",
         layout: NemotronAttentionLayout? = nil
@@ -59,6 +62,7 @@ public actor NemotronDecisionEngine: DecisionEngine {
         self.modelID = modelID
         config = model.config
         self.manifest = manifest
+        self.prompt = prompt
         self.layout = layout ?? manifest.layout
         self.model = model
         self.tokenizer = tokenizer
@@ -88,17 +92,10 @@ public actor NemotronDecisionEngine: DecisionEngine {
                 modelID: modelID
             ))
         }
-        let stateTokens = tokenizer.encode(text: request.state, addSpecialTokens: false)
-        let questionTokens = questions.map {
-            tokenizer.encode(text: NemotronDecisionCore.formatQuestion($0), addSpecialTokens: false)
+        if layout != .stateSeesOwnQuestion, labelIDsList.reduce(0, { $0 + $1.count }) > 1_024 {
+            throw .invalidRequestStructure(details: "nemotron decision: shared read exceeds 1024 candidates")
         }
-        let packed = NemotronDecisionCore.pack(
-            stateTokens: stateTokens,
-            questionTokens: questionTokens,
-            config: config,
-            layout: layout
-        )
-        try NemotronDecisionCore.validatePacked(packed, maxLength: config.effectiveMaxLength)
+        let packed = try prepareRead(state: request.state, questions: questions, tokenizer: tokenizer)
         let scoreRows = try evaluateReadouts(model: model, packed: packed, labelIDsList: labelIDsList)
         guard generation == epoch, self.model != nil else { throw .modelNotLoaded }
         let calibrated = request.calibrated != false
@@ -114,11 +111,11 @@ public actor NemotronDecisionEngine: DecisionEngine {
             answers[name] = SystemOneCore.gated(decoded, abstainBelow: request.abstainBelow, minMargin: request.minMargin)
         }
         let usage = SystemOneUsage(
-            prefixTokens: stateTokens.count,
+            prefixTokens: packed.stateRanges.first?.count ?? 0,
             candidateBranches: questions.count,
             prefixEvaluations: packed.stateRanges.count,
             branchForwardCalls: 1,
-            suffixTokens: questionTokens.reduce(0) { $0 + $1.count }
+            suffixTokens: packed.questionRanges.reduce(0) { $0 + $1.count }
         )
         return SystemOneResponse(
             model: modelID,
@@ -137,7 +134,11 @@ extension NemotronDecisionEngine {
     ) throws(BasaltError) -> [[Double]] {
         let length = packed.tokenIDs.count
         let inputIDs = MLXArray(packed.tokenIDs.map(Int32.init)).reshaped(1, length)
-        let mask = MLXArray(NemotronDecisionCore.attentionMask(for: packed)).reshaped(1, 1, length, length)
+        let mask: MLXArray? = if packed.requiresMask {
+            MLXArray(try NemotronDecisionCore.attentionMask(for: packed)).reshaped(1, 1, length, length)
+        } else {
+            nil
+        }
         let positions: MLXArray? = packed.hasSequentialPositions ? nil : MLXArray(packed.positions.map(Int32.init))
         let logits = model.readoutLogits(inputIDs, marks: packed.marks, attentionMask: mask, positions: positions).asType(.float32)
         var slices: [MLXArray] = []
@@ -199,5 +200,35 @@ extension NemotronDecisionEngine {
             resolved.append(tokenID)
         }
         return resolved
+    }
+}
+
+extension NemotronDecisionEngine {
+    private func prepareRead(
+        state: String, questions: [SystemOneQuestion], tokenizer: any MLXLMCommon.Tokenizer
+    ) throws(BasaltError) -> NemotronPackedSequence {
+        guard prompt.maskTokenID == config.maskTokenId else {
+            throw .modelConfigurationInvalid(path: modelID, reason: "mismatched decision readout token")
+        }
+        let stateTokens = tokenizer.encode(text: try prompt.state(state), addSpecialTokens: false)
+        let limit = NemotronDecisionCore.tokenLimit(config: config, layout: layout, questions: questions.count)
+        let copies = layout == .stateSeesOwnQuestion ? questions.count : 1
+        guard stateTokens.count < limit, stateTokens.count + 1 <= limit / copies else {
+            throw .contextLengthExceeded(maxTokens: limit, requested: max(limit + 1, stateTokens.count))
+        }
+        var used = (stateTokens.count + 1) * copies
+        var questionTokens: [[Int]] = []
+        for question in questions {
+            let text = try prompt.question(question, labels: manifest.labels(for: question.type))
+            let tokens = tokenizer.encode(text: text, addSpecialTokens: false)
+            guard tokens.count < limit - used else {
+                throw .contextLengthExceeded(maxTokens: limit, requested: max(limit + 1, tokens.count))
+            }
+            used += tokens.count + 1
+            questionTokens.append(tokens)
+        }
+        return try NemotronDecisionCore.pack(
+            stateTokens: stateTokens, questionTokens: questionTokens, config: config, layout: layout
+        )
     }
 }

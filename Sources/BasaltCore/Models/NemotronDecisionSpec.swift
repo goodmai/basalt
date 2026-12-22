@@ -411,6 +411,10 @@ public struct NemotronPackedSequence: Sendable, Equatable {
     public let marks: [Int]
     public let layout: NemotronAttentionLayout
 
+    package var requiresMask: Bool {
+        NemotronDecisionCore.needsMask(layout: layout, questions: questionRanges.count)
+    }
+
     public var hasSequentialPositions: Bool {
         for idx in positions.indices where positions[idx] != idx {
             return false
@@ -420,32 +424,25 @@ public struct NemotronPackedSequence: Sendable, Equatable {
 }
 
 public enum NemotronDecisionCore {
-    public static func formatQuestion(_ question: SystemOneQuestion) -> String {
-        let (keys, descriptions) = SystemOneCore.options(question)
-        let lines = zip(keys, descriptions).map { "\($0): \($1)" }.joined(separator: "\n")
-        return "Question (\(question.type.rawValue)): \(question.instructions)\n\(lines)\nAnswer:"
-    }
-
     public static func pack(
         stateTokens: [Int],
         questionTokens: [[Int]],
         config: NemotronDecisionConfig,
         layout: NemotronAttentionLayout = .stateSeesOwnQuestion
-    ) -> NemotronPackedSequence {
-        guard !questionTokens.isEmpty else {
-            return NemotronPackedSequence(tokenIDs: [], positions: [], owners: [], stateRanges: [], questionRanges: [], marks: [], layout: layout)
-        }
-        let stateSeg = buildStateSegment(stateTokens, config: config)
-        let questionSegs = questionTokens.map { buildQuestionSegment($0, maskTokenId: config.maskTokenId) }
+    ) throws(BasaltError) -> NemotronPackedSequence {
+        try validateSegments(state: stateTokens, questions: questionTokens, config: config, layout: layout)
+        let stateSeg = stateTokens + [config.stateEndTokenId]
+        let questionSegs = questionTokens.map { $0 + [config.maskTokenId] }
         if layout == .stateSeesOwnQuestion {
             return packIsolated(stateSeg: stateSeg, questionSegs: questionSegs, layout: layout)
         }
         return packSharedState(stateSeg: stateSeg, questionSegs: questionSegs, layout: layout)
     }
 
-    public static func attentionMask(for packed: NemotronPackedSequence) -> [Bool] {
+    public static func attentionMask(for packed: NemotronPackedSequence) throws(BasaltError) -> [Bool] {
         let length = packed.tokenIDs.count
-        guard length > 0 else { return [] }
+        guard length <= maxDenseTokens else { throw .contextLengthExceeded(maxTokens: maxDenseTokens, requested: length) }
+        try validatePacked(packed, maxLength: maxDenseTokens)
         var mask = Array(repeating: false, count: length * length)
         let stateSeesSharedQuestions = packed.layout == .stateSeesAllQuestions
             || (packed.layout == .stateSeesOwnQuestion && packed.questionRanges.count == 1)
@@ -506,27 +503,6 @@ public enum NemotronDecisionCore {
         }
     }
 
-    private static func buildStateSegment(_ tokens: [Int], config: NemotronDecisionConfig) -> [Int] {
-        var result: [Int] = []
-        result.reserveCapacity(tokens.count + 2)
-        if let bos = config.bosTokenId, tokens.first != bos {
-            result.append(bos)
-        }
-        result.append(contentsOf: tokens)
-        if result.last != config.stateEndTokenId {
-            result.append(config.stateEndTokenId)
-        }
-        return result
-    }
-
-    private static func buildQuestionSegment(_ tokens: [Int], maskTokenId: Int) -> [Int] {
-        var result = tokens
-        if result.last != maskTokenId {
-            result.append(maskTokenId)
-        }
-        return result
-    }
-
     private static func packIsolated(
         stateSeg: [Int],
         questionSegs: [[Int]],
@@ -572,7 +548,7 @@ public enum NemotronDecisionCore {
         for (index, qSeg) in questionSegs.enumerated() {
             let qStart = ids.count
             ids.append(contentsOf: qSeg)
-            positions.append(contentsOf: qStart ..< ids.count)
+            positions.append(contentsOf: stateSeg.count ..< (stateSeg.count + qSeg.count))
             owners.append(contentsOf: repeatElement(index + 1, count: qSeg.count))
             questionRanges.append(qStart ..< ids.count)
             marks.append(ids.count)

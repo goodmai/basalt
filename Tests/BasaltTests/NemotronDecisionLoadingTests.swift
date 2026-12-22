@@ -128,6 +128,17 @@ extension NemotronDecisionLoadingTests {
             .write(to: dir.appending(component: "tokenizer.json"))
         try Data(#"{"labels":{"noul":[1,2]}}"#.utf8)
             .write(to: dir.appending(component: "decision.json"))
+        let template = """
+        {%- if decision_part != 'question' -%}
+        {{- 'SYS\\n<|im_start|>user\\n' -}}
+        {%- endif -%}
+        {{- decision_content -}}
+        {%- if decision_part != 'state' -%}
+        {{- '<|im_end|>\\n<|im_start|>assistant\\n<think></think><SPECIAL_100>' -}}
+        {%- endif -%}
+        """
+        try Data(template.utf8)
+            .write(to: dir.appending(component: "decision_template.jinja"))
     }
 
     private static func makeBundle(

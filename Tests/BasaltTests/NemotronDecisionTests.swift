@@ -127,12 +127,12 @@ struct NemotronDecisionSpecTests {
     }
 
     @Test("Builds exact bidirectional masks for all three packed attention layouts")
-    func packedAttentionLayouts() {
+    func packedAttentionLayouts() throws {
         let config = TinyModel.nemotronDecisionConfig
         let state = [1, 10, 11]
         let questions = [[20, 21], [30, 31, 32]]
 
-        let own = NemotronDecisionCore.pack(stateTokens: state, questionTokens: questions, config: config, layout: .stateSeesOwnQuestion)
+        let own = try NemotronDecisionCore.pack(stateTokens: state, questionTokens: questions, config: config, layout: .stateSeesOwnQuestion)
         #expect(own.stateRanges.count == 2)
         #expect(own.questionRanges.count == 2)
         #expect(own.marks == own.questionRanges.map(\.upperBound))
@@ -140,7 +140,7 @@ struct NemotronDecisionSpecTests {
         #expect(own.tokenIDs[own.marks[0] - 1] == config.maskTokenId)
         #expect(own.tokenIDs[own.marks[1] - 1] == config.maskTokenId)
         #expect(own.positions == [0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 7])
-        let ownMask = NemotronDecisionCore.attentionMask(for: own)
+        let ownMask = try NemotronDecisionCore.attentionMask(for: own)
         let ownLen = own.tokenIDs.count
         #expect(ownMask[0 * ownLen + 5] == true)
         #expect(ownMask[0 * ownLen + 7] == false)
@@ -149,11 +149,11 @@ struct NemotronDecisionSpecTests {
         #expect(ownMask[10 * ownLen + 7] == true)
         #expect(ownMask[10 * ownLen + 2] == false)
 
-        let noQ = NemotronDecisionCore.pack(stateTokens: state, questionTokens: questions, config: config, layout: .stateSeesNoQuestions)
+        let noQ = try NemotronDecisionCore.pack(stateTokens: state, questionTokens: questions, config: config, layout: .stateSeesNoQuestions)
         let noQLen = noQ.tokenIDs.count
-        let noQMask = NemotronDecisionCore.attentionMask(for: noQ)
+        let noQMask = try NemotronDecisionCore.attentionMask(for: noQ)
         #expect(noQ.stateRanges.count == 1)
-        #expect(noQ.hasSequentialPositions)
+        #expect(noQ.positions == [0, 1, 2, 3, 4, 5, 6, 4, 5, 6, 7])
         #expect(noQMask[0 * noQLen + 3] == true)
         #expect(noQMask[0 * noQLen + 4] == false)
         #expect(noQMask[4 * noQLen + 0] == true)
@@ -162,10 +162,11 @@ struct NemotronDecisionSpecTests {
         #expect(noQMask[7 * noQLen + 4] == false)
         #expect(noQMask[7 * noQLen + 0] == true)
 
-        let allQ = NemotronDecisionCore.pack(stateTokens: state, questionTokens: questions, config: config, layout: .stateSeesAllQuestions)
+        let allQ = try NemotronDecisionCore.pack(stateTokens: state, questionTokens: questions, config: config, layout: .stateSeesAllQuestions)
         let allQLen = allQ.tokenIDs.count
-        let allQMask = NemotronDecisionCore.attentionMask(for: allQ)
-        #expect(allQ.hasSequentialPositions)
+        let allQMask = try NemotronDecisionCore.attentionMask(for: allQ)
+        #expect(allQ.positions == noQ.positions)
+        #expect(!allQ.hasSequentialPositions)
         #expect(allQMask[0 * allQLen + 4] == true)
         #expect(allQMask[0 * allQLen + 7] == true)
         #expect(allQMask[4 * allQLen + 7] == false)
@@ -218,10 +219,10 @@ struct NemotronDecisionRuntimeTests {
     }
 
     @Test("Readout-only lm_head matches full lm_head gathered at marks - 1 across all three layouts")
-    func readoutParity() {
+    func readoutParity() throws {
         let model = TinyModel.makeNemotronDecision()
         for layout in NemotronAttentionLayout.allCases {
-            let packed = NemotronDecisionCore.pack(
+            let packed = try NemotronDecisionCore.pack(
                 stateTokens: [10, 11, 12],
                 questionTokens: [[20, 21], [30, 31, 32]],
                 config: model.config,
@@ -229,7 +230,7 @@ struct NemotronDecisionRuntimeTests {
             )
             let length = packed.tokenIDs.count
             let ids = MLXArray(packed.tokenIDs.map(Int32.init)).reshaped(1, length)
-            let mask = MLXArray(NemotronDecisionCore.attentionMask(for: packed)).reshaped(1, 1, length, length)
+            let mask = MLXArray(try NemotronDecisionCore.attentionMask(for: packed)).reshaped(1, 1, length, length)
             let positions: MLXArray? = packed.hasSequentialPositions ? nil : MLXArray(packed.positions.map(Int32.init))
             let readout = model.readoutLogits(ids, marks: packed.marks, attentionMask: mask, positions: positions).asType(.float32)
             let full = model.fullLogits(ids, attentionMask: mask, positions: positions).asType(.float32)
@@ -263,9 +264,15 @@ struct NemotronDecisionRuntimeTests {
             temperatures: [.noul: 2.0, .choice: 0.5, .score: 1.5],
             layout: .stateSeesNoQuestions
         )
+        var config = TinyModel.nemotronDecisionConfig
+        config.maskTokenId = 253
+        config.stateEndTokenId = 254
+        config.modelMaxLength = 1_024
+        config.maxPositionEmbeddings = 1_024
         let engine = NemotronDecisionEngine(
-            model: TinyModel.makeNemotronDecision(),
+            model: TinyModel.makeNemotronDecision(config: config),
             tokenizer: ByteTokenizer(),
+            prompt: try NemotronPromptTests.template(),
             manifest: manifest,
             modelID: "tiny-nemotron-decision"
         )
