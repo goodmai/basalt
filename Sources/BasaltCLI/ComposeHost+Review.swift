@@ -99,7 +99,7 @@ extension ComposeHost {
         guard available else { throw .refused }
         let prior = deployments.previous != nil
         guard diff.restart == nil, diff.refusal == nil else { return .init(diff, canRollback: prior) }
-        if proposal.target.spec == spec && proposal.target.revision == presetRevision {
+        if proposal.target.spec == spec {
             return .init(diff, canRollback: prior, unchanged: true)
         }
         guard let token = issueTicket(proposal.binding, inventory: proposal.inventory) else { throw .changed }
@@ -110,7 +110,7 @@ extension ComposeHost {
         _ proposal: Proposal, ticket: ComposeDeploymentBook.Ticket
     ) async throws(ComposeBlockAPI.Failure) -> ComposeBlockAPI.Preview {
         guard ticket.matches(proposal.binding, inventory: proposal.inventory),
-              spec != proposal.target.spec || presetRevision != proposal.target.revision else { throw .changed }
+              spec != proposal.target.spec else { throw .changed }
         let id = UUID()
         let operation = proposal.binding.operation
         let diff: ComposeDiff

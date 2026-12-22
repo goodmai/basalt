@@ -422,4 +422,28 @@ extension ComposePreviewEpochTests {
         #expect(await host.deployments.previous == nil)
         #expect(!(await host.deployments.degraded))
     }
+
+    @Test("A file-booted editable graph previews as unchanged before apply and after rollback (#1674)")
+    func fileBootedUnchangedPreview() async throws {
+        let gate = FirstAdmission()
+        await gate.release()
+        let initial = try Self.source("text").yaml
+        let fileContext = ComposeContext(base: URL(fileURLWithPath: "/tmp/compose-gate"))
+        let fileDoc = try ComposeFile.document(initial, file: "/tmp/compose-gate/graph.yaml", context: fileContext)
+        let inlineDoc = try ComposeHost.resolvePreset(ComposeApply(yaml: initial))
+        try #require(fileDoc.revision != inlineDoc.revision)
+        let host = try await Self.makeHost(gate, revision: fileDoc.revision)
+        let before = try await host.review(.preview(initial))
+        #expect(before.status == .unchanged && before.token == nil)
+        let next = try Self.source("json").yaml
+        let apply = try await Self.application(host, next)
+        _ = try await host.review(apply)
+        #expect(await host.presetRevision != fileDoc.revision)
+        let back = try await host.review(.previewRollback)
+        let token = try #require(back.token)
+        _ = try await host.review(.rollback(.init(token: token)))
+        #expect(await host.presetRevision == fileDoc.revision)
+        let after = try await host.review(.preview(initial))
+        #expect(after.status == .unchanged && after.token == nil)
+    }
 }
