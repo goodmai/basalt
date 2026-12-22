@@ -42,17 +42,17 @@ extension ComposeHost {
         return pinned
     }
 
-    func verifyInventory(_ next: ComposeSpec) async throws(BasaltError) {
+    func verifyInventory(_ next: ComposeSpec, targets: [String: ComposeHeld]? = nil) async throws(BasaltError) {
         guard let inventory else { return }
-        guard await canPublishBlocks(), inventory == ComposeReviewCache(spec, next, cached: services.cached) else {
+        guard await canPublishBlocks(checking: targets), inventory == ComposeReviewCache(spec, next, cached: services.cached) else {
             throw .serverBusy(retryAfterSeconds: 5)
         }
         guard !Task.isCancelled else { throw .cancelled }
     }
 
-    func canPublishBlocks() async -> Bool {
+    func canPublishBlocks(checking overrideTargets: [String: ComposeHeld]? = nil) async -> Bool {
         guard await chat.adapterNames.isEmpty else { return false }
-        for item in held.values {
+        for item in (overrideTargets ?? held).values {
             switch item {
             case .resident(let engine):
                 if !(await engine.adapterNames.isEmpty) { return false }

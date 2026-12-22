@@ -232,7 +232,9 @@ extension ModelFitAnalyzer {
     static func isDenseOrStackedFeedForwardKey(_ key: String) -> Bool {
         key.contains(".feed_forward.up_proj.") || key.contains(".feed_forward.down_proj.")
     }
+}
 
+extension ModelFitAnalyzer {
     static func stackedTensorBytes(
         key: String, entries: [String: Any], headerLength: Int, fileSize: Int64,
         pairedWeightExperts: [String: Int]? = nil
@@ -263,9 +265,7 @@ extension ModelFitAnalyzer {
         }
         return auxiliaryStackedBytes(key: key, shape: parsed.shape, spanBytes: parsed.spanBytes)
     }
-}
 
-extension ModelFitAnalyzer {
     public static func photonKVFootprint(
         directory: URL,
         contextLength: Int = residentContextFloor

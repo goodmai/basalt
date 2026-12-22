@@ -152,6 +152,7 @@ actor ComposeHost {
             let built = try await systems(for: next, held: targets, defaultDecisions: nil)
             try await installAdapters(next, targets, attempt: &attempt)
             guard !Task.isCancelled else { throw BasaltError.cancelled }
+            try await verifyInventory(next, targets: targets)
             let previous = ComposeDeploymentBook.State(spec: spec, revision: presetRevision)
             let prior = undoable ? cached.map { ComposeDeploymentBook.RestorePoint(state: previous, inventory: $0) } : nil
             await withTaskCancellationShield {

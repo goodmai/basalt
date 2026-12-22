@@ -13,6 +13,11 @@ struct ComposePreviewEpochTests {
         nonisolated let entered = AsyncStream<Void>.makeStream()
         private var reached = false
         private var ticket: CheckedContinuation<Void, Never>?
+        private(set) var loaded: ModelOrchestratorActor<MLXInferenceEngine>?
+
+        func record(_ model: ModelOrchestratorActor<MLXInferenceEngine>) {
+            loaded = model
+        }
 
         func pauseOnce() async {
             guard !reached else { return }
@@ -44,7 +49,8 @@ struct ComposePreviewEpochTests {
 
     private static func makeHost(
         _ gate: FirstAdmission, revision: String? = nil, selection: Selection? = nil,
-        owner: ModelOrchestratorActor<MLXInferenceEngine>? = nil, managed: URL? = nil
+        owner: ModelOrchestratorActor<MLXInferenceEngine>? = nil, managed: URL? = nil,
+        loadGate: FirstAdmission? = nil
     ) async throws -> ComposeHost {
         var spec = try ComposeHost.parse(source("text"))
         if let managed {
@@ -57,7 +63,13 @@ struct ComposePreviewEpochTests {
             resolve: { _ in
                 Issue.record("An editor must not enter the downloading resolver")
                 throw BasaltError.modelNotLoaded
-            }, load: { _, _, _, _ in chat }, decider: { _ in throw BasaltError.modelNotLoaded },
+            }, load: { _, _, _, _ in
+                guard let loadGate else { return chat }
+                let fresh = ModelOrchestratorActor(engine: MLXInferenceEngine(), telemetry: TelemetryTracker())
+                await loadGate.record(fresh)
+                await loadGate.pauseOnce()
+                return fresh
+            }, decider: { _ in throw BasaltError.modelNotLoaded },
             decisions: { _, _, _, _, _ in nil }, key: { _ in "" }, cloudLimits: { _ in [:] },
             cached: { source in
                 let version = selection?.version.load(ordering: .acquiring) ?? 0
@@ -73,7 +85,9 @@ struct ComposePreviewEpochTests {
             chat: chat, decider: nil, decisions: nil, cloudGate: CloudGate(limits: [:], storage: nil),
             startup: PipelineStages(), besideDecode: true)
         start.presetRevision = revision
-        start.admission = ComposeAdmission(sizes: ComposeFileTests.sizes(["org/chat": ComposeFileTests.gb])) {
+        start.admission = ComposeAdmission(
+            sizes: ComposeFileTests.sizes(["org/chat": ComposeFileTests.gb, "org/other": ComposeFileTests.gb])
+        ) {
             await gate.pauseOnce()
             return (16 * ComposeFileTests.gb, .desktop)
         }
@@ -366,5 +380,46 @@ extension ComposePreviewEpochTests {
         #expect(await host.registered[name]?["a"]?.path == first.path)
         #expect(!(await host.recoverAdapters([name])))
         #expect(await host.failures[name] != nil)
+    }
+}
+
+extension ComposePreviewEpochTests {
+    @Test("Inventory drift while loading new targets rejects publication and rolls back cleanly (#1674)")
+    func driftDuringLoad() async throws {
+        let gate = FirstAdmission()
+        await gate.release()
+        let loadGate = FirstAdmission()
+        let selected = Selection()
+        let host = try await Self.makeHost(gate, selection: selected, loadGate: loadGate)
+        let before = await host.spec
+        let graph = ComposeBlockGraph(
+            nodes: [
+                ComposeBlockNode(id: "chat", kind: .model, label: "Chat", modelOrRef: "org/chat"),
+                ComposeBlockNode(id: "other", kind: .model, label: "Other", modelOrRef: "org/other"),
+                ComposeBlockNode(id: "result", kind: .output, label: "Result", modelOrRef: "text")
+            ],
+            edges: [
+                ComposeBlockEdge(from: "chat", to: "other"),
+                ComposeBlockEdge(from: "other", to: "result")
+            ]
+        )
+        let yaml = try graph.compileComposeV3YAML(name: "preview", distillation: nil)
+        let request = try await Self.application(host, yaml)
+        let job = Task {
+            defer { loadGate.entered.continuation.finish() }
+            return try await host.review(request)
+        }
+        var entries = loadGate.entered.stream.makeAsyncIterator()
+        let entered = await entries.next() != nil
+        selected.version.store(2, ordering: .releasing)
+        await loadGate.release()
+        try #require(entered)
+        await #expect(throws: ComposeBlockAPI.Failure.changed) { _ = try await job.value }
+        let fresh = try #require(await loadGate.loaded)
+        #expect(!(await fresh.isLoaded))
+        #expect(await host.held["other"] == nil)
+        #expect(await host.spec == before)
+        #expect(await host.deployments.previous == nil)
+        #expect(!(await host.deployments.degraded))
     }
 }
