@@ -162,7 +162,9 @@ extension DFlashMACaQTests {
         cfg.selectorVocabSize = 128
         return cfg
     }
+}
 
+extension DFlashMACaQTests {
     static func makeFixture(
         target: any LanguageModel,
         bits: Int,

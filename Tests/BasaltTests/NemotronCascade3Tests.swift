@@ -191,7 +191,9 @@ struct NemotronCascade3Tests {
         #expect(abs(stagedNext.asType(.float32) - stagedRefNext.asType(.float32)).max().item(Float.self) <= 1e-4)
         #expect(argMax(stagedNext, axis: -1).asArray(Int.self) == argMax(stagedRefNext, axis: -1).asArray(Int.self))
     }
+}
 
+extension NemotronCascade3Tests {
     @Test("DFlash2AuxHiddenProbe preset and scaled layer taps match across direct, wrapped, rewind and missing-layer paths (#228)")
     func dflash2AuxHiddenProbeParity() throws {
         let preset = NemotronLightningModel.makeCascade3DFlash2Config()
