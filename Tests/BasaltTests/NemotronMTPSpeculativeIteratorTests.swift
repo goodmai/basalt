@@ -84,46 +84,151 @@ struct NemotronMTPSpeculativeIteratorTests {
 }
 
 extension NemotronMTPSpeculativeIteratorTests {
-    @Test("Early stop via discardGeneratedToken and finalize rewinds unconsumed lookahead to exact reference cache state")
-    func earlyStopAndFinalizeRewindLookahead() throws {
+    @Test("Real generateTask cancellation after accepted draft leaves zero lookahead and disarms cache (#1692)")
+    func cancellationViaGenerateTaskLeavesNoLookaheadAndDisarms() async throws {
         let model = try TinyModel.makeNemotronCascade3(seed: 16927, pattern: "ME*EM")
         let prompt: [Int32] = (0 ..< 20).map { Int32(3 + ($0 * 5) % 90) }
         let full = try Self.plainGreedy(model: model, prompt: prompt, count: 6).tokens
         let oracle = OracleGreedyDrafter(tokens: Array(full[1 ... 3]).map(Int32.init))
-
-        for useDiscard in [true, false] {
-            let cache = try model.newCache(parameters: nil)
-            let params = GenerateParameters(maxTokens: 10, temperature: 0)
-            var iterator = try NemotronMTPSpeculativeIterator(
-                input: LMInput(tokens: MLXArray(prompt)),
-                mainModel: model,
-                drafter: oracle,
-                mainCache: cache,
-                parameters: params,
-                options: NemotronMTPOptions(blockSize: 4)
-            )
-            let first = try #require(iterator.next())
-            #expect(first == full[0])
-            let second = try #require(iterator.next())
-            #expect(second == full[1])
-            #expect(iterator.acceptedDraftTokens >= 2)
-            #expect(iterator.committedPendingTokenCount >= 2)
-
-            if useDiscard {
-                iterator.discardGeneratedToken()
-            } else {
-                iterator.finalize()
+        let cache = try model.newCache(parameters: nil)
+        let iterator = try NemotronMTPSpeculativeIterator(
+            input: LMInput(tokens: MLXArray(prompt)),
+            mainModel: model,
+            drafter: oracle,
+            mainCache: cache,
+            parameters: GenerateParameters(maxTokens: 10, temperature: 0),
+            options: NemotronMTPOptions(blockSize: 4)
+        )
+        let (stream, task) = generateTask(
+            promptTokenCount: prompt.count,
+            modelConfiguration: ModelConfiguration(id: "nemotron-cancel"),
+            tokenizer: ByteTokenizer(),
+            iterator: iterator
+        )
+        var emitted = ""
+        for await event in stream {
+            if case .chunk(let text) = event {
+                emitted.append(text)
+                if emitted.unicodeScalars.count >= 2 {
+                    task.cancel()
+                    break
+                }
             }
-            #expect(Self.mambasDisarmed(in: cache))
-            let expectedOffset = prompt.count + 2
-            #expect(cache.allSatisfy { $0.offset == expectedOffset })
-
-            let refCache = try model.newCache(parameters: nil)
-            let refInput = prompt + [Int32(full[0]), Int32(full[1])]
-            eval(model(MLXArray(refInput).reshaped(1, refInput.count), cache: refCache))
-            let continuation = MLXArray([Int32(full[2])]).reshaped(1, 1)
-            try NemotronMambaRewindContractTests.assertCachesMatch(cache, refCache, model: model, continuation: continuation)
         }
+        await task.value
+        #expect(emitted.unicodeScalars.count == 2)
+        #expect(Self.mambasDisarmed(in: cache))
+        #expect(cache.allSatisfy { $0.offset == prompt.count + 2 })
+        let refCache = try model.newCache(parameters: nil)
+        let refInput = prompt + [Int32(full[0]), Int32(full[1])]
+        eval(model(MLXArray(refInput).reshaped(1, refInput.count), cache: refCache))
+        let continuation = MLXArray([Int32(full[2])]).reshaped(1, 1)
+        try NemotronMambaRewindContractTests.assertCachesMatch(cache, refCache, model: model, continuation: continuation)
+    }
+
+    @Test("Real generateTask stop-token exit leaves zero lookahead and disarms cache (#1692)")
+    func stopTokenViaGenerateTaskLeavesNoLookaheadAndDisarms() async throws {
+        let model = try TinyModel.makeNemotronCascade3(seed: 16927, pattern: "ME*EM")
+        let prompt: [Int32] = (0 ..< 20).map { Int32(3 + ($0 * 5) % 90) }
+        let full = try Self.plainGreedy(model: model, prompt: prompt, count: 6).tokens
+        try #require(full[0] != full[1])
+        let oracle = OracleGreedyDrafter(tokens: Array(full[1 ... 3]).map(Int32.init))
+        let cache = try model.newCache(parameters: nil)
+        let iterator = try NemotronMTPSpeculativeIterator(
+            input: LMInput(tokens: MLXArray(prompt)),
+            mainModel: model,
+            drafter: oracle,
+            mainCache: cache,
+            parameters: GenerateParameters(maxTokens: 10, temperature: 0),
+            options: NemotronMTPOptions(blockSize: 4)
+        )
+        let (stream, task) = generateTask(
+            promptTokenCount: prompt.count,
+            modelConfiguration: ModelConfiguration(id: "nemotron-stop", eosTokenIds: [full[1]]),
+            tokenizer: ByteTokenizer(),
+            iterator: iterator
+        )
+        var completion: GenerateCompletionInfo?
+        for await event in stream {
+            if case .info(let info) = event { completion = info }
+        }
+        await task.value
+        #expect(completion?.stopReason == .stop)
+        #expect(Self.mambasDisarmed(in: cache))
+        #expect(cache.allSatisfy { $0.offset == prompt.count + 2 })
+        let refCache = try model.newCache(parameters: nil)
+        let refInput = prompt + [Int32(full[0]), Int32(full[1])]
+        eval(model(MLXArray(refInput).reshaped(1, refInput.count), cache: refCache))
+        let continuation = MLXArray([Int32(full[2])]).reshaped(1, 1)
+        try NemotronMambaRewindContractTests.assertCachesMatch(cache, refCache, model: model, continuation: continuation)
+    }
+}
+
+extension NemotronMTPSpeculativeIteratorTests {
+    @Test("GenerationLauncher.handOffMTP falls back to ordinary TokenIterator on RotatingKVCache with exact parity and nil telemetry (#1692)", arguments: [0, 2])
+    func handOffMTPFallbackForRotatingKV(keep: Int) async throws {
+        let model = try TinyModel.makeNemotronCascade3(seed: 16926, pattern: "ME*EM")
+        let prompt: [Int32] = (0 ..< 8).map { Int32(2 + ($0 * 3) % 90) }
+        let drafter = NemotronHMTPDraftModel(model.configuration, moeLatentSize: model.moeLatentSize)
+        eval(drafter)
+
+        func makeRotating() throws -> [any KVCache] {
+            try model.newCache(parameters: nil).map { layer -> any KVCache in
+                layer is NemotronMambaCache ? layer : RotatingKVCache(maxSize: 6, keep: keep)
+            }
+        }
+
+        let refCache = try makeRotating()
+        var logits = model(MLXArray(prompt).reshaped(1, prompt.count), cache: refCache)
+        var expected: [Int] = []
+        for _ in 0 ..< 6 {
+            let tok = argMax(logits[0..., -1, 0...], axis: -1).item(Int.self)
+            expected.append(tok)
+            if expected.count < 6 {
+                logits = model(MLXArray([Int32(tok)]).reshaped(1, 1), cache: refCache)
+            }
+        }
+
+        let cache = try makeRotating()
+        let context = ModelContext(
+            configuration: ModelConfiguration(id: "nemotron-rot"),
+            model: model,
+            processor: ByteInputProcessor(),
+            tokenizer: ByteTokenizer()
+        )
+        let params = GenerateParameters(maxTokens: 6, temperature: 0)
+        let launcher = GenerationLauncher(
+            input: LMInput(tokens: MLXArray(prompt)),
+            params: params,
+            components: GenerationComponents(),
+            tools: nil,
+            context: context,
+            started: .now
+        )
+        let (stream, task, _, _) = try launcher.handOffMTP(
+            input: LMInput(tokens: MLXArray(prompt)),
+            target: model,
+            drafter: drafter,
+            mainCache: cache,
+            drafterState: nil,
+            options: MTPHandoffOptions(blockSize: 4, promptTokens: prompt.count, parameters: params)
+        )
+        var output = ""
+        var completion: GenerateCompletionInfo?
+        for await event in stream {
+            switch event {
+            case .chunk(let text): output.append(text)
+            case .info(let info): completion = info
+            case .toolCall: break
+            }
+        }
+        await task.value
+        let info = try #require(completion)
+        #expect(output == ByteTokenizer().decode(tokenIds: expected, skipSpecialTokens: false))
+        #expect(info.speculativeDecodingTelemetry == nil)
+        #expect(info.proposedDraftTokens == nil)
+        #expect(info.acceptedDraftTokens == nil)
+        #expect(Self.mambasDisarmed(in: cache))
     }
 
     @Test("Non-greedy temperature with requiresGreedySampling runs passthrough >16 tokens while keeping cache disarmed")
@@ -153,7 +258,7 @@ extension NemotronMTPSpeculativeIteratorTests {
         #expect(Self.mambasDisarmed(in: cache))
     }
 
-    @Test("Startup probe fails closed with NemotronMTPError.nonStageableCache on masked Mamba or non-stageable layer and leaves cache disarmed")
+    @Test("Startup probe fails closed with NemotronMTPError.nonStageableCache on masked Mamba, rotating KV, or non-stageable layer and leaves cache disarmed")
     func startupProbeFailsClosedAndDisarms() throws {
         let model = try TinyModel.makeNemotronCascade3(seed: 16929, pattern: "ME*EM")
         let drafter = NemotronHMTPDraftModel(model.configuration, moeLatentSize: model.moeLatentSize)
@@ -175,6 +280,24 @@ extension NemotronMTPSpeculativeIteratorTests {
             )
         }
         #expect(Self.mambasDisarmed(in: maskedCache))
+
+        for keep in [0, 2] {
+            let rotatingCache = try model.newCache(parameters: nil).map { layer -> any KVCache in
+                layer is NemotronMambaCache ? layer : RotatingKVCache(maxSize: 6, keep: keep)
+            }
+            #expect(throws: NemotronMTPError.nonStageableCache) {
+                _ = try NemotronMTPSpeculativeIterator(
+                    input: LMInput(tokens: prompt),
+                    mainModel: model,
+                    drafter: drafter,
+                    mainCache: rotatingCache,
+                    parameters: GenerateParameters(maxTokens: 4, temperature: 0),
+                    options: NemotronMTPOptions(blockSize: 2)
+                )
+            }
+            #expect(rotatingCache.allSatisfy { $0.offset == 0 })
+            #expect(Self.mambasDisarmed(in: rotatingCache))
+        }
 
         var mixedCache = try model.newCache(parameters: nil)
         mixedCache.append(FastWeightLayerCache(chunkSize: 4, slotCount: 2))

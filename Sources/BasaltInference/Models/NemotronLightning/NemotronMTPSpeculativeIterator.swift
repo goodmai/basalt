@@ -25,6 +25,8 @@ package struct NemotronMTPOptions {
 }
 
 package struct NemotronMTPSpeculativeIterator: TokenIteratorProtocol, MTPStatsCollecting {
+    package static let maximumSafeBlockSize = 2
+
     public let maxTokens: Int?
     public private(set) var tokenCount: Int = 0
     public private(set) var promptPrefillTime: TimeInterval = 0
@@ -88,7 +90,7 @@ package struct NemotronMTPSpeculativeIterator: TokenIteratorProtocol, MTPStatsCo
         let effectiveBlockSize = min(
             options.blockSize,
             drafter.maximumBlockSize ?? options.blockSize,
-            NemotronMambaCache.maximumRewind
+            Self.maximumSafeBlockSize
         )
         guard effectiveBlockSize >= 2 else {
             throw NemotronMTPError.invalidEffectiveBlockSize(effectiveBlockSize)
@@ -180,6 +182,9 @@ extension NemotronMTPSpeculativeIterator {
     }
 
     private func probeCache(effectiveBlockSize: Int) throws {
+        guard NemotronLightningModel.supportsSpeculativeRewind(in: mainCache) else {
+            throw NemotronMTPError.nonStageableCache
+        }
         NemotronLightningModel.armRewind(in: mainCache)
         guard let probe = mainCacheStorage.beginRound(maximumPositions: effectiveBlockSize) else {
             NemotronLightningModel.disarmRewind(in: mainCache)

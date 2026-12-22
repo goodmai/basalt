@@ -19,6 +19,20 @@ extension GenerationLauncher {
     ) throws -> (AsyncStream<Generation>, Task<Void, Never>, TimeInterval, OnyxReasoningBox?) {
         let result: (AsyncStream<Generation>, Task<Void, Never>, TimeInterval, OnyxReasoningBox?)
         if mainCache.contains(where: { $0 is NemotronMambaCache }) {
+            if !NemotronLightningModel.supportsSpeculativeRewind(in: mainCache) {
+                NemotronLightningModel.disarmRewind(in: mainCache)
+                let fallback = try TokenIterator(
+                    input: input,
+                    model: context.model,
+                    cache: mainCache,
+                    parameters: options.parameters.lastRowPrefill,
+                    components: components
+                )
+                let liveCacheArrays = mainCache.flatMap { $0.innerState() }
+                if !liveCacheArrays.isEmpty { eval(liveCacheArrays) }
+                Stream.defaultStream.synchronize()
+                return handing(fallback, promptTokens: options.promptTokens)
+            }
             let iterator = try NemotronMTPSpeculativeIterator(
                 input: input,
                 mainModel: target,

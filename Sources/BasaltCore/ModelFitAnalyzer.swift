@@ -125,25 +125,38 @@ extension ModelFitAnalyzer {
         var ssdResidentBytes: Int64 = 0
         var sharedExpertBytes: Int64 = 0
         var weightCount = 0
-        var headers: [(entries: [String: Any], headerLength: Int, fileSize: Int64)] = []
-        headers.reserveCapacity(shards.count)
+        var pairedWeightExperts: [String: Int] = [:]
+        var deferredPreScales: [DeferredPreScale] = []
         for url in shards {
-            guard let header = readShardHeader(at: url) else { return nil }
-            headers.append(header)
+            let ok = autoreleasepool {
+                guard let header = readShardHeader(at: url),
+                      let parsed = partitionHeaderEntries(
+                          header.entries,
+                          headerLength: header.headerLength,
+                          fileSize: header.fileSize,
+                          pairedWeightExperts: [:]
+                      ) else { return false }
+                collectStackedWeightExperts(from: header.entries, into: &pairedWeightExperts)
+                collectDeferredPreScales(
+                    from: header.entries,
+                    headerLength: header.headerLength,
+                    fileSize: header.fileSize,
+                    into: &deferredPreScales
+                )
+                totalShardBytes += parsed.fileSize
+                expertBytes += parsed.expertBytes
+                ssdResidentBytes += parsed.ssdResidentBytes
+                sharedExpertBytes += parsed.sharedExpertBytes
+                weightCount += parsed.weightCount
+                return true
+            }
+            guard ok else { return nil }
         }
-        let pairedWeightExperts = collectStackedWeightExperts(from: headers)
-        for header in headers {
-            guard let parsed = partitionHeaderEntries(
-                header.entries,
-                headerLength: header.headerLength,
-                fileSize: header.fileSize,
-                pairedWeightExperts: pairedWeightExperts
-            ) else { return nil }
-            totalShardBytes += parsed.fileSize
-            expertBytes += parsed.expertBytes
-            ssdResidentBytes += parsed.ssdResidentBytes
-            sharedExpertBytes += parsed.sharedExpertBytes
-            weightCount += parsed.weightCount
+        for item in deferredPreScales {
+            if let experts = pairedWeightExperts[item.weightKey],
+               canStreamPreScale((spanBytes: item.spanBytes, shape: item.shape), experts: experts) {
+                expertBytes += Int64(item.spanBytes)
+            }
         }
         return weightCount > 0 ? StackedExpertsSummary(
             totalShardBytes: ByteCount(totalShardBytes),
@@ -152,7 +165,9 @@ extension ModelFitAnalyzer {
             sharedExpertBytes: ByteCount(sharedExpertBytes)
         ) : nil
     }
+}
 
+extension ModelFitAnalyzer {
     public static func classifyDirectory(
         _ directory: URL, workingSetBudget: ByteCount, kvBytes: ByteCount = .zero, streaming: ExpertStreaming = ExpertStreaming(),
         host: ExpertArenaHost = .current(), perLayerTableOnDisk: Bool = false

@@ -311,12 +311,33 @@ extension NemotronLightningModel {
         cache.contains { ($0 as? NemotronMambaCache)?.isRewindArmed == true }
     }
 
+    package static func supportsSpeculativeRewind(in cache: [any KVCache]) -> Bool {
+        var foundMamba = false
+        for layer in cache {
+            if let nemotron = layer as? NemotronMambaCache {
+                foundMamba = true
+                guard nemotron.makeSSMMask(N: 1) == nil else { return false }
+            } else {
+                guard layer.maxSize == nil, !(layer is RotatingKVCache), layer.isTrimmable else {
+                    return false
+                }
+            }
+        }
+        return foundMamba
+    }
+
     package static func canAcceptArmedWrite(in cache: [any KVCache], seqLen: Int) -> Bool {
         guard seqLen > 0 else { return false }
         var foundMamba = false
-        for case let nemotron as NemotronMambaCache in cache {
-            foundMamba = true
-            guard nemotron.canAcceptArmedWrite(seqLen) else { return false }
+        for layer in cache {
+            if let nemotron = layer as? NemotronMambaCache {
+                foundMamba = true
+                guard nemotron.canAcceptArmedWrite(seqLen) else { return false }
+            } else {
+                guard layer.maxSize == nil, !(layer is RotatingKVCache), layer.isTrimmable else {
+                    return false
+                }
+            }
         }
         return foundMamba
     }

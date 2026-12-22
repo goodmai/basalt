@@ -210,46 +210,63 @@ extension NemotronMambaRewindContractTests {
 }
 
 extension NemotronMambaRewindContractTests {
-    @Test("Wrapped RotatingKVCache with NemotronMambaCache stages split 2+2 writes, rolls back, commits and rewinds accurately")
-    func wrappedRotatingKVParity() throws {
+    @Test("RotatingKVCache with keep=0 and keep=2 is refused pre-mutation by supportsSpeculativeRewind and canAcceptArmedWrite (#1692)", arguments: [0, 2])
+    func rotatingKVCacheRefusedPreMutation(keep: Int) throws {
+        let model = try TinyModel.makeNemotronCascade3(seed: 16926, pattern: "ME*EM")
+        let prompt = MLXArray((0 ..< 8).map { Int32(2 + $0) }).reshaped(1, 8)
+        let write = MLXArray([Int32(20), 21]).reshaped(1, 2)
+        let cache = try model.newCache(parameters: nil).map { layer -> any KVCache in
+            layer is NemotronMambaCache ? layer : RotatingKVCache(maxSize: 6, keep: keep)
+        }
+        eval(model(prompt, cache: cache))
+        #expect(!NemotronLightningModel.supportsSpeculativeRewind(in: cache))
+        NemotronLightningModel.armRewind(in: cache)
+        #expect(!NemotronLightningModel.canAcceptArmedWrite(in: cache, seqLen: 2))
+        let storage = KVCacheStorage(cache)
+        let round = try #require(storage.beginRound(maximumPositions: 4))
+        #expect(!NemotronLightningModel.canAcceptArmedWrite(in: round.caches, seqLen: 2))
+        let before = Self.captureLayerSnapshots(cache)
+        let refused = model(write, cache: round.caches)
+        eval(refused)
+        #expect(refused.dim(1) == 0)
+        try Self.assertSnapshotsUnchanged(cache, expected: before)
+        _ = storage.rollback(round)
+        NemotronLightningModel.disarmRewind(in: cache)
+    }
+
+    @Test("KVCacheSimple + NemotronMambaCache staged split 2+2 commit retaining >=2 and rewind matches plain per-step logits and continuation (#1692)")
+    func simpleKVStagedSplitParityAndRewind() throws {
         let model = try TinyModel.makeNemotronCascade3(seed: 16926, pattern: "ME*EM")
         let prompt = MLXArray((0 ..< 8).map { Int32(2 + $0) }).reshaped(1, 8)
         let firstHalf = MLXArray([Int32(20), 21]).reshaped(1, 2)
         let secondHalf = MLXArray([Int32(22), 23]).reshaped(1, 2)
         let continuation = MLXArray([Int32(31)]).reshaped(1, 1)
 
-        func makeWrappedCache() throws -> [any KVCache] {
-            let base = try model.newCache(parameters: nil).map { layer -> any KVCache in
-                layer is NemotronMambaCache ? layer : RotatingKVCache(maxSize: 6, keep: 0)
-            }
-            return base
-        }
+        let cache = try model.newCache(parameters: nil)
+        eval(model(prompt, cache: cache))
+        #expect(NemotronLightningModel.supportsSpeculativeRewind(in: cache))
+        let refSteps = try model.newCache(parameters: nil)
+        eval(model(prompt, cache: refSteps))
+        let refFirst = model(firstHalf, cache: refSteps)
+        let refSecond = model(secondHalf, cache: refSteps)
+        eval(refFirst, refSecond)
 
-        let rbCache = try makeWrappedCache()
-        eval(model(prompt, cache: rbCache))
-        NemotronLightningModel.armRewind(in: rbCache)
-        let rbStorage = KVCacheStorage(rbCache)
-        let rbRound = try #require(rbStorage.beginRound(maximumPositions: 4))
-        eval(model(firstHalf, cache: rbRound.caches), model(secondHalf, cache: rbRound.caches))
-        _ = rbStorage.rollback(rbRound)
-        NemotronLightningModel.disarmRewind(in: rbCache)
-        let rbRef = try makeWrappedCache()
-        eval(model(prompt, cache: rbRef))
-        try Self.assertCachesMatch(rbCache, rbRef, model: model, continuation: continuation)
+        NemotronLightningModel.armRewind(in: cache)
+        let storage = KVCacheStorage(cache)
+        let round = try #require(storage.beginRound(maximumPositions: 4))
+        let stagedFirst = model(firstHalf, cache: round.caches)
+        let stagedSecond = model(secondHalf, cache: round.caches)
+        eval(stagedFirst, stagedSecond)
+        #expect(abs(stagedFirst.asType(.float32) - refFirst.asType(.float32)).max().item(Float.self) <= 1e-4)
+        #expect(abs(stagedSecond.asType(.float32) - refSecond.asType(.float32)).max().item(Float.self) <= 1e-4)
+        _ = storage.commit(round, retaining: 3)
+        #expect(storage.rewindLastRound(1) == 1)
+        NemotronLightningModel.disarmRewind(in: cache)
 
-        let cmCache = try makeWrappedCache()
-        eval(model(prompt, cache: cmCache))
-        NemotronLightningModel.armRewind(in: cmCache)
-        let cmStorage = KVCacheStorage(cmCache)
-        let cmRound = try #require(cmStorage.beginRound(maximumPositions: 4))
-        eval(model(firstHalf, cache: cmRound.caches), model(secondHalf, cache: cmRound.caches))
-        _ = cmStorage.commit(cmRound, retaining: 3)
-        #expect(cmStorage.rewindLastRound(2) == 2)
-        NemotronLightningModel.disarmRewind(in: cmCache)
-        let cmRef = try makeWrappedCache()
-        eval(model(prompt, cache: cmRef))
-        eval(model(MLXArray([Int32(20)]).reshaped(1, 1), cache: cmRef))
-        try Self.assertCachesMatch(cmCache, cmRef, model: model, continuation: continuation)
+        let refKept = try model.newCache(parameters: nil)
+        eval(model(prompt, cache: refKept))
+        eval(model(firstHalf, cache: refKept))
+        try Self.assertCachesMatch(cache, refKept, model: model, continuation: continuation)
     }
 
     @Test("Masked NemotronMambaCache refuses admission and forward, partial arm refuses pre-mutation, copy stays unarmed")

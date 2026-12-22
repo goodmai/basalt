@@ -143,7 +143,11 @@ extension MLXInferenceEngine {
         if let custom = try launchCustomIterator(start: start, input: input, options: options, context: context, launchParams: launchParams) {
             return custom
         }
-        if options.mtp, let drafter = context.mtpDrafter, !carriesMoreThanTokens(input) {
+        let nemotronUsesRotatingKV = context.model is NemotronLightningModel && (
+            launchParams.maxKVSize != nil
+                || prompt.reuse?.cache.layers.contains(where: { $0.maxSize != nil || $0 is RotatingKVCache }) == true
+        )
+        if options.mtp, !nemotronUsesRotatingKV, let drafter = context.mtpDrafter, !carriesMoreThanTokens(input) {
             return try start.mtp(
                 MTPRequest(drafter: drafter, blockSize: options.mtpBlockSize ?? MTPSidecar.defaultBlockSize(for: drafter), prefix: options.mtpPrefix), prompt: prompt,
                 keepsCache: options.keepsCache)
