@@ -168,7 +168,6 @@ struct NemotronCascade3Tests {
         let stagedCache = try model.newCache(parameters: nil)
         model.restoreCache(baseSnapshot, into: stagedCache)
         let storage = KVCacheStorage(stagedCache)
-        storage.commitProcessedTokens(prompt.dim(1))
         let probe = try #require(storage.beginRound(maximumPositions: 4))
         _ = model(LMInput.Text(tokens: MLXArray(stagedTokens).reshaped(1, 4)), cache: probe.caches, state: emit)
         _ = storage.rollback(probe)

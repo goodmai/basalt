@@ -212,8 +212,10 @@ extension NemotronDecisionLoadingTests {
             snapshot = root.appending(components: "snapshots", "rev1")
             try fm.createDirectory(at: blobs, withIntermediateDirectories: true)
             try fm.createDirectory(at: snapshot, withIntermediateDirectories: true)
+            let staged = blobs.appending(component: "abc123.safetensors")
             target = blobs.appending(component: "abc123")
-            try save(arrays: ["w": MLXArray.zeros([2, 2])], url: target)
+            try save(arrays: ["w": MLXArray.zeros([2, 2])], url: staged)
+            try fm.moveItem(at: staged, to: target)
             try fm.createSymbolicLink(atPath: snapshot.appending(component: "model.safetensors").path, withDestinationPath: "../../blobs/abc123")
         } else {
             snapshot = root.appending(component: "bundle")
