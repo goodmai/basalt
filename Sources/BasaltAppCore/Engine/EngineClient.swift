@@ -46,6 +46,13 @@ public struct EngineEndpoint: Sendable, Equatable {
         return EngineEndpoint(base: url, token: token)
     }
 
+    var localAdminToken: String? {
+        guard let port = base.port, (1...65535).contains(port),
+              base == Self.loopback(port: port, token: nil).base || base.absoluteString == "http://localhost:\(port)",
+              let token, !token.isEmpty, token.utf8.allSatisfy({ (33...126).contains($0) }) else { return nil }
+        return token
+    }
+
     func request(_ path: String, method: String = "GET", body: Data? = nil, contentType: String = "application/json") -> URLRequest {
         var request = URLRequest(url: base.appending(path: path))
         (request.httpMethod, request.httpBody) = (method, body)
@@ -77,11 +84,21 @@ extension EngineClient {
                 return try JSONDecoder().decode(ServerTelemetrySnapshot.self, from: data)
             },
             pipeline: { call in
+                try await call.simpleRoute?.check(endpoint, session: session, attachments: true)
                 var request = endpoint.request("v1/pipeline", method: "POST", body: call.body)
+                call.simpleRoute?.apply(to: &request)
                 request.timeoutInterval = 900
-                let (data, response) = try await session.data(for: request)
+                let (data, response) = try await session.data(for: request, delegate: call.simpleRoute == nil ? nil : NoRedirects())
+                try call.simpleRoute?.verify(response, for: request)
                 try check(response, data)
                 do {
+                    if call.simpleRoute?.selection.kind == .compose,
+                       let graph = try? JSONDecoder().decode(GraphRunResponse.self, from: data) {
+                        guard !graph.cancelled, graph.error == nil, let result = graph.pipelineResponse else {
+                            throw EngineError.malformed("compose")
+                        }
+                        return result
+                    }
                     return try JSONDecoder().decode(PipelineResponse.self, from: data)
                 } catch {
                     throw EngineError.malformed("pipeline answer: \(error)")
@@ -97,10 +114,20 @@ extension EngineClient {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
+                    try await request.simpleRoute?.check(endpoint, session: session, attachments: !request.scultaAttachments.isEmpty)
+                    if request.simpleRoute?.selection.kind == .compose {
+                        let answer = try await simpleAnswer(endpoint, request, session: session)
+                        continuation.yield(.text(answer))
+                        continuation.finish()
+                        return
+                    }
                     let body = try request.chatBody()
                     var urlRequest = endpoint.request("v1/chat/completions", method: "POST", body: body)
+                    request.simpleRoute?.apply(to: &urlRequest)
                     urlRequest.timeoutInterval = 900
-                    let (bytes, response) = try await session.bytes(for: urlRequest)
+                    let (bytes, response) = try await session.bytes(for: urlRequest, delegate: request.simpleRoute == nil ? nil : NoRedirects())
+                    defer { if request.simpleRoute != nil { bytes.task.cancel() } }
+                    try request.simpleRoute?.verify(response, for: urlRequest)
                     if let http = response as? HTTPURLResponse, http.statusCode != 200 {
                         var data = Data()
                         for try await byte in bytes.prefix(4096) { data.append(byte) }

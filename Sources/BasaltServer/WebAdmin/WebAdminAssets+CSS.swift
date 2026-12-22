@@ -212,5 +212,8 @@ body {
 .composer-actions { display: flex; flex-direction: column; gap: 6px; }
 \#(workspaceCSS)
 \#(historyCSS)
+\#(studioCSS)
+\#(composeBlocksCSS)
+\#(auditCatalogCSS)
 """#
 }

@@ -28,6 +28,7 @@ struct ComposeStart: Sendable {
     var admission = ComposeAdmission.machine
     var registry = PipelineRegistry([:])
     var events = ComposeEvents()
+    var presetRevision: String?
 }
 
 struct ComposeAdmission: Sendable {
@@ -49,15 +50,18 @@ actor ComposeHost {
     let registry: PipelineRegistry
     let events: ComposeEvents
     private(set) var spec: ComposeSpec
+    private var presetRevision: String?
     private(set) var held: [String: ComposeHeld] = [:]
     var failures: [String: String] = [:]
     private var applying = false
+    private var applyEpoch: UInt64 = 0
 
     init(services: ComposeServices, spec: ComposeSpec, start: ComposeStart) {
         (self.services, self.spec, self.chat, self.cloudGate) = (services, spec, start.chat, start.cloudGate)
         (startDecider, selfDecider) = spec.decider == "self" ? (nil, start.decider) : (start.decider, nil)
         (self.startup, self.besideDecode, self.admission) = (start.startup, start.besideDecode, start.admission)
         (registry, events) = (start.registry, start.events)
+        presetRevision = start.presetRevision
     }
 
     func start(defaultDecisions: (any DecisionEngine)?) async throws {
@@ -72,7 +76,7 @@ actor ComposeHost {
         try await registerComposeAdapters(for: spec, held: held)
         try await ensureSelfDecider(spec)
         await applyExperimental(spec)
-        await registry.replace(try await systems(for: spec, held: held, defaultDecisions: defaultDecisions))
+        await registry.replace(try await systems(for: spec, held: held, defaultDecisions: defaultDecisions), preset: spec, revision: presetRevision)
     }
 
     func startupHeld() -> [String: ComposeHeld] {
@@ -109,34 +113,16 @@ actor ComposeHost {
         }
     }
 
-    func apply(_ request: ComposeApply) async throws(BasaltError) -> ComposeDiff {
-        do {
-            let diff = try await change(request)
-            await events.emit("applied", diff.lines.joined(separator: "\n"))
-            return diff
-        } catch {
-            if case .serverBusy = error {} else { await events.emit("refused", "\(error)") }
-            throw error
-        }
-    }
-
-    func preview(_ request: ComposeApply) async throws(BasaltError) -> ComposeDiff {
-        let next = try Self.parse(request)
-        var diff = ComposeDiff.between(spec, next)
-        if let missing = next.missingKeys(ProcessInfo.processInfo.environment).first {
-            diff.refusal = "\(missing) in the server's environment"
-        } else if diff.restart == nil {
-            let (bytes, power) = await admission.budget()
-            if case .failure(let refusal) = diff.admission(previous: spec, next: next, sizes: admission.sizes, budgetBytes: bytes, power: power) { diff.refusal = refusal.reason }
-        }
-        return diff
-    }
-
     private func change(_ request: ComposeApply) async throws(BasaltError) -> ComposeDiff {
         guard !applying else { throw .serverBusy(retryAfterSeconds: 5) }
         applying = true
-        defer { applying = false }
-        let next = try Self.parse(request)
+        applyEpoch &+= 1
+        defer {
+            applying = false
+            applyEpoch &+= 1
+        }
+        let document = try Self.resolvePreset(request)
+        let next = document.spec
         let diff = ComposeDiff.between(spec, next)
         if let restart = diff.restart { throw .invalidRequestStructure(details: "compose apply: \(restart)") }
         if let missing = next.missingKeys(ProcessInfo.processInfo.environment).first { throw .invalidRequestStructure(details: "compose apply: \(missing) in the server's environment") }
@@ -159,9 +145,9 @@ actor ComposeHost {
             try await registerComposeAdapters(for: next, held: nextHeld)
             let built = try await systems(for: next, held: nextHeld, defaultDecisions: nil)
             let previous = held
-            (held, spec) = (nextHeld, next)
+            (held, spec, presetRevision) = (nextHeld, next, document.revision)
             await applyExperimental(next)
-            await registry.replace(built)
+            await registry.replace(built, preset: next, revision: presetRevision)
             await cloudGate.update(limits: services.cloudLimits(next), rekeyed: Set(diff.rekeyed.compactMap { Self.cloudID(next.models[$0]) }))
             if order == .loadFirst { for name in replaced { await Self.unload(previous[name]) } }
             await probe(diff.added + diff.reloaded + (diff.chat.map { [$0] } ?? []), in: next)
@@ -177,6 +163,10 @@ actor ComposeHost {
     }
 
     static func parse(_ request: ComposeApply) throws(BasaltError) -> ComposeSpec {
+        try resolvePreset(request).spec
+    }
+
+    private static func resolvePreset(_ request: ComposeApply) throws(BasaltError) -> ComposeFile.Document {
         var context = ComposeContext.machine
         let resolvedBase: URL?
         if let rawBase = request.base {
@@ -194,7 +184,7 @@ actor ComposeHost {
         }
         (context.base, context.variables, context.profiles) = (resolvedBase, request.variables ?? [:], request.profiles)
         do {
-            return try ComposeFile.parse(request.yaml, file: "compose apply", context: context)
+            return try ComposeFile.document(request.yaml, file: "compose apply", context: context)
         } catch {
             throw .invalidRequestStructure(details: error.description)
         }
@@ -216,7 +206,7 @@ actor ComposeHost {
                 failures[name] = error.localizedDescription
             }
         }
-        if let built = try? await systems(for: spec, held: held, defaultDecisions: nil) { await registry.replace(built) }
+        if let built = try? await systems(for: spec, held: held, defaultDecisions: nil) { await registry.replace(built, preset: spec, revision: presetRevision) }
     }
 
     static func cloudID(_ model: ComposeSpec.Model?) -> String? {
@@ -236,5 +226,34 @@ actor ComposeHost {
         case .onDemandImageGenerator(let generator): await generator.unload()
         case .imageDecoder, .cloud, nil: break
         }
+    }
+}
+
+extension ComposeHost {
+    func apply(_ request: ComposeApply) async throws(BasaltError) -> ComposeDiff {
+        do {
+            let diff = try await change(request)
+            await events.emit("applied", diff.lines.joined(separator: "\n"))
+            return diff
+        } catch {
+            if case .serverBusy = error {} else { await events.emit("refused", "\(error)") }
+            throw error
+        }
+    }
+
+    func preview(_ request: ComposeApply) async throws(BasaltError) -> ComposeDiff {
+        guard !applying else { throw .serverBusy(retryAfterSeconds: 5) }
+        let epoch = applyEpoch
+        let next = try Self.parse(request)
+        var diff = ComposeDiff.between(spec, next)
+        if let missing = next.missingKeys(ProcessInfo.processInfo.environment).first {
+            diff.refusal = "\(missing) in the server's environment"
+        } else if diff.restart == nil {
+            let (bytes, power) = await admission.budget()
+            guard !Task.isCancelled else { throw .cancelled }
+            guard !applying, epoch == applyEpoch else { throw .serverBusy(retryAfterSeconds: 5) }
+            if case .failure(let refusal) = diff.admission(previous: spec, next: next, sizes: admission.sizes, budgetBytes: bytes, power: power) { diff.refusal = refusal.reason }
+        }
+        return diff
     }
 }

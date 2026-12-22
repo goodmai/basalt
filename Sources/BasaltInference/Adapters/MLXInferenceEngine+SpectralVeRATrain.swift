@@ -144,20 +144,20 @@ enum SpectralVeRACorpusRunner {
 }
 
 extension MLXInferenceEngine {
-    func trainSpectralOrVeRA(_ request: TrainRequest, container: ModelContainer) async throws(BasaltError) -> TrainReport {
+    func trainSpectralOrVeRA(_ request: TrainRequest, stamp: EngineWeightStamp) async throws(BasaltError) -> TrainReport {
         try Self.validate(request)
         guard request.adpo == nil else {
             throw .invalidRequestStructure(details: "train: adpo cannot be combined with spectral init or vera yet")
         }
         let mode = try Self.resolveTrainMode(request)
         if request.effectiveOptimizerOptions.kind == .muonclip {
-            try await Self.labRun(container, "train") { try QKClipController.validateModelSupport(for: $0.model, prefix: "train") }
+            try await trainingRun(stamp, "train") { try QKClipController.validateModelSupport(for: $0.model, prefix: "train") }
         }
         let tasks = try TrainingTask.load(request.tasks)
         let heldOut = Array(tasks.suffix(max(1, tasks.count / 5)))
         let practice = Array(tasks.dropLast(heldOut.count))
         let directory = try adapterDirectory(request.output)
-        let own = try await Self.labRun(container) { context in try tasks.map { try Self.labAnswer($0.prompt, context) } }
+        let own = try await trainingRun(stamp) { context in try tasks.map { try Self.labAnswer($0.prompt, context) } }
         let pairs = zip(practice, own).filter { $0.accepts($1) }.map { TrainingTask(prompt: $0.prompt, answer: $1) }
         let before = Self.accuracy(heldOut, Array(own.suffix(heldOut.count)))
         var report = TrainReport(
@@ -168,16 +168,12 @@ extension MLXInferenceEngine {
             accuracyAfter: before,
             verdict: AdapterVerdict(overlay: nil, report: nil)
         )
+        try validateTrainingBase(stamp)
         guard !pairs.isEmpty else { return report }
-        guard self.container === container else {
-            throw .inferenceError("the model changed while answers were collected; nothing was trained")
-        }
-        let run = try await Self.labRun(container) { [pairs] context in
+        let run = try await trainingRun(stamp) { [pairs] context in
             try Self.runSpectralOrVeRALab(pairs, heldOut: heldOut, request: request, mode: mode, directory: directory, context: context)
         }
-        guard self.container === container else {
-            throw .inferenceError("the model changed during training; the adapter in \(directory.path) was not applied")
-        }
+        try validateTrainingBase(stamp)
         report.losses = run.losses
         report.accuracyAfter = run.accuracyAfter
         report.emaApplied = run.emaApplied
@@ -274,14 +270,15 @@ extension MLXInferenceEngine {
         lease: StepLease? = nil
     ) async throws(BasaltError) -> CorpusTrainReport {
         try Self.validateSpectralCorpusRequest(request, mode: mode)
-        guard let container else { throw .modelNotLoaded }
+        let stamp = try trainingBase()
         let fetched = try await HFDatasetStreamer.load(request.corpus)
+        try validateTrainingBase(stamp)
         let parsedRows = try NemotronRowMapper.parseJSONLines(fetched.jsonl)
         let split = try NemotronRowMapper.prepare(rows: parsedRows, spec: request.corpus, heldOutFraction: request.heldOutFraction)
         let directory = try adapterDirectory(request.output)
         let markers = profile.thinkingMarkers
         let sourceDir = resolvedSourceDirectory()
-        let prepared = try await Self.labRun(container, "train") { context in
+        let prepared = try await trainingRun(stamp, "train") { context in
             let encoded = try Self.encodeCorpusRows(split: split, markers: markers, request: request, context: context)
             let before = Self.nll(encoded.heldOut, context.model)
             let runInput = SpectralCorpusRunInput(
@@ -290,6 +287,7 @@ extension MLXInferenceEngine {
             )
             return try Self.runSpectralCorpusOnModel(runInput, context: context)
         }
+        try validateTrainingBase(stamp)
         var report = CorpusTrainReport()
         (report.fetchedRows, report.keptRows, report.heldOutRows, report.rejected) = (fetched.rowCount, split.train.count, split.heldOut.count, split.rejected)
         report.cacheFile = fetched.cacheFile?.path
@@ -299,7 +297,7 @@ extension MLXInferenceEngine {
         var provenance = AdapterProvenance(
             corpus: request.corpus,
             datasetRepo: fetched.repo,
-            baseModelFingerprint: modelFingerprint ?? "",
+            baseModelFingerprint: stamp.fingerprint ?? "",
             method: mode.adapterMethod
         )
         (provenance.subset, provenance.split) = (fetched.subset, fetched.split)
@@ -311,6 +309,9 @@ extension MLXInferenceEngine {
             let verdict = try await applyAdapter(.directory(directory.path), gate: request.gate)
             report.verdict = verdict
             provenance.gatePassed = verdict.overlay != nil
+        }
+        guard self.container === stamp.container, modelEpoch == stamp.epoch else {
+            throw .inferenceError("the model changed before recording the training result")
         }
         try CorpusAdapterRunner.writeProvenance(provenance, to: directory)
         report.provenance = provenance

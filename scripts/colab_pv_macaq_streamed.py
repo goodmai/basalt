@@ -9,11 +9,69 @@ import json
 import math
 import os
 import re
+import shutil
 import struct
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Final, Iterable, List, Literal, Optional, Sequence, Tuple, TypedDict
+
+type ArchName = Literal[
+    "qwen4_exp",
+    "qwen3_next",
+    "nemotron_h",
+    "nemotron_decision",
+    "dflash2",
+    "eagle3",
+]
+type QuantBits = Literal[2, 3, 4, 8]
+type JsonScalar = str | int | float | bool | None
+type JsonValue = JsonScalar | list[JsonValue] | dict[str, JsonValue]
+
+
+class MacaqModuleSpec(TypedDict, total=False):
+    bits: int
+    group_size: int
+    mode: str
+    hadamard_block: int
+    per_expert_pre_scale: bool
+    scale_dtype: str
+    has_bias: bool
+
+
+NEW_ARCHES: Final[tuple[ArchName, ...]] = (
+    "nemotron_h",
+    "nemotron_decision",
+    "dflash2",
+    "eagle3",
+)
+SUPPORTED_ARCHES: Final[tuple[ArchName, ...]] = (
+    "qwen4_exp",
+    "qwen3_next",
+    *NEW_ARCHES,
+)
+ARCH_ALLOWED_BITS: Final[dict[ArchName, tuple[QuantBits, ...]]] = {
+    "qwen4_exp": (2, 3, 4),
+    "qwen3_next": (2, 3, 4),
+    "nemotron_h": (2, 3, 4),
+    "nemotron_decision": (3, 4),
+    "dflash2": (4, 8),
+    "eagle3": (4, 8),
+}
+SIDECAR_FILENAMES: Final[tuple[str, ...]] = (
+    "decision.json",
+    "decision_template.jinja",
+    "chat_template.jinja",
+)
+DECISION_LINEAR_PROJS: Final[tuple[str, ...]] = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+)
 
 try:
     import numpy as np  # type: ignore
@@ -538,6 +596,15 @@ def quantize_pv_macaq_2d_np(
         q_final, s_final, b_final, pre_final, recon_final = q_init, s_init_bf16, b_init_bf16, pre_init, recon_init
 
     sqnr_after = sqnr_db_np(w_f32, recon_final)
+    if bits == 8 and np.all(np.isfinite(s_final) & (s_final > 0) & np.isfinite(b_final)):
+        target = g_target if pre_final is pre_cur else g_rot
+        codes = np.rint((target - b_final[..., None]) / s_final[..., None])
+        snapped = np.clip(codes, 0, q_max).astype(np.uint8).reshape(rows, cols)
+        rot = dequantize_affine_np(snapped, s_final, b_final, group_size)
+        recon = wht_blocks_np(rot, hadamard_block) * pre_final[None, :]
+        score = sqnr_db_np(w_f32, recon)
+        if score > sqnr_after:
+            q_final, recon_final, sqnr_after = snapped, recon, score
     return {
         "weight_q": q_final,
         "scales": s_final,
@@ -654,6 +721,17 @@ def quantize_pv_macaq_2d_py(
         q_f, s_f, b_f, pre_f, recon_f = q_init, s_bf16, b_bf16, pre_init, recon_init
 
     sqnr_after = sqnr_db_py(w_flat, recon_f)
+    if bits == 8 and all(math.isfinite(s) and s > 0 and math.isfinite(b) for s, b in zip(s_f, b_f)):
+        target = w_rot2 if pre_f is pre_cand else w_rot
+        snapped = [
+            min(q_max, max(0, round((v - b_f[i // group_size]) / s_f[i // group_size])))
+            for i, v in enumerate(target)
+        ]
+        rot = wht_blocks_py(_deq(snapped, s_f, b_f), rows, cols, hadamard_block)
+        recon = [v * pre_f[i % cols] for i, v in enumerate(rot)]
+        score = sqnr_db_py(w_flat, recon)
+        if score > sqnr_after:
+            q_f, recon_f, sqnr_after = snapped, recon, score
     return {
         "weight": RawTensor((rows, (cols * bits) // 32), "U32", pack_uint32_bits_py(q_f, rows, cols, bits)),
         "scales": RawTensor((rows, groups), "BF16", f32_to_bf16_bytes_py(s_f)),
@@ -1000,16 +1078,13 @@ def _load_or_init_progress(out_dir: Path, arch: str, bits: int, group_size: int,
 
 def _compute_moe_bpw(modules_manifest: Dict[str, Any], bits: int, group_size: int) -> float:
     if not modules_manifest:
-        return float(bits) + 32.0 / float(group_size)
-    routed = [m for k, m in modules_manifest.items() if "switch_mlp." in k]
-    dense = [m for k, m in modules_manifest.items() if "switch_mlp." not in k]
-    overhead = 32.0 / float(group_size) + 0.02
-    r_bpw = float(bits) + overhead
-    d_bpw = 4.0 + overhead
-    if not routed:
-        return round(d_bpw, 4)
-    weight = len(routed) / float(len(routed) + max(1, len(dense)))
-    return round(weight * r_bpw + (1.0 - weight) * d_bpw, 4)
+        return round(float(bits) + 32.0 / float(group_size), 4)
+    bpws: list[float] = []
+    for meta in modules_manifest.values():
+        m_bits = int(meta.get("bits", bits))
+        m_group = int(meta.get("group_size", group_size))
+        bpws.append(float(m_bits) + 32.0 / float(m_group) + 0.02)
+    return round(sum(bpws) / float(len(bpws)), 4)
 
 
 def _format_sqnr_markdown(arch: str, bits: int, sqnr_rows: Dict[str, Any]) -> str:
@@ -1281,8 +1356,12 @@ def run_tiny_standin(args: argparse.Namespace) -> None:
     cfg = tiny_standin_config(args.arch, args.ple_shards)
     prog = _load_or_init_progress(out_dir, args.arch, args.bits, args.group_size, args.hadamard_block)
 
-    tasks = _tiny_qwen4_exp_shard_tasks(cfg) if args.arch == "qwen4_exp" else _tiny_qwen3_next_shard_tasks(cfg)
     ref_out: Optional[Dict[str, Any]] = {} if args.ref_json else None
+    if args.arch in NEW_ARCHES:
+        _run_new_arch_tiny_standin(out_dir, args, prog, ref_out)
+        return
+
+    tasks = _tiny_qwen4_exp_shard_tasks(cfg) if args.arch == "qwen4_exp" else _tiny_qwen3_next_shard_tasks(cfg)
 
     for shard_name, layer_indices, include_embed, include_head in tasks:
         shard_path = out_dir / shard_name
@@ -1355,6 +1434,103 @@ def run_tiny_standin(args: argparse.Namespace) -> None:
     _finalize_outputs(out_dir, cfg, prog, args, include_mtp=args.include_mtp, ref_out=ref_out)
 
 
+def _extract_layer_idx(key: str) -> int | None:
+    m = re.match(r"^(?:model\.|backbone\.|language_model\.model\.)?layers\.(\d+)\.", key)
+    return int(m.group(1)) if m else None
+
+
+def _find_max_layer_idx(keys: Iterable[str], cfg: dict[str, Any]) -> int | None:
+    indices = [idx for k in keys if (idx := _extract_layer_idx(k)) is not None]
+    if indices:
+        return max(indices)
+    raw_layers = cfg.get("num_hidden_layers")
+    if isinstance(raw_layers, int) and raw_layers > 0:
+        return raw_layers - 1
+    return None
+
+
+def _has_norm_token(key: str) -> bool:
+    return any(tok in key for tok in NORM_KEYWORDS) or key.endswith(
+        ("norm_f.weight", "model.norm.weight", "hidden_norm.weight", "norm.weight", "layernorm.weight")
+    )
+
+
+def _is_nemotron_h_bf16(key: str) -> bool:
+    if _has_norm_token(key):
+        return True
+    if key.endswith(
+        (
+            ".A_log",
+            ".D",
+            ".dt_bias",
+            ".conv1d.weight",
+            ".gate.weight",
+            ".e_score_correction_bias",
+            "embeddings.weight",
+            "embed_tokens.weight",
+            "lm_head.weight",
+        )
+    ):
+        return True
+    protected_segments: tuple[str, ...] = (
+        ".conv1d.",
+        ".in_proj.",
+        ".out_proj.",
+        ".mixer.norm",
+        ".q_proj.",
+        ".k_proj.",
+        ".v_proj.",
+        ".o_proj.",
+        ".shared_experts.",
+        ".fc1_latent_proj.",
+        ".fc2_latent_proj.",
+    )
+    return any(seg in key for seg in protected_segments)
+
+
+def _is_nemotron_decision_bf16(key: str, max_layer_idx: int | None) -> bool:
+    if _has_norm_token(key) or key.endswith(("embed_tokens.weight", "lm_head.weight")):
+        return True
+    layer_idx = _extract_layer_idx(key)
+    if layer_idx is None:
+        return False
+    return layer_idx in (0, 1) or (max_layer_idx is not None and layer_idx == max_layer_idx)
+
+
+def _is_dflash2_bf16(key: str) -> bool:
+    if _has_norm_token(key) or "candidate_selector" in key:
+        return True
+    if key in ("fc.weight", "fc.bias") or ".fc." in key:
+        return True
+    if key.endswith(("embed_tokens.weight", "lm_head.weight")):
+        return True
+    return any(tok in key for tok in ("conv1d", ".conv.", "dynamic_conv", "attention_conv", "mlp_conv"))
+
+
+def _is_eagle3_bf16(key: str) -> bool:
+    if _has_norm_token(key):
+        return True
+    if key.endswith(("embed_tokens.weight", "lm_head.weight", "lm_head.bias", "d2t", "t2d")):
+        return True
+    if key in ("fc.weight", "fc.bias") or ".fc." in key or "fusion_fc" in key or "shortlist" in key:
+        return True
+    return False
+
+
+def _is_arch_bf16_preserved(key: str, arch: ArchName, max_layer_idx: int | None = None) -> bool:
+    if _is_bf16_preserved_key(key):
+        return True
+    if arch == "nemotron_h":
+        return _is_nemotron_h_bf16(key)
+    if arch == "nemotron_decision":
+        return _is_nemotron_decision_bf16(key, max_layer_idx)
+    if arch == "dflash2":
+        return _is_dflash2_bf16(key)
+    if arch == "eagle3":
+        return _is_eagle3_bf16(key)
+    return False
+
+
 def _is_bf16_preserved_key(key: str) -> bool:
     if any(tok in key for tok in NORM_KEYWORDS):
         return True
@@ -1368,10 +1544,253 @@ def _is_bf16_preserved_key(key: str) -> bool:
 
 
 def _layer_group_key(tensor_name: str) -> str:
-    m = re.match(r"^(?:model\.|language_model\.model\.)?layers\.(\d+)\.", tensor_name)
-    if m:
-        return f"layer_{int(m.group(1)):04d}"
+    layer_idx = _extract_layer_idx(tensor_name)
+    if layer_idx is not None:
+        return f"layer_{layer_idx:04d}"
     return "non_layer"
+
+
+def _copy_sidecar_files(src_dir: Path, out_dir: Path) -> list[str]:
+    if not src_dir.exists() or src_dir.resolve() == out_dir.resolve():
+        return []
+    copied: list[str] = []
+    candidates: list[Path] = [src_dir / name for name in SIDECAR_FILENAMES]
+    candidates.extend(sorted(src_dir.glob("tokenizer*")))
+    seen: set[str] = set()
+    for path in candidates:
+        if path.name in seen or not path.is_file():
+            continue
+        seen.add(path.name)
+        shutil.copy2(path, out_dir / path.name)
+        copied.append(path.name)
+    return copied
+
+
+def _new_arch_tiny_config(arch: ArchName) -> dict[str, JsonValue]:
+    if arch == "nemotron_h":
+        return {
+            "model_type": "nemotron_h",
+            "vocab_size": 256,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "moe_intermediate_size": 64,
+            "shared_expert_intermediate_size": 64,
+            "num_experts": 4,
+            "n_routed_experts": 4,
+            "num_experts_per_tok": 2,
+            "num_hidden_layers": 4,
+            "hybrid_override_pattern": "M*EE",
+            "mamba_num_heads": 4,
+            "mamba_head_dim": 16,
+            "conv_kernel": 4,
+            "ssm_state_size": 16,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "torch_dtype": "bfloat16",
+        }
+    if arch == "nemotron_decision":
+        return {
+            "model_type": "nemotron_decision",
+            "vocab_size": 256,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "num_hidden_layers": 4,
+            "torch_dtype": "bfloat16",
+        }
+    if arch == "dflash2":
+        return {
+            "model_type": "dflash2",
+            "hidden_size": 64,
+            "target_hidden_size": 64,
+            "intermediate_size": 128,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "num_hidden_layers": 2,
+            "selector_vocab_size": 64,
+            "selector_rank": 16,
+            "torch_dtype": "bfloat16",
+        }
+    return {
+        "model_type": "eagle3",
+        "vocab_size": 256,
+        "draft_vocab_size": 64,
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "num_hidden_layers": 2,
+        "torch_dtype": "bfloat16",
+    }
+
+
+def _emit_dense_attn_mlp_block(
+    prefix: str,
+    hidden_size: int,
+    intermediate_size: int,
+    bits: int,
+    group_size: int,
+    hadamard_block: int,
+    seed_base: int,
+    quantize_projections: bool,
+    out_tensors: dict[str, RawTensor],
+    modules_manifest: dict[str, Any],
+    sqnr_rows: dict[str, Any],
+    ref_out: dict[str, Any] | None,
+) -> None:
+    _emit_bf16(f"{prefix}.input_layernorm.weight", _make_weight(seed_base + 1, (hidden_size,), ones=True), out_tensors)
+    _emit_bf16(
+        f"{prefix}.post_attention_layernorm.weight",
+        _make_weight(seed_base + 2, (hidden_size,), ones=True),
+        out_tensors,
+    )
+    projections: tuple[tuple[str, int, int], ...] = (
+        ("self_attn.q_proj", hidden_size, hidden_size),
+        ("self_attn.k_proj", hidden_size, hidden_size),
+        ("self_attn.v_proj", hidden_size, hidden_size),
+        ("self_attn.o_proj", hidden_size, hidden_size),
+        ("mlp.gate_proj", intermediate_size, hidden_size),
+        ("mlp.up_proj", intermediate_size, hidden_size),
+        ("mlp.down_proj", hidden_size, intermediate_size),
+    )
+    for idx, (rel_name, rows, cols) in enumerate(projections):
+        w = _make_weight(seed_base + 10 + idx, (rows, cols))
+        full_base = f"{prefix}.{rel_name}"
+        if quantize_projections:
+            _emit_pv_module(
+                full_base, w, bits, group_size, hadamard_block, out_tensors, modules_manifest, sqnr_rows, ref_out
+            )
+        else:
+            _emit_bf16(f"{full_base}.weight", w, out_tensors)
+
+
+def _build_tiny_nemotron_h_tensors(
+    cfg: dict[str, JsonValue],
+    args: argparse.Namespace,
+    out_tensors: dict[str, RawTensor],
+    modules_manifest: dict[str, Any],
+    sqnr_rows: dict[str, Any],
+    ref_out: dict[str, Any] | None,
+) -> None:
+    h = int(cfg["hidden_size"])  # type: ignore[arg-type]
+    moe_i = int(cfg["moe_intermediate_size"])  # type: ignore[arg-type]
+    sh_i = int(cfg["shared_expert_intermediate_size"])  # type: ignore[arg-type]
+    e_cnt = int(cfg["num_experts"])  # type: ignore[arg-type]
+    vocab = int(cfg["vocab_size"])  # type: ignore[arg-type]
+    _emit_bf16("backbone.embeddings.weight", _make_weight(args.seed + 1, (vocab, h)), out_tensors)
+    _emit_bf16("backbone.norm_f.weight", _make_weight(args.seed + 2, (h,), ones=True), out_tensors)
+    _emit_bf16("lm_head.weight", _make_weight(args.seed + 3, (vocab, h)), out_tensors)
+
+    pattern = str(cfg["hybrid_override_pattern"])
+    for layer_idx, kind in enumerate(pattern):
+        p = f"backbone.layers.{layer_idx}"
+        s = args.seed + 1000 * (layer_idx + 1)
+        _emit_bf16(f"{p}.norm.weight", _make_weight(s + 1, (h,), ones=True), out_tensors)
+        if kind == "M":
+            _emit_bf16(f"{p}.mixer.conv1d.weight", _make_weight(s + 10, (h * 2, 4, 1)), out_tensors)
+            _emit_bf16(f"{p}.mixer.in_proj.weight", _make_weight(s + 11, (h * 3, h)), out_tensors)
+            _emit_bf16(f"{p}.mixer.out_proj.weight", _make_weight(s + 12, (h, h)), out_tensors)
+            _emit_bf16(f"{p}.mixer.A_log", _make_weight(s + 13, (4,), ones=True), out_tensors)
+            _emit_bf16(f"{p}.mixer.D", _make_weight(s + 14, (4,), ones=True), out_tensors)
+            _emit_bf16(f"{p}.mixer.dt_bias", _make_weight(s + 15, (4,), ones=True), out_tensors)
+            _emit_bf16(f"{p}.mixer.norm.weight", _make_weight(s + 16, (h,), ones=True), out_tensors)
+        elif kind == "*":
+            for idx, proj in enumerate(("q_proj", "k_proj", "v_proj", "o_proj")):
+                _emit_bf16(f"{p}.mixer.{proj}.weight", _make_weight(s + 20 + idx, (h, h)), out_tensors)
+        else:
+            _emit_bf16(f"{p}.mixer.gate.weight", _make_weight(s + 30, (e_cnt, h)), out_tensors)
+            _emit_bf16(f"{p}.mixer.gate.e_score_correction_bias", _make_weight(s + 31, (e_cnt,)), out_tensors)
+            _emit_bf16(f"{p}.mixer.shared_experts.up_proj.weight", _make_weight(s + 32, (sh_i, h)), out_tensors)
+            _emit_bf16(f"{p}.mixer.shared_experts.down_proj.weight", _make_weight(s + 33, (h, sh_i)), out_tensors)
+            _emit_pv_switch(
+                f"{p}.mixer.switch_mlp.fc1",
+                _make_weight(s + 40, (e_cnt, moe_i, h)),
+                args.bits, args.group_size, args.hadamard_block, out_tensors, modules_manifest, sqnr_rows, ref_out,
+            )
+            _emit_pv_switch(
+                f"{p}.mixer.switch_mlp.fc2",
+                _make_weight(s + 41, (e_cnt, h, moe_i)),
+                args.bits, args.group_size, args.hadamard_block, out_tensors, modules_manifest, sqnr_rows, ref_out,
+            )
+
+
+def _run_new_arch_tiny_standin(
+    out_dir: Path,
+    args: argparse.Namespace,
+    prog: dict[str, Any],
+    ref_out: dict[str, Any] | None,
+) -> None:
+    arch: ArchName = args.arch
+    cfg = _new_arch_tiny_config(arch)
+    h = int(cfg["hidden_size"])  # type: ignore[arg-type]
+    inter = int(cfg["intermediate_size"])  # type: ignore[arg-type]
+    n_layers = int(cfg["num_hidden_layers"])  # type: ignore[arg-type]
+    out_tensors: dict[str, RawTensor] = {}
+    modules_manifest: dict[str, Any] = {}
+    sqnr_rows: dict[str, Any] = {}
+
+    if arch == "nemotron_h":
+        _build_tiny_nemotron_h_tensors(cfg, args, out_tensors, modules_manifest, sqnr_rows, ref_out)
+    elif arch == "nemotron_decision":
+        vocab = int(cfg["vocab_size"])  # type: ignore[arg-type]
+        max_layer_idx = n_layers - 1
+        prog["max_layer_idx"] = max_layer_idx
+        _emit_bf16("model.embed_tokens.weight", _make_weight(args.seed + 1, (vocab, h)), out_tensors)
+        _emit_bf16("model.norm.weight", _make_weight(args.seed + 2, (h,), ones=True), out_tensors)
+        _emit_bf16("lm_head.weight", _make_weight(args.seed + 3, (vocab, h)), out_tensors)
+        for layer_idx in range(n_layers):
+            keep_bf16 = layer_idx in (0, 1, max_layer_idx)
+            _emit_dense_attn_mlp_block(
+                f"model.layers.{layer_idx}", h, inter, args.bits, args.group_size, args.hadamard_block,
+                args.seed + 1000 * (layer_idx + 1), not keep_bf16, out_tensors, modules_manifest, sqnr_rows, ref_out,
+            )
+    elif arch == "dflash2":
+        sel_v = int(cfg["selector_vocab_size"])  # type: ignore[arg-type]
+        sel_r = int(cfg["selector_rank"])  # type: ignore[arg-type]
+        _emit_bf16("hidden_norm.weight", _make_weight(args.seed + 1, (h,), ones=True), out_tensors)
+        _emit_bf16("norm.weight", _make_weight(args.seed + 2, (h,), ones=True), out_tensors)
+        _emit_bf16("candidate_selector.predecessor_codebook", _make_weight(args.seed + 3, (sel_v, sel_r)), out_tensors)
+        _emit_bf16("candidate_selector.successor_codebook", _make_weight(args.seed + 4, (sel_v, sel_r)), out_tensors)
+        for layer_idx in range(n_layers):
+            prefix = f"layers.{layer_idx}"
+            _emit_bf16(f"{prefix}.conv1d.weight", _make_weight(args.seed + 100 + layer_idx, (h, 4, 1)), out_tensors)
+            _emit_dense_attn_mlp_block(
+                prefix, h, inter, args.bits, args.group_size, args.hadamard_block,
+                args.seed + 1000 * (layer_idx + 1), True, out_tensors, modules_manifest, sqnr_rows, ref_out,
+            )
+    else:
+        vocab = int(cfg["vocab_size"])  # type: ignore[arg-type]
+        draft_v = int(cfg["draft_vocab_size"])  # type: ignore[arg-type]
+        _emit_bf16("embed_tokens.weight", _make_weight(args.seed + 1, (vocab, h)), out_tensors)
+        _emit_bf16("fc.weight", _make_weight(args.seed + 2, (h, h * 2)), out_tensors)
+        _emit_bf16("norm.weight", _make_weight(args.seed + 3, (h,), ones=True), out_tensors)
+        _emit_bf16("lm_head.weight", _make_weight(args.seed + 4, (draft_v, h)), out_tensors)
+        _emit_bf16("d2t", _make_weight(args.seed + 5, (draft_v,)), out_tensors)
+        for layer_idx in range(n_layers):
+            _emit_dense_attn_mlp_block(
+                f"layers.{layer_idx}", h, inter, args.bits, args.group_size, args.hadamard_block,
+                args.seed + 1000 * (layer_idx + 1), True, out_tensors, modules_manifest, sqnr_rows, ref_out,
+            )
+
+    shard_name = "model-00001-of-00001.safetensors"
+    write_safetensors(out_dir / shard_name, out_tensors, metadata={"format": "mlx"})
+    for key in out_tensors.keys():
+        prog["weight_map"][key] = shard_name
+        if key not in prog["completed_tensors"]:
+            prog["completed_tensors"].append(key)
+    prog["modules"].update(modules_manifest)
+    prog["layer_sqnr"].update(sqnr_rows)
+    if shard_name not in prog["shard_files"]:
+        prog["shard_files"].append(shard_name)
+    if shard_name not in prog["completed_shards"]:
+        prog["completed_shards"].append(shard_name)
+    atomic_write_json(out_dir / "progress.json", prog)
+    _finalize_outputs(out_dir, cfg, prog, args, include_mtp=False, ref_out=ref_out)
 
 
 def _normalize_src_name(name: str) -> str:
@@ -1414,12 +1833,15 @@ def _process_streamed_group(
     modules_manifest: Dict[str, Any],
     quant_map: Dict[str, Any],
     sqnr_rows: Dict[str, Any],
+    max_layer_idx: int | None = None,
 ) -> None:
     if not HAS_NUMPY:
         raise RuntimeError("NumPy is required for full checkpoint streaming mode")
 
+    arch_name: ArchName = arch  # type: ignore[assignment]
     expert_buckets: Dict[Tuple[str, str], Dict[int, Any]] = {}
     handled: set[str] = set()
+    nemotron_proj_map: dict[str, str] = {"up_proj": "fc1", "down_proj": "fc2"}
 
     for raw_name, raw_t in sorted(group_tensors.items()):
         name = _normalize_src_name(raw_name)
@@ -1435,7 +1857,7 @@ def _process_streamed_group(
             handled.add(raw_name)
             continue
 
-        m_exp = re.match(r"^(.*\.mlp)\.experts\.(\d+)\.(gate_proj|up_proj|down_proj|gate_up_proj)\.weight$", name)
+        m_exp = re.match(r"^(.*\.(?:mlp|mixer))\.experts\.(\d+)\.(gate_proj|up_proj|down_proj|gate_up_proj)\.weight$", name)
         if m_exp:
             prefix, e_idx, proj = m_exp.group(1), int(m_exp.group(2)), m_exp.group(3)
             arr = raw_to_f32_np(raw_t)
@@ -1444,11 +1866,12 @@ def _process_streamed_group(
                 expert_buckets.setdefault((prefix, "gate_proj"), {})[e_idx] = g_arr
                 expert_buckets.setdefault((prefix, "up_proj"), {})[e_idx] = u_arr
             else:
-                expert_buckets.setdefault((prefix, proj), {})[e_idx] = arr
+                dst_proj = nemotron_proj_map.get(proj, proj) if arch_name == "nemotron_h" else proj
+                expert_buckets.setdefault((prefix, dst_proj), {})[e_idx] = arr
             handled.add(raw_name)
             continue
 
-        m_fused_sw = re.match(r"^(.*\.mlp\.(?:switch_mlp|experts))\.gate_up_proj\.weight$", name)
+        m_fused_sw = re.match(r"^(.*\.(?:mlp|mixer)\.(?:switch_mlp|experts))\.gate_up_proj\.weight$", name)
         if m_fused_sw:
             prefix = re.sub(r"\.experts$", ".switch_mlp", m_fused_sw.group(1))
             arr = raw_to_f32_np(raw_t)
@@ -1471,16 +1894,16 @@ def _process_streamed_group(
             continue
         base = name[: -len(".weight")]
         arr = raw_to_f32_np(raw_t)
-        if _is_bf16_preserved_key(name):
+        if _is_arch_bf16_preserved(name, arch_name, max_layer_idx):
             if name.endswith(".conv1d.weight") and arr.ndim == 3 and arr.shape[1] == 1 and arr.shape[2] != 1:
                 arr = np.swapaxes(arr, 1, 2)
             out_tensors[name] = f32_np_to_bf16_raw(arr)
-        elif base.endswith("embed_tokens") or base == "lm_head":
+        elif arch_name not in NEW_ARCHES and (base.endswith("embed_tokens") or base == "lm_head"):
             if arr.ndim == 2 and arr.shape[1] % 64 == 0:
                 _emit_affine_standard(base, arr, 6, 64, out_tensors, quant_map, sqnr_rows)
             else:
                 out_tensors[name] = f32_np_to_bf16_raw(arr)
-        elif arch == "qwen4_exp" and "ngram_embedding" in base:
+        elif arch_name == "qwen4_exp" and "ngram_embedding" in base:
             if ".shards." in base:
                 _emit_affine_standard(base, arr, 4, 32, out_tensors, quant_map, sqnr_rows)
             else:
@@ -1491,7 +1914,17 @@ def _process_streamed_group(
         elif arr.ndim == 3 and ".switch_mlp." in base and arr.shape[-1] % hadamard_block == 0:
             _emit_pv_switch(base, arr, bits, group_size, hadamard_block, out_tensors, modules_manifest, sqnr_rows, None)
         elif arr.ndim == 2 and arr.shape[-1] % hadamard_block == 0 and arr.shape[-1] % group_size == 0:
-            _emit_pv_module(base, arr, 4, group_size, hadamard_block, out_tensors, modules_manifest, sqnr_rows, None)
+            if arch_name == "nemotron_h":
+                out_tensors[name] = f32_np_to_bf16_raw(arr)
+            elif arch_name == "nemotron_decision":
+                if any(base.endswith(f".{proj}") for proj in DECISION_LINEAR_PROJS):
+                    _emit_pv_module(base, arr, bits, group_size, hadamard_block, out_tensors, modules_manifest, sqnr_rows, None)
+                else:
+                    out_tensors[name] = f32_np_to_bf16_raw(arr)
+            elif arch_name in ("dflash2", "eagle3"):
+                _emit_pv_module(base, arr, bits, group_size, hadamard_block, out_tensors, modules_manifest, sqnr_rows, None)
+            else:
+                _emit_pv_module(base, arr, 4, group_size, hadamard_block, out_tensors, modules_manifest, sqnr_rows, None)
         else:
             out_tensors[name] = f32_np_to_bf16_raw(arr)
 
@@ -1501,7 +1934,10 @@ def run_streamed_checkpoint(args: argparse.Namespace) -> None:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     tensor_to_file, cfg = _collect_source_index(src_dir)
+    max_layer_idx = _find_max_layer_idx(tensor_to_file.keys(), cfg)
     prog = _load_or_init_progress(out_dir, args.arch, args.bits, args.group_size, args.hadamard_block)
+    if max_layer_idx is not None:
+        prog["max_layer_idx"] = max_layer_idx
 
     groups: Dict[str, List[str]] = {}
     for k in sorted(tensor_to_file.keys()):
@@ -1543,6 +1979,7 @@ def run_streamed_checkpoint(args: argparse.Namespace) -> None:
             modules_manifest=modules_manifest,
             quant_map=quant_map,
             sqnr_rows=sqnr_rows,
+            max_layer_idx=max_layer_idx,
         )
         del loaded
         if out_tensors:
@@ -1589,8 +2026,10 @@ def _finalize_outputs(
     quant_overrides = prog["quantization_overrides"]
     moe_bpw = _compute_moe_bpw(modules_manifest, args.bits, args.group_size)
 
+    copied_sidecars = _copy_sidecar_files(Path(args.src_dir), out_dir) if args.src_dir else []
+    default_bits = args.bits if args.arch in NEW_ARCHES else 4
     quant_cfg: Dict[str, Any] = {
-        "bits": 4,
+        "bits": default_bits,
         "group_size": args.group_size,
         "mode": "affine",
     }
@@ -1600,9 +2039,11 @@ def _finalize_outputs(
     out_cfg["quantization"] = quant_cfg
     if include_mtp:
         out_cfg["mlx_lm_extra_tensors"] = {"mtp_file": "mtp.safetensors"}
-    out_cfg["macaq_quantization"] = {
+    macaq_meta: dict[str, Any] = {
         "version": 1,
+        "arch": args.arch,
         "alpha": args.alpha,
+        "alpha_applied": False,
         "moe_bpw": moe_bpw,
         "bits": args.bits,
         "group_size": args.group_size,
@@ -1610,6 +2051,11 @@ def _finalize_outputs(
         "per_expert_pre_scale": True,
         "modules": modules_manifest,
     }
+    if copied_sidecars:
+        macaq_meta["copied_sidecars"] = copied_sidecars
+    if args.arch == "nemotron_decision" and prog.get("max_layer_idx") is not None:
+        macaq_meta["protected_layers"] = [0, 1, int(prog["max_layer_idx"])]
+    out_cfg["macaq_quantization"] = macaq_meta
     atomic_write_json(out_dir / "config.json", out_cfg)
 
     total_bytes = 0
@@ -1633,10 +2079,23 @@ def _finalize_outputs(
     atomic_write_json(out_dir / "progress.json", prog)
 
 
+def _validate_arch_bits(arch: ArchName, bits: int) -> None:
+    allowed = ARCH_ALLOWED_BITS[arch]
+    if bits not in allowed:
+        raise SystemExit(f"Unsupported --bits {bits} for --arch {arch}; allowed: {allowed}")
+
+
+def _validate_alpha(alpha: float) -> None:
+    if not math.isfinite(alpha) or alpha != 0.75:
+        raise SystemExit(
+            f"Unsupported --alpha {alpha}: weight-only streamed path does not apply PV-Tuning alpha; omit or pass 0.75"
+        )
+
+
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Shard-streamed Colab PV-MACaQ builder")
-    parser.add_argument("--arch", choices=("qwen4_exp", "qwen3_next"), default="qwen4_exp")
-    parser.add_argument("--bits", type=int, choices=(2, 3, 4), default=3)
+    parser.add_argument("--arch", choices=SUPPORTED_ARCHES, default="qwen4_exp")
+    parser.add_argument("--bits", type=int, choices=(2, 3, 4, 8), default=3)
     parser.add_argument("--group-size", type=int, choices=(32, 64, 128), default=64)
     parser.add_argument("--hadamard-block", type=int, choices=(32, 64, 128), default=64)
     parser.add_argument("--alpha", type=float, default=0.75)
@@ -1655,6 +2114,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
+    _validate_alpha(args.alpha)
+    _validate_arch_bits(args.arch, args.bits)
     if args.tiny_standin:
         run_tiny_standin(args)
         return 0

@@ -274,7 +274,7 @@ extension ComposeSchema {
             Field("adapter", .string),
             Field("routes", .list("route")),
             Field("max_tokens", .integer),
-            Field("temperature", .number),
+            Field("temperature", .number), Field("enable_thinking", .boolean),
             Field("tool", .string),
             Field("store", .choice(GraphMemoryStore.allCases.map(\.rawValue))),
             Field("operation", .choice(GraphMemoryOperation.allCases.map(\.rawValue))),

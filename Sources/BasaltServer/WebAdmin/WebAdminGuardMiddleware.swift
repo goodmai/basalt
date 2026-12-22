@@ -15,11 +15,15 @@ public struct WebAdminGuardMiddleware<Context: RequestContext>: RouterMiddleware
     private static var referrerPolicyField: HTTPField.Name { HTTPField.Name("Referrer-Policy")! }
     private static var corpField: HTTPField.Name { HTTPField.Name("Cross-Origin-Resource-Policy")! }
 
-    let bindPort: Int
+    let listener: RESTListenerPort
     let allowedOrigins: Set<String>
 
     public init(bindPort: Int, allowedOrigins: [String] = []) {
-        self.bindPort = bindPort
+        self.init(listener: RESTListenerPort(bindPort), allowedOrigins: allowedOrigins)
+    }
+
+    init(listener: RESTListenerPort, allowedOrigins: [String]) {
+        self.listener = listener
         self.allowedOrigins = Set(allowedOrigins.compactMap { RequestGuardMiddleware.parseOrigin($0)?.origin })
     }
 
@@ -98,7 +102,7 @@ public struct WebAdminGuardMiddleware<Context: RequestContext>: RouterMiddleware
     }
 
     private func isAllowedOrigin(_ parsed: (origin: String, host: String, port: Int)) -> Bool {
-        (RequestGuardMiddleware.loopbackHosts.contains(parsed.host) && parsed.port == bindPort)
+        (RequestGuardMiddleware.loopbackHosts.contains(parsed.host) && listener.matches(parsed.port))
             || allowedOrigins.contains(parsed.origin)
     }
 

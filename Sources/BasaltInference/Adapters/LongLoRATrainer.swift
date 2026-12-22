@@ -1,4 +1,5 @@
 import BasaltCore
+import Darwin
 import Foundation
 import MLX
 import MLXLLM
@@ -101,14 +102,8 @@ public enum LongLoRATrainer {
         hints: CoDesignModelHints? = nil,
         checkpointDirectory: URL? = nil
     ) throws(BasaltError) -> LongLoRATrainingOutcome {
-        try config.validate(prefix: "longlora")
-        guard let graph = CoDesignModelGraph(model, hints: hints) else {
-            throw .invalidRequestStructure(details: "longlora: --longlora-group-size requires dense attention layers and refuses this model architecture")
-        }
+        let graph = try trainingGraph(model, config: config, hints: hints, sequences: sequences, steps: schedule.steps)
         let module: Module = model
-        guard !sequences.isEmpty, schedule.steps > 0 else {
-            throw .invalidRequestStructure(details: "longlora: sequences and steps must be non-empty")
-        }
         let budget = configureTrainableParameters(in: module, config: config)
         let optimizer = TrainingOptimizerFactory.make(options: schedule.optimizerOptions, learningRate: schedule.learningRate)
         var (startStep, losses) = try loadCheckpointIfNeeded(
@@ -125,8 +120,8 @@ public enum LongLoRATrainer {
             var totalLoss: Float = 0
             var count = 0
             for micro in 0 ..< microbatch {
+                guard !Task.isCancelled else { throw .cancelled }
                 let seq = sequences[(step * microbatch + micro) % sequences.count]
-                guard seq.dim(1) >= 2 else { continue }
                 let (values, grads) = lossAndGrad(module, [seq])
                 let lossVal = values[0]
                 eval(lossVal)
@@ -136,6 +131,7 @@ public enum LongLoRATrainer {
             }
             guard let stepGrads = accumGrads, count > 0 else { continue }
             let scaledGrads = count > 1 ? scaleGrads(stepGrads, by: 1.0 / Float(count)) : stepGrads
+            guard !Task.isCancelled else { throw .cancelled }
             optimizer.update(model: module, gradients: scaledGrads)
             eval(module, optimizer.innerState())
             Memory.clearCache()
@@ -145,13 +141,37 @@ public enum LongLoRATrainer {
                 try saveCheckpoint(step: completed, losses: losses, module: module, optimizer: optimizer, directory: checkpointDirectory)
             }
         }
-        if let checkpointDirectory { try? FileManager.default.removeItem(at: checkpointDirectory) }
+        guard !Task.isCancelled else { throw .cancelled }
+        if let checkpointDirectory, schedule.resume || schedule.checkpointEvery > 0 {
+            clearCheckpoint(checkpointDirectory)
+        }
         return LongLoRATrainingOutcome(
             losses: losses,
             normParamsUnfrozen: budget.trainableNormParams,
             embeddingParamsUnfrozen: budget.trainableEmbeddingParams,
             loraParams: budget.trainableLoRAParams
         )
+    }
+
+    private static func clearCheckpoint(_ url: URL) {
+        guard let directory = try? PosixIO.openDirectory(path: url.path) else { return }
+        for file in ["longlora_checkpoint.json", "longlora_trainable.safetensors", "longlora_optimizer.safetensors"] {
+            _ = Darwin.unlinkat(directory.rawValue, file, 0)
+        }
+        _ = Darwin.rmdir(url.path)
+    }
+
+    private static func trainingGraph(
+        _ model: any LanguageModel, config: LongLoRAConfig, hints: CoDesignModelHints?, sequences: [MLXArray], steps: Int
+    ) throws(BasaltError) -> CoDesignModelGraph {
+        try config.validate(prefix: "longlora")
+        guard let graph = CoDesignModelGraph(model, hints: hints) else {
+            throw .invalidRequestStructure(details: "longlora: --longlora-group-size requires dense attention layers and refuses this model architecture")
+        }
+        guard !sequences.isEmpty, steps > 0, sequences.allSatisfy({ $0.ndim == 2 && $0.dim(0) > 0 && $0.dim(1) >= 2 }) else {
+            throw .invalidRequestStructure(details: "longlora: steps must be positive and each sequence must contain two or more tokens")
+        }
+        return graph
     }
 
     private static func mergeGrads(_ lhs: ModuleParameters, _ rhs: ModuleParameters) -> ModuleParameters {
@@ -199,12 +219,21 @@ public enum LongLoRATrainer {
         }
         do {
             let meta = try JSONDecoder().decode(CheckpointMeta.self, from: Data(contentsOf: metaURL))
+            guard meta.step >= 0, meta.losses.count == meta.step, meta.losses.allSatisfy(\.isFinite) else {
+                throw BasaltError.invalidRequestStructure(details: "longlora: inconsistent checkpoint progress")
+            }
             guard meta.step < schedule.steps else {
                 throw BasaltError.invalidRequestStructure(details: "longlora: checkpoint is already at step \(meta.step); pass --iterations > \(meta.step)")
             }
             let weights = try MLX.loadArrays(url: directory.appending(component: "longlora_trainable.safetensors"))
-            try module.update(parameters: .unflattened(weights), verify: .noUnusedKeys)
+            let expected = Dictionary(uniqueKeysWithValues: module.trainableParameters().flattened())
+            guard weights.count == expected.count, weights.allSatisfy({ key, tensor in
+                expected[key]?.shape == tensor.shape && expected[key]?.dtype == tensor.dtype
+            }) else {
+                throw BasaltError.invalidRequestStructure(details: "longlora: checkpoint does not match the trainable tensors")
+            }
             let optState = try MLX.loadArrays(url: directory.appending(component: "longlora_optimizer.safetensors"))
+            try module.update(parameters: .unflattened(weights), verify: .noUnusedKeys)
             if !optState.isEmpty { optimizer.update(parameters: .unflattened(optState)) }
             eval(module, optimizer.innerState())
             return (meta.step, meta.losses)

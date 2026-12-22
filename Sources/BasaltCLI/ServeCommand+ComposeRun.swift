@@ -8,6 +8,7 @@ struct ComposeBoot<Orchestrator: ModelOrchestrating>: Sendable {
     let engine: MLXInferenceEngine
     let orchestrator: Orchestrator
     let chatPath: String
+    var presetRevision: String?
 }
 
 extension ServeCommand {
@@ -94,6 +95,7 @@ extension ServeCommand {
         let stages = try await loadPipelineStages(perceivePaths, plan: plan)
         var start = ComposeStart(chat: boot.orchestrator, decider: loadedDecisions, decisions: nil, cloudGate: slot.cloudGate, startup: stages, besideDecode: besideDecode)
         (start.registry, start.events) = (slot.registry, slot.events)
+        start.presetRevision = boot.presetRevision
         let host = try await composeHost(spec, start: start, engine: boot.engine, chatPath: boot.chatPath, memory: memory)
         await host.probe(spec.models.keys.sorted(), in: spec)
         for (name, failure) in await host.failures.sorted(by: { $0.key < $1.key }) { log("\(red("[error]")) \(name): \(failure)") }

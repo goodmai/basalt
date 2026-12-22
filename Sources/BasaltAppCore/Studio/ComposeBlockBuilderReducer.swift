@@ -25,6 +25,10 @@ public struct ComposeBlockBuilderState: Sendable, Equatable {
     public var selectedNodeID: String?
     public var validationReport: ComposeBlockValidationReport
     public var compiledYAML: String
+    public var yamlDraft: String?
+    public var yamlImportError: ComposeBlockImportError?
+    public var isEditingYAML = false
+    public var includesDistillation = true
     public var compileError: String?
     public var promotedPreset: SimplePresetPromotionPayload?
     public var lastStatusKey: String?
@@ -98,6 +102,10 @@ public enum ComposeBlockBuilderAction: Sendable, Equatable {
     case removeEdge(id: String)
     case validateGraph
     case compileYAML
+    case editYAML(String)
+    case acceptYAML(ComposeBlockDocument, generation: UInt64)
+    case yamlImportFailed(ComposeBlockImportError, generation: UInt64)
+    case leaveYAML
     case requestPromoteToSimple(presetID: String, displayName: String)
     case promotionSucceeded(SimplePresetPromotionPayload, generation: UInt64)
     case promotionFailed(errorKey: String, generation: UInt64)
@@ -138,14 +146,20 @@ public enum ComposeBlockBuilderReducer {
         if case .setMode(let mode) = action {
             state.mode = mode
             state.compileError = nil
-            state.lastStatusKey = nil
             invalidatePendingEffects(&state)
             return []
         }
         guard state.canAccessStudio else {
-            state.compileError = "studio.error.mode_required"
-            return []
+            switch action {
+            case .acceptYAML, .yamlImportFailed, .promotionSucceeded, .promotionFailed,
+                 .yamlExportSucceeded, .yamlExportFailed, .colabSyncSucceeded, .colabSyncFailed:
+                return []
+            default:
+                state.compileError = "studio.error.mode_required"
+                return []
+            }
         }
+        if reduceYAML(&state, action) { return [] }
         if let effects = reduceNavigation(&state, action) { return effects }
         if let effects = reduceDistillation(&state, action) { return effects }
         if let effects = reduceGraph(&state, action) { return effects }
@@ -188,12 +202,22 @@ public enum ComposeBlockBuilderReducer {
         }
     }
 
-    private static func invalidatePendingEffects(_ state: inout ComposeBlockBuilderState) {
+    static func invalidatePendingEffects(_ state: inout ComposeBlockBuilderState) {
         state.syncGeneration &+= 1
         state.activeSyncGeneration = nil
+        advanceRevision(&state)
+    }
+
+    static func advanceRevision(_ state: inout ComposeBlockBuilderState) {
+        if state.isEditingYAML, state.yamlDraft?.utf8.elementsEqual(state.compiledYAML.utf8) == true {
+            state.yamlDraft = nil
+        }
         state.mutationGeneration &+= 1
         state.pendingPromotionGeneration = nil
         state.pendingExportGeneration = nil
+        state.isEditingYAML = false
+        state.yamlImportError = nil
+        state.lastStatusKey = nil
     }
 }
 
@@ -207,7 +231,7 @@ extension ComposeBlockBuilderReducer {
             return
         }
         do {
-            let config: DistillationStudioConfig? = state.distillationError == nil ? state.distillation : nil
+            let config = state.includesDistillation ? state.distillation : nil
             state.compiledYAML = try state.graph.compileComposeV3YAML(name: state.pipelineName, distillation: config)
             state.compileError = nil
         } catch {
@@ -225,6 +249,7 @@ extension ComposeBlockBuilderReducer {
             state.selectedTab = tab
             return []
         case .setPipelineName(let name):
+            advanceRevision(&state)
             state.pipelineName = name
             recomputeValidationAndYAML(&state)
             return []
@@ -233,6 +258,8 @@ extension ComposeBlockBuilderReducer {
             state.lastStatusKey = nil
             return []
         case .loadStarterTemplate:
+            advanceRevision(&state)
+            state.includesDistillation = true
             state.graph = .starterTemplate
             state.selectedNodeID = state.graph.nodes.first?.id
             state.promotedPreset = nil
@@ -254,13 +281,17 @@ extension ComposeBlockBuilderReducer {
         switch action {
         case .requestColabSync:
             return commitColabSync(&state)
+        case .updateRemoteStatus(let status):
+            candidate.colab.remoteStatus = status
+            applyValidatedDistillation(&state, candidate: candidate, includeSettings: false)
+            return []
         case .colabSyncSucceeded(let status, let generation):
             return handleColabSyncSucceeded(&state, status: status, generation: generation)
         case .colabSyncFailed(let errorKey, let generation):
             return handleColabSyncFailed(&state, errorKey: errorKey, generation: generation)
         default:
             guard applyDistillationField(&candidate, action: action) else { return nil }
-            applyValidatedDistillation(&state, candidate: candidate, invalidateSync: true)
+            applyValidatedDistillation(&state, candidate: candidate, includeSettings: true)
             return []
         }
     }
@@ -280,14 +311,8 @@ extension ComposeBlockBuilderReducer {
         case .setJEPAAlignment(let enabled): candidate.features.jepaAlignmentEnabled = enabled
         case .setSparseCopyBank(let enabled): candidate.features.sparseCopyBankEnabled = enabled
         case .selectAccelerator(let accelerator):
-            candidate.colab.accelerator = accelerator
-            candidate.colab.remoteStatus.totalVRAMGiB = Double(accelerator.vramGiB)
-            candidate.colab.remoteStatus.usedVRAMGiB = min(
-                candidate.colab.remoteStatus.usedVRAMGiB,
-                candidate.colab.remoteStatus.totalVRAMGiB
-            )
+            selectAccelerator(accelerator, in: &candidate)
         case .updateDiLoCoInnerSteps(let steps): candidate.colab.dilocoInnerSteps = steps
-        case .updateRemoteStatus(let status): candidate.colab.remoteStatus = status
         default: return false
         }
         return true
@@ -302,7 +327,7 @@ extension ComposeBlockBuilderReducer {
         state.activeSyncGeneration = nil
         var candidate = state.distillation
         candidate.colab.remoteStatus = status
-        applyValidatedDistillation(&state, candidate: candidate, invalidateSync: false)
+        applyValidatedDistillation(&state, candidate: candidate, includeSettings: false)
         if state.distillationError == nil { state.lastStatusKey = "studio.colab.status.synced" }
         return []
     }
@@ -323,16 +348,14 @@ extension ComposeBlockBuilderReducer {
     private static func applyValidatedDistillation(
         _ state: inout ComposeBlockBuilderState,
         candidate: DistillationStudioConfig,
-        invalidateSync: Bool
+        includeSettings: Bool
     ) {
         do {
             try candidate.validate()
+            if includeSettings { invalidatePendingEffects(&state) }
             state.distillation = candidate
             state.distillationError = nil
-            if invalidateSync {
-                state.syncGeneration &+= 1
-                state.activeSyncGeneration = nil
-            }
+            if includeSettings { state.includesDistillation = true }
             recomputeValidationAndYAML(&state)
         } catch {
             state.distillationError = error
@@ -396,9 +419,7 @@ private extension ComposeBlockBuilderReducer {
         default:
             return nil
         }
-        state.mutationGeneration &+= 1
-        state.pendingPromotionGeneration = nil
-        state.pendingExportGeneration = nil
+        advanceRevision(&state)
         recomputeValidationAndYAML(&state)
         return []
     }
@@ -422,7 +443,6 @@ private extension ComposeBlockBuilderReducer {
             guard state.pendingPromotionGeneration == generation else { return [] }
             state.pendingPromotionGeneration = nil
             state.promotedPreset = payload
-            state.compiledYAML = payload.composeYAML
             state.compileError = nil
             state.lastStatusKey = "studio.status.promoted"
             return []
@@ -482,7 +502,7 @@ private extension ComposeBlockBuilderReducer {
             let payload = try state.graph.promoteToSimple(
                 presetID: presetID,
                 displayName: displayName,
-                distillation: state.distillation
+                distillation: state.includesDistillation ? state.distillation : nil
             )
             state.mutationGeneration &+= 1
             let generation = state.mutationGeneration
@@ -498,7 +518,7 @@ private extension ComposeBlockBuilderReducer {
 
     static func errorKey(for error: ComposeBlockCompileError) -> String {
         switch error {
-        case .validationFailed: "studio.error.graph_invalid"
+        case .validationFailed, .containsSecret: "studio.error.graph_invalid"
         case .missingOutputNode: "studio.error.missing_output"
         case .missingModelNode: "studio.error.missing_model"
         case .invalidNodeReference: "studio.error.invalid_node_ref"

@@ -20,6 +20,7 @@ The [source repository](https://github.com/goodmai/basalt) uses the [MIT license
 
 ## Inspect and compare
 
+- [Offline aggregate audits](https://github.com/goodmai/basalt/blob/main/docs/compose.md#offline-aggregate-audits) and [aggregate anomaly audit](https://github.com/goodmai/basalt/blob/main/docs/ANOMALY_AUDIT.md) cover 86 offline methods (`basalt bench report --audit`) for spotting harmful, deceptive, or anomalous models.
 - [CLI commands](https://github.com/goodmai/basalt/blob/v0.23.0/docs/commands.md) cover training, conversion, serving and Model X-Ray.
 - [Benchmarks](https://github.com/goodmai/basalt/blob/v0.23.0/docs/benchmarks.md) cover measurement methods and hardware-specific results.
 - [Sculta on main](https://github.com/goodmai/basalt/blob/main/docs/examples/sculta/README.md) covers editable 3D scenes, chat revisions and tensor reliefs. This feature was added after v0.23.0.

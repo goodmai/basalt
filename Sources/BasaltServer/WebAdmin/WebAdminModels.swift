@@ -28,6 +28,14 @@ public struct WebAdminHardwareSnapshot: Sendable, Equatable {
     public let wiredLimitMB: Int
     public let gpu: WebAdminGPUDescriptor
 
+    var benchmarkDevice: String? {
+        guard physicalMemoryBytes > 0, [gpu.chipModel, gpu.gpuName].allSatisfy({
+            let name = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !name.isEmpty && name.lowercased() != "unknown"
+        }) else { return nil }
+        return "\(gpu.chipModel)/\(gpu.gpuName)/\(physicalMemoryBytes)"
+    }
+
     public init(
         physicalMemoryBytes: Int64,
         recommendedWorkingSetBytes: Int64,
@@ -218,9 +226,13 @@ public struct WebAdminBenchmarkRequest: Codable, Sendable, Equatable {
     public let maxTokens: Int?
     public let contextLength: Int?
     public let iterations: Int?
+    public var adapter: String?
 
     public func validate() -> [WebAdminFieldError] {
         var errors: [WebAdminFieldError] = []
+        if let adapter, suite != .accuracy || BenchmarkAdmission.identifier(adapter) == nil || BenchmarkSecretGuard.looksLikeSecret(adapter) {
+            errors.append(WebAdminFieldError(field: "adapter", message: "Use a single adapter name without path separators for the accuracy suite."))
+        }
         if let maxTokens, (maxTokens < 1 || maxTokens > 4096) {
             errors.append(WebAdminFieldError(field: "max_tokens", message: "max_tokens must be in 1...4096"))
         }
@@ -234,7 +246,7 @@ public struct WebAdminBenchmarkRequest: Codable, Sendable, Equatable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case suite, model, iterations
+        case suite, model, iterations, adapter
         case maxTokens = "max_tokens"
         case contextLength = "context_length"
     }
@@ -270,9 +282,10 @@ public struct WebAdminBenchmarkReport: Codable, Sendable, Equatable {
     public let accuracyScore: Double?
     public let samples: [WebAdminBenchmarkSample]
     package var execution: BenchmarkExecution?
+    package var measurement: BenchmarkEvidence?
 
     enum CodingKeys: String, CodingKey {
-        case id, suite, model, timestamp, samples, execution
+        case id, suite, model, timestamp, samples, execution, measurement
         case prefillTPS = "prefill_tps"
         case decodeTPS = "decode_tps"
         case ttftMs = "ttft_ms"

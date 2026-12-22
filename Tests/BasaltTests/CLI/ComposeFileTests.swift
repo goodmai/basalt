@@ -270,3 +270,20 @@ extension ComposeFileTests {
         #expect(localServe.model == "org/local-chat")
     }
 }
+
+extension ComposeFileTests {
+    @Test("A Simple preset revision covers resolved options beyond the visible graph and its base directory")
+    func simplePresetRevision() throws {
+        let base = ComposeContext(base: URL(fileURLWithPath: "/one"))
+        let other = ComposeContext(base: URL(fileURLWithPath: "/two"))
+        let first = try ComposeFile.document(Self.cloud, file: "a.yaml", context: base)
+        let same = try ComposeFile.document(Self.cloud, file: "b.yaml", context: base)
+        let moved = try ComposeFile.document(Self.cloud, file: "a.yaml", context: other)
+        let changed = Self.cloud.replacingOccurrences(of: "idle_unload: 2m", with: "idle_unload: 4m")
+        let edited = try ComposeFile.document(changed, file: "a.yaml", context: base)
+        #expect(first.revision == same.revision)
+        #expect(first.revision != moved.revision)
+        #expect(first.revision != edited.revision)
+        #expect(BasaltLockfile.isValidSHA256Hex(first.revision))
+    }
+}

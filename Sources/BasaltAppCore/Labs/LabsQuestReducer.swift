@@ -93,7 +93,7 @@ public enum LabsQuestReducer {
             state.problemKey = nil
             return []
         case .graduationSucceeded(let payload):
-            guard state.isLabsEnabled else { return [] }
+            guard state.isLabsEnabled, state.engine.graduationPayload() == payload else { return [] }
             state.graduatedPayload = payload
             state.problemKey = nil
             state.mode = .simple
@@ -136,7 +136,10 @@ public enum LabsQuestReducer {
     }
 
     public static func localHandler() -> @Sendable (LabsQuestEffect) -> EffectRun<LabsQuestAction> {
-        handler(client: LabsQuestClient(graduate: { _ in }, persistSnapshot: { _ in }))
+        { effect in
+            guard case .graduateToSimple = effect else { return .none }
+            return .run(id: "labs-graduate") { await $0(.graduationFailed(errorKey: "labs.error.graduationFailed")) }
+        }
     }
 
     private static func reduceLabsAction(_ state: inout LabsQuestState, _ action: LabsQuestAction) -> [LabsQuestEffect] {

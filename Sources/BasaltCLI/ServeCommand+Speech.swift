@@ -11,6 +11,7 @@ struct DirectServeBoot<Orchestrator: ModelOrchestrating>: Sendable {
     let orchestrator: Orchestrator
     let resolvedPath: String
     let port: Int
+    var presetRevision: String?
 }
 
 extension ServeCommand {
@@ -107,7 +108,7 @@ extension ServeCommand {
             decisions: decisions,
             cloudGate: cloudGate,
             startup: stages,
-            besideDecode: plan.runsBesideDecode("decide")
+            besideDecode: plan.runsBesideDecode("decide"), presetRevision: boot.presetRevision
         )
         let host = try await spec.asyncMap {
             try await composeHost($0, start: start, engine: boot.engine, chatPath: boot.resolvedPath, memory: memory)

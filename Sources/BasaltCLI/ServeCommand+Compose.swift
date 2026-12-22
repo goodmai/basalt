@@ -9,9 +9,13 @@ extension ServeCommand {
     static let openRouterAnswers = URL(string: "https://openrouter.ai/api/v1")!
 
     mutating func prepareCompose() throws -> ComposeSpec? {
-        guard let spec = try composeSpec() else { return nil }
-        try applyComposeSpec(spec)
-        return spec
+        try prepareResolvedCompose()?.spec
+    }
+
+    mutating func prepareResolvedCompose() throws -> ComposeFile.Document? {
+        guard let document = try composeDocument() else { return nil }
+        try applyComposeSpec(document.spec)
+        return document
     }
 
     mutating func applyComposeSpec(_ spec: ComposeSpec) throws {
@@ -102,10 +106,12 @@ extension ServeCommand {
         if mcpOptions.imageDirs.isEmpty { mcpOptions.imageDirs = specMCP.imageDirs }
     }
 
-    func composeSpec() throws -> ComposeSpec? {
+    func composeSpec() throws -> ComposeSpec? { try composeDocument()?.spec }
+
+    private func composeDocument() throws -> ComposeFile.Document? {
         guard let reference = pipeline.compose else { return nil }
         do {
-            return try ComposeFile.load(reference, context: .machine.overriding(assignments: pipeline.composeSet, profiles: pipeline.composeProfile))
+            return try ComposeFile.document(reference, context: .machine.overriding(assignments: pipeline.composeSet, profiles: pipeline.composeProfile))
         } catch {
             log("\(red("[error]")) \(error.description)")
             throw ExitCode.failure

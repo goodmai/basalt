@@ -14,6 +14,13 @@ package struct EAGLE3LayerTapConfig: Sendable, Equatable {
         self.highLayer = max(0, highLayer)
     }
 
+    package var layerIds: [Int] {
+        [lowLayer, midLayer, highLayer]
+    }
+
+    package static let cascade2Eagle3 = EAGLE3LayerTapConfig(lowLayer: 2, midLayer: 26, highLayer: 48)
+    package static let nano30BEagle3 = EAGLE3LayerTapConfig(lowLayer: 5, midLayer: 26, highLayer: 42)
+
     package static func standard(numLayers: Int) -> EAGLE3LayerTapConfig {
         let n = max(3, numLayers)
         return EAGLE3LayerTapConfig(

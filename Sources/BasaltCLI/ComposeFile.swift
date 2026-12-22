@@ -13,9 +13,18 @@ enum ComposeFile {
         return (String(decoding: data, as: UTF8.self), reference, true)
     }
 
+    struct Document: Sendable {
+        let spec: ComposeSpec
+        let revision: String
+    }
+
     static func load(_ reference: String, context: ComposeContext = .machine) throws(ServeConfigError) -> ComposeSpec {
+        try document(reference, context: context).spec
+    }
+
+    static func document(_ reference: String, context: ComposeContext) throws(ServeConfigError) -> Document {
         let source = try read(reference)
-        return try parse(source.text, file: source.file, context: source.isFile ? context.with(base: reference) : context)
+        return try document(source.text, file: source.file, context: source.isFile ? context.with(base: reference) : context)
     }
 
     static func compose(_ yaml: String, file: String) throws(ServeConfigError) -> Node? {
@@ -27,6 +36,10 @@ enum ComposeFile {
     }
 
     static func parse(_ yaml: String, file: String, context: ComposeContext = ComposeContext()) throws(ServeConfigError) -> ComposeSpec {
+        try document(yaml, file: file, context: context).spec
+    }
+
+    static func document(_ yaml: String, file: String, context: ComposeContext) throws(ServeConfigError) -> Document {
         let resolved = resolve(yaml, root: try compose(yaml, file: file), context: context)
         let root = try compose(resolved.text, file: file)
         var walk = Walk(declared: resolved.declared, active: resolved.active)
@@ -40,7 +53,9 @@ enum ComposeFile {
             throw .invalid(file: file, issues: walk.issues.isEmpty ? fallback : walk.issues)
         }
         resolvedSpec.adapters = relativeAdapters(resolvedSpec.adapters, base: context.base)
-        return resolvedSpec
+        let inputs = [resolved.text, context.base?.standardizedFileURL.path ?? ""] + resolved.active.sorted()
+        let revision = BasaltProvenance.sha256Hex(inputs.map { BasaltProvenance.sha256Hex($0) }.joined())
+        return Document(spec: resolvedSpec, revision: revision)
     }
 
     struct Walk {

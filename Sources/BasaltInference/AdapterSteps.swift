@@ -26,8 +26,7 @@ struct SpectralStepConfig: Sendable {
 
 struct AdapterSteps: Sendable {
     let engine: MLXInferenceEngine
-    let container: ModelContainer
-    let epoch: ModelEpoch
+    let stamp: EngineWeightStamp
     let fingerprint: String
     let layers: [Int]?
     let rank: Int
@@ -54,9 +53,7 @@ struct AdapterSteps: Sendable {
     }
 
     func confirm() async throws(BasaltError) {
-        guard await engine.trainsOn(epoch) else {
-            throw .inferenceError("the model was switched, or changed by an overlay or weights delta, during \(what); training stopped")
-        }
+        try await engine.validateTrainingBase(stamp)
     }
 
     func leave(_ ticket: Int?) async {
@@ -69,28 +66,7 @@ struct AdapterSteps: Sendable {
     func read<R: Sendable>(_ body: @Sendable (ModelContext) throws -> R) async throws(BasaltError) -> R {
         let ticket = try await enter()
         defer { await leave(ticket) }
-        return try await MLXInferenceEngine.labRun(container, what, body)
-    }
-
-    func section<R: Sendable>(
-        _ state: inout sending AdapterState, _ body: @Sendable (ModelContext, inout AdapterState) throws -> R
-    ) async throws(BasaltError) -> R {
-        let ticket = try await enter()
-        defer { await leave(ticket) }
-        let what = what
-        let (next, outcome) = await container.performEvaluating(nonSendable: state) { context, state in
-            var state = state
-            let outcome = Result { () throws(BasaltError) -> R in
-                do {
-                    return try withError { try body(context, &state) }
-                } catch {
-                    throw MLXInferenceEngine.labFailure(error, what)
-                }
-            }
-            return (state, outcome)
-        }
-        state = next
-        return try outcome.get()
+        return try await engine.trainingRun(stamp, what, body)
     }
 
     func trained<R: Sendable>(
@@ -233,11 +209,47 @@ struct AdapterSteps: Sendable {
 }
 
 extension AdapterSteps {
+    var container: ModelContainer { stamp.container }
+
+    func section<R: Sendable>(
+        _ state: inout sending AdapterState, _ body: @Sendable (ModelContext, inout AdapterState) throws -> R
+    ) async throws(BasaltError) -> R {
+        let ticket = try await enter()
+        defer { await leave(ticket) }
+        try await engine.beginTrainingSlot(stamp)
+        defer { await engine.endTrainingSlot(stamp) }
+        let (next, outcome) = await container.performSending(nonSendable: state) { context, state in
+            var state = state
+            let outcome: Result<R, BasaltError>
+            do {
+                try await engine.checkTrainingSlot(stamp)
+                let value = try context.model.evaluating {
+                    try withForwardProbe(context.probe) { try withError { try body(context, &state) } }
+                }
+                outcome = .success(value)
+            } catch {
+                outcome = .failure(MLXInferenceEngine.labFailure(error, what))
+            }
+            return (state, outcome)
+        }
+        state = next
+        try await engine.checkTrainingSlot(stamp)
+        return try outcome.get()
+    }
+
+    func report(_ progress: AdapterProgress) async throws(BasaltError) {
+        guard let observer = lease?.progress, let loss = progress.losses.last else { return }
+        guard loss.isFinite else { throw .inferenceError("studio_non_finite_loss") }
+        guard !Task.isCancelled else { throw .cancelled }
+        await observer(progress.step, Double(loss))
+        guard !Task.isCancelled else { throw .cancelled }
+        try await confirm()
+    }
+
     func withQAT(_ qat: QATTrainConfig?) -> AdapterSteps {
         AdapterSteps(
             engine: engine,
-            container: container,
-            epoch: epoch,
+            stamp: stamp,
             fingerprint: fingerprint,
             layers: layers,
             rank: rank,
@@ -348,15 +360,11 @@ extension MLXInferenceEngine {
         initial: AdapterInitialSource = AdapterInitialSource(),
         spectral: SpectralStepConfig = SpectralStepConfig()
     ) throws(BasaltError) -> AdapterSteps {
-        guard let container else { throw .modelNotLoaded }
-        guard !modelModified else {
-            throw .invalidRequestStructure(details: "\(what): an overlay or weights delta changes the live model; undo it before training on the base weights")
-        }
+        let stamp = try trainingBase()
         let rankValue = method.effectiveRankHint
         return AdapterSteps(
             engine: self,
-            container: container,
-            epoch: modelEpoch,
+            stamp: stamp,
             fingerprint: modelFingerprint ?? modelDescription,
             layers: layers,
             rank: rankValue,
@@ -379,6 +387,4 @@ extension MLXInferenceEngine {
         }
         return ModelCache.resolve(repoId: modelDescription)
     }
-
-    func trainsOn(_ epoch: ModelEpoch) -> Bool { modelEpoch == epoch && !modelModified }
 }

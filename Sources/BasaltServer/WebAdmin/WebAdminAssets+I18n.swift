@@ -15,7 +15,7 @@ public enum WebAdminI18n {
         }
     }
 
-    public static let canonicalKeys: [String] = [
+    public static let canonicalKeys: [String] = simpleKeys + [
         "workspace.title",
         "workspace.simple",
         "workspace.advanced",
@@ -65,11 +65,11 @@ public enum WebAdminI18n {
         "widget.settings",
         "widget.uma_memory",
         "widget.usage_heatmap",
-    ] + historyKeys
+    ] + composeBlocksEnglish.keys.sorted() + historyKeys + studioEnglish.keys.sorted() + auditCatalogEnglish.keys.sorted()
 
     public static let locales: [String: [String: String]] = [
         "en": english,
-        "ru": russian,
+        "ru": russian.merging(simpleRussian) { original, _ in original },
         "zh": merged([
             "app.title": "Basalt 管理控制台", "app.subtitle": "完全离线 Apple Silicon 本地推理",
             "nav.dashboard": "仪表盘", "nav.chat": "对话演练场", "action.apply": "验证并应用",
@@ -221,7 +221,8 @@ extension WebAdminI18n {
         return issues
     }
 
-    private static let english: [String: String] = [
+    private static let english = baseEnglish.merging(simpleEnglish) { original, _ in original }
+    private static let baseEnglish: [String: String] = [
         "workspace.title": "Workspace",
         "workspace.simple": "Simple",
         "workspace.advanced": "Advanced",
@@ -271,7 +272,10 @@ extension WebAdminI18n {
         "widget.settings": "Atomic Settings Editor",
         "widget.uma_memory": "Unified Memory & GPU",
         "widget.usage_heatmap": "Privacy-First 365-Day Usage Heatmap",
-    ].merging(historyEnglish) { original, _ in original }
+    ].merging(composeBlocksEnglish) { original, _ in original }
+        .merging(historyEnglish) { original, _ in original }
+        .merging(studioEnglish) { original, _ in original }
+        .merging(auditCatalogEnglish) { original, _ in original }
 
     private static let russian: [String: String] = [
         "workspace.title": "Рабочее пространство",
@@ -323,7 +327,10 @@ extension WebAdminI18n {
         "widget.settings": "Атомарные настройки",
         "widget.uma_memory": "Объединённая память и GPU",
         "widget.usage_heatmap": "Тепловая карта за 365 дней",
-    ].merging(historyRussian) { original, _ in original }
+    ].merging(composeBlocksRussian) { original, _ in original }
+        .merging(historyRussian) { original, _ in original }
+        .merging(studioRussian) { original, _ in original }
+        .merging(auditCatalogRussian) { original, _ in original }
 
     private static func merged(_ overrides: [String: String]) -> [String: String] {
         var copyMap = english

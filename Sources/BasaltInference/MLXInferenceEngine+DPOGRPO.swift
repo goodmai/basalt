@@ -5,15 +5,11 @@ import BasaltCore
 
 extension MLXInferenceEngine {
     public func trainOfflineDPO(_ config: OfflineDPOConfig) async throws(BasaltError) -> OfflineDPOReport {
-        guard let container else { throw .modelNotLoaded }
+        let stamp = try trainingBase()
         let prefix = config.algorithm.rawValue
-        guard !modelModified else {
-            throw .invalidRequestStructure(details: "\(prefix): an overlay or weights delta changes the live model; undo it before training on the base weights")
-        }
         try config.validate(prefix: prefix)
         if let gate = config.gate { try Self.validate(gate) }
         let directory = try adapterDirectory(config.output)
-        let epoch = modelEpoch
         let family = trainingModelFamily()
         let baseContext = PEFTBaseContext.fromModelDirectory(
             modelDescription.isEmpty ? nil : URL(fileURLWithPath: modelDescription),
@@ -25,22 +21,20 @@ extension MLXInferenceEngine {
         var report: OfflineDPOReport
         if config.algorithm == .kto {
             let examples = try BinaryFeedbackLoader.load(from: config.pairsPath)
-            report = try await Self.labRun(container, "KTO training") { context in
+            report = try await trainingRun(stamp, "KTO training") { context in
                 try KTOTrainer.train(
                     examples: examples, config: trainConfig, directory: directory, family: family, context: context, baseContext: baseContext
                 )
             }
         } else {
             let pairs = try PreferencePairsLoader.load(from: config.pairsPath)
-            report = try await Self.labRun(container, "offline \(prefix.uppercased()) training") { context in
+            report = try await trainingRun(stamp, "offline \(prefix.uppercased()) training") { context in
                 try OfflineDPOTrainer.train(
                     pairs: pairs, config: trainConfig, directory: directory, family: family, context: context, baseContext: baseContext
                 )
             }
         }
-        guard self.container === container, modelEpoch == epoch else {
-            throw .inferenceError("\(prefix): the model changed during training; the adapter in \(directory.path) was not applied")
-        }
+        try validateTrainingBase(stamp)
         if config.applyOverlay {
             let verdict = try await applyAdapter(.directory(directory.path), gate: config.gate)
             report.gatePassed = verdict.report?.passed ?? (verdict.overlay != nil)
@@ -58,10 +52,7 @@ extension MLXInferenceEngine {
         scorer: GRPOTrainer.RLVRScorer? = nil,
         asyncScorer: GRPOTrainer.AsyncRLVRScorer? = nil
     ) async throws(BasaltError) -> GRPOReport {
-        guard let container else { throw .modelNotLoaded }
-        guard !modelModified else {
-            throw .invalidRequestStructure(details: "grpo: an overlay or weights delta changes the live model; undo it before training on the base weights")
-        }
+        let stamp = try trainingBase()
         try config.validate(prefix: "grpo")
         try Self.validate(config.gate)
         let tasks: [RLVRTask] = if let explicitTasks {
@@ -80,19 +71,16 @@ extension MLXInferenceEngine {
             }
         }
         let directory = try adapterDirectory(config.output)
-        let epoch = modelEpoch
         let family = trainingModelFamily()
         var report: GRPOReport
         if let asyncMode {
             report = try await runAsyncGRPO(tasks: tasks, config: config, directory: directory, family: family, scorerMode: asyncMode)
         } else {
-            report = try await Self.labRun(container, "GRPO training") { context in
+            report = try await trainingRun(stamp, "GRPO training") { context in
                 try GRPOTrainer.trainRLVR(tasks: tasks, config: config, directory: directory, family: family, context: context, scorer: scorer)
             }
         }
-        guard self.container === container, modelEpoch == epoch else {
-            throw .inferenceError("grpo: the model changed during training; the adapter in \(directory.path) was not applied")
-        }
+        try validateTrainingBase(stamp)
         if config.applyOverlay {
             let verdict = try await applyAdapter(.directory(directory.path), gate: config.gate)
             report.gatePassed = verdict.report?.passed ?? (verdict.overlay != nil)
@@ -295,39 +283,27 @@ private extension MLXInferenceEngine {
 
 extension MLXInferenceEngine {
     public func trainRewardHead(_ config: RewardHeadConfig) async throws(BasaltError) -> RewardHeadReport {
-        guard let container else { throw .modelNotLoaded }
-        guard !modelModified else {
-            throw .invalidRequestStructure(details: "rm: an overlay or weights delta changes the live model; undo it before training")
-        }
+        let stamp = try trainingBase()
         try config.validate(prefix: "rm")
         let directory = try adapterDirectory(config.output)
         let pairs = try PreferencePairsLoader.load(from: config.pairsPath)
-        let epoch = modelEpoch
-        let report = try await Self.labRun(container, "reward head training") { context in
+        let report = try await trainingRun(stamp, "reward head training") { context in
             try RewardHeadTrainer.train(pairs: pairs, config: config, directory: directory, context: context).report
         }
-        guard self.container === container, modelEpoch == epoch else {
-            throw .inferenceError("rm: the model changed during training; the reward head in \(directory.path) belongs to the previous model")
-        }
+        try validateTrainingBase(stamp)
         return report
     }
 
     public func trainPPO(_ config: PPOConfig) async throws(BasaltError) -> PPOReport {
-        guard let container else { throw .modelNotLoaded }
-        guard !modelModified else {
-            throw .invalidRequestStructure(details: "ppo: an overlay or weights delta changes the live model; undo it before training on the base weights")
-        }
+        let stamp = try trainingBase()
         try config.validate(prefix: "ppo")
         if let gate = config.gate { try Self.validate(gate) }
         let directory = try adapterDirectory(config.output)
-        let epoch = modelEpoch
         let family = trainingModelFamily()
-        var report = try await Self.labRun(container, "PPO training") { context in
+        var report = try await trainingRun(stamp, "PPO training") { context in
             try PPOTrainer.train(config: config, directory: directory, family: family, context: context)
         }
-        guard self.container === container, modelEpoch == epoch else {
-            throw .inferenceError("ppo: the model changed during training; the adapter in \(directory.path) was not applied")
-        }
+        try validateTrainingBase(stamp)
         if config.applyOverlay {
             let verdict = try await applyAdapter(.directory(directory.path), gate: config.gate)
             report.gatePassed = verdict.report?.passed ?? (verdict.overlay != nil)

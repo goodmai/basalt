@@ -7,7 +7,7 @@ extension MLXInferenceEngine {
     static let qualityChunk = 256
 
     public func qualityPositions(_ row: QualityReferenceRow) async throws(BasaltError) -> [QualityPosition] {
-        guard let container else { throw .modelNotLoaded }
+        let stamp = try weightStamp()
         var parameters = GenerateParameters()
         parameters.kvBits = modelFacts.capabilities.kvBits(configuration.kvPrecision)
         parameters.kvScheme = modelFacts.capabilities.kvScheme(configuration.kvPrecision)
@@ -15,14 +15,13 @@ extension MLXInferenceEngine {
         let kv = parameters
         let hints = modelFacts.coDesignHints
         let patchConfig = configuration.peftKVCoDesign.patchKV
-        let expectedAdapter = modelFacts.adapter
+        let expectedAdapter = stamp.adapter
         let expectedFence = modelFacts.cacheFence
         let cacheKey = "quality|\(kv.kvBits ?? 0)|\(kv.kvScheme ?? "")|\(expectedAdapter ?? "")"
         let cachedPatches = modelFacts.patchKVResiduals[cacheKey]
-        let epoch = modelEpoch
         let servedWeights = activeServedAdapter?.weights
         do {
-            let (positions, calibrated) = try await container.performEvaluating(nonSendable: ()) { context, _ in
+            let (positions, calibrated) = try await stamp.container.performEvaluating(nonSendable: ()) { context, _ in
                 var patches = cachedPatches ?? [:]
                 var newlyCalibrated: [Int: PatchKVLowRankResidual]? = nil
                 let quantizesKV = kv.kvBits != nil && (row.promptTokens.count + row.continuationTokens.count) > kv.quantizedKVStart
@@ -42,10 +41,9 @@ extension MLXInferenceEngine {
                     classicRuntime: classicRuntime)
                 return (result, newlyCalibrated)
             }
-            if let calibrated, !calibrated.isEmpty,
-               self.container === container, modelEpoch == epoch,
-               modelFacts.cacheFence == expectedFence, modelFacts.adapter == expectedAdapter, !modelModified {
-                record(.learned(epoch) { $0.patchKVResiduals[cacheKey] = calibrated })
+            try validateWeights(stamp)
+            if let calibrated, !calibrated.isEmpty, modelFacts.cacheFence == expectedFence, !modelModified {
+                record(.learned(stamp.epoch) { $0.patchKVResiduals[cacheKey] = calibrated })
             }
             return positions
         } catch let error as BasaltError {
@@ -142,16 +140,16 @@ extension MLXInferenceEngine {
         sandboxImage: String? = nil
     ) async throws(BasaltError) -> QualityRubricReport {
         try Self.validateQualityRubric(rubric, allowCodeSandbox: allowCodeSandbox, sandboxImage: sandboxImage)
-        guard let container else { throw .modelNotLoaded }
+        let stamp = try weightStamp()
         guard !rows.isEmpty else {
             return QualityRubricReport(rubricName: rubric.name, prompts: 0, passRate: 0, meanNormalizedScore: 0, meanScalarScore: 0, criteria: [])
         }
         let effectiveRubric = AutoRubricSynthesizer.applyingSandboxImage(sandboxImage, to: rubric)
         do {
             if effectiveRubric.containsCodeCriterion {
-                return try await evaluateCodeRubric(effectiveRubric, rows: rows, maxTokens: maxTokens, container: container)
+                return try await evaluateCodeRubric(effectiveRubric, rows: rows, maxTokens: maxTokens, stamp: stamp)
             }
-            return try await container.performEvaluating(nonSendable: ()) { context, _ in
+            let report = try await stamp.container.performEvaluating(nonSendable: ()) { context, _ in
                 let samples = try Self.generateQualitySamples(rows: rows, context: context, maxTokens: maxTokens)
                 let judge = effectiveRubric.containsJudgeCriterion ? AutoRubricSynthesizer.makeSyncModelJudge(context: context) : nil
                 let evaluator = RubricEvaluator(rubric: effectiveRubric, allowCodeSandbox: false)
@@ -160,6 +158,8 @@ extension MLXInferenceEngine {
                 }
                 return Self.summarizeRubricEvaluations(rubric: effectiveRubric, results: evals)
             }
+            try validateWeights(stamp)
+            return report
         } catch let error as BasaltError {
             throw error
         } catch is CancellationError {
@@ -194,13 +194,14 @@ extension MLXInferenceEngine {
         _ rubric: RubricDefinition,
         rows: [QualityReferenceRow],
         maxTokens: Int,
-        container: ModelContainer
+        stamp: EngineWeightStamp
     ) async throws -> QualityRubricReport {
-        let (samples, judgeMaps) = try await container.performEvaluating(nonSendable: ()) { context, _ in
+        let (samples, judgeMaps) = try await stamp.container.performEvaluating(nonSendable: ()) { context, _ in
             let generated = try Self.generateQualitySamples(rows: rows, context: context, maxTokens: maxTokens)
             let maps = Self.precomputeQualityJudgeLogits(rubric: rubric, samples: generated, context: context)
             return (generated, maps)
         }
+        try validateWeights(stamp)
         var evals: [RubricEvaluationResult] = []
         evals.reserveCapacity(samples.count)
         for (index, sample) in samples.enumerated() {
@@ -211,6 +212,7 @@ extension MLXInferenceEngine {
                 syncJudge: { _, _, c in logitsMap[c.id] }
             )
             evals.append(await evaluator.evaluate(task: RLVRTask(prompt: sample.prompt, answer: ""), response: sample.completion))
+            try validateWeights(stamp)
         }
         return Self.summarizeRubricEvaluations(rubric: rubric, results: evals)
     }

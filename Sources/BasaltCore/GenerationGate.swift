@@ -24,6 +24,7 @@ public actor GenerationGate {
     private var closed = false
     private var aborted = false
     private var nextId = 0
+    private var idleStep: Int?
     private(set) var drainPolls = 0
     private let now: @Sendable () -> Duration
     private let sleep: @Sendable (Duration) async throws -> Void
@@ -111,12 +112,16 @@ public actor GenerationGate {
 
     public func release(_ id: Int) {
         guard running.removeValue(forKey: id) != nil else { return }
+        if idleStep == id { idleStep = nil }
         promote()
         assert(checkInvariants().isEmpty)
     }
 
     func checkInvariants(idle: Bool = false) -> [String] {
         var problems: [String] = []
+        if let idleStep, running.count != 1 || running[idleStep] == nil {
+            problems.append("An idle training step must own the only active ticket")
+        }
         if running.count > maxConcurrent { problems.append("\(running.count) running for \(maxConcurrent) slots") }
         if queue.count > maxQueue { problems.append("\(queue.count) queued for \(maxQueue) places") }
         if exclusiveHeld, !running.isEmpty { problems.append("held exclusively while \(running.count) run") }
@@ -147,7 +152,7 @@ public actor GenerationGate {
 
     public func idle(within limit: Duration) async -> Bool {
         let end = now() + limit
-        while !running.isEmpty || !queue.isEmpty || arriving > 0 || exclusiveHeld || !exclusiveQueue.isEmpty {
+        while !isIdle {
             guard now() < end, (try? await sleep(.milliseconds(20))) != nil else { return false }
         }
         return true
@@ -171,7 +176,7 @@ public actor GenerationGate {
     }
 
     private var canRun: Bool {
-        !exclusiveHeld && (exclusiveQueue.isEmpty || queueTurn) && running.count < maxConcurrent
+        idleStep == nil && !exclusiveHeld && (exclusiveQueue.isEmpty || queueTurn) && running.count < maxConcurrent
     }
 
     private func promote() {
@@ -223,6 +228,21 @@ enum ExclusiveWaiter {
 }
 
 extension GenerationGate {
+    private var isIdle: Bool {
+        running.isEmpty && queue.isEmpty && arriving == 0 && !exclusiveHeld && exclusiveQueue.isEmpty
+    }
+
+    func admitIdleStep(onCancel: @escaping @Sendable () -> Void) throws(BasaltError) -> Int? {
+        guard !closed else { throw .serverBusy(retryAfterSeconds: nil) }
+        guard !Task.isCancelled else { throw .cancelled }
+        guard isIdle else { return nil }
+        nextId += 1
+        idleStep = nextId
+        running[nextId] = onCancel
+        queueTurn = false
+        return nextId
+    }
+
     public func tryExclusivelyIfIdle<T: Sendable>(
         _ body: @Sendable () async throws(BasaltError) -> T
     ) async throws(BasaltError) -> T {

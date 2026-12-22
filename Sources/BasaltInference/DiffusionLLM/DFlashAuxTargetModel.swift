@@ -66,7 +66,7 @@ public final class DFlashAuxTargetModel: Module, LanguageModel, SpeculativeCache
             targetHiddenSize: config.targetHiddenSize,
             tapStyle: config.tapStyle
         )
-        let output = withForwardProbe(probe) {
+        let output = withBasaltForwardProbe(probe) {
             inner(input, cache: cache, state: state)
         }
         var outState = output.state ?? state ?? LMOutput.State()
@@ -76,12 +76,16 @@ public final class DFlashAuxTargetModel: Module, LanguageModel, SpeculativeCache
         let allCaptured = !config.targetLayerIds.isEmpty && config.targetLayerIds.allSatisfy { layerID in
             probe.capturedByLayer[layerID]?.shape == expectedShape
         }
+        let preMerged = inner is NemotronLightningModel ? output.state?[mtpLastHiddenStatesKey] : nil
+        let expectedFusedShape = [batch, seqLen, config.targetHiddenSize * config.auxFeatureCount]
         if allCaptured {
             outState[mtpLastHiddenStatesKey] = probe.fusedAuxHidden(
                 fallbackHiddenSize: config.targetHiddenSize,
                 batch: batch,
                 seqLen: seqLen
             )
+        } else if !config.targetLayerIds.isEmpty, preMerged?.shape == expectedFusedShape, let preMerged {
+            outState[mtpLastHiddenStatesKey] = preMerged
         } else {
             let missing = config.targetLayerIds.filter { probe.capturedByLayer[$0]?.shape != expectedShape }
             Self.logger.warn("DFlash aux probe missed or mismatched target layers \(missing) (expected \(expectedShape)); omitting aux hidden state")
@@ -100,6 +104,7 @@ public final class DFlashAuxTargetModel: Module, LanguageModel, SpeculativeCache
             || model is Qwen4ExpModel
             || model is Inkling2Model
             || model is GigaChat4Model
+            || (model as? NemotronLightningModel)?.dflashTargetLayerIds != nil
         {
             return model
         }

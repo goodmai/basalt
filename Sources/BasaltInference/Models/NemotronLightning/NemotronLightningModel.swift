@@ -193,7 +193,7 @@ public final class NemotronLightningModel: Module, LLMModel, KVCacheDimensionPro
     public static let modelType = "nemotron_h"
     public static let aliasModelType = "nemotron_lightning"
 
-    private struct Backing {
+    struct Backing {
         let model: NemotronHModel
         let recorder: RecordingRMSNorm
     }
@@ -201,9 +201,13 @@ public final class NemotronLightningModel: Module, LLMModel, KVCacheDimensionPro
     public let vocabularySize: Int
     public let kvHeads: [Int]
     public let configuration: NemotronHConfiguration
+    package let metadata: NemotronLightningMetadata
     package let moeLatentSize: Int?
+    package var dflashTargetLayerIds: [Int]?
+    package var dflashTapStyle: DFlashTapStyle = .output
+    package var eagle3TapConfig: EAGLE3LayerTapConfig?
 
-    private let backing: Backing
+    let backing: Backing
 
     @ModuleInfo(key: "backbone") var backbone: Module
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
@@ -212,7 +216,8 @@ public final class NemotronLightningModel: Module, LLMModel, KVCacheDimensionPro
         let normalized = try Self.normalizeConfigurationData(data)
         let decoded = try JSONDecoder.json5().decode(NemotronHConfiguration.self, from: normalized.data)
         self.configuration = decoded
-        self.moeLatentSize = normalized.moeLatentSize
+        self.metadata = normalized.metadata
+        self.moeLatentSize = normalized.metadata.moeLatentSize
         self.vocabularySize = decoded.vocabSize
 
         let base = NemotronHModel(decoded)
@@ -269,29 +274,60 @@ public final class NemotronLightningModel: Module, LLMModel, KVCacheDimensionPro
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         syncBackingTopModules()
-        return backing.model(inputs, cache: cache)
+        let seqLen = inputs.ndim == 1 ? inputs.dim(0) : inputs.dim(1)
+        let innerCache = Self.backingCache(for: cache)
+        if let cache, seqLen == 1, Self.canCheckpointRewind(cache) {
+            Self.prepareSingleStepCheckpoints(in: cache)
+            let logits = backing.model(inputs, cache: innerCache)
+            Self.pushMambaCheckpoints(in: cache)
+            return logits
+        }
+        if let cache {
+            Self.resetMambaCheckpoints(in: cache, savingCurrent: false)
+        }
+        let logits = backing.model(inputs, cache: innerCache)
+        if let cache {
+            Self.advanceMambaOffsets(in: cache, by: seqLen)
+            Self.resetMambaCheckpoints(in: cache, savingCurrent: true)
+        }
+        return logits
     }
 
     public func callAsFunction(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?) -> LMOutput {
         syncBackingTopModules()
         let emit = state?[mtpEmitFlagKey] ?? false
-        backing.recorder.shouldRecord = emit
-        backing.recorder.lastOutput = nil
-        defer {
-            backing.recorder.shouldRecord = false
-            backing.recorder.lastOutput = nil
+        guard emit else {
+            return LMOutput(logits: callAsFunction(input.tokens, cache: cache))
         }
-        let logits = backing.model(input.tokens, cache: cache)
-        guard emit, let hidden = backing.recorder.lastOutput else {
-            return LMOutput(logits: logits)
+        let ids = input.tokens.ndim == 1 ? input.tokens[.newAxis] : input.tokens
+        let auxConfig = resolveAuxCaptureConfig()
+        if let cache, Self.canCheckpointRewind(cache), ids.dim(1) > 1, ids.dim(1) <= Self.maximumNativeRewind {
+            return forwardEmittingWithRewind(ids: ids, cache: cache, state: state, auxConfig: auxConfig)
         }
-        var outState = state ?? LMOutput.State()
-        outState[mtpLastHiddenStatesKey] = hidden
-        return LMOutput(logits: logits, state: outState)
+        if let cache, Self.canCheckpointRewind(cache), ids.dim(1) == 1 {
+            Self.prepareSingleStepCheckpoints(in: cache)
+            let out = forwardEmittingSinglePass(ids: ids, cache: cache, state: state, auxConfig: auxConfig)
+            Self.pushMambaCheckpoints(in: cache)
+            return out
+        }
+        if let cache {
+            Self.resetMambaCheckpoints(in: cache, savingCurrent: false)
+        }
+        let out = forwardEmittingSinglePass(ids: ids, cache: cache, state: state, auxConfig: auxConfig)
+        if let cache {
+            Self.advanceMambaOffsets(in: cache, by: ids.dim(1))
+            Self.resetMambaCheckpoints(in: cache, savingCurrent: true)
+        }
+        return out
     }
 
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
-        try backing.model.newCache(parameters: parameters)
+        try backing.model.newCache(parameters: parameters).map { layer in
+            if let mamba = layer as? MambaCache {
+                return NemotronMambaCache(wrapping: mamba)
+            }
+            return layer
+        }
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
@@ -299,36 +335,37 @@ public final class NemotronLightningModel: Module, LLMModel, KVCacheDimensionPro
         return backing.model.sanitize(weights: stripped)
     }
 
-    static func normalizeConfigurationData(_ data: Data) throws -> (data: Data, moeLatentSize: Int?) {
+    static func normalizeConfigurationData(_ data: Data) throws -> (data: Data, metadata: NemotronLightningMetadata) {
         guard var json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            return (data, nil)
+            return (data, NemotronLightningMetadata.empty)
         }
-        let latent = (json["moe_latent_size"] as? Int).flatMap { $0 > 0 ? $0 : nil }
+        let metadata = NemotronLightningMetadata.parse(from: json)
+        var mutated = false
+        if let effectiveDType = metadata.effectiveDType {
+            let rawDType = (json["dtype"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let rawTorch = (json["torch_dtype"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if rawDType != effectiveDType {
+                json["dtype"] = effectiveDType
+                mutated = true
+            }
+            if rawTorch != effectiveDType {
+                json["torch_dtype"] = effectiveDType
+                mutated = true
+            }
+        }
         if json["hybrid_override_pattern"] == nil,
            let blocks = (json["layers_block_type"] as? [String]) ?? (json["layer_types"] as? [String])
         {
-            var pattern = ""
-            pattern.reserveCapacity(blocks.count)
-            for block in blocks {
-                switch block {
-                case "mamba", "linear_attention", "conv": pattern.append("M")
-                case "attention", "full_attention": pattern.append("*")
-                case "mlp": pattern.append("-")
-                case "moe": pattern.append("E")
-                default:
-                    throw BasaltError.modelConfigurationInvalid(
-                        path: "nemotron_h",
-                        reason: "unsupported NemotronH block type '\(block)'"
-                    )
-                }
-            }
-            json["hybrid_override_pattern"] = pattern
+            json["hybrid_override_pattern"] = try Self.encodeBlockPattern(blocks)
             if json["num_hidden_layers"] == nil {
                 json["num_hidden_layers"] = blocks.count
             }
-            let rewritten = try JSONSerialization.data(withJSONObject: json)
-            return (rewritten, latent)
+            mutated = true
         }
-        return (data, latent)
+        guard mutated else {
+            return (data, metadata)
+        }
+        let rewritten = try JSONSerialization.data(withJSONObject: json)
+        return (rewritten, metadata)
     }
 }

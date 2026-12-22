@@ -130,7 +130,7 @@ enum OrchestratorEvent {
     case released(Int)
     case limitsApplied(MemoryLimits)
     case refusedForMemory
-    case trainingStarted
+    case trainingStarted(StudioReservation?)
     case trainingEnded
     case sleepRecorded(path: String, modelId: String)
     case wakeCleared
@@ -150,6 +150,7 @@ struct OrchestratorState: Sendable {
     var memoryLimits: MemoryLimits?
     var memoryRefusals = 0
     var training = false
+    var studio: StudioReservation?
     var isSleeping = false
     var sleepingModel: (path: String, modelId: String)?
     var memoryTransition = false
@@ -201,10 +202,12 @@ struct OrchestratorState: Sendable {
             next.memoryLimits = limits
         case .refusedForMemory:
             next.memoryRefusals += 1
-        case .trainingStarted:
+        case .trainingStarted(let owner):
             next.training = true
+            next.studio = owner
         case .trainingEnded:
             next.training = false
+            next.studio = nil
         case .sleepRecorded(let path, let modelId):
             next.isSleeping = true
             next.sleepingModel = path.isEmpty ? nil : (path, modelId)

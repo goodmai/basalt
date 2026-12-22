@@ -78,20 +78,40 @@ struct BasaltAppBenchmarkHistoryTests {
         #expect(BenchmarkAdmission(benchmark, model: "", epoch: 0) == nil)
     }
 
-    private static func snapshot(_ session: String = "current", second: Bool = true) throws -> BenchmarkHistory {
-        let rows = second ? [baseline, report("org/b", speed: 25, latency: 350, hits: 0.5)] : [baseline]
+    private static func snapshot(
+        _ session: String = "current", second: Bool = true, measured: Bool = false
+    ) throws -> BenchmarkHistory {
+        var rows = second ? [baseline, report("org/b", speed: 25, latency: 350, hits: 0.5)] : [baseline]
+        if measured {
+            rows.append(report("local", speed: 10, latency: 300, hits: 0))
+            for index in rows.indices {
+                var fixture = BenchmarkFrontierTests.Fixture()
+                if index == 1 { fixture.correct = 2 }
+                if index == 2 {
+                    fixture.revision = "unknown"
+                    fixture.adapter = "history@sha256:" + String(repeating: "a", count: 64)
+                }
+                let request = GenerationRequest(prompt: "fixture", maxTokens: 32).withOrigin(BenchmarkScoring.origin)
+                rows[index].measurement = fixture.evidence
+                rows[index].execution = BenchmarkExecution(
+                    requestedModel: nil, contextLength: 4096, iterations: 1,
+                    admission: BenchmarkAdmission(request, model: rows[index].model, epoch: 1),
+                    measuredCache: false, measurement: fixture.evidence
+                )
+            }
+        }
         struct Payload: Encodable {
             let session: String
             let runs: [WebAdminBenchmarkReport]
             let comparison: BenchmarkHistory.Comparison?
         }
-        let comparison = second ? rows[0].compare(to: rows[1]) : nil
+        let comparison = second ? rows[0].compare(to: rows[1], among: rows) : nil
         let payload = Payload(session: session, runs: rows, comparison: comparison)
         return try JSONDecoder().decode(BenchmarkHistory.self, from: JSONEncoder().encode(payload))
     }
 
-    @MainActor static func populated() async throws -> BenchmarkHistoryModel {
-        let current = try snapshot()
+    @MainActor static func populated(measured: Bool = false) async throws -> BenchmarkHistoryModel {
+        let current = try snapshot(measured: measured)
         let model = BenchmarkHistoryModel()
         await model.refresh { _ in current }
         model.choose(\.baseline, id: "org/a")
@@ -169,4 +189,82 @@ struct BasaltAppBenchmarkHistoryTests {
         await model.refresh { _ in throw URLError(.notConnectedToInternet) }
         #expect(model.failure == .offline)
     }
+}
+
+extension BasaltAppBenchmarkHistoryTests {
+    @Test @MainActor
+    func localAdapterAndDominance() async throws {
+        let history = try await Self.populated(measured: true)
+        let evidence = try #require(history.runs.first { $0.id == "local" }?.measurement)
+        #expect(evidence.checkpoint == nil)
+        #expect(evidence.historyProvenance == "history@sha256:" + String(repeating: "a", count: 64))
+        let points = try #require(history.comparison?.frontier)
+        #expect(points.first { $0.id == "org/a" }?.dominatedBy == ["org/b"])
+        #expect(points.first { $0.id == "local" }?.reason == .identity)
+    }
+
+    @Test @MainActor
+    func localizedFrontierSurvivesIncompleteRuns() throws {
+        let context = try #require(JSContext())
+        let translations = ["en": WebAdminI18n.historyEnglish, "ru": WebAdminI18n.historyRussian]
+        let json = String(decoding: try JSONEncoder().encode(translations), as: UTF8.self)
+        context.evaluateScript("const i18nCatalog = " + json + ";")
+        context.evaluateScript(Self.dom)
+        context.evaluateScript(WebAdminAssets.historyJS)
+        let result = context.evaluateScript(Self.render)
+        try #require(context.exception == nil)
+        let rows = try #require(result?.toArray() as? [String])
+        try #require(rows.count == 6)
+        #expect(rows[0].contains("Exact answers —") && rows[0].contains("Incomplete measurement"))
+        #expect(rows[1].contains("Exact answers 0/2") && rows[1].contains("Dominated by A, C"))
+        #expect(rows[1].contains("Tied with D") && rows[1].contains("<adapter>"))
+        #expect(rows[1].contains("12.346") && rows[1].contains("1,234,567"))
+        #expect(rows[2].contains("Exact answers —"))
+        #expect(rows[3].contains("Точные ответы —"))
+        #expect(rows[4].contains("Уступает A, C") && rows[4].contains("12,346"))
+        #expect(rows.allSatisfy { !$0.contains(" ·  · ") && !$0.hasSuffix(" · ") })
+        for values in translations.values {
+            #expect(values["history.decode"] != values["history.frontier.rate"])
+        }
+    }
+
+    private static let dom = #"""
+    function node() {
+      return {children: [], value: "", textContent: "", add() {},
+        append(...items) { this.children.push(...items); },
+        replaceChildren() { this.children = []; this.textContent = ""; },
+        set innerHTML(value) { throw new Error(value); }};
+    }
+    const nodes = {};
+    const document = {documentElement: {lang: "en"}, createElement: node,
+      getElementById(id) { return nodes[id] ??= node(); }};
+    class Option {}
+    """#
+
+    private static let render = #"""
+    const runs = [
+      {id: "A", timestamp: 0},
+      {id: "B", timestamp: 1, measurement: {correct: 0, total: 2, adapter: "<adapter>"}},
+      {id: "C", timestamp: 2, measurement: {correct: 0, total: 0}}
+    ];
+    const frontier = [
+      {id: "A", quality: 1, status: "dominated", dominated_by: "invalid", tied_with: {}},
+      {id: "B", quality: 0, status: "dominated", dominated_by: ["A", "C"], tied_with: ["D"],
+       tokens_per_second: 12.345678, peak_bytes: 1234567},
+      {id: "C", quality: 1, status: "incomplete", reason: "score"}, null
+    ];
+    historyData = {runs, comparison: {metrics: [], frontier}};
+    historySelectors.forEach((select, i) => select.value = runKey(runs[i]));
+    const out = document.getElementById("history-comparison");
+    const rows = [];
+    for (const lang of ["en", "ru"]) {
+      document.documentElement.lang = lang;
+      renderHistory();
+      rows.push(...out.children[1].children.map(item => item.textContent));
+    }
+    historyData.comparison.reason = "invalid";
+    renderHistory();
+    if (out.children.length) throw new Error("invalid pair rendered a frontier");
+    rows;
+    """#
 }

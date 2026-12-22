@@ -35,6 +35,11 @@ extension ServeCommand {
         if MultiHeadDecisionEngine.isBundle(directory) {
             return try await loadBankDecisions(directory, chat: chat, chatPath: chatPath)
         }
+        if NemotronDecisionEngine.isBundle(directory) {
+            let engine = try await NemotronDecisionEngine(directory: directory)
+            log("Serving \(engine.modelID) (Nemotron Decision bidirectional, /v1/systemone & /v1/decide)")
+            return engine
+        }
         guard JevEvaluator.isBundle(directory) else { return try await readoutDecisions(decisionModel, directory: directory) }
         let base = URL(fileURLWithPath: try await resolvedPath(try JevEvaluator.baseModel(of: directory), quant: nil))
         let evaluator = try await JevEvaluator(directory: directory, base: base)

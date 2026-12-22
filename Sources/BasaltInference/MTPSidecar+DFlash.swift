@@ -36,7 +36,7 @@ public final class DFlashSidecarAdapter: Module, StatefulMTPDrafterModel {
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         var out: [String: MLXArray] = [:]
         out.reserveCapacity(weights.count)
-        for (raw, value) in weights {
+        for (raw, value) in weights.sorted(by: { $0.key < $1.key }) {
             guard let normalized = normalizeKey(raw) else { continue }
             out[normalized] = value
         }
@@ -183,22 +183,7 @@ public final class DFlashSidecarAdapter: Module, StatefulMTPDrafterModel {
     }
 
     private func normalizeKey(_ raw: String) -> String? {
-        var key = raw
-        for prefix in ["draft_model.", "model.", "dflash."] {
-            if key.hasPrefix(prefix) {
-                key = String(key.dropFirst(prefix.count))
-                break
-            }
-        }
-        if key.hasPrefix("context_projection.") {
-            key = "fc." + key.dropFirst("context_projection.".count)
-        } else if key.hasPrefix("context_norm.") {
-            key = "hidden_norm." + key.dropFirst("context_norm.".count)
-        } else if key.hasPrefix("output_norm.") {
-            key = "norm." + key.dropFirst("output_norm.".count)
-        }
-        if key.hasPrefix("confidence_head.") { return nil }
-        return key
+        Self.normalizeDFlashPath(raw)
     }
 }
 
@@ -234,13 +219,19 @@ extension DFlashSidecarAdapter {
         guard let firstShard = shards.first else { return nil }
         let data = try Data(contentsOf: configURL)
         let parsed = try parseDFlashConfig(data: data, directory: rootDir, target: target, subdirName: subDir.lastPathComponent)
+        let macaqManifest = try MACaQNativeLoader.manifest(in: subDir)
         let draft = DFlash2DraftModel(parsed.config)
-        if !quantizeUnquantized, parsed.config.loadTimeQuantBits != nil {
+        if !quantizeUnquantized, macaqManifest == nil, parsed.config.loadTimeQuantBits != nil {
             _ = draft.quantizeDraftLayersAtLoad()
         }
         var rawWeights: [String: MLXArray] = [:]
         for shard in shards {
-            for (k, v) in try loadArrays(url: shard) { rawWeights[k] = v }
+            for (k, v) in try loadArrays(url: shard).sorted(by: { $0.key < $1.key }) {
+                if rawWeights[k] != nil {
+                    throw MTPSidecarError.malformed("Duplicate raw DFlash tensor key \(k)")
+                }
+                rawWeights[k] = v
+            }
         }
         let enableSmallM = useSmallM && BasaltEnvironment.processValues["BASALT_DISABLE_SMALLM_KERNEL"] != "1"
         let prefixRows = BasaltEnvironment.processValues["BASALT_DFLASH_DRAFT_PREFIX_ROWS"].flatMap(Int.init).flatMap { $0 > 0 ? $0 : nil }
@@ -259,13 +250,14 @@ extension DFlashSidecarAdapter {
             shortlist: shortlist,
             tiedSmallMHead: tiedSmallMHead
         )
-        let weights = castFloat32NormWeights(adapter.sanitize(weights: rawWeights))
-        try MTPSidecar.validateQuantizedWeights(in: draft, weights: weights)
-        FlintModel.quantizeModulesMatchingPackedWeights(in: draft, weights: weights)
-        try draft.update(parameters: ModuleParameters.unflattened(weights), verify: [.all])
-        if quantizeUnquantized, !weights.keys.contains(where: { $0.hasSuffix(".scales") }) {
-            _ = draft.quantizeDraftLayersAtLoad(bits: parsed.config.loadTimeQuantBits ?? 4, groupSize: parsed.config.loadTimeQuantGroupSize)
-        }
+        let weights = castFloat32NormWeights(try adapter.sanitizeChecked(weights: rawWeights))
+        try adapter.applyDraftWeights(
+            weights,
+            manifest: macaqManifest,
+            to: draft,
+            quantizeUnquantized: quantizeUnquantized,
+            config: parsed.config
+        )
         eval(draft)
         attachTargetConfiguration(parsed.config, to: target)
         if enableSmallM {
@@ -285,7 +277,7 @@ extension DFlashSidecarAdapter {
         var foundEmbed: QuantizedEmbedding?
         for (name, module) in baseModel.namedModules() {
             if name.hasSuffix("lm_head") { return nil }
-            if foundEmbed == nil, name.hasSuffix("embed_tokens"), let qEmb = module as? QuantizedEmbedding {
+            if foundEmbed == nil, name.hasSuffix("embed_tokens") || name.hasSuffix("embeddings"), let qEmb = module as? QuantizedEmbedding {
                 foundEmbed = qEmb
             }
         }
@@ -313,12 +305,16 @@ extension DFlashSidecarAdapter {
 
 extension DFlashSidecarAdapter {
     static func attachTargetConfiguration(_ config: DFlash2Config, to target: any LanguageModel) {
-        if let q4 = target as? Qwen4Model { q4.dflashTargetLayerIds = config.targetLayerIds }
-        if let q4Exp = target as? Qwen4ExpModel {
+        let baseTarget = (target as? DFlashAuxTargetModel)?.inner ?? target
+        if let q4 = baseTarget as? Qwen4Model { q4.dflashTargetLayerIds = config.targetLayerIds }
+        if let q4Exp = baseTarget as? Qwen4ExpModel {
             q4Exp.dflashTargetLayerIds = config.targetLayerIds
             q4Exp.dflashTapStyle = config.tapStyle
         }
-        if let ink = target as? Inkling2Model { ink.dflashTargetLayerIds = config.targetLayerIds }
+        if let ink = baseTarget as? Inkling2Model { ink.dflashTargetLayerIds = config.targetLayerIds }
+        if let nemotron = baseTarget as? NemotronLightningModel {
+            nemotron.dflashTargetLayerIds = config.targetLayerIds
+        }
     }
 
     private static func parseDFlashConfig(
@@ -359,7 +355,7 @@ extension DFlashSidecarAdapter {
             ?? (ropeParams?["rope_theta"] as? NSNumber)?.floatValue {
             cfg.ropeTheta = theta
         }
-        applyWave7DFlashConfigFields(&cfg, dflashDict: dflashDict, root: root)
+        try applyWave7DFlashConfigFields(&cfg, dflashDict: dflashDict, root: root)
         let confidenceCfg: UzuConfidenceHeadConfig? = if let rawConf = root["confidence_head_config"],
             let confData = try? JSONSerialization.data(withJSONObject: rawConf) {
             try? JSONDecoder().decode(UzuConfidenceHeadConfig.self, from: confData)
@@ -368,10 +364,12 @@ extension DFlashSidecarAdapter {
     }
 
     private static func inferredTargetHiddenSize(_ target: any LanguageModel, directory: URL) -> Int {
-        if let q4 = target as? Qwen4Model { return q4.configuration.hiddenSize }
-        if let q4Exp = target as? Qwen4ExpModel { return q4Exp.configuration.base.hiddenSize }
-        if let ink = target as? Inkling2Model { return ink.config.hiddenSize }
-        for (name, module) in target.namedModules() where name.hasSuffix("embed_tokens") {
+        let baseTarget = (target as? DFlashAuxTargetModel)?.inner ?? target
+        if let q4 = baseTarget as? Qwen4Model { return q4.configuration.hiddenSize }
+        if let q4Exp = baseTarget as? Qwen4ExpModel { return q4Exp.configuration.base.hiddenSize }
+        if let ink = baseTarget as? Inkling2Model { return ink.config.hiddenSize }
+        if let nemotron = baseTarget as? NemotronLightningModel { return nemotron.configuration.hiddenSize }
+        for (name, module) in baseTarget.namedModules() where name.hasSuffix("embed_tokens") || name.hasSuffix("embeddings") {
             if let qEmb = module as? QuantizedEmbedding {
                 let packedDim = qEmb.weight.dim(-1)
                 return (packedDim * 32) / max(1, qEmb.bits)

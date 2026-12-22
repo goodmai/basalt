@@ -6,9 +6,16 @@ public typealias FineTuningStudioStore = Store<FineTuningStudioState, FineTuning
 
 public struct FineTuningStudioView: View {
     let store: FineTuningStudioStore
+    private let model: AppModel?
 
     public init(store: FineTuningStudioStore) {
         self.store = store
+        self.model = nil
+    }
+
+    public init(model: AppModel) {
+        self.store = model.studioStores.fineTuning
+        self.model = model
     }
 
     public var body: some View {
@@ -17,25 +24,17 @@ public struct FineTuningStudioView: View {
             if state.canAccessStudio {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        headerCard(state)
-                        if !state.remoteSubmissionAvailable {
-                            Label(LocalizedStringKey("studio.finetune.previewNotice"), systemImage: "info.circle")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .padding(10)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Color.secondary.opacity(0.10), in: .rect(cornerRadius: 10))
+                        if let model {
+                            LocalStudioPanel(store: model.studioStores.localStudio)
+                                .onChange(of: model.model, initial: true) { _, id in
+                                    model.studioStores.localStudio.send(.model(id))
+                                }
+                            DisclosureGroup("studio.local.preview") {
+                                ScrollView(.horizontal) { preview(state).frame(minWidth: 620) }
+                            }
+                        } else {
+                            preview(state)
                         }
-                        if let error = state.validationError {
-                            validationBanner(errorKey: error.errorKey, detail: error.errorDescription)
-                        } else if let serverErrorKey = state.serverErrorKey {
-                            validationBanner(errorKey: serverErrorKey, detail: state.serverError)
-                        } else if let serverError = state.serverError {
-                            validationBanner(errorKey: "studio.finetune.error.server", detail: serverError)
-                        }
-                        methodAndPresetCard(state)
-                        corpusMixerCard(state)
-                        footerBar(state)
                     }
                     .padding(18)
                 }
@@ -44,7 +43,31 @@ public struct FineTuningStudioView: View {
                     .padding(24)
             }
         }
-        .frame(minWidth: 560, minHeight: 520)
+        .frame(minWidth: model == nil ? 560 : 400, minHeight: 520)
+    }
+
+    private func preview(_ state: FineTuningStudioState) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            headerCard(state)
+            if model == nil && !state.remoteSubmissionAvailable {
+                Label("studio.finetune.previewNotice", systemImage: "info.circle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.secondary.opacity(0.10), in: .rect(cornerRadius: 10))
+            }
+            if let error = state.validationError {
+                validationBanner(errorKey: error.errorKey, detail: error.errorDescription)
+            } else if let serverErrorKey = state.serverErrorKey {
+                validationBanner(errorKey: serverErrorKey, detail: state.serverError)
+            } else if let serverError = state.serverError {
+                validationBanner(errorKey: "studio.finetune.error.server", detail: serverError)
+            }
+            methodAndPresetCard(state)
+            corpusMixerCard(state)
+            if model == nil { footerBar(state) }
+        }
     }
 
     private var modeLockedCard: some View {

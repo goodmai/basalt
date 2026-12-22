@@ -338,7 +338,7 @@ struct AppMarkdownBranchSearchTests {
     func rendersClosingSlicesVisualShowcase() async throws {
         let model = try await VisualSceneFixtures.makeAppModel(phase: .ready(port: 58_100), withSummaries: true)
         model.isSearching = true
-        model.newConversation()
+        model.newConversation(mode: .advanced)
         let chatID = try #require(model.selection)
         let store = try #require(model.chats[chatID])
         let (q1, a1, r1) = (MessageID(), MessageID(), RunID())

@@ -19,7 +19,7 @@ public struct MenuBarContent: View {
             }
             Divider()
             if mode.policy.allows(.chat) {
-                menuRow("New Conversation", systemImage: "square.and.pencil") { show { model.newConversation() } }
+                menuRow("New Conversation", systemImage: "square.and.pencil") { show { model.newConversation(mode: mode) } }
                 menuRow("Quick Ask  ⌥Space", systemImage: "sparkles", action: quickAsk)
                 if !model.summaries.isEmpty {
                     Divider()

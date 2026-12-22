@@ -35,7 +35,8 @@ struct AdapterServingRealModelTests {
     }
 
     private static func trainFixtures(
-        _ engine: MLXInferenceEngine, container: ModelContainer, includeB: Bool
+        _ engine: MLXInferenceEngine, container: ModelContainer, includeB: Bool,
+        sampler: @escaping UMAOracleTrainingHook.Sampler = UMAOracleTrainingHook.systemSampler
     ) async throws -> [String: URL] {
         let blocks = await container.perform { ($0.model as? LoRAModel)?.loraLayers.count ?? 0 }
         var directories: [String: URL] = [:]
@@ -57,7 +58,8 @@ struct AdapterServingRealModelTests {
             request.checkpointEvery = 0
             request.output = directory.path
             _ = try await engine.trainPreSplitSpecializer(
-                request, train: Array(rows.prefix(16)), validation: Array(rows.suffix(2)), systemPromptOverride: nil)
+                request, train: Array(rows.prefix(16)), validation: Array(rows.suffix(2)), systemPromptOverride: nil,
+                sampler: sampler)
             directories[name] = directory
             if !includeB { break }
         }
@@ -261,8 +263,10 @@ extension AdapterServingRealModelTests {
     func reproduciblePair() async throws {
         let engine = try await TinyModel.engine(.qwen3)
         let container = try #require(await engine.container)
-        let pair = try await Self.trainFixtures(engine, container: container, includeB: true)
-        let single = try await Self.trainFixtures(engine, container: container, includeB: false)
+        let pair = try await Self.trainFixtures(
+            engine, container: container, includeB: true, sampler: CorpusTrainingFixture.stableSample)
+        let single = try await Self.trainFixtures(
+            engine, container: container, includeB: false, sampler: CorpusTrainingFixture.stableSample)
         func digest(_ directories: [String: URL], name: String) throws -> String {
             let directory = try #require(directories[name])
             let tensors = try MLX.loadArrays(url: directory.appending(component: "adapters.safetensors"))

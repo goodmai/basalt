@@ -20,13 +20,18 @@ public final class AppModel {
         CloudKeys.environment(defaults: .standard, keychain: .live())
     }
 
-    public private(set) var engine = EngineState()
+    public private(set) var engine = EngineState() {
+        didSet { if engine != oldValue { simpleOpening.invalidateConnection() } }
+    }
     public private(set) var engineLog: [String] = []
     public private(set) var summaries: [ConversationSummary] = []
     public var searchQuery = ""
     public var isSearching = false
     public internal(set) var matchedConversationIDs: Set<ConversationID>?
-    public var selection: ConversationID?
+    let simpleOpening = SimpleChatOpening()
+    public var selection: ConversationID? {
+        didSet { if selection != oldValue { simpleOpening.clear() } }
+    }
     public internal(set) var chats: [ConversationID: ChatStore] = [:]
     private(set) var unsavedChats: Set<ConversationID> = []
     @ObservationIgnored private var currentWrites: [ConversationID: UUID] = [:]
@@ -48,6 +53,8 @@ public final class AppModel {
     public internal(set) var configuredModel: String
     public var model: String { library.state.models.first(where: \.isLoaded)?.id ?? configuredModel }
     @ObservationIgnored private var listening = false
+    @ObservationIgnored private var studioBindEpoch: UInt64 = 0
+    private(set) var checkingStudioAccess = false
     @ObservationIgnored var composeEventsTask: Task<Void, Never>?
     @ObservationIgnored var updateCheckEpoch: UInt64 = 0
     @ObservationIgnored var selfUpdateEpoch: UInt64 = 0
@@ -118,8 +125,12 @@ public final class AppModel {
     }
 
     public func stop() async {
+        studioBindEpoch &+= 1
+        checkingStudioAccess = false
+        studioStores.localStudio.send(.bind(nil))
         composeEventsTask?.cancel()
         composeEventsTask = nil
+        simpleOpening.invalidateConnection()
         await supervisor.shutdown()
     }
 
@@ -132,12 +143,10 @@ public final class AppModel {
         return nil
     }
 
-    public func startConversation(text: String, attachments: [ChatAttachment] = []) {
-        newConversation()
-        guard let id = selection, let store = chats[id] else { return }
-        store.send(.draftChanged(text))
-        for attachment in attachments { store.send(.attach(attachment)) }
-        store.send(.send(message: MessageID(), reply: MessageID(), run: RunID()))
+    public func startConversation(
+        text: String, attachments: [ChatAttachment] = [], mode: UIExperienceMode = AppSettings.workspaceMode()
+    ) {
+        openChat(SimpleChatDraft(text: text, attachments: attachments), mode: mode)
     }
 
     nonisolated static let pendingKey = "pendingDownloads"
@@ -151,9 +160,22 @@ public final class AppModel {
     }
 
     func engineChanged(_ state: EngineState) async {
-        if engine.epoch != state.epoch || engine.port != state.port { benchmarkHistory.clear() }
+        studioBindEpoch &+= 1
+        let binding = studioBindEpoch
+        if engine.epoch != state.epoch || engine.port != state.port {
+            benchmarkHistory.clear()
+            studioStores.localStudio.send(.bind(nil))
+        }
+        checkingStudioAccess = true
         engine = state
-        engineLog = await supervisor.log
+        let scope = await supervisor.localStudioScope(for: state)
+        guard binding == studioBindEpoch, engine == state else { return }
+        checkingStudioAccess = false
+        studioStores.localStudio.send(.bind(scope))
+        if scope != nil { studioStores.localStudio.send(.model(model)) }
+        let log = await supervisor.log
+        guard binding == studioBindEpoch, engine == state else { return }
+        engineLog = log
         watchComposeEvents(for: state)
     }
 
@@ -165,10 +187,8 @@ public final class AppModel {
         }
     }
 
-    public func newConversation() {
-        let conversation = ConversationSnapshot(id: ConversationID(), model: model)
-        chats[conversation.id] = makeStore(conversation)
-        selection = conversation.id
+    public func newConversation(mode: UIExperienceMode = AppSettings.workspaceMode()) {
+        openChat(SimpleChatDraft(), mode: mode)
     }
 
     public func store(for id: ConversationID) async -> ChatStore? {

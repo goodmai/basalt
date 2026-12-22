@@ -5,20 +5,14 @@ import BasaltCore
 
 extension MLXInferenceEngine {
     public func trainSARM(_ config: SARMTrainConfig) async throws(BasaltError) -> SARMTrainReport {
-        guard let container else { throw .modelNotLoaded }
-        guard !modelModified else {
-            throw .invalidRequestStructure(details: "sarm: an overlay or weights delta changes the live model; undo it before training")
-        }
+        let stamp = try trainingBase()
         try config.validate(prefix: "sarm")
         let directory = try adapterDirectory(config.output)
         let pairs = try PreferencePairsLoader.load(from: config.pairsPath)
-        let epoch = modelEpoch
-        let report = try await Self.labRun(container, "SARM training") { context in
+        let report = try await trainingRun(stamp, "SARM training") { context in
             try SARMTrainer.train(pairs: pairs, config: config, directory: directory, context: context).report
         }
-        guard self.container === container, modelEpoch == epoch else {
-            throw .inferenceError("sarm: the model changed during training; the SARM head in \(directory.path) belongs to the previous model")
-        }
+        try validateTrainingBase(stamp)
         return report
     }
 

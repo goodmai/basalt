@@ -193,6 +193,7 @@ extension ComposeGraphMutator {
         fbStep.out = step.out ?? .text
         fbStep.maxTokens = step.maxTokens
         fbStep.temperature = step.temperature
+        fbStep.enableThinking = step.enableThinking
         var next = graph
         next.steps[idx].onError = .fallback(fbStep.id)
         next.steps.insert(fbStep, at: idx + 1)

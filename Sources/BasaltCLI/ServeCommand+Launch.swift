@@ -154,6 +154,10 @@ extension ServeCommand {
 }
 
 extension ServeCommand {
+    static var composeBlockAccess: ComposeBlockAccess {
+        ComposeBlockAccess(validate: ComposeFile.validateBlocks, importSource: ComposeFile.importBlocks)
+    }
+
     static func runServers(_ launch: ServerLaunch, orchestrator: any ModelOrchestrating) async throws {
         await orchestrator.telemetry.installDefaultSinkIfEmpty(SwiftMetricsSink())
         defer {
@@ -171,6 +175,7 @@ extension ServeCommand {
                     shutdownDeadline: launch.shutdownDeadline,
                     handleSignals: launch.handleSignals
                 ).withDecisions(launch.decisions).withPipeline(launch.pipeline).withPipelines(launch.pipelines, compose: launch.compose)
+                    .withComposeBlockAccess(composeBlockAccess)
                     .withSpeechSynthesizer(launch.speechSynthesizer)
                     .withDuplexSpeech(launch.duplexSpeech)
                     .withImageSynthesizer(launch.imageSynthesizer)

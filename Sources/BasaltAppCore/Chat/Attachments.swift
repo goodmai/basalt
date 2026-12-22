@@ -55,6 +55,7 @@ public struct ChatAttachment: Sendable, Equatable, Identifiable {
 public struct PipelineCall: Sendable, Equatable {
     public var attachments: [ChatAttachment]
     public var task: String
+    var simpleRoute: SimpleChatRoute? = nil
 
     public var body: Data {
         let attachments = attachments.map { ["kind": $0.kind, "format": $0.format, "data": $0.data.base64EncodedString()] }

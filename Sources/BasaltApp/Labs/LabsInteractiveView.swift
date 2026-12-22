@@ -7,12 +7,15 @@ public typealias LabsQuestStore = Store<LabsQuestState, LabsQuestAction, LabsQue
 public struct LabsInteractiveView: View {
     let store: LabsQuestStore
     let onGraduate: @MainActor (LabsGraduationPayload) -> Void
+    let model: AppModel?
 
     public init(
         store: LabsQuestStore,
+        model: AppModel? = nil,
         onGraduate: @escaping @MainActor (LabsGraduationPayload) -> Void = { _ in }
     ) {
         self.store = store
+        self.model = model
         self.onGraduate = onGraduate
     }
 
@@ -31,7 +34,7 @@ public struct LabsInteractiveView: View {
                 LabsCampaignRailView(store: store)
                 LabsQuestStepperView(store: store)
                 if let spec = store.state.selectedQuest {
-                    LabsActiveQuestCardView(store: store, spec: spec, onGraduate: onGraduate)
+                    LabsActiveQuestCardView(store: store, spec: spec, model: model)
                     if !spec.routingPreview.isEmpty {
                         LabsRoutingRibbonView(samples: spec.routingPreview)
                     }
@@ -249,7 +252,7 @@ private struct LabsQuestStepperView: View {
 private struct LabsActiveQuestCardView: View {
     let store: LabsQuestStore
     let spec: LabsQuestSpec
-    let onGraduate: @MainActor (LabsGraduationPayload) -> Void
+    let model: AppModel?
 
     var body: some View {
         let progress = store.state.engine.progress(for: spec.id)
@@ -270,17 +273,15 @@ private struct LabsActiveQuestCardView: View {
                     .background(Color.accentColor.opacity(0.16), in: .capsule)
             }
             phaseControls(progress: progress)
-            if store.state.graduationReady {
+            if let model, store.state.isLabsEnabled, let payload = store.state.engine.graduationPayload() {
                 Divider()
                 HStack {
                     Label("labs.graduation.ready", systemImage: "crown.fill")
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(.primary)
                         .font(.callout.weight(.semibold))
                     Spacer()
-                    Button("labs.action.graduate") {
-                        store.send(.requestGraduation)
-                    }
-                    .buttonStyle(WorkspaceActionStyle(prominent: true))
+                    SimplePromotionButton(model: model, source: .labs(payload))
+                        .buttonStyle(WorkspaceActionStyle(prominent: true))
                 }
             }
         }
@@ -330,7 +331,7 @@ private struct LabsActiveQuestCardView: View {
             .buttonStyle(WorkspaceActionStyle(prominent: true))
         case .completed:
             Label(LocalizedStringKey("labs.phase.completed"), systemImage: "checkmark.seal.fill")
-                .foregroundStyle(.green)
+                .foregroundStyle(.primary)
                 .font(.callout.weight(.semibold))
             Text(verbatim: progress.takeaway).font(.callout).foregroundStyle(.secondary)
         }

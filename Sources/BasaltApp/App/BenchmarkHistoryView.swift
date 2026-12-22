@@ -10,6 +10,7 @@ public struct BenchmarkHistoryView: View {
 
     public var body: some View {
         BenchmarkHistoryPanel(history: model.benchmarkHistory) { refreshID += 1 }
+            .toolbar { SimplePromotionButton(model: model, source: .studio) }
             .task(id: refreshID) { await model.refreshBenchmarkHistory() }
             .onChange(of: model.engine.phase) { _, _ in refreshID += 1 }
     }
@@ -48,6 +49,9 @@ struct BenchmarkHistoryPanel: View {
             }
             if let comparison = history.comparison {
                 BenchmarkMetricsView(comparison: comparison)
+                if let points = comparison.frontier, !points.isEmpty {
+                    BenchmarkFrontierList(points: points, runs: history.runs)
+                }
             } else if !history.refreshing {
                 Text("Choose two different runs").foregroundStyle(.secondary)
             }
@@ -116,7 +120,7 @@ struct BenchmarkMetricsView: View {
             }
             .monospacedDigit()
             .textSelection(.enabled)
-            Text("Input rate uses time to first token. Output rate includes that wait. Changes in percentages use percentage points.")
+            Text("Input uses time to first token. Output includes this wait and uses at least 1 ms per response, rounded to 0.01 tok/s. Percentage changes use percentage points.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -137,5 +141,55 @@ struct BenchmarkMetricsView: View {
         case .cache: "Cache hit rate (%)"
         case .nonempty: "Nonempty responses (%)"
         }
+    }
+}
+
+private struct BenchmarkFrontierList: View {
+    let points: [BenchmarkFrontier.Point]
+    let runs: [BenchmarkHistory.Run]
+
+    var body: some View {
+        Text("history.frontier.title").font(.headline)
+        ForEach(points) { point in
+            let evidence = runs.first { $0.id == point.id }?.measurement
+            VStack(alignment: .leading, spacing: 5) {
+                Text(verbatim: point.id).fontWeight(.semibold)
+                if let provenance = evidence?.historyProvenance, !provenance.isEmpty {
+                    Text(verbatim: provenance)
+                }
+                LabeledContent("history.frontier.quality", value: score(point, evidence))
+                LabeledContent("history.frontier.rate", value: point.tokensPerSecond.map {
+                    $0.formatted(.number.precision(.significantDigits(1...5)))
+                } ?? "—")
+                LabeledContent("history.frontier.peak", value: point.peakBytes?.formatted() ?? "—")
+                if point.status == .dominated {
+                    LabeledContent("history.frontier.dominated", value: point.dominatedBy.joined(separator: ", "))
+                } else {
+                    Text(LocalizedStringKey("history.frontier." + point.status.rawValue))
+                }
+                if let reason = point.reason { Text(LocalizedStringKey("history.frontier." + reason.rawValue)) }
+                if !point.tiedWith.isEmpty {
+                    LabeledContent("history.frontier.tied", value: point.tiedWith.joined(separator: ", "))
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .monospacedDigit()
+            .textSelection(.enabled)
+            .accessibilityElement(children: .combine)
+        }
+    }
+
+    private func score(_ point: BenchmarkFrontier.Point, _ evidence: BenchmarkEvidence?) -> String {
+        guard let quality = point.quality, let evidence, let correct = evidence.correct,
+              evidence.total > 0, (0...evidence.total).contains(correct),
+              quality == Double(correct) / Double(evidence.total) else { return "—" }
+        return "\(correct)/\(evidence.total)"
+    }
+}
+
+extension BenchmarkEvidence {
+    var historyProvenance: String {
+        [checkpoint.map { $0.parent + "@" + $0.modelRevision }, checkpoint?.variant, adapter]
+            .compactMap { $0 }.joined(separator: " · ")
     }
 }

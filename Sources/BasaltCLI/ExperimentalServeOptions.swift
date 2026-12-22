@@ -156,7 +156,7 @@ struct ExperimentalServeOptions: ParsableArguments {
 
     @Option(
         name: .customLong("dflash-pack"),
-        help: "Path to a DF2P v1 DFlash2 binary pack (.pack) to load for speculative drafting"
+        help: "Path to a DF2P v1 DFlash2 binary pack (.pack), a local directory with config.json + safetensors, or a cached Hugging Face repo ID to load for speculative drafting"
     )
     var dflashPack: String?
 

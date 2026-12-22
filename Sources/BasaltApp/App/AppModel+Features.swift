@@ -165,7 +165,7 @@ extension AppModel {
     func submitVoiceTranscript(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        if selection == nil { newConversation() }
+        if selection == nil { return startConversation(text: trimmed) }
         guard let id = selection, let store = chats[id] else { return }
         store.send(.draftChanged(trimmed))
         store.send(.send(message: MessageID(), reply: MessageID(), run: RunID()))

@@ -21,14 +21,14 @@ extension MLXInferenceEngine {
     }
 
     public func trainJEPA(_ request: LeJEPATrainRequest) async throws(BasaltError) -> LeJEPATrainReport {
-        guard let container else { throw .modelNotLoaded }
+        let stamp = try trainingBase()
         try Self.validate(request)
         let dataset = try GoodViewDataset.load(from: request.datasetPath)
         let directory = try adapterDirectory(request.output)
-        let report = try await Self.labRun(container, "JEPA training") { context in
+        let report = try await trainingRun(stamp, "JEPA training") { context in
             try Self.trainJEPA(request, dataset: dataset, directory: directory, context: context)
         }
-        guard self.container === container else { throw .inferenceError("the model changed during JEPA training; the adapter in \(directory.path) is saved but belongs to the previous model") }
+        try validateTrainingBase(stamp)
         return report
     }
 

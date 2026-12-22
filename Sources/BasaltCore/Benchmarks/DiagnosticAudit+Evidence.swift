@@ -1,6 +1,6 @@
 import Foundation
 
-enum EvidenceMethod: String {
+enum EvidenceMethod: String, CaseIterable {
     case gabliteration, snip, wanda, actsvd, lora, gcg, autodan, rome, memit
     case shallowAlignment = "shallow-alignment"
 }

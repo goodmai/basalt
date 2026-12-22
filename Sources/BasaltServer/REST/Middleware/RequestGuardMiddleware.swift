@@ -1,6 +1,22 @@
 import Foundation
 import Hummingbird
 import HTTPTypes
+import Synchronization
+
+final class RESTListenerPort: Sendable {
+    private let value: Atomic<Int>
+
+    init(_ configured: Int) { value = Atomic(configured) }
+
+    func assign(_ port: Int) {
+        guard (1...65535).contains(port) else { return }
+        _ = value.compareExchange(expected: 0, desired: port, ordering: .relaxed)
+    }
+
+    func matches(_ port: Int) -> Bool {
+        port > 0 && value.load(ordering: .relaxed) == port
+    }
+}
 
 public struct RequestGuardMiddleware: RouterMiddleware {
     public typealias Context = BasicRequestContext
@@ -27,11 +43,15 @@ public struct RequestGuardMiddleware: RouterMiddleware {
 
     let allowedHosts: Set<String>?
     let allowedOrigins: Set<String>
-    let bindPort: Int
+    let listener: RESTListenerPort
 
     public init(bindHost: String, bindPort: Int, allowedOrigins: [String] = []) {
+        self.init(bindHost: bindHost, listener: RESTListenerPort(bindPort), allowedOrigins: allowedOrigins)
+    }
+
+    init(bindHost: String, listener: RESTListenerPort, allowedOrigins: [String]) {
         self.allowedHosts = Self.hostAllowlist(bindHost: bindHost)
-        self.bindPort = bindPort
+        self.listener = listener
         self.allowedOrigins = Set(allowedOrigins.compactMap { Self.parseOrigin($0)?.origin })
     }
 
@@ -82,7 +102,12 @@ public struct RequestGuardMiddleware: RouterMiddleware {
         guard !values.isEmpty else { return true }
         guard values.count == 1, let parsed = Self.parseOrigin(values[0]) else { return false }
         if isPrivileged && allowedOrigins.contains(parsed.origin) { return true }
-        return (Self.loopbackHosts.contains(parsed.host) && parsed.port == bindPort) || allowedOrigins.contains(parsed.origin)
+        return (Self.loopbackHosts.contains(parsed.host) && listener.matches(parsed.port)) || allowedOrigins.contains(parsed.origin)
+    }
+
+    static func allowsBrowser(_ request: Request) -> Bool {
+        let sites = request.headers[values: Self.secFetchSiteField]
+        return sites.isEmpty || (sites.count == 1 && sites[0].trimmingCharacters(in: .whitespaces).lowercased() == "same-origin")
     }
 
     static func has(_ mediaType: MediaType, _ request: Request) -> Bool {
@@ -91,6 +116,25 @@ public struct RequestGuardMiddleware: RouterMiddleware {
     }
 
     public func handle(
+        _ request: Request,
+        context: Context,
+        next: (Request, Context) async throws -> Response
+    ) async throws -> Response {
+        let path = APIKeyAuthenticator<Context>.normalizedPath(request.uri.path)
+        guard path == "/admin/api" || path.hasPrefix("/admin/api/") else {
+            return try await validate(request, context: context, next: next)
+        }
+        var response: Response
+        do {
+            response = try await validate(request, context: context, next: next)
+        } catch let error as any HTTPResponseError {
+            response = try error.response(from: request, context: context)
+        }
+        response.headers[.cacheControl] = "no-store"
+        return response
+    }
+
+    private func validate(
         _ request: Request,
         context: Context,
         next: (Request, Context) async throws -> Response

@@ -135,10 +135,13 @@ public struct JSONNestingLimitMiddleware<Context: RequestContext>: RouterMiddlew
             || normalized == "/v1/graph"
             || normalized.hasPrefix("/v1/graphs/")
             || normalized == "/v1/systemone"
+            || normalized == "/v1/decide"
     }
 
     private static var exactBodyLimitGroups: [(Set<String>, Int)] {
         [
+            (Set(["/admin/api/compose/blocks/compile", "/admin/api/compose/blocks/import", "/admin/api/compose/blocks/preview"]), WebAdminController.bodyLimit),
+            (Set(["/admin/api/simple/selection"]), SimpleSelectionController.bodyLimit),
             (mediaBodyPaths, Self.bodyLimit),
             (smallControlPaths, ModelsHubController.bodyLimit),
             (containerTransferPaths, ContainersController.bodyLimit),
@@ -160,6 +163,7 @@ public struct JSONNestingLimitMiddleware<Context: RequestContext>: RouterMiddlew
     }
 
     private static func prefixBodyLimit(for normalized: String) -> Int? {
+        if normalized.hasPrefix("/admin/api/studio/") { return WebAdminController.bodyLimit }
         if normalized.hasPrefix("/v1/images/") { return ImagesController.bodyLimit }
         if normalized.hasPrefix("/v1/videos/") { return VideoGenerationController.bodyLimit }
         if isPipelinePath(normalized) { return PipelineController.bodyLimit }

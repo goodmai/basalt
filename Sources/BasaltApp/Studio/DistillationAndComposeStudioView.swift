@@ -11,8 +11,10 @@ public typealias ComposeBlockBuilderStore = Store<
 public struct DistillationAndComposeStudioView: View {
     let store: ComposeBlockBuilderStore
 
-    public init(store: ComposeBlockBuilderStore) {
+    let model: AppModel?
+    public init(store: ComposeBlockBuilderStore, model: AppModel? = nil) {
         self.store = store
+        self.model = model
     }
 
     public var body: some View {
@@ -21,25 +23,26 @@ public struct DistillationAndComposeStudioView: View {
             if state.canAccessStudio {
                 VStack(alignment: .leading, spacing: 14) {
                     headerBar(state)
-                    if !state.remoteActionsAvailable {
+                    if !state.remoteActionsAvailable && (!state.canEditRawYAML || state.selectedTab == .distillation) {
                         Label(LocalizedStringKey("studio.preview.localOnly"), systemImage: "info.circle")
                             .font(.caption).foregroundStyle(.secondary)
                     }
-                    if let statusKey = state.lastStatusKey {
+                    if !state.isEditingYAML, let statusKey = state.lastStatusKey {
                         Label(LocalizedStringKey(statusKey), systemImage: "checkmark.circle.fill")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.green)
                     }
-                    if let errorKey = state.compileError {
+                    if !state.isEditingYAML, let errorKey = state.compileError {
                         Label(LocalizedStringKey(errorKey), systemImage: "exclamationmark.triangle.fill")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.red)
                     }
                     switch state.selectedTab {
                     case .distillation:
-                        DistillationStudioPanelView(store: store)
+                        if state.isEditingYAML { Text("compose.review.locked") }
+                        DistillationStudioPanelView(store: store).disabled(state.isEditingYAML)
                     case .composeBuilder:
-                        ComposeBlockCanvasPanelView(store: store)
+                        ComposeBlockCanvasPanelView(store: store, model: model)
                     }
                 }
                 .padding(18)
@@ -307,6 +310,7 @@ private struct ColabConnectorCardView: View {
 
 struct ComposeBlockCanvasPanelView: View {
     let store: ComposeBlockBuilderStore
+    let model: AppModel?
     @State private var connectTargetID: String = ""
     @State private var presetID: String = "studio-custom-preset"
     @State private var presetDisplayName: String = "Custom Studio Pipeline"
@@ -315,9 +319,12 @@ struct ComposeBlockCanvasPanelView: View {
         let state = store.state
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                toolbar(state)
-                canvasArea(state)
-                inspectorAndValidation(state)
+                Group {
+                    toolbar(state)
+                    canvasArea(state)
+                    inspectorAndValidation(state)
+                }
+                .disabled(state.isEditingYAML)
                 yamlPreviewCard(state)
             }
         }
@@ -347,14 +354,6 @@ struct ComposeBlockCanvasPanelView: View {
                 .accessibilityLabel(Text(LocalizedStringKey(kind.titleKey)))
             }
             Spacer()
-            Button(LocalizedStringKey("studio.compose.validate")) {
-                store.send(.validateGraph)
-            }
-            .buttonStyle(WorkspaceActionStyle())
-            Button(LocalizedStringKey("studio.compose.compile")) {
-                store.send(.compileYAML)
-            }
-            .buttonStyle(WorkspaceActionStyle(prominent: true))
             Button(LocalizedStringKey("studio.compose.reset")) {
                 store.send(.loadStarterTemplate)
             }
@@ -427,13 +426,14 @@ struct ComposeBlockCanvasPanelView: View {
     private func inspectorAndValidation(_ state: ComposeBlockBuilderState) -> some View {
         HStack(alignment: .top, spacing: 12) {
             ComposeBlockInspectorCard(store: store, connectTargetID: $connectTargetID)
-            ComposeBlockValidationCard(report: state.validationReport)
+            if state.isEditingYAML { Text("compose.review.locked").font(.callout) }
+            else { ComposeBlockValidationCard(report: state.validationReport) }
         }
     }
 
     private func yamlPreviewCard(_ state: ComposeBlockBuilderState) -> some View {
         ComposeBlockYAMLCard(
-            store: store,
+            store: store, model: model,
             presetID: $presetID,
             presetDisplayName: $presetDisplayName
         )
@@ -492,7 +492,10 @@ private struct ComposeBlockInspectorCard: View {
     }
 
     private func connectionRow(node: ComposeBlockNode, nodes: [ComposeBlockNode]) -> some View {
-        let valid = store.state.canConnect(from: node.id, to: connectTargetID)
+        let generation = store.state.mutationGeneration
+        let action = store.state.linkAction(from: node.id, to: connectTargetID)
+        let valid = action != nil
+        let connected = store.state.graph.edges.contains { $0.from == node.id && $0.to == connectTargetID }
         let selection = Binding(get: { valid ? connectTargetID : "" }, set: { connectTargetID = $0 })
         return HStack(spacing: 8) {
             Picker(LocalizedStringKey("studio.compose.connect_to"), selection: selection) {
@@ -504,12 +507,16 @@ private struct ComposeBlockInspectorCard: View {
             .workspaceMenu(
                 "studio.compose.connect_to", value: !valid ? Text("studio.compose.select_target") : Text(verbatim: connectTargetID)
             )
-            Button(LocalizedStringKey("studio.compose.connect")) {
-                guard store.state.selectedNodeID == node.id, store.state.canConnect(from: node.id, to: connectTargetID) else { return }
-                store.send(.addEdge(ComposeBlockEdge(from: node.id, to: connectTargetID)))
+            Button(LocalizedStringKey(connected ? "compose.review.disconnect" : "studio.compose.connect")) {
+                guard store.state.mutationGeneration == generation, let action,
+                      action == store.state.linkAction(from: node.id, to: connectTargetID) else { return }
+                store.send(action)
                 connectTargetID = ""
             }
+            .accessibilityLabel(Text(LocalizedStringKey(connected ? "compose.review.disconnect" : "studio.compose.connect")))
+            .accessibilityValue(Text(verbatim: node.id + " → " + connectTargetID))
             .disabled(!valid)
+            .keyboardShortcut("l", modifiers: [.command, .shift])
             .buttonStyle(WorkspaceActionStyle())
             Button(role: .destructive) {
                 connectTargetID = ""
@@ -538,6 +545,11 @@ private struct ComposeBlockValidationCard: View {
             if report.isValid && report.warnings.isEmpty {
                 Label("studio.status.graph_valid", systemImage: "checkmark.seal.fill").font(.caption)
             }
+            if report.isValid {
+                Text("compose.review.order").font(.callout.weight(.medium))
+                Text(verbatim: report.orderedNodeIDs.joined(separator: " → "))
+                    .font(.callout.monospaced()).textSelection(.enabled)
+            }
             ForEach(Array(report.errors.enumerated()), id: \.offset) { _, error in
                 Text(verbatim: "\(error)").font(.caption2.monospaced()).foregroundStyle(.red)
             }
@@ -553,43 +565,28 @@ private struct ComposeBlockValidationCard: View {
 
 private struct ComposeBlockYAMLCard: View {
     let store: ComposeBlockBuilderStore
+    let model: AppModel?
     @Binding var presetID: String
     @Binding var presetDisplayName: String
 
     var body: some View {
         let state = store.state
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
-                Text(LocalizedStringKey("studio.compose.yaml_title")).font(.headline)
-                Spacer()
-                TextField(LocalizedStringKey("studio.compose.preset_id"), text: $presetID)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(maxWidth: 160)
-                TextField(LocalizedStringKey("studio.compose.preset_name"), text: $presetDisplayName)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(maxWidth: 180)
-                Button(LocalizedStringKey("studio.compose.promote")) {
-                    store.send(.requestPromoteToSimple(presetID: presetID, displayName: presetDisplayName))
-                }
-                .buttonStyle(WorkspaceActionStyle(prominent: true))
-                .disabled(!state.validationReport.isValid || !state.remoteActionsAvailable)
-                if state.canEditRawYAML {
-                    Button(LocalizedStringKey("studio.compose.export_raw")) {
-                        store.send(.requestExportRawYAML)
+            if !state.isEditingYAML {
+                HStack(spacing: 10) {
+                    TextField(LocalizedStringKey("studio.compose.preset_id"), text: $presetID)
+                        .textFieldStyle(.roundedBorder)
+                        .accessibilityLabel(Text("studio.compose.preset_id"))
+                    TextField(LocalizedStringKey("studio.compose.preset_name"), text: $presetDisplayName)
+                        .textFieldStyle(.roundedBorder)
+                        .accessibilityLabel(Text("studio.compose.preset_name"))
+                    SimpleComposeControl(model: model, state: state, name: presetID, title: presetDisplayName)
+                    if state.canEditRawYAML && state.remoteActionsAvailable {
+                        Button("studio.compose.export_raw") { store.send(.requestExportRawYAML) }
                     }
-                    .buttonStyle(WorkspaceActionStyle())
-                    .disabled(!state.remoteActionsAvailable)
                 }
             }
-            ScrollView {
-                Text(verbatim: state.compiledYAML.isEmpty ? "-" : state.compiledYAML)
-                    .font(.caption.monospaced())
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(10)
-            }
-            .frame(minHeight: 130, maxHeight: 190)
-            .background(Color(nsColor: .textBackgroundColor), in: .rect(cornerRadius: 10))
+            ComposeYAMLPanel(store: store, model: model, workstation: false)
         }
         .padding(12)
         .adaptiveGlass(.chromeRegular, in: .rect(cornerRadius: 14))

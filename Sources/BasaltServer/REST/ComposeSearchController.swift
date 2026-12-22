@@ -10,6 +10,7 @@ package struct ComposeSearchStepDTO: Codable, Sendable, Equatable {
     package var model: String?
     package var maxTokens: Int?
     package var temperature: Double?
+    package var enableThinking: Bool?
     package var retry: GraphRetrySpec?
     package var onError: GraphOnError?
     package var inputs: [String: GraphValue]?
@@ -22,6 +23,7 @@ package struct ComposeSearchStepDTO: Codable, Sendable, Equatable {
     enum CodingKeys: String, CodingKey {
         case id, type, needs, model, temperature, retry, out, store, operation, tool, cascade
         case maxTokens = "max_tokens"
+        case enableThinking = "enable_thinking"
         case onError = "on_error"
         case inputs = "in"
     }
@@ -32,6 +34,7 @@ package struct ComposeSearchStepDTO: Codable, Sendable, Equatable {
         step.model = model
         step.maxTokens = maxTokens
         step.temperature = temperature
+        step.enableThinking = enableThinking
         step.retry = retry
         step.onError = onError ?? .fail
         step.inputs = inputs ?? [:]

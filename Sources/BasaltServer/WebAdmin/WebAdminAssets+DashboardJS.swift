@@ -15,11 +15,14 @@ extension WebAdminAssets {
   let activeRange = "365d";
   let activeScope = "global";
   let i18nCatalog = {};
+  let localeRequest;
   let pollTimer = null;
   let accountVersion = 0;
   let benchmarkVersion = 0;
+  let overviewVersion = 0, appliedOverviewVersion = 0;
 
 \#(historyJS)
+\#(studioJS)
 
   function authHeaders(extra) {
     const headers = Object.assign({}, extra || {});
@@ -30,17 +33,26 @@ extension WebAdminAssets {
     return headers;
   }
 
+  function changeAccount(reason) {
+    accountVersion++;
+    localeRequest?.abort();
+    localeRequest = null;
+    sessionStorage.removeItem(TOKEN_KEY);
+    document.getElementById("api-key-input").value = "";
+    auditCatalog?.clearSession(reason);
+    composeBlocks.reset(reason);
+    studio.reset(reason);
+    clearHistory(reason);
+  }
+
   async function apiFetch(path, options) {
     const account = accountVersion;
+    const owner = simple.key();
     const opts = Object.assign({}, options || {});
     opts.headers = authHeaders(opts.headers);
     const res = await fetch(path, opts);
-    if (account === accountVersion && (res.status === 401 || res.status === 403)) {
-      accountVersion++;
-      clearHistory("access");
-      authPaused = true;
-      const banner = document.getElementById("auth-banner");
-      if (banner) { banner.classList.remove("hidden"); }
+    if (account === accountVersion && !opts.signal?.aborted && (res.status === 401 || res.status === 403)) {
+      onAccessDenied(owner);
     }
     return res;
   }
@@ -51,23 +63,49 @@ extension WebAdminAssets {
     localStorage.setItem(THEME_KEY, resolved);
   }
 
+  function onAccessDenied(failedOwner) {
+    if (failedOwner !== simple.key()) return;
+    changeAccount("access");
+    authPaused = true;
+    simple.reset("access");
+    document.getElementById("auth-banner")?.classList.remove("hidden");
+  }
+
+\#(simpleJS)
+\#(composeBlocksJS)
+\#(auditCatalogJS)
+
   function applyTranslations(locale) {
     const dict = i18nCatalog[locale] || i18nCatalog["en"] || {};
     document.documentElement.lang = locale;
     document.documentElement.dir = locale === "ar" ? "rtl" : "ltr";
+    simple.render();
     document.querySelectorAll("[data-i18n]").forEach(function (el) {
       const key = el.getAttribute("data-i18n");
       if (key && dict[key]) { el.textContent = dict[key]; }
     });
     localStorage.setItem(LOCALE_KEY, locale);
     renderHistory();
+    composeBlocks.render();
+    studio.render();
+    auditCatalog?.render();
   }
 
   async function loadI18n() {
-    const res = await apiFetch("/admin/assets/i18n.json");
-    if (!res.ok) { return; }
-    const data = await res.json();
-    i18nCatalog = data.locales || {};
+    if (localeRequest) return;
+    const account = accountVersion;
+    const controller = localeRequest = new AbortController();
+    try {
+      const res = await apiFetch("/admin/assets/i18n.json", {signal: controller.signal, cache: "no-store"});
+      if (!res.ok || account !== accountVersion) return;
+      const data = await res.json();
+      if (account !== accountVersion || !data?.locales?.en) return;
+      i18nCatalog = data.locales;
+    } catch {
+      return;
+    } finally {
+      if (localeRequest === controller) localeRequest = null;
+    }
     const select = document.getElementById("locale-select");
     if (select) {
       select.textContent = "";
@@ -80,7 +118,6 @@ extension WebAdminAssets {
       const saved = localStorage.getItem(LOCALE_KEY) || "en";
       select.value = i18nCatalog[saved] ? saved : "en";
       applyTranslations(select.value);
-      select.addEventListener("change", function () { applyTranslations(select.value); });
     }
   }
 
@@ -217,9 +254,13 @@ extension WebAdminAssets {
 
   async function refreshOverview() {
     if (authPaused || document.visibilityState === "hidden" || document.documentElement.dataset.workspace === "labs") { return; }
+    const request = ++overviewVersion, account = accountVersion, owner = simple.key();
     const res = await apiFetch("/admin/api/overview");
     if (!res.ok) { return; }
     const data = await res.json();
+    if (request <= appliedOverviewVersion || account !== accountVersion || owner !== simple.key()) return;
+    appliedOverviewVersion = request;
+    auditCatalog?.observe(data);
     document.getElementById("stat-total-tokens").textContent = String(data.total_tokens);
     document.getElementById("stat-cached-tokens").textContent = String(data.cached_tokens);
     document.getElementById("stat-cache-eff").textContent = data.cache_efficiency_pct.toFixed(1) + "%";
@@ -367,6 +408,8 @@ extension WebAdminAssets {
   }
 
   function wireControls() {
+    const locale = document.getElementById("locale-select");
+    locale.addEventListener("change", () => applyTranslations(locale.value));
     if (historyPanel) {
       historyPanel.addEventListener("toggle", refreshHistory);
       document.getElementById("history-refresh").addEventListener("click", refreshHistory);
@@ -389,15 +432,15 @@ extension WebAdminAssets {
     });
     document.getElementById("api-key-save").addEventListener("click", function () {
       const val = document.getElementById("api-key-input").value.trim();
-      accountVersion++;
-      clearHistory("");
+      changeAccount(val ? "" : "access");
       if (!val) {
-        sessionStorage.removeItem(TOKEN_KEY);
         authPaused = true;
         return;
       }
       sessionStorage.setItem(TOKEN_KEY, val);
       authPaused = false;
+      composeBlocks.reset();
+      if (!i18nCatalog.en) loadI18n();
       refreshHistory();
       document.getElementById("auth-banner").classList.add("hidden");
       refreshOverview();
@@ -463,6 +506,7 @@ extension WebAdminAssets {
     applyTheme(localStorage.getItem(THEME_KEY) || "light");
     initGridstack();
     wireControls();
+    studio.bind();
     loadI18n();
     refreshOverview();
     refreshHeatmap();

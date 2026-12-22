@@ -311,6 +311,7 @@ private extension ComposeGraphValidator {
             ("routes", !step.routes.isEmpty, .model),
             ("max_tokens", step.maxTokens != nil, .model),
             ("temperature", step.temperature != nil, .model),
+            ("enable_thinking", step.enableThinking != nil, .model),
             ("tool", step.tool != nil, .tool),
             ("store", step.store != nil, .memory),
             ("operation", step.operation != nil, .memory),
@@ -393,6 +394,9 @@ private extension ComposeGraphValidator {
         issues += validateModelRoutes(step.routes, prefix: "\(prefix).routes", spec: spec)
         if let maxTokens = step.maxTokens, maxTokens <= 0 {
             issues.append(.init("\(prefix).max_tokens", "must be positive"))
+        }
+        if step.enableThinking != nil && (step.inputs["task"] != nil || step.inputs["questions"] != nil) {
+            issues.append(.init("\(prefix).enable_thinking", "only valid for a direct model reply"))
         }
         if let temp = step.temperature, !temp.isFinite || temp < 0 {
             issues.append(.init("\(prefix).temperature", "must be non-negative"))

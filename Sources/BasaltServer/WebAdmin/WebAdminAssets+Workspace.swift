@@ -11,6 +11,7 @@ extension WebAdminAssets {
       <button type="button" data-mode="labs" data-i18n="workspace.labs" aria-pressed="false">Labs</button>
     </div>
   </nav>
+  \#(simpleHTML)
   <section class="quest-map" aria-labelledby="quest-title">
     <h2 id="quest-title" data-i18n="workspace.preview">Labs · Coming soon</h2>
     <ol>
@@ -29,7 +30,9 @@ extension WebAdminAssets {
   if (!choices.length) return;
   function select(value, save) {
     const choice = choices.find(item => item.dataset.mode === value) || choices[0];
+    const changed = document.documentElement.dataset.workspace !== choice.dataset.mode;
     document.documentElement.dataset.workspace = choice.dataset.mode;
+    if (changed) document.dispatchEvent?.(new Event("basalt-workspace-change"));
     choices.forEach(item => item.setAttribute("aria-pressed", String(item === choice)));
     if (save) {
       choice.focus();
@@ -87,5 +90,6 @@ html:not([data-workspace="pro"]):not([data-workspace="advanced"]) :is([data-widg
   .workspace-options { display: grid; grid-template-columns: repeat(2, 1fr); width: 100%; }
   .workspace button { padding: 9px 6px; }
 }
+\#(simpleCSS)
 """#
 }

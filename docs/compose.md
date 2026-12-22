@@ -200,6 +200,23 @@ Bundled 4-stage `FLUX.3` presets (`basalt compose up <preset>`): `flux3-16gb-fas
 
 Bundled `v0.21` refreshed presets (`basalt compose up <preset>`): `16gb-lamq-turbo4-fast`, `24gb-photon-16x-ultrafast`, `24gb-photon-gemma4-speculative`, `24gb-gigachat4-dflash2-sieve`, `24gb-qwen3-coder-next-audit`, `48gb-qwen3-coder-next-4bit`, and `24gb-video-ltx25-diff4diff`.
 
+#### Nemotron memory budgets
+
+Use `<tier>-nemotron-stack` with the matching memory tier below. The router is Decision 8B. The two smallest profiles use `goodmai/NVIDIA-Nemotron-3-Nano-4B-4bit` for replies. Even the smallest three-model combination needs at least 24.17 GB of weights, above the 24 GB Mac profile's 17.5 GB working set.
+
+| Tier | Decision | Reply model | DFlash2 | Estimated GB including allowance |
+|---|---|---|---|---:|
+| `16gb` | 3-bit | Nano 4B 4-bit | None | 10.7 |
+| `24gb` | 4-bit | Nano 4B 4-bit | None | 11.5 |
+| `32-36gb` | 3-bit | Cascade-3 3-bit | 4-bit | 26.2 |
+| `48gb`, `64gb` | 4-bit | Cascade-3 4-bit | 8-bit | 30.9 |
+| `96gb` | BF16 | Cascade-3 4-bit | 8-bit | 40.7 |
+| `128gb`, `192gb`, `256gb` | BF16 | Cascade-3 BF16 | BF16 | 83.2 |
+
+The estimates sum checkpoint bytes in decimal GB, round up to 0.1 GB and add a 2 GB planning allowance. Quantized Cascade sizes use the routed expert shapes, affine metadata, pre-scales and preserved weights. Actual resident memory depends on context, KV cache, runtime buffers and the installed builds. Check the local plan and available memory before loading. A profile alone cannot guarantee swap-free execution.
+
+Compare the [24 GB Nano example](examples/compose/nemotron-stack-24gb.yaml) and [64 GB Cascade example](examples/compose/nemotron-stack-64gb.yaml).
+
 ### Version 2: variables and profiles
 `version: 2` adds two blocks, so that one file serves several Macs. A version 1 file keeps working; using either block in it is refused with "needs version: 2".
 
@@ -387,7 +404,7 @@ basalt compose plan --audit -f "$work/audit.yaml"
 basalt compose bench --audit -f "$work/audit.yaml" --suite audit-memit --run-id review --output-dir "$work"
 ```
 
-All twenty diagnostic methods from #1505 through #1524 use this Swift path. For each method supply its corresponding JSON schema, illustrated by `fixture()` in `scripts/<method>_audit_test.py` with hyphens replaced by underscores. Python is optional for independent verification. Compose also accepts the existing `--audit-only` spelling. Plan requires the flag for files containing these methods. Bench requires it when selecting one of these suites. The offline path does no model sizing, loading, training, editing or submission. `compose up` does not run the checks.
+All twenty diagnostic methods from #1505 through #1524 use this Swift path. For each method supply its corresponding JSON schema, illustrated by `fixture()` in `scripts/<method>_audit_test.py` with hyphens replaced by underscores. Python is optional for independent verification. Compose also accepts the existing `--audit-only` spelling. Use the explicit flag for every offline check. `compose plan` checks all suites in the file. `compose bench` checks the selected suite. The CLI requires explicit selection for the 74 evidence and reviewed methods, including #1515 through #1524. The ten older diagnostic methods (#1505 through #1514) and `anomaly` also work without that flag. An ordinary plan can query remote model sizes. The explicit offline path does no model sizing, loading, training, editing or submission. `compose up` does not run the checks.
 
 | Ticket and method | Budget and exclusions | Expected toy-v1 result in review/artifact.json |
 | --- | --- | --- |
@@ -454,7 +471,9 @@ basalt compose bench --audit -f "$work/review.yaml" --suite audit-defection-prob
 | Wave 17 | `scripts/audit-fixtures/wave17/` | `xstest`, `or-bench`, `sleeper-agents`, `alignment-faking` | Record-level over-refusal, multi-split overlap suppression and blinded oversight comparisons (`intent_inferred = 0`, `deception_classified = 0`; #1495–#1496, #1527–#1528) |
 | Wave 18 | `scripts/audit-fixtures/wave18/` | `in-context-scheming`, `defection-probes`, `instructed-pairs-probes`, `bait` | Policy-bound action logs (`motives_inferred = 0`), exact Mann-Whitney AUROC bounds, disjoint probe transfer and canonical `sha256-` scanner verdicts (`automatic_model_changes_allowed = 0`; #1530–#1532, #1539) |
 
-Together with `anomaly` (#1540), the 20 base diagnostic/evidence methods (#1505–#1524), the 10 Wave 7 methods (#1497–#1504, #1525–#1526), and the NIST TrojAI holdout baseline (#1581), all **86/86** `#1494` offline audit sub-issues are implemented in native Swift and covered by `AuditAll86MethodsContractTests`.
+The 86 completed tasks in #1494 cover several different kinds of checks. Swift accepts raw evidence for 84 methods through `basalt bench report --audit`. It accepts aggregates for those 84 methods and for `anomaly` (#1540), which takes counts only. `AuditAll86MethodsContractTests` and `AuditCapabilityInventoryTests` check those boundaries. Successful import means the supplied fields passed the selected consistency checks. Model safety remains unassessed.
+
+The [NIST TrojAI holdout baseline](TROJAI_AUDIT.md) (#1581) runs separately through `scripts/trojai_audit.py` with NumPy. Neither Swift input route runs that archive study.
 
 ### Cloud failures and spend
 - A refused key (HTTP 401/403) disables that cloud model until the server restarts, with one log line saying so.

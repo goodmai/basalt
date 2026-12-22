@@ -74,7 +74,7 @@ extension ComposeFile {
         var values: [String: String] = [:]
         for (key, value) in node?.mapping ?? [:] {
             let name = key.string ?? ""
-            guard name.wholeMatch(of: variableName) != nil, let text = value.scalar?.string, !text.contains("\n"), !text.contains("${") else {
+            guard name.wholeMatch(of: variableName) != nil, let text = value.scalar?.string, !text.unicodeScalars.contains(where: CharacterSet.newlines.contains), !text.contains("${") else {
                 resolved.issues.append(.init(path: "variables.\(name)", line: key.mark?.line, column: key.mark?.column,
                                              message: "a variable is a lowercase name with a one-line plain value, such as chat_repo: mlx-community/gemma-4-12B-it-qat-4bit"))
                 continue

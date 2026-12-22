@@ -20,13 +20,14 @@ public enum WebAdminAssets {
       </div>
     </div>
     <nav class="nav-links" aria-label="Admin Navigation">
-      <a class="nav-link active" href="/admin" data-i18n="nav.dashboard">Dashboard</a>
+      <a class="nav-link active" id="dashboard-link" href="#gridstack-board" data-i18n="nav.dashboard">Dashboard</a>
+      <a class="nav-link" id="studio-link" href="#studio" data-i18n="studio.title">Local training</a>
       <a class="nav-link" href="/admin/chat" data-i18n="nav.chat">Chat Playground</a>
       <span id="kernel-badge" class="badge badge-info" aria-live="polite">native-metal-fused</span>
     </nav>
     <div class="toolbar-controls">
       <label class="sr-only" for="locale-select">Language</label>
-      <select id="locale-select" class="input-compact" aria-label="Language"></select>
+      <select id="locale-select" class="input-compact" aria-label="Language"><option value="en">EN</option></select>
       <button id="theme-toggle" class="btn btn-secondary" type="button" data-i18n="action.theme">Theme</button>
       <button id="layout-reset" class="btn btn-secondary" type="button" data-i18n="action.reset_layout">Reset Grid</button>
     </div>
@@ -47,7 +48,11 @@ public enum WebAdminAssets {
     <button id="copy-wired-fix" class="btn btn-secondary" type="button" data-i18n="action.copy">Copy</button>
   </section>
 
-  <main id="gridstack-board" class="grid-board" role="main" aria-label="Modular Dashboard Grid">
+  <main>
+    \#(auditCatalogHTML)
+    \#(studioHTML)
+    \#(composeBlocksHTML)
+    <section id="gridstack-board" class="grid-board" tabindex="-1" aria-label="Modular Dashboard Grid">
     <article class="grid-card span-2" data-widget-id="hero-stats" draggable="true">
       <div class="card-head">
         <h2 data-i18n="widget.serving_stats">Serving Stats</h2>
@@ -223,6 +228,7 @@ public enum WebAdminAssets {
       <div id="benchmark-output" class="bench-table-wrap" aria-live="polite"></div>
       \#(historyHTML)
     </article>
+    </section>
   </main>
 
   <script src="/admin/assets/admin.js" defer></script>
@@ -262,6 +268,9 @@ public enum WebAdminAssets {
   \#(workspaceHTML)
 
   <main class="chat-shell" role="main">
+    <div id="simple-chat" role="status" aria-live="polite"></div>
+    <div id="chat-error" role="alert"></div>
+    <button id="chat-retry-assets" class="btn btn-secondary" type="button" data-i18n="simple.retryAssets" hidden>Reload translations and models</button>
     <section id="chat-transcript" class="chat-transcript" aria-live="polite" aria-label="Conversation Transcript"></section>
 
     <form id="chat-form" class="chat-composer" novalidate>
@@ -282,6 +291,7 @@ public enum WebAdminAssets {
           <input id="media-upload" type="file" accept="image/*,audio/*" class="sr-only" />
         </label>
         <span id="attachment-pill" class="hint"></span>
+        <button id="chat-remove" class="btn btn-secondary" type="button" data-i18n="simple.remove" hidden>Remove attachment</button>
       </div>
       <div class="composer-input-row">
         <textarea id="chat-input" rows="3" placeholder="Ask Basalt locally..." aria-label="Chat Prompt"></textarea>

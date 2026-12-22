@@ -436,9 +436,14 @@ struct ConcurrencyReentrancyAuditRegressionTests {
             }
         )
         let steps = try await engine.adapterSteps(layers: nil, rank: 2, lease: lease, what: "shielded-test")
-        try await steps.read { _ in
-            withUnsafeCurrentTask { $0?.cancel() }
+        let failure = await #expect(throws: BasaltError.self) {
+            try await Task {
+                try await steps.read { _ in
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
+            }.value
         }
+        #expect(failure?.localizedDescription == BasaltError.cancelled.localizedDescription)
         #expect(leftTickets.withLock { $0 } == [42])
         #expect(!leaveObservedCancel.withLock { $0 })
     }

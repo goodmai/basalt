@@ -12,7 +12,7 @@ enum ComposeBlockYAMLCompiler {
         ordered: [ComposeBlockNode],
         edges: [ComposeBlockEdge],
         distillation: DistillationStudioConfig?
-    ) throws(ComposeBlockCompileError) -> String {
+    ) throws(ComposeBlockCompileError) -> (yaml: String, primaryModel: String?) {
         let models = try resolveModels(ordered)
         if ordered.contains(where: { $0.kind == .output }), models.primaryModelID == nil {
             throw .missingModelNode
@@ -26,7 +26,9 @@ enum ComposeBlockYAMLCompiler {
         }
         lines.append(contentsOf: renderModels(models.entries))
         lines.append(contentsOf: try renderGraph(ordered, edges: edges, models: models))
-        return lines.joined(separator: "\n") + "\n"
+        let yaml = lines.joined(separator: "\n") + "\n"
+        guard SecretRedactor.redact(yaml) == yaml else { throw .containsSecret }
+        return (yaml, models.entries.first { $0.id == models.primaryModelID }?.source)
     }
 
     static func sanitizeSystemName(_ raw: String) -> String {
@@ -66,6 +68,12 @@ enum ComposeBlockYAMLCompiler {
         let trimmed = node.modelOrRef.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw .invalidNodeReference(nodeID: node.id, reason: "model source must not be empty")
+        }
+        guard !trimmed.contains("${") else {
+            throw .invalidNodeReference(nodeID: node.id, reason: "model source must be literal")
+        }
+        guard !trimmed.hasPrefix("./"), !trimmed.hasPrefix("../") else {
+            throw .invalidNodeReference(nodeID: node.id, reason: "a relative model path needs a Compose file location")
         }
         guard !trimmed.hasPrefix("cloud:") else {
             throw .invalidNodeReference(nodeID: node.id, reason: "cloud model references are not supported in block builder")
@@ -138,6 +146,9 @@ enum ComposeBlockYAMLCompiler {
             lines.append("        out: text")
         case .output:
             guard let primaryID = models.primaryModelID else { throw .missingModelNode }
+            guard ["", "text", "json"].contains(trimmed) else {
+                throw .invalidNodeReference(nodeID: node.id, reason: "output must be text or json")
+            }
             lines.append("        model: \(ComposeBlockYAMLEscaper.scalar(primaryID))")
             lines.append("        out: \(trimmed == "json" ? "json" : "text")")
         case .router:
@@ -147,7 +158,8 @@ enum ComposeBlockYAMLCompiler {
             lines.append("        cascade: [\(ComposeBlockYAMLEscaper.scalar(deciderID))]")
             lines.append("        out: decision")
         case .tool:
-            guard !trimmed.isEmpty, !trimmed.contains(":"), !trimmed.contains(where: \.isWhitespace) else {
+            guard !trimmed.isEmpty, !trimmed.contains(":"), !trimmed.contains("${"),
+                  !trimmed.contains(where: \.isWhitespace) else {
                 throw .invalidNodeReference(nodeID: node.id, reason: "tool must be a non-empty in-process name without ':' or whitespace")
             }
             lines.append("        tool: \(ComposeBlockYAMLEscaper.scalar(trimmed))")
@@ -161,11 +173,16 @@ enum ComposeBlockYAMLCompiler {
             lines.append("        in: { query: \"$input.text\" }")
             lines.append("        out: text")
         case .guardrail:
+            guard trimmed.isEmpty || trimmed == "default-policy" else {
+                throw .invalidNodeReference(nodeID: node.id, reason: "custom approval policies cannot be represented")
+            }
             lines.append("        out: approval")
         }
     }
+}
 
-    private static func renderWhenClause(
+fileprivate extension ComposeBlockYAMLCompiler {
+    static func renderWhenClause(
         from deps: [ComposeBlockEdge],
         targetNodeID: String
     ) throws(ComposeBlockCompileError) -> String? {
@@ -173,35 +190,57 @@ enum ComposeBlockYAMLCompiler {
         var pairs: [String] = []
         for dep in deps {
             guard let rawCondition = dep.condition else { continue }
-            let raw = rawCondition.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !raw.isEmpty else {
-                throw .invalidNodeReference(nodeID: targetNodeID, reason: "edge condition must not be blank")
-            }
-            let pair = try parseEdgeCondition(raw, targetNodeID: targetNodeID)
-            guard seenKeys.insert(pair.key).inserted else {
-                throw .invalidNodeReference(nodeID: targetNodeID, reason: "duplicate condition key '\(pair.key)'")
-            }
-            pairs.append("\(ComposeBlockYAMLEscaper.key(pair.key)): \(ComposeBlockYAMLEscaper.scalar(pair.value))")
+            pairs.append(try condition(rawCondition, targetNodeID: targetNodeID, keys: &seenKeys))
         }
         guard !pairs.isEmpty else { return nil }
         return "        when: { decide: { \(pairs.joined(separator: ", ")) } }"
     }
 
-    private static func parseEdgeCondition(
+    static func condition(
+        _ rawCondition: String, targetNodeID: String, keys seenKeys: inout Set<String>
+    ) throws(ComposeBlockCompileError) -> String {
+        guard rawCondition.rangeOfCharacter(from: .newlines) == nil, !rawCondition.contains("${") else {
+            throw .invalidNodeReference(nodeID: targetNodeID, reason: "edge condition must be a single-line literal")
+        }
+        let raw = rawCondition.trimmingCharacters(in: .whitespaces)
+        guard !raw.isEmpty else {
+            throw .invalidNodeReference(nodeID: targetNodeID, reason: "edge condition must not be blank")
+        }
+        let pair = try parseEdgeCondition(raw, targetNodeID: targetNodeID)
+        guard seenKeys.insert(pair.key).inserted else {
+            throw .invalidNodeReference(nodeID: targetNodeID, reason: "duplicate condition key '\(pair.key)'")
+        }
+        return "\(ComposeBlockYAMLEscaper.key(pair.key)): \(ComposeBlockYAMLEscaper.scalar(pair.value))"
+    }
+
+    static func parseEdgeCondition(
         _ raw: String,
         targetNodeID: String
     ) throws(ComposeBlockCompileError) -> (key: String, value: String) {
-        guard !raw.contains("\n"), !raw.contains("\r") else {
-            throw .invalidNodeReference(nodeID: targetNodeID, reason: "edge condition must be single-line")
-        }
         guard let eq = raw.firstIndex(of: "=") else {
             return ("route", raw)
         }
         let key = String(raw[..<eq]).trimmingCharacters(in: .whitespaces)
         let value = String(raw[raw.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
         guard ComposeGraphValidator.isValidMappingKey(key), !value.isEmpty else {
-            throw .invalidNodeReference(nodeID: targetNodeID, reason: "invalid edge condition '\(raw)'")
+            throw .invalidNodeReference(nodeID: targetNodeID, reason: "invalid edge condition")
         }
         return (key, value)
+    }
+}
+
+extension ComposeBlockGraph {
+    package func invalidConditionIndex(targetID: String) -> Int? {
+        var seen: Set<String> = []
+        let indices = edges.indices.filter { edges[$0].to == targetID && edges[$0].condition != nil }
+        for index in indices.sorted(by: { edges[$0].from < edges[$1].from }) {
+            guard let raw = edges[index].condition else { continue }
+            do {
+                _ = try ComposeBlockYAMLCompiler.condition(raw, targetNodeID: targetID, keys: &seen)
+            } catch {
+                return index
+            }
+        }
+        return nil
     }
 }

@@ -11,12 +11,14 @@ public struct StudioBackendUnavailableError: Error, Sendable, Equatable {
 @MainActor
 public struct WorkspaceStudioStores {
     public let fineTuning: FineTuningStudioStore
+    let localStudio: LocalStudioStore
     public let composeBuilder: ComposeBlockBuilderStore
     public let proWorkstation: ProWorkstationStore
     public let labs: LabsQuestStore
 
     public func syncMode(_ mode: UIExperienceMode) {
         fineTuning.send(.setWorkspaceMode(mode))
+        localStudio.send(.mode(mode))
         composeBuilder.send(.setMode(mode))
         proWorkstation.send(.setMode(mode))
         labs.send(.setMode(mode))
@@ -43,6 +45,11 @@ extension AppModel {
                 submitPlan: { _, _ in throw StudioBackendUnavailableError() },
                 cancelJob: { _ in throw StudioBackendUnavailableError() }
             ))
+        )
+        let localStudio = Store(
+            LocalStudioState(mode: initialMode),
+            reduce: LocalStudioState.reduce,
+            handle: LocalStudioClient.handler { await supervisor.localStudio }
         )
         let composeBuilder = Store(
             ComposeBlockBuilderState(mode: initialMode, remoteActionsAvailable: false),
@@ -72,6 +79,7 @@ extension AppModel {
         )
         return WorkspaceStudioStores(
             fineTuning: fineTuning,
+            localStudio: localStudio,
             composeBuilder: composeBuilder,
             proWorkstation: proWorkstation,
             labs: labs

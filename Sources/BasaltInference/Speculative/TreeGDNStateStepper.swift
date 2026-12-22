@@ -40,7 +40,7 @@ package struct HybridCacheCheckpoint {
             if let q4 = cache as? Qwen4GDNCache {
                 return .qwen4GDN(q4.takeDecodeSnapshot())
             }
-            if let arrays = cache as? ArraysCache {
+            if let arrays = (cache as? NemotronMambaCache)?.inner ?? (cache as? ArraysCache) {
                 let count = slotCount(for: arrays)
                 let slots = (0 ..< count).map { arrays[$0].map { contiguous($0) } }
                 return .arrays(slots: slots, offset: arrays.offset)
@@ -61,12 +61,15 @@ package struct HybridCacheCheckpoint {
         for (cache, entry) in zip(caches, entries) {
             switch entry {
             case .arrays(let slots, let offset):
-                guard let arrays = cache as? ArraysCache else { continue }
+                guard let arrays = (cache as? NemotronMambaCache)?.inner ?? (cache as? ArraysCache) else { continue }
                 for (index, value) in slots.enumerated() {
                     arrays[index] = value
                 }
                 arrays.offset = offset
                 arrays.finalize()
+                if let nemotron = cache as? NemotronMambaCache {
+                    nemotron.resetCheckpoints(savingCurrent: true)
+                }
             case .qwen4GDN(let snapshot):
                 (cache as? Qwen4GDNCache)?.restoreDecodeSnapshot(snapshot)
             case .kvSimple(let state, let offset):

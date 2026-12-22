@@ -42,6 +42,7 @@ public struct RootView: View {
                 .safeAreaBar(edge: .top) {
                     VStack(spacing: 0) {
                         EngineStatusBar(model: model)
+                        if mode == .simple { SimpleChatFeedback(model: model) }
                         if let update = model.visibleUpdate {
                             UpdateBannerView(
                                 update: update,
@@ -59,6 +60,7 @@ public struct RootView: View {
             if active { selection.wrappedValue = mode }
         }
         .onChange(of: mode, initial: true) { _, active in
+            if active != .simple { model.simpleOpening.clear() }
             model.studioStores.syncMode(active)
         }
         .onAppear {
@@ -88,7 +90,10 @@ public struct RootView: View {
                 if !model.isSearching { Task { await model.updateSearch("") } }
             }
             .keyboardShortcut("f")
-            Button("New Conversation", systemImage: "square.and.pencil") { model.newConversation() }
+            if mode.policy.allows(.studio) {
+                SimplePromotionButton(model: model, source: .studio)
+            }
+            Button("New Conversation", systemImage: "square.and.pencil") { model.newConversation(mode: mode) }
                 .keyboardShortcut("n")
         }
     }
@@ -142,7 +147,7 @@ public struct RootView: View {
     @ViewBuilder
     private var detailContent: some View {
         if mode.policy.allows(.labsPreview) {
-            LabsInteractiveView(store: model.studioStores.labs) { _ in
+            LabsInteractiveView(store: model.studioStores.labs, model: model) { _ in
                 selection.wrappedValue = .simple
             }
         } else if let id = model.selection {

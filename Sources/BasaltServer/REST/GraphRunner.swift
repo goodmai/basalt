@@ -120,13 +120,13 @@ package struct GraphRunner: Sendable {
         var response = GraphRunResponse(
             graph: system.name,
             outputStep: system.spec.output,
-            output: state.outputs[system.spec.output],
+            output: state.outputs[state.fallbackReplacements[system.spec.output] ?? system.spec.output],
             steps: state.receipts,
             ms: ms,
             cancelled: state.cancelledReason != nil
         )
         response.error = state.cancelledReason
-        response.pipelineResponse = projectPipelineResponse(input: validInput, state: state, ms: ms)
+        response.pipelineResponse = projectPipelineResponse(input: validInput, state: state, answerOut: response.output, ms: ms)
         let recorded = await chat.telemetry.recordGraphRunAndReturnReceipt(response) ?? ComposeRunReceipt(
             id: "run-0",
             graph: response.graph,

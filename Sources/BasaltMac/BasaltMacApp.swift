@@ -139,13 +139,13 @@ struct BasaltMacApp: App {
         }
         .keyboardShortcut("k", modifiers: [.command, .option])
         Window("Fine-Tuning Studio", id: "finetune-studio") {
-            engineWindow(requiring: .studio) { FineTuningStudioView(store: $0.studioStores.fineTuning) }
+            engineWindow(requiring: .studio) { FineTuningStudioView(model: $0) }
         }
         Window("Distillation & Compose", id: "distill-studio") {
-            engineWindow(requiring: .studio) { DistillationAndComposeStudioView(store: $0.studioStores.composeBuilder) }
+            engineWindow(requiring: .studio) { DistillationAndComposeStudioView(store: $0.studioStores.composeBuilder, model: $0) }
         }
         Window("Pro Workstation", id: "pro-workstation") {
-            engineWindow(requiring: .rawCompose) { ProWorkstationView(store: $0.studioStores.proWorkstation) }
+            engineWindow(requiring: .rawCompose) { ProWorkstationView(store: $0.studioStores.proWorkstation, model: $0) }
         }
     }
 

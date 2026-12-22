@@ -4,7 +4,7 @@ import Testing
 @testable import BasaltCLI
 @testable import BasaltCore
 
-@Suite("Offline audit #1494 complete 86-method native Swift contract")
+@Suite("Offline audit #1494 native Swift registry and wave fixtures")
 struct AuditAll86MethodsContractTests {
     private static let fixtureWaves = [
         "wave7", "wave10", "wave11", "wave12", "wave13",
@@ -60,6 +60,8 @@ struct AuditAll86MethodsContractTests {
         #expect(discoveredMethods.count == 64)
         #expect(discoveredMethods.isDisjoint(with: Self.baseAuditMethods))
         #expect(discoveredMethods.count + Self.baseAuditMethods.count == 85)
+        let native = AuditCapabilityInventory.current.methods.map(\.id)
+        #expect(Set(native) == discoveredMethods.union(Self.baseAuditMethods))
     }
 
     @Test("Unknown offline audit method fails closed across direct and Compose modes")
@@ -81,6 +83,9 @@ struct AuditAll86MethodsContractTests {
         )
         let method = try #require(root["method"] as? String, "Missing method in \(fileURL.lastPathComponent)")
         let inputObject = try #require(root["input"], "Missing input in \(fileURL.lastPathComponent)")
+        let keys = try #require(inputObject as? [String: Any]).keys
+        let methodInfo = try #require(AuditCapabilityInventory.current.methods.first { $0.id == method })
+        #expect(methodInfo.reportInputKeySets.contains { Set($0) == Set(keys) })
         let inputData = try JSONSerialization.data(withJSONObject: inputObject, options: [.sortedKeys])
 
         let directJSON = try AuditRecords.report(method: method, data: inputData, compose: false)
@@ -96,6 +101,7 @@ struct AuditAll86MethodsContractTests {
         let spec = try ComposeFile.parse(composeYAML, file: "\(method).yaml")
         let suiteName = "audit-\(method)"
         let suite = try #require(spec.benchmarks?.suites[suiteName], "Missing suite \(suiteName)")
+        #expect(methodInfo.cliComposeRequiresAudit == suite.requiresAuditFlag)
         #expect(suite.requiresAuditFlag, "Suite \(suiteName) must require --audit")
         let task = try #require(suite.tasks.first)
         let adapter = try #require(

@@ -19,28 +19,29 @@ extension MLXInferenceEngine {
     static let trainingIterations = 1...10_000
 
     public func train(_ request: TrainRequest) async throws(BasaltError) -> TrainReport {
-        guard let container else { throw .modelNotLoaded }
+        let stamp = try trainingBase()
         try Self.validate(request)
         if request.effectiveOptimizerOptions.kind == .muonclip {
-            try await Self.labRun(container, "train") { try QKClipController.validateModelSupport(for: $0.model, prefix: "train") }
+            try await trainingRun(stamp, "train") { try QKClipController.validateModelSupport(for: $0.model, prefix: "train") }
         }
         if (request.adapterInit ?? .standard) != .standard {
-            return try await trainSpectralOrVeRA(request, container: container)
+            return try await trainSpectralOrVeRA(request, stamp: stamp)
         }
         let resolvedRequest = resolvedVeRAMethodRequest(request)
-        if let adpo = request.adpo { return try await trainADPO(request, adpo: adpo, container: container) }
+        if let adpo = request.adpo { return try await trainADPO(request, adpo: adpo, stamp: stamp) }
         let tasks = try TrainingTask.load(request.tasks)
         let heldOut = Array(tasks.suffix(max(1, tasks.count / 5)))
         let practice = Array(tasks.dropLast(heldOut.count))
         let directory = try adapterDirectory(request.output)
         var teacher: TeacherClient?
         if let url = request.teacher { teacher = try TeacherClient(url, model: request.teacherModel) }
-        let own = try await Self.labRun(container) { context in try tasks.map { try Self.labAnswer($0.prompt, context) } }
+        let own = try await trainingRun(stamp) { context in try tasks.map { try Self.labAnswer($0.prompt, context) } }
         var pairs = zip(practice, own).filter { $0.accepts($1) }.map { TrainingTask(prompt: $0.prompt, answer: $1) }
         var collected = practice.count
         if let teacher {
             for task in practice {
                 let answer = try await teacher.answer(task.prompt)
+                try validateTrainingBase(stamp)
                 collected += 1
                 if task.accepts(answer) { pairs.append(TrainingTask(prompt: task.prompt, answer: answer)) }
             }
@@ -49,18 +50,18 @@ extension MLXInferenceEngine {
         var report = TrainReport(
             collected: collected, verified: pairs.count, losses: [], accuracyBefore: before, accuracyAfter: before,
             verdict: AdapterVerdict(overlay: nil, report: nil))
+        try validateTrainingBase(stamp)
         guard !pairs.isEmpty else { return report }
-        guard self.container === container else { throw .inferenceError("the model changed while answers were collected; nothing was trained") }
         let baseContext = PEFTBaseContext.fromModelDirectory(
             modelDescription.isEmpty ? nil : URL(fileURLWithPath: modelDescription),
             assumeResidualBase: request.assumeResidualBase ?? false
         )
-        let run = try await Self.labRun(container) { [pairs, resolvedRequest] context in
+        let run = try await trainingRun(stamp) { [pairs, resolvedRequest] context in
             try Self.trainAdapter(
                 pairs, heldOut: heldOut, request: resolvedRequest, directory: directory, context: context, baseContext: baseContext
             )
         }
-        guard self.container === container else { throw .inferenceError("the model changed during training; the adapter in \(directory.path) was not applied") }
+        try validateTrainingBase(stamp)
         report.losses = run.losses
         report.accuracyAfter = run.accuracyAfter
         report.emaApplied = run.emaApplied
@@ -360,16 +361,15 @@ extension MLXInferenceEngine {
     func trainADPO(
         _ request: TrainRequest,
         adpo: ADPOConfig,
-        container: ModelContainer
+        stamp: EngineWeightStamp
     ) async throws(BasaltError) -> TrainReport {
-        let epoch = modelEpoch
         let tasks = try TrainingTask.load(request.tasks)
         let heldOut = Array(tasks.suffix(max(1, tasks.count / 5)))
         let practice = Array(tasks.dropLast(heldOut.count))
         let directory = try adapterDirectory(request.output)
         var teacher: TeacherClient?
         if let url = request.teacher { teacher = try TeacherClient(url, model: request.teacherModel) }
-        let generations = try await Self.labRun(container) { context in
+        let generations = try await trainingRun(stamp) { context in
             let greedyAnswers = try tasks.map { try Self.labAnswer($0.prompt, context) }
             let sampledAnswers = try zip(practice, greedyAnswers).enumerated().map { index, item -> String? in
                 guard item.0.accepts(item.1) else { return nil }
@@ -377,6 +377,7 @@ extension MLXInferenceEngine {
             }
             return (greedyAnswers, sampledAnswers)
         }
+        try validateTrainingBase(stamp)
         let before = Self.accuracy(heldOut, Array(generations.0.suffix(heldOut.count)))
         let collected = try await Self.collectADPOPairs(
             practice: practice,
@@ -393,17 +394,13 @@ extension MLXInferenceEngine {
             accuracyAfter: before,
             verdict: AdapterVerdict(overlay: nil, report: nil)
         )
+        try validateTrainingBase(stamp)
         guard !collected.pairs.isEmpty else { return report }
-        guard self.container === container, modelEpoch == epoch else {
-            throw .inferenceError("the model changed while preference pairs were collected; nothing was trained")
-        }
         let pairs = collected.pairs
-        let session = try await Self.labRun(container) { context in
+        let session = try await trainingRun(stamp) { context in
             try Self.runADPOSession(pairs, heldOut: heldOut, request: request, adpo: adpo, directory: directory, context: context)
         }
-        guard self.container === container, modelEpoch == epoch else {
-            throw .inferenceError("the model changed during training; the adapter in \(directory.path) was not applied")
-        }
+        try validateTrainingBase(stamp)
         Self.populateADPOReport(&report, outcome: session.0, accuracyAfter: session.1, directory: directory)
         do {
             report.verdict = try await applyAdapter(.directory(directory.path), gate: request.gate)

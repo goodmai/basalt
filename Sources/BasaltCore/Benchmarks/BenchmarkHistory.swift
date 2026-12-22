@@ -7,6 +7,7 @@ public struct BenchmarkHistory: Decodable, Equatable, Sendable {
         public let suite: String
         public let model: String
         public let execution: BenchmarkExecution?
+        public let measurement: BenchmarkEvidence?
     }
 
     public struct Metric: Codable, Equatable, Sendable {
@@ -37,10 +38,12 @@ public struct BenchmarkHistory: Decodable, Equatable, Sendable {
         }
         public let reason: Reason?
         public let metrics: [Metric]
+        public let frontier: [BenchmarkFrontier.Point]?
 
-        package init(reason: Reason?, metrics: [Metric]) {
+        package init(reason: Reason?, metrics: [Metric], frontier: [BenchmarkFrontier.Point]? = nil) {
             self.reason = reason
             self.metrics = metrics
+            self.frontier = frontier
         }
     }
 
@@ -70,14 +73,17 @@ public struct BenchmarkExecution: Codable, Equatable, Sendable {
         case workloadRevision = "workload_revision"
     }
 
-    package init(requestedModel: String?, contextLength: Int, iterations: Int, admission: BenchmarkAdmission?, measuredCache: Bool) {
+    package init(
+        requestedModel: String?, contextLength: Int, iterations: Int, admission: BenchmarkAdmission?,
+        measuredCache: Bool, measurement: BenchmarkEvidence? = nil
+    ) {
         self.requestedModel = requestedModel.flatMap(BenchmarkAdmission.identifier)
         self.contextLength = contextLength
         self.iterations = iterations
         self.measuredCache = measuredCache
         runtimeModel = admission?.model
         maxTokens = admission?.maxTokens
-        cachePolicy = admission?.cachePolicy
-        workloadRevision = 1
+        cachePolicy = measurement == nil ? admission?.cachePolicy : measurement?.cachePolicy
+        workloadRevision = measurement == nil ? 1 : 2
     }
 }

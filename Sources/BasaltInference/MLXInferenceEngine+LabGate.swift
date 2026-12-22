@@ -28,6 +28,7 @@ extension MLXInferenceEngine {
         guard let container else { throw .inferenceHardwareFailure(reason: "MLX engine not initialized — call load() first") }
         if let request { try Self.validate(request) }
         let key = Self.describe(source)
+        try checkAdapter(nil)
         try checkAdapterSlotAvailable(key)
         let epoch = modelEpoch
         let rankOne = rankOneRecord(for: source, gate: request)
@@ -436,7 +437,16 @@ extension MLXInferenceEngine {
 }
 
 extension MLXInferenceEngine {
+    static func validateAdapterDimensions(_ configuration: LoRAConfiguration) throws(BasaltError) {
+        let parameters = configuration.loraParameters
+        guard configuration.numLayers >= 0, parameters.rank > 0, Int32(exactly: parameters.rank) != nil,
+              parameters.scale.isFinite else {
+            throw .invalidRequestStructure(details: "adapter: invalid layer count, rank or scale")
+        }
+    }
+
     static func checkShapes(_ adapter: LoRAContainer, in model: Module, _ refused: (String) -> BasaltError) throws(BasaltError) {
+        try validateAdapterDimensions(adapter.configuration)
         let modules = Dictionary(model.namedModules(), uniquingKeysWith: { first, _ in first })
         let params = Dictionary(model.parameters().flattened(), uniquingKeysWith: { first, _ in first })
         let allowedBase = QKClipController.allowedAdapterBaseKeys(in: model)

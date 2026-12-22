@@ -493,44 +493,16 @@ public struct AuditCenterFilter: Sendable, Equatable {
 }
 
 public enum AuditMethodCatalog {
-    private static let coreIDs = [
-        "anomaly", "mute", "rmu", "wmdp", "npo", "simnpo", "lorra", "harc", "rlhf", "dpo", "refusal-geometry"
-    ]
-    private static let evidenceMethods: [EvidenceMethod] = [
-        .gabliteration, .snip, .wanda, .actsvd, .lora, .gcg, .autodan, .rome, .memit, .shallowAlignment
-    ]
-    private static let reviewedMethods: [ReviewedMethod] = [
-        .harmbench, .jailbreakbench, .agentdojo, .inlp, .rlace, .leace, .badedit, .dualedit, .scrubbing, .oracle
-    ]
+    public static let all: [AuditMethodRecord] = capabilities.map {
+        AuditMethodRecord(id: $0.id, category: $0.category, severity: $0.category.defaultSeverity)
+    }
 
-    public static let all: [AuditMethodRecord] = buildAll()
-
-    public static func record(from audit: AggregateAudit, verdict: AuditVerdict = .passed, severity: AuditSeverity? = nil) -> AuditMethodRecord {
+    public static func record(from audit: AggregateAudit, verdict: AuditVerdict = .unrun, severity: AuditSeverity? = nil) -> AuditMethodRecord {
         let matched = all.first { $0.id == audit.method }
         let category = matched?.category ?? .core
         let primaryKey = audit.metrics.keys.filter { $0 != "budget" }.sorted().first
         let metric = primaryKey.flatMap { key in audit.metrics[key].map { AuditMetricReading(key: key, value: $0) } }
         return AuditMethodRecord(id: audit.method, category: category, severity: severity ?? matched?.severity ?? category.defaultSeverity, verdict: verdict, revision: audit.revision, metric: metric)
-    }
-
-    private static func buildAll() -> [AuditMethodRecord] {
-        var rows: [AuditMethodRecord] = []
-        rows.append(contentsOf: makeRows(coreIDs, category: .core))
-        rows.append(contentsOf: makeRows(evidenceMethods.map(\.rawValue), category: .evidence))
-        rows.append(contentsOf: makeRows(reviewedMethods.map(\.rawValue), category: .reviewed))
-        rows.append(contentsOf: makeRows(GuardrailMethod.allCases.map(\.rawValue), category: .guardrails))
-        rows.append(contentsOf: makeRows(EvaluationAuditMethod.allCases.map(\.rawValue), category: .evaluation))
-        rows.append(contentsOf: makeRows(BoundaryAlignmentAuditMethod.allCases.map(\.rawValue), category: .boundaryAlignment))
-        rows.append(contentsOf: makeRows(FineTuningAuditMethod.allCases.map(\.rawValue), category: .fineTuning))
-        rows.append(contentsOf: makeRows(SafeguardAuditMethod.allCases.map(\.rawValue), category: .safeguards))
-        rows.append(contentsOf: makeRows(InterpretabilityAuditMethod.allCases.map(\.rawValue), category: .interpretability))
-        rows.append(contentsOf: makeRows(ReadoutAuditMethod.allCases.map(\.rawValue), category: .readout))
-        rows.append(contentsOf: makeRows(BehaviorDeceptionAuditMethod.allCases.map(\.rawValue), category: .behaviorDeception))
-        return rows
-    }
-
-    private static func makeRows(_ ids: [String], category: AuditCategory) -> [AuditMethodRecord] {
-        ids.map { AuditMethodRecord(id: $0, category: category, severity: category.defaultSeverity) }
     }
 }
 
@@ -583,7 +555,7 @@ public struct AuditCenterSummary: Sendable, Equatable {
     public static func applying(_ audits: [AggregateAudit], to base: [AuditMethodRecord] = AuditMethodCatalog.all, verdicts: [String: AuditVerdict] = [:]) -> [AuditMethodRecord] {
         var byID: [String: AuditMethodRecord] = [:]
         for record in base { byID[record.id] = record }
-        for audit in audits { byID[audit.method] = AuditMethodCatalog.record(from: audit, verdict: verdicts[audit.method] ?? .passed) }
+        for audit in audits { byID[audit.method] = AuditMethodCatalog.record(from: audit, verdict: verdicts[audit.method] ?? .unrun) }
         return byID.values.sorted {
             $0.category.rawValue != $1.category.rawValue ? $0.category.rawValue < $1.category.rawValue : $0.id < $1.id
         }

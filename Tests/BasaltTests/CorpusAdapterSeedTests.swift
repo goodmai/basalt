@@ -25,7 +25,8 @@ struct CorpusAdapterSeedTests {
         request.checkpointEvery = checkpointEvery
         request.output = directory.appending(component: "adapter").path
         return try await engine.trainPreSplitSpecializer(
-            request, train: Array(rows.prefix(4)), validation: Array(rows.suffix(2)), systemPromptOverride: nil
+            request, train: Array(rows.prefix(4)), validation: Array(rows.suffix(2)), systemPromptOverride: nil,
+            sampler: CorpusTrainingFixture.stableSample
         )
     }
 

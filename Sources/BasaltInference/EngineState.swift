@@ -1,3 +1,4 @@
+import Foundation
 import MLXLMCommon
 import BasaltCore
 
@@ -5,12 +6,14 @@ enum ModelEpochTag {}
 typealias ModelEpoch = Tagged<ModelEpochTag, Int>
 
 struct ModelFacts: Sendable {
+    let studioSession = UUID()
     var profile: any ModelProfile = GenericProfile()
     var samplingDefaults = SamplingDefaults()
     var controlTokens = ControlTokenGuard.none
     var controlTokenMetrics = ControlTokenTelemetry()
     var specialThinkingClosers: Set<String> = []
     var fingerprint: String?
+    var benchmarkCheckpoint: BenchmarkCheckpoint?
     var description = ""
     var hasMTPDrafter = false
     var mtpDrafterKeepsState = false
@@ -41,6 +44,7 @@ struct ModelFacts: Sendable {
     var deltas: [String: AppliedDelta] = [:]
     var pristineParameterFingerprint: String?
     var cacheFence = 0
+    var weightRevision: UInt64 = 0
     var adapters: [String: ServedAdapter] = [:]
     var adapter: String?
     var switchingAdapter = false
