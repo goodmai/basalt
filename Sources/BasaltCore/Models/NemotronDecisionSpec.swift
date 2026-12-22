@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum NemotronAttentionLayout: String, Codable, Sendable, CaseIterable {
@@ -213,17 +214,22 @@ extension NemotronDecisionConfig {
     }
 
     public func validate(path: String) throws(BasaltError) {
-        guard hiddenSize > 0, hiddenLayers > 0, intermediateSize > 0, vocabSize > 0 else {
-            throw .modelConfigurationInvalid(path: path, reason: "model dimensions must be positive")
+        guard (1 ... 65_536).contains(hiddenSize),
+              (1 ... 256).contains(hiddenLayers),
+              (1 ... 262_144).contains(intermediateSize),
+              (1 ... 1_048_576).contains(vocabSize) else {
+            throw .modelConfigurationInvalid(path: path, reason: "model dimensions out of supported bounds")
         }
-        guard attentionHeads > 0, kvHeads > 0, attentionHeads.isMultiple(of: kvHeads) else {
-            throw .modelConfigurationInvalid(path: path, reason: "attention heads must be positive multiples of kv heads")
+        guard (1 ... 512).contains(attentionHeads),
+              (1 ... attentionHeads).contains(kvHeads),
+              attentionHeads.isMultiple(of: kvHeads),
+              (2 ... 1024).contains(resolvedHeadDim),
+              resolvedHeadDim.isMultiple(of: 2),
+              attentionHeads * resolvedHeadDim <= 65_536 else {
+            throw .modelConfigurationInvalid(path: path, reason: "attention geometry out of supported bounds")
         }
-        guard resolvedHeadDim > 0, resolvedHeadDim.isMultiple(of: 2) else {
-            throw .modelConfigurationInvalid(path: path, reason: "head_dim must be positive and even")
-        }
-        guard rmsNormEps.isFinite, rmsNormEps > 0 else {
-            throw .modelConfigurationInvalid(path: path, reason: "rms_norm_eps must be finite and positive")
+        guard rmsNormEps.isFinite, rmsNormEps > 0, effectiveRopeTheta.isFinite, effectiveRopeTheta > 0 else {
+            throw .modelConfigurationInvalid(path: path, reason: "rms_norm_eps and rope_theta must be finite and positive")
         }
         guard (0 ..< vocabSize).contains(maskTokenId), (0 ..< vocabSize).contains(stateEndTokenId) else {
             throw .modelConfigurationInvalid(path: path, reason: "mask_token_id and state_end_token_id must lie within vocab_size")
@@ -231,8 +237,29 @@ extension NemotronDecisionConfig {
         if let bosTokenId, !(0 ..< vocabSize).contains(bosTokenId) {
             throw .modelConfigurationInvalid(path: path, reason: "bos_token_id must lie within vocab_size")
         }
-        if let factor = ropeParameters?.factor, (!factor.isFinite || factor <= 0) {
+        if let modelMaxLength, modelMaxLength <= 0 {
+            throw .modelConfigurationInvalid(path: path, reason: "model_max_length must be positive")
+        }
+        if let maxPositionEmbeddings, maxPositionEmbeddings <= 0 {
+            throw .modelConfigurationInvalid(path: path, reason: "max_position_embeddings must be positive")
+        }
+        guard (1 ... 2_097_152).contains(effectiveMaxLength) else {
+            throw .modelConfigurationInvalid(path: path, reason: "effective max length out of supported bounds")
+        }
+        try validateRopeParameters(path: path)
+    }
+
+    private func validateRopeParameters(path: String) throws(BasaltError) {
+        guard let rope = ropeParameters else { return }
+        if let factor = rope.factor, (!factor.isFinite || factor <= 0) {
             throw .modelConfigurationInvalid(path: path, reason: "rope_parameters.factor must be finite and positive")
+        }
+        if let orig = rope.originalMaxPositionEmbeddings, orig <= 0 {
+            throw .modelConfigurationInvalid(path: path, reason: "rope_parameters.original_max_position_embeddings must be positive")
+        }
+        let optionals = [rope.ropeTheta, rope.betaFast, rope.betaSlow, rope.mscale, rope.mscaleAllDim, rope.attentionFactor, rope.llama4ScalingBeta]
+        if optionals.contains(where: { $0.map { !$0.isFinite } ?? false }) {
+            throw .modelConfigurationInvalid(path: path, reason: "rope_parameters numeric fields must be finite")
         }
     }
 }
@@ -294,10 +321,10 @@ public struct NemotronDecisionManifest: Codable, Sendable, Equatable {
             }
         }
         labels = parsedLabels
-        temperatures = Self.decodeTemperatures(from: container)
-        layout = (try? container.decodeIfPresent(NemotronAttentionLayout.self, forKey: .decisionAttentionLayout))
-            ?? (try? container.decodeIfPresent(NemotronAttentionLayout.self, forKey: .layout))
-            ?? .stateSeesOwnQuestion
+        temperatures = try Self.decodeTemperatures(from: container)
+        let explicitLayout = try container.decodeIfPresent(NemotronAttentionLayout.self, forKey: .decisionAttentionLayout)
+        let fallbackLayout = try container.decodeIfPresent(NemotronAttentionLayout.self, forKey: .layout)
+        layout = explicitLayout ?? fallbackLayout ?? .stateSeesOwnQuestion
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -327,15 +354,14 @@ public struct NemotronDecisionManifest: Codable, Sendable, Equatable {
 
     public static func load(from directory: URL) throws(BasaltError) -> NemotronDecisionManifest {
         let fileURL = directory.appending(component: fileName)
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+        var st = stat()
+        guard Darwin.lstat(fileURL.path, &st) == 0 else {
+            guard errno == ENOENT else {
+                throw .modelConfigurationInvalid(path: fileURL.path, reason: "could not inspect decision.json: errno \(errno)")
+            }
             return NemotronDecisionManifest()
         }
-        let data: Data
-        do {
-            data = try Data(contentsOf: fileURL)
-        } catch {
-            throw .modelConfigurationInvalid(path: fileURL.path, reason: "could not read decision.json: \(error.localizedDescription)")
-        }
+        let data = try HubPathContainment.readContainedFile(fileURL, under: directory)
         return try decode(from: data, path: fileURL.path)
     }
 
@@ -350,21 +376,29 @@ public struct NemotronDecisionManifest: Codable, Sendable, Equatable {
         return manifest
     }
 
-    private static func decodeTemperatures(from container: KeyedDecodingContainer<CodingKeys>) -> [SystemOneKind: Double] {
-        if let map = (try? container.decodeIfPresent([String: Double].self, forKey: .temperature))
-            ?? (try? container.decodeIfPresent([String: Double].self, forKey: .temperatures)) {
-            var result: [SystemOneKind: Double] = [:]
-            for (key, value) in map {
-                if let kind = SystemOneKind(rawValue: key.lowercased()) {
-                    result[kind] = value
-                }
+    private static func decodeTemperatures(from container: KeyedDecodingContainer<CodingKeys>) throws -> [SystemOneKind: Double] {
+        let hasTemp = container.contains(.temperature) && !((try? container.decodeNil(forKey: .temperature)) ?? false)
+        let hasTemps = container.contains(.temperatures) && !((try? container.decodeNil(forKey: .temperatures)) ?? false)
+        if hasTemp {
+            if let scalar = try? container.decode(Double.self, forKey: .temperature) {
+                return Dictionary(uniqueKeysWithValues: SystemOneKind.allCases.map { ($0, scalar) })
             }
-            return result
+            return try mapTemperatures(container.decode([String: Double].self, forKey: .temperature))
         }
-        if let scalar = try? container.decodeIfPresent(Double.self, forKey: .temperature) {
-            return Dictionary(uniqueKeysWithValues: SystemOneKind.allCases.map { ($0, scalar) })
+        if hasTemps {
+            return try mapTemperatures(container.decode([String: Double].self, forKey: .temperatures))
         }
         return [:]
+    }
+
+    private static func mapTemperatures(_ map: [String: Double]) -> [SystemOneKind: Double] {
+        var result: [SystemOneKind: Double] = [:]
+        for (key, value) in map {
+            if let kind = SystemOneKind(rawValue: key.lowercased()) {
+                result[kind] = value
+            }
+        }
+        return result
     }
 }
 

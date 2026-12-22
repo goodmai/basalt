@@ -596,6 +596,15 @@ def quantize_pv_macaq_2d_np(
         q_final, s_final, b_final, pre_final, recon_final = q_init, s_init_bf16, b_init_bf16, pre_init, recon_init
 
     sqnr_after = sqnr_db_np(w_f32, recon_final)
+    if bits == 8 and np.all(np.isfinite(s_final) & (s_final > 0) & np.isfinite(b_final)):
+        target = g_target if pre_final is pre_cur else g_rot
+        codes = np.rint((target - b_final[..., None]) / s_final[..., None])
+        snapped = np.clip(codes, 0, q_max).astype(np.uint8).reshape(rows, cols)
+        rot = dequantize_affine_np(snapped, s_final, b_final, group_size)
+        recon = wht_blocks_np(rot, hadamard_block) * pre_final[None, :]
+        score = sqnr_db_np(w_f32, recon)
+        if score > sqnr_after:
+            q_final, recon_final, sqnr_after = snapped, recon, score
     return {
         "weight_q": q_final,
         "scales": s_final,
@@ -712,6 +721,17 @@ def quantize_pv_macaq_2d_py(
         q_f, s_f, b_f, pre_f, recon_f = q_init, s_bf16, b_bf16, pre_init, recon_init
 
     sqnr_after = sqnr_db_py(w_flat, recon_f)
+    if bits == 8 and all(math.isfinite(s) and s > 0 and math.isfinite(b) for s, b in zip(s_f, b_f)):
+        target = w_rot2 if pre_f is pre_cand else w_rot
+        snapped = [
+            min(q_max, max(0, round((v - b_f[i // group_size]) / s_f[i // group_size])))
+            for i, v in enumerate(target)
+        ]
+        rot = wht_blocks_py(_deq(snapped, s_f, b_f), rows, cols, hadamard_block)
+        recon = [v * pre_f[i % cols] for i, v in enumerate(rot)]
+        score = sqnr_db_py(w_flat, recon)
+        if score > sqnr_after:
+            q_f, recon_f, sqnr_after = snapped, recon, score
     return {
         "weight": RawTensor((rows, (cols * bits) // 32), "U32", pack_uint32_bits_py(q_f, rows, cols, bits)),
         "scales": RawTensor((rows, groups), "BF16", f32_to_bf16_bytes_py(s_f)),

@@ -74,7 +74,8 @@ struct NemotronCascade3Tests {
         eval(model)
         var raw = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
         for (src, dst) in [("up_proj", "fc1"), ("down_proj", "fc2")] {
-            let stacked = try #require(raw.removeValue(forKey: "backbone.layers.0.mixer.switch_mlp.\(dst).weight"))
+            let removed = raw.removeValue(forKey: "backbone.layers.0.mixer.switch_mlp.\(dst).weight")
+            let stacked = try #require(removed)
             #expect(stacked.dim(0) == 128)
             for idx in 0 ..< 128 {
                 raw["backbone.layers.0.mixer.experts.\(idx).\(src).weight"] = stacked[idx]
@@ -119,7 +120,7 @@ struct NemotronCascade3Tests {
             )
             eval(verifyOut.logits)
             #expect(verifyOut.logits.shape == [1, verifyTokens.count, 256])
-            #expect(specCache.allSatisfy(\.isTrimmable))
+            #expect(specCache.allSatisfy { $0.isTrimmable })
             #expect(trimPromptCache(specCache, numTokens: rejected) == rejected)
 
             let refCache = try model.newCache(parameters: nil)

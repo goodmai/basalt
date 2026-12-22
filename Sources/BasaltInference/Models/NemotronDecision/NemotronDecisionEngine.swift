@@ -22,12 +22,7 @@ public actor NemotronDecisionEngine: DecisionEngine {
     public init(directory: URL, layout: NemotronAttentionLayout? = nil) async throws(BasaltError) {
         let resolvedDir = directory.resolvingSymlinksInPath()
         let configURL = resolvedDir.appending(component: "config.json")
-        let configData: Data
-        do {
-            configData = try Data(contentsOf: configURL)
-        } catch {
-            throw .modelConfigurationInvalid(path: configURL.path, reason: "could not read config.json: \(error.localizedDescription)")
-        }
+        let configData = try HubPathContainment.readContainedFile(configURL, under: resolvedDir)
         let loadedConfig = try NemotronDecisionConfig.decode(from: configData, path: configURL.path)
         let loadedManifest = try NemotronDecisionManifest.load(from: resolvedDir)
         let loadedTokenizer: any MLXLMCommon.Tokenizer
@@ -38,10 +33,10 @@ public actor NemotronDecisionEngine: DecisionEngine {
         }
         let net = NemotronDecisionModel(loadedConfig)
         let loaded = try Self.loadSafetensors(in: resolvedDir)
-        let quantized = try Self.installQuantizationIfPresent(in: resolvedDir, model: net, shards: loaded.shards)
         let sanitized = net.sanitize(weights: loaded.weights)
+        try Self.installAndValidateQuantization(in: resolvedDir, configData: configData, model: net, weights: sanitized)
         do {
-            try net.update(parameters: ModuleParameters.unflattened(sanitized), verify: quantized ? .noUnusedKeys : .all)
+            try net.update(parameters: ModuleParameters.unflattened(sanitized), verify: .all)
         } catch {
             throw .weightsCorrupted(path: resolvedDir.path, reason: "failed to load Nemotron Decision weights: \(error.localizedDescription)")
         }
@@ -135,14 +130,6 @@ public actor NemotronDecisionEngine: DecisionEngine {
 }
 
 extension NemotronDecisionEngine {
-    private struct SafetensorsIndex: Decodable {
-        let weightMap: [String: String]
-
-        enum CodingKeys: String, CodingKey {
-            case weightMap = "weight_map"
-        }
-    }
-
     private func evaluateReadouts(
         model: NemotronDecisionModel,
         packed: NemotronPackedSequence,
@@ -185,6 +172,7 @@ extension NemotronDecisionEngine {
             )
         }
         var resolved: [Int] = []
+        var seen: Set<Int> = []
         resolved.reserveCapacity(optionCount)
         for entry in labels.prefix(optionCount) {
             let tokenID: Int
@@ -205,78 +193,11 @@ extension NemotronDecisionEngine {
             guard (0 ..< vocabSize).contains(tokenID) else {
                 throw .modelConfigurationInvalid(path: modelID, reason: "decision.json token ID \(tokenID) lies outside 0 ..< \(vocabSize)")
             }
+            guard seen.insert(tokenID).inserted else {
+                throw .modelConfigurationInvalid(path: modelID, reason: "decision.json contains duplicate label token ID \(tokenID) for \(question.type.rawValue)")
+            }
             resolved.append(tokenID)
         }
         return resolved
-    }
-
-    static func loadSafetensors(in directory: URL) throws(BasaltError) -> (shards: [URL], weights: [String: MLXArray]) {
-        let indexURL = directory.appending(component: "model.safetensors.index.json")
-        let shards: [URL]
-        if let data = try? Data(contentsOf: indexURL),
-           let index = try? JSONDecoder().decode(SafetensorsIndex.self, from: data),
-           !index.weightMap.isEmpty {
-            shards = Set(index.weightMap.values).sorted().map { directory.appending(component: $0) }
-        } else {
-            shards = UniversalBrainBaseLoader.safetensorsFiles(in: directory)
-        }
-        guard !shards.isEmpty else {
-            throw .weightsCorrupted(path: directory.path, reason: "no .safetensors shards found for Nemotron Decision")
-        }
-        var weights: [String: MLXArray] = [:]
-        for shard in shards {
-            do {
-                let loaded = try MLX.loadArrays(url: shard)
-                for (key, value) in loaded { weights[key] = value }
-            } catch {
-                throw .weightsCorrupted(path: shard.path, reason: "failed to load shard: \(error.localizedDescription)")
-            }
-        }
-        return (shards, weights)
-    }
-
-    static func installQuantizationIfPresent(
-        in directory: URL,
-        model: NemotronDecisionModel,
-        shards: [URL]
-    ) throws(BasaltError) -> Bool {
-        if let manifest = try MACaQNativeLoader.manifest(in: directory) {
-            try MACaQNativeLoader.install(manifest.modules, in: model)
-            return true
-        }
-        let cfgURL = directory.appending(component: "config.json")
-        guard let data = try? Data(contentsOf: cfgURL),
-              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              json["quantization"] != nil || json["quantization_config"] != nil,
-              let base = try? JSONDecoder.json5().decode(BaseConfiguration.self, from: data),
-              let perLayer = base.perLayerQuantization else {
-            return false
-        }
-        let (scaleKeys, globalScaleKeys) = collectQuantKeys(from: shards)
-        try MACaQNativeLoader.installUntouchedQuantized(
-            perLayer: perLayer,
-            scaleKeys: scaleKeys,
-            globalScaleKeys: globalScaleKeys,
-            in: model
-        )
-        return true
-    }
-
-    private static func collectQuantKeys(from shards: [URL]) -> (scales: Set<String>, globalScales: Set<String>) {
-        var scaleKeys: Set<String> = []
-        var globalScaleKeys: Set<String> = []
-        for shard in shards {
-            let resolved = shard.resolvingSymlinksInPath()
-            let size = (try? FileManager.default.attributesOfItem(atPath: resolved.path)[.size] as? Int64) ?? 0
-            guard case .success(let header) = ModelInspector.readSafetensors(at: resolved, fileSize: size) else { continue }
-            for key in header.tensors.keys {
-                if key.hasSuffix(".scales") {
-                    scaleKeys.insert(key)
-                } else if key.hasSuffix(".global_scale") {
-                    globalScaleKeys.insert(key)
-                }
-            }
-        }
-        return (scaleKeys, globalScaleKeys)
     }
 }
