@@ -393,12 +393,25 @@ enum DFlash2PackAttachResult {
 }
 
 extension DFlash2PackLoader {
+    private enum PackURLResolution {
+        case resolved(URL)
+        case explicitMissing(String)
+        case none
+    }
+
     static func resolveAndLoadPackDrafter(
         spec: EngineConfiguration,
         target: any LanguageModel,
         logger: BasaltLogger
     ) -> DFlash2PackAttachResult {
-        guard let packURL = resolvedDFlashPackURL(spec: spec) else {
+        let packURL: URL
+        switch resolvedDFlashPackURL(spec: spec) {
+        case .resolved(let url):
+            packURL = url
+        case .explicitMissing(let raw):
+            logger.warn("--dflash-pack: '\(raw)' not found on disk or in local Hugging Face cache; refusing default pack fallback")
+            return .stop
+        case .none:
             return .fallback
         }
         do {
@@ -429,19 +442,24 @@ extension DFlash2PackLoader {
         }
     }
 
-    private static func resolvedDFlashPackURL(spec: EngineConfiguration) -> URL? {
-        if let raw = spec.dflashPackPath, !raw.isEmpty {
-            let expanded = (raw as NSString).expandingTildeInPath
+    private static func resolvedDFlashPackURL(spec: EngineConfiguration) -> PackURLResolution {
+        if let raw = spec.dflashPackPath {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                return .explicitMissing(raw)
+            }
+            let expanded = (trimmed as NSString).expandingTildeInPath
             if FileManager.default.fileExists(atPath: expanded) {
-                return URL(fileURLWithPath: expanded)
+                return .resolved(URL(fileURLWithPath: expanded))
             }
-            if let cachedRepo = resolveCachedHFRepo(raw) {
-                return cachedRepo
+            if let cachedRepo = resolveCachedHFRepo(trimmed) {
+                return .resolved(cachedRepo)
             }
+            return .explicitMissing(raw)
         }
-        guard spec.dflash else { return nil }
+        guard spec.dflash else { return .none }
         let cached = defaultCachePackURL()
-        return FileManager.default.fileExists(atPath: cached.path) ? cached : nil
+        return FileManager.default.fileExists(atPath: cached.path) ? .resolved(cached) : .none
     }
 
     static func resolveCachedHFRepo(_ repoID: String, cacheRoot: URL = ModelCache.root) -> URL? {

@@ -1,3 +1,4 @@
+import BasaltCore
 import Foundation
 import MLX
 import MLXLMCommon
@@ -366,5 +367,31 @@ extension DFlashMACaQTests {
             into: &weights
         )
         return weights
+    }
+}
+
+extension DFlashMACaQTests {
+    @Test("Explicit empty, missing, or uncached --dflash-pack returns .stop without falling back to default pack")
+    func explicitMissingDFlashPackStopsWithoutDefaultFallback() throws {
+        let target = try TinyModel.make(.qwen35)
+        let logger = BasaltLogger(module: "DFlashMACaQTests")
+        for badPack in ["", "   ", "/nonexistent/basalt-dflash-missing", "goodmai/nonexistent-dflash2-pack-test"] {
+            var spec = EngineConfiguration.standard
+            spec.dflash = true
+            spec.dflashPackPath = badPack
+            let result = DFlash2PackLoader.resolveAndLoadPackDrafter(spec: spec, target: target, logger: logger)
+            guard case .stop = result else {
+                Issue.record("Expected .stop for explicit missing --dflash-pack '\(badPack)'")
+                return
+            }
+        }
+        var disabledSpec = EngineConfiguration.standard
+        disabledSpec.dflash = false
+        disabledSpec.dflashPackPath = nil
+        let disabledResult = DFlash2PackLoader.resolveAndLoadPackDrafter(spec: disabledSpec, target: target, logger: logger)
+        guard case .fallback = disabledResult else {
+            Issue.record("Expected .fallback when dflash is disabled and no pack is specified")
+            return
+        }
     }
 }
