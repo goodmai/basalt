@@ -110,20 +110,22 @@ struct FeatureMatrixTests {
     }
 
     @Test("A plain first turn, a cached first turn and a second turn reusing it decode the same greedy text with the feature on; the feature reports itself on exactly where it applies",
-          .timeLimit(.minutes(1)), arguments: families, Feature.allCases)
-    func featureLeavesGreedyOutputUnchanged(family: TinyModel.Family, feature: Feature) async throws {
+          .timeLimit(.minutes(5)), arguments: families)
+    func featureLeavesGreedyOutputUnchanged(family: TinyModel.Family) async throws {
         let plain = try await Self.run(family, nil).replies
-        let (engine, replies) = try await Self.run(family, feature)
-        #expect(replies.map(\.generatedText) == plain.map(\.generatedText))
-        let applies = feature.applies(to: family)
-        let reported = await feature.reportsOn(engine, replies)
-        if feature == .lookup {
-            #expect(applies || !reported, "lookup drafted on \(family), which it must decode plainly")
-        } else {
-            #expect(reported == applies, "\(feature) on \(family) reported \(reported ? "on" : "off")")
-        }
-        if feature == .cacheBlend || feature == .kvSharedRow || feature == .mtp {
-            #expect(replies.map(\.cachedPromptTokens) == plain.map(\.cachedPromptTokens))
+        for feature in Feature.allCases {
+            let (engine, replies) = try await Self.run(family, feature)
+            #expect(replies.map(\.generatedText) == plain.map(\.generatedText), "\(feature) on \(family)")
+            let applies = feature.applies(to: family)
+            let reported = await feature.reportsOn(engine, replies)
+            if feature == .lookup {
+                #expect(applies || !reported, "lookup drafted on \(family), which it must decode plainly")
+            } else {
+                #expect(reported == applies, "\(feature) on \(family) reported \(reported ? "on" : "off")")
+            }
+            if feature == .cacheBlend || feature == .kvSharedRow || feature == .mtp {
+                #expect(replies.map(\.cachedPromptTokens) == plain.map(\.cachedPromptTokens), "\(feature) on \(family)")
+            }
         }
     }
 

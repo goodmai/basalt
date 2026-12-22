@@ -78,11 +78,14 @@ struct SpeculativeWidthParityTests {
         return (WidthTrace(tokens: tokens, rows: recorder?.rows ?? []), iterator.speculativeDecodingTelemetry)
     }
 
-    static func expectLookupParity(_ model: any LanguageModel, parameters: GenerateParameters, options: LookupOptions, label: String) throws {
+    static func expectLookupParity(
+        _ model: any LanguageModel, parameters: GenerateParameters, options: LookupOptions,
+        plains: [String: WidthTrace], label: String
+    ) throws {
         let width = try #require(options.maxDraftTokens)
         for prompt in WidthParity.prompts {
             let named = "\(label) \(prompt.name)"
-            let plain = try WidthParity.plain(model, prompt.tokens, parameters)
+            let plain = try #require(plains[prompt.name])
             let greedy = try lookup(model, prompt.tokens, parameters: parameters, options: options, recorder: nil)
             let recorded = try lookup(model, prompt.tokens, parameters: parameters, options: options, recorder: GreedyMarginRecorder())
             expectTokenSequence(greedy.trace.tokens, plain.tokens)
@@ -95,28 +98,42 @@ struct SpeculativeWidthParityTests {
         }
     }
 
+    static func baselineTraces(_ model: any LanguageModel, parameters: GenerateParameters) throws -> [String: WidthTrace] {
+        var plains: [String: WidthTrace] = [:]
+        for prompt in WidthParity.prompts {
+            plains[prompt.name] = try WidthParity.plain(model, prompt.tokens, parameters)
+        }
+        return plains
+    }
+
     @Test("Prompt lookup, alone and with token recycling, capped at 1, 2, 4 and 8 draft tokens emits the plain greedy tokens on attention (Qwen3, sliding-window Gemma 4) and hybrid (Qwen3.5 GDN, LFM2 conv) fixtures, with every sampled logit row within tolerance",
-          arguments: [TinyModel.Family.qwen3, .gemma4, .qwen35, .lfm2], [1, 2, 4, 8])
-    func promptLookup(family: TinyModel.Family, width: Int) throws {
-        let model = try TinyModel.make(family)
+          arguments: [TinyModel.Family.qwen3, .gemma4, .qwen35, .lfm2])
+    func promptLookup(family: TinyModel.Family) throws {
         let parameters = GenerateParameters(maxTokens: WidthParity.maxTokens, temperature: 0)
-        for recycling in [false, true] {
-            try Self.expectLookupParity(
-                model, parameters: parameters,
-                options: LookupOptions(speculative: true, recycling: recycling, draftConditions: .nominal, maxDraftTokens: width),
-                label: "\(family) width \(width) recycling \(recycling)")
+        let plains = try Self.baselineTraces(try TinyModel.make(family), parameters: parameters)
+        for width in [1, 2, 4, 8] {
+            for recycling in [false, true] {
+                let model = try TinyModel.make(family)
+                try Self.expectLookupParity(
+                    model, parameters: parameters,
+                    options: LookupOptions(speculative: true, recycling: recycling, draftConditions: .nominal, maxDraftTokens: width),
+                    plains: plains, label: "\(family) width \(width) recycling \(recycling)")
+            }
         }
     }
 
     @Test("At --kv-bits 4 from the first token, prompt lookup capped at 1, 2, 4 and 8 draft tokens emits the plain quantized decoder's tokens on an attention and a hybrid fixture, with every sampled logit row within tolerance of the plain quantized decoder",
-          arguments: [false, true], [1, 2, 4, 8])
-    func quantizedKVLookup(hybrid: Bool, width: Int) throws {
-        let model = try PromptLookupQuantizedKVTests.model(hybrid: hybrid)
+          arguments: [false, true])
+    func quantizedKVLookup(hybrid: Bool) throws {
         let parameters = GenerateParameters(maxTokens: WidthParity.maxTokens, kvBits: 4, quantizedKVStart: 0, temperature: 0)
-        try Self.expectLookupParity(
-            model, parameters: parameters,
-            options: LookupOptions(speculative: true, kvQuantization: parameters, draftConditions: .nominal, maxDraftTokens: width),
-            label: "kv4 \(hybrid ? "hybrid" : "attention") width \(width)")
+        let plains = try Self.baselineTraces(try PromptLookupQuantizedKVTests.model(hybrid: hybrid), parameters: parameters)
+        for width in [1, 2, 4, 8] {
+            let model = try PromptLookupQuantizedKVTests.model(hybrid: hybrid)
+            try Self.expectLookupParity(
+                model, parameters: parameters,
+                options: LookupOptions(speculative: true, kvQuantization: parameters, draftConditions: .nominal, maxDraftTokens: width),
+                plains: plains, label: "kv4 \(hybrid ? "hybrid" : "attention") width \(width)")
+        }
     }
 
     static func mtp(
