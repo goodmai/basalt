@@ -68,7 +68,7 @@ package struct HybridCacheCheckpoint {
                 arrays.offset = offset
                 arrays.finalize()
                 if let nemotron = cache as? NemotronMambaCache {
-                    nemotron.resetCheckpoints(savingCurrent: true)
+                    nemotron.disarmRewind()
                 }
             case .qwen4GDN(let snapshot):
                 (cache as? Qwen4GDNCache)?.restoreDecodeSnapshot(snapshot)
