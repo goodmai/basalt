@@ -27,18 +27,37 @@ struct AdapterServingRealModelTests {
         return result
     }
 
-    static func trained(_ container: ModelContainer, includeB: Bool = true) async throws -> [String: URL] {
+    static func trained(
+        _ engine: MLXInferenceEngine, container: ModelContainer, includeB: Bool = true
+    ) async throws -> [String: URL] {
         if let paths = try supplied(environment, includeB: includeB) { return paths }
+        return try await trainFixtures(engine, container: container, includeB: includeB)
+    }
+
+    private static func trainFixtures(
+        _ engine: MLXInferenceEngine, container: ModelContainer, includeB: Bool
+    ) async throws -> [String: URL] {
         let blocks = await container.perform { ($0.model as? LoRAModel)?.loraLayers.count ?? 0 }
         var directories: [String: URL] = [:]
         for (name, seed) in [("a", UInt64(1)), ("b", UInt64(2))] {
             let directory = try TrainingScratch.make().appending(path: name)
-            var request = TrainRequest(tasks: .arithmetic(count: 16, seed: seed), gate: GateRequest(heldOut: ["x"]))
-            (request.layers, request.rank, request.iterations, request.learningRate) = (Array(max(0, blocks - 4) ..< blocks), 8, 30, 1e-4)
-            let pairs = TrainingTask.arithmetic(count: 16, seed: seed)
-            _ = try await container.performEvaluating(nonSendable: ()) { [request] context, _ in
-                try MLXInferenceEngine.trainAdapter(pairs, heldOut: Array(pairs.prefix(2)), request: request, directory: directory, context: context)
+            let rows = TrainingTask.arithmetic(count: 18, seed: seed).enumerated().map { index, pair in
+                SpecializerRecord(
+                    rowIndex: index, prompt: pair.prompt, target: pair.answer,
+                    label: "arithmetic", groupKey: "row-\(index)")
             }
+            var request = CorpusTrainRequest(corpus: CorpusSourceSpec(source: "local", maxRows: rows.count))
+            request.corpus.seed = seed
+            request.layers = Array(max(0, blocks - 4) ..< blocks)
+            request.rank = 8
+            request.method = .lora(rank: 8, scale: 10)
+            request.iterations = 30
+            request.batchSize = 4
+            request.learningRate = 1e-4
+            request.checkpointEvery = 0
+            request.output = directory.path
+            _ = try await engine.trainPreSplitSpecializer(
+                request, train: Array(rows.prefix(16)), validation: Array(rows.suffix(2)), systemPromptOverride: nil)
             directories[name] = directory
             if !includeB { break }
         }
@@ -100,12 +119,23 @@ extension AdapterServingRealModelTests {
 }
 
 extension AdapterServingRealModelTests {
-    static func measure(
-        _ orchestrator: some ModelOrchestrating, adapter: String?, arm: String, log: ModelRunLog
-    ) async throws -> (median: Double, promptTokens: Int) {
+    static func fixedWorkload(_ container: ModelContainer) async throws -> GenerationRequest {
+        let stops = await container.perform { MLXInferenceEngine.stopTokenIds($0).sorted() }
+        let entries = try stops.map { token in
+            LogitBiasEntry(tokenId: try #require(Int32(exactly: token)), bias: Float(ValidatedLogitBias.minBias))
+        }
+        try #require(!entries.isEmpty)
         let workload = "List each integer from 1 through 2000, one per line, in ascending order. Do not abbreviate the list."
-        let count = 256
-        let request = greedy(workload, key: nil, maxTokens: count).withAdapter(adapter)
+        var request = greedy(workload, key: nil, maxTokens: 256)
+        request.logitBias = ValidatedLogitBias(entries: entries)
+        return request
+    }
+
+    static func measure(
+        _ orchestrator: some ModelOrchestrating, workload: GenerationRequest, adapter: String?, arm: String, log: ModelRunLog
+    ) async throws -> (median: Double, promptTokens: Int) {
+        let count = try #require(workload.maxTokens)
+        let request = workload.withAdapter(adapter)
         var promptTokens = 0
         var rates: [Double] = []
         for iteration in 0...3 {
@@ -134,7 +164,7 @@ extension AdapterServingRealModelTests {
         return sorted[min(sorted.count - 1, Int(Double(sorted.count) * share))]
     }
 
-    @Test("Exact A, B and base before and after 50 switches, 256-token unfused decode ≥ 0.9× fused",
+    @Test("Exact A, B and base before and after 50 switches, fixed 256-token unfused decode ≥ 0.9× fused",
           .enabled(if: modelPath != nil, "set BASALT_E2E=1 and BASALT_E2E_LORA_MODEL_PATH"))
     func servesAdapters() async throws {
         try await runServing(controlOnly: false)
@@ -155,7 +185,7 @@ extension AdapterServingRealModelTests {
         defer { await withTaskCancellationShield { await engine.unload() } }
         try await log.step("load") { try await engine.load(modelPath: path) }
         let container = try #require(await engine.container)
-        let directories = try await Self.trained(container)
+        let directories = try await Self.trained(engine, container: container)
         let orchestrator = ModelOrchestratorActor(engine: engine, telemetry: TelemetryTracker())
         let base = try await Self.replay(orchestrator, container, nil)
         let before = Memory.activeMemory
@@ -180,8 +210,10 @@ extension AdapterServingRealModelTests {
         }
         try await Self.checkResponses(orchestrator, container, [("a", firstA), ("b", firstB), (nil, base), ("a", firstA)])
         log.record("replay", "base, A and B verified after \(Self.switches) switches")
-        let unfused = try await Self.measure(orchestrator, adapter: "a", arm: "unfused", log: log)
-        let plain = try await Self.measure(orchestrator, adapter: nil, arm: "base", log: log)
+        let workload = try await Self.fixedWorkload(container)
+        log.record("decode", "fixed 256 tokens, no cache, stop-token bias -100 in every arm")
+        let unfused = try await Self.measure(orchestrator, workload: workload, adapter: "a", arm: "unfused", log: log)
+        let plain = try await Self.measure(orchestrator, workload: workload, adapter: nil, arm: "base", log: log)
         try #require(await engine.activeAdapter == nil)
         if controlOnly {
             try #require(unfused.promptTokens == plain.promptTokens)
@@ -195,7 +227,7 @@ extension AdapterServingRealModelTests {
             eval(context.model)
             Memory.clearCache()
         }
-        let fused = try await Self.measure(orchestrator, adapter: nil, arm: "fused", log: log)
+        let fused = try await Self.measure(orchestrator, workload: workload, adapter: nil, arm: "fused", log: log)
         try #require(unfused.promptTokens == plain.promptTokens && plain.promptTokens == fused.promptTokens)
         let ratio = unfused.median / fused.median
         log.record(
@@ -225,6 +257,40 @@ extension AdapterServingRealModelTests {
 }
 
 extension AdapterServingRealModelTests {
+    @Test("The adapter pair is distinct and the isolated forward arm trains the same A")
+    func reproduciblePair() async throws {
+        let engine = try await TinyModel.engine(.qwen3)
+        let container = try #require(await engine.container)
+        let pair = try await Self.trainFixtures(engine, container: container, includeB: true)
+        let single = try await Self.trainFixtures(engine, container: container, includeB: false)
+        func digest(_ directories: [String: URL], name: String) throws -> String {
+            let directory = try #require(directories[name])
+            let tensors = try MLX.loadArrays(url: directory.appending(component: "adapters.safetensors"))
+            try #require(!tensors.isEmpty)
+            return AdapterContentDigest.tensorDictionarySHA256(tensors)
+        }
+        let a = try digest(pair, name: "a")
+        #expect(try digest(pair, name: "b") != a)
+        #expect(try digest(single, name: "a") == a)
+        #expect(single["b"] == nil)
+    }
+
+    @Test("The timed request masks only stop IDs and leaves ordinary replay requests alone")
+    func fixedBudget() async throws {
+        var config = ModelConfiguration(id: "tiny")
+        config.eosTokenIds = [71, 23]
+        let container = ModelContainer(context: ModelContext(
+            configuration: config, model: try TinyModel.make(.qwen3),
+            processor: ByteInputProcessor(), tokenizer: ByteTokenizer()))
+        let request = try await Self.fixedWorkload(container)
+        let bias = try #require(request.logitBias)
+        #expect(bias.entries.map(\.tokenId) == [23, 71])
+        #expect(bias.entries.allSatisfy { $0.bias == -100 })
+        #expect(request.maxTokens == 256 && request.cacheKey == nil)
+        #expect(request.withAdapter("a").logitBias == bias)
+        #expect(greedy(Self.prompt, key: nil, maxTokens: 48).logitBias == nil)
+    }
+
     @Test("An explicit adapter never silently falls back to training")
     func suppliedDirectories() throws {
         let a = "BASALT_E2E_LORA_ADAPTER_A"

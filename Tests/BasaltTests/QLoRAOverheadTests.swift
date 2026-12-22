@@ -38,7 +38,7 @@ struct QLoRAOverheadTests {
         let container = try #require(await engine.container)
         let supported = await container.perform { $0.model is Qwen3Model || $0.model is LFM2Model }
         try #require(supported && Device.defaultDevice() == .gpu)
-        let directories = try await log.step("adapters") { try await AdapterServingRealModelTests.trained(container, includeB: false) }
+        let directories = try await log.step("adapters") { try await AdapterServingRealModelTests.trained(engine, container: container, includeB: false) }
         let directory = try #require(directories["a"])
         try await log.step("paired") {
             try await container.performEvaluating(nonSendable: ()) { context, _ in
