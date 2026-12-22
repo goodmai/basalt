@@ -144,6 +144,16 @@ struct BasaltMacApp: App {
         Window("Distillation & Compose", id: "distill-studio") {
             engineWindow(requiring: .studio) { DistillationAndComposeStudioView(store: $0.studioStores.composeBuilder, model: $0) }
         }
+        Window("Distillation Runs", id: "distill-runs") {
+            engineWindow(requiring: .studio) { model in
+                DistillationRunsWindowContent(model: model)
+            }
+        }
+        Window("Corpus Mix Selector", id: "corpus-selector") {
+            engineWindow(requiring: .studio) { model in
+                CorpusSelectorWindowContent(model: model)
+            }
+        }
         Window("Pro Workstation", id: "pro-workstation") {
             engineWindow(requiring: .rawCompose) { ProWorkstationView(store: $0.studioStores.proWorkstation, model: $0) }
         }

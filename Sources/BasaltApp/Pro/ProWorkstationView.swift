@@ -109,6 +109,10 @@ public struct ProWorkstationView: View {
         switch store.state.selectedSection {
         case .weightSurgery:
             WeightSurgerySectionView(store: store)
+        case .observability:
+            SessionEndpointLoader(model: model) { endpoint in
+                ProObservabilityPanelHost(endpoint: endpoint)
+            }
         case .rawCompose:
             if let model, model.studioStores.proWorkstation === store {
                 ComposeYAMLPanel(store: model.studioStores.composeBuilder, model: model, workstation: true)
@@ -116,7 +120,16 @@ public struct ProWorkstationView: View {
                 Text("Engine is not connected")
             }
         case .auditCenter:
-            AuditCenterSectionView(store: store, model: model)
+            VStack(alignment: .leading, spacing: 14) {
+                AuditCenterSectionView(store: store, model: model)
+                Divider()
+                SessionEndpointLoader(model: model) { endpoint in
+                    AuditCenterEndpointHost(
+                        endpoint: endpoint,
+                        modelID: model?.model ?? ""
+                    )
+                }
+            }
         }
     }
 }

@@ -168,21 +168,7 @@ extension ServeCommand {
         }
         try await withThrowingTaskGroup(of: Bool.self) { group in
             if launch.startREST {
-                let restServer = RESTServer(
-                    orchestrator: orchestrator,
-                    config: launch.config,
-                    embeddings: launch.embeddings,
-                    shutdownDeadline: launch.shutdownDeadline,
-                    handleSignals: launch.handleSignals
-                ).withDecisions(launch.decisions).withPipeline(launch.pipeline).withPipelines(launch.pipelines, compose: launch.compose)
-                    .withComposeBlockAccess(composeBlockAccess)
-                    .withSpeechSynthesizer(launch.speechSynthesizer)
-                    .withDuplexSpeech(launch.duplexSpeech)
-                    .withImageSynthesizer(launch.imageSynthesizer)
-                    .withVideoSynthesizer(launch.videoSynthesizer)
-                    .withModelHub(.live(converter: UniversalModelConverter(), composer: UniversalAdapterComposer()))
-                    .withResearchTools(launch.researchTools, filter: launch.toolFilter)
-                    .withReadyHandler(launch.readyHandler)
+                let restServer = Self.makeRESTServer(launch, orchestrator: orchestrator)
                 group.addTask { try await restServer.run(); return true }
             }
             if let mcpServer = launch.mcpServer {
@@ -211,5 +197,61 @@ extension ServeCommand {
             while let ends = try await group.next(), !ends {}
             group.cancelAll()
         }
+    }
+
+    static func makeRESTServer(_ launch: ServerLaunch, orchestrator: any ModelOrchestrating) -> RESTServer {
+        let baseServer = RESTServer(
+            orchestrator: orchestrator,
+            config: launch.config,
+            embeddings: launch.embeddings,
+            shutdownDeadline: launch.shutdownDeadline,
+            handleSignals: launch.handleSignals
+        )
+        let wave21 = makeWave21Services(
+            orchestrator: orchestrator,
+            launch: launch,
+            serverSessionID: baseServer.serverSessionID
+        )
+        return baseServer
+            .withDecisions(launch.decisions).withPipeline(launch.pipeline).withPipelines(launch.pipelines, compose: launch.compose)
+            .withComposeBlockAccess(composeBlockAccess)
+            .withSpeechSynthesizer(launch.speechSynthesizer)
+            .withDuplexSpeech(launch.duplexSpeech)
+            .withImageSynthesizer(launch.imageSynthesizer)
+            .withVideoSynthesizer(launch.videoSynthesizer)
+            .withModelHub(.live(converter: UniversalModelConverter(), composer: UniversalAdapterComposer()))
+            .withWave21Services(wave21)
+            .withResearchTools(launch.researchTools, filter: launch.toolFilter)
+            .withReadyHandler(launch.readyHandler)
+    }
+
+    static func makeWave21Services(
+        orchestrator: any ModelOrchestrating,
+        launch: ServerLaunch,
+        serverSessionID: String = UUID().uuidString
+    ) -> Wave21Services {
+        let masterDigest = RESTServer.canonicalMasterDigest(for: launch.config.apiKey)
+        let principalRegistry = RESTServer.makeMasterPrincipalRegistry(
+            apiKey: launch.config.apiKey,
+            serverSessionID: serverSessionID
+        )
+        let observability = LiveProObservabilityHost(
+            orchestrator: orchestrator,
+            researchTools: launch.researchTools,
+            masterKeyDigest: masterDigest,
+            principalRegistry: principalRegistry
+        )
+        let corpus = LiveCorpusExecutionHost(
+            localRoot: FileManager.default.homeDirectoryForCurrentUser.appending(component: ".basalt/corpora")
+        )
+        var services = Wave21Services(
+            proObservabilityHost: observability,
+            auditHost: OfflineAuditExecutionHost(),
+            distillationHost: UnavailableDistillationRunHost(),
+            labsCampaignHost: UnavailableLabsCampaignHost(),
+            corpusHost: corpus
+        )
+        services.proPrincipalRegistry = principalRegistry
+        return services
     }
 }

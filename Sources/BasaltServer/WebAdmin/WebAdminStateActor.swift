@@ -1,3 +1,4 @@
+import BasaltCore
 import Foundation
 
 public actor WebAdminStateActor {
@@ -36,6 +37,8 @@ public actor WebAdminStateActor {
     private var benchmarkCounter: UInt64 = 0
     nonisolated let benchmarkSession: String
     nonisolated let studioJobs: StudioJobRegistry
+    nonisolated let auditJobs = AuditJobRegistry()
+    nonisolated let studioRoot: URL
 
     public init(initialSettings: WebAdminSettings = WebAdminSettings()) {
         self.init(initialSettings: initialSettings, studioRoot: FileManager.default.homeDirectoryForCurrentUser.appending(component: ".basalt"))
@@ -44,8 +47,23 @@ public actor WebAdminStateActor {
     init(initialSettings: WebAdminSettings = WebAdminSettings(), studioRoot: URL) {
         let session = UUID().uuidString
         self.benchmarkSession = session
+        self.studioRoot = studioRoot
         self.studioJobs = StudioJobRegistry(sessionID: session, root: studioRoot)
         self.settings = initialSettings
+    }
+
+    nonisolated func distillationRuns(using host: any DistillationRunHost) -> DistillationRunRegistryActor {
+        let staging = studioRoot.appending(component: "distillation-staging")
+        let receipts = studioRoot.appending(component: "distillation-receipts")
+        return DistillationRunRegistryActor(
+            host: host,
+            stagingRoot: staging,
+            receiptStore: DistillationReceiptStore(directory: receipts)
+        )
+    }
+
+    nonisolated func labsCampaigns(using host: any LabsCampaignHost) -> LabsCampaignStateActor {
+        LabsCampaignStateActor(host: host)
     }
 
     public func currentSettings() -> SettingsSnapshot {

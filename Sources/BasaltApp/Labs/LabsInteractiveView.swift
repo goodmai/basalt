@@ -8,6 +8,8 @@ public struct LabsInteractiveView: View {
     let store: LabsQuestStore
     let onGraduate: @MainActor (LabsGraduationPayload) -> Void
     let model: AppModel?
+    @State private var showingCampaignBoards = false
+    @State private var journalVault = LabsCampaignJournalVault()
 
     public init(
         store: LabsQuestStore,
@@ -23,20 +25,32 @@ public struct LabsInteractiveView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 LabsHeaderView(store: store)
-                if let problemKey = store.state.problemKey {
-                    Label(LocalizedStringKey(problemKey), systemImage: "exclamationmark.triangle.fill")
-                        .font(.callout)
-                        .foregroundStyle(.red)
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .adaptiveGlass(.chromeRegular, in: .rect(cornerRadius: 12))
+                Picker("Labs Section", selection: $showingCampaignBoards) {
+                    Text("Quests").tag(false)
+                    Text("Campaign Boards & Arena").tag(true)
                 }
-                LabsCampaignRailView(store: store)
-                LabsQuestStepperView(store: store)
-                if let spec = store.state.selectedQuest {
-                    LabsActiveQuestCardView(store: store, spec: spec, model: model)
-                    if !spec.routingPreview.isEmpty {
-                        LabsRoutingRibbonView(samples: spec.routingPreview)
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                if showingCampaignBoards {
+                    SessionEndpointLoader(model: model) { endpoint in
+                        LabsCampaignEndpointHostView(endpoint: endpoint, model: model, journalVault: journalVault)
+                    }
+                } else {
+                    if let problemKey = store.state.problemKey {
+                        Label(LocalizedStringKey(problemKey), systemImage: "exclamationmark.triangle.fill")
+                            .font(.callout)
+                            .foregroundStyle(.red)
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .adaptiveGlass(.chromeRegular, in: .rect(cornerRadius: 12))
+                    }
+                    LabsCampaignRailView(store: store)
+                    LabsQuestStepperView(store: store)
+                    if let spec = store.state.selectedQuest {
+                        LabsActiveQuestCardView(store: store, spec: spec, model: model)
+                        if !spec.routingPreview.isEmpty {
+                            LabsRoutingRibbonView(samples: spec.routingPreview)
+                        }
                     }
                 }
             }
@@ -48,6 +62,20 @@ public struct LabsInteractiveView: View {
         .onChange(of: store.state.graduatedPayload) { _, payload in
             if let payload { onGraduate(payload) }
         }
+    }
+}
+
+private struct LabsCampaignEndpointHostView: View {
+    @State private var store: LabsCampaignBoardStore
+    let model: AppModel?
+
+    init(endpoint: EngineEndpoint, model: AppModel?, journalVault: LabsCampaignJournalVault) {
+        _store = State(initialValue: LabsCampaignBoardStore(client: LabsCampaignClient(endpoint: endpoint), journalVault: journalVault))
+        self.model = model
+    }
+
+    var body: some View {
+        LabsCampaignBoardView(store: store, model: model)
     }
 }
 

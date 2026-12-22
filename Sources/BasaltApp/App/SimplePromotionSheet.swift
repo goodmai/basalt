@@ -19,7 +19,7 @@ enum SimplePromotionSource {
     var preset: SimplePromotionTarget? {
         switch self {
         case .studio: nil
-        case .labs(let reward): .compose(name: reward.presetID, source: nil)
+        case .labs(let reward): .compose(name: reward.presetID, source: nil, requiredModelID: reward.modelID)
         case .compose(let name, let source): .compose(name: name, source: source)
         }
     }
@@ -156,7 +156,7 @@ struct SimplePromotionPanel: View {
     @ViewBuilder private func choices(_ state: SimpleSelectionState) -> some View {
         if let target = source.preset {
             Text("simple.activeOnly")
-            if case .compose(let name, _) = target, let name { Text(verbatim: name).font(.headline) }
+            if case .compose(let name, _, _) = target, let name { Text(verbatim: name).font(.headline) }
             Button("simple.previewPreset") { flow.preview(target) }
         } else {
             Button("simple.previewModel") { flow.preview(.model) }

@@ -84,6 +84,8 @@ struct WorkspaceControls: View {
             if mode.policy.allows(.studio) {
                 Button("Fine-Tuning Studio", systemImage: "slider.horizontal.3") { openWindow(id: "finetune-studio") }
                 Button("Distillation & Compose", systemImage: "point.3.connected.trianglepath.dotted") { openWindow(id: "distill-studio") }
+                Button("Distillation Runs", systemImage: "bolt.horizontal.circle") { openWindow(id: "distill-runs") }
+                Button("Corpus Mix Selector", systemImage: "books.vertical") { openWindow(id: "corpus-selector") }
             }
             if mode.policy.allows(.observatory) {
                 Button("Weight Observatory", systemImage: "waveform.path.ecg") { openWindow(id: "observatory") }

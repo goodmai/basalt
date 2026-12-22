@@ -4,7 +4,7 @@ import Foundation
 package enum SimplePromotionTarget: Sendable, Equatable {
     case model
     case adapter(String)
-    case compose(name: String?, source: String?)
+    case compose(name: String?, source: String?, requiredModelID: String? = nil)
 }
 
 package struct SimpleSelectionScope: Equatable, Sendable {
@@ -80,6 +80,10 @@ package struct SimpleSelectionClient: Sendable {
         var fields = ["action": "rollback", "version": state.version]
         if let target {
             let model = try await currentModel()
+            if case .compose(_, _, let requiredModelID?) = target,
+               !Self.satisfiesRequiredModel(model, requiredModelID: requiredModelID) {
+                throw SimpleSelectionProblem.unavailable
+            }
             let reference = try await reference(target, model: model)
             fields = [
                 "action": "preview", "version": state.version, "kind": reference.kind.rawValue,
@@ -126,10 +130,17 @@ package struct SimpleSelectionClient: Sendable {
         case .adapter(let name):
             guard Self.validAdapter(name) else { throw SimpleSelectionProblem.invalid }
             return (.adapter, name)
-        case .compose(let name, let source):
+        case .compose(let name, let source, let requiredModelID):
             let live: ComposeInfo = try await fetch(path: "v1/compose")
-            return (.compose, try live.simplePreset(for: model, named: name, source: source))
+            return (.compose, try live.simplePreset(for: model, named: name, source: source, requiredModelID: requiredModelID))
         }
+    }
+
+    static func satisfiesRequiredModel(_ model: String, requiredModelID: String) -> Bool {
+        let normalizedModel = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedRequired = requiredModelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !normalizedRequired.isEmpty && normalizedRequired != "local"
+            && normalizedModel != "local" && model == requiredModelID
     }
 
     package static func validAdapter(_ id: String) -> Bool {
@@ -173,12 +184,23 @@ package struct SimpleSelectionClient: Sendable {
 }
 
 extension ComposeInfo {
-    func simplePreset(for model: String, named expected: String?, source: String?) throws(SimpleSelectionProblem) -> String {
+    func simplePreset(
+        for model: String, named expected: String?, source: String?, requiredModelID: String? = nil
+    ) throws(SimpleSelectionProblem) -> String {
         guard !name.isEmpty, expected == nil || expected == name,
               pipelines.contains(ComposeSpec.defaultPipeline), models.count == 1, let live = models.first,
               !live.isCloud, !live.source.isEmpty, live.state == "ready", live.refusal == nil,
-              model == "local" || live.source == model,
-              source == nil || live.source == source else { throw .unavailable }
+              source == nil || live.source == source else {
+            throw .unavailable
+        }
+        if let requiredModelID {
+            guard SimpleSelectionClient.satisfiesRequiredModel(model, requiredModelID: requiredModelID),
+                  live.source == requiredModelID else {
+                throw .unavailable
+            }
+        } else if model != "local", live.source != model {
+            throw .unavailable
+        }
         return name
     }
 }

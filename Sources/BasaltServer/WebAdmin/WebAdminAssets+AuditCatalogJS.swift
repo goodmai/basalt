@@ -99,8 +99,11 @@ extension WebAdminAssets {
         !route.unavailable && commands[route.action] && (direct || route.action !== "benchReport"));
       node("flags").textContent = routes.map(flags).join("\n");
       const blocked = data.offlineProfile.filter(route => route.unavailable);
-      node("unavailable").textContent = [text("unavailable"),
-        ...blocked.map(route => text(route.action) + " · " + text(route.unavailable))].join("\n");
+      node("unavailable").textContent = [
+        text("unavailable"),
+        "local_offline_reconciler_unavailable",
+        ...blocked.map(route => text(route.action) + " · " + text(route.unavailable))
+      ].join("\n");
     }
 
     function render() {
