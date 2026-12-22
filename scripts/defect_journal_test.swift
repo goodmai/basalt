@@ -75,6 +75,9 @@ let repo = URL(fileURLWithPath: scriptPath).deletingLastPathComponent().deleting
 let skill = try Data(contentsOf: repo.appending(path: ".claude/skills/defect-journal/SKILL.md"))
 let mirror = try Data(contentsOf: repo.appending(path: ".agents/skills/defect-journal/SKILL.md"))
 let guide = String(decoding: skill, as: UTF8.self)
+let entry = try String(contentsOf: repo.appending(path: ".claude/skills/swiftcoder/SKILL.md"), encoding: .utf8)
+let ranges = entry.matches(of: #/DJ-1\.\.DJ-[0-9]+/#).map { String($0.output) }
+expect(!ranges.isEmpty && ranges.allSatisfy { $0 == "DJ-1..DJ-\(catalogIDs.count)" }, "entry skill lists the complete journal")
 let documentedIDs = guide.split(whereSeparator: \.isNewline).compactMap { line -> String? in
     guard line.hasPrefix("### `DJ-") else { return nil }
     return line.split(separator: "`").dropFirst().first.map(String.init)
@@ -120,22 +123,61 @@ let controls = [
     (1647, "DJ-14", "explicit environment", "UtilityOutputTests"),
     (1648, "DJ-1", "packed exclusions", "AdapterFreezeTests"),
     (1649, "DJ-15", "whole snapshot", "ConversationWriteTests"),
-    (1649, "DJ-4", "retry action", "ConversationSaveFeedbackTests"),
+    (1649, "DJ-4", "retry action and first message", "ConversationSaveFeedbackTests"),
     (1650, "DJ-1", "5-bit QAT", "QATGridParityTests"),
     (1651, "DJ-24", "per-expert scales", "QuantAlignedAdmissionTests"),
-    (1656, "DJ-13", "warm trace", "ModuleSwapTraceTests")
+    (1656, "DJ-13", "warm trace", "ModuleSwapTraceTests"),
+    (1663, "DJ-15", "integer zero and one", "ExactJSONNumberTests"),
+    (1669, "DJ-6", "reserve generation", "ElasticReserveTransitionTests"),
+    (1670, "DJ-24", "remaining cache budget", "MemoryBudgetBoundaryTests"),
+    (1678, "DJ-24", "paired game counts", "DraughtsH2H1358Tests"),
+    (1667, "DJ-4", "environment reader inventory", "OSSGovernanceGates1332Tests"),
+    (1597, "DJ-4", "bundled translations", "Wave17StudioVisualTests"),
+    (1597, "DJ-6", "acknowledged edits", "ProWorkstation1597Tests"),
+    (1612, "DJ-28", "session and account", "BenchmarkHistoryRouteTests"),
+    (1612, "DJ-29", "observed workload", "BasaltAppBenchmarkHistoryTests"),
+    (1668, "DJ-30", "VM samples", "FullRankMergeAndOverlayTests"),
+    (1668, "DJ-29", "completed training step", "FullRankBatchTelemetryTests"),
+    (1490, "DJ-27", "retained expert", "NemoChonkExpertStreamTests"),
+    (1490, "DJ-25", "ordered route", "NemoChonkModelTests"),
+    (1664, "DJ-29", "adapter throughput", "AdapterServingRealModelTests"),
+    (1665, "DJ-27", "replay telemetry", "ToolReplayEvidenceTests"),
+    (1665, "DJ-26", "requested model gate", "ClusteredHeadAdmissionTests"),
+    (1666, "DJ-29", "corpus license", "FrontierMathLeanCorpusSplitAndCLITests"),
+    (1358, "DJ-29", "paired openings", "DraughtsSPRTLadder1358Tests"),
+    (1367, "DJ-25", "expert fold", "SolverBTXUpcycling1367Tests"),
+    (1420, "DJ-25", "proposed write length", "HybridDynamicTreeSpecTests"),
+    (1421, "DJ-29", "visible tokens", "PHOTONSpeculativeStack1420Tests"),
+    (1658, "DJ-24", "expanded attention mask", "SpecializerCoreTests"),
+    (1658, "DJ-27", "tokenizer inputs", "SpecializerHardeningTests"),
+    (1658, "DJ-29", "held-out documents", "SpecializerCoreTests"),
+    (1597, "DJ-4", "free canvas positions", "ComposeCanvasLayoutTests"),
+    (1597, "DJ-23", "store effects", "DistillationAndComposeStudio1597Tests"),
+    (1670, "DJ-25", "rendered prefix", "PromptCacheRealModelParityTests"),
+    (1665, "DJ-27", "local run labels", "ToolReplayEvidenceTests"),
+    (1681, "DJ-6", "old in-flight render", "WaveH8AuditRegressionTests"),
+    (1681, "DJ-23", "buffered signals", "WaveH8AuditRegressionTests"),
+    (474, "DJ-23", "parallel snapshots", "AppVisualSnapshotTests"),
+    (698, "DJ-30", "training suffix", "PVContinuousUnfreezeTests"),
+    (1658, "DJ-6", "scoped lifetime", "SpecializerTinyModelE2ETests"),
+    (1658, "DJ-29", "seeded initialization", "CorpusAdapterSeedTests"),
+    (1592, "DJ-24", "nested head counts", "HNetLayoutAdmissionTests"),
+    (1618, "DJ-1", "learned codebooks", "ScultaMetalTests"),
+    (1618, "DJ-4", "relative model paths", "ScultaTests"),
+    (1619, "DJ-4", "attachment-only follow-up", "ScultaChatTests"),
+    (1619, "DJ-6", "camera key repeat", "ScultaPreviewTests")
 ]
 for (issue, ruleID, phrase, suite) in controls {
     let record = rulesDecoded.first { $0["id"] as? String == ruleID }
     let prevention = record?["prevention"] as? String
-    let staged = items.contains {
+    let staged = items.filter {
         $0["ruleId"] == ruleID && $0["stage"] == "code-review" && $0["prompt"]?.contains(phrase) == true
     }
     let documented = guide.split(whereSeparator: \.isNewline).contains {
         let fields = $0.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }
         return fields.count == 3 && fields[0] == ruleID && fields[1] == "#\(issue)" && fields[2].contains("`\(suite)`")
     }
-    expect(prevention?.contains(phrase) == true && staged && documented, "\(ruleID) review and suite for #\(issue)")
+    expect(prevention?.contains(phrase) == true && staged.count == 1 && documented, "\(ruleID) review and suite for #\(issue)")
 }
 
 for rule in rulesDecoded.suffix(7) {
