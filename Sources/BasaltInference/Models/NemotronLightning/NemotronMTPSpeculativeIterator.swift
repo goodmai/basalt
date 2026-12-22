@@ -56,7 +56,7 @@ package struct NemotronMTPSpeculativeIterator: TokenIteratorProtocol, MTPStatsCo
     let mainCache: [any KVCache]
     let mainCacheStorage: KVCacheStorage
     let sampler: any LogitSampler
-    let processor: LogitProcessor?
+    var processor: LogitProcessor?
     let blockSize: Int
     let temperature: Float
 
@@ -87,7 +87,7 @@ package struct NemotronMTPSpeculativeIterator: TokenIteratorProtocol, MTPStatsCo
         guard options.blockSize >= 2 else {
             throw NemotronMTPError.invalidBlockSize(options.blockSize)
         }
-        let effectiveBlockSize = min(
+        let effectiveBlockSize = Swift.min(
             options.blockSize,
             drafter.maximumBlockSize ?? options.blockSize,
             Self.maximumSafeBlockSize
@@ -119,13 +119,13 @@ package struct NemotronMTPSpeculativeIterator: TokenIteratorProtocol, MTPStatsCo
     }
 
     public mutating func discardGeneratedToken() {
-        emittedCount = max(0, emittedCount - 1)
+        emittedCount = Swift.max(0, emittedCount - 1)
         finalize()
     }
 
     package mutating func finalize() {
-        let consumed = min(pendingIndex, committedPendingTokenCount)
-        let lookahead = max(0, committedPendingTokenCount - consumed)
+        let consumed = Swift.min(pendingIndex, committedPendingTokenCount)
+        let lookahead = Swift.max(0, committedPendingTokenCount - consumed)
         if lookahead > 0 {
             _ = mainCacheStorage.rewindLastRound(lookahead)
         }
@@ -254,7 +254,7 @@ extension NemotronMTPSpeculativeIterator {
         drafterState = current
     }
 
-    private func sampleToken(from rawLogits: MLXArray) -> MLXArray {
+    private mutating func sampleToken(from rawLogits: MLXArray) -> MLXArray {
         let processed = processor?.process(logits: rawLogits) ?? rawLogits
         let token = sampler.sample(logits: processed)
         eval(token)
@@ -317,7 +317,7 @@ extension NemotronMTPSpeculativeIterator {
         guard let maxTokens else { return draftDepth }
         let remaining = maxTokens - tokenCount
         guard remaining > 0 else { return nil }
-        let budget = min(remaining - 1, draftDepth)
+        let budget = Swift.min(remaining - 1, draftDepth)
         guard budget > 0 else {
             NemotronLightningModel.disarmRewind(in: mainCache)
             if let token = passthroughStep() { pendingTokens.append(token) }
@@ -409,7 +409,7 @@ extension NemotronMTPSpeculativeIterator {
         if accepted < numDraft {
             draftDepth = 1
         } else if fullRounds >= 4 {
-            draftDepth = min(numDraft + 1, blockSize - 1)
+            draftDepth = Swift.min(numDraft + 1, blockSize - 1)
             fullRounds = 0
         }
         y = .init(tokens: finalToken)
