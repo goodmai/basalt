@@ -1222,5 +1222,5 @@
 "history.frontier.revision" = "Different parent or model revision";
 "history.frontier.workload" = "Different workload, scorer, cache or parameters";
 "compose.preset.nemotron_stack.title" = "Nemotron Agent Stack";
-"compose.preset.nemotron_stack.summary" = "Decision-8B router and Cascade-3 thinker with PV-MACaQ DFlash2 speculative decoding.";
-"compose.preset.nemotron_stack.badge" = "Compose v3 · 0 swap";
+"compose.preset.nemotron_stack.summary" = "Decision 8B routes to Nano 4B on 16–24 GB or Cascade-3 with DFlash2 from 32 GB.";
+"compose.preset.nemotron_stack.badge" = "Compose v3 · Tiered models";

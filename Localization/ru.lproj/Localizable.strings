@@ -1222,5 +1222,5 @@
 "history.frontier.revision" = "Другая базовая модель или ревизия";
 "history.frontier.workload" = "Отличается задание, оценка, кеш или параметры";
 "compose.preset.nemotron_stack.title" = "Агентный стек Nemotron";
-"compose.preset.nemotron_stack.summary" = "Маршрутизатор Decision-8B и думатель Cascade-3 со спекулятивным декодированием PV-MACaQ DFlash2.";
-"compose.preset.nemotron_stack.badge" = "Compose v3 · без свопа";
+"compose.preset.nemotron_stack.summary" = "Decision 8B и Nano 4B для 16–24 ГБ. От 32 ГБ используется Cascade-3 с DFlash2.";
+"compose.preset.nemotron_stack.badge" = "Compose v3 · По объёму памяти";

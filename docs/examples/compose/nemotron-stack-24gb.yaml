@@ -6,18 +6,10 @@ mcp:
   rest: true
 models:
   decision:
-    source: goodmai/NVIDIA-Nemotron-3.5-Decision-8B-PV-MACaQ-3bit
+    source: goodmai/NVIDIA-Nemotron-3.5-Decision-8B-PV-MACaQ-4bit
     keep: resident
-  cascade:
-    source: goodmai/Nemotron-Labs-Cascade-3-30B-A3B-PV-MACaQ-3bit
-    keep: resident
-    speculative:
-      mode: dflash
-      drafter: dflash2
-      block_size: 8
-      verify: spectr
-  dflash2:
-    source: goodmai/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2-PV-MACaQ-4bit
+  nano:
+    source: goodmai/NVIDIA-Nemotron-3-Nano-4B-4bit
     keep: resident
 graphs:
   default:
@@ -33,7 +25,7 @@ graphs:
       - id: respond
         type: model
         needs: [triage]
-        model: cascade
+        model: nano
         in:
           prompt: "{{$input.text}}"
         out: text

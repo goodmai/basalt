@@ -38,42 +38,68 @@ struct NemotronComposeStackTests {
         #expect(ComposeProfileCatalog.nemotronDFlash28Bit == "goodmai/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2-PV-MACaQ-8bit")
     }
 
-    @Test("24 GB tier keeps Decision-8B 3-bit, Cascade-3 3-bit, and DFlash2 4-bit co-resident with zero swap")
-    func twentyFourGBZeroSwapCoResidency() throws {
-        let profile = try #require(ComposeProfileCatalog.resolve(id: "24gb-nemotron-stack"))
-        let spec = try ComposeFile.parse(profile.yaml, file: "24gb-nemotron-stack.yaml")
+    @Test("16 and 24 GB use Nano instead of promising co-residency beyond the working set")
+    func smallTiersUseNano() throws {
+        let minimumGB = Double(6_417_117_184 + 17_284_492_160 + 472_875_776) / 1e9
+        #expect(minimumGB > ComposeMemoryTier.gb24.workingSetGB)
+        for (tier, router, expected) in [
+            (ComposeMemoryTier.gb16, ComposeProfileCatalog.nemotronDecision3Bit, 10.7),
+            (.gb24, ComposeProfileCatalog.nemotronDecision4Bit, 11.5),
+        ] {
+            let profile = try #require(ComposeProfileCatalog.resolve(id: "\(tier.rawValue)-nemotron-stack"))
+            let spec = try ComposeFile.parse(profile.yaml, file: profile.id)
+            #expect(spec.models.count == 2)
+            #expect(spec.models["decision"]?.source == .local(router))
+            #expect(spec.models["nano"]?.source == .local("goodmai/NVIDIA-Nemotron-3-Nano-4B-4bit"))
+            #expect(spec.models["nano"]?.keep == .resident)
+            #expect(spec.models["nano"]?.speculative == nil)
+            #expect(profile.primaryModel == ComposeProfileCatalog.nemotronNano4Bit)
+            #expect(abs(profile.estimatedResidentGB - expected) < 1e-6)
+            #expect(!spec.experimental.expertStreaming)
+            #expect(!profile.badges.contains("0 Swap"))
+        }
+    }
+
+    @Test("All tiers cover checkpoint bytes and the two GB runtime allowance")
+    func realisticTierFootprints() throws {
+        for (tier, decision, responder, draft) in [
+            (ComposeMemoryTier.gb16, 6_417_224_320, 2_237_078_664, 0),
+            (.gb24, 7_262_377_320, 2_237_078_664, 0),
+            (.gb36, 6_417_224_320, 17_284_492_160, 472_895_296),
+            (.gb48, 7_262_377_320, 20_956_343_168, 675_893_056),
+            (.gb64, 7_262_377_320, 20_956_343_168, 675_893_056),
+            (.gb96, 16_979_143_792, 20_956_343_168, 675_893_056),
+            (.gb128, 16_979_143_792, 63_156_689_416, 1_056_256_072),
+            (.gb192, 16_979_143_792, 63_156_689_416, 1_056_256_072),
+            (.gb256, 16_979_143_792, 63_156_689_416, 1_056_256_072),
+        ] {
+            let profile = try #require(ComposeProfileCatalog.resolve(id: "\(tier.rawValue)-nemotron-stack"))
+            let spec = try ComposeFile.parse(profile.yaml, file: profile.id)
+            let sizes = [
+                "decision": Double(decision) / 1e9,
+                draft == 0 ? "nano" : "cascade": Double(responder) / 1e9,
+                "dflash2": Double(draft) / 1e9,
+            ]
+            let weights = ComposeV22MemoryPlanner.estimatePeakGB(spec: spec, modelSizesGB: sizes)
+            #expect(abs(weights - Double(decision + responder + draft) / 1e9) < 1e-6)
+            #expect(profile.estimatedResidentGB >= weights + 2.0)
+            #expect(profile.estimatedResidentGB < weights + 2.1)
+            #expect(profile.estimatedResidentGB <= tier.workingSetGB)
+        }
+    }
+
+    @Test("32–36 GB starts Cascade-3 with DFlash2 and larger tiers promote precision")
+    func tierPrecisionAndKeepProgression() throws {
+        let spec = try ComposeFile.parse(try #require(ComposeFile.bundled["32-36gb-nemotron-stack"]), file: "36gb.yaml")
         #expect(spec.models["decision"]?.source == .local(ComposeProfileCatalog.nemotronDecision3Bit))
         #expect(spec.models["cascade"]?.source == .local(ComposeProfileCatalog.nemotronCascade3Bit))
         #expect(spec.models["dflash2"]?.source == .local(ComposeProfileCatalog.nemotronDFlash24Bit))
-        #expect(spec.models["decision"]?.keep == .resident)
         #expect(spec.models["cascade"]?.keep == .resident)
         #expect(spec.models["dflash2"]?.keep == .resident)
         #expect(spec.models["cascade"]?.speculative?.mode == "dflash")
         #expect(spec.models["cascade"]?.speculative?.drafter == "dflash2")
         #expect(spec.models["cascade"]?.speculative?.blockSize == 8)
         #expect(spec.models["cascade"]?.speculative?.verify == "spectr")
-
-        let residentSubset = ComposeSpec(
-            name: "24gb-resident-core",
-            models: spec.models.filter { $0.value.keep == .resident },
-            answer: "cascade"
-        )
-        let residentGB = ComposeV22MemoryPlanner.estimatePeakGB(
-            spec: residentSubset,
-            modelSizesGB: ["decision": 3.5, "cascade": 12.5, "dflash2": 0.30]
-        )
-        #expect(abs(residentGB - 16.3) < 1e-6)
-        #expect(residentGB <= ComposeMemoryTier.gb24.workingSetGB)
-        #expect(profile.estimatedResidentGB == 16.3)
-    }
-
-    @Test("16 GB tier streams Cascade-3 on demand and 64-256 GB tiers promote DFlash2 8-bit and BF16 resident models")
-    func tierPrecisionAndKeepProgression() throws {
-        let spec16 = try ComposeFile.parse(try #require(ComposeFile.bundled["16gb-nemotron-stack"]), file: "16gb.yaml")
-        #expect(spec16.experimental.expertStreaming)
-        #expect(spec16.experimental.expertCacheGB == 4.5)
-        #expect(spec16.models["cascade"]?.keep == .onDemand)
-        #expect(spec16.models["dflash2"] == nil)
 
         let spec64 = try ComposeFile.parse(try #require(ComposeFile.bundled["64gb-nemotron-stack"]), file: "64gb.yaml")
         #expect(spec64.models["decision"]?.source == .local(ComposeProfileCatalog.nemotronDecision4Bit))
