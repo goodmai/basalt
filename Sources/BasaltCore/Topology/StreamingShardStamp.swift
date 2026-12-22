@@ -34,7 +34,7 @@ package struct StreamingShardStamp: Sendable, Equatable {
         return PosixFileDescriptor(rawValue: opened.fd)
     }
 
-    static func validMetadata(_ data: Data, depthLimit: Int = JSONSchemaGate.depthLimit) -> Bool {
+    package static func validMetadata(_ data: Data, depthLimit: Int = JSONSchemaGate.depthLimit) -> Bool {
         let bytes = data.span
         guard !JSONNesting.containsZero(bytes), JSONNesting.depth(of: bytes) <= depthLimit,
               (try? UTF8Span(validating: bytes)) != nil else { return false }

@@ -36,6 +36,9 @@ extension NemotronDecisionEngine {
         } catch {
             throw .weightsCorrupted(path: indexURL.path, reason: "invalid safetensors index path or size: \(error.localizedDescription)")
         }
+        guard StreamingShardStamp.validMetadata(data) else {
+            throw .weightsCorrupted(path: indexURL.path, reason: "malformed or duplicate-key model.safetensors.index.json")
+        }
         let index: SafetensorsIndex
         do {
             index = try JSONDecoder().decode(SafetensorsIndex.self, from: data)
@@ -120,7 +123,7 @@ extension NemotronDecisionEngine {
         guard Darwin.lstat(resolvedPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
             throw .weightsCorrupted(path: shardURL.path, reason: "shard path does not resolve to a regular file")
         }
-        return URL(fileURLWithPath: resolvedPath)
+        return shardURL
     }
 
     private static func readShardArrays(at url: URL) throws(BasaltError) -> [String: MLXArray] {

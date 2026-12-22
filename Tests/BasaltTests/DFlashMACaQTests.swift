@@ -251,7 +251,9 @@ extension DFlashMACaQTests {
         let (wq, scales, biases) = MLX.quantized(rotated, groupSize: 64, bits: bits, mode: .affine)
         weights["\(path).weight"] = wq
         weights["\(path).scales"] = scales.asType(.bfloat16)
-        weights["\(path).biases"] = biases.asType(.bfloat16)
+        if let biases {
+            weights["\(path).biases"] = biases.asType(.bfloat16)
+        }
         if includePreScale {
             weights["\(path).pre_scale"] = preScale
         }

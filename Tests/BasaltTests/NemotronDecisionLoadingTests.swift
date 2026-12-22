@@ -60,6 +60,16 @@ struct NemotronDecisionLoadingTests {
         defer { try? FileManager.default.removeItem(at: hubDir.root) }
         let hubLoaded = try NemotronDecisionEngine.loadSafetensors(in: hubDir.snapshot)
         #expect(!hubLoaded.weights.isEmpty)
+        try JSONSerialization.data(withJSONObject: ["weight_map": ["w": "model.safetensors"]])
+            .write(to: hubDir.snapshot.appending(component: "model.safetensors.index.json"))
+        let hubIndexedLoaded = try NemotronDecisionEngine.loadSafetensors(in: hubDir.snapshot)
+        #expect(hubIndexedLoaded.weights["w"] != nil)
+
+        let dupIndexDir = try Self.makeDuplicateShardBundle()
+        defer { try? FileManager.default.removeItem(at: dupIndexDir) }
+        try Data(#"{"weight_map":{"dup":"shard-1.safetensors","dup":"shard-2.safetensors"}}"#.utf8)
+            .write(to: dupIndexDir.appending(component: "model.safetensors.index.json"))
+        #expect(throws: BasaltError.self) { _ = try NemotronDecisionEngine.loadSafetensors(in: dupIndexDir) }
 
         let mismatchDir = try Self.makeIndexedMismatchBundle()
         defer { try? FileManager.default.removeItem(at: mismatchDir) }
