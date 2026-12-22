@@ -153,7 +153,7 @@ extension NemotronMTPSpeculativeIteratorTests {
         #expect(Self.mambasDisarmed(in: cache))
     }
 
-    @Test("Startup probe fails closed with KVCacheError on masked Mamba or non-stageable layer and leaves cache disarmed")
+    @Test("Startup probe fails closed with NemotronMTPError.nonStageableCache on masked Mamba or non-stageable layer and leaves cache disarmed")
     func startupProbeFailsClosedAndDisarms() throws {
         let model = try TinyModel.makeNemotronCascade3(seed: 16929, pattern: "ME*EM")
         let drafter = NemotronHMTPDraftModel(model.configuration, moeLatentSize: model.moeLatentSize)
@@ -164,7 +164,7 @@ extension NemotronMTPSpeculativeIteratorTests {
         if let mamba = maskedCache.first(where: { $0 is NemotronMambaCache }) as? NemotronMambaCache {
             mamba.prepare(lengths: [2])
         }
-        #expect(throws: KVCacheError.self) {
+        #expect(throws: NemotronMTPError.nonStageableCache) {
             _ = try NemotronMTPSpeculativeIterator(
                 input: LMInput(tokens: prompt),
                 mainModel: model,
@@ -178,7 +178,7 @@ extension NemotronMTPSpeculativeIteratorTests {
 
         var mixedCache = try model.newCache(parameters: nil)
         mixedCache.append(FastWeightLayerCache(chunkSize: 4, slotCount: 2))
-        #expect(throws: KVCacheError.self) {
+        #expect(throws: NemotronMTPError.nonStageableCache) {
             _ = try NemotronMTPSpeculativeIterator(
                 input: LMInput(tokens: prompt),
                 mainModel: model,

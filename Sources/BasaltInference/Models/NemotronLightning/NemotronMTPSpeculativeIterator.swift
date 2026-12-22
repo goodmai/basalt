@@ -2,6 +2,12 @@ import Foundation
 import MLX
 import MLXLMCommon
 
+package enum NemotronMTPError: Error, Equatable, Sendable {
+    case invalidBlockSize(Int)
+    case invalidEffectiveBlockSize(Int)
+    case nonStageableCache
+}
+
 package struct NemotronMTPOptions {
     package var drafterState: MTPDrafterState?
     package var blockSize: Int
@@ -77,7 +83,7 @@ package struct NemotronMTPSpeculativeIterator: TokenIteratorProtocol, MTPStatsCo
         options: NemotronMTPOptions = .init()
     ) throws {
         guard options.blockSize >= 2 else {
-            throw KVCacheError(message: "MTP speculative decoding requires blockSize >= 2.")
+            throw NemotronMTPError.invalidBlockSize(options.blockSize)
         }
         let effectiveBlockSize = min(
             options.blockSize,
@@ -85,7 +91,7 @@ package struct NemotronMTPSpeculativeIterator: TokenIteratorProtocol, MTPStatsCo
             NemotronMambaCache.maximumRewind
         )
         guard effectiveBlockSize >= 2 else {
-            throw KVCacheError(message: "MTP speculative decoding requires effectiveBlockSize >= 2.")
+            throw NemotronMTPError.invalidEffectiveBlockSize(effectiveBlockSize)
         }
         try options.components.validate(parameters: parameters)
         self.mainModel = mainModel
@@ -169,11 +175,15 @@ package struct NemotronMTPSpeculativeIterator: TokenIteratorProtocol, MTPStatsCo
 }
 
 extension NemotronMTPSpeculativeIterator {
+    private static func sequenceLength(_ text: LMInput.Text) -> Int {
+        text.tokens.ndim == 0 ? 0 : text.tokens.dim(-1)
+    }
+
     private func probeCache(effectiveBlockSize: Int) throws {
         NemotronLightningModel.armRewind(in: mainCache)
         guard let probe = mainCacheStorage.beginRound(maximumPositions: effectiveBlockSize) else {
             NemotronLightningModel.disarmRewind(in: mainCache)
-            throw KVCacheError(message: "MTP speculative decoding requires a stageable main KV cache.")
+            throw NemotronMTPError.nonStageableCache
         }
         _ = mainCacheStorage.rollback(probe)
         NemotronLightningModel.disarmRewind(in: mainCache)
@@ -182,7 +192,7 @@ extension NemotronMTPSpeculativeIterator {
     private mutating func preparePrompt(input: LMInput, prefill: PrefillParameters) throws {
         NemotronLightningModel.disarmRewind(in: mainCache)
         processor?.prompt(input.text.tokens)
-        let inputLength = input.text.cacheSequenceLength
+        let inputLength = Self.sequenceLength(input.text)
         var emitState = LMOutput.State()
         emitState[mtpEmitFlagKey] = true
 
@@ -200,7 +210,7 @@ extension NemotronMTPSpeculativeIterator {
 
         switch try mainModel.prepare(input, cache: mainCache, state: nil, prefill: prefill) {
         case .tokens(let tokens):
-            let remaining = tokens.cacheSequenceLength
+            let remaining = Self.sequenceLength(tokens)
             mainCacheStorage.commitProcessedTokens(inputLength - remaining)
             let result = mainModel(tokens[text: .newAxis], cache: mainCache, state: emitState)
             mainCacheStorage.commitProcessedTokens(remaining)
@@ -251,7 +261,7 @@ extension NemotronMTPSpeculativeIterator {
         if let maxTokens, tokenCount >= maxTokens { return nil }
         let result = mainModel(y[text: .newAxis], cache: mainCache, state: mainState)
         mainState = result.state
-        mainCacheStorage.commitProcessedTokens(y.cacheSequenceLength)
+        mainCacheStorage.commitProcessedTokens(Self.sequenceLength(y))
         let token = sampleToken(from: result.logits[0..., -1, 0...])
         y = .init(tokens: token)
         return token.item(Int.self)
