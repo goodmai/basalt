@@ -42,13 +42,21 @@ extension GraphRunner {
         request = request.withOrigin(origin).withRouting(sessionId: context.sessionId, budgetKey: context.budgetKey)
         let routed = try await invokeModelTarget(step: step, request: request, outputs: outputs, input: context.input, perceived: perceived)
         let reply = routed.reply
-        let parsedJSON: GraphValue? = step.out == .json ? try parseJSONOutput(reply.text) : nil
         var receipt = GraphStepReceipt(id: step.id, index: 0, type: .model, status: .ok)
             .withMetrics(model: reply.model, tokens: reply.tokens, cost: reply.cost, modelCalls: 1)
         receipt.route = routed.rule
         receipt.rule = routed.rulePath
         receipt.skipped = routed.skipped.isEmpty ? nil : routed.skipped
-        var output = GraphStepOutput(text: reply.text, json: parsedJSON)
+        var output = GraphStepOutput(text: reply.text)
+        do throws(BasaltError) {
+            if step.out == .json {
+                output.json = try parseJSONOutput(reply.text)
+            } else if reply.text.allSatisfy(\.isWhitespace) {
+                throw .modelInferenceError(details: "model step returned empty text")
+            }
+        } catch {
+            return StepExecutionResult(output: GraphStepOutput(), receipt: receipt, failure: error)
+        }
         output.system2 = PipelineSystem2(model: reply.model, text: reply.text)
         return StepExecutionResult(output: output, receipt: receipt)
     }

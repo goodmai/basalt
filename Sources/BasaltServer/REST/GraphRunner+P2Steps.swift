@@ -214,11 +214,10 @@ extension GraphRunner {
         return GraphBudgetSpec(maxModelCalls: calls, maxTokens: tokens, maxSeconds: seconds, usdMax: usd)
     }
 
-    func projectPipelineResponse(input: GraphInput, state: GraphPlan.State, ms: Int) -> PipelineResponse? {
+    func projectPipelineResponse(input: GraphInput, state: GraphPlan.State, answerOut: GraphStepOutput?, ms: Int) -> PipelineResponse? {
         guard !input.questions.isEmpty || input.task != nil else { return nil }
         let perceived = latestPerceived(outputs: state.outputs) ?? PipelinePerceived()
         let (_, epistemic) = latestDecision(outputs: state.outputs)
-        let answerOut = state.outputs[system.spec.output]
         guard let answers = answerOut?.answers else { return nil }
         let stages = state.receipts.flatMap { $0.stageReceipts ?? [] }
         let repliesCount = state.receipts.filter { $0.type == .model }.reduce(0) { $0 + $1.modelCalls }

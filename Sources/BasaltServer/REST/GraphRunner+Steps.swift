@@ -8,6 +8,7 @@ extension GraphRunner {
         context: RunContext,
         started: ContinuousClock.Instant
     ) async -> GraphPlan.Event {
+        var receipt = GraphStepReceipt(id: step.id, index: snapshot.index, type: step.type, status: .failed, attempt: snapshot.attempt)
         do throws(BasaltError) {
             let result = try await dispatchStep(
                 step: step,
@@ -15,35 +16,36 @@ extension GraphRunner {
                 context: context
             )
             let ms = PipelineCore.milliseconds(ContinuousClock.now - started)
-            var receipt = result.receipt
+            receipt = result.receipt
             receipt.id = step.id
             receipt.index = snapshot.index
             receipt.type = step.type
-            receipt.status = .ok
             receipt.attempt = snapshot.attempt
+            if let error = result.failure { throw error }
+            receipt.status = .ok
             receipt.ms = ms
             return .succeed(index: snapshot.index, output: result.output, receipt: receipt)
         } catch {
             let ms = PipelineCore.milliseconds(ContinuousClock.now - started)
-            let cancelled = Task.isCancelled || error.localizedDescription == BasaltError.cancelled.localizedDescription
+            let cancelled: Bool
+            if case .inferenceError("Cancelled") = error { cancelled = true } else { cancelled = Task.isCancelled }
             let status: GraphStepStatus = cancelled ? .cancelled : .failed
             let retryable = !cancelled && isRetryableError(error, step: step)
-            let modelCalls = (!cancelled && (step.type == .model || step.type == .decide)) ? 1 : 0
-            let receipt = GraphStepReceipt(
-                id: step.id,
-                index: snapshot.index,
-                type: step.type,
-                status: status,
-                attempt: snapshot.attempt,
-                error: error.localizedDescription
-            ).withMetrics(ms: ms, modelCalls: modelCalls)
-            return .fail(index: snapshot.index, status: status, error: error.localizedDescription, receipt: receipt, retryable: retryable)
+            if !cancelled && (step.type == .model || step.type == .decide) {
+                receipt.modelCalls = max(1, receipt.modelCalls)
+            }
+            let reason = error.localizedDescription
+            receipt.status = status
+            receipt.error = reason
+            receipt.ms = ms
+            return .fail(index: snapshot.index, status: status, error: reason, receipt: receipt, retryable: retryable)
         }
     }
 
     struct StepExecutionResult: Sendable {
         let output: GraphStepOutput
         let receipt: GraphStepReceipt
+        var failure: BasaltError?
     }
 
     private func dispatchStep(
