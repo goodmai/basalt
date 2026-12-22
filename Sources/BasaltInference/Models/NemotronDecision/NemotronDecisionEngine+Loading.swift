@@ -117,7 +117,7 @@ extension NemotronDecisionEngine {
             throw .weightsCorrupted(path: shardURL.path, reason: "shard path escapes model directory or is missing")
         }
         var st = stat()
-        guard Darwin.stat(resolvedPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+        guard Darwin.lstat(resolvedPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
             throw .weightsCorrupted(path: shardURL.path, reason: "shard path does not resolve to a regular file")
         }
         return URL(fileURLWithPath: resolvedPath)
