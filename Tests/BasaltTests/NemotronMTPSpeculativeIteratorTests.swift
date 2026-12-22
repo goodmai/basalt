@@ -2,18 +2,12 @@ import Foundation
 import MLX
 import MLXLMCommon
 import MLXNN
-import Synchronization
 import Testing
 @testable import BasaltCore
 @testable import BasaltInference
 
-private final class CancelTaskBox: Sendable {
-    let task = Mutex<Task<Void, Never>?>(nil)
-}
-
 private struct ProducerCancelIterator: TokenIteratorProtocol {
     var base: NemotronMTPSpeculativeIterator
-    let taskBox: CancelTaskBox
     let triggerCount: Int
 
     var maxTokens: Int? { base.maxTokens }
@@ -28,8 +22,8 @@ private struct ProducerCancelIterator: TokenIteratorProtocol {
     }
 
     mutating func next() -> Int? {
-        if base.tokenCount >= triggerCount, let task = taskBox.task.withLock({ $0 }) {
-            task.cancel()
+        if base.tokenCount >= triggerCount {
+            withUnsafeCurrentTask { $0?.cancel() }
             return nil
         }
         return base.next()
@@ -118,8 +112,7 @@ extension NemotronMTPSpeculativeIteratorTests {
     func cancellationViaGenerateTaskLeavesNoLookaheadAndDisarms() async throws {
         let model = try TinyModel.makeNemotronCascade3(seed: 16927, pattern: "ME*EM")
         let prompt: [Int32] = (0 ..< 20).map { Int32(3 + ($0 * 5) % 90) }
-        let maxTokens = 30
-        let full = try Self.plainGreedy(model: model, prompt: prompt, count: maxTokens + 1).tokens
+        let full = try Self.plainGreedy(model: model, prompt: prompt, count: 6).tokens
         let oracle = OracleGreedyDrafter(tokens: Array(full[1 ... 3]).map(Int32.init))
         let cache = try model.newCache(parameters: nil)
         let iterator = try NemotronMTPSpeculativeIterator(
@@ -127,25 +120,21 @@ extension NemotronMTPSpeculativeIteratorTests {
             mainModel: model,
             drafter: oracle,
             mainCache: cache,
-            parameters: GenerateParameters(maxTokens: maxTokens, temperature: 0),
+            parameters: GenerateParameters(maxTokens: 10, temperature: 0),
             options: NemotronMTPOptions(blockSize: 4)
         )
-        let taskBox = CancelTaskBox()
-        let wrapped = ProducerCancelIterator(base: iterator, taskBox: taskBox, triggerCount: 2)
+        let wrapped = ProducerCancelIterator(base: iterator, triggerCount: 2)
         let (stream, task) = generateTask(
             promptTokenCount: prompt.count,
             modelConfiguration: ModelConfiguration(id: "nemotron-cancel"),
             tokenizer: ByteTokenizer(),
             iterator: wrapped
         )
-        taskBox.task.withLock { $0 = task }
         var emitted = ""
         var completion: GenerateCompletionInfo?
         for await event in stream {
             switch event {
-            case .chunk(let text):
-                emitted.append(text)
-                if emitted.unicodeScalars.count >= 2 { task.cancel() }
+            case .chunk(let text): emitted.append(text)
             case .info(let info): completion = info
             case .toolCall, .rejectedToolCall: Issue.record("Unexpected tool call event")
             }
@@ -153,18 +142,14 @@ extension NemotronMTPSpeculativeIteratorTests {
         await task.value
         let info = try #require(completion)
         #expect(info.stopReason == .cancelled)
-        let count = info.generationTokenCount
-        #expect(count >= 2 && count <= maxTokens)
-        #expect(emitted == ByteTokenizer().decode(tokenIds: Array(full.prefix(count)), skipSpecialTokens: false))
+        #expect(info.generationTokenCount == 2)
+        #expect(emitted == ByteTokenizer().decode(tokenIds: Array(full.prefix(2)), skipSpecialTokens: false))
         #expect(Self.mambasDisarmed(in: cache))
-        let refCount = try #require(cache.first).offset - prompt.count
-        #expect(refCount == count || refCount == count - 1)
-        #expect(cache.allSatisfy { $0.offset == prompt.count + refCount })
-        try #require(full.indices.contains(refCount))
+        #expect(cache.allSatisfy { $0.offset == prompt.count + 2 })
         let refCache = try model.newCache(parameters: nil)
-        let refInput = prompt + full.prefix(refCount).map(Int32.init)
+        let refInput = prompt + [Int32(full[0]), Int32(full[1])]
         eval(model(MLXArray(refInput).reshaped(1, refInput.count), cache: refCache))
-        let continuation = MLXArray([Int32(full[refCount])]).reshaped(1, 1)
+        let continuation = MLXArray([Int32(full[2])]).reshaped(1, 1)
         try NemotronMambaRewindContractTests.assertCachesMatch(cache, refCache, model: model, continuation: continuation)
     }
 
