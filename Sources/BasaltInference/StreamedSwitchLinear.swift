@@ -191,8 +191,14 @@ final class LayerState {
         self.modules = modules
         let parts = parent.split(separator: ".")
         layer = parts.dropLast(2).last.flatMap { Int($0) } ?? group
-        entry = modules.first { layouts[$0].path.hasSuffix(".up_proj") || layouts[$0].path.hasSuffix(".gate_up_proj") } ?? modules[0]
-        exit = modules.first { layouts[$0].path.hasSuffix(".down_proj") } ?? modules[modules.count - 1]
+        entry = modules.first {
+            let path = layouts[$0].path
+            return path.hasSuffix(".up_proj") || path.hasSuffix(".gate_up_proj") || path.hasSuffix(".fc1")
+        } ?? modules[0]
+        exit = modules.first {
+            let path = layouts[$0].path
+            return path.hasSuffix(".down_proj") || path.hasSuffix(".fc2")
+        } ?? modules[modules.count - 1]
     }
 
     static func layerNumber(of parent: String) -> Int? {

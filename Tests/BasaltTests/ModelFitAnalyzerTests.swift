@@ -20,6 +20,66 @@ struct ModelFitAnalyzerTests {
         #expect(ModelFitAnalyzer.fitScore(ramRatio: 3.0) == 0.0)
     }
 
+    @Test(
+        "MACaQ pre-scale residency follows the loader byte limit and the expert count",
+        arguments: [
+            (1856, 2, 128, true), (2688, 2, 128, true), (4096, 2, 128, true), (4097, 2, 128, false),
+            (2048, 4, 128, true), (2049, 4, 128, false), (4097, 2, 127, true), (4097, 2, 129, true),
+        ]
+    )
+    func expertPreScaleBytes(columns: Int, itemBytes: Int, rows: Int, resident: Bool) throws {
+        let span = rows * columns * itemBytes
+        let prefix = "backbone.layers.1.mixer.switch_mlp.fc1."
+        let table: [String: Any] = [
+            "shape": [rows, columns], "data_offsets": [0, span], "dtype": itemBytes == 4 ? "F32" : "BF16",
+        ]
+        let weight: [String: Any] = ["shape": [128, 1, 1], "data_offsets": [span, span + 512], "dtype": "U32"]
+        let counts = try #require(ModelFitAnalyzer.partitionHeaderEntries(
+            [prefix + "pre_scale": table, prefix + "weight": weight], headerLength: 256, fileSize: Int64(776 + span)))
+        #expect(counts.expertBytes == (resident ? 0 : Int64(span)) + 512)
+        #expect(counts.weightCount == 1)
+    }
+
+    @Test("Shared, unpaired and NVFP4 scale tables stay resident while per-expert levels stream")
+    func residentScaleTables() throws {
+        let prefix = "model.layers.0.mixer.switch_mlp.fc1."
+        let span = 128 * 4097 * 2
+        let entries: [String: Any] = [
+            prefix + "pre_scale": ["shape": [128, 4097], "data_offsets": [0, span]],
+            prefix + "levels": ["shape": [128, 4], "data_offsets": [span, span + 1024]],
+            "other.switch_mlp.fc2.pre_scale": ["shape": [4097], "data_offsets": [span + 1024, span + 9218]],
+            "nv.switch_mlp.fc2.global_scale": ["shape": [128], "data_offsets": [span + 9218, span + 9730]],
+        ]
+        let counts = try #require(ModelFitAnalyzer.partitionHeaderEntries(
+            entries, headerLength: 512, fileSize: Int64(520 + span + 9730)))
+        #expect(counts.expertBytes == 1024)
+        #expect(counts.weightCount == 0)
+    }
+
+    @Test("Resident NVFP4 scalar and one-element scales are excluded from streamed storage", arguments: [[], [1]])
+    func unfusedGlobalScale(shape: [Int]) throws {
+        let scale = ["shape": shape, "data_offsets": [0, 4]]
+        let counts = try #require(ModelFitAnalyzer.partitionHeaderEntries(
+            ["layer.experts.1.up_proj.global_scale": scale], headerLength: 128, fileSize: 140))
+        #expect(counts.expertBytes == 0)
+    }
+
+    @Test("Invalid scale dimensions fail header classification")
+    func malformedScaleHeaders() {
+        for (key, shape) in [
+            ("layer.switch_mlp.fc1.pre_scale", [128, 0]),
+            ("layer.switch_mlp.fc1.global_scale", [128, 1]),
+            ("layer.switch_mlp.fc2.global_scale", [128, -1]),
+            ("layer.experts.0.up_proj.global_scale", [2]),
+        ] {
+            let scale = ["shape": shape, "data_offsets": [0, 512]]
+            let result = ModelFitAnalyzer.partitionHeaderEntries([key: scale], headerLength: 128, fileSize: 648)
+            #expect(result == nil)
+        }
+        #expect(ExpertStreaming.keepsPreScaleResident(bytesPerExpert: 8192))
+        #expect(!ExpertStreaming.keepsPreScaleResident(bytesPerExpert: 8193))
+    }
+
     @Test("Weights in MiB from decimal billions with 15% overhead")
     func weightMB() {
         #expect(abs(ModelFitAnalyzer.weightMB(parametersBillions: 7.0, bits: 4) - 3838.539) < 0.001)
@@ -135,5 +195,179 @@ struct ModelFitAnalyzerTests {
         let fifoIndex = fifoIndexDir.appending(component: "model.safetensors.index.json")
         #expect(Darwin.mkfifo(fifoIndex.path, 0o600) == 0)
         #expect(ModelFitAnalyzer.safetensorsShards(in: fifoIndexDir).isEmpty)
+    }
+}
+
+extension ModelFitAnalyzerTests {
+    private static func writeMinimalSafetensors(at url: URL, entries: [String: Any], payloadBytes: Int) throws {
+        let headerData = try JSONSerialization.data(withJSONObject: entries, options: [.sortedKeys])
+        var length = UInt64(headerData.count).littleEndian
+        var file = Data(bytes: &length, count: 8)
+        file.append(headerData)
+        file.append(Data(count: payloadBytes))
+        try file.write(to: url)
+    }
+
+    @Test("ModelFitAnalyzer pairs stacked weight and pre_scale across split shards while keeping truly unpaired pre_scale resident (#1686)")
+    func crossShardPreScalePairingParity() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(path: "fit-split-1686-\(UUID().uuidString)")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let preScaleBytes = 8 * 5120 * 2
+        let weightBytes = 32
+        let prefix = "backbone.layers.1.mixer.switch_mlp.fc1."
+        let weightEntry: [String: Any] = ["shape": [8, 1, 1], "data_offsets": [0, weightBytes], "dtype": "U32"]
+        let preScaleEntry: [String: Any] = ["shape": [8, 5120], "data_offsets": [0, preScaleBytes], "dtype": "BF16"]
+        let preScaleAfterWeight: [String: Any] = ["shape": [8, 5120], "data_offsets": [weightBytes, weightBytes + preScaleBytes], "dtype": "BF16"]
+        let cfg = Data(#"{"model_type":"nemotron_h"}"#.utf8)
+
+        let singleDir = root.appending(path: "single")
+        try fm.createDirectory(at: singleDir, withIntermediateDirectories: true)
+        try cfg.write(to: singleDir.appending(component: "config.json"))
+        try Self.writeMinimalSafetensors(
+            at: singleDir.appending(component: "model.safetensors"),
+            entries: [prefix + "weight": weightEntry, prefix + "pre_scale": preScaleAfterWeight],
+            payloadBytes: weightBytes + preScaleBytes
+        )
+        let singleSummary = try #require(ModelFitAnalyzer.stackedExperts(in: singleDir))
+        #expect(singleSummary.expertBytes.rawValue == Int64(weightBytes + preScaleBytes))
+
+        let splitDir = root.appending(path: "split")
+        try fm.createDirectory(at: splitDir, withIntermediateDirectories: true)
+        try cfg.write(to: splitDir.appending(component: "config.json"))
+        try Self.writeMinimalSafetensors(
+            at: splitDir.appending(component: "model-00001-of-00002.safetensors"),
+            entries: [prefix + "weight": weightEntry],
+            payloadBytes: weightBytes
+        )
+        try Self.writeMinimalSafetensors(
+            at: splitDir.appending(component: "model-00002-of-00002.safetensors"),
+            entries: [prefix + "pre_scale": preScaleEntry],
+            payloadBytes: preScaleBytes
+        )
+        let splitSummary = try #require(ModelFitAnalyzer.stackedExperts(in: splitDir))
+        #expect(splitSummary.expertBytes == singleSummary.expertBytes)
+
+        let unpairedDir = root.appending(path: "unpaired")
+        try fm.createDirectory(at: unpairedDir, withIntermediateDirectories: true)
+        try cfg.write(to: unpairedDir.appending(component: "config.json"))
+        try Self.writeMinimalSafetensors(
+            at: unpairedDir.appending(component: "model-00001-of-00002.safetensors"),
+            entries: [prefix + "weight": weightEntry],
+            payloadBytes: weightBytes
+        )
+        try Self.writeMinimalSafetensors(
+            at: unpairedDir.appending(component: "model-00002-of-00002.safetensors"),
+            entries: ["backbone.layers.2.mixer.switch_mlp.fc1.pre_scale": preScaleEntry],
+            payloadBytes: preScaleBytes
+        )
+        let unpairedSummary = try #require(ModelFitAnalyzer.stackedExperts(in: unpairedDir))
+        #expect(unpairedSummary.expertBytes.rawValue == Int64(weightBytes))
+    }
+}
+
+extension ModelFitAnalyzerTests {
+    private static func writeFixtureShard(
+        in dir: URL,
+        name: String,
+        entries: [String: Any],
+        payloadBytes: Int
+    ) throws {
+        try Self.writeMinimalSafetensors(at: dir.appending(component: name), entries: entries, payloadBytes: payloadBytes)
+    }
+
+    private static func makeFiveShardFixture(
+        at multiDir: URL,
+        weightBytes: Int,
+        preScaleBytes: Int
+    ) throws {
+        let fm = FileManager.default
+        let denseBytes = 64
+        let meta: [String: Any] = ["note": String(repeating: "x", count: 65_536)]
+        let weightEntry: [String: Any] = ["shape": [8, 1, 1], "data_offsets": [0, weightBytes], "dtype": "U32"]
+        let preScaleEntry: [String: Any] = ["shape": [8, 5120], "data_offsets": [0, preScaleBytes], "dtype": "BF16"]
+        let denseEntry: [String: Any] = ["shape": [16], "data_offsets": [0, denseBytes], "dtype": "F32"]
+        try fm.createDirectory(at: multiDir, withIntermediateDirectories: true)
+        try Data(#"{"model_type":"nemotron_h"}"#.utf8).write(to: multiDir.appending(component: "config.json"))
+        try Self.writeFixtureShard(
+            in: multiDir,
+            name: "model-00001-of-00005.safetensors",
+            entries: ["__metadata__": meta, "backbone.layers.1.mixer.switch_mlp.fc1.pre_scale": preScaleEntry],
+            payloadBytes: preScaleBytes
+        )
+        try Self.writeFixtureShard(
+            in: multiDir,
+            name: "model-00002-of-00005.safetensors",
+            entries: ["__metadata__": meta, "backbone.layers.0.norm.weight": denseEntry],
+            payloadBytes: denseBytes
+        )
+        try Self.writeFixtureShard(
+            in: multiDir,
+            name: "model-00003-of-00005.safetensors",
+            entries: ["__metadata__": meta, "backbone.layers.2.norm.weight": denseEntry],
+            payloadBytes: denseBytes
+        )
+        try Self.writeFixtureShard(
+            in: multiDir,
+            name: "model-00004-of-00005.safetensors",
+            entries: [
+                "__metadata__": meta,
+                "backbone.layers.1.mixer.switch_mlp.fc1.weight": weightEntry,
+                "backbone.layers.3.mixer.switch_mlp.fc2.weight": [
+                    "shape": [8, 1, 1], "data_offsets": [weightBytes, 2 * weightBytes], "dtype": "U32"
+                ]
+            ],
+            payloadBytes: 2 * weightBytes
+        )
+        try Self.writeFixtureShard(
+            in: multiDir,
+            name: "model-00005-of-00005.safetensors",
+            entries: [
+                "__metadata__": meta,
+                "backbone.layers.3.mixer.switch_mlp.fc2.pre_scale": preScaleEntry,
+                "backbone.layers.9.mixer.switch_mlp.fc1.pre_scale": [
+                    "shape": [8, 5120], "data_offsets": [preScaleBytes, 2 * preScaleBytes], "dtype": "BF16"
+                ]
+            ],
+            payloadBytes: 2 * preScaleBytes
+        )
+    }
+
+    @Test("ModelFitAnalyzer resolves cross-shard pre_scale across many shards with large irrelevant metadata in bounded memory (#1686)")
+    func multiShardMetadataBoundedCrossShardPairing() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(path: "fit-multishard-1686-\(UUID().uuidString)")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let preScaleBytes = 8 * 5120 * 2
+        let weightBytes = 32
+        let multiDir = root.appending(path: "multi")
+        try Self.makeFiveShardFixture(at: multiDir, weightBytes: weightBytes, preScaleBytes: preScaleBytes)
+        let multiSummary = try #require(ModelFitAnalyzer.stackedExperts(in: multiDir))
+        #expect(multiSummary.expertBytes.rawValue == Int64(2 * weightBytes + 2 * preScaleBytes))
+
+        let singleDir = root.appending(path: "single")
+        try fm.createDirectory(at: singleDir, withIntermediateDirectories: true)
+        try Data(#"{"model_type":"nemotron_h"}"#.utf8).write(to: singleDir.appending(component: "config.json"))
+        let o1 = weightBytes
+        let o2 = o1 + preScaleBytes
+        let o3 = o2 + weightBytes
+        let o4 = o3 + preScaleBytes
+        try Self.writeFixtureShard(
+            in: singleDir,
+            name: "model.safetensors",
+            entries: [
+                "backbone.layers.1.mixer.switch_mlp.fc1.weight": ["shape": [8, 1, 1], "data_offsets": [0, o1], "dtype": "U32"],
+                "backbone.layers.1.mixer.switch_mlp.fc1.pre_scale": ["shape": [8, 5120], "data_offsets": [o1, o2], "dtype": "BF16"],
+                "backbone.layers.3.mixer.switch_mlp.fc2.weight": ["shape": [8, 1, 1], "data_offsets": [o2, o3], "dtype": "U32"],
+                "backbone.layers.3.mixer.switch_mlp.fc2.pre_scale": ["shape": [8, 5120], "data_offsets": [o3, o4], "dtype": "BF16"]
+            ],
+            payloadBytes: o4
+        )
+        let singleSummary = try #require(ModelFitAnalyzer.stackedExperts(in: singleDir))
+        #expect(multiSummary.expertBytes == singleSummary.expertBytes)
     }
 }

@@ -113,6 +113,7 @@ struct NemotronCascade3Tests {
         for rejected in 1 ... 4 {
             let specCache = try model.newCache(parameters: nil)
             model.restoreCache(baseSnapshot, into: specCache)
+            NemotronLightningModel.armRewind(in: specCache)
             let verifyOut = model(
                 LMInput.Text(tokens: MLXArray(verifyTokens).reshaped(1, verifyTokens.count)),
                 cache: specCache,
@@ -122,6 +123,8 @@ struct NemotronCascade3Tests {
             #expect(verifyOut.logits.shape == [1, verifyTokens.count, 256])
             #expect(specCache.allSatisfy { $0.isTrimmable })
             #expect(trimPromptCache(specCache, numTokens: rejected) == rejected)
+            NemotronLightningModel.disarmRewind(in: specCache)
+            #expect(specCache.compactMap { $0 as? NemotronMambaCache }.allSatisfy { $0.checkpointCount == 0 && !$0.isRewindArmed })
 
             let refCache = try model.newCache(parameters: nil)
             model.restoreCache(baseSnapshot, into: refCache)
@@ -168,6 +171,8 @@ struct NemotronCascade3Tests {
         let stagedCache = try model.newCache(parameters: nil)
         model.restoreCache(baseSnapshot, into: stagedCache)
         let storage = KVCacheStorage(stagedCache)
+        #expect(storage.beginRound(maximumPositions: 4) == nil)
+        NemotronLightningModel.armRewind(in: stagedCache)
         let probe = try #require(storage.beginRound(maximumPositions: 4))
         _ = model(LMInput.Text(tokens: MLXArray(stagedTokens).reshaped(1, 4)), cache: probe.caches, state: emit)
         _ = storage.rollback(probe)
@@ -180,6 +185,7 @@ struct NemotronCascade3Tests {
         #expect(storage.rewindLastRound(2) == 2)
         #expect(storage.processedTokenCount == prompt.dim(1) + 1)
         #expect(stagedCache.allSatisfy { $0.offset == prompt.dim(1) + 1 })
+        NemotronLightningModel.disarmRewind(in: stagedCache)
 
         let stagedRef = try model.newCache(parameters: nil)
         model.restoreCache(baseSnapshot, into: stagedRef)

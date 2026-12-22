@@ -35,12 +35,9 @@ extension ServeCommand {
         if MultiHeadDecisionEngine.isBundle(directory) {
             return try await loadBankDecisions(directory, chat: chat, chatPath: chatPath)
         }
-        if NemotronDecisionEngine.isBundle(directory) {
-            let engine = try await NemotronDecisionEngine(directory: directory)
-            log("Serving \(engine.modelID) (Nemotron Decision bidirectional, /v1/systemone & /v1/decide)")
-            return engine
+        if NemotronDecisionEngine.isBundle(directory) || !JevEvaluator.isBundle(directory) {
+            return try await localDecisions(decisionModel, directory: directory)
         }
-        guard JevEvaluator.isBundle(directory) else { return try await readoutDecisions(decisionModel, directory: directory) }
         let base = URL(fileURLWithPath: try await resolvedPath(try JevEvaluator.baseModel(of: directory), quant: nil))
         let evaluator = try await JevEvaluator(directory: directory, base: base)
         log("Serving \(evaluator.modelID) (decision, /v1/systemone) on base \(base.lastPathComponent)")
@@ -59,6 +56,19 @@ extension ServeCommand {
         let bank = try await MultiHeadDecisionEngine(directory: directory, base: base)
         log("Serving \(bank.modelID) (multi-head bank, /v1/systemone, \(bank.manifest.slots.count) slots) on base \(base.lastPathComponent)")
         return bank
+    }
+
+    func localDecisions(_ model: String, directory: URL) async throws -> any DecisionEngine {
+        guard !CoreAIDecisionEngine.isBundle(directory) else { throw BasaltError.modelNotLoaded }
+        if NemotronDecisionEngine.isBundle(directory) {
+            let engine = try await NemotronDecisionEngine(directory: directory)
+            log("Serving \(engine.modelID) (Nemotron Decision bidirectional, /v1/systemone & /v1/decide)")
+            return engine
+        }
+        guard !MultiHeadDecisionEngine.isBundle(directory), !JevEvaluator.isBundle(directory) else {
+            throw BasaltError.modelNotLoaded
+        }
+        return try await readoutDecisions(model, directory: directory)
     }
 
     func readoutDecisions(_ model: String, directory: URL) async throws(BasaltError) -> any DecisionEngine {

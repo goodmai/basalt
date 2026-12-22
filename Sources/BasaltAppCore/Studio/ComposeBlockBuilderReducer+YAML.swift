@@ -39,7 +39,7 @@ extension ComposeBlockBuilderReducer {
         case .selectTab:
             return false
         case .setPipelineName, .loadStarterTemplate, .addNode, .removeNode, .addEdge, .removeEdge,
-             .updateNodePosition, .updateNodeDetails:
+             .updateNodePosition, .updateNodeDetails, .setNodeThinking:
             guard state.isEditingYAML else { return false }
             state.mutationGeneration &+= 1
         default:

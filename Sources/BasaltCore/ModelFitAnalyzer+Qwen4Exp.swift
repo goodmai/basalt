@@ -69,7 +69,7 @@ extension ModelFitAnalyzer {
         return ByteCount(total)
     }
 
-    public static func inspectShardPartition(at url: URL) -> ShardPartitionCounts? {
+    static func readShardHeader(at url: URL) -> (entries: [String: Any], headerLength: Int, fileSize: Int64)? {
         let size = (try? FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)[.size] as? Int64) ?? 0
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
@@ -79,13 +79,19 @@ extension ModelFitAnalyzer {
               let entries = (try? JSONSerialization.jsonObject(with: headerData)) as? [String: Any] else {
             return nil
         }
-        return partitionHeaderEntries(entries, headerLength: headerLen, fileSize: size)
+        return (entries, headerLen, size)
+    }
+
+    public static func inspectShardPartition(at url: URL) -> ShardPartitionCounts? {
+        guard let header = readShardHeader(at: url) else { return nil }
+        return partitionHeaderEntries(header.entries, headerLength: header.headerLength, fileSize: header.fileSize)
     }
 
     public static func partitionHeaderEntries(
         _ entries: [String: Any],
         headerLength: Int,
-        fileSize: Int64
+        fileSize: Int64,
+        pairedWeightExperts: [String: Int]? = nil
     ) -> ShardPartitionCounts? {
         var expertBytes: Int64 = 0
         var ssdResidentBytes: Int64 = 0
@@ -100,7 +106,13 @@ extension ModelFitAnalyzer {
                 }
                 ssdResidentBytes += span
             } else if isStackedExpertKey(key) {
-                guard let span = stackedTensorBytes(key: key, value: value, headerLength: headerLength, fileSize: fileSize) else {
+                guard let span = stackedTensorBytes(
+                    key: key,
+                    entries: entries,
+                    headerLength: headerLength,
+                    fileSize: fileSize,
+                    pairedWeightExperts: pairedWeightExperts
+                ) else {
                     return nil
                 }
                 expertBytes += span.bytes
@@ -352,6 +364,40 @@ extension MemoryEvaluator {
             Qwen4ExpSpec(primary: "mlx-community/Qwen3.8-Flash-Next-6bit", alternative: "unsloth/Qwen3.8-Flash-Next-UD-Q6_K_XL", denseGB: 4.0, expertsGB: 98.1, kvGB: 3.2, scratchGB: 3.0)
         case .gb256:
             Qwen4ExpSpec(primary: "unsloth/Qwen3.8-Flash-Next-Q8_0", alternative: "mlx-community/Qwen3.8-Flash-Next-8bit", denseGB: 4.8, expertsGB: 128.3, kvGB: 6.4, scratchGB: 3.0)
+        }
+    }
+}
+
+extension ModelFitAnalyzer {
+    struct DeferredPreScale: Sendable {
+        let weightKey: String
+        let shape: [Int]
+        let spanBytes: Int
+    }
+
+    static func collectStackedWeightExperts(from entries: [String: Any], into result: inout [String: Int]) {
+        for (key, value) in entries where key != "__metadata__" && isStackedExpertKey(key) {
+            guard key.hasSuffix(".weight") || isBareStackedExpertKey(key),
+                  let entry = value as? [String: Any],
+                  let shape = entry["shape"] as? [Int],
+                  shape.count == 3,
+                  shape[0] > 1 else { continue }
+            result[key] = shape[0]
+        }
+    }
+
+    static func collectDeferredPreScales(
+        from entries: [String: Any],
+        headerLength: Int,
+        fileSize: Int64,
+        into result: inout [DeferredPreScale]
+    ) {
+        let payloadLimit = fileSize - 8 - Int64(headerLength)
+        for (key, value) in entries where key != "__metadata__" && isStackedExpertKey(key) && key.hasSuffix(".pre_scale") {
+            guard let parsed = stackedTensorSpanAndShape(value: value, payloadLimit: payloadLimit),
+                  !(isDenseOrStackedFeedForwardKey(key) && parsed.shape.count <= 2) else { continue }
+            let weightKey = String(key.dropLast("pre_scale".count)) + "weight"
+            result.append(DeferredPreScale(weightKey: weightKey, shape: parsed.shape, spanBytes: parsed.spanBytes))
         }
     }
 }

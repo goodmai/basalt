@@ -263,6 +263,7 @@ public struct ComposeBlockNode: Sendable, Codable, Equatable, Identifiable {
     public var kind: ComposeBlockKind
     public var label: String
     public var modelOrRef: String
+    public var enableThinking: Bool?
     public var x: Double
     public var y: Double
 
@@ -286,6 +287,7 @@ public struct ComposeBlockEdge: Sendable, Codable, Equatable, Identifiable {
 public enum ComposeBlockValidationError: Sendable, Equatable {
     case emptyGraph, emptyNodeID
     case invalidNodeID(String)
+    case unsupportedThinkingPolicy(String)
     case duplicateNodeID(String), invalidNodePosition(String), selfLoop(String)
     case danglingEdge(edgeID: String, missingNodeID: String)
     case duplicateEdge(from: String, to: String)
@@ -452,6 +454,9 @@ private extension ComposeBlockGraph {
                 continue
             }
             map[node.id] = node
+            if node.enableThinking != nil, node.kind.composeStepType != .model {
+                errors.append(.unsupportedThinkingPolicy(node.id))
+            }
             if !node.x.isFinite || !node.y.isFinite { errors.append(.invalidNodePosition(node.id)) }
         }
         return map

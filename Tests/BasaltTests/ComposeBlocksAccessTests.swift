@@ -41,7 +41,8 @@ struct ComposeBlocksAccessTests {
 
     private func makeApp(
         configured: Bool = true, parser: ComposeBlockAccess? = ServeCommand.composeBlockAccess,
-        live: Bool = false, preview: (@Sendable (ComposeApply) async throws(BasaltError) -> ComposeDiff)? = nil
+        live: Bool = false, editor: ComposeControl.BlockEditor? = nil,
+        preview: (@Sendable (ComposeApply) async throws(BasaltError) -> ComposeDiff)? = nil
     ) throws -> Application<RouterResponder<BasicRequestContext>> {
         let engine = MockInferenceEngine()
         let orchestrator = ModelOrchestratorActor(engine: engine, telemetry: TelemetryTracker())
@@ -53,8 +54,9 @@ struct ComposeBlocksAccessTests {
         var server = RESTServer(orchestrator: orchestrator, config: config)
         if let parser { server = server.withComposeBlockAccess(parser) }
         var control = liveControl()
+        control.editBlocks = editor
         if let preview { control.preview = preview }
-        server = server.withPipelines(nil, compose: live || preview != nil ? control : nil).withReadyHandler(nil)
+        server = server.withPipelines(nil, compose: live || preview != nil || editor != nil ? control : nil).withReadyHandler(nil)
         return Application(router: server.makeRouter())
     }
 
@@ -85,6 +87,8 @@ struct ComposeBlocksAccessTests {
         var graph = ComposeBlockGraph.starterTemplate
         graph.nodes[1].modelOrRef = "org/e\u{301}-\"model\"\\nested"
         graph.edges[0].condition = "route=a=b"
+        graph.nodes[1].enableThinking = live
+        graph.nodes[3].enableThinking = !live
         let blocks = ComposeBlockAPI.Blocks(name: "demo", graph: graph, distillation: settings)
         let expected = try graph.compileComposeV3YAML(name: blocks.name, distillation: settings)
         try await makeApp(live: live).test(.router) { client in
@@ -99,6 +103,7 @@ struct ComposeBlocksAccessTests {
             #expect(document == reference)
             #expect(document.distillation == settings)
             #expect(document.graph.edges == blocks.graph.edges)
+            #expect(document.graph.nodes.map(\.enableThinking) == [nil, live, nil, !live])
             let changed = result.yaml.precomposedStringWithCanonicalMapping
             try #require(changed == result.yaml && !changed.utf8.elementsEqual(result.yaml.utf8))
             #expect(throws: ComposeBlockImportError.wouldChangeSource) { try payload.document(for: changed) }
@@ -111,7 +116,7 @@ struct ComposeBlocksAccessTests {
     @Test("No route trusts an internal header or an absent, virtual or telemetry key", arguments: [false, true])
     func authorization(_ configured: Bool) async throws {
         try await makeApp(configured: configured).test(.router) { client in
-            for operation in ["compile", "import", "preview"] {
+            for operation in ["compile", "import", "preview", "complete", "apply", "rollback", "rollback/preview"] {
                 for credential in ["", "wrong", guest, telemetry] {
                     var fields: HTTPFields = [.contentType: "application/json"]
                     fields[APIKeyAuthenticator<BasicRequestContext>.rateKeyHeader] = "master"
@@ -137,7 +142,7 @@ struct ComposeBlocksAccessTests {
 }
 
 extension ComposeBlocksAccessTests {
-    @Test("Origin, browser, credential, query, media and size checks cover every endpoint", arguments: ["compile", "import", "preview"])
+    @Test("Origin, browser, credential, query, media and size checks cover every endpoint", arguments: ["compile", "import", "preview", "complete", "apply", "rollback", "rollback/preview"])
     func boundaries(_ operation: String) async throws {
         let alternate = try #require(HTTPField.Name("x-api-key"))
         let site = try #require(HTTPField.Name("sec-fetch-site"))
@@ -324,7 +329,11 @@ extension ComposeBlocksAccessTests {
         invalidID.nodes[2].id = "private_marker!"
         var loop = ComposeBlockGraph.starterTemplate
         loop.edges[2].from = "final_out"
+        var unsupported = ComposeBlockGraph.starterTemplate
+        unsupported.nodes[0].enableThinking = true
+        #expect(unsupported.validate().errors == [.unsupportedThinkingPolicy("rag_lookup")])
         let cases: [(ComposeBlockGraph, Set<String>, String)] = [
+            (unsupported, ["nodes[0]"], "invalid_thinking"),
             (cycle, ["edges[1]", "edges[3]"], "invalid_cycle"),
             (duplicate, ["edges[3]"], "invalid_duplicate"),
             (condition, ["edges[1]"], "invalid_condition"),
@@ -348,7 +357,7 @@ extension ComposeBlocksAccessTests {
     @Test("Only canonical source reaches the live preview, which never exposes model strings or starts an apply")
     func previewOnly() async throws {
         let yaml = try ComposeBlockGraph.starterTemplate.compileComposeV3YAML(name: "demo")
-        let app = try makeApp { request throws(BasaltError) in
+        let app = try makeApp(preview: { request throws(BasaltError) in
             #expect(request == ComposeApply(yaml: yaml))
             var diff = ComposeDiff()
             diff.chat = "private_marker"
@@ -356,7 +365,7 @@ extension ComposeBlocksAccessTests {
             diff.kept = ["a", "b"]
             diff.refusal = "private_marker"
             return diff
-        }
+        })
         try await app.test(.router) { client in
             let raw = try await post(client, "preview", source(yaml))
             let result = try JSONDecoder().decode(ComposeBlockAPI.Preview.self, from: raw)
@@ -378,11 +387,11 @@ extension ComposeBlocksAccessTests {
         try await makeApp().test(.router) { client in
             _ = try await post(client, "preview", body, expecting: .serviceUnavailable)
         }
-        let conflict = try makeApp { _ throws(BasaltError) in throw .serverBusy(retryAfterSeconds: 5) }
+        let conflict = try makeApp(preview: { _ throws(BasaltError) in throw .serverBusy(retryAfterSeconds: 5) })
         try await conflict.test(.router) { client in
             _ = try await post(client, "preview", body, expecting: .conflict)
         }
-        let refused = try makeApp { _ throws(BasaltError) in throw .invalidRequestStructure(details: "private_marker") }
+        let refused = try makeApp(preview: { _ throws(BasaltError) in throw .invalidRequestStructure(details: "private_marker") })
         try await refused.test(.router) { client in
             let data = try await post(client, "preview", body, expecting: .unprocessableContent)
             #expect(!String(decoding: data, as: UTF8.self).contains("private_marker"))
@@ -391,5 +400,121 @@ extension ComposeBlocksAccessTests {
         #expect(ComposeBlockAPI.Preview(diff).status == .ready)
         diff.restart = "different name"
         #expect(ComposeBlockAPI.Preview(diff).status == .restart)
+    }
+}
+
+extension ComposeBlocksAccessTests {
+    @Test("The editor takes an exact canonical apply body and a separate source-free rollback")
+    func confirmations() async throws {
+        let yaml = try ComposeBlockGraph.starterTemplate.compileComposeV3YAML(name: "demo")
+        let first = UUID().uuidString
+        let second = UUID().uuidString
+        let app = try makeApp(editor: { edit throws(ComposeBlockAPI.Failure) in
+            var diff = ComposeDiff()
+            diff.chat = "never_expose"
+            switch edit {
+            case .preview(let source):
+                #expect(source.utf8.elementsEqual(yaml.utf8))
+                return .init(diff, operation: .apply, token: first, canRollback: false)
+            case .apply(let request):
+                #expect(request == .init(yaml: yaml, token: first))
+                return .init(diff, canRollback: true)
+            case .previewRollback:
+                return .init(diff, operation: .rollback, token: second, canRollback: true)
+            case .rollback(let saved):
+                #expect(saved.token == second)
+                return .init(diff, canRollback: false)
+            }
+        })
+        try await app.test(.router) { client in
+            let apply = try JSONEncoder().encode(ComposeBlockAPI.Confirmation(yaml: yaml, token: first))
+            let rollback = try JSONEncoder().encode(ComposeBlockAPI.Saved(token: second))
+            let a = try await post(client, "preview", source(yaml))
+            let b = try await post(client, "apply", apply)
+            let c = try await post(client, "rollback/preview", Data("{}".utf8))
+            let d = try await post(client, "rollback", rollback)
+            let replies = try [a, b, c, d].map { data in
+                #expect(!String(decoding: data, as: UTF8.self).contains("never_expose"))
+                return try JSONDecoder().decode(ComposeBlockAPI.Preview.self, from: data)
+            }
+            #expect(replies.allSatisfy { $0.valid })
+            #expect(replies.map(\.token) == [first, nil, second, nil])
+            #expect(replies.map(\.canRollback) == [false, true, true, false])
+            _ = try await post(client, "apply", rollback, expecting: .badRequest)
+            _ = try await post(client, "rollback", apply, expecting: .badRequest)
+            _ = try await post(client, "rollback/preview", rollback, expecting: .badRequest)
+        }
+    }
+
+    @Test("Invalid confirmations never enter a host, and absent, stale and damaged hosts are distinct")
+    func rejectedConfirmations() async throws {
+        let ticket = UUID().uuidString
+        let discovery = Data("{}".utf8)
+        let duplicate = Data("{\"token\":\"\(ticket)\",\"token\":\"\(ticket)\"}".utf8)
+        try await makeApp().test(.router) { client in
+            _ = try await post(client, "rollback/preview", discovery, expecting: .serviceUnavailable)
+            _ = try await post(client, "rollback", duplicate, expecting: .badRequest)
+            _ = try await post(client, "rollback", Data("{\"token\":\"x\"}".utf8), expecting: .badRequest)
+            let yaml = try ComposeBlockGraph.starterTemplate.compileComposeV3YAML(name: "demo")
+            let data = try JSONEncoder().encode(ComposeBlockAPI.Confirmation(yaml: yaml, token: ticket))
+            _ = try await post(client, "apply", data, expecting: .serviceUnavailable)
+            let rollback = try JSONEncoder().encode(ComposeBlockAPI.Saved(token: ticket))
+            _ = try await post(client, "rollback", rollback, expecting: .serviceUnavailable)
+            let changed = try JSONEncoder().encode(ComposeBlockAPI.Confirmation(yaml: yaml + "\n", token: ticket))
+            _ = try await post(client, "apply", changed, expecting: .badRequest)
+            let repeated = Data(data.dropLast()) + Data(",\"token\":\"\(ticket)\"}".utf8)
+            _ = try await post(client, "apply", repeated, expecting: .badRequest)
+        }
+        let cases: [(ComposeBlockAPI.Failure, HTTPResponse.Status)] = [
+            (.unavailable, .serviceUnavailable), (.changed, .conflict),
+            (.degraded, .internalServerError), (.refused, .unprocessableContent)
+        ]
+        for (error, status) in cases {
+            let app = try makeApp(editor: { _ throws(ComposeBlockAPI.Failure) in throw error })
+            try await app.test(.router) { client in
+                _ = try await post(client, "rollback/preview", discovery, expecting: status)
+            }
+        }
+    }
+
+    @Test("Completions use the native range and cap with exact JSON input")
+    func suggestions() async throws {
+        let text = "name: \"🌊\"\ngra"
+        let query = ComposeBlockCompletion.Query(yaml: text, cursor: text.utf16.count)
+        try await makeApp().test(.router) { client in
+            let data = try await post(client, "complete", JSONEncoder().encode(query))
+            let reply = try JSONDecoder().decode(ComposeBlockCompletion.self, from: data)
+            #expect(reply == ComposeBlockCompletion(query))
+            #expect(reply.accepting("graphs:", for: query) == "name: \"🌊\"\ngraphs:")
+            let bad = ComposeBlockCompletion.Query(yaml: "🌊", cursor: 1)
+            _ = try await post(client, "complete", JSONEncoder().encode(bad), expecting: .unprocessableContent)
+            for suffix in ["3.0", "3e0", "null", "\"3\"", "true", #"3,"\u0063ursor":3"#] {
+                let input = Data("{\"yaml\":\"gra\",\"cursor\":\(suffix)}".utf8)
+                _ = try await post(client, "complete", input, expecting: .badRequest)
+            }
+            let key = "sk-" + String(repeating: "x", count: 21)
+            let source = "name: \(key)\ngra"
+            let raw = ComposeBlockCompletion.Query(yaml: source, cursor: source.utf16.count)
+            let rejection = try await post(client, "complete", JSONEncoder().encode(raw), expecting: .badRequest)
+            #expect(!String(decoding: rejection, as: UTF8.self).contains(key))
+        }
+    }
+}
+
+extension ComposeBlocksAccessTests {
+    @Test("Reject invalid direct reasoning policies before compilation")
+    func typedThinking() async throws {
+        var graph = ComposeBlockGraph.starterTemplate
+        graph.nodes[1].enableThinking = false
+        let valid = String(decoding: try input(graph), as: UTF8.self)
+        let key = #""enableThinking":false"#
+        try #require(valid.contains(key))
+        let invalid = [#""true""#, "1", "null", #"false,"enableThinking":true"#]
+        try await makeApp().test(.router) { client in
+            for value in invalid {
+                let body = valid.replacingOccurrences(of: key, with: #""enableThinking":\#(value)"#)
+                _ = try await post(client, "compile", Data(body.utf8), expecting: .badRequest)
+            }
+        }
     }
 }

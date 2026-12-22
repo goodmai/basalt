@@ -3,132 +3,6 @@ import Foundation
 import MLX
 import MLXLMCommon
 
-public final class NemotronMambaCache: KVCache {
-    public static let maximumRewind = 16
-
-    private struct Checkpoint {
-        let convState: MLXArray?
-        let recurrentState: MLXArray?
-        let offset: Int
-    }
-
-    package let inner: MambaCache
-    private var checkpoints: [Checkpoint] = []
-
-    public init(wrapping inner: MambaCache = MambaCache()) {
-        self.inner = inner
-    }
-
-    public var offset: Int {
-        get { inner.offset }
-        set { inner.offset = newValue }
-    }
-
-    public var maxSize: Int? { nil }
-
-    public var isTrimmable: Bool {
-        checkpoints.count > 1
-    }
-
-    public func isTrimmable(after positions: Int) -> Bool {
-        positions >= 0 && positions <= Self.maximumRewind
-    }
-
-    package var hasCheckpoints: Bool {
-        !checkpoints.isEmpty
-    }
-
-    package var checkpointCount: Int {
-        checkpoints.count
-    }
-
-    public subscript(_ index: Int) -> MLXArray? {
-        get { inner[index] }
-        set { inner[index] = newValue }
-    }
-
-    public func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
-        (keys, values)
-    }
-
-    public func innerState() -> [MLXArray] {
-        inner.innerState()
-    }
-
-    public var state: [MLXArray] {
-        get { inner.state }
-        set {
-            inner.state = newValue
-            checkpoints.removeAll(keepingCapacity: true)
-        }
-    }
-
-    public var metaState: [String] {
-        get { inner.metaState }
-        set {
-            if newValue.count == 1, let parsed = Int(newValue[0]) {
-                inner.offset = parsed
-            }
-        }
-    }
-
-    public func makeMask(n: Int, windowSize: Int?, returnArray: Bool) -> MLXFast.ScaledDotProductAttentionMaskMode {
-        .none
-    }
-
-    package func makeSSMMask(N: Int) -> MLXArray? {
-        inner.makeMask(N: N)
-    }
-
-    public func prepare(lengths: [Int]?) {
-        inner.prepare(lengths: lengths)
-    }
-
-    public func prepare(lengths: MLXArray?) {
-        inner.prepare(lengths: lengths)
-    }
-
-    public func finalize() {
-        inner.finalize()
-    }
-
-    public func copy() -> any KVCache {
-        let copiedInner = (inner.copy() as? MambaCache) ?? MambaCache()
-        copiedInner.offset = inner.offset
-        return NemotronMambaCache(wrapping: copiedInner)
-    }
-
-    package func resetCheckpoints(savingCurrent: Bool = false) {
-        checkpoints.removeAll(keepingCapacity: true)
-        if savingCurrent {
-            pushCheckpoint()
-        }
-    }
-
-    package func pushCheckpoint() {
-        checkpoints.append(Checkpoint(
-            convState: inner[0].map { contiguous($0) },
-            recurrentState: inner[1].map { contiguous($0) },
-            offset: inner.offset
-        ))
-        let limit = Self.maximumRewind + 1
-        if checkpoints.count > limit {
-            checkpoints.removeFirst(checkpoints.count - limit)
-        }
-    }
-
-    @discardableResult
-    public func trim(_ n: Int) -> Int {
-        guard n > 0, checkpoints.count > n else { return 0 }
-        checkpoints.removeLast(n)
-        guard let restored = checkpoints.last else { return 0 }
-        inner[0] = restored.convState
-        inner[1] = restored.recurrentState
-        inner.offset = restored.offset
-        return n
-    }
-}
-
 package struct NemotronLightningMetadata: Sendable, Equatable {
     package static let cascade3DFlash2TargetLayerIds = [20, 27, 34, 43, 49]
     package static let maximumNativeRewind = NemotronMambaCache.maximumRewind
@@ -304,7 +178,7 @@ extension NemotronLightningModel: SpeculativeCacheRewindModel {
 
     package func restoreCache(_ snapshot: HybridCacheCheckpoint, into cache: [any KVCache]) {
         snapshot.restore(into: cache)
-        Self.resetMambaCheckpoints(in: cache, savingCurrent: true)
+        Self.disarmRewind(in: cache)
     }
 
     package func captureAuxLayerTaps(
@@ -421,26 +295,51 @@ extension NemotronLightningModel {
         cache?.map { ($0 as? NemotronMambaCache)?.inner ?? $0 }
     }
 
-    static func canCheckpointRewind(_ cache: [any KVCache]) -> Bool {
-        cache.contains { $0 is NemotronMambaCache }
-            && cache.allSatisfy { layer in
-                if let nemotron = layer as? NemotronMambaCache {
-                    return nemotron.makeSSMMask(N: 1) == nil
-                }
-                return layer.isTrimmable
-            }
-    }
-
-    static func resetMambaCheckpoints(in cache: [any KVCache], savingCurrent: Bool = false) {
+    package static func armRewind(in cache: [any KVCache]) {
         for case let mamba as NemotronMambaCache in cache {
-            mamba.resetCheckpoints(savingCurrent: savingCurrent)
+            mamba.armRewind()
         }
     }
 
-    static func prepareSingleStepCheckpoints(in cache: [any KVCache]) {
-        for case let mamba as NemotronMambaCache in cache where !mamba.hasCheckpoints {
-            mamba.resetCheckpoints(savingCurrent: true)
+    package static func disarmRewind(in cache: [any KVCache]) {
+        for case let mamba as NemotronMambaCache in cache {
+            mamba.disarmRewind()
         }
+    }
+
+    package static func hasArmedMamba(in cache: [any KVCache]) -> Bool {
+        cache.contains { ($0 as? NemotronMambaCache)?.isRewindArmed == true }
+    }
+
+    package static func supportsSpeculativeRewind(in cache: [any KVCache]) -> Bool {
+        var foundMamba = false
+        for layer in cache {
+            if let nemotron = layer as? NemotronMambaCache {
+                foundMamba = true
+                guard nemotron.makeSSMMask(N: 1) == nil else { return false }
+            } else {
+                guard layer.maxSize == nil, !(layer is RotatingKVCache), layer.isTrimmable else {
+                    return false
+                }
+            }
+        }
+        return foundMamba
+    }
+
+    package static func canAcceptArmedWrite(in cache: [any KVCache], seqLen: Int) -> Bool {
+        guard seqLen > 0 else { return false }
+        var foundMamba = false
+        for layer in cache {
+            if let nemotron = layer as? NemotronMambaCache {
+                foundMamba = true
+                guard nemotron.canAcceptArmedWrite(seqLen) else { return false }
+            } else {
+                guard layer.maxSize == nil, !(layer is RotatingKVCache), layer.isTrimmable else {
+                    return false
+                }
+            }
+        }
+        return foundMamba
     }
 
     static func advanceMambaOffsets(in cache: [any KVCache], by count: Int) {
@@ -450,10 +349,9 @@ extension NemotronLightningModel {
         }
     }
 
-    static func pushMambaCheckpoints(in cache: [any KVCache]) {
+    static func recordArmedMambaStep(in cache: [any KVCache]) {
         for case let mamba as NemotronMambaCache in cache {
-            mamba.offset += 1
-            mamba.pushCheckpoint()
+            mamba.recordArmedStep()
         }
     }
 }
@@ -478,17 +376,18 @@ extension NemotronLightningModel {
         return pattern
     }
 
-    func forwardEmittingWithRewind(
+    func forwardArmedWithRewind(
         ids: MLXArray,
         cache: [any KVCache],
         state: LMOutput.State?,
-        auxConfig: AuxCaptureConfig?
+        auxConfig: AuxCaptureConfig?,
+        emitHidden: Bool
     ) -> LMOutput {
         let batch = ids.dim(0)
         let seqLen = ids.dim(1)
         let innerCache = Self.backingCache(for: cache)
-        Self.resetMambaCheckpoints(in: cache, savingCurrent: true)
-        backing.recorder.shouldRecord = auxConfig == nil
+        let activeAux = emitHidden ? auxConfig : nil
+        backing.recorder.shouldRecord = emitHidden && activeAux == nil
         backing.recorder.lastOutput = nil
         defer {
             backing.recorder.shouldRecord = false
@@ -500,25 +399,30 @@ extension NemotronLightningModel {
         var perLayer: [Int: [MLXArray]] = [:]
         for pos in 0 ..< seqLen {
             let stepTokens = ids[0..., pos ..< (pos + 1)]
-            let step = runRewindStep(stepTokens: stepTokens, cache: innerCache, auxConfig: auxConfig)
-            Self.pushMambaCheckpoints(in: cache)
+            let step = runRewindStep(stepTokens: stepTokens, cache: innerCache, auxConfig: activeAux)
+            Self.recordArmedMambaStep(in: cache)
             logitSteps.append(step.logits)
             if let hidden = step.hidden { hiddenSteps.append(hidden) }
             for (layerID, tensor) in step.captured {
                 perLayer[layerID, default: []].append(tensor)
             }
         }
-        let logits = concatenated(logitSteps, axis: 1)
+        let logits = logitSteps.count == 1 ? logitSteps[0] : concatenated(logitSteps, axis: 1)
+        guard emitHidden else {
+            return LMOutput(logits: logits, state: nil)
+        }
         var outState = state ?? LMOutput.State()
-        if let auxConfig {
+        if let activeAux {
             outState[mtpLastHiddenStatesKey] = Self.fuseStepLayers(
                 perLayer,
-                auxConfig: auxConfig,
+                auxConfig: activeAux,
                 batch: batch,
                 seqLen: seqLen
             )
         } else if hiddenSteps.count == seqLen {
-            outState[mtpLastHiddenStatesKey] = concatenated(hiddenSteps, axis: 1)
+            outState[mtpLastHiddenStatesKey] = hiddenSteps.count == 1
+                ? hiddenSteps[0]
+                : concatenated(hiddenSteps, axis: 1)
         }
         return LMOutput(logits: logits, state: outState)
     }

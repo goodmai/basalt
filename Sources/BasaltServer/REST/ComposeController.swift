@@ -15,6 +15,8 @@ package struct ComposeApply: Codable, Sendable, Equatable {
 }
 
 package struct ComposeControl: Sendable {
+    package typealias BlockEditor = @Sendable (ComposeBlockAPI.Edit) async throws(ComposeBlockAPI.Failure) -> ComposeBlockAPI.Preview
+    package var editBlocks: BlockEditor?
     package let status: @Sendable () async -> ComposeStatus
     package let apply: @Sendable (ComposeApply) async throws(BasaltError) -> ComposeDiff
     package var preview: @Sendable (ComposeApply) async throws(BasaltError) -> ComposeDiff = { _ throws(BasaltError) in throw .invalidRequestStructure(details: "compose diff is not available") }

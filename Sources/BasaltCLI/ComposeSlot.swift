@@ -30,6 +30,13 @@ actor ComposeSlot {
         return try await host.apply(request)
     }
 
+    func review(_ edit: ComposeBlockAPI.Edit) async throws(ComposeBlockAPI.Failure) -> ComposeBlockAPI.Preview {
+        guard let host else { throw .unavailable }
+        let result = try await host.review(edit)
+        guard self.host === host else { throw .changed }
+        return result
+    }
+
     func preview(_ request: ComposeApply) async throws(BasaltError) -> ComposeDiff {
         guard let host else { throw .serverBusy(retryAfterSeconds: 5) }
         return try await host.preview(request)
@@ -42,6 +49,7 @@ actor ComposeSlot {
 
     nonisolated var control: ComposeControl {
         var control = ComposeControl(status: { await self.status() }, apply: { request throws(BasaltError) in try await self.apply(request) })
+        control.editBlocks = { edit throws(ComposeBlockAPI.Failure) in try await self.review(edit) }
         control.preview = { request throws(BasaltError) in try await self.preview(request) }
         control.plan = { request throws(BasaltError) in try await self.plan(request) }
         control.parseSpec = { request throws(BasaltError) in try ComposeHost.parse(request) }

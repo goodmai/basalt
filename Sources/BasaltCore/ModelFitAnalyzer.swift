@@ -125,13 +125,38 @@ extension ModelFitAnalyzer {
         var ssdResidentBytes: Int64 = 0
         var sharedExpertBytes: Int64 = 0
         var weightCount = 0
+        var pairedWeightExperts: [String: Int] = [:]
+        var deferredPreScales: [DeferredPreScale] = []
         for url in shards {
-            guard let parsed = inspectShardPartition(at: url) else { return nil }
-            totalShardBytes += parsed.fileSize
-            expertBytes += parsed.expertBytes
-            ssdResidentBytes += parsed.ssdResidentBytes
-            sharedExpertBytes += parsed.sharedExpertBytes
-            weightCount += parsed.weightCount
+            let ok = autoreleasepool {
+                guard let header = readShardHeader(at: url),
+                      let parsed = partitionHeaderEntries(
+                          header.entries,
+                          headerLength: header.headerLength,
+                          fileSize: header.fileSize,
+                          pairedWeightExperts: [:]
+                      ) else { return false }
+                collectStackedWeightExperts(from: header.entries, into: &pairedWeightExperts)
+                collectDeferredPreScales(
+                    from: header.entries,
+                    headerLength: header.headerLength,
+                    fileSize: header.fileSize,
+                    into: &deferredPreScales
+                )
+                totalShardBytes += parsed.fileSize
+                expertBytes += parsed.expertBytes
+                ssdResidentBytes += parsed.ssdResidentBytes
+                sharedExpertBytes += parsed.sharedExpertBytes
+                weightCount += parsed.weightCount
+                return true
+            }
+            guard ok else { return nil }
+        }
+        for item in deferredPreScales {
+            if let experts = pairedWeightExperts[item.weightKey],
+               canStreamPreScale((spanBytes: item.spanBytes, shape: item.shape), experts: experts) {
+                expertBytes += Int64(item.spanBytes)
+            }
         }
         return weightCount > 0 ? StackedExpertsSummary(
             totalShardBytes: ByteCount(totalShardBytes),
@@ -140,7 +165,9 @@ extension ModelFitAnalyzer {
             sharedExpertBytes: ByteCount(sharedExpertBytes)
         ) : nil
     }
+}
 
+extension ModelFitAnalyzer {
     public static func classifyDirectory(
         _ directory: URL, workingSetBudget: ByteCount, kvBytes: ByteCount = .zero, streaming: ExpertStreaming = ExpertStreaming(),
         host: ExpertArenaHost = .current(), perLayerTableOnDisk: Bool = false
@@ -220,12 +247,16 @@ extension ModelFitAnalyzer {
     static func isDenseOrStackedFeedForwardKey(_ key: String) -> Bool {
         key.contains(".feed_forward.up_proj.") || key.contains(".feed_forward.down_proj.")
     }
+}
 
+extension ModelFitAnalyzer {
     static func stackedTensorBytes(
-        key: String, value: Any, headerLength: Int, fileSize: Int64
+        key: String, entries: [String: Any], headerLength: Int, fileSize: Int64,
+        pairedWeightExperts: [String: Int]? = nil
     ) -> (bytes: Int64, isWeight: Bool)? {
         let payloadLimit = fileSize - 8 - Int64(headerLength)
-        guard let parsed = stackedTensorSpanAndShape(value: value, payloadLimit: payloadLimit) else { return nil }
+        guard let value = entries[key],
+              let parsed = stackedTensorSpanAndShape(value: value, payloadLimit: payloadLimit) else { return nil }
         if isDenseOrStackedFeedForwardKey(key) && parsed.shape.count <= 2 {
             return (0, false)
         }
@@ -233,11 +264,23 @@ extension ModelFitAnalyzer {
             guard parsed.shape.count == 3, parsed.shape[0] > 1, parsed.spanBytes % parsed.shape[0] == 0 else { return nil }
             return (Int64(parsed.spanBytes), true)
         }
+        if key.hasSuffix(".pre_scale") {
+            let weightKey = String(key.dropLast("pre_scale".count)) + "weight"
+            let experts: Int?
+            if let pairedWeightExperts {
+                experts = pairedWeightExperts[weightKey]
+            } else if let weight = entries[weightKey] as? [String: Any],
+                      let shape = weight["shape"] as? [Int], shape.count == 3 {
+                experts = shape[0]
+            } else {
+                experts = nil
+            }
+            guard let experts, canStreamPreScale(parsed, experts: experts) else { return (0, false) }
+            return (Int64(parsed.spanBytes), false)
+        }
         return auxiliaryStackedBytes(key: key, shape: parsed.shape, spanBytes: parsed.spanBytes)
     }
-}
 
-extension ModelFitAnalyzer {
     public static func photonKVFootprint(
         directory: URL,
         contextLength: Int = residentContextFloor
@@ -264,10 +307,11 @@ extension ModelFitAnalyzer {
         return ByteCount(estimate.activeBytes(for: mode ?? config.decodingMode))
     }
 
-    private static func stackedTensorSpanAndShape(
+    static func stackedTensorSpanAndShape(
         value: Any, payloadLimit: Int64
     ) -> (spanBytes: Int, shape: [Int])? {
         guard let entry = value as? [String: Any], let shape = entry["shape"] as? [Int],
+              shape.allSatisfy({ $0 > 0 }),
               let offsets = entry["data_offsets"] as? [Int], offsets.count == 2,
               0 <= offsets[0], offsets[0] < offsets[1], Int64(offsets[1]) <= payloadLimit else {
             return nil
@@ -275,14 +319,25 @@ extension ModelFitAnalyzer {
         return (offsets[1] - offsets[0], shape)
     }
 
+    private static func canStreamPreScale(_ table: (spanBytes: Int, shape: [Int]), experts: Int) -> Bool {
+        guard experts > 1, table.shape.count == 2, table.shape[0] == experts, table.spanBytes.isMultiple(of: experts) else {
+            return false
+        }
+        return !ExpertStreaming.keepsPreScaleResident(bytesPerExpert: table.spanBytes / experts)
+    }
+
     private static func auxiliaryStackedBytes(
         key: String, shape: [Int], spanBytes: Int
     ) -> (bytes: Int64, isWeight: Bool)? {
         if [".scales", ".biases", ".bias", ".global_scale", "_proj_scale"].contains(where: key.hasSuffix) {
             guard !shape.isEmpty, shape[0] > 1, spanBytes % shape[0] == 0 else { return nil }
+            if key.hasSuffix(".global_scale") {
+                guard shape.count == 1 else { return nil }
+                return (0, false)
+            }
             return (Int64(spanBytes), false)
         }
-        let expectedRank = key.hasSuffix(".codebook") ? 3 : ([".pre_scale", ".levels"].contains(where: key.hasSuffix) ? 2 : 0)
+        let expectedRank = key.hasSuffix(".codebook") ? 3 : (key.hasSuffix(".levels") ? 2 : 0)
         guard expectedRank > 0, shape.count == expectedRank, shape[0] > 1, spanBytes % shape[0] == 0 else {
             return (0, false)
         }
@@ -363,6 +418,7 @@ extension ModelFitAnalyzer {
     ) -> (bytes: Int64, isWeight: Bool)? {
         let payloadLimit = fileSize - 8 - Int64(headerLength)
         guard let entry = value as? [String: Any], let shape = entry["shape"] as? [Int],
+              shape.allSatisfy({ $0 > 0 }),
               let offsets = entry["data_offsets"] as? [Int], offsets.count == 2,
               0 <= offsets[0], offsets[0] < offsets[1], Int64(offsets[1]) <= payloadLimit else {
             return nil
@@ -373,8 +429,8 @@ extension ModelFitAnalyzer {
             return (spanBytes, true)
         }
         if key.hasSuffix(".global_scale") {
-            guard shape.count <= 1 else { return nil }
-            return (spanBytes, false)
+            guard shape.isEmpty || shape == [1] else { return nil }
+            return (0, false)
         }
         if key.hasSuffix(".scales") || key.hasSuffix(".biases") || key.hasSuffix(".bias") {
             guard !shape.isEmpty else { return nil }

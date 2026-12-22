@@ -426,3 +426,46 @@ struct ComposeBlockRevisionTests {
         #expect(payload.composeYAML != original && state.compiledYAML == original)
     }
 }
+
+extension ComposeBlockImportTests {
+    @Test("Keep a model reply policy through layout edits, block import and removal")
+    func directReplyThinking() throws {
+        var state = ComposeBlockBuilderState(mode: .pro, selectedTab: .composeBuilder)
+        let initial = state.compiledYAML
+        let revision = state.mutationGeneration
+        #expect(!initial.contains("enable_thinking"))
+        _ = ComposeBlockBuilderReducer.reduce(&state, .setNodeThinking(id: "rag_lookup", enabled: true))
+        #expect(state.mutationGeneration == revision)
+        _ = ComposeBlockBuilderReducer.reduce(&state, .setNodeThinking(id: "primary_llm", enabled: false))
+        #expect(state.mutationGeneration == revision &+ 1)
+        _ = ComposeBlockBuilderReducer.reduce(&state, .setNodeThinking(id: "final_out", enabled: true))
+        _ = ComposeBlockBuilderReducer.reduce(&state, .updateNodePosition(id: "primary_llm", x: 25, y: 30))
+        let yaml = state.compiledYAML
+        #expect(yaml.contains("enable_thinking: false") && yaml.contains("enable_thinking: true"))
+        let document = try ComposeFile.importBlocks(yaml)
+        #expect(document.graph.nodes.map(\.enableThinking) == [nil, false, nil, true])
+        let parsed = try ComposeFile.parse(yaml, file: "blocks")
+        #expect(ComposeFile.editableGraph(parsed))
+        _ = ComposeBlockBuilderReducer.reduce(&state, .setNodeThinking(id: "primary_llm", enabled: nil))
+        _ = ComposeBlockBuilderReducer.reduce(&state, .setNodeThinking(id: "final_out", enabled: nil))
+        #expect(state.compiledYAML == initial)
+    }
+
+    @Test("A graph edit cannot silently override an open YAML draft")
+    func policyAgainstDraft() throws {
+        var state = ComposeBlockBuilderState(mode: .pro, selectedTab: .composeBuilder)
+        let source = state.compiledYAML
+        let document = try ComposeFile.importBlocks(source)
+        _ = ComposeBlockBuilderReducer.reduce(&state, .editYAML(source))
+        let generation = state.mutationGeneration
+        _ = ComposeBlockBuilderReducer.reduce(&state, .setNodeThinking(id: "final_out", enabled: true))
+        _ = ComposeBlockBuilderReducer.reduce(&state, .acceptYAML(document, generation: generation))
+        #expect(state.isEditingYAML && state.yamlDraft == source)
+        #expect(state.graph.nodes.allSatisfy { $0.enableThinking == nil })
+        var unsupported = state.graph
+        unsupported.nodes[0].enableThinking = true
+        #expect(throws: ComposeBlockCompileError.self) {
+            try unsupported.compileComposeV3YAML(name: "demo")
+        }
+    }
+}

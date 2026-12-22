@@ -13,6 +13,7 @@ public struct WorkspaceStudioStores {
     public let fineTuning: FineTuningStudioStore
     let localStudio: LocalStudioStore
     public let composeBuilder: ComposeBlockBuilderStore
+    let composeNotice = ComposeDeploymentNotice()
     public let proWorkstation: ProWorkstationStore
     public let labs: LabsQuestStore
 

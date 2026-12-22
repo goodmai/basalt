@@ -12,6 +12,7 @@ extension TinyModel {
         eosTokenIdsJSON: String = "11",
         pattern: String = "ME*E",
         nRoutedExperts: Int = 8,
+        expertWidth: Int = 32,
         extraJSON: String = ""
     ) -> String {
         let extra = extraJSON.isEmpty ? "" : "\(extraJSON), "
@@ -22,7 +23,7 @@ extension TinyModel {
              "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
              "mamba_num_heads": 4, "mamba_head_dim": 16, "ssm_state_size": 16,
              "conv_kernel": 4, "n_groups": 2, "intermediate_size": 128,
-             "moe_intermediate_size": 32, "moe_shared_expert_intermediate_size": 64,
+             "moe_intermediate_size": \(expertWidth), "moe_shared_expert_intermediate_size": 64,
              "n_routed_experts": \(nRoutedExperts), "num_experts_per_tok": 2, "n_shared_experts": 1,
              "n_group": 1, "topk_group": 1, "norm_topk_prob": true, "routed_scaling_factor": 2.5,
              "mlp_hidden_act": "relu2", "rescale_prenorm_residual": true,
@@ -36,12 +37,14 @@ extension TinyModel {
         eosTokenIdsJSON: String = "11",
         pattern: String = "ME*E",
         nRoutedExperts: Int = 8,
+        expertWidth: Int = 32,
         extraJSON: String = ""
     ) throws -> NemotronLightningModel {
         let cfg = nemotronCascade3Config(
             eosTokenIdsJSON: eosTokenIdsJSON,
             pattern: pattern,
             nRoutedExperts: nRoutedExperts,
+            expertWidth: expertWidth,
             extraJSON: extraJSON
         )
         let model = try withRandomState(MLXRandom.RandomState(seed: seed)) {

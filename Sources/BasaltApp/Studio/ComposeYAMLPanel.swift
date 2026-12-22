@@ -2,6 +2,26 @@ import BasaltAppCore
 import BasaltCore
 import SwiftUI
 
+struct ComposeThinkingPicker: View {
+    let store: ComposeBlockBuilderStore
+    let node: ComposeBlockNode
+
+    var body: some View {
+        let revision = store.state.mutationGeneration
+        let key = node.enableThinking.map { $0 ? "studio.compose.enabled" : "studio.compose.disabled" } ?? "studio.compose.inherit"
+        let selection = Binding(get: { node.enableThinking }, set: {
+            guard store.state.mutationGeneration == revision, store.state.selectedNodeID == node.id else { return }
+            store.send(.setNodeThinking(id: node.id, enabled: $0))
+        })
+        Picker("studio.compose.thinking", selection: selection) {
+            Text("studio.compose.inherit").tag(Bool?.none)
+            Text("studio.compose.enabled").tag(Bool?.some(true))
+            Text("studio.compose.disabled").tag(Bool?.some(false))
+        }
+        .workspaceMenu("studio.compose.thinking", value: Text(LocalizedStringKey(key)))
+    }
+}
+
 struct ComposeYAMLPanel: View {
     let store: ComposeBlockBuilderStore
     let model: AppModel?
@@ -29,14 +49,24 @@ struct ComposeYAMLPanel: View {
         let job = flow.pending(for: target)
         VStack(alignment: .leading, spacing: 10) {
             Text("studio.compose.yaml_title").font(.headline)
-            Text("compose.review.limits").font(.callout).foregroundStyle(.secondary)
+            Text(LocalizedStringKey(state.canEditRawYAML ? "compose.live.intro" : "compose.review.limits"))
+                .font(.callout).foregroundStyle(.secondary)
             if state.isEditingYAML && state.canEditRawYAML {
-                editor
+                ComposeSourceEditor(store: store, target: target, active: active, locked: job?.mutation != nil)
+                    .disabled(job?.mutation != nil)
                 ComposeDraftHint(source: state.reviewSource)
             } else {
                 sourcePreview(state.compiledYAML)
             }
             controls(state, target: target, busy: job != nil)
+            interruption(target)
+            if let target, state.canEditRawYAML {
+                Button("compose.live.discover", systemImage: "clock.arrow.circlepath") {
+                    guard current == target else { return }
+                    flow.discover(target)
+                }
+                .disabled(job != nil)
+            }
             if target == nil {
                 if model?.checkingStudioAccess == true { ProgressView("Loading…") }
                 else { Text("compose.review.access").font(.callout) }
@@ -46,33 +76,19 @@ struct ComposeYAMLPanel: View {
             }
         }
         .task(id: job) {
-            guard let job, let model, !Task.isCancelled, job == flow.pending(for: current) else { return }
+            guard let job, let model, !Task.isCancelled, flow.take(job, current: current) else { return }
             let response = await model.supervisor.reviewCompose(store.state, for: job)
-            guard !Task.isCancelled, job == flow.pending(for: current) else { return }
+            guard job == flow.pending(for: job.target) else { return }
+            guard !Task.isCancelled, current == job.target else { return invalidate() }
             if let action = flow.finish(response, for: job, current: current, state: store.state) {
                 store.send(action)
+            } else if case .failure(.uncertain)? = flow.visible(for: current)?.1 {
+                invalidate()
             }
         }
         .onChange(of: target) { invalidate() }
         .onChange(of: state.mutationGeneration) { reverting = nil }
         .onDisappear { invalidate() }
-    }
-
-    private var editor: some View {
-        TextEditor(text: Binding(
-            get: { store.state.yamlDraft ?? "" },
-            set: { source in
-                guard active, store.state.canEditRawYAML, store.state.isEditingYAML else { return }
-                if store.state.yamlDraft?.utf8.elementsEqual(source.utf8) != true { store.send(.editYAML(source)) }
-            }
-        ))
-        .font(.body.monospaced())
-        .autocorrectionDisabled()
-        .frame(minHeight: 220)
-        .padding(6)
-        .background(Color(nsColor: .textBackgroundColor), in: .rect(cornerRadius: 8))
-        .accessibilityLabel(Text("Compose YAML editor"))
-        .accessibilityHint(Text("compose.review.editorHint"))
     }
 
     private func sourcePreview(_ yaml: String) -> some View {
@@ -93,10 +109,13 @@ struct ComposeYAMLPanel: View {
     private func controls(_ state: ComposeBlockBuilderState, target: ComposeReviewTarget?, busy: Bool) -> some View {
         HStack(spacing: 10) {
             if busy {
-                ProgressView().controlSize(.small).accessibilityLabel(Text("compose.review.checking"))
-                Button("compose.review.stop") {
+                let mutation = flow.pending(for: target)?.mutation != nil
+                ProgressView().controlSize(.small)
+                    .accessibilityLabel(Text("compose.review.checking"))
+                    .accessibilityHidden(mutation)
+                Button(LocalizedStringKey(mutation ? "compose.live.stop" : "compose.review.stop")) {
                     guard current == target else { return }
-                    flow.begin(nil)
+                    invalidate()
                 }
             } else {
                 Button("compose.review.check") {
@@ -106,7 +125,9 @@ struct ComposeYAMLPanel: View {
                 .keyboardShortcut(.return, modifiers: .command)
                 .disabled(target == nil || state.reviewSource.isEmpty)
             }
-            if state.isEditingYAML {
+            if flow.pending(for: target)?.mutation != nil {
+                Text("compose.live.sending").font(.callout)
+            } else if state.isEditingYAML {
                 Button("Cancel") {
                     guard active, store.state.isEditingYAML, store.state.mutationGeneration == state.mutationGeneration else { return }
                     flow.begin(nil)
@@ -129,7 +150,8 @@ struct ComposeYAMLPanel: View {
 
     private func invalidate() {
         reverting = nil
-        flow.begin(nil)
+        let interrupted = flow.detach()
+        model?.studioStores.composeNotice.interrupt(interrupted)
     }
 
     private func revertButton(_ state: ComposeBlockBuilderState) -> some View {
@@ -165,13 +187,50 @@ struct ComposeYAMLPanel: View {
             Text("compose.review.previewNote").font(.callout)
             if workstation { ComposeReviewMirror(source: source) }
         case .live(let preview):
-            ComposePreviewOutcome(preview: preview)
-            if workstation { ComposeReviewMirror(source: state.compiledYAML) }
+            live(preview, ticket: ticket, state: state)
         case .preview(let document, let delta):
             ComposeReplacementPreview(delta: delta, hasOriginal: !state.compiledYAML.isEmpty) {
                 flow.confirm(ticket, current: current)
             }
             if workstation { ComposeReviewMirror(source: document.yaml) }
+        }
+    }
+}
+
+private extension ComposeYAMLPanel {
+    @ViewBuilder func interruption(_ target: ComposeReviewTarget?) -> some View {
+        if let notice = model?.studioStores.composeNotice, notice.visible(for: target) {
+            ComposeReviewError(failure: .uncertain)
+            Button("compose.live.dismiss") {
+                if current == target { notice.acknowledge(target) }
+            }
+        }
+    }
+
+    @ViewBuilder func live(
+        _ preview: ComposeBlockAPI.Preview, ticket: ComposeReviewFlow.Ticket, state: ComposeBlockBuilderState
+    ) -> some View {
+        if let operation = ticket.mutation {
+            if operation == .apply {
+                Label("compose.live.applied", systemImage: "checkmark.circle")
+                if workstation {
+                    SimpleComposeControl(model: model, state: state, name: state.pipelineName, title: state.pipelineName)
+                }
+            } else {
+                Label("compose.live.restored", systemImage: "checkmark.circle")
+            }
+        } else if ticket.discovering && preview.status == .unchanged && preview.canRollback == false {
+            Text("compose.live.noRestore")
+        } else {
+            ComposePreviewOutcome(preview: preview)
+            if state.canEditRawYAML, let operation = preview.operation {
+                ComposeLiveAction(operation: operation) {
+                    guard store.state.canEditRawYAML else { return }
+                    flow.execute(operation, offered: ticket, current: current)
+                }
+                .id(ticket.displayID)
+            }
+            if workstation && !ticket.discovering { ComposeReviewMirror(source: state.compiledYAML) }
         }
     }
 }
@@ -182,7 +241,10 @@ struct ComposePreviewOutcome: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             switch preview.status {
-            case .ready: Label("compose.review.ready", systemImage: "list.bullet.clipboard")
+            case .ready:
+                if preview.operation == .rollback { Label("compose.live.previous", systemImage: "arrow.uturn.backward") }
+                else { Label("compose.review.ready", systemImage: "list.bullet.clipboard") }
+            case .unchanged: Label("compose.live.unchanged", systemImage: "equal.circle")
             case .restart: Label("compose.review.restart", systemImage: "arrow.clockwise.circle")
             case .refused: Label("compose.review.refused", systemImage: "exclamationmark.triangle")
             }
@@ -282,11 +344,13 @@ struct ComposeReviewError: View {
         switch failure {
         case .access: "compose.review.access"
         case .unavailable: "compose.review.unavailable"
+        case .uncertain: "compose.live.uncertain"
         case .incompatible: "compose.review.incompatible"
         case .ambiguous: "compose.review.ambiguous"
         case .changed: "compose.review.changed"
         case .refused: "compose.review.refused"
-        case .notRunning: "compose.review.notRunning"
+        case .notRunning: "compose.live.notRunning"
+        case .degraded: "compose.live.degraded"
         case .source(.duplicateKey): "compose.review.duplicate"
         case .source(.invalid): "compose.review.invalid"
         case .source(.wouldChangeSource): "compose.review.loss"
