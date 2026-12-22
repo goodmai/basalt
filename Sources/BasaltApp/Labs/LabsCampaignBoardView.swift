@@ -325,12 +325,12 @@ private struct LabsInteractiveBoardGridView: View {
 
     private var replayControls: some View {
         HStack(spacing: 8) {
-            Button("|<") { _ = store.handleBoardKey(.replayStart) }.buttonStyle(WorkspaceActionStyle())
-            Button("<") { _ = store.handleBoardKey(.stepBack) }.buttonStyle(WorkspaceActionStyle())
+            Button { _ = store.handleBoardKey(.replayStart) } label: { Text(verbatim: "|<") }.buttonStyle(WorkspaceActionStyle())
+            Button { _ = store.handleBoardKey(.stepBack) } label: { Text(verbatim: "<") }.buttonStyle(WorkspaceActionStyle())
             Text(verbatim: "Ply \(store.board.replayIndex) / \(max(0, store.board.history.count - 1))")
                 .font(.caption.monospacedDigit())
-            Button(">") { _ = store.handleBoardKey(.stepForward) }.buttonStyle(WorkspaceActionStyle())
-            Button(">|") { _ = store.handleBoardKey(.replayEnd) }.buttonStyle(WorkspaceActionStyle())
+            Button { _ = store.handleBoardKey(.stepForward) } label: { Text(verbatim: ">") }.buttonStyle(WorkspaceActionStyle())
+            Button { _ = store.handleBoardKey(.replayEnd) } label: { Text(verbatim: ">|") }.buttonStyle(WorkspaceActionStyle())
             Spacer()
             Text(verbatim: "Cursor \(store.board.cursor.notation(in: store.board.kind))")
                 .font(.caption.monospaced())

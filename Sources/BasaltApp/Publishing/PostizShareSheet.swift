@@ -221,7 +221,7 @@ public struct PostizShareSheet: View {
             }
             .pickerStyle(.segmented)
             if viewModel.state.modeChoice == .schedule {
-                TextField("2026-12-24T12:00:00Z", text: $viewModel.state.scheduledAtISO8601)
+                TextField(text: $viewModel.state.scheduledAtISO8601, prompt: Text(verbatim: "2026-12-24T12:00:00Z")) { EmptyView() }
                     .textFieldStyle(.roundedBorder)
             }
             HStack(spacing: 16) {

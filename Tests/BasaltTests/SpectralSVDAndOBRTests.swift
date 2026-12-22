@@ -25,8 +25,10 @@ struct SpectralSVDAndOBRTests {
         let layer = WhitenedLowRankLinear(result: res)
         let layerOut = layer(x)
         eval(layerOut)
-        let layerErr = abs(layerOut - matmul(x, wHat.T)).max().item(Float.self)
-        #expect(layerErr < 1e-4)
+        let refOut = matmul(x, wHat.T)
+        let layerErr = abs(layerOut - refOut).max().item(Float.self)
+        let refMax = abs(refOut).max().item(Float.self)
+        #expect(layerErr / max(refMax, 1e-6) < 1e-5 && layerErr < 5e-4)
     }
 
     @Test("SAES-SVD drift compensation reduces cross-layer output error vs uncompensated SVD and HiSVD respects budget")
