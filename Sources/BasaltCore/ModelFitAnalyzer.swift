@@ -307,7 +307,7 @@ extension ModelFitAnalyzer {
         return ByteCount(estimate.activeBytes(for: mode ?? config.decodingMode))
     }
 
-    private static func stackedTensorSpanAndShape(
+    static func stackedTensorSpanAndShape(
         value: Any, payloadLimit: Int64
     ) -> (spanBytes: Int, shape: [Int])? {
         guard let entry = value as? [String: Any], let shape = entry["shape"] as? [Int],
