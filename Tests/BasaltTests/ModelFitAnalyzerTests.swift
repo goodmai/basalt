@@ -266,6 +266,74 @@ extension ModelFitAnalyzerTests {
         let unpairedSummary = try #require(ModelFitAnalyzer.stackedExperts(in: unpairedDir))
         #expect(unpairedSummary.expertBytes.rawValue == Int64(weightBytes))
     }
+}
+
+extension ModelFitAnalyzerTests {
+    private static func writeFixtureShard(
+        in dir: URL,
+        name: String,
+        entries: [String: Any],
+        payloadBytes: Int
+    ) throws {
+        try Self.writeMinimalSafetensors(at: dir.appending(component: name), entries: entries, payloadBytes: payloadBytes)
+    }
+
+    private static func makeFiveShardFixture(
+        at multiDir: URL,
+        weightBytes: Int,
+        preScaleBytes: Int
+    ) throws {
+        let fm = FileManager.default
+        let denseBytes = 64
+        let meta: [String: Any] = ["note": String(repeating: "x", count: 65_536)]
+        let weightEntry: [String: Any] = ["shape": [8, 1, 1], "data_offsets": [0, weightBytes], "dtype": "U32"]
+        let preScaleEntry: [String: Any] = ["shape": [8, 5120], "data_offsets": [0, preScaleBytes], "dtype": "BF16"]
+        let denseEntry: [String: Any] = ["shape": [16], "data_offsets": [0, denseBytes], "dtype": "F32"]
+        try fm.createDirectory(at: multiDir, withIntermediateDirectories: true)
+        try Data(#"{"model_type":"nemotron_h"}"#.utf8).write(to: multiDir.appending(component: "config.json"))
+        try Self.writeFixtureShard(
+            in: multiDir,
+            name: "model-00001-of-00005.safetensors",
+            entries: ["__metadata__": meta, "backbone.layers.1.mixer.switch_mlp.fc1.pre_scale": preScaleEntry],
+            payloadBytes: preScaleBytes
+        )
+        try Self.writeFixtureShard(
+            in: multiDir,
+            name: "model-00002-of-00005.safetensors",
+            entries: ["__metadata__": meta, "backbone.layers.0.norm.weight": denseEntry],
+            payloadBytes: denseBytes
+        )
+        try Self.writeFixtureShard(
+            in: multiDir,
+            name: "model-00003-of-00005.safetensors",
+            entries: ["__metadata__": meta, "backbone.layers.2.norm.weight": denseEntry],
+            payloadBytes: denseBytes
+        )
+        try Self.writeFixtureShard(
+            in: multiDir,
+            name: "model-00004-of-00005.safetensors",
+            entries: [
+                "__metadata__": meta,
+                "backbone.layers.1.mixer.switch_mlp.fc1.weight": weightEntry,
+                "backbone.layers.3.mixer.switch_mlp.fc2.weight": [
+                    "shape": [8, 1, 1], "data_offsets": [weightBytes, 2 * weightBytes], "dtype": "U32"
+                ]
+            ],
+            payloadBytes: 2 * weightBytes
+        )
+        try Self.writeFixtureShard(
+            in: multiDir,
+            name: "model-00005-of-00005.safetensors",
+            entries: [
+                "__metadata__": meta,
+                "backbone.layers.3.mixer.switch_mlp.fc2.pre_scale": preScaleEntry,
+                "backbone.layers.9.mixer.switch_mlp.fc1.pre_scale": [
+                    "shape": [8, 5120], "data_offsets": [preScaleBytes, 2 * preScaleBytes], "dtype": "BF16"
+                ]
+            ],
+            payloadBytes: 2 * preScaleBytes
+        )
+    }
 
     @Test("ModelFitAnalyzer resolves cross-shard pre_scale across many shards with large irrelevant metadata in bounded memory (#1686)")
     func multiShardMetadataBoundedCrossShardPairing() throws {
@@ -276,80 +344,26 @@ extension ModelFitAnalyzerTests {
 
         let preScaleBytes = 8 * 5120 * 2
         let weightBytes = 32
-        let denseBytes = 64
-        let noise = String(repeating: "x", count: 65_536)
-        let meta: [String: Any] = ["note": noise]
-        let weightEntry: [String: Any] = ["shape": [8, 1, 1], "data_offsets": [0, weightBytes], "dtype": "U32"]
-        let preScaleEntry: [String: Any] = ["shape": [8, 5120], "data_offsets": [0, preScaleBytes], "dtype": "BF16"]
-        let denseEntry: [String: Any] = ["shape": [16], "data_offsets": [0, denseBytes], "dtype": "F32"]
-        let cfg = Data(#"{"model_type":"nemotron_h"}"#.utf8)
-
         let multiDir = root.appending(path: "multi")
-        try fm.createDirectory(at: multiDir, withIntermediateDirectories: true)
-        try cfg.write(to: multiDir.appending(component: "config.json"))
-        try Self.writeMinimalSafetensors(
-            at: multiDir.appending(component: "model-00001-of-00005.safetensors"),
-            entries: ["__metadata__": meta, "backbone.layers.1.mixer.switch_mlp.fc1.pre_scale": preScaleEntry],
-            payloadBytes: preScaleBytes
-        )
-        try Self.writeMinimalSafetensors(
-            at: multiDir.appending(component: "model-00002-of-00005.safetensors"),
-            entries: ["__metadata__": meta, "backbone.layers.0.norm.weight": denseEntry],
-            payloadBytes: denseBytes
-        )
-        try Self.writeMinimalSafetensors(
-            at: multiDir.appending(component: "model-00003-of-00005.safetensors"),
-            entries: ["__metadata__": meta, "backbone.layers.2.norm.weight": denseEntry],
-            payloadBytes: denseBytes
-        )
-        try Self.writeMinimalSafetensors(
-            at: multiDir.appending(component: "model-00004-of-00005.safetensors"),
-            entries: [
-                "__metadata__": meta,
-                "backbone.layers.1.mixer.switch_mlp.fc1.weight": weightEntry,
-                "backbone.layers.3.mixer.switch_mlp.fc2.weight": [
-                    "shape": [8, 1, 1], "data_offsets": [weightBytes, 2 * weightBytes], "dtype": "U32"
-                ]
-            ],
-            payloadBytes: 2 * weightBytes
-        )
-        try Self.writeMinimalSafetensors(
-            at: multiDir.appending(component: "model-00005-of-00005.safetensors"),
-            entries: [
-                "__metadata__": meta,
-                "backbone.layers.3.mixer.switch_mlp.fc2.pre_scale": preScaleEntry,
-                "backbone.layers.9.mixer.switch_mlp.fc1.pre_scale": [
-                    "shape": [8, 5120], "data_offsets": [preScaleBytes, 2 * preScaleBytes], "dtype": "BF16"
-                ]
-            ],
-            payloadBytes: 2 * preScaleBytes
-        )
+        try Self.makeFiveShardFixture(at: multiDir, weightBytes: weightBytes, preScaleBytes: preScaleBytes)
         let multiSummary = try #require(ModelFitAnalyzer.stackedExperts(in: multiDir))
-        let expectedPaired = Int64(2 * weightBytes + 2 * preScaleBytes)
-        #expect(multiSummary.expertBytes.rawValue == expectedPaired)
+        #expect(multiSummary.expertBytes.rawValue == Int64(2 * weightBytes + 2 * preScaleBytes))
 
         let singleDir = root.appending(path: "single")
         try fm.createDirectory(at: singleDir, withIntermediateDirectories: true)
-        try cfg.write(to: singleDir.appending(component: "config.json"))
+        try Data(#"{"model_type":"nemotron_h"}"#.utf8).write(to: singleDir.appending(component: "config.json"))
         let o1 = weightBytes
         let o2 = o1 + preScaleBytes
         let o3 = o2 + weightBytes
         let o4 = o3 + preScaleBytes
-        try Self.writeMinimalSafetensors(
-            at: singleDir.appending(component: "model.safetensors"),
+        try Self.writeFixtureShard(
+            in: singleDir,
+            name: "model.safetensors",
             entries: [
-                "backbone.layers.1.mixer.switch_mlp.fc1.weight": [
-                    "shape": [8, 1, 1], "data_offsets": [0, o1], "dtype": "U32"
-                ],
-                "backbone.layers.1.mixer.switch_mlp.fc1.pre_scale": [
-                    "shape": [8, 5120], "data_offsets": [o1, o2], "dtype": "BF16"
-                ],
-                "backbone.layers.3.mixer.switch_mlp.fc2.weight": [
-                    "shape": [8, 1, 1], "data_offsets": [o2, o3], "dtype": "U32"
-                ],
-                "backbone.layers.3.mixer.switch_mlp.fc2.pre_scale": [
-                    "shape": [8, 5120], "data_offsets": [o3, o4], "dtype": "BF16"
-                ]
+                "backbone.layers.1.mixer.switch_mlp.fc1.weight": ["shape": [8, 1, 1], "data_offsets": [0, o1], "dtype": "U32"],
+                "backbone.layers.1.mixer.switch_mlp.fc1.pre_scale": ["shape": [8, 5120], "data_offsets": [o1, o2], "dtype": "BF16"],
+                "backbone.layers.3.mixer.switch_mlp.fc2.weight": ["shape": [8, 1, 1], "data_offsets": [o2, o3], "dtype": "U32"],
+                "backbone.layers.3.mixer.switch_mlp.fc2.pre_scale": ["shape": [8, 5120], "data_offsets": [o3, o4], "dtype": "BF16"]
             ],
             payloadBytes: o4
         )
