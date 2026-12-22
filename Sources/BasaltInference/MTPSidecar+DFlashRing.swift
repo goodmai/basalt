@@ -63,20 +63,19 @@ extension DFlashSidecarAdapter {
         dflashDict: [String: Any],
         root: [String: Any]
     ) throws(MTPSidecarError) {
-        let explicit = try parseOptionalExactBool(dflashDict, key: "use_candidate_selector")
-            ?? parseOptionalExactBool(root, key: "use_candidate_selector")
+        let explicit = try firstExactBool([(dflashDict, "use_candidate_selector"), (root, "use_candidate_selector")])
         if explicit == false {
             cfg.useCandidateSelector = false
             return
         }
-        let selectorRank = try parseOptionalExactInt(dflashDict, key: "selector_rank")
-            ?? parseOptionalExactInt(root, key: "selector_rank")
-        let selectorTopK = try parseOptionalExactInt(dflashDict, key: "selector_top_k")
-            ?? parseOptionalExactInt(root, key: "selector_top_k")
-        let selectorVocab = try parseOptionalExactInt(dflashDict, key: "selector_vocab_size")
-            ?? parseOptionalExactInt(dflashDict, key: "draft_vocab_size")
-            ?? parseOptionalExactInt(root, key: "draft_vocab_size")
-            ?? parseOptionalExactInt(root, key: "vocab_size")
+        let selectorRank = try firstExactInt([(dflashDict, "selector_rank"), (root, "selector_rank")])
+        let selectorTopK = try firstExactInt([(dflashDict, "selector_top_k"), (root, "selector_top_k")])
+        let selectorVocab = try firstExactInt([
+            (dflashDict, "selector_vocab_size"),
+            (dflashDict, "draft_vocab_size"),
+            (root, "draft_vocab_size"),
+            (root, "vocab_size"),
+        ])
         guard explicit == true || selectorRank != nil || selectorTopK != nil else { return }
         guard let rank = selectorRank, let vocab = selectorVocab else {
             throw .malformed("candidate_selector requires exact selector_rank and selector_vocab_size/draft_vocab_size")
@@ -92,6 +91,24 @@ extension DFlashSidecarAdapter {
         cfg.selectorTopK = topK
         cfg.selectorVocabSize = vocab
         cfg.useCandidateSelector = true
+    }
+
+    private static func firstExactInt(_ sources: [([String: Any], String)]) throws(MTPSidecarError) -> Int? {
+        for (dict, key) in sources {
+            if let value = try parseOptionalExactInt(dict, key: key) {
+                return value
+            }
+        }
+        return nil
+    }
+
+    private static func firstExactBool(_ sources: [([String: Any], String)]) throws(MTPSidecarError) -> Bool? {
+        for (dict, key) in sources {
+            if let value = try parseOptionalExactBool(dict, key: key) {
+                return value
+            }
+        }
+        return nil
     }
 
     private static func parseOptionalExactInt(_ dict: [String: Any], key: String) throws(MTPSidecarError) -> Int? {
