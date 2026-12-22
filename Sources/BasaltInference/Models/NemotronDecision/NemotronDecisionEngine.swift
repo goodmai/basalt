@@ -81,21 +81,25 @@ public actor NemotronDecisionEngine: DecisionEngine {
         guard let model, let tokenizer else { throw .modelNotLoaded }
         let names = request.questions.keys.sorted()
         let questions = names.map { request.questions[$0]! }
+        let candidates = questions.reduce(0) { $0 + SystemOneCore.options($1).keys.count }
+        guard candidates <= 1_024 else {
+            throw .invalidRequestStructure(details: "nemotron decision: single read exceeds 1024 candidates")
+        }
+        var codes: [[String]] = []
         var labelIDsList: [[Int]] = []
         labelIDsList.reserveCapacity(questions.count)
         for question in questions {
-            labelIDsList.append(try Self.resolveLabelIDs(
+            let labels = try Self.resolveLabelIDs(
                 question: question,
                 manifest: manifest,
                 tokenizer: tokenizer,
                 vocabSize: config.vocabSize,
                 modelID: modelID
-            ))
+            )
+            labelIDsList.append(labels.ids)
+            codes.append(labels.codes)
         }
-        if layout != .stateSeesOwnQuestion, labelIDsList.reduce(0, { $0 + $1.count }) > 1_024 {
-            throw .invalidRequestStructure(details: "nemotron decision: shared read exceeds 1024 candidates")
-        }
-        let packed = try prepareRead(state: request.state, questions: questions, tokenizer: tokenizer)
+        let packed = try prepareRead(state: request.state, questions: questions, codes: codes, tokenizer: tokenizer)
         let scoreRows = try evaluateReadouts(model: model, packed: packed, labelIDsList: labelIDsList)
         guard generation == epoch, self.model != nil else { throw .modelNotLoaded }
         let calibrated = request.calibrated != false
@@ -164,7 +168,7 @@ extension NemotronDecisionEngine {
         tokenizer: any MLXLMCommon.Tokenizer,
         vocabSize: Int,
         modelID: String
-    ) throws(BasaltError) -> [Int] {
+    ) throws(BasaltError) -> (ids: [Int], codes: [String]) {
         let optionCount = SystemOneCore.options(question).keys.count
         let labels = manifest.labels(for: question.type)
         guard labels.count >= optionCount else {
@@ -172,6 +176,7 @@ extension NemotronDecisionEngine {
                 details: "nemotron decision '\(modelID)': decision.json defines \(labels.count) \(question.type.rawValue) label(s), need \(optionCount)"
             )
         }
+        var codes: [String] = []
         var resolved: [Int] = []
         var seen: Set<Int> = []
         resolved.reserveCapacity(optionCount)
@@ -197,15 +202,36 @@ extension NemotronDecisionEngine {
             guard seen.insert(tokenID).inserted else {
                 throw .modelConfigurationInvalid(path: modelID, reason: "decision.json contains duplicate label token ID \(tokenID) for \(question.type.rawValue)")
             }
+            let code = try labelCode(entry, tokenizer: tokenizer, modelID: modelID)
+            guard !codes.contains(code) else {
+                throw .modelConfigurationInvalid(path: modelID, reason: "decision.json contains duplicate display codes")
+            }
+            codes.append(code)
             resolved.append(tokenID)
         }
-        return resolved
+        return (resolved, codes)
+    }
+
+    private static func labelCode(
+        _ label: NemotronDecisionLabel, tokenizer: any MLXLMCommon.Tokenizer, modelID: String
+    ) throws(BasaltError) -> String {
+        let code: String
+        switch label {
+        case .text(let text):
+            code = text
+        case .id(let id):
+            code = tokenizer.convertIdToToken(id) ?? tokenizer.decode(tokenIds: [id], skipSpecialTokens: false)
+        }
+        guard !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw .modelConfigurationInvalid(path: modelID, reason: "decision.json label has no display token")
+        }
+        return code
     }
 }
 
 extension NemotronDecisionEngine {
     private func prepareRead(
-        state: String, questions: [SystemOneQuestion], tokenizer: any MLXLMCommon.Tokenizer
+        state: String, questions: [SystemOneQuestion], codes: [[String]], tokenizer: any MLXLMCommon.Tokenizer
     ) throws(BasaltError) -> NemotronPackedSequence {
         guard prompt.maskTokenID == config.maskTokenId else {
             throw .modelConfigurationInvalid(path: modelID, reason: "mismatched decision readout token")
@@ -218,8 +244,8 @@ extension NemotronDecisionEngine {
         }
         var used = (stateTokens.count + 1) * copies
         var questionTokens: [[Int]] = []
-        for question in questions {
-            let text = try prompt.question(question, labels: manifest.labels(for: question.type))
+        for (question, options) in zip(questions, codes) {
+            let text = try prompt.question(question, codes: options)
             let tokens = tokenizer.encode(text: text, addSpecialTokens: false)
             guard tokens.count < limit - used else {
                 throw .contextLengthExceeded(maxTokens: limit, requested: max(limit + 1, tokens.count))

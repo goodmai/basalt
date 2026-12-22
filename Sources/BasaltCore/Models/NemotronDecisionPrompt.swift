@@ -44,19 +44,19 @@ public struct NemotronDecisionPrompt: Sendable {
         try prefix + "{\"state\": " + Self.json(text)
     }
 
-    package func question(_ value: SystemOneQuestion, labels: [NemotronDecisionLabel]) throws(BasaltError) -> String {
+    package func question(_ value: SystemOneQuestion, codes: [String]) throws(BasaltError) -> String {
         let (keys, descriptions) = SystemOneCore.options(value)
         let meanings = value.type == .noul && value.criteria == nil
             ? ["No, the condition does not hold.", "Yes, the condition holds."]
             : descriptions
-        guard labels.count >= keys.count else {
-            throw .invalidRequestStructure(details: "nemotron decision: insufficient option labels")
+        guard codes.count == keys.count else {
+            throw .invalidRequestStructure(details: "nemotron decision: option code count mismatch")
         }
         let questionText = try Self.json(value.instructions)
         var options: [String] = []
         var remaining = 1_048_576
         for i in keys.indices {
-            let code = try Self.json(labels[i])
+            let code = try Self.json(codes[i])
             let label = try Self.json(keys[i])
             let meaning = try Self.json(meanings[i])
             remaining -= code.utf8.count + label.utf8.count + meaning.utf8.count

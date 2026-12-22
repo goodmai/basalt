@@ -163,7 +163,8 @@ extension NemotronDecisionLoadingTests {
         var weights = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
         var cfgObj = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(model.config)) as? [String: Any])
         if quantizeDownProj {
-            let dense = try #require(weights.removeValue(forKey: "\(quantizedPath).weight"))
+            let removed = weights.removeValue(forKey: "\(quantizedPath).weight")
+            let dense = try #require(removed)
             let (wq, scales, biases) = MLX.quantized(dense, groupSize: 64, bits: 4, mode: .affine)
             weights["\(quantizedPath).weight"] = corruptWeightShape ? wq[0 ..< 32] : wq
             weights["\(quantizedPath).scales"] = scales.asType(.bfloat16)
