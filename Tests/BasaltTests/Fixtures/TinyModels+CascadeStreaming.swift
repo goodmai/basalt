@@ -55,7 +55,8 @@ extension TinyModel {
         arrays[path + ".biases"] = biases
         arrays[path + ".pre_scale"] = pre
         let restored = MLX.dequantized(
-            q.wq, scales: q.scales, biases: biases, groupSize: 64, bits: bits, mode: .affine, dtype: .float32)
+            q.wq, scales: q.scales.asType(.float32), biases: biases.asType(.float32),
+            groupSize: 64, bits: bits, mode: .affine, dtype: .float32)
         return hadamardTransform(restored.reshaped(-1, 64), scale: 0.125).reshaped(source.shape) * gains
     }
 }
