@@ -27,16 +27,19 @@ struct ComposeEditorTests {
         let cached = try Self.inventory()
         let changed = try Self.inventory("/cache/replaced")
         let proposed = Binding.source("café", revision: "a")
-        let token = try #require(book.issue(proposed, inventory: cached))
+        let issued = book.issue(proposed, inventory: cached)
+        let token = try #require(issued)
         #expect(other.take(token)?.matches(proposed, inventory: cached) != true)
         #expect(book.take(token)?.matches(proposed, inventory: cached) == true)
         #expect(book.take(token)?.matches(proposed, inventory: cached) != true)
         for binding in [Binding.source("cafe\u{301}", revision: "a"), .source("café", revision: "b"), .rollback(UUID())] {
-            let mismatch = try #require(book.issue(proposed, inventory: cached))
+            let next = book.issue(proposed, inventory: cached)
+            let mismatch = try #require(next)
             #expect(book.take(mismatch)?.matches(binding, inventory: cached) != true)
             #expect(book.take(mismatch)?.matches(proposed, inventory: cached) != true)
         }
-        let stale = try #require(book.issue(proposed, inventory: cached))
+        let staleTicket = book.issue(proposed, inventory: cached)
+        let stale = try #require(staleTicket)
         #expect(book.take(stale)?.matches(proposed, inventory: changed) != true)
         #expect(book.issue(.rollback(UUID()), inventory: cached) == nil)
         #expect(try cached.path("org/chat") == "/cache/pinned")
@@ -50,13 +53,17 @@ struct ComposeEditorTests {
         let binding = Binding.source("draft", revision: "version")
         let now = ContinuousClock.now
         var tokens: [String] = []
-        for _ in 0...32 { tokens.append(try #require(book.issue(binding, inventory: cached, now: now))) }
+        for _ in 0...32 {
+            let issued = book.issue(binding, inventory: cached, now: now)
+            tokens.append(try #require(issued))
+        }
         #expect(book.take(tokens[0], now: now)?.matches(binding, inventory: cached) != true)
         #expect(book.take(tokens[1], now: now.advanced(by: .seconds(299)))?.matches(binding, inventory: cached) == true)
         #expect(book.take(tokens[2], now: now.advanced(by: .seconds(300)))?.matches(binding, inventory: cached) != true)
         book.committed(UUID(), restoring: nil)
         #expect(book.take(tokens[3], now: now)?.matches(binding, inventory: cached) != true)
-        let ticket = try #require(book.issue(binding, inventory: cached))
+        let issuedTicket = book.issue(binding, inventory: cached)
+        let ticket = try #require(issuedTicket)
         let generation = book.generation
         book.restorationFailed()
         #expect(book.degraded)
@@ -257,10 +264,15 @@ extension ComposeEditorTests {
         let start = ContinuousClock.now
         let later = start.advanced(by: .seconds(200))
         let end = start.advanced(by: .seconds(300))
-        let old = try #require(book.issue(binding, inventory: cached, now: start))
+        let oldIssued = book.issue(binding, inventory: cached, now: start)
+        let old = try #require(oldIssued)
         var live: [String] = []
-        for _ in 0..<31 { live.append(try #require(book.issue(binding, inventory: cached, now: later))) }
-        let newest = try #require(book.issue(binding, inventory: cached, now: end))
+        for _ in 0..<31 {
+            let next = book.issue(binding, inventory: cached, now: later)
+            live.append(try #require(next))
+        }
+        let newestIssued = book.issue(binding, inventory: cached, now: end)
+        let newest = try #require(newestIssued)
         #expect(book.take(old, now: end) == nil)
         for token in live + [newest] {
             #expect(book.take(token, now: end)?.matches(binding, inventory: cached) == true)
