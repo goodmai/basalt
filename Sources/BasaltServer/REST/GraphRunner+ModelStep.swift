@@ -32,6 +32,7 @@ extension GraphRunner {
             messages: [ChatMessageInput(role: .user, text: prompt)]
         )
         request.seed = context.input.seed
+        if let thinking = step.enableThinking { request.enableThinking = thinking }
         if let adapter = step.adapter ?? system.defaultAdapter {
             request = request.withAdapter(adapter)
         }

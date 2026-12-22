@@ -114,6 +114,7 @@ private extension ComposeFile.Walk {
         if let routesNode = field["routes"] { step.routes = routes(routesNode, path: "\(path).routes") }
         step.maxTokens = integer(field["max_tokens"], "\(path).max_tokens")
         step.temperature = number(field["temperature"], "\(path).temperature")
+        step.enableThinking = boolean(field["enable_thinking"], "\(path).enable_thinking")
         step.tool = text(field["tool"], "\(path).tool")
         step.store = text(field["store"], "\(path).store")
         step.operation = text(field["operation"], "\(path).operation")

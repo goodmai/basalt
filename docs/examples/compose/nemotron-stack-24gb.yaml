@@ -26,6 +26,7 @@ graphs:
         type: model
         needs: [triage]
         model: nano
+        enable_thinking: false
         in:
           prompt: "{{$input.text}}"
         out: text

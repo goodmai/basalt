@@ -22,6 +22,9 @@ struct NemotronComposeStackTests {
             #expect(!spec.hasPipeline)
             #expect(spec.issues.isEmpty, "Profile \(profile.id) had issues: \(spec.issues)")
             #expect(spec.graphs["default"]?.output == "respond")
+            let step = try #require(spec.graphs["default"]?.steps.last)
+            let nano = profile.tier == .gb16 || profile.tier == .gb24
+            #expect(step.enableThinking == (nano ? false : nil))
             #expect(spec.models["decision"]?.keep == .resident)
             #expect(spec.models["lightning"] == nil)
             #expect(spec.models["transcribe"] == nil)

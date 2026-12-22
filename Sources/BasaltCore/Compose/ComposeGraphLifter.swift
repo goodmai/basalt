@@ -171,6 +171,7 @@ extension ComposeGraphLifter {
         if !step.routes.isEmpty { out.append(contentsOf: routesYAML(step.routes)) }
         if let maxTokens = step.maxTokens { out.append("        max_tokens: \(maxTokens)") }
         if let temp = step.temperature { out.append("        temperature: \(formatNumber(temp))") }
+        if let thinking = step.enableThinking { out.append("        enable_thinking: \(thinking)") }
         if let tool = step.tool { out.append("        tool: \(tool)") }
         if let store = step.store { out.append("        store: \(store)") }
         if let operation = step.operation { out.append("        operation: \(operation)") }

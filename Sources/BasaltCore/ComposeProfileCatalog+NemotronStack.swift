@@ -83,6 +83,7 @@ private struct NemotronStackTierSpec: Sendable {
             "        type: model",
             "        needs: [triage]",
             "        model: \(role)",
+        ] + (role == "nano" ? ["        enable_thinking: false"] : []) + [
             "        in:",
             "          prompt: \"{{$input.text}}\"",
             "        out: text",

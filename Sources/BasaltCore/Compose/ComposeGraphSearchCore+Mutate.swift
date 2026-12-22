@@ -149,6 +149,8 @@ public enum ComposeGraphMutator {
 
 private extension ComposeGraphMutator {
     static func stepSignature(_ step: GraphStepSpec) -> String {
+        let sampling = (step.temperature.map { String(format: "%.2f", $0) } ?? "") +
+            (step.enableThinking.map { $0 ? ",thinking=true" : ",thinking=false" } ?? "")
         let needs = step.needs.sorted().joined(separator: ",")
         let cascade = step.cascade.joined(separator: ",")
         let whenText = step.when.map {
@@ -162,7 +164,7 @@ private extension ComposeGraphMutator {
             step.model ?? "",
             cascade,
             step.maxTokens.map(String.init) ?? "",
-            step.temperature.map { String(format: "%.2f", $0) } ?? "",
+            sampling,
             step.retry.map { String($0.max) } ?? "",
             step.onError.rawValue,
             whenText,

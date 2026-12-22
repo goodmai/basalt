@@ -68,6 +68,7 @@ public enum ComposeGraphSchemaBuilder {
             ("out", jsonLiteral(["type": "string", "enum": GraphOutputKind.allCases.map(\.rawValue)])),
             ("max_tokens", jsonLiteral(["type": "integer", "minimum": 1])),
             ("temperature", jsonLiteral(["type": "number", "minimum": 0, "maximum": 2])),
+            ("enable_thinking", jsonLiteral(["type": "boolean"])),
             ("timeout", jsonLiteral(["type": "number", "minimum": 0.001])),
             ("retry", orderedObject([
                 ("type", jsonLiteral("object")),
@@ -285,6 +286,7 @@ struct ComposeGraphStepDraft: Decodable, Sendable {
     let routes: [ComposeGraphRouteDraft]?
     let maxTokens: Int?
     let temperature: Double?
+    let enableThinking: Bool?
     let tool: String?
     let store: String?
     let operation: String?
@@ -299,6 +301,7 @@ struct ComposeGraphStepDraft: Decodable, Sendable {
         case abstainBelow = "abstain_below"
         case minMargin = "min_margin"
         case maxTokens = "max_tokens"
+        case enableThinking = "enable_thinking"
     }
 
     func asStepSpec() throws -> GraphStepSpec {
@@ -327,6 +330,7 @@ struct ComposeGraphStepDraft: Decodable, Sendable {
         step.routes = try routes?.map { try $0.asRoute() } ?? []
         step.maxTokens = maxTokens
         step.temperature = temperature
+        step.enableThinking = enableThinking
         step.tool = tool
         step.store = store
         step.operation = operation

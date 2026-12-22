@@ -230,6 +230,7 @@ public struct GraphStepSpec: Sendable, Equatable {
     public var routes: [AnswerRoute] = []
     public var maxTokens: Int?
     public var temperature: Double?
+    public var enableThinking: Bool?
 
     public var tool: String?
     public var store: String?
