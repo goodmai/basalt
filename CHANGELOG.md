@@ -2,14 +2,34 @@
 
 ## Unreleased
 
+## 0.24.0 — 2026-12-22
+
+Measured on Mac16,8 (Apple M4 Pro 16-core GPU, 24 GB / 273 GB/s), Swift 6.4 (`strict concurrency .v6`), `3,128` Swift files (`747,763` LOC, `3,128/3,128 ≤600 LOC`), `9,336` Swift Testing `@Test` cases in `1,871` suites (`43.8%` test/source LOC), **`0` crash traps**, **`0` unallowlisted concurrency hatches**, `1,462/1,462` EN/RU L10n parity.
+
+### Wave 21 — Pro Observability, Audit Center, Distillation, Labs, Corpus, Postiz & Vikado (`#1695`)
+- **Global Corpus & License Gate (`#1690`, closed).** Landed 10-language scientific/GitHub corpus catalog (`Basalt datasets list/validate`), fail-closed EU AI Act provenance manifest (`eu-ai-act-provenance-v1`), SSRF/symlink containment, bounded archive expander, delivery adapters, and native/Web Admin dataset selector.
+- **Pro Audit Center (`#1676`, closed).** Added deterministic offline audit execution, fail-closed semantic evidence verification, and explicit export (`0` network, `0` writes).
+- **Pro Observability, Distillation Handoff, Labs Campaigns, Postiz & Vikado (`#1673`, `#1675`, `#1677`, `#1687`, `#1688`, `#1597`).** Shipped `ProObservability` ribbon/SSE/sanitized host (`LiveProObservabilityHost`), `DistillationRun` core/redaction, `LabsCampaign` playable boards/replay/journal, `Postiz` publishing payload builder/ledger/REST/MCP/CLI, and `Vikado` bounded SSE/MP4 adapter with 35 rounds of Codex Astra hardening (`C1–C20`, `H1–H101`, `M1–M39`). Production wiring intentionally keeps `UnavailableDistillationRunHost`, `UnavailableLabsCampaignHost`, surgery `hostUnavailable`, Postiz CLI `--provider-settings`, and `#1688→#1687` handoff (`H96`) open for follow-up.
+
+### Waves 16–20 — FWEM, Sculta, Nemotron Compose v3, Corpus Specialization & Hardening
+- **Clean-Room FWEM (`#1629`, `#1635`), Sculta (`#1621`, `#1623`) & Wave 16 (`#1622`).** Added Fast Weight External Memory (`arXiv:2612.27029`) runtime/loader/CLI, Sculta local CLI/Compose/Metal weights/macOS studio, ClusteredHead Metal GEMV (`#1075`), 2D/3D H-Net (`#1592`), and final 6 Monograph 1 layers (`#816`).
+- **State-Gated Corpus Specialization (`#1658`, `#1680`), Nemotron Decision 8B & Cascade-3 (`#1693`, `#1694`).** Landed `--specialize` pipeline with Auditor gate and Layer 1/2 eval, Wave 19 Nemotron Decision 8B + Cascade-3/DFlash2 PV-MACaQ + Compose v3 stack, Wave 20 live Compose Blocks editing + Cascade ReLU2 expert streaming + Nemotron MTP rewind (`#1674`, `#1686`, `#1692`).
+- **Test Speedup Phase 1 (`#1696`) & Defect-Journal Zero-Trap Hardening (`#1630–#1662`, `#1682`, `#1684`, `#1691`).** Added multi-process MLX/CPU sharded runner (`scripts/fast_test_runner.swift`, `5` balanced shards across `1,871` suites), extended `defect_journal.swift` through `DJ-30`, removed all explicit crash traps (`17 → 0`), and hardened adapter/QAT/H-Net/I/O validation.
+
+### Quant-aligned and H-Net Swift migration
 - **Quant-aligned Swift callers (#1651)** now use `try QuantAlignedQuantizer.quantize(...)` and handle `BasaltError` on incompatible layouts. Raw packs allow leading batch axes. Three-dimensional NVFP4 packs carry one global scale per expert in both conventions. LoftQ, IR-QLoRA and QPiSSA take matrices. QPiSSA validates rank 1–256, power iterations 0–16 and positive finite scale. FP16, BF16 and FP32 remain supported.
 - **Affine QAT (#1650)** uses the deployment quantizer for 2, 3, 4, 5, 6 and 8 bits at group sizes 32, 64 and 128, including the 5-bit path.
-
-### H-Net validation and Swift migration
-
 - H-Net now checks frozen spatial plans per batch row and rejects incompatible snapshots before changing the resident cache or its rollback history (#1631, #1633).
 - Swift callers now use `try HNetModel(config)`, `try HNetCache(configuration: config)` and `try stage.forward(hiddenStates, selectionPlan: plan)`. These entry points report invalid configurations or plans through `BasaltError`. The JSON model initializer already throws.
 - The model loader admits up to 4,096 expanded layers, counting mirrored stages twice. Active state-space convolutions support up to 1,024 taps. The per-matrix limits are 268,435,456 elements for layers and 2,147,483,647 for the embedding and output table (#1636). Available device memory may impose smaller limits.
+
+### Live Release Real-Model Verification (Gate C + X-Ray MCP + CLI)
+Measured on Release `Basalt` & `PerformanceBenchmark` (`86086d9c`) on Apple M4 Pro 24 GB (`temp=0.7`, `seed=42`, `3` iterations × `64` tokens):
+- **`goodmai/gemma-4-12B-it-PV-MACaQ-4bit-MXFP4-MLX`:** `intact=true`, **`28.45 tok/s`** (`TTFT 0.228s`, `6,648 MB`), REST `"Paris"` (`1.425s`), `100%` native kernels (`0` fallbacks, `0` refused/evictions, `0` degenerate outputs), **`XRAY_MCP=4/4`**.
+- **`goodmai/NVIDIA-Nemotron-3-Nano-4B-4bit`:** `intact=true`, **`88.65 tok/s`** (`TTFT 0.066s`, `2,135 MB`), REST `"Paris"` (`2.044s`), `25/25` Mamba layers healthy (`non_finite=0`, `saturated=0`), `100%` native kernels (`0` fallbacks), **`XRAY_MCP=4/4`**.
+- **`Qwen/Qwen3-0.6B-FP8`:** `intact=true`, **`162.49 tok/s`** (`TTFT 0.023s`, `1,136 MB`), REST `"Paris"` (`0.706s`), `100%` native kernels (`0` fallbacks, `mem_pressure=normal`), **`XRAY_MCP=4/4`**.
+- **Release CLI (`#1690`):** `datasets list --json` lists catalog + explicit unbundled sources; `datasets validate --commercial-only --json` passed (`eu-ai-act-provenance-v1`, `mix-22686060638dca20`) and rejected `ai-hub-korean` (`EXIT=1`, `adapter_unavailable:interactive_portal_or_warc_adapter_not_bundled`).
+- **Release CLI (`#1687`):** `publish postiz post --dry-run` fails closed without provider settings (`missing providerSettings.__type`).
 
 ## 0.23.0 — 2026-12-21
 

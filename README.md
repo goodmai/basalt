@@ -23,7 +23,7 @@
 📖 **Monograph 7:** [3D visualization and projections of weight spaces and MoE architectures (2000–2027)](docs/monograph/weight-viz-3d.en.md) by Aleksei Boklag, in EN & RU ([all](docs/monograph/README.md)) · checklist [#1429](https://github.com/goodmai/basalt/issues/1429)
 
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Release v0.23.0](https://img.shields.io/badge/release-v0.23.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.23.0)
+[![Release v0.24.0](https://img.shields.io/badge/release-v0.24.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.24.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Security Audit](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
@@ -62,7 +62,13 @@
 | Run more than one model | [Compose configuration](docs/compose.md) and [CLI commands](docs/commands.md) |
 | Detect harmful, deceptive, or anomalous models | [Offline aggregate audits](docs/compose.md#offline-aggregate-audits) (`basalt bench report --audit`, 86 methods) and [anomaly audit guide](docs/ANOMALY_AUDIT.md) |
 
-Use the [v0.23.0 documentation](https://github.com/goodmai/basalt/tree/v0.23.0/docs) for the published binaries. These pages follow `main` and also cover later additions such as [Sculta](docs/examples/sculta/README.md).
+Use the [v0.24.0 documentation](https://github.com/goodmai/basalt/tree/v0.24.0/docs) for the published binaries. These pages follow `main` and also cover later additions such as [Sculta](docs/examples/sculta/README.md).
+
+### What's new in v0.24.0 ([changelog](CHANGELOG.md))
+
+- **Wave 21 Workspace & Safety Stack ([#1695](https://github.com/goodmai/basalt/pull/1695)) + Zero Crash Traps.** Shipped 10-language Global Corpus & EU AI Act provenance gate (`#1690`, closed), offline Pro Audit Center (`#1676`, closed), Pro Observability/Distillation/Labs/Postiz/Vikado contracts (`35` Astra review rounds), `0` crash traps (`17 → 0`), `0` concurrency hatches across `3,128` files (`747,763` LOC), `9,336` Swift Testing cases in `1,871` suites (`43.8%` test/source), and `1,462/1,462` EN/RU parity.
+- **FWEM (`#1629`), Sculta (`#1621`), Corpus Specialization (`#1658`), Nemotron Compose v3 (`#1693`, `#1694`) & Sharded Test Runner (`#1696`).** Landed clean-room Fast Weight External Memory (`#1635`), Sculta studio/Metal weights (`#1623`), 2D/3D H-Net & ClusteredHead Metal GEMV (`#1622`), `--specialize` with Auditor gate (`#1680`), Nemotron Decision 8B + Cascade-3/DFlash2 PV-MACaQ + live Compose Blocks editing, `DJ-30` defect journal, and multi-process MLX/CPU test runner (`scripts/fast_test_runner.swift`).
+- **Verified Release Gate C (`86086d9c`, M4 Pro 24 GB).** `gemma-4-12B-it-PV-MACaQ-4bit-MXFP4-MLX` (`28.45 tok/s`, TTFT `0.228s`, `6,648 MB`, `4/4` X-Ray MCP), `NVIDIA-Nemotron-3-Nano-4B-4bit` (`88.65 tok/s`, TTFT `0.066s`, `25/25` Mamba layers healthy, `4/4` X-Ray MCP), and `Qwen3-0.6B-FP8` (`162.49 tok/s`, TTFT `0.023s`, `4/4` X-Ray MCP) — `100%` native Metal kernels, `0` fallbacks.
 
 ### What's new in v0.23.0 ([changelog](CHANGELOG.md))
 
