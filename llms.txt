@@ -1,0 +1,31 @@
+# Basalt by goodmai
+
+> Basalt runs local inference, model training, quantization and weight inspection on Apple Silicon. The Swift 6.4 application uses MLX and Metal on macOS 27 or later. It includes a command-line client, an HTTP server, an MCP server and a native Mac app.
+
+The [source repository](https://github.com/goodmai/basalt) uses the [MIT license](https://github.com/goodmai/basalt/blob/main/LICENSE). Model weights have separate terms in each model card. The release links below point to [v0.23.0](https://github.com/goodmai/basalt/releases/tag/v0.23.0), commit `bbae170820bc`.
+
+## Start a local model
+
+- [Installation](https://github.com/goodmai/basalt/blob/v0.23.0/docs/install.md) covers the arm64 binary and the Homebrew source build. Run `basalt onboard` to choose and download a model that fits the Mac.
+- [Model selection](https://github.com/goodmai/basalt/blob/v0.23.0/docs/models.md) covers architectures, formats and memory needs.
+- [Hugging Face](https://huggingface.co/goodmai) hosts the goodmai checkpoints.
+- [ModelScope](https://www.modelscope.ai/models/goodmai/Basalt) provides the Basalt model guide and links to mirrored checkpoints.
+
+## Connect a client
+
+- [REST API](https://github.com/goodmai/basalt/blob/v0.23.0/docs/rest-api.md) covers `POST /v1/chat/completions` for OpenAI clients and `POST /v1/messages` for Anthropic clients. Start the server with `basalt serve --model <id> --rest`.
+- [MCP and coding agents](https://github.com/goodmai/basalt/blob/v0.23.0/docs/integrations.md) explains how to launch `basalt serve --model <id> --mcp` over standard input and output.
+- [Local MCP configuration](https://bas-alt.vercel.app/.well-known/mcp.json) describes the local server and its transports.
+- [Compose](https://github.com/goodmai/basalt/blob/v0.23.0/docs/compose.md) explains how to define a multi-model pipeline in YAML.
+
+## Inspect and compare
+
+- [CLI commands](https://github.com/goodmai/basalt/blob/v0.23.0/docs/commands.md) cover training, conversion, serving and Model X-Ray.
+- [Benchmarks](https://github.com/goodmai/basalt/blob/v0.23.0/docs/benchmarks.md) cover measurement methods and hardware-specific results.
+- [Sculta on main](https://github.com/goodmai/basalt/blob/main/docs/examples/sculta/README.md) covers editable 3D scenes, chat revisions and tensor reliefs. This feature was added after v0.23.0.
+- [Research monographs](https://github.com/goodmai/basalt/blob/main/docs/monograph/README.md) link the mathematical background to implementation checklists.
+
+## Further reading
+
+- [Website index](https://bas-alt.vercel.app/llms.txt)
+- [Expanded reference](https://bas-alt.vercel.app/llms-full.txt)
