@@ -123,7 +123,7 @@ let controls = [
     (1647, "DJ-14", "explicit environment", "UtilityOutputTests"),
     (1648, "DJ-1", "packed exclusions", "AdapterFreezeTests"),
     (1649, "DJ-15", "whole snapshot", "ConversationWriteTests"),
-    (1649, "DJ-4", "retry action", "ConversationSaveFeedbackTests"),
+    (1649, "DJ-4", "retry action and first message", "ConversationSaveFeedbackTests"),
     (1650, "DJ-1", "5-bit QAT", "QATGridParityTests"),
     (1651, "DJ-24", "per-expert scales", "QuantAlignedAdmissionTests"),
     (1656, "DJ-13", "warm trace", "ModuleSwapTraceTests"),
@@ -170,14 +170,14 @@ let controls = [
 for (issue, ruleID, phrase, suite) in controls {
     let record = rulesDecoded.first { $0["id"] as? String == ruleID }
     let prevention = record?["prevention"] as? String
-    let staged = items.contains {
+    let staged = items.filter {
         $0["ruleId"] == ruleID && $0["stage"] == "code-review" && $0["prompt"]?.contains(phrase) == true
     }
     let documented = guide.split(whereSeparator: \.isNewline).contains {
         let fields = $0.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }
         return fields.count == 3 && fields[0] == ruleID && fields[1] == "#\(issue)" && fields[2].contains("`\(suite)`")
     }
-    expect(prevention?.contains(phrase) == true && staged && documented, "\(ruleID) review and suite for #\(issue)")
+    expect(prevention?.contains(phrase) == true && staged.count == 1 && documented, "\(ruleID) review and suite for #\(issue)")
 }
 
 for rule in rulesDecoded.suffix(7) {
