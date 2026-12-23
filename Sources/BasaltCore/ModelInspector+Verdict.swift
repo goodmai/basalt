@@ -103,17 +103,12 @@ extension ModelInspector {
         private mutating func applyQuantizationSection(_ quantization: [String: Any], isLegacy: Bool) {
             let qMethod = (quantization["quant_method"] as? String)?.lowercased()
             let isD4S4 = qMethod == "d4s4" || qMethod == "lattice:d4"
-            bits = (quantization["bits"] as? Int)
-                ?? (isLegacy ? quantization["weight_bits"] as? Int : nil)
-                ?? (isD4S4 ? 2 : nil)
+            bits = (quantization["bits"] as? Int) ?? (isLegacy ? quantization["weight_bits"] as? Int : nil) ?? (isD4S4 ? 2 : nil)
             groupSize = quantization["group_size"] as? Int
-            if isD4S4 {
-                mode = "d4s4"
-            } else if !isLegacy {
-                mode = qMethod == "nf4" ? "nf4" : quantization["mode"] as? String
-            } else {
-                mode = (qMethod == nil || qMethod == "mlx") ? (quantization["mode"] as? String) : quantization["quant_method"] as? String
-            }
+            if isD4S4 { mode = "d4s4" }
+            else if !isLegacy { mode = qMethod == "nf4" ? "nf4" : quantization["mode"] as? String }
+            else { mode = (qMethod == nil || qMethod == "mlx") ? (quantization["mode"] as? String) : quantization["quant_method"] as? String }
+            applyHiFloat4Defaults(quantization, qMethod: qMethod)
             for (layer, value) in quantization {
                 if let override = value as? [String: Any], let size = override["group_size"] as? Int {
                     layerGroupSizes[layer] = size
@@ -162,7 +157,18 @@ extension ModelInspector {
         static let invalid = BitWidth(bits: 0, description: "Invalid quantization metadata",
                                       mismatch: "Cannot determine a valid bit width from the supplied metadata")
     }
+}
 
+extension ModelInspector.QuantizationConfig {
+    mutating func applyHiFloat4Defaults(_ quantization: [String: Any], qMethod: String?) {
+        guard qMethod == "hifloat4" || mode?.lowercased() == "hifloat4" else { return }
+        mode = "hifloat4"
+        bits = bits ?? 4
+        groupSize = groupSize ?? (quantization["group1_size"] as? Int)
+    }
+}
+
+extension ModelInspector {
     static func bitWidth(tensors: [String: Tensor], dtypes: Set<String>, config: QuantizationConfig, modelId: String) -> BitWidth {
         if let bpw = config.qtipBPW {
             guard bpw.isFinite, bpw >= 1, let bits = Int(exactly: bpw.rounded(.down)) else { return .invalid }
@@ -193,6 +199,8 @@ extension ModelInspector {
             return BitWidth(bits: 4, description: "4-bit quantized (MXFP4)")
         } else if config.mode?.lowercased() == "d4s4" {
             return BitWidth(bits: 2, description: "2-bit quantized (D4S4)")
+        } else if config.mode?.lowercased() == "hifloat4" {
+            return BitWidth(bits: 4, description: "4-bit quantized (HiFloat4, ~5.125 bpw)")
         } else if dtypes.contains("I8") || dtypes.contains("U8") {
             return BitWidth(bits: 8, description: "8-bit quantized")
         } else if dtypes.contains("F16") || dtypes.contains("BF16") || configDtype?.contains("float16") == true {

@@ -90,10 +90,13 @@ public struct ConvertModelSheet: View {
             targetParameters(draft)
             Picker("Container Format", selection: binding(draft, \.containerFormat, refreshOutput: true)) {
                 Text("Safetensors").tag(ModelContainerFormat.safetensors)
-                Text("BSLT (.bslt)").tag(ModelContainerFormat.bslt)
-                Text("Strata (.strata)").tag(ModelContainerFormat.strata)
+                if draft.family != .hiFloat4 {
+                    Text("BSLT (.bslt)").tag(ModelContainerFormat.bslt)
+                    Text("Strata (.strata)").tag(ModelContainerFormat.strata)
+                }
             }
             .pickerStyle(.segmented)
+            .disabled(draft.family == .hiFloat4)
         }
         .padding(12)
         .adaptiveGlass(.chromeRegular, in: .rect(cornerRadius: 12))
@@ -135,7 +138,7 @@ extension ConvertModelSheet {
             recipePicker(draft)
         case .mxfp4, .nvfp4:
             recipePicker(draft)
-        case .qtip, .qtipBudget, .gsqRCO, .strataSK, .ggufQ2_0, .d4s4, .dense, .gaugeRoPE, .tucker3dGaugeRoPE:
+        case .qtip, .qtipBudget, .gsqRCO, .strataSK, .ggufQ2_0, .d4s4, .hiFloat4, .dense, .gaugeRoPE, .tucker3dGaugeRoPE:
             rateBudgetAndKVParameters(draft)
         case .lamqTrellis, .lamqLloydMax, .lamqNested4:
             lamqParameters(draft)
@@ -166,7 +169,7 @@ extension ConvertModelSheet {
                 Text("FP16").tag(true)
             }
             .pickerStyle(.segmented)
-        case .ggufQ2_0, .d4s4, .gaugeRoPE:
+        case .ggufQ2_0, .d4s4, .hiFloat4, .gaugeRoPE:
             fixedCaptionParameters(draft)
         case .tucker3dGaugeRoPE:
             tucker3dGaugeRoPEParameters(draft)
@@ -189,15 +192,7 @@ extension ConvertModelSheet {
     }
 
     private func fixedCaptionParameters(_ draft: ConversionDraft) -> some View {
-        let message: LocalizedStringKey = switch draft.family {
-        case .ggufQ2_0:
-            "Packs Linear and SwitchLinear weights into 64-element GGUF Q2_0 blocks (2.25 bpw) for native Metal kernels."
-        case .d4s4:
-            "Packs weights into lookup-only D4 lattice codes (4 cols/code, 64 cols/ladder scale) with a 256×4 int8 codebook."
-        default:
-            "Copies the weights unchanged and stores a calibrated KV codec for --kv-bits gaugerope (Qwen 3.5, 3.6 and 3.8)."
-        }
-        return Text(message)
+        Text(fixedTargetCaption(draft))
             .font(.caption2)
             .foregroundStyle(.secondary)
     }
@@ -495,5 +490,18 @@ extension ConvertModelSheet {
         Text("Packs MoE weights into mixed-rate S1.5..S8_K superblocks (FWHT-128 rotated domain + FP16 S_xd).")
             .font(.caption2)
             .foregroundStyle(.secondary)
+    }
+
+    fileprivate func fixedTargetCaption(_ draft: ConversionDraft) -> LocalizedStringKey {
+        switch draft.family {
+        case .ggufQ2_0:
+            "Packs Linear and SwitchLinear weights into 64-element GGUF Q2_0 blocks (2.25 bpw) for native Metal kernels."
+        case .d4s4:
+            "Packs weights into lookup-only D4 lattice codes (4 cols/code, 64 cols/ladder scale) with a 256×4 int8 codebook."
+        case .hiFloat4:
+            "Packs Linear and MoE weights into 3-level nested E2M1 blocks (FP32 tensor, E8M0 g1=64, FP16 g2=16) using RTN (no calibration)."
+        default:
+            "Copies the weights unchanged and stores a calibrated KV codec for --kv-bits gaugerope (Qwen 3.5, 3.6 and 3.8)."
+        }
     }
 }

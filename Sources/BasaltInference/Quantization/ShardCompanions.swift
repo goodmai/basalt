@@ -24,6 +24,10 @@ struct ShardCompanions {
         return cached?.arrays[key]
     }
 
+    mutating func clearCache() {
+        cached = nil
+    }
+
     mutating func scope(_ keys: [String], over current: [String: MLXArray], shard: URL) throws -> [String: MLXArray] {
         var scope = current
         for key in keys where scope[key] == nil {

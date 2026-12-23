@@ -125,6 +125,7 @@ extension ConvertSubcommand {
         if usesPVTune, !target.supportsPVTune {
             throw ValidationError("--pv-tune is not supported for target '\(target.specString)'")
         }
+        try validateHiFloat4Flags(target: target)
         try qat.validate(target: target)
         try lamq.validate(target: target)
         if pvTeacher != nil, !usesPVTune && !experimentalMacaqRefine && !qatRefine {
@@ -136,6 +137,16 @@ extension ConvertSubcommand {
 }
 
 extension ConvertSubcommand {
+    private func validateHiFloat4Flags(target: QuantizationTarget) throws {
+        guard target == .hiFloat4 else { return }
+        if container != .safetensors {
+            throw ValidationError("--to hifloat4 requires safetensors output format")
+        }
+        if experimentalMacaqRefine {
+            throw ValidationError("--experimental-macaq-refine is not supported for target 'hifloat4'")
+        }
+    }
+
     private func validateUnifiedMACaQKnobs() throws {
         if let block = macaqBlock, ![32, 64].contains(block) {
             throw ValidationError("--macaq-block takes 32 or 64, got \(block)")

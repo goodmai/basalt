@@ -18,6 +18,7 @@ public enum ConversionTargetFamily: String, Sendable, CaseIterable, Identifiable
     case strataSK
     case ggufQ2_0
     case d4s4
+    case hiFloat4
     case lamqTrellis
     case lamqLloydMax
     case lamqNested4
@@ -45,6 +46,7 @@ public enum ConversionTargetFamily: String, Sendable, CaseIterable, Identifiable
         case .strataSK: "Strata S_K (Mixed-Rate + FWHT-128)"
         case .ggufQ2_0: "GGUF Q2_0 (64-Block 2-Bit)"
         case .d4s4: "D4S4 Lattice (2.1 bpw)"
+        case .hiFloat4: "HiFloat4 (3-Level Nested)"
         case .lamqTrellis: "LAMQ Trellis (rtr / ht / rtr0p5)"
         case .lamqLloydMax: "LAMQ Lloyd-Max (lm)"
         case .lamqNested4: "LAMQ Nested (nested4)"
@@ -153,6 +155,7 @@ public struct ConversionDraft: Sendable, Equatable {
             .ggufQ2_0
         case .d4s4:
             .d4s4
+        case .hiFloat4: .hiFloat4
         case .lamqTrellis:
             lamqTrellisVariant == .rtr0p5
                 ? .lamqRowTrellis05
@@ -179,7 +182,7 @@ public struct ConversionDraft: Sendable, Equatable {
         case .lamqLloydMax: [4, 5, 6, 8]
         case .lamqNested4: [4]
         case .affine: [2, 3, 4, 5, 6, 8]
-        case .macaqMoE, .mxfp4, .nvfp4, .nf4, .qtip, .qtipBudget, .gsqRCO, .strataSK, .ggufQ2_0, .d4s4, .dense, .gaugeRoPE, .tucker3dGaugeRoPE: [bits]
+        case .macaqMoE, .mxfp4, .nvfp4, .nf4, .qtip, .qtipBudget, .gsqRCO, .strataSK, .ggufQ2_0, .d4s4, .hiFloat4, .dense, .gaugeRoPE, .tucker3dGaugeRoPE: [bits]
         }
     }
 
@@ -200,6 +203,9 @@ public struct ConversionDraft: Sendable, Equatable {
         next.lamqFlashSplitHotFraction = min(max(0.05, next.lamqFlashSplitHotFraction), 1.0)
         if !next.resolvedTarget.supportsZeroDequant && next.adapterMergeMode == .zeroDequant {
             next.adapterMergeMode = .auto
+        }
+        if next.family == .hiFloat4 {
+            next.containerFormat = .safetensors
         }
         return next
     }
@@ -240,7 +246,7 @@ public struct ConversionDraft: Sendable, Equatable {
         applyQATFields(to: &req, target: target)
         applyLAMQFields(to: &req)
         req.auditSuitePath = runPostQuantAudit ? "default" : nil
-        req.containerFormat = containerFormat
+        req.containerFormat = family == .hiFloat4 ? .safetensors : containerFormat
         return req
     }
 }

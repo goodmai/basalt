@@ -49,19 +49,19 @@ public enum CHALICEQuantizerCore {
         let signBit: UInt8 = value < 0 ? 8 : 0
         let mag = abs(value)
         let index: UInt8
-        if mag < 0.25 {
+        if mag <= 0.25 {
             index = 0
-        } else if mag <= 0.75 {
-            index = mag == 0.75 ? 2 : 1
-        } else if mag < 1.25 {
+        } else if mag < 0.75 {
+            index = 1
+        } else if mag <= 1.25 {
             index = 2
-        } else if mag <= 1.75 {
-            index = mag == 1.75 ? 4 : 3
-        } else if mag < 2.5 {
+        } else if mag < 1.75 {
+            index = 3
+        } else if mag <= 2.5 {
             index = 4
-        } else if mag <= 3.5 {
-            index = mag == 3.5 ? 6 : 5
-        } else if mag < 5.0 {
+        } else if mag < 3.5 {
+            index = 5
+        } else if mag <= 5.0 {
             index = 6
         } else {
             index = 7
@@ -200,7 +200,8 @@ public enum CHALICEQuantizerCore {
         }
         let globalScale: Float
         if format == .nvfp4E4M3, dotQQ > 1e-18 {
-            globalScale = Float(max(dotXQ / dotQQ, 1e-6))
+            let ratio = dotXQ / dotQQ
+            globalScale = ratio.isFinite ? Float(max(ratio, 1e-6)) : 1.0
         } else {
             globalScale = 1.0
         }
