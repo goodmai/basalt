@@ -164,7 +164,7 @@ jobs:
 
       - name: Test
         if: needs.main-tests.outputs.green != 'true' && vars.RELEASE_SKIP_TESTS != 'true'
-        run: swift test --parallel --skip '^BasaltTests\.(CheckersTests|ChessTests|ChessPuzzleTests|Chess960Tests|Draughts100Tests|EnvContractTests|EnvPrimitiveTests|RubikCubeTests|RubikCubeMultiTests|PhaseOneDataTests|TrajectoryPoolAndReplayTests|PhaseOneScheduleTests|PhaseOneMLXAndBankTests|PhaseOneAcceptanceTests|PhaseOneBankAcceptanceTests|SystemTwoExpertsAndRouterTests|ProtocolTreeAndMotivationTests|GumbelMuZeroTests|ExternalBenchmarkHarnessTests|TSv4ModelUpgradesTests|SearchRuntimeTests|RapidChessTests|OraclesAndSignificanceTests|PhaseTwoThreeAndActorTests|SolverExtendedMetricsTests|SolverCheckpointLoaderTests)/'
+        run: swift test --parallel --skip '^(BasaltTests\.(CheckersTests|ChessTests|ChessPuzzleTests|Chess960Tests|Draughts100Tests|EnvContractTests|EnvPrimitiveTests|RubikCubeTests|RubikCubeMultiTests|PhaseOneDataTests|TrajectoryPoolAndReplayTests|PhaseOneScheduleTests|PhaseOneMLXAndBankTests|PhaseOneAcceptanceTests|PhaseOneBankAcceptanceTests|SystemTwoExpertsAndRouterTests|ProtocolTreeAndMotivationTests|GumbelMuZeroTests|ExternalBenchmarkHarnessTests|TSv4ModelUpgradesTests|SearchRuntimeTests|RapidChessTests|OraclesAndSignificanceTests|PhaseTwoThreeAndActorTests|SolverExtendedMetricsTests|SolverCheckpointLoaderTests)/|BasaltCoreTests\.(Chess960Tests|Draughts100Tests|EnvContractTests|RubikCubeTests|RubikCubeMultiTests)/)'
 
       # The binary is useless without mlx.metallib and the resource bundles beside it, so the
       # archive carries all three in one folder. curl does not set the quarantine attribute,

@@ -1,0 +1,41 @@
+name: Kernel Audit Tests
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: kernel-audits-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: BasaltKernelAuditTests
+    runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH: 6
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Configure Swift toolchain
+        uses: ./.github/actions/xcode-toolchain
+
+      - name: Metal toolchain
+        run: xcrun metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
+
+      - name: Build kernel audit tests
+        run: swift build --build-tests --target BasaltKernelAuditTests -Xswiftc -warnings-as-errors
+
+      - name: MLX Metal kernels
+        uses: ./.github/actions/mlx-metallib
+
+      - name: Run BasaltKernelAuditTests
+        run: swift test --skip-build --parallel --filter '^BasaltKernelAuditTests\.'

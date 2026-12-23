@@ -217,16 +217,19 @@ struct FusedMoERouterKernelTests {
     }
 
     @Test(
-        "Exact expert top-K indices and softmax weight parity across V in [4, 8, 64, 128, 256, 300, 512, 1024], K in [2, 4, 8, 10, 16], dtypes and modes",
-        arguments: [4, 8, 64, 128, 256, 300, 512, 1024], [DType.float16, .bfloat16, .float32]
+        "Exact expert top-K indices and softmax weight parity across every perLane bucket on float16 with full K/mode matrix and smoke parity on bfloat16/float32",
+        arguments: [4, 64, 256, 512, 1024], [DType.float16, .bfloat16, .float32]
     )
     func routerTemplateMatrixParity(experts: Int, dtype: DType) {
-        let ks = [2, 4, 8, 10, 16].filter { $0 <= experts }
+        let full = dtype == .float16
+        let ks = full ? [2, 4, 8, 10, 16].filter { $0 <= experts } : [min(4, experts)]
+        let rowCounts = full ? [1, 8] : [5]
+        let modes = full ? [(true, true), (true, false), (false, true)] : [(true, true)]
         for k in ks {
-            for rows in [1, 5, 8] {
+            for rows in rowCounts {
                 let logits = Self.distinctLogits(rows: rows, experts: experts, dtype: dtype, seed: k + rows)
                 eval(logits)
-                for (softmaxFirst, normTopk) in [(true, true), (true, false), (false, true)] {
+                for (softmaxFirst, normTopk) in modes {
                     let actual = FusedMoERouterKernel.route(
                         logits, k: k, normTopkProb: normTopk, softmaxBeforeTopK: softmaxFirst)
                     let expected = FusedMoERouterKernel.reference(

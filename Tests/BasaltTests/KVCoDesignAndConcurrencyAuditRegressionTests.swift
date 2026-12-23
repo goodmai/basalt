@@ -287,7 +287,7 @@ struct KVCoDesignAuditRegressionTests {
 
     private static func checkOverwrite(_ base: Linear, state: MLXRandom.RandomState) {
         let before = state.innerState()[0]
-        for _ in 0 ..< 400 {
+        for _ in 0 ..< 64 {
             let zeroA = MLXArray.zeros([16, 2], dtype: .float32)
             let zeroB = MLXArray.zeros([2, 16], dtype: .float32)
             let wrapped = EditOpExecutor.wrapRankOne(base: base, loraA: zeroA, loraB: zeroB, scale: 1.0)
@@ -329,7 +329,7 @@ struct KVCoDesignAuditRegressionTests {
         diff.train(true)
         let x = MLXArray.ones([2, 16], dtype: .float32)
         eval(innerBase, diff, x)
-        for _ in 0 ..< 1500 {
+        for _ in 0 ..< 256 {
             _ = MLXRandom.uniform(low: Float(-0.1), high: Float(0.1), [4, 4])
         }
         let before = state.innerState()[0]

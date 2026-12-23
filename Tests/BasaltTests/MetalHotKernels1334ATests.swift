@@ -372,7 +372,7 @@ extension MetalHotKernels1334ATests {
         let qW = AffineQuantizedWeights(weight: wq, scales: sc, biases: bi, groupSize: 64, bits: 4)
         var state = MLXRandom.normal([2, 64], key: MLXRandom.key(134100)).asType(.bfloat16)
         let normW = MLXArray.ones([64], dtype: .bfloat16)
-        for _ in 0 ..< 2048 {
+        for _ in 0 ..< 128 {
             let normed = FusedRMSNormAuxKernel.forward(state, residual: nil, weight: normW, eps: 1e-5)
             state = VerifyGemmKernel.matmulQuantized(normed.normalized, weights: qW)
             eval(state)

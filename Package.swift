@@ -254,6 +254,34 @@ let package = Package(
             swiftSettings: swiftSettings
         ),
         .testTarget(
+            name: "BasaltCoreTests",
+            dependencies: [
+                "BasaltArena", "BasaltEnvs", "BasaltSolver",
+            ],
+            path: "Tests/BasaltCoreTests",
+            swiftSettings: swiftSettings
+        ),
+        .testTarget(
+            name: "BasaltBenchmarkTests",
+            dependencies: [
+                "BasaltInference",
+                .product(name: "MLX", package: "mlx-swift"),
+            ],
+            path: "Tests/BasaltBenchmarkTests",
+            swiftSettings: swiftSettings
+        ),
+        .testTarget(
+            name: "BasaltKernelAuditTests",
+            dependencies: [
+                "BasaltCore", "BasaltInference",
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
+                .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
+            ],
+            path: "Tests/BasaltKernelAuditTests",
+            swiftSettings: swiftSettings
+        ),
+        .testTarget(
             name: "BasaltAdditiveTests",
             dependencies: [
                 "BasaltAdditive", "BasaltCore", "BasaltCLI", "BasaltServer",

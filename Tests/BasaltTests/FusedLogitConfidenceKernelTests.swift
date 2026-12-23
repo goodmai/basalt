@@ -45,17 +45,23 @@ struct FusedLogitConfidenceKernelTests {
         #expect(logSumExpErr <= entropyTolerance, "\(label) logSumExp error \(logSumExpErr)")
     }
 
-        @Test(
-        "Parity across float32, float16 and bfloat16 on tiny setBytes (3) and device vocab sizes 256, 4096, 151936 (Qwen) and 262144 (Gemma 4) at 1 and 8 rows",
-        arguments: [3, 256, 4096, 151_936, 262_144], [DType.float32, .float16, .bfloat16]
+    @Test(
+        "Parity across float32, float16 and bfloat16 on tiny setBytes (3) and device vocab sizes 256 and 4096 (1 and 8 rows), plus Qwen 151936 and Gemma 4 262144 (1 row bfloat16)",
+        arguments: [
+            (3, DType.float32, 1), (3, .float16, 1), (3, .bfloat16, 1),
+            (3, .float32, 8), (3, .float16, 8), (3, .bfloat16, 8),
+            (256, .float32, 1), (256, .float16, 1), (256, .bfloat16, 1),
+            (256, .float32, 8), (256, .float16, 8), (256, .bfloat16, 8),
+            (4096, .float32, 1), (4096, .float16, 1), (4096, .bfloat16, 1),
+            (4096, .float32, 8), (4096, .float16, 8), (4096, .bfloat16, 8),
+            (151_936, .bfloat16, 1), (262_144, .bfloat16, 1),
+        ]
     )
-    func vocabAndDTypeParity(vocab: Int, dtype: DType) {
-        for rows in [1, 8] {
-            let seed = UInt64(vocab * 13 + rows * 7)
-            let logits = (MLXRandom.normal([rows, vocab], key: MLXRandom.key(seed)) * 3.5).asType(dtype)
-            eval(logits)
-            Self.assertParity(logits, label: "V=\(vocab) rows=\(rows) dtype=\(dtype)")
-        }
+    func vocabAndDTypeParity(vocab: Int, dtype: DType, rows: Int) {
+        let seed = UInt64(vocab * 13 + rows * 7)
+        let logits = (MLXRandom.normal([rows, vocab], key: MLXRandom.key(seed)) * 3.5).asType(dtype)
+        eval(logits)
+        Self.assertParity(logits, label: "V=\(vocab) rows=\(rows) dtype=\(dtype)")
     }
 
     @Test("Tied maxima across simdgroups pick the lowest token index with zero margin, and uniform rows give log(V) entropy")

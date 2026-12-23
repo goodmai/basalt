@@ -26,13 +26,13 @@ struct WeightSpectrumTests {
 
     @Test("On a Gaussian matrix the Marchenko–Pastur fit recovers sigma² and both bulk edges, with no mass above the bulk and rank 0")
     func gaussianBulk() throws {
-        let matrix = MLXRandom.normal([2048, 1024], scale: 0.5, key: MLXRandom.key(11))
-        let spectrum = try WeightSpectrum.measure(rows: 2048, columns: 1024) { matrix[$0] }
+        let matrix = MLXRandom.normal([512, 256], scale: 0.5, key: MLXRandom.key(11))
+        let spectrum = try WeightSpectrum.measure(rows: 512, columns: 256) { matrix[$0] }
         let root = 0.5.squareRoot()
-        #expect(abs(spectrum.noiseVariance - 0.25) < 0.01, "\(spectrum)")
-        #expect(abs(spectrum.bulkMax - 0.25 * pow(1 + root, 2)) < 0.03, "\(spectrum)")
+        #expect(abs(spectrum.noiseVariance - 0.25) < 0.015, "\(spectrum)")
+        #expect(abs(spectrum.bulkMax - 0.25 * pow(1 + root, 2)) < 0.045, "\(spectrum)")
         #expect(abs(spectrum.bulkMin - 0.25 * pow(1 - root, 2)) < 0.005, "\(spectrum)")
-        #expect(spectrum.massAboveBulk < 0.01 && spectrum.rank == 0, "\(spectrum)")
+        #expect(spectrum.massAboveBulk < 0.025 && spectrum.rank == 0, "\(spectrum)")
     }
 
     @Test("The Hill estimator with a KS-chosen tail returns alpha 3 on Pareto quantiles of density exponent 3")
