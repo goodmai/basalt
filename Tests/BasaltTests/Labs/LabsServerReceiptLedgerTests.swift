@@ -166,7 +166,7 @@ extension LabsServerReceiptLedgerTests {
         let host = LiveLabsCampaignHost(
             orchestrator: orchestrator,
             masterPrincipalID: "principal-a",
-            modelArenaEvaluator: { req, _, _ in
+            modelArenaEvaluator: { req, _, _, _ in
                 [
                     LabsArenaPositionOutcome(positionID: req.positionIDs[0], result: .win, reason: "checkmate", plies: 12),
                     LabsArenaPositionOutcome(positionID: req.positionIDs[1], result: .draw, reason: "repetition", plies: 20),
@@ -209,7 +209,7 @@ extension LabsServerReceiptLedgerTests {
         let badEvaluatorHost = LiveLabsCampaignHost(
             orchestrator: orchestrator,
             masterPrincipalID: "principal-a",
-            modelArenaEvaluator: { _, _, _ in
+            modelArenaEvaluator: { _, _, _, _ in
                 [LabsArenaPositionOutcome(positionID: "wrong", result: .win, plies: 2)]
             }
         )
@@ -230,7 +230,7 @@ extension LabsServerReceiptLedgerTests {
         let staleHost = LiveLabsCampaignHost(
             orchestrator: orchestrator,
             masterPrincipalID: "principal-a",
-            modelArenaEvaluator: { req, _, _ in
+            modelArenaEvaluator: { req, _, _, _ in
                 await gate.enterAndWait()
                 return req.positionIDs.map { LabsArenaPositionOutcome(positionID: $0, result: .win, plies: 4) }
             }
@@ -273,7 +273,7 @@ extension LabsServerReceiptLedgerTests {
                 let n = calls.withLock { count in count += 1; return count }
                 return n >= 4 ? baseInstant.advanced(by: .seconds(60)) : baseInstant
             },
-            modelArenaEvaluator: { req, _, _ in
+            modelArenaEvaluator: { req, _, _, _ in
                 req.positionIDs.map { LabsArenaPositionOutcome(positionID: $0, result: .win, plies: 4) }
             }
         )

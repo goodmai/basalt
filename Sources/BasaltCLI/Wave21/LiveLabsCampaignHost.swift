@@ -316,7 +316,8 @@ actor LiveLabsCampaignHost: LabsCampaignHost {
     typealias ArenaModelEvaluator = @Sendable (
         _ request: LabsArenaRunRequest,
         _ principalID: String,
-        _ runID: String
+        _ runID: String,
+        _ seriesDeadline: ContinuousClock.Instant
     ) async throws(LabsCampaignError) -> [LabsArenaPositionOutcome]
 
     struct ModelObservationIdentity: Equatable, Sendable {
@@ -407,14 +408,15 @@ actor LiveLabsCampaignHost: LabsCampaignHost {
         }
         guard let evaluator = modelArenaEvaluator else { throw .hostUnavailable("model_arena_not_wired") }
         guard let preModel = await readStrictCoherentModelState() else { throw .receiptRejected(.stale) }
+        guard preModel.loaded else { throw .hostUnavailable("model_not_loaded") }
         guard request.candidateModelID.trimmingCharacters(in: .whitespacesAndNewlines) == preModel.modelID else {
             throw .receiptRejected(.mismatched)
         }
         try budget.check()
-        let scoreboard = try await evaluateModelArena(evaluator: evaluator, request: request, principalID: principalID, runID: runID)
+        let scoreboard = try await evaluateModelArena(evaluator: evaluator, request: request, principalID: principalID, runID: runID, seriesDeadline: budget.seriesDeadline)
         try budget.check()
         guard let postModel = await readStrictCoherentModelState(),
-              postModel.modelID == preModel.modelID, postModel.generation == preModel.generation else {
+              postModel.loaded, postModel.modelID == preModel.modelID, postModel.generation == preModel.generation else {
             throw .receiptRejected(.stale)
         }
         try budget.check()
@@ -478,9 +480,10 @@ extension LiveLabsCampaignHost {
         evaluator: ArenaModelEvaluator,
         request: LabsArenaRunRequest,
         principalID: String,
-        runID: String
+        runID: String,
+        seriesDeadline: ContinuousClock.Instant
     ) async throws(LabsCampaignError) -> LabsArenaScoreboard {
-        let outcomes = try await evaluator(request, principalID, runID)
+        let outcomes = try await evaluator(request, principalID, runID, seriesDeadline)
         let scoreboard = LabsArenaScoreboard(runID: runID, boardKind: request.boardKind, candidateModelID: request.candidateModelID, baselineModelID: request.baselineModelID, positions: outcomes, aborted: false)
         guard scoreboard.counts.isValid, scoreboard.matches(request: request) else {
             throw .invalidRequest("arena_result_mismatch")

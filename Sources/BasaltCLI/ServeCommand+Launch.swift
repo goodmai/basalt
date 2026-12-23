@@ -245,7 +245,11 @@ extension ServeCommand {
         let corpusRoot = FileManager.default.homeDirectoryForCurrentUser.appending(component: ".basalt/corpora")
         let corpus = LiveCorpusExecutionHost(localRoot: corpusRoot)
         let distillation = LiveDistillationRunHost(orchestrator: orchestrator, corporaRoot: corpusRoot)
-        let labs = LiveLabsCampaignHost(orchestrator: orchestrator, masterPrincipalID: masterDigest)
+        let labs = LiveLabsCampaignHost(
+            orchestrator: orchestrator,
+            masterPrincipalID: masterDigest,
+            modelArenaEvaluator: LiveLabsModelArenaEvaluator.make(orchestrator: orchestrator)
+        )
         var services = Wave21Services(
             proObservabilityHost: observability,
             auditHost: OfflineAuditExecutionHost(),
