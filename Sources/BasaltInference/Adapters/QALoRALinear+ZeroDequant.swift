@@ -7,6 +7,7 @@ import MLXNN
 public final class QuantizedQALoRALinear: QuantizedLinear, QALoRAAdapterLayer {
     public let qaGroupSize: Int
     public let scale: Float
+    private let scaleScalar: MLXArray
     @ParameterInfo(key: "lora_a") public var loraA: MLXArray
     @ParameterInfo(key: "lora_b") public var loraB: MLXArray
     public var adapterScale: Float { scale }
@@ -66,14 +67,13 @@ public final class QuantizedQALoRALinear: QuantizedLinear, QALoRAAdapterLayer {
     }
 
     public override func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let targetDType = scales.dtype.isFloatingPoint ? scales.dtype : (x.dtype.isFloatingPoint ? x.dtype : .float32)
-        let baseInput = x.asType(targetDType)
+        let baseInput = BasisLayerSupport.quantizedForwardInput(x, scales: scales)
         let baseOut = super.callAsFunction(baseInput)
         guard loraEnabled else { return baseOut }
         let delta = QALoRAMath.forwardDelta(
-            x: baseInput, loraA: loraA, loraB: loraB, groupSize: qaGroupSize, scale: scale
+            x: baseInput, loraA: loraA, loraB: loraB, groupSize: qaGroupSize, scale: scale, scaleScalar: scaleScalar
         )
-        return baseOut + delta.asType(baseOut.dtype)
+        return baseOut + BasisLayerSupport.castIfNeeded(delta, to: baseOut.dtype)
     }
 
     public init(
@@ -91,6 +91,7 @@ public final class QuantizedQALoRALinear: QuantizedLinear, QALoRAAdapterLayer {
         )
         self.qaGroupSize = groupSize
         self.scale = scale
+        self.scaleScalar = BasisLayerSupport.makeScaleScalar(scale, dtype: dtype)
         self._loraA.wrappedValue = factors.a
         self._loraB.wrappedValue = factors.b
         super.init(

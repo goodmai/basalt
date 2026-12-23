@@ -1,6 +1,84 @@
 import Foundation
+import MLX
 import MLXLMCommon
 import BasaltCore
+
+package enum CoResidentExpertBudget {
+    package static let minCoResidentBytes = ByteCount(256 << 20)
+
+    package static func clamped(
+        streaming: ExpertStreaming,
+        directory: URL,
+        kvBytes: ByteCount,
+        coResidentBytes: ByteCount,
+        host: ExpertArenaHost = .current()
+    ) -> (streaming: ExpertStreaming, clampedFrom: ByteCount?) {
+        let coResident = max(.zero, coResidentBytes)
+        guard coResident >= minCoResidentBytes,
+              let stacked = ModelFitAnalyzer.stackedExperts(in: directory) else {
+            return (streaming, nil)
+        }
+        return clamped(
+            streaming: streaming,
+            denseWeights: stacked.residentWeights,
+            expertBytes: stacked.expertBytes,
+            kvBytes: kvBytes,
+            coResidentBytes: coResident,
+            host: host
+        )
+    }
+
+    package static func clamped(
+        streaming: ExpertStreaming,
+        denseWeights: ByteCount,
+        expertBytes: ByteCount,
+        kvBytes: ByteCount,
+        coResidentBytes: ByteCount,
+        host: ExpertArenaHost
+    ) -> (streaming: ExpertStreaming, clampedFrom: ByteCount?) {
+        let coResident = max(.zero, coResidentBytes)
+        guard coResident >= minCoResidentBytes, expertBytes > .zero else {
+            return (streaming, nil)
+        }
+        let scratch = streaming.aliasesPromptScratch
+            ? .zero
+            : ExpertStreaming.derivedScratchBytes(
+                denseWeights: denseWeights,
+                expertBytes: expertBytes,
+                host: host
+            )
+        let workload = ExpertArenaWorkload(
+            denseWeightsBytes: saturatingAdd(max(.zero, denseWeights), coResident),
+            kvCacheBytes: max(.zero, kvBytes),
+            scratchOverheadBytes: scratch,
+            expertBytesTotal: expertBytes
+        )
+        let base = ExpertArenaPlanner.plan(
+            ExpertArenaInput(host: ExpertCacheBudget.deterministicHost(from: host), workload: workload)
+        )
+        let ceiling = base.workingSetCapBytes > base.fixedFootprintBytes
+            ? base.workingSetCapBytes - base.fixedFootprintBytes
+            : .zero
+        let share = streaming.residentFraction ?? ExpertStreamingFootprint.expertCacheShare
+        let defaultRequested = min(
+            expertBytes,
+            ByteCount(Int64((Double(expertBytes.rawValue) * share).rounded(.towardZero)))
+        )
+        let requested = streaming.cacheBytes ?? defaultRequested
+        guard requested > ceiling else {
+            return (streaming, nil)
+        }
+        var adjusted = streaming
+        adjusted.cacheBytes = ceiling
+        adjusted.residentFraction = nil
+        return (adjusted, requested)
+    }
+
+    package static func saturatingAdd(_ lhs: ByteCount, _ rhs: ByteCount) -> ByteCount {
+        let (sum, overflow) = lhs.rawValue.addingReportingOverflow(rhs.rawValue)
+        return overflow ? ByteCount(Int64.max) : ByteCount(max(0, sum))
+    }
+}
 
 extension MLXInferenceEngine {
     public func expertCacheStats() async -> (stats: ExpertCacheStats, capacity: ByteCount)? {
@@ -49,21 +127,22 @@ extension MLXInferenceEngine {
             kvPrecision: configuration.kvPrecision,
             kvZones: configuration.kvZones
         )
-        let budget = Self.fitBudget(PromptCacheBudget.gpuWorkingSet(), reserving: drafter)
+        let coResident = ByteCount(Int64(clamping: Memory.activeMemory))
+        let reserved = coResident >= CoResidentExpertBudget.minCoResidentBytes
+            ? CoResidentExpertBudget.saturatingAdd(drafter, coResident)
+            : drafter
+        let budget = Self.fitBudget(PromptCacheBudget.gpuWorkingSet(), reserving: reserved)
         let autoPLE = !configuration.pleOnDisk && ModelFitAnalyzer.shouldAutoEnablePLEOnDisk(
             directory: directory, workingSetBudget: budget, kvBytes: kvBytes
         )
         if let special = try await loadNativeQuantizedContainer(
-            from: directory, autoPLEOnDisk: autoPLE, workingSetBudget: budget, kvBytes: kvBytes
+            from: directory, autoPLEOnDisk: autoPLE, workingSetBudget: budget, kvBytes: kvBytes,
+            coResidentBytes: coResident
         ) {
             return special
         }
-        let resolvedStreaming = ModelFitAnalyzer.autoExpertStreaming(
-            directory: directory,
-            workingSetBudget: budget,
-            kvBytes: kvBytes,
-            explicit: configuration.expertStreaming,
-            disabled: configuration.disableExpertStreaming
+        let resolvedStreaming = resolveCoResidentExpertStreaming(
+            directory: directory, workingSetBudget: budget, kvBytes: kvBytes, coResidentBytes: coResident
         )
         guard let expertStreaming = resolvedStreaming else {
             return try await residentContainer(directory, autoPLEOnDisk: autoPLE)
@@ -130,13 +209,15 @@ extension MLXInferenceEngine {
 
 extension MLXInferenceEngine {
     private func loadNativeQuantizedContainer(
-        from directory: URL, autoPLEOnDisk: Bool, workingSetBudget: ByteCount, kvBytes: ByteCount
+        from directory: URL, autoPLEOnDisk: Bool, workingSetBudget: ByteCount, kvBytes: ByteCount,
+        coResidentBytes: ByteCount
     ) async throws -> ModelContainer? {
         if let specialized = try await loadSpecializedNativeContainer(from: directory) {
             return specialized
         }
         if let macaq = try await loadMACaQContainer(
-            from: directory, autoPLEOnDisk: autoPLEOnDisk, workingSetBudget: workingSetBudget, kvBytes: kvBytes
+            from: directory, autoPLEOnDisk: autoPLEOnDisk, workingSetBudget: workingSetBudget, kvBytes: kvBytes,
+            coResidentBytes: coResidentBytes
         ) {
             return macaq
         }
@@ -157,7 +238,7 @@ extension MLXInferenceEngine {
             return nf4
         }
         if let native = try await loadGGUFNativeContainer(
-            from: directory, workingSetBudget: workingSetBudget, kvBytes: kvBytes
+            from: directory, workingSetBudget: workingSetBudget, kvBytes: kvBytes, coResidentBytes: coResidentBytes
         ) {
             return native
         }
@@ -189,15 +270,11 @@ extension MLXInferenceEngine {
     }
 
     private func loadGGUFNativeContainer(
-        from directory: URL, workingSetBudget: ByteCount, kvBytes: ByteCount
+        from directory: URL, workingSetBudget: ByteCount, kvBytes: ByteCount, coResidentBytes: ByteCount
     ) async throws -> ModelContainer? {
         guard GGUFNativeLoader.entries(in: directory) != nil else { return nil }
-        let resolvedStreaming = ModelFitAnalyzer.autoExpertStreaming(
-            directory: directory,
-            workingSetBudget: workingSetBudget,
-            kvBytes: kvBytes,
-            explicit: configuration.expertStreaming,
-            disabled: configuration.disableExpertStreaming
+        let resolvedStreaming = resolveCoResidentExpertStreaming(
+            directory: directory, workingSetBudget: workingSetBudget, kvBytes: kvBytes, coResidentBytes: coResidentBytes
         )
         if let expertStreaming = resolvedStreaming {
             if let streamed = try await ExpertStreamingLoader.loadContainer(
@@ -218,15 +295,12 @@ extension MLXInferenceEngine {
     }
 
     private func loadMACaQContainer(
-        from directory: URL, autoPLEOnDisk: Bool, workingSetBudget: ByteCount, kvBytes: ByteCount
+        from directory: URL, autoPLEOnDisk: Bool, workingSetBudget: ByteCount, kvBytes: ByteCount,
+        coResidentBytes: ByteCount
     ) async throws -> ModelContainer? {
         guard try MACaQNativeLoader.manifest(in: directory) != nil else { return nil }
-        let resolvedStreaming = ModelFitAnalyzer.autoExpertStreaming(
-            directory: directory,
-            workingSetBudget: workingSetBudget,
-            kvBytes: kvBytes,
-            explicit: configuration.expertStreaming,
-            disabled: configuration.disableExpertStreaming
+        let resolvedStreaming = resolveCoResidentExpertStreaming(
+            directory: directory, workingSetBudget: workingSetBudget, kvBytes: kvBytes, coResidentBytes: coResidentBytes
         )
         if let expertStreaming = resolvedStreaming {
             if let streamed = try await ExpertStreamingLoader.loadContainer(
@@ -343,6 +417,35 @@ extension MLXInferenceEngine {
 
     static func moESlabShieldBytes(_ container: ModelContainer) async -> ByteCount {
         await container.perform { ExpertStreamingLoader.store(in: $0.model)?.moESlabShieldBytes } ?? .zero
+    }
+
+    private func resolveCoResidentExpertStreaming(
+        directory: URL,
+        workingSetBudget: ByteCount,
+        kvBytes: ByteCount,
+        coResidentBytes: ByteCount
+    ) -> ExpertStreaming? {
+        guard let resolved = ModelFitAnalyzer.autoExpertStreaming(
+            directory: directory,
+            workingSetBudget: workingSetBudget,
+            kvBytes: kvBytes,
+            explicit: configuration.expertStreaming,
+            disabled: configuration.disableExpertStreaming
+        ) else {
+            return nil
+        }
+        let (adjusted, previous) = CoResidentExpertBudget.clamped(
+            streaming: resolved,
+            directory: directory,
+            kvBytes: kvBytes,
+            coResidentBytes: coResidentBytes
+        )
+        if let previous, let next = adjusted.cacheBytes {
+            logger.info(
+                "Expert streaming: clamped expert cache from \(formatRAMBytes(previous.rawValue)) to \(formatRAMBytes(next.rawValue)) for co-resident memory (\(formatRAMBytes(coResidentBytes.rawValue)))"
+            )
+        }
+        return adjusted
     }
 }
 

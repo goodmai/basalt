@@ -8,7 +8,7 @@ public struct MediaAdapterCommand: AsyncParsableCommand {
     public static let configuration = CommandConfiguration(
         commandName: "media",
         abstract: "Media editor and render service adapters",
-        subcommands: [Vikado.self]
+        subcommands: [Vikado.self, CutStormCommand.self]
     )
 
     public init() {}

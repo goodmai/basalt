@@ -203,7 +203,7 @@ struct LiveLabsCampaignHostTests {
 }
 
 extension LiveLabsCampaignHostTests {
-    @Test("verifyTerminalReceipt rejects heuristic arena runs as unavailable model evidence")
+    @Test("Heuristic arena returns a scoreboard but never issues model arena receipts (#1703 H5)")
     func verifyArenaReceiptIsolation() async throws {
         let engine = MockInferenceEngine()
         let orchestrator = ModelOrchestratorActor(engine: engine)
@@ -218,6 +218,7 @@ extension LiveLabsCampaignHostTests {
             positionIDs: ["p1", "p2"]
         )
         let board = try await host.runLocalArena(request: req, principalID: "principal-a")
+        #expect(board.resolvedCount == 2)
         let stepReq = LabsStepRecordRequest(
             campaignID: .loraDoraBTX,
             stepID: "ldb-btx-arena",
@@ -225,14 +226,17 @@ extension LiveLabsCampaignHostTests {
             receiptID: board.runID
         )
         let modelID = await host.activeModelID()
-        await #expect(throws: LabsCampaignError.receiptRejected(.unavailable)) {
+        await #expect(throws: LabsCampaignError.receiptRejected(.mismatched)) {
             _ = try await host.verifyTerminalReceipt(request: stepReq, principalID: "principal-a", modelID: modelID)
+        }
+        await #expect(throws: LabsCampaignError.receiptRejected(.mismatched)) {
+            _ = try await host.verifyTerminalReceipt(request: stepReq, principalID: "principal-b", modelID: modelID)
         }
         await #expect(throws: LabsCampaignError.receiptRejected(.mismatched)) {
             _ = try await host.verifyTerminalReceipt(request: stepReq, principalID: "principal-a", modelID: "org/other")
         }
         let forged = LabsStepRecordRequest(campaignID: .loraDoraBTX, stepID: "ldb-btx-arena", receiptKind: .arenaRun, receiptID: "forged-id")
-        await #expect(throws: LabsCampaignError.receiptRejected(.unavailable)) {
+        await #expect(throws: LabsCampaignError.receiptRejected(.mismatched)) {
             _ = try await host.verifyTerminalReceipt(request: forged, principalID: "principal-a", modelID: modelID)
         }
     }
@@ -305,7 +309,7 @@ extension LiveLabsCampaignHostTests {
             receiptKind: .trainingJob,
             receiptID: "job-1"
         )
-        await #expect(throws: LabsCampaignError.receiptRejected(.unavailable)) {
+        await #expect(throws: LabsCampaignError.receiptRejected(.mismatched)) {
             _ = try await boundHost.verifyTerminalReceipt(request: trainingReq, principalID: "principal-a", modelID: modelID)
         }
     }

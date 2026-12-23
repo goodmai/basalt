@@ -125,10 +125,11 @@ public final class AdaLoRALinear: Linear, AdaLoRAAdapterLayer {
     }
 
     public override func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let y = super.callAsFunction(x.asType(weight.dtype))
+        let baseInput = BasisLayerSupport.castIfNeeded(x, to: weight.dtype)
+        let y = super.callAsFunction(baseInput)
         if !loraEnabled { return y }
-        let z = AdaLoRAMath.forward(x, loraA: loraA, loraB: loraB, loraE: loraE, rankMask: rankMask)
-        return y + (effectiveAdapterScale * z).asType(y.dtype)
+        let z = AdaLoRAMath.forward(baseInput, loraA: loraA, loraB: loraB, loraE: loraE, rankMask: rankMask)
+        return y + BasisLayerSupport.castIfNeeded(effectiveAdapterScale * z, to: y.dtype)
     }
 }
 
@@ -209,11 +210,11 @@ public final class QuantizedAdaLoRALinear: QuantizedLinear, AdaLoRAAdapterLayer 
     }
 
     public override func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let targetDType = scales.dtype.isFloatingPoint ? scales.dtype : (x.dtype.isFloatingPoint ? x.dtype : .float32)
-        let y = super.callAsFunction(x.asType(targetDType))
+        let baseInput = BasisLayerSupport.quantizedForwardInput(x, scales: scales)
+        let y = super.callAsFunction(baseInput)
         if !loraEnabled { return y }
-        let z = AdaLoRAMath.forward(x, loraA: loraA, loraB: loraB, loraE: loraE, rankMask: rankMask)
-        return y + (effectiveAdapterScale * z).asType(y.dtype)
+        let z = AdaLoRAMath.forward(baseInput, loraA: loraA, loraB: loraB, loraE: loraE, rankMask: rankMask)
+        return y + BasisLayerSupport.castIfNeeded(effectiveAdapterScale * z, to: y.dtype)
     }
 
     private init(

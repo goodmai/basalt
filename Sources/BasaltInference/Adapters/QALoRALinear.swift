@@ -26,8 +26,21 @@ public enum QALoRAMath: Sendable {
         groupSize: Int,
         scale: Float
     ) -> MLXArray {
-        let pooled = poolInput(x.asType(loraA.dtype), groupSize: groupSize)
+        let pooled = poolInput(BasisLayerSupport.castIfNeeded(x, to: loraA.dtype), groupSize: groupSize)
         return MLXArray(scale) * matmul(matmul(pooled, loraA), loraB)
+    }
+
+    static func forwardDelta(
+        x: MLXArray,
+        loraA: MLXArray,
+        loraB: MLXArray,
+        groupSize: Int,
+        scale: Float,
+        scaleScalar: MLXArray
+    ) -> MLXArray {
+        let pooled = poolInput(BasisLayerSupport.castIfNeeded(x, to: loraA.dtype), groupSize: groupSize)
+        let z = matmul(matmul(pooled, loraA), loraB)
+        return BasisLayerSupport.cachedScaleScalar(scale, cached: scaleScalar, for: z.dtype) * z
     }
 
     public static func materializeDelta(
@@ -71,6 +84,7 @@ public enum QALoRAMath: Sendable {
 public final class QALoRALinear: Linear, QALoRAAdapterLayer {
     public let qaGroupSize: Int
     public let scale: Float
+    private let scaleScalar: MLXArray
     private let customBase: Linear?
     @ParameterInfo(key: "lora_a") public var loraA: MLXArray
     @ParameterInfo(key: "lora_b") public var loraB: MLXArray
@@ -91,6 +105,7 @@ public final class QALoRALinear: Linear, QALoRAAdapterLayer {
         )
         self.qaGroupSize = groupSize
         self.scale = scale
+        self.scaleScalar = BasisLayerSupport.makeScaleScalar(scale, dtype: dtype)
         self.customBase = customBase
         self._loraA.wrappedValue = factors.a
         self._loraB.wrappedValue = factors.b
@@ -156,13 +171,20 @@ public final class QALoRALinear: Linear, QALoRAAdapterLayer {
     }
 
     public override func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let baseOut: MLXArray = if let customBase {
-            customBase(x)
+        let baseInput: MLXArray
+        let baseOut: MLXArray
+        if let customBase {
+            baseInput = x
+            baseOut = customBase(x)
         } else {
-            super.callAsFunction(x.asType(weight.dtype))
+            baseInput = BasisLayerSupport.castIfNeeded(x, to: weight.dtype)
+            baseOut = super.callAsFunction(baseInput)
         }
         guard loraEnabled else { return baseOut }
-        let delta = QALoRAMath.forwardDelta(x: x, loraA: loraA, loraB: loraB, groupSize: qaGroupSize, scale: scale)
-        return baseOut + delta.asType(baseOut.dtype)
+        let aInput = baseInput.dtype == loraA.dtype ? baseInput : BasisLayerSupport.castIfNeeded(x, to: loraA.dtype)
+        let delta = QALoRAMath.forwardDelta(
+            x: aInput, loraA: loraA, loraB: loraB, groupSize: qaGroupSize, scale: scale, scaleScalar: scaleScalar
+        )
+        return baseOut + BasisLayerSupport.castIfNeeded(delta, to: baseOut.dtype)
     }
 }

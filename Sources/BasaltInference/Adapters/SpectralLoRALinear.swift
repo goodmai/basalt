@@ -94,6 +94,7 @@ struct SpectralSnapshot {
 public final class SpectralLoRALinear: Linear, SpectralLoRAAdapterLayer {
     public let initMethod: AdapterInitMethod
     public let scale: Float
+    private let scaleScalar: MLXArray
     private let snapshot: SpectralSnapshot
     private let residualCustomBase: Linear?
     @ParameterInfo(key: "lora_a") public var loraA: MLXArray
@@ -166,6 +167,7 @@ public final class SpectralLoRALinear: Linear, SpectralLoRAAdapterLayer {
         )
         self.initMethod = initMethod
         self.scale = scale
+        self.scaleScalar = BasisLayerSupport.makeScaleScalar(scale, dtype: dtype)
         self.residualCustomBase = resBase
         self.snapshot = SpectralSnapshot(
             originalWeight: linear.weight, originalScales: nil, originalBiases: nil,
@@ -208,14 +210,20 @@ public final class SpectralLoRALinear: Linear, SpectralLoRAAdapterLayer {
     }
 
     public override func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let baseOut: MLXArray = if let residualCustomBase {
-            residualCustomBase(x)
+        let baseInput: MLXArray
+        let baseOut: MLXArray
+        if let residualCustomBase {
+            baseInput = x
+            baseOut = residualCustomBase(x)
         } else {
-            super.callAsFunction(x.asType(weight.dtype))
+            baseInput = BasisLayerSupport.castIfNeeded(x, to: weight.dtype)
+            baseOut = super.callAsFunction(baseInput)
         }
         guard loraEnabled else { return baseOut }
-        let z = matmul(matmul(x.asType(loraA.dtype), loraA), loraB)
-        return baseOut + (MLXArray(scale) * z).asType(baseOut.dtype)
+        let aInput = baseInput.dtype == loraA.dtype ? baseInput : BasisLayerSupport.castIfNeeded(x, to: loraA.dtype)
+        let z = matmul(matmul(aInput, loraA), loraB)
+        let scalar = BasisLayerSupport.cachedScaleScalar(scale, cached: scaleScalar, for: z.dtype)
+        return baseOut + BasisLayerSupport.castIfNeeded(scalar * z, to: baseOut.dtype)
     }
 }
 
