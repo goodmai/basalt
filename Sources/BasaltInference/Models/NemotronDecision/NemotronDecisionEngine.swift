@@ -183,6 +183,25 @@ extension NemotronDecisionEngine {
         return rows
     }
 
+    package static func canUseBatchedIsolated(
+        packed: NemotronPackedSequence,
+        maxPaddedTokens: Int = NemotronDecisionCore.maxDenseTokens
+    ) -> Bool {
+        let batch = packed.questionRanges.count
+        guard packed.layout == .stateSeesOwnQuestion,
+              batch > 1,
+              packed.stateRanges.count == batch,
+              maxPaddedTokens > 0
+        else { return false }
+        let maxLenLimit = maxPaddedTokens / batch
+        guard maxLenLimit > 0 else { return false }
+        for index in 0 ..< batch {
+            let length = packed.questionRanges[index].upperBound - packed.stateRanges[index].lowerBound
+            guard length > 0, length <= maxLenLimit else { return false }
+        }
+        return true
+    }
+
     private func evaluateReadouts(
         model: NemotronDecisionModel,
         packed: NemotronPackedSequence,
@@ -190,7 +209,7 @@ extension NemotronDecisionEngine {
     ) throws(BasaltError) -> [[Double]] {
         let table = Self.buildLabelTable(from: labelIDsList)
         let subLogits: MLXArray
-        if packed.layout == .stateSeesOwnQuestion, packed.questionRanges.count > 1 {
+        if Self.canUseBatchedIsolated(packed: packed) {
             subLogits = try evaluateBatchedIsolated(model: model, packed: packed, labelTokenIDs: table.uniqueIDs)
         } else {
             let length = packed.tokenIDs.count
