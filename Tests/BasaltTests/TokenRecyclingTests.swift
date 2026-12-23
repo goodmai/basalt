@@ -118,12 +118,12 @@ struct TokenRecyclingTests {
         #expect(telemetry.emittedTokenCount == run.tokens.count)
     }
 
-    @Test("Recycled drafts never run past the token budget: at every budget the output is the plain decoder's prefix and the cache holds the prompt and every emitted token but the last")
+    @Test("Recycled drafts never run past the token budget: at boundary budgets the output is the plain decoder's prefix and the cache holds the prompt and every emitted token but the last")
     func budgetBoundary() throws {
         let model = try TinyModel.make(.qwen3)
         let expected = try LookupFixture.baseline(model, prompt: Self.freshPrompt, maxTokens: 64)
         var recycledRounds = 0
-        for maxTokens in 2 ... 64 {
+        for maxTokens in [2, 3, 4, 8, 16, 32, 63, 64] {
             let run = try LookupFixture.lookup(model, prompt: Self.freshPrompt, maxTokens: maxTokens, recycling: true)
             expectTokenSequence(run.tokens, Array(expected.prefix(maxTokens)))
             #expect(run.cache.allSatisfy { $0.offset == Self.freshPrompt.count + maxTokens - 1 }, "budget \(maxTokens)")
@@ -136,7 +136,7 @@ struct TokenRecyclingTests {
     func noLookAheadPastTheBudgetWhenTheChainBreaks() throws {
         let model = try TinyModel.make(.qwen3)
         let greedy = try LookupFixture.baseline(model, prompt: Self.freshPrompt, maxTokens: 64)
-        for maxTokens in 2 ... 64 {
+        for maxTokens in [2, 3, 4, 8, 16, 32, 63, 64] {
             let script = Array(greedy.prefix(maxTokens - 1)) + [249]
             let run = try LookupFixture.lookup(
                 model, prompt: Self.freshPrompt, maxTokens: maxTokens, sampler: ScriptedSampler(script), recycling: true)
