@@ -184,7 +184,8 @@ extension TrainSubcommand {
     }
 
     func runSARM(modelPath: String) async throws {
-        let config = try buildSARMConfig()
+        var config = try buildSARMConfig()
+        config.pairsPath = try await resolveTrainingInputPathIfHF(config.pairsPath)
         _ = try PreferencePairsLoader.load(from: config.pairsPath)
         let report = try await GPULock.withLock(timeout: .seconds(300)) { [modelPath, config] in
             var engineCfg = EngineConfiguration.standard

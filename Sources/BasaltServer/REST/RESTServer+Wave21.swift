@@ -97,6 +97,14 @@ extension RESTServer {
         )
         .withPrincipalRegistry(registry)
         .add(to: v1)
+        let cutStormConfig = CutStormConfig.fromEnvironment()
+        CutStormController(
+            client: URLSessionCutStormClient(config: cutStormConfig),
+            config: cutStormConfig,
+            masterKeyConfigured: configured,
+            allowedOrigins: config.allowedOrigins,
+            loopbackPort: config.restPort
+        ).add(to: v1)
     }
 
     private static func defaultPostizClient() -> PostizClientActor? {

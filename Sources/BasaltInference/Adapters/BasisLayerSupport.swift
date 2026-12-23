@@ -65,7 +65,7 @@ enum BasisLayerSupport: Sendable {
 
     static func quantizedForwardInput(_ x: MLXArray, scales: MLXArray) -> MLXArray {
         let targetDType = scales.dtype.isFloatingPoint ? scales.dtype : (x.dtype.isFloatingPoint ? x.dtype : .float32)
-        return x.asType(targetDType)
+        return castIfNeeded(x, to: targetDType)
     }
 
     static func fusedDenseLinear(
@@ -220,5 +220,21 @@ enum BasisLayerSupport: Sendable {
             )
             throw .invalidRequestStructure(details: msg)
         }
+    }
+}
+
+extension BasisLayerSupport {
+    static func castIfNeeded(_ x: MLXArray, to dtype: DType) -> MLXArray {
+        x.dtype == dtype ? x : x.asType(dtype)
+    }
+
+    static func makeScaleScalar(_ value: Float, dtype: DType) -> MLXArray {
+        let scalar = value.asMLXArray(dtype: dtype)
+        eval(scalar)
+        return scalar
+    }
+
+    static func cachedScaleScalar(_ value: Float, cached: MLXArray, for dtype: DType) -> MLXArray {
+        cached.dtype == dtype ? cached : value.asMLXArray(dtype: dtype)
     }
 }

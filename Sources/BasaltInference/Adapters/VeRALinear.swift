@@ -170,7 +170,7 @@ public final class VeRALinear: Linear, VeRAAdapterLayer {
     }
 
     public override func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let baseInput = x.asType(weight.dtype)
+        let baseInput = BasisLayerSupport.castIfNeeded(x, to: weight.dtype)
         let baseOut = super.callAsFunction(baseInput)
         guard loraEnabled else { return baseOut }
         let delta = VeRAMath.forwardDelta(
@@ -181,7 +181,7 @@ public final class VeRALinear: Linear, VeRAAdapterLayer {
             lambdaB: lambdaB,
             scale: veraConfig.scale
         )
-        return baseOut + delta.asType(baseOut.dtype)
+        return baseOut + BasisLayerSupport.castIfNeeded(delta, to: baseOut.dtype)
     }
 }
 
@@ -266,6 +266,6 @@ public final class QuantizedVeRALinear: QuantizedLinear, VeRAAdapterLayer {
             lambdaB: lambdaB,
             scale: veraConfig.scale
         )
-        return baseOut + delta.asType(baseOut.dtype)
+        return baseOut + BasisLayerSupport.castIfNeeded(delta, to: baseOut.dtype)
     }
 }

@@ -36,8 +36,15 @@ enum LiveProSurgeryCore {
         guard draft.kind == .weightsDelta else {
             throw .invalidRequest("unsupported_operation")
         }
+        if let validation = SurgeryOverlayLedger.validate(draft) {
+            throw .invalidRequest(validation.errorKey)
+        }
+        let scale = Float(draft.scale)
+        guard scale.isFinite, scale != 0 else {
+            throw .invalidRequest(SurgeryValidationError.invalidScale.errorKey)
+        }
         let target = draft.target.trimmingCharacters(in: .whitespacesAndNewlines)
-        return WeightDelta(tensor: target, values: [1.0], scale: Float(draft.scale))
+        return WeightDelta(tensor: target, values: [1.0], scale: scale)
     }
 
     static func verifyPrecondition(
@@ -130,6 +137,9 @@ actor LiveProSurgeryBackend: ProSurgeryBackend {
         draft: SurgeryDraft,
         precondition: SurgeryMutationPrecondition
     ) async throws(ProSurgeryError) -> SurgeryOverlayEntry {
+        guard researchTools else {
+            throw .researchToolsDisabled(tool: draft.kind.mcpToolName)
+        }
         let liveBefore = try await liveEngineState()
         try LiveProSurgeryCore.verifyPrecondition(precondition, live: liveBefore)
         let delta = try LiveProSurgeryCore.makeWeightDelta(draft: draft)
@@ -142,7 +152,7 @@ actor LiveProSurgeryBackend: ProSurgeryBackend {
             return .success(try await model.applyDelta(delta))
         }
         guard let overlayID = UInt64(exactly: info.id.rawValue) else {
-            throw .backendFailed("invalid_overlay_id")
+            throw .uncertainReconcileRequired(planID: plan.planID)
         }
         guard modelGeneration == precondition.modelGeneration else {
             throw .uncertainReconcileRequired(planID: plan.planID)
@@ -164,6 +174,9 @@ actor LiveProSurgeryBackend: ProSurgeryBackend {
         precondition: SurgeryMutationPrecondition,
         thresholdKL: Double
     ) async throws(ProSurgeryError) -> SurgeryGateOutcome {
+        guard researchTools else {
+            throw .researchToolsDisabled(tool: "gate_check")
+        }
         let request = try LiveProSurgeryCore.makeGateRequest(thresholdKL: thresholdKL)
         let liveBefore = try await liveEngineState()
         try LiveProSurgeryCore.verifyPrecondition(precondition, live: liveBefore)
@@ -198,6 +211,9 @@ actor LiveProSurgeryBackend: ProSurgeryBackend {
     func undoOverlay(
         precondition: SurgeryMutationPrecondition
     ) async throws(ProSurgeryError) -> ProObservabilityEngineState {
+        guard researchTools else {
+            throw .researchToolsDisabled(tool: "overlay_undo")
+        }
         let liveBefore = try await liveEngineState()
         try LiveProSurgeryCore.verifyPrecondition(precondition, live: liveBefore)
         guard let overlayID = precondition.expectedOverlayID else {

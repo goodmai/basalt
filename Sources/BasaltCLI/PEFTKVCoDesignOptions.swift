@@ -106,9 +106,7 @@ extension TrainSubcommand {
             throw ValidationError("--longlora-group-size supports --adapter-method lora or dora")
         }
         let effectiveLR = try QuantizedLRPolicy.effectiveLearningRate(baseLR: learningRate, weightBits: quantizedBaseBits)
-        var corpus = CorpusSourceSpec(source: dataset, subset: subset, split: split, maxRows: maxRows, includeReasoning: includeReasoning)
-        corpus.minPassRate = minPassRate
-        corpus.seed = seed
+        let corpus = makeCorpusSpec(dataset: dataset)
         var request = LongLoRACorpusRequest(corpus: corpus, longLoRA: longLoRA)
         request.rank = rank
         request.learningRate = effectiveLR

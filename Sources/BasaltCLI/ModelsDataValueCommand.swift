@@ -142,13 +142,19 @@ struct DataValueSubcommand: AsyncParsableCommand {
         guard let modelPath = FileManager.default.fileExists(atPath: modelArg) ? modelArg : ModelCache.resolve(repoId: modelArg)?.path else {
             throw ValidationError("Model '\(modelArg)' is not in the local cache; run `basalt models download \(modelArg)` first")
         }
-        if let dataset {
-            _ = try DataValuationFileReader.readRegularFile(at: dataset)
+        let resolvedDataset: String? = if let dataset {
+            try await HFDatasetCLIResolver.resolvePathIfHF(dataset)
+        } else { nil }
+        let resolvedValidation: String? = if let validation {
+            try await HFDatasetCLIResolver.resolvePathIfHF(validation)
+        } else { nil }
+        if let resolvedDataset {
+            _ = try DataValuationFileReader.readRegularFile(at: resolvedDataset)
         }
-        if let validation {
-            _ = try DataValuationFileReader.readRegularFile(at: validation)
+        if let resolvedValidation {
+            _ = try DataValuationFileReader.readRegularFile(at: resolvedValidation)
         }
-        var request = try valuation.buildRequest(datasetPath: dataset, validationPath: validation)
+        var request = try valuation.buildRequest(datasetPath: resolvedDataset, validationPath: resolvedValidation)
         request.iterations = iterations
         request.learningRate = learningRate
         request.maxSeqLen = maxSeqLen

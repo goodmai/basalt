@@ -63,18 +63,19 @@ public enum IRQLoRAMath: Sendable {
         }
 
         func apply(_ x: MLXArray) -> MLXArray {
-            let leading = Array(x.shape.dropLast())
             switch self {
             case .identity:
                 return x
             case .divisibleDown(let stride):
+                let leading = Array(x.shape.dropLast())
                 let groups = x.dim(-1) / stride
                 return mean(x.reshaped(leading + [groups, stride]), axis: -1)
             case .divisibleUp(let repeatCount):
                 return MLX.repeated(x, count: repeatCount, axis: -1)
             case .generalDown(let indices, let weights, let maxWidth, let outDims):
+                let leading = Array(x.shape.dropLast())
                 let gathered = x.take(indices, axis: -1).reshaped(leading + [outDims, maxWidth])
-                return sum(gathered * weights.asType(x.dtype), axis: -1)
+                return sum(gathered * BasisLayerSupport.castIfNeeded(weights, to: x.dtype), axis: -1)
             case .generalUp(let indices):
                 return x.take(indices, axis: -1)
             }
@@ -127,6 +128,7 @@ public enum IRQLoRAMath: Sendable {
 public final class IRQLoRALinear: Linear, IRQLoRAAdapterLayer {
     public let scale: Float
     public let enableIRC: Bool
+    private let scaleScalar: MLXArray
     private let customBase: Linear?
     private let poolPlan: IRQLoRAMath.PoolPlan
     @ParameterInfo(key: "lora_a") public var loraA: MLXArray
@@ -151,6 +153,7 @@ public final class IRQLoRALinear: Linear, IRQLoRAAdapterLayer {
         eval(a, b, gamma)
         self.scale = scale
         self.enableIRC = enableIRC
+        self.scaleScalar = BasisLayerSupport.makeScaleScalar(scale, dtype: dtype)
         self.customBase = customBase
         self.poolPlan = IRQLoRAMath.PoolPlan.build(inputDim: inDims, outputDim: outDims)
         self._loraA.wrappedValue = a
@@ -212,24 +215,30 @@ public final class IRQLoRALinear: Linear, IRQLoRAAdapterLayer {
     }
 
     public override func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let baseOut: MLXArray = if let customBase {
-            customBase(x)
+        let baseInput: MLXArray
+        let baseOut: MLXArray
+        if let customBase {
+            baseInput = x
+            baseOut = customBase(x)
         } else {
-            super.callAsFunction(x.asType(weight.dtype))
+            baseInput = BasisLayerSupport.castIfNeeded(x, to: weight.dtype)
+            baseOut = super.callAsFunction(baseInput)
         }
         guard loraEnabled else { return baseOut }
-        let xTyped = x.asType(loraA.dtype)
-        var delta = MLXArray(scale) * matmul(matmul(xTyped, loraA), loraB)
+        let xTyped = baseInput.dtype == loraA.dtype ? baseInput : BasisLayerSupport.castIfNeeded(x, to: loraA.dtype)
+        let z = matmul(matmul(xTyped, loraA), loraB)
+        var delta = BasisLayerSupport.cachedScaleScalar(scale, cached: scaleScalar, for: z.dtype) * z
         if enableIRC {
-            delta = delta + ircGamma.asType(xTyped.dtype) * poolPlan.apply(xTyped)
+            delta = delta + BasisLayerSupport.castIfNeeded(ircGamma, to: xTyped.dtype) * poolPlan.apply(xTyped)
         }
-        return baseOut + delta.asType(baseOut.dtype)
+        return baseOut + BasisLayerSupport.castIfNeeded(delta, to: baseOut.dtype)
     }
 }
 
 public final class QuantizedIRQLoRALinear: QuantizedLinear, IRQLoRAAdapterLayer {
     public let scale: Float
     public let enableIRC: Bool
+    private let scaleScalar: MLXArray
     private let poolPlan: IRQLoRAMath.PoolPlan
     @ParameterInfo(key: "lora_a") public var loraA: MLXArray
     @ParameterInfo(key: "lora_b") public var loraB: MLXArray
@@ -260,16 +269,16 @@ public final class QuantizedIRQLoRALinear: QuantizedLinear, IRQLoRAAdapterLayer 
     }
 
     public override func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let targetDType = scales.dtype.isFloatingPoint ? scales.dtype : (x.dtype.isFloatingPoint ? x.dtype : .float32)
-        let baseInput = x.asType(targetDType)
+        let baseInput = BasisLayerSupport.quantizedForwardInput(x, scales: scales)
         let baseOut = super.callAsFunction(baseInput)
         guard loraEnabled else { return baseOut }
-        let xTyped = baseInput.asType(loraA.dtype)
-        var delta = MLXArray(scale) * matmul(matmul(xTyped, loraA), loraB)
+        let xTyped = BasisLayerSupport.castIfNeeded(baseInput, to: loraA.dtype)
+        let z = matmul(matmul(xTyped, loraA), loraB)
+        var delta = BasisLayerSupport.cachedScaleScalar(scale, cached: scaleScalar, for: z.dtype) * z
         if enableIRC {
-            delta = delta + ircGamma.asType(xTyped.dtype) * poolPlan.apply(xTyped)
+            delta = delta + BasisLayerSupport.castIfNeeded(ircGamma, to: xTyped.dtype) * poolPlan.apply(xTyped)
         }
-        return baseOut + delta.asType(baseOut.dtype)
+        return baseOut + BasisLayerSupport.castIfNeeded(delta, to: baseOut.dtype)
     }
 
     public init(
@@ -288,6 +297,7 @@ public final class QuantizedIRQLoRALinear: QuantizedLinear, IRQLoRAAdapterLayer 
         eval(a, b, gamma)
         self.scale = scale
         self.enableIRC = enableIRC
+        self.scaleScalar = BasisLayerSupport.makeScaleScalar(scale, dtype: dtype)
         self.poolPlan = IRQLoRAMath.PoolPlan.build(inputDim: inDims, outputDim: outDims)
         self._loraA.wrappedValue = a
         self._loraB.wrappedValue = b

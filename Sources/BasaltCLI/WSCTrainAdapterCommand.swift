@@ -103,25 +103,23 @@ extension WSCCommand.TrainAdapter {
         let config = try buildTrainConfig()
         let modelDir = try AuditVocabSubcommand.resolveModelDirectory(model)
         let (tokSHA, _) = try WSCCommand.Compile.inspectTokenizer(in: modelDir)
-        let tokenizer = try await loadCorpusTokenizerIfNeeded(modelDir: modelDir)
+        let (resolvedCorpus, resolvedReplay, resolvedEval) = try await resolveCorpusPaths()
+        let tokenizer = try await loadCorpusTokenizerIfNeeded(
+            modelDir: modelDir,
+            corpusPath: resolvedCorpus,
+            replayPath: resolvedReplay,
+            evalPath: resolvedEval
+        )
         let domainSeqs = try Self.loadCorpusSequences(
-            at: (corpus as NSString).expandingTildeInPath,
+            at: (resolvedCorpus as NSString).expandingTildeInPath,
             tokenizer: tokenizer,
             maxLength: maxSeqLen + 1
         )
-        let replaySeqs = try replayCorpus.map {
-            try Self.loadCorpusSequences(
-                at: ($0 as NSString).expandingTildeInPath,
-                tokenizer: tokenizer,
-                maxLength: maxSeqLen + 1
-            )
+        let replaySeqs = try resolvedReplay.map {
+            try Self.loadCorpusSequences(at: ($0 as NSString).expandingTildeInPath, tokenizer: tokenizer, maxLength: maxSeqLen + 1)
         } ?? []
-        let evalSeqs = try evalCorpus.map {
-            try Self.loadCorpusSequences(
-                at: ($0 as NSString).expandingTildeInPath,
-                tokenizer: tokenizer,
-                maxLength: maxSeqLen + 1
-            )
+        let evalSeqs = try resolvedEval.map {
+            try Self.loadCorpusSequences(at: ($0 as NSString).expandingTildeInPath, tokenizer: tokenizer, maxLength: maxSeqLen + 1)
         } ?? []
         let bwstURL = URL(fileURLWithPath: (wsc as NSString).expandingTildeInPath)
         let outURL = URL(fileURLWithPath: (out as NSString).expandingTildeInPath)
@@ -147,10 +145,26 @@ extension WSCCommand.TrainAdapter {
         }
     }
 
-    private func loadCorpusTokenizerIfNeeded(modelDir: URL) async throws -> (any Tokenizers.Tokenizer)? {
-        var paths = [(corpus as NSString).expandingTildeInPath]
-        if let replayCorpus { paths.append((replayCorpus as NSString).expandingTildeInPath) }
-        if let evalCorpus { paths.append((evalCorpus as NSString).expandingTildeInPath) }
+    private func resolveCorpusPaths() async throws -> (String, String?, String?) {
+        let resolvedCorpus = try await HFDatasetCLIResolver.resolvePathIfHF(corpus)
+        let resolvedReplay: String? = if let replayCorpus {
+            try await HFDatasetCLIResolver.resolvePathIfHF(replayCorpus)
+        } else { nil }
+        let resolvedEval: String? = if let evalCorpus {
+            try await HFDatasetCLIResolver.resolvePathIfHF(evalCorpus)
+        } else { nil }
+        return (resolvedCorpus, resolvedReplay, resolvedEval)
+    }
+
+    private func loadCorpusTokenizerIfNeeded(
+        modelDir: URL,
+        corpusPath: String,
+        replayPath: String?,
+        evalPath: String?
+    ) async throws -> (any Tokenizers.Tokenizer)? {
+        var paths = [(corpusPath as NSString).expandingTildeInPath]
+        if let replayPath { paths.append((replayPath as NSString).expandingTildeInPath) }
+        if let evalPath { paths.append((evalPath as NSString).expandingTildeInPath) }
         var needsText = false
         for path in paths {
             let files = try WSCCommand.Compile.collectCorpusFiles(at: URL(fileURLWithPath: path))

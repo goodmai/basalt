@@ -32,7 +32,7 @@ public struct RequestGuardMiddleware: RouterMiddleware {
         "/v1/xray", "/api/v1/xray",
         "/v1/graphql", "/api/v1/graphql",
         "/v1/models/sleep", "/v1/models/wake", "/v1/memory/cap",
-        "/api/v1/datasets", "/api/v1/publish/postiz", "/api/v1/adapters/vikado",
+        "/api/v1/datasets", "/api/v1/publish/postiz", "/api/v1/adapters/vikado", "/api/v1/adapters/cutstorm",
     ]
 
     static func isPrivilegedLocalPath(_ path: String) -> Bool {
@@ -117,7 +117,7 @@ public struct RequestGuardMiddleware: RouterMiddleware {
     }
 
     private static let noStorePrefixes: [String] = [
-        "/admin/api", "/api/v1/datasets", "/api/v1/publish/postiz", "/api/v1/adapters/vikado",
+        "/admin/api", "/api/v1/datasets", "/api/v1/publish/postiz", "/api/v1/adapters/vikado", "/api/v1/adapters/cutstorm",
     ]
 
     static func requiresNoStore(_ path: String) -> Bool {

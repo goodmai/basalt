@@ -34,15 +34,18 @@ public actor NemotronDecisionEngine: DecisionEngine {
             throw .modelConfigurationInvalid(path: resolvedDir.path, reason: "failed to load tokenizer: \(error.localizedDescription)")
         }
         let net = try NemotronDecisionModel(loadedConfig)
-        let loaded = try Self.loadSafetensors(in: resolvedDir)
-        let sanitized = net.sanitize(weights: loaded.weights)
-        try Self.installAndValidateQuantization(in: resolvedDir, configData: configData, model: net, weights: sanitized)
         do {
-            try net.update(parameters: ModuleParameters.unflattened(sanitized), verify: .all)
-        } catch {
-            throw .weightsCorrupted(path: resolvedDir.path, reason: "failed to load Nemotron Decision weights: \(error.localizedDescription)")
+            let loaded = try Self.loadSafetensors(in: resolvedDir)
+            let sanitized = net.sanitize(weights: loaded.weights)
+            try Self.installAndValidateQuantization(in: resolvedDir, configData: configData, model: net, weights: sanitized)
+            do {
+                try net.update(parameters: ModuleParameters.unflattened(sanitized), verify: .all)
+            } catch {
+                throw .weightsCorrupted(path: resolvedDir.path, reason: "failed to load Nemotron Decision weights: \(error.localizedDescription)")
+            }
         }
         eval(net)
+        Memory.clearCache()
         modelID = resolvedDir.lastPathComponent
         config = loadedConfig
         manifest = loadedManifest
@@ -79,6 +82,7 @@ public actor NemotronDecisionEngine: DecisionEngine {
         try SystemOneCore.validate(request)
         let epoch = generation
         guard let model, let tokenizer else { throw .modelNotLoaded }
+        defer { Memory.clearCache() }
         let names = request.questions.keys.sorted()
         let questions = names.map { request.questions[$0]! }
         let candidates = questions.reduce(0) { $0 + SystemOneCore.options($1).keys.count }

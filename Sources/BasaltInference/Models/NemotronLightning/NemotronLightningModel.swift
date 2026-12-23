@@ -21,6 +21,7 @@ package final class RecordingRMSNorm: RMSNorm {
 package final class NemotronReLU2SwitchMLP: Module {
     @ModuleInfo(key: "fc1") var fc1: SwitchLinear
     @ModuleInfo(key: "fc2") var fc2: SwitchLinear
+    package var allowFusedKernels = true
 
     package init(inputDims: Int, hiddenDims: Int, numExperts: Int, bias: Bool = false) {
         self._fc1.wrappedValue = SwitchLinear(inputDims: inputDims, outputDims: hiddenDims, numExperts: numExperts, bias: bias)
@@ -35,13 +36,86 @@ package final class NemotronReLU2SwitchMLP: Module {
         if sorted {
             (expanded, idx, invOrder) = gatherSort(x: expanded, indices: indices)
         }
-        let h1 = fc1(expanded, idx, sortedIndices: sorted)
-        let activated = square(maximum(h1, MLXArray(0, dtype: h1.dtype)))
+        let activated: MLXArray
+        if !training, allowFusedKernels, !sorted, let fused = Self.fusedFC1ReLU2(fc1, x: expanded, indices: idx) {
+            activated = fused
+        } else {
+            let h1 = fc1(expanded, idx, sortedIndices: sorted)
+            activated = square(maximum(h1, MLXArray(0, dtype: h1.dtype)))
+        }
         var out = fc2(activated, idx, sortedIndices: sorted)
         if sorted {
             out = scatterUnsort(x: out, invOrder: invOrder, shape: indices.shape)
         }
         return out.squeezed(axis: -2)
+    }
+
+    package func fusedDownReduce(_ x: MLXArray, indices: MLXArray, routerWeights: MLXArray) -> MLXArray? {
+        guard !training, allowFusedKernels, indices.size < 64,
+              let extracted = Self.extractAffineSwitch(fc2)
+        else { return nil }
+        let expanded = MLX.expandedDimensions(x, axes: [-2, -3])
+        let h1 = fc1(expanded, indices, sortedIndices: false).squeezed(axis: -2)
+        let req = MoEReLU2DownReduceRequest(
+            hidden: h1,
+            indices: indices,
+            routerWeights: routerWeights,
+            weights: extracted.weights,
+            transform: extracted.transform
+        )
+        guard FusedMoEReLU2Kernel.supportsDownReduce(req) else { return nil }
+        return FusedMoEReLU2Kernel.relu2DownReduce(req)
+    }
+
+    package static func fusedFC1ReLU2(_ layer: SwitchLinear, x: MLXArray, indices: MLXArray) -> MLXArray? {
+        guard let extracted = extractAffineSwitch(layer),
+              extracted.transform.hadamardBlock == 0,
+              extracted.transform.preScale == nil
+        else { return nil }
+        let req = MoEReLU2FC1Request(x: x, weights: extracted.weights, indices: indices)
+        guard FusedMoEReLU2Kernel.supportsFC1(req) else { return nil }
+        return FusedMoEReLU2Kernel.fc1ReLU2(req)
+    }
+
+    private static func extractAffineSwitch(
+        _ layer: SwitchLinear
+    ) -> (weights: MoEReLU2QuantWeights, transform: MoEReLU2PreTransform)? {
+        if let mac = layer as? MACaQSwitchLinear {
+            guard mac.mode == .affine, mac.levels == nil, mac.codebook == nil,
+                  let biases = mac.biases
+            else { return nil }
+            let params = Dictionary(uniqueKeysWithValues: mac.parameters().flattened())
+            guard let weight = params["weight"] else { return nil }
+            let preScale = mac.preScale.size > 0 ? mac.preScale : nil
+            return (
+                MoEReLU2QuantWeights(
+                    weight: weight,
+                    scales: mac.scales,
+                    biases: biases,
+                    bias: params["bias"],
+                    groupSize: mac.groupSize,
+                    bits: mac.bits
+                ),
+                MoEReLU2PreTransform(preScale: preScale, hadamardBlock: mac.hadamardBlock)
+            )
+        }
+        guard let quant = layer as? QuantizedSwitchLinear, quant.mode == .affine else { return nil }
+        let params = Dictionary(uniqueKeysWithValues: quant.parameters().flattened())
+        guard let weight = params["weight"],
+              let scales = params["scales"],
+              let biases = params["biases"]
+        else { return nil }
+        return (
+            MoEReLU2QuantWeights(
+                weight: weight,
+                scales: scales,
+                biases: biases,
+                bias: params["bias"],
+                groupSize: quant.groupSize,
+                bits: quant.bits
+            ),
+            .identity
+        )
     }
 }
 
@@ -132,26 +206,32 @@ package final class NemotronLatentMoEMixer: Module, UnaryLayer {
         let residuals = x
         let routed = gate(x)
         let latentIn = fc1LatentProj.map { $0(x) } ?? x
-        let expertOut = switchMLP(latentIn, routed.indices)
         var y: MLXArray
-        if let fc2LatentProj, fc2LatentProj.bias == nil, !(fc2LatentProj is any Quantized) {
-            y = LatentMoEReduction.combineAndProjectUp(
-                expertOut: expertOut,
-                weights: routed.weights,
-                groupIndices: nil,
-                numGroups: 1,
-                upProjGroups: fc2LatentProj.weight.expandedDimensions(axis: 0),
-                outputDType: expertOut.dtype
-            )
+        if fc2LatentProj == nil,
+           let fused = switchMLP.fusedDownReduce(latentIn, indices: routed.indices, routerWeights: routed.weights)
+        {
+            y = fused
         } else {
-            y = LatentMoEReduction.combineGroupLatents(
-                expertOut: expertOut,
-                weights: routed.weights,
-                groupIndices: nil,
-                numGroups: 1
-            ).asType(expertOut.dtype)
-            if let fc2LatentProj {
-                y = fc2LatentProj(y)
+            let expertOut = switchMLP(latentIn, routed.indices)
+            if let fc2LatentProj, fc2LatentProj.bias == nil, !(fc2LatentProj is any Quantized) {
+                y = LatentMoEReduction.combineAndProjectUp(
+                    expertOut: expertOut,
+                    weights: routed.weights,
+                    groupIndices: nil,
+                    numGroups: 1,
+                    upProjGroups: fc2LatentProj.weight.expandedDimensions(axis: 0),
+                    outputDType: expertOut.dtype
+                )
+            } else {
+                y = LatentMoEReduction.combineGroupLatents(
+                    expertOut: expertOut,
+                    weights: routed.weights,
+                    groupIndices: nil,
+                    numGroups: 1
+                ).asType(expertOut.dtype)
+                if let fc2LatentProj {
+                    y = fc2LatentProj(y)
+                }
             }
         }
         if let sharedExperts {

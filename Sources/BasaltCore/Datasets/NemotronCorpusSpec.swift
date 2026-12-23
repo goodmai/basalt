@@ -92,16 +92,64 @@ public enum CorpusLocation: Sendable, Codable, Equatable {
     }
 }
 
+public struct CorpusColumnMapping: Sendable, Codable, Equatable {
+    public var text: String?
+    public var prompt: String?
+    public var response: String?
+
+    public init(text: String? = nil, prompt: String? = nil, response: String? = nil) {
+        self.text = text
+        self.prompt = prompt
+        self.response = response
+    }
+
+    public var hasAnyOverride: Bool {
+        text != nil || prompt != nil || response != nil
+    }
+
+    public var resolvedText: String? { Self.trimmed(text) }
+    public var resolvedPrompt: String? { Self.trimmed(prompt) }
+    public var resolvedResponse: String? { Self.trimmed(response) }
+
+    public func validate(prefix: String = "train") throws(BasaltError) {
+        try Self.validateField(text, name: "text", prefix: prefix)
+        try Self.validateField(prompt, name: "prompt", prefix: prefix)
+        try Self.validateField(response, name: "response", prefix: prefix)
+    }
+
+    private static func trimmed(_ raw: String?) -> String? {
+        guard let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
+            return nil
+        }
+        return value
+    }
+
+    private static func validateField(_ raw: String?, name: String, prefix: String) throws(BasaltError) {
+        guard let raw else { return }
+        guard trimmed(raw) != nil else {
+            throw .invalidRequestStructure(details: "\(prefix): columnMapping.\(name) cannot be empty")
+        }
+    }
+}
+
 public struct CorpusSourceSpec: Sendable, Codable, Equatable {
     public var source: String
     public var subset: String?
     public var split: String?
+    public var revision: String?
+    public var offset: Int = 0
+    public var columnMapping: CorpusColumnMapping?
     public var maxRows: Int = 512
     public var minPassRate: Double?
     public var includeReasoning: Bool = true
     public var seed: UInt64 = 42
 
     public static let rowCountRange = 2 ... 50_000
+
+    enum CodingKeys: String, CodingKey {
+        case source, subset, split, revision, offset, columnMapping
+        case maxRows, minPassRate, includeReasoning, seed
+    }
 
     public init(
         source: String,
@@ -117,6 +165,20 @@ public struct CorpusSourceSpec: Sendable, Codable, Equatable {
         self.includeReasoning = includeReasoning
     }
 
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        source = try c.decode(String.self, forKey: .source)
+        subset = try c.decodeIfPresent(String.self, forKey: .subset)
+        split = try c.decodeIfPresent(String.self, forKey: .split)
+        revision = try c.decodeIfPresent(String.self, forKey: .revision)
+        offset = try c.decodeIfPresent(Int.self, forKey: .offset) ?? 0
+        columnMapping = try c.decodeIfPresent(CorpusColumnMapping.self, forKey: .columnMapping)
+        maxRows = try c.decodeIfPresent(Int.self, forKey: .maxRows) ?? 512
+        minPassRate = try c.decodeIfPresent(Double.self, forKey: .minPassRate)
+        includeReasoning = try c.decodeIfPresent(Bool.self, forKey: .includeReasoning) ?? true
+        seed = try c.decodeIfPresent(UInt64.self, forKey: .seed) ?? 42
+    }
+
     public var location: CorpusLocation { CorpusLocation(source) }
 
     public var resolvedSubset: String? {
@@ -129,6 +191,13 @@ public struct CorpusSourceSpec: Sendable, Codable, Equatable {
         if let split, !split.isEmpty { return split }
         if case .preset(let preset) = location { return preset.defaultSplit }
         return nil
+    }
+
+    public var resolvedRevision: String? {
+        guard let trimmed = revision?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
     }
 
     public var licenseNotice: String {
@@ -150,6 +219,13 @@ public struct CorpusSourceSpec: Sendable, Codable, Equatable {
         guard Self.rowCountRange.contains(maxRows) else {
             throw .invalidRequestStructure(details: "\(prefix): maxRows must be in \(Self.rowCountRange)")
         }
+        guard offset >= 0 else {
+            throw .invalidRequestStructure(details: "\(prefix): offset must be >= 0")
+        }
+        if let revision, revision.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw .invalidRequestStructure(details: "\(prefix): revision cannot be empty")
+        }
+        try columnMapping?.validate(prefix: prefix)
         if let rate = minPassRate, !rate.isFinite || !(0.0 ... 1.0).contains(rate) {
             throw .invalidRequestStructure(details: "\(prefix): minPassRate must lie in [0, 1]")
         }

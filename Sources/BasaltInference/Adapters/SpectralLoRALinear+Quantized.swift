@@ -166,6 +166,7 @@ extension QuantizedSpectralLoRALinear {
 public final class QuantizedSpectralLoRALinear: QuantizedLinear, SpectralLoRAAdapterLayer {
     public let initMethod: AdapterInitMethod
     public let scale: Float
+    private let scaleScalar: MLXArray
     private let snapshot: SpectralSnapshot
     @ParameterInfo(key: "lora_a") public var loraA: MLXArray
     @ParameterInfo(key: "lora_b") public var loraB: MLXArray
@@ -223,12 +224,13 @@ public final class QuantizedSpectralLoRALinear: QuantizedLinear, SpectralLoRAAda
     }
 
     public override func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let targetDType = scales.dtype.isFloatingPoint ? scales.dtype : (x.dtype.isFloatingPoint ? x.dtype : .float32)
-        let baseInput = x.asType(targetDType)
+        let baseInput = BasisLayerSupport.quantizedForwardInput(x, scales: scales)
         let baseOut = super.callAsFunction(baseInput)
         guard loraEnabled else { return baseOut }
-        let z = matmul(matmul(baseInput.asType(loraA.dtype), loraA), loraB)
-        return baseOut + (MLXArray(scale) * z).asType(baseOut.dtype)
+        let aInput = BasisLayerSupport.castIfNeeded(baseInput, to: loraA.dtype)
+        let z = matmul(matmul(aInput, loraA), loraB)
+        let scalar = BasisLayerSupport.cachedScaleScalar(scale, cached: scaleScalar, for: z.dtype)
+        return baseOut + BasisLayerSupport.castIfNeeded(scalar * z, to: baseOut.dtype)
     }
 
     init(
@@ -244,6 +246,7 @@ public final class QuantizedSpectralLoRALinear: QuantizedLinear, SpectralLoRAAda
         )
         self.initMethod = initMethod
         self.scale = scale
+        self.scaleScalar = BasisLayerSupport.makeScaleScalar(scale, dtype: computeDType)
         self.snapshot = SpectralSnapshot(
             originalWeight: linear.weight,
             originalScales: linear.scales,

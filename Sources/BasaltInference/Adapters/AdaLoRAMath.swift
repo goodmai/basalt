@@ -81,8 +81,8 @@ public enum AdaLoRAMath {
         loraE: MLXArray,
         rankMask: MLXArray
     ) -> MLXArray {
-        let xTyped = x.asType(loraA.dtype)
-        let effE = (loraE * rankMask).asType(loraA.dtype)
+        let xTyped = BasisLayerSupport.castIfNeeded(x, to: loraA.dtype)
+        let effE = BasisLayerSupport.castIfNeeded(loraE * rankMask, to: loraA.dtype)
         let latent = matmul(xTyped, loraA) * effE
         return matmul(latent, loraB)
     }
