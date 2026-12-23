@@ -162,7 +162,7 @@ public enum DistillationEndpointRedactor {
         if SecretRedactor.redact(trimmed) != trimmed { return true }
         let parts = trimmed.split { $0 == "/" || $0 == "?" || $0 == "&" || $0 == "=" || $0.isWhitespace }
         if BenchmarkSecretGuard.rawTokenPrefixes.contains(where: { p in trimmed.hasPrefix(p) || parts.contains { $0.hasPrefix(p) } }) { return true }
-        return ["/Users/", "/private/", "/var/", "/etc/", "/tmp/", "file://", "~/"].contains { trimmed.contains($0) }
+        return (["Users", "private", "var", "etc", "tmp"].map { "/\($0)/" } + ["file://", "~/"]).contains { trimmed.contains($0) }
     }
 
     public static func redactLogText(_ value: String, maxBytes: Int = 240) -> String {
