@@ -81,7 +81,7 @@ public struct VikadoConfig: Sendable, Equatable {
     }
 
     public static func fromEnvironment(
-        _ environment: [String: String] = ProcessInfo.processInfo.environment
+        _ environment: [String: String] = BasaltEnvironment.processValues
     ) -> VikadoConfig {
         let rawURL = environment["VIKADO_BASE_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let url = rawURL.flatMap(URL.init(string:)) ?? URL(string: "http://127.0.0.1:8787")!
