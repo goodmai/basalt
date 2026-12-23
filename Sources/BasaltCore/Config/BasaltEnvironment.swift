@@ -26,6 +26,7 @@ public enum BasaltEnvironmentKey: String, Sendable, CaseIterable, Hashable {
     case launchPort = "BASALT_LAUNCH_PORT"
     case allowPrivateMultimodalURLs = "BASALT_ALLOW_PRIVATE_MULTIMODAL_URLS"
     case strictUnreadCheck = "BASALT_STRICT_UNREAD_CHECK"
+    case postizBaseURL = "BASALT_POSTIZ_BASE_URL"
     case playStrategyTokenLower = "ps_token"
     case playStrategyTokenUpper = "PS_TOKEN"
     case playStrategyTokenFull = "PLAYSTRATEGY_TOKEN"
@@ -39,7 +40,7 @@ public enum BasaltEnvironmentKey: String, Sendable, CaseIterable, Hashable {
              .tlsPort, .tlsCertPath, .tlsKeyPath, .tlsClientCAPath, .tlsRequireClientCert,
              .memoryGuardCeiling, .maxTopK, .maxLogprobs, .maxChoices,
              .grammarTimeoutMs, .grammarMaxDepth, .grammarMaxDFAStates,
-             .metricsCacheTTLMs, .launchHost, .launchPort, .allowPrivateMultimodalURLs, .strictUnreadCheck:
+             .metricsCacheTTLMs, .launchHost, .launchPort, .allowPrivateMultimodalURLs, .strictUnreadCheck, .postizBaseURL:
             false
         }
     }
@@ -122,6 +123,7 @@ public struct BasaltEnvironment: Sendable, Equatable {
     public var grammarMaxDFAStates: Int { int(.grammarMaxDFAStates, default: 65_536, clamping: 256 ... 262_144) }
     public var metricsCacheTTLMs: Int { int(.metricsCacheTTLMs, default: 250, clamping: 0 ... 60_000) }
     public var strictUnreadCheck: Bool { bool(.strictUnreadCheck, default: true) }
+    public var postizBaseURL: String? { string(.postizBaseURL) }
 
     public func redactedSummary() -> [String: String] {
         var summary: [String: String] = [:]

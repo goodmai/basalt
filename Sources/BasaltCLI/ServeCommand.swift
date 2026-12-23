@@ -286,8 +286,12 @@ extension ServeCommand {
     }
 
     private static func makePostizMCPDispatcher(options: MCPOptions) -> PostizMCPDispatcher? {
-        guard options.enablePublishTools,
-              let config = try? PostizConfiguration(allowImmediateMCPPublish: options.allowImmediateMCPPublish) else {
+        guard options.enablePublishTools else { return nil }
+        let baseURL = options.resolvedPostizBaseURL() ?? PostizEndpointPolicy.cloudDefaultURL.absoluteString
+        guard let config = try? PostizConfiguration(
+            pinnedBaseURLString: baseURL,
+            allowImmediateMCPPublish: options.allowImmediateMCPPublish
+        ) else {
             return nil
         }
         let mcpConfig = PostizMCPConfig(
