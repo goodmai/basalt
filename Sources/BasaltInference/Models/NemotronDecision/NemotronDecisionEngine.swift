@@ -131,37 +131,133 @@ public actor NemotronDecisionEngine: DecisionEngine {
 }
 
 extension NemotronDecisionEngine {
-    private func evaluateReadouts(
-        model: NemotronDecisionModel,
-        packed: NemotronPackedSequence,
-        labelIDsList: [[Int]]
+    private struct LabelTable {
+        let uniqueIDs: [Int32]
+        let rowIndices: [[Int]]
+    }
+
+    private static func buildLabelTable(from labelIDsList: [[Int]]) -> LabelTable {
+        var uniqueIDs: [Int32] = []
+        var lookup: [Int32: Int] = [:]
+        var rowIndices: [[Int]] = []
+        rowIndices.reserveCapacity(labelIDsList.count)
+        for ids in labelIDsList {
+            var indices: [Int] = []
+            indices.reserveCapacity(ids.count)
+            for id in ids {
+                let key = Int32(id)
+                if let existing = lookup[key] {
+                    indices.append(existing)
+                } else {
+                    let slot = uniqueIDs.count
+                    lookup[key] = slot
+                    uniqueIDs.append(key)
+                    indices.append(slot)
+                }
+            }
+            rowIndices.append(indices)
+        }
+        return LabelTable(uniqueIDs: uniqueIDs, rowIndices: rowIndices)
+    }
+
+    private static func extractScoreRows(
+        from subLogits: MLXArray,
+        table: LabelTable
     ) throws(BasaltError) -> [[Double]] {
-        let length = packed.tokenIDs.count
-        let inputIDs = MLXArray(packed.tokenIDs.map(Int32.init)).reshaped(1, length)
-        let mask: MLXArray? = if packed.requiresMask {
-            MLXArray(try NemotronDecisionCore.attentionMask(for: packed)).reshaped(1, 1, length, length)
-        } else {
-            nil
-        }
-        let positions: MLXArray? = packed.hasSequentialPositions ? nil : MLXArray(packed.positions.map(Int32.init))
-        let logits = try model.readoutLogits(inputIDs, marks: packed.marks, attentionMask: mask, positions: positions).asType(.float32)
-        var slices: [MLXArray] = []
-        slices.reserveCapacity(labelIDsList.count)
-        for (row, labelIDs) in labelIDsList.enumerated() {
-            let indexArray = MLXArray(labelIDs.map(Int32.init))
-            slices.append(logits[row].take(indexArray, axis: 0))
-        }
-        eval(slices)
+        eval(subLogits)
+        let flat = subLogits.asArray(Float.self)
+        let stride = table.uniqueIDs.count
         var rows: [[Double]] = []
-        rows.reserveCapacity(slices.count)
-        for slice in slices {
-            let values = slice.asArray(Float.self).map(Double.init)
-            guard values.allSatisfy(\.isFinite) else { throw .nonFiniteLogits }
+        rows.reserveCapacity(table.rowIndices.count)
+        for (row, localIndices) in table.rowIndices.enumerated() {
+            let base = row * stride
+            var values: [Double] = []
+            values.reserveCapacity(localIndices.count)
+            for slot in localIndices {
+                let value = Double(flat[base + slot])
+                guard value.isFinite else { throw .nonFiniteLogits }
+                values.append(value)
+            }
             rows.append(values)
         }
         return rows
     }
 
+    private func evaluateReadouts(
+        model: NemotronDecisionModel,
+        packed: NemotronPackedSequence,
+        labelIDsList: [[Int]]
+    ) throws(BasaltError) -> [[Double]] {
+        let table = Self.buildLabelTable(from: labelIDsList)
+        let subLogits: MLXArray
+        if packed.layout == .stateSeesOwnQuestion, packed.questionRanges.count > 1 {
+            subLogits = try evaluateBatchedIsolated(model: model, packed: packed, labelTokenIDs: table.uniqueIDs)
+        } else {
+            let length = packed.tokenIDs.count
+            let inputIDs = MLXArray(packed.tokenIDs.map(Int32.init)).reshaped(1, length)
+            let mask: MLXArray? = if packed.requiresMask {
+                MLXArray(try NemotronDecisionCore.attentionMask(for: packed)).reshaped(1, 1, length, length)
+            } else {
+                nil
+            }
+            let positions: MLXArray? = packed.hasSequentialPositions ? nil : MLXArray(packed.positions.map(Int32.init))
+            subLogits = try model.readoutLabelLogits(
+                inputIDs, marks: packed.marks, labelTokenIDs: table.uniqueIDs,
+                attentionMask: mask, positions: positions
+            ).asType(.float32)
+        }
+        return try Self.extractScoreRows(from: subLogits, table: table)
+    }
+
+    private func evaluateBatchedIsolated(
+        model: NemotronDecisionModel,
+        packed: NemotronPackedSequence,
+        labelTokenIDs: [Int32]
+    ) throws(BasaltError) -> MLXArray {
+        let batch = packed.questionRanges.count
+        var marks: [Int] = []
+        marks.reserveCapacity(batch)
+        var maxLen = 0
+        for index in 0 ..< batch {
+            let length = packed.questionRanges[index].upperBound - packed.stateRanges[index].lowerBound
+            marks.append(length)
+            if length > maxLen { maxLen = length }
+        }
+        let needsPad = marks.contains { $0 < maxLen }
+        let padID: Int32 = {
+            if let eos = config.eosTokenId, (0 ..< config.vocabSize).contains(eos) {
+                return Int32(eos)
+            }
+            return 0
+        }()
+        var flatIDs: [Int32] = []
+        flatIDs.reserveCapacity(batch * maxLen)
+        var flatMask: [Bool] = []
+        if needsPad { flatMask.reserveCapacity(batch * maxLen) }
+        for index in 0 ..< batch {
+            let start = packed.stateRanges[index].lowerBound
+            let end = packed.questionRanges[index].upperBound
+            for pos in start ..< end {
+                flatIDs.append(Int32(packed.tokenIDs[pos]))
+            }
+            let len = end - start
+            if needsPad {
+                flatMask.append(contentsOf: repeatElement(true, count: len))
+                if len < maxLen {
+                    flatIDs.append(contentsOf: repeatElement(padID, count: maxLen - len))
+                    flatMask.append(contentsOf: repeatElement(false, count: maxLen - len))
+                }
+            }
+        }
+        let inputIDs = MLXArray(flatIDs).reshaped(batch, maxLen)
+        let mask: MLXArray? = needsPad ? MLXArray(flatMask).reshaped(batch, 1, 1, maxLen) : nil
+        return try model.readoutBatchedLabelLogits(
+            inputIDs, marks: marks, labelTokenIDs: labelTokenIDs, attentionMask: mask
+        ).asType(.float32)
+    }
+}
+
+extension NemotronDecisionEngine {
     static func resolveLabelIDs(
         question: SystemOneQuestion,
         manifest: NemotronDecisionManifest,

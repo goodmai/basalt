@@ -114,7 +114,7 @@ extension ExpertStore {
     @discardableResult
     func scheduleAheadVerdicts(_ verdicts: [AheadVerdict]) -> Int {
         var byGroup: [Int: [Int]] = [:]
-        for verdict in verdicts {
+        for verdict in verdicts where verdict.group >= 0 && verdict.group < groups.count {
             var current = byGroup[verdict.group, default: []]
             for id in verdict.expertIDs where !current.contains(id) {
                 current.append(id)
@@ -189,17 +189,14 @@ extension ExpertStore {
 
 extension ExpertStore {
     func startPrefetch(group: Int, predicted: [Int]) {
+        guard group >= 0, group < groups.count else { return }
         let next = groups[group]
         finishInFlight(next)
         if next.speculativeCooldown > 0 {
             next.speculativeCooldown -= 1
             return
         }
-        if next.gate.scores.isEmpty { next.gate = ExpertPrefetchGate(topK: predicted.count) }
-        next.lastPredicted = predicted
-        let candidates = next.gate.select(predicted).filter { id in
-            next.modules.contains { modules[$0].table.slot(of: id) == nil }
-        }
+        let candidates = validatedPrefetchCandidates(for: next, predicted: predicted)
         guard !candidates.isEmpty else { return }
         var aheadByModule: [(module: Int, loads: [ExpertSlotTable.Load])] = []
         for member in next.modules {
@@ -224,6 +221,17 @@ extension ExpertStore {
         let prefetchedBytes = loadRequests.reduce(Int64(0)) { $0 + Int64($1.count) }
         stats.reqBytesHidden += ByteCount(prefetchedBytes)
         next.inFlight = ExpertReader.InFlight(loadRequests)
+    }
+
+    private func validatedPrefetchCandidates(for next: LayerState, predicted: [Int]) -> [Int] {
+        let numExperts = layouts[next.entry].numExperts
+        let validPredicted = predicted.filter { $0 >= 0 && $0 < numExperts }
+        guard !validPredicted.isEmpty else { return [] }
+        if next.gate.scores.isEmpty { next.gate = ExpertPrefetchGate(topK: validPredicted.count) }
+        next.lastPredicted = validPredicted
+        return next.gate.select(validPredicted).filter { id in
+            next.modules.contains { modules[$0].table.slot(of: id) == nil }
+        }
     }
 
     func drainAllInFlight() {

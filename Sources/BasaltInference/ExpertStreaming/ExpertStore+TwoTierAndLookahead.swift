@@ -203,7 +203,7 @@ extension ExpertStore {
             let nextGroup = state.group + offset
             guard nextGroup < groups.count else { break }
             let next = groups[nextGroup]
-            guard next.layer == state.layer + offset else { break }
+            guard next.layer > state.layer else { break }
             guard next.inFlight == nil, next.packFlight == nil,
                   next.speculativeCooldown == 0,
                   let router = next.router,
@@ -240,7 +240,7 @@ extension ExpertStore {
     }
 
     func scheduleLookaheadPrefetches(_ predictions: [(group: Int, indices: MLXArray)]) {
-        for prediction in predictions {
+        for prediction in predictions where prediction.group >= 0 && prediction.group < groups.count {
             let predicted = prediction.indices.asArray(Int32.self).map(Int.init)
             guard !predicted.isEmpty else { continue }
             startPrefetch(group: prediction.group, predicted: predicted)
