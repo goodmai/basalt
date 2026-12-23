@@ -130,6 +130,35 @@ enum LabsSolverMovePicker {
 private enum LabsLocalArenaEngine {
     static let maxPositions = 64
     static let maxAllowedPlies = 200
+    static let maxMoveTimeMs = 5_000
+    static let heuristicCandidateID = "heuristic-solver"
+    static let heuristicBaselineIDs: Set<String> = ["heuristic-baseline", "first-legal"]
+
+    struct ArenaBudget: Sendable {
+        let deadline: ContinuousClock.Instant
+        let now: @Sendable () -> ContinuousClock.Instant
+
+        init(moveTimeMs: Int, now: @escaping @Sendable () -> ContinuousClock.Instant) {
+            let clampedMs = min(max(moveTimeMs, 1), maxMoveTimeMs)
+            self.deadline = now() + .milliseconds(clampedMs)
+            self.now = now
+        }
+
+        func check() throws(LabsCampaignError) {
+            do {
+                try Task.checkCancellation()
+            } catch {
+                throw .receiptRejected(.cancelled)
+            }
+            guard now() < deadline else {
+                throw .invalidRequest("arena_deadline_exceeded")
+            }
+        }
+    }
+
+    static func isHeuristicPair(candidate: String, baseline: String) -> Bool {
+        candidate == heuristicCandidateID && heuristicBaselineIDs.contains(baseline)
+    }
 
     static func validate(request: LabsArenaRunRequest, principalID: String) -> String? {
         guard !principalID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "empty_principal_id" }
@@ -143,14 +172,23 @@ private enum LabsLocalArenaEngine {
         return nil
     }
 
-    static func run(request: LabsArenaRunRequest, runID: String) -> LabsArenaScoreboard {
-        let outcomes = request.positionIDs.enumerated().map { index, positionID in
-            playPosition(
+    static func run(
+        request: LabsArenaRunRequest,
+        runID: String,
+        budget: ArenaBudget
+    ) throws(LabsCampaignError) -> LabsArenaScoreboard {
+        var outcomes: [LabsArenaPositionOutcome] = []
+        outcomes.reserveCapacity(request.positionIDs.count)
+        for (index, positionID) in request.positionIDs.enumerated() {
+            try budget.check()
+            let result = try playPosition(
                 positionID: positionID,
                 index: index,
                 boardKind: request.boardKind,
-                maxPlies: request.limits.maxPlies
+                maxPlies: request.limits.maxPlies,
+                budget: budget
             )
+            outcomes.append(result)
         }
         return LabsArenaScoreboard(
             runID: runID,
@@ -166,8 +204,9 @@ private enum LabsLocalArenaEngine {
         positionID: String,
         index: Int,
         boardKind: LabsBoardKind,
-        maxPlies: Int
-    ) -> LabsArenaPositionOutcome {
+        maxPlies: Int,
+        budget: ArenaBudget
+    ) throws(LabsCampaignError) -> LabsArenaPositionOutcome {
         var session = LabsBoardSession(sessionID: "arena:\(positionID)", kind: boardKind)
         let candidateSide: LabsBoardSide = index.isMultiple(of: 2) ? .first : .second
         let seed = stableHash(positionID)
@@ -179,6 +218,7 @@ private enum LabsLocalArenaEngine {
             }
         }
         while !session.current.outcome.isTerminal, session.current.ply < maxPlies {
+            try budget.check()
             let move: LabsBoardMove?
             if session.current.sideToMove == candidateSide {
                 move = LabsSolverMovePicker.pickMove(session: session)
@@ -271,6 +311,8 @@ actor LiveLabsCampaignHost: LabsCampaignHost {
         let campaignID: LabsCampaignTrackID
         let modelID: String
         let modelGeneration: UInt64
+        let candidateModelID: String
+        let baselineModelID: String
         let boardKind: LabsBoardKind
         let counts: LabsArenaCounts
         let aborted: Bool
@@ -280,6 +322,7 @@ actor LiveLabsCampaignHost: LabsCampaignHost {
     private let orchestrator: any ModelOrchestrating
     private let masterPrincipalID: String?
     private let clockMs: @Sendable () -> Int64
+    private let arenaNow: @Sendable () -> ContinuousClock.Instant
     private var lastObservedIdentity: ModelObservationIdentity?
     private var modelGeneration: UInt64 = 0
     private var boardReceipts: [String: ObservedBoardReceipt] = [:]
@@ -287,15 +330,19 @@ actor LiveLabsCampaignHost: LabsCampaignHost {
     private var arenaReceipts: [String: ObservedArenaReceipt] = [:]
     private var arenaReceiptOrder: [String] = []
 
+    var arenaReceiptCount: Int { arenaReceipts.count }
+
     init(
         orchestrator: any ModelOrchestrating,
         masterPrincipalID: String? = nil,
-        clockMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000.0) }
+        clockMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000.0) },
+        arenaNow: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
     ) {
         self.orchestrator = orchestrator
         let trimmedPrincipal = masterPrincipalID?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.masterPrincipalID = (trimmedPrincipal?.isEmpty == false) ? trimmedPrincipal : nil
         self.clockMs = clockMs
+        self.arenaNow = arenaNow
     }
 
     func trackAvailability(principalID: String) async -> [LabsCampaignTrackAvailability] {
@@ -307,8 +354,8 @@ actor LiveLabsCampaignHost: LabsCampaignHost {
             }
             return LabsCampaignTrackAvailability(
                 trackID: trackID,
-                available: loaded,
-                unavailableReason: loaded ? nil : "model_not_loaded"
+                available: false,
+                unavailableReason: loaded ? "model_track_host_not_wired" : "model_not_loaded"
             )
         }
     }
@@ -339,14 +386,24 @@ actor LiveLabsCampaignHost: LabsCampaignHost {
         if let reason = LabsLocalArenaEngine.validate(request: request, principalID: principalID) {
             throw .invalidRequest(reason)
         }
+        guard LabsLocalArenaEngine.isHeuristicPair(
+            candidate: request.candidateModelID,
+            baseline: request.baselineModelID
+        ) else {
+            throw .hostUnavailable("model_arena_not_wired")
+        }
+        let budget = LabsLocalArenaEngine.ArenaBudget(moveTimeMs: request.limits.moveTimeMs, now: arenaNow)
         let model = await readCoherentModelState()
+        try budget.check()
         let runID = "arena-\(UUID().uuidString.lowercased())"
-        let scoreboard = LabsLocalArenaEngine.run(request: request, runID: runID)
+        let scoreboard = try LabsLocalArenaEngine.run(request: request, runID: runID, budget: budget)
         let receipt = ObservedArenaReceipt(
             ownerPrincipalID: principalID,
             campaignID: request.campaignID,
             modelID: model.modelID,
             modelGeneration: model.generation,
+            candidateModelID: request.candidateModelID,
+            baselineModelID: request.baselineModelID,
             boardKind: request.boardKind,
             counts: scoreboard.counts,
             aborted: scoreboard.aborted,
@@ -418,6 +475,10 @@ extension LiveLabsCampaignHost {
         guard let record = arenaReceipts[id], record.ownerPrincipalID == principalID,
               record.campaignID == spec.trackID, record.modelID == model.modelID,
               record.modelGeneration == model.generation,
+              LabsLocalArenaEngine.isHeuristicPair(
+                  candidate: record.candidateModelID,
+                  baseline: record.baselineModelID
+              ),
               spec.expectedBoardKind == nil || spec.expectedBoardKind == record.boardKind,
               record.counts.isValid else {
             throw .receiptRejected(.mismatched)
