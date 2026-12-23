@@ -80,7 +80,7 @@ package struct MoEReLU2DownReduceRequest {
 
 package enum FusedMoEReLU2Kernel {
     package static let supportedDTypes: Set<DType> = [.float16, .bfloat16, .float32]
-    package static let supportedBits: Set<Int> = [3, 4, 8]
+    package static let supportedBits: Set<Int> = [2, 3, 4, 6, 8]
     package static let supportedGroupSizes: Set<Int> = [32, 64, 128]
     package static let supportedHadamardBlocks: Set<Int> = [0, 32, 64]
     package static let maxDownReduceK = 4_096
@@ -228,7 +228,7 @@ package enum FusedMoEReLU2Kernel {
             projected = projected + bias.asType(.float32).take(safeIdx, axis: 0)
         }
         let rw = req.routerWeights.asType(.float32)
-        let finite = validMask .&& isFinite(projected).all(axis: -1) .&& isFinite(rw)
+        let finite = validMask .&& isFinite(projected.max(axis: -1)) .&& isFinite(rw)
         let masked = which(finite.expandedDimensions(axis: -1), projected * rw.expandedDimensions(axis: -1), MLXArray(Float(0)))
         return sum(masked, axis: -2).asType(origType)
     }

@@ -19,6 +19,8 @@ struct PromptLookupTokenIterator: TokenIteratorProtocol {
     let speculativeLookup: Bool
     let grammarJumpForward: Bool
     let replaysRejections: Bool
+    let nativeRewindLimit: Int
+    let minNGram: Int
     let stagesRounds: Bool
     let lookupOptions: LookupOptions
     var tokenCount = 0
@@ -59,12 +61,16 @@ struct PromptLookupTokenIterator: TokenIteratorProtocol {
         prompt: Prompt, model: any LanguageModel, cache: [KVCache], state: LMOutput.State? = nil,
         decoding: DecodingSettings, lookup: LookupOptions
     ) throws {
-        self.recyclesTokens = lookup.recycling
+        let modelRoutesExperts = Self.routesExperts(model)
+        let nativeLimit = Self.nativeRewindLimit(model: model, cache: cache)
+        self.nativeRewindLimit = nativeLimit
+        self.replaysRejections = nativeLimit == 0 && Self.isReplayableHybrid(cache)
+        self.minNGram = Self.effectiveMinNGram(replaysRejections: self.replaysRejections, routesExperts: modelRoutesExperts)
+        self.recyclesTokens = lookup.recycling && !(self.replaysRejections && modelRoutesExperts)
         self.speculativeLookup = lookup.speculative
         self.grammarJumpForward = lookup.jumpForward
         self.lookupOptions = lookup
-        self.replaysRejections = Self.isReplayableHybrid(cache)
-        self.stagesRounds = !PromptCache(cache).isSharable && !replaysRejections && Self.stagesRounds(cache)
+        self.stagesRounds = !PromptCache(cache).isSharable && !replaysRejections && nativeLimit == 0 && Self.stagesRounds(cache)
         self.model = model
         self.cache = cache
         self.state = state
@@ -80,7 +86,7 @@ struct PromptLookupTokenIterator: TokenIteratorProtocol {
             )
         }
         if let archive = lookup.wscArchive,
-           WSCSpeculativeDrafter.supports(cache, routesExperts: Self.routesExperts(model)),
+           WSCSpeculativeDrafter.supports(cache, routesExperts: modelRoutesExperts),
            WSCSpeculativeDrafter.canSampleTarget(sampling: decoding.sampling, sampler: decoding.sampler) {
             self.wscDrafter = WSCSpeculativeDrafter(
                 archive: archive,
@@ -113,7 +119,7 @@ struct PromptLookupTokenIterator: TokenIteratorProtocol {
     }
 }
 
-private extension PromptLookupTokenIterator {
+extension PromptLookupTokenIterator {
     mutating func prepare(
         input: LMInput,
         prefill: PrefillParameters,
@@ -218,7 +224,7 @@ private extension PromptLookupTokenIterator {
     }
 }
 
-private extension PromptLookupTokenIterator {
+extension PromptLookupTokenIterator {
     mutating func advance() {
         let remaining = maxTokens.map { $0 - tokenCount } ?? Int.max
         guard remaining > 0, !history.isEmpty else { return }
@@ -234,7 +240,7 @@ private extension PromptLookupTokenIterator {
     mutating func lookupDraft(remaining: Int) -> [Int] {
         guard speculativeLookup && backoffs.lookup.allowsDraft else { return [] }
         let limit = replaysRejections && backoffs.lookup.probing ? Self.replayedProbeLimit : backoffs.lookup.effectiveLimit(lookupOptions.draftConditions ?? .live)
-        let raw = Self.draft(after: history, limit: Swift.min(limit, remaining - 1, draftRoom))
+        let raw = Self.draft(after: history, limit: Swift.min(limit, remaining - 1, draftRoom), minNGram: minNGram)
         guard !raw.isEmpty, backoffs.costPolicy != nil else { return raw }
         let keep = backoffs.adaptiveLookupLimit(
             contextPosition: history.count,
@@ -249,16 +255,23 @@ private extension PromptLookupTokenIterator {
         let recycles = recyclesTokens && backoffs.recycling.allowsDraft
         let promptDraft = lookupDraft(remaining: remaining)
         if !promptDraft.isEmpty {
-            consumeDraft(WSCDraftPlan(tokens: promptDraft, tier: .promptLookup, wscSteps: [], tier1Queries: 0))
+            if let step = inFlight, shouldKeepInFlight(for: promptDraft) {
+                emit(step, lookingAhead: remaining > 1)
+                return
+            }
+            consumeDraft(
+                WSCDraftPlan(tokens: promptDraft, tier: .promptLookup, wscSteps: [], tier1Queries: 0),
+                remaining: remaining
+            )
             return
         }
         let dkeEmitting = DecodeHookPipeline.isDKEEmitting(processor)
         if let wscPlan = wscDraft(remaining: remaining, dkeEmitting: dkeEmitting) {
-            consumeDraft(wscPlan)
+            consumeDraft(wscPlan, remaining: remaining)
             return
         }
         if let step = inFlight {
-            if recycles && recycling.predicts(after: history[history.count - 1])
+            if recycles && remaining > 1 && recycling.predicts(after: history[history.count - 1])
                 && !recycling.chain(from: step.token.item(Int.self), limit: 1).isEmpty {
                 inFlight = nil
                 acceptOne(confirm(step))
@@ -270,7 +283,7 @@ private extension PromptLookupTokenIterator {
         recycleOrStep(recycles: recycles, remaining: remaining)
     }
 
-    mutating func consumeDraft(_ plan: WSCDraftPlan) {
+    mutating func consumeDraft(_ plan: WSCDraftPlan, remaining: Int) {
         guard let step = inFlight else {
             speculate(plan)
             return
@@ -279,6 +292,9 @@ private extension PromptLookupTokenIterator {
         let confirmed = confirm(step)
         if confirmed != plan.tokens[0] {
             backoffs.recordMismatch(tier: plan.tier)
+            if remaining > 1 && canLookAhead() {
+                launchLookAhead(after: step)
+            }
         }
         acceptOne(confirmed)
     }
@@ -295,26 +311,9 @@ private extension PromptLookupTokenIterator {
         }
     }
 
-    mutating func step(_ token: MLXArray) -> DecodedStep {
-        verifyCalls += 1
-        verified += 1
-        let logits = forward(LMInput.Text(tokens: token)).logits[0..., -1, 0...]
-        return DecodedStep(token: sample(logits), successor: recyclesTokens ? argMax(logits, axis: -1) : nil)
-    }
-
     mutating func emit(_ current: DecodedStep, lookingAhead: Bool) {
-        if lookingAhead && !grammarJumpForward && !DecodeHookPipeline.hasHooks(processor) {
-            let next = step(current.token)
-            evalTargets.removeAll(keepingCapacity: true)
-            evalTargets.append(next.token)
-            if let successor = next.successor { evalTargets.append(successor) }
-            for layer in cache {
-                for state in layer.state {
-                    evalTargets.append(state)
-                }
-            }
-            asyncEval(evalTargets)
-            inFlight = next
+        if lookingAhead && canLookAhead() {
+            launchLookAhead(after: current)
         } else {
             inFlight = nil
         }
@@ -343,14 +342,22 @@ struct RecurrentCheckpoint {
     }
 }
 
-private extension PromptLookupTokenIterator {
+extension PromptLookupTokenIterator {
     mutating func speculate(_ plan: WSCDraftPlan) {
         let draft = plan.tokens
         let roundAdapter = stagesRounds ? BasaltCacheRoundAdapter(cache, maximumPositions: draft.count + 1) : nil
         if stagesRounds && roundAdapter == nil { emitFallbackStep(); return }
+        let usesNativeRewind = nativeRewindLimit > 0
+        if usesNativeRewind && !beginNativeRewindIfSupported(draftCount: draft.count) {
+            emitFallbackStep()
+            return
+        }
+        defer {
+            if usesNativeRewind { disarmNativeRewind() }
+        }
         let fed = DecodeHookPipeline.prefetchDraft(&processor, last: history[history.count - 1], draft: draft)
         let savedState = state
-        let recurrentCheckpoints = roundAdapter == nil
+        let recurrentCheckpoints = (roundAdapter == nil && !usesNativeRewind)
             ? cache.compactMap { $0 as? ArraysCache }.map(RecurrentCheckpoint.init)
             : []
         let logits = forward(LMInput.Text(tokens: MLXArray(fed.map(Int32.init))), through: roundAdapter?.caches)
@@ -406,7 +413,7 @@ private extension PromptLookupTokenIterator {
             let logits = forward(LMInput.Text(tokens: MLXArray(replayed.map(Int32.init)))).logits[0..., -1, 0...]
             if fusesNext {
                 let next = DecodedStep(token: sample(logits), successor: recyclesTokens ? argMax(logits, axis: -1) : nil)
-                asyncEval([next.token] + (next.successor.map { [$0] } ?? []))
+                scheduleAsyncEval(for: next)
                 inFlight = next
             }
             (replayRounds, verifyCalls) = (replayRounds + 1, verifyCalls + 1)
@@ -465,42 +472,9 @@ extension PromptLookupTokenIterator {
         accept(emitted)
     }
 
-    static func draft(after history: [Int], limit: Int) -> [Int] {
-        guard limit > 0 else { return [] }
-        let span = history.span
-        let count = span.count
-        for n in ngramSizes where count > n {
-            let suffixStart = count - n
-            let firstSuffix = span[suffixStart]
-            let lastSuffix = span[count - 1]
-            var match: Int?
-            for start in stride(from: suffixStart - 1, through: 0, by: -1) {
-                if span[start] != firstSuffix || span[start + n - 1] != lastSuffix {
-                    continue
-                }
-                var matched = true
-                for offset in 1 ..< n - 1 {
-                    if span[start + offset] != span[suffixStart + offset] {
-                        matched = false
-                        break
-                    }
-                }
-                if matched {
-                    match = start
-                    if start + n + limit <= count { break }
-                }
-            }
-            if let match {
-                let draftStart = match + n
-                let draftEnd = Swift.min(draftStart + limit, count)
-                return Array(history[draftStart ..< draftEnd])
-            }
-        }
-        return []
-    }
-
     static func supports(_ cache: [KVCache], routesExperts: Bool) -> Bool {
-        !cache.contains(where: { $0 is PagedKVCache }) && (PromptCache(cache).isSharable || stagesRounds(cache) || (isReplayableHybrid(cache) && !routesExperts))
+        !cache.contains(where: { $0 is PagedKVCache })
+            && (PromptCache(cache).isSharable || stagesRounds(cache) || ((isReplayableHybrid(cache) || supportsNativeRewind(cache)) && !routesExperts))
     }
 
     static func stagesRounds(_ cache: [KVCache]) -> Bool {
@@ -513,10 +487,6 @@ extension PromptLookupTokenIterator {
             && cache.allSatisfy { $0 is ArraysCache || $0.holdsWholeContext }
     }
 
-    static func routesExperts(_ model: any LanguageModel) -> Bool {
-        model.modules().contains { $0 is SwitchLinear }
-    }
-
     fileprivate mutating func quantizeCache() {
         guard let kv = lookupOptions.kvQuantization else { return }
         maybeQuantizeKVCache(
@@ -524,7 +494,10 @@ extension PromptLookupTokenIterator {
     }
 
     var draftRoom: Int {
-        let cap = lookupOptions.maxDraftTokens ?? .max
+        var cap = lookupOptions.maxDraftTokens ?? .max
+        if let nativeCap = nativeRewindDraftCap {
+            cap = Swift.min(cap, nativeCap)
+        }
         guard let start = lookupOptions.kvQuantization?.quantizedKVStart, history.count <= start + 1 else { return cap }
         return Swift.min(cap, Swift.max(0, start - history.count))
     }

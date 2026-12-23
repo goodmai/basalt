@@ -21,6 +21,7 @@ package final class RecordingRMSNorm: RMSNorm {
 package final class NemotronReLU2SwitchMLP: Module {
     @ModuleInfo(key: "fc1") var fc1: SwitchLinear
     @ModuleInfo(key: "fc2") var fc2: SwitchLinear
+    package var allowFusedKernels = true
 
     package init(inputDims: Int, hiddenDims: Int, numExperts: Int, bias: Bool = false) {
         self._fc1.wrappedValue = SwitchLinear(inputDims: inputDims, outputDims: hiddenDims, numExperts: numExperts, bias: bias)
@@ -36,7 +37,7 @@ package final class NemotronReLU2SwitchMLP: Module {
             (expanded, idx, invOrder) = gatherSort(x: expanded, indices: indices)
         }
         let activated: MLXArray
-        if !training, !sorted, let fused = Self.fusedFC1ReLU2(fc1, x: expanded, indices: idx) {
+        if !training, allowFusedKernels, !sorted, let fused = Self.fusedFC1ReLU2(fc1, x: expanded, indices: idx) {
             activated = fused
         } else {
             let h1 = fc1(expanded, idx, sortedIndices: sorted)
@@ -50,7 +51,7 @@ package final class NemotronReLU2SwitchMLP: Module {
     }
 
     package func fusedDownReduce(_ x: MLXArray, indices: MLXArray, routerWeights: MLXArray) -> MLXArray? {
-        guard !training, indices.size < 64,
+        guard !training, allowFusedKernels, indices.size < 64,
               let extracted = Self.extractAffineSwitch(fc2)
         else { return nil }
         let expanded = MLX.expandedDimensions(x, axes: [-2, -3])
@@ -66,7 +67,7 @@ package final class NemotronReLU2SwitchMLP: Module {
         return FusedMoEReLU2Kernel.relu2DownReduce(req)
     }
 
-    private static func fusedFC1ReLU2(_ layer: SwitchLinear, x: MLXArray, indices: MLXArray) -> MLXArray? {
+    package static func fusedFC1ReLU2(_ layer: SwitchLinear, x: MLXArray, indices: MLXArray) -> MLXArray? {
         guard let extracted = extractAffineSwitch(layer),
               extracted.transform.hadamardBlock == 0,
               extracted.transform.preScale == nil

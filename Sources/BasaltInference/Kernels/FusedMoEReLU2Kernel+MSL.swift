@@ -47,11 +47,23 @@ enum FusedMoEReLU2MSL {
 
         template <int BITS, typename PtrW>
         inline uint fmr_extract32(PtrW w, ulong w_base, int lane) {
+            if (BITS == 2) {
+                return (fmr_load_u32(w, w_base + ulong(lane >> 4)) >> uint((lane & 15) << 1)) & 0x3u;
+            }
             if (BITS == 4) {
                 return (fmr_load_u32(w, w_base + ulong(lane >> 3)) >> uint((lane & 7) << 2)) & 0xFu;
             }
             if (BITS == 8) {
                 return (fmr_load_u32(w, w_base + ulong(lane >> 2)) >> uint((lane & 3) << 3)) & 0xFFu;
+            }
+            if (BITS == 6) {
+                const int bit = lane * 6;
+                const int wi = bit >> 5;
+                const int sh = bit & 31;
+                const uint lo = fmr_load_u32(w, w_base + ulong(wi)) >> uint(sh);
+                if (sh <= 26) { return lo & 0x3Fu; }
+                const uint hi = fmr_load_u32(w, w_base + ulong(wi + 1)) << uint(32 - sh);
+                return (lo | hi) & 0x3Fu;
             }
             const int bit = lane * 3;
             const int wi = bit >> 5;
@@ -66,7 +78,17 @@ enum FusedMoEReLU2MSL {
         inline float fmr_dot32_tg(PtrW w, ulong w_base, threadgroup const float* xp, thread float& xsum) {
             float dq = 0.0f;
             float s = 0.0f;
-            if (BITS == 4) {
+            if (BITS == 2) {
+                for (int wi = 0; wi < 2; ++wi) {
+                    const uint word = fmr_load_u32(w, w_base + ulong(wi));
+                    const int base = wi * 16;
+                    for (int j = 0; j < 16; ++j) {
+                        const float xv = xp[base + j];
+                        s += xv;
+                        dq = fma(float((word >> uint(j * 2)) & 0x3u), xv, dq);
+                    }
+                }
+            } else if (BITS == 4) {
                 for (int wi = 0; wi < 4; ++wi) {
                     const uint word = fmr_load_u32(w, w_base + ulong(wi));
                     const int base = wi * 8;
@@ -85,6 +107,25 @@ enum FusedMoEReLU2MSL {
                         s += xv;
                         dq = fma(float((word >> uint(j * 8)) & 0xFFu), xv, dq);
                     }
+                }
+            } else if (BITS == 6) {
+                const uint w0 = fmr_load_u32(w, w_base);
+                const uint w1 = fmr_load_u32(w, w_base + 1ul);
+                const uint w2 = fmr_load_u32(w, w_base + 2ul);
+                const uint w3 = fmr_load_u32(w, w_base + 3ul);
+                const uint w4 = fmr_load_u32(w, w_base + 4ul);
+                const uint w5 = fmr_load_u32(w, w_base + 5ul);
+                for (int j = 0; j < 32; ++j) {
+                    const float xv = xp[j];
+                    s += xv;
+                    const int bit = j * 6;
+                    const int wi = bit >> 5;
+                    const int sh = bit & 31;
+                    const uint a = (wi == 0) ? w0 : ((wi == 1) ? w1 : ((wi == 2) ? w2 : ((wi == 3) ? w3 : ((wi == 4) ? w4 : w5))));
+                    const uint b = (wi == 0) ? w1 : ((wi == 1) ? w2 : ((wi == 2) ? w3 : ((wi == 3) ? w4 : w5)));
+                    uint q = (a >> uint(sh));
+                    if (sh > 26) { q |= (b << uint(32 - sh)); }
+                    dq = fma(float(q & 0x3Fu), xv, dq);
                 }
             } else {
                 const uint w0 = fmr_load_u32(w, w_base);
