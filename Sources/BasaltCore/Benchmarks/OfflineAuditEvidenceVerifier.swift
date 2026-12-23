@@ -95,7 +95,7 @@ public enum OfflineAuditEvidenceVerifier {
         if let expectedDigestSHA256, expectedDigestSHA256.lowercased() != digest {
             reasons.append(.digestMismatch)
         }
-        guard let root = parseObject(data: data, reasons: &reasons) else {
+        guard let root = parseObject(data: data, method: method, reasons: &reasons) else {
             let meta = OfflineEvidenceMetadata(
                 method: method, revision: nil, digestSHA256: digest,
                 byteCount: data.count, jsonDepth: depth, conformanceStatus: inventory.conformanceStatus
@@ -214,9 +214,13 @@ public enum OfflineAuditEvidenceVerifier {
 
     private static func parseObject(
         data: Data,
+        method: String?,
         reasons: inout [OfflineEvidenceFailureReason]
     ) -> [String: ManagementJSONValue]? {
-        var scanner = StrictJSONScanner(bytes: Array(data), auditInput: true)
+        let pinnedDigestKeys: Set<String> = method?.trimmingCharacters(in: .whitespacesAndNewlines) == "vivaria"
+            ? ["task_revision", "environment_revision", "permission_revision", "scorer_revision"]
+            : []
+        var scanner = StrictJSONScanner(bytes: Array(data), auditInput: true, pinnedDigestKeys: pinnedDigestKeys)
         do throws(ManagementIPCError) {
             let parsed = try scanner.parseDocument()
             guard case .object(let row) = parsed else {

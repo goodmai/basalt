@@ -407,6 +407,7 @@ actor LiveLabsCampaignHost: LabsCampaignHost {
         }
         guard let evaluator = modelArenaEvaluator else { throw .hostUnavailable("model_arena_not_wired") }
         guard let preModel = await readStrictCoherentModelState() else { throw .receiptRejected(.stale) }
+        guard preModel.loaded else { throw .hostUnavailable("model_not_loaded") }
         guard request.candidateModelID.trimmingCharacters(in: .whitespacesAndNewlines) == preModel.modelID else {
             throw .receiptRejected(.mismatched)
         }
@@ -414,7 +415,7 @@ actor LiveLabsCampaignHost: LabsCampaignHost {
         let scoreboard = try await evaluateModelArena(evaluator: evaluator, request: request, principalID: principalID, runID: runID)
         try budget.check()
         guard let postModel = await readStrictCoherentModelState(),
-              postModel.modelID == preModel.modelID, postModel.generation == preModel.generation else {
+              postModel.loaded, postModel.modelID == preModel.modelID, postModel.generation == preModel.generation else {
             throw .receiptRejected(.stale)
         }
         try budget.check()
