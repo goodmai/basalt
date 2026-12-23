@@ -126,12 +126,15 @@ struct TrainJepaSubcommand: AsyncParsableCommand {
             if let views { try? FileManager.default.removeItem(atPath: views) }
             if let pvsTemp { try? FileManager.default.removeItem(atPath: pvsTemp) }
         }
+        let resolvedDataset: String? = if let dataset {
+            try await HFDatasetCLIResolver.resolvePathIfHF(dataset)
+        } else { nil }
         let report: LeJEPATrainReport
         if MLXInferenceEngine.isEmbedderOnlyModel(at: modelURL) {
             guard pvs == nil else {
                 throw ValidationError("--pvs requires a generative model; pass --dataset or --views-from-qrels for BERT/encoder embedding models")
             }
-            let request = try makeRequest(datasetPath: views ?? dataset ?? "")
+            let request = try makeRequest(datasetPath: views ?? resolvedDataset ?? "")
             report = try await MLXInferenceEngine.trainEmbedderJEPA(request, modelDirectory: modelURL)
         } else {
             let engine = MLXInferenceEngine()
@@ -139,7 +142,7 @@ struct TrainJepaSubcommand: AsyncParsableCommand {
             defer { await orchestrator.shutdown() }
             try await orchestrator.loadModel(path: modelPath)
             let pvsDataset = try await runPVSIfRequested(engine: engine, tempPath: pvsTemp)
-            let request = try makeRequest(datasetPath: pvsDataset ?? views ?? dataset ?? "")
+            let request = try makeRequest(datasetPath: pvsDataset ?? views ?? resolvedDataset ?? "")
             report = try await engine.trainJEPA(request)
         }
         Self.printReport(report)

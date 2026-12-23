@@ -21,10 +21,8 @@ extension TrainSubcommand {
         for (active, flag) in conflicts where active {
             throw ValidationError("--data-valuation / --prune-bottom-fraction cannot be combined with \(flag)")
         }
-        if let dataset {
-            guard case .localFile = CorpusLocation(dataset) else {
-                throw ValidationError("--data-valuation / --prune-bottom-fraction requires a local dataset file path")
-            }
+        if let dataset, case .preset = CorpusLocation(dataset) {
+            throw ValidationError("--data-valuation / --prune-bottom-fraction requires a local dataset file path or hf:<org>/<repo>")
         }
     }
 
@@ -32,8 +30,9 @@ extension TrainSubcommand {
         modelPath: String,
         sourcePath: String
     ) async throws -> (effectivePath: String, tempURL: URL?) {
-        guard dataValuationOptions.isEnabled else { return (sourcePath, nil) }
-        let expandedPath = (sourcePath as NSString).expandingTildeInPath
+        let resolvedSource = try await resolveTrainingInputPathIfHF(sourcePath)
+        guard dataValuationOptions.isEnabled else { return (resolvedSource, nil) }
+        let expandedPath = (resolvedSource as NSString).expandingTildeInPath
         guard FileManager.default.fileExists(atPath: expandedPath) else {
             throw BasaltError.invalidRequestStructure(
                 details: "data_valuation: --data-valuation and --prune-bottom-fraction require an existing local dataset file path"
@@ -54,7 +53,7 @@ extension TrainSubcommand {
             return try await engine.runDataValuation(request)
         }
         print("data-valuation (\(report.method.rawValue)): samples=\(report.sampleCount) kept=\(report.keptIndices.count) pruned=\(report.prunedCount)")
-        return (tempURL?.path ?? sourcePath, tempURL)
+        return (tempURL?.path ?? resolvedSource, tempURL)
     }
 
     private static func makeValuationEngine() -> MLXInferenceEngine {

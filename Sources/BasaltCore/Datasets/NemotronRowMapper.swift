@@ -72,11 +72,24 @@ public enum NemotronRowMapper {
     }
 
     public static func normalizeRow(_ object: [String: Any]) -> CorpusExample? {
+        normalizeRow(object, columnMapping: nil)
+    }
+
+    public static func normalizeRow(
+        _ object: [String: Any],
+        columnMapping: CorpusColumnMapping?
+    ) -> CorpusExample? {
         let passRate = numericField(in: object, keys: ["pass_rate", "passRate", "score", "reward"])
+        if let mapping = columnMapping, mapping.hasAnyOverride {
+            return extractMappedExample(from: object, mapping: mapping, passRate: passRate)
+        }
         if let multiTurn = extractMessagesExample(from: object, passRate: passRate) {
             return multiTurn
         }
-        return extractPairExample(from: object, passRate: passRate)
+        if let pair = extractPairExample(from: object, passRate: passRate) {
+            return pair
+        }
+        return extractRawTextExample(from: object, passRate: passRate)
     }
 
     public static func prepare(
@@ -88,7 +101,7 @@ public enum NemotronRowMapper {
         var seen = Set<String>()
         var valid: [CorpusExample] = []
         for raw in rows {
-            guard let example = normalizeRow(raw) else {
+            guard let example = normalizeRow(raw, columnMapping: spec.columnMapping) else {
                 rejected["unmapped", default: 0] += 1
                 continue
             }
@@ -175,26 +188,69 @@ extension NemotronRowMapper {
         )
     }
 
+    static func extractMappedExample(
+        from object: [String: Any],
+        mapping: CorpusColumnMapping,
+        passRate: Double?
+    ) -> CorpusExample? {
+        let promptKey = mapping.resolvedPrompt
+        let responseKey = mapping.resolvedResponse
+        if promptKey != nil || responseKey != nil {
+            let promptKeys = promptKey.map { [$0] } ?? ["input", "prompt", "problem", "question", "instruction"]
+            let answerKeys = responseKey.map { [$0] } ?? ["output", "response", "generated_solution", "solution", "answer", "completion"]
+            guard let promptRaw = stringField(in: object, keys: promptKeys),
+                  let answerRaw = stringField(in: object, keys: answerKeys) else {
+                return nil
+            }
+            let personaRaw = stringField(in: object, keys: ["persona", "persona_description", "system", "system_prompt"])
+            return makePairExample(from: object, promptRaw: promptRaw, answerRaw: answerRaw, personaRaw: personaRaw, passRate: passRate)
+        }
+        if let textKey = mapping.resolvedText,
+           let rawText = object[textKey] as? String {
+            let cleaned = sanitizeTemplateLeakage(rawText)
+            guard !cleaned.isEmpty else { return nil }
+            return CorpusExample(contextMessages: [], reasoning: nil, answer: cleaned, passRate: passRate)
+        }
+        return nil
+    }
+
+    static func extractRawTextExample(from object: [String: Any], passRate: Double?) -> CorpusExample? {
+        guard let rawText = object["text"] as? String else { return nil }
+        let cleaned = sanitizeTemplateLeakage(rawText)
+        guard !cleaned.isEmpty else { return nil }
+        return CorpusExample(contextMessages: [], reasoning: nil, answer: cleaned, passRate: passRate)
+    }
+
+    private static func makePairExample(
+        from object: [String: Any],
+        promptRaw: String,
+        answerRaw: String,
+        personaRaw: String?,
+        passRate: Double?
+    ) -> CorpusExample? {
+        let userText = sanitizeTemplateLeakage(promptRaw)
+        let split = splitThinking(answerRaw)
+        guard !userText.isEmpty, !split.answer.isEmpty else { return nil }
+        var messages: [[String: String]] = []
+        if let sys = personaRaw.map(sanitizeTemplateLeakage), !sys.isEmpty {
+            messages.append(["role": "system", "content": sys])
+        }
+        messages.append(["role": "user", "content": userText])
+        let explicit = stringField(in: object, keys: ["reasoning", "reasoning_content", "thought", "cot"]).map(sanitizeTemplateLeakage)
+        return CorpusExample(
+            contextMessages: messages,
+            reasoning: explicit.flatMap({ $0.isEmpty ? nil : $0 }) ?? split.reasoning,
+            answer: split.answer,
+            passRate: passRate
+        )
+    }
+
     static func extractPairExample(from object: [String: Any], passRate: Double?) -> CorpusExample? {
         let promptRaw = stringField(in: object, keys: ["input", "prompt", "problem", "question", "instruction"])
         let personaRaw = stringField(in: object, keys: ["persona", "persona_description", "system", "system_prompt"])
         let answerRaw = stringField(in: object, keys: ["output", "response", "generated_solution", "solution", "answer", "completion"])
         if let promptRaw, let answerRaw {
-            let userText = sanitizeTemplateLeakage(promptRaw)
-            let split = splitThinking(answerRaw)
-            guard !userText.isEmpty, !split.answer.isEmpty else { return nil }
-            var messages: [[String: String]] = []
-            if let sys = personaRaw.map(sanitizeTemplateLeakage), !sys.isEmpty {
-                messages.append(["role": "system", "content": sys])
-            }
-            messages.append(["role": "user", "content": userText])
-            let explicit = stringField(in: object, keys: ["reasoning", "reasoning_content", "thought", "cot"]).map(sanitizeTemplateLeakage)
-            return CorpusExample(
-                contextMessages: messages,
-                reasoning: explicit.flatMap({ $0.isEmpty ? nil : $0 }) ?? split.reasoning,
-                answer: split.answer,
-                passRate: passRate
-            )
+            return makePairExample(from: object, promptRaw: promptRaw, answerRaw: answerRaw, personaRaw: personaRaw, passRate: passRate)
         }
         if let persona = personaRaw.map(sanitizeTemplateLeakage), !persona.isEmpty,
            let sample = stringField(in: object, keys: ["professional_persona", "sports_persona", "arts_persona", "culinary_persona", "summary", "text"]).map(sanitizeTemplateLeakage),

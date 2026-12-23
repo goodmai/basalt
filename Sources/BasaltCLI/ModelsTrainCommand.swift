@@ -120,9 +120,7 @@ struct TrainSubcommand: AsyncParsableCommand {
     @Option(name: .customLong("quantized-base-bits"), help: "Quantized base weight bit-width (e.g. 4 or 8) to apply 40x LR scaling policy (#617)")
     var quantizedBaseBits: Int?
 
-    @OptionGroup
-    var adaLoRAOptions: AdaLoRATrainingOptions
-
+    @OptionGroup var adaLoRAOptions: AdaLoRATrainingOptions
     var adaLoRATargetRank: Int? { adaLoRAOptions.adaLoRATargetRank }
 
     @Option(name: .customLong("stability-telemetry-every"), help: "Sample training stability telemetry every N steps; 0 disables (#861)")
@@ -141,8 +139,10 @@ struct TrainSubcommand: AsyncParsableCommand {
     @OptionGroup var dataValuationOptions: DataValuationOptions
     @OptionGroup var chunkedOptions: ChunkedTrainingCLIOptions
     @OptionGroup var specializerOptions: SpecializerTrainingOptions
+    @OptionGroup var hfDatasetOptions: HFDatasetOptions
     func validate() throws {
         try optimizerOptions.validate()
+        try hfDatasetOptions.validate()
         try adapter.validate()
         try validateDataValuation()
         try chunkedOptions.validate()
@@ -200,19 +200,6 @@ struct TrainSubcommand: AsyncParsableCommand {
         try distributedOptions.validateOptimizerAndLayerConflicts(optimizerOptions: optimizerOptions, layers: layers)
     }
 
-    private func fullRankConflicts() -> FullRankConflictContext {
-        FullRankConflictContext(
-            adaLoRATargetRank: (adaLoRATargetRank != nil || adaLoRAOptions.hasScheduleOverrides) ? (adaLoRATargetRank ?? 0) : nil,
-            quantizedBaseBits: quantizedBaseBits,
-            loraPlusRatio: optimizerOptions.loraPlusRatio,
-            hasLongLoRA: longLoRA.longLoRAGroupSize != nil,
-            hasMoE: moeOptions.hasImpliedMoE,
-            hasSpectralOrVeRA: spectral.hasCustomInitOrVeRA || spectral.assumeResidualBase || spectral.spectralExport != .compensated,
-            hasQAT: qatOptions.isEnabled,
-            hasClassicOrBasis: classicOptions.hasImpliedClassicOptions || basisOptions.hasImpliedBasisFlags
-        )
-    }
-
     var preferencePath: String? { dpoPairs ?? preference.ktoData }
 
     mutating func run() async throws {
@@ -254,6 +241,19 @@ struct TrainSubcommand: AsyncParsableCommand {
 }
 
 extension TrainSubcommand {
+    private func fullRankConflicts() -> FullRankConflictContext {
+        FullRankConflictContext(
+            adaLoRATargetRank: (adaLoRATargetRank != nil || adaLoRAOptions.hasScheduleOverrides) ? (adaLoRATargetRank ?? 0) : nil,
+            quantizedBaseBits: quantizedBaseBits,
+            loraPlusRatio: optimizerOptions.loraPlusRatio,
+            hasLongLoRA: longLoRA.longLoRAGroupSize != nil,
+            hasMoE: moeOptions.hasImpliedMoE,
+            hasSpectralOrVeRA: spectral.hasCustomInitOrVeRA || spectral.assumeResidualBase || spectral.spectralExport != .compensated,
+            hasQAT: qatOptions.isEnabled,
+            hasClassicOrBasis: classicOptions.hasImpliedClassicOptions || basisOptions.hasImpliedBasisFlags
+        )
+    }
+
     private func validateModes() throws {
         let hasPreference = preferencePath != nil
         let useGRPO = grpoOptions.isEnabled
@@ -347,9 +347,7 @@ extension TrainSubcommand {
         outputPath: String?,
         applyOverlay: Bool
     ) -> CorpusTrainRequest {
-        var corpus = CorpusSourceSpec(source: dataset, subset: subset, split: split, maxRows: maxRows, includeReasoning: includeReasoning)
-        corpus.minPassRate = minPassRate
-        corpus.seed = seed
+        let corpus = makeCorpusSpec(dataset: dataset)
         var request = CorpusTrainRequest(corpus: corpus)
         request.layers = try? XrayFormatter.parseLayers(layers)
         request.rank = rank
@@ -489,7 +487,8 @@ extension TrainSubcommand {
     }
 
     private func runOfflineDPO(modelPath: String, pairsPath: String, method: AdapterMethod?) async throws {
-        let (effectivePairs, tempValURL) = try await prepareDatasetWithValuation(modelPath: modelPath, sourcePath: pairsPath)
+        let resolvedPairs = try await resolveTrainingInputPathIfHF(pairsPath)
+        let (effectivePairs, tempValURL) = try await prepareDatasetWithValuation(modelPath: modelPath, sourcePath: resolvedPairs)
         defer { if let tempValURL { try? FileManager.default.removeItem(at: tempValURL) } }
         let effectiveLR = try QuantizedLRPolicy.effectiveLearningRate(baseLR: learningRate, weightBits: quantizedBaseBits)
         let config = buildDPOConfig(pairsPath: effectivePairs, method: method, effectiveLR: effectiveLR, outputPath: output, initialAdapterPath: spectral.initialAdapter)
@@ -520,10 +519,11 @@ extension TrainSubcommand {
         pairsPath: String,
         method: AdapterMethod?
     ) async throws {
-        let (algorithm, stages) = try resolvedTwoStageParameters(pairsPath: pairsPath)
+        let resolvedPairs = try await resolveTrainingInputPathIfHF(pairsPath)
+        let (algorithm, stages) = try resolvedTwoStageParameters(pairsPath: resolvedPairs)
         let sftOutput = output.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath).standardizedFileURL.path + "-sft" }
         let sftRequest = buildCorpusRequest(dataset: dataset, method: method, effectiveLR: stages.sftLR, outputPath: sftOutput, applyOverlay: false)
-        let dpoTemplate = buildDPOConfig(pairsPath: pairsPath, method: method, effectiveLR: stages.dpoLR, outputPath: output, initialAdapterPath: nil)
+        let dpoTemplate = buildDPOConfig(pairsPath: resolvedPairs, method: method, effectiveLR: stages.dpoLR, outputPath: output, initialAdapterPath: nil)
         let (sftReport, dpoReport) = try await GPULock.withLock(timeout: .seconds(300)) { [modelPath, sftRequest, dpoTemplate] in
             let engine = Self.makeTrainingEngine()
             let orchestrator = ModelOrchestratorActor(engine: engine)
