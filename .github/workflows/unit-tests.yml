@@ -214,7 +214,11 @@ jobs:
             --no-coverage
             --skip '^BasaltTests\.(CheckersTests|ChessTests|ChessPuzzleTests|Chess960Tests|Draughts100Tests|EnvContractTests|EnvPrimitiveTests|RubikCubeTests|RubikCubeMultiTests|PhaseOneDataTests|TrajectoryPoolAndReplayTests|PhaseOneScheduleTests|PhaseOneMLXAndBankTests|PhaseOneAcceptanceTests|PhaseOneBankAcceptanceTests|SystemTwoExpertsAndRouterTests|ProtocolTreeAndMotivationTests|GumbelMuZeroTests|ExternalBenchmarkHarnessTests|TSv4ModelUpgradesTests|SearchRuntimeTests|RapidChessTests|OraclesAndSignificanceTests|PhaseTwoThreeAndActorTests|SolverExtendedMetricsTests|SolverCheckpointLoaderTests|FFNSplitBenchmarkTests|FFNSyncBenchmarkTests|GGUFKernelBenchmarkTests|LearnedLevelsKernelBenchmarkTests|NF4KernelBenchmarkTests|PipelineBudgetBenchmarkTests|PromptCacheDiskBenchmarkTests|QuestKernelBenchmarkTests|SidecarDecodeDropBenchmarkTests|SmallMKernelBenchmarkTests|SmallMQuantizedMatmulBenchmarkTests|SystemOneBudgetBenchmarkTests|VisionCopyBenchmarkTests|ZonedKVCacheBenchmarkTests)/'
           )
-          if [ -n "$DIFF_FILTER" ] && [ "$DIFF_FILTER" != "FULL" ]; then
+          if [ -z "$DIFF_FILTER" ]; then
+            echo "::error::Empty DIFF_FILTER from diff-filter step"
+            exit 1
+          fi
+          if [ "$DIFF_FILTER" != "FULL" ]; then
             ARGS+=(--filter "$DIFF_FILTER")
           fi
           swift scripts/ci_run_tests_with_rerun.swift "${ARGS[@]}"

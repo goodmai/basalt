@@ -168,7 +168,9 @@ enum DiffTestFilter {
             matchedSuites.formUnion(entry.suites)
         }
         for path in changedSources {
-            let needles = sourceNeedles(root: root, relativePath: path)
+            guard let needles = sourceNeedles(root: root, relativePath: path) else {
+                return .full(changedFiles: sortedChanged)
+            }
             var matchedForSource = false
             for entry in index where !entry.suites.isEmpty && !entry.tokens.isDisjoint(with: needles) {
                 matchedSuites.formUnion(entry.suites)
@@ -230,14 +232,15 @@ enum DiffTestFilter {
             || path.hasSuffix("/Package.swift") || path.hasSuffix("/Package.resolved")
     }
 
-    private static func sourceNeedles(root: URL, relativePath: String) -> Set<String> {
+    private static func sourceNeedles(root: URL, relativePath: String) -> Set<String>? {
         let fileURL = root.appendingPathComponent(relativePath)
+        guard let source = try? String(contentsOf: fileURL, encoding: .utf8) else {
+            return nil
+        }
         var needles: Set<String> = []
         let stem = fileURL.deletingPathExtension().lastPathComponent
         if stem.count >= 2 { needles.insert(stem) }
-        if let source = try? String(contentsOf: fileURL, encoding: .utf8) {
-            needles.formUnion(SwiftSymbolScanner.primaryTypeNames(in: source))
-        }
+        needles.formUnion(SwiftSymbolScanner.primaryTypeNames(in: source))
         return needles
     }
 }
@@ -280,18 +283,15 @@ enum GitChangedFiles {
     private static func runGit(_ arguments: [String]) throws -> String {
         let process = Process()
         let outPipe = Pipe()
-        let errPipe = Pipe()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         process.arguments = ["git"] + arguments
         process.standardOutput = outPipe
-        process.standardError = errPipe
+        process.standardError = FileHandle.standardError
         try process.run()
         let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else {
-            let stderr = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            throw GitError(description: "git \(arguments.joined(separator: " ")) failed (\(process.terminationStatus)): \(stderr)")
+            throw GitError(description: "git \(arguments.joined(separator: " ")) failed (\(process.terminationStatus))")
         }
         return String(decoding: data, as: UTF8.self)
     }
@@ -345,9 +345,10 @@ enum SelfTest {
             try testMaxSuitesFallback(root: root)
             try testDocsOnlyReturnsNone(root: root)
             try testScriptsAndMixedDiffFallbackToFull(root: root)
+            try testDeletedSourceWithMatchingStemReturnsFull(root: root)
             try testInvalidGitRefThrows()
             try testRegexEscaping()
-            print("diff_test_filter self-test passed (8/8).")
+            print("diff_test_filter self-test passed (9/9).")
             return 0
         } catch {
             fputs("diff_test_filter self-test FAILED: \(error)\n", stderr)
@@ -496,6 +497,20 @@ enum SelfTest {
             maxSuites: 40
         )
         try require(fixtureResult.mode == "full", "expected FULL for mixed fixture file, got \(fixtureResult)")
+    }
+
+    private static func testDeletedSourceWithMatchingStemReturnsFull(root: URL) throws {
+        let fixture = root.appendingPathComponent("deleted-source")
+        try write(
+            "@Suite(\"Widget\")\nstruct WidgetPlannerTests {\n    @Test func ok() { _ = WidgetPlanner() }\n}\n",
+            at: fixture.appendingPathComponent("Tests/BasaltTests/WidgetPlannerTests.swift")
+        )
+        let result = DiffTestFilter.compute(
+            root: fixture,
+            changedFiles: ["Sources/BasaltCore/WidgetPlanner.swift"],
+            maxSuites: 40
+        )
+        try require(result.mode == "full" && result.filter == "FULL", "expected FULL for deleted source matching stem, got \(result)")
     }
 
     private static func testInvalidGitRefThrows() throws {
