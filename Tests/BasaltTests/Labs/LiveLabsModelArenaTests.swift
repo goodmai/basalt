@@ -1,12 +1,61 @@
+import BasaltCore
 @testable import BasaltCLI
-@testable import BasaltCore
 @testable import BasaltServer
 import Foundation
+import Synchronization
 import Testing
+
+private actor ArenaSignalGate {
+    private var arrived = false
+    private var arrivalWaiter: CheckedContinuation<Void, Never>?
+    private var releaseWaiter: CheckedContinuation<Void, any Error>?
+    private var cancelled = false
+
+    func signalArrival() {
+        arrived = true
+        arrivalWaiter?.resume()
+        arrivalWaiter = nil
+    }
+
+    func waitForArrival() async {
+        if arrived { return }
+        await withCheckedContinuation { arrivalWaiter = $0 }
+    }
+
+    func waitForCancel() async throws {
+        if cancelled || Task.isCancelled { throw CancellationError() }
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
+            if cancelled || Task.isCancelled {
+                cont.resume(throwing: CancellationError())
+            } else {
+                releaseWaiter = cont
+            }
+        }
+    }
+
+    func cancelWaiter() {
+        cancelled = true
+        releaseWaiter?.resume(throwing: CancellationError())
+        releaseWaiter = nil
+    }
+}
 
 private final class FixedArenaClock: Sendable {
     private let base = ContinuousClock.now
     func now() -> ContinuousClock.Instant { base }
+}
+
+private final class ScriptedArenaClock: Sendable {
+    private let base = ContinuousClock.now
+    private let expired = Mutex<Bool>(false)
+
+    func expire(afterMs: Int64 = 60_000) {
+        expired.withLock { $0 = true }
+    }
+
+    func now() -> ContinuousClock.Instant {
+        expired.withLock { $0 } ? base + .milliseconds(60_000) : base
+    }
 }
 
 private actor ScriptedMoveOrchestrator: ModelOrchestrating {
@@ -24,6 +73,8 @@ private actor ScriptedMoveOrchestrator: ModelOrchestrating {
     var seenAdapters: [String?] = []
     var seenPrompts: [String] = []
     var onGenerate: (@Sendable () async -> Void)?
+    var suspendOnGenerate: ArenaSignalGate?
+    var generateCancelled = false
     var shouldThrow = false
 
     func configure(loaded: Bool = true, adapters: [String] = [], replies: [String] = [], shouldThrow: Bool = false) {
@@ -32,6 +83,11 @@ private actor ScriptedMoveOrchestrator: ModelOrchestrating {
         self.replies = replies
         self.replyIndex = 0
         self.shouldThrow = shouldThrow
+    }
+
+    func setSuspendOnGenerate(_ gate: ArenaSignalGate?) {
+        self.suspendOnGenerate = gate
+        self.generateCancelled = false
     }
 
     func setOnGenerate(_ hook: (@Sendable () async -> Void)?) {
@@ -72,10 +128,30 @@ private actor ScriptedMoveOrchestrator: ModelOrchestrating {
     func coordinateMemory(with coordinator: MemoryCoordinator) async {}
     func coordinateThermal(with source: @escaping @Sendable () -> ThermalLevel) async {}
 
+    private func markCancelled() {
+        generateCancelled = true
+    }
+
     func generate(request: GenerationRequest, modelId: String?) async throws(BasaltError) -> GenerationResponse {
         seenAdapters.append(request.adapter)
         seenPrompts.append(request.prompt)
         if let onGenerate { await onGenerate() }
+        if let gate = suspendOnGenerate {
+            await gate.signalArrival()
+            do {
+                try await withTaskCancellationHandler {
+                    try await gate.waitForCancel()
+                } onCancel: {
+                    Task {
+                        await self.markCancelled()
+                        await gate.cancelWaiter()
+                    }
+                }
+            } catch {
+                generateCancelled = true
+                throw .cancelled
+            }
+        }
         if shouldThrow { throw .modelNotLoaded }
         let text = replyIndex < replies.count ? replies[replyIndex] : ""
         replyIndex += 1
@@ -229,7 +305,9 @@ struct LiveLabsModelArenaTests {
         let gen = await host.activeModelGeneration()
         #expect(evidence.validate(spec: spec, request: stepReq, principalID: "principal-a", modelID: "org/arena-model", modelGeneration: gen) == .succeeded)
     }
+}
 
+extension LiveLabsModelArenaTests {
     @Test("Wired evaluator fails closed for unloaded model, unknown baseline, stale epoch, and adapter routing")
     func failClosedAndAdapterRouting() async throws {
         let orch = ScriptedMoveOrchestrator()
@@ -283,5 +361,113 @@ struct LiveLabsModelArenaTests {
         await #expect(throws: LabsCampaignError.receiptRejected(.stale)) {
             _ = try await host.runLocalArena(request: req, principalID: "principal-a")
         }
+    }
+
+    @Test("H1: Cooperative move timeout cancels suspended generation and returns move_time_limit")
+    func cooperativeMoveTimeoutCancelsAndDrains() async throws {
+        let orch = ScriptedMoveOrchestrator()
+        let gate = ArenaSignalGate()
+        await orch.configure(loaded: true, replies: ["h1:0"])
+        await orch.setSuspendOnGenerate(gate)
+        let clock = FixedArenaClock()
+        let host = LiveLabsCampaignHost(
+            orchestrator: orch,
+            masterPrincipalID: "principal-a",
+            arenaNow: { clock.now() },
+            modelArenaEvaluator: LiveLabsModelArenaEvaluator.make(
+                orchestrator: orch,
+                arenaNow: { clock.now() },
+                sleepUntil: { _ in
+                    await gate.waitForArrival()
+                }
+            )
+        )
+        let req = LabsArenaRunRequest(
+            campaignID: .loraDoraBTX,
+            boardKind: .nim,
+            candidateModelID: "org/arena-model",
+            baselineModelID: "first-legal",
+            positionIDs: ["p1"],
+            limits: LabsArenaLimits(maxPlies: 4, moveTimeMs: 250)
+        )
+        let board = try await host.runLocalArena(request: req, principalID: "principal-a")
+        #expect(board.unresolvedCount == 1)
+        #expect(board.positions[0].reason == "move_time_limit")
+        #expect(await orch.generateCancelled)
+    }
+
+    @Test("H1: Series deadline cancels suspended generation, throws arena_deadline_exceeded, and records no receipt")
+    func cooperativeSeriesDeadlineCancelsAndRejects() async throws {
+        let orch = ScriptedMoveOrchestrator()
+        let gate = ArenaSignalGate()
+        await orch.configure(loaded: true, replies: ["h1:0"])
+        await orch.setSuspendOnGenerate(gate)
+        let clock = ScriptedArenaClock()
+        let host = LiveLabsCampaignHost(
+            orchestrator: orch,
+            masterPrincipalID: "principal-a",
+            arenaNow: { clock.now() },
+            modelArenaEvaluator: LiveLabsModelArenaEvaluator.make(
+                orchestrator: orch,
+                arenaNow: { clock.now() },
+                sleepUntil: { _ in
+                    await gate.waitForArrival()
+                    clock.expire()
+                }
+            )
+        )
+        let req = LabsArenaRunRequest(
+            campaignID: .loraDoraBTX,
+            boardKind: .nim,
+            candidateModelID: "org/arena-model",
+            baselineModelID: "first-legal",
+            positionIDs: ["p1"],
+            limits: LabsArenaLimits(maxPlies: 1, moveTimeMs: 250)
+        )
+        await #expect(throws: LabsCampaignError.invalidRequest("arena_deadline_exceeded")) {
+            _ = try await host.runLocalArena(request: req, principalID: "principal-a")
+        }
+        #expect(await orch.generateCancelled)
+    }
+}
+
+extension LiveLabsModelArenaTests {
+    @Test("M1 & M2: maxPlies=2 still queries candidate and distinct boards sharing move suffix yield distinct prompts")
+    func maxPliesTwoQueriesCandidateAndFullBoardPrompt() async throws {
+        let orch = ScriptedMoveOrchestrator()
+        let nimLegal = LabsBoardSession(sessionID: "n", kind: .nim).legalMoves()
+        await orch.configure(loaded: true, replies: [try #require(nimLegal.first?.notation)])
+        let host = LiveLabsCampaignHost(
+            orchestrator: orch,
+            masterPrincipalID: "principal-a",
+            modelArenaEvaluator: LiveLabsModelArenaEvaluator.make(orchestrator: orch)
+        )
+        let req = LabsArenaRunRequest(
+            campaignID: .loraDoraBTX,
+            boardKind: .nim,
+            candidateModelID: "org/arena-model",
+            baselineModelID: "first-legal",
+            positionIDs: ["p1"],
+            limits: LabsArenaLimits(maxPlies: 2, moveTimeMs: 500)
+        )
+        _ = try await host.runLocalArena(request: req, principalID: "principal-a")
+        #expect(await orch.seenPrompts.count >= 1)
+
+        let snapA = LabsBoardSnapshot(kind: .chess, sideToMove: .first, pieces: [
+            LabsBoardPiece(row: 7, col: 4, side: .first, piece: "K"),
+            LabsBoardPiece(row: 0, col: 4, side: .second, piece: "K"),
+            LabsBoardPiece(row: 6, col: 0, side: .first, piece: "P"),
+        ], ply: 20)
+        let snapB = LabsBoardSnapshot(kind: .chess, sideToMove: .first, pieces: [
+            LabsBoardPiece(row: 7, col: 4, side: .first, piece: "K"),
+            LabsBoardPiece(row: 0, col: 4, side: .second, piece: "K"),
+            LabsBoardPiece(row: 5, col: 7, side: .first, piece: "Q"),
+        ], ply: 20)
+        let sessA = LabsBoardSession(sessionID: "a", initial: snapA)
+        let sessB = LabsBoardSession(sessionID: "b", initial: snapB)
+        let pA = LabsModelArenaPrompt.makeRequest(session: sessA, legalMoves: sessA.legalMoves()).prompt
+        let pB = LabsModelArenaPrompt.makeRequest(session: sessB, legalMoves: sessB.legalMoves()).prompt
+        #expect(pA != pB)
+        #expect(pA.contains("P@a2") && pB.contains("Q@h3"))
     }
 }

@@ -21,6 +21,31 @@ enum LabsModelArenaBaseline: Equatable, Sendable {
 }
 
 enum LabsModelArenaPrompt {
+    static func boardStateSummary(snapshot: LabsBoardSnapshot) -> String {
+        if snapshot.kind == .nim {
+            var heaps = [Int](repeating: 0, count: LabsBoardKind.nim.rows)
+            for piece in snapshot.pieces where piece.row >= 0 && piece.row < heaps.count {
+                heaps[piece.row] += 1
+            }
+            let text = heaps.enumerated().map { "h\($0.offset + 1)=\($0.element)" }.joined(separator: " ")
+            return "heaps: \(text)"
+        }
+        let first = formatPieces(snapshot.pieces, side: .first, kind: snapshot.kind)
+        let second = formatPieces(snapshot.pieces, side: .second, kind: snapshot.kind)
+        if snapshot.kind == .chess || snapshot.kind == .draughts {
+            return "First: \(first) | Second: \(second) | halfMoveClock: \(snapshot.halfMoveClock)"
+        }
+        return "First: \(first) | Second: \(second)"
+    }
+
+    private static func formatPieces(_ pieces: [LabsBoardPiece], side: LabsBoardSide, kind: LabsBoardKind) -> String {
+        let items = pieces
+            .filter { $0.side == side }
+            .sorted { $0.coord < $1.coord }
+            .map { "\($0.piece)@\($0.coord.notation(in: kind))" }
+        return items.isEmpty ? "none" : items.joined(separator: ",")
+    }
+
     static func makeRequest(
         session: LabsBoardSession,
         legalMoves: [LabsBoardMove],
@@ -30,10 +55,12 @@ enum LabsModelArenaPrompt {
         let historyText = recent.isEmpty ? "none" : recent
         let legalList = legalMoves.map(\.notation).filter { !$0.isEmpty }.joined(separator: ", ")
         let side = session.current.sideToMove == .first ? "first" : "second"
+        let board = boardStateSummary(snapshot: session.current)
         let prompt = """
         Game: \(session.kind.displayTitle)
         Side to move: \(side)
         Ply: \(session.current.ply)
+        Board: \(board)
         Recent moves: \(historyText)
         Legal moves: \(legalList)
         Reply with exactly one legal move notation from the list above and nothing else.
@@ -102,12 +129,18 @@ enum LiveLabsModelArenaEvaluator {
     private static let maxMoveTimeMs = 5_000
     private static let maxSeriesTimeMs = 30_000
 
-    private struct Budget: Sendable {
+    fileprivate struct Budget: Sendable {
         let moveLimit: Duration
         let seriesDeadline: ContinuousClock.Instant
         let now: @Sendable () -> ContinuousClock.Instant
+        let sleepUntil: @Sendable (ContinuousClock.Instant) async throws -> Void
 
-        init(limits: LabsArenaLimits, positionCount: Int, now: @escaping @Sendable () -> ContinuousClock.Instant) {
+        init(
+            limits: LabsArenaLimits,
+            positionCount: Int,
+            now: @escaping @Sendable () -> ContinuousClock.Instant,
+            sleepUntil: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void
+        ) {
             let clampedMoveMs = min(max(limits.moveTimeMs, 1), maxMoveTimeMs)
             let cappedPlies = min(max(limits.maxPlies, 1), maxAllowedPlies)
             let cappedPositions = min(max(positionCount, 1), maxPositions)
@@ -115,6 +148,7 @@ enum LiveLabsModelArenaEvaluator {
             self.moveLimit = .milliseconds(clampedMoveMs)
             self.seriesDeadline = now() + .milliseconds(seriesLimitMs)
             self.now = now
+            self.sleepUntil = sleepUntil
         }
 
         func check() throws(LabsCampaignError) {
@@ -129,14 +163,28 @@ enum LiveLabsModelArenaEvaluator {
         }
     }
 
-    private struct MoveStepContext: Sendable {
+    fileprivate enum GenerateRaceOutcome: Sendable {
+        case response(GenerationResponse)
+        case failed
+        case timedOut
+        case cancelled
+    }
+
+    fileprivate struct MoveStepContext: Sendable {
         let positionID: String
         let baseline: LabsModelArenaBaseline
         let candidateSide: LabsBoardSide
         let budget: Budget
     }
 
-    private enum TurnSelection: Sendable {
+    fileprivate struct ModelMoveQuery: Sendable {
+        let session: LabsBoardSession
+        let legal: [LabsBoardMove]
+        let adapter: String?
+        let illegalReason: String
+    }
+
+    fileprivate enum TurnSelection: Sendable {
         case move(LabsBoardMove)
         case unresolved(String)
         case noLegalMove
@@ -144,10 +192,21 @@ enum LiveLabsModelArenaEvaluator {
 
     static func make(
         orchestrator: any ModelOrchestrating,
-        arenaNow: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
+        arenaNow: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
+        sleepUntil: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void = { deadline in
+            try await ContinuousClock().sleep(until: deadline)
+        }
     ) -> LiveLabsCampaignHost.ArenaModelEvaluator {
         { request, _, _ throws(LabsCampaignError) in
+            let budget = Budget(
+                limits: request.limits,
+                positionCount: request.positionIDs.count,
+                now: arenaNow,
+                sleepUntil: sleepUntil
+            )
+            try budget.check()
             let adapters = await orchestrator.adapterNames
+            try budget.check()
             guard let baseline = LabsModelArenaBaseline.resolve(
                 baselineID: request.baselineModelID,
                 candidateModelID: request.candidateModelID,
@@ -155,7 +214,6 @@ enum LiveLabsModelArenaEvaluator {
             ) else {
                 throw .hostUnavailable("baseline_model_not_loaded")
             }
-            let budget = Budget(limits: request.limits, positionCount: request.positionIDs.count, now: arenaNow)
             var outcomes: [LabsArenaPositionOutcome] = []
             outcomes.reserveCapacity(request.positionIDs.count)
             for (index, positionID) in request.positionIDs.enumerated() {
@@ -178,7 +236,12 @@ enum LiveLabsModelArenaEvaluator {
         orchestrator: any ModelOrchestrating
     ) async throws(LabsCampaignError) -> LabsArenaPositionOutcome {
         var session = LabsBoardSession(sessionID: "arena:\(context.positionID)", kind: request.boardKind)
-        applyOpening(positionID: context.positionID, maxPlies: request.limits.maxPlies, session: &session)
+        applyOpening(
+            positionID: context.positionID,
+            maxPlies: request.limits.maxPlies,
+            candidateSide: context.candidateSide,
+            session: &session
+        )
         while !session.current.outcome.isTerminal, session.current.ply < request.limits.maxPlies {
             try context.budget.check()
             let selection = try await selectTurnMove(session: session, context: context, orchestrator: orchestrator)
@@ -206,10 +269,8 @@ enum LiveLabsModelArenaEvaluator {
         let legal = session.legalMoves()
         guard !legal.isEmpty else { return .noLegalMove }
         if session.current.sideToMove == context.candidateSide {
-            return try await queryModelMove(
-                session: session, legal: legal, adapter: nil,
-                illegalReason: "illegal_model_move", budget: context.budget, orchestrator: orchestrator
-            )
+            let query = ModelMoveQuery(session: session, legal: legal, adapter: nil, illegalReason: "illegal_model_move")
+            return try await queryModelMove(query, budget: context.budget, orchestrator: orchestrator)
         }
         switch context.baseline {
         case .heuristicSolver:
@@ -217,53 +278,91 @@ enum LiveLabsModelArenaEvaluator {
         case .firstLegal:
             return legal.first.map(TurnSelection.move) ?? .noLegalMove
         case .selfPlay:
-            return try await queryModelMove(
-                session: session, legal: legal, adapter: nil,
-                illegalReason: "illegal_baseline_move", budget: context.budget, orchestrator: orchestrator
-            )
+            let query = ModelMoveQuery(session: session, legal: legal, adapter: nil, illegalReason: "illegal_baseline_move")
+            return try await queryModelMove(query, budget: context.budget, orchestrator: orchestrator)
         case .adapter(let name):
-            return try await queryModelMove(
-                session: session, legal: legal, adapter: name,
-                illegalReason: "illegal_baseline_move", budget: context.budget, orchestrator: orchestrator
-            )
+            let query = ModelMoveQuery(session: session, legal: legal, adapter: name, illegalReason: "illegal_baseline_move")
+            return try await queryModelMove(query, budget: context.budget, orchestrator: orchestrator)
+        }
+    }
+}
+
+private extension LiveLabsModelArenaEvaluator {
+    static func raceGenerate(
+        request: GenerationRequest,
+        deadline: ContinuousClock.Instant,
+        budget: Budget,
+        orchestrator: any ModelOrchestrating
+    ) async -> GenerateRaceOutcome {
+        await withTaskGroup(of: GenerateRaceOutcome.self) { group in
+            group.addTask {
+                do {
+                    return .response(try await orchestrator.generate(request: request, modelId: nil))
+                } catch {
+                    return Task.isCancelled ? .cancelled : .failed
+                }
+            }
+            group.addTask {
+                do {
+                    try await budget.sleepUntil(deadline)
+                    return .timedOut
+                } catch {
+                    return .cancelled
+                }
+            }
+            let first = await group.next() ?? .cancelled
+            group.cancelAll()
+            while await group.next() != nil {}
+            return first
         }
     }
 
-    private static func queryModelMove(
-        session: LabsBoardSession,
-        legal: [LabsBoardMove],
-        adapter: String?,
-        illegalReason: String,
+    static func queryModelMove(
+        _ query: ModelMoveQuery,
         budget: Budget,
         orchestrator: any ModelOrchestrating
     ) async throws(LabsCampaignError) -> TurnSelection {
         let startedAt = budget.now()
-        let promptRequest = LabsModelArenaPrompt.makeRequest(session: session, legalMoves: legal, adapter: adapter)
-        let response: GenerationResponse
-        do {
-            response = try await orchestrator.generate(request: promptRequest, modelId: nil)
-        } catch {
+        let deadline = min(startedAt + budget.moveLimit, budget.seriesDeadline)
+        let promptRequest = LabsModelArenaPrompt.makeRequest(session: query.session, legalMoves: query.legal, adapter: query.adapter)
+        let outcome = await raceGenerate(request: promptRequest, deadline: deadline, budget: budget, orchestrator: orchestrator)
+        if Task.isCancelled { throw .receiptRejected(.cancelled) }
+        switch outcome {
+        case .cancelled:
+            throw .receiptRejected(.cancelled)
+        case .timedOut:
+            if budget.now() >= budget.seriesDeadline || deadline == budget.seriesDeadline {
+                throw .invalidRequest("arena_deadline_exceeded")
+            }
+            return .unresolved("move_time_limit")
+        case .failed:
+            try budget.check()
+            return .unresolved("model_inference_error")
+        case .response(let response):
             try budget.check()
             if budget.isMoveTimedOut(startedAt: startedAt) { return .unresolved("move_time_limit") }
-            return .unresolved("model_inference_error")
+            guard let parsed = LabsModelMoveParser.parseMove(from: response.generatedText, legalMoves: query.legal) else {
+                return .unresolved(query.illegalReason)
+            }
+            return .move(parsed)
         }
-        try budget.check()
-        if budget.isMoveTimedOut(startedAt: startedAt) { return .unresolved("move_time_limit") }
-        guard let parsed = LabsModelMoveParser.parseMove(from: response.generatedText, legalMoves: legal) else {
-            return .unresolved(illegalReason)
-        }
-        return .move(parsed)
     }
 
-    private static func applyOpening(positionID: String, maxPlies: Int, session: inout LabsBoardSession) {
-        guard maxPlies > 1, !session.current.outcome.isTerminal else { return }
+    static func applyOpening(
+        positionID: String,
+        maxPlies: Int,
+        candidateSide: LabsBoardSide,
+        session: inout LabsBoardSession
+    ) {
+        let shouldSeed = maxPlies > 2 || (maxPlies == 2 && candidateSide == .second)
+        guard shouldSeed, !session.current.outcome.isTerminal else { return }
         let opening = session.legalMoves()
         guard !opening.isEmpty else { return }
         let pick = opening[Int(stableHash(positionID) % UInt64(opening.count))]
         _ = try? session.applyMove(pick, expectedRevision: session.revision)
     }
 
-    private static func mapOutcome(
+    static func mapOutcome(
         positionID: String,
         session: LabsBoardSession,
         candidateSide: LabsBoardSide
@@ -281,7 +380,7 @@ enum LiveLabsModelArenaEvaluator {
         }
     }
 
-    private static func stableHash(_ value: String) -> UInt64 {
+    static func stableHash(_ value: String) -> UInt64 {
         var hash: UInt64 = 14_695_981_039_346_656_037
         for byte in value.utf8 {
             hash ^= UInt64(byte)
