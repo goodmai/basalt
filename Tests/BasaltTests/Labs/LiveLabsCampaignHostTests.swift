@@ -3,7 +3,42 @@
 import BasaltEnvs
 @testable import BasaltServer
 import Foundation
+import Synchronization
 import Testing
+
+private final class StepArenaClock: Sendable {
+    private let base: ContinuousClock.Instant
+    private let jumpAfterCalls: Int
+    private let jumpDuration: Duration
+    private let calls = Atomic<Int>(0)
+
+    init(jumpAfterCalls: Int, jumpDuration: Duration) {
+        self.base = ContinuousClock.now
+        self.jumpAfterCalls = jumpAfterCalls
+        self.jumpDuration = jumpDuration
+    }
+
+    func now() -> ContinuousClock.Instant {
+        let count = calls.add(1, ordering: .relaxed).newValue
+        return count > jumpAfterCalls ? base + jumpDuration : base
+    }
+}
+
+private final class IncrementingArenaClock: Sendable {
+    private let base: ContinuousClock.Instant
+    private let stepMs: Int64
+    private let calls = Atomic<Int64>(0)
+
+    init(stepMs: Int64) {
+        self.base = ContinuousClock.now
+        self.stepMs = stepMs
+    }
+
+    func now() -> ContinuousClock.Instant {
+        let count = calls.add(1, ordering: .relaxed).newValue
+        return base + .milliseconds(stepMs * max(count - 1, 0))
+    }
+}
 
 @Suite("LiveLabsCampaignHost native BasaltEnvs solver, arena & receipts (#1677)")
 struct LiveLabsCampaignHostTests {
@@ -25,7 +60,15 @@ struct LiveLabsCampaignHostTests {
 
         try await orchestrator.loadModel(path: "org/chess-lora")
         let loaded = await host.trackAvailability(principalID: "principal-a")
-        #expect(loaded.allSatisfy { $0.available && $0.unavailableReason == nil })
+        let loadedByTrack = Dictionary(uniqueKeysWithValues: loaded.map { ($0.trackID, $0) })
+        #expect(loadedByTrack[.grandmastersForge]?.available == true)
+        #expect(loadedByTrack[.grandmastersForge]?.unavailableReason == nil)
+        #expect(loadedByTrack[.loraDoraBTX]?.available == false)
+        #expect(loadedByTrack[.loraDoraBTX]?.unavailableReason == "model_track_host_not_wired")
+        #expect(loadedByTrack[.compressionAlchemy]?.available == false)
+        #expect(loadedByTrack[.compressionAlchemy]?.unavailableReason == "model_track_host_not_wired")
+        #expect(loadedByTrack[.surgeonAndShield]?.available == false)
+        #expect(loadedByTrack[.surgeonAndShield]?.unavailableReason == "model_track_host_not_wired")
         #expect(await host.activeModelID() == "org/chess-lora")
     }
 
@@ -108,7 +151,7 @@ struct LiveLabsCampaignHostTests {
         #expect(othello.legalMoves().contains(othReply.move))
     }
 
-    @Test("runLocalArena produces valid matched scoreboard and rejects invalid parameters")
+    @Test("runLocalArena produces valid matched scoreboard for explicit heuristic IDs and rejects invalid parameters")
     func runLocalArenaValidatesAndScores() async throws {
         let engine = MockInferenceEngine()
         let orchestrator = ModelOrchestratorActor(engine: engine)
@@ -118,8 +161,8 @@ struct LiveLabsCampaignHostTests {
         let req = LabsArenaRunRequest(
             campaignID: .loraDoraBTX,
             boardKind: .nim,
-            candidateModelID: "org/chess-lora",
-            baselineModelID: "org/base",
+            candidateModelID: "heuristic-solver",
+            baselineModelID: "heuristic-baseline",
             positionIDs: ["p1", "p2", "p3", "p4"],
             limits: LabsArenaLimits(maxPlies: 20, moveTimeMs: 250)
         )
@@ -130,11 +173,23 @@ struct LiveLabsCampaignHostTests {
         #expect(board.resolvedCount == 4)
         #expect(board.aborted == false)
 
+        let firstLegalReq = LabsArenaRunRequest(
+            campaignID: .loraDoraBTX,
+            boardKind: .nim,
+            candidateModelID: "heuristic-solver",
+            baselineModelID: "first-legal",
+            positionIDs: ["p1"],
+            limits: LabsArenaLimits(maxPlies: 20, moveTimeMs: Int.max)
+        )
+        let firstLegalBoard = try await host.runLocalArena(request: firstLegalReq, principalID: "principal-a")
+        #expect(firstLegalBoard.matches(request: firstLegalReq))
+        #expect(firstLegalBoard.resolvedCount == 1)
+
         let badDup = LabsArenaRunRequest(
             campaignID: .loraDoraBTX,
             boardKind: .nim,
-            candidateModelID: "org/chess-lora",
-            baselineModelID: "org/base",
+            candidateModelID: "heuristic-solver",
+            baselineModelID: "heuristic-baseline",
             positionIDs: ["p1", "p1"]
         )
         await #expect(throws: LabsCampaignError.invalidRequest("invalid_position_ids")) {
@@ -147,7 +202,7 @@ struct LiveLabsCampaignHostTests {
 }
 
 extension LiveLabsCampaignHostTests {
-    @Test("verifyTerminalReceipt accepts genuine arena receipts and rejects forged, cross-principal, or stale ones")
+    @Test("verifyTerminalReceipt rejects heuristic arena runs as unavailable model evidence")
     func verifyArenaReceiptIsolation() async throws {
         let engine = MockInferenceEngine()
         let orchestrator = ModelOrchestratorActor(engine: engine)
@@ -157,8 +212,8 @@ extension LiveLabsCampaignHostTests {
         let req = LabsArenaRunRequest(
             campaignID: .loraDoraBTX,
             boardKind: .nim,
-            candidateModelID: "org/chess-lora",
-            baselineModelID: "org/base",
+            candidateModelID: "heuristic-solver",
+            baselineModelID: "heuristic-baseline",
             positionIDs: ["p1", "p2"]
         )
         let board = try await host.runLocalArena(request: req, principalID: "principal-a")
@@ -169,25 +224,15 @@ extension LiveLabsCampaignHostTests {
             receiptID: board.runID
         )
         let modelID = await host.activeModelID()
-        let generation = await host.activeModelGeneration()
-        let evidence = try await host.verifyTerminalReceipt(request: stepReq, principalID: "principal-a", modelID: modelID)
-        let spec = try #require(LabsCampaignTrackCatalog.step(id: "ldb-btx-arena"))
-        #expect(evidence.validate(spec: spec, request: stepReq, principalID: "principal-a", modelID: modelID, modelGeneration: generation) == .succeeded)
-
-        await #expect(throws: LabsCampaignError.receiptRejected(.mismatched)) {
-            _ = try await host.verifyTerminalReceipt(request: stepReq, principalID: "principal-b", modelID: modelID)
+        await #expect(throws: LabsCampaignError.receiptRejected(.unavailable)) {
+            _ = try await host.verifyTerminalReceipt(request: stepReq, principalID: "principal-a", modelID: modelID)
         }
         await #expect(throws: LabsCampaignError.receiptRejected(.mismatched)) {
             _ = try await host.verifyTerminalReceipt(request: stepReq, principalID: "principal-a", modelID: "org/other")
         }
         let forged = LabsStepRecordRequest(campaignID: .loraDoraBTX, stepID: "ldb-btx-arena", receiptKind: .arenaRun, receiptID: "forged-id")
-        await #expect(throws: LabsCampaignError.receiptRejected(.mismatched)) {
+        await #expect(throws: LabsCampaignError.receiptRejected(.unavailable)) {
             _ = try await host.verifyTerminalReceipt(request: forged, principalID: "principal-a", modelID: modelID)
-        }
-        try await orchestrator.loadModel(path: "org/other-lora")
-        let nextModelID = await host.activeModelID()
-        await #expect(throws: LabsCampaignError.receiptRejected(.mismatched)) {
-            _ = try await host.verifyTerminalReceipt(request: stepReq, principalID: "principal-a", modelID: nextModelID)
         }
     }
 
@@ -262,5 +307,135 @@ extension LiveLabsCampaignHostTests {
         await #expect(throws: LabsCampaignError.receiptRejected(.unavailable)) {
             _ = try await boundHost.verifyTerminalReceipt(request: trainingReq, principalID: "principal-a", modelID: modelID)
         }
+    }
+}
+
+extension LiveLabsCampaignHostTests {
+    @Test("runLocalArena rejects non-heuristic model identifiers and records zero receipts")
+    func runLocalArenaRejectsSpoofedModelIDs() async throws {
+        let orchestrator = ModelOrchestratorActor(engine: MockInferenceEngine())
+        try await orchestrator.loadModel(path: "org/chess-lora")
+        let host = LiveLabsCampaignHost(orchestrator: orchestrator, masterPrincipalID: "principal-a")
+
+        let cases: [(String, String)] = [
+            ("org/chess-lora", "org/base"),
+            ("heuristic-solver", "org/base"),
+            ("org/chess-lora", "first-legal"),
+            ("heuristic-solver ", "heuristic-baseline"),
+        ]
+        for (candidate, baseline) in cases {
+            let req = LabsArenaRunRequest(
+                campaignID: .loraDoraBTX,
+                boardKind: .nim,
+                candidateModelID: candidate,
+                baselineModelID: baseline,
+                positionIDs: ["p1"]
+            )
+            await #expect(throws: LabsCampaignError.hostUnavailable("model_arena_not_wired")) {
+                _ = try await host.runLocalArena(request: req, principalID: "principal-a")
+            }
+        }
+    }
+
+    @Test("runLocalArena stops cleanly on task cancellation")
+    func runLocalArenaCancelledRecordsNoReceipt() async throws {
+        let orchestrator = ModelOrchestratorActor(engine: MockInferenceEngine())
+        try await orchestrator.loadModel(path: "org/chess-lora")
+        let host = LiveLabsCampaignHost(orchestrator: orchestrator, masterPrincipalID: "principal-a")
+        let req = LabsArenaRunRequest(
+            campaignID: .loraDoraBTX,
+            boardKind: .nim,
+            candidateModelID: "heuristic-solver",
+            baselineModelID: "first-legal",
+            positionIDs: ["p1", "p2", "p3", "p4"],
+            limits: LabsArenaLimits(maxPlies: 20, moveTimeMs: 250)
+        )
+
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await host.runLocalArena(request: req, principalID: "principal-a")
+        }
+        let result = await task.result
+        switch result {
+        case .success:
+            Issue.record("expected cancelled arena run to throw")
+        case .failure(let error):
+            #expect(error as? LabsCampaignError == .receiptRejected(.cancelled))
+        }
+    }
+
+    @Test("runLocalArena enforces series and per-move deadlines independently")
+    func runLocalArenaEnforcesSeriesAndPerMoveDeadlines() async throws {
+        let orchestrator = ModelOrchestratorActor(engine: MockInferenceEngine())
+        try await orchestrator.loadModel(path: "org/chess-lora")
+        let req = LabsArenaRunRequest(
+            campaignID: .loraDoraBTX,
+            boardKind: .chess,
+            candidateModelID: "heuristic-solver",
+            baselineModelID: "heuristic-baseline",
+            positionIDs: ["p1", "p2"],
+            limits: LabsArenaLimits(maxPlies: 20, moveTimeMs: 100)
+        )
+
+        let immediateClock = StepArenaClock(jumpAfterCalls: 1, jumpDuration: .seconds(40))
+        let immediateHost = LiveLabsCampaignHost(
+            orchestrator: orchestrator,
+            masterPrincipalID: "principal-a",
+            arenaNow: { immediateClock.now() }
+        )
+        await #expect(throws: LabsCampaignError.invalidRequest("arena_deadline_exceeded")) {
+            _ = try await immediateHost.runLocalArena(request: req, principalID: "principal-a")
+        }
+
+        let perMoveClock = StepArenaClock(jumpAfterCalls: 5, jumpDuration: .milliseconds(150))
+        let perMoveHost = LiveLabsCampaignHost(
+            orchestrator: orchestrator,
+            masterPrincipalID: "principal-a",
+            arenaNow: { perMoveClock.now() }
+        )
+        await #expect(throws: LabsCampaignError.invalidRequest("arena_deadline_exceeded")) {
+            _ = try await perMoveHost.runLocalArena(request: req, principalID: "principal-a")
+        }
+    }
+
+    @Test("runLocalArena checks post-run deadline and allows multi-move series within overall limit")
+    func runLocalArenaChecksPostRunDeadlineAndAllowsMultiMoveSeries() async throws {
+        let orchestrator = ModelOrchestratorActor(engine: MockInferenceEngine())
+        try await orchestrator.loadModel(path: "org/chess-lora")
+
+        let lastMoveReq = LabsArenaRunRequest(
+            campaignID: .loraDoraBTX,
+            boardKind: .nim,
+            candidateModelID: "heuristic-solver",
+            baselineModelID: "heuristic-baseline",
+            positionIDs: ["p1"],
+            limits: LabsArenaLimits(maxPlies: 2, moveTimeMs: 100)
+        )
+        let lastMoveClock = StepArenaClock(jumpAfterCalls: 6, jumpDuration: .seconds(40))
+        let lastMoveHost = LiveLabsCampaignHost(
+            orchestrator: orchestrator,
+            masterPrincipalID: "principal-a",
+            arenaNow: { lastMoveClock.now() }
+        )
+        await #expect(throws: LabsCampaignError.invalidRequest("arena_deadline_exceeded")) {
+            _ = try await lastMoveHost.runLocalArena(request: lastMoveReq, principalID: "principal-a")
+        }
+
+        let seriesReq = LabsArenaRunRequest(
+            campaignID: .loraDoraBTX,
+            boardKind: .nim,
+            candidateModelID: "heuristic-solver",
+            baselineModelID: "heuristic-baseline",
+            positionIDs: ["p1", "p2"],
+            limits: LabsArenaLimits(maxPlies: 2, moveTimeMs: 100)
+        )
+        let pacingClock = IncrementingArenaClock(stepMs: 25)
+        let pacingHost = LiveLabsCampaignHost(
+            orchestrator: orchestrator,
+            masterPrincipalID: "principal-a",
+            arenaNow: { pacingClock.now() }
+        )
+        let pacedBoard = try await pacingHost.runLocalArena(request: seriesReq, principalID: "principal-a")
+        #expect(pacedBoard.positions.count == 2)
     }
 }

@@ -315,7 +315,9 @@ struct LiveProSurgeryHostTests {
         }
         #expect(await engine.appliedDeltas.isEmpty)
     }
+}
 
+extension LiveProSurgeryHostTests {
     @Test("Gate check fails closed on empty compare rows and rejects unsupported operations")
     func gateFailsClosedAndUnsupportedOperationRejected() async throws {
         let (engine, _, host) = try await Self.makeLoadedHost()
@@ -439,7 +441,9 @@ struct LiveProSurgeryHostTests {
         }
         #expect(await undoHost.0.undoneIDs.isEmpty)
     }
+}
 
+extension LiveProSurgeryHostTests {
     @Test("H3: transient busy error propagates and preserves overlay ownership across retry")
     func transientBusyPropagatesAndPreservesOwnership() async throws {
         let (_, orchestrator, host) = try await Self.makeLoadedHost(gate: GenerationGate(maxConcurrent: 1, maxQueue: 0))

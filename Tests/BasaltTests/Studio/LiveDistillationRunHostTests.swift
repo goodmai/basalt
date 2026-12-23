@@ -7,20 +7,17 @@ import Testing
 private struct DistillationTestDirs {
     let root: URL
     let corpora: URL
-    let runs: URL
     let staging: URL
 
     init() throws {
         let base = FileManager.default.temporaryDirectory.appending(component: "live-distill-\(UUID().uuidString)")
         let corpora = base.appending(component: "corpora")
-        let runs = base.appending(component: "runs")
         let staging = base.appending(component: "staging")
-        for dir in [corpora, runs, staging] {
+        for dir in [corpora, staging] {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
         self.root = base
         self.corpora = corpora
-        self.runs = runs
         self.staging = staging
     }
 
@@ -33,43 +30,6 @@ private struct DistillationTestDirs {
         let data = Data(content.utf8)
         try data.write(to: url)
         return CanonicalManifestDigest.sha256Hex(of: data)
-    }
-}
-
-private actor StepGate {
-    private var entered = false
-    private var cancelled = false
-    private var entryWaiters: [CheckedContinuation<Void, Never>] = []
-    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
-
-    func pause() async {
-        entered = true
-        let waiters = entryWaiters
-        entryWaiters = []
-        for waiter in waiters { waiter.resume() }
-        await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                if cancelled {
-                    continuation.resume()
-                } else {
-                    releaseWaiters.append(continuation)
-                }
-            }
-        } onCancel: {
-            Task { await self.release() }
-        }
-    }
-
-    func waitUntilEntered() async {
-        if entered { return }
-        await withCheckedContinuation { entryWaiters.append($0) }
-    }
-
-    func release() {
-        cancelled = true
-        let waiters = releaseWaiters
-        releaseWaiters = []
-        for waiter in waiters { waiter.resume() }
     }
 }
 
@@ -115,20 +75,19 @@ private func makeLocalSpec(
     )
 }
 
-@Suite("LiveDistillationRunHost local studio wiring and safety")
+@Suite("LiveDistillationRunHost honest fail-closed behavior and DJ-16 corpus checks")
 struct LiveDistillationRunHostTests {
-    @Test("connectorStatuses tracks orchestrator loaded state while keeping remote connectors unavailable")
-    func connectorStatusesReflectLoadedState() async throws {
+    @Test("connectorStatuses reports local-studio unavailable because trainer is not wired and keeps remote connectors unavailable")
+    func connectorStatusesReportTrainerNotWired() async throws {
         let dirs = try DistillationTestDirs()
         defer { dirs.cleanup() }
-        let engine = MockInferenceEngine()
-        let orchestrator = ModelOrchestratorActor(engine: engine)
-        let host = LiveDistillationRunHost(orchestrator: orchestrator, corporaRoot: dirs.corpora, runsRoot: dirs.runs)
+        let orchestrator = ModelOrchestratorActor(engine: MockInferenceEngine())
+        let host = LiveDistillationRunHost(orchestrator: orchestrator, corporaRoot: dirs.corpora)
 
         let unloaded = await host.connectorStatuses()
         let localUnloaded = try #require(unloaded.first { $0.connectorID == "local-studio" })
         #expect(!localUnloaded.available)
-        #expect(localUnloaded.unavailableReason == "distillation_host_not_configured")
+        #expect(localUnloaded.unavailableReason == "distillation_trainer_not_wired")
         for remote in unloaded where remote.kind.isRemote {
             #expect(!remote.available)
             #expect(remote.unavailableReason == "remote_connector_unavailable")
@@ -137,132 +96,106 @@ struct LiveDistillationRunHostTests {
         try await orchestrator.loadModel(path: "org/local-model")
         let loaded = await host.connectorStatuses()
         let localLoaded = try #require(loaded.first { $0.connectorID == "local-studio" })
-        #expect(localLoaded.available)
-        #expect(localLoaded.unavailableReason == nil)
+        #expect(!localLoaded.available)
+        #expect(localLoaded.unavailableReason == "distillation_trainer_not_wired")
         for remote in loaded where remote.kind.isRemote {
             #expect(!remote.available)
             #expect(remote.unavailableReason == "remote_connector_unavailable")
         }
     }
 
-    private func awaitTerminal(
-        registry: DistillationRunRegistryActor,
-        initial: DistillationRunReceipt,
-        owner: DistillationRunOwner
-    ) async throws -> DistillationRunReceipt {
-        var receipt = initial
-        var attempts = 0
-        while !receipt.phase.isTerminal && attempts < 10_000 {
-            await Task.yield()
-            receipt = try await registry.status(runID: initial.runID, owner: owner)
-            attempts += 1
-        }
-        return receipt
-    }
-
-    @Test("Full validate, launch, poll, pull, verifyLocalLoad, and publish lifecycle succeeds with 0600 artifact")
-    func fullLocalLifecycleSucceeds() async throws {
+    @Test("validateCompatibility, execution methods, and verifyLocalLoad fail closed without simulated loss or fake checkpoints")
+    func executionAndVerificationFailClosed() async throws {
         let dirs = try DistillationTestDirs()
         defer { dirs.cleanup() }
         let corpusText = "{\"text\":\"hello\"}\n{\"text\":\"world\"}\n"
         let corpusSHA = try dirs.writeCorpus(name: "sci-mix-v1.jsonl", content: corpusText)
         let orchestrator = ModelOrchestratorActor(engine: MockInferenceEngine())
-        try await orchestrator.loadModel(path: "org/teacher-student")
-        let host = LiveDistillationRunHost(orchestrator: orchestrator, corporaRoot: dirs.corpora, runsRoot: dirs.runs)
+        let host = LiveDistillationRunHost(orchestrator: orchestrator, corporaRoot: dirs.corpora)
         let registry = DistillationRunRegistryActor(host: host, stagingRoot: dirs.staging)
         let owner = DistillationRunOwner(principalID: "principal-test-01", serverSessionID: "session-test-01")
         let spec = makeLocalSpec(corpusMixID: "sci-mix-v1", localCorpusSHA: corpusSHA, steps: 4)
 
-        let preview = try await registry.validate(spec)
-        #expect(preview.estimatedTransferBytes == Int64(corpusText.utf8.count))
-        #expect(preview.executionSteps == DistillationExecutionStep.defaultPlan(for: .local))
+        let unloadedCompat = try await host.validateCompatibility(for: spec)
+        #expect(!unloadedCompat.compatible)
+        #expect(unloadedCompat.reason == "model_not_loaded")
+        #expect(unloadedCompat.estimatedTransferBytes == 0)
 
+        try await orchestrator.loadModel(path: "org/teacher-student")
+        let loadedCompat = try await host.validateCompatibility(for: spec)
+        #expect(!loadedCompat.compatible)
+        #expect(loadedCompat.reason == "distillation_trainer_not_wired")
+        #expect(loadedCompat.estimatedTransferBytes == Int64(corpusText.utf8.count))
+        #expect(loadedCompat.executionSteps == DistillationExecutionStep.defaultPlan(for: .local))
+
+        await #expect(throws: DistillationRunError.hostUnavailable) {
+            _ = try await registry.validate(spec)
+        }
+
+        let preview = try DistillationValidationPreview.make(
+            spec: spec,
+            executionSteps: DistillationExecutionStep.defaultPlan(for: .local)
+        )
         let request = DistillationLaunchRequest(
-            requestID: "req-local-full-01",
+            requestID: "req-local-fail-closed-01",
             spec: preview.spec,
             launchConfirmDigest: preview.launchConfirmDigest,
             confirmLaunch: true
         )
-        let launched = try await registry.launch(request, owner: owner)
-        #expect(launched.providerRunID != nil)
+        await #expect(throws: DistillationRunError.hostUnavailable) {
+            _ = try await registry.launch(request, owner: owner)
+        }
+        await #expect(throws: DistillationRunError.hostUnavailable) {
+            _ = try await host.submitRun(request, preview: preview)
+        }
+        await #expect(throws: DistillationRunError.hostUnavailable) {
+            _ = try await host.pollRun(providerRunID: "local-1", connectorID: "local-studio")
+        }
+        await #expect(throws: DistillationRunError.hostUnavailable) {
+            _ = try await host.cancelRun(providerRunID: "local-1", connectorID: "local-studio")
+        }
+        await #expect(throws: DistillationRunError.hostUnavailable) {
+            _ = try await host.pullArtifact(providerRunID: "local-1", connectorID: "local-studio", stagingRoot: dirs.staging)
+        }
 
-        let receipt = try await awaitTerminal(registry: registry, initial: launched, owner: owner)
-        #expect(receipt.phase == .completed)
-        let providerRunID = try #require(receipt.providerRunID)
-        let expectedBytes = try #require(receipt.expectedByteCount)
-        let expectedSHA = try #require(receipt.expectedSHA256)
-        let pullToken = try #require(receipt.pullConfirmToken)
-        #expect(expectedBytes > 0)
-        #expect(receipt.progress.step == 4)
+        let fakeManifestURL = dirs.staging.appending(component: "checkpoint-manifest.json")
+        let fakeManifestData = Data("{\"version\":1,\"stepsCompleted\":4,\"totalSteps\":4,\"finalLoss\":0.5}".utf8)
+        try fakeManifestData.write(to: fakeManifestURL)
+        let fakeManifestSHA = CanonicalManifestDigest.sha256Hex(of: fakeManifestData)
+        #expect(try await host.verifyLocalLoad(stagedFileURL: fakeManifestURL, expectedSHA256: fakeManifestSHA) == false)
 
-        let artifactURL = dirs.runs.appending(component: providerRunID).appending(component: "checkpoint-manifest.json")
-        var info = Darwin.stat()
-        #expect(Darwin.lstat(artifactURL.path, &info) == 0)
-        #expect((info.st_mode & 0o777) == 0o600)
-
-        let pulled = try await registry.pull(
-            DistillationPullConfirmation(pullConfirmToken: pullToken, runID: receipt.runID, expectedByteCount: expectedBytes, expectedSHA256: expectedSHA),
-            owner: owner
-        )
-        let staged = try #require(pulled.stagedArtifact)
-        #expect(staged.localLoadVerified)
-        let published = try await registry.publish(
-            DistillationPublishConfirmation(publishConfirmToken: staged.publishConfirmToken, runID: receipt.runID, verifiedReceipt: staged.verifiedReceipt),
-            owner: owner
-        )
-        #expect(published.publishedCheckpointSHA256 == expectedSHA)
-        #expect(await registry.activeCheckpointSHA256(for: owner.principalID) == expectedSHA)
+        let outside = dirs.root.appending(component: "outside.json")
+        try fakeManifestData.write(to: outside)
+        let stagedLink = dirs.staging.appending(component: "staged-link.json")
+        try FileManager.default.createSymbolicLink(at: stagedLink, withDestinationURL: outside)
+        #expect(try await host.verifyLocalLoad(stagedFileURL: stagedLink, expectedSHA256: fakeManifestSHA) == false)
     }
+}
 
-    @Test("launch followed by cancel cooperatively stops execution and reaches cancelled phase")
-    func launchThenCancelReachesCancelled() async throws {
-        let dirs = try DistillationTestDirs()
-        defer { dirs.cleanup() }
-        let corpusSHA = try dirs.writeCorpus(name: "cancel-mix.jsonl", content: "{\"text\":\"step\"}\n")
-        let engine = MockInferenceEngine()
-        let orchestrator = ModelOrchestratorActor(engine: engine)
-        try await orchestrator.loadModel(path: "org/local-model")
-        let gate = StepGate()
-        let host = LiveDistillationRunHost(
-            orchestrator: orchestrator,
-            corporaRoot: dirs.corpora,
-            runsRoot: dirs.runs,
-            stepHook: { step in
-                if step == 1 {
-                    await gate.pause()
-                }
-            }
-        )
-        let registry = DistillationRunRegistryActor(host: host, stagingRoot: dirs.staging)
-        let owner = DistillationRunOwner(principalID: "principal-cancel-01", serverSessionID: "session-cancel-01")
-        let spec = makeLocalSpec(corpusMixID: "cancel-mix.jsonl", localCorpusSHA: corpusSHA, steps: 8)
-        let preview = try await registry.validate(spec)
-        let request = DistillationLaunchRequest(
-            requestID: "req-local-cancel-01",
-            spec: preview.spec,
-            launchConfirmDigest: preview.launchConfirmDigest,
-            confirmLaunch: true
-        )
-
-        let launched = try await registry.launch(request, owner: owner)
-        await gate.waitUntilEntered()
-        let cancelled = try await registry.cancel(runID: launched.runID, owner: owner)
-        #expect(cancelled.phase == .cancelled)
-        #expect(cancelled.expectedSHA256 == nil)
-    }
-
-    @Test("Path traversal, symlink escape, hardlink, and corpus drift are rejected fail-closed")
+extension LiveDistillationRunHostTests {
+    @Test("Path traversal, symlink root, symlink escape, hardlink, and corpus drift are rejected fail-closed")
     func pathContainmentAndCorpusIntegrityRejected() async throws {
         let dirs = try DistillationTestDirs()
         defer { dirs.cleanup() }
-        let engine = MockInferenceEngine()
-        let orchestrator = ModelOrchestratorActor(engine: engine)
+        let orchestrator = ModelOrchestratorActor(engine: MockInferenceEngine())
         try await orchestrator.loadModel(path: "org/local-model")
-        let host = LiveDistillationRunHost(orchestrator: orchestrator, corporaRoot: dirs.corpora, runsRoot: dirs.runs)
+        let host = LiveDistillationRunHost(orchestrator: orchestrator, corporaRoot: dirs.corpora)
 
         let traversalSpec = makeLocalSpec(corpusMixID: "../escape")
         await #expect(throws: DistillationRunError.pathViolation("invalid_corpus_reference")) {
             _ = try await host.validateCompatibility(for: traversalSpec)
+        }
+        await #expect(throws: DistillationRunError.pathViolation("invalid_corpus_reference")) {
+            try await host.verifyCorpusIntegrity(for: traversalSpec)
+        }
+
+        let linkedRoot = dirs.root.appending(component: "corpora-link")
+        try FileManager.default.createSymbolicLink(at: linkedRoot, withDestinationURL: dirs.corpora)
+        let linkedRootHost = LiveDistillationRunHost(orchestrator: orchestrator, corporaRoot: linkedRoot)
+        let validSHA = try dirs.writeCorpus(name: "good-mix.jsonl", content: "{\"text\":\"ok\"}\n")
+        let validSpec = makeLocalSpec(corpusMixID: "good-mix", localCorpusSHA: validSHA)
+        await #expect(throws: DistillationRunError.pathViolation("corpus_root_unavailable_or_symlink")) {
+            try await linkedRootHost.verifyCorpusIntegrity(for: validSpec)
         }
 
         let outside = dirs.root.appending(component: "secret.jsonl")
@@ -295,18 +228,7 @@ struct LiveDistillationRunHostTests {
             try await host.verifyCorpusIntegrity(for: badJSONLSpec)
         }
 
-        let stagedLink = dirs.staging.appending(component: "staged-link.json")
-        try FileManager.default.createSymbolicLink(at: stagedLink, withDestinationURL: outside)
-        await #expect(throws: DistillationRunError.pathViolation("symlink_or_unreadable_staged_artifact")) {
-            _ = try await host.verifyLocalLoad(stagedFileURL: stagedLink, expectedSHA256: digestFor("x"))
-        }
-
-        let wrongManifest = dirs.staging.appending(component: "wrong-manifest.json")
-        let wrongData = Data("{\"hello\":\"world\"}".utf8)
-        try wrongData.write(to: wrongManifest)
-        let wrongSHA = CanonicalManifestDigest.sha256Hex(of: wrongData)
-        #expect(try await host.verifyLocalLoad(stagedFileURL: wrongManifest, expectedSHA256: digestFor("mismatch")) == false)
-        #expect(try await host.verifyLocalLoad(stagedFileURL: wrongManifest, expectedSHA256: wrongSHA) == false)
+        try await host.verifyCorpusIntegrity(for: validSpec)
     }
 
     @Test("Remote colab and diloco connectors are rejected as unavailable")
@@ -314,10 +236,9 @@ struct LiveDistillationRunHostTests {
         let dirs = try DistillationTestDirs()
         defer { dirs.cleanup() }
         _ = try dirs.writeCorpus(name: "remote-mix.jsonl", content: "{\"text\":\"ok\"}\n")
-        let engine = MockInferenceEngine()
-        let orchestrator = ModelOrchestratorActor(engine: engine)
+        let orchestrator = ModelOrchestratorActor(engine: MockInferenceEngine())
         try await orchestrator.loadModel(path: "org/local-model")
-        let host = LiveDistillationRunHost(orchestrator: orchestrator, corporaRoot: dirs.corpora, runsRoot: dirs.runs)
+        let host = LiveDistillationRunHost(orchestrator: orchestrator, corporaRoot: dirs.corpora)
         let registry = DistillationRunRegistryActor(host: host, stagingRoot: dirs.staging)
 
         let colabSpec = makeLocalSpec(
