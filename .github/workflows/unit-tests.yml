@@ -206,7 +206,7 @@ jobs:
       - name: Run diff-filtered unit tests
         if: steps.diff-filter.outputs.filter != 'NONE'
         env:
-          DIFF_FILTER: ${{ steps.diff_filter.outputs.filter }}
+          DIFF_FILTER: ${{ steps.diff-filter.outputs.filter }}
         run: |
           ARGS=(
             "$RUNNER_TEMP/test-attachments"
