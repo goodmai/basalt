@@ -105,6 +105,7 @@ enum FlakeSummary {
 struct TestRunScope {
     var filter: String? = nil
     var skip: String? = nil
+    var enableCoverage: Bool = true
 }
 
 enum TestRerunCoordinator {
@@ -117,8 +118,11 @@ enum TestRerunCoordinator {
         exportCoverage: () -> Void = {}
     ) -> RerunOutcome {
         preparePaths(attachmentsPath: attachmentsPath, xunitPath: xunitPath)
-        var firstArgs = [
-            "test", "--enable-code-coverage",
+        var firstArgs = ["test"]
+        if scope.enableCoverage {
+            firstArgs.append("--enable-code-coverage")
+        }
+        firstArgs += [
             "--attachments-path", attachmentsPath,
             "--xunit-output", xunitPath,
         ]
@@ -150,7 +154,9 @@ enum TestRerunCoordinator {
         let rerun = runCommand(["test", "--skip-build", "--filter", filter])
         if rerun.exitCode == 0 {
             print("::warning::All \(failed.count) failed test(s) passed on 1x rerun — marking as flaky.")
-            exportCoverage()
+            if scope.enableCoverage {
+                exportCoverage()
+            }
             return RerunOutcome(
                 exitCode: 0, rerunFilter: filter, failedTests: failed,
                 summaryMarkdown: FlakeSummary.flakyMarkdown(tests: failed))
@@ -276,7 +282,8 @@ enum SelfTest {
             try testPersistentFailure(root: root)
             try testExceedsCap(root: root)
             try testFilterAndSkipForwarded(root: root)
-            print("ci_run_tests_with_rerun self-test passed (4/4).")
+            try testNoCoverageOmitsFlagAndSkipsExport(root: root)
+            print("ci_run_tests_with_rerun self-test passed (5/5).")
             return 0
         } catch {
             fputs("ci_run_tests_with_rerun self-test FAILED: \(error)\n", stderr)
@@ -387,6 +394,38 @@ enum SelfTest {
         try require(recordedArgs.contains("--filter") && recordedArgs.contains("SuiteA"), "missing --filter args: \(recordedArgs)")
         try require(recordedArgs.contains("--skip") && recordedArgs.contains("SuiteB"), "missing --skip args: \(recordedArgs)")
     }
+
+    private static func testNoCoverageOmitsFlagAndSkipsExport(root: URL) throws {
+        let parsedNoCov = ParsedCLIArgs.parse(["att", "x.xml", "--no-coverage"])
+        let parsedDefault = ParsedCLIArgs.parse(["att", "x.xml"])
+        try require(parsedNoCov?.enableCoverage == false, "expected --no-coverage to set enableCoverage=false")
+        try require(parsedDefault?.enableCoverage == true, "expected default enableCoverage=true")
+        let xunit = root.appendingPathComponent("nocov/xunit.xml").path
+        let att = root.appendingPathComponent("nocov/att").path
+        var firstArgs: [String] = []
+        var calls = 0
+        var exportedCoverage = 0
+        let outcome = TestRerunCoordinator.execute(
+            attachmentsPath: att,
+            xunitPath: xunit,
+            maxRerun: 10,
+            scope: TestRunScope(enableCoverage: false),
+            runCommand: { args in
+                calls += 1
+                if calls == 1 {
+                    firstArgs = args
+                    let st = XUnitExtractor.companionSwiftTestingPath(for: xunit)
+                    try? xmlDocument(failingCount: 1).write(toFile: st, atomically: true, encoding: .utf8)
+                    return RunnerResult(exitCode: 1)
+                }
+                return RunnerResult(exitCode: 0)
+            },
+            exportCoverage: { exportedCoverage += 1 }
+        )
+        try require(!firstArgs.contains("--enable-code-coverage"), "unexpected --enable-code-coverage: \(firstArgs)")
+        try require(exportedCoverage == 0, "expected exportCoverage skipped when coverage disabled")
+        try require(outcome.exitCode == 0, "expected exit 0 on flaky pass without coverage")
+    }
 }
 
 struct ParsedCLIArgs {
@@ -395,11 +434,13 @@ struct ParsedCLIArgs {
     let maxRerun: Int
     let filter: String?
     let skip: String?
+    let enableCoverage: Bool
 
     static func parse(_ args: [String]) -> ParsedCLIArgs? {
         var positional: [String] = []
         var filter: String?
         var skip: String?
+        var enableCoverage = true
         var idx = 0
         while idx < args.count {
             let arg = args[idx]
@@ -407,6 +448,9 @@ struct ParsedCLIArgs {
                 guard idx + 1 < args.count else { return nil }
                 if arg == "--filter" { filter = args[idx + 1] } else { skip = args[idx + 1] }
                 idx += 2
+            } else if arg == "--no-coverage" {
+                enableCoverage = false
+                idx += 1
             } else {
                 positional.append(arg)
                 idx += 1
@@ -418,7 +462,8 @@ struct ParsedCLIArgs {
             xunitPath: positional[1],
             maxRerun: positional.count >= 3 ? (Int(positional[2]) ?? 10) : 10,
             filter: filter,
-            skip: skip
+            skip: skip,
+            enableCoverage: enableCoverage
         )
     }
 }
@@ -428,7 +473,7 @@ if args == ["--self-test"] {
     exit(SelfTest.runAll())
 }
 guard let parsed = ParsedCLIArgs.parse(args) else {
-    fputs("usage: swift scripts/ci_run_tests_with_rerun.swift <attachments_dir> <xunit_xml_path> [max_flake_rerun] [--filter <regex>] [--skip <regex>]\n", stderr)
+    fputs("usage: swift scripts/ci_run_tests_with_rerun.swift <attachments_dir> <xunit_xml_path> [max_flake_rerun] [--filter <regex>] [--skip <regex>] [--no-coverage]\n", stderr)
     fputs("       swift scripts/ci_run_tests_with_rerun.swift --self-test\n", stderr)
     exit(2)
 }
@@ -436,7 +481,7 @@ let outcome = TestRerunCoordinator.execute(
     attachmentsPath: parsed.attachmentsPath,
     xunitPath: parsed.xunitPath,
     maxRerun: parsed.maxRerun,
-    scope: TestRunScope(filter: parsed.filter, skip: parsed.skip),
+    scope: TestRunScope(filter: parsed.filter, skip: parsed.skip, enableCoverage: parsed.enableCoverage),
     runCommand: SwiftProcessRunner.runSwift(arguments:),
     exportCoverage: CoverageBackfill.exportIfMissing
 )
