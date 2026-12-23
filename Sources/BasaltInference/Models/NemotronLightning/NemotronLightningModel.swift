@@ -82,46 +82,18 @@ package final class NemotronMoEGateModule: Module {
 
     package func callAsFunction(_ x: MLXArray) -> FusedMoERouterOutput {
         let logits = matmul(x.asType(.float32), weight.asType(.float32).T)
-        if nGroup <= 1 {
-            let routed = !training
-                ? FlintRouterKernel.route(
-                    logits,
-                    expertBias: correctionBias,
-                    k: topK,
-                    normTopkProb: topK > 1 && normTopkProb,
-                    scoreFunction: "sigmoid",
-                    weightDType: .float32
-                )
-                : FlintRouterKernel.referenceSigmoid(
-                    logits,
-                    expertBias: correctionBias,
-                    k: topK,
-                    normTopkProb: topK > 1 && normTopkProb,
-                    weightDType: .float32
-                )
-            return FusedMoERouterOutput(
-                indices: routed.indices,
-                weights: routed.weights * routedScalingFactor
-            )
-        }
-        let origScores = sigmoid(logits)
-        var scores = origScores + correctionBias.asType(.float32)
-        let expertsPerGroup = weight.dim(0) / nGroup
-        let unflat = scores.reshaped(scores.shape.dropLast() + [nGroup, expertsPerGroup])
-        let top2 = MLX.top(unflat, k: min(2, expertsPerGroup), axis: -1)
-        let groupScores = sum(top2, axis: -1, keepDims: true)
-        let dropCount = nGroup - topkGroup
-        if dropCount > 0 {
-            let dropIdx = stopGradient(argPartition(groupScores, kth: dropCount - 1, axis: -2)[.ellipsis, ..<dropCount, 0...])
-            let masked = putAlong(unflat, dropIdx, values: MLXArray(-Float.infinity), axis: -2)
-            scores = masked.reshaped(scores.shape)
-        }
-        let inds = stopGradient(argSort(-scores, axis: -1)[.ellipsis, ..<topK]).asType(.int32)
-        var selected = takeAlong(origScores, inds, axis: -1)
-        if topK > 1 && normTopkProb {
-            selected = selected / (sum(selected, axis: -1, keepDims: true) + MLXArray(Float(1e-20)))
-        }
-        return FusedMoERouterOutput(indices: inds, weights: selected * routedScalingFactor)
+        return NemotronFastRouter.route(
+            logits,
+            expertBias: correctionBias,
+            config: NemotronFastRouter.Config(
+                topK: topK,
+                nGroup: nGroup,
+                topkGroup: topkGroup,
+                normTopkProb: normTopkProb,
+                routedScalingFactor: routedScalingFactor
+            ),
+            training: training
+        )
     }
 }
 

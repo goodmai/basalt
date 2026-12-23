@@ -177,7 +177,6 @@ extension ExpertStore {
         }
         synchronizeSlotWrites(modules: dirtyModules)
         let totalBytes = batch.reduce(Int64(0)) { $0 + Int64($1.count) }
-        stats.bytesRead += ByteCount(totalBytes)
         if residentPairs.isEmpty {
             ExpertReader.InFlight(batch).finish()
             stats.reqBytesExposed += ByteCount(totalBytes)
@@ -221,10 +220,13 @@ extension ExpertStore {
             : filtered
         var batch: [ExpertReader.Request] = []
         var dirtyModules: [Int] = []
+        var placedCount = 0
         for member in state.modules {
-            guard let placement = modules[member].table.place(chosen, prefetch: true) else { continue }
+            guard let placement = modules[member].table.place(chosen, prefetch: true, speculative: true) else { continue }
             stats.evictions += placement.evictions
+            recordCarryoverWaste(module: member, wastedSlots: placement.carryoverWasted)
             if !placement.loads.isEmpty {
+                placedCount += placement.loads.count
                 dirtyModules.append(member)
                 let rem = resolveLoadsThroughRAMTier(module: member, loads: placement.loads)
                 if !rem.isEmpty { batch += requests(module: member, rem) }
@@ -233,9 +235,8 @@ extension ExpertStore {
         guard !batch.isEmpty else { return }
         synchronizeSlotWrites(modules: dirtyModules)
         let totalBytes = batch.reduce(Int64(0)) { $0 + Int64($1.count) }
-        stats.bytesRead += ByteCount(totalBytes)
         stats.reqBytesHidden += ByteCount(totalBytes)
-        stats.prefetched += chosen.count * state.modules.count
+        stats.prefetched += placedCount
         state.inFlight = ExpertReader.InFlight(batch)
     }
 }

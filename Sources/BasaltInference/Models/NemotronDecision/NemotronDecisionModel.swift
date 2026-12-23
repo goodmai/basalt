@@ -203,7 +203,16 @@ public final class NemotronDecisionModel: Module {
         attentionMask: MLXArray? = nil,
         positions: MLXArray? = nil
     ) throws(BasaltError) -> MLXArray {
-        try validate(inputs, mask: attentionMask, positions: positions)
+        try validate(inputs, mask: attentionMask, positions: positions, checkDeviceBounds: true)
+        return model(inputs, attentionMask: attentionMask, positions: positions)
+    }
+
+    package func forwardHiddenPrevalidated(
+        _ inputs: MLXArray,
+        attentionMask: MLXArray? = nil,
+        positions: MLXArray? = nil
+    ) throws(BasaltError) -> MLXArray {
+        try validate(inputs, mask: attentionMask, positions: positions, checkDeviceBounds: false)
         return model(inputs, attentionMask: attentionMask, positions: positions)
     }
 
@@ -226,6 +235,49 @@ public final class NemotronDecisionModel: Module {
         return projectLogits(gathered)
     }
 
+    package func readoutLabelLogits(
+        _ inputs: MLXArray,
+        marks: [Int],
+        labelTokenIDs: [Int32],
+        attentionMask: MLXArray? = nil,
+        positions: MLXArray? = nil
+    ) throws(BasaltError) -> MLXArray {
+        guard inputs.ndim == 2, inputs.dim(0) == 1,
+              marks.allSatisfy({ $0 > 0 && $0 <= inputs.dim(1) }),
+              labelTokenIDs.allSatisfy({ $0 >= 0 && Int($0) < config.vocabSize }) else {
+            throw .invalidRequestStructure(details: "readout requires one sequence, valid marks, and in-range label IDs")
+        }
+        let hidden = try forwardHiddenPrevalidated(inputs, attentionMask: attentionMask, positions: positions)
+        guard !marks.isEmpty, !labelTokenIDs.isEmpty else {
+            return MLXArray.zeros([marks.count, labelTokenIDs.count], dtype: hidden.dtype)
+        }
+        let indices = MLXArray(marks.map { Int32($0 - 1) })
+        let gathered = hidden[0].take(indices, axis: 0)
+        return projectSelectedLogits(gathered, tokenIDs: labelTokenIDs)
+    }
+
+    package func readoutBatchedLabelLogits(
+        _ inputs: MLXArray,
+        marks: [Int],
+        labelTokenIDs: [Int32],
+        attentionMask: MLXArray? = nil
+    ) throws(BasaltError) -> MLXArray {
+        guard inputs.ndim == 2,
+              inputs.dim(0) == marks.count,
+              marks.allSatisfy({ $0 > 0 && $0 <= inputs.dim(1) }),
+              labelTokenIDs.allSatisfy({ $0 >= 0 && Int($0) < config.vocabSize }) else {
+            throw .invalidRequestStructure(details: "batched readout requires one mark per batch row and in-range label IDs")
+        }
+        let hidden = try forwardHiddenPrevalidated(inputs, attentionMask: attentionMask, positions: nil)
+        guard !marks.isEmpty, !labelTokenIDs.isEmpty else {
+            return MLXArray.zeros([marks.count, labelTokenIDs.count], dtype: hidden.dtype)
+        }
+        let seqLen = inputs.dim(1)
+        let flatIndices = MLXArray(marks.enumerated().map { Int32($0.offset * seqLen + ($0.element - 1)) })
+        let gathered = hidden.reshaped(marks.count * seqLen, hidden.dim(2)).take(flatIndices, axis: 0)
+        return projectSelectedLogits(gathered, tokenIDs: labelTokenIDs)
+    }
+
     public func fullLogits(
         _ inputs: MLXArray,
         attentionMask: MLXArray? = nil,
@@ -246,7 +298,7 @@ public final class NemotronDecisionModel: Module {
     }
 
     private func validate(
-        _ inputs: MLXArray, mask: MLXArray?, positions: MLXArray?
+        _ inputs: MLXArray, mask: MLXArray?, positions: MLXArray?, checkDeviceBounds: Bool
     ) throws(BasaltError) {
         guard inputs.ndim == 2, inputs.dim(0) > 0, inputs.dim(1) > 0,
               inputs.dim(1) <= config.effectiveMaxLength, inputs.dtype == .int32 else {
@@ -256,24 +308,53 @@ public final class NemotronDecisionModel: Module {
         let length = inputs.dim(1)
         if let mask {
             let square = [length, length]
-            guard mask.dtype == .bool, mask.shape == square || mask.shape == [1, 1] + square ||
-                    mask.shape == [batch, 1] + square else {
+            let validShape = mask.shape == square
+                || mask.shape == [1, 1] + square
+                || mask.shape == [batch, 1] + square
+                || mask.shape == [batch, 1, 1, length]
+            guard mask.dtype == .bool, validShape else {
                 throw .invalidRequestStructure(details: "expected a square boolean decision mask")
             }
         }
         if let positions {
-            guard batch == 1, positions.shape == [length], positions.dtype == .int32,
-                  positions.min().item(Int32.self) >= 0, positions.max().item(Int32.self) < Int32(config.effectiveMaxLength) else {
+            guard batch == 1, positions.shape == [length], positions.dtype == .int32 else {
                 throw .invalidRequestStructure(details: "expected bounded Int32 positions for one decision sequence")
             }
+            if checkDeviceBounds {
+                guard positions.min().item(Int32.self) >= 0, positions.max().item(Int32.self) < Int32(config.effectiveMaxLength) else {
+                    throw .invalidRequestStructure(details: "expected bounded Int32 positions for one decision sequence")
+                }
+            }
         }
-        guard inputs.min().item(Int32.self) >= 0, inputs.max().item(Int32.self) < Int32(config.vocabSize) else {
-            throw .invalidRequestStructure(details: "decision token outside vocabulary")
+        if checkDeviceBounds {
+            guard inputs.min().item(Int32.self) >= 0, inputs.max().item(Int32.self) < Int32(config.vocabSize) else {
+                throw .invalidRequestStructure(details: "decision token outside vocabulary")
+            }
         }
     }
 
     private func projectLogits(_ hidden: MLXArray) -> MLXArray {
         if let lmHead { return lmHead(hidden) }
         return model.embedTokens.asLinear(hidden)
+    }
+
+    private func projectSelectedLogits(_ hidden: MLXArray, tokenIDs: [Int32]) -> MLXArray {
+        let idx = MLXArray(tokenIDs)
+        if let lmHead {
+            if !(lmHead is any Quantized) {
+                let subWeight = lmHead.weight.take(idx, axis: 0)
+                var out = matmul(hidden, subWeight.T)
+                if let bias = lmHead.bias {
+                    out = out + bias.take(idx, axis: 0)
+                }
+                return out
+            }
+            return lmHead(hidden).take(idx, axis: 1)
+        }
+        if !(model.embedTokens is any Quantized) {
+            let subWeight = model.embedTokens.weight.take(idx, axis: 0)
+            return matmul(hidden, subWeight.T)
+        }
+        return model.embedTokens.asLinear(hidden).take(idx, axis: 1)
     }
 }
