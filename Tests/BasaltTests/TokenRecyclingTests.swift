@@ -118,7 +118,7 @@ struct TokenRecyclingTests {
         #expect(telemetry.emittedTokenCount == run.tokens.count)
     }
 
-    @Test("Recycled drafts never run past the token budget: at every budget the output is the plain decoder's prefix and the cache holds the prompt and every emitted token but the last")
+    @Test("Recycled drafts never run past the token budget: at boundary budgets the output is the plain decoder's prefix and the cache holds the prompt and every emitted token but the last")
     func budgetBoundary() throws {
         let model = try TinyModel.make(.qwen3)
         let expected = try LookupFixture.baseline(model, prompt: Self.freshPrompt, maxTokens: 64)
