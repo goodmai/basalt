@@ -301,7 +301,7 @@ extension LiveProSurgeryBackend {
     }
 
     private func readLiveOverlays(loaded: Bool) async throws(ProSurgeryError) -> [OverlayInfo] {
-        guard loaded, researchTools else { return [] }
+        guard loaded, researchTools, await orchestrator.supportsResearchTools else { return [] }
         do throws(BasaltError) {
             return try await orchestrator.research { (model: any ModelResearch) async throws(BasaltError) -> [OverlayInfo] in
                 await model.overlays()

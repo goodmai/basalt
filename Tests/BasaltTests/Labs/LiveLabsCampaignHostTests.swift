@@ -59,6 +59,7 @@ struct LiveLabsCampaignHostTests {
         #expect(await host.activeModelID() == "local")
 
         try await orchestrator.loadModel(path: "org/chess-lora")
+        await orchestrator.setModelId("org/chess-lora")
         let loaded = await host.trackAvailability(principalID: "principal-a")
         let loadedByTrack = Dictionary(uniqueKeysWithValues: loaded.map { ($0.trackID, $0) })
         #expect(loadedByTrack[.grandmastersForge]?.available == true)
