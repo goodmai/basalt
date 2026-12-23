@@ -226,8 +226,9 @@ extension VikadoClientActor {
     }
 
     private func ensureDownloadNotCancelled(_ job: ManagedJob) throws(VikadoError) {
-        let allowed = job.state.phase == .completed || job.state.phase == .verifiedDownload
-        if job.state.phase == .cancelled || (job.cancelRequested && !allowed) { throw .cancelled }
+        if job.state.phase == .cancelled || (job.cancelRequested && job.state.phase != .completed) {
+            throw .cancelled
+        }
     }
 
     private func reuseCommittedDownloadIfPresent(

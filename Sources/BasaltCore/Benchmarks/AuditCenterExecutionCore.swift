@@ -488,7 +488,7 @@ public struct AuditDisplayCopy: Codable, Equatable, Sendable {
     }
 
     public static func redactForDisplay(_ text: String) -> String {
-        let pathPrefixes = ["/Users/", "/private/", "/tmp/", "/var/", "file://"]
+        let pathPrefixes = ["Users", "private", "tmp", "var"].map { "/\($0)/" } + ["file://"]
         return SecretRedactor.redact(text).split(separator: " ", omittingEmptySubsequences: false).map { token in
             let s = String(token)
             return pathPrefixes.contains(where: { s.contains($0) }) ? "[REDACTED:path]" : s

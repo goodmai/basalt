@@ -1798,13 +1798,19 @@ extension Vikado1688Wave21FinalTests {
         let doc = try VikadoProjectBuilder.buildProject(id: "p-h80g", name: "H80G", assets: [fixture.ref])
         let owner = VikadoJobOwner(accountID: "acct-80g", sessionID: "sess-80g", requestID: "req-80g")
         let mp4First = makeValidMP4Bytes(payload: [0x11, 0x22, 0x33, 0x44])
+        let neverTimer: @Sendable (Duration) async throws -> Void = { _ in
+            let s = AsyncStream<Void>.makeStream()
+            for await _ in s.stream {}
+        }
+        let instantTimer: @Sendable (Duration) async throws -> Void = { _ in }
 
-        for revoke in [false, true] {
+        for scenario in ["cancel-confirmed", "cancel-timeout", "revoke"] {
             let gEntered = SignalGate()
             let gRelease = SignalGate()
             let gTransport = MockVikadoTransport()
-            let gID = revoke ? "job-revoke" : "job-cancel"
+            let gID = "job-\(scenario)"
             await gTransport.setNextJobID(gID)
+            if scenario == "cancel-timeout" { await gTransport.setCancelReturnPhase("unknown") }
             await gTransport.setDownloadHandler { jobID in
                 await gEntered.open()
                 await gRelease.wait()
@@ -1813,12 +1819,12 @@ extension Vikado1688Wave21FinalTests {
             let gActor = VikadoClientActor(
                 config: VikadoConfig(defaults: VikadoConfigDefaults(stagingDirectory: staging)),
                 transport: gTransport,
-                cancelTimer: { _ in }
+                cancelTimer: scenario == "cancel-timeout" ? instantTimer : neverTimer
             )
             _ = try await gActor.submitRender(project: doc, assets: [fixture.upload], owner: owner)
             let dlTask = Task { try await gActor.downloadVerifiedOutput(jobID: gID, accountID: owner.accountID) }
             await gEntered.wait()
-            if revoke {
+            if scenario == "revoke" {
                 await gActor.revokePrincipal(owner.accountID)
             } else {
                 _ = try await gActor.cancelJob(id: gID, accountID: owner.accountID, sessionID: owner.sessionID)
@@ -1826,9 +1832,9 @@ extension Vikado1688Wave21FinalTests {
             await gRelease.open()
             do {
                 _ = try await dlTask.value
-                Issue.record("Expected error when \(revoke ? "revoked" : "cancelled") during download await")
+                Issue.record("Expected error for \(scenario) during download await")
             } catch let error as VikadoError {
-                #expect(error.httpStatusCode == (revoke ? 403 : 409))
+                #expect(error.httpStatusCode == (scenario == "revoke" ? 403 : 409))
             }
             #expect(!FileManager.default.fileExists(atPath: staging.appending(component: "\(CanonicalManifestDigest.sha256Hex(of: Data(gID.utf8))).mp4").path))
         }
