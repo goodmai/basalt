@@ -21,7 +21,7 @@ actor LiveProObservabilityHost: ProObservabilityHost {
         intervalMs: Int = 1000,
         pollWait: (@Sendable () async -> Bool)? = nil
     ) {
-        let backend = LiveProSurgeryBackend(orchestrator: orchestrator)
+        let backend = LiveProSurgeryBackend(orchestrator: orchestrator, researchTools: researchTools)
         self.orchestrator = orchestrator
         self.principalRegistry = principalRegistry
         self.researchTools = researchTools

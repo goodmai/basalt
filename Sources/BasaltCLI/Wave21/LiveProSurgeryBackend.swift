@@ -58,6 +58,25 @@ enum LiveProSurgeryCore {
         }
     }
 
+    static func makeGateRequest(thresholdKL: Double) throws(ProSurgeryError) -> GateRequest {
+        guard thresholdKL.isFinite, thresholdKL > 0 else {
+            throw .invalidRequest("invalid_gate_threshold")
+        }
+        let capped = min(thresholdKL, Double(Float.greatestFiniteMagnitude))
+        return GateRequest(heldOut: [defaultGatePrompt], maxKL: Float(capped))
+    }
+
+    static func computeGateOutcome(report: GateReport, thresholdKL: Double) -> SurgeryGateOutcome {
+        guard let compare = report.compare, !compare.rows.isEmpty else {
+            return SurgeryGateOutcome(
+                status: .failed,
+                maxKL: nil,
+                summary: "no_compare_rows"
+            )
+        }
+        return computeGateOutcome(report: compare, thresholdKL: thresholdKL)
+    }
+
     static func computeGateOutcome(report: CompareReport, thresholdKL: Double) -> SurgeryGateOutcome {
         let kls = report.rows.map { Double($0.klDivergence) }
         guard !kls.isEmpty, kls.allSatisfy({ $0.isFinite && $0 >= 0 }) else {
@@ -89,37 +108,21 @@ enum LiveProSurgeryCore {
 
 actor LiveProSurgeryBackend: ProSurgeryBackend {
     private let orchestrator: any ModelOrchestrating
+    private let researchTools: Bool
     private var lastIdentity: LiveProSurgeryCore.ModelIdentity?
     private var modelGeneration: UInt64 = 0
     private var overlayRecords: [UInt64: LiveProSurgeryCore.OverlayRecord] = [:]
 
-    init(orchestrator: any ModelOrchestrating) {
+    init(orchestrator: any ModelOrchestrating, researchTools: Bool = true) {
         self.orchestrator = orchestrator
+        self.researchTools = researchTools
     }
 
     func liveEngineState() async throws(ProSurgeryError) -> ProObservabilityEngineState {
-        guard let coherent = await readCoherentState() else {
+        guard let coherent = try await readCoherentState() else {
             throw .generationMismatch(expected: modelGeneration, actual: modelGeneration &+ 1)
         }
-        let displayModelID = LiveProObservabilityHost.sanitizeDisplayModelID(
-            modelID: coherent.identity.modelID,
-            modelPath: coherent.identity.modelPath
-        )
-        let revision = LiveProSurgeryCore.baseWeightRevision(
-            displayModelID: displayModelID,
-            modelPath: coherent.identity.modelPath,
-            modelEpoch: coherent.identity.modelEpoch,
-            loaded: coherent.identity.loaded
-        )
-        let projected = reconcileOverlays(coherent.overlays)
-        return ProObservabilityEngineState(
-            modelID: displayModelID,
-            modelLoaded: coherent.identity.loaded,
-            modelGeneration: coherent.generation,
-            baseWeightRevision: revision,
-            currentOverlayID: projected.currentID,
-            activeOverlays: projected.entries
-        ).withOverlayCommits(projected.commits)
+        return buildEngineState(from: coherent)
     }
 
     func applyOverlay(
@@ -130,13 +133,13 @@ actor LiveProSurgeryBackend: ProSurgeryBackend {
         let liveBefore = try await liveEngineState()
         try LiveProSurgeryCore.verifyPrecondition(precondition, live: liveBefore)
         let delta = try LiveProSurgeryCore.makeWeightDelta(draft: draft)
-        let info: OverlayInfo
-        do throws(BasaltError) {
-            info = try await orchestrator.researchIfIdle { (model: any ModelResearch) async throws(BasaltError) -> OverlayInfo in
-                try await model.applyDelta(delta)
+        let info: OverlayInfo = try await runExclusive { (model: any ModelResearch) async throws(BasaltError) -> Result<OverlayInfo, ProSurgeryError> in
+            do throws(ProSurgeryError) {
+                _ = try await self.verifyExclusivePrecondition(model: model, precondition: precondition)
+            } catch let failure {
+                return .failure(failure)
             }
-        } catch let failure {
-            throw LiveProSurgeryCore.mapError(failure)
+            return .success(try await model.applyDelta(delta))
         }
         guard let overlayID = UInt64(exactly: info.id.rawValue) else {
             throw .backendFailed("invalid_overlay_id")
@@ -161,29 +164,25 @@ actor LiveProSurgeryBackend: ProSurgeryBackend {
         precondition: SurgeryMutationPrecondition,
         thresholdKL: Double
     ) async throws(ProSurgeryError) -> SurgeryGateOutcome {
-        guard thresholdKL.isFinite, thresholdKL > 0 else {
-            throw .invalidRequest("invalid_gate_threshold")
-        }
+        let request = try LiveProSurgeryCore.makeGateRequest(thresholdKL: thresholdKL)
         let liveBefore = try await liveEngineState()
         try LiveProSurgeryCore.verifyPrecondition(precondition, live: liveBefore)
         guard let overlayID = precondition.expectedOverlayID else {
             throw .overlayMismatch(expected: nil, actual: liveBefore.currentOverlayID)
         }
-        guard let rawID = Int(exactly: overlayID) else {
+        guard Int(exactly: overlayID) != nil else {
             throw .invalidRequest("invalid_overlay_id")
         }
-        let request = CompareRequest(
-            prompts: [LiveProSurgeryCore.defaultGatePrompt],
-            overlays: [OverlayID(rawValue: rawID)],
-            maxTokens: LiveProSurgeryCore.defaultGateMaxTokens
-        )
-        let report: CompareReport
-        do throws(BasaltError) {
-            report = try await orchestrator.researchIfIdle { (model: any ModelResearch) async throws(BasaltError) -> CompareReport in
-                try await model.compare(request)
+        let report: GateReport = try await runExclusive { (model: any ModelResearch) async throws(BasaltError) -> Result<GateReport, ProSurgeryError> in
+            do throws(ProSurgeryError) {
+                _ = try await self.verifyExclusivePrecondition(model: model, precondition: precondition)
+            } catch let failure {
+                return .failure(failure)
             }
-        } catch let failure {
-            throw LiveProSurgeryCore.mapError(failure)
+            guard let lab = model as? any ModelLab else {
+                return .failure(.invalidRequest("quality gate is not available on this engine"))
+            }
+            return .success(try await lab.gate(request))
         }
         guard modelGeneration == precondition.modelGeneration else {
             throw .generationMismatch(expected: precondition.modelGeneration, actual: modelGeneration)
@@ -208,12 +207,14 @@ actor LiveProSurgeryBackend: ProSurgeryBackend {
             throw .invalidRequest("invalid_overlay_id")
         }
         let targetID = OverlayID(rawValue: rawID)
-        do throws(BasaltError) {
-            try await orchestrator.researchIfIdle { (model: any ModelResearch) async throws(BasaltError) -> Void in
-                try await model.undo(targetID)
+        _ = try await runExclusive { (model: any ModelResearch) async throws(BasaltError) -> Result<Bool, ProSurgeryError> in
+            do throws(ProSurgeryError) {
+                _ = try await self.verifyExclusivePrecondition(model: model, precondition: precondition)
+            } catch let failure {
+                return .failure(failure)
             }
-        } catch let failure {
-            throw LiveProSurgeryCore.mapError(failure)
+            try await model.undo(targetID)
+            return .success(true)
         }
         if modelGeneration == precondition.modelGeneration {
             overlayRecords.removeValue(forKey: overlayID)
@@ -223,6 +224,63 @@ actor LiveProSurgeryBackend: ProSurgeryBackend {
 }
 
 extension LiveProSurgeryBackend {
+    private func runExclusive<T: Sendable>(
+        _ body: @Sendable (any ModelResearch) async throws(BasaltError) -> Result<T, ProSurgeryError>
+    ) async throws(ProSurgeryError) -> T {
+        let result: Result<T, ProSurgeryError>
+        do throws(BasaltError) {
+            result = try await orchestrator.researchIfIdle(body)
+        } catch let failure {
+            throw LiveProSurgeryCore.mapError(failure)
+        }
+        switch result {
+        case .success(let value):
+            return value
+        case .failure(let failure):
+            throw failure
+        }
+    }
+
+    private func verifyExclusivePrecondition(
+        model: any ModelResearch,
+        precondition: SurgeryMutationPrecondition
+    ) async throws(ProSurgeryError) -> ProObservabilityEngineState {
+        guard let coherent = try await readCoherentState(directModel: model) else {
+            throw .generationMismatch(expected: modelGeneration, actual: modelGeneration &+ 1)
+        }
+        let live = buildEngineState(from: coherent)
+        try LiveProSurgeryCore.verifyPrecondition(precondition, live: live)
+        return live
+    }
+
+    private func buildEngineState(
+        from coherent: (
+            identity: LiveProSurgeryCore.ModelIdentity,
+            overlays: [OverlayInfo],
+            generation: UInt64
+        )
+    ) -> ProObservabilityEngineState {
+        let displayModelID = LiveProObservabilityHost.sanitizeDisplayModelID(
+            modelID: coherent.identity.modelID,
+            modelPath: coherent.identity.modelPath
+        )
+        let revision = LiveProSurgeryCore.baseWeightRevision(
+            displayModelID: displayModelID,
+            modelPath: coherent.identity.modelPath,
+            modelEpoch: coherent.identity.modelEpoch,
+            loaded: coherent.identity.loaded
+        )
+        let projected = reconcileOverlays(coherent.overlays)
+        return ProObservabilityEngineState(
+            modelID: displayModelID,
+            modelLoaded: coherent.identity.loaded,
+            modelGeneration: coherent.generation,
+            baseWeightRevision: revision,
+            currentOverlayID: projected.currentID,
+            activeOverlays: projected.entries
+        ).withOverlayCommits(projected.commits)
+    }
+
     private func captureIdentity() async -> LiveProSurgeryCore.ModelIdentity {
         let modelID = await orchestrator.currentModelId
         let modelPath = await orchestrator.modelPath
@@ -242,25 +300,32 @@ extension LiveProSurgeryBackend {
         )
     }
 
-    private func readLiveOverlays(loaded: Bool) async -> [OverlayInfo] {
-        guard loaded else { return [] }
+    private func readLiveOverlays(loaded: Bool) async throws(ProSurgeryError) -> [OverlayInfo] {
+        guard loaded, researchTools else { return [] }
         do throws(BasaltError) {
             return try await orchestrator.research { (model: any ModelResearch) async throws(BasaltError) -> [OverlayInfo] in
                 await model.overlays()
             }
-        } catch {
-            return []
+        } catch let failure {
+            throw LiveProSurgeryCore.mapError(failure)
         }
     }
 
-    private func readCoherentState() async -> (
+    private func readCoherentState(
+        directModel: (any ModelResearch)? = nil
+    ) async throws(ProSurgeryError) -> (
         identity: LiveProSurgeryCore.ModelIdentity,
         overlays: [OverlayInfo],
         generation: UInt64
     )? {
         for _ in 0 ..< 3 {
             let before = await captureIdentity()
-            let overlays = await readLiveOverlays(loaded: before.loaded)
+            let overlays: [OverlayInfo]
+            if let directModel {
+                overlays = before.loaded ? await directModel.overlays() : []
+            } else {
+                overlays = try await readLiveOverlays(loaded: before.loaded)
+            }
             let after = await captureIdentity()
             if before == after {
                 if lastIdentity != after {
