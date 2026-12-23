@@ -106,11 +106,11 @@ extension ExpertStore {
         let state = groups[groupIndex(module: module)]
         if module != state.entry {
             if let memo = state.cachedStep, memo.indices === indices {
-                finishInFlight(state)
+                finishInFlightTimed(state)
                 if module == state.exit { state.cachedStep = nil }
                 return (memo.routed, memo.ids)
             }
-            finishInFlight(state)
+            finishInFlightTimed(state)
             let routed = indices.asType(.int32).asArray(Int32.self).map(Int.init)
             let ids = Array(Set(routed)).sorted()
             return (routed, ids)
@@ -216,6 +216,14 @@ extension ExpertStore {
             if mode == .decode { stats.decodeSSDDeliveredBytes += ByteCount(hiddenBytes) }
             state.inFlight = ExpertReader.InFlight(siblingRequests)
         }
+    }
+
+    private func finishInFlightTimed(_ state: LayerState) {
+        guard state.inFlight != nil || state.packFlight != nil else { return }
+        let waitStart = DispatchTime.now().uptimeNanoseconds
+        finishInFlight(state)
+        let waitMs = Double(DispatchTime.now().uptimeNanoseconds - waitStart) / 1_000_000.0
+        stats.recordWaitCut(mode: state.singleToken ? .decode : .prefill, waitMs: waitMs, hadDemandMiss: false)
     }
 
     private func readAndRecordWait(_ loadRequests: [ExpertReader.Request], mode: ExpertIOMode, hadDemandMiss: Bool) {
