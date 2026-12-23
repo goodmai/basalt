@@ -482,11 +482,13 @@ extension CorpusAdapterRunner {
         context: ModelContext
     ) throws -> DistillRow {
         let formatted = NemotronRowMapper.formatTarget(
-            reasoning: example.reasoning,
-            answer: example.answer,
-            includeReasoning: includeReasoning,
-            markers: markers
+            reasoning: example.reasoning, answer: example.answer, includeReasoning: includeReasoning, markers: markers
         )
+        let eos = context.tokenizer.eosTokenId.map { [$0] } ?? []
+        if example.contextMessages.isEmpty {
+            let tokens = context.tokenizer.encode(text: formatted, addSpecialTokens: true) + eos
+            return DistillRow(tokens: tokens, promptCount: min(1, max(0, tokens.count - 1)))
+        }
         let thinking = MLXInferenceEngine.opensThinking(formatted)
         let prompt = try MLXInferenceEngine.labPrompt(messages: example.contextMessages, context.tokenizer, thinking: thinking)
         var answer = Substring(formatted)
@@ -494,9 +496,7 @@ extension CorpusAdapterRunner {
            let opener = MLXInferenceEngine.thinkingOpeners.first(where: { answer.hasPrefix($0) }) {
             answer = answer.dropFirst(opener.count).drop(while: \.isNewline)
         }
-        let eos = context.tokenizer.eosTokenId.map { [$0] } ?? []
-        let completion = context.tokenizer.encode(text: String(answer), addSpecialTokens: false) + eos
-        return DistillRow(tokens: prompt + completion, promptCount: prompt.count)
+        return DistillRow(tokens: prompt + context.tokenizer.encode(text: String(answer), addSpecialTokens: false) + eos, promptCount: prompt.count)
     }
 
     static func writeProvenance(_ provenance: AdapterProvenance, to directory: URL) throws(BasaltError) {

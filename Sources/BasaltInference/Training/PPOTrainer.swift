@@ -215,12 +215,17 @@ extension PPOTrainer {
         rows.reserveCapacity(objects.count)
         for obj in objects {
             if let mapped = NemotronRowMapper.normalizeRow(obj) {
-                let promptIds = try MLXInferenceEngine.labPrompt(messages: mapped.contextMessages, context.tokenizer, thinking: false)
-                let eos = context.tokenizer.eosTokenId.map { [$0] } ?? []
-                let completionIds = context.tokenizer.encode(text: mapped.answer, addSpecialTokens: false) + eos
-                let tokens = Array((promptIds + completionIds).prefix(config.maxSeqLen))
-                if tokens.count > promptIds.count && tokens.count > 1 {
-                    rows.append(DistillRow(tokens: tokens, promptCount: promptIds.count))
+                if mapped.contextMessages.isEmpty {
+                    let ids = Array(context.tokenizer.encode(text: mapped.answer, addSpecialTokens: true).prefix(config.maxSeqLen))
+                    if ids.count > 1 { rows.append(DistillRow(tokens: ids, promptCount: 1)) }
+                } else {
+                    let promptIds = try MLXInferenceEngine.labPrompt(messages: mapped.contextMessages, context.tokenizer, thinking: false)
+                    let eos = context.tokenizer.eosTokenId.map { [$0] } ?? []
+                    let completionIds = context.tokenizer.encode(text: mapped.answer, addSpecialTokens: false) + eos
+                    let tokens = Array((promptIds + completionIds).prefix(config.maxSeqLen))
+                    if tokens.count > promptIds.count && tokens.count > 1 {
+                        rows.append(DistillRow(tokens: tokens, promptCount: promptIds.count))
+                    }
                 }
             } else if let text = obj["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let ids = Array(context.tokenizer.encode(text: text, addSpecialTokens: true).prefix(config.maxSeqLen))
