@@ -115,7 +115,7 @@ struct LiveProSurgeryHostTests {
         researchTools: Bool = true,
         modelPath: String = "/models/org/model-a",
         modelID: String = "org/model-a"
-    ) async throws -> (SurgeryTestEngine, ModelOrchestratorActor, LiveProObservabilityHost) {
+    ) async throws -> (SurgeryTestEngine, ModelOrchestratorActor<SurgeryTestEngine>, LiveProObservabilityHost) {
         let engine = SurgeryTestEngine(compareKL: compareKL)
         let orchestrator = ModelOrchestratorActor(engine: engine)
         try await orchestrator.loadModel(path: modelPath)

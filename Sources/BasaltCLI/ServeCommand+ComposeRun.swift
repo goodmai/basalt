@@ -63,7 +63,8 @@ extension ServeCommand {
             imageSynthesizer: explicitImage,
             videoSynthesizer: explicitVideo,
             researchTools: researchTools,
-            toolFilter: filter)
+            toolFilter: filter,
+            postizBaseURL: mcpOptions.resolvedPostizBaseURL())
         duplexTransferred = true
         return launch
     }
