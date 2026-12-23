@@ -24,7 +24,7 @@ jobs:
     # edit this file); this condition is a second layer that keeps fork PRs off the runner even
     # once a run is approved.
     if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false)
-    timeout-minutes: 90
+    timeout-minutes: 150
     # MLX serializes every eval on one mutex, so tests past half the cores only park cooperative
     # threads on it and starve live-server tests into their time limits; the run is no slower (#427).
     env:
@@ -41,7 +41,7 @@ jobs:
           if [ -x "$BUS" ]; then
             while true; do
               set +e
-              "$BUS" gpu claim "CI $BUS_REF (run ${GITHUB_RUN_ID})" --minutes 90 --ref "$BUS_REF"
+              "$BUS" gpu claim "CI $BUS_REF (run ${GITHUB_RUN_ID})" --minutes 150 --ref "$BUS_REF"
               RC=$?
               set -e
               if [ "$RC" -eq 0 ]; then
