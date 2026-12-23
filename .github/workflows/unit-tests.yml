@@ -29,7 +29,7 @@ jobs:
     # the repository setting "require approval for all external contributors" (a fork PR could
     # edit this file); this condition is a second layer that keeps fork PRs off the runner even
     # once a run is approved.
-    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false)
+    if: (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false)) && (inputs.diff_base == '' || inputs.diff_base == 'FULL')
     timeout-minutes: 90
     # MLX serializes every eval on one mutex, so tests past half the cores only park cooperative
     # threads on it and starve live-server tests into their time limits; the run is no slower (#427).
@@ -92,24 +92,9 @@ jobs:
       - name: MLX Metal kernels
         uses: ./.github/actions/mlx-metallib
 
-      - name: Compute diff-aware test filter
-        id: diff-filter
-        env:
-          DIFF_BASE: ${{ inputs.diff_base }}
-        run: |
-          if [ -n "$DIFF_BASE" ] && [ "$DIFF_BASE" != "FULL" ]; then
-            RESULT="$(swift scripts/diff_test_filter.swift --base "$DIFF_BASE")"
-            echo "filter=$RESULT" >> "$GITHUB_OUTPUT"
-            echo "Diff-aware test filter for base '$DIFF_BASE': $RESULT"
-          else
-            echo "filter=FULL" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Run unit tests (with 1x failed-test rerun)
-        if: steps.diff-filter.outputs.filter != 'NONE'
         env:
           EVENT_NAME: ${{ github.event_name }}
-          DIFF_FILTER: ${{ steps.diff-filter.outputs.filter }}
         run: |
           ARGS=(
             "$RUNNER_TEMP/test-attachments"
@@ -118,9 +103,6 @@ jobs:
           )
           if [ "$EVENT_NAME" != "pull_request" ]; then
             ARGS+=(--no-coverage)
-          fi
-          if [ -n "$DIFF_FILTER" ] && [ "$DIFF_FILTER" != "FULL" ]; then
-            ARGS+=(--filter "$DIFF_FILTER")
           fi
           swift scripts/ci_run_tests_with_rerun.swift "${ARGS[@]}"
 
@@ -140,7 +122,6 @@ jobs:
         run: swift scripts/check_changed_coverage.swift "$(swift test --show-codecov-path)" "origin/$BASE_REF" --ignore Sources/BasaltEnvs/,Sources/BasaltSolver/,Sources/BasaltSolverMLX/,Sources/BasaltCLI/Solver
 
       - name: Concurrency & Flake Repetition Gate (ST-0024)
-        if: steps.diff-filter.outputs.filter != 'NONE'
         env:
           EVENT_NAME: ${{ github.event_name }}
         run: |
@@ -155,6 +136,93 @@ jobs:
         if: always() && steps.claim-gpu.outcome == 'success'
         env:
           AGENT_NAME: ci-${{ github.run_id }}
+        run: |
+          BUS="$HOME/Library/Application Support/basalt-agents/bin/bus"
+          [ -x "$BUS" ] || BUS="/private/tmp/basalt-agents/bus/bus"
+          if [ -x "$BUS" ]; then
+            "$BUS" gpu release || true
+          fi
+
+  diff-test:
+    name: Diff Tests
+    runs-on: [self-hosted, macOS, ARM64]
+    if: github.event_name == 'workflow_dispatch' && inputs.diff_base != '' && inputs.diff_base != 'FULL'
+    timeout-minutes: 90
+    env:
+      SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH: 6
+    steps:
+      - name: Claim GPU on agent bus
+        id: claim-gpu
+        env:
+          AGENT_NAME: ci-diff-${{ github.run_id }}
+          BUS_REF: ${{ github.ref_name }}
+        run: |
+          BUS="$HOME/Library/Application Support/basalt-agents/bin/bus"
+          [ -x "$BUS" ] || BUS="/private/tmp/basalt-agents/bus/bus"
+          if [ -x "$BUS" ]; then
+            while true; do
+              set +e
+              "$BUS" gpu claim "CI diff $BUS_REF (run ${GITHUB_RUN_ID})" --minutes 90 --ref "$BUS_REF"
+              RC=$?
+              set -e
+              if [ "$RC" -eq 0 ]; then
+                break
+              elif [ "$RC" -eq 2 ]; then
+                echo "GPU held by an agent — waiting 15s..."
+                sleep 15
+              else
+                echo "::error::Agent bus gpu claim failed with exit $RC"
+                exit "$RC"
+              fi
+            done
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: false
+          fetch-depth: 0
+
+      - name: Configure Swift toolchain
+        uses: ./.github/actions/xcode-toolchain
+
+      - name: Compute diff-aware test filter
+        id: diff-filter
+        env:
+          DIFF_BASE: ${{ inputs.diff_base }}
+        run: |
+          RESULT="$(swift scripts/diff_test_filter.swift --base "$DIFF_BASE")"
+          echo "filter=$RESULT" >> "$GITHUB_OUTPUT"
+          echo "Diff-aware test filter for base '$DIFF_BASE': $RESULT"
+
+      - name: Build tests
+        if: steps.diff-filter.outputs.filter != 'NONE'
+        run: swift build --build-tests -Xswiftc -warnings-as-errors
+
+      - name: MLX Metal kernels
+        if: steps.diff-filter.outputs.filter != 'NONE'
+        uses: ./.github/actions/mlx-metallib
+
+      - name: Run diff-filtered unit tests
+        if: steps.diff-filter.outputs.filter != 'NONE'
+        env:
+          DIFF_FILTER: ${{ steps.diff_filter.outputs.filter }}
+        run: |
+          ARGS=(
+            "$RUNNER_TEMP/test-attachments"
+            "$RUNNER_TEMP/xunit.xml"
+            --no-coverage
+            --skip '^BasaltTests\.(CheckersTests|ChessTests|ChessPuzzleTests|Chess960Tests|Draughts100Tests|EnvContractTests|EnvPrimitiveTests|RubikCubeTests|RubikCubeMultiTests|PhaseOneDataTests|TrajectoryPoolAndReplayTests|PhaseOneScheduleTests|PhaseOneMLXAndBankTests|PhaseOneAcceptanceTests|PhaseOneBankAcceptanceTests|SystemTwoExpertsAndRouterTests|ProtocolTreeAndMotivationTests|GumbelMuZeroTests|ExternalBenchmarkHarnessTests|TSv4ModelUpgradesTests|SearchRuntimeTests|RapidChessTests|OraclesAndSignificanceTests|PhaseTwoThreeAndActorTests|SolverExtendedMetricsTests|SolverCheckpointLoaderTests|FFNSplitBenchmarkTests|FFNSyncBenchmarkTests|GGUFKernelBenchmarkTests|LearnedLevelsKernelBenchmarkTests|NF4KernelBenchmarkTests|PipelineBudgetBenchmarkTests|PromptCacheDiskBenchmarkTests|QuestKernelBenchmarkTests|SidecarDecodeDropBenchmarkTests|SmallMKernelBenchmarkTests|SmallMQuantizedMatmulBenchmarkTests|SystemOneBudgetBenchmarkTests|VisionCopyBenchmarkTests|ZonedKVCacheBenchmarkTests)/'
+          )
+          if [ -n "$DIFF_FILTER" ] && [ "$DIFF_FILTER" != "FULL" ]; then
+            ARGS+=(--filter "$DIFF_FILTER")
+          fi
+          swift scripts/ci_run_tests_with_rerun.swift "${ARGS[@]}"
+
+      - name: Release GPU on agent bus
+        if: always() && steps.claim-gpu.outcome == 'success'
+        env:
+          AGENT_NAME: ci-diff-${{ github.run_id }}
         run: |
           BUS="$HOME/Library/Application Support/basalt-agents/bin/bus"
           [ -x "$BUS" ] || BUS="/private/tmp/basalt-agents/bus/bus"

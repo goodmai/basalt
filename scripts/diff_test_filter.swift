@@ -27,12 +27,12 @@ enum SwiftSymbolScanner {
         #"^(?:(?:public|internal|private|fileprivate|package|open)\s+)*(?:final\s+)?(struct|class|actor|enum|protocol)\s+([A-Za-z_][A-Za-z0-9_]*)"#
     )
     private static let suiteTypePattern = try! Regex(
-        #"^(?:(?:public|internal|private|fileprivate|package|open)\s+)*(?:final\s+)?(struct|class|actor)\s+([A-Za-z_][A-Za-z0-9_]*)"#
+        #"^(?:(?:public|internal|private|fileprivate|package|open)\s+)*(?:final\s+)?(struct|class|actor|extension)\s+([A-Za-z_][A-Za-z0-9_]*)"#
     )
 
     static func testSuites(in source: String) -> [String] {
         var found: [String] = []
-        var stack: [(name: String, openDepth: Int, hasSuite: Bool, hasTest: Bool)] = []
+        var stack: [(name: String, openDepth: Int, isExtension: Bool, hasSuite: Bool, hasTest: Bool)] = []
         var pendingSuite = false
         var suiteParenDepth = 0
         var braceDepth = 0
@@ -52,8 +52,8 @@ enum SwiftSymbolScanner {
             if trimmed.hasPrefix("@Test"), !stack.isEmpty {
                 stack[stack.count - 1].hasTest = true
             }
-            if let name = matchedTypeName(trimmed, pattern: suiteTypePattern) {
-                stack.append((name: name, openDepth: braceDepth, hasSuite: pendingSuite, hasTest: false))
+            if let (kind, name) = matchedKindAndName(trimmed, pattern: suiteTypePattern) {
+                stack.append((name: name, openDepth: braceDepth, isExtension: kind == "extension", hasSuite: pendingSuite, hasTest: false))
                 pendingSuite = false
             } else if !trimmed.isEmpty && !trimmed.hasPrefix("@") {
                 pendingSuite = false
@@ -61,7 +61,7 @@ enum SwiftSymbolScanner {
             braceDepth += braceDelta(trimmed)
             while let last = stack.last, braceDepth <= last.openDepth {
                 stack.removeLast()
-                if last.hasSuite || last.hasTest {
+                if last.hasSuite || last.hasTest || (last.isExtension && last.name.hasSuffix("Tests")) {
                     found.append(last.name)
                 }
             }
@@ -104,10 +104,15 @@ enum SwiftSymbolScanner {
         return tokens
     }
 
-    private static func matchedTypeName(_ line: String, pattern: Regex<AnyRegexOutput>) -> String? {
+    private static func matchedKindAndName(_ line: String, pattern: Regex<AnyRegexOutput>) -> (String, String)? {
         guard let match = line.prefixMatch(of: pattern),
+              let kind = match.output[1].substring,
               let capture = match.output[2].substring else { return nil }
-        return String(capture)
+        return (String(kind), String(capture))
+    }
+
+    private static func matchedTypeName(_ line: String, pattern: Regex<AnyRegexOutput>) -> String? {
+        matchedKindAndName(line, pattern: pattern)?.1
     }
 
     private static func braceDelta(_ line: String) -> Int {
@@ -144,23 +149,33 @@ enum DiffTestFilter {
         if sortedChanged.contains(where: isPackageManifest) {
             return .full(changedFiles: sortedChanged)
         }
-        let changedTests = sortedChanged.filter { $0.hasPrefix("Tests/") && $0.hasSuffix(".swift") }
-        let changedSources = sortedChanged.filter { $0.hasPrefix("Sources/") && $0.hasSuffix(".swift") }
-        if changedTests.isEmpty && changedSources.isEmpty {
+        if sortedChanged.allSatisfy(isDocsOnly) {
             return .none(changedFiles: sortedChanged)
         }
+        let nonDocs = sortedChanged.filter { !isDocsOnly($0) }
+        if nonDocs.contains(where: { !isSwiftInSourcesOrTests($0) }) {
+            return .full(changedFiles: sortedChanged)
+        }
+        let changedTests = nonDocs.filter { $0.hasPrefix("Tests/") }
+        let changedSources = nonDocs.filter { $0.hasPrefix("Sources/") }
         let index = testIndex ?? loadTestIndex(root: root)
         let byPath = Dictionary(uniqueKeysWithValues: index.map { ($0.relativePath, $0) })
         var matchedSuites: Set<String> = []
         for path in changedTests {
-            if let entry = byPath[path] {
-                matchedSuites.formUnion(entry.suites)
+            guard let entry = byPath[path], !entry.suites.isEmpty else {
+                return .full(changedFiles: sortedChanged)
             }
+            matchedSuites.formUnion(entry.suites)
         }
         for path in changedSources {
             let needles = sourceNeedles(root: root, relativePath: path)
+            var matchedForSource = false
             for entry in index where !entry.suites.isEmpty && !entry.tokens.isDisjoint(with: needles) {
                 matchedSuites.formUnion(entry.suites)
+                matchedForSource = true
+            }
+            if !matchedForSource {
+                return .full(changedFiles: sortedChanged)
             }
         }
         if matchedSuites.isEmpty {
@@ -197,6 +212,19 @@ enum DiffTestFilter {
         return entries.sorted { $0.relativePath < $1.relativePath }
     }
 
+    private static func isDocsOnly(_ path: String) -> Bool {
+        let lower = path.lowercased()
+        return lower.hasPrefix("docs/")
+            || lower.hasSuffix(".md")
+            || lower.hasPrefix(".github/issue_template/")
+            || path == "LICENSE"
+            || path == "NOTICE"
+    }
+
+    private static func isSwiftInSourcesOrTests(_ path: String) -> Bool {
+        path.hasSuffix(".swift") && (path.hasPrefix("Sources/") || path.hasPrefix("Tests/"))
+    }
+
     private static func isPackageManifest(_ path: String) -> Bool {
         path == "Package.swift" || path == "Package.resolved"
             || path.hasSuffix("/Package.swift") || path.hasSuffix("/Package.resolved")
@@ -214,16 +242,20 @@ enum DiffTestFilter {
     }
 }
 
+struct GitError: Error, CustomStringConvertible {
+    let description: String
+}
+
 enum GitChangedFiles {
-    static func collect(base: String, includeWorkingTree: Bool) -> [String] {
+    static func collect(base: String, includeWorkingTree: Bool) throws -> [String] {
         var files: Set<String> = []
-        if let diff = runGit(["-c", "core.quotePath=false", "diff", "--name-only", "\(base)...HEAD"]) {
-            for line in diff.split(whereSeparator: \.isNewline) {
-                let path = String(line).trimmingCharacters(in: .whitespaces)
-                if !path.isEmpty { files.insert(path) }
-            }
+        let diff = try runGit(["-c", "core.quotePath=false", "diff", "--name-only", "\(base)...HEAD"])
+        for line in diff.split(whereSeparator: \.isNewline) {
+            let path = String(line).trimmingCharacters(in: .whitespaces)
+            if !path.isEmpty { files.insert(path) }
         }
-        if includeWorkingTree, let status = runGit(["-c", "core.quotePath=false", "status", "--porcelain"]) {
+        if includeWorkingTree {
+            let status = try runGit(["-c", "core.quotePath=false", "status", "--porcelain"])
             for line in status.split(whereSeparator: \.isNewline) {
                 guard let path = parsePorcelainPath(String(line)) else { continue }
                 files.insert(path)
@@ -245,22 +277,23 @@ enum GitChangedFiles {
         return path.isEmpty ? nil : path
     }
 
-    private static func runGit(_ arguments: [String]) -> String? {
+    private static func runGit(_ arguments: [String]) throws -> String {
         let process = Process()
-        let pipe = Pipe()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         process.arguments = ["git"] + arguments
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0 else { return nil }
-            return String(decoding: data, as: UTF8.self)
-        } catch {
-            return nil
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+        try process.run()
+        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            let stderr = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            throw GitError(description: "git \(arguments.joined(separator: " ")) failed (\(process.terminationStatus)): \(stderr)")
         }
+        return String(decoding: data, as: UTF8.self)
     }
 }
 
@@ -311,8 +344,10 @@ enum SelfTest {
             try testPackageManifestFallback(root: root)
             try testMaxSuitesFallback(root: root)
             try testDocsOnlyReturnsNone(root: root)
+            try testScriptsAndMixedDiffFallbackToFull(root: root)
+            try testInvalidGitRefThrows()
             try testRegexEscaping()
-            print("diff_test_filter self-test passed (6/6).")
+            print("diff_test_filter self-test passed (8/8).")
             return 0
         } catch {
             fputs("diff_test_filter self-test FAILED: \(error)\n", stderr)
@@ -428,6 +463,50 @@ enum SelfTest {
         try require(result.mode == "none" && result.filter == "NONE", "expected NONE for docs only, got \(result)")
     }
 
+    private static func testScriptsAndMixedDiffFallbackToFull(root: URL) throws {
+        let scriptsResult = DiffTestFilter.compute(root: root, changedFiles: ["scripts/diff_test_filter.swift"], maxSuites: 40)
+        try require(scriptsResult.mode == "full", "expected FULL for scripts/*.swift, got \(scriptsResult)")
+
+        let fixture = root.appendingPathComponent("mixed")
+        try write(
+            "@Suite(\"A\")\nstruct AlphaTests {\n    @Test func a() {}\n}\n",
+            at: fixture.appendingPathComponent("Tests/BasaltTests/AlphaTests.swift")
+        )
+        try write(
+            "extension AlphaTests {\n    @Test func deployed() {}\n}\n",
+            at: fixture.appendingPathComponent("Tests/BasaltTests/AlphaTests+Deployment.swift")
+        )
+        let extResult = DiffTestFilter.compute(
+            root: fixture,
+            changedFiles: ["Tests/BasaltTests/AlphaTests.swift", "Tests/BasaltTests/AlphaTests+Deployment.swift"],
+            maxSuites: 40
+        )
+        try require(extResult.mode == "filter" && extResult.suites == ["AlphaTests"], "expected AlphaTests for extension diff, got \(extResult)")
+
+        let missingResult = DiffTestFilter.compute(
+            root: fixture,
+            changedFiles: ["Tests/BasaltTests/AlphaTests.swift", "Tests/BasaltTests/DeletedTests.swift"],
+            maxSuites: 40
+        )
+        try require(missingResult.mode == "full", "expected FULL for unresolved/deleted test file, got \(missingResult)")
+
+        let fixtureResult = DiffTestFilter.compute(
+            root: fixture,
+            changedFiles: ["Tests/BasaltTests/AlphaTests.swift", "Tests/BasaltTests/Fixtures/golden/out.json"],
+            maxSuites: 40
+        )
+        try require(fixtureResult.mode == "full", "expected FULL for mixed fixture file, got \(fixtureResult)")
+    }
+
+    private static func testInvalidGitRefThrows() throws {
+        do {
+            _ = try GitChangedFiles.collect(base: "refs/heads/does-not-exist-9f8e7d6c", includeWorkingTree: false)
+            throw NSError(domain: "SelfTest", code: 2, userInfo: [NSLocalizedDescriptionKey: "expected invalid ref to throw"])
+        } catch is GitError {
+            return
+        }
+    }
+
     private static func testRegexEscaping() throws {
         let result = FilterResult.filtered(suites: ["Outer.InnerTests", "A+BTests"], changedFiles: [])
         try require(result.filter == "A\\+BTests|Outer\\.InnerTests", "unexpected escaped filter: \(result.filter)")
@@ -442,7 +521,13 @@ if options.selfTest {
     exit(SelfTest.runAll())
 }
 let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-let changed = GitChangedFiles.collect(base: options.base, includeWorkingTree: options.workingTree)
+let changed: [String]
+do {
+    changed = try GitChangedFiles.collect(base: options.base, includeWorkingTree: options.workingTree)
+} catch {
+    fputs("diff_test_filter error: \(error)\n", stderr)
+    exit(1)
+}
 let result = DiffTestFilter.compute(root: root, changedFiles: changed, maxSuites: options.maxSuites)
 if options.json {
     let encoder = JSONEncoder()
