@@ -555,8 +555,9 @@ extension ProObservability1675HTTPTests {
                 await registry.waitForWatcher(principalID: digest)
                 await registry.revoke(digest)
             }
+            defer { revokeTask.cancel() }
             try await client.execute(uri: "/admin/api/pro/observability/stream", method: .get, headers: headers) { res in
-                #expect(res.status == .ok)
+                try #require(res.status == .ok)
                 #expect(res.headers[.contentType] == "text/event-stream")
                 #expect(res.headers[.cacheControl] == "no-store")
             }

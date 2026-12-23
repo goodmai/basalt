@@ -26,6 +26,7 @@ struct ServerLaunch: Sendable {
     var videoSynthesizer: (any VideoSynthesizer)? = nil
     var researchTools = false
     var toolFilter = MCPToolFilter.standard
+    var postizBaseURL: String? = nil
 }
 
 extension ServerLaunch {
@@ -241,16 +242,21 @@ extension ServeCommand {
             masterKeyDigest: masterDigest,
             principalRegistry: principalRegistry
         )
-        let corpus = LiveCorpusExecutionHost(
-            localRoot: FileManager.default.homeDirectoryForCurrentUser.appending(component: ".basalt/corpora")
-        )
+        let corpusRoot = FileManager.default.homeDirectoryForCurrentUser.appending(component: ".basalt/corpora")
+        let corpus = LiveCorpusExecutionHost(localRoot: corpusRoot)
+        let distillation = LiveDistillationRunHost(orchestrator: orchestrator, corporaRoot: corpusRoot)
+        let labs = LiveLabsCampaignHost(orchestrator: orchestrator, masterPrincipalID: masterDigest)
         var services = Wave21Services(
             proObservabilityHost: observability,
             auditHost: OfflineAuditExecutionHost(),
-            distillationHost: UnavailableDistillationRunHost(),
-            labsCampaignHost: UnavailableLabsCampaignHost(),
+            distillationHost: distillation,
+            labsCampaignHost: labs,
             corpusHost: corpus
         )
+        if let postizBaseURL = launch.postizBaseURL,
+           let config = try? PostizConfiguration(pinnedBaseURLString: postizBaseURL) {
+            services.postizClient = PostizClientActor(configuration: config)
+        }
         services.proPrincipalRegistry = principalRegistry
         return services
     }

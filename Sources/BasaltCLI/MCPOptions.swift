@@ -45,6 +45,12 @@ struct MCPOptions: ParsableArguments {
     )
     var allowImmediateMCPPublish = false
 
+    @Option(
+        name: .customLong("postiz-base-url"),
+        help: "Pinned Postiz Public API v1 base URL (defaults to BASALT_POSTIZ_BASE_URL or https://api.postiz.com/public/v1)"
+    )
+    var postizBaseURL: String?
+
     @Flag(
         name: .customLong("enable-media-adapter-tools"),
         help: "With --mcp, expose Vikado video editor and render adapter tools (default: off)"
@@ -57,6 +63,20 @@ struct MCPOptions: ParsableArguments {
         } catch {
             throw ValidationError(error.description)
         }
+        if let postizBaseURL {
+            do throws(PostizError) {
+                _ = try PostizEndpointPolicy.validatePinnedBaseURL(postizBaseURL)
+            } catch {
+                if case .invalidEndpoint(let reason) = error {
+                    throw ValidationError("Invalid --postiz-base-url: \(reason)")
+                }
+                throw ValidationError("Invalid --postiz-base-url: \(error.redactedCode)")
+            }
+        }
+    }
+
+    func resolvedPostizBaseURL(environment: BasaltEnvironment = .live) -> String? {
+        postizBaseURL ?? environment.postizBaseURL
     }
 
     func toolFilter() throws(MCPToolFilter.InvalidSelectorError) -> MCPToolFilter {

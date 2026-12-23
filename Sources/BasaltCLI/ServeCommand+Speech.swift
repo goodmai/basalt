@@ -142,7 +142,7 @@ extension ServeCommand {
             pipeline: stages, pipelines: host?.registry, compose: host.map(\.control),
             statsInterval: stats ? min(max(1, statsInterval), 86_400) : nil, canaryInterval: canaryMinutes.map { .seconds($0 * 60) },
             announceReady: network.announceReady, speechSynthesizer: activeSpeech, duplexSpeech: activeDuplex, imageSynthesizer: activeImage,
-            videoSynthesizer: activeVideo, researchTools: researchTools, toolFilter: try mcpOptions.toolFilter()
+            videoSynthesizer: activeVideo, researchTools: researchTools, toolFilter: try mcpOptions.toolFilter(), postizBaseURL: mcpOptions.resolvedPostizBaseURL()
         )
         duplexTransferred = true
         try await Self.runServers(launch, orchestrator: boot.orchestrator)

@@ -3,17 +3,6 @@ import BasaltServer
 import Foundation
 
 actor LiveProObservabilityHost: ProObservabilityHost {
-    private struct ModelObservationIdentity: Equatable {
-        let modelID: String
-        let modelPath: String
-        let modelEpoch: Int
-        let modelInfo: String
-        let loaded: Bool
-        let adapterNames: [String]
-        let dkeOverlayNames: [String]
-        let activeDeltas: [OverlayInfo]
-    }
-
     private let orchestrator: any ModelOrchestrating
     private let principalRegistry: ProPrincipalRegistry?
     private let researchTools: Bool
@@ -21,8 +10,8 @@ actor LiveProObservabilityHost: ProObservabilityHost {
     private let intervalMs: Int
     private let clockMs: @Sendable () -> Int64
     private let pollWait: (@Sendable () async -> Bool)?
-    private var lastObservedIdentity: ModelObservationIdentity?
-    private var modelGeneration: UInt64 = 0
+    private let surgeryBackend: LiveProSurgeryBackend
+    private let surgeryOwner: ProSurgeryOwnerActor
 
     init(
         orchestrator: any ModelOrchestrating,
@@ -32,6 +21,7 @@ actor LiveProObservabilityHost: ProObservabilityHost {
         intervalMs: Int = 1000,
         pollWait: (@Sendable () async -> Bool)? = nil
     ) {
+        let backend = LiveProSurgeryBackend(orchestrator: orchestrator, researchTools: researchTools)
         self.orchestrator = orchestrator
         self.principalRegistry = principalRegistry
         self.researchTools = researchTools
@@ -39,12 +29,13 @@ actor LiveProObservabilityHost: ProObservabilityHost {
         self.intervalMs = max(100, intervalMs)
         self.clockMs = { Int64(Date().timeIntervalSince1970 * 1000.0) }
         self.pollWait = pollWait
+        self.surgeryBackend = backend
+        self.surgeryOwner = ProSurgeryOwnerActor(backend: backend)
     }
 
     func snapshot(sessionID: String) async throws(ProSurgeryError) -> ProObservabilitySnapshot {
-        guard let coherent = await readCoherentModelState() else {
-            throw .generationMismatch(expected: modelGeneration, actual: modelGeneration &+ 1)
-        }
+        let coherent = try await readCoherentModelState()
+        let live = coherent.live
         let now = clockMs()
         let intervalID = UInt64(max(0, now / Int64(intervalMs)))
         let identity = ProObservabilityIdentity(
@@ -54,26 +45,22 @@ actor LiveProObservabilityHost: ProObservabilityHost {
             intervalMs: intervalMs,
             timestampMs: now
         )
-        let displayModelID = Self.sanitizeDisplayModelID(
-            modelID: coherent.identity.modelID,
-            modelPath: coherent.identity.modelPath
-        )
         let modelState = ProObservabilityModelState(
-            modelID: displayModelID,
-            modelLoaded: coherent.identity.loaded,
-            modelGeneration: coherent.generation,
-            baseWeightRevision: "",
-            currentOverlayID: nil,
-            activeOverlays: []
+            modelID: live.modelID,
+            modelLoaded: live.modelLoaded,
+            modelGeneration: live.modelGeneration,
+            baseWeightRevision: live.baseWeightRevision,
+            currentOverlayID: live.currentOverlayID,
+            activeOverlays: live.activeOverlays
         )
-        let counters = Self.buildCounters(telemetry: coherent.telemetry, modelLoaded: coherent.identity.loaded)
+        let counters = Self.buildCounters(telemetry: coherent.telemetry, modelLoaded: live.modelLoaded)
         let ribbon = TokenRoutingRibbonFeed(
             principalID: masterPrincipalID,
             header: RibbonFeedHeader(
                 sessionID: sessionID,
                 intervalID: intervalID,
-                modelID: displayModelID,
-                modelGeneration: coherent.generation,
+                modelID: live.modelID,
+                modelGeneration: live.modelGeneration,
                 intervalMs: intervalMs
             ),
             availability: RibbonFeedAvailability(
@@ -85,7 +72,7 @@ actor LiveProObservabilityHost: ProObservabilityHost {
         let capabilities = ProObservabilityCapabilities(
             redactedCLIMirror: "basalt xray inspect --model <redacted>",
             researchToolsEnabled: researchTools,
-            surgeryAvailable: false
+            surgeryAvailable: researchTools
         )
         return ProObservabilitySnapshot(
             identity: identity,
@@ -147,25 +134,35 @@ actor LiveProObservabilityHost: ProObservabilityHost {
     }
 
     func planSurgery(_ request: SurgeryPlanRequest) async throws(ProSurgeryError) -> SurgeryPlanToken {
-        throw .hostUnavailable
+        guard researchTools else { throw .researchToolsDisabled(tool: request.kind.mcpToolName) }
+        return try await surgeryOwner.createPlan(request)
     }
 
-    func plannedToolName(planID: String, sessionID: String) async -> String? { nil }
+    func plannedToolName(planID: String, sessionID: String) async -> String? {
+        guard researchTools else { return nil }
+        return await surgeryOwner.plannedToolName(planID: planID, sessionID: sessionID)
+    }
 
     func applySurgery(_ request: SurgeryApplyRequest) async throws(ProSurgeryError) -> SurgeryReconciledStatus {
-        throw .hostUnavailable
+        guard researchTools else {
+            throw .researchToolsDisabled(tool: SurgeryOperationKind.weightsDelta.mcpToolName)
+        }
+        return try await surgeryOwner.applyPlan(request)
     }
 
     func gateSurgery(_ request: SurgeryGateRequest) async throws(ProSurgeryError) -> SurgeryReconciledStatus {
-        throw .hostUnavailable
+        guard researchTools else { throw .researchToolsDisabled(tool: "gate_check") }
+        return try await surgeryOwner.runGate(request)
     }
 
     func undoSurgery(_ request: SurgeryUndoRequest) async throws(ProSurgeryError) -> SurgeryReconciledStatus {
-        throw .hostUnavailable
+        guard researchTools else { throw .researchToolsDisabled(tool: "overlay_undo") }
+        return try await surgeryOwner.undo(request)
     }
 
     func surgeryStatus(planID: String, sessionID: String) async throws(ProSurgeryError) -> SurgeryReconciledStatus {
-        throw .hostUnavailable
+        guard researchTools else { throw .researchToolsDisabled(tool: "overlays_list") }
+        return try await surgeryOwner.status(planID: planID, sessionID: sessionID)
     }
 }
 
@@ -202,50 +199,26 @@ extension LiveProObservabilityHost {
         return last
     }
 
-    private func captureModelIdentity(activeDeltas: [OverlayInfo]) async -> ModelObservationIdentity {
-        let modelID = await orchestrator.currentModelId
-        let modelPath = await orchestrator.modelPath
-        let modelEpoch = await orchestrator.modelEpoch
-        let modelInfo = await orchestrator.modelInfo
-        let loaded = await orchestrator.isLoaded
-        let adapters = await orchestrator.adapterNames
-        let overlays = await orchestrator.dkeOverlayNames
-        return ModelObservationIdentity(
-            modelID: modelID,
-            modelPath: modelPath,
-            modelEpoch: modelEpoch,
-            modelInfo: modelInfo,
-            loaded: loaded,
-            adapterNames: adapters,
-            dkeOverlayNames: overlays,
-            activeDeltas: activeDeltas
-        )
-    }
-
-    private func readCoherentModelState() async -> (identity: ModelObservationIdentity, telemetry: ServerTelemetrySnapshot, generation: UInt64)? {
+    private func readCoherentModelState() async throws(ProSurgeryError) -> (
+        live: ProObservabilityEngineState,
+        telemetry: ServerTelemetrySnapshot
+    ) {
+        var lastBefore: UInt64 = 0
+        var lastAfter: UInt64 = 0
         for _ in 0 ..< 3 {
-            let before = await captureModelIdentity(activeDeltas: [])
+            let before = try await surgeryBackend.liveEngineState()
             let telemetry = await orchestrator.telemetrySnapshot()
-            let after = await captureModelIdentity(activeDeltas: [])
-            if before == after {
-                let observed = ModelObservationIdentity(
-                    modelID: after.modelID,
-                    modelPath: after.modelPath,
-                    modelEpoch: after.modelEpoch,
-                    modelInfo: after.modelInfo,
-                    loaded: after.loaded,
-                    adapterNames: after.adapterNames,
-                    dkeOverlayNames: after.dkeOverlayNames,
-                    activeDeltas: telemetry.activeDeltas ?? []
-                )
-                if lastObservedIdentity != observed {
-                    lastObservedIdentity = observed
-                    modelGeneration &+= 1
-                }
-                return (observed, telemetry, modelGeneration)
+            let after = try await surgeryBackend.liveEngineState()
+            if before.modelGeneration == after.modelGeneration
+                && before.modelID == after.modelID
+                && before.modelLoaded == after.modelLoaded
+                && before.baseWeightRevision == after.baseWeightRevision {
+                return (after, telemetry)
             }
+            lastBefore = before.modelGeneration
+            lastAfter = after.modelGeneration
         }
-        return nil
+        throw .generationMismatch(expected: lastBefore, actual: lastAfter)
     }
 
     private func runPollLoop(

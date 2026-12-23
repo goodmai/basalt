@@ -56,6 +56,7 @@ public protocol ModelOrchestrating: Actor {
     ) async throws(BasaltError) -> (request: GenerationRequest, images: Int)
     @concurrent nonisolated func ocr(_ request: OCRRequest) async throws(BasaltError) -> OCRResult
     func transcribe(_ request: TranscriptionRequest) async throws(BasaltError) -> Transcription
+    var supportsResearchTools: Bool { get async }
     func research<T: Sendable>(
         _ body: @Sendable (any ModelResearch) async throws(BasaltError) -> T
     ) async throws(BasaltError) -> T
@@ -79,6 +80,7 @@ public protocol ModelOrchestrating: Actor {
 }
 
 extension ModelOrchestrating {
+    public var supportsResearchTools: Bool { false }
     public var modelEpoch: Int { 0 }
 
     public var ropeStatus: ModelRoPEStatus {

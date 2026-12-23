@@ -1,6 +1,8 @@
 import Foundation
 
 extension ModelOrchestratorActor {
+    public var supportsResearchTools: Bool { engine is any ModelResearch }
+
     public func research<T: Sendable>(
         _ body: @Sendable (any ModelResearch) async throws(BasaltError) -> T
     ) async throws(BasaltError) -> T {

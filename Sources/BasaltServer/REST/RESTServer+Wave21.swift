@@ -100,7 +100,8 @@ extension RESTServer {
     }
 
     private static func defaultPostizClient() -> PostizClientActor? {
-        guard let config = try? PostizConfiguration() else { return nil }
+        let baseURL = BasaltEnvironment.live.postizBaseURL ?? PostizEndpointPolicy.cloudDefaultURL.absoluteString
+        guard let config = try? PostizConfiguration(pinnedBaseURLString: baseURL) else { return nil }
         return PostizClientActor(configuration: config)
     }
 
