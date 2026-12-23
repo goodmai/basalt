@@ -138,6 +138,7 @@ enum LiveLabsModelArenaEvaluator {
         init(
             limits: LabsArenaLimits,
             positionCount: Int,
+            seriesDeadline hostDeadline: ContinuousClock.Instant,
             now: @escaping @Sendable () -> ContinuousClock.Instant,
             sleepUntil: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void
         ) {
@@ -146,7 +147,7 @@ enum LiveLabsModelArenaEvaluator {
             let cappedPositions = min(max(positionCount, 1), maxPositions)
             let seriesLimitMs = min(max(clampedMoveMs * cappedPlies * cappedPositions, clampedMoveMs), maxSeriesTimeMs)
             self.moveLimit = .milliseconds(clampedMoveMs)
-            self.seriesDeadline = now() + .milliseconds(seriesLimitMs)
+            self.seriesDeadline = min(now() + .milliseconds(seriesLimitMs), hostDeadline)
             self.now = now
             self.sleepUntil = sleepUntil
         }
@@ -197,10 +198,11 @@ enum LiveLabsModelArenaEvaluator {
             try await ContinuousClock().sleep(until: deadline)
         }
     ) -> LiveLabsCampaignHost.ArenaModelEvaluator {
-        { request, _, _ throws(LabsCampaignError) in
+        { request, _, _, seriesDeadline throws(LabsCampaignError) in
             let budget = Budget(
                 limits: request.limits,
                 positionCount: request.positionIDs.count,
+                seriesDeadline: seriesDeadline,
                 now: arenaNow,
                 sleepUntil: sleepUntil
             )
@@ -221,7 +223,7 @@ enum LiveLabsModelArenaEvaluator {
                 let ctx = MoveStepContext(
                     positionID: positionID,
                     baseline: baseline,
-                    candidateSide: index.isMultiple(of: 2) ? .first : .second,
+                    candidateSide: (request.limits.maxPlies == 1 || index.isMultiple(of: 2)) ? .first : .second,
                     budget: budget
                 )
                 outcomes.append(try await playPosition(request: request, context: ctx, orchestrator: orchestrator))

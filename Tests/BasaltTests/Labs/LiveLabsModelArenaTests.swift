@@ -470,4 +470,65 @@ extension LiveLabsModelArenaTests {
         #expect(pA != pB)
         #expect(pA.contains("P@a2") && pB.contains("Q@h3"))
     }
+
+    @Test("H1 & M1 residuals: host series deadline survives preflight delay and maxPlies=1 calls candidate for every position")
+    func hostDeadlineSurvivesPreflightAndOnePlyCallsAllPositions() async throws {
+        let base = ContinuousClock.now
+        let calls = Mutex<Int>(0)
+        let capturedDeadline = Mutex<ContinuousClock.Instant?>(nil)
+        let preflightClock: @Sendable () -> ContinuousClock.Instant = {
+            let n = calls.withLock { s -> Int in s += 1; return s }
+            return n == 1 ? base : base + .milliseconds(200)
+        }
+        let orch = ScriptedMoveOrchestrator()
+        let firstNim = try #require(LabsBoardSession(sessionID: "n1", kind: .nim).legalMoves().first?.notation)
+        await orch.configure(loaded: true, replies: [firstNim])
+        let timerGate = ArenaSignalGate()
+        let host = LiveLabsCampaignHost(
+            orchestrator: orch,
+            masterPrincipalID: "principal-a",
+            arenaNow: preflightClock,
+            modelArenaEvaluator: LiveLabsModelArenaEvaluator.make(
+                orchestrator: orch,
+                arenaNow: preflightClock,
+                sleepUntil: { deadline in
+                    capturedDeadline.withLock { $0 = deadline }
+                    try await withTaskCancellationHandler {
+                        try await timerGate.waitForCancel()
+                    } onCancel: {
+                        Task { await timerGate.cancelWaiter() }
+                    }
+                }
+            )
+        )
+        let onePlyReq = LabsArenaRunRequest(
+            campaignID: .loraDoraBTX,
+            boardKind: .nim,
+            candidateModelID: "org/arena-model",
+            baselineModelID: "first-legal",
+            positionIDs: ["p1"],
+            limits: LabsArenaLimits(maxPlies: 1, moveTimeMs: 250)
+        )
+        _ = try await host.runLocalArena(request: onePlyReq, principalID: "principal-a")
+        let seenDeadline = try #require(capturedDeadline.withLock { $0 })
+        #expect(seenDeadline == base + .milliseconds(250))
+
+        let twoPosOrch = ScriptedMoveOrchestrator()
+        await twoPosOrch.configure(loaded: true, replies: [firstNim, firstNim])
+        let twoPosHost = LiveLabsCampaignHost(
+            orchestrator: twoPosOrch,
+            masterPrincipalID: "principal-a",
+            modelArenaEvaluator: LiveLabsModelArenaEvaluator.make(orchestrator: twoPosOrch)
+        )
+        let twoPosReq = LabsArenaRunRequest(
+            campaignID: .loraDoraBTX,
+            boardKind: .nim,
+            candidateModelID: "org/arena-model",
+            baselineModelID: "first-legal",
+            positionIDs: ["p1", "p2"],
+            limits: LabsArenaLimits(maxPlies: 1, moveTimeMs: 500)
+        )
+        _ = try await twoPosHost.runLocalArena(request: twoPosReq, principalID: "principal-a")
+        #expect(await twoPosOrch.seenPrompts.count == 2)
+    }
 }
