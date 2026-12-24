@@ -121,6 +121,10 @@ struct TFQ6PipelineTests {
         #expect(TFQ6NativeLoader.resolveModulePath("model.layers.0.mlp.gate_proj", in: vlmMap) == "language_model.model.layers.0.mlp.gate_proj")
         #expect(TFQ6NativeLoader.resolveModulePath("language_model.model.layers.0.mlp.gate_proj", in: llmMap) == "model.layers.0.mlp.gate_proj")
         #expect(TFQ6NativeLoader.resolveModulePath("vision_tower.patch_embed.proj", in: llmMap) == nil)
+        #expect(!UniversalModelConverter.isTFQ6EligibleLinear(base: "vision_tower.pos_embed", tensor: MLXArray.zeros([2304, 1024])))
+        #expect(!UniversalModelConverter.isTFQ6EligibleLinear(base: "vision_tower.blocks.0.attn.qkv", tensor: MLXArray.zeros([3072, 1024])))
+        #expect(!UniversalModelConverter.isTFQ6EligibleLinear(base: "model.word_embeddings", tensor: MLXArray.zeros([1024, 1024])))
+        #expect(UniversalModelConverter.isTFQ6ResidualEmbedding(base: "model.word_embeddings", tensor: MLXArray.zeros([1024, 1024]), key: "model.word_embeddings.weight"))
     }
 
     private func makeTinyQwen3Directory(at dir: URL) throws {

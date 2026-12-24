@@ -122,12 +122,17 @@ extension UniversalModelConverter {
 
     static func isTFQ6ResidualEmbedding(base: String, tensor: MLXArray, key: String) -> Bool {
         guard key.hasSuffix(".weight"), tensor.ndim == 2 else { return false }
-        return base.contains("embed_tokens") || base.contains("lm_head") || base.contains("ngram_embedding")
+        return base.contains("embed_tokens") || base.contains("word_embeddings") || base.contains("lm_head") || base.contains("ngram_embedding")
     }
 
     static func isTFQ6EligibleLinear(base: String, tensor: MLXArray) -> Bool {
         guard tensor.ndim == 2 || tensor.ndim == 3 else { return false }
-        let blocked = ["norm", "gate.weight", "conv1d", "in_proj_a", "in_proj_b", "hyper_connection", "block_inject", "shared_expert_gate", "embed_tokens", "lm_head", "ngram_embedding"]
+        let blocked = [
+            "norm", "gate.weight", "conv1d", "in_proj_a", "in_proj_b", "hyper_connection",
+            "block_inject", "shared_expert_gate", "embed_tokens", "word_embeddings",
+            "token_embedding", "pos_embed", "position_embedding", "lm_head", "ngram_embedding",
+            "vision_tower", "vision_model", "visual.", "mm_projector",
+        ]
         if blocked.contains(where: { base.contains($0) }) || base.hasSuffix(".mlp.gate") { return false }
         return tensor.dim(-1) >= 128 && tensor.dim(-2) >= 128
     }

@@ -18,21 +18,23 @@ extension TFQ6NativeLoader {
                         moeBuckets["\(prefix).\(projName)", default: [:]][expertIdx] = (parsed, metaIdx)
                     } else if meta.name.hasPrefix("shared.") {
                         let proj = String(meta.name.dropFirst("shared.".count))
-                        if let resolved = resolveModulePath("model.layers.\(layerNum).mlp.shared_expert.\(proj)", in: named) {
-                            linearMap[resolved] = buildLinear(from: parsed, metaIndex: metaIdx, bias: (named[resolved] as? Linear)?.bias)
+                        if let resolved = resolveModulePath("model.layers.\(layerNum).mlp.shared_expert.\(proj)", in: named),
+                           let existing = named[resolved] as? Linear {
+                            linearMap[resolved] = buildLinear(from: parsed, metaIndex: metaIdx, bias: existing.bias)
                         }
                     }
                 }
             } else {
                 for metaIdx in 0 ..< parsed.metas.count {
-                    guard let resolved = resolveModulePath(parsed.metas[metaIdx].name, in: named) else { continue }
-                    linearMap[resolved] = buildLinear(from: parsed, metaIndex: metaIdx, bias: (named[resolved] as? Linear)?.bias)
+                    guard let resolved = resolveModulePath(parsed.metas[metaIdx].name, in: named),
+                          let existing = named[resolved] as? Linear else { continue }
+                    linearMap[resolved] = buildLinear(from: parsed, metaIndex: metaIdx, bias: existing.bias)
                 }
             }
         }
         var updates = [(String, Module)]()
         for (path, mod) in linearMap { updates.append((path, mod)) }
-        for (path, experts) in moeBuckets {
+        for (path, experts) in moeBuckets where named[path] is SwitchLinear {
             if let sw = try buildSwitchLinear(from: experts) { updates.append((path, sw)) }
         }
         if !updates.isEmpty { model.update(modules: ModuleChildren.unflattened(updates)) }
