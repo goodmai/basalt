@@ -265,7 +265,7 @@ enum FusedMoEReLU2MSL {
         const bool active = row < N;
         const int numGroups = K / G;
         const int sub32 = G >> 5;
-        threadgroup float tg_x[4096];
+        threadgroup float tg_x[4224];
         float outAcc = 0.0f;
         for (int t = 0; t < TOPK; ++t) {
             const ulong bt = ulong(batch) * ulong(TOPK) + ulong(t);
@@ -290,8 +290,8 @@ enum FusedMoEReLU2MSL {
                         }
                         fmr_wht64(v0, v1, lane, r0, r1);
                     }
-                    tg_x[c0] = r0;
-                    tg_x[c1] = r1;
+                    tg_x[c0 + (c0 >> 5)] = r0;
+                    tg_x[c1 + (c1 >> 5)] = r1;
                 }
             } else {
                 const int blks = K >> 5;
@@ -303,7 +303,7 @@ enum FusedMoEReLU2MSL {
                         if (HAS_PRE) { v0 *= fmr_load_f(pre_scale, preBase + ulong(c0)); }
                         r0 = (HAD_B == 32) ? fmr_wht32(v0, lane) : v0;
                     }
-                    tg_x[c0] = r0;
+                    tg_x[c0 + (c0 >> 5)] = r0;
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -319,7 +319,7 @@ enum FusedMoEReLU2MSL {
                     for (int sb = 0; sb < sub32; ++sb) {
                         const int colBase = kBase + sb * 32;
                         const ulong wBase = wRow + ulong((colBase >> 5) * BITS);
-                        dq += fmr_dot32_tg<BITS>(w, wBase, tg_x + colBase, xsum);
+                        dq += fmr_dot32_tg<BITS>(w, wBase, tg_x + colBase + (colBase >> 5), xsum);
                     }
                     const float sc = fmr_load_f(scales, sRow + ulong(g));
                     const float qb = fmr_load_f(qbiases, sRow + ulong(g));
@@ -329,7 +329,7 @@ enum FusedMoEReLU2MSL {
                 if (sub == 0) {
                     if (HAS_BIAS) { dotVal += fmr_load_f(bias, rIdx); }
                     const float rw = fmr_load_f(router_w, bt);
-                    if (isfinite(rw) && isfinite(dotVal)) {
+                    if (((as_type<uint>(rw) & 0x7F800000u) != 0x7F800000u) && ((as_type<uint>(dotVal) & 0x7F800000u) != 0x7F800000u)) {
                         outAcc = fma(dotVal, rw, outAcc);
                     }
                 }

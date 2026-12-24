@@ -91,23 +91,37 @@ actor LiveProObservabilityHost: ProObservabilityHost {
         )
     }
 
+    func authoritativeModelState() async -> (modelID: String, generation: UInt64, loaded: Bool)? {
+        guard let coherent = try? await readCoherentModelState() else { return nil }
+        return (coherent.live.modelID, coherent.live.modelGeneration, coherent.live.modelLoaded)
+    }
+
     func subscribe(sessionID: String) async throws(ProSurgeryError) -> ProObservabilitySubscription {
-        let initial = try await snapshot(sessionID: sessionID)
         let observerID = UUID()
         let (stream, continuation) = AsyncStream<ProObservabilityStreamEvent>.makeStream(
             bufferingPolicy: .bufferingNewest(8)
         )
-        continuation.yield(.snapshot(initial))
         let registry = principalRegistry
         let principalID = masterPrincipalID
+        let initialRevocationSub: (id: UUID, stream: AsyncStream<Void>)? = if let registry {
+            await registry.subscribeRevocation(principalID: principalID)
+        } else {
+            nil
+        }
+        let initial = try await initialSnapshotOrUnsubscribe(
+            sessionID: sessionID,
+            registry: registry,
+            principalID: principalID,
+            revocationSub: initialRevocationSub
+        )
+        continuation.yield(.snapshot(initial))
         let delayMs = intervalMs
         let waiter = pollWait
         let streamTask = Task {
             defer { continuation.finish() }
             await withTaskGroup(of: Void.self) { group in
-                if let reg = registry {
+                if let reg = registry, let sub = initialRevocationSub {
                     group.addTask {
-                        let sub = await reg.subscribeRevocation(principalID: principalID)
                         defer {
                             await withTaskCancellationShield {
                                 await reg.unsubscribeRevocation(principalID: principalID, id: sub.id)
@@ -220,12 +234,13 @@ private enum LiveRoutingFeedBuilder {
         guard !valid.isEmpty else { return nil }
         let cap = TokenRoutingRibbonFeed.maxSamples
         let dropped = max(0, valid.count - cap)
-        let kept = valid.suffix(cap).map { trace in
-            RedactedRoutingSample(
+        let kept = valid.suffix(cap).map { trace -> RedactedRoutingSample in
+            let finiteAffinities = Array(trace.affinities.filter(\.isFinite).prefix(TokenRoutingRibbonFeed.maxExpertsPerSample))
+            return RedactedRoutingSample(
                 scope: scope,
                 location: RoutingSampleLocation(step: trace.tokenIndex, layer: trace.layer),
                 activeExpertIDs: [trace.primaryExpert],
-                expertLoadBuckets: trace.affinities.isEmpty ? nil : trace.affinities,
+                expertLoadBuckets: finiteAffinities.isEmpty ? nil : finiteAffinities,
                 counterAvailability: ["expert_routing": true]
             )
         }
@@ -243,10 +258,10 @@ private enum LiveRoutingFeedBuilder {
             let denom = Double(layer.routed)
             out.append(RedactedRoutingSample(
                 scope: scope,
-                location: RoutingSampleLocation(step: layer.routed, layer: layer.layer),
+                location: RoutingSampleLocation(step: 0, layer: layer.layer),
                 activeExpertIDs: top.map(\.expert),
                 expertLoadBuckets: top.map { Double($0.count) / denom },
-                counterAvailability: ["expert_routing": true]
+                counterAvailability: ["expert_routing": true, "aggregate_layer_counts": true]
             ))
         }
         let cap = TokenRoutingRibbonFeed.maxSamples
@@ -279,6 +294,24 @@ private enum LiveRoutingFeedBuilder {
 }
 
 extension LiveProObservabilityHost {
+    func initialSnapshotOrUnsubscribe(
+        sessionID: String,
+        registry: ProPrincipalRegistry?,
+        principalID: String,
+        revocationSub: (id: UUID, stream: AsyncStream<Void>)?
+    ) async throws(ProSurgeryError) -> ProObservabilitySnapshot {
+        do {
+            return try await snapshot(sessionID: sessionID)
+        } catch {
+            if let reg = registry, let sub = revocationSub {
+                await withTaskCancellationShield {
+                    await reg.unsubscribeRevocation(principalID: principalID, id: sub.id)
+                }
+            }
+            throw error
+        }
+    }
+
     static func sanitizeDisplayModelID(modelID: String, modelPath: String) -> String {
         let trimmedID = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedID.isEmpty {
@@ -324,7 +357,9 @@ extension LiveProObservabilityHost {
             if before.modelGeneration == after.modelGeneration
                 && before.modelID == after.modelID
                 && before.modelLoaded == after.modelLoaded
-                && before.baseWeightRevision == after.baseWeightRevision {
+                && before.baseWeightRevision == after.baseWeightRevision
+                && before.currentOverlayID == after.currentOverlayID
+                && before.activeOverlays == after.activeOverlays {
                 return (after, telemetry)
             }
             lastBefore = before.modelGeneration

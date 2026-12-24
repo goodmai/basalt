@@ -21,7 +21,6 @@ public final class PHOTONModel: Module, LLMModel, KVCacheDimensionProvider {
     @ModuleInfo(key: "looped_trunk") public var loopedTrunk: LoopedPHOTONExecutor?
     public package(set) var lastLoopTelemetry: PHOTONLoopRunTelemetry?
     @ModuleInfo(key: "engram_bridge") public var engramBridge: PHOTONQwen4BridgeAdapter?
-    package var engramCacheRegistry: PHOTONEngramCacheRegistry?
     package var decodeBoostRuntime: PHOTONDecodeBoostRuntime?
 
     private var embedScale: Float {
@@ -65,9 +64,7 @@ public final class PHOTONModel: Module, LLMModel, KVCacheDimensionProvider {
             self._lmHead.wrappedValue = nil
         }
         self._loopedTrunk.wrappedValue = Self.makeLoopedTrunk(config)
-        let engramSetup = Self.makeEngramComponents(for: config)
-        self._engramBridge.wrappedValue = engramSetup.bridge
-        self.engramCacheRegistry = engramSetup.registry
+        self._engramBridge.wrappedValue = Self.makeEngramBridge(for: config)
         super.init()
     }
 
@@ -155,8 +152,9 @@ public final class PHOTONModel: Module, LLMModel, KVCacheDimensionProvider {
         {
             return forwardParallelUncached(batchTokens)
         }
+        let isTransient = !(cache.map { $0.count == configuration.levels && $0 is [PHOTONLevelCache] } ?? false)
         let levelCaches = resolveLevelCaches(cache)
-        defer { if cache == nil { releaseTransientEngramCache(for: levelCaches[0]) } }
+        defer { if isTransient { levelCaches[0].engramStepCache?.reset() } }
         return forwardStreaming(batchTokens, caches: levelCaches, mode: mode)
     }
 
@@ -201,6 +199,7 @@ extension PHOTONModel {
         let levelCaches = resolveLevelCaches(cache)
         let prefillMode: PHOTONDecodingMode = levelCaches.first?.encoderReleased == true ? .recGen : .hierGen
         if engramBridge == nil,
+           loopedTrunk == nil,
            levelCaches[0].offset == 0,
            prefillMode == .hierGen,
            total > compressionRatio

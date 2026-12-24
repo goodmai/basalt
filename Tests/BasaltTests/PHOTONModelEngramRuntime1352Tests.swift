@@ -94,14 +94,10 @@ private enum PHOTONModelEngramRuntimeSupport {
 struct PHOTONModelEngramRuntime1352Tests {
     @Test("PHOTONModel keeps zero Engram overhead and identical outputs when engramSpec is nil")
     func nilEngramSpecLeavesBaselineUnchanged() throws {
-        let baseline = try withRandomState(MLXRandom.RandomState(seed: 1352)) {
-            let model = try #require(try TinyModel.make(.photon) as? PHOTONModel)
-            eval(model)
-            return model
-        }
-        let configured = try PHOTONModelEngramRuntimeSupport.makeModel(withEngram: false, seed: 1352)
+        let baseline = try #require(try TinyModel.make(.photon) as? PHOTONModel)
+        eval(baseline)
+        let configured = try PHOTONModelEngramRuntimeSupport.makeModel(withEngram: false, seed: 1229)
         #expect(configured.engramBridge == nil)
-        #expect(configured.engramCacheRegistry == nil)
         #expect(!configured.parameters().flattened().contains(where: { $0.0.hasPrefix("engram_bridge.") }))
         let tokens = PHOTONModelEngramRuntimeSupport.makeTokens(length: 8)
         let refLogits = baseline(tokens, cache: nil)
@@ -178,6 +174,13 @@ struct PHOTONModelEngramRuntime1352Tests {
         #expect(cache.trimPHOTONCaches(toTokenOffset: 0))
         let secondPass = modelWithEngram(tokens, cache: cache)
         #expect(PHOTONModelEngramRuntimeSupport.maxAbsDiff(firstPass, secondPass) == 0)
+
+        let prefixCache = try modelWithEngram.newCache(parameters: nil)
+        _ = modelWithEngram(tokens[0..., ..<3], cache: prefixCache)
+        let forkedCache = prefixCache.map { $0.copy() }
+        let origTail = modelWithEngram(tokens[0..., 3...], cache: prefixCache)
+        let forkedTail = modelWithEngram(tokens[0..., 3...], cache: forkedCache)
+        #expect(PHOTONModelEngramRuntimeSupport.maxAbsDiff(origTail, forkedTail) == 0)
     }
 
     @Test("recGen prepare bypasses vectorized Engram-unaware prefill and matches streaming logits")

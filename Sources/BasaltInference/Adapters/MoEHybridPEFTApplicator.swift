@@ -136,12 +136,16 @@ enum SwitchSpectralMath: Sendable {
     }
 
     static func applyDoRAScale(out: MLXArray, context ctx: DoRASwitchContext) -> MLXArray {
-        let adapted = ctx.baseWeight.asType(.float32) + factorProduct(a: ctx.a, b: ctx.b, scale: ctx.scale)
+        let gatheredBase = ctx.baseWeight[ctx.indices].asType(.float32)
+        let gatheredA = ctx.a[ctx.indices].asType(.float32)
+        let gatheredB = ctx.b[ctx.indices].asType(.float32)
+        let adapted = gatheredBase + MLXArray(ctx.scale) * matmul(gatheredA, gatheredB).swappedAxes(-1, -2)
         let denom = stopGradient(MLX.maximum(MLXLinalg.norm(adapted, axis: -1), MLXArray(Float(1e-8))))
-        let gathered = MLX.expandedDimensions((ctx.magnitude.asType(.float32) / denom).asType(out.dtype)[ctx.indices], axis: -2)
-        guard let bias = ctx.bias else { return out * gathered }
+        let gatheredMag = ctx.magnitude[ctx.indices].asType(.float32)
+        let ratio = MLX.expandedDimensions((gatheredMag / denom).asType(out.dtype), axis: -2)
+        guard let bias = ctx.bias else { return out * ratio }
         let biasExp = MLX.expandedDimensions(bias[ctx.indices], axis: -2).asType(out.dtype)
-        return (out - biasExp) * gathered + biasExp
+        return (out - biasExp) * ratio + biasExp
     }
 
     static func fusedWeight(
@@ -169,7 +173,11 @@ enum SwitchSpectralMath: Sendable {
             )
         }
         let dense = (layer as? QuantizedSwitchLinear).map { QALoRASwitchMath.dequantizeSwitch($0, snapshot: snap) } ?? snap.weight.asType(.float32)
-        let format = try (layer as? QuantizedSwitchLinear).map { try QALoRASwitchMath.targetFormat(of: $0) }
+        let format: QuantAlignedTargetFormat? = if let qLayer = layer as? QuantizedSwitchLinear {
+            try QALoRASwitchMath.targetFormat(of: qLayer)
+        } else {
+            nil
+        }
         return try decomposeExperts(dense: dense, format: format, dtype: dtype, config: config, scale: scale)
     }
 
@@ -462,10 +470,26 @@ extension MoEHybridPEFTApplicator {
         }
         return switch config.kind {
         case .rsLoRA: try SpectralLoRALinear.from(linear: linear, rank: config.rank, scale: scale, initMethod: .standard)
-        case .qpissa: try SpectralLoRALinear.from(linear: linear, rank: config.rank, scale: scale, initMethod: .qpissa)
+        case .qpissa: try wrapQPiSSALinear(linear, config: config, scale: scale)
         case .qdora: try wrapDoRALinear(linear, config: config, scale: scale)
         case .qaLoRA: throw .invalidRequestStructure(details: "moe_hybrid_peft: qaLoRA requires a valid groupSize")
         }
+    }
+
+    private static func wrapQPiSSALinear(_ linear: Linear, config: MoEHybridPEFTConfig, scale: Float) throws(BasaltError) -> Module {
+        let (dtype, dense) = (PEFTLoRAReader.computeType(of: linear), SpectralLoRAMath.baseDenseWeight(of: linear))
+        if let meta = QuantAlignedTargetFormat.from(linear: linear) {
+            let opts = QuantAlignedDecomposeOptions(rank: config.rank, scale: scale, niterSVD: config.options.niterSVD, seed: config.options.seed, dtype: dtype, directGlobalScale: meta.directGlobalScale)
+            let res = try QPiSSAInitializer.decompose(weight: dense, format: meta.format, options: opts)
+            let factors = SpectralPreparedFactors(a: res.a, b: res.b, preparedResidual: .custom(res.packed), magnitude: nil)
+            if SpectralLoRALinear.usesCustomBaseWrapper(linear) {
+                return try SpectralLoRALinear(linear: linear, scale: scale, initMethod: .qpissa, factors: factors)
+            }
+            return try SpectralLoRALinear.wrappedPrepared(linear: linear, scale: scale, initMethod: .qpissa, factors: factors)
+        }
+        let (a, b) = try QuantAlignedQuantizer.svdFactors(dense, rank: config.rank, scale: scale, niterSVD: config.options.niterSVD, seed: config.options.seed)
+        let factors = SpectralPreparedFactors(a: a, b: b, residual: dense - SpectralLoRAMath.factorProduct(a: a, b: b, scale: scale), magnitude: nil)
+        return try SpectralLoRALinear(linear: linear, scale: scale, initMethod: .qpissa, factors: factors)
     }
 
     private static func wrapDoRALinear(_ linear: Linear, config: MoEHybridPEFTConfig, scale: Float) throws(BasaltError) -> Module {
@@ -518,80 +542,5 @@ extension MoEHybridPEFTApplicator {
             path: path, weightBitIdentical: (fused.w .== orig.w).all().item(Bool.self),
             scalesBitIdentical: (fused.s .== orig.s).all().item(Bool.self), maxBiasDelta: maxBiasDelta
         )
-    }
-}
-
-public final class QuantizedSwitchSpectralLoRALinear: QuantizedSwitchLinear, ParameterEfficientLayer {
-    public let switchShape: SwitchLinearShape
-    public let scale: Float
-    public let isDoRA: Bool
-    private let scaleScalar: MLXArray
-    private let snapshot: SwitchParameterSnapshot
-    @ParameterInfo(key: "lora_a") public var loraA: MLXArray
-    @ParameterInfo(key: "lora_b") public var loraB: MLXArray
-    @ParameterInfo(key: "m") public var magnitude: MLXArray?
-    public var adapterScale: Float { scale }
-    public var loraEnabled: Bool = true
-
-    public override func freeze(recursive: Bool = true, keys: [String]? = nil, strict: Bool = false) throws {
-        let trainable = isDoRA ? SwitchSpectralMath.doraTrainableKeys : SwitchSpectralMath.trainableKeys
-        let local = keys ?? filterMap(filter: Self.filterLocalParameters).flattened().map(\.0)
-        try super.freeze(recursive: recursive, keys: keys == nil ? local.filter { !trainable.contains($0) } : local, strict: strict)
-    }
-
-    public func materializeDeltaWeight() -> MLXArray {
-        SwitchSpectralMath.fusedWeight(baseWeight: currentResidualDense(), a: loraA, b: loraB, scale: scale, magnitude: magnitude)
-            - QALoRASwitchMath.dequantizeSwitch(self, snapshot: snapshot)
-    }
-
-    public func fused() -> Module {
-        let merged = SwitchSpectralMath.fusedWeight(baseWeight: currentResidualDense(), a: loraA, b: loraB, scale: scale, magnitude: magnitude)
-            .asType(QALoRASwitchMath.computeType(of: self))
-        return QuantizedSwitchLinear(QALoRASwitchMath.buildDenseSwitch(snapshot, weight: merged), groupSize: groupSize, bits: bits, mode: mode, globalScale: globalScale)
-    }
-
-    public func reverted() -> Module {
-        QALoRASwitchMath.buildQuantizedSwitch(snapshot, source: self, biases: snapshot.biases)
-    }
-
-    public override func callAsFunction(_ x: MLXArray, _ indices: MLXArray, sortedIndices: Bool = false) -> MLXArray {
-        let params = QALoRASwitchMath.parameters(of: self)
-        let baseInput = params["scales"].map { QALoRASwitchMath.quantizedForwardInput(x, scales: $0) } ?? x
-        let baseOut = super.callAsFunction(baseInput, indices, sortedIndices: sortedIndices)
-        guard loraEnabled else { return baseOut }
-        let delta = QALoRASwitchMath.forwardDelta(SwitchForwardInputs(
-            x: baseInput, indices: indices, sortedIndices: sortedIndices,
-            loraA: loraA, loraB: loraB, groupSize: 1, scale: scale, scaleScalar: scaleScalar
-        ))
-        let out = baseOut + BasisLayerSupport.castIfNeeded(delta, to: baseOut.dtype)
-        guard let magnitude else { return out }
-        return SwitchSpectralMath.applyDoRAScale(
-            out: out, context: DoRASwitchContext(baseWeight: currentResidualDense(), indices: indices, a: loraA, b: loraB, scale: scale, magnitude: magnitude, bias: snapshot.bias)
-        )
-    }
-
-    private func currentResidualDense() -> MLXArray {
-        let params = QALoRASwitchMath.parameters(of: self)
-        guard let w = params["weight"], let s = params["scales"] else {
-            return QALoRASwitchMath.dequantizeSwitch(self, snapshot: snapshot)
-        }
-        return UniversalSourceReader.dequantizeSwitchLinear(self, weight: w, scales: s, biases: params["biases"], dtype: .float32)
-    }
-
-    public init(switchLinear: QuantizedSwitchLinear, config: MoEHybridPEFTConfig) throws(BasaltError) {
-        let shape = try QALoRASwitchMath.shape(of: switchLinear)
-        let resolvedScale = try config.validate(prefix: "moe_hybrid_peft")
-        let snap = try QALoRASwitchMath.snapshot(of: switchLinear, shape: shape)
-        let factors = try SwitchSpectralMath.prepareFactors(layer: switchLinear, shape: shape, config: config, scale: resolvedScale)
-        guard let resS = factors.residualScales else {
-            throw .invalidRequestStructure(details: "moe_hybrid_peft: quantized switch residual missing scales")
-        }
-        self.switchShape = shape; self.scale = resolvedScale; self.isDoRA = factors.isDoRA
-        self.scaleScalar = BasisLayerSupport.makeScaleScalar(resolvedScale, dtype: factors.a.dtype)
-        self.snapshot = snap; self._loraA.wrappedValue = factors.a; self._loraB.wrappedValue = factors.b
-        self._magnitude.wrappedValue = factors.magnitude
-        super.init(weight: factors.residualWeight, scales: resS, biases: factors.residualBiases, bias: snap.bias, inputDims: shape.inputDims, outputDims: shape.outputDims, numExperts: shape.numExperts, groupSize: switchLinear.groupSize, bits: switchLinear.bits, mode: switchLinear.mode, globalScale: factors.residualGlobalScale)
-        train(switchLinear.training)
-        freeze()
     }
 }

@@ -89,11 +89,11 @@ struct LiveLabsCampaignBridge1677Tests {
         #expect(snapshot.routingFeed.available)
         #expect(layerFeed.available)
         #expect(layerFeed.unavailableReason == nil)
-        #expect(layerFeed.modelID == "org/dense-model")
+        #expect(layerFeed.modelID == "dense-model")
         #expect(layerFeed.modelGeneration == snapshot.modelGeneration)
         #expect(layerFeed.samples.count == 1)
         #expect(layerFeed.samples[0].layer == 2)
-        #expect(layerFeed.samples[0].step == 10)
+        #expect(layerFeed.samples[0].step == 0)
         #expect(layerFeed.samples[0].activeExpertIDs == [3, 7])
         #expect(layerFeed.samples[0].expertLoadBuckets == [0.6, 0.4])
 
@@ -130,6 +130,16 @@ struct LiveLabsCampaignBridge1677Tests {
         let digest = RESTServer.canonicalMasterDigest(for: Self.testAPIKey)
         let bundle = ServeCommand.makeWave21Bundle(orchestrator: orchestrator, launch: launch, serverSessionID: "sess-w21")
 
+        let unloadedEngine = RoutingTelemetryEngine()
+        let unloadedOrch = ModelOrchestratorActor(engine: unloadedEngine)
+        let syncBundle = ServeCommand.makeWave21Bundle(orchestrator: unloadedOrch, launch: launch, serverSessionID: "sess-sync")
+        _ = try await syncBundle.observability.snapshot(sessionID: "sess-sync")
+        try await unloadedOrch.loadModel(path: "org/moe-model")
+        await unloadedEngine.setExpertTelemetry(Self.makeLayerTelemetry(routed: 2, top: [(0, 2)]))
+        let syncedFeed = try #require(await syncBundle.labs.latestRoutingFeed(principalID: digest))
+        let syncedGen = await syncBundle.labs.activeModelGeneration()
+        #expect(syncedFeed.available && syncedFeed.modelGeneration == syncedGen)
+
         let inactive = try #require(await bundle.labs.latestRoutingFeed(principalID: digest))
         #expect(!inactive.available)
         #expect(inactive.unavailableReason == "routing_trace_not_active")
@@ -141,14 +151,14 @@ struct LiveLabsCampaignBridge1677Tests {
         #expect(live.available)
         #expect(live.principalID == digest)
         #expect(live.sessionID == "sess-w21")
-        #expect(live.modelID == "org/moe-model")
+        #expect(live.modelID == "moe-model")
         #expect(live.modelGeneration == expectedGen)
         #expect(live.samples.count == 1)
         #expect(await bundle.labs.latestRoutingFeed(principalID: "other-principal") == nil)
 
         let staleFeed = TokenRoutingRibbonFeed(
             principalID: digest,
-            header: RibbonFeedHeader(sessionID: "sess-w21", intervalID: 1, modelID: "org/moe-model", modelGeneration: expectedGen + 9),
+            header: RibbonFeedHeader(sessionID: "sess-w21", intervalID: 1, modelID: "moe-model", modelGeneration: expectedGen + 9),
             availability: RibbonFeedAvailability(available: true),
             samples: []
         )
@@ -195,8 +205,8 @@ struct LiveLabsCampaignBridge1677Tests {
         try await orchestrator.loadModel(path: "org/model")
         let loadedNoResearch = Dictionary(uniqueKeysWithValues: (await noResearch.labs.trackAvailability(principalID: digest)).map { ($0.trackID, $0) })
         #expect(loadedNoResearch[.grandmastersForge]?.available == true)
-        #expect(loadedNoResearch[.compressionAlchemy]?.available == true)
-        #expect(loadedNoResearch[.compressionAlchemy]?.unavailableReason == nil)
+        #expect(loadedNoResearch[.compressionAlchemy]?.available == false)
+        #expect(loadedNoResearch[.compressionAlchemy]?.unavailableReason == "model_track_host_not_wired")
         #expect(loadedNoResearch[.surgeonAndShield]?.available == false)
         #expect(loadedNoResearch[.surgeonAndShield]?.unavailableReason == "model_track_host_not_wired")
         #expect(loadedNoResearch[.loraDoraBTX]?.available == false)
@@ -208,11 +218,27 @@ struct LiveLabsCampaignBridge1677Tests {
             serverSessionID: "sess-r"
         )
         let loadedWithResearch = Dictionary(uniqueKeysWithValues: (await withResearch.labs.trackAvailability(principalID: digest)).map { ($0.trackID, $0) })
-        #expect(loadedWithResearch[.compressionAlchemy]?.available == true)
+        #expect(loadedWithResearch[.compressionAlchemy]?.available == false)
         #expect(loadedWithResearch[.surgeonAndShield]?.available == true)
         #expect(loadedWithResearch[.surgeonAndShield]?.unavailableReason == nil)
         #expect(loadedWithResearch[.loraDoraBTX]?.available == false)
         #expect(loadedWithResearch[.loraDoraBTX]?.unavailableReason == "model_track_host_not_wired")
+
+        actor EvalCounter { var count = 0; func bump() { count += 1 } }
+        let counter = EvalCounter()
+        let guardedArena = LiveLabsCampaignHost(
+            orchestrator: orchestrator,
+            masterPrincipalID: digest,
+            modelArenaEvaluator: { _, _, _, _ in await counter.bump(); return [] }
+        )
+        let req = LabsArenaRunRequest(
+            boardKind: .chess, candidateModelID: "org/model", baselineModelID: "first-legal",
+            positionIDs: ["pos-1"], limits: LabsArenaLimits(maxPlies: 8, moveTimeMs: 500)
+        )
+        await #expect(throws: LabsCampaignError.receiptRejected(.mismatched)) {
+            _ = try await guardedArena.runLocalArena(request: req, principalID: "unauthorized-principal")
+        }
+        #expect(await counter.count == 0)
     }
 }
 

@@ -325,7 +325,11 @@ public final class QuantizedQALoRASwitchLinear: QuantizedSwitchLinear, QALoRASwi
     }
 
     public func fused() -> Module {
-        if supportsZeroDequantMerge, let exact = try? fusedZeroDequant() { return exact }
+        if supportsZeroDequantMerge {
+            do { return try fusedZeroDequant() } catch {
+                preconditionFailure("qalora_switch: supportsZeroDequantMerge diverged from fusedZeroDequant: \(error)")
+            }
+        }
         let merged = (QALoRASwitchMath.dequantizeSwitch(self, snapshot: snapshot) + materializeDeltaWeight())
             .asType(QALoRASwitchMath.computeType(of: self))
         return QuantizedSwitchLinear(

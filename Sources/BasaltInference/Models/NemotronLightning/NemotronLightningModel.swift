@@ -19,40 +19,13 @@ package final class RecordingRMSNorm: RMSNorm {
 }
 
 package final class NemotronReLU2SwitchMLP: Module {
-    private struct CachedSwitchExtract {
-        weak var layer: SwitchLinear?
-        weak var macSource: MACaQSwitchLinear?
-        var weights: MoEReLU2QuantWeights
-        var transform: MoEReLU2PreTransform
-    }
-
     @ModuleInfo(key: "fc1") var fc1: SwitchLinear
     @ModuleInfo(key: "fc2") var fc2: SwitchLinear
     package var allowFusedKernels = true
-    private var cachedFC1: CachedSwitchExtract?
-    private var cachedFC2: CachedSwitchExtract?
 
     package init(inputDims: Int, hiddenDims: Int, numExperts: Int, bias: Bool = false) {
         self._fc1.wrappedValue = SwitchLinear(inputDims: inputDims, outputDims: hiddenDims, numExperts: numExperts, bias: bias)
         self._fc2.wrappedValue = SwitchLinear(inputDims: hiddenDims, outputDims: inputDims, numExperts: numExperts, bias: bias)
-    }
-
-    @discardableResult
-    public override func update(
-        parameters: ModuleParameters, verify: VerifyUpdate, path: [String] = [], modulePath: [String] = []
-    ) throws -> Self {
-        invalidateExtractCache()
-        return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
-    }
-
-    public override func updateModule(key: String, _ value: Any) throws {
-        invalidateExtractCache()
-        try super.updateModule(key: key, value)
-    }
-
-    private func invalidateExtractCache() {
-        cachedFC1 = nil
-        cachedFC2 = nil
     }
 
     package func callAsFunction(_ x: MLXArray, _ indices: MLXArray) -> MLXArray {
@@ -65,7 +38,7 @@ package final class NemotronReLU2SwitchMLP: Module {
         }
         let activated: MLXArray
         if !training, allowFusedKernels, !sorted,
-           let extracted = cachedExtract(for: fc1, slot: &cachedFC1),
+           let extracted = Self.extractAffineSwitch(fc1),
            let fused = Self.dispatchFusedFC1ReLU2(extracted, x: expanded, indices: idx)
         {
             activated = fused
@@ -82,7 +55,7 @@ package final class NemotronReLU2SwitchMLP: Module {
 
     package func fusedDownReduce(_ x: MLXArray, indices: MLXArray, routerWeights: MLXArray) -> MLXArray? {
         guard !training, allowFusedKernels, indices.size < 64,
-              let extracted = cachedExtract(for: fc2, slot: &cachedFC2)
+              let extracted = Self.extractAffineSwitch(fc2)
         else { return nil }
         let expanded = MLX.expandedDimensions(x, axes: [-2, -3])
         let h1 = fc1(expanded, indices, sortedIndices: false).squeezed(axis: -2)
@@ -100,30 +73,6 @@ package final class NemotronReLU2SwitchMLP: Module {
     package static func fusedFC1ReLU2(_ layer: SwitchLinear, x: MLXArray, indices: MLXArray) -> MLXArray? {
         guard let extracted = extractAffineSwitch(layer) else { return nil }
         return dispatchFusedFC1ReLU2(extracted, x: x, indices: indices)
-    }
-
-    private func cachedExtract(
-        for layer: SwitchLinear,
-        slot: inout CachedSwitchExtract?
-    ) -> (weights: MoEReLU2QuantWeights, transform: MoEReLU2PreTransform)? {
-        if let entry = slot, entry.layer === layer {
-            var transform = entry.transform
-            if let mac = entry.macSource {
-                transform.preScale = mac.preScale.size > 0 ? mac.preScale : nil
-            }
-            return (entry.weights, transform)
-        }
-        guard let extracted = Self.extractAffineSwitch(layer) else {
-            slot = nil
-            return nil
-        }
-        slot = CachedSwitchExtract(
-            layer: layer,
-            macSource: layer as? MACaQSwitchLinear,
-            weights: extracted.weights,
-            transform: extracted.transform
-        )
-        return extracted
     }
 
     private static func dispatchFusedFC1ReLU2(

@@ -56,7 +56,14 @@ private struct Distill1673Dirs {
     }
 
     func writeValidRemotePair() throws {
-        _ = try writeJSON(validColabTrainerJSON(), relativePath: "configs/colab.json")
+        _ = try writeJSON(
+            validColabTrainerJSON(
+                endpoint: "https://colab.example.com/handoff/run-secret-path",
+                allowedHosts: ["colab.example.com"],
+                allowLoopback: false
+            ),
+            relativePath: "configs/colab.json"
+        )
         let diloco = "{\"version\":1,\"innerSteps\":16,\"peers\":[{\"peerID\":\"peer-a\",\"endpointURL\":\"https://diloco.example.com/sync/a\",\"weight\":1.0}]}"
         _ = try writeJSON(diloco, relativePath: "configs/diloco.json")
         let connectors = "{\"colab\":{\"enabled\":true,\"endpointURL\":\"https://colab.example.com/handoff/run-secret-path\",\"allowedHosts\":[\"colab.example.com\"],\"allowInsecureLoopbackHTTP\":false,\"hmacSecretEnvName\":\"BASALT_COLAB_SECRET\",\"trainerConfigPath\":\"./configs/colab.json\",\"telemetrySpoolPath\":\"./spools/colab.jsonl\"},\"diloco\":{\"enabled\":true,\"endpointURL\":\"https://diloco.example.com/handoff/node-0\",\"allowedHosts\":[\"diloco.example.com\"],\"allowInsecureLoopbackHTTP\":false,\"peerManifestPath\":\"configs/diloco.json\"}}"
@@ -165,9 +172,12 @@ private func makeLaunchRequest(
 
 private func validColabTrainerJSON(
     endpoint: String = "http://127.0.0.1:8787/v1/telemetry",
-    checkpointDir: String = "/content/swift_trainer/checkpoints"
+    checkpointDir: String = "/content/swift_trainer/checkpoints",
+    allowedHosts: [String] = ["127.0.0.1", "localhost", "::1"],
+    allowLoopback: Bool = true
 ) -> String {
-    "{\"runID\":\"photon-colab-run-1\",\"mode\":\"train\",\"totalSteps\":100,\"checkpointInterval\":25,\"telemetryInterval\":5,\"learningRate\":0.0001,\"batchSize\":4,\"seqLength\":512,\"transport\":{\"endpointURL\":\"\(endpoint)\",\"allowedHosts\":[\"127.0.0.1\",\"localhost\",\"::1\"],\"hmacSecretEnvName\":\"BASALT_TELEMETRY_SECRET\",\"allowInsecureLoopbackHTTP\":true},\"paths\":{\"checkpointDirectory\":\"\(checkpointDir)\",\"spoolPath\":\"/content/swift_trainer/telemetry_spool.jsonl\"}}"
+    let hostsJSON = allowedHosts.map { "\"\($0)\"" }.joined(separator: ",")
+    return "{\"runID\":\"photon-colab-run-1\",\"mode\":\"train\",\"totalSteps\":100,\"checkpointInterval\":25,\"telemetryInterval\":5,\"learningRate\":0.0001,\"batchSize\":4,\"seqLength\":512,\"transport\":{\"endpointURL\":\"\(endpoint)\",\"allowedHosts\":[\(hostsJSON)],\"hmacSecretEnvName\":\"BASALT_TELEMETRY_SECRET\",\"allowInsecureLoopbackHTTP\":\(allowLoopback)},\"paths\":{\"checkpointDirectory\":\"\(checkpointDir)\",\"spoolPath\":\"/content/swift_trainer/telemetry_spool.jsonl\"}}"
 }
 
 private struct PullPublishRequest {
@@ -270,18 +280,19 @@ struct LiveDistillationRunHost1673Tests {
         let gate = ContinuationGate()
         let orchestrator = ModelOrchestratorActor(engine: MockInferenceEngine())
         try await orchestrator.loadModel(path: "org/local-model")
+        let localExec: LocalDistillationExecutor = { request, _, progress async throws(DistillationRunError) in
+            await progress(DistillationProgressSummary(step: 2, totalSteps: request.spec.schedule.steps, loss: 0.75, redactedMessage: "mid-run"))
+            await gate.signalEntered()
+            try await gate.waitForRelease()
+            return LocalDistillationRunResult(
+                artifactFileURL: artifact.url, artifactFileName: "adapter.safetensors", finalLoss: 0.25,
+                stepsCompleted: request.spec.schedule.steps, totalSteps: request.spec.schedule.steps, message: "done"
+            )
+        }
         let host = LiveDistillationRunHost(
             orchestrator: orchestrator,
             corporaRoot: dirs.corpora,
-            localExecutor: { request, _, progress in
-                await progress(DistillationProgressSummary(step: 2, totalSteps: request.spec.schedule.steps, loss: 0.75, redactedMessage: "mid-run"))
-                await gate.signalEntered()
-                try await gate.waitForRelease()
-                return LocalDistillationRunResult(
-                    artifactFileURL: artifact.url, artifactFileName: "adapter.safetensors", finalLoss: 0.25,
-                    stepsCompleted: request.spec.schedule.steps, totalSteps: request.spec.schedule.steps, message: "done"
-                )
-            },
+            localExecutor: localExec,
             connectorsConfigURL: dirs.configURL
         )
         let registry = DistillationRunRegistryActor(host: host, stagingRoot: dirs.staging)
@@ -317,13 +328,14 @@ struct LiveDistillationRunHost1673Tests {
         try Data("not-a-safetensors-file".utf8).write(to: badArtifact)
         let orchestrator = ModelOrchestratorActor(engine: MockInferenceEngine())
         try await orchestrator.loadModel(path: "org/local-model")
+        let cancelExec: LocalDistillationExecutor = { req, _, _ async throws(DistillationRunError) in
+            await gate.signalEntered()
+            try await gate.waitForRelease()
+            return LocalDistillationRunResult(artifactFileURL: badArtifact, finalLoss: 0.1, stepsCompleted: req.spec.schedule.steps, totalSteps: req.spec.schedule.steps)
+        }
         let cancelHost = LiveDistillationRunHost(
             orchestrator: orchestrator, corporaRoot: dirs.corpora,
-            localExecutor: { req, _, _ in
-                await gate.signalEntered()
-                try await gate.waitForRelease()
-                return LocalDistillationRunResult(artifactFileURL: badArtifact, finalLoss: 0.1, stepsCompleted: req.spec.schedule.steps, totalSteps: req.spec.schedule.steps)
-            },
+            localExecutor: cancelExec,
             connectorsConfigURL: dirs.configURL
         )
         let spec = makeSpec1673(corpusMixID: "cancel-mix", localCorpusSHA: corpusSHA, steps: 4)
@@ -349,10 +361,11 @@ struct LiveDistillationRunHost1673Tests {
         #expect(failed.phase == .failed && failed.progress?.redactedMessage == "artifact_validation_failed")
     }
 
-    @Test("verifyLocalLoad accepts valid manifest and safetensors and rejects drift, symlinks, and hardlinks")
+    @Test("verifyLocalLoad accepts tracked staged safetensors/manifest and rejects unstaged, drift, symlinks, and hardlinks")
     func verifyLocalLoadAndDJ16Rejection() async throws {
         let dirs = try Distill1673Dirs()
         defer { dirs.cleanup() }
+        let corpusSHA = try dirs.writeCorpus(name: "drift-mix.jsonl", content: "{\"text\":\"ok\"}\n")
         let orchestrator = ModelOrchestratorActor(engine: MockInferenceEngine())
         try await orchestrator.loadModel(path: "org/local-model")
         let artifact = try dirs.writeMinimalSafetensors(name: "valid.safetensors")
@@ -363,12 +376,29 @@ struct LiveDistillationRunHost1673Tests {
             },
             connectorsConfigURL: dirs.configURL
         )
-        #expect(try await host.verifyLocalLoad(stagedFileURL: artifact.url, expectedSHA256: artifact.sha256))
-        #expect(try await host.verifyLocalLoad(stagedFileURL: artifact.url, expectedSHA256: hexDigest("wrong")) == false)
+        #expect(try await host.verifyLocalLoad(stagedFileURL: artifact.url, expectedSHA256: artifact.sha256) == false)
+        let registry = DistillationRunRegistryActor(host: host, stagingRoot: dirs.staging)
+        let owner = DistillationRunOwner(principalID: "principal-verify-a", serverSessionID: "session-verify-a")
+        let preview = try await registry.validate(makeSpec1673(corpusMixID: "drift-mix", localCorpusSHA: corpusSHA, steps: 2))
+        let launched = try await registry.launch(
+            DistillationLaunchRequest(requestID: "req-verify-1673", spec: preview.spec, launchConfirmDigest: preview.launchConfirmDigest, confirmLaunch: true),
+            owner: owner
+        )
+        let providerID = try #require(launched.providerRunID)
+        let done = try await pollUntilTerminal(host: host, providerRunID: providerID)
+        #expect(done.phase == .completed)
+        let pulled = try await host.pullArtifact(providerRunID: providerID, connectorID: "local-studio", stagingRoot: dirs.staging)
+        guard case .file(let relPath) = pulled else {
+            Issue.record("Expected staged file pull source")
+            return
+        }
+        let stagedURL = dirs.staging.appending(path: relPath)
+        #expect(try await host.verifyLocalLoad(stagedFileURL: stagedURL, expectedSHA256: artifact.sha256))
+        #expect(try await host.verifyLocalLoad(stagedFileURL: stagedURL, expectedSHA256: hexDigest("wrong")) == false)
         let manifestData = Data("{\"version\":1,\"format\":\"basalt-distill-manifest-v1\",\"runID\":\"local-run-01\",\"weightsSHA256\":\"\(artifact.sha256)\",\"byteCount\":\(artifact.data.count),\"stepsCompleted\":4,\"totalSteps\":4}".utf8)
         let manifestURL = dirs.staging.appending(component: "valid-manifest.json")
         try manifestData.write(to: manifestURL)
-        #expect(try await host.verifyLocalLoad(stagedFileURL: manifestURL, expectedSHA256: CanonicalManifestDigest.sha256Hex(of: manifestData)))
+        #expect(try await host.verifyLocalLoad(stagedFileURL: manifestURL, expectedSHA256: CanonicalManifestDigest.sha256Hex(of: manifestData)) == false)
         let incompleteData = Data("{\"version\":1,\"stepsCompleted\":4,\"totalSteps\":4}".utf8)
         let incompleteURL = dirs.staging.appending(component: "incomplete.json")
         try incompleteData.write(to: incompleteURL)
@@ -381,12 +411,11 @@ struct LiveDistillationRunHost1673Tests {
         let hardDst = dirs.staging.appending(component: "hard-dst.safetensors")
         #expect(Darwin.link(hardSrc.path, hardDst.path) == 0)
         #expect(try await host.verifyLocalLoad(stagedFileURL: hardDst, expectedSHA256: artifact.sha256) == false)
-        let corpusSHA = try dirs.writeCorpus(name: "drift-mix.jsonl", content: "{\"text\":\"ok\"}\n")
         await #expect(throws: DistillationRunError.corpusDrift("local_corpus_file_sha256_drift")) {
             try await host.verifyCorpusIntegrity(for: makeSpec1673(corpusMixID: "drift-mix", localCorpusSHA: hexDigest("different")))
         }
-        let (req, preview) = try makeLaunchRequest(spec: makeSpec1673(corpusMixID: "drift-mix", localCorpusSHA: corpusSHA), requestID: "req-1673-symlink-stage")
-        let run = try await host.submitRun(req, preview: preview)
+        let (symReq, symPreview) = try makeLaunchRequest(spec: makeSpec1673(corpusMixID: "drift-mix", localCorpusSHA: corpusSHA), requestID: "req-1673-symlink-stage")
+        let run = try await host.submitRun(symReq, preview: symPreview)
         _ = try await pollUntilTerminal(host: host, providerRunID: run.providerRunID)
         let linkedStage = dirs.root.appending(component: "stage-link")
         try FileManager.default.createSymbolicLink(at: linkedStage, withDestinationURL: dirs.staging)

@@ -49,6 +49,8 @@ actor LiveDistillationRunHost: DistillationRunHost {
     private var runs: [String: LocalRunRecord] = [:]
     private var runOrder: [String] = []
     private var runTasks: [String: Task<Void, Never>] = [:]
+    private var cancellingTasks: [String: Task<Void, Never>] = [:]
+    private var stagingRoots: [String: URL] = [:]
     private var epochCounter: UInt64 = 0
 
     init(
@@ -119,6 +121,9 @@ extension LiveDistillationRunHost {
         guard await orchestrator.isLoaded else {
             throw .hostUnavailable
         }
+        guard !Task.isCancelled else {
+            throw .conflict("submit_cancelled")
+        }
         _ = try LocalDistillIO.readContainedCorpusByteCount(
             mixID: request.spec.corpusMixID,
             in: corporaRoot,
@@ -172,6 +177,10 @@ extension LiveDistillationRunHost {
     ) async throws(DistillationRunError) -> DistillationProviderAck {
         try requireLocalExecutor(connectorID: connectorID)
         guard var record = runs[providerRunID] else { throw .notFound }
+        if let activeTeardown = cancellingTasks[providerRunID] {
+            await withTaskCancellationShield { await activeTeardown.value }
+            return runs[providerRunID]?.ack() ?? record.ack()
+        }
         if record.phase.isTerminal {
             return record.ack()
         }
@@ -181,16 +190,19 @@ extension LiveDistillationRunHost {
         progress.updatedAtMs = Self.nowMs()
         record.advance(phase: .cancelled, progress: progress)
         runs[providerRunID] = record
-        let task = runTasks.removeValue(forKey: providerRunID)
-        await withTaskCancellationShield {
-            if let task {
+        if let task = runTasks.removeValue(forKey: providerRunID) {
+            cancellingTasks[providerRunID] = task
+            await withTaskCancellationShield {
                 task.cancel()
                 await task.value
             }
+            cancellingTasks.removeValue(forKey: providerRunID)
         }
         return runs[providerRunID]?.ack() ?? record.ack()
     }
+}
 
+extension LiveDistillationRunHost {
     func pullArtifact(
         providerRunID: String,
         connectorID: String,
@@ -238,15 +250,28 @@ extension LiveDistillationRunHost {
             isolationPrefix: "host-pull/\(providerRunID)"
         )
         runs[providerRunID]?.stagedRelativePath = staged.relativePath
+        stagingRoots[providerRunID] = stagingRoot.standardizedFileURL
         return .file(relativePath: staged.relativePath)
     }
 
     func verifyLocalLoad(stagedFileURL: URL, expectedSHA256: String) async throws(DistillationRunError) -> Bool {
         guard DistillationEndpointRedactor.isHexSHA256(expectedSHA256) else { return false }
-        let hasRemote = !RemoteConnectorLoader.load(from: connectorsConfigURL).isEmpty
-        guard localExecutor != nil || hasRemote else { return false }
+        let target = stagedFileURL.standardizedFileURL
+        guard let matched = runs.values.first(where: { record in
+            guard let root = stagingRoots[record.providerRunID],
+                  let rel = record.stagedRelativePath,
+                  record.expectedSHA256 == expectedSHA256 else { return false }
+            let expectedURL = root.appending(path: rel).standardizedFileURL
+            if expectedURL == target {
+                return true
+            }
+            let runsPrefix = root.appending(path: "runs").standardizedFileURL.path + "/"
+            return target.path.hasPrefix(runsPrefix) && target.lastPathComponent == expectedURL.lastPathComponent
+        }) else {
+            return false
+        }
         guard let data = try? LocalDistillIO.readRegularFileNoFollow(
-            at: stagedFileURL,
+            at: target,
             maxBytes: DistillationArtifactStager.maxArtifactBytes
         ), !data.isEmpty else {
             return false
@@ -254,7 +279,11 @@ extension LiveDistillationRunHost {
         guard CanonicalManifestDigest.sha256Hex(of: data) == expectedSHA256 else {
             return false
         }
-        return LocalDistillIO.verifyPayloadFormat(data: data, fileExtension: stagedFileURL.pathExtension)
+        return LocalDistillIO.verifyPayloadFormat(
+            data: data,
+            fileExtension: target.pathExtension,
+            expectedRunID: matched.providerRunID
+        )
     }
 }
 
@@ -400,7 +429,7 @@ private extension LiveDistillationRunHost {
     ) -> Task<Void, Never> {
         Task { [weak self] in
             do throws(DistillationRunError) {
-                let result = try await executor(request, preview) { summary in
+                let result = try await executor(request, preview) { [weak self] summary in
                     await self?.recordProgress(providerRunID: providerRunID, epoch: epoch, summary: summary)
                 }
                 if Task.isCancelled {
@@ -489,9 +518,12 @@ private extension LiveDistillationRunHost {
         var remaining: [String] = []
         remaining.reserveCapacity(runOrder.count)
         for id in runOrder {
-            if runs.count >= Self.maxTrackedRuns, runs[id]?.phase.isTerminal == true {
+            if runs.count >= Self.maxTrackedRuns,
+               runs[id]?.phase.isTerminal == true,
+               cancellingTasks[id] == nil {
                 runs.removeValue(forKey: id)
                 runTasks.removeValue(forKey: id)
+                stagingRoots.removeValue(forKey: id)
             } else {
                 remaining.append(id)
             }

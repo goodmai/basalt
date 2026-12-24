@@ -103,7 +103,7 @@ public struct DraughtsEndgameBitbase: Sendable, Equatable {
         maxPositions: Int = defaultMaxPositions
     ) throws(DraughtsBitbaseError) -> DraughtsEndgameBitbase {
         guard (2 ... 4).contains(maxPieces) else { throw .invalidMaxPieces(maxPieces) }
-        guard maxPositions >= 1 else { throw .positionBudgetExceeded(limit: maxPositions) }
+        guard maxPositions >= 1, maxPositions <= Int(Int32.max) else { throw .positionBudgetExceeded(limit: maxPositions) }
         let slices = DraughtsBitbaseGenerator.closedSlices(maxPieces: maxPieces, requested: materialSlices)
         let table: [DraughtsBitbaseKey: UInt32]
         switch variant {
@@ -119,6 +119,7 @@ public struct DraughtsEndgameBitbase: Sendable, Equatable {
             + position.opponentMen.nonzeroBitCount + position.opponentKings.nonzeroBitCount
         guard count <= maxPieces else { return nil }
         if position.outcome == .sideToMoveLost { return DraughtsEndgameProbe(wdl: .loss, dtc: 0) }
+        if position.outcome == .draw { return DraughtsEndgameProbe(wdl: .draw, dtc: 0) }
         let key = DraughtsBitbaseKey(ownMen: position.ownMen, ownKings: position.ownKings, opponentMen: position.opponentMen, opponentKings: position.opponentKings)
         return decodePacked(table[key])
     }
@@ -129,6 +130,7 @@ public struct DraughtsEndgameBitbase: Sendable, Equatable {
             + position.opponentMen.nonzeroBitCount + position.opponentKings.nonzeroBitCount
         guard count <= maxPieces else { return nil }
         if position.outcome == .sideToMoveLost { return DraughtsEndgameProbe(wdl: .loss, dtc: 0) }
+        if position.outcome == .draw { return DraughtsEndgameProbe(wdl: .draw, dtc: 0) }
         let key = DraughtsBitbaseKey(ownMen: UInt64(position.ownMen), ownKings: UInt64(position.ownKings), opponentMen: UInt64(position.opponentMen), opponentKings: UInt64(position.opponentKings))
         return decodePacked(table[key])
     }
@@ -185,20 +187,20 @@ private enum DraughtsBitbaseBinaryCodec {
     }
 
     static func decode(_ data: Data, expectedVariant: DraughtsBoardVariant?) throws(DraughtsBitbaseError) -> DraughtsEndgameBitbase {
-        let bytes = Array(data)
-        let header = try parseHeader(bytes, expectedVariant: expectedVariant)
+        let headerBytes = Array(data.prefix(headerSize))
+        let header = try parseHeader(headerBytes, totalBytes: data.count, expectedVariant: expectedVariant)
         let expectedBytes = headerSize + header.entryCount * recordSize(for: header.variant)
-        guard bytes.count >= expectedBytes else { throw .truncatedData(expected: expectedBytes, actual: bytes.count) }
-        guard bytes.count == expectedBytes else { throw .lengthMismatch(expected: expectedBytes, actual: bytes.count) }
-        let payload = Array(bytes[headerSize ..< bytes.count])
+        guard data.count >= expectedBytes else { throw .truncatedData(expected: expectedBytes, actual: data.count) }
+        guard data.count == expectedBytes else { throw .lengthMismatch(expected: expectedBytes, actual: data.count) }
+        let payload = Array(data.dropFirst(headerSize))
         let actualChecksum = Draughts100.fnv1aHash(payload)
         guard actualChecksum == header.checksum else { throw .checksumMismatch(expected: header.checksum, actual: actualChecksum) }
         let table = try decodePayload(payload, header: header)
         return DraughtsEndgameBitbase(variant: header.variant, maxPieces: header.maxPieces, table: table)
     }
 
-    private static func parseHeader(_ bytes: [UInt8], expectedVariant: DraughtsBoardVariant?) throws(DraughtsBitbaseError) -> BitbaseHeader {
-        guard bytes.count >= headerSize else { throw .truncatedData(expected: headerSize, actual: bytes.count) }
+    private static func parseHeader(_ bytes: [UInt8], totalBytes: Int, expectedVariant: DraughtsBoardVariant?) throws(DraughtsBitbaseError) -> BitbaseHeader {
+        guard bytes.count >= headerSize else { throw .truncatedData(expected: headerSize, actual: totalBytes) }
         guard Array(bytes[0 ..< 4]) == magicBytes else { throw .invalidMagic }
         let version = Int(readLE(bytes, at: 4, as: UInt16.self))
         guard version == DraughtsEndgameBitbase.formatVersion else { throw .unsupportedVersion(version) }
@@ -297,7 +299,10 @@ private enum DraughtsBitbaseJSONCodec {
         do { return try encoder.encode(env) } catch { throw .malformedJSON(error.localizedDescription) }
     }
 
+    private static let maxJSONBytes = 16 * 1024 * 1024
+
     static func decode(_ data: Data, expectedVariant: DraughtsBoardVariant?) throws(DraughtsBitbaseError) -> DraughtsEndgameBitbase {
+        guard data.count <= maxJSONBytes else { throw .corruptEntry("JSON size \(data.count) exceeds 16 MiB cap") }
         let env: Envelope
         do { env = try JSONDecoder().decode(Envelope.self, from: data) } catch { throw .malformedJSON(error.localizedDescription) }
         guard env.magic == DraughtsEndgameBitbase.formatMagic else { throw .invalidMagic }

@@ -282,5 +282,12 @@ extension DraughtsBookAndBitbase1358Tests {
         var afterFly = d100Fly
         let step = try afterFly.step(flyMove)
         #expect(step.outcome == .sideToMoveLost)
+
+        #expect(throws: DraughtsBitbaseError.self) {
+            _ = try DraughtsEndgameBitbase.decodeJSON(Data(repeating: 0x20, count: 16 * 1024 * 1024 + 1))
+        }
+        #expect(throws: DraughtsBitbaseError.self) {
+            _ = try DraughtsEndgameBitbase.decodeBinary(Data([0x42, 0x44, 0x42, 0x42, 0x01]))
+        }
     }
 }

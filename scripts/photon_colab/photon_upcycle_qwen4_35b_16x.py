@@ -382,16 +382,18 @@ def build_qwen4_photon_config(plan: Qwen4UpcyclePlan = Qwen4UpcyclePlan()) -> PH
         "attach_to_encoder": plan.attach_to_encoder,
         "attach_to_local_decoder": plan.attach_to_local_decoder,
     }
-    moe_spec: MoELevelSpecJSON = {
-        "num_experts": plan.num_routed_experts,
-        "num_experts_per_tok": plan.num_experts_per_tok,
-        "moe_intermediate_dim": plan.moe_intermediate_dim,
-        "shared_expert_intermediate_dim": plan.shared_expert_intermediate_dim,
-        "score_function": "softmax",
-        "norm_topk_prob": True,
-        "routed_scaling_factor": 1.0,
-    }
-    moe_specs: list[MoELevelSpecJSON | None] = [dict(moe_spec) for _ in range(plan.levels)]
+    moe_specs: list[MoELevelSpecJSON | None] = [
+        {
+            "num_experts": plan.num_routed_experts,
+            "num_experts_per_tok": plan.num_experts_per_tok,
+            "moe_intermediate_dim": plan.moe_intermediate_dim,
+            "shared_expert_intermediate_dim": plan.shared_expert_intermediate_dim,
+            "score_function": "softmax",
+            "norm_topk_prob": True,
+            "routed_scaling_factor": 1.0,
+        }
+        for _ in range(plan.levels)
+    ]
     config: PHOTONConfigJSON = {
         "model_type": "photon",
         "vocab_size": plan.vocab_size,

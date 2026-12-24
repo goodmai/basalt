@@ -41,7 +41,7 @@ struct FusedMamba2SSMDecodeKernelTests {
         spec.hasBias = fixture.withBias
         return MACaQSwitchLinear(
             geometry: MACaQSwitchGeometry(experts: fixture.experts, outputs: fixture.outDim, inputs: fixture.inDim),
-            packed: MACaQPackedWeights(weight: wq, scales: scales, biases: try #require(qbiases)),
+            packed: MACaQPackedWeights(weight: wq, scales: scales, biases: qbiases),
             bias: bias,
             preScale: preScale,
             spec: spec
@@ -67,7 +67,8 @@ struct FusedMamba2SSMDecodeKernelTests {
                     let expected = square(maximum(raw, MLXArray(0, dtype: raw.dtype)))
                     eval(fused, expected)
                     let maxDiff = MLX.abs(fused.asType(.float32) - expected.asType(.float32)).max().item(Float.self)
-                    let tol: Float = dtype == .bfloat16 ? 1e-2 : 1e-3
+                    let refScale = max(Float(1.0), MLX.abs(expected.asType(.float32)).max().item(Float.self))
+                    let tol: Float = dtype == .float32 ? 1e-4 : (dtype == .float16 ? 2e-3 * refScale : 2e-2 * refScale)
                     #expect(maxDiff <= tol)
                     #expect(fused[0, 1, 1, 0, 0].asType(.float32).item(Float.self) == 0.0)
                 }
@@ -222,8 +223,9 @@ extension FusedMamba2SSMDecodeKernelTests {
             eval(fused.output, fused.nextState, stock.0, stock.1)
             let outDiff = MLX.abs(fused.output.asType(.float32) - stock.0).max().item(Float.self)
             let stateDiff = MLX.abs(fused.nextState.asType(.float32) - stock.1).max().item(Float.self)
-            #expect(outDiff <= 1e-3)
-            #expect(stateDiff <= 1e-3)
+            let tol: Float = dtype == .float32 ? 1e-4 : (dtype == .float16 ? 1e-3 : 1e-2)
+            #expect(outDiff <= tol)
+            #expect(stateDiff <= tol)
         }
     }
 

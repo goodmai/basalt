@@ -211,12 +211,12 @@ private struct DraughtsBitbaseSearch<Board: DraughtsBitbaseProbeBoard> {
         if stopped { return 0 }
         if position.outcome == .sideToMoveLost { return -Self.winScore + ply }
         if position.outcome == .draw { return 0 }
+        let repHash = position.repetitionHash
+        if ply > 0, !position.isMidCaptureChain, isRepetition(repHash: repHash, ply: ply) { return 0 }
         if ply > 0, !position.isMidCaptureChain, position.pieceCount <= bitbase.maxPieces,
            let probe = position.probeBitbase(bitbase) {
             return DraughtsRootBitbaseResolver.score(for: probe, ply: ply)
         }
-        let repHash = position.repetitionHash
-        if ply > 0, !position.isMidCaptureChain, isRepetition(repHash: repHash, ply: ply) { return 0 }
         if ply >= Self.maxPly - 1 { return evaluateLeaf(position, ply: ply) }
         if depth <= 0 { return quiescence(position: position, qDepth: config.quiescenceDepth, ply: ply, alpha: alpha, beta: beta) }
         let key = position.positionHash

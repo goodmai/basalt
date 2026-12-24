@@ -262,8 +262,9 @@ extension ServeCommand {
             masterPrincipalID: masterDigest,
             modelArenaEvaluator: LiveLabsModelArenaEvaluator.make(orchestrator: orchestrator),
             bridge: LiveLabsCampaignHost.BridgeConfig(
+                modelStateProvider: { await observability.authoritativeModelState() },
                 routingFeedProvider: { await observability.latestRoutingFeed(sessionID: serverSessionID) },
-                compressionHostAvailable: true,
+                compressionHostAvailable: false,
                 surgeonHostAvailable: launch.researchTools
             )
         )

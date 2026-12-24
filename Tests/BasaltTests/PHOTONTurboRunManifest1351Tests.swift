@@ -172,11 +172,17 @@ struct PHOTONTurboRunManifest1351Tests {
             "http://localhost.evil.com/sync",
             "file://remote-host/tmp/sync",
             "file:relative/path",
+            "file:///tmp/../etc/passwd",
+            "https://user:pass@example.com/sync",
+            "http://localhost@evil.com/sync",
+            "https://example.com/sync?redirect=1",
+            "https://example.com/sync#frag",
+            "https://example.com/a\\b",
             "https://example.com/a b",
         ]
     )
     func rejectsUnsafeSyncURIs(uri: String) throws {
-        let quoted = "\"\(uri)\""
+        let quoted = String(decoding: try JSONEncoder().encode(uri), as: UTF8.self)
         let manifest = try Self.decodeManifest(Self.makeValidJSON(syncURI: quoted))
         #expect(throws: BasaltError.self) {
             try manifest.validated()

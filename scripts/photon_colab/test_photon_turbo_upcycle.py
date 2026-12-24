@@ -225,10 +225,38 @@ class TestDiLoCoAndSidecarAndCLI(unittest.TestCase):
             "http://localhost.evil.com/sync",
             "file://remote-host/tmp/sync",
             "file:relative/path",
+            "file:///tmp/../etc/passwd",
+            "https://user:pass@example.com/sync",
+            "http://localhost@evil.com/sync",
+            "https://example.com/sync?redirect=1",
+            "https://example.com/sync#frag",
+            "https://example.com/a\\b",
             "https://example.com/a b",
         ):
             with self.assertRaises(ValueError, msg=bad_uri):
                 runner.validate_sync_uri(bad_uri)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            jepa_manifest = runner.run_trainer(
+                runner.TurboUpcycleConfig(
+                    run_id="test-jepa-null-parity",
+                    stage="stage2_latent_jepa",
+                    steps=1,
+                    output_dir=Path(tmp_dir),
+                )
+            )
+            self.assertIsNone(jepa_manifest["parity_max_abs_diff"])
+
+        redirect_handler = runner._NoRedirectHandler()
+        with self.assertRaises(ValueError):
+            redirect_handler.redirect_request(
+                runner.Request("http://127.0.0.1:8080/sync", method="POST"),
+                object(),
+                302,
+                "Found",
+                {},
+                "http://169.254.169.254/latest/meta-data/",
+            )
 
         for bad_argv in (
             ["--steps", "0"],

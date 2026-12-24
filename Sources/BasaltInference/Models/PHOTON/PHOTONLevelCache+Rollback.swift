@@ -10,6 +10,9 @@ package struct PHOTONLevelCacheSnapshot {
     package let offset: Int
     package let encoderReleased: Bool
     package let slots: [MLXArray?]
+    package var engramMaxOrder: Int? = nil
+    package var engramOffset: Int? = nil
+    package var engramTrailingTokens: MLXArray? = nil
 }
 
 package struct PHOTONCacheSnapshot {
@@ -50,7 +53,10 @@ extension PHOTONLevelCache {
             maxDecoderSpan: maxDecoderSpan,
             offset: offset,
             encoderReleased: encoderReleased,
-            slots: slots.map { $0.map { contiguous($0) } }
+            slots: slots.map { $0.map { contiguous($0) } },
+            engramMaxOrder: engramStepCache?.maxOrder,
+            engramOffset: engramStepCache?.offset,
+            engramTrailingTokens: engramStepCache?.trailingTokens.map { contiguous($0) }
         )
     }
 
@@ -66,6 +72,14 @@ extension PHOTONLevelCache {
         slots = snapshot.slots
         offset = snapshot.offset
         encoderReleased = snapshot.encoderReleased
+        if let maxOrder = snapshot.engramMaxOrder {
+            let restored = PHOTONEngramStepCache(maxOrder: maxOrder)
+            restored.state = snapshot.engramTrailingTokens.map { [$0] } ?? []
+            restored.metaState = [String(snapshot.engramOffset ?? 0)]
+            engramStepCache = restored
+        } else {
+            engramStepCache = nil
+        }
     }
 
     package func trimEncoderKV(to positions: Int) {
@@ -135,7 +149,11 @@ extension PHOTONLevelCache {
             slots = Array(repeating: nil, count: slots.count)
             offset = 0
             encoderReleased = false
+            engramStepCache?.reset()
             return true
+        }
+        if let ec = engramStepCache, !ec.rewind(to: target) {
+            return false
         }
         let factor = max(1, chunkFactor)
         let prevCum = max(1, cumulativePreviousFactor)

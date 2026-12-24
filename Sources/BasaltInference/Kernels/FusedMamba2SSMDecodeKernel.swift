@@ -1,5 +1,6 @@
 import Foundation
 import MLX
+import MLXNN
 
 package struct Mamba2SSMDispatchGeometry: Sendable, Equatable {
     package let tile: Int
@@ -156,7 +157,7 @@ package enum FusedMamba2SSMDecodeKernel {
               step.b.ndim == 4,
               step.c.shape == step.b.shape,
               params.timeStepLimit.lowerBound.isFinite,
-              params.timeStepLimit.upperBound.isFinite,
+              !params.timeStepLimit.upperBound.isNaN,
               params.timeStepLimit.lowerBound <= params.timeStepLimit.upperBound
         else { return false }
         let (batch, _, numHeads, headDim) = step.hiddenStates.shape4
@@ -286,7 +287,8 @@ private extension FusedMamba2SSMDecodeKernel {
         let outDType: DType = hasNorm ? .float32 : step.hiddenStates.dtype
         let gateArr = step.gate?.reshaped(batch, 1, numHeads, headDim)
             ?? MLXArray.zeros([1], dtype: step.hiddenStates.dtype)
-        let limitArr = MLXArray([params.timeStepLimit.lowerBound, params.timeStepLimit.upperBound])
+        let upperLimit = params.timeStepLimit.upperBound.isFinite ? params.timeStepLimit.upperBound : Float.greatestFiniteMagnitude
+        let limitArr = MLXArray([params.timeStepLimit.lowerBound, upperLimit])
         let geo = dispatchGeometry(batch: batch, numHeads: numHeads, headDim: headDim)
         let outputs = ssmKernel(
             [step.hiddenStates, params.aLog, step.b, step.c, params.d, step.dt, params.dtBias, step.state, limitArr, gateArr],

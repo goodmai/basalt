@@ -22,7 +22,7 @@ enum FusedLoRADeltaMSL {
 
         const int K = int(lora_a_shape[0]);
         const int R = int(lora_a_shape[1]);
-        const int O = int(lora_b_scaled_shape[1]);
+        const int O = int(lora_b_shape[1]);
         const uint64_t k_u = uint64_t(K);
         const uint64_t r_u = uint64_t(R);
         const uint64_t o_u = uint64_t(O);
@@ -66,10 +66,10 @@ enum FusedLoRADeltaMSL {
         if (o < o_u) {
             float delta = 0.0f;
             for (int r = 0; r < R; ++r) {
-                delta = fma(shared_h[r], fld_load_f(lora_b_scaled, uint64_t(r) * o_u + o), delta);
+                delta = fma(shared_h[r], fld_load_f(lora_b, uint64_t(r) * o_u + o), delta);
             }
             const uint64_t y_idx = y_row + o;
-            y_out[y_idx] = static_cast<TY>(fld_load_f(y_base, y_idx) + delta);
+            y_out[y_idx] = static_cast<TY>(fld_load_f(y_base, y_idx) + scale_buf[0] * delta);
         }
         """
 }

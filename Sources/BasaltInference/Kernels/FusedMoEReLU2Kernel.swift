@@ -308,14 +308,16 @@ private extension FusedMoEReLU2Kernel {
         let w = req.weights
         let expectedPacked = (k * w.bits) / 32
         let expectedGroups = k / w.groupSize
-        guard indices.dtype.isInteger,
+        guard indices.size > 0,
+              indices.dtype.isInteger,
               w.weight.ndim == 3, w.weight.dtype == .uint32,
               w.weight.dim(0) > 0, w.weight.dim(1) > 0, w.weight.dim(2) == expectedPacked,
               w.scales.shape == [w.weight.dim(0), w.weight.dim(1), expectedGroups],
               w.biases.shape == [w.weight.dim(0), w.weight.dim(1), expectedGroups],
               supportedDTypes.contains(w.scales.dtype),
               supportedDTypes.contains(w.biases.dtype),
-              BasaltMetalSubstrate.broadcastShape(Array(req.x.shape.dropLast(2)), indices.shape) != nil,
+              let batchShape = BasaltMetalSubstrate.broadcastShape(Array(req.x.shape.dropLast(2)), indices.shape),
+              batchShape.allSatisfy({ $0 > 0 }),
               supportsPreTransform(req.transform, k: k, indices: indices)
         else { return false }
         return w.bias.map { $0.shape == [w.weight.dim(0), w.weight.dim(1)] && supportedDTypes.contains($0.dtype) } ?? true

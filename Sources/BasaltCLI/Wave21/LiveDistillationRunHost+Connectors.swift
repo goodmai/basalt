@@ -144,13 +144,16 @@ enum LocalDistillIO {
         return try readRegularFileAt(directory: dirFD, name: leaf, maxBytes: maxBytes)
     }
 
-    static func verifyPayloadFormat(data: Data, fileExtension: String) -> Bool {
+    static func verifyPayloadFormat(data: Data, fileExtension: String, expectedRunID: String? = nil) -> Bool {
         guard !data.isEmpty else { return false }
         switch fileExtension.lowercased() {
         case "safetensors":
             return isValidSafetensors(data)
         case "json":
             guard let manifest = try? JSONDecoder().decode(DistillationCheckpointManifest.self, from: data) else {
+                return false
+            }
+            if let expectedRunID, manifest.runID != expectedRunID {
                 return false
             }
             return manifest.isValid
@@ -201,6 +204,28 @@ enum LocalDistillIO {
         do { return try fileFD.readAll(maxBytes: maxBytes, path: name) } catch { throw .integrityMismatch("file_read_failed") }
     }
 
+    private static func exceedsJSONDepth(_ data: ArraySlice<UInt8>, maxDepth: Int = 32) -> Bool {
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for byte in data {
+            if inString {
+                if escaped { escaped = false }
+                else if byte == 0x5C { escaped = true }
+                else if byte == 0x22 { inString = false }
+                continue
+            }
+            if byte == 0x22 { inString = true }
+            else if byte == 0x7B || byte == 0x5B {
+                depth += 1
+                if depth > maxDepth { return true }
+            } else if byte == 0x7D || byte == 0x5D {
+                depth = max(0, depth - 1)
+            }
+        }
+        return false
+    }
+
     private static func validateJSONLRows(_ data: Data) throws(DistillationRunError) {
         guard !data.isEmpty else { throw .corpusDrift("corpus_empty") }
         guard String(data: data, encoding: .utf8) != nil else { throw .corpusDrift("corpus_not_valid_utf8") }
@@ -208,6 +233,9 @@ enum LocalDistillIO {
         for rawLine in data.split(separator: 0x0A, omittingEmptySubsequences: true) {
             let trimmed = rawLine.drop(while: { $0 == 0x20 || $0 == 0x09 || $0 == 0x0D })
             guard !trimmed.isEmpty else { continue }
+            guard !exceedsJSONDepth(Array(trimmed)[...]) else {
+                throw .corpusDrift("invalid_corpus_jsonl")
+            }
             guard let object = try? JSONSerialization.jsonObject(with: Data(trimmed)), object is [String: Any] else {
                 throw .corpusDrift("invalid_corpus_jsonl")
             }
@@ -489,6 +517,13 @@ enum RemoteConnectorLoader {
               RemoteEndpointValidator.isValidColabTrainer(trainer) else {
             return nil
         }
+        if let trainerEndpoint = trainer.transport.endpointURL,
+           trainerEndpoint != config.endpointURL {
+            return nil
+        }
+        let cfgHosts = Set(config.allowedHosts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        let trHosts = Set(trainer.transport.allowedHosts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        guard trHosts.isSubset(of: cfgHosts) else { return nil }
         return ResolvedRemoteConnector(
             connectorID: colabConnectorID,
             kind: .colab,

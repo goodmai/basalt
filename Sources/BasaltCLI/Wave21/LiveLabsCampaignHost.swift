@@ -391,35 +391,24 @@ actor LiveLabsCampaignHost: LabsCampaignHost {
             return scoreboard
         }
         guard let evaluator = modelArenaEvaluator else { throw .hostUnavailable("model_arena_not_wired") }
+        guard resolvedOwnerPrincipal(principalID) != nil else { throw .receiptRejected(.mismatched) }
         guard let preModel = await readStrictCoherentModelState() else { throw .receiptRejected(.stale) }
         guard preModel.loaded else { throw .hostUnavailable("model_not_loaded") }
-        guard request.candidateModelID.trimmingCharacters(in: .whitespacesAndNewlines) == preModel.modelID else {
-            throw .receiptRejected(.mismatched)
-        }
+        guard request.candidateModelID.trimmingCharacters(in: .whitespacesAndNewlines) == preModel.modelID else { throw .receiptRejected(.mismatched) }
         try budget.check()
         let scoreboard = try await evaluateModelArena(evaluator: evaluator, request: request, principalID: principalID, runID: runID, seriesDeadline: budget.seriesDeadline)
         try budget.check()
         guard let postModel = await readStrictCoherentModelState(),
-              postModel.loaded, postModel.modelID == preModel.modelID, postModel.generation == preModel.generation else {
-            throw .receiptRejected(.stale)
-        }
+              postModel.loaded, postModel.modelID == preModel.modelID, postModel.generation == preModel.generation else { throw .receiptRejected(.stale) }
         try budget.check()
         recordArenaReceipt(scoreboard: scoreboard, principalID: principalID, model: postModel)
         return scoreboard
     }
-
-    func verifyTerminalReceipt(
-        request: LabsStepRecordRequest,
-        principalID: String,
-        modelID: String
-    ) async throws(LabsCampaignError) -> LabsVerifiedServerEvidence {
+    func verifyTerminalReceipt(request: LabsStepRecordRequest, principalID: String, modelID: String) async throws(LabsCampaignError) -> LabsVerifiedServerEvidence {
         guard let model = await readStrictCoherentModelState() else { throw .receiptRejected(.stale) }
         guard modelID == model.modelID else { throw .receiptRejected(.mismatched) }
         guard let spec = LabsCampaignTrackCatalog.step(id: request.stepID),
-              spec.trackID == request.campaignID,
-              spec.requiredReceiptKind == request.receiptKind else {
-            throw .receiptRejected(.mismatched)
-        }
+              spec.trackID == request.campaignID, spec.requiredReceiptKind == request.receiptKind else { throw .receiptRejected(.mismatched) }
         return try receiptLedger.verify(request: request, spec: spec, principalID: principalID, modelID: model.modelID, modelGeneration: model.generation)
     }
 
@@ -431,7 +420,8 @@ actor LiveLabsCampaignHost: LabsCampaignHost {
         qualityMetricScore: Double? = nil,
         principalID: String? = nil
     ) async -> Bool {
-        guard let owner = resolvedOwnerPrincipal(principalID), let model = await readStrictCoherentModelState() else { return false }
+        guard phase.isTerminal, let owner = resolvedOwnerPrincipal(principalID),
+              let model = await readStrictCoherentModelState(), model.loaded else { return false }
         return receiptLedger.recordTrainingJob(id: jobID, binding: makeBinding(owner: owner, model: model), phase: phase, artifactSHA256: artifactSHA256, qualityMetricScore: qualityMetricScore)
     }
 
@@ -443,7 +433,8 @@ actor LiveLabsCampaignHost: LabsCampaignHost {
         qualityMetricScore: Double? = nil,
         principalID: String? = nil
     ) async -> Bool {
-        guard let owner = resolvedOwnerPrincipal(principalID), let model = await readStrictCoherentModelState() else { return false }
+        guard phase.isTerminal, let owner = resolvedOwnerPrincipal(principalID),
+              let model = await readStrictCoherentModelState(), model.loaded else { return false }
         return receiptLedger.recordDiagnostic(id: evidenceID, kind: kind, binding: makeBinding(owner: owner, model: model), phase: phase, qualityMetricScore: qualityMetricScore)
     }
 
@@ -478,6 +469,7 @@ extension LiveLabsCampaignHost {
         var clockMs: @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000.0) }
         var arenaNow: @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
         var identityOverride: (@Sendable () async -> ModelObservationIdentity)? = nil
+        var modelStateProvider: (@Sendable () async -> (modelID: String, generation: UInt64, loaded: Bool)?)? = nil
         var routingFeedProvider: (@Sendable () async -> TokenRoutingRibbonFeed?)? = nil
         var compressionHostAvailable = false
         var surgeonHostAvailable = false
@@ -576,6 +568,10 @@ extension LiveLabsCampaignHost {
     }
 
     private func readStrictCoherentModelState() async -> CoherentModelState? {
+        if let provider = bridge.modelStateProvider {
+            guard let state = await provider() else { return nil }
+            return CoherentModelState(modelID: state.modelID, generation: state.generation, loaded: state.loaded)
+        }
         for _ in 0 ..< 3 {
             let before = await captureModelIdentity()
             let after = await captureModelIdentity()

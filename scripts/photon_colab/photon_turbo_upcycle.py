@@ -16,8 +16,8 @@ import sys
 import tempfile
 import time
 from typing import Final, Literal, TypedDict
-from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.parse import unquote, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 SCRIPT_DIR: Final[Path] = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -246,7 +246,16 @@ def validate_sync_uri(uri: str) -> str:
         raise ValueError("diloco_sync_uri must not be empty or contain surrounding whitespace")
     if any(ch.isspace() or ord(ch) < 0x20 for ch in stripped):
         raise ValueError(f"diloco_sync_uri contains control or whitespace chars: {uri!r}")
+    if "\\" in stripped:
+        raise ValueError(f"diloco_sync_uri must not contain backslashes: {uri!r}")
+    lowered = stripped.lower()
+    if "%00" in lowered or "%2e%2e" in lowered:
+        raise ValueError(f"diloco_sync_uri contains forbidden encoded sequence: {uri!r}")
     parsed = urlsplit(stripped)
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError(f"diloco_sync_uri must not contain userinfo: {uri!r}")
+    if parsed.query or parsed.fragment:
+        raise ValueError(f"diloco_sync_uri must not contain query or fragment: {uri!r}")
     scheme = parsed.scheme.lower()
     if scheme not in ALLOWED_SYNC_SCHEMES:
         raise ValueError(
@@ -255,8 +264,9 @@ def validate_sync_uri(uri: str) -> str:
     if scheme == "file":
         if parsed.netloc not in ("", "localhost"):
             raise ValueError(f"file URI must not specify remote host: {uri!r}")
-        if not parsed.path.startswith("/"):
-            raise ValueError(f"file URI must use an absolute path: {uri!r}")
+        decoded_path = unquote(parsed.path)
+        if not decoded_path.startswith("/") or "\0" in decoded_path or ".." in Path(decoded_path).parts:
+            raise ValueError(f"file URI must use a clean absolute path without traversal: {uri!r}")
         return stripped
     host = (parsed.hostname or "").lower()
     if not host:
@@ -676,12 +686,36 @@ def diloco_nesterov_step(
 type JsonPayload = DiLoCoSyncPayload | SidecarHeartbeat | TurboRunManifestDict
 
 
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(  # type: ignore[override]
+        self,
+        req: Request,
+        fp: object,
+        code: int,
+        msg: str,
+        headers: object,
+        newurl: str,
+    ) -> Request | None:
+        raise ValueError(f"HTTP redirect ({code}) rejected for diloco_sync_uri")
+
+
 def _atomic_write_json(path: Path, payload: JsonPayload) -> None:
+    if path.is_symlink():
+        raise ValueError(f"Refusing symlink target in output path: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
+    for ancestor in (path.parent, *path.parent.parents):
+        if ancestor.is_symlink():
+            if (
+                sys.platform == "darwin"
+                and ancestor in (Path("/var"), Path("/tmp"), Path("/etc"))
+                and str(ancestor.resolve()) == f"/private{ancestor}"
+            ):
+                continue
+            raise ValueError(f"Refusing symlink directory in output path: {ancestor}")
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2, sort_keys=False)
+            json.dump(payload, handle, indent=2, sort_keys=False, allow_nan=False)
             handle.write("\n")
         os.replace(tmp_name, path)
     except Exception:
@@ -694,20 +728,21 @@ def push_diloco_sync_payload(uri: str, payload: DiLoCoSyncPayload) -> Path | Non
     validated = validate_sync_uri(uri)
     parsed = urlsplit(validated)
     if parsed.scheme.lower() == "file":
-        target = Path(parsed.path)
+        target = Path(unquote(parsed.path))
         if target.suffix != ".json":
             target = target / f"sync_step_{payload['sync_step']}.json"
         _atomic_write_json(target, payload)
         return target
-    body = json.dumps(payload).encode("utf-8")
+    body = json.dumps(payload, allow_nan=False).encode("utf-8")
     req = Request(
         validated,
         data=body,
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urlopen(req, timeout=10.0) as resp:
-        resp.read()
+    opener = build_opener(_NoRedirectHandler())
+    with opener.open(req, timeout=10.0) as resp:
+        resp.read(65536)
     return None
 
 
@@ -830,7 +865,7 @@ def run_trainer(config: TurboUpcycleConfig) -> TurboRunManifestDict:
     kl_loss = 0.0
     jepa_loss = 0.0
     total_loss = 0.0
-    parity_diff = 0.0
+    parity_diff: float | None = None
     last_loss_backend: LossBackend = "python_reference"
     completed: list[StageName] = []
     last_stage: StageName = stages[-1]
@@ -894,10 +929,14 @@ def run_trainer(config: TurboUpcycleConfig) -> TurboRunManifestDict:
                     softcap=cfg.softcap,
                     tok_weights=tok_weights,
                 )
-                parity_diff = max(
-                    parity_diff,
+                step_parity = max(
                     abs(ce_loss - ref_ce),
                     abs(kl_loss - ref_kl),
+                )
+                parity_diff = (
+                    step_parity
+                    if parity_diff is None
+                    else max(parity_diff, step_parity)
                 )
 
             if global_step % cfg.diloco_inner_steps == 0:

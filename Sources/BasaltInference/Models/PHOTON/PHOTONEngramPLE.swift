@@ -82,6 +82,26 @@ public final class PHOTONEngramStepCache: KVCache {
         offset += queryLen
         return (joined, startPosition)
     }
+
+    @discardableResult
+    package func rewind(to targetOffset: Int) -> Bool {
+        if targetOffset <= 0 {
+            reset()
+            return true
+        }
+        if targetOffset == offset { return true }
+        guard targetOffset < offset else { return false }
+        let dropCount = offset - targetOffset
+        if let trailing = trailingTokens {
+            let keep = trailing.dim(1) - dropCount
+            guard keep >= 0 else { return false }
+            trailingTokens = keep == 0 ? nil : contiguous(trailing[0..., ..<keep])
+        } else {
+            return false
+        }
+        offset = targetOffset
+        return true
+    }
 }
 
 public final class PHOTONTokenEngramTable: Module {

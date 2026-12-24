@@ -10,15 +10,17 @@ import Testing
 struct FusedLoRADeltaKernelTests {
     @Test("FusedLoRADeltaKernel matches reference across ranks 4, 8, 16, 32, 64 and FP16, BF16, FP32 dtypes",
           arguments: [4, 8, 16, 32, 64])
-    func kernelMatchesReferenceAcrossRanks(_ rank: Int) throws {
-        try withRandomState(MLXRandom.RandomState(seed: UInt64(100 + rank))) {
+    func kernelMatchesReferenceAcrossRanks(_ rank: Int) {
+        withRandomState(MLXRandom.RandomState(seed: UInt64(100 + rank))) {
             for dtype in [DType.float16, .bfloat16, .float32] {
+                let scale: Float = 1.0
+                let scaleBuf = MLXArray([scale], [1])
                 let x = (MLXRandom.normal([1, 1, 64], dtype: .float32) * Float(0.25)).asType(dtype)
                 let a = (MLXRandom.normal([64, rank], dtype: .float32) * Float(0.1)).asType(dtype)
-                let bScaled = (MLXRandom.normal([rank, 128], dtype: .float32) * Float(0.1)).asType(dtype)
+                let b = (MLXRandom.normal([rank, 128], dtype: .float32) * Float(0.1)).asType(dtype)
                 let yBase = (MLXRandom.normal([1, 1, 128], dtype: .float32) * Float(0.25)).asType(dtype)
-                let actual = FusedLoRADeltaKernel.apply(x: x, loraA: a, loraBScaled: bScaled, yBase: yBase)
-                let expected = FusedLoRADeltaKernel.fallback(x: x, loraA: a, loraBScaled: bScaled, yBase: yBase)
+                let actual = FusedLoRADeltaKernel.apply(x: x, loraA: a, loraB: b, yBase: yBase, scaleBuffer: scaleBuf)
+                let expected = FusedLoRADeltaKernel.fallback(x: x, loraA: a, loraB: b, yBase: yBase, scaleBuffer: scaleBuf)
                 eval(actual, expected)
                 #expect(actual.shape == expected.shape)
                 #expect(actual.dtype == dtype)
@@ -28,16 +30,17 @@ struct FusedLoRADeltaKernelTests {
     }
 
     @Test("FusedLoRADeltaKernel handles batched decode, odd shapes, small constant buffers, non-contiguous inputs, and mixed dtypes")
-    func kernelAdversarialEdgeCases() throws {
-        try withRandomState(MLXRandom.RandomState(seed: 2026)) {
+    func kernelAdversarialEdgeCases() {
+        withRandomState(MLXRandom.RandomState(seed: 2026)) {
             let cases: [(Int, Int, Int, Int)] = [(1, 1, 1, 1), (3, 7, 3, 17), (7, 33, 17, 65), (2, 129, 33, 257)]
             for (batch, inDim, rank, outDim) in cases {
+                let scaleBuf = MLXArray([Float(1.5)], [1])
                 let x = (MLXRandom.normal([batch, 1, inDim], dtype: .float32) * Float(0.2)).asType(.float16)
                 let a = (MLXRandom.normal([inDim, rank], dtype: .float32) * Float(0.1)).asType(.float16)
-                let bScaled = (MLXRandom.normal([rank, outDim], dtype: .float32) * Float(0.1)).asType(.float16)
+                let b = (MLXRandom.normal([rank, outDim], dtype: .float32) * Float(0.1)).asType(.float16)
                 let yBase = (MLXRandom.normal([batch, 1, outDim], dtype: .float32) * Float(0.2)).asType(.float16)
-                let actual = FusedLoRADeltaKernel.apply(x: x, loraA: a, loraBScaled: bScaled, yBase: yBase)
-                let expected = FusedLoRADeltaKernel.fallback(x: x, loraA: a, loraBScaled: bScaled, yBase: yBase)
+                let actual = FusedLoRADeltaKernel.apply(x: x, loraA: a, loraB: b, yBase: yBase, scaleBuffer: scaleBuf)
+                let expected = FusedLoRADeltaKernel.fallback(x: x, loraA: a, loraB: b, yBase: yBase, scaleBuffer: scaleBuf)
                 eval(actual, expected)
                 #expect(BatchProbe.maxAbs(actual.asType(.float32), expected.asType(.float32)) <= 1e-3)
             }
@@ -46,28 +49,36 @@ struct FusedLoRADeltaKernelTests {
     }
 
     @Test("FusedLoRADeltaKernel falls back cleanly for rank > 64, prefill T > 1, and useMetal = false")
-    func kernelFallbackPaths() throws {
-        try withRandomState(MLXRandom.RandomState(seed: 77)) {
+    func kernelFallbackPaths() {
+        withRandomState(MLXRandom.RandomState(seed: 77)) {
+            let scaleBuf = MLXArray([Float(1.0)], [1])
             let xPrefill = (MLXRandom.normal([1, 5, 64], dtype: .float32) * Float(0.2)).asType(.float16)
             let a8 = (MLXRandom.normal([64, 8], dtype: .float32) * Float(0.1)).asType(.float16)
             let b8 = (MLXRandom.normal([8, 64], dtype: .float32) * Float(0.1)).asType(.float16)
             let yPrefill = (MLXRandom.normal([1, 5, 64], dtype: .float32) * Float(0.2)).asType(.float16)
-            let actualPrefill = FusedLoRADeltaKernel.apply(x: xPrefill, loraA: a8, loraBScaled: b8, yBase: yPrefill)
-            let expectedPrefill = FusedLoRADeltaKernel.fallback(x: xPrefill, loraA: a8, loraBScaled: b8, yBase: yPrefill)
+            let actualPrefill = FusedLoRADeltaKernel.apply(x: xPrefill, loraA: a8, loraB: b8, yBase: yPrefill, scaleBuffer: scaleBuf)
+            let expectedPrefill = FusedLoRADeltaKernel.fallback(x: xPrefill, loraA: a8, loraB: b8, yBase: yPrefill, scaleBuffer: scaleBuf)
             eval(actualPrefill, expectedPrefill)
             #expect(BatchProbe.maxAbs(actualPrefill.asType(.float32), expectedPrefill.asType(.float32)) == 0)
+
+            let x2DPrefill = (MLXRandom.normal([FusedLoRADeltaKernel.maxDecodeBatch + 1, 64], dtype: .float32) * Float(0.2)).asType(.float16)
+            let y2DPrefill = (MLXRandom.normal([FusedLoRADeltaKernel.maxDecodeBatch + 1, 64], dtype: .float32) * Float(0.2)).asType(.float16)
+            let actual2DPrefill = FusedLoRADeltaKernel.apply(x: x2DPrefill, loraA: a8, loraB: b8, yBase: y2DPrefill, scaleBuffer: scaleBuf)
+            let expected2DPrefill = FusedLoRADeltaKernel.fallback(x: x2DPrefill, loraA: a8, loraB: b8, yBase: y2DPrefill, scaleBuffer: scaleBuf)
+            eval(actual2DPrefill, expected2DPrefill)
+            #expect(BatchProbe.maxAbs(actual2DPrefill.asType(.float32), expected2DPrefill.asType(.float32)) == 0)
 
             let xDecode = xPrefill[0..., 0..<1, 0...]
             let yDecode = yPrefill[0..., 0..<1, 0...]
             let a80 = (MLXRandom.normal([64, 80], dtype: .float32) * Float(0.05)).asType(.float16)
             let b80 = (MLXRandom.normal([80, 64], dtype: .float32) * Float(0.05)).asType(.float16)
-            let actualHighRank = FusedLoRADeltaKernel.apply(x: xDecode, loraA: a80, loraBScaled: b80, yBase: yDecode)
-            let expectedHighRank = FusedLoRADeltaKernel.fallback(x: xDecode, loraA: a80, loraBScaled: b80, yBase: yDecode)
+            let actualHighRank = FusedLoRADeltaKernel.apply(x: xDecode, loraA: a80, loraB: b80, yBase: yDecode, scaleBuffer: scaleBuf)
+            let expectedHighRank = FusedLoRADeltaKernel.fallback(x: xDecode, loraA: a80, loraB: b80, yBase: yDecode, scaleBuffer: scaleBuf)
             eval(actualHighRank, expectedHighRank)
             #expect(BatchProbe.maxAbs(actualHighRank.asType(.float32), expectedHighRank.asType(.float32)) == 0)
 
-            let actualCPU = FusedLoRADeltaKernel.apply(x: xDecode, loraA: a8, loraBScaled: b8, yBase: yDecode, useMetal: false)
-            let expectedCPU = FusedLoRADeltaKernel.fallback(x: xDecode, loraA: a8, loraBScaled: b8, yBase: yDecode)
+            let actualCPU = FusedLoRADeltaKernel.apply(x: xDecode, loraA: a8, loraB: b8, yBase: yDecode, scaleBuffer: scaleBuf, useMetal: false)
+            let expectedCPU = FusedLoRADeltaKernel.fallback(x: xDecode, loraA: a8, loraB: b8, yBase: yDecode, scaleBuffer: scaleBuf)
             eval(actualCPU, expectedCPU)
             #expect(BatchProbe.maxAbs(actualCPU.asType(.float32), expectedCPU.asType(.float32)) == 0)
         }
@@ -114,38 +125,40 @@ struct FusedLoRADeltaKernelTests {
         )
         let fast = try #require(served as? FastServedLoRAContainer)
         verifyEligibility(stock: stock, in: model)
-        try verifyRoundTrip(model: model, fast: fast, quantized: quantized, plain: plain, expected: expected, tol: tolerance(for: dtype))
+        let modelTol: Float = dtype == .bfloat16 ? 3e-2 : 5e-3
+        try verifyRoundTrip(model: model, fast: fast, quantized: quantized, plain: plain, expected: expected, tol: modelTol)
         try verifyUnusedKeyRollback(model: model, stock: stock, plain: plain)
     }
 }
 
 extension FusedLoRADeltaKernelTests {
     private func verifyNonContiguousMixedAndZero() {
+        let scaleBuf = MLXArray([Float(1.0)], [1])
         let rawX = (MLXRandom.normal([64, 3], dtype: .float32) * Float(0.2)).asType(.float16).transposed()
         let a = (MLXRandom.normal([64, 8], dtype: .float32) * Float(0.1)).asType(.float16)
-        let bScaled = (MLXRandom.normal([8, 48], dtype: .float32) * Float(0.1)).asType(.float16)
+        let b = (MLXRandom.normal([8, 48], dtype: .float32) * Float(0.1)).asType(.float16)
         let y2D = (MLXRandom.normal([3, 48], dtype: .float32) * Float(0.2)).asType(.float16)
-        let actual2D = FusedLoRADeltaKernel.apply(x: rawX, loraA: a, loraBScaled: bScaled, yBase: y2D)
-        let expected2D = FusedLoRADeltaKernel.fallback(x: rawX, loraA: a, loraBScaled: bScaled, yBase: y2D)
+        let actual2D = FusedLoRADeltaKernel.apply(x: rawX, loraA: a, loraB: b, yBase: y2D, scaleBuffer: scaleBuf)
+        let expected2D = FusedLoRADeltaKernel.fallback(x: rawX, loraA: a, loraB: b, yBase: y2D, scaleBuffer: scaleBuf)
         eval(actual2D, expected2D)
         #expect(BatchProbe.maxAbs(actual2D.asType(.float32), expected2D.asType(.float32)) <= 1e-3)
 
-        let actual1D = FusedLoRADeltaKernel.apply(x: rawX[0], loraA: a, loraBScaled: bScaled, yBase: y2D[0])
-        let expected1D = FusedLoRADeltaKernel.fallback(x: rawX[0], loraA: a, loraBScaled: bScaled, yBase: y2D[0])
+        let actual1D = FusedLoRADeltaKernel.apply(x: rawX[0], loraA: a, loraB: b, yBase: y2D[0], scaleBuffer: scaleBuf)
+        let expected1D = FusedLoRADeltaKernel.fallback(x: rawX[0], loraA: a, loraB: b, yBase: y2D[0], scaleBuffer: scaleBuf)
         eval(actual1D, expected1D)
         #expect(BatchProbe.maxAbs(actual1D.asType(.float32), expected1D.asType(.float32)) <= 1e-3)
 
         let xMix = (MLXRandom.normal([1, 1, 64], dtype: .float32) * Float(0.2)).asType(.bfloat16)
         let yMix = (MLXRandom.normal([1, 1, 48], dtype: .float32) * Float(0.2)).asType(.bfloat16)
-        let bMix = bScaled.asType(.bfloat16)
-        let actualMix = FusedLoRADeltaKernel.apply(x: xMix, loraA: a, loraBScaled: bMix, yBase: yMix)
-        let expectedMix = FusedLoRADeltaKernel.fallback(x: xMix, loraA: a, loraBScaled: bMix, yBase: yMix)
+        let bMix = b.asType(.bfloat16)
+        let actualMix = FusedLoRADeltaKernel.apply(x: xMix, loraA: a, loraB: bMix, yBase: yMix, scaleBuffer: scaleBuf)
+        let expectedMix = FusedLoRADeltaKernel.fallback(x: xMix, loraA: a, loraB: bMix, yBase: yMix, scaleBuffer: scaleBuf)
         eval(actualMix, expectedMix)
         #expect(actualMix.dtype == .bfloat16)
         #expect(BatchProbe.maxAbs(actualMix.asType(.float32), expectedMix.asType(.float32)) <= 1e-2)
 
         let yZeroBase = y2D[0..<1].reshaped(1, 1, 48)
-        let zeroOut = FusedLoRADeltaKernel.apply(x: MLXArray.zeros([1, 1, 64], dtype: .float16), loraA: a, loraBScaled: bScaled, yBase: yZeroBase)
+        let zeroOut = FusedLoRADeltaKernel.apply(x: MLXArray.zeros([1, 1, 64], dtype: .float16), loraA: a, loraB: b, yBase: yZeroBase, scaleBuffer: scaleBuf)
         eval(zeroOut)
         #expect(BatchProbe.maxAbs(zeroOut.asType(.float32), yZeroBase.asType(.float32)) == 0)
     }
@@ -167,6 +180,13 @@ extension FusedLoRADeltaKernelTests {
             #expect(BatchProbe.maxAbs(act.asType(.float32), ref.asType(.float32)) <= tol)
         }
         let xOne = (MLXRandom.normal([1, 1, 64], dtype: .float32) * Float(0.2)).asType(dtype)
+        let updatedB = loraB * Float(0.25)
+        fast.update(parameters: ModuleParameters.unflattened(["lora_b": updatedB]))
+        stock.update(parameters: ModuleParameters.unflattened(["lora_b": updatedB]))
+        let refUpdated = stock(xOne)
+        let actUpdated = fast(xOne)
+        eval(refUpdated, actUpdated)
+        #expect(BatchProbe.maxAbs(actUpdated.asType(.float32), refUpdated.asType(.float32)) <= tol)
         fast.loraEnabled = false
         let plain = dense(xOne)
         let off = fast(xOne)
@@ -275,13 +295,17 @@ extension FusedLoRADeltaKernelTests {
         var flat = Dictionary(uniqueKeysWithValues: stock.parameters.flattened())
         flat["missing.lora_a"] = MLXArray.ones([64, 8])
         let bad = FastServedLoRAContainer(
-            wrapping: LoRAContainer(configuration: stock.configuration, parameters: ModuleParameters.unflattened(flat)),
-            model: model
+            wrapping: LoRAContainer(configuration: stock.configuration, parameters: ModuleParameters.unflattened(flat))
         )
         #expect(throws: BasaltError.self) { try bad.load(into: model) }
         #expect(MLXInferenceEngine.loraModules(of: model).isEmpty)
         let afterError = try greedyTrace(model, steps: 6)
         #expect(BatchProbe.maxAbs(afterError.logits, plain.logits) == 0)
+
+        let ok = FastServedLoRAContainer(wrapping: stock)
+        try ok.load(into: model)
+        defer { ok.unload(from: model) }
+        #expect(throws: BasaltError.self) { try ok.load(into: model) }
     }
 
     private func tolerance(for dtype: DType) -> Float {

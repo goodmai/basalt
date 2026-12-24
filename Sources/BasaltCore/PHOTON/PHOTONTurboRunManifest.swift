@@ -139,21 +139,29 @@ public struct PHOTONTurboRunManifest: Sendable, Codable, Equatable {
     }
 
     public static func validateSyncURI(_ uri: String, path: String = "turbo_run_manifest.json") throws(BasaltError) {
+        let lowered = uri.lowercased()
         guard !uri.isEmpty, uri == uri.trimmingCharacters(in: .whitespacesAndNewlines),
+              !uri.contains("\\"), !lowered.contains("%00"), !lowered.contains("%2e%2e"),
               !uri.unicodeScalars.contains(where: { $0.value < 0x20 || CharacterSet.whitespacesAndNewlines.contains($0) })
         else {
-            throw .modelConfigurationInvalid(path: path, reason: "diloco_sync_uri is empty or contains whitespace/control chars")
+            throw .modelConfigurationInvalid(path: path, reason: "diloco_sync_uri contains invalid characters or escape sequences")
         }
         guard let components = URLComponents(string: uri),
               let scheme = components.scheme?.lowercased(),
-              allowedSyncSchemes.contains(scheme)
+              allowedSyncSchemes.contains(scheme),
+              components.user == nil, components.password == nil,
+              components.query == nil, components.fragment == nil
         else {
-            throw .modelConfigurationInvalid(path: path, reason: "diloco_sync_uri scheme must be file, https, or loopback http")
+            throw .modelConfigurationInvalid(path: path, reason: "diloco_sync_uri must use file, https, or loopback http without userinfo/query/fragment")
         }
         if scheme == "file" {
             let host = components.host?.lowercased() ?? ""
-            guard host.isEmpty || host == "localhost", components.path.hasPrefix("/") else {
-                throw .modelConfigurationInvalid(path: path, reason: "file diloco_sync_uri must use localhost/empty host and absolute path")
+            guard host.isEmpty || host == "localhost",
+                  components.path.hasPrefix("/"),
+                  !components.path.contains("\0"),
+                  !components.path.split(separator: "/").contains("..")
+            else {
+                throw .modelConfigurationInvalid(path: path, reason: "file diloco_sync_uri must use localhost/empty host and clean absolute path")
             }
             return
         }

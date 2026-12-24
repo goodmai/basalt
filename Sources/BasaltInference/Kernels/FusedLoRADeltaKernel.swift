@@ -3,6 +3,7 @@ import MLX
 
 public enum FusedLoRADeltaKernel {
     public static let maxFusedRank = 64
+    public static let maxDecodeBatch = 16
     public static let supportedDTypes: Set<DType> = [.float16, .bfloat16, .float32]
     private static let threadsPerGroup = 256
     private static let tileRSmall = 8
@@ -10,7 +11,7 @@ public enum FusedLoRADeltaKernel {
 
     private static let kernel = MLXFast.metalKernel(
         name: "basalt_fused_lora_delta",
-        inputNames: ["x", "lora_a", "lora_b_scaled", "y_base"],
+        inputNames: ["x", "lora_a", "lora_b", "y_base", "scale_buf"],
         outputNames: ["y_out"],
         source: FusedLoRADeltaMSL.source,
         header: FusedLoRADeltaMSL.header,
@@ -26,19 +27,22 @@ public enum FusedLoRADeltaKernel {
     public static func apply(
         x: MLXArray,
         loraA: MLXArray,
-        loraBScaled: MLXArray,
+        loraB: MLXArray,
         yBase: MLXArray,
+        scaleBuffer: MLXArray,
         useMetal: Bool = true
     ) -> MLXArray {
         guard useMetal,
-              let dispatch = resolveDispatch(x: x, loraA: loraA, loraBScaled: loraBScaled, yBase: yBase)
+              scaleBuffer.size == 1,
+              scaleBuffer.dtype == .float32,
+              let dispatch = resolveDispatch(x: x, loraA: loraA, loraB: loraB, yBase: yBase)
         else {
-            return fallback(x: x, loraA: loraA, loraBScaled: loraBScaled, yBase: yBase)
+            return fallback(x: x, loraA: loraA, loraB: loraB, yBase: yBase, scaleBuffer: scaleBuffer)
         }
         let tileR = dispatch.rank <= tileRSmall ? tileRSmall : tileRLarge
         let groupsO = (dispatch.outDim + threadsPerGroup - 1) / threadsPerGroup
         return kernel(
-            [x, loraA, loraBScaled, yBase],
+            [x, loraA, loraB, yBase, scaleBuffer],
             template: [("TY", yBase.dtype), ("TILE_R", tileR)],
             grid: (threadsPerGroup, groupsO, dispatch.batch),
             threadGroup: (threadsPerGroup, 1, 1),
@@ -50,11 +54,12 @@ public enum FusedLoRADeltaKernel {
     public static func fallback(
         x: MLXArray,
         loraA: MLXArray,
-        loraBScaled: MLXArray,
-        yBase: MLXArray
+        loraB: MLXArray,
+        yBase: MLXArray,
+        scaleBuffer: MLXArray
     ) -> MLXArray {
         let hidden = matmul(x, loraA)
-        let delta = matmul(hidden, loraBScaled)
+        let delta = matmul(hidden, loraB).asType(.float32) * scaleBuffer
         return yBase + (delta.dtype == yBase.dtype ? delta : delta.asType(yBase.dtype))
     }
 
@@ -65,7 +70,7 @@ public enum FusedLoRADeltaKernel {
             return x.dim(0)
         }
         if x.ndim == 2 {
-            guard yBase.dim(0) == x.dim(0) else { return nil }
+            guard yBase.dim(0) == x.dim(0), x.dim(0) <= maxDecodeBatch else { return nil }
             return x.dim(0)
         }
         return 1
@@ -74,35 +79,35 @@ public enum FusedLoRADeltaKernel {
     private static func hasSupportedDTypes(
         x: MLXArray,
         loraA: MLXArray,
-        loraBScaled: MLXArray,
+        loraB: MLXArray,
         yBase: MLXArray
     ) -> Bool {
         supportedDTypes.contains(x.dtype)
             && supportedDTypes.contains(loraA.dtype)
-            && supportedDTypes.contains(loraBScaled.dtype)
+            && supportedDTypes.contains(loraB.dtype)
             && supportedDTypes.contains(yBase.dtype)
     }
 
     private static func resolveDispatch(
         x: MLXArray,
         loraA: MLXArray,
-        loraBScaled: MLXArray,
+        loraB: MLXArray,
         yBase: MLXArray
     ) -> DispatchSpec? {
         guard Device.defaultDevice() == .gpu,
               let batch = resolveBatch(x: x, yBase: yBase),
               batch > 0,
               loraA.ndim == 2,
-              loraBScaled.ndim == 2
+              loraB.ndim == 2
         else { return nil }
         let inDim = loraA.dim(0)
         let rank = loraA.dim(1)
-        let outDim = loraBScaled.dim(1)
+        let outDim = loraB.dim(1)
         guard inDim > 0, rank > 0, rank <= maxFusedRank, outDim > 0,
-              loraBScaled.dim(0) == rank,
+              loraB.dim(0) == rank,
               x.dim(-1) == inDim,
               yBase.dim(-1) == outDim,
-              hasSupportedDTypes(x: x, loraA: loraA, loraBScaled: loraBScaled, yBase: yBase)
+              hasSupportedDTypes(x: x, loraA: loraA, loraB: loraB, yBase: yBase)
         else { return nil }
         return DispatchSpec(batch: batch, rank: rank, outDim: outDim)
     }

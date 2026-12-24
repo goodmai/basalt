@@ -12,8 +12,10 @@ public final class PHOTONLevelCache: KVCache {
     public package(set) var encoderReleased = false
     public var offset = 0
     package var slots: [MLXArray?]
+    package var engramStepCache: PHOTONEngramStepCache?
     private var pendingSlotIndices: [Int]?
     private var compactSlotsCount: Int?
+    private var pendingEngramMeta: (maxOrder: Int, offset: Int, hasTrailing: Bool)?
 
     package var extraBase: Int { 2 * (encoderLayers + decoderLayers) }
 
@@ -59,18 +61,31 @@ public final class PHOTONLevelCache: KVCache {
     public func innerState() -> [MLXArray] { slots.compactMap { $0 } }
 
     public var state: [MLXArray] {
-        get { innerState() }
+        get {
+            guard let ec = engramStepCache, let trailing = ec.trailingTokens else { return innerState() }
+            return innerState() + [trailing]
+        }
         set {
             slots = Array(repeating: nil, count: slots.count)
-            if let indices = pendingSlotIndices, indices.count == newValue.count {
-                assignSlots(values: newValue, indices: indices)
+            var slotValues = newValue
+            if let engramMeta = pendingEngramMeta {
+                let ec = PHOTONEngramStepCache(maxOrder: engramMeta.maxOrder)
+                if engramMeta.hasTrailing, let trailing = slotValues.popLast() {
+                    ec.state = [trailing]
+                }
+                ec.metaState = [String(engramMeta.offset)]
+                engramStepCache = ec
+                pendingEngramMeta = nil
+            }
+            if let indices = pendingSlotIndices, indices.count == slotValues.count {
+                assignSlots(values: slotValues, indices: indices)
                 pendingSlotIndices = nil
                 compactSlotsCount = nil
             } else {
-                for idx in 0 ..< min(slots.count, newValue.count) {
-                    slots[idx] = newValue[idx]
+                for idx in 0 ..< min(slots.count, slotValues.count) {
+                    slots[idx] = slotValues[idx]
                 }
-                compactSlotsCount = newValue.count
+                compactSlotsCount = slotValues.count
             }
         }
     }
@@ -80,7 +95,11 @@ public final class PHOTONLevelCache: KVCache {
             let indices = slots.enumerated()
                 .compactMap { $0.element == nil ? nil : String($0.offset) }
                 .joined(separator: ",")
-            return [String(offset), encoderReleased ? "1" : "0", indices]
+            var out = [String(offset), encoderReleased ? "1" : "0", indices]
+            if let ec = engramStepCache {
+                out.append("\(ec.maxOrder):\(ec.offset):\(ec.trailingTokens == nil ? 0 : 1)")
+            }
+            return out
         }
         set {
             if let first = newValue.first, let stored = Int(first) {
@@ -91,6 +110,12 @@ public final class PHOTONLevelCache: KVCache {
             }
             if newValue.count > 2 {
                 restoreSlotIndices(newValue[2].split(separator: ",").compactMap { Int($0) })
+            }
+            if newValue.count > 3 {
+                let parts = newValue[3].split(separator: ":").compactMap { Int($0) }
+                if parts.count == 3 {
+                    pendingEngramMeta = (maxOrder: max(1, parts[0]), offset: max(0, parts[1]), hasTrailing: parts[2] != 0)
+                }
             }
         }
     }
@@ -168,6 +193,7 @@ public final class PHOTONLevelCache: KVCache {
         copied.slots = slots.map { $0.map { $0 + MLXArray(Float(0)).asType($0.dtype) } }
         copied.offset = offset
         copied.encoderReleased = encoderReleased
+        copied.engramStepCache = engramStepCache?.copy() as? PHOTONEngramStepCache
         return copied
     }
 }
