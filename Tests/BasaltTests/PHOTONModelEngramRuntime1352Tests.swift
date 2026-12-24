@@ -1007,6 +1007,8 @@ private enum PHOTONModelEngramR10Support {
             MLXArray.zeros([1, 2, h + 1], dtype: .float32),
             MLXArray.zeros([2, 2, h], dtype: .float32),
             MLXArray.zeros([1, 2, h], dtype: .int32),
+            MLXArray.zeros([1, 2], dtype: .float32),
+            MLXArray(Float(0)),
         ]
         for bad in malformed {
             let tampered0 = try #require(replaceProjectedSlot(in: baseCache[0], with: bad))
@@ -1033,8 +1035,25 @@ private enum PHOTONModelEngramR10Support {
                 #expect(PHOTONModelEngramRuntimeSupport.maxAbsDiff(sLogits, refLogits) == 0)
                 #expect(stream[0].validatedLastProjectedHidden(hiddenDim: h) == nil)
                 #expect(model.verifyDFlash4Chunk(anchorToken: nil, draftTokens: [3], caches: stream, mode: .hierGen, completeBoundary: true) == empty)
+                try verifyMalformedTrimClearsSlot(model: model, states: states, metas: metas, metaFirst: metaFirst, empty: empty)
             }
         }
+    }
+
+    static func verifyMalformedTrimClearsSlot(
+        model: PHOTONModel,
+        states: [[MLXArray]],
+        metas: [[String]],
+        metaFirst: Bool,
+        empty: PHOTONDFlash4VerificationResult
+    ) throws {
+        let trimTarget = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        PHOTONModelEngramR9Support.importLevels(into: trimTarget, states: states, metas: metas, metaFirst: metaFirst)
+        #expect(try #require(trimTarget[0].lastDecoderOutput).ndim == 3)
+        #expect(trimTarget.trim(toTokenOffset: 4))
+        #expect(trimTarget[0][trimTarget[0].extraBase + PHOTONLevelCache.ExtraSlot.projectedHiddenBuffer] == nil)
+        #expect(trimTarget.allSatisfy { $0.offset == 4 })
+        #expect(model.verifyDFlash4Chunk(anchorToken: nil, draftTokens: [3], caches: trimTarget, mode: .hierGen, completeBoundary: true) == empty)
     }
 }
 
