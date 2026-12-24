@@ -11,6 +11,7 @@ package struct PHOTONLevelCacheSnapshot {
     package let encoderReleased: Bool
     package let slots: [MLXArray?]
     package var engramMaxOrder: Int? = nil
+    package var engramHistoryCapacity: Int? = nil
     package var engramOffset: Int? = nil
     package var engramTrailingTokens: MLXArray? = nil
 }
@@ -38,6 +39,17 @@ package struct PHOTONCacheSnapshot {
             ) {
                 return false
             }
+            if let maxOrder = level.engramMaxOrder, let engramOffset = level.engramOffset {
+                let target = max(0, targetOffset)
+                if target > 0 && target != engramOffset {
+                    guard target < engramOffset else { return false }
+                    let required = min(target, max(0, maxOrder - 1))
+                    if required > 0 {
+                        let available = (level.engramTrailingTokens?.dim(1) ?? 0) - (engramOffset - target)
+                        guard available >= required else { return false }
+                    }
+                }
+            }
             prevCum *= Swift.max(1, level.chunkFactor)
         }
         return true
@@ -55,6 +67,7 @@ extension PHOTONLevelCache {
             encoderReleased: encoderReleased,
             slots: slots.map { $0.map { contiguous($0) } },
             engramMaxOrder: engramStepCache?.maxOrder,
+            engramHistoryCapacity: engramStepCache?.historyCapacity,
             engramOffset: engramStepCache?.offset,
             engramTrailingTokens: engramStepCache?.trailingTokens.map { contiguous($0) }
         )
@@ -73,7 +86,11 @@ extension PHOTONLevelCache {
         offset = snapshot.offset
         encoderReleased = snapshot.encoderReleased
         if let maxOrder = snapshot.engramMaxOrder {
-            let restored = PHOTONEngramStepCache(maxOrder: maxOrder)
+            let defaultCap = max(maxOrder - 1, chunkFactor + maxOrder - 2)
+            let restored = PHOTONEngramStepCache(
+                maxOrder: maxOrder,
+                historyCapacity: snapshot.engramHistoryCapacity ?? defaultCap
+            )
             restored.state = snapshot.engramTrailingTokens.map { [$0] } ?? []
             restored.metaState = [String(snapshot.engramOffset ?? 0)]
             engramStepCache = restored
@@ -129,12 +146,15 @@ extension PHOTONLevelCache {
     }
 
     package func canTrimExact(toTokenOffset targetOffset: Int, cumulativePreviousFactor: Int = 1) -> Bool {
-        Self.canTrimExact(
+        guard Self.canTrimExact(
             from: offset,
             to: targetOffset,
             chunkFactor: chunkFactor,
             cumulativePreviousFactor: cumulativePreviousFactor
-        )
+        ) else {
+            return false
+        }
+        return engramStepCache?.canRewind(to: max(0, targetOffset)) ?? true
     }
 
     @discardableResult
@@ -197,15 +217,16 @@ extension Array where Element == PHOTONLevelCache {
             }
             prevCum *= Swift.max(1, cache.chunkFactor)
         }
+        let backup = captureSnapshot()
         prevCum = 1
-        var allExact = true
         for cache in self {
             if !cache.trim(toTokenOffset: targetOffset, cumulativePreviousFactor: prevCum) {
-                allExact = false
+                restore(from: backup)
+                return false
             }
             prevCum *= Swift.max(1, cache.chunkFactor)
         }
-        return allExact
+        return true
     }
 }
 

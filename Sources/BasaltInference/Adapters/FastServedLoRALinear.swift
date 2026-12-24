@@ -104,23 +104,25 @@ public struct FastServedLoRAContainer: ModelAdapter, Sendable {
             model.namedModules().map { (ObjectIdentifier($0.1), $0.0) },
             uniquingKeysWith: { first, _ in first }
         )
-        let used = try replaceMatchingLayers(in: layers, keys: keys, blockPaths: blockPaths, flat: flat)
-        if !used.isEmpty {
-            model.invalidateCompiledTraces()
-        }
+        let (staged, used) = try stageMatchingLayers(in: layers, keys: keys, blockPaths: blockPaths, flat: flat)
         let unused = flat.keys.filter { !used.contains($0) }.sorted()
         guard unused.isEmpty else {
-            if !used.isEmpty { unload(from: model) }
             throw BasaltError.invalidRequestStructure(details: "adapter: unused parameter key(s) \(unused.joined(separator: ", "))")
         }
+        guard !staged.isEmpty else { return }
+        for (layer, updates) in staged {
+            layer.update(modules: .unflattened(updates))
+        }
+        model.invalidateCompiledTraces()
     }
 
-    private func replaceMatchingLayers(
+    private func stageMatchingLayers(
         in layers: ArraySlice<Module>,
         keys: [String],
         blockPaths: [ObjectIdentifier: String],
         flat: [String: MLXArray]
-    ) throws -> Set<String> {
+    ) throws -> ([(Module, [(String, Module)])], Set<String>) {
+        var staged: [(Module, [(String, Module)])] = []
         var used: Set<String> = []
         let scale = configuration.loraParameters.scale
         for layer in layers {
@@ -142,10 +144,10 @@ public struct FastServedLoRAContainer: ModelAdapter, Sendable {
                 used.insert(bKey)
             }
             if !updates.isEmpty {
-                layer.update(modules: .unflattened(updates))
+                staged.append((layer, updates))
             }
         }
-        return used
+        return (staged, used)
     }
 
     public func fuse(with model: any LanguageModel) throws {

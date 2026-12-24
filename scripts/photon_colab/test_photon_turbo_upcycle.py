@@ -140,6 +140,7 @@ class TestDiLoCoAndSidecarAndCLI(unittest.TestCase):
             train_out = tmp_path / "trainer"
             cfg = runner.parse_args(
                 [
+                    "--synthetic",
                     "--run-id",
                     "test-turbo-1351",
                     "--steps",
@@ -166,7 +167,9 @@ class TestDiLoCoAndSidecarAndCLI(unittest.TestCase):
             )
             self.assertEqual(disk_manifest["global_step"], 6)
             self.assertEqual(disk_manifest["diloco_sync_count"], 3)
-            self.assertEqual(disk_manifest["fp8_backend"], "bf16_fallback")
+            self.assertEqual(disk_manifest["execution_mode"], "synthetic")
+            self.assertTrue(disk_manifest["synthetic"])
+            self.assertEqual(disk_manifest["fp8_backend"], "disabled")
             self.assertTrue(math.isfinite(disk_manifest["ce_loss"]))
             self.assertTrue(math.isfinite(disk_manifest["kl_loss"]))
             self.assertTrue(math.isfinite(disk_manifest["jepa_loss"]))
@@ -177,6 +180,7 @@ class TestDiLoCoAndSidecarAndCLI(unittest.TestCase):
             sidecar_out = tmp_path / "sidecar"
             rc = runner.main(
                 [
+                    "--synthetic",
                     "--run-id",
                     "test-sidecar-1351",
                     "--role",
@@ -195,7 +199,12 @@ class TestDiLoCoAndSidecarAndCLI(unittest.TestCase):
                 (sidecar_out / "turbo_run_manifest.json").read_text(encoding="utf-8")
             )
             self.assertEqual(heartbeat["role"], "teacher-eval-worker")
+            self.assertEqual(heartbeat["execution_mode"], "synthetic")
+            self.assertTrue(heartbeat["synthetic"])
             self.assertEqual(heartbeat["step"], 2)
+            self.assertEqual(sidecar_manifest["execution_mode"], "synthetic")
+            self.assertTrue(sidecar_manifest["synthetic"])
+            self.assertEqual(sidecar_manifest["fp8_backend"], "disabled")
             self.assertEqual(sidecar_manifest["stage"], "stage0_teacher_cache")
             self.assertEqual(sidecar_manifest["heartbeat_step"], 2)
 
@@ -237,15 +246,35 @@ class TestDiLoCoAndSidecarAndCLI(unittest.TestCase):
                 runner.validate_sync_uri(bad_uri)
 
         with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
             jepa_manifest = runner.run_trainer(
                 runner.TurboUpcycleConfig(
                     run_id="test-jepa-null-parity",
                     stage="stage2_latent_jepa",
                     steps=1,
-                    output_dir=Path(tmp_dir),
+                    output_dir=tmp_path,
+                    synthetic=True,
                 )
             )
             self.assertIsNone(jepa_manifest["parity_max_abs_diff"])
+            self.assertEqual(jepa_manifest["execution_mode"], "synthetic")
+            self.assertTrue(jepa_manifest["synthetic"])
+
+            real_dir = tmp_path / "real"
+            real_dir.mkdir()
+            alias_dir = tmp_path / "alias"
+            alias_dir.symlink_to(real_dir)
+            with self.assertRaises(ValueError):
+                runner._atomic_write_json(alias_dir / "new" / "out.json", jepa_manifest)
+            self.assertFalse((real_dir / "new").exists())
+
+            secret_target = real_dir / "target.json"
+            secret_target.write_text("keep-me\n", encoding="utf-8")
+            file_link = real_dir / "link.json"
+            file_link.symlink_to(secret_target)
+            with self.assertRaises(ValueError):
+                runner._atomic_write_json(file_link, jepa_manifest)
+            self.assertEqual(secret_target.read_text(encoding="utf-8"), "keep-me\n")
 
         redirect_handler = runner._NoRedirectHandler()
         with self.assertRaises(ValueError):
@@ -259,13 +288,15 @@ class TestDiLoCoAndSidecarAndCLI(unittest.TestCase):
             )
 
         for bad_argv in (
-            ["--steps", "0"],
-            ["--diloco-inner-steps", "0"],
-            ["--diloco-sync-uri", "http://evil.example.com/sync"],
-            ["--softcap", "-1"],
-            ["--top-k", "0"],
-            ["--rho1-keep-fraction", "1.5"],
-            ["--sidecar-max-ticks", "0"],
+            ["--steps", "1"],
+            ["--synthetic", "--diloco-sync-uri", "https://sync.example.com/v1"],
+            ["--synthetic", "--steps", "0"],
+            ["--synthetic", "--diloco-inner-steps", "0"],
+            ["--synthetic", "--diloco-sync-uri", "http://evil.example.com/sync"],
+            ["--synthetic", "--softcap", "-1"],
+            ["--synthetic", "--top-k", "0"],
+            ["--synthetic", "--rho1-keep-fraction", "1.5"],
+            ["--synthetic", "--sidecar-max-ticks", "0"],
         ):
             self.assertEqual(runner.main(bad_argv), 2, msg=str(bad_argv))
 

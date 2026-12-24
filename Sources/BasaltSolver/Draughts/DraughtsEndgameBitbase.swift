@@ -23,7 +23,15 @@ public struct DraughtsMaterialSignature: Hashable, Sendable, Equatable {
     public let opponentMen: Int
     public let opponentKings: Int
 
-    public var totalPieces: Int { ownMen + ownKings + opponentMen + opponentKings }
+    public var checkedTotalPieces: Int? {
+        guard ownMen >= 0, ownKings >= 0, opponentMen >= 0, opponentKings >= 0 else { return nil }
+        let (own, o1) = ownMen.addingReportingOverflow(ownKings)
+        let (opp, o2) = opponentMen.addingReportingOverflow(opponentKings)
+        let (total, o3) = own.addingReportingOverflow(opp)
+        return (o1 || o2 || o3) ? nil : total
+    }
+
+    public var totalPieces: Int { checkedTotalPieces ?? Int.max }
     public var flipped: DraughtsMaterialSignature {
         DraughtsMaterialSignature(ownMen: opponentMen, ownKings: opponentKings, opponentMen: ownMen, opponentKings: ownKings)
     }
@@ -403,8 +411,16 @@ private enum DraughtsBitbaseGenerator {
     }
 
     private static func isValidSeed(_ s: DraughtsMaterialSignature, maxPieces: Int) -> Bool {
-        s.ownMen >= 0 && s.ownKings >= 0 && s.opponentMen >= 0 && s.opponentKings >= 0
-            && (s.ownMen + s.ownKings) >= 1 && (s.opponentMen + s.opponentKings) >= 1 && s.totalPieces <= maxPieces
+        guard maxPieces >= 2 else { return false }
+        let range = 0 ... maxPieces
+        guard range.contains(s.ownMen), range.contains(s.ownKings),
+              range.contains(s.opponentMen), range.contains(s.opponentKings) else {
+            return false
+        }
+        let (own, o1) = s.ownMen.addingReportingOverflow(s.ownKings)
+        let (opp, o2) = s.opponentMen.addingReportingOverflow(s.opponentKings)
+        let (total, o3) = own.addingReportingOverflow(opp)
+        return !o1 && !o2 && !o3 && own >= 1 && opp >= 1 && total <= maxPieces
     }
 
     static func buildDraughts100(slices: [DraughtsMaterialSignature], maxPositions: Int) throws(DraughtsBitbaseError) -> [DraughtsBitbaseKey: UInt32] {

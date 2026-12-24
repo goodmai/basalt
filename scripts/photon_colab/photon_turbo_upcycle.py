@@ -23,7 +23,10 @@ SCRIPT_DIR: Final[Path] = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import photon_safe_io as safe_io  # noqa: E402
 import turbo_photon_ops as ops  # noqa: E402
+
+type ExecutionMode = Literal["synthetic", "production"]
 
 type StageName = Literal[
     "stage0_teacher_cache",
@@ -124,6 +127,8 @@ class SidecarHeartbeat(TypedDict):
     schema_version: int
     run_id: str
     role: WorkerRole
+    execution_mode: ExecutionMode
+    synthetic: bool
     step: int
     stage: StageName
     teacher_eval_loss: float
@@ -134,6 +139,8 @@ class TurboRunManifestDict(TypedDict):
     schema_version: int
     run_id: str
     role: WorkerRole
+    execution_mode: ExecutionMode
+    synthetic: bool
     stage: StageName
     completed_stages: list[StageName]
     global_step: int
@@ -178,8 +185,13 @@ class TurboUpcycleConfig:
     sidecar_max_ticks: int = 1
     sidecar_interval_sec: float = 0.0
     seed: int = 1351
+    synthetic: bool = False
 
     def validated(self) -> TurboUpcycleConfig:
+        if not self.synthetic:
+            raise ValueError(
+                "production training mode is not implemented yet; pass --synthetic to run the synthetic smoke/parity driver"
+            )
         if not self.run_id.strip():
             raise ValueError("run_id must not be empty")
         if self.steps < 1:
@@ -189,7 +201,16 @@ class TurboUpcycleConfig:
                 f"diloco_inner_steps must be >= 1, got {self.diloco_inner_steps}"
             )
         if self.diloco_sync_uri is not None:
-            validate_sync_uri(self.diloco_sync_uri)
+            validated_uri = validate_sync_uri(self.diloco_sync_uri)
+            parsed_sync = urlsplit(validated_uri)
+            sync_scheme = parsed_sync.scheme.lower()
+            sync_host = (parsed_sync.hostname or "").lower()
+            if self.synthetic and sync_scheme != "file" and not (
+                sync_scheme == "http" and sync_host in LOOPBACK_HOSTS
+            ):
+                raise ValueError(
+                    f"Synthetic mode only permits file:// or loopback http:// diloco_sync_uri, got {self.diloco_sync_uri!r}"
+                )
         if not math.isfinite(self.diloco_outer_lr) or self.diloco_outer_lr <= 0.0:
             raise ValueError(
                 f"diloco_outer_lr must be finite and > 0, got {self.diloco_outer_lr}"
@@ -700,28 +721,7 @@ class _NoRedirectHandler(HTTPRedirectHandler):
 
 
 def _atomic_write_json(path: Path, payload: JsonPayload) -> None:
-    if path.is_symlink():
-        raise ValueError(f"Refusing symlink target in output path: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    for ancestor in (path.parent, *path.parent.parents):
-        if ancestor.is_symlink():
-            if (
-                sys.platform == "darwin"
-                and ancestor in (Path("/var"), Path("/tmp"), Path("/etc"))
-                and str(ancestor.resolve()) == f"/private{ancestor}"
-            ):
-                continue
-            raise ValueError(f"Refusing symlink directory in output path: {ancestor}")
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2, sort_keys=False, allow_nan=False)
-            handle.write("\n")
-        os.replace(tmp_name, path)
-    except Exception:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
-        raise
+    safe_io.safe_atomic_write_json(path, payload, sort_keys=False)
 
 
 def push_diloco_sync_payload(uri: str, payload: DiLoCoSyncPayload) -> Path | None:
@@ -780,7 +780,7 @@ def run_teacher_eval_sidecar(config: TurboUpcycleConfig) -> TurboRunManifestDict
         seed=cfg.seed,
         top_k=cfg.top_k,
     )
-    fp8_report = resolve_fp8_te_dispatch(requested=cfg.fp8_te)
+    fp8_backend: FP8Backend = "disabled"
     ce_loss = 0.0
     kl_loss = 0.0
     heartbeat_step = 0
@@ -802,6 +802,8 @@ def run_teacher_eval_sidecar(config: TurboUpcycleConfig) -> TurboRunManifestDict
             "schema_version": SCHEMA_VERSION,
             "run_id": cfg.run_id,
             "role": "teacher-eval-worker",
+            "execution_mode": "synthetic",
+            "synthetic": True,
             "step": heartbeat_step,
             "stage": "stage0_teacher_cache",
             "teacher_eval_loss": ce_loss,
@@ -815,6 +817,8 @@ def run_teacher_eval_sidecar(config: TurboUpcycleConfig) -> TurboRunManifestDict
         "schema_version": SCHEMA_VERSION,
         "run_id": cfg.run_id,
         "role": "teacher-eval-worker",
+        "execution_mode": "synthetic",
+        "synthetic": True,
         "stage": "stage0_teacher_cache",
         "completed_stages": ["stage0_teacher_cache"],
         "global_step": heartbeat_step,
@@ -822,7 +826,7 @@ def run_teacher_eval_sidecar(config: TurboUpcycleConfig) -> TurboRunManifestDict
         "diloco_sync_count": 0,
         "diloco_sync_uri": cfg.diloco_sync_uri,
         "fp8_requested": cfg.fp8_te,
-        "fp8_backend": fp8_report["backend"],
+        "fp8_backend": fp8_backend,
         "loss_backend": "python_reference",
         "ce_loss": ce_loss,
         "kl_loss": kl_loss,
@@ -854,7 +858,7 @@ def run_trainer(config: TurboUpcycleConfig) -> TurboRunManifestDict:
     )
     rng = random.Random(cfg.seed + 17)
     student_latents = [[v + rng.gauss(0.0, 0.15) for v in row] for row in hidden]
-    fp8_report = resolve_fp8_te_dispatch(requested=cfg.fp8_te)
+    fp8_backend: FP8Backend = "disabled"
     stages = _selected_stages(cfg.stage)
 
     outer_state = DiLoCoOuterState(
@@ -966,6 +970,8 @@ def run_trainer(config: TurboUpcycleConfig) -> TurboRunManifestDict:
         "schema_version": SCHEMA_VERSION,
         "run_id": cfg.run_id,
         "role": "trainer",
+        "execution_mode": "synthetic",
+        "synthetic": True,
         "stage": last_stage,
         "completed_stages": completed,
         "global_step": global_step,
@@ -973,7 +979,7 @@ def run_trainer(config: TurboUpcycleConfig) -> TurboRunManifestDict:
         "diloco_sync_count": outer_state.sync_count,
         "diloco_sync_uri": cfg.diloco_sync_uri,
         "fp8_requested": cfg.fp8_te,
-        "fp8_backend": fp8_report["backend"],
+        "fp8_backend": fp8_backend,
         "loss_backend": last_loss_backend,
         "ce_loss": ce_loss,
         "kl_loss": kl_loss,
@@ -1029,6 +1035,11 @@ def parse_args(argv: Sequence[str] | None = None) -> TurboUpcycleConfig:
     parser.add_argument("--sidecar-max-ticks", type=int, default=1)
     parser.add_argument("--sidecar-interval-sec", type=float, default=0.0)
     parser.add_argument("--seed", type=int, default=1351)
+    parser.add_argument(
+        "--synthetic",
+        action="store_true",
+        help="Run the explicit synthetic smoke/parity driver (production training not implemented yet)",
+    )
     ns = parser.parse_args(list(argv) if argv is not None else None)
     return TurboUpcycleConfig(
         run_id=str(ns.run_id),
@@ -1048,6 +1059,7 @@ def parse_args(argv: Sequence[str] | None = None) -> TurboUpcycleConfig:
         sidecar_max_ticks=int(ns.sidecar_max_ticks),
         sidecar_interval_sec=float(ns.sidecar_interval_sec),
         seed=int(ns.seed),
+        synthetic=bool(ns.synthetic),
     ).validated()
 
 

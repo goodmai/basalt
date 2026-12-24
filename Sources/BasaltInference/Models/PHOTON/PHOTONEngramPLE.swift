@@ -6,11 +6,14 @@ import MLXNN
 
 public final class PHOTONEngramStepCache: KVCache {
     public let maxOrder: Int
+    public let historyCapacity: Int
     public private(set) var trailingTokens: MLXArray?
     public private(set) var offset = 0
 
-    public init(maxOrder: Int) {
-        self.maxOrder = Swift.max(1, maxOrder)
+    public init(maxOrder: Int, historyCapacity: Int? = nil) {
+        let clampedOrder = Swift.max(1, maxOrder)
+        self.maxOrder = clampedOrder
+        self.historyCapacity = Swift.max(Swift.max(0, clampedOrder - 1), historyCapacity ?? 0)
     }
 
     public var maxSize: Int? { nil }
@@ -51,7 +54,7 @@ public final class PHOTONEngramStepCache: KVCache {
     }
 
     public func copy() -> any KVCache {
-        let cloned = PHOTONEngramStepCache(maxOrder: maxOrder)
+        let cloned = PHOTONEngramStepCache(maxOrder: maxOrder, historyCapacity: historyCapacity)
         cloned.trailingTokens = trailingTokens.map { $0 + MLXArray(Int32(0)).asType($0.dtype) }
         cloned.offset = offset
         return cloned
@@ -70,17 +73,34 @@ public final class PHOTONEngramStepCache: KVCache {
             return (normalized, startPosition)
         }
         let contextLen = Swift.max(0, maxOrder - 1)
+        let retainLen = Swift.max(contextLen, historyCapacity)
         let joined: MLXArray
-        if contextLen > 0 {
-            joined = trailingTokens.map { concatenated([$0, normalized], axis: 1) } ?? normalized
-            let keepStart = Swift.max(0, joined.dim(1) - contextLen)
-            trailingTokens = contiguous(joined[0..., keepStart...])
+        if retainLen > 0 {
+            let fullJoined = trailingTokens.map { concatenated([$0, normalized], axis: 1) } ?? normalized
+            if contextLen > 0 {
+                let winStart = Swift.max(0, fullJoined.dim(1) - (queryLen + contextLen))
+                joined = contiguous(fullJoined[0..., winStart...])
+            } else {
+                joined = normalized
+            }
+            let keepStart = Swift.max(0, fullJoined.dim(1) - retainLen)
+            trailingTokens = contiguous(fullJoined[0..., keepStart...])
         } else {
             joined = normalized
             trailingTokens = nil
         }
         offset += queryLen
         return (joined, startPosition)
+    }
+
+    package func canRewind(to targetOffset: Int) -> Bool {
+        if targetOffset <= 0 || targetOffset == offset { return true }
+        guard targetOffset < offset else { return false }
+        let dropCount = offset - targetOffset
+        let required = Swift.min(targetOffset, Swift.max(0, maxOrder - 1))
+        if required == 0 { return true }
+        guard let trailing = trailingTokens else { return false }
+        return (trailing.dim(1) - dropCount) >= required
     }
 
     @discardableResult
@@ -90,13 +110,13 @@ public final class PHOTONEngramStepCache: KVCache {
             return true
         }
         if targetOffset == offset { return true }
-        guard targetOffset < offset else { return false }
+        guard canRewind(to: targetOffset) else { return false }
         let dropCount = offset - targetOffset
         if let trailing = trailingTokens {
             let keep = trailing.dim(1) - dropCount
             guard keep >= 0 else { return false }
             trailingTokens = keep == 0 ? nil : contiguous(trailing[0..., ..<keep])
-        } else {
+        } else if Swift.min(targetOffset, Swift.max(0, maxOrder - 1)) > 0 {
             return false
         }
         offset = targetOffset

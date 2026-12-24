@@ -11,6 +11,11 @@ public enum PHOTONTurboFP8Backend: String, Codable, Sendable, Equatable, Hashabl
     case disabled = "disabled"
 }
 
+public enum PHOTONTurboExecutionMode: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
+    case synthetic = "synthetic"
+    case production = "production"
+}
+
 public enum PHOTONTurboLossBackend: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
     case tritonTiled = "triton_tiled"
     case tritonGemm = "triton_gemm"
@@ -26,6 +31,8 @@ public struct PHOTONTurboRunManifest: Sendable, Codable, Equatable {
     public let schemaVersion: Int
     public let runID: String
     public let role: PHOTONTurboWorkerRole
+    public let executionMode: PHOTONTurboExecutionMode
+    public let synthetic: Bool
     public let stage: PHOTONTurboStage
     public let completedStages: [PHOTONTurboStage]
     public let globalStep: Int
@@ -51,6 +58,8 @@ public struct PHOTONTurboRunManifest: Sendable, Codable, Equatable {
         case schemaVersion = "schema_version"
         case runID = "run_id"
         case role
+        case executionMode = "execution_mode"
+        case synthetic
         case stage
         case completedStages = "completed_stages"
         case globalStep = "global_step"
@@ -88,10 +97,41 @@ public struct PHOTONTurboRunManifest: Sendable, Codable, Equatable {
         }
         try validateCounters(path: path)
         try validateMetrics(path: path)
+        guard (executionMode == .synthetic) == synthetic else {
+            throw .modelConfigurationInvalid(
+                path: path,
+                reason: "execution_mode (\(executionMode.rawValue)) contradicts synthetic=\(synthetic)"
+            )
+        }
+        if synthetic, fp8Backend == .transformerEngine {
+            throw .modelConfigurationInvalid(
+                path: path,
+                reason: "synthetic manifest must not claim transformer_engine FP8 execution"
+            )
+        }
         if let uri = dilocoSyncURI {
             try Self.validateSyncURI(uri, path: path)
+            if synthetic {
+                try Self.validateSyntheticSyncURI(uri, path: path)
+            }
         }
         return self
+    }
+
+    private static func validateSyntheticSyncURI(_ uri: String, path: String) throws(BasaltError) {
+        guard let components = URLComponents(string: uri),
+              let scheme = components.scheme?.lowercased() else {
+            throw .modelConfigurationInvalid(path: path, reason: "invalid diloco_sync_uri in synthetic manifest")
+        }
+        let host = components.host?.lowercased() ?? ""
+        let bracketed = host.hasPrefix("[") ? host : "[\(host)]"
+        let isLoopback = loopbackHosts.contains(host) || loopbackHosts.contains(bracketed)
+        guard scheme == "file" || (scheme == "http" && isLoopback) else {
+            throw .modelConfigurationInvalid(
+                path: path,
+                reason: "synthetic manifest only permits file:// or loopback http:// diloco_sync_uri"
+            )
+        }
     }
 
     private func validateCounters(path: String) throws(BasaltError) {

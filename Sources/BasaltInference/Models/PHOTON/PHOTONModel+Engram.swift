@@ -32,7 +32,9 @@ extension PHOTONModel {
             if cache0.offset == 0 && existing.offset > 0 { existing.reset() }
             stepCache = existing
         } else {
-            let created = PHOTONEngramStepCache(maxOrder: engramBridge.engramSpec.maxOrder)
+            let maxOrder = engramBridge.engramSpec.maxOrder
+            let capacity = Swift.max(maxOrder - 1, cache0.chunkFactor + maxOrder - 2)
+            let created = PHOTONEngramStepCache(maxOrder: maxOrder, historyCapacity: capacity)
             cache0.engramStepCache = created
             stepCache = created
         }

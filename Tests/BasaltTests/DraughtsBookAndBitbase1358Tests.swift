@@ -213,6 +213,15 @@ extension DraughtsBookAndBitbase1358Tests {
         #expect(throws: DraughtsBitbaseError.invalidMaxPieces(5)) {
             _ = try DraughtsEndgameBitbase.generate(variant: .checkers, maxPieces: 5)
         }
+        let overflowing = DraughtsMaterialSignature(ownMen: Int.max, ownKings: 1, opponentMen: 1, opponentKings: 0)
+        #expect(overflowing.checkedTotalPieces == nil)
+        #expect(overflowing.totalPieces == Int.max)
+        let filtered = try DraughtsEndgameBitbase.generate(
+            variant: .checkers,
+            maxPieces: 2,
+            materialSlices: [overflowing]
+        )
+        #expect(filtered.entryCount == 0)
         #expect(throws: DraughtsBitbaseError.positionBudgetExceeded(limit: 10)) {
             _ = try DraughtsEndgameBitbase.generate(variant: .checkers, maxPieces: 2, maxPositions: 10)
         }

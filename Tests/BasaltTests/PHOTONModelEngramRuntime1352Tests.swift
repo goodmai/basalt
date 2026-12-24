@@ -88,6 +88,33 @@ private enum PHOTONModelEngramRuntimeSupport {
         eval(embGrad)
         return abs(embGrad).max().item(Float.self)
     }
+
+    static func verifyEngramSerializationRoundTrip(source: PHOTONLevelCache, config: PHOTONConfiguration) throws {
+        let savedState = source.state
+        let savedMeta = source.metaState
+        let sourceEC = try #require(source.engramStepCache)
+
+        let metaFirst = PHOTONLevelCache(configuration: config, levelIndex: 0)
+        metaFirst.metaState = savedMeta
+        metaFirst.state = savedState
+        let metaFirstEC = try #require(metaFirst.engramStepCache)
+        #expect(metaFirstEC.offset == sourceEC.offset)
+        #expect(metaFirstEC.historyCapacity == sourceEC.historyCapacity)
+        if let sTrail = sourceEC.trailingTokens, let rTrail = metaFirstEC.trailingTokens {
+            #expect(maxAbsDiff(sTrail, rTrail) == 0)
+        }
+
+        let stateFirst = PHOTONLevelCache(configuration: config, levelIndex: 0)
+        stateFirst.state = savedState
+        stateFirst.metaState = savedMeta
+        let stateFirstEC = try #require(stateFirst.engramStepCache)
+        #expect(stateFirstEC.offset == sourceEC.offset)
+        #expect(stateFirstEC.historyCapacity == sourceEC.historyCapacity)
+        #expect(stateFirst.innerState().count == source.innerState().count)
+        if let sTrail = sourceEC.trailingTokens, let rTrail = stateFirstEC.trailingTokens {
+            #expect(maxAbsDiff(sTrail, rTrail) == 0)
+        }
+    }
 }
 
 @Suite("PHOTONModel 1x Engram PLE runtime wiring (#1352)", .serialized)
@@ -133,7 +160,9 @@ struct PHOTONModelEngramRuntime1352Tests {
         let stepEngramCache = try #require(model.engramStepCache(for: stepLevel0))
         #expect(prefillEngramCache.offset == length)
         #expect(stepEngramCache.offset == length)
-        #expect((stepEngramCache.trailingTokens?.dim(1) ?? 0) <= bridge.engramSpec.maxOrder - 1)
+        let expectedCap = Swift.max(bridge.engramSpec.maxOrder - 1, stepLevel0.chunkFactor + bridge.engramSpec.maxOrder - 2)
+        #expect(stepEngramCache.historyCapacity == expectedCap)
+        #expect((stepEngramCache.trailingTokens?.dim(1) ?? 0) <= expectedCap)
         if let pTrail = prefillEngramCache.trailingTokens, let sTrail = stepEngramCache.trailingTokens {
             #expect(PHOTONModelEngramRuntimeSupport.maxAbsDiff(pTrail, sTrail) == 0)
         }
@@ -181,6 +210,55 @@ struct PHOTONModelEngramRuntime1352Tests {
         let origTail = modelWithEngram(tokens[0..., 3...], cache: prefixCache)
         let forkedTail = modelWithEngram(tokens[0..., 3...], cache: forkedCache)
         #expect(PHOTONModelEngramRuntimeSupport.maxAbsDiff(origTail, forkedTail) == 0)
+    }
+
+    @Test("Same-chunk trim to nonzero offset preserves trigram history and fails closed without mutating any level")
+    func sameChunkEngramTrimPreservesTrigramContextAndAtomicity() throws {
+        var cfg = try PHOTONModelEngramRuntimeSupport.makeBaseConfig()
+        cfg.chunkFactors = [4, 2]
+        cfg.engramSpec = PHOTONModelEngramRuntimeSupport.makeSpec()
+        let model = withRandomState(MLXRandom.RandomState(seed: 1352)) {
+            let m = PHOTONModel(cfg)
+            eval(m)
+            return m
+        }
+        let tokens = PHOTONModelEngramRuntimeSupport.makeTokens(length: 8)
+        let trimmedCache = try model.newCache(parameters: nil)
+        guard let levels = trimmedCache as? [PHOTONLevelCache] else {
+            Issue.record("Expected PHOTONLevelCache array")
+            return
+        }
+        _ = model(tokens[0..., ..<7], cache: trimmedCache)
+        #expect(levels.captureSnapshot().canTrimExact(toTokenOffset: 6))
+        try PHOTONModelEngramRuntimeSupport.verifyEngramSerializationRoundTrip(source: levels[0], config: cfg)
+        #expect(levels.trim(toTokenOffset: 6))
+        let replayed = model(tokens[0..., 6..<8], cache: trimmedCache)
+        let freshCache = try model.newCache(parameters: nil)
+        _ = model(tokens[0..., ..<6], cache: freshCache)
+        let expected = model(tokens[0..., 6..<8], cache: freshCache)
+        eval(replayed, expected)
+        #expect(PHOTONModelEngramRuntimeSupport.maxAbsDiff(replayed, expected) < 1e-4)
+        #expect(PHOTONModelEngramRuntimeSupport.greedyTokens(replayed) == PHOTONModelEngramRuntimeSupport.greedyTokens(expected))
+
+        let shortCache = PHOTONEngramStepCache(maxOrder: 3, historyCapacity: 2)
+        _ = shortCache.appendTokens(tokens[0..., ..<7])
+        #expect(!shortCache.canRewind(to: 6))
+        #expect(!shortCache.rewind(to: 6))
+        #expect(shortCache.offset == 7)
+
+        let atomicCache = try model.newCache(parameters: nil)
+        guard let atomicLevels = atomicCache as? [PHOTONLevelCache] else {
+            Issue.record("Expected PHOTONLevelCache array")
+            return
+        }
+        _ = model(tokens[0..., ..<7], cache: atomicCache)
+        atomicLevels[0].engramStepCache = shortCache
+        let level1Before = atomicLevels[1].offset
+        #expect(!atomicLevels.captureSnapshot().canTrimExact(toTokenOffset: 6))
+        #expect(!atomicLevels.trim(toTokenOffset: 6))
+        #expect(atomicLevels[0].offset == 7)
+        #expect(atomicLevels[1].offset == level1Before)
+        #expect(atomicLevels[0].engramStepCache?.offset == 7)
     }
 
     @Test("recGen prepare bypasses vectorized Engram-unaware prefill and matches streaming logits")

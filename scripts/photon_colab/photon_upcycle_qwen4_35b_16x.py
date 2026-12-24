@@ -8,9 +8,15 @@ import json
 import math
 from pathlib import Path
 import random
+import sys
 from typing import Final, Literal, TypedDict
 
-import turbo_photon_ops as turbo_ops
+SCRIPT_DIR: Final[Path] = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import photon_safe_io as safe_io  # noqa: E402
+import turbo_photon_ops as turbo_ops  # noqa: E402
 
 try:
     import engram_ple_bridge as engram_bridge
@@ -157,6 +163,8 @@ class UpcycleStepMetrics(TypedDict):
 
 
 class UpcycleArtifactSummary(TypedDict):
+    execution_mode: Literal["synthetic_toy"]
+    synthetic: bool
     gpu: GPUKind
     optimizer: OptimizerKind
     use_fp8_dynamic: bool
@@ -494,10 +502,8 @@ def validate_photon_config_json(config: PHOTONConfigJSON) -> None:
 
 def export_qwen4_photon_config(output_dir: Path, config: PHOTONConfigJSON) -> Path:
     validate_photon_config_json(config)
-    output_dir.mkdir(parents=True, exist_ok=True)
     config_path = output_dir / "config.json"
-    config_path.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    return config_path
+    return safe_io.safe_atomic_write_json(config_path, config, sort_keys=True)
 
 
 class PureEngramStepCache:
@@ -926,11 +932,18 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--gpu", choices=("H100", "A100", "L4"), default="H100")
     parser.add_argument("--export-config", type=Path, default=None)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--synthetic", action="store_true")
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
+    if not args.dry_run and not args.synthetic:
+        print(
+            "error: full Qwen4 upcycling is not implemented in this toy driver; pass --dry-run or --synthetic",
+            file=sys.stderr,
+        )
+        return 2
     gpu: GPUKind = args.gpu
     recipe = select_gpu_recipe(gpu)
     plan = Qwen4UpcyclePlan()
@@ -962,6 +975,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     )
     summary: UpcycleArtifactSummary = {
+        "execution_mode": "synthetic_toy",
+        "synthetic": True,
         "gpu": recipe.gpu,
         "optimizer": recipe.optimizer,
         "use_fp8_dynamic": recipe.use_fp8_dynamic,

@@ -417,7 +417,7 @@ extension PHOTONConfiguration {
         try validateMoESpecs()
         try gemma4.validate(levels: levels, modelType: modelType)
         try engramSpec?.validate(path: modelType)
-        _ = try loopedConfig?.validated(path: modelType)
+        _ = try loopedConfig?.validated(path: modelType, hiddenDim: hiddenDim)
         return self
     }
 

@@ -146,6 +146,8 @@ struct PHOTONModelLoopedRuntime1354Tests {
             #","looped_config":{"max_loops":5}}"#,
             #","looped_config":{"early_exit_threshold":-0.05}}"#,
             #","looped_config":{"adaln_rank":0}}"#,
+            #","looped_config":{"adaln_rank":513}}"#,
+            #","looped_config":{"adaln_rank":\#(Int.max)}}"#,
             #","looped_config":{"loop_spec":{"max_loops":0}}}"#,
             #","looped_trunk":{"max_loops":9}}"#,
         ]

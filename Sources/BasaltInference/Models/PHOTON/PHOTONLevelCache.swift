@@ -15,7 +15,7 @@ public final class PHOTONLevelCache: KVCache {
     package var engramStepCache: PHOTONEngramStepCache?
     private var pendingSlotIndices: [Int]?
     private var compactSlotsCount: Int?
-    private var pendingEngramMeta: (maxOrder: Int, offset: Int, hasTrailing: Bool)?
+    private var pendingEngramMeta: (maxOrder: Int, offset: Int, hasTrailing: Bool, historyCapacity: Int?)?
 
     package var extraBase: Int { 2 * (encoderLayers + decoderLayers) }
 
@@ -69,7 +69,11 @@ public final class PHOTONLevelCache: KVCache {
             slots = Array(repeating: nil, count: slots.count)
             var slotValues = newValue
             if let engramMeta = pendingEngramMeta {
-                let ec = PHOTONEngramStepCache(maxOrder: engramMeta.maxOrder)
+                let defaultCapacity = max(engramMeta.maxOrder - 1, chunkFactor + engramMeta.maxOrder - 2)
+                let ec = PHOTONEngramStepCache(
+                    maxOrder: engramMeta.maxOrder,
+                    historyCapacity: engramMeta.historyCapacity ?? defaultCapacity
+                )
                 if engramMeta.hasTrailing, let trailing = slotValues.popLast() {
                     ec.state = [trailing]
                 }
@@ -97,7 +101,7 @@ public final class PHOTONLevelCache: KVCache {
                 .joined(separator: ",")
             var out = [String(offset), encoderReleased ? "1" : "0", indices]
             if let ec = engramStepCache {
-                out.append("\(ec.maxOrder):\(ec.offset):\(ec.trailingTokens == nil ? 0 : 1)")
+                out.append("\(ec.maxOrder):\(ec.offset):\(ec.trailingTokens == nil ? 0 : 1):\(ec.historyCapacity)")
             }
             return out
         }
@@ -108,14 +112,14 @@ public final class PHOTONLevelCache: KVCache {
             if newValue.count > 1 {
                 encoderReleased = newValue[1] == "1"
             }
+            if newValue.count > 3 {
+                applyEngramMeta(newValue[3])
+            } else {
+                pendingEngramMeta = nil
+                engramStepCache = nil
+            }
             if newValue.count > 2 {
                 restoreSlotIndices(newValue[2].split(separator: ",").compactMap { Int($0) })
-            }
-            if newValue.count > 3 {
-                let parts = newValue[3].split(separator: ":").compactMap { Int($0) }
-                if parts.count == 3 {
-                    pendingEngramMeta = (maxOrder: max(1, parts[0]), offset: max(0, parts[1]), hasTrailing: parts[2] != 0)
-                }
             }
         }
     }
@@ -275,6 +279,33 @@ extension PHOTONLevelCache {
             if let v = self[vSlot], v.dim(2) > clamped {
                 self[vSlot] = v[0..., 0..., ..<clamped, 0...]
             }
+        }
+    }
+
+    private func applyEngramMeta(_ raw: String) {
+        let parts = raw.split(separator: ":").compactMap { Int($0) }
+        guard parts.count >= 3 else {
+            pendingEngramMeta = nil
+            engramStepCache = nil
+            return
+        }
+        let maxOrder = max(1, parts[0])
+        let engramOffset = max(0, parts[1])
+        let hasTrailing = parts[2] != 0
+        let cap: Int? = parts.count >= 4 ? max(0, parts[3]) : nil
+        if let compactCount = compactSlotsCount {
+            let defaultCapacity = max(maxOrder - 1, chunkFactor + maxOrder - 2)
+            let ec = PHOTONEngramStepCache(maxOrder: maxOrder, historyCapacity: cap ?? defaultCapacity)
+            if hasTrailing, compactCount > 0, let trailing = slots[compactCount - 1] {
+                slots[compactCount - 1] = nil
+                compactSlotsCount = compactCount - 1
+                ec.state = [trailing]
+            }
+            ec.metaState = [String(engramOffset)]
+            engramStepCache = ec
+            pendingEngramMeta = nil
+        } else {
+            pendingEngramMeta = (maxOrder: maxOrder, offset: engramOffset, hasTrailing: hasTrailing, historyCapacity: cap)
         }
     }
 

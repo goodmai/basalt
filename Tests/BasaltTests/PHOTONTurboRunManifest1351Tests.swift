@@ -4,28 +4,35 @@ import Testing
 
 @Suite("PHOTON Turbo run manifest validation (#1351)")
 struct PHOTONTurboRunManifest1351Tests {
-    private static func makeValidJSON(
-        schemaVersion: Int = 1,
-        stage: String = "stage3_rho1_decode",
-        globalStep: Int = 6,
-        ceLoss: String = "4.82",
-        syncURI: String = "\"file:///tmp/diloco_sync\""
-    ) -> Data {
+    private struct ManifestJSONSpec {
+        var schemaVersion: Int = 1
+        var stage: String = "stage3_rho1_decode"
+        var globalStep: Int = 6
+        var ceLoss: String = "4.82"
+        var syncURI: String = "\"file:///tmp/diloco_sync\""
+        var executionMode: String = "synthetic"
+        var synthetic: Bool = true
+        var fp8Backend: String = "disabled"
+    }
+
+    private static func makeValidJSON(_ spec: ManifestJSONSpec = .init()) -> Data {
         let json = """
         {
-          "schema_version": \(schemaVersion),
+          "schema_version": \(spec.schemaVersion),
           "run_id": "test-turbo-1351",
           "role": "trainer",
-          "stage": "\(stage)",
+          "execution_mode": "\(spec.executionMode)",
+          "synthetic": \(spec.synthetic),
+          "stage": "\(spec.stage)",
           "completed_stages": ["stage1_codec_warmup", "stage2_latent_jepa", "stage3_rho1_decode"],
-          "global_step": \(globalStep),
+          "global_step": \(spec.globalStep),
           "diloco_inner_steps": 2,
           "diloco_sync_count": 3,
-          "diloco_sync_uri": \(syncURI),
+          "diloco_sync_uri": \(spec.syncURI),
           "fp8_requested": true,
-          "fp8_backend": "bf16_fallback",
+          "fp8_backend": "\(spec.fp8Backend)",
           "loss_backend": "python_reference",
-          "ce_loss": \(ceLoss),
+          "ce_loss": \(spec.ceLoss),
           "kl_loss": 0.41,
           "jepa_loss": 0.02,
           "total_loss": 5.23,
@@ -60,7 +67,9 @@ struct PHOTONTurboRunManifest1351Tests {
         #expect(manifest.stage == .stage3Rho1Decode)
         #expect(manifest.completedStages == [.stage1CodecWarmup, .stage2LatentJEPA, .stage3Rho1Decode])
         #expect(manifest.dilocoSyncCount == 3)
-        #expect(manifest.fp8Backend == .bf16Fallback)
+        #expect(manifest.fp8Backend == .disabled)
+        #expect(manifest.executionMode == .synthetic)
+        #expect(manifest.synthetic)
         #expect(manifest.lossBackend == .pythonReference)
         #expect(manifest.boundaryProtected)
         #expect(manifest.topK == 64)
@@ -73,6 +82,8 @@ struct PHOTONTurboRunManifest1351Tests {
           "schema_version": 1,
           "run_id": "test-sidecar-1351",
           "role": "teacher-eval-worker",
+          "execution_mode": "production",
+          "synthetic": false,
           "stage": "stage0_teacher_cache",
           "completed_stages": ["stage0_teacher_cache"],
           "global_step": 2,
@@ -104,28 +115,38 @@ struct PHOTONTurboRunManifest1351Tests {
 
     @Test("Rejects schema mismatch, negative steps, non-finite losses, and unknown stage")
     func rejectsInvalidManifestFields() throws {
-        let badSchema = try Self.decodeManifest(Self.makeValidJSON(schemaVersion: 2))
+        let badSchema = try Self.decodeManifest(Self.makeValidJSON(.init(schemaVersion: 2)))
         #expect(throws: BasaltError.self) {
             try badSchema.validated()
         }
 
-        let negativeStep = try Self.decodeManifest(Self.makeValidJSON(globalStep: -1))
+        let negativeStep = try Self.decodeManifest(Self.makeValidJSON(.init(globalStep: -1)))
         #expect(throws: BasaltError.self) {
             try negativeStep.validated()
         }
 
-        let nanLoss = try Self.decodeManifest(Self.makeValidJSON(ceLoss: "\"NaN\""))
+        let nanLoss = try Self.decodeManifest(Self.makeValidJSON(.init(ceLoss: "\"NaN\"")))
         #expect(throws: BasaltError.self) {
             try nanLoss.validated()
         }
 
-        let infLoss = try Self.decodeManifest(Self.makeValidJSON(ceLoss: "\"Infinity\""))
+        let infLoss = try Self.decodeManifest(Self.makeValidJSON(.init(ceLoss: "\"Infinity\"")))
         #expect(throws: BasaltError.self) {
             try infLoss.validated()
         }
 
         #expect(throws: (any Error).self) {
-            try Self.decodeManifest(Self.makeValidJSON(stage: "stage9_unknown"))
+            try Self.decodeManifest(Self.makeValidJSON(.init(stage: "stage9_unknown")))
+        }
+
+        #expect(throws: BasaltError.self) {
+            try Self.decodeManifest(Self.makeValidJSON(.init(executionMode: "production", synthetic: true))).validated()
+        }
+        #expect(throws: BasaltError.self) {
+            try Self.decodeManifest(Self.makeValidJSON(.init(executionMode: "synthetic", synthetic: true, fp8Backend: "transformer_engine"))).validated()
+        }
+        #expect(throws: BasaltError.self) {
+            try Self.decodeManifest(Self.makeValidJSON(.init(syncURI: "\"https://sync.example.com/v1\"", executionMode: "synthetic", synthetic: true))).validated()
         }
 
         let mutations: [(String, Any)] = [
@@ -183,7 +204,7 @@ struct PHOTONTurboRunManifest1351Tests {
     )
     func rejectsUnsafeSyncURIs(uri: String) throws {
         let quoted = String(decoding: try JSONEncoder().encode(uri), as: UTF8.self)
-        let manifest = try Self.decodeManifest(Self.makeValidJSON(syncURI: quoted))
+        let manifest = try Self.decodeManifest(Self.makeValidJSON(.init(syncURI: quoted)))
         #expect(throws: BasaltError.self) {
             try manifest.validated()
         }

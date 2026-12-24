@@ -306,6 +306,34 @@ extension FusedLoRADeltaKernelTests {
         try ok.load(into: model)
         defer { ok.unload(from: model) }
         #expect(throws: BasaltError.self) { try ok.load(into: model) }
+        ok.unload(from: model)
+
+        if let loraModel = model as? LoRAModel, loraModel.loraLayers.count >= 2 {
+            let block0 = loraModel.loraLayers[0]
+            let block1 = loraModel.loraLayers[1]
+            let blockPaths = Dictionary(
+                model.namedModules().map { (ObjectIdentifier($0.1), $0.0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            let block1Prefix = blockPaths[ObjectIdentifier(block1)] ?? ""
+            let stockKeys = Set(stock.parameters.flattened().map(\.0))
+            let preKey = try #require(block1.namedModules().first(where: { key, child in
+                let fullPath = block1Prefix.isEmpty ? key : "\(block1Prefix).\(key)"
+                return child is Linear && stockKeys.contains("\(fullPath).lora_a") && stockKeys.contains("\(fullPath).lora_b")
+            })?.0)
+            let preLinear = try #require(block1.namedModules().first(where: { $0.0 == preKey })?.1 as? Linear)
+            let block1Wrapped = LoRALinear.from(linear: preLinear, rank: 8, scale: 1.0)
+            block1.update(modules: .unflattened([(preKey, block1Wrapped)]))
+            defer {
+                block1.update(modules: .unflattened([(preKey, block1Wrapped.reverted())]))
+            }
+            let block0Before = try greedyTrace(model, steps: 4)
+            let conflicting = FastServedLoRAContainer(wrapping: stock)
+            #expect(throws: BasaltError.self) { try conflicting.load(into: model) }
+            #expect(block0.namedModules().allSatisfy { !($0.1 is LoRALayer) })
+            let block0After = try greedyTrace(model, steps: 4)
+            #expect(BatchProbe.maxAbs(block0After.logits, block0Before.logits) == 0)
+        }
     }
 
     private func tolerance(for dtype: DType) -> Float {

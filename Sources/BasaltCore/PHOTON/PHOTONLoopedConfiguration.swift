@@ -2,6 +2,8 @@ import Foundation
 
 public struct PHOTONLoopedSpec: Codable, Sendable, Equatable, Hashable {
     public static let supportedMaxLoops = 1 ... 4
+    public static let supportedAdaLNRank = 1 ... 512
+    public static let maxAdaLNParameterCount = 67_108_864
 
     public var maxLoops: Int
     public var earlyExitThreshold: Float
@@ -43,7 +45,7 @@ public struct PHOTONLoopedSpec: Codable, Sendable, Equatable, Hashable {
         try c.encode(adalnRank, forKey: .adalnRank)
     }
 
-    public func validated(path: String = PHOTONConfiguration.modelType) throws(BasaltError) -> PHOTONLoopedSpec {
+    public func validated(path: String = PHOTONConfiguration.modelType, hiddenDim: Int? = nil) throws(BasaltError) -> PHOTONLoopedSpec {
         guard Self.supportedMaxLoops.contains(maxLoops) else {
             throw .modelConfigurationInvalid(
                 path: path,
@@ -56,13 +58,32 @@ public struct PHOTONLoopedSpec: Codable, Sendable, Equatable, Hashable {
                 reason: "photon early_exit_threshold (\(earlyExitThreshold)) must be finite and >= 0"
             )
         }
-        guard adalnRank >= 1 else {
+        guard Self.supportedAdaLNRank.contains(adalnRank) else {
             throw .modelConfigurationInvalid(
                 path: path,
-                reason: "photon adaln_rank (\(adalnRank)) must be >= 1"
+                reason: "photon adaln_rank (\(adalnRank)) must be in 1...\(Self.supportedAdaLNRank.upperBound)"
             )
         }
+        if let hiddenDim {
+            try validateAdaLNBudget(hiddenDim: hiddenDim, path: path)
+        }
         return self
+    }
+
+    private func validateAdaLNBudget(hiddenDim: Int, path: String) throws(BasaltError) {
+        guard hiddenDim > 0 else {
+            throw .modelConfigurationInvalid(path: path, reason: "photon hidden_size (\(hiddenDim)) must be > 0 for adaln_rank check")
+        }
+        let (downCount, downOverflow) = hiddenDim.multipliedReportingOverflow(by: adalnRank)
+        let (threeHidden, threeOverflow) = hiddenDim.multipliedReportingOverflow(by: 3)
+        let (upCount, upOverflow) = adalnRank.multipliedReportingOverflow(by: threeHidden)
+        let (total, sumOverflow) = downCount.addingReportingOverflow(upCount)
+        guard !downOverflow, !threeOverflow, !upOverflow, !sumOverflow, total <= Self.maxAdaLNParameterCount else {
+            throw .modelConfigurationInvalid(
+                path: path,
+                reason: "photon adaln_rank (\(adalnRank)) exceeds parameter budget \(Self.maxAdaLNParameterCount) for hidden_size \(hiddenDim)"
+            )
+        }
     }
 }
 

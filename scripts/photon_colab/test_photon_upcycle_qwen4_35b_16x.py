@@ -217,17 +217,38 @@ class Qwen4PHOTONUpcycleTests(unittest.TestCase):
         self.assertTrue(metrics["engram_table_unchanged"])
 
     def test_cli_dry_run_exports_config(self) -> None:
+        self.assertEqual(drv.main(["--gpu", "H100"]), 2)
         with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
             buf = io.StringIO()
             with redirect_stdout(buf):
                 rc = drv.main(["--gpu", "H100", "--export-config", tmp, "--dry-run"])
             self.assertEqual(rc, 0)
             summary: drv.UpcycleArtifactSummary = json.loads(buf.getvalue())
+            self.assertEqual(summary["execution_mode"], "synthetic_toy")
+            self.assertTrue(summary["synthetic"])
             self.assertEqual(summary["gpu"], "H100")
             self.assertTrue(summary["use_fp8_dynamic"])
             self.assertEqual(summary["partition"]["expert_trainable_count"], 0)
             self.assertEqual(summary["partition"]["engram_table_trainable_count"], 0)
             self.assertTrue(Path(summary["config_path"]).is_file())
+
+            real_dir = tmp_path / "real"
+            real_dir.mkdir()
+            alias_dir = tmp_path / "alias"
+            alias_dir.symlink_to(real_dir)
+            cfg = drv.build_qwen4_photon_config(_make_tiny_plan())
+            with self.assertRaises(ValueError):
+                drv.export_qwen4_photon_config(alias_dir / "new", cfg)
+            self.assertFalse((real_dir / "new").exists())
+
+            existing = real_dir / "existing.json"
+            existing.write_text("keep-me\n", encoding="utf-8")
+            cfg_link = real_dir / "config.json"
+            cfg_link.symlink_to(existing)
+            with self.assertRaises(ValueError):
+                drv.export_qwen4_photon_config(real_dir, cfg)
+            self.assertEqual(existing.read_text(encoding="utf-8"), "keep-me\n")
 
 
 if __name__ == "__main__":
