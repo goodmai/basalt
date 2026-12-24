@@ -58,9 +58,9 @@ package final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
         if let fusedVerify = fusedVerifyForward(x, indices: indices, weights: weights) { return fusedVerify }
         let out: MLXArray
         let kids = switchMLP.children()
-        if let gateTFQ = kids["gate_proj"] as? TFQ6SwitchLinear,
-           let upTFQ = kids["up_proj"] as? TFQ6SwitchLinear,
-           let downTFQ = kids["down_proj"] as? TFQ6SwitchLinear {
+        if case .value(let gateTFQ as TFQ6SwitchLinear) = kids["gate_proj"],
+           case .value(let upTFQ as TFQ6SwitchLinear) = kids["up_proj"],
+           case .value(let downTFQ as TFQ6SwitchLinear) = kids["down_proj"] {
             let leading = Array(x.shape.dropLast())
             let fusedMoE = TFQ6MetalKernels.fusedMoE(
                 x: x, expertInds: indices, routerWeights: weights,
