@@ -129,9 +129,12 @@ struct TFQ6ConformanceTests {
     @Test("Metal TFQ6 encoder, dequant, fused GEMV A16/A8, and prefill GEMM match CPU reference across all 12 rates")
     func gpuParityAcrossAllRates() throws {
         guard Device.defaultDevice() == .gpu else { return }
-        var prevSNR: Float = -100
+        MLXRandom.seed(42)
+        let w = MLXRandom.normal([128, 128]) * Float(0.05)
+        eval(w)
+        var prevEvenSNR: Float = -100
+        var prevOddSNR: Float = -100
         for rx2 in 1 ... 12 {
-            let w = MLXRandom.normal([128, 128]) * Float(0.05)
             let enc = try TFQ6EncoderMetal.encodeMatrix(w, rateX2: rx2, equilibrate: rx2 == 6, polishSteps: 1)
             let lin = TFQ6Linear.fromEncoded(enc, useA8: false)
             let linA8 = TFQ6Linear.fromEncoded(enc, useA8: true)
@@ -163,8 +166,13 @@ struct TFQ6ConformanceTests {
                 #expect(maxGemmErr < 1e-3, "gemm prefill mismatch at rate_x2=\(rx2): \(maxGemmErr)")
             }
             if (3 ... 10).contains(rx2) {
-                #expect(enc.snrDB >= prevSNR - 0.5, "SNR regressed at rate_x2=\(rx2): \(enc.snrDB) vs \(prevSNR)")
-                prevSNR = enc.snrDB
+                if rx2.isMultiple(of: 2) {
+                    #expect(enc.snrDB >= prevEvenSNR - 0.2, "even SNR regressed at rate_x2=\(rx2): \(enc.snrDB) vs \(prevEvenSNR)")
+                    prevEvenSNR = enc.snrDB
+                } else {
+                    #expect(enc.snrDB >= prevOddSNR - 0.2, "odd SNR regressed at rate_x2=\(rx2): \(enc.snrDB) vs \(prevOddSNR)")
+                    prevOddSNR = enc.snrDB
+                }
             } else if rx2 == 11 {
                 #expect(enc.snrDB >= 18.5, "low SNR at rate_x2=11: \(enc.snrDB)")
             } else if rx2 == 12 {
