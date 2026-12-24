@@ -1,5 +1,6 @@
 import Foundation
 import MLX
+import MLXNN
 
 package struct Mamba2ConvSiluRequest {
     package let projected: MLXArray
