@@ -13,6 +13,7 @@ public enum PHOTONTurboFP8Backend: String, Codable, Sendable, Equatable, Hashabl
 
 public enum PHOTONTurboExecutionMode: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
     case synthetic = "synthetic"
+    case real = "real"
     case production = "production"
 }
 

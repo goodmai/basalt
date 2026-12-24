@@ -254,9 +254,20 @@ extension ServeCommand {
             masterKeyDigest: masterDigest,
             principalRegistry: principalRegistry
         )
-        let corpusRoot = FileManager.default.homeDirectoryForCurrentUser.appending(component: ".basalt/corpora")
+        let basaltRoot = FileManager.default.homeDirectoryForCurrentUser.appending(component: ".basalt")
+        let corpusRoot = basaltRoot.appending(component: "corpora")
+        let stagingRoot = basaltRoot.appending(component: "distillation-staging")
         let corpus = LiveCorpusExecutionHost(localRoot: corpusRoot)
-        let distillation = LiveDistillationRunHost(orchestrator: orchestrator, corporaRoot: corpusRoot)
+        let localExecutor = LiveLocalDistillationExecutor.make(
+            orchestrator: orchestrator,
+            corporaRoot: corpusRoot,
+            stagingRoot: stagingRoot
+        )
+        let distillation = LiveDistillationRunHost(
+            orchestrator: orchestrator,
+            corporaRoot: corpusRoot,
+            localExecutor: localExecutor
+        )
         let labs = LiveLabsCampaignHost(
             orchestrator: orchestrator,
             masterPrincipalID: masterDigest,

@@ -193,7 +193,7 @@ extension NemotronLightningModel: SpeculativeCacheRewindModel {
             targetHiddenSize: configuration.hiddenSize,
             tapStyle: tapStyle
         )
-        let logits = withForwardProbe(probe) {
+        let logits = withBasaltForwardProbe(probe) {
             callAsFunction(ids, cache: cache)
         }
         return (logits, probe.capturedByLayer)
