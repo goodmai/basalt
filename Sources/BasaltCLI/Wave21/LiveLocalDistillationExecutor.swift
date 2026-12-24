@@ -192,12 +192,8 @@ private extension LiveLocalDistillationExecutor {
         try LocalDistillIO.validateJSONLRows(data)
         try checkNotCancelled()
         let rowCount = try countJSONLRows(data)
-        guard rowCount >= minCorpusRows else {
-            throw .corpusDrift("corpus_insufficient_rows")
-        }
-        guard rowCount <= maxCorpusRows else {
-            throw .corpusDrift("corpus_too_many_rows")
-        }
+        guard rowCount >= minCorpusRows else { throw .corpusDrift("corpus_insufficient_rows") }
+        guard rowCount <= maxCorpusRows else { throw .corpusDrift("corpus_too_many_rows") }
         return (data, rowCount)
     }
 
