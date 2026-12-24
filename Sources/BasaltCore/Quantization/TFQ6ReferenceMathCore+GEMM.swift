@@ -116,51 +116,46 @@ extension TFQ6ReferenceMath {
     }
 
     public static func gemmA16Reference(x: [Float], m: Int, matrix mat: TFQ6RefMatrix) throws(TFQ6FormatError) -> [Float] {
-        let effR = mat.origRows == 0 ? mat.rows : mat.origRows
-        let wI8 = try decodeMatrixInt8(mat)
-        let xRot = rotateInputRows(x: x, rows: m, matrix: mat)
         let (nbr, nbc) = (mat.rows / 128, mat.cols / 128)
+        let effR = mat.origRows == 0 ? mat.rows : mat.origRows
+        let wI8 = try decodeMatrixInt8(mat); let xRot = rotateInputRows(x: x, rows: m, matrix: mat)
         var tmp = [Double](repeating: 0, count: 128); var out = [Float](repeating: 0, count: m * effR)
-        for row in 0 ..< m {
-            for br in 0 ..< nbr {
-                let unit = Double(try TFQ6RateSpec.spec(forRateX2: mat.rowBlockRates[br]).unitFloat)
-                for r in 0 ..< 128 {
-                    var acc = 0.0; let wrOff = (br * 128 + r) * mat.cols
-                    for bc in 0 ..< nbc {
-                        let sBlk = Double(Float16(bitPattern: mat.scales[br * nbc + bc])) * unit
-                        var dot = 0.0; let c0 = bc * 128
-                        for j in 0 ..< 128 { dot += xRot[row * mat.cols + c0 + j] * Double(wI8[wrOff + c0 + j]) }
-                        acc += dot * sBlk
-                    }
-                    tmp[r] = acc
+        for row in 0 ..< m { for br in 0 ..< nbr {
+            let unit = Double(try TFQ6RateSpec.spec(forRateX2: mat.rowBlockRates[br]).unitFloat)
+            for r in 0 ..< 128 {
+                var acc = 0.0; let wrOff = (br * 128 + r) * mat.cols
+                for bc in 0 ..< nbc {
+                    let sBlk = Double(Float16(bitPattern: mat.scales[br * nbc + bc])) * unit
+                    var dot = 0.0; let c0 = bc * 128
+                    for j in 0 ..< 128 { dot += xRot[row * mat.cols + c0 + j] * Double(wI8[wrOff + c0 + j]) }
+                    acc += dot * sBlk
                 }
-                finalizeRowBlock(&tmp, out: &out, row: row, br: br, matrix: mat)
+                tmp[r] = acc
             }
-        }
+            finalizeRowBlock(&tmp, out: &out, row: row, br: br, matrix: mat)
+        } }
         return out
     }
 
     public static func gemmA8Reference(x: [Float], m: Int, matrix mat: TFQ6RefMatrix) throws(TFQ6FormatError) -> [Float] {
+        let (nbr, nbc) = (mat.rows / 128, mat.cols / 128)
         let effR = mat.origRows == 0 ? mat.rows : mat.origRows
         let wI8 = try decodeMatrixInt8(mat)
         let (xI8, xSc) = quantizeRotatedRowsInt8(xRot: rotateInputRows(x: x, rows: m, matrix: mat), m: m, cols: mat.cols)
-        let (nbr, nbc) = (mat.rows / 128, mat.cols / 128)
         var tmp = [Double](repeating: 0, count: 128); var out = [Float](repeating: 0, count: m * effR)
-        for row in 0 ..< m {
-            for br in 0 ..< nbr {
-                let unit = Double(try TFQ6RateSpec.spec(forRateX2: mat.rowBlockRates[br]).unitFloat)
-                for r in 0 ..< 128 {
-                    var acc = 0.0; let wrOff = (br * 128 + r) * mat.cols
-                    for bc in 0 ..< nbc {
-                        let c0 = bc * 128; var dotI32: Int32 = 0
-                        for j in 0 ..< 128 { dotI32 += Int32(xI8[row * mat.cols + c0 + j]) * Int32(wI8[wrOff + c0 + j]) }
-                        acc += Double(dotI32) * (xSc[row * nbc + bc] * Double(Float16(bitPattern: mat.scales[br * nbc + bc])) * unit)
-                    }
-                    tmp[r] = acc
+        for row in 0 ..< m { for br in 0 ..< nbr {
+            let unit = Double(try TFQ6RateSpec.spec(forRateX2: mat.rowBlockRates[br]).unitFloat)
+            for r in 0 ..< 128 {
+                var acc = 0.0; let wrOff = (br * 128 + r) * mat.cols
+                for bc in 0 ..< nbc {
+                    let c0 = bc * 128; var dotI32: Int32 = 0
+                    for j in 0 ..< 128 { dotI32 += Int32(xI8[row * mat.cols + c0 + j]) * Int32(wI8[wrOff + c0 + j]) }
+                    acc += Double(dotI32) * (xSc[row * nbc + bc] * Double(Float16(bitPattern: mat.scales[br * nbc + bc])) * unit)
                 }
-                finalizeRowBlock(&tmp, out: &out, row: row, br: br, matrix: mat)
+                tmp[r] = acc
             }
-        }
+            finalizeRowBlock(&tmp, out: &out, row: row, br: br, matrix: mat)
+        } }
         return out
     }
 }

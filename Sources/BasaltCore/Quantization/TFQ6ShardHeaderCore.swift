@@ -11,6 +11,19 @@ public struct TFQ6ShardHeader: Sendable, Equatable {
         }
     }
 
+    public struct Identity: Sendable, Equatable {
+        public let magic: UInt32
+        public let version: UInt32
+        public static let current = Identity(magic: TFQ6Constants.magicTFP6, version: TFQ6Constants.formatVersion)
+        public init(magic: UInt32, version: UInt32) { self.magic = magic; self.version = version }
+    }
+
+    public struct Counts: Sendable, Equatable {
+        public let scaleHalfs: UInt64
+        public let weightWords: UInt64
+        public init(scaleHalfs: UInt64, weightWords: UInt64) { self.scaleHalfs = scaleHalfs; self.weightWords = weightWords }
+    }
+
     public let magic: UInt32
     public let version: UInt32
     public let numTensors: UInt32
@@ -23,11 +36,11 @@ public struct TFQ6ShardHeader: Sendable, Equatable {
     public let totalWeightWords: UInt64
 
     public init(
-        header: (magic: UInt32, version: UInt32) = (TFQ6Constants.magicTFP6, TFQ6Constants.formatVersion),
+        header: Identity = .current,
         numTensors: UInt32,
         flags: UInt32 = 0,
         offsets: LayoutOffsets,
-        counts: (scaleHalfs: UInt64, weightWords: UInt64)
+        counts: Counts
     ) {
         self.magic = header.magic
         self.version = header.version
@@ -46,14 +59,14 @@ public struct TFQ6ShardHeader: Sendable, Equatable {
             throw .truncated(expected: TFQ6Constants.headerBytes, actual: raw.count)
         }
         let header = TFQ6ShardHeader(
-            header: (readLE32(raw, 0), readLE32(raw, 4)),
+            header: Identity(magic: readLE32(raw, 0), version: readLE32(raw, 4)),
             numTensors: readLE32(raw, 8),
             flags: readLE32(raw, 12),
             offsets: LayoutOffsets(
                 meta: readLE64(raw, 16), scales: readLE64(raw, 24),
                 suSv: readLE64(raw, 32), weights: readLE64(raw, 40)
             ),
-            counts: (readLE64(raw, 48), readLE64(raw, 56))
+            counts: Counts(scaleHalfs: readLE64(raw, 48), weightWords: readLE64(raw, 56))
         )
         try header.validate(fileSize: UInt64(raw.count))
         return header
@@ -137,11 +150,29 @@ public struct TFQ6TensorMeta: Sendable, Equatable {
     public var isMixed: Bool { (flags & TFQ6Constants.flagPerRowBlkRate) != 0 }
     public var hasA8: Bool { (flags & TFQ6Constants.flagA8Hadamard) != 0 }
 
+    public struct Encoding: Sendable, Equatable {
+        public let rateX2: UInt32
+        public let flags: UInt32
+        public let snrDB: Float
+        public init(rateX2: UInt32, flags: UInt32, snrDB: Float) {
+            self.rateX2 = rateX2; self.flags = flags; self.snrDB = snrDB
+        }
+    }
+
+    public struct Offsets: Sendable, Equatable {
+        public let sc: UInt32
+        public let su: UInt32
+        public let sv: UInt32
+        public init(sc: UInt32, su: UInt32, sv: UInt32) {
+            self.sc = sc; self.su = su; self.sv = sv
+        }
+    }
+
     public init(
         name: String,
         geometry: Geometry,
-        encoding: (rateX2: UInt32, flags: UInt32, snrDB: Float),
-        offsets: (sc: UInt32, su: UInt32, sv: UInt32),
+        encoding: Encoding,
+        offsets: Offsets,
         stream: Stream
     ) {
         self.name = name
@@ -171,8 +202,8 @@ public struct TFQ6TensorMeta: Sendable, Equatable {
             name: decodedName,
             geometry: Geometry(rows: readLE32(raw, offset + 56), cols: readLE32(raw, offset + 60),
                                origRows: readLE32(raw, offset + 64), origCols: readLE32(raw, offset + 68)),
-            encoding: (readLE32(raw, offset + 72), readLE32(raw, offset + 76), Float(bitPattern: readLE32(raw, offset + 92))),
-            offsets: (readLE32(raw, offset + 80), readLE32(raw, offset + 84), readLE32(raw, offset + 88)),
+            encoding: Encoding(rateX2: readLE32(raw, offset + 72), flags: readLE32(raw, offset + 76), snrDB: Float(bitPattern: readLE32(raw, offset + 92))),
+            offsets: Offsets(sc: readLE32(raw, offset + 80), su: readLE32(raw, offset + 84), sv: readLE32(raw, offset + 88)),
             stream: Stream(wordOff: readLE64(raw, offset + 96), wordCount: readLE64(raw, offset + 104),
                            weightXXH64: readLE64(raw, offset + 112), blockMetaOff: readLE64(raw, offset + 120))
         )

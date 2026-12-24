@@ -56,10 +56,10 @@ extension TFQ6NativeLoader {
         let su = meta.hasSU ? MLXArray(Array(shard.suSv[Int(meta.suOff) ..< (Int(meta.suOff) + cols)])).view(dtype: .float16) : nil
         let sv = meta.hasSV ? MLXArray(Array(shard.suSv[Int(meta.svOff) ..< (Int(meta.svOff) + rows)])).view(dtype: .float16) : nil
         let params = TFQ6LayerParams(
-            padded: (rows, cols), orig: (meta.effectiveOrigRows, meta.effectiveOrigCols),
-            fixedRateX2: meta.isMixed ? 0 : Int(meta.rateX2), flags: (meta.hasSU, meta.hasSV, meta.hasA8)
+            padded: .init(rows, cols), orig: .init(meta.effectiveOrigRows, meta.effectiveOrigCols),
+            fixedRateX2: meta.isMixed ? 0 : Int(meta.rateX2), flags: .init(hasSU: meta.hasSU, hasSV: meta.hasSV, useA8: meta.hasA8)
         )
-        return TFQ6Linear(buffers: TFQ6DenseBuffers(words: words, scales: scales, rbRates: rbRates, rbWOffs: rbWOffs, equilibration: (su, sv), params: params))
+        return TFQ6Linear(buffers: TFQ6DenseBuffers(words: words, scales: scales, rbRates: rbRates, rbWOffs: rbWOffs, equilibration: .init(su: su, sv: sv), params: params))
     }
 
     private static func buildSwitchLinear(from experts: [Int: (TFQ6ParsedShard, Int)]) throws -> TFQ6SwitchLinear? {
@@ -82,8 +82,8 @@ extension TFQ6NativeLoader {
             if m.hasSV, allSV != nil { allSV?.replaceSubrange((e * rows) ..< ((e + 1) * rows), with: sh.suSv[Int(m.svOff) ..< (Int(m.svOff) + rows)]) }
         }
         let params = TFQ6LayerParams(
-            padded: (rows, cols), orig: (m0.effectiveOrigRows, m0.effectiveOrigCols),
-            fixedRateX2: r2, flags: (allSU != nil, allSV != nil, m0.hasA8)
+            padded: .init(rows, cols), orig: .init(m0.effectiveOrigRows, m0.effectiveOrigCols),
+            fixedRateX2: r2, flags: .init(hasSU: allSU != nil, hasSV: allSV != nil, useA8: m0.hasA8)
         )
         let buffers = TFQ6SwitchBuffers(
             words: MLXArray(allWords), scales: MLXArray(allScales).view(dtype: .float16),

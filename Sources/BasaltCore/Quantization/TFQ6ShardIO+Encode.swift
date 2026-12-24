@@ -34,7 +34,7 @@ extension TFQ6ParsedShard {
         out.append(TFQ6ShardHeader(
             numTensors: UInt32(tensors.count), flags: headerFlags,
             offsets: .init(meta: offMeta, scales: offScales, suSv: offSuSv, weights: offWeights),
-            counts: (UInt64(buf.scales.count), UInt64(buf.words.count))
+            counts: .init(scaleHalfs: UInt64(buf.scales.count), weightWords: UInt64(buf.words.count))
         ).encode())
         for item in buf.pending { out.append(try encodeMeta(item, bmetaOffs: bmetaOffs)) }
         padZeros(&out, to: Int(offScales))
@@ -87,8 +87,8 @@ extension TFQ6ParsedShard {
             name: item.input.name,
             geometry: .init(rows: UInt32(item.input.rows), cols: UInt32(item.input.cols),
                             origRows: UInt32(item.input.origRows), origCols: UInt32(item.input.origCols)),
-            encoding: (item.rbIdx == nil ? UInt32(item.input.rateX2) : 0, flags, item.input.snrDB),
-            offsets: (item.scOff, item.suOff, item.svOff),
+            encoding: .init(rateX2: item.rbIdx == nil ? UInt32(item.input.rateX2) : 0, flags: flags, snrDB: item.input.snrDB),
+            offsets: .init(sc: item.scOff, su: item.suOff, sv: item.svOff),
             stream: .init(wordOff: item.wordOff, wordCount: UInt64(item.input.words.count),
                           weightXXH64: TFQ6XXH64.hashWords(item.input.words, seed: 0),
                           blockMetaOff: item.rbIdx.map { bmetaOffs[$0] } ?? 0)

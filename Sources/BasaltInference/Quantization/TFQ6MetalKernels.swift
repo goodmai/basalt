@@ -3,6 +3,22 @@ import Foundation
 import MLX
 
 package struct TFQ6LayerParams: Sendable {
+    package struct Shape: Sendable {
+        package let rows: Int
+        package let cols: Int
+        package init(_ rows: Int, _ cols: Int) { self.rows = rows; self.cols = cols }
+    }
+
+    package struct Flags: Sendable {
+        package let hasSU: Bool
+        package let hasSV: Bool
+        package let useA8: Bool
+        package static let none = Flags(hasSU: false, hasSV: false, useA8: false)
+        package init(hasSU: Bool, hasSV: Bool, useA8: Bool) {
+            self.hasSU = hasSU; self.hasSV = hasSV; self.useA8 = useA8
+        }
+    }
+
     package let rows: Int
     package let cols: Int
     package let origRows: Int
@@ -13,10 +29,10 @@ package struct TFQ6LayerParams: Sendable {
     package let useA8: Bool
 
     package init(
-        padded: (rows: Int, cols: Int),
-        orig: (rows: Int, cols: Int),
+        padded: Shape,
+        orig: Shape,
         fixedRateX2: Int,
-        flags: (hasSU: Bool, hasSV: Bool, useA8: Bool) = (false, false, false)
+        flags: Flags = .none
     ) {
         self.rows = padded.rows
         self.cols = padded.cols
@@ -224,6 +240,13 @@ package struct TFQ6SwitchBuffers {
 }
 
 package struct TFQ6DenseBuffers {
+    package struct Equilibration {
+        package let su: MLXArray?
+        package let sv: MLXArray?
+        package static let none = Equilibration(su: nil, sv: nil)
+        package init(su: MLXArray? = nil, sv: MLXArray? = nil) { self.su = su; self.sv = sv }
+    }
+
     package let words: MLXArray
     package let scales: MLXArray
     package let rbRates: MLXArray
@@ -234,7 +257,7 @@ package struct TFQ6DenseBuffers {
 
     package init(
         words: MLXArray, scales: MLXArray, rbRates: MLXArray, rbWOffs: MLXArray,
-        equilibration: (su: MLXArray?, sv: MLXArray?) = (nil, nil), params: TFQ6LayerParams
+        equilibration: Equilibration = .none, params: TFQ6LayerParams
     ) {
         self.words = words
         self.scales = scales

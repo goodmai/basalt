@@ -1,6 +1,25 @@
 import Foundation
 
 public struct TFQ6RefMatrix: Sendable {
+    public struct Shape: Sendable {
+        public let rows: Int
+        public let cols: Int
+        public let origRows: Int
+        public let origCols: Int
+        public init(rows: Int, cols: Int, origRows: Int = 0, origCols: Int = 0) {
+            self.rows = rows; self.cols = cols; self.origRows = origRows; self.origCols = origCols
+        }
+    }
+
+    public struct Equilibration: Sendable {
+        public let su: [UInt16]?
+        public let sv: [UInt16]?
+        public static let none = Equilibration(su: nil, sv: nil)
+        public init(su: [UInt16]? = nil, sv: [UInt16]? = nil) {
+            self.su = su; self.sv = sv
+        }
+    }
+
     public let words: [UInt32]
     public let scales: [UInt16]
     public let rows: Int
@@ -13,9 +32,9 @@ public struct TFQ6RefMatrix: Sendable {
 
     public init(
         words: [UInt32], scales: [UInt16],
-        shape: (rows: Int, cols: Int, origRows: Int, origCols: Int),
+        shape: Shape,
         rowBlockRates: [Int],
-        equilibration: (su: [UInt16]?, sv: [UInt16]?) = (nil, nil)
+        equilibration: Equilibration = .none
     ) {
         self.words = words; self.scales = scales
         self.rows = shape.rows; self.cols = shape.cols

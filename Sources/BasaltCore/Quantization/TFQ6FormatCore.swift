@@ -67,12 +67,29 @@ public struct TFQ6RateSpec: Sendable, Equatable {
     public var bitsPerWeight: Double { Double(rateX2) * 0.5 }
     public var biasSWAR: UInt32 { biasByte &* 0x0101_0101 }
 
+    public struct Coeffs: Sendable, Equatable {
+        public let aMul: Int
+        public let bMul: Int
+        public let biasByte: UInt32
+        public init(_ aMul: Int, _ bMul: Int, _ biasByte: UInt32) {
+            self.aMul = aMul; self.bMul = bMul; self.biasByte = biasByte
+        }
+    }
+
+    public struct WordLayout: Sendable, Equatable {
+        public let coarse: Int
+        public let total: Int
+        public init(_ coarse: Int, _ total: Int) {
+            self.coarse = coarse; self.total = total
+        }
+    }
+
     public init(
         rateX2: Int,
         coarseBits: Int,
         fineBits: Int,
-        coeffs: (aMul: Int, bMul: Int, biasByte: UInt32),
-        words: (coarse: Int, total: Int),
+        coeffs: Coeffs,
+        words: WordLayout,
         unitBits: UInt32
     ) {
         self.rateX2 = rateX2
@@ -87,18 +104,18 @@ public struct TFQ6RateSpec: Sendable, Equatable {
     }
 
     public static let allSpecs: [TFQ6RateSpec] = [
-        .init(rateX2: 1, coarseBits: 2, fineBits: 0, coeffs: (1, 0, 98), words: (4, 4), unitBits: 0x3D99_999A),
-        .init(rateX2: 2, coarseBits: 4, fineBits: 0, coeffs: (1, 0, 98), words: (8, 8), unitBits: 0x3DC2_8F5C),
-        .init(rateX2: 3, coarseBits: 6, fineBits: 0, coeffs: (1, 0, 98), words: (12, 12), unitBits: 0x3DD1_EB85),
-        .init(rateX2: 4, coarseBits: 8, fineBits: 0, coeffs: (1, 0, 98), words: (16, 16), unitBits: 0x3DE5_6042),
-        .init(rateX2: 5, coarseBits: 6, fineBits: 1, coeffs: (1, 6, 92), words: (12, 20), unitBits: 0x3DC7_AE14),
-        .init(rateX2: 6, coarseBits: 8, fineBits: 1, coeffs: (1, 5, 93), words: (16, 24), unitBits: 0x3DD9_1687),
-        .init(rateX2: 7, coarseBits: 6, fineBits: 2, coeffs: (1, 3, 89), words: (12, 28), unitBits: 0x3DCC_CCCD),
-        .init(rateX2: 8, coarseBits: 8, fineBits: 2, coeffs: (2, 5, 53), words: (16, 32), unitBits: 0x3D54_FDF4),
-        .init(rateX2: 9, coarseBits: 6, fineBits: 3, coeffs: (3, 5, 3), words: (12, 36), unitBits: 0x3CFD_F3B6),
-        .init(rateX2: 10, coarseBits: 8, fineBits: 3, coeffs: (3, 5, 3), words: (16, 40), unitBits: 0x3CFD_F3B6),
-        .init(rateX2: 11, coarseBits: 6, fineBits: 4, coeffs: (3, 2, 8), words: (12, 44), unitBits: 0x3D13_74BC),
-        .init(rateX2: 12, coarseBits: 8, fineBits: 4, coeffs: (3, 2, 8), words: (16, 48), unitBits: 0x3D16_BB99),
+        .init(rateX2: 1, coarseBits: 2, fineBits: 0, coeffs: .init(1, 0, 98), words: .init(4, 4), unitBits: 0x3D99_999A),
+        .init(rateX2: 2, coarseBits: 4, fineBits: 0, coeffs: .init(1, 0, 98), words: .init(8, 8), unitBits: 0x3DC2_8F5C),
+        .init(rateX2: 3, coarseBits: 6, fineBits: 0, coeffs: .init(1, 0, 98), words: .init(12, 12), unitBits: 0x3DD1_EB85),
+        .init(rateX2: 4, coarseBits: 8, fineBits: 0, coeffs: .init(1, 0, 98), words: .init(16, 16), unitBits: 0x3DE5_6042),
+        .init(rateX2: 5, coarseBits: 6, fineBits: 1, coeffs: .init(1, 6, 92), words: .init(12, 20), unitBits: 0x3DC7_AE14),
+        .init(rateX2: 6, coarseBits: 8, fineBits: 1, coeffs: .init(1, 5, 93), words: .init(16, 24), unitBits: 0x3DD9_1687),
+        .init(rateX2: 7, coarseBits: 6, fineBits: 2, coeffs: .init(1, 3, 89), words: .init(12, 28), unitBits: 0x3DCC_CCCD),
+        .init(rateX2: 8, coarseBits: 8, fineBits: 2, coeffs: .init(2, 5, 53), words: .init(16, 32), unitBits: 0x3D54_FDF4),
+        .init(rateX2: 9, coarseBits: 6, fineBits: 3, coeffs: .init(3, 5, 3), words: .init(12, 36), unitBits: 0x3CFD_F3B6),
+        .init(rateX2: 10, coarseBits: 8, fineBits: 3, coeffs: .init(3, 5, 3), words: .init(16, 40), unitBits: 0x3CFD_F3B6),
+        .init(rateX2: 11, coarseBits: 6, fineBits: 4, coeffs: .init(3, 2, 8), words: .init(12, 44), unitBits: 0x3D13_74BC),
+        .init(rateX2: 12, coarseBits: 8, fineBits: 4, coeffs: .init(3, 2, 8), words: .init(16, 48), unitBits: 0x3D16_BB99),
     ]
 
     public static func spec(forRateX2 rateX2: Int) throws(TFQ6FormatError) -> TFQ6RateSpec {

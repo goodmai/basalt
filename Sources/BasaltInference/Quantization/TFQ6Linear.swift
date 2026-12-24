@@ -34,7 +34,7 @@ package final class TFQ6Linear: Linear, Quantized {
     package var denseBuffers: TFQ6DenseBuffers {
         TFQ6DenseBuffers(
             words: words, scales: scales, rbRates: rbRates, rbWOffs: rbWOffs,
-            equilibration: (su, sv), params: params
+            equilibration: .init(su: su, sv: sv), params: params
         )
     }
 
@@ -52,15 +52,15 @@ package final class TFQ6Linear: Linear, Quantized {
         offs.reserveCapacity(nbr)
         for br in 0 ..< nbr { offs.append(UInt64(br) * strideWords) }
         let params = TFQ6LayerParams(
-            padded: (encoded.rows, encoded.cols),
-            orig: (encoded.origRows, encoded.origCols),
+            padded: .init(encoded.rows, encoded.cols),
+            orig: .init(encoded.origRows, encoded.origCols),
             fixedRateX2: encoded.rateX2,
-            flags: (encoded.su != nil, encoded.sv != nil, useA8)
+            flags: .init(hasSU: encoded.su != nil, hasSV: encoded.sv != nil, useA8: useA8)
         )
         return TFQ6Linear(
             buffers: TFQ6DenseBuffers(
                 words: encoded.words, scales: encoded.scales, rbRates: rbRates, rbWOffs: MLXArray(offs),
-                equilibration: (encoded.su, encoded.sv), params: params
+                equilibration: .init(su: encoded.su, sv: encoded.sv), params: params
             ),
             bias: bias
         )

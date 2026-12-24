@@ -80,7 +80,7 @@ struct TFQ6ConformanceTests {
             let mat = TFQ6RefMatrix(
                 words: Array(uParsed.words[wStart ..< (wStart + Int(meta.wordCount))]),
                 scales: Array(uParsed.scales[sStart ..< (sStart + 1)]),
-                shape: (Int(meta.rows), Int(meta.cols), meta.effectiveOrigRows, meta.effectiveOrigCols),
+                shape: .init(rows: Int(meta.rows), cols: Int(meta.cols), origRows: meta.effectiveOrigRows, origCols: meta.effectiveOrigCols),
                 rowBlockRates: [Int(meta.rateX2)]
             )
             let dec = try TFQ6ReferenceMath.dequantizeMatrixF32(mat)
@@ -111,9 +111,9 @@ struct TFQ6ConformanceTests {
         let mMat = TFQ6RefMatrix(
             words: Array(mParsed.words[Int(tm.wordOff) ..< Int(tm.wordOff + tm.wordCount)]),
             scales: Array(mParsed.scales[Int(tm.scOff) ..< (Int(tm.scOff) + nbr * nbc)]),
-            shape: (Int(tm.rows), Int(tm.cols), tm.effectiveOrigRows, tm.effectiveOrigCols),
+            shape: .init(rows: Int(tm.rows), cols: Int(tm.cols), origRows: tm.effectiveOrigRows, origCols: tm.effectiveOrigCols),
             rowBlockRates: rb.rates.map(Int.init),
-            equilibration: (su, sv)
+            equilibration: .init(su: su, sv: sv)
         )
         let yA16 = try TFQ6ReferenceMath.gemmA16Reference(x: xF32, m: 4, matrix: mMat)
         let yA8 = try TFQ6ReferenceMath.gemmA8Reference(x: xF32, m: 4, matrix: mMat)
@@ -138,11 +138,11 @@ struct TFQ6ConformanceTests {
             let refMat = TFQ6RefMatrix(
                 words: enc.words.asArray(UInt32.self),
                 scales: enc.scales.view(dtype: .uint16).asArray(UInt16.self),
-                shape: (128, 128, 128, 128),
+                shape: .init(rows: 128, cols: 128, origRows: 128, origCols: 128),
                 rowBlockRates: [rx2],
-                equilibration: (
-                    enc.su.map { $0.view(dtype: .uint16).asArray(UInt16.self) },
-                    enc.sv.map { $0.view(dtype: .uint16).asArray(UInt16.self) }
+                equilibration: .init(
+                    su: enc.su.map { $0.view(dtype: .uint16).asArray(UInt16.self) },
+                    sv: enc.sv.map { $0.view(dtype: .uint16).asArray(UInt16.self) }
                 )
             )
             let gpuDec = TFQ6MetalKernels.dequantizeMatrix(lin.denseBuffers, outputDType: .float32)
