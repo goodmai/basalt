@@ -825,3 +825,162 @@ struct PHOTONModelEngramRuntime1352Tests {
         #expect(trainableGrad > 0)
     }
 }
+
+private enum PHOTONModelEngramR9Support {
+    static func makeChunk4EngramModel() throws -> (PHOTONModel, PHOTONConfiguration) {
+        var cfg = try PHOTONModelEngramRuntimeSupport.makeBaseConfig()
+        cfg.chunkFactors = [4, 2]
+        cfg.engramSpec = PHOTONModelEngramRuntimeSupport.makeSpec()
+        let model = withRandomState(MLXRandom.RandomState(seed: 1352)) {
+            let m = PHOTONModel(cfg)
+            eval(m)
+            return m
+        }
+        return (model, cfg)
+    }
+
+    static func greedyContinuation(model: PHOTONModel, prefix: MLXArray, count: Int) throws -> (emitted: [Int], nextPending: Int) {
+        let caches = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        let logits = model.forward(prefix, cache: caches, mode: .hierGen)
+        let last = logits[0..., (logits.dim(1) - 1)..., 0...]
+        var cur = PHOTONModelEngramRuntimeSupport.greedyTokens(last)[0]
+        var emitted: [Int] = []
+        for _ in 0 ..< count {
+            emitted.append(Int(cur))
+            let step = model.forward(MLXArray([cur]).reshaped(1, 1), cache: caches, mode: .hierGen)
+            cur = PHOTONModelEngramRuntimeSupport.greedyTokens(step)[0]
+        }
+        return (emitted, Int(cur))
+    }
+
+    static func verifyNonPositiveAndNaNRejectionMatchesGreedy() throws {
+        let (model, _) = try makeChunk4EngramModel()
+        let vocab = model.vocabularySize
+        let prefix = PHOTONModelEngramRuntimeSupport.makeTokens(length: 2)
+        let draftLogits = MLXArray(Array<Float>(repeating: 0.0, count: vocab)).reshaped(1, vocab)
+        for temp in [Float(0), Float(-1.0), Float.nan] {
+            let rejection = PHOTONDFlash4Sampling.rejection(
+                temperature: temp, draftLogits: draftLogits, acceptanceUniforms: [], resampleUniforms: []
+            )
+            for anchor in [Optional(7), nil] {
+                let cRej = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+                let cGrd = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+                _ = model.forward(prefix, cache: cRej, mode: .hierGen)
+                _ = model.forward(prefix, cache: cGrd, mode: .hierGen)
+                let rRej = model.verifyDFlash4Chunk(anchorToken: anchor, draftTokens: [3], caches: cRej, mode: .hierGen, sampling: rejection, completeBoundary: true)
+                let rGrd = model.verifyDFlash4Chunk(anchorToken: anchor, draftTokens: [3], caches: cGrd, mode: .hierGen, sampling: .greedy, completeBoundary: true)
+                #expect(rRej == rGrd)
+            }
+        }
+    }
+
+    static func verifyTrimRewindsProjectedHiddenForUnanchoredVerify() throws {
+        let (model, _) = try makeChunk4EngramModel()
+        let tokens = PHOTONModelEngramRuntimeSupport.makeTokens(length: 8)
+        let expected6 = try greedyContinuation(model: model, prefix: tokens[0..., ..<6], count: 2)
+        let trimmed6 = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        let fresh6 = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        _ = model.forward(tokens[0..., ..<7], cache: trimmed6, mode: .hierGen)
+        _ = model.forward(tokens[0..., ..<6], cache: fresh6, mode: .hierGen)
+        #expect(trimmed6.trim(toTokenOffset: 6))
+        let rTrim6 = model.verifyDFlash4Chunk(anchorToken: nil, draftTokens: expected6.emitted, caches: trimmed6, mode: .hierGen, completeBoundary: true)
+        let rFresh6 = model.verifyDFlash4Chunk(anchorToken: nil, draftTokens: expected6.emitted, caches: fresh6, mode: .hierGen, completeBoundary: true)
+        #expect(rTrim6 == rFresh6 && rTrim6.acceptedDraftCount == 2 && rTrim6.nextPendingToken == expected6.nextPending && rTrim6.chunkCompleted)
+        #expect(trimmed6.restore(from: trimmed6.captureSnapshot()))
+
+        let expected4 = try greedyContinuation(model: model, prefix: tokens[0..., ..<4], count: 4)
+        let trimmed4 = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        let fresh4 = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        _ = model.forward(tokens[0..., ..<7], cache: trimmed4, mode: .hierGen)
+        _ = model.forward(tokens[0..., ..<4], cache: fresh4, mode: .hierGen)
+        #expect(trimmed4.trim(toTokenOffset: 4))
+        let rTrim4 = model.verifyDFlash4Chunk(anchorToken: nil, draftTokens: expected4.emitted, caches: trimmed4, mode: .hierGen, completeBoundary: true)
+        let rFresh4 = model.verifyDFlash4Chunk(anchorToken: nil, draftTokens: expected4.emitted, caches: fresh4, mode: .hierGen, completeBoundary: true)
+        #expect(rTrim4 == rFresh4 && rTrim4.acceptedDraftCount == 4 && rTrim4.nextPendingToken == expected4.nextPending && rTrim4.chunkCompleted)
+    }
+
+    static func stripProjectedSlot(from level: PHOTONLevelCache) -> (state: [MLXArray], meta: [String]) {
+        let projSlot = level.extraBase + PHOTONLevelCache.ExtraSlot.projectedHiddenBuffer
+        let rawMeta = level.metaState
+        let rawState = level.state
+        let indices = rawMeta[2].split(separator: ",").compactMap { Int($0) }
+        guard let pos = indices.firstIndex(of: projSlot) else { return (rawState, rawMeta) }
+        var newState = rawState
+        newState.remove(at: pos)
+        var newIndices = indices
+        newIndices.remove(at: pos)
+        var newMeta = rawMeta
+        newMeta[2] = newIndices.map(String.init).joined(separator: ",")
+        return (newState, newMeta)
+    }
+
+    static func importLevels(
+        into target: [PHOTONLevelCache],
+        states: [[MLXArray]],
+        metas: [[String]],
+        metaFirst: Bool
+    ) {
+        for idx in 0 ..< target.count {
+            if metaFirst {
+                target[idx].metaState = metas[idx]
+                target[idx].state = states[idx]
+            } else {
+                target[idx].state = states[idx]
+                target[idx].metaState = metas[idx]
+            }
+        }
+    }
+
+    static func verifyImportReplacesProjectedHiddenAndDeclinesStripped() throws {
+        let (model, _) = try makeChunk4EngramModel()
+        let tokensA = PHOTONModelEngramRuntimeSupport.makeTokens(length: 6)
+        let tokensB = (tokensA + Int32(19)) % Int32(128)
+        let cacheA = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        let cacheB = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        let refA = model.forward(tokensA, cache: cacheA, mode: .hierGen)
+        let refB = model.forward(tokensB, cache: cacheB, mode: .hierGen)
+        let lastA = PHOTONModelEngramRuntimeSupport.greedyTokens(refA[0..., 5..., 0...])[0]
+        let lastB = PHOTONModelEngramRuntimeSupport.greedyTokens(refB[0..., 5..., 0...])[0]
+        let expectedB = try greedyContinuation(model: model, prefix: tokensB, count: 2)
+        #expect(lastA != lastB)
+        let statesA = cacheA.map(\.state), metasA = cacheA.map(\.metaState)
+        let statesB = cacheB.map(\.state), metasB = cacheB.map(\.metaState)
+        let stripped0 = stripProjectedSlot(from: cacheB[0])
+        let strippedStates = [stripped0.state, statesB[1]]
+        let strippedMetas = [stripped0.meta, metasB[1]]
+        let empty = PHOTONDFlash4VerificationResult(draftedCount: 0, acceptedDraftCount: 0, emittedTokens: [], nextPendingToken: nil, trimmedKVPositions: 0, chunkCompleted: false)
+
+        for metaFirst in [true, false] {
+            let popTarget = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+            importLevels(into: popTarget, states: statesA, metas: metasA, metaFirst: metaFirst)
+            importLevels(into: popTarget, states: statesB, metas: metasB, metaFirst: metaFirst)
+            let rPop = model.verifyDFlash4Chunk(anchorToken: nil, draftTokens: expectedB.emitted, caches: popTarget, mode: .hierGen, completeBoundary: true)
+            #expect(rPop.acceptedDraftCount == 2 && rPop.emittedTokens == expectedB.emitted && rPop.nextPendingToken == expectedB.nextPending && rPop.chunkCompleted)
+
+            let freshTarget = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+            importLevels(into: freshTarget, states: statesB, metas: metasB, metaFirst: metaFirst)
+            let rFresh = model.verifyDFlash4Chunk(anchorToken: nil, draftTokens: expectedB.emitted, caches: freshTarget, mode: .hierGen, completeBoundary: true)
+            #expect(rFresh == rPop)
+
+            let popStripped = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+            importLevels(into: popStripped, states: statesA, metas: metasA, metaFirst: metaFirst)
+            importLevels(into: popStripped, states: strippedStates, metas: strippedMetas, metaFirst: metaFirst)
+            let rPopDeclined = model.verifyDFlash4Chunk(anchorToken: nil, draftTokens: expectedB.emitted, caches: popStripped, mode: .hierGen, completeBoundary: true)
+            #expect(rPopDeclined == empty && popStripped.allSatisfy { $0.offset == 6 })
+
+            let freshStripped = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+            importLevels(into: freshStripped, states: strippedStates, metas: strippedMetas, metaFirst: metaFirst)
+            let rFreshDeclined = model.verifyDFlash4Chunk(anchorToken: nil, draftTokens: expectedB.emitted, caches: freshStripped, mode: .hierGen, completeBoundary: true)
+            #expect(rFreshDeclined == empty && freshStripped.allSatisfy { $0.offset == 6 })
+        }
+    }
+}
+
+extension PHOTONModelEngramRuntime1352Tests {
+    @Test("DFlash4 Engram handles nonpositive/NaN temperatures, nonzero trim rewind, and import projected-hidden integrity")
+    func dflash4EngramR9RegressionGuards() throws {
+        try PHOTONModelEngramR9Support.verifyNonPositiveAndNaNRejectionMatchesGreedy()
+        try PHOTONModelEngramR9Support.verifyTrimRewindsProjectedHiddenForUnanchoredVerify()
+        try PHOTONModelEngramR9Support.verifyImportReplacesProjectedHiddenAndDeclinesStripped()
+    }
+}

@@ -14,7 +14,6 @@ package struct PHOTONLevelCacheSnapshot {
     package var engramHistoryCapacity: Int? = nil
     package var engramOffset: Int? = nil
     package var engramTrailingTokens: MLXArray? = nil
-    package var lastProjectedHidden: MLXArray? = nil
 }
 
 package struct PHOTONCacheSnapshot {
@@ -70,8 +69,7 @@ extension PHOTONLevelCache {
             engramMaxOrder: engramStepCache?.maxOrder,
             engramHistoryCapacity: engramStepCache?.historyCapacity,
             engramOffset: engramStepCache?.offset,
-            engramTrailingTokens: engramStepCache?.trailingTokens.map { contiguous($0) },
-            lastProjectedHidden: lastProjectedHidden.map { contiguous($0) }
+            engramTrailingTokens: engramStepCache?.trailingTokens.map { contiguous($0) }
         )
     }
 
@@ -124,7 +122,6 @@ extension PHOTONLevelCache {
         offset = snapshot.offset
         encoderReleased = snapshot.encoderReleased
         engramStepCache = prepared.cache
-        lastProjectedHidden = snapshot.lastProjectedHidden
     }
 }
 
@@ -200,7 +197,6 @@ extension PHOTONLevelCache {
             offset = 0
             encoderReleased = false
             engramStepCache?.reset()
-            lastProjectedHidden = nil
             return true
         }
         if target == currentOffset { return true }
@@ -222,6 +218,16 @@ extension PHOTONLevelCache {
         trimDecoderKV(to: condLen + subUnitsTarget)
         trimSlotBuffer(at: ExtraSlot.encoderChunkBuffer, to: subUnitsTarget)
         trimSlotBuffer(at: ExtraSlot.decoderReconstructionBuffer, to: subUnitsTarget)
+        let projSlot = extraBase + ExtraSlot.projectedHiddenBuffer
+        if let existing = self[projSlot] {
+            let expectedCurrent = Self.expectedProjectedHiddenCount(offset: currentOffset, chunkFactor: factor)
+            let expectedTarget = Self.expectedProjectedHiddenCount(offset: target, chunkFactor: factor)
+            if prevCum == 1, existing.ndim == 3, existing.dim(1) == expectedCurrent, expectedTarget > 0 {
+                self[projSlot] = existing[0..., ..<expectedTarget, 0...]
+            } else {
+                self[projSlot] = nil
+            }
+        }
         offset = target
         return true
     }

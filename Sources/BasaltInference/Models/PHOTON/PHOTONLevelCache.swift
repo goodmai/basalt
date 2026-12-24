@@ -13,7 +13,6 @@ public final class PHOTONLevelCache: KVCache {
     public var offset = 0
     package var slots: [MLXArray?]
     package var engramStepCache: PHOTONEngramStepCache?
-    package var lastProjectedHidden: MLXArray?
     private var pendingImport: PendingImport?
 
     package var extraBase: Int { 2 * (encoderLayers + decoderLayers) }
@@ -24,7 +23,8 @@ public final class PHOTONLevelCache: KVCache {
         package static let activeLatent = 2
         package static let lastDecoderOutput = 3
         package static let lastEncoderOutput = 4
-        package static let count = 5
+        package static let projectedHiddenBuffer = 5
+        package static let count = 6
     }
 
     public init(configuration: PHOTONConfiguration, levelIndex: Int) {
@@ -155,7 +155,6 @@ public final class PHOTONLevelCache: KVCache {
         copied.offset = offset
         copied.encoderReleased = encoderReleased
         copied.engramStepCache = engramStepCache?.copy() as? PHOTONEngramStepCache
-        copied.lastProjectedHidden = lastProjectedHidden.map { $0 + MLXArray(Float(0)).asType($0.dtype) }
         return copied
     }
 }
@@ -403,5 +402,40 @@ private extension PHOTONLevelCache {
 extension PHOTONLevelCache {
     package func resetPendingDeserialization() {
         clearPendingDeserialization()
+    }
+
+    package static func expectedProjectedHiddenCount(offset: Int, chunkFactor: Int) -> Int {
+        guard offset > 0 else { return 0 }
+        let factor = max(1, chunkFactor)
+        let sub = offset % factor
+        return offset < factor ? sub : (sub + 1)
+    }
+
+    package func appendProjectedHidden(_ tensor: MLXArray, previousOffset: Int) {
+        let slot = extraBase + ExtraSlot.projectedHiddenBuffer
+        let expectedPrev = Self.expectedProjectedHiddenCount(offset: previousOffset, chunkFactor: chunkFactor)
+        if expectedPrev == 0 {
+            self[slot] = tensor
+        } else if let existing = self[slot], existing.ndim == 3, existing.dim(1) == expectedPrev {
+            self[slot] = concatenated([existing, tensor], axis: 1)
+        } else {
+            self[slot] = nil
+        }
+    }
+
+    package func setProjectedHiddenBoundary(_ tensor: MLXArray) {
+        self[extraBase + ExtraSlot.projectedHiddenBuffer] = tensor
+    }
+
+    package func validatedLastProjectedHidden(hiddenDim: Int, batchSize: Int = 1) -> MLXArray? {
+        let expected = Self.expectedProjectedHiddenCount(offset: offset, chunkFactor: chunkFactor)
+        guard expected > 0,
+              let buf = self[extraBase + ExtraSlot.projectedHiddenBuffer],
+              buf.ndim == 3,
+              buf.dim(0) == batchSize,
+              buf.dim(1) == expected,
+              buf.dim(2) == hiddenDim
+        else { return nil }
+        return buf[0..., (expected - 1) ..< expected, 0...]
     }
 }

@@ -315,9 +315,11 @@ extension PHOTONModel {
         if mode == .hierGen {
             caches[0].appendEncoderBuffer(applyEncoderEngram(engramFeatures, to: scaledEmbeddings(encoderEmbedTokens(span))))
         }
+        let previousOffset = caches[0].offset
         advanceCacheOffsets(caches, by: take)
-        let lastIdx = decOut.dim(1) - 1
-        if lastIdx >= 0 { caches[0].lastProjectedHidden = decOut[0..., lastIdx ..< (lastIdx + 1), 0...] }
+        if engramBridge != nil {
+            caches[0].appendProjectedHidden(decOut, previousOffset: previousOffset)
+        }
         return projectLogits(decOut)
     }
 
@@ -348,7 +350,9 @@ extension PHOTONModel {
         )
         advanceCacheOffsets(caches, by: take)
         let projectedBoundary = applyDecoderEngramSuffix(engramFeatures, to: boundaryHidden)
-        caches[0].lastProjectedHidden = projectedBoundary
+        if engramBridge != nil {
+            caches[0].setProjectedHiddenBoundary(projectedBoundary)
+        }
         let boundaryLogits = projectLogits(projectedBoundary)
         if let prefixLogits {
             return concatenated([prefixLogits, boundaryLogits], axis: 1)

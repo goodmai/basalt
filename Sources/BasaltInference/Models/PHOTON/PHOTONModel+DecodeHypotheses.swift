@@ -169,7 +169,8 @@ extension PHOTONModel {
         ensureInitialized(caches: caches, batchSize: 1, dtype: embedDType)
         let span = tokenArray.reshaped(1, 1)
         let engramFeatures = lookupOneXEngram(for: span, cache0: caches[0])
-        let buffered = caches[0].offset % configuration.chunkFactors[0]
+        let previousOffset = caches[0].offset
+        let buffered = previousOffset % configuration.chunkFactors[0]
         if (buffered + 1) < configuration.chunkFactors[0] {
             let decEmb = scaledEmbeddings(decoderEmbedTokens(span))
             let decOut = applyDecoderEngram(engramFeatures, to: levels[0].decoder(decEmb, caches: caches[0].decoderCaches()))
@@ -177,7 +178,9 @@ extension PHOTONModel {
                 caches[0].appendEncoderBuffer(applyEncoderEngram(engramFeatures, to: scaledEmbeddings(encoderEmbedTokens(span))))
             }
             advanceCacheOffsets(caches, by: 1)
-            caches[0].lastProjectedHidden = decOut
+            if engramBridge != nil {
+                caches[0].appendProjectedHidden(decOut, previousOffset: previousOffset)
+            }
             return decOut
         }
         if mode == .hierGen {
@@ -193,7 +196,9 @@ extension PHOTONModel {
         )
         advanceCacheOffsets(caches, by: 1)
         let projected = applyDecoderEngramSuffix(engramFeatures, to: boundaryHidden)
-        caches[0].lastProjectedHidden = projected
+        if engramBridge != nil {
+            caches[0].setProjectedHiddenBoundary(projected)
+        }
         return projected
     }
 }
