@@ -252,7 +252,7 @@ extension UniversalModelConverter {
         case .macaqMXFP4: .macaqMXFP4
         case .flatQuant: .flatQuant
         case .lirQuant: .lirQuant
-        case .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .d4s4, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK: .affine
+        case .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .d4s4, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK, .hiFloat4: .affine
         }
     }
 

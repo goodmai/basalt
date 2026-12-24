@@ -56,6 +56,14 @@ extension UniversalSourceReader {
                 requiresCanonicalDecode: true
             )
         }
+        if quantMethod == "hifloat4" || mode == "hifloat4" {
+            return DetectedSourceCheckpoint(
+                format: "hifloat4",
+                effectiveBPW: QuantizationTarget.hiFloat4.effectiveBitsPerWeight,
+                totalBytes: bytes,
+                requiresCanonicalDecode: true
+            )
+        }
         if mode == "nvfp4" {
             let hasGlobal = hasGlobalScale(in: directory, quant: quant)
             return DetectedSourceCheckpoint(

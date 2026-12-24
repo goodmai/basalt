@@ -58,7 +58,7 @@ public struct QATGridSpec: Sendable, Equatable, Codable {
             let spec = QATGridSpec(kind: .macaqAffine, bits: 3, groupSize: 64, hadamardBlock: block)
             try spec.validate()
             return spec
-        case .denseBF16, .denseFP16, .macaqVectorCodebook, .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .d4s4, .gaugeRoPE, .tucker3dGaugeRoPE, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK:
+        case .denseBF16, .denseFP16, .macaqVectorCodebook, .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .d4s4, .gaugeRoPE, .tucker3dGaugeRoPE, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK, .hiFloat4:
             throw .invalidRequestStructure(details: "qat: target '\(target.specString)' does not support STE QAT refinement")
         }
     }

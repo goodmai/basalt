@@ -171,7 +171,7 @@ struct ModelsConvertController: Sendable {
         guard recipe.supports(target: req.target) else {
             return .failure(RejectionError(response: badRequest("Recipe '\(recipe.rawValue)' is not supported for target '\(req.target.specString)'.")))
         }
-        if let msg = validateQATRequest(req) ?? validateQuantAlignedFields(req) ?? validateSurgeryRequest(req) ?? validateLAMQRequest(req) {
+        if let msg = validateHiFloat4Request(req) ?? validateQATRequest(req) ?? validateQuantAlignedFields(req) ?? validateSurgeryRequest(req) ?? validateLAMQRequest(req) {
             return .failure(RejectionError(response: badRequest(msg)))
         }
         guard let sourceId = ModelsController.restModel(from: req.source).repoId else {
@@ -204,6 +204,20 @@ struct ModelsConvertController: Sendable {
 extension ModelsConvertController {
     private static func badRequest(_ message: String) -> Response {
         ProviderErrorResponse.response(status: .badRequest, message: message, shape: .openAI)
+    }
+
+    private static func validateHiFloat4Request(_ req: ModelConversionRequest) -> String? {
+        guard req.target == .hiFloat4 else { return nil }
+        if req.containerFormat != .safetensors {
+            return "Target 'hifloat4' requires safetensors container format."
+        }
+        if req.macaqRefine {
+            return "MACaQ refinement is not supported for target 'hifloat4'."
+        }
+        if req.calibrationText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
+            return "Fisher calibration is not yet wired for 'hifloat4'; omit calibration_text for hifloat4:rtn."
+        }
+        return nil
     }
 
     private static func validateSurgeryRequest(_ req: ModelConversionRequest) -> String? {

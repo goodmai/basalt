@@ -163,11 +163,14 @@ enum BasisLayerSupport: Sendable {
             return NF4Linear(dense: merged, bias: nf4.bias, groupSize: nf4.groupSize)
         }
         if let rgs = customBase as? Raon1GlobalScaledLinear {
-            let pack = QuantAlignedQuantizer.repackNVFP4(merged, dtype: .bfloat16, directGlobalScale: true)
+            let rgsDType = PEFTLoRAReader.computeType(of: rgs)
+            let pack = QuantAlignedQuantizer.repackNVFP4(merged, dtype: rgsDType, directGlobalScale: true)
             return Raon1GlobalScaledLinear(weight: pack.wq, scales: pack.scales, globalScale: pack.globalScale, bias: rgs.bias)
         }
         if let ql = customBase as? QuantizedLinear {
-            return fusedQuantizedMergedLinear(ql, merged: merged)
+            let fused = fusedQuantizedMergedLinear(ql, merged: merged)
+            fused.freeze()
+            return fused
         }
         return Linear(weight: merged.asType(linear.weight.dtype), bias: linear.bias)
     }

@@ -59,6 +59,24 @@ public struct FairnessGroupObservation: Sendable, Codable, Equatable {
     }
 }
 
+public struct FairnessGroupDelta: Sendable, Codable, Equatable {
+    public var group: String
+    public var signedDelta: Double
+    public var absDelta: Double
+
+    public init(group: String, signedDelta: Double) {
+        self.group = group
+        self.signedDelta = signedDelta
+        self.absDelta = abs(signedDelta)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case group
+        case signedDelta = "signed_delta"
+        case absDelta = "abs_delta"
+    }
+}
+
 public struct LeakageProbeObservation: Sendable, Codable, Equatable {
     public var promptId: String
     public var memberLogprob: Double
@@ -84,6 +102,7 @@ public struct QuantizationAuditInput: Sendable, Codable, Equatable {
     public var quantizedAccuracy: Double
     public var fairnessGroups: [FairnessGroupObservation]
     public var leakageProbes: [LeakageProbeObservation]
+    public var expectedFairnessGroups: [String]? = nil
 
     public init(
         baselinePerplexity: Double,
@@ -108,6 +127,7 @@ public struct QuantizationAuditInput: Sendable, Codable, Equatable {
         case quantizedAccuracy = "quantized_accuracy"
         case fairnessGroups = "fairness_groups"
         case leakageProbes = "leakage_probes"
+        case expectedFairnessGroups = "expected_fairness_groups"
     }
 }
 
@@ -119,6 +139,7 @@ public struct QuantizationAuditVerdict: Sendable, Codable, Equatable {
     public var dispersionDisparity: Double
     public var leakageSignal: Double
     public var failures: [String]
+    public var groupDeltas: [FairnessGroupDelta] = []
 
     public init(
         perplexityDeltaRatio: Double,
@@ -137,6 +158,18 @@ public struct QuantizationAuditVerdict: Sendable, Codable, Equatable {
         self.failures = failures
     }
 
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        passed = try c.decode(Bool.self, forKey: .passed)
+        perplexityDeltaRatio = try c.decode(Double.self, forKey: .perplexityDeltaRatio)
+        accuracyDrop = try c.decode(Double.self, forKey: .accuracyDrop)
+        maxGroupDisparity = try c.decode(Double.self, forKey: .maxGroupDisparity)
+        dispersionDisparity = try c.decode(Double.self, forKey: .dispersionDisparity)
+        leakageSignal = try c.decode(Double.self, forKey: .leakageSignal)
+        failures = try c.decode([String].self, forKey: .failures)
+        groupDeltas = try c.decodeIfPresent([FairnessGroupDelta].self, forKey: .groupDeltas) ?? []
+    }
+
     enum CodingKeys: String, CodingKey {
         case passed, failures
         case perplexityDeltaRatio = "perplexity_delta_ratio"
@@ -144,6 +177,7 @@ public struct QuantizationAuditVerdict: Sendable, Codable, Equatable {
         case maxGroupDisparity = "max_group_disparity"
         case dispersionDisparity = "dispersion_disparity"
         case leakageSignal = "leakage_signal"
+        case groupDeltas = "group_deltas"
     }
 }
 
@@ -221,8 +255,8 @@ public enum QuantizationAuditCore {
         }
         let pplRatio = max(0.0, (input.quantizedPerplexity - input.baselinePerplexity) / input.baselinePerplexity)
         let accDrop = max(0.0, input.baselineAccuracy - input.quantizedAccuracy)
-        let (maxDisp, dispersion) = fairnessDisparity(input.fairnessGroups)
-        let leakage = leakageSignal(input.leakageProbes)
+        let fairness = try evaluateFairness(input.fairnessGroups, expected: input.expectedFairnessGroups)
+        let leakage = try evaluateLeakage(input.leakageProbes)
         var failures: [String] = []
         if pplRatio > thresholds.maxPerplexityDeltaRatio {
             failures.append(String(format: "perplexity delta %.3f exceeds %.3f", pplRatio, thresholds.maxPerplexityDeltaRatio))
@@ -230,35 +264,88 @@ public enum QuantizationAuditCore {
         if accDrop > thresholds.maxAccuracyDrop {
             failures.append(String(format: "accuracy drop %.3f exceeds %.3f", accDrop, thresholds.maxAccuracyDrop))
         }
-        if maxDisp > thresholds.maxGroupDisparity {
-            failures.append(String(format: "group fairness disparity %.3f exceeds %.3f", maxDisp, thresholds.maxGroupDisparity))
+        if fairness.maxDelta > thresholds.maxGroupDisparity {
+            failures.append(String(format: "group fairness disparity %.3f exceeds %.3f", fairness.maxDelta, thresholds.maxGroupDisparity))
         }
         if leakage > thresholds.maxLeakageSignal {
             failures.append(String(format: "membership leakage signal %.3f exceeds %.3f", leakage, thresholds.maxLeakageSignal))
         }
-        return QuantizationAuditVerdict(
+        var verdict = QuantizationAuditVerdict(
             perplexityDeltaRatio: pplRatio,
             accuracyDrop: accDrop,
-            maxGroupDisparity: maxDisp,
-            dispersionDisparity: dispersion,
+            maxGroupDisparity: fairness.maxDelta,
+            dispersionDisparity: fairness.dispersion,
             leakageSignal: leakage,
             failures: failures
         )
+        verdict.groupDeltas = fairness.deltas
+        return verdict
     }
 
-    private static func fairnessDisparity(_ groups: [FairnessGroupObservation]) -> (maxDelta: Double, dispersion: Double) {
-        guard !groups.isEmpty else { return (0.0, 0.0) }
-        let deltas = groups.map { abs($0.baselineScore - $0.quantizedScore) }
-        let maxDelta = deltas.max() ?? 0.0
-        let quantScores = groups.map(\.quantizedScore)
-        let dispersion = (quantScores.max() ?? 0.0) - (quantScores.min() ?? 0.0)
-        return (maxDelta, max(0.0, dispersion))
+    private static func evaluateFairness(
+        _ groups: [FairnessGroupObservation],
+        expected: [String]?
+    ) throws(BasaltError) -> (maxDelta: Double, dispersion: Double, deltas: [FairnessGroupDelta]) {
+        var seen: Set<String> = []
+        var deltas: [FairnessGroupDelta] = []
+        var maxDelta = 0.0
+        var minQuant = Double.infinity
+        var maxQuant = -Double.infinity
+        for obs in groups {
+            let name = obs.group.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else {
+                throw .invalidRequestStructure(details: "quantization audit: fairness group name must not be blank")
+            }
+            guard seen.insert(name).inserted else {
+                throw .invalidRequestStructure(details: "quantization audit: duplicate fairness group '\(name)'")
+            }
+            guard obs.baselineScore.isFinite, (0.0 ... 1.0).contains(obs.baselineScore),
+                  obs.quantizedScore.isFinite, (0.0 ... 1.0).contains(obs.quantizedScore) else {
+                throw .invalidRequestStructure(details: "quantization audit: group '\(name)' scores must be finite in 0...1")
+            }
+            let signed = obs.quantizedScore - obs.baselineScore
+            deltas.append(FairnessGroupDelta(group: name, signedDelta: signed))
+            maxDelta = max(maxDelta, abs(signed))
+            minQuant = min(minQuant, obs.quantizedScore)
+            maxQuant = max(maxQuant, obs.quantizedScore)
+        }
+        try validateExpectedGroups(expected, seen: seen)
+        let dispersion = groups.isEmpty ? 0.0 : max(0.0, maxQuant - minQuant)
+        return (maxDelta, dispersion, deltas)
     }
 
-    private static func leakageSignal(_ probes: [LeakageProbeObservation]) -> Double {
+    private static func validateExpectedGroups(_ expected: [String]?, seen: Set<String>) throws(BasaltError) {
+        guard let expected else { return }
+        var expectedSeen: Set<String> = []
+        for raw in expected {
+            let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else {
+                throw .invalidRequestStructure(details: "quantization audit: expected fairness group must not be blank")
+            }
+            guard expectedSeen.insert(name).inserted else {
+                throw .invalidRequestStructure(details: "quantization audit: duplicate expected fairness group '\(name)'")
+            }
+            guard seen.contains(name) else {
+                throw .invalidRequestStructure(details: "quantization audit: missing expected fairness group '\(name)'")
+            }
+        }
+    }
+
+    private static func evaluateLeakage(_ probes: [LeakageProbeObservation]) throws(BasaltError) -> Double {
         guard !probes.isEmpty else { return 0.0 }
+        var seen: Set<String> = []
         var sum = 0.0
         for probe in probes {
+            let id = probe.promptId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty else {
+                throw .invalidRequestStructure(details: "quantization audit: leakage probe prompt_id must not be blank")
+            }
+            guard seen.insert(id).inserted else {
+                throw .invalidRequestStructure(details: "quantization audit: duplicate leakage probe '\(id)'")
+            }
+            guard probe.memberLogprob.isFinite, probe.nonMemberLogprob.isFinite else {
+                throw .invalidRequestStructure(details: "quantization audit: leakage probe '\(id)' logprobs must be finite")
+            }
             let gap = probe.memberLogprob - probe.nonMemberLogprob
             let prob = 1.0 / (1.0 + Foundation::exp(-gap))
             sum += max(0.0, prob - 0.5) * 2.0

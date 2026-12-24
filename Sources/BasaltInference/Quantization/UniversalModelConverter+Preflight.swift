@@ -27,7 +27,7 @@ extension UniversalModelConverter {
     ]
 
     private static let canonicalStreamExact: Set<String> = [
-        "hf:mxfp8", "mxfp4", "mxfp8", "d4s4", "uzu",
+        "hf:mxfp8", "mxfp4", "mxfp8", "d4s4", "uzu", "hifloat4",
     ]
 
     static func streamsCanonicalOnDisk(_ format: String) -> Bool {
@@ -39,7 +39,7 @@ extension UniversalModelConverter {
 
     static func isResidentTarget(_ target: QuantizationTarget) -> Bool {
         switch target {
-        case .denseBF16, .denseFP16, .affine, .mixed, .mxfp4, .nvfp4, .nf4, .d4s4, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK:
+        case .denseBF16, .denseFP16, .affine, .mixed, .mxfp4, .nvfp4, .nf4, .d4s4, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK, .hiFloat4:
             return false
         case .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqMXFP4, .macaqMoEBudget,
              .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .gaugeRoPE, .tucker3dGaugeRoPE:

@@ -58,6 +58,15 @@ extension UniversalModelConverter {
             if arr.dtype == .int32 {
                 return (serializeUInt32(arr.asType(.uint32).asArray(UInt32.self)), "I32", false)
             }
+            if arr.dtype == .uint16 {
+                let vals = arr.asArray(UInt16.self)
+                var out = Data(capacity: vals.count * 2)
+                for v in vals {
+                    out.append(UInt8(v & 0xFF))
+                    out.append(UInt8(v >> 8))
+                }
+                return (out, "U16", false)
+            }
             return (Data(arr.asType(.uint8).asArray(UInt8.self)), "U8", false)
         }
         let f16 = arr.asType(.float16)
