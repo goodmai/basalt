@@ -146,17 +146,21 @@ enum DraughtsNNUECodec {
     }
 
     private static func writeAll(_ bytes: Data, fd: Int32, filename: String) throws(DraughtsNNUETrainerError) {
-        try bytes.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
+        let ok = bytes.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return true }
             var offset = 0
             while offset < raw.count {
                 let wrote = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
                 if wrote < 0 {
                     if errno == EINTR { continue }
-                    throw DraughtsNNUETrainerError.ioFailure("Short write to \(filename)")
+                    return false
                 }
                 offset += wrote
             }
+            return true
+        }
+        guard ok else {
+            throw .ioFailure("Short write to \(filename)")
         }
     }
 
