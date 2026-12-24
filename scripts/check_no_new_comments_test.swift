@@ -67,6 +67,7 @@ func check(_ files: [String: String?], config: [(String, String)] = []) -> (stat
     _ = shell(["git", "checkout", "-qb", "pr"], in: directory)
     for (name, body) in files {
         let file = directory.appending(path: name)
+        try! FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         if let body { try! body.write(to: file, atomically: true, encoding: .utf8) } else { try! FileManager.default.removeItem(at: file) }
     }
     _ = shell(["git", "add", "-A"], in: directory)
@@ -115,6 +116,15 @@ expect(result.status == 0, "a deleted file is skipped", result.output)
 result = check(["Package.swift": "// swift-tools-version: 6.0\n// swift-tools-version: 6.0\n"])
 expect(result.status == 1 && !result.output.contains("Package.swift:1:") && result.output.contains("Package.swift:2:"),
        "the directive is allowed on line 1 of Package.swift only", result.output)
+
+result = check([
+    "tools/sub/Package.swift": "// swift-tools-version: 6.4\n// swift-tools-version: 6.4\n",
+    "tools/sub/Other.swift": "// swift-tools-version: 6.4\n",
+])
+expect(result.status == 1 && !result.output.contains("tools/sub/Package.swift:1:")
+    && result.output.contains("tools/sub/Package.swift:2:")
+    && result.output.contains("tools/sub/Other.swift:1:"),
+       "nested Package.swift allows the directive on line 1 only", result.output)
 
 result = check(["Continued.swift": "let m = \"\"\"\n    a \\\n    b\n    \"\"\"\n// real\nlet r = /a\\\n// two\n"])
 expect(result.status == 1 && result.output.contains("Continued.swift:5: // real") && result.output.contains("Continued.swift:7: // two"),

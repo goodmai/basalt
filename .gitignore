@@ -145,3 +145,8 @@ posts/
 .basalt/lichess-*
 .basalt/playstrategy-*
 .basalt/math-repos-watch.json
+tools/swift-colab-trainer/.build/
+tools/swift-colab-trainer/dist/
+tools/swift-colab-trainer/checkpoints/
+tools/swift-colab-trainer/telemetry_spool.jsonl
+.basalt/colab-telemetry.jsonl

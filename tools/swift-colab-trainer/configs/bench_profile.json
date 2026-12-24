@@ -1,0 +1,39 @@
+{
+  "runID": "bench-profile-linux",
+  "mode": "bench",
+  "totalSteps": 50,
+  "checkpointInterval": 50,
+  "telemetryInterval": 5,
+  "learningRate": 0.001,
+  "batchSize": 8,
+  "seqLength": 1024,
+  "seed": 42,
+  "dryRun": true,
+  "adapters": {
+    "compute": "cpu-native",
+    "checkpoint": "atomic-fs",
+    "collector": "sys-fallback",
+    "sink": "jsonl-spool"
+  },
+  "transport": {
+    "endpointURL": null,
+    "allowedHosts": ["127.0.0.1", "localhost", "::1"],
+    "hmacSecretEnvName": "BASALT_TELEMETRY_SECRET",
+    "maxBatchBytes": 262144,
+    "maxSpoolBytes": 16777216,
+    "timeoutSeconds": 5.0,
+    "allowInsecureLoopbackHTTP": true
+  },
+  "watchdog": {
+    "maxLossSpikeRatio": 4.0,
+    "maxGradNorm": 100.0,
+    "maxTemperatureC": 88.0,
+    "minFreeDiskGB": 5.0,
+    "maxConsecutiveFailures": 3,
+    "deadlineReserveSeconds": 120.0
+  },
+  "paths": {
+    "checkpointDirectory": "./checkpoints",
+    "spoolPath": "./telemetry_spool.jsonl"
+  }
+}
