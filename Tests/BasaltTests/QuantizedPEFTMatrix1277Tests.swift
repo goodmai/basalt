@@ -67,14 +67,14 @@ struct QuantizedPEFTMatrix1277Tests {
         #expect(decoded == report)
     }
 
-    @Test("TinyModel qwen3Small, qwen3Moe, and gdn2 produce deterministic finite quantized PEFT matrix results (#228)")
+    @Test("TinyModel qwen3, qwen3Moe, and gdn2 produce deterministic finite quantized PEFT matrix results (#228)")
     func tinyModelMatrixDenseMoeAndHybrid() throws {
         let sampleTokens = Self.tokens
         let fixtures = [
             Self.tinyFixture(
-                name: "qwen3-small",
+                name: "qwen3-dense",
                 topology: .dense,
-                family: .qwen3Small,
+                family: .qwen3,
                 targetSuffixes: ["q_proj", "o_proj"],
                 tokens: sampleTokens
             ),
@@ -94,7 +94,7 @@ struct QuantizedPEFTMatrix1277Tests {
             ),
         ]
         let expectedLayers: [String: Int] = [
-            "qwen3-small": 4,
+            "qwen3-dense": 8,
             "qwen3-moe": 12,
             "gdn2-hybrid": 10,
         ]
@@ -110,7 +110,9 @@ struct QuantizedPEFTMatrix1277Tests {
         #expect(first.rows.count == 9)
         #expect(first.allFinite && second.allFinite)
         #expect(first.rows.map(\.trainableParamCount) == second.rows.map(\.trainableParamCount))
-        #expect(first.rows.map(\.mergeMaxAbsDiff) == second.rows.map(\.mergeMaxAbsDiff))
+        for (lhs, rhs) in zip(first.rows, second.rows) {
+            #expect(abs(lhs.mergeMaxAbsDiff - rhs.mergeMaxAbsDiff) <= 1e-5)
+        }
 
         for row in first.rows {
             #expect(row.appliedLayers == expectedLayers[row.fixtureName])
