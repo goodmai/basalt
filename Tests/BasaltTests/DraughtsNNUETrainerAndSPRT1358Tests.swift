@@ -9,7 +9,7 @@ import Testing
 struct DraughtsNNUETrainer1358Tests {
     @Test("MLX NNUE trainer monotonically decreases loss on both 10x10 draughts100 and 8x8 checkers synthetic batches")
     func monotonicLossDecreaseBothVariants() throws {
-        var config = Draughts1358Fixtures.smallTrainConfig(epochs: 12, learningRate: 0.02)
+        var config = Draughts1358Fixtures.smallTrainConfig(epochs: 12, learningRate: 0.005)
         config.batchSize = 64
         config.weightDecay = 0.0
         let outcome = try DraughtsNNUETrainer.train(

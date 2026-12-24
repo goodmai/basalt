@@ -369,7 +369,7 @@ struct LiveLocalDistillationExecutor1673Tests {
 
         let engine = FakeLabDistillEngine(behavior: .writeValidAdapter(midStep: 1, midLoss: 0.5, finalLoss: 0.3, gate: nil))
         let orchestrator = ModelOrchestratorActor(engine: engine)
-        try await orchestrator.loadModel(path: "org/student")
+        try await orchestrator.loadModel(path: "org/student"); await orchestrator.setModelId("org/student")
         let executor = LiveLocalDistillationExecutor.make(orchestrator: orchestrator, corporaRoot: dirs.corpora, stagingRoot: dirs.staging)
 
         for mixID in ["missing-mix", "linked"] {
@@ -410,7 +410,7 @@ struct LiveLocalDistillationExecutor1673Tests {
         let validSHA = try dirs.writeCorpus(name: "valid.jsonl", content: "{\"text\":\"a\"}\n{\"text\":\"b\"}\n")
         let engine = FakeLabDistillEngine(behavior: .writeValidAdapter(midStep: 1, midLoss: 0.5, finalLoss: 0.3, gate: nil))
         let orchestrator = ModelOrchestratorActor(engine: engine)
-        try await orchestrator.loadModel(path: "org/student")
+        try await orchestrator.loadModel(path: "org/student"); await orchestrator.setModelId("org/student")
         let executor = LiveLocalDistillationExecutor.make(orchestrator: orchestrator, corporaRoot: dirs.corpora, stagingRoot: dirs.staging)
 
         let (badJSONReq, badJSONPreview) = try makeExecLaunch(SpecParams(corpusMixID: "broken", localCorpusSHA: badJSONLSHA))
@@ -501,7 +501,7 @@ struct LiveLocalDistillationLifecycle1673Tests {
         let gate = Exec1673Gate()
         let engine = FakeLabDistillEngine(behavior: .writeValidAdapter(midStep: 2, midLoss: 0.5, finalLoss: 0.25, gate: gate))
         let orchestrator = ModelOrchestratorActor(engine: engine)
-        try await orchestrator.loadModel(path: "org/student")
+        try await orchestrator.loadModel(path: "org/student"); await orchestrator.setModelId("org/student")
         let executor = LiveLocalDistillationExecutor.make(orchestrator: orchestrator, corporaRoot: dirs.corpora, stagingRoot: dirs.staging)
         let host = LiveDistillationRunHost(orchestrator: orchestrator, corporaRoot: dirs.corpora, localExecutor: executor, connectorsConfigURL: dirs.root.appending(component: "distillation_connectors.json"))
         let (request, preview) = try makeExecLaunch(SpecParams(corpusMixID: "sci-mix", localCorpusSHA: corpusSHA, steps: 4), requestID: "req-e2e-live-1673-01")
@@ -532,7 +532,7 @@ struct LiveLocalDistillationLifecycle1673Tests {
         let gate = Exec1673Gate()
         let engine = FakeLabDistillEngine(behavior: .writeValidAdapter(midStep: 1, midLoss: 0.8, finalLoss: 0.4, gate: gate))
         let orchestrator = ModelOrchestratorActor(engine: engine)
-        try await orchestrator.loadModel(path: "org/student")
+        try await orchestrator.loadModel(path: "org/student"); await orchestrator.setModelId("org/student")
         let executor = LiveLocalDistillationExecutor.make(orchestrator: orchestrator, corporaRoot: dirs.corpora, stagingRoot: dirs.staging)
         let host = LiveDistillationRunHost(orchestrator: orchestrator, corporaRoot: dirs.corpora, localExecutor: executor, connectorsConfigURL: dirs.root.appending(component: "distillation_connectors.json"))
         let (request, preview) = try makeExecLaunch(SpecParams(corpusMixID: "cancel-mix", localCorpusSHA: corpusSHA, steps: 4), requestID: "req-cancel-live-1673-01")
@@ -564,7 +564,7 @@ extension LiveLocalDistillationExecutor1673Tests {
         for (index, pair) in cases.enumerated() {
             let engine = FakeLabDistillEngine(behavior: pair.0)
             let orchestrator = ModelOrchestratorActor(engine: engine)
-            try await orchestrator.loadModel(path: "org/student")
+            try await orchestrator.loadModel(path: "org/student"); await orchestrator.setModelId("org/student")
             let executor = LiveLocalDistillationExecutor.make(
                 orchestrator: orchestrator,
                 corporaRoot: dirs.corpora,

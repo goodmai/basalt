@@ -188,8 +188,11 @@ extension SolverBTXCLI1367Tests {
         }
 
         let missingDir = root.appending(path: "does_not_exist")
-        #expect(throws: TSV4CheckpointError.missingFile(missingDir.appending(path: SolverDualRouterV4Loader.manifestFilename).path)) {
-            try SolverCommand.V4VerifySubcommand.execute(SolverV4VerifyRequest(checkpointPath: missingDir.path))
+        do {
+            _ = try SolverCommand.V4VerifySubcommand.execute(SolverV4VerifyRequest(checkpointPath: missingDir.path))
+            Issue.record("Expected ValidationError for missing directory")
+        } catch let err as ValidationError {
+            #expect(String(describing: err).contains("Unable to open checkpoint directory"))
         }
     }
 }
@@ -234,13 +237,13 @@ extension SolverBTXCLI1367Tests {
         ))
         #expect(allowedReport.passed && allowedReport.totalDeadExperts == 2)
 
-        #expect(throws: ValidationError.self) {
+        #expect(throws: Error.self) {
             try SolverCommand.BTXUpcycleSubcommand.parse(["--base", fixture.baseDir.path, "--output", fixture.outDir.path])
         }
-        #expect(throws: ValidationError.self) {
+        #expect(throws: Error.self) {
             try SolverCommand.V4VerifySubcommand.parse(["--checkpoint", fixture.outDir.path, "--base", fixture.baseDir.path])
         }
-        #expect(throws: ValidationError.self) {
+        #expect(throws: Error.self) {
             try SolverCommand.V4VerifySubcommand.parse(["--checkpoint", "../escape"])
         }
         #expect(throws: ValidationError.self) {

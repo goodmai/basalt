@@ -322,6 +322,9 @@ public enum QuantizedPEFTMatrixBenchmark {
         fixture: QuantizedPEFTMatrixFixture,
         optimizer: TrainingOptimizer
     ) -> StepMeasurement {
+        let wasTraining = model.training
+        model.train(true)
+        defer { model.train(wasTraining) }
         let gradFn = valueAndGrad(model: model) { current, arrays in
             let logits = fixture.forward(current, arrays[0]).asType(.float32)
             return [(logits * logits).mean()]

@@ -67,7 +67,7 @@ struct QuantizedPEFTMatrix1277Tests {
         #expect(decoded == report)
     }
 
-    @Test("TinyModel qwen3Small, qwen3Moe, and qwen4 produce deterministic finite quantized PEFT matrix results (#228)")
+    @Test("TinyModel qwen3Small, qwen3Moe, and gdn2 produce deterministic finite quantized PEFT matrix results (#228)")
     func tinyModelMatrixDenseMoeAndHybrid() throws {
         let sampleTokens = Self.tokens
         let fixtures = [
@@ -86,17 +86,17 @@ struct QuantizedPEFTMatrix1277Tests {
                 tokens: sampleTokens
             ),
             Self.tinyFixture(
-                name: "qwen4-hybrid",
+                name: "gdn2-hybrid",
                 topology: .hybrid,
-                family: .qwen4,
-                targetSuffixes: ["in_proj", "out_proj"],
+                family: .gdn2,
+                targetSuffixes: ["aProj", "b_proj", "oProj"],
                 tokens: sampleTokens
             ),
         ]
         let expectedLayers: [String: Int] = [
             "qwen3-small": 4,
             "qwen3-moe": 12,
-            "qwen4-hybrid": 15,
+            "gdn2-hybrid": 10,
         ]
         let options = QuantizedPEFTMatrixOptions {
             $0.seed = 1284
