@@ -413,6 +413,18 @@ struct Frontier2027M8SafetyAndSSMMLXTests {
             decay: MLXArray([Float(0.9), 0.9]).reshaped(1, 1, 1, 2)
         )
         #expect((0.0 ... 1.0).contains(rate))
+        let currSparse = ArraysCache(size: 2)
+        currSparse[1] = MLXArray([Float(1.0), 2.0])
+        let prevSparse = ArraysCache(size: 2)
+        prevSparse[0] = MLXArray([Float(9.0), 9.0])
+        let slot1Only = try SSMHealthMLX.inspectCaches([currSparse], previousCaches: [prevSparse], arraysCacheSlotCount: 1)
+        #expect(slot1Only.layers[0].slotAudits.isEmpty)
+        let bothSlots = try SSMHealthMLX.inspectCaches([currSparse], previousCaches: [prevSparse], arraysCacheSlotCount: 4)
+        #expect(bothSlots.layers[0].slotAudits.count == 1)
+        #expect(bothSlots.layers[0].slotAudits[0].nonzeroWriteCount == 0)
+        #expect(bothSlots.layers[0].slotAudits[0].maxStateAbs == 2.0)
+        let hugeSlot = try SSMHealthMLX.inspectCaches([currSparse], previousCaches: [prevSparse], arraysCacheSlotCount: Int.max)
+        #expect(hugeSlot.layers[0].slotAudits.count == 1)
     }
 
     @Test("OSE order-space exploration is deterministic with explicit MLXRandom.key on TinyModel LLaDA")
