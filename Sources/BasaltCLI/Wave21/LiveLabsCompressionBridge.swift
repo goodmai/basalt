@@ -465,7 +465,7 @@ private extension LiveLabsCompressionBridge {
         }
     }
 
-    func checkExisting(
+    private func checkExisting(
         key: ReceiptKey,
         fingerprint: ReceiptFingerprint
     ) throws(LabsCompressionBridgeError) -> LabsCompressionReceiptOutcome? {
@@ -481,7 +481,7 @@ private extension LiveLabsCompressionBridge {
         return nil
     }
 
-    func storeRecorded(key: ReceiptKey, fingerprint: ReceiptFingerprint) {
+    private func storeRecorded(key: ReceiptKey, fingerprint: ReceiptFingerprint) {
         var bucket = buckets[key.kind] ?? KindBucket()
         if bucket.entries[key] == nil {
             bucket.order.append(key)
