@@ -173,10 +173,22 @@ struct PHOTONModelLoopedRuntime1354Tests {
                 _ = try JSONDecoder().decode(PHOTONConfiguration.self, from: data)
             }
         }
+        try verifyOversizedLoopedWrapperRejected()
     }
 }
 
 private extension PHOTONModelLoopedRuntime1354Tests {
+    func verifyOversizedLoopedWrapperRejected() throws {
+        let wideJSON = Data(#"{"model_type":"photon","vocab_size":32,"levels":2,"chunk_factors":[2,2],"conditioning_lengths":[2,2],"hidden_dim":65536,"intermediate_dim":65536,"num_layers":1,"num_heads":16,"num_kv_heads":4,"head_dim":4096}"#.utf8)
+        let wideBase = try JSONDecoder().decode(PHOTONConfiguration.self, from: wideJSON)
+        let oversizedWrapper = PHOTONLoopedConfiguration(
+            base: wideBase,
+            loopSpec: PHOTONLoopedSpec(maxLoops: 2, adalnRank: 512)
+        )
+        #expect(throws: BasaltError.self) {
+            _ = try oversizedWrapper.validated()
+        }
+    }
     func cloneModel(
         from stock: PHOTONModel,
         loopSpec: PHOTONLoopedSpec?,

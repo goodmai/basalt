@@ -305,7 +305,7 @@ public struct PHOTONLoopedConfiguration: Codable, Sendable, Equatable, Hashable 
 
     public func validated() throws(BasaltError) -> PHOTONLoopedConfiguration {
         let validBase = try base.validated()
-        let validLoop = try loopSpec.validated(path: validBase.modelType)
+        let validLoop = try loopSpec.validated(path: validBase.modelType, hiddenDim: validBase.hiddenDim)
         let validProtection = try protectionSpec.validated(path: validBase.modelType)
         return PHOTONLoopedConfiguration(
             base: validBase,

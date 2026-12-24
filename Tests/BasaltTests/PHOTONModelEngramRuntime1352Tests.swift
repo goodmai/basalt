@@ -93,6 +93,7 @@ private enum PHOTONModelEngramRuntimeSupport {
         let savedState = source.state
         let savedMeta = source.metaState
         let sourceEC = try #require(source.engramStepCache)
+        let sourceTrailing = try #require(sourceEC.trailingTokens)
 
         let metaFirst = PHOTONLevelCache(configuration: config, levelIndex: 0)
         metaFirst.metaState = savedMeta
@@ -100,9 +101,8 @@ private enum PHOTONModelEngramRuntimeSupport {
         let metaFirstEC = try #require(metaFirst.engramStepCache)
         #expect(metaFirstEC.offset == sourceEC.offset)
         #expect(metaFirstEC.historyCapacity == sourceEC.historyCapacity)
-        if let sTrail = sourceEC.trailingTokens, let rTrail = metaFirstEC.trailingTokens {
-            #expect(maxAbsDiff(sTrail, rTrail) == 0)
-        }
+        let metaFirstTrailing = try #require(metaFirstEC.trailingTokens)
+        #expect(maxAbsDiff(sourceTrailing, metaFirstTrailing) == 0)
 
         let stateFirst = PHOTONLevelCache(configuration: config, levelIndex: 0)
         stateFirst.state = savedState
@@ -111,9 +111,83 @@ private enum PHOTONModelEngramRuntimeSupport {
         #expect(stateFirstEC.offset == sourceEC.offset)
         #expect(stateFirstEC.historyCapacity == sourceEC.historyCapacity)
         #expect(stateFirst.innerState().count == source.innerState().count)
-        if let sTrail = sourceEC.trailingTokens, let rTrail = stateFirstEC.trailingTokens {
-            #expect(maxAbsDiff(sTrail, rTrail) == 0)
+        let stateFirstTrailing = try #require(stateFirstEC.trailingTokens)
+        #expect(maxAbsDiff(sourceTrailing, stateFirstTrailing) == 0)
+
+        try verifyEngramSerializationEdgeCases(config: config)
+    }
+
+    static func verifyEngramSerializationEdgeCases(config: PHOTONConfiguration) throws {
+        let fullSource = PHOTONLevelCache(configuration: config, levelIndex: 0)
+        for idx in 0 ..< fullSource.slots.count {
+            fullSource[idx] = MLXArray([Float(idx + 1)])
         }
+        fullSource.offset = 5
+        let fullEC = PHOTONEngramStepCache(maxOrder: 3, historyCapacity: 5)
+        fullEC.state = [MLXArray([Int32(10), Int32(20)]).reshaped(1, 2)]
+        fullEC.metaState = ["5"]
+        fullSource.engramStepCache = fullEC
+        let fullState = fullSource.state
+        let fullMeta = fullSource.metaState
+        let restoredFull = PHOTONLevelCache(configuration: config, levelIndex: 0)
+        restoredFull.state = fullState
+        restoredFull.metaState = fullMeta
+        #expect(restoredFull.innerState().count == fullSource.slots.count)
+        let restoredFullEC = try #require(restoredFull.engramStepCache)
+        let restoredFullTrailing = try #require(restoredFullEC.trailingTokens)
+        #expect(maxAbsDiff(restoredFullTrailing, MLXArray([Int32(10), Int32(20)]).reshaped(1, 2)) == 0)
+
+        let excessState = fullState + [MLXArray([Float(99)])]
+        let rejectedExcess = PHOTONLevelCache(configuration: config, levelIndex: 0)
+        rejectedExcess.state = excessState
+        rejectedExcess.metaState = fullMeta
+        #expect(rejectedExcess.innerState().isEmpty)
+        #expect(rejectedExcess.engramStepCache == nil)
+
+        for badEngram in [
+            "\(Int.max):5:1:5",
+            "3:\(Int.max):1:5",
+            "3:5:1:\(Int.max)",
+            "3:abc:1:5",
+            "3::1:5",
+            "3:6:1:5",
+        ] {
+            let badMeta = ["5", "0", "0", badEngram]
+            let mFirst = PHOTONLevelCache(configuration: config, levelIndex: 0)
+            mFirst.metaState = badMeta
+            mFirst.state = [MLXArray([Float(1)]), MLXArray([Int32(7)]).reshaped(1, 1)]
+            #expect(mFirst.engramStepCache == nil)
+            #expect(mFirst.innerState().isEmpty)
+
+            let sFirst = PHOTONLevelCache(configuration: config, levelIndex: 0)
+            sFirst.state = [MLXArray([Float(1)]), MLXArray([Int32(7)]).reshaped(1, 1)]
+            sFirst.metaState = badMeta
+            #expect(sFirst.engramStepCache == nil)
+            #expect(sFirst.innerState().isEmpty)
+        }
+
+        verifyInvalidSnapshotRestore(from: fullSource, config: config)
+    }
+
+    static func verifyInvalidSnapshotRestore(from source: PHOTONLevelCache, config: PHOTONConfiguration) {
+        let badSnap = PHOTONLevelCacheSnapshot(
+            encoderLayers: source.encoderLayers,
+            decoderLayers: source.decoderLayers,
+            chunkFactor: source.chunkFactor,
+            maxDecoderSpan: source.maxDecoderSpan,
+            offset: 5,
+            encoderReleased: false,
+            slots: source.slots,
+            engramMaxOrder: Int.max,
+            engramHistoryCapacity: 5,
+            engramOffset: 5,
+            engramTrailingTokens: nil
+        )
+        let snapTarget = PHOTONLevelCache(configuration: config, levelIndex: 0)
+        snapTarget.offset = 2
+        snapTarget.restore(from: badSnap)
+        #expect(snapTarget.offset == 2)
+        #expect(snapTarget.engramStepCache == nil)
     }
 }
 

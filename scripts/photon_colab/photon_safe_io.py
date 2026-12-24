@@ -116,16 +116,19 @@ def safe_atomic_write_json(
         if st is not None and not stat.S_ISREG(st.st_mode):
             raise ValueError(f"Refusing non-regular or symlink output target: {path}")
 
+        file_mode = 0o600 if st is None else (stat.S_IMODE(st.st_mode) & 0o666)
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-        tmp_fd = os.open(tmp_name, flags, 0o644, dir_fd=dir_fd)
+        tmp_fd = os.open(tmp_name, flags, file_mode, dir_fd=dir_fd)
         created_tmp = True
         try:
-            with os.fdopen(tmp_fd, "wb") as handle:
-                handle.write(encoded)
-                handle.flush()
-                os.fsync(handle.fileno())
+            os.fchmod(tmp_fd, file_mode)
         except Exception:
+            os.close(tmp_fd)
             raise
+        with os.fdopen(tmp_fd, "wb") as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         created_tmp = False
         return path

@@ -5,15 +5,38 @@ import MLXLMCommon
 import MLXNN
 
 public final class PHOTONEngramStepCache: KVCache {
+    package static let maxSupportedOrder = 16
+    package static let maxSupportedHistoryCapacity = 1_048_576
+    package static let maxSupportedOffset = Int.max / 2
+
     public let maxOrder: Int
     public let historyCapacity: Int
     public private(set) var trailingTokens: MLXArray?
     public private(set) var offset = 0
 
+    package static func isValidOffset(_ value: Int) -> Bool {
+        (0 ... maxSupportedOffset).contains(value)
+    }
+
+    package static func validatedHistoryCapacity(
+        maxOrder: Int,
+        chunkFactor: Int,
+        explicit: Int? = nil
+    ) -> Int? {
+        guard (1 ... maxSupportedOrder).contains(maxOrder), chunkFactor >= 1 else { return nil }
+        let (sum, sumOverflow) = chunkFactor.addingReportingOverflow(maxOrder - 2)
+        guard !sumOverflow else { return nil }
+        let defaultCap = Swift.max(maxOrder - 1, sum)
+        let resolved = explicit ?? defaultCap
+        guard (maxOrder - 1 ... maxSupportedHistoryCapacity).contains(resolved) else { return nil }
+        return resolved
+    }
+
     public init(maxOrder: Int, historyCapacity: Int? = nil) {
-        let clampedOrder = Swift.max(1, maxOrder)
+        let clampedOrder = Swift.min(Swift.max(1, maxOrder), Self.maxSupportedOrder)
         self.maxOrder = clampedOrder
-        self.historyCapacity = Swift.max(Swift.max(0, clampedOrder - 1), historyCapacity ?? 0)
+        let minCap = Swift.max(0, clampedOrder - 1)
+        self.historyCapacity = Swift.min(Swift.max(minCap, historyCapacity ?? 0), Self.maxSupportedHistoryCapacity)
     }
 
     public var maxSize: Int? { nil }
@@ -32,8 +55,8 @@ public final class PHOTONEngramStepCache: KVCache {
     public var metaState: [String] {
         get { [String(offset)] }
         set {
-            if let first = newValue.first, let stored = Int(first) {
-                offset = Swift.max(0, stored)
+            if let first = newValue.first, let stored = Int(first), Self.isValidOffset(stored) {
+                offset = stored
             }
         }
     }
@@ -89,7 +112,9 @@ public final class PHOTONEngramStepCache: KVCache {
             joined = normalized
             trailingTokens = nil
         }
-        offset += queryLen
+        let (nextOffset, overflow) = offset.addingReportingOverflow(queryLen)
+        precondition(!overflow && nextOffset <= Self.maxSupportedOffset, "PHOTONEngramStepCache offset overflow")
+        offset = nextOffset
         return (joined, startPosition)
     }
 

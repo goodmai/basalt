@@ -78,25 +78,35 @@ extension PHOTONLevelCache {
               snapshot.decoderLayers == decoderLayers,
               snapshot.chunkFactor == chunkFactor,
               snapshot.maxDecoderSpan == maxDecoderSpan,
-              snapshot.slots.count == slots.count
+              snapshot.slots.count == slots.count,
+              PHOTONEngramStepCache.isValidOffset(snapshot.offset)
         else {
             return
+        }
+        let restoredEC: PHOTONEngramStepCache?
+        if let maxOrder = snapshot.engramMaxOrder {
+            let engramOffset = snapshot.engramOffset ?? 0
+            guard let validCap = PHOTONEngramStepCache.validatedHistoryCapacity(
+                      maxOrder: maxOrder,
+                      chunkFactor: chunkFactor,
+                      explicit: snapshot.engramHistoryCapacity
+                  ),
+                  PHOTONEngramStepCache.isValidOffset(engramOffset),
+                  engramOffset == snapshot.offset
+            else {
+                return
+            }
+            let ec = PHOTONEngramStepCache(maxOrder: maxOrder, historyCapacity: validCap)
+            ec.state = snapshot.engramTrailingTokens.map { [$0] } ?? []
+            ec.metaState = [String(engramOffset)]
+            restoredEC = ec
+        } else {
+            restoredEC = nil
         }
         slots = snapshot.slots
         offset = snapshot.offset
         encoderReleased = snapshot.encoderReleased
-        if let maxOrder = snapshot.engramMaxOrder {
-            let defaultCap = max(maxOrder - 1, chunkFactor + maxOrder - 2)
-            let restored = PHOTONEngramStepCache(
-                maxOrder: maxOrder,
-                historyCapacity: snapshot.engramHistoryCapacity ?? defaultCap
-            )
-            restored.state = snapshot.engramTrailingTokens.map { [$0] } ?? []
-            restored.metaState = [String(snapshot.engramOffset ?? 0)]
-            engramStepCache = restored
-        } else {
-            engramStepCache = nil
-        }
+        engramStepCache = restoredEC
     }
 
     package func trimEncoderKV(to positions: Int) {

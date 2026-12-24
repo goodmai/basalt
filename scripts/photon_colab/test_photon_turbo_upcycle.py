@@ -276,6 +276,16 @@ class TestDiLoCoAndSidecarAndCLI(unittest.TestCase):
                 runner._atomic_write_json(file_link, jepa_manifest)
             self.assertEqual(secret_target.read_text(encoding="utf-8"), "keep-me\n")
 
+            private_new = real_dir / "private_new.json"
+            runner._atomic_write_json(private_new, jepa_manifest)
+            self.assertEqual(private_new.stat().st_mode & 0o777, 0o600)
+
+            existing_private = real_dir / "existing_private.json"
+            existing_private.write_text("{}\n", encoding="utf-8")
+            existing_private.chmod(0o600)
+            runner._atomic_write_json(existing_private, jepa_manifest)
+            self.assertEqual(existing_private.stat().st_mode & 0o777, 0o600)
+
         redirect_handler = runner._NoRedirectHandler()
         with self.assertRaises(ValueError):
             redirect_handler.redirect_request(
