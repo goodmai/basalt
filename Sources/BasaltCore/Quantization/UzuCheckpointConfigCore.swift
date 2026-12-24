@@ -200,11 +200,11 @@ public enum UzuCheckpointConfigDetector {
     }
 
     public static func containedFileURL(_ file: URL, inside directory: URL) -> URL? {
-        let root = directory.resolvingSymlinksInPath().standardizedFileURL.path
-        let prefix = root.hasSuffix("/") ? root : root + "/"
-        let resolved = file.resolvingSymlinksInPath().standardizedFileURL
-        guard resolved.path == root || resolved.path.hasPrefix(prefix) else { return nil }
-        return resolved
+        guard HubPathContainment.isContainedOrHubBlob(file, under: directory),
+              let resolved = HubPathContainment.canonicalPath(file.path) else {
+            return nil
+        }
+        return URL(fileURLWithPath: resolved)
     }
 
     public static func readContainedJSONData(at file: URL, inside directory: URL, maxBytes: Int = 64_000_000) -> Data? {

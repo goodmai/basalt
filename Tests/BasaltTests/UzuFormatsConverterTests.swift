@@ -514,6 +514,29 @@ extension UzuFormatsConverterTests {
         #expect(summary.outputTensors == 1)
     }
 
+    @Test("UzuCheckpointConfigDetector.containedFileURL allows Hub blobs and rejects escaping symlinks")
+    func containedFileURLHubBlobsAndEscape() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appending(component: "uzu-hub-\(UUID().uuidString)")
+        let repo = base.appending(component: "models--org--demo")
+        let blobs = repo.appending(component: "blobs")
+        let snap = repo.appending(component: "snapshots").appending(component: "rev1")
+        let outside = base.appending(component: "outside.safetensors")
+        defer { try? fm.removeItem(at: base) }
+        try fm.createDirectory(at: blobs, withIntermediateDirectories: true)
+        try fm.createDirectory(at: snap, withIntermediateDirectories: true)
+        let blob = blobs.appending(component: "deadbeef")
+        try Data("ok".utf8).write(to: blob)
+        try Data("no".utf8).write(to: outside)
+        let hubLink = snap.appending(component: "model.safetensors")
+        let escLink = snap.appending(component: "escape.safetensors")
+        try fm.createSymbolicLink(atPath: hubLink.path, withDestinationPath: "../../blobs/deadbeef")
+        try fm.createSymbolicLink(atPath: escLink.path, withDestinationPath: outside.path)
+        let resolved = UzuCheckpointConfigDetector.containedFileURL(hubLink, inside: snap)
+        #expect(resolved?.path == HubPathContainment.canonicalPath(blob.path))
+        #expect(UzuCheckpointConfigDetector.containedFileURL(escLink, inside: snap) == nil)
+    }
+
     private func sylvesterHadamard8() -> MLXArray {
         var h = MLXArray([Float(1)], [1, 1])
         for _ in 0 ..< 3 {
