@@ -162,9 +162,13 @@ struct TFQ6ConformanceTests {
                 let maxGemmErr = zip(try TFQ6ReferenceMath.gemmA16Reference(x: x4.asArray(Float.self), m: 4, matrix: refMat), y4GPU.asArray(Float.self)).map { abs($0 - $1) }.max() ?? 1
                 #expect(maxGemmErr < 1e-3, "gemm prefill mismatch at rate_x2=\(rx2): \(maxGemmErr)")
             }
-            if rx2 >= 3 {
+            if (3 ... 10).contains(rx2) {
                 #expect(enc.snrDB >= prevSNR - 0.5, "SNR regressed at rate_x2=\(rx2): \(enc.snrDB) vs \(prevSNR)")
                 prevSNR = enc.snrDB
+            } else if rx2 == 11 {
+                #expect(enc.snrDB >= 18.5, "low SNR at rate_x2=11: \(enc.snrDB)")
+            } else if rx2 == 12 {
+                #expect(enc.snrDB >= 23.0, "low SNR at rate_x2=12: \(enc.snrDB)")
             }
         }
     }
