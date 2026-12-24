@@ -89,7 +89,7 @@ private extension LiveLocalDistillationExecutor {
         try checkNotCancelled()
         try validateLaunch(request: request, preview: preview)
         let activeModelID = await context.orchestrator.currentModelId
-        guard activeModelID == request.spec.studentModelID else {
+        guard activeModelID == request.spec.studentID else {
             throw .incompatibleRecipe("loaded_student_model_mismatch")
         }
         let (corpusBytes, rowCount) = try loadValidatedCorpus(spec: request.spec, in: context.corporaRoot)
@@ -168,7 +168,7 @@ private extension LiveLocalDistillationExecutor {
         guard schedule.dilocoInnerSteps == nil else {
             throw .incompatibleRecipe("diloco_unsupported_locally")
         }
-        guard request.spec.teacherModelID == request.spec.studentModelID,
+        guard request.spec.teacherID == request.spec.studentID,
               request.spec.teacherRevision == request.spec.studentRevision else {
             throw .incompatibleRecipe("teacher_student_distill_unsupported_locally")
         }
@@ -242,7 +242,7 @@ private extension LiveLocalDistillationExecutor {
     ) async throws(DistillationRunError) -> VerifiedRunOutput {
         let tracker = ObservedStepTracker()
         do throws(BasaltError) {
-            return try await orchestrator.preemptibly { lab, lease in
+            return try await orchestrator.preemptibly { lab, lease throws(BasaltError) in
                 let observedLease = lease.reporting { step, loss in
                     guard !Task.isCancelled else { return }
                     let clamped = max(0, min(step, totalSteps))

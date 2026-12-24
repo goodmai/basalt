@@ -226,7 +226,7 @@ enum LocalDistillIO {
         return false
     }
 
-    private static func validateJSONLRows(_ data: Data) throws(DistillationRunError) {
+    static func validateJSONLRows(_ data: Data) throws(DistillationRunError) {
         guard !data.isEmpty else { throw .corpusDrift("corpus_empty") }
         guard String(data: data, encoding: .utf8) != nil else { throw .corpusDrift("corpus_not_valid_utf8") }
         var rowCount = 0

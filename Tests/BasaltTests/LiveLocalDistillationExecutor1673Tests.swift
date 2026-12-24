@@ -252,6 +252,10 @@ private func digestHex(_ label: String) -> String {
 }
 
 private struct SpecParams {
+    var teacherID: String = "org/student"
+    var teacherRevision: String = "rev-s1"
+    var studentID: String = "org/student"
+    var studentRevision: String = "rev-s1"
     var corpusMixID: String = "sci-mix"
     var localCorpusSHA: String? = nil
     var steps: Int = 4
@@ -268,10 +272,10 @@ private func makeExecLaunch(
 ) throws -> (DistillationLaunchRequest, DistillationValidationPreview) {
     let spec = DistillationRunSpec(
         models: DistillationModelBinding(
-            teacherID: "mlx-community/gemma-4-27B-it-qat-4bit",
-            teacherRevision: "rev-t1",
-            studentID: "goodmai/gemma-4-12b-it-PHOTON-4x-MLX",
-            studentRevision: "rev-s1",
+            teacherID: params.teacherID,
+            teacherRevision: params.teacherRevision,
+            studentID: params.studentID,
+            studentRevision: params.studentRevision,
             tokenizerCompatibilityDigest: digestHex("tok-1673")
         ),
         schedule: DistillationSchedule(
@@ -433,6 +437,14 @@ struct LiveLocalDistillationExecutor1673Tests {
         await #expect(throws: DistillationRunError.incompatibleRecipe("steps_out_of_range")) {
             _ = try await executor(stepReq, stepPreview) { _ in }
         }
+        let (tsReq, tsPreview) = try makeExecLaunch(SpecParams(teacherID: "org/teacher", corpusMixID: "valid", localCorpusSHA: validSHA))
+        await #expect(throws: DistillationRunError.incompatibleRecipe("teacher_student_distill_unsupported_locally")) {
+            _ = try await executor(tsReq, tsPreview) { _ in }
+        }
+        let (mmReq, mmPreview) = try makeExecLaunch(SpecParams(teacherID: "org/other", studentID: "org/other", corpusMixID: "valid", localCorpusSHA: validSHA))
+        await #expect(throws: DistillationRunError.incompatibleRecipe("loaded_student_model_mismatch")) {
+            _ = try await executor(mmReq, mmPreview) { _ in }
+        }
         let (okReq, okPreview) = try makeExecLaunch(SpecParams(corpusMixID: "valid", localCorpusSHA: validSHA))
         let tampered = DistillationValidationPreview(
             spec: okPreview.spec,
@@ -529,10 +541,7 @@ struct LiveLocalDistillationLifecycle1673Tests {
         let cancelled = try await host.cancelRun(providerRunID: launched.providerRunID, connectorID: "local-studio")
         #expect(cancelled.phase == .cancelled)
         assertRedacted(cancelled.progress?.redactedMessage)
-        let leaf = try #require(dirs.runLeaves().first)
-        let runDir = dirs.staging.appending(path: "local-exec/\(leaf)")
-        #expect(!FileManager.default.fileExists(atPath: runDir.appending(component: "corpus.jsonl").path))
-        #expect(!FileManager.default.fileExists(atPath: runDir.appending(component: "manifest.json").path))
+        #expect(dirs.runLeaves().isEmpty)
     }
 }
 
