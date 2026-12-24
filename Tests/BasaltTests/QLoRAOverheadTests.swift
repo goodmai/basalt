@@ -54,7 +54,7 @@ struct QLoRAOverheadTests {
             at: directory, into: model, refused: MLXInferenceEngine.adapterRefusal("a")
         )
         try #require(model.namedModules().allSatisfy { !$0.1.training })
-        let weights = try #require(adapter as? LoRAContainer)
+        let weights = try #require((adapter as? FastServedLoRAContainer)?.base ?? (adapter as? LoRAContainer))
         try #require(weights.configuration.fineTuneType == .lora && weights.configuration.loraParameters.rank == 8)
         try MLXInferenceEngine.swapAdapter(nil, for: weights, in: model)
         do {

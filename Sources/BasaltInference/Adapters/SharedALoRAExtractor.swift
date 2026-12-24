@@ -13,6 +13,8 @@ struct SharedALoRABundle: Sendable {
 enum SharedALoRAExtractor {
     static func extract(from adapter: any ModelAdapter, name: String) -> SharedALoRABundle? {
         switch adapter {
+        case let fast as FastServedLoRAContainer:
+            return extract(from: fast.base, name: name)
         case let lora as LoRAContainer:
             let flat = Dictionary(uniqueKeysWithValues: lora.parameters.flattened())
             let isDoRA = lora.configuration.fineTuneType == .dora
