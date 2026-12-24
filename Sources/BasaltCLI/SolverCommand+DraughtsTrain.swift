@@ -284,6 +284,7 @@ extension SolverCommand {
 }
 
 private enum DraughtsTrainCLIHelpers {
+    @discardableResult
     static func validatePath(_ raw: String, flagName: String) throws -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.contains("\0") else {
