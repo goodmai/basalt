@@ -191,7 +191,6 @@ extension PHOTONLevelCache {
         }
         let currentOffset = offset
         let target = max(0, targetOffset)
-        if target == currentOffset { return true }
         if target == 0 {
             resetPendingDeserialization()
             slots = Array(repeating: nil, count: slots.count)
@@ -200,6 +199,7 @@ extension PHOTONLevelCache {
             engramStepCache?.reset()
             return true
         }
+        if target == currentOffset { return true }
         if let ec = engramStepCache, !ec.rewind(to: target) {
             return false
         }
@@ -228,13 +228,21 @@ extension Array where Element == PHOTONLevelCache {
         PHOTONCacheSnapshot(levels: map { $0.captureSnapshot() })
     }
 
-    package func restore(from snapshot: PHOTONCacheSnapshot) {
-        guard count == snapshot.levels.count,
-              zip(self, snapshot.levels).allSatisfy({ $0.0.canRestore(from: $0.1) })
-        else { return }
+    @discardableResult
+    package func restore(from snapshot: PHOTONCacheSnapshot) -> Bool {
+        guard count == snapshot.levels.count else { return false }
+        if let expectedOffset = snapshot.levels.first?.offset,
+           !snapshot.levels.allSatisfy({ $0.offset == expectedOffset })
+        {
+            return false
+        }
+        guard zip(self, snapshot.levels).allSatisfy({ $0.0.canRestore(from: $0.1) }) else {
+            return false
+        }
         for (cache, levelSnapshot) in zip(self, snapshot.levels) {
             cache.restore(from: levelSnapshot)
         }
+        return true
     }
 
     @discardableResult
@@ -270,8 +278,9 @@ extension Array where Element == any KVCache {
         photonLevelCaches?.captureSnapshot()
     }
 
-    package func restorePHOTONSnapshot(_ snapshot: PHOTONCacheSnapshot) {
-        photonLevelCaches?.restore(from: snapshot)
+    @discardableResult
+    package func restorePHOTONSnapshot(_ snapshot: PHOTONCacheSnapshot) -> Bool {
+        photonLevelCaches?.restore(from: snapshot) ?? false
     }
 
     @discardableResult

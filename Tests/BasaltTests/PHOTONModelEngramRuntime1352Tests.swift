@@ -347,9 +347,11 @@ private enum PHOTONModelEngramEdgeCaseSupport {
         let sfTrail = try #require(targetSF.engramStepCache?.trailingTokens)
         #expect(PHOTONModelEngramRuntimeSupport.maxAbsDiff(sfTrail, bTrail) == 0)
 
-        try verifyArrayAndUnigramRestore(model: model, fullB: fullB, tokens: tokensA, config: config)
+        try PHOTONModelEngramR5Support.verifyArrayAndUnigramRestore(model: model, fullB: fullB, tokens: tokensA, config: config)
     }
+}
 
+private enum PHOTONModelEngramR5Support {
     static func verifyArrayAndUnigramRestore(
         model: PHOTONModel,
         fullB: PHOTONCacheSnapshot,
@@ -365,7 +367,8 @@ private enum PHOTONModelEngramEdgeCaseSupport {
             offset: 6, encoderReleased: false, slots: fullB.levels[1].slots,
             engramMaxOrder: Int.max, engramHistoryCapacity: 5, engramOffset: 6, engramTrailingTokens: nil
         )
-        targetArr.restore(from: PHOTONCacheSnapshot(levels: [fullB.levels[0], badLevel1]))
+        let rejectedRight = targetArr.restore(from: PHOTONCacheSnapshot(levels: [fullB.levels[0], badLevel1]))
+        #expect(!rejectedRight)
         #expect(targetArr[0].offset == 1 && targetArr[1].offset == 1)
         let badLevel0 = PHOTONLevelCacheSnapshot(
             encoderLayers: fullB.levels[0].encoderLayers, decoderLayers: fullB.levels[0].decoderLayers,
@@ -373,8 +376,10 @@ private enum PHOTONModelEngramEdgeCaseSupport {
             offset: 6, encoderReleased: false, slots: fullB.levels[0].slots,
             engramMaxOrder: Int.max, engramHistoryCapacity: 5, engramOffset: 6, engramTrailingTokens: nil
         )
-        targetArr.restore(from: PHOTONCacheSnapshot(levels: [badLevel0, fullB.levels[1]]))
+        let rejectedLeft = targetArr.restore(from: PHOTONCacheSnapshot(levels: [badLevel0, fullB.levels[1]]))
+        #expect(!rejectedLeft)
         #expect(targetArr[0].offset == 1 && targetArr[1].offset == 1)
+        try PHOTONModelEngramR5Support.verify(model: model, fullB: fullB, tokens: tokens, config: config)
 
         var uniCfg = config
         uniCfg.engramSpec = PHOTONEngramSpec(ngramOrders: [1], hashHeadCount: 2, tableSlots: 64, subDim: 4, frozenAtOneX: true)
@@ -390,6 +395,65 @@ private enum PHOTONModelEngramEdgeCaseSupport {
         uStateFirst.metaState = uniSrc.metaState
         #expect(uMetaFirst.engramStepCache?.offset == 5)
         #expect(uStateFirst.engramStepCache?.offset == 5)
+    }
+
+    static func verify(
+        model: PHOTONModel,
+        fullB: PHOTONCacheSnapshot,
+        tokens: MLXArray,
+        config: PHOTONConfiguration
+    ) throws {
+        let cacheAt4 = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        _ = model(tokens[0..., ..<4], cache: cacheAt4)
+        let snap4 = cacheAt4.captureSnapshot()
+        let targetArr = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        targetArr[0].offset = 1
+        targetArr[1].offset = 1
+        let mixedSnap = PHOTONCacheSnapshot(levels: [fullB.levels[0], snap4.levels[1]])
+        #expect(!targetArr.restore(from: mixedSnap))
+        #expect(targetArr[0].offset == 1 && targetArr[1].offset == 1)
+
+        let drafter = try PHOTONSpeculativeDrafter(drafter: model, target: model)
+        let liveCache = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        #expect(liveCache.restore(from: fullB))
+        let badAt2 = PHOTONLevelCacheSnapshot(
+            encoderLayers: fullB.levels[0].encoderLayers, decoderLayers: fullB.levels[0].decoderLayers,
+            chunkFactor: fullB.levels[0].chunkFactor, maxDecoderSpan: fullB.levels[0].maxDecoderSpan,
+            offset: 2, encoderReleased: false, slots: fullB.levels[0].slots,
+            engramMaxOrder: Int.max, engramHistoryCapacity: 5, engramOffset: 2, engramTrailingTokens: nil
+        )
+        let badSnap2 = PHOTONCacheSnapshot(levels: [badAt2, snap4.levels[1]])
+        #expect(throws: BasaltError.self) {
+            try drafter.rollbackDrafterCaches(
+                liveCache, toOffset: 2, snapshots: [2: badSnap2], acceptedTokenIfFull: nil, mode: .hierGen
+            )
+        }
+        #expect(liveCache.allSatisfy { $0.offset == 6 })
+
+        let tokensB = (tokens + Int32(3)) % Int32(128)
+        let cacheA = try model.newCache(parameters: nil)
+        let cacheB = try model.newCache(parameters: nil)
+        _ = model(tokens[0..., ..<6], cache: cacheA)
+        _ = model(tokensB[0..., ..<6], cache: cacheB)
+        let lvlA = try #require(cacheA.first as? PHOTONLevelCache)
+        let lvlB = try #require(cacheB.first as? PHOTONLevelCache)
+        let bTrail = try #require(lvlB.engramStepCache?.trailingTokens)
+
+        let sfTarget = PHOTONLevelCache(configuration: config, levelIndex: 0)
+        sfTarget.state = lvlA.state
+        #expect(sfTarget.trim(toTokenOffset: 0))
+        sfTarget.metaState = lvlB.metaState
+        sfTarget.state = lvlB.state
+        let sfTrail = try #require(sfTarget.engramStepCache?.trailingTokens)
+        #expect(PHOTONModelEngramRuntimeSupport.maxAbsDiff(sfTrail, bTrail) == 0)
+
+        let mfTarget = PHOTONLevelCache(configuration: config, levelIndex: 0)
+        mfTarget.metaState = lvlA.metaState
+        #expect(mfTarget.trim(toTokenOffset: 0))
+        mfTarget.state = lvlB.state
+        mfTarget.metaState = lvlB.metaState
+        let mfTrail = try #require(mfTarget.engramStepCache?.trailingTokens)
+        #expect(PHOTONModelEngramRuntimeSupport.maxAbsDiff(mfTrail, bTrail) == 0)
     }
 }
 

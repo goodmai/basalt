@@ -417,7 +417,7 @@ extension PHOTONSpeculativeDrafter {
         mode: PHOTONDecodingMode
     ) throws(BasaltError) {
         let currentOffset = caches.first?.offset ?? 0
-        if targetOffset == currentOffset { return }
+        if caches.allSatisfy({ $0.offset == targetOffset }) { return }
         if targetOffset == currentOffset + 1, let extra = acceptedTokenIfFull {
             _ = drafter.forwardSingleStepHidden(token: extra, caches: caches, mode: mode)
             return
@@ -427,19 +427,22 @@ extension PHOTONSpeculativeDrafter {
         }
         if caches.trim(toTokenOffset: targetOffset) { return }
         if let snapshot = snapshots[targetOffset] {
-            caches.restore(from: snapshot)
-            return
-        }
-        if let candidate = snapshots.keys.filter({ $0 > targetOffset }).sorted()
+            guard caches.restore(from: snapshot) else {
+                throw .inferenceError("PHOTON drafter rollback failed: snapshot at offset \(targetOffset) rejected")
+            }
+        } else if let candidate = snapshots.keys.filter({ $0 > targetOffset }).sorted()
             .first(where: { snapshots[$0]?.canTrimExact(toTokenOffset: targetOffset) == true }),
            let snapshot = snapshots[candidate]
         {
-            caches.restore(from: snapshot)
-            _ = caches.trim(toTokenOffset: targetOffset)
+            guard caches.restore(from: snapshot) else {
+                throw .inferenceError("PHOTON drafter rollback failed: candidate snapshot at offset \(candidate) rejected")
+            }
+            guard caches.trim(toTokenOffset: targetOffset) else {
+                throw .inferenceError("PHOTON drafter rollback failed: trim from \(candidate) to \(targetOffset) failed")
+            }
         }
-        let actualOffset = caches.first?.offset ?? 0
-        guard actualOffset == targetOffset else {
-            throw .inferenceError("PHOTON drafter rollback failed: offset \(actualOffset) != expected \(targetOffset)")
+        guard caches.allSatisfy({ $0.offset == targetOffset }) else {
+            throw .inferenceError("PHOTON drafter rollback failed: offsets \(caches.map(\.offset)) != expected \(targetOffset)")
         }
     }
 }
