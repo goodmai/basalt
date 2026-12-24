@@ -57,16 +57,8 @@ package final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
         if let fused = fusedDecodeForward(x, indices: indices, weights: weights) { return fused }
         if let fusedVerify = fusedVerifyForward(x, indices: indices, weights: weights) { return fusedVerify }
         let out: MLXArray
-        let kids = switchMLP.children()
-        if case .value(let gateTFQ as TFQ6SwitchLinear) = kids["gate_proj"],
-           case .value(let upTFQ as TFQ6SwitchLinear) = kids["up_proj"],
-           case .value(let downTFQ as TFQ6SwitchLinear) = kids["down_proj"] {
-            let leading = Array(x.shape.dropLast())
-            let fusedMoE = TFQ6MetalKernels.fusedMoE(
-                x: x, expertInds: indices, routerWeights: weights,
-                gate: gateTFQ.switchBuffers, up: upTFQ.switchBuffers, down: downTFQ.switchBuffers
-            )
-            out = fusedMoE.reshaped(leading + [x.dim(-1)])
+        if let tfqOut = tfq6FusedMoEForward(x: x, indices: indices, weights: weights) {
+            out = tfqOut
         } else {
             let expertOut = switchMLP(x, indices)
             let sharedOut = sharedExpert?(x)
@@ -86,6 +78,20 @@ package final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
             return out + sigmoid(sharedGateLogit.asType(.float32)).asType(sharedOut.dtype) * sharedOut
         }
         return out + sharedOut
+    }
+
+    private func tfq6FusedMoEForward(x: MLXArray, indices: MLXArray, weights: MLXArray) -> MLXArray? {
+        let kids = switchMLP.children()
+        guard case .value(let gateTFQ as TFQ6SwitchLinear) = kids["gate_proj"],
+              case .value(let upTFQ as TFQ6SwitchLinear) = kids["up_proj"],
+              case .value(let downTFQ as TFQ6SwitchLinear) = kids["down_proj"] else {
+            return nil
+        }
+        let leading = Array(x.shape.dropLast())
+        return TFQ6MetalKernels.fusedMoE(
+            x: x, expertInds: indices, routerWeights: weights,
+            gate: gateTFQ.switchBuffers, up: upTFQ.switchBuffers, down: downTFQ.switchBuffers
+        ).reshaped(leading + [x.dim(-1)])
     }
 }
 
