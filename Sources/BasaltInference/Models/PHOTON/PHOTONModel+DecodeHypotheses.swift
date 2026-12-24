@@ -302,6 +302,9 @@ extension PHOTONModel {
         useShortlist: Bool
     ) -> (emitted: [Int], nextPendingToken: Int) {
         ensureInitialized(caches: caches, batchSize: 1, dtype: embedDType)
+        if engramBridge != nil {
+            return decodeEngramLevel0Chunk(token0: token0, caches: caches, mode: mode, useShortlist: useShortlist)
+        }
         let chunkSize = configuration.chunkFactors[0]
         let steps = chunkSize - 1
         let queries = parallelDraftQueries(token0: token0, count: steps, caches: caches)
@@ -322,6 +325,9 @@ extension PHOTONModel {
         useShortlist: Bool
     ) -> (emitted: [Int], nextPendingToken: Int) {
         ensureInitialized(caches: caches, batchSize: 1, dtype: embedDType)
+        if engramBridge != nil {
+            return decodeEngramLevel0Chunk(token0: token0, caches: caches, mode: mode, useShortlist: useShortlist)
+        }
         let chunkSize = configuration.chunkFactors[0]
         let steps = chunkSize - 1
         let savedKV = caches[0].decoderWindowPositions
@@ -356,6 +362,26 @@ extension PHOTONModel {
         }
         advanceCacheOffsets(caches, by: accepted)
         return (Array(exactIDs.prefix(accepted - 1)), exactIDs[accepted - 1])
+    }
+
+    private func decodeEngramLevel0Chunk(
+        token0: Int,
+        caches: [PHOTONLevelCache],
+        mode: PHOTONDecodingMode,
+        useShortlist: Bool
+    ) -> (emitted: [Int], nextPendingToken: Int) {
+        let steps = max(0, configuration.chunkFactors[0] - 1)
+        var emitted: [Int] = []
+        emitted.reserveCapacity(steps)
+        var current = token0
+        for _ in 0 ..< steps {
+            let hidden = forwardSingleStepHidden(token: current, caches: caches, mode: mode)
+            let next = sampleGreedyTokenIDs(hidden: hidden, useShortlist: useShortlist)[0]
+            emitted.append(next)
+            current = next
+        }
+        let boundaryHidden = forwardSingleStepHidden(token: current, caches: caches, mode: mode)
+        return (emitted, sampleGreedyTokenIDs(hidden: boundaryHidden, useShortlist: useShortlist)[0])
     }
 
     private func parallelDraftQueries(token0: Int, count: Int, caches: [PHOTONLevelCache]) -> MLXArray {

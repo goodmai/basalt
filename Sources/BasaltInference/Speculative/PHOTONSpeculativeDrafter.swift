@@ -342,7 +342,7 @@ extension PHOTONSpeculativeDrafter {
             return
         }
         let tensor = MLXArray(promptTokens.map(Int32.init)).reshaped(1, promptTokens.count)
-        if drafter.engramBridge == nil, drafter.loopedTrunk == nil, caches.first?.offset == 0, promptTokens.count > drafter.compressionRatio {
+        if drafter.supportsVectorizedHierGenPrefill(firstOffset: caches.first?.offset ?? -1, totalTokens: promptTokens.count, mode: .hierGen) {
             do {
                 _ = try drafter.prefillVectorizedHierGen(
                     text: LMInput.Text(tokens: tensor), total: promptTokens.count,

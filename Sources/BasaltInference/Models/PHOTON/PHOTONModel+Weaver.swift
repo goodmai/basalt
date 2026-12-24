@@ -270,6 +270,7 @@ extension PHOTONModel {
         sampling: PHOTONWeaverSampling = .greedy,
         completeBoundary: Bool = false
     ) throws(BasaltError) -> PHOTONWeaverVerificationResult {
+        guard engramBridge == nil else { throw .inferenceError("PHOTON Weaver tree verification does not support Engram-enabled models") }
         try validateWeaverCaches(caches)
         try validateWeaverTokenIDs(topology.tokens)
         ensureInitialized(caches: caches, batchSize: 1, dtype: embedDType)

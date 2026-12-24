@@ -198,12 +198,7 @@ extension PHOTONModel {
     ) throws -> PrepareResult {
         let levelCaches = resolveLevelCaches(cache)
         let prefillMode: PHOTONDecodingMode = levelCaches.first?.encoderReleased == true ? .recGen : .hierGen
-        if engramBridge == nil,
-           loopedTrunk == nil,
-           levelCaches[0].offset == 0,
-           prefillMode == .hierGen,
-           total > compressionRatio
-        {
+        if supportsVectorizedHierGenPrefill(firstOffset: levelCaches[0].offset, totalTokens: total, mode: prefillMode) {
             return try prefillVectorizedHierGen(
                 text: text, total: total, levelCaches: levelCaches, state: state, prefill: prefill)
         }
@@ -355,6 +350,10 @@ extension PHOTONModel {
             return concatenated([prefixLogits, boundaryLogits], axis: 1)
         }
         return boundaryLogits
+    }
+
+    package func supportsVectorizedHierGenPrefill(firstOffset: Int, totalTokens: Int, mode: PHOTONDecodingMode) -> Bool {
+        engramBridge == nil && loopedTrunk == nil && firstOffset == 0 && mode == .hierGen && totalTokens > compressionRatio
     }
 
     package func advanceCacheOffsets(_ caches: [PHOTONLevelCache], by count: Int) {

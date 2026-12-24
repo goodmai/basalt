@@ -80,10 +80,146 @@ extension PHOTONModel {
             sampling: sampling,
             completeBoundary: completeBoundary
         )
+        if engramBridge != nil {
+            let stepOpts = PHOTONDFlash4EngramStepOptions(
+                anchorToken: anchorToken, draftTokens: draftTokens, remainingCapacity: remainingCapacity,
+                caches: caches, mode: effectiveMode, completeBoundary: completeBoundary
+            )
+            return stepDFlash4EngramSequential(
+                stepOpts,
+                evaluateStep: { self.evaluateSingleEngramDFlashStep(hidden: $0, draft: $1, stepIndex: $2, sampling: sampling) },
+                pickTail: { sampleDFlash4Token(hidden: $0, sampling: sampling, stepIndex: $1) }
+            )
+        }
         if let anchor = anchorToken {
             return verifyDFlash4WithAnchor(anchor: anchor, draftTokens: draftTokens, options: options)
         }
         return verifyDFlash4WithoutAnchor(draftTokens: draftTokens, options: options)
+    }
+}
+
+extension PHOTONModel {
+    package struct PHOTONDFlash4EngramStepOptions {
+        package let anchorToken: Int?
+        package let draftTokens: [Int]
+        package let remainingCapacity: Int
+        package let caches: [PHOTONLevelCache]
+        package let mode: PHOTONDecodingMode
+        package let completeBoundary: Bool
+
+        package init(
+            anchorToken: Int?, draftTokens: [Int], remainingCapacity: Int,
+            caches: [PHOTONLevelCache], mode: PHOTONDecodingMode, completeBoundary: Bool
+        ) {
+            self.anchorToken = anchorToken
+            self.draftTokens = draftTokens
+            self.remainingCapacity = remainingCapacity
+            self.caches = caches
+            self.mode = mode
+            self.completeBoundary = completeBoundary
+        }
+    }
+
+    private func evaluateSingleEngramDFlashStep(
+        hidden: MLXArray,
+        draft: Int,
+        stepIndex: Int,
+        sampling: PHOTONDFlash4Sampling
+    ) -> (accepted: Bool, emitted: Int)? {
+        switch sampling {
+        case .greedy:
+            let tok = sampleDFlash4Token(hidden: hidden, sampling: .greedy, stepIndex: stepIndex)
+            return (tok == draft, tok)
+        case .rejection(let temperature, let draftLogits, let accU, let resU):
+            let stepDraft: MLXArray = (draftLogits.ndim == 3 && stepIndex < draftLogits.dim(1))
+                ? draftLogits[0..., stepIndex ..< (stepIndex + 1), 0...]
+                : draftLogits
+            let stepAcc = stepIndex < accU.count ? [accU[stepIndex]] : []
+            let stepRes = stepIndex < resU.count ? [resU[stepIndex]] : []
+            let stepSampling = PHOTONDFlash4Sampling.rejection(
+                temperature: temperature, draftLogits: stepDraft, acceptanceUniforms: stepAcc, resampleUniforms: stepRes
+            )
+            let outcome = evaluateDFlash4Acceptances(draftTokens: [draft], targetLogits: projectLogits(hidden), sampling: stepSampling)
+            guard let tok = outcome.emitted.first else { return nil }
+            return (outcome.acceptedCount == 1, tok)
+        }
+    }
+
+    private struct EngramDFlashCallbacks {
+        let evaluateStep: (MLXArray, Int, Int) -> (accepted: Bool, emitted: Int)?
+        let pickTail: (MLXArray, Int) -> Int?
+    }
+
+    package func stepDFlash4EngramSequential(
+        _ options: PHOTONDFlash4EngramStepOptions,
+        evaluateStep: (MLXArray, Int, Int) -> (accepted: Bool, emitted: Int)?,
+        pickTail: (MLXArray, Int) -> Int?
+    ) -> PHOTONDFlash4VerificationResult {
+        let maxDrafts = options.anchorToken == nil ? options.remainingCapacity : max(0, options.remainingCapacity - 1)
+        let verifyDrafts = Array(options.draftTokens.prefix(maxDrafts))
+        let initial = prepareEngramDFlashInitial(options, verifyDrafts: verifyDrafts, pickTail: pickTail)
+        if let early = initial.early { return early }
+        guard let startHidden = initial.hidden else {
+            return PHOTONDFlash4VerificationResult(draftedCount: 0, acceptedDraftCount: 0, emittedTokens: [], nextPendingToken: nil, trimmedKVPositions: 0, chunkCompleted: false)
+        }
+        return withoutActuallyEscaping(evaluateStep) { evalFn in
+            withoutActuallyEscaping(pickTail) { tailFn in
+                runEngramDFlashLoop(options, verifyDrafts: verifyDrafts, maxDrafts: maxDrafts, startHidden: startHidden, callbacks: EngramDFlashCallbacks(evaluateStep: evalFn, pickTail: tailFn))
+            }
+        }
+    }
+
+    private func prepareEngramDFlashInitial(
+        _ options: PHOTONDFlash4EngramStepOptions,
+        verifyDrafts: [Int],
+        pickTail: (MLXArray, Int) -> Int?
+    ) -> (hidden: MLXArray?, early: PHOTONDFlash4VerificationResult?) {
+        guard let anchor = options.anchorToken else {
+            if verifyDrafts.isEmpty {
+                return (nil, PHOTONDFlash4VerificationResult(draftedCount: 0, acceptedDraftCount: 0, emittedTokens: [], nextPendingToken: nil, trimmedKVPositions: 0, chunkCompleted: false))
+            }
+            let h = options.caches[0].lastDecoderOutput ?? MLXArray.zeros([1, 1, configuration.hiddenDim], dtype: embedDType)
+            return (h, nil)
+        }
+        if verifyDrafts.isEmpty, options.remainingCapacity == 1, !options.completeBoundary {
+            return (nil, PHOTONDFlash4VerificationResult(draftedCount: 0, acceptedDraftCount: 0, emittedTokens: [], nextPendingToken: anchor, trimmedKVPositions: 0, chunkCompleted: false))
+        }
+        let h = forwardSingleStepHidden(token: anchor, caches: options.caches, mode: options.mode)
+        if verifyDrafts.isEmpty {
+            return (nil, PHOTONDFlash4VerificationResult(draftedCount: 0, acceptedDraftCount: 0, emittedTokens: [], nextPendingToken: pickTail(h, 0), trimmedKVPositions: 0, chunkCompleted: options.remainingCapacity == 1))
+        }
+        return (h, nil)
+    }
+
+    private func runEngramDFlashLoop(
+        _ options: PHOTONDFlash4EngramStepOptions,
+        verifyDrafts: [Int],
+        maxDrafts: Int,
+        startHidden: MLXArray,
+        callbacks: EngramDFlashCallbacks
+    ) -> PHOTONDFlash4VerificationResult {
+        var lastHidden = startHidden
+        var emitted: [Int] = []
+        var accepted = 0
+        for (idx, draft) in verifyDrafts.enumerated() {
+            guard let step = callbacks.evaluateStep(lastHidden, draft, idx) else { break }
+            emitted.append(step.emitted)
+            if !step.accepted {
+                if accepted > 0 || options.anchorToken != nil { options.caches[0].lastDecoderOutput = lastHidden }
+                return PHOTONDFlash4VerificationResult(draftedCount: verifyDrafts.count, acceptedDraftCount: accepted, emittedTokens: emitted, nextPendingToken: step.emitted, trimmedKVPositions: 0, chunkCompleted: false)
+            }
+            accepted += 1
+            if idx == maxDrafts - 1 {
+                guard options.completeBoundary else {
+                    return PHOTONDFlash4VerificationResult(draftedCount: verifyDrafts.count, acceptedDraftCount: accepted, emittedTokens: emitted, nextPendingToken: nil, trimmedKVPositions: 0, chunkCompleted: false)
+                }
+                let boundaryHidden = forwardSingleStepHidden(token: step.emitted, caches: options.caches, mode: options.mode)
+                return PHOTONDFlash4VerificationResult(draftedCount: verifyDrafts.count, acceptedDraftCount: accepted, emittedTokens: emitted, nextPendingToken: callbacks.pickTail(boundaryHidden, verifyDrafts.count), trimmedKVPositions: 0, chunkCompleted: true)
+            }
+            lastHidden = forwardSingleStepHidden(token: step.emitted, caches: options.caches, mode: options.mode)
+        }
+        if accepted > 0 { options.caches[0].lastDecoderOutput = lastHidden }
+        return PHOTONDFlash4VerificationResult(draftedCount: verifyDrafts.count, acceptedDraftCount: accepted, emittedTokens: emitted, nextPendingToken: callbacks.pickTail(lastHidden, verifyDrafts.count), trimmedKVPositions: 0, chunkCompleted: false)
     }
 }
 

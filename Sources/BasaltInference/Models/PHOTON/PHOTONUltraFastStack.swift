@@ -197,19 +197,26 @@ extension PHOTONUltraFastEvaluator {
         var state = LMOutput.State()
         state[PHOTONModel.decodingModeStateKey] = effectiveMode
         let total = text.tokens.ndim == 0 ? 0 : text.tokens.dim(-1)
-        if config.useVectorizedHierGenPrefill,
-           let first = caches.first,
-           first.offset == 0,
-           total > 0
-        {
-            return try model.prefillVectorizedHierGen(
-                text: text,
-                total: total,
-                levelCaches: caches,
-                state: state,
-                prefill: prefill,
-                releaseLowerEncoders: effectiveMode != .hierGen
-            )
+        if config.useVectorizedHierGenPrefill, let first = caches.first, first.offset == 0, total > 0 {
+            if model.supportsVectorizedHierGenPrefill(firstOffset: first.offset, totalTokens: total, mode: .hierGen) {
+                return try model.prefillVectorizedHierGen(
+                    text: text, total: total, levelCaches: caches, state: state,
+                    prefill: prefill, releaseLowerEncoders: effectiveMode != .hierGen
+                )
+            }
+            var processed = 0
+            if total > 1 {
+                processed = try prefill.forEachChunk(total: total, reserving: 1) { range in
+                    _ = model.forwardStreaming(model.slicedBatchTokens(text.tokens, range: range), caches: caches, mode: .hierGen)
+                    asyncEval(caches)
+                }
+            }
+            let tailLogits = model.forwardStreaming(model.slicedBatchTokens(text.tokens, range: processed ..< total), caches: caches, mode: .hierGen)
+            let lastLogits = tailLogits[0..., (tailLogits.dim(1) - 1)..., 0...]
+            if effectiveMode != .hierGen { model.releaseLowerEncoderCaches(in: caches) }
+            eval(caches)
+            prefill.progress?(total, total)
+            return .logits(LMOutput(logits: lastLogits, state: state))
         }
         return try model.prepare(LMInput(text: text), cache: caches, state: state, prefill: prefill)
     }
@@ -240,15 +247,28 @@ extension PHOTONUltraFastEvaluator {
         let remainingCapacity = max(1, chunkSize - (caches[0].offset % chunkSize))
         let draftCount = anchorToken == nil ? remainingCapacity : max(0, remainingCapacity - 1)
         let draftTokens = draftGreedyTokens(anchorToken: anchorToken, caches: caches, draftCount: draftCount)
-        let result = anchorToken.map { anchor in
-            verifyGreedyAnchored(
-                anchor: anchor, draftTokens: draftTokens, remainingCapacity: remainingCapacity,
+        let result: PHOTONDFlash4VerificationResult
+        if model.engramBridge != nil {
+            let stepOpts = PHOTONModel.PHOTONDFlash4EngramStepOptions(
+                anchorToken: anchorToken, draftTokens: draftTokens, remainingCapacity: remainingCapacity,
                 caches: caches, mode: effectiveMode, completeBoundary: completeBoundary
             )
-        } ?? verifyGreedyUnanchored(
-            draftTokens: draftTokens, remainingCapacity: remainingCapacity,
-            caches: caches, mode: effectiveMode, completeBoundary: completeBoundary
-        )
+            result = model.stepDFlash4EngramSequential(
+                stepOpts,
+                evaluateStep: { h, draft, _ in self.greedyTokenIDs(for: h).first.map { ($0 == draft, $0) } },
+                pickTail: { h, _ in self.greedyTokenIDs(for: h).first }
+            )
+        } else {
+            result = anchorToken.map { anchor in
+                verifyGreedyAnchored(
+                    anchor: anchor, draftTokens: draftTokens, remainingCapacity: remainingCapacity,
+                    caches: caches, mode: effectiveMode, completeBoundary: completeBoundary
+                )
+            } ?? verifyGreedyUnanchored(
+                draftTokens: draftTokens, remainingCapacity: remainingCapacity,
+                caches: caches, mode: effectiveMode, completeBoundary: completeBoundary
+            )
+        }
         dflashChunksAttempted += 1
         dflashDraftedTokens += result.draftedCount
         dflashAcceptedTokens += result.acceptedDraftCount

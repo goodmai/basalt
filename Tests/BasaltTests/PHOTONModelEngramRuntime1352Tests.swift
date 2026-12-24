@@ -507,6 +507,65 @@ private enum PHOTONModelEngramR6Support {
             try drafter.rollbackDrafterCaches(mixedCaches, toOffset: 7, snapshots: [:], acceptedTokenIfFull: 1, mode: .hierGen)
         }
         #expect(mixedCaches[0].offset == 6 && mixedCaches[1].offset == 4)
+        try PHOTONModelEngramR7Support.verify(model: model)
+    }
+}
+
+private enum PHOTONModelEngramR7Support {
+    static func verify(model: PHOTONModel) throws {
+        let evaluator = try PHOTONUltraFastEvaluator(model: model)
+        let promptLen = model.compressionRatio + 1
+        let fullPrompt = PHOTONModelEngramRuntimeSupport.makeTokens(length: promptLen + 1)
+        let evalCaches = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        let refCaches = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        let prep = try evaluator.prefill(text: LMInput.Text(tokens: fullPrompt[0, ..<promptLen]), caches: evalCaches, mode: .hierGen)
+        guard case .logits(let evalOut) = prep else {
+            Issue.record("Expected .logits from evaluator.prefill")
+            return
+        }
+        let refLogits = model.forward(fullPrompt[0..., ..<promptLen], cache: refCaches, mode: .hierGen)
+        let refLast = refLogits[0..., (promptLen - 1)..., 0...]
+        eval(evalOut.logits, refLast)
+        #expect(PHOTONModelEngramRuntimeSupport.maxAbsDiff(evalOut.logits, refLast) < 1e-4)
+        #expect(evalCaches[0].engramStepCache?.offset == promptLen)
+        #expect(!evalCaches[0].encoderReleased)
+
+        let dflashCaches = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        let preDFlash = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        _ = model.forward(fullPrompt[0..., ..<2], cache: dflashCaches, mode: .hierGen)
+        _ = model.forward(fullPrompt[0..., ..<2], cache: preDFlash, mode: .hierGen)
+        let stepRes = evaluator.stepDFlash4Chunk(anchorToken: 7, caches: dflashCaches, mode: .hierGen)
+        #expect(dflashCaches[0].engramStepCache?.offset == dflashCaches[0].offset)
+        let dflashSnap = dflashCaches.captureSnapshot()
+        #expect(dflashCaches.restore(from: dflashSnap))
+        let refHidden = model.forwardSingleStepHidden(token: 7, caches: preDFlash, mode: .hierGen)
+        let refFirstTok = Int(PHOTONModelEngramRuntimeSupport.greedyTokens(model.projectLogits(refHidden))[0])
+        #expect((stepRes.emittedTokens.first ?? stepRes.nextPendingToken) == refFirstTok)
+
+        let directDFlash = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        _ = model.forward(fullPrompt[0..., ..<2], cache: directDFlash, mode: .hierGen)
+        let directRes = model.verifyDFlash4Chunk(anchorToken: 7, draftTokens: [1, 2], caches: directDFlash, mode: .hierGen)
+        #expect(directDFlash[0].engramStepCache?.offset == directDFlash[0].offset)
+        #expect(directDFlash.restore(from: directDFlash.captureSnapshot()))
+        #expect((directRes.emittedTokens.first ?? directRes.nextPendingToken) == refFirstTok)
+
+        let parNoVer = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        let parVer = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        let r1 = model.decodeParallelL0ChunkDirect(token0: 5, caches: parNoVer, mode: .hierGen, useShortlist: false)
+        let r2 = model.decodeParallelL0ChunkVerify(token0: 5, caches: parVer, mode: .hierGen, useShortlist: false)
+        #expect(r1.emitted == r2.emitted && r1.nextPendingToken == r2.nextPendingToken)
+        #expect(parNoVer[0].engramStepCache?.offset == parNoVer[0].offset)
+        #expect(parVer[0].engramStepCache?.offset == parVer[0].offset)
+        #expect(parVer.restore(from: parVer.captureSnapshot()))
+
+        let weaverCaches = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        _ = model.forward(fullPrompt[0..., ..<2], cache: weaverCaches, mode: .hierGen)
+        let tree = try DynamicTreeTopology.compile(parentOf: [-1, 0], tokens: [1, 2])
+        #expect(throws: BasaltError.self) {
+            _ = try model.verifyWeaverTree(topology: tree, caches: weaverCaches, mode: .hierGen)
+        }
+        #expect(weaverCaches.allSatisfy { $0.offset == 2 })
+        #expect(weaverCaches[0].engramStepCache?.offset == 2)
     }
 }
 
