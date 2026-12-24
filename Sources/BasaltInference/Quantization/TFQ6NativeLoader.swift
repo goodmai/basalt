@@ -35,17 +35,26 @@ package enum TFQ6NativeLoader {
         guard isTFQ6Directory(directory) else { return nil }
         let tfqShards = shardURLs(in: directory)
         guard !tfqShards.isEmpty else { return nil }
+        await MLXInferenceEngine.registerAliases()
         let configuration = try Data(contentsOf: directory.appending(component: "config.json"))
-        let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: configuration)
+        let cleanConfig = sanitizedConfigData(configuration)
+        let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: cleanConfig)
         var failure: (any Error)?
         for family in ExpertStreamingLoader.families where await family.types.contains(base.modelType) {
             do {
-                let model = try await family.types.createModel(configuration: configuration, modelType: base.modelType)
+                let model = try await family.types.createModel(configuration: cleanConfig, modelType: base.modelType)
+                try InjectedBiasLoader.installIfPresent(in: directory, model: model)
                 try installResidualsAndTFQ6(tfqShards, on: model, directory: directory)
                 eval(model)
                 Memory.clearCache()
-                let registry = ModelTypeRegistry<any LanguageModel>(creators: [base.modelType: { _ in model }])
-                return try await family.factory(registry).loadContainer(from: directory, using: tokenizerLoader)
+                let tokenizer = try await tokenizerLoader.load(from: directory)
+                let modelConfig = Qwen35MoEUnfusedLoader.buildModelConfiguration(directory: directory, base: base, model: model)
+                let processor = try await Qwen35MoEUnfusedLoader.buildProcessor(
+                    directory: directory, model: model, configuration: modelConfig, tokenizer: tokenizer
+                )
+                return ModelContainer(
+                    context: ModelContext(configuration: modelConfig, model: model, processor: processor, tokenizer: tokenizer)
+                )
             } catch {
                 failure = error
             }
@@ -53,7 +62,14 @@ package enum TFQ6NativeLoader {
         throw failure ?? BasaltError.inferenceError("TFQ6 native: no model factory knows model_type \(base.modelType)")
     }
 
-    private static func installResidualsAndTFQ6(
+    package static func sanitizedConfigData(_ data: Data) -> Data {
+        guard var json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return data }
+        json.removeValue(forKey: "quantization")
+        json.removeValue(forKey: "quantization_config")
+        return (try? JSONSerialization.data(withJSONObject: json)) ?? data
+    }
+
+    package static func installResidualsAndTFQ6(
         _ tfqShards: [URL], on model: any LanguageModel, directory: URL
     ) throws {
         let residuals = UniversalSourceReader.shardNames(in: directory)
@@ -87,8 +103,9 @@ package enum TFQ6NativeLoader {
         for (path, spec) in overrides {
             guard let b = (spec["bits"] as? NSNumber)?.intValue,
                   let g = (spec["group_size"] as? NSNumber)?.intValue,
-                  named[path] is Embedding else { continue }
-            MLXNN.quantize(model: model, groupSize: g, bits: b, filter: { p, _ in p == path })
+                  let resolved = resolveModulePath(path, in: named),
+                  named[resolved] is Embedding else { continue }
+            MLXNN.quantize(model: model, groupSize: g, bits: b, filter: { p, _ in p == resolved })
         }
     }
 }

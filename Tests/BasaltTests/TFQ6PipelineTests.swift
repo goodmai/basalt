@@ -3,6 +3,7 @@ import BasaltCore
 @testable import BasaltInference
 import Foundation
 import MLX
+import MLXNN
 import Testing
 
 @Suite("TFQ6 universal converter surface parity and pipeline")
@@ -90,6 +91,36 @@ struct TFQ6PipelineTests {
         _ = try UniversalSourceReader.exportTFQ6Shards(from: shardTFQ, to: shardDec, dtype: .bfloat16, onStep: nil)
         let decoded = try loadArrays(url: shardDec.appending(component: "model.safetensors"))
         #expect(decoded["model.layers.0.self_attn.q_proj.weight"]?.shape == [128, 128])
+    }
+
+    @Test("Half-bit TFQ6 inspects intact and loader sanitizes config and resolves VLM module prefixes")
+    func halfBitInspectAndLoaderHelpers() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(component: "tfq6-half-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let srcDir = root.appending(component: "src")
+        try makeTinyQwen3Directory(at: srcDir)
+        let tfqDir = root.appending(component: "tfq15")
+        let req = ModelConversionRequest(source: srcDir.path, outputId: "local/tiny-tfq15", target: .tfq(rateX2: 3), recipe: "rtn")
+        _ = try await UniversalModelConverter.convertToDirectory(request: req, sourceURL: srcDir, outputURL: tfqDir) { _ in }
+        let report = await ModelInspector().inspect(modelIdOrPath: tfqDir.path)
+        #expect(report.intact)
+        #expect(report.errors.isEmpty)
+        #expect(report.bitWidthDescription.contains("1.5-bit TFQ6"))
+
+        let rawCfg = Data(#"{"model_type":"qwen3_5","quantization":{"quant_method":"tfq6","rate_x2":3},"quantization_config":{"bits":4}}"#.utf8)
+        let clean = TFQ6NativeLoader.sanitizedConfigData(rawCfg)
+        let cleanJSON = try #require(try JSONSerialization.jsonObject(with: clean) as? [String: Any])
+        #expect(cleanJSON["model_type"] as? String == "qwen3_5")
+        #expect(cleanJSON["quantization"] == nil)
+        #expect(cleanJSON["quantization_config"] == nil)
+
+        let dummy = Linear(4, 4)
+        let vlmMap: [String: Module] = ["language_model.model.layers.0.mlp.gate_proj": dummy]
+        let llmMap: [String: Module] = ["model.layers.0.mlp.gate_proj": dummy]
+        #expect(TFQ6NativeLoader.resolveModulePath("language_model.model.layers.0.mlp.gate_proj", in: vlmMap) == "language_model.model.layers.0.mlp.gate_proj")
+        #expect(TFQ6NativeLoader.resolveModulePath("model.layers.0.mlp.gate_proj", in: vlmMap) == "language_model.model.layers.0.mlp.gate_proj")
+        #expect(TFQ6NativeLoader.resolveModulePath("language_model.model.layers.0.mlp.gate_proj", in: llmMap) == "model.layers.0.mlp.gate_proj")
+        #expect(TFQ6NativeLoader.resolveModulePath("vision_tower.patch_embed.proj", in: llmMap) == nil)
     }
 
     private func makeTinyQwen3Directory(at dir: URL) throws {

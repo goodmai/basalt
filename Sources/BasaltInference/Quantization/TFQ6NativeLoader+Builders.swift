@@ -6,23 +6,27 @@ import MLXNN
 
 extension TFQ6NativeLoader {
     package static func applyShards(_ shardURLs: [URL], to model: Module, directory: URL) throws {
+        let named = Dictionary(model.namedModules(), uniquingKeysWith: { first, _ in first })
         var linearMap = [String: TFQ6Linear]()
         var moeBuckets = [String: [Int: (TFQ6ParsedShard, Int)]]()
         for url in shardURLs {
             let parsed = try TFQ6ParsedShard.parse(data: Data(contentsOf: url, options: .mappedIfSafe), verifyChecksums: true)
             if url.lastPathComponent.hasPrefix("moe_L"), let layerNum = parseMoELayerIndex(url.lastPathComponent) {
-                let prefix = moeSwitchPrefix(in: model, layerNum: layerNum)
+                let prefix = moeSwitchPrefix(in: named, layerNum: layerNum)
                 for (metaIdx, meta) in parsed.metas.enumerated() {
                     if let (projName, expertIdx) = parseMoEExpertTensor(meta.name) {
                         moeBuckets["\(prefix).\(projName)", default: [:]][expertIdx] = (parsed, metaIdx)
                     } else if meta.name.hasPrefix("shared.") {
                         let proj = String(meta.name.dropFirst("shared.".count))
-                        linearMap["model.layers.\(layerNum).mlp.shared_expert.\(proj)"] = buildLinear(from: parsed, metaIndex: metaIdx)
+                        if let resolved = resolveModulePath("model.layers.\(layerNum).mlp.shared_expert.\(proj)", in: named) {
+                            linearMap[resolved] = buildLinear(from: parsed, metaIndex: metaIdx, bias: (named[resolved] as? Linear)?.bias)
+                        }
                     }
                 }
             } else {
                 for metaIdx in 0 ..< parsed.metas.count {
-                    linearMap[parsed.metas[metaIdx].name] = buildLinear(from: parsed, metaIndex: metaIdx)
+                    guard let resolved = resolveModulePath(parsed.metas[metaIdx].name, in: named) else { continue }
+                    linearMap[resolved] = buildLinear(from: parsed, metaIndex: metaIdx, bias: (named[resolved] as? Linear)?.bias)
                 }
             }
         }
@@ -35,7 +39,15 @@ extension TFQ6NativeLoader {
         _ = directory
     }
 
-    package static func buildLinear(from shard: TFQ6ParsedShard, metaIndex: Int) -> TFQ6Linear {
+    package static func resolveModulePath(_ raw: String, in named: [String: Module]) -> String? {
+        if named[raw] != nil { return raw }
+        let alt = raw.hasPrefix("language_model.")
+            ? String(raw.dropFirst("language_model.".count))
+            : "language_model.\(raw)"
+        return named[alt] != nil ? alt : nil
+    }
+
+    package static func buildLinear(from shard: TFQ6ParsedShard, metaIndex: Int, bias: MLXArray? = nil) -> TFQ6Linear {
         let meta = shard.metas[metaIndex]
         let (rows, cols) = (Int(meta.rows), Int(meta.cols))
         let (nbr, nbc) = (rows / 128, cols / 128)
@@ -59,7 +71,7 @@ extension TFQ6NativeLoader {
             padded: .init(rows, cols), orig: .init(meta.effectiveOrigRows, meta.effectiveOrigCols),
             fixedRateX2: meta.isMixed ? 0 : Int(meta.rateX2), flags: .init(hasSU: meta.hasSU, hasSV: meta.hasSV, useA8: meta.hasA8)
         )
-        return TFQ6Linear(buffers: TFQ6DenseBuffers(words: words, scales: scales, rbRates: rbRates, rbWOffs: rbWOffs, equilibration: .init(su: su, sv: sv), params: params))
+        return TFQ6Linear(buffers: TFQ6DenseBuffers(words: words, scales: scales, rbRates: rbRates, rbWOffs: rbWOffs, equilibration: .init(su: su, sv: sv), params: params), bias: bias)
     }
 
     private static func buildSwitchLinear(from experts: [Int: (TFQ6ParsedShard, Int)]) throws -> TFQ6SwitchLinear? {
@@ -94,11 +106,17 @@ extension TFQ6NativeLoader {
         return TFQ6SwitchLinear(buffers: buffers, expertCount: count)
     }
 
-    private static func moeSwitchPrefix(in model: Module, layerNum: Int) -> String {
-        let named = Set(model.namedModules().map(\.0))
-        let switchPath = "model.layers.\(layerNum).mlp.switch_mlp"
-        return (named.contains("\(switchPath).gate_proj") || named.contains("\(switchPath).up_proj"))
-            ? switchPath : "model.layers.\(layerNum).mlp.experts"
+    private static func moeSwitchPrefix(in named: [String: Module], layerNum: Int) -> String {
+        let candidates = [
+            "language_model.model.layers.\(layerNum).mlp.switch_mlp",
+            "language_model.model.layers.\(layerNum).mlp.experts",
+            "model.layers.\(layerNum).mlp.switch_mlp",
+            "model.layers.\(layerNum).mlp.experts",
+        ]
+        for candidate in candidates where named["\(candidate).gate_proj"] != nil || named["\(candidate).up_proj"] != nil {
+            return candidate
+        }
+        return "model.layers.\(layerNum).mlp.experts"
     }
 
     private static func parseMoELayerIndex(_ filename: String) -> Int? {
