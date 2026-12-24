@@ -48,11 +48,18 @@ package struct MoEReLU2FC1Request {
     package var x: MLXArray
     package var weights: MoEReLU2QuantWeights
     package var indices: MLXArray?
+    package var transform: MoEReLU2PreTransform
 
-    package init(x: MLXArray, weights: MoEReLU2QuantWeights, indices: MLXArray? = nil) {
+    package init(
+        x: MLXArray,
+        weights: MoEReLU2QuantWeights,
+        indices: MLXArray? = nil,
+        transform: MoEReLU2PreTransform = .identity
+    ) {
         self.x = x
         self.weights = weights
         self.indices = indices
+        self.transform = transform
     }
 }
 
@@ -84,10 +91,11 @@ package enum FusedMoEReLU2Kernel {
     package static let supportedGroupSizes: Set<Int> = [32, 64, 128]
     package static let supportedHadamardBlocks: Set<Int> = [0, 32, 64]
     package static let maxDownReduceK = 4_096
+    package static let maxFC1TransformK = 4_096
 
     private static let fc1Kernel = MLXFast.metalKernel(
         name: "basalt_fused_moe_affine_relu2_fc1",
-        inputNames: ["x", "rhs_indices", "w", "scales", "qbiases", "bias"],
+        inputNames: ["x", "rhs_indices", "pre_indices", "pre_scale", "w", "scales", "qbiases", "bias"],
         outputNames: ["out"],
         source: FusedMoEReLU2MSL.fc1Source,
         header: FusedMoEReLU2MSL.header,
@@ -104,15 +112,21 @@ package enum FusedMoEReLU2Kernel {
     )
 
     package static func supportsFC1(_ req: MoEReLU2FC1Request) -> Bool {
+        let hadBlock = req.transform.hadamardBlock
         guard Device.defaultDevice() == .gpu,
               req.x.ndim >= 2,
               req.x.size > 0,
               supportedDTypes.contains(req.x.dtype),
               supportedBits.contains(req.weights.bits),
-              supportedGroupSizes.contains(req.weights.groupSize)
+              supportedGroupSizes.contains(req.weights.groupSize),
+              supportedHadamardBlocks.contains(hadBlock)
         else { return false }
         let k = req.x.dim(-1)
-        guard k > 0, k.isMultiple(of: req.weights.groupSize), k.isMultiple(of: 32) else { return false }
+        let hasTransform = hadBlock != 0 || req.transform.preScale != nil
+        guard k > 0, k.isMultiple(of: req.weights.groupSize), k.isMultiple(of: 32),
+              hadBlock == 0 || k.isMultiple(of: hadBlock),
+              !hasTransform || k <= maxFC1TransformK
+        else { return false }
         if let indices = req.indices {
             return supportsSwitchFC1Geometry(req, indices: indices, k: k)
         }
@@ -162,16 +176,18 @@ package enum FusedMoEReLU2Kernel {
     package static func referenceFC1ReLU2(_ req: MoEReLU2FC1Request) -> MLXArray {
         let origType = req.x.dtype
         let w = req.weights
+        let (xIn, preValid) = applyReferenceFC1Transform(req)
         let s = w.scales.asType(.float32)
         let qb = w.biases.asType(.float32)
         var out: MLXArray
         if let indices = req.indices {
             let numExperts = w.weight.dim(0)
             let idx64 = indices.asType(.int64)
-            let valid = (idx64 .>= Int64(0)) .&& (idx64 .< Int64(numExperts))
+            let valid = preValid.map { (idx64 .>= Int64(0)) .&& (idx64 .< Int64(numExperts)) .&& $0 }
+                ?? ((idx64 .>= Int64(0)) .&& (idx64 .< Int64(numExperts)))
             let safeIdx = which(valid, idx64, Int64(0)).asType(.int32)
             out = MLX.gatherQuantizedMM(
-                req.x.asType(.float32), w.weight, scales: s, biases: qb,
+                xIn, w.weight, scales: s, biases: qb,
                 rhsIndices: safeIdx, transpose: true, groupSize: w.groupSize, bits: w.bits, mode: .affine
             )
             if let bias = w.bias {
@@ -180,7 +196,7 @@ package enum FusedMoEReLU2Kernel {
             out = which(valid.reshaped(indices.shape + [1, 1]), out, MLXArray.zeros(out.shape, dtype: .float32))
         } else {
             out = MLX.quantizedMM(
-                req.x.asType(.float32), w.weight, scales: s, biases: qb,
+                xIn, w.weight, scales: s, biases: qb,
                 transpose: true, groupSize: w.groupSize, bits: w.bits, mode: .affine
             )
             if let bias = w.bias {
@@ -235,6 +251,44 @@ package enum FusedMoEReLU2Kernel {
 }
 
 private extension FusedMoEReLU2Kernel {
+    static func applyReferenceFC1Transform(_ req: MoEReLU2FC1Request) -> (MLXArray, MLXArray?) {
+        var xIn = req.x.asType(.float32)
+        var preValidMask: MLXArray?
+        if let preScale = req.transform.preScale {
+            let ps = preScale.asType(.float32)
+            if ps.ndim == 2, let indices = req.indices {
+                let rawPreIdx = req.transform.preScaleIndices ?? indices
+                let p64 = rawPreIdx.asType(.int64)
+                let preValid = (p64 .>= Int64(0)) .&& (p64 .< Int64(ps.dim(0)))
+                let safePreIdx = which(preValid, p64, Int64(0)).asType(.int32)
+                xIn = xIn * expandedDimensions(ps.take(safePreIdx, axis: 0), axis: -2)
+                preValidMask = preValid
+            } else {
+                xIn = xIn * ps
+            }
+        }
+        if req.transform.hadamardBlock > 1 {
+            let shape = xIn.shape
+            let invSqrt = 1.0 / Float(req.transform.hadamardBlock).squareRoot()
+            xIn = hadamardTransform(xIn.reshaped(-1, req.transform.hadamardBlock), scale: invSqrt)
+                .reshaped(shape)
+        }
+        return (xIn, preValidMask)
+    }
+
+    static func supportsPreTransform(_ transform: MoEReLU2PreTransform, k: Int, indices: MLXArray?) -> Bool {
+        guard let preScale = transform.preScale else { return true }
+        guard supportedDTypes.contains(preScale.dtype) else { return false }
+        if preScale.ndim == 1 { return preScale.dim(0) == k }
+        guard let indices, preScale.ndim == 2, preScale.dim(0) > 0, preScale.dim(1) == k else {
+            return false
+        }
+        if let preIdx = transform.preScaleIndices {
+            return preIdx.dtype.isInteger && preIdx.shape == indices.shape
+        }
+        return true
+    }
+
     static func supportsDenseFC1Geometry(_ req: MoEReLU2FC1Request, k: Int) -> Bool {
         let w = req.weights
         let expectedPacked = (k * w.bits) / 32
@@ -244,7 +298,8 @@ private extension FusedMoEReLU2Kernel {
               w.scales.shape == [w.weight.dim(0), expectedGroups],
               w.biases.shape == [w.weight.dim(0), expectedGroups],
               supportedDTypes.contains(w.scales.dtype),
-              supportedDTypes.contains(w.biases.dtype)
+              supportedDTypes.contains(w.biases.dtype),
+              supportsPreTransform(req.transform, k: k, indices: nil)
         else { return false }
         return w.bias.map { $0.shape == [w.weight.dim(0)] && supportedDTypes.contains($0.dtype) } ?? true
     }
@@ -260,7 +315,8 @@ private extension FusedMoEReLU2Kernel {
               w.biases.shape == [w.weight.dim(0), w.weight.dim(1), expectedGroups],
               supportedDTypes.contains(w.scales.dtype),
               supportedDTypes.contains(w.biases.dtype),
-              BasaltMetalSubstrate.broadcastShape(Array(req.x.shape.dropLast(2)), indices.shape) != nil
+              BasaltMetalSubstrate.broadcastShape(Array(req.x.shape.dropLast(2)), indices.shape) != nil,
+              supportsPreTransform(req.transform, k: k, indices: indices)
         else { return false }
         return w.bias.map { $0.shape == [w.weight.dim(0), w.weight.dim(1)] && supportedDTypes.contains($0.dtype) } ?? true
     }
@@ -275,18 +331,33 @@ private extension FusedMoEReLU2Kernel {
               w.scales.shape == [w.weight.dim(0), w.weight.dim(1), expectedGroups],
               w.biases.shape == [w.weight.dim(0), w.weight.dim(1), expectedGroups],
               supportedDTypes.contains(w.scales.dtype),
-              supportedDTypes.contains(w.biases.dtype)
+              supportedDTypes.contains(w.biases.dtype),
+              supportsPreTransform(req.transform, k: k, indices: req.indices)
         else { return false }
-        if let preScale = req.transform.preScale {
-            let validPre = supportedDTypes.contains(preScale.dtype)
-                && ((preScale.ndim == 1 && preScale.dim(0) == k)
-                    || (preScale.ndim == 2 && preScale.dim(0) > 0 && preScale.dim(1) == k))
-            guard validPre else { return false }
-            if let preIdx = req.transform.preScaleIndices {
-                guard preIdx.dtype.isInteger, preIdx.shape == req.indices.shape else { return false }
-            }
-        }
         return w.bias.map { $0.shape == [w.weight.dim(0), w.weight.dim(1)] && supportedDTypes.contains($0.dtype) } ?? true
+    }
+}
+
+private extension FusedMoEReLU2Kernel {
+    static func fc1Template(
+        xDType: DType,
+        weights: MoEReLU2QuantWeights,
+        transform: MoEReLU2PreTransform,
+        biasDType: DType,
+        preScaleDType: DType,
+        isSwitch: Bool
+    ) -> [(String, any KernelTemplateArg)] {
+        let hasTransform = transform.hadamardBlock != 0 || transform.preScale != nil
+        return [
+            ("T", xDType), ("TS", weights.scales.dtype), ("TQB", weights.biases.dtype),
+            ("TB", biasDType), ("TP", preScaleDType),
+            ("BITS", weights.bits), ("G", weights.groupSize),
+            ("IS_SWITCH", isSwitch), ("HAS_BIAS", weights.bias != nil),
+            ("HAD_B", transform.hadamardBlock), ("HAS_PRE", transform.preScale != nil),
+            ("PER_EXPERT_PRE", transform.preScale?.ndim == 2),
+            ("HAS_TRANSFORM", hasTransform),
+            ("TG_X_SIZE", hasTransform ? maxFC1TransformK : 1),
+        ]
     }
 
     static func dispatchDenseFC1(_ req: MoEReLU2FC1Request) -> MLXArray {
@@ -297,16 +368,19 @@ private extension FusedMoEReLU2Kernel {
         let rows = x.size / k
         let outShape = Array(x.shape.dropLast()) + [nOut]
         let dummyIdx = MLXArray.zeros([rows], dtype: .int64)
-        let dummyBias = MLXArray.zeros([1], dtype: x.dtype)
-        let biasArr = w.bias ?? dummyBias
+        let preScale = req.transform.preScale ?? MLXArray.zeros([1], dtype: x.dtype)
+        let biasArr = w.bias ?? MLXArray.zeros([1], dtype: x.dtype)
         let nGroups = (nOut + 15) / 16
+        let template = fc1Template(
+            xDType: x.dtype, weights: w, transform: req.transform,
+            biasDType: biasArr.dtype, preScaleDType: preScale.dtype, isSwitch: false
+        )
         let out = fc1Kernel(
-            [x.reshaped(rows, k), dummyIdx, w.weight.reshaped(1, nOut, w.weight.dim(1)),
-             w.scales.reshaped(1, nOut, w.scales.dim(1)), w.biases.reshaped(1, nOut, w.biases.dim(1)), biasArr],
-            template: [
-                ("T", x.dtype), ("TS", w.scales.dtype), ("TQB", w.biases.dtype), ("TB", biasArr.dtype),
-                ("BITS", w.bits), ("G", w.groupSize), ("IS_SWITCH", false), ("HAS_BIAS", w.bias != nil),
-            ],
+            [x.reshaped(rows, k), dummyIdx, dummyIdx, preScale,
+             w.weight.reshaped(1, nOut, w.weight.dim(1)),
+             w.scales.reshaped(1, nOut, w.scales.dim(1)),
+             w.biases.reshaped(1, nOut, w.biases.dim(1)), biasArr],
+            template: template,
             grid: (32, nGroups * 4, rows),
             threadGroup: (32, 4, 1),
             outputShapes: [[rows, nOut]],
@@ -329,14 +403,20 @@ private extension FusedMoEReLU2Kernel {
         let idxB = indices.shape == batchShape ? indices : broadcast(indices, to: batchShape)
         let idxFlat = (rows == 1 ? idxB : broadcast(idxB.expandedDimensions(axis: -1), to: batchShape + [rows]))
             .asType(.int64).reshaped(flatTasks)
+        let preIdxRaw = req.transform.preScaleIndices ?? indices
+        let preIdxB = preIdxRaw.shape == batchShape ? preIdxRaw : broadcast(preIdxRaw, to: batchShape)
+        let preIdxFlat = (rows == 1 ? preIdxB : broadcast(preIdxB.expandedDimensions(axis: -1), to: batchShape + [rows]))
+            .asType(.int64).reshaped(flatTasks)
+        let preScale = req.transform.preScale ?? MLXArray.zeros([1], dtype: x.dtype)
         let biasArr = w.bias ?? MLXArray.zeros([1], dtype: x.dtype)
         let nGroups = (nOut + 15) / 16
+        let template = fc1Template(
+            xDType: x.dtype, weights: w, transform: req.transform,
+            biasDType: biasArr.dtype, preScaleDType: preScale.dtype, isSwitch: true
+        )
         let out = fc1Kernel(
-            [xFlat, idxFlat, w.weight, w.scales, w.biases, biasArr],
-            template: [
-                ("T", x.dtype), ("TS", w.scales.dtype), ("TQB", w.biases.dtype), ("TB", biasArr.dtype),
-                ("BITS", w.bits), ("G", w.groupSize), ("IS_SWITCH", true), ("HAS_BIAS", w.bias != nil),
-            ],
+            [xFlat, idxFlat, preIdxFlat, preScale, w.weight, w.scales, w.biases, biasArr],
+            template: template,
             grid: (32, nGroups * 4, flatTasks),
             threadGroup: (32, 4, 1),
             outputShapes: [[flatTasks, nOut]],
