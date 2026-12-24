@@ -231,6 +231,18 @@ extension ServeCommand {
         launch: ServerLaunch,
         serverSessionID: String = UUID().uuidString
     ) -> Wave21Services {
+        makeWave21Bundle(
+            orchestrator: orchestrator,
+            launch: launch,
+            serverSessionID: serverSessionID
+        ).services
+    }
+
+    static func makeWave21Bundle(
+        orchestrator: any ModelOrchestrating,
+        launch: ServerLaunch,
+        serverSessionID: String = UUID().uuidString
+    ) -> (services: Wave21Services, observability: LiveProObservabilityHost, labs: LiveLabsCampaignHost) {
         let masterDigest = RESTServer.canonicalMasterDigest(for: launch.config.apiKey)
         let principalRegistry = RESTServer.makeMasterPrincipalRegistry(
             apiKey: launch.config.apiKey,
@@ -248,7 +260,12 @@ extension ServeCommand {
         let labs = LiveLabsCampaignHost(
             orchestrator: orchestrator,
             masterPrincipalID: masterDigest,
-            modelArenaEvaluator: LiveLabsModelArenaEvaluator.make(orchestrator: orchestrator)
+            modelArenaEvaluator: LiveLabsModelArenaEvaluator.make(orchestrator: orchestrator),
+            bridge: LiveLabsCampaignHost.BridgeConfig(
+                routingFeedProvider: { await observability.latestRoutingFeed(sessionID: serverSessionID) },
+                compressionHostAvailable: true,
+                surgeonHostAvailable: launch.researchTools
+            )
         )
         var services = Wave21Services(
             proObservabilityHost: observability,
@@ -262,6 +279,6 @@ extension ServeCommand {
             services.postizClient = PostizClientActor(configuration: config)
         }
         services.proPrincipalRegistry = principalRegistry
-        return services
+        return (services, observability, labs)
     }
 }
