@@ -270,36 +270,13 @@ private enum LabsLocalArenaEngine {
         candidateSide: LabsBoardSide
     ) -> LabsArenaPositionOutcome {
         let status = session.current.status
-        switch status.outcome {
-        case .firstWon:
-            return LabsArenaPositionOutcome(
-                positionID: positionID,
-                result: candidateSide == .first ? .win : .loss,
-                reason: status.terminalReason,
-                plies: session.current.ply
-            )
-        case .secondWon:
-            return LabsArenaPositionOutcome(
-                positionID: positionID,
-                result: candidateSide == .second ? .win : .loss,
-                reason: status.terminalReason,
-                plies: session.current.ply
-            )
-        case .draw, .stalemate:
-            return LabsArenaPositionOutcome(
-                positionID: positionID,
-                result: .draw,
-                reason: status.terminalReason,
-                plies: session.current.ply
-            )
-        case .ongoing:
-            return LabsArenaPositionOutcome(
-                positionID: positionID,
-                result: .unresolved,
-                reason: "ply_limit",
-                plies: session.current.ply
-            )
+        let (result, reason): (LabsArenaGameResult, String?) = switch status.outcome {
+        case .firstWon: (candidateSide == .first ? .win : .loss, status.terminalReason)
+        case .secondWon: (candidateSide == .second ? .win : .loss, status.terminalReason)
+        case .draw, .stalemate: (.draw, status.terminalReason)
+        case .ongoing: (.unresolved, "ply_limit")
         }
+        return LabsArenaPositionOutcome(positionID: positionID, result: result, reason: reason, plies: session.current.ply)
     }
 
     private static func stableHash(_ value: String) -> UInt64 {
@@ -332,13 +309,24 @@ actor LiveLabsCampaignHost: LabsCampaignHost {
 
     private let orchestrator: any ModelOrchestrating
     private let masterPrincipalID: String?
-    private let clockMs: @Sendable () -> Int64
-    private let arenaNow: @Sendable () -> ContinuousClock.Instant
     private let modelArenaEvaluator: ArenaModelEvaluator?
-    private let identityOverride: (@Sendable () async -> ModelObservationIdentity)?
+    private let bridge: BridgeConfig
     private var lastObservedIdentity: ModelObservationIdentity?
     private var modelGeneration: UInt64 = 0
     private var receiptLedger = LabsServerReceiptLedger()
+
+    init(
+        orchestrator: any ModelOrchestrating,
+        masterPrincipalID: String? = nil,
+        modelArenaEvaluator: ArenaModelEvaluator? = nil,
+        bridge: BridgeConfig
+    ) {
+        self.orchestrator = orchestrator
+        let trimmedPrincipal = masterPrincipalID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.masterPrincipalID = (trimmedPrincipal?.isEmpty == false) ? trimmedPrincipal : nil
+        self.modelArenaEvaluator = modelArenaEvaluator
+        self.bridge = bridge
+    }
 
     init(
         orchestrator: any ModelOrchestrating,
@@ -348,27 +336,23 @@ actor LiveLabsCampaignHost: LabsCampaignHost {
         modelArenaEvaluator: ArenaModelEvaluator? = nil,
         identityOverride: (@Sendable () async -> ModelObservationIdentity)? = nil
     ) {
-        self.orchestrator = orchestrator
-        let trimmedPrincipal = masterPrincipalID?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.masterPrincipalID = (trimmedPrincipal?.isEmpty == false) ? trimmedPrincipal : nil
-        self.clockMs = clockMs
-        self.arenaNow = arenaNow
-        self.modelArenaEvaluator = modelArenaEvaluator
-        self.identityOverride = identityOverride
+        self.init(
+            orchestrator: orchestrator,
+            masterPrincipalID: masterPrincipalID,
+            modelArenaEvaluator: modelArenaEvaluator,
+            bridge: BridgeConfig(clockMs: clockMs, arenaNow: arenaNow, identityOverride: identityOverride)
+        )
     }
 
     func trackAvailability(principalID: String) async -> [LabsCampaignTrackAvailability] {
         _ = principalID
         let loaded = await readCoherentModelState().loaded
+        let unavailable = loaded ? "model_track_host_not_wired" : "model_not_loaded"
         return LabsCampaignTrackID.allCases.map { trackID in
-            if trackID == .grandmastersForge {
-                return LabsCampaignTrackAvailability(trackID: trackID, available: true)
-            }
-            return LabsCampaignTrackAvailability(
-                trackID: trackID,
-                available: false,
-                unavailableReason: loaded ? "model_track_host_not_wired" : "model_not_loaded"
-            )
+            let wired = trackID == .grandmastersForge
+                || (loaded && trackID == .compressionAlchemy && bridge.compressionHostAvailable)
+                || (loaded && trackID == .surgeonAndShield && bridge.surgeonHostAvailable)
+            return LabsCampaignTrackAvailability(trackID: trackID, available: wired, unavailableReason: wired ? nil : unavailable)
         }
     }
 
@@ -398,7 +382,7 @@ actor LiveLabsCampaignHost: LabsCampaignHost {
         if let reason = LabsLocalArenaEngine.validate(request: request, principalID: principalID) {
             throw .invalidRequest(reason)
         }
-        let budget = LabsLocalArenaEngine.ArenaBudget(moveTimeMs: request.limits.moveTimeMs, maxPlies: request.limits.maxPlies, positionCount: request.positionIDs.count, now: arenaNow)
+        let budget = LabsLocalArenaEngine.ArenaBudget(moveTimeMs: request.limits.moveTimeMs, maxPlies: request.limits.maxPlies, positionCount: request.positionIDs.count, now: bridge.arenaNow)
         let runID = "arena-\(UUID().uuidString.lowercased())"
         if LabsLocalArenaEngine.isHeuristicPair(candidate: request.candidateModelID, baseline: request.baselineModelID) {
             try budget.check()
@@ -407,35 +391,24 @@ actor LiveLabsCampaignHost: LabsCampaignHost {
             return scoreboard
         }
         guard let evaluator = modelArenaEvaluator else { throw .hostUnavailable("model_arena_not_wired") }
+        guard resolvedOwnerPrincipal(principalID) != nil else { throw .receiptRejected(.mismatched) }
         guard let preModel = await readStrictCoherentModelState() else { throw .receiptRejected(.stale) }
         guard preModel.loaded else { throw .hostUnavailable("model_not_loaded") }
-        guard request.candidateModelID.trimmingCharacters(in: .whitespacesAndNewlines) == preModel.modelID else {
-            throw .receiptRejected(.mismatched)
-        }
+        guard request.candidateModelID.trimmingCharacters(in: .whitespacesAndNewlines) == preModel.modelID else { throw .receiptRejected(.mismatched) }
         try budget.check()
         let scoreboard = try await evaluateModelArena(evaluator: evaluator, request: request, principalID: principalID, runID: runID, seriesDeadline: budget.seriesDeadline)
         try budget.check()
         guard let postModel = await readStrictCoherentModelState(),
-              postModel.loaded, postModel.modelID == preModel.modelID, postModel.generation == preModel.generation else {
-            throw .receiptRejected(.stale)
-        }
+              postModel.loaded, postModel.modelID == preModel.modelID, postModel.generation == preModel.generation else { throw .receiptRejected(.stale) }
         try budget.check()
         recordArenaReceipt(scoreboard: scoreboard, principalID: principalID, model: postModel)
         return scoreboard
     }
-
-    func verifyTerminalReceipt(
-        request: LabsStepRecordRequest,
-        principalID: String,
-        modelID: String
-    ) async throws(LabsCampaignError) -> LabsVerifiedServerEvidence {
+    func verifyTerminalReceipt(request: LabsStepRecordRequest, principalID: String, modelID: String) async throws(LabsCampaignError) -> LabsVerifiedServerEvidence {
         guard let model = await readStrictCoherentModelState() else { throw .receiptRejected(.stale) }
         guard modelID == model.modelID else { throw .receiptRejected(.mismatched) }
         guard let spec = LabsCampaignTrackCatalog.step(id: request.stepID),
-              spec.trackID == request.campaignID,
-              spec.requiredReceiptKind == request.receiptKind else {
-            throw .receiptRejected(.mismatched)
-        }
+              spec.trackID == request.campaignID, spec.requiredReceiptKind == request.receiptKind else { throw .receiptRejected(.mismatched) }
         return try receiptLedger.verify(request: request, spec: spec, principalID: principalID, modelID: model.modelID, modelGeneration: model.generation)
     }
 
@@ -447,7 +420,8 @@ actor LiveLabsCampaignHost: LabsCampaignHost {
         qualityMetricScore: Double? = nil,
         principalID: String? = nil
     ) async -> Bool {
-        guard let owner = resolvedOwnerPrincipal(principalID), let model = await readStrictCoherentModelState() else { return false }
+        guard phase.isTerminal, let owner = resolvedOwnerPrincipal(principalID),
+              let model = await readStrictCoherentModelState(), model.loaded else { return false }
         return receiptLedger.recordTrainingJob(id: jobID, binding: makeBinding(owner: owner, model: model), phase: phase, artifactSHA256: artifactSHA256, qualityMetricScore: qualityMetricScore)
     }
 
@@ -459,17 +433,62 @@ actor LiveLabsCampaignHost: LabsCampaignHost {
         qualityMetricScore: Double? = nil,
         principalID: String? = nil
     ) async -> Bool {
-        guard let owner = resolvedOwnerPrincipal(principalID), let model = await readStrictCoherentModelState() else { return false }
+        guard phase.isTerminal, let owner = resolvedOwnerPrincipal(principalID),
+              let model = await readStrictCoherentModelState(), model.loaded else { return false }
         return receiptLedger.recordDiagnostic(id: evidenceID, kind: kind, binding: makeBinding(owner: owner, model: model), phase: phase, qualityMetricScore: qualityMetricScore)
     }
 
+    @discardableResult
+    func recordCompletedTrainingJob(_ completion: TrainingJobCompletion) async -> Bool {
+        let sha = completion.artifactSHA256.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard completion.phase.isTerminal, (completion.phase != .succeeded || !sha.isEmpty),
+              let scope = await matchesActiveScope(principalID: completion.principalID, modelID: completion.expectedModelID, generation: completion.expectedModelGeneration) else { return false }
+        return receiptLedger.recordTrainingJob(id: completion.jobID, binding: makeBinding(owner: scope.owner, model: scope.model), phase: completion.phase, artifactSHA256: sha, qualityMetricScore: completion.qualityMetricScore)
+    }
+
+    @discardableResult
+    func recordCompletedDiagnostic(_ completion: DiagnosticCompletion) async -> Bool {
+        guard completion.phase.isTerminal,
+              let scope = await matchesActiveScope(principalID: completion.principalID, modelID: completion.expectedModelID, generation: completion.expectedModelGeneration) else { return false }
+        return receiptLedger.recordDiagnostic(id: completion.evidenceID, kind: completion.kind, binding: makeBinding(owner: scope.owner, model: scope.model), phase: completion.phase, qualityMetricScore: completion.qualityMetricScore)
+    }
+
     func latestRoutingFeed(principalID: String) async -> TokenRoutingRibbonFeed? {
-        _ = principalID
-        return nil
+        guard let owner = resolvedOwnerPrincipal(principalID), let provider = bridge.routingFeedProvider,
+              let pre = await readStrictCoherentModelState(), let feed = await provider(),
+              let post = await readStrictCoherentModelState(),
+              post.modelID == pre.modelID, post.generation == pre.generation,
+              feed.principalID == owner, !feed.sessionID.isEmpty,
+              feed.modelID == post.modelID, feed.modelGeneration == post.generation else { return nil }
+        return feed
     }
 }
 
 extension LiveLabsCampaignHost {
+    struct BridgeConfig: Sendable {
+        var clockMs: @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000.0) }
+        var arenaNow: @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
+        var identityOverride: (@Sendable () async -> ModelObservationIdentity)? = nil
+        var modelStateProvider: (@Sendable () async -> (modelID: String, generation: UInt64, loaded: Bool)?)? = nil
+        var routingFeedProvider: (@Sendable () async -> TokenRoutingRibbonFeed?)? = nil
+        var compressionHostAvailable = false
+        var surgeonHostAvailable = false
+    }
+    struct TrainingJobCompletion: Sendable, Equatable {
+        let jobID, artifactSHA256, expectedModelID: String
+        let expectedModelGeneration: UInt64
+        let phase: LabsJobPhase
+        var qualityMetricScore: Double? = nil
+        var principalID: String? = nil
+    }
+    struct DiagnosticCompletion: Sendable, Equatable {
+        let evidenceID, expectedModelID: String
+        let kind: LabsReceiptKind
+        let expectedModelGeneration: UInt64
+        let phase: LabsJobPhase
+        var qualityMetricScore: Double? = nil
+        var principalID: String? = nil
+    }
     private struct CoherentModelState {
         let modelID: String
         let generation: UInt64
@@ -518,12 +537,18 @@ extension LiveLabsCampaignHost {
         return candidate.trimmingCharacters(in: .whitespacesAndNewlines) == master ? master : nil
     }
 
+    private func matchesActiveScope(principalID: String?, modelID: String, generation: UInt64) async -> (owner: String, model: CoherentModelState)? {
+        guard let owner = resolvedOwnerPrincipal(principalID), let model = await readStrictCoherentModelState(),
+              model.loaded, model.modelID == modelID, model.generation == generation else { return nil }
+        return (owner, model)
+    }
+
     private func makeBinding(owner: String?, model: CoherentModelState) -> LabsReceiptBinding {
         LabsReceiptBinding(
             ownerPrincipalID: owner,
             modelID: model.modelID,
             modelGeneration: model.generation,
-            verifiedAtMs: clockMs()
+            verifiedAtMs: bridge.clockMs()
         )
     }
 
@@ -533,7 +558,7 @@ extension LiveLabsCampaignHost {
     }
 
     private func captureModelIdentity() async -> ModelObservationIdentity {
-        if let identityOverride { return await identityOverride() }
+        if let identityOverride = bridge.identityOverride { return await identityOverride() }
         return ModelObservationIdentity(
             modelID: await orchestrator.currentModelId, modelPath: await orchestrator.modelPath,
             modelEpoch: await orchestrator.modelEpoch, modelInfo: await orchestrator.modelInfo,
@@ -543,6 +568,10 @@ extension LiveLabsCampaignHost {
     }
 
     private func readStrictCoherentModelState() async -> CoherentModelState? {
+        if let provider = bridge.modelStateProvider {
+            guard let state = await provider() else { return nil }
+            return CoherentModelState(modelID: state.modelID, generation: state.generation, loaded: state.loaded)
+        }
         for _ in 0 ..< 3 {
             let before = await captureModelIdentity()
             let after = await captureModelIdentity()

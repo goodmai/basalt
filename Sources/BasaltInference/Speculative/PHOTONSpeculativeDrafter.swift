@@ -326,7 +326,7 @@ extension PHOTONSpeculativeDrafter {
 }
 
 extension PHOTONSpeculativeDrafter {
-    private func prefillDrafter(promptTokens: [Int], caches: [PHOTONLevelCache], mode: PHOTONDecodingMode) throws(BasaltError) {
+    package func prefillDrafter(promptTokens: [Int], caches: [PHOTONLevelCache], mode: PHOTONDecodingMode) throws(BasaltError) {
         if mode == .recGen {
             let input = LMInput(tokens: MLXArray(promptTokens.map(Int32.init)))
             var state = LMOutput.State()
@@ -342,7 +342,7 @@ extension PHOTONSpeculativeDrafter {
             return
         }
         let tensor = MLXArray(promptTokens.map(Int32.init)).reshaped(1, promptTokens.count)
-        if caches.first?.offset == 0, promptTokens.count > drafter.compressionRatio {
+        if drafter.supportsVectorizedHierGenPrefill(firstOffset: caches.first?.offset ?? -1, totalTokens: promptTokens.count, mode: .hierGen) {
             do {
                 _ = try drafter.prefillVectorizedHierGen(
                     text: LMInput.Text(tokens: tensor), total: promptTokens.count,
@@ -416,31 +416,24 @@ extension PHOTONSpeculativeDrafter {
         acceptedTokenIfFull: Int?,
         mode: PHOTONDecodingMode
     ) throws(BasaltError) {
-        let currentOffset = caches.first?.offset ?? 0
+        guard caches.count == drafter.configuration.levels, !caches.isEmpty, let currentOffset = caches.first?.offset, caches.allSatisfy({ $0.offset == currentOffset }) else {
+            throw .inferenceError("PHOTON drafter rollback invalid live caches: count=\(caches.count) offsets=\(caches.map(\.offset))")
+        }
         if targetOffset == currentOffset { return }
         if targetOffset == currentOffset + 1, let extra = acceptedTokenIfFull {
             _ = drafter.forwardSingleStepHidden(token: extra, caches: caches, mode: mode)
+            guard caches.allSatisfy({ $0.offset == targetOffset }) else { throw .inferenceError("PHOTON drafter rollback +1 mismatch: \(caches.map(\.offset))") }
             return
         }
-        guard targetOffset < currentOffset else {
-            throw .inferenceError("PHOTON drafter rollback cannot advance from \(currentOffset) to \(targetOffset)")
-        }
+        guard targetOffset < currentOffset else { throw .inferenceError("PHOTON drafter rollback cannot advance from \(currentOffset) to \(targetOffset)") }
         if caches.trim(toTokenOffset: targetOffset) { return }
         if let snapshot = snapshots[targetOffset] {
-            caches.restore(from: snapshot)
-            return
+            guard caches.restore(from: snapshot) else { throw .inferenceError("PHOTON drafter rollback failed: snapshot \(targetOffset) rejected") }
+        } else if let candidate = snapshots.keys.filter({ $0 > targetOffset }).sorted().first(where: { snapshots[$0]?.canTrimExact(toTokenOffset: targetOffset) == true }),
+                  let snapshot = snapshots[candidate] {
+            guard caches.restore(from: snapshot), caches.trim(toTokenOffset: targetOffset) else { throw .inferenceError("PHOTON drafter rollback failed: candidate \(candidate) -> \(targetOffset)") }
         }
-        if let candidate = snapshots.keys.filter({ $0 > targetOffset }).sorted()
-            .first(where: { snapshots[$0]?.canTrimExact(toTokenOffset: targetOffset) == true }),
-           let snapshot = snapshots[candidate]
-        {
-            caches.restore(from: snapshot)
-            _ = caches.trim(toTokenOffset: targetOffset)
-        }
-        let actualOffset = caches.first?.offset ?? 0
-        guard actualOffset == targetOffset else {
-            throw .inferenceError("PHOTON drafter rollback failed: offset \(actualOffset) != expected \(targetOffset)")
-        }
+        guard caches.allSatisfy({ $0.offset == targetOffset }) else { throw .inferenceError("PHOTON drafter rollback failed: \(caches.map(\.offset)) != \(targetOffset)") }
     }
 }
 

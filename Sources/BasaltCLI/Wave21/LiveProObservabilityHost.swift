@@ -54,20 +54,10 @@ actor LiveProObservabilityHost: ProObservabilityHost {
             activeOverlays: live.activeOverlays
         )
         let counters = Self.buildCounters(telemetry: coherent.telemetry, modelLoaded: live.modelLoaded)
-        let ribbon = TokenRoutingRibbonFeed(
-            principalID: masterPrincipalID,
-            header: RibbonFeedHeader(
-                sessionID: sessionID,
-                intervalID: intervalID,
-                modelID: live.modelID,
-                modelGeneration: live.modelGeneration,
-                intervalMs: intervalMs
-            ),
-            availability: RibbonFeedAvailability(
-                available: false,
-                unavailableReason: "routing_trace_not_active"
-            ),
-            samples: []
+        let ribbon = LiveRoutingFeedBuilder.build(
+            identity: identity,
+            live: live,
+            telemetry: coherent.telemetry
         )
         let capabilities = ProObservabilityCapabilities(
             redactedCLIMirror: "basalt xray inspect --model <redacted>",
@@ -83,23 +73,55 @@ actor LiveProObservabilityHost: ProObservabilityHost {
         )
     }
 
+    func latestRoutingFeed(sessionID: String) async -> TokenRoutingRibbonFeed? {
+        guard let coherent = try? await readCoherentModelState() else { return nil }
+        let now = clockMs()
+        let intervalID = UInt64(max(0, now / Int64(intervalMs)))
+        let identity = ProObservabilityIdentity(
+            principalID: masterPrincipalID,
+            sessionID: sessionID,
+            intervalID: intervalID,
+            intervalMs: intervalMs,
+            timestampMs: now
+        )
+        return LiveRoutingFeedBuilder.build(
+            identity: identity,
+            live: coherent.live,
+            telemetry: coherent.telemetry
+        )
+    }
+
+    func authoritativeModelState() async -> (modelID: String, generation: UInt64, loaded: Bool)? {
+        guard let coherent = try? await readCoherentModelState() else { return nil }
+        return (coherent.live.modelID, coherent.live.modelGeneration, coherent.live.modelLoaded)
+    }
+
     func subscribe(sessionID: String) async throws(ProSurgeryError) -> ProObservabilitySubscription {
-        let initial = try await snapshot(sessionID: sessionID)
         let observerID = UUID()
         let (stream, continuation) = AsyncStream<ProObservabilityStreamEvent>.makeStream(
             bufferingPolicy: .bufferingNewest(8)
         )
-        continuation.yield(.snapshot(initial))
         let registry = principalRegistry
         let principalID = masterPrincipalID
+        let initialRevocationSub: (id: UUID, stream: AsyncStream<Void>)? = if let registry {
+            await registry.subscribeRevocation(principalID: principalID)
+        } else {
+            nil
+        }
+        let initial = try await initialSnapshotOrUnsubscribe(
+            sessionID: sessionID,
+            registry: registry,
+            principalID: principalID,
+            revocationSub: initialRevocationSub
+        )
+        continuation.yield(.snapshot(initial))
         let delayMs = intervalMs
         let waiter = pollWait
         let streamTask = Task {
             defer { continuation.finish() }
             await withTaskGroup(of: Void.self) { group in
-                if let reg = registry {
+                if let reg = registry, let sub = initialRevocationSub {
                     group.addTask {
-                        let sub = await reg.subscribeRevocation(principalID: principalID)
                         defer {
                             await withTaskCancellationShield {
                                 await reg.unsubscribeRevocation(principalID: principalID, id: sub.id)
@@ -166,7 +188,130 @@ actor LiveProObservabilityHost: ProObservabilityHost {
     }
 }
 
+private enum LiveRoutingFeedBuilder {
+    private static let inactiveReason = "routing_trace_not_active"
+
+    static func build(
+        identity: ProObservabilityIdentity,
+        live: ProObservabilityEngineState,
+        telemetry: ServerTelemetrySnapshot
+    ) -> TokenRoutingRibbonFeed {
+        let header = RibbonFeedHeader(
+            sessionID: identity.sessionID,
+            intervalID: identity.intervalID,
+            modelID: live.modelID,
+            modelGeneration: live.modelGeneration,
+            intervalMs: identity.intervalMs
+        )
+        guard live.modelLoaded, let experts = telemetry.experts else {
+            return .unavailable(header: header, reason: inactiveReason, principalID: identity.principalID)
+        }
+        let scope = RoutingSampleScope(
+            sessionID: identity.sessionID,
+            intervalID: identity.intervalID,
+            modelGeneration: live.modelGeneration,
+            timestampMs: identity.timestampMs
+        )
+        let sampled = traceSamples(from: experts.tokenTraces, scope: scope)
+            ?? layerSamples(from: experts.layers, scope: scope)
+        guard !sampled.samples.isEmpty else {
+            return .unavailable(header: header, reason: inactiveReason, principalID: identity.principalID)
+        }
+        return boundedFeed(
+            principalID: identity.principalID,
+            header: header,
+            samples: sampled.samples,
+            dropped: sampled.dropped
+        )
+    }
+
+    private static func traceSamples(
+        from traces: [TokenExpertRoutingTrace]?,
+        scope: RoutingSampleScope
+    ) -> (samples: [RedactedRoutingSample], dropped: Int)? {
+        guard let traces, !traces.isEmpty else { return nil }
+        let valid = traces.filter { $0.primaryExpert >= 0 }
+        guard !valid.isEmpty else { return nil }
+        let cap = TokenRoutingRibbonFeed.maxSamples
+        let dropped = max(0, valid.count - cap)
+        let kept = valid.suffix(cap).map { trace -> RedactedRoutingSample in
+            let finiteAffinities = Array(trace.affinities.filter(\.isFinite).prefix(TokenRoutingRibbonFeed.maxExpertsPerSample))
+            return RedactedRoutingSample(
+                scope: scope,
+                location: RoutingSampleLocation(step: trace.tokenIndex, layer: trace.layer),
+                activeExpertIDs: [trace.primaryExpert],
+                expertLoadBuckets: finiteAffinities.isEmpty ? nil : finiteAffinities,
+                counterAvailability: ["expert_routing": true]
+            )
+        }
+        return (kept, dropped)
+    }
+
+    private static func layerSamples(
+        from layers: [ExpertLayerRouting],
+        scope: RoutingSampleScope
+    ) -> (samples: [RedactedRoutingSample], dropped: Int) {
+        var out: [RedactedRoutingSample] = []
+        for layer in layers.sorted(by: { $0.layer < $1.layer }) where layer.routed > 0 {
+            let top = layer.top.filter { $0.count > 0 && $0.expert >= 0 }.prefix(TokenRoutingRibbonFeed.maxExpertsPerSample)
+            guard !top.isEmpty else { continue }
+            let denom = Double(layer.routed)
+            out.append(RedactedRoutingSample(
+                scope: scope,
+                location: RoutingSampleLocation(step: 0, layer: layer.layer),
+                activeExpertIDs: top.map(\.expert),
+                expertLoadBuckets: top.map { Double($0.count) / denom },
+                counterAvailability: ["expert_routing": true, "aggregate_layer_counts": true]
+            ))
+        }
+        let cap = TokenRoutingRibbonFeed.maxSamples
+        return (Array(out.suffix(cap)), max(0, out.count - cap))
+    }
+
+    private static func boundedFeed(
+        principalID: String,
+        header: RibbonFeedHeader,
+        samples: [RedactedRoutingSample],
+        dropped: Int
+    ) -> TokenRoutingRibbonFeed {
+        var kept = samples
+        var totalDropped = max(0, dropped)
+        while !kept.isEmpty {
+            let feed = TokenRoutingRibbonFeed(
+                principalID: principalID,
+                header: header,
+                availability: RibbonFeedAvailability(available: true, droppedOverflowCount: totalDropped),
+                samples: kept
+            )
+            if TokenRoutingRibbonReducer.encodedByteCount(of: feed) <= TokenRoutingRibbonFeed.maxSerializedBytes {
+                return feed
+            }
+            kept.removeFirst()
+            totalDropped += 1
+        }
+        return .unavailable(header: header, reason: inactiveReason, principalID: principalID)
+    }
+}
+
 extension LiveProObservabilityHost {
+    func initialSnapshotOrUnsubscribe(
+        sessionID: String,
+        registry: ProPrincipalRegistry?,
+        principalID: String,
+        revocationSub: (id: UUID, stream: AsyncStream<Void>)?
+    ) async throws(ProSurgeryError) -> ProObservabilitySnapshot {
+        do {
+            return try await snapshot(sessionID: sessionID)
+        } catch {
+            if let reg = registry, let sub = revocationSub {
+                await withTaskCancellationShield {
+                    await reg.unsubscribeRevocation(principalID: principalID, id: sub.id)
+                }
+            }
+            throw error
+        }
+    }
+
     static func sanitizeDisplayModelID(modelID: String, modelPath: String) -> String {
         let trimmedID = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedID.isEmpty {
@@ -212,7 +357,9 @@ extension LiveProObservabilityHost {
             if before.modelGeneration == after.modelGeneration
                 && before.modelID == after.modelID
                 && before.modelLoaded == after.modelLoaded
-                && before.baseWeightRevision == after.baseWeightRevision {
+                && before.baseWeightRevision == after.baseWeightRevision
+                && before.currentOverlayID == after.currentOverlayID
+                && before.activeOverlays == after.activeOverlays {
                 return (after, telemetry)
             }
             lastBefore = before.modelGeneration

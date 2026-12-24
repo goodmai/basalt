@@ -171,6 +171,7 @@ public struct PHOTONConfiguration: Codable, Sendable, Equatable, Hashable {
     public var recursiveLossAlpha: Float
     public var qkNorm: Bool
     public var engramSpec: PHOTONEngramSpec?
+    public var loopedConfig: PHOTONLoopedSpec?
     public var gemma4: PHOTONGemma4Options
 
     enum CodingKeys: String, CodingKey {
@@ -204,6 +205,8 @@ public struct PHOTONConfiguration: Codable, Sendable, Equatable, Hashable {
         case useQKNorm = "use_qk_norm"
         case engramSpec = "engram_spec"
         case engram
+        case loopedConfig = "looped_config"
+        case loopedTrunk = "looped_trunk"
     }
 
     public init(
@@ -237,6 +240,7 @@ public struct PHOTONConfiguration: Codable, Sendable, Equatable, Hashable {
         self.recursiveLossAlpha = recursiveLossAlpha
         self.qkNorm = false
         self.engramSpec = nil
+        self.loopedConfig = nil
         self.gemma4 = PHOTONGemma4Options()
     }
 }
@@ -292,6 +296,19 @@ extension PHOTONConfiguration {
             ?? false
         engramSpec = try c.decodeIfPresent(PHOTONEngramSpec.self, forKey: .engramSpec)
             ?? c.decodeIfPresent(PHOTONEngramSpec.self, forKey: .engram)
+        loopedConfig = try Self.decodeLoopedConfig(from: c)
+    }
+
+    private static func decodeLoopedConfig(
+        from c: KeyedDecodingContainer<CodingKeys>
+    ) throws -> PHOTONLoopedSpec? {
+        if let primary = try c.decodeIfPresent(LoopedConfigPayload.self, forKey: .loopedConfig) {
+            return primary.spec
+        }
+        if let fallback = try c.decodeIfPresent(LoopedConfigPayload.self, forKey: .loopedTrunk) {
+            return fallback.spec
+        }
+        return nil
     }
 
     private static func firstInt(
@@ -338,6 +355,24 @@ extension PHOTONConfiguration {
         try c.encode(recursiveLossAlpha, forKey: .recursiveLossAlpha)
         try c.encode(qkNorm, forKey: .qkNorm)
         try c.encodeIfPresent(engramSpec, forKey: .engramSpec)
+        try c.encodeIfPresent(loopedConfig, forKey: .loopedConfig)
+    }
+}
+
+private struct LoopedConfigPayload: Decodable {
+    let spec: PHOTONLoopedSpec
+
+    enum CodingKeys: String, CodingKey {
+        case loopSpec = "loop_spec"
+    }
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if c.contains(.loopSpec) {
+            spec = try c.decode(PHOTONLoopedSpec.self, forKey: .loopSpec)
+        } else {
+            spec = try PHOTONLoopedSpec(from: decoder)
+        }
     }
 }
 
@@ -382,6 +417,7 @@ extension PHOTONConfiguration {
         try validateMoESpecs()
         try gemma4.validate(levels: levels, modelType: modelType)
         try engramSpec?.validate(path: modelType)
+        _ = try loopedConfig?.validated(path: modelType, hiddenDim: hiddenDim)
         return self
     }
 

@@ -455,18 +455,14 @@ extension MLXInferenceEngine {
                 settle(model)
                 return ext
             }
-            weights.unload(from: model)
-            settle(model)
-            return weights
+            return FastServedLoRAContainer.finalizeUniformServed(weights, on: model)
         }
         if custom is WSCResidualAdapterContainer, !allowExperimentalWSC {
             throw refused("wsc_residual is experimental; start the server with --experimental-wsc-adapter to use it")
         }
         if let uniform = custom as? LoRAContainer {
             _ = try attachContainer(uniform, to: model, refused)
-            uniform.unload(from: model)
-            settle(model)
-            return uniform
+            return FastServedLoRAContainer.finalizeUniformServed(uniform, on: model)
         }
         do {
             try model.load(adapter: custom)

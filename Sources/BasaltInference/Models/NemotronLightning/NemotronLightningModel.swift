@@ -37,7 +37,10 @@ package final class NemotronReLU2SwitchMLP: Module {
             (expanded, idx, invOrder) = gatherSort(x: expanded, indices: indices)
         }
         let activated: MLXArray
-        if !training, allowFusedKernels, !sorted, let fused = Self.fusedFC1ReLU2(fc1, x: expanded, indices: idx) {
+        if !training, allowFusedKernels, !sorted,
+           let extracted = Self.extractAffineSwitch(fc1),
+           let fused = Self.dispatchFusedFC1ReLU2(extracted, x: expanded, indices: idx)
+        {
             activated = fused
         } else {
             let h1 = fc1(expanded, idx, sortedIndices: sorted)
@@ -68,11 +71,21 @@ package final class NemotronReLU2SwitchMLP: Module {
     }
 
     package static func fusedFC1ReLU2(_ layer: SwitchLinear, x: MLXArray, indices: MLXArray) -> MLXArray? {
-        guard let extracted = extractAffineSwitch(layer),
-              extracted.transform.hadamardBlock == 0,
-              extracted.transform.preScale == nil
-        else { return nil }
-        let req = MoEReLU2FC1Request(x: x, weights: extracted.weights, indices: indices)
+        guard let extracted = extractAffineSwitch(layer) else { return nil }
+        return dispatchFusedFC1ReLU2(extracted, x: x, indices: indices)
+    }
+
+    private static func dispatchFusedFC1ReLU2(
+        _ extracted: (weights: MoEReLU2QuantWeights, transform: MoEReLU2PreTransform),
+        x: MLXArray,
+        indices: MLXArray
+    ) -> MLXArray? {
+        let req = MoEReLU2FC1Request(
+            x: x,
+            weights: extracted.weights,
+            indices: indices,
+            transform: extracted.transform
+        )
         guard FusedMoEReLU2Kernel.supportsFC1(req) else { return nil }
         return FusedMoEReLU2Kernel.fc1ReLU2(req)
     }
@@ -81,36 +94,50 @@ package final class NemotronReLU2SwitchMLP: Module {
         _ layer: SwitchLinear
     ) -> (weights: MoEReLU2QuantWeights, transform: MoEReLU2PreTransform)? {
         if let mac = layer as? MACaQSwitchLinear {
-            guard mac.mode == .affine, mac.levels == nil, mac.codebook == nil,
-                  let biases = mac.biases
-            else { return nil }
-            let params = Dictionary(uniqueKeysWithValues: mac.parameters().flattened())
-            guard let weight = params["weight"] else { return nil }
-            let preScale = mac.preScale.size > 0 ? mac.preScale : nil
-            return (
-                MoEReLU2QuantWeights(
-                    weight: weight,
-                    scales: mac.scales,
-                    biases: biases,
-                    bias: params["bias"],
-                    groupSize: mac.groupSize,
-                    bits: mac.bits
-                ),
-                MoEReLU2PreTransform(preScale: preScale, hadamardBlock: mac.hadamardBlock)
-            )
+            return extractMACaQSwitch(mac)
         }
         guard let quant = layer as? QuantizedSwitchLinear, quant.mode == .affine else { return nil }
-        let params = Dictionary(uniqueKeysWithValues: quant.parameters().flattened())
-        guard let weight = params["weight"],
-              let scales = params["scales"],
-              let biases = params["biases"]
+        return extractQuantizedSwitch(quant)
+    }
+
+    private static func extractMACaQSwitch(
+        _ mac: MACaQSwitchLinear
+    ) -> (weights: MoEReLU2QuantWeights, transform: MoEReLU2PreTransform)? {
+        guard mac.mode == .affine, mac.levels == nil, mac.codebook == nil,
+              let biases = mac.biases
         else { return nil }
+        let params = mac.parameters()
+        guard case .value(let weight)? = params["weight"] else { return nil }
+        let bias: MLXArray? = if case .value(let b)? = params["bias"] { b } else { nil }
+        let preScale = mac.preScale.size > 0 ? mac.preScale : nil
+        return (
+            MoEReLU2QuantWeights(
+                weight: weight,
+                scales: mac.scales,
+                biases: biases,
+                bias: bias,
+                groupSize: mac.groupSize,
+                bits: mac.bits
+            ),
+            MoEReLU2PreTransform(preScale: preScale, hadamardBlock: mac.hadamardBlock)
+        )
+    }
+
+    private static func extractQuantizedSwitch(
+        _ quant: QuantizedSwitchLinear
+    ) -> (weights: MoEReLU2QuantWeights, transform: MoEReLU2PreTransform)? {
+        let params = quant.parameters()
+        guard case .value(let weight)? = params["weight"],
+              case .value(let scales)? = params["scales"],
+              case .value(let biases)? = params["biases"]
+        else { return nil }
+        let bias: MLXArray? = if case .value(let b)? = params["bias"] { b } else { nil }
         return (
             MoEReLU2QuantWeights(
                 weight: weight,
                 scales: scales,
                 biases: biases,
-                bias: params["bias"],
+                bias: bias,
                 groupSize: quant.groupSize,
                 bits: quant.bits
             ),
@@ -207,10 +234,8 @@ package final class NemotronLatentMoEMixer: Module, UnaryLayer {
         let routed = gate(x)
         let latentIn = fc1LatentProj.map { $0(x) } ?? x
         var y: MLXArray
-        if fc2LatentProj == nil,
-           let fused = switchMLP.fusedDownReduce(latentIn, indices: routed.indices, routerWeights: routed.weights)
-        {
-            y = fused
+        if let fused = switchMLP.fusedDownReduce(latentIn, indices: routed.indices, routerWeights: routed.weights) {
+            y = fc2LatentProj.map { $0(fused) } ?? fused
         } else {
             let expertOut = switchMLP(latentIn, routed.indices)
             if let fc2LatentProj, fc2LatentProj.bias == nil, !(fc2LatentProj is any Quantized) {

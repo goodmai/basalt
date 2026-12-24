@@ -155,37 +155,84 @@ enum FusedMoEReLU2MSL {
         const int E = int(w_shape[0]);
         const int N = int(w_shape[1]);
         const int WPR = int(w_shape[2]);
+        const int E_PRE = PER_EXPERT_PRE ? int(pre_scale_shape[0]) : 1;
         const int lane = int(thread_index_in_simdgroup);
         const int sg = int(simdgroup_index_in_threadgroup);
         const int n0 = (int(threadgroup_position_in_grid.y) * 4 + sg) * 4;
         const int task = int(threadgroup_position_in_grid.z);
-        if (n0 >= N || task >= R) { return; }
-        const int last = min(3, N - 1 - n0);
-        const int64_t e = IS_SWITCH ? fmr_load_i64(rhs_indices, ulong(task)) : int64_t(0);
-        if (e < 0 || e >= int64_t(E)) {
+        const bool validTask = task < R;
+        const bool active = validTask && (n0 < N);
+        const int last = active ? min(3, N - 1 - n0) : 0;
+        const int64_t e = (validTask && IS_SWITCH) ? fmr_load_i64(rhs_indices, uint64_t(task)) : int64_t(0);
+        const bool validExpert = validTask && (e >= 0 && e < int64_t(E));
+        const int64_t preE = (validTask && HAS_PRE && PER_EXPERT_PRE) ? fmr_load_i64(pre_indices, uint64_t(task)) : int64_t(0);
+        const bool validPre = validTask && (!(HAS_PRE && PER_EXPERT_PRE) || (preE >= 0 && preE < int64_t(E_PRE)));
+        const bool canCompute = validExpert && validPre;
+        const uint64_t xBase = validTask ? (uint64_t(task) * uint64_t(K)) : uint64_t(0);
+        threadgroup float tg_x[TG_X_SIZE];
+        if (HAS_TRANSFORM) {
+            if (canCompute) {
+                const uint64_t preBase = (HAS_PRE && PER_EXPERT_PRE) ? (uint64_t(preE) * uint64_t(K)) : uint64_t(0);
+                if (HAD_B == 64) {
+                    const int blks = K >> 6;
+                    for (int blk = sg; blk < blks; blk += 4) {
+                        const int c0 = blk * 64 + lane;
+                        const int c1 = c0 + 32;
+                        float v0 = fmr_load_f(x, xBase + uint64_t(c0));
+                        float v1 = fmr_load_f(x, xBase + uint64_t(c1));
+                        if (HAS_PRE) {
+                            v0 *= fmr_load_f(pre_scale, preBase + uint64_t(c0));
+                            v1 *= fmr_load_f(pre_scale, preBase + uint64_t(c1));
+                        }
+                        float r0 = 0.0f;
+                        float r1 = 0.0f;
+                        fmr_wht64(v0, v1, lane, r0, r1);
+                        tg_x[c0] = r0;
+                        tg_x[c1] = r1;
+                    }
+                } else {
+                    const int blks = K >> 5;
+                    for (int blk = sg; blk < blks; blk += 4) {
+                        const int c0 = blk * 32 + lane;
+                        float v0 = fmr_load_f(x, xBase + uint64_t(c0));
+                        if (HAS_PRE) {
+                            v0 *= fmr_load_f(pre_scale, preBase + uint64_t(c0));
+                        }
+                        tg_x[c0] = (HAD_B == 32) ? fmr_wht32(v0, lane) : v0;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (!active) { return; }
+        if (!canCompute) {
             if (lane == 0) {
                 for (int r = 0; r <= last; ++r) {
-                    out[ulong(task) * ulong(N) + ulong(n0 + r)] = static_cast<T>(0.0f);
+                    out[uint64_t(task) * uint64_t(N) + uint64_t(n0 + r)] = static_cast<T>(0.0f);
                 }
             }
             return;
         }
-        const ulong kg = ulong(K / G);
-        const ulong xBase = ulong(task) * ulong(K);
-        ulong rowIdx[4];
-        ulong wOff[4];
-        ulong sOff[4];
+        const uint64_t kg = uint64_t(K / G);
+        uint64_t rowIdx[4];
+        uint64_t wOff[4];
+        uint64_t sOff[4];
         for (int r = 0; r < 4; ++r) {
-            const ulong ri = ulong(e) * ulong(N) + ulong(n0 + min(r, last));
+            const uint64_t ri = uint64_t(e) * uint64_t(N) + uint64_t(n0 + min(r, last));
             rowIdx[r] = ri;
-            wOff[r] = ri * ulong(WPR);
+            wOff[r] = ri * uint64_t(WPR);
             sOff[r] = ri * kg;
         }
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         for (int base = 0; base < K; base += 32) {
-            const float xv = fmr_load_f(x, xBase + ulong(base + lane));
-            const ulong wStep = ulong((base >> 5) * BITS);
-            const ulong g = ulong((G == 32) ? (base >> 5) : ((G == 64) ? (base >> 6) : (base >> 7)));
+            float xv;
+            if (HAS_TRANSFORM) {
+                xv = tg_x[base + lane];
+            } else {
+                xv = fmr_load_f(x, xBase + uint64_t(base + lane));
+            }
+            const uint64_t wStep = uint64_t((base >> 5) * BITS);
+            const uint64_t g = uint64_t((G == 32) ? (base >> 5) : ((G == 64) ? (base >> 6) : (base >> 7)));
             for (int r = 0; r < 4; ++r) {
                 const uint q = fmr_extract32<BITS>(w, wOff[r] + wStep, lane);
                 const float sc = fmr_load_f(scales, sOff[r] + g);
@@ -197,7 +244,7 @@ enum FusedMoEReLU2MSL {
             float total = simd_sum(acc[r]);
             if (lane == 0) {
                 if (HAS_BIAS) { total += fmr_load_f(bias, rowIdx[r]); }
-                out[ulong(task) * ulong(N) + ulong(n0 + r)] = static_cast<T>(fmr_relu2(total));
+                out[uint64_t(task) * uint64_t(N) + uint64_t(n0 + r)] = static_cast<T>(fmr_relu2(total));
             }
         }
         """
@@ -218,7 +265,7 @@ enum FusedMoEReLU2MSL {
         const bool active = row < N;
         const int numGroups = K / G;
         const int sub32 = G >> 5;
-        threadgroup float tg_x[4096];
+        threadgroup float tg_x[4224];
         float outAcc = 0.0f;
         for (int t = 0; t < TOPK; ++t) {
             const ulong bt = ulong(batch) * ulong(TOPK) + ulong(t);
@@ -243,8 +290,8 @@ enum FusedMoEReLU2MSL {
                         }
                         fmr_wht64(v0, v1, lane, r0, r1);
                     }
-                    tg_x[c0] = r0;
-                    tg_x[c1] = r1;
+                    tg_x[c0 + (c0 >> 5)] = r0;
+                    tg_x[c1 + (c1 >> 5)] = r1;
                 }
             } else {
                 const int blks = K >> 5;
@@ -256,7 +303,7 @@ enum FusedMoEReLU2MSL {
                         if (HAS_PRE) { v0 *= fmr_load_f(pre_scale, preBase + ulong(c0)); }
                         r0 = (HAD_B == 32) ? fmr_wht32(v0, lane) : v0;
                     }
-                    tg_x[c0] = r0;
+                    tg_x[c0 + (c0 >> 5)] = r0;
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -272,7 +319,7 @@ enum FusedMoEReLU2MSL {
                     for (int sb = 0; sb < sub32; ++sb) {
                         const int colBase = kBase + sb * 32;
                         const ulong wBase = wRow + ulong((colBase >> 5) * BITS);
-                        dq += fmr_dot32_tg<BITS>(w, wBase, tg_x + colBase, xsum);
+                        dq += fmr_dot32_tg<BITS>(w, wBase, tg_x + colBase + (colBase >> 5), xsum);
                     }
                     const float sc = fmr_load_f(scales, sRow + ulong(g));
                     const float qb = fmr_load_f(qbiases, sRow + ulong(g));
@@ -282,7 +329,7 @@ enum FusedMoEReLU2MSL {
                 if (sub == 0) {
                     if (HAS_BIAS) { dotVal += fmr_load_f(bias, rIdx); }
                     const float rw = fmr_load_f(router_w, bt);
-                    if (isfinite(rw) && isfinite(dotVal)) {
+                    if (((as_type<uint>(rw) & 0x7F800000u) != 0x7F800000u) && ((as_type<uint>(dotVal) & 0x7F800000u) != 0x7F800000u)) {
                         outAcc = fma(dotVal, rw, outAcc);
                     }
                 }

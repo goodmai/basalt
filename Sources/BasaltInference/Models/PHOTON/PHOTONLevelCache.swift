@@ -12,8 +12,8 @@ public final class PHOTONLevelCache: KVCache {
     public package(set) var encoderReleased = false
     public var offset = 0
     package var slots: [MLXArray?]
-    private var pendingSlotIndices: [Int]?
-    private var compactSlotsCount: Int?
+    package var engramStepCache: PHOTONEngramStepCache?
+    private var pendingImport: PendingImport?
 
     package var extraBase: Int { 2 * (encoderLayers + decoderLayers) }
 
@@ -23,7 +23,8 @@ public final class PHOTONLevelCache: KVCache {
         package static let activeLatent = 2
         package static let lastDecoderOutput = 3
         package static let lastEncoderOutput = 4
-        package static let count = 5
+        package static let projectedHiddenBuffer = 5
+        package static let count = 6
     }
 
     public init(configuration: PHOTONConfiguration, levelIndex: Int) {
@@ -59,20 +60,11 @@ public final class PHOTONLevelCache: KVCache {
     public func innerState() -> [MLXArray] { slots.compactMap { $0 } }
 
     public var state: [MLXArray] {
-        get { innerState() }
-        set {
-            slots = Array(repeating: nil, count: slots.count)
-            if let indices = pendingSlotIndices, indices.count == newValue.count {
-                assignSlots(values: newValue, indices: indices)
-                pendingSlotIndices = nil
-                compactSlotsCount = nil
-            } else {
-                for idx in 0 ..< min(slots.count, newValue.count) {
-                    slots[idx] = newValue[idx]
-                }
-                compactSlotsCount = newValue.count
-            }
+        get {
+            guard let ec = engramStepCache, let trailing = ec.trailingTokens else { return innerState() }
+            return innerState() + [trailing]
         }
+        set { applyDeserializedState(newValue) }
     }
 
     public var metaState: [String] {
@@ -80,19 +72,13 @@ public final class PHOTONLevelCache: KVCache {
             let indices = slots.enumerated()
                 .compactMap { $0.element == nil ? nil : String($0.offset) }
                 .joined(separator: ",")
-            return [String(offset), encoderReleased ? "1" : "0", indices]
+            var out = [String(offset), encoderReleased ? "1" : "0", indices]
+            if let ec = engramStepCache {
+                out.append("\(ec.maxOrder):\(ec.offset):\(ec.trailingTokens == nil ? 0 : 1):\(ec.historyCapacity)")
+            }
+            return out
         }
-        set {
-            if let first = newValue.first, let stored = Int(first) {
-                offset = max(0, stored)
-            }
-            if newValue.count > 1 {
-                encoderReleased = newValue[1] == "1"
-            }
-            if newValue.count > 2 {
-                restoreSlotIndices(newValue[2].split(separator: ",").compactMap { Int($0) })
-            }
-        }
+        set { applyMetaState(newValue) }
     }
 
     public var encoderKVPositions: Int { self[0]?.dim(2) ?? 0 }
@@ -168,6 +154,7 @@ public final class PHOTONLevelCache: KVCache {
         copied.slots = slots.map { $0.map { $0 + MLXArray(Float(0)).asType($0.dtype) } }
         copied.offset = offset
         copied.encoderReleased = encoderReleased
+        copied.engramStepCache = engramStepCache?.copy() as? PHOTONEngramStepCache
         return copied
     }
 }
@@ -252,24 +239,6 @@ extension PHOTONLevelCache {
         }
     }
 
-    private func assignSlots(values: [MLXArray], indices: [Int]) {
-        for (slotIdx, array) in zip(indices, values) where slotIdx >= 0 && slotIdx < slots.count {
-            slots[slotIdx] = array
-        }
-    }
-
-    private func restoreSlotIndices(_ indices: [Int]) {
-        if let compactCount = compactSlotsCount, indices.count == compactCount {
-            let packed = (0 ..< compactCount).compactMap { slots[$0] }
-            slots = Array(repeating: nil, count: slots.count)
-            assignSlots(values: packed, indices: indices)
-            compactSlotsCount = nil
-            pendingSlotIndices = nil
-        } else {
-            pendingSlotIndices = indices
-        }
-    }
-
     private func sumSlotBytes(_ range: Range<Int>) -> Int64 {
         var total: Int64 = 0
         for idx in range {
@@ -278,5 +247,203 @@ extension PHOTONLevelCache {
             }
         }
         return total
+    }
+}
+
+private extension PHOTONLevelCache {
+    typealias ParsedEngramMeta = (maxOrder: Int, offset: Int, hasTrailing: Bool, historyCapacity: Int)
+    typealias StagedMetaState = (offset: Int, encoderReleased: Bool, indices: [Int], engramMeta: ParsedEngramMeta?)
+    enum PendingImport { case meta(StagedMetaState), packed([MLXArray]), rejectedMeta }
+
+    func parseStrictInt<S: StringProtocol>(_ raw: S) -> Int? {
+        guard !raw.isEmpty else { return nil }
+        return Int(raw)
+    }
+
+    func parseSlotIndices(_ raw: String) -> [Int]? {
+        if raw.isEmpty { return [] }
+        let parts = raw.split(separator: ",", omittingEmptySubsequences: false)
+        var indices: [Int] = []
+        indices.reserveCapacity(parts.count)
+        var seen: Set<Int> = []
+        for part in parts {
+            guard let idx = parseStrictInt(part), idx >= 0, idx < slots.count, seen.insert(idx).inserted else {
+                return nil
+            }
+            indices.append(idx)
+        }
+        return indices
+    }
+
+    func parseEngramMeta(_ raw: String, expectedOffset: Int) -> ParsedEngramMeta? {
+        let fields = raw.split(separator: ":", omittingEmptySubsequences: false)
+        guard fields.count == 3 || fields.count == 4,
+              let maxOrder = parseStrictInt(fields[0]),
+              let engramOffset = parseStrictInt(fields[1]),
+              let hasTrailingRaw = parseStrictInt(fields[2]),
+              hasTrailingRaw == 0 || hasTrailingRaw == 1
+        else { return nil }
+        let explicitCap: Int?
+        if fields.count == 4 {
+            guard let parsedCap = parseStrictInt(fields[3]) else { return nil }
+            explicitCap = parsedCap
+        } else {
+            explicitCap = nil
+        }
+        guard let validCap = PHOTONEngramStepCache.validatedHistoryCapacity(
+                  maxOrder: maxOrder,
+                  chunkFactor: chunkFactor,
+                  explicit: explicitCap
+              ),
+              PHOTONEngramStepCache.isValidOffset(engramOffset),
+              engramOffset == expectedOffset
+        else { return nil }
+        let hasTrailing = hasTrailingRaw == 1
+        if engramOffset == 0 && hasTrailing { return nil }
+        if engramOffset > 0 && maxOrder > 1 && !hasTrailing { return nil }
+        return (maxOrder: maxOrder, offset: engramOffset, hasTrailing: hasTrailing, historyCapacity: validCap)
+    }
+
+    func applyDeserializedState(_ values: [MLXArray]) {
+        switch pendingImport {
+        case .rejectedMeta:
+            pendingImport = nil
+        case .meta(let staged):
+            pendingImport = nil
+            commitDeserialized(values: values, meta: staged)
+        case .packed, nil:
+            pendingImport = .packed(values)
+        }
+    }
+
+    func applyMetaState(_ rawMeta: [String]) {
+        guard rawMeta.count == 3 || rawMeta.count == 4,
+              let parsedOffset = parseStrictInt(rawMeta[0]),
+              PHOTONEngramStepCache.isValidOffset(parsedOffset),
+              rawMeta[1] == "0" || rawMeta[1] == "1",
+              let parsedIndices = parseSlotIndices(rawMeta[2])
+        else {
+            rejectPendingMeta()
+            return
+        }
+        let parsedEngram: ParsedEngramMeta?
+        if rawMeta.count == 4 {
+            guard let valid = parseEngramMeta(rawMeta[3], expectedOffset: parsedOffset) else {
+                rejectPendingMeta()
+                return
+            }
+            parsedEngram = valid
+        } else {
+            parsedEngram = nil
+        }
+        let staged: StagedMetaState = (
+            offset: parsedOffset,
+            encoderReleased: rawMeta[1] == "1",
+            indices: parsedIndices,
+            engramMeta: parsedEngram
+        )
+        if case .packed(let pending) = pendingImport {
+            pendingImport = nil
+            commitDeserialized(values: pending, meta: staged)
+        } else {
+            pendingImport = .meta(staged)
+        }
+    }
+
+    func commitDeserialized(values: [MLXArray], meta: StagedMetaState) {
+        var slotValues = values[...]
+        let trailing: MLXArray?
+        if let em = meta.engramMeta, em.hasTrailing {
+            guard let popped = slotValues.popLast() else { return }
+            trailing = popped
+        } else {
+            trailing = nil
+        }
+        guard slotValues.count == meta.indices.count else { return }
+        let expectedBatch = slotValues.first(where: { $0.ndim >= 2 })?.dim(0)
+        var restoredEC: PHOTONEngramStepCache?
+        if let em = meta.engramMeta {
+            guard PHOTONEngramStepCache.isValidTrailingTokens(
+                trailing,
+                offset: em.offset,
+                maxOrder: em.maxOrder,
+                historyCapacity: em.historyCapacity,
+                expectedBatch: expectedBatch
+            ) else { return }
+            let ec = PHOTONEngramStepCache(maxOrder: em.maxOrder, historyCapacity: em.historyCapacity)
+            ec.state = trailing.map { [$0] } ?? []
+            ec.metaState = [String(em.offset)]
+            restoredEC = ec
+        }
+        var nextSlots = Array<MLXArray?>(repeating: nil, count: slots.count)
+        for (slotIdx, array) in zip(meta.indices, slotValues) {
+            guard slotIdx >= 0 && slotIdx < nextSlots.count else { return }
+            nextSlots[slotIdx] = array
+        }
+        slots = nextSlots
+        offset = meta.offset
+        encoderReleased = meta.encoderReleased
+        engramStepCache = restoredEC
+    }
+
+    func rejectPendingMeta() {
+        if case .packed = pendingImport {
+            pendingImport = nil
+        } else {
+            pendingImport = .rejectedMeta
+        }
+    }
+
+    func clearPendingDeserialization() {
+        pendingImport = nil
+    }
+}
+
+extension PHOTONLevelCache {
+    package func resetPendingDeserialization() {
+        clearPendingDeserialization()
+    }
+
+    package static func expectedProjectedHiddenCount(offset: Int, chunkFactor: Int) -> Int {
+        guard offset > 0 else { return 0 }
+        let factor = max(1, chunkFactor)
+        let sub = offset % factor
+        return offset < factor ? sub : (sub + 1)
+    }
+
+    package func appendProjectedHidden(_ tensor: MLXArray, previousOffset: Int) {
+        let slot = extraBase + ExtraSlot.projectedHiddenBuffer
+        let expectedPrev = Self.expectedProjectedHiddenCount(offset: previousOffset, chunkFactor: chunkFactor)
+        if expectedPrev == 0 {
+            self[slot] = tensor
+        } else if let existing = self[slot],
+                  existing.ndim == 3,
+                  tensor.ndim == 3,
+                  existing.dim(0) == tensor.dim(0),
+                  existing.dim(1) == expectedPrev,
+                  existing.dim(2) == tensor.dim(2),
+                  existing.dtype == tensor.dtype
+        {
+            self[slot] = concatenated([existing, tensor], axis: 1)
+        } else {
+            self[slot] = nil
+        }
+    }
+
+    package func setProjectedHiddenBoundary(_ tensor: MLXArray) {
+        self[extraBase + ExtraSlot.projectedHiddenBuffer] = tensor
+    }
+
+    package func validatedLastProjectedHidden(hiddenDim: Int, batchSize: Int = 1) -> MLXArray? {
+        let expected = Self.expectedProjectedHiddenCount(offset: offset, chunkFactor: chunkFactor)
+        guard expected > 0,
+              let buf = self[extraBase + ExtraSlot.projectedHiddenBuffer],
+              buf.ndim == 3,
+              buf.dim(0) == batchSize,
+              buf.dim(1) == expected,
+              buf.dim(2) == hiddenDim,
+              buf.dtype.isFloatingPoint
+        else { return nil }
+        return buf[0..., (expected - 1) ..< expected, 0...]
     }
 }

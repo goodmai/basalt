@@ -5,12 +5,62 @@ import MLXLMCommon
 import MLXNN
 
 public final class PHOTONEngramStepCache: KVCache {
+    package static let maxSupportedOrder = 16
+    package static let maxSupportedHistoryCapacity = 1_048_576
+    package static let maxSupportedOffset = Int(Int32.max)
+    package static let validTokenDTypes: Set<DType> = [
+        .int8, .int16, .int32, .int64, .uint8, .uint16, .uint32, .uint64
+    ]
+
     public let maxOrder: Int
+    public let historyCapacity: Int
     public private(set) var trailingTokens: MLXArray?
     public private(set) var offset = 0
+    public private(set) var isInvalidated = false
 
-    public init(maxOrder: Int) {
-        self.maxOrder = Swift.max(1, maxOrder)
+    package static func isValidOffset(_ value: Int) -> Bool {
+        (0 ... maxSupportedOffset).contains(value)
+    }
+
+    package static func isValidTrailingTokens(
+        _ trailing: MLXArray?,
+        offset: Int,
+        maxOrder: Int,
+        historyCapacity: Int,
+        expectedBatch: Int? = nil
+    ) -> Bool {
+        guard isValidOffset(offset), (1 ... maxSupportedOrder).contains(maxOrder) else { return false }
+        let minRequired = Swift.min(offset, Swift.max(0, maxOrder - 1))
+        let maxAllowed = Swift.min(offset, Swift.max(minRequired, historyCapacity))
+        guard let trailing else { return minRequired == 0 }
+        guard trailing.ndim == 2,
+              trailing.dim(0) > 0,
+              validTokenDTypes.contains(trailing.dtype)
+        else { return false }
+        if let expectedBatch, trailing.dim(0) != expectedBatch { return false }
+        let length = trailing.dim(1)
+        return length >= minRequired && length <= maxAllowed
+    }
+
+    package static func validatedHistoryCapacity(
+        maxOrder: Int,
+        chunkFactor: Int,
+        explicit: Int? = nil
+    ) -> Int? {
+        guard (1 ... maxSupportedOrder).contains(maxOrder), chunkFactor >= 1 else { return nil }
+        let (sum, sumOverflow) = chunkFactor.addingReportingOverflow(maxOrder - 2)
+        guard !sumOverflow else { return nil }
+        let defaultCap = Swift.max(maxOrder - 1, sum)
+        let resolved = explicit ?? defaultCap
+        guard (maxOrder - 1 ... maxSupportedHistoryCapacity).contains(resolved) else { return nil }
+        return resolved
+    }
+
+    public init(maxOrder: Int, historyCapacity: Int? = nil) {
+        let clampedOrder = Swift.min(Swift.max(1, maxOrder), Self.maxSupportedOrder)
+        self.maxOrder = clampedOrder
+        let minCap = Swift.max(0, clampedOrder - 1)
+        self.historyCapacity = Swift.min(Swift.max(minCap, historyCapacity ?? 0), Self.maxSupportedHistoryCapacity)
     }
 
     public var maxSize: Int? { nil }
@@ -29,8 +79,8 @@ public final class PHOTONEngramStepCache: KVCache {
     public var metaState: [String] {
         get { [String(offset)] }
         set {
-            if let first = newValue.first, let stored = Int(first) {
-                offset = Swift.max(0, stored)
+            if let first = newValue.first, let stored = Int(first), Self.isValidOffset(stored) {
+                offset = stored
             }
         }
     }
@@ -51,15 +101,17 @@ public final class PHOTONEngramStepCache: KVCache {
     }
 
     public func copy() -> any KVCache {
-        let cloned = PHOTONEngramStepCache(maxOrder: maxOrder)
+        let cloned = PHOTONEngramStepCache(maxOrder: maxOrder, historyCapacity: historyCapacity)
         cloned.trailingTokens = trailingTokens.map { $0 + MLXArray(Int32(0)).asType($0.dtype) }
         cloned.offset = offset
+        cloned.isInvalidated = isInvalidated
         return cloned
     }
 
     public func reset() {
         trailingTokens = nil
         offset = 0
+        isInvalidated = false
     }
 
     public func appendTokens(_ tokens: MLXArray) -> (windowTokens: MLXArray, startPosition: Int) {
@@ -69,18 +121,69 @@ public final class PHOTONEngramStepCache: KVCache {
         guard queryLen > 0 else {
             return (normalized, startPosition)
         }
+        let (nextOffset, overflow) = offset.addingReportingOverflow(queryLen)
+        guard !overflow && nextOffset <= Self.maxSupportedOffset else {
+            isInvalidated = true
+            trailingTokens = nil
+            offset = 0
+            return (normalized, 0)
+        }
+        if let existing = trailingTokens, existing.ndim != 2 || existing.dim(0) != normalized.dim(0) {
+            isInvalidated = true
+            trailingTokens = nil
+            offset = 0
+            return (normalized, 0)
+        }
         let contextLen = Swift.max(0, maxOrder - 1)
+        let retainLen = Swift.max(contextLen, historyCapacity)
         let joined: MLXArray
-        if contextLen > 0 {
-            joined = trailingTokens.map { concatenated([$0, normalized], axis: 1) } ?? normalized
-            let keepStart = Swift.max(0, joined.dim(1) - contextLen)
-            trailingTokens = contiguous(joined[0..., keepStart...])
+        if retainLen > 0 {
+            let fullJoined = trailingTokens.map { concatenated([$0, normalized], axis: 1) } ?? normalized
+            if contextLen > 0 {
+                let winStart = Swift.max(0, fullJoined.dim(1) - (queryLen + contextLen))
+                joined = contiguous(fullJoined[0..., winStart...])
+            } else {
+                joined = normalized
+            }
+            let keepStart = Swift.max(0, fullJoined.dim(1) - retainLen)
+            trailingTokens = contiguous(fullJoined[0..., keepStart...])
         } else {
             joined = normalized
             trailingTokens = nil
         }
-        offset += queryLen
+        offset = nextOffset
         return (joined, startPosition)
+    }
+
+    package func canRewind(to targetOffset: Int) -> Bool {
+        if isInvalidated && targetOffset > 0 { return false }
+        if targetOffset <= 0 || targetOffset == offset { return true }
+        guard targetOffset < offset else { return false }
+        let dropCount = offset - targetOffset
+        let required = Swift.min(targetOffset, Swift.max(0, maxOrder - 1))
+        if required == 0 { return true }
+        guard let trailing = trailingTokens else { return false }
+        return (trailing.dim(1) - dropCount) >= required
+    }
+
+    @discardableResult
+    package func rewind(to targetOffset: Int) -> Bool {
+        if targetOffset <= 0 {
+            reset()
+            return true
+        }
+        if targetOffset == offset { return true }
+        guard canRewind(to: targetOffset) else { return false }
+        let dropCount = offset - targetOffset
+        if let trailing = trailingTokens {
+            let keep = trailing.dim(1) - dropCount
+            guard keep >= 0 else { return false }
+            trailingTokens = keep == 0 ? nil : contiguous(trailing[0..., ..<keep])
+        } else if Swift.min(targetOffset, Swift.max(0, maxOrder - 1)) > 0 {
+            return false
+        }
+        offset = targetOffset
+        return true
     }
 }
 
