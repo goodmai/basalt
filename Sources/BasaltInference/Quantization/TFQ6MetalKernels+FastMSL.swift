@@ -1,4 +1,5 @@
 import Foundation
+import MLX
 
 enum TFQ6FastMetalSource {
     static let header = """
@@ -252,3 +253,75 @@ enum TFQ6FastMetalSource {
         }
     """
 }
+
+extension TFQ6MetalKernels {
+    static func fwhtXHalf(_ xClean: MLXArray, suArr: MLXArray, params: TFQ6LayerParams) -> MLXArray {
+        let tokens = xClean.dim(0)
+        let meta = MLXArray([UInt32(tokens), UInt32(params.cols), UInt32(params.origCols), UInt32(params.hasSU ? 1 : 0)])
+        return tfq6FwhtXHalfKernel(
+            [xClean, suArr, meta],
+            template: [("T", xClean.dtype)],
+            grid: ((params.cols / 128) * 32, tokens, 1),
+            threadGroup: (32, 1, 1),
+            outputShapes: [[tokens, params.cols]],
+            outputDTypes: [.float16]
+        )[0]
+    }
+
+    static func fastDecodeMatmul(
+        _ xClean: MLXArray, buffers: TFQ6DenseBuffers, suArr: MLXArray, svArr: MLXArray, outType: DType
+    ) -> MLXArray {
+        let p = buffers.params
+        let nbc = p.cols / 128
+        let splitK = min(8, max(1, nbc / 16))
+        let xRot = fwhtXHalf(xClean, suArr: suArr, params: p)
+        let partMeta = MLXArray([UInt32(p.rows), UInt32(p.cols), UInt32(splitK)])
+        let part = tfq6GemvFastSplitKKernel(
+            [xRot, contiguous(buffers.words.asType(.uint32)), contiguous(buffers.scales.asType(.float16)), partMeta],
+            template: [("FIXED_RATE", p.fixedRateX2)],
+            grid: ((p.rows / 128) * 8 * 32, splitK, 1),
+            threadGroup: (32, 1, 1),
+            outputShapes: [[splitK, p.rows]],
+            outputDTypes: [.float32]
+        )[0]
+        let redMeta = MLXArray([UInt32(p.rows), UInt32(p.origRows), UInt32(splitK)])
+        return tfq6GemvReduceFwhtKernel(
+            [part, svArr, redMeta],
+            template: [("T", outType), ("HAS_SV", p.hasSV)],
+            grid: ((p.rows / 128) * 32, 1, 1),
+            threadGroup: (32, 1, 1),
+            outputShapes: [[1, p.origRows]],
+            outputDTypes: [outType]
+        )[0]
+    }
+
+    static func fastPrefillMatmul(
+        _ xClean: MLXArray, buffers: TFQ6DenseBuffers, suArr: MLXArray, svArr: MLXArray, outType: DType
+    ) -> MLXArray {
+        let p = buffers.params
+        let tokens = xClean.dim(0)
+        let xRot = fwhtXHalf(xClean, suArr: suArr, params: p)
+        let meta = MLXArray([UInt32(tokens), UInt32(p.rows), UInt32(p.cols), UInt32(p.origRows)])
+        return tfq6GemmSgmmaPrefillKernel(
+            [xRot, contiguous(buffers.words.asType(.uint32)), contiguous(buffers.scales.asType(.float16)), svArr, meta],
+            template: [("T", outType), ("FIXED_RATE", p.fixedRateX2), ("HAS_SV", p.hasSV)],
+            grid: ((p.rows / 128) * 256, (tokens + 63) / 64, 1),
+            threadGroup: (256, 1, 1),
+            outputShapes: [[tokens, p.origRows]],
+            outputDTypes: [outType]
+        )[0]
+    }
+}
+
+private let tfq6FwhtXHalfKernel = MLXFast.metalKernel(
+    name: "tfq6_fwht128_x_half", inputNames: ["x", "su", "meta"],
+    outputNames: ["x_rot"], source: TFQ6FastMetalSource.fwhtXHalfSource, header: TFQ6FastMetalSource.header)
+private let tfq6GemvFastSplitKKernel = MLXFast.metalKernel(
+    name: "tfq6_gemv_fast_splitk", inputNames: ["x_rot", "words", "scales", "meta"],
+    outputNames: ["part"], source: TFQ6FastMetalSource.gemvFastSplitKSource, header: TFQ6FastMetalSource.header)
+private let tfq6GemvReduceFwhtKernel = MLXFast.metalKernel(
+    name: "tfq6_gemv_reduce_fwht", inputNames: ["part", "sv", "meta"],
+    outputNames: ["y"], source: TFQ6FastMetalSource.gemvReduceFwhtSource, header: TFQ6FastMetalSource.header)
+private let tfq6GemmSgmmaPrefillKernel = MLXFast.metalKernel(
+    name: "tfq6_gemm_sgmma_prefill", inputNames: ["x_rot", "words", "scales", "sv", "meta"],
+    outputNames: ["y"], source: TFQ6FastMetalSource.gemmSgmmaPrefillSource, header: TFQ6FastMetalSource.header)
