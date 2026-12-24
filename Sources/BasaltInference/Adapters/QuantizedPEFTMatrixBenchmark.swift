@@ -331,7 +331,7 @@ public enum QuantizedPEFTMatrixBenchmark {
         let (values, grads) = gradFn(model, [fixture.sampleInput])
         optimizer.update(model: model, gradients: grads)
         let updatedParams = model.trainableParameters().flattened().map(\.1)
-        eval(values, optimizer.state, grads, updatedParams)
+        eval(values, optimizer.innerState(), grads, updatedParams)
         let elapsed = start.duration(to: clock.now)
         let latencyMs = Double(elapsed.components.seconds) * 1e3 + Double(elapsed.components.attoseconds) / 1e15
         let gradsFinite = grads.flattened().allSatisfy { allElementsFinite($0.1) }

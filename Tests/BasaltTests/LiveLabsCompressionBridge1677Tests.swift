@@ -334,10 +334,12 @@ extension LiveLabsCompressionBridge1677Tests {
             runID: "local-2", stagedFileURL: dummyURL, expectedModelID: "org/model-a", expectedModelGeneration: 1
         )
         for badLoss in [Double.nan, Double.infinity, -0.5] {
+            var badProgress = DistillationProgressSummary(step: 2, totalSteps: 2)
+            badProgress.loss = badLoss
             await stub.configure(ack: .success(DistillationProviderAck(
                 providerRunID: "local-2",
                 phase: .completed,
-                progress: DistillationProgressSummary(step: 2, totalSteps: 2, loss: badLoss),
+                progress: badProgress,
                 expectedByteCount: 128,
                 expectedSHA256: validSHA
             )))
