@@ -2,6 +2,7 @@ import Foundation
 
 enum TFQ6MetalSource {
     static let header = """
+    #define TFQ6_UNROLL _Pragma("clang loop unroll(full)")
     constant uint TFQ6_SEED = 0x9E375A5Au;
     constant uint TFQ6_MASK = 0x0003FFFFu;
     constant uint TFQ6_M0[4] = { 0x6A09E667u, 0xBB67AE85u, 0x3C6EF373u, 0xA54FF53Bu };
@@ -25,11 +26,11 @@ enum TFQ6MetalSource {
     };
 
     inline uint tfq6_ror18_7(uint x) {
-        return ((x >> 7u) | (x << 11u)) & TFQ6_MASK;
+        return insert_bits(x >> 7u, x, 11u, 7u);
     }
 
     inline void tfq6_fwht128_simd4(thread float4& v, ushort lane) {
-        for (ushort d = 1; d <= 16; d <<= 1) {
+        TFQ6_UNROLL for (ushort d = 1; d <= 16; d <<= 1) {
             float4 o = simd_shuffle_xor(v, d);
             v = ((lane & d) == 0u) ? (v + o) : (o - v);
         }
@@ -167,7 +168,7 @@ enum TFQ6MetalSource {
         for (uint tr8 = 0u; tr8 < 8u; ++tr8) {
             for (uint r_pass = 0u; r_pass < 2u; ++r_pass) {
                 uint r_sub = r_pass * 8u + sg;
-                for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
+                TFQ6_UNROLL for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
                     char4 w0, w1;
                     tfq6_decode_lane8(words + blk_w + ulong(8u * tc8 + tr8) * ulong(tw), r2, ushort(lane), w0, w1);
                     if (row_in_tile == r_sub) {
@@ -271,7 +272,7 @@ enum TFQ6MetalSource {
             threadgroup_barrier(mem_flags::mem_threadgroup);
             ulong blk_w = ulong(bc) * (64ul * ulong(tw));
             float bacc = 0.0f;
-            for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
+            TFQ6_UNROLL for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
                 char4 w0, w1;
                 tfq6_decode_lane8(W_rb + blk_w + ulong(8u * tc8 + sg) * ulong(tw), r2, ushort(lane), w0, w1);
                 if (USE_A8) {
@@ -366,7 +367,7 @@ enum TFQ6MetalSource {
             ulong blk_w = ulong(bc) * (64ul * ulong(tw));
             float bacc[8];
             for (uint m = 0u; m < 8u; ++m) bacc[m] = 0.0f;
-            for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
+            TFQ6_UNROLL for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
                 char4 w0, w1;
                 tfq6_decode_lane8(W_rb + blk_w + ulong(8u * tc8 + sg) * ulong(tw), r2, ushort(lane), w0, w1);
                 uint xoff = tc8 * 16u + col8;

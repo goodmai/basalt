@@ -165,6 +165,12 @@ struct TFQ6ConformanceTests {
                 let maxGemmErr = zip(try TFQ6ReferenceMath.gemmA16Reference(x: x4.asArray(Float.self), m: 4, matrix: refMat), y4GPU.asArray(Float.self)).map { abs($0 - $1) }.max() ?? 1
                 #expect(maxGemmErr < 1e-3, "gemm prefill mismatch at rate_x2=\(rx2): \(maxGemmErr)")
             }
+            if [1, 2, 3, 4, 6, 8, 10, 12].contains(rx2) {
+                let x16 = MLXRandom.normal([16, 128]); eval(x16)
+                let y16GPU = lin(x16); eval(y16GPU)
+                let maxSgmmaErr = zip(try TFQ6ReferenceMath.gemmA16Reference(x: x16.asArray(Float.self), m: 16, matrix: refMat), y16GPU.asArray(Float.self)).map { abs($0 - $1) }.max() ?? 1
+                #expect(maxSgmmaErr < 5e-3, "sgmma prefill M=16 mismatch at rate_x2=\(rx2): \(maxSgmmaErr)")
+            }
             if (3 ... 10).contains(rx2) {
                 if rx2.isMultiple(of: 2) {
                     #expect(enc.snrDB >= prevEvenSNR - 0.2, "even SNR regressed at rate_x2=\(rx2): \(enc.snrDB) vs \(prevEvenSNR)")

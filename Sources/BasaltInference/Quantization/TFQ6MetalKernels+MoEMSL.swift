@@ -40,7 +40,7 @@ extension TFQ6MetalSource {
             threadgroup_barrier(mem_flags::mem_threadgroup);
             ulong blk = ulong(bc) * (64ul * ulong(twg));
             float bg = 0.0f, bu = 0.0f;
-            for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
+            TFQ6_UNROLL for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
                 const threadgroup float4* xp = reinterpret_cast<const threadgroup float4*>(sm_x + tc8 * 16u + col8);
                 float4 x0 = xp[0], x1 = xp[1];
                 char4 wg0, wg1, wu0, wu1;
@@ -117,7 +117,7 @@ extension TFQ6MetalSource {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 ulong blk = ulong(bc) * (64ul * ulong(tw));
                 float bacc = 0.0f;
-                for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
+                TFQ6_UNROLL for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
                     const threadgroup float4* xp = reinterpret_cast<const threadgroup float4*>(sm_x + tc8 * 16u + col8);
                     char4 w0, w1;
                     tfq6_decode_lane8(W_rb + blk + ulong(8u * tc8 + sg) * ulong(tw), r2, ushort(lane), w0, w1);
@@ -188,7 +188,7 @@ extension TFQ6MetalSource {
             threadgroup_barrier(mem_flags::mem_threadgroup);
             ulong blk = ulong(bc) * (64ul * ulong(tw));
             float bacc = 0.0f;
-            for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
+            TFQ6_UNROLL for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
                 const threadgroup float4* xp = reinterpret_cast<const threadgroup float4*>(sm_x + tc8 * 16u + col8);
                 char4 w0, w1;
                 tfq6_decode_lane8(W_rb + blk + ulong(8u * tc8 + sg) * ulong(tw), r2, ushort(lane), w0, w1);
