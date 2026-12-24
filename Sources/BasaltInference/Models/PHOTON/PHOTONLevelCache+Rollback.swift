@@ -222,7 +222,12 @@ extension PHOTONLevelCache {
         if let existing = self[projSlot] {
             let expectedCurrent = Self.expectedProjectedHiddenCount(offset: currentOffset, chunkFactor: factor)
             let expectedTarget = Self.expectedProjectedHiddenCount(offset: target, chunkFactor: factor)
-            if prevCum == 1, existing.ndim == 3, existing.dim(1) == expectedCurrent, expectedTarget > 0 {
+            let shapeMatches: Bool = if let ref = lastDecoderOutput, ref.ndim == 3 {
+                existing.dim(0) == ref.dim(0) && existing.dim(2) == ref.dim(2)
+            } else {
+                true
+            }
+            if prevCum == 1, existing.ndim == 3, existing.dim(1) == expectedCurrent, existing.dtype.isFloatingPoint, shapeMatches, expectedTarget > 0 {
                 self[projSlot] = existing[0..., ..<expectedTarget, 0...]
             } else {
                 self[projSlot] = nil

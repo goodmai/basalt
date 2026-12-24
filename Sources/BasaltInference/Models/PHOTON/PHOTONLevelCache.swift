@@ -416,7 +416,14 @@ extension PHOTONLevelCache {
         let expectedPrev = Self.expectedProjectedHiddenCount(offset: previousOffset, chunkFactor: chunkFactor)
         if expectedPrev == 0 {
             self[slot] = tensor
-        } else if let existing = self[slot], existing.ndim == 3, existing.dim(1) == expectedPrev {
+        } else if let existing = self[slot],
+                  existing.ndim == 3,
+                  tensor.ndim == 3,
+                  existing.dim(0) == tensor.dim(0),
+                  existing.dim(1) == expectedPrev,
+                  existing.dim(2) == tensor.dim(2),
+                  existing.dtype == tensor.dtype
+        {
             self[slot] = concatenated([existing, tensor], axis: 1)
         } else {
             self[slot] = nil
@@ -434,7 +441,8 @@ extension PHOTONLevelCache {
               buf.ndim == 3,
               buf.dim(0) == batchSize,
               buf.dim(1) == expected,
-              buf.dim(2) == hiddenDim
+              buf.dim(2) == hiddenDim,
+              buf.dtype.isFloatingPoint
         else { return nil }
         return buf[0..., (expected - 1) ..< expected, 0...]
     }

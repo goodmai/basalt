@@ -976,11 +976,74 @@ private enum PHOTONModelEngramR9Support {
     }
 }
 
+private enum PHOTONModelEngramR10Support {
+    static func replaceProjectedSlot(in level: PHOTONLevelCache, with replacement: MLXArray) -> (state: [MLXArray], meta: [String])? {
+        let projSlot = level.extraBase + PHOTONLevelCache.ExtraSlot.projectedHiddenBuffer
+        let rawMeta = level.metaState
+        var newState = level.state
+        let indices = rawMeta[2].split(separator: ",").compactMap { Int($0) }
+        guard let pos = indices.firstIndex(of: projSlot), pos < newState.count else { return nil }
+        newState[pos] = replacement
+        return (newState, rawMeta)
+    }
+
+    static func verifyMalformedProjectedBufferImportsStaySafe() throws {
+        let (model, _) = try PHOTONModelEngramR9Support.makeChunk4EngramModel()
+        let h = model.configuration.hiddenDim
+        let tokens = PHOTONModelEngramRuntimeSupport.makeTokens(length: 6)
+        let prefix5 = tokens[0..., ..<5]
+        let tok5 = tokens[0..., 5..<6]
+        let tok5ID = Int(tok5[0, 0].item(Int32.self))
+        let baseCache = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        let refCache = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        _ = model.forward(prefix5, cache: baseCache, mode: .hierGen)
+        _ = model.forward(prefix5, cache: refCache, mode: .hierGen)
+        let refLogits = model.forward(tok5, cache: refCache, mode: .hierGen)
+        eval(refLogits)
+        let baseStates = baseCache.map(\.state)
+        let baseMetas = baseCache.map(\.metaState)
+        let empty = PHOTONDFlash4VerificationResult(draftedCount: 0, acceptedDraftCount: 0, emittedTokens: [], nextPendingToken: nil, trimmedKVPositions: 0, chunkCompleted: false)
+        let malformed: [MLXArray] = [
+            MLXArray.zeros([1, 2, h + 1], dtype: .float32),
+            MLXArray.zeros([2, 2, h], dtype: .float32),
+            MLXArray.zeros([1, 2, h], dtype: .int32),
+        ]
+        for bad in malformed {
+            let tampered0 = try #require(replaceProjectedSlot(in: baseCache[0], with: bad))
+            let states = [tampered0.state, baseStates[1]]
+            let metas = [tampered0.meta, baseMetas[1]]
+            for metaFirst in [true, false] {
+                let unanch = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+                PHOTONModelEngramR9Support.importLevels(into: unanch, states: states, metas: metas, metaFirst: metaFirst)
+                #expect(model.verifyDFlash4Chunk(anchorToken: nil, draftTokens: [3], caches: unanch, mode: .hierGen, completeBoundary: true) == empty)
+                #expect(unanch.allSatisfy { $0.offset == 5 })
+
+                let anchored = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+                PHOTONModelEngramR9Support.importLevels(into: anchored, states: states, metas: metas, metaFirst: metaFirst)
+                let aLogits = model.projectLogits(model.forwardSingleStepHidden(token: tok5ID, caches: anchored, mode: .hierGen))
+                eval(aLogits)
+                #expect(PHOTONModelEngramRuntimeSupport.maxAbsDiff(aLogits, refLogits) == 0)
+                #expect(anchored[0].validatedLastProjectedHidden(hiddenDim: h) == nil)
+                #expect(model.verifyDFlash4Chunk(anchorToken: nil, draftTokens: [3], caches: anchored, mode: .hierGen, completeBoundary: true) == empty)
+
+                let stream = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+                PHOTONModelEngramR9Support.importLevels(into: stream, states: states, metas: metas, metaFirst: metaFirst)
+                let sLogits = model.forward(tok5, cache: stream, mode: .hierGen)
+                eval(sLogits)
+                #expect(PHOTONModelEngramRuntimeSupport.maxAbsDiff(sLogits, refLogits) == 0)
+                #expect(stream[0].validatedLastProjectedHidden(hiddenDim: h) == nil)
+                #expect(model.verifyDFlash4Chunk(anchorToken: nil, draftTokens: [3], caches: stream, mode: .hierGen, completeBoundary: true) == empty)
+            }
+        }
+    }
+}
+
 extension PHOTONModelEngramRuntime1352Tests {
     @Test("DFlash4 Engram handles nonpositive/NaN temperatures, nonzero trim rewind, and import projected-hidden integrity")
     func dflash4EngramR9RegressionGuards() throws {
         try PHOTONModelEngramR9Support.verifyNonPositiveAndNaNRejectionMatchesGreedy()
         try PHOTONModelEngramR9Support.verifyTrimRewindsProjectedHiddenForUnanchoredVerify()
         try PHOTONModelEngramR9Support.verifyImportReplacesProjectedHiddenAndDeclinesStripped()
+        try PHOTONModelEngramR10Support.verifyMalformedProjectedBufferImportsStaySafe()
     }
 }
