@@ -1,5 +1,6 @@
 import BasaltEnvs
 import BasaltSolver
+import Darwin
 import Foundation
 import MLX
 import MLXNN
@@ -133,6 +134,10 @@ public struct DraughtsNNUETrainConfig: Sendable, Equatable {
         if let limit = lossConfig.quantWeightLimit, (!limit.isFinite || limit <= 0) {
             throw .invalidConfig("quantWeightLimit must be finite and positive")
         }
+        guard Int64(qa) * Int64(qa) * Int64(Int16.max) <= Int64(Int32.max),
+              Int64(qa) * Int64(qb) <= Int64(Int32.max) else {
+            throw .invalidConfig("qa and qb exceed safe INT32 accumulator bounds")
+        }
         _ = try quantization()
         try Self.validateSpec(draughts100Spec, prefix: "draughts100", squares: 50)
         try Self.validateSpec(checkersSpec, prefix: "checkers", squares: 32)
@@ -256,6 +261,7 @@ public enum DraughtsNNUETrainer {
     ) throws(DraughtsNNUETrainerError) -> (nnue: DraughtsNNUE, result: DraughtsNNUETrainResult) {
         try config.validate()
         let quantization = try config.quantization()
+        if let exportURL { try DraughtsNNUECodec.validateExportURL(exportURL) }
         let d100Run = try trainVariant(spec: config.draughts100Spec, samples: draughts100Samples, config: config, seedOffset: 0)
         let chkRun = try trainVariant(spec: config.checkersSpec, samples: checkersSamples, config: config, seedOffset: 1009)
         let d100Variant = try d100Run.model.quantize(quantization: quantization)
@@ -304,6 +310,10 @@ public enum DraughtsNNUETrainer {
             slice.reserveCapacity(end - start)
             for idx in start ..< end { slice.append(samples[order[idx]]) }
             let batch = try buildBatch(spec: model.spec, samples: slice)
+            if batch.totalWeight <= 0 {
+                start = end
+                continue
+            }
             let step = try trainStep(model: model, optimizer: optimizer, batch: batch, config: config)
             let w = Double(batch.totalWeight)
             totalSum += Double(step.total) * w; scoreSum += Double(step.score) * w
@@ -395,11 +405,46 @@ private enum DraughtsNNUECodec {
     static func exportSafetensors(_ nnue: DraughtsNNUE, to url: URL, architecture: String) throws(DraughtsNNUETrainerError) {
         try validateExportURL(url)
         let bytes = try encodeSafetensors(nnue, architecture: architecture)
-        do { try bytes.write(to: url, options: [.atomic]) }
-        catch { throw .ioFailure("Failed to write safetensors to \(url.lastPathComponent): \(error.localizedDescription)") }
+        let tempURL = url.deletingLastPathComponent().appending(path: ".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        let fd = Darwin.open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw .ioFailure("Failed to create temp file for \(url.lastPathComponent)")
+        }
+        var closed = false
+        defer {
+            if !closed { _ = Darwin.close(fd) }
+        }
+        do {
+            try bytes.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var offset = 0
+                while offset < raw.count {
+                    let wrote = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
+                    if wrote < 0 {
+                        if errno == EINTR { continue }
+                        throw DraughtsNNUETrainerError.ioFailure("Short write to \(url.lastPathComponent)")
+                    }
+                    offset += wrote
+                }
+            }
+            guard Darwin.fsync(fd) == 0 else {
+                throw DraughtsNNUETrainerError.ioFailure("fsync failed for \(url.lastPathComponent)")
+            }
+            closed = true
+            _ = Darwin.close(fd)
+            guard Darwin.rename(tempURL.path, url.path) == 0 else {
+                throw DraughtsNNUETrainerError.ioFailure("rename failed for \(url.lastPathComponent)")
+            }
+        } catch let failure as DraughtsNNUETrainerError {
+            _ = Darwin.unlink(tempURL.path)
+            throw failure
+        } catch {
+            _ = Darwin.unlink(tempURL.path)
+            throw .ioFailure("Failed to write safetensors to \(url.lastPathComponent)")
+        }
     }
 
-    private static func validateExportURL(_ url: URL) throws(DraughtsNNUETrainerError) {
+    static func validateExportURL(_ url: URL) throws(DraughtsNNUETrainerError) {
         guard url.isFileURL else { throw .invalidExportPath("Export URL must be a file URL") }
         let path = url.path
         guard !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !path.contains("\0") else {
@@ -408,9 +453,15 @@ private enum DraughtsNNUECodec {
         guard !path.split(separator: "/").contains("..") else {
             throw .invalidExportPath("Export path cannot contain '..' traversal")
         }
-        var targetIsDir: ObjCBool = false
-        if FileManager.default.fileExists(atPath: path, isDirectory: &targetIsDir), targetIsDir.boolValue {
-            throw .invalidExportPath("Export path points to a directory")
+        var targetStat = stat()
+        if Darwin.lstat(path, &targetStat) == 0 {
+            let mode = targetStat.st_mode & S_IFMT
+            if mode == S_IFLNK {
+                throw .invalidExportPath("Export path cannot be a symlink")
+            }
+            if mode == S_IFDIR {
+                throw .invalidExportPath("Export path points to a directory")
+            }
         }
         var parentIsDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.deletingLastPathComponent().path, isDirectory: &parentIsDir), parentIsDir.boolValue else {
@@ -525,9 +576,15 @@ extension DraughtsNNUETrainer {
         let (f, t) = (sample.features, sample.target)
         guard f.variant.rawValue == spec.prefix else { throw .invalidSample("Expected variant \(spec.prefix), got \(f.variant.rawValue)") }
         guard f.featureCount == spec.featureCount else { throw .featureMismatch(expected: spec.featureCount, actual: f.featureCount) }
-        guard f.totalPieces > 0, !f.stm.isEmpty, f.stm.count == f.nstm.count else { throw .invalidSample("Sample must have positive balanced features") }
-        for idx in f.stm where !(0 ..< spec.featureCount).contains(idx) { throw .featureMismatch(expected: spec.featureCount, actual: idx) }
-        for idx in f.nstm where !(0 ..< spec.featureCount).contains(idx) { throw .featureMismatch(expected: spec.featureCount, actual: idx) }
+        guard f.totalPieces > 0, !f.stm.isEmpty, f.stm.count == f.nstm.count, f.totalPieces == f.stm.count else {
+            throw .invalidSample("Sample must have positive balanced features matching totalPieces")
+        }
+        for idx in f.stm where !(0 ..< spec.featureCount).contains(idx) {
+            throw .invalidSample("Feature index \(idx) out of bounds 0..<\(spec.featureCount)")
+        }
+        for idx in f.nstm where !(0 ..< spec.featureCount).contains(idx) {
+            throw .invalidSample("Feature index \(idx) out of bounds 0..<\(spec.featureCount)")
+        }
         guard t.teacherEvalCp.isFinite, t.outcomeZ.isFinite, t.weight.isFinite else { throw .nonFiniteValue("sample target") }
         guard (0 ... 1).contains(t.outcomeZ), t.weight >= 0 else { throw .invalidSample("outcomeZ must be in 0...1 and weight >= 0") }
         return Double(t.weight)

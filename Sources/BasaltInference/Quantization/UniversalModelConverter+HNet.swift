@@ -14,11 +14,13 @@ package enum HNetQuantizationPolicy: Sendable {
         "freqs_cis",
     ]
 
-    package static let preservedExactLeaves: Set<String> = [
+    package static let preservedExactLeaves: Set<Substring> = [
         "a_log",
         "d",
         "bias",
         "pad_dimension",
+        "in_proj_a",
+        "in_proj_b",
     ]
 
     package static let preservedSegmentSubstrings: [String] = [
@@ -27,7 +29,7 @@ package enum HNetQuantizationPolicy: Sendable {
         "lm_head",
     ]
 
-    package static let preservedExactSegments: Set<String> = [
+    package static let preservedExactSegments: Set<Substring> = [
         "gate",
     ]
 
@@ -45,7 +47,7 @@ package enum HNetQuantizationPolicy: Sendable {
         if preservedSubstrings.contains(where: { lower.contains($0) }) {
             return true
         }
-        let segments = lower.split(separator: ".").map(String.init)
+        let segments = lower.split(separator: ".")
         guard let leaf = segments.last else {
             return true
         }

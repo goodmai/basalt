@@ -129,9 +129,15 @@ extension SolverCommand {
             }
             let dRaw = try DraughtsTrainCLIHelpers.readRegularFile(at: dPath, maxBytes: DraughtsCorpusPipeline.defaultMaxBytes, flagName: "--draughts100-corpus")
             let cRaw = try DraughtsTrainCLIHelpers.readRegularFile(at: cPath, maxBytes: DraughtsCorpusPipeline.defaultMaxBytes, flagName: "--checkers-corpus")
-            let dSamples = try DraughtsNNUETrainer.samplesFromCorpusRecords(try DraughtsCorpusPipeline.decodeNDJSON(dRaw), cpScale: cpScale).draughts100
-            let cSamples = try DraughtsNNUETrainer.samplesFromCorpusRecords(try DraughtsCorpusPipeline.decodeNDJSON(cRaw), cpScale: cpScale).checkers
-            return (dSamples, cSamples)
+            let dSplit = try DraughtsNNUETrainer.samplesFromCorpusRecords(try DraughtsCorpusPipeline.decodeNDJSON(dRaw), cpScale: cpScale)
+            let cSplit = try DraughtsNNUETrainer.samplesFromCorpusRecords(try DraughtsCorpusPipeline.decodeNDJSON(cRaw), cpScale: cpScale)
+            guard dSplit.checkers.isEmpty else {
+                throw ValidationError("--draughts100-corpus contains \(dSplit.checkers.count) checkers record(s)")
+            }
+            guard cSplit.draughts100.isEmpty else {
+                throw ValidationError("--checkers-corpus contains \(cSplit.draughts100.count) draughts100 record(s)")
+            }
+            return (dSplit.draughts100, cSplit.checkers)
         }
     }
 }
@@ -278,7 +284,7 @@ extension SolverCommand {
 }
 
 private enum DraughtsTrainCLIHelpers {
-    static func validatePath(_ raw: String, flagName: String) throws {
+    static func validatePath(_ raw: String, flagName: String) throws -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.contains("\0") else {
             throw ValidationError("\(flagName) must be a non-empty file path")
@@ -286,32 +292,35 @@ private enum DraughtsTrainCLIHelpers {
         guard !trimmed.split(separator: "/").contains("..") else {
             throw ValidationError("\(flagName) cannot contain '..' path traversal")
         }
+        return trimmed
     }
 
     static func readRegularFile(at rawPath: String, maxBytes: Int, flagName: String) throws -> Data {
-        try validatePath(rawPath, flagName: flagName)
-        let expanded = (rawPath as NSString).expandingTildeInPath
+        let trimmed = try validatePath(rawPath, flagName: flagName)
+        let expanded = (trimmed as NSString).expandingTildeInPath
         let path = URL(fileURLWithPath: expanded).standardizedFileURL.path
         let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        guard fd >= 0 else { throw ValidationError("Unable to open regular file '\(rawPath)'") }
+        guard fd >= 0 else { throw ValidationError("Unable to open regular file '\(trimmed)'") }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         var statBuf = stat()
-        guard Darwin.fstat(fd, &statBuf) == 0, (statBuf.st_mode & S_IFMT) == S_IFREG else {
-            throw ValidationError("Input '\(rawPath)' is not a regular file")
+        guard Darwin.fstat(fd, &statBuf) == 0,
+              (statBuf.st_mode & S_IFMT) == S_IFREG,
+              statBuf.st_nlink == 1 else {
+            throw ValidationError("Input '\(trimmed)' is not a single-link regular file")
         }
         guard statBuf.st_size <= Int64(maxBytes) else {
-            throw ValidationError("Input '\(rawPath)' exceeds maximum size of \(maxBytes) bytes")
+            throw ValidationError("Input '\(trimmed)' exceeds maximum size of \(maxBytes) bytes")
         }
         let data = try handle.read(upToCount: maxBytes + 1) ?? Data()
         guard data.count <= maxBytes else {
-            throw ValidationError("Input '\(rawPath)' exceeds maximum size of \(maxBytes) bytes")
+            throw ValidationError("Input '\(trimmed)' exceeds maximum size of \(maxBytes) bytes")
         }
         return data
     }
 
     static func prepareOutputURL(_ rawPath: String) throws -> URL {
-        try validatePath(rawPath, flagName: "--output")
-        let url = URL(fileURLWithPath: (rawPath as NSString).expandingTildeInPath).standardizedFileURL
+        let trimmed = try validatePath(rawPath, flagName: "--output")
+        let url = URL(fileURLWithPath: (trimmed as NSString).expandingTildeInPath).standardizedFileURL
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         return url
     }
@@ -319,6 +328,9 @@ private enum DraughtsTrainCLIHelpers {
     static func printJSON<T: Encodable>(_ value: T) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.nonConformingFloatEncodingStrategy = .convertToString(
+            positiveInfinity: "inf", negativeInfinity: "-inf", nan: "nan"
+        )
         let data = try encoder.encode(value)
         print(String(decoding: data, as: UTF8.self))
     }

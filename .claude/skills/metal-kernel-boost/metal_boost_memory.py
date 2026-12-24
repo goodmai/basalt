@@ -525,20 +525,36 @@ class MetalBoostRecord:
             raise ValueError("parity_ok must be boolean or null")
         parity_ok: bool | None = parity_raw
         regime_raw = source.get("regime", "unknown")
-        if not isinstance(regime_raw, str) or regime_raw not in REGIMES:
+        if not isinstance(regime_raw, str):
             raise ValueError("invalid regime")
+        regime_val: BottleneckRegime = regime_raw if regime_raw in REGIMES else "unknown"  # type: ignore[assignment]
         pattern_raw = source.get("pattern", "other")
-        if not isinstance(pattern_raw, str) or pattern_raw not in PATTERNS:
+        if not isinstance(pattern_raw, str):
             raise ValueError("invalid pattern")
+        pattern_val: BoostPattern = pattern_raw if pattern_raw in PATTERNS else "other"  # type: ignore[assignment]
+        ts_raw = source.get("ts")
+        if not isinstance(ts_raw, str) or not ts_raw.strip():
+            raise ValueError("invalid ts")
+        kind_raw = source.get("kind")
+        if kind_raw == "neutral":
+            kind_raw = "hypothesis"
+        if not isinstance(kind_raw, str) or kind_raw not in ENTRY_KINDS:
+            raise ValueError("invalid kind")
+        model_raw = source.get("model")
+        if not isinstance(model_raw, str) or not model_raw.strip():
+            raise ValueError("invalid model")
+        chip_raw = source.get("chip")
+        if not isinstance(chip_raw, str) or chip_raw not in CHIPS:
+            raise ValueError("invalid chip")
         kernel_raw = source.get("kernel", "unknown")
         summary_raw = source.get("summary", "")
         return cls(
-            ts=str(source["ts"]),
-            kind=source["kind"],  # type: ignore[arg-type]
-            model=str(source["model"]),
-            chip=source["chip"],  # type: ignore[arg-type]
-            regime=regime_raw,  # type: ignore[arg-type]
-            pattern=pattern_raw,  # type: ignore[arg-type]
+            ts=ts_raw,
+            kind=kind_raw,  # type: ignore[arg-type]
+            model=model_raw,
+            chip=chip_raw,  # type: ignore[arg-type]
+            regime=regime_val,
+            pattern=pattern_val,
             kernel=str(kernel_raw),
             summary=str(summary_raw),
             metrics=metrics,

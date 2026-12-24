@@ -88,6 +88,10 @@ private extension LiveLocalDistillationExecutor {
     ) async throws(DistillationRunError) -> LocalDistillationRunResult {
         try checkNotCancelled()
         try validateLaunch(request: request, preview: preview)
+        let activeModelID = await context.orchestrator.currentModelId
+        guard activeModelID == request.spec.studentModelID else {
+            throw .incompatibleRecipe("loaded_student_model_mismatch")
+        }
         let (corpusBytes, rowCount) = try loadValidatedCorpus(spec: request.spec, in: context.corporaRoot)
         try checkNotCancelled()
         let area = try prepareStagingArea(
@@ -95,7 +99,13 @@ private extension LiveLocalDistillationExecutor {
             corpusBytes: corpusBytes,
             in: context.stagingRoot
         )
-        defer { removeSnapshot(stagingRoot: context.stagingRoot, runLeaf: area.runLeaf) }
+        var committed = false
+        defer {
+            removeSnapshot(stagingRoot: context.stagingRoot, runLeaf: area.runLeaf)
+            if !committed {
+                removeRunDirectory(stagingRoot: context.stagingRoot, runLeaf: area.runLeaf)
+            }
+        }
         let corpusRequest = makeCorpusRequest(
             snapshotURL: area.snapshotURL,
             adapterDirURL: area.adapterDirURL,
@@ -125,6 +135,7 @@ private extension LiveLocalDistillationExecutor {
             in: context.stagingRoot
         )
         try checkNotCancelled()
+        committed = true
         return LocalDistillationRunResult(
             artifactFileURL: area.adapterURL(in: context.stagingRoot),
             artifactFileName: adapterFileName,
@@ -157,41 +168,31 @@ private extension LiveLocalDistillationExecutor {
         guard schedule.dilocoInnerSteps == nil else {
             throw .incompatibleRecipe("diloco_unsupported_locally")
         }
+        guard request.spec.teacherModelID == request.spec.studentModelID,
+              request.spec.teacherRevision == request.spec.studentRevision else {
+            throw .incompatibleRecipe("teacher_student_distill_unsupported_locally")
+        }
     }
 
     static func loadValidatedCorpus(
         spec: DistillationRunSpec,
         in corporaRoot: URL
     ) throws(DistillationRunError) -> (Data, Int) {
-        let filename = try LocalDistillIO.corpusRelativePath(for: spec.corpusMixID)
-        let expectedCount = try LocalDistillIO.readContainedCorpusByteCount(
+        let corpus = try LocalDistillIO.readContainedCorpus(
             mixID: spec.corpusMixID,
             in: corporaRoot,
             expectedSHA256: spec.localCorpusContentSHA256,
             validateJSONL: true
         )
         try checkNotCancelled()
-        let data = try LocalDistillIO.readContainedFile(
-            relativePath: filename,
-            in: corporaRoot,
-            maxBytes: LocalDistillIO.maxCorpusBytes,
-            rootErrorReason: "corpus_root_unavailable_or_symlink"
-        )
-        guard data.count == expectedCount else {
-            throw .corpusDrift("local_corpus_file_sha256_drift")
-        }
-        if let expectedSHA = spec.localCorpusContentSHA256,
-           CanonicalManifestDigest.sha256Hex(of: data) != expectedSHA {
-            throw .corpusDrift("local_corpus_file_sha256_drift")
-        }
-        let rowCount = try countJSONLRows(data)
+        let rowCount = try countJSONLRows(corpus.data)
         guard rowCount >= minCorpusRows else {
             throw .corpusDrift("corpus_insufficient_rows")
         }
         guard rowCount <= maxCorpusRows else {
             throw .corpusDrift("corpus_too_many_rows")
         }
-        return (data, rowCount)
+        return (corpus.data, rowCount)
     }
 
     static func countJSONLRows(_ data: Data) throws(DistillationRunError) -> Int {
@@ -369,7 +370,12 @@ private extension LiveLocalDistillationExecutor {
         let runLeaf = "\(requestID)-\(UUID().uuidString)"
         _ = try DistillationArtifactStager.validateRelativePath("\(runsContainerName)/\(runLeaf)/\(snapshotFileName)")
         let runFD = try createExclusiveSubdir(parent: containerFD, name: runLeaf)
-        try writeNewRegularFile(in: runFD, name: snapshotFileName, data: corpusBytes)
+        do {
+            try writeNewRegularFile(in: runFD, name: snapshotFileName, data: corpusBytes)
+        } catch let failure {
+            _ = Darwin.unlinkat(containerFD.rawValue, runLeaf, AT_REMOVEDIR)
+            throw failure
+        }
         return RunStagingArea(stagingRoot: stagingRoot, runLeaf: runLeaf)
     }
 
@@ -416,9 +422,18 @@ private extension LiveLocalDistillationExecutor {
         _ = Darwin.unlinkat(runFD.rawValue, snapshotFileName, 0)
     }
 
+    static func removeRunDirectory(stagingRoot: URL, runLeaf: String) {
+        let dirURL = stagingRoot.appending(path: "\(runsContainerName)/\(runLeaf)")
+        try? FileManager.default.removeItem(at: dirURL)
+    }
+
     static func openStagingRoot(_ root: URL) throws(DistillationRunError) -> PosixFileDescriptor {
         guard root.isFileURL, !root.path.utf8.contains(0), !root.pathComponents.contains("..") else {
             throw .pathViolation("staging_root_unavailable_or_symlink")
+        }
+        var statBuf = stat()
+        if Darwin.lstat(root.path, &statBuf) != 0, errno == ENOENT {
+            try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         }
         let fd = Darwin.open(root.path, O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
         guard fd >= 0 else {

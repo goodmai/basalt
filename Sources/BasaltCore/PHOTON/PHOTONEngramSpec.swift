@@ -248,6 +248,8 @@ extension PHOTONQwen4MoEBridgeSpec {
                 || key.hasPrefix("switch_mlp.")
                 || key.contains(".routed_experts.")
                 || key.hasPrefix("routed_experts.")
+                || key.contains(".experts.")
+                || key.hasPrefix("experts.")
         ) {
             return true
         }

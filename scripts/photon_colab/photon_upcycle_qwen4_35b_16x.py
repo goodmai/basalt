@@ -1407,9 +1407,12 @@ def _decode_float_raw(dtype: SafetensorsDType, raw: bytes) -> FloatVector:
 
 def _encode_f32_raw(values: Sequence[float], name: str) -> bytes:
     for val in values:
-        if not math.isfinite(val):
-            raise ValueError(f"Refusing to export non-finite value in tensor {name!r}")
-    return struct.pack(f"<{len(values)}f", *values)
+        if not math.isfinite(val) or abs(val) > 3.4028234663852886e38:
+            raise ValueError(f"Refusing to export non-finite or FP32-overflowing value in tensor {name!r}")
+    try:
+        return struct.pack(f"<{len(values)}f", *values)
+    except OverflowError as exc:
+        raise ValueError(f"Tensor {name!r} overflows float32 range") from exc
 
 
 def _flatten_matrix(mat: FloatMatrix) -> FloatVector:
@@ -1483,6 +1486,8 @@ def build_plan_from_donor_config(raw_config: dict[str, object]) -> tuple[str, Qw
     hc_streams = _opt_int(raw_config, ("hc_stream_count",), default=2)
     gdn_ratio = _opt_int(raw_config, ("gdn_to_qsa_ratio",), default=3)
     raw_bits = _opt_int(raw_config, ("routed_expert_bits",), default=4)
+    if raw_bits not in (3, 4):
+        raise ValueError(f"Unsupported routed_expert_bits {raw_bits}; expected 3 or 4")
     routed_bits: ExpertBitWidth = 3 if raw_bits == 3 else 4
     levels = _opt_int(raw_config, ("levels",), default=2)
     chunk_factors = _opt_int_tuple(

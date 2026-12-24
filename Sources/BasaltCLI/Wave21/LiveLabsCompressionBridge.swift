@@ -106,7 +106,10 @@ enum LiveLabsCompressionBridgeCore {
 
     static func isValidModelID(_ raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !trimmed.isEmpty && !DistillationEndpointRedactor.containsSecretOrLocalPath(trimmed)
+        return !trimmed.isEmpty
+            && trimmed.utf8.count <= maxIdentifierBytes
+            && !trimmed.utf8.contains(0)
+            && !DistillationEndpointRedactor.containsSecretOrLocalPath(trimmed)
     }
 
     static func validateIdentifier(_ raw: String, code: String) throws(LabsCompressionBridgeError) -> String {
@@ -239,8 +242,12 @@ actor LiveLabsCompressionBridge {
     private let modelStateProvider: ModelStateProvider
     private let maxTrackedReceipts: Int
 
-    private var recorded: [ReceiptKey: ReceiptFingerprint] = [:]
-    private var order: [ReceiptKey] = []
+    private struct KindBucket {
+        var entries: [ReceiptKey: ReceiptFingerprint] = [:]
+        var order: [ReceiptKey] = []
+    }
+
+    private var buckets: [LabsReceiptKind: KindBucket] = [:]
     private var inFlight: Set<ReceiptKey> = []
 
     init(
@@ -259,7 +266,7 @@ actor LiveLabsCompressionBridge {
     }
 
     func compressionTrackAvailability(principalID: String) async -> LabsCampaignTrackAvailability {
-        guard LiveLabsCompressionBridgeCore.normalizedPrincipal(principalID, masterPrincipalID: masterPrincipalID) != nil else {
+        guard let owner = LiveLabsCompressionBridgeCore.normalizedPrincipal(principalID, masterPrincipalID: masterPrincipalID) else {
             let reason = principalID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? "empty_principal_id"
                 : "principal_mismatch"
@@ -271,7 +278,7 @@ actor LiveLabsCompressionBridge {
         guard pre.loaded else {
             return LabsCampaignTrackAvailability(trackID: .compressionAlchemy, available: false, unavailableReason: "model_not_loaded")
         }
-        let tracks = await campaignHost.trackAvailability(principalID: principalID)
+        let tracks = await campaignHost.trackAvailability(principalID: owner)
         guard let post = await modelStateProvider() else {
             return LabsCampaignTrackAvailability(trackID: .compressionAlchemy, available: false, unavailableReason: "stale_model_state")
         }
@@ -360,6 +367,8 @@ actor LiveLabsCompressionBridge {
         if let duplicate = try checkExisting(key: key, fingerprint: fingerprint) {
             return duplicate
         }
+        inFlight.insert(key)
+        defer { inFlight.remove(key) }
         try await verifyDistillationArtifactLoad(stagedFileURL: request.stagedFileURL, sha256: validated.sha256)
         let postVerify = try await requireActiveModel(expectedModelID: preModel.modelID, expectedGeneration: preModel.generation)
         let finalFingerprint = ReceiptFingerprint(
@@ -368,11 +377,10 @@ actor LiveLabsCompressionBridge {
             modelGeneration: postVerify.generation,
             payloadDigest: validated.sha256
         )
-        if let duplicate = try checkExisting(key: key, fingerprint: finalFingerprint) {
-            return duplicate
+        if let existing = buckets[key.kind]?.entries[key] {
+            guard existing == finalFingerprint else { throw .receiptConflict }
+            return .duplicateNoOp(receiptID: key.id, kind: key.kind)
         }
-        inFlight.insert(key)
-        defer { inFlight.remove(key) }
         let accepted = await campaignHost.recordCompletedTrainingJob(
             LiveLabsCampaignHost.TrainingJobCompletion(
                 jobID: runID,
@@ -461,7 +469,7 @@ private extension LiveLabsCompressionBridge {
         key: ReceiptKey,
         fingerprint: ReceiptFingerprint
     ) throws(LabsCompressionBridgeError) -> LabsCompressionReceiptOutcome? {
-        if let existing = recorded[key] {
+        if let existing = buckets[key.kind]?.entries[key] {
             guard existing == fingerprint else {
                 throw .receiptConflict
             }
@@ -474,12 +482,14 @@ private extension LiveLabsCompressionBridge {
     }
 
     func storeRecorded(key: ReceiptKey, fingerprint: ReceiptFingerprint) {
-        if recorded[key] == nil {
-            order.append(key)
-            if order.count > maxTrackedReceipts {
-                recorded.removeValue(forKey: order.removeFirst())
+        var bucket = buckets[key.kind] ?? KindBucket()
+        if bucket.entries[key] == nil {
+            bucket.order.append(key)
+            if bucket.order.count > maxTrackedReceipts {
+                bucket.entries.removeValue(forKey: bucket.order.removeFirst())
             }
         }
-        recorded[key] = fingerprint
+        bucket.entries[key] = fingerprint
+        buckets[key.kind] = bucket
     }
 }

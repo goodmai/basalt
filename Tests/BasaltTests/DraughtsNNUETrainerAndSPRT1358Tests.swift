@@ -98,7 +98,7 @@ struct DraughtsNNUETrainer1358Tests {
             features: DraughtsNNUEFeatures(variant: .checkers, featureCount: 128, stm: [128], nstm: [0], totalPieces: 1),
             target: DraughtsNNUETarget(teacherEvalCp: 100, outcomeZ: 0.6)
         )
-        #expect(throws: DraughtsNNUETrainerError.featureMismatch(expected: 128, actual: 128)) {
+        #expect(throws: DraughtsNNUETrainerError.invalidSample("Feature index 128 out of bounds 0..<128")) {
             _ = try DraughtsNNUETrainer.trainVariant(spec: config.checkersSpec, samples: [badIndex], config: config)
         }
         let nanSample = DraughtsNNUETrainSample(features: chk[0].features, target: DraughtsNNUETarget(teacherEvalCp: .nan, outcomeZ: 0.5))

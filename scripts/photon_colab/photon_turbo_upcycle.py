@@ -1145,7 +1145,7 @@ def _parse_safetensors_bytes(raw: bytes, label: str) -> dict[str, TensorData]:
         raise ValueError(f"Safetensors header must be a JSON object: {label}")
     data_buf = raw[8 + header_len :]
     data_len = len(data_buf)
-    tensors: dict[str, TensorData] = {}
+    pending: list[tuple[str, TensorDType, tuple[int, ...], int, int, int]] = []
     spans: list[tuple[int, int, str]] = []
     for key, entry in header_obj.items():
         if key == "__metadata__":
@@ -1157,7 +1157,11 @@ def _parse_safetensors_bytes(raw: bytes, label: str) -> dict[str, TensorData]:
         offsets_val = entry.get("data_offsets")
         if dtype_val not in ("F32", "F16", "BF16"):
             raise ValueError(f"Unsupported tensor dtype {dtype_val!r} for {key!r} in {label}")
-        if not isinstance(shape_val, list) or not all(isinstance(d, int) and not isinstance(d, bool) and d >= 0 for d in shape_val):
+        if (
+            not isinstance(shape_val, list)
+            or len(shape_val) > 16
+            or not all(isinstance(d, int) and not isinstance(d, bool) and d >= 0 for d in shape_val)
+        ):
             raise ValueError(f"Invalid shape {shape_val!r} for {key!r} in {label}")
         if (
             not isinstance(offsets_val, list)
@@ -1168,19 +1172,31 @@ def _parse_safetensors_bytes(raw: bytes, label: str) -> dict[str, TensorData]:
         start, end = int(offsets_val[0]), int(offsets_val[1])
         if start < 0 or end < start or end > data_len:
             raise ValueError(f"Out-of-bounds data_offsets [{start}, {end}] for {key!r} in {label}")
-        spans.append((start, end, key))
+        dtype_lit: TensorDType = dtype_val
+        elem_bytes = 4 if dtype_lit == "F32" else 2
         numel = 1
         for dim in shape_val:
-            numel *= int(dim)
-        dtype_lit: TensorDType = dtype_val
-        values = _decode_tensor_bytes(key, dtype_lit, numel, data_buf[start:end])
-        tensors[key] = TensorData(shape=tuple(int(d) for d in shape_val), values=values)
+            dim_i = int(dim)
+            if dim_i == 0:
+                numel = 0
+                break
+            if numel > (end - start) // elem_bytes // max(1, dim_i) + 1:
+                raise ValueError(f"Tensor shape {shape_val!r} overflows buffer for {key!r} in {label}")
+            numel *= dim_i
+        if numel * elem_bytes != end - start:
+            raise ValueError(f"Tensor byte size mismatch for {key!r} in {label}: expected {numel * elem_bytes}, got {end - start}")
+        spans.append((start, end, key))
+        pending.append((key, dtype_lit, tuple(int(d) for d in shape_val), numel, start, end))
     spans.sort()
     prev_end = 0
     for start, end, key in spans:
         if start < prev_end:
             raise ValueError(f"Overlapping safetensors buffer offsets at {key!r} in {label}")
         prev_end = end
+    tensors: dict[str, TensorData] = {}
+    for key, dtype_lit, shape, numel, start, end in pending:
+        values = _decode_tensor_bytes(key, dtype_lit, numel, data_buf[start:end])
+        tensors[key] = TensorData(shape=shape, values=values)
     if not tensors:
         raise ValueError(f"Safetensors file contains no tensors: {label}")
     return tensors
@@ -1201,7 +1217,10 @@ def encode_f32_safetensors(
         if len(tensor.values) != tensor.numel:
             raise ValueError(f"Tensor {name!r} element count {len(tensor.values)} != shape {tensor.shape}")
         _assert_all_finite(name, tensor.values)
-        packed = struct.pack(f"<{tensor.numel}f", *tensor.values) if tensor.numel > 0 else b""
+        try:
+            packed = struct.pack(f"<{tensor.numel}f", *tensor.values) if tensor.numel > 0 else b""
+        except OverflowError as exc:
+            raise ValueError(f"Tensor {name!r} exceeds float32 range during export") from exc
         end = offset + len(packed)
         header[name] = {
             "dtype": "F32",
@@ -2341,8 +2360,7 @@ def run_real_teacher_eval_sidecar(cfg: TurboUpcycleConfig) -> TurboRunManifestDi
         if (not donor_cfg["tie_word_embeddings"] and "lm_head.weight" in donor_weights)
         else donor_weights["model.embed_tokens.weight"]
     )
-    fp8_report = resolve_fp8_te_dispatch(requested=cfg.fp8_te)
-    fp8_backend: FP8Backend = fp8_report["backend"]
+    fp8_backend: FP8Backend = "bf16_fallback" if cfg.fp8_te else "disabled"
     ce_loss = 0.0
     heartbeat_step = 0
     for tick in range(1, cfg.sidecar_max_ticks + 1):
@@ -2430,8 +2448,7 @@ def run_real_trainer(cfg: TurboUpcycleConfig) -> TurboRunManifestDict:
         )
         for seq in batches
     ]
-    fp8_report = resolve_fp8_te_dispatch(requested=cfg.fp8_te)
-    fp8_backend: FP8Backend = fp8_report["backend"]
+    fp8_backend: FP8Backend = "bf16_fallback" if cfg.fp8_te else "disabled"
     stages = _selected_stages(cfg.stage)
     init_params = student.named_sync_params()
     outer_state = DiLoCoOuterState(

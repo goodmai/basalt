@@ -260,9 +260,26 @@ private enum NemotronDecodePlanner {
               let fc1 = switchMod.children()[unwrapping: "fc1"] as? SwitchLinear,
               let fc2 = switchMod.children()[unwrapping: "fc2"] as? SwitchLinear
         else { return nil }
-        let sharedChildren = mc[unwrapping: "shared_experts"]?.children()
-        let sharedUp = sharedChildren?[unwrapping: "up_proj"] as? Linear
-        let sharedDown = sharedChildren?[unwrapping: "down_proj"] as? Linear
+        var sharedUp: Linear?
+        var sharedDown: Linear?
+        if let sharedMod = mc[unwrapping: "shared_experts"] {
+            let sharedChildren = sharedMod.children()
+            guard let up = sharedChildren[unwrapping: "up_proj"] as? Linear,
+                  let down = sharedChildren[unwrapping: "down_proj"] as? Linear
+            else { return nil }
+            sharedUp = up
+            sharedDown = down
+        }
+        var fc1Latent: Linear?
+        if let mod = mc[unwrapping: "fc1_latent_proj"] {
+            guard let linear = mod as? Linear else { return nil }
+            fc1Latent = linear
+        }
+        var fc2Latent: Linear?
+        if let mod = mc[unwrapping: "fc2_latent_proj"] {
+            guard let linear = mod as? Linear else { return nil }
+            fc2Latent = linear
+        }
         let routerConfig = NemotronFastRouter.Config(
             topK: config.numExpertsPerTok,
             nGroup: config.nGroup,
@@ -273,8 +290,8 @@ private enum NemotronDecodePlanner {
         return NemotronMoELayerPlan(
             norm: norm, gateWeight: gateWeight, gateBias: gateBias, routerConfig: routerConfig,
             fc1: fc1, fc2: fc2,
-            fc1LatentProj: mc[unwrapping: "fc1_latent_proj"] as? Linear,
-            fc2LatentProj: mc[unwrapping: "fc2_latent_proj"] as? Linear,
+            fc1LatentProj: fc1Latent,
+            fc2LatentProj: fc2Latent,
             sharedUp: sharedUp, sharedDown: sharedDown
         )
     }
@@ -507,6 +524,14 @@ extension NemotronLightningModel {
                 guard let mamba = Self.unwrapMambaCache(cache[slot.cacheIndex]),
                       mamba.makeMask(N: 1) == nil
                 else { return false }
+                if let conv = mamba[0],
+                   conv.shape != [1, slot.kernelSize - 1, slot.convDim] {
+                    return false
+                }
+                if let ssm = mamba[1],
+                   ssm.shape != [1, slot.numHeads, slot.headDim, slot.ssmStateSize] {
+                    return false
+                }
             }
         }
         return true

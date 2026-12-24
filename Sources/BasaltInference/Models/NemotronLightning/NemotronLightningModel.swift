@@ -341,8 +341,10 @@ public final class NemotronLightningModel: Module, LLMModel, KVCacheDimensionPro
         if current[unwrapping: "backbone"] !== backbone {
             updates.append(("backbone", backbone))
         }
-        if let lmHead, current[unwrapping: "lm_head"] !== lmHead {
-            updates.append(("lm_head", lmHead))
+        if (current[unwrapping: "lm_head"] as? Linear) !== lmHead {
+            if let lmHead {
+                updates.append(("lm_head", lmHead))
+            }
         }
         if !updates.isEmpty {
             backing.model.update(modules: ModuleChildren.unflattened(updates))
@@ -393,6 +395,7 @@ public final class NemotronLightningModel: Module, LLMModel, KVCacheDimensionPro
             return was1D ? logits.squeezed(axis: 0) : logits
         }
         if let cache, !training, currentBasaltForwardProbe == nil,
+           !(configuration.nGroup > 1 && configuration.topkGroup < configuration.nGroup),
            seqLen == 1, ids.dim(0) == 1,
            let logits = forwardCompiledSingleToken(ids: ids, cache: cache)
         {

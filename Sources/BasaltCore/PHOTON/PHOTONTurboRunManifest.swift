@@ -104,6 +104,13 @@ public struct PHOTONTurboRunManifest: Sendable, Codable, Equatable {
                 reason: "execution_mode (\(executionMode.rawValue)) contradicts synthetic=\(synthetic)"
             )
         }
+        guard Set(completedStages).count == completedStages.count,
+              completedStages.contains(stage) else {
+            throw .modelConfigurationInvalid(
+                path: path,
+                reason: "completed_stages must contain unique stages including current stage \(stage.rawValue)"
+            )
+        }
         if synthetic, fp8Backend == .transformerEngine {
             throw .modelConfigurationInvalid(
                 path: path,

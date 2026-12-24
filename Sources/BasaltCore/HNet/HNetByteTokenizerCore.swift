@@ -16,7 +16,15 @@ public struct HNetByteTokenizerCore: Sendable, Equatable {
         eosTokenID: Int32 = HNetByteTokenizerCore.defaultEOSTokenID,
         padTokenID: Int32? = HNetByteTokenizerCore.defaultPADTokenID
     ) {
-        self.vocabSize = Swift.max(Self.rawByteCount, vocabSize)
+        let resolvedVocab = Swift.max(Self.rawByteCount, vocabSize)
+        guard bosTokenID >= 0 && Int(bosTokenID) < resolvedVocab else {
+            preconditionFailure("bosTokenID out of vocab bounds")
+        }
+        precondition(eosTokenID >= 0 && Int(eosTokenID) < resolvedVocab, "eosTokenID out of vocab bounds")
+        if let padTokenID {
+            precondition(padTokenID >= 0 && Int(padTokenID) < resolvedVocab, "padTokenID out of vocab bounds")
+        }
+        self.vocabSize = resolvedVocab
         self.bosTokenID = bosTokenID
         self.eosTokenID = eosTokenID
         self.padTokenID = padTokenID

@@ -503,7 +503,12 @@ struct LiveLocalDistillationLifecycle1673Tests {
         #expect(done.phase == .completed)
         #expect(done.progress?.step == 4 && done.progress?.totalSteps == 4 && done.progress?.loss == 0.25)
         assertRedacted(done.progress?.redactedMessage)
-        #expect(await engine.sawSnapshotFile && await engine.enteredLease && await engine.releasedLease)
+        let sawSnapshot = await engine.sawSnapshotFile
+        let enteredLease = await engine.enteredLease
+        let releasedLease = await engine.releasedLease
+        #expect(sawSnapshot)
+        #expect(enteredLease)
+        #expect(releasedLease)
         try await verifyPullAndManifest(host: host, done: done, requestID: request.requestID, dirs: dirs)
     }
 

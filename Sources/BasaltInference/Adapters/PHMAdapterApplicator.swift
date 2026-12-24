@@ -107,6 +107,7 @@ public enum PHMAdapterApplicator {
                 parent.update(modules: .unflattened(leafUpdates))
             }
         }
+        model.invalidateCompiledTraces()
     }
 
     public static func parameterCount(in model: Module) -> Int {

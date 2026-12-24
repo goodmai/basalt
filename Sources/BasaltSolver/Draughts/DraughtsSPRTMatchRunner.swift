@@ -46,7 +46,8 @@ public struct DraughtsSPRTMatchConfig: Sendable, Equatable {
         self.bounds = DraughtsSPRTBoundsConfig(
             elo0: base.elo0, elo1: base.elo1, alpha: base.alpha, beta: base.beta, usePentanomial: true
         )
-        self.minPairs = max(1, min(maxPairs, 20))
+        let stageMinPairs = max(1, (DraughtsSPRTLadderConfig.defaultThreeTier.stage(for: tier)?.minGames ?? 40) / 2)
+        self.minPairs = max(1, min(maxPairs, stageMinPairs))
         self.maxPairs = maxPairs
         self.maxPlies = 160
         self.ballotPlies = 3
@@ -209,6 +210,10 @@ public enum DraughtsSPRTMatchRunner {
         }
         let finalCounts = try DraughtsPentanomialCounts(ascendingBuckets: buckets)
         let fairness = try DraughtsSPRTLadder.validateBallotFairness(pairs)
+        if !fairness.isFair {
+            let reason = "unbalanced=\(fairness.unbalancedBallotIds.count), duplicate=\(fairness.duplicateBallotIds.count)"
+            throw .invalidBallot("Unfair ballot pair set: \(reason)")
+        }
         let tiers = try evaluateAllTiers(finalCounts)
         return DraughtsSPRTMatchReport(
             variant: config.variant, tier: config.tier, seed: config.seed,
@@ -269,6 +274,7 @@ extension DraughtsSPRTMatchRunner {
         var turnPly = ballot.turnPly
         var steps = 0
         let maxSteps = max(context.maxPlies * 4, 4)
+        var forfeitedByCandidate: Bool?
         while pos.outcome == .ongoing, turnPly < context.maxPlies, steps < maxSteps {
             let candidateTurn = pos.firstPlayerToMove == candidateWhite
             let side = candidateTurn ? context.candidate : context.baseline
@@ -279,12 +285,18 @@ extension DraughtsSPRTMatchRunner {
             let search = candidateTurn
                 ? pos.matchSearch(config: side.searchConfig, options: options, table: &candidateTable)
                 : pos.matchSearch(config: side.searchConfig, options: options, table: &baselineTable)
-            guard let action = search.bestAction, let step = try? pos.step(action) else { break }
+            guard let action = search.bestAction, let step = try? pos.step(action) else {
+                forfeitedByCandidate = candidateTurn
+                break
+            }
             steps += 1
             if step.sideToMoveChanged {
                 turnPly += 1
                 hashes.append(pos.matchRepetitionHash)
             }
+        }
+        if let forfeitedByCandidate {
+            return forfeitedByCandidate ? .loss : .win
         }
         guard pos.outcome == .sideToMoveLost else { return .draw }
         let firstWon = !pos.firstPlayerToMove
@@ -336,6 +348,10 @@ private enum DraughtsMatchBallotBuilder {
                     pool.append(built)
                 }
             }
+        }
+        if pool.isEmpty {
+            let root = Checkers()
+            pool.append((root, [root.matchRepetitionHash], 0))
         }
         var rng = EnvRNG(seed: seed ^ 0xC8EC_5972_0000_0002)
         shuffle(&pool, rng: &rng)
