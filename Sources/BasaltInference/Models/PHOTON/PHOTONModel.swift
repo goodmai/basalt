@@ -20,6 +20,8 @@ public final class PHOTONModel: Module, LLMModel, KVCacheDimensionProvider {
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
     @ModuleInfo(key: "looped_trunk") public var loopedTrunk: LoopedPHOTONExecutor?
     public package(set) var lastLoopTelemetry: PHOTONLoopRunTelemetry?
+    @ModuleInfo(key: "engram_bridge") public var engramBridge: PHOTONQwen4BridgeAdapter?
+    package var engramCacheRegistry: PHOTONEngramCacheRegistry?
     package var decodeBoostRuntime: PHOTONDecodeBoostRuntime?
 
     private var embedScale: Float {
@@ -63,6 +65,9 @@ public final class PHOTONModel: Module, LLMModel, KVCacheDimensionProvider {
             self._lmHead.wrappedValue = nil
         }
         self._loopedTrunk.wrappedValue = Self.makeLoopedTrunk(config)
+        let engramSetup = Self.makeEngramComponents(for: config)
+        self._engramBridge.wrappedValue = engramSetup.bridge
+        self.engramCacheRegistry = engramSetup.registry
         super.init()
     }
 
@@ -142,14 +147,16 @@ public final class PHOTONModel: Module, LLMModel, KVCacheDimensionProvider {
 
     public func forward(_ inputs: MLXArray, cache: [KVCache]?, mode: PHOTONDecodingMode) -> MLXArray {
         let batchTokens = inputs.ndim == 1 ? inputs.reshaped(1, -1) : inputs
-        if cache == nil,
+        if engramBridge == nil,
            loopedTrunk == nil,
+           cache == nil,
            batchTokens.dim(1) >= compressionRatio,
            batchTokens.dim(1).isMultiple(of: compressionRatio)
         {
             return forwardParallelUncached(batchTokens)
         }
         let levelCaches = resolveLevelCaches(cache)
+        defer { if cache == nil { releaseTransientEngramCache(for: levelCaches[0]) } }
         return forwardStreaming(batchTokens, caches: levelCaches, mode: mode)
     }
 
@@ -193,7 +200,8 @@ extension PHOTONModel {
     ) throws -> PrepareResult {
         let levelCaches = resolveLevelCaches(cache)
         let prefillMode: PHOTONDecodingMode = levelCaches.first?.encoderReleased == true ? .recGen : .hierGen
-        if levelCaches[0].offset == 0,
+        if engramBridge == nil,
+           levelCaches[0].offset == 0,
            prefillMode == .hierGen,
            total > compressionRatio
         {
@@ -307,10 +315,11 @@ extension PHOTONModel {
         mode: PHOTONDecodingMode
     ) -> MLXArray {
         let take = span.dim(1)
+        let engramFeatures = lookupOneXEngram(for: span, cache0: caches[0])
         let decEmb = scaledEmbeddings(decoderEmbedTokens(span))
-        let decOut = levels[0].decoder(decEmb, caches: caches[0].decoderCaches())
+        let decOut = applyDecoderEngram(engramFeatures, to: levels[0].decoder(decEmb, caches: caches[0].decoderCaches()))
         if mode == .hierGen {
-            caches[0].appendEncoderBuffer(scaledEmbeddings(encoderEmbedTokens(span)))
+            caches[0].appendEncoderBuffer(applyEncoderEngram(engramFeatures, to: scaledEmbeddings(encoderEmbedTokens(span))))
         }
         advanceCacheOffsets(caches, by: take)
         return projectLogits(decOut)
@@ -322,14 +331,15 @@ extension PHOTONModel {
         mode: PHOTONDecodingMode
     ) -> MLXArray {
         let take = span.dim(1)
+        let engramFeatures = lookupOneXEngram(for: span, cache0: caches[0])
         var prefixLogits: MLXArray?
         if take > 1 {
             let prefixSpan = span[0..., ..<(take - 1)]
             let decPrefix = levels[0].decoder(scaledEmbeddings(decoderEmbedTokens(prefixSpan)), caches: caches[0].decoderCaches())
-            prefixLogits = projectLogits(decPrefix)
+            prefixLogits = projectLogits(applyDecoderEngramPrefix(engramFeatures, to: decPrefix, length: take - 1))
         }
         if mode == .hierGen {
-            caches[0].appendEncoderBuffer(scaledEmbeddings(encoderEmbedTokens(span)))
+            caches[0].appendEncoderBuffer(applyEncoderEngram(engramFeatures, to: scaledEmbeddings(encoderEmbedTokens(span))))
         }
         let nextTotal = caches[0].offset + take
         let transition = PHOTONChunkScheduleCore.stepTransition(configuration, processedTokenCount: nextTotal)
@@ -341,7 +351,7 @@ extension PHOTONModel {
             mode: mode
         )
         advanceCacheOffsets(caches, by: take)
-        let boundaryLogits = projectLogits(boundaryHidden)
+        let boundaryLogits = projectLogits(applyDecoderEngramSuffix(engramFeatures, to: boundaryHidden))
         if let prefixLogits {
             return concatenated([prefixLogits, boundaryLogits], axis: 1)
         }

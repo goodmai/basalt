@@ -1,0 +1,238 @@
+import Foundation
+import MLX
+import MLXLMCommon
+import MLXNN
+import MLXOptimizers
+import Testing
+@testable import BasaltCore
+@testable import BasaltInference
+
+private enum PHOTONModelEngramRuntimeSupport {
+    static func maxAbsDiff(_ a: MLXArray, _ b: MLXArray) -> Float {
+        let diff = abs(a.asType(.float32) - b.asType(.float32)).max()
+        eval(diff)
+        return diff.item(Float.self)
+    }
+
+    static func greedyTokens(_ logits: MLXArray) -> [Int32] {
+        let ids = argMax(logits, axis: -1).asType(.int32)
+        eval(ids)
+        return ids.asArray(Int32.self)
+    }
+
+    static func parameterBits(_ model: Module) -> [String: [UInt32]] {
+        let flat = model.parameters().flattened()
+        eval(flat.map(\.1))
+        var bits: [String: [UInt32]] = [:]
+        for (key, value) in flat {
+            bits[key] = value.dtype == .uint32
+                ? value.asArray(UInt32.self)
+                : value.asType(.float32).asArray(Float.self).map(\.bitPattern)
+        }
+        return bits
+    }
+
+    static func makeSpec(frozenAtOneX: Bool = true) -> PHOTONEngramSpec {
+        PHOTONEngramSpec(
+            ngramOrders: [2, 3],
+            hashHeadCount: 2,
+            tableSlots: 64,
+            subDim: 4,
+            frozenAtOneX: frozenAtOneX
+        )
+    }
+
+    static func makeBaseConfig() throws -> PHOTONConfiguration {
+        let base = try #require(try TinyModel.make(.photon) as? PHOTONModel)
+        return base.configuration
+    }
+
+    static func makeModel(
+        withEngram: Bool,
+        frozenAtOneX: Bool = true,
+        seed: UInt64 = 1352
+    ) throws -> PHOTONModel {
+        var config = try makeBaseConfig()
+        config.engramSpec = withEngram ? makeSpec(frozenAtOneX: frozenAtOneX) : nil
+        return withRandomState(MLXRandom.RandomState(seed: seed)) {
+            let model = PHOTONModel(config)
+            eval(model)
+            return model
+        }
+    }
+
+    static func makeTokens(batch: Int = 1, length: Int) -> MLXArray {
+        let ids = (0 ..< (batch * length)).map { Int32(($0 * 7 + 3) % 128) }
+        return MLXArray(ids).reshaped(batch, length)
+    }
+
+    static func maxEngramEmbeddingGradient(frozenAtOneX: Bool) throws -> Float? {
+        let model = try makeModel(withEngram: true, frozenAtOneX: frozenAtOneX, seed: 2026)
+        model.unfreeze(recursive: true)
+        eval(model)
+        let beforeBits = parameterBits(model)
+        let tokens = makeTokens(length: 5)
+        let (_, grads) = valueAndGrad(model: model) { (mod: PHOTONModel, arr: [MLXArray]) -> [MLXArray] in
+            [mean(square(mod(arr[0], cache: nil)))]
+        }(model, [tokens])
+        let opt = AdamW(learningRate: 1e-2, weightDecay: 0.0)
+        opt.update(model: model, gradients: grads)
+        eval(model, opt)
+        if frozenAtOneX {
+            let afterBits = parameterBits(model)
+            #expect(afterBits["engram_bridge.engram_table.embedding"] == beforeBits["engram_bridge.engram_table.embedding"])
+        }
+        guard let embGrad = grads.flattened().first(where: { $0.0 == "engram_bridge.engram_table.embedding" })?.1 else {
+            return nil
+        }
+        eval(embGrad)
+        return abs(embGrad).max().item(Float.self)
+    }
+}
+
+@Suite("PHOTONModel 1x Engram PLE runtime wiring (#1352)", .serialized)
+struct PHOTONModelEngramRuntime1352Tests {
+    @Test("PHOTONModel keeps zero Engram overhead and identical outputs when engramSpec is nil")
+    func nilEngramSpecLeavesBaselineUnchanged() throws {
+        let baseline = try withRandomState(MLXRandom.RandomState(seed: 1352)) {
+            let model = try #require(try TinyModel.make(.photon) as? PHOTONModel)
+            eval(model)
+            return model
+        }
+        let configured = try PHOTONModelEngramRuntimeSupport.makeModel(withEngram: false, seed: 1352)
+        #expect(configured.engramBridge == nil)
+        #expect(configured.engramCacheRegistry == nil)
+        #expect(!configured.parameters().flattened().contains(where: { $0.0.hasPrefix("engram_bridge.") }))
+        let tokens = PHOTONModelEngramRuntimeSupport.makeTokens(length: 8)
+        let refLogits = baseline(tokens, cache: nil)
+        let gotLogits = configured(tokens, cache: nil)
+        #expect(PHOTONModelEngramRuntimeSupport.maxAbsDiff(refLogits, gotLogits) == 0)
+        #expect(PHOTONModelEngramRuntimeSupport.greedyTokens(refLogits) == PHOTONModelEngramRuntimeSupport.greedyTokens(gotLogits))
+    }
+
+    @Test("PHOTONModel prefill matches step-by-step and chunked decode with 1x Engram", arguments: [1, 4, 5, 9, 17])
+    func prefillMatchesStepByStepDecodeAcrossLengths(length: Int) throws {
+        let model = try PHOTONModelEngramRuntimeSupport.makeModel(withEngram: true, seed: 1352)
+        let bridge = try #require(model.engramBridge)
+        let tokens = PHOTONModelEngramRuntimeSupport.makeTokens(length: length)
+
+        let prefillCache = try model.newCache(parameters: nil)
+        let prefillLogits = model(tokens, cache: prefillCache)
+        eval(prefillLogits)
+        #expect(prefillLogits.shape == [1, length, model.vocabularySize])
+
+        let stepCache = try model.newCache(parameters: nil)
+        let stepLogitsList = (0 ..< length).map { idx in
+            model(tokens[0..., idx ..< (idx + 1)], cache: stepCache)
+        }
+        let stepLogits = concatenated(stepLogitsList, axis: 1)
+        eval(stepLogits)
+
+        #expect(PHOTONModelEngramRuntimeSupport.greedyTokens(prefillLogits) == PHOTONModelEngramRuntimeSupport.greedyTokens(stepLogits))
+        #expect(PHOTONModelEngramRuntimeSupport.maxAbsDiff(prefillLogits, stepLogits) < 1e-4)
+
+        let prefillLevel0 = try #require(prefillCache.first as? PHOTONLevelCache)
+        let stepLevel0 = try #require(stepCache.first as? PHOTONLevelCache)
+        let prefillEngramCache = try #require(model.engramStepCache(for: prefillLevel0))
+        let stepEngramCache = try #require(model.engramStepCache(for: stepLevel0))
+        #expect(prefillEngramCache.offset == length)
+        #expect(stepEngramCache.offset == length)
+        #expect((stepEngramCache.trailingTokens?.dim(1) ?? 0) <= bridge.engramSpec.maxOrder - 1)
+        if let pTrail = prefillEngramCache.trailingTokens, let sTrail = stepEngramCache.trailingTokens {
+            #expect(PHOTONModelEngramRuntimeSupport.maxAbsDiff(pTrail, sTrail) == 0)
+        }
+
+        if length == 4 {
+            let uncached = model(tokens, cache: nil)
+            #expect(PHOTONModelEngramRuntimeSupport.greedyTokens(uncached) == PHOTONModelEngramRuntimeSupport.greedyTokens(prefillLogits))
+            #expect(PHOTONModelEngramRuntimeSupport.maxAbsDiff(uncached, prefillLogits) < 1e-4)
+        }
+
+        if length > 2 {
+            let chunkCache = try model.newCache(parameters: nil)
+            var parts = [model(tokens[0..., ..<2], cache: chunkCache)]
+            for idx in 2 ..< length {
+                parts.append(model(tokens[0..., idx ..< (idx + 1)], cache: chunkCache))
+            }
+            let chunkLogits = concatenated(parts, axis: 1)
+            #expect(PHOTONModelEngramRuntimeSupport.greedyTokens(chunkLogits) == PHOTONModelEngramRuntimeSupport.greedyTokens(prefillLogits))
+            #expect(PHOTONModelEngramRuntimeSupport.maxAbsDiff(chunkLogits, prefillLogits) < 1e-4)
+        }
+    }
+
+    @Test("Engram bridge actively contributes to PHOTONModel logits and resets on trim to zero")
+    func engramChangesLogitsAndResetsOnTrimZero() throws {
+        let modelNoEngram = try PHOTONModelEngramRuntimeSupport.makeModel(withEngram: false, seed: 42)
+        let modelWithEngram = try PHOTONModelEngramRuntimeSupport.makeModel(withEngram: true, seed: 42)
+        let baseWeights = modelNoEngram.parameters().flattened()
+        modelWithEngram.update(parameters: ModuleParameters.unflattened(Dictionary(uniqueKeysWithValues: baseWeights)))
+        eval(modelWithEngram)
+
+        let tokens = PHOTONModelEngramRuntimeSupport.makeTokens(length: 6)
+        let logitsOff = modelNoEngram(tokens, cache: nil)
+        let logitsOn = modelWithEngram(tokens, cache: nil)
+        #expect(PHOTONModelEngramRuntimeSupport.maxAbsDiff(logitsOff, logitsOn) > 1e-5)
+
+        let cache = try modelWithEngram.newCache(parameters: nil)
+        let firstPass = modelWithEngram(tokens, cache: cache)
+        #expect(cache.trimPHOTONCaches(toTokenOffset: 0))
+        let secondPass = modelWithEngram(tokens, cache: cache)
+        #expect(PHOTONModelEngramRuntimeSupport.maxAbsDiff(firstPass, secondPass) == 0)
+    }
+
+    @Test("recGen prepare bypasses vectorized Engram-unaware prefill and matches streaming logits")
+    func recGenPrepareMatchesStreamingWithEngram() throws {
+        let model = try PHOTONModelEngramRuntimeSupport.makeModel(withEngram: true, seed: 1352)
+        let tokens = PHOTONModelEngramRuntimeSupport.makeTokens(length: 6)
+        let streamCache = try model.newCache(parameters: nil)
+        let streamLogits = model.forward(tokens, cache: streamCache, mode: .hierGen)
+        let expectedLast = streamLogits[0..., (streamLogits.dim(1) - 1)..., 0...]
+
+        let prepareCache = try model.newCache(parameters: nil)
+        var state = LMOutput.State()
+        state[PHOTONModel.decodingModeStateKey] = .recGen
+        let result = try model.prepare(
+            LMInput(tokens: tokens),
+            cache: prepareCache,
+            state: state,
+            prefill: PrefillParameters(stepSize: 4)
+        )
+        guard case .logits(let output) = result else {
+            Issue.record("Expected .logits prepare result for recGen")
+            return
+        }
+        #expect(PHOTONModelEngramRuntimeSupport.greedyTokens(output.logits) == PHOTONModelEngramRuntimeSupport.greedyTokens(expectedLast))
+        #expect(PHOTONModelEngramRuntimeSupport.maxAbsDiff(output.logits, expectedLast) < 1e-4)
+    }
+
+    @Test("PHOTONModel enforces stopGradient immutability on frozen 1x Engram weights while projections train")
+    func frozenEngramTableStaysImmutableInsidePHOTONModel() throws {
+        let tokens = PHOTONModelEngramRuntimeSupport.makeTokens(length: 5)
+        let model = try PHOTONModelEngramRuntimeSupport.makeModel(withEngram: true, frozenAtOneX: true, seed: 2026)
+        let beforeBits = PHOTONModelEngramRuntimeSupport.parameterBits(model)
+        let (_, grads) = valueAndGrad(model: model) { (mod: PHOTONModel, arr: [MLXArray]) -> [MLXArray] in
+            [mean(square(mod(arr[0], cache: nil)))]
+        }(model, [tokens])
+        let gradKeys = Set(grads.flattened().map(\.0))
+        #expect(!gradKeys.contains("engram_bridge.engram_table.embedding"))
+        #expect(gradKeys.contains("engram_bridge.encoder_engram_proj.weight"))
+        #expect(gradKeys.contains("engram_bridge.encoder_engram_gate"))
+        #expect(gradKeys.contains("engram_bridge.decoder_engram_proj.weight"))
+        #expect(gradKeys.contains("engram_bridge.decoder_engram_gate"))
+        let opt = AdamW(learningRate: 1e-2)
+        opt.update(model: model, gradients: grads)
+        eval(model, opt)
+        let afterBits = PHOTONModelEngramRuntimeSupport.parameterBits(model)
+        #expect(afterBits["engram_bridge.engram_table.embedding"] == beforeBits["engram_bridge.engram_table.embedding"])
+        #expect(afterBits["engram_bridge.encoder_engram_proj.weight"] != beforeBits["engram_bridge.encoder_engram_proj.weight"])
+        #expect(afterBits["engram_bridge.decoder_engram_proj.weight"] != beforeBits["engram_bridge.decoder_engram_proj.weight"])
+
+        if let frozenGrad = try PHOTONModelEngramRuntimeSupport.maxEngramEmbeddingGradient(frozenAtOneX: true) {
+            #expect(frozenGrad == 0)
+        }
+        let trainableGrad = try #require(
+            try PHOTONModelEngramRuntimeSupport.maxEngramEmbeddingGradient(frozenAtOneX: false)
+        )
+        #expect(trainableGrad > 0)
+    }
+}
