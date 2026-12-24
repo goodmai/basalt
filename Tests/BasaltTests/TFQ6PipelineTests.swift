@@ -87,7 +87,7 @@ struct TFQ6PipelineTests {
         _ = try await UniversalModelConverter.convertToDirectory(request: shardReq, sourceURL: shardSrc, outputURL: shardTFQ) { _ in }
         #expect(!TFQ6NativeLoader.shardURLs(in: shardTFQ).isEmpty)
         let shardDec = root.appending(component: "shard128-dec")
-        try await UniversalSourceReader.decodeToCanonical(from: shardTFQ, to: shardDec)
+        _ = try UniversalSourceReader.exportTFQ6Shards(from: shardTFQ, to: shardDec, dtype: .bfloat16, onStep: nil)
         let decoded = try loadArrays(url: shardDec.appending(component: "model.safetensors"))
         #expect(decoded["model.layers.0.self_attn.q_proj.weight"]?.shape == [128, 128])
     }
