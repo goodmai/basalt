@@ -243,7 +243,7 @@ package struct TFQ6DenseBuffers {
     package struct Equilibration {
         package let su: MLXArray?
         package let sv: MLXArray?
-        package static let none = Equilibration(su: nil, sv: nil)
+        package static var none: Equilibration { Equilibration(su: nil, sv: nil) }
         package init(su: MLXArray? = nil, sv: MLXArray? = nil) { self.su = su; self.sv = sv }
     }
 
