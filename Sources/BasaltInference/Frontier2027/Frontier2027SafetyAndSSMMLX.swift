@@ -302,10 +302,12 @@ public enum SSMHealthMLX {
         _ current: ArraysCache, previous: ArraysCache?, slotCount: Int, layerIndex: Int
     ) throws(DiagnosticsProbeMathError) -> [SSMHealthAuditReport] {
         var reports: [SSMHealthAuditReport] = []
-        for slot in 0 ..< slotCount {
-            guard let curTensor = current[slot], curTensor.size > 0 else { continue }
+        let curMap = slotMap(for: current)
+        let prevMap = previous.map(slotMap(for:)) ?? [:]
+        for slot in curMap.keys.sorted() where slot < slotCount {
+            guard let curTensor = curMap[slot], curTensor.size > 0 else { continue }
             let cur32 = curTensor.asType(.float32).reshaped([-1])
-            let prevTensor = previous?[slot]
+            let prevTensor = prevMap[slot]
             let prev32: MLXArray
             let delta32: MLXArray
             if let prevTensor, prevTensor.shape == curTensor.shape {
@@ -321,6 +323,20 @@ public enum SSMHealthMLX {
             reports.append(try SSMHealthAuditor.audit(states: stateDoubles, deltas: deltaDoubles, layerIndex: layerIndex))
         }
         return reports
+    }
+
+    private static func slotMap(for cache: ArraysCache) -> [Int: MLXArray] {
+        let values = cache.innerState()
+        let meta = cache.metaState
+        guard meta.count >= 2, let physicalCount = Int(meta[0]), physicalCount >= 0 else {
+            return Dictionary(uniqueKeysWithValues: values.enumerated().map { ($0.offset, $0.element) })
+        }
+        let indices = meta[1].isEmpty ? [] : meta[1].split(separator: ",").compactMap { Int($0) }
+        var map: [Int: MLXArray] = [:]
+        for (valueIndex, slotIndex) in indices.enumerated() where slotIndex >= 0 && slotIndex < physicalCount && valueIndex < values.count {
+            map[slotIndex] = values[valueIndex]
+        }
+        return map
     }
 }
 
