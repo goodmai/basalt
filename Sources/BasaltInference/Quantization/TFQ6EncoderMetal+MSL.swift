@@ -10,7 +10,7 @@ enum TFQ6EncoderSource {
         uint c0 = bc * 128u;
         float4 v = float4(0.0f);
         if (r < origR) {
-            const device float* row = w + ulong(r) * origC;
+            auto row = w + ulong(r) * origC;
             uint i0 = c0 + lane, i1 = i0 + 32u, i2 = i0 + 64u, i3 = i0 + 96u;
             v = float4(
                 i0 < origC ? row[i0] : 0.0f,

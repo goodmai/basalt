@@ -14,11 +14,11 @@ extension TFQ6MetalSource {
         uint r2g = uint(rates[ulong(e) * nbr + rb]);
         uint twg = 4u * r2g;
         float ug = tfq6_unit_f32(r2g);
-        const device uint* Wg = gate_words + ulong(e) * (ulong(nbr) * ulong(n_bc) * 64ul * ulong(twg)) + ulong(rb) * (ulong(n_bc) * 64ul * ulong(twg));
-        const device uint* Wu = up_words + ulong(e) * (ulong(nbr) * ulong(n_bc) * 64ul * ulong(twg)) + ulong(rb) * (ulong(n_bc) * 64ul * ulong(twg));
-        const device half* scg = gate_scales + (ulong(e) * nbr + rb) * n_bc;
-        const device half* scu = up_scales + (ulong(e) * nbr + rb) * n_bc;
-        const device T* xr = x + ulong(row) * origC;
+        auto Wg = gate_words + ulong(e) * (ulong(nbr) * ulong(n_bc) * 64ul * ulong(twg)) + ulong(rb) * (ulong(n_bc) * 64ul * ulong(twg));
+        auto Wu = up_words + ulong(e) * (ulong(nbr) * ulong(n_bc) * 64ul * ulong(twg)) + ulong(rb) * (ulong(n_bc) * 64ul * ulong(twg));
+        auto scg = gate_scales + (ulong(e) * nbr + rb) * n_bc;
+        auto scu = up_scales + (ulong(e) * nbr + rb) * n_bc;
+        auto xr = x + ulong(row) * origC;
         threadgroup float sm_x[128], sm_g[128], sm_u[128];
         uint row_in_tile = lane >> 1, col8 = (lane & 1u) * 8u;
         float acc_g = 0.0f, acc_u = 0.0f;
@@ -31,7 +31,7 @@ extension TFQ6MetalSource {
                     i2 < origC ? float(xr[i2]) : 0.0f, i3 < origC ? float(xr[i3]) : 0.0f
                 );
                 if (HAS_SU) {
-                    const device half* sup = su + ulong(e) * C;
+                    auto sup = su + ulong(e) * C;
                     vx *= float4(float(sup[i0]), float(sup[i1]), float(sup[i2]), float(sup[i3]));
                 }
                 tfq6_fwht128_simd4(vx, ushort(lane));
@@ -63,8 +63,8 @@ extension TFQ6MetalSource {
             tfq6_fwht128_simd4(gv, ushort(lane));
             tfq6_fwht128_simd4(uv, ushort(lane));
             if (HAS_SV) {
-                const device half* svg = gate_sv + ulong(e) * R + r0;
-                const device half* svu = up_sv + ulong(e) * R + r0;
+                auto svg = gate_sv + ulong(e) * R + r0;
+                auto svu = up_sv + ulong(e) * R + r0;
                 gv *= float4(float(svg[lane]), float(svg[lane + 32u]), float(svg[lane + 64u]), float(svg[lane + 96u]));
                 uv *= float4(float(svu[lane]), float(svu[lane + 32u]), float(svu[lane + 64u]), float(svu[lane + 96u]));
             }
@@ -95,9 +95,9 @@ extension TFQ6MetalSource {
             uint r2 = uint(rates[ulong(e) * nbr + rb]);
             uint tw = 4u * r2;
             float unit = tfq6_unit_f32(r2);
-            const device uint* W_rb = words + ulong(e) * (ulong(nbr) * ulong(n_bc) * 64ul * ulong(tw)) + ulong(rb) * (ulong(n_bc) * 64ul * ulong(tw));
-            const device half* sc_row = scales + (ulong(e) * nbr + rb) * n_bc;
-            const device T* xr = act + (ulong(row) * topK + slot) * origC;
+            auto W_rb = words + ulong(e) * (ulong(nbr) * ulong(n_bc) * 64ul * ulong(tw)) + ulong(rb) * (ulong(n_bc) * 64ul * ulong(tw));
+            auto sc_row = scales + (ulong(e) * nbr + rb) * n_bc;
+            auto xr = act + (ulong(row) * topK + slot) * origC;
             float acc = 0.0f;
             for (uint bc = 0u; bc < n_bc; ++bc) {
                 if (sg == 0u) {
@@ -108,7 +108,7 @@ extension TFQ6MetalSource {
                         i2 < origC ? float(xr[i2]) : 0.0f, i3 < origC ? float(xr[i3]) : 0.0f
                     );
                     if (HAS_SU) {
-                        const device half* sup = su + ulong(e) * C;
+                        auto sup = su + ulong(e) * C;
                         vx *= float4(float(sup[i0]), float(sup[i1]), float(sup[i2]), float(sup[i3]));
                     }
                     tfq6_fwht128_simd4(vx, ushort(lane));
@@ -133,7 +133,7 @@ extension TFQ6MetalSource {
                 float4 v = float4(sm_out[lane], sm_out[lane + 32u], sm_out[lane + 64u], sm_out[lane + 96u]);
                 tfq6_fwht128_simd4(v, ushort(lane));
                 if (HAS_SV) {
-                    const device half* svp = sv + ulong(e) * R + r0;
+                    auto svp = sv + ulong(e) * R + r0;
                     v *= float4(float(svp[lane]), float(svp[lane + 32u]), float(svp[lane + 64u]), float(svp[lane + 96u]));
                 }
                 sum_v = fma(v, float4(wt), sum_v);
@@ -164,9 +164,9 @@ extension TFQ6MetalSource {
         uint r2 = uint(rates[ulong(e) * nbr + rb]);
         uint tw = 4u * r2;
         float unit = tfq6_unit_f32(r2);
-        const device uint* W_rb = words + ulong(e) * (ulong(nbr) * ulong(n_bc) * 64ul * ulong(tw)) + ulong(rb) * (ulong(n_bc) * 64ul * ulong(tw));
-        const device half* sc_row = scales + (ulong(e) * nbr + rb) * n_bc;
-        const device T* xr = x + ulong(xPerSlot != 0u ? flatSlot : row) * origC;
+        auto W_rb = words + ulong(e) * (ulong(nbr) * ulong(n_bc) * 64ul * ulong(tw)) + ulong(rb) * (ulong(n_bc) * 64ul * ulong(tw));
+        auto sc_row = scales + (ulong(e) * nbr + rb) * n_bc;
+        auto xr = x + ulong(xPerSlot != 0u ? flatSlot : row) * origC;
         threadgroup float sm_x[128], sm_out[128];
         uint row_in_tile = lane >> 1, col8 = (lane & 1u) * 8u;
         float acc = 0.0f;
@@ -179,7 +179,7 @@ extension TFQ6MetalSource {
                     i2 < origC ? float(xr[i2]) : 0.0f, i3 < origC ? float(xr[i3]) : 0.0f
                 );
                 if (HAS_SU) {
-                    const device half* sup = su + ulong(e) * C;
+                    auto sup = su + ulong(e) * C;
                     vx *= float4(float(sup[i0]), float(sup[i1]), float(sup[i2]), float(sup[i3]));
                 }
                 tfq6_fwht128_simd4(vx, ushort(lane));
@@ -204,7 +204,7 @@ extension TFQ6MetalSource {
             float4 v = float4(sm_out[lane], sm_out[lane + 32u], sm_out[lane + 64u], sm_out[lane + 96u]);
             tfq6_fwht128_simd4(v, ushort(lane));
             if (HAS_SV) {
-                const device half* svp = sv + ulong(e) * R + r0;
+                auto svp = sv + ulong(e) * R + r0;
                 v *= float4(float(svp[lane]), float(svp[lane + 32u]), float(svp[lane + 64u]), float(svp[lane + 96u]));
             }
             device T* yr = out + flatSlot * origR;

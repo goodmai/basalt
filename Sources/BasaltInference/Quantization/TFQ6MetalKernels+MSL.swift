@@ -73,7 +73,8 @@ enum TFQ6MetalSource {
              + (B & 0x0F0F0F0Fu) + ((B >> 4) & 0x0F0F0F0Fu);
     }
 
-    inline void tfq6_decode_lane8(const device uint* w, uint r2, ushort lane, thread char4& w0, thread char4& w1) {
+    template<typename Ptr>
+    inline void tfq6_decode_lane8(Ptr w, uint r2, ushort lane, thread char4& w0, thread char4& w1) {
         uint kSc = TFQ6_KS[r2];
         uint fBits = TFQ6_FB[r2];
         uint wC = TFQ6_WC[r2];
@@ -133,7 +134,7 @@ enum TFQ6MetalSource {
         uint hasSU = meta[3];
         if (row >= M || bc * 128u >= K) return;
         uint c0 = bc * 128u;
-        const device T* xr = x + ulong(row) * origK;
+        auto xr = x + ulong(row) * origK;
         uint i0 = c0 + lane, i1 = i0 + 32u, i2 = i0 + 64u, i3 = i0 + 96u;
         float4 v = float4(
             i0 < origK ? float(xr[i0]) : 0.0f,
@@ -230,9 +231,9 @@ enum TFQ6MetalSource {
         uint r2 = (FIXED_RATE >= 1u) ? uint(FIXED_RATE) : uint(rb_rates[rb]);
         uint tw = 4u * r2;
         float unit = tfq6_unit_f32(r2);
-        const device uint* W_rb = words + rb_woffs[rb];
-        const device half* sc_row = scales + ulong(rb) * n_bc;
-        const device T* x_row = x + ulong(row) * origC;
+        auto W_rb = words + rb_woffs[rb];
+        auto sc_row = scales + ulong(rb) * n_bc;
+        auto x_row = x + ulong(row) * origC;
         threadgroup float sm_x[128];
         threadgroup char sm_xi8[128];
         threadgroup float sm_xsc[1];
@@ -321,8 +322,8 @@ enum TFQ6MetalSource {
         uint r2 = (FIXED_RATE >= 1u) ? uint(FIXED_RATE) : uint(rb_rates[rb]);
         uint tw = 4u * r2;
         float unit = tfq6_unit_f32(r2);
-        const device uint* W_rb = words + rb_woffs[rb];
-        const device half* sc_row = scales + ulong(rb) * n_bc;
+        auto W_rb = words + rb_woffs[rb];
+        auto sc_row = scales + ulong(rb) * n_bc;
         threadgroup float sm_x[8 * 128];
         threadgroup char sm_xi8[8 * 128];
         threadgroup float sm_xsc[8];
@@ -334,7 +335,7 @@ enum TFQ6MetalSource {
         for (uint bc = 0u; bc < n_bc; ++bc) {
             if (sg < nb) {
                 uint c0 = bc * 128u;
-                const device T* xr = x + ulong(m0 + sg) * origC;
+                auto xr = x + ulong(m0 + sg) * origC;
                 uint i0 = c0 + lane, i1 = i0 + 32u, i2 = i0 + 64u, i3 = i0 + 96u;
                 float4 vx = float4(
                     i0 < origC ? float(xr[i0]) : 0.0f,
