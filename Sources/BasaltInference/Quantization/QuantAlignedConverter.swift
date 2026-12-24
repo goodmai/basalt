@@ -326,30 +326,7 @@ extension UniversalModelConverter {
             throw BasaltError.invalidRequestStructure(
                 details: "convert: d4s4 target requires safetensors output format")
         }
-        if case .tfq = request.target {
-            if request.containerFormat != .safetensors {
-                throw BasaltError.invalidRequestStructure(
-                    details: "convert: tfq target requires safetensors output format")
-            }
-            if request.macaqRefine {
-                throw BasaltError.invalidRequestStructure(
-                    details: "convert: macaq refinement is not supported for tfq target")
-            }
-        }
-        if request.target == .hiFloat4 {
-            if request.containerFormat != .safetensors {
-                throw BasaltError.invalidRequestStructure(
-                    details: "convert: hifloat4 target requires safetensors output format")
-            }
-            if request.macaqRefine {
-                throw BasaltError.invalidRequestStructure(
-                    details: "convert: macaq refinement is not supported for hifloat4 target")
-            }
-            if request.calibrationText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
-                throw BasaltError.invalidRequestStructure(
-                    details: "convert: Fisher sensitivity calibration is not yet wired for hifloat4; omit calibration_text for hifloat4:rtn")
-            }
-        }
+        try validateTFQAndHiFloat4Targets(request: request)
         if recipe == .loftq || recipe == .qpissa {
             try LoftQConfig(
                 iterations: recipe == .qpissa ? 1 : (request.loftqIterations ?? 5),

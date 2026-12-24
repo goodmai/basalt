@@ -1,6 +1,16 @@
 import Foundation
 
 public struct TFQ6ShardHeader: Sendable, Equatable {
+    public struct LayoutOffsets: Sendable, Equatable {
+        public let meta: UInt64
+        public let scales: UInt64
+        public let suSv: UInt64
+        public let weights: UInt64
+        public init(meta: UInt64 = UInt64(TFQ6Constants.headerBytes), scales: UInt64, suSv: UInt64, weights: UInt64) {
+            self.meta = meta; self.scales = scales; self.suSv = suSv; self.weights = weights
+        }
+    }
+
     public let magic: UInt32
     public let version: UInt32
     public let numTensors: UInt32
@@ -13,27 +23,22 @@ public struct TFQ6ShardHeader: Sendable, Equatable {
     public let totalWeightWords: UInt64
 
     public init(
-        magic: UInt32 = TFQ6Constants.magicTFP6,
-        version: UInt32 = TFQ6Constants.formatVersion,
+        header: (magic: UInt32, version: UInt32) = (TFQ6Constants.magicTFP6, TFQ6Constants.formatVersion),
         numTensors: UInt32,
         flags: UInt32 = 0,
-        offMeta: UInt64 = UInt64(TFQ6Constants.headerBytes),
-        offScales: UInt64,
-        offSuSv: UInt64,
-        offWeights: UInt64,
-        totalScaleHalfs: UInt64,
-        totalWeightWords: UInt64
+        offsets: LayoutOffsets,
+        counts: (scaleHalfs: UInt64, weightWords: UInt64)
     ) {
-        self.magic = magic
-        self.version = version
+        self.magic = header.magic
+        self.version = header.version
         self.numTensors = numTensors
         self.flags = flags
-        self.offMeta = offMeta
-        self.offScales = offScales
-        self.offSuSv = offSuSv
-        self.offWeights = offWeights
-        self.totalScaleHalfs = totalScaleHalfs
-        self.totalWeightWords = totalWeightWords
+        self.offMeta = offsets.meta
+        self.offScales = offsets.scales
+        self.offSuSv = offsets.suSv
+        self.offWeights = offsets.weights
+        self.totalScaleHalfs = counts.scaleHalfs
+        self.totalWeightWords = counts.weightWords
     }
 
     public static func parse(from raw: UnsafeRawBufferPointer) throws(TFQ6FormatError) -> TFQ6ShardHeader {
@@ -41,16 +46,14 @@ public struct TFQ6ShardHeader: Sendable, Equatable {
             throw .truncated(expected: TFQ6Constants.headerBytes, actual: raw.count)
         }
         let header = TFQ6ShardHeader(
-            magic: readLE32(raw, 0),
-            version: readLE32(raw, 4),
+            header: (readLE32(raw, 0), readLE32(raw, 4)),
             numTensors: readLE32(raw, 8),
             flags: readLE32(raw, 12),
-            offMeta: readLE64(raw, 16),
-            offScales: readLE64(raw, 24),
-            offSuSv: readLE64(raw, 32),
-            offWeights: readLE64(raw, 40),
-            totalScaleHalfs: readLE64(raw, 48),
-            totalWeightWords: readLE64(raw, 56)
+            offsets: LayoutOffsets(
+                meta: readLE64(raw, 16), scales: readLE64(raw, 24),
+                suSv: readLE64(raw, 32), weights: readLE64(raw, 40)
+            ),
+            counts: (readLE64(raw, 48), readLE64(raw, 56))
         )
         try header.validate(fileSize: UInt64(raw.count))
         return header
@@ -72,31 +75,45 @@ public struct TFQ6ShardHeader: Sendable, Equatable {
         let (weightsEnd, weOv) = offWeights.addingReportingOverflow(weightBytes)
         guard !mOv, !meOv, !sOv, !seOv, !wOv, !weOv,
               offMeta >= UInt64(TFQ6Constants.headerBytes),
-              metaEnd <= offScales,
-              scalesEnd <= offSuSv,
-              offSuSv <= offWeights,
-              weightsEnd <= fileSize else {
+              metaEnd <= offScales, scalesEnd <= offSuSv,
+              offSuSv <= offWeights, weightsEnd <= fileSize else {
             throw .overlapOrOverflow(section: "header")
         }
     }
 
     public func encode() -> Data {
         var out = Data(capacity: TFQ6Constants.headerBytes)
-        appendLE32(&out, magic)
-        appendLE32(&out, version)
-        appendLE32(&out, numTensors)
-        appendLE32(&out, flags)
-        appendLE64(&out, offMeta)
-        appendLE64(&out, offScales)
-        appendLE64(&out, offSuSv)
-        appendLE64(&out, offWeights)
-        appendLE64(&out, totalScaleHalfs)
-        appendLE64(&out, totalWeightWords)
+        appendLE32(&out, magic); appendLE32(&out, version)
+        appendLE32(&out, numTensors); appendLE32(&out, flags)
+        appendLE64(&out, offMeta); appendLE64(&out, offScales)
+        appendLE64(&out, offSuSv); appendLE64(&out, offWeights)
+        appendLE64(&out, totalScaleHalfs); appendLE64(&out, totalWeightWords)
         return out
     }
 }
 
 public struct TFQ6TensorMeta: Sendable, Equatable {
+    public struct Geometry: Sendable, Equatable {
+        public let rows: UInt32
+        public let cols: UInt32
+        public let origRows: UInt32
+        public let origCols: UInt32
+        public init(rows: UInt32, cols: UInt32, origRows: UInt32 = 0, origCols: UInt32 = 0) {
+            self.rows = rows; self.cols = cols; self.origRows = origRows; self.origCols = origCols
+        }
+    }
+
+    public struct Stream: Sendable, Equatable {
+        public let wordOff: UInt64
+        public let wordCount: UInt64
+        public let weightXXH64: UInt64
+        public let blockMetaOff: UInt64
+        public init(wordOff: UInt64, wordCount: UInt64, weightXXH64: UInt64, blockMetaOff: UInt64 = 0) {
+            self.wordOff = wordOff; self.wordCount = wordCount
+            self.weightXXH64 = weightXXH64; self.blockMetaOff = blockMetaOff
+        }
+    }
+
     public let name: String
     public let rows: UInt32
     public let cols: UInt32
@@ -122,36 +139,18 @@ public struct TFQ6TensorMeta: Sendable, Equatable {
 
     public init(
         name: String,
-        rows: UInt32,
-        cols: UInt32,
-        origRows: UInt32 = 0,
-        origCols: UInt32 = 0,
-        rateX2: UInt32,
-        flags: UInt32 = 0,
-        scOff: UInt32,
-        suOff: UInt32 = TFQ6Constants.noVec,
-        svOff: UInt32 = TFQ6Constants.noVec,
-        snrDB: Float = 0,
-        wordOff: UInt64,
-        wordCount: UInt64,
-        weightXXH64: UInt64,
-        blockMetaOff: UInt64 = 0
+        geometry: Geometry,
+        encoding: (rateX2: UInt32, flags: UInt32, snrDB: Float),
+        offsets: (sc: UInt32, su: UInt32, sv: UInt32),
+        stream: Stream
     ) {
         self.name = name
-        self.rows = rows
-        self.cols = cols
-        self.origRows = origRows
-        self.origCols = origCols
-        self.rateX2 = rateX2
-        self.flags = flags
-        self.scOff = scOff
-        self.suOff = suOff
-        self.svOff = svOff
-        self.snrDB = snrDB
-        self.wordOff = wordOff
-        self.wordCount = wordCount
-        self.weightXXH64 = weightXXH64
-        self.blockMetaOff = blockMetaOff
+        self.rows = geometry.rows; self.cols = geometry.cols
+        self.origRows = geometry.origRows; self.origCols = geometry.origCols
+        self.rateX2 = encoding.rateX2; self.flags = encoding.flags; self.snrDB = encoding.snrDB
+        self.scOff = offsets.sc; self.suOff = offsets.su; self.svOff = offsets.sv
+        self.wordOff = stream.wordOff; self.wordCount = stream.wordCount
+        self.weightXXH64 = stream.weightXXH64; self.blockMetaOff = stream.blockMetaOff
     }
 
     public static func parse(from raw: UnsafeRawBufferPointer, offset: Int, index: Int) throws(TFQ6FormatError) -> TFQ6TensorMeta {
@@ -162,10 +161,7 @@ public struct TFQ6TensorMeta: Sendable, Equatable {
         var nulFound = false
         for i in 0 ..< 56 {
             let byte = raw[offset + i]
-            if byte == 0 {
-                nulFound = true
-                break
-            }
+            if byte == 0 { nulFound = true; break }
             nameBytes.append(byte)
         }
         guard nulFound, !nameBytes.isEmpty, let decodedName = String(bytes: nameBytes, encoding: .utf8) else {
@@ -173,20 +169,12 @@ public struct TFQ6TensorMeta: Sendable, Equatable {
         }
         return TFQ6TensorMeta(
             name: decodedName,
-            rows: readLE32(raw, offset + 56),
-            cols: readLE32(raw, offset + 60),
-            origRows: readLE32(raw, offset + 64),
-            origCols: readLE32(raw, offset + 68),
-            rateX2: readLE32(raw, offset + 72),
-            flags: readLE32(raw, offset + 76),
-            scOff: readLE32(raw, offset + 80),
-            suOff: readLE32(raw, offset + 84),
-            svOff: readLE32(raw, offset + 88),
-            snrDB: Float(bitPattern: readLE32(raw, offset + 92)),
-            wordOff: readLE64(raw, offset + 96),
-            wordCount: readLE64(raw, offset + 104),
-            weightXXH64: readLE64(raw, offset + 112),
-            blockMetaOff: readLE64(raw, offset + 120)
+            geometry: Geometry(rows: readLE32(raw, offset + 56), cols: readLE32(raw, offset + 60),
+                               origRows: readLE32(raw, offset + 64), origCols: readLE32(raw, offset + 68)),
+            encoding: (readLE32(raw, offset + 72), readLE32(raw, offset + 76), Float(bitPattern: readLE32(raw, offset + 92))),
+            offsets: (readLE32(raw, offset + 80), readLE32(raw, offset + 84), readLE32(raw, offset + 88)),
+            stream: Stream(wordOff: readLE64(raw, offset + 96), wordCount: readLE64(raw, offset + 104),
+                           weightXXH64: readLE64(raw, offset + 112), blockMetaOff: readLE64(raw, offset + 120))
         )
     }
 
@@ -198,20 +186,10 @@ public struct TFQ6TensorMeta: Sendable, Equatable {
         var out = Data(capacity: TFQ6Constants.metaBytes)
         out.append(contentsOf: utf8)
         out.append(contentsOf: repeatElement(UInt8(0), count: 56 - utf8.count))
-        appendLE32(&out, rows)
-        appendLE32(&out, cols)
-        appendLE32(&out, origRows)
-        appendLE32(&out, origCols)
-        appendLE32(&out, rateX2)
-        appendLE32(&out, flags)
-        appendLE32(&out, scOff)
-        appendLE32(&out, suOff)
-        appendLE32(&out, svOff)
-        appendLE32(&out, snrDB.bitPattern)
-        appendLE64(&out, wordOff)
-        appendLE64(&out, wordCount)
-        appendLE64(&out, weightXXH64)
-        appendLE64(&out, blockMetaOff)
+        appendLE32(&out, rows); appendLE32(&out, cols); appendLE32(&out, origRows); appendLE32(&out, origCols)
+        appendLE32(&out, rateX2); appendLE32(&out, flags)
+        appendLE32(&out, scOff); appendLE32(&out, suOff); appendLE32(&out, svOff); appendLE32(&out, snrDB.bitPattern)
+        appendLE64(&out, wordOff); appendLE64(&out, wordCount); appendLE64(&out, weightXXH64); appendLE64(&out, blockMetaOff)
         return out
     }
 }
@@ -225,11 +203,7 @@ public struct TFQ6RowBlockMeta: Sendable, Equatable {
     }
 
     public static func parse(
-        from raw: UnsafeRawBufferPointer,
-        offset: Int,
-        nbr: Int,
-        nbc: Int,
-        expectedWordCount: UInt64
+        from raw: UnsafeRawBufferPointer, offset: Int, nbr: Int, nbc: Int, expectedWordCount: UInt64
     ) throws(TFQ6FormatError) -> TFQ6RowBlockMeta {
         let need = byteCount(nbr: nbr)
         guard nbr > 0, nbc > 0, offset >= 0, offset + need <= raw.count else {
@@ -241,15 +215,11 @@ public struct TFQ6RowBlockMeta: Sendable, Equatable {
         }
         var rates: [UInt8] = []
         rates.reserveCapacity(nbr)
-        for br in 0 ..< nbr {
-            rates.append(raw[offset + br])
-        }
+        for br in 0 ..< nbr { rates.append(raw[offset + br]) }
         var offs: [UInt64] = []
         offs.reserveCapacity(nbr + 1)
         let offsBase = offset + nbr + pad
-        for br in 0 ... nbr {
-            offs.append(readLE64(raw, offsBase + br * 8))
-        }
+        for br in 0 ... nbr { offs.append(readLE64(raw, offsBase + br * 8)) }
         guard offs[0] == 0 else {
             throw .invalidMetadata(name: "rowblk_meta", reason: "word_offs[0] must be 0")
         }
@@ -257,17 +227,11 @@ public struct TFQ6RowBlockMeta: Sendable, Equatable {
         for br in 0 ..< nbr {
             let r = Int(rates[br])
             guard TFQ6Constants.validRatesX2.contains(r) else { throw .invalidRate(r) }
-            guard offs[br] == cur else {
-                throw .invalidMetadata(name: "rowblk_meta", reason: "word_offs mismatch at block \(br)")
-            }
+            guard offs[br] == cur else { throw .invalidMetadata(name: "rowblk_meta", reason: "word_offs mismatch at block \(br)") }
             cur &+= UInt64(nbc) &* 256 &* UInt64(r)
-            guard offs[br + 1] == cur else {
-                throw .invalidMetadata(name: "rowblk_meta", reason: "word_offs end mismatch at block \(br)")
-            }
+            guard offs[br + 1] == cur else { throw .invalidMetadata(name: "rowblk_meta", reason: "word_offs end mismatch at block \(br)") }
         }
-        guard cur == expectedWordCount else {
-            throw .invalidMetadata(name: "rowblk_meta", reason: "total word count mismatch")
-        }
+        guard cur == expectedWordCount else { throw .invalidMetadata(name: "rowblk_meta", reason: "total word count mismatch") }
         return TFQ6RowBlockMeta(rates: rates, wordOffs: offs)
     }
 
@@ -277,9 +241,7 @@ public struct TFQ6RowBlockMeta: Sendable, Equatable {
         var out = Data(capacity: Self.byteCount(nbr: nbr))
         out.append(contentsOf: rates)
         out.append(contentsOf: repeatElement(UInt8(0), count: pad))
-        for off in wordOffs {
-            appendLE64(&out, off)
-        }
+        for off in wordOffs { appendLE64(&out, off) }
         return out
     }
 }

@@ -229,13 +229,8 @@ extension MLXInferenceEngine {
             logger.info("Tucker-3D + GaugeRoPE surgery weights: \(directory.lastPathComponent) runs latent 3D-head KV compression")
             return tucker3d
         }
-        if let qtip = try await QTIPNativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
-            logger.info("Experimental QTIP native weights: \(directory.lastPathComponent) runs bitshift trellis blocks on basalt's Metal decode kernel")
-            return qtip
-        }
-        if let tfq6 = try await TFQ6NativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
-            logger.info("TFQ (TFP6) native weights: \(directory.lastPathComponent) runs zero-LUT pure-ALU int8 trellis on basalt's Metal kernels")
-            return tfq6
+        if let native = try await loadNativeQuantizedTrellis(from: directory) {
+            return native
         }
         if let nf4 = try await NF4NativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
             logger.info("Experimental NF4 native weights: \(directory.lastPathComponent) runs NormalFloat 4-bit blocks on basalt's Metal kernels")
@@ -269,6 +264,18 @@ extension MLXInferenceEngine {
         if let fp8 = try await HFBlockFP8NativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
             logger.info("HF block FP8 weights: \(directory.lastPathComponent) dequantized on load")
             return fp8
+        }
+        return nil
+    }
+
+    private func loadNativeQuantizedTrellis(from directory: URL) async throws -> ModelContainer? {
+        if let qtip = try await QTIPNativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
+            logger.info("Experimental QTIP native weights: \(directory.lastPathComponent) runs bitshift trellis blocks on basalt's Metal decode kernel")
+            return qtip
+        }
+        if let tfq6 = try await TFQ6NativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
+            logger.info("TFQ (TFP6) native weights: \(directory.lastPathComponent) runs zero-LUT pure-ALU int8 trellis on basalt's Metal kernels")
+            return tfq6
         }
         return nil
     }

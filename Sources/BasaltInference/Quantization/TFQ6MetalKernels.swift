@@ -13,23 +13,19 @@ package struct TFQ6LayerParams: Sendable {
     package let useA8: Bool
 
     package init(
-        rows: Int,
-        cols: Int,
-        origRows: Int,
-        origCols: Int,
+        padded: (rows: Int, cols: Int),
+        orig: (rows: Int, cols: Int),
         fixedRateX2: Int,
-        hasSU: Bool,
-        hasSV: Bool,
-        useA8: Bool = false
+        flags: (hasSU: Bool, hasSV: Bool, useA8: Bool) = (false, false, false)
     ) {
-        self.rows = rows
-        self.cols = cols
-        self.origRows = origRows
-        self.origCols = origCols
+        self.rows = padded.rows
+        self.cols = padded.cols
+        self.origRows = orig.rows
+        self.origCols = orig.cols
         self.fixedRateX2 = fixedRateX2
-        self.hasSU = hasSU
-        self.hasSV = hasSV
-        self.useA8 = useA8
+        self.hasSU = flags.hasSU
+        self.hasSV = flags.hasSV
+        self.useA8 = flags.useA8
     }
 }
 
@@ -206,7 +202,7 @@ private let tfq6MoeGateUpSiLUKernel = MLXFast.metalKernel(
     name: "tfq6_moe_gate_up_silu",
     inputNames: ["x", "expert_inds", "gate_words", "up_words", "gate_scales", "up_scales", "rates", "su", "gate_sv", "up_sv", "meta"],
     outputNames: ["out"], source: TFQ6MetalSource.moeGateUpSiLUSource, header: TFQ6MetalSource.header)
-package struct TFQ6SwitchBuffers: Sendable {
+package struct TFQ6SwitchBuffers {
     package let words: MLXArray
     package let scales: MLXArray
     package let rates: MLXArray
@@ -227,7 +223,7 @@ package struct TFQ6SwitchBuffers: Sendable {
     }
 }
 
-package struct TFQ6DenseBuffers: Sendable {
+package struct TFQ6DenseBuffers {
     package let words: MLXArray
     package let scales: MLXArray
     package let rbRates: MLXArray
@@ -238,14 +234,14 @@ package struct TFQ6DenseBuffers: Sendable {
 
     package init(
         words: MLXArray, scales: MLXArray, rbRates: MLXArray, rbWOffs: MLXArray,
-        su: MLXArray? = nil, sv: MLXArray? = nil, params: TFQ6LayerParams
+        equilibration: (su: MLXArray?, sv: MLXArray?) = (nil, nil), params: TFQ6LayerParams
     ) {
         self.words = words
         self.scales = scales
         self.rbRates = rbRates
         self.rbWOffs = rbWOffs
-        self.su = su
-        self.sv = sv
+        self.su = equilibration.su
+        self.sv = equilibration.sv
         self.params = params
     }
 }

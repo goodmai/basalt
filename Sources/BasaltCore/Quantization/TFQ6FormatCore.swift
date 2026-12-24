@@ -67,19 +67,38 @@ public struct TFQ6RateSpec: Sendable, Equatable {
     public var bitsPerWeight: Double { Double(rateX2) * 0.5 }
     public var biasSWAR: UInt32 { biasByte &* 0x0101_0101 }
 
+    public init(
+        rateX2: Int,
+        coarseBits: Int,
+        fineBits: Int,
+        coeffs: (aMul: Int, bMul: Int, biasByte: UInt32),
+        words: (coarse: Int, total: Int),
+        unitBits: UInt32
+    ) {
+        self.rateX2 = rateX2
+        self.coarseBits = coarseBits
+        self.fineBits = fineBits
+        self.aMul = coeffs.aMul
+        self.bMul = coeffs.bMul
+        self.biasByte = coeffs.biasByte
+        self.coarseWords = words.coarse
+        self.totalWords = words.total
+        self.unitBits = unitBits
+    }
+
     public static let allSpecs: [TFQ6RateSpec] = [
-        .init(rateX2: 1, coarseBits: 2, fineBits: 0, aMul: 1, bMul: 0, biasByte: 98, coarseWords: 4, totalWords: 4, unitBits: 0x3D99_999A),
-        .init(rateX2: 2, coarseBits: 4, fineBits: 0, aMul: 1, bMul: 0, biasByte: 98, coarseWords: 8, totalWords: 8, unitBits: 0x3DC2_8F5C),
-        .init(rateX2: 3, coarseBits: 6, fineBits: 0, aMul: 1, bMul: 0, biasByte: 98, coarseWords: 12, totalWords: 12, unitBits: 0x3DD1_EB85),
-        .init(rateX2: 4, coarseBits: 8, fineBits: 0, aMul: 1, bMul: 0, biasByte: 98, coarseWords: 16, totalWords: 16, unitBits: 0x3DE5_6042),
-        .init(rateX2: 5, coarseBits: 6, fineBits: 1, aMul: 1, bMul: 6, biasByte: 92, coarseWords: 12, totalWords: 20, unitBits: 0x3DC7_AE14),
-        .init(rateX2: 6, coarseBits: 8, fineBits: 1, aMul: 1, bMul: 5, biasByte: 93, coarseWords: 16, totalWords: 24, unitBits: 0x3DD9_1687),
-        .init(rateX2: 7, coarseBits: 6, fineBits: 2, aMul: 1, bMul: 3, biasByte: 89, coarseWords: 12, totalWords: 28, unitBits: 0x3DCC_CCCD),
-        .init(rateX2: 8, coarseBits: 8, fineBits: 2, aMul: 2, bMul: 5, biasByte: 53, coarseWords: 16, totalWords: 32, unitBits: 0x3D54_FDF4),
-        .init(rateX2: 9, coarseBits: 6, fineBits: 3, aMul: 3, bMul: 5, biasByte: 3, coarseWords: 12, totalWords: 36, unitBits: 0x3CFD_F3B6),
-        .init(rateX2: 10, coarseBits: 8, fineBits: 3, aMul: 3, bMul: 5, biasByte: 3, coarseWords: 16, totalWords: 40, unitBits: 0x3CFD_F3B6),
-        .init(rateX2: 11, coarseBits: 6, fineBits: 4, aMul: 3, bMul: 2, biasByte: 8, coarseWords: 12, totalWords: 44, unitBits: 0x3D13_74BC),
-        .init(rateX2: 12, coarseBits: 8, fineBits: 4, aMul: 3, bMul: 2, biasByte: 8, coarseWords: 16, totalWords: 48, unitBits: 0x3D16_BB99),
+        .init(rateX2: 1, coarseBits: 2, fineBits: 0, coeffs: (1, 0, 98), words: (4, 4), unitBits: 0x3D99_999A),
+        .init(rateX2: 2, coarseBits: 4, fineBits: 0, coeffs: (1, 0, 98), words: (8, 8), unitBits: 0x3DC2_8F5C),
+        .init(rateX2: 3, coarseBits: 6, fineBits: 0, coeffs: (1, 0, 98), words: (12, 12), unitBits: 0x3DD1_EB85),
+        .init(rateX2: 4, coarseBits: 8, fineBits: 0, coeffs: (1, 0, 98), words: (16, 16), unitBits: 0x3DE5_6042),
+        .init(rateX2: 5, coarseBits: 6, fineBits: 1, coeffs: (1, 6, 92), words: (12, 20), unitBits: 0x3DC7_AE14),
+        .init(rateX2: 6, coarseBits: 8, fineBits: 1, coeffs: (1, 5, 93), words: (16, 24), unitBits: 0x3DD9_1687),
+        .init(rateX2: 7, coarseBits: 6, fineBits: 2, coeffs: (1, 3, 89), words: (12, 28), unitBits: 0x3DCC_CCCD),
+        .init(rateX2: 8, coarseBits: 8, fineBits: 2, coeffs: (2, 5, 53), words: (16, 32), unitBits: 0x3D54_FDF4),
+        .init(rateX2: 9, coarseBits: 6, fineBits: 3, coeffs: (3, 5, 3), words: (12, 36), unitBits: 0x3CFD_F3B6),
+        .init(rateX2: 10, coarseBits: 8, fineBits: 3, coeffs: (3, 5, 3), words: (16, 40), unitBits: 0x3CFD_F3B6),
+        .init(rateX2: 11, coarseBits: 6, fineBits: 4, coeffs: (3, 2, 8), words: (12, 44), unitBits: 0x3D13_74BC),
+        .init(rateX2: 12, coarseBits: 8, fineBits: 4, coeffs: (3, 2, 8), words: (16, 48), unitBits: 0x3D16_BB99),
     ]
 
     public static func spec(forRateX2 rateX2: Int) throws(TFQ6FormatError) -> TFQ6RateSpec {

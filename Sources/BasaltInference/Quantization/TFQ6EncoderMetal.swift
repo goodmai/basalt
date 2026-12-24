@@ -2,7 +2,7 @@ import BasaltCore
 import Foundation
 import MLX
 
-package struct TFQ6EncodedMatrix: Sendable {
+package struct TFQ6EncodedMatrix {
     package let rows: Int
     package let cols: Int
     package let origRows: Int
@@ -158,26 +158,18 @@ package enum TFQ6EncoderMetal {
         let svHost: [UInt16]?
         if let su = enc.su, let sv = enc.sv {
             eval(su, sv)
-            suHost = su.view(.uint16).asArray(UInt16.self)
-            svHost = sv.view(.uint16).asArray(UInt16.self)
+            suHost = su.view(dtype: .uint16).asArray(UInt16.self)
+            svHost = sv.view(dtype: .uint16).asArray(UInt16.self)
         } else {
             suHost = nil
             svHost = nil
         }
-        let scalesU16 = enc.scales.view(.uint16).asArray(UInt16.self)
+        let scalesU16 = enc.scales.view(dtype: .uint16).asArray(UInt16.self)
         return TFQ6ShardTensorInput(
             name: name,
-            rows: enc.rows,
-            cols: enc.cols,
-            origRows: enc.origRows,
-            origCols: enc.origCols,
-            rateX2: rateX2,
-            a8Hadamard: a8Hadamard,
-            snrDB: enc.snrDB,
-            scales: scalesU16,
-            su: suHost,
-            sv: svHost,
-            words: enc.words.asArray(UInt32.self)
+            geometry: .init(rows: enc.rows, cols: enc.cols, origRows: enc.origRows, origCols: enc.origCols),
+            encoding: (rateX2: rateX2, a8Hadamard: a8Hadamard, snrDB: enc.snrDB),
+            payload: .init(scales: scalesU16, su: suHost, sv: svHost, words: enc.words.asArray(UInt32.self))
         )
     }
 }

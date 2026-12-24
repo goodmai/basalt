@@ -1,6 +1,7 @@
 import BasaltCore
 import Foundation
 import MLX
+import MLXLMCommon
 import MLXNN
 
 package final class TFQ6Linear: Linear, Quantized {
@@ -18,37 +19,28 @@ package final class TFQ6Linear: Linear, Quantized {
     package var bits: Int { max(1, (params.fixedRateX2 > 0 ? params.fixedRateX2 : 4) / 2) }
     package var mode: QuantizationMode { .affine }
 
-    package init(
-        words: MLXArray,
-        scales: MLXArray,
-        rbRates: MLXArray,
-        rbWOffs: MLXArray,
-        su: MLXArray? = nil,
-        sv: MLXArray? = nil,
-        bias: MLXArray? = nil,
-        params: TFQ6LayerParams
-    ) {
-        self._words.wrappedValue = words
-        self._scales.wrappedValue = scales
-        self._rbRates.wrappedValue = rbRates
-        self._rbWOffs.wrappedValue = rbWOffs
-        self._su.wrappedValue = su
-        self._sv.wrappedValue = sv
+    package init(buffers: TFQ6DenseBuffers, bias: MLXArray? = nil) {
+        self._words.wrappedValue = buffers.words
+        self._scales.wrappedValue = buffers.scales
+        self._rbRates.wrappedValue = buffers.rbRates
+        self._rbWOffs.wrappedValue = buffers.rbWOffs
+        self._su.wrappedValue = buffers.su
+        self._sv.wrappedValue = buffers.sv
         self._biasParam.wrappedValue = bias
-        let placeholder = MLXArray.zeros([1, 1], dtype: .float16)
-        self.params = params
-        super.init(weight: placeholder, bias: nil)
+        self.params = buffers.params
+        super.init(weight: MLXArray.zeros([1, 1], dtype: .float16), bias: nil)
     }
 
     package var denseBuffers: TFQ6DenseBuffers {
-        TFQ6DenseBuffers(words: words, scales: scales, rbRates: rbRates, rbWOffs: rbWOffs, su: su, sv: sv, params: params)
+        TFQ6DenseBuffers(
+            words: words, scales: scales, rbRates: rbRates, rbWOffs: rbWOffs,
+            equilibration: (su, sv), params: params
+        )
     }
 
     package override func callAsFunction(_ x: MLXArray) -> MLXArray {
         var y = TFQ6MetalKernels.matmul(x, buffers: denseBuffers)
-        if let biasParam {
-            y = y + biasParam.asType(y.dtype)
-        }
+        if let biasParam { y = y + biasParam.asType(y.dtype) }
         return y
     }
 
@@ -59,26 +51,18 @@ package final class TFQ6Linear: Linear, Quantized {
         var offs = [UInt64]()
         offs.reserveCapacity(nbr)
         for br in 0 ..< nbr { offs.append(UInt64(br) * strideWords) }
-        let rbWOffs = MLXArray(offs)
         let params = TFQ6LayerParams(
-            rows: encoded.rows,
-            cols: encoded.cols,
-            origRows: encoded.origRows,
-            origCols: encoded.origCols,
+            padded: (encoded.rows, encoded.cols),
+            orig: (encoded.origRows, encoded.origCols),
             fixedRateX2: encoded.rateX2,
-            hasSU: encoded.su != nil,
-            hasSV: encoded.sv != nil,
-            useA8: useA8
+            flags: (encoded.su != nil, encoded.sv != nil, useA8)
         )
         return TFQ6Linear(
-            words: encoded.words,
-            scales: encoded.scales,
-            rbRates: rbRates,
-            rbWOffs: rbWOffs,
-            su: encoded.su,
-            sv: encoded.sv,
-            bias: bias,
-            params: params
+            buffers: TFQ6DenseBuffers(
+                words: encoded.words, scales: encoded.scales, rbRates: rbRates, rbWOffs: MLXArray(offs),
+                equilibration: (encoded.su, encoded.sv), params: params
+            ),
+            bias: bias
         )
     }
 }
@@ -93,34 +77,22 @@ package final class TFQ6SwitchLinear: SwitchLinear {
     package let params: TFQ6LayerParams
     package let expertCount: Int
 
-    package init(
-        words: MLXArray,
-        scales: MLXArray,
-        rbRates: MLXArray,
-        su: MLXArray? = nil,
-        sv: MLXArray? = nil,
-        expertCount: Int,
-        params: TFQ6LayerParams
-    ) {
-        self._words.wrappedValue = words
-        self._scales.wrappedValue = scales
-        self._rbRates.wrappedValue = rbRates
-        self._su.wrappedValue = su
-        self._sv.wrappedValue = sv
+    package init(buffers: TFQ6SwitchBuffers, expertCount: Int) {
+        self._words.wrappedValue = buffers.words
+        self._scales.wrappedValue = buffers.scales
+        self._rbRates.wrappedValue = buffers.rates
+        self._su.wrappedValue = buffers.su
+        self._sv.wrappedValue = buffers.sv
         self.expertCount = expertCount
-        self.params = params
-        super.init(inputDims: params.origCols, outputDims: params.origRows, numExperts: expertCount, bias: false)
+        self.params = buffers.params
+        super.init(inputDims: buffers.params.origCols, outputDims: buffers.params.origRows, numExperts: expertCount, bias: false)
     }
 
     package var switchBuffers: TFQ6SwitchBuffers {
         TFQ6SwitchBuffers(words: words, scales: scales, rates: rbRates, su: su, sv: sv, params: params)
     }
 
-    package override func callAsFunction(
-        _ x: MLXArray,
-        _ indices: MLXArray,
-        sortedIndices: Bool = false
-    ) -> MLXArray {
+    package override func callAsFunction(_ x: MLXArray, _ indices: MLXArray, sortedIndices: Bool = false) -> MLXArray {
         _ = sortedIndices
         return TFQ6MetalKernels.switchLinear(x: x, expertInds: indices, buffers: switchBuffers)
     }
