@@ -295,11 +295,11 @@ public enum SolverDualRouterV4Loader {
               (st.st_mode & S_IFMT) == S_IFREG,
               st.st_size >= 0,
               st.st_size <= Int64(maxBytes) else {
-            throw TSV4CheckpointError.invalidConfig("Unsafe or oversized checkpoint file: \(url.lastPathComponent)")
+            throw TSV4CheckpointError.invalidManifest("Unsafe or oversized checkpoint file: \(url.lastPathComponent)")
         }
         let data = try handle.read(upToCount: maxBytes + 1) ?? Data()
         guard data.count <= maxBytes else {
-            throw TSV4CheckpointError.invalidConfig("Oversized checkpoint file: \(url.lastPathComponent)")
+            throw TSV4CheckpointError.invalidManifest("Oversized checkpoint file: \(url.lastPathComponent)")
         }
         return data
     }
@@ -353,7 +353,7 @@ public enum SolverDualRouterV4Loader {
                     let n = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
                     if n < 0 {
                         if errno == EINTR { continue }
-                        throw TSV4CheckpointError.invalidConfig("Failed staging checkpoint weights")
+                        throw TSV4CheckpointError.invalidManifest("Failed staging checkpoint weights")
                     }
                     offset += n
                 }
