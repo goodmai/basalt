@@ -1,0 +1,40 @@
+{
+  "runID": "adapter-finetune-linux",
+  "mode": "finetune",
+  "totalSteps": 200,
+  "checkpointInterval": 25,
+  "telemetryInterval": 5,
+  "learningRate": 0.0001,
+  "batchSize": 4,
+  "seqLength": 1024,
+  "seed": 7,
+  "dryRun": true,
+  "adapters": {
+    "compute": "cuda-subprocess",
+    "checkpoint": "atomic-fs",
+    "collector": "nvidia-smi",
+    "sink": "composite"
+  },
+  "transport": {
+    "endpointURL": "http://127.0.0.1:8787/v1/telemetry",
+    "allowedHosts": ["127.0.0.1", "localhost", "::1"],
+    "hmacSecretEnvName": "BASALT_TELEMETRY_SECRET",
+    "maxBatchBytes": 262144,
+    "maxSpoolBytes": 16777216,
+    "timeoutSeconds": 5.0,
+    "allowInsecureLoopbackHTTP": true
+  },
+  "watchdog": {
+    "maxLossSpikeRatio": 3.0,
+    "maxGradNorm": 50.0,
+    "maxTemperatureC": 86.0,
+    "minFreeDiskGB": 8.0,
+    "maxConsecutiveFailures": 3,
+    "deadlineReserveSeconds": 300.0
+  },
+  "paths": {
+    "checkpointDirectory": "/content/swift_trainer/checkpoints",
+    "spoolPath": "/content/swift_trainer/telemetry_spool.jsonl",
+    "workerCommand": "/content/swift_trainer/worker.py"
+  }
+}

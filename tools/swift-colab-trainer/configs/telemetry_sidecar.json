@@ -1,0 +1,39 @@
+{
+  "runID": "telemetry-sidecar-linux",
+  "mode": "telemetry",
+  "totalSteps": 1000,
+  "checkpointInterval": 1000,
+  "telemetryInterval": 1,
+  "learningRate": 0.0001,
+  "batchSize": 1,
+  "seqLength": 1,
+  "seed": 1,
+  "dryRun": false,
+  "adapters": {
+    "compute": "cpu-native",
+    "checkpoint": "atomic-fs",
+    "collector": "nvidia-smi",
+    "sink": "composite"
+  },
+  "transport": {
+    "endpointURL": "http://127.0.0.1:8787/v1/telemetry",
+    "allowedHosts": ["127.0.0.1", "localhost", "::1"],
+    "hmacSecretEnvName": "BASALT_TELEMETRY_SECRET",
+    "maxBatchBytes": 262144,
+    "maxSpoolBytes": 16777216,
+    "timeoutSeconds": 5.0,
+    "allowInsecureLoopbackHTTP": true
+  },
+  "watchdog": {
+    "maxLossSpikeRatio": 4.0,
+    "maxGradNorm": 100.0,
+    "maxTemperatureC": 88.0,
+    "minFreeDiskGB": 5.0,
+    "maxConsecutiveFailures": 3,
+    "deadlineReserveSeconds": 180.0
+  },
+  "paths": {
+    "checkpointDirectory": "/content/swift_trainer/checkpoints",
+    "spoolPath": "/content/swift_trainer/telemetry_spool.jsonl"
+  }
+}
