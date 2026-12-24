@@ -69,9 +69,15 @@ extension PHOTONModel {
         sampling: PHOTONDFlash4Sampling = .greedy,
         completeBoundary: Bool = false
     ) -> PHOTONDFlash4VerificationResult {
-        ensureInitialized(caches: caches, batchSize: 1, dtype: embedDType)
         let effectiveMode = configuration.levels == 1 ? .hierGen : (mode ?? configuration.decodingMode)
         let chunkSize = max(1, configuration.chunkFactors[0])
+        if engramBridge != nil {
+            let preOffset = caches.first?.offset ?? 0
+            let preRemaining = max(1, chunkSize - (preOffset % chunkSize))
+            let preMaxDrafts = anchorToken == nil ? preRemaining : max(0, preRemaining - 1)
+            validateEngramRejectionCoverage(verifyCount: min(draftTokens.count, preMaxDrafts), sampling: sampling)
+        }
+        ensureInitialized(caches: caches, batchSize: 1, dtype: embedDType)
         let remainingCapacity = max(1, chunkSize - (caches[0].offset % chunkSize))
         let options = DFlash4VerifyOptions(
             remainingCapacity: remainingCapacity,
@@ -100,24 +106,25 @@ extension PHOTONModel {
 
 extension PHOTONModel {
     package struct PHOTONDFlash4EngramStepOptions {
-        package let anchorToken: Int?
-        package let draftTokens: [Int]
-        package let remainingCapacity: Int
-        package let caches: [PHOTONLevelCache]
-        package let mode: PHOTONDecodingMode
-        package let completeBoundary: Bool
+        package let anchorToken: Int?, draftTokens: [Int], remainingCapacity: Int
+        package let caches: [PHOTONLevelCache], mode: PHOTONDecodingMode, completeBoundary: Bool
 
-        package init(
-            anchorToken: Int?, draftTokens: [Int], remainingCapacity: Int,
-            caches: [PHOTONLevelCache], mode: PHOTONDecodingMode, completeBoundary: Bool
-        ) {
-            self.anchorToken = anchorToken
-            self.draftTokens = draftTokens
-            self.remainingCapacity = remainingCapacity
-            self.caches = caches
-            self.mode = mode
-            self.completeBoundary = completeBoundary
+        package init(anchorToken: Int?, draftTokens: [Int], remainingCapacity: Int, caches: [PHOTONLevelCache], mode: PHOTONDecodingMode, completeBoundary: Bool) {
+            self.anchorToken = anchorToken; self.draftTokens = draftTokens; self.remainingCapacity = remainingCapacity
+            self.caches = caches; self.mode = mode; self.completeBoundary = completeBoundary
         }
+    }
+
+    private func validateEngramRejectionCoverage(verifyCount: Int, sampling: PHOTONDFlash4Sampling) {
+        guard case .rejection(let temperature, let draftLogits, let accU, let resU) = sampling, temperature > 0 else {
+            return
+        }
+        precondition(draftLogits.ndim == 2 || (draftLogits.ndim == 3 && draftLogits.dim(0) == 1), "draftLogits must have shape [T, V] or [1, T, V]")
+        let dRows = draftLogits.ndim == 3 ? draftLogits[0] : draftLogits
+        precondition(dRows.dim(-1) == vocabularySize, "Draft and target logits must share vocabulary size")
+        precondition(dRows.dim(0) >= verifyCount, "Logit rows must cover all drafted tokens")
+        precondition(accU.count >= verifyCount, "acceptanceUniforms must cover all drafted tokens")
+        precondition(resU.count > verifyCount, "resampleUniforms must cover rejection and boundary steps")
     }
 
     private func evaluateSingleEngramDFlashStep(
@@ -131,13 +138,14 @@ extension PHOTONModel {
             let tok = sampleDFlash4Token(hidden: hidden, sampling: .greedy, stepIndex: stepIndex)
             return (tok == draft, tok)
         case .rejection(let temperature, let draftLogits, let accU, let resU):
-            let stepDraft: MLXArray = (draftLogits.ndim == 3 && stepIndex < draftLogits.dim(1))
+            let stepDraft: MLXArray = draftLogits.ndim == 3
                 ? draftLogits[0..., stepIndex ..< (stepIndex + 1), 0...]
-                : draftLogits
-            let stepAcc = stepIndex < accU.count ? [accU[stepIndex]] : []
-            let stepRes = stepIndex < resU.count ? [resU[stepIndex]] : []
+                : draftLogits[stepIndex ..< (stepIndex + 1), 0...]
             let stepSampling = PHOTONDFlash4Sampling.rejection(
-                temperature: temperature, draftLogits: stepDraft, acceptanceUniforms: stepAcc, resampleUniforms: stepRes
+                temperature: temperature,
+                draftLogits: stepDraft,
+                acceptanceUniforms: [accU[stepIndex]],
+                resampleUniforms: [resU[stepIndex], resU[stepIndex]]
             )
             let outcome = evaluateDFlash4Acceptances(draftTokens: [draft], targetLogits: projectLogits(hidden), sampling: stepSampling)
             guard let tok = outcome.emitted.first else { return nil }
@@ -178,7 +186,7 @@ extension PHOTONModel {
             if verifyDrafts.isEmpty {
                 return (nil, PHOTONDFlash4VerificationResult(draftedCount: 0, acceptedDraftCount: 0, emittedTokens: [], nextPendingToken: nil, trimmedKVPositions: 0, chunkCompleted: false))
             }
-            let h = options.caches[0].lastDecoderOutput ?? MLXArray.zeros([1, 1, configuration.hiddenDim], dtype: embedDType)
+            let h = options.caches[0].lastProjectedHidden ?? options.caches[0].lastDecoderOutput ?? MLXArray.zeros([1, 1, configuration.hiddenDim], dtype: embedDType)
             return (h, nil)
         }
         if verifyDrafts.isEmpty, options.remainingCapacity == 1, !options.completeBoundary {
@@ -205,7 +213,7 @@ extension PHOTONModel {
             guard let step = callbacks.evaluateStep(lastHidden, draft, idx) else { break }
             emitted.append(step.emitted)
             if !step.accepted {
-                if accepted > 0 || options.anchorToken != nil { options.caches[0].lastDecoderOutput = lastHidden }
+                if accepted > 0 || options.anchorToken != nil { options.caches[0].lastProjectedHidden = lastHidden }
                 return PHOTONDFlash4VerificationResult(draftedCount: verifyDrafts.count, acceptedDraftCount: accepted, emittedTokens: emitted, nextPendingToken: step.emitted, trimmedKVPositions: 0, chunkCompleted: false)
             }
             accepted += 1
@@ -218,7 +226,7 @@ extension PHOTONModel {
             }
             lastHidden = forwardSingleStepHidden(token: step.emitted, caches: options.caches, mode: options.mode)
         }
-        if accepted > 0 { options.caches[0].lastDecoderOutput = lastHidden }
+        if accepted > 0 { options.caches[0].lastProjectedHidden = lastHidden }
         return PHOTONDFlash4VerificationResult(draftedCount: verifyDrafts.count, acceptedDraftCount: accepted, emittedTokens: emitted, nextPendingToken: callbacks.pickTail(lastHidden, verifyDrafts.count), trimmedKVPositions: 0, chunkCompleted: false)
     }
 }

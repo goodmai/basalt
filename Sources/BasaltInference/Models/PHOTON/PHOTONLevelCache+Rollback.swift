@@ -14,6 +14,7 @@ package struct PHOTONLevelCacheSnapshot {
     package var engramHistoryCapacity: Int? = nil
     package var engramOffset: Int? = nil
     package var engramTrailingTokens: MLXArray? = nil
+    package var lastProjectedHidden: MLXArray? = nil
 }
 
 package struct PHOTONCacheSnapshot {
@@ -69,7 +70,8 @@ extension PHOTONLevelCache {
             engramMaxOrder: engramStepCache?.maxOrder,
             engramHistoryCapacity: engramStepCache?.historyCapacity,
             engramOffset: engramStepCache?.offset,
-            engramTrailingTokens: engramStepCache?.trailingTokens.map { contiguous($0) }
+            engramTrailingTokens: engramStepCache?.trailingTokens.map { contiguous($0) },
+            lastProjectedHidden: lastProjectedHidden.map { contiguous($0) }
         )
     }
 
@@ -122,6 +124,7 @@ extension PHOTONLevelCache {
         offset = snapshot.offset
         encoderReleased = snapshot.encoderReleased
         engramStepCache = prepared.cache
+        lastProjectedHidden = snapshot.lastProjectedHidden
     }
 }
 
@@ -197,6 +200,7 @@ extension PHOTONLevelCache {
             offset = 0
             encoderReleased = false
             engramStepCache?.reset()
+            lastProjectedHidden = nil
             return true
         }
         if target == currentOffset { return true }

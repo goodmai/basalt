@@ -177,6 +177,7 @@ extension PHOTONModel {
                 caches[0].appendEncoderBuffer(applyEncoderEngram(engramFeatures, to: scaledEmbeddings(encoderEmbedTokens(span))))
             }
             advanceCacheOffsets(caches, by: 1)
+            caches[0].lastProjectedHidden = decOut
             return decOut
         }
         if mode == .hierGen {
@@ -191,7 +192,9 @@ extension PHOTONModel {
             mode: mode
         )
         advanceCacheOffsets(caches, by: 1)
-        return applyDecoderEngramSuffix(engramFeatures, to: boundaryHidden)
+        let projected = applyDecoderEngramSuffix(engramFeatures, to: boundaryHidden)
+        caches[0].lastProjectedHidden = projected
+        return projected
     }
 }
 

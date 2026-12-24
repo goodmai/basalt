@@ -316,6 +316,8 @@ extension PHOTONModel {
             caches[0].appendEncoderBuffer(applyEncoderEngram(engramFeatures, to: scaledEmbeddings(encoderEmbedTokens(span))))
         }
         advanceCacheOffsets(caches, by: take)
+        let lastIdx = decOut.dim(1) - 1
+        if lastIdx >= 0 { caches[0].lastProjectedHidden = decOut[0..., lastIdx ..< (lastIdx + 1), 0...] }
         return projectLogits(decOut)
     }
 
@@ -345,7 +347,9 @@ extension PHOTONModel {
             mode: mode
         )
         advanceCacheOffsets(caches, by: take)
-        let boundaryLogits = projectLogits(applyDecoderEngramSuffix(engramFeatures, to: boundaryHidden))
+        let projectedBoundary = applyDecoderEngramSuffix(engramFeatures, to: boundaryHidden)
+        caches[0].lastProjectedHidden = projectedBoundary
+        let boundaryLogits = projectLogits(projectedBoundary)
         if let prefixLogits {
             return concatenated([prefixLogits, boundaryLogits], axis: 1)
         }

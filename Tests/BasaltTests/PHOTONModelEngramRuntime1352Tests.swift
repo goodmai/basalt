@@ -566,6 +566,62 @@ private enum PHOTONModelEngramR7Support {
         }
         #expect(weaverCaches.allSatisfy { $0.offset == 2 })
         #expect(weaverCaches[0].engramStepCache?.offset == 2)
+        try verifyPositiveTempRejection(model: model, prefix: fullPrompt[0..., ..<1])
+    }
+
+    static func verifyPositiveTempRejection(model: PHOTONModel, prefix: MLXArray) throws {
+        let vocab = model.vocabularySize
+        var row0 = Array<Float>(repeating: -4.0, count: vocab)
+        var row1 = Array<Float>(repeating: -4.0, count: vocab)
+        row0[3] = 8.0
+        row1[9] = 8.0
+        let draft2D = MLXArray(row0 + row1).reshaped(2, vocab)
+        let draft3D = draft2D.reshaped(1, 2, vocab)
+
+        let reject2D = PHOTONDFlash4Sampling.rejection(
+            temperature: 1.0, draftLogits: draft2D, acceptanceUniforms: [0.0, 1.0], resampleUniforms: [0.1, 0.25, 0.7]
+        )
+        let reject3D = PHOTONDFlash4Sampling.rejection(
+            temperature: 1.0, draftLogits: draft3D, acceptanceUniforms: [0.0, 1.0], resampleUniforms: [0.1, 0.25, 0.7]
+        )
+        let c2 = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        let c3 = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        _ = model.forward(prefix, cache: c2, mode: .hierGen)
+        _ = model.forward(prefix, cache: c3, mode: .hierGen)
+        let r2 = model.verifyDFlash4Chunk(anchorToken: 7, draftTokens: [3, 9], caches: c2, mode: .hierGen, sampling: reject2D, completeBoundary: true)
+        let r3 = model.verifyDFlash4Chunk(anchorToken: 7, draftTokens: [3, 9], caches: c3, mode: .hierGen, sampling: reject3D, completeBoundary: true)
+        #expect(r2 == r3 && r2.acceptedDraftCount == 1 && r2.emittedTokens.count == 2 && !r2.chunkCompleted)
+        #expect(c2[0].engramStepCache?.offset == c2[0].offset && c2.restore(from: c2.captureSnapshot()))
+
+        let allAcc2D = PHOTONDFlash4Sampling.rejection(
+            temperature: 1.0, draftLogits: draft2D, acceptanceUniforms: [0.0, 0.0], resampleUniforms: [0.1, 0.2, 0.7]
+        )
+        let allAcc3D = PHOTONDFlash4Sampling.rejection(
+            temperature: 1.0, draftLogits: draft3D, acceptanceUniforms: [0.0, 0.0], resampleUniforms: [0.1, 0.2, 0.7]
+        )
+        let b2 = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        let b3 = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        _ = model.forward(prefix, cache: b2, mode: .hierGen)
+        _ = model.forward(prefix, cache: b3, mode: .hierGen)
+        let a2 = model.verifyDFlash4Chunk(anchorToken: 7, draftTokens: [3, 9], caches: b2, mode: .hierGen, sampling: allAcc2D, completeBoundary: true)
+        let a3 = model.verifyDFlash4Chunk(anchorToken: 7, draftTokens: [3, 9], caches: b3, mode: .hierGen, sampling: allAcc3D, completeBoundary: true)
+        #expect(a2 == a3 && a2.acceptedDraftCount == 2 && a2.chunkCompleted && a2.nextPendingToken != nil)
+        #expect(b2[0].engramStepCache?.offset == b2[0].offset && b2.restore(from: b2.captureSnapshot()))
+
+        let unanch = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        let streamRef = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        let preLogits = model.forward(prefix, cache: unanch, mode: .hierGen)
+        _ = model.forward(prefix, cache: streamRef, mode: .hierGen)
+        var curTok = PHOTONModelEngramRuntimeSupport.greedyTokens(preLogits)[0]
+        var refEmitted: [Int] = []
+        for _ in 0 ..< 3 {
+            refEmitted.append(Int(curTok))
+            let stepLogits = model.forward(MLXArray([curTok]).reshaped(1, 1), cache: streamRef, mode: .hierGen)
+            curTok = PHOTONModelEngramRuntimeSupport.greedyTokens(stepLogits)[0]
+        }
+        let uRes = model.verifyDFlash4Chunk(anchorToken: nil, draftTokens: refEmitted, caches: unanch, mode: .hierGen, completeBoundary: true)
+        #expect(uRes.acceptedDraftCount == 3 && uRes.emittedTokens == refEmitted && uRes.nextPendingToken == Int(curTok) && uRes.chunkCompleted)
+        #expect(unanch[0].engramStepCache?.offset == unanch[0].offset && unanch.restore(from: unanch.captureSnapshot()))
     }
 }
 

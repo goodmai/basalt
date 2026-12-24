@@ -13,14 +13,8 @@ public final class PHOTONLevelCache: KVCache {
     public var offset = 0
     package var slots: [MLXArray?]
     package var engramStepCache: PHOTONEngramStepCache?
-    private var pendingPackedState: [MLXArray]?
-    private var pendingMetaRejected = false
-    private var pendingMetaState: (
-        offset: Int,
-        encoderReleased: Bool,
-        indices: [Int],
-        engramMeta: (maxOrder: Int, offset: Int, hasTrailing: Bool, historyCapacity: Int)?
-    )?
+    package var lastProjectedHidden: MLXArray?
+    private var pendingImport: PendingImport?
 
     package var extraBase: Int { 2 * (encoderLayers + decoderLayers) }
 
@@ -161,6 +155,7 @@ public final class PHOTONLevelCache: KVCache {
         copied.offset = offset
         copied.encoderReleased = encoderReleased
         copied.engramStepCache = engramStepCache?.copy() as? PHOTONEngramStepCache
+        copied.lastProjectedHidden = lastProjectedHidden.map { $0 + MLXArray(Float(0)).asType($0.dtype) }
         return copied
     }
 }
@@ -259,6 +254,7 @@ extension PHOTONLevelCache {
 private extension PHOTONLevelCache {
     typealias ParsedEngramMeta = (maxOrder: Int, offset: Int, hasTrailing: Bool, historyCapacity: Int)
     typealias StagedMetaState = (offset: Int, encoderReleased: Bool, indices: [Int], engramMeta: ParsedEngramMeta?)
+    enum PendingImport { case meta(StagedMetaState), packed([MLXArray]), rejectedMeta }
 
     func parseStrictInt<S: StringProtocol>(_ raw: S) -> Int? {
         guard !raw.isEmpty else { return nil }
@@ -310,15 +306,14 @@ private extension PHOTONLevelCache {
     }
 
     func applyDeserializedState(_ values: [MLXArray]) {
-        if pendingMetaRejected {
-            clearPendingDeserialization()
-            return
-        }
-        if let staged = pendingMetaState {
-            clearPendingDeserialization()
+        switch pendingImport {
+        case .rejectedMeta:
+            pendingImport = nil
+        case .meta(let staged):
+            pendingImport = nil
             commitDeserialized(values: values, meta: staged)
-        } else {
-            pendingPackedState = values
+        case .packed, nil:
+            pendingImport = .packed(values)
         }
     }
 
@@ -348,12 +343,11 @@ private extension PHOTONLevelCache {
             indices: parsedIndices,
             engramMeta: parsedEngram
         )
-        pendingMetaRejected = false
-        if let pending = pendingPackedState {
-            clearPendingDeserialization()
+        if case .packed(let pending) = pendingImport {
+            pendingImport = nil
             commitDeserialized(values: pending, meta: staged)
         } else {
-            pendingMetaState = staged
+            pendingImport = .meta(staged)
         }
     }
 
@@ -394,16 +388,15 @@ private extension PHOTONLevelCache {
     }
 
     func rejectPendingMeta() {
-        let hadPendingState = pendingPackedState != nil
-        pendingPackedState = nil
-        pendingMetaState = nil
-        pendingMetaRejected = !hadPendingState
+        if case .packed = pendingImport {
+            pendingImport = nil
+        } else {
+            pendingImport = .rejectedMeta
+        }
     }
 
     func clearPendingDeserialization() {
-        pendingPackedState = nil
-        pendingMetaState = nil
-        pendingMetaRejected = false
+        pendingImport = nil
     }
 }
 
