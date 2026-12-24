@@ -23,7 +23,7 @@ extension UniversalModelConverter {
     }
 
     private static let canonicalStreamPrefixes = [
-        "nf4:", "flatquant:", "lirquant:", "affine:", "lamq:", "uzu:", "strata:", "strata-sk:", "dense:",
+        "nf4:", "flatquant:", "lirquant:", "affine:", "lamq:", "uzu:", "strata:", "strata-sk:", "tfq:", "dense:",
     ]
 
     private static let canonicalStreamExact: Set<String> = [
@@ -39,7 +39,7 @@ extension UniversalModelConverter {
 
     static func isResidentTarget(_ target: QuantizationTarget) -> Bool {
         switch target {
-        case .denseBF16, .denseFP16, .affine, .mixed, .mxfp4, .nvfp4, .nf4, .d4s4, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK, .hiFloat4:
+        case .denseBF16, .denseFP16, .affine, .mixed, .mxfp4, .nvfp4, .nf4, .d4s4, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK, .hiFloat4, .tfq:
             return false
         case .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqMXFP4, .macaqMoEBudget,
              .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .gaugeRoPE, .tucker3dGaugeRoPE:

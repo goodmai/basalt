@@ -233,6 +233,10 @@ extension MLXInferenceEngine {
             logger.info("Experimental QTIP native weights: \(directory.lastPathComponent) runs bitshift trellis blocks on basalt's Metal decode kernel")
             return qtip
         }
+        if let tfq6 = try await TFQ6NativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
+            logger.info("TFQ (TFP6) native weights: \(directory.lastPathComponent) runs zero-LUT pure-ALU int8 trellis on basalt's Metal kernels")
+            return tfq6
+        }
         if let nf4 = try await NF4NativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
             logger.info("Experimental NF4 native weights: \(directory.lastPathComponent) runs NormalFloat 4-bit blocks on basalt's Metal kernels")
             return nf4

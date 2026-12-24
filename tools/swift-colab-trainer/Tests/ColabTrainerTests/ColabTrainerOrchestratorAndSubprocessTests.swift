@@ -48,7 +48,7 @@ struct ColabTrainerOrchestratorAndSubprocessTests {
         try script.write(to: scriptURL, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
         let cfg = try makeConfig(runID: "cuda-ipc", mode: .train, totalSteps: 2, dir: dir, dryRun: false)
-        let adapter = SubprocessCUDAWorkerAdapter(workerCommand: scriptURL.path, retryPolicy: try RetryPolicy(maxAttempts: 2, baseDelayMs: 10, maxDelayMs: 50, jitterFraction: 0.0))
+        let adapter = SubprocessCUDAWorkerAdapter(workerCommand: "/usr/bin/env", workerArguments: ["python3", scriptURL.path], retryPolicy: try RetryPolicy(maxAttempts: 2, baseDelayMs: 10, maxDelayMs: 50, jitterFraction: 0.0))
         try await adapter.prepare(config: cfg)
         let m1 = try await adapter.trainStep(step: 1, learningRate: 1e-3, config: cfg)
         let snap = try await adapter.exportState(step: 1, loss: m1.loss, learningRate: 1e-3)

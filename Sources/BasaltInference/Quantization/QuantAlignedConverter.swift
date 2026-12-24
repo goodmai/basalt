@@ -326,6 +326,16 @@ extension UniversalModelConverter {
             throw BasaltError.invalidRequestStructure(
                 details: "convert: d4s4 target requires safetensors output format")
         }
+        if case .tfq = request.target {
+            if request.containerFormat != .safetensors {
+                throw BasaltError.invalidRequestStructure(
+                    details: "convert: tfq target requires safetensors output format")
+            }
+            if request.macaqRefine {
+                throw BasaltError.invalidRequestStructure(
+                    details: "convert: macaq refinement is not supported for tfq target")
+            }
+        }
         if request.target == .hiFloat4 {
             if request.containerFormat != .safetensors {
                 throw BasaltError.invalidRequestStructure(

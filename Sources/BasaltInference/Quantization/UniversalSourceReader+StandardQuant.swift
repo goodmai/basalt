@@ -64,6 +64,15 @@ extension UniversalSourceReader {
                 requiresCanonicalDecode: true
             )
         }
+        if quantMethod == "tfq6" || quantMethod == "tfp6" || mode == "tfq6" || mode == "tfp6" {
+            let rx2 = (quant["rate_x2"] as? NSNumber)?.intValue ?? 6
+            return DetectedSourceCheckpoint(
+                format: String(format: "tfq:%.1f", Double(rx2) * 0.5),
+                effectiveBPW: Double(rx2) * 0.5 + 0.001,
+                totalBytes: bytes,
+                requiresCanonicalDecode: true
+            )
+        }
         if mode == "nvfp4" {
             let hasGlobal = hasGlobalScale(in: directory, quant: quant)
             return DetectedSourceCheckpoint(

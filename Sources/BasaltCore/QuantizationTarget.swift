@@ -94,6 +94,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
     case lamqNested4
     case strataSK(bpw: Double)
     case hiFloat4
+    case tfq(rateX2: Int)
 
     public var specString: String {
         switch self {
@@ -129,6 +130,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
         case .lamqNested4: "lamq:nested4"
         case .strataSK(let bpw): String(format: "strata-sk:%.2f", bpw)
         case .hiFloat4: "hifloat4"
+        case .tfq(let r): String(format: "tfq:%.1f", Double(r) * 0.5)
         }
     }
 
@@ -161,6 +163,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
         case .lamqNested4: "LAMQ-Nested4"
         case .strataSK(let bpw): String(format: "Strata-SK-%.2fbpw", bpw)
         case .hiFloat4: "HiFloat4"
+        case .tfq(let r): String(format: "TFQ-%.1fbpw", Double(r) * 0.5)
         }
     }
 
@@ -180,7 +183,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
 
     public var supportsPVTune: Bool {
         switch self {
-        case .denseBF16, .denseFP16, .macaqLearnedLevels, .macaqVectorCodebook, .gsqRCO, .ggufQ2_0, .d4s4, .gaugeRoPE, .tucker3dGaugeRoPE, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK, .hiFloat4: false
+        case .denseBF16, .denseFP16, .macaqLearnedLevels, .macaqVectorCodebook, .gsqRCO, .ggufQ2_0, .d4s4, .gaugeRoPE, .tucker3dGaugeRoPE, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK, .hiFloat4, .tfq: false
         default: true
         }
     }
@@ -189,7 +192,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
         switch self {
         case .affine, .mixed, .mxfp4, .nvfp4, .nf4, .macaqAffine, .macaqLearnedLevels, .macaqMXFP4, .macaqMoEBudget:
             true
-        case .denseBF16, .denseFP16, .macaqVectorCodebook, .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .d4s4, .gaugeRoPE, .tucker3dGaugeRoPE, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK, .hiFloat4:
+        case .denseBF16, .denseFP16, .macaqVectorCodebook, .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .d4s4, .gaugeRoPE, .tucker3dGaugeRoPE, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK, .hiFloat4, .tfq:
             false
         }
     }
@@ -216,6 +219,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
         case .lamqLloydMax(let b): Double(b) + 0.25
         case .lamqNested4: 4.08
         case .hiFloat4: FisherQuantHiFloat4Core.effectiveBitsPerWeight
+        case .tfq(let r): Double(r) * 0.5 + 0.001
         }
     }
 
@@ -226,6 +230,8 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
             "macaq:affine:2:64", "macaq:affine:3:64", "macaq:affine:4:64", "macaq-lv:4:64", "macaq-vq:65536:64", "macaq:mxfp4", "macaq:moe:2.8",
             "flatquant:3:64", "flatquant:4:64", "lirquant:3:64:128", "lirquant:4:64:128",
             "qtip:2.0", "qtip:2.5", "qtip:3.0", "qtip-budget:2.75", "gsq-rco:3.0", "strata-sk:3.0", "hifloat4", "q2_0", "d4s4",
+            "tfq:0.5", "tfq:1.0", "tfq:1.5", "tfq:2.0", "tfq:2.5", "tfq:3.0",
+            "tfq:3.5", "tfq:4.0", "tfq:4.5", "tfq:5.0", "tfq:5.5", "tfq:6.0",
             "lamq:rtr0p5", "lamq:rtr2", "lamq:rtr3", "lamq:rtr4", "lamq:ht2", "lamq:ht3",
             "lamq:lm4", "lamq:lm5", "lamq:lm6", "lamq:lm8", "lamq:nested4",
             "dense:bf16", "dense:f16", "gaugerope", "tucker3d-gaugerope",
@@ -249,7 +255,8 @@ extension QuantizationTarget {
             ?? parseBasisTransform(head: head, parts: parts)
             ?? parseCalibrated(head: head, parts: parts)
             ?? parseLAMQ(head: head, parts: parts)
-            ?? parseStrataSK(head: head, parts: parts) {
+            ?? parseStrataSK(head: head, parts: parts)
+            ?? parseTFQ(head: head, parts: parts) {
             return parsed
         }
         throw .invalidRequestStructure(details: "convert: unsupported target '\(raw)'")
@@ -376,6 +383,27 @@ extension QuantizationTarget {
         if parts.count == 1 { return .strataSK(bpw: 3.0) }
         guard parts.count == 2, let bpw = Double(parts[1]), bpw.isFinite, (1.5 ... 8.5).contains(bpw) else { return nil }
         return .strataSK(bpw: bpw)
+    }
+
+    private static let tfqTierAliases: [String: Int] = [
+        "micro": 4, "tiny": 4, "20": 4, "tfq-20": 4,
+        "compact": 5, "25": 5, "tfq-25": 5,
+        "balanced": 6, "home": 6, "30": 6, "tfq-30": 6,
+        "35": 7, "tfq-35": 7,
+        "pro": 8, "high": 8, "40": 8, "tfq-40": 8,
+        "ultra": 9, "45": 9, "tfq-45": 9,
+    ]
+
+    private static func parseTFQ(head: String, parts: [String]) -> QuantizationTarget? {
+        guard head == "tfq" || head == "tfq6" || head == "tfp6" else { return nil }
+        if parts.count == 1 { return .tfq(rateX2: 6) }
+        guard parts.count == 2 else { return nil }
+        let token = parts[1]
+        if let aliasRate = tfqTierAliases[token] { return .tfq(rateX2: aliasRate) }
+        guard let bpw = Double(token), bpw.isFinite else { return nil }
+        let rx2 = (bpw * 2.0).rounded()
+        guard abs(bpw * 2.0 - rx2) < 1e-6, TFQ6Constants.validRatesX2.contains(Int(rx2)) else { return nil }
+        return .tfq(rateX2: Int(rx2))
     }
 
     private static let lamqTargets: [String: QuantizationTarget] = [

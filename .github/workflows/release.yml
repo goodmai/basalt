@@ -79,9 +79,57 @@ jobs:
           echo "green=$GREEN" >> "$GITHUB_OUTPUT"
           echo "unit-tests.yml green on ${SHA}: $GREEN"
 
+  colab-trainer-linux:
+    name: Build Colab Orchestrator (Linux x86_64 static)
+    needs: main-tests
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    container:
+      image: swift:6.4.2-noble
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.main-tests.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Test Colab orchestrator on Linux x86_64
+        run: swift test --package-path tools/swift-colab-trainer --parallel
+
+      - name: Build static Linux x86_64 binary
+        run: |
+          VERSION=${{ needs.main-tests.outputs.tag }}
+          swift sdk list 2>/dev/null | grep -q "static-linux" || \
+            swift sdk install https://download.swift.org/swift-6.4.2-release/static-sdk/swift-6.4.2-RELEASE/swift-6.4.2-RELEASE_static-linux-0.1.0.artifactbundle.tar.gz \
+              --checksum 3786b179936d9cc9e266dd506bd1654176358d7b25288e243359f4d17cc4dc5a
+          bash tools/swift-colab-trainer/scripts/build_linux_x86_64.sh \
+            --backend static-sdk --config release \
+            --output-dir .build/colab-trainer-linux
+          .build/colab-trainer-linux/basalt-colab-trainer self-check
+          LIN_DIR=basalt-colab-trainer-linux-x86_64
+          rm -rf "$LIN_DIR" && mkdir -p "$LIN_DIR/scripts"
+          cp .build/colab-trainer-linux/basalt-colab-trainer "$LIN_DIR/basalt-colab-trainer"
+          cp -R tools/swift-colab-trainer/configs "$LIN_DIR/configs"
+          cp tools/swift-colab-trainer/scripts/deploy_and_run_colab.sh tools/swift-colab-trainer/scripts/host_telemetry_receiver.py "$LIN_DIR/scripts/"
+          chmod +x "$LIN_DIR/basalt-colab-trainer" "$LIN_DIR/scripts/deploy_and_run_colab.sh"
+          tar -czf "basalt-colab-trainer-$VERSION-linux-x86_64.tar.gz" "$LIN_DIR"
+          cp "basalt-colab-trainer-$VERSION-linux-x86_64.tar.gz" basalt-colab-trainer-linux-x86_64.tar.gz
+
+      - name: Upload Linux x86_64 orchestrator artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.0
+        with:
+          name: colab-trainer-linux
+          path: |
+            basalt-colab-trainer-*-linux-x86_64.tar.gz
+            basalt-colab-trainer-linux-x86_64.tar.gz
+
   release:
     name: Build and Release
-    needs: main-tests
+    needs: [main-tests, colab-trainer-linux]
     if: ${{ !cancelled() }}
     runs-on: xcode-27
     timeout-minutes: 180
@@ -187,6 +235,31 @@ jobs:
           cat basalt-sha256.txt
           ls -lh basalt-*.tar.gz
 
+      - name: Download Colab Orchestrator (Linux x86_64 static)
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: colab-trainer-linux
+          path: .
+
+      - name: Package the Colab orchestrator binary (macOS arm64) and hash orchestrator tarballs
+        id: colab_orchestrator
+        run: |
+          VERSION=${{ needs.main-tests.outputs.tag }}
+          swift build --package-path tools/swift-colab-trainer -c release --product basalt-colab-trainer -Xswiftc -warnings-as-errors
+          MAC_BIN="$(swift build --package-path tools/swift-colab-trainer -c release --show-bin-path)/basalt-colab-trainer"
+          "$MAC_BIN" self-check
+          MAC_DIR=basalt-colab-trainer-macos-arm64
+          rm -rf "$MAC_DIR" && mkdir -p "$MAC_DIR/scripts"
+          cp "$MAC_BIN" "$MAC_DIR/basalt-colab-trainer"
+          cp -R tools/swift-colab-trainer/configs "$MAC_DIR/configs"
+          cp tools/swift-colab-trainer/scripts/deploy_and_run_colab.sh tools/swift-colab-trainer/scripts/host_telemetry_receiver.py "$MAC_DIR/scripts/"
+          chmod +x "$MAC_DIR/basalt-colab-trainer" "$MAC_DIR/scripts/deploy_and_run_colab.sh"
+          tar -czf "basalt-colab-trainer-$VERSION-macos-arm64.tar.gz" "$MAC_DIR"
+          cp "basalt-colab-trainer-$VERSION-macos-arm64.tar.gz" basalt-colab-trainer-macos-arm64.tar.gz
+          shasum -a 256 basalt-colab-trainer-*.tar.gz >> basalt-sha256.txt
+          cat basalt-sha256.txt
+          ls -lh basalt-colab-trainer-*.tar.gz
+
       - name: Hash the source tarball
         id: pkg
         run: |
@@ -215,6 +288,13 @@ jobs:
             ```bash
             curl -fsSL https://github.com/${{ github.repository }}/releases/latest/download/basalt-macos-arm64.tar.gz | tar -xz
             ./basalt-macos-arm64/basalt serve --model goodmai/Qwen3.8-27B-PV-MACaQ-3bit-Affine-MLX --speculative-lookup --rest
+            ```
+
+            Prebuilt Colab Orchestrator binaries (`basalt-colab-trainer`, static Linux `x86_64` musl + macOS `arm64`):
+
+            ```bash
+            curl -fsSL https://github.com/${{ github.repository }}/releases/latest/download/basalt-colab-trainer-linux-x86_64.tar.gz | tar -xz
+            curl -fsSL https://github.com/${{ github.repository }}/releases/latest/download/basalt-colab-trainer-macos-arm64.tar.gz | tar -xz
             ```
 
             Or with Homebrew:

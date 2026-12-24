@@ -109,6 +109,7 @@ extension ModelInspector {
             else if !isLegacy { mode = qMethod == "nf4" ? "nf4" : quantization["mode"] as? String }
             else { mode = (qMethod == nil || qMethod == "mlx") ? (quantization["mode"] as? String) : quantization["quant_method"] as? String }
             applyHiFloat4Defaults(quantization, qMethod: qMethod)
+            applyTFQ6Defaults(quantization, qMethod: qMethod)
             for (layer, value) in quantization {
                 if let override = value as? [String: Any], let size = override["group_size"] as? Int {
                     layerGroupSizes[layer] = size
@@ -166,6 +167,15 @@ extension ModelInspector.QuantizationConfig {
         bits = bits ?? 4
         groupSize = groupSize ?? (quantization["group1_size"] as? Int)
     }
+
+    mutating func applyTFQ6Defaults(_ quantization: [String: Any], qMethod: String?) {
+        guard qMethod == "tfq6" || qMethod == "tfp6" || mode?.lowercased() == "tfq6" || mode?.lowercased() == "tfp6" else { return }
+        mode = "tfq6"
+        if bits == nil, let rx2 = (quantization["rate_x2"] as? NSNumber)?.intValue {
+            bits = max(1, Int((Double(rx2) * 0.5).rounded(.down)))
+        }
+        groupSize = groupSize ?? 128
+    }
 }
 
 extension ModelInspector {
@@ -201,6 +211,9 @@ extension ModelInspector {
             return BitWidth(bits: 2, description: "2-bit quantized (D4S4)")
         } else if config.mode?.lowercased() == "hifloat4" {
             return BitWidth(bits: 4, description: "4-bit quantized (HiFloat4, ~5.125 bpw)")
+        } else if config.mode?.lowercased() == "tfq6" || config.mode?.lowercased() == "tfp6" {
+            let b = config.bits ?? 2
+            return BitWidth(bits: b, description: "\(b)-bit quantized (TFQ TFP6 pure-ALU trellis)")
         } else if dtypes.contains("I8") || dtypes.contains("U8") {
             return BitWidth(bits: 8, description: "8-bit quantized")
         } else if dtypes.contains("F16") || dtypes.contains("BF16") || configDtype?.contains("float16") == true {

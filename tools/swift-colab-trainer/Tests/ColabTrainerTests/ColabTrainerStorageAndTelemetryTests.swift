@@ -107,25 +107,32 @@ struct ColabTrainerStorageAndTelemetryTests {
 
     private func runLocal503Stub() throws -> (process: Process, port: Int?, terminate: () -> Void, waitUntilExit: () -> Void) {
         let py = """
-        import http.server, json
+        import http.server, json, sys
         class H(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
             def log_message(self, *a): pass
             def do_POST(self):
                 n = int(self.headers.get('Content-Length','0')); body = json.loads(self.rfile.read(n))
                 code = 503 if body['seq'] == 1 else 200
                 raw = json.dumps({'status':'accepted','runID':body['runID'],'generationID':body['generationID'],'epoch':body['epoch'],'seq':body['seq']}).encode()
-                self.send_response(code); self.send_header('Content-Type','application/json'); self.send_header('Content-Length',str(len(raw))); self.end_headers(); self.wfile.write(raw)
+                self.send_response(code); self.send_header('Content-Type','application/json'); self.send_header('Content-Length',str(len(raw))); self.send_header('Connection','close'); self.end_headers(); self.wfile.write(raw); self.wfile.flush()
         s = http.server.HTTPServer(('127.0.0.1', 0), H)
+        s.timeout = 2.0
         print(s.server_address[1], flush=True)
-        s.serve_forever()
+        for _ in range(8):
+            s.handle_request()
+        s.server_close()
         """
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         proc.arguments = ["python3", "-c", py]
         let out = Pipe()
         proc.standardOutput = out
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
         try proc.run()
         let lineData = out.fileHandleForReading.readLineOrPrefix(maxBytes: 64)
+        try? out.fileHandleForReading.close()
         let port = Int(String(decoding: lineData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
         return (proc, port, { proc.terminate() }, { proc.waitUntilExit() })
     }

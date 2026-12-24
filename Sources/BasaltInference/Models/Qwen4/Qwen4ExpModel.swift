@@ -56,15 +56,33 @@ package final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
         probe?.routerTopK(layer: layerIdx, indices: indices, gates: weights)
         if let fused = fusedDecodeForward(x, indices: indices, weights: weights) { return fused }
         if let fusedVerify = fusedVerifyForward(x, indices: indices, weights: weights) { return fusedVerify }
-        let expertOut = switchMLP(x, indices)
-        let sharedOut = sharedExpert?(x)
-        let sharedGateLogit = sharedOut != nil ? sharedExpertGate?(x) : nil
-        if !training, let fused = Qwen4FusedOps.moeReduceAddSharedGPU(
-            expertOut: expertOut, weights: weights, sharedOut: sharedOut, sharedGate: sharedGateLogit
-        ) { return fused }
-        let out = (expertOut.asType(.float32) * weights.expandedDimensions(axis: -1)).sum(axis: -2).asType(x.dtype)
-        guard let sharedOut else { return out }
-        if let sharedGateLogit {
+        let out: MLXArray
+        let kids = switchMLP.children()
+        if let gateTFQ = kids["gate_proj"] as? TFQ6SwitchLinear,
+           let upTFQ = kids["up_proj"] as? TFQ6SwitchLinear,
+           let downTFQ = kids["down_proj"] as? TFQ6SwitchLinear {
+            let leading = Array(x.shape.dropLast())
+            let fusedMoE = TFQ6MetalKernels.fusedMoE(
+                x: x, expertInds: indices, routerWeights: weights,
+                gate: gateTFQ.switchBuffers, up: upTFQ.switchBuffers, down: downTFQ.switchBuffers
+            )
+            out = fusedMoE.reshaped(leading + [x.dim(-1)])
+        } else {
+            let expertOut = switchMLP(x, indices)
+            let sharedOut = sharedExpert?(x)
+            let sharedGateLogit = sharedOut != nil ? sharedExpertGate?(x) : nil
+            if !training, let fused = Qwen4FusedOps.moeReduceAddSharedGPU(
+                expertOut: expertOut, weights: weights, sharedOut: sharedOut, sharedGate: sharedGateLogit
+            ) { return fused }
+            let reduced = (expertOut.asType(.float32) * weights.expandedDimensions(axis: -1)).sum(axis: -2).asType(x.dtype)
+            guard let sharedOut else { return reduced }
+            if let sharedGateLogit {
+                return reduced + sigmoid(sharedGateLogit.asType(.float32)).asType(sharedOut.dtype) * sharedOut
+            }
+            return reduced + sharedOut
+        }
+        guard let sharedOut = sharedExpert?(x) else { return out }
+        if let sharedGateLogit = sharedExpertGate?(x) {
             return out + sigmoid(sharedGateLogit.asType(.float32)).asType(sharedOut.dtype) * sharedOut
         }
         return out + sharedOut

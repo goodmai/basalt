@@ -1,0 +1,285 @@
+import Foundation
+
+public struct TFQ6ShardHeader: Sendable, Equatable {
+    public let magic: UInt32
+    public let version: UInt32
+    public let numTensors: UInt32
+    public let flags: UInt32
+    public let offMeta: UInt64
+    public let offScales: UInt64
+    public let offSuSv: UInt64
+    public let offWeights: UInt64
+    public let totalScaleHalfs: UInt64
+    public let totalWeightWords: UInt64
+
+    public init(
+        magic: UInt32 = TFQ6Constants.magicTFP6,
+        version: UInt32 = TFQ6Constants.formatVersion,
+        numTensors: UInt32,
+        flags: UInt32 = 0,
+        offMeta: UInt64 = UInt64(TFQ6Constants.headerBytes),
+        offScales: UInt64,
+        offSuSv: UInt64,
+        offWeights: UInt64,
+        totalScaleHalfs: UInt64,
+        totalWeightWords: UInt64
+    ) {
+        self.magic = magic
+        self.version = version
+        self.numTensors = numTensors
+        self.flags = flags
+        self.offMeta = offMeta
+        self.offScales = offScales
+        self.offSuSv = offSuSv
+        self.offWeights = offWeights
+        self.totalScaleHalfs = totalScaleHalfs
+        self.totalWeightWords = totalWeightWords
+    }
+
+    public static func parse(from raw: UnsafeRawBufferPointer) throws(TFQ6FormatError) -> TFQ6ShardHeader {
+        guard raw.count >= TFQ6Constants.headerBytes else {
+            throw .truncated(expected: TFQ6Constants.headerBytes, actual: raw.count)
+        }
+        let header = TFQ6ShardHeader(
+            magic: readLE32(raw, 0),
+            version: readLE32(raw, 4),
+            numTensors: readLE32(raw, 8),
+            flags: readLE32(raw, 12),
+            offMeta: readLE64(raw, 16),
+            offScales: readLE64(raw, 24),
+            offSuSv: readLE64(raw, 32),
+            offWeights: readLE64(raw, 40),
+            totalScaleHalfs: readLE64(raw, 48),
+            totalWeightWords: readLE64(raw, 56)
+        )
+        try header.validate(fileSize: UInt64(raw.count))
+        return header
+    }
+
+    public func validate(fileSize: UInt64) throws(TFQ6FormatError) {
+        guard magic == TFQ6Constants.magicTFP6 else { throw .invalidMagic(magic) }
+        guard version == TFQ6Constants.formatVersion else { throw .invalidVersion(version) }
+        guard (flags & ~TFQ6Constants.validHeaderFlags) == 0 else { throw .invalidFlags(flags) }
+        guard fileSize % TFQ6Constants.align16K == 0 else { throw .misaligned(section: "file", offset: fileSize) }
+        guard offScales % TFQ6Constants.align16K == 0 else { throw .misaligned(section: "scales", offset: offScales) }
+        guard offSuSv % TFQ6Constants.align16K == 0 else { throw .misaligned(section: "su_sv", offset: offSuSv) }
+        guard offWeights % TFQ6Constants.align16K == 0 else { throw .misaligned(section: "weights", offset: offWeights) }
+        let (metaBytes, mOv) = UInt64(numTensors).multipliedReportingOverflow(by: UInt64(TFQ6Constants.metaBytes))
+        let (metaEnd, meOv) = offMeta.addingReportingOverflow(metaBytes)
+        let (scaleBytes, sOv) = totalScaleHalfs.multipliedReportingOverflow(by: 2)
+        let (scalesEnd, seOv) = offScales.addingReportingOverflow(scaleBytes)
+        let (weightBytes, wOv) = totalWeightWords.multipliedReportingOverflow(by: 4)
+        let (weightsEnd, weOv) = offWeights.addingReportingOverflow(weightBytes)
+        guard !mOv, !meOv, !sOv, !seOv, !wOv, !weOv,
+              offMeta >= UInt64(TFQ6Constants.headerBytes),
+              metaEnd <= offScales,
+              scalesEnd <= offSuSv,
+              offSuSv <= offWeights,
+              weightsEnd <= fileSize else {
+            throw .overlapOrOverflow(section: "header")
+        }
+    }
+
+    public func encode() -> Data {
+        var out = Data(capacity: TFQ6Constants.headerBytes)
+        appendLE32(&out, magic)
+        appendLE32(&out, version)
+        appendLE32(&out, numTensors)
+        appendLE32(&out, flags)
+        appendLE64(&out, offMeta)
+        appendLE64(&out, offScales)
+        appendLE64(&out, offSuSv)
+        appendLE64(&out, offWeights)
+        appendLE64(&out, totalScaleHalfs)
+        appendLE64(&out, totalWeightWords)
+        return out
+    }
+}
+
+public struct TFQ6TensorMeta: Sendable, Equatable {
+    public let name: String
+    public let rows: UInt32
+    public let cols: UInt32
+    public let origRows: UInt32
+    public let origCols: UInt32
+    public let rateX2: UInt32
+    public let flags: UInt32
+    public let scOff: UInt32
+    public let suOff: UInt32
+    public let svOff: UInt32
+    public let snrDB: Float
+    public let wordOff: UInt64
+    public let wordCount: UInt64
+    public let weightXXH64: UInt64
+    public let blockMetaOff: UInt64
+
+    public var effectiveOrigRows: Int { Int(origRows == 0 ? rows : origRows) }
+    public var effectiveOrigCols: Int { Int(origCols == 0 ? cols : origCols) }
+    public var hasSU: Bool { (flags & TFQ6Constants.flagHasSU) != 0 }
+    public var hasSV: Bool { (flags & TFQ6Constants.flagHasSV) != 0 }
+    public var isMixed: Bool { (flags & TFQ6Constants.flagPerRowBlkRate) != 0 }
+    public var hasA8: Bool { (flags & TFQ6Constants.flagA8Hadamard) != 0 }
+
+    public init(
+        name: String,
+        rows: UInt32,
+        cols: UInt32,
+        origRows: UInt32 = 0,
+        origCols: UInt32 = 0,
+        rateX2: UInt32,
+        flags: UInt32 = 0,
+        scOff: UInt32,
+        suOff: UInt32 = TFQ6Constants.noVec,
+        svOff: UInt32 = TFQ6Constants.noVec,
+        snrDB: Float = 0,
+        wordOff: UInt64,
+        wordCount: UInt64,
+        weightXXH64: UInt64,
+        blockMetaOff: UInt64 = 0
+    ) {
+        self.name = name
+        self.rows = rows
+        self.cols = cols
+        self.origRows = origRows
+        self.origCols = origCols
+        self.rateX2 = rateX2
+        self.flags = flags
+        self.scOff = scOff
+        self.suOff = suOff
+        self.svOff = svOff
+        self.snrDB = snrDB
+        self.wordOff = wordOff
+        self.wordCount = wordCount
+        self.weightXXH64 = weightXXH64
+        self.blockMetaOff = blockMetaOff
+    }
+
+    public static func parse(from raw: UnsafeRawBufferPointer, offset: Int, index: Int) throws(TFQ6FormatError) -> TFQ6TensorMeta {
+        guard offset + TFQ6Constants.metaBytes <= raw.count else {
+            throw .truncated(expected: offset + TFQ6Constants.metaBytes, actual: raw.count)
+        }
+        var nameBytes = [UInt8]()
+        var nulFound = false
+        for i in 0 ..< 56 {
+            let byte = raw[offset + i]
+            if byte == 0 {
+                nulFound = true
+                break
+            }
+            nameBytes.append(byte)
+        }
+        guard nulFound, !nameBytes.isEmpty, let decodedName = String(bytes: nameBytes, encoding: .utf8) else {
+            throw .invalidName(index: index, reason: "must be 1..55 UTF-8 bytes and NUL-terminated")
+        }
+        return TFQ6TensorMeta(
+            name: decodedName,
+            rows: readLE32(raw, offset + 56),
+            cols: readLE32(raw, offset + 60),
+            origRows: readLE32(raw, offset + 64),
+            origCols: readLE32(raw, offset + 68),
+            rateX2: readLE32(raw, offset + 72),
+            flags: readLE32(raw, offset + 76),
+            scOff: readLE32(raw, offset + 80),
+            suOff: readLE32(raw, offset + 84),
+            svOff: readLE32(raw, offset + 88),
+            snrDB: Float(bitPattern: readLE32(raw, offset + 92)),
+            wordOff: readLE64(raw, offset + 96),
+            wordCount: readLE64(raw, offset + 104),
+            weightXXH64: readLE64(raw, offset + 112),
+            blockMetaOff: readLE64(raw, offset + 120)
+        )
+    }
+
+    public func encode() throws(TFQ6FormatError) -> Data {
+        let utf8 = Array(name.utf8)
+        guard !utf8.isEmpty, utf8.count <= 55, !utf8.contains(0) else {
+            throw .invalidName(index: 0, reason: "name length must be 1..55 bytes")
+        }
+        var out = Data(capacity: TFQ6Constants.metaBytes)
+        out.append(contentsOf: utf8)
+        out.append(contentsOf: repeatElement(UInt8(0), count: 56 - utf8.count))
+        appendLE32(&out, rows)
+        appendLE32(&out, cols)
+        appendLE32(&out, origRows)
+        appendLE32(&out, origCols)
+        appendLE32(&out, rateX2)
+        appendLE32(&out, flags)
+        appendLE32(&out, scOff)
+        appendLE32(&out, suOff)
+        appendLE32(&out, svOff)
+        appendLE32(&out, snrDB.bitPattern)
+        appendLE64(&out, wordOff)
+        appendLE64(&out, wordCount)
+        appendLE64(&out, weightXXH64)
+        appendLE64(&out, blockMetaOff)
+        return out
+    }
+}
+
+public struct TFQ6RowBlockMeta: Sendable, Equatable {
+    public let rates: [UInt8]
+    public let wordOffs: [UInt64]
+
+    public static func byteCount(nbr: Int) -> Int {
+        ((nbr + 7) & ~7) + (nbr + 1) * 8
+    }
+
+    public static func parse(
+        from raw: UnsafeRawBufferPointer,
+        offset: Int,
+        nbr: Int,
+        nbc: Int,
+        expectedWordCount: UInt64
+    ) throws(TFQ6FormatError) -> TFQ6RowBlockMeta {
+        let need = byteCount(nbr: nbr)
+        guard nbr > 0, nbc > 0, offset >= 0, offset + need <= raw.count else {
+            throw .truncated(expected: offset + need, actual: raw.count)
+        }
+        let pad = (8 - (nbr & 7)) & 7
+        for i in 0 ..< pad where raw[offset + nbr + i] != 0 {
+            throw .invalidMetadata(name: "rowblk_meta", reason: "non-zero padding byte")
+        }
+        var rates: [UInt8] = []
+        rates.reserveCapacity(nbr)
+        for br in 0 ..< nbr {
+            rates.append(raw[offset + br])
+        }
+        var offs: [UInt64] = []
+        offs.reserveCapacity(nbr + 1)
+        let offsBase = offset + nbr + pad
+        for br in 0 ... nbr {
+            offs.append(readLE64(raw, offsBase + br * 8))
+        }
+        guard offs[0] == 0 else {
+            throw .invalidMetadata(name: "rowblk_meta", reason: "word_offs[0] must be 0")
+        }
+        var cur: UInt64 = 0
+        for br in 0 ..< nbr {
+            let r = Int(rates[br])
+            guard TFQ6Constants.validRatesX2.contains(r) else { throw .invalidRate(r) }
+            guard offs[br] == cur else {
+                throw .invalidMetadata(name: "rowblk_meta", reason: "word_offs mismatch at block \(br)")
+            }
+            cur &+= UInt64(nbc) &* 256 &* UInt64(r)
+            guard offs[br + 1] == cur else {
+                throw .invalidMetadata(name: "rowblk_meta", reason: "word_offs end mismatch at block \(br)")
+            }
+        }
+        guard cur == expectedWordCount else {
+            throw .invalidMetadata(name: "rowblk_meta", reason: "total word count mismatch")
+        }
+        return TFQ6RowBlockMeta(rates: rates, wordOffs: offs)
+    }
+
+    public func encode() -> Data {
+        let nbr = rates.count
+        let pad = (8 - (nbr & 7)) & 7
+        var out = Data(capacity: Self.byteCount(nbr: nbr))
+        out.append(contentsOf: rates)
+        out.append(contentsOf: repeatElement(UInt8(0), count: pad))
+        for off in wordOffs {
+            appendLE64(&out, off)
+        }
+        return out
+    }
+}

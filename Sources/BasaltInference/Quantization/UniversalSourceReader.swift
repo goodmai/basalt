@@ -42,6 +42,7 @@ package enum UniversalSourceReader {
         if let container = try detectContainerFileIfPresent(at: directory) { return container }
         let bytes = directoryWeightBytes(directory)
         if let uzu = try UzuCheckpointReader.detect(at: directory, bytes: bytes) { return uzu }
+        if let tfq6 = detectTFQ6Directory(at: directory, bytes: bytes) { return tfq6 }
         let (json, specialDet) = try readSourceConfigJSON(at: directory)
         if let specialDet { return specialDet }
         if let lamq = try LAMQUniversalConverter.detect(at: directory, bytes: bytes) { return lamq }
@@ -311,6 +312,9 @@ extension UniversalSourceReader {
         }
         if detected.format == "hifloat4" {
             return try exportHiFloat4Shards(from: source, to: output, dtype: dtype, onStep: onStep)
+        }
+        if detected.format.hasPrefix("tfq:") {
+            return try exportTFQ6Shards(from: source, to: output, dtype: dtype, onStep: onStep)
         }
         return nil
     }

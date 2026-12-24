@@ -207,6 +207,15 @@ extension ModelsConvertController {
     }
 
     private static func validateHiFloat4Request(_ req: ModelConversionRequest) -> String? {
+        if case .tfq = req.target {
+            if req.containerFormat != .safetensors {
+                return "Target 'tfq' requires safetensors container format."
+            }
+            if req.macaqRefine {
+                return "MACaQ refinement is not supported for target 'tfq'."
+            }
+            return nil
+        }
         guard req.target == .hiFloat4 else { return nil }
         if req.containerFormat != .safetensors {
             return "Target 'hifloat4' requires safetensors container format."
