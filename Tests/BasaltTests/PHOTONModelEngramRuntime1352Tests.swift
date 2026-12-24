@@ -141,6 +141,8 @@ private enum PHOTONModelEngramRuntimeSupport {
         let rejectedExcess = PHOTONLevelCache(configuration: config, levelIndex: 0)
         rejectedExcess.state = excessState
         rejectedExcess.metaState = fullMeta
+        #expect(rejectedExcess.offset == 0)
+        #expect(!rejectedExcess.encoderReleased)
         #expect(rejectedExcess.innerState().isEmpty)
         #expect(rejectedExcess.engramStepCache == nil)
 
@@ -151,22 +153,130 @@ private enum PHOTONModelEngramRuntimeSupport {
             "3:abc:1:5",
             "3::1:5",
             "3:6:1:5",
+            "3:5:0:5",
         ] {
             let badMeta = ["5", "0", "0", badEngram]
             let mFirst = PHOTONLevelCache(configuration: config, levelIndex: 0)
             mFirst.metaState = badMeta
-            mFirst.state = [MLXArray([Float(1)]), MLXArray([Int32(7)]).reshaped(1, 1)]
+            mFirst.state = [MLXArray([Float(1)]), MLXArray([Int32(7), Int32(8)]).reshaped(1, 2)]
+            #expect(mFirst.offset == 0)
             #expect(mFirst.engramStepCache == nil)
             #expect(mFirst.innerState().isEmpty)
 
             let sFirst = PHOTONLevelCache(configuration: config, levelIndex: 0)
-            sFirst.state = [MLXArray([Float(1)]), MLXArray([Int32(7)]).reshaped(1, 1)]
+            sFirst.state = [MLXArray([Float(1)]), MLXArray([Int32(7), Int32(8)]).reshaped(1, 2)]
             sFirst.metaState = badMeta
+            #expect(sFirst.offset == 0)
             #expect(sFirst.engramStepCache == nil)
             #expect(sFirst.innerState().isEmpty)
         }
 
-        verifyInvalidSnapshotRestore(from: fullSource, config: config)
+        try PHOTONModelEngramEdgeCaseSupport.verifyInvalidTrailingAndOverflow(config: config)
+        try PHOTONModelEngramEdgeCaseSupport.verifyPopulatedAtomicityOnInvalidRestore(config: config)
+        PHOTONModelEngramEdgeCaseSupport.verifyInvalidSnapshotRestore(from: fullSource, config: config)
+    }
+}
+
+private enum PHOTONModelEngramEdgeCaseSupport {
+    static func verifyInvalidTrailingAndOverflow(config: PHOTONConfiguration) throws {
+        let cap = PHOTONEngramStepCache.maxSupportedOffset
+        let edgeOne = PHOTONEngramStepCache(maxOrder: 3, historyCapacity: 5)
+        edgeOne.metaState = [String(cap)]
+        let table = PHOTONTokenEngramTable(PHOTONModelEngramRuntimeSupport.makeSpec())
+        let outOne = table(MLXArray([Int32(4)]).reshaped(1, 1), cache: edgeOne)
+        eval(outOne)
+        #expect(edgeOne.isInvalidated)
+        #expect(edgeOne.offset == 0)
+        #expect(edgeOne.trailingTokens == nil)
+        #expect(!edgeOne.canRewind(to: 1))
+        #expect(isFinite(outOne).all().item(Bool.self))
+
+        let edgeTwo = PHOTONEngramStepCache(maxOrder: 3, historyCapacity: 5)
+        edgeTwo.metaState = [String(cap - 1)]
+        let outTwo = table(MLXArray([Int32(4), Int32(5)]).reshaped(1, 2), cache: edgeTwo)
+        eval(outTwo)
+        #expect(edgeTwo.isInvalidated)
+        #expect(edgeTwo.offset == 0)
+        #expect(edgeTwo.trailingTokens == nil)
+        #expect(isFinite(outTwo).all().item(Bool.self))
+
+        let badTrails: [MLXArray] = [
+            MLXArray([Int32(1)]).reshaped(1, 1),
+            MLXArray([Int32(1), Int32(2)]),
+            MLXArray([Float(1), Float(2)]).reshaped(1, 2),
+        ]
+        for trail in badTrails {
+            let meta = ["5", "0", "0", "3:5:1:5"]
+            let vals = [MLXArray([Float(1)]), trail]
+            let mFirst = PHOTONLevelCache(configuration: config, levelIndex: 0)
+            mFirst.metaState = meta
+            mFirst.state = vals
+            #expect(mFirst.offset == 0)
+            #expect(mFirst.engramStepCache == nil)
+
+            let sFirst = PHOTONLevelCache(configuration: config, levelIndex: 0)
+            sFirst.state = vals
+            sFirst.metaState = meta
+            #expect(sFirst.offset == 0)
+            #expect(sFirst.engramStepCache == nil)
+
+            var slots = Array<MLXArray?>(repeating: nil, count: mFirst.slots.count)
+            slots[0] = MLXArray([Float(1)])
+            let snap = PHOTONLevelCacheSnapshot(
+                encoderLayers: mFirst.encoderLayers, decoderLayers: mFirst.decoderLayers,
+                chunkFactor: mFirst.chunkFactor, maxDecoderSpan: mFirst.maxDecoderSpan,
+                offset: 5, encoderReleased: false, slots: slots,
+                engramMaxOrder: 3, engramHistoryCapacity: 5, engramOffset: 5,
+                engramTrailingTokens: trail
+            )
+            let target = PHOTONLevelCache(configuration: config, levelIndex: 0)
+            target.offset = 2
+            target.restore(from: snap)
+            #expect(target.offset == 2)
+            #expect(target.engramStepCache == nil)
+        }
+    }
+
+    static func verifyPopulatedAtomicityOnInvalidRestore(config: PHOTONConfiguration) throws {
+        var cfg = config
+        cfg.engramSpec = PHOTONModelEngramRuntimeSupport.makeSpec()
+        let model = withRandomState(MLXRandom.RandomState(seed: 1352)) {
+            let m = PHOTONModel(cfg)
+            eval(m)
+            return m
+        }
+        let tokens = PHOTONModelEngramRuntimeSupport.makeTokens(length: 8)
+        let refCache = try model.newCache(parameters: nil)
+        _ = model(tokens[0..., ..<6], cache: refCache)
+        let targetCache = try model.newCache(parameters: nil)
+        _ = model(tokens[0..., ..<6], cache: targetCache)
+        let lvl = try #require(targetCache.first as? PHOTONLevelCache)
+        let beforeOffset = lvl.offset
+        let beforeReleased = lvl.encoderReleased
+        let beforeEC = try #require(lvl.engramStepCache)
+        let beforeTrail = try #require(beforeEC.trailingTokens)
+
+        let badCases: [([String], [MLXArray])] = [
+            (["5", "0", "0", "3:abc:1:5"], [MLXArray([Float(1)])]),
+            (["5", "1", "0", "3:5:1:5"], [MLXArray([Float(1)]), MLXArray([Int32(1)]).reshaped(1, 1)]),
+            (lvl.metaState, lvl.state + [MLXArray([Float(99)])]),
+        ]
+        for (badMeta, badState) in badCases {
+            lvl.metaState = badMeta
+            lvl.state = badState
+            #expect(lvl.offset == beforeOffset)
+            #expect(lvl.encoderReleased == beforeReleased)
+            lvl.state = badState
+            lvl.metaState = badMeta
+            #expect(lvl.offset == beforeOffset)
+            #expect(lvl.encoderReleased == beforeReleased)
+        }
+        let afterTrail = try #require(lvl.engramStepCache?.trailingTokens)
+        #expect(PHOTONModelEngramRuntimeSupport.maxAbsDiff(afterTrail, beforeTrail) == 0)
+        let expectedNext = model(tokens[0..., 6..<8], cache: refCache)
+        let actualNext = model(tokens[0..., 6..<8], cache: targetCache)
+        eval(expectedNext, actualNext)
+        #expect(PHOTONModelEngramRuntimeSupport.maxAbsDiff(actualNext, expectedNext) == 0)
     }
 
     static func verifyInvalidSnapshotRestore(from source: PHOTONLevelCache, config: PHOTONConfiguration) {

@@ -92,7 +92,14 @@ extension PHOTONLevelCache {
                       explicit: snapshot.engramHistoryCapacity
                   ),
                   PHOTONEngramStepCache.isValidOffset(engramOffset),
-                  engramOffset == snapshot.offset
+                  engramOffset == snapshot.offset,
+                  PHOTONEngramStepCache.isValidTrailingTokens(
+                      snapshot.engramTrailingTokens,
+                      offset: engramOffset,
+                      maxOrder: maxOrder,
+                      historyCapacity: validCap,
+                      expectedBatch: snapshot.slots.compactMap { $0 }.first(where: { $0.ndim >= 2 })?.dim(0)
+                  )
             else {
                 return
             }

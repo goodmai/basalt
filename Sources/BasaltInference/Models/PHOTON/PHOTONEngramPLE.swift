@@ -7,15 +7,39 @@ import MLXNN
 public final class PHOTONEngramStepCache: KVCache {
     package static let maxSupportedOrder = 16
     package static let maxSupportedHistoryCapacity = 1_048_576
-    package static let maxSupportedOffset = Int.max / 2
+    package static let maxSupportedOffset = Int(Int32.max)
+    package static let validTokenDTypes: Set<DType> = [
+        .int8, .int16, .int32, .int64, .uint8, .uint16, .uint32, .uint64
+    ]
 
     public let maxOrder: Int
     public let historyCapacity: Int
     public private(set) var trailingTokens: MLXArray?
     public private(set) var offset = 0
+    public private(set) var isInvalidated = false
 
     package static func isValidOffset(_ value: Int) -> Bool {
         (0 ... maxSupportedOffset).contains(value)
+    }
+
+    package static func isValidTrailingTokens(
+        _ trailing: MLXArray?,
+        offset: Int,
+        maxOrder: Int,
+        historyCapacity: Int,
+        expectedBatch: Int? = nil
+    ) -> Bool {
+        guard isValidOffset(offset), (1 ... maxSupportedOrder).contains(maxOrder) else { return false }
+        let minRequired = Swift.min(offset, Swift.max(0, maxOrder - 1))
+        let maxAllowed = Swift.min(offset, Swift.max(minRequired, historyCapacity))
+        guard let trailing else { return minRequired == 0 }
+        guard trailing.ndim == 2,
+              trailing.dim(0) > 0,
+              validTokenDTypes.contains(trailing.dtype)
+        else { return false }
+        if let expectedBatch, trailing.dim(0) != expectedBatch { return false }
+        let length = trailing.dim(1)
+        return length >= minRequired && length <= maxAllowed
     }
 
     package static func validatedHistoryCapacity(
@@ -80,12 +104,14 @@ public final class PHOTONEngramStepCache: KVCache {
         let cloned = PHOTONEngramStepCache(maxOrder: maxOrder, historyCapacity: historyCapacity)
         cloned.trailingTokens = trailingTokens.map { $0 + MLXArray(Int32(0)).asType($0.dtype) }
         cloned.offset = offset
+        cloned.isInvalidated = isInvalidated
         return cloned
     }
 
     public func reset() {
         trailingTokens = nil
         offset = 0
+        isInvalidated = false
     }
 
     public func appendTokens(_ tokens: MLXArray) -> (windowTokens: MLXArray, startPosition: Int) {
@@ -94,6 +120,19 @@ public final class PHOTONEngramStepCache: KVCache {
         let queryLen = normalized.dim(1)
         guard queryLen > 0 else {
             return (normalized, startPosition)
+        }
+        let (nextOffset, overflow) = offset.addingReportingOverflow(queryLen)
+        guard !overflow && nextOffset <= Self.maxSupportedOffset else {
+            isInvalidated = true
+            trailingTokens = nil
+            offset = 0
+            return (normalized, 0)
+        }
+        if let existing = trailingTokens, existing.ndim != 2 || existing.dim(0) != normalized.dim(0) {
+            isInvalidated = true
+            trailingTokens = nil
+            offset = 0
+            return (normalized, 0)
         }
         let contextLen = Swift.max(0, maxOrder - 1)
         let retainLen = Swift.max(contextLen, historyCapacity)
@@ -112,13 +151,12 @@ public final class PHOTONEngramStepCache: KVCache {
             joined = normalized
             trailingTokens = nil
         }
-        let (nextOffset, overflow) = offset.addingReportingOverflow(queryLen)
-        precondition(!overflow && nextOffset <= Self.maxSupportedOffset, "PHOTONEngramStepCache offset overflow")
         offset = nextOffset
         return (joined, startPosition)
     }
 
     package func canRewind(to targetOffset: Int) -> Bool {
+        if isInvalidated && targetOffset > 0 { return false }
         if targetOffset <= 0 || targetOffset == offset { return true }
         guard targetOffset < offset else { return false }
         let dropCount = offset - targetOffset
