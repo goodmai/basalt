@@ -25,7 +25,8 @@ extension UniversalSourceReader {
     ) throws -> WeightConverter.Summary {
         try QTIPNativeLoader.validateOutput(source: source, output: output)
         let tfqShards = TFQ6NativeLoader.shardURLs(in: source)
-        guard !tfqShards.isEmpty else {
+        let residuals = shardNames(in: source)
+        guard !tfqShards.isEmpty || !residuals.isEmpty else {
             throw BasaltError.modelNotFound(identifier: source.path)
         }
         try prepareCleanDenseConfigAndSidecars(from: source, to: output, dtype: dtype)
@@ -49,7 +50,7 @@ extension UniversalSourceReader {
             }
             Memory.clearCache()
         }
-        for residual in shardNames(in: source) {
+        for residual in residuals {
             try Task.checkCancellation()
             let arrays = try loadArrays(url: source.appending(component: residual))
             for key in arrays.keys.sorted() {
