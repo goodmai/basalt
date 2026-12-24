@@ -18,6 +18,8 @@ public final class PHOTONModel: Module, LLMModel, KVCacheDimensionProvider {
     @ModuleInfo(key: "decoder_embed_tokens") public var decoderEmbedTokens: Embedding
     @ModuleInfo(key: "levels") package var levels: [PHOTONHierarchyLevel]
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
+    @ModuleInfo(key: "looped_trunk") public var loopedTrunk: LoopedPHOTONExecutor?
+    public package(set) var lastLoopTelemetry: PHOTONLoopRunTelemetry?
     package var decodeBoostRuntime: PHOTONDecodeBoostRuntime?
 
     private var embedScale: Float {
@@ -60,6 +62,7 @@ public final class PHOTONModel: Module, LLMModel, KVCacheDimensionProvider {
         } else {
             self._lmHead.wrappedValue = nil
         }
+        self._loopedTrunk.wrappedValue = Self.makeLoopedTrunk(config)
         super.init()
     }
 
@@ -140,6 +143,7 @@ public final class PHOTONModel: Module, LLMModel, KVCacheDimensionProvider {
     public func forward(_ inputs: MLXArray, cache: [KVCache]?, mode: PHOTONDecodingMode) -> MLXArray {
         let batchTokens = inputs.ndim == 1 ? inputs.reshaped(1, -1) : inputs
         if cache == nil,
+           loopedTrunk == nil,
            batchTokens.dim(1) >= compressionRatio,
            batchTokens.dim(1).isMultiple(of: compressionRatio)
         {
@@ -428,7 +432,7 @@ extension PHOTONModel {
             nextConditioning = parentOut
         } else {
             let topIdx = topLevel - 1
-            let topLatent = caches[topIdx].lastEncoderOutput!
+            let topLatent = applyLoopedTrunkIfPresent(caches[topIdx].lastEncoderOutput!)
             caches[topIdx].resetDecoder()
             caches[topIdx].activeLatent = topLatent
             let condLen = configuration.conditioningLengths[topIdx]
