@@ -1,6 +1,6 @@
 import BasaltAppCore
 import BasaltCore
-import BasaltInference
+@testable import BasaltInference
 import Foundation
 import MLX
 import Testing
@@ -55,25 +55,52 @@ struct TFQ6PipelineTests {
         #expect(detected.format == "tfq:2.0")
         #expect(detected.requiresCanonicalDecode)
         #expect(!UniversalModelConverter.isResidentConversion(detected: detected, target: .tfq(rateX2: 4)))
-        #expect(!UniversalModelConverter.needsCanonicalStaging(detected: DetectedSourceCheckpoint(format: "affine:3:64", effectiveBPW: 3.5, totalBytes: 1000, requiresCanonicalDecode: false), target: .tfq(rateX2: 4)))
+        let affineSrc = DetectedSourceCheckpoint(format: "affine:3:64", effectiveBPW: 3.5, totalBytes: 1000, requiresCanonicalDecode: false)
+        #expect(!UniversalModelConverter.needsCanonicalStaging(detected: affineSrc, target: .tfq(rateX2: 4)))
     }
 
-    @Test("TinyModel converts dense -> tfq:2.0 -> inspect -> affine:4:64 cleanly")
+    @Test("TinyModel converts dense -> tfq:2.0 -> affine:4:64 cleanly and emits decodable .tffp6 shards")
     func tinyModelRoundTrip() async throws {
         guard Device.defaultDevice() == .gpu else { return }
-        let model = try TinyModel.make(.qwen3)
         let root = FileManager.default.temporaryDirectory.appending(component: "tfq6-tiny-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
+        let srcDir = root.appending(component: "src")
+        try makeTinyQwen3Directory(at: srcDir)
         let tfqDir = root.appending(component: "tfq2")
         let affineDir = root.appending(component: "affine4")
-        let reqTFQ = ModelConversionRequest(source: model.path, outputId: "local/tiny-tfq2", target: .tfq(rateX2: 4), recipe: "rtn")
-        _ = try await UniversalModelConverter.convertToDirectory(request: reqTFQ, sourceURL: URL(fileURLWithPath: model.path), outputURL: tfqDir) { _ in }
+        let reqTFQ = ModelConversionRequest(source: srcDir.path, outputId: "local/tiny-tfq2", target: .tfq(rateX2: 4), recipe: "rtn")
+        _ = try await UniversalModelConverter.convertToDirectory(request: reqTFQ, sourceURL: srcDir, outputURL: tfqDir) { _ in }
         let detectedTFQ = try UniversalSourceReader.detect(at: tfqDir)
         #expect(detectedTFQ.format == "tfq:2.0")
-        #expect(!TFQ6NativeLoader.shardURLs(in: tfqDir).isEmpty)
         let reqAffine = ModelConversionRequest(source: tfqDir.path, outputId: "local/tiny-aff4", target: .affine(bits: 4, groupSize: 64), recipe: "rtn")
         _ = try await UniversalModelConverter.convertToDirectory(request: reqAffine, sourceURL: tfqDir, outputURL: affineDir) { _ in }
         let detectedAff = try UniversalSourceReader.detect(at: affineDir)
         #expect(detectedAff.format.hasPrefix("affine:4:"))
+
+        let shardSrc = root.appending(component: "shard128")
+        try FileManager.default.createDirectory(at: shardSrc, withIntermediateDirectories: true)
+        try save(arrays: ["model.layers.0.self_attn.q_proj.weight": (MLXRandom.normal([128, 128]) * Float(0.05)).asType(.bfloat16)],
+                 url: shardSrc.appending(component: "model.safetensors"))
+        try Data(#"{"model_type":"qwen3"}"#.utf8).write(to: shardSrc.appending(component: "config.json"))
+        let shardTFQ = root.appending(component: "shard128-tfq2")
+        let shardReq = ModelConversionRequest(source: shardSrc.path, outputId: "local/s128", target: .tfq(rateX2: 4), recipe: "rtn")
+        _ = try await UniversalModelConverter.convertToDirectory(request: shardReq, sourceURL: shardSrc, outputURL: shardTFQ) { _ in }
+        #expect(!TFQ6NativeLoader.shardURLs(in: shardTFQ).isEmpty)
+        let shardDec = root.appending(component: "shard128-dec")
+        try await UniversalSourceReader.decodeToCanonical(from: shardTFQ, to: shardDec)
+        let decoded = try loadArrays(url: shardDec.appending(component: "model.safetensors"))
+        #expect(decoded["model.layers.0.self_attn.q_proj.weight"]?.shape == [128, 128])
+    }
+
+    private func makeTinyQwen3Directory(at dir: URL) throws {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let model = try TinyModel.make(.qwen3)
+        let flat = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+        try save(arrays: flat, url: dir.appending(component: "model.safetensors"))
+        var cfg = (try JSONSerialization.jsonObject(with: Data(TinyModel.Family.qwen3.config.utf8)) as? [String: Any]) ?? [:]
+        cfg["model_type"] = "qwen3"
+        try JSONSerialization.data(withJSONObject: cfg).write(to: dir.appending(component: "config.json"))
+        try Data(#"{"tokenizer_class": "LlamaTokenizerFast", "legacy": false}"#.utf8)
+            .write(to: dir.appending(component: "tokenizer_config.json"))
     }
 }
