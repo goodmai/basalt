@@ -168,18 +168,19 @@ extension PHOTONModel {
     ) -> MLXArray {
         ensureInitialized(caches: caches, batchSize: 1, dtype: embedDType)
         let span = tokenArray.reshaped(1, 1)
+        let engramFeatures = lookupOneXEngram(for: span, cache0: caches[0])
         let buffered = caches[0].offset % configuration.chunkFactors[0]
         if (buffered + 1) < configuration.chunkFactors[0] {
             let decEmb = scaledEmbeddings(decoderEmbedTokens(span))
-            let decOut = levels[0].decoder(decEmb, caches: caches[0].decoderCaches())
+            let decOut = applyDecoderEngram(engramFeatures, to: levels[0].decoder(decEmb, caches: caches[0].decoderCaches()))
             if mode == .hierGen {
-                caches[0].appendEncoderBuffer(scaledEmbeddings(encoderEmbedTokens(span)))
+                caches[0].appendEncoderBuffer(applyEncoderEngram(engramFeatures, to: scaledEmbeddings(encoderEmbedTokens(span))))
             }
             advanceCacheOffsets(caches, by: 1)
             return decOut
         }
         if mode == .hierGen {
-            caches[0].appendEncoderBuffer(scaledEmbeddings(encoderEmbedTokens(span)))
+            caches[0].appendEncoderBuffer(applyEncoderEngram(engramFeatures, to: scaledEmbeddings(encoderEmbedTokens(span))))
         }
         let nextTotal = caches[0].offset + 1
         let transition = PHOTONChunkScheduleCore.stepTransition(configuration, processedTokenCount: nextTotal)
@@ -190,7 +191,7 @@ extension PHOTONModel {
             mode: mode
         )
         advanceCacheOffsets(caches, by: 1)
-        return boundaryHidden
+        return applyDecoderEngramSuffix(engramFeatures, to: boundaryHidden)
     }
 }
 

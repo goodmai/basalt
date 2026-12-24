@@ -454,6 +454,59 @@ private enum PHOTONModelEngramR5Support {
         mfTarget.metaState = lvlB.metaState
         let mfTrail = try #require(mfTarget.engramStepCache?.trailingTokens)
         #expect(PHOTONModelEngramRuntimeSupport.maxAbsDiff(mfTrail, bTrail) == 0)
+        try PHOTONModelEngramR6Support.verify(model: model, tokens: tokens)
+    }
+}
+
+private enum PHOTONModelEngramR6Support {
+    static func verify(model: PHOTONModel, tokens: MLXArray) throws {
+        let draftCaches = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        let streamCaches = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        _ = model.forward(tokens[0..., ..<3], cache: draftCaches, mode: .hierGen)
+        _ = model.forward(tokens[0..., ..<3], cache: streamCaches, mode: .hierGen)
+        var captured: PHOTONCacheSnapshot?
+        for pos in 3 ..< 6 {
+            let tok = tokens[0..., pos ..< (pos + 1)]
+            let draftLogits = model.projectLogits(model.forwardSingleStepHidden(tokenArray: tok, caches: draftCaches, mode: .hierGen))
+            let streamLogits = model.forward(tok, cache: streamCaches, mode: .hierGen)
+            eval(draftLogits, streamLogits)
+            #expect(PHOTONModelEngramRuntimeSupport.maxAbsDiff(draftLogits, streamLogits) < 1e-4)
+            #expect(PHOTONModelEngramRuntimeSupport.greedyTokens(draftLogits) == PHOTONModelEngramRuntimeSupport.greedyTokens(streamLogits))
+            #expect(draftCaches[0].engramStepCache?.offset == draftCaches[0].offset)
+            if pos == 4 {
+                captured = draftCaches.captureSnapshot()
+            }
+        }
+        let postStepSnap = try #require(captured)
+        #expect(draftCaches.restore(from: postStepSnap))
+        #expect(draftCaches.allSatisfy { $0.offset == 5 })
+        #expect(draftCaches[0].engramStepCache?.offset == 5)
+
+        let drafter = try PHOTONSpeculativeDrafter(drafter: model, target: model)
+        let promptLen = model.compressionRatio + 1
+        let fullPrompt = PHOTONModelEngramRuntimeSupport.makeTokens(length: promptLen + 1)
+        let promptIds = fullPrompt[0, ..<promptLen].asArray(Int32.self).map(Int.init)
+        let specCaches = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        let refCaches = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        try drafter.prefillDrafter(promptTokens: promptIds, caches: specCaches, mode: .hierGen)
+        _ = model.forward(fullPrompt[0..., ..<promptLen], cache: refCaches, mode: .hierGen)
+        #expect(specCaches[0].engramStepCache?.offset == promptLen)
+        let tail = fullPrompt[0..., promptLen ..< (promptLen + 1)]
+        let specTail = model.projectLogits(model.forwardSingleStepHidden(tokenArray: tail, caches: specCaches, mode: .hierGen))
+        let refTail = model.forward(tail, cache: refCaches, mode: .hierGen)
+        eval(specTail, refTail)
+        #expect(PHOTONModelEngramRuntimeSupport.maxAbsDiff(specTail, refTail) < 1e-4)
+
+        #expect(throws: BasaltError.self) {
+            try drafter.rollbackDrafterCaches([], toOffset: 0, snapshots: [:], acceptedTokenIfFull: nil, mode: .hierGen)
+        }
+        let mixedCaches = try #require(try model.newCache(parameters: nil) as? [PHOTONLevelCache])
+        mixedCaches[0].offset = 6
+        mixedCaches[1].offset = 4
+        #expect(throws: BasaltError.self) {
+            try drafter.rollbackDrafterCaches(mixedCaches, toOffset: 7, snapshots: [:], acceptedTokenIfFull: 1, mode: .hierGen)
+        }
+        #expect(mixedCaches[0].offset == 6 && mixedCaches[1].offset == 4)
     }
 }
 
