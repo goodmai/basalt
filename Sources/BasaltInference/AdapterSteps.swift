@@ -224,7 +224,7 @@ extension AdapterSteps {
             do {
                 try await engine.checkTrainingSlot(stamp)
                 let value = try context.model.evaluating {
-                    try withForwardProbe(context.probe) { try withError { try body(context, &state) } }
+                    try withBasaltForwardProbe(context.probe) { try withError { try body(context, &state) } }
                 }
                 outcome = .success(value)
             } catch {

@@ -31,7 +31,7 @@ public struct LanguageModelDFlashTarget: DFlashTargetModel {
 
     public func forwardWithHidden(tokens: MLXArray, cache: [any KVCache]?) -> (logits: MLXArray, hiddenStates: MLXArray) {
         let probe = DFlashResidualProbe()
-        let output = withForwardProbe(probe) { model(LMInput.Text(tokens: tokens), cache: cache, state: nil) }
+        let output = withBasaltForwardProbe(probe) { model(LMInput.Text(tokens: tokens), cache: cache, state: nil) }
         if let residual = probe.lastResidual {
             return (output.logits, residual)
         }

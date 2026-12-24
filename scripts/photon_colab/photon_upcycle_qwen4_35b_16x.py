@@ -1154,9 +1154,11 @@ def _read_exact(fd: int, count: int, context: str) -> bytes:
     return b"".join(chunks)
 
 
-def _read_regular_file_nofollow(root_fd: int, rel_path: str) -> bytes:
+def _read_regular_file_nofollow(root_fd: int, rel_path: str, *, max_bytes: int = 256 * 1024 * 1024) -> bytes:
     file_fd, file_size = _open_regular_file_nofollow(root_fd, rel_path)
     try:
+        if file_size > max_bytes:
+            raise ValueError(f"File {rel_path!r} exceeds size limit ({file_size} > {max_bytes})")
         return _read_exact(file_fd, file_size, rel_path)
     finally:
         os.close(file_fd)

@@ -169,6 +169,7 @@ public enum QuantizedPEFTMatrixBenchmark {
     private struct StepMeasurement {
         let loss: Float
         let latencyMs: Double
+        let gradsFinite: Bool
     }
 
     public static func defaultFixtures(seed: UInt64 = 1277) -> [QuantizedPEFTMatrixFixture] {
@@ -295,6 +296,7 @@ public enum QuantizedPEFTMatrixBenchmark {
         let mergeMaxAbsDiff = abs(fusedOut.asType(.float32) - adaptedOut.asType(.float32)).max().item(Float.self)
         let peakMemoryDeltaBytes = max(0, Int64(clamping: Memory.peakMemory) - baseMemory)
         let allFinite = step.loss.isFinite
+            && step.gradsFinite
             && mergeMaxAbsDiff.isFinite
             && step.latencyMs.isFinite
             && step.latencyMs >= 0
@@ -328,14 +330,12 @@ public enum QuantizedPEFTMatrixBenchmark {
         let start = clock.now
         let (values, grads) = gradFn(model, [fixture.sampleInput])
         optimizer.update(model: model, gradients: grads)
-        eval(values, grads)
         let updatedParams = model.trainableParameters().flattened().map(\.1)
-        if !updatedParams.isEmpty {
-            eval(updatedParams)
-        }
+        eval(values, optimizer.state, grads, updatedParams)
         let elapsed = start.duration(to: clock.now)
         let latencyMs = Double(elapsed.components.seconds) * 1e3 + Double(elapsed.components.attoseconds) / 1e15
-        return StepMeasurement(loss: values[0].item(Float.self), latencyMs: latencyMs)
+        let gradsFinite = grads.flattened().allSatisfy { allElementsFinite($0.1) }
+        return StepMeasurement(loss: values[0].item(Float.self), latencyMs: latencyMs, gradsFinite: gradsFinite)
     }
 
     private static func applyMerge(to model: Module, method: MoEHybridPEFTKind) throws(BasaltError) -> Bool {

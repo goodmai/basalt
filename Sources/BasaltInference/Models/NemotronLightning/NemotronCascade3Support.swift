@@ -280,7 +280,7 @@ extension NemotronLightningModel: SpeculativeCacheRewindModel {
             targetHiddenSize: auxConfig.targetHiddenSize,
             tapStyle: auxConfig.tapStyle
         )
-        let logits = withForwardProbe(probe) { backing.model(ids, cache: innerCache) }
+        let logits = withBasaltForwardProbe(probe) { backing.model(ids, cache: innerCache) }
         let expected = [ids.dim(0), ids.dim(1), auxConfig.targetHiddenSize]
         let allCaptured = auxConfig.targetLayerIds.allSatisfy { probe.capturedByLayer[$0]?.shape == expected }
         outState[mtpLastHiddenStatesKey] = allCaptured
@@ -441,7 +441,7 @@ extension NemotronLightningModel {
             targetHiddenSize: auxConfig.targetHiddenSize,
             tapStyle: auxConfig.tapStyle
         )
-        let stepLogits = withForwardProbe(stepProbe) { backing.model(stepTokens, cache: cache) }
+        let stepLogits = withBasaltForwardProbe(stepProbe) { backing.model(stepTokens, cache: cache) }
         return (stepLogits, nil, stepProbe.capturedByLayer)
     }
 

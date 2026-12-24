@@ -560,7 +560,8 @@ extension MACaQRefiner {
 
     static func isExcludedTargetPath(_ path: String) -> Bool {
         let clean = path.hasSuffix(".weight") ? String(path.dropLast(".weight".count)) : path
-        if HNetRoutingCore.isProtectedHNetWeightKey(clean) {
+        if HNetRoutingCore.isProtectedHNetWeightKey(clean)
+            || HNetQuantizationPolicy.preservedSubstrings.contains(where: { clean.contains($0) }) {
             return true
         }
         if MoERWPipeline.isRouterPath(clean) || excludedInProjSuffixes.contains(where: clean.hasSuffix) {

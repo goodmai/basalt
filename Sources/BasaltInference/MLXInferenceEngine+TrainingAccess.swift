@@ -77,7 +77,7 @@ extension MLXInferenceEngine {
             let result = try await stamp.container.perform { context in
                 try await self.checkTrainingSlot(stamp)
                 return try context.model.evaluating {
-                    try withForwardProbe(context.probe) { try withError { try body(context) } }
+                    try withBasaltForwardProbe(context.probe) { try withError { try body(context) } }
                 }
             }
             try checkTrainingSlot(stamp)

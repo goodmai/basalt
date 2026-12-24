@@ -1053,7 +1053,10 @@ def _read_regular_file_nofollow(base_dir_fd: int, rel_path: str, *, max_bytes: i
                 raise ValueError(f"File {rel_path!r} exceeds size limit ({st.st_size} > {max_bytes})")
             with os.fdopen(file_fd, "rb") as handle:
                 file_fd = -1
-                return handle.read()
+                payload = handle.read(max_bytes + 1)
+            if len(payload) > max_bytes:
+                raise ValueError(f"File {rel_path!r} exceeds size limit ({len(payload)} > {max_bytes})")
+            return payload
         finally:
             if file_fd >= 0:
                 os.close(file_fd)
@@ -1340,13 +1343,20 @@ def _load_donor_weights_from_dir(dir_fd: int, donor_dir: Path) -> dict[str, Tens
             seen_shards.add(shard_name)
             shard_names.append(shard_name)
     merged: dict[str, TensorData] = {}
+    total_bytes = 0
     for shard_name in shard_names:
         shard_raw = _read_regular_file_nofollow(dir_fd, shard_name)
+        total_bytes += len(shard_raw)
+        if total_bytes > MAX_SAFETENSORS_FILE_BYTES:
+            raise ValueError(f"Sharded safetensors total size exceeds {MAX_SAFETENSORS_FILE_BYTES} bytes")
         shard_tensors = _parse_safetensors_bytes(shard_raw, str(donor_dir / shard_name))
         for k, v in shard_tensors.items():
             if k in merged:
                 raise ValueError(f"Duplicate tensor {k!r} across sharded safetensors files")
             merged[k] = v
+    missing_keys = [name for name in weight_map if name not in merged]
+    if missing_keys:
+        raise ValueError(f"Sharded safetensors missing indexed tensor(s): {missing_keys[:5]}")
     return _normalize_donor_keys(merged)
 
 

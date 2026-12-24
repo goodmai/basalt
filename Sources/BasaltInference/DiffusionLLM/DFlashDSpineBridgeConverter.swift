@@ -453,7 +453,7 @@ public enum HiddenFeatureExtractor: Sendable {
         guard hiddenSize > 0, !targetLayerIds.isEmpty else { throw .invalidSample("hiddenSize must be > 0 and targetLayerIds non-empty") }
         let tokens = MLXArray(sample.inputIds.prefix(length).map(Int32.init)).reshaped(1, length)
         let probe = DFlash2AuxHiddenProbe(targetLayerIds: targetLayerIds, targetHiddenSize: hiddenSize)
-        _ = withForwardProbe(probe) { withBasaltForwardProbe(probe) { model(LMInput.Text(tokens: tokens), cache: nil, state: nil) } }
+        _ = withBasaltForwardProbe(probe) { model(LMInput.Text(tokens: tokens), cache: nil, state: nil) }
         for layerId in targetLayerIds where probe.capturedByLayer[layerId] == nil {
             throw .invalidSample("Target layer \(layerId) did not emit hidden states")
         }

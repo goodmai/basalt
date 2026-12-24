@@ -327,7 +327,7 @@ extension MultiHeadDecisionEngine {
         let probe = FinalResidual()
         let cache = try model.newCache(parameters: nil)
         let input = LMInput.Text(tokens: MLXArray(tokens.map(Int32.init)).reshaped(1, -1))
-        _ = withForwardProbe(probe) { model(input, cache: cache, state: nil) }
+        _ = withBasaltForwardProbe(probe) { model(input, cache: cache, state: nil) }
         guard let residual = probe.hidden else {
             throw BasaltError.inferenceError("systemone bank: backbone reported no residual to ForwardProbe")
         }
