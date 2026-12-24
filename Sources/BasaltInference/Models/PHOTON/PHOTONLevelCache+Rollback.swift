@@ -73,7 +73,7 @@ extension PHOTONLevelCache {
         )
     }
 
-    package func restore(from snapshot: PHOTONLevelCacheSnapshot) {
+    package func validatedEngramForRestore(from snapshot: PHOTONLevelCacheSnapshot) -> (ok: Bool, cache: PHOTONEngramStepCache?) {
         guard snapshot.encoderLayers == encoderLayers,
               snapshot.decoderLayers == decoderLayers,
               snapshot.chunkFactor == chunkFactor,
@@ -81,41 +81,51 @@ extension PHOTONLevelCache {
               snapshot.slots.count == slots.count,
               PHOTONEngramStepCache.isValidOffset(snapshot.offset)
         else {
-            return
+            return (false, nil)
         }
-        let restoredEC: PHOTONEngramStepCache?
-        if let maxOrder = snapshot.engramMaxOrder {
-            let engramOffset = snapshot.engramOffset ?? 0
-            guard let validCap = PHOTONEngramStepCache.validatedHistoryCapacity(
-                      maxOrder: maxOrder,
-                      chunkFactor: chunkFactor,
-                      explicit: snapshot.engramHistoryCapacity
-                  ),
-                  PHOTONEngramStepCache.isValidOffset(engramOffset),
-                  engramOffset == snapshot.offset,
-                  PHOTONEngramStepCache.isValidTrailingTokens(
-                      snapshot.engramTrailingTokens,
-                      offset: engramOffset,
-                      maxOrder: maxOrder,
-                      historyCapacity: validCap,
-                      expectedBatch: snapshot.slots.compactMap { $0 }.first(where: { $0.ndim >= 2 })?.dim(0)
-                  )
-            else {
-                return
-            }
-            let ec = PHOTONEngramStepCache(maxOrder: maxOrder, historyCapacity: validCap)
-            ec.state = snapshot.engramTrailingTokens.map { [$0] } ?? []
-            ec.metaState = [String(engramOffset)]
-            restoredEC = ec
-        } else {
-            restoredEC = nil
+        guard let maxOrder = snapshot.engramMaxOrder else {
+            return (true, nil)
         }
+        let engramOffset = snapshot.engramOffset ?? 0
+        guard let validCap = PHOTONEngramStepCache.validatedHistoryCapacity(
+                  maxOrder: maxOrder,
+                  chunkFactor: chunkFactor,
+                  explicit: snapshot.engramHistoryCapacity
+              ),
+              PHOTONEngramStepCache.isValidOffset(engramOffset),
+              engramOffset == snapshot.offset,
+              PHOTONEngramStepCache.isValidTrailingTokens(
+                  snapshot.engramTrailingTokens,
+                  offset: engramOffset,
+                  maxOrder: maxOrder,
+                  historyCapacity: validCap,
+                  expectedBatch: snapshot.slots.compactMap { $0 }.first(where: { $0.ndim >= 2 })?.dim(0)
+              )
+        else {
+            return (false, nil)
+        }
+        let ec = PHOTONEngramStepCache(maxOrder: maxOrder, historyCapacity: validCap)
+        ec.state = snapshot.engramTrailingTokens.map { [$0] } ?? []
+        ec.metaState = [String(engramOffset)]
+        return (true, ec)
+    }
+
+    package func canRestore(from snapshot: PHOTONLevelCacheSnapshot) -> Bool {
+        validatedEngramForRestore(from: snapshot).ok
+    }
+
+    package func restore(from snapshot: PHOTONLevelCacheSnapshot) {
+        let prepared = validatedEngramForRestore(from: snapshot)
+        guard prepared.ok else { return }
+        resetPendingDeserialization()
         slots = snapshot.slots
         offset = snapshot.offset
         encoderReleased = snapshot.encoderReleased
-        engramStepCache = restoredEC
+        engramStepCache = prepared.cache
     }
+}
 
+extension PHOTONLevelCache {
     package func trimEncoderKV(to positions: Int) {
         let clamped = max(0, positions)
         for layerIdx in 0 ..< encoderLayers {
@@ -183,6 +193,7 @@ extension PHOTONLevelCache {
         let target = max(0, targetOffset)
         if target == currentOffset { return true }
         if target == 0 {
+            resetPendingDeserialization()
             slots = Array(repeating: nil, count: slots.count)
             offset = 0
             encoderReleased = false
@@ -218,7 +229,9 @@ extension Array where Element == PHOTONLevelCache {
     }
 
     package func restore(from snapshot: PHOTONCacheSnapshot) {
-        guard count == snapshot.levels.count else { return }
+        guard count == snapshot.levels.count,
+              zip(self, snapshot.levels).allSatisfy({ $0.0.canRestore(from: $0.1) })
+        else { return }
         for (cache, levelSnapshot) in zip(self, snapshot.levels) {
             cache.restore(from: levelSnapshot)
         }

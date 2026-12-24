@@ -14,6 +14,7 @@ public final class PHOTONLevelCache: KVCache {
     package var slots: [MLXArray?]
     package var engramStepCache: PHOTONEngramStepCache?
     private var pendingPackedState: [MLXArray]?
+    private var pendingMetaRejected = false
     private var pendingMetaState: (
         offset: Int,
         encoderReleased: Bool,
@@ -303,14 +304,18 @@ private extension PHOTONLevelCache {
               engramOffset == expectedOffset
         else { return nil }
         let hasTrailing = hasTrailingRaw == 1
-        guard hasTrailing == (engramOffset > 0 && maxOrder > 1) else { return nil }
+        if engramOffset == 0 && hasTrailing { return nil }
+        if engramOffset > 0 && maxOrder > 1 && !hasTrailing { return nil }
         return (maxOrder: maxOrder, offset: engramOffset, hasTrailing: hasTrailing, historyCapacity: validCap)
     }
 
     func applyDeserializedState(_ values: [MLXArray]) {
+        if pendingMetaRejected {
+            clearPendingDeserialization()
+            return
+        }
         if let staged = pendingMetaState {
-            pendingMetaState = nil
-            pendingPackedState = nil
+            clearPendingDeserialization()
             commitDeserialized(values: values, meta: staged)
         } else {
             pendingPackedState = values
@@ -324,13 +329,13 @@ private extension PHOTONLevelCache {
               rawMeta[1] == "0" || rawMeta[1] == "1",
               let parsedIndices = parseSlotIndices(rawMeta[2])
         else {
-            clearPendingDeserialization()
+            rejectPendingMeta()
             return
         }
         let parsedEngram: ParsedEngramMeta?
         if rawMeta.count == 4 {
             guard let valid = parseEngramMeta(rawMeta[3], expectedOffset: parsedOffset) else {
-                clearPendingDeserialization()
+                rejectPendingMeta()
                 return
             }
             parsedEngram = valid
@@ -343,9 +348,9 @@ private extension PHOTONLevelCache {
             indices: parsedIndices,
             engramMeta: parsedEngram
         )
+        pendingMetaRejected = false
         if let pending = pendingPackedState {
-            pendingPackedState = nil
-            pendingMetaState = nil
+            clearPendingDeserialization()
             commitDeserialized(values: pending, meta: staged)
         } else {
             pendingMetaState = staged
@@ -388,8 +393,22 @@ private extension PHOTONLevelCache {
         engramStepCache = restoredEC
     }
 
+    func rejectPendingMeta() {
+        let hadPendingState = pendingPackedState != nil
+        pendingPackedState = nil
+        pendingMetaState = nil
+        pendingMetaRejected = !hadPendingState
+    }
+
     func clearPendingDeserialization() {
         pendingPackedState = nil
         pendingMetaState = nil
+        pendingMetaRejected = false
+    }
+}
+
+extension PHOTONLevelCache {
+    package func resetPendingDeserialization() {
+        clearPendingDeserialization()
     }
 }
