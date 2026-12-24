@@ -81,12 +81,12 @@ enum LocalDistillIO {
         return parts[0]
     }
 
-    static func readContainedCorpus(
+    static func readContainedCorpusByteCount(
         mixID: String,
         in root: URL,
         expectedSHA256: String?,
         validateJSONL: Bool
-    ) throws(DistillationRunError) -> (data: Data, sha256: String) {
+    ) throws(DistillationRunError) -> Int {
         let filename = try corpusRelativePath(for: mixID)
         let data = try readContainedFile(
             relativePath: filename,
@@ -101,21 +101,7 @@ enum LocalDistillIO {
         if validateJSONL {
             try validateJSONLRows(data)
         }
-        return (data, actualSHA)
-    }
-
-    static func readContainedCorpusByteCount(
-        mixID: String,
-        in root: URL,
-        expectedSHA256: String?,
-        validateJSONL: Bool
-    ) throws(DistillationRunError) -> Int {
-        try readContainedCorpus(
-            mixID: mixID,
-            in: root,
-            expectedSHA256: expectedSHA256,
-            validateJSONL: validateJSONL
-        ).data.count
+        return data.count
     }
 
     static func readRegularFileNoFollow(at url: URL, maxBytes: Int) throws(DistillationRunError) -> Data {

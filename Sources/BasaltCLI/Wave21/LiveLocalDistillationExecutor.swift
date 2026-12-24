@@ -178,21 +178,27 @@ private extension LiveLocalDistillationExecutor {
         spec: DistillationRunSpec,
         in corporaRoot: URL
     ) throws(DistillationRunError) -> (Data, Int) {
-        let corpus = try LocalDistillIO.readContainedCorpus(
-            mixID: spec.corpusMixID,
+        let filename = try LocalDistillIO.corpusRelativePath(for: spec.corpusMixID)
+        let data = try LocalDistillIO.readContainedFile(
+            relativePath: filename,
             in: corporaRoot,
-            expectedSHA256: spec.localCorpusContentSHA256,
-            validateJSONL: true
+            maxBytes: LocalDistillIO.maxCorpusBytes,
+            rootErrorReason: "corpus_root_unavailable_or_symlink"
         )
+        let actualSHA = CanonicalManifestDigest.sha256Hex(of: data)
+        if let expectedSHA = spec.localCorpusContentSHA256, actualSHA != expectedSHA {
+            throw .corpusDrift("local_corpus_file_sha256_drift")
+        }
+        try LocalDistillIO.validateJSONLRows(data)
         try checkNotCancelled()
-        let rowCount = try countJSONLRows(corpus.data)
+        let rowCount = try countJSONLRows(data)
         guard rowCount >= minCorpusRows else {
             throw .corpusDrift("corpus_insufficient_rows")
         }
         guard rowCount <= maxCorpusRows else {
             throw .corpusDrift("corpus_too_many_rows")
         }
-        return (corpus.data, rowCount)
+        return (data, rowCount)
     }
 
     static func countJSONLRows(_ data: Data) throws(DistillationRunError) -> Int {

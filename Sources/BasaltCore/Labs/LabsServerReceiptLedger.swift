@@ -33,13 +33,6 @@ public struct LabsServerReceiptLedger: Sendable {
     private struct Entry: Sendable {
         let binding: LabsReceiptBinding
         let payload: Payload
-
-        func matches(_ other: Entry) -> Bool {
-            binding.ownerPrincipalID == other.binding.ownerPrincipalID
-                && binding.modelID == other.binding.modelID
-                && binding.modelGeneration == other.binding.modelGeneration
-                && payload == other.payload
-        }
     }
 
     private struct Bucket: Sendable {
@@ -195,7 +188,7 @@ public struct LabsServerReceiptLedger: Sendable {
         guard !trimmedID.isEmpty else { return false }
         let candidate = Entry(binding: binding, payload: payload)
         var bucket = buckets[kind] ?? Bucket()
-        if let existing = bucket.entries[trimmedID], !existing.matches(candidate) {
+        if let existing = bucket.entries[trimmedID], existing.binding.ownerPrincipalID != binding.ownerPrincipalID || existing.binding.modelID != binding.modelID || existing.binding.modelGeneration != binding.modelGeneration || existing.payload != payload {
             return false
         }
         bucket.insert(candidate, id: trimmedID, limit: maxEntriesPerKind)
