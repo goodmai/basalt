@@ -15,7 +15,7 @@ struct TFQ6ConformanceTests {
             #expect(spec.coarseBits == (rx2.isMultiple(of: 2) ? 4 + (rx2 >= 4 ? 4 : 0) : (rx2 == 1 ? 2 : 6)))
             let rngSeed = UInt64(rx2) &* 0x9E37_79B9_7F4A_7C15
             let symMask = UInt32((1 << spec.coarseBits) - 1)
-            let coarse = (0 ..< 64).map { UInt32((rngSeed &+ UInt64($0) &* 1_315_423_911) >> 17) & symMask }
+            let coarse = (0 ..< 64).map { UInt32(truncatingIfNeeded: (rngSeed &+ UInt64($0) &* 1_315_423_911) >> 17) & symMask }
             let fine: [UInt8]? = spec.fineBits > 0
                 ? (0 ..< 256).map { UInt8(($0 * 37 + rx2 * 13) & ((1 << spec.fineBits) - 1)) }
                 : nil
