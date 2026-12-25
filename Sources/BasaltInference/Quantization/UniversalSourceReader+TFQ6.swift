@@ -4,7 +4,7 @@ import MLX
 
 struct TFQ6ExportContext {
     let dtype: DType
-    let moeManifest: [String: [String: [String: Any]]]
+    let moeManifest: [String: [String: TFQ6MoEManifestEntry]]
     let tensorNameMap: [String: String]
     let residualQuant: [String: Any]?
     var seenKeys = Set<String>()
@@ -42,11 +42,12 @@ extension UniversalSourceReader {
             throw BasaltError.modelNotFound(identifier: source.path)
         }
         let qMeta = ModelCache.config(at: source)?["quantization"] as? [String: Any]
+        let decoded = try TFQ6QuantMetadata.decode(from: qMeta, path: source.path)
         try prepareCleanDenseConfigAndSidecars(from: source, to: output, dtype: dtype)
         var ctx = TFQ6ExportContext(
             dtype: dtype,
-            moeManifest: qMeta?["moe_manifest"] as? [String: [String: [String: Any]]] ?? [:],
-            tensorNameMap: qMeta?["tensor_name_map"] as? [String: String] ?? [:],
+            moeManifest: decoded.moeManifest,
+            tensorNameMap: decoded.tensorNameMap,
             residualQuant: qMeta?["residual_quantization"] as? [String: Any],
             writer: ShardWriter(directory: output, maxBytes: 5 << 30, metadata: ["format": "mlx"])
         )

@@ -7,9 +7,10 @@ import MLXNN
 private struct TFQ6NativeApplyState {
     let named: [String: Module]
     let tensorNameMap: [String: String]
-    let moeManifest: [String: [String: [String: Any]]]
+    let moeManifest: [String: [String: TFQ6MoEManifestEntry]]
     var linearMap = [String: TFQ6Linear]()
     var moeBuckets = [String: [Int: (TFQ6ParsedShard, Int)]]()
+    var expectedMoECounts = [String: Int]()
     var consumedAliases = Set<String>()
     var consumedMoEEntries = Set<String>()
 }
@@ -18,10 +19,11 @@ extension TFQ6NativeLoader {
     @discardableResult
     package static func applyShards(_ shardURLs: [URL], to model: Module, directory: URL) throws -> Set<String> {
         let qMeta = ModelCache.config(at: directory)?["quantization"] as? [String: Any]
+        let decoded = try TFQ6QuantMetadata.decode(from: qMeta, path: directory.path)
         var state = TFQ6NativeApplyState(
             named: Dictionary(model.namedModules(), uniquingKeysWith: { first, _ in first }),
-            tensorNameMap: qMeta?["tensor_name_map"] as? [String: String] ?? [:],
-            moeManifest: qMeta?["moe_manifest"] as? [String: [String: [String: Any]]] ?? [:]
+            tensorNameMap: decoded.tensorNameMap,
+            moeManifest: decoded.moeManifest
         )
         for url in shardURLs {
             let parsed = try TFQ6ParsedShard.parse(data: Data(contentsOf: url, options: .mappedIfSafe), verifyChecksums: true)
@@ -43,6 +45,9 @@ extension TFQ6NativeLoader {
                 throw BasaltError.modelConfigurationInvalid(path: path, reason: "TFQ6 MoE target is missing or not a SwitchLinear")
             }
             guard let experts = state.moeBuckets[path] else { continue }
+            if let declared = state.expectedMoECounts[path], experts.count != declared {
+                throw BasaltError.modelConfigurationInvalid(path: path, reason: "TFQ6 MoE expert count \(experts.count) != manifest \(declared)")
+            }
             let sw = try buildSwitchLinear(from: experts, target: existing, path: path)
             updates.append((path, sw)); covered.insert(path)
         }
@@ -109,12 +114,21 @@ extension TFQ6NativeLoader {
         let shardManifest = state.moeManifest[shardName] ?? [:]
         for (metaIdx, meta) in parsed.metas.enumerated() {
             if let (rawProj, expertIdx) = UniversalSourceReader.parseRawMoETensor(meta.name) {
-                let targetPath = resolveMoETargetPath(rawProj: rawProj, prefix: prefix, named: state.named, shardManifest: shardManifest)
+                let entry = shardManifest[rawProj]
+                let targetPath = try resolveMoETargetPath(
+                    rawProj: rawProj, prefix: prefix, named: state.named, entry: entry, shardName: shardName
+                )
                 guard state.moeBuckets[targetPath]?[expertIdx] == nil else {
                     throw BasaltError.modelConfigurationInvalid(path: shardName, reason: "duplicate MoE expert \(expertIdx) for \(targetPath)")
                 }
                 state.moeBuckets[targetPath, default: [:]][expertIdx] = (parsed, metaIdx)
-                if shardManifest[rawProj] != nil { state.consumedMoEEntries.insert("\(shardName):\(rawProj)") }
+                if let entry {
+                    if let prev = state.expectedMoECounts[targetPath], prev != entry.numExperts {
+                        throw BasaltError.modelConfigurationInvalid(path: shardName, reason: "conflicting num_experts for \(targetPath)")
+                    }
+                    state.expectedMoECounts[targetPath] = entry.numExperts
+                    state.consumedMoEEntries.insert("\(shardName):\(rawProj)")
+                }
             } else if meta.name.hasPrefix("shared.") {
                 let proj = String(meta.name.dropFirst("shared.".count))
                 guard let resolved = resolveModulePath("model.layers.\(layerNum).mlp.shared_expert.\(proj)", in: state.named)

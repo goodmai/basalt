@@ -112,10 +112,14 @@ extension TFQ6NativeLoader {
     }
 
     static func resolveMoETargetPath(
-        rawProj: String, prefix: String, named: [String: Module], shardManifest: [String: [String: Any]]
-    ) -> String {
-        if let base = shardManifest[rawProj]?["base"] as? String,
-           let resolved = resolveModulePath(base, in: named) {
+        rawProj: String, prefix: String, named: [String: Module], entry: TFQ6MoEManifestEntry?, shardName: String
+    ) throws -> String {
+        if let entry {
+            guard let resolved = resolveModulePath(entry.base, in: named) else {
+                throw BasaltError.modelConfigurationInvalid(
+                    path: shardName, reason: "unresolved TFQ6 MoE manifest base \(entry.base)"
+                )
+            }
             return resolved
         }
         let mapped = switch rawProj {

@@ -36,9 +36,8 @@ package enum TFQ6NativeLoader {
         let tfqShards = shardURLs(in: directory)
         let qMeta = ModelCache.config(at: directory)?["quantization"] as? [String: Any]
         if tfqShards.isEmpty {
-            let hasManifest = (qMeta?["moe_manifest"] as? [String: Any])?.isEmpty == false
-            let hasAliases = (qMeta?["tensor_name_map"] as? [String: Any])?.isEmpty == false
-            if hasManifest || hasAliases {
+            let meta = try TFQ6QuantMetadata.decode(from: qMeta, path: directory.path)
+            if !meta.isEmpty {
                 throw BasaltError.modelConfigurationInvalid(
                     path: directory.path, reason: "TFQ6 manifest declares shards/aliases but no .tffp6 shards exist"
                 )

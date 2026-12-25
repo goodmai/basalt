@@ -9,8 +9,8 @@ extension UniversalSourceReader {
         let shardManifest = ctx.moeManifest[shardName] ?? [:]
         for proj in buckets.keys.sorted() {
             guard let expertMap = buckets[proj], !expertMap.isEmpty else { continue }
-            let meta = shardManifest[proj]
-            let count = (meta?["num_experts"] as? NSNumber)?.intValue ?? expertMap.count
+            let entry = shardManifest[proj]
+            let count = entry?.numExperts ?? expertMap.count
             guard count > 0, expertMap.count == count else {
                 throw BasaltError.invalidRequestStructure(details: "TFQ6 MoE \(shardName):\(proj) expected \(count) experts, got \(expertMap.count)")
             }
@@ -29,8 +29,8 @@ extension UniversalSourceReader {
             }
             let stackedArr = stacked(slices, axis: 0)
             eval(stackedArr)
-            let outKey = try resolveMoEExportKey(proj: proj, shardName: shardName, layerNum: layerNum, meta: meta)
-            if meta != nil {
+            let outKey = try resolveMoEExportKey(proj: proj, shardName: shardName, layerNum: layerNum, entry: entry)
+            if entry != nil {
                 guard ctx.consumedMoEEntries.insert("\(shardName):\(proj)").inserted else {
                     throw BasaltError.invalidRequestStructure(details: "TFQ6 duplicate MoE entry: \(shardName):\(proj)")
                 }
@@ -50,10 +50,10 @@ extension UniversalSourceReader {
     }
 
     static func resolveMoEExportKey(
-        proj: String, shardName: String, layerNum: Int?, meta: [String: Any]?
+        proj: String, shardName: String, layerNum: Int?, entry: TFQ6MoEManifestEntry?
     ) throws -> String {
-        if let key = meta?["key"] as? String, !key.isEmpty {
-            return key
+        if let entry {
+            return entry.key
         }
         guard let layerNum else {
             throw BasaltError.invalidRequestStructure(details: "TFQ6 MoE \(shardName):\(proj) missing manifest key and layer index")
