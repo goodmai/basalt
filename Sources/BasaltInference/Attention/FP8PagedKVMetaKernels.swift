@@ -212,15 +212,17 @@ package enum FP8PagedKVMetaKernels {
         let vsContig = contiguous(cache.vScales)
         let btContig = contiguous(cache.blockTables)
         let slContig = contiguous(cache.seqLens)
+        let numSG = 8
         return fp8PagedSDPAKernel(
             [qContig, kContig, vContig, ksContig, vsContig, btContig, slContig, shapes, params],
             template: [
                 ("T", q.dtype),
                 ("CHUNKS", chunks),
                 ("IS_E5M2", cache.format == .e5m2),
+                ("NSG", numSG),
             ],
-            grid: (32, numHeads, batch),
-            threadGroup: (32, 1, 1),
+            grid: (numSG * 32, numHeads, batch),
+            threadGroup: (numSG * 32, 1, 1),
             outputShapes: [[batch, numHeads, headDim]],
             outputDTypes: [q.dtype]
         )[0]
@@ -373,6 +375,7 @@ private let fp8DecodeHeader = """
     """
 
 private let fp8PagedSDPASource = """
+    const int sg = int(simdgroup_index_in_threadgroup);
     const int lane = int(thread_index_in_simdgroup);
     const int h = int(threadgroup_position_in_grid.y);
     const int b = int(threadgroup_position_in_grid.z);
@@ -387,18 +390,21 @@ private let fp8PagedSDPASource = """
     const float attn_scale = basalt_fp8_load_float(params, 0);
     const size_t q_base = (size_t(b) * size_t(H) + size_t(h)) * size_t(D);
     const int raw_len = basalt_fp8_load_int(seq_lens, size_t(b));
-    const int max_pos = MB * BS;
-    const int seq_len = (raw_len < max_pos) ? raw_len : max_pos;
-    if (seq_len <= 0) {
-        for (int c = 0; c < CHUNKS; ++c) {
-            const int d = c * 32 + lane;
-            if (d < D) { out[q_base + size_t(d)] = static_cast<T>(0.0f); }
+    const size_t max_pos = size_t(MB) * size_t(BS);
+    if (raw_len <= 0 || max_pos == 0) {
+        if (sg == 0) {
+            for (int c = 0; c < CHUNKS; ++c) {
+                const int d = c * 32 + lane;
+                if (d < D) { out[q_base + size_t(d)] = static_cast<T>(0.0f); }
+            }
         }
         return;
     }
 
     const int kv_head = h / (H / HKV);
     const int num_blocks = int(k_pool_shape[0]);
+    const size_t seq_len = (size_t(raw_len) < max_pos) ? size_t(raw_len) : max_pos;
+    const size_t uBS = size_t(BS);
     float q_reg[CHUNKS];
     float o_acc[CHUNKS];
     for (int c = 0; c < CHUNKS; ++c) {
@@ -410,12 +416,12 @@ private let fp8PagedSDPASource = """
     float m_run = -INFINITY;
     float l_run = 0.0f;
     const size_t bt_base = size_t(b) * size_t(MB);
-    for (int pos = 0; pos < seq_len; ++pos) {
-        const int lb = pos / BS;
-        const int off = pos % BS;
-        const int pb = basalt_fp8_load_int(block_tables, bt_base + size_t(lb));
+    for (size_t pos = size_t(sg); pos < seq_len; pos += size_t(NSG)) {
+        const size_t lb = pos / uBS;
+        const size_t off = pos % uBS;
+        const int pb = basalt_fp8_load_int(block_tables, bt_base + lb);
         if (pb < 0 || pb >= num_blocks) { continue; }
-        const size_t sc_idx = (size_t(pb) * size_t(BS) + size_t(off)) * size_t(HKV) + size_t(kv_head);
+        const size_t sc_idx = (size_t(pb) * uBS + off) * size_t(HKV) + size_t(kv_head);
         const size_t kv_base = sc_idx * size_t(D);
         const float k_sc = basalt_fp8_load_float(k_scales, sc_idx);
         const float v_sc = basalt_fp8_load_float(v_scales, sc_idx);
@@ -446,12 +452,61 @@ private let fp8PagedSDPASource = """
         }
     }
 
-    const float inv_l = (l_run > 0.0f && m_run != -INFINITY) ? metal::precise::divide(1.0f, l_run) : 0.0f;
-    for (int c = 0; c < CHUNKS; ++c) {
-        const int d = c * 32 + lane;
-        if (d < D) {
-            out[q_base + size_t(d)] = static_cast<T>(o_acc[c] * inv_l);
+    threadgroup float sm_m[NSG];
+    threadgroup float sm_l[NSG];
+    threadgroup float sm_o[NSG * 32];
+    if (lane == 0) {
+        sm_m[sg] = m_run;
+        sm_l[sg] = l_run;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float m_glob = -INFINITY;
+    bool any_nan = false;
+    for (int s = 0; s < NSG; ++s) {
+        const float ms = sm_m[s];
+        const float ls = sm_l[s];
+        const uint mb = as_type<uint>(ms);
+        const uint lb = as_type<uint>(ls);
+        if (((mb & 0x7F800000u) == 0x7F800000u && (mb & 0x007FFFFFu) != 0u)
+            || ((lb & 0x7F800000u) == 0x7F800000u && (lb & 0x007FFFFFu) != 0u)) {
+            any_nan = true;
+        } else if (ms > m_glob) {
+            m_glob = ms;
         }
+    }
+    float l_glob = 0.0f;
+    float weights[NSG];
+    if (any_nan) {
+        m_glob = NAN;
+        l_glob = NAN;
+        for (int s = 0; s < NSG; ++s) { weights[s] = NAN; }
+    } else {
+        for (int s = 0; s < NSG; ++s) {
+            const float ms = sm_m[s];
+            const float ls = sm_l[s];
+            const float w = (ms != -INFINITY && m_glob != -INFINITY) ? metal::exp(ms - m_glob) : 0.0f;
+            weights[s] = w;
+            l_glob = fma(ls, w, l_glob);
+        }
+    }
+    const float inv_l = any_nan ? NAN : ((l_glob > 0.0f && m_glob != -INFINITY) ? metal::precise::divide(1.0f, l_glob) : 0.0f);
+    for (int c = 0; c < CHUNKS; ++c) {
+        sm_o[sg * 32 + lane] = o_acc[c];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            const int d = c * 32 + lane;
+            if (d < D) {
+                float sum_o = 0.0f;
+                for (int s = 0; s < NSG; ++s) {
+                    const float ov = sm_o[s * 32 + lane];
+                    const float w = weights[s];
+                    sum_o = fma(ov, w, sum_o);
+                }
+                out[q_base + size_t(d)] = static_cast<T>(sum_o * inv_l);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     """
 

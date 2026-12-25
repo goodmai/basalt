@@ -88,6 +88,7 @@ package final class FP8PagedKVCache: KVCacheAttentionProtocol {
     private(set) var poolReallocationCount = 0
     private var freeBlocks: [Int32] = []
     private var sequenceBlockIDs: [[Int32]] = []
+    private var cachedBlockTables: MLXArray?
     private var seqLens: [Int] = []
     private var numKVHeads = 0
     private var headDim = 0
@@ -187,7 +188,10 @@ package final class FP8PagedKVCache: KVCacheAttentionProtocol {
         for b in 0 ..< seqLens.count {
             seqLens[b] = max(0, seqLens[b] - trimmed)
             let needed = (seqLens[b] + blockSize - 1) / blockSize
-            while sequenceBlockIDs[b].count > needed { freeBlocks.append(sequenceBlockIDs[b].removeLast()) }
+            while sequenceBlockIDs[b].count > needed {
+                freeBlocks.append(sequenceBlockIDs[b].removeLast())
+                cachedBlockTables = nil
+            }
         }
         return trimmed
     }
@@ -250,17 +254,24 @@ package final class FP8PagedKVCache: KVCacheAttentionProtocol {
     package func cacheView() -> FP8PagedKVCacheView? {
         guard !denseFallbackActive, let kp = kPool, let vp = vPool, let ksp = kScalePool, let vsp = vScalePool,
               offset > 0, !seqLens.isEmpty else { return nil }
-        let maxBlocks = max(1, sequenceBlockIDs.map(\.count).max() ?? 1)
-        let batch = seqLens.count
-        var flatTable = [Int32](repeating: 0, count: batch * maxBlocks)
-        for b in 0 ..< batch {
-            for i in 0 ..< sequenceBlockIDs[b].count { flatTable[b * maxBlocks + i] = sequenceBlockIDs[b][i] }
+        let table: MLXArray
+        if let cachedBlockTables {
+            table = cachedBlockTables
+        } else {
+            let maxBlocks = max(1, sequenceBlockIDs.map(\.count).max() ?? 1)
+            let batch = seqLens.count
+            var flatTable = [Int32](repeating: 0, count: batch * maxBlocks)
+            for b in 0 ..< batch {
+                for i in 0 ..< sequenceBlockIDs[b].count { flatTable[b * maxBlocks + i] = sequenceBlockIDs[b][i] }
+            }
+            table = MLXArray(flatTable, [batch, maxBlocks])
+            cachedBlockTables = table
         }
         return FP8PagedKVCacheView(
             keys: FP8KVPlane(pool: kp, scales: ksp),
             values: FP8KVPlane(pool: vp, scales: vsp),
-            blockTables: MLXArray(flatTable, [batch, maxBlocks]),
-            seqLens: MLXArray(seqLens.map(Int32.init), [batch]),
+            blockTables: table,
+            seqLens: MLXArray(seqLens.map(Int32.init), [seqLens.count]),
             format: format
         )
     }
@@ -268,22 +279,6 @@ package final class FP8PagedKVCache: KVCacheAttentionProtocol {
     package func decodeStep(queries: MLXArray, scale: Float) -> MLXArray? {
         guard queries.ndim == 4, queries.dim(2) == 1, let view = cacheView() else { return nil }
         return FP8PagedKVMetaKernels.pagedDecodeSDPA(q: queries.squeezed(axis: 2), cache: view, scale: scale)?.expandedDimensions(axis: 2)
-    }
-
-    package static func replacingFullAttention(
-        _ caches: [any KVCache],
-        format: FP8KVFormat,
-        blockSize: Int = defaultBlockSize
-    ) -> [any KVCache] {
-        caches.map { type(of: $0) == KVCacheSimple.self ? FP8PagedKVCache(format: format, blockSize: blockSize) : $0 }
-    }
-
-    package static func modelAttendsThroughCache(_ model: any LanguageModel, format: FP8KVFormat) throws -> Bool {
-        let caches = replacingFullAttention(try model.newCache(parameters: nil), format: format)
-        let probes = caches.compactMap { $0 as? FP8PagedKVCache }
-        guard !probes.isEmpty, !model.usesLatentMLACache, LeJEPABackbone.ownsAllLayerCaches(model, caches: caches) else { return false }
-        _ = model(LMInput.Text(tokens: MLXArray([Int32(0)]).reshaped(1, 1)), cache: caches, state: nil)
-        return probes.allSatisfy { !$0.materializedForCaller && !$0.denseFallbackActive }
     }
 }
 
@@ -306,6 +301,7 @@ extension FP8PagedKVCache {
         poolReallocationCount = 0
         freeBlocks = []
         sequenceBlockIDs = []
+        cachedBlockTables = nil
         seqLens = []
         numKVHeads = 0
         headDim = 0
@@ -335,6 +331,7 @@ extension FP8PagedKVCache {
         vScalePool = nil
         freeBlocks = []
         sequenceBlockIDs = []
+        cachedBlockTables = nil
         seqLens = []
         nextBlockID = 0
         sharesPool = false
@@ -386,7 +383,10 @@ extension FP8PagedKVCache {
             let tokenIdx = seqLens[b] + pos
             let logical = tokenIdx / blockSize
             let slot = tokenIdx % blockSize
-            while sequenceBlockIDs[b].count <= logical { sequenceBlockIDs[b].append(Int32(allocateBlock())) }
+            while sequenceBlockIDs[b].count <= logical {
+                sequenceBlockIDs[b].append(Int32(allocateBlock()))
+                cachedBlockTables = nil
+            }
             let phys = Int(sequenceBlockIDs[b][logical])
             let take = min(blockSize - slot, incomingLen - pos)
             if let kp = kPool, let vp = vPool, let ksp = kScalePool, let vsp = vScalePool {
@@ -425,5 +425,23 @@ extension FP8PagedKVCache {
             vSeqs.append(FP8PagedKVMetaKernels.dequantizeFromFP8(codes: vC, scales: vS, format: format, dtype: lastDType))
         }
         return (concatenated(kSeqs, axis: 0), concatenated(vSeqs, axis: 0))
+    }
+}
+
+extension FP8PagedKVCache {
+    package static func replacingFullAttention(
+        _ caches: [any KVCache],
+        format: FP8KVFormat,
+        blockSize: Int = defaultBlockSize
+    ) -> [any KVCache] {
+        caches.map { type(of: $0) == KVCacheSimple.self ? FP8PagedKVCache(format: format, blockSize: blockSize) : $0 }
+    }
+
+    package static func modelAttendsThroughCache(_ model: any LanguageModel, format: FP8KVFormat) throws -> Bool {
+        let caches = replacingFullAttention(try model.newCache(parameters: nil), format: format)
+        let probes = caches.compactMap { $0 as? FP8PagedKVCache }
+        guard !probes.isEmpty, !model.usesLatentMLACache, LeJEPABackbone.ownsAllLayerCaches(model, caches: caches) else { return false }
+        _ = model(LMInput.Text(tokens: MLXArray([Int32(0)]).reshaped(1, 1)), cache: caches, state: nil)
+        return probes.allSatisfy { !$0.materializedForCaller && !$0.denseFallbackActive }
     }
 }
