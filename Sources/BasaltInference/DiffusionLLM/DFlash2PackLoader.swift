@@ -191,8 +191,10 @@ extension DFlash2PackLoader {
             throw .weightsCorrupted(path: url.path, reason: error.localizedDescription)
         }
         let index = try parseIndex(data: data)
+        try preflightPackMetadata(index: index, targetHiddenSize: targetHiddenSize, url: url)
         let config = makeConfig(from: index, targetHiddenSize: targetHiddenSize)
         try validatePackSelectorMetadata(index: index, config: config, url: url)
+        try validatePackTensorsAndFC(index: index, config: config, targetHiddenSize: targetHiddenSize, dataCount: data.count, url: url)
         let draft = DFlash2DraftModel(config)
         var weights: [String: MLXArray] = [:]
         weights.reserveCapacity(index.tensors.count * 3)
@@ -200,9 +202,9 @@ extension DFlash2PackLoader {
         var succQ4: MLXArray?
 
         for entry in index.tensors {
-            let start = index.dataBaseOffset + entry.offset
-            let end = start + entry.bytes
-            guard start >= index.dataBaseOffset, entry.bytes >= 0, end <= data.count else {
+            let (start, startOverflow) = index.dataBaseOffset.addingReportingOverflow(entry.offset)
+            let (end, endOverflow) = start.addingReportingOverflow(entry.bytes)
+            guard !startOverflow, !endOverflow, start >= index.dataBaseOffset, entry.bytes >= 0, end <= data.count else {
                 throw .weightsCorrupted(path: url.path, reason: "Out-of-bounds tensor \(entry.name)")
             }
             let slice = data[start ..< end]
@@ -239,7 +241,12 @@ extension DFlash2PackLoader {
         draftVocabURL: URL? = nil,
         useSmallM: Bool = false
     ) throws(BasaltError) -> (drafter: any MTPDrafterModel, source: URL) {
-        let targetHidden = inferredHiddenSize(for: target)
+        guard let targetHidden = inferredHiddenSize(for: target) else {
+            throw .modelConfigurationInvalid(
+                path: packURL.path,
+                reason: "Unable to infer target hidden_size for DF2P pack \(packURL.lastPathComponent)"
+            )
+        }
         let draft = try loadDraftModel(from: packURL, targetHiddenSize: targetHidden)
         let shortlist = loadShortlist(packURL: packURL, draftVocabURL: draftVocabURL, target: target)
         let adapter = DFlashSidecarAdapter(
@@ -256,15 +263,6 @@ extension DFlash2PackLoader {
             }
         }
         return (GreedyDraftingMTPDrafter(adapter), packURL)
-    }
-
-    private static func inferredHiddenSize(for target: any LanguageModel) -> Int {
-        let baseTarget = (target as? DFlashAuxTargetModel)?.inner ?? target
-        if let q4Exp = baseTarget as? Qwen4ExpModel { return q4Exp.configuration.base.hiddenSize }
-        if let q4 = baseTarget as? Qwen4Model { return q4.configuration.hiddenSize }
-        if let ink = baseTarget as? Inkling2Model { return ink.config.hiddenSize }
-        if let nemotron = baseTarget as? NemotronLightningModel { return nemotron.configuration.hiddenSize }
-        return 2048
     }
 
     private static func loadShortlist(

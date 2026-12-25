@@ -42,7 +42,7 @@ struct HFDatasetOptions: ParsableArguments {
 struct HFDatasetFetchContext: Sendable {
     var transport: any CorpusHTTPTransport = URLSessionCorpusTransport()
     var home: URL = FileManager.default.homeDirectoryForCurrentUser
-    var environment: [String: String] = ProcessInfo.processInfo.environment
+    var environment: [String: String] = BasaltEnvironment.processValues
 
     static let live = HFDatasetFetchContext()
 }

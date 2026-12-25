@@ -381,3 +381,43 @@ struct MirageModelTests {
         await engine.unloadCurrentModel()
     }
 }
+
+extension MirageModelTests {
+    @Test("MirageLoader loads mirage.safetensors symlinked to an extensionless Hugging Face blob")
+    func mirageLoaderSymlinkedExtensionlessBlob() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "mirage-symlink-\(UUID().uuidString)")
+        let blobsDir = root.appending(component: "blobs")
+        let snapshotDir = root.appending(component: "snapshots")
+        try FileManager.default.createDirectory(at: blobsDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: snapshotDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let base = try #require(try TinyModel.make(.mirage) as? MirageModel)
+        let rawWeights = MirageTestFixtures.makeRawCactusWeights(from: base, decLayers: base.configuration.architecture.decLayers)
+        try Data(MirageModel.tinyConfigJSON.utf8).write(to: snapshotDir.appending(component: "config.json"))
+        let tempShard = root.appending(component: "source.safetensors")
+        try save(arrays: rawWeights, metadata: ["format": "mirage"], url: tempShard)
+        let blobName = "deadbeef0123456789abcdef"
+        let blobURL = blobsDir.appending(component: blobName)
+        try FileManager.default.moveItem(at: tempShard, to: blobURL)
+        try FileManager.default.createSymbolicLink(
+            atPath: snapshotDir.appending(component: "mirage.safetensors").path,
+            withDestinationPath: "../blobs/\(blobName)"
+        )
+
+        let container = try #require(try await MirageLoader.loadContainer(from: snapshotDir))
+        let (tokens, loadedLogits) = try await container.perform { context in
+            let lmInput = try await context.processor.prepare(input: UserInput(prompt: "hi"))
+            let caches = try context.model.newCache(parameters: nil)
+            let out = context.model(lmInput.text, cache: caches, state: nil).logits
+            eval(out)
+            return (lmInput.text.tokens.asArray(Int32.self), out.asArray(Float.self))
+        }
+        let refOut = base(MLXArray(tokens).reshaped(1, -1), cache: nil)
+        eval(refOut)
+        let refLogits = refOut.asArray(Float.self)
+        #expect(loadedLogits.count == refLogits.count)
+        let maxDiff = zip(refLogits, loadedLogits).map { Swift.abs($0 - $1) }.max() ?? 0
+        #expect(maxDiff < 1e-5)
+    }
+}

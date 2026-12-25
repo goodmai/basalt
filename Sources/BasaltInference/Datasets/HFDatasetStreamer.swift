@@ -280,7 +280,7 @@ public enum HFDatasetStreamer {
         _ spec: CorpusSourceSpec,
         transport: any CorpusHTTPTransport = URLSessionCorpusTransport(),
         home: URL = FileManager.default.homeDirectoryForCurrentUser,
-        environment: [String: String] = ProcessInfo.processInfo.environment,
+        environment: [String: String] = BasaltEnvironment.processValues,
         sleeper: @escaping Sleeper = { try await Task.sleep(for: $0) },
         onProgress: @escaping ProgressHandler = { _, _ in }
     ) async throws(BasaltError) -> FetchedCorpus {
@@ -292,7 +292,7 @@ public enum HFDatasetStreamer {
         _ spec: CorpusSourceSpec,
         hooks: StreamHooks,
         home: URL = FileManager.default.homeDirectoryForCurrentUser,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = BasaltEnvironment.processValues
     ) async throws(BasaltError) -> FetchedCorpus {
         try spec.validate(prefix: "train")
         switch spec.location {
