@@ -90,13 +90,13 @@ public struct ConvertModelSheet: View {
             targetParameters(draft)
             Picker("Container Format", selection: binding(draft, \.containerFormat, refreshOutput: true)) {
                 Text("Safetensors").tag(ModelContainerFormat.safetensors)
-                if draft.family != .hiFloat4 && draft.family != .tfq {
+                if ![.hiFloat4, .tfq, .fp8E4M3, .fp8E5M2, .mxfp8, .mxfp6E3M2, .mxfp6E2M3].contains(draft.family) {
                     Text("BSLT (.bslt)").tag(ModelContainerFormat.bslt)
                     Text("Strata (.strata)").tag(ModelContainerFormat.strata)
                 }
             }
             .pickerStyle(.segmented)
-            .disabled(draft.family == .hiFloat4 || draft.family == .tfq)
+            .disabled([.hiFloat4, .tfq, .fp8E4M3, .fp8E5M2, .mxfp8, .mxfp6E3M2, .mxfp6E2M3].contains(draft.family))
         }
         .padding(12)
         .adaptiveGlass(.chromeRegular, in: .rect(cornerRadius: 12))
@@ -138,16 +138,27 @@ extension ConvertModelSheet {
             recipePicker(draft)
         case .mxfp4, .nvfp4:
             recipePicker(draft)
-        case .qtip, .qtipBudget, .gsqRCO, .strataSK, .tfq, .ggufQ2_0, .d4s4, .hiFloat4, .dense, .gaugeRoPE, .tucker3dGaugeRoPE:
+        case .qtip, .qtipBudget, .gsqRCO, .strataSK, .tfq, .ggufQ2_0, .d4s4, .hiFloat4, .fp8E4M3, .fp8E5M2, .mxfp8, .mxfp6E3M2, .mxfp6E2M3, .dense, .gaugeRoPE, .tucker3dGaugeRoPE:
             rateBudgetAndKVParameters(draft)
         case .lamqTrellis, .lamqLloydMax, .lamqNested4:
             lamqParameters(draft)
         }
     }
+}
 
+extension ConvertModelSheet {
     @ViewBuilder
     private func rateBudgetAndKVParameters(_ draft: ConversionDraft) -> some View {
         switch draft.family {
+        case .fp8E4M3, .fp8E5M2:
+            Picker(
+                LocalizedStringKey("convert.fp8.granularity"),
+                selection: binding(draft, \.fp8Granularity, refreshOutput: true)
+            ) {
+                Text(LocalizedStringKey("convert.fp8.granularity.channel")).tag(FP8ScaleGranularity.perChannel)
+                Text(LocalizedStringKey("convert.fp8.granularity.tensor")).tag(FP8ScaleGranularity.perTensor)
+            }
+            .pickerStyle(.segmented)
         case .qtip:
             Picker("Trellis Rate", selection: binding(draft, \.qtipRate, refreshOutput: true)) {
                 Text("2.0 bpw").tag(2.0)
@@ -179,7 +190,7 @@ extension ConvertModelSheet {
                 Text("FP16").tag(true)
             }
             .pickerStyle(.segmented)
-        case .ggufQ2_0, .d4s4, .hiFloat4, .gaugeRoPE:
+        case .ggufQ2_0, .d4s4, .hiFloat4, .mxfp8, .mxfp6E3M2, .mxfp6E2M3, .gaugeRoPE:
             fixedCaptionParameters(draft)
         case .tucker3dGaugeRoPE:
             tucker3dGaugeRoPEParameters(draft)
@@ -510,6 +521,16 @@ extension ConvertModelSheet {
             "Packs weights into lookup-only D4 lattice codes (4 cols/code, 64 cols/ladder scale) with a 256×4 int8 codebook."
         case .hiFloat4:
             "Packs Linear and MoE weights into 3-level nested E2M1 blocks (FP32 tensor, E8M0 g1=64, FP16 g2=16) using RTN (no calibration)."
+        case .fp8E4M3:
+            "Packs weights into FP8 E4M3FN with per-channel FP32 scales and pure-ALU Metal GEMV decode."
+        case .fp8E5M2:
+            "Packs weights into FP8 E5M2 with per-channel FP32 scales and pure-ALU Metal GEMV decode."
+        case .mxfp8:
+            "Packs weights into OCP MXFP8 (block-32 shared E8M0 exponent, 8.25 bpw) with pure-ALU Metal GEMV decode."
+        case .mxfp6E3M2:
+            "Packs weights into OCP MXFP6 E3M2 (block-32 shared E8M0, 6.25 bpw, dynamic range ±28) with fused Metal GEMV decode."
+        case .mxfp6E2M3:
+            "Packs weights into OCP MXFP6 E2M3 (block-32 shared E8M0, 6.25 bpw, precision ±7.5) with fused Metal GEMV decode."
         default:
             "Copies the weights unchanged and stores a calibrated KV codec for --kv-bits gaugerope (Qwen 3.5, 3.6 and 3.8)."
         }

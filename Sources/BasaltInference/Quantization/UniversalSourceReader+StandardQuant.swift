@@ -10,8 +10,8 @@ extension UniversalSourceReader {
         quant: [String: Any],
         at directory: URL,
         bytes: Int64
-    ) -> DetectedSourceCheckpoint? {
-        if isMXFP8Quant(quantMethod: quantMethod, mode: mode, at: directory) {
+    ) throws(BasaltError) -> DetectedSourceCheckpoint? {
+        if isMXFP8Quant(quantMethod: quantMethod, mode: mode, quant: quant, at: directory) {
             let isHF = hasWeightScaleInv(in: directory)
                 || ((quantMethod == "mxfp8" || quantMethod == "fp8") && quant["mode"] == nil)
             return DetectedSourceCheckpoint(
@@ -37,7 +37,7 @@ extension UniversalSourceReader {
                 requiresCanonicalDecode: true
             )
         }
-        return detectStrataNVFP4OrExternal(quantMethod: quantMethod, mode: mode, quant: quant, at: directory, bytes: bytes)
+        return try detectStrataNVFP4OrExternal(quantMethod: quantMethod, mode: mode, quant: quant, at: directory, bytes: bytes)
     }
 
     private static func detectStrataNVFP4OrExternal(
@@ -46,7 +46,7 @@ extension UniversalSourceReader {
         quant: [String: Any],
         at directory: URL,
         bytes: Int64
-    ) -> DetectedSourceCheckpoint? {
+    ) throws(BasaltError) -> DetectedSourceCheckpoint? {
         if quantMethod == "strata-sk" || mode == "strata-sk" {
             let bpw = (quant["bpw"] as? NSNumber)?.doubleValue ?? 3.0
             return DetectedSourceCheckpoint(
@@ -82,27 +82,24 @@ extension UniversalSourceReader {
                 requiresCanonicalDecode: true
             )
         }
-        if let external = try? HFExternalQuantParser.parse(quantizationConfig: quant) {
-            return DetectedSourceCheckpoint(
-                format: external.detectedFormatLabel,
-                effectiveBPW: external.effectiveBPW,
-                totalBytes: bytes,
-                requiresCanonicalDecode: true
-            )
-        }
-        return nil
+        return try detectFP6FP8OrExternalQuant(quantMethod: quantMethod, mode: mode, quant: quant, bytes: bytes)
     }
 
-    static func isMXFP8Quant(quantMethod: String, mode: String, at directory: URL) -> Bool {
-        quantMethod == "mxfp8" || mode == "mxfp8" || (quantMethod == "fp8" && hasWeightScaleInv(in: directory))
+    static func isMXFP8Quant(quantMethod: String, mode: String, quant: [String: Any] = [:], at directory: URL) -> Bool {
+        let fmt = (quant["fmt"] as? String)?.lowercased() ?? ""
+        if quantMethod == "fp8" && fmt.contains("e5m2") { return false }
+        return quantMethod == "mxfp8" || mode == "mxfp8" || (quantMethod == "fp8" && hasWeightScaleInv(in: directory))
     }
+
+    private static let externalHFQuantPrefixes = [
+        "hf:fp8:", "hf:bnb:", "hf:hqq:", "hf:awq:", "hf:gptq:",
+        "hf:gptq-marlin:", "hf:awq-marlin:", "hf:compressed-tensors:", "hf:autoround:",
+        "exl2:", "exl3:", "torchao:", "smoothquant:", "fbgemm_fp8:",
+    ]
 
     package static func isExternalHFQuantFormat(_ format: String) -> Bool {
-        format == "hf:fp8"
-            || format.hasPrefix("hf:awq:")
-            || format.hasPrefix("hf:gptq:")
-            || format.hasPrefix("hf:compressed-tensors:")
-            || format.hasPrefix("hf:autoround:")
+        if format == "hf:fp8" || format == "hf:bitnet" { return true }
+        return externalHFQuantPrefixes.contains { format.hasPrefix($0) }
     }
 
     package static func exportExternalHFQuantDense(

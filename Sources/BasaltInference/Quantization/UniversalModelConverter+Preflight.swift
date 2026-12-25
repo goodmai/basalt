@@ -23,7 +23,7 @@ extension UniversalModelConverter {
     }
 
     private static let canonicalStreamPrefixes = [
-        "nf4:", "flatquant:", "lirquant:", "affine:", "lamq:", "uzu:", "strata:", "strata-sk:", "tfq:", "dense:",
+        "nf4:", "flatquant:", "lirquant:", "affine:", "lamq:", "uzu:", "strata:", "strata-sk:", "tfq:", "dense:", "fp8:", "mxfp6:", "hf:fp6_llm:", "hf:eetq:",
     ]
 
     private static let canonicalStreamExact: Set<String> = [
@@ -39,7 +39,7 @@ extension UniversalModelConverter {
 
     static func isResidentTarget(_ target: QuantizationTarget) -> Bool {
         switch target {
-        case .denseBF16, .denseFP16, .affine, .mixed, .mxfp4, .nvfp4, .nf4, .d4s4, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK, .hiFloat4, .tfq:
+        case .denseBF16, .denseFP16, .affine, .mixed, .mxfp4, .nvfp4, .nf4, .d4s4, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK, .hiFloat4, .tfq, .fp8, .mxfp8, .mxfp6:
             return false
         case .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqMXFP4, .macaqMoEBudget,
              .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .gaugeRoPE, .tucker3dGaugeRoPE:

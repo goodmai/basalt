@@ -8,7 +8,7 @@ extension UniversalSourceReader {
         _ rootJSON: [String: Any],
         at directory: URL,
         bytes: Int64
-    ) -> DetectedSourceCheckpoint? {
+    ) throws(BasaltError) -> DetectedSourceCheckpoint? {
         guard isMediaDiTCheckpointDirectory(directory) else { return nil }
         let dirs = [directory.appending(component: "transformer"), directory]
         for dir in dirs {
@@ -22,7 +22,7 @@ extension UniversalSourceReader {
                 return det
             }
             if let quant = (json["quantization"] as? [String: Any]) ?? (json["quantization_config"] as? [String: Any]) {
-                return detectStandardQuant(quant, json: json, at: dir, bytes: bytes)
+                return try detectStandardQuant(quant, json: json, at: dir, bytes: bytes)
             }
         }
         let weightDir = resolveMediaDiTWeightDir(in: directory)

@@ -31,6 +31,7 @@ package enum UniversalSourceReader {
 
     private static func detectContainerFileIfPresent(at directory: URL) throws(BasaltError) -> DetectedSourceCheckpoint? {
         if directory.pathExtension.lowercased() == "gguf" {
+            if let comfy = try? detectComfyUIDiTGGUF(at: directory) { return comfy }
             let size = (try? FileManager.default.attributesOfItem(atPath: directory.resolvingSymlinksInPath().path)[.size] as? Int64) ?? 0
             return DetectedSourceCheckpoint(format: "gguf", effectiveBPW: 4.5, totalBytes: size, requiresCanonicalDecode: true)
         }
@@ -59,14 +60,14 @@ package enum UniversalSourceReader {
             let bpw = (qtip["bpw"] as? NSNumber)?.doubleValue ?? 2.5
             return DetectedSourceCheckpoint(format: String(format: "qtip:%.2f", bpw), effectiveBPW: bpw, totalBytes: bytes, requiresCanonicalDecode: true)
         }
-        return detectRemainingCheckpointFormats(json, at: directory, bytes: bytes)
+        return try detectRemainingCheckpointFormats(json, at: directory, bytes: bytes)
     }
 
     private static func detectRemainingCheckpointFormats(
         _ json: [String: Any],
         at directory: URL,
         bytes: Int64
-    ) -> DetectedSourceCheckpoint {
+    ) throws(BasaltError) -> DetectedSourceCheckpoint {
         if let gguf = json["gguf_quantization"] as? [String: [String: Any]] {
             let types = Set(gguf.values.compactMap { $0["type"] as? String })
             if types == ["q2_0"] {
@@ -81,9 +82,10 @@ package enum UniversalSourceReader {
             return DetectedSourceCheckpoint(format: "modelopt:\(algorithm.lowercased())", effectiveBPW: ModelOptImporter.estimatedBPW(for: algorithm), totalBytes: bytes, requiresCanonicalDecode: true)
         }
         if let quant = (json["quantization"] as? [String: Any]) ?? (json["quantization_config"] as? [String: Any]) {
-            return detectStandardQuant(quant, json: json, at: directory, bytes: bytes)
+            return try detectStandardQuant(quant, json: json, at: directory, bytes: bytes)
         }
-        if let media = detectMediaDiTCheckpoint(json, at: directory, bytes: bytes) {
+        if let svd = detectSVDQuantCheckpoint(json, bytes: bytes) { return svd }
+        if let media = try detectMediaDiTCheckpoint(json, at: directory, bytes: bytes) {
             return media
         }
         if let sam3 = detectSAM3OrBodyCheckpoint(json, at: directory, bytes: bytes) {
@@ -92,7 +94,7 @@ package enum UniversalSourceReader {
         if let brain = detectUniversalBrainCheckpoint(json, at: directory, bytes: bytes) {
             return brain
         }
-        return detectThetaOrMagentaOrDense(json, at: directory, bytes: bytes)
+        return try detectThetaOrMagentaOrDense(json, at: directory, bytes: bytes)
     }
 
     static func detectDenseDType(_ json: [String: Any]) -> String {
@@ -159,7 +161,7 @@ package enum UniversalSourceReader {
         json: [String: Any],
         at directory: URL,
         bytes: Int64
-    ) -> DetectedSourceCheckpoint {
+    ) throws(BasaltError) -> DetectedSourceCheckpoint {
         let quantMethod = ((quant["quant_method"] as? String) ?? "").lowercased()
         let mode = ((quant["mode"] as? String) ?? "affine").lowercased()
         let bits = (quant["bits"] as? Int) ?? 4
@@ -171,7 +173,7 @@ package enum UniversalSourceReader {
                 totalBytes: bytes,
                 requiresCanonicalDecode: true)
         }
-        if let special = detectFloatingOrFourBitQuant(
+        if let special = try detectFloatingOrFourBitQuant(
             quantMethod: quantMethod,
             mode: mode,
             group: group,
@@ -279,6 +281,9 @@ extension UniversalSourceReader {
         if isExternalHFQuantFormat(detected.format) {
             return try exportExternalHFQuantDense(from: source, to: output, dtype: dtype, onStep: onStep)
         }
+        if isWave25ExternalFormat(detected.format) {
+            return try exportWave25CanonicalDense(format: detected.format, from: source, to: output, dtype: dtype, onStep: onStep)
+        }
         if isMediaDiTCheckpointDirectory(source) {
             return try exportMediaDiTCanonicalDense(from: source, to: output, dtype: dtype, onStep: onStep)
         }
@@ -318,7 +323,9 @@ extension UniversalSourceReader {
         }
         return nil
     }
+}
 
+extension UniversalSourceReader {
     private static func exportNF4Shards(
         from source: URL,
         to output: URL,

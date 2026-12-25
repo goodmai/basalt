@@ -20,6 +20,11 @@ public enum ConversionTargetFamily: String, Sendable, CaseIterable, Identifiable
     case d4s4
     case hiFloat4
     case tfq
+    case fp8E4M3
+    case fp8E5M2
+    case mxfp8
+    case mxfp6E3M2
+    case mxfp6E2M3
     case lamqTrellis
     case lamqLloydMax
     case lamqNested4
@@ -49,6 +54,11 @@ public enum ConversionTargetFamily: String, Sendable, CaseIterable, Identifiable
         case .d4s4: "D4S4 Lattice (2.1 bpw)"
         case .hiFloat4: "HiFloat4 (3-Level Nested)"
         case .tfq: "TFQ (TFP6 Pure-ALU Trellis)"
+        case .fp8E4M3: "FP8 E4M3FN (per-channel)"
+        case .fp8E5M2: "FP8 E5M2 (per-channel)"
+        case .mxfp8: "MXFP8 (block-32 shared E8M0)"
+        case .mxfp6E3M2: "MXFP6 E3M2 (block-32 E8M0)"
+        case .mxfp6E2M3: "MXFP6 E2M3 (block-32 E8M0)"
         case .lamqTrellis: "LAMQ Trellis (rtr / ht / rtr0p5)"
         case .lamqLloydMax: "LAMQ Lloyd-Max (lm)"
         case .lamqNested4: "LAMQ Nested (nested4)"
@@ -74,6 +84,7 @@ public struct ConversionDraft: Sendable, Equatable {
     public var budgetBPW: Double = 3.0
     public var strataBPW: Double = 3.0
     public var tfqBPW: Double = 3.0
+    public var fp8Granularity: FP8ScaleGranularity = .perChannel
     public var denseFP16: Bool = false
     public var tuckerLatentHeads: Int = 2
     public var recipe: String = "sinq"
@@ -160,6 +171,11 @@ public struct ConversionDraft: Sendable, Equatable {
             .d4s4
         case .hiFloat4: .hiFloat4
         case .tfq: .tfq(rateX2: min(12, max(1, Int((tfqBPW * 2.0).rounded()))))
+        case .fp8E4M3: .fp8(format: .e4m3fn, granularity: fp8Granularity)
+        case .fp8E5M2: .fp8(format: .e5m2, granularity: fp8Granularity)
+        case .mxfp8: .mxfp8
+        case .mxfp6E3M2: .mxfp6(format: .e3m2)
+        case .mxfp6E2M3: .mxfp6(format: .e2m3)
         case .lamqTrellis:
             lamqTrellisVariant == .rtr0p5
                 ? .lamqRowTrellis05
@@ -186,7 +202,7 @@ public struct ConversionDraft: Sendable, Equatable {
         case .lamqLloydMax: [4, 5, 6, 8]
         case .lamqNested4: [4]
         case .affine: [2, 3, 4, 5, 6, 8]
-        case .macaqMoE, .mxfp4, .nvfp4, .nf4, .qtip, .qtipBudget, .gsqRCO, .strataSK, .ggufQ2_0, .d4s4, .hiFloat4, .tfq, .dense, .gaugeRoPE, .tucker3dGaugeRoPE: [bits]
+        case .macaqMoE, .mxfp4, .nvfp4, .nf4, .qtip, .qtipBudget, .gsqRCO, .strataSK, .ggufQ2_0, .d4s4, .hiFloat4, .tfq, .fp8E4M3, .fp8E5M2, .mxfp8, .mxfp6E3M2, .mxfp6E2M3, .dense, .gaugeRoPE, .tucker3dGaugeRoPE: [bits]
         }
     }
 
@@ -208,7 +224,7 @@ public struct ConversionDraft: Sendable, Equatable {
         if !next.resolvedTarget.supportsZeroDequant && next.adapterMergeMode == .zeroDequant {
             next.adapterMergeMode = .auto
         }
-        if next.family == .hiFloat4 || next.family == .tfq {
+        if [.hiFloat4, .tfq, .fp8E4M3, .fp8E5M2, .mxfp8, .mxfp6E3M2, .mxfp6E2M3].contains(next.family) {
             next.containerFormat = .safetensors
         }
         return next
@@ -250,7 +266,7 @@ public struct ConversionDraft: Sendable, Equatable {
         applyQATFields(to: &req, target: target)
         applyLAMQFields(to: &req)
         req.auditSuitePath = runPostQuantAudit ? "default" : nil
-        req.containerFormat = (family == .hiFloat4 || family == .tfq) ? .safetensors : containerFormat
+        req.containerFormat = [.hiFloat4, .tfq, .fp8E4M3, .fp8E5M2, .mxfp8, .mxfp6E3M2, .mxfp6E2M3].contains(family) ? .safetensors : containerFormat
         return req
     }
 }

@@ -8,7 +8,7 @@ import MLXVLM
 
 enum TinyModel {
     enum Family: String, CaseIterable, Sendable {
-        case qwen3Small, qwen3, qwen3HeadDim32, qwen35, qwen35Moe, qwen3Next, qwen4, qwen4Exp, qwen4ExpLatent, qwen4Moe, gemma3, gemma4, gemma4Moe, gemma4KEqV, gemma4KEqV512, gemma4Unified, gemma4Vision, inkling2Loop, qwen3Moe, sigmoidMoe, nemotronH, lfm2, lfm2Moe, lfm3, lfm3VL, lfm3Audio, lfm3Omni, prism, paddleOCR, deepSeekOCR, deepSeekOCR2, graniteDocling, deepseekVLV2, unlimitedSVG, flint, ricursive, museGlimmer, museGlimmerText, ltxVideo, kandinskyCrossDiT, moeVideoDiT, ideogram46, bailingHybrid, ouro, llada, flung, huginn, rwkv7, retnet, xlstm, mhc, mamba3Siso, mamba3Mimo, gdn2, tttLinear, tttMlp, titans, lact, plt, deepseekV3, hyV3, hunyuanV1Dense, gigachatAudio, gigachat4, deepseekV1, aliceAI, raon1Nano, raon1Mini, moshi, minicpm5Moe, photon, gigachat35Omni, deepseekV4, cohereAsrV2, ergo, mirage, theta, sam3Video, sam3DBody, universalBrainBase, flux3Klein, kandinskyImageSR2, magentaRealtime3, llama4, kimiK2, frontierSparseMoE, matformer, hnet, llada2Moe, gatedDeltaNet
+        case qwen3Small, qwen3, qwen3HeadDim32, qwen35, qwen35Moe, qwen3Next, qwen4, qwen4Exp, qwen4Exp256, qwen4ExpLatent, qwen4Moe, gemma3, gemma4, gemma4Moe, gemma4KEqV, gemma4KEqV512, gemma4Unified, gemma4Vision, inkling2Loop, qwen3Moe, sigmoidMoe, nemotronH, lfm2, lfm2Moe, lfm3, lfm3VL, lfm3Audio, lfm3Omni, prism, paddleOCR, deepSeekOCR, deepSeekOCR2, graniteDocling, deepseekVLV2, unlimitedSVG, flint, ricursive, museGlimmer, museGlimmerText, ltxVideo, kandinskyCrossDiT, moeVideoDiT, ideogram46, bailingHybrid, ouro, llada, flung, huginn, rwkv7, retnet, xlstm, mhc, mamba3Siso, mamba3Mimo, gdn2, tttLinear, tttMlp, titans, lact, plt, deepseekV3, hyV3, hunyuanV1Dense, gigachatAudio, gigachat4, deepseekV1, aliceAI, raon1Nano, raon1Mini, moshi, minicpm5Moe, photon, gigachat35Omni, deepseekV4, cohereAsrV2, ergo, mirage, theta, sam3Video, sam3DBody, universalBrainBase, flux3Klein, kandinskyImageSR2, magentaRealtime3, llama4, kimiK2, frontierSparseMoE, matformer, hnet, llada2Moe, gatedDeltaNet
 
         var decodesTokenByToken: Bool { self != .llada && self != .flung && self != .theta && self != .sam3Video && self != .sam3DBody && self != .universalBrainBase && self != .ideogram46 && self != .flux3Klein && self != .kandinskyImageSR2 && self != .magentaRealtime3 }
 
@@ -28,7 +28,7 @@ enum TinyModel {
             case .ricursive: RicursiveModel(try decoder.decode(RicursiveConfiguration.self, from: config).validated())
             case .museGlimmerText: MuseGlimmerTextModel(try MuseGlimmerTextConfiguration.decodeFlexible(from: config))
             case .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .ideogram46: try videoModel(config, decoder: decoder)
-            case .gemma4Unified, .gemma4Vision, .paddleOCR, .deepSeekOCR, .deepSeekOCR2, .graniteDocling, .deepseekVLV2, .unlimitedSVG, .museGlimmer, .inkling2Loop, .qwen3Next, .qwen4, .qwen4Exp, .qwen4ExpLatent, .qwen4Moe, .bailingHybrid, .ouro, .llada, .flung, .huginn, .rwkv7, .retnet, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .tttLinear, .tttMlp, .titans, .lact, .plt, .aliceAI, .raon1Nano, .raon1Mini, .moshi, .minicpm5Moe, .photon, .gigachat4, .gigachat35Omni, .deepseekV4, .cohereAsrV2, .ergo, .mirage, .theta, .sam3Video, .sam3DBody, .universalBrainBase, .flux3Klein, .kandinskyImageSR2, .magentaRealtime3, .llama4, .kimiK2, .frontierSparseMoE, .matformer, .hnet, .llada2Moe, .gatedDeltaNet: try multimodalModel(config, decoder: decoder)
+            case .gemma4Unified, .gemma4Vision, .paddleOCR, .deepSeekOCR, .deepSeekOCR2, .graniteDocling, .deepseekVLV2, .unlimitedSVG, .museGlimmer, .inkling2Loop, .qwen3Next, .qwen4, .qwen4Exp, .qwen4Exp256, .qwen4ExpLatent, .qwen4Moe, .bailingHybrid, .ouro, .llada, .flung, .huginn, .rwkv7, .retnet, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .tttLinear, .tttMlp, .titans, .lact, .plt, .aliceAI, .raon1Nano, .raon1Mini, .moshi, .minicpm5Moe, .photon, .gigachat4, .gigachat35Omni, .deepseekV4, .cohereAsrV2, .ergo, .mirage, .theta, .sam3Video, .sam3DBody, .universalBrainBase, .flux3Klein, .kandinskyImageSR2, .magentaRealtime3, .llama4, .kimiK2, .frontierSparseMoE, .matformer, .hnet, .llada2Moe, .gatedDeltaNet: try multimodalModel(config, decoder: decoder)
             }
         }
 
@@ -89,7 +89,7 @@ enum TinyModel {
         var weightScale: Float {
             switch self {
             case .qwen3Small, .gemma3: 4
-            case .qwen3, .qwen3HeadDim32, .gemma4, .gemma4Moe, .gemma4KEqV, .gemma4KEqV512, .gemma4Unified, .gemma4Vision, .inkling2Loop, .qwen35, .qwen35Moe, .qwen3Next, .qwen4, .qwen4Exp, .qwen4ExpLatent, .qwen4Moe, .qwen3Moe, .sigmoidMoe, .nemotronH, .lfm2, .lfm2Moe, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .prism, .paddleOCR, .deepSeekOCR, .deepSeekOCR2, .graniteDocling, .deepseekVLV2, .unlimitedSVG, .flint, .ricursive, .museGlimmer, .museGlimmerText, .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .ideogram46, .bailingHybrid, .ouro, .llada, .flung, .huginn, .rwkv7, .retnet, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .hyV3, .hunyuanV1Dense, .deepseekV1, .aliceAI, .raon1Nano, .raon1Mini, .moshi, .minicpm5Moe, .photon, .gigachatAudio, .gigachat4, .gigachat35Omni, .deepseekV4, .cohereAsrV2, .ergo, .mirage, .theta, .sam3Video, .sam3DBody, .universalBrainBase, .flux3Klein, .kandinskyImageSR2, .magentaRealtime3, .llama4, .kimiK2, .frontierSparseMoE, .matformer, .hnet, .llada2Moe, .gatedDeltaNet: 1
+            case .qwen3, .qwen3HeadDim32, .gemma4, .gemma4Moe, .gemma4KEqV, .gemma4KEqV512, .gemma4Unified, .gemma4Vision, .inkling2Loop, .qwen35, .qwen35Moe, .qwen3Next, .qwen4, .qwen4Exp, .qwen4Exp256, .qwen4ExpLatent, .qwen4Moe, .qwen3Moe, .sigmoidMoe, .nemotronH, .lfm2, .lfm2Moe, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .prism, .paddleOCR, .deepSeekOCR, .deepSeekOCR2, .graniteDocling, .deepseekVLV2, .unlimitedSVG, .flint, .ricursive, .museGlimmer, .museGlimmerText, .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .ideogram46, .bailingHybrid, .ouro, .llada, .flung, .huginn, .rwkv7, .retnet, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .hyV3, .hunyuanV1Dense, .deepseekV1, .aliceAI, .raon1Nano, .raon1Mini, .moshi, .minicpm5Moe, .photon, .gigachatAudio, .gigachat4, .gigachat35Omni, .deepseekV4, .cohereAsrV2, .ergo, .mirage, .theta, .sam3Video, .sam3DBody, .universalBrainBase, .flux3Klein, .kandinskyImageSR2, .magentaRealtime3, .llama4, .kimiK2, .frontierSparseMoE, .matformer, .hnet, .llada2Moe, .gatedDeltaNet: 1
             }
         }
 
@@ -233,7 +233,7 @@ enum TinyModel {
                   "qwen2-0-5b": {"dim": 64, "layers": 2, "heads": 4, "kv_heads": 2, "intermediate_size": 128}}},
                  "projector_config": {"input_dim": 64, "n_embed": 64, "projector_type": "linear"}}
                 """
-            case .graniteDocling, .deepseekVLV2, .unlimitedSVG, .gemma4Vision, .gemma4KEqV512, .flint, .ricursive, .museGlimmerText, .museGlimmer, .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .ideogram46, .bailingHybrid, .ouro, .llada, .flung, .huginn, .rwkv7, .retnet, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .hyV3, .hunyuanV1Dense, .deepseekV1, .aliceAI, .raon1Nano, .raon1Mini, .qwen4, .qwen4Exp, .qwen4ExpLatent, .qwen4Moe, .moshi, .minicpm5Moe, .photon, .gigachat4, .gigachat35Omni, .deepseekV4, .cohereAsrV2, .ergo, .mirage, .theta, .sam3Video, .sam3DBody, .universalBrainBase, .flux3Klein, .kandinskyImageSR2, .magentaRealtime3, .llama4, .kimiK2, .frontierSparseMoE, .matformer, .hnet, .llada2Moe, .gatedDeltaNet:
+            case .graniteDocling, .deepseekVLV2, .unlimitedSVG, .gemma4Vision, .gemma4KEqV512, .flint, .ricursive, .museGlimmerText, .museGlimmer, .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .ideogram46, .bailingHybrid, .ouro, .llada, .flung, .huginn, .rwkv7, .retnet, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .hyV3, .hunyuanV1Dense, .deepseekV1, .aliceAI, .raon1Nano, .raon1Mini, .qwen4, .qwen4Exp, .qwen4Exp256, .qwen4ExpLatent, .qwen4Moe, .moshi, .minicpm5Moe, .photon, .gigachat4, .gigachat35Omni, .deepseekV4, .cohereAsrV2, .ergo, .mirage, .theta, .sam3Video, .sam3DBody, .universalBrainBase, .flux3Klein, .kandinskyImageSR2, .magentaRealtime3, .llama4, .kimiK2, .frontierSparseMoE, .matformer, .hnet, .llada2Moe, .gatedDeltaNet:
                 extendedConfig
             case .gigachatAudio: Self.deepseekV3.config
             }
@@ -432,7 +432,7 @@ extension TinyModel.Family {
         case .kandinskyImageSR2: #"{"model_type":"kandinsky_image_sr_2","in_visual_dim":4,"out_visual_dim":4,"time_dim":16,"patch_size":[1,2,2],"model_dim":32,"ff_dim":64,"num_visual_blocks":2,"axes_dims":[4,6,6],"baked_visual_modulation":true,"visual_cond":false,"baked_timesteps":[0.05,0.15,0.244],"upscale_factors":[1,2,4],"one_step_t_by_factor":{"1":0.05,"2":0.15,"4":0.244},"tile_size":16,"overlap":0.25,"vocab_size":256}"#
         case .magentaRealtime3: Self.magentaRealtime3Config
         case .llama4, .kimiK2, .frontierSparseMoE, .matformer, .hnet, .llada2Moe, .gatedDeltaNet: frontierConfig ?? ""
-        case .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .aliceAI, .retnet, .raon1Nano, .raon1Mini, .qwen4, .qwen4Exp, .qwen4ExpLatent, .qwen4Moe, .moshi, .minicpm5Moe, .photon, .gigachat4, .gigachat35Omni, .deepseekV4, .ergo, .mirage:
+        case .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .aliceAI, .retnet, .raon1Nano, .raon1Mini, .qwen4, .qwen4Exp, .qwen4Exp256, .qwen4ExpLatent, .qwen4Moe, .moshi, .minicpm5Moe, .photon, .gigachat4, .gigachat35Omni, .deepseekV4, .ergo, .mirage:
             recurrentConfig
         default:
             fastWeightConfig
@@ -453,7 +453,7 @@ extension TinyModel.Family {
         .moeVideoDiT: 586, .bailingHybrid: 672, .ouro: 820, .llada: 819, .flung: 1186, .huginn: 125,
         .rwkv7: 825, .retnet: 816, .xlstm: 843, .mhc: 844, .mamba3Siso: 8471, .mamba3Mimo: 8472,
         .gdn2: 8473, .tttLinear: 8481, .tttMlp: 8482, .titans: 8483, .lact: 8484,
-        .plt: 8201, .deepseekV3: 893, .hyV3: 907, .gemma4Vision: 935, .lfm3: 971, .lfm3VL: 9712, .lfm3Audio: 9713, .lfm3Omni: 9714, .hunyuanV1Dense: 920, .deepseekV1: 896, .aliceAI: 982, .raon1Nano: 1055, .raon1Mini: 1056, .qwen4: 1084, .qwen4Exp: 639, .qwen4ExpLatent: 643, .qwen4Moe: 1205,
+        .plt: 8201, .deepseekV3: 893, .hyV3: 907, .gemma4Vision: 935, .lfm3: 971, .lfm3VL: 9712, .lfm3Audio: 9713, .lfm3Omni: 9714, .hunyuanV1Dense: 920, .deepseekV1: 896, .aliceAI: 982, .raon1Nano: 1055, .raon1Mini: 1056, .qwen4: 1084, .qwen4Exp: 639, .qwen4Exp256: 641, .qwen4ExpLatent: 643, .qwen4Moe: 1205,
         .gigachatAudio: 897, .gigachat4: 894, .gigachat35Omni: 895, .deepseekV4: 974, .moshi: 826, .minicpm5Moe: 1185, .photon: 1229, .graniteDocling: 1190, .deepseekVLV2: 1191, .unlimitedSVG: 1191, .cohereAsrV2: 12531, .ergo: 12532, .mirage: 12581, .theta: 12582, .sam3Video: 12601, .sam3DBody: 12602, .universalBrainBase: 12603, .ideogram46: 12541, .flux3Klein: 12591, .kandinskyImageSR2: 12592, .magentaRealtime3: 1259, .llama4: 12971, .kimiK2: 12972, .frontierSparseMoE: 12973, .matformer: 15941, .hnet: 15921, .llada2Moe: 15942, .gatedDeltaNet: 15943,
     ]
 }
@@ -468,7 +468,7 @@ extension TinyModel.Family {
         .gigachat4: { try GigaChat4Model(configurationData: $0) }, .gigachat35Omni: { try GigaChat35OmniModel(configurationData: $0) }, .deepseekV4: { try DeepseekV4Model(configurationData: $0) }, .ergo: { try ErgoModel(configurationData: $0) }, .mirage: { try MirageModel(configurationData: $0) }
     ]
     private static let extraRecurrentConfigs: [Self: String] = [
-        .photon: Self.photonConfig,
+        .photon: Self.photonConfig, .qwen4Exp256: Self.qwen4Exp256Config,
         .gigachat4: GigaChat4Model.tinyFixtureConfig,
     ]
 
@@ -478,7 +478,7 @@ extension TinyModel.Family {
         case .lfm3VL: try lfm3VLModel(config)
         case .lfm3Audio: try lfm3AudioModel(config)
         case .lfm3Omni: try lfm3OmniModel(config)
-        case .qwen4, .qwen4Exp, .qwen4ExpLatent, .qwen4Moe: try qwen4FamilyModel(config)
+        case .qwen4, .qwen4Exp, .qwen4Exp256, .qwen4ExpLatent, .qwen4Moe: try qwen4FamilyModel(config)
         default: nil
         }
     }
@@ -669,7 +669,7 @@ extension TinyModel {
         .raon1Nano: ([".phi_pre", ".phi_post", ".res.phi_z", ".res.b_z", ".res.eta", ".b_pre", ".b_post", ".A_log", ".dt_bias", ".qkv_conv1d.weight", ".gate.weight", ".e_score_correction_bias", ".reasoning_effort_steering", ".global_scale"], 0.25),
         .raon1Mini: ([".phi_pre", ".phi_post", ".res.phi_z", ".res.b_z", ".res.eta", ".b_pre", ".b_post", ".A_log", ".dt_bias", ".qkv_conv1d.weight", ".gate.weight", ".e_score_correction_bias", ".reasoning_effort_steering", ".global_scale"], 0.25),
         .qwen4: ([".A_log", ".dt_bias", ".conv1d.weight"], 0.25),
-        .qwen4Exp: ([".A_log", ".dt_bias", ".conv1d.weight", ".gate.weight", ".shared_expert_gate.weight"], 0.25),
+        .qwen4Exp: ([".A_log", ".dt_bias", ".conv1d.weight", ".gate.weight", ".shared_expert_gate.weight"], 0.25), .qwen4Exp256: ([".A_log", ".dt_bias", ".conv1d.weight", ".gate.weight", ".shared_expert_gate.weight"], 0.25),
         .qwen4ExpLatent: ([".A_log", ".dt_bias", ".conv1d.weight", ".gate.weight", ".shared_expert_gate.weight"], 0.25),
         .qwen4Moe: ([".A_log", ".dt_bias", ".conv1d.weight", ".gate.weight", ".shared_expert_gate.weight"], 0.25),
         .minicpm5Moe: ([".gate.weight", ".gate.e_score_correction_bias"], 0.25),

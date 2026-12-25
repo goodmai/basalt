@@ -138,14 +138,16 @@ extension ConvertSubcommand {
 
 extension ConvertSubcommand {
     private func validateHiFloat4Flags(target: QuantizationTarget) throws {
-        if case .tfq = target {
+        switch target {
+        case .tfq, .fp8, .mxfp8, .mxfp6:
             if container != .safetensors {
-                throw ValidationError("--to tfq requires safetensors output format")
+                throw ValidationError("--to \(target.specString) requires safetensors output format")
             }
             if experimentalMacaqRefine {
-                throw ValidationError("--experimental-macaq-refine is not supported for target 'tfq'")
+                throw ValidationError("--experimental-macaq-refine is not supported for target '\(target.specString)'")
             }
             return
+        default: break
         }
         guard target == .hiFloat4 else { return }
         if container != .safetensors {

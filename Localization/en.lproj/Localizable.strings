@@ -273,6 +273,16 @@
 "TFQ (TFP6 Pure-ALU Trellis)" = "TFQ (TFP6 Pure-ALU Trellis)";
 "TFQ Rate: %@ bpw" = "TFQ Rate: %@ bpw";
 "Zero-LUT pure-ALU exact int8 trellis (TFP6 v6, all 12 rates 0.5–6.0 bpw). Supports RTN and SINQ (Sinkhorn su/sv)." = "Zero-LUT pure-ALU exact int8 trellis (TFP6 v6, all 12 rates 0.5–6.0 bpw). Supports RTN and SINQ (Sinkhorn su/sv).";
+"FP8 E4M3FN (per-channel)" = "FP8 E4M3FN (per-channel)";
+"FP8 E5M2 (per-channel)" = "FP8 E5M2 (per-channel)";
+"MXFP8 (block-32 shared E8M0)" = "MXFP8 (block-32 shared E8M0)";
+"MXFP6 E3M2 (block-32 E8M0)" = "MXFP6 E3M2 (block-32 E8M0)";
+"MXFP6 E2M3 (block-32 E8M0)" = "MXFP6 E2M3 (block-32 E8M0)";
+"Packs weights into FP8 E4M3FN with per-channel FP32 scales and pure-ALU Metal GEMV decode." = "Packs weights into FP8 E4M3FN with per-channel FP32 scales and pure-ALU Metal GEMV decode.";
+"Packs weights into FP8 E5M2 with per-channel FP32 scales and pure-ALU Metal GEMV decode." = "Packs weights into FP8 E5M2 with per-channel FP32 scales and pure-ALU Metal GEMV decode.";
+"Packs weights into OCP MXFP8 (block-32 shared E8M0 exponent, 8.25 bpw) with pure-ALU Metal GEMV decode." = "Packs weights into OCP MXFP8 (block-32 shared E8M0 exponent, 8.25 bpw) with pure-ALU Metal GEMV decode.";
+"Packs weights into OCP MXFP6 E3M2 (block-32 shared E8M0, 6.25 bpw, dynamic range ±28) with fused Metal GEMV decode." = "Packs weights into OCP MXFP6 E3M2 (block-32 shared E8M0, 6.25 bpw, dynamic range ±28) with fused Metal GEMV decode.";
+"Packs weights into OCP MXFP6 E2M3 (block-32 shared E8M0, 6.25 bpw, precision ±7.5) with fused Metal GEMV decode." = "Packs weights into OCP MXFP6 E2M3 (block-32 shared E8M0, 6.25 bpw, precision ±7.5) with fused Metal GEMV decode.";
 "Dense (BF16 / FP16)" = "Dense (BF16 / FP16)";
 "GaugeRoPE KV Codec (Weights Unchanged)" = "GaugeRoPE KV Codec (Weights Unchanged)";
 "Copies the weights unchanged and stores a calibrated KV codec for --kv-bits gaugerope (Qwen 3.5, 3.6 and 3.8)." = "Copies the weights unchanged and stores a calibrated KV codec for --kv-bits gaugerope (Qwen 3.5, 3.6 and 3.8).";
@@ -1468,3 +1478,6 @@
 "studio.distill.phase.completed" = "Completed";
 "studio.distill.phase.failed" = "Failed";
 "studio.distill.phase.uncertain" = "Uncertain";
+"convert.fp8.granularity" = "FP8 Scale Granularity";
+"convert.fp8.granularity.channel" = "Per-Channel";
+"convert.fp8.granularity.tensor" = "Per-Tensor";
