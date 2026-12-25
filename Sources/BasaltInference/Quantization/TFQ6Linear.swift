@@ -85,7 +85,11 @@ package final class TFQ6SwitchLinear: SwitchLinear {
         self._sv.wrappedValue = buffers.sv
         self.expertCount = expertCount
         self.params = buffers.params
-        super.init(inputDims: buffers.params.origCols, outputDims: buffers.params.origRows, numExperts: expertCount, bias: false)
+        let placeholder = MLXArray.zeros([1, 1, 1], dtype: .float16)
+        super.init(
+            inputDims: buffers.params.origCols, outputDims: buffers.params.origRows,
+            numExperts: expertCount, weight: placeholder
+        )
     }
 
     package var switchBuffers: TFQ6SwitchBuffers {

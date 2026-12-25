@@ -18,8 +18,9 @@ extension TFQ6NativeLoader {
                         moeBuckets["\(prefix).\(projName)", default: [:]][expertIdx] = (parsed, metaIdx)
                     } else if meta.name.hasPrefix("shared.") {
                         let proj = String(meta.name.dropFirst("shared.".count))
-                        if let resolved = resolveModulePath("model.layers.\(layerNum).mlp.shared_expert.\(proj)", in: named),
-                           let existing = named[resolved] as? Linear {
+                        let resolved = resolveModulePath("model.layers.\(layerNum).mlp.shared_expert.\(proj)", in: named)
+                            ?? resolveModulePath("model.layers.\(layerNum).mlp.shared_experts.\(proj)", in: named)
+                        if let resolved, let existing = named[resolved] as? Linear {
                             linearMap[resolved] = buildLinear(from: parsed, metaIndex: metaIdx, bias: existing.bias)
                         }
                     }
@@ -37,7 +38,10 @@ extension TFQ6NativeLoader {
         for (path, experts) in moeBuckets where named[path] is SwitchLinear {
             if let sw = try buildSwitchLinear(from: experts) { updates.append((path, sw)) }
         }
-        if !updates.isEmpty { model.update(modules: ModuleChildren.unflattened(updates)) }
+        if !updates.isEmpty {
+            model.update(modules: ModuleChildren.unflattened(updates))
+            model.invalidateCompiledTraces()
+        }
         _ = directory
     }
 

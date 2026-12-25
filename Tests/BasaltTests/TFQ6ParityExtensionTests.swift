@@ -38,6 +38,13 @@ struct TFQ6ParityExtensionTests {
         let (g, gRef) = try buildTestSwitch(experts: experts, dim: dim, r2: 4)
         let (u, uRef) = try buildTestSwitch(experts: experts, dim: dim, r2: 4)
         let (d, dRef) = try buildTestSwitch(experts: experts, dim: dim, r2: 4)
+        for swLin in [g, u, d] {
+            guard case .value(let placeholder)? = swLin.parameters()["weight"] else {
+                Issue.record("Expected placeholder weight tensor on TFQ6SwitchLinear")
+                return
+            }
+            #expect(placeholder.size == 1 && placeholder.dtype == .float16)
+        }
         let sw = SwitchGLU(inputDims: dim, hiddenDims: dim, numExperts: experts)
         sw.update(modules: .unflattened([("gate_proj", g), ("up_proj", u), ("down_proj", d)]))
         let ref = SwitchGLU(inputDims: dim, hiddenDims: dim, numExperts: experts)

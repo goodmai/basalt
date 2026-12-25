@@ -106,7 +106,7 @@ extension UniversalModelConverter {
 
     static func tfq6Bytes(in directory: URL) -> Int64 {
         TFQ6NativeLoader.shardURLs(in: directory).reduce(Int64(0)) { acc, url in
-            acc + ((try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0)
+            acc + ((try? FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)[.size] as? Int64) ?? 0)
         }
     }
 
