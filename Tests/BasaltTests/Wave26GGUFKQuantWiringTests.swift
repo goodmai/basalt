@@ -46,10 +46,10 @@ private enum Wave26GGUFKQuantFixtures {
         try JSONSerialization.data(withJSONObject: tok).write(to: dir.appending(component: "tokenizer.json"))
         var arrays: [String: MLXArray] = [
             "model.embed_tokens.weight": makeDenseWeights(rows: 32, cols: 256, seed: 0.1),
-            "model.norm.weight": MLXArray([Float](repeating: 1.0, count: 256), [256]),
+            "model.norm.weight": MLXArray([Float](repeating: 1.0, count: 256), [256]).asType(.bfloat16),
             "lm_head.weight": makeDenseWeights(rows: 32, cols: 256, seed: 0.2),
-            "model.layers.0.input_layernorm.weight": MLXArray([Float](repeating: 1.0, count: 256), [256]),
-            "model.layers.0.post_attention_layernorm.weight": MLXArray([Float](repeating: 1.0, count: 256), [256]),
+            "model.layers.0.input_layernorm.weight": MLXArray([Float](repeating: 1.0, count: 256), [256]).asType(.bfloat16),
+            "model.layers.0.post_attention_layernorm.weight": MLXArray([Float](repeating: 1.0, count: 256), [256]).asType(.bfloat16),
             "model.layers.0.self_attn.q_proj.weight": makeDenseWeights(rows: 256, cols: 256, seed: 0.5),
             "model.layers.0.self_attn.k_proj.weight": makeDenseWeights(rows: 256, cols: 256, seed: 0.9),
             "model.layers.0.self_attn.v_proj.weight": makeDenseWeights(rows: 256, cols: 256, seed: 1.2),
@@ -225,6 +225,7 @@ struct Wave26GGUFKQuantWiringTests {
             #expect(qT.type == qType && vT.type == vType)
             #expect(file.tensor("token_embd.weight")?.type == .f16)
             #expect(file.tensor("output_norm.weight")?.type == .f32)
+            #expect(file.tensor("blk.0.attn_norm.weight")?.type == .f32)
             #expect(file.floats(qT).allSatisfy { $0.isFinite })
         }
         let reimportDir = root.appending(component: "reimport")

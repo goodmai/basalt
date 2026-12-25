@@ -121,7 +121,7 @@ private enum GGUFKQuantExportHelper {
             let encoded = try GGUFKQuantEncoderCore.encode(floats, as: qType)
             return GGUFWriterTensor(name: ggufName, type: qType, dims: ggufDims, payload: encoded)
         }
-        let keepF32 = (shape.count == 1 && tensor.dtype == .float32) || !floats.allSatisfy { Float16($0).isFinite }
+        let keepF32 = shape.count == 1 || !floats.allSatisfy { Float16($0).isFinite }
         if keepF32 {
             return GGUFWriterTensor(name: ggufName, type: .f32, dims: ggufDims, payload: encodeFloat32LE(floats))
         }
