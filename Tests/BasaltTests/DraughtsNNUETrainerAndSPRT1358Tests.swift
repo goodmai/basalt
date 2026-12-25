@@ -165,6 +165,33 @@ struct DraughtsNNUETrainer1358Tests {
             _ = try DraughtsNNUETrainer.samplesFromCorpusRecords([unannotated])
         }
     }
+
+    @Test("Quantization config rejects Int32 extremes and non-positive scales without overflowing or trapping")
+    func quantizationBoundsOverflowSafe() {
+        let invalidCases: [(Int32, Int32, Int32)] = [
+            (Int32.max, 64, 400),
+            (Int32.min, 64, 400),
+            (0, 64, 400),
+            (255, Int32.max, 400),
+            (255, Int32.min, 400),
+            (255, 64, Int32.min),
+            (257, 64, 400),
+        ]
+        for (qa, qb, scale) in invalidCases {
+            var config = Draughts1358Fixtures.smallTrainConfig(epochs: 1, learningRate: 0.01)
+            config.qa = qa
+            config.qb = qb
+            config.scale = scale
+            #expect(throws: DraughtsNNUETrainerError.self) {
+                try config.validate()
+            }
+        }
+        var maxValidQa = Draughts1358Fixtures.smallTrainConfig(epochs: 1, learningRate: 0.01)
+        maxValidQa.qa = 256
+        #expect(throws: Never.self) {
+            try maxValidQa.validate()
+        }
+    }
 }
 
 @Suite("Draughts Paired SPRT Match Runner and CLI (#1358)")

@@ -48,35 +48,79 @@ enum SolverBTXCLIHelpers {
         return try SolverDualRouterV4Loader.load(from: dir)
     }
 
-    static func ensureDistinctDirectories(baseURL: URL, outputURL: URL) throws {
-        if baseURL.path == outputURL.path {
-            throw ValidationError("--output cannot alias --base")
-        }
-        var baseStat = stat()
+    static func validateOutputDirectory(outputURL: URL, inputURLs: [URL]) throws {
+        let outCanonical = normalizedCanonicalPath(for: outputURL)
         var outStat = stat()
-        if Darwin.lstat(baseURL.path, &baseStat) == 0,
-           Darwin.lstat(outputURL.path, &outStat) == 0,
-           baseStat.st_dev == outStat.st_dev,
-           baseStat.st_ino == outStat.st_ino {
-            throw ValidationError("--output cannot alias --base")
+        let outExists = Darwin.lstat(outputURL.path, &outStat) == 0
+        if outExists {
+            guard (outStat.st_mode & S_IFMT) == S_IFDIR else {
+                throw ValidationError("--output must be a directory and cannot be a symlink or file")
+            }
+            let contents = try FileManager.default.contentsOfDirectory(atPath: outputURL.path)
+            guard contents.isEmpty else {
+                throw ValidationError("--output directory must be empty to prevent overwriting existing files")
+            }
+        }
+        for inputURL in inputURLs {
+            let inCanonical = normalizedCanonicalPath(for: inputURL)
+            if outCanonical == inCanonical {
+                throw ValidationError("--output cannot alias an input checkpoint or teacher directory")
+            }
+            if outCanonical == "/" || inCanonical.hasPrefix(outCanonical + "/") {
+                throw ValidationError("--output cannot be an ancestor of an input checkpoint or teacher directory")
+            }
+            if inCanonical == "/" || outCanonical.hasPrefix(inCanonical + "/") {
+                throw ValidationError("--output cannot be inside an input checkpoint or teacher directory")
+            }
+            var inStat = stat()
+            if outExists, Darwin.lstat(inputURL.path, &inStat) == 0,
+               outStat.st_dev == inStat.st_dev, outStat.st_ino == inStat.st_ino {
+                throw ValidationError("--output cannot alias an input checkpoint or teacher directory")
+            }
         }
     }
 
     static func promoteStagedDirectory(from stagingURL: URL, to outputURL: URL) throws {
         let fm = FileManager.default
-        if fm.fileExists(atPath: outputURL.path) {
-            let backupURL = outputURL.deletingLastPathComponent().appending(path: ".\(outputURL.lastPathComponent).bak-\(UUID().uuidString)")
-            try fm.moveItem(at: outputURL, to: backupURL)
+        var outStat = stat()
+        if Darwin.lstat(outputURL.path, &outStat) == 0 {
+            guard (outStat.st_mode & S_IFMT) == S_IFDIR else {
+                throw ValidationError("--output must be a directory and cannot be a symlink or file")
+            }
+            guard Darwin.rmdir(outputURL.path) == 0 else {
+                throw ValidationError("--output directory must be empty to prevent overwriting existing files")
+            }
             do {
                 try fm.moveItem(at: stagingURL, to: outputURL)
-                try? fm.removeItem(at: backupURL)
             } catch {
-                try? fm.moveItem(at: backupURL, to: outputURL)
+                _ = Darwin.mkdir(outputURL.path, 0o700)
                 throw error
             }
         } else {
             try fm.moveItem(at: stagingURL, to: outputURL)
         }
+    }
+
+    private static func normalizedCanonicalPath(for url: URL) -> String {
+        var current = url.standardizedFileURL
+        var suffix: [String] = []
+        var st = stat()
+        while Darwin.lstat(current.path, &st) != 0 {
+            let leaf = current.lastPathComponent
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path { break }
+            suffix.append(leaf)
+            current = parent
+        }
+        var resolved = current.resolvingSymlinksInPath().standardizedFileURL
+        for component in suffix.reversed() {
+            resolved = resolved.appending(path: component)
+        }
+        var path = resolved.standardizedFileURL.path
+        while path.count > 1, path.hasSuffix("/") {
+            path.removeLast()
+        }
+        return path
     }
 
     static func loadTeachers(paths: [String], config: TSV4DualRouterConfig) throws -> [SolverBTXLoadedTeacher] {

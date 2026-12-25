@@ -521,11 +521,28 @@ class Qwen4PHOTONUpcycleTests(unittest.TestCase):
             )
             out_a = tmp_path / "out_a"
             out_b = tmp_path / "out_b"
+            corpus_path = tmp_path / "corpus.jsonl"
+            corpus_path.write_text(
+                json.dumps({"input_ids": [1, 5, 9, 13, 17, 21, 25, 29]}) + "\n",
+                encoding="utf-8",
+            )
             rc_a, _, err_a = _run_cli_capture(
-                ["--donor-dir", str(donor_dir), "--export-config", str(out_a), "--steps", "2", "--seed", "99"]
+                [
+                    "--donor-dir", str(donor_dir),
+                    "--export-config", str(out_a),
+                    "--corpus-jsonl", str(corpus_path),
+                    "--steps", "2",
+                    "--seed", "99",
+                ]
             )
             rc_b, _, err_b = _run_cli_capture(
-                ["--donor-dir", str(donor_dir), "--export-config", str(out_b), "--steps", "2", "--seed", "99"]
+                [
+                    "--donor-dir", str(donor_dir),
+                    "--export-config", str(out_b),
+                    "--corpus-jsonl", str(corpus_path),
+                    "--steps", "2",
+                    "--seed", "99",
+                ]
             )
             self.assertEqual(rc_a, 0, err_a)
             self.assertEqual(rc_b, 0, err_b)
@@ -660,6 +677,61 @@ class Qwen4PHOTONUpcycleTests(unittest.TestCase):
                 ["--donor-dir", str(base_donor), "--export-config", str(out_dir), "--corpus-jsonl", str(link_corpus)]
             )
             self.assertEqual(rc, 2)
+
+            rc, _, err_no_corpus = _run_cli_capture(
+                ["--donor-dir", str(base_donor), "--export-config", str(out_dir), "--steps", "1"]
+            )
+            self.assertEqual(rc, 2)
+            self.assertIn("corpus-jsonl", err_no_corpus)
+
+            no_embed_dir = tmp_path / "no_embed"
+            no_embed_dir.mkdir()
+            (no_embed_dir / "config.json").write_text(json.dumps(_tiny_qwen4_donor_config()), encoding="utf-8")
+            _write_test_safetensors(
+                no_embed_dir / "model.safetensors",
+                {
+                    "model.layers.0.mlp.experts.0.gate_proj.weight": (
+                        "F32",
+                        (16, 16),
+                        _pack_f32([0.1] * (16 * 16)),
+                    )
+                },
+            )
+            rc, _, err_no_embed = _run_cli_capture(
+                [
+                    "--donor-dir", str(no_embed_dir),
+                    "--export-config", str(out_dir),
+                    "--corpus-jsonl", str(real_corpus),
+                    "--steps", "1",
+                ]
+            )
+            self.assertEqual(rc, 2)
+            self.assertIn("embed_tokens.weight", err_no_embed)
+
+            bad_embed_dir = tmp_path / "bad_embed_dtype"
+            bad_embed_dir.mkdir()
+            (bad_embed_dir / "config.json").write_text(json.dumps(_tiny_qwen4_donor_config()), encoding="utf-8")
+            _write_test_safetensors(
+                bad_embed_dir / "model.safetensors",
+                {
+                    "model.embed_tokens.weight": ("U32", (64, 16), _pack_u32([1] * (64 * 16))),
+                    "model.layers.0.mlp.experts.0.gate_proj.weight": (
+                        "F32",
+                        (16, 16),
+                        _pack_f32([0.1] * (16 * 16)),
+                    ),
+                },
+            )
+            rc, _, err_bad_embed = _run_cli_capture(
+                [
+                    "--donor-dir", str(bad_embed_dir),
+                    "--export-config", str(out_dir),
+                    "--corpus-jsonl", str(real_corpus),
+                    "--steps", "1",
+                ]
+            )
+            self.assertEqual(rc, 2)
+            self.assertIn("dtype", err_bad_embed)
 
 
 if __name__ == "__main__":

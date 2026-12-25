@@ -49,7 +49,9 @@ struct SolverBTXUpcycleRequest: Sendable, Equatable {
         try SolverBTXCLIHelpers.validatePath(outputPath, flagName: "--output")
         guard !teacherPaths.isEmpty else { throw ValidationError("Provide at least one --teacher directory") }
         for path in teacherPaths { try SolverBTXCLIHelpers.validatePath(path, flagName: "--teacher") }
-        guard calibrationSteps >= 0 else { throw ValidationError("--calibration-steps must be non-negative") }
+        guard (0 ... 10_000).contains(calibrationSteps) else {
+            throw ValidationError("--calibration-steps must be in 0...10000")
+        }
         try verifyOptions.validate()
     }
 }
@@ -168,7 +170,8 @@ extension SolverCommand {
             let base = try SolverBTXCLIHelpers.loadStrictV4Checkpoint(at: request.basePath, flagName: "--base")
             let outputURL = SolverBTXCLIHelpers.resolvedURL(for: request.outputPath)
             let baseURL = SolverBTXCLIHelpers.resolvedURL(for: request.basePath)
-            try SolverBTXCLIHelpers.ensureDistinctDirectories(baseURL: baseURL, outputURL: outputURL)
+            let inputURLs = [baseURL] + request.teacherPaths.map { SolverBTXCLIHelpers.resolvedURL(for: $0) }
+            try SolverBTXCLIHelpers.validateOutputDirectory(outputURL: outputURL, inputURLs: inputURLs)
             let teachers = try SolverBTXCLIHelpers.loadTeachers(paths: request.teacherPaths, config: base.config)
             let plan = try SolverBTXUpcyclingPlanner.planDefault(
                 routerDims: SolverBTXRouterDims(config: base.config), adapters: teachers.map(\.spec)
@@ -176,7 +179,7 @@ extension SolverCommand {
             let baseExperts = base.model.blocks.map { SolverBTXBaseExpertWeights(expert: $0.moe.sharedExperts[0]) }
             let adaptersByLayer = SolverBTXCLIHelpers.buildAdaptersByLayer(plan: plan, teachers: teachers, layerCount: base.config.condLayers)
             _ = try SolverBTXUpcycler.upcycle(plan: plan, model: base.model, baseExpertsByLayer: baseExperts, adaptersByLayer: adaptersByLayer)
-            if request.calibrationSteps > 0 { try SolverBTXCLIHelpers.calibrateLoadBias(model: base.model, steps: min(request.calibrationSteps, 10_000)) }
+            if request.calibrationSteps > 0 { try SolverBTXCLIHelpers.calibrateLoadBias(model: base.model, steps: request.calibrationSteps) }
             let familyAssignments = plan.slotAssignments.sorted { $0.slotIndex < $1.slotIndex }.map(\.macroFamily.tsv4Family)
             let parentURL = outputURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: parentURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])

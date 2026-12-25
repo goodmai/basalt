@@ -92,6 +92,11 @@ package final class NemotronCompiledDecodeCache: CompiledTraceInvalidating {
     private var plan: NemotronCompiledDecodePlan?
     private var attempted = false
     private var segmentRunners: [(([MLXArray]) -> [MLXArray])?] = []
+    package private(set) var compiledSegmentExecutions = 0
+    package private(set) var invalidationCount = 0
+
+    package var hasResolvedPlan: Bool { attempted && plan != nil }
+    package var nonEmptySegmentCount: Int { plan?.segments.filter { !$0.layers.isEmpty }.count ?? 0 }
 
     package init() {}
 
@@ -99,6 +104,11 @@ package final class NemotronCompiledDecodeCache: CompiledTraceInvalidating {
         plan = nil
         attempted = false
         segmentRunners.removeAll(keepingCapacity: false)
+        invalidationCount += 1
+    }
+
+    func recordSegmentExecution() {
+        compiledSegmentExecutions += 1
     }
 
     func resolvePlan(for model: NemotronLightningModel) -> NemotronCompiledDecodePlan? {
@@ -556,6 +566,7 @@ extension NemotronLightningModel {
             args.append(conv)
             args.append(ssm)
         }
+        compiledDecode.recordSegmentExecution()
         let outputs = runner(args)
         for (i, mamba) in mambas.enumerated() {
             mamba[0] = outputs[1 + i * 2]

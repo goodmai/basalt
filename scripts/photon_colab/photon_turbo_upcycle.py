@@ -1718,19 +1718,23 @@ def _load_real_token_batches(cfg: TurboUpcycleConfig, vocab_size: int) -> tuple[
                     seq_obj = item["input_ids"]
                 elif "tokens" in item:
                     seq_obj = item["tokens"]
-                elif isinstance(item.get("text"), str):
-                    seq_obj = [b % vocab_size for b in item["text"].encode("utf-8")]
+                elif "text" in item:
+                    raise ValueError(
+                        f"corpus_jsonl line {line_no} contains raw 'text' without pretokenized 'input_ids' or 'tokens'; "
+                        "pretokenize with the donor tokenizer before running real upcycling"
+                    )
                 else:
-                    raise ValueError(f"corpus_jsonl line {line_no} needs input_ids, tokens, or text")
+                    raise ValueError(f"corpus_jsonl line {line_no} needs pretokenized input_ids or tokens")
             else:
                 raise ValueError(f"corpus_jsonl line {line_no} must be a JSON object or token list")
             batches.append(_validate_token_seq(seq_obj, vocab_size, min_len, f"{cfg.corpus_jsonl}:{line_no}"))
         if not batches:
             raise ValueError(f"corpus_jsonl contains no sequences: {cfg.corpus_jsonl}")
         return batches, "corpus_jsonl"
-    rng = random.Random(cfg.seed)
-    seq_len = max(4, cfg.chunk_factor * 4)
-    return [[rng.randrange(vocab_size) for _ in range(seq_len)]], "deterministic_seed"
+    raise ValueError(
+        "Real --donor-dir mode requires pretokenized --tokens-file or --corpus-jsonl "
+        "(use --synthetic for random-seed smoke runs)"
+    )
 
 
 def _validate_token_seq(obj: object, vocab_size: int, min_len: int, source: str) -> list[int]:
@@ -2370,7 +2374,7 @@ def run_real_teacher_eval_sidecar(cfg: TurboUpcycleConfig) -> TurboRunManifestDi
         if (not donor_cfg["tie_word_embeddings"] and "lm_head.weight" in donor_weights)
         else donor_weights["model.embed_tokens.weight"]
     )
-    fp8_backend: FP8Backend = "bf16_fallback" if cfg.fp8_te else "disabled"
+    fp8_backend: FP8Backend = "disabled"
     ce_loss = 0.0
     heartbeat_step = 0
     for tick in range(1, cfg.sidecar_max_ticks + 1):
@@ -2458,7 +2462,7 @@ def run_real_trainer(cfg: TurboUpcycleConfig) -> TurboRunManifestDict:
         )
         for seq in batches
     ]
-    fp8_backend: FP8Backend = "bf16_fallback" if cfg.fp8_te else "disabled"
+    fp8_backend: FP8Backend = "disabled"
     stages = _selected_stages(cfg.stage)
     init_params = student.named_sync_params()
     outer_state = DiLoCoOuterState(

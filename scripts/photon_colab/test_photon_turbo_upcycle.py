@@ -670,6 +670,58 @@ class TestRealDonorUpcycle(unittest.TestCase):
                 2,
             )
 
+            self.assertEqual(
+                runner.main(["--donor-dir", str(good_donor), "--steps", "1", "--output-dir", str(out_dir)]),
+                2,
+            )
+
+            raw_text_corpus = tmp_path / "raw_text.jsonl"
+            raw_text_corpus.write_text(json.dumps({"text": "hello world"}) + "\n", encoding="utf-8")
+            self.assertEqual(
+                runner.main(
+                    [
+                        "--donor-dir", str(good_donor),
+                        "--corpus-jsonl", str(raw_text_corpus),
+                        "--steps", "1",
+                        "--output-dir", str(out_dir),
+                    ]
+                ),
+                2,
+            )
+
+            fp8_out = tmp_path / "fp8_real_out"
+            rc_fp8 = runner.main(
+                [
+                    "--donor-dir", str(good_donor),
+                    "--tokens-file", str(real_tokens),
+                    "--fp8-te",
+                    "--steps", "1",
+                    "--output-dir", str(fp8_out),
+                ]
+            )
+            self.assertEqual(rc_fp8, 0)
+            fp8_manifest = json.loads((fp8_out / "turbo_run_manifest.json").read_text(encoding="utf-8"))
+            self.assertTrue(fp8_manifest["fp8_requested"])
+            self.assertEqual(fp8_manifest["fp8_backend"], "disabled")
+            self.assertEqual(fp8_manifest["loss_backend"], "python_reference")
+
+            fp8_sidecar = tmp_path / "fp8_sidecar_out"
+            rc_sc = runner.main(
+                [
+                    "--donor-dir", str(good_donor),
+                    "--tokens-file", str(real_tokens),
+                    "--role", "teacher-eval-worker",
+                    "--fp8-te",
+                    "--sidecar-max-ticks", "1",
+                    "--output-dir", str(fp8_sidecar),
+                ]
+            )
+            self.assertEqual(rc_sc, 0)
+            sc_manifest = json.loads((fp8_sidecar / "turbo_run_manifest.json").read_text(encoding="utf-8"))
+            self.assertTrue(sc_manifest["fp8_requested"])
+            self.assertEqual(sc_manifest["fp8_backend"], "disabled")
+            self.assertEqual(sc_manifest["loss_backend"], "python_reference")
+
     def test_jepa_and_softcap_gradients_match_finite_difference(self) -> None:
         pred = [[0.4, -0.3, 0.7, 0.2]]
         target = [[-0.2, 0.5, 0.1, -0.6]]

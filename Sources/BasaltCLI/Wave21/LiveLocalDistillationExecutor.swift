@@ -88,10 +88,8 @@ private extension LiveLocalDistillationExecutor {
     ) async throws(DistillationRunError) -> LocalDistillationRunResult {
         try checkNotCancelled()
         try validateLaunch(request: request, preview: preview)
-        let activeModelID = await context.orchestrator.currentModelId
-        guard activeModelID == request.spec.studentID else {
-            throw .incompatibleRecipe("loaded_student_model_mismatch")
-        }
+        let binding = await context.orchestrator.activeModelBinding()
+        guard binding.modelId == request.spec.studentID else { throw .incompatibleRecipe("loaded_student_model_mismatch") }
         let (corpusBytes, rowCount) = try loadValidatedCorpus(spec: request.spec, in: context.corporaRoot)
         try checkNotCancelled()
         let area = try prepareStagingArea(
@@ -114,11 +112,13 @@ private extension LiveLocalDistillationExecutor {
         )
         let output = try await runTraining(
             orchestrator: context.orchestrator,
+            expectedBinding: binding,
             corpusRequest: corpusRequest,
             totalSteps: request.spec.schedule.steps,
             onProgress: onProgress
         )
         try checkNotCancelled()
+        guard await context.orchestrator.activeModelBinding() == binding else { throw .conflict("loaded_student_model_changed") }
         let stepsCompleted = try validateReport(
             output.report,
             observedSteps: output.observedSteps,
@@ -236,13 +236,14 @@ private extension LiveLocalDistillationExecutor {
 private extension LiveLocalDistillationExecutor {
     static func runTraining(
         orchestrator: any ModelOrchestrating,
+        expectedBinding: ModelBindingSnapshot,
         corpusRequest: CorpusTrainRequest,
         totalSteps: Int,
         onProgress: @escaping LocalDistillationProgressHandler
     ) async throws(DistillationRunError) -> VerifiedRunOutput {
         let tracker = ObservedStepTracker()
         do throws(BasaltError) {
-            return try await orchestrator.preemptibly { lab, lease throws(BasaltError) in
+            return try await orchestrator.preemptibly(expectedBinding: expectedBinding) { lab, lease throws(BasaltError) in
                 let observedLease = lease.reporting { step, loss in
                     guard !Task.isCancelled else { return }
                     let clamped = max(0, min(step, totalSteps))
@@ -337,8 +338,10 @@ private extension LiveLocalDistillationExecutor {
             return .conflict("cancelled")
         }
         switch error {
-        case .modelNotLoaded, .modelSwitching:
+        case .modelNotLoaded:
             return .hostUnavailable
+        case .modelSwitching:
+            return .conflict("loaded_student_model_changed")
         case .serverBusy:
             return .conflict("server_busy")
         case .invalidRequestStructure:

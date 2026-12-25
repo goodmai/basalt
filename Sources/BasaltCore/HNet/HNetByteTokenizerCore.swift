@@ -1,3 +1,10 @@
+public enum HNetByteTokenizerError: Error, Sendable, Equatable {
+    case vocabTooSmall(vocabSize: Int, minimum: Int)
+    case specialTokenInByteRange(name: String, id: Int32)
+    case specialTokenOutOfBounds(name: String, id: Int32, vocabSize: Int)
+    case duplicateSpecialTokenID(Int32)
+}
+
 public struct HNetByteTokenizerCore: Sendable, Equatable {
     public static let rawByteCount = 256
     public static let defaultBOSTokenID: Int32 = 256
@@ -10,24 +17,51 @@ public struct HNetByteTokenizerCore: Sendable, Equatable {
     public let eosTokenID: Int32
     public let padTokenID: Int32?
 
+    public init() {
+        self.vocabSize = Self.defaultVocabSize
+        self.bosTokenID = Self.defaultBOSTokenID
+        self.eosTokenID = Self.defaultEOSTokenID
+        self.padTokenID = Self.defaultPADTokenID
+    }
+
     public init(
-        vocabSize: Int = HNetByteTokenizerCore.defaultVocabSize,
-        bosTokenID: Int32 = HNetByteTokenizerCore.defaultBOSTokenID,
-        eosTokenID: Int32 = HNetByteTokenizerCore.defaultEOSTokenID,
-        padTokenID: Int32? = HNetByteTokenizerCore.defaultPADTokenID
-    ) {
-        let resolvedVocab = Swift.max(Self.rawByteCount, vocabSize)
-        guard bosTokenID >= 0 && Int(bosTokenID) < resolvedVocab else {
-            preconditionFailure("bosTokenID out of vocab bounds")
+        vocabSize: Int,
+        bosTokenID: Int32,
+        eosTokenID: Int32,
+        padTokenID: Int32? = nil
+    ) throws(HNetByteTokenizerError) {
+        let minimumVocab = Self.rawByteCount + (padTokenID == nil ? 2 : 3)
+        guard vocabSize >= minimumVocab else {
+            throw .vocabTooSmall(vocabSize: vocabSize, minimum: minimumVocab)
         }
-        precondition(eosTokenID >= 0 && Int(eosTokenID) < resolvedVocab, "eosTokenID out of vocab bounds")
+        try Self.validateSpecialToken(name: "bosTokenID", id: bosTokenID, vocabSize: vocabSize)
+        try Self.validateSpecialToken(name: "eosTokenID", id: eosTokenID, vocabSize: vocabSize)
         if let padTokenID {
-            precondition(padTokenID >= 0 && Int(padTokenID) < resolvedVocab, "padTokenID out of vocab bounds")
+            try Self.validateSpecialToken(name: "padTokenID", id: padTokenID, vocabSize: vocabSize)
         }
-        self.vocabSize = resolvedVocab
+        if bosTokenID == eosTokenID {
+            throw .duplicateSpecialTokenID(bosTokenID)
+        }
+        if let padTokenID, padTokenID == bosTokenID || padTokenID == eosTokenID {
+            throw .duplicateSpecialTokenID(padTokenID)
+        }
+        self.vocabSize = vocabSize
         self.bosTokenID = bosTokenID
         self.eosTokenID = eosTokenID
         self.padTokenID = padTokenID
+    }
+
+    private static func validateSpecialToken(
+        name: String,
+        id: Int32,
+        vocabSize: Int
+    ) throws(HNetByteTokenizerError) {
+        if id < 0 || Int(id) >= vocabSize {
+            throw .specialTokenOutOfBounds(name: name, id: id, vocabSize: vocabSize)
+        }
+        if id < Int32(Self.rawByteCount) {
+            throw .specialTokenInByteRange(name: name, id: id)
+        }
     }
 
     public func isSpecialToken(_ tokenID: Int32) -> Bool {

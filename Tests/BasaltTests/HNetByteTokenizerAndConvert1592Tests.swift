@@ -40,25 +40,43 @@ struct HNetByteTokenizerCore1592Tests {
         }
     }
 
-    @Test("Legacy 256-vocab configuration matches HNetByteTokenizer and preserves raw bytes when keeping special tokens")
-    func legacyCompact256Compatibility() {
-        let legacy = HNetByteTokenizer()
-        let core = HNetByteTokenizerCore(
-            vocabSize: legacy.vocabSize,
-            bosTokenID: legacy.bosTokenID,
-            eosTokenID: legacy.eosTokenID,
-            padTokenID: nil
-        )
-        #expect(core.vocabSize == 256)
-        #expect(core.bosTokenID == 254)
-        #expect(core.eosTokenID == 255)
-        #expect(core.padTokenID == nil)
-        #expect(!core.isSpecialToken(258))
+    @Test("Custom tokenizer validates disjoint special token IDs outside byte range without trapping")
+    func customDisjointSpecialTokenValidation() throws {
+        let custom = try HNetByteTokenizerCore(vocabSize: 300, bosTokenID: 260, eosTokenID: 261, padTokenID: nil)
+        #expect(custom.vocabSize == 300)
+        #expect(custom.bosTokenID == 260)
+        #expect(custom.eosTokenID == 261)
+        #expect(custom.padTokenID == nil)
+        #expect(!custom.isSpecialToken(258))
+        let framed = custom.encode("ABC", addBOS: true, addEOS: true)
+        #expect(framed == [260, 65, 66, 67, 261])
+        #expect(custom.decode(framed) == "ABC")
+        #expect(custom.decode(custom.encode("A\u{0000}\u{007F}ÿZ")) == "A\u{0000}\u{007F}ÿZ")
 
-        let ids = core.encode("Hi", addBOS: true, addEOS: true)
-        #expect(ids == [254, 72, 105, 255])
-        #expect(core.decode(ids, skipSpecialTokens: true) == "Hi")
-        #expect(core.decode(ids, skipSpecialTokens: false) == "\u{FFFD}Hi\u{FFFD}")
+        #expect(throws: HNetByteTokenizerError.specialTokenInByteRange(name: "bosTokenID", id: 65)) {
+            _ = try HNetByteTokenizerCore(vocabSize: 259, bosTokenID: 65, eosTokenID: 257, padTokenID: 258)
+        }
+        #expect(throws: HNetByteTokenizerError.specialTokenInByteRange(name: "eosTokenID", id: 255)) {
+            _ = try HNetByteTokenizerCore(vocabSize: 259, bosTokenID: 256, eosTokenID: 255, padTokenID: 258)
+        }
+        #expect(throws: HNetByteTokenizerError.specialTokenInByteRange(name: "padTokenID", id: 0)) {
+            _ = try HNetByteTokenizerCore(vocabSize: 259, bosTokenID: 256, eosTokenID: 257, padTokenID: 0)
+        }
+        #expect(throws: HNetByteTokenizerError.vocabTooSmall(vocabSize: 256, minimum: 258)) {
+            _ = try HNetByteTokenizerCore(vocabSize: 256, bosTokenID: 254, eosTokenID: 255, padTokenID: nil)
+        }
+        #expect(throws: HNetByteTokenizerError.specialTokenOutOfBounds(name: "bosTokenID", id: -1, vocabSize: 259)) {
+            _ = try HNetByteTokenizerCore(vocabSize: 259, bosTokenID: -1, eosTokenID: 257, padTokenID: 258)
+        }
+        #expect(throws: HNetByteTokenizerError.specialTokenOutOfBounds(name: "eosTokenID", id: 259, vocabSize: 259)) {
+            _ = try HNetByteTokenizerCore(vocabSize: 259, bosTokenID: 256, eosTokenID: 259, padTokenID: 258)
+        }
+        #expect(throws: HNetByteTokenizerError.duplicateSpecialTokenID(256)) {
+            _ = try HNetByteTokenizerCore(vocabSize: 259, bosTokenID: 256, eosTokenID: 256, padTokenID: 258)
+        }
+        #expect(throws: HNetByteTokenizerError.duplicateSpecialTokenID(257)) {
+            _ = try HNetByteTokenizerCore(vocabSize: 259, bosTokenID: 256, eosTokenID: 257, padTokenID: 257)
+        }
     }
 
     @Test("Streaming decoder yields valid multi-byte UTF-8 without premature replacement when fed one byte at a time")

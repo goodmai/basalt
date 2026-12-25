@@ -114,8 +114,11 @@ struct NemotronMamba2CompiledDecode1692Tests {
         )
         #expect(!FusedMamba2DecodeKernel.supportsConvSilu(badConv))
     }
+}
 
-    @Test("Compiled single-token decode matches stock NemotronHModel across prefill, autoregressive steps, and invalidateCompiledTraces (#228)")
+@Suite("Nemotron Mamba-2 compiled decode parity and routing (#1692)", .serialized)
+struct NemotronMamba2CompiledDecodeParity1692Tests {
+    @Test("Compiled single-token decode matches stock NemotronHModel across prefill, autoregressive steps, and automatic invalidation (#228)")
     func tinyNemotronHCompiledDecodeParityAndInvalidation() throws {
         let cfg = TinyModel.Family.nemotronH.config
         let compiledModel = try withRandomState(MLXRandom.RandomState(seed: 16920)) {
@@ -123,8 +126,7 @@ struct NemotronMamba2CompiledDecode1692Tests {
         }
         let stockModel = NemotronHModel(compiledModel.configuration)
         try stockModel.update(parameters: compiledModel.parameters(), verify: [.all])
-        compiledModel.train(false)
-        stockModel.train(false)
+        compiledModel.train(false); stockModel.train(false)
         eval(compiledModel, stockModel)
 
         let compiledCache = try compiledModel.newCache(parameters: nil)
@@ -137,35 +139,43 @@ struct NemotronMamba2CompiledDecode1692Tests {
 
         var nextTok = cLogits[0, -1].argMax().item(Int32.self)
         #expect(nextTok == sLogits[0, -1].argMax().item(Int32.self))
+        let execBefore = compiledModel.compiledDecode.compiledSegmentExecutions
         for step in 0 ..< 6 {
             let inp = MLXArray([nextTok]).reshaped(1, 1)
-            cLogits = compiledModel(inp, cache: compiledCache)
-            sLogits = stockModel(inp, cache: stockCache)
+            cLogits = compiledModel(inp, cache: compiledCache); sLogits = stockModel(inp, cache: stockCache)
             eval(cLogits, sLogits)
             let maxDiff = MLX.abs(cLogits.asType(.float32) - sLogits.asType(.float32)).max().item(Float.self)
             #expect(maxDiff <= 1e-4, "step \(step) maxDiff \(maxDiff)")
             let cTok = cLogits[0, -1].argMax().item(Int32.self)
-            let sTok = sLogits[0, -1].argMax().item(Int32.self)
-            #expect(cTok == sTok)
+            #expect(cTok == sLogits[0, -1].argMax().item(Int32.self))
             nextTok = cTok
         }
+        if Device.defaultDevice() == .gpu {
+            #expect(compiledModel.compiledDecode.hasResolvedPlan && compiledModel.compiledDecode.nonEmptySegmentCount > 0)
+            #expect(compiledModel.compiledDecode.compiledSegmentExecutions - execBefore == 6 * compiledModel.compiledDecode.nonEmptySegmentCount)
+        }
+        try verifyAutomaticInvalidation(compiledModel: compiledModel, stockModel: stockModel)
+    }
 
+    private func verifyAutomaticInvalidation(compiledModel: NemotronLightningModel, stockModel: NemotronHModel) throws {
         let probeTok = MLXArray([Int32(12)]).reshaped(1, 1)
-        let freshCompiledCache = try compiledModel.newCache(parameters: nil)
-        let before = compiledModel(probeTok, cache: freshCompiledCache)
+        let before = compiledModel(probeTok, cache: try compiledModel.newCache(parameters: nil))
         eval(before)
-
+        let invBefore = compiledModel.compiledDecode.invalidationCount
+        let execBeforeReload = compiledModel.compiledDecode.compiledSegmentExecutions
         let scaled = compiledModel.parameters().mapValues { $0 * 1.5 }
         try compiledModel.update(parameters: scaled, verify: [.all])
         try stockModel.update(parameters: compiledModel.parameters(), verify: [.all])
-        compiledModel.invalidateCompiledTraces()
+        if Device.defaultDevice() == .gpu {
+            #expect(compiledModel.compiledDecode.invalidationCount > invBefore && !compiledModel.compiledDecode.hasResolvedPlan)
+        }
         eval(compiledModel, stockModel)
-
-        let afterCompiledCache = try compiledModel.newCache(parameters: nil)
-        let afterStockCache = try stockModel.newCache(parameters: nil)
-        let afterC = compiledModel(probeTok, cache: afterCompiledCache)
-        let afterS = stockModel(probeTok, cache: afterStockCache)
+        let afterC = compiledModel(probeTok, cache: try compiledModel.newCache(parameters: nil))
+        let afterS = stockModel(probeTok, cache: try stockModel.newCache(parameters: nil))
         eval(afterC, afterS)
+        if Device.defaultDevice() == .gpu {
+            #expect(compiledModel.compiledDecode.hasResolvedPlan && compiledModel.compiledDecode.compiledSegmentExecutions > execBeforeReload)
+        }
         #expect(MLX.abs(afterC.asType(.float32) - before.asType(.float32)).max().item(Float.self) > 1e-4)
         #expect(MLX.abs(afterC.asType(.float32) - afterS.asType(.float32)).max().item(Float.self) <= 1e-4)
     }
@@ -176,32 +186,60 @@ struct NemotronMamba2CompiledDecode1692Tests {
         let denseLightning = try NemotronLightningModel(configurationData: Data(TinyModel.Family.nemotronH.config.utf8))
         let moeStock = try TinyModel.make(.sigmoidMoe)
         let moeLightning = try TinyModel.makeNemotronCascade3(seed: 16929, pattern: "ME*E", nRoutedExperts: 8, expertWidth: 64)
-        #expect(!PromptLookupTokenIterator.routesExperts(denseNemotron))
-        #expect(!PromptLookupTokenIterator.routesExperts(denseLightning))
-        #expect(PromptLookupTokenIterator.routesExperts(moeStock))
-        #expect(PromptLookupTokenIterator.routesExperts(moeLightning))
+        #expect(!PromptLookupTokenIterator.routesExperts(denseNemotron) && !PromptLookupTokenIterator.routesExperts(denseLightning))
+        #expect(PromptLookupTokenIterator.routesExperts(moeStock) && PromptLookupTokenIterator.routesExperts(moeLightning))
 
         let stockCascade = NemotronHModel(moeLightning.configuration)
         try stockCascade.update(parameters: moeLightning.parameters(), verify: [.all])
         quantize(model: moeLightning, groupSize: 64, bits: 4, mode: .affine)
         quantize(model: stockCascade, groupSize: 64, bits: 4, mode: .affine)
         try stockCascade.update(parameters: moeLightning.parameters(), verify: [.all])
-        moeLightning.train(false)
-        stockCascade.train(false)
+        moeLightning.train(false); stockCascade.train(false)
         eval(moeLightning, stockCascade)
 
         let cCache = try moeLightning.newCache(parameters: nil)
         let sCache = try stockCascade.newCache(parameters: nil)
         let prompt = MLXArray([Int32(2), 5, 9]).reshaped(1, 3)
-        let preC = moeLightning(prompt, cache: cCache)
-        let preS = stockCascade(prompt, cache: sCache)
+        let preC = moeLightning(prompt, cache: cCache); let preS = stockCascade(prompt, cache: sCache)
         eval(preC, preS)
         let tok = MLXArray([preC[0, -1].argMax().item(Int32.self)]).reshaped(1, 1)
-        let decC = moeLightning(tok, cache: cCache)
-        let decS = stockCascade(tok, cache: sCache)
+        let execBefore = moeLightning.compiledDecode.compiledSegmentExecutions
+        let decC = moeLightning(tok, cache: cCache); let decS = stockCascade(tok, cache: sCache)
         eval(decC, decS)
-        let diff = MLX.abs(decC.asType(.float32) - decS.asType(.float32)).max().item(Float.self)
-        #expect(diff <= 5e-3)
+        if Device.defaultDevice() == .gpu {
+            #expect(moeLightning.compiledDecode.hasResolvedPlan && moeLightning.compiledDecode.nonEmptySegmentCount > 0)
+            #expect(moeLightning.compiledDecode.compiledSegmentExecutions - execBefore == moeLightning.compiledDecode.nonEmptySegmentCount)
+        }
+        #expect(MLX.abs(decC.asType(.float32) - decS.asType(.float32)).max().item(Float.self) <= 5e-3)
         #expect(decC[0, -1].argMax().item(Int32.self) == decS[0, -1].argMax().item(Int32.self))
+        expectExactRouterParity(model: moeLightning)
+    }
+
+    private func expectExactRouterParity(model: NemotronLightningModel) {
+        let gateProbe = MLXRandom.normal([1, 1, model.configuration.hiddenSize], key: MLXRandom.key(16930))
+        guard case .array(let layers)? = model.backbone.children()["layers"],
+              case .value(let layer1) = layers[1],
+              let mixer = layer1.children()[unwrapping: "mixer"],
+              let gate = mixer.children()[unwrapping: "gate"],
+              case .value(let gateWeight)? = gate.parameters()["weight"],
+              case .value(let gateBias)? = gate.parameters()["e_score_correction_bias"] else {
+            Issue.record("Expected MoE gate parameters at layer 1")
+            return
+        }
+        let logits = matmul(gateProbe.asType(gateWeight.dtype), gateWeight.T)
+        let routerCfg = NemotronFastRouter.Config(
+            topK: model.configuration.numExpertsPerTok, nGroup: model.configuration.nGroup,
+            topkGroup: model.configuration.topkGroup, normTopkProb: model.configuration.normTopkProb,
+            routedScalingFactor: model.configuration.routedScalingFactor
+        )
+        let fast = NemotronFastRouter.route(logits, expertBias: gateBias, config: routerCfg, training: false)
+        let scores = MLX.sigmoid(logits.asType(.float32))
+        let biased = scores + gateBias.asType(.float32)
+        let refIndices = MLX.argPartition(-biased, kth: routerCfg.topK - 1, axis: -1)[0..., 0..., ..<routerCfg.topK]
+        let refGathered = MLX.takeAlong(scores, refIndices, axis: -1)
+        let refWeights = (refGathered / MLX.maximum(MLX.sum(refGathered, axis: -1, keepDims: true), MLXArray(Float(1e-20)))) * MLXArray(routerCfg.routedScalingFactor)
+        eval(fast.indices, fast.weights, refIndices, refWeights)
+        #expect(Set(fast.indices.asArray(Int32.self)) == Set(refIndices.asArray(Int32.self)))
+        #expect(MLX.abs(MLX.sum(fast.weights) - MLX.sum(refWeights)).item(Float.self) <= 1e-4)
     }
 }

@@ -134,11 +134,14 @@ public struct DraughtsNNUETrainConfig: Sendable, Equatable {
         if let limit = lossConfig.quantWeightLimit, (!limit.isFinite || limit <= 0) {
             throw .invalidConfig("quantWeightLimit must be finite and positive")
         }
-        guard Int64(qa) * Int64(qa) * Int64(Int16.max) <= Int64(Int32.max),
-              Int64(qa) * Int64(qb) <= Int64(Int32.max) else {
+        _ = try quantization()
+        let maxQaSquared = Int64(Int32.max) / Int64(Int16.max)
+        let qaSq = Int64(qa).multipliedReportingOverflow(by: Int64(qa))
+        let qaQb = Int64(qa).multipliedReportingOverflow(by: Int64(qb))
+        guard !qaSq.overflow, qaSq.partialValue <= maxQaSquared,
+              !qaQb.overflow, qaQb.partialValue <= Int64(Int32.max) else {
             throw .invalidConfig("qa and qb exceed safe INT32 accumulator bounds")
         }
-        _ = try quantization()
         try Self.validateSpec(draughts100Spec, prefix: "draughts100", squares: 50)
         try Self.validateSpec(checkersSpec, prefix: "checkers", squares: 32)
     }

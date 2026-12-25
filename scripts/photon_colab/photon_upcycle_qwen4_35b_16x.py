@@ -288,7 +288,6 @@ class DonorLoadResult:
     frozen_experts: dict[str, RawTensorRecord]
     frozen_engram: dict[str, RawTensorRecord]
     embed_rows: dict[int, FloatVector]
-    fallback_features: FloatVector
     linear_descriptors: list[LinearDescriptor]
     shard_digests: list[ExportedFileDigestJSON]
     tensors_read: int
@@ -1591,7 +1590,6 @@ def _load_donor_streamed(donor_dir: Path) -> DonorLoadResult:
         frozen_experts: dict[str, RawTensorRecord] = {}
         frozen_engram: dict[str, RawTensorRecord] = {}
         embed_rows: dict[int, FloatVector] = {}
-        fallback_features: FloatVector = []
         descriptors: list[LinearDescriptor] = []
         shard_digests: list[ExportedFileDigestJSON] = []
         seen_tensors: set[str] = set()
@@ -1644,12 +1642,12 @@ def _load_donor_streamed(donor_dir: Path) -> DonorLoadResult:
                         frozen_engram[name] = rec
                     elif is_frozen_expert_key(name):
                         frozen_experts[name] = rec
-                    elif (
-                        name.endswith("embed_tokens.weight")
-                        and entry.dtype in ("F32", "F16", "BF16", "F64")
-                        and len(entry.shape) == 2
-                    ):
-                        if entry.shape != (plan.vocab_size, plan.hidden_dim):
+                    elif name.endswith("embed_tokens.weight"):
+                        if entry.dtype not in ("F32", "F16", "BF16", "F64"):
+                            raise ValueError(
+                                f"Unsupported donor embedding dtype for {name!r}: {entry.dtype!r}"
+                            )
+                        if len(entry.shape) != 2 or entry.shape != (plan.vocab_size, plan.hidden_dim):
                             raise ValueError(
                                 f"Donor embedding shape mismatch for {name!r}: expected "
                                 f"({plan.vocab_size}, {plan.hidden_dim}), got {entry.shape}"
@@ -1658,27 +1656,20 @@ def _load_donor_streamed(donor_dir: Path) -> DonorLoadResult:
                         for tok in range(plan.vocab_size):
                             start_i = tok * plan.hidden_dim
                             embed_rows[tok] = flat[start_i : start_i + plan.hidden_dim]
-                    elif not fallback_features and entry.dtype in ("F32", "F16", "BF16", "F64") and raw:
-                        decoded = _decode_float_raw(entry.dtype, raw)
-                        if decoded:
-                            fallback_features = [
-                                decoded[i % len(decoded)] for i in range(plan.hidden_dim)
-                            ]
             finally:
                 os.close(shard_fd)
 
-        if not fallback_features:
-            if embed_rows:
-                fallback_features = list(next(iter(embed_rows.values())))
-            else:
-                fallback_features = [0.0 for _ in range(plan.hidden_dim)]
+        if len(embed_rows) != plan.vocab_size:
+            raise ValueError(
+                f"Donor directory {donor_dir} missing required embed_tokens.weight "
+                f"(expected {plan.vocab_size} rows, got {len(embed_rows)})"
+            )
         return DonorLoadResult(
             donor_model_type=donor_model_type,
             plan=plan,
             frozen_experts=frozen_experts,
             frozen_engram=frozen_engram,
             embed_rows=embed_rows,
-            fallback_features=fallback_features,
             linear_descriptors=descriptors,
             shard_digests=shard_digests,
             tensors_read=tensors_read,
@@ -1687,11 +1678,11 @@ def _load_donor_streamed(donor_dir: Path) -> DonorLoadResult:
         os.close(root_fd)
 
 
-def _load_corpus_tokens(corpus_jsonl: Path | None, vocab_size: int, seed: int) -> IntMatrix:
+def _load_corpus_tokens(corpus_jsonl: Path | None, vocab_size: int) -> IntMatrix:
     if corpus_jsonl is None:
-        rng = random.Random(seed)
-        seq_len = 8
-        return [[rng.randrange(max(1, vocab_size)) for _ in range(seq_len)]]
+        raise ValueError(
+            "Real --donor-dir mode requires explicit pretokenized --corpus-jsonl <path>"
+        )
     parent_fd = _open_dir_strict(corpus_jsonl.parent)
     try:
         raw = _read_regular_file_nofollow(parent_fd, corpus_jsonl.name)
@@ -1725,12 +1716,9 @@ def _load_corpus_tokens(corpus_jsonl: Path | None, vocab_size: int, seed: int) -
 
 
 def _token_embedding_vec(tok: int, donor: DonorLoadResult) -> FloatVector:
-    if tok in donor.embed_rows:
-        return donor.embed_rows[tok]
-    hidden = donor.plan.hidden_dim
-    base = donor.fallback_features
-    phase = float((tok % 31) + 1) * 0.05
-    return [base[i] + math.sin(phase * float(i + 1)) * 0.1 for i in range(hidden)]
+    if tok not in donor.embed_rows:
+        raise ValueError(f"Missing donor embedding row for token id {tok}")
+    return donor.embed_rows[tok]
 
 
 def _build_donor_targets(
@@ -2151,7 +2139,7 @@ def run_real_qwen4_upcycle(
     recipe = select_gpu_recipe(gpu)
     config = build_qwen4_photon_config(donor.plan)
     bridge_spec = build_qwen4_bridge_spec(donor.plan)
-    tokens = _load_corpus_tokens(corpus_jsonl, donor.plan.vocab_size, seed)
+    tokens = _load_corpus_tokens(corpus_jsonl, donor.plan.vocab_size)
     hc_states, tgt_enc, tgt_dec, tgt_trunk = _build_donor_targets(tokens, donor)
 
     upcycler = RealQwen4PHOTONUpcycler(donor, seed=seed)

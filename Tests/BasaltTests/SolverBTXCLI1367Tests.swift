@@ -258,11 +258,79 @@ extension SolverBTXCLI1367Tests {
         #expect(throws: ValidationError.self) {
             try SolverBTXVerifyOptions(balanceTolerance: 1.5).validate()
         }
+        #expect(throws: ValidationError.self) {
+            try SolverBTXUpcycleRequest(
+                basePath: fixture.baseDir.path, teacherPaths: fixture.teachers.map(\.path),
+                outputPath: fixture.outDir.path, calibrationSteps: 10_001
+            ).validate()
+        }
         let tightBalance = try SolverCommand.BTXUpcycleSubcommand.execute(SolverBTXUpcycleRequest(
             basePath: fixture.baseDir.path, teacherPaths: fixture.teachers.map(\.path),
             outputPath: root.appending(path: "out_tight").path,
             verifyOptions: SolverBTXVerifyOptions(balanceTolerance: 0.0001)
         ))
         #expect(!tightBalance.verificationPassed && tightBalance.verificationStatus == "failed")
+    }
+
+    @Test("btx-upcycle rejects output aliasing teachers, ancestors, descendants, or non-empty dirs while preserving sentinels")
+    func rejectUnsafeOutputOverlapAndNonEmptyDirs() throws {
+        let root = try TrainingScratch.make()
+        let fixture = try Self.makeFixture(root: root, expertCount: 4)
+        let sentinel = root.appending(path: "sentinel.txt")
+        try Data("keep".utf8).write(to: sentinel)
+
+        let teacherAlias = fixture.teachers[0]
+        #expect(throws: ValidationError.self) {
+            _ = try SolverCommand.BTXUpcycleSubcommand.execute(SolverBTXUpcycleRequest(
+                basePath: fixture.baseDir.path, teacherPaths: fixture.teachers.map(\.path),
+                outputPath: teacherAlias.path, skipVerify: true
+            ))
+        }
+        #expect(FileManager.default.fileExists(atPath: teacherAlias.appending(path: SolverBTXCLIHelpers.adapterSpecFilename).path))
+
+        #expect(throws: ValidationError.self) {
+            _ = try SolverCommand.BTXUpcycleSubcommand.execute(SolverBTXUpcycleRequest(
+                basePath: fixture.baseDir.path, teacherPaths: fixture.teachers.map(\.path),
+                outputPath: root.path, skipVerify: true
+            ))
+        }
+        #expect((try? String(contentsOf: sentinel, encoding: .utf8)) == "keep")
+        #expect(FileManager.default.fileExists(atPath: fixture.baseDir.appending(path: SolverDualRouterV4Loader.manifestFilename).path))
+
+        let insideBase = fixture.baseDir.appending(path: "nested_out")
+        #expect(throws: ValidationError.self) {
+            _ = try SolverCommand.BTXUpcycleSubcommand.execute(SolverBTXUpcycleRequest(
+                basePath: fixture.baseDir.path, teacherPaths: fixture.teachers.map(\.path),
+                outputPath: insideBase.path, skipVerify: true
+            ))
+        }
+
+        let insideTeacher = fixture.teachers[1].appending(path: "nested_out")
+        #expect(throws: ValidationError.self) {
+            _ = try SolverCommand.BTXUpcycleSubcommand.execute(SolverBTXUpcycleRequest(
+                basePath: fixture.baseDir.path, teacherPaths: fixture.teachers.map(\.path),
+                outputPath: insideTeacher.path, skipVerify: true
+            ))
+        }
+
+        let nonEmpty = root.appending(path: "non_empty_out")
+        try FileManager.default.createDirectory(at: nonEmpty, withIntermediateDirectories: true)
+        let outSentinel = nonEmpty.appending(path: "existing.txt")
+        try Data("do-not-delete".utf8).write(to: outSentinel)
+        #expect(throws: ValidationError.self) {
+            _ = try SolverCommand.BTXUpcycleSubcommand.execute(SolverBTXUpcycleRequest(
+                basePath: fixture.baseDir.path, teacherPaths: fixture.teachers.map(\.path),
+                outputPath: nonEmpty.path, skipVerify: true
+            ))
+        }
+        #expect((try? String(contentsOf: outSentinel, encoding: .utf8)) == "do-not-delete")
+
+        let emptyOut = root.appending(path: "empty_out")
+        try FileManager.default.createDirectory(at: emptyOut, withIntermediateDirectories: true)
+        let ok = try SolverCommand.BTXUpcycleSubcommand.execute(SolverBTXUpcycleRequest(
+            basePath: fixture.baseDir.path, teacherPaths: fixture.teachers.map(\.path),
+            outputPath: emptyOut.path, skipVerify: true
+        ))
+        #expect(ok.verificationPassed && FileManager.default.fileExists(atPath: ok.outputManifestPath))
     }
 }
