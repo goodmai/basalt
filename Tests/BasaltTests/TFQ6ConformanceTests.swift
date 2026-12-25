@@ -137,8 +137,7 @@ struct TFQ6ConformanceTests {
     @Test("Metal TFQ6 encoder, dequant, fused GEMV A16/A8, and prefill GEMM match CPU reference across all 12 rates")
     func gpuParityAcrossAllRates() throws {
         guard Device.defaultDevice() == .gpu else { return }
-        MLXRandom.seed(42)
-        let w = MLXRandom.normal([128, 128]) * Float(0.05)
+        let w = MLXRandom.normal([128, 128], key: MLXRandom.key(42)) * Float(0.05)
         eval(w)
         var prevEvenSNR: Float = -100
         var prevOddSNR: Float = -100
@@ -160,7 +159,7 @@ struct TFQ6ConformanceTests {
             eval(gpuDec)
             let maxDecErr = zip(try TFQ6ReferenceMath.dequantizeMatrixF32(refMat), gpuDec.asArray(Float.self)).map { abs($0 - $1) }.max() ?? 1
             #expect(maxDecErr < 1e-4, "dequant mismatch at rate_x2=\(rx2): \(maxDecErr)")
-            let x1 = MLXRandom.normal([1, 128]); eval(x1)
+            let x1 = MLXRandom.normal([1, 128], key: MLXRandom.key(UInt64(100 + rx2))); eval(x1)
             let x1Host = x1.asArray(Float.self)
             let y1GPU = lin(x1); let y1A8GPU = linA8(x1); eval(y1GPU, y1A8GPU)
             let maxGemvErr = zip(try TFQ6ReferenceMath.gemmA16Reference(x: x1Host, m: 1, matrix: refMat), y1GPU.asArray(Float.self)).map { abs($0 - $1) }.max() ?? 1
@@ -168,13 +167,13 @@ struct TFQ6ConformanceTests {
             let maxA8Err = zip(try TFQ6ReferenceMath.gemmA8Reference(x: x1Host, m: 1, matrix: refMat), y1A8GPU.asArray(Float.self)).map { abs($0 - $1) }.max() ?? 1
             #expect(maxA8Err < 1e-3, "gemv A8 mismatch at rate_x2=\(rx2): \(maxA8Err)")
             if [3, 4, 6, 8].contains(rx2) {
-                let x4 = MLXRandom.normal([4, 128]); eval(x4)
+                let x4 = MLXRandom.normal([4, 128], key: MLXRandom.key(UInt64(200 + rx2))); eval(x4)
                 let y4GPU = lin(x4); eval(y4GPU)
                 let maxGemmErr = zip(try TFQ6ReferenceMath.gemmA16Reference(x: x4.asArray(Float.self), m: 4, matrix: refMat), y4GPU.asArray(Float.self)).map { abs($0 - $1) }.max() ?? 1
                 #expect(maxGemmErr < 1e-3, "gemm prefill mismatch at rate_x2=\(rx2): \(maxGemmErr)")
             }
             if [1, 2, 3, 4, 6, 8, 10, 12].contains(rx2) {
-                let x16 = MLXRandom.normal([16, 128]); eval(x16)
+                let x16 = MLXRandom.normal([16, 128], key: MLXRandom.key(UInt64(300 + rx2))); eval(x16)
                 let y16GPU = lin(x16); eval(y16GPU)
                 let maxSgmmaErr = zip(try TFQ6ReferenceMath.gemmA16Reference(x: x16.asArray(Float.self), m: 16, matrix: refMat), y16GPU.asArray(Float.self)).map { abs($0 - $1) }.max() ?? 1
                 #expect(maxSgmmaErr < 5e-3, "sgmma prefill M=16 mismatch at rate_x2=\(rx2): \(maxSgmmaErr)")

@@ -11,13 +11,12 @@ struct TFQ6FusedMoEParityTests {
     @Test("H4 (#228): fusedMoE matches dequantized SwitchGLU reference with unequal SINQ SU and differing rates")
     func fusedMoESINQUnequalSUParity() throws {
         guard Device.defaultDevice() == .gpu else { return }
-        MLXRandom.seed(42)
         let (experts, dim, topK) = (4, 128, 2)
-        let (g, gRef) = try makeEquilibratedSwitch(experts: experts, dim: dim, r2: 4, suScale: 0.7)
-        let (u, uRef) = try makeEquilibratedSwitch(experts: experts, dim: dim, r2: 6, suScale: 1.5)
-        let (d, dRef) = try makeEquilibratedSwitch(experts: experts, dim: dim, r2: 4, suScale: 1.0)
+        let (g, gRef) = try makeEquilibratedSwitch(experts: experts, dim: dim, r2: 4, suScale: 0.7, seedBase: 100)
+        let (u, uRef) = try makeEquilibratedSwitch(experts: experts, dim: dim, r2: 6, suScale: 1.5, seedBase: 200)
+        let (d, dRef) = try makeEquilibratedSwitch(experts: experts, dim: dim, r2: 4, suScale: 1.0, seedBase: 300)
         #expect(!TFQ6MetalKernels.canUseSharedFusedGateUp(gate: g.switchBuffers, up: u.switchBuffers))
-        let x = MLXRandom.normal([1, 3, dim]).asType(.float16)
+        let x = MLXRandom.normal([1, 3, dim], key: MLXRandom.key(42)).asType(.float16)
         let inds = MLXArray([0, 2, 1, 3, 2, 0] as [UInt32], [1, 3, topK])
         let rw = MLXArray([0.6, 0.4, 0.3, 0.7, 0.5, 0.5] as [Float], [1, 3, topK])
         let yFused = TFQ6MetalKernels.fusedMoE(x: x, expertInds: inds, routerWeights: rw, gate: g.switchBuffers, up: u.switchBuffers, down: d.switchBuffers)
@@ -35,11 +34,11 @@ struct TFQ6FusedMoEParityTests {
         #expect(relErr < 3e-2, "fusedMoE unequal SINQ SU/rate relErr \(relErr)")
     }
 
-    private func makeEquilibratedSwitch(experts: Int, dim: Int, r2: Int, suScale: Float) throws -> (TFQ6SwitchLinear, MLXArray) {
+    private func makeEquilibratedSwitch(experts: Int, dim: Int, r2: Int, suScale: Float, seedBase: UInt64) throws -> (TFQ6SwitchLinear, MLXArray) {
         var allW = [MLXArray](), allS = [MLXArray](), allSU = [MLXArray](), allSV = [MLXArray](), allRef = [MLXArray]()
         for e in 0 ..< experts {
             let colScale = MLXArray((0 ..< dim).map { Float(0.5 + suScale * (Float($0 + e) / Float(dim))) }).reshaped([1, dim])
-            let w = (MLXRandom.normal([dim, dim]) * Float(0.05) * colScale).asType(.float16)
+            let w = (MLXRandom.normal([dim, dim], key: MLXRandom.key(seedBase + UInt64(e))) * Float(0.05) * colScale).asType(.float16)
             let enc = try TFQ6EncoderMetal.encodeMatrix(w, rateX2: r2, equilibrate: true, polishSteps: 1)
             let lin = TFQ6Linear.fromEncoded(enc)
             allW.append(enc.words); allS.append(enc.scales)

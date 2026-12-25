@@ -10,17 +10,16 @@ struct TFQ6ParityExtensionTests {
     @Test("Multi-block bfloat16 TFQ6 matmul (splitK, non-128, M=1/5/16/65) and SwitchGLU top-8 parity")
     func multiBlockAndSwitchGLUParity() throws {
         guard Device.defaultDevice() == .gpu else { return }
-        MLXRandom.seed(7)
         let shapes: [(Int, Int)] = [(2560, 2560), (2560, 9216), (300, 500)]
-        for (rows, cols) in shapes {
-            let w = (MLXRandom.normal([rows, cols]) * Float(0.05)).asType(.bfloat16)
+        for (sIdx, (rows, cols)) in shapes.enumerated() {
+            let w = (MLXRandom.normal([rows, cols], key: MLXRandom.key(UInt64(7 + sIdx * 100))) * Float(0.05)).asType(.bfloat16)
             for rx2 in [4, 6, 8] {
                 let enc = try TFQ6EncoderMetal.encodeMatrix(w, rateX2: rx2, equilibrate: false, polishSteps: 1)
                 let lin = TFQ6Linear.fromEncoded(enc, useA8: false)
                 let wRef = TFQ6MetalKernels.dequantizeMatrix(lin.denseBuffers, outputDType: .float32)
                 eval(wRef)
                 for m in [1, 5, 16, 65] {
-                    let x = MLXRandom.normal([m, cols]).asType(.bfloat16)
+                    let x = MLXRandom.normal([m, cols], key: MLXRandom.key(UInt64(1000 + sIdx * 100 + rx2 * 10 + m))).asType(.bfloat16)
                     let yGPU = lin(x).asType(.float32)
                     let yRef = matmul(x.asType(.float32), wRef.T)
                     eval(yGPU, yRef)
@@ -35,9 +34,9 @@ struct TFQ6ParityExtensionTests {
 
     private func verifySwitchGLUParity() throws {
         let (experts, dim, topK) = (16, 128, 8)
-        let (g, gRef) = try buildTestSwitch(experts: experts, dim: dim, r2: 4)
-        let (u, uRef) = try buildTestSwitch(experts: experts, dim: dim, r2: 4)
-        let (d, dRef) = try buildTestSwitch(experts: experts, dim: dim, r2: 4)
+        let (g, gRef) = try buildTestSwitch(experts: experts, dim: dim, r2: 4, seedBase: 100)
+        let (u, uRef) = try buildTestSwitch(experts: experts, dim: dim, r2: 4, seedBase: 200)
+        let (d, dRef) = try buildTestSwitch(experts: experts, dim: dim, r2: 4, seedBase: 300)
         for swLin in [g, u, d] {
             guard case .value(let placeholder)? = swLin.parameters()["weight"] else {
                 Issue.record("Expected placeholder weight tensor on TFQ6SwitchLinear")
@@ -53,7 +52,7 @@ struct TFQ6ParityExtensionTests {
             ("up_proj", SwitchLinear(inputDims: dim, outputDims: dim, numExperts: experts, weight: uRef)),
             ("down_proj", SwitchLinear(inputDims: dim, outputDims: dim, numExperts: experts, weight: dRef)),
         ]))
-        let x = MLXRandom.normal([1, 2, dim])
+        let x = MLXRandom.normal([1, 2, dim], key: MLXRandom.key(77))
         let inds = MLXArray((0 ..< (2 * topK)).map { UInt32($0 % experts) }, [1, 2, topK])
         let yTFQ = sw(x, inds)
         let yRef = ref(x, inds)
@@ -64,11 +63,11 @@ struct TFQ6ParityExtensionTests {
         #expect(relErr < 2e-2, "SwitchGLU TFQ6 relErr \(relErr)")
     }
 
-    private func buildTestSwitch(experts: Int, dim: Int, r2: Int) throws -> (TFQ6SwitchLinear, MLXArray) {
+    private func buildTestSwitch(experts: Int, dim: Int, r2: Int, seedBase: UInt64) throws -> (TFQ6SwitchLinear, MLXArray) {
         var allW: [MLXArray] = [], allS: [MLXArray] = [], allRef: [MLXArray] = []
         var allSU: [MLXArray] = [], allSV: [MLXArray] = []
-        for _ in 0 ..< experts {
-            let w = MLXRandom.normal([dim, dim]) * Float(0.05)
+        for e in 0 ..< experts {
+            let w = MLXRandom.normal([dim, dim], key: MLXRandom.key(seedBase + UInt64(e))) * Float(0.05)
             let enc = try TFQ6EncoderMetal.encodeMatrix(w, rateX2: r2, equilibrate: false, polishSteps: 0)
             let lin = TFQ6Linear.fromEncoded(enc)
             allW.append(enc.words)
@@ -97,8 +96,7 @@ struct TFQ6ParityExtensionTests {
     @Test("RHT sign randomization eliminates 2D-FWHT DC spike on biased weights")
     func rhtEliminatesDCSpike() throws {
         guard Device.defaultDevice() == .gpu else { return }
-        MLXRandom.seed(99)
-        let w = MLXRandom.normal([128, 128]) * Float(0.014) + Float(0.002)
+        let w = MLXRandom.normal([128, 128], key: MLXRandom.key(99)) * Float(0.014) + Float(0.002)
         eval(w)
         let wHost = w.asArray(Float.self)
         let sig = wHost.reduce(0.0) { $0 + Double($1) * Double($1) }
@@ -126,7 +124,7 @@ struct TFQ6ParityExtensionTests {
             let maxDecErr = zip(try TFQ6ReferenceMath.dequantizeMatrixF32(refMat), decHost).map { abs($0 - $1) }.max() ?? 1
             #expect(maxDecErr < 1e-4, "RHT dequant mismatch at r2=\(rx2): \(maxDecErr)")
             for m in [1, 16] {
-                let x = MLXRandom.normal([m, 128]); eval(x)
+                let x = MLXRandom.normal([m, 128], key: MLXRandom.key(UInt64(900 + m))); eval(x)
                 let yGPU = lin(x); let yRef = matmul(x, dec.T); eval(yGPU, yRef)
                 let denom = sqrt(sum(yRef * yRef).item(Float.self)) + 1e-6
                 let relErr = sqrt(sum((yGPU - yRef) * (yGPU - yRef)).item(Float.self)) / denom
