@@ -55,6 +55,10 @@ jobs:
           if [ -z "$SHA" ]; then
             SHA=$(git ls-remote --tags "https://github.com/$REPO.git" "refs/tags/${TAG}" | awk '{print $1}' | head -n1)
           fi
+          if [ -z "$SHA" ]; then
+            echo "::error::Could not resolve release tag $TAG to a commit SHA"
+            exit 1
+          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
           echo "Resolved release tag=$TAG sha=$SHA"
@@ -93,7 +97,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.main-tests.outputs.tag }}
+          ref: ${{ needs.main-tests.outputs.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -143,7 +147,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.main-tests.outputs.tag }}
+          ref: ${{ needs.main-tests.outputs.sha }}
           fetch-depth: 0
           # build/test run dependency code under a contents: write job: no token is left in
           # .git/config for it to push with. Only the formula step gets one, explicitly.
@@ -259,6 +263,22 @@ jobs:
           shasum -a 256 basalt-colab-trainer-*.tar.gz >> basalt-sha256.txt
           cat basalt-sha256.txt
           ls -lh basalt-colab-trainer-*.tar.gz
+
+      - name: Verify release tag still points to pinned SHA
+        env:
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.main-tests.outputs.tag }}
+          PINNED_SHA: ${{ needs.main-tests.outputs.sha }}
+        run: |
+          CUR=$(git ls-remote --tags "https://github.com/$REPO.git" "refs/tags/${TAG}^{}" | awk '{print $1}' | head -n1)
+          if [ -z "$CUR" ]; then
+            CUR=$(git ls-remote --tags "https://github.com/$REPO.git" "refs/tags/${TAG}" | awk '{print $1}' | head -n1)
+          fi
+          if [ -z "$CUR" ] || [ "$CUR" != "$PINNED_SHA" ]; then
+            echo "::error::Release tag $TAG moved ($CUR != $PINNED_SHA) — aborting"
+            exit 1
+          fi
+          echo "Verified tag $TAG still points to $PINNED_SHA"
 
       - name: Hash the source tarball
         id: pkg

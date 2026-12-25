@@ -2,6 +2,16 @@ import BasaltCore
 import Foundation
 import MLX
 
+struct TFQ6ExportContext {
+    let dtype: DType
+    let moeManifest: [String: [String: [String: Any]]]
+    let tensorNameMap: [String: String]
+    let residualQuant: [String: Any]?
+    var seenKeys = Set<String>()
+    var writer: ShardWriter
+    var summary = WeightConverter.Summary()
+}
+
 extension UniversalSourceReader {
     static func detectTFQ6Directory(at directory: URL, bytes: Int64) -> DetectedSourceCheckpoint? {
         guard TFQ6NativeLoader.isTFQ6Directory(directory) else { return nil }
@@ -29,76 +39,77 @@ extension UniversalSourceReader {
         guard !tfqShards.isEmpty || !residuals.isEmpty else {
             throw BasaltError.modelNotFound(identifier: source.path)
         }
-        let residualQuant = (ModelCache.config(at: source)?["quantization"] as? [String: Any])?["residual_quantization"] as? [String: Any]
+        let qMeta = ModelCache.config(at: source)?["quantization"] as? [String: Any]
         try prepareCleanDenseConfigAndSidecars(from: source, to: output, dtype: dtype)
-        var writer = ShardWriter(directory: output, maxBytes: 5 << 30, metadata: ["format": "mlx"])
-        var summary = WeightConverter.Summary()
-        summary.bytesBefore = Int(directoryWeightBytes(source))
+        var ctx = TFQ6ExportContext(
+            dtype: dtype,
+            moeManifest: qMeta?["moe_manifest"] as? [String: [String: [String: Any]]] ?? [:],
+            tensorNameMap: qMeta?["tensor_name_map"] as? [String: String] ?? [:],
+            residualQuant: qMeta?["residual_quantization"] as? [String: Any],
+            writer: ShardWriter(directory: output, maxBytes: 5 << 30, metadata: ["format": "mlx"])
+        )
+        ctx.summary.bytesBefore = Int(directoryWeightBytes(source))
         for url in tfqShards {
             try Task.checkCancellation()
-            try exportOneTFQ6Shard(url: url, dtype: dtype, writer: &writer, summary: &summary)
+            try exportOneTFQ6Shard(url: url, ctx: &ctx)
             Memory.clearCache()
         }
         var companions = ShardCompanions(shards: residuals.map { source.appending(component: $0) })
         for residual in residuals {
             try Task.checkCancellation()
-            try exportTFQ6ResidualShard(
-                url: source.appending(component: residual), dtype: dtype,
-                residualQuant: residualQuant, companions: &companions,
-                writer: &writer, summary: &summary
-            )
+            try exportTFQ6ResidualShard(url: source.appending(component: residual), companions: &companions, ctx: &ctx)
             companions.clearCache()
             Memory.clearCache()
         }
-        summary.shards = try writer.finish()
-        onStep?("canonical TFQ6 decode wrote \(summary.outputTensors) tensor(s) in \(summary.shards) shard(s)")
-        return summary
+        ctx.summary.shards = try ctx.writer.finish()
+        onStep?("canonical TFQ6 decode wrote \(ctx.summary.outputTensors) tensor(s) in \(ctx.summary.shards) shard(s)")
+        return ctx.summary
     }
 
-    private static func exportOneTFQ6Shard(
-        url: URL, dtype: DType, writer: inout ShardWriter, summary: inout WeightConverter.Summary
-    ) throws {
+    private static func exportOneTFQ6Shard(url: URL, ctx: inout TFQ6ExportContext) throws {
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
         let parsed = try TFQ6ParsedShard.parse(data: data, verifyChecksums: true)
+        let shardName = url.lastPathComponent
+        if shardName.hasPrefix("moe_L") || ctx.moeManifest[shardName] != nil {
+            try exportTFQ6MoEShard(parsed: parsed, shardName: shardName, ctx: &ctx)
+            return
+        }
         for idx in 0 ..< parsed.metas.count {
             let meta = parsed.metas[idx]
-            let lin = TFQ6NativeLoader.buildLinear(from: parsed, metaIndex: idx)
-            let decoded = TFQ6MetalKernels.dequantizeMatrix(lin.denseBuffers, outputDType: dtype)
+            let lin = try TFQ6NativeLoader.buildLinear(from: parsed, metaIndex: idx)
+            let decoded = TFQ6MetalKernels.dequantizeMatrix(lin.denseBuffers, outputDType: ctx.dtype)
             eval(decoded)
-            summary.tensors += 1; summary.outputTensors += 1; summary.bytesAfter += decoded.nbytes
-            let outKey = meta.name.hasSuffix(".weight") ? meta.name : "\(meta.name).weight"
-            try writer.add([outKey: decoded])
+            let fullName = ctx.tensorNameMap[meta.name] ?? meta.name
+            let outKey = fullName.hasSuffix(".weight") ? fullName : "\(fullName).weight"
+            try recordUniqueTFQ6OutputKey(outKey, seenKeys: &ctx.seenKeys)
+            ctx.summary.tensors += 1; ctx.summary.outputTensors += 1; ctx.summary.bytesAfter += decoded.nbytes
+            try ctx.writer.add([outKey: decoded])
         }
     }
 
-    private static func exportTFQ6ResidualShard(
-        url: URL, dtype: DType, residualQuant: [String: Any]?,
-        companions: inout ShardCompanions, writer: inout ShardWriter, summary: inout WeightConverter.Summary
-    ) throws {
-        let arrays = try loadArrays(url: url)
-        let overrides = residualQuant?["overrides"] as? [String: [String: Any]]
-        let defBits = (residualQuant?["bits"] as? NSNumber)?.intValue ?? 4
-        let defGroup = (residualQuant?["group_size"] as? NSNumber)?.intValue ?? 64
-        for key in arrays.keys.sorted() where !UniversalModelConverter.isTFQ6CompanionKey(key) {
-            guard let arr = arrays[key] else { continue }
-            let outArr: MLXArray
-            if key.hasSuffix(".weight"), arr.dtype == .uint32 {
-                let base = String(key.dropLast(".weight".count))
-                guard let scales = try companions.tensor("\(base).scales", in: arrays, shard: url) else {
-                    throw BasaltError.invalidRequestStructure(details: "missing scales for quantized residual \(key)")
+    private static func exportTFQ6MoEShard(parsed: TFQ6ParsedShard, shardName: String, ctx: inout TFQ6ExportContext) throws {
+        let layerNum = TFQ6NativeLoader.parseMoELayerIndex(shardName)
+        var buckets = [String: [Int: MLXArray]]()
+        for idx in 0 ..< parsed.metas.count {
+            let meta = parsed.metas[idx]
+            let lin = try TFQ6NativeLoader.buildLinear(from: parsed, metaIndex: idx)
+            let decoded = TFQ6MetalKernels.dequantizeMatrix(lin.denseBuffers, outputDType: ctx.dtype)
+            eval(decoded)
+            if let (rawProj, expertIdx) = parseRawMoETensor(meta.name) {
+                guard expertIdx >= 0, buckets[rawProj]?[expertIdx] == nil else {
+                    throw BasaltError.invalidRequestStructure(details: "TFQ6 MoE duplicate/invalid expert \(meta.name) in \(shardName)")
                 }
-                let biases = try companions.tensor("\(base).biases", in: arrays, shard: url)
-                let ovr = overrides?[base]
-                let bits = (ovr?["bits"] as? NSNumber)?.intValue ?? defBits
-                let group = (ovr?["group_size"] as? NSNumber)?.intValue ?? defGroup
-                let mode: QuantizationMode = biases == nil ? .mxfp4 : .affine
-                outArr = dequantized(arr, scales: scales, biases: biases, groupSize: group, bits: bits, mode: mode).asType(dtype)
+                buckets[rawProj, default: [:]][expertIdx] = decoded
+            } else if meta.name.hasPrefix("shared."), let layerNum {
+                let proj = String(meta.name.dropFirst("shared.".count))
+                let outKey = "model.layers.\(layerNum).mlp.shared_expert.\(proj).weight"
+                try recordUniqueTFQ6OutputKey(outKey, seenKeys: &ctx.seenKeys)
+                ctx.summary.tensors += 1; ctx.summary.outputTensors += 1; ctx.summary.bytesAfter += decoded.nbytes
+                try ctx.writer.add([outKey: decoded])
             } else {
-                outArr = arr.dtype.isFloatingPoint ? arr.asType(dtype) : arr
+                throw BasaltError.invalidRequestStructure(details: "TFQ6 MoE unrecognized tensor \(meta.name) in \(shardName)")
             }
-            eval(outArr)
-            summary.tensors += 1; summary.outputTensors += 1; summary.bytesAfter += outArr.nbytes
-            try writer.add([key: outArr])
         }
+        try writeStackedMoEBuckets(buckets, shardName: shardName, layerNum: layerNum, ctx: &ctx)
     }
 }

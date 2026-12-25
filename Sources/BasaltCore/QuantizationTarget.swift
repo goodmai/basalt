@@ -400,10 +400,13 @@ extension QuantizationTarget {
         guard parts.count == 2 else { return nil }
         let token = parts[1]
         if let aliasRate = tfqTierAliases[token] { return .tfq(rateX2: aliasRate) }
-        guard let bpw = Double(token), bpw.isFinite else { return nil }
-        let rx2 = (bpw * 2.0).rounded()
-        guard abs(bpw * 2.0 - rx2) < 1e-6, TFQ6Constants.validRatesX2.contains(Int(rx2)) else { return nil }
-        return .tfq(rateX2: Int(rx2))
+        guard let bpw = Double(token), bpw.isFinite, (0.5 ... 6.0).contains(bpw) else { return nil }
+        let scaled = bpw * 2.0
+        let rx2Double = scaled.rounded()
+        guard abs(scaled - rx2Double) < 1e-6,
+              let rx2 = Int(exactly: rx2Double),
+              TFQ6Constants.validRatesX2.contains(rx2) else { return nil }
+        return .tfq(rateX2: rx2)
     }
 
     private static let lamqTargets: [String: QuantizationTarget] = [

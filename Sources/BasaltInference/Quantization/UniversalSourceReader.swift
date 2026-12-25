@@ -208,7 +208,7 @@ package enum UniversalSourceReader {
 
     private static func sumWeightFiles(in directories: [URL]) -> Int64 {
         let fm = FileManager.default
-        let exts = [".safetensors", ".gguf", ".bslt", ".strata"]
+        let exts = [".safetensors", ".gguf", ".bslt", ".strata", ".tffp6"]
         var total: Int64 = 0
         for sub in directories {
             guard let names = try? fm.contentsOfDirectory(atPath: sub.path) else { continue }
@@ -429,7 +429,8 @@ extension UniversalSourceReader {
                   !lower.hasSuffix(".safetensors.index.json"),
                   !lower.hasSuffix(".gguf"),
                   !lower.hasSuffix(".bslt"),
-                  !lower.hasSuffix(".strata") else { continue }
+                  !lower.hasSuffix(".strata"),
+                  !lower.hasSuffix(".tffp6") else { continue }
             let file = source.appending(component: name).resolvingSymlinksInPath()
             guard (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
             try fm.copyItem(at: file, to: output.appending(component: name))

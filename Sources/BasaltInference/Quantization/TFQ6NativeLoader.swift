@@ -76,14 +76,26 @@ package enum TFQ6NativeLoader {
         var weights = [String: MLXArray]()
         for name in residuals {
             let shard = try loadArrays(url: directory.appending(component: name))
-            for (k, v) in shard { weights[k] = v }
+            for (k, v) in shard {
+                guard weights[k] == nil else {
+                    throw BasaltError.modelConfigurationInvalid(path: name, reason: "duplicate residual key \(k)")
+                }
+                weights[k] = v
+            }
         }
+        var loadedResidualKeys = Set<String>()
         if !weights.isEmpty {
             let sanitized = model.sanitize(weights: weights)
             applyResidualQuantization(on: model, weights: sanitized, directory: directory)
-            try model.update(parameters: ModuleParameters.unflattened(sanitized), verify: .none)
+            try validateResidualShapes(sanitized, on: model, path: directory.path)
+            try model.update(parameters: ModuleParameters.unflattened(sanitized), verify: [.shapeMismatch])
+            loadedResidualKeys = Set(sanitized.keys)
         }
-        try applyShards(tfqShards, to: model, directory: directory)
+        let coveredTFQPaths = try applyShards(tfqShards, to: model, directory: directory)
+        try verifyModelCompleteness(
+            model: model, coveredTFQPaths: coveredTFQPaths,
+            loadedResidualKeys: loadedResidualKeys, path: directory.path
+        )
     }
 
     private static func applyResidualQuantization(on model: Module, weights: [String: MLXArray], directory: URL) {
@@ -91,21 +103,35 @@ package enum TFQ6NativeLoader {
         guard let rq = quant?["residual_quantization"] as? [String: Any],
               let defaultBits = (rq["bits"] as? NSNumber)?.intValue,
               let defaultGroup = (rq["group_size"] as? NSNumber)?.intValue else { return }
-        let overrides = rq["overrides"] as? [String: [String: Any]] ?? [:]
+        let named = Dictionary(model.namedModules(), uniquingKeysWith: { first, _ in first })
+        let overrides = resolveResidualOverrides(rq["overrides"] as? [String: [String: Any]] ?? [:], in: named)
         MLXNN.quantize(
             model: model, groupSize: defaultGroup, bits: defaultBits,
             filter: { path, module in
-                guard weights["\(path).scales"] != nil else { return false }
-                return module is Linear || module is Embedding || module is SwitchLinear
+                !overrides.keys.contains(path) && weights["\(path).scales"] != nil && isQuantizableResidual(module)
             }
         )
-        let named = Dictionary(model.namedModules(), uniquingKeysWith: { first, _ in first })
-        for (path, spec) in overrides {
+        for resolved in overrides.keys.sorted() {
+            guard let spec = overrides[resolved], weights["\(resolved).scales"] != nil,
+                  let mod = named[resolved], isQuantizableResidual(mod) else { continue }
+            MLXNN.quantize(model: model, groupSize: spec.group, bits: spec.bits, filter: { p, _ in p == resolved })
+        }
+    }
+
+    private static func resolveResidualOverrides(
+        _ raw: [String: [String: Any]], in named: [String: Module]
+    ) -> [String: (bits: Int, group: Int)] {
+        var resolvedOverrides = [String: (bits: Int, group: Int)]()
+        for (path, spec) in raw {
             guard let b = (spec["bits"] as? NSNumber)?.intValue,
                   let g = (spec["group_size"] as? NSNumber)?.intValue,
-                  let resolved = resolveModulePath(path, in: named),
-                  named[resolved] is Embedding else { continue }
-            MLXNN.quantize(model: model, groupSize: g, bits: b, filter: { p, _ in p == resolved })
+                  let resolved = resolveModulePath(path, in: named) else { continue }
+            resolvedOverrides[resolved] = (b, g)
         }
+        return resolvedOverrides
+    }
+
+    private static func isQuantizableResidual(_ module: Module) -> Bool {
+        module is Linear || module is Embedding || module is SwitchLinear
     }
 }

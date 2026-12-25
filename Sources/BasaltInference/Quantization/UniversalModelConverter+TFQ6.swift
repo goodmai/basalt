@@ -71,9 +71,10 @@ extension UniversalModelConverter {
         try writeTFQ6Config(.init(
             sourceURL: sourceURL, outputURL: outputURL, rateX2: rateX2,
             equilibrate: equilibrate, residualHasQuant: state.residualHasQuant,
-            residualOverrides: state.residualOverrides, pleBits: state.pleBits, meanSNR: meanSNR
+            residualOverrides: state.residualOverrides, pleBits: state.pleBits, meanSNR: meanSNR,
+            moeManifest: state.moeManifest, tensorNameMap: state.tensorNameMap
         ))
-        let actualBytes = UniversalSourceReader.directoryWeightBytes(outputURL) + tfq6Bytes(in: outputURL)
+        let actualBytes = UniversalSourceReader.directoryWeightBytes(outputURL)
         return (tfqShardCount + residualShards, actualBytes > 0 ? actualBytes : state.totalBytes)
     }
 

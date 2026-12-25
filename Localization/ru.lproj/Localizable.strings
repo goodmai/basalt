@@ -270,6 +270,9 @@
 "Packs weights into lookup-only D4 lattice codes (4 cols/code, 64 cols/ladder scale) with a 256×4 int8 codebook." = "Упаковывает веса в коды решётки D4 (4 столбца на код, 64 на шаг шкалы) с таблицей 256×4 int8.";
 "HiFloat4 (3-Level Nested)" = "HiFloat4 (3-уровневое вложенное масштабирование)";
 "Packs Linear and MoE weights into 3-level nested E2M1 blocks (FP32 tensor, E8M0 g1=64, FP16 g2=16) using RTN (no calibration)." = "Упаковывает веса Linear и MoE в 3-уровневые вложенные блоки E2M1 (FP32 на тензор, E8M0 g1=64, FP16 g2=16) с квантованием RTN (без калибровки).";
+"TFQ (TFP6 Pure-ALU Trellis)" = "TFQ (решётка TFP6 без LUT, чистый ALU)";
+"TFQ Rate: %@ bpw" = "Битрейт TFQ: %@ bpw";
+"Zero-LUT pure-ALU exact int8 trellis (TFP6 v6, all 12 rates 0.5–6.0 bpw). Supports RTN and SINQ (Sinkhorn su/sv)." = "Точная решётка int8 на чистом ALU без LUT (TFP6 v6, все 12 битрейтов 0.5–6.0 bpw). Поддерживаются RTN и SINQ (Sinkhorn su/sv).";
 "Dense (BF16 / FP16)" = "Плотный (BF16 / FP16)";
 "GaugeRoPE KV Codec (Weights Unchanged)" = "KV-кодек GaugeRoPE (веса без изменений)";
 "Copies the weights unchanged and stores a calibrated KV codec for --kv-bits gaugerope (Qwen 3.5, 3.6 and 3.8)." = "Копирует веса без изменений и сохраняет откалиброванный KV-кодек для --kv-bits gaugerope (Qwen 3.5, 3.6 и 3.8).";

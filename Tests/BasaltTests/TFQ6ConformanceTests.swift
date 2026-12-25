@@ -30,10 +30,9 @@ struct TFQ6ConformanceTests {
         #expect(throws: TFQ6FormatError.self) { _ = try TFQ6RateSpec.spec(forRateX2: 13) }
     }
 
-    @Test("TFP6 wire shard encode, parse, XXH64 integrity, and fault rejection")
-    func shardWireAndFaultChecks() throws {
-        let input = TFQ6ShardTensorInput(
-            name: "layer.0.q_proj",
+    private static func makeWireTestInput(name: String) -> TFQ6ShardTensorInput {
+        TFQ6ShardTensorInput(
+            name: name,
             geometry: .init(rows: 128, cols: 128, origRows: 120, origCols: 112),
             encoding: (rateX2: 6, a8Hadamard: true, snrDB: 17.5),
             payload: .init(
@@ -43,6 +42,11 @@ struct TFQ6ConformanceTests {
                 words: [UInt32](repeating: 0xA55A_3C3C, count: 64 * 24)
             )
         )
+    }
+
+    @Test("TFP6 wire shard encode, parse, XXH64 integrity, and fault rejection")
+    func shardWireAndFaultChecks() throws {
+        let input = Self.makeWireTestInput(name: "layer.0.q_proj")
         let data = try TFQ6ParsedShard.encodeShard(tensors: [input], headerFlags: TFQ6Constants.flagA8Hadamard)
         #expect(data.count % Int(TFQ6Constants.align16K) == 0)
         let parsed = try TFQ6ParsedShard.parse(data: data, verifyChecksums: true)
@@ -55,8 +59,12 @@ struct TFQ6ConformanceTests {
         #expect(throws: TFQ6FormatError.self) { _ = try TFQ6ParsedShard.parse(data: badChecksum, verifyChecksums: true) }
         var badAlign = data; badAlign.append(0)
         #expect(throws: TFQ6FormatError.self) { _ = try TFQ6ParsedShard.parse(data: badAlign) }
-        let dup = try TFQ6ParsedShard.encodeShard(tensors: [input, input])
-        #expect(throws: TFQ6FormatError.self) { _ = try TFQ6ParsedShard.parse(data: dup) }
+        #expect(throws: TFQ6FormatError.self) { _ = try TFQ6ParsedShard.encodeShard(tensors: [input, input]) }
+        let other = Self.makeWireTestInput(name: "layer.0.k_proj")
+        var rawDup = try TFQ6ParsedShard.encodeShard(tensors: [input, other])
+        let secondNameOff = Int(TFQ6Constants.headerBytes + TFQ6Constants.metaBytes)
+        rawDup.replaceSubrange(secondNameOff ..< (secondNameOff + 56), with: rawDup[TFQ6Constants.headerBytes ..< (TFQ6Constants.headerBytes + 56)])
+        #expect(throws: TFQ6FormatError.self) { _ = try TFQ6ParsedShard.parse(data: rawDup) }
     }
 
     @Test("Official TensorFold TFP6 conformance vectors match Zig/C99 reference bit-for-bit")

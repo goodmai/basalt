@@ -19,6 +19,9 @@ struct TFQ6ConvertState {
     var snrCount = 0
     var residualHasQuant = false
     var residualOverrides = [String: [String: Any]]()
+    var moeManifest = [String: [String: [String: Any]]]()
+    var tensorNameMap = [String: String]()
+    var nextShortID = 0
 
     init(
         rateX2: Int,
@@ -55,12 +58,15 @@ struct TFQ6ConfigWriteRequest {
     let residualOverrides: [String: [String: Any]]
     let pleBits: Int
     let meanSNR: Double
+    let moeManifest: [String: [String: [String: Any]]]
+    let tensorNameMap: [String: String]
 }
 
 extension UniversalModelConverter {
     static func encodeTFQ6Linear(key: String, base: String, dense: MLXArray, state: inout TFQ6ConvertState) throws {
         if dense.ndim == 3, let layerNum = parseTFQ6LayerIndex(base) {
-            let proj = tfq6MoEProjectionShortName(base)
+            let shardName = String(format: "moe_L%02d.tffp6", layerNum)
+            let proj = try resolveUniqueMoEProjShortName(base: base, shardName: shardName, manifest: &state.moeManifest, numExperts: dense.dim(0), key: key)
             for e in 0 ..< dense.dim(0) {
                 let enc = try TFQ6EncoderMetal.encodeToHostInput(
                     name: String(format: "e%03d.%@", e, proj),
@@ -71,8 +77,16 @@ extension UniversalModelConverter {
                 state.snrCount += 1
             }
         } else if dense.ndim == 2 {
+            let tensorName: String
+            if base.utf8.count > 55 {
+                tensorName = String(format: "t%05d", state.nextShortID)
+                state.nextShortID += 1
+                state.tensorNameMap[tensorName] = base
+            } else {
+                tensorName = base
+            }
             let enc = try TFQ6EncoderMetal.encodeToHostInput(
-                name: base, weight: dense, rateX2: state.rateX2, equilibrate: state.equilibrate, polishSteps: 1
+                name: tensorName, weight: dense, rateX2: state.rateX2, equilibrate: state.equilibrate, polishSteps: 1
             )
             state.denseInputs.append(enc)
             state.snrSum += Double(enc.snrDB)
@@ -102,12 +116,6 @@ extension UniversalModelConverter {
             state.tfqShardCount += 1
         }
         return state.tfqShardCount
-    }
-
-    static func tfq6Bytes(in directory: URL) -> Int64 {
-        TFQ6NativeLoader.shardURLs(in: directory).reduce(Int64(0)) { acc, url in
-            acc + ((try? FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)[.size] as? Int64) ?? 0)
-        }
     }
 
     static func flushTFQ6DenseShard(_ inputs: [TFQ6ShardTensorInput], index: Int, into outputURL: URL) throws -> Int64 {
@@ -185,25 +193,5 @@ extension UniversalModelConverter {
         if base.hasSuffix(".up_proj") { return "up" }
         if base.hasSuffix(".down_proj") { return "down" }
         return base.split(separator: ".").last.map(String.init) ?? "w"
-    }
-
-    static func writeTFQ6Config(_ req: TFQ6ConfigWriteRequest) throws {
-        var json = (try JSONSerialization.jsonObject(with: Data(contentsOf: req.sourceURL.appending(component: "config.json"))) as? [String: Any]) ?? [:]
-        var qMeta: [String: Any] = [
-            "quant_method": "tfq6", "mode": "tfq6", "format_version": 6,
-            "rate_x2": req.rateX2, "bits": max(1, Int((Double(req.rateX2) * 0.5).rounded(.down))),
-            "bpw": Double(req.rateX2) * 0.5, "equilibrate": req.equilibrate,
-            "mean_snr_db": req.meanSNR, "spec_url": "https://github.com/ashhart/TFQ/blob/main/FORMAT_TFP6.md",
-        ]
-        if req.residualHasQuant {
-            var rq: [String: Any] = ["bits": 4, "group_size": 64, "ple_bits": req.pleBits]
-            if !req.residualOverrides.isEmpty { rq["overrides"] = req.residualOverrides }
-            qMeta["residual_quantization"] = rq
-        }
-        json["quantization"] = qMeta
-        json.removeValue(forKey: "macaq_quantization")
-        json.removeValue(forKey: "quantization_config")
-        try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys])
-            .write(to: req.outputURL.appending(component: "config.json"))
     }
 }

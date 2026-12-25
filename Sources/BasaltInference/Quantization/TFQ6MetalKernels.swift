@@ -311,6 +311,20 @@ extension TFQ6MetalKernels {
         return res.dtype == x.dtype ? res : res.asType(x.dtype)
     }
 
+    package static func canUseSharedFusedGateUp(
+        gate: TFQ6SwitchBuffers,
+        up: TFQ6SwitchBuffers
+    ) -> Bool {
+        let gp = gate.params
+        let upP = up.params
+        return !gp.hasSU && !upP.hasSU
+            && !gp.useA8 && !upP.useA8
+            && gp.rows == upP.rows && gp.cols == upP.cols
+            && gp.origRows == upP.origRows && gp.origCols == upP.origCols
+            && gp.fixedRateX2 > 0 && gp.fixedRateX2 == upP.fixedRateX2
+            && gp.hasSV == upP.hasSV
+    }
+
     package static func fusedMoE(
         x: MLXArray,
         expertInds: MLXArray,
@@ -319,7 +333,15 @@ extension TFQ6MetalKernels {
         up: TFQ6SwitchBuffers,
         down: TFQ6SwitchBuffers
     ) -> MLXArray {
-        let act = moeGateUpSiLU(x: x, expertInds: expertInds, gate: gate, up: up)
+        let act: MLXArray
+        if canUseSharedFusedGateUp(gate: gate, up: up) {
+            act = moeGateUpSiLU(x: x, expertInds: expertInds, gate: gate, up: up)
+        } else {
+            let gOut = switchLinear(x: x, expertInds: expertInds, buffers: gate)
+            let uOut = switchLinear(x: x, expertInds: expertInds, buffers: up)
+            let g32 = gOut.asType(.float32)
+            act = (g32 * sigmoid(g32)).asType(gOut.dtype) * uOut
+        }
         return moeDownSum(act: act, expertInds: expertInds, routerWeights: routerWeights, down: down)
     }
 }

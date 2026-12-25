@@ -23,16 +23,23 @@ extension TFQ6ParsedShard {
         headerFlags: UInt32 = 0
     ) throws(TFQ6FormatError) -> Data {
         guard (headerFlags & ~TFQ6Constants.validHeaderFlags) == 0 else { throw .invalidFlags(headerFlags) }
-        let buf = packShardBuffers(tensors)
+        guard let tensorCountU32 = UInt32(exactly: tensors.count) else {
+            throw .overlapOrOverflow(section: "header.numTensors")
+        }
+        let buf = try packShardBuffers(tensors)
         let offMeta = UInt64(TFQ6Constants.headerBytes)
-        let offScales = TFQ6Constants.alignUp16K(offMeta + UInt64(tensors.count * TFQ6Constants.metaBytes))
-        let offSuSv = TFQ6Constants.alignUp16K(offScales + UInt64(buf.scales.count * 2))
-        let (bmetaOffs, offWeights) = computeBlockMetaLayout(
-            buf.bmetaBlobs, start: TFQ6Constants.alignUp8(offSuSv + UInt64(buf.suSv.count * 2)))
-        let totalSize = TFQ6Constants.alignUp16K(offWeights + UInt64(buf.words.count * 4))
+        let metaBytes = try checkedMulU64(UInt64(tensors.count), UInt64(TFQ6Constants.metaBytes), section: "meta")
+        let offScales = TFQ6Constants.alignUp16K(try checkedAddU64(offMeta, metaBytes, section: "offScales"))
+        let scaleBytes = try checkedMulU64(UInt64(buf.scales.count), 2, section: "scales")
+        let offSuSv = TFQ6Constants.alignUp16K(try checkedAddU64(offScales, scaleBytes, section: "offSuSv"))
+        let suSvBytes = try checkedMulU64(UInt64(buf.suSv.count), 2, section: "suSv")
+        let bmetaStart = TFQ6Constants.alignUp8(try checkedAddU64(offSuSv, suSvBytes, section: "bmetaStart"))
+        let (bmetaOffs, offWeights) = try computeBlockMetaLayout(buf.bmetaBlobs, start: bmetaStart)
+        let wordBytes = try checkedMulU64(UInt64(buf.words.count), 4, section: "weights")
+        let totalSize = TFQ6Constants.alignUp16K(try checkedAddU64(offWeights, wordBytes, section: "totalSize"))
         var out = Data(capacity: Int(totalSize))
         out.append(TFQ6ShardHeader(
-            numTensors: UInt32(tensors.count), flags: headerFlags,
+            numTensors: tensorCountU32, flags: headerFlags,
             offsets: .init(meta: offMeta, scales: offScales, suSv: offSuSv, weights: offWeights),
             counts: .init(scaleHalfs: UInt64(buf.scales.count), weightWords: UInt64(buf.words.count))
         ).encode())
@@ -50,18 +57,30 @@ extension TFQ6ParsedShard {
         return out
     }
 
-    private static func packShardBuffers(_ tensors: [TFQ6ShardTensorInput]) -> ShardBuffers {
+    private static func packShardBuffers(_ tensors: [TFQ6ShardTensorInput]) throws(TFQ6FormatError) -> ShardBuffers {
         var buf = ShardBuffers()
-        for t in tensors {
-            let scOff = UInt32(buf.scales.count); buf.scales.append(contentsOf: t.scales)
-            let suOff = t.su.map { let o = UInt32(buf.suSv.count); buf.suSv.append(contentsOf: $0); return o } ?? TFQ6Constants.noVec
-            let svOff = t.sv.map { let o = UInt32(buf.suSv.count); buf.suSv.append(contentsOf: $0); return o } ?? TFQ6Constants.noVec
-            let wordOff = UInt64(buf.words.count); buf.words.append(contentsOf: t.words)
+        var seenNames = Set<String>()
+        for (idx, t) in tensors.enumerated() {
+            try validateEncodeInput(t, index: idx, seenNames: &seenNames)
+            guard let scOff = UInt32(exactly: buf.scales.count),
+                  buf.scales.count + t.scales.count <= Int(UInt32.max) else {
+                throw .overlapOrOverflow(section: "\(t.name).scales")
+            }
+            buf.scales.append(contentsOf: t.scales)
+            let suOff = try appendSuSv(t.su, into: &buf.suSv, section: "\(t.name).su")
+            let svOff = try appendSuSv(t.sv, into: &buf.suSv, section: "\(t.name).sv")
+            let wordOff = UInt64(buf.words.count)
+            buf.words.append(contentsOf: t.words)
             var rbIdx: Int?
             if let rbRates = t.rowBlockRates {
-                let nbc = t.cols / 128
-                var offs: [UInt64] = [0]; var cur: UInt64 = 0
-                for r in rbRates { cur &+= UInt64(nbc) * 256 * UInt64(r); offs.append(cur) }
+                let nbc = UInt64(t.cols / 128)
+                var offs: [UInt64] = [0]
+                var cur: UInt64 = 0
+                for r in rbRates {
+                    let delta = try checkedMulU64(try checkedMulU64(nbc, 256, section: "\(t.name).rb"), UInt64(r), section: "\(t.name).rb")
+                    cur = try checkedAddU64(cur, delta, section: "\(t.name).rb")
+                    offs.append(cur)
+                }
                 rbIdx = buf.bmetaBlobs.count
                 buf.bmetaBlobs.append(TFQ6RowBlockMeta(rates: rbRates, wordOffs: offs).encode())
             }
@@ -70,10 +89,23 @@ extension TFQ6ParsedShard {
         return buf
     }
 
-    private static func computeBlockMetaLayout(_ blobs: [Data], start: UInt64) -> ([UInt64], UInt64) {
+    private static func appendSuSv(_ vec: [UInt16]?, into pool: inout [UInt16], section: String) throws(TFQ6FormatError) -> UInt32 {
+        guard let vec else { return TFQ6Constants.noVec }
+        guard let off = UInt32(exactly: pool.count), off < TFQ6Constants.noVec,
+              let end = UInt32(exactly: pool.count + vec.count), end < TFQ6Constants.noVec else {
+            throw .overlapOrOverflow(section: section)
+        }
+        pool.append(contentsOf: vec)
+        return off
+    }
+
+    private static func computeBlockMetaLayout(_ blobs: [Data], start: UInt64) throws(TFQ6FormatError) -> ([UInt64], UInt64) {
         var cursor = start
         var offs = [UInt64]()
-        for blob in blobs { offs.append(cursor); cursor = TFQ6Constants.alignUp8(cursor + UInt64(blob.count)) }
+        for blob in blobs {
+            offs.append(cursor)
+            cursor = TFQ6Constants.alignUp8(try checkedAddU64(cursor, UInt64(blob.count), section: "block_meta"))
+        }
         return (offs, TFQ6Constants.alignUp16K(cursor))
     }
 

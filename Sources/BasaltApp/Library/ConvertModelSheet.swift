@@ -165,10 +165,10 @@ extension ConvertModelSheet {
             strataSKParameters(draft)
         case .tfq:
             VStack(alignment: .leading, spacing: 4) {
-                Text("TFQ Rate: \(String(format: "%.1f", draft.tfqBPW)) bpw")
+                Text(String(format: NSLocalizedString("TFQ Rate: %@ bpw", comment: ""), String(format: "%.1f", draft.tfqBPW)))
                     .font(.caption)
                 Slider(value: binding(draft, \.tfqBPW, refreshOutput: true), in: 0.5 ... 6.0, step: 0.5)
-                Text("Zero-LUT pure-ALU exact int8 trellis (TFP6 v6, all 12 rates 0.5–6.0 bpw). Supports RTN and SINQ (Sinkhorn su/sv).")
+                Text(NSLocalizedString("Zero-LUT pure-ALU exact int8 trellis (TFP6 v6, all 12 rates 0.5–6.0 bpw). Supports RTN and SINQ (Sinkhorn su/sv).", comment: ""))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 recipePicker(draft)
