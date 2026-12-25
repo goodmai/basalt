@@ -13,6 +13,7 @@ struct SINQStreamInputs {
 extension WeightConverter {
     @discardableResult
     package func runWithSINQ(source: URL, output: URL, calibrationText: String? = nil) async throws -> Summary {
+        if recipe.isPTQRecipe { return try runWithPTQRecipe(source: source, output: output, recipe: recipe) }
         guard recipe == .asinq || recipe == .moeRW else { return try run(source: source, output: output) }
         guard precision != .nvfp4 else { throw Failure.refused("nvfp4 takes the rtn recipe; \(recipe.rawValue) has no nvfp4 normalizer yet (#677)") }
         try Self.checkOutput(output, source: source)

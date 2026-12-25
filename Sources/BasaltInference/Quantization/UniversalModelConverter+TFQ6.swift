@@ -14,6 +14,15 @@ extension UniversalModelConverter {
             }
             return
         }
+        if case .ggufKQuant = request.target {
+            guard request.containerFormat == .safetensors else {
+                throw BasaltError.invalidRequestStructure(details: "convert: gguf k-quant target writes model.gguf directly and only accepts the default container selector (not bslt/strata)")
+            }
+            guard !request.macaqRefine else {
+                throw BasaltError.invalidRequestStructure(details: "convert: macaq refinement is not supported for gguf k-quant target")
+            }
+            return
+        }
         guard request.target == .hiFloat4 else { return }
         guard request.containerFormat == .safetensors else {
             throw BasaltError.invalidRequestStructure(details: "convert: hifloat4 target requires safetensors output format")

@@ -101,6 +101,9 @@ public enum KIVI2BitKVCodec {
         guard !overflow, data.count == expected else {
             throw .modelConfigurationInvalid(path: "kivi", reason: "KIVI element count \(data.count) does not match \(seqLen)x\(headDim)")
         }
+        guard data.allSatisfy({ $0.isFinite }) else {
+            throw .modelConfigurationInvalid(path: "kivi", reason: "KIVI input contains non-finite values")
+        }
         let qTokens = max(0, seqLen - config.residualWindowSize)
         let (outer, inner) = perChannel ? (headDim, qTokens) : (qTokens, headDim)
         let hasQuant = qTokens > 0 && headDim > 0
@@ -111,7 +114,7 @@ public enum KIVI2BitKVCodec {
             var lane = [Float](repeating: 0, count: inner)
             for o in 0 ..< outer {
                 for i in 0 ..< inner { lane[i] = data[perChannel ? (i * headDim + o) : (o * headDim + i)] }
-                let q = quantizeLane(lane, precision: config.precision)
+                let q = try quantizeLane(lane, precision: config.precision)
                 (mins[o], scales[o]) = (q.minVal, q.scale)
                 for i in 0 ..< inner { codes[o * inner + i] = q.codes[i] }
             }
@@ -138,7 +141,7 @@ public enum KIVI2BitKVCodec {
         return out
     }
 
-    private static func quantizeLane(_ values: [Float], precision: KIVIScalePrecision) -> (codes: [UInt8], minVal: Float, scale: Float) {
+    private static func quantizeLane(_ values: [Float], precision: KIVIScalePrecision) throws(BasaltError) -> (codes: [UInt8], minVal: Float, scale: Float) {
         var (lo, hi) = (values[0], values[0])
         for v in values {
             if v < lo { lo = v }
@@ -147,9 +150,18 @@ public enum KIVI2BitKVCodec {
         let minMeta = precision == .fp16 ? Float(Float16(lo)) : lo
         let rawScale = (hi - lo) / 3.0
         let scaleMeta = precision == .fp16 ? Float(Float16(rawScale)) : rawScale
+        guard minMeta.isFinite && scaleMeta.isFinite else {
+            throw .modelConfigurationInvalid(path: "kivi", reason: "KIVI metadata overflowed \(precision.rawValue)")
+        }
         var codes = [UInt8](repeating: 0, count: values.count)
-        guard scaleMeta > 0, scaleMeta.isFinite else { return (codes, minMeta, 0) }
-        for idx in 0 ..< values.count { codes[idx] = UInt8(min(max(((values[idx] - minMeta) / scaleMeta).rounded(), 0), 3)) }
+        guard scaleMeta > 0 else { return (codes, minMeta, 0) }
+        for idx in 0 ..< values.count {
+            let q = ((values[idx] - minMeta) / scaleMeta).rounded()
+            guard q.isFinite else {
+                throw .modelConfigurationInvalid(path: "kivi", reason: "KIVI quantization produced non-finite code")
+            }
+            codes[idx] = UInt8(min(max(q, 0), 3))
+        }
         return (codes, minMeta, scaleMeta)
     }
 }

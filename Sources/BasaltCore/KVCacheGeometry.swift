@@ -20,6 +20,8 @@ public struct KVPrecision: Sendable, Hashable, CustomStringConvertible {
     public private(set) var isGaugeRoPE = false
     public private(set) var isK2V1 = false
     public private(set) var spillsToDisk = false
+    public internal(set) var isKIVI2 = false
+    public internal(set) var fp8Format: FP8Format?
 
     public static let q8 = KVPrecision(bits: 8)
     public static let q4 = KVPrecision(bits: 4)
@@ -50,7 +52,7 @@ public struct KVPrecision: Sendable, Hashable, CustomStringConvertible {
     public static let gaugeRoPEBudgetVsK8v4 = 0.6
     public static let supportedBits = [2, 3, 4, 5, 6, 8]
     public static let supportedCentroidClusters = [4, 8, 16]
-    static let named = [k8v4, k8v4h, turbo3, turbo4, turbo8v4, polar4, kvarn, kvarnQJL, gaugeRoPE, k2v1, k2v1Disk]
+    static let named = [k8v4, k8v4h, turbo3, turbo4, turbo8v4, polar4, kvarn, kvarnQJL, gaugeRoPE, k2v1, k2v1Disk, kivi2, fp8E4M3, fp8E5M2]
 
     public init(keyBits: Int, valueBits: Int, rotatesValues: Bool = false, turbo: Bool = false, polarRotated: Int? = nil) {
         self.keyBits = keyBits
@@ -79,7 +81,7 @@ public struct KVPrecision: Sendable, Hashable, CustomStringConvertible {
 
     public var isUniform: Bool { keyBits == valueBits }
     public var isPolar: Bool { polarRotated != nil }
-    public var isUniformAffine: Bool { isUniform && !turbo && !isPolar && !isKVarN && !isGaugeRoPE && !isK2V1 && !rotatesValues && centroidClusters == nil }
+    public var isUniformAffine: Bool { isUniform && !turbo && !isPolar && !isKVarN && !isGaugeRoPE && !isK2V1 && !isKIVI2 && fp8Format == nil && !rotatesValues && centroidClusters == nil }
 
     public func resolvingPolar(rotated: Int) -> KVPrecision {
         var copy = KVPrecision(
@@ -91,6 +93,8 @@ public struct KVPrecision: Sendable, Hashable, CustomStringConvertible {
         copy.isGaugeRoPE = isGaugeRoPE
         copy.isK2V1 = isK2V1
         copy.spillsToDisk = spillsToDisk
+        copy.isKIVI2 = isKIVI2
+        copy.fp8Format = fp8Format
         return copy
     }
 
@@ -116,6 +120,7 @@ public struct KVPrecision: Sendable, Hashable, CustomStringConvertible {
         if zones, !kvBitsSet {
             return "--kv-zones needs --kv-bits (one of \(accepted), or auto on serve and models check): it says which tokens stay fp16 in a quantized cache"
         }
+        if let conflict = wave26FlagConflict(fixed: fixed, zones: zones) { return conflict }
         if let fixed, fixed.turbo, zones {
             return "--kv-bits \(fixed) replaces each full-attention cache with the TurboQuant cache, so it does not combine with --kv-zones; use \(k8v4) with --kv-zones, or \(fixed) alone"
         }
@@ -146,6 +151,7 @@ public struct KVPrecision: Sendable, Hashable, CustomStringConvertible {
 
     public var description: String {
         let suffix = centroidClusters.map { "+rq\($0)" } ?? ""
+        if let desc = wave26Description { return desc + suffix }
         if isKVarN { return (useQJL ? "kvarn-qjl" : "kvarn") + suffix }
         if isGaugeRoPE { return "gaugerope" }
         if isK2V1 { return (spillsToDisk ? "k2v1_disk" : "k2v1") + suffix }
@@ -188,6 +194,7 @@ public struct KVCacheGeometry: Sendable, Equatable {
         guard let precision else { return elementsPerToken * Self.activationBytes }
         if precision.isGaugeRoPE { return KVPrecision.gaugeRoPEBudgetVsK8v4 * bytesPerToken(.k8v4) }
         if precision.isK2V1 { return k2v1BytesPerToken(spillsToDisk: precision.spillsToDisk) }
+        if let wave26Bytes = wave26BytesPerToken(precision) { return wave26Bytes }
         let valueElements = elementsPerToken - keyElementsPerToken
         return keyElementsPerToken * Self.bytesPerElement(kvBits: precision.keyBits, groupSize: quantizedGroupSize)
             + valueElements * Self.bytesPerElement(kvBits: precision.valueBits, groupSize: quantizedGroupSize)

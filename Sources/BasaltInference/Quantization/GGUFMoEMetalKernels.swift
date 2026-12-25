@@ -10,6 +10,61 @@ package enum GGUFMoEMetalKernels {
     private static let prefillSG = 2
     private static let prefillRowsPerSG = 4
 
+    package static func supportsSwitchLinear(type: GGMLType) -> Bool {
+        GGUFMoEKernelSpec.spec(for: type) != nil
+    }
+
+    package static func supportsPrefillGEMM(type: GGMLType, rows: Int) -> Bool {
+        rows > GGUFKernels.matvecRows.upperBound && GGUFMoEKernelSpec.spec(for: type) != nil
+    }
+
+    package static func dispatchSwitchLinear(
+        x: MLXArray,
+        indices: MLXArray,
+        weights: MLXArray,
+        spec: GSQRCOSwitchSpec,
+        bias: MLXArray?
+    ) -> MLXArray? {
+        guard let mode = switchShapeMode(x: x, indices: indices),
+              let raw = switchLinear(x: x, expertInds: indices, weights: weights, type: spec.type)
+        else { return nil }
+        let out = mode == .expandedAxisMinusTwo ? expandedDimensions(raw, axis: -2) : raw
+        guard let bias, out.size > 0, bias.ndim == 2, bias.dim(0) == spec.numExperts else {
+            return out
+        }
+        let idx64 = indices.asType(.int64)
+        let valid = (idx64 .>= Int64(0)) .&& (idx64 .< Int64(spec.numExperts))
+        let safeIdx = which(valid, idx64, Int64(0)).asType(.int32)
+        let gathered = mode == .expandedAxisMinusTwo ? expandedDimensions(bias[safeIdx], axis: -2) : bias[safeIdx]
+        let maskShape = mode == .expandedAxisMinusTwo ? Array(indices.shape) + [1, 1] : Array(indices.shape) + [1]
+        let masked = which(valid.reshaped(maskShape), gathered, MLXArray.zeros(gathered.shape, dtype: gathered.dtype))
+        return out + masked.asType(out.dtype)
+    }
+
+    private enum SwitchShapeMode {
+        case flat
+        case expandedAxisMinusTwo
+    }
+
+    private static func switchShapeMode(x: MLXArray, indices: MLXArray) -> SwitchShapeMode? {
+        guard indices.ndim >= 1 else { return nil }
+        if x.ndim == indices.ndim && Array(x.shape.dropLast()) == Array(indices.shape.dropLast()) {
+            return .flat
+        }
+        if x.ndim == indices.ndim + 1 && Array(x.shape.dropLast()) == indices.shape {
+            return .flat
+        }
+        if x.ndim == indices.ndim + 2 && x.dim(-2) == 1 {
+            if x.dim(-3) == 1 && Array(x.shape.dropLast(3)) == Array(indices.shape.dropLast()) {
+                return .expandedAxisMinusTwo
+            }
+            if Array(x.shape.dropLast(2)) == indices.shape {
+                return .expandedAxisMinusTwo
+            }
+        }
+        return nil
+    }
+
     package static func switchLinear(
         x: MLXArray,
         expertInds: MLXArray,

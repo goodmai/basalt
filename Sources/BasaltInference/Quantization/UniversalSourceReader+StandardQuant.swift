@@ -103,11 +103,15 @@ extension UniversalSourceReader {
     }
 
     package static func exportExternalHFQuantDense(
+        format: String = "",
         from source: URL,
         to output: URL,
         dtype: DType = .bfloat16,
         onStep: (@Sendable (String) -> Void)? = nil
     ) throws -> WeightConverter.Summary {
-        try HFExternalQuantImporter.exportCanonicalDense(from: source, to: output, dtype: dtype, onStep: onStep)
+        if isExtendedQuantFormat(format) {
+            return try HFExternalQuantImporter.exportExtendedCanonicalDense(from: source, to: output, dtype: dtype, onStep: onStep)
+        }
+        return try HFExternalQuantImporter.exportCanonicalDense(from: source, to: output, dtype: dtype, onStep: onStep)
     }
 }

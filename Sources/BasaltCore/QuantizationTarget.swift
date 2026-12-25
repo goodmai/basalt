@@ -85,6 +85,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
     case qtipBudget(bpw: Double)
     case gsqRCO(bpw: Double)
     case ggufQ2_0
+    case ggufKQuant(GGUFKQuantPreset)
     case d4s4
     case gaugeRoPE
     case tucker3dGaugeRoPE(latentHeads: Int, ropeRank: Int?, valueRank: Int?)
@@ -119,6 +120,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
         case .qtipBudget(let bpw): String(format: "qtip-budget:%.2f", bpw)
         case .gsqRCO(let bpw): String(format: "gsq-rco:%.2f", bpw)
         case .ggufQ2_0: "q2_0"
+        case .ggufKQuant(let preset): preset.specString
         case .d4s4: "d4s4"
         case .gaugeRoPE: "gaugerope"
         case .tucker3dGaugeRoPE(let rH, let rr, let rv):
@@ -160,6 +162,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
         case .qtipBudget(let bpw): String(format: "QTIP-%.2fbpw", bpw)
         case .gsqRCO(let bpw): String(format: "GSQ-%.2fbpw", bpw)
         case .ggufQ2_0: "Q2_0"
+        case .ggufKQuant(let preset): preset.suggestedTag
         case .d4s4: "D4S4"
         case .gaugeRoPE: "GaugeRoPE"
         case .tucker3dGaugeRoPE(let rH, _, _): "Tucker3D-GaugeRoPE-rH\(rH)"
@@ -192,7 +195,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
 
     public var supportsPVTune: Bool {
         switch self {
-        case .denseBF16, .denseFP16, .macaqLearnedLevels, .macaqVectorCodebook, .gsqRCO, .ggufQ2_0, .d4s4, .gaugeRoPE, .tucker3dGaugeRoPE, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK, .hiFloat4, .tfq, .fp8, .mxfp8, .mxfp6: false
+        case .denseBF16, .denseFP16, .macaqLearnedLevels, .macaqVectorCodebook, .gsqRCO, .ggufQ2_0, .ggufKQuant, .d4s4, .gaugeRoPE, .tucker3dGaugeRoPE, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK, .hiFloat4, .tfq, .fp8, .mxfp8, .mxfp6: false
         default: true
         }
     }
@@ -201,7 +204,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
         switch self {
         case .affine, .mixed, .mxfp4, .nvfp4, .nf4, .macaqAffine, .macaqLearnedLevels, .macaqMXFP4, .macaqMoEBudget:
             true
-        case .denseBF16, .denseFP16, .macaqVectorCodebook, .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .d4s4, .gaugeRoPE, .tucker3dGaugeRoPE, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK, .hiFloat4, .tfq, .fp8, .mxfp8, .mxfp6:
+        case .denseBF16, .denseFP16, .macaqVectorCodebook, .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .ggufKQuant, .d4s4, .gaugeRoPE, .tucker3dGaugeRoPE, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK, .hiFloat4, .tfq, .fp8, .mxfp8, .mxfp6:
             false
         }
     }
@@ -219,6 +222,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
         case .macaqVectorCodebook(_, let g): 4.0 + 16.0 / Double(g) + 0.08
         case .macaqMXFP4: 4.27
         case .ggufQ2_0: 2.25
+        case .ggufKQuant(let preset): preset.effectiveBitsPerWeight
         case .d4s4: 2.125
         case .flatQuant(let b, let g): Double(b) + 32.0 / Double(g) + 0.02
         case .lirQuant(let b, let g, _): Double(b) + 32.0 / Double(g) + 0.03
@@ -242,6 +246,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
             "macaq:affine:2:64", "macaq:affine:3:64", "macaq:affine:4:64", "macaq-lv:4:64", "macaq-vq:65536:64", "macaq:mxfp4", "macaq:moe:2.8",
             "flatquant:3:64", "flatquant:4:64", "lirquant:3:64:128", "lirquant:4:64:128",
             "qtip:2.0", "qtip:2.5", "qtip:3.0", "qtip-budget:2.75", "gsq-rco:3.0", "strata-sk:3.0", "hifloat4", "q2_0", "d4s4",
+            "gguf:q8_0", "gguf:q4_k_m", "gguf:q5_k_m", "gguf:q6_k", "gguf:iq4_xs",
             "tfq:0.5", "tfq:1.0", "tfq:1.5", "tfq:2.0", "tfq:2.5", "tfq:3.0",
             "tfq:3.5", "tfq:4.0", "tfq:4.5", "tfq:5.0", "tfq:5.5", "tfq:6.0",
             "fp8:e4m3:channel", "fp8:e4m3:tensor", "fp8:e5m2:channel", "fp8:e5m2:tensor", "mxfp8", "mxfp6:e3m2", "mxfp6:e2m3",
@@ -269,7 +274,8 @@ extension QuantizationTarget {
             ?? parseCalibrated(head: head, parts: parts)
             ?? parseLAMQ(head: head, parts: parts)
             ?? parseStrataSK(head: head, parts: parts)
-            ?? parseTFQ(head: head, parts: parts) {
+            ?? parseTFQ(head: head, parts: parts)
+            ?? parseGGUFKQuant(head: head, parts: parts) {
             return parsed
         }
         throw .invalidRequestStructure(details: "convert: unsupported target '\(raw)'")

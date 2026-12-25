@@ -17,6 +17,7 @@ public enum ConversionTargetFamily: String, Sendable, CaseIterable, Identifiable
     case gsqRCO
     case strataSK
     case ggufQ2_0
+    case ggufKQuant
     case d4s4
     case hiFloat4
     case tfq
@@ -51,6 +52,7 @@ public enum ConversionTargetFamily: String, Sendable, CaseIterable, Identifiable
         case .gsqRCO: "GSQ-RCO Mixed"
         case .strataSK: "Strata S_K (Mixed-Rate + FWHT-128)"
         case .ggufQ2_0: "GGUF Q2_0 (64-Block 2-Bit)"
+        case .ggufKQuant: "GGUF K-Quant (pure-Swift)"
         case .d4s4: "D4S4 Lattice (2.1 bpw)"
         case .hiFloat4: "HiFloat4 (3-Level Nested)"
         case .tfq: "TFQ (TFP6 Pure-ALU Trellis)"
@@ -86,6 +88,7 @@ public struct ConversionDraft: Sendable, Equatable {
     public var tfqBPW: Double = 3.0
     public var fp8Granularity: FP8ScaleGranularity = .perChannel
     public var denseFP16: Bool = false
+    public var ggufKQuantPreset: GGUFKQuantPreset = .q4_k_m
     public var tuckerLatentHeads: Int = 2
     public var recipe: String = "sinq"
     public var loftqRank: Int = 16
@@ -167,6 +170,8 @@ public struct ConversionDraft: Sendable, Equatable {
             .strataSK(bpw: strataBPW)
         case .ggufQ2_0:
             .ggufQ2_0
+        case .ggufKQuant:
+            .ggufKQuant(ggufKQuantPreset)
         case .d4s4:
             .d4s4
         case .hiFloat4: .hiFloat4
@@ -202,13 +207,13 @@ public struct ConversionDraft: Sendable, Equatable {
         case .lamqLloydMax: [4, 5, 6, 8]
         case .lamqNested4: [4]
         case .affine: [2, 3, 4, 5, 6, 8]
-        case .macaqMoE, .mxfp4, .nvfp4, .nf4, .qtip, .qtipBudget, .gsqRCO, .strataSK, .ggufQ2_0, .d4s4, .hiFloat4, .tfq, .fp8E4M3, .fp8E5M2, .mxfp8, .mxfp6E3M2, .mxfp6E2M3, .dense, .gaugeRoPE, .tucker3dGaugeRoPE: [bits]
+        case .macaqMoE, .mxfp4, .nvfp4, .nf4, .qtip, .qtipBudget, .gsqRCO, .strataSK, .ggufQ2_0, .ggufKQuant, .d4s4, .hiFloat4, .tfq, .fp8E4M3, .fp8E5M2, .mxfp8, .mxfp6E3M2, .mxfp6E2M3, .dense, .gaugeRoPE, .tucker3dGaugeRoPE: [bits]
         }
     }
 
     public var supportedRecipes: [QuantizationRecipe] {
         let target = resolvedTarget
-        return [.sinq, .asinq, .moeRW, .rtn, .loftq, .qpissa, .irQLoRA].filter { $0.supports(target: target) }
+        return [.sinq, .asinq, .moeRW, .rtn, .loftq, .qpissa, .irQLoRA, .autoRound, .omniQuant, .spinQuant].filter { $0.supports(target: target) }
     }
 
     public func clampingBits() -> ConversionDraft {
@@ -224,7 +229,7 @@ public struct ConversionDraft: Sendable, Equatable {
         if !next.resolvedTarget.supportsZeroDequant && next.adapterMergeMode == .zeroDequant {
             next.adapterMergeMode = .auto
         }
-        if [.hiFloat4, .tfq, .fp8E4M3, .fp8E5M2, .mxfp8, .mxfp6E3M2, .mxfp6E2M3].contains(next.family) {
+        if [.hiFloat4, .tfq, .fp8E4M3, .fp8E5M2, .mxfp8, .mxfp6E3M2, .mxfp6E2M3, .ggufKQuant].contains(next.family) {
             next.containerFormat = .safetensors
         }
         return next
@@ -266,7 +271,7 @@ public struct ConversionDraft: Sendable, Equatable {
         applyQATFields(to: &req, target: target)
         applyLAMQFields(to: &req)
         req.auditSuitePath = runPostQuantAudit ? "default" : nil
-        req.containerFormat = [.hiFloat4, .tfq, .fp8E4M3, .fp8E5M2, .mxfp8, .mxfp6E3M2, .mxfp6E2M3].contains(family) ? .safetensors : containerFormat
+        req.containerFormat = [.hiFloat4, .tfq, .fp8E4M3, .fp8E5M2, .mxfp8, .mxfp6E3M2, .mxfp6E2M3, .ggufKQuant].contains(family) ? .safetensors : containerFormat
         return req
     }
 }

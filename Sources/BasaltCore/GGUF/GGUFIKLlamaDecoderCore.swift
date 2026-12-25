@@ -89,7 +89,7 @@ public enum GGUFIKLlamaDecoderCore {
                 let packed = Int(raw[srcBase + gp])
                 for group in 0 ..< 4 {
                     let code = (packed >> (6 - 2 * group)) & 3
-                    let ternary: Float = code == 1 ? 1 : (code == 2 ? -1 : 0)
+                    let ternary: Float = code == 0 ? -1 : (code == 2 ? 1 : 0)
                     values[dstBase + group * 32 + gp] = ternary * scale
                 }
             }

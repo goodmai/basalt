@@ -180,15 +180,28 @@ extension GGUFKQuantAndIKTests {
         #expect(result.blockSums == (0 ..< 16).map { Int16($0 - 4) })
     }
 
-    @Test("I2_S decodes interleaved ternary 128-block with trailing float32 scale")
+    @Test("I2_S decodes Microsoft BitNet ternary 128-block (0=-1, 1=0, 2=+1) with trailing float32 scale")
     func decodeI2_SReference() throws {
         var raw = [UInt8](repeating: 0, count: GGUFIKLlamaDecoderCore.i2_STensorBytes(elementCount: 128))
-        raw[0] = (1 << 6) | (2 << 4) | (0 << 2) | 3
-        raw[5] = (2 << 6) | (1 << 4) | (1 << 2) | 2
+        raw[0] = (0 << 6) | (1 << 4) | (2 << 2) | 3
+        raw[5] = (2 << 6) | (1 << 4) | (1 << 2) | 0
         Self.writeU32LE(Float(1.5).bitPattern, into: &raw, at: 32)
         let values = try GGUFIKLlamaDecoderCore.decodeI2_S(raw.span.bytes, count: 128)
-        #expect(values[0] == 1.5 && values[32] == -1.5 && values[64] == 0.0 && values[96] == 0.0)
-        #expect(values[5] == -1.5 && values[37] == 1.5 && values[69] == 1.5 && values[101] == -1.5)
+        #expect(values[0] == -1.5 && values[32] == 0.0 && values[64] == 1.5 && values[96] == 0.0)
+        #expect(values[5] == 1.5 && values[37] == 0.0 && values[69] == 0.0 && values[101] == -1.5)
+
+        var allZeros = [UInt8](repeating: 0x55, count: 36)
+        Self.writeU32LE(Float(2.0).bitPattern, into: &allZeros, at: 32)
+        let zeroDecoded = try GGUFIKLlamaDecoderCore.decodeI2_S(allZeros.span.bytes, count: 128)
+        #expect(zeroDecoded.allSatisfy { $0 == 0.0 })
+
+        var allNeg = [UInt8](repeating: 0x00, count: 36)
+        Self.writeU32LE(Float(2.0).bitPattern, into: &allNeg, at: 32)
+        #expect(try GGUFIKLlamaDecoderCore.decodeI2_S(allNeg.span.bytes, count: 128).allSatisfy { $0 == -2.0 })
+
+        var allPos = [UInt8](repeating: 0xAA, count: 36)
+        Self.writeU32LE(Float(2.0).bitPattern, into: &allPos, at: 32)
+        #expect(try GGUFIKLlamaDecoderCore.decodeI2_S(allPos.span.bytes, count: 128).allSatisfy { $0 == 2.0 })
     }
 
     @Test("IQ1_BN (16B/64) decodes exact base-3 ternary digits and trailing float16 scale")

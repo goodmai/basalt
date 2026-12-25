@@ -1481,3 +1481,6 @@
 "convert.fp8.granularity" = "Гранулярность шкалы FP8";
 "convert.fp8.granularity.channel" = "По каналам";
 "convert.fp8.granularity.tensor" = "На тензор";
+"GGUF K-Quant (pure-Swift)" = "GGUF K-Quant (чистый Swift)";
+"GGUF K-Quant Preset" = "Профиль GGUF K-Quant";
+"Packs 2D linear weights into a pure-Swift GGUF v3 model.gguf (Q8_0, Q4_K_M, Q5_K_M, Q6_K, or IQ4_XS)." = "Упаковывает 2D линейные веса в файл GGUF v3 model.gguf на чистом Swift (Q8_0, Q4_K_M, Q5_K_M, Q6_K или IQ4_XS).";

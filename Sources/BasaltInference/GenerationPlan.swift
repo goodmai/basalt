@@ -200,7 +200,7 @@ struct GenerationPlan: Equatable, Sendable {
         let zones = zones(settings)
         let mask = capabilities.allows(.kvHeadSplit) ? settings.kvHeadMask : nil
         guard zones == nil else { return GenerationPlan(kvZones: zones, kvHeadMask: mask, kvPrecision: precision) }
-        if let precision, precision.isKVarN || precision.isGaugeRoPE { return GenerationPlan(kvPrecision: precision) }
+        if let precision, precision.isKVarN || precision.isGaugeRoPE || precision.isKIVI2 || precision.isFP8 { return GenerationPlan(kvPrecision: precision) }
         guard precision == nil else {
             return GenerationPlan(kEqVRow: settings.kEqVRow.flatMap { precision?.isUniformAffine == true && $0.quantizedGroupSize != nil ? $0 : nil })
         }

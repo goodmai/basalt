@@ -51,6 +51,14 @@ extension UniversalSourceReader {
             summary.bytesAfter += arr.nbytes
             try writer.add([tensor.name: arr])
         }
+        for tensor in gguf.ikLlamaTensors {
+            let shape = tensor.dims.count == 1 ? [tensor.count] : Array(tensor.dims.reversed())
+            let arr = MLXArray(try gguf.ikLlamaFloats(tensor), shape).asType(dtype)
+            summary.tensors += 1
+            summary.outputTensors += 1
+            summary.bytesAfter += arr.nbytes
+            try writer.add([tensor.name: arr])
+        }
         summary.shards = try writer.finish()
         onStep?("canonical comfyui-gguf:\(ditSummary.family.rawValue) decode wrote \(summary.outputTensors) tensor(s) in \(summary.shards) shard(s)")
         return summary

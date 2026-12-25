@@ -70,6 +70,24 @@ enum GGUFKernels {
         }
     }
 
+    static func linear(_ x: MLXArray, _ packed: MLXArray, type: GGMLType, columns: Int, training: Bool) -> MLXArray {
+        let outputs = packed.ndim > 0 ? packed.dim(0) : 0
+        let outShape = (x.ndim > 0 ? Array(x.shape.dropLast()) : []) + [outputs]
+        guard !training, Device.defaultDevice() == .gpu, x.dim(-1) == columns, columns.isMultiple(of: type.block.elements) else {
+            return matmul(x, packed, type: type, columns: columns)
+        }
+        let rows = x.size / columns
+        let x2d = x.reshaped(rows, columns)
+        if matvecRows.contains(rows) {
+            return matvec(x2d, packed, type: type).reshaped(outShape)
+        }
+        if GGUFMoEMetalKernels.supportsPrefillGEMM(type: type, rows: rows),
+           let gemm = GGUFMoEMetalKernels.prefillGEMM(x: x2d, weights: packed, type: type) {
+            return gemm.reshaped(outShape)
+        }
+        return matmul(x, packed, type: type, columns: columns)
+    }
+
     static func matvec(_ x: MLXArray, _ packed: MLXArray, type: GGMLType) -> MLXArray {
         onCPUIfFloat64([x.dtype, packed.dtype]) {
             let leading = x.ndim > 0 ? Array(x.shape.dropLast()) : []
@@ -247,13 +265,7 @@ final class GGUFLinear: Linear {
         } else if let preScale {
             x = (x.asType(.float32) * preScale.asType(.float32)).asType(x.dtype)
         }
-        let out: MLXArray
-        if !training, Device.defaultDevice() == .gpu, x.dim(-1) == inputs, inputs.isMultiple(of: type.block.elements),
-           GGUFKernels.matvecRows.contains(x.size / inputs) {
-            out = GGUFKernels.matvec(x.reshaped(x.size / inputs, inputs), weight, type: type).reshaped(outShape)
-        } else {
-            out = GGUFKernels.matmul(x, weight, type: type, columns: inputs)
-        }
+        let out = GGUFKernels.linear(x, weight, type: type, columns: inputs, training: training)
         return inexact ? out : out.asType(origType)
     }
 }
@@ -290,17 +302,6 @@ final class GGUFEmbedding: Embedding {
         guard x.ndim >= 1, dimensions > 0, outputs > 0, x.size > 0 else {
             return MLXArray.zeros(outShape, dtype: x.dtype)
         }
-        guard !training,
-              Device.defaultDevice() == .gpu,
-              x.dim(-1) == dimensions,
-              dimensions.isMultiple(of: type.block.elements)
-        else {
-            return GGUFKernels.matmul(x, weight, type: type, columns: dimensions)
-        }
-        let rows = x.size / dimensions
-        guard GGUFKernels.matvecRows.contains(rows) else {
-            return GGUFKernels.matmul(x, weight, type: type, columns: dimensions)
-        }
-        return GGUFKernels.matvec(x.reshaped(rows, dimensions), weight, type: type).reshaped(outShape)
+        return GGUFKernels.linear(x, weight, type: type, columns: dimensions, training: training)
     }
 }

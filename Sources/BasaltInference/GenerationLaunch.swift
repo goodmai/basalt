@@ -9,6 +9,7 @@ enum FreshCache: Equatable {
     case quest(topK: Int)
     case sageMX(SageMXKVCache.Mode)
     case kvarn(useQJL: Bool)
+    case kivi2(residualWindow: Int), fp8Paged(FP8KVFormat)
     case gaugeRoPE(GaugeRoPELayout)
     case tucker3dGaugeRoPE
     case zoned(KVZones, KVPrecision)
@@ -29,17 +30,20 @@ enum FreshCache: Equatable {
         if let zones = options.kvZones, zones.middleStaysFullPrecision, options.kvPrecision != nil { return .evicting(zones) }
         let zoning = options.kvZones.flatMap { zones in options.kvPrecision.map { HeadSplitKVCache.Zoning(zones: zones, precision: $0) } }
         if let headMask = options.kvHeadMask, !kvBitsSet || zoning != nil { return .headSplit(headMask, zoning) }
-        if let precision = options.kvPrecision, precision.isKVarN, !kvBitsSet { return .kvarn(useQJL: precision.useQJL) }
+        if let precision = options.kvPrecision, !kvBitsSet, let planned = plannedQuantizedKV(precision: precision) { return planned }
         if !options.tucker3dCodecs.isEmpty, !kvBitsSet || options.kvPrecision?.isGaugeRoPE == true { return .tucker3dGaugeRoPE }
         if options.kvPrecision?.isGaugeRoPE == true, !kvBitsSet, let layout = options.gaugeRoPE { return .gaugeRoPE(layout) }
         if !kvBitsSet, let questTopK = options.questTopK { return .quest(topK: questTopK) }
-        if !kvBitsSet,
-           let mode = SageMXKVCache.Mode.from(backend: options.attentionBackend, topBlocks: options.mobaTopK, nsaWindow: options.nsaWindow) {
-            return .sageMX(mode)
-        }
+        if !kvBitsSet, let mode = SageMXKVCache.Mode.from(backend: options.attentionBackend, topBlocks: options.mobaTopK, nsaWindow: options.nsaWindow) { return .sageMX(mode) }
         if let zones = options.kvZones, let precision = options.kvPrecision { return .zoned(zones, precision) }
         if let layout = options.kEqVRow { return .kEqVRow(layout) }
         return .stock
+    }
+
+    private static func plannedQuantizedKV(precision: KVPrecision) -> FreshCache? {
+        if precision.isKVarN { return .kvarn(useQJL: precision.useQJL) }
+        if precision.isKIVI2 { return .kivi2(residualWindow: KIVI2BitKVCache.defaultResidualWindow) }
+        return precision.fp8Format.map { .fp8Paged(FP8KVFormat($0)) }
     }
 }
 
@@ -228,8 +232,9 @@ struct GenerationLauncher {
             return try launchFresh(QuestKVCache.replacingFullAttention(try model.newCache(parameters: params), topK: topK), parameters: params)
         case .sageMX(let mode):
             return try launchFresh(SageMXKVCache.replacingFullAttention(try model.newCache(parameters: params), mode: mode), parameters: params)
-        case .kvarn(let useQJL):
-            return try launchFresh(KVarNKVCache.replacingFullAttention(try model.newCache(parameters: exactParams), useQJL: useQJL), parameters: exactParams)
+        case .kvarn(let useQJL): return try launchFresh(KVarNKVCache.replacingFullAttention(try model.newCache(parameters: exactParams), useQJL: useQJL), parameters: exactParams)
+        case .kivi2(let w): return try launchFresh(KIVI2BitKVCache.replacingFullAttention(try model.newCache(parameters: exactParams), residualWindowSize: w), parameters: exactParams)
+        case .fp8Paged(let f): return try launchFresh(FP8PagedKVCache.replacingFullAttention(try model.newCache(parameters: exactParams), format: f), parameters: exactParams)
         case .gaugeRoPE(let layout):
             return try launchFresh(GaugeRoPEKVCache.replacingFullAttention(try model.newCache(parameters: exactParams), layout: layout, codecs: gaugeRoPECodecs), parameters: exactParams)
         case .tucker3dGaugeRoPE:

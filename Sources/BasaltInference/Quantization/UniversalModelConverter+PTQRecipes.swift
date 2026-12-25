@@ -1,0 +1,227 @@
+import BasaltCore
+import Foundation
+import MLX
+import MLXLMCommon
+
+package enum PTQWeightPreprocessor {
+    package static let defaultIterations = 24
+    package static let maxSpinQuantBlockDim = 64
+
+    package static func apply(
+        weight: MLXArray,
+        recipe: QuantizationRecipe,
+        bits: Int,
+        groupSize: Int
+    ) throws(BasaltError) -> MLXArray {
+        guard weight.ndim == 2, weight.dtype.isFloatingPoint else { return weight }
+        let rows = weight.dim(0)
+        let cols = weight.dim(1)
+        let host = contiguous(weight.asType(.float32)).asArray(Float.self)
+        let params = PTQGroupParams(bits: bits, groupSize: groupSize, iterations: defaultIterations)
+        let processed: [Float]
+        switch recipe {
+        case .autoRound:
+            processed = try AutoRoundRecipeCore.optimize(weights: host, rows: rows, cols: cols, params: params).quantized
+        case .omniQuant:
+            processed = try OmniQuantRecipeCore.optimizeLWC(weights: host, rows: rows, cols: cols, params: params).quantized
+        case .spinQuant:
+            processed = try applySpinQuant(weights: host, rows: rows, cols: cols, bits: bits, groupSize: groupSize)
+        default:
+            return weight
+        }
+        return MLXArray(processed, [rows, cols]).asType(weight.dtype)
+    }
+
+    private static func spinQuantBlockDim(cols: Int) -> Int {
+        if cols <= maxSpinQuantBlockDim { return cols }
+        for candidate in [64, 32, 16, 8] where cols.isMultiple(of: candidate) {
+            return candidate
+        }
+        return 1
+    }
+
+    private static func transpose(_ matrix: [Float], dim: Int) -> [Float] {
+        var out = [Float](repeating: 0, count: dim * dim)
+        for r in 0 ..< dim {
+            for c in 0 ..< dim {
+                out[c * dim + r] = matrix[r * dim + c]
+            }
+        }
+        return out
+    }
+
+    private static func applySpinQuant(
+        weights: [Float],
+        rows: Int,
+        cols: Int,
+        bits: Int,
+        groupSize: Int
+    ) throws(BasaltError) -> [Float] {
+        let blockDim = spinQuantBlockDim(cols: cols)
+        guard blockDim > 1 else {
+            let params = PTQGroupParams(bits: bits, groupSize: groupSize, iterations: 0)
+            return try AutoRoundRecipeCore.optimize(weights: weights, rows: rows, cols: cols, params: params).quantized
+        }
+        var out = [Float](repeating: 0, count: weights.count)
+        let rtnParams = PTQGroupParams(bits: bits, groupSize: min(groupSize, blockDim), iterations: 0)
+        var c0 = 0
+        while c0 < cols {
+            var block = [Float](repeating: 0, count: rows * blockDim)
+            for r in 0 ..< rows {
+                let srcBase = r * cols + c0
+                let dstBase = r * blockDim
+                for k in 0 ..< blockDim { block[dstBase + k] = weights[srcBase + k] }
+            }
+            let rot = try SpinQuantRecipeCore.optimizeCayleyRotation(
+                weights: block, rows: rows, cols: blockDim, steps: 8, learningRate: 0.25)
+            let rotated = try SpinQuantRecipeCore.rotateWeights(weights: block, rows: rows, cols: blockDim, rotation: rot)
+            let quantized = try AutoRoundRecipeCore.optimize(weights: rotated, rows: rows, cols: blockDim, params: rtnParams).quantized
+            let restored = try SpinQuantRecipeCore.rotateWeights(
+                weights: quantized, rows: rows, cols: blockDim, rotation: transpose(rot, dim: blockDim))
+            for r in 0 ..< rows {
+                let dstBase = r * cols + c0
+                let srcBase = r * blockDim
+                for k in 0 ..< blockDim { out[dstBase + k] = restored[srcBase + k] }
+            }
+            c0 += blockDim
+        }
+        return out
+    }
+}
+
+extension WeightConverter {
+    package func runWithPTQRecipe(source: URL, output: URL, recipe: QuantizationRecipe) throws -> Summary {
+        try Self.checkOutput(output, source: source)
+        let configURL = source.appending(component: "config.json")
+        guard let config = ModelCache.config(at: source) else {
+            throw Failure.malformed("\(configURL.path) is missing or unreadable")
+        }
+        let layout = try SourceLayout(directory: source, config: config, configData: Data(contentsOf: configURL))
+        try checkNF4Source(layout, source: source)
+        let effectiveBase = PEFTBaseContext.detect(
+            fromModelDirectory: source, assumeResidualBase: baseContext.assumeResidualBase)
+        let lora = try adapter.map {
+            try AdapterWeightMerger(
+                directory: $0, keys: layout.shardOf, baseContext: effectiveBase,
+                moeFuseMean: moeFuseMean, quantization: layout.quantization)
+        }
+        var converter = self
+        converter.allowsBareStackedExperts = layout.allowsBareStackedExperts
+        converter.requiresCanonicalDecode = Self.requiresCanonicalSourceDecode(config)
+        var bitPlan: BitPlan?
+        if case .mixed(var mixed) = precision {
+            let made = try converter.plan(layout, mixed)
+            mixed.highLayers = made.highLayers
+            converter.precision = .mixed(mixed)
+            bitPlan = made
+        }
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        do {
+            let injectedBiases = lora?.willInjectMissingBiases(existingKeys: layout.shardOf) ?? false
+            try converter.copySidecars(from: source, to: output, config: config, hasInjectedBiases: injectedBiases)
+            try Self.stampPTQRecipe(recipe, in: output)
+            var summary = try converter.streamWithPTQRecipe(layout, lora: lora, recipe: recipe, to: output)
+            summary.plan = bitPlan
+            return summary
+        } catch {
+            try? FileManager.default.removeItem(at: output)
+            throw error
+        }
+    }
+
+    private static func stampPTQRecipe(_ recipe: QuantizationRecipe, in output: URL) throws {
+        let cfgURL = output.appending(component: "config.json")
+        let data = try Data(contentsOf: cfgURL)
+        var json = (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        json["basalt_ptq_recipe"] = recipe.rawValue
+        try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys]).write(to: cfgURL)
+    }
+
+    private func streamWithPTQRecipe(
+        _ layout: SourceLayout,
+        lora: AdapterWeightMerger?,
+        recipe: QuantizationRecipe,
+        to output: URL
+    ) throws -> Summary {
+        var writer = ShardWriter(directory: output, maxBytes: maxShardBytes, metadata: ["format": format == .hf ? "pt" : "mlx"])
+        var summary = Summary()
+        for shard in layout.shards {
+            var arrays = try loadArrays(url: shard)
+            for key in arrays.keys.sorted() where !layout.isCompanion(key) {
+                guard let tensor = arrays.removeValue(forKey: key) else { continue }
+                let packed = try layout.packed(key, taking: &arrays)
+                let baseOutputs = try convertPTQTensor(
+                    key, tensor, packed: packed, lora: lora,
+                    sourceQuantized: layout.quantization != nil, recipe: recipe)
+                let outputs = try Self.appendingInjectedBias(
+                    key: key, outputs: baseOutputs, lora: lora, layout: layout,
+                    biasDType: biasFallbackDType(packed: packed, tensor: tensor))
+                noteGroupChoice(key, tensor, packed: packed, sourceQuantized: layout.quantization != nil, into: &summary)
+                let rawInputs = [tensor, packed?.scales, packed?.biases, packed?.globalScale].compactMap { $0 }
+                summary.tensors += rawInputs.count
+                summary.bytesBefore += rawInputs.reduce(0) { $0 + $1.nbytes }
+                summary.outputTensors += outputs.count
+                summary.bytesAfter += outputs.values.reduce(0) { $0 + $1.nbytes }
+                try writer.add(outputs)
+            }
+        }
+        summary.shards = try writer.finish()
+        try finishGroupChoices(summary, output: output)
+        return summary
+    }
+
+    private func convertPTQTensor(
+        _ key: String,
+        _ tensor: MLXArray,
+        packed: PackedWeight?,
+        lora: AdapterWeightMerger?,
+        sourceQuantized: Bool,
+        recipe: QuantizationRecipe
+    ) throws -> [String: MLXArray] {
+        let isWeight = key.hasSuffix(".weight")
+        let base = isWeight ? String(key.dropLast(".weight".count)) : key
+        let special = specialFormat(key, tensor, packed: packed, sourceQuantized: sourceQuantized)
+        let target = targetQuantization(key, tensor, packed: packed, sourceQuantized: sourceQuantized)
+        guard isWeight, special != nil || target != nil else {
+            return try convert(key, tensor, packed: packed, lora: lora, sourceQuantized: sourceQuantized)
+        }
+        var weight = Self.dense(tensor, packed)
+        if let lora, lora.hasWeightTransform(for: base) {
+            weight = try lora.mergedWeight(weight, base: base)
+        }
+        guard weight.dtype.isFloatingPoint, weight.ndim == 2 || weight.ndim == 3 else {
+            throw BasaltError.modelConfigurationInvalid(
+                path: key,
+                reason: "PTQ recipe '\(recipe.rawValue)' requires floating-point rank-2 or rank-3 tensor, got \(weight.dtype) \(weight.shape)")
+        }
+        let (bits, groupSize) = ptqBitsAndGroup(special: special, target: target)
+        let preprocessed: MLXArray
+        if weight.ndim == 2 {
+            preprocessed = try PTQWeightPreprocessor.apply(
+                weight: weight, recipe: recipe, bits: bits, groupSize: groupSize)
+        } else {
+            var slices: [MLXArray] = []
+            slices.reserveCapacity(weight.dim(0))
+            for expert in 0 ..< weight.dim(0) {
+                slices.append(try PTQWeightPreprocessor.apply(
+                    weight: weight[expert], recipe: recipe, bits: bits, groupSize: groupSize))
+            }
+            preprocessed = stacked(slices, axis: 0)
+        }
+        if let special { return encodedSpecial(special, weight: preprocessed, base: base) }
+        guard let target else { return [key: cast(preprocessed)] }
+        return encodeQuantizedTarget(preprocessed, target: target, packed: packed, base: base)
+    }
+
+    private func ptqBitsAndGroup(special: SpecialFormat?, target: BaseConfiguration.Quantization?) -> (Int, Int) {
+        if let special {
+            switch special {
+            case .nf4(let g): return (4, g)
+            case .mxfp4: return (4, 32)
+            case .nvfp4: return (4, 16)
+            }
+        }
+        if let target { return (target.bits, target.groupSize) }
+        return (4, 64)
+    }
+}
