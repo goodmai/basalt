@@ -103,7 +103,7 @@ jobs:
 
       - name: Test Colab orchestrator on Linux x86_64
         run: |
-          apt-get update && apt-get install -y --no-install-recommends python3
+          apt-get update && apt-get install -y --no-install-recommends python3 file
           swift test --package-path tools/swift-colab-trainer --parallel
 
       - name: Build static Linux x86_64 binary
