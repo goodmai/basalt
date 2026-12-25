@@ -235,5 +235,29 @@ extension ActiveWeightEstimatorEmbeddingTests {
         #expect(active == UInt64(Self.totalBytes(params) - excludedBytes))
         #expect(active >= UInt64(keptBytes))
     }
+
+    @Test("NemotronTranscribe resolves experts per token from llm_config and excludes perception weights from active bytes")
+    func nemotronTranscribeExcludesPerceptionAndReadsLLMConfig() throws {
+        let json: [String: Any] = ["llm_config": ["model_type": "nemotron_h", "num_experts_per_tok": 6, "n_routed_experts": 128]]
+        #expect(ActiveWeightEstimator.resolveExpertsPerToken(from: json) == 6)
+        let zeroNested: [String: Any] = ["llm_config": ["num_experts_per_tok": 0], "num_experts_per_tok": 6]
+        #expect(ActiveWeightEstimator.resolveExpertsPerToken(from: zeroNested) == 6)
+        let boolFallback = try #require(JSONSerialization.jsonObject(with: Data(#"{"llm_config":{"num_experts_per_tok":true},"num_experts_per_tok":4}"#.utf8)) as? [String: Any])
+        #expect(ActiveWeightEstimator.resolveExpertsPerToken(from: boolFallback) == 4)
+        let boolOnly = try #require(JSONSerialization.jsonObject(with: Data(#"{"llm_config":{"num_experts_per_tok":true}}"#.utf8)) as? [String: Any])
+        #expect(ActiveWeightEstimator.resolveExpertsPerToken(from: boolOnly) == nil)
+
+        let model = NemotronTranscribeModel(try NemotronTranscribeUnitTests.tinyTranscribeConfig())
+        eval(model)
+        let params = Self.parameters(model)
+        let perceptionBytes = params.filter { $0.key.hasPrefix("perception.") }.values.reduce(0) { $0 + $1.nbytes }
+        let llmBytes = params.filter { $0.key.hasPrefix("llm.") }.values.reduce(0) { $0 + $1.nbytes }
+        #expect(perceptionBytes > 0)
+        #expect(llmBytes > 0)
+        let active = ActiveWeightEstimator.activeBytes(model: model, expertsPerToken: nil)
+        #expect(active > 0)
+        #expect(active <= UInt64(llmBytes))
+        #expect(active < UInt64(Self.totalBytes(params) - perceptionBytes))
+    }
 }
 

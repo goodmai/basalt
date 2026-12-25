@@ -174,10 +174,12 @@ package enum ActiveWeightEstimator {
         "audio_projector", "embed_vision", "embed_audio", "density_router",
     ]
     private static let mirageNonTextDecodeRoots: Set<Substring> = ["dense", "pe_gate"]
+    private static let nemotronTranscribeNonTextDecodeRoots: Set<Substring> = ["perception"]
 
     private struct EstimationContext {
         let isVLM: Bool
         let isMirage: Bool
+        let isNemotronTranscribe: Bool
         let photon: PHOTONModel?
         let expertsPerToken: Int?
         let routedCounts: [String: Int]
@@ -192,8 +194,14 @@ package enum ActiveWeightEstimator {
         }
         let isVLM = model is any VLMModel
         let isMirage = model is MirageModel
+        let isNemotronTranscribe = model is NemotronTranscribeModel
         let photon = model as? PHOTONModel
-        var inputOnlyRows = inputOnlyEmbeddingRows(in: model, excludeNonTextDecode: isVLM, isMirage: isMirage)
+        var inputOnlyRows = inputOnlyEmbeddingRows(
+            in: model,
+            isVLM: isVLM,
+            isMirage: isMirage,
+            isNemotronTranscribe: isNemotronTranscribe
+        )
         if let photon {
             inputOnlyRows["encoder_embed_tokens"] = photon.encoderEmbedTokens.shape.0
             if photon.configuration.tieWordEmbeddings {
@@ -205,6 +213,7 @@ package enum ActiveWeightEstimator {
         let ctx = EstimationContext(
             isVLM: isVLM,
             isMirage: isMirage,
+            isNemotronTranscribe: isNemotronTranscribe,
             photon: photon,
             expertsPerToken: expertsPerToken,
             routedCounts: routedExpertCounts(in: model),
@@ -223,10 +232,16 @@ package enum ActiveWeightEstimator {
         return UInt64(total.rounded())
     }
 
-    private static func isNonTextDecodePath(_ path: String, isMirage: Bool) -> Bool {
+    private static func isNonTextDecodePath(
+        _ path: String,
+        isVLM: Bool,
+        isMirage: Bool,
+        isNemotronTranscribe: Bool
+    ) -> Bool {
         guard let first = path.split(separator: ".").first else { return false }
-        if nonTextDecodeRoots.contains(first) { return true }
-        return isMirage && mirageNonTextDecodeRoots.contains(first)
+        if isVLM, nonTextDecodeRoots.contains(first) { return true }
+        if isMirage, mirageNonTextDecodeRoots.contains(first) { return true }
+        return isNemotronTranscribe && nemotronTranscribeNonTextDecodeRoots.contains(first)
     }
 
     private static func parameterContribution(
@@ -234,7 +249,12 @@ package enum ActiveWeightEstimator {
         array: MLXArray,
         context: EstimationContext
     ) -> Double {
-        if context.isVLM, isNonTextDecodePath(name, isMirage: context.isMirage) { return 0 }
+        if isNonTextDecodePath(
+            name,
+            isVLM: context.isVLM,
+            isMirage: context.isMirage,
+            isNemotronTranscribe: context.isNemotronTranscribe
+        ) { return 0 }
         let owner = name.split(separator: ".").dropLast().joined(separator: ".")
         guard !context.diskEmbeddings.contains(owner) else { return 0 }
         let cadence = context.photon.map { photonCadence(for: name, model: $0) } ?? 1.0
@@ -309,13 +329,19 @@ package enum ActiveWeightEstimator {
 
     private static func inputOnlyEmbeddingRows(
         in model: Module,
-        excludeNonTextDecode: Bool,
-        isMirage: Bool
+        isVLM: Bool,
+        isMirage: Bool,
+        isNemotronTranscribe: Bool
     ) -> [String: Int] {
         var tables: [(path: String, shape: [Int])] = []
         var headShapes = Set<[Int]>()
         for (path, module) in model.namedModules() {
-            if excludeNonTextDecode, isNonTextDecodePath(path, isMirage: isMirage) { continue }
+            if isNonTextDecodePath(
+                path,
+                isVLM: isVLM,
+                isMirage: isMirage,
+                isNemotronTranscribe: isNemotronTranscribe
+            ) { continue }
             if let table = module as? Embedding, table.weight.ndim == 2, table.weight.dim(0) > 0 {
                 tables.append((path, [table.shape.0, table.shape.1]))
             } else if let head = module as? Linear, head.weight.ndim == 2 {
@@ -329,10 +355,18 @@ package enum ActiveWeightEstimator {
         return rows
     }
 
+    private static func positiveStrictInt(_ raw: Any?) -> Int? {
+        guard let raw, let number = raw as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let value = raw as? Int, value > 0 else { return nil }
+        return value
+    }
+
     package static func resolveExpertsPerToken(from json: [String: Any]) -> Int? {
         let text = json["text_config"] as? [String: Any]
+        let llm = json["llm_config"] as? [String: Any]
         for key in ["num_experts_per_tok", "num_experts_per_token", "top_k_experts", "moe_topk", "num_selected_experts"] {
-            if let value = text?[key] as? Int ?? json[key] as? Int, value > 0 {
+            if let value = positiveStrictInt(text?[key]) ?? positiveStrictInt(llm?[key]) ?? positiveStrictInt(json[key]) {
                 return value
             }
         }

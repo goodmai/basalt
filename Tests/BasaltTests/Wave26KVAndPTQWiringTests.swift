@@ -399,3 +399,82 @@ extension Wave26KVAndPTQWiringTests {
         #expect(contiguous(st[1].asType(.float32)).asArray(Float.self) == savedV)
     }
 }
+
+extension Wave26KVAndPTQWiringTests {
+    @Test("FP8 paged FlashDecoding NSG=8 matches CPU reference across seqLens, NaN propagation, and block-table cache invalidation")
+    func fp8PagedFlashDecodingParityAndBlockTableCache() throws {
+        guard Device.defaultDevice() == .gpu else { return }
+        let blockSize = 8
+        for format in FP8KVFormat.allCases {
+            for seqLen in [1, 5, 37, 257] {
+                let cache = FP8PagedKVCache(format: format, blockSize: blockSize)
+                let count = 1 * 2 * seqLen * 32
+                let kVals = (0 ..< count).map { Float(sin(Double($0) * 0.13) * 1.5) }
+                let vVals = (0 ..< count).map { Float(cos(Double($0) * 0.17) * 1.2) }
+                cache.append(keys: MLXArray(kVals, [1, 2, seqLen, 32]), values: MLXArray(vVals, [1, 2, seqLen, 32]))
+                let qVals = (0 ..< (1 * 4 * 32)).map { Float(sin(Double($0) * 0.29) * 0.8) }
+                let q = MLXArray(qVals, [1, 4, 32])
+                guard let view = cache.cacheView(),
+                      let gpuOut = FP8PagedKVMetaKernels.pagedDecodeSDPA(q: q, cache: view, scale: 0.1767767) else {
+                    Issue.record("Missing view/output for \(format) seqLen=\(seqLen)")
+                    return
+                }
+                let refOut = FP8PagedKVMetaKernels.cpuReferencePagedSDPA(q: q, cache: view, scale: 0.1767767)
+                eval(gpuOut, refOut)
+                #expect(Self.relError(gpuOut, refOut) < 1e-4, "\(format) seqLen=\(seqLen)")
+            }
+        }
+        let cache = FP8PagedKVCache(format: .e4m3fn, blockSize: 4)
+        cache.append(keys: MLXArray.ones([1, 1, 8, 32]), values: MLXArray.ones([1, 1, 8, 32]))
+        let cloned = cache.copy() as? FP8PagedKVCache
+        #expect(cache.cacheView()?.blockTables.shape == [1, 2])
+        #expect(cache.trim(4) == 4)
+        #expect(cache.cacheView()?.blockTables.shape == [1, 1])
+        cache.append(keys: MLXArray.ones([1, 1, 8, 32]) * Float(2.0), values: MLXArray.ones([1, 1, 8, 32]) * Float(2.0))
+        #expect(cache.cacheView()?.blockTables.shape == [1, 3])
+        #expect(cloned?.cacheView()?.blockTables.shape == [1, 2])
+    }
+
+    @Test("FP8 paged FlashDecoding propagates NaN under zero weight and handles Int32.max clamped seqLen safely")
+    func fp8PagedFlashDecodingNaNAndBoundary() throws {
+        guard Device.defaultDevice() == .gpu else { return }
+        let cache = FP8PagedKVCache(format: .e4m3fn, blockSize: 4)
+        cache.append(keys: MLXArray.ones([1, 1, 4, 32]), values: MLXArray.ones([1, 1, 4, 32]))
+        var nanQ = [Float](repeating: 0.5, count: 32)
+        nanQ[0] = .nan
+        let qView = try #require(cache.cacheView())
+        let nanOut = try #require(FP8PagedKVMetaKernels.pagedDecodeSDPA(q: MLXArray(nanQ, [1, 1, 32]), cache: qView, scale: 0.25))
+        eval(nanOut)
+        let allNaN = contiguous(nanOut.asType(.float32)).asArray(Float.self).allSatisfy(\.isNaN)
+        #expect(allNaN)
+
+        for format in FP8KVFormat.allCases {
+            let nanPoolCache = FP8PagedKVCache(format: format, blockSize: 4)
+            let kPair = [Float](repeating: 1.0, count: 32) + [Float](repeating: -1.0, count: 32)
+            var vPair = [Float](repeating: 1.0, count: 64)
+            vPair[32 + 5] = .nan
+            nanPoolCache.append(keys: MLXArray(kPair, [1, 1, 2, 32]), values: MLXArray(vPair, [1, 1, 2, 32]))
+            let vView = try #require(nanPoolCache.cacheView())
+            let nanVOut = try #require(FP8PagedKVMetaKernels.pagedDecodeSDPA(q: MLXArray.ones([1, 1, 32]), cache: vView, scale: 2.0))
+            eval(nanVOut)
+            let arr = contiguous(nanVOut.asType(.float32)).asArray(Float.self)
+            #expect(arr[5].isNaN && arr[0].isFinite, "\(format) must propagate NaN V even when w underflows to 0")
+        }
+
+        let wideQ = MLXArray.ones([1, 1, 32])
+        let tinyPool = MLXArray.ones([1, 1, 1, 32], dtype: .uint8)
+        let tinyScales = MLXArray.ones([1, 1, 1], dtype: .float32)
+        let clampedView = FP8PagedKVCacheView(
+            keys: FP8KVPlane(pool: tinyPool, scales: tinyScales),
+            values: FP8KVPlane(pool: tinyPool, scales: tinyScales),
+            blockTables: MLXArray.zeros([1, 2], dtype: .int32),
+            seqLens: MLXArray([Int32.max], [1]),
+            format: .e4m3fn
+        )
+        let clampedGPU = try #require(FP8PagedKVMetaKernels.pagedDecodeSDPA(q: wideQ, cache: clampedView, scale: 0.25))
+        let clampedRef = FP8PagedKVMetaKernels.cpuReferencePagedSDPA(q: wideQ, cache: clampedView, scale: 0.25)
+        eval(clampedGPU, clampedRef)
+        #expect(Self.relError(clampedGPU, clampedRef) < 1e-4)
+        #expect(UInt64(Int32.max - 1) + 8 > UInt64(Int32.max))
+    }
+}

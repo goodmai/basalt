@@ -5,6 +5,7 @@ public actor ModelInspector {
     private static let componentDirectories: Set<String> = [
         "transformer", "unet", "vae", "text_encoder", "text_encoder_2", "text_encoder_3",
         "audio_vae", "vocoder", "connectors", "image_encoder", "vision_encoder",
+        "model", "preprocessing",
     ]
     private static let indexFilenames = [
         "model.safetensors.index.json",
@@ -101,6 +102,8 @@ public actor ModelInspector {
         }
         if scan.shards.isEmpty {
             scan.errors.append("No weight shards (.safetensors, .npz, .bin) found in \(dirURL.path)")
+        } else if scan.shards.allSatisfy({ $0.name.hasPrefix("preprocessing/") }) {
+            scan.errors.append("No primary model weight shards found (only preprocessing shards) in \(dirURL.path)")
         }
         return scan
     }

@@ -261,4 +261,33 @@ extension ModelInspectorTests {
         #expect(!missingIndexed.intact)
         #expect(missingIndexed.errors.contains { $0.contains("transformer/1.safetensors") })
     }
+
+    @Test("Nested model and preprocessing component subdirectories inspect intact without top-level shards")
+    func modelAndPreprocessingSubdirectoriesInspectIntact() async throws {
+        let dir = try modelDir("theta-layout")
+        defer { cleanup(dir) }
+        try config(dir, #"{"model_type":"theta"}"#)
+        let modelSub = dir.appendingPathComponent("model")
+        let prepSub = dir.appendingPathComponent("preprocessing")
+        try FileManager.default.createDirectory(at: modelSub, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: prepSub, withIntermediateDirectories: true)
+        try writeShard(modelSub.appendingPathComponent("model.safetensors"), [T(name: "w", dtype: "BF16", shape: [2, 2])])
+        try writeShard(prepSub.appendingPathComponent("lape.safetensors"), [T(name: "p", dtype: "BF16", shape: [2, 2])])
+
+        let report = await ModelInspector().inspect(modelIdOrPath: dir.path)
+        #expect(report.intact)
+        #expect(report.errors.isEmpty)
+        #expect(report.totalShards == 2)
+        #expect(report.shardFiles.map(\.name) == ["model/model.safetensors", "preprocessing/lape.safetensors"])
+
+        let prepOnly = try modelDir("theta-prep-only")
+        defer { cleanup(prepOnly) }
+        try config(prepOnly, #"{"model_type":"theta"}"#)
+        let prepOnlySub = prepOnly.appendingPathComponent("preprocessing")
+        try FileManager.default.createDirectory(at: prepOnlySub, withIntermediateDirectories: true)
+        try writeShard(prepOnlySub.appendingPathComponent("lape.safetensors"), [T(name: "p", dtype: "BF16", shape: [2, 2])])
+        let badReport = await ModelInspector().inspect(modelIdOrPath: prepOnly.path)
+        #expect(!badReport.intact)
+        #expect(badReport.errors.contains { $0.contains("No primary model weight shards") })
+    }
 }
