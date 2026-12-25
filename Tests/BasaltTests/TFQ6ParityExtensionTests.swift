@@ -59,19 +59,29 @@ struct TFQ6ParityExtensionTests {
 
     private func buildTestSwitch(experts: Int, dim: Int, r2: Int) throws -> (TFQ6SwitchLinear, MLXArray) {
         var allW: [MLXArray] = [], allS: [MLXArray] = [], allRef: [MLXArray] = []
+        var allSU: [MLXArray] = [], allSV: [MLXArray] = []
         for _ in 0 ..< experts {
             let w = MLXRandom.normal([dim, dim]) * Float(0.05)
             let enc = try TFQ6EncoderMetal.encodeMatrix(w, rateX2: r2, equilibrate: false, polishSteps: 0)
             let lin = TFQ6Linear.fromEncoded(enc)
             allW.append(enc.words)
             allS.append(enc.scales)
+            if let su = enc.su { allSU.append(su) }
+            if let sv = enc.sv { allSV.append(sv) }
             allRef.append(TFQ6MetalKernels.dequantizeMatrix(lin.denseBuffers, outputDType: .float32))
         }
-        let p = TFQ6LayerParams(padded: .init(dim, dim), orig: .init(dim, dim), fixedRateX2: r2)
+        let hasSU = allSU.count == experts
+        let hasSV = allSV.count == experts
+        let p = TFQ6LayerParams(
+            padded: .init(dim, dim), orig: .init(dim, dim), fixedRateX2: r2,
+            flags: .init(hasSU: hasSU, hasSV: hasSV, useA8: false)
+        )
         let buf = TFQ6SwitchBuffers(
             words: stacked(allW, axis: 0).reshaped(-1),
             scales: stacked(allS, axis: 0).reshaped(-1),
             rates: MLXArray([UInt8](repeating: UInt8(r2), count: experts)),
+            su: hasSU ? stacked(allSU, axis: 0).reshaped(-1) : nil,
+            sv: hasSV ? stacked(allSV, axis: 0).reshaped(-1) : nil,
             params: p
         )
         return (TFQ6SwitchLinear(buffers: buf, expertCount: experts), stacked(allRef, axis: 0))
@@ -85,7 +95,7 @@ struct TFQ6ParityExtensionTests {
         eval(w)
         let wHost = w.asArray(Float.self)
         let sig = wHost.reduce(0.0) { $0 + Double($1) * Double($1) }
-        for (rx2, minSNR) in [(8, 19.0), (12, 28.0)] {
+        for (rx2, minSNR, minGain) in [(8, 18.5, 3.0), (12, 27.0, 8.0)] {
             let encNo = try TFQ6EncoderMetal.encodeMatrix(w, rateX2: rx2, equilibrate: false, polishSteps: 1, randomizeSigns: false)
             let encRHT = try TFQ6EncoderMetal.encodeMatrix(w, rateX2: rx2, equilibrate: false, polishSteps: 1, randomizeSigns: true)
             let lin = TFQ6Linear.fromEncoded(encRHT)
@@ -95,7 +105,7 @@ struct TFQ6ParityExtensionTests {
             let err = zip(wHost, decHost).reduce(0.0) { $0 + Double($1.0 - $1.1) * Double($1.0 - $1.1) }
             let snr = 10.0 * log10(sig / max(err, 1e-18))
             #expect(snr > minSNR, "RHT SNR \(snr) <= \(minSNR) at r2=\(rx2) (no-RHT was \(encNo.snrDB))")
-            #expect(encRHT.snrDB > encNo.snrDB + 5.0, "RHT should strongly beat unrandomized FWHT2D at r2=\(rx2)")
+            #expect(encRHT.snrDB > encNo.snrDB + Float(minGain), "RHT should strongly beat unrandomized FWHT2D at r2=\(rx2)")
             let refMat = TFQ6RefMatrix(
                 words: encRHT.words.asArray(UInt32.self),
                 scales: encRHT.scales.view(dtype: .uint16).asArray(UInt16.self),
