@@ -95,7 +95,11 @@ verify_elf_and_manifest() {
     echo "error: output binary is not ELF 64-bit x86-64" >&2
     exit 1
   fi
-  shasum -a 256 "${bin_path}" > "${OUTPUT_DIR}/manifest.sha256"
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "${bin_path}" > "${OUTPUT_DIR}/manifest.sha256"
+  else
+    sha256sum "${bin_path}" > "${OUTPUT_DIR}/manifest.sha256"
+  fi
   echo "[verify] wrote ${OUTPUT_DIR}/manifest.sha256"
 }
 
