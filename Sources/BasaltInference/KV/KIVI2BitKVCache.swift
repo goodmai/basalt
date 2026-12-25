@@ -3,11 +3,11 @@ import Foundation
 import MLX
 import MLXLMCommon
 
-private struct KIVI2BitGPUChunk {
+private struct KIVI2BitEncodedPlane {
     let packed: MLXArray
     let mins: MLXArray
     let scales: MLXArray
-    let headDim: Int
+    let finite: MLXArray
 }
 
 private enum KIVI2BitGPUCodec {
@@ -15,7 +15,7 @@ private enum KIVI2BitGPUCodec {
         _ slice: MLXArray,
         perChannel: Bool,
         precision: KIVIScalePrecision
-    ) -> (chunk: KIVI2BitGPUChunk, finite: MLXArray) {
+    ) -> KIVI2BitEncodedPlane {
         let x = slice.asType(.float32)
         let (batch, heads, tokens, dim) = (x.dim(0), x.dim(1), x.dim(2), x.dim(3))
         let axis = perChannel ? 2 : 3
@@ -44,40 +44,46 @@ private enum KIVI2BitGPUCodec {
         let c2 = leftShift(grouped[0..., 0..., 0..., 0..., 2], MLXArray(UInt8(4)))
         let c3 = leftShift(grouped[0..., 0..., 0..., 0..., 3], MLXArray(UInt8(6)))
         let packed = bitwiseOr(bitwiseOr(c0, c1), bitwiseOr(c2, c3))
-        let chunk = KIVI2BitGPUChunk(packed: packed, mins: minStored, scales: scaleStored, headDim: dim)
-        return (chunk, finite)
+        let mins = perChannel ? minStored : minStored.squeezed(axis: 3)
+        let scales = perChannel ? scaleStored : scaleStored.squeezed(axis: 3)
+        return KIVI2BitEncodedPlane(packed: packed, mins: mins, scales: scales, finite: finite)
     }
 
-    static func decode(_ chunk: KIVI2BitGPUChunk) -> MLXArray {
-        let p = chunk.packed
-        let (batch, heads, tokens, packedCols) = (p.dim(0), p.dim(1), p.dim(2), p.dim(3))
+    static func unpack(_ packed: MLXArray, headDim: Int) -> MLXArray {
+        let (batch, heads, tokens, packedCols) = (packed.dim(0), packed.dim(1), packed.dim(2), packed.dim(3))
         let mask = MLXArray(UInt8(0x03))
-        let u0 = bitwiseAnd(p, mask)
-        let u1 = bitwiseAnd(rightShift(p, MLXArray(UInt8(2))), mask)
-        let u2 = bitwiseAnd(rightShift(p, MLXArray(UInt8(4))), mask)
-        let u3 = bitwiseAnd(rightShift(p, MLXArray(UInt8(6))), mask)
+        let u0 = bitwiseAnd(packed, mask)
+        let u1 = bitwiseAnd(rightShift(packed, MLXArray(UInt8(2))), mask)
+        let u2 = bitwiseAnd(rightShift(packed, MLXArray(UInt8(4))), mask)
+        let u3 = bitwiseAnd(rightShift(packed, MLXArray(UInt8(6))), mask)
         let unpacked = stacked([u0, u1, u2, u3], axis: 4).reshaped([batch, heads, tokens, packedCols * 4])
-        let trimmed = unpacked[0..., 0..., 0..., 0 ..< chunk.headDim].asType(.float32)
-        return chunk.mins.asType(.float32) + trimmed * chunk.scales.asType(.float32)
+        return unpacked[0..., 0..., 0..., 0 ..< headDim].asType(.float32)
     }
 }
 
-package final class KIVI2BitKVCache: KVCache {
+package final class KIVI2BitKVCache: KVCacheAttentionProtocol {
     package static let defaultResidualWindow = 32
     package static let defaultFlushChunk = 32
 
     package let residualWindowSize: Int
     package let flushChunkSize: Int
     package let precision: KIVIScalePrecision
+    package var requiresAttentionThroughCache: Bool { true }
 
-    private var keyChunks: [KIVI2BitGPUChunk] = []
-    private var valueChunks: [KIVI2BitGPUChunk] = []
+    private var kPacked: MLXArray?
+    private var kMins: MLXArray?
+    private var kScales: MLXArray?
+    private var vPacked: MLXArray?
+    private var vMins: MLXArray?
+    private var vScales: MLXArray?
+    private var tokenChunkIds: MLXArray?
     private var tailKeys: MLXArray?
     private var tailValues: MLXArray?
     private(set) var quantizedTokenCount = 0
     private(set) var denseFallbackActive = false
     private(set) var flushFailureCount = 0
     private(set) var shapeMismatchRejections = 0
+    private(set) var metalDecodeSteps = 0
     private var batchSize = 0
     private var numKVHeads = 0
     private var headDim = 0
@@ -99,10 +105,7 @@ package final class KIVI2BitKVCache: KVCache {
     package var isTrimmable: Bool { true }
 
     package func innerState() -> [MLXArray] {
-        var arrays = [tailKeys, tailValues].compactMap { $0 }
-        for chunk in keyChunks { arrays.append(contentsOf: [chunk.packed, chunk.mins, chunk.scales]) }
-        for chunk in valueChunks { arrays.append(contentsOf: [chunk.packed, chunk.mins, chunk.scales]) }
-        return arrays
+        [tailKeys, tailValues, kPacked, kMins, kScales, vPacked, vMins, vScales, tokenChunkIds].compactMap { $0 }
     }
 
     package var state: [MLXArray] {
@@ -132,6 +135,32 @@ package final class KIVI2BitKVCache: KVCache {
     package func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
         guard appendAndFlush(keys: keys, values: values) else { return (keys, values) }
         return materializedKV() ?? (keys, values)
+    }
+
+    package func updateAndAttend(
+        queries: MLXArray,
+        keys: MLXArray,
+        values: MLXArray,
+        scale: Float,
+        mask: MLXFast.ScaledDotProductAttentionMaskMode
+    ) -> MLXArray {
+        guard appendAndFlush(keys: keys, values: values) else {
+            let localMask: MLXFast.ScaledDotProductAttentionMaskMode = queries.dim(2) > 1 ? .causal : .none
+            return MLXFast.scaledDotProductAttention(queries: queries, keys: keys, values: values, scale: scale, mask: localMask)
+        }
+        if !denseFallbackActive, queries.dim(2) == 1, Self.isDecodeMask(mask) {
+            if quantizedTokenCount > 0, let out = fusedDecode(queries: queries, scale: scale) {
+                metalDecodeSteps += 1
+                return out
+            }
+            if quantizedTokenCount == 0, let tk = tailKeys, let tv = tailValues {
+                return MLXFast.scaledDotProductAttention(queries: queries, keys: tk, values: tv, scale: scale, mask: mask)
+            }
+        }
+        guard let (fullK, fullV) = materializedKV() else {
+            return MLXFast.scaledDotProductAttention(queries: queries, keys: keys, values: values, scale: scale, mask: mask)
+        }
+        return MLXFast.scaledDotProductAttention(queries: queries, keys: fullK, values: fullV, scale: scale, mask: mask)
     }
 
     @discardableResult
@@ -164,26 +193,30 @@ package final class KIVI2BitKVCache: KVCache {
     }
 
     package func copy() -> any KVCache {
-        let copy = KIVI2BitKVCache(
-            residualWindowSize: residualWindowSize,
-            flushChunkSize: flushChunkSize,
-            precision: precision
-        )
-        copy.keyChunks = keyChunks
-        copy.valueChunks = valueChunks
+        let copy = KIVI2BitKVCache(residualWindowSize: residualWindowSize, flushChunkSize: flushChunkSize, precision: precision)
+        copy.kPacked = kPacked
+        copy.kMins = kMins
+        copy.kScales = kScales
+        copy.vPacked = vPacked
+        copy.vMins = vMins
+        copy.vScales = vScales
+        copy.tokenChunkIds = tokenChunkIds
         copy.tailKeys = tailKeys
         copy.tailValues = tailValues
         copy.quantizedTokenCount = quantizedTokenCount
         copy.denseFallbackActive = denseFallbackActive
         copy.flushFailureCount = flushFailureCount
         copy.shapeMismatchRejections = shapeMismatchRejections
+        copy.metalDecodeSteps = metalDecodeSteps
         copy.batchSize = batchSize
         copy.numKVHeads = numKVHeads
         copy.headDim = headDim
         copy.lastDType = lastDType
         return copy
     }
+}
 
+extension KIVI2BitKVCache {
     package static func replacingFullAttention(
         _ caches: [any KVCache],
         residualWindowSize: Int = defaultResidualWindow,
@@ -195,15 +228,29 @@ package final class KIVI2BitKVCache: KVCache {
                 : $0
         }
     }
-}
 
-extension KIVI2BitKVCache {
+    private static func isDecodeMask(_ mask: MLXFast.ScaledDotProductAttentionMaskMode) -> Bool {
+        switch mask {
+        case .none, .causal: true
+        case .array, .arrays: false
+        }
+    }
+
+    private func clearQuantizedStorage() {
+        kPacked = nil
+        kMins = nil
+        kScales = nil
+        vPacked = nil
+        vMins = nil
+        vScales = nil
+        tokenChunkIds = nil
+        quantizedTokenCount = 0
+    }
+
     private func reset() {
-        keyChunks = []
-        valueChunks = []
+        clearQuantizedStorage()
         tailKeys = nil
         tailValues = nil
-        quantizedTokenCount = 0
         denseFallbackActive = false
         flushFailureCount = 0
         shapeMismatchRejections = 0
@@ -224,9 +271,7 @@ extension KIVI2BitKVCache {
             shapeMismatchRejections += 1
             return false
         }
-        keyChunks = []
-        valueChunks = []
-        quantizedTokenCount = 0
+        clearQuantizedStorage()
         denseFallbackActive = true
         if let existing {
             tailKeys = concatenated([existing.0, keys], axis: 2)
@@ -273,43 +318,75 @@ extension KIVI2BitKVCache {
         let total = tk.dim(2)
         guard total >= residualWindowSize + flushChunkSize else { return }
         let flushTokens = total - residualWindowSize
-        let kSlice = tk[0..., 0..., 0 ..< flushTokens, 0...]
-        let vSlice = tv[0..., 0..., 0 ..< flushTokens, 0...]
-        let kEncoded = KIVI2BitGPUCodec.encode(kSlice, perChannel: true, precision: precision)
-        let vEncoded = KIVI2BitGPUCodec.encode(vSlice, perChannel: false, precision: precision)
-        let finiteOK = (kEncoded.finite .&& vEncoded.finite).item(Bool.self)
-        guard finiteOK else {
+        let kEncoded = KIVI2BitGPUCodec.encode(tk[0..., 0..., 0 ..< flushTokens, 0...], perChannel: true, precision: precision)
+        let vEncoded = KIVI2BitGPUCodec.encode(tv[0..., 0..., 0 ..< flushTokens, 0...], perChannel: false, precision: precision)
+        guard (kEncoded.finite .&& vEncoded.finite).item(Bool.self) else {
             flushFailureCount += 1
             if quantizedTokenCount > 0, let existing = materializedKV() {
                 (tailKeys, tailValues) = existing
-                keyChunks = []
-                valueChunks = []
-                quantizedTokenCount = 0
+                clearQuantizedStorage()
             }
             denseFallbackActive = true
             return
         }
-        keyChunks.append(kEncoded.chunk)
-        valueChunks.append(vEncoded.chunk)
+        let nextChunkIdx = Int32(kMins?.dim(2) ?? 0)
+        let newChunkIds = MLXArray(Array(repeating: nextChunkIdx, count: flushTokens), [flushTokens])
+        kPacked = kPacked.map { concatenated([$0, kEncoded.packed], axis: 2) } ?? kEncoded.packed
+        kMins = kMins.map { concatenated([$0, kEncoded.mins], axis: 2) } ?? kEncoded.mins
+        kScales = kScales.map { concatenated([$0, kEncoded.scales], axis: 2) } ?? kEncoded.scales
+        vPacked = vPacked.map { concatenated([$0, vEncoded.packed], axis: 2) } ?? vEncoded.packed
+        vMins = vMins.map { concatenated([$0, vEncoded.mins], axis: 2) } ?? vEncoded.mins
+        vScales = vScales.map { concatenated([$0, vEncoded.scales], axis: 2) } ?? vEncoded.scales
+        tokenChunkIds = tokenChunkIds.map { concatenated([$0, newChunkIds], axis: 0) } ?? newChunkIds
         quantizedTokenCount += flushTokens
         tailKeys = residualWindowSize > 0 ? tk[0..., 0..., flushTokens..., 0...] : nil
         tailValues = residualWindowSize > 0 ? tv[0..., 0..., flushTokens..., 0...] : nil
     }
+}
+
+extension KIVI2BitKVCache {
+    private func fusedDecode(queries: MLXArray, scale: Float) -> MLXArray? {
+        guard Device.defaultDevice() == .gpu,
+              lastDType == queries.dtype,
+              (tailKeys?.dtype ?? queries.dtype) == queries.dtype,
+              (tailValues?.dtype ?? queries.dtype) == queries.dtype,
+              let kp = kPacked, let km = kMins, let ks = kScales,
+              let vp = vPacked, let vm = vMins, let vs = vScales,
+              let cids = tokenChunkIds else { return nil }
+        let qDType = queries.dtype
+        let tailLen = tailKeys?.dim(2) ?? 0
+        let dummy = MLXArray.zeros([batchSize, numKVHeads, 1, headDim], dtype: qDType)
+        let tk = tailKeys ?? dummy
+        let tv = tailValues ?? dummy
+        let view = KIVI2BitFlashDecodeView(
+            kPacked: kp, kMins: km, kScales: ks,
+            vPacked: vp, vMins: vm, vScales: vs,
+            tokenChunkIds: cids,
+            tailK: tk, tailV: tv,
+            headDim: headDim,
+            quantizedTokens: quantizedTokenCount,
+            tailTokens: tailLen
+        )
+        return KIVI2BitFlashDecodeKernel.decodeSDPA(
+            q: queries.squeezed(axis: 2), view: view, scale: scale
+        )?.expandedDimensions(axis: 2)
+    }
 
     private func materializedKV() -> (MLXArray, MLXArray)? {
-        guard quantizedTokenCount > 0 else {
+        guard quantizedTokenCount > 0,
+              let kp = kPacked, let km = kMins, let ks = kScales,
+              let vp = vPacked, let vm = vMins, let vs = vScales,
+              let cids = tokenChunkIds else {
             guard let tk = tailKeys, let tv = tailValues else { return nil }
             return (tk, tv)
         }
-        let prefixK = decodePlane(chunks: keyChunks)
-        let prefixV = decodePlane(chunks: valueChunks)
+        let kLo = km.take(cids, axis: 2).asType(.float32)
+        let kSc = ks.take(cids, axis: 2).asType(.float32)
+        let prefixK = (KIVI2BitGPUCodec.unpack(kp, headDim: headDim) * kSc + kLo).asType(lastDType)
+        let vLo = vm.expandedDimensions(axis: 3).asType(.float32)
+        let vSc = vs.expandedDimensions(axis: 3).asType(.float32)
+        let prefixV = (KIVI2BitGPUCodec.unpack(vp, headDim: headDim) * vSc + vLo).asType(lastDType)
         guard let tk = tailKeys, let tv = tailValues else { return (prefixK, prefixV) }
         return (concatenated([prefixK, tk], axis: 2), concatenated([prefixV, tv], axis: 2))
-    }
-
-    private func decodePlane(chunks: [KIVI2BitGPUChunk]) -> MLXArray {
-        let decoded = chunks.map(KIVI2BitGPUCodec.decode)
-        let joined = decoded.count == 1 ? decoded[0] : concatenated(decoded, axis: 2)
-        return joined.asType(lastDType)
     }
 }

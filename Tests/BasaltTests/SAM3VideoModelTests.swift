@@ -463,3 +463,82 @@ struct SAM3MLXConvTranspositionTests {
         #expect(abs(out[0, 2, 0, 0].item(Float.self) - 1.0) < 1e-5)
     }
 }
+
+extension SAM3VideoModelTests {
+    @Test("SAM3TopologyCatalog maps detector and SAM3D Body leaf keys with zero unmapped tensors")
+    func sam3AndBodyLeafCatalogMapsNewKeys() throws {
+        let sam3Dir = try SAM3TestSupport.makeTempDirectory(prefix: "sam3-leaves")
+        let bodyDir = try SAM3TestSupport.makeTempDirectory(prefix: "sam3d-body-leaves")
+        defer {
+            try? FileManager.default.removeItem(at: sam3Dir)
+            try? FileManager.default.removeItem(at: bodyDir)
+        }
+
+        let w = MLXArray.zeros([4, 4], dtype: .float32)
+        let sam3Tensors: [String: MLXArray] = [
+            "detector_model.vision_encoder.neck.conv_layers.0.weight": w,
+            "detector_model.text_encoder.final_layer_norm.weight": w,
+            "detector_model.detr_decoder.instance_projection.weight": w,
+            "detector_model.detr_decoder.box_head.layer1.weight": w,
+            "detector_model.detr_decoder.box_head.layer2.weight": w,
+            "detector_model.detr_decoder.box_head.layer3.weight": w,
+            "detector_model.detr_decoder.layers.0.self_attn_layer_norm.weight": w,
+            "detector_model.detr_decoder.layers.0.mlp_layer_norm.weight": w,
+            "detector_model.detr_decoder.norms.0.weight": w,
+            "detector_model.detr_decoder.position_embedding.weight": w,
+            "detector_model.detr_decoder.presence_layer_norm.weight": w,
+            "detector_model.detr_decoder.prompt_cross_attn_norm.weight": w,
+            "detector_model.dot_product_scoring.query_proj.weight": w,
+            "detector_model.dot_product_scoring.text_proj.weight": w,
+            "detector_model.detr_decoder.semantic_projection.weight": w,
+            "detector_model.detr_decoder.layers.0.text_cross_attn_layer_norm.weight": w,
+            "detector_model.text_encoder.text_mlp_out_norm.weight": w,
+            "detector_model.detr_decoder.layers.0.vision_cross_attn_layer_norm.weight": w,
+            "detector_model.detr_decoder.layers.0.weight": w,
+        ]
+        try save(arrays: sam3Tensors, metadata: ["format": "mlx"], url: sam3Dir.appending(component: "model.safetensors"))
+        try Data(TinyModel.Family.sam3Video.config.utf8).write(to: sam3Dir.appending(component: "config.json"))
+        let sam3Spec = try ArchitectureIntrospector().validateFailClosed(TensorTopologyScanner().scan(directory: sam3Dir))
+        #expect(sam3Spec.unmappedTensors.isEmpty)
+
+        let bodyTensors: [String: MLXArray] = [
+            "backbone.blocks.0.ls1.gamma": w,
+            "backbone.blocks.0.projection.weight": w,
+            "decoder.layers.0.weight": w,
+        ]
+        try save(arrays: bodyTensors, metadata: ["format": "mlx"], url: bodyDir.appending(component: "model.safetensors"))
+        let bodyConfig = #"{"model_type":"sam3d_body_dinov3","backbone_config":{"hidden_size":4,"num_hidden_layers":1}}"#
+        try Data(bodyConfig.utf8).write(to: bodyDir.appending(component: "config.json"))
+        let bodySpec = try ArchitectureIntrospector().validateFailClosed(TensorTopologyScanner().scan(directory: bodyDir))
+        #expect(bodySpec.unmappedTensors.isEmpty)
+    }
+
+    @Test("SAM3TopologyCatalog stays fail-closed on unrecognized detector and backbone leaf keys")
+    func sam3AndBodyLeafCatalogRejectsUnknownKeys() throws {
+        let sam3Dir = try SAM3TestSupport.makeTempDirectory(prefix: "sam3-unknown")
+        let bodyDir = try SAM3TestSupport.makeTempDirectory(prefix: "sam3d-unknown")
+        defer {
+            try? FileManager.default.removeItem(at: sam3Dir)
+            try? FileManager.default.removeItem(at: bodyDir)
+        }
+        let w = MLXArray.zeros([4, 4], dtype: .float32)
+        try save(
+            arrays: ["detector_model.detr_decoder.unknown_xyz.weight": w],
+            metadata: ["format": "mlx"],
+            url: sam3Dir.appending(component: "model.safetensors")
+        )
+        try Data(TinyModel.Family.sam3Video.config.utf8).write(to: sam3Dir.appending(component: "config.json"))
+        let sam3Spec = ArchitectureIntrospector().inspect(try TensorTopologyScanner().scan(directory: sam3Dir))
+        #expect(sam3Spec.unmappedTensors == ["detector_model.detr_decoder.unknown_xyz.weight"])
+
+        try save(
+            arrays: ["backbone.blocks.0.unknown_xyz.weight": w],
+            metadata: ["format": "mlx"],
+            url: bodyDir.appending(component: "model.safetensors")
+        )
+        let bodyConfig = #"{"model_type":"sam3d_body_dinov3","backbone_config":{"hidden_size":4,"num_hidden_layers":1}}"#
+        try Data(bodyConfig.utf8).write(to: bodyDir.appending(component: "config.json"))
+        let bodySpec = ArchitectureIntrospector().inspect(try TensorTopologyScanner().scan(directory: bodyDir))
+        #expect(bodySpec.unmappedTensors == ["backbone.blocks.0.unknown_xyz.weight"])
+    }
+}
