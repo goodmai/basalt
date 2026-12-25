@@ -90,13 +90,13 @@ public struct ConvertModelSheet: View {
             targetParameters(draft)
             Picker("Container Format", selection: binding(draft, \.containerFormat, refreshOutput: true)) {
                 Text("Safetensors").tag(ModelContainerFormat.safetensors)
-                if draft.family != .hiFloat4 {
+                if draft.family != .hiFloat4 && draft.family != .tfq {
                     Text("BSLT (.bslt)").tag(ModelContainerFormat.bslt)
                     Text("Strata (.strata)").tag(ModelContainerFormat.strata)
                 }
             }
             .pickerStyle(.segmented)
-            .disabled(draft.family == .hiFloat4)
+            .disabled(draft.family == .hiFloat4 || draft.family == .tfq)
         }
         .padding(12)
         .adaptiveGlass(.chromeRegular, in: .rect(cornerRadius: 12))
@@ -138,7 +138,7 @@ extension ConvertModelSheet {
             recipePicker(draft)
         case .mxfp4, .nvfp4:
             recipePicker(draft)
-        case .qtip, .qtipBudget, .gsqRCO, .strataSK, .ggufQ2_0, .d4s4, .hiFloat4, .dense, .gaugeRoPE, .tucker3dGaugeRoPE:
+        case .qtip, .qtipBudget, .gsqRCO, .strataSK, .tfq, .ggufQ2_0, .d4s4, .hiFloat4, .dense, .gaugeRoPE, .tucker3dGaugeRoPE:
             rateBudgetAndKVParameters(draft)
         case .lamqTrellis, .lamqLloydMax, .lamqNested4:
             lamqParameters(draft)
@@ -163,6 +163,16 @@ extension ConvertModelSheet {
             }
         case .strataSK:
             strataSKParameters(draft)
+        case .tfq:
+            VStack(alignment: .leading, spacing: 4) {
+                Text(String(format: NSLocalizedString("TFQ Rate: %@ bpw", comment: ""), String(format: "%.1f", draft.tfqBPW)))
+                    .font(.caption)
+                Slider(value: binding(draft, \.tfqBPW, refreshOutput: true), in: 0.5 ... 6.0, step: 0.5)
+                Text(NSLocalizedString("Zero-LUT pure-ALU exact int8 trellis (TFP6 v6, all 12 rates 0.5–6.0 bpw). Supports RTN and SINQ (Sinkhorn su/sv).", comment: ""))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                recipePicker(draft)
+            }
         case .dense:
             Picker("Precision", selection: binding(draft, \.denseFP16, refreshOutput: true)) {
                 Text("BF16").tag(false)

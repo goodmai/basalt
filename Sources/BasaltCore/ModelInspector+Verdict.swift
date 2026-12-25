@@ -80,6 +80,7 @@ extension ModelInspector {
         var mode: String?
         var dtype: String?
         var qtipBPW: Double?
+        var tfq6RateX2: Int?
         var layerGroupSizes: [String: Int] = [:]
 
         init(json: [String: Any]?) {
@@ -109,6 +110,7 @@ extension ModelInspector {
             else if !isLegacy { mode = qMethod == "nf4" ? "nf4" : quantization["mode"] as? String }
             else { mode = (qMethod == nil || qMethod == "mlx") ? (quantization["mode"] as? String) : quantization["quant_method"] as? String }
             applyHiFloat4Defaults(quantization, qMethod: qMethod)
+            applyTFQ6Defaults(quantization, qMethod: qMethod)
             for (layer, value) in quantization {
                 if let override = value as? [String: Any], let size = override["group_size"] as? Int {
                     layerGroupSizes[layer] = size
@@ -166,6 +168,16 @@ extension ModelInspector.QuantizationConfig {
         bits = bits ?? 4
         groupSize = groupSize ?? (quantization["group1_size"] as? Int)
     }
+
+    mutating func applyTFQ6Defaults(_ quantization: [String: Any], qMethod: String?) {
+        guard qMethod == "tfq6" || qMethod == "tfp6" || mode?.lowercased() == "tfq6" || mode?.lowercased() == "tfp6" else { return }
+        mode = "tfq6"
+        tfq6RateX2 = (quantization["rate_x2"] as? NSNumber)?.intValue
+        if bits == nil, let rx2 = tfq6RateX2 {
+            bits = max(1, Int((Double(rx2) * 0.5).rounded(.down)))
+        }
+        groupSize = groupSize ?? 128
+    }
 }
 
 extension ModelInspector {
@@ -173,6 +185,14 @@ extension ModelInspector {
         if let bpw = config.qtipBPW {
             guard bpw.isFinite, bpw >= 1, let bits = Int(exactly: bpw.rounded(.down)) else { return .invalid }
             return BitWidth(bits: bits, description: String(format: "%.1f-bit QTIP bitshift trellis", bpw))
+        }
+        if config.mode?.lowercased() == "tfq6" || config.mode?.lowercased() == "tfp6" {
+            let bpw = config.tfq6RateX2.map { Double($0) * 0.5 } ?? Double(config.bits ?? 2)
+            guard bpw.isFinite, bpw >= 0.5 else { return .invalid }
+            return BitWidth(
+                bits: max(1, Int(bpw.rounded(.down))),
+                description: String(format: "%.1f-bit TFQ6 pure-ALU trellis", bpw)
+            )
         }
         guard let measured = quantizedBits(
             tensors: tensors, nf4: config.mode?.lowercased() == "nf4", groupSize: config.groupSize(forLayer:)
@@ -201,6 +221,9 @@ extension ModelInspector {
             return BitWidth(bits: 2, description: "2-bit quantized (D4S4)")
         } else if config.mode?.lowercased() == "hifloat4" {
             return BitWidth(bits: 4, description: "4-bit quantized (HiFloat4, ~5.125 bpw)")
+        } else if config.mode?.lowercased() == "tfq6" || config.mode?.lowercased() == "tfp6" {
+            let b = config.bits ?? 2
+            return BitWidth(bits: b, description: "\(b)-bit quantized (TFQ TFP6 pure-ALU trellis)")
         } else if dtypes.contains("I8") || dtypes.contains("U8") {
             return BitWidth(bits: 8, description: "8-bit quantized")
         } else if dtypes.contains("F16") || dtypes.contains("BF16") || configDtype?.contains("float16") == true {

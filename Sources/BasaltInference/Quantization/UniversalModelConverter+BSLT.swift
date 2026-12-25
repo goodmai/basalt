@@ -252,7 +252,7 @@ extension UniversalModelConverter {
         case .macaqMXFP4: .macaqMXFP4
         case .flatQuant: .flatQuant
         case .lirQuant: .lirQuant
-        case .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .d4s4, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK, .hiFloat4: .affine
+        case .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .d4s4, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK, .hiFloat4, .tfq: .affine
         }
     }
 
@@ -263,6 +263,7 @@ extension UniversalModelConverter {
         case .mixed(let lo, _, let g): return (lo, g)
         case .nf4(let g), .macaqLearnedLevels(let g), .macaqVectorCodebook(_, let g): return (4, g)
         case .mxfp4, .macaqMXFP4: return (4, 32)
+        case .tfq(let rx2): return (max(1, rx2 / 2), 128)
         case .nvfp4: return (4, 16)
         case .lamqTrellis(let b, _), .lamqLloydMax(let b): return (b, 64)
         case .lamqNested4: return (4, 64)

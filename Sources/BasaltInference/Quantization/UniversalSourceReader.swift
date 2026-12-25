@@ -42,6 +42,7 @@ package enum UniversalSourceReader {
         if let container = try detectContainerFileIfPresent(at: directory) { return container }
         let bytes = directoryWeightBytes(directory)
         if let uzu = try UzuCheckpointReader.detect(at: directory, bytes: bytes) { return uzu }
+        if let tfq6 = detectTFQ6Directory(at: directory, bytes: bytes) { return tfq6 }
         let (json, specialDet) = try readSourceConfigJSON(at: directory)
         if let specialDet { return specialDet }
         if let lamq = try LAMQUniversalConverter.detect(at: directory, bytes: bytes) { return lamq }
@@ -207,7 +208,7 @@ package enum UniversalSourceReader {
 
     private static func sumWeightFiles(in directories: [URL]) -> Int64 {
         let fm = FileManager.default
-        let exts = [".safetensors", ".gguf", ".bslt", ".strata"]
+        let exts = [".safetensors", ".gguf", ".bslt", ".strata", ".tffp6"]
         var total: Int64 = 0
         for sub in directories {
             guard let names = try? fm.contentsOfDirectory(atPath: sub.path) else { continue }
@@ -311,6 +312,9 @@ extension UniversalSourceReader {
         }
         if detected.format == "hifloat4" {
             return try exportHiFloat4Shards(from: source, to: output, dtype: dtype, onStep: onStep)
+        }
+        if detected.format.hasPrefix("tfq:") {
+            return try exportTFQ6Shards(from: source, to: output, dtype: dtype, onStep: onStep)
         }
         return nil
     }
@@ -425,7 +429,8 @@ extension UniversalSourceReader {
                   !lower.hasSuffix(".safetensors.index.json"),
                   !lower.hasSuffix(".gguf"),
                   !lower.hasSuffix(".bslt"),
-                  !lower.hasSuffix(".strata") else { continue }
+                  !lower.hasSuffix(".strata"),
+                  !lower.hasSuffix(".tffp6") else { continue }
             let file = source.appending(component: name).resolvingSymlinksInPath()
             guard (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
             try fm.copyItem(at: file, to: output.appending(component: name))

@@ -56,18 +56,42 @@ package final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
         probe?.routerTopK(layer: layerIdx, indices: indices, gates: weights)
         if let fused = fusedDecodeForward(x, indices: indices, weights: weights) { return fused }
         if let fusedVerify = fusedVerifyForward(x, indices: indices, weights: weights) { return fusedVerify }
-        let expertOut = switchMLP(x, indices)
-        let sharedOut = sharedExpert?(x)
-        let sharedGateLogit = sharedOut != nil ? sharedExpertGate?(x) : nil
-        if !training, let fused = Qwen4FusedOps.moeReduceAddSharedGPU(
-            expertOut: expertOut, weights: weights, sharedOut: sharedOut, sharedGate: sharedGateLogit
-        ) { return fused }
-        let out = (expertOut.asType(.float32) * weights.expandedDimensions(axis: -1)).sum(axis: -2).asType(x.dtype)
-        guard let sharedOut else { return out }
-        if let sharedGateLogit {
+        let out: MLXArray
+        if let tfqOut = tfq6FusedMoEForward(x: x, indices: indices, weights: weights) {
+            out = tfqOut
+        } else {
+            let expertOut = switchMLP(x, indices)
+            let sharedOut = sharedExpert?(x)
+            let sharedGateLogit = sharedOut != nil ? sharedExpertGate?(x) : nil
+            if !training, let fused = Qwen4FusedOps.moeReduceAddSharedGPU(
+                expertOut: expertOut, weights: weights, sharedOut: sharedOut, sharedGate: sharedGateLogit
+            ) { return fused }
+            let reduced = (expertOut.asType(.float32) * weights.expandedDimensions(axis: -1)).sum(axis: -2).asType(x.dtype)
+            guard let sharedOut else { return reduced }
+            if let sharedGateLogit {
+                return reduced + sigmoid(sharedGateLogit.asType(.float32)).asType(sharedOut.dtype) * sharedOut
+            }
+            return reduced + sharedOut
+        }
+        guard let sharedOut = sharedExpert?(x) else { return out }
+        if let sharedGateLogit = sharedExpertGate?(x) {
             return out + sigmoid(sharedGateLogit.asType(.float32)).asType(sharedOut.dtype) * sharedOut
         }
         return out + sharedOut
+    }
+
+    private func tfq6FusedMoEForward(x: MLXArray, indices: MLXArray, weights: MLXArray) -> MLXArray? {
+        let kids = switchMLP.children()
+        guard case .value(let gateTFQ as TFQ6SwitchLinear) = kids["gate_proj"],
+              case .value(let upTFQ as TFQ6SwitchLinear) = kids["up_proj"],
+              case .value(let downTFQ as TFQ6SwitchLinear) = kids["down_proj"] else {
+            return nil
+        }
+        let leading = Array(x.shape.dropLast())
+        return TFQ6MetalKernels.fusedMoE(
+            x: x, expertInds: indices, routerWeights: weights,
+            gate: gateTFQ.switchBuffers, up: upTFQ.switchBuffers, down: downTFQ.switchBuffers
+        ).reshaped(leading + [x.dim(-1)])
     }
 }
 

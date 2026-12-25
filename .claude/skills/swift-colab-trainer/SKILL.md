@@ -47,7 +47,16 @@ bash tools/swift-colab-trainer/scripts/build_linux_x86_64.sh --backend docker --
 bash tools/swift-colab-trainer/scripts/build_linux_x86_64.sh --backend colab-remote --colab-session photon-w13
 ```
 
-Always check the printed `file` line (`ELF 64-bit`, `x86-64`) and `dist/linux-x86_64/manifest.sha256` before uploading to Colab. Note: `static-sdk` produces a self-contained static musl binary; `docker` and `colab-remote` ELFs link dynamically against the matching Swift runtime libraries (and execute `self-check` inside their build environment).
+Always check the printed `file` line (`ELF 64-bit`, `x86-64`) and `dist/linux-x86_64/manifest.sha256` before uploading to Colab. Note: `static-sdk` produces a self-contained static musl binary and requires OSS Swift 6.4.2 (e.g. `swift:6.4.2-noble` on Linux, not Apple Xcode's Swift); `docker` and `colab-remote` ELFs link dynamically against the matching Swift runtime libraries (and execute `self-check` inside their build environment).
+
+### Prebuilt Release Binaries
+
+Published automatically by `.github/workflows/release.yml` on every `v*` tag:
+
+```bash
+curl -fsSL https://github.com/goodmai/basalt/releases/latest/download/basalt-colab-trainer-linux-x86_64.tar.gz | tar -xz
+curl -fsSL https://github.com/goodmai/basalt/releases/latest/download/basalt-colab-trainer-macos-arm64.tar.gz | tar -xz
+```
 
 ---
 

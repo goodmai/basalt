@@ -301,13 +301,18 @@ private final class BoundedNoRedirectHTTPClient: NSObject, URLSessionDataDelegat
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.urlCache = nil
-        config.timeoutIntervalForRequest = request.timeoutInterval
-        config.timeoutIntervalForResource = request.timeoutInterval
+        config.httpMaximumConnectionsPerHost = 1
+        let clampedTimeout = min(max(request.timeoutInterval, 0.2), 30.0)
+        config.timeoutIntervalForRequest = clampedTimeout
+        config.timeoutIntervalForResource = clampedTimeout
+        var boundedRequest = request
+        boundedRequest.timeoutInterval = clampedTimeout
+        boundedRequest.setValue("close", forHTTPHeaderField: "Connection")
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         return try await withCheckedThrowingContinuation { cont in
             delegate.state.withLock { $0.continuation = cont }
-            session.dataTask(with: request).resume()
+            session.dataTask(with: boundedRequest).resume()
         }
     }
 

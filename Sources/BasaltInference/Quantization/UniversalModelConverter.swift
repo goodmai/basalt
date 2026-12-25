@@ -438,6 +438,8 @@ extension UniversalModelConverter {
             return detected.format.hasPrefix("affine:") && !detected.format.hasPrefix("affine:4:")
         case .d4s4, .hiFloat4:
             return !detected.format.hasPrefix("dense:")
+        case .tfq:
+            return !detected.format.hasPrefix("dense:") && !detected.format.hasPrefix("affine:")
         default:
             return false
         }
@@ -466,6 +468,9 @@ extension UniversalModelConverter {
             return EncodedTargetSummary(shards: res.shards, bytesAfter: res.bytesAfter)
         case .hiFloat4:
             let res = try await convertHiFloat4Directory(request: request, sourceURL: workingSource, outputURL: outputURL, onProgress: onProgress)
+            return EncodedTargetSummary(shards: res.shards, bytesAfter: res.bytesAfter)
+        case .tfq(let rateX2):
+            let res = try await convertTFQ6Directory(request: request, rateX2: rateX2, sourceURL: workingSource, outputURL: outputURL, onProgress: onProgress)
             return EncodedTargetSummary(shards: res.shards, bytesAfter: res.bytesAfter)
         case .strataSK(let bpw):
             let res = try await encodeStrataSKTarget(request: request, bpw: bpw, workingSource: workingSource, outputURL: outputURL, onProgress: onProgress)
