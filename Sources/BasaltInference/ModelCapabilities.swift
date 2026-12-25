@@ -108,7 +108,7 @@ struct ModelCapabilities: Equatable, Sendable {
     func allows(_ feature: Feature) -> Bool { verified.contains(feature) }
 
     func kvBits(_ precision: KVPrecision?) -> Int? {
-        allows(.kvQuantization) && precision?.turbo != true && precision?.isKVarN != true && precision?.isGaugeRoPE != true
+        allows(.kvQuantization) && precision?.turbo != true && precision?.isKVarN != true && precision?.isGaugeRoPE != true && precision?.isKIVI2 != true && precision?.isFP8 != true
             ? precision?.uniform.keyBits : nil
     }
 

@@ -68,7 +68,7 @@ struct ModelsConvertController: Sendable {
         if !Self.isSupportedRecipe(rawRecipe) {
             return ProviderErrorResponse.response(
                 status: .badRequest,
-                message: "Unsupported recipe '\(rawRecipe ?? "")'. Expected rtn, sinq, a-sinq, moe-rw, loftq, qpissa, or ir-qlora.",
+                message: "Unsupported recipe '\(rawRecipe ?? "")'. Expected rtn, sinq, a-sinq, moe-rw, loftq, qpissa, ir-qlora, autoround, omniquant, or spinquant.",
                 shape: .openAI)
         }
         let rawTarget = request.uri.queryParameters.get("target").map { String($0) } ?? "macaq:affine:4:64"
@@ -165,7 +165,7 @@ struct ModelsConvertController: Sendable {
             return .failure(RejectionError(response: badRequest("output_id must be a valid repo id (org/name), e.g. local/model-4bit.")))
         }
         guard isSupportedRecipe(req.recipe) else {
-            return .failure(RejectionError(response: badRequest("Unsupported recipe '\(req.recipe ?? "")'. Expected rtn, sinq, a-sinq, moe-rw, loftq, qpissa, or ir-qlora.")))
+            return .failure(RejectionError(response: badRequest("Unsupported recipe '\(req.recipe ?? "")'. Expected rtn, sinq, a-sinq, moe-rw, loftq, qpissa, ir-qlora, autoround, omniquant, or spinquant.")))
         }
         let recipe = parsedRecipe(req.recipe)
         guard recipe.supports(target: req.target) else {
@@ -208,7 +208,7 @@ extension ModelsConvertController {
 
     private static func validateHiFloat4Request(_ req: ModelConversionRequest) -> String? {
         switch req.target {
-        case .tfq, .fp8, .mxfp8, .mxfp6:
+        case .tfq, .fp8, .mxfp8, .mxfp6, .ggufKQuant:
             if req.containerFormat != .safetensors {
                 return "Target '\(req.target.specString)' requires safetensors container format."
             }

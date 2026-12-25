@@ -211,7 +211,7 @@ extension WeightConverter {
             let gamma = MLXArray.zeros([1], dtype: outDtype)
             eval(a, b, gamma)
             return (pack.serialized(base: base), [("lora_a", a), ("lora_b", b), ("irc_gamma", gamma)])
-        case .rtn, .sinq, .asinq, .moeRW:
+        case .rtn, .sinq, .asinq, .moeRW, .autoRound, .omniQuant, .spinQuant:
             throw Failure.refused("\(recipe.rawValue) does not emit an initial adapter")
         }
     }

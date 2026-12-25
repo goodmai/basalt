@@ -431,7 +431,7 @@ extension UniversalModelConverter {
         switch target {
         case .nf4:
             return detected.format.hasPrefix("affine:") && !detected.format.hasPrefix("affine:4:")
-        case .d4s4, .hiFloat4, .fp8, .mxfp8, .mxfp6:
+        case .d4s4, .hiFloat4, .fp8, .mxfp8, .mxfp6, .ggufKQuant:
             return !detected.format.hasPrefix("dense:")
         case .tfq:
             return !detected.format.hasPrefix("dense:") && !detected.format.hasPrefix("affine:")
@@ -472,6 +472,9 @@ extension UniversalModelConverter {
             return EncodedTargetSummary(shards: res.shards, bytesAfter: res.bytesAfter)
         case .strataSK(let bpw):
             let res = try await encodeStrataSKTarget(request: request, bpw: bpw, workingSource: workingSource, outputURL: outputURL, onProgress: onProgress)
+            return EncodedTargetSummary(shards: res.shards, bytesAfter: res.bytesAfter)
+        case .ggufKQuant(let preset):
+            let res = try await convertGGUFKQuantDirectory(request: request, preset: preset, sourceURL: workingSource, outputURL: outputURL, onProgress: onProgress)
             return EncodedTargetSummary(shards: res.shards, bytesAfter: res.bytesAfter)
         }
     }

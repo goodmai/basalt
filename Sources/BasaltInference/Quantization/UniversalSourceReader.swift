@@ -94,7 +94,7 @@ package enum UniversalSourceReader {
         if let brain = detectUniversalBrainCheckpoint(json, at: directory, bytes: bytes) {
             return brain
         }
-        return try detectThetaOrMagentaOrDense(json, at: directory, bytes: bytes)
+        return try detectExtendedOrThetaOrDense(json, at: directory, bytes: bytes)
     }
 
     static func detectDenseDType(_ json: [String: Any]) -> String {
@@ -166,7 +166,7 @@ package enum UniversalSourceReader {
         let mode = ((quant["mode"] as? String) ?? "affine").lowercased()
         let bits = (quant["bits"] as? Int) ?? 4
         let group = (quant["group_size"] as? Int) ?? 64
-        if json[StaticW4A8NativeLoader.configKey] != nil || hasActScales(in: directory) {
+        if json[StaticW4A8NativeLoader.configKey] != nil || (hasActScales(in: directory) && !isExtendedQuantConfig(quant)) {
             return DetectedSourceCheckpoint(
                 format: "qat-static-w4a8:\(bits):\(group)",
                 effectiveBPW: Double(bits) + 32.0 / Double(max(1, group)),
@@ -279,7 +279,7 @@ extension UniversalSourceReader {
             return summary
         }
         if isExternalHFQuantFormat(detected.format) {
-            return try exportExternalHFQuantDense(from: source, to: output, dtype: dtype, onStep: onStep)
+            return try exportExternalHFQuantDense(format: detected.format, from: source, to: output, dtype: dtype, onStep: onStep)
         }
         if isWave25ExternalFormat(detected.format) {
             return try exportWave25CanonicalDense(format: detected.format, from: source, to: output, dtype: dtype, onStep: onStep)

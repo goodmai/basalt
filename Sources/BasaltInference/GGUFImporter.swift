@@ -100,6 +100,7 @@ package struct GGUFImporter: Sendable {
     }
 
     package func run(output: URL, template: URL) throws -> Summary {
+        try guardIKLlamaSupport()
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
         var writer = ShardWriter(directory: output, maxBytes: 4 << 30, metadata: ["format": "mlx"])
         var (summary, layers, natives) = (Summary(), [String: LayerQuant](), [String: GGUFNativeLoader.Entry]())
@@ -126,6 +127,13 @@ package struct GGUFImporter: Sendable {
                 summary.bytes += result.arrays.values.reduce(0) { $0 + $1.nbytes }
                 try writer.add(result.arrays)
             }
+        }
+        for ikTensor in file.ikLlamaTensors {
+            guard let result = try importIKLlamaTensor(ikTensor, summary: &summary) else { continue }
+            if let lq = result.layerQuant { layers[lq.base] = lq.quant }
+            summary.tensors += 1
+            summary.bytes += result.arrays.values.reduce(0) { $0 + $1.nbytes }
+            try writer.add(result.arrays)
         }
         _ = try writer.finish()
         try writeConfig(template: template, output: output, layers: layers, natives: natives)
@@ -252,7 +260,7 @@ extension GGUFImporter {
         return [64, 32].first { columns.isMultiple(of: $0) }
     }
 
-    private func applyTransform(_ weight: MLXArray, plan: GGUFTensorPlan, tensor: GGUFTensor, rows: Int) -> MLXArray {
+    func applyTransform(_ weight: MLXArray, plan: GGUFTensorPlan, tensor: GGUFTensor, rows: Int) -> MLXArray {
         switch plan.transform {
         case .none:
             if weight.ndim == 1, plan.target.hasSuffix(".mlp.shared_expert_gate.weight") {

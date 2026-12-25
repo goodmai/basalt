@@ -90,13 +90,13 @@ public struct ConvertModelSheet: View {
             targetParameters(draft)
             Picker("Container Format", selection: binding(draft, \.containerFormat, refreshOutput: true)) {
                 Text("Safetensors").tag(ModelContainerFormat.safetensors)
-                if ![.hiFloat4, .tfq, .fp8E4M3, .fp8E5M2, .mxfp8, .mxfp6E3M2, .mxfp6E2M3].contains(draft.family) {
+                if ![.hiFloat4, .tfq, .fp8E4M3, .fp8E5M2, .mxfp8, .mxfp6E3M2, .mxfp6E2M3, .ggufKQuant].contains(draft.family) {
                     Text("BSLT (.bslt)").tag(ModelContainerFormat.bslt)
                     Text("Strata (.strata)").tag(ModelContainerFormat.strata)
                 }
             }
             .pickerStyle(.segmented)
-            .disabled([.hiFloat4, .tfq, .fp8E4M3, .fp8E5M2, .mxfp8, .mxfp6E3M2, .mxfp6E2M3].contains(draft.family))
+            .disabled([.hiFloat4, .tfq, .fp8E4M3, .fp8E5M2, .mxfp8, .mxfp6E3M2, .mxfp6E2M3, .ggufKQuant].contains(draft.family))
         }
         .padding(12)
         .adaptiveGlass(.chromeRegular, in: .rect(cornerRadius: 12))
@@ -138,7 +138,7 @@ extension ConvertModelSheet {
             recipePicker(draft)
         case .mxfp4, .nvfp4:
             recipePicker(draft)
-        case .qtip, .qtipBudget, .gsqRCO, .strataSK, .tfq, .ggufQ2_0, .d4s4, .hiFloat4, .fp8E4M3, .fp8E5M2, .mxfp8, .mxfp6E3M2, .mxfp6E2M3, .dense, .gaugeRoPE, .tucker3dGaugeRoPE:
+        case .qtip, .qtipBudget, .gsqRCO, .strataSK, .tfq, .ggufQ2_0, .ggufKQuant, .d4s4, .hiFloat4, .fp8E4M3, .fp8E5M2, .mxfp8, .mxfp6E3M2, .mxfp6E2M3, .dense, .gaugeRoPE, .tucker3dGaugeRoPE:
             rateBudgetAndKVParameters(draft)
         case .lamqTrellis, .lamqLloydMax, .lamqNested4:
             lamqParameters(draft)
@@ -174,6 +174,8 @@ extension ConvertModelSheet {
             }
         case .strataSK:
             strataSKParameters(draft)
+        case .ggufKQuant:
+            ggufKQuantParameters(draft)
         case .tfq:
             VStack(alignment: .leading, spacing: 4) {
                 Text(String(format: NSLocalizedString("TFQ Rate: %@ bpw", comment: ""), String(format: "%.1f", draft.tfqBPW)))
@@ -315,6 +317,9 @@ extension ConvertModelSheet {
         case .loftq: "LoftQ (Residual + Init)"
         case .qpissa: "QPiSSA (SVD Residual)"
         case .irQLoRA: "IR-QLoRA (IEQ + Init)"
+        case .autoRound: "AutoRound"
+        case .omniQuant: "OmniQuant"
+        case .spinQuant: "SpinQuant"
         }
     }
 }

@@ -115,6 +115,19 @@ public struct GGUFWriterCore: Sendable {
 }
 
 extension GGUFWriterCore {
+    static func validateTensorPayload(dims: [Int], type: GGMLType, payloadCount: Int, name: String) throws(BasaltError) -> Int {
+        let expected = try expectedByteCount(dims: dims, type: type, name: name)
+        guard payloadCount == expected else {
+            throw .invalidRequestStructure(details: "GGUF tensor '\(name)' payload size \(payloadCount) != expected \(expected)")
+        }
+        return expected
+    }
+
+    static func paddingCount(for size: Int, alignment: Int) -> Int { paddingBytes(for: size, alignment: alignment) }
+    static func appendValue(_ value: GGUFValue, key: String, depth: Int, into out: inout Data) throws(BasaltError) { try putValue(value, key: key, depth: depth, into: &out) }
+    static func appendString(_ text: String, into out: inout Data) { putString(text, into: &out) }
+    static func appendInt<T: FixedWidthInteger>(_ value: T, into out: inout Data) { put(value, into: &out) }
+
     private static func expectedByteCount(dims: [Int], type: GGMLType, name: String) throws(BasaltError) -> Int {
         guard (1 ... 4).contains(dims.count) else {
             throw .invalidRequestStructure(details: "GGUF tensor '\(name)' rank must be in 1...4, got \(dims.count)")
@@ -159,11 +172,39 @@ extension GGUFWriterCore {
         return remainder == 0 ? 0 : alignment - remainder
     }
 
+    private static let uint32KeySuffixes = [
+        ".block_count", ".embedding_length", ".feed_forward_length",
+        ".context_length", ".head_count", ".head_count_kv",
+        ".key_length", ".value_length",
+    ]
+    private static let uint32ExactKeys: Set<String> = [
+        "general.alignment", "general.file_type",
+        "tokenizer.ggml.bos_token_id", "tokenizer.ggml.eos_token_id", "tokenizer.ggml.padding_token_id",
+    ]
+    private static let float32KeySuffixes = [
+        ".layer_norm_rms_epsilon", ".rope.freq_base",
+    ]
+    private static let int32KeyNames: Set<String> = [
+        "tokenizer.ggml.token_type",
+    ]
+
+    private static func isUInt32Key(_ key: String) -> Bool {
+        uint32ExactKeys.contains(key) || uint32KeySuffixes.contains(where: { key.hasSuffix($0) })
+    }
+
+    private static func isInt32Key(_ key: String) -> Bool {
+        int32KeyNames.contains(key)
+    }
+
+    private static func isFloat32Key(_ key: String) -> Bool {
+        float32KeySuffixes.contains(where: { key.hasSuffix($0) })
+    }
+
     private static func valueTypeCode(_ value: GGUFValue, key: String) -> UInt32 {
         switch value {
-        case .int: 11
-        case .uint: key == "general.alignment" ? 4 : 10
-        case .float: 12
+        case .int: isInt32Key(key) ? 5 : 11
+        case .uint: isUInt32Key(key) ? 4 : 10
+        case .float: isFloat32Key(key) ? 6 : 12
         case .bool: 7
         case .string: 8
         case .array: 9
@@ -178,27 +219,55 @@ extension GGUFWriterCore {
 
     private static func putValuePayload(_ value: GGUFValue, key: String, depth: Int, into out: inout Data) throws(BasaltError) {
         switch value {
-        case .int(let v): put(v, into: &out)
-        case .uint(let v):
-            if key == "general.alignment" { put(UInt32(v), into: &out) } else { put(v, into: &out) }
-        case .float(let v): put(v.bitPattern, into: &out)
+        case .int(let v): try putIntValue(v, key: key, into: &out)
+        case .uint(let v): try putUIntValue(v, key: key, into: &out)
+        case .float(let v): try putFloatValue(v, key: key, into: &out)
         case .bool(let v): put(v ? UInt8(1) : UInt8(0), into: &out)
         case .string(let v): putString(v, into: &out)
-        case .array(let items):
-            guard depth < 4 else {
-                throw .invalidRequestStructure(details: "GGUF metadata array '\(key)' exceeds max depth 4")
-            }
-            guard let first = items.first else {
-                throw .invalidRequestStructure(details: "GGUF metadata array '\(key)' cannot be empty")
-            }
-            let elementCode = valueTypeCode(first, key: "")
-            for item in items where valueTypeCode(item, key: "") != elementCode {
-                throw .invalidRequestStructure(details: "GGUF metadata array '\(key)' has mixed value types")
-            }
-            put(elementCode, into: &out)
-            put(UInt64(items.count), into: &out)
-            for item in items { try putValuePayload(item, key: "", depth: depth + 1, into: &out) }
+        case .array(let items): try putArrayValue(items, key: key, depth: depth, into: &out)
         }
+    }
+
+    private static func putIntValue(_ v: Int64, key: String, into out: inout Data) throws(BasaltError) {
+        guard isInt32Key(key) else { put(v, into: &out); return }
+        guard let narrow = Int32(exactly: v) else {
+            throw .invalidRequestStructure(details: "GGUF metadata '\(key)' value \(v) exceeds Int32 range")
+        }
+        put(narrow, into: &out)
+    }
+
+    private static func putUIntValue(_ v: UInt64, key: String, into out: inout Data) throws(BasaltError) {
+        guard isUInt32Key(key) else { put(v, into: &out); return }
+        guard let narrow = UInt32(exactly: v) else {
+            throw .invalidRequestStructure(details: "GGUF metadata '\(key)' value \(v) exceeds UInt32.max")
+        }
+        put(narrow, into: &out)
+    }
+
+    private static func putFloatValue(_ v: Double, key: String, into out: inout Data) throws(BasaltError) {
+        guard isFloat32Key(key) else { put(v.bitPattern, into: &out); return }
+        let f32 = Float(v)
+        guard f32.isFinite else {
+            throw .invalidRequestStructure(details: "GGUF metadata '\(key)' value \(v) is not finite Float32")
+        }
+        put(f32.bitPattern, into: &out)
+    }
+
+    private static func putArrayValue(_ items: [GGUFValue], key: String, depth: Int, into out: inout Data) throws(BasaltError) {
+        guard depth < 4 else {
+            throw .invalidRequestStructure(details: "GGUF metadata array '\(key)' exceeds max depth 4")
+        }
+        guard let first = items.first else {
+            throw .invalidRequestStructure(details: "GGUF metadata array '\(key)' cannot be empty")
+        }
+        let elementKey = isInt32Key(key) ? key : ""
+        let elementCode = valueTypeCode(first, key: elementKey)
+        for item in items where valueTypeCode(item, key: elementKey) != elementCode {
+            throw .invalidRequestStructure(details: "GGUF metadata array '\(key)' has mixed value types")
+        }
+        put(elementCode, into: &out)
+        put(UInt64(items.count), into: &out)
+        for item in items { try putValuePayload(item, key: elementKey, depth: depth + 1, into: &out) }
     }
 
     private static func putString(_ text: String, into out: inout Data) {

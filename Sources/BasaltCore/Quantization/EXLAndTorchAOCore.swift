@@ -171,7 +171,7 @@ public enum ExtendedExternalQuantDetector {
     private static func parseQuantConfig(_ quant: [String: Any], path: String) throws(BasaltError) -> ExtendedExternalQuantFormat? {
         switch normalizedString(quant["quant_method"]) {
         case "exl2", "exllamav2":
-            return .exl2(EXL2Config(bits: parseDouble(quant["bits"] ?? quant["bpw"]) ?? 4.0, headBits: parseInt(quant["head_bits"]), ignoredModules: parseIgnored(quant)))
+            return .exl2(EXL2Config(bits: (try parseStrictDouble(quant["bits"] ?? quant["bpw"], key: "bits", path: path)) ?? 4.0, headBits: try parseStrictInt(quant["head_bits"], key: "head_bits", path: path), ignoredModules: parseIgnored(quant)))
         case "exl3", "exllamav3":
             return .exl3(try parseEXL3(quant, path: path))
         case "torchao":
@@ -180,12 +180,13 @@ public enum ExtendedExternalQuantDetector {
             return .smoothQuant(try parseSmoothQuant(quant, path: path))
         case "fbgemm_fp8", "fbgemm-fp8":
             let fmt = normalizedString(quant["fmt"])
-            return .fbgemmFP8(FBGEMMFP8Config(fmt: fmt.isEmpty ? "e4m3" : fmt, activationScaleUbound: parseDouble(quant["activation_scale_ub"]), ignoredModules: parseIgnored(quant)))
+            return .fbgemmFP8(FBGEMMFP8Config(fmt: fmt.isEmpty ? "e4m3" : fmt, activationScaleUbound: try parseStrictDouble(quant["activation_scale_ub"], key: "activation_scale_ub", path: path), ignoredModules: parseIgnored(quant)))
         case "compressed-tensors":
-            return parseCompressedSmoothQuant(quant)
+            return try parseCompressedSmoothQuant(quant, path: path)
         default:
             let quantType = normalizedString(quant["quant_type"] ?? quant["_type"])
-            return matchTorchAOVariant(quantType).map { .torchAO(buildTorchAOConfig(variant: $0, quant: quant)) }
+            guard let variant = matchTorchAOVariant(quantType) else { return nil }
+            return .torchAO(try buildTorchAOConfig(variant: variant, quant: quant, path: path))
         }
     }
 
@@ -200,12 +201,12 @@ public enum ExtendedExternalQuantDetector {
     }
 
     private static func parseEXL3(_ quant: [String: Any], path: String) throws(BasaltError) -> EXL3Config {
-        let blockSize = parseInt(quant["hadamard_block_size"] ?? quant["block_size"]) ?? 128
+        let blockSize = (try parseStrictInt(quant["hadamard_block_size"] ?? quant["block_size"], key: "hadamard_block_size", path: path)) ?? 128
         guard EXL3HadamardCore.isPowerOfTwo(blockSize) else {
             throw .modelConfigurationInvalid(path: path, reason: "exl3 hadamard_block_size must be a power of two, got \(blockSize)")
         }
         let cb = normalizedString(quant["codebook"])
-        return EXL3Config(bits: parseDouble(quant["bits"] ?? quant["bpw"] ?? quant["quant_bits"]) ?? 4.0, headBits: parseInt(quant["head_bits"]), codebook: cb.isEmpty ? "mcg" : cb, hadamardBlockSize: blockSize, ignoredModules: parseIgnored(quant))
+        return EXL3Config(bits: (try parseStrictDouble(quant["bits"] ?? quant["bpw"] ?? quant["quant_bits"], key: "bits", path: path)) ?? 4.0, headBits: try parseStrictInt(quant["head_bits"], key: "head_bits", path: path), codebook: cb.isEmpty ? "mcg" : cb, hadamardBlockSize: blockSize, ignoredModules: parseIgnored(quant))
     }
 
     private static func parseTorchAO(_ quant: [String: Any], path: String) throws(BasaltError) -> TorchAOQuantConfig {
@@ -214,13 +215,13 @@ public enum ExtendedExternalQuantDetector {
         guard let variant = matchTorchAOVariant(rawType) else {
             throw .modelConfigurationInvalid(path: path, reason: "unsupported torchao variant '\(rawType)'")
         }
-        return buildTorchAOConfig(variant: variant, quant: nested ?? quant)
+        return try buildTorchAOConfig(variant: variant, quant: nested ?? quant, path: path)
     }
 
-    private static func buildTorchAOConfig(variant: TorchAOQuantVariant, quant: [String: Any]) -> TorchAOQuantConfig {
+    private static func buildTorchAOConfig(variant: TorchAOQuantVariant, quant: [String: Any], path: String) throws(BasaltError) -> TorchAOQuantConfig {
         TorchAOQuantConfig(
             variant: variant,
-            groupSize: parseInt(quant["group_size"]) ?? (variant == .int4WeightOnly ? 128 : -1),
+            groupSize: (try parseStrictInt(quant["group_size"], key: "group_size", path: path)) ?? (variant == .int4WeightOnly ? 128 : -1),
             zeroPointDomain: (quant["zero_point_domain"] as? String)?.lowercased(),
             ignoredModules: parseIgnored(quant)
         )
@@ -235,25 +236,25 @@ public enum ExtendedExternalQuantDetector {
     }
 
     private static func parseSmoothQuant(_ quant: [String: Any], path: String) throws(BasaltError) -> SmoothQuantConfig {
-        let bits = parseInt(quant["bits"]) ?? 8
+        let bits = (try parseStrictInt(quant["bits"], key: "bits", path: path)) ?? 8
         guard bits == 8 else {
             throw .modelConfigurationInvalid(path: path, reason: "smoothquant only supports 8-bit W8A8, got bits=\(bits)")
         }
         return SmoothQuantConfig(
             bits: bits,
-            perChannel: parseBool(quant["per_channel"] ?? quant["weight_per_channel"]) ?? true,
-            activationDynamic: parseBool(quant["activation_dynamic"] ?? quant["dynamic"]) ?? true,
-            alpha: parseDouble(quant["alpha"]),
+            perChannel: (try parseStrictBool(quant["per_channel"] ?? quant["weight_per_channel"], key: "per_channel", path: path)) ?? true,
+            activationDynamic: (try parseStrictBool(quant["activation_dynamic"] ?? quant["dynamic"], key: "activation_dynamic", path: path)) ?? true,
+            alpha: try parseStrictDouble(quant["alpha"], key: "alpha", path: path),
             ignoredModules: parseIgnored(quant)
         )
     }
 
-    private static func parseCompressedSmoothQuant(_ quant: [String: Any]) -> ExtendedExternalQuantFormat? {
+    private static func parseCompressedSmoothQuant(_ quant: [String: Any], path: String) throws(BasaltError) -> ExtendedExternalQuantFormat? {
         guard let groups = quant["config_groups"] as? [String: Any] else { return nil }
         for key in groups.keys.sorted() {
             guard let group = groups[key] as? [String: Any],
                   let weights = group["weights"] as? [String: Any],
-                  parseInt(weights["num_bits"]) == 8,
+                  (try parseStrictInt(weights["num_bits"], key: "num_bits", path: path)) == 8,
                   normalizedString(weights["type"]) == "int" else { continue }
             return .smoothQuant(SmoothQuantConfig(bits: 8, perChannel: normalizedString(weights["strategy"]) != "tensor", ignoredModules: parseIgnored(quant)))
         }
@@ -271,9 +272,6 @@ public enum ExtendedExternalQuantDetector {
         return []
     }
 
-    private static func parseInt(_ raw: Any?) -> Int? { (raw as? Int) ?? (raw as? NSNumber)?.intValue }
-    private static func parseDouble(_ raw: Any?) -> Double? { (raw as? Double) ?? (raw as? NSNumber)?.doubleValue }
-    private static func parseBool(_ raw: Any?) -> Bool? { (raw as? Bool) ?? (raw as? NSNumber)?.boolValue }
 }
 
 public enum EXL2DecoderCore {

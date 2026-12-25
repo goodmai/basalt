@@ -139,7 +139,7 @@ extension ConvertSubcommand {
 extension ConvertSubcommand {
     private func validateHiFloat4Flags(target: QuantizationTarget) throws {
         switch target {
-        case .tfq, .fp8, .mxfp8, .mxfp6:
+        case .tfq, .fp8, .mxfp8, .mxfp6, .ggufKQuant:
             if container != .safetensors {
                 throw ValidationError("--to \(target.specString) requires safetensors output format")
             }

@@ -5,8 +5,9 @@ import BasaltInference
 extension ServeCommand {
     func validatePagedKV() throws {
         guard experimental.pagedKV else { return }
-        if kvCache.bits != nil || kvCache.zoned || kvCache.headSplit != nil || kvCache.questTopK != nil {
-            throw ValidationError("--experimental-paged-kv pages plain full-precision keys and values; it does not combine with --kv-bits, --kv-zones, --kv-head-split, --quest-top-k or --attention-backend")
+        let fp8Paged = kvCache.bits?.fixedPrecision?.isFP8 == true
+        if (kvCache.bits != nil && !fp8Paged) || kvCache.zoned || kvCache.headSplit != nil || kvCache.questTopK != nil {
+            throw ValidationError("--experimental-paged-kv pages plain full-precision or FP8 (fp8_e4m3, fp8_e5m2) keys and values; it does not combine with other --kv-bits modes, --kv-zones, --kv-head-split, --quest-top-k or --attention-backend")
         }
         if kvCache.attentionBackend != .standard || experimental.kvSharedRow || experimental.kvUnrotatedKey {
             throw ValidationError("--experimental-paged-kv does not combine with --attention-backend, --experimental-kv-shared-row or --experimental-kv-unrotated-key")

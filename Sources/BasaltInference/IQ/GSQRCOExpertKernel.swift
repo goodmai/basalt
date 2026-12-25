@@ -512,6 +512,13 @@ package final class GSQRCOSwitchLinear: SwitchLinear {
 
     public override func callAsFunction(_ x: MLXArray, _ indices: MLXArray, sortedIndices: Bool = false) -> MLXArray {
         if !useMetalKernel || training { return referenceForward(x, indices) }
+        if Device.defaultDevice() == .gpu,
+           GGUFMoEMetalKernels.supportsSwitchLinear(type: spec.type),
+           let fused = GGUFMoEMetalKernels.dispatchSwitchLinear(
+               x: x, indices: indices, weights: packedWeight, spec: spec, bias: expertBias
+           ) {
+            return fused
+        }
         return GSQRCOExpertMetal.gatherMatmul(x, packed: packedWeight, indices: indices, spec: spec, bias: expertBias)
     }
 
