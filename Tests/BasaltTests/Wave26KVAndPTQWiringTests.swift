@@ -230,3 +230,172 @@ struct Wave26PTQRecipeWiringTests {
         }
     }
 }
+
+extension Wave26KVAndPTQWiringTests {
+    @Test("GPU FP8 E4M3FN and E5M2 quantize/dequantize match CPU scalar reference across boundaries, subnormals, Inf, and NaN")
+    func gpuFP8MatchesCPUReference() throws {
+        let samples: [Float] = [
+            0.0, -0.0, 1e-7, -1e-7, 1.0 / 512.0, -1.0 / 512.0, 1.0 / 64.0, -0.5, 1.0,
+            1.5, 12.25, -37.5, 448.0, -448.0, 1024.0, -1024.0, 57_344.0, -57_344.0,
+            100_000.0, -100_000.0, .infinity, -.infinity, .nan, 0.25,
+            57_344.0, Float(1.125).nextUp, Float(1.125).nextDown, Float(1.375),
+            Float(1.375).nextUp, Float(1.375).nextDown, Float(0.0000152587890625), Float(0.000030517578125),
+            Float(0.00000762939453125), Float(0.00002288818359375), Float(0.00006103515625).nextDown, 0.0,
+        ]
+        let tensor = MLXArray(samples, [1, 1, 3, 12])
+        for format in FP8KVFormat.allCases {
+            let gpuQ = FP8PagedKVMetaKernels.quantizeToFP8(tensor, format: format)
+            eval(gpuQ.codes, gpuQ.scales)
+            let gpuCodes = contiguous(gpuQ.codes).asArray(UInt8.self)
+            let gpuScales = contiguous(gpuQ.scales).asArray(Float.self)
+            let transposed = samples
+            for tok in 0 ..< 3 {
+                let slice = Array(transposed[(tok * 12) ..< ((tok + 1) * 12)])
+                let maxAbs = slice.filter(\.isFinite).map(abs).max() ?? 0
+                let refScale = maxAbs > 0 ? maxAbs / format.maxFinite : 1.0
+                #expect(abs(gpuScales[tok] - refScale) <= 1e-5 * max(1.0, refScale))
+                for d in 0 ..< 12 {
+                    let refCode = FP8PagedKVMetaKernels.encodeFP8(slice[d] / refScale, format: format)
+                    let gotCode = gpuCodes[tok * 12 + d]
+                    if slice[d].isNaN {
+                        #expect(FP8PagedKVMetaKernels.decodeFP8(gotCode, format: format).isNaN)
+                    } else if format == .e5m2 {
+                        #expect(gotCode == refCode, "e5m2 tok=\(tok) d=\(d) val=\(slice[d]) got=\(gotCode) ref=\(refCode)")
+                    } else {
+                        let gotVal = FP8PagedKVMetaKernels.decodeFP8(gotCode, format: format)
+                        let refVal = FP8PagedKVMetaKernels.decodeFP8(refCode, format: format)
+                        #expect(abs(gotVal - refVal) <= 1e-5 * max(1.0, abs(refVal)))
+                    }
+                }
+            }
+
+            let allBytes = (0 ..< 256).map(UInt8.init)
+            let byteArr = MLXArray(allBytes, [1, 1, 1, 256])
+            let unitScales = MLXArray.ones([1, 1, 1], dtype: .float32)
+            let gpuDQ = contiguous(FP8PagedKVMetaKernels.dequantizeFromFP8(codes: byteArr, scales: unitScales, format: format, dtype: .float32)).asArray(Float.self)
+            for b in 0 ..< 256 {
+                let ref = FP8PagedKVMetaKernels.decodeFP8(UInt8(b), format: format)
+                let got = gpuDQ[b]
+                if ref.isNaN {
+                    #expect(got.isNaN)
+                } else if ref.isInfinite {
+                    #expect(got == ref)
+                } else {
+                    #expect(abs(got - ref) <= 1e-6 * max(1.0, abs(ref)))
+                }
+            }
+        }
+    }
+
+    @Test("GPU KIVI2BitKVCache matches CPU KIVI2BitKVCodec for aligned and odd headDim across fp16/fp32 and preserves prefix on late NaN")
+    func gpuKIVI2MatchesCPUAndPreservesPrefix() throws {
+        for precision in [KIVIScalePrecision.fp16, .fp32] {
+            for headDim in [16, 13] {
+                let count = 1 * 2 * 8 * headDim
+                let kVals = (0 ..< count).map { Float(sin(Double($0) * 0.37) * 2.5) }
+                let vVals = (0 ..< count).map { Float(cos(Double($0) * 0.29) * 1.75) }
+                let cache = KIVI2BitKVCache(residualWindowSize: 0, flushChunkSize: 8, precision: precision)
+                let out = cache.update(keys: MLXArray(kVals, [1, 2, 8, headDim]), values: MLXArray(vVals, [1, 2, 8, headDim]))
+                eval(out.0, out.1)
+                #expect(cache.quantizedTokenCount == 8 && !cache.denseFallbackActive)
+                let gotK = contiguous(out.0.asType(.float32)).asArray(Float.self)
+                let gotV = contiguous(out.1.asType(.float32)).asArray(Float.self)
+                let cfg = KIVI2BitConfig(precision: precision, residualWindowSize: 0)
+                let plane = 8 * headDim
+                for h in 0 ..< 2 {
+                    let start = h * plane
+                    let refK = KIVI2BitKVCodec.decodeKeys(try KIVI2BitKVCodec.encodeKeys(Array(kVals[start ..< (start + plane)]), seqLen: 8, headDim: headDim, config: cfg))
+                    let refV = KIVI2BitKVCodec.decodeValues(try KIVI2BitKVCodec.encodeValues(Array(vVals[start ..< (start + plane)]), seqLen: 8, headDim: headDim, config: cfg))
+                    for i in 0 ..< plane {
+                        #expect(abs(gotK[start + i] - refK[i]) < 1e-4, "K mismatch p=\(precision) d=\(headDim) h=\(h) i=\(i)")
+                        #expect(abs(gotV[start + i] - refV[i]) < 1e-4, "V mismatch p=\(precision) d=\(headDim) h=\(h) i=\(i)")
+                    }
+                }
+            }
+        }
+        let lateNaN = KIVI2BitKVCache(residualWindowSize: 0, flushChunkSize: 4, precision: .fp16)
+        let kPreVals = (0 ..< 32).map { Float(0.5) + Float($0) * Float(0.01) }
+        let vPreVals = (0 ..< 32).map { Float(-0.25) - Float($0) * Float(0.02) }
+        let first = lateNaN.update(keys: MLXArray(kPreVals, [1, 1, 4, 8]), values: MLXArray(vPreVals, [1, 1, 4, 8]))
+        eval(first.0, first.1)
+        let prefixK = contiguous(first.0.asType(.float32)).asArray(Float.self)
+        let prefixV = contiguous(first.1.asType(.float32)).asArray(Float.self)
+        #expect(lateNaN.quantizedTokenCount == 4 && !lateNaN.denseFallbackActive)
+        var badK = (0 ..< 32).map { Float(1.0) + Float($0) * Float(0.03) }
+        badK[3] = .nan
+        let vSufVals = (0 ..< 32).map { Float(0.125) + Float($0) * Float(0.05) }
+        let after = lateNaN.update(keys: MLXArray(badK, [1, 1, 4, 8]), values: MLXArray(vSufVals, [1, 1, 4, 8]))
+        eval(after.0, after.1)
+        let st = lateNaN.state
+        eval(st[0], st[1])
+        #expect(lateNaN.denseFallbackActive && lateNaN.flushFailureCount == 1 && lateNaN.quantizedTokenCount == 0 && lateNaN.offset == 8)
+        for pair in [(after.0, after.1), (st[0], st[1])] {
+            let gotK = contiguous(pair.0.asType(.float32)).asArray(Float.self)
+            let gotV = contiguous(pair.1.asType(.float32)).asArray(Float.self)
+            #expect(Array(gotK[0 ..< 32]) == prefixK && Array(gotV[0 ..< 32]) == prefixV)
+            #expect(gotK[35].isNaN && Array(gotV[32 ..< 64]) == vSufVals)
+        }
+        let nextK = (0 ..< 16).map { Float(2.0) + Float($0) * Float(0.04) }
+        let nextV = (0 ..< 16).map { Float(-1.0) - Float($0) * Float(0.04) }
+        let third = lateNaN.update(keys: MLXArray(nextK, [1, 1, 2, 8]), values: MLXArray(nextV, [1, 1, 2, 8]))
+        eval(third.0, third.1)
+        let thirdK = contiguous(third.0.asType(.float32)).asArray(Float.self)
+        let thirdV = contiguous(third.1.asType(.float32)).asArray(Float.self)
+        #expect(lateNaN.denseFallbackActive && lateNaN.offset == 10 && thirdK[35].isNaN)
+        #expect(Array(thirdK[0 ..< 32]) == prefixK && Array(thirdV[0 ..< 32]) == prefixV)
+        #expect(Array(thirdV[32 ..< 64]) == vSufVals && Array(thirdK[64 ..< 80]) == nextK && Array(thirdV[64 ..< 80]) == nextV)
+    }
+}
+
+extension Wave26KVAndPTQWiringTests {
+    @Test("GPU KIVI2BitKVCache matches CPU ties-away-from-zero rounding for K and V across fp16/fp32 and rejects zero-width appends")
+    func gpuKIVI2TiesAwayAndZeroWidthGuard() throws {
+        let lane0: [Float] = [0, 0.5, 2.5, 3]
+        let lane1: [Float] = [0, 1.5, 2.5, 3]
+        let vVals = lane0 + lane1 + lane0 + lane1
+        var kVals = [Float](repeating: 0, count: 16)
+        for t in 0 ..< 4 {
+            kVals[t * 4 + 0] = lane0[t]
+            kVals[t * 4 + 1] = lane1[t]
+            kVals[t * 4 + 2] = lane0[t]
+            kVals[t * 4 + 3] = lane1[t]
+        }
+        let expected0: [Float] = [0, 1, 3, 3]
+        let expected1: [Float] = [0, 2, 3, 3]
+        for precision in [KIVIScalePrecision.fp16, .fp32] {
+            let cache = KIVI2BitKVCache(residualWindowSize: 0, flushChunkSize: 4, precision: precision)
+            let out = cache.update(keys: MLXArray(kVals, [1, 1, 4, 4]), values: MLXArray(vVals, [1, 1, 4, 4]))
+            eval(out.0, out.1)
+            let gotK = contiguous(out.0.asType(.float32)).asArray(Float.self)
+            let gotV = contiguous(out.1.asType(.float32)).asArray(Float.self)
+            let cfg = KIVI2BitConfig(precision: precision, residualWindowSize: 0)
+            let refK = KIVI2BitKVCodec.decodeKeys(try KIVI2BitKVCodec.encodeKeys(kVals, seqLen: 4, headDim: 4, config: cfg))
+            let refV = KIVI2BitKVCodec.decodeValues(try KIVI2BitKVCodec.encodeValues(vVals, seqLen: 4, headDim: 4, config: cfg))
+            #expect(gotK == refK && gotV == refV)
+            #expect(Array(gotV[0 ..< 4]) == expected0 && Array(gotV[4 ..< 8]) == expected1)
+            for t in 0 ..< 4 {
+                #expect(gotK[t * 4 + 0] == expected0[t] && gotK[t * 4 + 1] == expected1[t])
+            }
+        }
+        let emptyGuard = KIVI2BitKVCache(residualWindowSize: 0, flushChunkSize: 4, precision: .fp16)
+        let emptyZeroOut = emptyGuard.update(keys: MLXArray.zeros([1, 1, 4, 0], dtype: .float32), values: MLXArray.zeros([1, 1, 4, 0], dtype: .float32))
+        eval(emptyZeroOut.0, emptyZeroOut.1)
+        #expect(emptyGuard.offset == 0 && emptyGuard.state.isEmpty && emptyGuard.quantizedTokenCount == 0 && !emptyGuard.denseFallbackActive)
+        let recovered = emptyGuard.update(keys: MLXArray(kVals, [1, 1, 4, 4]), values: MLXArray(vVals, [1, 1, 4, 4]))
+        eval(recovered.0, recovered.1)
+        #expect(emptyGuard.offset == 4 && emptyGuard.quantizedTokenCount == 4 && !emptyGuard.denseFallbackActive)
+        let guardCache = KIVI2BitKVCache(residualWindowSize: 0, flushChunkSize: 4, precision: .fp16)
+        let valid = guardCache.update(keys: MLXArray(kVals, [1, 1, 4, 4]), values: MLXArray(vVals, [1, 1, 4, 4]))
+        eval(valid.0, valid.1)
+        let savedK = contiguous(valid.0.asType(.float32)).asArray(Float.self)
+        let savedV = contiguous(valid.1.asType(.float32)).asArray(Float.self)
+        #expect(contiguous(recovered.0.asType(.float32)).asArray(Float.self) == savedK && contiguous(recovered.1.asType(.float32)).asArray(Float.self) == savedV)
+        let zeroOut = guardCache.update(keys: MLXArray.zeros([1, 1, 4, 0], dtype: .float32), values: MLXArray.zeros([1, 1, 4, 0], dtype: .float32))
+        eval(zeroOut.0, zeroOut.1)
+        let st = guardCache.state
+        eval(st[0], st[1])
+        #expect(guardCache.offset == 4 && guardCache.quantizedTokenCount == 4 && !guardCache.denseFallbackActive)
+        #expect(contiguous(st[0].asType(.float32)).asArray(Float.self) == savedK)
+        #expect(contiguous(st[1].asType(.float32)).asArray(Float.self) == savedV)
+    }
+}

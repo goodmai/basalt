@@ -12,39 +12,61 @@ extension FP8KVFormat {
 extension FP8PagedKVMetaKernels {
     package static func quantizeToFP8(_ tensor: MLXArray, format: FP8KVFormat) -> (codes: MLXArray, scales: MLXArray) {
         precondition(tensor.ndim == 4, "quantizeToFP8 expects [B, H_kv, L, D]")
-        let (batch, kvHeads, seqLen, headDim) = (tensor.dim(0), tensor.dim(1), tensor.dim(2), tensor.dim(3))
-        let host = contiguous(tensor.transposed(0, 2, 1, 3).asType(.float32)).asArray(Float.self)
-        let numVecs = batch * seqLen * kvHeads
-        var codes = [UInt8](repeating: 0, count: numVecs * headDim)
-        var scales = [Float](repeating: 1.0, count: numVecs)
-        let maxFinite = format.maxFinite
-        for v in 0 ..< numVecs {
-            let base = v * headDim
-            var maxAbs: Float = 0
-            for d in 0 ..< headDim {
-                let mag = abs(host[base + d])
-                if mag.isFinite && mag > maxAbs { maxAbs = mag }
-            }
-            let scale = maxAbs > 0 ? (maxAbs / maxFinite) : 1.0
-            let invScale = 1.0 / scale
-            scales[v] = scale
-            for d in 0 ..< headDim { codes[base + d] = encodeFP8(host[base + d] * invScale, format: format) }
+        let x = contiguous(tensor.transposed(0, 2, 1, 3).asType(.float32))
+        let (batch, seqLen, kvHeads, headDim) = (x.dim(0), x.dim(1), x.dim(2), x.dim(3))
+        if batch == 0 || seqLen == 0 || kvHeads == 0 || headDim == 0 {
+            return (
+                MLXArray.zeros([batch, seqLen, kvHeads, headDim], dtype: .uint8),
+                MLXArray.ones([batch, seqLen, kvHeads], dtype: .float32)
+            )
         }
-        return (MLXArray(codes, [batch, seqLen, kvHeads, headDim]), MLXArray(scales, [batch, seqLen, kvHeads]))
+        let finiteMag = which(isFinite(x), abs(x), MLXArray(Float(0)))
+        let maxAbs = finiteMag.max(axis: -1)
+        let scale = which(maxAbs .> Float(0), maxAbs / format.maxFinite, MLXArray(Float(1.0)))
+        let scaled = x / scale.expandedDimensions(axis: -1)
+        let codes = format == .e5m2 ? encodeE5M2GPU(scaled) : encodeE4M3FNGPU(scaled)
+        return (codes, scale)
     }
 
     package static func dequantizeFromFP8(codes: MLXArray, scales: MLXArray, format: FP8KVFormat, dtype: DType) -> MLXArray {
-        let (batch, seqLen, kvHeads, headDim) = (codes.dim(0), codes.dim(1), codes.dim(2), codes.dim(3))
-        let byteArr = contiguous(codes).asArray(UInt8.self)
-        let scaleArr = contiguous(scales.asType(.float32)).asArray(Float.self)
-        let numVecs = batch * seqLen * kvHeads
-        var out = [Float](repeating: 0, count: numVecs * headDim)
-        for v in 0 ..< numVecs {
-            let base = v * headDim
-            let sc = scaleArr[v]
-            for d in 0 ..< headDim { out[base + d] = decodeFP8(byteArr[base + d], format: format) * sc }
+        let contiguousCodes = contiguous(codes)
+        let vals: MLXArray
+        if format == .e5m2 {
+            let shifted = leftShift(contiguousCodes.asType(.uint16), MLXArray(UInt16(8)))
+            vals = shifted.view(dtype: .float16).asType(.float32)
+        } else {
+            vals = MLX.fromFP8(contiguousCodes, dtype: .float32)
         }
-        return MLXArray(out, [batch, seqLen, kvHeads, headDim]).transposed(0, 2, 1, 3).asType(dtype)
+        return (vals * scales.asType(.float32).expandedDimensions(axis: -1)).transposed(0, 2, 1, 3).asType(dtype)
+    }
+
+    private static func encodeE4M3FNGPU(_ scaled: MLXArray) -> MLXArray {
+        let clamped = which(isNaN(scaled), scaled, clip(scaled, min: Float(-448.0), max: Float(448.0)))
+        return MLX.toFP8(clamped)
+    }
+
+    private static func encodeE5M2GPU(_ scaled: MLXArray) -> MLXArray {
+        let rawBits = contiguous(scaled).view(dtype: .uint32)
+        let sign8 = which(bitwiseAnd(rawBits, MLXArray(UInt32(0x8000_0000))) .!= UInt32(0), MLXArray(UInt32(0x80)), MLXArray(UInt32(0)))
+        let absBits = bitwiseAnd(rawBits, MLXArray(UInt32(0x7FFF_FFFF)))
+        let e5Exp0 = rightShift(absBits, MLXArray(UInt32(23))).asType(.int32) - Int32(112)
+        let fMant = bitwiseAnd(absBits, MLXArray(UInt32(0x007F_FFFF)))
+        let q0 = rightShift(fMant, MLXArray(UInt32(21)))
+        let rem = bitwiseAnd(fMant, MLXArray(UInt32(0x001F_FFFF)))
+        let isOdd = bitwiseAnd(q0, MLXArray(UInt32(1))) .== UInt32(1)
+        let roundUp = ((rem .> UInt32(0x0010_0000)) .|| ((rem .== UInt32(0x0010_0000)) .&& isOdd)).asType(.uint32)
+        let q1 = q0 + roundUp
+        let qCarry = q1 .== UInt32(4)
+        let e5Exp = e5Exp0 + qCarry.asType(.int32)
+        let q = which(qCarry, MLXArray(UInt32(0)), q1)
+        let packedNormal = bitwiseOr(leftShift(maximum(e5Exp, MLXArray(Int32(0))).asType(.uint32), MLXArray(UInt32(2))), q)
+        let normalCode = which(e5Exp .>= Int32(31), MLXArray(UInt32(0x7B)), packedNormal)
+        let subCode = minimum(round(abs(scaled) * Float(65_536.0)).asType(.uint32), MLXArray(UInt32(4)))
+        let finiteCode = which(absBits .< UInt32(0x3880_0000), subCode, normalCode)
+        let satCode = which(absBits .>= UInt32(0x4770_0000), MLXArray(UInt32(0x7B)), finiteCode)
+        let infOrSat = which(absBits .== UInt32(0x7F80_0000), MLXArray(UInt32(0x7C)), satCode)
+        let mag8 = which(absBits .> UInt32(0x7F80_0000), MLXArray(UInt32(0x7E)), infOrSat)
+        return bitwiseOr(sign8, mag8).asType(.uint8)
     }
 }
 
