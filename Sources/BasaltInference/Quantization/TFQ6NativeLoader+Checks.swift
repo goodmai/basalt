@@ -66,13 +66,16 @@ extension TFQ6NativeLoader {
     }
 
     static func verifyModelCompleteness(
-        model: Module, coveredTFQPaths: Set<String>, loadedResidualKeys: Set<String>, path: String
+        requiredKeys: Set<String>, coveredTFQPaths: Set<String>, loadedResidualKeys: Set<String>, path: String
     ) throws {
-        let missing = model.parameters().flattened().compactMap { key, _ -> String? in
-            if loadedResidualKeys.contains(key) { return nil }
-            if coveredTFQPaths.contains(where: { key.hasPrefix("\($0).") }) { return nil }
-            return key
-        }.sorted()
+        let tfqWeights = Set(coveredTFQPaths.map { "\($0).weight" })
+        let overlaps = tfqWeights.intersection(loadedResidualKeys).sorted()
+        guard overlaps.isEmpty else {
+            throw BasaltError.modelConfigurationInvalid(
+                path: path, reason: "TFQ6 weight overlaps residual key(s): \(overlaps.prefix(8).joined(separator: ", "))"
+            )
+        }
+        let missing = requiredKeys.filter { !loadedResidualKeys.contains($0) && !tfqWeights.contains($0) }.sorted()
         guard missing.isEmpty else {
             let preview = missing.prefix(8).joined(separator: ", ")
             throw BasaltError.modelConfigurationInvalid(
@@ -80,5 +83,47 @@ extension TFQ6NativeLoader {
                 reason: "TFQ6 incomplete checkpoint: \(missing.count) missing parameter(s), e.g. \(preview)"
             )
         }
+    }
+
+    package static func resolveModulePath(_ raw: String, in named: [String: Module]) -> String? {
+        if named[raw] != nil { return raw }
+        let alt = raw.hasPrefix("language_model.")
+            ? String(raw.dropFirst("language_model.".count))
+            : "language_model.\(raw)"
+        return named[alt] != nil ? alt : nil
+    }
+
+    package static func parseMoELayerIndex(_ filename: String) -> Int? {
+        guard filename.hasPrefix("moe_L"), filename.hasSuffix(".tffp6") else { return nil }
+        return Int(filename.dropFirst("moe_L".count).dropLast(".tffp6".count))
+    }
+
+    static func moeSwitchPrefix(in named: [String: Module], layerNum: Int) -> String {
+        let candidates = [
+            "language_model.model.layers.\(layerNum).mlp.switch_mlp",
+            "language_model.model.layers.\(layerNum).mlp.experts",
+            "model.layers.\(layerNum).mlp.switch_mlp",
+            "model.layers.\(layerNum).mlp.experts",
+        ]
+        for candidate in candidates where named["\(candidate).gate_proj"] != nil || named["\(candidate).up_proj"] != nil {
+            return candidate
+        }
+        return "model.layers.\(layerNum).mlp.experts"
+    }
+
+    static func resolveMoETargetPath(
+        rawProj: String, prefix: String, named: [String: Module], shardManifest: [String: [String: Any]]
+    ) -> String {
+        if let base = shardManifest[rawProj]?["base"] as? String,
+           let resolved = resolveModulePath(base, in: named) {
+            return resolved
+        }
+        let mapped = switch rawProj {
+        case "gate": "gate_proj"
+        case "up": "up_proj"
+        case "down": "down_proj"
+        default: rawProj
+        }
+        return "\(prefix).\(mapped)"
     }
 }

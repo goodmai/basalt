@@ -8,6 +8,8 @@ struct TFQ6ExportContext {
     let tensorNameMap: [String: String]
     let residualQuant: [String: Any]?
     var seenKeys = Set<String>()
+    var consumedMoEEntries = Set<String>()
+    var consumedAliases = Set<String>()
     var writer: ShardWriter
     var summary = WeightConverter.Summary()
 }
@@ -61,6 +63,7 @@ extension UniversalSourceReader {
             companions.clearCache()
             Memory.clearCache()
         }
+        try verifyExportManifestCoverage(ctx: ctx)
         ctx.summary.shards = try ctx.writer.finish()
         onStep?("canonical TFQ6 decode wrote \(ctx.summary.outputTensors) tensor(s) in \(ctx.summary.shards) shard(s)")
         return ctx.summary
@@ -79,7 +82,15 @@ extension UniversalSourceReader {
             let lin = try TFQ6NativeLoader.buildLinear(from: parsed, metaIndex: idx)
             let decoded = TFQ6MetalKernels.dequantizeMatrix(lin.denseBuffers, outputDType: ctx.dtype)
             eval(decoded)
-            let fullName = ctx.tensorNameMap[meta.name] ?? meta.name
+            let fullName: String
+            if let mapped = ctx.tensorNameMap[meta.name] {
+                guard ctx.consumedAliases.insert(meta.name).inserted else {
+                    throw BasaltError.invalidRequestStructure(details: "TFQ6 duplicate alias consumed: \(meta.name)")
+                }
+                fullName = mapped
+            } else {
+                fullName = meta.name
+            }
             let outKey = fullName.hasSuffix(".weight") ? fullName : "\(fullName).weight"
             try recordUniqueTFQ6OutputKey(outKey, seenKeys: &ctx.seenKeys)
             ctx.summary.tensors += 1; ctx.summary.outputTensors += 1; ctx.summary.bytesAfter += decoded.nbytes

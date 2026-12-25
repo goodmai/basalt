@@ -4,41 +4,45 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
+private struct TFQ6NativeApplyState {
+    let named: [String: Module]
+    let tensorNameMap: [String: String]
+    let moeManifest: [String: [String: [String: Any]]]
+    var linearMap = [String: TFQ6Linear]()
+    var moeBuckets = [String: [Int: (TFQ6ParsedShard, Int)]]()
+    var consumedAliases = Set<String>()
+    var consumedMoEEntries = Set<String>()
+}
+
 extension TFQ6NativeLoader {
     @discardableResult
     package static func applyShards(_ shardURLs: [URL], to model: Module, directory: URL) throws -> Set<String> {
-        let named = Dictionary(model.namedModules(), uniquingKeysWith: { first, _ in first })
         let qMeta = ModelCache.config(at: directory)?["quantization"] as? [String: Any]
-        let tensorNameMap = qMeta?["tensor_name_map"] as? [String: String] ?? [:]
-        let moeManifest = qMeta?["moe_manifest"] as? [String: [String: [String: Any]]] ?? [:]
-        var linearMap = [String: TFQ6Linear]()
-        var moeBuckets = [String: [Int: (TFQ6ParsedShard, Int)]]()
+        var state = TFQ6NativeApplyState(
+            named: Dictionary(model.namedModules(), uniquingKeysWith: { first, _ in first }),
+            tensorNameMap: qMeta?["tensor_name_map"] as? [String: String] ?? [:],
+            moeManifest: qMeta?["moe_manifest"] as? [String: [String: [String: Any]]] ?? [:]
+        )
         for url in shardURLs {
             let parsed = try TFQ6ParsedShard.parse(data: Data(contentsOf: url, options: .mappedIfSafe), verifyChecksums: true)
             let shardName = url.lastPathComponent
-            if shardName.hasPrefix("moe_L") || moeManifest[shardName] != nil {
-                try collectMoEShardEntries(
-                    parsed: parsed, shardName: shardName, named: named,
-                    shardManifest: moeManifest[shardName] ?? [:],
-                    linearMap: &linearMap, moeBuckets: &moeBuckets
-                )
+            if shardName.hasPrefix("moe_L") || state.moeManifest[shardName] != nil {
+                try collectMoEShardEntries(parsed: parsed, shardName: shardName, state: &state)
             } else {
-                try collectDenseShardEntries(
-                    parsed: parsed, shardName: shardName, named: named,
-                    tensorNameMap: tensorNameMap, linearMap: &linearMap
-                )
+                try collectDenseShardEntries(parsed: parsed, shardName: shardName, state: &state)
             }
         }
+        try verifyApplyManifestCoverage(state: state, path: directory.path)
         var updates = [(String, Module)]()
         var covered = Set<String>()
-        for (path, mod) in linearMap {
+        for (path, mod) in state.linearMap {
             updates.append((path, mod)); covered.insert(path)
         }
-        for path in moeBuckets.keys.sorted() {
-            guard let existing = named[path] as? SwitchLinear else {
+        for path in state.moeBuckets.keys.sorted() {
+            guard let existing = state.named[path] as? SwitchLinear else {
                 throw BasaltError.modelConfigurationInvalid(path: path, reason: "TFQ6 MoE target is missing or not a SwitchLinear")
             }
-            guard let experts = moeBuckets[path] else { continue }
+            guard let experts = state.moeBuckets[path] else { continue }
             let sw = try buildSwitchLinear(from: experts, target: existing, path: path)
             updates.append((path, sw)); covered.insert(path)
         }
@@ -49,101 +53,83 @@ extension TFQ6NativeLoader {
         return covered
     }
 
+    private static func verifyApplyManifestCoverage(state: TFQ6NativeApplyState, path: String) throws {
+        var missing = [String]()
+        for shardName in state.moeManifest.keys.sorted() {
+            for proj in (state.moeManifest[shardName] ?? [:]).keys.sorted()
+                where !state.consumedMoEEntries.contains("\(shardName):\(proj)") {
+                missing.append("\(shardName):\(proj)")
+            }
+        }
+        for alias in state.tensorNameMap.keys.sorted() where !state.consumedAliases.contains(alias) {
+            missing.append("alias:\(alias)")
+        }
+        guard missing.isEmpty else {
+            throw BasaltError.modelConfigurationInvalid(
+                path: path, reason: "TFQ6 missing declared manifest/alias entries: \(missing.prefix(8).joined(separator: ", "))"
+            )
+        }
+    }
+
     private static func collectDenseShardEntries(
-        parsed: TFQ6ParsedShard, shardName: String, named: [String: Module],
-        tensorNameMap: [String: String], linearMap: inout [String: TFQ6Linear]
+        parsed: TFQ6ParsedShard, shardName: String, state: inout TFQ6NativeApplyState
     ) throws {
         for metaIdx in 0 ..< parsed.metas.count {
             let meta = parsed.metas[metaIdx]
-            let rawName = tensorNameMap[meta.name] ?? meta.name
-            guard let resolved = resolveModulePath(rawName, in: named) else {
+            let rawName: String
+            if let mapped = state.tensorNameMap[meta.name] {
+                guard state.consumedAliases.insert(meta.name).inserted else {
+                    throw BasaltError.modelConfigurationInvalid(path: shardName, reason: "duplicate alias \(meta.name)")
+                }
+                rawName = mapped
+            } else {
+                rawName = meta.name
+            }
+            guard let resolved = resolveModulePath(rawName, in: state.named) else {
                 throw BasaltError.modelConfigurationInvalid(path: shardName, reason: "unresolved TFQ6 tensor \(rawName)")
             }
-            guard let existing = named[resolved] as? Linear else {
+            guard let existing = state.named[resolved] as? Linear else {
                 throw BasaltError.modelConfigurationInvalid(path: shardName, reason: "TFQ6 target \(resolved) is not a Linear module")
             }
-            guard linearMap[resolved] == nil else {
+            guard state.linearMap[resolved] == nil else {
                 throw BasaltError.modelConfigurationInvalid(path: shardName, reason: "duplicate TFQ6 target \(resolved)")
             }
             try validateLinearGeometry(meta: meta, target: existing, path: resolved)
-            linearMap[resolved] = try buildLinear(from: parsed, metaIndex: metaIdx, bias: existing.bias)
+            state.linearMap[resolved] = try buildLinear(from: parsed, metaIndex: metaIdx, bias: existing.bias)
         }
     }
 
     private static func collectMoEShardEntries(
-        parsed: TFQ6ParsedShard, shardName: String, named: [String: Module],
-        shardManifest: [String: [String: Any]],
-        linearMap: inout [String: TFQ6Linear],
-        moeBuckets: inout [String: [Int: (TFQ6ParsedShard, Int)]]
+        parsed: TFQ6ParsedShard, shardName: String, state: inout TFQ6NativeApplyState
     ) throws {
         guard let layerNum = parseMoELayerIndex(shardName) else {
             throw BasaltError.modelConfigurationInvalid(path: shardName, reason: "invalid TFQ6 MoE shard filename")
         }
-        let prefix = moeSwitchPrefix(in: named, layerNum: layerNum)
+        let prefix = moeSwitchPrefix(in: state.named, layerNum: layerNum)
+        let shardManifest = state.moeManifest[shardName] ?? [:]
         for (metaIdx, meta) in parsed.metas.enumerated() {
             if let (rawProj, expertIdx) = UniversalSourceReader.parseRawMoETensor(meta.name) {
-                let targetPath = resolveMoETargetPath(rawProj: rawProj, prefix: prefix, named: named, shardManifest: shardManifest)
-                guard moeBuckets[targetPath]?[expertIdx] == nil else {
+                let targetPath = resolveMoETargetPath(rawProj: rawProj, prefix: prefix, named: state.named, shardManifest: shardManifest)
+                guard state.moeBuckets[targetPath]?[expertIdx] == nil else {
                     throw BasaltError.modelConfigurationInvalid(path: shardName, reason: "duplicate MoE expert \(expertIdx) for \(targetPath)")
                 }
-                moeBuckets[targetPath, default: [:]][expertIdx] = (parsed, metaIdx)
+                state.moeBuckets[targetPath, default: [:]][expertIdx] = (parsed, metaIdx)
+                if shardManifest[rawProj] != nil { state.consumedMoEEntries.insert("\(shardName):\(rawProj)") }
             } else if meta.name.hasPrefix("shared.") {
                 let proj = String(meta.name.dropFirst("shared.".count))
-                guard let resolved = resolveModulePath("model.layers.\(layerNum).mlp.shared_expert.\(proj)", in: named)
-                    ?? resolveModulePath("model.layers.\(layerNum).mlp.shared_experts.\(proj)", in: named),
-                      let existing = named[resolved] as? Linear else {
+                guard let resolved = resolveModulePath("model.layers.\(layerNum).mlp.shared_expert.\(proj)", in: state.named)
+                    ?? resolveModulePath("model.layers.\(layerNum).mlp.shared_experts.\(proj)", in: state.named),
+                      let existing = state.named[resolved] as? Linear else {
                     throw BasaltError.modelConfigurationInvalid(path: shardName, reason: "unresolved shared MoE tensor \(meta.name)")
                 }
-                guard linearMap[resolved] == nil else {
+                guard state.linearMap[resolved] == nil else {
                     throw BasaltError.modelConfigurationInvalid(path: shardName, reason: "duplicate shared MoE target \(resolved)")
                 }
                 try validateLinearGeometry(meta: meta, target: existing, path: resolved)
-                linearMap[resolved] = try buildLinear(from: parsed, metaIndex: metaIdx, bias: existing.bias)
+                state.linearMap[resolved] = try buildLinear(from: parsed, metaIndex: metaIdx, bias: existing.bias)
             } else {
                 throw BasaltError.modelConfigurationInvalid(path: shardName, reason: "unrecognized MoE tensor \(meta.name)")
             }
         }
-    }
-
-    package static func resolveModulePath(_ raw: String, in named: [String: Module]) -> String? {
-        if named[raw] != nil { return raw }
-        let alt = raw.hasPrefix("language_model.")
-            ? String(raw.dropFirst("language_model.".count))
-            : "language_model.\(raw)"
-        return named[alt] != nil ? alt : nil
-    }
-
-    package static func parseMoELayerIndex(_ filename: String) -> Int? {
-        guard filename.hasPrefix("moe_L"), filename.hasSuffix(".tffp6") else { return nil }
-        return Int(filename.dropFirst("moe_L".count).dropLast(".tffp6".count))
-    }
-
-    private static func moeSwitchPrefix(in named: [String: Module], layerNum: Int) -> String {
-        let candidates = [
-            "language_model.model.layers.\(layerNum).mlp.switch_mlp",
-            "language_model.model.layers.\(layerNum).mlp.experts",
-            "model.layers.\(layerNum).mlp.switch_mlp",
-            "model.layers.\(layerNum).mlp.experts",
-        ]
-        for candidate in candidates where named["\(candidate).gate_proj"] != nil || named["\(candidate).up_proj"] != nil {
-            return candidate
-        }
-        return "model.layers.\(layerNum).mlp.experts"
-    }
-
-    private static func resolveMoETargetPath(
-        rawProj: String, prefix: String, named: [String: Module], shardManifest: [String: [String: Any]]
-    ) -> String {
-        if let base = shardManifest[rawProj]?["base"] as? String,
-           let resolved = resolveModulePath(base, in: named) {
-            return resolved
-        }
-        let mapped = switch rawProj {
-        case "gate": "gate_proj"
-        case "up": "up_proj"
-        case "down": "down_proj"
-        default: rawProj
-        }
-        return "\(prefix).\(mapped)"
     }
 }

@@ -57,9 +57,10 @@ struct TFQ6ValidationAndRoundtripTests {
         try Data(#"{"model_type":"qwen3"}"#.utf8).write(to: src.appending(component: "config.json"))
         let longKey = "language_model.model.layers.10.mlp.shared_experts.down_proj.weight"
         let arrays: [String: MLXArray] = [
-            "model.layers.0.mlp.switch_mlp.gate_proj.weight": (MLXRandom.normal([2, 128, 128]) * Float(0.05)).asType(.bfloat16),
-            "model.layers.1.mlp.switch_mlp.gate_proj.weight": (MLXRandom.normal([2, 128, 128]) * Float(0.05)).asType(.bfloat16),
-            longKey: (MLXRandom.normal([128, 128]) * Float(0.05)).asType(.bfloat16),
+            "model.layers.0.mlp.switch_mlp.gate_proj.weight": (MLXRandom.normal([2, 128, 128], key: MLXRandom.key(11)) * Float(0.05)).asType(.bfloat16),
+            "model.layers.1.mlp.switch_mlp.gate_proj.weight": (MLXRandom.normal([2, 128, 128], key: MLXRandom.key(12)) * Float(0.05)).asType(.bfloat16),
+            longKey: (MLXRandom.normal([128, 128], key: MLXRandom.key(13)) * Float(0.05)).asType(.bfloat16),
+            "t00000.weight": (MLXRandom.normal([128, 128], key: MLXRandom.key(14)) * Float(0.05)).asType(.bfloat16),
         ]
         try save(arrays: arrays, url: src.appending(component: "model.safetensors"))
         let req = ModelConversionRequest(source: src.path, outputId: "local/h1", target: .tfq(rateX2: 4), recipe: "rtn")
@@ -73,7 +74,13 @@ struct TFQ6ValidationAndRoundtripTests {
         #expect(reloaded["model.layers.0.mlp.switch_mlp.gate_proj.weight"]?.shape == [2, 128, 128])
         #expect(reloaded["model.layers.1.mlp.switch_mlp.gate_proj.weight"]?.shape == [2, 128, 128])
         #expect(reloaded[longKey]?.shape == [128, 128])
+        #expect(reloaded["t00000.weight"]?.shape == [128, 128])
         #expect(!reloaded.keys.contains(where: { $0.hasPrefix("e000.") }))
+        try FileManager.default.removeItem(at: tfq.appending(component: "moe_L01.tffp6"))
+        let denseMissing = root.appending(component: "dense-missing")
+        #expect(throws: Error.self) {
+            _ = try UniversalSourceReader.exportTFQ6Shards(from: tfq, to: denseMissing, dtype: .bfloat16, onStep: nil)
+        }
     }
 
     @Test("H2 & H3: TFQ6NativeLoader rejects sparse/duplicate/mismatched experts, unresolved keys, and missing shards")
@@ -100,7 +107,19 @@ struct TFQ6ValidationAndRoundtripTests {
         try TFQ6ParsedShard.encodeShard(tensors: [Self.makeInput(name: "a")]).write(to: dup2)
         #expect(throws: Error.self) { _ = try TFQ6NativeLoader.applyShards([dup1, dup2], to: linHost, directory: root) }
         #expect(throws: Error.self) {
-            try TFQ6NativeLoader.verifyModelCompleteness(model: linHost, coveredTFQPaths: ["a"], loadedResidualKeys: [], path: root.path)
+            try TFQ6NativeLoader.verifyModelCompleteness(
+                requiredKeys: ["a.weight", "b.weight"], coveredTFQPaths: ["a"], loadedResidualKeys: [], path: root.path
+            )
+        }
+        #expect(throws: Error.self) {
+            try TFQ6NativeLoader.verifyModelCompleteness(
+                requiredKeys: ["a.weight", "a.bias"], coveredTFQPaths: ["a"], loadedResidualKeys: [], path: root.path
+            )
+        }
+        #expect(throws: Error.self) {
+            try TFQ6NativeLoader.verifyModelCompleteness(
+                requiredKeys: ["a.weight"], coveredTFQPaths: ["a"], loadedResidualKeys: ["a.weight"], path: root.path
+            )
         }
         #expect(throws: Error.self) {
             try TFQ6NativeLoader.validateResidualShapes(["a.weight": MLXArray.zeros([64, 128])], on: linHost, path: root.path)

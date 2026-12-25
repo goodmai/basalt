@@ -69,16 +69,26 @@ extension TFQ6NativeLoader {
         let (rows, cols, r2) = (Int(m0.rows), Int(m0.cols), Int(m0.rateX2))
         let (nbr, nbc) = (rows / 128, cols / 128)
         let (wPer, sPer) = (Int(m0.wordCount), nbr * nbc)
-        var allWords = [UInt32](repeating: 0, count: count * wPer)
-        var allScales = [UInt16](repeating: 0, count: count * sPer)
-        var allSU: [UInt16]? = m0.hasSU ? [UInt16](repeating: 0x3C00, count: count * cols) : nil
-        var allSV: [UInt16]? = m0.hasSV ? [UInt16](repeating: 0x3C00, count: count * rows) : nil
         for e in 0 ..< count {
             guard let (sh, idx) = experts[e] else {
                 throw BasaltError.modelConfigurationInvalid(path: path, reason: "TFQ6 MoE missing contiguous expert \(e)")
             }
+            try validateExpertConsistency(sh.metas[idx], ref: m0, shard: sh, path: path, expert: e)
+        }
+        let (totalW, ovW) = count.multipliedReportingOverflow(by: wPer)
+        let (totalS, ovS) = count.multipliedReportingOverflow(by: sPer)
+        let (totalSU, ovSU) = count.multipliedReportingOverflow(by: cols)
+        let (totalSV, ovSV) = count.multipliedReportingOverflow(by: rows)
+        guard !ovW, !ovS, !ovSU, !ovSV else {
+            throw BasaltError.modelConfigurationInvalid(path: path, reason: "TFQ6 MoE buffer size overflow")
+        }
+        var allWords = [UInt32](repeating: 0, count: totalW)
+        var allScales = [UInt16](repeating: 0, count: totalS)
+        var allSU: [UInt16]? = m0.hasSU ? [UInt16](repeating: 0x3C00, count: totalSU) : nil
+        var allSV: [UInt16]? = m0.hasSV ? [UInt16](repeating: 0x3C00, count: totalSV) : nil
+        for e in 0 ..< count {
+            guard let (sh, idx) = experts[e] else { continue }
             let m = sh.metas[idx]
-            try validateExpertConsistency(m, ref: m0, shard: sh, path: path, expert: e)
             allWords.replaceSubrange((e * wPer) ..< ((e + 1) * wPer), with: sh.words[Int(m.wordOff) ..< (Int(m.wordOff) + wPer)])
             allScales.replaceSubrange((e * sPer) ..< ((e + 1) * sPer), with: sh.scales[Int(m.scOff) ..< (Int(m.scOff) + sPer)])
             if m.hasSU { allSU?.replaceSubrange((e * cols) ..< ((e + 1) * cols), with: sh.suSv[Int(m.suOff) ..< (Int(m.suOff) + cols)]) }

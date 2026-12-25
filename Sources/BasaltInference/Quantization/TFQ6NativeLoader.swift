@@ -34,7 +34,17 @@ package enum TFQ6NativeLoader {
     ) async throws -> ModelContainer? {
         guard isTFQ6Directory(directory) else { return nil }
         let tfqShards = shardURLs(in: directory)
-        guard !tfqShards.isEmpty else { return nil }
+        let qMeta = ModelCache.config(at: directory)?["quantization"] as? [String: Any]
+        if tfqShards.isEmpty {
+            let hasManifest = (qMeta?["moe_manifest"] as? [String: Any])?.isEmpty == false
+            let hasAliases = (qMeta?["tensor_name_map"] as? [String: Any])?.isEmpty == false
+            if hasManifest || hasAliases {
+                throw BasaltError.modelConfigurationInvalid(
+                    path: directory.path, reason: "TFQ6 manifest declares shards/aliases but no .tffp6 shards exist"
+                )
+            }
+            return nil
+        }
         await MLXInferenceEngine.registerAliases()
         let configuration = try Data(contentsOf: directory.appending(component: "config.json"))
         let cleanConfig = sanitizedConfigData(configuration)
@@ -91,9 +101,10 @@ package enum TFQ6NativeLoader {
             try model.update(parameters: ModuleParameters.unflattened(sanitized), verify: [.shapeMismatch])
             loadedResidualKeys = Set(sanitized.keys)
         }
+        let requiredOriginalKeys = Set(model.parameters().flattened().map(\.0))
         let coveredTFQPaths = try applyShards(tfqShards, to: model, directory: directory)
         try verifyModelCompleteness(
-            model: model, coveredTFQPaths: coveredTFQPaths,
+            requiredKeys: requiredOriginalKeys, coveredTFQPaths: coveredTFQPaths,
             loadedResidualKeys: loadedResidualKeys, path: directory.path
         )
     }

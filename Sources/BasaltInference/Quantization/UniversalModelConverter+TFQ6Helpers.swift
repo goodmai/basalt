@@ -78,9 +78,15 @@ extension UniversalModelConverter {
             }
         } else if dense.ndim == 2 {
             let tensorName: String
-            if base.utf8.count > 55 {
-                tensorName = String(format: "t%05d", state.nextShortID)
+            let needsAlias = base.utf8.count > 55 || (base.hasPrefix("t") && base.count >= 2 && base.dropFirst().allSatisfy(\.isNumber))
+            if needsAlias {
+                var candidate = String(format: "t%05d", state.nextShortID)
+                while state.tensorNameMap[candidate] != nil {
+                    state.nextShortID += 1
+                    candidate = String(format: "t%05d", state.nextShortID)
+                }
                 state.nextShortID += 1
+                tensorName = candidate
                 state.tensorNameMap[tensorName] = base
             } else {
                 tensorName = base

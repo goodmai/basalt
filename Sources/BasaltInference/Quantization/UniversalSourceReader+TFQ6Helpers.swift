@@ -30,6 +30,11 @@ extension UniversalSourceReader {
             let stackedArr = stacked(slices, axis: 0)
             eval(stackedArr)
             let outKey = try resolveMoEExportKey(proj: proj, shardName: shardName, layerNum: layerNum, meta: meta)
+            if meta != nil {
+                guard ctx.consumedMoEEntries.insert("\(shardName):\(proj)").inserted else {
+                    throw BasaltError.invalidRequestStructure(details: "TFQ6 duplicate MoE entry: \(shardName):\(proj)")
+                }
+            }
             try recordUniqueTFQ6OutputKey(outKey, seenKeys: &ctx.seenKeys)
             ctx.summary.tensors += count; ctx.summary.outputTensors += 1; ctx.summary.bytesAfter += stackedArr.nbytes
             try ctx.writer.add([outKey: stackedArr])
@@ -60,6 +65,23 @@ extension UniversalSourceReader {
         default: proj
         }
         return "model.layers.\(layerNum).mlp.switch_mlp.\(mapped).weight"
+    }
+
+    static func verifyExportManifestCoverage(ctx: TFQ6ExportContext) throws {
+        var missing = [String]()
+        for shardName in ctx.moeManifest.keys.sorted() {
+            for proj in (ctx.moeManifest[shardName] ?? [:]).keys.sorted() where !ctx.consumedMoEEntries.contains("\(shardName):\(proj)") {
+                missing.append("\(shardName):\(proj)")
+            }
+        }
+        for alias in ctx.tensorNameMap.keys.sorted() where !ctx.consumedAliases.contains(alias) {
+            missing.append("alias:\(alias)")
+        }
+        guard missing.isEmpty else {
+            throw BasaltError.invalidRequestStructure(
+                details: "TFQ6 missing declared manifest/alias entries: \(missing.prefix(8).joined(separator: ", "))"
+            )
+        }
     }
 
     static func recordUniqueTFQ6OutputKey(_ key: String, seenKeys: inout Set<String>) throws {
