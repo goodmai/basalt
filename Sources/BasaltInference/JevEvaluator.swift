@@ -81,7 +81,7 @@ public struct JevEvaluator: DecisionEngine {
 
     static func hidden(_ model: any LanguageModel, _ inputs: MLXArray, cache: [any KVCache]) throws -> MLXArray {
         let probe = FinalResidual()
-        _ = withForwardProbe(probe) { model(LMInput.Text(tokens: inputs), cache: cache, state: nil) }
+        _ = withBasaltForwardProbe(probe) { model(LMInput.Text(tokens: inputs), cache: cache, state: nil) }
         guard let residual = probe.hidden, let norm = model.namedModules().first(where: { $0.0 == "model.norm" })?.1 as? any UnaryLayer else {
             throw BasaltError.inferenceError("systemone needs a Qwen3 or Qwen3.5 base")
         }

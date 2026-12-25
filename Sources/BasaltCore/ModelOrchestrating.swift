@@ -12,6 +12,16 @@ public struct OrchestratorKVOptions: Sendable {
     }
 }
 
+public struct ModelBindingSnapshot: Sendable, Equatable {
+    public let modelId: String
+    public let epoch: Int
+
+    public init(modelId: String, epoch: Int) {
+        self.modelId = modelId
+        self.epoch = epoch
+    }
+}
+
 public protocol ModelOrchestrating: Actor {
     nonisolated var gate: GenerationGate { get }
     nonisolated var sessionLog: SessionLogWriter? { get }
@@ -63,7 +73,12 @@ public protocol ModelOrchestrating: Actor {
     func researchIfIdle<T: Sendable>(
         _ body: @Sendable (any ModelResearch) async throws(BasaltError) -> T
     ) async throws(BasaltError) -> T
+    func activeModelBinding() -> ModelBindingSnapshot
     func preemptibly<T: Sendable>(
+        _ body: @Sendable (any ModelLab, StepLease) async throws(BasaltError) -> T
+    ) async throws(BasaltError) -> T
+    func preemptibly<T: Sendable>(
+        expectedBinding: ModelBindingSnapshot?,
         _ body: @Sendable (any ModelLab, StepLease) async throws(BasaltError) -> T
     ) async throws(BasaltError) -> T
     func exclusively<T: Sendable>(
@@ -82,6 +97,23 @@ public protocol ModelOrchestrating: Actor {
 extension ModelOrchestrating {
     public var supportsResearchTools: Bool { false }
     public var modelEpoch: Int { 0 }
+
+    public func activeModelBinding() -> ModelBindingSnapshot {
+        ModelBindingSnapshot(modelId: currentModelId, epoch: modelEpoch)
+    }
+
+    public func preemptibly<T: Sendable>(
+        expectedBinding: ModelBindingSnapshot?,
+        _ body: @Sendable (any ModelLab, StepLease) async throws(BasaltError) -> T
+    ) async throws(BasaltError) -> T {
+        if let expectedBinding {
+            let current = activeModelBinding()
+            if current != expectedBinding {
+                throw .modelSwitching(from: expectedBinding.modelId, to: current.modelId)
+            }
+        }
+        return try await preemptibly(body)
+    }
 
     public var ropeStatus: ModelRoPEStatus {
         get async { .empty }

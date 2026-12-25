@@ -10,7 +10,7 @@ struct SolverCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "solver",
         abstract: "Train and evaluate TS-LAJEPA-MoE world models",
-        subcommands: [Train.self, Bench.self, Ablate.self, Eval.self, HFVerify.self, ExternalBench.self, Lichess.self, PlayStrategy.self, DraughtsH2H.self, DraughtsCorpusSubcommand.self, DraughtsSPRTSubcommand.self, Engines.self, NativeChess.self, Replay.self, MultiGame.self]
+        subcommands: [Train.self, Bench.self, Ablate.self, Eval.self, HFVerify.self, ExternalBench.self, Lichess.self, PlayStrategy.self, DraughtsH2H.self, DraughtsCorpusSubcommand.self, DraughtsSPRTSubcommand.self, DraughtsTrainNNUESubcommand.self, DraughtsSPRTRunSubcommand.self, BTXUpcycleSubcommand.self, V4VerifySubcommand.self, Engines.self, NativeChess.self, Replay.self, MultiGame.self]
     )
 
     struct Train: AsyncParsableCommand {

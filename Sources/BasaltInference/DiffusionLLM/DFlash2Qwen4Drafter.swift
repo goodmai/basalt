@@ -392,7 +392,7 @@ public struct DFlash2TargetAdapter: DFlashTargetModel {
 
     public func forwardWithHidden(tokens: MLXArray, cache: [any KVCache]?) -> (logits: MLXArray, hiddenStates: MLXArray) {
         let probe = makeProbe()
-        let output = withForwardProbe(probe) {
+        let output = withBasaltForwardProbe(probe) {
             withBasaltForwardProbe(probe) {
                 model(LMInput.Text(tokens: tokens), cache: cache, state: nil)
             }

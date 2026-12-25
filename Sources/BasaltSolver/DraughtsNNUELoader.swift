@@ -377,15 +377,21 @@ public struct DraughtsVariantNNUE: Sendable, Equatable {
         let nstmRowBase = stmRowBase + spec.hiddenVecs
         for v in 0 ..< spec.hiddenVecs {
             let s = pointwiseMin(maxVal, pointwiseMax(zero, SIMD8<Int32>(truncatingIfNeeded: accumulator.stm[v])))
-            let sProd = (s &* s) &* SIMD8<Int32>(truncatingIfNeeded: outputWeights[stmRowBase + v])
-            for lane in 0 ..< 8 { sum += Int64(sProd[lane]) }
+            let sw = outputWeights[stmRowBase + v]
+            for lane in 0 ..< 8 {
+                let sv = Int64(s[lane])
+                sum += sv * sv * Int64(sw[lane])
+            }
 
             let n = pointwiseMin(maxVal, pointwiseMax(zero, SIMD8<Int32>(truncatingIfNeeded: accumulator.nstm[v])))
-            let nProd = (n &* n) &* SIMD8<Int32>(truncatingIfNeeded: outputWeights[nstmRowBase + v])
-            for lane in 0 ..< 8 { sum += Int64(nProd[lane]) }
+            let nw = outputWeights[nstmRowBase + v]
+            for lane in 0 ..< 8 {
+                let nv = Int64(n[lane])
+                sum += nv * nv * Int64(nw[lane])
+            }
         }
         let rawOut = (sum / Int64(qa)) + Int64(outputBias[bucket])
-        let cp = (rawOut * Int64(scale)) / Int64(qa * qb)
+        let cp = (rawOut * Int64(scale)) / (Int64(qa) * Int64(qb))
         return Int(max(-15_000, min(15_000, cp)))
     }
 

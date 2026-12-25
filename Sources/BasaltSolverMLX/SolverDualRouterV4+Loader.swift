@@ -1,4 +1,5 @@
 import BasaltSolver
+import Darwin
 import Foundation
 import MLX
 import MLXNN
@@ -280,18 +281,48 @@ public enum SolverDualRouterV4Loader {
         return manifest
     }
 
+    private static let maxMetadataBytes = 16 * 1024 * 1024
+    private static let maxWeightsBytes = 512 * 1024 * 1024
+
+    private static func readRegularFileNoFollow(at url: URL, maxBytes: Int) throws -> Data {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
+            throw TSV4CheckpointError.missingFile(url.path)
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size >= 0,
+              st.st_size <= Int64(maxBytes) else {
+            throw TSV4CheckpointError.invalidManifest("Unsafe or oversized checkpoint file: \(url.lastPathComponent)")
+        }
+        let data = try handle.read(upToCount: maxBytes + 1) ?? Data()
+        guard data.count <= maxBytes else {
+            throw TSV4CheckpointError.invalidManifest("Oversized checkpoint file: \(url.lastPathComponent)")
+        }
+        return data
+    }
+
     public static func loadManifest(from directory: URL) throws -> TSV4CheckpointManifest {
+        let dirFD = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+        guard dirFD >= 0 else {
+            throw TSV4CheckpointError.missingFile(directory.path)
+        }
+        defer { _ = Darwin.close(dirFD) }
         let manifestURL = directory.appending(path: manifestFilename)
-        if FileManager.default.fileExists(atPath: manifestURL.path) {
-            let manifest = try JSONDecoder().decode(TSV4CheckpointManifest.self, from: Data(contentsOf: manifestURL))
+        var st = stat()
+        if Darwin.fstatat(dirFD, manifestFilename, &st, AT_SYMLINK_NOFOLLOW) == 0 {
+            let raw = try readRegularFileNoFollow(at: manifestURL, maxBytes: maxMetadataBytes)
+            let manifest = try JSONDecoder().decode(TSV4CheckpointManifest.self, from: raw)
             try manifest.validate()
             return manifest
         }
         let cfgURL = directory.appending(path: configFilename)
-        guard FileManager.default.fileExists(atPath: cfgURL.path) else {
+        guard Darwin.fstatat(dirFD, configFilename, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
             throw TSV4CheckpointError.missingFile(manifestURL.path)
         }
-        let config = try TSV4DualRouterConfig.decodeConfigJSON(Data(contentsOf: cfgURL))
+        let config = try TSV4DualRouterConfig.decodeConfigJSON(readRegularFileNoFollow(at: cfgURL, maxBytes: maxMetadataBytes))
         try config.validate()
         let model = SolverDualRouterV4Model(config: config)
         let paramCount = model.parameters().flattened().count + config.condLayers
@@ -308,10 +339,33 @@ public enum SolverDualRouterV4Loader {
     public static func load(from directory: URL) throws -> LoadedTSV4DualRouterCheckpoint {
         let manifest = try loadManifest(from: directory)
         let weightsURL = directory.appending(path: manifest.weightsFilename)
-        guard FileManager.default.fileExists(atPath: weightsURL.path) else {
+        let weightsBytes = try readRegularFileNoFollow(at: weightsURL, maxBytes: maxWeightsBytes)
+        let tempURL = FileManager.default.temporaryDirectory.appending(path: "tsv4-load-\(UUID().uuidString).safetensors")
+        let fd = Darwin.open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
             throw TSV4CheckpointError.missingFile(weightsURL.path)
         }
-        let loaded = try MLX.loadArrays(url: weightsURL)
+        do {
+            try weightsBytes.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var offset = 0
+                while offset < raw.count {
+                    let n = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        throw TSV4CheckpointError.invalidManifest("Failed staging checkpoint weights")
+                    }
+                    offset += n
+                }
+            }
+            _ = Darwin.close(fd)
+        } catch {
+            _ = Darwin.close(fd)
+            _ = Darwin.unlink(tempURL.path)
+            throw error
+        }
+        defer { _ = Darwin.unlink(tempURL.path) }
+        let loaded = try MLX.loadArrays(url: tempURL)
         let model = SolverDualRouterV4Model(config: manifest.config)
         try validateTensors(loaded, against: model, manifest: manifest)
         let modelParams = loaded.filter { !$0.key.hasSuffix(".router_load_bias") }

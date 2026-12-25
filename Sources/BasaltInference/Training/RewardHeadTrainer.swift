@@ -321,7 +321,7 @@ enum ForwardHiddenExtractor {
         if let probable = model as? any BasaltProbableModel {
             return probable.forwardWithProbe(inputs, cache: nil, probe: probe)
         }
-        return withForwardProbe(probe) { model(inputs, cache: nil) }
+        return withBasaltForwardProbe(probe) { model(inputs, cache: nil) }
     }
 }
 

@@ -12,9 +12,10 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+from collections.abc import Mapping, Sequence
 from contextlib import redirect_stdout
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol, Sequence, TypedDict
+from typing import Any, Final, Literal, Protocol, TypedDict
 
 EntryKind = Literal["baseline", "hypothesis", "win", "dead_end", "regression", "lesson"]
 BottleneckRegime = Literal[
@@ -375,35 +376,98 @@ class BoostMetricsDict(TypedDict, total=False):
     dispatch_count_after: int
 
 
-def _legacy_record(raw: dict[str, Any]) -> dict[str, Any]:
-    timestamp = raw["timestamp"]
-    kind = raw["kind"]
+LEGACY_TEXT_KEYS: Final[tuple[str, ...]] = ("notes", "techniques", "entries", "cases")
+LEGACY_METRIC_MAP: Final[tuple[tuple[str, str], ...]] = (
+    ("decode_tok_s", "decode_tok_s"),
+    ("before_tok_s", "baseline_decode_tok_s"),
+    ("after_tok_s", "decode_tok_s"),
+    ("speedup", "decode_speedup"),
+)
+
+
+class _NormalizedRecordOptional(TypedDict, total=False):
+    parity_ok: bool | None
+
+
+class NormalizedRecordDict(_NormalizedRecordOptional):
+    ts: str
+    kind: EntryKind
+    model: str
+    chip: AppleChip
+    regime: BottleneckRegime
+    pattern: BoostPattern
+    kernel: str
+    summary: str
+    metrics: BoostMetricsDict
+    tags: list[str]
+
+
+def _is_finite_non_negative_number(value: object) -> bool:
+    return type(value) in (int, float) and math.isfinite(float(value)) and float(value) >= 0.0
+
+
+def _legacy_record(raw: Mapping[str, object]) -> NormalizedRecordDict:
+    timestamp = raw.get("timestamp")
+    kind = raw.get("kind")
     if not isinstance(timestamp, str) or not timestamp.strip() or kind not in ENTRY_KINDS:
         raise ValueError("invalid legacy timestamp or kind")
-    if not all(isinstance(raw[key], str) and raw[key].strip() for key in ("chip", "model")):
-        raise ValueError("invalid legacy model or chip")
-    chip = raw["chip"].partition("(")[0].strip().removeprefix("Apple ").replace(" ", "_")
-    parts = [raw[key] for key in ("notes", "techniques", "entries") if raw.get(key)]
-    if not parts or not all(isinstance(part, (str, list)) for part in parts):
-        raise ValueError("missing legacy description")
-    if raw.get("branch"):
-        parts.insert(0, str(raw["branch"]))
-    metrics = {}
-    for key, target in (
-        ("decode_tok_s", "decode_tok_s"), ("before_tok_s", "baseline_decode_tok_s"),
-        ("after_tok_s", "decode_tok_s"), ("speedup", "decode_speedup"),
-    ):
-        if key in raw:
-            value = raw[key]
-            if type(value) not in (int, float) or not math.isfinite(value) or value < 0 or target in metrics:
+    chip_raw = raw.get("chip")
+    model_raw = raw.get("model")
+    if not isinstance(chip_raw, str) or not chip_raw.strip():
+        raise ValueError("invalid legacy chip")
+    if not isinstance(model_raw, str) or not model_raw.strip():
+        raise ValueError("invalid legacy model")
+    chip_norm = chip_raw.partition("(")[0].strip().removeprefix("Apple ").replace(" ", "_")
+    chip: AppleChip = chip_norm if chip_norm in CHIPS else "other"  # type: ignore[assignment]
+
+    metrics: BoostMetricsDict = {}
+    for source_key, target_key in LEGACY_METRIC_MAP:
+        if source_key in raw:
+            value = raw[source_key]
+            if not _is_finite_non_negative_number(value) or target_key in metrics:
                 raise ValueError("invalid or duplicate legacy metric")
-            metrics[target] = value
-    return dict(
-        ts=timestamp, kind=kind, model=raw["model"], chip=chip if chip in CHIPS else "other",
-        regime="unknown", pattern="other", kernel="unknown", metrics=metrics, tags=["legacy"],
-        summary=" ".join(p if isinstance(p, str) else json.dumps(p, ensure_ascii=False) for p in parts),
-        parity_ok=raw.get("parity_ok"),
-    )
+            metrics[target_key] = float(value)  # type: ignore[literal-required]
+
+    parts: list[str] = []
+    branch_raw = raw.get("branch")
+    if isinstance(branch_raw, str) and branch_raw.strip():
+        parts.append(branch_raw.strip())
+    for key in LEGACY_TEXT_KEYS:
+        val = raw.get(key)
+        if not val:
+            continue
+        if isinstance(val, str):
+            parts.append(val)
+        elif isinstance(val, (list, dict)):
+            parts.append(json.dumps(val, ensure_ascii=False))
+        else:
+            raise ValueError("invalid legacy description field")
+    target_parity = raw.get("target_parity_tok_s")
+    if target_parity is not None and _is_finite_non_negative_number(target_parity):
+        parts.append(f"target_parity_tok_s={target_parity}")
+    if not parts:
+        if metrics:
+            parts.append(f"legacy {kind}")
+        else:
+            raise ValueError("missing legacy description")
+
+    parity_raw = raw.get("parity_ok")
+    if parity_raw is not None and not isinstance(parity_raw, bool):
+        raise ValueError("parity_ok must be boolean or null")
+
+    return {
+        "ts": timestamp,
+        "kind": kind,  # type: ignore[typeddict-item]
+        "model": model_raw,
+        "chip": chip,
+        "regime": "unknown",
+        "pattern": "other",
+        "kernel": "unknown",
+        "metrics": metrics,
+        "tags": ["legacy"],
+        "summary": " ".join(parts),
+        "parity_ok": parity_raw,
+    }
 
 
 @dataclass(frozen=True)
@@ -444,31 +508,58 @@ class MetalBoostRecord:
         return payload
 
     @classmethod
-    def from_json_dict(cls, raw: dict[str, Any]) -> MetalBoostRecord:
-        if not isinstance(raw, dict):
+    def from_json_dict(cls, raw: Mapping[str, object]) -> MetalBoostRecord:
+        if not isinstance(raw, Mapping):
             raise ValueError("expected an object")
+        source: Mapping[str, object]
         if "ts" not in raw and "timestamp" in raw:
-            raw = _legacy_record(raw)
-        metrics_raw = raw.get("metrics")
-        metrics: BoostMetricsDict = metrics_raw if isinstance(metrics_raw, dict) else {}
-        tags_raw = raw.get("tags")
+            source = _legacy_record(raw)
+        else:
+            source = raw
+        metrics_raw = source.get("metrics")
+        metrics: BoostMetricsDict = metrics_raw if isinstance(metrics_raw, dict) else {}  # type: ignore[assignment]
+        tags_raw = source.get("tags")
         tags = tuple(str(t) for t in tags_raw) if isinstance(tags_raw, list) else ()
-        parity_raw = raw.get("parity_ok")
+        parity_raw = source.get("parity_ok")
         if parity_raw is not None and not isinstance(parity_raw, bool):
             raise ValueError("parity_ok must be boolean or null")
         parity_ok: bool | None = parity_raw
+        regime_raw = source.get("regime", "unknown")
+        if not isinstance(regime_raw, str):
+            raise ValueError("invalid regime")
+        regime_val: BottleneckRegime = regime_raw if regime_raw in REGIMES else "unknown"  # type: ignore[assignment]
+        pattern_raw = source.get("pattern", "other")
+        if not isinstance(pattern_raw, str):
+            raise ValueError("invalid pattern")
+        pattern_val: BoostPattern = pattern_raw if pattern_raw in PATTERNS else "other"  # type: ignore[assignment]
+        ts_raw = source.get("ts")
+        if not isinstance(ts_raw, str) or not ts_raw.strip():
+            raise ValueError("invalid ts")
+        kind_raw = source.get("kind")
+        if kind_raw == "neutral":
+            kind_raw = "hypothesis"
+        if not isinstance(kind_raw, str) or kind_raw not in ENTRY_KINDS:
+            raise ValueError("invalid kind")
+        model_raw = source.get("model")
+        if not isinstance(model_raw, str) or not model_raw.strip():
+            raise ValueError("invalid model")
+        chip_raw = source.get("chip")
+        if not isinstance(chip_raw, str) or chip_raw not in CHIPS:
+            raise ValueError("invalid chip")
+        kernel_raw = source.get("kernel", "unknown")
+        summary_raw = source.get("summary", "")
         return cls(
-            ts=str(raw["ts"]),
-            kind=raw["kind"],
-            model=str(raw["model"]),
-            chip=raw["chip"],
-            regime=raw["regime"],
-            pattern=raw["pattern"],
-            kernel=str(raw["kernel"]),
-            summary=str(raw["summary"]),
+            ts=ts_raw,
+            kind=kind_raw,  # type: ignore[arg-type]
+            model=model_raw,
+            chip=chip_raw,  # type: ignore[arg-type]
+            regime=regime_val,
+            pattern=pattern_val,
+            kernel=str(kernel_raw),
+            summary=str(summary_raw),
             metrics=metrics,
-            issue=str(raw["issue"]) if raw.get("issue") is not None else None,
-            commit=str(raw["commit"]) if raw.get("commit") is not None else None,
+            issue=str(source["issue"]) if source.get("issue") is not None else None,
+            commit=str(source["commit"]) if source.get("commit") is not None else None,
             parity_ok=parity_ok,
             tags=tags,
         )
@@ -758,17 +849,46 @@ def run_self_test() -> None:
 
         legacy = dict(timestamp=base.ts, kind="win", chip="Apple M4 Pro (24 GB)", model="local",
                       before_tok_s=2, after_tok_s=3, speedup=1.5, techniques=["bounded tiles"])
+        legacy_cases = dict(
+            timestamp=base.ts,
+            kind="baseline",
+            model="Qwen4-27B-A3B",
+            chip="M4 Pro",
+            branch="main",
+            cases=[{"name": "decode", "tok_s": 30.2}],
+            decode_tok_s=30.2,
+            notes="",
+            target_parity_tok_s=45.0,
+            parity_ok=False,
+        )
+        legacy_entries = dict(
+            timestamp=base.ts,
+            kind="dead_end",
+            model="Qwen4-27B-A3B",
+            chip="M4 Pro",
+            entries=[{"idea": "oversized batch"}],
+        )
         with store.path.open("a", encoding="utf-8") as handle:
-            for row in [legacy, dict(legacy, kind="dead_end", entries=[{"idea": "oversized batch"}]),
-                        dict(legacy, kind="baseline", notes="stock", parity_ok=False)]:
+            for row in [legacy, legacy_entries, legacy_cases]:
                 handle.write(json.dumps(row) + "\n")
         original = store.path.read_bytes()
         combined = store.load_all()
         assert store.path.read_bytes() == original and combined[:3] == loaded
         old = filter_records(combined, tag="legacy")
         assert len(old) == 3 and old[0].chip == "M4_Pro" and old[0].metrics["decode_speedup"] == 1.5
-        assert old[0].parity_ok is None and old[2].parity_ok is False
+        assert old[0].parity_ok is None and old[2].chip == "M4_Pro" and old[2].parity_ok is False
+        assert old[2].metrics["decode_tok_s"] == 30.2 and "target_parity_tok_s=45.0" in old[2].summary
         assert filter_records(old, text="oversized batch") == [old[1]]
+        combined_summary = format_summary(combined)
+        assert "Metal Kernel Boost Memory (6 records):" in combined_summary
+        assert "Latest baseline:" in combined_summary and "Best win:" in combined_summary
+        assert "DO NOT REPEAT" in combined_summary
+        legacy_query_text = format_query_results(old)
+        assert "target_parity_tok_s=45.0" in legacy_query_text and "oversized batch" in legacy_query_text
+        partial_ts = MetalBoostRecord.from_json_dict(
+            {"ts": base.ts, "kind": "lesson", "model": "local", "chip": "M4_Pro"}
+        )
+        assert partial_ts.regime == "unknown" and partial_ts.pattern == "other" and partial_ts.kernel == "unknown"
         for damaged in [dict(legacy, speedup=True), dict(legacy, speedup=float("inf")),
                         dict(legacy, decode_tok_s=3), dict(base.to_json_dict(), parity_ok="false"), {}]:
             store.path.write_bytes(original + json.dumps(damaged).encode() + b"\n")

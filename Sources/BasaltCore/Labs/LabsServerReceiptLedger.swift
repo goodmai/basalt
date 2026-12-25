@@ -23,7 +23,7 @@ public struct LabsReceiptBinding: Equatable, Sendable {
 public struct LabsServerReceiptLedger: Sendable {
     public static let defaultMaxEntriesPerKind = 256
 
-    private enum Payload: Sendable {
+    private enum Payload: Equatable, Sendable {
         case board(boardKind: LabsBoardKind, outcome: LabsBoardOutcome, plyCount: Int)
         case arena(boardKind: LabsBoardKind, counts: LabsArenaCounts, aborted: Bool)
         case training(phase: LabsJobPhase, artifactSHA256: String, qualityMetricScore: Double?)
@@ -186,8 +186,12 @@ public struct LabsServerReceiptLedger: Sendable {
     ) -> Bool {
         let trimmedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedID.isEmpty else { return false }
+        let candidate = Entry(binding: binding, payload: payload)
         var bucket = buckets[kind] ?? Bucket()
-        bucket.insert(Entry(binding: binding, payload: payload), id: trimmedID, limit: maxEntriesPerKind)
+        if let existing = bucket.entries[trimmedID], existing.binding.ownerPrincipalID != binding.ownerPrincipalID || existing.binding.modelID != binding.modelID || existing.binding.modelGeneration != binding.modelGeneration || existing.payload != payload {
+            return false
+        }
+        bucket.insert(candidate, id: trimmedID, limit: maxEntriesPerKind)
         buckets[kind] = bucket
         return true
     }

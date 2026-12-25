@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from pathlib import Path
+import random
+import struct
 import sys
 import tempfile
 from typing import Final
@@ -314,6 +317,469 @@ class TestDiLoCoAndSidecarAndCLI(unittest.TestCase):
         self.assertEqual(report["backend"], "bf16_fallback")
         self.assertNotIn("lm_head", report["eligible_modules"])
         self.assertIn("lm_head", report["skipped_modules"])
+
+
+def _encode_safetensors_dtype(
+    tensors: dict[str, tuple[tuple[int, ...], list[float]]],
+    dtype: runner.TensorDType,
+) -> bytes:
+    header: dict[str, object] = {}
+    chunks: list[bytes] = []
+    offset = 0
+    for name in sorted(tensors):
+        shape, vals = tensors[name]
+        if dtype == "F32":
+            blob = struct.pack(f"<{len(vals)}f", *vals)
+        elif dtype == "F16":
+            blob = struct.pack(f"<{len(vals)}e", *vals)
+        else:
+            u32 = struct.unpack(f"<{len(vals)}I", struct.pack(f"<{len(vals)}f", *vals))
+            blob = struct.pack(f"<{len(vals)}H", *(x >> 16 for x in u32))
+        end = offset + len(blob)
+        header[name] = {"dtype": dtype, "shape": list(shape), "data_offsets": [offset, end]}
+        chunks.append(blob)
+        offset = end
+    hdr_bytes = json.dumps(header, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return struct.pack("<Q", len(hdr_bytes)) + hdr_bytes + b"".join(chunks)
+
+
+def _make_tiny_donor_tensors(
+    *,
+    vocab_size: int = 32,
+    hidden_size: int = 8,
+    intermediate_size: int = 12,
+    num_layers: int = 4,
+    num_heads: int = 4,
+    num_kv_heads: int = 2,
+    head_dim: int = 2,
+    tie_word_embeddings: bool = False,
+    qk_norm: bool = True,
+    seed: int = 7,
+) -> tuple[runner.DonorConfigDict, dict[str, tuple[tuple[int, ...], list[float]]]]:
+    rng = random.Random(seed)
+
+    def rand_vec(count: int, std: float = 0.25) -> list[float]:
+        return [rng.gauss(0.0, std) for _ in range(count)]
+
+    cfg: runner.DonorConfigDict = {
+        "vocab_size": vocab_size,
+        "hidden_size": hidden_size,
+        "intermediate_size": intermediate_size,
+        "num_hidden_layers": num_layers,
+        "num_attention_heads": num_heads,
+        "num_key_value_heads": num_kv_heads,
+        "head_dim": head_dim,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 10000.0,
+        "max_position_embeddings": 64,
+        "tie_word_embeddings": tie_word_embeddings,
+        "qk_norm": qk_norm,
+    }
+    q_dim = num_heads * head_dim
+    kv_dim = num_kv_heads * head_dim
+    tensors: dict[str, tuple[tuple[int, ...], list[float]]] = {
+        "model.embed_tokens.weight": ((vocab_size, hidden_size), rand_vec(vocab_size * hidden_size, 0.3)),
+        "model.norm.weight": ((hidden_size,), [1.0] * hidden_size),
+    }
+    if not tie_word_embeddings:
+        tensors["lm_head.weight"] = ((vocab_size, hidden_size), rand_vec(vocab_size * hidden_size, 0.3))
+    for i in range(num_layers):
+        p = f"model.layers.{i}"
+        tensors[f"{p}.self_attn.q_proj.weight"] = ((q_dim, hidden_size), rand_vec(q_dim * hidden_size))
+        tensors[f"{p}.self_attn.k_proj.weight"] = ((kv_dim, hidden_size), rand_vec(kv_dim * hidden_size))
+        tensors[f"{p}.self_attn.v_proj.weight"] = ((kv_dim, hidden_size), rand_vec(kv_dim * hidden_size))
+        tensors[f"{p}.self_attn.o_proj.weight"] = ((hidden_size, q_dim), rand_vec(hidden_size * q_dim))
+        tensors[f"{p}.mlp.gate_proj.weight"] = ((intermediate_size, hidden_size), rand_vec(intermediate_size * hidden_size))
+        tensors[f"{p}.mlp.up_proj.weight"] = ((intermediate_size, hidden_size), rand_vec(intermediate_size * hidden_size))
+        tensors[f"{p}.mlp.down_proj.weight"] = ((hidden_size, intermediate_size), rand_vec(hidden_size * intermediate_size))
+        tensors[f"{p}.input_layernorm.weight"] = ((hidden_size,), [1.0] * hidden_size)
+        tensors[f"{p}.post_attention_layernorm.weight"] = ((hidden_size,), [1.0] * hidden_size)
+        if qk_norm:
+            tensors[f"{p}.self_attn.q_norm.weight"] = ((head_dim,), [1.0] * head_dim)
+            tensors[f"{p}.self_attn.k_norm.weight"] = ((head_dim,), [1.0] * head_dim)
+    return cfg, tensors
+
+
+def _write_single_donor(
+    donor_dir: Path,
+    cfg: runner.DonorConfigDict,
+    tensors: dict[str, tuple[tuple[int, ...], list[float]]],
+    *,
+    dtype: runner.TensorDType = "F32",
+) -> None:
+    donor_dir.mkdir(parents=True, exist_ok=True)
+    (donor_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    (donor_dir / "model.safetensors").write_bytes(_encode_safetensors_dtype(tensors, dtype))
+
+
+class TestRealDonorUpcycle(unittest.TestCase):
+    def test_real_donor_three_stage_upcycle_exports_verified_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            donor_dir = tmp_path / "donor"
+            out_dir = tmp_path / "out"
+            sync_dir = tmp_path / "sync"
+            corpus_path = tmp_path / "corpus.jsonl"
+            cfg, tensors = _make_tiny_donor_tensors(num_layers=4, tie_word_embeddings=False, qk_norm=True)
+            _write_single_donor(donor_dir, cfg, tensors)
+            corpus_path.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"input_ids": [1, 4, 7, 10, 13, 16, 19, 22]}),
+                        json.dumps({"tokens": [2, 5, 8, 11, 14, 17, 20, 23]}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            rc = runner.main(
+                [
+                    "--run-id",
+                    "real-turbo-1351",
+                    "--donor-dir",
+                    str(donor_dir),
+                    "--corpus-jsonl",
+                    str(corpus_path),
+                    "--chunk-factor",
+                    "2",
+                    "--cond-length",
+                    "1",
+                    "--steps",
+                    "4",
+                    "--lr",
+                    "0.25",
+                    "--diloco-inner-steps",
+                    "3",
+                    "--diloco-sync-uri",
+                    f"file://{sync_dir}",
+                    "--output-dir",
+                    str(out_dir),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            manifest = json.loads((out_dir / "turbo_run_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["execution_mode"], "real")
+            self.assertFalse(manifest["synthetic"])
+            self.assertEqual(manifest["loss_backend"], "python_reference")
+            self.assertEqual(manifest["fp8_backend"], "disabled")
+            self.assertEqual(manifest["tokens_source"], "corpus_jsonl")
+            self.assertEqual(manifest["sequence_count"], 2)
+            self.assertEqual(manifest["global_step"], 12)
+            self.assertEqual(manifest["diloco_sync_count"], 4)
+            self.assertTrue((sync_dir / "sync_step_4.json").exists())
+            self.assertEqual(
+                manifest["completed_stages"],
+                ["stage1_codec_warmup", "stage2_latent_jepa", "stage3_rho1_decode"],
+            )
+            self.assertEqual(
+                manifest["unet_partition"],
+                {
+                    "donor_num_layers": 4,
+                    "encoder_donor_layers": [0],
+                    "context_donor_layers": [1, 2],
+                    "decoder_donor_layers": [3],
+                },
+            )
+            for stage_metric in manifest["stage_metrics"]:
+                self.assertTrue(math.isfinite(stage_metric["initial_loss"]))
+                self.assertTrue(math.isfinite(stage_metric["final_loss"]))
+                self.assertLess(
+                    stage_metric["final_loss"],
+                    stage_metric["initial_loss"],
+                    msg=str(stage_metric),
+                )
+
+            cfg_bytes = (out_dir / "config.json").read_bytes()
+            self.assertEqual(manifest["exported_config"]["bytes"], len(cfg_bytes))
+            self.assertEqual(manifest["exported_config"]["sha256"], hashlib.sha256(cfg_bytes).hexdigest())
+            exported_cfg = json.loads(cfg_bytes.decode("utf-8"))
+            self.assertEqual(exported_cfg["model_type"], "photon")
+            self.assertEqual(exported_cfg["levels"], 1)
+            self.assertEqual(exported_cfg["chunk_factors"], [2])
+            self.assertEqual(exported_cfg["conditioning_lengths"], [1])
+            self.assertEqual(exported_cfg["hidden_dim"], 8)
+            self.assertEqual(exported_cfg["encoder_embed_dim"], 8)
+            self.assertEqual(exported_cfg["intermediate_dim"], 12)
+            self.assertEqual(exported_cfg["num_layers"], 1)
+            self.assertEqual(exported_cfg["num_heads"], 4)
+            self.assertEqual(exported_cfg["num_kv_heads"], 2)
+            self.assertEqual(exported_cfg["head_dim"], 2)
+            self.assertEqual(exported_cfg["chunker_type"], "linear")
+            self.assertEqual(exported_cfg["converter_type"], "linear")
+            self.assertEqual(exported_cfg["decoding_mode"], "hier_gen")
+            self.assertTrue(exported_cfg["qk_norm"])
+
+            weights_bytes = (out_dir / "model.safetensors").read_bytes()
+            self.assertEqual(manifest["exported_weights"]["bytes"], len(weights_bytes))
+            self.assertEqual(manifest["exported_weights"]["sha256"], hashlib.sha256(weights_bytes).hexdigest())
+            exported_tensors = runner._parse_safetensors_bytes(weights_bytes, "exported")
+            self.assertEqual(len(exported_tensors), manifest["exported_tensor_count"])
+            for expected_key in (
+                "encoder_embed_tokens.weight",
+                "decoder_embed_tokens.weight",
+                "lm_head.weight",
+                "levels.0.start_latent",
+                "levels.0.chunker.proj.weight",
+                "levels.0.chunker.proj.bias",
+                "levels.0.converter.proj.weight",
+                "levels.0.encoder.norm.weight",
+                "levels.0.decoder.norm.weight",
+                "levels.0.encoder.layers.0.mlp.down_proj.weight",
+                "levels.0.decoder.layers.0.mlp.down_proj.weight",
+            ):
+                self.assertIn(expected_key, exported_tensors)
+            donor_ctx_down = tensors["model.layers.2.mlp.down_proj.weight"][1]
+            exported_ctx_down = exported_tensors["levels.0.encoder.layers.0.mlp.down_proj.weight"].values
+            self.assertNotEqual(donor_ctx_down, exported_ctx_down)
+
+    def test_real_donor_sharded_bf16_f16_tied_and_sidecar(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            donor_dir = tmp_path / "sharded_donor"
+            donor_dir.mkdir()
+            tokens_path = tmp_path / "tokens.json"
+            out_dir = tmp_path / "out"
+            sidecar_dir = tmp_path / "sidecar"
+            cfg, tensors = _make_tiny_donor_tensors(num_layers=3, tie_word_embeddings=True, qk_norm=False)
+            (donor_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+            keys = sorted(tensors)
+            mid = len(keys) // 2
+            shard0 = {k: tensors[k] for k in keys[:mid]}
+            shard1 = {k: tensors[k] for k in keys[mid:]}
+            (donor_dir / "shard-00001.safetensors").write_bytes(_encode_safetensors_dtype(shard0, "BF16"))
+            (donor_dir / "shard-00002.safetensors").write_bytes(_encode_safetensors_dtype(shard1, "F16"))
+            weight_map = {k: "shard-00001.safetensors" for k in shard0}
+            weight_map.update({k: "shard-00002.safetensors" for k in shard1})
+            (donor_dir / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": weight_map}),
+                encoding="utf-8",
+            )
+            tokens_path.write_text(json.dumps([[0, 3, 6, 9, 12, 15]]), encoding="utf-8")
+            rc = runner.main(
+                [
+                    "--donor-dir",
+                    str(donor_dir),
+                    "--tokens-file",
+                    str(tokens_path),
+                    "--steps",
+                    "2",
+                    "--diloco-inner-steps",
+                    "50",
+                    "--output-dir",
+                    str(out_dir),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            manifest = json.loads((out_dir / "turbo_run_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["execution_mode"], "real")
+            self.assertFalse(manifest["synthetic"])
+            self.assertEqual(manifest["diloco_sync_count"], 0)
+            self.assertEqual(manifest["tokens_source"], "tokens_file")
+            exported = runner._parse_safetensors_bytes((out_dir / "model.safetensors").read_bytes(), "exported")
+            self.assertNotIn("lm_head.weight", exported)
+
+            sidecar_rc = runner.main(
+                [
+                    "--donor-dir",
+                    str(donor_dir),
+                    "--tokens-file",
+                    str(tokens_path),
+                    "--role",
+                    "teacher-eval-worker",
+                    "--sidecar-max-ticks",
+                    "2",
+                    "--output-dir",
+                    str(sidecar_dir),
+                ]
+            )
+            self.assertEqual(sidecar_rc, 0)
+            hb = json.loads((sidecar_dir / "sidecar_heartbeat.json").read_text(encoding="utf-8"))
+            self.assertEqual(hb["execution_mode"], "real")
+            self.assertFalse(hb["synthetic"])
+            self.assertTrue(math.isfinite(hb["teacher_eval_loss"]))
+
+    def test_real_donor_fail_closed_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg, tensors = _make_tiny_donor_tensors(num_layers=3)
+            good_donor = tmp_path / "good_donor"
+            _write_single_donor(good_donor, cfg, tensors)
+            out_dir = tmp_path / "out"
+
+            self.assertEqual(runner.main(["--steps", "1"]), 2)
+            self.assertEqual(runner.main(["--synthetic", "--donor-dir", str(good_donor)]), 2)
+            self.assertEqual(runner.main(["--donor-dir", str(tmp_path / "missing"), "--output-dir", str(out_dir)]), 2)
+
+            sym_donor = tmp_path / "sym_donor"
+            sym_donor.symlink_to(good_donor)
+            self.assertEqual(runner.main(["--donor-dir", str(sym_donor), "--output-dir", str(out_dir)]), 2)
+
+            sym_weights_dir = tmp_path / "sym_weights"
+            sym_weights_dir.mkdir()
+            (sym_weights_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+            (sym_weights_dir / "model.safetensors").symlink_to(good_donor / "model.safetensors")
+            self.assertEqual(runner.main(["--donor-dir", str(sym_weights_dir), "--output-dir", str(out_dir)]), 2)
+
+            no_cfg_dir = tmp_path / "no_cfg"
+            no_cfg_dir.mkdir()
+            (no_cfg_dir / "model.safetensors").write_bytes((good_donor / "model.safetensors").read_bytes())
+            self.assertEqual(runner.main(["--donor-dir", str(no_cfg_dir), "--output-dir", str(out_dir)]), 2)
+
+            no_weights_dir = tmp_path / "no_weights"
+            no_weights_dir.mkdir()
+            (no_weights_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+            self.assertEqual(runner.main(["--donor-dir", str(no_weights_dir), "--output-dir", str(out_dir)]), 2)
+
+            corrupt_dir = tmp_path / "corrupt"
+            corrupt_dir.mkdir()
+            (corrupt_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+            (corrupt_dir / "model.safetensors").write_bytes(b"\x99\x00bad")
+            self.assertEqual(runner.main(["--donor-dir", str(corrupt_dir), "--output-dir", str(out_dir)]), 2)
+
+            nan_tensors = dict(tensors)
+            emb_shape, emb_vals = nan_tensors["model.embed_tokens.weight"]
+            bad_vals = list(emb_vals)
+            bad_vals[0] = float("nan")
+            nan_tensors["model.embed_tokens.weight"] = (emb_shape, bad_vals)
+            nan_dir = tmp_path / "nan_donor"
+            _write_single_donor(nan_dir, cfg, nan_tensors)
+            self.assertEqual(runner.main(["--donor-dir", str(nan_dir), "--output-dir", str(out_dir)]), 2)
+
+            traversal_dir = tmp_path / "traversal_donor"
+            traversal_dir.mkdir()
+            (traversal_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+            (traversal_dir / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": {"model.embed_tokens.weight": "../good_donor/model.safetensors"}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(runner.main(["--donor-dir", str(traversal_dir), "--output-dir", str(out_dir)]), 2)
+
+            bad_tokens = tmp_path / "bad_tokens.json"
+            bad_tokens.write_text(json.dumps([0, 999, 1, 2]), encoding="utf-8")
+            self.assertEqual(
+                runner.main(["--donor-dir", str(good_donor), "--tokens-file", str(bad_tokens), "--output-dir", str(out_dir)]),
+                2,
+            )
+
+            real_tokens = tmp_path / "real_tokens.json"
+            real_tokens.write_text(json.dumps([0, 1, 2, 3]), encoding="utf-8")
+            sym_tokens = tmp_path / "sym_tokens.json"
+            sym_tokens.symlink_to(real_tokens)
+            self.assertEqual(
+                runner.main(["--donor-dir", str(good_donor), "--tokens-file", str(sym_tokens), "--output-dir", str(out_dir)]),
+                2,
+            )
+
+            self.assertEqual(
+                runner.main(["--donor-dir", str(good_donor), "--steps", "1", "--output-dir", str(out_dir)]),
+                2,
+            )
+
+            raw_text_corpus = tmp_path / "raw_text.jsonl"
+            raw_text_corpus.write_text(json.dumps({"text": "hello world"}) + "\n", encoding="utf-8")
+            self.assertEqual(
+                runner.main(
+                    [
+                        "--donor-dir", str(good_donor),
+                        "--corpus-jsonl", str(raw_text_corpus),
+                        "--steps", "1",
+                        "--output-dir", str(out_dir),
+                    ]
+                ),
+                2,
+            )
+
+            fp8_out = tmp_path / "fp8_real_out"
+            rc_fp8 = runner.main(
+                [
+                    "--donor-dir", str(good_donor),
+                    "--tokens-file", str(real_tokens),
+                    "--fp8-te",
+                    "--steps", "1",
+                    "--output-dir", str(fp8_out),
+                ]
+            )
+            self.assertEqual(rc_fp8, 0)
+            fp8_manifest = json.loads((fp8_out / "turbo_run_manifest.json").read_text(encoding="utf-8"))
+            self.assertTrue(fp8_manifest["fp8_requested"])
+            self.assertEqual(fp8_manifest["fp8_backend"], "disabled")
+            self.assertEqual(fp8_manifest["loss_backend"], "python_reference")
+
+            fp8_sidecar = tmp_path / "fp8_sidecar_out"
+            rc_sc = runner.main(
+                [
+                    "--donor-dir", str(good_donor),
+                    "--tokens-file", str(real_tokens),
+                    "--role", "teacher-eval-worker",
+                    "--fp8-te",
+                    "--sidecar-max-ticks", "1",
+                    "--output-dir", str(fp8_sidecar),
+                ]
+            )
+            self.assertEqual(rc_sc, 0)
+            sc_manifest = json.loads((fp8_sidecar / "turbo_run_manifest.json").read_text(encoding="utf-8"))
+            self.assertTrue(sc_manifest["fp8_requested"])
+            self.assertEqual(sc_manifest["fp8_backend"], "disabled")
+            self.assertEqual(sc_manifest["loss_backend"], "python_reference")
+
+    def test_jepa_and_softcap_gradients_match_finite_difference(self) -> None:
+        pred = [[0.4, -0.3, 0.7, 0.2]]
+        target = [[-0.2, 0.5, 0.1, -0.6]]
+        _, grads = runner._jepa_loss_and_grad(pred, target)
+        eps = 1e-5
+        for d in range(4):
+            p_plus = [list(pred[0])]
+            p_minus = [list(pred[0])]
+            p_plus[0][d] += eps
+            p_minus[0][d] -= eps
+            lp, _ = runner._jepa_loss_and_grad(p_plus, target)
+            lm, _ = runner._jepa_loss_and_grad(p_minus, target)
+            self.assertAlmostEqual(grads[0][d], (lp - lm) / (2.0 * eps), places=4)
+
+        head = runner.TensorData(shape=(5, 3), values=[0.2 * (i - 7) for i in range(15)])
+        h_vec = [[0.3, -0.4, 0.5], [-0.1, 0.6, -0.2]]
+        targets = [1, 3]
+        top_idx = [[1, 2], [3, 0]]
+        top_prob = [[0.6, 0.25], [0.5, 0.3]]
+        tok_w = [1.4, 0.6]
+        _, _, _, d_h, d_w = runner._softcap_ce_kl_step_with_grad(
+            h_vec,
+            head,
+            targets,
+            top_idx,
+            top_prob,
+            softcap=30.0,
+            vocab_tile_size=2,
+            ce_weight=1.0,
+            kl_weight=1.0,
+            tok_weights=tok_w,
+            compute_head_grad=True,
+        )
+        assert d_w is not None
+        for d in range(3):
+            hp = [list(h_vec[0]), list(h_vec[1])]
+            hm = [list(h_vec[0]), list(h_vec[1])]
+            hp[0][d] += eps
+            hm[0][d] -= eps
+            _, _, lp, _, _ = runner._softcap_ce_kl_step_with_grad(
+                hp, head, targets, top_idx, top_prob, softcap=30.0, vocab_tile_size=2, ce_weight=1.0, kl_weight=1.0, tok_weights=tok_w, compute_head_grad=False
+            )
+            _, _, lm, _, _ = runner._softcap_ce_kl_step_with_grad(
+                hm, head, targets, top_idx, top_prob, softcap=30.0, vocab_tile_size=2, ce_weight=1.0, kl_weight=1.0, tok_weights=tok_w, compute_head_grad=False
+            )
+            self.assertAlmostEqual(d_h[0][d], (lp - lm) / (2.0 * eps), places=4)
+        for idx in (0, 4, 14):
+            wp = head.copy()
+            wm = head.copy()
+            wp.values[idx] += eps
+            wm.values[idx] -= eps
+            _, _, lp, _, _ = runner._softcap_ce_kl_step_with_grad(
+                h_vec, wp, targets, top_idx, top_prob, softcap=30.0, vocab_tile_size=2, ce_weight=1.0, kl_weight=1.0, tok_weights=tok_w, compute_head_grad=False
+            )
+            _, _, lm, _, _ = runner._softcap_ce_kl_step_with_grad(
+                h_vec, wm, targets, top_idx, top_prob, softcap=30.0, vocab_tile_size=2, ce_weight=1.0, kl_weight=1.0, tok_weights=tok_w, compute_head_grad=False
+            )
+            self.assertAlmostEqual(d_w[idx], (lp - lm) / (2.0 * eps), places=4)
 
 
 if __name__ == "__main__":

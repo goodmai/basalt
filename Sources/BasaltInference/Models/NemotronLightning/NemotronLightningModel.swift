@@ -90,7 +90,7 @@ package final class NemotronReLU2SwitchMLP: Module {
         return FusedMoEReLU2Kernel.fc1ReLU2(req)
     }
 
-    private static func extractAffineSwitch(
+    package static func extractAffineSwitch(
         _ layer: SwitchLinear
     ) -> (weights: MoEReLU2QuantWeights, transform: MoEReLU2PreTransform)? {
         if let mac = layer as? MACaQSwitchLinear {
@@ -285,6 +285,7 @@ public final class NemotronLightningModel: Module, LLMModel, KVCacheDimensionPro
     package var eagle3TapConfig: EAGLE3LayerTapConfig?
 
     let backing: Backing
+    let compiledDecode = NemotronCompiledDecodeCache()
 
     @ModuleInfo(key: "backbone") var backbone: Module
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
@@ -340,13 +341,37 @@ public final class NemotronLightningModel: Module, LLMModel, KVCacheDimensionPro
         if current[unwrapping: "backbone"] !== backbone {
             updates.append(("backbone", backbone))
         }
-        if let lmHead, current[unwrapping: "lm_head"] !== lmHead {
-            updates.append(("lm_head", lmHead))
+        if (current[unwrapping: "lm_head"] as? Linear) !== lmHead {
+            if let lmHead {
+                updates.append(("lm_head", lmHead))
+            }
         }
         if !updates.isEmpty {
             backing.model.update(modules: ModuleChildren.unflattened(updates))
+            compiledDecode.invalidate()
             backing.model.invalidateCompiledTraces()
         }
+    }
+
+    @discardableResult
+    public override func update(
+        parameters: ModuleParameters, verify: VerifyUpdate, path: [String] = [], modulePath: [String] = []
+    ) throws -> Self {
+        invalidateCompiledTraces()
+        return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    @discardableResult
+    public override func update(
+        modules: ModuleChildren, verify: VerifyUpdate, path: [String] = [], modulePath: [String] = []
+    ) throws -> Self {
+        invalidateCompiledTraces()
+        return try super.update(modules: modules, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    public override func updateModule(key: String, _ value: Any) throws {
+        invalidateCompiledTraces()
+        try super.updateModule(key: key, value)
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
@@ -367,6 +392,14 @@ public final class NemotronLightningModel: Module, LLMModel, KVCacheDimensionPro
                 auxConfig: nil,
                 emitHidden: false
             ).logits
+            return was1D ? logits.squeezed(axis: 0) : logits
+        }
+        if let cache, !training, currentBasaltForwardProbe == nil,
+           !(configuration.nGroup > 1 && configuration.topkGroup < configuration.nGroup),
+           seqLen == 1, ids.dim(0) == 1,
+           let logits = forwardCompiledSingleToken(ids: ids, cache: cache)
+        {
+            Self.advanceMambaOffsets(in: cache, by: 1)
             return was1D ? logits.squeezed(axis: 0) : logits
         }
         let innerCache = Self.backingCache(for: cache)

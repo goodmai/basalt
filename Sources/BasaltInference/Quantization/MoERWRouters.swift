@@ -216,6 +216,6 @@ final class MoERWRouterProbe: ForwardProbe {
         if let probable = model as? any BasaltProbableModel {
             return probable.forwardWithProbe(input, cache: nil, probe: probe)
         }
-        return withForwardProbe(probe) { model(LMInput.Text(tokens: input), cache: nil, state: nil).logits }
+        return withBasaltForwardProbe(probe) { model(LMInput.Text(tokens: input), cache: nil, state: nil).logits }
     }
 }

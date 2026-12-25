@@ -387,7 +387,7 @@ package enum OutlierModelInspector {
         if let probable = model as? any BasaltProbableModel {
             return probable.forwardWithProbe(tokens, cache: cache, probe: probe)
         }
-        return withForwardProbe(probe) { model(LMInput.Text(tokens: tokens), cache: cache, state: nil).logits }
+        return withBasaltForwardProbe(probe) { model(LMInput.Text(tokens: tokens), cache: cache, state: nil).logits }
     }
 
     static func transformerBlocks(of model: Module) -> [Module] {

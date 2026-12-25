@@ -233,7 +233,7 @@ public enum Gemma4SessionInspector {
         if let probable = model as? any BasaltProbableModel {
             out = probable.forwardWithProbe(input, cache: nil, probe: probe)
         } else {
-            out = withForwardProbe(probe) { model(LMInput.Text(tokens: input), cache: nil, state: nil).logits }
+            out = withBasaltForwardProbe(probe) { model(LMInput.Text(tokens: input), cache: nil, state: nil).logits }
         }
         eval(out)
         let observedLayers = Set(probe.counts.keys).union(sites.keys).filter { layers?.contains($0) ?? true }.sorted()

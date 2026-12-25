@@ -13,6 +13,7 @@ public enum PHOTONTurboFP8Backend: String, Codable, Sendable, Equatable, Hashabl
 
 public enum PHOTONTurboExecutionMode: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
     case synthetic = "synthetic"
+    case real = "real"
     case production = "production"
 }
 
@@ -101,6 +102,13 @@ public struct PHOTONTurboRunManifest: Sendable, Codable, Equatable {
             throw .modelConfigurationInvalid(
                 path: path,
                 reason: "execution_mode (\(executionMode.rawValue)) contradicts synthetic=\(synthetic)"
+            )
+        }
+        guard Set(completedStages).count == completedStages.count,
+              completedStages.contains(stage) else {
+            throw .modelConfigurationInvalid(
+                path: path,
+                reason: "completed_stages must contain unique stages including current stage \(stage.rawValue)"
             )
         }
         if synthetic, fp8Backend == .transformerEngine {

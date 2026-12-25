@@ -179,7 +179,7 @@ private enum DepthDiagnosticsCollector {
         if let probable = model as? any BasaltProbableModel {
             _ = probable.forwardWithProbe(tokens, cache: cache, probe: probe)
         } else {
-            _ = withForwardProbe(probe) {
+            _ = withBasaltForwardProbe(probe) {
                 model(LMInput.Text(tokens: tokens), cache: cache, state: nil)
             }
         }

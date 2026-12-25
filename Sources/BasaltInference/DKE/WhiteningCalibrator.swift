@@ -387,7 +387,7 @@ extension WhiteningCalibrator {
         if let probable = model as? any BasaltProbableModel {
             return probable.forwardWithProbe(tokens, cache: cache, probe: probe)
         }
-        return withForwardProbe(probe) {
+        return withBasaltForwardProbe(probe) {
             model(LMInput.Text(tokens: tokens), cache: cache, state: nil).logits
         }
     }
