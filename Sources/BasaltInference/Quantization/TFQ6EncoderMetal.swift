@@ -20,7 +20,8 @@ package enum TFQ6EncoderMetal {
         _ weight: MLXArray,
         rateX2: Int,
         equilibrate: Bool = false,
-        polishSteps: Int = 1
+        polishSteps: Int = 1,
+        randomizeSigns: Bool = true
     ) throws(TFQ6FormatError) -> TFQ6EncodedMatrix {
         _ = try TFQ6RateSpec.spec(forRateX2: rateX2)
         let origR = weight.dim(0)
@@ -33,8 +34,15 @@ package enum TFQ6EncoderMetal {
         if equilibrate {
             let (eqW, su, sv) = sinkhornEquilibrate(wF32)
             wF32 = eqW
-            suArr = su
-            svArr = sv
+            suArr = padOnes(su, to: cPad)
+            svArr = padOnes(sv, to: rPad)
+        }
+        if randomizeSigns {
+            let sU = rhtSigns(count: origC, padded: cPad, seed: 0x9E37_79B9_7F4A_7C15)
+            let sV = rhtSigns(count: origR, padded: rPad, seed: 0xBF58_476D_1CE4_E5B9)
+            wF32 = contiguous(wF32 * sV[0 ..< origR][0..., .newAxis] * sU[0 ..< origC][.newAxis, 0...])
+            suArr = contiguous(((suArr?.asType(.float32) ?? MLXArray.ones([cPad], dtype: .float32)) * sU).asType(.float16))
+            svArr = contiguous(((svArr?.asType(.float32) ?? MLXArray.ones([rPad], dtype: .float32)) * sV).asType(.float16))
         }
         let wRot = fwht2D(wF32, origRows: origR, origCols: origC, paddedRows: rPad, paddedCols: cPad)
         let nbr = rPad / 128
@@ -171,6 +179,26 @@ package enum TFQ6EncoderMetal {
             encoding: (rateX2: rateX2, a8Hadamard: a8Hadamard, snrDB: enc.snrDB),
             payload: .init(scales: scalesU16, su: suHost, sv: svHost, words: enc.words.asArray(UInt32.self))
         )
+    }
+}
+
+extension TFQ6EncoderMetal {
+    static func padOnes(_ vec: MLXArray, to padded: Int) -> MLXArray {
+        let count = vec.dim(0)
+        guard count < padded else { return contiguous(vec.asType(.float16)) }
+        let tail = MLXArray.ones([padded - count], dtype: vec.dtype)
+        return contiguous(concatenated([vec, tail], axis: 0).asType(.float16))
+    }
+
+    static func rhtSigns(count: Int, padded: Int, seed: UInt64) -> MLXArray {
+        var values = [Float](repeating: 1.0, count: padded)
+        for idx in 0 ..< min(count, padded) {
+            var z = seed &+ UInt64(idx)
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            values[idx] = ((z ^ (z >> 31)) & 1) == 0 ? 1.0 : -1.0
+        }
+        return MLXArray(values)
     }
 }
 

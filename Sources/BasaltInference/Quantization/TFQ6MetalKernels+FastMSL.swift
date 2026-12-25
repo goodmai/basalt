@@ -113,12 +113,16 @@ enum TFQ6FastMetalSource {
         uint n_bc = C >> 7;
         uint bc_per = (n_bc + splitK - 1u) / splitK;
         uint bc0 = sk * bc_per, bc1 = min(n_bc, bc0 + bc_per);
-        if (rb * 128u >= R || bc0 >= bc1) return;
+        if (rb * 128u >= R) return;
+        uint row_in_tile = lane >> 1;
+        if (bc0 >= bc1) {
+            if ((lane & 1u) == 0u) part[ulong(sk) * R + tr * 16u + row_in_tile] = 0.0f;
+            return;
+        }
         float unit = tfq6_unit_f32(R2);
         auto W_rb = words + ulong(rb) * n_bc * (64ul * ulong(tw)) + ulong(tr8) * ulong(tw);
         auto sc_row = scales + ulong(rb) * n_bc;
         TFQ6LaneCfg c = tfq6_make_lane_cfg<R2>(ushort(lane));
-        uint row_in_tile = lane >> 1;
         uint col2 = (lane & 1u) << 1;
         float acc = 0.0f;
         for (uint bc = bc0; bc < bc1; ++bc) {

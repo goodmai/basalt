@@ -94,6 +94,6 @@ package final class TFQ6SwitchLinear: SwitchLinear {
 
     package override func callAsFunction(_ x: MLXArray, _ indices: MLXArray, sortedIndices: Bool = false) -> MLXArray {
         _ = sortedIndices
-        return TFQ6MetalKernels.switchLinear(x: x, expertInds: indices, buffers: switchBuffers)
+        return TFQ6MetalKernels.switchLinear(x: x, expertInds: indices, buffers: switchBuffers).expandedDimensions(axis: -2)
     }
 }
