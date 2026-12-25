@@ -2798,7 +2798,7 @@ def parse_args(argv: Sequence[str] | None = None) -> TurboUpcycleConfig:
         "--corpus-jsonl",
         type=Path,
         default=None,
-        help="Optional JSONL corpus file containing input_ids, tokens, or text records",
+        help="JSONL corpus containing pretokenized input_ids or tokens records (required in real mode unless --tokens-file is provided)",
     )
     parser.add_argument(
         "--tokens-file",

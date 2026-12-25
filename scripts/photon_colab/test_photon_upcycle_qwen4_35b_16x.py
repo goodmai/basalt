@@ -733,6 +733,57 @@ class Qwen4PHOTONUpcycleTests(unittest.TestCase):
             self.assertEqual(rc, 2)
             self.assertIn("dtype", err_bad_embed)
 
+            suffix_embed_dir = tmp_path / "suffix_embed"
+            suffix_embed_dir.mkdir()
+            (suffix_embed_dir / "config.json").write_text(json.dumps(_tiny_qwen4_donor_config()), encoding="utf-8")
+            _write_test_safetensors(
+                suffix_embed_dir / "model.safetensors",
+                {
+                    "not_embed_tokens.weight": ("F32", (64, 16), _pack_f32([0.1] * (64 * 16))),
+                    "model.layers.0.mlp.experts.0.gate_proj.weight": (
+                        "F32",
+                        (16, 16),
+                        _pack_f32([0.1] * (16 * 16)),
+                    ),
+                },
+            )
+            rc, _, err_suffix = _run_cli_capture(
+                [
+                    "--donor-dir", str(suffix_embed_dir),
+                    "--export-config", str(out_dir),
+                    "--corpus-jsonl", str(real_corpus),
+                    "--steps", "1",
+                ]
+            )
+            self.assertEqual(rc, 2)
+            self.assertIn("embed_tokens.weight", err_suffix)
+
+            dup_embed_dir = tmp_path / "dup_embed"
+            dup_embed_dir.mkdir()
+            (dup_embed_dir / "config.json").write_text(json.dumps(_tiny_qwen4_donor_config()), encoding="utf-8")
+            _write_test_safetensors(
+                dup_embed_dir / "model.safetensors",
+                {
+                    "model.embed_tokens.weight": ("F32", (64, 16), _pack_f32([1.0] * (64 * 16))),
+                    "other.embed_tokens.weight": ("F32", (64, 16), _pack_f32([2.0] * (64 * 16))),
+                    "model.layers.0.mlp.experts.0.gate_proj.weight": (
+                        "F32",
+                        (16, 16),
+                        _pack_f32([0.1] * (16 * 16)),
+                    ),
+                },
+            )
+            rc, _, err_dup = _run_cli_capture(
+                [
+                    "--donor-dir", str(dup_embed_dir),
+                    "--export-config", str(out_dir),
+                    "--corpus-jsonl", str(real_corpus),
+                    "--steps", "1",
+                ]
+            )
+            self.assertEqual(rc, 2)
+            self.assertIn("Ambiguous", err_dup)
+
 
 if __name__ == "__main__":
     unittest.main()

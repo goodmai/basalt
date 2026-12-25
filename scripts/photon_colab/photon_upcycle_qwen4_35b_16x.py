@@ -1590,6 +1590,7 @@ def _load_donor_streamed(donor_dir: Path) -> DonorLoadResult:
         frozen_experts: dict[str, RawTensorRecord] = {}
         frozen_engram: dict[str, RawTensorRecord] = {}
         embed_rows: dict[int, FloatVector] = {}
+        embed_key_seen: str | None = None
         descriptors: list[LinearDescriptor] = []
         shard_digests: list[ExportedFileDigestJSON] = []
         seen_tensors: set[str] = set()
@@ -1642,7 +1643,12 @@ def _load_donor_streamed(donor_dir: Path) -> DonorLoadResult:
                         frozen_engram[name] = rec
                     elif is_frozen_expert_key(name):
                         frozen_experts[name] = rec
-                    elif name.endswith("embed_tokens.weight"):
+                    elif name == "embed_tokens.weight" or name.endswith(".embed_tokens.weight"):
+                        if embed_key_seen is not None:
+                            raise ValueError(
+                                f"Ambiguous donor embedding keys: {embed_key_seen!r} and {name!r}"
+                            )
+                        embed_key_seen = name
                         if entry.dtype not in ("F32", "F16", "BF16", "F64"):
                             raise ValueError(
                                 f"Unsupported donor embedding dtype for {name!r}: {entry.dtype!r}"

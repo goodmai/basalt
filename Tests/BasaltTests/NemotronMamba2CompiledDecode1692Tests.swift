@@ -239,7 +239,17 @@ struct NemotronMamba2CompiledDecodeParity1692Tests {
         let refGathered = MLX.takeAlong(scores, refIndices, axis: -1)
         let refWeights = (refGathered / MLX.maximum(MLX.sum(refGathered, axis: -1, keepDims: true), MLXArray(Float(1e-20)))) * MLXArray(routerCfg.routedScalingFactor)
         eval(fast.indices, fast.weights, refIndices, refWeights)
-        #expect(Set(fast.indices.asArray(Int32.self)) == Set(refIndices.asArray(Int32.self)))
-        #expect(MLX.abs(MLX.sum(fast.weights) - MLX.sum(refWeights)).item(Float.self) <= 1e-4)
+        let fastIDs = fast.indices.asArray(Int32.self)
+        let refIDs = refIndices.asArray(Int32.self)
+        let fastW = fast.weights.asType(.float32).asArray(Float.self)
+        let refW = refWeights.asType(.float32).asArray(Float.self)
+        #expect(fastIDs.count == routerCfg.topK && refIDs.count == routerCfg.topK)
+        #expect(Set(fastIDs).count == routerCfg.topK && Set(refIDs).count == routerCfg.topK)
+        let fastPairs = zip(fastIDs, fastW).sorted { $0.0 < $1.0 }
+        let refPairs = zip(refIDs, refW).sorted { $0.0 < $1.0 }
+        for (got, expected) in zip(fastPairs, refPairs) {
+            #expect(got.0 == expected.0)
+            #expect(abs(got.1 - expected.1) <= 1e-4)
+        }
     }
 }
