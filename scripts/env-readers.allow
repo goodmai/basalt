@@ -34,7 +34,6 @@ Sources/BasaltCore/ModelFitAnalyzer.swift:1: legacy caller pending BasaltEnviron
 Sources/BasaltCore/VerifyPathPolicy.swift:2: legacy caller pending BasaltEnvironment migration
 Sources/BasaltHarness/HarnessTree.swift:1: legacy caller pending BasaltEnvironment migration
 Sources/BasaltInference/Adapters/MLXInferenceEngine+LongLoRATrain.swift:1: legacy caller pending BasaltEnvironment migration
-Sources/BasaltInference/Datasets/HFDatasetStreamer.swift:1: legacy caller pending BasaltEnvironment migration
 Sources/BasaltInference/Datasets/MLXInferenceEngine+CorpusTrain.swift:2: legacy caller pending BasaltEnvironment migration
 Sources/BasaltInference/DiffusionLLM/FastDLLMCore.swift:1: legacy caller pending BasaltEnvironment migration
 Sources/BasaltInference/Distributed/MLXInferenceEngine+DistributedTrain.swift:1: legacy caller pending BasaltEnvironment migration

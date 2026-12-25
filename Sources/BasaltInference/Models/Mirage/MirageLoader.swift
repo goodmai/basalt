@@ -162,7 +162,7 @@ package enum MirageLoader {
         let quantized = try installQuantizationIfPresent(in: directory, model: model, shards: shards)
         var merged: [String: MLXArray] = [:]
         for shard in shards {
-            let arrays = try MLX.loadArrays(url: shard.resolvingSymlinksInPath())
+            let arrays = try MLX.loadArrays(url: shard)
             for (k, v) in arrays { merged[k] = v }
         }
         let sanitized = model.sanitize(weights: merged)

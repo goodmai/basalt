@@ -198,3 +198,42 @@ struct ActiveWeightEstimatorEmbeddingTests {
     }
 }
 
+extension ActiveWeightEstimatorEmbeddingTests {
+    @Test("VLM active bytes exclude vision tower, connector, fusion, and density router during text decode")
+    func vlmExcludesVisionModules() throws {
+        let model = try GraniteDoclingModel(configurationData: Data(GraniteDoclingModel.tinyFixtureConfig.utf8))
+        eval(model)
+        let params = Self.parameters(model)
+        let textParams = params.filter { $0.key.hasPrefix("language_model.") }
+        let visionBytes = params.filter {
+            $0.key.hasPrefix("vision_model.")
+                || $0.key.hasPrefix("vision_connector.")
+                || $0.key.hasPrefix("vision_fusion.")
+                || $0.key.hasPrefix("density_router.")
+        }.values.reduce(0) { $0 + $1.nbytes }
+        #expect(visionBytes > 0)
+        let expectedTextActive = try Self.expectedActiveBytes(textParams, inputOnly: ["language_model.model.embed_tokens"])
+        let active = ActiveWeightEstimator.activeBytes(model: model, expertsPerToken: nil)
+        #expect(active == expectedTextActive)
+        #expect(active < UInt64(Self.totalBytes(params) - visionBytes))
+    }
+
+    @Test("Mirage active bytes exclude vision_encoder, dense, and pe_gate while retaining decoder and embedding")
+    func mirageExcludesVisionDenseAndPeGate() throws {
+        let model = try #require(try TinyModel.make(.mirage) as? MirageModel)
+        eval(model)
+        let params = Self.parameters(model)
+        let excludedBytes = params.filter {
+            $0.key.hasPrefix("vision_encoder.") || $0.key.hasPrefix("dense.") || $0.key == "pe_gate"
+        }.values.reduce(0) { $0 + $1.nbytes }
+        let keptBytes = params.filter {
+            $0.key.hasPrefix("decoder.") || $0.key == "embedding.weight"
+        }.values.reduce(0) { $0 + $1.nbytes }
+        #expect(excludedBytes > 0)
+        #expect(keptBytes > 0)
+        let active = ActiveWeightEstimator.activeBytes(model: model, expertsPerToken: nil)
+        #expect(active == UInt64(Self.totalBytes(params) - excludedBytes))
+        #expect(active >= UInt64(keptBytes))
+    }
+}
+

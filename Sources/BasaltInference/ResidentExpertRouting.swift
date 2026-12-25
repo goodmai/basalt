@@ -2,6 +2,7 @@ import Foundation
 import MLX
 import MLXNN
 import MLXLMCommon
+import MLXVLM
 import BasaltCore
 
 final class ResidentExpertRoutingStore {
@@ -166,7 +167,17 @@ package enum ResidentExpertRoutingTap {
 }
 
 package enum ActiveWeightEstimator {
+    private static let nonTextDecodeRoots: Set<Substring> = [
+        "vision_model", "vision_tower", "vision_encoder", "vision_connector",
+        "vision_fusion", "vision_adapter", "vision_projection", "vision_embedder",
+        "visual", "multi_modal_projector", "mm_projector", "audio_tower",
+        "audio_projector", "embed_vision", "embed_audio", "density_router",
+    ]
+    private static let mirageNonTextDecodeRoots: Set<Substring> = ["dense", "pe_gate"]
+
     private struct EstimationContext {
+        let isVLM: Bool
+        let isMirage: Bool
         let photon: PHOTONModel?
         let expertsPerToken: Int?
         let routedCounts: [String: Int]
@@ -179,8 +190,10 @@ package enum ActiveWeightEstimator {
         if streamedStore != nil, (expertsPerToken ?? 0) <= 0 {
             return 0
         }
+        let isVLM = model is any VLMModel
+        let isMirage = model is MirageModel
         let photon = model as? PHOTONModel
-        var inputOnlyRows = inputOnlyEmbeddingRows(in: model)
+        var inputOnlyRows = inputOnlyEmbeddingRows(in: model, excludeNonTextDecode: isVLM, isMirage: isMirage)
         if let photon {
             inputOnlyRows["encoder_embed_tokens"] = photon.encoderEmbedTokens.shape.0
             if photon.configuration.tieWordEmbeddings {
@@ -190,6 +203,8 @@ package enum ActiveWeightEstimator {
             }
         }
         let ctx = EstimationContext(
+            isVLM: isVLM,
+            isMirage: isMirage,
             photon: photon,
             expertsPerToken: expertsPerToken,
             routedCounts: routedExpertCounts(in: model),
@@ -208,11 +223,18 @@ package enum ActiveWeightEstimator {
         return UInt64(total.rounded())
     }
 
+    private static func isNonTextDecodePath(_ path: String, isMirage: Bool) -> Bool {
+        guard let first = path.split(separator: ".").first else { return false }
+        if nonTextDecodeRoots.contains(first) { return true }
+        return isMirage && mirageNonTextDecodeRoots.contains(first)
+    }
+
     private static func parameterContribution(
         name: String,
         array: MLXArray,
         context: EstimationContext
     ) -> Double {
+        if context.isVLM, isNonTextDecodePath(name, isMirage: context.isMirage) { return 0 }
         let owner = name.split(separator: ".").dropLast().joined(separator: ".")
         guard !context.diskEmbeddings.contains(owner) else { return 0 }
         let cadence = context.photon.map { photonCadence(for: name, model: $0) } ?? 1.0
@@ -285,10 +307,15 @@ package enum ActiveWeightEstimator {
         return counts
     }
 
-    private static func inputOnlyEmbeddingRows(in model: Module) -> [String: Int] {
+    private static func inputOnlyEmbeddingRows(
+        in model: Module,
+        excludeNonTextDecode: Bool,
+        isMirage: Bool
+    ) -> [String: Int] {
         var tables: [(path: String, shape: [Int])] = []
         var headShapes = Set<[Int]>()
         for (path, module) in model.namedModules() {
+            if excludeNonTextDecode, isNonTextDecodePath(path, isMirage: isMirage) { continue }
             if let table = module as? Embedding, table.weight.ndim == 2, table.weight.dim(0) > 0 {
                 tables.append((path, [table.shape.0, table.shape.1]))
             } else if let head = module as? Linear, head.weight.ndim == 2 {
