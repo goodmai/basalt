@@ -238,7 +238,9 @@ extension UniversalModelConverter {
         if isMoE { return (.moeExpertPacked, nil, nil, 0, expertCount) }
         return (defaultScheme(for: context.request.target), nil, nil, 0, 0)
     }
+}
 
+extension UniversalModelConverter {
     private static func defaultScheme(for target: QuantizationTarget) -> BSLTQuantScheme {
         switch target {
         case .denseBF16, .denseFP16, .gaugeRoPE, .tucker3dGaugeRoPE: .dense
@@ -252,7 +254,7 @@ extension UniversalModelConverter {
         case .macaqMXFP4: .macaqMXFP4
         case .flatQuant: .flatQuant
         case .lirQuant: .lirQuant
-        case .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .d4s4, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK, .hiFloat4, .tfq: .affine
+        case .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .d4s4, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK, .hiFloat4, .tfq, .fp8, .mxfp8, .mxfp6: .affine
         }
     }
 
@@ -264,6 +266,8 @@ extension UniversalModelConverter {
         case .nf4(let g), .macaqLearnedLevels(let g), .macaqVectorCodebook(_, let g): return (4, g)
         case .mxfp4, .macaqMXFP4: return (4, 32)
         case .tfq(let rx2): return (max(1, rx2 / 2), 128)
+        case .fp8, .mxfp8: return (8, 32)
+        case .mxfp6: return (6, 32)
         case .nvfp4: return (4, 16)
         case .lamqTrellis(let b, _), .lamqLloydMax(let b): return (b, 64)
         case .lamqNested4: return (4, 64)

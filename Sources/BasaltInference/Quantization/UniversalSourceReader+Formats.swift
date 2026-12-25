@@ -118,7 +118,6 @@ extension UniversalSourceReader {
                 reason: "HF MXFP8 requires >= 2D weight \(values.shape) and scale_inv \(factor.shape)")
         }
         let (m, n) = (values.dim(-2), values.dim(-1))
-        let (br, bc) = (max(1, blockSize.0), max(1, blockSize.1))
         let (sm, sn) = (factor.dim(-2), factor.dim(-1))
         let leadV = Array(values.shape.dropLast(2))
         let leadF = Array(factor.shape.dropLast(2))
@@ -127,26 +126,23 @@ extension UniversalSourceReader {
                 path: "weight_scale_inv",
                 reason: "HF MXFP8 leading shape mismatch: weight \(values.shape) vs scale_inv \(factor.shape)")
         }
-        guard sm * br >= m, sn * bc >= n else {
-            throw .modelConfigurationInvalid(
-                path: "weight_scale_inv",
-                reason: "HF MXFP8 scale_inv \(factor.shape) too small for weight \(values.shape) with blockSize (\(br), \(bc))")
-        }
-        if br == 1, m == sm, n == sn * bc {
-            return (values.reshaped(leadV + [m, sn, bc]) * factor.reshaped(leadF + [m, sn, 1]))
+        let grid = try HFExternalQuantImporter.validatedBlockGrid(
+            HFExternalQuantImporter.BlockGridSpec(m: m, n: n, sm: sm, sn: sn, br: blockSize.0, bc: blockSize.1, path: "weight_scale_inv")
+        )
+        if grid.effBr == 1, m == sm, n == sn * grid.effBc {
+            return (values.reshaped(leadV + [m, sn, grid.effBc]) * factor.reshaped(leadF + [m, sn, 1]))
                 .reshaped(values.shape)
         }
-        let (padM, padN) = (sm * br - m, sn * bc - n)
         var paddedValues = values
-        if padM > 0 || padN > 0 {
+        if grid.padM > 0 || grid.padN > 0 {
             let widths = Array(repeating: IntOrPair(0), count: values.ndim - 2)
-                + [IntOrPair((0, padM)), IntOrPair((0, padN))]
+                + [IntOrPair((0, grid.padM)), IntOrPair((0, grid.padN))]
             paddedValues = padded(values, widths: widths)
         }
-        let scaled = (paddedValues.reshaped(leadV + [sm, br, sn, bc])
+        let scaled = (paddedValues.reshaped(leadV + [sm, grid.effBr, sn, grid.effBc])
             * factor.reshaped(leadF + [sm, 1, sn, 1]))
-            .reshaped(leadV + [sm * br, sn * bc])
-        return (padM > 0 || padN > 0) ? scaled[.ellipsis, 0 ..< m, 0 ..< n] : scaled
+            .reshaped(leadV + [m + grid.padM, n + grid.padN])
+        return (grid.padM > 0 || grid.padN > 0) ? scaled[.ellipsis, 0 ..< m, 0 ..< n] : scaled
     }
 }
 
@@ -157,6 +153,7 @@ extension UniversalSourceReader {
         blockSize: (Int, Int),
         dtype: DType
     ) throws -> WeightConverter.Summary {
+        let (_, ignored) = try readExplicitFP8Options(at: source)
         try prepareCleanDenseConfigAndSidecars(from: source, to: output, dtype: dtype)
         let shardNames = shardNames(in: source)
         var writer = ShardWriter(directory: output, maxBytes: 5 << 30, metadata: ["format": "mlx"])
@@ -168,11 +165,14 @@ extension UniversalSourceReader {
             let arrays = try loadArrays(url: shard)
             for key in arrays.keys.sorted() where !key.hasSuffix(".weight_scale_inv") {
                 guard let tensor = arrays[key] else { continue }
+                let stem = key.hasSuffix(".weight") ? String(key.dropLast(".weight".count)) : key
                 let outTensor: MLXArray
                 if key.hasSuffix(".weight"),
-                   let scaleInv = try companions.tensor(String(key.dropLast(".weight".count)) + ".weight_scale_inv", in: arrays, shard: shard) {
+                   let scaleInv = try companions.tensor(stem + ".weight_scale_inv", in: arrays, shard: shard) {
                     outTensor = try dequantizeHFMXFP8(tensor, scaleInv: scaleInv, blockSize: blockSize, dtype: dtype)
                     summary.tensors += 2
+                } else if key.hasSuffix(".weight"), tensor.dtype == .uint8, !HFExternalQuantMatch.matchesAny(ignored, stem: stem) {
+                    throw BasaltError.modelConfigurationInvalid(path: shard.path, reason: "missing .weight_scale_inv for MXFP8 tensor \(key)")
                 } else {
                     outTensor = tensor.dtype.isFloatingPoint ? tensor.asType(dtype) : tensor
                     summary.tensors += 1
@@ -363,8 +363,8 @@ extension UniversalSourceReader {
         _ rootJSON: [String: Any],
         at directory: URL,
         bytes: Int64
-    ) -> DetectedSourceCheckpoint {
-        if let theta = detectThetaCheckpoint(rootJSON, at: directory, bytes: bytes) {
+    ) throws(BasaltError) -> DetectedSourceCheckpoint {
+        if let theta = try detectThetaCheckpoint(rootJSON, at: directory, bytes: bytes) {
             return theta
         }
         if let magenta = detectMagentaConfigCheckpoint(rootJSON, at: directory, bytes: bytes) {
@@ -380,7 +380,7 @@ extension UniversalSourceReader {
         _ rootJSON: [String: Any],
         at directory: URL,
         bytes: Int64
-    ) -> DetectedSourceCheckpoint? {
+    ) throws(BasaltError) -> DetectedSourceCheckpoint? {
         guard (rootJSON["model_type"] as? String)?.lowercased() == ThetaConfiguration.modelType else {
             return nil
         }
@@ -392,7 +392,7 @@ extension UniversalSourceReader {
                 return det
             }
             if let quant = (modelJSON["quantization"] as? [String: Any]) ?? (modelJSON["quantization_config"] as? [String: Any]) {
-                return detectStandardQuant(quant, json: modelJSON, at: modelDir, bytes: bytes)
+                return try detectStandardQuant(quant, json: modelJSON, at: modelDir, bytes: bytes)
             }
         }
         return detectFirstShardDenseDType(shards: ThetaLoader.safetensorsFiles(in: modelDir), fallbackJSON: rootJSON, bytes: bytes)

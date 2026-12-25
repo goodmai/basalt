@@ -151,12 +151,7 @@ extension UniversalModelConverter {
         }
         let existedBefore = FileManager.default.fileExists(atPath: outputURL.path)
         var stagingURL: URL?
-        defer {
-            if let stagingURL {
-                try? FileManager.default.removeItem(at: stagingURL)
-            }
-        }
-
+        defer { if let stagingURL { try? FileManager.default.removeItem(at: stagingURL) } }
         do {
             return try await executePackagedConversion(request: resolvedRequest, outputURL: outputURL) { effectiveOut in
                 let innerResult = try await executeConversion(
@@ -436,7 +431,7 @@ extension UniversalModelConverter {
         switch target {
         case .nf4:
             return detected.format.hasPrefix("affine:") && !detected.format.hasPrefix("affine:4:")
-        case .d4s4, .hiFloat4:
+        case .d4s4, .hiFloat4, .fp8, .mxfp8, .mxfp6:
             return !detected.format.hasPrefix("dense:")
         case .tfq:
             return !detected.format.hasPrefix("dense:") && !detected.format.hasPrefix("affine:")
@@ -472,12 +467,14 @@ extension UniversalModelConverter {
         case .tfq(let rateX2):
             let res = try await convertTFQ6Directory(request: request, rateX2: rateX2, sourceURL: workingSource, outputURL: outputURL, onProgress: onProgress)
             return EncodedTargetSummary(shards: res.shards, bytesAfter: res.bytesAfter)
+        case .fp8, .mxfp8, .mxfp6:
+            let res = try await encodeFP8OrMXFP6Target(request: request, workingSource: workingSource, outputURL: outputURL, onProgress: onProgress)
+            return EncodedTargetSummary(shards: res.shards, bytesAfter: res.bytesAfter)
         case .strataSK(let bpw):
             let res = try await encodeStrataSKTarget(request: request, bpw: bpw, workingSource: workingSource, outputURL: outputURL, onProgress: onProgress)
             return EncodedTargetSummary(shards: res.shards, bytesAfter: res.bytesAfter)
         }
     }
-
     private static func encodeSINQTarget(
         request: ModelConversionRequest,
         workingSource: URL,

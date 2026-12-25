@@ -310,11 +310,24 @@ public struct HFPackedInt4Config: Sendable, Codable, Equatable {
 public enum HFExternalQuantFormat: Sendable, Equatable {
     case standaloneFP8(HFStandaloneFP8Config)
     case packedInt4(HFPackedInt4Config)
+    case multiBit(HFMultiBitConfig)
+    case bitsAndBytes(BitsAndBytesConfig)
+    case marlin(MarlinConfig)
+    case bitnet(HFBitNetConfig)
+    case hqq(HFHQQConfig)
+    case extended(ExtendedExternalQuantFormat)
 
     public var detectedFormatLabel: String {
         switch self {
-        case .standaloneFP8: "hf:fp8"
+        case .standaloneFP8(let config):
+            config.fmt.lowercased().contains("e5m2") ? "hf:fp8:e5m2" : "hf:fp8"
         case .packedInt4(let config): config.detectedFormatLabel
+        case .multiBit(let config): config.detectedFormatLabel
+        case .bitsAndBytes(let config): config.detectedFormatLabel
+        case .marlin(let config): config.detectedFormatLabel
+        case .bitnet(let config): config.detectedFormatLabel
+        case .hqq(let config): config.detectedFormatLabel
+        case .extended(let config): config.detectedFormatLabel
         }
     }
 
@@ -322,6 +335,19 @@ public enum HFExternalQuantFormat: Sendable, Equatable {
         switch self {
         case .standaloneFP8: 8.0
         case .packedInt4(let config): config.effectiveBPW
+        case .multiBit(let config): config.effectiveBPW
+        case .bitsAndBytes(let config): config.effectiveBPW
+        case .marlin(let config): config.effectiveBPW
+        case .bitnet(let config): config.effectiveBPW
+        case .hqq(let config): config.effectiveBPW
+        case .extended(let config):
+            switch config {
+            case .exl2(let c): c.bits
+            case .exl3(let c): c.bits
+            case .torchAO(let c): c.variant == .int4WeightOnly ? 4.0 + 32.0 / Double(max(1, c.groupSize)) : 8.0
+            case .smoothQuant(let c): Double(c.bits)
+            case .fbgemmFP8: 8.0
+            }
         }
     }
 }
@@ -344,29 +370,48 @@ public enum HFExternalQuantParser {
         quantizationConfig quant: [String: Any],
         path: String = "config.json"
     ) throws(BasaltError) -> HFExternalQuantFormat? {
+        if let marlin = try MarlinConfig.parse(quantizationConfig: quant, path: path) {
+            return .marlin(marlin)
+        }
         let method = ((quant["quant_method"] as? String) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
         switch method {
         case "fp8":
-            return .standaloneFP8(parseStandaloneFP8(quant))
+            return .standaloneFP8(try parseStandaloneFP8(quant, path: path))
+        case "bitsandbytes":
+            return (try BitsAndBytesParser.parse(quantizationConfig: quant, path: path)).map(HFExternalQuantFormat.bitsAndBytes)
+        case "bitnet":
+            return (try HFBitNetConfig.parse(quantizationConfig: quant, path: path)).map(HFExternalQuantFormat.bitnet)
+        case "hqq":
+            return (try HFHQQConfig.parse(quantizationConfig: quant, path: path)).map(HFExternalQuantFormat.hqq)
         case "awq":
+            if (parseInt(quant["bits"] ?? quant["w_bit"]) ?? 4) != 4,
+               let mb = try HFMultiBitConfigParser.parse(quantizationConfig: quant, path: path) { return .multiBit(mb) }
             return .packedInt4(try parseAWQ(quant, path: path))
         case "gptq":
+            if (parseInt(quant["bits"]) ?? 4) != 4,
+               let mb = try HFMultiBitConfigParser.parse(quantizationConfig: quant, path: path) { return .multiBit(mb) }
             return .packedInt4(try parseGPTQ(quant, path: path))
         case "compressed-tensors":
+            let w = extractCompressedWeightsConfig(quant)
+            if (parseInt(w?["num_bits"] ?? quant["bits"]) ?? 4) != 4,
+               let mb = try HFMultiBitConfigParser.parse(quantizationConfig: quant, path: path) { return .multiBit(mb) }
             return .packedInt4(try parseCompressedTensors(quant, path: path))
         case "autoround", "auto-round", "auto_round":
+            if (parseInt(quant["bits"]) ?? 4) != 4,
+               let mb = try HFMultiBitConfigParser.parse(quantizationConfig: quant, path: path) { return .multiBit(mb) }
             return .packedInt4(try parseAutoRound(quant, path: path))
         default:
-            return nil
+            return (try ExtendedExternalQuantDetector.detect(json: ["quantization_config": quant], path: path))
+                .map(HFExternalQuantFormat.extended)
         }
     }
 
-    private static func parseStandaloneFP8(_ quant: [String: Any]) -> HFStandaloneFP8Config {
+    private static func parseStandaloneFP8(_ quant: [String: Any], path: String) throws(BasaltError) -> HFStandaloneFP8Config {
         let fmt = (quant["fmt"] as? String)?.lowercased() ?? "e4m3"
         let scheme = (quant["activation_scheme"] as? String)?.lowercased() ?? "dynamic"
-        let blockSize = parseBlockSize(quant["weight_block_size"])
+        let blockSize = try parseStrictBlockSize(quant["weight_block_size"], path: path)
         let ignored = parseIgnoredModules(quant)
         return HFStandaloneFP8Config(
             fmt: fmt,
@@ -477,14 +522,28 @@ public enum HFExternalQuantParser {
         }
     }
 
-    private static func parseBlockSize(_ raw: Any?) -> HFWeightBlockSize? {
-        if let arr = raw as? [Int], arr.count >= 2 {
-            return HFWeightBlockSize(rows: arr[0], cols: arr[1])
+    package static func parseStrictBlockSize(_ raw: Any?, path: String) throws(BasaltError) -> HFWeightBlockSize? {
+        guard let raw, !(raw is NSNull) else { return nil }
+        guard let arr = raw as? [Any], arr.count == 2,
+              let rows = parsePositiveExactInt(arr[0]),
+              let cols = parsePositiveExactInt(arr[1]) else {
+            throw .modelConfigurationInvalid(path: path, reason: "FP8 weight_block_size must contain 2 positive integers")
         }
-        if let arr = raw as? [NSNumber], arr.count >= 2 {
-            return HFWeightBlockSize(rows: arr[0].intValue, cols: arr[1].intValue)
+        return HFWeightBlockSize(rows: rows, cols: cols)
+    }
+
+    private static func parsePositiveExactInt(_ raw: Any) -> Int? {
+        if let n = raw as? NSNumber {
+            if CFGetTypeID(n) == CFBooleanGetTypeID() || CFNumberIsFloatType(n) { return nil }
+            if let dec = n as? NSDecimalNumber {
+                let i = dec.int64Value
+                guard i > 0, i <= Int64(Int.max), dec.compare(NSDecimalNumber(value: i)) == .orderedSame else { return nil }
+                return Int(i)
+            }
+            let i = n.int64Value
+            return (i > 0 && i <= Int64(Int.max)) ? Int(i) : nil
         }
-        return nil
+        return (raw as? Int).flatMap { $0 > 0 ? $0 : nil }
     }
 
     private static func parseIgnoredModules(_ quant: [String: Any]) -> [String] {
@@ -507,12 +566,12 @@ public enum HFExternalQuantParser {
     }
 }
 
-enum HFExternalQuantMatch {
-    static func matchesAny(_ patterns: [String], stem: String) -> Bool {
+package enum HFExternalQuantMatch {
+    package static func matchesAny(_ patterns: [String], stem: String) -> Bool {
         patterns.contains { matches($0, stem: stem) }
     }
 
-    static func matches(_ pattern: String, stem: String) -> Bool {
+    package static func matches(_ pattern: String, stem: String) -> Bool {
         let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         if trimmed.hasSuffix("*") {

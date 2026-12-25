@@ -6,6 +6,7 @@ import MLXNN
 
 package enum HFExternalQuantImporter {
     package static let e4m3FloatLUT: [Float] = (0 ..< 256).map { e4m3Value(forByte: UInt8($0)) }
+    package static let e5m2FloatLUT: [Float] = (0 ..< 256).map { FP8CodecCore.decodeE5M2(UInt8($0)) }
 
     package static func e4m3Value(forByte byte: UInt8) -> Float {
         let sign: Float = (byte & 0x80) != 0 ? -1.0 : 1.0
@@ -25,11 +26,19 @@ package enum HFExternalQuantImporter {
         scaleInv: MLXArray,
         blockSize: HFWeightBlockSize? = nil,
         sanitizeNonFinite: Bool = false,
+        fmt: String = "e4m3",
         dtype: DType = .bfloat16
     ) throws(BasaltError) -> MLXArray {
-        let values = weight.dtype == .uint8
-            ? MLX.fromFP8(weight, dtype: .float32)
-            : weight.asType(.float32)
+        let values: MLXArray
+        if weight.dtype == .uint8 {
+            if fmt.lowercased().contains("e5m2") {
+                values = MLXArray(e5m2FloatLUT).take(weight.asType(.int32).flattened(), axis: 0).reshaped(weight.shape)
+            } else {
+                values = MLX.fromFP8(weight, dtype: .float32)
+            }
+        } else {
+            values = weight.asType(.float32)
+        }
         let factor = decodeFP8ScaleFactor(scaleInv)
         var scaled = try applyFP8Scale(values, factor: factor, blockSize: blockSize)
         if sanitizeNonFinite {
@@ -76,6 +85,16 @@ package enum HFExternalQuantImporter {
         factor: MLXArray,
         blockSize: HFWeightBlockSize?
     ) throws(BasaltError) -> MLXArray {
+        if let blockSize {
+            guard values.ndim >= 2, factor.ndim >= 2 else {
+                throw .modelConfigurationInvalid(path: "weight_scale_inv", reason: "FP8 block scaling requires >= 2D weight \(values.shape) and scale \(factor.shape)")
+            }
+            let (leadV, leadF) = (Array(values.shape.dropLast(2)), Array(factor.shape.dropLast(2)))
+            guard leadV == leadF else {
+                throw .modelConfigurationInvalid(path: "weight_scale_inv", reason: "FP8 leading shape mismatch: weight \(values.shape) vs scale \(factor.shape)")
+            }
+            return try multiplyBlocks(values, factor: factor, blockSize: (blockSize.rows, blockSize.cols), lead: leadV)
+        }
         if factor.size == 1 {
             return values * factor.reshaped([])
         }
@@ -95,11 +114,11 @@ package enum HFExternalQuantImporter {
         guard leadV == leadF else {
             throw .modelConfigurationInvalid(path: "weight_scale_inv", reason: "FP8 leading shape mismatch: weight \(values.shape) vs scale \(factor.shape)")
         }
-        if blockSize == nil && ((sm == m && sn == 1) || (sm == 1 && sn == n) || (sm == m && sn == n)) {
+        if (sm == m && sn == 1) || (sm == 1 && sn == n) || (sm == m && sn == n) {
             return values * factor
         }
-        let br = blockSize?.rows ?? max(1, (m + sm - 1) / max(1, sm))
-        let bc = blockSize?.cols ?? max(1, (n + sn - 1) / max(1, sn))
+        let br = max(1, (m + sm - 1) / max(1, sm))
+        let bc = max(1, (n + sn - 1) / max(1, sn))
         return try multiplyBlocks(values, factor: factor, blockSize: (br, bc), lead: leadV)
     }
 
@@ -118,6 +137,44 @@ package enum HFExternalQuantImporter {
         throw .modelConfigurationInvalid(path: "weight_scale_inv", reason: "1D FP8 scale \(factor.shape) incompatible with weight \(values.shape)")
     }
 
+    package struct BlockGridSpec: Sendable, Equatable {
+        package let m: Int
+        package let n: Int
+        package let sm: Int
+        package let sn: Int
+        package let br: Int
+        package let bc: Int
+        package let path: String
+    }
+
+    package static func validatedBlockGrid(
+        _ spec: BlockGridSpec
+    ) throws(BasaltError) -> (effBr: Int, effBc: Int, padM: Int, padN: Int) {
+        let (m, n, sm, sn, br, bc) = (spec.m, spec.n, spec.sm, spec.sn, spec.br, spec.bc)
+        guard m > 0, n > 0, sm > 0, sn > 0, br > 0, bc > 0 else {
+            throw .modelConfigurationInvalid(path: spec.path, reason: "FP8 block dimensions and tensor shapes must be positive")
+        }
+        let (qM, rM) = m.quotientAndRemainder(dividingBy: br)
+        let (qN, rN) = n.quotientAndRemainder(dividingBy: bc)
+        let expectedSm = qM + (rM == 0 ? 0 : 1)
+        let expectedSn = qN + (rN == 0 ? 0 : 1)
+        guard sm == expectedSm, sn == expectedSn else {
+            throw .modelConfigurationInvalid(
+                path: spec.path,
+                reason: "FP8 scale grid (\(sm), \(sn)) does not match ceil((\(m), \(n)) / (\(br), \(bc))) = (\(expectedSm), \(expectedSn))"
+            )
+        }
+        let effBr = min(br, m)
+        let effBc = min(bc, n)
+        let (paddedM, ovM) = sm.multipliedReportingOverflow(by: effBr)
+        let (paddedN, ovN) = sn.multipliedReportingOverflow(by: effBc)
+        let (_, ovArea) = paddedM.multipliedReportingOverflow(by: paddedN)
+        guard !ovM, !ovN, !ovArea, paddedM >= m, paddedN >= n else {
+            throw .modelConfigurationInvalid(path: spec.path, reason: "FP8 padded block geometry overflows Int")
+        }
+        return (effBr, effBc, paddedM - m, paddedN - n)
+    }
+
     private static func multiplyBlocks(
         _ values: MLXArray,
         factor: MLXArray,
@@ -125,26 +182,19 @@ package enum HFExternalQuantImporter {
         lead: [Int]
     ) throws(BasaltError) -> MLXArray {
         let (m, n) = (values.dim(-2), values.dim(-1))
-        let (br, bc) = (max(1, blockSize.0), max(1, blockSize.1))
         let (sm, sn) = (factor.dim(-2), factor.dim(-1))
-        guard sm * br >= m, sn * bc >= n else {
-            throw .modelConfigurationInvalid(
-                path: "weight_scale_inv",
-                reason: "FP8 scale \(factor.shape) too small for weight \(values.shape) with block (\(br), \(bc))"
-            )
+        let grid = try validatedBlockGrid(BlockGridSpec(m: m, n: n, sm: sm, sn: sn, br: blockSize.0, bc: blockSize.1, path: "weight_scale_inv"))
+        if grid.effBr == 1 && m == sm && n == sn * grid.effBc {
+            return (values.reshaped(lead + [m, sn, grid.effBc]) * factor.reshaped(lead + [m, sn, 1])).reshaped(values.shape)
         }
-        if br == 1 && m == sm && n == sn * bc {
-            return (values.reshaped(lead + [m, sn, bc]) * factor.reshaped(lead + [m, sn, 1])).reshaped(values.shape)
-        }
-        let (padM, padN) = (sm * br - m, sn * bc - n)
         var paddedValues = values
-        if padM > 0 || padN > 0 {
-            let widths = Array(repeating: IntOrPair(0), count: values.ndim - 2) + [IntOrPair((0, padM)), IntOrPair((0, padN))]
+        if grid.padM > 0 || grid.padN > 0 {
+            let widths = Array(repeating: IntOrPair(0), count: values.ndim - 2) + [IntOrPair((0, grid.padM)), IntOrPair((0, grid.padN))]
             paddedValues = padded(values, widths: widths)
         }
-        let scaled = (paddedValues.reshaped(lead + [sm, br, sn, bc]) * factor.reshaped(lead + [sm, 1, sn, 1]))
-            .reshaped(lead + [sm * br, sn * bc])
-        return (padM > 0 || padN > 0) ? scaled[.ellipsis, 0 ..< m, 0 ..< n] : scaled
+        let scaled = (paddedValues.reshaped(lead + [sm, grid.effBr, sn, grid.effBc]) * factor.reshaped(lead + [sm, 1, sn, 1]))
+            .reshaped(lead + [m + grid.padM, n + grid.padN])
+        return (grid.padM > 0 || grid.padN > 0) ? scaled[.ellipsis, 0 ..< m, 0 ..< n] : scaled
     }
 }
 
@@ -342,6 +392,15 @@ extension HFExternalQuantImporter {
               let format = try HFExternalQuantParser.parse(configData: cfgData, path: cfgURL.path) else {
             throw BasaltError.modelConfigurationInvalid(path: cfgURL.path, reason: "missing standalone HF fp8 or int4 quantization_config")
         }
+        switch format {
+        case .bitsAndBytes: return try exportBitsAndBytesCanonicalDense(from: source, to: output, dtype: dtype, onStep: onStep)
+        case .multiBit: return try exportCanonicalMultiBitDense(from: source, to: output, dtype: dtype, onStep: onStep)
+        case .marlin: return try exportMarlinCanonicalDense(from: source, to: output, dtype: dtype, onStep: onStep)
+        case .bitnet: return try exportBitNetCanonicalDense(from: source, to: output, dtype: dtype, onStep: onStep)
+        case .hqq: return try exportHQQCanonicalDense(from: source, to: output, dtype: dtype, onStep: onStep)
+        case .extended: return try exportExtendedCanonicalDense(from: source, to: output, dtype: dtype, onStep: onStep)
+        case .standaloneFP8, .packedInt4: break
+        }
         try UniversalSourceReader.prepareCleanDenseConfigAndSidecars(from: source, to: output, dtype: dtype)
         let shardNames = UniversalSourceReader.shardNames(in: source)
         var summary = WeightConverter.Summary()
@@ -360,6 +419,8 @@ extension HFExternalQuantImporter {
                 try exportFP8Shard(arrays: arrays, shard: shard, config: fp8Config, ctx: &ctx)
             case .packedInt4(let int4Config):
                 try exportInt4Shard(arrays: arrays, shard: shard, config: int4Config, ctx: &ctx)
+            default:
+                break
             }
         }
         ctx.summary.shards = try ctx.writer.finish()
@@ -382,10 +443,12 @@ extension HFExternalQuantImporter {
             guard let tensor = arrays[key] else { continue }
             let outTensor: MLXArray
             let stem = key.hasSuffix(".weight") ? String(key.dropLast(".weight".count)) : key
-            if key.hasSuffix(".weight"), tensor.dtype == .uint8, !config.isIgnored(stem),
-               let scale = try (ctx.companions.tensor(stem + ".weight_scale_inv", in: arrays, shard: shard)
-                   ?? ctx.companions.tensor(stem + ".weight_scale", in: arrays, shard: shard)) {
-                outTensor = try dequantizeStandaloneFP8E4M3(tensor, scaleInv: scale, blockSize: config.weightBlockSize, dtype: ctx.dtype)
+            if key.hasSuffix(".weight"), tensor.dtype == .uint8, !config.isIgnored(stem) {
+                guard let scale = try (ctx.companions.tensor(stem + ".weight_scale_inv", in: arrays, shard: shard)
+                    ?? ctx.companions.tensor(stem + ".weight_scale", in: arrays, shard: shard)) else {
+                    throw BasaltError.modelConfigurationInvalid(path: shard.path, reason: "missing weight_scale/weight_scale_inv for FP8 tensor \(key)")
+                }
+                outTensor = try dequantizeStandaloneFP8E4M3(tensor, scaleInv: scale, blockSize: config.weightBlockSize, fmt: config.fmt, dtype: ctx.dtype)
                 ctx.summary.tensors += 2
             } else {
                 outTensor = tensor.dtype.isFloatingPoint ? tensor.asType(ctx.dtype) : tensor

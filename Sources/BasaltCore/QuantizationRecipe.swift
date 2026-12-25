@@ -35,6 +35,10 @@ public enum QuantizationRecipe: String, Sendable, CaseIterable, Codable, Equatab
     public func supports(target: QuantizationTarget) -> Bool {
         if target == .d4s4 || target == .hiFloat4 { return self == .rtn }
         if case .tfq = target { return self == .rtn || self == .sinq }
+        switch target {
+        case .fp8, .mxfp8, .mxfp6: return self == .rtn
+        default: break
+        }
         guard isQuantAligned else { return true }
         switch target {
         case .affine, .mixed, .mxfp4, .nvfp4, .nf4:
@@ -43,7 +47,7 @@ public enum QuantizationRecipe: String, Sendable, CaseIterable, Codable, Equatab
              .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqMXFP4, .macaqMoEBudget,
              .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .d4s4,
              .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4,
-             .strataSK, .hiFloat4, .tfq:
+             .strataSK, .hiFloat4, .tfq, .fp8, .mxfp8, .mxfp6:
             return false
         }
     }
@@ -58,7 +62,7 @@ extension QuantizationTarget {
              .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqMXFP4, .macaqMoEBudget,
              .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .d4s4,
              .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4,
-             .strataSK, .hiFloat4, .tfq:
+             .strataSK, .hiFloat4, .tfq, .fp8, .mxfp8, .mxfp6:
             false
         }
     }

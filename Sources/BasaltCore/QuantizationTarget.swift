@@ -95,6 +95,9 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
     case strataSK(bpw: Double)
     case hiFloat4
     case tfq(rateX2: Int)
+    case fp8(format: FP8Format, granularity: FP8ScaleGranularity)
+    case mxfp8
+    case mxfp6(format: MXFP6Format)
 
     public var specString: String {
         switch self {
@@ -131,6 +134,9 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
         case .strataSK(let bpw): String(format: "strata-sk:%.2f", bpw)
         case .hiFloat4: "hifloat4"
         case .tfq(let r): String(format: "tfq:%.1f", Double(r) * 0.5)
+        case .fp8(let fmt, let gran): "fp8:\(fmt.hfFormatName):\(gran.rawValue)"
+        case .mxfp8: "mxfp8"
+        case .mxfp6(let fmt): fmt.specName
         }
     }
 
@@ -164,6 +170,9 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
         case .strataSK(let bpw): String(format: "Strata-SK-%.2fbpw", bpw)
         case .hiFloat4: "HiFloat4"
         case .tfq(let r): String(format: "TFQ-%.1fbpw", Double(r) * 0.5)
+        case .fp8(let fmt, _): "FP8-\(fmt.hfFormatName.uppercased())"
+        case .mxfp8: "MXFP8"
+        case .mxfp6(let fmt): fmt == .e3m2 ? "MXFP6-E3M2" : "MXFP6-E2M3"
         }
     }
 
@@ -183,7 +192,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
 
     public var supportsPVTune: Bool {
         switch self {
-        case .denseBF16, .denseFP16, .macaqLearnedLevels, .macaqVectorCodebook, .gsqRCO, .ggufQ2_0, .d4s4, .gaugeRoPE, .tucker3dGaugeRoPE, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK, .hiFloat4, .tfq: false
+        case .denseBF16, .denseFP16, .macaqLearnedLevels, .macaqVectorCodebook, .gsqRCO, .ggufQ2_0, .d4s4, .gaugeRoPE, .tucker3dGaugeRoPE, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK, .hiFloat4, .tfq, .fp8, .mxfp8, .mxfp6: false
         default: true
         }
     }
@@ -192,7 +201,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
         switch self {
         case .affine, .mixed, .mxfp4, .nvfp4, .nf4, .macaqAffine, .macaqLearnedLevels, .macaqMXFP4, .macaqMoEBudget:
             true
-        case .denseBF16, .denseFP16, .macaqVectorCodebook, .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .d4s4, .gaugeRoPE, .tucker3dGaugeRoPE, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK, .hiFloat4, .tfq:
+        case .denseBF16, .denseFP16, .macaqVectorCodebook, .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .d4s4, .gaugeRoPE, .tucker3dGaugeRoPE, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK, .hiFloat4, .tfq, .fp8, .mxfp8, .mxfp6:
             false
         }
     }
@@ -220,6 +229,9 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
         case .lamqNested4: 4.08
         case .hiFloat4: FisherQuantHiFloat4Core.effectiveBitsPerWeight
         case .tfq(let r): Double(r) * 0.5 + 0.001
+        case .fp8: 8.0
+        case .mxfp8: 8.25
+        case .mxfp6: MXFP6Constants.effectiveBitsPerWeight
         }
     }
 
@@ -232,6 +244,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
             "qtip:2.0", "qtip:2.5", "qtip:3.0", "qtip-budget:2.75", "gsq-rco:3.0", "strata-sk:3.0", "hifloat4", "q2_0", "d4s4",
             "tfq:0.5", "tfq:1.0", "tfq:1.5", "tfq:2.0", "tfq:2.5", "tfq:3.0",
             "tfq:3.5", "tfq:4.0", "tfq:4.5", "tfq:5.0", "tfq:5.5", "tfq:6.0",
+            "fp8:e4m3:channel", "fp8:e4m3:tensor", "fp8:e5m2:channel", "fp8:e5m2:tensor", "mxfp8", "mxfp6:e3m2", "mxfp6:e2m3",
             "lamq:rtr0p5", "lamq:rtr2", "lamq:rtr3", "lamq:rtr4", "lamq:ht2", "lamq:ht3",
             "lamq:lm4", "lamq:lm5", "lamq:lm6", "lamq:lm8", "lamq:nested4",
             "dense:bf16", "dense:f16", "gaugerope", "tucker3d-gaugerope",
@@ -318,6 +331,21 @@ extension QuantizationTarget {
         "uzu:d4s4": .d4s4,
         "hifloat4": .hiFloat4,
         "hif4": .hiFloat4,
+        "fp8": .fp8(format: .e4m3fn, granularity: .perChannel),
+        "fp8_e4m3": .fp8(format: .e4m3fn, granularity: .perChannel),
+        "fp8:e4m3": .fp8(format: .e4m3fn, granularity: .perChannel),
+        "fp8:e4m3:channel": .fp8(format: .e4m3fn, granularity: .perChannel),
+        "fp8:e4m3:tensor": .fp8(format: .e4m3fn, granularity: .perTensor),
+        "fp8_e5m2": .fp8(format: .e5m2, granularity: .perChannel),
+        "fp8:e5m2": .fp8(format: .e5m2, granularity: .perChannel),
+        "fp8:e5m2:channel": .fp8(format: .e5m2, granularity: .perChannel),
+        "fp8:e5m2:tensor": .fp8(format: .e5m2, granularity: .perTensor),
+        "mxfp8": .mxfp8,
+        "mxfp6": .mxfp6(format: .e3m2),
+        "mxfp6:e3m2": .mxfp6(format: .e3m2),
+        "mxfp6_e3m2": .mxfp6(format: .e3m2),
+        "mxfp6:e2m3": .mxfp6(format: .e2m3),
+        "mxfp6_e2m3": .mxfp6(format: .e2m3),
     ]
     private static func parseStandard(head: String, parts: [String]) -> QuantizationTarget? {
         if let fixed = fixedTargets[parts.joined(separator: ":")] {

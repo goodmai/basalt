@@ -102,7 +102,9 @@ jobs:
           persist-credentials: false
 
       - name: Test Colab orchestrator on Linux x86_64
-        run: swift test --package-path tools/swift-colab-trainer --parallel
+        run: |
+          apt-get update && apt-get install -y --no-install-recommends python3
+          swift test --package-path tools/swift-colab-trainer --parallel
 
       - name: Build static Linux x86_64 binary
         run: |

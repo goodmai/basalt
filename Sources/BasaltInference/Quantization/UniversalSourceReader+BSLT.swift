@@ -26,7 +26,7 @@ extension UniversalSourceReader {
         let attrs = try? FileManager.default.attributesOfItem(atPath: bsltURL.resolvingSymlinksInPath().path)
         let bytes = (attrs?[.size] as? Int64) ?? Int64(manifest.header.payloadBaseOffset + manifest.header.payloadTotalBytes + manifest.header.trailerBytes)
         let cfgData = loadBSLTConfigData(source: url, manifest: manifest)
-        let inner = detectBSLTInnerFormat(cfgData: cfgData, manifest: manifest, source: url, bytes: bytes)
+        let inner = try detectBSLTInnerFormat(cfgData: cfgData, manifest: manifest, source: url, bytes: bytes)
         return DetectedSourceCheckpoint(
             format: "bslt:\(inner.format)",
             effectiveBPW: inner.effectiveBPW,
@@ -44,7 +44,7 @@ extension UniversalSourceReader {
 
     private static func detectBSLTInnerFormat(
         cfgData: Data?, manifest: BSLTArtifactManifest, source: URL, bytes: Int64
-    ) -> DetectedSourceCheckpoint {
+    ) throws(BasaltError) -> DetectedSourceCheckpoint {
         if let cfgData, let json = (try? JSONSerialization.jsonObject(with: cfgData)) as? [String: Any] {
             if let lamq = json[LAMQUniversalConverter.configKey] as? [String: Any],
                let target = lamq["target"] as? String,
@@ -62,7 +62,7 @@ extension UniversalSourceReader {
                 if qMethod == "d4s4" || qMethod == "lattice:d4" {
                     return DetectedSourceCheckpoint(format: "d4s4", effectiveBPW: 2.125, totalBytes: bytes, requiresCanonicalDecode: true)
                 }
-                return detectStandardQuant(quant, json: json, at: source, bytes: bytes)
+                return try detectStandardQuant(quant, json: json, at: source, bytes: bytes)
             }
             return DetectedSourceCheckpoint(format: detectDenseDType(json), effectiveBPW: 16.0, totalBytes: bytes, requiresCanonicalDecode: true)
         }

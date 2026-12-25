@@ -31,7 +31,7 @@ struct ConvertSubcommand: AsyncParsableCommand {
     @Option(name: .long, help: "New output directory; required unless --register-cache <org/repo> is supplied")
     var out: String = ""
 
-    @Option(name: .long, help: "Unified any-to-any quantization target (#546, #547, #569, #929, #1389, #1464, #1717, #1742): dense:bf16, dense:f16, affine:<b:g>, mixed:<lo:hi:g>, mxfp4, nvfp4, nf4:<g>, macaq:affine:<b:g>, macaq-lv:4:<g>, macaq-vq:<cb>:<g>, macaq:mxfp4, macaq:moe:<bpw>, flatquant:<b:g>, lirquant:<b:g:k>, qtip:<bpw>, qtip-budget:<bpw>, gsq-rco:<bpw>, strata-sk:<bpw>, tfq:<0.5..6.0|micro|compact|balanced|pro|ultra>, hifloat4, q2_0, d4s4, lamq:rtr0p5, lamq:rtr2..4, lamq:ht2..3, lamq:lm4..8, lamq:nested4, gaugerope, or tucker3d-gaugerope")
+    @Option(name: .long, help: "Unified any-to-any quantization target (#546, #547, #569, #929, #1389, #1464, #1717, #1742, #1745): dense:bf16, dense:f16, affine:<b:g>, mixed:<lo:hi:g>, mxfp4, nvfp4, nf4:<g>, fp8:e4m3:channel, fp8:e4m3:tensor, fp8:e5m2:channel, fp8:e5m2:tensor, mxfp8, mxfp6:e3m2, mxfp6:e2m3, macaq:affine:<b:g>, macaq-lv:4:<g>, macaq-vq:<cb>:<g>, macaq:mxfp4, macaq:moe:<bpw>, flatquant:<b:g>, lirquant:<b:g:k>, qtip:<bpw>, qtip-budget:<bpw>, gsq-rco:<bpw>, strata-sk:<bpw>, tfq:<0.5..6.0|micro|compact|balanced|pro|ultra>, hifloat4, q2_0, d4s4, lamq:rtr0p5, lamq:rtr2..4, lamq:ht2..3, lamq:lm4..8, lamq:nested4, gaugerope, or tucker3d-gaugerope")
     var to: String?
 
     @OptionGroup
