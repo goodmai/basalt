@@ -485,11 +485,15 @@ struct BatchedTokenIterator: SelfSerializingTokenIterator {
         decoding: DecodingSettings, probe: (any ForwardProbe)?
     ) throws -> MLXArray {
         let prepared = try withBasaltForwardProbe(probe) {
-            if let scratch = decoding.prefillScratch {
-                return try scratch.prepare(
-                    model: model, input: input, cache: layers, state: &state, prefill: decoding.prefill)
+            try Gemma4LastRowPrefillHead.withScopedHead(
+                model: model, cacheCount: layers.count, prefill: decoding.prefill, probe: probe
+            ) {
+                if let scratch = decoding.prefillScratch {
+                    return try scratch.prepare(
+                        model: model, input: input, cache: layers, state: &state, prefill: decoding.prefill)
+                }
+                return try model.prepare(input, cache: layers, state: state, prefill: decoding.prefill)
             }
-            return try model.prepare(input, cache: layers, state: state, prefill: decoding.prefill)
         }
         switch prepared {
         case .tokens(let rest):

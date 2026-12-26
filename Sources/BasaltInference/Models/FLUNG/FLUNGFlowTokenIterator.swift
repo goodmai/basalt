@@ -121,6 +121,10 @@ extension FLUNGFlowTokenIterator {
     static func topPMaskedProbabilities(_ logits: MLXArray, temperature: Float, topP: Float) -> MLXArray {
         let safeTemp = Swift.max(temperature, Float(1e-4))
         let probs = softmax(logits.asType(.float32) / safeTemp, axis: -1)
+        return topPMaskedProbabilities(fromProbs: probs, topP: topP)
+    }
+
+    static func topPMaskedProbabilities(fromProbs probs: MLXArray, topP: Float) -> MLXArray {
         guard topP > 0, topP < 1.0 else { return probs }
         let sortedProbs = MLX.sorted(probs, axis: -1)
         let cumulative = cumsum(sortedProbs, axis: -1)
@@ -288,29 +292,64 @@ extension FLUNGFlowTokenIterator {
         {
             let top = FLUNGTopPKernel.run(logits: logits, temperature: temperature, topP: topP)
             let gathered = model.cleanStateFromIds(top.topIndices)
-            let x0 = sum(
+            let baseX0 = sum(
                 top.topWeights.asType(gathered.dtype).expandedDimensions(axis: -1) * gathered,
                 axis: -2
             ).asType(.float32)
-            let nextX = advanceFlowState(
-                x: x, x0: x0, flowResidual: flowResidual, t: t, tNext: tNext, stepNoise: stepNoise)
-            eval(nextX, x0, top.argmaxIds, top.top1Probs, top.overflow)
-            if !top.overflow.asArray(UInt32.self).contains(where: { $0 != 0 }) {
-                hint = x0
-                x = nextX
-                return (top.argmaxIds.asArray(UInt32.self).map(Int.init), top.top1Probs.asArray(Float.self))
+            let baseNextX = advanceFlowState(
+                x: x, x0: baseX0, flowResidual: flowResidual, t: t, tNext: tNext, stepNoise: stepNoise)
+            eval(baseNextX, baseX0, top.argmaxIds, top.top1Probs, top.overflow)
+            let ids = top.argmaxIds.asArray(UInt32.self).map(Int.init)
+            let top1 = top.top1Probs.asArray(Float.self)
+            if let mergedX0 = Self.mergeOverflowExpectedState(
+                model: model, logits: logits, baseX0: baseX0,
+                overflowFlags: top.overflow.asArray(UInt32.self), temperature: temperature, topP: topP
+            ) {
+                let mergedNextX = advanceFlowState(
+                    x: x, x0: mergedX0, flowResidual: flowResidual, t: t, tNext: tNext, stepNoise: stepNoise)
+                eval(mergedNextX, mergedX0)
+                hint = mergedX0
+                x = mergedNextX
+                return (ids, top1)
             }
+            hint = baseX0
+            x = baseNextX
+            return (ids, top1)
         }
         let safeTemp = Swift.max(temperature, Float(1e-4))
         let probs = softmax(logits.asType(.float32) / safeTemp, axis: -1)
         let candidateIds = argMax(logits, axis: -1)[0]
         let top1Probs = MLX.max(probs, axis: -1)[0]
-        let x0 = expectedStateFullVocab(from: logits)
+        let filtered = Self.topPMaskedProbabilities(fromProbs: probs, topP: topP)
+        let x0 = model.expectedStateFromProbabilities(filtered)
         let nextX = advanceFlowState(x: x, x0: x0, flowResidual: flowResidual, t: t, tNext: tNext, stepNoise: stepNoise)
         eval(nextX, x0, candidateIds, top1Probs)
         hint = x0
         x = nextX
         return (candidateIds.asArray(Int32.self).map(Int.init), top1Probs.asArray(Float.self))
+    }
+
+    package static func mergeOverflowExpectedState(
+        model: FLUNGModel,
+        logits: MLXArray,
+        baseX0: MLXArray,
+        overflowFlags: [UInt32],
+        temperature: Float,
+        topP: Float
+    ) -> MLXArray? {
+        let overflowRows = overflowFlags.indices.filter { overflowFlags[$0] != 0 }
+        guard !overflowRows.isEmpty else { return nil }
+        if overflowRows.count == logits.dim(1) {
+            let filtered = topPMaskedProbabilities(logits, temperature: temperature, topP: topP)
+            return model.expectedStateFromProbabilities(filtered)
+        }
+        let idxArr = MLXArray(overflowRows.map(Int32.init))
+        let subLogits = logits[0..., idxArr, 0...]
+        let subFiltered = topPMaskedProbabilities(subLogits, temperature: temperature, topP: topP)
+        let subX0 = model.expectedStateFromProbabilities(subFiltered)
+        let merged = baseX0 + MLXArray(Float(0), dtype: baseX0.dtype)
+        merged[0..., idxArr, 0...] = subX0
+        return merged
     }
 
     private func advanceFlowState(
@@ -323,14 +362,6 @@ extension FLUNGFlowTokenIterator {
         let r = (flowResidual ?? MLXArray.zeros(like: x)).asType(.float32)
         let denom = Swift.max(t, profile.epsMin)
         return x + ((x - x0) / denom + profile.flowResidualScale * r) * (tNext - t)
-    }
-
-    private func expectedStateFullVocab(from logits: MLXArray) -> MLXArray {
-        let filtered = Self.topPMaskedProbabilities(logits, temperature: temperature, topP: topP)
-        guard let table = model.cachedNormalizedEmbeddingTable() else {
-            return filtered.asType(.float32)
-        }
-        return matmul(filtered.asType(table.dtype), table).asType(.float32)
     }
 
     private static func inferActivationDType(model: FLUNGModel) -> DType {

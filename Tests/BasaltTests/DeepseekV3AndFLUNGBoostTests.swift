@@ -238,3 +238,127 @@ struct FLUNGBoostTests {
         #expect(FLUNGFlowTokenIterator.convergedPrefixLength(ids: [1, 2, 3, 4], probs: [0.99, 0.97, 0.80, 0.99], posStable: [2, 3, 2, 2]) == 2)
     }
 }
+
+@Suite("FLUNG Top-P 64 Early-Exit, Partial Overflow & Quantized Expected State Parity (#228)", .serialized)
+struct FLUNGOverflowAndKernelTests {
+    private static func makeVocab512Model(
+        seed: UInt64, quantizeBits: Int? = nil, groupSize: Int = 64, bfloat16: Bool = false
+    ) throws -> FLUNGModel {
+        let json = FLUNGModelTests.tinyUpstreamConfigJSON.replacingOccurrences(
+            of: "\"vocab_size\": 256", with: "\"vocab_size\": 512")
+        let model = try FLUNGModelTests.makeTinyModel(seed: seed, json: json)
+        if bfloat16 {
+            model.update(parameters: model.parameters().mapValues { $0.dtype.isFloatingPoint ? $0.asType(.bfloat16) : $0 })
+        }
+        if let bits = quantizeBits {
+            quantize(model: model, groupSize: groupSize, bits: bits, mode: .affine)
+        }
+        eval(model)
+        return model
+    }
+
+    private static func referenceExpectedState(model: FLUNGModel, logits: MLXArray, temperature: Float, topP: Float) throws -> MLXArray {
+        let table = try #require(model.normalizedEmbeddingTable())
+        let fullProbs = FLUNGFlowTokenIterator.topPMaskedProbabilities(logits, temperature: temperature, topP: topP)
+        return matmul(fullProbs.asType(table.dtype), table).asType(.float32)
+    }
+
+    @Test("FLUNGTopPKernel topK=64 covers 45-token spread, early-exits peaked rows, and preserves ties across shapes and dtypes (#228)",
+          arguments: [(1, DType.float32), (3, DType.bfloat16), (7, DType.float32)])
+    func topPKernel64EarlyExitAndTieParity(spec: (Int, DType)) throws {
+        let (rows, dtype) = spec
+        let vocab = 512
+        let model = try Self.makeVocab512Model(seed: 2801)
+        var host = [Float](repeating: -20.0, count: rows * vocab)
+        for row in 0 ..< rows {
+            let base = row * vocab
+            switch row % 3 {
+            case 0:
+                host[base + (row * 19 + 5) % vocab] = 12.0
+                host[base + (row * 19 + 6) % vocab] = 4.0
+            case 1:
+                for k in 0 ..< 45 {
+                    host[base + ((k * 7 + row) % vocab)] = 6.0 - Float(k) * 0.01
+                }
+            default:
+                host[base + 10] = 10.0
+                host[base + 20] = 7.35
+                host[base + 30] = 7.35
+                host[base + 40] = 6.5
+            }
+        }
+        let logits = MLXArray(host, [1, rows, vocab]).asType(dtype)
+        #expect(FLUNGTopPKernel.topK == 64)
+        #expect(FLUNGTopPKernel.canUse(logits: logits))
+        let top = FLUNGTopPKernel.run(logits: logits, temperature: 1.0, topP: 0.9)
+        let gathered = model.cleanStateFromIds(top.topIndices)
+        let kernelX0 = sum(
+            top.topWeights.asType(gathered.dtype).expandedDimensions(axis: -1) * gathered,
+            axis: -2
+        ).asType(.float32)
+        let refX0 = try Self.referenceExpectedState(model: model, logits: logits, temperature: 1.0, topP: 0.9)
+        let fullIds = argMax(logits, axis: -1)[0]
+        let fullTop1 = MLX.max(softmax(logits.asType(.float32), axis: -1), axis: -1)[0]
+        eval(top.overflow, top.argmaxIds, top.top1Probs, kernelX0, refX0, fullIds, fullTop1)
+
+        #expect(top.overflow.asArray(UInt32.self) == [UInt32](repeating: 0, count: rows))
+        #expect(top.argmaxIds.asArray(UInt32.self).map(Int32.init) == fullIds.asArray(Int32.self))
+        #expect(abs(top.top1Probs - fullTop1).max().item(Float.self) < 1e-4)
+        #expect(abs(kernelX0 - refX0).max().item(Float.self) < 1e-3)
+    }
+
+    @Test("Partial-row overflow merge and quantized expectedStateFromProbabilities match dense reference and invalidate on weight update (#228, DJ-13)",
+          arguments: [(nil as Int?, 64, false), (6, 64, false), (6, 64, true), (4, 32, false)])
+    func partialOverflowAndQuantizedExpectedStateParity(spec: (Int?, Int, Bool)) throws {
+        let (bits, groupSize, bf16) = spec
+        let vocab = 512
+        let rows = 5
+        let model = try Self.makeVocab512Model(seed: 2802, quantizeBits: bits, groupSize: groupSize, bfloat16: bf16)
+        var host = [Float](repeating: -20.0, count: rows * vocab)
+        for row in 0 ..< rows {
+            let base = row * vocab
+            if row == 1 || row == 3 {
+                for j in 0 ..< 160 { host[base + j] = 5.0 }
+            } else {
+                host[base + row * 13 + 2] = 11.0
+                host[base + row * 13 + 3] = 9.0
+            }
+        }
+        let logits = MLXArray(host, [1, rows, vocab]).asType(.float32)
+        let top = FLUNGTopPKernel.run(logits: logits, temperature: 1.0, topP: 0.9)
+        let gathered = model.cleanStateFromIds(top.topIndices)
+        let baseX0 = sum(
+            top.topWeights.asType(gathered.dtype).expandedDimensions(axis: -1) * gathered,
+            axis: -2
+        ).asType(.float32)
+        eval(top.overflow, baseX0)
+        let flags = top.overflow.asArray(UInt32.self)
+        #expect(flags == [0, 1, 0, 1, 0])
+
+        let merged = try #require(
+            FLUNGFlowTokenIterator.mergeOverflowExpectedState(
+                model: model, logits: logits, baseX0: baseX0,
+                overflowFlags: flags, temperature: 1.0, topP: 0.9))
+        let fullProbs = FLUNGFlowTokenIterator.topPMaskedProbabilities(logits, temperature: 1.0, topP: 0.9)
+        let fromProbs = FLUNGFlowTokenIterator.topPMaskedProbabilities(
+            fromProbs: softmax(logits.asType(.float32), axis: -1), topP: 0.9)
+        let directQuant = model.expectedStateFromProbabilities(fullProbs)
+        let refX0 = try Self.referenceExpectedState(model: model, logits: logits, temperature: 1.0, topP: 0.9)
+        eval(merged, directQuant, refX0, fullProbs, fromProbs)
+
+        let tol: Float = bf16 ? 5e-3 : 1e-3
+        #expect(abs(fullProbs - fromProbs).max().item(Float.self) == 0)
+        #expect(abs(merged - refX0).max().item(Float.self) < tol)
+        #expect(abs(directQuant - refX0).max().item(Float.self) < tol)
+
+        if bits == nil, let origWeight = model.embedTable?.weight {
+            let bumped = origWeight * MLXArray(Float(-1.0), dtype: origWeight.dtype) + MLXArray(Float(0.25), dtype: origWeight.dtype)
+            try model.update(parameters: ModuleParameters.unflattened([("embed_table.weight", bumped)]), verify: .noUnusedKeys)
+            let updated = model.expectedStateFromProbabilities(fullProbs)
+            let updatedRef = try Self.referenceExpectedState(model: model, logits: logits, temperature: 1.0, topP: 0.9)
+            eval(updated, updatedRef)
+            #expect(abs(updated - directQuant).max().item(Float.self) > 1e-2)
+            #expect(abs(updated - updatedRef).max().item(Float.self) < 1e-3)
+        }
+    }
+}

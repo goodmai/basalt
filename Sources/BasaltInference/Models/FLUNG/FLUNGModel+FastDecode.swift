@@ -50,11 +50,11 @@ let flungCompiledGatedResidual: @Sendable (MLXArray, MLXArray, MLXArray) -> MLXA
 
 final class FLUNGModulationCache: CompiledTraceInvalidating {
     private var entries: [FLUNGModulationKey: [FLUNGBlockModulation]] = [:]
-    private var normalizedTable: MLXArray?
+    private var embeddingRowScales: MLXArray?
 
     func invalidate() {
         entries.removeAll(keepingCapacity: false)
-        normalizedTable = nil
+        embeddingRowScales = nil
     }
 
     func lookup(timestep: Float, tRef: Float?, dtype: DType) -> [FLUNGBlockModulation]? {
@@ -120,11 +120,11 @@ final class FLUNGModulationCache: CompiledTraceInvalidating {
         }
     }
 
-    func cachedNormalizedEmbeddingTable(for model: FLUNGModel) -> MLXArray? {
-        if let normalizedTable { return normalizedTable }
-        guard let built = model.normalizedEmbeddingTable() else { return nil }
+    func cachedEmbeddingRowScales(for model: FLUNGModel) -> MLXArray? {
+        if let embeddingRowScales { return embeddingRowScales }
+        guard let built = model.computeEmbeddingRowScales() else { return nil }
         eval(built)
-        normalizedTable = built
+        embeddingRowScales = built
         return built
     }
 }
@@ -151,8 +151,77 @@ extension FLUNGModel {
         fastDecodeCache.precompute(model: self, pairs: pairs, dtype: dtype)
     }
 
-    func cachedNormalizedEmbeddingTable() -> MLXArray? {
-        fastDecodeCache.cachedNormalizedEmbeddingTable(for: self)
+    func computeEmbeddingRowScales() -> MLXArray? {
+        guard configuration.repMode == "embedding", let embedTable else { return nil }
+        let vocabSize = embedTable.weight.dim(0)
+        guard vocabSize > 0 else { return MLXArray.zeros([0], dtype: .float32) }
+        let chunkSize = 4096
+        let embedScale = MLXArray(configuration.embedScale, dtype: .float32)
+        let eps = MLXArray(Float(1e-12), dtype: .float32)
+        var chunks: [MLXArray] = []
+        chunks.reserveCapacity((vocabSize + chunkSize - 1) / chunkSize)
+        var start = 0
+        while start < vocabSize {
+            let end = Swift.min(vocabSize, start + chunkSize)
+            let chunkScale: MLXArray = autoreleasepool {
+                let rows = Self.dequantizedEmbeddingSlice(embedTable, range: start ..< end)
+                let norm = maximum(sqrt(sum(rows * rows, axis: -1)), eps)
+                let scales = embedScale / norm
+                eval(scales)
+                return scales
+            }
+            chunks.append(chunkScale)
+            start = end
+        }
+        return chunks.count == 1 ? chunks[0] : concatenated(chunks, axis: 0)
+    }
+
+    private static func dequantizedEmbeddingSlice(_ embedding: Embedding, range: Range<Int>) -> MLXArray {
+        if let q = embedding as? QuantizedEmbedding {
+            let spec = BaseConfiguration.Quantization(groupSize: q.groupSize, bits: q.bits, mode: q.mode)
+            let sliceGS: MLXArray? = q.globalScale.map { gs in
+                gs.ndim >= 1 && gs.dim(0) == q.weight.dim(0) ? gs[range] : gs
+            }
+            return UniversalSourceReader.dequantizeWithGlobalScale(
+                q.weight[range],
+                scales: q.scales[range],
+                biases: q.biases.map { $0[range] },
+                globalScale: sliceGS,
+                quantization: spec,
+                dtype: .float32
+            )
+        }
+        return embedding.weight[range].asType(.float32)
+    }
+
+    package func expectedStateFromProbabilities(_ filtered: MLXArray) -> MLXArray {
+        guard configuration.repMode == "embedding",
+              let embedTable,
+              let rowScales = fastDecodeCache.cachedEmbeddingRowScales(for: self)
+        else {
+            return filtered.asType(.float32)
+        }
+        let scaled = filtered.asType(.float32) * rowScales
+        if let q = embedTable as? QuantizedEmbedding {
+            if q.globalScale != nil {
+                let dense = TokenRowSurgery.dequantizedRows(of: q)
+                return matmul(scaled, dense).asType(.float32)
+            }
+            let inputDType: DType = q.mode == .affine ? q.scales.dtype : .float32
+            return MLX.quantizedMM(
+                scaled.asType(inputDType),
+                q.weight,
+                scales: q.scales,
+                biases: q.biases,
+                transpose: false,
+                groupSize: q.groupSize,
+                bits: q.bits,
+                mode: q.mode
+            ).asType(.float32)
+        }
+        let weight = embedTable.weight
+        let weightDType: DType = weight.dtype == .bfloat16 ? .bfloat16 : .float32
+        return matmul(scaled.asType(weightDType), weight.asType(weightDType)).asType(.float32)
     }
 
     func predictBlockFlow(

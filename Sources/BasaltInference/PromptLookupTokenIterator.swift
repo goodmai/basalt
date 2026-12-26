@@ -131,11 +131,15 @@ extension PromptLookupTokenIterator {
         let logits: MLXArray
         var prepareState = state
         let prepared = try withBasaltForwardProbe(probe) {
-            if let scratch {
-                return try scratch.prepare(
-                    model: model, input: input, cache: cache, state: &prepareState, prefill: prefill)
+            try Gemma4LastRowPrefillHead.withScopedHead(
+                model: model, cacheCount: cache.count, prefill: prefill, probe: probe
+            ) {
+                if let scratch {
+                    return try scratch.prepare(
+                        model: model, input: input, cache: cache, state: &prepareState, prefill: prefill)
+                }
+                return try model.prepare(input, cache: cache, state: prepareState, prefill: prefill)
             }
-            return try model.prepare(input, cache: cache, state: prepareState, prefill: prefill)
         }
         state = prepareState
         switch prepared {
