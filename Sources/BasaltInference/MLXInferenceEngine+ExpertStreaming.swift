@@ -122,6 +122,12 @@ extension MLXInferenceEngine {
     }
 
     func loadContainer(from directory: URL, reserving drafter: ByteCount = .zero) async throws -> ModelContainer {
+        if NemotronDecisionConfig.isBundle(at: directory) {
+            throw BasaltError.modelConfigurationInvalid(
+                path: directory.path,
+                reason: "Nemotron Decision bundle cannot be loaded as a chat LLM; use 'basalt decide' or 'basalt serve --decision-model'"
+            )
+        }
         let kvBytes = ModelFitAnalyzer.estimatedKVBytes(
             directory: directory,
             kvPrecision: configuration.kvPrecision,
@@ -261,11 +267,7 @@ extension MLXInferenceEngine {
             logger.info("Static W4A8 weights: \(directory.lastPathComponent) runs static FP8 activation + affine weight Metal kernels")
             return w4a8
         }
-        if let fp8 = try await HFBlockFP8NativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
-            logger.info("HF block FP8 weights: \(directory.lastPathComponent) dequantized on load")
-            return fp8
-        }
-        return nil
+        return try await loadHFExternalQuantizedContainer(from: directory)
     }
 
     private func loadNativeQuantizedTrellis(from directory: URL) async throws -> ModelContainer? {
@@ -481,6 +483,18 @@ extension MLXInferenceEngine {
         if let ideogram46 = try await Ideogram46Loader.loadContainer(from: directory) {
             logger.info("Ideogram-4.6-dev image transformer: \(directory.lastPathComponent) loaded")
             return ideogram46
+        }
+        return nil
+    }
+
+    private func loadHFExternalQuantizedContainer(from directory: URL) async throws -> ModelContainer? {
+        if let fp8 = try await HFBlockFP8NativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
+            logger.info("HF block FP8 weights: \(directory.lastPathComponent) dequantized on load")
+            return fp8
+        }
+        if let gptq = try await HFGPTQNativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
+            logger.info("HF GPTQ/AWQ weights: \(directory.lastPathComponent) dequantized on load")
+            return gptq
         }
         return nil
     }

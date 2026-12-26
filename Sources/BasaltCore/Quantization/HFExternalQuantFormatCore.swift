@@ -554,15 +554,13 @@ public enum HFExternalQuantParser {
     }
 
     private static func parseInt(_ raw: Any?) -> Int? {
-        if let v = raw as? Int { return v }
-        if let v = raw as? NSNumber { return v.intValue }
-        return nil
+        guard let n = raw as? NSNumber, case .integer(let v) = JSONNumber(n) else { return nil }
+        return v
     }
 
     private static func parseBool(_ raw: Any?) -> Bool? {
-        if let v = raw as? Bool { return v }
-        if let v = raw as? NSNumber { return v.boolValue }
-        return nil
+        guard let n = raw as? NSNumber, case .boolean(let b) = JSONNumber(n) else { return nil }
+        return b
     }
 }
 
