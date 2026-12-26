@@ -513,9 +513,6 @@ extension MLXInferenceEngine {
                 ?? (UniversalBrainBaseConfiguration.describes(rawConfig) ? UniversalBrainBaseConfiguration.modelType : nil)
             return (true, inferred)
         }
-        if HNetDetectionCore.detectDirectory(at: directory) {
-            return (true, HNetModel.modelType)
-        }
         if SAM3Loader.isSAM3DBodyYAMLDirectory(directory) {
             return (true, SAM3DBodyDINOv3Model.dinov3ModelType)
         }

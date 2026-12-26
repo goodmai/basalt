@@ -11,8 +11,6 @@ final class LastRowPrefillTiedEmbedding: Embedding, BasaltUntracedModuleMarker {
     init(wrapping original: Embedding) {
         self.original = original
         super.init(weight: original.weight)
-        freeze()
-        train(false)
     }
 
     override var shape: (Int, Int) { original.shape }
@@ -33,8 +31,6 @@ final class LastRowPrefillLinear: Linear, BasaltUntracedModuleMarker {
     init(wrapping original: Linear) {
         self.original = original
         super.init(weight: original.weight, bias: original.bias)
-        freeze()
-        train(false)
     }
 
     override var shape: (Int, Int) { original.shape }

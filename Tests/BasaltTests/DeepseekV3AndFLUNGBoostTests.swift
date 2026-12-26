@@ -362,3 +362,60 @@ struct FLUNGOverflowAndKernelTests {
         }
     }
 }
+
+extension FLUNGOverflowAndKernelTests {
+    @Test("FLUNGTopPKernel uses invalid sentinel for empty slots and tracks exact eligible count at 61, 64, and 65 candidates")
+    func topPKernelExactEligibleCountsAndEvictedGuard() throws {
+        guard Device.defaultDevice() == .gpu else { return }
+        let vocab = 128
+        for (eligible, expectOverflow) in [(61, UInt32(0)), (64, UInt32(0)), (65, UInt32(1))] {
+            var host = [Float](repeating: -100.0, count: vocab)
+            for j in 0 ..< eligible { host[j] = 0.0 }
+            let logits = MLXArray(host, [1, 1, vocab])
+            let out = FLUNGTopPKernel.run(logits: logits, temperature: 1.0, topP: 1.0)
+            eval(out.overflow, out.topWeights)
+            #expect(out.overflow.asArray(UInt32.self) == [expectOverflow], "eligible=\(eligible)")
+            if expectOverflow == 0 {
+                let sumW = out.topWeights.sum().item(Float.self)
+                #expect(abs(sumW - 1.0) < 1e-4, "eligible=\(eligible) sumW=\(sumW)")
+            }
+        }
+        var evictHost = [Float](repeating: -100.0, count: 1280)
+        for k in 0 ..< 5 { evictHost[k * 256] = 1.0 }
+        let evictOut = FLUNGTopPKernel.run(logits: MLXArray(evictHost, [1, 1, 1280]), temperature: 1.0, topP: 0.5)
+        eval(evictOut.overflow)
+        #expect(evictOut.overflow.asArray(UInt32.self) == [1])
+    }
+
+    @Test("Chunked globalScale expectedStateFromProbabilities matches dense reference over >4096 rows including 1-row tail chunk for scalar and per-row NVFP4 globalScale")
+    func chunkedGlobalScaleProjectionParityOver4096Rows() throws {
+        let vocab = 4097
+        let json = FLUNGModelTests.tinyUpstreamConfigJSON.replacingOccurrences(
+            of: "\"vocab_size\": 256", with: "\"vocab_size\": \(vocab)")
+        for perRow in [false, true] {
+            let model = try FLUNGModelTests.makeTinyModel(seed: perRow ? 2809 : 2808, json: json)
+            let baseEmb = try #require(model.embedTable)
+            let w = baseEmb.weight.asType(.float32)
+            let (qw, scales, biases) = MLX.quantized(w, groupSize: 16, bits: 4, mode: .nvfp4)
+            let gs = perRow
+                ? MLXArray((0 ..< vocab).map { Float(0.75 + Double($0 % 17) * 0.03) }, [vocab, 1])
+                : MLXArray(Float(1.35))
+            let qEmb = QuantizedEmbedding(
+                weight: qw, scales: scales, biases: biases,
+                groupSize: 16, bits: 4, mode: .nvfp4, globalScale: gs
+            )
+            model.update(modules: ModuleChildren.unflattened([("embed_table", qEmb)]))
+            model.invalidateCompiledTraces()
+
+            let probs = softmax(MLXRandom.normal([1, 2, vocab], key: MLXRandom.key(77)), axis: -1)
+            let chunked1 = model.expectedStateFromProbabilities(probs)
+            let chunked2 = model.expectedStateFromProbabilities(probs)
+            let denseRows = TokenRowSurgery.dequantizedRows(of: qEmb)
+            let norm = maximum(sqrt(sum(denseRows * denseRows, axis: -1, keepDims: true)), MLXArray(Float(1e-12)))
+            let ref = matmul(probs.asType(.float32), denseRows * (MLXArray(model.configuration.embedScale) / norm)).asType(.float32)
+            eval(chunked1, chunked2, ref)
+            #expect(abs(chunked1 - ref).max().item(Float.self) < 1e-4, "perRow=\(perRow)")
+            #expect(abs(chunked2 - ref).max().item(Float.self) < 1e-4, "perRow=\(perRow)")
+        }
+    }
+}

@@ -6,6 +6,7 @@ import MLXNN
 import MLXVLM
 
 package struct SafetensorsHeaderSummary: Sendable {
+    package var allKeys: [String] = []
     package var scaleKeys: Set<String> = []
     package var globalScaleKeys: Set<String> = []
     package var needsVLMQwen35SanitizeWithMLXFormat: Bool = false
@@ -105,6 +106,7 @@ extension BaseConfiguration.PerLayerQuantization {
             guard case .success(let hdr) = ModelInspector.readSafetensors(at: resolved, fileSize: size) else { continue }
             let isMLX = hdr.metadata["format"]?.lowercased() == "mlx"
             for (key, tensor) in hdr.tensors {
+                summary.allKeys.append(key)
                 if key.hasSuffix(".scales") { summary.scaleKeys.insert(key) }
                 if key.hasSuffix(".global_scale") { summary.globalScaleKeys.insert(key) }
                 if isMLX, Qwen35MoEUnfusedLoader.isUnsanitizedVLMQwen35Tensor(key: key, shape: tensor.shape) {

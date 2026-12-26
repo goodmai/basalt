@@ -198,16 +198,7 @@ public final class MatFormerModel: Module, LLMModel, KVCacheDimensionProvider {
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
-        var mapped: [String: MLXArray] = [:]
-        mapped.reserveCapacity(weights.count)
-        for (rawKey, tensor) in weights {
-            if configuration.tieWordEmbeddings, rawKey.hasPrefix("lm_head.") {
-                continue
-            }
-            mapped[Self.canonicalWeightKey(rawKey)] = tensor
-        }
-        FlintModel.quantizeModulesMatchingPackedWeights(in: self, weights: mapped)
-        return mapped
+        sanitizeMatFormerWeights(weights)
     }
 
     private func forwardUnchecked(
@@ -221,32 +212,6 @@ public final class MatFormerModel: Module, LLMModel, KVCacheDimensionProvider {
             return MatryoshkaDynamicSlicer.applyLinear(lmHead, input: hidden, inWidth: slice.width, outWidth: vocabularySize)
         }
         return MatryoshkaDynamicSlicer.applyEmbeddingAsLinear(model.embedTokens, input: hidden, width: slice.width)
-    }
-
-    static func canonicalWeightKey(_ key: String) -> String {
-        if key.hasPrefix("model.") || key.hasPrefix("lm_head.") {
-            return key
-        }
-        if key.hasPrefix("embed_tokens.") || key.hasPrefix("norm.") {
-            return "model." + key
-        }
-        if key.hasPrefix("layers.") {
-            var rewritten = "model." + key
-            for proj in ["q_proj.", "k_proj.", "v_proj.", "o_proj."] {
-                if !rewritten.contains(".self_attn."), let range = rewritten.range(of: "." + proj) {
-                    rewritten.replaceSubrange(range, with: ".self_attn." + proj)
-                    return rewritten
-                }
-            }
-            for proj in ["gate_proj.", "up_proj.", "down_proj."] {
-                if !rewritten.contains(".mlp."), let range = rewritten.range(of: "." + proj) {
-                    rewritten.replaceSubrange(range, with: ".mlp." + proj)
-                    return rewritten
-                }
-            }
-            return rewritten
-        }
-        return key
     }
     public convenience init(configurationData data: Data) throws {
         let config = try JSONDecoder.json5().decode(MatFormerConfiguration.self, from: data).validated()

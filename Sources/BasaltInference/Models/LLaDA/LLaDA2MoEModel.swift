@@ -127,9 +127,10 @@ public struct LLaDA2MoEConfiguration: Codable, Sendable, Equatable {
             throw DecodingError.dataCorruptedError(forKey: .maskTokenId, in: c, debugDescription: "llada2_moe requires valid MoE, mask_token_id, and block_length parameters")
         }
         guard nGroup >= 1, topkGroup >= 1, topkGroup <= nGroup,
-              nGroup == 1 || numExperts == 0 || numExperts.isMultiple(of: nGroup)
+              nGroup == 1 || numExperts == 0
+                || (numExperts.isMultiple(of: nGroup) && numExpertsPerTok <= (numExperts / nGroup) * topkGroup)
         else {
-            throw DecodingError.dataCorruptedError(forKey: .nGroup, in: c, debugDescription: "llada2_moe requires valid n_group and topk_group")
+            throw DecodingError.dataCorruptedError(forKey: .nGroup, in: c, debugDescription: "llada2_moe requires valid n_group, topk_group, and top-k group capacity")
         }
     }
 }
@@ -245,9 +246,15 @@ final class LLaDA2SparseMoE: Module, UnaryLayer {
         }
         choice = maskInactiveGroups(choice)
         let indices = stopGradient(argSort(-choice, axis: -1)[.ellipsis, ..<topK]).asType(.int32)
-        var weights = takeAlong(scores, indices, axis: -1)
+        let chosenChoice = takeAlong(choice, indices, axis: -1)
+        var weights = MLX.where(
+            isFinite(chosenChoice),
+            takeAlong(scores, indices, axis: -1),
+            MLXArray(Float(0), dtype: .float32)
+        )
         if normTopkProb && topK > 1 {
-            weights = weights / (weights.sum(axis: -1, keepDims: true) + Float(1e-20))
+            let denom = weights.sum(axis: -1, keepDims: true)
+            weights = MLX.where(denom .> 0, weights / (denom + Float(1e-20)), MLXArray(Float(0), dtype: .float32))
         }
         if routedScalingFactor != 1.0 {
             weights = weights * routedScalingFactor
@@ -264,7 +271,14 @@ final class LLaDA2SparseMoE: Module, UnaryLayer {
         let perGroup = numExperts / nGroup
         let prefix = Array(choice.shape.dropLast())
         let grouped = choice.reshaped(prefix + [nGroup, perGroup])
-        let groupScores = MLX.top(grouped, k: min(2, perGroup), axis: -1).sum(axis: -1, keepDims: true)
+        let groupHasValid = any(isFinite(grouped), axis: -1, keepDims: true)
+        let topVals = MLX.top(grouped, k: min(2, perGroup), axis: -1)
+        let finiteTop = MLX.where(isFinite(topVals), topVals, MLXArray(Float(0), dtype: grouped.dtype))
+        let groupScores = MLX.where(
+            groupHasValid,
+            finiteTop.sum(axis: -1, keepDims: true),
+            MLXArray(-Float.infinity, dtype: grouped.dtype)
+        )
         let dropIdx = stopGradient(
             argPartition(groupScores, kth: dropGroups - 1, axis: -2)[.ellipsis, ..<dropGroups, 0...]
         )
@@ -399,7 +413,9 @@ public final class LLaDA2MoEModel: Module, LLMModel, KVCacheDimensionProvider, D
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+        let collisions = LLaDA2MoECheckpoint.detectCanonicalCollisions(in: weights.keys, config: configuration)
         let mapped = LLaDA2MoECheckpoint.sanitize(weights, config: configuration)
+        guard collisions.isEmpty else { return mapped }
         installQKNormsIfPresent(in: mapped)
         FlintModel.quantizeModulesMatchingPackedWeights(in: self, weights: mapped)
         invalidateCompiledTraces()
@@ -500,96 +516,5 @@ extension LLaDA2MoEModel {
             if !unmaskedAny { out[base + bestPos] = candidates[base + bestPos] }
         }
         return out
-    }
-}
-
-enum LLaDA2MoECheckpoint {
-    private static let quantParts = ["weight", "scales", "biases", "bias", "global_scale"]
-    private static let keyAliases: [(String, String)] = [
-        ("model.word_embeddings.", "model.embed_tokens."),
-        (".attention.", ".self_attn."),
-        (".self_attn.dense.", ".self_attn.o_proj."),
-        (".self_attn.query_layernorm.", ".self_attn.q_norm."),
-        (".self_attn.key_layernorm.", ".self_attn.k_norm."),
-        (".post_layernorm.", ".post_attention_layernorm."),
-        (".mlp.shared_expert.", ".mlp.shared_experts."),
-        (".mlp.gate.expert_bias", ".mlp.expert_bias"),
-        (".mlp.gate.e_score_correction_bias", ".mlp.expert_bias"),
-    ]
-
-    static func sanitize(_ weights: [String: MLXArray], config: LLaDA2MoEConfiguration) -> [String: MLXArray] {
-        var out: [String: MLXArray] = [:]
-        out.reserveCapacity(weights.count)
-        for (rawKey, value) in weights {
-            guard !shouldDrop(rawKey, config: config) else { continue }
-            var key = rawKey
-            for (from, to) in keyAliases where key.contains(from) {
-                key = key.replacingOccurrences(of: from, with: to)
-            }
-            out[key] = value
-        }
-        for idx in 0 ..< config.numHiddenLayers {
-            splitFusedQKV(&out, layerPrefix: "model.layers.\(idx).self_attn", config: config)
-            if config.isMoELayer(idx) {
-                stackLayerExperts(&out, mlpPrefix: "model.layers.\(idx).mlp", numExperts: config.numExperts)
-            }
-        }
-        return out
-    }
-
-    private static func shouldDrop(_ key: String, config: LLaDA2MoEConfiguration) -> Bool {
-        if config.tieWordEmbeddings && key.hasPrefix("lm_head.") { return true }
-        if key.contains("rotary_emb.inv_freq") { return true }
-        let parts = key.split(separator: ".", maxSplits: 3)
-        return parts.count >= 3 && parts[0] == "model" && parts[1] == "layers"
-            && (Int(parts[2]).map { $0 >= config.numHiddenLayers } ?? false)
-    }
-
-    private static func splitFusedQKV(_ out: inout [String: MLXArray], layerPrefix: String, config: LLaDA2MoEConfiguration) {
-        let qDim = config.numAttentionHeads * config.headDim
-        let kvDim = config.numKeyValueHeads * config.headDim
-        for part in quantParts {
-            guard let fused = out.removeValue(forKey: "\(layerPrefix).query_key_value.\(part)") else { continue }
-            if part == "global_scale" && fused.size == 1 {
-                out["\(layerPrefix).q_proj.\(part)"] = stopGradient(fused)
-                out["\(layerPrefix).k_proj.\(part)"] = stopGradient(fused)
-                out["\(layerPrefix).v_proj.\(part)"] = stopGradient(fused)
-                continue
-            }
-            guard fused.ndim >= 1, fused.dim(0) == qDim + 2 * kvDim else {
-                out["\(layerPrefix).query_key_value.\(part)"] = fused
-                continue
-            }
-            out["\(layerPrefix).q_proj.\(part)"] = fused[0 ..< qDim]
-            out["\(layerPrefix).k_proj.\(part)"] = fused[qDim ..< (qDim + kvDim)]
-            out["\(layerPrefix).v_proj.\(part)"] = fused[(qDim + kvDim)...]
-        }
-    }
-
-    private static func stackLayerExperts(_ out: inout [String: MLXArray], mlpPrefix: String, numExperts: Int) {
-        let (experts, sw) = ("\(mlpPrefix).experts", "\(mlpPrefix).switch_mlp")
-        for part in quantParts {
-            if let gateUp = out.removeValue(forKey: "\(experts).gate_up_proj.\(part)") {
-                let (g, u) = DeepseekV4Checkpoint.splitGateUp(gateUp, part: part)
-                out["\(sw).gate_proj.\(part)"] = g
-                out["\(sw).up_proj.\(part)"] = u
-            }
-            if let down = out.removeValue(forKey: "\(experts).down_proj.\(part)") {
-                out["\(sw).down_proj.\(part)"] = down
-            }
-        }
-        for proj in ["gate_proj", "up_proj", "down_proj"] {
-            for part in quantParts {
-                if let alreadyStacked = out.removeValue(forKey: "\(experts).\(proj).\(part)") {
-                    out["\(sw).\(proj).\(part)"] = alreadyStacked
-                    continue
-                }
-                guard numExperts > 0, out["\(experts).0.\(proj).\(part)"] != nil else { continue }
-                let keys = (0 ..< numExperts).map { "\(experts).\($0).\(proj).\(part)" }
-                if keys.allSatisfy({ out[$0] != nil }) {
-                    out["\(sw).\(proj).\(part)"] = MLX.stacked(keys.compactMap { out.removeValue(forKey: $0) })
-                }
-            }
-        }
     }
 }

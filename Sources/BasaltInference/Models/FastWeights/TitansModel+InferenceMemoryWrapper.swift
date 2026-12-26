@@ -122,6 +122,10 @@ extension TitansInferenceMemoryWrapper {
         }
     }
 
+    static func remapKeyForPreflight(_ raw: String) -> String {
+        remapKey(raw)
+    }
+
     private static func remapKey(_ raw: String) -> String {
         var key = stripBackbonePrefix(raw)
         if let remappedLayer = remapIndexedTopLevelKey(key) { key = remappedLayer }
@@ -170,14 +174,55 @@ extension TitansModel {
         sanitize(weights: TitansInferenceMemoryWrapper.remapWeights(weights))
     }
 
+    package var usesDeterministicBackboneOnlyWrapper: Bool {
+        model.layers.first?.deterministicBackboneOnly == true
+    }
+
+    package func validateWrapperMemoryCoverage(rawKeys: some Collection<String>) throws(BasaltError) {
+        guard isInferenceMemoryWrapper else { return }
+        let mappedKeys = Set(rawKeys.compactMap { rawKey -> String? in
+            guard !rawKey.contains("rotary_emb.inv_freq") else { return nil }
+            let remapped = TitansInferenceMemoryWrapper.remapKeyForPreflight(rawKey)
+            return TitansCheckpoint.canonicalKeyForPreflight(remapped, config: configuration)
+        })
+        let expected = expectedWrapperMemoryKeys()
+        let present = expected.intersection(mappedKeys)
+        if !present.isEmpty && present.count < expected.count {
+            let missing = expected.subtracting(present).sorted().prefix(4).joined(separator: ", ")
+            throw .modelConfigurationInvalid(
+                path: "titans_mac",
+                reason: "Partial Titans wrapper memory coverage (\(present.count)/\(expected.count)); missing: \(missing)"
+            )
+        }
+    }
+
     func sanitizeWrapperIfNeeded(_ weights: [String: MLXArray]) -> [String: MLXArray] {
         let remapped = isInferenceMemoryWrapper ? TitansInferenceMemoryWrapper.remapWeights(weights) : weights
         var mapped = TitansCheckpoint.sanitize(remapped, config: configuration)
         guard isInferenceMemoryWrapper else { return mapped }
-        for (key, value) in parameters().flattened() where mapped[key] == nil && Self.isWrapperMemoryParameter(key) {
-            mapped[key] = stopGradient(value)
+        let expected = expectedWrapperMemoryKeys()
+        let present = expected.intersection(mapped.keys)
+        if present.isEmpty {
+            setDeterministicBackboneOnlyWrapper(true)
+            for (key, value) in parameters().flattened() where expected.contains(key) {
+                mapped[key] = MLXArray.zeros(value.shape, dtype: value.dtype)
+            }
+            return mapped
         }
+        setDeterministicBackboneOnlyWrapper(false)
         return mapped
+    }
+
+    private func expectedWrapperMemoryKeys() -> Set<String> {
+        Set(parameters().flattened().map(\.0).filter(Self.isWrapperMemoryParameter))
+    }
+
+    private func setDeterministicBackboneOnlyWrapper(_ enabled: Bool) {
+        for layer in model.layers {
+            layer.deterministicBackboneOnly = enabled
+            layer.selfAttn.skipPersistentTokens = enabled
+        }
+        invalidateCompiledTraces()
     }
 
     private static func isWrapperMemoryParameter(_ key: String) -> Bool {

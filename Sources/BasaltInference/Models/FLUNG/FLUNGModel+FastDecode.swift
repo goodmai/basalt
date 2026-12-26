@@ -179,14 +179,25 @@ extension FLUNGModel {
     private static func dequantizedEmbeddingSlice(_ embedding: Embedding, range: Range<Int>) -> MLXArray {
         if let q = embedding as? QuantizedEmbedding {
             let spec = BaseConfiguration.Quantization(groupSize: q.groupSize, bits: q.bits, mode: q.mode)
-            let sliceGS: MLXArray? = q.globalScale.map { gs in
-                gs.ndim >= 1 && gs.dim(0) == q.weight.dim(0) ? gs[range] : gs
+            if let gs = q.globalScale, UniversalSourceReader.isPerLeadingSliceGlobalScale(gs, count: q.weight.dim(0)) {
+                let count = range.count
+                let deq = dequantized(
+                    q.weight[range],
+                    scales: q.scales[range],
+                    biases: q.biases.map { $0[range] },
+                    groupSize: q.groupSize,
+                    bits: q.bits,
+                    mode: q.mode,
+                    dtype: .float32
+                )
+                let factor = (gs[range].reshaped([count]).asType(.float32) / Float(448 * 6)).reshaped([count, 1])
+                return deq * factor
             }
             return UniversalSourceReader.dequantizeWithGlobalScale(
                 q.weight[range],
                 scales: q.scales[range],
                 biases: q.biases.map { $0[range] },
-                globalScale: sliceGS,
+                globalScale: q.globalScale,
                 quantization: spec,
                 dtype: .float32
             )
@@ -204,8 +215,7 @@ extension FLUNGModel {
         let scaled = filtered.asType(.float32) * rowScales
         if let q = embedTable as? QuantizedEmbedding {
             if q.globalScale != nil {
-                let dense = TokenRowSurgery.dequantizedRows(of: q)
-                return matmul(scaled, dense).asType(.float32)
+                return Self.chunkedGlobalScaleProjection(scaled: scaled, embedding: q)
             }
             let inputDType: DType = q.mode == .affine ? q.scales.dtype : .float32
             return MLX.quantizedMM(
@@ -222,6 +232,38 @@ extension FLUNGModel {
         let weight = embedTable.weight
         let weightDType: DType = weight.dtype == .bfloat16 ? .bfloat16 : .float32
         return matmul(scaled.asType(weightDType), weight.asType(weightDType)).asType(.float32)
+    }
+
+    private static func chunkedGlobalScaleProjection(
+        scaled: MLXArray,
+        embedding: QuantizedEmbedding
+    ) -> MLXArray {
+        let vocabSize = embedding.weight.dim(0)
+        guard vocabSize > 0 else {
+            return MLXArray.zeros(Array(scaled.shape.dropLast()) + [embedding.shape.1], dtype: .float32)
+        }
+        let chunkSize = 4096
+        var acc: MLXArray?
+        var start = 0
+        while start < vocabSize {
+            let end = Swift.min(vocabSize, start + chunkSize)
+            let part: MLXArray = autoreleasepool {
+                let rows = dequantizedEmbeddingSlice(embedding, range: start ..< end)
+                let slice = scaled[.ellipsis, start ..< end]
+                let partial = matmul(slice, rows).asType(.float32)
+                eval(partial)
+                return partial
+            }
+            if let existing = acc {
+                let summed = existing + part
+                eval(summed)
+                acc = summed
+            } else {
+                acc = part
+            }
+            start = end
+        }
+        return acc ?? MLXArray.zeros(Array(scaled.shape.dropLast()) + [embedding.shape.1], dtype: .float32)
     }
 
     func predictBlockFlow(

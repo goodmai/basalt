@@ -281,8 +281,7 @@ extension NemotronLightningModel {
         let runner = compiledDecode.runner(
             for: req.index,
             segment: req.segment,
-            capturedLocalOffsets: req.capture.internalOffsets,
-            tapStyle: req.tapStyle
+            capturedLocalOffsets: req.capture.internalOffsets
         )
         var args: [MLXArray] = [hidden]
         var mambas: [MambaCache] = []

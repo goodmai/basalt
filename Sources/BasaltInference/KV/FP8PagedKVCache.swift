@@ -81,7 +81,14 @@ extension FP8PagedKVMetaKernels {
 
 package final class FP8PagedKVCache: KVCacheAttentionProtocol {
     package static let defaultBlockSize = 16
+    package static let maxBlockSize = 256
     package static let initialPoolBlocks = 8
+
+    private struct FlushRollback {
+        let prefixLens: [Int]
+        let tailK: MLXArray
+        let tailV: MLXArray
+    }
 
     package let format: FP8KVFormat
     package let blockSize: Int
@@ -93,6 +100,7 @@ package final class FP8PagedKVCache: KVCacheAttentionProtocol {
     private var vScalePool: MLXArray?
     private var tailKeys: MLXArray?
     private var tailValues: MLXArray?
+    private var lastFlushRollback: FlushRollback?
     private var sharesPool = false
     private var nextBlockID = 0
     private(set) var poolCapacity = 0
@@ -114,11 +122,12 @@ package final class FP8PagedKVCache: KVCacheAttentionProtocol {
     private(set) var materializedForCaller = false
 
     private var flushThreshold: Int { blockSize >= 16 ? blockSize * 2 : blockSize }
+    private var retainTailFloor: Int { blockSize >= 16 ? blockSize : 0 }
     private var tailLength: Int { tailKeys?.dim(2) ?? 0 }
 
     package init(format: FP8KVFormat = .e4m3fn, blockSize: Int = defaultBlockSize) {
         self.format = format
-        self.blockSize = max(1, blockSize)
+        self.blockSize = min(Self.maxBlockSize, max(1, blockSize))
     }
 
     package var offset: Int {
@@ -206,8 +215,13 @@ package final class FP8PagedKVCache: KVCacheAttentionProtocol {
             return trimmed
         }
         guard !seqLens.isEmpty else { return 0 }
-        let trimmed = min(offset, max(0, n))
+        let curOffset = offset
+        let trimmed = min(curOffset, max(0, n))
         guard trimmed > 0 else { return 0 }
+        let targetLen = curOffset - trimmed
+        if restoreFlushRollbackIfApplicable(targetLen: targetLen) {
+            return trimmed
+        }
         let tailLen = tailLength
         if trimmed <= tailLen {
             let keep = tailLen - trimmed
@@ -217,16 +231,10 @@ package final class FP8PagedKVCache: KVCacheAttentionProtocol {
         }
         tailKeys = nil
         tailValues = nil
+        lastFlushRollback = nil
         let poolTrim = trimmed - tailLen
-        for b in 0 ..< seqLens.count {
-            seqLens[b] = max(0, seqLens[b] - poolTrim)
-            let needed = (seqLens[b] + blockSize - 1) / blockSize
-            while sequenceBlockIDs[b].count > needed {
-                freeBlocks.append(sequenceBlockIDs[b].removeLast())
-                cachedBlockTables = nil
-            }
-        }
-        cachedSeqLensArray = nil
+        let nextLens = seqLens.map { max(0, $0 - poolTrim) }
+        rollbackPool(to: nextLens)
         return trimmed
     }
 
@@ -240,6 +248,7 @@ package final class FP8PagedKVCache: KVCacheAttentionProtocol {
         copy.vScalePool = vScalePool
         copy.tailKeys = tailKeys
         copy.tailValues = tailValues
+        copy.lastFlushRollback = lastFlushRollback
         copy.nextBlockID = nextBlockID
         copy.poolCapacity = poolCapacity
         copy.poolReallocationCount = poolReallocationCount
@@ -284,6 +293,9 @@ extension FP8PagedKVCache {
             sequenceBlockIDs = Array(repeating: [], count: keys.dim(0))
             cachedSeqLensArray = nil
         }
+        let priorTailK = tailKeys
+        let priorTailV = tailValues
+        let priorPrefixLens = seqLens
         if let tk = tailKeys, let tv = tailValues {
             tailKeys = concatenated([tk, keys], axis: 2)
             tailValues = concatenated([tv, values], axis: 2)
@@ -293,8 +305,15 @@ extension FP8PagedKVCache {
         }
         let curTail = tailLength
         if curTail >= flushThreshold {
-            let flushCount = (curTail / blockSize) * blockSize
-            if flushCount > 0 { flushTailPrefix(count: flushCount, totalTail: curTail) }
+            let flushCount = ((curTail - retainTailFloor) / blockSize) * blockSize
+            if flushCount > 0 {
+                if let pk = priorTailK, let pv = priorTailV {
+                    lastFlushRollback = FlushRollback(prefixLens: priorPrefixLens, tailK: pk, tailV: pv)
+                } else {
+                    lastFlushRollback = nil
+                }
+                flushTailPrefix(count: flushCount, totalTail: curTail)
+            }
         }
         return true
     }
@@ -376,6 +395,7 @@ extension FP8PagedKVCache {
         vScalePool = nil
         tailKeys = nil
         tailValues = nil
+        lastFlushRollback = nil
         nextBlockID = 0
         sharesPool = false
         poolCapacity = 0
@@ -413,6 +433,7 @@ extension FP8PagedKVCache {
         vScalePool = nil
         tailKeys = nil
         tailValues = nil
+        lastFlushRollback = nil
         freeBlocks = []
         sequenceBlockIDs = []
         cachedBlockTables = nil
@@ -459,6 +480,34 @@ extension FP8PagedKVCache {
 }
 
 extension FP8PagedKVCache {
+    private func rollbackPool(to targetLens: [Int]) {
+        for b in 0 ..< min(seqLens.count, targetLens.count) {
+            seqLens[b] = targetLens[b]
+            let needed = (seqLens[b] + blockSize - 1) / blockSize
+            while sequenceBlockIDs[b].count > needed {
+                freeBlocks.append(sequenceBlockIDs[b].removeLast())
+                cachedBlockTables = nil
+            }
+        }
+        cachedSeqLensArray = nil
+    }
+
+    private func restoreFlushRollbackIfApplicable(targetLen: Int) -> Bool {
+        guard let rb = lastFlushRollback,
+              rb.prefixLens.count == seqLens.count,
+              let rbPrefix = rb.prefixLens.max(),
+              rb.prefixLens.allSatisfy({ $0 == rbPrefix }),
+              targetLen >= rbPrefix,
+              targetLen <= rbPrefix + rb.tailK.dim(2)
+        else { return false }
+        rollbackPool(to: rb.prefixLens)
+        let keepTail = targetLen - rbPrefix
+        tailKeys = keepTail == 0 ? nil : contiguous(rb.tailK[0..., 0..., 0 ..< keepTail, 0...])
+        tailValues = keepTail == 0 ? nil : contiguous(rb.tailV[0..., 0..., 0 ..< keepTail, 0...])
+        lastFlushRollback = nil
+        return true
+    }
+
     private func writeSequence(
         batchIndex b: Int,
         incomingLen: Int,

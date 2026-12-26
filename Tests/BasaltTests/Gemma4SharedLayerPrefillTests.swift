@@ -234,3 +234,37 @@ struct Gemma4ZeroSharedLastRowPrefillTests {
         #expect(lookupTokens == stock)
     }
 }
+
+extension Gemma4ZeroSharedLastRowPrefillTests {
+    private enum ScopedProbeError: Error { case intentional }
+
+    @Test("Gemma4LastRowPrefillHead leaves original training and trainable parameter state unchanged on both success and throw")
+    func scopedHeadPreservesOriginalTrainingAndFreezeState() throws {
+        let cases: [(String, any LanguageModel, String)] = [
+            ("tied", try Self.makeZeroSharedUnified(seed: 2821, quantize4Bit: false, tieWordEmbeddings: true), "language_model.model.embed_tokens"),
+            ("untied", try Self.makeZeroSharedUnified(seed: 2822, quantize4Bit: false, tieWordEmbeddings: false), "language_model.lm_head"),
+        ]
+        let prefill = GenerateParameters(temperature: 0).lastRowPrefill.prefill
+        for (label, model, headPath) in cases {
+            let root = model as Module
+            let head = try #require(root.namedModules().first { $0.0 == headPath }?.1)
+            head.unfreeze(recursive: true)
+            head.train(true)
+            let beforeTrainable = Set(head.trainableParameters().flattened().map(\.0))
+            #expect(head.training && !beforeTrainable.isEmpty, "\(label) setup")
+            let cacheCount = try model.newCache(parameters: nil).count
+
+            _ = Gemma4LastRowPrefillHead.withScopedHead(model: model, cacheCount: cacheCount, prefill: prefill, probe: nil) { 1 }
+            #expect(head.training, "\(label) training mutated on success")
+            #expect(Set(head.trainableParameters().flattened().map(\.0)) == beforeTrainable, "\(label) frozen on success")
+
+            #expect(throws: ScopedProbeError.self) {
+                try Gemma4LastRowPrefillHead.withScopedHead(model: model, cacheCount: cacheCount, prefill: prefill, probe: nil) {
+                    throw ScopedProbeError.intentional
+                }
+            }
+            #expect(head.training, "\(label) training mutated on throw")
+            #expect(Set(head.trainableParameters().flattened().map(\.0)) == beforeTrainable, "\(label) frozen on throw")
+        }
+    }
+}

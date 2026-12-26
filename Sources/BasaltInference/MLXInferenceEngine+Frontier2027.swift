@@ -27,7 +27,7 @@ extension MLXInferenceEngine {
         at directory: URL,
         configJSON: [String: Any]
     ) -> String? {
-        if HNetDetectionCore.detectDirectory(at: directory) || HNetDetectionCore.isHNetConfig(jsonObject: configJSON) {
+        if HNetDetectionCore.isHNetConfig(jsonObject: configJSON) {
             return "hnet"
         }
         if MatFormerDetectionCore.detectMatFormerConfig(jsonObject: configJSON) {
@@ -44,7 +44,14 @@ extension MLXInferenceEngine {
         if modelType == GatedDeltaNetStandaloneModel.modelType || architectures.contains("gateddeltanetforcausallm") {
             return GatedDeltaNetStandaloneModel.modelType
         }
+        if modelType.isEmpty && architectures.isEmpty && HNetDetectionCore.detectDirectory(at: directory) {
+            return "hnet"
+        }
         return nil
+    }
+
+    public static func detectRawHNetConversionDirectory(at directory: URL) -> Bool {
+        ModelCache.config(at: directory) == nil && HNetDetectionCore.detectDirectory(at: directory)
     }
 
     static func loadFrontier2027OverrideContainer(
@@ -66,9 +73,10 @@ extension MLXInferenceEngine {
             return nil
         }
         await registerAliases()
-        let model = try await createFrontier2027OverrideModel(detectedType: detectedType, rawConfig: rawConfig)
-        try InjectedBiasLoader.installIfPresent(in: directory, model: model)
         let headerSummary = BaseConfiguration.PerLayerQuantization.safetensorsHeaderSummary(in: directory)
+        let model = try await createFrontier2027OverrideModel(detectedType: detectedType, rawConfig: rawConfig)
+        try preflightFrontier2027Checkpoint(model: model, allKeys: headerSummary.allKeys)
+        try InjectedBiasLoader.installIfPresent(in: directory, model: model)
         if let perLayer = base.perLayerQuantization {
             try perLayer.installUntouchedQuantized(
                 in: model,
@@ -89,6 +97,24 @@ extension MLXInferenceEngine {
             quantizationForSanitized: base.perLayerQuantization
         )
         return try await request.finalize(model: model, family: llmFamily, tokenizerLoader: tokenizerLoader)
+    }
+
+    private static func preflightFrontier2027Checkpoint(
+        model: any LanguageModel,
+        allKeys: [String]
+    ) throws(BasaltError) {
+        if let titans = model as? TitansModel {
+            try titans.validateWrapperMemoryCoverage(rawKeys: allKeys)
+        }
+        if let matformer = model as? MatFormerModel {
+            try MatFormerModel.validateNoAliasCollisions(
+                in: allKeys,
+                tieWordEmbeddings: matformer.configuration.tieWordEmbeddings
+            )
+        }
+        if let llada = model as? LLaDA2MoEModel {
+            try LLaDA2MoECheckpoint.validateNoAliasCollisions(in: allKeys, config: llada.configuration)
+        }
     }
 
     private static func createFrontier2027OverrideModel(

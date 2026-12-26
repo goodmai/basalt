@@ -102,7 +102,6 @@ struct NemotronCompiledDecodePlan {
 struct NemotronSegmentRunnerKey: Hashable, Sendable {
     let segmentIndex: Int
     let capturedLocalOffsets: [Int]
-    let tapStyle: DFlashTapStyle?
 }
 
 struct NemotronCompiledStepOutput {
@@ -146,14 +145,11 @@ package final class NemotronCompiledDecodeCache: CompiledTraceInvalidating {
     func runner(
         for index: Int,
         segment: NemotronCompiledSegment,
-        capturedLocalOffsets: [Int] = [],
-        tapStyle: DFlashTapStyle? = nil
+        capturedLocalOffsets: [Int] = []
     ) -> ([MLXArray]) -> [MLXArray] {
-        let normalizedTapStyle = capturedLocalOffsets.isEmpty ? nil : tapStyle
         let key = NemotronSegmentRunnerKey(
             segmentIndex: index,
-            capturedLocalOffsets: capturedLocalOffsets,
-            tapStyle: normalizedTapStyle
+            capturedLocalOffsets: capturedLocalOffsets
         )
         if let existing = segmentRunners[key] {
             return existing

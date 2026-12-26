@@ -342,3 +342,31 @@ extension NemotronCompiledHiddenCapture1692Tests {
         #expect(shortCache.allSatisfy { $0.offset == 0 })
     }
 }
+
+extension NemotronCompiledHiddenCapture1692Tests {
+    @Test("Switching tapStyle between output and blockInput reuses compiled segment runners with exact parity")
+    func switchingTapStyleReusesCompiledRunner() throws {
+        guard Device.defaultDevice() == .gpu else { return }
+        let (compiled, eager) = try Self.makeCompiledAndEagerPair(seed: 169299, pattern: "M-E*ME")
+        compiled.dflashTargetLayerIds = [1, 4]
+        eager.dflashTargetLayerIds = [1, 4]
+        var emitState = LMOutput.State()
+        emitState[mtpEmitFlagKey] = true
+
+        compiled.dflashTapStyle = .output
+        eager.dflashTapStyle = .output
+        let tok = MLXArray([Int32(9)]).reshaped(1, 1)
+        let outC1 = compiled(LMInput.Text(tokens: tok), cache: try compiled.newCache(parameters: nil), state: emitState)
+        let outE1 = eager(LMInput.Text(tokens: tok), cache: try eager.newCache(parameters: nil), state: emitState)
+        try Self.expectOutputParity(compiled: outC1, eager: outE1)
+        let runnersAfterOutput = compiled.compiledDecode.cachedRunnerCount
+        #expect(runnersAfterOutput > 0)
+
+        compiled.dflashTapStyle = .blockInput
+        eager.dflashTapStyle = .blockInput
+        let outC2 = compiled(LMInput.Text(tokens: tok), cache: try compiled.newCache(parameters: nil), state: emitState)
+        let outE2 = eager(LMInput.Text(tokens: tok), cache: try eager.newCache(parameters: nil), state: emitState)
+        try Self.expectOutputParity(compiled: outC2, eager: outE2)
+        #expect(compiled.compiledDecode.cachedRunnerCount == runnersAfterOutput)
+    }
+}

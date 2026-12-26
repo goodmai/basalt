@@ -96,13 +96,15 @@ private enum FLUNGTopPMetal {
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         float local_sum = 0.0f;
+        uint local_eligible = 0u;
         float top_v[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
-        uint top_i[4] = {0, 0, 0, 0};
+        uint top_i[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
         float evicted_max = -INFINITY;
         for (int64_t i = tid; i < V; i += 256) {
           float v = float(row_ptr[i]);
           float scaled = (v - g_max) * inv_temp;
           if (scaled > -80.0f) {
+            local_eligible += 1u;
             local_sum += exp2(scaled * kLog2E);
             if (v > top_v[3]) {
               evicted_max = max(evicted_max, top_v[3]);
@@ -118,17 +120,22 @@ private enum FLUNGTopPMetal {
         }
         float sg_sum = simd_sum(local_sum);
         float sg_evicted = simd_max(evicted_max);
+        uint sg_eligible = simd_sum(local_eligible);
         threadgroup float sh_evicted[8];
+        threadgroup uint sh_eligible[8];
         if (lane == 0) {
           sh_max[sg] = sg_sum;
           sh_evicted[sg] = sg_evicted;
+          sh_eligible[sg] = sg_eligible;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float total_exp = 0.0f;
         float g_evicted = -INFINITY;
+        uint g_eligible = 0u;
         for (int s = 0; s < 8; ++s) {
           total_exp += sh_max[s];
           g_evicted = max(g_evicted, sh_evicted[s]);
+          g_eligible += sh_eligible[s];
         }
         float inv_total = total_exp > 0.0f ? metal::precise::divide(1.0f, total_exp) : 0.0f;
         if (tid == 0) { top1_prob[row] = inv_total; }
@@ -153,8 +160,9 @@ private enum FLUNGTopPMetal {
         bool reached_top_p = false;
         bool exhausted = false;
         for (int slot = 0; slot < K; ++slot) {
-          float bv = ptr < 4 ? top_v[ptr] : -INFINITY;
-          uint bi = ptr < 4 ? top_i[ptr] : 0xFFFFFFFFu;
+          bool has_cand = (ptr < 4 && top_i[ptr] != 0xFFFFFFFFu);
+          float bv = has_cand ? top_v[ptr] : -INFINITY;
+          uint bi = has_cand ? top_i[ptr] : 0xFFFFFFFFu;
           float sm = simd_max(bv);
           uint si = simd_min(bv == sm ? bi : 0xFFFFFFFFu);
           if (lane == 0) { cand_v[sg] = sm; cand_i[sg] = si; }
@@ -166,7 +174,7 @@ private enum FLUNGTopPMetal {
               bm = cand_v[s]; wi = cand_i[s];
             }
           }
-          if (ptr < 4 && top_i[ptr] == wi) { ptr += 1; }
+          if (has_cand && top_i[ptr] == wi) { ptr += 1; }
           if (tid == 0) {
             if (wi == 0xFFFFFFFFu) {
               exhausted = true;
@@ -189,7 +197,7 @@ private enum FLUNGTopPMetal {
           if (done_flag != 0u) { break; }
         }
         if (tid == 0) {
-          bool all_fit = exhausted && (g_evicted == -INFINITY);
+          bool all_fit = (exhausted || g_eligible <= uint(K)) && (g_evicted == -INFINITY);
           bool covered = (top_p >= 1.0f)
               ? all_fit
               : (all_fit || (reached_top_p && done_flag != 0u && (g_evicted == -INFINITY || cutoff_val > g_evicted)));

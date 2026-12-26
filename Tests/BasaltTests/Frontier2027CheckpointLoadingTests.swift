@@ -262,7 +262,8 @@ struct Frontier2027CheckpointLoadingTests {
 
         try Data([0x50, 0x4B, 0x03, 0x04]).write(to: hnetDir.appending(component: "hnet_2stage_L.pt"))
         let hnetLayout = MLXInferenceEngine.resolveCheckpointLayout(at: hnetDir)
-        #expect(hnetLayout.hasConfig && hnetLayout.modelType == "hnet")
+        #expect(!hnetLayout.hasConfig && hnetLayout.modelType == nil)
+        #expect(MLXInferenceEngine.detectRawHNetConversionDirectory(at: hnetDir))
     }
 
     @Test("loadFrontier2027OverrideContainer loads Titans-MAC InferenceMemoryWrapper backbone checkpoints onto TitansModel")
