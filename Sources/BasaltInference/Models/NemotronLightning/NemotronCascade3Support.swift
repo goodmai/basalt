@@ -385,7 +385,6 @@ extension NemotronLightningModel {
     ) -> LMOutput {
         let batch = ids.dim(0)
         let seqLen = ids.dim(1)
-        let innerCache = Self.backingCache(for: cache)
         let activeAux = emitHidden ? auxConfig : nil
         backing.recorder.shouldRecord = emitHidden && activeAux == nil
         backing.recorder.lastOutput = nil
@@ -399,7 +398,7 @@ extension NemotronLightningModel {
         var perLayer: [Int: [MLXArray]] = [:]
         for pos in 0 ..< seqLen {
             let stepTokens = ids[0..., pos ..< (pos + 1)]
-            let step = runRewindStep(stepTokens: stepTokens, cache: innerCache, auxConfig: activeAux)
+            let step = runRewindStep(stepTokens: stepTokens, cache: cache, auxConfig: activeAux, emitHidden: emitHidden)
             Self.recordArmedMambaStep(in: cache)
             logitSteps.append(step.logits)
             if let hidden = step.hidden { hiddenSteps.append(hidden) }
@@ -429,19 +428,28 @@ extension NemotronLightningModel {
 
     private func runRewindStep(
         stepTokens: MLXArray,
-        cache: [any KVCache]?,
-        auxConfig: AuxCaptureConfig?
+        cache: [any KVCache],
+        auxConfig: AuxCaptureConfig?,
+        emitHidden: Bool
     ) -> (logits: MLXArray, hidden: MLXArray?, captured: [Int: MLXArray]) {
+        if !emitHidden, auxConfig == nil, !training, currentBasaltForwardProbe == nil,
+           !(configuration.nGroup > 1 && configuration.topkGroup < configuration.nGroup),
+           stepTokens.dim(0) == 1,
+           let compiled = forwardCompiledSingleToken(ids: stepTokens, cache: cache)
+        {
+            return (compiled, nil, [:])
+        }
+        let innerCache = Self.backingCache(for: cache)
         backing.recorder.lastOutput = nil
         guard let auxConfig else {
-            return (backing.model(stepTokens, cache: cache), backing.recorder.lastOutput, [:])
+            return (backing.model(stepTokens, cache: innerCache), backing.recorder.lastOutput, [:])
         }
         let stepProbe = DFlash2AuxHiddenProbe(
             targetLayerIds: auxConfig.targetLayerIds,
             targetHiddenSize: auxConfig.targetHiddenSize,
             tapStyle: auxConfig.tapStyle
         )
-        let stepLogits = withBasaltForwardProbe(stepProbe) { backing.model(stepTokens, cache: cache) }
+        let stepLogits = withBasaltForwardProbe(stepProbe) { backing.model(stepTokens, cache: innerCache) }
         return (stepLogits, nil, stepProbe.capturedByLayer)
     }
 

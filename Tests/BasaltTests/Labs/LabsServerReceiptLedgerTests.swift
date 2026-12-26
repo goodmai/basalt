@@ -217,13 +217,11 @@ extension LabsServerReceiptLedgerTests {
             _ = try await badEvaluatorHost.runLocalArena(request: req, principalID: "principal-a")
         }
 
-        let foreignBoard = try await host.runLocalArena(request: req, principalID: "principal-b")
-        let foreignReq = LabsStepRecordRequest(campaignID: .loraDoraBTX, stepID: "ldb-btx-arena", receiptKind: .arenaRun, receiptID: foreignBoard.runID)
         await #expect(throws: LabsCampaignError.receiptRejected(.mismatched)) {
-            _ = try await host.verifyTerminalReceipt(request: foreignReq, principalID: "principal-a", modelID: modelID)
+            _ = try await host.runLocalArena(request: req, principalID: "principal-b")
         }
         await #expect(throws: LabsCampaignError.receiptRejected(.mismatched)) {
-            _ = try await host.verifyTerminalReceipt(request: foreignReq, principalID: "principal-b", modelID: modelID)
+            _ = try await host.verifyTerminalReceipt(request: stepReq, principalID: "principal-b", modelID: modelID)
         }
 
         let gate = ReceiptTestGate()

@@ -52,7 +52,7 @@ extension PromptLookupTokenIterator {
     }
 
     func shouldKeepInFlight(for draft: [Int]) -> Bool {
-        draft.count < 2
+        draft.count < Swift.min(2, lookupOptions.maxDraftTokens ?? 2)
     }
 
     mutating func step(_ token: MLXArray) -> DecodedStep {
