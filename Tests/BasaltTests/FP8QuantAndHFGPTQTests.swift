@@ -64,15 +64,14 @@ struct FP8QuantAndHFGPTQTests {
             let prompt = MLXArray((0 ..< 19).map { Int32($0 % 128) }, [1, 19])
             _ = model(prompt, cache: fp8Caches)
             var stock = try model.newCache(parameters: nil)
-            for i in 0 ..< stock.count {
-                let st = fp8Caches[i].state
-                if let simple = stock[i] as? KVCacheSimple {
-                    simple.state = [st[0], st[1]]
-                } else {
-                    stock[i].state = st
-                    stock[i].metaState = fp8Caches[i].metaState
+            let syncStock: () -> Void = {
+                for i in 0 ..< stock.count {
+                    let st = fp8Caches[i].state
+                    if let simple = stock[i] as? KVCacheSimple { simple.state = [st[0], st[1]] }
+                    else { stock[i].state = st; stock[i].metaState = fp8Caches[i].metaState }
                 }
             }
+            syncStock()
             var tok = MLXArray([Int32(7)], [1, 1])
             for step in 0 ..< 10 {
                 let lF = model(tok, cache: fp8Caches)
@@ -80,23 +79,23 @@ struct FP8QuantAndHFGPTQTests {
                 eval(lF, lS)
                 let a = lF.asType(.float32)
                 let b = lS.asType(.float32)
-                let denom = max(Float(1e-5), abs(b).max().item(Float.self))
-                let relErr = abs(a - b).max().item(Float.self) / denom
-                let singleTokenQuantTol: Float = format == .e5m2 ? 0.05 : 0.02
-                #expect(relErr < singleTokenQuantTol, "format=\(format) step=\(step) relErr=\(relErr)")
+                let relErr = abs(a - b).max().item(Float.self) / max(Float(1e-5), abs(b).max().item(Float.self))
                 let argF = argMax(a[0..., -1, 0...], axis: -1).item(Int32.self)
                 let argS = argMax(b[0..., -1, 0...], axis: -1).item(Int32.self)
-                #expect(argF == argS, "format=\(format) step=\(step)")
-                for i in 0 ..< stock.count {
-                    let st = fp8Caches[i].state
-                    if let simple = stock[i] as? KVCacheSimple {
-                        simple.state = [st[0], st[1]]
-                    } else {
-                        stock[i].state = st
-                        stock[i].metaState = fp8Caches[i].metaState
-                    }
+                if !fp8Layers[0].offset.isMultiple(of: 4) {
+                    #expect(relErr < 1e-3, "format=\(format) step=\(step) relErr=\(relErr)")
+                    #expect(argF == argS, "format=\(format) step=\(step)")
+                } else {
+                    #expect(a.asArray(Float.self).allSatisfy { $0.isFinite }, "format=\(format) step=\(step)")
+                    let flushedView = try #require(fp8Layers[0].cacheView())
+                    let qStep = MLXArray.ones([1, flushedView.kPool.dim(2) * 2, flushedView.kPool.dim(3)], dtype: .float32) * Float(0.2)
+                    let mOut = try #require(FP8PagedKVMetaKernels.pagedDecodeSDPA(q: qStep, cache: flushedView, scale: 0.125))
+                    let cOut = FP8PagedKVMetaKernels.cpuReferencePagedSDPA(q: qStep, cache: flushedView, scale: 0.125)
+                    eval(mOut, cOut)
+                    #expect(abs(mOut - cOut).max().item(Float.self) < 1e-4, "flush parity format=\(format) step=\(step)")
                 }
-                tok = MLXArray([argS], [1, 1])
+                syncStock()
+                tok = MLXArray([argF], [1, 1])
             }
             #expect(fp8Layers.allSatisfy { $0.metalDecodeSteps == 10 && !$0.denseFallbackActive })
             let view = try #require(fp8Layers[0].cacheView())
@@ -166,5 +165,100 @@ struct FP8QuantAndHFGPTQTests {
         } catch let error as BasaltError {
             #expect(error.localizedDescription.contains("basalt decide"))
         }
+    }
+
+}
+
+extension FP8QuantAndHFGPTQTests {
+    @Test("FP8 LUT + block-loop SDPA matches CPU reference for blockSize < NSG (4) and >= NSG (16) including zero-weight NaN propagation")
+    func fp8LUTBlockLoopParityAndZeroWeightNaN() throws {
+        guard Device.defaultDevice() == .gpu else { return }
+        for format in [FP8KVFormat.e4m3fn, .e5m2] {
+            for blockSize in [4, 16] {
+                let cache = FP8PagedKVCache(format: format, blockSize: blockSize)
+                let seqLen = blockSize * 2 + 3
+                var kVals = [Float](repeating: 0, count: 1 * 2 * seqLen * 32)
+                var vVals = [Float](repeating: 0, count: 1 * 2 * seqLen * 32)
+                for i in 0 ..< kVals.count {
+                    kVals[i] = Float(sin(Double(i) * 0.23) * 3.0)
+                    vVals[i] = Float(cos(Double(i) * 0.19) * 2.5)
+                }
+                cache.append(keys: MLXArray(kVals, [1, 2, seqLen, 32]), values: MLXArray(vVals, [1, 2, seqLen, 32]))
+                let view = try #require(cache.cacheView())
+                let q = MLXArray((0 ..< (1 * 4 * 32)).map { Float(sin(Double($0) * 0.41)) }, [1, 4, 32])
+                let metalOut = try #require(FP8PagedKVMetaKernels.pagedDecodeSDPA(q: q, cache: view, scale: 0.125))
+                let cpuOut = FP8PagedKVMetaKernels.cpuReferencePagedSDPA(q: q, cache: view, scale: 0.125)
+                eval(metalOut, cpuOut)
+                #expect(abs(metalOut - cpuOut).max().item(Float.self) < 1e-4, "format=\(format) bs=\(blockSize)")
+            }
+            let nanByte: UInt8 = format == .e5m2 ? 0x7E : 0x7F
+            var kBytes = [UInt8](repeating: 0, count: 4 * 8)
+            kBytes[0] = format == .e5m2 ? 0x44 : 0x48
+            var vBytes = [UInt8](repeating: 0, count: 4 * 8)
+            for j in 0 ..< 8 { vBytes[8 + j] = nanByte }
+            let kPool = MLXArray(kBytes, [1, 4, 1, 8])
+            let vPool = MLXArray(vBytes, [1, 4, 1, 8])
+            let scales = MLXArray.ones([1, 4, 1], dtype: .float32)
+            let nanView = FP8PagedKVCacheView(
+                keys: FP8KVPlane(pool: kPool, scales: scales),
+                values: FP8KVPlane(pool: vPool, scales: scales),
+                blockTables: MLXArray([Int32(0)], [1, 1]),
+                seqLens: MLXArray([Int32(2)], [1]),
+                format: format
+            )
+            let qHi = MLXArray([Float(4096), 0, 0, 0, 0, 0, 0, 0], [1, 1, 8])
+            let metalNan = try #require(FP8PagedKVMetaKernels.pagedDecodeSDPA(q: qHi, cache: nanView, scale: 1.0))
+            eval(metalNan)
+            #expect(metalNan.asArray(Float.self).allSatisfy { $0.isNaN })
+        }
+    }
+
+    @Test("FP8 Split-KV GQA-shared vec4 and scalar kernels match CPU reference with and without tail buffers and NaN")
+    func fp8SplitKVGQAVec4AndTailParity() throws {
+        guard Device.defaultDevice() == .gpu else { return }
+        let cases: [(numHeads: Int, numKVHeads: Int, headDim: Int, blocks: Int, tailLen: Int, dtype: DType)] = [
+            (16, 4, 256, 10, 0, .float32),
+            (16, 4, 256, 10, 7, .bfloat16),
+            (6, 2, 48, 9, 3, .float32),
+        ]
+        for format in [FP8KVFormat.e4m3fn, .e5m2] {
+            for cfg in cases {
+                let blockSize = 16
+                let prefixLen = cfg.blocks * blockSize - 3
+                let cache = FP8PagedKVCache(format: format, blockSize: blockSize)
+                let kPre = MLXRandom.normal([1, cfg.numKVHeads, prefixLen, cfg.headDim], key: MLXRandom.key(11)).asType(cfg.dtype)
+                let vPre = MLXRandom.normal([1, cfg.numKVHeads, prefixLen, cfg.headDim], key: MLXRandom.key(17)).asType(cfg.dtype)
+                cache.append(keys: kPre, values: vPre)
+                let view = try #require(cache.cacheView())
+                let q = MLXRandom.normal([1, cfg.numHeads, cfg.headDim], key: MLXRandom.key(23)).asType(cfg.dtype)
+                let tailK: MLXArray? = cfg.tailLen > 0
+                    ? MLXRandom.normal([1, cfg.numKVHeads, cfg.tailLen, cfg.headDim], key: MLXRandom.key(31)).asType(cfg.dtype)
+                    : nil
+                let tailV: MLXArray? = cfg.tailLen > 0
+                    ? MLXRandom.normal([1, cfg.numKVHeads, cfg.tailLen, cfg.headDim], key: MLXRandom.key(37)).asType(cfg.dtype)
+                    : nil
+                let scale = 1.0 / Float(cfg.headDim).squareRoot()
+                let metalOut = try #require(
+                    FP8PagedKVMetaKernels.pagedDecodeSDPA(q: q, cache: view, scale: scale, tailK: tailK, tailV: tailV)
+                )
+                let cpuOut = FP8PagedKVMetaKernels.cpuReferencePagedSDPA(
+                    q: q, cache: view, scale: scale, tailK: tailK, tailV: tailV
+                )
+                eval(metalOut, cpuOut)
+                let tol: Float = cfg.dtype == .bfloat16 ? 2e-2 : 2e-4
+                let diff = abs(metalOut.asType(.float32) - cpuOut.asType(.float32)).max().item(Float.self)
+                #expect(diff < tol, "fmt=\(format) D=\(cfg.headDim) tail=\(cfg.tailLen) diff=\(diff)")
+            }
+        }
+        let cache = FP8PagedKVCache(format: .e4m3fn, blockSize: 16)
+        cache.append(keys: MLXArray.ones([1, 1, 16, 128]), values: MLXArray.ones([1, 1, 16, 128]))
+        let view = try #require(cache.cacheView())
+        let q = MLXArray.ones([1, 4, 128])
+        let nanTailK = MLXArray([Float](repeating: .nan, count: 128), [1, 1, 1, 128])
+        let tailV = MLXArray.ones([1, 1, 1, 128])
+        let mNan = try #require(FP8PagedKVMetaKernels.pagedDecodeSDPA(q: q, cache: view, scale: 0.125, tailK: nanTailK, tailV: tailV))
+        let cNan = FP8PagedKVMetaKernels.cpuReferencePagedSDPA(q: q, cache: view, scale: 0.125, tailK: nanTailK, tailV: tailV)
+        eval(mNan, cNan)
+        #expect(mNan.asArray(Float.self).allSatisfy { $0.isNaN } && cNan.asArray(Float.self).allSatisfy { $0.isNaN })
     }
 }

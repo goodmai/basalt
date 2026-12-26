@@ -177,15 +177,24 @@ package enum FP8PagedKVMetaKernels {
     package static func pagedDecodeSDPA(
         q: MLXArray,
         cache: FP8PagedKVCacheView,
-        scale: Float
+        scale: Float,
+        tailK: MLXArray? = nil,
+        tailV: MLXArray? = nil
     ) -> MLXArray? {
-        guard hasValidInputs(q: q, cache: cache), scale.isFinite else {
+        guard hasValidInputs(q: q, cache: cache),
+              scale.isFinite,
+              FP8PagedSplitKVKernels.hasValidTail(q: q, cache: cache, tailK: tailK, tailV: tailV) else {
             return nil
         }
         if Device.defaultDevice() == .gpu {
+            if tailK != nil || tailV != nil || cache.blockTables.dim(1) >= 8 {
+                return FP8PagedSplitKVKernels.pagedDecodeSDPA(
+                    q: q, cache: cache, scale: scale, tailK: tailK, tailV: tailV
+                )
+            }
             return launchKernel(q: q, cache: cache, scale: scale)
         }
-        return cpuReferencePagedSDPA(q: q, cache: cache, scale: scale)
+        return cpuReferencePagedSDPA(q: q, cache: cache, scale: scale, tailK: tailK, tailV: tailV)
     }
 
     private static func launchKernel(
@@ -238,6 +247,9 @@ extension FP8PagedKVMetaKernels {
         let vScales: [Float]
         let blockTables: [Int32]
         let seqLens: [Int32]
+        let tailK: [Float]
+        let tailV: [Float]
+        let tailLen: Int
         let dims: RefDims
         let format: FP8KVFormat
         let scale: Float
@@ -256,9 +268,15 @@ extension FP8PagedKVMetaKernels {
     package static func cpuReferencePagedSDPA(
         q: MLXArray,
         cache: FP8PagedKVCacheView,
-        scale: Float
+        scale: Float,
+        tailK: MLXArray? = nil,
+        tailV: MLXArray? = nil
     ) -> MLXArray {
         precondition(hasValidInputs(q: q, cache: cache), "Invalid FP8 paged KV inputs")
+        precondition(
+            FP8PagedSplitKVKernels.hasValidTail(q: q, cache: cache, tailK: tailK, tailV: tailV),
+            "Invalid FP8 paged KV tail inputs"
+        )
         let dims = RefDims(
             batch: q.dim(0),
             numHeads: q.dim(1),
@@ -276,6 +294,9 @@ extension FP8PagedKVMetaKernels {
             vScales: cache.vScales.asType(.float32).asArray(Float.self),
             blockTables: cache.blockTables.asType(.int32).asArray(Int32.self),
             seqLens: cache.seqLens.asType(.int32).asArray(Int32.self),
+            tailK: tailK.map { contiguous($0.asType(.float32)).asArray(Float.self) } ?? [],
+            tailV: tailV.map { contiguous($0.asType(.float32)).asArray(Float.self) } ?? [],
+            tailLen: tailK?.dim(2) ?? 0,
             dims: dims,
             format: cache.format,
             scale: scale
@@ -289,6 +310,71 @@ extension FP8PagedKVMetaKernels {
         return MLXArray(out, [dims.batch, dims.numHeads, dims.headDim]).asType(q.dtype)
     }
 
+    private struct RefRowState {
+        var mRun: Float = -.infinity
+        var lRun: Float = 0
+        var acc: [Float]
+        init(headDim: Int) { acc = [Float](repeating: 0, count: headDim) }
+    }
+
+    private static func updateRefSoftmax(score: Float, state: inout RefRowState) -> (alpha: Float, beta: Float) {
+        let bad = state.mRun.isNaN || score.isNaN
+        let mNew: Float = bad ? .nan : max(state.mRun, score)
+        let alpha: Float = bad ? .nan : ((state.mRun == -.infinity || mNew == -.infinity) ? 0 : expf(state.mRun - mNew))
+        let beta: Float = bad ? .nan : ((mNew == -.infinity || score == -.infinity) ? 0 : expf(score - mNew))
+        state.lRun = state.lRun * alpha + beta
+        state.mRun = mNew
+        return (alpha, beta)
+    }
+
+    private static func attendPrefixRef(
+        ctx: RefContext,
+        batchIndex: Int,
+        kvHead: Int,
+        qBase: Int,
+        seqLen: Int,
+        state: inout RefRowState
+    ) {
+        let d = ctx.dims
+        for pos in 0 ..< max(0, seqLen) {
+            let physBlock = Int(ctx.blockTables[batchIndex * d.maxBlocks + (pos / d.blockSize)])
+            guard physBlock >= 0, physBlock < d.numBlocks else { continue }
+            let scaleIdx = (physBlock * d.blockSize + (pos % d.blockSize)) * d.numKVHeads + kvHead
+            let kvBase = scaleIdx * d.headDim
+            let kSc = ctx.kScales[scaleIdx]
+            let vSc = ctx.vScales[scaleIdx]
+            var dot: Float = 0
+            for c in 0 ..< d.headDim {
+                dot += ctx.qVals[qBase + c] * decodeFP8(ctx.kBytes[kvBase + c], format: ctx.format) * kSc
+            }
+            let (alpha, beta) = updateRefSoftmax(score: dot * ctx.scale, state: &state)
+            for c in 0 ..< d.headDim {
+                let vv = decodeFP8(ctx.vBytes[kvBase + c], format: ctx.format) * vSc
+                state.acc[c] = state.acc[c] * alpha + beta * vv
+            }
+        }
+    }
+
+    private static func attendTailRef(
+        ctx: RefContext,
+        batchIndex: Int,
+        kvHead: Int,
+        qBase: Int,
+        state: inout RefRowState
+    ) {
+        let d = ctx.dims
+        let tailHeadBase = (batchIndex * d.numKVHeads + kvHead) * ctx.tailLen * d.headDim
+        for t in 0 ..< ctx.tailLen {
+            let rowBase = tailHeadBase + t * d.headDim
+            var dot: Float = 0
+            for c in 0 ..< d.headDim { dot += ctx.qVals[qBase + c] * ctx.tailK[rowBase + c] }
+            let (alpha, beta) = updateRefSoftmax(score: dot * ctx.scale, state: &state)
+            for c in 0 ..< d.headDim {
+                state.acc[c] = state.acc[c] * alpha + beta * ctx.tailV[rowBase + c]
+            }
+        }
+    }
+
     private static func computeRefRow(
         ctx: RefContext,
         batchIndex: Int,
@@ -297,223 +383,25 @@ extension FP8PagedKVMetaKernels {
     ) {
         let d = ctx.dims
         let seqLen = min(Int(ctx.seqLens[batchIndex]), d.maxBlocks * d.blockSize)
-        guard seqLen > 0 else { return }
+        guard seqLen > 0 || ctx.tailLen > 0 else { return }
         let kvHead = headIndex / (d.numHeads / d.numKVHeads)
         let qBase = (batchIndex * d.numHeads + headIndex) * d.headDim
-        var mRun: Float = -.infinity
-        var lRun: Float = 0
-        var acc = [Float](repeating: 0, count: d.headDim)
-        for pos in 0 ..< seqLen {
-            let logicalBlock = pos / d.blockSize
-            let offset = pos % d.blockSize
-            let physBlock = Int(ctx.blockTables[batchIndex * d.maxBlocks + logicalBlock])
-            guard physBlock >= 0, physBlock < d.numBlocks else { continue }
-            let scaleIdx = (physBlock * d.blockSize + offset) * d.numKVHeads + kvHead
-            let kvBase = scaleIdx * d.headDim
-            let kSc = ctx.kScales[scaleIdx]
-            let vSc = ctx.vScales[scaleIdx]
-            var dot: Float = 0
-            for c in 0 ..< d.headDim {
-                let kv = decodeFP8(ctx.kBytes[kvBase + c], format: ctx.format) * kSc
-                dot += ctx.qVals[qBase + c] * kv
-            }
-            let s = dot * ctx.scale
-            let mNew = max(mRun, s)
-            let alpha: Float = (mRun == -.infinity || mNew == -.infinity) ? 0 : expf(mRun - mNew)
-            let beta: Float = (mNew == -.infinity || s == -.infinity) ? 0 : expf(s - mNew)
-            lRun = lRun * alpha + beta
-            mRun = mNew
-            for c in 0 ..< d.headDim {
-                let vv = decodeFP8(ctx.vBytes[kvBase + c], format: ctx.format) * vSc
-                acc[c] = acc[c] * alpha + beta * vv
-            }
+        var state = RefRowState(headDim: d.headDim)
+        attendPrefixRef(ctx: ctx, batchIndex: batchIndex, kvHead: kvHead, qBase: qBase, seqLen: seqLen, state: &state)
+        if ctx.tailLen > 0 {
+            attendTailRef(ctx: ctx, batchIndex: batchIndex, kvHead: kvHead, qBase: qBase, state: &state)
         }
-        let inv: Float = (lRun > 0 && lRun.isFinite) ? (1.0 / lRun) : 0
-        for c in 0 ..< d.headDim {
-            out[qBase + c] = acc[c] * inv
-        }
+        let inv: Float = (state.mRun.isNaN || state.lRun.isNaN)
+            ? .nan
+            : ((state.lRun > 0 && state.lRun.isFinite) ? (1.0 / state.lRun) : 0)
+        for c in 0 ..< d.headDim { out[qBase + c] = state.acc[c] * inv }
     }
 }
-
-private let fp8DecodeHeader = """
-    #include <metal_math>
-    #include <metal_simdgroup>
-
-    template <typename P>
-    inline int basalt_fp8_load_int(P ptr, size_t idx) {
-        return int(ptr[idx]);
-    }
-
-    template <typename P>
-    inline float basalt_fp8_load_float(P ptr, size_t idx) {
-        return float(ptr[idx]);
-    }
-
-    inline float basalt_e4m3fn_to_float(uchar bits) {
-        const uint s = uint(bits >> 7);
-        const uint e = uint((bits >> 3) & 0xFu);
-        const uint m = uint(bits & 0x7u);
-        const float sign_mul = (s != 0u) ? -1.0f : 1.0f;
-        if (e == 0u) {
-            return sign_mul * float(m) * (1.0f / 512.0f);
-        }
-        if (e == 15u && m == 7u) {
-            return as_type<float>(0x7FC00000u);
-        }
-        const float exp_scale = as_type<float>((e + 120u) << 23);
-        return sign_mul * (1.0f + float(m) * 0.125f) * exp_scale;
-    }
-
-    inline float basalt_e5m2_to_float(uchar bits) {
-        const ushort hbits = ushort(bits) << 8;
-        return float(as_type<half>(hbits));
-    }
-
-    inline float basalt_fp8_decode(uchar bits, bool is_e5m2) {
-        return is_e5m2 ? basalt_e5m2_to_float(bits) : basalt_e4m3fn_to_float(bits);
-    }
-    """
-
-private let fp8PagedSDPASource = """
-    const int sg = int(simdgroup_index_in_threadgroup);
-    const int lane = int(thread_index_in_simdgroup);
-    const int h = int(threadgroup_position_in_grid.y);
-    const int b = int(threadgroup_position_in_grid.z);
-    const int B = basalt_fp8_load_int(shapes, 0);
-    const int H = basalt_fp8_load_int(shapes, 1);
-    const int HKV = basalt_fp8_load_int(shapes, 2);
-    const int D = basalt_fp8_load_int(shapes, 3);
-    const int BS = basalt_fp8_load_int(shapes, 4);
-    const int MB = basalt_fp8_load_int(shapes, 5);
-    if (b >= B || h >= H) { return; }
-
-    const float attn_scale = basalt_fp8_load_float(params, 0);
-    const size_t q_base = (size_t(b) * size_t(H) + size_t(h)) * size_t(D);
-    const int raw_len = basalt_fp8_load_int(seq_lens, size_t(b));
-    const size_t max_pos = size_t(MB) * size_t(BS);
-    if (raw_len <= 0 || max_pos == 0) {
-        if (sg == 0) {
-            for (int c = 0; c < CHUNKS; ++c) {
-                const int d = c * 32 + lane;
-                if (d < D) { out[q_base + size_t(d)] = static_cast<T>(0.0f); }
-            }
-        }
-        return;
-    }
-
-    const int kv_head = h / (H / HKV);
-    const int num_blocks = int(k_pool_shape[0]);
-    const size_t seq_len = (size_t(raw_len) < max_pos) ? size_t(raw_len) : max_pos;
-    const size_t uBS = size_t(BS);
-    float q_reg[CHUNKS];
-    float o_acc[CHUNKS];
-    for (int c = 0; c < CHUNKS; ++c) {
-        const int d = c * 32 + lane;
-        q_reg[c] = (d < D) ? float(q_in[q_base + size_t(d)]) : 0.0f;
-        o_acc[c] = 0.0f;
-    }
-
-    float m_run = -INFINITY;
-    float l_run = 0.0f;
-    const size_t bt_base = size_t(b) * size_t(MB);
-    for (size_t pos = size_t(sg); pos < seq_len; pos += size_t(NSG)) {
-        const size_t lb = pos / uBS;
-        const size_t off = pos % uBS;
-        const int pb = basalt_fp8_load_int(block_tables, bt_base + lb);
-        if (pb < 0 || pb >= num_blocks) { continue; }
-        const size_t sc_idx = (size_t(pb) * uBS + off) * size_t(HKV) + size_t(kv_head);
-        const size_t kv_base = sc_idx * size_t(D);
-        const float k_sc = basalt_fp8_load_float(k_scales, sc_idx);
-        const float v_sc = basalt_fp8_load_float(v_scales, sc_idx);
-
-        float dot_part = 0.0f;
-        for (int c = 0; c < CHUNKS; ++c) {
-            const int d = c * 32 + lane;
-            if (d < D) {
-                const float kv = basalt_fp8_decode(k_pool[kv_base + size_t(d)], IS_E5M2) * k_sc;
-                dot_part = fma(q_reg[c], kv, dot_part);
-            }
-        }
-        const float score = simd_sum(dot_part) * attn_scale;
-        const bool bad = ((as_type<uint>(m_run) & 0x7F800000u) == 0x7F800000u && (as_type<uint>(m_run) & 0x007FFFFFu) != 0u)
-            || ((as_type<uint>(score) & 0x7F800000u) == 0x7F800000u && (as_type<uint>(score) & 0x007FFFFFu) != 0u);
-        const float m_new = bad ? NAN : metal::max(m_run, score);
-        const bool active = bad || (m_new != -INFINITY);
-        const float alpha = bad ? NAN : ((m_run != -INFINITY && active) ? metal::exp(m_run - m_new) : 0.0f);
-        const float beta = bad ? NAN : ((active && score != -INFINITY) ? metal::exp(score - m_new) : 0.0f);
-        l_run = fma(l_run, alpha, beta);
-        m_run = m_new;
-        for (int c = 0; c < CHUNKS; ++c) {
-            const int d = c * 32 + lane;
-            if (d < D) {
-                const float vv = basalt_fp8_decode(v_pool[kv_base + size_t(d)], IS_E5M2) * v_sc;
-                o_acc[c] = fma(beta, vv, o_acc[c] * alpha);
-            }
-        }
-    }
-
-    threadgroup float sm_m[NSG];
-    threadgroup float sm_l[NSG];
-    threadgroup float sm_o[NSG * 32];
-    if (lane == 0) {
-        sm_m[sg] = m_run;
-        sm_l[sg] = l_run;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    float m_glob = -INFINITY;
-    bool any_nan = false;
-    for (int s = 0; s < NSG; ++s) {
-        const float ms = sm_m[s];
-        const float ls = sm_l[s];
-        const uint mb = as_type<uint>(ms);
-        const uint lb = as_type<uint>(ls);
-        if (((mb & 0x7F800000u) == 0x7F800000u && (mb & 0x007FFFFFu) != 0u)
-            || ((lb & 0x7F800000u) == 0x7F800000u && (lb & 0x007FFFFFu) != 0u)) {
-            any_nan = true;
-        } else if (ms > m_glob) {
-            m_glob = ms;
-        }
-    }
-    float l_glob = 0.0f;
-    float weights[NSG];
-    if (any_nan) {
-        m_glob = NAN;
-        l_glob = NAN;
-        for (int s = 0; s < NSG; ++s) { weights[s] = NAN; }
-    } else {
-        for (int s = 0; s < NSG; ++s) {
-            const float ms = sm_m[s];
-            const float ls = sm_l[s];
-            const float w = (ms != -INFINITY && m_glob != -INFINITY) ? metal::exp(ms - m_glob) : 0.0f;
-            weights[s] = w;
-            l_glob = fma(ls, w, l_glob);
-        }
-    }
-    const float inv_l = any_nan ? NAN : ((l_glob > 0.0f && m_glob != -INFINITY) ? metal::precise::divide(1.0f, l_glob) : 0.0f);
-    for (int c = 0; c < CHUNKS; ++c) {
-        sm_o[sg * 32 + lane] = o_acc[c];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0) {
-            const int d = c * 32 + lane;
-            if (d < D) {
-                float sum_o = 0.0f;
-                for (int s = 0; s < NSG; ++s) {
-                    const float ov = sm_o[s * 32 + lane];
-                    const float w = weights[s];
-                    sum_o = fma(ov, w, sum_o);
-                }
-                out[q_base + size_t(d)] = static_cast<T>(sum_o * inv_l);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    """
 
 private let fp8PagedSDPAKernel = MLXFast.metalKernel(
     name: "basalt_fp8_paged_kv_sdpa",
     inputNames: ["q_in", "k_pool", "v_pool", "k_scales", "v_scales", "block_tables", "seq_lens", "shapes", "params"],
     outputNames: ["out"],
-    source: fp8PagedSDPASource,
-    header: fp8DecodeHeader
+    source: FP8PagedKVMetaMSL.sdpaSource,
+    header: FP8PagedKVMetaMSL.header
 )
