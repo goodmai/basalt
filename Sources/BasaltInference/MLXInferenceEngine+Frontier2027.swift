@@ -113,8 +113,8 @@ extension MLXInferenceEngine {
         if !headerSummary.unsafeIndexedShards.isEmpty {
             let preview = headerSummary.unsafeIndexedShards.prefix(4).joined(separator: ", ")
             throw .modelConfigurationInvalid(
-                path: "model.safetensors.index.json",
-                reason: "Unsafe indexed shard path outside checkpoint directory: \(preview)"
+                path: preview,
+                reason: "Unsafe shard path outside checkpoint directory: \(preview)"
             )
         }
         if !headerSummary.unreadableShards.isEmpty {

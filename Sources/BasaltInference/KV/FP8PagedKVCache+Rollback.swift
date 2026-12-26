@@ -53,12 +53,12 @@ extension FP8PagedKVCache {
 
     func canExactTrimAfter(positions: Int) -> Bool {
         guard positions >= 0 else { return false }
-        if denseFallbackActive { return true }
-        if positions == 0 { return isTrimmable }
-        if !seqLens.isEmpty && !isUniformBatch { return false }
         let curOffset = offset
         let (newTotal, overflow) = curOffset.addingReportingOverflow(positions)
         guard !overflow else { return false }
+        if denseFallbackActive { return true }
+        if positions == 0 { return isTrimmable }
+        if !seqLens.isEmpty && !isUniformBatch { return false }
         let prefixLen = seqLens.first ?? 0
         let curCanonPool = canonicalPoolLength(for: curOffset)
         guard prefixLen == curCanonPool, prefixLen % blockSize == 0 else { return false }

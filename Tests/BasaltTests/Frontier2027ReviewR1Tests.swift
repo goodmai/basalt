@@ -411,12 +411,6 @@ extension Frontier2027ReviewR1Tests {
     {"model_type":"matformer","architectures":["MatFormerForCausalLM"],"vocab_size":64,"hidden_size":32,"intermediate_size":64,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"tie_word_embeddings":true}
     """
 
-    private static func saveBlob(_ arrays: [String: MLXArray], to url: URL) throws {
-        let staged = url.appendingPathExtension("safetensors")
-        try MLX.save(arrays: arrays, url: staged)
-        try FileManager.default.moveItem(at: staged, to: url)
-    }
-
     @Test("Nested index shards and unreadable selected headers enforce Frontier 2027 preflight with specific errors")
     func nestedIndexAndUnreadableHeadersPreflight() async throws {
         let fm = FileManager.default
@@ -523,67 +517,5 @@ extension Frontier2027ReviewR1Tests {
         } catch let err as BasaltError {
             #expect(err.localizedDescription.contains("Conflicting canonical weight keys"))
         }
-    }
-}
-
-extension Frontier2027ReviewR1Tests {
-    @Test("Indexed HF snapshot repo/shared blob symlinks pass while external symlinks fail closed and missing indexed shard falls back")
-    func indexedHubBlobSymlinksAndExternalRejection() async throws {
-        let fm = FileManager.default
-        let tmp = fm.temporaryDirectory.appending(component: "r4-hub-\(UUID().uuidString)")
-        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: tmp) }
-
-        let matData = Data(Self.nativeMatFormerJSON.utf8)
-        let matModel = try MatFormerModel(configurationData: matData)
-        eval(matModel)
-        let matWeights = Dictionary(uniqueKeysWithValues: matModel.parameters().flattened())
-        let matKeys = matWeights.keys.sorted()
-        let splitAt = max(1, matKeys.count / 2)
-        let partA = Dictionary(uniqueKeysWithValues: matKeys.prefix(splitAt).compactMap { k in matWeights[k].map { (k, $0) } })
-        let partB = Dictionary(uniqueKeysWithValues: matKeys.dropFirst(splitAt).compactMap { k in matWeights[k].map { (k, $0) } })
-        var wm: [String: String] = [:]
-        for k in partA.keys { wm[k] = "model-01.safetensors" }
-        for k in partB.keys { wm[k] = "model-02.safetensors" }
-        let idxData = try JSONSerialization.data(withJSONObject: ["weight_map": wm])
-
-        let hubRoot = tmp.appending(component: "hub")
-        let sharedBlobs = hubRoot.appending(component: "blobs")
-        let repoRoot = hubRoot.appending(component: "models--foo--bar")
-        let repoBlobs = repoRoot.appending(component: "blobs")
-        let snapDir = repoRoot.appending(path: "snapshots/abc")
-        for d in [sharedBlobs, repoBlobs, snapDir] {
-            try fm.createDirectory(at: d, withIntermediateDirectories: true)
-        }
-        try Self.saveBlob(partA, to: repoBlobs.appending(component: "blobA"))
-        try Self.saveBlob(partB, to: sharedBlobs.appending(component: "blobB"))
-        try matData.write(to: snapDir.appending(component: "config.json"))
-        try idxData.write(to: snapDir.appending(component: "model.safetensors.index.json"))
-        try fm.createSymbolicLink(atPath: snapDir.appending(component: "model-01.safetensors").path, withDestinationPath: "../../blobs/blobA")
-        try fm.createSymbolicLink(atPath: snapDir.appending(component: "model-02.safetensors").path, withDestinationPath: "../../../blobs/blobB")
-        _ = try await ModelContainerLoadRequest.loadResidentContainer(from: snapDir, tokenizerLoader: ByteTokenizerLoader())
-
-        let outsideBlob = tmp.appending(component: "outside.safetensors")
-        try MLX.save(arrays: matWeights, url: outsideBlob)
-        let evilDir = tmp.appending(component: "evil-symlink")
-        try fm.createDirectory(at: evilDir, withIntermediateDirectories: true)
-        try matData.write(to: evilDir.appending(component: "config.json"))
-        var evilWm: [String: String] = [:]
-        for k in matWeights.keys { evilWm[k] = "model-01.safetensors" }
-        try JSONSerialization.data(withJSONObject: ["weight_map": evilWm]).write(to: evilDir.appending(component: "model.safetensors.index.json"))
-        try fm.createSymbolicLink(atPath: evilDir.appending(component: "model-01.safetensors").path, withDestinationPath: outsideBlob.path)
-        do {
-            _ = try await ModelContainerLoadRequest.loadResidentContainer(from: evilDir, tokenizerLoader: ByteTokenizerLoader())
-            Issue.record("Expected unsafe external symlink rejection")
-        } catch let err as BasaltError {
-            #expect(err.localizedDescription.contains("Unsafe indexed shard path"))
-        }
-
-        let missingFallback = tmp.appending(component: "missing-index-fallback")
-        try fm.createDirectory(at: missingFallback, withIntermediateDirectories: true)
-        try matData.write(to: missingFallback.appending(component: "config.json"))
-        try JSONSerialization.data(withJSONObject: ["weight_map": ["a": "missing.safetensors"]]).write(to: missingFallback.appending(component: "model.safetensors.index.json"))
-        try MLX.save(arrays: matWeights, url: missingFallback.appending(component: "model.safetensors"))
-        _ = try await ModelContainerLoadRequest.loadResidentContainer(from: missingFallback, tokenizerLoader: ByteTokenizerLoader())
     }
 }

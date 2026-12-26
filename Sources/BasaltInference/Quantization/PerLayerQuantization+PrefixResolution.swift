@@ -97,9 +97,17 @@ struct ModelContainerLoadRequest {
 }
 
 extension BaseConfiguration.PerLayerQuantization {
+    private static func pathExistsOrSymlink(_ url: URL) -> Bool {
+        var st = stat()
+        return Darwin.lstat(url.path, &st) == 0
+    }
+
     private static func indexedWeightShardURLs(in directory: URL) -> (urls: [URL], unsafeIndexed: [String])? {
         let fm = FileManager.default
         let indexURL = directory.appendingPathComponent("model.safetensors.index.json")
+        if pathExistsOrSymlink(indexURL), !HubPathContainment.isContainedOrHubBlob(indexURL, under: directory) {
+            return ([], ["model.safetensors.index.json"])
+        }
         guard let data = try? Data(contentsOf: indexURL),
               let map = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["weight_map"] as? [String: String]
         else { return nil }
@@ -136,11 +144,21 @@ extension BaseConfiguration.PerLayerQuantization {
         let entries = contents
             .filter { $0.pathExtension == "safetensors" }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
-        for prefix in ["model", "weight"] {
-            let matches = entries.filter { $0.lastPathComponent.hasPrefix(prefix) }
-            if !matches.isEmpty { return (matches, []) }
+        let chosen: [URL] = ["model", "weight"]
+            .lazy
+            .map { prefix in entries.filter { $0.lastPathComponent.hasPrefix(prefix) } }
+            .first(where: { !$0.isEmpty }) ?? entries
+        var safeURLs: [URL] = []
+        var unsafe: [String] = []
+        for url in chosen {
+            if HubPathContainment.isContainedOrHubBlob(url, under: directory) {
+                safeURLs.append(url)
+            } else {
+                unsafe.append(url.lastPathComponent)
+            }
         }
-        return (entries, [])
+        if !unsafe.isEmpty { return ([], unsafe) }
+        return (safeURLs, [])
     }
 
     package static func safetensorsHeaderSummary(in directory: URL) -> SafetensorsHeaderSummary {

@@ -464,7 +464,9 @@ struct FP8PagedKVCacheRollbackAndBoundsTests {
             #expect(abs(beforeState[1] - afterState[1]).max().item(Float.self) == 0, "mutated V on rejected trim \(format)")
         }
     }
+}
 
+extension FP8PagedKVCacheRollbackAndBoundsTests {
     @Test("isTrimmable(after:) handles negative, Int.max overflow, valid counts, cacheView non-mutation, and bounded flush-segment memory")
     func trimmableOverflowCacheViewIsolationAndBoundedHistory() throws {
         for format in [FP8KVFormat.e4m3fn, .e5m2] {
@@ -493,24 +495,29 @@ struct FP8PagedKVCacheRollbackAndBoundsTests {
             try Self.assertExactCacheStateAndAttention(clean, cache, label: "cacheView-31+17+1-trim1 \(format)")
         }
 
+        let denseCache = FP8PagedKVCache(format: .e4m3fn, blockSize: 16)
+        denseCache.append(keys: MLXArray.ones([1, 2, 1, 16]), values: MLXArray.ones([1, 2, 1, 24]))
+        #expect(denseCache.denseFallbackActive)
+        #expect(!denseCache.isTrimmable(after: -1))
+        #expect(!denseCache.isTrimmable(after: Int.max))
+        #expect(denseCache.isTrimmable(after: 1))
+
         let longCache = FP8PagedKVCache(format: .e4m3fn, blockSize: 16)
         let qBig = MLXArray.ones([1, 8, 1, 128], dtype: .float32) * Float(0.25)
         let kChunk = MLXArray(Array(repeating: Float(0.7), count: 1 * 8 * 16 * 128), [1, 8, 16, 128])
         let vChunk = MLXArray(Array(repeating: Float(-0.4), count: 1 * 8 * 16 * 128), [1, 8, 16, 128])
         eval(qBig, kChunk, vChunk)
-        var memAfterWarmup = 0
         for step in 0 ..< 48 {
             let scale = Float(1.0 + Double(step % 5) * 0.05)
             let out = longCache.updateAndAttend(queries: qBig, keys: kChunk * scale, values: vChunk * scale, scale: 0.088, mask: .none)
             eval(out)
-            if step == 11 { memAfterWarmup = Memory.activeMemory }
         }
-        let memAfterLong = Memory.activeMemory
         let historyRows = longCache.flushSegments.reduce(0) { $0 + $1.count }
-        #expect(historyRows <= longCache.maxRollbackTokens)
+        let historyBytes = longCache.flushHistoryArrays.reduce(0) { $0 + $1.nbytes }
+        let maxHistoryBytes = longCache.maxRollbackTokens * 8 * 128 * 4 * 2
+        #expect(historyRows == longCache.maxRollbackTokens)
+        #expect(historyBytes <= maxHistoryBytes)
         #expect(longCache.innerState().count >= 2 * longCache.flushSegments.count)
-        let maxExpectedGrowth = 3_500_000
-        #expect(memAfterLong - memAfterWarmup < maxExpectedGrowth)
         let expectedOffset = longCache.offset - 33
         #expect(longCache.trim(33) == 33 && longCache.offset == expectedOffset)
     }
