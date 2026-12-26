@@ -35,6 +35,10 @@ private enum SAM3TopologyCatalog {
         "query_embed", "reference_points", "presence_token", "bbox_embed", "class_embed",
         "pixel_decoder", "mask_embedder", "semantic_seg_head", "inv_freq", "position_ids",
         "proj_in", "proj_out", "weight", "bias", "lambda1", "query_position_embeddings", "object_queries",
+        "conv_layers", "final_layer_norm", "instance_projection", "layer1", "layer2", "layer3",
+        "layers", "mlp_layer_norm", "norms", "position_embedding", "presence_layer_norm",
+        "prompt_cross_attn_norm", "query_proj", "self_attn_layer_norm", "semantic_projection",
+        "text_cross_attn_layer_norm", "text_mlp_out_norm", "text_proj", "vision_cross_attn_layer_norm",
     ])
 
     static let sam3DBodyRoots: Set<String> = [
@@ -78,6 +82,7 @@ private enum SAM3TopologyCatalog {
         "keypoint3d_posemb_linear", "keypoint3d_posemb_linear_hand",
         "hand_box_embedding", "hand_cls_embed", "bbox_embed", "hand_pe_layer",
         "image_mean", "image_std", "weight", "bias",
+        "gamma", "layers", "projection",
     ])
 }
 
@@ -207,7 +212,8 @@ extension ArchitectureIntrospector {
 
     private func isRecognizedSAM3DBodyTensor(_ name: String, topology: CheckpointTopology) -> Bool {
         guard let desc = topology.allTensors.first(where: { $0.name == name }) else { return false }
-        let clean = stripQuantSuffix(desc.normalizedPath)
+        let path = desc.name.lowercased().hasPrefix("backbone.") ? desc.name : desc.normalizedPath
+        let clean = stripQuantSuffix(path)
         let parts = stripLeafSuffix(clean).base.split(separator: ".").map { $0.lowercased() }
         guard let first = parts.first, SAM3TopologyCatalog.sam3DBodyRoots.contains(first) else { return false }
         return SAM3TopologyCatalog.sam3DBodyLeaves.contains(specializedLeaf(parts))
