@@ -105,20 +105,25 @@ extension BaseConfiguration.PerLayerQuantization {
         else { return nil }
         let names = Set(map.values).sorted()
         guard !names.isEmpty else { return nil }
-        let rootPath = directory.resolvingSymlinksInPath().standardizedFileURL.path
-        let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
         var urls: [URL] = []
         var unsafe: [String] = []
         var allExist = true
         for name in names {
-            let safeRel = !name.isEmpty && !name.hasPrefix("/") && !name.split(separator: "/").contains("..")
-            let candidate = directory.appendingPathComponent(name)
-            if !fm.fileExists(atPath: candidate.path) { allExist = false }
-            let resolved = candidate.resolvingSymlinksInPath().standardizedFileURL.path
-            if !safeRel || !resolved.hasPrefix(rootPrefix) {
+            let safeRel = !name.isEmpty && !name.hasPrefix("/") && !name.contains("\0")
+                && !name.split(separator: "/").contains("..")
+            guard safeRel else {
                 unsafe.append(name)
-            } else {
+                continue
+            }
+            let candidate = directory.appendingPathComponent(name)
+            guard fm.fileExists(atPath: candidate.path) else {
+                allExist = false
+                continue
+            }
+            if HubPathContainment.isContainedOrHubBlob(candidate, under: directory) {
                 urls.append(candidate)
+            } else {
+                unsafe.append(name)
             }
         }
         if !unsafe.isEmpty { return ([], unsafe) }

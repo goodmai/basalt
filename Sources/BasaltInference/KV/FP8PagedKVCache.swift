@@ -94,7 +94,7 @@ package final class FP8PagedKVCache: KVCacheAttentionProtocol {
     private var vScalePool: MLXArray?
     var tailKeys: MLXArray?
     var tailValues: MLXArray?
-    var flushHistory: FlushHistory?
+    var flushSegments: [FlushSegment] = []
     private var sharesPool = false
     private var nextBlockID = 0
     private(set) var poolCapacity = 0
@@ -140,7 +140,7 @@ package final class FP8PagedKVCache: KVCacheAttentionProtocol {
 
     package func innerState() -> [MLXArray] {
         if denseFallbackActive { return [denseFallbackKeys, denseFallbackValues].compactMap { $0 } }
-        return [tailKeys, tailValues, kPool, vPool, kScalePool, vScalePool].compactMap { $0 }
+        return [tailKeys, tailValues, kPool, vPool, kScalePool, vScalePool].compactMap { $0 } + flushHistoryArrays
     }
 
     package var state: [MLXArray] {
@@ -229,7 +229,7 @@ package final class FP8PagedKVCache: KVCacheAttentionProtocol {
         copy.vScalePool = vScalePool
         copy.tailKeys = tailKeys
         copy.tailValues = tailValues
-        copy.flushHistory = flushHistory
+        copy.flushSegments = flushSegments
         copy.nextBlockID = nextBlockID
         copy.poolCapacity = poolCapacity
         copy.poolReallocationCount = poolReallocationCount
@@ -311,8 +311,9 @@ extension FP8PagedKVCache {
 
     package func cacheView() -> FP8PagedKVCacheView? {
         if let tk = tailKeys, tk.dim(2) > 0 {
-            flushHistory = nil
-            flushTailPrefix(count: tk.dim(2), totalTail: tk.dim(2), recordHistory: false)
+            guard let snapshot = copy() as? FP8PagedKVCache else { return nil }
+            snapshot.flushTailPrefix(count: tk.dim(2), totalTail: tk.dim(2), recordHistory: false)
+            return snapshot.prefixCacheView()
         }
         return prefixCacheView()
     }
@@ -373,7 +374,7 @@ extension FP8PagedKVCache {
         vScalePool = nil
         tailKeys = nil
         tailValues = nil
-        flushHistory = nil
+        flushSegments.removeAll(keepingCapacity: false)
         nextBlockID = 0
         sharesPool = false
         poolCapacity = 0
@@ -411,7 +412,7 @@ extension FP8PagedKVCache {
         vScalePool = nil
         tailKeys = nil
         tailValues = nil
-        flushHistory = nil
+        flushSegments.removeAll(keepingCapacity: false)
         freeBlocks = []
         sequenceBlockIDs = []
         cachedBlockTables = nil

@@ -465,6 +465,56 @@ struct FP8PagedKVCacheRollbackAndBoundsTests {
         }
     }
 
+    @Test("isTrimmable(after:) handles negative, Int.max overflow, valid counts, cacheView non-mutation, and bounded flush-segment memory")
+    func trimmableOverflowCacheViewIsolationAndBoundedHistory() throws {
+        for format in [FP8KVFormat.e4m3fn, .e5m2] {
+            let cache = FP8PagedKVCache(format: format, blockSize: 16)
+            let (seed31K, seed31V) = Self.makeAlternatingKV(rows: 31)
+            cache.append(keys: seed31K, values: seed31V)
+            #expect(!cache.isTrimmable(after: -1))
+            #expect(!cache.isTrimmable(after: Int.max))
+            #expect(cache.isTrimmable(after: 1))
+            #expect(cache.isTrimmable(after: 17))
+
+            let view31 = try #require(cache.cacheView())
+            eval(view31.seqLens)
+            #expect(view31.seqLens.asArray(Int32.self) == [31])
+
+            let (next17K, next17V) = Self.makeAlternatingKV(rows: 17, shift: 1)
+            let (oneK, oneV) = Self.makeAlternatingKV(rows: 1, shift: 2)
+            cache.append(keys: next17K, values: next17V)
+            #expect(cache.isTrimmable && cache.isTrimmable(after: 1))
+            cache.append(keys: oneK, values: oneV)
+            #expect(cache.trim(1) == 1 && cache.offset == 48)
+
+            let clean = FP8PagedKVCache(format: format, blockSize: 16)
+            clean.append(keys: seed31K, values: seed31V)
+            clean.append(keys: next17K, values: next17V)
+            try Self.assertExactCacheStateAndAttention(clean, cache, label: "cacheView-31+17+1-trim1 \(format)")
+        }
+
+        let longCache = FP8PagedKVCache(format: .e4m3fn, blockSize: 16)
+        let qBig = MLXArray.ones([1, 8, 1, 128], dtype: .float32) * Float(0.25)
+        let kChunk = MLXArray(Array(repeating: Float(0.7), count: 1 * 8 * 16 * 128), [1, 8, 16, 128])
+        let vChunk = MLXArray(Array(repeating: Float(-0.4), count: 1 * 8 * 16 * 128), [1, 8, 16, 128])
+        eval(qBig, kChunk, vChunk)
+        var memAfterWarmup = 0
+        for step in 0 ..< 48 {
+            let scale = Float(1.0 + Double(step % 5) * 0.05)
+            let out = longCache.updateAndAttend(queries: qBig, keys: kChunk * scale, values: vChunk * scale, scale: 0.088, mask: .none)
+            eval(out)
+            if step == 11 { memAfterWarmup = Memory.activeMemory }
+        }
+        let memAfterLong = Memory.activeMemory
+        let historyRows = longCache.flushSegments.reduce(0) { $0 + $1.count }
+        #expect(historyRows <= longCache.maxRollbackTokens)
+        #expect(longCache.innerState().count >= 2 * longCache.flushSegments.count)
+        let maxExpectedGrowth = 3_500_000
+        #expect(memAfterLong - memAfterWarmup < maxExpectedGrowth)
+        let expectedOffset = longCache.offset - 33
+        #expect(longCache.trim(33) == 33 && longCache.offset == expectedOffset)
+    }
+
     @Test("FP8PagedKVCache bounds extreme blockSize values without overflowing flushThreshold")
     func extremeBlockSizeBoundedSafely() {
         let cache = FP8PagedKVCache(format: .e4m3fn, blockSize: Int.max)

@@ -407,17 +407,24 @@ extension Frontier2027ReviewR1Tests {
 }
 
 extension Frontier2027ReviewR1Tests {
-    @Test("Nested index shards, unreadable selected headers, and InjectedBiasLoader enforce Frontier 2027 collision preflight")
-    func nestedIndexUnreadableHeadersAndInjectedBiasPreflight() async throws {
+    private static let nativeMatFormerJSON = """
+    {"model_type":"matformer","architectures":["MatFormerForCausalLM"],"vocab_size":64,"hidden_size":32,"intermediate_size":64,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"tie_word_embeddings":true}
+    """
+
+    private static func saveBlob(_ arrays: [String: MLXArray], to url: URL) throws {
+        let staged = url.appendingPathExtension("safetensors")
+        try MLX.save(arrays: arrays, url: staged)
+        try FileManager.default.moveItem(at: staged, to: url)
+    }
+
+    @Test("Nested index shards and unreadable selected headers enforce Frontier 2027 preflight with specific errors")
+    func nestedIndexAndUnreadableHeadersPreflight() async throws {
         let fm = FileManager.default
         let tmp = fm.temporaryDirectory.appending(component: "r3-preflight-\(UUID().uuidString)")
         try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: tmp) }
 
-        let matJSON = """
-        {"model_type":"matformer","architectures":["MatFormerForCausalLM"],"vocab_size":64,"hidden_size":32,"intermediate_size":64,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"tie_word_embeddings":true}
-        """
-        let matData = Data(matJSON.utf8)
+        let matData = Data(Self.nativeMatFormerJSON.utf8)
         let matModel = try MatFormerModel(configurationData: matData)
         eval(matModel)
         let matWeights = Dictionary(uniqueKeysWithValues: matModel.parameters().flattened())
@@ -449,14 +456,28 @@ extension Frontier2027ReviewR1Tests {
         var partBDup = partB
         partBDup[dupKey] = MLXArray.zeros(dupTensor.shape, dtype: dupTensor.dtype)
         try MLX.save(arrays: partBDup, url: nestedDup.appending(path: "shards/b.safetensors"))
-        await #expect(throws: BasaltError.self) {
+        do {
             _ = try await ModelContainerLoadRequest.loadResidentContainer(from: nestedDup, tokenizerLoader: ByteTokenizerLoader())
+            Issue.record("Expected nested native collision error")
+        } catch let err as BasaltError {
+            #expect(err.localizedDescription.contains("Conflicting canonical weight keys"))
         }
 
         try Data("not-a-safetensors".utf8).write(to: unreadableDir.appending(component: "model.safetensors"))
-        await #expect(throws: BasaltError.self) {
+        do {
             _ = try await ModelContainerLoadRequest.loadResidentContainer(from: unreadableDir, tokenizerLoader: ByteTokenizerLoader())
+            Issue.record("Expected unreadable shard header error")
+        } catch let err as BasaltError {
+            #expect(err.localizedDescription.contains("Unreadable safetensors header"))
         }
+    }
+
+    @Test("Override nested shards and InjectedBiasLoader enforce Frontier 2027 collision preflight with valid control")
+    func overrideNestedAndInjectedBiasPreflight() async throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appending(component: "r3-bias-\(UUID().uuidString)")
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
 
         let titansData = Data(Self.titansWrapperJSON.utf8)
         let titansTemplate = try withRandomState(MLXRandom.RandomState(seed: 223)) { try TitansModel(wrapperConfigurationData: titansData) }
@@ -472,16 +493,21 @@ extension Frontier2027ReviewR1Tests {
         try JSONSerialization.data(withJSONObject: ["weight_map": tWm]).write(to: ovNested.appending(component: "model.safetensors.index.json"))
         try MLX.save(arrays: titansW, url: ovNested.appending(path: "shards/a.safetensors"))
         try MLX.save(arrays: [tKey: try #require(titansW[tKey])], url: ovNested.appending(path: "shards/b.safetensors"))
-        await #expect(throws: BasaltError.self) {
+        do {
             _ = try await MLXInferenceEngine.loadFrontier2027OverrideContainer(from: ovNested, tokenizerLoader: ByteTokenizerLoader())
+            Issue.record("Expected nested override collision error")
+        } catch let err as BasaltError {
+            #expect(err.localizedDescription.contains("Conflicting canonical weight keys"))
         }
 
-        let biasJSON = """
-        {"model_type":"matformer","architectures":["MatFormerForCausalLM"],"basalt_injected_biases":true,"vocab_size":64,"hidden_size":32,"intermediate_size":64,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"tie_word_embeddings":true}
-        """
+        let matModel = try MatFormerModel(configurationData: Data(Self.nativeMatFormerJSON.utf8))
+        eval(matModel)
+        let matWeights = Dictionary(uniqueKeysWithValues: matModel.parameters().flattened())
+        let dupKey = try #require(matWeights.keys.sorted().first)
+        let dupTensor = try #require(matWeights[dupKey])
+        let biasJSON = Self.nativeMatFormerJSON.replacingOccurrences(of: "\"vocab_size\":64", with: "\"basalt_injected_biases\":true,\"vocab_size\":64")
         let biasData = Data(biasJSON.utf8)
-        let biasOk = tmp.appending(component: "bias-ok")
-        let biasDup = tmp.appending(component: "bias-dup")
+        let (biasOk, biasDup) = (tmp.appending(component: "bias-ok"), tmp.appending(component: "bias-dup"))
         for d in [biasOk, biasDup] {
             try fm.createDirectory(at: d, withIntermediateDirectories: true)
             try biasData.write(to: d.appending(component: "config.json"))
@@ -497,5 +523,67 @@ extension Frontier2027ReviewR1Tests {
         } catch let err as BasaltError {
             #expect(err.localizedDescription.contains("Conflicting canonical weight keys"))
         }
+    }
+}
+
+extension Frontier2027ReviewR1Tests {
+    @Test("Indexed HF snapshot repo/shared blob symlinks pass while external symlinks fail closed and missing indexed shard falls back")
+    func indexedHubBlobSymlinksAndExternalRejection() async throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appending(component: "r4-hub-\(UUID().uuidString)")
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let matData = Data(Self.nativeMatFormerJSON.utf8)
+        let matModel = try MatFormerModel(configurationData: matData)
+        eval(matModel)
+        let matWeights = Dictionary(uniqueKeysWithValues: matModel.parameters().flattened())
+        let matKeys = matWeights.keys.sorted()
+        let splitAt = max(1, matKeys.count / 2)
+        let partA = Dictionary(uniqueKeysWithValues: matKeys.prefix(splitAt).compactMap { k in matWeights[k].map { (k, $0) } })
+        let partB = Dictionary(uniqueKeysWithValues: matKeys.dropFirst(splitAt).compactMap { k in matWeights[k].map { (k, $0) } })
+        var wm: [String: String] = [:]
+        for k in partA.keys { wm[k] = "model-01.safetensors" }
+        for k in partB.keys { wm[k] = "model-02.safetensors" }
+        let idxData = try JSONSerialization.data(withJSONObject: ["weight_map": wm])
+
+        let hubRoot = tmp.appending(component: "hub")
+        let sharedBlobs = hubRoot.appending(component: "blobs")
+        let repoRoot = hubRoot.appending(component: "models--foo--bar")
+        let repoBlobs = repoRoot.appending(component: "blobs")
+        let snapDir = repoRoot.appending(path: "snapshots/abc")
+        for d in [sharedBlobs, repoBlobs, snapDir] {
+            try fm.createDirectory(at: d, withIntermediateDirectories: true)
+        }
+        try Self.saveBlob(partA, to: repoBlobs.appending(component: "blobA"))
+        try Self.saveBlob(partB, to: sharedBlobs.appending(component: "blobB"))
+        try matData.write(to: snapDir.appending(component: "config.json"))
+        try idxData.write(to: snapDir.appending(component: "model.safetensors.index.json"))
+        try fm.createSymbolicLink(atPath: snapDir.appending(component: "model-01.safetensors").path, withDestinationPath: "../../blobs/blobA")
+        try fm.createSymbolicLink(atPath: snapDir.appending(component: "model-02.safetensors").path, withDestinationPath: "../../../blobs/blobB")
+        _ = try await ModelContainerLoadRequest.loadResidentContainer(from: snapDir, tokenizerLoader: ByteTokenizerLoader())
+
+        let outsideBlob = tmp.appending(component: "outside.safetensors")
+        try MLX.save(arrays: matWeights, url: outsideBlob)
+        let evilDir = tmp.appending(component: "evil-symlink")
+        try fm.createDirectory(at: evilDir, withIntermediateDirectories: true)
+        try matData.write(to: evilDir.appending(component: "config.json"))
+        var evilWm: [String: String] = [:]
+        for k in matWeights.keys { evilWm[k] = "model-01.safetensors" }
+        try JSONSerialization.data(withJSONObject: ["weight_map": evilWm]).write(to: evilDir.appending(component: "model.safetensors.index.json"))
+        try fm.createSymbolicLink(atPath: evilDir.appending(component: "model-01.safetensors").path, withDestinationPath: outsideBlob.path)
+        do {
+            _ = try await ModelContainerLoadRequest.loadResidentContainer(from: evilDir, tokenizerLoader: ByteTokenizerLoader())
+            Issue.record("Expected unsafe external symlink rejection")
+        } catch let err as BasaltError {
+            #expect(err.localizedDescription.contains("Unsafe indexed shard path"))
+        }
+
+        let missingFallback = tmp.appending(component: "missing-index-fallback")
+        try fm.createDirectory(at: missingFallback, withIntermediateDirectories: true)
+        try matData.write(to: missingFallback.appending(component: "config.json"))
+        try JSONSerialization.data(withJSONObject: ["weight_map": ["a": "missing.safetensors"]]).write(to: missingFallback.appending(component: "model.safetensors.index.json"))
+        try MLX.save(arrays: matWeights, url: missingFallback.appending(component: "model.safetensors"))
+        _ = try await ModelContainerLoadRequest.loadResidentContainer(from: missingFallback, tokenizerLoader: ByteTokenizerLoader())
     }
 }
