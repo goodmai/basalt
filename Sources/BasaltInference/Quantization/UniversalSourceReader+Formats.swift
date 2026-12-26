@@ -562,7 +562,8 @@ extension UniversalSourceReader {
                 return ([:], magentaDet)
             }
             if MLXInferenceEngine.detectRawHNetConversionDirectory(at: directory) {
-                return ([:], DetectedSourceCheckpoint(format: "hnet-pt", effectiveBPW: 16.0, totalBytes: bytes, requiresCanonicalDecode: true))
+                let ptBytes = hnetCheckpointBytes(in: directory)
+                return ([:], DetectedSourceCheckpoint(format: "hnet-pt", effectiveBPW: 16.0, totalBytes: ptBytes, requiresCanonicalDecode: true))
             }
         }
         guard let cfgData = try? Data(contentsOf: cfgURL),

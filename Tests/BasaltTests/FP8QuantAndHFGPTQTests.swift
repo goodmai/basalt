@@ -415,6 +415,56 @@ struct FP8PagedKVCacheRollbackAndBoundsTests {
         }
     }
 
+    @Test("Multi-flush rollback 31+1+16 trim(17) matches clean 31 exactly and out-of-coverage 31+257 rejects trim before mutation")
+    func multiFlushRollbackAndOutOfCoverageTrimGuard() throws {
+        for format in [FP8KVFormat.e4m3fn, .e5m2] {
+            let totalRows = 31 + 1 + 16
+            var kVals: [Float] = []
+            var vVals: [Float] = []
+            kVals.reserveCapacity(1 * 2 * totalRows * 16)
+            vVals.reserveCapacity(1 * 2 * totalRows * 16)
+            for h in 0 ..< 2 {
+                for r in 0 ..< totalRows {
+                    let rowScale = Float(1.0 + Double(r % 13) * 0.07 + Double(h) * 0.11)
+                    for d in 0 ..< 16 {
+                        kVals.append(d.isMultiple(of: 2) ? rowScale : rowScale * 0.31)
+                        vVals.append(d.isMultiple(of: 3) ? -rowScale * 0.85 : rowScale * 0.27)
+                    }
+                }
+            }
+            let allK = MLXArray(kVals, [1, 2, totalRows, 16])
+            let allV = MLXArray(vVals, [1, 2, totalRows, 16])
+            let seedK = allK[0..., 0..., 0 ..< 31, 0...]
+            let seedV = allV[0..., 0..., 0 ..< 31, 0...]
+
+            let clean = FP8PagedKVCache(format: format, blockSize: 16)
+            clean.append(keys: seedK, values: seedV)
+            let multi = FP8PagedKVCache(format: format, blockSize: 16)
+            multi.append(keys: seedK, values: seedV)
+            #expect(multi.isTrimmable(after: 17))
+            multi.append(keys: allK[0..., 0..., 31 ..< 32, 0...], values: allV[0..., 0..., 31 ..< 32, 0...])
+            multi.append(keys: allK[0..., 0..., 32 ..< 48, 0...], values: allV[0..., 0..., 32 ..< 48, 0...])
+            #expect(multi.trim(17) == 17 && multi.offset == 31)
+            try Self.assertExactCacheStateAndAttention(clean, multi, label: "multi-flush-31+1+16 \(format)")
+
+            let over = FP8PagedKVCache(format: format, blockSize: 16)
+            over.append(keys: seedK, values: seedV)
+            #expect(!over.isTrimmable(after: 257), "31+257 exceeds bounded rollback \(format)")
+            let (bigK, bigV) = Self.makeAlternatingKV(rows: 257, shift: 1)
+            over.append(keys: bigK, values: bigV)
+            let beforeState = over.state
+            try #require(beforeState.count == 2)
+            eval(beforeState)
+            #expect(over.trim(257) == 0, "out-of-coverage trim must reject without mutating \(format)")
+            #expect(over.offset == 288)
+            let afterState = over.state
+            try #require(afterState.count == 2)
+            eval(afterState)
+            #expect(abs(beforeState[0] - afterState[0]).max().item(Float.self) == 0, "mutated K on rejected trim \(format)")
+            #expect(abs(beforeState[1] - afterState[1]).max().item(Float.self) == 0, "mutated V on rejected trim \(format)")
+        }
+    }
+
     @Test("FP8PagedKVCache bounds extreme blockSize values without overflowing flushThreshold")
     func extremeBlockSizeBoundedSafely() {
         let cache = FP8PagedKVCache(format: .e4m3fn, blockSize: Int.max)

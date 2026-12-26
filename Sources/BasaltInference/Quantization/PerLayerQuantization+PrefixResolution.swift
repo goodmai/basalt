@@ -9,6 +9,8 @@ package struct SafetensorsHeaderSummary: Sendable {
     package var allKeys: [String] = []
     package var scaleKeys: Set<String> = []
     package var globalScaleKeys: Set<String> = []
+    package var unreadableShards: [String] = []
+    package var unsafeIndexedShards: [String] = []
     package var needsVLMQwen35SanitizeWithMLXFormat: Bool = false
 }
 
@@ -63,7 +65,7 @@ struct ModelContainerLoadRequest {
                         if needsFrontierPreflight {
                             try MLXInferenceEngine.preflightFrontier2027Checkpoint(
                                 model: model,
-                                allKeys: headerSummary.allKeys
+                                headerSummary: headerSummary
                             )
                         }
                         let handledBySanitizedPath = model is MLXVLM.Qwen35 && headerSummary.needsVLMQwen35SanitizeWithMLXFormat
@@ -95,37 +97,59 @@ struct ModelContainerLoadRequest {
 }
 
 extension BaseConfiguration.PerLayerQuantization {
-    package static func selectedWeightShardURLs(in directory: URL) -> [URL] {
+    private static func indexedWeightShardURLs(in directory: URL) -> (urls: [URL], unsafeIndexed: [String])? {
         let fm = FileManager.default
-        let indexURL = directory.appending(component: "model.safetensors.index.json")
-        if let data = try? Data(contentsOf: indexURL),
-           let map = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["weight_map"] as? [String: String] {
-            let names = Set(map.values).sorted()
-            let urls = names.map { directory.appending(component: $0) }
-            if !names.isEmpty, names.allSatisfy(ModelFitAnalyzer.isSafeShardName),
-               urls.allSatisfy({ fm.fileExists(atPath: $0.path) }) {
-                return urls
+        let indexURL = directory.appendingPathComponent("model.safetensors.index.json")
+        guard let data = try? Data(contentsOf: indexURL),
+              let map = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["weight_map"] as? [String: String]
+        else { return nil }
+        let names = Set(map.values).sorted()
+        guard !names.isEmpty else { return nil }
+        let rootPath = directory.resolvingSymlinksInPath().standardizedFileURL.path
+        let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        var urls: [URL] = []
+        var unsafe: [String] = []
+        var allExist = true
+        for name in names {
+            let safeRel = !name.isEmpty && !name.hasPrefix("/") && !name.split(separator: "/").contains("..")
+            let candidate = directory.appendingPathComponent(name)
+            if !fm.fileExists(atPath: candidate.path) { allExist = false }
+            let resolved = candidate.resolvingSymlinksInPath().standardizedFileURL.path
+            if !safeRel || !resolved.hasPrefix(rootPrefix) {
+                unsafe.append(name)
+            } else {
+                urls.append(candidate)
             }
         }
-        let entries = ((try? fm.contentsOfDirectory(atPath: directory.path)) ?? [])
-            .filter { $0.lowercased().hasSuffix(".safetensors") && !$0.hasPrefix(".") }
-            .sorted()
-            .map { directory.appending(component: $0) }
+        if !unsafe.isEmpty { return ([], unsafe) }
+        return allExist ? (urls, []) : nil
+    }
+
+    package static func selectedWeightShardURLs(in directory: URL) -> (urls: [URL], unsafeIndexed: [String]) {
+        if let indexed = indexedWeightShardURLs(in: directory) { return indexed }
+        let contents = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        let entries = contents
+            .filter { $0.pathExtension == "safetensors" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
         for prefix in ["model", "weight"] {
             let matches = entries.filter { $0.lastPathComponent.hasPrefix(prefix) }
-            if !matches.isEmpty { return matches }
+            if !matches.isEmpty { return (matches, []) }
         }
-        return entries
+        return (entries, [])
     }
 
     package static func safetensorsHeaderSummary(in directory: URL) -> SafetensorsHeaderSummary {
         let fm = FileManager.default
-        let urls = selectedWeightShardURLs(in: directory)
+        let selection = selectedWeightShardURLs(in: directory)
         var summary = SafetensorsHeaderSummary()
-        for url in urls {
+        summary.unsafeIndexedShards = selection.unsafeIndexed
+        for url in selection.urls {
             let resolved = url.resolvingSymlinksInPath()
             let size = (try? fm.attributesOfItem(atPath: resolved.path)[.size] as? Int64) ?? 0
-            guard case .success(let hdr) = ModelInspector.readSafetensors(at: resolved, fileSize: size) else { continue }
+            guard case .success(let hdr) = ModelInspector.readSafetensors(at: resolved, fileSize: size) else {
+                summary.unreadableShards.append(url.lastPathComponent)
+                continue
+            }
             let isMLX = hdr.metadata["format"]?.lowercased() == "mlx"
             for (key, tensor) in hdr.tensors {
                 summary.allKeys.append(key)
@@ -138,7 +162,9 @@ extension BaseConfiguration.PerLayerQuantization {
         }
         return summary
     }
+}
 
+extension BaseConfiguration.PerLayerQuantization {
     package func resolvedQuantizationOption(
         layer: String,
         extraCandidates: [String] = []

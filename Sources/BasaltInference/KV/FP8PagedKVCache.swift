@@ -84,12 +84,6 @@ package final class FP8PagedKVCache: KVCacheAttentionProtocol {
     package static let maxBlockSize = 256
     package static let initialPoolBlocks = 8
 
-    private struct FlushRollback {
-        let prefixLens: [Int]
-        let tailK: MLXArray
-        let tailV: MLXArray
-    }
-
     package let format: FP8KVFormat
     package let blockSize: Int
     package var requiresAttentionThroughCache: Bool { true }
@@ -98,9 +92,9 @@ package final class FP8PagedKVCache: KVCacheAttentionProtocol {
     private var vPool: MLXArray?
     private var kScalePool: MLXArray?
     private var vScalePool: MLXArray?
-    private var tailKeys: MLXArray?
-    private var tailValues: MLXArray?
-    private var lastFlushRollback: FlushRollback?
+    var tailKeys: MLXArray?
+    var tailValues: MLXArray?
+    var flushHistory: FlushHistory?
     private var sharesPool = false
     private var nextBlockID = 0
     private(set) var poolCapacity = 0
@@ -109,7 +103,7 @@ package final class FP8PagedKVCache: KVCacheAttentionProtocol {
     private var sequenceBlockIDs: [[Int32]] = []
     private var cachedBlockTables: MLXArray?
     private var cachedSeqLensArray: MLXArray?
-    private var seqLens: [Int] = []
+    var seqLens: [Int] = []
     private var numKVHeads = 0
     private var headDim = 0
     private var lastDType: DType = .float32
@@ -121,9 +115,9 @@ package final class FP8PagedKVCache: KVCacheAttentionProtocol {
     private(set) var metalDecodeSteps = 0
     private(set) var materializedForCaller = false
 
-    private var flushThreshold: Int { blockSize >= 16 ? blockSize * 2 : blockSize }
-    private var retainTailFloor: Int { blockSize >= 16 ? blockSize : 0 }
-    private var tailLength: Int { tailKeys?.dim(2) ?? 0 }
+    var flushThreshold: Int { blockSize >= 16 ? blockSize * 2 : blockSize }
+    var retainTailFloor: Int { blockSize >= 16 ? blockSize : 0 }
+    var tailLength: Int { tailKeys?.dim(2) ?? 0 }
 
     package init(format: FP8KVFormat = .e4m3fn, blockSize: Int = defaultBlockSize) {
         self.format = format
@@ -134,7 +128,15 @@ package final class FP8PagedKVCache: KVCacheAttentionProtocol {
         denseFallbackActive ? (denseFallbackKeys?.dim(2) ?? 0) : ((seqLens.max() ?? 0) + tailLength)
     }
     package var maxSize: Int? { nil }
-    package var isTrimmable: Bool { true }
+    package var isTrimmable: Bool {
+        if denseFallbackActive || offset == 0 { return true }
+        guard let minTarget = exactMinTargetLength() else { return false }
+        return offset > minTarget || (retainTailFloor == 0 && offset >= blockSize)
+    }
+
+    package func isTrimmable(after positions: Int) -> Bool {
+        canExactTrimAfter(positions: positions)
+    }
 
     package func innerState() -> [MLXArray] {
         if denseFallbackActive { return [denseFallbackKeys, denseFallbackValues].compactMap { $0 } }
@@ -214,28 +216,7 @@ package final class FP8PagedKVCache: KVCacheAttentionProtocol {
             }
             return trimmed
         }
-        guard !seqLens.isEmpty else { return 0 }
-        let curOffset = offset
-        let trimmed = min(curOffset, max(0, n))
-        guard trimmed > 0 else { return 0 }
-        let targetLen = curOffset - trimmed
-        if restoreFlushRollbackIfApplicable(targetLen: targetLen) {
-            return trimmed
-        }
-        let tailLen = tailLength
-        if trimmed <= tailLen {
-            let keep = tailLen - trimmed
-            tailKeys = keep == 0 ? nil : tailKeys?[0..., 0..., 0 ..< keep, 0...]
-            tailValues = keep == 0 ? nil : tailValues?[0..., 0..., 0 ..< keep, 0...]
-            return trimmed
-        }
-        tailKeys = nil
-        tailValues = nil
-        lastFlushRollback = nil
-        let poolTrim = trimmed - tailLen
-        let nextLens = seqLens.map { max(0, $0 - poolTrim) }
-        rollbackPool(to: nextLens)
-        return trimmed
+        return trimExact(n)
     }
 
     package func copy() -> any KVCache {
@@ -248,7 +229,7 @@ package final class FP8PagedKVCache: KVCacheAttentionProtocol {
         copy.vScalePool = vScalePool
         copy.tailKeys = tailKeys
         copy.tailValues = tailValues
-        copy.lastFlushRollback = lastFlushRollback
+        copy.flushHistory = flushHistory
         copy.nextBlockID = nextBlockID
         copy.poolCapacity = poolCapacity
         copy.poolReallocationCount = poolReallocationCount
@@ -293,8 +274,6 @@ extension FP8PagedKVCache {
             sequenceBlockIDs = Array(repeating: [], count: keys.dim(0))
             cachedSeqLensArray = nil
         }
-        let priorPrefixLens = seqLens
-        let incomingLen = keys.dim(2)
         if let tk = tailKeys, let tv = tailValues {
             tailKeys = concatenated([tk, keys], axis: 2)
             tailValues = concatenated([tv, values], axis: 2)
@@ -306,15 +285,15 @@ extension FP8PagedKVCache {
         if curTail >= flushThreshold {
             let flushCount = ((curTail - retainTailFloor) / blockSize) * blockSize
             if flushCount > 0 {
-                captureFlushRollback(priorPrefixLens: priorPrefixLens, incomingLen: incomingLen, curTail: curTail)
-                flushTailPrefix(count: flushCount, totalTail: curTail)
+                flushTailPrefix(count: flushCount, totalTail: curTail, recordHistory: true)
             }
         }
         return true
     }
 
-    private func flushTailPrefix(count: Int, totalTail: Int) {
+    private func flushTailPrefix(count: Int, totalTail: Int, recordHistory: Bool = false) {
         guard count > 0, let tk = tailKeys, let tv = tailValues else { return }
+        let priorPrefixLens = seqLens
         let headK = count == totalTail ? tk : tk[0..., 0..., 0 ..< count, 0...]
         let headV = count == totalTail ? tv : tv[0..., 0..., 0 ..< count, 0...]
         tailKeys = count == totalTail ? nil : contiguous(tk[0..., 0..., count ..< totalTail, 0...])
@@ -325,12 +304,15 @@ extension FP8PagedKVCache {
             writeSequence(batchIndex: b, incomingLen: count, kQ: kQ, vQ: vQ)
         }
         cachedSeqLensArray = nil
+        if recordHistory {
+            recordFlushedDenseRows(priorPrefixLens: priorPrefixLens, flushedK: headK, flushedV: headV)
+        }
     }
 
     package func cacheView() -> FP8PagedKVCacheView? {
         if let tk = tailKeys, tk.dim(2) > 0 {
-            lastFlushRollback = nil
-            flushTailPrefix(count: tk.dim(2), totalTail: tk.dim(2))
+            flushHistory = nil
+            flushTailPrefix(count: tk.dim(2), totalTail: tk.dim(2), recordHistory: false)
         }
         return prefixCacheView()
     }
@@ -391,7 +373,7 @@ extension FP8PagedKVCache {
         vScalePool = nil
         tailKeys = nil
         tailValues = nil
-        lastFlushRollback = nil
+        flushHistory = nil
         nextBlockID = 0
         sharesPool = false
         poolCapacity = 0
@@ -429,7 +411,7 @@ extension FP8PagedKVCache {
         vScalePool = nil
         tailKeys = nil
         tailValues = nil
-        lastFlushRollback = nil
+        flushHistory = nil
         freeBlocks = []
         sequenceBlockIDs = []
         cachedBlockTables = nil
@@ -474,7 +456,7 @@ extension FP8PagedKVCache {
 }
 
 extension FP8PagedKVCache {
-    private func rollbackPool(to targetLens: [Int]) {
+    func rollbackPool(to targetLens: [Int]) {
         for b in 0 ..< min(seqLens.count, targetLens.count) {
             seqLens[b] = targetLens[b]
             let needed = (seqLens[b] + blockSize - 1) / blockSize
@@ -484,34 +466,6 @@ extension FP8PagedKVCache {
             }
         }
         cachedSeqLensArray = nil
-    }
-
-    private func captureFlushRollback(priorPrefixLens: [Int], incomingLen: Int, curTail: Int) {
-        guard let tk = tailKeys, let tv = tailValues else { return }
-        let keepWindow = flushThreshold * 2
-        let drop = (incomingLen > 256 && curTail > keepWindow) ? ((curTail - keepWindow) / blockSize) * blockSize : 0
-        let rbK = drop == 0 ? tk : contiguous(tk[0..., 0..., drop ..< curTail, 0...])
-        let rbV = drop == 0 ? tv : contiguous(tv[0..., 0..., drop ..< curTail, 0...])
-        lastFlushRollback = FlushRollback(prefixLens: priorPrefixLens.map { $0 + drop }, tailK: rbK, tailV: rbV)
-    }
-
-    private func restoreFlushRollbackIfApplicable(targetLen: Int) -> Bool {
-        guard let rb = lastFlushRollback, rb.prefixLens.count == seqLens.count,
-              let rbPrefix = rb.prefixLens.max(), rb.prefixLens.allSatisfy({ $0 == rbPrefix }),
-              targetLen >= rbPrefix, targetLen <= rbPrefix + rb.tailK.dim(2)
-        else { return false }
-        let keepTotal = targetLen - rbPrefix
-        let canonicalFlush = keepTotal >= flushThreshold ? ((keepTotal - retainTailFloor) / blockSize) * blockSize : 0
-        let targetPoolLens = rb.prefixLens.map { $0 + canonicalFlush }
-        guard zip(seqLens, targetPoolLens).allSatisfy({ $0 >= $1 }) else { return false }
-        rollbackPool(to: targetPoolLens)
-        let tailCount = keepTotal - canonicalFlush
-        tailKeys = tailCount == 0 ? nil : contiguous(rb.tailK[0..., 0..., canonicalFlush ..< keepTotal, 0...])
-        tailValues = tailCount == 0 ? nil : contiguous(rb.tailV[0..., 0..., canonicalFlush ..< keepTotal, 0...])
-        lastFlushRollback = canonicalFlush == 0 ? nil : FlushRollback(
-            prefixLens: rb.prefixLens, tailK: contiguous(rb.tailK[0..., 0..., 0 ..< keepTotal, 0...]),
-            tailV: contiguous(rb.tailV[0..., 0..., 0 ..< keepTotal, 0...]))
-        return true
     }
 
     private func writeSequence(

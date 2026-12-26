@@ -254,14 +254,20 @@ struct Frontier2027ReviewR1Tests {
         let rawLayout = MLXInferenceEngine.resolveCheckpointLayout(at: rawOnly)
         #expect(!rawLayout.hasConfig && rawLayout.modelType == nil)
         #expect(MLXInferenceEngine.detectRawHNetConversionDirectory(at: rawOnly))
-        #expect(try UniversalSourceReader.detect(at: rawOnly).format == "hnet-pt")
+        let rawDet = try UniversalSourceReader.detect(at: rawOnly)
+        #expect(rawDet.format == "hnet-pt" && rawDet.totalBytes == 4)
 
         let hnetJSON: [String: Any] = ["model_type": "hnet", "architectures": ["HNetForCausalLM"], "d_model": [64, 128]]
         try JSONSerialization.data(withJSONObject: hnetJSON).write(to: realHNet.appending(component: "config.json"))
+        let hnetWeightsURL = realHNet.appending(component: "model.safetensors")
+        try MLX.save(arrays: ["model.embed_tokens.weight": MLXArray.zeros([8, 8])], url: hnetWeightsURL)
+        try Data(repeating: 0xAA, count: 123).write(to: realHNet.appending(component: "optimizer.pt"))
+        let expectedModelBytes = (try fm.attributesOfItem(atPath: hnetWeightsURL.path)[.size] as? Int64) ?? 0
         let realLayout = MLXInferenceEngine.resolveCheckpointLayout(at: realHNet)
         #expect(realLayout.hasConfig && realLayout.modelType == "hnet")
         #expect(!MLXInferenceEngine.detectRawHNetConversionDirectory(at: realHNet))
-        #expect(try UniversalSourceReader.detect(at: realHNet).format == "hnet:dense:bf16")
+        let realDet = try UniversalSourceReader.detect(at: realHNet)
+        #expect(realDet.format == "hnet:dense:bf16" && realDet.totalBytes == expectedModelBytes)
     }
 }
 
@@ -283,7 +289,8 @@ extension Frontier2027ReviewR1Tests {
         perExpertOnly.removeValue(forKey: "model.layers.0.mlp.switch_mlp.down_proj.weight")
         perExpertOnly["model.layers.0.mlp.experts.0.down_proj.weight"] = MLXArray.ones([16, 8])
         perExpertOnly["model.layers.0.mlp.experts.1.down_proj.weight"] = MLXArray.ones([16, 8])
-        try LLaDA2MoEModel(cfg).update(parameters: ModuleParameters.unflattened(LLaDA2MoEModel(cfg).sanitize(weights: perExpertOnly)), verify: [.all])
+        let perExpertModel = LLaDA2MoEModel(cfg)
+        try perExpertModel.update(parameters: ModuleParameters.unflattened(perExpertModel.sanitize(weights: perExpertOnly)), verify: [.all])
 
         let conflicts: [[(String, MLXArray)]] = [
             [("model.layers.0.mlp.experts.down_proj.weight", MLXArray.zeros([2, 16, 8]))],
@@ -395,6 +402,100 @@ extension Frontier2027ReviewR1Tests {
         try MLX.save(arrays: [dupKey: try #require(matWeights[dupKey])], url: natDup.appending(component: "model-00002.safetensors"))
         await #expect(throws: BasaltError.self) {
             _ = try await ModelContainerLoadRequest.loadResidentContainer(from: natDup, tokenizerLoader: ByteTokenizerLoader())
+        }
+    }
+}
+
+extension Frontier2027ReviewR1Tests {
+    @Test("Nested index shards, unreadable selected headers, and InjectedBiasLoader enforce Frontier 2027 collision preflight")
+    func nestedIndexUnreadableHeadersAndInjectedBiasPreflight() async throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appending(component: "r3-preflight-\(UUID().uuidString)")
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let matJSON = """
+        {"model_type":"matformer","architectures":["MatFormerForCausalLM"],"vocab_size":64,"hidden_size":32,"intermediate_size":64,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"tie_word_embeddings":true}
+        """
+        let matData = Data(matJSON.utf8)
+        let matModel = try MatFormerModel(configurationData: matData)
+        eval(matModel)
+        let matWeights = Dictionary(uniqueKeysWithValues: matModel.parameters().flattened())
+        let dupKey = try #require(matWeights.keys.sorted().first)
+        let dupTensor = try #require(matWeights[dupKey])
+        let matKeys = matWeights.keys.sorted()
+        let splitAt = max(1, matKeys.count / 2)
+        let partA = Dictionary(uniqueKeysWithValues: matKeys.prefix(splitAt).compactMap { k in matWeights[k].map { (k, $0) } })
+        let partB = Dictionary(uniqueKeysWithValues: matKeys.dropFirst(splitAt).compactMap { k in matWeights[k].map { (k, $0) } })
+
+        let nestedOk = tmp.appending(component: "nested-native-ok")
+        let nestedDup = tmp.appending(component: "nested-native-dup")
+        let unreadableDir = tmp.appending(component: "unreadable-shard")
+        for d in [nestedOk, nestedDup, unreadableDir] {
+            try fm.createDirectory(at: d.appending(component: "shards"), withIntermediateDirectories: true)
+            try matData.write(to: d.appending(component: "config.json"))
+        }
+        var wm: [String: String] = [:]
+        for k in partA.keys { wm[k] = "shards/a.safetensors" }
+        for k in partB.keys { wm[k] = "shards/b.safetensors" }
+        let idxData = try JSONSerialization.data(withJSONObject: ["weight_map": wm])
+        try idxData.write(to: nestedOk.appending(component: "model.safetensors.index.json"))
+        try MLX.save(arrays: partA, url: nestedOk.appending(path: "shards/a.safetensors"))
+        try MLX.save(arrays: partB, url: nestedOk.appending(path: "shards/b.safetensors"))
+        _ = try await ModelContainerLoadRequest.loadResidentContainer(from: nestedOk, tokenizerLoader: ByteTokenizerLoader())
+
+        try idxData.write(to: nestedDup.appending(component: "model.safetensors.index.json"))
+        try MLX.save(arrays: partA, url: nestedDup.appending(path: "shards/a.safetensors"))
+        var partBDup = partB
+        partBDup[dupKey] = MLXArray.zeros(dupTensor.shape, dtype: dupTensor.dtype)
+        try MLX.save(arrays: partBDup, url: nestedDup.appending(path: "shards/b.safetensors"))
+        await #expect(throws: BasaltError.self) {
+            _ = try await ModelContainerLoadRequest.loadResidentContainer(from: nestedDup, tokenizerLoader: ByteTokenizerLoader())
+        }
+
+        try Data("not-a-safetensors".utf8).write(to: unreadableDir.appending(component: "model.safetensors"))
+        await #expect(throws: BasaltError.self) {
+            _ = try await ModelContainerLoadRequest.loadResidentContainer(from: unreadableDir, tokenizerLoader: ByteTokenizerLoader())
+        }
+
+        let titansData = Data(Self.titansWrapperJSON.utf8)
+        let titansTemplate = try withRandomState(MLXRandom.RandomState(seed: 223)) { try TitansModel(wrapperConfigurationData: titansData) }
+        eval(titansTemplate)
+        let titansW = Dictionary(uniqueKeysWithValues: titansTemplate.parameters().flattened())
+        let ovNested = tmp.appending(component: "nested-override-dup")
+        try fm.createDirectory(at: ovNested.appending(component: "shards"), withIntermediateDirectories: true)
+        try titansData.write(to: ovNested.appending(component: "config.json"))
+        let tKey = try #require(titansW.keys.sorted().first)
+        var tWm: [String: String] = [:]
+        for k in titansW.keys { tWm[k] = "shards/a.safetensors" }
+        tWm["__extra__"] = "shards/b.safetensors"
+        try JSONSerialization.data(withJSONObject: ["weight_map": tWm]).write(to: ovNested.appending(component: "model.safetensors.index.json"))
+        try MLX.save(arrays: titansW, url: ovNested.appending(path: "shards/a.safetensors"))
+        try MLX.save(arrays: [tKey: try #require(titansW[tKey])], url: ovNested.appending(path: "shards/b.safetensors"))
+        await #expect(throws: BasaltError.self) {
+            _ = try await MLXInferenceEngine.loadFrontier2027OverrideContainer(from: ovNested, tokenizerLoader: ByteTokenizerLoader())
+        }
+
+        let biasJSON = """
+        {"model_type":"matformer","architectures":["MatFormerForCausalLM"],"basalt_injected_biases":true,"vocab_size":64,"hidden_size":32,"intermediate_size":64,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"tie_word_embeddings":true}
+        """
+        let biasData = Data(biasJSON.utf8)
+        let biasOk = tmp.appending(component: "bias-ok")
+        let biasDup = tmp.appending(component: "bias-dup")
+        for d in [biasOk, biasDup] {
+            try fm.createDirectory(at: d, withIntermediateDirectories: true)
+            try biasData.write(to: d.appending(component: "config.json"))
+        }
+        try MLX.save(arrays: matWeights, url: biasOk.appending(component: "model.safetensors"))
+        _ = try #require(try await InjectedBiasLoader.loadContainer(from: biasOk, tokenizerLoader: ByteTokenizerLoader()))
+
+        try MLX.save(arrays: matWeights, url: biasDup.appending(component: "model-00001.safetensors"))
+        try MLX.save(arrays: [dupKey: MLXArray.zeros(dupTensor.shape, dtype: dupTensor.dtype)], url: biasDup.appending(component: "model-00002.safetensors"))
+        do {
+            _ = try await InjectedBiasLoader.loadContainer(from: biasDup, tokenizerLoader: ByteTokenizerLoader())
+            Issue.record("Expected collision rejection in InjectedBiasLoader")
+        } catch let err as BasaltError {
+            #expect(err.localizedDescription.contains("Conflicting canonical weight keys"))
         }
     }
 }

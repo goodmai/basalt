@@ -75,7 +75,7 @@ extension MLXInferenceEngine {
         await registerAliases()
         let headerSummary = BaseConfiguration.PerLayerQuantization.safetensorsHeaderSummary(in: directory)
         let model = try await createFrontier2027OverrideModel(detectedType: detectedType, rawConfig: rawConfig)
-        try preflightFrontier2027Checkpoint(model: model, allKeys: headerSummary.allKeys)
+        try preflightFrontier2027Checkpoint(model: model, headerSummary: headerSummary)
         try InjectedBiasLoader.installIfPresent(in: directory, model: model)
         if let perLayer = base.perLayerQuantization {
             try perLayer.installUntouchedQuantized(
@@ -108,8 +108,23 @@ extension MLXInferenceEngine {
 
     static func preflightFrontier2027Checkpoint(
         model: any LanguageModel,
-        allKeys: [String]
+        headerSummary: SafetensorsHeaderSummary
     ) throws(BasaltError) {
+        if !headerSummary.unsafeIndexedShards.isEmpty {
+            let preview = headerSummary.unsafeIndexedShards.prefix(4).joined(separator: ", ")
+            throw .modelConfigurationInvalid(
+                path: "model.safetensors.index.json",
+                reason: "Unsafe indexed shard path outside checkpoint directory: \(preview)"
+            )
+        }
+        if !headerSummary.unreadableShards.isEmpty {
+            let preview = headerSummary.unreadableShards.prefix(4).joined(separator: ", ")
+            throw .modelConfigurationInvalid(
+                path: preview,
+                reason: "Unreadable safetensors header in selected weight shard: \(preview)"
+            )
+        }
+        let allKeys = headerSummary.allKeys
         if let titans = model as? TitansModel {
             try titans.validateWrapperMemoryCoverage(rawKeys: allKeys)
         }
