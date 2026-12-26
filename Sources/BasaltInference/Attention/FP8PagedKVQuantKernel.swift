@@ -20,7 +20,7 @@ package enum FP8PagedKVQuantKernel {
         else { return nil }
         let shapes = MLXArray([Int32(batch), Int32(kvHeads), Int32(seqLen), Int32(headDim)])
         let outputs = fp8QuantizeKernel(
-            [contiguous(tensor), shapes],
+            [tensor, shapes],
             template: [("T", tensor.dtype), ("IS_E5M2", format == .e5m2)],
             grid: (32, kvHeads, bt.partialValue),
             threadGroup: (32, 1, 1),

@@ -214,16 +214,9 @@ package enum FP8PagedKVMetaKernels {
             Int32(headDim), Int32(blockSize), Int32(maxBlocks),
         ])
         let params = MLXArray([scale])
-        let qContig = contiguous(q)
-        let kContig = contiguous(cache.kPool)
-        let vContig = contiguous(cache.vPool)
-        let ksContig = contiguous(cache.kScales)
-        let vsContig = contiguous(cache.vScales)
-        let btContig = contiguous(cache.blockTables)
-        let slContig = contiguous(cache.seqLens)
         let numSG = 8
         return fp8PagedSDPAKernel(
-            [qContig, kContig, vContig, ksContig, vsContig, btContig, slContig, shapes, params],
+            [q, cache.kPool, cache.vPool, cache.kScales, cache.vScales, cache.blockTables, cache.seqLens, shapes, params],
             template: [
                 ("T", q.dtype),
                 ("CHUNKS", chunks),

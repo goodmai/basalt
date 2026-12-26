@@ -5,8 +5,16 @@ import MLX
 package enum FP8PagedSplitKVKernels {
     private static let numSimdgroups = 4
     private static let maxSplits = 32
-    private static let maxHeadsPerGroup = 2
     private static let supportedDTypes: Set<DType> = [.float32, .float16, .bfloat16]
+
+    package static func headsPerGroup(gqaRatio: Int, headDim: Int) -> Int {
+        let cap = headDim <= 256 ? 4 : 2
+        let upper = min(cap, max(1, gqaRatio))
+        for candidate in stride(from: upper, through: 1, by: -1) where gqaRatio.isMultiple(of: candidate) {
+            return candidate
+        }
+        return 1
+    }
 
     package static func splitCount(forMaxBlocks maxBlocks: Int, numKVHeads: Int) -> Int {
         let targetTGs = 128
@@ -51,9 +59,8 @@ package enum FP8PagedSplitKVKernels {
         let numKVHeads = cache.kPool.dim(2)
         let maxBlocks = cache.blockTables.dim(1)
         let gqaRatio = numHeads / numKVHeads
-        let headsPerTG = min(maxHeadsPerGroup, gqaRatio)
-        let subGroups = (gqaRatio + headsPerTG - 1) / headsPerTG
-        let totalGroups = numKVHeads * subGroups
+        let headsPerTG = headsPerGroup(gqaRatio: gqaRatio, headDim: headDim)
+        let totalGroups = numKVHeads * (gqaRatio / headsPerTG)
         let splits = splitCount(forMaxBlocks: maxBlocks, numKVHeads: totalGroups)
         guard batch <= Int(Int32.max) / max(1, splits) else { return nil }
         let useVec4 = headDim >= 128 && headDim.isMultiple(of: 128)
@@ -64,19 +71,18 @@ package enum FP8PagedSplitKVKernels {
             Int32(splits), Int32(tailK?.dim(2) ?? 0),
         ])
         let params = MLXArray([scale])
-        let qContig = contiguous(q)
         let cfg = Pass1Config(
             shapes: shapes, params: params, splits: splits,
             totalGroups: totalGroups, headsPerTG: headsPerTG,
             chunks: chunks, useVec4: useVec4
         )
-        let parts = runPass1(q: qContig, cache: cache, config: cfg)
+        let parts = runPass1(q: q, cache: cache, config: cfg)
         let hasTail = tailK != nil
-        let tkArr = tailK.map { contiguous($0) } ?? MLXArray.zeros([1, 1, 1, 1], dtype: q.dtype)
-        let tvArr = tailV.map { contiguous($0) } ?? MLXArray.zeros([1, 1, 1, 1], dtype: q.dtype)
+        let tkArr = tailK ?? q
+        let tvArr = tailV ?? q
         let p2Chunks = max(1, (headDim + 31) / 32)
         return fp8SplitKVPass2Kernel(
-            [qContig, parts[0], parts[1], parts[2], tkArr, tvArr, shapes, params],
+            [q, parts[0], parts[1], parts[2], tkArr, tvArr, shapes, params],
             template: [
                 ("T", q.dtype), ("TK", tkArr.dtype),
                 ("CHUNKS", p2Chunks), ("HAS_TAIL", hasTail),
@@ -107,9 +113,9 @@ package enum FP8PagedSplitKVKernels {
         let numHeads = q.dim(1)
         let headDim = q.dim(2)
         let inputs = [
-            q, contiguous(cache.kPool), contiguous(cache.vPool),
-            contiguous(cache.kScales), contiguous(cache.vScales),
-            contiguous(cache.blockTables), contiguous(cache.seqLens),
+            q, cache.kPool, cache.vPool,
+            cache.kScales, cache.vScales,
+            cache.blockTables, cache.seqLens,
             config.shapes, config.params,
         ]
         let outShapes = [
