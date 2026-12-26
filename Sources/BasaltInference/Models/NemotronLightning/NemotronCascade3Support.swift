@@ -248,13 +248,20 @@ extension NemotronLightningModel: SpeculativeCacheRewindModel {
         }
         return nil
     }
+}
 
+extension NemotronLightningModel {
     func forwardEmittingSinglePass(
         ids: MLXArray,
         cache: [any KVCache]?,
         state: LMOutput.State?,
         auxConfig: AuxCaptureConfig?
     ) -> LMOutput {
+        if let cache,
+           let compiled = forwardCompiledSingleToken(ids: ids, cache: cache, emitHidden: true, auxConfig: auxConfig)
+        {
+            return Self.emittingSingleTokenOutput(compiled, state: state, auxConfig: auxConfig, batch: ids.dim(0))
+        }
         backing.recorder.shouldRecord = auxConfig == nil
         backing.recorder.lastOutput = nil
         defer {
@@ -269,7 +276,7 @@ extension NemotronLightningModel: SpeculativeCacheRewindModel {
                 outState[mtpLastHiddenStatesKey] = hidden
                 return LMOutput(logits: logits, state: outState)
             }
-            return LMOutput(logits: logits)
+            return LMOutput(logits: logits, state: state)
         }
         if auxConfig.usesExternalProbe {
             let logits = backing.model(ids, cache: innerCache)
@@ -282,11 +289,49 @@ extension NemotronLightningModel: SpeculativeCacheRewindModel {
         )
         let logits = withBasaltForwardProbe(probe) { backing.model(ids, cache: innerCache) }
         let expected = [ids.dim(0), ids.dim(1), auxConfig.targetHiddenSize]
-        let allCaptured = auxConfig.targetLayerIds.allSatisfy { probe.capturedByLayer[$0]?.shape == expected }
+        let allCaptured = !auxConfig.targetLayerIds.isEmpty
+            && auxConfig.targetLayerIds.allSatisfy { probe.capturedByLayer[$0]?.shape == expected }
         outState[mtpLastHiddenStatesKey] = allCaptured
             ? probe.fusedAuxHidden(fallbackHiddenSize: auxConfig.targetHiddenSize, batch: ids.dim(0), seqLen: ids.dim(1))
             : nil
         return LMOutput(logits: logits, state: outState)
+    }
+
+    private static func emittingSingleTokenOutput(
+        _ compiled: NemotronCompiledStepOutput,
+        state: LMOutput.State?,
+        auxConfig: AuxCaptureConfig?,
+        batch: Int
+    ) -> LMOutput {
+        var outState = state ?? LMOutput.State()
+        if let auxConfig {
+            outState[mtpLastHiddenStatesKey] = fuseSingleStepLayers(
+                compiled.captured,
+                auxConfig: auxConfig,
+                batch: batch
+            )
+        } else if let hidden = compiled.finalHidden {
+            outState[mtpLastHiddenStatesKey] = hidden
+        }
+        return LMOutput(logits: compiled.logits, state: outState)
+    }
+
+    private static func fuseSingleStepLayers(
+        _ captured: [Int: MLXArray],
+        auxConfig: AuxCaptureConfig,
+        batch: Int
+    ) -> MLXArray? {
+        guard !auxConfig.targetLayerIds.isEmpty else { return nil }
+        let expectedShape = [batch, 1, auxConfig.targetHiddenSize]
+        var parts: [MLXArray] = []
+        parts.reserveCapacity(auxConfig.targetLayerIds.count)
+        for layerID in auxConfig.targetLayerIds {
+            guard let tensor = captured[layerID], tensor.shape == expectedShape else {
+                return nil
+            }
+            parts.append(tensor)
+        }
+        return parts.count > 1 ? concatenated(parts, axis: -1) : parts.first
     }
 }
 
@@ -408,7 +453,7 @@ extension NemotronLightningModel {
         }
         let logits = logitSteps.count == 1 ? logitSteps[0] : concatenated(logitSteps, axis: 1)
         guard emitHidden else {
-            return LMOutput(logits: logits, state: nil)
+            return LMOutput(logits: logits, state: state)
         }
         var outState = state ?? LMOutput.State()
         if let activeAux {
@@ -432,12 +477,13 @@ extension NemotronLightningModel {
         auxConfig: AuxCaptureConfig?,
         emitHidden: Bool
     ) -> (logits: MLXArray, hidden: MLXArray?, captured: [Int: MLXArray]) {
-        if !emitHidden, auxConfig == nil, !training, currentBasaltForwardProbe == nil,
-           !(configuration.nGroup > 1 && configuration.topkGroup < configuration.nGroup),
-           stepTokens.dim(0) == 1,
-           let compiled = forwardCompiledSingleToken(ids: stepTokens, cache: cache)
-        {
-            return (compiled, nil, [:])
+        if let compiled = forwardCompiledSingleToken(
+            ids: stepTokens,
+            cache: cache,
+            emitHidden: emitHidden,
+            auxConfig: auxConfig
+        ) {
+            return (compiled.logits, compiled.finalHidden, compiled.captured)
         }
         let innerCache = Self.backingCache(for: cache)
         backing.recorder.lastOutput = nil
@@ -469,7 +515,7 @@ extension NemotronLightningModel {
                   steps.allSatisfy({ $0.shape == expectedStepShape }) else {
                 return nil
             }
-            parts.append(concatenated(steps, axis: 1))
+            parts.append(steps.count == 1 ? steps[0] : concatenated(steps, axis: 1))
         }
         return parts.count > 1 ? concatenated(parts, axis: -1) : parts.first
     }

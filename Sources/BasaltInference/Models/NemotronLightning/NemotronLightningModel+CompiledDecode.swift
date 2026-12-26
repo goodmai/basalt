@@ -63,6 +63,17 @@ enum NemotronLayerPlan {
     case moe(NemotronMoELayerPlan)
 }
 
+struct NemotronSegmentLayer {
+    let layerIndex: Int
+    let plan: NemotronLayerPlan
+}
+
+struct NemotronAttentionStep {
+    let layerIndex: Int
+    let cacheIndex: Int
+    let plan: NemotronAttnLayerPlan
+}
+
 struct NemotronMambaCacheSlot {
     let cacheIndex: Int
     let convDim: Int
@@ -73,7 +84,7 @@ struct NemotronMambaCacheSlot {
 }
 
 struct NemotronCompiledSegment {
-    let layers: [NemotronLayerPlan]
+    let layers: [NemotronSegmentLayer]
     let modules: [Module]
     let mambaSlots: [NemotronMambaCacheSlot]
 }
@@ -83,20 +94,33 @@ struct NemotronCompiledDecodePlan {
     let normF: RMSNorm
     let lmHead: Linear?
     let segments: [NemotronCompiledSegment]
-    let attentions: [(cacheIndex: Int, plan: NemotronAttnLayerPlan)]
+    let attentions: [NemotronAttentionStep]
     let expectedCacheCount: Int
     let firstAttentionCacheIndex: Int?
+}
+
+struct NemotronSegmentRunnerKey: Hashable, Sendable {
+    let segmentIndex: Int
+    let capturedLocalOffsets: [Int]
+    let tapStyle: DFlashTapStyle?
+}
+
+struct NemotronCompiledStepOutput {
+    let logits: MLXArray
+    let finalHidden: MLXArray?
+    let captured: [Int: MLXArray]
 }
 
 package final class NemotronCompiledDecodeCache: CompiledTraceInvalidating {
     private var plan: NemotronCompiledDecodePlan?
     private var attempted = false
-    private var segmentRunners: [(([MLXArray]) -> [MLXArray])?] = []
+    private var segmentRunners: [NemotronSegmentRunnerKey: ([MLXArray]) -> [MLXArray]] = [:]
     package private(set) var compiledSegmentExecutions = 0
     package private(set) var invalidationCount = 0
 
     package var hasResolvedPlan: Bool { attempted && plan != nil }
     package var nonEmptySegmentCount: Int { plan?.segments.filter { !$0.layers.isEmpty }.count ?? 0 }
+    package var cachedRunnerCount: Int { segmentRunners.count }
 
     package init() {}
 
@@ -116,22 +140,34 @@ package final class NemotronCompiledDecodeCache: CompiledTraceInvalidating {
         attempted = true
         let extracted = NemotronDecodePlanner.extract(from: model)
         plan = extracted
-        if let extracted {
-            segmentRunners = Array(repeating: nil, count: extracted.segments.count)
-        }
         return extracted
     }
 
-    func runner(for index: Int, segment: NemotronCompiledSegment) -> (([MLXArray]) -> [MLXArray])? {
-        if let existing = segmentRunners[index] {
+    func runner(
+        for index: Int,
+        segment: NemotronCompiledSegment,
+        capturedLocalOffsets: [Int] = [],
+        tapStyle: DFlashTapStyle? = nil
+    ) -> ([MLXArray]) -> [MLXArray] {
+        let normalizedTapStyle = capturedLocalOffsets.isEmpty ? nil : tapStyle
+        let key = NemotronSegmentRunnerKey(
+            segmentIndex: index,
+            capturedLocalOffsets: capturedLocalOffsets,
+            tapStyle: normalizedTapStyle
+        )
+        if let existing = segmentRunners[key] {
             return existing
         }
         let weights = segment.modules.flatMap { $0.innerState() }
         let layers = segment.layers
         let compiled = MLX.compile(inputs: [weights], shapeless: false) { args in
-            NemotronDecodeExecutor.runPureSegment(args: args, layers: layers)
+            NemotronDecodeExecutor.runPureSegment(
+                args: args,
+                layers: layers,
+                capturedLocalOffsets: capturedLocalOffsets
+            )
         }
-        segmentRunners[index] = compiled
+        segmentRunners[key] = compiled
         return compiled
     }
 }
@@ -146,11 +182,9 @@ private enum NemotronDecodePlanner {
               !layerItems.isEmpty
         else { return nil }
         var state = SegmentBuilder()
-        var cacheCount = 0
-        var firstAttnIdx: Int?
-        for item in layerItems {
+        for (layerIndex, item) in layerItems.enumerated() {
             guard case .value(let layerMod) = item,
-                  appendLayer(layerMod, config: model.configuration, state: &state, cacheCount: &cacheCount, firstAttnIdx: &firstAttnIdx)
+                  appendLayer(layerMod, layerIndex: layerIndex, config: model.configuration, state: &state)
             else { return nil }
         }
         let finalSeg = state.flush()
@@ -163,17 +197,19 @@ private enum NemotronDecodePlanner {
             lmHead: head,
             segments: state.segments,
             attentions: state.attentions,
-            expectedCacheCount: cacheCount,
-            firstAttentionCacheIndex: firstAttnIdx
+            expectedCacheCount: state.cacheCount,
+            firstAttentionCacheIndex: state.firstAttentionCacheIndex
         )
     }
 
     private struct SegmentBuilder {
-        var layers: [NemotronLayerPlan] = []
+        var layers: [NemotronSegmentLayer] = []
         var modules: [Module] = []
         var mambaSlots: [NemotronMambaCacheSlot] = []
         var segments: [NemotronCompiledSegment] = []
-        var attentions: [(cacheIndex: Int, plan: NemotronAttnLayerPlan)] = []
+        var attentions: [NemotronAttentionStep] = []
+        var cacheCount = 0
+        var firstAttentionCacheIndex: Int?
 
         mutating func flush() -> NemotronCompiledSegment {
             let seg = NemotronCompiledSegment(layers: layers, modules: modules, mambaSlots: mambaSlots)
@@ -186,10 +222,9 @@ private enum NemotronDecodePlanner {
 
     private static func appendLayer(
         _ layerMod: Module,
+        layerIndex: Int,
         config: NemotronHConfiguration,
-        state: inout SegmentBuilder,
-        cacheCount: inout Int,
-        firstAttnIdx: inout Int?
+        state: inout SegmentBuilder
     ) -> Bool {
         let children = layerMod.children()
         guard let norm = children[unwrapping: "norm"] as? RMSNorm,
@@ -198,31 +233,31 @@ private enum NemotronDecodePlanner {
         let mc = mixer.children()
         if mc[unwrapping: "conv1d"] != nil {
             guard let mamba = NemotronMambaPlanner.extract(norm: norm, mixer: mixer, config: config) else { return false }
-            state.layers.append(.mamba(mamba))
+            state.layers.append(NemotronSegmentLayer(layerIndex: layerIndex, plan: .mamba(mamba)))
             state.modules.append(contentsOf: [norm, mixer])
             state.mambaSlots.append(NemotronMambaCacheSlot(
-                cacheIndex: cacheCount, convDim: mamba.convDim, kernelSize: mamba.kernelSize,
+                cacheIndex: state.cacheCount, convDim: mamba.convDim, kernelSize: mamba.kernelSize,
                 numHeads: mamba.numHeads, headDim: mamba.headDim, ssmStateSize: mamba.ssmStateSize
             ))
-            cacheCount += 1
+            state.cacheCount += 1
             return true
         }
         if mc[unwrapping: "q_proj"] != nil {
             guard let attn = extractAttn(norm: norm, mixer: mixer, config: config) else { return false }
             state.segments.append(state.flush())
-            if firstAttnIdx == nil { firstAttnIdx = cacheCount }
-            state.attentions.append((cacheIndex: cacheCount, plan: attn))
-            cacheCount += 1
+            if state.firstAttentionCacheIndex == nil { state.firstAttentionCacheIndex = state.cacheCount }
+            state.attentions.append(NemotronAttentionStep(layerIndex: layerIndex, cacheIndex: state.cacheCount, plan: attn))
+            state.cacheCount += 1
             return true
         }
         if mc[unwrapping: "switch_mlp"] != nil {
             guard let moe = extractMoE(norm: norm, mixer: mixer, config: config) else { return false }
-            state.layers.append(.moe(moe))
+            state.layers.append(NemotronSegmentLayer(layerIndex: layerIndex, plan: .moe(moe)))
             state.modules.append(contentsOf: [norm, mixer])
             return true
         }
         guard let mlp = extractMLP(norm: norm, mixer: mixer) else { return false }
-        state.layers.append(.mlp(mlp))
+        state.layers.append(NemotronSegmentLayer(layerIndex: layerIndex, plan: .mlp(mlp)))
         state.modules.append(contentsOf: [norm, mixer])
         return true
     }
@@ -371,213 +406,5 @@ private enum NemotronMambaPlanner {
               dtBias.shape == [numHeads], dParam.shape == [numHeads]
         else { return nil }
         return (aLog, dtBias, dParam, normWeight)
-    }
-}
-
-private enum NemotronDecodeExecutor {
-    static func runPureSegment(args: [MLXArray], layers: [NemotronLayerPlan]) -> [MLXArray] {
-        var hidden = args[0]
-        var stateCursor = 1
-        var nextStates: [MLXArray] = []
-        for layer in layers {
-            switch layer {
-            case .mamba(let mamba):
-                let convState = args[stateCursor]
-                let ssmState = args[stateCursor + 1]
-                stateCursor += 2
-                let res = runMamba(mamba.norm(hidden), plan: mamba, convState: convState, ssmState: ssmState)
-                hidden = hidden + res.output
-                nextStates.append(res.nextConv)
-                nextStates.append(res.nextSSM)
-            case .mlp(let mlp):
-                hidden = hidden + mlp.downProj(relu2(mlp.upProj(mlp.norm(hidden))))
-            case .moe(let moe):
-                hidden = hidden + runMoE(moe.norm(hidden), plan: moe)
-            }
-        }
-        return [hidden] + nextStates
-    }
-
-    static func runAttention(
-        _ attn: NemotronAttnLayerPlan,
-        hidden: MLXArray,
-        cache: KVCache,
-        mask: MLXFast.ScaledDotProductAttentionMaskMode
-    ) -> MLXArray {
-        let normH = attn.norm(hidden)
-        let q = attn.wq(normH).reshaped(1, 1, attn.numHeads, attn.headDim).transposed(0, 2, 1, 3)
-        let k = attn.wk(normH).reshaped(1, 1, attn.numKVHeads, attn.headDim).transposed(0, 2, 1, 3)
-        let v = attn.wv(normH).reshaped(1, 1, attn.numKVHeads, attn.headDim).transposed(0, 2, 1, 3)
-        let out = attentionWithCacheUpdate(queries: q, keys: k, values: v, cache: cache, scale: attn.scale, mask: mask)
-            .transposed(0, 2, 1, 3)
-            .reshaped(1, 1, -1)
-        return hidden + attn.wo(out)
-    }
-
-    private static func runMamba(
-        _ x: MLXArray,
-        plan: NemotronMambaLayerPlan,
-        convState: MLXArray,
-        ssmState: MLXArray
-    ) -> (output: MLXArray, nextConv: MLXArray, nextSSM: MLXArray) {
-        let projected = plan.inProj(x)
-        let convReq = Mamba2ConvSiluRequest(
-            projected: projected,
-            convState: convState,
-            convWeight: plan.conv1d.weight,
-            convBias: plan.conv1d.bias,
-            convOffset: plan.intermediateSize
-        )
-        let conv = FusedMamba2DecodeKernel.convSiluStep(convReq)
-        let ssmReq = Mamba2SSMGatedRequest(
-            convOut: conv.convOut,
-            projected: projected,
-            stateIn: ssmState,
-            params: Mamba2SSMParameters(
-                aLog: plan.aLog,
-                dtBias: plan.dtBias,
-                dParam: plan.dParam,
-                dtLimits: plan.dtLimits
-            ),
-            geometry: Mamba2SSMGeometry(
-                numHeads: plan.numHeads,
-                numGroups: plan.numGroups,
-                headDim: plan.headDim,
-                ssmStateSize: plan.ssmStateSize,
-                dtOffset: plan.intermediateSize + plan.convDim
-            )
-        )
-        let ssm = FusedMamba2DecodeKernel.ssmGatedStep(ssmReq)
-        let unflat = ssm.gatedY.reshaped([1, 1, plan.numGroups, plan.groupSize])
-        let normed = MLXFast.rmsNorm(unflat, weight: plan.normOnes, eps: plan.normEps)
-        let normOut = (plan.normWeight * normed.reshaped([1, 1, plan.intermediateSize])).asType(x.dtype)
-        return (plan.outProj(normOut), conv.nextConvState, ssm.nextState)
-    }
-
-    private static func runMoE(_ x: MLXArray, plan: NemotronMoELayerPlan) -> MLXArray {
-        let logits = matmul(x.asType(plan.gateWeight.dtype), plan.gateWeight.T)
-        let routed = NemotronFastRouter.route(logits, expertBias: plan.gateBias, config: plan.routerConfig, training: false)
-        let latentIn = plan.fc1LatentProj.map { $0(x) } ?? x
-        var y: MLXArray
-        if routed.indices.size < 64, let fused = tryFusedDownReduce(latentIn, routed: routed, plan: plan) {
-            y = plan.fc2LatentProj.map { $0(fused) } ?? fused
-        } else {
-            let expanded = MLX.expandedDimensions(latentIn, axes: [-2, -3])
-            let activated = (routed.indices.size < 64
-                ? NemotronReLU2SwitchMLP.fusedFC1ReLU2(plan.fc1, x: expanded, indices: routed.indices)
-                : nil) ?? relu2(plan.fc1(expanded, routed.indices, sortedIndices: false))
-            let expertOut = plan.fc2(activated, routed.indices, sortedIndices: false).squeezed(axis: -2)
-            y = weightedExpertSum(expertOut, routed.weights).asType(expertOut.dtype)
-            if let fc2Latent = plan.fc2LatentProj {
-                y = fc2Latent(y)
-            }
-        }
-        if let sharedUp = plan.sharedUp, let sharedDown = plan.sharedDown {
-            y = y + sharedDown(relu2(sharedUp(x)))
-        }
-        return y
-    }
-
-    private static func tryFusedDownReduce(
-        _ x: MLXArray,
-        routed: FusedMoERouterOutput,
-        plan: NemotronMoELayerPlan
-    ) -> MLXArray? {
-        guard let extracted = NemotronReLU2SwitchMLP.extractAffineSwitch(plan.fc2) else { return nil }
-        let expanded = MLX.expandedDimensions(x, axes: [-2, -3])
-        let h1 = plan.fc1(expanded, routed.indices, sortedIndices: false).squeezed(axis: -2)
-        let req = MoEReLU2DownReduceRequest(
-            hidden: h1,
-            indices: routed.indices,
-            routerWeights: routed.weights,
-            weights: extracted.weights,
-            transform: extracted.transform
-        )
-        guard FusedMoEReLU2Kernel.supportsDownReduce(req) else { return nil }
-        return FusedMoEReLU2Kernel.relu2DownReduce(req)
-    }
-
-    private static func relu2(_ x: MLXArray) -> MLXArray {
-        let clamped = maximum(x, MLXArray(0, dtype: x.dtype))
-        return clamped * clamped
-    }
-}
-
-extension NemotronLightningModel {
-    func forwardCompiledSingleToken(ids: MLXArray, cache: [KVCache]) -> MLXArray? {
-        guard Device.defaultDevice() == .gpu,
-              let plan = compiledDecode.resolvePlan(for: self),
-              cache.count == plan.expectedCacheCount,
-              canRunCompiledDecode(cache: cache, plan: plan)
-        else { return nil }
-        var hidden = plan.embeddings(ids)
-        let attentionMask = plan.firstAttentionCacheIndex.map {
-            createAttentionMask(h: hidden, cache: cache[$0])
-        } ?? .none
-        for segIdx in 0 ..< plan.segments.count {
-            let segment = plan.segments[segIdx]
-            if !segment.layers.isEmpty {
-                hidden = executeSegment(index: segIdx, segment: segment, hidden: hidden, cache: cache)
-            }
-            if segIdx < plan.attentions.count {
-                let attn = plan.attentions[segIdx]
-                hidden = NemotronDecodeExecutor.runAttention(attn.plan, hidden: hidden, cache: cache[attn.cacheIndex], mask: attentionMask)
-            }
-        }
-        let normed = plan.normF(hidden)
-        return plan.lmHead.map { $0(normed) } ?? plan.embeddings.asLinear(normed)
-    }
-
-    private func canRunCompiledDecode(cache: [KVCache], plan: NemotronCompiledDecodePlan) -> Bool {
-        for segment in plan.segments {
-            for slot in segment.mambaSlots {
-                guard let mamba = Self.unwrapMambaCache(cache[slot.cacheIndex]),
-                      mamba.makeMask(N: 1) == nil
-                else { return false }
-                if let conv = mamba[0],
-                   conv.shape != [1, slot.kernelSize - 1, slot.convDim] {
-                    return false
-                }
-                if let ssm = mamba[1],
-                   ssm.shape != [1, slot.numHeads, slot.headDim, slot.ssmStateSize] {
-                    return false
-                }
-            }
-        }
-        return true
-    }
-
-    private func executeSegment(
-        index: Int,
-        segment: NemotronCompiledSegment,
-        hidden: MLXArray,
-        cache: [KVCache]
-    ) -> MLXArray {
-        guard let runner = compiledDecode.runner(for: index, segment: segment) else { return hidden }
-        var args: [MLXArray] = [hidden]
-        var mambas: [MambaCache] = []
-        args.reserveCapacity(1 + segment.mambaSlots.count * 2)
-        mambas.reserveCapacity(segment.mambaSlots.count)
-        for slot in segment.mambaSlots {
-            guard let mamba = Self.unwrapMambaCache(cache[slot.cacheIndex]) else { return hidden }
-            mambas.append(mamba)
-            let conv = mamba[0] ?? MLXArray.zeros([1, slot.kernelSize - 1, slot.convDim], dtype: hidden.dtype)
-            let ssm = mamba[1] ?? MLXArray.zeros([1, slot.numHeads, slot.headDim, slot.ssmStateSize], dtype: .float32)
-            args.append(conv)
-            args.append(ssm)
-        }
-        compiledDecode.recordSegmentExecution()
-        let outputs = runner(args)
-        for (i, mamba) in mambas.enumerated() {
-            mamba[0] = outputs[1 + i * 2]
-            mamba[1] = outputs[2 + i * 2]
-            mamba.advance(1)
-        }
-        return outputs[0]
-    }
-
-    private static func unwrapMambaCache(_ entry: KVCache) -> MambaCache? {
-        if let wrapped = entry as? NemotronMambaCache { return wrapped.inner }
-        return entry as? MambaCache
     }
 }

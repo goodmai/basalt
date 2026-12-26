@@ -394,13 +394,11 @@ public final class NemotronLightningModel: Module, LLMModel, KVCacheDimensionPro
             ).logits
             return was1D ? logits.squeezed(axis: 0) : logits
         }
-        if let cache, !training, currentBasaltForwardProbe == nil,
-           !(configuration.nGroup > 1 && configuration.topkGroup < configuration.nGroup),
-           seqLen == 1, ids.dim(0) == 1,
-           let logits = forwardCompiledSingleToken(ids: ids, cache: cache)
+        if let cache,
+           let compiled = forwardCompiledSingleToken(ids: ids, cache: cache, emitHidden: false, auxConfig: nil)
         {
             Self.advanceMambaOffsets(in: cache, by: 1)
-            return was1D ? logits.squeezed(axis: 0) : logits
+            return was1D ? compiled.logits.squeezed(axis: 0) : compiled.logits
         }
         let innerCache = Self.backingCache(for: cache)
         let logits = backing.model(inputs, cache: innerCache)
@@ -414,7 +412,7 @@ public final class NemotronLightningModel: Module, LLMModel, KVCacheDimensionPro
         syncBackingTopModules()
         let emit = state?[mtpEmitFlagKey] ?? false
         guard emit else {
-            return LMOutput(logits: callAsFunction(input.tokens, cache: cache))
+            return LMOutput(logits: callAsFunction(input.tokens, cache: cache), state: state)
         }
         let ids = input.tokens.ndim == 1 ? input.tokens[.newAxis] : input.tokens
         let auxConfig = resolveAuxCaptureConfig()
