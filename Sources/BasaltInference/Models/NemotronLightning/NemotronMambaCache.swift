@@ -141,6 +141,20 @@ public final class NemotronMambaCache: KVCache {
         pushCheckpoint()
     }
 
+    package func recordArmedSteps(convStates: [MLXArray], recurrentStates: [MLXArray]) {
+        let steps = min(convStates.count, recurrentStates.count)
+        guard steps > 0 else { return }
+        for idx in 0 ..< steps {
+            let conv = contiguous(convStates[idx])
+            let ssm = contiguous(recurrentStates[idx])
+            inner[0] = conv
+            inner[1] = ssm
+            inner.offset += 1
+            roundWritten += 1
+            pushCheckpoint()
+        }
+    }
+
     private func pushCheckpoint() {
         checkpoints.append(Checkpoint(
             convState: inner[0].map { contiguous($0) },

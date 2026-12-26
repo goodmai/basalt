@@ -86,12 +86,14 @@ struct NemotronCompiledHiddenCapture1692Tests {
         NemotronLightningModel.armRewind(in: eagerCache)
         let verifyTokens = MLXArray([Int32(27), 31, 35, 39]).reshaped(1, 4)
         let execBeforeArmed = compiled.compiledDecode.compiledSegmentExecutions
+        let batchBeforeArmed = compiled.compiledDecode.compiledBatchedArmedExecutions
         let armC = compiled(LMInput.Text(tokens: verifyTokens), cache: compiledCache, state: emitState)
         let armE = eager(LMInput.Text(tokens: verifyTokens), cache: eagerCache, state: emitState)
         try Self.expectOutputParity(compiled: armC, eager: armE)
         #expect(armC.state?[mtpEmitFlagKey] == true)
         if Device.defaultDevice() == .gpu {
-            #expect(compiled.compiledDecode.compiledSegmentExecutions - execBeforeArmed == 4 * compiled.compiledDecode.nonEmptySegmentCount)
+            #expect(compiled.compiledDecode.compiledSegmentExecutions - execBeforeArmed == compiled.compiledDecode.nonEmptySegmentCount)
+            #expect(compiled.compiledDecode.compiledBatchedArmedExecutions - batchBeforeArmed == compiled.compiledDecode.nonEmptySegmentCount)
         }
 
         #expect(trimPromptCache(compiledCache, numTokens: 2) == 2)
@@ -145,12 +147,14 @@ struct NemotronCompiledHiddenCapture1692Tests {
             NemotronLightningModel.armRewind(in: eagerCache)
             let verifyBlock = MLXArray([Int32(18), 22, 26, 30]).reshaped(1, 4)
             let execBeforeVerify = compiled.compiledDecode.compiledSegmentExecutions
+            let batchBeforeVerify = compiled.compiledDecode.compiledBatchedArmedExecutions
             let verC = compiled(LMInput.Text(tokens: verifyBlock), cache: compiledCache, state: emitState)
             let verE = eager(LMInput.Text(tokens: verifyBlock), cache: eagerCache, state: emitState)
             try Self.expectOutputParity(compiled: verC, eager: verE)
             #expect(verC.state?[mtpLastHiddenStatesKey]?.shape == [1, 4, 64 * targetLayerIds.count])
             if Device.defaultDevice() == .gpu {
-                #expect(compiled.compiledDecode.compiledSegmentExecutions - execBeforeVerify == 4 * compiled.compiledDecode.nonEmptySegmentCount)
+                #expect(compiled.compiledDecode.compiledSegmentExecutions - execBeforeVerify == compiled.compiledDecode.nonEmptySegmentCount)
+                #expect(compiled.compiledDecode.compiledBatchedArmedExecutions - batchBeforeVerify == compiled.compiledDecode.nonEmptySegmentCount)
                 #expect(eager.compiledDecode.compiledSegmentExecutions == 0)
             }
 
@@ -200,12 +204,14 @@ extension NemotronCompiledHiddenCapture1692Tests {
         NemotronLightningModel.armRewind(in: eagerCache)
         let verify = MLXArray([Int32(16), 20, 24, 28]).reshaped(1, 4)
         let execBefore = compiled.compiledDecode.compiledSegmentExecutions
+        let batchBefore = compiled.compiledDecode.compiledBatchedArmedExecutions
         let outC = compiled(LMInput.Text(tokens: verify), cache: compiledCache, state: emitState)
         let outE = eager(LMInput.Text(tokens: verify), cache: eagerCache, state: emitState)
         try Self.expectOutputParity(compiled: outC, eager: outE, tolerance: 5e-3)
         #expect(outC.state?[mtpLastHiddenStatesKey]?.shape == [1, 4, 192])
         if Device.defaultDevice() == .gpu {
-            #expect(compiled.compiledDecode.compiledSegmentExecutions - execBefore == 4 * compiled.compiledDecode.nonEmptySegmentCount)
+            #expect(compiled.compiledDecode.compiledSegmentExecutions - execBefore == compiled.compiledDecode.nonEmptySegmentCount)
+            #expect(compiled.compiledDecode.compiledBatchedArmedExecutions - batchBefore == compiled.compiledDecode.nonEmptySegmentCount)
         }
         NemotronLightningModel.disarmRewind(in: compiledCache)
         NemotronLightningModel.disarmRewind(in: eagerCache)

@@ -101,7 +101,21 @@ struct NemotronCompiledDecodePlan {
 
 struct NemotronSegmentRunnerKey: Hashable, Sendable {
     let segmentIndex: Int
+    let seqLen: Int
     let capturedLocalOffsets: [Int]
+    let recordCheckpoints: Bool
+
+    init(
+        segmentIndex: Int,
+        seqLen: Int = 1,
+        capturedLocalOffsets: [Int] = [],
+        recordCheckpoints: Bool = false
+    ) {
+        self.segmentIndex = segmentIndex
+        self.seqLen = seqLen
+        self.capturedLocalOffsets = capturedLocalOffsets
+        self.recordCheckpoints = recordCheckpoints
+    }
 }
 
 struct NemotronCompiledStepOutput {
@@ -115,6 +129,7 @@ package final class NemotronCompiledDecodeCache: CompiledTraceInvalidating {
     private var attempted = false
     private var segmentRunners: [NemotronSegmentRunnerKey: ([MLXArray]) -> [MLXArray]] = [:]
     package private(set) var compiledSegmentExecutions = 0
+    package private(set) var compiledBatchedArmedExecutions = 0
     package private(set) var invalidationCount = 0
 
     package var hasResolvedPlan: Bool { attempted && plan != nil }
@@ -134,6 +149,11 @@ package final class NemotronCompiledDecodeCache: CompiledTraceInvalidating {
         compiledSegmentExecutions += 1
     }
 
+    func recordBatchedArmedExecution() {
+        compiledSegmentExecutions += 1
+        compiledBatchedArmedExecutions += 1
+    }
+
     func resolvePlan(for model: NemotronLightningModel) -> NemotronCompiledDecodePlan? {
         if attempted { return plan }
         attempted = true
@@ -143,21 +163,27 @@ package final class NemotronCompiledDecodeCache: CompiledTraceInvalidating {
     }
 
     func runner(
-        for index: Int,
-        segment: NemotronCompiledSegment,
-        capturedLocalOffsets: [Int] = []
+        key: NemotronSegmentRunnerKey,
+        segment: NemotronCompiledSegment
     ) -> ([MLXArray]) -> [MLXArray] {
-        let key = NemotronSegmentRunnerKey(
-            segmentIndex: index,
-            capturedLocalOffsets: capturedLocalOffsets
-        )
         if let existing = segmentRunners[key] {
             return existing
         }
         let weights = segment.modules.flatMap { $0.innerState() }
         let layers = segment.layers
+        let seqLen = key.seqLen
+        let capturedLocalOffsets = key.capturedLocalOffsets
+        let recordCheckpoints = key.recordCheckpoints
         let compiled = MLX.compile(inputs: [weights], shapeless: false) { args in
-            NemotronDecodeExecutor.runPureSegment(
+            if recordCheckpoints && seqLen > 1 {
+                return NemotronDecodeExecutor.runArmedBatchedSegment(
+                    args: args,
+                    layers: layers,
+                    seqLen: seqLen,
+                    capturedLocalOffsets: capturedLocalOffsets
+                )
+            }
+            return NemotronDecodeExecutor.runPureSegment(
                 args: args,
                 layers: layers,
                 capturedLocalOffsets: capturedLocalOffsets

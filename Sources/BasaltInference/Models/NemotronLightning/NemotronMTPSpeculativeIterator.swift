@@ -213,7 +213,9 @@ extension NemotronMTPSpeculativeIterator {
             return
         }
 
-        switch try mainModel.prepare(input, cache: mainCache, state: nil, prefill: prefill) {
+        var prefillForStateless = prefill
+        prefillForStateless.lastRowLogitsOnly = false
+        switch try mainModel.prepare(input, cache: mainCache, state: nil, prefill: prefillForStateless) {
         case .tokens(let tokens):
             let remaining = Self.sequenceLength(tokens)
             mainCacheStorage.commitProcessedTokens(inputLength - remaining)

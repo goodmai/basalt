@@ -54,25 +54,25 @@ enum NemotronDecodeExecutor {
         cache: KVCache,
         mask: MLXFast.ScaledDotProductAttentionMaskMode
     ) -> MLXArray {
+        let seqLen = hidden.dim(1)
         let normH = attn.norm(hidden)
-        let q = attn.wq(normH).reshaped(1, 1, attn.numHeads, attn.headDim).transposed(0, 2, 1, 3)
-        let k = attn.wk(normH).reshaped(1, 1, attn.numKVHeads, attn.headDim).transposed(0, 2, 1, 3)
-        let v = attn.wv(normH).reshaped(1, 1, attn.numKVHeads, attn.headDim).transposed(0, 2, 1, 3)
+        let q = attn.wq(normH).reshaped(1, seqLen, attn.numHeads, attn.headDim).transposed(0, 2, 1, 3)
+        let k = attn.wk(normH).reshaped(1, seqLen, attn.numKVHeads, attn.headDim).transposed(0, 2, 1, 3)
+        let v = attn.wv(normH).reshaped(1, seqLen, attn.numKVHeads, attn.headDim).transposed(0, 2, 1, 3)
         let out = attentionWithCacheUpdate(queries: q, keys: k, values: v, cache: cache, scale: attn.scale, mask: mask)
             .transposed(0, 2, 1, 3)
-            .reshaped(1, 1, -1)
+            .reshaped(1, seqLen, -1)
         return hidden + attn.wo(out)
     }
 
-    private static func runMamba(
-        _ x: MLXArray,
+    static func stepMambaRecurrence(
+        projectedStep: MLXArray,
         plan: NemotronMambaLayerPlan,
         convState: MLXArray,
         ssmState: MLXArray
-    ) -> (output: MLXArray, nextConv: MLXArray, nextSSM: MLXArray) {
-        let projected = plan.inProj(x)
+    ) -> (gatedY: MLXArray, nextConv: MLXArray, nextSSM: MLXArray) {
         let convReq = Mamba2ConvSiluRequest(
-            projected: projected,
+            projected: projectedStep,
             convState: convState,
             convWeight: plan.conv1d.weight,
             convBias: plan.conv1d.bias,
@@ -81,7 +81,7 @@ enum NemotronDecodeExecutor {
         let conv = FusedMamba2DecodeKernel.convSiluStep(convReq)
         let ssmReq = Mamba2SSMGatedRequest(
             convOut: conv.convOut,
-            projected: projected,
+            projected: projectedStep,
             stateIn: ssmState,
             params: Mamba2SSMParameters(
                 aLog: plan.aLog,
@@ -98,13 +98,29 @@ enum NemotronDecodeExecutor {
             )
         )
         let ssm = FusedMamba2DecodeKernel.ssmGatedStep(ssmReq)
-        let unflat = ssm.gatedY.reshaped([1, 1, plan.numGroups, plan.groupSize])
-        let normed = MLXFast.rmsNorm(unflat, weight: plan.normOnes, eps: plan.normEps)
-        let normOut = (plan.normWeight * normed.reshaped([1, 1, plan.intermediateSize])).asType(x.dtype)
-        return (plan.outProj(normOut), conv.nextConvState, ssm.nextState)
+        return (ssm.gatedY, conv.nextConvState, ssm.nextState)
     }
 
-    private static func runMoE(_ x: MLXArray, plan: NemotronMoELayerPlan) -> MLXArray {
+    private static func runMamba(
+        _ x: MLXArray,
+        plan: NemotronMambaLayerPlan,
+        convState: MLXArray,
+        ssmState: MLXArray
+    ) -> (output: MLXArray, nextConv: MLXArray, nextSSM: MLXArray) {
+        let projected = plan.inProj(x)
+        let step = stepMambaRecurrence(
+            projectedStep: projected,
+            plan: plan,
+            convState: convState,
+            ssmState: ssmState
+        )
+        let unflat = step.gatedY.reshaped([1, 1, plan.numGroups, plan.groupSize])
+        let normed = MLXFast.rmsNorm(unflat, weight: plan.normOnes, eps: plan.normEps)
+        let normOut = (plan.normWeight * normed.reshaped([1, 1, plan.intermediateSize])).asType(x.dtype)
+        return (plan.outProj(normOut), step.nextConv, step.nextSSM)
+    }
+
+    static func runMoE(_ x: MLXArray, plan: NemotronMoELayerPlan) -> MLXArray {
         let logits = matmul(x.asType(plan.gateWeight.dtype), plan.gateWeight.T)
         let routed = NemotronFastRouter.route(logits, expertBias: plan.gateBias, config: plan.routerConfig, training: false)
         let latentIn = plan.fc1LatentProj.map { $0(x) } ?? x
@@ -112,20 +128,36 @@ enum NemotronDecodeExecutor {
         if routed.indices.size < 64, let fused = tryFusedDownReduce(latentIn, routed: routed, plan: plan) {
             y = plan.fc2LatentProj.map { $0(fused) } ?? fused
         } else {
-            let expanded = MLX.expandedDimensions(latentIn, axes: [-2, -3])
-            let activated = (routed.indices.size < 64
-                ? NemotronReLU2SwitchMLP.fusedFC1ReLU2(plan.fc1, x: expanded, indices: routed.indices)
-                : nil) ?? relu2(plan.fc1(expanded, routed.indices, sortedIndices: false))
-            let expertOut = plan.fc2(activated, routed.indices, sortedIndices: false).squeezed(axis: -2)
-            y = weightedExpertSum(expertOut, routed.weights).asType(expertOut.dtype)
-            if let fc2Latent = plan.fc2LatentProj {
-                y = fc2Latent(y)
-            }
+            y = runSwitchMoE(latentIn, routed: routed, plan: plan)
         }
         if let sharedUp = plan.sharedUp, let sharedDown = plan.sharedDown {
             y = y + sharedDown(relu2(sharedUp(x)))
         }
         return y
+    }
+
+    private static func runSwitchMoE(
+        _ latentIn: MLXArray,
+        routed: FusedMoERouterOutput,
+        plan: NemotronMoELayerPlan
+    ) -> MLXArray {
+        var expanded = MLX.expandedDimensions(latentIn, axes: [-2, -3])
+        let sorted = routed.indices.size >= 64
+        var idx = routed.indices
+        var invOrder = MLXArray()
+        if sorted {
+            (expanded, idx, invOrder) = gatherSort(x: expanded, indices: routed.indices)
+        }
+        let activated = (!sorted
+            ? NemotronReLU2SwitchMLP.fusedFC1ReLU2(plan.fc1, x: expanded, indices: idx)
+            : nil) ?? relu2(plan.fc1(expanded, idx, sortedIndices: sorted))
+        var rawOut = plan.fc2(activated, idx, sortedIndices: sorted)
+        if sorted {
+            rawOut = scatterUnsort(x: rawOut, invOrder: invOrder, shape: routed.indices.shape)
+        }
+        let expertOut = rawOut.squeezed(axis: -2)
+        let combined = weightedExpertSum(expertOut, routed.weights).asType(expertOut.dtype)
+        return plan.fc2LatentProj.map { $0(combined) } ?? combined
     }
 
     private static func tryFusedDownReduce(
@@ -147,30 +179,45 @@ enum NemotronDecodeExecutor {
         return FusedMoEReLU2Kernel.relu2DownReduce(req)
     }
 
-    private static func relu2(_ x: MLXArray) -> MLXArray {
+    static func relu2(_ x: MLXArray) -> MLXArray {
         let clamped = maximum(x, MLXArray(0, dtype: x.dtype))
         return clamped * clamped
     }
 }
 
-fileprivate struct SegmentCaptureSpec {
+struct NemotronSegmentCaptureSpec {
     let internalOffsets: [Int]
     let internalLayerIDs: [Int]
     let lastLayerID: Int?
 }
 
-fileprivate struct SegmentExecutionRequest {
+struct NemotronSegmentExecutionRequest {
     let index: Int
     let segment: NemotronCompiledSegment
-    let capture: SegmentCaptureSpec
+    let capture: NemotronSegmentCaptureSpec
     let tapStyle: DFlashTapStyle?
 }
 
-fileprivate struct CompiledPassContext {
+struct NemotronCompiledPassContext {
     let plan: NemotronCompiledDecodePlan
     let attentionMask: MLXFast.ScaledDotProductAttentionMaskMode
     let targetSet: Set<Int>
     let tapStyle: DFlashTapStyle?
+    let seqLen: Int
+
+    init(
+        plan: NemotronCompiledDecodePlan,
+        attentionMask: MLXFast.ScaledDotProductAttentionMaskMode,
+        targetSet: Set<Int>,
+        tapStyle: DFlashTapStyle?,
+        seqLen: Int = 1
+    ) {
+        self.plan = plan
+        self.attentionMask = attentionMask
+        self.targetSet = targetSet
+        self.tapStyle = tapStyle
+        self.seqLen = seqLen
+    }
 }
 
 extension NemotronLightningModel {
@@ -206,7 +253,7 @@ extension NemotronLightningModel {
         var hidden = plan.embeddings(ids)
         let mask = plan.firstAttentionCacheIndex.map { createAttentionMask(h: hidden, cache: cache[$0]) } ?? .none
         let targets = activeAux.map { Set($0.targetLayerIds) } ?? []
-        let context = CompiledPassContext(plan: plan, attentionMask: mask, targetSet: targets, tapStyle: activeAux?.tapStyle)
+        let context = NemotronCompiledPassContext(plan: plan, attentionMask: mask, targetSet: targets, tapStyle: activeAux?.tapStyle)
         var captured: [Int: MLXArray] = [:]
         captured.reserveCapacity(targets.count)
         for segIdx in 0 ..< plan.segments.count {
@@ -222,13 +269,13 @@ extension NemotronLightningModel {
         segIdx: Int,
         hidden initialHidden: MLXArray,
         cache: [KVCache],
-        context: CompiledPassContext,
+        context: NemotronCompiledPassContext,
         captured: inout [Int: MLXArray]
     ) -> MLXArray {
         var hidden = initialHidden
         let segment = context.plan.segments[segIdx]
         if !segment.layers.isEmpty {
-            let req = SegmentExecutionRequest(
+            let req = NemotronSegmentExecutionRequest(
                 index: segIdx,
                 segment: segment,
                 capture: Self.captureSpec(for: segment, targets: context.targetSet),
@@ -273,16 +320,18 @@ extension NemotronLightningModel {
 
 extension NemotronLightningModel {
     fileprivate func executeSegment(
-        _ req: SegmentExecutionRequest,
+        _ req: NemotronSegmentExecutionRequest,
         hidden: MLXArray,
         cache: [KVCache],
         captured: inout [Int: MLXArray]
     ) -> MLXArray {
-        let runner = compiledDecode.runner(
-            for: req.index,
-            segment: req.segment,
-            capturedLocalOffsets: req.capture.internalOffsets
+        let key = NemotronSegmentRunnerKey(
+            segmentIndex: req.index,
+            seqLen: 1,
+            capturedLocalOffsets: req.capture.internalOffsets,
+            recordCheckpoints: false
         )
+        let runner = compiledDecode.runner(key: key, segment: req.segment)
         var args: [MLXArray] = [hidden]
         var mambas: [MambaCache] = []
         args.reserveCapacity(1 + req.segment.mambaSlots.count * 2)
@@ -313,12 +362,12 @@ extension NemotronLightningModel {
         return outputs[0]
     }
 
-    fileprivate static func captureSpec(
+    static func captureSpec(
         for segment: NemotronCompiledSegment,
         targets: Set<Int>
-    ) -> SegmentCaptureSpec {
+    ) -> NemotronSegmentCaptureSpec {
         guard !targets.isEmpty, !segment.layers.isEmpty else {
-            return SegmentCaptureSpec(internalOffsets: [], internalLayerIDs: [], lastLayerID: nil)
+            return NemotronSegmentCaptureSpec(internalOffsets: [], internalLayerIDs: [], lastLayerID: nil)
         }
         let lastOffset = segment.layers.count - 1
         var internalOffsets: [Int] = []
@@ -332,14 +381,14 @@ extension NemotronLightningModel {
                 internalLayerIDs.append(entry.layerIndex)
             }
         }
-        return SegmentCaptureSpec(
+        return NemotronSegmentCaptureSpec(
             internalOffsets: internalOffsets,
             internalLayerIDs: internalLayerIDs,
             lastLayerID: lastID
         )
     }
 
-    fileprivate static func unwrapMambaCache(_ entry: KVCache) -> MambaCache? {
+    static func unwrapMambaCache(_ entry: KVCache) -> MambaCache? {
         if let wrapped = entry as? NemotronMambaCache { return wrapped.inner }
         return entry as? MambaCache
     }
