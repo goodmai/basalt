@@ -99,7 +99,14 @@ extension MLXInferenceEngine {
         return try await request.finalize(model: model, family: llmFamily, tokenizerLoader: tokenizerLoader)
     }
 
-    private static func preflightFrontier2027Checkpoint(
+    static func requiresFrontier2027Preflight(modelType: String) -> Bool {
+        let lower = modelType.lowercased()
+        return MatFormerModel.modelTypes.contains(lower)
+            || TitansModel.modelTypes.contains(lower)
+            || LLaDA2MoEModel.modelTypes.contains(lower)
+    }
+
+    static func preflightFrontier2027Checkpoint(
         model: any LanguageModel,
         allKeys: [String]
     ) throws(BasaltError) {

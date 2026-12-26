@@ -293,9 +293,8 @@ extension FP8PagedKVCache {
             sequenceBlockIDs = Array(repeating: [], count: keys.dim(0))
             cachedSeqLensArray = nil
         }
-        let priorTailK = tailKeys
-        let priorTailV = tailValues
         let priorPrefixLens = seqLens
+        let incomingLen = keys.dim(2)
         if let tk = tailKeys, let tv = tailValues {
             tailKeys = concatenated([tk, keys], axis: 2)
             tailValues = concatenated([tv, values], axis: 2)
@@ -307,11 +306,7 @@ extension FP8PagedKVCache {
         if curTail >= flushThreshold {
             let flushCount = ((curTail - retainTailFloor) / blockSize) * blockSize
             if flushCount > 0 {
-                if let pk = priorTailK, let pv = priorTailV {
-                    lastFlushRollback = FlushRollback(prefixLens: priorPrefixLens, tailK: pk, tailV: pv)
-                } else {
-                    lastFlushRollback = nil
-                }
+                captureFlushRollback(priorPrefixLens: priorPrefixLens, incomingLen: incomingLen, curTail: curTail)
                 flushTailPrefix(count: flushCount, totalTail: curTail)
             }
         }
@@ -334,6 +329,7 @@ extension FP8PagedKVCache {
 
     package func cacheView() -> FP8PagedKVCacheView? {
         if let tk = tailKeys, tk.dim(2) > 0 {
+            lastFlushRollback = nil
             flushTailPrefix(count: tk.dim(2), totalTail: tk.dim(2))
         }
         return prefixCacheView()
@@ -457,10 +453,8 @@ extension FP8PagedKVCache {
         guard blockID >= poolCapacity else { return }
         let newCap = max(Self.initialPoolBlocks, max(poolCapacity * 2, blockID + 1))
         let add = newCap - poolCapacity
-        let zK = MLXArray.zeros([add, blockSize, numKVHeads, headDim], dtype: .uint8)
-        let zV = MLXArray.zeros([add, blockSize, numKVHeads, headDim], dtype: .uint8)
-        let zKS = MLXArray.ones([add, blockSize, numKVHeads], dtype: .float32)
-        let zVS = MLXArray.ones([add, blockSize, numKVHeads], dtype: .float32)
+        let (zK, zV) = (MLXArray.zeros([add, blockSize, numKVHeads, headDim], dtype: .uint8), MLXArray.zeros([add, blockSize, numKVHeads, headDim], dtype: .uint8))
+        let (zKS, zVS) = (MLXArray.ones([add, blockSize, numKVHeads], dtype: .float32), MLXArray.ones([add, blockSize, numKVHeads], dtype: .float32))
         kPool = kPool.map { concatenated([$0, zK], axis: 0) } ?? zK
         vPool = vPool.map { concatenated([$0, zV], axis: 0) } ?? zV
         kScalePool = kScalePool.map { concatenated([$0, zKS], axis: 0) } ?? zKS
@@ -492,19 +486,31 @@ extension FP8PagedKVCache {
         cachedSeqLensArray = nil
     }
 
+    private func captureFlushRollback(priorPrefixLens: [Int], incomingLen: Int, curTail: Int) {
+        guard let tk = tailKeys, let tv = tailValues else { return }
+        let keepWindow = flushThreshold * 2
+        let drop = (incomingLen > 256 && curTail > keepWindow) ? ((curTail - keepWindow) / blockSize) * blockSize : 0
+        let rbK = drop == 0 ? tk : contiguous(tk[0..., 0..., drop ..< curTail, 0...])
+        let rbV = drop == 0 ? tv : contiguous(tv[0..., 0..., drop ..< curTail, 0...])
+        lastFlushRollback = FlushRollback(prefixLens: priorPrefixLens.map { $0 + drop }, tailK: rbK, tailV: rbV)
+    }
+
     private func restoreFlushRollbackIfApplicable(targetLen: Int) -> Bool {
-        guard let rb = lastFlushRollback,
-              rb.prefixLens.count == seqLens.count,
-              let rbPrefix = rb.prefixLens.max(),
-              rb.prefixLens.allSatisfy({ $0 == rbPrefix }),
-              targetLen >= rbPrefix,
-              targetLen <= rbPrefix + rb.tailK.dim(2)
+        guard let rb = lastFlushRollback, rb.prefixLens.count == seqLens.count,
+              let rbPrefix = rb.prefixLens.max(), rb.prefixLens.allSatisfy({ $0 == rbPrefix }),
+              targetLen >= rbPrefix, targetLen <= rbPrefix + rb.tailK.dim(2)
         else { return false }
-        rollbackPool(to: rb.prefixLens)
-        let keepTail = targetLen - rbPrefix
-        tailKeys = keepTail == 0 ? nil : contiguous(rb.tailK[0..., 0..., 0 ..< keepTail, 0...])
-        tailValues = keepTail == 0 ? nil : contiguous(rb.tailV[0..., 0..., 0 ..< keepTail, 0...])
-        lastFlushRollback = nil
+        let keepTotal = targetLen - rbPrefix
+        let canonicalFlush = keepTotal >= flushThreshold ? ((keepTotal - retainTailFloor) / blockSize) * blockSize : 0
+        let targetPoolLens = rb.prefixLens.map { $0 + canonicalFlush }
+        guard zip(seqLens, targetPoolLens).allSatisfy({ $0 >= $1 }) else { return false }
+        rollbackPool(to: targetPoolLens)
+        let tailCount = keepTotal - canonicalFlush
+        tailKeys = tailCount == 0 ? nil : contiguous(rb.tailK[0..., 0..., canonicalFlush ..< keepTotal, 0...])
+        tailValues = tailCount == 0 ? nil : contiguous(rb.tailV[0..., 0..., canonicalFlush ..< keepTotal, 0...])
+        lastFlushRollback = canonicalFlush == 0 ? nil : FlushRollback(
+            prefixLens: rb.prefixLens, tailK: contiguous(rb.tailK[0..., 0..., 0 ..< keepTotal, 0...]),
+            tailV: contiguous(rb.tailV[0..., 0..., 0 ..< keepTotal, 0...]))
         return true
     }
 

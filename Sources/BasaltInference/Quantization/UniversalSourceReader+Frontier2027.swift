@@ -7,7 +7,11 @@ extension UniversalSourceReader {
         at directory: URL,
         bytes: Int64
     ) -> DetectedSourceCheckpoint? {
-        if HNetDetectionCore.detectDirectory(at: directory) || HNetDetectionCore.isHNetConfig(jsonObject: rootJSON) {
+        guard let detected = MLXInferenceEngine.detectFrontier2027ModelType(at: directory, configJSON: rootJSON) else {
+            return nil
+        }
+        switch detected {
+        case "hnet":
             let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
             let hasPyTorchPt = names.contains { $0.lowercased().hasSuffix(".pt") }
             return DetectedSourceCheckpoint(
@@ -16,41 +20,36 @@ extension UniversalSourceReader {
                 totalBytes: bytes,
                 requiresCanonicalDecode: hasPyTorchPt
             )
-        }
-        if MatFormerDetectionCore.detectMatFormerConfig(jsonObject: rootJSON) {
+        case MatFormerModel.modelType:
             return DetectedSourceCheckpoint(
                 format: "matformer:\(detectDenseDType(rootJSON))",
                 effectiveBPW: 16.0,
                 totalBytes: bytes,
                 requiresCanonicalDecode: false
             )
-        }
-        if TitansInferenceMemoryWrapper.isWrapperConfig(rootJSON) {
+        case "titans_mac":
             return DetectedSourceCheckpoint(
                 format: "titans-mac-wrapper:\(detectDenseDType(rootJSON))",
                 effectiveBPW: 16.0,
                 totalBytes: bytes,
                 requiresCanonicalDecode: true
             )
-        }
-        let architectures = (rootJSON["architectures"] as? [String] ?? []).map { $0.lowercased() }
-        let modelType = (rootJSON["model_type"] as? String)?.lowercased() ?? ""
-        if modelType == LLaDA2MoEModel.modelType || architectures.contains("llada2moemodellm") {
+        case LLaDA2MoEModel.modelType:
             return DetectedSourceCheckpoint(
                 format: "llada2-moe:\(detectDenseDType(rootJSON))",
                 effectiveBPW: 16.0,
                 totalBytes: bytes,
                 requiresCanonicalDecode: false
             )
-        }
-        if modelType == GatedDeltaNetStandaloneModel.modelType || architectures.contains("gateddeltanetforcausallm") {
+        case GatedDeltaNetStandaloneModel.modelType:
             return DetectedSourceCheckpoint(
                 format: "gated-deltanet:\(detectDenseDType(rootJSON))",
                 effectiveBPW: 16.0,
                 totalBytes: bytes,
                 requiresCanonicalDecode: false
             )
+        default:
+            return nil
         }
-        return nil
     }
 }

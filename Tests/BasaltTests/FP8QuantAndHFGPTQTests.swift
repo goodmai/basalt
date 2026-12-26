@@ -306,64 +306,112 @@ private final class ReferenceQuantizedAtFlushCache: KVCache {
 
 @Suite("FP8PagedKVCache rollback across flush, state roundtrip, and extreme blockSize bounds (#1214)", .serialized)
 struct FP8PagedKVCacheRollbackAndBoundsTests {
-    @Test("Draft append crossing flush followed by trim restores exact dense tail matching clean branch across both FP8 formats")
+    private static func makeAlternatingKV(rows: Int, shift: Int = 0) -> (MLXArray, MLXArray) {
+        let count = 1 * 2 * rows * 16
+        let kVals = (0 ..< count).map { Float(($0 + shift).isMultiple(of: 2) ? 1.0 : 0.3) }
+        let vPattern: [Float] = [0.9, -0.25, 0.4, -0.7]
+        let vVals = (0 ..< count).map { vPattern[($0 + shift) % vPattern.count] }
+        return (MLXArray(kVals, [1, 2, rows, 16]), MLXArray(vVals, [1, 2, rows, 16]))
+    }
+
+    private static func assertExactCacheStateAndAttention(
+        _ clean: FP8PagedKVCache,
+        _ spec: FP8PagedKVCache,
+        label: String
+    ) throws {
+        let stClean = clean.state
+        let stSpec = spec.state
+        try #require(stClean.count == 2 && stSpec.count == 2)
+        eval(stClean[0], stClean[1], stSpec[0], stSpec[1])
+        #expect(abs(stClean[0] - stSpec[0]).max().item(Float.self) == 0, "\(label) K state drift")
+        #expect(abs(stClean[1] - stSpec[1]).max().item(Float.self) == 0, "\(label) V state drift")
+        let q = MLXArray(Array(repeating: Float(0.5), count: 1 * 4 * 1 * 16), [1, 4, 1, 16])
+        let (accK, accV) = makeAlternatingKV(rows: 1, shift: 1)
+        let outClean = clean.updateAndAttend(queries: q, keys: accK, values: accV, scale: 0.25, mask: .none)
+        let outSpec = spec.updateAndAttend(queries: q, keys: accK, values: accV, scale: 0.25, mask: .none)
+        eval(outClean, outSpec)
+        #expect(abs(outClean - outSpec).max().item(Float.self) < 1e-6, "\(label) attn drift")
+    }
+
+    @Test("Full rejection, 1/2 partial acceptance, initial 32 trim(1), and multi-block 30+18 trim(15) match clean canonical state and attention before next flush")
     func trimAcrossFlushMatchesCleanCopy() throws {
         for format in [FP8KVFormat.e4m3fn, .e5m2] {
-            let clean = FP8PagedKVCache(format: format, blockSize: 16)
-            var seedVals = [Float](repeating: 0, count: 1 * 2 * 30 * 16)
-            for i in 0 ..< seedVals.count { seedVals[i] = i.isMultiple(of: 2) ? 1.0 : 0.3 }
-            let seedK = MLXArray(seedVals, [1, 2, 30, 16])
-            let seedV = MLXArray(seedVals.map { -$0 * 0.7 }, [1, 2, 30, 16])
-            clean.append(keys: seedK, values: seedV)
-            let spec = try #require(clean.copy() as? FP8PagedKVCache)
+            let (seedK, seedV) = Self.makeAlternatingKV(rows: 30)
+            let (draft2K, draft2V) = Self.makeAlternatingKV(rows: 2, shift: 1)
+            let (draft18K, draft18V) = Self.makeAlternatingKV(rows: 18, shift: 1)
 
-            let draftK = MLXArray(Array(repeating: Float(2.5), count: 1 * 2 * 2 * 16), [1, 2, 2, 16])
-            let draftV = MLXArray(Array(repeating: Float(-1.7), count: 1 * 2 * 2 * 16), [1, 2, 2, 16])
-            spec.append(keys: draftK, values: draftV)
-            #expect(spec.offset == 32)
-            #expect(spec.trim(2) == 2)
-            #expect(spec.offset == 30)
+            let clean0 = FP8PagedKVCache(format: format, blockSize: 16)
+            clean0.append(keys: seedK, values: seedV)
+            let spec0 = try #require(clean0.copy() as? FP8PagedKVCache)
+            spec0.append(keys: draft2K, values: draft2V)
+            #expect(spec0.trim(2) == 2 && spec0.offset == 30)
+            try Self.assertExactCacheStateAndAttention(clean0, spec0, label: "reject-2/2 \(format)")
 
-            let accK = MLXArray(Array(repeating: Float(0.65), count: 1 * 2 * 1 * 16), [1, 2, 1, 16])
-            let accV = MLXArray(Array(repeating: Float(0.35), count: 1 * 2 * 1 * 16), [1, 2, 1, 16])
-            let q = MLXArray(Array(repeating: Float(0.5), count: 1 * 4 * 1 * 16), [1, 4, 1, 16])
-            let outClean = clean.updateAndAttend(queries: q, keys: accK, values: accV, scale: 0.25, mask: .none)
-            let outSpec = spec.updateAndAttend(queries: q, keys: accK, values: accV, scale: 0.25, mask: .none)
-            let stClean = clean.state
-            let stSpec = spec.state
-            eval(outClean, outSpec, stClean[0], stClean[1], stSpec[0], stSpec[1])
-            #expect(abs(stClean[0] - stSpec[0]).max().item(Float.self) == 0, "K drift format=\(format)")
-            #expect(abs(stClean[1] - stSpec[1]).max().item(Float.self) == 0, "V drift format=\(format)")
-            #expect(abs(outClean - outSpec).max().item(Float.self) < 1e-6, "attn drift format=\(format)")
+            let clean1 = FP8PagedKVCache(format: format, blockSize: 16)
+            clean1.append(keys: seedK, values: seedV)
+            clean1.append(keys: draft2K[0..., 0..., 0 ..< 1, 0...], values: draft2V[0..., 0..., 0 ..< 1, 0...])
+            let spec1 = FP8PagedKVCache(format: format, blockSize: 16)
+            spec1.append(keys: seedK, values: seedV)
+            spec1.append(keys: draft2K, values: draft2V)
+            #expect(spec1.trim(1) == 1 && spec1.offset == 31)
+            try Self.assertExactCacheStateAndAttention(clean1, spec1, label: "partial-1/2 \(format)")
+
+            let (init32K, init32V) = Self.makeAlternatingKV(rows: 32)
+            let clean31 = FP8PagedKVCache(format: format, blockSize: 16)
+            clean31.append(keys: init32K[0..., 0..., 0 ..< 31, 0...], values: init32V[0..., 0..., 0 ..< 31, 0...])
+            let spec31 = FP8PagedKVCache(format: format, blockSize: 16)
+            spec31.append(keys: init32K, values: init32V)
+            #expect(spec31.trim(1) == 1 && spec31.offset == 31)
+            try Self.assertExactCacheStateAndAttention(clean31, spec31, label: "init32-trim1 \(format)")
+
+            let clean33 = FP8PagedKVCache(format: format, blockSize: 16)
+            clean33.append(keys: seedK, values: seedV)
+            clean33.append(keys: draft18K[0..., 0..., 0 ..< 3, 0...], values: draft18V[0..., 0..., 0 ..< 3, 0...])
+            let spec33 = FP8PagedKVCache(format: format, blockSize: 16)
+            spec33.append(keys: seedK, values: seedV)
+            spec33.append(keys: draft18K, values: draft18V)
+            #expect(spec33.trim(15) == 15 && spec33.offset == 33)
+            try Self.assertExactCacheStateAndAttention(clean33, spec33, label: "multi30+18-trim15 \(format)")
         }
     }
 
-    @Test("State export and import roundtrip preserves dense tail on 32+16 rows for both FP8 formats")
+    @Test("State export and import roundtrip preserves non-trivial dense tail on 32+16 rows for both FP8 formats")
     func stateRoundtripPreservesDenseTail() throws {
         for format in [FP8KVFormat.e4m3fn, .e5m2] {
             let cache = FP8PagedKVCache(format: format, blockSize: 16)
             let k1 = MLXRandom.normal([1, 2, 32, 16], key: MLXRandom.key(41))
             let v1 = MLXRandom.normal([1, 2, 32, 16], key: MLXRandom.key(42))
-            let k2 = MLXArray(Array(repeating: Float(0.3), count: 1 * 2 * 16 * 16), [1, 2, 16, 16])
-            let v2 = MLXArray(Array(repeating: Float(-0.3), count: 1 * 2 * 16 * 16), [1, 2, 16, 16])
+            let (k2, v2) = Self.makeAlternatingKV(rows: 16)
+            let k2Q = FP8PagedKVMetaKernels.quantizeToFP8Reference(k2, format: format)
+            let v2Q = FP8PagedKVMetaKernels.quantizeToFP8Reference(v2, format: format)
+            let k2Rec = FP8PagedKVMetaKernels.dequantizeFromFP8(codes: k2Q.codes, scales: k2Q.scales, format: format, dtype: .float32)
+            let v2Rec = FP8PagedKVMetaKernels.dequantizeFromFP8(codes: v2Q.codes, scales: v2Q.scales, format: format, dtype: .float32)
+            eval(k2Rec, v2Rec)
+            #expect(abs(k2Rec - k2).max().item(Float.self) > 1e-3, "K tail must be lossy under FP8 \(format)")
+            #expect(abs(v2Rec - v2).max().item(Float.self) > 1e-3, "V tail must be lossy under FP8 \(format)")
+
             cache.append(keys: k1, values: v1)
             cache.append(keys: k2, values: v2)
             let exported = cache.state
+            try #require(exported.count == 2)
             eval(exported)
+            #expect(abs(exported[0][0..., 0..., 32 ..< 48, 0...] - k2).max().item(Float.self) == 0, "exported K tail lost \(format)")
+            #expect(abs(exported[1][0..., 0..., 32 ..< 48, 0...] - v2).max().item(Float.self) == 0, "exported V tail lost \(format)")
 
             let imported = FP8PagedKVCache(format: format, blockSize: 16)
             imported.state = exported
             let reExported = imported.state
+            try #require(reExported.count == 2)
             eval(reExported)
-            #expect(abs(reExported[0][0..., 0..., 32 ..< 48, 0...] - k2).max().item(Float.self) == 0, "K tail lost format=\(format)")
-            #expect(abs(reExported[1][0..., 0..., 32 ..< 48, 0...] - v2).max().item(Float.self) == 0, "V tail lost format=\(format)")
+            #expect(abs(reExported[0][0..., 0..., 32 ..< 48, 0...] - k2).max().item(Float.self) == 0, "imported K tail lost \(format)")
+            #expect(abs(reExported[1][0..., 0..., 32 ..< 48, 0...] - v2).max().item(Float.self) == 0, "imported V tail lost \(format)")
+
             let q = MLXArray.ones([1, 4, 1, 16]) * Float(0.2)
-            let stepK = MLXArray.ones([1, 2, 1, 16]) * Float(0.1)
-            let stepV = MLXArray.ones([1, 2, 1, 16]) * Float(0.4)
+            let (stepK, stepV) = Self.makeAlternatingKV(rows: 1, shift: 1)
             let o1 = cache.updateAndAttend(queries: q, keys: stepK, values: stepV, scale: 0.25, mask: .none)
             let o2 = imported.updateAndAttend(queries: q, keys: stepK, values: stepV, scale: 0.25, mask: .none)
             eval(o1, o2)
-            #expect(abs(o1 - o2).max().item(Float.self) < 1e-5, "roundtrip attn drift format=\(format)")
+            #expect(abs(o1 - o2).max().item(Float.self) < 1e-5, "roundtrip attn drift \(format)")
         }
     }
 

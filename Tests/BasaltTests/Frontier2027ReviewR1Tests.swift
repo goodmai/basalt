@@ -163,6 +163,7 @@ struct Frontier2027ReviewR1Tests {
         let s3 = Float(1.0 / (1.0 + exp(-1.0)))
         let expectedG = [s2 / (s2 + s3), s3 / (s2 + s3)]
         let gotPos = posGates.asArray(Float.self)
+        try #require(gotPos.count == 2)
         #expect(abs(gotPos[0] - expectedG[0]) < 1e-5 && abs(gotPos[1] - expectedG[1]) < 1e-5)
 
         let sparseMask = MLXArray([Float(1), 0, 0, 0, 0, 0, 0, 0], [8])
@@ -171,8 +172,11 @@ struct Frontier2027ReviewR1Tests {
         let spIds = try #require(sparseProbe.lastIndices)
         let spGates = try #require(sparseProbe.lastGates)
         eval(spIds, spGates)
-        #expect(spIds.asArray(Int32.self)[0] == 0)
+        let spIdList = spIds.asArray(Int32.self)
+        try #require(spIdList.count == 2)
+        #expect(spIdList[0] == 0)
         let gotSp = spGates.asArray(Float.self)
+        try #require(gotSp.count == 2)
         #expect(abs(gotSp[0] - 1.0) < 1e-5 && gotSp[1] == 0.0)
     }
 
@@ -244,16 +248,153 @@ struct Frontier2027ReviewR1Tests {
         try Data([0x50, 0x4B, 0x03, 0x04]).write(to: llamaWithSidecar.appending(component: "hnet_sidecar.pt"))
         #expect(MLXInferenceEngine.detectFrontier2027ModelType(at: llamaWithSidecar, configJSON: llamaJSON) == nil)
         #expect(MLXInferenceEngine.resolveCheckpointLayout(at: llamaWithSidecar).modelType == "llama")
+        #expect(try UniversalSourceReader.detect(at: llamaWithSidecar).format == "dense:bf16")
 
         try Data([0x50, 0x4B, 0x03, 0x04]).write(to: rawOnly.appending(component: "hnet_1stage_L.pt"))
         let rawLayout = MLXInferenceEngine.resolveCheckpointLayout(at: rawOnly)
         #expect(!rawLayout.hasConfig && rawLayout.modelType == nil)
         #expect(MLXInferenceEngine.detectRawHNetConversionDirectory(at: rawOnly))
+        #expect(try UniversalSourceReader.detect(at: rawOnly).format == "hnet-pt")
 
         let hnetJSON: [String: Any] = ["model_type": "hnet", "architectures": ["HNetForCausalLM"], "d_model": [64, 128]]
         try JSONSerialization.data(withJSONObject: hnetJSON).write(to: realHNet.appending(component: "config.json"))
         let realLayout = MLXInferenceEngine.resolveCheckpointLayout(at: realHNet)
         #expect(realLayout.hasConfig && realLayout.modelType == "hnet")
         #expect(!MLXInferenceEngine.detectRawHNetConversionDirectory(at: realHNet))
+        #expect(try UniversalSourceReader.detect(at: realHNet).format == "hnet:dense:bf16")
+    }
+}
+
+extension Frontier2027ReviewR1Tests {
+    @Test("LLaDA2MoE rejects conflicting MoE expert aliases, fused gate_up, and per-expert sets in both orders while passing controls")
+    func llada2MoEExpertProducerCollisionsBothOrders() throws {
+        let cfg = LLaDA2MoEConfiguration {
+            $0.vocabSize = 64; $0.hiddenSize = 16; $0.intermediateSize = 32; $0.moeIntermediateSize = 8
+            $0.numHiddenLayers = 1; $0.numAttentionHeads = 2; $0.numKeyValueHeads = 2; $0.headDim = 8
+            $0.numExperts = 2; $0.numExpertsPerTok = 1; $0.numSharedExperts = 0; $0.firstKDenseReplace = 0
+            $0.nGroup = 1; $0.topkGroup = 1; $0.useQKNorm = false; $0.maskTokenId = 63; $0.blockLength = 4
+        }
+        let baseModel = LLaDA2MoEModel(cfg)
+        eval(baseModel)
+        let canon = Dictionary(uniqueKeysWithValues: baseModel.parameters().flattened())
+        try baseModel.update(parameters: ModuleParameters.unflattened(baseModel.sanitize(weights: canon)), verify: [.all])
+
+        var perExpertOnly = canon
+        perExpertOnly.removeValue(forKey: "model.layers.0.mlp.switch_mlp.down_proj.weight")
+        perExpertOnly["model.layers.0.mlp.experts.0.down_proj.weight"] = MLXArray.ones([16, 8])
+        perExpertOnly["model.layers.0.mlp.experts.1.down_proj.weight"] = MLXArray.ones([16, 8])
+        try LLaDA2MoEModel(cfg).update(parameters: ModuleParameters.unflattened(LLaDA2MoEModel(cfg).sanitize(weights: perExpertOnly)), verify: [.all])
+
+        let conflicts: [[(String, MLXArray)]] = [
+            [("model.layers.0.mlp.experts.down_proj.weight", MLXArray.zeros([2, 16, 8]))],
+            [("model.layers.0.mlp.experts.gate_up_proj.weight", MLXArray.zeros([2, 16, 16]))],
+            [
+                ("model.layers.0.mlp.experts.0.down_proj.weight", MLXArray.zeros([16, 8])),
+                ("model.layers.0.mlp.experts.1.down_proj.weight", MLXArray.zeros([16, 8])),
+            ],
+        ]
+        for extra in conflicts {
+            var orderA = canon
+            for (k, v) in extra { orderA[k] = v }
+            var orderB: [String: MLXArray] = Dictionary(uniqueKeysWithValues: extra)
+            for (k, v) in canon { orderB[k] = v }
+            for dict in [orderA, orderB] {
+                #expect(throws: BasaltError.self) {
+                    try LLaDA2MoECheckpoint.validateNoAliasCollisions(in: dict.keys, config: cfg)
+                }
+                let fresh = LLaDA2MoEModel(cfg)
+                #expect(throws: Error.self) {
+                    try fresh.update(parameters: ModuleParameters.unflattened(fresh.sanitize(weights: dict)), verify: [.all])
+                }
+            }
+        }
+    }
+
+    @Test("Titans wrapper rejects conflicting memory and backbone aliases in both orders across same and separate shards while passing controls")
+    func titansWrapperAliasCollisionsSameAndCrossShard() async throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appending(component: "r2-titans-\(UUID().uuidString)")
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+        let data = Data(Self.titansWrapperJSON.utf8)
+        let template = try withRandomState(MLXRandom.RandomState(seed: 221)) { try TitansModel(wrapperConfigurationData: data) }
+        eval(template)
+        let canon = Dictionary(uniqueKeysWithValues: template.parameters().flattened())
+        let w1Shape = try #require(canon["model.layers.0.memory.w1_init"]).shape
+        let qShape = try #require(canon["model.layers.0.self_attn.q_proj.weight"]).shape
+
+        let extraPairs: [(String, MLXArray)] = [
+            ("memory_modules.0.w1_init", MLXArray.zeros(w1Shape)),
+            ("base_model.model.layers.0.self_attn.q_proj.weight", MLXArray.zeros(qShape)),
+        ]
+        for (idx, (aliasKey, aliasVal)) in extraPairs.enumerated() {
+            var orderA = canon; orderA[aliasKey] = aliasVal
+            var orderB: [String: MLXArray] = [aliasKey: aliasVal]
+            for (k, v) in canon { orderB[k] = v }
+            for dict in [orderA, orderB] {
+                let model = try TitansModel(wrapperConfigurationData: data)
+                #expect(throws: Error.self) {
+                    try model.update(parameters: ModuleParameters.unflattened(model.sanitize(weights: dict)), verify: [.all])
+                }
+            }
+            let sameDir = tmp.appending(component: "same-\(idx)")
+            let splitDir = tmp.appending(component: "split-\(idx)")
+            for d in [sameDir, splitDir] {
+                try fm.createDirectory(at: d, withIntermediateDirectories: true)
+                try data.write(to: d.appending(component: "config.json"))
+            }
+            try MLX.save(arrays: orderA, url: sameDir.appending(component: "model.safetensors"))
+            try MLX.save(arrays: canon, url: splitDir.appending(component: "model-00001.safetensors"))
+            try MLX.save(arrays: [aliasKey: aliasVal], url: splitDir.appending(component: "model-00002.safetensors"))
+            await #expect(throws: BasaltError.self) {
+                _ = try await MLXInferenceEngine.loadFrontier2027OverrideContainer(from: sameDir, tokenizerLoader: ByteTokenizerLoader())
+            }
+            await #expect(throws: BasaltError.self) {
+                _ = try await MLXInferenceEngine.loadFrontier2027OverrideContainer(from: splitDir, tokenizerLoader: ByteTokenizerLoader())
+            }
+        }
+    }
+
+    @Test("Preflight ignores unindexed backup.safetensors on override and native loaders while rejecting duplicate keys across model shards")
+    func preflightMatchesShardSelectionOnOverrideAndNativePaths() async throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appending(component: "r2-shards-\(UUID().uuidString)")
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let titansData = Data(Self.titansWrapperJSON.utf8)
+        let titansTemplate = try withRandomState(MLXRandom.RandomState(seed: 222)) { try TitansModel(wrapperConfigurationData: titansData) }
+        eval(titansTemplate)
+        let titansWeights = Dictionary(uniqueKeysWithValues: titansTemplate.parameters().flattened())
+        let ovBackup = tmp.appending(component: "override-backup")
+        try fm.createDirectory(at: ovBackup, withIntermediateDirectories: true)
+        try titansData.write(to: ovBackup.appending(component: "config.json"))
+        try MLX.save(arrays: titansWeights, url: ovBackup.appending(component: "model.safetensors"))
+        try MLX.save(arrays: titansWeights, url: ovBackup.appending(component: "backup.safetensors"))
+        _ = try #require(try await MLXInferenceEngine.loadFrontier2027OverrideContainer(from: ovBackup, tokenizerLoader: ByteTokenizerLoader()))
+
+        let matJSON = """
+        {"model_type":"matformer","architectures":["MatFormerForCausalLM"],"vocab_size":64,"hidden_size":32,"intermediate_size":64,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"tie_word_embeddings":true}
+        """
+        let matData = Data(matJSON.utf8)
+        let matModel = try MatFormerModel(configurationData: matData)
+        eval(matModel)
+        let matWeights = Dictionary(uniqueKeysWithValues: matModel.parameters().flattened())
+        let natBackup = tmp.appending(component: "native-backup")
+        let natDup = tmp.appending(component: "native-dup")
+        for d in [natBackup, natDup] {
+            try fm.createDirectory(at: d, withIntermediateDirectories: true)
+            try matData.write(to: d.appending(component: "config.json"))
+        }
+        try MLX.save(arrays: matWeights, url: natBackup.appending(component: "model.safetensors"))
+        try MLX.save(arrays: matWeights, url: natBackup.appending(component: "backup.safetensors"))
+        _ = try await ModelContainerLoadRequest.loadResidentContainer(from: natBackup, tokenizerLoader: ByteTokenizerLoader())
+
+        try MLX.save(arrays: matWeights, url: natDup.appending(component: "model-00001.safetensors"))
+        let dupKey = try #require(matWeights.keys.sorted().first)
+        try MLX.save(arrays: [dupKey: try #require(matWeights[dupKey])], url: natDup.appending(component: "model-00002.safetensors"))
+        await #expect(throws: BasaltError.self) {
+            _ = try await ModelContainerLoadRequest.loadResidentContainer(from: natDup, tokenizerLoader: ByteTokenizerLoader())
+        }
     }
 }

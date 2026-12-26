@@ -24,30 +24,78 @@ enum LLaDA2MoECheckpoint {
         return key
     }
 
-    static func destinationKeys(for rawKey: String, config: LLaDA2MoEConfiguration) -> [String] {
-        guard !shouldDrop(rawKey, config: config) else { return [] }
-        let mapped = canonicalKey(for: rawKey)
+    private enum ProducerTarget {
+        case direct([String])
+        case perExpert(destination: String, expertIndex: Int)
+    }
+
+    private static let moeProjections = ["gate_proj", "up_proj", "down_proj"]
+
+    private static func producerTarget(for mapped: String, config: LLaDA2MoEConfiguration) -> ProducerTarget {
         for part in quantParts {
-            let suffix = ".self_attn.query_key_value.\(part)"
-            if mapped.hasSuffix(suffix) {
+            let qkvSuffix = ".self_attn.query_key_value.\(part)"
+            if mapped.hasSuffix(qkvSuffix) {
                 let prefix = String(mapped.dropLast("query_key_value.\(part)".count))
-                return ["\(prefix)q_proj.\(part)", "\(prefix)k_proj.\(part)", "\(prefix)v_proj.\(part)"]
+                return .direct(["\(prefix)q_proj.\(part)", "\(prefix)k_proj.\(part)", "\(prefix)v_proj.\(part)"])
             }
         }
-        return [mapped]
+        guard let moe = parseMoEExpertKey(mapped, config: config) else {
+            return .direct([mapped])
+        }
+        return moe
+    }
+
+    private static func parseMoEExpertKey(_ mapped: String, config: LLaDA2MoEConfiguration) -> ProducerTarget? {
+        let parts = mapped.split(separator: ".")
+        guard parts.count >= 6, parts[0] == "model", parts[1] == "layers",
+              let layerIdx = Int(parts[2]), config.isMoELayer(layerIdx),
+              parts[3] == "mlp", parts[4] == "experts",
+              let part = parts.last.map(String.init), quantParts.contains(part)
+        else { return nil }
+        let sw = "model.layers.\(layerIdx).mlp.switch_mlp"
+        if parts.count == 7 {
+            let name = String(parts[5])
+            if name == "gate_up_proj" {
+                return .direct(["\(sw).gate_proj.\(part)", "\(sw).up_proj.\(part)"])
+            }
+            if moeProjections.contains(name) {
+                return .direct(["\(sw).\(name).\(part)"])
+            }
+            return nil
+        }
+        if parts.count == 8, let expertIdx = Int(parts[5]),
+           expertIdx >= 0, expertIdx < config.numExperts,
+           moeProjections.contains(String(parts[6])) {
+            return .perExpert(destination: "\(sw).\(parts[6]).\(part)", expertIndex: expertIdx)
+        }
+        return nil
     }
 
     static func detectCanonicalCollisions(
         in keys: some Collection<String>,
         config: LLaDA2MoEConfiguration
     ) -> [String] {
-        var counts: [String: Int] = [:]
-        for rawKey in keys.sorted() {
-            for dest in destinationKeys(for: rawKey, config: config) {
-                counts[dest, default: 0] += 1
+        var canonicalCounts: [String: Int] = [:]
+        var producerCounts: [String: Int] = [:]
+        var perExpertSets: [String: Set<Int>] = [:]
+        for rawKey in keys.sorted() where !shouldDrop(rawKey, config: config) {
+            let mapped = canonicalKey(for: rawKey)
+            canonicalCounts[mapped, default: 0] += 1
+            switch producerTarget(for: mapped, config: config) {
+            case .direct(let dests):
+                for dest in dests { producerCounts[dest, default: 0] += 1 }
+            case .perExpert(let dest, let idx):
+                perExpertSets[dest, default: []].insert(idx)
             }
         }
-        return counts.filter { $0.value > 1 }.map(\.key).sorted()
+        if config.numExperts > 0 {
+            for (dest, indices) in perExpertSets where indices.count == config.numExperts {
+                producerCounts[dest, default: 0] += 1
+            }
+        }
+        var colliding = Set(canonicalCounts.filter { $0.value > 1 }.map(\.key))
+        colliding.formUnion(producerCounts.filter { $0.value > 1 }.map(\.key))
+        return colliding.sorted()
     }
 
     static func validateNoAliasCollisions(
@@ -71,13 +119,22 @@ enum LLaDA2MoECheckpoint {
         for rawKey in weights.keys.sorted() {
             guard let value = weights[rawKey], !shouldDrop(rawKey, config: config) else { continue }
             let mapped = canonicalKey(for: rawKey)
-            let dests = destinationKeys(for: rawKey, config: config)
-            if dests.contains(where: { collisions.contains($0) }) {
+            let hitsCollision: Bool
+            if collisions.contains(mapped) {
+                hitsCollision = true
+            } else {
+                switch producerTarget(for: mapped, config: config) {
+                case .direct(let dests): hitsCollision = dests.contains(where: collisions.contains)
+                case .perExpert(let dest, _): hitsCollision = collisions.contains(dest)
+                }
+            }
+            if hitsCollision {
                 out["__llada2_alias_collision__.\(rawKey)"] = value
                 continue
             }
             out[mapped] = value
         }
+        guard collisions.isEmpty else { return out }
         for idx in 0 ..< config.numHiddenLayers {
             splitFusedQKV(&out, layerPrefix: "model.layers.\(idx).self_attn", config: config)
             if config.isMoELayer(idx) {
