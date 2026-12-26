@@ -114,12 +114,14 @@ enum HybridPrefixSnapshot {
             try PHOTONModel.deferringLowerEncoderRelease {
                 let first = range.lowerBound == 0
                 let slice = LMInput(text: LMInput.Text(tokens: prompt[.ellipsis, range]), image: first ? media?.image : nil, audio: first ? media?.audio : nil)
-                let prepared: PrepareResult
-                if let scratch = plan.prefillScratch {
-                    prepared = try scratch.prepare(
-                        model: model, input: slice, cache: cache.layers, state: &state, prefill: headPrefill)
-                } else {
-                    prepared = try model.prepare(slice, cache: cache.layers, state: state, prefill: headPrefill)
+                let prepared: PrepareResult = try Gemma4LastRowPrefillHead.withScopedHead(
+                    model: model, cacheCount: cache.layers.count, prefill: headPrefill, probe: nil
+                ) {
+                    if let scratch = plan.prefillScratch {
+                        return try scratch.prepare(
+                            model: model, input: slice, cache: cache.layers, state: &state, prefill: headPrefill)
+                    }
+                    return try model.prepare(slice, cache: cache.layers, state: state, prefill: headPrefill)
                 }
                 switch prepared {
                 case .tokens(let rest):

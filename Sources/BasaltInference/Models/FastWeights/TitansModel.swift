@@ -334,6 +334,7 @@ final class TitansSlidingAttention: Module {
     let config: TitansConfiguration
     let scale: Float
     let rope: RoPE
+    var skipPersistentTokens = false
 
     @ModuleInfo(key: "q_proj") var qProj: Linear
     @ModuleInfo(key: "k_proj") var kProj: Linear
@@ -398,7 +399,7 @@ final class TitansSlidingAttention: Module {
         let (batch, length) = (call.x.dim(0), call.x.dim(1))
         let (kWin, vWin) = cache?.update(keys: call.k, values: call.v) ?? (call.k, call.v)
         let (kAll, vAll, fullMask): (MLXArray, MLXArray, MLXFast.ScaledDotProductAttentionMaskMode)
-        if let persistentTokens, config.numPersistentTokens > 0 {
+        if !skipPersistentTokens, let persistentTokens, config.numPersistentTokens > 0 {
             let p = broadcast(persistentTokens.asType(call.x.dtype), to: [batch, config.numPersistentTokens, config.hiddenSize])
             let kP = kProj(p).reshaped(batch, config.numPersistentTokens, config.numKeyValueHeads, config.headDim).transposed(0, 2, 1, 3)
             let vP = vProj(p).reshaped(batch, config.numPersistentTokens, config.numKeyValueHeads, config.headDim).transposed(0, 2, 1, 3)
@@ -420,6 +421,7 @@ final class TitansSlidingAttention: Module {
 
 final class TitansBlock: Module {
     let config: TitansConfiguration
+    var deterministicBackboneOnly = false
     @ModuleInfo(key: "input_layernorm") var inputNorm: RMSNorm
     @ModuleInfo(key: "post_memory_layernorm") var postMemoryNorm: RMSNorm?
     @ModuleInfo(key: "post_attention_layernorm") var postAttentionNorm: RMSNorm
@@ -447,6 +449,11 @@ final class TitansBlock: Module {
         probe: (any ForwardProbe)? = nil
     ) -> MLXArray {
         guard x.dim(1) > 0 else { return x }
+        if deterministicBackboneOnly {
+            let mask = makeAttentionMask(n: x.dim(1), cache: swaCache, windowSize: config.windowSize)
+            let mixed = x + selfAttn(inputNorm(x), mask: mask, cache: swaCache, layerIdx: layerIdx, probe: probe)
+            return mixed + mlp(postAttentionNorm(mixed))
+        }
         let mixed: MLXArray = switch config.variant {
         case .mac: forwardMAC(x, swaCache: swaCache, memCache: memCache, layerIdx: layerIdx, probe: probe)
         case .mag: forwardMAG(x, swaCache: swaCache, memCache: memCache, layerIdx: layerIdx, probe: probe)
@@ -546,6 +553,7 @@ public final class TitansModel: Module, LLMModel, KVCacheDimensionProvider, LoRA
     public let vocabularySize: Int
     public let kvHeads: [Int]
     public let configuration: TitansConfiguration
+    package var isInferenceMemoryWrapper: Bool = false
     @ModuleInfo(key: "model") var model: TitansModelInner
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
 
@@ -585,7 +593,7 @@ public final class TitansModel: Module, LLMModel, KVCacheDimensionProvider, LoRA
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
-        let mapped = TitansCheckpoint.sanitize(weights, config: configuration)
+        let mapped = sanitizeWrapperIfNeeded(weights)
         FlintModel.quantizeModulesMatchingPackedWeights(in: self, weights: mapped)
         return mapped
     }

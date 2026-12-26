@@ -6,8 +6,11 @@ import MLXNN
 import MLXVLM
 
 package struct SafetensorsHeaderSummary: Sendable {
+    package var allKeys: [String] = []
     package var scaleKeys: Set<String> = []
     package var globalScaleKeys: Set<String> = []
+    package var unreadableShards: [String] = []
+    package var unsafeIndexedShards: [String] = []
     package var needsVLMQwen35SanitizeWithMLXFormat: Bool = false
 }
 
@@ -49,7 +52,8 @@ struct ModelContainerLoadRequest {
             let headerSummary = BaseConfiguration.PerLayerQuantization.safetensorsHeaderSummary(in: directory)
             let hasOverrides = perLayer.map { !$0.perLayerQuantization.isEmpty } ?? false
             let useTextForDFlash = preferTextLLM && ["qwen3_5", "qwen3_5_moe"].contains(base.modelType)
-            if hasOverrides || headerSummary.needsVLMQwen35SanitizeWithMLXFormat || useTextForDFlash {
+            let needsFrontierPreflight = MLXInferenceEngine.requiresFrontier2027Preflight(modelType: base.modelType)
+            if hasOverrides || headerSummary.needsVLMQwen35SanitizeWithMLXFormat || useTextForDFlash || needsFrontierPreflight {
                 await MLXInferenceEngine.registerAliases()
                 let orderedFamilies = useTextForDFlash
                     ? Array(ExpertStreamingLoader.families.reversed())
@@ -58,6 +62,12 @@ struct ModelContainerLoadRequest {
                 for family in orderedFamilies where await family.types.contains(base.modelType) {
                     do {
                         let model = try await family.types.createModel(configuration: rawConfig, modelType: base.modelType)
+                        if needsFrontierPreflight {
+                            try MLXInferenceEngine.preflightFrontier2027Checkpoint(
+                                model: model,
+                                headerSummary: headerSummary
+                            )
+                        }
                         let handledBySanitizedPath = model is MLXVLM.Qwen35 && headerSummary.needsVLMQwen35SanitizeWithMLXFormat
                         if !handledBySanitizedPath, let perLayer {
                             try perLayer.installUntouchedQuantized(
@@ -87,24 +97,85 @@ struct ModelContainerLoadRequest {
 }
 
 extension BaseConfiguration.PerLayerQuantization {
+    private static func pathExistsOrSymlink(_ url: URL) -> Bool {
+        var st = stat()
+        return Darwin.lstat(url.path, &st) == 0
+    }
+
+    private static func indexedWeightShardURLs(in directory: URL) -> (urls: [URL], unsafeIndexed: [String])? {
+        let fm = FileManager.default
+        let indexURL = directory.appendingPathComponent("model.safetensors.index.json")
+        if pathExistsOrSymlink(indexURL), !HubPathContainment.isContainedOrHubBlob(indexURL, under: directory) {
+            return ([], ["model.safetensors.index.json"])
+        }
+        guard let data = try? Data(contentsOf: indexURL),
+              let map = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["weight_map"] as? [String: String]
+        else { return nil }
+        let names = Set(map.values).sorted()
+        guard !names.isEmpty else { return nil }
+        var urls: [URL] = []
+        var unsafe: [String] = []
+        var allExist = true
+        for name in names {
+            let safeRel = !name.isEmpty && !name.hasPrefix("/") && !name.contains("\0")
+                && !name.split(separator: "/").contains("..")
+            guard safeRel else {
+                unsafe.append(name)
+                continue
+            }
+            let candidate = directory.appendingPathComponent(name)
+            guard fm.fileExists(atPath: candidate.path) else {
+                allExist = false
+                continue
+            }
+            if HubPathContainment.isContainedOrHubBlob(candidate, under: directory) {
+                urls.append(candidate)
+            } else {
+                unsafe.append(name)
+            }
+        }
+        if !unsafe.isEmpty { return ([], unsafe) }
+        return allExist ? (urls, []) : nil
+    }
+
+    package static func selectedWeightShardURLs(in directory: URL) -> (urls: [URL], unsafeIndexed: [String]) {
+        if let indexed = indexedWeightShardURLs(in: directory) { return indexed }
+        let contents = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        let entries = contents
+            .filter { $0.pathExtension == "safetensors" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        let chosen: [URL] = ["model", "weight"]
+            .lazy
+            .map { prefix in entries.filter { $0.lastPathComponent.hasPrefix(prefix) } }
+            .first(where: { !$0.isEmpty }) ?? entries
+        var safeURLs: [URL] = []
+        var unsafe: [String] = []
+        for url in chosen {
+            if HubPathContainment.isContainedOrHubBlob(url, under: directory) {
+                safeURLs.append(url)
+            } else {
+                unsafe.append(url.lastPathComponent)
+            }
+        }
+        if !unsafe.isEmpty { return ([], unsafe) }
+        return (safeURLs, [])
+    }
+
     package static func safetensorsHeaderSummary(in directory: URL) -> SafetensorsHeaderSummary {
         let fm = FileManager.default
-        let urls: [URL]
-        if let indexed = try? ExpertStreamingLoader.shardURLs(in: directory), !indexed.isEmpty {
-            urls = indexed
-        } else {
-            let names = ((try? fm.contentsOfDirectory(atPath: directory.path)) ?? [])
-                .filter { $0.lowercased().hasSuffix(".safetensors") && !$0.hasPrefix(".") }
-                .sorted()
-            urls = names.map { directory.appending(component: $0) }
-        }
+        let selection = selectedWeightShardURLs(in: directory)
         var summary = SafetensorsHeaderSummary()
-        for url in urls {
+        summary.unsafeIndexedShards = selection.unsafeIndexed
+        for url in selection.urls {
             let resolved = url.resolvingSymlinksInPath()
             let size = (try? fm.attributesOfItem(atPath: resolved.path)[.size] as? Int64) ?? 0
-            guard case .success(let hdr) = ModelInspector.readSafetensors(at: resolved, fileSize: size) else { continue }
+            guard case .success(let hdr) = ModelInspector.readSafetensors(at: resolved, fileSize: size) else {
+                summary.unreadableShards.append(url.lastPathComponent)
+                continue
+            }
             let isMLX = hdr.metadata["format"]?.lowercased() == "mlx"
             for (key, tensor) in hdr.tensors {
+                summary.allKeys.append(key)
                 if key.hasSuffix(".scales") { summary.scaleKeys.insert(key) }
                 if key.hasSuffix(".global_scale") { summary.globalScaleKeys.insert(key) }
                 if isMLX, Qwen35MoEUnfusedLoader.isUnsanitizedVLMQwen35Tensor(key: key, shape: tensor.shape) {
@@ -114,7 +185,9 @@ extension BaseConfiguration.PerLayerQuantization {
         }
         return summary
     }
+}
 
+extension BaseConfiguration.PerLayerQuantization {
     package func resolvedQuantizationOption(
         layer: String,
         extraCandidates: [String] = []

@@ -81,6 +81,7 @@ extension FP8PagedKVMetaKernels {
 
 package final class FP8PagedKVCache: KVCacheAttentionProtocol {
     package static let defaultBlockSize = 16
+    package static let maxBlockSize = 256
     package static let initialPoolBlocks = 8
 
     package let format: FP8KVFormat
@@ -91,6 +92,9 @@ package final class FP8PagedKVCache: KVCacheAttentionProtocol {
     private var vPool: MLXArray?
     private var kScalePool: MLXArray?
     private var vScalePool: MLXArray?
+    var tailKeys: MLXArray?
+    var tailValues: MLXArray?
+    var flushSegments: [FlushSegment] = []
     private var sharesPool = false
     private var nextBlockID = 0
     private(set) var poolCapacity = 0
@@ -98,7 +102,8 @@ package final class FP8PagedKVCache: KVCacheAttentionProtocol {
     private var freeBlocks: [Int32] = []
     private var sequenceBlockIDs: [[Int32]] = []
     private var cachedBlockTables: MLXArray?
-    private var seqLens: [Int] = []
+    private var cachedSeqLensArray: MLXArray?
+    var seqLens: [Int] = []
     private var numKVHeads = 0
     private var headDim = 0
     private var lastDType: DType = .float32
@@ -110,18 +115,32 @@ package final class FP8PagedKVCache: KVCacheAttentionProtocol {
     private(set) var metalDecodeSteps = 0
     private(set) var materializedForCaller = false
 
+    var flushThreshold: Int { blockSize >= 16 ? blockSize * 2 : blockSize }
+    var retainTailFloor: Int { blockSize >= 16 ? blockSize : 0 }
+    var tailLength: Int { tailKeys?.dim(2) ?? 0 }
+
     package init(format: FP8KVFormat = .e4m3fn, blockSize: Int = defaultBlockSize) {
         self.format = format
-        self.blockSize = max(1, blockSize)
+        self.blockSize = min(Self.maxBlockSize, max(1, blockSize))
     }
 
-    package var offset: Int { denseFallbackActive ? (denseFallbackKeys?.dim(2) ?? 0) : (seqLens.max() ?? 0) }
+    package var offset: Int {
+        denseFallbackActive ? (denseFallbackKeys?.dim(2) ?? 0) : ((seqLens.max() ?? 0) + tailLength)
+    }
     package var maxSize: Int? { nil }
-    package var isTrimmable: Bool { true }
+    package var isTrimmable: Bool {
+        if denseFallbackActive || offset == 0 { return true }
+        guard let minTarget = exactMinTargetLength() else { return false }
+        return offset > minTarget || (retainTailFloor == 0 && offset >= blockSize)
+    }
+
+    package func isTrimmable(after positions: Int) -> Bool {
+        canExactTrimAfter(positions: positions)
+    }
 
     package func innerState() -> [MLXArray] {
         if denseFallbackActive { return [denseFallbackKeys, denseFallbackValues].compactMap { $0 } }
-        return [kPool, vPool, kScalePool, vScalePool].compactMap { $0 }
+        return [tailKeys, tailValues, kPool, vPool, kScalePool, vScalePool].compactMap { $0 } + flushHistoryArrays
     }
 
     package var state: [MLXArray] {
@@ -165,10 +184,16 @@ package final class FP8PagedKVCache: KVCacheAttentionProtocol {
             let localMask: MLXFast.ScaledDotProductAttentionMaskMode = queries.dim(2) > 1 ? .causal : .none
             return MLXFast.scaledDotProductAttention(queries: queries, keys: keys, values: values, scale: scale, mask: localMask)
         }
-        if !denseFallbackActive, queries.dim(2) == 1, Self.isDecodeMask(mask), let out = decodeStep(queries: queries, scale: scale) {
-            fp8DecodeSteps += 1
-            if Device.defaultDevice() == .gpu { metalDecodeSteps += 1 }
-            return out
+        if !denseFallbackActive, queries.dim(2) == 1, Self.isDecodeMask(mask) {
+            if let out = decodeStep(queries: queries, scale: scale) {
+                fp8DecodeSteps += 1
+                if Device.defaultDevice() == .gpu { metalDecodeSteps += 1 }
+                return out
+            }
+            if (seqLens.max() ?? 0) == 0, let tk = tailKeys, let tv = tailValues {
+                fp8DecodeSteps += 1
+                return MLXFast.scaledDotProductAttention(queries: queries, keys: tk, values: tv, scale: scale, mask: mask)
+            }
         }
         guard let (fullK, fullV) = materializedKV() else {
             return MLXFast.scaledDotProductAttention(queries: queries, keys: keys, values: values, scale: scale, mask: mask)
@@ -191,18 +216,7 @@ package final class FP8PagedKVCache: KVCacheAttentionProtocol {
             }
             return trimmed
         }
-        guard !seqLens.isEmpty else { return 0 }
-        let trimmed = min(offset, max(0, n))
-        guard trimmed > 0 else { return 0 }
-        for b in 0 ..< seqLens.count {
-            seqLens[b] = max(0, seqLens[b] - trimmed)
-            let needed = (seqLens[b] + blockSize - 1) / blockSize
-            while sequenceBlockIDs[b].count > needed {
-                freeBlocks.append(sequenceBlockIDs[b].removeLast())
-                cachedBlockTables = nil
-            }
-        }
-        return trimmed
+        return trimExact(n)
     }
 
     package func copy() -> any KVCache {
@@ -213,11 +227,16 @@ package final class FP8PagedKVCache: KVCacheAttentionProtocol {
         copy.vPool = vPool
         copy.kScalePool = kScalePool
         copy.vScalePool = vScalePool
+        copy.tailKeys = tailKeys
+        copy.tailValues = tailValues
+        copy.flushSegments = flushSegments
         copy.nextBlockID = nextBlockID
         copy.poolCapacity = poolCapacity
         copy.poolReallocationCount = poolReallocationCount
         copy.freeBlocks = freeBlocks
         copy.sequenceBlockIDs = sequenceBlockIDs
+        copy.cachedBlockTables = cachedBlockTables
+        copy.cachedSeqLensArray = cachedSeqLensArray
         copy.seqLens = seqLens
         copy.numKVHeads = numKVHeads
         copy.headDim = headDim
@@ -231,7 +250,9 @@ package final class FP8PagedKVCache: KVCacheAttentionProtocol {
         copy.materializedForCaller = materializedForCaller
         return copy
     }
+}
 
+extension FP8PagedKVCache {
     package func append(keys: MLXArray, values: MLXArray) {
         _ = appendAdmitting(keys: keys, values: values)
     }
@@ -251,18 +272,56 @@ package final class FP8PagedKVCache: KVCacheAttentionProtocol {
             headDim = keys.dim(3)
             seqLens = Array(repeating: 0, count: keys.dim(0))
             sequenceBlockIDs = Array(repeating: [], count: keys.dim(0))
+            cachedSeqLensArray = nil
         }
-        let kQ = FP8PagedKVMetaKernels.quantizeToFP8(keys, format: format)
-        let vQ = FP8PagedKVMetaKernels.quantizeToFP8(values, format: format)
-        for b in 0 ..< seqLens.count {
-            writeSequence(batchIndex: b, incomingLen: keys.dim(2), kQ: kQ, vQ: vQ)
+        if let tk = tailKeys, let tv = tailValues {
+            tailKeys = concatenated([tk, keys], axis: 2)
+            tailValues = concatenated([tv, values], axis: 2)
+        } else {
+            tailKeys = keys
+            tailValues = values
+        }
+        let curTail = tailLength
+        if curTail >= flushThreshold {
+            let flushCount = ((curTail - retainTailFloor) / blockSize) * blockSize
+            if flushCount > 0 {
+                flushTailPrefix(count: flushCount, totalTail: curTail, recordHistory: true)
+            }
         }
         return true
     }
 
+    private func flushTailPrefix(count: Int, totalTail: Int, recordHistory: Bool = false) {
+        guard count > 0, let tk = tailKeys, let tv = tailValues else { return }
+        let priorPrefixLens = seqLens
+        let headK = count == totalTail ? tk : tk[0..., 0..., 0 ..< count, 0...]
+        let headV = count == totalTail ? tv : tv[0..., 0..., 0 ..< count, 0...]
+        tailKeys = count == totalTail ? nil : contiguous(tk[0..., 0..., count ..< totalTail, 0...])
+        tailValues = count == totalTail ? nil : contiguous(tv[0..., 0..., count ..< totalTail, 0...])
+        let kQ = FP8PagedKVMetaKernels.quantizeToFP8(headK, format: format)
+        let vQ = FP8PagedKVMetaKernels.quantizeToFP8(headV, format: format)
+        for b in 0 ..< seqLens.count {
+            writeSequence(batchIndex: b, incomingLen: count, kQ: kQ, vQ: vQ)
+        }
+        cachedSeqLensArray = nil
+        if recordHistory {
+            recordFlushedDenseRows(priorPrefixLens: priorPrefixLens, flushedK: headK, flushedV: headV)
+        }
+    }
+
     package func cacheView() -> FP8PagedKVCacheView? {
+        if let tk = tailKeys, tk.dim(2) > 0 {
+            guard let snapshot = copy() as? FP8PagedKVCache else { return nil }
+            snapshot.flushTailPrefix(count: tk.dim(2), totalTail: tk.dim(2), recordHistory: false)
+            return snapshot.prefixCacheView()
+        }
+        return prefixCacheView()
+    }
+
+    private func prefixCacheView() -> FP8PagedKVCacheView? {
+        let prefixLen = seqLens.max() ?? 0
         guard !denseFallbackActive, let kp = kPool, let vp = vPool, let ksp = kScalePool, let vsp = vScalePool,
-              offset > 0, !seqLens.isEmpty else { return nil }
+              prefixLen > 0, !seqLens.isEmpty else { return nil }
         let table: MLXArray
         if let cachedBlockTables {
             table = cachedBlockTables
@@ -276,18 +335,27 @@ package final class FP8PagedKVCache: KVCacheAttentionProtocol {
             table = MLXArray(flatTable, [batch, maxBlocks])
             cachedBlockTables = table
         }
+        let seqArr: MLXArray
+        if let cachedSeqLensArray {
+            seqArr = cachedSeqLensArray
+        } else {
+            seqArr = MLXArray(seqLens.map(Int32.init), [seqLens.count])
+            cachedSeqLensArray = seqArr
+        }
         return FP8PagedKVCacheView(
             keys: FP8KVPlane(pool: kp, scales: ksp),
             values: FP8KVPlane(pool: vp, scales: vsp),
             blockTables: table,
-            seqLens: MLXArray(seqLens.map(Int32.init), [seqLens.count]),
+            seqLens: seqArr,
             format: format
         )
     }
 
     package func decodeStep(queries: MLXArray, scale: Float) -> MLXArray? {
-        guard queries.ndim == 4, queries.dim(2) == 1, let view = cacheView() else { return nil }
-        return FP8PagedKVMetaKernels.pagedDecodeSDPA(q: queries.squeezed(axis: 2), cache: view, scale: scale)?.expandedDimensions(axis: 2)
+        guard queries.ndim == 4, queries.dim(2) == 1, let view = prefixCacheView() else { return nil }
+        return FP8PagedKVMetaKernels.pagedDecodeSDPA(
+            q: queries.squeezed(axis: 2), cache: view, scale: scale, tailK: tailKeys, tailV: tailValues
+        )?.expandedDimensions(axis: 2)
     }
 }
 
@@ -304,6 +372,9 @@ extension FP8PagedKVCache {
         vPool = nil
         kScalePool = nil
         vScalePool = nil
+        tailKeys = nil
+        tailValues = nil
+        flushSegments.removeAll(keepingCapacity: false)
         nextBlockID = 0
         sharesPool = false
         poolCapacity = 0
@@ -311,6 +382,7 @@ extension FP8PagedKVCache {
         freeBlocks = []
         sequenceBlockIDs = []
         cachedBlockTables = nil
+        cachedSeqLensArray = nil
         seqLens = []
         numKVHeads = 0
         headDim = 0
@@ -338,9 +410,13 @@ extension FP8PagedKVCache {
         vPool = nil
         kScalePool = nil
         vScalePool = nil
+        tailKeys = nil
+        tailValues = nil
+        flushSegments.removeAll(keepingCapacity: false)
         freeBlocks = []
         sequenceBlockIDs = []
         cachedBlockTables = nil
+        cachedSeqLensArray = nil
         seqLens = []
         nextBlockID = 0
         sharesPool = false
@@ -360,10 +436,8 @@ extension FP8PagedKVCache {
         guard blockID >= poolCapacity else { return }
         let newCap = max(Self.initialPoolBlocks, max(poolCapacity * 2, blockID + 1))
         let add = newCap - poolCapacity
-        let zK = MLXArray.zeros([add, blockSize, numKVHeads, headDim], dtype: .uint8)
-        let zV = MLXArray.zeros([add, blockSize, numKVHeads, headDim], dtype: .uint8)
-        let zKS = MLXArray.ones([add, blockSize, numKVHeads], dtype: .float32)
-        let zVS = MLXArray.ones([add, blockSize, numKVHeads], dtype: .float32)
+        let (zK, zV) = (MLXArray.zeros([add, blockSize, numKVHeads, headDim], dtype: .uint8), MLXArray.zeros([add, blockSize, numKVHeads, headDim], dtype: .uint8))
+        let (zKS, zVS) = (MLXArray.ones([add, blockSize, numKVHeads], dtype: .float32), MLXArray.ones([add, blockSize, numKVHeads], dtype: .float32))
         kPool = kPool.map { concatenated([$0, zK], axis: 0) } ?? zK
         vPool = vPool.map { concatenated([$0, zV], axis: 0) } ?? zV
         kScalePool = kScalePool.map { concatenated([$0, zKS], axis: 0) } ?? zKS
@@ -379,6 +453,20 @@ extension FP8PagedKVCache {
         nextBlockID += 1
         ensurePoolCapacity(for: id)
         return id
+    }
+}
+
+extension FP8PagedKVCache {
+    func rollbackPool(to targetLens: [Int]) {
+        for b in 0 ..< min(seqLens.count, targetLens.count) {
+            seqLens[b] = targetLens[b]
+            let needed = (seqLens[b] + blockSize - 1) / blockSize
+            while sequenceBlockIDs[b].count > needed {
+                freeBlocks.append(sequenceBlockIDs[b].removeLast())
+                cachedBlockTables = nil
+            }
+        }
+        cachedSeqLensArray = nil
     }
 
     private func writeSequence(
@@ -419,7 +507,12 @@ extension FP8PagedKVCache {
             guard let dk = denseFallbackKeys, let dv = denseFallbackValues else { return nil }
             return (dk, dv)
         }
-        guard offset > 0, !seqLens.isEmpty, let kp = kPool, let vp = vPool, let ksp = kScalePool, let vsp = vScalePool else { return nil }
+        let prefixLen = seqLens.max() ?? 0
+        if prefixLen == 0 || kPool == nil || vPool == nil || kScalePool == nil || vScalePool == nil {
+            guard let tk = tailKeys, let tv = tailValues else { return nil }
+            return (tk, tv)
+        }
+        guard !seqLens.isEmpty, let kp = kPool, let vp = vPool, let ksp = kScalePool, let vsp = vScalePool else { return nil }
         var kSeqs: [MLXArray] = []
         var vSeqs: [MLXArray] = []
         for b in 0 ..< seqLens.count {
@@ -432,7 +525,12 @@ extension FP8PagedKVCache {
             kSeqs.append(FP8PagedKVMetaKernels.dequantizeFromFP8(codes: kC, scales: kS, format: format, dtype: lastDType))
             vSeqs.append(FP8PagedKVMetaKernels.dequantizeFromFP8(codes: vC, scales: vS, format: format, dtype: lastDType))
         }
-        return (concatenated(kSeqs, axis: 0), concatenated(vSeqs, axis: 0))
+        let prefixK = concatenated(kSeqs, axis: 0)
+        let prefixV = concatenated(vSeqs, axis: 0)
+        if let tk = tailKeys, let tv = tailValues {
+            return (concatenated([prefixK, tk], axis: 2), concatenated([prefixV, tv], axis: 2))
+        }
+        return (prefixK, prefixV)
     }
 }
 

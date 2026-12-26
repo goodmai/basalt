@@ -2,7 +2,7 @@ import Foundation
 import MLX
 
 package enum FLUNGTopPKernel {
-    package static let topK = 32
+    package static let topK = 64
     package static let supportedDTypes: Set<DType> = [.float32, .float16, .bfloat16]
     private static let kernel = makeKernel()
 
@@ -29,7 +29,8 @@ package enum FLUNGTopPKernel {
         let length = logits.dim(1)
         let vocab = logits.dim(2)
         let safeTemp = Swift.max(temperature, Float(1e-4))
-        let params = MLXArray([Float(1.0) / safeTemp, topP, 0, 0, 0, 0, 0, 0])
+        let effectiveTopP: Float = (topP > 0 && topP < 1.0) ? topP : 1.0
+        let params = MLXArray([Float(1.0) / safeTemp, effectiveTopP, 0, 0, 0, 0, 0, 0])
         let out = kernel(
             [logits.reshaped(length, vocab), params],
             template: [("T", logits.dtype), ("K", topK)],
@@ -95,13 +96,15 @@ private enum FLUNGTopPMetal {
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         float local_sum = 0.0f;
+        uint local_eligible = 0u;
         float top_v[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
-        uint top_i[4] = {0, 0, 0, 0};
+        uint top_i[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
         float evicted_max = -INFINITY;
         for (int64_t i = tid; i < V; i += 256) {
           float v = float(row_ptr[i]);
           float scaled = (v - g_max) * inv_temp;
           if (scaled > -80.0f) {
+            local_eligible += 1u;
             local_sum += exp2(scaled * kLog2E);
             if (v > top_v[3]) {
               evicted_max = max(evicted_max, top_v[3]);
@@ -117,17 +120,22 @@ private enum FLUNGTopPMetal {
         }
         float sg_sum = simd_sum(local_sum);
         float sg_evicted = simd_max(evicted_max);
+        uint sg_eligible = simd_sum(local_eligible);
         threadgroup float sh_evicted[8];
+        threadgroup uint sh_eligible[8];
         if (lane == 0) {
           sh_max[sg] = sg_sum;
           sh_evicted[sg] = sg_evicted;
+          sh_eligible[sg] = sg_eligible;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float total_exp = 0.0f;
         float g_evicted = -INFINITY;
+        uint g_eligible = 0u;
         for (int s = 0; s < 8; ++s) {
           total_exp += sh_max[s];
           g_evicted = max(g_evicted, sh_evicted[s]);
+          g_eligible += sh_eligible[s];
         }
         float inv_total = total_exp > 0.0f ? metal::precise::divide(1.0f, total_exp) : 0.0f;
         if (tid == 0) { top1_prob[row] = inv_total; }
@@ -136,13 +144,25 @@ private enum FLUNGTopPMetal {
         threadgroup uint cand_i[8];
         threadgroup float out_w_buf[K];
         threadgroup uint out_i_buf[K];
+        threadgroup float sh_kept_sum;
+        threadgroup uint done_flag;
+        if (tid < K) {
+          out_i_buf[tid] = g_arg;
+          out_w_buf[tid] = 0.0f;
+        }
+        if (tid == 0) { done_flag = 0u; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
         int ptr = 0;
         float cum = 0.0f;
         float kept_sum = 0.0f;
-        float last_retained_val = -INFINITY;
+        float cutoff_val = -INFINITY;
+        bool reached_top_p = false;
+        bool exhausted = false;
         for (int slot = 0; slot < K; ++slot) {
-          float bv = ptr < 4 ? top_v[ptr] : -INFINITY;
-          uint bi = ptr < 4 ? top_i[ptr] : 0xFFFFFFFFu;
+          bool has_cand = (ptr < 4 && top_i[ptr] != 0xFFFFFFFFu);
+          float bv = has_cand ? top_v[ptr] : -INFINITY;
+          uint bi = has_cand ? top_i[ptr] : 0xFFFFFFFFu;
           float sm = simd_max(bv);
           uint si = simd_min(bv == sm ? bi : 0xFFFFFFFFu);
           if (lane == 0) { cand_v[sg] = sm; cand_i[sg] = si; }
@@ -154,32 +174,42 @@ private enum FLUNGTopPMetal {
               bm = cand_v[s]; wi = cand_i[s];
             }
           }
-          if (ptr < 4 && top_i[ptr] == wi) { ptr += 1; }
+          if (has_cand && top_i[ptr] == wi) { ptr += 1; }
           if (tid == 0) {
-            float p = (bm > -INFINITY) ? exp2(((bm - g_max) * inv_temp) * kLog2E) * inv_total : 0.0f;
-            bool include = (slot == 0) || (top_p >= 1.0f) || (cum < top_p);
-            out_i_buf[slot] = (wi == 0xFFFFFFFFu) ? g_arg : wi;
-            out_w_buf[slot] = include ? p : 0.0f;
-            if (include) { kept_sum += p; }
-            cum += p;
-            if (slot == K - 1) { last_retained_val = bm; }
+            if (wi == 0xFFFFFFFFu) {
+              exhausted = true;
+              done_flag = 1u;
+            } else if (top_p < 1.0f && reached_top_p && bm < cutoff_val) {
+              done_flag = 1u;
+            } else {
+              float p = exp2(((bm - g_max) * inv_temp) * kLog2E) * inv_total;
+              out_i_buf[slot] = wi;
+              out_w_buf[slot] = p;
+              kept_sum += p;
+              cum += p;
+              cutoff_val = bm;
+              if (top_p < 1.0f && cum >= top_p) {
+                reached_top_p = true;
+              }
+            }
           }
           threadgroup_barrier(mem_flags::mem_threadgroup);
+          if (done_flag != 0u) { break; }
         }
         if (tid == 0) {
-          bool all_fit = (last_retained_val == -INFINITY) && (g_evicted == -INFINITY);
+          bool all_fit = (exhausted || g_eligible <= uint(K)) && (g_evicted == -INFINITY);
           bool covered = (top_p >= 1.0f)
               ? all_fit
-              : (all_fit || (cum >= top_p && last_retained_val >= g_evicted));
-          sh_max[0] = kept_sum;
+              : (all_fit || (reached_top_p && done_flag != 0u && (g_evicted == -INFINITY || cutoff_val > g_evicted)));
+          sh_kept_sum = kept_sum;
           overflow[row] = covered ? 0u : 1u;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < K) {
-          float total_kept = sh_max[0];
+          float total_kept = sh_kept_sum;
           float norm = total_kept > 1e-12f ? metal::precise::divide(1.0f, total_kept) : 1.0f;
-          top_idx[row * K + tid] = out_i_buf[tid];
-          top_w[row * K + tid] = out_w_buf[tid] * norm;
+          top_idx[row * int64_t(K) + int64_t(tid)] = out_i_buf[tid];
+          top_w[row * int64_t(K) + int64_t(tid)] = out_w_buf[tid] * norm;
         }
         """
 }

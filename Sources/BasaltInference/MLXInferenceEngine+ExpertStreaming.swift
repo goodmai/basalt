@@ -209,6 +209,10 @@ extension MLXInferenceEngine {
             logger.info("GigaChat audio: \(directory.lastPathComponent) wraps its deepseek_v3 decoder with the GigaAM conformer named by gigachat_audio_mlx and loads resident")
             return audio
         }
+        if let frontier = try await Self.loadFrontier2027OverrideContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
+            logger.info("Frontier 2027 architecture override: \(directory.lastPathComponent) loaded resident via auto-detected model type")
+            return frontier
+        }
         return nil
     }
 }

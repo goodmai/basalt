@@ -52,16 +52,16 @@ extension GenerationLauncher {
             result = handing(iterator, promptTokens: options.promptTokens)
             return result
         }
-        let iterator = try MTPSpeculativeTokenIterator(
-            input: input,
-            mainModel: target,
-            drafter: drafter,
-            mainCache: mainCache,
-            drafterState: drafterState,
-            parameters: options.parameters,
-            blockSize: options.blockSize,
-            components: components
-        )
+        let scopedPrefill = drafter.requiresPromptPrefill ? PrefillParameters() : options.parameters.prefill
+        let iterator = try Gemma4LastRowPrefillHead.withScopedHead(
+            model: target, cacheCount: mainCache.count, prefill: scopedPrefill, probe: nil
+        ) {
+            try MTPSpeculativeTokenIterator(
+                input: input, mainModel: target, drafter: drafter, mainCache: mainCache,
+                drafterState: drafterState, parameters: options.parameters,
+                blockSize: options.blockSize, components: components
+            )
+        }
         for layer in mainCache {
             (layer as? Qwen4GDNCache)?.resetCheckpoints(savingCurrent: false)
         }

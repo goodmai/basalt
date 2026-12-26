@@ -314,6 +314,7 @@ extension DFlashSidecarAdapter {
         if let ink = baseTarget as? Inkling2Model { ink.dflashTargetLayerIds = config.targetLayerIds }
         if let nemotron = baseTarget as? NemotronLightningModel {
             nemotron.dflashTargetLayerIds = config.targetLayerIds
+            nemotron.dflashTapStyle = config.tapStyle
         }
     }
 

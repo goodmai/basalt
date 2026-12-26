@@ -51,19 +51,43 @@ public enum TitansInferenceMemoryWrapper {
         }
         if json["chunk_size"] == nil, let seg = json["segment_len"] ?? json["mac_segment_len"] { json["chunk_size"] = seg }
         if json["num_persistent_tokens"] == nil, let persistent = json["persistent_memory_len"] { json["num_persistent_tokens"] = persistent }
+        if json["base_lr"] == nil && json["memory_lr"] == nil, let surpriseLR = json["surprise_lr"] { json["base_lr"] = surpriseLR }
         json["model_type"] = "titans_mac"
         if json["titans_variant"] == nil && json["variant"] == nil { json["titans_variant"] = "mac" }
         return try JSONSerialization.data(withJSONObject: json)
     }
 
     public static func remapWeights(_ weights: [String: MLXArray]) -> [String: MLXArray] {
+        var counts: [String: Int] = [:]
+        for rawKey in weights.keys where !rawKey.contains("rotary_emb.inv_freq") {
+            counts[remapKey(rawKey), default: 0] += 1
+        }
         var out: [String: MLXArray] = [:]
         out.reserveCapacity(weights.count)
-        for (rawKey, value) in weights {
-            guard !rawKey.contains("rotary_emb.inv_freq") else { continue }
-            out[remapKey(rawKey)] = value
+        for rawKey in weights.keys.sorted() {
+            guard let value = weights[rawKey], !rawKey.contains("rotary_emb.inv_freq") else { continue }
+            let mapped = remapKey(rawKey)
+            if (counts[mapped] ?? 0) > 1 {
+                out["__titans_alias_collision__.\(rawKey)"] = value
+            } else {
+                out[mapped] = value
+            }
         }
         return out
+    }
+
+    static func detectCanonicalCollisions(
+        in rawKeys: some Collection<String>,
+        config: TitansConfiguration,
+        isWrapper: Bool
+    ) -> [String] {
+        var counts: [String: Int] = [:]
+        for rawKey in rawKeys where !rawKey.contains("rotary_emb.inv_freq") {
+            let remapped = isWrapper ? remapKey(rawKey) : rawKey
+            guard let canonical = TitansCheckpoint.canonicalKeyForPreflight(remapped, config: config) else { continue }
+            counts[canonical, default: 0] += 1
+        }
+        return counts.filter { $0.value > 1 }.map(\.key).sorted()
     }
 }
 
@@ -121,6 +145,10 @@ extension TitansInferenceMemoryWrapper {
         }
     }
 
+    static func remapKeyForPreflight(_ raw: String) -> String {
+        remapKey(raw)
+    }
+
     private static func remapKey(_ raw: String) -> String {
         var key = stripBackbonePrefix(raw)
         if let remappedLayer = remapIndexedTopLevelKey(key) { key = remappedLayer }
@@ -162,9 +190,99 @@ extension TitansInferenceMemoryWrapper {
 extension TitansModel {
     public convenience init(wrapperConfigurationData data: Data) throws {
         try self.init(configurationData: try TitansInferenceMemoryWrapper.normalizedConfigData(from: data))
+        self.isInferenceMemoryWrapper = true
     }
 
     public func sanitizeInferenceMemoryWrapper(weights: [String: MLXArray]) -> [String: MLXArray] {
         sanitize(weights: TitansInferenceMemoryWrapper.remapWeights(weights))
+    }
+
+    package var usesDeterministicBackboneOnlyWrapper: Bool {
+        model.layers.first?.deterministicBackboneOnly == true
+    }
+
+    package func validateNoAliasCollisions(rawKeys: some Collection<String>) throws(BasaltError) {
+        let collisions = TitansInferenceMemoryWrapper.detectCanonicalCollisions(
+            in: rawKeys,
+            config: configuration,
+            isWrapper: isInferenceMemoryWrapper
+        )
+        guard collisions.isEmpty else {
+            let preview = collisions.prefix(4).joined(separator: ", ")
+            throw .modelConfigurationInvalid(
+                path: "titans_mac",
+                reason: "Conflicting canonical weight keys in checkpoint: \(preview)"
+            )
+        }
+    }
+
+    package func validateWrapperMemoryCoverage(rawKeys: some Collection<String>) throws(BasaltError) {
+        try validateNoAliasCollisions(rawKeys: rawKeys)
+        guard isInferenceMemoryWrapper else { return }
+        let mappedKeys = Set(rawKeys.compactMap { rawKey -> String? in
+            guard !rawKey.contains("rotary_emb.inv_freq") else { return nil }
+            let remapped = TitansInferenceMemoryWrapper.remapKeyForPreflight(rawKey)
+            return TitansCheckpoint.canonicalKeyForPreflight(remapped, config: configuration)
+        })
+        let expected = expectedWrapperMemoryKeys()
+        let present = expected.intersection(mappedKeys)
+        if !present.isEmpty && present.count < expected.count {
+            let missing = expected.subtracting(present).sorted().prefix(4).joined(separator: ", ")
+            throw .modelConfigurationInvalid(
+                path: "titans_mac",
+                reason: "Partial Titans wrapper memory coverage (\(present.count)/\(expected.count)); missing: \(missing)"
+            )
+        }
+    }
+
+    func sanitizeWrapperIfNeeded(_ weights: [String: MLXArray]) -> [String: MLXArray] {
+        let collisions = Set(
+            TitansInferenceMemoryWrapper.detectCanonicalCollisions(
+                in: weights.keys,
+                config: configuration,
+                isWrapper: isInferenceMemoryWrapper
+            )
+        )
+        if !collisions.isEmpty {
+            var out: [String: MLXArray] = [:]
+            out.reserveCapacity(weights.count)
+            for rawKey in weights.keys.sorted() {
+                guard let value = weights[rawKey], !rawKey.contains("rotary_emb.inv_freq") else { continue }
+                let remapped = isInferenceMemoryWrapper ? TitansInferenceMemoryWrapper.remapKeyForPreflight(rawKey) : rawKey
+                guard let canonical = TitansCheckpoint.canonicalKeyForPreflight(remapped, config: configuration) else { continue }
+                out[collisions.contains(canonical) ? "__titans_alias_collision__.\(rawKey)" : canonical] = value
+            }
+            return out
+        }
+        let remapped = isInferenceMemoryWrapper ? TitansInferenceMemoryWrapper.remapWeights(weights) : weights
+        var mapped = TitansCheckpoint.sanitize(remapped, config: configuration)
+        guard isInferenceMemoryWrapper else { return mapped }
+        let expected = expectedWrapperMemoryKeys()
+        let present = expected.intersection(mapped.keys)
+        if present.isEmpty {
+            setDeterministicBackboneOnlyWrapper(true)
+            for (key, value) in parameters().flattened() where expected.contains(key) {
+                mapped[key] = MLXArray.zeros(value.shape, dtype: value.dtype)
+            }
+            return mapped
+        }
+        setDeterministicBackboneOnlyWrapper(false)
+        return mapped
+    }
+
+    private func expectedWrapperMemoryKeys() -> Set<String> {
+        Set(parameters().flattened().map(\.0).filter(Self.isWrapperMemoryParameter))
+    }
+
+    private func setDeterministicBackboneOnlyWrapper(_ enabled: Bool) {
+        for layer in model.layers {
+            layer.deterministicBackboneOnly = enabled
+            layer.selfAttn.skipPersistentTokens = enabled
+        }
+        invalidateCompiledTraces()
+    }
+
+    private static func isWrapperMemoryParameter(_ key: String) -> Bool {
+        key.contains(".memory.") || key.contains(".mac_ctx_proj.") || key.hasSuffix(".self_attn.persistent_tokens")
     }
 }

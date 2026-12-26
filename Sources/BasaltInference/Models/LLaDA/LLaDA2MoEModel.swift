@@ -29,6 +29,10 @@ public struct LLaDA2MoEConfiguration: Codable, Sendable, Equatable {
     public var useBias: Bool = false
     public var scoreFunction: String = "softmax"
     public var partialRotaryFactor: Float = 1.0
+    public var rotaryDim: Int?
+    public var nGroup: Int = 1
+    public var topkGroup: Int = 1
+    public var moeRouterEnableExpertBias: Bool?
 
     public init(_ configure: (inout Self) -> Void = { _ in }) { configure(&self) }
 
@@ -44,7 +48,9 @@ public struct LLaDA2MoEConfiguration: Codable, Sendable, Equatable {
         case tieWordEmbeddings = "tie_word_embeddings", normTopkProb = "norm_topk_prob"
         case routedScalingFactor = "routed_scaling_factor", useQKNorm = "use_qk_norm"
         case useBias = "use_bias", scoreFunction = "score_function"
-        case partialRotaryFactor = "partial_rotary_factor"
+        case partialRotaryFactor = "partial_rotary_factor", rotaryDim = "rotary_dim"
+        case nGroup = "n_group", topkGroup = "topk_group"
+        case moeRouterEnableExpertBias = "moe_router_enable_expert_bias"
     }
 
     private enum AliasKeys: String, CodingKey {
@@ -83,11 +89,22 @@ public struct LLaDA2MoEConfiguration: Codable, Sendable, Equatable {
         scoreFunction = try c.decodeIfPresent(String.self, forKey: .scoreFunction)
             ?? a.decodeIfPresent(String.self, forKey: .scoringFunc) ?? "softmax"
         partialRotaryFactor = try c.decodeIfPresent(Float.self, forKey: .partialRotaryFactor) ?? 1.0
+        rotaryDim = try c.decodeIfPresent(Int.self, forKey: .rotaryDim)
+        nGroup = try c.decodeIfPresent(Int.self, forKey: .nGroup) ?? 1
+        topkGroup = try c.decodeIfPresent(Int.self, forKey: .topkGroup) ?? 1
+        moeRouterEnableExpertBias = try c.decodeIfPresent(Bool.self, forKey: .moeRouterEnableExpertBias)
         try validate(in: c)
     }
 
+    public var usesExpertBias: Bool {
+        moeRouterEnableExpertBias ?? (scoreFunction.lowercased() == "sigmoid")
+    }
+
     public var rotaryDims: Int {
-        max(2, min(headDim, Int((Float(headDim) * partialRotaryFactor).rounded()) & ~1))
+        if let rotaryDim, rotaryDim > 0 {
+            return max(2, min(headDim, rotaryDim & ~1))
+        }
+        return max(2, min(headDim, Int((Float(headDim) * partialRotaryFactor).rounded()) & ~1))
     }
 
     public func isMoELayer(_ layerIndex: Int) -> Bool {
@@ -108,6 +125,12 @@ public struct LLaDA2MoEConfiguration: Codable, Sendable, Equatable {
               (0 ..< vocabSize).contains(maskTokenId), blockLength >= 1, rmsNormEps > 0, ropeTheta > 0
         else {
             throw DecodingError.dataCorruptedError(forKey: .maskTokenId, in: c, debugDescription: "llada2_moe requires valid MoE, mask_token_id, and block_length parameters")
+        }
+        guard nGroup >= 1, topkGroup >= 1, topkGroup <= nGroup,
+              nGroup == 1 || numExperts == 0
+                || (numExperts.isMultiple(of: nGroup) && numExpertsPerTok <= (numExperts / nGroup) * topkGroup)
+        else {
+            throw DecodingError.dataCorruptedError(forKey: .nGroup, in: c, debugDescription: "llada2_moe requires valid n_group, topk_group, and top-k group capacity")
         }
     }
 }
@@ -137,14 +160,25 @@ final class LLaDA2MoEAttention: Module {
         }
     }
 
+    func installQKNorms(installQ: Bool, installK: Bool) {
+        var pairs: [(String, Module)] = []
+        if installQ, qNorm == nil {
+            pairs.append(("q_norm", RMSNorm(dimensions: config.headDim, eps: config.rmsNormEps)))
+        }
+        if installK, kNorm == nil {
+            pairs.append(("k_norm", RMSNorm(dimensions: config.headDim, eps: config.rmsNormEps)))
+        }
+        guard !pairs.isEmpty else { return }
+        update(modules: ModuleChildren.unflattened(pairs))
+        invalidateCompiledTraces()
+    }
+
     func callAsFunction(_ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?) -> MLXArray {
         let (b, l) = (x.dim(0), x.dim(1))
         var q = qProj(x).reshaped(b, l, config.numAttentionHeads, config.headDim)
         var k = kProj(x).reshaped(b, l, config.numKeyValueHeads, config.headDim)
-        if let qNorm, let kNorm {
-            q = qNorm(q)
-            k = kNorm(k)
-        }
+        if let qNorm { q = qNorm(q) }
+        if let kNorm { k = kNorm(k) }
         let queries = applyRotaryPosition(rope, to: q.transposed(0, 2, 1, 3), offset: cache?.ropeOffset)
         let keys = applyRotaryPosition(rope, to: k.transposed(0, 2, 1, 3), offset: cache?.ropeOffset)
         let values = vProj(x).reshaped(b, l, config.numKeyValueHeads, config.headDim).transposed(0, 2, 1, 3)
@@ -157,6 +191,8 @@ final class LLaDA2SparseMoE: Module, UnaryLayer {
     let layerIdx: Int
     let numExperts: Int
     let topK: Int
+    let nGroup: Int
+    let topkGroup: Int
     let normTopkProb: Bool
     let routedScalingFactor: Float
     let scoreFunction: String
@@ -170,11 +206,13 @@ final class LLaDA2SparseMoE: Module, UnaryLayer {
         self.layerIdx = layerIdx
         self.numExperts = config.numExperts
         self.topK = min(config.numExpertsPerTok, config.numExperts)
+        self.nGroup = config.nGroup
+        self.topkGroup = config.topkGroup
         self.normTopkProb = config.normTopkProb
         self.routedScalingFactor = config.routedScalingFactor
         self.scoreFunction = config.scoreFunction.lowercased()
         _gate.wrappedValue = Linear(config.hiddenSize, config.numExperts, bias: false)
-        if self.scoreFunction == "sigmoid" {
+        if config.usesExpertBias {
             _expertBias.wrappedValue = MLXArray.zeros([config.numExperts], dtype: .float32)
         }
         _switchMLP.wrappedValue = SwitchGLU(
@@ -194,18 +232,29 @@ final class LLaDA2SparseMoE: Module, UnaryLayer {
 
     func callAsFunction(_ x: MLXArray, probe: (any ForwardProbe)?) -> MLXArray {
         var logits = gate(x).asType(.float32)
-        if let probe {
-            probe.routerLogits(layer: layerIdx, logits)
-            if let mask = probe.expertMask(layer: layerIdx) {
-                logits = MLX.where(mask .> 0, logits, MLXArray(-Float.infinity, dtype: .float32))
-            }
+        let expertMask = probe?.expertMask(layer: layerIdx)
+        probe?.routerLogits(layer: layerIdx, logits)
+        if scoreFunction != "sigmoid", let expertMask {
+            logits = MLX.where(expertMask .> 0, logits, MLXArray(-Float.infinity, dtype: .float32))
         }
-        let scores = scoreFunction == "sigmoid" ? sigmoid(logits) : softmax(logits, axis: -1)
-        let choice = expertBias.map { scores + $0.asType(.float32) } ?? scores
+        var scores = scoreFunction == "sigmoid" ? sigmoid(logits) : softmax(logits, axis: -1)
+        var choice = expertBias.map { scores + $0.asType(.float32) } ?? scores
+        if let expertMask {
+            let keep = expertMask .> 0
+            scores = MLX.where(keep, scores, MLXArray(Float(0), dtype: .float32))
+            choice = MLX.where(keep, choice, MLXArray(-Float.infinity, dtype: .float32))
+        }
+        choice = maskInactiveGroups(choice)
         let indices = stopGradient(argSort(-choice, axis: -1)[.ellipsis, ..<topK]).asType(.int32)
-        var weights = takeAlong(scores, indices, axis: -1)
-        if normTopkProb {
-            weights = weights / (weights.sum(axis: -1, keepDims: true) + Float(1e-20))
+        let chosenChoice = takeAlong(choice, indices, axis: -1)
+        var weights = MLX.where(
+            isFinite(chosenChoice),
+            takeAlong(scores, indices, axis: -1),
+            MLXArray(Float(0), dtype: .float32)
+        )
+        if normTopkProb && topK > 1 {
+            let denom = weights.sum(axis: -1, keepDims: true)
+            weights = MLX.where(denom .> 0, weights / (denom + Float(1e-20)), MLXArray(Float(0), dtype: .float32))
         }
         if routedScalingFactor != 1.0 {
             weights = weights * routedScalingFactor
@@ -214,6 +263,28 @@ final class LLaDA2SparseMoE: Module, UnaryLayer {
         let expertOut = switchMLP(x, indices)
         let combined = (expertOut.asType(.float32) * weights.expandedDimensions(axis: -1)).sum(axis: -2).asType(x.dtype)
         return sharedExperts.map { combined + $0(x) } ?? combined
+    }
+
+    private func maskInactiveGroups(_ choice: MLXArray) -> MLXArray {
+        let dropGroups = nGroup - topkGroup
+        guard dropGroups > 0, nGroup > 1, numExperts.isMultiple(of: nGroup) else { return choice }
+        let perGroup = numExperts / nGroup
+        let prefix = Array(choice.shape.dropLast())
+        let grouped = choice.reshaped(prefix + [nGroup, perGroup])
+        let groupHasValid = any(isFinite(grouped), axis: -1, keepDims: true)
+        let topVals = MLX.top(grouped, k: min(2, perGroup), axis: -1)
+        let finiteTop = MLX.where(isFinite(topVals), topVals, MLXArray(Float(0), dtype: grouped.dtype))
+        let groupScores = MLX.where(
+            groupHasValid,
+            finiteTop.sum(axis: -1, keepDims: true),
+            MLXArray(-Float.infinity, dtype: grouped.dtype)
+        )
+        let dropIdx = stopGradient(
+            argPartition(groupScores, kth: dropGroups - 1, axis: -2)[.ellipsis, ..<dropGroups, 0...]
+        )
+        let expanded = broadcast(dropIdx, to: prefix + [dropGroups, perGroup])
+        return putAlong(grouped, expanded, values: MLXArray(-Float.infinity, dtype: grouped.dtype), axis: -2)
+            .reshaped(choice.shape)
     }
 }
 
@@ -342,9 +413,24 @@ public final class LLaDA2MoEModel: Module, LLMModel, KVCacheDimensionProvider, D
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+        let collisions = LLaDA2MoECheckpoint.detectCanonicalCollisions(in: weights.keys, config: configuration)
         let mapped = LLaDA2MoECheckpoint.sanitize(weights, config: configuration)
+        guard collisions.isEmpty else { return mapped }
+        installQKNormsIfPresent(in: mapped)
         FlintModel.quantizeModulesMatchingPackedWeights(in: self, weights: mapped)
+        invalidateCompiledTraces()
         return mapped
+    }
+
+    private func installQKNormsIfPresent(in mapped: [String: MLXArray]) {
+        for (idx, layer) in model.layers.enumerated() {
+            let prefix = "model.layers.\(idx).self_attn"
+            let hasQ = mapped["\(prefix).q_norm.weight"] != nil
+            let hasK = mapped["\(prefix).k_norm.weight"] != nil
+            if hasQ || hasK {
+                layer.selfAttn.installQKNorms(installQ: hasQ, installK: hasK)
+            }
+        }
     }
 }
 
@@ -430,88 +516,5 @@ extension LLaDA2MoEModel {
             if !unmaskedAny { out[base + bestPos] = candidates[base + bestPos] }
         }
         return out
-    }
-}
-
-enum LLaDA2MoECheckpoint {
-    private static let quantParts = ["weight", "scales", "biases", "bias", "global_scale"]
-    private static let keyAliases: [(String, String)] = [
-        ("model.word_embeddings.", "model.embed_tokens."),
-        (".attention.", ".self_attn."),
-        (".self_attn.dense.", ".self_attn.o_proj."),
-        (".post_layernorm.", ".post_attention_layernorm."),
-        (".mlp.shared_expert.", ".mlp.shared_experts."),
-        (".mlp.gate.expert_bias", ".mlp.expert_bias"),
-        (".mlp.gate.e_score_correction_bias", ".mlp.expert_bias"),
-    ]
-
-    static func sanitize(_ weights: [String: MLXArray], config: LLaDA2MoEConfiguration) -> [String: MLXArray] {
-        var out: [String: MLXArray] = [:]
-        out.reserveCapacity(weights.count)
-        for (rawKey, value) in weights {
-            guard !shouldDrop(rawKey, config: config) else { continue }
-            var key = rawKey
-            for (from, to) in keyAliases where key.contains(from) {
-                key = key.replacingOccurrences(of: from, with: to)
-            }
-            out[key] = value
-        }
-        for idx in 0 ..< config.numHiddenLayers {
-            splitFusedQKV(&out, layerPrefix: "model.layers.\(idx).self_attn", config: config)
-            if config.isMoELayer(idx) {
-                stackLayerExperts(&out, mlpPrefix: "model.layers.\(idx).mlp", numExperts: config.numExperts)
-            }
-        }
-        return out
-    }
-
-    private static func shouldDrop(_ key: String, config: LLaDA2MoEConfiguration) -> Bool {
-        if config.tieWordEmbeddings && key.hasPrefix("lm_head.") { return true }
-        if key.contains("rotary_emb.inv_freq") { return true }
-        let parts = key.split(separator: ".", maxSplits: 3)
-        return parts.count >= 3 && parts[0] == "model" && parts[1] == "layers"
-            && (Int(parts[2]).map { $0 >= config.numHiddenLayers } ?? false)
-    }
-
-    private static func splitFusedQKV(_ out: inout [String: MLXArray], layerPrefix: String, config: LLaDA2MoEConfiguration) {
-        let qDim = config.numAttentionHeads * config.headDim
-        let kvDim = config.numKeyValueHeads * config.headDim
-        for part in ["weight", "bias"] {
-            guard let fused = out.removeValue(forKey: "\(layerPrefix).query_key_value.\(part)") else { continue }
-            guard fused.dim(0) == qDim + 2 * kvDim else {
-                out["\(layerPrefix).query_key_value.\(part)"] = fused
-                continue
-            }
-            out["\(layerPrefix).q_proj.\(part)"] = fused[0 ..< qDim]
-            out["\(layerPrefix).k_proj.\(part)"] = fused[qDim ..< (qDim + kvDim)]
-            out["\(layerPrefix).v_proj.\(part)"] = fused[(qDim + kvDim)...]
-        }
-    }
-
-    private static func stackLayerExperts(_ out: inout [String: MLXArray], mlpPrefix: String, numExperts: Int) {
-        let (experts, sw) = ("\(mlpPrefix).experts", "\(mlpPrefix).switch_mlp")
-        for part in quantParts {
-            if let gateUp = out.removeValue(forKey: "\(experts).gate_up_proj.\(part)") {
-                let (g, u) = DeepseekV4Checkpoint.splitGateUp(gateUp, part: part)
-                out["\(sw).gate_proj.\(part)"] = g
-                out["\(sw).up_proj.\(part)"] = u
-            }
-            if let down = out.removeValue(forKey: "\(experts).down_proj.\(part)") {
-                out["\(sw).down_proj.\(part)"] = down
-            }
-        }
-        for proj in ["gate_proj", "up_proj", "down_proj"] {
-            for part in quantParts {
-                if let alreadyStacked = out.removeValue(forKey: "\(experts).\(proj).\(part)") {
-                    out["\(sw).\(proj).\(part)"] = alreadyStacked
-                    continue
-                }
-                guard numExperts > 0, out["\(experts).0.\(proj).\(part)"] != nil else { continue }
-                let keys = (0 ..< numExperts).map { "\(experts).\($0).\(proj).\(part)" }
-                if keys.allSatisfy({ out[$0] != nil }) {
-                    out["\(sw).\(proj).\(part)"] = MLX.stacked(keys.compactMap { out.removeValue(forKey: $0) })
-                }
-            }
-        }
     }
 }

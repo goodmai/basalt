@@ -27,19 +27,23 @@ enum TitansCheckpoint {
         (".v_conv.bias", ".v_conv.conv.bias"),
     ]
 
+    static func canonicalKeyForPreflight(_ rawKey: String, config: TitansConfiguration) -> String? {
+        var key = rawKey
+        for (from, to) in infixReplacements where key.contains(from) {
+            key = key.replacingOccurrences(of: from, with: to)
+        }
+        for (from, to) in suffixReplacements where key.hasSuffix(from) {
+            key = String(key.dropLast(from.count)) + to
+            break
+        }
+        return shouldDrop(key, config: config) ? nil : key
+    }
+
     static func sanitize(_ weights: [String: MLXArray], config: TitansConfiguration) -> [String: MLXArray] {
         var out: [String: MLXArray] = [:]
         out.reserveCapacity(weights.count)
         for (rawKey, value) in weights {
-            var key = rawKey
-            for (from, to) in infixReplacements where key.contains(from) {
-                key = key.replacingOccurrences(of: from, with: to)
-            }
-            for (from, to) in suffixReplacements where key.hasSuffix(from) {
-                key = String(key.dropLast(from.count)) + to
-                break
-            }
-            guard !shouldDrop(key, config: config) else { continue }
+            guard let key = canonicalKeyForPreflight(rawKey, config: config) else { continue }
             out[key] = normalizeTensor(value, key: key, config: config)
         }
         return out

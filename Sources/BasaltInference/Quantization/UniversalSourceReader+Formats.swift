@@ -561,6 +561,10 @@ extension UniversalSourceReader {
             if let magentaDet = detectMagentaUpstreamCheckpoint(at: directory) {
                 return ([:], magentaDet)
             }
+            if MLXInferenceEngine.detectRawHNetConversionDirectory(at: directory) {
+                let ptBytes = hnetCheckpointBytes(in: directory)
+                return ([:], DetectedSourceCheckpoint(format: "hnet-pt", effectiveBPW: 16.0, totalBytes: ptBytes, requiresCanonicalDecode: true))
+            }
         }
         guard let cfgData = try? Data(contentsOf: cfgURL),
               let json = (try? JSONSerialization.jsonObject(with: cfgData)) as? [String: Any] else {

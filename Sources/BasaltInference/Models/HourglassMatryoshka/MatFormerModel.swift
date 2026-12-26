@@ -198,16 +198,7 @@ public final class MatFormerModel: Module, LLMModel, KVCacheDimensionProvider {
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
-        var mapped: [String: MLXArray] = [:]
-        mapped.reserveCapacity(weights.count)
-        for (rawKey, tensor) in weights {
-            if configuration.tieWordEmbeddings, rawKey.hasPrefix("lm_head.") {
-                continue
-            }
-            mapped[Self.canonicalWeightKey(rawKey)] = tensor
-        }
-        FlintModel.quantizeModulesMatchingPackedWeights(in: self, weights: mapped)
-        return mapped
+        sanitizeMatFormerWeights(weights)
     }
 
     private func forwardUnchecked(
@@ -221,25 +212,6 @@ public final class MatFormerModel: Module, LLMModel, KVCacheDimensionProvider {
             return MatryoshkaDynamicSlicer.applyLinear(lmHead, input: hidden, inWidth: slice.width, outWidth: vocabularySize)
         }
         return MatryoshkaDynamicSlicer.applyEmbeddingAsLinear(model.embedTokens, input: hidden, width: slice.width)
-    }
-
-    private static func canonicalWeightKey(_ key: String) -> String {
-        if key.hasPrefix("model.") || key.hasPrefix("lm_head.") {
-            return key
-        }
-        if key.hasPrefix("embed_tokens.") || key.hasPrefix("norm.") {
-            return "model." + key
-        }
-        if key.hasPrefix("layers.") {
-            var rewritten = "model." + key
-            for proj in ["gate_proj.", "up_proj.", "down_proj."] {
-                if !rewritten.contains(".mlp."), let range = rewritten.range(of: "." + proj) {
-                    rewritten.replaceSubrange(range, with: ".mlp." + proj)
-                }
-            }
-            return rewritten
-        }
-        return key
     }
     public convenience init(configurationData data: Data) throws {
         let config = try JSONDecoder.json5().decode(MatFormerConfiguration.self, from: data).validated()
@@ -470,13 +442,13 @@ private enum MatFormerWeightSlicer {
         if prefix == "model.embed_tokens" || prefix == "embed_tokens" || prefix == "lm_head" {
             return LinearSliceRule(fullIn: config.hiddenSize, fullOut: config.vocabSize, inWidth: slice.width, outWidth: config.vocabSize)
         }
-        if prefix.hasSuffix(".self_attn.q_proj") {
+        if prefix.hasSuffix(".q_proj") {
             return LinearSliceRule(fullIn: config.hiddenSize, fullOut: qFull, inWidth: slice.width, outWidth: qOut)
         }
-        if prefix.hasSuffix(".self_attn.k_proj") || prefix.hasSuffix(".self_attn.v_proj") {
+        if prefix.hasSuffix(".k_proj") || prefix.hasSuffix(".v_proj") {
             return LinearSliceRule(fullIn: config.hiddenSize, fullOut: kvFull, inWidth: slice.width, outWidth: kvOut)
         }
-        if prefix.hasSuffix(".self_attn.o_proj") {
+        if prefix.hasSuffix(".o_proj") {
             return LinearSliceRule(fullIn: qFull, fullOut: config.hiddenSize, inWidth: qOut, outWidth: slice.width)
         }
         if prefix.hasSuffix(".gate_proj") || prefix.hasSuffix(".up_proj") {

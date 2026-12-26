@@ -28,13 +28,20 @@ package enum InjectedBiasLoader {
             throw BasaltError.inferenceError("InjectedBiasLoader: missing model_type in config.json")
         }
         await MLXInferenceEngine.registerAliases()
-        let biasKeys = safetensorsBiasKeys(in: directory)
         let base = try? JSONDecoder.json5().decode(BaseConfiguration.self, from: rawConfig)
         let headerSummary = BaseConfiguration.PerLayerQuantization.safetensorsHeaderSummary(in: directory)
+        let biasKeys = Set(headerSummary.allKeys.filter { $0.hasSuffix(".bias") })
+        let needsFrontierPreflight = MLXInferenceEngine.requiresFrontier2027Preflight(modelType: modelType)
         var failure: (any Error)?
         for family in ExpertStreamingLoader.families where await family.types.contains(modelType) {
             do {
                 let model = try await family.types.createModel(configuration: rawConfig, modelType: modelType)
+                if needsFrontierPreflight {
+                    try MLXInferenceEngine.preflightFrontier2027Checkpoint(
+                        model: model,
+                        headerSummary: headerSummary
+                    )
+                }
                 try installInjectedBiases(biasKeys: biasKeys, in: model)
                 try base?.perLayerQuantization?.installUntouchedQuantized(
                     in: model,
@@ -100,16 +107,7 @@ package enum InjectedBiasLoader {
     }
 
     static func safetensorsBiasKeys(in directory: URL) -> Set<String> {
-        let fm = FileManager.default
-        guard let names = try? fm.contentsOfDirectory(atPath: directory.path) else { return [] }
-        var out: Set<String> = []
-        for name in names where name.lowercased().hasSuffix(".safetensors") {
-            let url = directory.appending(component: name).resolvingSymlinksInPath()
-            let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
-            if case .success(let hdr) = ModelInspector.readSafetensors(at: url, fileSize: size) {
-                for key in hdr.tensors.keys where key.hasSuffix(".bias") { out.insert(key) }
-            }
-        }
-        return out
+        let summary = BaseConfiguration.PerLayerQuantization.safetensorsHeaderSummary(in: directory)
+        return Set(summary.allKeys.filter { $0.hasSuffix(".bias") })
     }
 }
