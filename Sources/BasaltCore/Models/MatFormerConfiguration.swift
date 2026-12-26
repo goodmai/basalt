@@ -92,6 +92,7 @@ public struct MatFormerConfiguration: Codable, Equatable, Sendable {
 
     public static let supportedArchitectures: [String] = [
         "MatFormerForCausalLM",
+        "ExtractedMatFormerForCausalLM",
         "ElasticForCausalLM",
     ]
 
@@ -110,7 +111,19 @@ public struct MatFormerConfiguration: Codable, Equatable, Sendable {
     public var attentionBias: Bool = false
     public var mlpBias: Bool = false
     public var matformerFactors: [Double]?
+    public var matformerSpecs: [String: MatFormerTierSpec]?
     public var granularity: String?
+
+    private struct RopeParameters: Decodable {
+        let ropeTheta: Float?
+        enum CodingKeys: String, CodingKey {
+            case ropeTheta = "rope_theta"
+        }
+    }
+
+    private enum ExtraDecodeKeys: String, CodingKey {
+        case ropeParameters = "rope_parameters"
+    }
 
     enum CodingKeys: String, CodingKey {
         case modelType = "model_type"
@@ -128,6 +141,7 @@ public struct MatFormerConfiguration: Codable, Equatable, Sendable {
         case attentionBias = "attention_bias"
         case mlpBias = "mlp_bias"
         case matformerFactors = "matformer_factors"
+        case matformerSpecs = "matformer_specs"
         case granularity
     }
 
@@ -137,6 +151,7 @@ public struct MatFormerConfiguration: Codable, Equatable, Sendable {
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let extra = try decoder.container(keyedBy: ExtraDecodeKeys.self)
         modelType = try c.decodeIfPresent(String.self, forKey: .modelType) ?? "matformer"
         architectures = try c.decodeIfPresent([String].self, forKey: .architectures)
         hiddenSize = try c.decode(Int.self, forKey: .hiddenSize)
@@ -147,11 +162,13 @@ public struct MatFormerConfiguration: Codable, Equatable, Sendable {
         headDim = try c.decodeIfPresent(Int.self, forKey: .headDim)
         vocabSize = try c.decode(Int.self, forKey: .vocabSize)
         rmsNormEps = try c.decodeIfPresent(Float.self, forKey: .rmsNormEps) ?? 1e-5
-        ropeTheta = try c.decodeIfPresent(Float.self, forKey: .ropeTheta) ?? 10_000.0
+        let nestedTheta = try extra.decodeIfPresent(RopeParameters.self, forKey: .ropeParameters)?.ropeTheta
+        ropeTheta = try c.decodeIfPresent(Float.self, forKey: .ropeTheta) ?? nestedTheta ?? 10_000.0
         tieWordEmbeddings = try c.decodeIfPresent(Bool.self, forKey: .tieWordEmbeddings) ?? false
         attentionBias = try c.decodeIfPresent(Bool.self, forKey: .attentionBias) ?? false
         mlpBias = try c.decodeIfPresent(Bool.self, forKey: .mlpBias) ?? false
         matformerFactors = try c.decodeIfPresent([Double].self, forKey: .matformerFactors)
+        matformerSpecs = try c.decodeIfPresent([String: MatFormerTierSpec].self, forKey: .matformerSpecs)
         granularity = try c.decodeIfPresent(String.self, forKey: .granularity)
     }
 
@@ -172,10 +189,10 @@ public struct MatFormerConfiguration: Codable, Equatable, Sendable {
     }
 
     public var defaultGranularity: MatFormerGranularity {
-        guard let granularity, let parsed = try? MatFormerGranularity.parse(granularity) else {
-            return .large
+        if let granularity, let parsed = try? MatFormerGranularity.parse(granularity) {
+            return parsed
         }
-        return parsed
+        return hasExtraLargeTierSpec ? .extraLarge : .large
     }
 
     public func validated() throws(BasaltError) -> Self {
@@ -200,6 +217,7 @@ public struct MatFormerConfiguration: Codable, Equatable, Sendable {
                 throw .modelConfigurationInvalid(path: "matformer", reason: "matformer_factors must be non-empty positive finite numbers.")
             }
         }
+        try validateMatformerSpecs()
         if let granularity {
             _ = try MatFormerGranularity.parse(granularity)
         }
@@ -215,6 +233,9 @@ extension MatFormerConfiguration {
         let checked = try validated()
         guard groupSize >= 0 else {
             throw .invalidRequestStructure(details: "groupSize must be non-negative, got \(groupSize).")
+        }
+        if let explicit = try checked.resolveExplicitTierSpec(for: granularity) {
+            return explicit
         }
         let hDim = checked.resolvedHeadDim
         let ratios = try checked.ratios(for: granularity)
@@ -285,6 +306,7 @@ extension MatFormerConfiguration {
             $0.attentionBias = checked.attentionBias
             $0.mlpBias = checked.mlpBias
             $0.matformerFactors = nil
+            $0.matformerSpecs = nil
             $0.granularity = nil
         }
     }
@@ -528,6 +550,9 @@ public enum MatFormerDetectionCore {
             if let doubles = factors as? [Double], !doubles.isEmpty {
                 return true
             }
+        }
+        if let specs = jsonObject["matformer_specs"] as? [String: Any], !specs.isEmpty {
+            return true
         }
         return false
     }

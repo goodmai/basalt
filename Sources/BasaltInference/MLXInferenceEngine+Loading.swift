@@ -505,12 +505,16 @@ extension MLXInferenceEngine {
 
     var wiredLimitBytes: Int? { wiredTicket?.size }
 
-    private static func resolveCheckpointLayout(at directory: URL) -> (hasConfig: Bool, modelType: String?) {
+    static func resolveCheckpointLayout(at directory: URL) -> (hasConfig: Bool, modelType: String?) {
         let rawConfig = ModelCache.config(at: directory)
         if let rawConfig {
-            let directType = rawConfig["model_type"] as? String
-            let inferred = directType ?? (UniversalBrainBaseConfiguration.describes(rawConfig) ? UniversalBrainBaseConfiguration.modelType : nil)
+            let inferred = detectFrontier2027ModelType(at: directory, configJSON: rawConfig)
+                ?? (rawConfig["model_type"] as? String)
+                ?? (UniversalBrainBaseConfiguration.describes(rawConfig) ? UniversalBrainBaseConfiguration.modelType : nil)
             return (true, inferred)
+        }
+        if HNetDetectionCore.detectDirectory(at: directory) {
+            return (true, HNetModel.modelType)
         }
         if SAM3Loader.isSAM3DBodyYAMLDirectory(directory) {
             return (true, SAM3DBodyDINOv3Model.dinov3ModelType)

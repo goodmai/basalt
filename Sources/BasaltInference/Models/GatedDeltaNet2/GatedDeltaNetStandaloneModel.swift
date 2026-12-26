@@ -373,7 +373,7 @@ enum GatedDeltaNetStandaloneCheckpoint {
 
     private static func shouldDrop(_ key: String, config: GatedDeltaNetStandaloneConfiguration) -> Bool {
         if config.tieWordEmbeddings && key.hasPrefix("lm_head.") { return true }
-        if key.contains("rotary_emb.inv_freq") { return true }
+        if key.contains("rotary_emb.inv_freq") || key.hasSuffix(".attn.D") { return true }
         if !config.useShortConv && key.contains("_conv1d.") { return true }
         if !config.useGate && key.contains(".attn.g_proj.") { return true }
         let parts = key.split(separator: ".", maxSplits: 3)

@@ -46,4 +46,58 @@ extension MLXInferenceEngine {
         }
         return nil
     }
+
+    static func loadFrontier2027OverrideContainer(
+        from directory: URL,
+        tokenizerLoader: any TokenizerLoader
+    ) async throws -> ModelContainer? {
+        let configURL = directory.appending(component: "config.json")
+        guard let rawConfig = try? Data(contentsOf: configURL),
+              let json = (try? JSONSerialization.jsonObject(with: rawConfig)) as? [String: Any],
+              let detectedType = detectFrontier2027ModelType(at: directory, configJSON: json)
+        else {
+            return nil
+        }
+        let rawModelType = (json["model_type"] as? String)?.lowercased() ?? ""
+        guard !rawModelType.isEmpty, detectedType.lowercased() != rawModelType else {
+            return nil
+        }
+        guard let base = try? JSONDecoder.json5().decode(BaseConfiguration.self, from: rawConfig) else {
+            return nil
+        }
+        await registerAliases()
+        let model = try await createFrontier2027OverrideModel(detectedType: detectedType, rawConfig: rawConfig)
+        try InjectedBiasLoader.installIfPresent(in: directory, model: model)
+        let headerSummary = BaseConfiguration.PerLayerQuantization.safetensorsHeaderSummary(in: directory)
+        if let perLayer = base.perLayerQuantization {
+            try perLayer.installUntouchedQuantized(
+                in: model,
+                scaleKeys: headerSummary.scaleKeys,
+                globalScaleKeys: headerSummary.globalScaleKeys,
+                onlyPrefixMismatched: true
+            )
+        }
+        let llmFamily = ExpertStreamingLoader.Family(types: LLMModelFactory.shared.typeRegistry) {
+            LLMModelFactory(typeRegistry: $0, modelRegistry: LLMRegistry.shared)
+        }
+        let request = ModelContainerLoadRequest(
+            weightDirectory: directory,
+            configDirectory: directory,
+            base: base,
+            modelType: base.modelType,
+            headerSummary: headerSummary,
+            quantizationForSanitized: base.perLayerQuantization
+        )
+        return try await request.finalize(model: model, family: llmFamily, tokenizerLoader: tokenizerLoader)
+    }
+
+    private static func createFrontier2027OverrideModel(
+        detectedType: String,
+        rawConfig: Data
+    ) async throws -> any LanguageModel {
+        if detectedType == "titans_mac" {
+            return try TitansModel(wrapperConfigurationData: rawConfig)
+        }
+        return try await LLMTypeRegistry.shared.createModel(configuration: rawConfig, modelType: detectedType)
+    }
 }

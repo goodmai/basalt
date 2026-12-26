@@ -546,6 +546,7 @@ public final class TitansModel: Module, LLMModel, KVCacheDimensionProvider, LoRA
     public let vocabularySize: Int
     public let kvHeads: [Int]
     public let configuration: TitansConfiguration
+    package var isInferenceMemoryWrapper: Bool = false
     @ModuleInfo(key: "model") var model: TitansModelInner
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
 
@@ -585,7 +586,7 @@ public final class TitansModel: Module, LLMModel, KVCacheDimensionProvider, LoRA
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
-        let mapped = TitansCheckpoint.sanitize(weights, config: configuration)
+        let mapped = sanitizeWrapperIfNeeded(weights)
         FlintModel.quantizeModulesMatchingPackedWeights(in: self, weights: mapped)
         return mapped
     }

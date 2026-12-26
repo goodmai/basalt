@@ -223,7 +223,7 @@ public final class MatFormerModel: Module, LLMModel, KVCacheDimensionProvider {
         return MatryoshkaDynamicSlicer.applyEmbeddingAsLinear(model.embedTokens, input: hidden, width: slice.width)
     }
 
-    private static func canonicalWeightKey(_ key: String) -> String {
+    static func canonicalWeightKey(_ key: String) -> String {
         if key.hasPrefix("model.") || key.hasPrefix("lm_head.") {
             return key
         }
@@ -232,9 +232,16 @@ public final class MatFormerModel: Module, LLMModel, KVCacheDimensionProvider {
         }
         if key.hasPrefix("layers.") {
             var rewritten = "model." + key
+            for proj in ["q_proj.", "k_proj.", "v_proj.", "o_proj."] {
+                if !rewritten.contains(".self_attn."), let range = rewritten.range(of: "." + proj) {
+                    rewritten.replaceSubrange(range, with: ".self_attn." + proj)
+                    return rewritten
+                }
+            }
             for proj in ["gate_proj.", "up_proj.", "down_proj."] {
                 if !rewritten.contains(".mlp."), let range = rewritten.range(of: "." + proj) {
                     rewritten.replaceSubrange(range, with: ".mlp." + proj)
+                    return rewritten
                 }
             }
             return rewritten
@@ -470,13 +477,13 @@ private enum MatFormerWeightSlicer {
         if prefix == "model.embed_tokens" || prefix == "embed_tokens" || prefix == "lm_head" {
             return LinearSliceRule(fullIn: config.hiddenSize, fullOut: config.vocabSize, inWidth: slice.width, outWidth: config.vocabSize)
         }
-        if prefix.hasSuffix(".self_attn.q_proj") {
+        if prefix.hasSuffix(".q_proj") {
             return LinearSliceRule(fullIn: config.hiddenSize, fullOut: qFull, inWidth: slice.width, outWidth: qOut)
         }
-        if prefix.hasSuffix(".self_attn.k_proj") || prefix.hasSuffix(".self_attn.v_proj") {
+        if prefix.hasSuffix(".k_proj") || prefix.hasSuffix(".v_proj") {
             return LinearSliceRule(fullIn: config.hiddenSize, fullOut: kvFull, inWidth: slice.width, outWidth: kvOut)
         }
-        if prefix.hasSuffix(".self_attn.o_proj") {
+        if prefix.hasSuffix(".o_proj") {
             return LinearSliceRule(fullIn: qFull, fullOut: config.hiddenSize, inWidth: qOut, outWidth: slice.width)
         }
         if prefix.hasSuffix(".gate_proj") || prefix.hasSuffix(".up_proj") {

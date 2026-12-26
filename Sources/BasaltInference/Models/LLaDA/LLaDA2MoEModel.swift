@@ -29,6 +29,10 @@ public struct LLaDA2MoEConfiguration: Codable, Sendable, Equatable {
     public var useBias: Bool = false
     public var scoreFunction: String = "softmax"
     public var partialRotaryFactor: Float = 1.0
+    public var rotaryDim: Int?
+    public var nGroup: Int = 1
+    public var topkGroup: Int = 1
+    public var moeRouterEnableExpertBias: Bool?
 
     public init(_ configure: (inout Self) -> Void = { _ in }) { configure(&self) }
 
@@ -44,7 +48,9 @@ public struct LLaDA2MoEConfiguration: Codable, Sendable, Equatable {
         case tieWordEmbeddings = "tie_word_embeddings", normTopkProb = "norm_topk_prob"
         case routedScalingFactor = "routed_scaling_factor", useQKNorm = "use_qk_norm"
         case useBias = "use_bias", scoreFunction = "score_function"
-        case partialRotaryFactor = "partial_rotary_factor"
+        case partialRotaryFactor = "partial_rotary_factor", rotaryDim = "rotary_dim"
+        case nGroup = "n_group", topkGroup = "topk_group"
+        case moeRouterEnableExpertBias = "moe_router_enable_expert_bias"
     }
 
     private enum AliasKeys: String, CodingKey {
@@ -83,11 +89,22 @@ public struct LLaDA2MoEConfiguration: Codable, Sendable, Equatable {
         scoreFunction = try c.decodeIfPresent(String.self, forKey: .scoreFunction)
             ?? a.decodeIfPresent(String.self, forKey: .scoringFunc) ?? "softmax"
         partialRotaryFactor = try c.decodeIfPresent(Float.self, forKey: .partialRotaryFactor) ?? 1.0
+        rotaryDim = try c.decodeIfPresent(Int.self, forKey: .rotaryDim)
+        nGroup = try c.decodeIfPresent(Int.self, forKey: .nGroup) ?? 1
+        topkGroup = try c.decodeIfPresent(Int.self, forKey: .topkGroup) ?? 1
+        moeRouterEnableExpertBias = try c.decodeIfPresent(Bool.self, forKey: .moeRouterEnableExpertBias)
         try validate(in: c)
     }
 
+    public var usesExpertBias: Bool {
+        moeRouterEnableExpertBias ?? (scoreFunction.lowercased() == "sigmoid")
+    }
+
     public var rotaryDims: Int {
-        max(2, min(headDim, Int((Float(headDim) * partialRotaryFactor).rounded()) & ~1))
+        if let rotaryDim, rotaryDim > 0 {
+            return max(2, min(headDim, rotaryDim & ~1))
+        }
+        return max(2, min(headDim, Int((Float(headDim) * partialRotaryFactor).rounded()) & ~1))
     }
 
     public func isMoELayer(_ layerIndex: Int) -> Bool {
@@ -108,6 +125,11 @@ public struct LLaDA2MoEConfiguration: Codable, Sendable, Equatable {
               (0 ..< vocabSize).contains(maskTokenId), blockLength >= 1, rmsNormEps > 0, ropeTheta > 0
         else {
             throw DecodingError.dataCorruptedError(forKey: .maskTokenId, in: c, debugDescription: "llada2_moe requires valid MoE, mask_token_id, and block_length parameters")
+        }
+        guard nGroup >= 1, topkGroup >= 1, topkGroup <= nGroup,
+              nGroup == 1 || numExperts == 0 || numExperts.isMultiple(of: nGroup)
+        else {
+            throw DecodingError.dataCorruptedError(forKey: .nGroup, in: c, debugDescription: "llada2_moe requires valid n_group and topk_group")
         }
     }
 }
@@ -137,14 +159,25 @@ final class LLaDA2MoEAttention: Module {
         }
     }
 
+    func installQKNorms(installQ: Bool, installK: Bool) {
+        var pairs: [(String, Module)] = []
+        if installQ, qNorm == nil {
+            pairs.append(("q_norm", RMSNorm(dimensions: config.headDim, eps: config.rmsNormEps)))
+        }
+        if installK, kNorm == nil {
+            pairs.append(("k_norm", RMSNorm(dimensions: config.headDim, eps: config.rmsNormEps)))
+        }
+        guard !pairs.isEmpty else { return }
+        update(modules: ModuleChildren.unflattened(pairs))
+        invalidateCompiledTraces()
+    }
+
     func callAsFunction(_ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?) -> MLXArray {
         let (b, l) = (x.dim(0), x.dim(1))
         var q = qProj(x).reshaped(b, l, config.numAttentionHeads, config.headDim)
         var k = kProj(x).reshaped(b, l, config.numKeyValueHeads, config.headDim)
-        if let qNorm, let kNorm {
-            q = qNorm(q)
-            k = kNorm(k)
-        }
+        if let qNorm { q = qNorm(q) }
+        if let kNorm { k = kNorm(k) }
         let queries = applyRotaryPosition(rope, to: q.transposed(0, 2, 1, 3), offset: cache?.ropeOffset)
         let keys = applyRotaryPosition(rope, to: k.transposed(0, 2, 1, 3), offset: cache?.ropeOffset)
         let values = vProj(x).reshaped(b, l, config.numKeyValueHeads, config.headDim).transposed(0, 2, 1, 3)
@@ -157,6 +190,8 @@ final class LLaDA2SparseMoE: Module, UnaryLayer {
     let layerIdx: Int
     let numExperts: Int
     let topK: Int
+    let nGroup: Int
+    let topkGroup: Int
     let normTopkProb: Bool
     let routedScalingFactor: Float
     let scoreFunction: String
@@ -170,11 +205,13 @@ final class LLaDA2SparseMoE: Module, UnaryLayer {
         self.layerIdx = layerIdx
         self.numExperts = config.numExperts
         self.topK = min(config.numExpertsPerTok, config.numExperts)
+        self.nGroup = config.nGroup
+        self.topkGroup = config.topkGroup
         self.normTopkProb = config.normTopkProb
         self.routedScalingFactor = config.routedScalingFactor
         self.scoreFunction = config.scoreFunction.lowercased()
         _gate.wrappedValue = Linear(config.hiddenSize, config.numExperts, bias: false)
-        if self.scoreFunction == "sigmoid" {
+        if config.usesExpertBias {
             _expertBias.wrappedValue = MLXArray.zeros([config.numExperts], dtype: .float32)
         }
         _switchMLP.wrappedValue = SwitchGLU(
@@ -194,17 +231,22 @@ final class LLaDA2SparseMoE: Module, UnaryLayer {
 
     func callAsFunction(_ x: MLXArray, probe: (any ForwardProbe)?) -> MLXArray {
         var logits = gate(x).asType(.float32)
-        if let probe {
-            probe.routerLogits(layer: layerIdx, logits)
-            if let mask = probe.expertMask(layer: layerIdx) {
-                logits = MLX.where(mask .> 0, logits, MLXArray(-Float.infinity, dtype: .float32))
-            }
+        let expertMask = probe?.expertMask(layer: layerIdx)
+        probe?.routerLogits(layer: layerIdx, logits)
+        if scoreFunction != "sigmoid", let expertMask {
+            logits = MLX.where(expertMask .> 0, logits, MLXArray(-Float.infinity, dtype: .float32))
         }
-        let scores = scoreFunction == "sigmoid" ? sigmoid(logits) : softmax(logits, axis: -1)
-        let choice = expertBias.map { scores + $0.asType(.float32) } ?? scores
+        var scores = scoreFunction == "sigmoid" ? sigmoid(logits) : softmax(logits, axis: -1)
+        var choice = expertBias.map { scores + $0.asType(.float32) } ?? scores
+        if let expertMask {
+            let keep = expertMask .> 0
+            scores = MLX.where(keep, scores, MLXArray(Float(0), dtype: .float32))
+            choice = MLX.where(keep, choice, MLXArray(-Float.infinity, dtype: .float32))
+        }
+        choice = maskInactiveGroups(choice)
         let indices = stopGradient(argSort(-choice, axis: -1)[.ellipsis, ..<topK]).asType(.int32)
         var weights = takeAlong(scores, indices, axis: -1)
-        if normTopkProb {
+        if normTopkProb && topK > 1 {
             weights = weights / (weights.sum(axis: -1, keepDims: true) + Float(1e-20))
         }
         if routedScalingFactor != 1.0 {
@@ -214,6 +256,21 @@ final class LLaDA2SparseMoE: Module, UnaryLayer {
         let expertOut = switchMLP(x, indices)
         let combined = (expertOut.asType(.float32) * weights.expandedDimensions(axis: -1)).sum(axis: -2).asType(x.dtype)
         return sharedExperts.map { combined + $0(x) } ?? combined
+    }
+
+    private func maskInactiveGroups(_ choice: MLXArray) -> MLXArray {
+        let dropGroups = nGroup - topkGroup
+        guard dropGroups > 0, nGroup > 1, numExperts.isMultiple(of: nGroup) else { return choice }
+        let perGroup = numExperts / nGroup
+        let prefix = Array(choice.shape.dropLast())
+        let grouped = choice.reshaped(prefix + [nGroup, perGroup])
+        let groupScores = MLX.top(grouped, k: min(2, perGroup), axis: -1).sum(axis: -1, keepDims: true)
+        let dropIdx = stopGradient(
+            argPartition(groupScores, kth: dropGroups - 1, axis: -2)[.ellipsis, ..<dropGroups, 0...]
+        )
+        let expanded = broadcast(dropIdx, to: prefix + [dropGroups, perGroup])
+        return putAlong(grouped, expanded, values: MLXArray(-Float.infinity, dtype: grouped.dtype), axis: -2)
+            .reshaped(choice.shape)
     }
 }
 
@@ -343,8 +400,21 @@ public final class LLaDA2MoEModel: Module, LLMModel, KVCacheDimensionProvider, D
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         let mapped = LLaDA2MoECheckpoint.sanitize(weights, config: configuration)
+        installQKNormsIfPresent(in: mapped)
         FlintModel.quantizeModulesMatchingPackedWeights(in: self, weights: mapped)
+        invalidateCompiledTraces()
         return mapped
+    }
+
+    private func installQKNormsIfPresent(in mapped: [String: MLXArray]) {
+        for (idx, layer) in model.layers.enumerated() {
+            let prefix = "model.layers.\(idx).self_attn"
+            let hasQ = mapped["\(prefix).q_norm.weight"] != nil
+            let hasK = mapped["\(prefix).k_norm.weight"] != nil
+            if hasQ || hasK {
+                layer.selfAttn.installQKNorms(installQ: hasQ, installK: hasK)
+            }
+        }
     }
 }
 
@@ -439,6 +509,8 @@ enum LLaDA2MoECheckpoint {
         ("model.word_embeddings.", "model.embed_tokens."),
         (".attention.", ".self_attn."),
         (".self_attn.dense.", ".self_attn.o_proj."),
+        (".self_attn.query_layernorm.", ".self_attn.q_norm."),
+        (".self_attn.key_layernorm.", ".self_attn.k_norm."),
         (".post_layernorm.", ".post_attention_layernorm."),
         (".mlp.shared_expert.", ".mlp.shared_experts."),
         (".mlp.gate.expert_bias", ".mlp.expert_bias"),
@@ -476,9 +548,15 @@ enum LLaDA2MoECheckpoint {
     private static func splitFusedQKV(_ out: inout [String: MLXArray], layerPrefix: String, config: LLaDA2MoEConfiguration) {
         let qDim = config.numAttentionHeads * config.headDim
         let kvDim = config.numKeyValueHeads * config.headDim
-        for part in ["weight", "bias"] {
+        for part in quantParts {
             guard let fused = out.removeValue(forKey: "\(layerPrefix).query_key_value.\(part)") else { continue }
-            guard fused.dim(0) == qDim + 2 * kvDim else {
+            if part == "global_scale" && fused.size == 1 {
+                out["\(layerPrefix).q_proj.\(part)"] = stopGradient(fused)
+                out["\(layerPrefix).k_proj.\(part)"] = stopGradient(fused)
+                out["\(layerPrefix).v_proj.\(part)"] = stopGradient(fused)
+                continue
+            }
+            guard fused.ndim >= 1, fused.dim(0) == qDim + 2 * kvDim else {
                 out["\(layerPrefix).query_key_value.\(part)"] = fused
                 continue
             }

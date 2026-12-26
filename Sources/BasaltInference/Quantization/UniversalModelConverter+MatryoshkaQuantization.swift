@@ -450,13 +450,13 @@ extension UniversalModelConverter {
         if prefix == "model.embed_tokens" || prefix == "embed_tokens" || prefix == "lm_head" {
             return (config.hiddenSize, config.vocabSize)
         }
-        if prefix.hasSuffix(".self_attn.q_proj") {
+        if prefix.hasSuffix(".q_proj") {
             return (config.hiddenSize, qWidth)
         }
-        if prefix.hasSuffix(".self_attn.k_proj") || prefix.hasSuffix(".self_attn.v_proj") {
+        if prefix.hasSuffix(".k_proj") || prefix.hasSuffix(".v_proj") {
             return (config.hiddenSize, kvWidth)
         }
-        if prefix.hasSuffix(".self_attn.o_proj") {
+        if prefix.hasSuffix(".o_proj") {
             return (qWidth, config.hiddenSize)
         }
         if prefix.hasSuffix(".gate_proj") || prefix.hasSuffix(".up_proj") {

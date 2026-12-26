@@ -51,6 +51,7 @@ public enum TitansInferenceMemoryWrapper {
         }
         if json["chunk_size"] == nil, let seg = json["segment_len"] ?? json["mac_segment_len"] { json["chunk_size"] = seg }
         if json["num_persistent_tokens"] == nil, let persistent = json["persistent_memory_len"] { json["num_persistent_tokens"] = persistent }
+        if json["base_lr"] == nil && json["memory_lr"] == nil, let surpriseLR = json["surprise_lr"] { json["base_lr"] = surpriseLR }
         json["model_type"] = "titans_mac"
         if json["titans_variant"] == nil && json["variant"] == nil { json["titans_variant"] = "mac" }
         return try JSONSerialization.data(withJSONObject: json)
@@ -162,9 +163,24 @@ extension TitansInferenceMemoryWrapper {
 extension TitansModel {
     public convenience init(wrapperConfigurationData data: Data) throws {
         try self.init(configurationData: try TitansInferenceMemoryWrapper.normalizedConfigData(from: data))
+        self.isInferenceMemoryWrapper = true
     }
 
     public func sanitizeInferenceMemoryWrapper(weights: [String: MLXArray]) -> [String: MLXArray] {
         sanitize(weights: TitansInferenceMemoryWrapper.remapWeights(weights))
+    }
+
+    func sanitizeWrapperIfNeeded(_ weights: [String: MLXArray]) -> [String: MLXArray] {
+        let remapped = isInferenceMemoryWrapper ? TitansInferenceMemoryWrapper.remapWeights(weights) : weights
+        var mapped = TitansCheckpoint.sanitize(remapped, config: configuration)
+        guard isInferenceMemoryWrapper else { return mapped }
+        for (key, value) in parameters().flattened() where mapped[key] == nil && Self.isWrapperMemoryParameter(key) {
+            mapped[key] = stopGradient(value)
+        }
+        return mapped
+    }
+
+    private static func isWrapperMemoryParameter(_ key: String) -> Bool {
+        key.contains(".memory.") || key.contains(".mac_ctx_proj.") || key.hasSuffix(".self_attn.persistent_tokens")
     }
 }
