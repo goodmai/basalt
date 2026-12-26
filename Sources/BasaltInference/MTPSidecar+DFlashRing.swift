@@ -49,11 +49,23 @@ extension DFlashSidecarAdapter {
         if let useConv = dflashDict["use_dynamic_conv"] as? Bool {
             cfg.useDynamicConv = useConv
         }
-        if let window = (dflashDict["attention_window"] as? Int) ?? (dflashDict["window"] as? Int) {
+        let useSliding = (dflashDict["use_sliding_window"] as? Bool) ?? (root["use_sliding_window"] as? Bool)
+        let explicitWindow = (dflashDict["attention_window"] as? Int)
+            ?? (dflashDict["window"] as? Int)
+            ?? (root["attention_window"] as? Int)
+        let slidingWindow = (dflashDict["sliding_window"] as? Int) ?? (root["sliding_window"] as? Int)
+        if let window = explicitWindow {
             cfg.attentionWindow = max(1, window)
+        } else if useSliding != false, let slidingWindow, slidingWindow > 0 {
+            cfg.attentionWindow = slidingWindow
         }
-        if let ringSize = dflashDict["ring_size"] as? Int {
+        if let ringSize = (dflashDict["ring_size"] as? Int) ?? (root["ring_size"] as? Int) {
             cfg.ringSize = max(2, ringSize)
+        } else {
+            cfg.ringSize = max(cfg.ringSize, cfg.attentionWindow + max(16, cfg.blockSize))
+        }
+        if let layerTypes = (dflashDict["layer_types"] as? [String]) ?? (root["layer_types"] as? [String]) {
+            cfg.layerTypes = layerTypes
         }
         try applyCandidateSelectorFields(&cfg, dflashDict: dflashDict, root: root)
     }

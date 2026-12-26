@@ -211,12 +211,15 @@ extension Qwen4ExpSparseMoeBlock {
         let kids = switchMLP.children()
         guard case .value(let upMod)? = kids["up_proj"],
               case .value(let gateMod)? = kids["gate_proj"],
-              case .value(let downMod)? = kids["down_proj"],
-              let upProj = upMod as? MACaQStreamedSwitchLinear,
+              case .value(let downMod)? = kids["down_proj"]
+        else { return nil }
+        guard let upProj = upMod as? MACaQStreamedSwitchLinear,
               let gateProj = gateMod as? MACaQStreamedSwitchLinear,
               let downProj = downMod as? MACaQStreamedSwitchLinear,
               downProj.supportsFusedDownReduce(topK: indices.size)
-        else { return nil }
+        else {
+            return residentFusedDecodeForward(x, indices: indices, weights: weights)
+        }
         let sharedOut: MLXArray?
         let sharedGateLogit: MLXArray?
         if let sharedExpert, let fused = sharedExpert.fusedDecodeWithSharedGate(x, sharedGate: sharedExpertGate) {

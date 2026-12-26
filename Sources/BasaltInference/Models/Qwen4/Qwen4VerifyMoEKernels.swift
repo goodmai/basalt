@@ -326,9 +326,11 @@ extension Qwen4ExpSparseMoeBlock {
         nextPredicted: MLXArray? = nil
     ) -> MLXArray? {
         guard !training, Device.defaultDevice() == .gpu,
-              x.ndim == 3, x.dim(0) == 1, x.dim(1) >= 2, x.dim(1) <= 16,
-              let triple = streamedMACaQVerifyTriple()
+              x.ndim == 3, x.dim(0) == 1, x.dim(1) >= 2, x.dim(1) <= 16
         else { return nil }
+        guard let triple = streamedMACaQVerifyTriple() else {
+            return residentFusedVerifyForward(x, indices: indices, weights: weights)
+        }
         let store = triple.up.store
         guard !store.routingSteering.isActive else { return nil }
         let group = store.groupIndex(module: triple.up.module)

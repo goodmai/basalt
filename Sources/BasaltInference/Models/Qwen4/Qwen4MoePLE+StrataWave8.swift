@@ -186,6 +186,7 @@ package enum Qwen4PLEConvAddKernel {
 
 package final class Qwen4PLEChunkPrefetchSlot {
     package var expectedTokens: [Int64] = []
+    package var nextHistory: [Int64]? = nil
     package var inFlight: NGramRowInFlight? = nil
 }
 
@@ -223,8 +224,60 @@ extension Qwen4MoePLEEmbedding {
             return nextHistory
         }
         pendingChunkPrefetch.expectedTokens = tokens
+        pendingChunkPrefetch.nextHistory = nextHistory
         pendingChunkPrefetch.inFlight = flight
         return nextHistory
+    }
+
+    package func readEngramHostHistory(cache: KVCache?) -> [Int64] {
+        if let gdn = cache as? Qwen4GDNCache,
+           let host = gdn.engramHostHistory,
+           host.count == contextLen,
+           gdn[3] != nil
+        {
+            return host
+        }
+        if let engramCache = Qwen4MoePLEEmbedding.engramArraysCache(cache),
+           let cached = engramCache[3],
+           cached.size == contextLen
+        {
+            eval(cached)
+            let decoded = cached.asType(.int64).asArray(Int64.self).map { $0 ^ eosTokenId }
+            if let gdn = cache as? Qwen4GDNCache {
+                gdn.engramHostHistory = decoded
+            }
+            return decoded
+        }
+        return [Int64](repeating: eosTokenId, count: contextLen)
+    }
+
+    package func writeEngramHostHistory(_ nextHistory: [Int64], cache: KVCache?) {
+        let encoded = MLXArray(nextHistory.map { $0 ^ eosTokenId }, [1, contextLen])
+        if let gdn = cache as? Qwen4GDNCache {
+            gdn.setEngramSlot(encoded, hostHistory: nextHistory)
+        } else if let engramCache = Qwen4MoePLEEmbedding.engramArraysCache(cache) {
+            engramCache[3] = encoded
+        }
+    }
+
+    package func beginForwardPrefetch(tokenIds: MLXArray, cache: KVCache?) -> Bool {
+        guard let rowStore,
+              pendingChunkPrefetch.inFlight == nil,
+              tokenIds.ndim == 2,
+              tokenIds.dim(0) == 1,
+              tokenIds.dim(1) > 0
+        else { return false }
+        let flat = tokenIds.asType(.int64)
+        eval(flat)
+        let tokens = flat.asArray(Int64.self)
+        guard !tokens.isEmpty else { return false }
+        let prev = readEngramHostHistory(cache: cache)
+        let (rows, nextHist) = hostGlobalRowIDs(forTokens: tokens, initialHistory: prev)
+        guard let flight = try? rowStore.startPrefetch(rows) else { return false }
+        pendingChunkPrefetch.expectedTokens = tokens
+        pendingChunkPrefetch.nextHistory = nextHist
+        pendingChunkPrefetch.inFlight = flight
+        return true
     }
 
     package func consumeMatchingChunkPrefetch(tokenIds: MLXArray, cache: KVCache?) -> MLXArray? {
@@ -240,19 +293,20 @@ extension Qwen4MoePLEEmbedding {
         eval(flat)
         let actual = flat.asArray(Int64.self)
         guard actual == pendingChunkPrefetch.expectedTokens else { return nil }
+        let precomputedNext = pendingChunkPrefetch.nextHistory
         pendingChunkPrefetch.inFlight = nil
         pendingChunkPrefetch.expectedTokens = []
+        pendingChunkPrefetch.nextHistory = nil
         guard let gathered = try? rowStore.consumePrefetch(flight) else { return nil }
-        if let engramCache = Qwen4MoePLEEmbedding.engramArraysCache(cache) {
-            let prev: [Int64]
-            if let cached = engramCache[3], cached.size == contextLen {
-                eval(cached)
-                prev = cached.asType(.int64).asArray(Int64.self).map { $0 ^ eosTokenId }
+        if Qwen4MoePLEEmbedding.engramArraysCache(cache) != nil {
+            let nextHist: [Int64]
+            if let precomputedNext, precomputedNext.count == contextLen {
+                nextHist = precomputedNext
             } else {
-                prev = [Int64](repeating: eosTokenId, count: contextLen)
+                let prev = readEngramHostHistory(cache: cache)
+                nextHist = Array((prev + actual).suffix(contextLen))
             }
-            let combined = (prev + actual).suffix(contextLen).map { $0 ^ eosTokenId }
-            engramCache[3] = MLXArray(combined, [1, contextLen])
+            writeEngramHostHistory(nextHist, cache: cache)
         }
         return gathered.reshaped(1, actual.count, pleEmbedDim)
     }

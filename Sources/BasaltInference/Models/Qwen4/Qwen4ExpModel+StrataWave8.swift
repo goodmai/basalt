@@ -26,6 +26,42 @@ extension Qwen4ExpTextModel {
             historyByLayer[idx] = engram.pleEmbedding.startNextChunkPrefetch(tokens: ids, previousHistory: prev)
         }
     }
+
+    func beginEngramForwardPrefetch(
+        tokenIds: MLXArray?,
+        batch: Int,
+        cache: [KVCache]?
+    ) -> Set<Int> {
+        guard !training, batch == 1, hasAttachedNGramRowStore, let tokenIds else { return [] }
+        var prefetched: Set<Int> = []
+        for idx in attachedRowStoreLayers where idx >= 0 && idx < layers.count {
+            guard let engram = layers[idx].ple as? Qwen4MoePLEBlock,
+                  engram.hasAttachedRowStore
+            else { continue }
+            let layerCache = cache.flatMap { idx < $0.count ? $0[idx] : nil }
+            if engram.pleEmbedding.pendingChunkPrefetch.inFlight != nil
+                || engram.pleEmbedding.beginForwardPrefetch(tokenIds: tokenIds, cache: layerCache)
+            {
+                prefetched.insert(idx)
+            }
+        }
+        return prefetched
+    }
+
+    func flushPrefixBeforePLEPrefetch(
+        hyper: MLXArray,
+        cache: [KVCache]?,
+        beforeLayer limit: Int
+    ) {
+        var toFlush: [MLXArray] = [hyper]
+        if let cache {
+            let bound = min(limit, cache.count)
+            for idx in 0 ..< bound {
+                toFlush.append(contentsOf: cache[idx].innerState())
+            }
+        }
+        asyncEval(toFlush)
+    }
 }
 
 extension Qwen4ExpDecoderLayer {

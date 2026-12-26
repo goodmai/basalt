@@ -220,7 +220,8 @@ public final class Qwen4ExpTextModel: Module {
     let rotaryEmb: Qwen4RotaryEmbedding
     let hcCount: Int
     private let firstIndexedIndex: Int?
-    private var attachedRowStoreLayers: Set<Int> = []
+    var attachedRowStoreLayers: Set<Int> = []
+    let residentDecode = Qwen4ResidentDecodeCache()
     package var loopBridge: Qwen4LoopBridge? = nil
 
     package var hasAttachedNGramRowStore: Bool { !attachedRowStoreLayers.isEmpty }
@@ -285,6 +286,7 @@ public final class Qwen4ExpTextModel: Module {
         let legacyPLECache = prepareLegacyPLE(tokenIds: pleInputIds, cache: cache)
         let b = embeds.dim(0)
         let s = embeds.dim(1)
+        let prefetchedPLELayers = beginEngramForwardPrefetch(tokenIds: pleInputIds, batch: b, cache: cache)
         let pastOffset = firstIndexedIndex.flatMap { idx in
             let slot = firstPassCacheIndex(forLayer: idx)
             return cache.flatMap { slot < $0.count ? $0[slot].offset : nil }
@@ -307,8 +309,17 @@ public final class Qwen4ExpTextModel: Module {
         } else if b == 1, s == 1, probe == nil,
                   let fast = forwardSingleTokenOptimistic(initialHyper: hyper, cos: cos, sin: sin, tokenIds: pleInputIds, cache: cache) {
             hyper = fast
+        } else if b == 1, s == 1, probe == nil,
+                  let fast = forwardSingleTokenResidentCompiled(Qwen4ResidentDecodeInputs(
+                      initialHyper: hyper, cos: cos, sin: sin, tokenIds: pleInputIds,
+                      cache: cache, prefetchedPLELayers: prefetchedPLELayers
+                  )) {
+            hyper = fast
         } else {
             for (index, layer) in layers.enumerated() {
+                if index > 0, prefetchedPLELayers.contains(index) {
+                    flushPrefixBeforePLEPrefetch(hyper: hyper, cache: cache, beforeLayer: index)
+                }
                 let layerCache = cache.flatMap { index < $0.count ? $0[index] : nil }
                 hyper = layer(hyper, cos: cos, sin: sin, tokenIds: pleInputIds, cache: layerCache, probe: probe)
                 if let probe { hyper = probe.residual(layer: index, hyper) }

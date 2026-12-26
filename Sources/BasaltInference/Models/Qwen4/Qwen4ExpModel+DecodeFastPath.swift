@@ -129,7 +129,7 @@ extension Qwen4ExpTextModel {
         return settlePartialWindow(run: run, start: cursor, preloadedLayer: &preloadedLayer, ctx: ctx)
     }
 
-    private func resolveStreamingExpertStore() -> ExpertStore? {
+    func resolveStreamingExpertStore() -> ExpertStore? {
         for layer in layers {
             guard let moe = layer.mlp as? Qwen4ExpSparseMoeBlock else { continue }
             let kids = moe.switchMLP.children()
@@ -497,7 +497,7 @@ extension Qwen4ExpSparseMoeBlock {
         return true
     }
 
-    private func computeSharedExpertInputs(_ x: MLXArray) -> Qwen4DecodeKernels.MoESharedInputs? {
+    func computeSharedExpertInputs(_ x: MLXArray) -> Qwen4DecodeKernels.MoESharedInputs? {
         guard let sharedExpert else { return nil }
         if let fused = sharedExpert.fusedDecodeWithSharedGate(x, sharedGate: sharedExpertGate) {
             return Qwen4DecodeKernels.MoESharedInputs(output: fused.output, gate: fused.gateLogit)

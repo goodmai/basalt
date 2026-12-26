@@ -414,11 +414,12 @@ extension DFlash2PackLoader {
         }
         do {
             let vocabURL = spec.mtpDraftVocabPath.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
+            let enableSmallM = spec.smallMKernel || BasaltEnvironment.processValues["BASALT_DISABLE_SMALLM_KERNEL"] != "1"
             var isDir: ObjCBool = false
             if FileManager.default.fileExists(atPath: packURL.path, isDirectory: &isDir), isDir.boolValue {
                 if let loaded = try DFlashSidecarAdapter.loadFromDirectory(
                     packURL, rootDir: packURL, target: target, draftVocabURL: vocabURL,
-                    quantizeUnquantized: true, useSmallM: spec.smallMKernel
+                    quantizeUnquantized: true, useSmallM: enableSmallM
                 ) {
                     logger.info("DFlash directory drafter loaded from \(loaded.source.path)")
                     return .loaded(loaded.drafter)
@@ -430,7 +431,7 @@ extension DFlash2PackLoader {
                 packURL: packURL,
                 target: target,
                 draftVocabURL: vocabURL,
-                useSmallM: spec.smallMKernel
+                useSmallM: enableSmallM
             )
             logger.info("DFlash2 DF2P pack loaded from \(loaded.source.path)")
             return .loaded(loaded.drafter)
