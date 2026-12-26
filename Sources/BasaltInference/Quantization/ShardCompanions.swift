@@ -7,14 +7,15 @@ struct ShardCompanions {
     private let duplicateKeys: Set<String>
     private var cached: (url: URL, arrays: [String: MLXArray])?
 
-    init(shards: [URL]) {
+    init(shards: [URL], allowedKeysByShard: [String: Set<String>]? = nil) {
         var index: [String: URL] = [:]
         var dups: Set<String> = []
         for shard in shards {
             let resolved = shard.resolvingSymlinksInPath()
             let size = (try? FileManager.default.attributesOfItem(atPath: resolved.path)[.size] as? Int64) ?? 0
             guard case .success(let header) = ModelInspector.readSafetensors(at: resolved, fileSize: size) else { continue }
-            for key in header.tensors.keys {
+            let allowed = allowedKeysByShard.map { $0[shard.lastPathComponent] ?? [] }
+            for key in header.tensors.keys where allowed == nil || allowed!.contains(key) {
                 if index[key] != nil {
                     dups.insert(key)
                 } else {
