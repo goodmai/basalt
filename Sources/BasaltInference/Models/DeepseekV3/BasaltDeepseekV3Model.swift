@@ -18,14 +18,16 @@ final class BasaltDeepseekV3DecoderLayer: Module {
     @ModuleInfo(key: "post_attention_layernorm") var postAttentionLayerNorm: RMSNorm
 
     private let preAttnTrace = CompiledTrace<BasaltDeepseekV3DecoderLayer>(
-        state: { [$0.inputLayerNorm, $0.selfAttn] }
+        state: { [$0.inputLayerNorm, $0.selfAttn] + $0.selfAttn.fusedTraceState }
     ) { layer, args in
         layer.selfAttn.prepareDecodeState(layer.inputLayerNorm(args[0]), ropeOffset: args[1])
     }
 
-    private let postAttnTrace = CompiledTrace<BasaltDeepseekV3DecoderLayer> { layer, args in
+    private let postAttnTrace = CompiledTrace<BasaltDeepseekV3DecoderLayer>(
+        state: { [$0] + $0.postAttnFusedTraceState }
+    ) { layer, args in
         let h = args[0] + layer.selfAttn.finishDecodeOutput(args[1])
-        return [h + layer.mlp(layer.postAttentionLayerNorm(h))]
+        return [h + layer.inlineMLPForward(layer.postAttentionLayerNorm(h))]
     }
 
     init(config: BasaltDeepseekV3Configuration, layerIdx: Int) {
@@ -42,13 +44,36 @@ final class BasaltDeepseekV3DecoderLayer: Module {
         self._postAttentionLayerNorm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
     }
 
-    func prepareFusedPacks() {
+    private var postAttnFusedTraceState: [Module] {
+        var extra = selfAttn.fusedTraceState
+        if let moe = mlp as? BasaltDeepseekV3MoE {
+            extra += moe.fusedTraceState
+        } else if let dense = mlp as? BasaltDeepseekV3MLP {
+            extra += dense.fusedTraceState
+        }
+        return extra
+    }
+
+    private func inlineMLPForward(_ x: MLXArray) -> MLXArray {
+        if let moe = mlp as? BasaltDeepseekV3MoE {
+            return moe.inlineForward(x)
+        }
+        if let dense = mlp as? BasaltDeepseekV3MLP {
+            return dense.inlineForward(x)
+        }
+        return mlp(x)
+    }
+
+    @discardableResult
+    func prepareFusedPacks() -> Bool {
         selfAttn.prepareFusedPacks()
         if let moe = mlp as? BasaltDeepseekV3MoE {
-            moe.prepareFusedPacks()
-        } else if let dense = mlp as? BasaltDeepseekV3MLP {
+            return moe.prepareFusedPacks()
+        }
+        if let dense = mlp as? BasaltDeepseekV3MLP {
             dense.prepareFusedPacks()
         }
+        return false
     }
 
     func callAsFunction(
@@ -78,7 +103,9 @@ final class BasaltDeepseekV3DecoderLayer: Module {
         sharedRopeOffset: MLXArray?
     ) -> MLXArray {
         _ = selfAttn.checkedProjections()
-        prepareFusedPacks()
+        if prepareFusedPacks() {
+            postAttnTrace.invalidate()
+        }
         let offsetArray: MLXArray
         if let sharedRopeOffset {
             offsetArray = sharedRopeOffset
@@ -93,10 +120,19 @@ final class BasaltDeepseekV3DecoderLayer: Module {
         let pre = preAttnTrace(self, [x, offsetArray])
         let (qAbs, qPe, kvLatent, kPe) = (pre[0], pre[1], pre[2], pre[3])
         let (latent, pe) = cache.update(keys: kvLatent, values: kPe)
-        let peScores = matmul(qPe, pe.swappedAxes(-1, -2)) * selfAttn.mla.scale
-        let latentOut = MLXFast.scaledDotProductAttention(
-            queries: qAbs, keys: latent, values: latent, scale: selfAttn.mla.scale, mask: .array(peScores)
-        )
+        let latentOut: MLXArray
+        if BasaltMLADecodeKernel.canUse(
+            qAbs: qAbs, qPe: qPe, latent: latent, pe: pe, scale: selfAttn.mla.scale
+        ) {
+            latentOut = BasaltMLADecodeKernel.run(
+                qAbs: qAbs, qPe: qPe, latent: latent, pe: pe, scale: selfAttn.mla.scale
+            )
+        } else {
+            let peScores = matmul(qPe, pe.swappedAxes(-1, -2)) * selfAttn.mla.scale
+            latentOut = MLXFast.scaledDotProductAttention(
+                queries: qAbs, keys: latent, values: latent, scale: selfAttn.mla.scale, mask: .array(peScores)
+            )
+        }
         if let moe = mlp as? BasaltDeepseekV3MoE, moe.switchMLP.gateProj is UntracedModule {
             let hidden = x + selfAttn.finishDecodeOutput(latentOut)
             return hidden + moe(postAttentionLayerNorm(hidden))
@@ -195,7 +231,9 @@ public final class BasaltDeepseekV3Model: Module, LLMModel, KVCacheDimensionProv
     public func prepare() throws {
         for layer in model.layers {
             try layer.selfAttn.validateProjections(context: "deepseek_v3")
-            layer.prepareFusedPacks()
+            if layer.prepareFusedPacks() {
+                Memory.clearCache()
+            }
         }
     }
 

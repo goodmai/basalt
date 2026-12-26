@@ -117,7 +117,8 @@ final class BasaltDeepseekV3Attention: Module {
     let qHeadDim: Int
     var latentKVCache = true
     private var validatedKvBProj: BasaltValidatedKvBProjection?
-    private let fusedQKV = DeepseekFusedLinearPair()
+    let fusedQKV = DeepseekFusedLinearPair()
+    let combinedKvBCache = DeepseekCombinedKvBCache()
 
     let rope: RoPELayer
     @ModuleInfo(key: "q_proj") var qProj: Linear?
@@ -198,44 +199,22 @@ final class BasaltDeepseekV3Attention: Module {
         !(cache is QuantizedKVCacheProtocol) && !(cache is TurboQuantKVCache) && !(cache is KVCacheAttentionProtocol)
     }
 
-    func prepareFusedPacks() {
-        if qLoraRank == nil, let qProj {
-            fusedQKV.prepare(first: qProj, second: kvAProjWithMqa, training: training)
-        }
+    @discardableResult
+    override func update(
+        parameters: ModuleParameters,
+        verify: VerifyUpdate,
+        path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        validatedKvBProj = nil
+        invalidateCompiledTraces()
+        return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
     }
 
-    private func projectQAndCompressedKV(_ x: MLXArray) -> (MLXArray, MLXArray) {
-        if qLoraRank == nil, let qProj {
-            if let pair = fusedQKV.project(x, first: qProj, second: kvAProjWithMqa, training: training) {
-                return pair
-            }
-            return (qProj(x), kvAProjWithMqa(x))
-        }
-        return (qBProj!(qALayerNorm!(qAProj!(x))), kvAProjWithMqa(x))
-    }
-
-    func prepareDecodeState(_ x: MLXArray, ropeOffset: MLXArray) -> [MLXArray] {
-        let (b, l) = (x.dim(0), x.dim(1))
-        let (qRaw, compressedKV) = projectQAndCompressedKV(x)
-        let q = qRaw.reshaped(b, l, numHeads, qHeadDim).transposed(0, 2, 1, 3)
-        let splitQ = split(q, indices: [qkNopeHeadDim], axis: -1)
-        let splitKV = split(compressedKV, indices: [kvLoraRank], axis: -1)
-        let kvLatent = expandedDimensions(kvALayerNorm(splitKV[0]), axis: 1)
-        let offset = RoPEOffset.batch(ropeOffset)
-        let qPe = applyRotaryPosition(rope, to: splitQ[1], offset: offset)
-        let kPe = applyRotaryPosition(
-            rope,
-            to: splitKV[1].reshaped(b, l, 1, qkRopeHeadDim).transposed(0, 2, 1, 3),
-            offset: offset
-        )
-        let qAbs = projections.absorbQuery(splitQ[0], mla)
-        return [qAbs, qPe, kvLatent, kPe]
-    }
-
-    func finishDecodeOutput(_ latentOut: MLXArray) -> MLXArray {
-        let (b, l) = (latentOut.dim(0), latentOut.dim(2))
-        let output = projections.unembed(latentOut, mla)
-        return oProj(output.transposed(0, 2, 1, 3).reshaped(b, l, -1))
+    override func updateModule(key: String, _ value: Any) throws {
+        validatedKvBProj = nil
+        invalidateCompiledTraces()
+        try super.updateModule(key: key, value)
     }
 
     func callAsFunction(
@@ -282,6 +261,53 @@ final class BasaltDeepseekV3Attention: Module {
     }
 }
 
+extension BasaltDeepseekV3Attention {
+    var fusedTraceState: [Module] {
+        fusedQKV.traceState + combinedKvBCache.traceState
+    }
+
+    func prepareFusedPacks() {
+        if qLoraRank == nil, let qProj {
+            fusedQKV.prepare(first: qProj, second: kvAProjWithMqa, training: training)
+        }
+        combinedKvBCache.prepare(kvBProj: kvBProj, mla: mla, training: training)
+    }
+
+    func projectQAndCompressedKV(_ x: MLXArray) -> (MLXArray, MLXArray) {
+        if qLoraRank == nil, let qProj {
+            if let pair = fusedQKV.project(x, first: qProj, second: kvAProjWithMqa, training: training) {
+                return pair
+            }
+            return (qProj(x), kvAProjWithMqa(x))
+        }
+        return (qBProj!(qALayerNorm!(qAProj!(x))), kvAProjWithMqa(x))
+    }
+
+    func prepareDecodeState(_ x: MLXArray, ropeOffset: MLXArray) -> [MLXArray] {
+        let (b, l) = (x.dim(0), x.dim(1))
+        let (qRaw, compressedKV) = projectQAndCompressedKV(x)
+        let q = qRaw.reshaped(b, l, numHeads, qHeadDim).transposed(0, 2, 1, 3)
+        let splitQ = split(q, indices: [qkNopeHeadDim], axis: -1)
+        let splitKV = split(compressedKV, indices: [kvLoraRank], axis: -1)
+        let kvLatent = expandedDimensions(kvALayerNorm(splitKV[0]), axis: 1)
+        let offset = RoPEOffset.batch(ropeOffset)
+        let qPe = applyRotaryPosition(rope, to: splitQ[1], offset: offset)
+        let kPe = applyRotaryPosition(
+            rope,
+            to: splitKV[1].reshaped(b, l, 1, qkRopeHeadDim).transposed(0, 2, 1, 3),
+            offset: offset
+        )
+        let qAbs = combinedKvBCache.absorbQuery(splitQ[0]) ?? projections.absorbQuery(splitQ[0], mla)
+        return [qAbs, qPe, kvLatent, kPe]
+    }
+
+    func finishDecodeOutput(_ latentOut: MLXArray) -> MLXArray {
+        let (b, l) = (latentOut.dim(0), latentOut.dim(2))
+        let output = combinedKvBCache.unembed(latentOut) ?? projections.unembed(latentOut, mla)
+        return oProj(output.transposed(0, 2, 1, 3).reshaped(b, l, -1))
+    }
+}
+
 final class BasaltDeepseekV3MLP: Module, UnaryLayer {
     let hiddenSize: Int
     let intermediateSize: Int
@@ -298,8 +324,35 @@ final class BasaltDeepseekV3MLP: Module, UnaryLayer {
         self._downProj.wrappedValue = Linear(self.intermediateSize, self.hiddenSize, bias: false)
     }
 
+    var fusedTraceState: [Module] {
+        fusedGateUp.traceState
+    }
+
+    @discardableResult
+    override func update(
+        parameters: ModuleParameters,
+        verify: VerifyUpdate,
+        path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        invalidateCompiledTraces()
+        return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    override func updateModule(key: String, _ value: Any) throws {
+        invalidateCompiledTraces()
+        try super.updateModule(key: key, value)
+    }
+
     func prepareFusedPacks() {
         fusedGateUp.prepare(first: gateProj, second: upProj, training: training)
+    }
+
+    func inlineForward(_ x: MLXArray) -> MLXArray {
+        if let (gate, up) = fusedGateUp.project(x, first: gateProj, second: upProj, training: training) {
+            return downProj(silu(gate) * up)
+        }
+        return downProj(silu(gateProj(x)) * upProj(x))
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
@@ -307,49 +360,6 @@ final class BasaltDeepseekV3MLP: Module, UnaryLayer {
             return downProj(compiledSiluProduct(gate, up))
         }
         return downProj(compiledSiluProduct(gateProj(x), upProj(x)))
-    }
-}
-
-final class BasaltDeepseekV3SwitchGLU: Module {
-    @ModuleInfo(key: "gate_proj") var gateProj: SwitchLinear
-    @ModuleInfo(key: "up_proj") var upProj: SwitchLinear
-    @ModuleInfo(key: "down_proj") var downProj: SwitchLinear
-
-    let inputDims: Int
-    let hiddenDims: Int
-    let numExperts: Int
-
-    init(inputDims: Int, hiddenDims: Int, numExperts: Int) {
-        self.inputDims = inputDims
-        self.hiddenDims = hiddenDims
-        self.numExperts = numExperts
-        self._gateProj.wrappedValue = SwitchLinear(
-            inputDims: inputDims, outputDims: hiddenDims, numExperts: numExperts, bias: false
-        )
-        self._upProj.wrappedValue = SwitchLinear(
-            inputDims: inputDims, outputDims: hiddenDims, numExperts: numExperts, bias: false
-        )
-        self._downProj.wrappedValue = SwitchLinear(
-            inputDims: hiddenDims, outputDims: inputDims, numExperts: numExperts, bias: false
-        )
-    }
-
-    func callAsFunction(_ x: MLXArray, _ indices: MLXArray) -> MLXArray {
-        var expanded = MLX.expandedDimensions(x, axes: [-2, -3])
-        let doSort = indices.size >= 64
-        var idx = indices
-        var inverseOrder = MLXArray()
-        if doSort {
-            (expanded, idx, inverseOrder) = gatherSort(x: expanded, indices: indices)
-        }
-        let xUp = upProj(expanded, idx, sortedIndices: doSort)
-        let xGate = gateProj(expanded, idx, sortedIndices: doSort)
-        let activated = deepseekCompiledClippedSiluProduct(xGate, xUp)
-        var projected = downProj(activated, idx, sortedIndices: doSort)
-        if doSort {
-            projected = scatterUnsort(x: projected, invOrder: inverseOrder, shape: indices.shape)
-        }
-        return MLX.squeezed(projected, axis: -2)
     }
 }
 
@@ -450,8 +460,41 @@ final class BasaltDeepseekV3MoE: Module, UnaryLayer {
         }
     }
 
-    func prepareFusedPacks() {
+    var fusedTraceState: [Module] {
+        switchMLP.fusedTraceState + (sharedExperts?.fusedTraceState ?? [])
+    }
+
+    @discardableResult
+    override func update(
+        parameters: ModuleParameters,
+        verify: VerifyUpdate,
+        path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        invalidateCompiledTraces()
+        return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    override func updateModule(key: String, _ value: Any) throws {
+        invalidateCompiledTraces()
+        try super.updateModule(key: key, value)
+    }
+
+    @discardableResult
+    func prepareFusedPacks() -> Bool {
+        let fusedSwitch = switchMLP.prepareFusedPacks()
         sharedExperts?.prepareFusedPacks()
+        return fusedSwitch
+    }
+
+    func inlineForward(_ x: MLXArray) -> MLXArray {
+        let (indices, scores) = gate(x)
+        let y = switchMLP.inlineForward(x, indices)
+        let combined = (y * MLX.expandedDimensions(scores, axis: -1)).sum(axis: -2).asType(y.dtype)
+        if let shared = sharedExperts {
+            return combined + shared.inlineForward(x)
+        }
+        return combined
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {

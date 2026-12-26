@@ -155,6 +155,11 @@ package final class BailingHybridShortConv1d: Module {
         guard steps > 0 else {
             return (MLXArray.zeros([batch, 0, channels], dtype: x.dtype), previous)
         }
+        if steps == 1, kernelSize >= 1, kernelSize <= 8, !training,
+           conv.weight.ndim == 3, conv.weight.dim(1) == kernelSize
+        {
+            return decodeStep(x, previous: previous, batch: batch, channels: channels, history: history)
+        }
         let convInput = concatenated([previous, x], axis: 1)
         let out = silu(conv(convInput))
         let newState: MLXArray
@@ -163,6 +168,35 @@ package final class BailingHybridShortConv1d: Module {
         } else {
             let total = convInput.dim(1)
             newState = contiguous(convInput[0..., (total - history)..., 0...])
+        }
+        return (out, newState)
+    }
+
+    package func decodeStep(
+        _ x: MLXArray,
+        previous: MLXArray,
+        batch: Int,
+        channels: Int,
+        history: Int
+    ) -> (MLXArray, MLXArray) {
+        var acc: MLXArray
+        if kernelSize == 1 {
+            acc = x[0..., 0, 0...].asType(.float32) * conv.weight[0..., 0, 0].asType(.float32)
+        } else {
+            acc = previous[0..., 0, 0...].asType(.float32) * conv.weight[0..., 0, 0].asType(.float32)
+            for tap in 1 ..< kernelSize {
+                let row = tap < history ? previous[0..., tap, 0...] : x[0..., 0, 0...]
+                acc = acc + row.asType(.float32) * conv.weight[0..., tap, 0].asType(.float32)
+            }
+        }
+        let out = silu(acc.asType(x.dtype).reshaped(batch, 1, channels))
+        let newState: MLXArray
+        if history == 0 {
+            newState = MLXArray.zeros([batch, 0, channels], dtype: x.dtype)
+        } else if history == 1 {
+            newState = x
+        } else {
+            newState = concatenated([previous[0..., 1..., 0...], x], axis: 1)
         }
         return (out, newState)
     }
@@ -177,6 +211,8 @@ package final class BailingHybridLinearAttention: Module {
     let lowerBound: Float
     let noKDALoRA: Bool
     let scale: Float
+    let convKernelSize: Int
+    let fusedInProj = BailingFusedLinearGroup()
 
     @ModuleInfo(key: "q_proj") var qProj: Linear
     @ModuleInfo(key: "k_proj") var kProj: Linear
@@ -205,6 +241,7 @@ package final class BailingHybridLinearAttention: Module {
         self.lowerBound = config.kdaLowerBound
         self.noKDALoRA = config.noKDALoRA
         self.scale = pow(Float(config.headDim), -0.5)
+        self.convKernelSize = config.convKernelSize
 
         let hidden = config.hiddenSize
         let projDim = config.numAttentionHeads * config.headDim
@@ -230,6 +267,22 @@ package final class BailingHybridLinearAttention: Module {
         self._dtBias.wrappedValue = MLXArray.zeros([projDim], dtype: .float32)
         self._oNorm.wrappedValue = RMSNorm(dimensions: config.headDim, eps: config.rmsNormEps)
         self._oProj.wrappedValue = Linear(projDim, hidden, bias: false)
+    }
+
+    @discardableResult
+    public override func update(
+        parameters: ModuleParameters,
+        verify: VerifyUpdate,
+        path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        invalidateCompiledTraces()
+        return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    public override func updateModule(key: String, _ value: Any) throws {
+        invalidateCompiledTraces()
+        try super.updateModule(key: key, value)
     }
 
     package func callAsFunction(
@@ -299,7 +352,7 @@ package final class BailingHybridLinearAttention: Module {
         return (qOut, kOut, vOut)
     }
 
-    private func projectGates(_ x: MLXArray) -> (MLXArray, MLXArray) {
+    func projectGates(_ x: MLXArray) -> (MLXArray, MLXArray) {
         if noKDALoRA, let fProj, let gProj {
             return (fProj(x), gProj(x))
         }
@@ -307,5 +360,84 @@ package final class BailingHybridLinearAttention: Module {
             preconditionFailure("BailingHybridLinearAttention gate projections not initialized")
         }
         return (fBProj(fAProj(x)), gBProj(gAProj(x)))
+    }
+}
+
+extension BailingHybridLinearAttention {
+    package var fusedTraceState: [Module] {
+        fusedInProj.traceState
+    }
+
+    private var fusableInputLinears: [Linear]? {
+        if noKDALoRA, let fProj, let gProj {
+            return [qProj, kProj, vProj, fProj, gProj, bProj]
+        }
+        if !noKDALoRA, let fAProj, let gAProj {
+            return [qProj, kProj, vProj, fAProj, gAProj, bProj]
+        }
+        return nil
+    }
+
+    package func prepareFusedPacks() {
+        guard let linears = fusableInputLinears else { return }
+        fusedInProj.prepare(linears, training: training)
+    }
+
+    package func zeroDecodeStates(batch: Int, dtype: DType) -> (q: MLXArray, k: MLXArray, v: MLXArray, rec: MLXArray) {
+        let channels = numHeads * headDim
+        let history = max(convKernelSize - 1, 0)
+        return (
+            MLXArray.zeros([batch, history, channels], dtype: dtype),
+            MLXArray.zeros([batch, history, channels], dtype: dtype),
+            MLXArray.zeros([batch, history, channels], dtype: dtype),
+            MLXArray.zeros([batch, numHeads, headDim, headDim], dtype: .float32)
+        )
+    }
+
+    package func forwardDecodeBody(
+        _ x: MLXArray,
+        qState: MLXArray,
+        kState: MLXArray,
+        vState: MLXArray,
+        recState: MLXArray
+    ) -> (output: MLXArray, qState: MLXArray, kState: MLXArray, vState: MLXArray, recState: MLXArray) {
+        let batch = x.dim(0)
+        let dtype = x.dtype
+        let (qIn, kIn, vIn, fRaw, gRaw, bRaw) = projectAllInputs(x)
+        let (qConv, nextQ) = qConv1d(qIn, state: qState)
+        let (kConv, nextK) = kConv1d(kIn, state: kState)
+        let (vConv, nextV) = vConv1d(vIn, state: vState)
+        let q = BailingHybridKDAOps.l2Normalize(qConv.reshaped(batch, 1, numHeads, headDim)) * scale
+        let k = BailingHybridKDAOps.l2Normalize(kConv.reshaped(batch, 1, numHeads, headDim))
+        let v = vConv.reshaped(batch, 1, numHeads, headDim).asType(.float32)
+        let gLog = BailingHybridKDAOps.decayLogGate(
+            f: fRaw.reshaped(batch, 1, numHeads, headDim),
+            aLog: aLog,
+            dtBias: dtBias.reshaped(numHeads, headDim),
+            safeGate: safeGate,
+            lowerBound: lowerBound
+        )
+        let beta = sigmoid(bRaw.asType(.float32))
+        let inputs = BailingHybridKDAInputs(q: q, k: k, v: v, decay: exp(gLog), beta: beta)
+        let (recurrenceOut, nextRec) = BailingHybridKDAOps.recurrentUpdate(
+            inputs, state: recState, mask: nil, useKernel: !training)
+        let gate = sigmoid(gRaw.reshaped(batch, 1, numHeads, headDim).asType(.float32)).asType(dtype)
+        let gated = oNorm(recurrenceOut.asType(dtype)) * gate
+        return (oProj(gated.reshaped(batch, 1, -1)), nextQ, nextK, nextV, nextRec)
+    }
+
+    private func projectAllInputs(_ x: MLXArray) -> (MLXArray, MLXArray, MLXArray, MLXArray, MLXArray, MLXArray) {
+        if let linears = fusableInputLinears,
+           let parts = fusedInProj.project(x, linears: linears, training: training)
+        {
+            if noKDALoRA {
+                return (parts[0], parts[1], parts[2], parts[3], parts[4], parts[5])
+            }
+            if let fBProj, let gBProj {
+                return (parts[0], parts[1], parts[2], fBProj(parts[3]), gBProj(parts[4]), parts[5])
+            }
+        }
+        let (fRaw, gRaw) = projectGates(x)
+        return (qProj(x), kProj(x), vProj(x), fRaw, gRaw, bProj(x))
     }
 }
