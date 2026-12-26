@@ -244,6 +244,12 @@ public final class LabsCampaignBoardStore {
         }
     }
 
+    public func handleSquareTap(_ coord: LabsBoardCoord, requestSolverReply: Bool = true) async {
+        guard coord.isInside(board.kind) else { return }
+        board.moveCursor(to: coord)
+        await handleEnterIntent(requestSolverReply: requestSolverReply)
+    }
+
     @discardableResult
     public func registerOperationReceipt(_ receipt: LabsStepOperationReceipt) -> Bool {
         guard let principalID = activePrincipalID,

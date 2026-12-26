@@ -125,7 +125,7 @@ private struct DraughtsSearchState<Board: DraughtsSearchBoard> {
 
     let config: DraughtsSearchConfig
     let deadline: ContinuousClock.Instant
-    let historyHashes: [UInt64]
+    let repeatedHistory: Set<UInt64>
     let moveSlots: [DraughtsMoveSlot]
     let incrementalNNUE: DraughtsIncrementalNNUE?
     var nodes = 0
@@ -146,7 +146,7 @@ private struct DraughtsSearchState<Board: DraughtsSearchBoard> {
     ) {
         self.config = config
         self.deadline = deadline
-        self.historyHashes = historyHashes
+        self.repeatedHistory = DraughtsDeepSearch.repeatedHistorySet(historyHashes)
         self.moveSlots = (0 ..< Self.maxPly).map { _ in DraughtsMoveSlot() }
         self.incrementalNNUE = variantNNUE.map { DraughtsIncrementalNNUE(variant: $0, maxPly: Self.maxPly) }
         self.historyTable = [Int32](repeating: 0, count: Board.actionSpaceSize)
@@ -163,13 +163,17 @@ private struct DraughtsSearchState<Board: DraughtsSearchBoard> {
         table.newSearch()
         var bestAction = Int(rootSlot.buffer.actions[0])
         var bestScore = 0
+        var prevPrevScore = 0
         var completedDepth = 0
         let targetDepth = rootSlot.buffer.count == 1 ? 1 : config.maxDepth
 
         for depth in 1 ... targetDepth {
             allowStop = depth > config.minDepth
-            let score = aspirationSearch(position: position, depth: depth, prevScore: bestScore, table: &table)
+            let delta = Self.initialAspirationDelta(
+                base: config.aspirationWindow, depth: depth, prevScore: bestScore, prevPrevScore: prevPrevScore)
+            let score = aspirationSearch(position: position, depth: depth, prevScore: bestScore, initialDelta: delta, table: &table)
             if stopped { break }
+            prevPrevScore = bestScore
             bestScore = score
             if rootBestAction >= 0 { bestAction = rootBestAction }
             completedDepth = depth
@@ -190,12 +194,13 @@ private struct DraughtsSearchState<Board: DraughtsSearchBoard> {
         position: Board,
         depth: Int,
         prevScore: Int,
+        initialDelta: Int,
         table: inout DraughtsTranspositionTable
     ) -> Int {
         if depth < 4 || abs(prevScore) >= Self.winThreshold {
             return searchNode(position: position, depth: depth, ply: 0, alpha: -Self.infinity, beta: Self.infinity, table: &table)
         }
-        var delta = config.aspirationWindow
+        var delta = initialDelta
         var alpha = max(-Self.infinity, prevScore - delta)
         var beta = min(Self.infinity, prevScore + delta)
         while true {
@@ -439,12 +444,16 @@ extension DraughtsSearchState {
         for idx in 0 ..< ply where searchPathValid[idx] && searchPath[idx] == repHash {
             return true
         }
-        var prior = 0
-        for h in historyHashes where h == repHash {
-            prior += 1
-            if prior >= 2 { return true }
+        return !repeatedHistory.isEmpty && repeatedHistory.contains(repHash)
+    }
+
+    static func initialAspirationDelta(base: Int, depth: Int, prevScore: Int, prevPrevScore: Int) -> Int {
+        guard depth >= 5, abs(prevScore) < Self.winThreshold, abs(prevPrevScore) < Self.winThreshold else {
+            return base
         }
-        return false
+        let oscillation = abs(prevScore - prevPrevScore)
+        guard oscillation > base else { return base }
+        return min(240, oscillation + 15)
     }
 
     mutating func checkStop() {
@@ -543,5 +552,16 @@ public enum DraughtsDeepSearch {
 
     public static func repetitionHash(for position: Checkers) -> UInt64 {
         DraughtsPositionHash.repetitionHash(checkers: position)
+    }
+
+    static func repeatedHistorySet(_ hashes: [UInt64]) -> Set<UInt64> {
+        guard hashes.count >= 2 else { return [] }
+        var seen: Set<UInt64> = []
+        seen.reserveCapacity(hashes.count)
+        var repeated: Set<UInt64> = []
+        for h in hashes where !seen.insert(h).inserted {
+            repeated.insert(h)
+        }
+        return repeated
     }
 }

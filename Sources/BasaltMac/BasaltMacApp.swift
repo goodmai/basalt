@@ -169,7 +169,7 @@ struct BasaltMacApp: App {
         }
         .commands { WorkspaceCommands() }
         Window("Arena", id: "arena") {
-            if mode.policy.allows(.studio) {
+            if mode.policy.allows(.studio) || mode.policy.allows(.labsPreview) {
                 ArenaRootView(store: arenaStore)
             } else {
                 restrictedWorkspace

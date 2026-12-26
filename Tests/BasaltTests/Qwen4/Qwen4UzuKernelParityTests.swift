@@ -315,12 +315,16 @@ struct Qwen4UzuGatedOpsAndMegaMoETests {
         let cfg = try JSONDecoder.json5().decode(Qwen4ExpConfiguration.self, from: Data(TinyModel.Family.qwen4Exp.config.utf8)).validated()
         let moe = Qwen4ExpSparseMoeBlock(cfg)
         let x = MLXRandom.normal([2, 1, cfg.base.hiddenSize], key: MLXRandom.key(146980)).asType(.bfloat16)
+        let x32 = x.asType(.float32)
         moe.train(false)
         let fastOut = moe(x)
+        let denseKernel = try #require(Qwen4MegaMoEKernel.forward(x: x32, block: moe))
         moe.train(true)
         let refOut = moe(x)
-        eval(fastOut, refOut)
+        let refOut32 = moe(x32)
+        eval(fastOut, denseKernel, refOut, refOut32)
         #expect(abs(fastOut.asType(.float32) - refOut.asType(.float32)).max().item(Float.self) <= 0.08)
+        #expect(abs(denseKernel.asType(.float32) - refOut32.asType(.float32)).max().item(Float.self) <= 0.08)
 
         let q4Block = Qwen4ExpSparseMoeBlock(cfg)
         quantize(model: q4Block, groupSize: 32, bits: 4, mode: .affine) { path, _ in

@@ -218,6 +218,7 @@ struct DeepSearchContext {
         }
         var bestMove = rootMoves[0]
         var bestScore: Int32 = 0
+        var prevPrevScore: Int32 = 0
         var completedDepth = 0
         pathHashes[0] = position.fastZobristHash
         if rootMoves.count == 1 {
@@ -228,10 +229,14 @@ struct DeepSearchContext {
         }
         for depth in startDepth ... config.maxDepth {
             currentIterDepth = depth
+            let initDelta = Self.initialAspirationDelta(
+                base: config.aspirationWindowCp, depth: depth,
+                prevScore: bestScore, prevPrevScore: prevPrevScore)
             let iter = searchIteration(
                 position: position, depth: depth, prevScore: bestScore,
-                bestMoveSoFar: bestMove, table: &table)
+                aspirationDelta: initDelta, bestMoveSoFar: bestMove, table: &table)
             if timedOut && (completedDepth > 0 || depth > startDepth) { break }
+            prevPrevScore = bestScore
             bestMove = iter.move
             bestScore = iter.score
             completedDepth = depth
@@ -247,6 +252,7 @@ extension DeepSearchContext {
         position: Chess,
         depth: Int,
         prevScore: Int32,
+        aspirationDelta: Int32,
         bestMoveSoFar: ChessMove,
         table: inout ChessTTAccessor
     ) -> (score: Int32, move: ChessMove) {
@@ -255,7 +261,7 @@ extension DeepSearchContext {
             let full = SearchWindow(depth: depth, ply: 0, alpha: -Self.mateScore, beta: Self.mateScore)
             return searchRootWindow(position: position, window: full, ttBestAction: ttBest, table: &table)
         }
-        var delta = config.aspirationWindowCp
+        var delta = aspirationDelta
         var alpha = max(-Self.mateScore, prevScore - delta)
         var beta = min(Self.mateScore, prevScore + delta)
         while true {
@@ -335,8 +341,9 @@ extension DeepSearchContext {
             return cutoff
         }
         let inCheck = window.inCheck
+        var bitboards: ChessBitboardState?
         if let leafScore = tryLeafOrStaticPrune(
-            position: position, window: window, inCheck: inCheck, isPV: isPV, table: &table
+            position: position, window: window, isPV: isPV, bitboards: &bitboards, table: &table
         ) {
             return leafScore
         }
@@ -352,7 +359,7 @@ extension DeepSearchContext {
                 beta: window.beta, inCheck: window.inCheck, allowNullMove: window.allowNullMove)
         return searchMoves(
             position: position, moves: &moves, window: searchWindow,
-            inCheck: inCheck, ttAction: ttAction, table: &table)
+            ttAction: ttAction, cachedBitboards: bitboards, table: &table)
     }
 
     private mutating func probeTTCutoff(
@@ -370,17 +377,17 @@ extension DeepSearchContext {
     private mutating func tryLeafOrStaticPrune(
         position: Chess,
         window: SearchWindow,
-        inCheck: Bool,
         isPV: Bool,
+        bitboards: inout ChessBitboardState?,
         table: inout ChessTTAccessor
     ) -> Int32? {
-        if window.depth <= 0 && !inCheck {
+        if window.depth <= 0 && !window.inCheck {
             let qWin = SearchWindow(
                 depth: config.maxQuiescenceDepth, ply: window.ply,
                 alpha: window.alpha, beta: window.beta, inCheck: false, allowNullMove: false)
             return quiescence(position: position, window: qWin)
         }
-        return tryNullMoveAndRFP(position: position, window: window, inCheck: inCheck, isPV: isPV, table: &table)
+        return tryNullMoveAndRFP(position: position, window: window, isPV: isPV, bitboards: &bitboards, table: &table)
     }
 }
 
@@ -389,12 +396,13 @@ extension DeepSearchContext {
         position: Chess,
         moves: inout ChessSearchMoves,
         window: SearchWindow,
-        inCheck: Bool,
         ttAction: Int32,
+        cachedBitboards: ChessBitboardState?,
         table: inout ChessTTAccessor
     ) -> Int32 {
         let isPV = (window.beta - window.alpha) > 1
-        let bitboards = ChessBitboardState(board: position.board)
+        let inCheck = window.inCheck
+        let bitboards = cachedBitboards ?? ChessBitboardState(board: position.board)
         var scores = scoreMoves(position: position, moves: moves, bitboards: bitboards, ttBestAction: ttAction, ply: window.ply)
         var alpha = window.alpha
         var bestScore = -Self.mateScore - 1
@@ -408,7 +416,6 @@ extension DeepSearchContext {
             let move = moves[index]
             let isTactical = position.isCaptureOrPromotion(move)
             let isKiller = scores[index] >= 890_000
-            pushNNUEChild(before: position, move: move, childPly: window.ply + 1)
             let child = position.applyingSearchMove(move)
             let childInCheck = child.isChecked
             let quietCheck = LateQuietCheck(
@@ -416,6 +423,7 @@ extension DeepSearchContext {
                 childInCheck: childInCheck, bestScore: bestScore, depth: window.depth, moveIndex: index
             )
             if Self.shouldPruneLateQuiet(quietCheck) { continue }
+            pushNNUEChild(before: position, move: move, childPly: window.ply + 1)
             let allowLMR = allowLMRBase && quietCheck.isLMREligible
             let childWin = SearchWindow(
                 depth: window.depth - 1 + ext, ply: window.ply + 1,

@@ -9,16 +9,15 @@ public struct DistillationRunsWindowContent: View {
 
     public var body: some View {
         SessionEndpointLoader(model: model) { endpoint in
-            DistillationRunPanelView(
-                model: DistillationRunViewModel(
-                    spec: Self.defaultSpec(modelID: model.model),
-                    transport: HTTPDistillationRunTransport(endpoint: endpoint)
-                )
+            DistillationRunEndpointHost(
+                spec: Self.defaultSpec(modelID: model.model),
+                endpoint: endpoint
             )
+            .id(endpoint)
         }
     }
 
-    private static func defaultSpec(modelID: String) -> DistillationRunSpec {
+    static func defaultSpec(modelID: String) -> DistillationRunSpec {
         let zeroDigest = String(repeating: "0", count: 64)
         return DistillationRunSpec(
             models: DistillationModelBinding(
@@ -36,12 +35,34 @@ public struct DistillationRunsWindowContent: View {
             ),
             resourceEnvelope: DistillationResourceEnvelope(),
             handoff: DistillationHandoffBinding(
-                connectorID: "local",
+                connectorID: "local-studio",
                 connectorKind: .local,
                 transferManifestDigest: zeroDigest,
                 destinationEndpoint: "local"
             )
         )
+    }
+}
+
+private struct DistillationRunEndpointHost: View {
+    @State private var viewModel: DistillationRunViewModel
+
+    init(spec: DistillationRunSpec, endpoint: EngineEndpoint) {
+        _viewModel = State(
+            initialValue: DistillationRunViewModel(
+                spec: spec,
+                transport: HTTPDistillationRunTransport(endpoint: endpoint)
+            )
+        )
+    }
+
+    var body: some View {
+        DistillationRunPanelView(model: viewModel)
+            .task {
+                if viewModel.connectors.isEmpty && !viewModel.isWorking {
+                    await viewModel.loadConnectors()
+                }
+            }
     }
 }
 
@@ -52,9 +73,22 @@ public struct CorpusSelectorWindowContent: View {
 
     public var body: some View {
         SessionEndpointLoader(model: model) { endpoint in
-            CorpusSelectorView(
-                model: CorpusSelectorModel(client: CorpusSelectorRESTClient(endpoint: endpoint))
-            )
+            CorpusSelectorEndpointHost(endpoint: endpoint)
+                .id(endpoint)
         }
+    }
+}
+
+private struct CorpusSelectorEndpointHost: View {
+    @State private var selectorModel: CorpusSelectorModel
+
+    init(endpoint: EngineEndpoint) {
+        _selectorModel = State(
+            initialValue: CorpusSelectorModel(client: CorpusSelectorRESTClient(endpoint: endpoint))
+        )
+    }
+
+    var body: some View {
+        CorpusSelectorView(model: selectorModel)
     }
 }

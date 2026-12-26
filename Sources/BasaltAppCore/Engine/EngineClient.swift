@@ -34,7 +34,7 @@ public struct EngineClient: Sendable {
     }
 }
 
-public struct EngineEndpoint: Sendable, Equatable {
+public struct EngineEndpoint: Sendable, Hashable {
     public var base: URL
     public var token: String?
 

@@ -55,6 +55,7 @@ enum Qwen4QSAPrepScoreMSL {
         """
 
     static let kvQuantSource = """
+        const int NTOK = k_in_shape[2];
         const int hGlobal = int(threadgroup_position_in_grid.x);
         const int tokGlobal = int(threadgroup_position_in_grid.y);
         const int b = tokGlobal / NTOK;
@@ -126,6 +127,7 @@ enum Qwen4QSAPrepScoreMSL {
         """
 
     static let qFwhtSource = """
+        const int NTOK = q_in_shape[2];
         const int h = int(threadgroup_position_in_grid.x);
         const int tokGlobal = int(threadgroup_position_in_grid.y);
         const int b = tokGlobal / NTOK;
@@ -139,6 +141,7 @@ enum Qwen4QSAPrepScoreMSL {
         """
 
     static let kvDequantSource = """
+        const int NTOK = k_sc_shape[2];
         const int hGlobal = int(threadgroup_position_in_grid.x);
         const int tokGlobal = int(threadgroup_position_in_grid.y);
         const int b = tokGlobal / NTOK;
@@ -172,6 +175,8 @@ enum Qwen4QSAPrepScoreMSL {
         """
 
     static let scoreRowsSource = """
+        const int NQ = min(q_idx_shape[1], 4);
+        const int GTOT = pooled_shape[1];
         const int blk0 = int(threadgroup_position_in_grid.x) * 8;
         const int b = int(threadgroup_position_in_grid.z);
         const int sg = int(simdgroup_index_in_threadgroup);
@@ -179,7 +184,7 @@ enum Qwen4QSAPrepScoreMSL {
         const int blk = blk0 + sg;
         const float scale = as_type<float>(uint(SCALE_BITS));
 
-        threadgroup int s_nbid[NQ];
+        threadgroup int s_nbid[4];
         if (sg == 0 && lane < NQ) {
             s_nbid[lane] = q4q_i32(complete_groups, b * NQ + lane);
         }
@@ -191,23 +196,12 @@ enum Qwen4QSAPrepScoreMSL {
         if (blk >= GTOT) { return; }
         if (blk >= top) {
             for (int qi = 0; qi < NQ; ++qi) {
-                if (lane == 0) { scores[ulong(b * NQ + qi) * ulong(GTOT) + ulong(blk)] = -INFINITY; }
+                if (lane == 0) { scores[(ulong(b) * ulong(NQ) + ulong(qi)) * ulong(GTOT) + ulong(blk)] = -INFINITY; }
             }
             return;
         }
 
         if (FAST_4_128) {
-            float4 qr[NQ][4];
-            for (int qi = 0; qi < NQ; ++qi) {
-                const ulong qBase = (ulong(b * NQ + qi) * 4ul) * 128ul + ulong(lane * 4);
-                for (int h = 0; h < 4; ++h) {
-                    const ulong hOff = qBase + ulong(h * 128);
-                    qr[qi][h] = float4(
-                        float(q_idx[hOff]), float(q_idx[hOff + 1ul]),
-                        float(q_idx[hOff + 2ul]), float(q_idx[hOff + 3ul])
-                    );
-                }
-            }
             const ulong kOff = (ulong(b) * ulong(GTOT) + ulong(blk)) * 128ul + ulong(lane * 4);
             const float4 kp = float4(
                 float(pooled[kOff]), float(pooled[kOff + 1ul]),
@@ -216,13 +210,19 @@ enum Qwen4QSAPrepScoreMSL {
             const bool hi16 = (lane & 16) != 0;
             const bool hi8 = (lane & 8) != 0;
             for (int qi = 0; qi < NQ; ++qi) {
+                const ulong rowIdx = ulong(b) * ulong(NQ) + ulong(qi);
                 if (blk >= s_nbid[qi]) {
-                    if (lane == 0) { scores[ulong(b * NQ + qi) * ulong(GTOT) + ulong(blk)] = -INFINITY; }
+                    if (lane == 0) { scores[rowIdx * ulong(GTOT) + ulong(blk)] = -INFINITY; }
                     continue;
                 }
+                const ulong qBase = (rowIdx * 4ul) * 128ul + ulong(lane * 4);
                 float d[4];
                 for (int h = 0; h < 4; ++h) {
-                    const float4 q4 = qr[qi][h];
+                    const ulong hOff = qBase + ulong(h * 128);
+                    const float4 q4 = float4(
+                        float(q_idx[hOff]), float(q_idx[hOff + 1ul]),
+                        float(q_idx[hOff + 2ul]), float(q_idx[hOff + 3ul])
+                    );
                     d[h] = kp.x * q4.x + kp.y * q4.y + kp.z * q4.z + kp.w * q4.w;
                 }
                 float r2[2];
@@ -238,21 +238,11 @@ enum Qwen4QSAPrepScoreMSL {
                 const float s3 = simd_shuffle(r, 24);
                 if (lane == 0) {
                     const float sumRelu = max(r, 0.0f) + max(s1, 0.0f) + max(s2, 0.0f) + max(s3, 0.0f);
-                    scores[ulong(b * NQ + qi) * ulong(GTOT) + ulong(blk)] = sumRelu * scale;
+                    scores[rowIdx * ulong(GTOT) + ulong(blk)] = sumRelu * scale;
                 }
             }
         } else {
             constexpr int E = (ID + 31) / 32;
-            float qr[NQ][IH][E];
-            for (int qi = 0; qi < NQ; ++qi) {
-                for (int h = 0; h < IH; ++h) {
-                    const ulong qOff = (ulong(b * NQ + qi) * ulong(IH) + ulong(h)) * ulong(ID);
-                    for (int i = 0; i < E; ++i) {
-                        const int d = i * 32 + lane;
-                        qr[qi][h][i] = (d < ID) ? float(q_idx[qOff + ulong(d)]) : 0.0f;
-                    }
-                }
-            }
             float kp[E];
             const ulong kOff = (ulong(b) * ulong(GTOT) + ulong(blk)) * ulong(ID);
             for (int i = 0; i < E; ++i) {
@@ -260,27 +250,33 @@ enum Qwen4QSAPrepScoreMSL {
                 kp[i] = (d < ID) ? float(pooled[kOff + ulong(d)]) : 0.0f;
             }
             for (int qi = 0; qi < NQ; ++qi) {
+                const ulong rowIdx = ulong(b) * ulong(NQ) + ulong(qi);
                 if (blk >= s_nbid[qi]) {
-                    if (lane == 0) { scores[ulong(b * NQ + qi) * ulong(GTOT) + ulong(blk)] = -INFINITY; }
+                    if (lane == 0) { scores[rowIdx * ulong(GTOT) + ulong(blk)] = -INFINITY; }
                     continue;
                 }
                 float sumRelu = 0.0f;
                 for (int h = 0; h < IH; ++h) {
+                    const ulong qOff = (rowIdx * ulong(IH) + ulong(h)) * ulong(ID);
                     float d = 0.0f;
                     for (int i = 0; i < E; ++i) {
-                        d = fma(qr[qi][h][i], kp[i], d);
+                        const int di = i * 32 + lane;
+                        const float qv = (di < ID) ? float(q_idx[qOff + ulong(di)]) : 0.0f;
+                        d = fma(qv, kp[i], d);
                     }
                     d = simd_sum(d);
                     sumRelu += max(d, 0.0f);
                 }
                 if (lane == 0) {
-                    scores[ulong(b * NQ + qi) * ulong(GTOT) + ulong(blk)] = sumRelu * scale;
+                    scores[rowIdx * ulong(GTOT) + ulong(blk)] = sumRelu * scale;
                 }
             }
         }
         """
 
     static let scoreMMSIMDSource = """
+        const int NTOK = q_idx_shape[1];
+        const int GTOT = pooled_shape[1];
         const int b0 = int(threadgroup_position_in_grid.x) * 32;
         const int t0 = int(threadgroup_position_in_grid.y) * 16;
         const int b = int(threadgroup_position_in_grid.z);
@@ -310,7 +306,7 @@ enum Qwen4QSAPrepScoreMSL {
                 const int d = idx % ID;
                 const int tok = t0 + tt;
                 qTile[tt][d] = (tok < NTOK)
-                    ? float(q_idx[(ulong(b * NTOK + tok) * ulong(IH) + ulong(h)) * ulong(ID) + ulong(d)])
+                    ? float(q_idx[((ulong(b) * ulong(NTOK) + ulong(tok)) * ulong(IH) + ulong(h)) * ulong(ID) + ulong(d)])
                     : 0.0f;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -358,12 +354,14 @@ enum Qwen4QSAPrepScoreMSL {
             const int blk = b0 + j;
             if (tok < NTOK && blk < GTOT) {
                 const int cg = q4q_i32(complete_groups, b * NTOK + tok);
-                scores[ulong(b * NTOK + tok) * ulong(GTOT) + ulong(blk)] = (blk < cg) ? (outTile[tt][j] * scale) : -INFINITY;
+                scores[(ulong(b) * ulong(NTOK) + ulong(tok)) * ulong(GTOT) + ulong(blk)] = (blk < cg) ? (outTile[tt][j] * scale) : -INFINITY;
             }
         }
         """
 
     static let scoreMMMPPSource = """
+        const int NTOK = q_idx_shape[1];
+        const int GTOT = pooled_shape[1];
         const int b0 = int(threadgroup_position_in_grid.x) * 64;
         const int t0 = int(threadgroup_position_in_grid.y) * 16;
         const int b = int(threadgroup_position_in_grid.z);
@@ -372,11 +370,11 @@ enum Qwen4QSAPrepScoreMSL {
 
         threadgroup float ot[64 * 64];
         tensor<device half, dextents<int32_t, 2>, tensor_inline> tQ(
-            (device half*)q_idx + ulong(b) * ulong(NTOK * IH * ID),
+            (device half*)q_idx + ulong(b) * ulong(NTOK) * ulong(IH) * ulong(ID),
             dextents<int32_t, 2>(ID, NTOK * IH)
         );
         tensor<device half, dextents<int32_t, 2>, tensor_inline> tK(
-            (device half*)pooled + ulong(b) * ulong(GTOT * ID),
+            (device half*)pooled + ulong(b) * ulong(GTOT) * ulong(ID),
             dextents<int32_t, 2>(ID, GTOT)
         );
         tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tO(
@@ -403,15 +401,17 @@ enum Qwen4QSAPrepScoreMSL {
                     for (int h = 0; h < IH; ++h) {
                         s += max(ot[(tt * IH + h) * 64 + j], 0.0f);
                     }
-                    scores[ulong(b * NTOK + tok) * ulong(GTOT) + ulong(blk)] = s * scale;
+                    scores[(ulong(b) * ulong(NTOK) + ulong(tok)) * ulong(GTOT) + ulong(blk)] = s * scale;
                 } else {
-                    scores[ulong(b * NTOK + tok) * ulong(GTOT) + ulong(blk)] = -INFINITY;
+                    scores[(ulong(b) * ulong(NTOK) + ulong(tok)) * ulong(GTOT) + ulong(blk)] = -INFINITY;
                 }
             }
         }
         """
 
     static let topk2Source = """
+        const int GTOT = scores_shape[1];
+        const int MAX_BUDGET = q4q_i32(dims, 0);
         const int row = int(threadgroup_position_in_grid.x);
         const int tid = int(thread_index_in_threadgroup);
         const int sg = int(simdgroup_index_in_threadgroup);
@@ -423,18 +423,20 @@ enum Qwen4QSAPrepScoreMSL {
         threadgroup uint sel[2];
 
         const uint n_kv = q4q_u32(query_counts, row);
-        const uint n_bid = n_kv / uint(COMPRESS_RATIO);
-        const uint tail_start = n_bid * uint(COMPRESS_RATIO);
+        const uint raw_bid = n_kv / uint(COMPRESS_RATIO);
+        const uint n_bid = min(raw_bid, uint(GTOT));
+        const uint tail_start = raw_bid * uint(COMPRESS_RATIO);
         const uint tail_len = n_kv - tail_start;
         device int* out = ids + ulong(row) * ulong(MAX_BUDGET);
         const ulong scBase = ulong(row) * ulong(GTOT);
 
         if (n_bid <= uint(GROUP_BUDGET)) {
-            for (uint c = uint(tid); c < n_kv; c += 256u) {
+            const uint limit = min(n_kv, uint(MAX_BUDGET));
+            for (uint c = uint(tid); c < limit; c += 256u) {
                 out[c] = int(c);
             }
             if (tid == 0) {
-                counts_out[row] = int(n_kv);
+                counts_out[row] = int(limit);
             }
             return;
         }
@@ -512,11 +514,14 @@ enum Qwen4QSAPrepScoreMSL {
                 off += 1u;
             }
         }
-        if (uint(tid) < tail_len) {
-            out[uint(GROUP_BUDGET * COMPRESS_RATIO) + uint(tid)] = int(tail_start + uint(tid));
+        const uint baseOut = uint(GROUP_BUDGET) * uint(COMPRESS_RATIO);
+        for (uint i = uint(tid); i < tail_len; i += 256u) {
+            if (baseOut + i < uint(MAX_BUDGET)) {
+                out[baseOut + i] = int(tail_start + i);
+            }
         }
         if (tid == 0) {
-            counts_out[row] = GROUP_BUDGET * COMPRESS_RATIO + int(tail_len);
+            counts_out[row] = min(int(baseOut + tail_len), MAX_BUDGET);
         }
         """
 }

@@ -112,9 +112,15 @@ struct WorkspaceActionStyle: ButtonStyle {
     var prominent = false
     private static let lightDanger = OKLCHThemeGenerator.lightPalette(from: OKLCHThemeSeed.presets[0]).danger.swiftUIColor
     private static let darkDanger = OKLCHThemeGenerator.darkPalette(derivedFrom: OKLCHThemeSeed.presets[0]).danger.swiftUIColor
+    private static let lightWarning = OKLCHThemeGenerator.lightPalette(from: OKLCHThemeSeed.presets[0]).warning.swiftUIColor
+    private static let darkWarning = OKLCHThemeGenerator.darkPalette(derivedFrom: OKLCHThemeSeed.presets[0]).warning.swiftUIColor
 
     static func danger(_ scheme: ColorScheme) -> Color {
         scheme == .dark ? darkDanger : lightDanger
+    }
+
+    static func warning(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? darkWarning : lightWarning
     }
 
     func makeBody(configuration: Configuration) -> some View {

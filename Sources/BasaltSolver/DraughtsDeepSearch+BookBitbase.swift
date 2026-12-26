@@ -158,7 +158,7 @@ private struct DraughtsBitbaseSearch<Board: DraughtsBitbaseProbeBoard> {
 
     let config: DraughtsSearchConfig
     let deadline: ContinuousClock.Instant
-    let historyHashes: [UInt64]
+    let repeatedHistory: Set<UInt64>
     let bitbase: DraughtsEndgameBitbase
     let incrementalNNUE: DraughtsIncrementalNNUE?
     var nodes = 0
@@ -328,12 +328,7 @@ extension DraughtsBitbaseSearch {
 
     private func isRepetition(repHash: UInt64, ply: Int) -> Bool {
         for idx in 0 ..< ply where searchPathValid[idx] && searchPath[idx] == repHash { return true }
-        var prior = 0
-        for h in historyHashes where h == repHash {
-            prior += 1
-            if prior >= 2 { return true }
-        }
-        return false
+        return !repeatedHistory.isEmpty && repeatedHistory.contains(repHash)
     }
 
     private mutating func checkStop() {
@@ -418,7 +413,7 @@ extension DraughtsDeepSearch {
         var engine = DraughtsBitbaseSearch<Board>(
             config: config,
             deadline: deadline,
-            historyHashes: options.historyHashes,
+            repeatedHistory: DraughtsDeepSearch.repeatedHistorySet(options.historyHashes),
             bitbase: bitbase,
             incrementalNNUE: variantNNUE.map { DraughtsIncrementalNNUE(variant: $0, maxPly: DraughtsBitbaseSearch<Board>.maxPly) }
         )
