@@ -428,6 +428,12 @@ package enum MACaQNativeLoader {
         from directory: URL, tokenizerLoader: any TokenizerLoader, pleOnDisk: Bool = false
     ) async throws -> ModelContainer? {
         guard let manifest = try manifest(in: directory) else { return nil }
+        if NemotronDecisionConfig.isBundle(at: directory) {
+            throw BasaltError.modelConfigurationInvalid(
+                path: directory.path,
+                reason: "Nemotron Decision bundle cannot be loaded as a chat LLM; use 'basalt decide' or 'basalt serve --decision-model'"
+            )
+        }
         let rawConfig = try Data(contentsOf: directory.appending(component: "config.json"))
         guard let json = try JSONSerialization.jsonObject(with: rawConfig) as? [String: Any],
               let modelType = (json["model_type"] as? String)

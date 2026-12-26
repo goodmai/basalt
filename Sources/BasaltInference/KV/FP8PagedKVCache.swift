@@ -12,6 +12,14 @@ extension FP8KVFormat {
 extension FP8PagedKVMetaKernels {
     package static func quantizeToFP8(_ tensor: MLXArray, format: FP8KVFormat) -> (codes: MLXArray, scales: MLXArray) {
         precondition(tensor.ndim == 4, "quantizeToFP8 expects [B, H_kv, L, D]")
+        if let fused = FP8PagedKVQuantKernel.quantize(tensor, format: format) {
+            return fused
+        }
+        return quantizeToFP8Reference(tensor, format: format)
+    }
+
+    package static func quantizeToFP8Reference(_ tensor: MLXArray, format: FP8KVFormat) -> (codes: MLXArray, scales: MLXArray) {
+        precondition(tensor.ndim == 4, "quantizeToFP8 expects [B, H_kv, L, D]")
         let x = contiguous(tensor.transposed(0, 2, 1, 3).asType(.float32))
         let (batch, seqLen, kvHeads, headDim) = (x.dim(0), x.dim(1), x.dim(2), x.dim(3))
         if batch == 0 || seqLen == 0 || kvHeads == 0 || headDim == 0 {
@@ -389,18 +397,17 @@ extension FP8PagedKVCache {
             }
             let phys = Int(sequenceBlockIDs[b][logical])
             let take = min(blockSize - slot, incomingLen - pos)
-            if let kp = kPool, let vp = vPool, let ksp = kScalePool, let vsp = vScalePool {
-                let (tk, tv, tks, tvs) = sharesPool ? (kp + 0, vp + 0, ksp + 0, vsp + 0) : (kp, vp, ksp, vsp)
+            if sharesPool {
+                kPool = kPool.map { $0 + 0 }
+                vPool = vPool.map { $0 + 0 }
+                kScalePool = kScalePool.map { $0 + 0 }
+                vScalePool = vScalePool.map { $0 + 0 }
                 sharesPool = false
-                tk[phys, slot ..< (slot + take), 0..., 0...] = kQ.codes[b, pos ..< (pos + take), 0..., 0...]
-                tv[phys, slot ..< (slot + take), 0..., 0...] = vQ.codes[b, pos ..< (pos + take), 0..., 0...]
-                tks[phys, slot ..< (slot + take), 0...] = kQ.scales[b, pos ..< (pos + take), 0...]
-                tvs[phys, slot ..< (slot + take), 0...] = vQ.scales[b, pos ..< (pos + take), 0...]
-                kPool = tk
-                vPool = tv
-                kScalePool = tks
-                vScalePool = tvs
             }
+            kPool?[phys, slot ..< (slot + take), 0..., 0...] = kQ.codes[b, pos ..< (pos + take), 0..., 0...]
+            vPool?[phys, slot ..< (slot + take), 0..., 0...] = vQ.codes[b, pos ..< (pos + take), 0..., 0...]
+            kScalePool?[phys, slot ..< (slot + take), 0...] = kQ.scales[b, pos ..< (pos + take), 0...]
+            vScalePool?[phys, slot ..< (slot + take), 0...] = vQ.scales[b, pos ..< (pos + take), 0...]
             pos += take
         }
         seqLens[b] += incomingLen
