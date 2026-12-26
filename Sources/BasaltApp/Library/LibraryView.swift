@@ -205,7 +205,7 @@ struct ModelRow: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            FitBadge(fit: fit)
+            FitBadge(fit: fit, attempted: store.state.fitAttempted.contains(model.id))
             Button("Convert…", systemImage: "arrow.triangle.2.circlepath") {
                 store.send(.openConvert(model))
             }
@@ -311,16 +311,26 @@ struct DownloadRow: View {
 
 struct FitBadge: View {
     let fit: ModelFit?
+    var attempted: Bool = true
 
     var body: some View {
         if let fit {
-            Text(fit.fits ? "fits" : "does not fit")
+            let label: LocalizedStringKey = fit.canStreamExperts ? "Expert streaming" : (fit.fits ? "fits" : "does not fit")
+            let tint: Color = fit.canStreamExperts ? .blue : (fit.fits ? .green : .red)
+            Text(label)
                 .font(.caption.weight(.medium))
                 .padding(.horizontal, 8)
                 .padding(.vertical, 2)
-                .background((fit.fits ? Color.green : Color.red).opacity(0.18), in: .capsule)
-                .accessibilityLabel(fit.fits ? Text("Fits on this Mac") : Text("Does not fit on this Mac"))
+                .background(tint.opacity(0.18), in: .capsule)
+                .accessibilityLabel(fit.canStreamExperts ? Text("Expert streaming") : (fit.fits ? Text("Fits on this Mac") : Text("Does not fit on this Mac")))
                 .help(fit.warning ?? "\(ByteCountFormatter.string(fromByteCount: fit.requiredBytes, countStyle: .memory)) needed, \(ByteCountFormatter.string(fromByteCount: fit.availableBytes, countStyle: .memory)) available")
+        } else if !attempted {
+            Text("Fit unavailable")
+                .font(.caption.weight(.medium))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2)
+                .background(Color.secondary.opacity(0.18), in: .capsule)
+                .foregroundStyle(.secondary)
         } else {
             ProgressView().controlSize(.small).accessibilityLabel("Checking whether it fits")
         }

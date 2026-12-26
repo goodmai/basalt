@@ -141,6 +141,7 @@ public struct JSONNestingLimitMiddleware<Context: RequestContext>: RouterMiddlew
     private static var exactBodyLimitGroups: [(Set<String>, Int)] {
         [
             (Set(["/admin/api/simple/selection"]), SimpleSelectionController.bodyLimit),
+            (Set(["/admin/api/pro/audit/runs"]), AuditRecords.maxBytes),
             (mediaBodyPaths, Self.bodyLimit),
             (smallControlPaths, ModelsHubController.bodyLimit),
             (containerTransferPaths, ContainersController.bodyLimit),
@@ -161,13 +162,24 @@ public struct JSONNestingLimitMiddleware<Context: RequestContext>: RouterMiddlew
         ] + xrayWave14Paths
     }
 
+    private static var prefixBodyLimitRules: [(String, Int)] {
+        [
+            ("/admin/api/labs/campaigns/", LabsCampaignsController.bodyLimit),
+            ("/admin/api/pro/surgery/", ProObservabilityController.bodyLimit),
+            ("/admin/api/pro/audit/", ProObservabilityController.bodyLimit),
+            ("/admin/api/compose/blocks/", WebAdminController.bodyLimit),
+            ("/admin/api/studio/", WebAdminController.bodyLimit),
+            ("/admin/api/", WebAdminController.bodyLimit),
+            ("/api/v1/datasets/", DatasetsCatalogController.maxBodyBytes),
+            ("/v1/images/", ImagesController.bodyLimit),
+            ("/v1/videos/", VideoGenerationController.bodyLimit),
+            ("/v1/mcp/approvals", ModelsHubController.bodyLimit),
+        ]
+    }
+
     private static func prefixBodyLimit(for normalized: String) -> Int? {
-        if normalized.hasPrefix("/admin/api/compose/blocks/") { return WebAdminController.bodyLimit }
-        if normalized.hasPrefix("/admin/api/studio/") { return WebAdminController.bodyLimit }
-        if normalized.hasPrefix("/v1/images/") { return ImagesController.bodyLimit }
-        if normalized.hasPrefix("/v1/videos/") { return VideoGenerationController.bodyLimit }
+        if let match = prefixBodyLimitRules.first(where: { normalized.hasPrefix($0.0) }) { return match.1 }
         if isPipelinePath(normalized) { return PipelineController.bodyLimit }
-        if normalized.hasPrefix("/v1/mcp/approvals") { return ModelsHubController.bodyLimit }
         if isRubricPath(normalized) { return ModelsRubricController.bodyLimit }
         return nil
     }

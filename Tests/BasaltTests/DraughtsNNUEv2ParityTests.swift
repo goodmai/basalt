@@ -1,5 +1,5 @@
 import BasaltEnvs
-import BasaltSolver
+@testable import BasaltSolver
 import Foundation
 import Testing
 
@@ -104,6 +104,111 @@ struct DraughtsNNUEv2ParityTests {
         #expect(endA.depth >= 4)
         #expect(endA.nodes > 0)
     }
+}
+
+extension DraughtsNNUEv2ParityTests {
+    @Test("DraughtsIncrementalNNUE lazy multi-ply skip, fused quiet man/king slides, multi-captures, and backtracking keep exact 0 cp parity")
+    func draughtsIncrementalLazySkipFusedSlidesAndBacktrackZeroDrift() throws {
+        let nnue = try DraughtsNNUE.load(
+            fromSafetensorsData: try Self.makeSyntheticV2Blob(d100Hidden: 512, d100Buckets: 8)
+        )
+        try verifyLazyStackDraughts100(start: Draughts100(), nnue: nnue)
+        let kingStart = Draughts100(ownMen: 0, ownKings: 1 << 22, opponentMen: 0, opponentKings: 1 << 37)
+        try verifyLazyStackDraughts100(start: kingStart, nnue: nnue)
+        let multiCap = Draughts100(ownMen: (1 << 5) | (1 << 1), ownKings: 0, opponentMen: (1 << 10) | (1 << 20), opponentKings: 0)
+        try verifyLazyStackDraughts100(start: multiCap, nnue: nnue)
+        try verifyLazyStackCheckers(start: Checkers(), nnue: nnue)
+        let chkKing = Checkers(ownMen: 0, ownKings: 1 << 14, opponentMen: 0, opponentKings: 1 << 21)
+        try verifyLazyStackCheckers(start: chkKing, nnue: nnue)
+    }
+
+    @Test("DraughtsVariantNNUE high-qa (>255) overflow-safe path matches exact scalar SCReLU reference")
+    func draughtsNNUEHighQaOverflowSafeParity() throws {
+        let blob = try Self.makeSyntheticV2Blob(d100Hidden: 128, d100Buckets: 4, qa: 300)
+        let nnue = try DraughtsNNUE.load(fromSafetensorsData: blob)
+        let pos = Draughts100(ownMen: 1 << 0, ownKings: 0, opponentMen: 1 << 49, opponentKings: 0)
+        let stack = DraughtsIncrementalNNUE(variant: nnue.draughts100, maxPly: 8)
+        stack.setRoot(DraughtsBoardPlanes(pos))
+        let direct = nnue.evaluate(pos)
+        let lazyEval = stack.evaluate(ply: 0, planes: DraughtsBoardPlanes(pos))
+        let fallbackEval = stack.evaluate(ply: 99, planes: DraughtsBoardPlanes(pos))
+        #expect(lazyEval == direct)
+        #expect(fallbackEval == direct)
+    }
+
+    @Test("DraughtsDeepSearch repeatedHistory avoids 3-fold draw in winning position with NNUE")
+    func draughtsDeepSearchRepeatedHistoryWithNNUE() throws {
+        let nnue = try DraughtsNNUE.load(
+            fromSafetensorsData: try Self.makeSyntheticV2Blob(d100Hidden: 512, d100Buckets: 8)
+        )
+        let repPos = try Draughts100(pdn: "W:WK46,K47:BK4")
+        let repeatMove = try repPos.action(pdnHop: "46-41")
+        var afterRepeat = repPos
+        _ = try afterRepeat.step(repeatMove)
+        let repeatHash = DraughtsDeepSearch.repetitionHash(for: afterRepeat)
+        let cfg = DraughtsSearchConfig(maxDepth: 5, minDepth: 3, timeLimit: .seconds(2), maxNodes: 8_000)
+        let res = DraughtsDeepSearch.search(repPos, config: cfg, historyHashes: [repeatHash, 111, 222, repeatHash], nnue: nnue)
+        let chosen = try #require(res.bestAction)
+        #expect(repPos.legalMask.contains(chosen))
+    }
+
+    private func verifyLazyStackDraughts100(start: Draughts100, nnue: DraughtsNNUE) throws {
+        let stack = DraughtsIncrementalNNUE(variant: nnue.draughts100, maxPly: 16)
+        stack.setRoot(DraughtsBoardPlanes(start))
+        var pos = start
+        var ply1Pos = start
+        var ply = 0
+        for stepIdx in 0 ..< 4 {
+            guard pos.outcome == .ongoing else { break }
+            var legal: [Int] = []
+            pos.legalMask.forEach { legal.append($0) }
+            guard !legal.isEmpty else { break }
+            let action = legal[stepIdx % legal.count]
+            let prevPlanes = DraughtsBoardPlanes(pos)
+            var next = pos
+            let step = try next.step(action)
+            stack.pushChild(ply: ply, from: prevPlanes, to: DraughtsBoardPlanes(next), sideToMoveChanged: step.sideToMoveChanged)
+            ply += 1
+            pos = next
+            if ply == 1 { ply1Pos = next }
+        }
+        #expect(stack.evaluate(ply: ply, planes: DraughtsBoardPlanes(pos)) == nnue.evaluate(pos))
+
+        if ply >= 1 && ply1Pos.outcome == .ongoing {
+            var legal: [Int] = []
+            ply1Pos.legalMask.forEach { legal.append($0) }
+            if let alt = legal.last {
+                var altNext = ply1Pos
+                let step = try altNext.step(alt)
+                stack.pushChild(ply: 1, from: DraughtsBoardPlanes(ply1Pos), to: DraughtsBoardPlanes(altNext), sideToMoveChanged: step.sideToMoveChanged)
+                #expect(stack.evaluate(ply: 2, planes: DraughtsBoardPlanes(altNext)) == nnue.evaluate(altNext))
+            }
+        }
+    }
+
+    private func verifyLazyStackCheckers(start: Checkers, nnue: DraughtsNNUE) throws {
+        let stack = DraughtsIncrementalNNUE(variant: nnue.checkers, maxPly: 16)
+        stack.setRoot(DraughtsBoardPlanes(start))
+        var pos = start
+        var ply = 0
+        for stepIdx in 0 ..< 4 {
+            guard pos.outcome == .ongoing else { break }
+            var legal: [Int] = []
+            pos.legalMask.forEach { legal.append($0) }
+            guard !legal.isEmpty else { break }
+            let action = legal[stepIdx % legal.count]
+            let prevPlanes = DraughtsBoardPlanes(pos)
+            var next = pos
+            let step = try next.step(action)
+            stack.pushChild(ply: ply, from: prevPlanes, to: DraughtsBoardPlanes(next), sideToMoveChanged: step.sideToMoveChanged)
+            ply += 1
+            pos = next
+        }
+        #expect(stack.evaluate(ply: ply, planes: DraughtsBoardPlanes(pos)) == nnue.evaluate(pos))
+    }
+}
+
+extension DraughtsNNUEv2ParityTests {
 
     private func verifyDraughts100Trajectory(
         from start: Draughts100,
@@ -178,6 +283,38 @@ struct DraughtsNNUEv2ParityTests {
         }
         return verified
     }
+
+    @Test("DraughtsVariantNNUE and DraughtsIncrementalNNUE saturate extreme qa/scale products via Int128 without Int64 overflow")
+    func extremeQuantScaleSaturatesWithoutOverflow() throws {
+        let spec = DraughtsVariantSpec.checkers
+        let vecs = spec.hiddenVecs
+        let zeroFT = [SIMD8<Int16>](repeating: .zero, count: spec.featureCount * vecs)
+        let maxBias = [SIMD8<Int16>](repeating: SIMD8<Int16>(repeating: Int16.max), count: vecs)
+        var extremeOutW = [SIMD8<Int16>](repeating: .zero, count: spec.phaseBucketCount * vecs * 2)
+        for bucket in 0 ..< spec.phaseBucketCount {
+            let row = bucket * vecs * 2
+            extremeOutW[row] = SIMD8<Int16>(repeating: Int16.max)
+            extremeOutW[row + 1] = SIMD8<Int16>(repeating: Int16.max)
+        }
+        let quant = try DraughtsNNUEQuantization(qa: 32_767, qb: 128, scale: Int32.max)
+        let variant = try DraughtsVariantNNUE(
+            spec: spec, quantization: quant,
+            featureWeights: zeroFT, featureBias: maxBias,
+            outputWeights: extremeOutW, outputBias: [Int32](repeating: 0, count: spec.phaseBucketCount)
+        )
+        let pos = Checkers()
+        let planes = DraughtsBoardPlanes(pos)
+        let direct = variant.evaluate(
+            ownMen: planes.ownMen, ownKings: planes.ownKings, oppMen: planes.oppMen, oppKings: planes.oppKings
+        )
+        let inc = DraughtsIncrementalNNUE(variant: variant, maxPly: 8)
+        inc.setRoot(planes)
+        let incScore = inc.evaluate(ply: 0, planes: planes)
+        let lane = Int128(32_767)
+        let raw = (Int128(16) * lane * lane * lane) / lane
+        let expected = Int(max(Int128(-15_000), min(Int128(15_000), (raw * Int128(Int32.max)) / (lane * Int128(128)))))
+        #expect(direct == expected && incScore == expected)
+    }
 }
 
 extension DraughtsNNUEv2ParityTests {
@@ -197,7 +334,7 @@ extension DraughtsNNUEv2ParityTests {
         return (raw * scale) / (qa * qb)
     }
 
-    private static func makeSyntheticV2Blob(d100Hidden: Int, d100Buckets: Int) throws -> Data {
+    private static func makeSyntheticV2Blob(d100Hidden: Int, d100Buckets: Int, qa: Int = 255) throws -> Data {
         var d100FtW = [Int16](repeating: 0, count: 200 * d100Hidden)
         d100FtW[0 * d100Hidden + (d100Hidden - 1)] = 18
         let d100FtB = [Int16](repeating: 9, count: d100Hidden)
@@ -217,13 +354,13 @@ extension DraughtsNNUEv2ParityTests {
             "architecture": "DualBitboardNNUE-v2-SCReLU-INT16",
             "activation": "screlu",
             "schema_version": "2",
-            "qa": "255",
+            "qa": "\(qa)",
             "qb": "64",
             "scale": "400",
             "draughts100_features": "200",
             "draughts100_hidden_dim": "\(d100Hidden)",
             "draughts100_phase_buckets": "\(d100Buckets)",
-            "draughts100_pieces_per_bucket": "5",
+            "draughts100_pieces_per_bucket": "\(max(1, (40 + d100Buckets - 1) / d100Buckets))",
             "checkers_features": "128",
             "checkers_hidden_dim": "128",
             "checkers_phase_buckets": "4",

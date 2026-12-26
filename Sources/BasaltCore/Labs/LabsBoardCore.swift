@@ -171,6 +171,7 @@ public struct LabsBoardSession: Codable, Equatable, Sendable {
     public var isReplaying: Bool { replayIndex != history.count - 1 }
     public func displayedSnapshot() -> LabsBoardSnapshot { history[max(0, min(history.count - 1, replayIndex))] }
     public func legalMoves() -> [LabsBoardMove] { LabsBoardRules.legalMoves(for: current) }
+    public mutating func moveCursor(to coord: LabsBoardCoord) { if coord.isInside(kind) { cursor = coord } }
 
     public mutating func seekReplay(to index: Int) throws(LabsBoardError) {
         guard index >= 0 && index < history.count else { throw .invalidReplayIndex(index) }

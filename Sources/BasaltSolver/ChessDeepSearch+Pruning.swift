@@ -85,17 +85,34 @@ extension DeepSearchContext {
         }
     }
 
+    static func initialAspirationDelta(
+        base: Int32,
+        depth: Int,
+        prevScore: Int32,
+        prevPrevScore: Int32
+    ) -> Int32 {
+        guard depth >= 5, abs(prevScore) < 25_000, abs(prevPrevScore) < 25_000 else {
+            return base
+        }
+        let oscillation = abs(prevScore - prevPrevScore)
+        guard oscillation > base else { return base }
+        return min(160, oscillation + 15)
+    }
+
     mutating func tryNullMoveAndRFP(
         position: Chess,
         window: SearchWindow,
-        inCheck: Bool,
         isPV: Bool,
+        bitboards: inout ChessBitboardState?,
         table: inout ChessTTAccessor
     ) -> Int32? {
-        guard !isPV, !inCheck, window.depth >= 1, abs(window.beta) < 25_000 else {
+        guard !isPV, !window.inCheck, window.depth >= 1, abs(window.beta) < 25_000 else {
             return nil
         }
-        let staticEval = evaluateLeaf(position, ply: window.ply)
+        if nnueStack != nil && bitboards == nil {
+            bitboards = ChessBitboardState(board: position.board)
+        }
+        let staticEval = evaluateLeaf(position, ply: window.ply, bitboards: bitboards)
         if window.depth <= 4 && staticEval - Int32(window.depth) * 115 >= window.beta {
             return staticEval
         }
@@ -128,24 +145,26 @@ extension DeepSearchContext {
         checkBudget()
         if timedOut || position.isRuleDraw { return 0 }
         let inCheck = position.isChecked
-        let bitboards = ChessBitboardState(board: position.board)
+        let depthLimitReached = window.depth <= 0 || window.ply >= Self.maxPly
+        let cachedBB = nnueStack != nil ? ChessBitboardState(board: position.board) : nil
         var alpha = window.alpha
         var standPat: Int32 = -Self.mateScore
         if !inCheck {
             if isEndgameStalemate(position) { return 0 }
-            standPat = evaluateLeaf(position, ply: window.ply, bitboards: bitboards)
+            standPat = evaluateLeaf(position, ply: window.ply, bitboards: cachedBB)
             if standPat >= window.beta { return window.beta }
             if standPat > alpha { alpha = standPat }
-            if window.depth <= 0 || window.ply >= Self.maxPly { return alpha }
+            if depthLimitReached { return alpha }
         }
         var moves = inCheck ? position.allSearchMoves() : position.tacticalSearchMoves()
         if moves.count == 0 { return inCheck ? -(Self.mateScore - Int32(window.ply)) : alpha }
-        if inCheck && (window.depth <= 0 || window.ply >= Self.maxPly) {
-            return evaluateLeaf(position, ply: window.ply, bitboards: bitboards)
+        let resolvedBitboards = cachedBB ?? ChessBitboardState(board: position.board)
+        if inCheck && depthLimitReached {
+            return evaluateLeaf(position, ply: window.ply, bitboards: resolvedBitboards)
         }
         let narrowed = SearchWindow(depth: window.depth, ply: window.ply, alpha: alpha, beta: window.beta)
         return searchQuiescenceMoves(
-            position: position, moves: &moves, bitboards: bitboards,
+            position: position, moves: &moves, bitboards: resolvedBitboards,
             window: narrowed, standPat: standPat, inCheck: inCheck)
     }
 

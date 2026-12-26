@@ -278,8 +278,15 @@ extension TrainedChessNNUE {
         let threatAcc = accumulateThreats(board: position.board, whiteToMove: position.whiteToMove)
         let halfKASum = scoreHalfKAAccumulators(stm: halfKAAcc.stm, nstm: halfKAAcc.nstm, bucket: phaseBucket)
         let threatsSum = scoreThreatsAccumulators(stm: threatAcc.stm, nstm: threatAcc.nstm, bucket: phaseBucket)
-        let cp = ((halfKASum + threatsSum) * Int64(scale)) / Int64(qa * qb)
-        return Int32(max(-15_000, min(15_000, cp)))
+        return finalizeCentipawns(halfKASum: halfKASum, threatsSum: threatsSum)
+    }
+
+    @inline(__always)
+    func finalizeCentipawns(halfKASum: Int64, threatsSum: Int64) -> Int32 {
+        let denom = Int128(qa) * Int128(qb)
+        let total = Int128(halfKASum) + Int128(threatsSum)
+        let cp = (total * Int128(scale)) / denom
+        return Int32(max(Int128(-15_000), min(Int128(15_000), cp)))
     }
 
     private func accumulateHalfKA(
@@ -324,19 +331,38 @@ extension TrainedChessNNUE {
         nstm: borrowing InlineArray<32, SIMD8<Int16>>,
         bucket: Int
     ) -> Int64 {
-        let zero = SIMD8<Int32>(repeating: 0)
-        let maxVal = SIMD8<Int32>(repeating: qa)
-        var acc = Int64(0)
         let stmRowBase = bucket * 64
         let nstmRowBase = stmRowBase + 32
-        for v in 0 ..< 32 {
-            let s = pointwiseMin(maxVal, pointwiseMax(zero, SIMD8<Int32>(truncatingIfNeeded: stm[v])))
-            let sProd = (s &* s) &* SIMD8<Int32>(truncatingIfNeeded: halfKA.outputWeights[stmRowBase + v])
-            for lane in 0 ..< 8 { acc += Int64(sProd[lane]) }
+        let weights = halfKA.outputWeights
+        let acc: Int64
+        if qa <= 255 {
+            let zero16 = SIMD8<Int16>(repeating: 0)
+            let max16 = SIMD8<Int16>(repeating: Int16(qa))
+            var accLow = SIMD4<Int64>(repeating: 0)
+            var accHigh = SIMD4<Int64>(repeating: 0)
+            for v in 0 ..< 32 {
+                let s32 = SIMD8<Int32>(truncatingIfNeeded: pointwiseMin(max16, pointwiseMax(zero16, stm[v])))
+                let sProd = (s32 &* s32) &* SIMD8<Int32>(truncatingIfNeeded: weights[stmRowBase + v])
+                accLow &+= SIMD4<Int64>(truncatingIfNeeded: sProd.lowHalf)
+                accHigh &+= SIMD4<Int64>(truncatingIfNeeded: sProd.highHalf)
 
-            let n = pointwiseMin(maxVal, pointwiseMax(zero, SIMD8<Int32>(truncatingIfNeeded: nstm[v])))
-            let nProd = (n &* n) &* SIMD8<Int32>(truncatingIfNeeded: halfKA.outputWeights[nstmRowBase + v])
-            for lane in 0 ..< 8 { acc += Int64(nProd[lane]) }
+                let n32 = SIMD8<Int32>(truncatingIfNeeded: pointwiseMin(max16, pointwiseMax(zero16, nstm[v])))
+                let nProd = (n32 &* n32) &* SIMD8<Int32>(truncatingIfNeeded: weights[nstmRowBase + v])
+                accLow &+= SIMD4<Int64>(truncatingIfNeeded: nProd.lowHalf)
+                accHigh &+= SIMD4<Int64>(truncatingIfNeeded: nProd.highHalf)
+            }
+            acc = (accLow &+ accHigh).wrappedSum()
+        } else {
+            let zero = SIMD8<Int32>(repeating: 0)
+            let maxVal = SIMD8<Int32>(repeating: qa)
+            var sum = Int64(0)
+            for v in 0 ..< 32 {
+                let s = SIMD8<Int64>(truncatingIfNeeded: pointwiseMin(maxVal, pointwiseMax(zero, SIMD8<Int32>(truncatingIfNeeded: stm[v]))))
+                sum &+= (s &* s &* SIMD8<Int64>(truncatingIfNeeded: weights[stmRowBase + v])).wrappedSum()
+                let n = SIMD8<Int64>(truncatingIfNeeded: pointwiseMin(maxVal, pointwiseMax(zero, SIMD8<Int32>(truncatingIfNeeded: nstm[v]))))
+                sum &+= (n &* n &* SIMD8<Int64>(truncatingIfNeeded: weights[nstmRowBase + v])).wrappedSum()
+            }
+            acc = sum
         }
         return (acc / Int64(qa)) + Int64(halfKA.outputBias[bucket])
     }
@@ -477,19 +503,38 @@ extension TrainedChessNNUE {
         nstm: borrowing InlineArray<4, SIMD8<Int16>>,
         bucket: Int
     ) -> Int64 {
-        let zero = SIMD8<Int32>(repeating: 0)
-        let maxVal = SIMD8<Int32>(repeating: qa)
-        var acc = Int64(0)
         let stmRowBase = bucket * 8
         let nstmRowBase = stmRowBase + 4
-        for v in 0 ..< 4 {
-            let s = pointwiseMin(maxVal, pointwiseMax(zero, SIMD8<Int32>(truncatingIfNeeded: stm[v])))
-            let sProd = (s &* s) &* SIMD8<Int32>(truncatingIfNeeded: threats.outputWeights[stmRowBase + v])
-            for lane in 0 ..< 8 { acc += Int64(sProd[lane]) }
+        let weights = threats.outputWeights
+        let acc: Int64
+        if qa <= 255 {
+            let zero16 = SIMD8<Int16>(repeating: 0)
+            let max16 = SIMD8<Int16>(repeating: Int16(qa))
+            var accLow = SIMD4<Int64>(repeating: 0)
+            var accHigh = SIMD4<Int64>(repeating: 0)
+            for v in 0 ..< 4 {
+                let s32 = SIMD8<Int32>(truncatingIfNeeded: pointwiseMin(max16, pointwiseMax(zero16, stm[v])))
+                let sProd = (s32 &* s32) &* SIMD8<Int32>(truncatingIfNeeded: weights[stmRowBase + v])
+                accLow &+= SIMD4<Int64>(truncatingIfNeeded: sProd.lowHalf)
+                accHigh &+= SIMD4<Int64>(truncatingIfNeeded: sProd.highHalf)
 
-            let n = pointwiseMin(maxVal, pointwiseMax(zero, SIMD8<Int32>(truncatingIfNeeded: nstm[v])))
-            let nProd = (n &* n) &* SIMD8<Int32>(truncatingIfNeeded: threats.outputWeights[nstmRowBase + v])
-            for lane in 0 ..< 8 { acc += Int64(nProd[lane]) }
+                let n32 = SIMD8<Int32>(truncatingIfNeeded: pointwiseMin(max16, pointwiseMax(zero16, nstm[v])))
+                let nProd = (n32 &* n32) &* SIMD8<Int32>(truncatingIfNeeded: weights[nstmRowBase + v])
+                accLow &+= SIMD4<Int64>(truncatingIfNeeded: nProd.lowHalf)
+                accHigh &+= SIMD4<Int64>(truncatingIfNeeded: nProd.highHalf)
+            }
+            acc = (accLow &+ accHigh).wrappedSum()
+        } else {
+            let zero = SIMD8<Int32>(repeating: 0)
+            let maxVal = SIMD8<Int32>(repeating: qa)
+            var sum = Int64(0)
+            for v in 0 ..< 4 {
+                let s = SIMD8<Int64>(truncatingIfNeeded: pointwiseMin(maxVal, pointwiseMax(zero, SIMD8<Int32>(truncatingIfNeeded: stm[v]))))
+                sum &+= (s &* s &* SIMD8<Int64>(truncatingIfNeeded: weights[stmRowBase + v])).wrappedSum()
+                let n = SIMD8<Int64>(truncatingIfNeeded: pointwiseMin(maxVal, pointwiseMax(zero, SIMD8<Int32>(truncatingIfNeeded: nstm[v]))))
+                sum &+= (n &* n &* SIMD8<Int64>(truncatingIfNeeded: weights[nstmRowBase + v])).wrappedSum()
+            }
+            acc = sum
         }
         return (acc / Int64(qa)) + Int64(threats.outputBias[bucket])
     }

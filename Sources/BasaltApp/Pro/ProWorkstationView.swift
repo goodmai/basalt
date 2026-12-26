@@ -112,6 +112,7 @@ public struct ProWorkstationView: View {
         case .observability:
             SessionEndpointLoader(model: model) { endpoint in
                 ProObservabilityPanelHost(endpoint: endpoint)
+                    .id(endpoint)
             }
         case .rawCompose:
             if let model, model.studioStores.proWorkstation === store {

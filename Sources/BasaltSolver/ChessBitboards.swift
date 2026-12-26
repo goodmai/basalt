@@ -52,48 +52,57 @@ public enum ChessBitboardTables {
         return table
     }()
 
-    private static let diagRays: [InlineArray<64, UInt64>] = buildRays([(1, 1), (-1, 1), (1, -1), (-1, -1)])
-    private static let orthoRays: [InlineArray<64, UInt64>] = buildRays([(1, 0), (-1, 0), (0, 1), (0, -1)])
+    private static let rayNE: InlineArray<64, UInt64> = buildRay(df: 1, dr: 1)
+    private static let rayNW: InlineArray<64, UInt64> = buildRay(df: -1, dr: 1)
+    private static let raySE: InlineArray<64, UInt64> = buildRay(df: 1, dr: -1)
+    private static let raySW: InlineArray<64, UInt64> = buildRay(df: -1, dr: -1)
+    private static let rayE: InlineArray<64, UInt64> = buildRay(df: 1, dr: 0)
+    private static let rayW: InlineArray<64, UInt64> = buildRay(df: -1, dr: 0)
+    private static let rayN: InlineArray<64, UInt64> = buildRay(df: 0, dr: 1)
+    private static let rayS: InlineArray<64, UInt64> = buildRay(df: 0, dr: -1)
 
-    private static func buildRays(_ dirs: [(df: Int, dr: Int)]) -> [InlineArray<64, UInt64>] {
-        dirs.map { dir in
-            var table = InlineArray<64, UInt64>(repeating: 0)
-            for sq in 0 ..< 64 {
-                var mask: UInt64 = 0
-                var f = (sq & 7) + dir.df
-                var r = (sq >> 3) + dir.dr
-                while (0 ..< 8).contains(f) && (0 ..< 8).contains(r) {
-                    mask |= UInt64(1) << (r * 8 + f)
-                    f += dir.df
-                    r += dir.dr
-                }
-                table[sq] = mask
+    private static func buildRay(df: Int, dr: Int) -> InlineArray<64, UInt64> {
+        var table = InlineArray<64, UInt64>(repeating: 0)
+        for sq in 0 ..< 64 {
+            var mask: UInt64 = 0
+            var f = (sq & 7) + df
+            var r = (sq >> 3) + dr
+            while (0 ..< 8).contains(f) && (0 ..< 8).contains(r) {
+                mask |= UInt64(1) << (r * 8 + f)
+                f += df
+                r += dr
             }
-            return table
+            table[sq] = mask
         }
+        return table
     }
 
+    @inline(__always)
     public static func bishopAttacks(square: Int, occupancy: UInt64) -> UInt64 {
-        positiveRay(diagRays[0][square], occ: occupancy)
-            | positiveRay(diagRays[1][square], occ: occupancy)
-            | negativeRay(diagRays[2][square], occ: occupancy)
-            | negativeRay(diagRays[3][square], occ: occupancy)
+        positiveRay(rayNE[square], occ: occupancy)
+            | positiveRay(rayNW[square], occ: occupancy)
+            | negativeRay(raySE[square], occ: occupancy)
+            | negativeRay(raySW[square], occ: occupancy)
     }
 
+    @inline(__always)
     public static func rookAttacks(square: Int, occupancy: UInt64) -> UInt64 {
-        positiveRay(orthoRays[0][square], occ: occupancy)
-            | negativeRay(orthoRays[1][square], occ: occupancy)
-            | positiveRay(orthoRays[2][square], occ: occupancy)
-            | negativeRay(orthoRays[3][square], occ: occupancy)
+        positiveRay(rayE[square], occ: occupancy)
+            | negativeRay(rayW[square], occ: occupancy)
+            | positiveRay(rayN[square], occ: occupancy)
+            | negativeRay(rayS[square], occ: occupancy)
     }
 
+    @inline(__always)
     private static func positiveRay(_ ray: UInt64, occ: UInt64) -> UInt64 {
         let blockers = ray & occ
         guard blockers != 0 else { return ray }
         let first = blockers.trailingZeroBitCount
-        return ray ^ (ray & ~((UInt64(1) << first) &- 1) & ~(UInt64(1) << first))
+        let bit = UInt64(1) << first
+        return ray & (bit | (bit &- 1))
     }
 
+    @inline(__always)
     private static func negativeRay(_ ray: UInt64, occ: UInt64) -> UInt64 {
         let blockers = ray & occ
         guard blockers != 0 else { return ray }

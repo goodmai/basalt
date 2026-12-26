@@ -368,31 +368,7 @@ public struct DraughtsVariantNNUE: Sendable, Equatable {
     }
 
     public func evaluate(accumulator: borrowing DraughtsNNUEAccumulator, totalPieces: Int) -> Int {
-        guard totalPieces > 0 else { return 0 }
-        let bucket = phaseBucket(totalPieces: totalPieces)
-        let zero = SIMD8<Int32>(repeating: 0)
-        let maxVal = SIMD8<Int32>(repeating: qa)
-        var sum = Int64(0)
-        let stmRowBase = bucket * (spec.hiddenVecs * 2)
-        let nstmRowBase = stmRowBase + spec.hiddenVecs
-        for v in 0 ..< spec.hiddenVecs {
-            let s = pointwiseMin(maxVal, pointwiseMax(zero, SIMD8<Int32>(truncatingIfNeeded: accumulator.stm[v])))
-            let sw = outputWeights[stmRowBase + v]
-            for lane in 0 ..< 8 {
-                let sv = Int64(s[lane])
-                sum += sv * sv * Int64(sw[lane])
-            }
-
-            let n = pointwiseMin(maxVal, pointwiseMax(zero, SIMD8<Int32>(truncatingIfNeeded: accumulator.nstm[v])))
-            let nw = outputWeights[nstmRowBase + v]
-            for lane in 0 ..< 8 {
-                let nv = Int64(n[lane])
-                sum += nv * nv * Int64(nw[lane])
-            }
-        }
-        let rawOut = (sum / Int64(qa)) + Int64(outputBias[bucket])
-        let cp = (rawOut * Int64(scale)) / (Int64(qa) * Int64(qb))
-        return Int(max(-15_000, min(15_000, cp)))
+        scoreAccumulatorsVectorized(stm: accumulator.stm, nstm: accumulator.nstm, totalPieces: totalPieces)
     }
 
     public func evaluate(

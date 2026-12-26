@@ -1,3 +1,4 @@
+import AppKit
 import BasaltAppCore
 import BasaltCore
 import SwiftUI
@@ -155,6 +156,11 @@ public struct ProObservabilityPanelHost: View {
 
     public var body: some View {
         ProObservabilityPanelView(viewModel: viewModel)
+            .task {
+                if viewModel.state.snapshot == nil && !viewModel.state.isBusy {
+                    await viewModel.refreshSnapshot()
+                }
+            }
     }
 }
 
@@ -313,10 +319,19 @@ public struct ProObservabilityPanelView: View {
     @ViewBuilder
     private var cliMirrorSection: some View {
         if let mirror = viewModel.state.snapshot?.redactedCLIMirror, !mirror.isEmpty {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(LocalizedStringKey("pro.observability.cli_mirror.title"))
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(LocalizedStringKey("pro.observability.cli_mirror.title"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Copy", systemImage: "doc.on.doc") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(mirror, forType: .string)
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(WorkspaceActionStyle())
+                }
                 Text(verbatim: mirror)
                     .font(.caption.monospaced())
                     .textSelection(.enabled)
@@ -330,6 +345,7 @@ public struct ProObservabilityPanelView: View {
 
 private struct ProObservabilitySurgerySectionView: View {
     let viewModel: ProObservabilityViewModel
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         let validation = SurgeryOverlayLedger.validate(viewModel.state.draft)
@@ -338,9 +354,9 @@ private struct ProObservabilitySurgerySectionView: View {
                 .font(.headline)
             draftFields
             if let validation {
-                Text(LocalizedStringKey(validation.errorKey))
+                Label(LocalizedStringKey(validation.errorKey), systemImage: "exclamationmark.triangle")
                     .font(.caption)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(WorkspaceActionStyle.warning(colorScheme))
             }
             actionRow(validation: validation)
             if let plan = viewModel.state.activePlan {

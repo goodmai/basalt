@@ -42,7 +42,6 @@ package final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
     }
 
     package func forward(_ x: MLXArray, layerIdx: Int, probe: (any ForwardProbe)?) -> MLXArray {
-        if !training, probe == nil, let mega = Qwen4MegaMoEKernel.forward(x: x, block: self) { return mega }
         let rawLogits = gate(x)
         let (logits, masked) = probe.map { Qwen4ForwardProbe.maskRouterLogits(rawLogits, layerIdx: layerIdx, probe: $0) } ?? (rawLogits, false)
         let (indices, weights): (MLXArray, MLXArray)

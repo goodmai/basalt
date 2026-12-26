@@ -2,11 +2,11 @@ import BasaltEnvs
 import Foundation
 
 public struct HalfKAAccumSlot: Sendable {
-    var whiteAcc = InlineArray<32, SIMD8<Int16>>(repeating: .zero)
-    var blackAcc = InlineArray<32, SIMD8<Int16>>(repeating: .zero)
     var whiteKing: Int = 0
     var blackKing: Int = 0
     var pieceCount: Int = 0
+    var whiteAccSlot: Int = 0
+    var blackAccSlot: Int = 0
     var whiteValid: Bool = false
     var blackValid: Bool = false
     var whiteNeedsRefresh: Bool = false
@@ -18,14 +18,20 @@ public struct HalfKAAccumSlot: Sendable {
 
 public struct HalfKAAccumStack: Sendable {
     private var slots: [HalfKAAccumSlot]
+    private var whiteAccs: [SIMD8<Int16>]
+    private var blackAccs: [SIMD8<Int16>]
 
     public init(maxPly: Int = 72) {
-        self.slots = [HalfKAAccumSlot](repeating: HalfKAAccumSlot(), count: max(8, maxPly))
+        let count = max(8, maxPly)
+        self.slots = [HalfKAAccumSlot](repeating: HalfKAAccumSlot(), count: count)
+        self.whiteAccs = [SIMD8<Int16>](repeating: .zero, count: count * 32)
+        self.blackAccs = [SIMD8<Int16>](repeating: .zero, count: count * 32)
     }
 
     public mutating func reset(rootPosition: Chess, nnue: TrainedChessNNUE) {
-        var slot = HalfKAAccumSlot()
         let isWhite = rootPosition.whiteToMove
+        var whiteKing = 0
+        var blackKing = 0
         var pieceCount = 0
         for sq in 0 ..< 64 {
             let pc = rootPosition.board[sq]
@@ -33,61 +39,87 @@ public struct HalfKAAccumStack: Sendable {
             pieceCount += 1
             let absSq = isWhite ? sq : (sq ^ 56)
             if pc == ChessPiece.king {
-                if isWhite { slot.whiteKing = absSq } else { slot.blackKing = absSq }
+                if isWhite { whiteKing = absSq } else { blackKing = absSq }
             } else if pc == ChessPiece.king + ChessPiece.opponent {
-                if isWhite { slot.blackKing = absSq } else { slot.whiteKing = absSq }
+                if isWhite { blackKing = absSq } else { whiteKing = absSq }
             }
         }
-        slot.pieceCount = pieceCount
-        nnue.rebuildPerspective(
+        slots[0] = HalfKAAccumSlot(
+            whiteKing: whiteKing,
+            blackKing: blackKing,
+            pieceCount: pieceCount,
+            whiteAccSlot: 0,
+            blackAccSlot: 0,
+            whiteValid: true,
+            blackValid: true,
+            whiteNeedsRefresh: false,
+            blackNeedsRefresh: false,
+            parentIndex: -1,
+            pendingDelta: ChessFastDelta(),
+            hasPendingDelta: false
+        )
+        nnue.rebuildPerspectiveSlice(
             board: rootPosition.board, isWhiteToMove: isWhite,
-            kingSquare: slot.whiteKing, whitePerspective: true, into: &slot.whiteAcc)
-        nnue.rebuildPerspective(
+            kingSquare: whiteKing, whitePerspective: true, into: &whiteAccs, dstBase: 0)
+        nnue.rebuildPerspectiveSlice(
             board: rootPosition.board, isWhiteToMove: isWhite,
-            kingSquare: slot.blackKing, whitePerspective: false, into: &slot.blackAcc)
-        slot.whiteValid = true
-        slot.blackValid = true
-        slots[0] = slot
+            kingSquare: blackKing, whitePerspective: false, into: &blackAccs, dstBase: 0)
     }
 
     public mutating func pushChild(ply: Int, delta: ChessFastDelta) {
         guard ply > 0, ply < slots.count else { return }
-        let parent = slots[ply - 1]
-        var child = HalfKAAccumSlot()
-        child.whiteKing = parent.whiteKing
-        child.blackKing = parent.blackKing
-        child.pieceCount = parent.pieceCount - delta.removalCount + delta.additionCount
-        child.parentIndex = ply - 1
-        child.pendingDelta = delta
-        child.hasPendingDelta = true
+        let parentWhiteKing = slots[ply - 1].whiteKing
+        let parentBlackKing = slots[ply - 1].blackKing
+        let parentCount = slots[ply - 1].pieceCount
+        var whiteKing = parentWhiteKing
+        var blackKing = parentBlackKing
+        var whiteRefresh = false
+        var blackRefresh = false
         for i in 0 ..< delta.removalCount {
             let rem = delta.removals[i]
-            if rem.piece == ChessPiece.king { child.whiteNeedsRefresh = true }
-            if rem.piece == ChessPiece.king + ChessPiece.opponent { child.blackNeedsRefresh = true }
+            if rem.piece == ChessPiece.king { whiteRefresh = true }
+            if rem.piece == ChessPiece.king + ChessPiece.opponent { blackRefresh = true }
         }
         for i in 0 ..< delta.additionCount {
             let add = delta.additions[i]
             if add.piece == ChessPiece.king {
-                child.whiteKing = add.square
-                child.whiteNeedsRefresh = true
+                whiteKing = add.square
+                whiteRefresh = true
             } else if add.piece == ChessPiece.king + ChessPiece.opponent {
-                child.blackKing = add.square
-                child.blackNeedsRefresh = true
+                blackKing = add.square
+                blackRefresh = true
             }
         }
-        slots[ply] = child
+        slots[ply].whiteKing = whiteKing
+        slots[ply].blackKing = blackKing
+        slots[ply].pieceCount = parentCount - delta.removalCount + delta.additionCount
+        slots[ply].whiteAccSlot = ply
+        slots[ply].blackAccSlot = ply
+        slots[ply].whiteValid = false
+        slots[ply].blackValid = false
+        slots[ply].whiteNeedsRefresh = whiteRefresh
+        slots[ply].blackNeedsRefresh = blackRefresh
+        slots[ply].parentIndex = ply - 1
+        slots[ply].pendingDelta = delta
+        slots[ply].hasPendingDelta = true
     }
 
     public mutating func pushNullMove(ply: Int) {
         guard ply > 0, ply < slots.count else { return }
-        let parent = slots[ply - 1]
-        var child = HalfKAAccumSlot()
-        child.whiteKing = parent.whiteKing
-        child.blackKing = parent.blackKing
-        child.pieceCount = parent.pieceCount
-        child.parentIndex = ply - 1
-        child.hasPendingDelta = false
-        slots[ply] = child
+        let whiteKing = slots[ply - 1].whiteKing
+        let blackKing = slots[ply - 1].blackKing
+        let pieceCount = slots[ply - 1].pieceCount
+        slots[ply].whiteKing = whiteKing
+        slots[ply].blackKing = blackKing
+        slots[ply].pieceCount = pieceCount
+        slots[ply].whiteAccSlot = ply
+        slots[ply].blackAccSlot = ply
+        slots[ply].whiteValid = false
+        slots[ply].blackValid = false
+        slots[ply].whiteNeedsRefresh = false
+        slots[ply].blackNeedsRefresh = false
+        slots[ply].parentIndex = ply - 1
+        slots[ply].hasPendingDelta = false
     }
 
     public mutating func evaluateCentipawns(
@@ -102,20 +134,18 @@ public struct HalfKAAccumStack: Sendable {
         ensureValid(ply: ply, whitePerspective: true, position: position, nnue: nnue)
         ensureValid(ply: ply, whitePerspective: false, position: position, nnue: nnue)
         let bucket = PhaseBucket.index(pieceCount: max(1, slots[ply].pieceCount))
-        let halfKASum: Int64
-        if position.whiteToMove {
-            halfKASum = nnue.scoreHalfKA(stm: slots[ply].whiteAcc, nstm: slots[ply].blackAcc, bucket: bucket)
-        } else {
-            halfKASum = nnue.scoreHalfKA(stm: slots[ply].blackAcc, nstm: slots[ply].whiteAcc, bucket: bucket)
-        }
+        let wBase = slots[ply].whiteAccSlot * 32
+        let bBase = slots[ply].blackAccSlot * 32
+        let halfKASum = position.whiteToMove
+            ? nnue.scoreHalfKASlice(stmAccs: whiteAccs, stmBase: wBase, nstmAccs: blackAccs, nstmBase: bBase, bucket: bucket)
+            : nnue.scoreHalfKASlice(stmAccs: blackAccs, stmBase: bBase, nstmAccs: whiteAccs, nstmBase: wBase, bucket: bucket)
         let threatsSum = nnue.evaluateBitboardThreats(
             board: position.board,
             whiteToMove: position.whiteToMove,
             bitboards: bitboards,
             bucket: bucket
         )
-        let cp = ((halfKASum + threatsSum) * Int64(nnue.scale)) / Int64(nnue.qa * nnue.qb)
-        return Int32(max(-15_000, min(15_000, cp)))
+        return nnue.finalizeCentipawns(halfKASum: halfKASum, threatsSum: threatsSum)
     }
 }
 
@@ -130,8 +160,7 @@ extension HalfKAAccumStack {
         var cursor = ply
         var needsRebuild = false
         while cursor > 0 {
-            let isValid = whitePerspective ? slots[cursor].whiteValid : slots[cursor].blackValid
-            if isValid { break }
+            if whitePerspective ? slots[cursor].whiteValid : slots[cursor].blackValid { break }
             if whitePerspective ? slots[cursor].whiteNeedsRefresh : slots[cursor].blackNeedsRefresh {
                 needsRebuild = true
                 break
@@ -139,16 +168,17 @@ extension HalfKAAccumStack {
             cursor = slots[cursor].parentIndex
         }
         if needsRebuild || cursor < 0 {
-            let kingSq = whitePerspective ? slots[ply].whiteKing : slots[ply].blackKing
             if whitePerspective {
-                nnue.rebuildPerspective(
+                nnue.rebuildPerspectiveSlice(
                     board: position.board, isWhiteToMove: position.whiteToMove,
-                    kingSquare: kingSq, whitePerspective: true, into: &slots[ply].whiteAcc)
+                    kingSquare: slots[ply].whiteKing, whitePerspective: true, into: &whiteAccs, dstBase: ply * 32)
+                slots[ply].whiteAccSlot = ply
                 slots[ply].whiteValid = true
             } else {
-                nnue.rebuildPerspective(
+                nnue.rebuildPerspectiveSlice(
                     board: position.board, isWhiteToMove: position.whiteToMove,
-                    kingSquare: kingSq, whitePerspective: false, into: &slots[ply].blackAcc)
+                    kingSquare: slots[ply].blackKing, whitePerspective: false, into: &blackAccs, dstBase: ply * 32)
+                slots[ply].blackAccSlot = ply
                 slots[ply].blackValid = true
             }
             return
@@ -166,82 +196,162 @@ extension HalfKAAccumStack {
         nnue: TrainedChessNNUE
     ) {
         let parentIdx = slots[ply].parentIndex
-        let kingSq = whitePerspective ? slots[ply].whiteKing : slots[ply].blackKing
+        if !slots[ply].hasPendingDelta {
+            if whitePerspective {
+                slots[ply].whiteAccSlot = slots[parentIdx].whiteAccSlot
+                slots[ply].whiteValid = true
+            } else {
+                slots[ply].blackAccSlot = slots[parentIdx].blackAccSlot
+                slots[ply].blackValid = true
+            }
+            return
+        }
         let delta = slots[ply].pendingDelta
-        let hasDelta = slots[ply].hasPendingDelta
         if whitePerspective {
-            var acc = slots[parentIdx].whiteAcc
-            if hasDelta { nnue.applyFastDelta(delta, kingSquare: kingSq, whitePerspective: true, acc: &acc) }
-            slots[ply].whiteAcc = acc
+            let srcBase = slots[parentIdx].whiteAccSlot * 32
+            nnue.applyFusedFastDelta(
+                delta, kingSquare: slots[ply].whiteKing, whitePerspective: true,
+                accs: &whiteAccs, srcBase: srcBase, dstBase: ply * 32)
+            slots[ply].whiteAccSlot = ply
             slots[ply].whiteValid = true
         } else {
-            var acc = slots[parentIdx].blackAcc
-            if hasDelta { nnue.applyFastDelta(delta, kingSquare: kingSq, whitePerspective: false, acc: &acc) }
-            slots[ply].blackAcc = acc
+            let srcBase = slots[parentIdx].blackAccSlot * 32
+            nnue.applyFusedFastDelta(
+                delta, kingSquare: slots[ply].blackKing, whitePerspective: false,
+                accs: &blackAccs, srcBase: srcBase, dstBase: ply * 32)
+            slots[ply].blackAccSlot = ply
             slots[ply].blackValid = true
         }
     }
 }
 
-private struct BitboardThreatPair {
-    let attPc: UInt8
-    let vicPc: UInt8
-    let attSq: Int
-    let vicSq: Int
+private struct ResolvedFeatureDelta {
+    var rem0: Int = -1
+    var rem1: Int = -1
+    var add0: Int = -1
+    var add1: Int = -1
+    var remCount: Int = 0
+    var addCount: Int = 0
 }
 
-private struct BitboardThreatAccum {
-    var stm = InlineArray<4, SIMD8<Int16>>(repeating: .zero)
-    var nstm = InlineArray<4, SIMD8<Int16>>(repeating: .zero)
+private struct PieceThreatBatch {
+    let attSq: Int
+    let attPc: UInt8
+    let targets: UInt64
+}
+
+private struct ThreatRegState {
+    var s0: SIMD8<Int16>
+    var s1: SIMD8<Int16>
+    var s2: SIMD8<Int16>
+    var s3: SIMD8<Int16>
+    var n0: SIMD8<Int16>
+    var n1: SIMD8<Int16>
+    var n2: SIMD8<Int16>
+    var n3: SIMD8<Int16>
 }
 
 extension TrainedChessNNUE {
-    func rebuildPerspective(
+    func rebuildPerspectiveSlice(
         board: InlineArray<64, UInt8>,
         isWhiteToMove: Bool,
         kingSquare: Int,
         whitePerspective: Bool,
-        into acc: inout InlineArray<32, SIMD8<Int16>>
+        into accs: inout [SIMD8<Int16>],
+        dstBase: Int
     ) {
-        for v in 0 ..< 32 { acc[v] = halfKA.featureBias[v] }
         let bucket = ChessHalfKAv2Accumulator.kingBucketIndex(kingSquare: kingSquare, whitePerspective: whitePerspective)
         let flipToPersp = (isWhiteToMove != whitePerspective)
-        halfKA.featureWeights.withUnsafeBufferPointer { weights in
-            for sq in 0 ..< 64 {
-                let raw = board[sq]
-                guard raw != 0 else { continue }
-                let pc = flipToPersp ? (raw > ChessPiece.opponent ? raw - ChessPiece.opponent : raw + ChessPiece.opponent) : raw
-                guard pc != ChessPiece.king else { continue }
-                let plane = Int(pc <= ChessPiece.queen ? pc - 1 : pc - 2)
-                let viewSq = flipToPersp ? (sq ^ 56) : sq
-                let osq = bucket.mirrorX ? (viewSq ^ 7) : viewSq
-                let base = ((bucket.bucket * 11 + plane) * 64 + osq) * 32
-                for v in 0 ..< 32 { acc[v] &+= weights[base + v] }
+        halfKA.featureBias.withUnsafeBufferPointer { bias in
+            halfKA.featureWeights.withUnsafeBufferPointer { weights in
+                accs.withUnsafeMutableBufferPointer { dst in
+                    for v in 0 ..< 32 { dst[dstBase + v] = bias[v] }
+                    for sq in 0 ..< 64 {
+                        let raw = board[sq]
+                        guard raw != 0 else { continue }
+                        let pc = flipToPersp ? (raw > ChessPiece.opponent ? raw - ChessPiece.opponent : raw + ChessPiece.opponent) : raw
+                        guard pc != ChessPiece.king else { continue }
+                        let plane = Int(pc <= ChessPiece.queen ? pc - 1 : pc - 2)
+                        let viewSq = flipToPersp ? (sq ^ 56) : sq
+                        let osq = bucket.mirrorX ? (viewSq ^ 7) : viewSq
+                        let base = ((bucket.bucket * 11 + plane) * 64 + osq) * 32
+                        for v in 0 ..< 32 { dst[dstBase + v] &+= weights[base + v] }
+                    }
+                }
             }
         }
     }
 
-    func applyFastDelta(
+    func applyFusedFastDelta(
         _ delta: ChessFastDelta,
         kingSquare: Int,
         whitePerspective: Bool,
-        acc: inout InlineArray<32, SIMD8<Int16>>
+        accs: inout [SIMD8<Int16>],
+        srcBase: Int,
+        dstBase: Int
     ) {
         let bucket = ChessHalfKAv2Accumulator.kingBucketIndex(kingSquare: kingSquare, whitePerspective: whitePerspective)
-        halfKA.featureWeights.withUnsafeBufferPointer { weights in
-            for i in 0 ..< delta.removalCount {
-                let change = delta.removals[i]
-                if let base = featureBase(change: change, bucket: bucket, whitePerspective: whitePerspective) {
-                    for v in 0 ..< 32 { acc[v] &-= weights[base + v] }
-                }
-            }
-            for i in 0 ..< delta.additionCount {
-                let change = delta.additions[i]
-                if let base = featureBase(change: change, bucket: bucket, whitePerspective: whitePerspective) {
-                    for v in 0 ..< 32 { acc[v] &+= weights[base + v] }
+        let resolved = resolveDeltaBases(delta, bucket: bucket, whitePerspective: whitePerspective)
+        halfKA.featureWeights.withUnsafeBufferPointer { w in
+            accs.withUnsafeMutableBufferPointer { buf in
+                switch (resolved.remCount, resolved.addCount) {
+                case (1, 1):
+                    let r0 = resolved.rem0
+                    let a0 = resolved.add0
+                    for v in 0 ..< 32 { buf[dstBase + v] = buf[srcBase + v] &- w[r0 + v] &+ w[a0 + v] }
+                case (2, 1):
+                    let r0 = resolved.rem0
+                    let r1 = resolved.rem1
+                    let a0 = resolved.add0
+                    for v in 0 ..< 32 { buf[dstBase + v] = buf[srcBase + v] &- w[r0 + v] &- w[r1 + v] &+ w[a0 + v] }
+                case (2, 2):
+                    let r0 = resolved.rem0
+                    let r1 = resolved.rem1
+                    let a0 = resolved.add0
+                    let a1 = resolved.add1
+                    for v in 0 ..< 32 {
+                        buf[dstBase + v] = buf[srcBase + v] &- w[r0 + v] &- w[r1 + v] &+ w[a0 + v] &+ w[a1 + v]
+                    }
+                default:
+                    Self.applyGeneralDelta(resolved, weights: w, buf: buf, srcBase: srcBase, dstBase: dstBase)
                 }
             }
         }
+    }
+
+    private static func applyGeneralDelta(
+        _ resolved: ResolvedFeatureDelta,
+        weights w: UnsafeBufferPointer<SIMD8<Int16>>,
+        buf: UnsafeMutableBufferPointer<SIMD8<Int16>>,
+        srcBase: Int,
+        dstBase: Int
+    ) {
+        for v in 0 ..< 32 { buf[dstBase + v] = buf[srcBase + v] }
+        if resolved.remCount >= 1 { for v in 0 ..< 32 { buf[dstBase + v] &-= w[resolved.rem0 + v] } }
+        if resolved.remCount >= 2 { for v in 0 ..< 32 { buf[dstBase + v] &-= w[resolved.rem1 + v] } }
+        if resolved.addCount >= 1 { for v in 0 ..< 32 { buf[dstBase + v] &+= w[resolved.add0 + v] } }
+        if resolved.addCount >= 2 { for v in 0 ..< 32 { buf[dstBase + v] &+= w[resolved.add1 + v] } }
+    }
+
+    private func resolveDeltaBases(
+        _ delta: ChessFastDelta,
+        bucket: (bucket: Int, mirrorX: Bool),
+        whitePerspective: Bool
+    ) -> ResolvedFeatureDelta {
+        var out = ResolvedFeatureDelta()
+        for i in 0 ..< delta.removalCount {
+            if let base = featureBase(change: delta.removals[i], bucket: bucket, whitePerspective: whitePerspective) {
+                if out.remCount == 0 { out.rem0 = base } else { out.rem1 = base }
+                out.remCount += 1
+            }
+        }
+        for i in 0 ..< delta.additionCount {
+            if let base = featureBase(change: delta.additions[i], bucket: bucket, whitePerspective: whitePerspective) {
+                if out.addCount == 0 { out.add0 = base } else { out.add1 = base }
+                out.addCount += 1
+            }
+        }
+        return out
     }
 
     private func featureBase(
@@ -257,25 +367,51 @@ extension TrainedChessNNUE {
         let osq = bucket.mirrorX ? (viewSq ^ 7) : viewSq
         return ((bucket.bucket * 11 + plane) * 64 + osq) * 32
     }
+}
 
-    func scoreHalfKA(
-        stm: borrowing InlineArray<32, SIMD8<Int16>>,
-        nstm: borrowing InlineArray<32, SIMD8<Int16>>,
+extension TrainedChessNNUE {
+    func scoreHalfKASlice(
+        stmAccs: [SIMD8<Int16>],
+        stmBase: Int,
+        nstmAccs: [SIMD8<Int16>],
+        nstmBase: Int,
         bucket: Int
     ) -> Int64 {
-        let zero = SIMD8<Int32>(repeating: 0)
-        let maxVal = SIMD8<Int32>(repeating: qa)
-        var acc = Int64(0)
         let stmRowBase = bucket * 64
         let nstmRowBase = stmRowBase + 32
-        for v in 0 ..< 32 {
-            let s = pointwiseMin(maxVal, pointwiseMax(zero, SIMD8<Int32>(truncatingIfNeeded: stm[v])))
-            let sProd = (s &* s) &* SIMD8<Int32>(truncatingIfNeeded: halfKA.outputWeights[stmRowBase + v])
-            for lane in 0 ..< 8 { acc += Int64(sProd[lane]) }
+        let acc = stmAccs.withUnsafeBufferPointer { stmBuf in
+            nstmAccs.withUnsafeBufferPointer { nstmBuf in
+                halfKA.outputWeights.withUnsafeBufferPointer { weights -> Int64 in
+                    if qa <= 255 {
+                        let zero16 = SIMD8<Int16>(repeating: 0)
+                        let max16 = SIMD8<Int16>(repeating: Int16(qa))
+                        var accLow = SIMD4<Int64>(repeating: 0)
+                        var accHigh = SIMD4<Int64>(repeating: 0)
+                        for v in 0 ..< 32 {
+                            let s32 = SIMD8<Int32>(truncatingIfNeeded: pointwiseMin(max16, pointwiseMax(zero16, stmBuf[stmBase + v])))
+                            let sProd = (s32 &* s32) &* SIMD8<Int32>(truncatingIfNeeded: weights[stmRowBase + v])
+                            accLow &+= SIMD4<Int64>(truncatingIfNeeded: sProd.lowHalf)
+                            accHigh &+= SIMD4<Int64>(truncatingIfNeeded: sProd.highHalf)
 
-            let n = pointwiseMin(maxVal, pointwiseMax(zero, SIMD8<Int32>(truncatingIfNeeded: nstm[v])))
-            let nProd = (n &* n) &* SIMD8<Int32>(truncatingIfNeeded: halfKA.outputWeights[nstmRowBase + v])
-            for lane in 0 ..< 8 { acc += Int64(nProd[lane]) }
+                            let n32 = SIMD8<Int32>(truncatingIfNeeded: pointwiseMin(max16, pointwiseMax(zero16, nstmBuf[nstmBase + v])))
+                            let nProd = (n32 &* n32) &* SIMD8<Int32>(truncatingIfNeeded: weights[nstmRowBase + v])
+                            accLow &+= SIMD4<Int64>(truncatingIfNeeded: nProd.lowHalf)
+                            accHigh &+= SIMD4<Int64>(truncatingIfNeeded: nProd.highHalf)
+                        }
+                        return (accLow &+ accHigh).wrappedSum()
+                    }
+                    let zero = SIMD8<Int32>(repeating: 0)
+                    let maxVal = SIMD8<Int32>(repeating: qa)
+                    var sum = Int64(0)
+                    for v in 0 ..< 32 {
+                        let s = SIMD8<Int64>(truncatingIfNeeded: pointwiseMin(maxVal, pointwiseMax(zero, SIMD8<Int32>(truncatingIfNeeded: stmBuf[stmBase + v]))))
+                        sum &+= (s &* s &* SIMD8<Int64>(truncatingIfNeeded: weights[stmRowBase + v])).wrappedSum()
+                        let n = SIMD8<Int64>(truncatingIfNeeded: pointwiseMin(maxVal, pointwiseMax(zero, SIMD8<Int32>(truncatingIfNeeded: nstmBuf[nstmBase + v]))))
+                        sum &+= (n &* n &* SIMD8<Int64>(truncatingIfNeeded: weights[nstmRowBase + v])).wrappedSum()
+                    }
+                    return sum
+                }
+            }
         }
         return (acc / Int64(qa)) + Int64(halfKA.outputBias[bucket])
     }
@@ -288,43 +424,76 @@ extension TrainedChessNNUE {
         bitboards: ChessBitboardState,
         bucket: Int
     ) -> Int64 {
-        var accum = BitboardThreatAccum()
-        for v in 0 ..< 4 {
-            let b = threats.featureBias[v]
-            accum.stm[v] = b
-            accum.nstm[v] = b
-        }
+        var regs = ThreatRegState(
+            s0: threats.featureBias[0], s1: threats.featureBias[1],
+            s2: threats.featureBias[2], s3: threats.featureBias[3],
+            n0: threats.featureBias[0], n1: threats.featureBias[1],
+            n2: threats.featureBias[2], n3: threats.featureBias[3]
+        )
         var count = 0
         let occ = bitboards.allOcc
         threats.featureWeights.withUnsafeBufferPointer { weights in
             var remaining = occ
             while remaining != 0 && count < 64 {
-                let sq = whiteToMove ? remaining.trailingZeroBitCount : nextReversedRankSquare(remaining)
-                remaining &= ~(UInt64(1) << sq)
+                let sq: Int
+                if whiteToMove {
+                    sq = remaining.trailingZeroBitCount
+                    remaining &= remaining &- 1
+                } else {
+                    let revRank = (63 - remaining.leadingZeroBitCount) >> 3
+                    let row = (remaining >> (revRank << 3)) & 0xFF
+                    sq = (revRank << 3) | row.trailingZeroBitCount
+                    remaining &= ~(UInt64(1) << sq)
+                }
                 let pc = board[sq]
-                var targets = attackMask(piece: pc, square: sq, occ: occ) & occ
-                while targets != 0 && count < 64 {
-                    let tsq = targets.trailingZeroBitCount
-                    targets &= targets - 1
-                    let pair = BitboardThreatPair(attPc: pc, vicPc: board[tsq], attSq: sq, vicSq: tsq)
-                    accumulateSingleThreat(pair, weights: weights, accum: &accum)
-                    count += 1
+                let targets = attackMask(piece: pc, square: sq, occ: occ) & occ
+                if targets != 0 {
+                    let batch = PieceThreatBatch(attSq: sq, attPc: pc, targets: targets)
+                    Self.accumulatePieceThreats(
+                        board: board, batch: batch, weights: weights, state: &regs, count: &count)
                 }
             }
         }
-        return scoreThreats(stm: accum.stm, nstm: accum.nstm, bucket: bucket)
+        return scoreThreatRegs(regs, bucket: bucket)
     }
 
-    private func nextReversedRankSquare(_ remaining: UInt64) -> Int {
-        for rank in stride(from: 7, through: 0, by: -1) {
-            let row = (remaining >> (rank * 8)) & 0xFF
-            if row != 0 {
-                return rank * 8 + row.trailingZeroBitCount
-            }
+    private static func accumulatePieceThreats(
+        board: InlineArray<64, UInt8>,
+        batch: PieceThreatBatch,
+        weights: UnsafeBufferPointer<SIMD8<Int16>>,
+        state regs: inout ThreatRegState,
+        count: inout Int
+    ) {
+        var targets = batch.targets
+        let attRank = batch.attSq >> 3
+        let attFile = batch.attSq & 7
+        let stmAttOff = Int(batch.attPc - 1) * 12
+        let oppAtt = batch.attPc > ChessPiece.opponent ? batch.attPc - ChessPiece.opponent : batch.attPc + ChessPiece.opponent
+        let nstmAttOff = Int(oppAtt - 1) * 12
+        while targets != 0 && count < 64 {
+            let tsq = targets.trailingZeroBitCount
+            targets &= targets &- 1
+            let vicPc = board[tsq]
+            let dr = (tsq >> 3) - attRank
+            let df = abs((tsq & 7) - attFile)
+            let cheb = max(abs(dr), df) > 2 ? 1 : 0
+            let stmBase = ((stmAttOff + Int(vicPc - 1)) * 4 + ((dr > 0 ? 2 : 0) + cheb)) * 4
+            regs.s0 &+= weights[stmBase]
+            regs.s1 &+= weights[stmBase + 1]
+            regs.s2 &+= weights[stmBase + 2]
+            regs.s3 &+= weights[stmBase + 3]
+
+            let oppVic = vicPc > ChessPiece.opponent ? vicPc - ChessPiece.opponent : vicPc + ChessPiece.opponent
+            let nstmBase = ((nstmAttOff + Int(oppVic - 1)) * 4 + ((-dr > 0 ? 2 : 0) + cheb)) * 4
+            regs.n0 &+= weights[nstmBase]
+            regs.n1 &+= weights[nstmBase + 1]
+            regs.n2 &+= weights[nstmBase + 2]
+            regs.n3 &+= weights[nstmBase + 3]
+            count += 1
         }
-        return remaining.trailingZeroBitCount
     }
 
+    @inline(__always)
     private func attackMask(piece: UInt8, square: Int, occ: UInt64) -> UInt64 {
         let isOwn = piece <= ChessPiece.king
         let kind = isOwn ? piece : piece - ChessPiece.opponent
@@ -344,43 +513,56 @@ extension TrainedChessNNUE {
             return ChessBitboardTables.kingAttacks[square]
         }
     }
+}
 
-    private func accumulateSingleThreat(
-        _ pair: BitboardThreatPair,
-        weights: UnsafeBufferPointer<SIMD8<Int16>>,
-        accum: inout BitboardThreatAccum
-    ) {
-        let dr = (pair.vicSq >> 3) - (pair.attSq >> 3)
-        let df = abs((pair.vicSq & 7) - (pair.attSq & 7))
-        let cheb = max(abs(dr), df) > 2 ? 1 : 0
-        let stmBase = (((Int(pair.attPc - 1) * 12 + Int(pair.vicPc - 1)) * 4) + ((dr > 0 ? 2 : 0) + cheb)) * 4
-        for v in 0 ..< 4 { accum.stm[v] &+= weights[stmBase + v] }
-
-        let oppAtt = pair.attPc > ChessPiece.opponent ? pair.attPc - ChessPiece.opponent : pair.attPc + ChessPiece.opponent
-        let oppVic = pair.vicPc > ChessPiece.opponent ? pair.vicPc - ChessPiece.opponent : pair.vicPc + ChessPiece.opponent
-        let nstmBase = (((Int(oppAtt - 1) * 12 + Int(oppVic - 1)) * 4) + ((-dr > 0 ? 2 : 0) + cheb)) * 4
-        for v in 0 ..< 4 { accum.nstm[v] &+= weights[nstmBase + v] }
-    }
-
-    private func scoreThreats(
-        stm: borrowing InlineArray<4, SIMD8<Int16>>,
-        nstm: borrowing InlineArray<4, SIMD8<Int16>>,
-        bucket: Int
-    ) -> Int64 {
-        let zero = SIMD8<Int32>(repeating: 0)
-        let maxVal = SIMD8<Int32>(repeating: qa)
-        var acc = Int64(0)
+extension TrainedChessNNUE {
+    fileprivate func scoreThreatRegs(_ regs: ThreatRegState, bucket: Int) -> Int64 {
         let stmRowBase = bucket * 8
         let nstmRowBase = stmRowBase + 4
-        for v in 0 ..< 4 {
-            let s = pointwiseMin(maxVal, pointwiseMax(zero, SIMD8<Int32>(truncatingIfNeeded: stm[v])))
-            let sProd = (s &* s) &* SIMD8<Int32>(truncatingIfNeeded: threats.outputWeights[stmRowBase + v])
-            for lane in 0 ..< 8 { acc += Int64(sProd[lane]) }
-
-            let n = pointwiseMin(maxVal, pointwiseMax(zero, SIMD8<Int32>(truncatingIfNeeded: nstm[v])))
-            let nProd = (n &* n) &* SIMD8<Int32>(truncatingIfNeeded: threats.outputWeights[nstmRowBase + v])
-            for lane in 0 ..< 8 { acc += Int64(nProd[lane]) }
+        let acc = threats.outputWeights.withUnsafeBufferPointer { weights -> Int64 in
+            if qa <= 255 {
+                let zero16 = SIMD8<Int16>(repeating: 0)
+                let max16 = SIMD8<Int16>(repeating: Int16(qa))
+                var accLow = SIMD4<Int64>(repeating: 0)
+                var accHigh = SIMD4<Int64>(repeating: 0)
+                accumulateThreatLane(regs.s0, w: weights[stmRowBase], zero16: zero16, max16: max16, low: &accLow, high: &accHigh)
+                accumulateThreatLane(regs.s1, w: weights[stmRowBase + 1], zero16: zero16, max16: max16, low: &accLow, high: &accHigh)
+                accumulateThreatLane(regs.s2, w: weights[stmRowBase + 2], zero16: zero16, max16: max16, low: &accLow, high: &accHigh)
+                accumulateThreatLane(regs.s3, w: weights[stmRowBase + 3], zero16: zero16, max16: max16, low: &accLow, high: &accHigh)
+                accumulateThreatLane(regs.n0, w: weights[nstmRowBase], zero16: zero16, max16: max16, low: &accLow, high: &accHigh)
+                accumulateThreatLane(regs.n1, w: weights[nstmRowBase + 1], zero16: zero16, max16: max16, low: &accLow, high: &accHigh)
+                accumulateThreatLane(regs.n2, w: weights[nstmRowBase + 2], zero16: zero16, max16: max16, low: &accLow, high: &accHigh)
+                accumulateThreatLane(regs.n3, w: weights[nstmRowBase + 3], zero16: zero16, max16: max16, low: &accLow, high: &accHigh)
+                return (accLow &+ accHigh).wrappedSum()
+            }
+            let sArr: InlineArray<4, SIMD8<Int16>> = [regs.s0, regs.s1, regs.s2, regs.s3]
+            let nArr: InlineArray<4, SIMD8<Int16>> = [regs.n0, regs.n1, regs.n2, regs.n3]
+            let zero = SIMD8<Int32>(repeating: 0)
+            let maxVal = SIMD8<Int32>(repeating: qa)
+            var sum = Int64(0)
+            for v in 0 ..< 4 {
+                let s = SIMD8<Int64>(truncatingIfNeeded: pointwiseMin(maxVal, pointwiseMax(zero, SIMD8<Int32>(truncatingIfNeeded: sArr[v]))))
+                sum &+= (s &* s &* SIMD8<Int64>(truncatingIfNeeded: weights[stmRowBase + v])).wrappedSum()
+                let n = SIMD8<Int64>(truncatingIfNeeded: pointwiseMin(maxVal, pointwiseMax(zero, SIMD8<Int32>(truncatingIfNeeded: nArr[v]))))
+                sum &+= (n &* n &* SIMD8<Int64>(truncatingIfNeeded: weights[nstmRowBase + v])).wrappedSum()
+            }
+            return sum
         }
         return (acc / Int64(qa)) + Int64(threats.outputBias[bucket])
+    }
+
+    @inline(__always)
+    private func accumulateThreatLane(
+        _ vec: SIMD8<Int16>,
+        w: SIMD8<Int16>,
+        zero16: SIMD8<Int16>,
+        max16: SIMD8<Int16>,
+        low: inout SIMD4<Int64>,
+        high: inout SIMD4<Int64>
+    ) {
+        let clamped = SIMD8<Int32>(truncatingIfNeeded: pointwiseMin(max16, pointwiseMax(zero16, vec)))
+        let prod = (clamped &* clamped) &* SIMD8<Int32>(truncatingIfNeeded: w)
+        low &+= SIMD4<Int64>(truncatingIfNeeded: prod.lowHalf)
+        high &+= SIMD4<Int64>(truncatingIfNeeded: prod.highHalf)
     }
 }

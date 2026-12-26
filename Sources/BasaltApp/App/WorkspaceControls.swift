@@ -93,6 +93,10 @@ struct WorkspaceControls: View {
             if mode.policy.allows(.rawCompose) {
                 Button("Pro Workstation", systemImage: "wrench.and.screwdriver") { openWindow(id: "pro-workstation") }
             }
+            if mode.policy.allows(.labsPreview) {
+                Divider()
+                Button("Arena", systemImage: "checkerboard.rectangle") { openWindow(id: "arena") }
+            }
         }
         .buttonStyle(.plain)
         .padding(.horizontal, 12)

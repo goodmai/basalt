@@ -5,6 +5,28 @@ enum Qwen4QSAAttnMSL {
         #include <metal_tensor>
         #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
         using namespace mpp::tensor_ops;
+        inline uchar4 q4q_load_u4(device const uchar* base, int64_t rowOff, int idx, int64_t stride) {
+            if (stride == 1 && (((rowOff + int64_t(idx)) & 3) == 0)) {
+                return *(device const uchar4*)(base + rowOff + int64_t(idx));
+            }
+            return uchar4(
+                base[rowOff + int64_t(idx) * stride],
+                base[rowOff + int64_t(idx + 1) * stride],
+                base[rowOff + int64_t(idx + 2) * stride],
+                base[rowOff + int64_t(idx + 3) * stride]
+            );
+        }
+        inline char4 q4q_load_c4(device const char* base, int64_t rowOff, int idx, int64_t stride) {
+            if (stride == 1 && (((rowOff + int64_t(idx)) & 3) == 0)) {
+                return *(device const char4*)(base + rowOff + int64_t(idx));
+            }
+            return char4(
+                base[rowOff + int64_t(idx) * stride],
+                base[rowOff + int64_t(idx + 1) * stride],
+                base[rowOff + int64_t(idx + 2) * stride],
+                base[rowOff + int64_t(idx + 3) * stride]
+            );
+        }
         """ + "\n" + Qwen4QSAPrepScoreMSL.header
 
     static let attn2Source = """
@@ -14,7 +36,6 @@ enum Qwen4QSAAttnMSL {
         constexpr int HPG_G = HPG / QHG;
         constexpr int K_ELEMS = QD / 32;
         constexpr int KV_GRP = (KV_MODE == 3) ? 32 : ((QD >= 64) ? 64 : QD);
-        constexpr int SC_N = QD / KV_GRP;
         const float attnScale = as_type<float>(uint(SCALE_BITS));
 
         threadgroup float qs[HPG_G][QD];
@@ -23,6 +44,8 @@ enum Qwen4QSAAttnMSL {
         threadgroup float lh[HPG_G];
         threadgroup int cid[QCH2];
 
+        const int NTOK = q_in_shape[2];
+        const int MAX_BUDGET = ids_shape[1];
         const int chunk = int(threadgroup_position_in_grid.x);
         const int gCombined = int(threadgroup_position_in_grid.y);
         const int g = gCombined / QHG;
@@ -35,11 +58,11 @@ enum Qwen4QSAAttnMSL {
         const int lane = int(thread_index_in_simdgroup);
         const int h0 = g * HPG + hg * HPG_G;
 
-        const uint width = q4q_u32(counts_in, row);
+        const int width = clamp(q4q_i32(counts_in, row), 0, MAX_BUDGET);
         const int c0 = chunk * QCH2;
         const int nchunks = (MAX_BUDGET + QCH2 - 1) / QCH2;
         device float* pp = part + ((ulong(row) * ulong(nchunks) + ulong(chunk)) * ulong(QH)) * ulong(QD + 2);
-        if (uint(c0) >= width) {
+        if (c0 >= width) {
             for (int h = 0; h < HPG_G; ++h) {
                 if (tid == 0) {
                     pp[ulong(h0 + h) * ulong(QD + 2) + ulong(QD)] = -INFINITY;
@@ -49,7 +72,7 @@ enum Qwen4QSAAttnMSL {
             return;
         }
 
-        const int nc = min(QCH2, int(width) - c0);
+        const int nc = min(QCH2, width - c0);
         for (int h = 0; h < HPG_G; ++h) {
             if (tid < QD) {
                 qs[h][tid] = float(q_in[((ulong(b) * ulong(QH) + ulong(h0 + h)) * ulong(NTOK) + ulong(t)) * ulong(QD) + ulong(tid)]);
@@ -60,39 +83,55 @@ enum Qwen4QSAAttnMSL {
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const ulong kvHeadBase = (ulong(b) * ulong(QKV) + ulong(g)) * ulong(KV_STRIDE);
+        const int64_t kHeadBase = int64_t(b) * k_buf_strides[0] + int64_t(g) * k_buf_strides[1];
+        const int64_t kTokStride = k_buf_strides[2];
+        const int64_t kDimStride = k_buf_strides[3];
+        const int kLen = min(k_buf_shape[2], v_buf_shape[2]);
+        const int64_t kScHeadBase = (KV_MODE != 0) ? (int64_t(b) * k_sc_strides[0] + int64_t(g) * k_sc_strides[1]) : 0;
+        const int64_t kScTokStride = (KV_MODE != 0) ? k_sc_strides[2] : 0;
+        const int64_t kScDimStride = (KV_MODE != 0) ? k_sc_strides[3] : 0;
         for (int c = sg; c < nc; c += 8) {
-            const ulong rowi = kvHeadBase + ulong(cid[c]);
+            const int64_t tokId = int64_t(cid[c]);
+            const bool validTok = (tokId >= 0 && tokId < int64_t(kLen));
+            const int64_t kRowOff = validTok ? (kHeadBase + tokId * kTokStride) : 0;
+            const int dBase = lane * K_ELEMS;
             float kv[K_ELEMS];
-            if (KV_MODE == 3) {
-                const int dBase = lane * K_ELEMS;
-                const float scl = float(k_sc[rowi * ulong(SC_N) + ulong(dBase / KV_GRP)]);
-                device const uchar* kp = ((device const uchar*)k_buf) + rowi * ulong(QD / 2) + ulong(dBase >> 1);
-                for (int i = 0; i < K_ELEMS; i += 2) {
-                    const uchar byteVal = kp[i >> 1];
-                    kv[i] = float(int(byteVal & 0xFu) - 8) * scl;
-                    kv[i + 1] = float(int(byteVal >> 4) - 8) * scl;
+            if (!validTok) {
+                for (int i = 0; i < K_ELEMS; ++i) { kv[i] = 0.0f; }
+            } else if (KV_MODE == 3) {
+                const float scl = float(k_sc[kScHeadBase + tokId * kScTokStride + int64_t(dBase / KV_GRP) * kScDimStride]);
+                for (int i = 0; i < K_ELEMS; ++i) {
+                    const int dd = dBase + i;
+                    const uchar byteVal = ((device const uchar*)k_buf)[kRowOff + int64_t(dd >> 1) * kDimStride];
+                    kv[i] = float(int((dd & 1) ? (byteVal >> 4) : (byteVal & 0xFu)) - 8) * scl;
                 }
             } else if (KV_MODE == 1 || KV_MODE == 2) {
-                const int dBase = lane * K_ELEMS;
-                const float scl = float(k_sc[rowi * ulong(SC_N) + ulong(dBase / KV_GRP)]);
-                device const char* kp = ((device const char*)k_buf) + rowi * ulong(QD) + ulong(dBase);
-                for (int i = 0; i < K_ELEMS; ++i) {
-                    kv[i] = float(kp[i]) * scl;
+                const float scl = float(k_sc[kScHeadBase + tokId * kScTokStride + int64_t(dBase / KV_GRP) * kScDimStride]);
+                if (kDimStride == 1) {
+                    device const char* kp = ((device const char*)k_buf) + kRowOff + int64_t(dBase);
+                    for (int i = 0; i < K_ELEMS; ++i) { kv[i] = float(kp[i]) * scl; }
+                } else {
+                    for (int i = 0; i < K_ELEMS; ++i) {
+                        kv[i] = float(((device const char*)k_buf)[kRowOff + int64_t(dBase + i) * kDimStride]) * scl;
+                    }
                 }
             } else {
-                device const TK* kp = ((device const TK*)k_buf) + rowi * ulong(QD) + ulong(lane * K_ELEMS);
-                for (int i = 0; i < K_ELEMS; ++i) {
-                    kv[i] = float(kp[i]);
+                if (kDimStride == 1) {
+                    device const TK* kp = ((device const TK*)k_buf) + kRowOff + int64_t(dBase);
+                    for (int i = 0; i < K_ELEMS; ++i) { kv[i] = float(kp[i]); }
+                } else {
+                    for (int i = 0; i < K_ELEMS; ++i) {
+                        kv[i] = float(((device const TK*)k_buf)[kRowOff + int64_t(dBase + i) * kDimStride]);
+                    }
                 }
             }
             for (int h = 0; h < HPG_G; ++h) {
                 float d = 0.0f;
                 for (int i = 0; i < K_ELEMS; ++i) {
-                    d = fma(qs[h][lane * K_ELEMS + i], kv[i], d);
+                    d = fma(qs[h][dBase + i], kv[i], d);
                 }
                 d = simd_sum(d);
-                if (lane == 0) { s[h][c] = d * attnScale; }
+                if (lane == 0) { s[h][c] = validTok ? (d * attnScale) : -INFINITY; }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -100,13 +139,20 @@ enum Qwen4QSAAttnMSL {
         for (int h = sg; h < HPG_G; h += 8) {
             const float sv = (lane < nc) ? s[h][lane] : -INFINITY;
             const float m = simd_max(sv);
-            const float p = (lane < nc) ? exp(sv - m) : 0.0f;
+            const float p = (lane < nc && isfinite(m)) ? exp(sv - m) : 0.0f;
             const float l = simd_sum(p);
             if (lane < nc) { s[h][lane] = p; }
             if (lane == 0) { mh[h] = m; lh[h] = l; }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
+        const int64_t vHeadBase = int64_t(b) * v_buf_strides[0] + int64_t(g) * v_buf_strides[1];
+        const int64_t vTokStride = v_buf_strides[2];
+        const int64_t vDimStride = v_buf_strides[3];
+        const int vLen = kLen;
+        const int64_t vScHeadBase = (KV_MODE != 0) ? (int64_t(b) * v_sc_strides[0] + int64_t(g) * v_sc_strides[1]) : 0;
+        const int64_t vScTokStride = (KV_MODE != 0) ? v_sc_strides[2] : 0;
+        const int64_t vScDimStride = (KV_MODE != 0) ? v_sc_strides[3] : 0;
         float acc[HPG_G];
         for (int h = 0; h < HPG_G; ++h) { acc[h] = 0.0f; }
         for (int cb = 0; cb < nc; cb += 8) {
@@ -115,17 +161,19 @@ enum Qwen4QSAAttnMSL {
             for (int c = 0; c < 8; ++c) {
                 v[c] = 0.0f;
                 if (c < m && tid < QD) {
-                    const ulong rowi = kvHeadBase + ulong(cid[cb + c]);
+                    const int64_t tokId = int64_t(cid[cb + c]);
+                    if (tokId < 0 || tokId >= int64_t(vLen)) { continue; }
+                    const int64_t vRowOff = vHeadBase + tokId * vTokStride;
                     if (KV_MODE == 2 || KV_MODE == 3) {
-                        const uchar byteVal = ((device const uchar*)v_buf)[rowi * ulong(QD / 2) + ulong(tid >> 1)];
+                        const uchar byteVal = ((device const uchar*)v_buf)[vRowOff + int64_t(tid >> 1) * vDimStride];
                         const int q = int((tid & 1) ? (byteVal >> 4) : (byteVal & 0xFu)) - 8;
-                        const float scl = float(v_sc[rowi * ulong(SC_N) + ulong(tid / KV_GRP)]);
+                        const float scl = float(v_sc[vScHeadBase + tokId * vScTokStride + int64_t(tid / KV_GRP) * vScDimStride]);
                         v[c] = float(q) * scl;
                     } else if (KV_MODE == 1) {
-                        const float scl = float(v_sc[rowi * ulong(SC_N) + ulong(tid / KV_GRP)]);
-                        v[c] = float(((device const char*)v_buf)[rowi * ulong(QD) + ulong(tid)]) * scl;
+                        const float scl = float(v_sc[vScHeadBase + tokId * vScTokStride + int64_t(tid / KV_GRP) * vScDimStride]);
+                        v[c] = float(((device const char*)v_buf)[vRowOff + int64_t(tid) * vDimStride]) * scl;
                     } else {
-                        v[c] = float(((device const TV*)v_buf)[rowi * ulong(QD) + ulong(tid)]);
+                        v[c] = float(((device const TV*)v_buf)[vRowOff + int64_t(tid) * vDimStride]);
                     }
                 }
             }
@@ -150,6 +198,8 @@ enum Qwen4QSAAttnMSL {
     static let merge2Source = """
         constexpr int QCH2 = 32;
         threadgroup float msum[256];
+        const int NTOK = part_shape[1];
+        const int nchunks = part_shape[2];
         const int h = int(threadgroup_position_in_grid.x);
         const int row = int(threadgroup_position_in_grid.y);
         const int b = row / NTOK;
@@ -157,9 +207,9 @@ enum Qwen4QSAAttnMSL {
         const ushort tid = ushort(thread_index_in_threadgroup);
         const ushort lane = ushort(thread_index_in_simdgroup);
 
-        const int nchunks = (MAX_BUDGET + QCH2 - 1) / QCH2;
-        const uint width = q4q_u32(counts_in, row);
-        const int nc = int((width + uint(QCH2) - 1u) / uint(QCH2));
+        const int rawWidth = q4q_i32(counts_in, row);
+        const uint width = (rawWidth > 0) ? uint(rawWidth) : 0u;
+        const int nc = (width > 0u) ? int(min(uint(nchunks), (width + uint(QCH2) - 1u) / uint(QCH2))) : 0;
         device const float* pp = part + (ulong(row) * ulong(nchunks) * ulong(QH) + ulong(h)) * ulong(QD + 2);
 
         float M = -INFINITY;
@@ -168,11 +218,16 @@ enum Qwen4QSAAttnMSL {
         }
         float L = 0.0f;
         float o = 0.0f;
-        for (int k = 0; k < nc; ++k) {
-            device const float* q = pp + ulong(k) * ulong(QH) * ulong(QD + 2);
-            const float e = exp(q[QD] - M);
-            L = fma(q[QD + 1], e, L);
-            o = fma(q[tid], e, o);
+        if (isfinite(M)) {
+            for (int k = 0; k < nc; ++k) {
+                device const float* q = pp + ulong(k) * ulong(QH) * ulong(QD + 2);
+                const float qm = q[QD];
+                if (isfinite(qm)) {
+                    const float e = exp(qm - M);
+                    L = fma(q[QD + 1], e, L);
+                    o = fma(q[tid], e, o);
+                }
+            }
         }
         o = (L > 0.0f) ? (o / L) : 0.0f;
         if (KV_MODE == 3) {
@@ -192,8 +247,6 @@ enum Qwen4QSAAttnMSL {
     static let flashMPPSource = """
         constexpr int QCH = 64;
         constexpr int HPG = QH / QKV;
-        constexpr int KV_GRP = (KV_MODE == 3) ? 32 : 64;
-        constexpr int SC_N = QD / KV_GRP;
         const float attnScale = as_type<float>(uint(SCALE_BITS));
 
         threadgroup float sp[4][16 * QCH];
@@ -203,6 +256,8 @@ enum Qwen4QSAAttnMSL {
         threadgroup float lsum[16];
         threadgroup float mrun[16];
 
+        const int NTOK = qh_in_shape[1];
+        const int MAX_BUDGET = ids_shape[1];
         const int g = int(threadgroup_position_in_grid.x);
         const int row = int(threadgroup_position_in_grid.y);
         const int b = row / NTOK;
@@ -211,8 +266,8 @@ enum Qwen4QSAAttnMSL {
         const ushort sg = ushort(simdgroup_index_in_threadgroup);
         const ushort lane = ushort(thread_index_in_simdgroup);
 
-        const uint width = q4q_u32(counts_in, row);
-        const int nch = int((width + uint(QCH) - 1u) / uint(QCH));
+        const int width = clamp(q4q_i32(counts_in, row), 0, MAX_BUDGET);
+        const int nch = (width > 0) ? ((width + QCH - 1) / QCH) : 0;
         if (tid < 16u) {
             mrun[tid] = -INFINITY;
             lsum[tid] = 0.0f;
@@ -242,11 +297,23 @@ enum Qwen4QSAAttnMSL {
         }
 
         const int d0 = int(sg) * 64;
-        const ulong kvHeadBase = (ulong(b) * ulong(QKV) + ulong(g)) * ulong(KV_STRIDE);
+        const int kvLen = min(k_buf_shape[2], v_buf_shape[2]);
+        const int64_t kHeadBase = int64_t(b) * k_buf_strides[0] + int64_t(g) * k_buf_strides[1];
+        const int64_t kTokStride = k_buf_strides[2];
+        const int64_t kDimStride = k_buf_strides[3];
+        const int64_t vHeadBase = int64_t(b) * v_buf_strides[0] + int64_t(g) * v_buf_strides[1];
+        const int64_t vTokStride = v_buf_strides[2];
+        const int64_t vDimStride = v_buf_strides[3];
+        const int64_t kScHeadBase = (KV_MODE != 0) ? (int64_t(b) * k_sc_strides[0] + int64_t(g) * k_sc_strides[1]) : 0;
+        const int64_t kScTokStride = (KV_MODE != 0) ? k_sc_strides[2] : 0;
+        const int64_t kScDimStride = (KV_MODE != 0) ? k_sc_strides[3] : 0;
+        const int64_t vScHeadBase = (KV_MODE != 0) ? (int64_t(b) * v_sc_strides[0] + int64_t(g) * v_sc_strides[1]) : 0;
+        const int64_t vScTokStride = (KV_MODE != 0) ? v_sc_strides[2] : 0;
+        const int64_t vScDimStride = (KV_MODE != 0) ? v_sc_strides[3] : 0;
 
         for (int ch = 0; ch < nch; ++ch) {
             const int c0 = ch * QCH;
-            const int nc = min(QCH, int(width) - c0);
+            const int nc = min(QCH, width - c0);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tid < uint(QCH)) {
                 cid[tid] = (int(tid) < nc) ? ids[ulong(row) * ulong(MAX_BUDGET) + ulong(c0 + int(tid))] : -1;
@@ -254,10 +321,12 @@ enum Qwen4QSAAttnMSL {
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             {
-                const int id0 = cid[lane];
-                const int id1 = cid[lane + 32u];
-                const ulong row0 = kvHeadBase + ulong(max(id0, 0));
-                const ulong row1 = kvHeadBase + ulong(max(id1, 0));
+                const int rawId0 = cid[lane];
+                const int rawId1 = cid[lane + 32u];
+                const int id0 = (rawId0 >= 0 && rawId0 < kvLen) ? rawId0 : -1;
+                const int id1 = (rawId1 >= 0 && rawId1 < kvLen) ? rawId1 : -1;
+                const int64_t kRow0 = kHeadBase + int64_t(max(id0, 0)) * kTokStride;
+                const int64_t kRow1 = kHeadBase + int64_t(max(id1, 0)) * kTokStride;
                 auto tA = tQ.template slice<32, 16>(d0, 0);
                 auto s = opS.template get_destination_cooperative_tensor<decltype(tA), decltype(tK), float>();
                 for (uint16_t i = 0; i < s.get_capacity(); ++i) {
@@ -269,11 +338,10 @@ enum Qwen4QSAAttnMSL {
                     if (KV_MODE == 3) {
                         const int grp = k0 >> 5;
                         if (id0 >= 0) {
-                            const float sc0 = float(k_sc[row0 * ulong(SC_N) + ulong(grp)]);
+                            const float sc0 = float(k_sc[kScHeadBase + int64_t(id0) * kScTokStride + int64_t(grp) * kScDimStride]);
                             const float b0 = -8.0f * sc0;
-                            device const uchar4* kp0 = (device const uchar4*)(((device const uchar*)k_buf) + row0 * ulong(QD / 2) + ulong(k0 >> 1));
                             for (int j = 0; j < 4; ++j) {
-                                const uchar4 u4 = kp0[j];
+                                const uchar4 u4 = q4q_load_u4((device const uchar*)k_buf, kRow0, (k0 >> 1) + 4 * j, kDimStride);
                                 dst0[2 * j] = half4(fma(float(u4.x & 0xFu), sc0, b0), fma(float(u4.x >> 4), sc0, b0), fma(float(u4.y & 0xFu), sc0, b0), fma(float(u4.y >> 4), sc0, b0));
                                 dst0[2 * j + 1] = half4(fma(float(u4.z & 0xFu), sc0, b0), fma(float(u4.z >> 4), sc0, b0), fma(float(u4.w & 0xFu), sc0, b0), fma(float(u4.w >> 4), sc0, b0));
                             }
@@ -281,11 +349,10 @@ enum Qwen4QSAAttnMSL {
                             for (int j = 0; j < 8; ++j) { dst0[j] = half4(0.0h); }
                         }
                         if (id1 >= 0) {
-                            const float sc1 = float(k_sc[row1 * ulong(SC_N) + ulong(grp)]);
+                            const float sc1 = float(k_sc[kScHeadBase + int64_t(id1) * kScTokStride + int64_t(grp) * kScDimStride]);
                             const float b1 = -8.0f * sc1;
-                            device const uchar4* kp1 = (device const uchar4*)(((device const uchar*)k_buf) + row1 * ulong(QD / 2) + ulong(k0 >> 1));
                             for (int j = 0; j < 4; ++j) {
-                                const uchar4 u4 = kp1[j];
+                                const uchar4 u4 = q4q_load_u4((device const uchar*)k_buf, kRow1, (k0 >> 1) + 4 * j, kDimStride);
                                 dst1[2 * j] = half4(fma(float(u4.x & 0xFu), sc1, b1), fma(float(u4.x >> 4), sc1, b1), fma(float(u4.y & 0xFu), sc1, b1), fma(float(u4.y >> 4), sc1, b1));
                                 dst1[2 * j + 1] = half4(fma(float(u4.z & 0xFu), sc1, b1), fma(float(u4.z >> 4), sc1, b1), fma(float(u4.w & 0xFu), sc1, b1), fma(float(u4.w >> 4), sc1, b1));
                             }
@@ -293,20 +360,34 @@ enum Qwen4QSAAttnMSL {
                             for (int j = 0; j < 8; ++j) { dst1[j] = half4(0.0h); }
                         }
                     } else if (KV_MODE == 1 || KV_MODE == 2) {
-                        const float sc0 = (id0 >= 0) ? float(k_sc[row0 * ulong(SC_N) + ulong(sg)]) : 0.0f;
-                        const float sc1 = (id1 >= 0) ? float(k_sc[row1 * ulong(SC_N) + ulong(sg)]) : 0.0f;
-                        device const char4* kp0 = (device const char4*)(((device const char*)k_buf) + row0 * ulong(QD) + ulong(k0));
-                        device const char4* kp1 = (device const char4*)(((device const char*)k_buf) + row1 * ulong(QD) + ulong(k0));
+                        const float sc0 = (id0 >= 0) ? float(k_sc[kScHeadBase + int64_t(id0) * kScTokStride + int64_t(sg) * kScDimStride]) : 0.0f;
+                        const float sc1 = (id1 >= 0) ? float(k_sc[kScHeadBase + int64_t(id1) * kScTokStride + int64_t(sg) * kScDimStride]) : 0.0f;
                         for (int j = 0; j < 8; ++j) {
-                            dst0[j] = (id0 >= 0) ? half4(float4(kp0[j]) * sc0) : half4(0.0h);
-                            dst1[j] = (id1 >= 0) ? half4(float4(kp1[j]) * sc1) : half4(0.0h);
+                            dst0[j] = (id0 >= 0) ? half4(float4(q4q_load_c4((device const char*)k_buf, kRow0, k0 + 4 * j, kDimStride)) * sc0) : half4(0.0h);
+                            dst1[j] = (id1 >= 0) ? half4(float4(q4q_load_c4((device const char*)k_buf, kRow1, k0 + 4 * j, kDimStride)) * sc1) : half4(0.0h);
                         }
-                    } else {
-                        device const TK* kp0 = ((device const TK*)k_buf) + row0 * ulong(QD) + ulong(k0);
-                        device const TK* kp1 = ((device const TK*)k_buf) + row1 * ulong(QD) + ulong(k0);
+                    } else if (kDimStride == 1) {
+                        device const TK* kp0 = ((device const TK*)k_buf) + kRow0 + int64_t(k0);
+                        device const TK* kp1 = ((device const TK*)k_buf) + kRow1 + int64_t(k0);
                         for (int j = 0; j < 8; ++j) {
                             dst0[j] = (id0 >= 0) ? half4(half(kp0[4 * j]), half(kp0[4 * j + 1]), half(kp0[4 * j + 2]), half(kp0[4 * j + 3])) : half4(0.0h);
                             dst1[j] = (id1 >= 0) ? half4(half(kp1[4 * j]), half(kp1[4 * j + 1]), half(kp1[4 * j + 2]), half(kp1[4 * j + 3])) : half4(0.0h);
+                        }
+                    } else {
+                        for (int j = 0; j < 8; ++j) {
+                            const int kd = k0 + 4 * j;
+                            dst0[j] = (id0 >= 0) ? half4(
+                                half(((device const TK*)k_buf)[kRow0 + int64_t(kd) * kDimStride]),
+                                half(((device const TK*)k_buf)[kRow0 + int64_t(kd + 1) * kDimStride]),
+                                half(((device const TK*)k_buf)[kRow0 + int64_t(kd + 2) * kDimStride]),
+                                half(((device const TK*)k_buf)[kRow0 + int64_t(kd + 3) * kDimStride])
+                            ) : half4(0.0h);
+                            dst1[j] = (id1 >= 0) ? half4(
+                                half(((device const TK*)k_buf)[kRow1 + int64_t(kd) * kDimStride]),
+                                half(((device const TK*)k_buf)[kRow1 + int64_t(kd + 1) * kDimStride]),
+                                half(((device const TK*)k_buf)[kRow1 + int64_t(kd + 2) * kDimStride]),
+                                half(((device const TK*)k_buf)[kRow1 + int64_t(kd + 3) * kDimStride])
+                            ) : half4(0.0h);
                         }
                     }
                     simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -322,17 +403,21 @@ enum Qwen4QSAAttnMSL {
             for (int h = int(sg); h < HPG; h += 4) {
                 const int q0 = h * QCH + int(lane);
                 const int q1 = q0 + 32;
-                const float s0 = (int(lane) < nc) ? (((sp[0][q0] + sp[1][q0]) + (sp[2][q0] + sp[3][q0])) * attnScale) : -INFINITY;
-                const float s1 = (int(lane) + 32 < nc) ? (((sp[0][q1] + sp[1][q1]) + (sp[2][q1] + sp[3][q1])) * attnScale) : -INFINITY;
+                const int c0Id = cid[int(lane)];
+                const int c1Id = cid[int(lane) + 32];
+                const bool valid0 = (int(lane) < nc && c0Id >= 0 && c0Id < kvLen);
+                const bool valid1 = (int(lane) + 32 < nc && c1Id >= 0 && c1Id < kvLen);
+                const float s0 = valid0 ? (((sp[0][q0] + sp[1][q0]) + (sp[2][q0] + sp[3][q0])) * attnScale) : -INFINITY;
+                const float s1 = valid1 ? (((sp[0][q1] + sp[1][q1]) + (sp[2][q1] + sp[3][q1])) * attnScale) : -INFINITY;
                 const float mc = simd_max(max(s0, s1));
                 const float m = max(mrun[h], mc);
-                const float e0 = (int(lane) < nc) ? exp(s0 - m) : 0.0f;
-                const float e1 = (int(lane) + 32 < nc) ? exp(s1 - m) : 0.0f;
+                const float e0 = (valid0 && isfinite(m)) ? exp(s0 - m) : 0.0f;
+                const float e1 = (valid1 && isfinite(m)) ? exp(s1 - m) : 0.0f;
                 p[q0] = half(e0);
                 p[q1] = half(e1);
                 const float lc = simd_sum(e0 + e1);
                 if (lane == 0u) {
-                    const float f = exp(mrun[h] - m);
+                    const float f = (isfinite(mrun[h]) && isfinite(m)) ? exp(mrun[h] - m) : 0.0f;
                     lsum[h] = lsum[h] * f + lc;
                     mrun[h] = m;
                     fac[h] = f;
@@ -345,18 +430,18 @@ enum Qwen4QSAAttnMSL {
             }
             for (int c0v = 0; c0v < QCH; c0v += 32) {
                 const int id = cid[c0v + int(lane)];
-                if (id >= 0) {
-                    const ulong rowi = kvHeadBase + ulong(id);
+                if (id >= 0 && id < kvLen) {
+                    const int64_t vRow = vHeadBase + int64_t(id) * vTokStride;
                     if (KV_MODE == 3) {
-                        const float sc0 = float(v_sc[rowi * ulong(SC_N) + ulong(sg * 2u)]);
-                        const float sc1 = float(v_sc[rowi * ulong(SC_N) + ulong(sg * 2u + 1u)]);
+                        const int64_t vScRow = vScHeadBase + int64_t(id) * vScTokStride;
+                        const float sc0 = float(v_sc[vScRow + int64_t(sg * 2u) * vScDimStride]);
+                        const float sc1 = float(v_sc[vScRow + int64_t(sg * 2u + 1u) * vScDimStride]);
                         const float b0 = -8.0f * sc0;
                         const float b1 = -8.0f * sc1;
-                        device const uchar* vp = ((device const uchar*)v_buf) + rowi * ulong(QD / 2) + ulong(d0 >> 1);
                         for (int j = 0; j < 32; j += 4) {
                             const float sc = (j < 16) ? sc0 : sc1;
                             const float bias = (j < 16) ? b0 : b1;
-                            const uchar4 b4 = *(device const uchar4*)(vp + j);
+                            const uchar4 b4 = q4q_load_u4((device const uchar*)v_buf, vRow, (d0 >> 1) + j, vDimStride);
                             kv_tg[(2 * j + 0) * 32 + int(lane)] = half(fma(float(b4.x & 0xFu), sc, bias));
                             kv_tg[(2 * j + 1) * 32 + int(lane)] = half(fma(float(b4.x >> 4), sc, bias));
                             kv_tg[(2 * j + 2) * 32 + int(lane)] = half(fma(float(b4.y & 0xFu), sc, bias));
@@ -367,11 +452,10 @@ enum Qwen4QSAAttnMSL {
                             kv_tg[(2 * j + 7) * 32 + int(lane)] = half(fma(float(b4.w >> 4), sc, bias));
                         }
                     } else if (KV_MODE == 2) {
-                        const float sc = float(v_sc[rowi * ulong(SC_N) + ulong(sg)]);
+                        const float sc = float(v_sc[vScHeadBase + int64_t(id) * vScTokStride + int64_t(sg) * vScDimStride]);
                         const float bias = -8.0f * sc;
-                        device const uchar* vp = ((device const uchar*)v_buf) + rowi * ulong(QD / 2) + ulong(d0 >> 1);
                         for (int j = 0; j < 32; j += 4) {
-                            const uchar4 b4 = *(device const uchar4*)(vp + j);
+                            const uchar4 b4 = q4q_load_u4((device const uchar*)v_buf, vRow, (d0 >> 1) + j, vDimStride);
                             kv_tg[(2 * j + 0) * 32 + int(lane)] = half(fma(float(b4.x & 0xFu), sc, bias));
                             kv_tg[(2 * j + 1) * 32 + int(lane)] = half(fma(float(b4.x >> 4), sc, bias));
                             kv_tg[(2 * j + 2) * 32 + int(lane)] = half(fma(float(b4.y & 0xFu), sc, bias));
@@ -382,19 +466,22 @@ enum Qwen4QSAAttnMSL {
                             kv_tg[(2 * j + 7) * 32 + int(lane)] = half(fma(float(b4.w >> 4), sc, bias));
                         }
                     } else if (KV_MODE == 1) {
-                        const float sc = float(v_sc[rowi * ulong(SC_N) + ulong(sg)]);
-                        device const char* vp = ((device const char*)v_buf) + rowi * ulong(QD) + ulong(d0);
+                        const float sc = float(v_sc[vScHeadBase + int64_t(id) * vScTokStride + int64_t(sg) * vScDimStride]);
                         for (int j = 0; j < 64; j += 4) {
-                            const char4 v4 = *(device const char4*)(vp + j);
+                            const char4 v4 = q4q_load_c4((device const char*)v_buf, vRow, d0 + j, vDimStride);
                             kv_tg[(j + 0) * 32 + int(lane)] = half(float(v4.x) * sc);
                             kv_tg[(j + 1) * 32 + int(lane)] = half(float(v4.y) * sc);
                             kv_tg[(j + 2) * 32 + int(lane)] = half(float(v4.z) * sc);
                             kv_tg[(j + 3) * 32 + int(lane)] = half(float(v4.w) * sc);
                         }
-                    } else {
-                        device const TV* vp = ((device const TV*)v_buf) + rowi * ulong(QD) + ulong(d0);
+                    } else if (vDimStride == 1) {
+                        device const TV* vp = ((device const TV*)v_buf) + vRow + int64_t(d0);
                         for (int j = 0; j < 64; ++j) {
                             kv_tg[j * 32 + int(lane)] = half(vp[j]);
+                        }
+                    } else {
+                        for (int j = 0; j < 64; ++j) {
+                            kv_tg[j * 32 + int(lane)] = half(((device const TV*)v_buf)[vRow + int64_t(d0 + j) * vDimStride]);
                         }
                     }
                 } else {

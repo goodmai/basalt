@@ -1,3 +1,4 @@
+import AppKit
 import BasaltAppCore
 import BasaltCore
 import SwiftUI
@@ -301,7 +302,16 @@ private struct ComposeReviewMirror: View {
                 Text("compose.review.cli").font(.callout)
                 TextField("Compose file path", text: $path).accessibilityLabel(Text("Compose file path"))
                 if let command = ComposeReviewCLI.mirror(path: path, source: source) {
-                    Text(verbatim: command).font(.callout.monospaced()).textSelection(.enabled)
+                    HStack(alignment: .top, spacing: 8) {
+                        Text(verbatim: command).font(.callout.monospaced()).textSelection(.enabled)
+                        Spacer()
+                        Button("Copy", systemImage: "doc.on.doc") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(command, forType: .string)
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(WorkspaceActionStyle())
+                    }
                 }
                 Text("MCP Mirror").font(.headline)
                 Text("compose.review.mcp").font(.callout)

@@ -237,7 +237,7 @@ private struct LabsInteractiveBoardGridView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            boardGrid(displayed: displayed)
+            boardGrid(displayed: displayed, available: available)
                 .disabled(!available)
             replayControls
                 .disabled(!available)
@@ -269,12 +269,12 @@ private struct LabsInteractiveBoardGridView: View {
         }
     }
 
-    private func boardGrid(displayed: LabsBoardSnapshot) -> some View {
+    private func boardGrid(displayed: LabsBoardSnapshot, available: Bool) -> some View {
         VStack(spacing: 2) {
             ForEach(0..<displayed.kind.rows, id: \.self) { row in
                 HStack(spacing: 2) {
                     ForEach(0..<displayed.kind.columns, id: \.self) { col in
-                        cellView(coord: LabsBoardCoord(row: row, col: col), displayed: displayed)
+                        cellView(coord: LabsBoardCoord(row: row, col: col), displayed: displayed, available: available)
                     }
                 }
             }
@@ -283,25 +283,32 @@ private struct LabsInteractiveBoardGridView: View {
         .accessibilityLabel(Text(verbatim: "\(displayed.kind.displayTitle) board"))
     }
 
-    private func cellView(coord: LabsBoardCoord, displayed: LabsBoardSnapshot) -> some View {
+    private func cellView(coord: LabsBoardCoord, displayed: LabsBoardSnapshot, available: Bool) -> some View {
         let piece = displayed.piece(at: coord)
         let isCursor = store.board.cursor == coord
         let isOrigin = store.board.selectedOrigin == coord
         let darkSquare = (coord.row + coord.col) % 2 == 1
         let symbol = piece.map(LabsBoardAccessibility.pieceDisplaySymbol) ?? ""
-        return ZStack {
-            if let piece {
-                pieceBadge(piece: piece, symbol: symbol)
+        return Button {
+            guard available else { return }
+            Task { await store.handleSquareTap(coord, requestSolverReply: available) }
+        } label: {
+            ZStack {
+                if let piece {
+                    pieceBadge(piece: piece, symbol: symbol)
+                }
             }
-        }
-        .frame(width: 28, height: 28)
-        .background(darkSquare ? Color.secondary.opacity(0.22) : Color.secondary.opacity(0.08), in: .rect(cornerRadius: 4))
-        .overlay {
-            if isCursor || isOrigin {
-                RoundedRectangle(cornerRadius: 4)
-                    .strokeBorder(isOrigin ? Color.orange : Color.accentColor, lineWidth: 2)
+            .frame(width: 28, height: 28)
+            .background(darkSquare ? Color.secondary.opacity(0.22) : Color.secondary.opacity(0.08), in: .rect(cornerRadius: 4))
+            .overlay {
+                if isCursor || isOrigin {
+                    RoundedRectangle(cornerRadius: 4)
+                        .strokeBorder(isOrigin ? Color.orange : Color.accentColor, lineWidth: 2)
+                }
             }
+            .contentShape(.rect)
         }
+        .buttonStyle(.plain)
         .accessibilityLabel(Text(verbatim: coord.notation(in: displayed.kind)))
         .accessibilityValue(Text(verbatim: LabsBoardAccessibility.cellAccessibilityValue(coord: coord, kind: displayed.kind, piece: piece)))
     }
