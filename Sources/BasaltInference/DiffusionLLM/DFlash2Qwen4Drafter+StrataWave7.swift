@@ -66,7 +66,7 @@ public struct DFlash2MMAPack {
 extension DFlash2DraftModel {
     public func makeRingCache() -> DFlashRingKVCache {
         let layerCfg = config.toLayerConfig()
-        return DFlashRingKVCache(
+        var ringCfg = DFlashRingKVCache.Configuration(
             layers: config.numHiddenLayers,
             ringSize: config.ringSize,
             kvHeads: layerCfg.numKeyValueHeads,
@@ -74,6 +74,10 @@ extension DFlash2DraftModel {
             hiddenSize: config.hiddenSize,
             window: config.attentionWindow
         )
+        ringCfg.fullAttentionLayers = Set((config.layerTypes ?? []).enumerated().compactMap { idx, kind in
+            kind == "full_attention" ? idx : nil
+        })
+        return DFlashRingKVCache(ringCfg)
     }
 
     public func ingestContext(
@@ -84,6 +88,11 @@ extension DFlash2DraftModel {
     ) {
         let count = auxHidden.dim(1)
         guard count > 0 else { return }
+        if ingestContextCompiled(
+            auxHidden: auxHidden, startPos: startPos, ringCache: ringCache, recordRowLog: recordRowLog
+        ) {
+            return
+        }
         let actDType: DType = (fc as? QuantizedLinear)?.scales.dtype
             ?? (fc.weight.dtype.isFloatingPoint ? fc.weight.dtype : .bfloat16)
         let fcOut = fc(auxHidden.asType(actDType))
@@ -119,14 +128,29 @@ extension DFlash2DraftModel {
         let anchor = anchorTokens.ndim == 1 ? anchorTokens.reshaped(-1, 1) : anchorTokens
         let masks = MLXArray.full([anchor.dim(0), maskCount], values: MLXArray(Int32(config.maskTokenId)))
         let blockInput = concatenated([anchor.asType(.int32), masks], axis: 1)
+        if let compiled = encodeDraftHiddenIncrementalCompiled(
+            DFlash2CompiledStepRequest(
+                blockInput: blockInput, ringCache: ringCache,
+                queryOffset: queryOffset, draftCount: count, useMetalAttention: useMetalAttention
+            ),
+            targetIO: targetIO
+        ) {
+            return compiled
+        }
         var hidden = targetIO.embedTokens(blockInput)
+        let sharedMasks = sharedMasksForDraftStep(
+            blockLen: blockInput.dim(1), queryOffset: queryOffset,
+            ringCache: ringCache, dtype: hidden.dtype
+        )
         for (idx, layer) in layers.enumerated() {
+            let layerMask = layer.attention.isFullAttention ? sharedMasks.full : sharedMasks.sliding
             hidden = layer.forwardWithRing(
                 hidden,
                 ringCache: ringCache,
                 layerIndex: idx,
                 queryOffset: queryOffset,
-                useMetalAttention: useMetalAttention
+                useMetalAttention: useMetalAttention,
+                sharedMask: layerMask
             )
         }
         return norm(hidden[0..., 1 ..< (1 + count), 0...])

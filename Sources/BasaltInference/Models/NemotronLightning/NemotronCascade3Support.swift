@@ -260,7 +260,7 @@ extension NemotronLightningModel {
         if let cache,
            let compiled = forwardCompiledSingleToken(ids: ids, cache: cache, emitHidden: true, auxConfig: auxConfig)
         {
-            return Self.emittingSingleTokenOutput(compiled, state: state, auxConfig: auxConfig, batch: ids.dim(0))
+            return Self.emittingCompiledOutput(compiled, state: state, auxConfig: auxConfig, batch: ids.dim(0), seqLen: 1)
         }
         backing.recorder.shouldRecord = auxConfig == nil
         backing.recorder.lastOutput = nil
@@ -297,18 +297,20 @@ extension NemotronLightningModel {
         return LMOutput(logits: logits, state: outState)
     }
 
-    private static func emittingSingleTokenOutput(
+    static func emittingCompiledOutput(
         _ compiled: NemotronCompiledStepOutput,
         state: LMOutput.State?,
         auxConfig: AuxCaptureConfig?,
-        batch: Int
+        batch: Int,
+        seqLen: Int
     ) -> LMOutput {
         var outState = state ?? LMOutput.State()
         if let auxConfig {
-            outState[mtpLastHiddenStatesKey] = fuseSingleStepLayers(
+            outState[mtpLastHiddenStatesKey] = fuseCapturedLayers(
                 compiled.captured,
                 auxConfig: auxConfig,
-                batch: batch
+                batch: batch,
+                seqLen: seqLen
             )
         } else if let hidden = compiled.finalHidden {
             outState[mtpLastHiddenStatesKey] = hidden
@@ -316,13 +318,14 @@ extension NemotronLightningModel {
         return LMOutput(logits: compiled.logits, state: outState)
     }
 
-    private static func fuseSingleStepLayers(
+    private static func fuseCapturedLayers(
         _ captured: [Int: MLXArray],
         auxConfig: AuxCaptureConfig,
-        batch: Int
+        batch: Int,
+        seqLen: Int
     ) -> MLXArray? {
         guard !auxConfig.targetLayerIds.isEmpty else { return nil }
-        let expectedShape = [batch, 1, auxConfig.targetHiddenSize]
+        let expectedShape = [batch, seqLen, auxConfig.targetHiddenSize]
         var parts: [MLXArray] = []
         parts.reserveCapacity(auxConfig.targetLayerIds.count)
         for layerID in auxConfig.targetLayerIds {
@@ -399,9 +402,7 @@ extension NemotronLightningModel {
             mamba.recordArmedStep()
         }
     }
-}
 
-extension NemotronLightningModel {
     static func encodeBlockPattern(_ blocks: [String]) throws -> String {
         var pattern = ""
         pattern.reserveCapacity(blocks.count)
@@ -420,7 +421,9 @@ extension NemotronLightningModel {
         }
         return pattern
     }
+}
 
+extension NemotronLightningModel {
     func forwardArmedWithRewind(
         ids: MLXArray,
         cache: [any KVCache],
@@ -428,9 +431,45 @@ extension NemotronLightningModel {
         auxConfig: AuxCaptureConfig?,
         emitHidden: Bool
     ) -> LMOutput {
-        let batch = ids.dim(0)
         let seqLen = ids.dim(1)
         let activeAux = emitHidden ? auxConfig : nil
+        if seqLen > 1,
+           let compiled = forwardCompiledArmedBatch(
+               ids: ids,
+               cache: cache,
+               emitHidden: emitHidden,
+               auxConfig: activeAux
+           )
+        {
+            guard emitHidden else {
+                return LMOutput(logits: compiled.logits, state: state)
+            }
+            return Self.emittingCompiledOutput(
+                compiled,
+                state: state,
+                auxConfig: activeAux,
+                batch: ids.dim(0),
+                seqLen: seqLen
+            )
+        }
+        return forwardArmedSerialWithRewind(
+            ids: ids,
+            cache: cache,
+            state: state,
+            activeAux: activeAux,
+            emitHidden: emitHidden
+        )
+    }
+
+    private func forwardArmedSerialWithRewind(
+        ids: MLXArray,
+        cache: [any KVCache],
+        state: LMOutput.State?,
+        activeAux: AuxCaptureConfig?,
+        emitHidden: Bool
+    ) -> LMOutput {
+        let batch = ids.dim(0)
+        let seqLen = ids.dim(1)
         backing.recorder.shouldRecord = emitHidden && activeAux == nil
         backing.recorder.lastOutput = nil
         defer {

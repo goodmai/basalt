@@ -335,7 +335,7 @@ extension DFlashSidecarAdapter {
         let kvHeads = (dflashDict["num_key_value_heads"] as? Int) ?? (root["num_key_value_heads"] as? Int) ?? heads
         let intermediate = (dflashDict["intermediate_size"] as? Int) ?? (dflashDict["hidden_dim"] as? Int)
             ?? (root["intermediate_size"] as? Int) ?? (hidden * 2)
-        let blockSize = (dflashDict["block_size"] as? Int) ?? (root["block_size"] as? Int) ?? 8
+        let blockSize = try firstExactInt([(dflashDict, "block_size"), (root, "block_size")]) ?? 8
         let maskTokenId = (dflashDict["mask_token_id"] as? Int) ?? (root["mask_token_id"] as? Int) ?? 0
         let layerIds = (dflashDict["target_layer_ids"] as? [Int]) ?? [0]
         var cfg = DFlash2Config(

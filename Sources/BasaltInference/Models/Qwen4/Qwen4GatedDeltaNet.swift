@@ -9,10 +9,12 @@ public final class Qwen4GDNCache: KVCache, Qwen4PLEHistoryCache {
     fileprivate struct Checkpoint {
         let slots: [MLXArray?]
         let offset: Int
+        let engramHostHistory: [Int64]?
     }
 
     private var slots: [MLXArray?] = [nil, nil, nil, nil]
     private var checkpoints: [Checkpoint] = []
+    package var engramHostHistory: [Int64]? = nil
     package var pleHistory = Qwen4PLETokenHistory()
     package var suppressMultiStepCheckpoints = false
     package var verifyWindow: Qwen4GDNVerifyWindow?
@@ -34,7 +36,15 @@ public final class Qwen4GDNCache: KVCache, Qwen4PLEHistoryCache {
 
     public subscript(_ index: Int) -> MLXArray? {
         get { slots[index] }
-        set { slots[index] = newValue }
+        set {
+            slots[index] = newValue
+            if index == 3 { engramHostHistory = nil }
+        }
+    }
+
+    package func setEngramSlot(_ encoded: MLXArray, hostHistory: [Int64]) {
+        slots[3] = encoded
+        engramHostHistory = hostHistory
     }
 
     public func advance(_ steps: Int) {
@@ -47,13 +57,13 @@ public final class Qwen4GDNCache: KVCache, Qwen4PLEHistoryCache {
         verifyWindow = nil
         checkpoints.removeAll(keepingCapacity: true)
         if savingCurrent {
-            checkpoints.append(Checkpoint(slots: slots, offset: offset))
+            checkpoints.append(Checkpoint(slots: slots, offset: offset, engramHostHistory: engramHostHistory))
         }
     }
 
     public func pushCheckpoint() {
         verifyWindow = nil
-        checkpoints.append(Checkpoint(slots: slots, offset: offset))
+        checkpoints.append(Checkpoint(slots: slots, offset: offset, engramHostHistory: engramHostHistory))
         let limit = Self.maximumRewind + 1
         if checkpoints.count > limit {
             checkpoints.removeFirst(checkpoints.count - limit)
@@ -68,6 +78,7 @@ public final class Qwen4GDNCache: KVCache, Qwen4PLEHistoryCache {
         guard let restored = checkpoints.last else { return 0 }
         slots = restored.slots
         offset = restored.offset
+        engramHostHistory = restored.engramHostHistory
         pleHistory.trim(n)
         loopPhaseTracker?.rewind(to: offset)
         return n
@@ -84,6 +95,7 @@ public final class Qwen4GDNCache: KVCache, Qwen4PLEHistoryCache {
             for index in 0 ..< min(4, newValue.count) {
                 slots[index] = newValue[index]
             }
+            engramHostHistory = nil
             checkpoints.removeAll()
         }
     }
@@ -107,10 +119,14 @@ public final class Qwen4GDNCache: KVCache, Qwen4PLEHistoryCache {
         let offset: Int
         fileprivate let checkpoints: [Checkpoint]
         let pleHistory: Qwen4PLETokenHistory
+        let engramHostHistory: [Int64]?
     }
 
     package func takeDecodeSnapshot() -> DecodeSnapshot {
-        DecodeSnapshot(slots: slots, offset: offset, checkpoints: checkpoints, pleHistory: pleHistory)
+        DecodeSnapshot(
+            slots: slots, offset: offset, checkpoints: checkpoints,
+            pleHistory: pleHistory, engramHostHistory: engramHostHistory
+        )
     }
 
     package func restoreDecodeSnapshot(_ snapshot: DecodeSnapshot) {
@@ -118,12 +134,14 @@ public final class Qwen4GDNCache: KVCache, Qwen4PLEHistoryCache {
         offset = snapshot.offset
         checkpoints = snapshot.checkpoints
         pleHistory = snapshot.pleHistory
+        engramHostHistory = snapshot.engramHostHistory
     }
 
     public func copy() -> any KVCache {
         let copied = Qwen4GDNCache()
         copied.slots = slots.map { $0?[.ellipsis] }
         copied.offset = offset
+        copied.engramHostHistory = engramHostHistory
         copied.pleHistory = pleHistory
         copied.verifyWindow = verifyWindow
         copied.loopPhaseTracker = loopPhaseTracker

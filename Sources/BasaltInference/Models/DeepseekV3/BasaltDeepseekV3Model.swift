@@ -16,16 +16,19 @@ final class BasaltDeepseekV3DecoderLayer: Module {
     var mlp: UnaryLayer
     @ModuleInfo(key: "input_layernorm") var inputLayerNorm: RMSNorm
     @ModuleInfo(key: "post_attention_layernorm") var postAttentionLayerNorm: RMSNorm
+    var compiledDecodeExecutions = 0
 
     private let preAttnTrace = CompiledTrace<BasaltDeepseekV3DecoderLayer>(
-        state: { [$0.inputLayerNorm, $0.selfAttn] }
+        state: { [$0.inputLayerNorm, $0.selfAttn] + $0.selfAttn.fusedTraceState }
     ) { layer, args in
         layer.selfAttn.prepareDecodeState(layer.inputLayerNorm(args[0]), ropeOffset: args[1])
     }
 
-    private let postAttnTrace = CompiledTrace<BasaltDeepseekV3DecoderLayer> { layer, args in
+    private let postAttnTrace = CompiledTrace<BasaltDeepseekV3DecoderLayer>(
+        state: { [$0] + $0.postAttnFusedTraceState }
+    ) { layer, args in
         let h = args[0] + layer.selfAttn.finishDecodeOutput(args[1])
-        return [h + layer.mlp(layer.postAttentionLayerNorm(h))]
+        return [h + layer.inlineMLPForward(layer.postAttentionLayerNorm(h))]
     }
 
     init(config: BasaltDeepseekV3Configuration, layerIdx: Int) {
@@ -42,13 +45,52 @@ final class BasaltDeepseekV3DecoderLayer: Module {
         self._postAttentionLayerNorm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
     }
 
-    func prepareFusedPacks() {
+    private var postAttnFusedTraceState: [Module] {
+        var extra = selfAttn.fusedTraceState
+        if let moe = mlp as? BasaltDeepseekV3MoE {
+            extra += moe.fusedTraceState
+        } else if let dense = mlp as? BasaltDeepseekV3MLP {
+            extra += dense.fusedTraceState
+        }
+        return extra
+    }
+
+    private func inlineMLPForward(_ x: MLXArray) -> MLXArray {
+        if let moe = mlp as? BasaltDeepseekV3MoE {
+            return moe.inlineForward(x)
+        }
+        if let dense = mlp as? BasaltDeepseekV3MLP {
+            return dense.inlineForward(x)
+        }
+        return mlp(x)
+    }
+
+    @discardableResult
+    override func update(
+        parameters: ModuleParameters,
+        verify: VerifyUpdate,
+        path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        invalidateCompiledTraces()
+        return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    override func updateModule(key: String, _ value: Any) throws {
+        invalidateCompiledTraces()
+        try super.updateModule(key: key, value)
+    }
+
+    @discardableResult
+    func prepareFusedPacks() -> Bool {
         selfAttn.prepareFusedPacks()
         if let moe = mlp as? BasaltDeepseekV3MoE {
-            moe.prepareFusedPacks()
-        } else if let dense = mlp as? BasaltDeepseekV3MLP {
+            return moe.prepareFusedPacks()
+        }
+        if let dense = mlp as? BasaltDeepseekV3MLP {
             dense.prepareFusedPacks()
         }
+        return false
     }
 
     func callAsFunction(
@@ -78,7 +120,9 @@ final class BasaltDeepseekV3DecoderLayer: Module {
         sharedRopeOffset: MLXArray?
     ) -> MLXArray {
         _ = selfAttn.checkedProjections()
-        prepareFusedPacks()
+        if prepareFusedPacks() {
+            postAttnTrace.invalidate()
+        }
         let offsetArray: MLXArray
         if let sharedRopeOffset {
             offsetArray = sharedRopeOffset
@@ -90,6 +134,7 @@ final class BasaltDeepseekV3DecoderLayer: Module {
                 values
             }
         }
+        compiledDecodeExecutions += 1
         let pre = preAttnTrace(self, [x, offsetArray])
         let (qAbs, qPe, kvLatent, kPe) = (pre[0], pre[1], pre[2], pre[3])
         let (latent, pe) = cache.update(keys: kvLatent, values: kPe)
@@ -195,7 +240,9 @@ public final class BasaltDeepseekV3Model: Module, LLMModel, KVCacheDimensionProv
     public func prepare() throws {
         for layer in model.layers {
             try layer.selfAttn.validateProjections(context: "deepseek_v3")
-            layer.prepareFusedPacks()
+            if layer.prepareFusedPacks() {
+                Memory.clearCache()
+            }
         }
     }
 

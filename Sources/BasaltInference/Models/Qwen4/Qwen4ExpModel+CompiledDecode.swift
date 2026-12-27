@@ -169,7 +169,7 @@ extension Qwen4ExpDecoderLayer {
         }
     }
 
-    private static func hasUntraced(_ modules: [Module]) -> Bool {
+    static func hasUntraced(_ modules: [Module]) -> Bool {
         modules.contains { mod in
             mod.namedModules().contains { $0.1 is UntracedModule }
         }

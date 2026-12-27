@@ -7,10 +7,14 @@ import BasaltCore
 
 package final class RecordingRMSNorm: RMSNorm {
     var shouldRecord = false
+    var keepLastRowOnly = false
     var lastOutput: MLXArray?
 
     override public func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let y = super.callAsFunction(x)
+        let input = (keepLastRowOnly && x.ndim >= 2 && x.dim(-2) > 1)
+            ? x[.ellipsis, (-1)..., 0...]
+            : x
+        let y = super.callAsFunction(input)
         if shouldRecord {
             lastOutput = y
         }
@@ -481,5 +485,38 @@ public final class NemotronLightningModel: Module, LLMModel, KVCacheDimensionPro
         }
         let rewritten = try JSONSerialization.data(withJSONObject: json)
         return (rewritten, metadata)
+    }
+}
+
+extension NemotronLightningModel {
+    public func prepare(
+        _ input: LMInput,
+        cache: [KVCache],
+        state: LMOutput.State?,
+        prefill: PrefillParameters
+    ) throws -> PrepareResult {
+        let singleSequence = (input.text.tokens.ndim < 2 || input.text.tokens.dim(0) == 1)
+            && input.text.sequenceLengths == nil
+        let pruneHead = !training
+            && singleSequence
+            && prefill.lastRowLogitsOnly
+            && state?[mtpEmitFlagKey] != true
+            && currentBasaltForwardProbe == nil
+            && !Self.hasArmedMamba(in: cache)
+        guard pruneHead else {
+            return .tokens(try prefillAllButTail(input, cache: cache, state: state, prefill: prefill))
+        }
+        backing.recorder.keepLastRowOnly = true
+        defer { backing.recorder.keepLastRowOnly = false }
+        let tail = try prefillAllButTail(input, cache: cache, state: state, prefill: prefill)
+        let tailLength = tail.tokens.ndim == 0 ? 0 : tail.tokens.dim(-1)
+        guard tailLength > 1 else { return .tokens(tail) }
+        let ids = tail.tokens.ndim == 1 ? tail.tokens[.newAxis] : tail.tokens
+        let logits = withPreparedCache(cache, lengths: tail.sequenceLengths) {
+            callAsFunction(ids, cache: cache.isEmpty ? nil : cache)
+        }
+        let total = input.text.tokens.size
+        prefill.progress?(total, total)
+        return .logits(LMOutput(logits: logits, state: state))
     }
 }

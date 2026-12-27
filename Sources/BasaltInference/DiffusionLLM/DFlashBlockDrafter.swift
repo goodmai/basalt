@@ -21,6 +21,7 @@ public struct DFlashConfig: Codable, Equatable, Sendable {
     public var attentionWindow: Int = 2048
     public var ringSize: Int = 2064
     public var headDimOverride: Int? = nil
+    public var layerTypes: [String]? = nil
 
     public init(
         hiddenSize: Int = 64,
@@ -56,6 +57,7 @@ final class DFlashAttention: Module {
     let rope: RoPE
     let attentionWindow: Int
     let causalWithinBlock: Bool
+    let isFullAttention: Bool
     let rmsNormEps: Float
     let ropeTheta: Float
 
@@ -66,7 +68,7 @@ final class DFlashAttention: Module {
     @ModuleInfo(key: "q_norm") var qNorm: RMSNorm
     @ModuleInfo(key: "k_norm") var kNorm: RMSNorm
 
-    init(_ config: DFlashConfig) {
+    init(_ config: DFlashConfig, isFullAttention: Bool = false) {
         let heads = max(1, config.numAttentionHeads)
         let rawKV = max(1, min(heads, config.numKeyValueHeads))
         let kvHeads = heads.isMultiple(of: rawKV) ? rawKV : heads
@@ -78,6 +80,7 @@ final class DFlashAttention: Module {
         self.rope = RoPE(dimensions: dim, traditional: false, base: config.ropeTheta)
         self.attentionWindow = max(1, config.attentionWindow)
         self.causalWithinBlock = config.causalWithinBlock
+        self.isFullAttention = isFullAttention
         self.rmsNormEps = config.rmsNormEps
         self.ropeTheta = config.ropeTheta
         self._wq.wrappedValue = Linear(config.hiddenSize, heads * dim, bias: false)
@@ -109,6 +112,7 @@ extension DFlashAttention {
                 floorPos: 0,
                 window: attentionWindow,
                 causalWithinBlock: causalWithinBlock,
+                isFullAttention: isFullAttention,
                 dtype: q.dtype
             )
         )
@@ -151,8 +155,9 @@ final class DFlashLayer: Module {
     @ModuleInfo(key: "input_layernorm") var inputLayerNorm: RMSNorm
     @ModuleInfo(key: "post_attention_layernorm") var postAttentionLayerNorm: RMSNorm
 
-    init(_ config: DFlashConfig) {
-        self._attention.wrappedValue = DFlashAttention(config)
+    init(_ config: DFlashConfig, layerIndex: Int = 0) {
+        let isFull = config.layerTypes.flatMap { layerIndex < $0.count ? $0[layerIndex] == "full_attention" : nil } ?? false
+        self._attention.wrappedValue = DFlashAttention(config, isFullAttention: isFull)
         self._attentionConv.wrappedValue = config.useDynamicConv
             ? DFlash2DynamicConv2Tap(hiddenSize: config.hiddenSize, groupSize: config.convGroupSize) : nil
         self._mlp.wrappedValue = DFlashMLP(config)
@@ -194,7 +199,7 @@ public final class DFlashDraftModel: Module {
         self._contextNorm.wrappedValue = RMSNorm(dimensions: config.targetHiddenSize, eps: config.rmsNormEps)
         self._contextProj.wrappedValue = Linear(config.targetHiddenSize, config.hiddenSize, bias: false)
         var builtLayers: [DFlashLayer] = []
-        for _ in 0 ..< config.numHiddenLayers { builtLayers.append(DFlashLayer(config)) }
+        for idx in 0 ..< config.numHiddenLayers { builtLayers.append(DFlashLayer(config, layerIndex: idx)) }
         self._layers.wrappedValue = builtLayers
         self._norm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
         self._lmHead.wrappedValue = Linear(config.hiddenSize, config.vocabularySize, bias: false)

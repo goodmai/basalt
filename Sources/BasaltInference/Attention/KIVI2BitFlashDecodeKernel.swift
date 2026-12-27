@@ -14,11 +14,18 @@ package struct KIVI2BitFlashDecodeView {
     package let headDim: Int
     package let quantizedTokens: Int
     package let tailTokens: Int
+    package var activeChunks: Int? = nil
+
+    package var numChunks: Int {
+        activeChunks ?? (kMins.ndim >= 3 ? kMins.dim(2) : 0)
+    }
 }
 
 package enum KIVI2BitFlashDecodeKernel {
     package static let simdGroups = 8
     package static let maxHeadDim = 512
+    package static let singlePassTokenLimit = 512
+    package static let maxSplits = 16
     private static let supportedQDTypes: Set<DType> = [.float16, .bfloat16, .float32]
     private static let supportedScaleDTypes: Set<DType> = [.float16, .float32]
 
@@ -34,42 +41,122 @@ package enum KIVI2BitFlashDecodeKernel {
         guard Device.defaultDevice() == .gpu,
               scale.isFinite,
               hasValidInputs(q: q, view: view) else { return nil }
-        let batch = q.dim(0)
-        let numHeads = q.dim(1)
+        let params = MLXArray([scale, 0, 0, 0, 0, 0, 0, 0])
+        if view.quantizedTokens <= singlePassTokenLimit {
+            return runSinglePass(q: q, view: view, params: params)
+        }
+        return runSplitKV(q: q, view: view, params: params)
+    }
+
+    private struct DispatchPlan {
+        let batch, numHeads, numKVHeads, headDim, packedCols: Int
+        let qBufLen, cBufLen, tailBufLen, headsPerTG, totalGroups, chunks: Int
+        let useVec4: Bool
+    }
+
+    private static func makePlan(q: MLXArray, view: KIVI2BitFlashDecodeView) -> DispatchPlan {
+        let (batch, numHeads, headDim) = (q.dim(0), q.dim(1), q.dim(2))
         let numKVHeads = view.kPacked.dim(1)
-        let headDim = q.dim(2)
-        let packedCols = view.kPacked.dim(3)
-        let numChunks = view.kMins.dim(2)
-        let tailBufLen = view.tailK.dim(2)
-        let chunks = max(1, (headDim + 31) / 32)
+        let gqaRatio = numHeads / numKVHeads
+        let maxG = headDim <= 128 ? 4 : (headDim <= 256 ? 2 : 1)
+        var headsPerTG = 1
+        for candidate in stride(from: min(maxG, gqaRatio), through: 1, by: -1) where gqaRatio.isMultiple(of: candidate) {
+            headsPerTG = candidate
+            break
+        }
+        let subGroups = gqaRatio / headsPerTG
+        let useVec4 = headDim >= 128 && headDim.isMultiple(of: 128)
+        let chunks = useVec4 ? (headDim / 128) : max(1, (headDim + 31) / 32)
+        return DispatchPlan(
+            batch: batch, numHeads: numHeads, numKVHeads: numKVHeads,
+            headDim: headDim, packedCols: view.kPacked.dim(3),
+            qBufLen: view.kPacked.dim(2), cBufLen: view.kMins.dim(2), tailBufLen: view.tailK.dim(2),
+            headsPerTG: headsPerTG, totalGroups: numKVHeads * subGroups, chunks: chunks, useVec4: useVec4
+        )
+    }
+
+    private static func runSinglePass(
+        q: MLXArray,
+        view: KIVI2BitFlashDecodeView,
+        params: MLXArray
+    ) -> MLXArray {
+        let p = makePlan(q: q, view: view)
+        let nsg = view.quantizedTokens >= 64 ? 4 : (view.quantizedTokens >= 8 ? 2 : 1)
         let shapes = MLXArray([
-            Int32(batch), Int32(numHeads), Int32(numKVHeads), Int32(headDim),
-            Int32(packedCols), Int32(numChunks), Int32(view.quantizedTokens),
-            Int32(view.tailTokens), Int32(tailBufLen),
+            Int32(p.batch), Int32(p.numHeads), Int32(p.numKVHeads), Int32(p.headDim),
+            Int32(p.packedCols), Int32(view.numChunks), Int32(view.quantizedTokens),
+            Int32(view.tailTokens), Int32(p.tailBufLen), Int32(p.qBufLen), Int32(p.cBufLen), Int32(1),
         ])
-        let params = MLXArray([scale])
-        return kivi2FlashDecodeKernel(
+        let kernel = p.useVec4 ? kivi2SingleVec4Kernel : kivi2SingleScalarKernel
+        return kernel(
             [
-                contiguous(q),
-                contiguous(view.kPacked), contiguous(view.kMins), contiguous(view.kScales),
-                contiguous(view.vPacked), contiguous(view.vMins), contiguous(view.vScales),
-                contiguous(view.tokenChunkIds),
-                contiguous(view.tailK), contiguous(view.tailV),
+                q, view.kPacked, view.kMins, view.kScales,
+                view.vPacked, view.vMins, view.vScales,
+                view.tokenChunkIds, view.tailK, view.tailV,
                 shapes, params,
             ],
             template: [
-                ("T", q.dtype),
-                ("S", view.kMins.dtype),
-                ("CHUNKS", chunks),
-                ("NSG", simdGroups),
+                ("T", q.dtype), ("S", view.kMins.dtype),
+                ("CHUNKS", p.chunks), ("NSG", nsg), ("G_TG", p.headsPerTG),
             ],
-            grid: (simdGroups * 32, numHeads, batch),
-            threadGroup: (simdGroups * 32, 1, 1),
-            outputShapes: [[batch, numHeads, headDim]],
+            grid: (nsg * 32, p.totalGroups, p.batch),
+            threadGroup: (nsg * 32, 1, 1),
+            outputShapes: [[p.batch, p.numHeads, p.headDim]],
             outputDTypes: [q.dtype]
         )[0]
     }
 
+    private static func runSplitKV(
+        q: MLXArray,
+        view: KIVI2BitFlashDecodeView,
+        params: MLXArray
+    ) -> MLXArray {
+        let p = makePlan(q: q, view: view)
+        let safeMax = min(maxSplits, max(1, Int(Int32.max) / max(1, p.batch)))
+        let ideal = max(1, (128 + p.totalGroups - 1) / p.totalGroups)
+        let byTokens = max(2, (view.quantizedTokens + 255) / 256)
+        let splits = min(safeMax, min(ideal, byTokens))
+        let nsg = 4
+        let shapes = MLXArray([
+            Int32(p.batch), Int32(p.numHeads), Int32(p.numKVHeads), Int32(p.headDim),
+            Int32(p.packedCols), Int32(view.numChunks), Int32(view.quantizedTokens),
+            Int32(view.tailTokens), Int32(p.tailBufLen), Int32(p.qBufLen), Int32(p.cBufLen), Int32(splits),
+        ])
+        let p1Kernel = p.useVec4 ? kivi2SplitP1Vec4Kernel : kivi2SplitP1ScalarKernel
+        let parts = p1Kernel(
+            [
+                q, view.kPacked, view.kMins, view.kScales,
+                view.vPacked, view.vMins, view.vScales,
+                view.tokenChunkIds, shapes, params,
+            ],
+            template: [
+                ("T", q.dtype), ("S", view.kMins.dtype),
+                ("CHUNKS", p.chunks), ("NSG", nsg), ("G_TG", p.headsPerTG),
+            ],
+            grid: (nsg * 32, p.totalGroups, p.batch * splits),
+            threadGroup: (nsg * 32, 1, 1),
+            outputShapes: [
+                [p.batch, p.numHeads, splits],
+                [p.batch, p.numHeads, splits],
+                [p.batch, p.numHeads, splits, p.headDim],
+            ],
+            outputDTypes: [.float32, .float32, .float32]
+        )
+        return kivi2SplitP2Kernel(
+            [q, parts[0], parts[1], parts[2], view.tailK, view.tailV, shapes, params],
+            template: [
+                ("T", q.dtype), ("CHUNKS", max(1, (p.headDim + 31) / 32)),
+                ("HAS_TAIL", view.tailTokens > 0),
+            ],
+            grid: (32, p.numHeads, p.batch),
+            threadGroup: (32, 1, 1),
+            outputShapes: [[p.batch, p.numHeads, p.headDim]],
+            outputDTypes: [q.dtype]
+        )[0]
+    }
+}
+
+extension KIVI2BitFlashDecodeKernel {
     private static func hasValidRanksAndDTypes(q: MLXArray, view: KIVI2BitFlashDecodeView) -> Bool {
         hasValidRanks(q: q, view: view) && hasValidDTypes(q: q, view: view)
     }
@@ -97,219 +184,89 @@ package enum KIVI2BitFlashDecodeKernel {
         let (batch, numHeads, headDim) = (q.dim(0), q.dim(1), q.dim(2))
         let numKVHeads = view.kPacked.dim(1)
         let qTokens = view.quantizedTokens
-        let numChunks = view.kMins.dim(2)
+        let numChunks = view.numChunks
+        let qBufLen = view.kPacked.dim(2)
+        let cBufLen = view.kMins.dim(2)
         let packedCols = (headDim + 3) / 4
         let tailBufLen = view.tailK.dim(2)
         let limit = Int(Int32.max)
         guard batch > 0, numHeads > 0, numKVHeads > 0, headDim > 0, headDim <= maxHeadDim,
               qTokens > 0, numChunks > 0, packedCols > 0,
+              qBufLen >= qTokens, cBufLen >= numChunks,
               view.tailTokens >= 0, tailBufLen >= max(1, view.tailTokens),
               numHeads % numKVHeads == 0, view.headDim == headDim,
               batch <= limit, numHeads <= limit, numKVHeads <= limit,
-              qTokens <= limit, numChunks <= limit, view.tailTokens <= limit, tailBufLen <= limit else {
-            return false
-        }
-        return view.kPacked.shape == [batch, numKVHeads, qTokens, packedCols]
-            && view.vPacked.shape == [batch, numKVHeads, qTokens, packedCols]
-            && view.kMins.shape == [batch, numKVHeads, numChunks, headDim]
-            && view.kScales.shape == [batch, numKVHeads, numChunks, headDim]
-            && view.vMins.shape == [batch, numKVHeads, qTokens]
-            && view.vScales.shape == [batch, numKVHeads, qTokens]
-            && view.tokenChunkIds.shape == [qTokens]
+              qBufLen <= limit, cBufLen <= limit, view.tailTokens <= limit, tailBufLen <= limit
+        else { return false }
+        return view.kPacked.shape == [batch, numKVHeads, qBufLen, packedCols]
+            && view.vPacked.shape == [batch, numKVHeads, qBufLen, packedCols]
+            && view.kMins.shape == [batch, numKVHeads, cBufLen, headDim]
+            && view.kScales.shape == [batch, numKVHeads, cBufLen, headDim]
+            && view.vMins.shape == [batch, numKVHeads, qBufLen]
+            && view.vScales.shape == [batch, numKVHeads, qBufLen]
+            && view.tokenChunkIds.dim(0) >= qTokens
             && view.tailK.shape == [batch, numKVHeads, tailBufLen, headDim]
             && view.tailV.shape == [batch, numKVHeads, tailBufLen, headDim]
     }
 }
 
-private let kivi2DecodeHeader = """
-    #include <metal_math>
-    #include <metal_simdgroup>
-
-    inline bool basalt_kivi_is_nan(float v) {
-        const uint bits = as_type<uint>(v);
-        return (bits & 0x7F800000u) == 0x7F800000u && (bits & 0x007FFFFFu) != 0u;
-    }
-
-    inline float basalt_kivi_unpack(uchar byte, int d) {
-        return float((uint(byte) >> uint((d & 3) * 2)) & 3u);
-    }
-    """
-
-private let kivi2FlashDecodeSource = """
-    const int sg = int(simdgroup_index_in_threadgroup);
-    const int lane = int(thread_index_in_simdgroup);
-    const int h = int(threadgroup_position_in_grid.y);
-    const int b = int(threadgroup_position_in_grid.z);
-    const int B = int(shapes[0]);
-    const int H = int(shapes[1]);
-    const int HKV = int(shapes[2]);
-    const int D = int(shapes[3]);
-    const int PC = int(shapes[4]);
-    const int NC = int(shapes[5]);
-    const int Q = int(shapes[6]);
-    const int TL = int(shapes[7]);
-    const int TB = int(shapes[8]);
-    if (b >= B || h >= H) { return; }
-
-    const size_t q_base = (size_t(b) * size_t(H) + size_t(h)) * size_t(D);
-    if (Q <= 0 && TL <= 0) {
-        if (sg == 0) {
-            for (int c = 0; c < CHUNKS; ++c) {
-                const int d = c * 32 + lane;
-                if (d < D) { out[q_base + size_t(d)] = static_cast<T>(0.0f); }
-            }
-        }
-        return;
-    }
-
-    const int kv_head = h / (H / HKV);
-    const size_t uD = size_t(D);
-    const size_t uPC = size_t(PC);
-    const size_t uQ = (Q > 0) ? size_t(Q) : size_t(0);
-    const size_t uTL = (TL > 0) ? size_t(TL) : size_t(0);
-    const size_t uNC = size_t(NC);
-    const size_t uTB = size_t(TB);
-    const float attn_scale = float(params[0]);
-
-    const size_t bh = size_t(b) * size_t(HKV) + size_t(kv_head);
-    const size_t p_row = bh * uQ * uPC;
-    const size_t km_row = bh * uNC * uD;
-    const size_t vm_row = bh * uQ;
-    const size_t t_row = bh * uTB * uD;
-
-    float q_reg[CHUNKS];
-    float o_acc[CHUNKS];
-    for (int c = 0; c < CHUNKS; ++c) {
-        const int d = c * 32 + lane;
-        q_reg[c] = (d < D) ? float(q_in[q_base + size_t(d)]) : 0.0f;
-        o_acc[c] = 0.0f;
-    }
-
-    float m_run = -INFINITY;
-    float l_run = 0.0f;
-    for (size_t pos = size_t(sg); pos < uQ; pos += size_t(NSG)) {
-        const int cidx = int(token_chunk_ids[pos]);
-        if (cidx < 0 || cidx >= NC) { continue; }
-        const size_t kp_base = p_row + pos * uPC;
-        const size_t km_base = km_row + size_t(cidx) * uD;
-        float dot_part = 0.0f;
-        for (int c = 0; c < CHUNKS; ++c) {
-            const int d = c * 32 + lane;
-            if (d < D) {
-                const float code = basalt_kivi_unpack(k_packed[kp_base + size_t(d >> 2)], d);
-                const float kv = float(static_cast<T>(float(k_mins[km_base + size_t(d)]) + code * float(k_scales[km_base + size_t(d)])));
-                dot_part = fma(q_reg[c], kv, dot_part);
-            }
-        }
-        const float score = simd_sum(dot_part) * attn_scale;
-        const bool bad = basalt_kivi_is_nan(m_run) || basalt_kivi_is_nan(score);
-        const float m_new = bad ? NAN : metal::max(m_run, score);
-        const bool active = bad || (m_new != -INFINITY);
-        const float alpha = bad ? NAN : ((m_run != -INFINITY && active) ? metal::exp(m_run - m_new) : 0.0f);
-        const float beta = bad ? NAN : ((active && score != -INFINITY) ? metal::exp(score - m_new) : 0.0f);
-        l_run = fma(l_run, alpha, beta);
-        m_run = m_new;
-        const float v_min = float(v_mins[vm_row + pos]);
-        const float v_sc = float(v_scales[vm_row + pos]);
-        for (int c = 0; c < CHUNKS; ++c) {
-            const int d = c * 32 + lane;
-            if (d < D) {
-                const float code = basalt_kivi_unpack(v_packed[kp_base + size_t(d >> 2)], d);
-                const float vv = float(static_cast<T>(v_min + code * v_sc));
-                o_acc[c] = fma(beta, vv, o_acc[c] * alpha);
-            }
-        }
-    }
-
-    for (size_t tpos = size_t(sg); tpos < uTL; tpos += size_t(NSG)) {
-        const size_t tk_base = t_row + tpos * uD;
-        float dot_part = 0.0f;
-        for (int c = 0; c < CHUNKS; ++c) {
-            const int d = c * 32 + lane;
-            if (d < D) {
-                dot_part = fma(q_reg[c], float(tail_k[tk_base + size_t(d)]), dot_part);
-            }
-        }
-        const float score = simd_sum(dot_part) * attn_scale;
-        const bool bad = basalt_kivi_is_nan(m_run) || basalt_kivi_is_nan(score);
-        const float m_new = bad ? NAN : metal::max(m_run, score);
-        const bool active = bad || (m_new != -INFINITY);
-        const float alpha = bad ? NAN : ((m_run != -INFINITY && active) ? metal::exp(m_run - m_new) : 0.0f);
-        const float beta = bad ? NAN : ((active && score != -INFINITY) ? metal::exp(score - m_new) : 0.0f);
-        l_run = fma(l_run, alpha, beta);
-        m_run = m_new;
-        for (int c = 0; c < CHUNKS; ++c) {
-            const int d = c * 32 + lane;
-            if (d < D) {
-                o_acc[c] = fma(beta, float(tail_v[tk_base + size_t(d)]), o_acc[c] * alpha);
-            }
-        }
-    }
-
-    threadgroup float sm_m[NSG];
-    threadgroup float sm_l[NSG];
-    threadgroup float sm_o[NSG * 32];
-    if (lane == 0) {
-        sm_m[sg] = m_run;
-        sm_l[sg] = l_run;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    float m_glob = -INFINITY;
-    bool any_nan = false;
-    for (int s = 0; s < NSG; ++s) {
-        const float ms = sm_m[s];
-        const float ls = sm_l[s];
-        if (basalt_kivi_is_nan(ms) || basalt_kivi_is_nan(ls)) {
-            any_nan = true;
-        } else if (ms > m_glob) {
-            m_glob = ms;
-        }
-    }
-    float l_glob = 0.0f;
-    float weights[NSG];
-    if (any_nan) {
-        m_glob = NAN;
-        l_glob = NAN;
-        for (int s = 0; s < NSG; ++s) { weights[s] = NAN; }
-    } else {
-        for (int s = 0; s < NSG; ++s) {
-            const float ms = sm_m[s];
-            const float ls = sm_l[s];
-            const float w = (ms != -INFINITY && m_glob != -INFINITY) ? metal::exp(ms - m_glob) : 0.0f;
-            weights[s] = w;
-            l_glob = fma(ls, w, l_glob);
-        }
-    }
-    const float inv_l = any_nan ? NAN : ((l_glob > 0.0f && m_glob != -INFINITY) ? metal::precise::divide(1.0f, l_glob) : 0.0f);
-    for (int c = 0; c < CHUNKS; ++c) {
-        sm_o[sg * 32 + lane] = o_acc[c];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0) {
-            const int d = c * 32 + lane;
-            if (d < D) {
-                float sum_o = 0.0f;
-                for (int s = 0; s < NSG; ++s) {
-                    sum_o = fma(sm_o[s * 32 + lane], weights[s], sum_o);
-                }
-                out[q_base + size_t(d)] = static_cast<T>(sum_o * inv_l);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    """
-
-private let kivi2FlashDecodeKernel = MLXFast.metalKernel(
-    name: "basalt_kivi2_flash_decode_sdpa",
+private let kivi2SingleVec4Kernel = MLXFast.metalKernel(
+    name: "basalt_kivi2_gqa_vec4_single",
     inputNames: [
-        "q_in",
-        "k_packed", "k_mins", "k_scales",
+        "q_in", "k_packed", "k_mins", "k_scales",
         "v_packed", "v_mins", "v_scales",
-        "token_chunk_ids",
-        "tail_k", "tail_v",
-        "shapes", "params",
+        "token_chunk_ids", "tail_k", "tail_v", "shapes", "params",
     ],
     outputNames: ["out"],
-    source: kivi2FlashDecodeSource,
-    header: kivi2DecodeHeader
+    source: KIVI2BitFlashDecodeMSL.singleVec4Source,
+    header: KIVI2BitFlashDecodeMSL.header,
+    ensureRowContiguous: true
+)
+
+private let kivi2SingleScalarKernel = MLXFast.metalKernel(
+    name: "basalt_kivi2_gqa_scalar_single",
+    inputNames: [
+        "q_in", "k_packed", "k_mins", "k_scales",
+        "v_packed", "v_mins", "v_scales",
+        "token_chunk_ids", "tail_k", "tail_v", "shapes", "params",
+    ],
+    outputNames: ["out"],
+    source: KIVI2BitFlashDecodeMSL.singleScalarSource,
+    header: KIVI2BitFlashDecodeMSL.header,
+    ensureRowContiguous: true
+)
+
+private let kivi2SplitP1Vec4Kernel = MLXFast.metalKernel(
+    name: "basalt_kivi2_gqa_vec4_split_p1",
+    inputNames: [
+        "q_in", "k_packed", "k_mins", "k_scales",
+        "v_packed", "v_mins", "v_scales",
+        "token_chunk_ids", "shapes", "params",
+    ],
+    outputNames: ["part_m", "part_l", "part_o"],
+    source: KIVI2BitFlashDecodeMSL.splitP1Vec4Source,
+    header: KIVI2BitFlashDecodeMSL.header,
+    ensureRowContiguous: true
+)
+
+private let kivi2SplitP1ScalarKernel = MLXFast.metalKernel(
+    name: "basalt_kivi2_gqa_scalar_split_p1",
+    inputNames: [
+        "q_in", "k_packed", "k_mins", "k_scales",
+        "v_packed", "v_mins", "v_scales",
+        "token_chunk_ids", "shapes", "params",
+    ],
+    outputNames: ["part_m", "part_l", "part_o"],
+    source: KIVI2BitFlashDecodeMSL.splitP1ScalarSource,
+    header: KIVI2BitFlashDecodeMSL.header,
+    ensureRowContiguous: true
+)
+
+private let kivi2SplitP2Kernel = MLXFast.metalKernel(
+    name: "basalt_kivi2_split_p2",
+    inputNames: ["q_in", "part_m", "part_l", "part_o", "tail_k", "tail_v", "shapes", "params"],
+    outputNames: ["out"],
+    source: KIVI2BitFlashDecodeMSL.splitP2Source,
+    header: KIVI2BitFlashDecodeMSL.header,
+    ensureRowContiguous: true
 )

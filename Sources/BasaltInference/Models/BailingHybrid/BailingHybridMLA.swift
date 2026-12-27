@@ -16,6 +16,8 @@ package final class BailingHybridMLAAttention: Module {
     let gateGranularity: String?
     let scale: Float
     let rope: (any RoPELayer)?
+    let fusedInProj = BailingFusedLinearGroup()
+    let absorptionCache = BailingHybridMLAAbsorptionCache()
 
     @ModuleInfo(key: "q_proj") var qProj: Linear?
     @ModuleInfo(key: "q_a_proj") var qAProj: Linear?
@@ -75,6 +77,22 @@ package final class BailingHybridMLAAttention: Module {
 
         self._dense.wrappedValue = Linear(config.numAttentionHeads * config.vHeadDim, hidden, bias: bias)
         self.rope = Self.makeRoPE(config)
+    }
+
+    @discardableResult
+    public override func update(
+        parameters: ModuleParameters,
+        verify: VerifyUpdate,
+        path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        invalidateCompiledTraces()
+        return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    public override func updateModule(key: String, _ value: Any) throws {
+        invalidateCompiledTraces()
+        try super.updateModule(key: key, value)
     }
 
     package func callAsFunction(
@@ -271,10 +289,13 @@ extension BailingHybridMLAAttention {
         let queries: MLXArray
         let keys: MLXArray
         if let qNope = ctx.qNope, qkNopeHeadDim > 0 {
-            guard let qAbs = BailingHybridMLAAbsorption.embedQuery(
-                qNope, kvBProj: kvBProj, heads: numHeads, nopeDim: qkNopeHeadDim, vDim: vHeadDim
-            ) else { return nil }
+            guard let qAbs = embedAbsorbedQuery(qNope) else { return nil }
             if let qPe = ctx.qPe, let cachedKPe = ctx.cachedKPe {
+                if let fast = attendFusedAbsorbedDecode(
+                    qAbs: qAbs, qPe: qPe, latent: ctx.cachedLatent, pe: cachedKPe, mask: mask
+                ) {
+                    return fast
+                }
                 queries = concatenated([qAbs, qPe], axis: -1)
                 keys = concatenated([ctx.cachedLatent, cachedKPe], axis: -1)
             } else {
@@ -289,8 +310,7 @@ extension BailingHybridMLAAttention {
         }
         let latentOut = MLXFast.scaledDotProductAttention(
             queries: queries, keys: keys, values: ctx.cachedLatent, scale: scale, mask: mask)
-        return BailingHybridMLAAbsorption.unembedOutput(
-            latentOut, kvBProj: kvBProj, heads: numHeads, nopeDim: qkNopeHeadDim, vDim: vHeadDim)
+        return unembedAbsorbedOutput(latentOut)
     }
 
     private func attendSparseAbsorbed(
@@ -435,6 +455,13 @@ extension BailingHybridMLAAttention {
             return !list.isEmpty
         case .causal, .none:
             return false
+        }
+    }
+
+    static func maskIsNoneOrCausal(_ mask: MLXFast.ScaledDotProductAttentionMaskMode) -> Bool {
+        switch mask {
+        case .none, .causal: true
+        case .array, .arrays: false
         }
     }
 

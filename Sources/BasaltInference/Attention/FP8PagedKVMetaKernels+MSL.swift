@@ -1,9 +1,24 @@
 import MLX
 
 enum FP8PagedKVMetaMSL {
-    static let header = """
+    static let e4m3fnLUTDeclaration: String = {
+        let entries = (0 ..< 256).map { raw in
+            let bits = FP8PagedKVMetaKernels.e4m3fnToFloat(UInt8(raw)).bitPattern
+            return "0x" + String(bits, radix: 16, uppercase: true) + "u"
+        }.joined(separator: ",")
+        return "constant uint kBasaltE4M3FNBits[256] = {\(entries)};\n"
+    }()
+
+    static let header: String = """
         #include <metal_math>
         #include <metal_simdgroup>
+        """ + "\n" + e4m3fnLUTDeclaration + """
+        constant float kBasaltFP8NegMax = -3.4028234663852886e+38f;
+
+        inline bool basalt_fp8_is_nan(float v) {
+            const uint bits = as_type<uint>(v);
+            return (bits & 0x7FFFFFFFu) > 0x7F800000u;
+        }
 
         template <typename P>
         inline int basalt_fp8_load_int(P ptr, size_t idx) {
@@ -15,68 +30,57 @@ enum FP8PagedKVMetaMSL {
             return float(ptr[idx]);
         }
 
-        inline float basalt_e4m3fn_to_float(uchar bits) {
-            const uint s = uint(bits >> 7);
-            const uint e = uint((bits >> 3) & 0xFu);
-            const uint m = uint(bits & 0x7u);
-            const float sign_mul = (s != 0u) ? -1.0f : 1.0f;
-            if (e == 0u) {
-                return sign_mul * float(m) * (1.0f / 512.0f);
+        template <bool IS_E5M2>
+        inline float basalt_fp8_decode(uchar bits) {
+            if (IS_E5M2) {
+                return float(as_type<half>(ushort(ushort(bits) << 8)));
             }
-            if (e == 15u && m == 7u) {
-                return as_type<float>(0x7FC00000u);
-            }
-            const float exp_scale = as_type<float>((e + 120u) << 23);
-            return sign_mul * (1.0f + float(m) * 0.125f) * exp_scale;
+            return as_type<float>(kBasaltE4M3FNBits[bits]);
         }
 
-        inline float basalt_e5m2_to_float(uchar bits) {
-            const ushort hbits = ushort(bits) << 8;
-            return float(as_type<half>(hbits));
-        }
-
-        inline float basalt_fp8_decode(uchar bits, bool is_e5m2) {
-            return is_e5m2 ? basalt_e5m2_to_float(bits) : basalt_e4m3fn_to_float(bits);
-        }
-
-        template <int CHUNKS, typename KP, typename VP>
+        template <int CHUNKS, bool IS_E5M2, typename KP, typename VP>
         inline void basalt_fp8_attend_token(
             KP k_row,
             VP v_row,
             float k_sc,
             float v_sc,
-            float attn_scale,
             int D,
             int lane,
-            const threadgroup float* fp8_lut,
-            const thread float* q_reg,
-            thread float* o_acc,
+            const thread float q_reg[CHUNKS],
+            thread float o_acc[CHUNKS],
             thread float& m_run,
-            thread float& l_run
+            thread float& l_run,
+            thread uint& score_abs_max
         ) {
+            uchar k_raw[CHUNKS];
+            uchar v_raw[CHUNKS];
+            #pragma unroll
+            for (int c = 0; c < CHUNKS; ++c) {
+                const int d = c * 32 + lane;
+                k_raw[c] = (d < D) ? k_row[d] : uchar(0);
+                v_raw[c] = (d < D) ? v_row[d] : uchar(0);
+            }
             float dot_part = 0.0f;
+            #pragma unroll
             for (int c = 0; c < CHUNKS; ++c) {
                 const int d = c * 32 + lane;
                 if (d < D) {
-                    dot_part = fma(q_reg[c], fp8_lut[k_row[d]], dot_part);
+                    dot_part = fma(q_reg[c], basalt_fp8_decode<IS_E5M2>(k_raw[c]), dot_part);
                 }
             }
-            const float score = simd_sum(dot_part) * (k_sc * attn_scale);
-            const uint mb = as_type<uint>(m_run);
-            const uint sb = as_type<uint>(score);
-            const bool bad = ((mb & 0x7F800000u) == 0x7F800000u && (mb & 0x007FFFFFu) != 0u)
-                || ((sb & 0x7F800000u) == 0x7F800000u && (sb & 0x007FFFFFu) != 0u);
-            const float m_new = bad ? NAN : metal::max(m_run, score);
-            const bool active = bad || (m_new != -INFINITY);
-            const float alpha = bad ? NAN : ((m_run != -INFINITY && active) ? metal::exp(m_run - m_new) : 0.0f);
-            const float beta = bad ? NAN : ((active && score != -INFINITY) ? metal::exp(score - m_new) : 0.0f);
+            const float score = simd_sum(dot_part) * k_sc;
+            score_abs_max = metal::max(score_abs_max, as_type<uint>(score) & 0x7FFFFFFFu);
+            const float m_new = metal::max(m_run, score);
+            const float alpha = metal::fast::exp(m_run - m_new);
+            const float beta = metal::fast::exp(score - m_new);
             const float beta_v = beta * v_sc;
             l_run = fma(l_run, alpha, beta);
             m_run = m_new;
+            #pragma unroll
             for (int c = 0; c < CHUNKS; ++c) {
                 const int d = c * 32 + lane;
                 if (d < D) {
-                    o_acc[c] = fma(beta_v, fp8_lut[v_row[d]], o_acc[c] * alpha);
+                    o_acc[c] = fma(beta_v, basalt_fp8_decode<IS_E5M2>(v_raw[c]), o_acc[c] * alpha);
                 }
             }
         }
@@ -101,6 +105,7 @@ enum FP8PagedKVMetaMSL {
         const size_t max_pos = size_t(MB) * size_t(BS);
         if (raw_len <= 0 || max_pos == 0) {
             if (sg == 0) {
+                #pragma unroll
                 for (int c = 0; c < CHUNKS; ++c) {
                     const int d = c * 32 + lane;
                     if (d < D) { out[q_base + size_t(d)] = static_cast<T>(0.0f); }
@@ -111,69 +116,69 @@ enum FP8PagedKVMetaMSL {
 
         const int kv_head = h / (H / HKV);
         const int num_blocks = int(k_pool_shape[0]);
-        const size_t seq_len = (size_t(raw_len) < max_pos) ? size_t(raw_len) : max_pos;
-        const size_t uBS = size_t(BS);
+        const uint seq_len = uint((size_t(raw_len) < max_pos) ? size_t(raw_len) : max_pos);
+        const uint uBS = uint(BS);
         float q_reg[CHUNKS];
         float o_acc[CHUNKS];
+        #pragma unroll
         for (int c = 0; c < CHUNKS; ++c) {
             const int d = c * 32 + lane;
-            q_reg[c] = (d < D) ? float(q_in[q_base + size_t(d)]) : 0.0f;
+            q_reg[c] = (d < D) ? (float(q_in[q_base + size_t(d)]) * attn_scale) : 0.0f;
             o_acc[c] = 0.0f;
         }
 
-        threadgroup float fp8_lut[256];
-        const int tid = sg * 32 + lane;
-        for (int i = tid; i < 256; i += NSG * 32) {
-            fp8_lut[i] = basalt_fp8_decode(uchar(i), IS_E5M2);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        float m_run = -INFINITY;
+        float m_run = kBasaltFP8NegMax;
         float l_run = 0.0f;
+        uint score_abs_max = 0u;
         const size_t bt_base = size_t(b) * size_t(MB);
-        const size_t num_logical = (seq_len + uBS - 1) / uBS;
+        const uint num_logical = uint((size_t(seq_len) + size_t(BS) - 1) / size_t(BS));
         const size_t stride_tok = size_t(HKV);
         const size_t uD = size_t(D);
-        if (uBS >= size_t(NSG)) {
-            for (size_t lb = 0; lb < num_logical; ++lb) {
-                const int pb = basalt_fp8_load_int(block_tables, bt_base + lb);
+        if (uBS >= uint(NSG)) {
+            for (uint lb = 0u; lb < num_logical; ++lb) {
+                const int pb = basalt_fp8_load_int(block_tables, bt_base + size_t(lb));
                 if (pb < 0 || pb >= num_blocks) { continue; }
-                const size_t blk_start = lb * uBS;
-                const size_t rem = seq_len - blk_start;
-                const size_t valid = (rem < uBS) ? rem : uBS;
-                const size_t pb_base = size_t(pb) * uBS;
-                for (size_t off = size_t(sg); off < valid; off += size_t(NSG)) {
-                    const size_t sc_idx = (pb_base + off) * stride_tok + size_t(kv_head);
+                const uint rem = seq_len - lb * uBS;
+                const uint valid = (rem < uBS) ? rem : uBS;
+                const size_t pb_base = size_t(pb) * size_t(uBS);
+                for (uint off = uint(sg); off < valid; off += uint(NSG)) {
+                    const size_t sc_idx = (pb_base + size_t(off)) * stride_tok + size_t(kv_head);
                     const size_t kv_base = sc_idx * uD;
-                    basalt_fp8_attend_token<CHUNKS>(
+                    basalt_fp8_attend_token<CHUNKS, IS_E5M2>(
                         k_pool + kv_base,
                         v_pool + kv_base,
                         basalt_fp8_load_float(k_scales, sc_idx),
                         basalt_fp8_load_float(v_scales, sc_idx),
-                        attn_scale, D, lane, fp8_lut, q_reg, o_acc, m_run, l_run
+                        D, lane, q_reg, o_acc, m_run, l_run, score_abs_max
                     );
                 }
             }
         } else {
-            for (size_t lb = size_t(sg); lb < num_logical; lb += size_t(NSG)) {
-                const int pb = basalt_fp8_load_int(block_tables, bt_base + lb);
+            for (uint lb = uint(sg); lb < num_logical; lb += uint(NSG)) {
+                const int pb = basalt_fp8_load_int(block_tables, bt_base + size_t(lb));
                 if (pb < 0 || pb >= num_blocks) { continue; }
-                const size_t blk_start = lb * uBS;
-                const size_t rem = seq_len - blk_start;
-                const size_t valid = (rem < uBS) ? rem : uBS;
-                const size_t pb_base = size_t(pb) * uBS;
-                for (size_t off = 0; off < valid; ++off) {
-                    const size_t sc_idx = (pb_base + off) * stride_tok + size_t(kv_head);
+                const uint rem = seq_len - lb * uBS;
+                const uint valid = (rem < uBS) ? rem : uBS;
+                const size_t pb_base = size_t(pb) * size_t(uBS);
+                for (uint off = 0u; off < valid; ++off) {
+                    const size_t sc_idx = (pb_base + size_t(off)) * stride_tok + size_t(kv_head);
                     const size_t kv_base = sc_idx * uD;
-                    basalt_fp8_attend_token<CHUNKS>(
+                    basalt_fp8_attend_token<CHUNKS, IS_E5M2>(
                         k_pool + kv_base,
                         v_pool + kv_base,
                         basalt_fp8_load_float(k_scales, sc_idx),
                         basalt_fp8_load_float(v_scales, sc_idx),
-                        attn_scale, D, lane, fp8_lut, q_reg, o_acc, m_run, l_run
+                        D, lane, q_reg, o_acc, m_run, l_run, score_abs_max
                     );
                 }
             }
+        }
+
+        if (score_abs_max > 0x7F800000u
+            || as_type<uint>(m_run) == 0x7F800000u
+            || basalt_fp8_is_nan(l_run)) {
+            m_run = NAN;
+            l_run = NAN;
         }
 
         threadgroup float sm_m[NSG];
@@ -185,18 +190,16 @@ enum FP8PagedKVMetaMSL {
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        float m_glob = -INFINITY;
+        float m_glob = kBasaltFP8NegMax;
         bool any_nan = false;
+        #pragma unroll
         for (int s = 0; s < NSG; ++s) {
             const float ms = sm_m[s];
             const float ls = sm_l[s];
-            const uint mb = as_type<uint>(ms);
-            const uint lb = as_type<uint>(ls);
-            if (((mb & 0x7F800000u) == 0x7F800000u && (mb & 0x007FFFFFu) != 0u)
-                || ((lb & 0x7F800000u) == 0x7F800000u && (lb & 0x007FFFFFu) != 0u)) {
+            if (basalt_fp8_is_nan(ms) || basalt_fp8_is_nan(ls) || as_type<uint>(ms) == 0x7F800000u) {
                 any_nan = true;
-            } else if (ms > m_glob) {
-                m_glob = ms;
+            } else {
+                m_glob = metal::max(m_glob, ms);
             }
         }
         float l_glob = 0.0f;
@@ -204,18 +207,19 @@ enum FP8PagedKVMetaMSL {
         if (any_nan) {
             m_glob = NAN;
             l_glob = NAN;
+            #pragma unroll
             for (int s = 0; s < NSG; ++s) { weights[s] = NAN; }
         } else {
+            #pragma unroll
             for (int s = 0; s < NSG; ++s) {
-                const float ms = sm_m[s];
-                const float ls = sm_l[s];
-                const float w = (ms != -INFINITY && m_glob != -INFINITY) ? metal::exp(ms - m_glob) : 0.0f;
+                const float w = metal::fast::exp(sm_m[s] - m_glob);
                 weights[s] = w;
-                l_glob = fma(ls, w, l_glob);
+                l_glob = fma(sm_l[s], w, l_glob);
             }
         }
         const bool out_nan = any_nan;
-        const bool out_ok = !out_nan && l_glob > 0.0f && m_glob != -INFINITY;
+        const bool out_ok = !out_nan && l_glob > 0.0f && as_type<uint>(l_glob) < 0x7F800000u;
+        #pragma unroll
         for (int c = 0; c < CHUNKS; ++c) {
             sm_o[sg * 32 + lane] = o_acc[c];
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -223,10 +227,14 @@ enum FP8PagedKVMetaMSL {
                 const int d = c * 32 + lane;
                 if (d < D) {
                     float sum_o = 0.0f;
+                    #pragma unroll
                     for (int s = 0; s < NSG; ++s) {
                         sum_o = fma(sm_o[s * 32 + lane], weights[s], sum_o);
                     }
-                    const float val = out_nan ? NAN : (out_ok ? metal::precise::divide(sum_o, l_glob) : 0.0f);
+                    const float val = out_nan
+                        ? NAN
+                        : (out_ok ? metal::precise::divide(sum_o, l_glob)
+                                  : (basalt_fp8_is_nan(sum_o) ? NAN : 0.0f));
                     out[q_base + size_t(d)] = static_cast<T>(val);
                 }
             }

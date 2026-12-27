@@ -105,7 +105,14 @@ public final class DFlash2LineageStash {
     ) -> DFlashLineageRestoreOutcome {
         stashCurrentIfNeeded(ringCache: ringCache)
         let lo = max(0, resume - (ringCache.window - 1))
-        let matchIdx = bestMatchingStashIndex(tokenIDs: tokenIDs, resume: resume, lo: lo, ringSize: ringCache.ringSize)
+        let requiresFull = !ringCache.fullAttentionLayers.isEmpty
+        let matchIdx = bestMatchingStashIndex(
+            tokenIDs: tokenIDs,
+            resume: resume,
+            lo: lo,
+            ringSize: ringCache.ringSize,
+            requiresFullCoverage: requiresFull
+        )
         var restored: DFlashLineageEntry?
         if let idx = matchIdx {
             restored = entries.remove(at: idx)
@@ -113,34 +120,16 @@ public final class DFlash2LineageStash {
         evictOverflow()
         epoch += 1
         guard let match = restored else {
-            ringCache.resetForLineage(floor: resume, position: resume)
-            highWaterPos = 0
-            return DFlashLineageRestoreOutcome(
-                rebuiltRows: 0,
-                activeFloor: resume,
-                restoredFromStash: false,
-                epoch: epoch
-            )
+            return resetUnrestored(resume: resume, ringCache: ringCache)
         }
         let rEnd = min(resume, match.highWaterPos)
-        let from = max(lo, match.floor)
+        let from = requiresFull ? match.floor : max(lo, match.floor)
+        let earliestInLog = max(match.floor, match.highWaterPos - ringCache.ringSize)
+        guard (!requiresFull || match.highWaterPos >= resume), from >= earliestInLog, from < rEnd else {
+            return resetUnrestored(resume: resume, ringCache: ringCache)
+        }
         let restoredLog = match.fp16RowLog[.ellipsis]
-        let logState = ringCache.state
-        if logState.count >= ringCache.layerCount * 2 + 1 {
-            var updated = logState
-            updated[ringCache.layerCount * 2] = restoredLog
-            ringCache.state = updated
-        }
-        guard from < rEnd else {
-            ringCache.resetForLineage(floor: resume, position: resume)
-            highWaterPos = 0
-            return DFlashLineageRestoreOutcome(
-                rebuiltRows: 0,
-                activeFloor: resume,
-                restoredFromStash: false,
-                epoch: epoch
-            )
-        }
+        ringCache.prepareForLineageRebuild(compactRowLog: restoredLog, floor: from)
         let count = rEnd - from
         let rows = ringCache.gatherRowLog(startPos: from, count: count)
         rebuildFromRowLog(rows, from)
@@ -150,6 +139,18 @@ public final class DFlash2LineageStash {
             rebuiltRows: count,
             activeFloor: from,
             restoredFromStash: true,
+            epoch: epoch
+        )
+    }
+
+    private func resetUnrestored(resume: Int, ringCache: DFlashRingKVCache) -> DFlashLineageRestoreOutcome {
+        ringCache.clearFastLinearState()
+        ringCache.resetForLineage(floor: resume, position: resume)
+        highWaterPos = 0
+        return DFlashLineageRestoreOutcome(
+            rebuiltRows: 0,
+            activeFloor: resume,
+            restoredFromStash: false,
             epoch: epoch
         )
     }
@@ -168,13 +169,24 @@ public final class DFlash2LineageStash {
         ))
     }
 
-    private func bestMatchingStashIndex(tokenIDs: [Int], resume: Int, lo: Int, ringSize: Int) -> Int? {
+    private func bestMatchingStashIndex(
+        tokenIDs: [Int],
+        resume: Int,
+        lo: Int,
+        ringSize: Int,
+        requiresFullCoverage: Bool = false
+    ) -> Int? {
         guard resume > 0 else { return nil }
         var bestIdx: Int?
         for (idx, entry) in entries.enumerated() {
-            if entry.highWaterPos + 256 < resume { continue }
+            if requiresFullCoverage {
+                if entry.highWaterPos < resume { continue }
+                if entry.highWaterPos - ringSize > entry.floor { continue }
+            } else {
+                if entry.highWaterPos + 256 < resume { continue }
+                if entry.highWaterPos - ringSize > lo { continue }
+            }
             if entry.tokenHistory.count < resume { continue }
-            if entry.highWaterPos - ringSize > lo { continue }
             let matched = longestCommonPrefix(entry.tokenHistory, tokenIDs, limit: resume)
             if matched < resume { continue }
             if let existing = bestIdx {

@@ -67,7 +67,7 @@ extension PromptLookupTokenIterator {
         evalTargets.append(next.token)
         if let successor = next.successor { evalTargets.append(successor) }
         for layer in cache {
-            for state in layer.state {
+            for state in layer.innerState() {
                 evalTargets.append(state)
             }
         }

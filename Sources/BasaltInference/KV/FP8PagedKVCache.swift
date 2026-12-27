@@ -113,6 +113,7 @@ package final class FP8PagedKVCache: KVCacheAttentionProtocol {
     private(set) var shapeMismatchRejections = 0
     private(set) var fp8DecodeSteps = 0
     private(set) var metalDecodeSteps = 0
+    private(set) var materializedKVCount = 0
     private(set) var materializedForCaller = false
 
     var flushThreshold: Int { blockSize >= 16 ? blockSize * 2 : blockSize }
@@ -469,30 +470,69 @@ extension FP8PagedKVCache {
         cachedSeqLensArray = nil
     }
 
+    private func reserveBlocksForSequence(batchIndex b: Int, incomingLen: Int) {
+        let totalEnd = seqLens[b] + incomingLen
+        let totalLogical = (totalEnd + blockSize - 1) / blockSize
+        let missing = totalLogical - sequenceBlockIDs[b].count
+        guard missing > 0 else { return }
+        let needFresh = missing - freeBlocks.count
+        if needFresh > 0 {
+            ensurePoolCapacity(for: nextBlockID + needFresh - 1)
+        }
+        for _ in 0 ..< missing {
+            sequenceBlockIDs[b].append(Int32(allocateBlock()))
+        }
+        cachedBlockTables = nil
+    }
+
+    private func unsharePoolIfNeeded() {
+        guard sharesPool else { return }
+        kPool = kPool.map { $0 + 0 }
+        vPool = vPool.map { $0 + 0 }
+        kScalePool = kScalePool.map { $0 + 0 }
+        vScalePool = vScalePool.map { $0 + 0 }
+        sharesPool = false
+    }
+
+    private func contiguousBlockRun(batchIndex b: Int, logicalStart: Int, maxFullBlocks: Int) -> Int {
+        let ids = sequenceBlockIDs[b]
+        let firstPhys = Int(ids[logicalStart])
+        var run = 1
+        while run < maxFullBlocks && Int(ids[logicalStart + run]) == firstPhys + run {
+            run += 1
+        }
+        return run
+    }
     private func writeSequence(
         batchIndex b: Int,
         incomingLen: Int,
         kQ: (codes: MLXArray, scales: MLXArray),
         vQ: (codes: MLXArray, scales: MLXArray)
     ) {
+        reserveBlocksForSequence(batchIndex: b, incomingLen: incomingLen)
+        unsharePoolIfNeeded()
         var pos = 0
         while pos < incomingLen {
             let tokenIdx = seqLens[b] + pos
             let logical = tokenIdx / blockSize
             let slot = tokenIdx % blockSize
-            while sequenceBlockIDs[b].count <= logical {
-                sequenceBlockIDs[b].append(Int32(allocateBlock()))
-                cachedBlockTables = nil
-            }
             let phys = Int(sequenceBlockIDs[b][logical])
-            let take = min(blockSize - slot, incomingLen - pos)
-            if sharesPool {
-                kPool = kPool.map { $0 + 0 }
-                vPool = vPool.map { $0 + 0 }
-                kScalePool = kScalePool.map { $0 + 0 }
-                vScalePool = vScalePool.map { $0 + 0 }
-                sharesPool = false
+            let rem = incomingLen - pos
+            if slot == 0 && rem >= blockSize {
+                let run = contiguousBlockRun(batchIndex: b, logicalStart: logical, maxFullBlocks: rem / blockSize)
+                if run > 1 {
+                    let span = run * blockSize
+                    let physRange = phys ..< (phys + run)
+                    let tokRange = pos ..< (pos + span)
+                    kPool?[physRange, 0..., 0..., 0...] = kQ.codes[b, tokRange, 0..., 0...].reshaped(run, blockSize, numKVHeads, headDim)
+                    vPool?[physRange, 0..., 0..., 0...] = vQ.codes[b, tokRange, 0..., 0...].reshaped(run, blockSize, numKVHeads, headDim)
+                    kScalePool?[physRange, 0..., 0...] = kQ.scales[b, tokRange, 0...].reshaped(run, blockSize, numKVHeads)
+                    vScalePool?[physRange, 0..., 0...] = vQ.scales[b, tokRange, 0...].reshaped(run, blockSize, numKVHeads)
+                    pos += span
+                    continue
+                }
             }
+            let take = min(blockSize - slot, rem)
             kPool?[phys, slot ..< (slot + take), 0..., 0...] = kQ.codes[b, pos ..< (pos + take), 0..., 0...]
             vPool?[phys, slot ..< (slot + take), 0..., 0...] = vQ.codes[b, pos ..< (pos + take), 0..., 0...]
             kScalePool?[phys, slot ..< (slot + take), 0...] = kQ.scales[b, pos ..< (pos + take), 0...]
@@ -503,6 +543,7 @@ extension FP8PagedKVCache {
     }
 
     private func materializedKV() -> (MLXArray, MLXArray)? {
+        materializedKVCount += 1
         if denseFallbackActive {
             guard let dk = denseFallbackKeys, let dv = denseFallbackValues else { return nil }
             return (dk, dv)

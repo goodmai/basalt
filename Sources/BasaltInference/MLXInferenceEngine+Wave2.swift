@@ -19,6 +19,7 @@ extension MLXInferenceEngine {
         case is GigaChat4Model: family = "gigachat4"
         case is GigaChatAudioModel: family = "gigachat_audio"
         case is KimiK2Model: family = "kimi_k2"
+        case is BailingHybridModel: family = "bailing_hybrid"
         case is any LatentMLACacheModel: family = "deepseek_v3"
         default: return
         }

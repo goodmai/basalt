@@ -36,6 +36,7 @@ public struct DFlash2Config: Codable, Equatable, Sendable {
     public var selectorTopK: Int = 16
     public var selectorVocabSize: Int = 0
     public var headDimOverride: Int? = nil
+    public var layerTypes: [String]? = nil
 
     public init(
         hiddenSize: Int = 64,
@@ -105,6 +106,7 @@ public struct DFlash2Config: Codable, Equatable, Sendable {
         cfg.attentionWindow = attentionWindow
         cfg.ringSize = ringSize
         cfg.headDimOverride = headDimOverride
+        cfg.layerTypes = layerTypes
         return cfg
     }
 }
@@ -286,6 +288,7 @@ public final class DFlash2DraftModel: Module {
     @ModuleInfo(key: "norm") public var norm: RMSNorm
     @ModuleInfo(key: "candidate_selector") public var candidateSelector: DFlash2CandidateSelector?
     package let planCache = DFlash2PerWidthPlanCache()
+    package let compiledDraft = DFlash2CompiledDraftCache()
     package var mmaPack: DFlash2MMAPack? = nil
 
     public init(_ config: DFlash2Config) {
@@ -295,8 +298,8 @@ public final class DFlash2DraftModel: Module {
         self._hiddenNorm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
         var builtLayers: [DFlashLayer] = []
         builtLayers.reserveCapacity(config.numHiddenLayers)
-        for _ in 0 ..< config.numHiddenLayers {
-            builtLayers.append(DFlashLayer(layerCfg))
+        for idx in 0 ..< config.numHiddenLayers {
+            builtLayers.append(DFlashLayer(layerCfg, layerIndex: idx))
         }
         self._layers.wrappedValue = builtLayers
         self._norm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
@@ -313,6 +316,22 @@ public final class DFlash2DraftModel: Module {
         super.init()
     }
 
+    @discardableResult
+    public override func update(
+        parameters: ModuleParameters,
+        verify: VerifyUpdate,
+        path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        invalidateCompiledTraces()
+        return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    public override func updateModule(key: String, _ value: Any) throws {
+        invalidateCompiledTraces()
+        try super.updateModule(key: key, value)
+    }
+
     public func quantizeDraftLayersAtLoad(bits: Int? = nil, groupSize: Int? = nil) -> Int {
         let resolvedBits = bits ?? config.loadTimeQuantBits ?? 4
         let rawGroup = groupSize ?? config.loadTimeQuantGroupSize
@@ -325,6 +344,9 @@ public final class DFlash2DraftModel: Module {
             quantizedCount += 1
             return (effGroup, resolvedBits, .affine)
         })
+        if quantizedCount > 0 {
+            invalidateCompiledTraces()
+        }
         return quantizedCount
     }
 

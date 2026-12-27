@@ -143,22 +143,12 @@ package final class Qwen4MoePLEEmbedding: Module {
         rowStore: NGramRowStore
     ) -> MLXArray? {
         let current = tokenIds.asType(.int64).item(Int64.self)
-        let engramCache = Self.engramArraysCache(cache)
-        let prev: [Int64]
-        if let cached = engramCache?[3], cached.size == contextLen {
-            eval(cached)
-            prev = cached.asType(.int64).asArray(Int64.self).map { $0 ^ eosTokenId }
-        } else {
-            prev = [Int64](repeating: eosTokenId, count: contextLen)
-        }
+        let prev = readEngramHostHistory(cache: cache)
         var history = prev
         history.append(current)
         let globalRows = hostGlobalRowIDs(history: history, current: current)
         guard let gathered = try? rowStore.lookup(globalRows) else { return nil }
-        if let engramCache {
-            let nextEncoded = Array(history.suffix(contextLen)).map { $0 ^ eosTokenId }
-            engramCache[3] = MLXArray(nextEncoded, [1, contextLen])
-        }
+        writeEngramHostHistory(Array(history.suffix(contextLen)), cache: cache)
         return gathered.reshaped(1, 1, pleEmbedDim)
     }
 
