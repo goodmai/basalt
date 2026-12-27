@@ -96,7 +96,9 @@ struct DFlashQwen35FastPathTests {
             }
         }
     }
+}
 
+extension DFlashQwen35FastPathTests {
     @Test("DFlashRingKVCache zero-copy scratch tail, >272 linear compaction, >64 rowLog coalescing, and full-attention retention preserve K, V, and rowLog")
     func ringCacheScratchTailCompactionAndRowLogParity() throws {
         var ringCfg = DFlashRingKVCache.Configuration(
@@ -209,6 +211,73 @@ struct DFlashQwen35FastPathTests {
         #expect(!declined.restoredFromStash)
         #expect(declined.activeFloor == 40)
     }
+}
+
+extension DFlashQwen35FastPathTests {
+    @Test("DFlash2LineageStash declines missing-suffix full-attention restore and succeeds when full suffix is logged (R2-M1)")
+    func fullAttentionStashRequiresCoverageThroughResume() {
+        var ringCfg = DFlashRingKVCache.Configuration(
+            layers: 2, ringSize: 16, kvHeads: 2, headDim: 8, hiddenSize: 16, window: 12
+        )
+        ringCfg.fullAttentionLayers = [1]
+        let ring = DFlashRingKVCache(ringCfg)
+        let stash = DFlash2LineageStash(stashMax: 4)
+        let tokensA = Array(0 ..< 12)
+        let partialRows = MLXRandom.normal([8, 16], key: MLXRandom.key(29150)).asType(.float16)
+        ring.writeRowLog(hiddenNormRows: partialRows, startPos: 0)
+        stash.noteTokens(tokensA, startPos: 0)
+        stash.noteContextUpdated(throughPos: 8)
+        _ = stash.beginRequest(tokenIDs: Array(100 ..< 110), resume: 6, ringCache: ring) { _, _ in }
+
+        var replayed = false
+        let declined = stash.beginRequest(tokenIDs: tokensA, resume: 12, ringCache: ring) { _, _ in
+            replayed = true
+        }
+        #expect(!declined.restoredFromStash)
+        #expect(!replayed)
+        #expect(declined.activeFloor == 12)
+        #expect(ring.offset == 12 && ring.floor == 12)
+
+        let fullRing = DFlashRingKVCache(ringCfg)
+        let fullStash = DFlash2LineageStash(stashMax: 4)
+        let fullRows = MLXRandom.normal([12, 16], key: MLXRandom.key(29151)).asType(.float16)
+        fullRing.writeRowLog(hiddenNormRows: fullRows, startPos: 0)
+        fullStash.noteTokens(tokensA, startPos: 0)
+        fullStash.noteContextUpdated(throughPos: 12)
+        _ = fullStash.beginRequest(tokenIDs: Array(100 ..< 110), resume: 6, ringCache: fullRing) { _, _ in }
+
+        var replayedCount = 0
+        let restored = fullStash.beginRequest(tokenIDs: tokensA, resume: 12, ringCache: fullRing) { rows, from in
+            replayedCount = rows.dim(0)
+            #expect(from == 0)
+        }
+        #expect(restored.restoredFromStash)
+        #expect(replayedCount == 12)
+        #expect(restored.activeFloor == 0)
+    }
+
+    @Test("DFlashRingKVCache normalizes negative and out-of-bounds fullAttentionLayers indices before state/metaState (R2-M2)")
+    func ringCacheNormalizesOutOfBoundsFullAttentionLayerIndices() {
+        var mixedCfg = DFlashRingKVCache.Configuration(
+            layers: 1, ringSize: 16, kvHeads: 2, headDim: 8, hiddenSize: 16, window: 12
+        )
+        mixedCfg.fullAttentionLayers = [-1, 0, 1, 99]
+        let mixed = DFlashRingKVCache(mixedCfg)
+        #expect(mixed.fullAttentionLayers == [0])
+
+        var oobCfg = DFlashRingKVCache.Configuration(
+            layers: 1, ringSize: 16, kvHeads: 2, headDim: 8, hiddenSize: 16, window: 12
+        )
+        oobCfg.fullAttentionLayers = [-5, 1, 7]
+        let oob = DFlashRingKVCache(oobCfg)
+        #expect(oob.fullAttentionLayers.isEmpty)
+        let meta = oob.metaState
+        let st = oob.state
+        let roundtrip = DFlashRingKVCache(oobCfg)
+        roundtrip.metaState = meta
+        roundtrip.state = st
+        #expect(roundtrip.fullAttentionLayers.isEmpty)
+    }
 
     @Test("DFlashRingKVCache writeRowLog bounds memory to ringSize on 4096 consecutive and 500 fragmented writes (M1)")
     func writeRowLogBoundsConsecutiveAndFragmentedWrites() {
@@ -231,9 +300,11 @@ struct DFlashQwen35FastPathTests {
             #expect(frag.pendingRowLog.reduce(0) { $0 + $1.rows.dim(0) } <= frag.ringSize)
         }
     }
+}
 
-    @Test("DFlash config loader rejects Int.max overflow, non-exact numbers, invalid layer_types, and honors spec.smallMKernel (H2, M2)")
-    func rejectsMalformedRingConfigAndHonorsSmallMSpec() throws {
+extension DFlashQwen35FastPathTests {
+    @Test("DFlash config loader rejects Int.max overflow, explicit ring/window mismatch, invalid block_size, and bad layer_types (H2, R2-H2)")
+    func rejectsMalformedRingConfigFields() throws {
         let target = try TinyModel.make(.qwen35)
         let hidden = Self.inferredHidden(target)
         let baseDict: [String: Any] = [
@@ -241,28 +312,43 @@ struct DFlashQwen35FastPathTests {
             "num_key_value_heads": 2, "intermediate_size": hidden * 2, "head_dim": 32,
             "dflash_config": ["block_size": 16, "mask_token_id": 1, "target_layer_ids": [0, 1]],
         ]
-        let badOverrides: [[String: Any]] = [
-            ["attention_window": Int.max],
-            ["ring_size": Int.max],
-            ["ring_size": 1],
-            ["attention_window": true],
-            ["layer_types": ["full_attention"]],
-            ["layer_types": ["sliding_attention", "invalid_mode"]],
-            ["layer_types": ["sliding_attention", 42]],
+        let badCases: [(rawBlockSize: Any?, overrides: [String: Any])] = [
+            (nil, ["attention_window": Int.max]),
+            (nil, ["ring_size": Int.max]),
+            (nil, ["ring_size": 1]),
+            (nil, ["attention_window": true]),
+            (nil, ["attention_window": 64, "ring_size": 16]),
+            (nil, ["attention_window": 64, "ring_size": 64]),
+            (Int.max, ["ring_size": 2064]),
+            (0, ["ring_size": 2064]),
+            (true, ["ring_size": 2064]),
+            (1.5, ["ring_size": 2064]),
+            (nil, ["layer_types": ["full_attention"]]),
+            (nil, ["layer_types": ["sliding_attention", "invalid_mode"]]),
+            (nil, ["layer_types": ["sliding_attention", 42]]),
         ]
-        for bad in badOverrides {
+        for tc in badCases {
             var merged = baseDict
-            for (k, v) in bad { merged[k] = v }
-            var cfg = DFlash2Config(hiddenSize: hidden, numHiddenLayers: 2, numAttentionHeads: 4, blockSize: 16, maskTokenId: 1, targetLayerIds: [0, 1])
+            var dflash = (baseDict["dflash_config"] as? [String: Any]) ?? [:]
+            if let rawBlock = tc.rawBlockSize { dflash["block_size"] = rawBlock }
+            merged["dflash_config"] = dflash
+            for (k, v) in tc.overrides { merged[k] = v }
+            var cfg = DFlash2Config(
+                hiddenSize: hidden, numHiddenLayers: 2, numAttentionHeads: 4,
+                blockSize: 16, maskTokenId: 1, targetLayerIds: [0, 1]
+            )
             cfg.numKeyValueHeads = 2
             cfg.headDimOverride = 32
             #expect(throws: MTPSidecarError.self) {
-                try DFlashSidecarAdapter.applyWave7DFlashConfigFields(
-                    &cfg, dflashDict: merged["dflash_config"] as? [String: Any] ?? [:], root: merged
-                )
+                try DFlashSidecarAdapter.applyWave7DFlashConfigFields(&cfg, dflashDict: dflash, root: merged)
             }
         }
+    }
 
+    @Test("DFlash2PackLoader honors spec.smallMKernel for both false and true (M2)")
+    func packLoaderHonorsSmallMKernelFlag() throws {
+        let target = try TinyModel.make(.qwen35)
+        let hidden = Self.inferredHidden(target)
         let dir = FileManager.default.temporaryDirectory.appending(path: "dflash-smallm-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }

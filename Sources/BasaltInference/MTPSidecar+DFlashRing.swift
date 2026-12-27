@@ -55,52 +55,93 @@ extension DFlashSidecarAdapter {
     }
 
     private static let supportedLayerTypes: Set<String> = ["sliding_attention", "full_attention"]
+    private static let maxSupportedBlockSize = 1024
 
     private static func applyRingWindowAndLayerTypes(
         _ cfg: inout DFlash2Config,
         dflashDict: [String: Any],
         root: [String: Any]
     ) throws(MTPSidecarError) {
-        let useSliding = try firstExactBool([(dflashDict, "use_sliding_window"), (root, "use_sliding_window")])
-        let explicitWindow = try firstExactInt([
-            (dflashDict, "attention_window"), (dflashDict, "window"), (root, "attention_window"),
-        ])
-        let slidingWindow = try firstExactInt([(dflashDict, "sliding_window"), (root, "sliding_window")])
-        let maxRing = DFlashRingKVCache.maxRingSize
-        let reserve = max(16, cfg.blockSize)
-        if let window = explicitWindow {
-            guard window >= 1, window <= maxRing - 1 else {
-                throw .malformed("attention_window must be in 1...\(maxRing - 1)")
-            }
-            cfg.attentionWindow = window
-        } else if useSliding != false, let slidingWindow {
-            guard slidingWindow >= 1, slidingWindow <= maxRing - 1 else {
-                throw .malformed("sliding_window must be in 1...\(maxRing - 1)")
-            }
-            cfg.attentionWindow = slidingWindow
+        let rawBlockSize = try firstExactInt([(dflashDict, "block_size"), (root, "block_size")]) ?? cfg.blockSize
+        guard rawBlockSize >= 1, rawBlockSize <= maxSupportedBlockSize else {
+            throw .malformed("block_size must be in 1...\(maxSupportedBlockSize)")
         }
-        if let ringSize = try firstExactInt([(dflashDict, "ring_size"), (root, "ring_size")]) {
-            guard ringSize >= 2, ringSize <= maxRing else {
-                throw .malformed("ring_size must be in 2...\(maxRing)")
-            }
-            cfg.ringSize = ringSize
-        } else {
-            let (needed, overflow) = cfg.attentionWindow.addingReportingOverflow(reserve)
-            guard !overflow, needed <= maxRing else {
-                throw .malformed("attention_window + reserve exceeds maximum ring_size \(maxRing)")
-            }
-            cfg.ringSize = max(cfg.ringSize, needed)
-        }
-        let dimCheck1 = cfg.ringSize.multipliedReportingOverflow(by: max(1, cfg.numKeyValueHeads))
-        let dimCheck2 = dimCheck1.partialValue.multipliedReportingOverflow(by: max(1, cfg.headDimOverride ?? (cfg.hiddenSize / max(1, cfg.numAttentionHeads))))
-        guard !dimCheck1.overflow, !dimCheck2.overflow, dimCheck2.partialValue <= Int(Int32.max) else {
-            throw .malformed("ring_size exceeds MLX tensor dimension bounds")
-        }
+        cfg.blockSize = rawBlockSize
+        let hasExplicitWindow = try applyWindowField(&cfg, dflashDict: dflashDict, root: root)
+        try applyRingSizeField(&cfg, dflashDict: dflashDict, root: root, hasExplicitWindow: hasExplicitWindow)
+        try validateRingGeometry(cfg)
         if let layerTypes = try parseOptionalLayerTypes(dflashDict: dflashDict, root: root, expectedLayers: cfg.numHiddenLayers) {
             cfg.layerTypes = layerTypes
         }
     }
 
+    private static func applyWindowField(
+        _ cfg: inout DFlash2Config,
+        dflashDict: [String: Any],
+        root: [String: Any]
+    ) throws(MTPSidecarError) -> Bool {
+        let useSliding = try firstExactBool([(dflashDict, "use_sliding_window"), (root, "use_sliding_window")])
+        let explicitWindow = try firstExactInt([
+            (dflashDict, "attention_window"), (dflashDict, "window"), (root, "attention_window"),
+        ])
+        let slidingWindow = try firstExactInt([(dflashDict, "sliding_window"), (root, "sliding_window")])
+        let maxWindow = DFlashRingKVCache.maxRingSize - 1
+        let resolved = explicitWindow ?? (useSliding != false ? slidingWindow : nil)
+        guard let window = resolved else { return false }
+        guard window >= 1, window <= maxWindow else {
+            throw .malformed("attention_window must be in 1...\(maxWindow)")
+        }
+        cfg.attentionWindow = window
+        return true
+    }
+
+    private static func applyRingSizeField(
+        _ cfg: inout DFlash2Config,
+        dflashDict: [String: Any],
+        root: [String: Any],
+        hasExplicitWindow: Bool
+    ) throws(MTPSidecarError) {
+        let maxRing = DFlashRingKVCache.maxRingSize
+        if let ringSize = try firstExactInt([(dflashDict, "ring_size"), (root, "ring_size")]) {
+            guard ringSize >= 2, ringSize <= maxRing else {
+                throw .malformed("ring_size must be in 2...\(maxRing)")
+            }
+            if hasExplicitWindow {
+                guard ringSize > cfg.attentionWindow else {
+                    throw .malformed("ring_size (\(ringSize)) must exceed attention_window (\(cfg.attentionWindow))")
+                }
+            } else {
+                cfg.attentionWindow = min(cfg.attentionWindow, ringSize - 1)
+            }
+            cfg.ringSize = ringSize
+            return
+        }
+        let reserve = max(16, cfg.blockSize)
+        let (needed, overflow) = cfg.attentionWindow.addingReportingOverflow(reserve)
+        guard !overflow, needed <= maxRing else {
+            throw .malformed("attention_window + reserve exceeds maximum ring_size \(maxRing)")
+        }
+        cfg.ringSize = max(cfg.ringSize, needed)
+    }
+
+    private static func validateRingGeometry(_ cfg: DFlash2Config) throws(MTPSidecarError) {
+        guard cfg.ringSize > cfg.attentionWindow, cfg.ringSize <= DFlashRingKVCache.maxRingSize else {
+            throw .malformed("ring_size (\(cfg.ringSize)) is inconsistent with attention_window (\(cfg.attentionWindow))")
+        }
+        let kvHeads = max(1, cfg.numKeyValueHeads)
+        let headDim = max(1, cfg.headDimOverride ?? (cfg.hiddenSize / max(1, cfg.numAttentionHeads)))
+        let p1 = cfg.ringSize.multipliedReportingOverflow(by: kvHeads)
+        let p2 = p1.partialValue.multipliedReportingOverflow(by: headDim)
+        let p3 = cfg.ringSize.multipliedReportingOverflow(by: max(1, cfg.hiddenSize))
+        guard !p1.overflow, !p2.overflow, !p3.overflow,
+              p2.partialValue <= Int(Int32.max),
+              p3.partialValue <= Int(Int32.max) else {
+            throw .malformed("ring_size exceeds MLX tensor dimension bounds")
+        }
+    }
+}
+
+extension DFlashSidecarAdapter {
     private static func parseOptionalLayerTypes(
         dflashDict: [String: Any],
         root: [String: Any],
@@ -160,7 +201,7 @@ extension DFlashSidecarAdapter {
         cfg.useCandidateSelector = true
     }
 
-    private static func firstExactInt(_ sources: [([String: Any], String)]) throws(MTPSidecarError) -> Int? {
+    static func firstExactInt(_ sources: [([String: Any], String)]) throws(MTPSidecarError) -> Int? {
         for (dict, key) in sources {
             if let value = try parseOptionalExactInt(dict, key: key) {
                 return value

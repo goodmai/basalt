@@ -95,7 +95,7 @@ public final class DFlashRingKVCache: KVCache, Evaluatable {
         self.headDim = safeDim
         self.hiddenSize = safeHidden
         self.window = safeWindow
-        self.fullAttentionLayers = config.fullAttentionLayers
+        self.fullAttentionLayers = Set(config.fullAttentionLayers.filter { $0 >= 0 && $0 < safeLayers })
         self.floor = max(0, config.floor)
         self.offset = max(0, config.offset)
         self.linearKeysBuf = Array(repeating: nil, count: safeLayers)

@@ -48,7 +48,7 @@ struct BailingHybridBoostTests {
     }
 
     @Test("BailingHybridMoERouterKernel aligns grouped tie-breaking with routeOps, never reselects dropped groups on partial NaN, and guards extreme values (H6)")
-    func bailingRouterTiesAndNaNGuard() {
+    func bailingRouterTiesAndNaNGuard() throws {
         guard Device.defaultDevice() == .gpu else { return }
         let cfg = BailingHybridRouter.Config(
             topK: 3, nGroup: 2, topkGroup: 1, normTopkProb: true, routedScalingFactor: 2.0, enableExpertBias: false
@@ -61,11 +61,15 @@ struct BailingHybridBoostTests {
         #expect(tiedRef.indices.asArray(Int32.self) == [0, 1, 2])
         #expect(abs(tiedFast.weights - tiedRef.weights).max().item(Float.self) < 1e-5)
 
-        let partialNaN = MLXArray([Float(4.0), 3.0, .nan, .nan, -1.0, -1.0, -1.0, -1.0], [1, 1, 8])
+        let partialNaN = MLXArray([Float(-1.0), -1.0, -1.0, -1.0, 4.0, 3.0, .nan, .nan], [1, 1, 8])
         let partialOut = BailingHybridMoERouterKernel.run(logits: partialNaN, expertBias: nil, config: cfg)
         eval(partialOut.indices, partialOut.weights)
         let partialIdxs = partialOut.indices.asArray(Int32.self)
-        #expect(partialIdxs.count == 3 && partialIdxs.allSatisfy { $0 >= 0 && $0 < 4 })
+        let partialWeights = partialOut.weights.asArray(Float.self)
+        #expect(partialIdxs == [4, 5, 6])
+        try #require(partialWeights.count == 3)
+        #expect(partialWeights.allSatisfy { $0.isFinite })
+        #expect(partialWeights[2] == 0)
 
         let allNaN = MLXArray([Float](repeating: .nan, count: 8), [1, 1, 8])
         let nanOut = BailingHybridMoERouterKernel.run(logits: allNaN, expertBias: nil, config: cfg)
@@ -132,8 +136,7 @@ struct BailingHybridBoostTests {
 
 @Suite("GigaChat3.1 (BasaltDeepseekV3) switch gate-up fusion and DJ-13 invalidation (#228)", .serialized)
 struct GigaChat31BoostTests {
-    @Test("BasaltDeepseekV3Model fuses quantized switch_mlp gate_up_proj, matches independent unfused reference, and invalidates on update (M4, DJ-13)")
-    func switchGateUpFusionAndInvalidation() throws {
+    private static func makeQuantizedPair() throws -> (fast: BasaltDeepseekV3Model, unfused: BasaltDeepseekV3Model) {
         let configData = try LatentMLA.config(.quantizedPerHead)
         let stock = try LatentMLA.model(.quantizedPerHead)
         let cfg = try JSONDecoder.json5().decode(BasaltDeepseekV3Configuration.self, from: configData)
@@ -161,6 +164,12 @@ struct GigaChat31BoostTests {
         unfused.train(true)
         try fast.prepare()
         eval(fast, unfused)
+        return (fast, unfused)
+    }
+
+    @Test("BasaltDeepseekV3Model fuses quantized switch_mlp gate_up_proj, matches independent unfused reference, and invalidates on update (M4, DJ-13)")
+    func switchGateUpFusionAndInvalidation() throws {
+        let (fast, unfused) = try Self.makeQuantizedPair()
 
         let moeLayerIdx = try #require((0 ..< fast.model.layers.count).first { fast.model.layers[$0].mlp is BasaltDeepseekV3MoE })
         let moe = try #require(fast.model.layers[moeLayerIdx].mlp as? BasaltDeepseekV3MoE)

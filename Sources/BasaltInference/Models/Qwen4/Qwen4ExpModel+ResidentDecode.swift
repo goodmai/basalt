@@ -86,11 +86,13 @@ extension Qwen4ExpSparseMoeBlock {
               Self.supportsResidentQ3Triple(triple),
               let upPacked = Self.extractResidentPacked(triple.up),
               let gatePacked = Self.extractResidentPacked(triple.gate),
-              let downPacked = Self.extractResidentPacked(triple.down),
-              Self.matchesResidentQ3Geometry(
-                  triple: triple, up: upPacked, gate: gatePacked, down: downPacked, routerShape: gate.shape
-              )
+              let downPacked = Self.extractResidentPacked(triple.down)
         else { return nil }
+        let candidate = ResidentQ3Candidate(
+            upLayer: triple.up, gateLayer: triple.gate, downLayer: triple.down,
+            up: upPacked, gate: gatePacked, down: downPacked
+        )
+        guard Self.matchesResidentQ3Geometry(candidate, routerShape: gate.shape) else { return nil }
         let slotMap = slotMapProvider(upPacked.weight.dim(0))
         return Qwen4ExpertViewsTriple(
             up: Qwen4ExpertProjView(slotMap: slotMap, preScale: triple.up.preScale, packed: upPacked),
@@ -111,55 +113,74 @@ extension Qwen4ExpSparseMoeBlock {
         return true
     }
 
+    private struct ResidentQ3Candidate {
+        let upLayer: MACaQSwitchLinear
+        let gateLayer: MACaQSwitchLinear
+        let downLayer: MACaQSwitchLinear
+        let up: MACaQPackedWeights
+        let gate: MACaQPackedWeights
+        let down: MACaQPackedWeights
+    }
+
     private static let supportedResidentFloatDTypes: Set<DType> = [.float16, .bfloat16, .float32]
 
     private static func matchesResidentQ3Geometry(
-        triple: (up: MACaQSwitchLinear, gate: MACaQSwitchLinear, down: MACaQSwitchLinear),
-        up: MACaQPackedWeights,
-        gate: MACaQPackedWeights,
-        down: MACaQPackedWeights,
+        _ c: ResidentQ3Candidate,
         routerShape: (Int, Int)
     ) -> Bool {
-        guard up.weight.ndim == 3, gate.weight.ndim == 3, down.weight.ndim == 3,
-              up.weight.dtype == .uint32, gate.weight.dtype == .uint32, down.weight.dtype == .uint32,
-              up.scales.ndim == 3, gate.scales.ndim == 3, down.scales.ndim == 3,
-              let upBiases = up.biases, let gateBiases = gate.biases, let downBiases = down.biases,
-              upBiases.ndim == 3, gateBiases.ndim == 3, downBiases.ndim == 3
+        guard hasValidQ3RankAndWeightDType(c) else { return false }
+        let numExperts = c.up.weight.dim(0)
+        let kIn = c.up.scales.dim(2) * 64
+        guard numExperts >= 8, numExperts == routerShape.0,
+              kIn >= 64, kIn <= 2048, kIn.isMultiple(of: 64), kIn == routerShape.1
         else { return false }
-        let numExperts = up.weight.dim(0)
-        let kIn = up.scales.dim(2) * 64
-        guard numExperts >= 8,
-              numExperts == routerShape.0,
-              kIn >= 64, kIn <= 2048, kIn.isMultiple(of: 64),
-              kIn == routerShape.1
-        else { return false }
-        let upWeightShape = [numExperts, 512, (kIn * 3) / 32]
-        let upScaleShape = [numExperts, 512, kIn / 64]
-        let downWeightShape = [numExperts, kIn, 48]
-        let downScaleShape = [numExperts, kIn, 8]
-        let shapesMatch = up.weight.shape == upWeightShape
-            && gate.weight.shape == upWeightShape
-            && up.scales.shape == upScaleShape
-            && gate.scales.shape == upScaleShape
-            && upBiases.shape == upScaleShape
-            && gateBiases.shape == upScaleShape
-            && down.weight.shape == downWeightShape
-            && down.scales.shape == downScaleShape
-            && downBiases.shape == downScaleShape
-        let dtypesMatch = supportedResidentFloatDTypes.contains(up.scales.dtype)
-            && gate.scales.dtype == up.scales.dtype
-            && upBiases.dtype == up.scales.dtype
-            && gateBiases.dtype == up.scales.dtype
-            && supportedResidentFloatDTypes.contains(down.scales.dtype)
-            && downBiases.dtype == down.scales.dtype
-            && triple.up.preScale.ndim == triple.gate.preScale.ndim
-            && triple.up.preScale.dtype == triple.gate.preScale.dtype
-            && supportedResidentFloatDTypes.contains(triple.up.preScale.dtype)
-            && supportedResidentFloatDTypes.contains(triple.down.preScale.dtype)
-        guard shapesMatch && dtypesMatch else { return false }
-        return validResidentPreScale(triple.up.preScale, experts: numExperts, width: kIn)
-            && validResidentPreScale(triple.gate.preScale, experts: numExperts, width: kIn)
-            && validResidentPreScale(triple.down.preScale, experts: numExperts, width: 512)
+        return hasMatchingQ3Shapes(c, experts: numExperts, kIn: kIn)
+            && hasMatchingQ3DTypesAndPreScales(c, experts: numExperts, kIn: kIn)
+    }
+
+    private static func hasValidQ3RankAndWeightDType(_ c: ResidentQ3Candidate) -> Bool {
+        for packed in [c.up, c.gate, c.down] {
+            guard packed.weight.ndim == 3, packed.weight.dtype == .uint32,
+                  packed.scales.ndim == 3, packed.biases?.ndim == 3
+            else { return false }
+        }
+        return true
+    }
+
+    private static func hasMatchingQ3Shapes(
+        _ c: ResidentQ3Candidate,
+        experts: Int,
+        kIn: Int
+    ) -> Bool {
+        let upW = [experts, 512, (kIn * 3) / 32]
+        let upS = [experts, 512, kIn / 64]
+        let dnW = [experts, kIn, 48]
+        let dnS = [experts, kIn, 8]
+        let upShapes = [c.up.weight.shape, c.gate.weight.shape]
+        let upScaleShapes = [c.up.scales.shape, c.gate.scales.shape, c.up.biases?.shape ?? [], c.gate.biases?.shape ?? []]
+        let dnScaleShapes = [c.down.scales.shape, c.down.biases?.shape ?? []]
+        return upShapes.allSatisfy { $0 == upW }
+            && upScaleShapes.allSatisfy { $0 == upS }
+            && c.down.weight.shape == dnW
+            && dnScaleShapes.allSatisfy { $0 == dnS }
+    }
+
+    private static func hasMatchingQ3DTypesAndPreScales(
+        _ c: ResidentQ3Candidate,
+        experts: Int,
+        kIn: Int
+    ) -> Bool {
+        let upDType = c.up.scales.dtype
+        let dnDType = c.down.scales.dtype
+        let upDTypes = [c.gate.scales.dtype, c.up.biases?.dtype, c.gate.biases?.dtype]
+        let preOK = c.upLayer.preScale.ndim == c.gateLayer.preScale.ndim
+            && c.upLayer.preScale.dtype == c.gateLayer.preScale.dtype
+            && [upDType, dnDType, c.upLayer.preScale.dtype, c.downLayer.preScale.dtype]
+                .allSatisfy { supportedResidentFloatDTypes.contains($0) }
+        let preShapesOK = validResidentPreScale(c.upLayer.preScale, experts: experts, width: kIn)
+            && validResidentPreScale(c.gateLayer.preScale, experts: experts, width: kIn)
+            && validResidentPreScale(c.downLayer.preScale, experts: experts, width: 512)
+        return preOK && preShapesOK && c.down.biases?.dtype == dnDType && upDTypes.allSatisfy { $0 == upDType }
     }
 
     private static func extractResidentPacked(_ layer: MACaQSwitchLinear) -> MACaQPackedWeights? {
