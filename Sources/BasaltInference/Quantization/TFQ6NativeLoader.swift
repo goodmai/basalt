@@ -15,17 +15,11 @@ package enum TFQ6NativeLoader {
            m.lowercased() == "tfq6" || m.lowercased() == "tfp6" {
             return true
         }
-        guard let items = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else {
-            return false
-        }
-        return items.contains { $0.hasSuffix(".tffp6") }
+        return !shardURLs(in: directory).isEmpty
     }
 
     package static func shardURLs(in directory: URL) -> [URL] {
-        guard let items = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else {
-            return []
-        }
-        return items.filter { $0.hasSuffix(".tffp6") }.sorted().map { directory.appending(component: $0) }
+        ModelFitAnalyzer.tfq6ShardURLs(in: directory)
     }
 
     package static func loadContainer(
@@ -45,7 +39,8 @@ package enum TFQ6NativeLoader {
             return nil
         }
         await MLXInferenceEngine.registerAliases()
-        let configuration = try Data(contentsOf: directory.appending(component: "config.json"))
+        let configuration = try HubPathContainment.readContainedFile(
+            directory.appending(component: "config.json"), under: directory)
         let cleanConfig = sanitizedConfigData(configuration)
         let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: cleanConfig)
         var failure: (any Error)?
@@ -81,13 +76,13 @@ package enum TFQ6NativeLoader {
     package static func installResidualsAndTFQ6(
         _ tfqShards: [URL], on model: any LanguageModel, directory: URL
     ) throws {
-        let residuals = UniversalSourceReader.shardNames(in: directory)
+        let residuals = try validatedResiduals(in: directory)
         var weights = [String: MLXArray]()
-        for name in residuals {
-            let shard = try loadArrays(url: directory.appending(component: name))
+        for file in residuals {
+            let shard = try loadArrays(url: file)
             for (k, v) in shard {
                 guard weights[k] == nil else {
-                    throw BasaltError.modelConfigurationInvalid(path: name, reason: "duplicate residual key \(k)")
+                    throw BasaltError.modelConfigurationInvalid(path: file.path, reason: "duplicate residual key \(k)")
                 }
                 weights[k] = v
             }
@@ -143,5 +138,19 @@ package enum TFQ6NativeLoader {
 
     private static func isQuantizableResidual(_ module: Module) -> Bool {
         module is Linear || module is Embedding || module is SwitchLinear
+    }
+}
+
+extension TFQ6NativeLoader {
+    static func validatedResiduals(in directory: URL) throws(BasaltError) -> [URL] {
+        let files = UniversalSourceReader.shardNames(in: directory).map { directory.appending(component: $0) }
+        for file in files {
+            guard HubPathContainment.isContainedOrHubBlob(file, under: directory),
+                  let path = HubPathContainment.canonicalPath(file.path),
+                  PosixIO.isRegularFile(path: path) else {
+                throw .modelConfigurationInvalid(path: file.path, reason: "TFQ6 residual must be a contained regular file")
+            }
+        }
+        return files
     }
 }

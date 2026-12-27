@@ -338,6 +338,59 @@ extension ModelFacetExtractor {
 }
 
 extension ModelFacetExtractor {
+    private static func packedQuantization(_ section: [String: Any]) -> QuantExtraction? {
+        if let macaq = section["macaq_quantization"] as? [String: Any],
+           let modules = macaq["modules"] as? [String: [String: Any]], !modules.isEmpty {
+            let bits = readBits(from: macaq) ?? uniformBits(modules)
+            return packedFormat("macaq", bits: bits)
+        }
+        if let qtip = section["qtip_quantization"] as? [String: Any], let bits = readBits(from: qtip) {
+            return packedFormat("qtip", bits: bits)
+        }
+        guard let modules = section["gguf_quantization"] as? [String: [String: Any]], !modules.isEmpty else { return nil }
+        var names = Set<String>()
+        for module in modules.values {
+            guard let name = module["type"] as? String, name.utf8.count <= 8 else { return nil }
+            if names.insert(name).inserted, ggufFormat(name) == nil { return nil }
+        }
+        guard names.count == 1, let name = names.first else {
+            return QuantExtraction(quant: "gguf", aliases: ["gguf"])
+        }
+        return ggufFormat(name)
+    }
+
+    private static func packedFormat(_ name: String, bits: Double?) -> QuantExtraction {
+        var aliases = [name]
+        if let bits {
+            let width = ModelDescriptorFacets.trimDecimal(bits)
+            aliases.append(contentsOf: [width + "bit", width + "bpw"])
+        }
+        return QuantExtraction(quant: name, bits: bits, aliases: aliases)
+    }
+
+    private static func uniformBits(_ modules: [String: [String: Any]]) -> Double? {
+        guard let first = modules.values.first, let width = readBits(from: first),
+              modules.values.allSatisfy({ readBits(from: $0) == width }) else { return nil }
+        return width
+    }
+
+    private static func ggufFormat(_ name: String) -> QuantExtraction? {
+        guard let type = GGMLType(name: name) else { return nil }
+        if type == .mxfp4 {
+            return QuantExtraction(quant: "mxfp4", bits: 4, aliases: ["gguf", "mxfp4", "4bit"])
+        }
+        let raw = name.lowercased()
+        var token = raw
+        if let suffix = name.firstIndex(where: \.isUppercase) {
+            token = String(name[..<suffix]) + "_" + name[suffix...].lowercased()
+        }
+        guard let format = extractGGUFToken(from: [token]) else { return nil }
+        let aliases = deduplicate(format.aliases + [raw, ModelDescriptorFacets.trimDecimal(format.bits) + "bit"])
+        return QuantExtraction(quant: format.quant, bits: format.bits, aliases: aliases)
+    }
+}
+
+extension ModelFacetExtractor {
     static func extractQuantFromConfig(_ config: [String: Any]?) -> QuantExtraction {
         guard let config else { return QuantExtraction() }
         let direct = extractQuantSection(config)
@@ -368,11 +421,12 @@ extension ModelFacetExtractor {
         if configQuant.quant != nil || configQuant.bits != nil {
             var merged = configQuant
             if merged.quant == nil { merged.quant = nameQuant.quant }
-            if merged.bits == nil { merged.bits = nameQuant.bits }
+            let staleDType = ["bf16", "fp16", "fp32"].contains(nameQuant.quant ?? "")
+            if merged.bits == nil, !staleDType { merged.bits = nameQuant.bits }
             let extraAliases = configQuant.bits != nil
                 ? nameQuant.aliases.filter { !$0.hasSuffix("bit") && !$0.hasSuffix("bpw") }
                 : nameQuant.aliases
-            merged.aliases = deduplicate(configQuant.aliases + extraAliases)
+            merged.aliases = deduplicate(configQuant.aliases + extraAliases.filter { !["bf16", "fp16", "fp32"].contains($0) })
             return merged
         }
         if nameQuant.quant != nil || nameQuant.bits != nil {
@@ -388,6 +442,7 @@ extension ModelFacetExtractor {
     }
 
     private static func extractQuantSection(_ section: [String: Any]) -> QuantExtraction {
+        if let packed = packedQuantization(section) { return packed }
         var result = QuantExtraction()
         var aliases: [String] = []
         if let macaq = section["macaq"] as? [String: Any] {
@@ -434,7 +489,7 @@ extension ModelFacetExtractor {
     }
 
     private static func readBits(from dict: [String: Any]) -> Double? {
-        for key in ["avg_bits", "effective_bits", "bpw", "bits", "w_bit"] {
+        for key in ["avg_bits", "effective_bits", "moe_bpw", "bpw", "bits", "w_bit"] {
             if let value = numericDouble(dict[key]), value > 0, value <= 64 {
                 return value
             }

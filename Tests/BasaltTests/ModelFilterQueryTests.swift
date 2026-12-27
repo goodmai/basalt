@@ -78,6 +78,11 @@ struct ModelFilterQueryTests {
     @Test(
         "Byte size range parser supports decimal and binary units",
         arguments: [
+            ("9007199254740993B", Int64(9_007_199_254_740_993), true, Int64(9_007_199_254_740_992), false),
+            ("9223372036854775807B", Int64.max, true, Int64.max - 1, false),
+            ("9223372036.854775807GB", Int64.max, true, Int64.max - 1, false),
+            ("1.5B", Int64(2), true, Int64(1), false),
+            (".1KiB", Int64(102), true, Int64(103), false),
             ("<=16GB", Int64(16_000_000_000), true, Int64(16_000_000_001), false),
             ("<=16GiB", Int64(17_179_869_184), true, Int64(17_179_869_185), false),
             ("4GB..24GB", Int64(12_000_000_000), true, Int64(25_000_000_000), false),
@@ -121,6 +126,17 @@ struct ModelFilterQueryTests {
         #expect(range.contains(outside) == expectedOutside)
     }
 
+    @Test("UTC day bounds include submillisecond instants and exclude midnight of the next day")
+    func lastFractionOfDay() throws {
+        let day = try #require(try ModelFilterParsers.parseDateRange(after: "2024-02-29", before: "2024-02-29"))
+        let midnight = try ModelFilterParsers.parseDate("2024-03-01T00:00:00Z")
+        let tail = try ModelFilterParsers.parseDate("2024-03-01T01:59:59.999750+02:00")
+        #expect(abs(midnight.timeIntervalSince(tail) - 0.00025) < 1e-6)
+        #expect(day.contains(tail))
+        #expect(day.contains(midnight.addingTimeInterval(-0.0001)))
+        #expect(!day.contains(midnight))
+    }
+
     @Test("Date parser resolves YYYY-MM-DD bounds, ISO-8601 timestamps and relative ages against injected clock")
     func parsesAbsoluteAndRelativeDates() throws {
         let range = try #require(
@@ -156,6 +172,9 @@ struct ModelFilterQueryTests {
             "bits:", "bits:abc", "bits:0", "bits:-4", "bits:96", "bits:8..2", "bits:1..2..3", "bits:3,,4", "bits:<=",
             "size:", "size:abc", "size:-5GB", "size:16XB", "size:24GB..4GB",
             "params:", "params:abc", "params:0B", "params:-7B", "params:35B..7B", "params:7Q",
+            "size:9223372036854775808B", "size:9223372036.854775808GB", "size:.B", "size:1²B",
+            "date:2026-01-+9", "date:2026-02-30T12:00:00Z", "date:2024-02-29T24:61:00Z",
+            "date:2026-12-01T10:00:00Zxyz", "date:2026-01-01T00:00:00+02:61",
             "date:", "date:not-a-date", "date:2026-13-01", "date:2026-02-30", "date:0d", "date:-7d", "date:7x",
             "sort:", "sort:bogus", "sort:size:sideways",
             "bool:maybe", "limit:0", "limit:-3", "limit:abc",
@@ -455,5 +474,61 @@ extension ModelFacetExtractorTests {
         try #require(decoded.count == 2)
         #expect(decoded[0].facets.sizeBytes == 2_508_288_736)
         #expect(decoded[1].facets.sizeBytes == nil)
+    }
+}
+
+extension ModelFacetExtractorTests {
+    @Test("Imported GGUF modules override the base dtype and match canonical quant filters", arguments: [
+        ("q4K", "q4_k", 4.0), ("q6K", "q6_k", 6.0), ("q4_0", "q4_0", 4.0),
+        ("q8_0", "q8_0", 8.0), ("iq4XS", "iq4_xs", 4.0), ("iq3XXS", "iq3_xxs", 3.0),
+        ("mxfp4", "mxfp4", 4.0)
+    ])
+    func nativeGGUFQuantization(type: String, quant: String, bits: Double) {
+        let config: [String: Any] = [
+            "dtype": "bfloat16",
+            "gguf_quantization": ["a": ["type": type], "b": ["type": type]]
+        ]
+        let facets = ModelFacetExtractor.extract(id: "org/neutral", config: config)
+        #expect(facets.quantization == quant)
+        #expect(facets.bitWidth == bits)
+        for alias in [type, quant, "gguf"] {
+            #expect(ModelFilterMatcher.matches(facets, query: ModelFilterQuery(quantizations: [alias])))
+        }
+        #expect(!ModelFilterMatcher.matches(facets, query: ModelFilterQuery(quantizations: ["bf16"])))
+    }
+
+    @Test("Native MACaQ and QTIP manifests retain fractional budgets and nested module widths")
+    func nativeQuantizationBudgets() {
+        let layers = ["a": ["bits": 3], "b": ["bits": 4]]
+        let macaq: [String: Any] = ["moe_bpw": 3.25, "modules": layers, "bits": 4]
+        let mix = ModelFacetExtractor.extract(id: "org/test-bf16", config: ["macaq_quantization": macaq])
+        #expect(mix.quantization == "macaq")
+        #expect(mix.bitWidth == 3.25)
+        #expect(!mix.quantizationAliases.contains("bf16"))
+        #expect(ModelFilterMatcher.matches(mix, query: ModelFilterQuery(quantizations: ["3.25bpw"])))
+        let spec = ["macaq_quantization": ["modules": ["a": ["bits": 3]]]]
+        let single = ModelFacetExtractor.extract(id: "org/test", config: ["text_config": spec])
+        #expect(single.bitWidth == 3)
+        let qtip = ModelFacetExtractor.extract(id: "org/test", config: [
+            "torch_dtype": "float16", "qtip_quantization": ["bpw": 2.5]
+        ])
+        #expect(qtip.quantization == "qtip")
+        #expect(qtip.bitWidth == 2.5)
+    }
+
+    @Test("Mixed modules do not imply a uniform width and malformed manifests fall through")
+    func mixedQuantization() {
+        let gguf = ["a": ["type": "q4K"], "b": ["type": "q6K"]]
+        let mixed = ModelFacetExtractor.extract(id: "org/test", config: ["gguf_quantization": gguf])
+        #expect(mixed.quantization == "gguf")
+        #expect(mixed.bitWidth == nil)
+        #expect(!mixed.quantizationAliases.contains("4bit"))
+        let formats: [String: Any] = [
+            "dtype": "bfloat16", "qtip_quantization": ["bpw": true],
+            "gguf_quantization": ["layer": ["type": "unknown"]], "macaq_quantization": ["modules": [:]]
+        ]
+        let fallback = ModelFacetExtractor.extract(id: "org/test", config: formats)
+        #expect(fallback.quantization == "bf16")
+        #expect(fallback.bitWidth == 16)
     }
 }

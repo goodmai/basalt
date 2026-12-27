@@ -207,7 +207,9 @@ public enum LibraryEffects {
             switch effect {
             case .fit(let id):
                 await send(.fitFailed(id, "the engine is not running"))
-            case .load, .delete:
+            case .load:
+                await send(.failed("the engine is not running"))
+            case .delete:
                 await send(.listFailed("the engine is not running"))
             default:
                 break
@@ -224,14 +226,14 @@ public enum LibraryEffects {
                 await send(.loaded(id))
             case .delete(let id):
                 try await client.delete(id)
-                await send(.listed(try await client.models()))
+                await send(.deleted(id))
             default: break
             }
         } catch {
             switch effect {
             case .fit(let id):
                 await send(.fitFailed(id, Self.describe(error)))
-            case .list:
+            case .list, .delete:
                 await send(.listFailed(Self.describe(error)))
             default:
                 await send(.failed(Self.describe(error)))

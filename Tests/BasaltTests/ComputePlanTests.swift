@@ -101,7 +101,7 @@ struct ComputePlanTests {
         #expect(state == PowerState(onAC: true, charging: true, batteryPercent: 41, adapterWatts: 68))
     }
 
-    @Test("Weight bytes follow Hugging Face cache symlinks and count only safetensors, aimodel and Core AI mlirb weight files")
+    @Test("Weight bytes follow Hub links and count TFQ6 dense and expert shards alongside residual weights")
     func weightBytes() throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "plan-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -112,6 +112,11 @@ struct ComputePlanTests {
         try Data(count: 50).write(to: snapshot.appending(path: "config.json"))
         try FileManager.default.createSymbolicLink(at: snapshot.appending(path: "model.safetensors"), withDestinationURL: blobs.appending(path: "a"))
         #expect(ServeCommand.weightBytes(snapshot.path) == 1000)
+        try Data(count: 650).write(to: blobs.appending(path: "b"))
+        try FileManager.default.createSymbolicLink(at: snapshot.appending(path: "moe_L01.tffp6"), withDestinationURL: blobs.appending(path: "b"))
+        try Data(count: 350).write(to: snapshot.appending(path: "tfq6-00001.tffp6"))
+        try Data(count: 77).write(to: snapshot.appending(path: "tfq6-00002.tffp6.tmp"))
+        #expect(ServeCommand.weightBytes(snapshot.path) == 2000)
         let asset = snapshot.appending(path: "decision.aimodel")
         try FileManager.default.createDirectory(at: asset, withIntermediateDirectories: true)
         try Data(count: 300).write(to: asset.appending(path: "main.mlirb"))

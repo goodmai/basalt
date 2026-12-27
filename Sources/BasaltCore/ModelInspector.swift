@@ -101,7 +101,7 @@ public actor ModelInspector {
             }
         }
         if scan.shards.isEmpty {
-            scan.errors.append("No weight shards (.safetensors, .npz, .bin) found in \(dirURL.path)")
+            scan.errors.append("No weight shards (.safetensors, .tffp6, .npz, .bin) found in \(dirURL.path)")
         } else if scan.shards.allSatisfy({ $0.name.hasPrefix("preprocessing/") }) {
             scan.errors.append("No primary model weight shards found (only preprocessing shards) in \(dirURL.path)")
         }
@@ -157,8 +157,23 @@ public actor ModelInspector {
         }
         guard FileManager.default.fileExists(atPath: resolved.path) else { return .missingBlob }
         let size = (try? resolved.resourceValues(forKeys: [.fileSizeKey]).fileSize).map { Int64($0) } ?? 0
+        if fileURL.pathExtension.lowercased() == "tffp6", !Self.validTFQ6Header(at: resolved, fileSize: size) {
+            return .present(sizeBytes: size, header: .failure(.init(message: "Invalid or truncated TFQ6 shard header")))
+        }
         guard fileURL.pathExtension.lowercased() == "safetensors" else { return .present(sizeBytes: size, header: nil) }
         return .present(sizeBytes: size, header: Self.readSafetensors(at: resolved, fileSize: size))
+    }
+
+    private static func validTFQ6Header(at url: URL, fileSize: Int64) -> Bool {
+        guard fileSize >= TFQ6Constants.headerBytes,
+              let file = try? TopologyFileGuard.openRegularFileNoFollow(at: url, under: nil, allowMissing: false) else { return false }
+        defer { _ = Darwin.close(file.fd) }
+        let handle = FileHandle(fileDescriptor: file.fd, closeOnDealloc: false)
+        guard file.fileSize == fileSize, let before = try? StreamingShardStamp(file.fd),
+              let prefix = try? handle.read(upToCount: TFQ6Constants.headerBytes),
+              let header = try? prefix.withUnsafeBytes({ try TFQ6ShardHeader.parse(prefix: $0, fileSize: UInt64(fileSize)) })
+        else { return false }
+        return header.numTensors > 0 && (try? StreamingShardStamp(file.fd)) == before
     }
 
     private func resolveModelDirectory(modelIdOrPath: String, quant: String?) -> (URL?, String) {

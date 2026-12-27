@@ -57,12 +57,18 @@ public struct LibraryState: Sendable, Equatable {
 
     public init(pending: [String] = []) { downloads = Dictionary(uniqueKeysWithValues: pending.map { ($0, Download()) }) }
 
+    mutating func invalidateFit(_ id: String) {
+        fits[id] = nil
+        fitAttempted.remove(id)
+    }
+
     public func canLoad(_ id: String) -> Bool { loading == nil && fits[id]?.fits == true && models.contains { $0.id == id && !$0.isLoaded } }
 }
 
 public enum LibraryAction: Sendable {
     case appeared
     case listed([LibraryModel])
+    case deleted(String)
     case fitted(String, ModelFit)
     case fitFailed(String, String)
     case load(String)
@@ -138,7 +144,7 @@ public enum LibraryReducer {
         switch action {
         case .appeared:
             return [.list] + resume(&state)
-        case .listed, .fitted, .fitFailed:
+        case .listed, .deleted, .fitted, .fitFailed:
             return reduceDiscovery(&state, action)
         case .load(let id):
             return load(&state, id)
@@ -164,8 +170,7 @@ public enum LibraryReducer {
              .containerCompleted, .containerFailed, .cancelContainerTransfer, .serveContainer:
             return reduceContainers(&state, action)
         case .listFailed(let message):
-            (state.problem, state.loading) = (message, nil)
-            state.containers.servingRef = nil
+            state.problem = message
             return []
         case .failed(let message):
             (state.problem, state.loading) = (message, nil)
@@ -179,15 +184,25 @@ public enum LibraryReducer {
     static func reduceDiscovery(_ state: inout LibraryState, _ action: LibraryAction) -> [LibraryEffect] {
         switch action {
         case .listed(let models):
+            let sizes = Dictionary(models.map { ($0.id, $0.sizeBytes) }, uniquingKeysWith: max)
+            for previous in state.models where sizes[previous.id] != previous.sizeBytes {
+                state.invalidateFit(previous.id)
+            }
             state.models = models
-            let pending = models.map(\.id).filter { state.fits[$0] == nil && !state.fitAttempted.contains($0) }
-            state.fitAttempted.formUnion(pending)
-            return pending.map(LibraryEffect.fit)
+            return models.compactMap { model in
+                guard state.fits[model.id] == nil, state.fitAttempted.insert(model.id).inserted else { return nil }
+                return .fit(model.id)
+            }
+        case .deleted(let id):
+            state.models.removeAll { $0.id == id }
+            state.invalidateFit(id)
+            return [.list]
         case .fitted(let id, let fit):
+            guard state.fitAttempted.contains(id) else { return [] }
             state.fits[id] = fit
             return []
         case .fitFailed(let id, let message):
-            state.fitAttempted.remove(id)
+            guard state.fitAttempted.remove(id) != nil else { return [] }
             state.problem = message
             return []
         default:
@@ -204,6 +219,7 @@ public enum LibraryReducer {
             state.downloads[id]?.etaSeconds = eta
             return []
         case .downloaded(let id):
+            state.invalidateFit(id)
             state.downloads[id] = nil
             return [.savePending(pending(state)), .list]
         case .downloadFailed(let id, let message):
