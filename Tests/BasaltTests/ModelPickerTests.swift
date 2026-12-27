@@ -5,8 +5,8 @@ import Testing
 
 @Suite("Local chat and serve model selection (#1775)")
 struct ModelPickerTests {
-    private func snapshot(in root: URL) throws -> URL {
-        let path = root.appendingPathComponent("models--org--tiny/snapshots/main")
+    private func snapshot(in root: URL, name: String = "tiny") throws -> URL {
+        let path = root.appendingPathComponent("models--org--\(name)/snapshots/main")
         try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
         try Data(#"{"quantization":{"bits":4}}"#.utf8).write(to: path.appendingPathComponent("config.json"))
         return path
@@ -66,7 +66,38 @@ struct ModelPickerTests {
         #expect(skipped == nil && subfolder.quant == "4bit")
     }
 
-    @Test("Remote pick ignores explicit IDs and automatic selection needs no prompt")
+    @Test("MCP reserves stdin while allowing unambiguous or automatic local selection")
+    func mcpReservesInput() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        _ = try snapshot(in: root)
+        let explicit = try ServeCommand.parse(["--mcp", "--model", "org/unused", "--pick", "--bits", "4"])
+        let read: () -> String? = {
+            Issue.record("MCP owns the JSON-RPC input stream")
+            return "1"
+        }
+        await #expect(throws: ValidationError.self) {
+            _ = try await explicit.cachedSelection(in: root, read: read)
+        }
+        let single = try ServeCommand.parse(["--mcp", "--bits", "4"])
+        let id = try await single.cachedSelection(in: root, read: read)
+        #expect(id == "org/tiny")
+        _ = try snapshot(in: root, name: "other")
+        await #expect(throws: ValidationError.self) {
+            _ = try await single.cachedSelection(in: root, read: read)
+        }
+        let first = try ServeCommand.parse(["--mcp", "--bits", "4", "--sort", "name", "--asc", "--first"])
+        let chosen = try await first.cachedSelection(in: root, read: read)
+        #expect(chosen == "org/other")
+    }
+
+    @Test("An empty download selection fails instead of reporting success", arguments: ["--yes", "--first", "--pick"])
+    func noDownloadMatches(_ option: String) throws {
+        let command = try DownloadSubcommand.parse([option, "--name", "missing"])
+        #expect(throws: ValidationError.self) { try command.selectDownload(from: []) }
+    }
+
+    @Test("Remote IDs are explicit unless a picker was requested")
     func explicitRemotePick() throws {
         let download = try DownloadSubcommand.parse(["org/old", "--pick", "--name", "tiny"])
         let pull = try PullSubcommand.parse(["org/old", "--pick", "--quant", "4bit"])

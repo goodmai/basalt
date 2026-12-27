@@ -113,6 +113,12 @@ extension ServeCommand {
         }
     }
 
+    func cachedSelection(in root: URL = ModelCache.root, read: () -> String? = { readLine() }) async throws -> String? {
+        try await modelFilter.cachedSelection(
+            model: model ?? target, path: modelPath, in: root, mcp: mcp, read: read, log: log
+        )
+    }
+
     func resolveModelPath(cachedSelection: String? = nil) async throws -> String {
         let path = try await requestedModelPath(cachedSelection: cachedSelection)
         if requireVerified { try await refuseUnverified(verificationTarget(path)) }

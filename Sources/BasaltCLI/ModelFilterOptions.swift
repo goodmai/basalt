@@ -219,6 +219,7 @@ extension ModelFilterOptions {
         model: String?,
         path: String?,
         in cacheRoot: URL = ModelCache.root,
+        mcp: Bool = false,
         read: () -> String? = { readLine() },
         log: (String) -> Void
     ) async throws -> String? {
@@ -229,6 +230,9 @@ extension ModelFilterOptions {
             in: cacheRoot,
             ramBudgetBytes: budget,
             choose: { models in
+                guard !mcp else {
+                    throw ValidationError("--mcp reserves stdin for JSON-RPC. Use --first or an explicit --model without --pick.")
+                }
                 ModelFilterPicker.printLocalPickerTable(models)
                 return ModelFilterPicker.promptNumberedChoice(count: models.count, useStderr: true, read: read)
             },
@@ -250,7 +254,7 @@ extension ModelFilterPicker {
         filter: ModelFilterOptions,
         in cacheRoot: URL = ModelCache.root,
         ramBudgetBytes: Int64? = nil,
-        choose: ([LocalCachedModel]) -> Int?,
+        choose: ([LocalCachedModel]) throws -> Int?,
         log: (String) -> Void
     ) throws -> String {
         let query = try filter.toQuery()
@@ -264,7 +268,7 @@ extension ModelFilterPicker {
             log("Selected cached model: \(bold(selected))")
             return selected
         case .needsInteractive:
-            guard let index = choose(matches), matches.indices.contains(index) else {
+            guard let index = try choose(matches), matches.indices.contains(index) else {
                 log("\(red("[error]")) No model selected. Pass --first to auto-select the top match, or --model <repo-id>.")
                 throw ExitCode.failure
             }

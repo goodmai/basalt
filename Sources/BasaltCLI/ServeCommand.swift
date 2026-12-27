@@ -200,7 +200,7 @@ struct ServeCommand: AsyncParsableCommand {
         if wiredLimit { MLXInferenceEngine.renewsResidency() }
         experimental.applyKernelEnvironment()
         await applyPipelinePreset()
-        let selected = try await modelFilter.cachedSelection(model: model ?? target, path: modelPath, log: log)
+        let selected = try await cachedSelection()
         if let selected { model = selected }
         if dryRun { return await assessMemory() }
 

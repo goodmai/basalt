@@ -178,10 +178,13 @@ struct DownloadSubcommand: AsyncParsableCommand {
         )
         let ramBudget = await ModelFilterPicker.currentRAMBudgetBytes(whenNeeded: query.fitsRAM)
         let models = try await hub.listModels(filter: query, defaultAuthor: defaultAuthor, ramBudgetBytes: ramBudget)
+        return try selectDownload(from: models)
+    }
+
+    func selectDownload(from models: [HFModelInfo]) throws -> String? {
         switch ModelFilterPicker.planSelection(ids: models.map(\.id), filter: filter, autoSelectSingle: false) {
         case .empty:
-            print("No models found.")
-            return nil
+            throw ValidationError("No Hugging Face models match the requested filters.")
         case .selected(let picked):
             print("Auto-selected \(bold(picked)).")
             return picked
