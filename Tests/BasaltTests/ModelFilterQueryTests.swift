@@ -516,6 +516,30 @@ extension ModelFacetExtractorTests {
         #expect(qtip.bitWidth == 2.5)
     }
 
+    @Test(arguments: ["org/Qwen3-8B-4bit", "org/source-Q4_K_M", "org/source-MXFP8"])
+    func packedManifestsOverrideSourceNames(id: String) throws {
+        let gguf = ["a": ["type": "q4K"], "b": ["type": "q6K"]]
+        let layers = ["a": ["bits": 3], "b": ["bits": 4]]
+        let macaq: [String: Any] = ["modules": layers, "moe_bpw": 3.25]
+        let packed = ModelFacetExtractor.extract(id: id, config: ["gguf_quantization": gguf])
+        let mixed = ModelFacetExtractor.extract(id: id, config: ["macaq_quantization": ["modules": layers]])
+        let budget = ModelFacetExtractor.extract(id: id, config: ["text_config": ["macaq_quantization": macaq]])
+        let stale = ModelFilterQuery(quantizations: ["4bit", "8bit", "mxfp8", "q4_k_m"])
+        var bits = ModelFilterQuery()
+        bits.bitWidth = try ModelFilterParsers.parseBitWidthRange("4")
+        for model in [packed, mixed, budget] {
+            #expect(!ModelFilterMatcher.matches(model, query: stale))
+            #expect(!ModelFilterMatcher.matches(model, query: bits))
+        }
+        #expect(packed.quantizationAliases == ["gguf"])
+        #expect(packed.bitWidth == nil)
+        #expect(mixed.quantizationAliases == ["macaq"])
+        #expect(mixed.bitWidth == nil)
+        #expect(budget.bitWidth == 3.25)
+        #expect(!budget.quantizationAliases.contains("gguf"))
+        #expect(ModelFilterMatcher.matches(budget, query: ModelFilterQuery(quantizations: ["3.25bpw"])))
+    }
+
     @Test("Mixed modules do not imply a uniform width and malformed manifests fall through")
     func mixedQuantization() {
         let gguf = ["a": ["type": "q4K"], "b": ["type": "q6K"]]

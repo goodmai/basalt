@@ -104,6 +104,7 @@ public enum ModelFacetExtractor {
         var quant: String?
         var bits: Double?
         var aliases: [String] = []
+        var isPacked = false
     }
 
     public static func extract(
@@ -418,6 +419,7 @@ extension ModelFacetExtractor {
         configQuant: QuantExtraction,
         config: [String: Any]?
     ) -> QuantExtraction {
+        if configQuant.isPacked { return configQuant }
         if configQuant.quant != nil || configQuant.bits != nil {
             var merged = configQuant
             if merged.quant == nil { merged.quant = nameQuant.quant }
@@ -442,7 +444,10 @@ extension ModelFacetExtractor {
     }
 
     private static func extractQuantSection(_ section: [String: Any]) -> QuantExtraction {
-        if let packed = packedQuantization(section) { return packed }
+        if var packed = packedQuantization(section) {
+            packed.isPacked = true
+            return packed
+        }
         var result = QuantExtraction()
         var aliases: [String] = []
         if let macaq = section["macaq"] as? [String: Any] {
