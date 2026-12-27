@@ -540,6 +540,27 @@ extension ModelFacetExtractorTests {
         #expect(ModelFilterMatcher.matches(budget, query: ModelFilterQuery(quantizations: ["3.25bpw"])))
     }
 
+    @Test("Local model round trips preserve mixed widths and retain legacy name inference")
+    func localPackedRoundTrip() throws {
+        let id = "org/model-4bit"
+        let config = ["macaq_quantization": ["modules": ["a": ["bits": 3], "b": ["bits": 4]]]]
+        let mixed = ModelFacetExtractor.extract(id: id, config: config)
+        let model = LocalCachedModel(
+            id: id, sizeBytes: 1024, sizeHuman: "1 KB", modifiedAt: nil, path: "/tmp/m", facets: mixed
+        )
+        let data = try JSONEncoder().encode(model)
+        let decoded = try JSONDecoder().decode(LocalCachedModel.self, from: data)
+        #expect(decoded.facets.bitWidth == nil)
+        #expect(decoded.facets.quantization == "macaq")
+        #expect(decoded.facets.quantizationAliases == ["macaq"])
+        #expect(!ModelFilterMatcher.matches(decoded.facets, query: ModelFilterQuery(quantizations: ["4bit"])))
+
+        let json = #"{"id":"org/model-4bit","size_bytes":1024,"size_human":"1 KB","path":"/tmp/m"}"#
+        let legacy = try JSONDecoder().decode(LocalCachedModel.self, from: Data(json.utf8))
+        #expect(legacy.facets.bitWidth == 4)
+        #expect(legacy.facets.quantizationAliases.contains("4bit"))
+    }
+
     @Test("Mixed modules do not imply a uniform width and malformed manifests fall through")
     func mixedQuantization() {
         let gguf = ["a": ["type": "q4K"], "b": ["type": "q6K"]]

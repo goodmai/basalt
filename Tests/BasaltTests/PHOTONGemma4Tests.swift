@@ -228,3 +228,28 @@ struct PHOTONGemma4Tests {
         #expect(nextDiff < 1e-4)
     }
 }
+
+extension PHOTONGemma4Tests {
+    @Test("PHOTON chunker matrices remain linear while protected refinements stay excluded", arguments: PHOTONConfiguration.supportedLevels)
+    func chunkerProjectionPolicy(levelCount: Int) {
+        let key = "levels.\(levelCount - 1).chunker.proj.weight"
+        let matrix = MLXArray.zeros([16, 64], dtype: .bfloat16)
+        #expect(WeightConverter.isLinearPath(key))
+        #expect(WeightConverter.isLinearLike(key, matrix))
+        #expect(WeightConverter.takesNF4(key, matrix, packed: nil, sourceQuantized: false, groupSize: 64))
+        #expect(!WeightConverter.isLinearLike(key, MLXArray.zeros([16, 64], dtype: .int32)))
+        #expect(!WeightConverter.isLinearLike(key, MLXArray.zeros([2, 16, 64], dtype: .bfloat16)))
+        #expect(MACaQRefiner.isExcludedTargetPath(key))
+        #expect(PVMACaQProtectedBridgeSpec().isProtectedTensorKey(key))
+        #expect(!HNetQuantizationPolicy.shouldQuantizeTensor(name: key, shape: [16, 64], groupSize: 64))
+    }
+
+    @Test("A chunker name alone cannot admit protected or malformed weights", arguments: [
+        "levels.0.converter.conv.weight", "stages.0.chunker.proj.weight", "levels.0.chunker.router.weight",
+        "vision.levels.0.chunker.proj.weight", "levels.4.chunker.proj.weight", "levels..0.chunker.proj.weight",
+        "levels.00.chunker.proj.weight", "levels.0.chunker.proj.bias", "levels.0.dechunker.proj.weight",
+    ])
+    func protectedChunkerPaths(key: String) {
+        #expect(!WeightConverter.isLinearPath(key))
+    }
+}
