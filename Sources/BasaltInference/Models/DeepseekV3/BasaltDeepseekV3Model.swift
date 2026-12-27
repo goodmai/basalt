@@ -65,6 +65,22 @@ final class BasaltDeepseekV3DecoderLayer: Module {
     }
 
     @discardableResult
+    override func update(
+        parameters: ModuleParameters,
+        verify: VerifyUpdate,
+        path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        invalidateCompiledTraces()
+        return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    override func updateModule(key: String, _ value: Any) throws {
+        invalidateCompiledTraces()
+        try super.updateModule(key: key, value)
+    }
+
+    @discardableResult
     func prepareFusedPacks() -> Bool {
         selfAttn.prepareFusedPacks()
         if let moe = mlp as? BasaltDeepseekV3MoE {
@@ -120,19 +136,10 @@ final class BasaltDeepseekV3DecoderLayer: Module {
         let pre = preAttnTrace(self, [x, offsetArray])
         let (qAbs, qPe, kvLatent, kPe) = (pre[0], pre[1], pre[2], pre[3])
         let (latent, pe) = cache.update(keys: kvLatent, values: kPe)
-        let latentOut: MLXArray
-        if BasaltMLADecodeKernel.canUse(
-            qAbs: qAbs, qPe: qPe, latent: latent, pe: pe, scale: selfAttn.mla.scale
-        ) {
-            latentOut = BasaltMLADecodeKernel.run(
-                qAbs: qAbs, qPe: qPe, latent: latent, pe: pe, scale: selfAttn.mla.scale
-            )
-        } else {
-            let peScores = matmul(qPe, pe.swappedAxes(-1, -2)) * selfAttn.mla.scale
-            latentOut = MLXFast.scaledDotProductAttention(
-                queries: qAbs, keys: latent, values: latent, scale: selfAttn.mla.scale, mask: .array(peScores)
-            )
-        }
+        let peScores = matmul(qPe, pe.swappedAxes(-1, -2)) * selfAttn.mla.scale
+        let latentOut = MLXFast.scaledDotProductAttention(
+            queries: qAbs, keys: latent, values: latent, scale: selfAttn.mla.scale, mask: .array(peScores)
+        )
         if let moe = mlp as? BasaltDeepseekV3MoE, moe.switchMLP.gateProj is UntracedModule {
             let hidden = x + selfAttn.finishDecodeOutput(latentOut)
             return hidden + moe(postAttentionLayerNorm(hidden))

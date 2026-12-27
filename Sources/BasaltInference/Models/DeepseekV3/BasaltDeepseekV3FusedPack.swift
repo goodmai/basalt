@@ -150,7 +150,7 @@ package final class BasaltFusedSwitchGateUp: CompiledTraceInvalidating {
     ) -> Bool {
         guard !training else { return false }
         switch state {
-        case .ready: return fused != nil
+        case .ready: return false
         case .preparing, .ineligible: return false
         case .unprepared: break
         }

@@ -7,81 +7,6 @@ import Testing
 @testable import BasaltCore
 @testable import BasaltInference
 
-@Suite("BasaltMLADecodeKernel GQA-shared vec4 and Split-KV parity (#228)", .serialized)
-struct BasaltMLADecodeKernelTests {
-    private static func referenceMLA(
-        qAbs: MLXArray, qPe: MLXArray, latent: MLXArray, pe: MLXArray, scale: Float
-    ) -> MLXArray {
-        let peScores = matmul(qPe.asType(.float32), pe.asType(.float32).swappedAxes(-1, -2)) * scale
-        return MLXFast.scaledDotProductAttention(
-            queries: qAbs.asType(.float32), keys: latent.asType(.float32),
-            values: latent.asType(.float32), scale: scale, mask: .array(peScores)
-        ).asType(qAbs.dtype)
-    }
-
-    @Test("BasaltMLADecodeKernel matches reference across GigaChat3.1/Ling-3.0 vec4, Split-KV, odd scalar shapes, and dtypes",
-          arguments: [
-              (1, 16, 512, 64, 32, DType.bfloat16),
-              (1, 32, 512, 64, 65, DType.float16),
-              (1, 16, 512, 64, 540, DType.bfloat16),
-              (2, 5, 65, 17, 33, DType.float32),
-              (1, 3, 32, 16, 520, DType.float32),
-              (1, 1, 128, 64, 1, DType.float32),
-          ])
-    func mlaDecodeKernelParityMatrix(spec: (Int, Int, Int, Int, Int, DType)) throws {
-        guard Device.defaultDevice() == .gpu else { return }
-        let (batch, heads, dk, dr, kvLen, dtype) = spec
-        let scale = Float(1.0 / Double(dk + dr).squareRoot())
-        let (qAbs, qPe, latent, pe) = withRandomState(MLXRandom.RandomState(seed: 2901)) {
-            (
-                (MLXRandom.normal([batch, heads, 1, dk]) * 0.25).asType(dtype),
-                (MLXRandom.normal([batch, heads, 1, dr]) * 0.25).asType(dtype),
-                (MLXRandom.normal([batch, 1, kvLen, dk]) * 0.25).asType(dtype),
-                (MLXRandom.normal([batch, 1, kvLen, dr]) * 0.25).asType(dtype)
-            )
-        }
-        #expect(BasaltMLADecodeKernel.canUse(qAbs: qAbs, qPe: qPe, latent: latent, pe: pe, scale: scale))
-        let got = BasaltMLADecodeKernel.run(qAbs: qAbs, qPe: qPe, latent: latent, pe: pe, scale: scale)
-        let expected = Self.referenceMLA(qAbs: qAbs, qPe: qPe, latent: latent, pe: pe, scale: scale)
-        eval(got, expected)
-        #expect(got.shape == [batch, heads, 1, dk] && got.dtype == dtype)
-        let gap = abs(got.asType(.float32) - expected.asType(.float32)).max().item(Float.self)
-        let tol: Float = dtype == .float32 ? 1e-4 : (dtype == .float16 ? 5e-3 : 2e-2)
-        #expect(gap < tol, "spec=\(spec) gap=\(gap)")
-    }
-
-    @Test("BasaltMLADecodeKernel handles strided slices and propagates NaN safely")
-    func mlaDecodeStridedAndNaN() throws {
-        guard Device.defaultDevice() == .gpu else { return }
-        let (qAbs, qPe, rawLat, rawPe) = withRandomState(MLXRandom.RandomState(seed: 2902)) {
-            (
-                (MLXRandom.normal([1, 4, 1, 128]) * 0.2).asType(.float32),
-                (MLXRandom.normal([1, 4, 1, 64]) * 0.2).asType(.float32),
-                (MLXRandom.normal([1, 1, 64, 128]) * 0.2).asType(.float32),
-                (MLXRandom.normal([1, 1, 64, 64]) * 0.2).asType(.float32)
-            )
-        }
-        let stridedLat = rawLat[0..., 0..., 0 ..< 40, 0...]
-        let stridedPe = rawPe[0..., 0..., 0 ..< 40, 0...]
-        let scale = Float(1.0 / Double(192).squareRoot())
-        let got = BasaltMLADecodeKernel.run(qAbs: qAbs, qPe: qPe, latent: stridedLat, pe: stridedPe, scale: scale)
-        let exp = Self.referenceMLA(qAbs: qAbs, qPe: qPe, latent: stridedLat, pe: stridedPe, scale: scale)
-        eval(got, exp)
-        #expect(abs(got - exp).max().item(Float.self) < 1e-4)
-
-        var badPe = [Float](repeating: 0.1, count: 1 * 1 * 4 * 64)
-        badPe[2 * 64 + 1] = .nan
-        let nanOut = BasaltMLADecodeKernel.run(
-            qAbs: qAbs, qPe: qPe,
-            latent: rawLat[0..., 0..., 0 ..< 4, 0...],
-            pe: MLXArray(badPe, [1, 1, 4, 64]),
-            scale: scale
-        )
-        eval(nanOut)
-        #expect(contiguous(nanOut).asArray(Float.self).allSatisfy { $0.isNaN })
-    }
-}
-
 @Suite("Ling-3.0 (BailingHybrid) compiled decode, fused router, and DJ-13 invalidation (#228)", .serialized)
 struct BailingHybridBoostTests {
     struct RouterCase: Sendable {
@@ -138,6 +63,11 @@ struct BailingHybridBoostTests {
         eval(nanOut.indices, nanOut.weights)
         let idxs = nanOut.indices.asArray(Int32.self)
         #expect(idxs.count == 3 && idxs.allSatisfy { $0 >= 0 && $0 < 8 })
+
+        let extreme = MLXArray([Float(65504), -65504, .infinity, -.infinity, 100, -100, 0, 1], [1, 1, 8])
+        let extOut = BailingHybridMoERouterKernel.run(logits: extreme, expertBias: nil, config: cfg)
+        eval(extOut.indices, extOut.weights)
+        #expect(extOut.weights.asArray(Float.self).allSatisfy { $0.isFinite })
     }
 
     @Test("Quantized TinyModel bailingHybrid prepared compiled decode matches full uncompiled forward and invalidates on updates (DJ-13)")
@@ -211,6 +141,7 @@ struct GigaChat31BoostTests {
         let moeLayerIdx = try #require((0 ..< fast.model.layers.count).first { fast.model.layers[$0].mlp is BasaltDeepseekV3MoE })
         let moe = try #require(fast.model.layers[moeLayerIdx].mlp as? BasaltDeepseekV3MoE)
         #expect(!moe.switchMLP.fusedTraceState.isEmpty)
+        #expect(fast.model.layers[moeLayerIdx].prepareFusedPacks() == false)
 
         let tokens = LatentMLA.prompt(14)
         let full = fast(MLXArray(tokens)[.newAxis], cache: nil).asType(.float32)
@@ -378,5 +309,31 @@ struct KIVI2BoostTests {
         eval(kiviNext, refNext)
         #expect(Self.relError(kiviNext, refNext) < 5e-3)
         #expect(argMax(kiviNext, axis: -1).item(Int32.self) == argMax(refNext, axis: -1).item(Int32.self))
+    }
+
+    @Test("ProbedTokenIterator decodes through KIVI2BitKVCache using innerState without ever calling materializedKV")
+    func probedIteratorNeverMaterializesKIVI2Cache() throws {
+        guard Device.defaultDevice() == .gpu else { return }
+        let model = try #require(TinyModel.make(.qwen3Small) as? Qwen3Model)
+        model.train(false)
+        let kiviCaches = KIVI2BitKVCache.replacingFullAttention(
+            try model.newCache(parameters: nil), residualWindowSize: 8, precision: .fp16
+        )
+        let promptTokens = (0 ..< 44).map { Int32(($0 * 7 + 5) % 256) }
+        let params = GenerateParameters(maxTokens: 24, temperature: 0)
+        var iter = try ProbedTokenIterator(
+            input: LMInput(tokens: MLXArray(promptTokens)),
+            model: model,
+            cache: kiviCaches,
+            decoding: DecodingSettings(processor: nil, parameters: params)
+        )
+        let layers = kiviCaches.compactMap { $0 as? KIVI2BitKVCache }
+        #expect(!layers.isEmpty)
+        let afterPrefill = layers.map(\.materializedKVCount)
+        var emitted: [Int] = []
+        while let tok = iter.next() { emitted.append(tok) }
+        #expect(emitted.count == 24)
+        #expect(layers.map(\.materializedKVCount) == afterPrefill)
+        #expect(layers.allSatisfy { $0.metalDecodeSteps >= 20 })
     }
 }

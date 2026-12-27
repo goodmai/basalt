@@ -144,13 +144,13 @@ package struct ProbedTokenIterator: TokenIteratorProtocol {
             y = tokens
             let token = Qwen4Model.withPrefillGDNMode(cache) { step(previous: y) }
             y = .init(tokens: token)
-            asyncEval([y.tokens] + cache.flatMap { $0.state })
+            asyncEval([y.tokens] + cache.flatMap { $0.innerState() })
             let total = input.text.tokens.size
             prefill.progress?(total, total)
         case .logits(let result):
             state = result.state
             y = .init(tokens: convertToToken(logits: result.logits))
-            asyncEval([y.tokens] + cache.flatMap { $0.state })
+            asyncEval([y.tokens] + cache.flatMap { $0.innerState() })
         }
         quantizeCache()
     }
@@ -236,7 +236,7 @@ extension ProbedTokenIterator {
             }
             let token = step(previous: previousY)
             y = .init(tokens: token)
-            asyncEval([token] + cache.flatMap { $0.state })
+            asyncEval([token] + cache.flatMap { $0.innerState() })
             if tokenCount % 256 == 0 {
                 MLX.Memory.clearCache()
             }
@@ -263,7 +263,7 @@ extension ProbedTokenIterator {
             let chunk = flat[0..., start ..< stop]
             let activeCache = cache.isEmpty ? nil : cache
             lastLogits = forwardChunk(chunk, activeCache)
-            eval(cache.flatMap { $0.state })
+            eval(cache.flatMap { $0.innerState() })
             quantizeCache()
             prefill.progress?(stop, total)
             start = stop

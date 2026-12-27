@@ -43,12 +43,10 @@ enum KIVI2BitFlashDecodeMSL {
         const int PC = int(shapes[4]), NC = int(shapes[5]), Q = int(shapes[6]), TL = int(shapes[7]);
         const int TB = int(shapes[8]), QB = int(shapes[9]), CB = int(shapes[10]), NS = int(shapes[11]);
         const int gqa = H / HKV;
-        const int sub_groups = (gqa + G_TG - 1) / G_TG;
+        const int sub_groups = gqa / G_TG;
         const int kv_head = grp / sub_groups;
         const int sub = grp - kv_head * sub_groups;
         const int h_start = kv_head * gqa + sub * G_TG;
-        const int h_end = min(h_start + G_TG, (kv_head + 1) * gqa);
-        const int g_cnt = h_end - h_start;
         """
 
     private static func makeMergeHeader(vecType: String) -> String {
@@ -56,7 +54,8 @@ enum KIVI2BitFlashDecodeMSL {
         threadgroup float sm_m[NSG];
         threadgroup float sm_l[NSG];
         threadgroup \(vecType) sm_o[NSG * 32];
-        for (int g = 0; g < g_cnt; ++g) {
+        #pragma unroll
+        for (int g = 0; g < G_TG; ++g) {
             float m_glob = m_run[g], l_glob = l_run[g];
             float weights[NSG];
             bool any_nan = basalt_kivi_is_nan(m_glob) || basalt_kivi_is_nan(l_glob);
@@ -90,13 +89,14 @@ enum KIVI2BitFlashDecodeMSL {
         const int bsp = int(threadgroup_position_in_grid.z);
         const int b = bsp / NS;
         const int sp = bsp - b * NS;
-        if (b >= B || kv_head >= HKV || g_cnt <= 0 || sp >= NS) { return; }
+        if (b >= B || kv_head >= HKV || sp >= NS) { return; }
         const size_t uQ = (Q > 0) ? size_t(Q) : size_t(0);
         const size_t pos_start = (uQ * size_t(sp)) / size_t(NS);
         const size_t pos_end = (uQ * size_t(sp + 1)) / size_t(NS);
         if (pos_start >= pos_end) {
             if (sg == 0) {
-                for (int g = 0; g < g_cnt; ++g) {
+                #pragma unroll
+                for (int g = 0; g < G_TG; ++g) {
                     const size_t pidx = (size_t(b) * size_t(H) + size_t(h_start + g)) * size_t(NS) + size_t(sp);
                     if (lane == 0) { part_m[pidx] = -INFINITY; part_l[pidx] = 0.0f; }
                     const size_t po_base = pidx * size_t(D);
@@ -116,11 +116,13 @@ enum KIVI2BitFlashDecodeMSL {
 
         float4 q_reg[G_TG][CHUNKS], o_acc[G_TG][CHUNKS];
         float m_run[G_TG], l_run[G_TG];
-        for (int g = 0; g < g_cnt; ++g) {
+        #pragma unroll
+        for (int g = 0; g < G_TG; ++g) {
             const size_t q_base = (size_t(b) * size_t(H) + size_t(h_start + g)) * uD;
+            #pragma unroll
             for (int c = 0; c < CHUNKS; ++c) {
                 const size_t d = q_base + size_t((c * 32 + lane) * 4);
-                q_reg[g][c] = float4(float(q_in[d]), float(q_in[d + 1]), float(q_in[d + 2]), float(q_in[d + 3]));
+                q_reg[g][c] = float4(float(q_in[d]), float(q_in[d + 1]), float(q_in[d + 2]), float(q_in[d + 3])) * attn_scale;
                 o_acc[g][c] = float4(0.0f);
             }
             m_run[g] = -INFINITY; l_run[g] = 0.0f;
@@ -130,50 +132,63 @@ enum KIVI2BitFlashDecodeMSL {
         const size_t t_start = pos_start + (span * size_t(sg)) / size_t(NSG);
         const size_t t_end = pos_start + (span * size_t(sg + 1)) / size_t(NSG);
         int cached_cidx = -1;
+        bool k_bad = false;
         float4 km_reg[CHUNKS], ks_reg[CHUNKS];
         for (size_t pos = t_start; pos < t_end; ++pos) {
             const int cidx = int(token_chunk_ids[pos]);
             if (cidx < 0 || cidx >= NC) { continue; }
             if (cidx != cached_cidx) {
                 cached_cidx = cidx;
+                float kb_local = 0.0f;
                 const size_t km_base = km_row + size_t(cidx) * uD;
+                #pragma unroll
                 for (int c = 0; c < CHUNKS; ++c) {
                     const size_t d = km_base + size_t((c * 32 + lane) * 4);
                     km_reg[c] = float4(float(k_mins[d]), float(k_mins[d + 1]), float(k_mins[d + 2]), float(k_mins[d + 3]));
                     ks_reg[c] = float4(float(k_scales[d]), float(k_scales[d + 1]), float(k_scales[d + 2]), float(k_scales[d + 3]));
+                    if (basalt_kivi_is_nan(km_reg[c].x) || basalt_kivi_is_nan(km_reg[c].y) || basalt_kivi_is_nan(km_reg[c].z) || basalt_kivi_is_nan(km_reg[c].w)
+                        || basalt_kivi_is_nan(ks_reg[c].x) || basalt_kivi_is_nan(ks_reg[c].y) || basalt_kivi_is_nan(ks_reg[c].z) || basalt_kivi_is_nan(ks_reg[c].w)) {
+                        kb_local = 1.0f;
+                    }
                 }
+                k_bad = (simd_max(kb_local) > 0.5f);
             }
             const size_t kp_base = p_row + pos * uPC;
             float4 kv[CHUNKS];
+            #pragma unroll
             for (int c = 0; c < CHUNKS; ++c) {
                 const float4 codes = basalt_kivi_unpack4(k_packed[kp_base + size_t(c * 32 + lane)]);
                 kv[c] = basalt_kivi_round4<T>(fma(codes, ks_reg[c], km_reg[c]));
             }
             const float v_min = float(v_mins[vm_row + pos]), v_sc = float(v_scales[vm_row + pos]);
-            const bool v_bad = basalt_kivi_is_nan(v_min) || basalt_kivi_is_nan(v_sc);
+            const bool kv_bad = k_bad || basalt_kivi_is_nan(v_min) || basalt_kivi_is_nan(v_sc);
             float alpha[G_TG], beta[G_TG];
-            for (int g = 0; g < g_cnt; ++g) {
+            #pragma unroll
+            for (int g = 0; g < G_TG; ++g) {
                 float dot_part = 0.0f;
+                #pragma unroll
                 for (int c = 0; c < CHUNKS; ++c) { dot_part += dot(q_reg[g][c], kv[c]); }
-                const float score = simd_sum(dot_part) * attn_scale;
-                const bool bad = v_bad || basalt_kivi_is_nan(m_run[g]) || basalt_kivi_is_nan(score);
+                const float score = simd_sum(dot_part);
+                const bool bad = kv_bad || basalt_kivi_is_nan(m_run[g]) || basalt_kivi_is_nan(score);
                 const float m_new = bad ? NAN : metal::max(m_run[g], score);
                 const bool active = bad || (m_new != -INFINITY);
-                const float a = bad ? NAN : ((m_run[g] != -INFINITY && active) ? metal::exp(m_run[g] - m_new) : 0.0f);
-                const float bt = bad ? NAN : ((active && score != -INFINITY) ? metal::exp(score - m_new) : 0.0f);
+                const float a = bad ? NAN : ((m_run[g] != -INFINITY && active) ? metal::fast::exp(m_run[g] - m_new) : 0.0f);
+                const float bt = bad ? NAN : ((active && score != -INFINITY) ? metal::fast::exp(score - m_new) : 0.0f);
                 l_run[g] = fma(l_run[g], a, bt); m_run[g] = m_new; alpha[g] = a; beta[g] = bt;
             }
+            #pragma unroll
             for (int c = 0; c < CHUNKS; ++c) {
                 const float4 vcodes = basalt_kivi_unpack4(v_packed[kp_base + size_t(c * 32 + lane)]);
                 const float4 vv = basalt_kivi_round4<T>(fma(vcodes, float4(v_sc), float4(v_min)));
-                for (int g = 0; g < g_cnt; ++g) { o_acc[g][c] = fma(float4(beta[g]), vv, o_acc[g][c] * alpha[g]); }
+                #pragma unroll
+                for (int g = 0; g < G_TG; ++g) { o_acc[g][c] = fma(float4(beta[g]), vv, o_acc[g][c] * alpha[g]); }
             }
         }
         """
 
     static let singleVec4Source = commonSetup + """
         const int b = int(threadgroup_position_in_grid.z);
-        if (b >= B || kv_head >= HKV || g_cnt <= 0) { return; }
+        if (b >= B || kv_head >= HKV) { return; }
         const size_t pos_start = 0, pos_end = (Q > 0) ? size_t(Q) : size_t(0);
         """ + vec4QuantizedLoop + """
         const size_t uTL = (TL > 0) ? size_t(TL) : size_t(0);
@@ -186,21 +201,25 @@ enum KIVI2BitFlashDecodeMSL {
                 kv[c] = float4(float(tail_k[d]), float(tail_k[d + 1]), float(tail_k[d + 2]), float(tail_k[d + 3]));
             }
             float alpha[G_TG], beta[G_TG];
-            for (int g = 0; g < g_cnt; ++g) {
+            #pragma unroll
+            for (int g = 0; g < G_TG; ++g) {
                 float dot_part = 0.0f;
+                #pragma unroll
                 for (int c = 0; c < CHUNKS; ++c) { dot_part += dot(q_reg[g][c], kv[c]); }
-                const float score = simd_sum(dot_part) * attn_scale;
+                const float score = simd_sum(dot_part);
                 const bool bad = basalt_kivi_is_nan(m_run[g]) || basalt_kivi_is_nan(score);
                 const float m_new = bad ? NAN : metal::max(m_run[g], score);
                 const bool active = bad || (m_new != -INFINITY);
-                const float a = bad ? NAN : ((m_run[g] != -INFINITY && active) ? metal::exp(m_run[g] - m_new) : 0.0f);
-                const float bt = bad ? NAN : ((active && score != -INFINITY) ? metal::exp(score - m_new) : 0.0f);
+                const float a = bad ? NAN : ((m_run[g] != -INFINITY && active) ? metal::fast::exp(m_run[g] - m_new) : 0.0f);
+                const float bt = bad ? NAN : ((active && score != -INFINITY) ? metal::fast::exp(score - m_new) : 0.0f);
                 l_run[g] = fma(l_run[g], a, bt); m_run[g] = m_new; alpha[g] = a; beta[g] = bt;
             }
+            #pragma unroll
             for (int c = 0; c < CHUNKS; ++c) {
                 const size_t d = tk_base + size_t((c * 32 + lane) * 4);
                 const float4 vv = float4(float(tail_v[d]), float(tail_v[d + 1]), float(tail_v[d + 2]), float(tail_v[d + 3]));
-                for (int g = 0; g < g_cnt; ++g) { o_acc[g][c] = fma(float4(beta[g]), vv, o_acc[g][c] * alpha[g]); }
+                #pragma unroll
+                for (int g = 0; g < G_TG; ++g) { o_acc[g][c] = fma(float4(beta[g]), vv, o_acc[g][c] * alpha[g]); }
             }
         }
         """ + makeMergeHeader(vecType: "float4") + """
@@ -261,11 +280,13 @@ enum KIVI2BitFlashDecodeMSL {
         const size_t p_row = bh * uQB * uPC, km_row = bh * uCB * uD, vm_row = bh * uQB;
 
         float q_reg[G_TG][CHUNKS], o_acc[G_TG][CHUNKS], m_run[G_TG], l_run[G_TG];
-        for (int g = 0; g < g_cnt; ++g) {
+        #pragma unroll
+        for (int g = 0; g < G_TG; ++g) {
             const size_t q_base = (size_t(b) * size_t(H) + size_t(h_start + g)) * uD;
+            #pragma unroll
             for (int c = 0; c < CHUNKS; ++c) {
                 const int d = c * 32 + lane;
-                q_reg[g][c] = (d < D) ? float(q_in[q_base + size_t(d)]) : 0.0f;
+                q_reg[g][c] = (d < D) ? (float(q_in[q_base + size_t(d)]) * attn_scale) : 0.0f;
                 o_acc[g][c] = 0.0f;
             }
             m_run[g] = -INFINITY; l_run[g] = 0.0f;
@@ -275,44 +296,56 @@ enum KIVI2BitFlashDecodeMSL {
         const size_t t_start = pos_start + (span * size_t(sg)) / size_t(NSG);
         const size_t t_end = pos_start + (span * size_t(sg + 1)) / size_t(NSG);
         int cached_cidx = -1;
+        bool k_bad = false;
         float km_reg[CHUNKS], ks_reg[CHUNKS];
         for (size_t pos = t_start; pos < t_end; ++pos) {
             const int cidx = int(token_chunk_ids[pos]);
             if (cidx < 0 || cidx >= NC) { continue; }
             if (cidx != cached_cidx) {
                 cached_cidx = cidx;
+                float kb_local = 0.0f;
                 const size_t km_base = km_row + size_t(cidx) * uD;
+                #pragma unroll
                 for (int c = 0; c < CHUNKS; ++c) {
                     const int d = c * 32 + lane;
                     km_reg[c] = (d < D) ? float(k_mins[km_base + size_t(d)]) : 0.0f;
                     ks_reg[c] = (d < D) ? float(k_scales[km_base + size_t(d)]) : 0.0f;
+                    if (d < D && (basalt_kivi_is_nan(km_reg[c]) || basalt_kivi_is_nan(ks_reg[c]))) {
+                        kb_local = 1.0f;
+                    }
                 }
+                k_bad = (simd_max(kb_local) > 0.5f);
             }
             const size_t kp_base = p_row + pos * uPC;
             float kv[CHUNKS];
+            #pragma unroll
             for (int c = 0; c < CHUNKS; ++c) {
                 const int d = c * 32 + lane;
                 kv[c] = (d < D) ? float(static_cast<T>(fma(basalt_kivi_unpack(k_packed[kp_base + size_t(d >> 2)], d), ks_reg[c], km_reg[c]))) : 0.0f;
             }
             const float v_min = float(v_mins[vm_row + pos]), v_sc = float(v_scales[vm_row + pos]);
-            const bool v_bad = basalt_kivi_is_nan(v_min) || basalt_kivi_is_nan(v_sc);
+            const bool kv_bad = k_bad || basalt_kivi_is_nan(v_min) || basalt_kivi_is_nan(v_sc);
             float alpha[G_TG], beta[G_TG];
-            for (int g = 0; g < g_cnt; ++g) {
+            #pragma unroll
+            for (int g = 0; g < G_TG; ++g) {
                 float dot_part = 0.0f;
+                #pragma unroll
                 for (int c = 0; c < CHUNKS; ++c) { dot_part = fma(q_reg[g][c], kv[c], dot_part); }
-                const float score = simd_sum(dot_part) * attn_scale;
-                const bool bad = v_bad || basalt_kivi_is_nan(m_run[g]) || basalt_kivi_is_nan(score);
+                const float score = simd_sum(dot_part);
+                const bool bad = kv_bad || basalt_kivi_is_nan(m_run[g]) || basalt_kivi_is_nan(score);
                 const float m_new = bad ? NAN : metal::max(m_run[g], score);
                 const bool active = bad || (m_new != -INFINITY);
-                const float a = bad ? NAN : ((m_run[g] != -INFINITY && active) ? metal::exp(m_run[g] - m_new) : 0.0f);
-                const float bt = bad ? NAN : ((active && score != -INFINITY) ? metal::exp(score - m_new) : 0.0f);
+                const float a = bad ? NAN : ((m_run[g] != -INFINITY && active) ? metal::fast::exp(m_run[g] - m_new) : 0.0f);
+                const float bt = bad ? NAN : ((active && score != -INFINITY) ? metal::fast::exp(score - m_new) : 0.0f);
                 l_run[g] = fma(l_run[g], a, bt); m_run[g] = m_new; alpha[g] = a; beta[g] = bt;
             }
+            #pragma unroll
             for (int c = 0; c < CHUNKS; ++c) {
                 const int d = c * 32 + lane;
                 if (d < D) {
                     const float vv = float(static_cast<T>(fma(basalt_kivi_unpack(v_packed[kp_base + size_t(d >> 2)], d), v_sc, v_min)));
-                    for (int g = 0; g < g_cnt; ++g) { o_acc[g][c] = fma(beta[g], vv, o_acc[g][c] * alpha[g]); }
+                    #pragma unroll
+                    for (int g = 0; g < G_TG; ++g) { o_acc[g][c] = fma(beta[g], vv, o_acc[g][c] * alpha[g]); }
                 }
             }
         }
@@ -320,7 +353,7 @@ enum KIVI2BitFlashDecodeMSL {
 
     static let singleScalarSource = commonSetup + """
         const int b = int(threadgroup_position_in_grid.z);
-        if (b >= B || kv_head >= HKV || g_cnt <= 0) { return; }
+        if (b >= B || kv_head >= HKV) { return; }
         const size_t pos_start = 0, pos_end = (Q > 0) ? size_t(Q) : size_t(0);
         """ + scalarQuantizedLoop + """
         const size_t uTL = (TL > 0) ? size_t(TL) : size_t(0);
@@ -333,22 +366,26 @@ enum KIVI2BitFlashDecodeMSL {
                 kv[c] = (d < D) ? float(tail_k[tk_base + size_t(d)]) : 0.0f;
             }
             float alpha[G_TG], beta[G_TG];
-            for (int g = 0; g < g_cnt; ++g) {
+            #pragma unroll
+            for (int g = 0; g < G_TG; ++g) {
                 float dot_part = 0.0f;
+                #pragma unroll
                 for (int c = 0; c < CHUNKS; ++c) { dot_part = fma(q_reg[g][c], kv[c], dot_part); }
-                const float score = simd_sum(dot_part) * attn_scale;
+                const float score = simd_sum(dot_part);
                 const bool bad = basalt_kivi_is_nan(m_run[g]) || basalt_kivi_is_nan(score);
                 const float m_new = bad ? NAN : metal::max(m_run[g], score);
                 const bool active = bad || (m_new != -INFINITY);
-                const float a = bad ? NAN : ((m_run[g] != -INFINITY && active) ? metal::exp(m_run[g] - m_new) : 0.0f);
-                const float bt = bad ? NAN : ((active && score != -INFINITY) ? metal::exp(score - m_new) : 0.0f);
+                const float a = bad ? NAN : ((m_run[g] != -INFINITY && active) ? metal::fast::exp(m_run[g] - m_new) : 0.0f);
+                const float bt = bad ? NAN : ((active && score != -INFINITY) ? metal::fast::exp(score - m_new) : 0.0f);
                 l_run[g] = fma(l_run[g], a, bt); m_run[g] = m_new; alpha[g] = a; beta[g] = bt;
             }
+            #pragma unroll
             for (int c = 0; c < CHUNKS; ++c) {
                 const int d = c * 32 + lane;
                 if (d < D) {
                     const float vv = float(tail_v[tk_base + size_t(d)]);
-                    for (int g = 0; g < g_cnt; ++g) { o_acc[g][c] = fma(beta[g], vv, o_acc[g][c] * alpha[g]); }
+                    #pragma unroll
+                    for (int g = 0; g < G_TG; ++g) { o_acc[g][c] = fma(beta[g], vv, o_acc[g][c] * alpha[g]); }
                 }
             }
         }

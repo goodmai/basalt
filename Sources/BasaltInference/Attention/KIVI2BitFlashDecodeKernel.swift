@@ -59,8 +59,12 @@ package enum KIVI2BitFlashDecodeKernel {
         let numKVHeads = view.kPacked.dim(1)
         let gqaRatio = numHeads / numKVHeads
         let maxG = headDim <= 128 ? 4 : (headDim <= 256 ? 2 : 1)
-        let headsPerTG = min(maxG, gqaRatio)
-        let subGroups = (gqaRatio + headsPerTG - 1) / headsPerTG
+        var headsPerTG = 1
+        for candidate in stride(from: min(maxG, gqaRatio), through: 1, by: -1) where gqaRatio.isMultiple(of: candidate) {
+            headsPerTG = candidate
+            break
+        }
+        let subGroups = gqaRatio / headsPerTG
         let useVec4 = headDim >= 128 && headDim.isMultiple(of: 128)
         let chunks = useVec4 ? (headDim / 128) : max(1, (headDim + 31) / 32)
         return DispatchPlan(

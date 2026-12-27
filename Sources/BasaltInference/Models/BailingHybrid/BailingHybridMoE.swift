@@ -281,7 +281,6 @@ package final class BailingHybridSwitchGLU: Module {
 
     @discardableResult
     package func prepareFusedPacks() -> Bool {
-        guard !BailingHybridMoERouterKernel.isDisabled else { return false }
         let geometry = SwitchGateUpGeometry(inputDims: inputDims, hiddenDims: hiddenDims, numExperts: numExperts)
         return fusedGateUp.prepare(gate: gateProj, up: upProj, geometry: geometry, training: training) { gateView, upView in
             update(modules: ModuleChildren(values: ["gate_proj": .value(gateView), "up_proj": .value(upView)]))

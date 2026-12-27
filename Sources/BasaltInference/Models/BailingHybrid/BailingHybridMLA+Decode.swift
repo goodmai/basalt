@@ -23,10 +23,11 @@ extension BailingHybridMLAAttention {
         pe: MLXArray,
         mask: MLXFast.ScaledDotProductAttentionMaskMode
     ) -> MLXArray? {
-        guard !training, qAbs.dim(2) == 1, Self.maskIsNoneOrCausal(mask),
-              BasaltMLADecodeKernel.canUse(qAbs: qAbs, qPe: qPe, latent: latent, pe: pe, scale: scale)
-        else { return nil }
-        let latentOut = BasaltMLADecodeKernel.run(qAbs: qAbs, qPe: qPe, latent: latent, pe: pe, scale: scale)
+        guard !training, qAbs.dim(2) == 1, Self.maskIsNoneOrCausal(mask) else { return nil }
+        let peScores = matmul(qPe, pe.swappedAxes(-1, -2)) * scale
+        let latentOut = MLXFast.scaledDotProductAttention(
+            queries: qAbs, keys: latent, values: latent, scale: scale, mask: .array(peScores)
+        )
         return unembedAbsorbedOutput(latentOut)
     }
 
@@ -56,7 +57,6 @@ extension BailingHybridMLAAttention {
 
     package func canCompileDecode(cache: KVCache?) -> Bool {
         guard !training,
-              !BailingHybridMoERouterKernel.isDisabled,
               indexer == nil,
               rope != nil,
               qkNopeHeadDim > 0,

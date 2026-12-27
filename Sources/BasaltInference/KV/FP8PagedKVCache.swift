@@ -113,6 +113,7 @@ package final class FP8PagedKVCache: KVCacheAttentionProtocol {
     private(set) var shapeMismatchRejections = 0
     private(set) var fp8DecodeSteps = 0
     private(set) var metalDecodeSteps = 0
+    private(set) var materializedKVCount = 0
     private(set) var materializedForCaller = false
 
     var flushThreshold: Int { blockSize >= 16 ? blockSize * 2 : blockSize }
@@ -542,6 +543,7 @@ extension FP8PagedKVCache {
     }
 
     private func materializedKV() -> (MLXArray, MLXArray)? {
+        materializedKVCount += 1
         if denseFallbackActive {
             guard let dk = denseFallbackKeys, let dv = denseFallbackValues else { return nil }
             return (dk, dv)

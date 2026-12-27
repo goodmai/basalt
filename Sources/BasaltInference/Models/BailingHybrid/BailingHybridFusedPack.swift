@@ -35,13 +35,13 @@ package final class BailingFusedLinearGroup: CompiledTraceInvalidating {
     }
 
     package func prepare(_ linears: [Linear], training: Bool) {
-        guard !training, !BailingHybridMoERouterKernel.isDisabled, !prepared else { return }
+        guard !training, !prepared else { return }
         build(linears)
         prepared = true
     }
 
     package func project(_ x: MLXArray, linears: [Linear], training: Bool, maxRows: Int = 4) -> [MLXArray]? {
-        guard !training, !BailingHybridMoERouterKernel.isDisabled else { return nil }
+        guard !training else { return nil }
         if !prepared {
             build(linears)
             prepared = true
@@ -140,7 +140,6 @@ package final class BailingHybridMLAAbsorptionCache: CompiledTraceInvalidating {
     private var qEmbed: BasaltQuantizedMultiLinear?
     private var qUnembed: BasaltQuantizedMultiLinear?
     private var denseSlices: BailingDenseMLASlices?
-    private var globalScale: MLXArray?
 
     package init() {}
 
@@ -157,11 +156,10 @@ package final class BailingHybridMLAAbsorptionCache: CompiledTraceInvalidating {
         qEmbed = nil
         qUnembed = nil
         denseSlices = nil
-        globalScale = nil
     }
 
     package func prepare(kvBProj: Linear, heads: Int, nopeDim: Int, vDim: Int, training: Bool) {
-        guard !training, !BailingHybridMoERouterKernel.isDisabled, !prepared else { return }
+        guard !training, !prepared else { return }
         prepared = true
         guard BailingHybridMLAAbsorption.canAbsorb(kvBProj) else { return }
         let rowsPerHead = nopeDim + vDim
@@ -184,7 +182,6 @@ package final class BailingHybridMLAAbsorptionCache: CompiledTraceInvalidating {
             toEval += [wV, sV] + (bV.map { [$0] } ?? [])
             eval(toEval)
             qUnembed = BasaltQuantizedMultiLinear(weight: wV, scales: sV, biases: bV, groupSize: q.groupSize, bits: q.bits, mode: q.mode)
-            globalScale = q.globalScale
             return
         }
         let shaped = kvBProj.weight.reshaped(heads, rowsPerHead, -1)
@@ -196,8 +193,7 @@ package final class BailingHybridMLAAbsorptionCache: CompiledTraceInvalidating {
 
     package func embedQuery(_ qNope: MLXArray) -> MLXArray? {
         if let qEmbed {
-            let projected = qEmbed(qNope, transpose: false)
-            return applyGlobalScale(projected)
+            return qEmbed(qNope, transpose: false)
         }
         if let wNope = denseSlices?.wNope {
             return matmul(qNope, wNope)
@@ -207,18 +203,12 @@ package final class BailingHybridMLAAbsorptionCache: CompiledTraceInvalidating {
 
     package func unembedOutput(_ latent: MLXArray) -> MLXArray? {
         if let qUnembed {
-            let projected = qUnembed(latent, transpose: true)
-            return applyGlobalScale(projected)
+            return qUnembed(latent, transpose: true)
         }
         if let denseSlices {
             return matmul(latent, denseSlices.wVT)
         }
         return nil
-    }
-
-    private func applyGlobalScale(_ value: MLXArray) -> MLXArray {
-        guard let globalScale else { return value }
-        return (value * (globalScale / BailingHybridMLAAbsorption.nvfp4ScaleDivisor)).asType(value.dtype)
     }
 }
 
@@ -238,7 +228,7 @@ package final class BailingHybridGateWeightCache: CompiledTraceInvalidating {
     }
 
     package func prepare(weight: MLXArray, training: Bool) {
-        guard !training, !BailingHybridMoERouterKernel.isDisabled, !prepared else { return }
+        guard !training, !prepared else { return }
         prepared = true
         guard weight.ndim == 2 else { return }
         let weightF32T = contiguous(weight.asType(.float32).T)
@@ -247,7 +237,7 @@ package final class BailingHybridGateWeightCache: CompiledTraceInvalidating {
     }
 
     package func project(_ x: MLXArray, weight: MLXArray, training: Bool) -> MLXArray {
-        if !training, !BailingHybridMoERouterKernel.isDisabled {
+        if !training {
             if !prepared {
                 prepare(weight: weight, training: training)
             }

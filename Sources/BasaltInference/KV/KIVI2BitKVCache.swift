@@ -119,6 +119,7 @@ package final class KIVI2BitKVCache: KVCacheAttentionProtocol {
     private(set) var flushFailureCount = 0
     private(set) var shapeMismatchRejections = 0
     private(set) var metalDecodeSteps = 0
+    private(set) var materializedKVCount = 0
     private var batchSize = 0
     private var numKVHeads = 0
     private var headDim = 0
@@ -555,6 +556,7 @@ extension KIVI2BitKVCache {
     }
 
     private func materializedKV() -> (MLXArray, MLXArray)? {
+        materializedKVCount += 1
         if denseFallbackActive {
             guard let dk = denseKeys, let dv = denseValues else { return nil }
             return (dk, dv)

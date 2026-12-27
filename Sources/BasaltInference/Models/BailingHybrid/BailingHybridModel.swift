@@ -71,6 +71,22 @@ package final class BailingHybridDecoderLayer: Module {
         return mlp is UntracedModule
     }
 
+    @discardableResult
+    public override func update(
+        parameters: ModuleParameters,
+        verify: VerifyUpdate,
+        path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        invalidateCompiledTraces()
+        return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    public override func updateModule(key: String, _ value: Any) throws {
+        invalidateCompiledTraces()
+        try super.updateModule(key: key, value)
+    }
+
     package func callAsFunction(
         _ x: MLXArray,
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
@@ -78,7 +94,7 @@ package final class BailingHybridDecoderLayer: Module {
         probe: (any ForwardProbe)? = nil,
         sharedRopeOffset: MLXArray? = nil
     ) -> MLXArray {
-        if !training, !BailingHybridMoERouterKernel.isDisabled, x.dim(1) == 1, probe == nil, !hasUntracedMLP {
+        if !training, x.dim(1) == 1, probe == nil, !hasUntracedMLP {
             if !isMLA, let kdaCache = cache as? ArraysCache, kdaCache.makeMask(N: 1) == nil {
                 return runCompiledKDADecode(x, cache: kdaCache)
             }
@@ -218,16 +234,10 @@ extension BailingHybridDecoderLayer {
         let pre = compiledMLAPre(self, [x, offsetArray])
         let (qAbs, qPe, kvLatent, kPe) = (pre[0], pre[1], pre[2], pre[3])
         let (latent, pe) = cache.update(keys: kvLatent, values: kPe)
-        let latentOut: MLXArray
-        if BasaltMLADecodeKernel.canUse(qAbs: qAbs, qPe: qPe, latent: latent, pe: pe, scale: mla.scale) {
-            latentOut = BasaltMLADecodeKernel.run(qAbs: qAbs, qPe: qPe, latent: latent, pe: pe, scale: mla.scale)
-        } else {
-            let queries = concatenated([qAbs, qPe], axis: -1)
-            let keys = concatenated([latent, pe], axis: -1)
-            latentOut = MLXFast.scaledDotProductAttention(
-                queries: queries, keys: keys, values: latent, scale: mla.scale, mask: .none
-            )
-        }
+        let peScores = matmul(qPe, pe.swappedAxes(-1, -2)) * mla.scale
+        let latentOut = MLXFast.scaledDotProductAttention(
+            queries: qAbs, keys: latent, values: latent, scale: mla.scale, mask: .array(peScores)
+        )
         let postArgs = pre.count > 4 ? [x, latentOut, pre[4]] : [x, latentOut]
         return compiledMLAPost(self, postArgs)[0]
     }

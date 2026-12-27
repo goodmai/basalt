@@ -169,7 +169,7 @@ extension DFlashQwen35FastPathTests {
         #expect(draft.compiledDraft.compiledIngestCount == 0)
         #expect(draft.compiledDraft.compiledDraftBlockCount == 0)
 
-        Self.assertSingleChunkDraftParity(draft: draft, io: io, hidden: hidden, seed: 29999)
+        try Self.assertSingleChunkDraftParity(draft: draft, io: io, hidden: hidden, seed: 29999)
     }
 
     @Test("DFlashAuxTargetModel + compiled DFlashSidecarAdapter produce exact greedy parity with solo TinyModel .qwen35 (#228)")
@@ -272,7 +272,7 @@ private extension DFlashQwen35FastPathTests {
         io: Qwen4SharedTargetIO,
         hidden: Int,
         seed: UInt64
-    ) {
+    ) throws {
         let ring = draft.makeRingCache()
         let aux = MLXRandom.normal([1, 4, hidden * 2], key: MLXRandom.key(seed)).asType(.bfloat16)
         draft.ingestContext(auxHidden: aux, startPos: 0, ringCache: ring)
@@ -288,6 +288,11 @@ private extension DFlashQwen35FastPathTests {
         eval(fast, ref)
         let diff = abs(fast.asType(.float32) - ref.asType(.float32)).max().item(Float.self)
         #expect(diff <= 5e-2, "post-quant diff=\(diff)")
+
+        #expect(draft.compiledDraft.compiledIngestCount > 0 && draft.compiledDraft.compiledDraftBlockCount > 0)
+        let normW = draft.norm.weight + MLXArray(Float(0.1), dtype: draft.norm.weight.dtype)
+        try draft.update(parameters: ModuleParameters.unflattened([("norm.weight", normW)]), verify: .noUnusedKeys)
+        #expect(draft.compiledDraft.compiledIngestCount == 0 && draft.compiledDraft.compiledDraftBlockCount == 0)
     }
 
     static func inferredHidden(_ model: any LanguageModel) -> Int {

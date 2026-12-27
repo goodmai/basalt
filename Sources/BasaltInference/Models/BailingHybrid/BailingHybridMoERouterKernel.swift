@@ -3,15 +3,10 @@ import Foundation
 import MLX
 
 package enum BailingHybridMoERouterKernel {
-    package static let disableEnvKey = "BASALT_DISABLE_BAILING_FAST_DECODE"
     package static let supportedDTypes: Set<DType> = [.float32, .float16, .bfloat16]
     package static let maxExperts = 256
     package static let maxGroups = 16
     package static let maxTopK = 16
-
-    package static var isDisabled: Bool {
-        BasaltEnvironment.processValues[disableEnvKey] == "1"
-    }
 
     package static func canUse(
         logits: MLXArray,
@@ -19,8 +14,7 @@ package enum BailingHybridMoERouterKernel {
         config: BailingHybridRouter.Config,
         expertMask: MLXArray?
     ) -> Bool {
-        guard !isDisabled,
-              Device.defaultDevice() == .gpu,
+        guard Device.defaultDevice() == .gpu,
               expertMask == nil,
               logits.ndim >= 2,
               supportedDTypes.contains(logits.dtype)
@@ -118,7 +112,8 @@ private enum BailingHybridMoERouterMSL {
             if (e < E) {
                 const float x = float(logits[row * int64_t(E) + int64_t(e)]);
                 const bool x_nan = basalt_bhr_is_nan(x);
-                const float small = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+                const float clamped_abs = metal::min(metal::abs(x), 88.0f);
+                const float small = metal::precise::divide(1.0f, 1.0f + metal::precise::exp(clamped_abs));
                 const float sig = x_nan ? 0.0f : ((x < 0.0f) ? small : 1.0f - small);
                 const float b_val = use_bias ? float(bias[e]) : 0.0f;
                 const bool b_nan = basalt_bhr_is_nan(b_val);
@@ -204,8 +199,9 @@ private enum BailingHybridMoERouterMSL {
                 }
             }
             const float global_max = simd_max(best_v);
-            const int cand_e = (best_j >= 0 && best_v == global_max) ? best_e : 2147483647;
-            const int win_e = simd_min(cand_e);
+            const int cand_e = (best_j >= 0 && as_type<uint>(best_v) == as_type<uint>(global_max)) ? best_e : 2147483647;
+            const int raw_win = simd_min(cand_e);
+            const int win_e = (raw_win >= 0 && raw_win < E) ? raw_win : slot;
             const float contrib = (best_j >= 0 && best_e == win_e) ? orig[best_j] : 0.0f;
             const float win_w = simd_sum(contrib);
             if (best_j >= 0 && best_e == win_e) {

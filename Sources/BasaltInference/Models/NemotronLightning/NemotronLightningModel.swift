@@ -495,7 +495,11 @@ extension NemotronLightningModel {
         state: LMOutput.State?,
         prefill: PrefillParameters
     ) throws -> PrepareResult {
-        let pruneHead = prefill.lastRowLogitsOnly
+        let singleSequence = (input.text.tokens.ndim < 2 || input.text.tokens.dim(0) == 1)
+            && input.text.sequenceLengths == nil
+        let pruneHead = !training
+            && singleSequence
+            && prefill.lastRowLogitsOnly
             && state?[mtpEmitFlagKey] != true
             && currentBasaltForwardProbe == nil
             && !Self.hasArmedMamba(in: cache)

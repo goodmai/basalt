@@ -316,6 +316,22 @@ public final class DFlash2DraftModel: Module {
         super.init()
     }
 
+    @discardableResult
+    public override func update(
+        parameters: ModuleParameters,
+        verify: VerifyUpdate,
+        path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        invalidateCompiledTraces()
+        return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    public override func updateModule(key: String, _ value: Any) throws {
+        invalidateCompiledTraces()
+        try super.updateModule(key: key, value)
+    }
+
     public func quantizeDraftLayersAtLoad(bits: Int? = nil, groupSize: Int? = nil) -> Int {
         let resolvedBits = bits ?? config.loadTimeQuantBits ?? 4
         let rawGroup = groupSize ?? config.loadTimeQuantGroupSize

@@ -143,21 +143,7 @@ public final class DFlashRingKVCache: KVCache, Evaluatable {
     }
 
     public func innerState() -> [MLXArray] {
-        var out: [MLXArray] = []
-        out.reserveCapacity(layerCount * 2 + pendingRowLog.count)
-        var anyLinear = false
-        for idx in 0 ..< layerCount {
-            if let k = linearKeysBuf[idx], let v = linearValuesBuf[idx] {
-                out.append(k)
-                out.append(v)
-                anyLinear = true
-            }
-        }
-        if anyLinear {
-            for item in pendingRowLog { out.append(item.rows) }
-            return out
-        }
-        return state
+        liveArraysWithoutFlushing
     }
 
     public func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {

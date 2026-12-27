@@ -2,6 +2,8 @@
 @testable import BasaltInference
 import Foundation
 import MLX
+import MLXLLM
+import MLXLMCommon
 import Testing
 
 @Suite("FP8 Split-KV Fast Constant LUT, fast::exp Softmax, and 4-Way GQA Sharing (#1214)", .serialized)
@@ -332,5 +334,29 @@ extension FP8SplitKVFastKernelTests {
         let cpuOut = FP8PagedKVMetaKernels.cpuReferencePagedSDPA(q: q, cache: view, scale: 1.0 / Float(128).squareRoot())
         eval(metalOut, cpuOut)
         #expect(abs(metalOut - cpuOut).max().item(Float.self) < 2e-4)
+    }
+
+    @Test("ProbedTokenIterator decodes through FP8PagedKVCache using innerState without ever calling materializedKV")
+    func probedIteratorNeverMaterializesFP8Cache() throws {
+        guard Device.defaultDevice() == .gpu else { return }
+        let model = try #require(TinyModel.make(.qwen3Small) as? Qwen3Model)
+        model.train(false)
+        let fp8Caches = FP8PagedKVCache.replacingFullAttention(try model.newCache(parameters: nil), format: .e4m3fn)
+        let promptTokens = (0 ..< 44).map { Int32(($0 * 5 + 3) % 256) }
+        let params = GenerateParameters(maxTokens: 24, temperature: 0)
+        var iter = try ProbedTokenIterator(
+            input: LMInput(tokens: MLXArray(promptTokens)),
+            model: model,
+            cache: fp8Caches,
+            decoding: DecodingSettings(processor: nil, parameters: params)
+        )
+        let layers = fp8Caches.compactMap { $0 as? FP8PagedKVCache }
+        #expect(!layers.isEmpty)
+        let afterPrefill = layers.map(\.materializedKVCount)
+        var emitted: [Int] = []
+        while let tok = iter.next() { emitted.append(tok) }
+        #expect(emitted.count == 24)
+        #expect(layers.map(\.materializedKVCount) == afterPrefill)
+        #expect(layers.allSatisfy { $0.metalDecodeSteps >= 20 })
     }
 }
