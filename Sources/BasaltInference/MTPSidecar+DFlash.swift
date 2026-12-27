@@ -68,6 +68,22 @@ public final class DFlashSidecarAdapter: Module, StatefulMTPDrafterModel {
     }
 
     func makeTargetIO(for target: any LanguageModel) -> Qwen4SharedTargetIO? {
+        let baseTarget = (target as? DFlashAuxTargetModel)?.inner ?? target
+        if let glimmer = baseTarget as? MuseGlimmerTextModel {
+            let scale = glimmer.configuration.outputMultiplier
+            let cap = glimmer.configuration.finalLogitSoftcapping
+            let tied = tiedSmallMHead
+            return Qwen4SharedTargetIO(
+                embed: { glimmer.model.embedTokens($0) },
+                project: { hidden in
+                    var logits = glimmer.lmHead.map { $0(hidden) } ?? tied.map { $0(hidden) } ?? glimmer.model.embedTokens.asLinear(hidden)
+                    if scale != 1.0 { logits = logits * scale }
+                    if cap > 0 { logits = tanh(logits / cap) * cap }
+                    return logits
+                },
+                shortlist: shortlist
+            )
+        }
         let headFn: ((MLXArray) -> MLXArray)? = tiedSmallMHead.map { head in { head($0) } }
         return Qwen4SharedTargetIO.from(model: target, shortlist: shortlist, tiedHeadOverride: headFn)
     }
@@ -170,7 +186,32 @@ public final class DFlashSidecarAdapter: Module, StatefulMTPDrafterModel {
     }
 
     private func normalizeKey(_ raw: String) -> String? {
-        Self.normalizeDFlashPath(raw)
+        Self.normalizeDFlashPath(raw).map(Self.canonicalizeSelectorCodebookKey)
+    }
+}
+
+extension DFlashSidecarAdapter {
+    static func canonicalizeSelectorCodebookKey(_ key: String) -> String {
+        switch key {
+        case "candidate_selector.predecessor_codebook.weight": "candidate_selector.predecessor_codebook"
+        case "candidate_selector.successor_codebook.weight": "candidate_selector.successor_codebook"
+        default: key
+        }
+    }
+
+    static func canonicalizeSelectorCodebookKeys(
+        _ weights: [String: MLXArray]
+    ) throws(MTPSidecarError) -> [String: MLXArray] {
+        var out: [String: MLXArray] = [:]
+        out.reserveCapacity(weights.count)
+        for (key, value) in weights.sorted(by: { $0.key < $1.key }) {
+            let mapped = canonicalizeSelectorCodebookKey(key)
+            guard out[mapped] == nil else {
+                throw .malformed("Duplicate canonical DFlash tensor key \(mapped) from \(key)")
+            }
+            out[mapped] = value
+        }
+        return out
     }
 }
 
@@ -299,7 +340,14 @@ extension DFlashSidecarAdapter {
         guard FileManager.default.fileExists(atPath: configURL.path) else { return nil }
         let shards = ModelFitAnalyzer.safetensorsShards(in: subDir)
         guard let firstShard = shards.first else { return nil }
-        let data = try Data(contentsOf: configURL)
+        let data: Data
+        do {
+            data = try HubPathContainment.readContainedFile(
+                configURL, under: rootDir, maxBytes: DFlash2GlimmerLoader.maxConfigBytes
+            )
+        } catch {
+            throw MTPSidecarError.malformed(error.localizedDescription)
+        }
         let parsed = try parseDFlashConfig(data: data, directory: rootDir, target: target, subdirName: subDir.lastPathComponent)
         let macaqManifest = try MACaQNativeLoader.manifest(in: subDir)
         let draft = DFlash2DraftModel(parsed.config)
@@ -308,6 +356,9 @@ extension DFlashSidecarAdapter {
         }
         var rawWeights: [String: MLXArray] = [:]
         for shard in shards {
+            guard HubPathContainment.isContainedOrHubBlob(shard, under: rootDir) else {
+                throw MTPSidecarError.malformed("DFlash shard \(shard.lastPathComponent) escapes snapshot root")
+            }
             for (k, v) in try loadArrays(url: shard).sorted(by: { $0.key < $1.key }) {
                 if rawWeights[k] != nil {
                     throw MTPSidecarError.malformed("Duplicate raw DFlash tensor key \(k)")
@@ -332,7 +383,9 @@ extension DFlashSidecarAdapter {
             shortlist: shortlist,
             tiedSmallMHead: tiedSmallMHead
         )
-        let weights = castFloat32NormWeights(try adapter.sanitizeChecked(weights: rawWeights))
+        let weights = castFloat32NormWeights(
+            try Self.canonicalizeSelectorCodebookKeys(try adapter.sanitizeChecked(weights: rawWeights))
+        )
         try adapter.applyDraftWeights(
             weights,
             manifest: macaqManifest,
@@ -347,9 +400,7 @@ extension DFlashSidecarAdapter {
             SmallMQuantizedLinear.install(in: draft)
         }
         let nativeRewind = (target as? any SpeculativeCacheRewindModel)?.maximumNativeTargetCacheRewind ?? 0
-        if nativeRewind > 0 {
-            draft.setDraftCap(min(draft.config.blockSize, nativeRewind))
-        }
+        draft.setDraftCap(nativeRewind > 0 ? min(draft.config.blockSize, nativeRewind) : max(7, draft.config.blockSize))
         let blockCap: Int? = nativeRewind > 0 ? min(draft.config.blockSize, nativeRewind + 1) : nil
         return (GreedyDraftingMTPDrafter(adapter, maximumBlockSize: blockCap), shards.count == 1 ? firstShard : subDir)
     }
@@ -398,6 +449,10 @@ extension DFlashSidecarAdapter {
             nemotron.dflashTargetLayerIds = config.targetLayerIds
             nemotron.dflashTapStyle = config.tapStyle
         }
+        if let glimmer = baseTarget as? MuseGlimmerTextModel {
+            glimmer.dflashTargetLayerIds = config.targetLayerIds
+            glimmer.dflashTapStyle = config.tapStyle
+        }
     }
 
     private static func parseDFlashConfig(
@@ -406,44 +461,61 @@ extension DFlashSidecarAdapter {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw MTPSidecarError.malformed("\(subdirName)/config.json is not a JSON object")
         }
+        guard DFlash2GlimmerLoader.isDFlash2DraftJSON(root) else {
+            throw MTPSidecarError.malformed("\(subdirName)/config.json is not a DFlash2 draft configuration")
+        }
         let dflashDict = (root["dflash_config"] as? [String: Any])
             ?? (root["draft_config"] as? [String: Any])
             ?? root
-        let hidden = (dflashDict["hidden_size"] as? Int) ?? (dflashDict["model_dim"] as? Int)
-            ?? (root["hidden_size"] as? Int) ?? inferredTargetHiddenSize(target, directory: directory)
-        let layers = (dflashDict["num_hidden_layers"] as? Int) ?? (dflashDict["num_draft_layers"] as? Int)
-            ?? ((dflashDict["layer_configs"] as? [Any])?.count) ?? (root["num_hidden_layers"] as? Int) ?? 1
-        let heads = (dflashDict["num_attention_heads"] as? Int) ?? (root["num_attention_heads"] as? Int) ?? max(1, hidden / 64)
-        let kvHeads = (dflashDict["num_key_value_heads"] as? Int) ?? (root["num_key_value_heads"] as? Int) ?? heads
-        let intermediate = (dflashDict["intermediate_size"] as? Int) ?? (dflashDict["hidden_dim"] as? Int)
-            ?? (root["intermediate_size"] as? Int) ?? (hidden * 2)
+        let hidden = try firstExactInt([(dflashDict, "hidden_size"), (dflashDict, "model_dim"), (root, "hidden_size")])
+            ?? inferredTargetHiddenSize(target, directory: directory)
+        let layers = try firstExactInt([(dflashDict, "num_hidden_layers"), (dflashDict, "num_draft_layers"), (root, "num_hidden_layers")])
+            ?? (dflashDict["layer_configs"] as? [Any])?.count ?? 1
+        let heads = try firstExactInt([(dflashDict, "num_attention_heads"), (root, "num_attention_heads")]) ?? max(1, hidden / 64)
+        let kvHeads = try firstExactInt([(dflashDict, "num_key_value_heads"), (root, "num_key_value_heads")]) ?? heads
         let blockSize = try firstExactInt([(dflashDict, "block_size"), (root, "block_size")]) ?? 8
-        let maskTokenId = (dflashDict["mask_token_id"] as? Int) ?? (root["mask_token_id"] as? Int) ?? 0
-        let layerIds = (dflashDict["target_layer_ids"] as? [Int]) ?? [0]
+        let maskTokenId = try firstExactInt([(dflashDict, "mask_token_id"), (root, "mask_token_id")]) ?? 0
+        do {
+            try DFlash2GlimmerLoader.validateDimensions(
+                hidden: hidden, layers: layers, heads: heads, block: blockSize, mask: maskTokenId, path: "\(subdirName)/config.json"
+            )
+        } catch { throw MTPSidecarError.malformed(error.localizedDescription) }
+        let intermediate = try firstExactInt([(dflashDict, "intermediate_size"), (dflashDict, "hidden_dim"), (root, "intermediate_size")])
+            ?? (hidden * 2)
+        let targetGeo = DFlash2TargetGeometry.from(target: target)
+        let layerIds = try parsedTargetLayerIds(dflashDict: dflashDict, root: root, targetLayers: targetGeo?.numLayers)
         var cfg = DFlash2Config(
             hiddenSize: hidden, numHiddenLayers: layers, numAttentionHeads: heads,
             blockSize: blockSize, maskTokenId: maskTokenId, targetLayerIds: layerIds)
-        cfg.targetHiddenSize = (dflashDict["target_hidden_size"] as? Int) ?? inferredTargetHiddenSize(target, directory: directory)
+        cfg.targetHiddenSize = try firstExactInt([(dflashDict, "target_hidden_size"), (root, "target_hidden_size")]) ?? inferredTargetHiddenSize(target, directory: directory)
         cfg.numKeyValueHeads = kvHeads
         cfg.intermediateSize = intermediate
-        if let headDim = (dflashDict["head_dim"] as? Int) ?? (root["head_dim"] as? Int), headDim > 0 {
-            cfg.headDimOverride = headDim
+        do {
+            try DFlash2GlimmerLoader.applyMLXOptionalFields(&cfg, dflash: dflashDict, root: root, path: "\(subdirName)/config.json")
+            try DFlash2GlimmerLoader.validateGeometry(cfg, targetGeometry: targetGeo, path: "\(subdirName)/config.json")
+        } catch {
+            throw MTPSidecarError.malformed(error.localizedDescription)
         }
-        if let eps = (dflashDict["rms_norm_eps"] as? NSNumber)?.floatValue ?? (root["rms_norm_eps"] as? NSNumber)?.floatValue {
-            cfg.rmsNormEps = eps
-        }
-        let ropeParams = (dflashDict["rope_parameters"] as? [String: Any]) ?? (root["rope_parameters"] as? [String: Any])
-        if let theta = (dflashDict["rope_theta"] as? NSNumber)?.floatValue
-            ?? (root["rope_theta"] as? NSNumber)?.floatValue
-            ?? (ropeParams?["rope_theta"] as? NSNumber)?.floatValue {
-            cfg.ropeTheta = theta
-        }
-        try applyWave7DFlashConfigFields(&cfg, dflashDict: dflashDict, root: root)
         let confidenceCfg: UzuConfidenceHeadConfig? = if let rawConf = root["confidence_head_config"],
             let confData = try? JSONSerialization.data(withJSONObject: rawConf) {
             try? JSONDecoder().decode(UzuConfidenceHeadConfig.self, from: confData)
         } else { nil }
         return (cfg, confidenceCfg)
+    }
+
+    private static func parsedTargetLayerIds(
+        dflashDict: [String: Any], root: [String: Any], targetLayers: Int?
+    ) throws(MTPSidecarError) -> [Int] {
+        do {
+            let hasExplicit = (dflashDict["target_layer_ids"] != nil && !(dflashDict["target_layer_ids"] is NSNull))
+                || (root["target_layer_ids"] != nil && !(root["target_layer_ids"] is NSNull))
+            let raw = hasExplicit
+                ? try DFlash2GlimmerLoader.reqJSONIntArray([(dflashDict, "target_layer_ids"), (root, "target_layer_ids")], "target_layer_ids", "config.json")
+                : [0]
+            return try DFlash2TapNormalization.validateHFTaps(raw, targetLayerCount: targetLayers)
+        } catch {
+            throw .malformed(error.localizedDescription)
+        }
     }
 
     private static func inferredTargetHiddenSize(_ target: any LanguageModel, directory: URL) -> Int {
@@ -452,10 +524,14 @@ extension DFlashSidecarAdapter {
         if let q4Exp = baseTarget as? Qwen4ExpModel { return q4Exp.configuration.base.hiddenSize }
         if let ink = baseTarget as? Inkling2Model { return ink.config.hiddenSize }
         if let nemotron = baseTarget as? NemotronLightningModel { return nemotron.configuration.hiddenSize }
+        if let glimmer = baseTarget as? MuseGlimmerTextModel { return glimmer.configuration.hiddenSize }
         for (name, module) in baseTarget.namedModules() where name.hasSuffix("embed_tokens") || name.hasSuffix("embeddings") {
             if let qEmb = module as? QuantizedEmbedding {
                 let packedDim = qEmb.weight.dim(-1)
                 return (packedDim * 32) / max(1, qEmb.bits)
+            }
+            if let ggufEmb = module as? GGUFEmbedding {
+                return ggufEmb.dimensions
             }
             if let emb = module as? Embedding {
                 return emb.weight.dim(-1)

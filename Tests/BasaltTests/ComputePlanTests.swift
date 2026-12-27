@@ -42,6 +42,47 @@ struct ComputePlanTests {
         #expect(verdict.refusal?.contains("openjev-0.6b 2.4 GB") == true)
     }
 
+    @Test(arguments: [PipelineMemory.resident, .sequential, .auto])
+    func invalidMemoryCannotCancelAnExistingReservation(_ mode: PipelineMemory) {
+        var invalid = Self.chat
+        invalid.residentBytes = .min
+        let undercount = ComputePlan.admit([Self.embed, invalid], budgetBytes: 1, memory: mode)
+        #expect(undercount.refusal != nil)
+        #expect(ComputePlan.admit([Self.embed], budgetBytes: -1, memory: mode).refusal != nil)
+        #expect(ComputePlan.admit([Self.embed], budgetBytes: 0, memory: mode).refusal == nil)
+    }
+
+    @Test
+    func residentAndSequentialSumsAreCheckedBeforeNarrowing() {
+        var huge = Self.chat
+        huge.residentBytes = .max
+        #expect(ComputePlan.admit([huge], budgetBytes: .max).refusal == nil)
+        #expect(ComputePlan.admit([huge, Self.embed], budgetBytes: .max).refusal != nil)
+        #expect(ComputePlan.admit([huge, huge], budgetBytes: 0).refusal != nil)
+        huge.keep = .sequential
+        #expect(ComputePlan.admit([huge], budgetBytes: .max).refusal != nil)
+        #expect(ComputePlan.admit([huge, Self.embed], budgetBytes: .max).refusal != nil)
+        huge.residentBytes -= ComputePlan.swapReserveBytes
+        #expect(ComputePlan.admit([huge], budgetBytes: .max).refusal == nil)
+        #expect(ComputePlan.admit([huge, huge], budgetBytes: .max).refusal != nil)
+    }
+
+    @Test
+    func autoAccountsForReserveAndDoesNotOverflowWhileChoosingStages() {
+        var stage = Self.embed
+        stage.role = Workload.perceiveRole
+        stage.keep = .sequential
+        let pinned = ComputePlan.admit([Self.chat, stage], budgetBytes: 16_000_000_000, memory: .auto)
+        #expect(pinned.refusal == nil)
+        #expect(pinned.keep(ofKind: .decode) == .sequential)
+        #expect(pinned.residentBytes == Self.chat.residentBytes)
+        #expect(pinned.swapBytesPerRequest == Self.chat.residentBytes + stage.residentBytes)
+        stage.keep = .resident
+        stage.residentBytes = .max
+        let tooLarge = ComputePlan.admit([Self.chat, stage], budgetBytes: .max, memory: .auto)
+        #expect(tooLarge.refusal != nil)
+    }
+
     @Test("On battery, or on a small adapter that is not charging a low battery, sidecars stop running beside decode")
     func powerDegraded() {
         #expect(PowerState(onAC: false, charging: false, batteryPercent: 80, adapterWatts: nil).degraded)

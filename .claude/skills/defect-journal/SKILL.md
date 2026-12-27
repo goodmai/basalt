@@ -652,6 +652,14 @@ Use the row for the code being changed. For the MLX paths, compare a real checkp
 | DJ-24 | #1688 | Reject duplicate asset IDs without `Dictionary(uniqueKeysWithValues:)` traps, clamp progress before integer formatting, and handle nonfinite timeout and progress values safely. Run `Vikado1688Tests`. |
 | DJ-27 | #1688 | Use a SHA-256 hashed staged filename to prevent identifier aliasing (`a.b` vs `ab`), isolate provider job IDs by owner, and verify local bytes before marking verified. Run `Vikado1688Tests`. |
 | DJ-29 | #1690 | Seal remote corpora only against verified source identity and exact split/task columns, require identity for research-mode exclusions, and reset web corpus forms on account switch. Run `GlobalCorpus1690Tests`. |
+| DJ-6 | #1777 | Enforce pre-handoff cache ownership so KVCache and GDN mutations finish strictly before speculative consumer handoff under TSan. Run `Wave31R2AuditRegressionTests`. |
+| DJ-13 | #1777 | Enforce partial update trace invalidation by wrapping `Module.update(modules:)` overrides in `do/catch` calling `invalidateCompiledTraces()` on both return and throw paths. Run `Wave31R2AuditRegressionTests`. |
+| DJ-17 | #1777 | Verify logits priming and nonzero drafts (`draft_tokens > 0`) on speculative and DFlash paths in unit tests and Pre-Merge Gate C. Run `Wave31R2AuditRegressionTests`. |
+| DJ-16 | #1775 | Share one contained local inventory across cache listings, orchestrator, and REST so external symlinks cannot escape size/mtime aggregation and nested edits propagate. Run `LocalModelListTests`. |
+| DJ-6 | #1777 | Enforce pre-handoff cache ownership so KVCache and GDN mutations finish strictly before speculative consumer handoff under TSan. Run `Wave31R2AuditRegressionTests`. |
+| DJ-13 | #1777 | Enforce partial update trace invalidation by wrapping `Module.update(modules:)` overrides in `do/catch` calling `invalidateCompiledTraces()` on both return and throw paths. Run `Wave31R2AuditRegressionTests`. |
+| DJ-17 | #1777 | Verify logits priming and nonzero drafts (`draft_tokens > 0`) on speculative and DFlash paths in unit tests and Pre-Merge Gate C. Run `Wave31R2AuditRegressionTests`. |
+| DJ-16 | #1775 | Share one contained local inventory across cache listings, orchestrator, and REST so external symlinks cannot escape size/mtime aggregation and nested edits propagate. Run `LocalModelListTests`. |
 
 ## 4. Checklists by Stage
 

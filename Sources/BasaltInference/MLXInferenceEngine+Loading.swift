@@ -212,7 +212,7 @@ extension MLXInferenceEngine {
                 reasoningEffortSteering: steering)
             guard attach(loaded, facts: facts, epoch: epoch, warming: true) else { return }
             recurrentBaselineNorms.removeAll()
-            loadedWeightBytes = (computedActiveBytes, Self.loadedDrafterBytes(drafts: drafts, assistantPlan.assistants))
+            loadedWeightBytes = (computedActiveBytes, Self.loadedDrafterBytes(drafts: drafts, assistantPlan))
             if capabilities == nil { logger.warn(ModelCapabilities.unverifiedWarning(modelType: modelType)) }
             await warmUp(loaded, directory: directory, source: source, epoch: epoch)
             guard epoch == modelEpoch else { return }

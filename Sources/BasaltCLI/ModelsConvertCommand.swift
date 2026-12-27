@@ -165,6 +165,9 @@ struct ConvertSubcommand: AsyncParsableCommand {
     @Flag(name: .customLong("expert-pack"), help: "Write a 16 KiB aligned contiguous <model>.experts pack alongside MoE shards for single-AIO expert streaming when free disk >= pack + 10 GB and RAM < 96 GB (#639)")
     var expertPack = false
 
+    @Flag(name: .customLong("text-only"), help: "Export Muse Glimmer text weights only (MACaQ affine 3/4-bit group 64, MACaQ MXFP4 or affine 4-bit group 64)")
+    var textOnly = false
+
     func validate() throws {
         try validateDestinationOptions()
         try validateClusterPeers()
@@ -179,6 +182,7 @@ struct ConvertSubcommand: AsyncParsableCommand {
         try surgeryOptions.validate(toTarget: nil, hasLegacyConflicts: true)
         try qat.validateLegacyAbsent()
         try lamq.validateLegacyAbsent()
+        try validateLegacyTextOnlyAbsent()
         let recipe = try resolvedSINQRecipe()
         let zeroDequantAllowed = gsqBPW == nil
             && !isGGUFSource
@@ -204,16 +208,6 @@ struct ConvertSubcommand: AsyncParsableCommand {
         try validateBasisTransformOptions(isGSQRCO: gsqBPW != nil)
     }
 
-    static func resolveModelDirectory(_ spec: String) throws -> URL {
-        let expanded = (spec as NSString).expandingTildeInPath
-        if FileManager.default.fileExists(atPath: expanded) { return URL(fileURLWithPath: expanded) }
-        if !spec.hasPrefix("/"), !spec.hasPrefix("."), !spec.hasPrefix("~"),
-           let cached = ModelCache.resolve(repoId: spec) {
-            return cached
-        }
-        throw ValidationError("\(spec) is neither a local directory nor a cached repo")
-    }
-
     mutating func run() async throws {
         if to != nil || surgeryOptions.hasSurgeryFlag { return try await runUnifiedConversion() }
         if source.lowercased().hasSuffix(".gguf") { return try importGGUF() }
@@ -227,6 +221,22 @@ struct ConvertSubcommand: AsyncParsableCommand {
 }
 
 extension ConvertSubcommand {
+    private func validateLegacyTextOnlyAbsent() throws {
+        if textOnly {
+            throw ValidationError("--text-only requires --to <target>")
+        }
+    }
+
+    static func resolveModelDirectory(_ spec: String) throws -> URL {
+        let expanded = (spec as NSString).expandingTildeInPath
+        if FileManager.default.fileExists(atPath: expanded) { return URL(fileURLWithPath: expanded) }
+        if !spec.hasPrefix("/"), !spec.hasPrefix("."), !spec.hasPrefix("~"),
+           let cached = ModelCache.resolve(repoId: spec) {
+            return cached
+        }
+        throw ValidationError("\(spec) is neither a local directory nor a cached repo")
+    }
+
     var isGGUFSource: Bool { source.lowercased().hasSuffix(".gguf") }
 
     func gsqRCOBits() throws -> Double? {

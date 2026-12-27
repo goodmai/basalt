@@ -58,10 +58,18 @@ private func quantizationDescription(config json: [String: Any]) -> String {
     } else {
         nil
     }
-    if let manifest = moduleManifestDescription(config: json) {
-        return base.map { "\(manifest) + \($0)" } ?? manifest
-    }
-    return base ?? "None (FP16/BF16 Base)"
+    let parts = [ggufDescription(config: json), moduleManifestDescription(config: json), base].compactMap { $0 }
+    return parts.isEmpty ? "None (FP16/BF16 Base)" : parts.joined(separator: " + ")
+}
+
+private func ggufDescription(config json: [String: Any]) -> String? {
+    guard let modules = json["gguf_quantization"] as? [String: [String: Any]], !modules.isEmpty else { return nil }
+    let names = Set(modules.values.compactMap { $0["type"] as? String })
+    let types = GGMLType.allCases.filter { $0.block.elements > 1 && names.contains($0.name) }
+    guard !types.isEmpty else { return nil }
+    let labels = types.map(\.name).sorted().joined(separator: "/")
+    let suffix = modules.count == 1 ? "module" : "modules"
+    return "GGUF \(labels) (\(modules.count) \(suffix))"
 }
 
 private func moduleManifestDescription(config json: [String: Any]) -> String? {

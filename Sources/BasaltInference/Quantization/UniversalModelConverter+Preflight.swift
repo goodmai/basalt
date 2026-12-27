@@ -19,7 +19,7 @@ extension UniversalModelConverter {
     package static let largeDenseBF16ThresholdBytes: Int64 = 50_000_000_000
 
     static func denseCopyBytes(_ detected: DetectedSourceCheckpoint) -> Int64 {
-        Int64((Double(detected.totalBytes) * 16 / max(1, detected.effectiveBPW)).rounded())
+        Int64(exactly: (Double(detected.totalBytes) * 16 / max(1, detected.effectiveBPW)).rounded()) ?? .max
     }
 
     private static let canonicalStreamPrefixes = [
@@ -194,5 +194,32 @@ extension UniversalModelConverter {
         default:
             return (1, 0)
         }
+    }
+}
+
+extension UniversalModelConverter {
+    static func plannedOutputBytes(
+        _ detected: DetectedSourceCheckpoint, target: QuantizationTarget, budgetGB: Double?
+    ) throws(BasaltError) -> Int64 {
+        if case .mixed = target, let budgetGB {
+            guard let bytes = ModelConversionRequest.budgetBytes(budgetGB) else {
+                throw .invalidRequestStructure(details: "budget_gb must fit a positive Int64 byte count")
+            }
+            return bytes
+        }
+        let isSurgery = if case .tucker3dGaugeRoPE = target { true } else { false }
+        let ratio = (target == .gaugeRoPE || isSurgery) ? 1 : target.effectiveBitsPerWeight / max(1, detected.effectiveBPW)
+        guard let output = Int64(exactly: (Double(detected.totalBytes) * ratio).rounded()), output >= 0 else {
+            throw .invalidRequestStructure(details: "conversion output exceeds the supported size")
+        }
+        return max(1_048_576, output)
+    }
+
+    static func residentPeakBytes(_ bytes: Int64, calibrated: Bool) throws(BasaltError) -> Int64 {
+        let peak = Double(bytes) * (calibrated ? 2.1 : 1.35)
+        guard let value = Int64(exactly: peak.rounded(.towardZero)), value >= 0 else {
+            throw .invalidRequestStructure(details: "conversion peak memory exceeds the supported size")
+        }
+        return value
     }
 }

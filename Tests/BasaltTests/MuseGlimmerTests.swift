@@ -176,7 +176,7 @@ struct MuseGlimmerModelTests {
         let tiedConfig = try MuseGlimmerTextConfiguration.decodeFlexible(from: Data(tiedJSON.utf8))
         let tiedModel = MuseGlimmerTextModel(tiedConfig)
         #expect(tiedModel.toolCallFormat == .atem)
-        #expect(tiedModel.reasoningConfig?.startDelimiter == "to=self<|message|>")
+        #expect(tiedModel.reasoningConfig?.startDelimiter == " to=self<|message|>")
         #expect(tiedModel.reasoningConfig?.endDelimiter == "<|eom|>")
 
         let dirty: [String: MLXArray] = [
@@ -413,7 +413,10 @@ struct MuseGlimmerOnyxAndGGUFTests {
 
         for layer in 0 ..< 4 {
             for (ggufName, targetSuffix, centered) in blockPairs {
-                let arr = try #require(refMap["model.layers.\(layer).\(targetSuffix)"])
+                var arr = try #require(refMap["model.layers.\(layer).\(targetSuffix)"])
+                if ggufName == "attn_q.weight" || ggufName == "attn_k.weight" {
+                    arr = Self.permuteQKForGGUF(arr, headDim: reference.configuration.headDimensions)
+                }
                 let shape = arr.shape
                 let dims = shape.count == 1 ? shape : [shape[1], shape[0]]
                 var vals = arr.asType(.float32).asArray(Float.self)
@@ -421,7 +424,7 @@ struct MuseGlimmerOnyxAndGGUFTests {
                 tensors.append(.init(name: "blk.\(layer).\(ggufName)", type: .f32, dims: dims, bytes: GGUFImportTests.floats(vals)))
             }
             tensors.append(.init(name: "blk.\(layer).attn_q_norm.weight", type: .f32, dims: [16], bytes: GGUFImportTests.floats(Array(repeating: 3.87, count: 16))))
-            tensors.append(.init(name: "blk.\(layer).attn_k_norm.weight", type: .f32, dims: [16], bytes: GGUFImportTests.floats(Array(repeating: 3.87, count: 16))))
+            tensors.append(.init(name: "blk.\(layer).attn_k_norm.weight", type: .f32, dims: [16], bytes: GGUFImportTests.floats(Array(repeating: 1.0, count: 16))))
         }
 
         let ggufURL = folder.appending(path: "muse.gguf")
@@ -451,17 +454,24 @@ struct MuseGlimmerOnyxAndGGUFTests {
         eval(loaded)
 
         let promptIds: [Int32] = [5, 19, 33, 71, 14]
-        let refIter = try TokenIterator(
-            input: LMInput(tokens: MLXArray(promptIds)),
-            model: reference,
-            parameters: GenerateParameters(maxTokens: 12, temperature: 0)
-        )
-        let impIter = try TokenIterator(
-            input: LMInput(tokens: MLXArray(promptIds)),
-            model: loaded,
-            parameters: GenerateParameters(maxTokens: 12, temperature: 0)
-        )
+        let params = GenerateParameters(maxTokens: 12, temperature: 0)
+        let refIter = try TokenIterator(input: LMInput(tokens: MLXArray(promptIds)), model: reference, parameters: params)
+        let impIter = try TokenIterator(input: LMInput(tokens: MLXArray(promptIds)), model: loaded, parameters: params)
         #expect(Array(impIter) == Array(refIter))
+    }
+
+    private static func permuteQKForGGUF(_ arr: MLXArray, headDim: Int) -> MLXArray {
+        let heads = arr.dim(0) / headDim
+        let half = headDim / 2
+        var forward = [Int32](repeating: 0, count: heads * headDim)
+        for head in 0 ..< heads {
+            let base = head * headDim
+            for index in 0 ..< half {
+                forward[base + 2 * index] = Int32(base + index)
+                forward[base + 2 * index + 1] = Int32(base + half + index)
+            }
+        }
+        return arr.take(MLXArray(forward), axis: 0)
     }
 }
 

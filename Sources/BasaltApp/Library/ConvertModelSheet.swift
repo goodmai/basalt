@@ -413,8 +413,17 @@ extension ConvertModelSheet {
         .background(Color.secondary.opacity(0.14), in: .rect(cornerRadius: 7))
     }
 
-    private func outputSection(_ draft: ConversionDraft) -> some View {
+    func outputSection(_ draft: ConversionDraft) -> some View {
         VStack(alignment: .leading, spacing: 6) {
+            if draft.canExportTextOnly {
+                Toggle(
+                    "Export text only",
+                    isOn: binding(draft, \.textOnly, refreshOutput: true)
+                )
+                Text("Keep the Muse Glimmer language model and omit the vision encoder and projector.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
             Text("Output Repository ID")
                 .font(.subheadline.weight(.semibold))
             TextField("local/model-name", text: binding(draft, \.outputId))

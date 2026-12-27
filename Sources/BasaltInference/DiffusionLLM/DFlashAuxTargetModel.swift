@@ -76,15 +76,20 @@ public final class DFlashAuxTargetModel: Module, LanguageModel, SpeculativeCache
         let allCaptured = !config.targetLayerIds.isEmpty && config.targetLayerIds.allSatisfy { layerID in
             probe.capturedByLayer[layerID]?.shape == expectedShape
         }
-        let preMerged = inner is NemotronLightningModel ? output.state?[mtpLastHiddenStatesKey] : nil
-        let expectedFusedShape = [batch, seqLen, config.targetHiddenSize * config.auxFeatureCount]
+        let acceptsPreMerged = inner is NemotronLightningModel || inner is MuseGlimmerTextModel
+        let preMerged = acceptsPreMerged ? output.state?[mtpLastHiddenStatesKey] : nil
+        let (fusedWidth, widthOverflow) = config.targetHiddenSize.multipliedReportingOverflow(by: config.auxFeatureCount)
         if allCaptured {
             outState[mtpLastHiddenStatesKey] = probe.fusedAuxHidden(
                 fallbackHiddenSize: config.targetHiddenSize,
                 batch: batch,
                 seqLen: seqLen
             )
-        } else if !config.targetLayerIds.isEmpty, preMerged?.shape == expectedFusedShape, let preMerged {
+        } else if !config.targetLayerIds.isEmpty,
+                  !widthOverflow,
+                  preMerged?.shape == [batch, seqLen, fusedWidth],
+                  let preMerged
+        {
             outState[mtpLastHiddenStatesKey] = preMerged
         } else {
             let missing = config.targetLayerIds.filter { probe.capturedByLayer[$0]?.shape != expectedShape }
@@ -105,6 +110,7 @@ public final class DFlashAuxTargetModel: Module, LanguageModel, SpeculativeCache
             || model is Inkling2Model
             || model is GigaChat4Model
             || (model as? NemotronLightningModel)?.dflashTargetLayerIds != nil
+            || (model as? MuseGlimmerTextModel)?.dflashTargetLayerIds != nil
         {
             return model
         }
