@@ -196,25 +196,27 @@ struct Wave31AuditRegressionTests {
             configuration: ModelConfiguration(id: "tiny-qwen4"),
             model: target, processor: ByteInputProcessor(), tokenizer: ByteTokenizer()
         )
-        ConfidenceMTPPathCounters.reset()
-        let launcher = GenerationLauncher(
-            input: LMInput(tokens: MLXArray(prompt)), params: params,
-            components: GenerationComponents(), tools: nil, context: ctx, started: .now
-        )
-        let (stream, task, _, _) = try launcher.handOffMTP(
-            input: LMInput(tokens: MLXArray(prompt)), target: target, drafter: wrapped,
-            mainCache: try target.newCache(parameters: params), drafterState: nil,
-            options: MTPHandoffOptions(blockSize: 4, promptTokens: prompt.count, parameters: params)
-        )
-        var out = ""
-        for await event in stream {
-            if case .chunk(let text) = event { out.append(text) }
+        let recorder = ConfidenceMTPRecorder()
+        return try await ConfidenceMTPPathCounters.$recorder.withValue(recorder) {
+            let launcher = GenerationLauncher(
+                input: LMInput(tokens: MLXArray(prompt)), params: params,
+                components: GenerationComponents(), tools: nil, context: ctx, started: .now
+            )
+            let (stream, task, _, _) = try launcher.handOffMTP(
+                input: LMInput(tokens: MLXArray(prompt)), target: target, drafter: wrapped,
+                mainCache: try target.newCache(parameters: params), drafterState: nil,
+                options: MTPHandoffOptions(blockSize: 4, promptTokens: prompt.count, parameters: params)
+            )
+            var out = ""
+            for await event in stream {
+                if case .chunk(let text) = event { out.append(text) }
+            }
+            await task.value
+            return (out, recorder.snapshot(), adapter)
         }
-        await task.value
-        return (out, ConfidenceMTPPathCounters.snapshot(), adapter)
     }
 
-    @Test("GenerationLauncher.handOffMTP runs real DFlashSidecarAdapter confidence trimming, chunking, and default-off parity (H3)")
+    @Test("GenerationLauncher.handOffMTP runs real DFlashSidecarAdapter confidence trimming, multi-chunk prefill, and default-off parity (H3, L1)")
     func launcherUsesConfidenceAndChunking() async throws {
         let target = try #require(try TinyModel.make(.qwen4) as? Qwen4Model)
         let hidden = target.configuration.hiddenSize
@@ -231,18 +233,20 @@ struct Wave31AuditRegressionTests {
         DFlashSidecarAdapter.attachTargetConfiguration(dcfg, to: target)
 
         let prompt: [Int32] = [3, 9, 14, 22, 7, 11]
-        let params = GenerateParameters(maxTokens: 6, temperature: 0)
+        var params = GenerateParameters(maxTokens: 6, temperature: 0)
+        params.prefill = PrefillParameters(stepSize: 2)
         var plainIter = try TokenIterator(input: LMInput(tokens: MLXArray(prompt)), model: target, parameters: params)
         var plainTokens: [Int] = []
         while let t = plainIter.next() { plainTokens.append(t) }
         let expectedText = ByteTokenizer().decode(tokenIds: plainTokens, skipSpecialTokens: false)
 
         let offRun = try await runLauncherMTP(target: target, draftModel: draftModel, prompt: prompt, params: params, minConf: 0.0)
-        #expect(offRun.text == expectedText && offRun.stats.iteratorInitCount >= 1 && offRun.stats.chunkedPrefillRuns >= 1)
-        #expect(offRun.stats.confidenceTrimRounds == 0)
+        #expect(offRun.text == expectedText && offRun.stats.iteratorInitCount == 1 && offRun.stats.chunkedPrefillRuns == 1)
+        #expect(offRun.stats.prefillChunkCount == 3 && offRun.stats.confidenceTrimRounds == 0 && offRun.stats.trimmedDraftTokens == 0)
 
-        let onRun = try await runLauncherMTP(target: target, draftModel: draftModel, prompt: prompt, params: params, minConf: 0.95)
-        #expect(onRun.text == expectedText && onRun.stats.iteratorInitCount >= 1 && onRun.stats.confidenceTrimRounds >= 1)
+        let onRun = try await runLauncherMTP(target: target, draftModel: draftModel, prompt: prompt, params: params, minConf: 0.99)
+        #expect(onRun.text == expectedText && onRun.stats.iteratorInitCount == 1 && onRun.stats.prefillChunkCount == 3)
+        #expect(onRun.stats.confidenceTrimRounds >= 1 && onRun.stats.trimmedDraftTokens > 0)
         var standaloneState = onRun.adapter.makeState(parameters: nil)
         let drafted = onRun.adapter.draftBlock(
             target: target,
@@ -439,22 +443,25 @@ extension Wave31AuditRegressionTests {
             configuration: ModelConfiguration(id: "tiny-gemma4-sharedkv"),
             model: target, processor: ByteInputProcessor(), tokenizer: ByteTokenizer()
         )
-        ConfidenceMTPPathCounters.reset()
-        let launcher = GenerationLauncher(
-            input: prompt, params: params, components: GenerationComponents(),
-            tools: nil, context: ctx, started: .now
-        )
-        let (stream, task, _, _) = try launcher.handOffMTP(
-            input: prompt, target: target, drafter: sharedDrafter,
-            mainCache: try target.newCache(parameters: params), drafterState: nil,
-            options: MTPHandoffOptions(blockSize: 4, promptTokens: 4, parameters: params)
-        )
-        var info: GenerateCompletionInfo?
-        for await event in stream {
-            if case .info(let completion) = event { info = completion }
+        let recorder = ConfidenceMTPRecorder()
+        let info = try await ConfidenceMTPPathCounters.$recorder.withValue(recorder) {
+            let launcher = GenerationLauncher(
+                input: prompt, params: params, components: GenerationComponents(),
+                tools: nil, context: ctx, started: .now
+            )
+            let (stream, task, _, _) = try launcher.handOffMTP(
+                input: prompt, target: target, drafter: sharedDrafter,
+                mainCache: try target.newCache(parameters: params), drafterState: nil,
+                options: MTPHandoffOptions(blockSize: 4, promptTokens: 4, parameters: params)
+            )
+            var captured: GenerateCompletionInfo?
+            for await event in stream {
+                if case .info(let completion) = event { captured = completion }
+            }
+            await task.value
+            return captured
         }
-        await task.value
-        #expect(ConfidenceMTPPathCounters.snapshot().iteratorInitCount == 0)
+        #expect(recorder.snapshot().iteratorInitCount == 0)
         #expect(sharedDrafter.draftCalls > 0)
         #expect((info?.proposedDraftTokens ?? 0) > 0 && info?.passthroughReason == nil)
         #expect((info?.speculativeDecodingTelemetry?.draftTokenCount ?? 0) > 0)

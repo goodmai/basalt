@@ -181,8 +181,8 @@ private let relPosFlashPreamble = """
     const ulong r_base = (ulong(b * L + l) * ulong(H) + ulong(h)) * ulong(D_REL);
     const float r_reg = (int(lane) < D_REL) ? ink2_rp_f32(r, r_base + ulong(lane)) : 0.0f;
     const long k_min_abs = (WIN > 0) ? max(kstart64, qpos64 - long(WIN) + 1L) : kstart64;
-    const int k_start_idx = int(max(0L, k_min_abs - kstart64));
-    const int k_end_idx = int(min(long(K), max(0L, qpos64 - kstart64 + 1L)));
+    const long k_start_idx = clamp(k_min_abs - kstart64, 0L, long(K));
+    const long k_end_idx = clamp(qpos64 - kstart64 + 1L, 0L, long(K));
     const ulong kv_head_stride = KV_STRIDE * ulong(HEAD_DIM);
     const ulong kv_base = ulong(b * KVH + kh) * kv_head_stride;
     float m_max = -INFINITY;
@@ -190,7 +190,7 @@ private let relPosFlashPreamble = """
     """
 
 private let relPosFlashSource = relPosFlashPreamble + """
-    for (int k_idx = k_start_idx + sg; k_idx < k_end_idx; k_idx += 4) {
+    for (long k_idx = k_start_idx + long(sg); k_idx < k_end_idx; k_idx += 4L) {
         const ulong row_off = kv_base + ulong(k_idx) * ulong(HEAD_DIM);
         float qk = 0.0f;
         float v_val[CHUNKS];
@@ -222,7 +222,7 @@ private let relPosFlashFP8Source = relPosFlashPreamble + """
     const ulong SCALE_STRIDE = ulong(ink2_rp_u32(params, 11ul));
     const uint SCALE_BLOCK = max(1u, ink2_rp_u32(params, 12ul));
     const ulong scale_base = ulong(b * KVH + kh) * SCALE_STRIDE;
-    for (int k_idx = k_start_idx + sg; k_idx < k_end_idx; k_idx += 4) {
+    for (long k_idx = k_start_idx + long(sg); k_idx < k_end_idx; k_idx += 4L) {
         const ulong row_off = kv_base + ulong(k_idx) * ulong(HEAD_DIM);
         float qk = 0.0f;
         float v_val[CHUNKS];
@@ -239,7 +239,7 @@ private let relPosFlashFP8Source = relPosFlashPreamble + """
         float k_sc = 1.0f;
         float v_sc = 1.0f;
         if (HAS_SCALES) {
-            const ulong sc_idx = scale_base + ulong(uint(k_idx) / SCALE_BLOCK);
+            const ulong sc_idx = scale_base + ulong(k_idx) / ulong(SCALE_BLOCK);
             k_sc = ink2_rp_f32(k_scales, sc_idx);
             v_sc = ink2_rp_f32(v_scales, sc_idx);
         }
@@ -547,11 +547,18 @@ extension Inkling2RelPosFlashKernel {
     }
 
     private static func makeParams(dims: ValidatedDims, spec: KernelParamsSpec) -> MLXArray? {
-        guard let b = UInt32(exactly: dims.b),
-              let h = UInt32(exactly: dims.h),
-              let kvh = UInt32(exactly: dims.kvh),
-              let l = UInt32(exactly: dims.l),
-              let kLen = UInt32(exactly: spec.kLen),
+        let (bh, bhOver) = dims.b.multipliedReportingOverflow(by: dims.h)
+        let (bl, blOver) = dims.b.multipliedReportingOverflow(by: dims.l)
+        let (bkvh, bkvhOver) = dims.b.multipliedReportingOverflow(by: dims.kvh)
+        guard !bhOver, !blOver, !bkvhOver,
+              Int32(exactly: bh) != nil,
+              Int32(exactly: bl) != nil,
+              Int32(exactly: bkvh) != nil,
+              let b = Int32(exactly: dims.b),
+              let h = Int32(exactly: dims.h),
+              let kvh = Int32(exactly: dims.kvh),
+              let l = Int32(exactly: dims.l),
+              let kLen = Int32(exactly: spec.kLen),
               let qPos = Int32(exactly: spec.positions.query),
               let kPos = Int32(exactly: spec.positions.key),
               let win = Int32(exactly: spec.window),
@@ -561,7 +568,11 @@ extension Inkling2RelPosFlashKernel {
               let scaleBlock = UInt32(exactly: spec.scaleBlock)
         else { return nil }
         return MLXArray([
-            b, h, kvh, l, kLen,
+            UInt32(bitPattern: b),
+            UInt32(bitPattern: h),
+            UInt32(bitPattern: kvh),
+            UInt32(bitPattern: l),
+            UInt32(bitPattern: kLen),
             UInt32(bitPattern: qPos),
             UInt32(bitPattern: kPos),
             UInt32(bitPattern: win),

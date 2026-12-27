@@ -61,10 +61,10 @@ struct ModelsController: Sendable {
         let loadedId = await orchestrator.currentModelId
         let rope = await orchestrator.ropeStatus
         let now = Int(Date().timeIntervalSince1970)
-        let cached = await loadCachedModelRows(loadedId: loadedId)
+        let inventory = await loadCachedModelRows(loadedId: loadedId)
         let ramBudget = await resolveRAMBudgetIfNeeded(filter.fitsRAM)
         let entries = buildListEntries(
-            cached: cached,
+            inventory: inventory,
             filter: filter,
             isFiltered: isFiltered,
             ramBudget: ramBudget,
@@ -391,31 +391,38 @@ extension ModelsController {
         return MemoryEvaluator.memoryBudget(resources).rawValue
     }
 
-    func loadCachedModelRows(loadedId: String) async -> [CachedRow] {
+    struct CachedInventory {
+        let rows: [CachedRow]
+        let byID: [String: CachedRow]
+    }
+
+    func loadCachedModelRows(loadedId: String) async -> CachedInventory {
+        let allRows: [CachedRow]
         if cacheRoot != ModelCache.root {
-            return ModelCache.localModels(in: cacheRoot)
-                .filter { model in !embeddingModels.contains { $0.id == model.id } }
-                .map { local in
-                    CachedRow(
-                        id: local.id,
-                        sizeBytes: local.sizeBytes,
-                        sizeFormatted: formatRAMBytes(local.sizeBytes),
-                        isLoaded: local.id == loadedId,
-                        facets: local.facets
-                    )
-                }
+            allRows = ModelCache.localModels(in: cacheRoot).map { local in
+                CachedRow(
+                    id: local.id,
+                    sizeBytes: local.sizeBytes,
+                    sizeFormatted: formatRAMBytes(local.sizeBytes),
+                    isLoaded: local.id == loadedId,
+                    facets: local.facets
+                )
+            }
+        } else {
+            let cached = await orchestrator.cachedModels()
+            allRows = cached.map { info in
+                CachedRow(
+                    id: info.id,
+                    sizeBytes: info.sizeBytes,
+                    sizeFormatted: info.sizeFormatted,
+                    isLoaded: info.isLoaded,
+                    facets: localFacetsForCachedRepo(id: info.id, sizeBytes: info.sizeBytes)
+                )
+            }
         }
-        let cached = await orchestrator.cachedModels().filter { model in !embeddingModels.contains { $0.id == model.id } }
-        return cached.map { info in
-            let facets = localFacetsForCachedRepo(id: info.id, sizeBytes: info.sizeBytes)
-            return CachedRow(
-                id: info.id,
-                sizeBytes: info.sizeBytes,
-                sizeFormatted: info.sizeFormatted,
-                isLoaded: info.isLoaded,
-                facets: facets
-            )
-        }
+        let embeddingIDs = Set(embeddingModels.map(\.id))
+        let byID = Dictionary(allRows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return CachedInventory(rows: allRows.filter { !embeddingIDs.contains($0.id) }, byID: byID)
     }
 
     private func localFacetsForCachedRepo(id: String, sizeBytes: Int64?) -> ModelDescriptorFacets {
@@ -443,13 +450,13 @@ extension ModelsController {
     }
 
     func buildListEntries(
-        cached: [CachedRow],
+        inventory: CachedInventory,
         filter: ModelFilterQuery,
         isFiltered: Bool,
         ramBudget: Int64?,
         context: ListRenderContext
     ) -> [[String: Any]] {
-        var rows = cached
+        var rows = inventory.rows
         let usedFallback = rows.isEmpty
         if usedFallback {
             let hfId = context.loadedId.isEmpty ? defaultModelId : context.loadedId
@@ -458,7 +465,8 @@ extension ModelsController {
             rows.sort { a, b in a.isLoaded != b.isLoaded ? a.isLoaded : a.id < b.id }
         }
         let embCandidates: [ModelListCandidate] = embeddingModels.map { emb in
-            .embedding(emb, facets: localFacetsForCachedRepo(id: emb.id, sizeBytes: nil))
+            let facets = inventory.byID[emb.id]?.facets ?? localFacetsForCachedRepo(id: emb.id, sizeBytes: nil)
+            return .embedding(emb, facets: facets)
         }
         if !isFiltered {
             let cachedEntries = rows.map { renderRow($0, usedFallback: usedFallback, context: context) }

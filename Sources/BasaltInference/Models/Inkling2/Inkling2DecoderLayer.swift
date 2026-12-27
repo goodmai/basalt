@@ -31,9 +31,14 @@ final class Inkling2DecoderLayer: Module, CompiledTraceInvalidating {
         path: [String] = [],
         modulePath: [String] = []
     ) throws -> Self {
-        let updated = try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
-        updated.invalidateCompiledTraces()
-        return updated
+        do {
+            let updated = try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+            updated.invalidateCompiledTraces()
+            return updated
+        } catch {
+            invalidateCompiledTraces()
+            throw error
+        }
     }
 
     @discardableResult
@@ -43,9 +48,14 @@ final class Inkling2DecoderLayer: Module, CompiledTraceInvalidating {
         path: [String] = [],
         modulePath: [String] = []
     ) throws -> Self {
-        let updated = try super.update(modules: modules, verify: verify, path: path, modulePath: modulePath)
-        updated.invalidateCompiledTraces()
-        return updated
+        do {
+            let updated = try super.update(modules: modules, verify: verify, path: path, modulePath: modulePath)
+            updated.invalidateCompiledTraces()
+            return updated
+        } catch {
+            invalidateCompiledTraces()
+            throw error
+        }
     }
 
     @ModuleInfo(key: "attention_input") var attentionInput: Inkling2Query?

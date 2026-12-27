@@ -195,6 +195,25 @@ public struct ModelScopeModelSummary: Codable, Sendable, Equatable {
     public var sizeBytes: Int64? = nil
     public var tags: [String] = []
 
+    enum CodingKeys: String, CodingKey {
+        case id, name, downloads, likes, source, alreadyDownloaded
+        case modifiedAt, createdAt, sizeBytes, tags
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        downloads = try c.decode(Int.self, forKey: .downloads)
+        likes = try c.decode(Int.self, forKey: .likes)
+        source = try c.decode(ModelRegistrySource.self, forKey: .source)
+        alreadyDownloaded = try c.decode(Bool.self, forKey: .alreadyDownloaded)
+        modifiedAt = try c.decodeIfPresent(Date.self, forKey: .modifiedAt)
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt)
+        sizeBytes = try c.decodeIfPresent(Int64.self, forKey: .sizeBytes)
+        tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+    }
+
     public init(
         id: String,
         name: String,

@@ -199,6 +199,7 @@ public struct ConfidenceMTPSpeculativeIterator: TokenIteratorProtocol, MTPStatsC
     let sampler: any LogitSampler
     let confidencePolicy: MTPDraftConfidencePolicy
     let prefillChunkSize: Int?
+    let pathRecorder: ConfidenceMTPRecorder?
     var processor: LogitProcessor?
     let blockSize: Int
     let temperature: Float
@@ -240,6 +241,7 @@ public struct ConfidenceMTPSpeculativeIterator: TokenIteratorProtocol, MTPStatsC
         self.sampler = parameters.sampler()
         self.confidencePolicy = options.confidencePolicy
         self.prefillChunkSize = options.prefillChunkSize
+        self.pathRecorder = ConfidenceMTPPathCounters.recorder
         self.processor = options.components.logitProcessor(parameters: parameters)
         self.maxTokens = parameters.maxTokens
         self.blockSize = resolvedBlock
@@ -251,7 +253,7 @@ public struct ConfidenceMTPSpeculativeIterator: TokenIteratorProtocol, MTPStatsC
             throw ConfidenceMTPError.nonStageableCache
         }
         _ = mainCacheStorage.rollback(probe)
-        ConfidenceMTPPathCounters.recordInit()
+        pathRecorder?.recordInit()
         let started = ContinuousClock.now
         try preparePrompt(input: input, prefill: parameters.prefill)
         let elapsed = started.duration(to: .now)
@@ -309,9 +311,9 @@ extension ConfidenceMTPSpeculativeIterator {
         let inputLength = Self.sequenceLength(input.text)
         if drafter.requiresPromptPrefill {
             let chunkSize = prefillChunkSize ?? (prefill.chunking == .unchunked ? Swift.max(1, inputLength) : prefill.resolvedStepSize())
-            ConfidenceMTPPathCounters.recordChunkedPrefill()
             let prefilled = MTPChunkedPrefill.run(input: input, model: mainModel, cache: mainCache, chunkSize: chunkSize)
             prefillChunkCount = prefilled.chunkCount
+            pathRecorder?.recordChunkedPrefill(chunks: prefilled.chunkCount)
             mainCacheStorage.commitProcessedTokens(inputLength)
             let bonus = sampleToken(from: prefilled.lastOutput.logits[0..., -1, 0...])
             pendingTokens.append(bonus.item(Int.self))
@@ -488,7 +490,7 @@ extension ConfidenceMTPSpeculativeIterator {
             let kept = confidencePolicy.trimLength(stepProbabilities: Array(confs.prefix(proposed)))
             let dropped = Swift.max(0, proposed - kept)
             trimmedDraftCount += dropped
-            ConfidenceMTPPathCounters.recordConfidenceTrim(trimmed: dropped)
+            pathRecorder?.recordConfidenceTrim(trimmed: dropped)
             return kept == proposed ? rawTokens : (kept == 0 ? MLXArray.zeros([0], dtype: .int32) : flat[0 ..< kept].reshaped(1, kept))
         }
         if let stateful = drafter as? any StatefulMTPDrafterModel, var current = drafterState {

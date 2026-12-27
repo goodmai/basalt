@@ -32,9 +32,14 @@ final class Inkling2RelativeLogits: Module, CompiledTraceInvalidating {
         path: [String] = [],
         modulePath: [String] = []
     ) throws -> Self {
-        let updated = try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
-        updated.invalidateCompiledTraces()
-        return updated
+        do {
+            let updated = try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+            updated.invalidateCompiledTraces()
+            return updated
+        } catch {
+            invalidateCompiledTraces()
+            throw error
+        }
     }
 
     @discardableResult
@@ -44,9 +49,14 @@ final class Inkling2RelativeLogits: Module, CompiledTraceInvalidating {
         path: [String] = [],
         modulePath: [String] = []
     ) throws -> Self {
-        let updated = try super.update(modules: modules, verify: verify, path: path, modulePath: modulePath)
-        updated.invalidateCompiledTraces()
-        return updated
+        do {
+            let updated = try super.update(modules: modules, verify: verify, path: path, modulePath: modulePath)
+            updated.invalidateCompiledTraces()
+            return updated
+        } catch {
+            invalidateCompiledTraces()
+            throw error
+        }
     }
 }
 
@@ -161,7 +171,9 @@ final class Inkling2Attention: Module {
     }
 
     static func distance(query: Int, length: Int, key: Int, count: Int) -> MLXArray {
-        MLXArray(Int32(query) ..< Int32(query + length)).expandedDimensions(axis: 1) - MLXArray(Int32(key) ..< Int32(key + count)).expandedDimensions(axis: 0)
+        let qPos = (MLXArray(Int64(0) ..< Int64(length)) + Int64(query)).expandedDimensions(axis: 1)
+        let kPos = (MLXArray(Int64(0) ..< Int64(count)) + Int64(key)).expandedDimensions(axis: 0)
+        return clip(qPos - kPos, min: Int64(Int32.min), max: Int64(Int32.max)).asType(.int32)
     }
 
     static func store(_ k: MLXArray, _ v: MLXArray, in cache: KVCache?, start: Int) -> (MLXArray, MLXArray, Int) {

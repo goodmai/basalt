@@ -167,42 +167,50 @@ extension ModelCache {
 
     public static func localConfig(
         forModelRoot modelURL: URL,
-        repoId: String,
+        repoId _: String,
         root: URL = ModelCache.root
     ) -> [String: Any]? {
-        guard isContainedDirectory(modelURL, under: root) else { return nil }
-        if let resolved = resolve(repoId: repoId, root: root),
-           isContainedDirectory(resolved, under: root),
-           let cfg = inspectConfig(at: resolved) {
+        guard HubPathContainment.isContainedDirectory(modelURL, under: root) else { return nil }
+        let snapshotsDir = modelURL.appendingPathComponent("snapshots")
+        guard HubPathContainment.isContainedDirectory(snapshotsDir, under: modelURL) else { return nil }
+        let preferredRevision: String
+        switch HubPathContainment.readRefRevision(
+            at: modelURL.appendingPathComponent("refs/main"),
+            under: modelURL
+        ) {
+        case .valid(let rev): preferredRevision = rev
+        case .missing: preferredRevision = "main"
+        case .invalid: return nil
+        }
+        let preferredDir = snapshotsDir.appendingPathComponent(preferredRevision)
+        if let cfg = containedSnapshotConfig(at: preferredDir, under: snapshotsDir) {
             return cfg
         }
-        let snapshotsDir = modelURL.appendingPathComponent("snapshots")
-        guard isContainedDirectory(snapshotsDir, under: modelURL),
-              let entries = try? FileManager.default.contentsOfDirectory(
-                  at: snapshotsDir,
-                  includingPropertiesForKeys: nil
-              ) else {
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: snapshotsDir,
+            includingPropertiesForKeys: nil
+        ) else {
             return nil
         }
         for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-            guard isContainedDirectory(entry, under: snapshotsDir) else { continue }
-            if let cfg = inspectConfig(at: entry) {
+            if let cfg = containedSnapshotConfig(at: entry, under: snapshotsDir) {
                 return cfg
             }
         }
         return nil
     }
 
-    private static func isContainedDirectory(_ dir: URL, under parent: URL) -> Bool {
-        var st = stat()
-        guard Darwin.lstat(dir.path, &st) == 0,
-              (st.st_mode & S_IFMT) == S_IFDIR,
-              let canonicalDir = HubPathContainment.canonicalPath(dir.path),
-              let canonicalParent = HubPathContainment.canonicalPath(parent.path) else {
-            return false
+    private static func containedSnapshotConfig(at snapshotDir: URL, under snapshotsDir: URL) -> [String: Any]? {
+        guard HubPathContainment.isContainedDirectory(snapshotDir, under: snapshotsDir) else { return nil }
+        if let cfg = inspectConfig(at: snapshotDir) { return cfg }
+        for folder in quantFolders {
+            let target = snapshotDir.appendingPathComponent(folder)
+            if HubPathContainment.isContainedDirectory(target, under: snapshotDir),
+               let cfg = inspectConfig(at: target) {
+                return cfg
+            }
         }
-        let prefix = canonicalParent.hasSuffix("/") ? canonicalParent : canonicalParent + "/"
-        return canonicalDir == canonicalParent || canonicalDir.hasPrefix(prefix)
+        return nil
     }
 
     private static func directoryStats(at url: URL) -> (sizeBytes: Int64, modifiedAt: Date?) {

@@ -74,23 +74,16 @@ public struct ModelCache: Sendable {
         return home.appendingPathComponent(".cache/huggingface/hub")
     }()
 
-    /// Resolves the snapshot directory for a repo ID.
-    /// Supports both:
-    ///  - Standard HF hub layout: refs/main → snapshots/{hash}
-    ///  - Gem downloader layout: snapshots/main (direct)
     public static func cacheDir(for repoId: String, root: URL = ModelCache.root) -> URL {
-        let sanitized = repoId.replacingOccurrences(of: "/", with: "--")
-        let modelRoot = root.appendingPathComponent("models--\(sanitized)")
-
-        // Prefer standard HF hub layout: read refs/main → snapshot hash
-        let refsMain = modelRoot.appendingPathComponent("refs/main")
-        if let hash = try? String(contentsOf: refsMain, encoding: .utf8)
-                            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !hash.isEmpty {
-            return modelRoot.appendingPathComponent("snapshots/\(hash)")
+        let modelDirName = "models--" + repoId.replacingOccurrences(of: "/", with: "--")
+        let modelRoot = root.appendingPathComponent(modelDirName)
+        if HubPathContainment.isSafePathComponent(modelDirName),
+           HubPathContainment.isContainedDirectory(modelRoot, under: root),
+           let hash = HubPathContainment.readBoundedRefRevision(
+               at: modelRoot.appendingPathComponent("refs/main"), under: modelRoot
+           ) {
+            return modelRoot.appendingPathComponent("snapshots").appendingPathComponent(hash)
         }
-
-        // Fallback: Gem downloader writes directly to snapshots/main
         return modelRoot.appendingPathComponent("snapshots/main")
     }
 
@@ -137,7 +130,8 @@ public struct ModelCache: Sendable {
     }
 
     public static func isDownloaded(repoId: String) -> Bool {
-        hasUsableConfig(at: cacheDir(for: repoId))
+        guard let dir = resolve(repoId: repoId) else { return false }
+        return hasUsableConfig(at: dir)
     }
 
     public static func hasUsableConfig(at dir: URL) -> Bool {
@@ -190,16 +184,24 @@ public struct ModelCache: Sendable {
             return resolveContainerSnapshot(repoId: repoId, root: containerRoot)
         }
 
-        let snapshot = cacheDir(for: repoId, root: root)
+        let modelDirName = "models--" + repoId.replacingOccurrences(of: "/", with: "--")
+        guard HubPathContainment.isSafePathComponent(modelDirName),
+              let snapshot = HubPathContainment.validatedSnapshotDirectory(
+                  forModelRoot: root.appendingPathComponent(modelDirName), under: root
+              ) else { return nil }
         if let quant {
+            guard HubPathContainment.isSafePathComponent(quant) else { return nil }
             let target = snapshot.appendingPathComponent(quant)
+            guard HubPathContainment.isContainedDirectory(target, under: snapshot) else { return nil }
             return hasUsableConfig(at: target) ? target : nil
         }
         if hasUsableConfig(at: snapshot) { return importedPack(for: repoId, source: snapshot, root: root) ?? snapshot }
 
         for folder in quantFolders {
             let target = snapshot.appendingPathComponent(folder)
-            if hasUsableConfig(at: target) { return target }
+            if HubPathContainment.isContainedDirectory(target, under: snapshot), hasUsableConfig(at: target) {
+                return target
+            }
         }
         return nil
     }

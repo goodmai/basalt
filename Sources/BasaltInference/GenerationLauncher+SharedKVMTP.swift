@@ -7,35 +7,46 @@ import Synchronization
 package struct ConfidenceMTPPathStats: Sendable, Equatable {
     package var iteratorInitCount: Int = 0
     package var chunkedPrefillRuns: Int = 0
+    package var prefillChunkCount: Int = 0
     package var confidenceTrimRounds: Int = 0
     package var trimmedDraftTokens: Int = 0
+    package var handoffEvents: [String] = []
 }
 
-package enum ConfidenceMTPPathCounters {
-    private static let box = Mutex(ConfidenceMTPPathStats())
+package final class ConfidenceMTPRecorder: Sendable {
+    private let box = Mutex(ConfidenceMTPPathStats())
 
-    package static func reset() {
-        box.withLock { $0 = ConfidenceMTPPathStats() }
-    }
+    package init() {}
 
-    package static func snapshot() -> ConfidenceMTPPathStats {
+    package func snapshot() -> ConfidenceMTPPathStats {
         box.withLock { $0 }
     }
 
-    static func recordInit() {
+    func recordInit() {
         box.withLock { $0.iteratorInitCount += 1 }
     }
 
-    static func recordChunkedPrefill() {
-        box.withLock { $0.chunkedPrefillRuns += 1 }
+    func recordChunkedPrefill(chunks: Int) {
+        box.withLock {
+            $0.chunkedPrefillRuns += 1
+            $0.prefillChunkCount += chunks
+        }
     }
 
-    static func recordConfidenceTrim(trimmed: Int) {
+    func recordConfidenceTrim(trimmed: Int) {
         box.withLock {
-            $0.confidenceTrimRounds += 1
+            if trimmed > 0 { $0.confidenceTrimRounds += 1 }
             $0.trimmedDraftTokens += trimmed
         }
     }
+
+    package func recordHandoffEvent(_ event: String) {
+        box.withLock { $0.handoffEvents.append(event) }
+    }
+}
+
+package enum ConfidenceMTPPathCounters {
+    @TaskLocal package static var recorder: ConfidenceMTPRecorder?
 }
 
 struct MTPHandoffOptions {
@@ -87,17 +98,27 @@ extension GenerationLauncher {
             result = handing(iterator, promptTokens: options.promptTokens)
             return result
         }
-        let handed = try handOffStandardMTP(
+        return try handOffStandardMTP(
             input: input, target: target, drafter: drafter, mainCache: mainCache,
             drafterState: drafterState, options: options
         )
+    }
+
+    private func finalizeAndHandOffStandardMTP<I: TokenIteratorProtocol>(
+        _ iterator: I,
+        mainCache: [any KVCache],
+        promptTokens: Int
+    ) -> (AsyncStream<Generation>, Task<Void, Never>, TimeInterval, OnyxReasoningBox?) {
         for layer in mainCache {
             (layer as? Qwen4GDNCache)?.resetCheckpoints(savingCurrent: false)
         }
+        ConfidenceMTPPathCounters.recorder?.recordHandoffEvent("reset")
         let liveCacheArrays = mainCache.flatMap { $0.innerState() }
         if !liveCacheArrays.isEmpty { eval(liveCacheArrays) }
         Stream.defaultStream.synchronize()
-        return handed
+        ConfidenceMTPPathCounters.recorder?.recordHandoffEvent("sync")
+        ConfidenceMTPPathCounters.recorder?.recordHandoffEvent("handoff")
+        return handing(iterator, promptTokens: promptTokens)
     }
 
     private func handOffStandardMTP(
@@ -131,7 +152,7 @@ extension GenerationLauncher {
                 }
             }
             if let confidenceIterator {
-                return handing(confidenceIterator, promptTokens: options.promptTokens)
+                return finalizeAndHandOffStandardMTP(confidenceIterator, mainCache: mainCache, promptTokens: options.promptTokens)
             }
         }
         let fallback = try Gemma4LastRowPrefillHead.withScopedHead(
@@ -143,7 +164,7 @@ extension GenerationLauncher {
                 blockSize: options.blockSize, components: components
             )
         }
-        return handing(fallback, promptTokens: options.promptTokens)
+        return finalizeAndHandOffStandardMTP(fallback, mainCache: mainCache, promptTokens: options.promptTokens)
     }
 
     func sharedKVMTP(

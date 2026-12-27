@@ -80,13 +80,15 @@ public final class DFlashSidecarAdapter: Module, StatefulMTPDrafterModel {
     }
 
     func draftBlock(target _: any LanguageModel, targetIO io: Qwen4SharedTargetIO, input: MTPDraftInput, state: inout MTPDrafterState, sampler: any LogitSampler) -> MLXArray {
-        let (tokens, logits, vocabMap) = encodeAndSelectDraft(
+        let (tokens, localIndices, logits, globalToLocal) = encodeAndSelectDraft(
             targetIO: io, input: input, state: &state, sampler: sampler
         )
         guard draftModel.draftMinConfidence > 0 else { return tokens }
         let policy = MTPDraftConfidencePolicy(minConfidence: draftModel.draftMinConfidence)
         let flat = tokens.flattened()
-        let confs = Self.selectedTokenConfidences(tokens: tokens, logits: logits, vocabMap: vocabMap)
+        let confs = Self.selectedTokenConfidences(
+            tokens: tokens, localIndices: localIndices, logits: logits, globalToLocal: globalToLocal
+        )
         let kept = policy.trimLength(stepProbabilities: Array(confs.prefix(flat.size)))
         guard kept < flat.size else { return tokens }
         return kept == 0 ? MLXArray.zeros([1, 0], dtype: .int32) : flat[0 ..< kept].reshaped(1, kept)
@@ -105,15 +107,16 @@ public final class DFlashSidecarAdapter: Module, StatefulMTPDrafterModel {
         vocabMap: MLXArray?,
         sampler: any LogitSampler,
         drafts: Int
-    ) -> MLXArray {
+    ) -> (tokens: MLXArray, localIndices: MLXArray?) {
         let batch = logits.dim(0)
         if let selector = draftModel.candidateSelector, batch == 1 {
-            return selector.select(
+            let selected = selector.select(
                 seedToken: anchor,
                 hidden: draftHidden,
                 unaryLogits: logits,
                 vocabMap: vocabMap
             ).tokens
+            return (selected, vocabMap == nil ? selected : nil)
         }
         if let confidenceHead, batch == 1, logits.dim(-1) > 1 {
             let k = max(1, min(confidenceHead.config.candidates, logits.dim(-1) - 1))
@@ -125,19 +128,19 @@ public final class DFlashSidecarAdapter: Module, StatefulMTPDrafterModel {
             let scores = confidenceHead.scoreEdges(poolFeatures: feats)
             let pickedRel = argMax(scores, axis: -1).reshaped(1, drafts, 1)
             let chosen = takeAlong(topIDs.reshaped(1, drafts, k), pickedRel, axis: -1).reshaped(1, drafts)
-            return vocabMap.map { $0.take(chosen, axis: 0) } ?? chosen
+            return (vocabMap.map { $0.take(chosen, axis: 0) } ?? chosen, chosen)
         }
         if sampler is ArgMaxSampler {
             let local = argMax(logits, axis: -1).reshaped(batch, drafts)
-            return vocabMap.map { $0.take(local, axis: 0) } ?? local
+            return (vocabMap.map { $0.take(local, axis: 0) } ?? local, local)
         }
-        var picked: [MLXArray] = []
-        picked.reserveCapacity(drafts)
+        var pickedLocal: [MLXArray] = []
+        pickedLocal.reserveCapacity(drafts)
         for step in 0 ..< drafts {
-            let local = sampler.sample(logits: logits[0..., step, 0...]).reshaped(batch, 1)
-            picked.append(vocabMap.map { $0.take(local, axis: 0) } ?? local)
+            pickedLocal.append(sampler.sample(logits: logits[0..., step, 0...]).reshaped(batch, 1))
         }
-        return concatenated(picked, axis: 1)
+        let local = concatenated(pickedLocal, axis: 1)
+        return (vocabMap.map { $0.take(local, axis: 0) } ?? local, local)
     }
 
     private func appendContextToState(_ raw: MLXArray, state: inout MTPDrafterState) {
@@ -182,11 +185,13 @@ extension DFlashSidecarAdapter: ConfidenceMTPDrafterModel {
             preconditionFailure("DFlashSidecarAdapter requires target embeddings and logit head")
         }
         var active = state ?? makeState(parameters: nil)
-        let (tokens, logits, vocabMap) = encodeAndSelectDraft(
+        let (tokens, localIndices, logits, globalToLocal) = encodeAndSelectDraft(
             targetIO: io, input: input, state: &active, sampler: sampler
         )
         state = active
-        let confs = Self.selectedTokenConfidences(tokens: tokens, logits: logits, vocabMap: vocabMap)
+        let confs = Self.selectedTokenConfidences(
+            tokens: tokens, localIndices: localIndices, logits: logits, globalToLocal: globalToLocal
+        )
         return (tokens, confs)
     }
 
@@ -195,7 +200,7 @@ extension DFlashSidecarAdapter: ConfidenceMTPDrafterModel {
         input: MTPDraftInput,
         state: inout MTPDrafterState,
         sampler: any LogitSampler
-    ) -> (tokens: MLXArray, logits: MLXArray, vocabMap: MLXArray?) {
+    ) -> (tokens: MLXArray, localIndices: MLXArray?, logits: MLXArray, globalToLocal: MLXArray?) {
         let drafts = max(1, min(draftModel.config.blockSize, input.blockSize - 1))
         let anchor = input.lastToken.ndim == 1 ? input.lastToken.reshaped(-1, 1) : input.lastToken
         let draftHidden: MLXArray
@@ -214,7 +219,7 @@ extension DFlashSidecarAdapter: ConfidenceMTPDrafterModel {
                 anchorTokens: anchor, auxHidden: aux, targetIO: io, queryOffset: queryOffset, draftCount: drafts)
         }
         let projected = io.projectDraftLogits(draftHidden)
-        let tokens = selectTokens(
+        let selected = selectTokens(
             anchor: anchor,
             draftHidden: draftHidden,
             logits: projected.logits,
@@ -222,13 +227,15 @@ extension DFlashSidecarAdapter: ConfidenceMTPDrafterModel {
             sampler: sampler,
             drafts: drafts
         )
-        return (tokens, projected.logits, projected.shortlistToGlobal)
+        let globalToLocal = projected.shortlistToGlobal != nil ? io.shortlist?.globalToShortlistArray : nil
+        return (selected.tokens, selected.localIndices, projected.logits, globalToLocal)
     }
 
     static func selectedTokenConfidences(
         tokens: MLXArray,
+        localIndices: MLXArray? = nil,
         logits: MLXArray,
-        vocabMap: MLXArray?
+        globalToLocal: MLXArray? = nil
     ) -> [Float] {
         guard logits.size > 0, tokens.size > 0 else { return [] }
         let rows2D = logits.ndim >= 3 ? logits[0] : (logits.ndim == 2 ? logits : logits.reshaped(1, -1))
@@ -237,23 +244,25 @@ extension DFlashSidecarAdapter: ConfidenceMTPDrafterModel {
         let f32 = rows2D[0 ..< count, 0...].asType(.float32)
         let rowMax = MLX.max(f32, axis: -1, keepDims: true)
         let shifted = f32 - rowMax
-        let denom = MLX.sum(MLX.exp(shifted), axis: -1, keepDims: true)
-        let probs = MLX.exp(shifted) / denom
-        let flatTokens = tokens.flattened()[0 ..< count].asType(.int32)
+        let denom = MLX.sum(MLX.exp(shifted), axis: -1)
         let localIdx: MLXArray
-        if let vocabMap {
-            eval(flatTokens, vocabMap)
-            let globalIDs = flatTokens.asArray(Int32.self)
-            let mapIDs = vocabMap.asType(.int32).asArray(Int32.self)
-            let lookup = Dictionary(uniqueKeysWithValues: mapIDs.enumerated().map { ($0.element, Int32($0.offset)) })
-            localIdx = MLXArray(globalIDs.map { lookup[$0] ?? -1 })
+        if let localIndices {
+            localIdx = localIndices.flattened()[0 ..< count].asType(.int32)
+        } else if let globalToLocal {
+            let flatTokens = tokens.flattened()[0 ..< count].asType(.int32)
+            let fullVocab = Int32(globalToLocal.dim(0))
+            let inRange = (flatTokens .>= Int32(0)) .&& (flatTokens .< fullVocab)
+            let safeGlobal = MLX.where(inRange, flatTokens, MLXArray(Int32(0)))
+            let mapped = globalToLocal.take(safeGlobal, axis: 0).asType(.int32)
+            localIdx = MLX.where(inRange, mapped, MLXArray(Int32(-1)))
         } else {
-            localIdx = flatTokens
+            localIdx = tokens.flattened()[0 ..< count].asType(.int32)
         }
         let vocab = rows2D.dim(1)
         let valid = (localIdx .>= Int32(0)) .&& (localIdx .< Int32(vocab))
         let safeIdx = MLX.where(valid, localIdx, MLXArray(Int32(0))).reshaped(count, 1)
-        let gathered = takeAlong(probs, safeIdx, axis: -1).reshaped(count)
+        let pickedShift = takeAlong(shifted, safeIdx, axis: -1).reshaped(count)
+        let gathered = MLX.exp(pickedShift) / denom
         let masked = MLX.where(valid, gathered, MLXArray(Float(0.0)))
         eval(masked)
         return masked.asArray(Float.self).map { $0.isFinite ? min(max($0, 0.0), 1.0) : 0.0 }
