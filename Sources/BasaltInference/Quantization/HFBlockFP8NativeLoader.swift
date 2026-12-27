@@ -143,11 +143,16 @@ extension HFBlockFP8NativeLoader {
         lookup: ((String) throws -> MLXArray?)?
     ) throws -> MLXArray? {
         let invKey = stem + ".weight_scale_inv"
-        if let scale = weights[invKey] { return scale }
-        if let scale = try lookup?(invKey) { return scale }
         let scaleKey = stem + ".weight_scale"
-        if let scale = weights[scaleKey] { return scale }
-        return try lookup?(scaleKey)
+        let invScale = try weights[invKey] ?? lookup?(invKey)
+        let plainScale = try weights[scaleKey] ?? lookup?(scaleKey)
+        if invScale != nil && plainScale != nil {
+            throw BasaltError.modelConfigurationInvalid(
+                path: invKey,
+                reason: "conflicting FP8 scale aliases '.weight_scale_inv' and '.weight_scale' for '\(stem)'"
+            )
+        }
+        return invScale ?? plainScale
     }
 
     private static func hasProcessorConfig(in directory: URL) -> Bool {
@@ -178,34 +183,6 @@ extension HFBlockFP8NativeLoader {
         throw failure ?? BasaltError.inferenceError("HF block FP8 loader: unsupported model_type '\(modelType)'")
     }
 
-    private static func loadAndApplyWeights(
-        from directory: URL,
-        model: any LanguageModel,
-        config: HFStandaloneFP8Config,
-        dtype: DType
-    ) throws {
-        let shards = try ExpertStreamingLoader.shardURLs(in: directory)
-        guard !shards.isEmpty else {
-            throw BasaltError.modelConfigurationInvalid(path: directory.path, reason: "no safetensors shards found")
-        }
-        var companions = ShardCompanions(shards: shards)
-        var weights: [String: MLXArray] = [:]
-        var metadata: [String: String] = [:]
-        for shard in shards {
-            let (arrays, meta) = try loadArraysAndMetadata(url: shard)
-            if metadata.isEmpty { metadata = meta }
-            let scoped = try scopeCompanions(for: arrays, shard: shard, config: config, companions: &companions)
-            let dequantized = try dequantizeWeights(scoped, config: config, dtype: dtype)
-            weights.merge(dequantized) { _, new in new }
-            Memory.clearCache()
-        }
-        let sanitized = Qwen35MoEUnfusedLoader.sanitizeForModel(model, weights: weights, metadata: metadata)
-        try model.update(parameters: ModuleParameters.unflattened(sanitized), verify: [.all])
-        try model.prepare()
-        eval(model)
-        Memory.clearCache()
-    }
-
     private static func scopeCompanions(
         for arrays: [String: MLXArray],
         shard: URL,
@@ -218,12 +195,242 @@ extension HFBlockFP8NativeLoader {
             guard !config.isIgnored(stem) else { continue }
             let invKey = stem + ".weight_scale_inv"
             let scaleKey = stem + ".weight_scale"
-            if arrays[invKey] == nil && arrays[scaleKey] == nil {
-                needed.append(invKey)
-                needed.append(scaleKey)
-            }
+            if arrays[invKey] == nil { needed.append(invKey) }
+            if arrays[scaleKey] == nil { needed.append(scaleKey) }
         }
         guard !needed.isEmpty else { return arrays }
         return try companions.scope(needed, over: arrays, shard: shard)
+    }
+}
+
+private struct PendingBlockFP8 {
+    let weight: MLXArray
+    let scale: MLXArray
+    let layout: BlockFP8Layout
+}
+
+private struct ShardPartitionContext {
+    let config: HFStandaloneFP8Config
+    let dtype: DType
+    let model: any LanguageModel
+    let leafModules: [String: Module]
+}
+
+extension HFBlockFP8NativeLoader {
+    private static let rawWeightLinearSuffixes = [
+        ".altup.prediction_coefs",
+        ".altup.correction_coefs",
+    ]
+
+    package static func usesRawLinearWeight(path: String, model: any LanguageModel) -> Bool {
+        if rawWeightLinearSuffixes.contains(where: { path.hasSuffix($0) }) {
+            return true
+        }
+        let typeName = String(describing: type(of: model))
+        let isLMHead = path == "lm_head" || path.hasSuffix(".lm_head")
+        if isLMHead, (typeName.contains("Qwen35") || typeName.contains("HYV3")) {
+            return true
+        }
+        if typeName.contains("HYV3"), path.hasSuffix(".router.gate") {
+            return true
+        }
+        return false
+    }
+
+    private static func filterAllowedKeys(
+        _ rawArrays: [String: MLXArray],
+        manifest: SafetensorsIndexManifest,
+        shard: URL
+    ) throws(BasaltError) -> [String: MLXArray] {
+        guard let allowed = manifest.allowedKeys(forShard: shard.lastPathComponent) else {
+            return rawArrays
+        }
+        for key in allowed.sorted() where rawArrays[key] == nil {
+            throw .modelConfigurationInvalid(
+                path: shard.path,
+                reason: "indexed tensor '\(key)' missing from shard '\(shard.lastPathComponent)'"
+            )
+        }
+        return rawArrays.filter { allowed.contains($0.key) }
+    }
+
+    private static func loadAndApplyWeights(
+        from directory: URL,
+        model: any LanguageModel,
+        config: HFStandaloneFP8Config,
+        dtype: DType
+    ) throws {
+        let manifest = try SafetensorsIndexResolver.resolve(in: directory)
+        var companions = ShardCompanions(shards: manifest.shardURLs, allowedKeysByShard: manifest.allowedKeysByShard)
+        try companions.validateNoDuplicateKeys(path: directory.path)
+        let leafModules = Dictionary(model.leafModules().flattened(), uniquingKeysWith: { first, _ in first })
+        let ctx = ShardPartitionContext(config: config, dtype: dtype, model: model, leafModules: leafModules)
+        var weights: [String: MLXArray] = [:]
+        var pendingFP8: [String: PendingBlockFP8] = [:]
+        var metadata: [String: String] = [:]
+        for shard in manifest.shardURLs {
+            let (rawArrays, meta) = try loadArraysAndMetadata(url: shard)
+            if metadata.isEmpty { metadata = meta }
+            let arrays = try filterAllowedKeys(rawArrays, manifest: manifest, shard: shard)
+            let scoped = try scopeCompanions(for: arrays, shard: shard, config: config, companions: &companions)
+            try partitionShardWeights(
+                arrays: arrays,
+                scoped: scoped,
+                context: ctx,
+                weights: &weights,
+                pendingFP8: &pendingFP8
+            )
+            Memory.clearCache()
+        }
+        var sanitized = Qwen35MoEUnfusedLoader.sanitizeForModel(model, weights: weights, metadata: metadata)
+        try installBlockFP8Modules(pendingFP8, leafModules: leafModules, in: model, sanitized: &sanitized)
+        try model.update(parameters: ModuleParameters.unflattened(sanitized), verify: [.all])
+        try model.prepare()
+        eval(model)
+        warmUpBlockFP8Kernels(in: model, dtype: dtype)
+        Memory.clearCache()
+    }
+}
+
+extension HFBlockFP8NativeLoader {
+    private static func warmUpBlockFP8Kernels(in model: any LanguageModel, dtype: DType) {
+        guard Device.defaultDevice() == .gpu else { return }
+        guard let sample = model.leafModules().flattened().lazy.compactMap({ $0.1 as? BlockFP8Linear }).first else {
+            return
+        }
+        let inputs = BlockFP8DispatchInputs(
+            weight: sample.weight,
+            scales: sample.weightScaleInv,
+            bias: sample.bias,
+            layout: sample.layout
+        )
+        let probe = MLXArray.zeros([1, sample.layout.cols], dtype: dtype)
+        if let g = BlockFP8MetalKernel.gemv(probe, inputs: inputs),
+           let d = BlockFP8MetalKernel.dequantize(inputs, outputDType: dtype) {
+            eval(g, d)
+        }
+    }
+
+    private static func insertDenseWeight(_ tensor: MLXArray, key: String, into weights: inout [String: MLXArray]) throws {
+        guard weights[key] == nil else {
+            throw BasaltError.modelConfigurationInvalid(
+                path: key,
+                reason: "duplicate output weight collision for '\(key)' across shards"
+            )
+        }
+        weights[key] = tensor
+    }
+
+    private static func partitionShardWeights(
+        arrays: [String: MLXArray],
+        scoped: [String: MLXArray],
+        context: ShardPartitionContext,
+        weights: inout [String: MLXArray],
+        pendingFP8: inout [String: PendingBlockFP8]
+    ) throws {
+        for key in arrays.keys.sorted() {
+            if isCompanionKey(key) { continue }
+            guard let tensor = arrays[key] else { continue }
+            guard key.hasSuffix(".weight"), tensor.dtype == .uint8 else {
+                try insertDenseWeight(tensor, key: key, into: &weights)
+                continue
+            }
+            let stem = String(key.dropLast(".weight".count))
+            guard !context.config.isIgnored(stem) else {
+                try insertDenseWeight(tensor, key: key, into: &weights)
+                continue
+            }
+            guard let scale = try resolveScale(stem: stem, in: scoped, lookup: nil) else {
+                throw BasaltError.modelConfigurationInvalid(
+                    path: key,
+                    reason: "missing FP8 scale companion (.weight_scale_inv or .weight_scale)"
+                )
+            }
+            if let match = try resolveEligibleBlockFP8(stem: stem, weight: tensor, scale: scale, context: context) {
+                guard pendingFP8[match.path] == nil else {
+                    throw BasaltError.modelConfigurationInvalid(path: match.path, reason: "duplicate FP8 weight for '\(match.path)'")
+                }
+                eval(match.entry.weight, match.entry.scale)
+                pendingFP8[match.path] = match.entry
+                continue
+            }
+            let deq = try HFExternalQuantImporter.dequantizeStandaloneFP8E4M3(
+                tensor,
+                scaleInv: scale,
+                blockSize: context.config.weightBlockSize,
+                dtype: context.dtype
+            )
+            eval(deq)
+            try insertDenseWeight(deq, key: key, into: &weights)
+        }
+    }
+
+    private static func resolveEligibleBlockFP8(
+        stem: String,
+        weight: MLXArray,
+        scale: MLXArray,
+        context: ShardPartitionContext
+    ) throws(BasaltError) -> (path: String, entry: PendingBlockFP8)? {
+        guard weight.ndim == 2, weight.dim(0) > 0, weight.dim(1) > 0, scale.dtype.isFloatingPoint else {
+            return nil
+        }
+        guard let resolvedPath = LayerPathCandidates.candidates(for: stem).first(where: { context.leafModules[$0] != nil }),
+              !context.config.isIgnored(resolvedPath),
+              !usesRawLinearWeight(path: resolvedPath, model: context.model),
+              let linear = context.leafModules[resolvedPath] as? Linear,
+              type(of: linear) == Linear.self,
+              linear.shape == (weight.dim(0), weight.dim(1)) else {
+            return nil
+        }
+        let floatScale = scale.dtype == .float64 ? scale.asType(.float32) : scale
+        let blockM = context.config.weightBlockSize?.rows ?? 0
+        let blockN = context.config.weightBlockSize?.cols ?? 0
+        let layout = try BlockFP8Layout.resolve(
+            weightShape: weight.shape,
+            scaleShape: floatScale.shape,
+            blockM: blockM,
+            blockN: blockN,
+            path: stem + ".weight_scale_inv"
+        )
+        let entry = PendingBlockFP8(
+            weight: contiguous(weight),
+            scale: floatScale.ndim == 0 ? floatScale : contiguous(floatScale),
+            layout: layout
+        )
+        return (resolvedPath, entry)
+    }
+
+    private static func installBlockFP8Modules(
+        _ pendingFP8: [String: PendingBlockFP8],
+        leafModules: [String: Module],
+        in model: any LanguageModel,
+        sanitized: inout [String: MLXArray]
+    ) throws {
+        guard !pendingFP8.isEmpty else { return }
+        var updates: [(String, Module)] = []
+        updates.reserveCapacity(pendingFP8.count)
+        for path in pendingFP8.keys.sorted() {
+            let weightKey = "\(path).weight"
+            let scaleKey = "\(path).weight_scale_inv"
+            guard sanitized[weightKey] == nil && sanitized[scaleKey] == nil else {
+                throw BasaltError.modelConfigurationInvalid(
+                    path: weightKey,
+                    reason: "conflicting dense and FP8 weights for '\(path)'"
+                )
+            }
+            guard let entry = pendingFP8[path],
+                  let existing = leafModules[path] as? Linear else { continue }
+            let layer = try BlockFP8Linear(
+                weight: entry.weight,
+                weightScaleInv: entry.scale,
+                bias: existing.bias,
+                blockM: entry.layout.blockM,
+                blockN: entry.layout.blockN
+            )
+            updates.append((path, layer))
+            sanitized[weightKey] = entry.weight
+            sanitized[scaleKey] = entry.scale
+        }
+        try FlintModel.applyLeafModuleUpdatesChecked(updates, in: model)
     }
 }
