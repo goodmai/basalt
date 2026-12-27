@@ -28,6 +28,7 @@ struct GenerationRelay: Sendable {
         var stepJEPATrace: StepJEPARolloutTrace? = nil
         var prefillSeconds: TimeInterval = 0
         var isBlockEmitting = false
+        var dflashRecorder: ConfidenceMTPRecorder?
     }
 
     let setup: Setup
@@ -125,7 +126,7 @@ struct GenerationRelay: Sendable {
             prefillSeconds: setup.prefillSeconds,
             isBlockEmitting: setup.isBlockEmitting
         )
-        return GenerationResponse(
+        var response = GenerationResponse(
             generatedText: "",
             reasoningText: nil,
             promptTokens: lastInfo.map { setup.reusedTokens + $0.promptTokenCount } ?? setup.promptTokens,
@@ -148,6 +149,8 @@ struct GenerationRelay: Sendable {
             draftSource: setup.draftSource, modelModified: modelModified,
             confidence: confidence
         ).withStepJEPATrace(setup.stepJEPATrace)
+        if lastInfo != nil { response.dflashVerification = setup.dflashRecorder?.snapshot().verification }
+        return response
     }
 
     func attachInitial(into continuation: AsyncStream<StreamChunk>.Continuation, now: ContinuousClock.Instant) -> ContinuousClock.Instant? {

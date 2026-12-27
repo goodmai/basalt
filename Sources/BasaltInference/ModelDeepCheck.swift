@@ -93,12 +93,16 @@ package struct ModelDeepCheck: Codable, Sendable {
         } catch {
             return ["config.json: \(MLXInferenceEngine.briefly(error))"]
         }
+        let json = (try? JSONSerialization.jsonObject(with: configuration)) as? [String: Any] ?? [:]
+        let mxDType = HFBlockFP8NativeLoader.isExportedMXFP8(json) && HFBlockFP8NativeLoader.hasMXFP8Storage(Array(tensors.keys))
+            ? HFBlockFP8NativeLoader.resolveTargetDType(from: json) : nil
         var candidates: [[String]] = []
         for registry in [VLMTypeRegistry.shared, LLMTypeRegistry.shared] {
             guard await registry.contains(base.modelType) else { continue }
             do {
                 let model = try await registry.createModel(configuration: configuration, modelType: base.modelType)
-                let problems = parameterProblems(model, tensors: tensors, metadata: metadata, quantization: base.perLayerQuantization)
+                let problems = parameterProblems(
+                    model, tensors: tensors, metadata: metadata, quantization: base.perLayerQuantization, mxDType: mxDType)
                 if problems.isEmpty { return [] }
                 candidates.append(problems)
             } catch {
@@ -110,12 +114,21 @@ package struct ModelDeepCheck: Codable, Sendable {
 
     static func parameterProblems(
         _ model: LanguageModel, tensors: [String: ModelInspector.Tensor], metadata: [String: String],
-        quantization: BaseConfiguration.PerLayerQuantization?
+        quantization: BaseConfiguration.PerLayerQuantization?, mxDType: DType? = nil
     ) -> [String] {
         let zeros = tensors.mapValues { MLXArray.zeros($0.shape, dtype: dtype($0.dtype)) }
-        let weights = Qwen35MoEUnfusedLoader.sanitizeForModel(model, weights: zeros, metadata: metadata)
-        if let quantization {
-            quantizeLikeLoader(model, weights: weights, quantization: quantization)
+        let weights: [String: MLXArray]
+        if let mxDType {
+            do {
+                weights = try HFBlockFP8NativeLoader.prepareMXFP8Weights(zeros, metadata: metadata, model: model, dtype: mxDType)
+            } catch {
+                return [MLXInferenceEngine.briefly(error)]
+            }
+        } else {
+            weights = Qwen35MoEUnfusedLoader.sanitizeForModel(model, weights: zeros, metadata: metadata)
+            if let quantization {
+                quantizeLikeLoader(model, weights: weights, quantization: quantization)
+            }
         }
         let expected = Dictionary(model.parameters().flattened().map { ($0.0, $0.1.shape) }) { first, _ in first }
         do {

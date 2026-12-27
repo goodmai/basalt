@@ -25,6 +25,7 @@ public struct ServerTelemetrySnapshot: Codable, Sendable, Equatable {
     public var cascadeDeferrals: Int?
     public var draftTokens: Int?
     public var acceptedDraftTokens: Int?
+    public var dflashVerification: [DFlashVerificationBin]?
     public var health: HealthTelemetry?
     public var activeDeltas: [OverlayInfo]?
     public var windows: [TelemetryWindow]?

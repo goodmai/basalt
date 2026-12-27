@@ -443,6 +443,7 @@ public struct GenerationResponse: Codable, Sendable {
     package var reasoningTurn: ReasoningTurnRecord?
     package var benchmarkAdmission: BenchmarkAdmission?
     package var benchmarkProbe: BenchmarkProbe?
+    package var dflashVerification: DFlashVerificationHistogram?
 
     public init(
         generatedText: String,

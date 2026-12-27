@@ -55,6 +55,10 @@ public struct TFQ6ShardHeader: Sendable, Equatable {
     }
 
     public static func parse(from raw: UnsafeRawBufferPointer) throws(TFQ6FormatError) -> TFQ6ShardHeader {
+        try parse(prefix: raw, fileSize: UInt64(raw.count))
+    }
+
+    static func parse(prefix raw: UnsafeRawBufferPointer, fileSize: UInt64) throws(TFQ6FormatError) -> TFQ6ShardHeader {
         guard raw.count >= TFQ6Constants.headerBytes else {
             throw .truncated(expected: TFQ6Constants.headerBytes, actual: raw.count)
         }
@@ -68,7 +72,7 @@ public struct TFQ6ShardHeader: Sendable, Equatable {
             ),
             counts: Counts(scaleHalfs: readLE64(raw, 48), weightWords: readLE64(raw, 56))
         )
-        try header.validate(fileSize: UInt64(raw.count))
+        try header.validate(fileSize: fileSize)
         return header
     }
 

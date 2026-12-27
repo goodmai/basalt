@@ -434,6 +434,7 @@ extension ConfidenceMTPSpeculativeIterator {
         guard actualDraft > 0 else {
             _ = mainCacheStorage.rollback(round)
             if let stepToken = passthroughStepArray(emitDrafterState: true) {
+                pathRecorder?.recordVerification(requested: numDraft, verified: 0, accepted: 0)
                 pendingTokens.append(stepToken.item(Int.self))
                 commitRoundState(
                     draftTokens: MLXArray.zeros([1, 0], dtype: .int32),
@@ -457,6 +458,7 @@ extension ConfidenceMTPSpeculativeIterator {
             verifyHidden: verifyResult.state?[mtpLastHiddenStatesKey] ?? lastHidden
         )
         _ = mainCacheStorage.commit(round, retaining: accepted + 1)
+        pathRecorder?.recordVerification(requested: numDraft, verified: actualDraft, accepted: accepted)
         recordRoundMetrics(numDraft: actualDraft, accepted: accepted, finalToken: finalToken)
     }
 

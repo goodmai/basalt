@@ -65,6 +65,32 @@ struct ModelInspectorTests {
         #expect(report.errors.isEmpty)
     }
 
+    @Test("TFQ6 inspection counts packed shards with residuals and rejects truncated or malformed headers")
+    func packedTFQShards() async throws {
+        let dir = try modelDir()
+        defer { cleanup(dir) }
+        let residual = try writeShard(dir.appendingPathComponent("model.safetensors"), [T(name: "w", dtype: "F16", shape: [2, 2])])
+        let tensor = TFQ6ShardTensorInput(
+            name: "e000.gate", geometry: .init(rows: 128, cols: 128),
+            encoding: (rateX2: 2, a8Hadamard: false, snrDB: 10),
+            payload: .init(scales: [0x3C00], words: [UInt32](repeating: 0, count: 512)))
+        let expert = dir.appending(component: "moe_L01.tffp6")
+        var data = try TFQ6ParsedShard.encodeShard(tensors: [tensor])
+        try data.write(to: expert)
+        let report = await ModelInspector().inspect(modelIdOrPath: dir.path)
+        #expect(report.intact)
+        #expect(report.shardFiles.map(\.name) == ["model.safetensors", "moe_L01.tffp6"])
+        let total = try Data(contentsOf: residual).count + data.count
+        #expect(report.totalSizeBytes == Int64(total))
+        try data.prefix(TFQ6Constants.headerBytes).write(to: expert)
+        let truncated = await ModelInspector().inspect(modelIdOrPath: dir.path)
+        #expect(truncated.shardFiles.first { $0.name == "moe_L01.tffp6" }?.valid == false)
+        data[0] ^= 1
+        try data.write(to: expert)
+        let corrupted = await ModelInspector().inspect(modelIdOrPath: dir.path)
+        #expect(!corrupted.intact)
+    }
+
     @Test("Complete shards without a parseable config.json are not intact (serve could not load them)")
     func missingConfig() async throws {
         let dir = try modelDir(withConfig: false)

@@ -92,12 +92,12 @@ public enum ModelFilterParsers {
     }
 
     public static func parseISO8601(_ raw: String) -> Date? {
-        let withFrac = ISO8601DateFormatter()
-        withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = withFrac.date(from: raw) { return date }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: raw)
+        guard let separator = raw.firstIndex(of: "T"),
+              parseCalendarDay(String(raw[..<separator]), isUpperBound: false) != nil,
+              raw[separator...].wholeMatch(of: /T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]+)?(?:Z|[+-][0-9]{2}(?::?[0-5][0-9])?)/) != nil else {
+            return nil
+        }
+        return try? Date.ISO8601FormatStyle().parse(raw)
     }
 }
 
@@ -138,10 +138,11 @@ extension ModelFilterParsers {
     private static func parseByteSizeScalar(_ raw: String) throws(ModelFilterValidationError) -> Int64 {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let (numberPart, unitPart) = splitNumberAndUnit(trimmed)
-        guard let value = Double(numberPart), value.isFinite, value >= 0 else {
+        guard numberPart != ".", let value = Decimal(string: numberPart, locale: Locale(identifier: "en_US_POSIX")),
+              value >= 0, value <= Decimal(Int64.max) else {
             throw .invalidSize(raw: raw)
         }
-        let multiplier: Double
+        let multiplier: Decimal
         switch unitPart.uppercased() {
         case "", "B": multiplier = 1.0
         case "K", "KB": multiplier = 1_000.0
@@ -154,11 +155,9 @@ extension ModelFilterParsers {
         case "TI", "TIB": multiplier = 1_099_511_627_776.0
         default: throw .invalidSize(raw: raw)
         }
-        let scaled = (value * multiplier).rounded()
-        guard scaled.isFinite, scaled >= 0, let exact = Int64(exactly: scaled) else {
-            throw .invalidSize(raw: raw)
-        }
-        return exact
+        let scaled = ExactConversionMath.roundDecimal(value * multiplier, scale: 0, mode: .plain)
+        guard scaled <= Decimal(Int64.max) else { throw .invalidSize(raw: raw) }
+        return NSDecimalNumber(decimal: scaled).int64Value
     }
 
     private static func splitNumberAndUnit(_ raw: String) -> (String, String) {
@@ -166,7 +165,7 @@ extension ModelFilterParsers {
         var seenDot = false
         while idx < raw.endIndex {
             let ch = raw[idx]
-            if ch.isNumber {
+            if ch.isASCII && ch.isNumber {
                 idx = raw.index(after: idx)
             } else if ch == ".", !seenDot {
                 seenDot = true
@@ -216,9 +215,8 @@ extension ModelFilterParsers {
     }
 
     private static func parseCalendarDay(_ trimmed: String, isUpperBound: Bool) -> Date? {
-        let parts = trimmed.split(separator: "-", omittingEmptySubsequences: false)
-        guard parts.count == 3, parts[0].count == 4, parts[1].count == 2, parts[2].count == 2,
-              let year = Int(parts[0]), let month = Int(parts[1]), let day = Int(parts[2]) else {
+        guard let parts = trimmed.wholeMatch(of: /([0-9]{4})-([0-9]{2})-([0-9]{2})/),
+              let year = Int(parts.1), let month = Int(parts.2), let day = Int(parts.3) else {
             return nil
         }
         var calendar = Calendar(identifier: .gregorian)
@@ -228,13 +226,11 @@ extension ModelFilterParsers {
         comps.year = year
         comps.month = month
         comps.day = day
-        comps.hour = isUpperBound ? 23 : 0
-        comps.minute = isUpperBound ? 59 : 0
-        comps.second = isUpperBound ? 59 : 0
-        comps.nanosecond = isUpperBound ? 999_000_000 : 0
         guard let date = calendar.date(from: comps) else { return nil }
         let verified = calendar.dateComponents([.year, .month, .day], from: date)
         guard verified.year == year, verified.month == month, verified.day == day else { return nil }
-        return date
+        guard isUpperBound else { return date }
+        guard let nextDay = calendar.date(byAdding: .day, value: 1, to: date) else { return nil }
+        return Date(timeIntervalSinceReferenceDate: nextDay.timeIntervalSinceReferenceDate.nextDown)
     }
 }

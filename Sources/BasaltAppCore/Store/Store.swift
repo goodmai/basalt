@@ -43,10 +43,16 @@ public final class Store<State: Sendable, Action: Sendable, Effect: Sendable> {
         issued += 1
         let token = issued
         let task = Task { [weak self] in
-            await operation { [weak self] action in await self?.send(action) }
+            guard !Task.isCancelled else { return }
+            await operation { [weak self] action in await self?.receive(action, id: id, token: token) }
             self?.finish(id, token)
         }
         tasks[id] = (token, task)
+    }
+
+    private func receive(_ action: Action, id: String, token: Int) {
+        guard tasks[id]?.token == token else { return }
+        send(action)
     }
 
     private func finish(_ id: String, _ token: Int) {

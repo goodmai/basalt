@@ -199,6 +199,32 @@ struct ModelFitAnalyzerTests {
 }
 
 extension ModelFitAnalyzerTests {
+    @Test("TFQ6 stays fully resident with charged experts, residuals and KV at exact capacity")
+    func tfqResidentOnly() throws {
+        let root = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let residual = root.appending(component: "model.safetensors")
+        try Self.writeMinimalSafetensors(at: residual, entries: [:], payloadBytes: 240)
+        let bytes = Int64(try Data(contentsOf: residual).count)
+        let dense = root.appending(component: "tfq6-00001.tffp6")
+        let experts = root.appending(component: "moe_L01.tffp6")
+        try Data(count: 512).write(to: dense)
+        try Data(count: 2048).write(to: experts)
+        let exact = ByteCount(bytes + 512 + 2048 + 128)
+        let fits = ModelFitAnalyzer.classifyDirectory(root, workingSetBudget: exact, kvBytes: ByteCount(128))
+        #expect(fits.fitLevel == .marginal && fits.streaming == nil)
+        let short = ModelFitAnalyzer.classifyDirectory(root, workingSetBudget: exact, kvBytes: ByteCount(129))
+        #expect(short.fitLevel == .tooTight && short.streaming == nil)
+        let selected = ModelFitAnalyzer.autoExpertStreaming(
+            directory: root, workingSetBudget: exact, explicit: ExpertStreaming())
+        #expect(selected == nil)
+        let overflow = ModelFitAnalyzer.classifyDirectory(root, workingSetBudget: ByteCount(.max), kvBytes: ByteCount(.max))
+        #expect(overflow.fitLevel == .tooTight)
+        try Data().write(to: experts)
+        #expect(ModelFitAnalyzer.classifyDirectory(root, workingSetBudget: exact).fitLevel == .tooTight)
+    }
+
     private static func writeMinimalSafetensors(at url: URL, entries: [String: Any], payloadBytes: Int) throws {
         let headerData = try JSONSerialization.data(withJSONObject: entries, options: [.sortedKeys])
         var length = UInt64(headerData.count).littleEndian

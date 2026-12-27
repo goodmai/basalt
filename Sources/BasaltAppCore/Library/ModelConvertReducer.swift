@@ -437,6 +437,7 @@ extension LibraryReducer {
             if let kl1 = prog.valKLCurrent { state.conversions[id]?.valKLCurrent = kl1 }
             return []
         case .conversionCompleted(let id, _):
+            state.invalidateFit(id)
             state.conversions[id] = nil
             return [.list, .fit(id)]
         case .conversionFailed(let id, let msg):

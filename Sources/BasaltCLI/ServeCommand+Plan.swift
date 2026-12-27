@@ -7,11 +7,12 @@ extension ServeCommand {
     static func weightBytes(_ path: String) -> Int64 {
         let root = URL(fileURLWithPath: path).resolvingSymlinksInPath()
         let files = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
-        return files.filter { ["safetensors", "aimodel", "mlirb"].contains($0.pathExtension) }.reduce(Int64(0)) { total, file in
+        let bytes = files.lazy.filter { ModelInspector.isResidentWeightExtension($0.pathExtension) }.reduce(Int128(0)) { total, file in
             let resolved = file.resolvingSymlinksInPath()
             let size = (try? resolved.resourceValues(forKeys: [.fileSizeKey, .totalFileAllocatedSizeKey]))
-            return total + Int64(size?.fileSize ?? size?.totalFileAllocatedSize ?? 0)
+            return total + Int128(size?.fileSize ?? size?.totalFileAllocatedSize ?? 0)
         }
+        return Int64(clamping: bytes)
     }
 
     func sidecarWorkloads(embeddings: (any EmbeddingEngine)?, decisions: (any DecisionEngine)?) async throws -> [Workload] {

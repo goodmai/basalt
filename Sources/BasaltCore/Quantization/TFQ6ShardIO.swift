@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct TFQ6ShardTensorInput: Sendable {
@@ -179,5 +180,25 @@ public struct TFQ6ParsedShard: Sendable {
         var out = [UInt32](); out.reserveCapacity(count)
         for i in 0 ..< count { out.append(readLE32(raw, offset + i * 4)) }
         return out
+    }
+}
+
+extension TFQ6ParsedShard {
+    package static func read(from file: URL, under directory: URL) throws -> Self {
+        guard HubPathContainment.isContainedOrHubBlob(file, under: directory),
+              let path = HubPathContainment.canonicalPath(file.path) else {
+            throw BasaltError.modelConfigurationInvalid(path: file.path, reason: "TFQ6 shard escapes the model directory")
+        }
+        let descriptor = try PosixIO.openRegularReadOnly(path: path)
+        let size = try descriptor.stat().st_size
+        guard let count = Int(exactly: size), count >= TFQ6Constants.headerBytes else {
+            throw BasaltError.weightsCorrupted(path: file.path, reason: "TFQ6 shard has a truncated header")
+        }
+        let mapping = Darwin.mmap(nil, count, PROT_READ, MAP_PRIVATE, descriptor.rawValue, 0)
+        guard let mapping, mapping != MAP_FAILED else {
+            throw BasaltError.weightsCorrupted(path: file.path, reason: "TFQ6 shard mapping failed")
+        }
+        let data = Data(bytesNoCopy: mapping, count: count, deallocator: .unmap)
+        return try parse(data: data, verifyChecksums: true)
     }
 }

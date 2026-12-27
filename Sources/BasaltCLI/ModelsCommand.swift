@@ -104,12 +104,20 @@ struct DownloadSubcommand: AsyncParsableCommand {
 
     @OptionGroup var filter: ModelFilterOptions
 
+    @Flag(name: .long, help: "Download the first match without a prompt (same as --first)")
+    var yes = false
+
+    mutating func validate() throws {
+        if yes { filter.first = true }
+        try filter.validate()
+    }
+
     mutating func run() async throws {
         let mirrorConfig = try HubMirrorConfig.resolved(hfOverride: hubMirror)
         let hub = HuggingFaceHub(endpoint: mirrorConfig.effectiveHFEndpoint, requireVerified: requireVerified)
 
         let repoId: String
-        if let explicit = modelId {
+        if let explicit = filter.explicitID(modelId) {
             repoId = explicit
         } else {
             guard let selected = try await interactivePicker(hub: hub) else {
@@ -170,10 +178,13 @@ struct DownloadSubcommand: AsyncParsableCommand {
         )
         let ramBudget = await ModelFilterPicker.currentRAMBudgetBytes(whenNeeded: query.fitsRAM)
         let models = try await hub.listModels(filter: query, defaultAuthor: defaultAuthor, ramBudgetBytes: ramBudget)
+        return try selectDownload(from: models)
+    }
+
+    func selectDownload(from models: [HFModelInfo]) throws -> String? {
         switch ModelFilterPicker.planSelection(ids: models.map(\.id), filter: filter, autoSelectSingle: false) {
         case .empty:
-            print("No models found.")
-            return nil
+            throw ValidationError("No Hugging Face models match the requested filters.")
         case .selected(let picked):
             print("Auto-selected \(bold(picked)).")
             return picked

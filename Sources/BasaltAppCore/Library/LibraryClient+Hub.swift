@@ -10,6 +10,7 @@ extension LibraryClient {
         endpoint: EngineEndpoint,
         session: URLSession
     ) async throws -> [HubModelSuggestion] {
+        try await Task.sleep(for: .milliseconds(220))
         var components = URLComponents(url: endpoint.base.appending(path: "v1/models/hub"), resolvingAgainstBaseURL: false)
         components?.queryItems = [
             URLQueryItem(name: "q", value: query),

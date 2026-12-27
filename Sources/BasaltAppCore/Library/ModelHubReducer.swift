@@ -91,11 +91,11 @@ extension LibraryReducer {
         switch action {
         case .searchQueryChanged(let raw):
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            state.searchQuery = raw
-            guard trimmed.count >= 2, !isRepoID(trimmed) else {
+            if trimmed != state.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) {
                 state.hubSuggestions = []
-                return [.cancelHubSearch]
             }
+            state.searchQuery = raw
+            guard trimmed.count >= 2, !isRepoID(trimmed) else { return [.cancelHubSearch] }
             return [.searchHub(trimmed)]
         case .hubSuggestionsLoaded(let query, let items):
             guard state.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == query else { return [] }

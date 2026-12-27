@@ -114,7 +114,7 @@ struct PullSubcommand: AsyncParsableCommand {
             msOverride: registry == .modelScope ? mirror : nil
         )
         let resolvedRepo: String
-        if let explicit = repo {
+        if let explicit = filter.explicitID(repo) {
             resolvedRepo = explicit
         } else {
             guard let picked = try await pickRepository(registry: registry, config: config) else {

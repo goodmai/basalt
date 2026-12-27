@@ -37,7 +37,7 @@ extension UniversalSourceReader {
     ) throws -> WeightConverter.Summary {
         try QTIPNativeLoader.validateOutput(source: source, output: output)
         let tfqShards = TFQ6NativeLoader.shardURLs(in: source)
-        let residuals = shardNames(in: source)
+        let residuals = try TFQ6NativeLoader.validatedResiduals(in: source)
         guard !tfqShards.isEmpty || !residuals.isEmpty else {
             throw BasaltError.modelNotFound(identifier: source.path)
         }
@@ -54,13 +54,13 @@ extension UniversalSourceReader {
         ctx.summary.bytesBefore = Int(directoryWeightBytes(source))
         for url in tfqShards {
             try Task.checkCancellation()
-            try exportOneTFQ6Shard(url: url, ctx: &ctx)
+            try exportOneTFQ6Shard(url: url, directory: source, ctx: &ctx)
             Memory.clearCache()
         }
-        var companions = ShardCompanions(shards: residuals.map { source.appending(component: $0) })
+        var companions = ShardCompanions(shards: residuals)
         for residual in residuals {
             try Task.checkCancellation()
-            try exportTFQ6ResidualShard(url: source.appending(component: residual), companions: &companions, ctx: &ctx)
+            try exportTFQ6ResidualShard(url: residual, companions: &companions, ctx: &ctx)
             companions.clearCache()
             Memory.clearCache()
         }
@@ -70,9 +70,8 @@ extension UniversalSourceReader {
         return ctx.summary
     }
 
-    private static func exportOneTFQ6Shard(url: URL, ctx: inout TFQ6ExportContext) throws {
-        let data = try Data(contentsOf: url, options: .mappedIfSafe)
-        let parsed = try TFQ6ParsedShard.parse(data: data, verifyChecksums: true)
+    private static func exportOneTFQ6Shard(url: URL, directory: URL, ctx: inout TFQ6ExportContext) throws {
+        let parsed = try TFQ6ParsedShard.read(from: url, under: directory)
         let shardName = url.lastPathComponent
         if shardName.hasPrefix("moe_L") || ctx.moeManifest[shardName] != nil {
             try exportTFQ6MoEShard(parsed: parsed, shardName: shardName, ctx: &ctx)
