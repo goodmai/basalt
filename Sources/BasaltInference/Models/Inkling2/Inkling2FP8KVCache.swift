@@ -65,19 +65,34 @@ public enum Inkling2KVAutoRule {
 private let fp8KernelHeader = """
     #include <metal_math>
 
+    template <typename P>
+    inline ulong ink2_fp8_u64(P ptr) {
+        return ulong(uint(ptr[0])) | (ulong(uint(ptr[1])) << 32ul);
+    }
+
+    template <typename P>
+    inline float ink2_fp8_f32(P ptr, ulong idx) {
+        return float(ptr[idx]);
+    }
+
+    template <typename P>
+    inline uint ink2_fp8_u8(P ptr, ulong idx) {
+        return uint(ptr[idx]);
+    }
+
     static inline uchar ink2_f32_to_e4m3(float x) {
         const uint u = as_type<uint>(x);
         const uint sign = (u >> 24) & 0x80u;
-        const float ax = fabs(x);
-        if (!(ax > 0.0f)) return uchar(sign);
+        const uint abs_u = u & 0x7FFFFFFFu;
+        if (abs_u == 0u || abs_u > 0x7F800000u) return uchar(sign);
+        const float ax = as_type<float>(abs_u);
         if (ax >= 448.0f) return uchar(sign | 0x7Eu);
         if (ax < 0.015625f) {
             const uint m = min(7u, uint(rint(ax * 512.0f)));
             return uchar(sign | m);
         }
-        const uint ua = as_type<uint>(ax);
-        int exp = int((ua >> 23) & 0xFFu) - 120;
-        uint frac = ua & 0x7FFFFFu;
+        int exp = int((abs_u >> 23) & 0xFFu) - 120;
+        uint frac = abs_u & 0x7FFFFFu;
         uint man = frac >> 20;
         uint rem = frac & 0xFFFFFu;
         if (rem > 0x80000u || (rem == 0x80000u && (man & 1u))) {
@@ -102,27 +117,41 @@ private let fp8KernelHeader = """
 
 private let ink2EncodeE4M3Kernel = MLXFast.metalKernel(
     name: "ink2_encode_e4m3",
-    inputNames: ["x"],
+    inputNames: ["x", "params"],
     outputNames: ["codes"],
     source: """
-        const uint tid = uint(thread_position_in_grid.x);
-        if (tid >= uint(N)) { return; }
-        codes[tid] = ink2_f32_to_e4m3(float(x[tid]));
+        const ulong n = ink2_fp8_u64(params);
+        const ulong tid = ulong(thread_position_in_grid.x);
+        if (tid >= n) { return; }
+        codes[tid] = ink2_f32_to_e4m3(ink2_fp8_f32(x, tid));
         """,
     header: fp8KernelHeader
 )
 
 private let ink2DecodeE4M3Kernel = MLXFast.metalKernel(
     name: "ink2_decode_e4m3",
-    inputNames: ["codes"],
+    inputNames: ["codes", "params"],
     outputNames: ["out"],
     source: """
-        const uint tid = uint(thread_position_in_grid.x);
-        if (tid >= uint(N)) { return; }
-        out[tid] = T(ink2_e4m3_to_f32(uint(codes[tid])));
+        const ulong n = ink2_fp8_u64(params);
+        const ulong tid = ulong(thread_position_in_grid.x);
+        if (tid >= n) { return; }
+        out[tid] = T(ink2_e4m3_to_f32(ink2_fp8_u8(codes, tid)));
         """,
     header: fp8KernelHeader
 )
+
+struct Inkling2FP8KVSnapshot {
+    let kCodes: MLXArray
+    let vCodes: MLXArray
+    let kScales: MLXArray?
+    let vScales: MLXArray?
+    let keyLength: Int
+    let kvStride: Int
+    let scaleBlockSize: Int
+    let keyStart: Int
+    let dtype: DType
+}
 
 public enum Inkling2FP8Codec {
     public static func encodeScalar(_ x: Float) -> UInt8 {
@@ -159,15 +188,23 @@ public enum Inkling2FP8Codec {
         return (code & 0x80) != 0 ? -value : value
     }
 
+    private static func countParams(_ count: Int) -> MLXArray {
+        let u = UInt64(max(0, count))
+        return MLXArray([
+            UInt32(u & 0xFFFF_FFFF), UInt32(u >> 32),
+            UInt32(0), UInt32(0), UInt32(0), UInt32(0), UInt32(0), UInt32(0),
+        ])
+    }
+
     public static func encode(_ x: MLXArray) -> MLXArray {
         guard x.size > 0 else { return MLXArray.zeros(x.shape, dtype: .uint8) }
-        if Device.defaultDevice() == .gpu, x.size >= 8 {
+        if Device.defaultDevice() == .gpu {
             let flat = contiguous(x.reshaped(-1))
             let tg = min(256, max(32, ((flat.size + 31) / 32) * 32))
             let gridX = ((flat.size + tg - 1) / tg) * tg
             let out = ink2EncodeE4M3Kernel(
-                [flat],
-                template: [("T", flat.dtype), ("N", flat.size)],
+                [flat, countParams(flat.size)],
+                template: [("T", flat.dtype)],
                 grid: (gridX, 1, 1),
                 threadGroup: (tg, 1, 1),
                 outputShapes: [[flat.size]],
@@ -181,13 +218,13 @@ public enum Inkling2FP8Codec {
 
     public static func decode(_ codes: MLXArray, dtype: DType = .float16) -> MLXArray {
         guard codes.size > 0 else { return MLXArray.zeros(codes.shape, dtype: dtype) }
-        if Device.defaultDevice() == .gpu, codes.size >= 8 {
+        if Device.defaultDevice() == .gpu {
             let flat = contiguous(codes.reshaped(-1))
             let tg = min(256, max(32, ((flat.size + 31) / 32) * 32))
             let gridX = ((flat.size + tg - 1) / tg) * tg
             let out = ink2DecodeE4M3Kernel(
-                [flat],
-                template: [("T", dtype), ("N", flat.size)],
+                [flat, countParams(flat.size)],
+                template: [("T", dtype)],
                 grid: (gridX, 1, 1),
                 threadGroup: (tg, 1, 1),
                 outputShapes: [[flat.size]],
@@ -205,74 +242,161 @@ public enum Inkling2FP8Codec {
 }
 
 public final class Inkling2FP8KVCache: KVCache {
+    private static let step = 256
+    public let usePerHeadScales: Bool
     private var kCodes: MLXArray?
     private var vCodes: MLXArray?
+    private var kScales: MLXArray?
+    private var vScales: MLXArray?
     private var storedDType: DType = .float16
     public private(set) var offset: Int = 0
 
-    public init() {}
+    public init(usePerHeadScales: Bool = false) {
+        self.usePerHeadScales = usePerHeadScales
+    }
 
     public var maxSize: Int? { nil }
     public var isTrimmable: Bool { true }
     public func isTrimmable(after positions: Int) -> Bool { positions >= 0 }
 
     public func innerState() -> [MLXArray] {
-        [kCodes, vCodes].compactMap { $0 }
+        usePerHeadScales
+            ? [kCodes, vCodes, kScales, vScales].compactMap { $0 }
+            : [kCodes, vCodes].compactMap { $0 }
     }
 
     public var state: [MLXArray] {
-        get { [kCodes, vCodes].compactMap { $0 } }
+        get {
+            guard offset > 0, let kCodes, let vCodes else { return [] }
+            let kSlice = kCodes[0..., 0..., ..<offset, 0...]
+            let vSlice = vCodes[0..., 0..., ..<offset, 0...]
+            if usePerHeadScales, let kScales, let vScales {
+                return [kSlice, vSlice, kScales[0..., 0..., ..<offset], vScales[0..., 0..., ..<offset]]
+            }
+            return [kSlice, vSlice]
+        }
         set {
-            guard newValue.count == 2 else {
-                (kCodes, vCodes, offset) = (nil, nil, 0)
+            if usePerHeadScales, newValue.count == 4 {
+                let (kc, vc, ks, vs) = (newValue[0], newValue[1], newValue[2], newValue[3])
+                guard kc.ndim == 4, vc.ndim == 4, kc.dtype == .uint8, vc.dtype == .uint8,
+                      kc.shape == vc.shape, ks.ndim == 3, vs.ndim == 3,
+                      ks.shape == [kc.dim(0), kc.dim(1), kc.dim(2)],
+                      vs.shape == ks.shape
+                else {
+                    (kCodes, vCodes, kScales, vScales, offset) = (nil, nil, nil, nil, 0)
+                    return
+                }
+                kCodes = contiguous(kc)
+                vCodes = contiguous(vc)
+                kScales = contiguous(ks.asType(.float32))
+                vScales = contiguous(vs.asType(.float32))
+                offset = kc.dim(2)
                 return
             }
-            (kCodes, vCodes) = (newValue[0], newValue[1])
-            offset = newValue[0].dim(2)
+            guard !usePerHeadScales, newValue.count == 2 else {
+                (kCodes, vCodes, kScales, vScales, offset) = (nil, nil, nil, nil, 0)
+                return
+            }
+            let (kc, vc) = (newValue[0], newValue[1])
+            guard kc.ndim == 4, vc.ndim == 4, kc.dtype == .uint8, vc.dtype == .uint8,
+                  kc.shape == vc.shape
+            else {
+                (kCodes, vCodes, kScales, vScales, offset) = (nil, nil, nil, nil, 0)
+                return
+            }
+            (kCodes, vCodes, kScales, vScales) = (contiguous(kc), contiguous(vc), nil, nil)
+            offset = kc.dim(2)
         }
     }
 
     public var metaState: [String] {
-        get { [String(offset), storedDType == .float32 ? "f32" : "f16"] }
+        get {
+            let tag = storedDType == .float32 ? "f32" : (storedDType == .bfloat16 ? "bf16" : "f16")
+            return [String(offset), tag]
+        }
         set {
-            if let first = newValue.first, let parsed = Int(first) {
+            if let first = newValue.first, let parsed = Int(first), isValidRestoredOffset(parsed) {
                 offset = parsed
             }
-            if newValue.count >= 2, newValue[1] == "f32" {
-                storedDType = .float32
+            if newValue.count >= 2 {
+                storedDType = newValue[1] == "f32" ? .float32 : (newValue[1] == "bf16" ? .bfloat16 : .float16)
             } else {
                 storedDType = .float16
             }
         }
     }
 
-    public func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
-        storedDType = keys.dtype
-        let encodedK = Inkling2FP8Codec.encode(keys)
-        let encodedV = Inkling2FP8Codec.encode(values)
-        if let kCodes, let vCodes {
-            self.kCodes = concatenated([kCodes, encodedK], axis: 2)
-            self.vCodes = concatenated([vCodes, encodedV], axis: 2)
-        } else {
-            (kCodes, vCodes) = (encodedK, encodedV)
+    private func isValidRestoredOffset(_ candidate: Int) -> Bool {
+        guard candidate >= 0 else { return false }
+        guard let kc = kCodes, let vc = vCodes else { return candidate == 0 }
+        guard candidate <= kc.dim(2), candidate <= vc.dim(2) else { return false }
+        if usePerHeadScales {
+            guard let ks = kScales, let vs = vScales,
+                  candidate <= ks.dim(2), candidate <= vs.dim(2) else { return false }
         }
-        offset += keys.dim(2)
-        return (
-            Inkling2FP8Codec.decode(self.kCodes!, dtype: storedDType),
-            Inkling2FP8Codec.decode(self.vCodes!, dtype: storedDType)
+        return true
+    }
+
+    func updateEncoded(keys: MLXArray, values: MLXArray) -> Inkling2FP8KVSnapshot {
+        storedDType = keys.dtype
+        let incoming = keys.dim(2)
+        guard incoming > 0 else {
+            return Inkling2FP8KVSnapshot(
+                kCodes: kCodes ?? MLXArray.zeros(keys.shape, dtype: .uint8),
+                vCodes: vCodes ?? MLXArray.zeros(values.shape, dtype: .uint8),
+                kScales: kScales, vScales: vScales,
+                keyLength: offset, kvStride: kCodes?.dim(2) ?? 0,
+                scaleBlockSize: 1, keyStart: 0, dtype: storedDType
+            )
+        }
+        let prev = isValidRestoredOffset(offset) ? offset : 0
+        let (end, endOverflow) = prev.addingReportingOverflow(incoming)
+        guard !endOverflow, end > 0 else {
+            return Inkling2FP8KVSnapshot(
+                kCodes: kCodes ?? MLXArray.zeros(keys.shape, dtype: .uint8),
+                vCodes: vCodes ?? MLXArray.zeros(values.shape, dtype: .uint8),
+                kScales: kScales, vScales: vScales,
+                keyLength: prev, kvStride: kCodes?.dim(2) ?? 0,
+                scaleBlockSize: 1, keyStart: 0, dtype: storedDType
+            )
+        }
+        let (encK, encV, newKSc, newVSc) = encodeIncoming(keys: keys, values: values)
+        if kCodes == nil || end > kCodes!.dim(2) {
+            let chunks = 1 + (end - 1) / Self.step
+            let (roundedCap, capOverflow) = chunks.multipliedReportingOverflow(by: Self.step)
+            let cap = capOverflow ? end : roundedCap
+            kCodes = Self.widen(kCodes, used: prev, to: cap, like: encK)
+            vCodes = Self.widen(vCodes, used: prev, to: cap, like: encV)
+            if let newKSc, let newVSc {
+                kScales = Self.widen(kScales, used: prev, to: cap, like: newKSc)
+                vScales = Self.widen(vScales, used: prev, to: cap, like: newVSc)
+            }
+        }
+        kCodes![0..., 0..., prev ..< end, 0...] = encK
+        vCodes![0..., 0..., prev ..< end, 0...] = encV
+        if let newKSc, let newVSc {
+            kScales![0..., 0..., prev ..< end] = newKSc
+            vScales![0..., 0..., prev ..< end] = newVSc
+        }
+        offset = end
+        return Inkling2FP8KVSnapshot(
+            kCodes: kCodes!, vCodes: vCodes!,
+            kScales: kScales, vScales: vScales,
+            keyLength: offset, kvStride: kCodes!.dim(2),
+            scaleBlockSize: 1, keyStart: 0, dtype: storedDType
         )
     }
 
+    public func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
+        Self.decodeSnapshot(updateEncoded(keys: keys, values: values))
+    }
+
     public func trim(_ n: Int) -> Int {
-        guard n > 0, offset > 0, let kCodes, let vCodes else { return 0 }
+        guard n > 0, offset > 0, kCodes != nil, vCodes != nil else { return 0 }
         let removed = min(n, offset)
         let keep = offset - removed
         if keep == 0 {
-            self.kCodes = nil
-            self.vCodes = nil
-        } else {
-            self.kCodes = kCodes[0..., 0..., ..<keep, 0...]
-            self.vCodes = vCodes[0..., 0..., ..<keep, 0...]
+            (kCodes, vCodes, kScales, vScales) = (nil, nil, nil, nil)
         }
         offset = keep
         return removed
@@ -283,139 +407,62 @@ public final class Inkling2FP8KVCache: KVCache {
     }
 
     public func copy() -> any KVCache {
-        let copied = Inkling2FP8KVCache()
-        copied.kCodes = kCodes
-        copied.vCodes = vCodes
-        copied.offset = offset
-        copied.storedDType = storedDType
+        let copied = Inkling2FP8KVCache(usePerHeadScales: usePerHeadScales)
+        copied.state = state
+        copied.metaState = metaState
         return copied
     }
 }
 
-public final class Inkling2ZeroWrapSWACache: KVCache {
-    public let window: Int
-    public let useFP8: Bool
-    private var ringK: MLXArray?
-    private var ringV: MLXArray?
-    public private(set) var offset: Int = 0
-    public private(set) var firstPosition: Int = 0
-    public private(set) var lastKeyStart: Int = 0
-    public private(set) var ringCommitCount: Int = 0
-    private var storedDType: DType = .float16
-
-    public init(window: Int, useFP8: Bool = false) {
-        self.window = max(1, window)
-        self.useFP8 = useFP8
-    }
-
-    public var maxSize: Int? { window }
-    public var isTrimmable: Bool { firstPosition == 0 }
-    public func isTrimmable(after positions: Int) -> Bool { positions >= 0 }
-
-    public func innerState() -> [MLXArray] {
-        [ringK, ringV].compactMap { $0 }
-    }
-
-    public var state: [MLXArray] {
-        get { [ringK, ringV].compactMap { $0 } }
-        set {
-            guard newValue.count == 2 else {
-                (ringK, ringV, firstPosition, lastKeyStart) = (nil, nil, 0, 0)
-                return
-            }
-            (ringK, ringV) = (newValue[0], newValue[1])
-            firstPosition = max(0, offset - newValue[0].dim(2))
-            lastKeyStart = firstPosition
+extension Inkling2FP8KVCache {
+    private func encodeIncoming(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray, MLXArray?, MLXArray?) {
+        guard usePerHeadScales else {
+            return (Inkling2FP8Codec.encode(keys), Inkling2FP8Codec.encode(values), nil, nil)
         }
+        let kf = keys.asType(.float32)
+        let vf = values.asType(.float32)
+        let kSc = maximum(abs(kf).max(axis: -1), MLXArray(Float(1e-6))) / Float(448.0)
+        let vSc = maximum(abs(vf).max(axis: -1), MLXArray(Float(1e-6))) / Float(448.0)
+        let encK = Inkling2FP8Codec.encode(kf / kSc.expandedDimensions(axis: -1))
+        let encV = Inkling2FP8Codec.encode(vf / vSc.expandedDimensions(axis: -1))
+        return (encK, encV, kSc, vSc)
     }
 
-    public var metaState: [String] {
-        get { [String(offset), String(firstPosition)] }
-        set {
-            guard newValue.count == 2, let stored = Int(newValue[0]), let first = Int(newValue[1]) else { return }
-            (offset, firstPosition, lastKeyStart) = (stored, first, first)
+    private static func widen(_ array: MLXArray?, used: Int, to capacity: Int, like template: MLXArray) -> MLXArray {
+        var shape = template.shape
+        shape[2] = capacity - used
+        let room = MLXArray.zeros(shape, dtype: template.dtype)
+        guard let array, used > 0 else { return room }
+        let prefix = array.ndim == 4 ? array[0..., 0..., ..<used, 0...] : array[0..., 0..., ..<used]
+        return contiguous(concatenated([prefix, room], axis: 2))
+    }
+
+    static func decodeSnapshot(_ snapshot: Inkling2FP8KVSnapshot) -> (MLXArray, MLXArray) {
+        guard snapshot.keyLength > 0 else {
+            let shape = [snapshot.kCodes.dim(0), snapshot.kCodes.dim(1), 0, snapshot.kCodes.dim(3)]
+            return (MLXArray.zeros(shape, dtype: snapshot.dtype), MLXArray.zeros(shape, dtype: snapshot.dtype))
         }
-    }
-
-    public func update(keys newKeys: MLXArray, values newValues: MLXArray) -> (MLXArray, MLXArray) {
-        storedDType = newKeys.dtype
-        let length = newKeys.dim(2)
-        let incomingK = useFP8 ? Inkling2FP8Codec.roundTrip(newKeys) : newKeys
-        let incomingV = useFP8 ? Inkling2FP8Codec.roundTrip(newValues) : newValues
-        let tailCount = min(window - 1, ringK?.dim(2) ?? 0)
-        let prefixStart = (ringK?.dim(2) ?? 0) - tailCount
-        let linearK: MLXArray
-        let linearV: MLXArray
-        if let rk = ringK, let rv = ringV, tailCount > 0 {
-            let pastK = useFP8 ? Inkling2FP8Codec.decode(rk[0..., 0..., prefixStart..., 0...], dtype: storedDType) : rk[0..., 0..., prefixStart..., 0...]
-            let pastV = useFP8 ? Inkling2FP8Codec.decode(rv[0..., 0..., prefixStart..., 0...], dtype: storedDType) : rv[0..., 0..., prefixStart..., 0...]
-            linearK = concatenated([pastK, incomingK], axis: 2)
-            linearV = concatenated([pastV, incomingV], axis: 2)
+        let kSlice = snapshot.kCodes[0..., 0..., ..<snapshot.keyLength, 0...]
+        let vSlice = snapshot.vCodes[0..., 0..., ..<snapshot.keyLength, 0...]
+        let kDec = Inkling2FP8Codec.decode(kSlice, dtype: snapshot.dtype)
+        let vDec = Inkling2FP8Codec.decode(vSlice, dtype: snapshot.dtype)
+        guard let kSc = snapshot.kScales, let vSc = snapshot.vScales else {
+            return (kDec, vDec)
+        }
+        let blk = max(1, snapshot.scaleBlockSize)
+        let ks: MLXArray
+        let vs: MLXArray
+        if blk == 1 {
+            ks = kSc[0..., 0..., ..<snapshot.keyLength].expandedDimensions(axis: -1)
+            vs = vSc[0..., 0..., ..<snapshot.keyLength].expandedDimensions(axis: -1)
         } else {
-            linearK = incomingK
-            linearV = incomingV
+            let idx = MLXArray((0 ..< snapshot.keyLength).map { Int32($0 / blk) })
+            ks = kSc[0..., 0..., idx].expandedDimensions(axis: -1)
+            vs = vSc[0..., 0..., idx].expandedDimensions(axis: -1)
         }
-        lastKeyStart = offset - tailCount
-        offset += length
-        commitTail(incomingK: incomingK, incomingV: incomingV, length: length)
-        return (linearK, linearV)
-    }
-
-    private func commitTail(incomingK: MLXArray, incomingV: MLXArray, length: Int) {
-        let storeK = useFP8 ? Inkling2FP8Codec.encode(incomingK) : incomingK
-        let storeV = useFP8 ? Inkling2FP8Codec.encode(incomingV) : incomingV
-        if length >= window {
-            let keepStart = length - window
-            ringK = contiguous(storeK[0..., 0..., keepStart..., 0...])
-            ringV = contiguous(storeV[0..., 0..., keepStart..., 0...])
-            firstPosition = offset - window
-            ringCommitCount += window
-            return
-        }
-        let combinedK = ringK.map { concatenated([$0, storeK], axis: 2) } ?? storeK
-        let combinedV = ringV.map { concatenated([$0, storeV], axis: 2) } ?? storeV
-        let held = combinedK.dim(2)
-        if held > window {
-            let keepStart = held - window
-            ringK = contiguous(combinedK[0..., 0..., keepStart..., 0...])
-            ringV = contiguous(combinedV[0..., 0..., keepStart..., 0...])
-            firstPosition = offset - window
-        } else {
-            ringK = combinedK
-            ringV = combinedV
-        }
-        ringCommitCount += length
-    }
-
-    public func trim(_ n: Int) -> Int {
-        guard n > 0, let rk = ringK, let rv = ringV else { return 0 }
-        let removable = firstPosition == 0 ? min(n, rk.dim(2)) : min(n, max(0, rk.dim(2) - (window - 1)))
-        let remaining = rk.dim(2) - removable
-        if remaining == 0 {
-            ringK = nil
-            ringV = nil
-            lastKeyStart = firstPosition
-        } else {
-            ringK = rk[0..., 0..., ..<remaining, 0...]
-            ringV = rv[0..., 0..., ..<remaining, 0...]
-        }
-        offset -= removable
-        return removable
-    }
-
-    public func makeMask(n: Int, windowSize: Int?, returnArray: Bool) -> MLXFast.ScaledDotProductAttentionMaskMode {
-        n > 1 ? .causal : .none
-    }
-
-    public func copy() -> any KVCache {
-        let copied = Inkling2ZeroWrapSWACache(window: window, useFP8: useFP8)
-        copied.ringK = ringK
-        copied.ringV = ringV
-        copied.offset = offset
-        copied.firstPosition = firstPosition
-        copied.lastKeyStart = lastKeyStart
-        copied.ringCommitCount = ringCommitCount
-        copied.storedDType = storedDType
-        return copied
+        return (
+            (kDec.asType(.float32) * ks.asType(.float32)).asType(snapshot.dtype),
+            (vDec.asType(.float32) * vs.asType(.float32)).asType(snapshot.dtype)
+        )
     }
 }

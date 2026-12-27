@@ -23,6 +23,8 @@ enum Qwen4GDNMultiTokenMSL {
         }
         """
 
+    static let stateOnlyHeader = "#define Q4GM_STATE_ONLY 1\n" + header
+
     static let multiStepSource = """
         const size_t n = size_t(threadgroup_position_in_grid.z);
         const size_t b_idx = n / size_t(Hv);
@@ -30,8 +32,10 @@ enum Qwen4GDNMultiTokenMSL {
         const size_t hk_idx = hv_idx / size_t(Hv / Hk);
         const int lane = int(thread_index_in_simdgroup);
         const int sg = int(simdgroup_index_in_threadgroup);
+        #ifndef Q4GM_STATE_ONLY
         const int tid = sg * 32 + lane;
         constexpr int TG = NSG * 32;
+        #endif
         constexpr int n_per_t = Dk / 32;
         constexpr int n_dv = (Dv + NSG - 1) / NSG;
         constexpr size_t keyDim = size_t(Hk) * size_t(Dk);
@@ -39,11 +43,13 @@ enum Qwen4GDNMultiTokenMSL {
         constexpr size_t stateLen = size_t(KS - 1);
         const bool write_qk_state = (hv_idx % size_t(Hv / Hk)) == 0;
 
+        #ifndef Q4GM_STATE_ONLY
         threadgroup float q_shared[Dk];
-        threadgroup float k_shared[Dk];
-        threadgroup float vy_shared[Dv];
         threadgroup float sg_ss[NSG];
         threadgroup float red[Dv];
+        #endif
+        threadgroup float k_shared[Dk];
+        threadgroup float vy_shared[Dv];
         threadgroup float hst_q[Dk * (KS - 1)];
         threadgroup float hst_k[Dk * (KS - 1)];
         threadgroup float hst_v[Dv * (KS - 1)];
@@ -113,11 +119,24 @@ enum Qwen4GDNMultiTokenMSL {
 
         const float a_log_hv = float(a_log[hv_idx]);
         const float dt_bias_hv = float(dt_bias[hv_idx]);
+        #ifndef Q4GM_STATE_ONLY
         const float eps = as_type<float>(uint(EPS_BITS));
+        #endif
 
         for (int t = 0; t < NTOK; ++t) {
             const size_t tokRow = b_idx * size_t(NTOK) + size_t(t);
             if (sg == 0) {
+                #ifdef Q4GM_STATE_ONLY
+                for (int i = 0; i < n_per_t; ++i) {
+                    const int d = i * 32 + lane;
+                    const size_t c = hk_idx * size_t(Dk) + size_t(d);
+                    const float xCur = float(qkv[tokRow * convDim + c]);
+                    for (int k = 0; k < KS - 2; ++k) {
+                        hst_q[d * (KS - 1) + k] = hst_q[d * (KS - 1) + k + 1];
+                    }
+                    hst_q[d * (KS - 1) + (KS - 2)] = xCur;
+                }
+                #else
                 float q_tmp[n_per_t];
                 float ss_q = 0.0f;
                 for (int i = 0; i < n_per_t; ++i) {
@@ -143,6 +162,7 @@ enum Qwen4GDNMultiTokenMSL {
                     const int d = i * 32 + lane;
                     q_shared[d] = float(static_cast<T>(q_tmp[i] * q_factor));
                 }
+                #endif
             } else if (sg == 1) {
                 float k_tmp[n_per_t];
                 float ss_k = 0.0f;
@@ -191,11 +211,15 @@ enum Qwen4GDNMultiTokenMSL {
 
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
+            #ifndef Q4GM_STATE_ONLY
             float q_reg[n_per_t];
+            #endif
             float k_reg[n_per_t];
             for (int i = 0; i < n_per_t; ++i) {
                 const int s_idx = n_per_t * lane + i;
+                #ifndef Q4GM_STATE_ONLY
                 q_reg[i] = q_shared[s_idx];
+                #endif
                 k_reg[i] = k_shared[s_idx];
             }
 
@@ -205,7 +229,9 @@ enum Qwen4GDNMultiTokenMSL {
             const float neg_decay = (sp == 0.0f) ? 0.0f : (-exp(a_log_hv) * sp);
             const float g_val = exp(neg_decay);
 
+            #ifndef Q4GM_STATE_ONLY
             float sg_ss_acc = 0.0f;
+            #endif
             for (int r = 0; r < n_dv; ++r) {
                 const int dv = sg + r * NSG;
                 if (dv >= Dv) { break; }
@@ -225,19 +251,26 @@ enum Qwen4GDNMultiTokenMSL {
                 }
                 kv_mem = simd_sum(kv_mem);
                 const float delta = (vy_shared[dv] - kv_mem) * beta_val;
+                #ifndef Q4GM_STATE_ONLY
                 float out_val = 0.0f;
+                #endif
                 for (int i = 0; i < n_per_t; ++i) {
                     state[r][i] = state[r][i] + k_reg[i] * delta;
+                    #ifndef Q4GM_STATE_ONLY
                     out_val += state[r][i] * q_reg[i];
+                    #endif
                 }
+                #ifndef Q4GM_STATE_ONLY
                 out_val = simd_sum(out_val);
                 if (lane == 0) {
                     const float y_val = float(static_cast<T>(out_val));
                     red[dv] = y_val;
                     sg_ss_acc = fma(y_val, y_val, sg_ss_acc);
                 }
+                #endif
             }
 
+            #ifndef Q4GM_STATE_ONLY
             if (lane == 0) {
                 sg_ss[sg] = sg_ss_acc;
             }
@@ -256,6 +289,7 @@ enum Qwen4GDNMultiTokenMSL {
                 const float act = USE_SIGMOID ? q4gm_sigmoid(gv) : q4gm_silu(gv);
                 gated_out[headBase + size_t(dv)] = static_cast<T>(normed * act);
             }
+            #endif
 
             if (COMMIT_AT > 0 && t + 1 == COMMIT_AT) {
                 for (int r = 0; r < n_dv; ++r) {

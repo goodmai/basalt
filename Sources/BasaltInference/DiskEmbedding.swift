@@ -6,9 +6,11 @@ import BasaltCore
 
 final class DiskEmbedding: Embedding, UntracedModule {
     let store: NGramRowStore
+    let bypassOSPageCache: Bool
 
-    init(store: NGramRowStore) {
+    init(store: NGramRowStore, bypassOSPageCache: Bool = DiskEmbeddingLoader.defaultBypassOSPageCache) {
         self.store = store
+        self.bypassOSPageCache = bypassOSPageCache
         super.init(weight: MLXArray.zeros([1], dtype: store.index.weightDType))
         freeze()
     }
@@ -34,6 +36,21 @@ extension ExpertPlan {
 enum DiskEmbeddingLoader {
     static let tableName = "embed_tokens_per_layer"
     static let defaultRowCacheBytes = ByteCount(32 * 1_048_576)
+    static let defaultBypassOSPageCache = true
+
+    static func rowStoreConfig(
+        tablePrefix: String,
+        quantization: NGramQuantization?,
+        maxCacheBytes: ByteCount = defaultRowCacheBytes,
+        bypassOSPageCache: Bool = defaultBypassOSPageCache
+    ) -> NGramRowStoreConfig {
+        NGramRowStoreConfig(
+            tablePrefix: tablePrefix,
+            quantization: quantization,
+            maxCacheBytes: maxCacheBytes,
+            bypassOSPageCache: bypassOSPageCache
+        )
+    }
 
     static func loadContainer(from directory: URL, tokenizerLoader: any TokenizerLoader) async throws -> ModelContainer? {
         await MLXInferenceEngine.registerAliases()
@@ -77,17 +94,23 @@ enum DiskEmbeddingLoader {
     }
 
     static func prepare(
-        for model: any LanguageModel, in directory: URL, base: BaseConfiguration
+        for model: any LanguageModel,
+        in directory: URL,
+        base: BaseConfiguration,
+        bypassOSPageCache: Bool = defaultBypassOSPageCache
     ) throws -> URL? {
         guard let path = tablePath(in: model) else { return nil }
         let urls = try ExpertStreamingLoader.shardURLs(in: directory)
         let shards = try urls.map { try SafetensorsShard(url: $0) }
         let source = try sourceTable(of: path, model: model, shards: shards)
         let quant = try quantization(base, path: path, sourcePrefix: source.prefix, quantized: source.quantized)
-        let store = try NGramRowStore(shards: urls, config: NGramRowStoreConfig(
-            tablePrefix: source.prefix, quantization: quant,
-            maxCacheBytes: defaultRowCacheBytes, bypassOSPageCache: false))
-        try install(DiskEmbedding(store: store), at: path, in: model)
+        let config = rowStoreConfig(
+            tablePrefix: source.prefix,
+            quantization: quant,
+            bypassOSPageCache: bypassOSPageCache
+        )
+        let store = try NGramRowStore(shards: urls, config: config)
+        try install(DiskEmbedding(store: store, bypassOSPageCache: config.bypassOSPageCache), at: path, in: model)
         let plan = residentPlan(prefix: source.prefix, shards: shards, itemSize: store.index.weightDType.size)
         return try ExpertStreamingLoader.residentView(of: directory, shards: shards, plan: plan)
     }

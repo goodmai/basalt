@@ -88,6 +88,11 @@ public enum HubPathContainment {
         return false
     }
 
+    public static func isSafePathComponent(_ value: String) -> Bool {
+        !value.isEmpty && value != "." && value != ".."
+            && !value.contains("/") && !value.contains("\\") && !value.contains("\0")
+    }
+
     public static func readContainedFile(
         _ fileURL: URL,
         under directory: URL,
@@ -102,5 +107,104 @@ public enum HubPathContainment {
         } catch {
             throw .modelConfigurationInvalid(path: fileURL.path, reason: error.localizedDescription)
         }
+    }
+}
+
+extension HubPathContainment {
+    public enum RefRevisionRead: Sendable, Equatable {
+        case missing
+        case valid(String)
+        case invalid
+    }
+
+    public static func isContainedDirectory(_ dir: URL, under parent: URL) -> Bool {
+        guard !dir.path.isEmpty,
+              !dir.path.contains("\0"),
+              !dir.path.split(separator: "/", omittingEmptySubsequences: false).contains("..") else {
+            return false
+        }
+        let parentStd = parent.standardizedFileURL.path
+        let dirStd = dir.standardizedFileURL.path
+        let lexicalPrefix = parentStd.hasSuffix("/") ? parentStd : parentStd + "/"
+        guard dirStd == parentStd || dirStd.hasPrefix(lexicalPrefix) else { return false }
+        var st = stat()
+        guard Darwin.lstat(parentStd, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return false }
+        if dirStd != parentStd {
+            let relative = String(dirStd.dropFirst(lexicalPrefix.count))
+            var cursor = parent.standardizedFileURL
+            for component in relative.split(separator: "/") {
+                cursor = cursor.appending(component: String(component))
+                var curStat = stat()
+                guard Darwin.lstat(cursor.path, &curStat) == 0, (curStat.st_mode & S_IFMT) == S_IFDIR else {
+                    return false
+                }
+            }
+        }
+        guard let canonicalDir = canonicalPath(dirStd), let canonicalParent = canonicalPath(parentStd) else {
+            return false
+        }
+        let canonicalPrefix = canonicalParent.hasSuffix("/") ? canonicalParent : canonicalParent + "/"
+        return canonicalDir == canonicalParent || canonicalDir.hasPrefix(canonicalPrefix)
+    }
+
+    public static func readRefRevision(
+        at refsFile: URL,
+        under repoRoot: URL,
+        maxBytes: Int = 4096
+    ) -> RefRevisionRead {
+        guard isContainedDirectory(repoRoot, under: repoRoot) else { return .invalid }
+        let refsDir = refsFile.deletingLastPathComponent()
+        var dirStat = stat()
+        if Darwin.lstat(refsDir.path, &dirStat) != 0 {
+            return errno == ENOENT ? .missing : .invalid
+        }
+        guard (dirStat.st_mode & S_IFMT) == S_IFDIR,
+              hasRealIntermediateDirectories(refsFile, under: repoRoot) else {
+            return .invalid
+        }
+        var fileStat = stat()
+        if Darwin.lstat(refsFile.path, &fileStat) != 0 {
+            return errno == ENOENT ? .missing : .invalid
+        }
+        guard (fileStat.st_mode & S_IFMT) == S_IFREG,
+              let canonicalRef = canonicalPath(refsFile.path),
+              let canonicalRoot = canonicalPath(repoRoot.path) else {
+            return .invalid
+        }
+        let prefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
+        guard canonicalRef.hasPrefix(prefix),
+              let data = try? PosixIO.readRegularFile(path: canonicalRef, maxBytes: maxBytes),
+              let text = String(data: data, encoding: .utf8) else {
+            return .invalid
+        }
+        let revision = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return isSafePathComponent(revision) ? .valid(revision) : .invalid
+    }
+
+    public static func readBoundedRefRevision(
+        at refsFile: URL,
+        under repoRoot: URL,
+        maxBytes: Int = 4096
+    ) -> String? {
+        if case .valid(let revision) = readRefRevision(at: refsFile, under: repoRoot, maxBytes: maxBytes) {
+            return revision
+        }
+        return nil
+    }
+
+    public static func validatedSnapshotDirectory(forModelRoot modelRoot: URL, under root: URL) -> URL? {
+        let snapshotsDir = modelRoot.appendingPathComponent("snapshots")
+        guard isContainedDirectory(modelRoot, under: root),
+              isContainedDirectory(snapshotsDir, under: modelRoot) else {
+            return nil
+        }
+        let revision: String
+        switch readRefRevision(at: modelRoot.appendingPathComponent("refs/main"), under: modelRoot) {
+        case .valid(let rev): revision = rev
+        case .missing: revision = "main"
+        case .invalid: return nil
+        }
+        let snapshot = snapshotsDir.appendingPathComponent(revision)
+        return isContainedDirectory(snapshot, under: snapshotsDir) ? snapshot : nil
     }
 }

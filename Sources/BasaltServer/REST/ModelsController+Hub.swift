@@ -6,6 +6,7 @@ import Synchronization
 
 package struct ModelHubOperations: Sendable {
     package typealias SearchClosure = @Sendable (String, Int) async throws -> [HFModelInfo]
+    package typealias FilteredSearchClosure = @Sendable (ModelFilterQuery, Int64?) async throws -> [HFModelInfo]
     package typealias PublishClosure = @Sendable (URL, HubPublishRequest, @escaping HuggingFaceHub.Progress) async throws -> HubPublishResult
 
     package var cacheRoot: URL
@@ -15,6 +16,7 @@ package struct ModelHubOperations: Sendable {
     package var search: SearchClosure = { query, limit in
         try await HuggingFaceHub().searchCatalog(query: query, limit: limit)
     }
+    package var filteredSearch: FilteredSearchClosure? = nil
     package var publish: PublishClosure = { dir, req, onFile in
         let opts = HubPublishOptions(repoId: req.repoId, isPrivate: req.isPrivate, commitMessage: req.commitMessage)
         return try await HuggingFaceHub().publishDirectory(at: dir, options: opts, onFile: onFile)
@@ -45,6 +47,12 @@ package struct ModelHubOperations: Sendable {
         return copy
     }
 
+    package func withFilteredSearch(_ filteredSearch: @escaping FilteredSearchClosure) -> ModelHubOperations {
+        var copy = self
+        copy.filteredSearch = filteredSearch
+        return copy
+    }
+
     package static func live(
         hub: HuggingFaceHub = HuggingFaceHub(),
         cacheRoot: URL = ModelCache.root,
@@ -63,6 +71,9 @@ package struct ModelHubOperations: Sendable {
                 return try await hub.publishDirectory(at: dir, options: opts, onFile: onFile)
             }
         )
+        .withFilteredSearch { filter, ramBudget in
+            try await hub.searchCatalog(filter: filter, ramBudgetBytes: ramBudget)
+        }
     }
 }
 

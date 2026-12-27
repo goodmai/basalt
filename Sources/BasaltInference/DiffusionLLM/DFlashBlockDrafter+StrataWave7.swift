@@ -1,3 +1,4 @@
+import BasaltCore
 import Foundation
 import MLX
 import MLXLMCommon
@@ -120,31 +121,53 @@ extension DFlashAttention {
         let projV = wv(context).reshaped(1, count, numKVHeads, headDim).transposed(0, 2, 1, 3)
         ringCache.writeLinearRows(layer: layerIndex, keys: kRoped, values: projV, startPos: startPos)
     }
+}
+
+extension DFlashAttention {
+    package func usesMetalRingAttention(q: MLXArray, useMetalAttention: Bool) -> Bool {
+        guard useMetalAttention, !isFullAttention, Device.defaultDevice() == .gpu,
+              q.ndim == 4, q.dim(0) == 1, q.dim(2) > 0, q.dim(2) <= 8,
+              headDim > 0, headDim <= 128
+        else { return false }
+        return q.dtype == .float16 || q.dtype == .bfloat16 || q.dtype == .float32
+    }
+
+    private static func metalAttentionOperand(_ array: MLXArray) -> MLXArray {
+        array.dtype == .bfloat16 ? array.asType(.float16) : array
+    }
+
+    private func tryMetalRingAttention(_ inp: RingAttendInputs) -> MLXArray? {
+        guard usesMetalRingAttention(q: inp.q, useMetalAttention: inp.useMetalAttention) else { return nil }
+        let blockLen = inp.q.dim(2)
+        let (kCtxRaw, vCtxRaw) = inp.ringCache.readWindowedKV(layer: inp.layerIndex, anchorPos: inp.queryOffset)
+        let window = min(attentionWindow, inp.ringCache.window)
+        let lo = max(max(0, inp.queryOffset - (window - 1)), inp.ringCache.floor)
+        let expectedCtx = max(0, inp.queryOffset - lo)
+        let rawCtxLen = kCtxRaw.dim(2)
+        guard rawCtxLen >= expectedCtx else { return nil }
+        let kCtx = rawCtxLen > expectedCtx ? kCtxRaw[0..., 0..., (rawCtxLen - expectedCtx)..., 0...] : kCtxRaw
+        let vCtx = rawCtxLen > expectedCtx ? vCtxRaw[0..., 0..., (rawCtxLen - expectedCtx)..., 0...] : vCtxRaw
+        guard let gpuOut = DFlash2MetalKernels.windowedAttentionDual(
+            DFlash2MetalKernels.WindowedAttentionRequest(
+                q: Self.metalAttentionOperand(inp.q[0].transposed(1, 0, 2)),
+                kCtx: Self.metalAttentionOperand(kCtx[0].transposed(1, 0, 2)),
+                vCtx: Self.metalAttentionOperand(vCtx[0].transposed(1, 0, 2)),
+                kBlk: Self.metalAttentionOperand(inp.kBlk[0].transposed(1, 0, 2)),
+                vBlk: Self.metalAttentionOperand(inp.vBlk[0].transposed(1, 0, 2)),
+                anchorPos: inp.queryOffset,
+                floorPos: inp.ringCache.floor,
+                window: window,
+                causalWithinBlock: causalWithinBlock
+            )
+        ) else { return nil }
+        return gpuOut.f32.reshaped(1, blockLen, -1).asType(inp.outDType)
+    }
 
     func attendWithRing(_ inp: RingAttendInputs) -> MLXArray {
         let batch = inp.q.dim(0)
         let blockLen = inp.q.dim(2)
-        if inp.useMetalAttention, !isFullAttention, inp.q.dtype != .bfloat16,
-           batch == 1, blockLen <= 8, headDim <= 128
-        {
-            let (kCtx, vCtx) = inp.ringCache.readWindowedKV(layer: inp.layerIndex, anchorPos: inp.queryOffset)
-            if kCtx.dtype != .bfloat16,
-               let gpuOut = DFlash2MetalKernels.windowedAttentionDual(
-                   DFlash2MetalKernels.WindowedAttentionRequest(
-                       q: inp.q[0].transposed(1, 0, 2),
-                       kCtx: kCtx[0].transposed(1, 0, 2),
-                       vCtx: vCtx[0].transposed(1, 0, 2),
-                       kBlk: inp.kBlk[0].transposed(1, 0, 2),
-                       vBlk: inp.vBlk[0].transposed(1, 0, 2),
-                       anchorPos: inp.queryOffset,
-                       floorPos: inp.ringCache.floor,
-                       window: min(attentionWindow, inp.ringCache.window),
-                       causalWithinBlock: causalWithinBlock
-                   )
-               )
-            {
-                return gpuOut.f32.reshaped(1, blockLen, -1).asType(inp.outDType)
-            }
+        if let metalOut = tryMetalRingAttention(inp) {
+            return metalOut
         }
         let combined = inp.ringCache.readWindowedKVWithBlock(
             layer: inp.layerIndex,
@@ -246,5 +269,94 @@ extension DFlashLayer {
             )
         }
         return forwardMLPBranch(h)
+    }
+}
+
+package final class DFlash2MMALinear: QuantizedLinear, UntracedModule {
+    private var fragment: DFlash2FragmentMatrix?
+
+    package init(replacing layer: QuantizedLinear, fragment: DFlash2FragmentMatrix) {
+        self.fragment = fragment
+        super.init(
+            weight: layer.weight, bias: layer.bias, scales: layer.scales, biases: layer.biases,
+            groupSize: layer.groupSize, bits: layer.bits
+        )
+        freeze()
+        train(false)
+    }
+
+    package var hasActiveFragment: Bool { fragment != nil }
+
+    package static func repackEntryIfEligible(
+        slice: Data,
+        entry: DF2PTensorEntry,
+        into matrices: inout [String: DFlash2FragmentMatrix]
+    ) throws(BasaltError) {
+        guard entry.dtype == "q4_0",
+              entry.rows > 0, entry.rows.isMultiple(of: 8),
+              entry.cols > 0, entry.cols.isMultiple(of: 32)
+        else { return }
+        let prefix = entry.name.hasSuffix(".weight")
+            ? String(entry.name.dropLast(".weight".count))
+            : entry.name
+        matrices[prefix] = try DFlash2FragmentRepacker.repackQ4_0(Data(slice), rows: entry.rows, k: entry.cols)
+    }
+
+    @discardableResult
+    package override func update(
+        parameters: ModuleParameters,
+        verify: VerifyUpdate,
+        path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        fragment = nil
+        return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    package override func callAsFunction(_ x: MLXArray) -> MLXArray {
+        guard !training,
+              let fragment,
+              Device.defaultDevice() == .gpu,
+              x.ndim >= 2, x.size > 0,
+              x.dtype == .float16 || x.dtype == .bfloat16 || x.dtype == .float32
+        else {
+            return super.callAsFunction(x)
+        }
+        let k = x.dim(-1)
+        let totalRows = k > 0 ? x.size / k : 0
+        guard k == fragment.k, totalRows >= 1, totalRows <= 8,
+              let out = DFlash2MMAKernels.matmul(matrix: fragment, xHalf: x.reshaped(totalRows, k))
+        else {
+            return super.callAsFunction(x)
+        }
+        let outShape = Array(x.shape.dropLast()) + [fragment.rows]
+        let typed = out.reshaped(outShape).asType(x.dtype)
+        return bias.map { typed + $0 } ?? typed
+    }
+}
+
+extension DFlash2DraftModel {
+    @discardableResult
+    package func installMMAPack(_ pack: DFlash2MMAPack) -> Int {
+        guard !pack.layerMatrices.isEmpty else {
+            mmaPack = pack
+            return 0
+        }
+        let updates = leafModules().flattened().compactMap { path, module -> (String, Module)? in
+            guard let layer = module as? QuantizedLinear,
+                  type(of: layer) == QuantizedLinear.self,
+                  layer.mode == .affine, layer.globalScale == nil,
+                  let fragment = pack.layerMatrices[path],
+                  layer.shape.0 == fragment.rows,
+                  layer.shape.1 == fragment.k
+            else { return nil }
+            return (path, DFlash2MMALinear(replacing: layer, fragment: fragment))
+        }
+        if !updates.isEmpty {
+            update(modules: ModuleChildren.unflattened(updates))
+            invalidateCompiledTraces()
+        }
+        mmaPack = pack
+        return updates.count
     }
 }

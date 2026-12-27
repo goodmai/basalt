@@ -2,6 +2,7 @@ import MLX
 
 enum Qwen4QSAPrepScoreMSL {
     static let header = """
+        #include <metal_atomic>
         #include <metal_math>
         #include <metal_simdgroup>
         #include <metal_simdgroup_matrix>
@@ -51,6 +52,103 @@ enum Qwen4QSAPrepScoreMSL {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
             return x;
+        }
+
+        template <bool RAW, typename P>
+        inline uint2 q4q_radix_thresh(
+            P src, ulong base, uint count, uint budget,
+            threadgroup atomic_uint* hist, threadgroup uint* sgs, threadgroup uint* sel,
+            int tid, int sg, int lane
+        ) {
+            uint prefix = 0u, pmask = 0u, need = budget;
+            for (int pass = 0; pass < 4; ++pass) {
+                const int shift = 24 - 8 * pass;
+                atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint b = uint(tid); b < count; b += 256u) {
+                    const uint k = RAW ? q4q_okey(float(src[base + ulong(b)])) : uint(src[base + ulong(b)]);
+                    if ((k & pmask) == prefix) { atomic_fetch_add_explicit(&hist[(k >> shift) & 255u], 1u, memory_order_relaxed); }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint cnt = atomic_load_explicit(&hist[255 - tid], memory_order_relaxed);
+                const uint ex = simd_prefix_exclusive_sum(cnt);
+                if (lane == 31) { sgs[sg] = ex + cnt; }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                uint above = ex;
+                for (int i = 0; i < sg; ++i) { above += sgs[i]; }
+                if (above < need && above + cnt >= need) { sel[0] = uint(255 - tid); sel[1] = need - above; }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                prefix |= sel[0] << shift; pmask |= 255u << shift; need = sel[1];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            return uint2(prefix, need);
+        }
+
+        template <bool RAW, typename P>
+        inline uint2 q4q_radix_part(
+            P src, ulong base, uint count, uint thresh, uint need_eq,
+            threadgroup uint* sgs, threadgroup uint* sgs2, int tid, int sg, int lane
+        ) {
+            const uint per = (count + 255u) / 256u;
+            const uint b0 = min(count, uint(tid) * per), b1 = min(count, b0 + per);
+            uint gt = 0u, eq = 0u;
+            for (uint b = b0; b < b1; ++b) {
+                const uint k = RAW ? q4q_okey(float(src[base + ulong(b)])) : uint(src[base + ulong(b)]);
+                if (k > thresh) { gt += 1u; } else if (k == thresh) { eq += 1u; }
+            }
+            const uint eqb = simd_prefix_exclusive_sum(eq);
+            if (lane == 31) { sgs2[sg] = eqb + eq; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint eq_before = eqb;
+            for (int i = 0; i < sg; ++i) { eq_before += sgs2[i]; }
+            const uint eq_take = (eq_before >= need_eq) ? 0u : min(eq, need_eq - eq_before);
+            const uint mine = gt + eq_take, mb = simd_prefix_exclusive_sum(mine);
+            if (lane == 31) { sgs[sg] = mb + mine; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint off = mb;
+            for (int i = 0; i < sg; ++i) { off += sgs[i]; }
+            return uint2(eq_take, off);
+        }
+
+        template <bool RAW, typename P>
+        inline void q4q_emit_cells(
+            P src, ulong base, uint count, uint2 tn, uint2 po,
+            uint compress_ratio, uint max_budget, device int* out, int tid
+        ) {
+            const uint per = (count + 255u) / 256u;
+            const uint b0 = min(count, uint(tid) * per), b1 = min(count, b0 + per);
+            uint left = po.x, off = po.y;
+            for (uint b = b0; b < b1; ++b) {
+                const uint k = RAW ? q4q_okey(float(src[base + ulong(b)])) : uint(src[base + ulong(b)]);
+                bool take = (k > tn.x);
+                if (!take && k == tn.x && left > 0u) { take = true; left -= 1u; }
+                if (take) {
+                    const uint cellOff = off * compress_ratio, baseCell = b * compress_ratio;
+                    for (uint c = 0u; c < compress_ratio; ++c) { if (cellOff + c < max_budget) { out[cellOff + c] = int(baseCell + c); } }
+                    off += 1u;
+                }
+            }
+        }
+
+        template <bool HAS_IDX>
+        inline void q4q_compact_tg(
+            threadgroup const uint* src_key, threadgroup const uint* src_idx, uint base_idx,
+            uint count, uint2 tn, uint2 po,
+            threadgroup uint* dst_key, threadgroup uint* dst_idx, uint dst_off, int tid
+        ) {
+            const uint per = (count + 255u) / 256u;
+            const uint b0 = min(count, uint(tid) * per), b1 = min(count, b0 + per);
+            uint left = po.x, off = dst_off + po.y;
+            for (uint b = b0; b < b1; ++b) {
+                const uint k = src_key[b];
+                bool take = (k > tn.x);
+                if (!take && k == tn.x && left > 0u) { take = true; left -= 1u; }
+                if (take) {
+                    dst_key[off] = k;
+                    dst_idx[off] = HAS_IDX ? src_idx[b] : (base_idx + b);
+                    off += 1u;
+                }
+            }
         }
         """
 
@@ -410,118 +508,76 @@ enum Qwen4QSAPrepScoreMSL {
         """
 
     static let topk2Source = """
-        const int GTOT = scores_shape[1];
-        const int MAX_BUDGET = q4q_i32(dims, 0);
-        const int row = int(threadgroup_position_in_grid.x);
-        const int tid = int(thread_index_in_threadgroup);
-        const int sg = int(simdgroup_index_in_threadgroup);
-        const int lane = int(thread_index_in_simdgroup);
-
+        const int GTOT = scores_shape[1], MAX_BUDGET = q4q_i32(dims, 0);
+        const int row = int(threadgroup_position_in_grid.x), tid = int(thread_index_in_threadgroup);
+        const int sg = int(simdgroup_index_in_threadgroup), lane = int(thread_index_in_simdgroup);
         threadgroup atomic_uint hist[256];
-        threadgroup uint sgs[8];
-        threadgroup uint sgs2[8];
-        threadgroup uint sel[2];
-
-        const uint n_kv = q4q_u32(query_counts, row);
-        const uint raw_bid = n_kv / uint(COMPRESS_RATIO);
-        const uint n_bid = min(raw_bid, uint(GTOT));
-        const uint tail_start = raw_bid * uint(COMPRESS_RATIO);
-        const uint tail_len = n_kv - tail_start;
+        threadgroup uint sgs[8], sgs2[8], sel[2], tg_keys[4096], tg_ckey[1024], tg_cidx[1024];
+        const uint n_kv = q4q_u32(query_counts, row), raw_bid = n_kv / uint(COMPRESS_RATIO);
+        const uint n_bid = min(raw_bid, uint(GTOT)), tail_start = raw_bid * uint(COMPRESS_RATIO);
+        const uint tail_len = n_kv - tail_start, K = uint(GROUP_BUDGET);
         device int* out = ids + ulong(row) * ulong(MAX_BUDGET);
         const ulong scBase = ulong(row) * ulong(GTOT);
 
-        if (n_bid <= uint(GROUP_BUDGET)) {
+        if (n_bid <= K) {
             const uint limit = min(n_kv, uint(MAX_BUDGET));
-            for (uint c = uint(tid); c < limit; c += 256u) {
-                out[c] = int(c);
-            }
-            if (tid == 0) {
-                counts_out[row] = int(limit);
-            }
+            for (uint c = uint(tid); c < limit; c += 256u) { out[c] = int(c); }
+            if (tid == 0) { counts_out[row] = int(limit); }
             return;
         }
 
-        uint prefix = 0u;
-        uint pmask = 0u;
-        uint need = uint(GROUP_BUDGET);
-        for (int pass = 0; pass < 4; ++pass) {
-            const int shift = 24 - 8 * pass;
-            atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+        const uint baseOut = K * uint(COMPRESS_RATIO);
+        if (n_bid <= 512u || (n_bid > 4096u && K > 512u)) {
+            const uint2 tn = q4q_radix_thresh<true>(scores, scBase, n_bid, K, hist, sgs, sel, tid, sg, lane);
+            const uint2 po = q4q_radix_part<true>(scores, scBase, n_bid, tn.x, tn.y, sgs, sgs2, tid, sg, lane);
+            q4q_emit_cells<true>(scores, scBase, n_bid, tn, po, uint(COMPRESS_RATIO), uint(MAX_BUDGET), out, tid);
+        } else if (n_bid <= 4096u) {
+            for (uint b = uint(tid); b < n_bid; b += 256u) { tg_keys[b] = q4q_okey(scores[scBase + ulong(b)]); }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint b = uint(tid); b < n_bid; b += 256u) {
-                const uint k = q4q_okey(scores[scBase + ulong(b)]);
-                if ((k & pmask) == prefix) {
-                    atomic_fetch_add_explicit(&hist[(k >> shift) & 255u], 1u, memory_order_relaxed);
+            const uint2 tn = q4q_radix_thresh<false>(tg_keys, 0ul, n_bid, K, hist, sgs, sel, tid, sg, lane);
+            const uint2 po = q4q_radix_part<false>(tg_keys, 0ul, n_bid, tn.x, tn.y, sgs, sgs2, tid, sg, lane);
+            q4q_emit_cells<false>(tg_keys, 0ul, n_bid, tn, po, uint(COMPRESS_RATIO), uint(MAX_BUDGET), out, tid);
+        } else {
+            uint cand_count = 0u;
+            for (uint t0 = 0u; t0 < n_bid; t0 += 4096u) {
+                const uint tlen = min(4096u, n_bid - t0);
+                for (uint i = uint(tid); i < tlen; i += 256u) { tg_keys[i] = q4q_okey(scores[scBase + ulong(t0 + i)]); }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tlen <= K) {
+                    for (uint i = uint(tid); i < tlen; i += 256u) {
+                        tg_ckey[cand_count + i] = tg_keys[i];
+                        tg_cidx[cand_count + i] = t0 + i;
+                    }
+                    cand_count += tlen;
+                } else {
+                    const uint2 tn = q4q_radix_thresh<false>(tg_keys, 0ul, tlen, K, hist, sgs, sel, tid, sg, lane);
+                    const uint2 po = q4q_radix_part<false>(tg_keys, 0ul, tlen, tn.x, tn.y, sgs, sgs2, tid, sg, lane);
+                    q4q_compact_tg<false>(tg_keys, tg_keys, t0, tlen, tn, po, tg_ckey, tg_cidx, cand_count, tid);
+                    cand_count += K;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (cand_count > K) {
+                    const uint2 tn2 = q4q_radix_thresh<false>(tg_ckey, 0ul, cand_count, K, hist, sgs, sel, tid, sg, lane);
+                    const uint2 po2 = q4q_radix_part<false>(tg_ckey, 0ul, cand_count, tn2.x, tn2.y, sgs, sgs2, tid, sg, lane);
+                    q4q_compact_tg<true>(tg_ckey, tg_cidx, 0u, cand_count, tn2, po2, tg_keys, tg_keys + 512u, 0u, tid);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    for (uint i = uint(tid); i < K; i += 256u) {
+                        tg_ckey[i] = tg_keys[i];
+                        tg_cidx[i] = tg_keys[512u + i];
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    cand_count = K;
                 }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            const uint cnt = atomic_load_explicit(&hist[255 - tid], memory_order_relaxed);
-            const uint ex = simd_prefix_exclusive_sum(cnt);
-            if (lane == 31) { sgs[sg] = ex + cnt; }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            uint above = ex;
-            for (int i = 0; i < sg; ++i) { above += sgs[i]; }
-            if (above < need && above + cnt >= need) {
-                sel[0] = uint(255 - tid);
-                sel[1] = need - above;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            prefix |= sel[0] << shift;
-            pmask |= 255u << shift;
-            need = sel[1];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-
-        const uint T = prefix;
-        const uint per = (n_bid + 255u) / 256u;
-        const uint b0 = min(n_bid, uint(tid) * per);
-        const uint b1 = min(n_bid, b0 + per);
-        uint gt = 0u;
-        uint eq = 0u;
-        for (uint b = b0; b < b1; ++b) {
-            const uint k = q4q_okey(scores[scBase + ulong(b)]);
-            if (k > T) { gt += 1u; }
-            else if (k == T) { eq += 1u; }
-        }
-        const uint eqb = simd_prefix_exclusive_sum(eq);
-        if (lane == 31) { sgs2[sg] = eqb + eq; }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint eq_before = eqb;
-        for (int i = 0; i < sg; ++i) { eq_before += sgs2[i]; }
-        const uint eq_take = (eq_before >= need) ? 0u : min(eq, need - eq_before);
-        const uint mine = gt + eq_take;
-        const uint mb = simd_prefix_exclusive_sum(mine);
-        if (lane == 31) { sgs[sg] = mb + mine; }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint off = mb;
-        for (int i = 0; i < sg; ++i) { off += sgs[i]; }
-        uint left = eq_take;
-        for (uint b = b0; b < b1; ++b) {
-            const uint k = q4q_okey(scores[scBase + ulong(b)]);
-            bool take = false;
-            if (k > T) {
-                take = true;
-            } else if (k == T && left > 0u) {
-                take = true;
-                left -= 1u;
-            }
-            if (take) {
-                const uint cellOff = off * uint(COMPRESS_RATIO);
-                const uint baseCell = b * uint(COMPRESS_RATIO);
-                for (uint c = 0u; c < uint(COMPRESS_RATIO); ++c) {
-                    out[cellOff + c] = int(baseCell + c);
+            for (uint e = uint(tid); e < baseOut; e += 256u) {
+                if (e < uint(MAX_BUDGET)) {
+                    out[e] = int(tg_cidx[e / uint(COMPRESS_RATIO)] * uint(COMPRESS_RATIO) + (e % uint(COMPRESS_RATIO)));
                 }
-                off += 1u;
             }
         }
-        const uint baseOut = uint(GROUP_BUDGET) * uint(COMPRESS_RATIO);
         for (uint i = uint(tid); i < tail_len; i += 256u) {
-            if (baseOut + i < uint(MAX_BUDGET)) {
-                out[baseOut + i] = int(tail_start + i);
-            }
+            if (baseOut + i < uint(MAX_BUDGET)) { out[baseOut + i] = int(tail_start + i); }
         }
-        if (tid == 0) {
-            counts_out[row] = min(int(baseOut + tail_len), MAX_BUDGET);
-        }
+        if (tid == 0) { counts_out[row] = min(int(baseOut + tail_len), MAX_BUDGET); }
         """
 }

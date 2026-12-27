@@ -46,56 +46,30 @@ struct ModelsController: Sendable {
     let orchestrator: any ModelOrchestrating
     let defaultModelId: String
     var embeddingModels: [EmbeddingModelInfo] = []
+    var cacheRoot: URL = ModelCache.root
+    var ramBudgetProvider: (@Sendable () async -> Int64)? = nil
 
     @Sendable
     func listModels(request: Request, context: BasicRequestContext) async throws -> Response {
-        let cached   = await orchestrator.cachedModels().filter { model in !embeddingModels.contains { $0.id == model.id } }
+        let filter: ModelFilterQuery
+        do throws(ModelFilterValidationError) {
+            filter = try ModelRESTFilterParser.parse(queryString: request.uri.query)
+        } catch {
+            return makeErrorResponse(status: .badRequest, message: error.localizedDescription)
+        }
+        let isFiltered = ModelRESTFilterParser.hasAnyFilterParameter(queryString: request.uri.query)
         let loadedId = await orchestrator.currentModelId
-        let rope     = await orchestrator.ropeStatus
-        let now      = Int(Date().timeIntervalSince1970)
-
-        var entries: [[String: Any]]
-
-        if cached.isEmpty {
-            let hfId     = loadedId.isEmpty ? defaultModelId : loadedId
-            var entry: [String: Any] = [
-                "id":           claudeLocalId(from: hfId),
-                "display_name": hfId,
-                "object":       "model",
-                "created":      now,
-                "owned_by":     "basalt",
-                "is_loaded":    true,
-                "capabilities": Self.defaultCapabilities,
-                "context_window": rope.effectiveContext ?? 32_768,
-            ]
-            Self.applyRoPEFields(rope, to: &entry)
-            entries = [entry]
-        } else {
-            let sorted = cached.sorted { a, b in
-                if a.isLoaded != b.isLoaded { return a.isLoaded }
-                return a.id < b.id
-            }
-            entries = sorted.map { m -> [String: Any] in
-                var entry: [String: Any] = [
-                    "id":           claudeLocalId(from: m.id),
-                    "display_name": m.id,
-                    "object":       "model",
-                    "created":      now,
-                    "owned_by":     "basalt",
-                    "is_loaded":    m.isLoaded,
-                    "size_bytes":   m.sizeBytes,
-                    "size_human":   m.sizeFormatted,
-                    "capabilities": Self.defaultCapabilities,
-                    "context_window": m.isLoaded ? (rope.effectiveContext ?? 32_768) : 32_768,
-                ]
-                if m.isLoaded { Self.applyRoPEFields(rope, to: &entry) }
-                return entry
-            }
-        }
-
-        entries += embeddingModels.map {
-            ["id": $0.id, "object": "model", "created": now, "owned_by": "basalt", "is_loaded": true, "task": $0.task.rawValue]
-        }
+        let rope = await orchestrator.ropeStatus
+        let now = Int(Date().timeIntervalSince1970)
+        let inventory = await loadCachedModelRows(loadedId: loadedId)
+        let ramBudget = await resolveRAMBudgetIfNeeded(filter.fitsRAM)
+        let entries = buildListEntries(
+            inventory: inventory,
+            filter: filter,
+            isFiltered: isFiltered,
+            ramBudget: ramBudget,
+            context: ListRenderContext(loadedId: loadedId, rope: rope, now: now)
+        )
         return makeJSONResponse(["object": "list", "data": entries])
     }
 
@@ -297,5 +271,256 @@ extension ModelsController {
         if let effective = status.effectiveContext {
             payload["effective_context"] = effective
         }
+    }
+}
+
+enum ModelRESTFilterParser {
+    private struct ParseState {
+        var raw = ModelFilterRawInput()
+        var q: String?
+        var name: String?
+        var limit: Int?
+    }
+
+    private static let recognizedKeys: Set<String> = [
+        "q", "name", "author", "quant", "bits", "params", "size",
+        "after", "before", "fits_ram", "sort", "order", "direction", "limit",
+    ]
+
+    static func hasAnyFilterParameter(queryString: String?) -> Bool {
+        guard let queryString, !queryString.isEmpty,
+              let items = URLComponents(string: "http://localhost?" + queryString)?.queryItems else {
+            return false
+        }
+        return items.contains { recognizedKeys.contains($0.name.lowercased()) }
+    }
+
+    static func parse(
+        queryString: String?,
+        defaultLimit: Int? = nil,
+        maxLimit: Int = 200,
+        now: Date = Date()
+    ) throws(ModelFilterValidationError) -> ModelFilterQuery {
+        guard let queryString, !queryString.isEmpty else {
+            var empty = ModelFilterQuery()
+            empty.limit = defaultLimit
+            return empty
+        }
+        guard let items = URLComponents(string: "http://localhost?" + queryString)?.queryItems else {
+            throw ModelFilterValidationError.invalidRange(field: "query", raw: queryString)
+        }
+        var state = ParseState()
+        var seenSingletons = Set<String>()
+        for item in items {
+            let key = item.name.lowercased()
+            let value = item.value ?? ""
+            let canonical = key == "order" ? "direction" : key
+            if recognizedKeys.contains(key), key != "author", key != "quant",
+               !seenSingletons.insert(canonical).inserted {
+                throw ModelFilterValidationError.invalidRange(field: key, raw: value)
+            }
+            if !applyFacetItem(key: key, value: value, state: &state) {
+                try applyControlItem(key: key, value: value, maxLimit: maxLimit, state: &state)
+            }
+        }
+        state.raw.search = state.name ?? state.q
+        state.raw.limit = state.limit ?? defaultLimit
+        return try state.raw.build(now: now)
+    }
+
+    private static func applyFacetItem(key: String, value: String, state: inout ParseState) -> Bool {
+        switch key {
+        case "q": if !value.isEmpty { state.q = value }
+        case "name": if !value.isEmpty { state.name = value }
+        case "author": state.raw.authors.append(value)
+        case "quant": state.raw.quantizations.append(value)
+        case "bits": state.raw.bits = value
+        case "params": state.raw.params = value
+        case "size": state.raw.size = value
+        case "after": state.raw.after = value
+        case "before": state.raw.before = value
+        default: return false
+        }
+        return true
+    }
+
+    private static func applyControlItem(
+        key: String,
+        value: String,
+        maxLimit: Int,
+        state: inout ParseState
+    ) throws(ModelFilterValidationError) {
+        switch key {
+        case "fits_ram":
+            if !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                state.raw.fitsRAM = try ModelFilterParsers.parseBoolean(value, field: "fits_ram")
+            }
+        case "sort":
+            state.raw.sort = value
+        case "order", "direction":
+            state.raw.direction = value
+        case "limit":
+            state.limit = try ModelFilterParsers.parseLimit(value, max: maxLimit)
+        default:
+            break
+        }
+    }
+}
+
+extension ModelsController {
+    struct CachedRow {
+        let id: String
+        let sizeBytes: Int64
+        let sizeFormatted: String
+        let isLoaded: Bool
+        let facets: ModelDescriptorFacets
+    }
+
+    struct ListRenderContext {
+        let loadedId: String
+        let rope: ModelRoPEStatus
+        let now: Int
+    }
+
+    func resolveRAMBudgetIfNeeded(_ fitsRAM: Bool) async -> Int64? {
+        guard fitsRAM else { return nil }
+        if let provider = ramBudgetProvider {
+            return await provider()
+        }
+        let resources = await SystemProfiler().detectResources()
+        return MemoryEvaluator.memoryBudget(resources).rawValue
+    }
+
+    struct CachedInventory {
+        let rows: [CachedRow]
+        let byID: [String: CachedRow]
+    }
+
+    func loadCachedModelRows(loadedId: String) async -> CachedInventory {
+        let cached: [CachedModelInfo]
+        if cacheRoot == ModelCache.root {
+            cached = await orchestrator.cachedModels()
+        } else {
+            cached = ModelCache.cachedModels(in: cacheRoot, loadedId: loadedId)
+        }
+        let allRows = cached.map { info in
+            CachedRow(
+                id: info.id,
+                sizeBytes: info.sizeBytes,
+                sizeFormatted: info.sizeFormatted,
+                isLoaded: info.isLoaded,
+                facets: info.facets
+            )
+        }
+        let embeddingIDs = Set(embeddingModels.map(\.id))
+        let byID = Dictionary(allRows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return CachedInventory(rows: allRows.filter { !embeddingIDs.contains($0.id) }, byID: byID)
+    }
+
+    private enum ModelListCandidate {
+        case cached(CachedRow)
+        case embedding(EmbeddingModelInfo, facets: ModelDescriptorFacets)
+
+        var facets: ModelDescriptorFacets {
+            switch self {
+            case .cached(let row): row.facets
+            case .embedding(_, let facets): facets
+            }
+        }
+    }
+
+    func buildListEntries(
+        inventory: CachedInventory,
+        filter: ModelFilterQuery,
+        isFiltered: Bool,
+        ramBudget: Int64?,
+        context: ListRenderContext
+    ) -> [[String: Any]] {
+        var rows = inventory.rows
+        let usedFallback = rows.isEmpty
+        if usedFallback {
+            let hfId = context.loadedId.isEmpty ? defaultModelId : context.loadedId
+            rows = [CachedRow(id: hfId, sizeBytes: 0, sizeFormatted: "0 B", isLoaded: true, facets: ModelFacetExtractor.extract(id: hfId))]
+        } else {
+            rows.sort { a, b in a.isLoaded != b.isLoaded ? a.isLoaded : a.id < b.id }
+        }
+        let embCandidates: [ModelListCandidate] = embeddingModels.map { emb in
+            let facets = inventory.byID[emb.id]?.facets ?? ModelFacetExtractor.extract(id: emb.id)
+            return .embedding(emb, facets: facets)
+        }
+        if !isFiltered {
+            let cachedEntries = rows.map { renderRow($0, usedFallback: usedFallback, context: context) }
+            let embEntries = embCandidates.map { renderCandidate($0, usedFallback: usedFallback, context: context) }
+            return cachedEntries + embEntries
+        }
+        let allCandidates = rows.map(ModelListCandidate.cached) + embCandidates
+        let filtered = ModelFilterMatcher.filterAndSort(
+            allCandidates,
+            by: filter,
+            ramBudgetBytes: ramBudget,
+            facets: \.facets
+        )
+        return filtered.map { renderCandidate($0, usedFallback: usedFallback, context: context) }
+    }
+}
+
+extension ModelsController {
+    private func renderCandidate(
+        _ candidate: ModelListCandidate,
+        usedFallback: Bool,
+        context: ListRenderContext
+    ) -> [String: Any] {
+        switch candidate {
+        case .cached(let row):
+            return renderRow(row, usedFallback: usedFallback, context: context)
+        case .embedding(let emb, let facets):
+            var entry: [String: Any] = [
+                "id": emb.id,
+                "object": "model",
+                "created": context.now,
+                "owned_by": "basalt",
+                "is_loaded": true,
+                "task": emb.task.rawValue,
+            ]
+            Self.applyFacetFields(facets, to: &entry)
+            return entry
+        }
+    }
+
+    private func renderRow(_ row: CachedRow, usedFallback: Bool, context: ListRenderContext) -> [String: Any] {
+        var entry: [String: Any] = [
+            "id": Self.claudeLocalId(from: row.id),
+            "display_name": row.id,
+            "object": "model",
+            "created": context.now,
+            "owned_by": "basalt",
+            "is_loaded": row.isLoaded,
+            "capabilities": Self.defaultCapabilities,
+            "context_window": row.isLoaded ? (context.rope.effectiveContext ?? 32_768) : 32_768,
+        ]
+        if !usedFallback {
+            entry["size_bytes"] = row.sizeBytes
+            entry["size_human"] = row.sizeFormatted
+        }
+        if row.isLoaded { Self.applyRoPEFields(context.rope, to: &entry) }
+        Self.applyFacetFields(row.facets, to: &entry)
+        return entry
+    }
+
+    static func applyFacetFields(_ facets: ModelDescriptorFacets, to payload: inout [String: Any]) {
+        if !facets.author.isEmpty { payload["author"] = facets.author }
+        if let quant = facets.quantization { payload["quantization"] = quant }
+        if !facets.quantizationAliases.isEmpty { payload["quantization_aliases"] = facets.quantizationAliases }
+        if let bits = facets.bitWidth { payload["bits"] = bits }
+        if let params = facets.parameterBillions { payload["parameter_billions"] = params }
+        if let modified = facets.effectiveDate {
+            payload["modified_at"] = iso8601String(modified)
+        }
+    }
+
+    static func iso8601String(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.string(from: date)
     }
 }

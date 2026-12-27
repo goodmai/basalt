@@ -1,6 +1,7 @@
 import BasaltCore
 import Foundation
 import MLX
+import MLXLMCommon
 
 public struct PartitionedTopKSamplerConfig: Sendable, Equatable {
     public var topK: Int
@@ -294,5 +295,140 @@ extension PartitionedTopKSamplerKernel {
             if u < cum { return top[i].id }
         }
         return top[keep - 1].id
+    }
+}
+
+package final class PartitionedTopKSampler: LogitSampler {
+    package static let minVocabSize = 256
+    package static let maxSupportedTopK = 64
+
+    package let temperature: Float
+    package let topP: Float
+    package let topK: Int
+    package let minP: Float
+    package let explicitSeed: UInt64?
+    package let effectiveSeed: UInt64
+    package let fallback: any LogitSampler
+    private var positionCounter: UInt64 = 0
+    package private(set) var kernelDispatchCount = 0
+    package private(set) var fallbackDispatchCount = 0
+
+    package init(parameters: GenerateParameters, fallback: any LogitSampler) {
+        self.temperature = parameters.temperature
+        self.topP = parameters.topP
+        self.topK = max(0, parameters.topK)
+        self.minP = max(0.0, parameters.minP)
+        self.explicitSeed = parameters.seed
+        self.effectiveSeed = parameters.seed ?? UInt64.random(in: 0 ... UInt64.max)
+        self.fallback = fallback
+    }
+
+    package static func resolveSampler(
+        processor: (any LogitProcessor)?,
+        parameters: GenerateParameters
+    ) -> any LogitSampler {
+        let stock = parameters.sampler()
+        guard supportsParameters(parameters), supportsProcessor(processor) else {
+            return stock
+        }
+        return PartitionedTopKSampler(parameters: parameters, fallback: stock)
+    }
+
+    package static func supportsParameters(_ parameters: GenerateParameters) -> Bool {
+        guard parameters.temperature > 0,
+              parameters.temperature.isFinite,
+              parameters.topP.isFinite,
+              parameters.topP >= 0,
+              parameters.topP <= 1,
+              parameters.minP.isFinite,
+              parameters.minP >= 0,
+              parameters.minP <= 1,
+              parameters.topK >= 0,
+              parameters.topK <= maxSupportedTopK else {
+            return false
+        }
+        let usesTopP = parameters.topP > 0 && parameters.topP < 1
+        let usesTopK = parameters.topK > 0
+        return usesTopK && !usesTopP
+    }
+
+    package static func supportsProcessor(_ processor: (any LogitProcessor)?) -> Bool {
+        guard let processor else { return true }
+        if let chain = processor as? LogitProcessorChain {
+            return supportsChain(chain)
+        }
+        if let anchored = processor as? PromptAnchoredProcessor {
+            return supportsChain(anchored.chain)
+        }
+        return supportsSingleProcessor(processor)
+    }
+
+    private static func supportsChain(_ chain: LogitProcessorChain) -> Bool {
+        guard !chain.hasForcedSource, !chain.hasDecodeHook else { return false }
+        return chain.stages.allSatisfy(supportsStage)
+    }
+
+    private static func supportsStage(_ stage: LogitStage) -> Bool {
+        switch stage {
+        case .nonFiniteGuard, .penalty, .repetition, .presence:
+            return true
+        case .other(let inner):
+            return supportsProcessor(inner)
+        case .dry, .logitProbe, .noRepeatNGram, .confidence, .jsonConstraint,
+             .excludeTopChoices, .dynamicTemperature, .reasoningLoop, .decodeHook:
+            return false
+        }
+    }
+
+    private static func supportsSingleProcessor(_ processor: any LogitProcessor) -> Bool {
+        if processor is NonFiniteLogitGuard
+            || processor is PenaltyProcessor
+            || processor is RepetitionContext
+            || processor is PresencePenaltyContext
+            || processor is FrequencyPenaltyContext
+            || processor is GeneratedTokensPresencePenalty {
+            return true
+        }
+        if let biasProcessor = processor as? LogitBiasProcessor {
+            return biasProcessor.bias.entries.allSatisfy(\.bias.isFinite)
+        }
+        return false
+    }
+
+    package func shouldUseKernel(logits: MLXArray, device: Device = Device.defaultDevice()) -> Bool {
+        guard device == .gpu,
+              logits.ndim >= 1,
+              logits.size > 0,
+              topK > 0,
+              !(topP > 0 && topP < 1),
+              FusedGPUSamplerKernel.supportedDTypes.contains(logits.dtype) else {
+            return false
+        }
+        let vocab = logits.dim(-1)
+        guard vocab >= Self.minVocabSize else { return false }
+        let parts = max(1, (vocab + PartitionedTopKSamplerKernel.maxPartWidth - 1) / PartitionedTopKSamplerKernel.maxPartWidth)
+        let maxKForVocab = max(1, min(Self.maxSupportedTopK, PartitionedTopKSamplerKernel.maxPartWidth / parts))
+        if topK > maxKForVocab { return false }
+        return true
+    }
+
+    package func sample(logits: MLXArray) -> MLXArray {
+        guard shouldUseKernel(logits: logits) else {
+            fallbackDispatchCount += 1
+            return fallback.sample(logits: logits)
+        }
+        let vocab = logits.dim(-1)
+        let rows = max(1, logits.size / vocab)
+        let stepPosition = positionCounter
+        positionCounter &+= UInt64(rows)
+        kernelDispatchCount += 1
+        let config = PartitionedTopKSamplerConfig(
+            topK: topK > 0 ? topK : Self.maxSupportedTopK,
+            topP: topP,
+            minP: minP,
+            temperature: temperature,
+            seed: effectiveSeed
+        ).withPosition(stepPosition)
+        return PartitionedTopKSamplerKernel.sample(logits: logits, config: config, useMetal: true)
     }
 }

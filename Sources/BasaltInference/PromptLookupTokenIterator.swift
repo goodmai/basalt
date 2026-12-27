@@ -28,6 +28,9 @@ struct PromptLookupTokenIterator: TokenIteratorProtocol {
     var evaluatedModel: (any LanguageModel)? { model }
 
     var history: [Int]
+    var suffixIndex: TrigramSuffixIndex
+    var suffixIndexCapacity: Int
+    var lastRoundMs: Double = 0.0
     var inFlight: DecodedStep?
     private(set) var recycling = TokenRecyclingTable(vocabularySize: 0)
     var wscDrafter: WSCSpeculativeDrafter?
@@ -78,6 +81,11 @@ struct PromptLookupTokenIterator: TokenIteratorProtocol {
         self.sampler = decoding.sampler
         self.maxTokens = decoding.maxTokens
         self.history = prompt.history
+        let indexCap = Swift.max(prompt.history.count * 2, 16_384)
+        self.suffixIndexCapacity = indexCap
+        var builtIndex = TrigramSuffixIndex(minMatch: self.minNGram, maxMatch: Self.ngramSizes.first ?? 5, capacityTokens: indexCap)
+        builtIndex.append(prompt.history)
+        self.suffixIndex = builtIndex
         self.forwardProbe = decoding.forwardProbe
         if lookup.draftCostsPath != nil || lookup.lookupChain {
             self.backoffs.costPolicy = SpeculativeCostPolicy.loadConfigured(
@@ -214,6 +222,7 @@ extension PromptLookupTokenIterator {
 
     mutating func accept(_ tokens: [Int]) {
         history += tokens
+        appendSuffixIndex(tokens)
         pending = tokens
         pendingIndex = 0
         warmWSCTier1IfNeeded()
@@ -221,10 +230,22 @@ extension PromptLookupTokenIterator {
 
     mutating func acceptOne(_ token: Int) {
         history.append(token)
+        appendSuffixIndex([token])
         pending.removeAll(keepingCapacity: true)
         pending.append(token)
         pendingIndex = 0
         warmWSCTier1IfNeeded()
+    }
+
+    private mutating func appendSuffixIndex(_ tokens: [Int]) {
+        guard !tokens.isEmpty else { return }
+        if history.count > suffixIndexCapacity {
+            suffixIndexCapacity = Swift.max(suffixIndexCapacity * 2, history.count * 2)
+            suffixIndex = TrigramSuffixIndex(minMatch: minNGram, maxMatch: Self.ngramSizes.first ?? 5, capacityTokens: suffixIndexCapacity)
+            suffixIndex.append(history)
+            return
+        }
+        suffixIndex.append(tokens)
     }
 }
 
@@ -244,15 +265,23 @@ extension PromptLookupTokenIterator {
     mutating func lookupDraft(remaining: Int) -> [Int] {
         guard speculativeLookup && backoffs.lookup.allowsDraft else { return [] }
         let limit = replaysRejections && backoffs.lookup.probing ? Self.replayedProbeLimit : backoffs.lookup.effectiveLimit(lookupOptions.draftConditions ?? .live)
-        let raw = Self.draft(after: history, limit: Swift.min(limit, remaining - 1, draftRoom), minNGram: minNGram)
+        let cap = Swift.min(limit, remaining - 1, draftRoom)
+        let raw = Self.draftIndexed(history: history, index: &suffixIndex, limit: cap, minNGram: minNGram)
         guard !raw.isEmpty, backoffs.costPolicy != nil else { return raw }
-        let keep = backoffs.adaptiveLookupLimit(
-            contextPosition: history.count,
-            availableLookup: raw.count,
-            matchLength: raw.count,
-            fallback: raw.count
-        )
+        let keep = backoffs.adaptiveLookupLimit(contextPosition: history.count, availableLookup: raw.count, matchLength: raw.count, fallback: raw.count)
         return Array(raw.prefix(keep))
+    }
+
+    static func draftIndexed(history: [Int], index: inout TrigramSuffixIndex, limit: Int, minNGram: Int = 3) -> [Int] {
+        guard limit > 0, history.count > Swift.max(3, minNGram) else { return [] }
+        let candidate = index.propose(maxCount: limit)
+        if candidate.isEmpty {
+            return (minNGram <= 3 || index.lastMatchLength == 0) ? [] : draft(after: history, limit: limit, minNGram: minNGram)
+        }
+        if candidate.count == limit, index.lastMatchLength >= (ngramSizes.first ?? 5) {
+            return candidate.map(Int.init)
+        }
+        return draft(after: history, limit: limit, minNGram: minNGram)
     }
 
     mutating func decode(remaining: Int) {
@@ -348,6 +377,7 @@ struct RecurrentCheckpoint {
 
 extension PromptLookupTokenIterator {
     mutating func speculate(_ plan: WSCDraftPlan) {
+        let roundStart = ContinuousClock.now
         let draft = plan.tokens
         let roundAdapter = stagesRounds ? BasaltCacheRoundAdapter(cache, maximumPositions: draft.count + 1) : nil
         if stagesRounds && roundAdapter == nil { emitFallbackStep(); return }
@@ -388,8 +418,12 @@ extension PromptLookupTokenIterator {
         commitSpeculatedCache(
             roundAdapter: roundAdapter, checkpoints: recurrentCheckpoints,
             fed: fed, emitted: emitted, draftCount: draft.count)
+        let elapsed = roundStart.duration(to: .now)
+        let roundMs = Swift.max(1e-6, Double(elapsed.components.seconds) * 1_000.0 + Double(elapsed.components.attoseconds) * 1e-15)
+        lastRoundMs = roundMs
         recordSpeculatedRound(
-            plan: plan, fedCount: fed.count, emitted: emitted, matchedDrafts: matchedDrafts, replayed: replays)
+            plan: plan, fedCount: fed.count, emitted: emitted, matchedDrafts: matchedDrafts,
+            replayed: replays, roundMs: roundMs)
     }
 
     mutating func commitSpeculatedCache(
@@ -439,7 +473,7 @@ extension PromptLookupTokenIterator {
     }
 
     fileprivate mutating func recordSpeculatedRound(
-        plan: WSCDraftPlan, fedCount: Int, emitted: [Int], matchedDrafts: Int, replayed: Bool
+        plan: WSCDraftPlan, fedCount: Int, emitted: [Int], matchedDrafts: Int, replayed: Bool, roundMs: Double
     ) {
         let draftCount = plan.tokens.count
         let acceptedDrafts = emitted.count - 1
@@ -459,12 +493,8 @@ extension PromptLookupTokenIterator {
         backoffs.recordRound(tier: plan.tier, acceptedDrafts: matchedDrafts, draftCount: draftCount, replayed: replayed)
         if backoffs.costPolicy != nil {
             backoffs.recordCostObservation(
-                lookup: plan.tier == .promptLookup,
-                contextPosition: history.count,
-                drafted: draftCount,
-                accepted: acceptedDrafts,
-                matchLength: draftCount,
-                roundMs: 0.0
+                lookup: plan.tier == .promptLookup, contextPosition: history.count,
+                drafted: draftCount, accepted: acceptedDrafts, matchLength: draftCount, roundMs: roundMs
             )
         }
         ConfidenceProbeRecorder.recordDraftRound(through: processor, accepted: matchedDrafts, drafted: draftCount)

@@ -8,9 +8,14 @@ final class Inkling2CompiledSteps {
     var post: [Bool: ([MLXArray]) -> [MLXArray]] = [:]
     var fingerprint: [ObjectIdentifier] = []
     var fusedRelPos = false
+    var generation: UInt64 = 0
 
-    func reset(to fingerprint: [ObjectIdentifier], fusedRelPos: Bool) {
-        (pre, post, self.fingerprint, self.fusedRelPos) = ([:], [:], fingerprint, fusedRelPos)
+    func needsReset(fingerprint: [ObjectIdentifier], fusedRelPos: Bool, generation: UInt64) -> Bool {
+        fingerprint != self.fingerprint || self.fusedRelPos != fusedRelPos || self.generation != generation
+    }
+
+    func reset(to fingerprint: [ObjectIdentifier], fusedRelPos: Bool, generation: UInt64 = 0) {
+        (pre, post, self.fingerprint, self.fusedRelPos, self.generation) = ([:], [:], fingerprint, fusedRelPos, generation)
     }
 }
 
@@ -62,8 +67,9 @@ extension Inkling2DecoderLayer {
     func compiledDecode(_ hidden: MLXArray, blocks: MLXArray?, cache: KVCache?, conv: ArraysCache?, messages: MLXArray?) -> (MLXArray, MLXArray?)? {
         guard let print = stepFingerprint() else { return nil }
         let fusedRelPos = attention.supportsFusedRelPos
-        if print != steps.fingerprint || steps.fusedRelPos != fusedRelPos {
-            steps.reset(to: print, fusedRelPos: fusedRelPos)
+        let generation = combinedParameterGeneration
+        if steps.needsReset(fingerprint: print, fusedRelPos: fusedRelPos, generation: generation) {
+            steps.reset(to: print, fusedRelPos: fusedRelPos, generation: generation)
         }
         let hasMessages = messages != nil
         let start = cache?.offset ?? 0

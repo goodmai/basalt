@@ -16,6 +16,26 @@ protocol Qwen4SlotCache: AnyObject {
 extension ArraysCache: Qwen4SlotCache {}
 extension Qwen4GDNCache: Qwen4SlotCache {}
 
+package struct Qwen4PLEHostHistoryMirror {
+    private weak var cache: AnyObject?
+    private weak var slotArray: MLXArray?
+    package private(set) var history: [Int64] = []
+
+    package func matchingHistory(for cache: AnyObject, slot: MLXArray) -> [Int64]? {
+        guard let cachedObj = self.cache, let cachedSlot = self.slotArray,
+              cachedObj === cache, cachedSlot === slot else { return nil }
+        return history
+    }
+
+    package mutating func store(cache: AnyObject, slot: MLXArray, history: [Int64]) {
+        (self.cache, self.slotArray, self.history) = (cache, slot, history)
+    }
+
+    package mutating func clearIfMatching(_ cache: AnyObject) {
+        if let cachedObj = self.cache, cachedObj === cache { (self.cache, slotArray, history) = (nil, nil, []) }
+    }
+}
+
 package final class Qwen4MoePLEEmbedding: Module {
     @ModuleInfo(key: "ngram_embedding") var ngramEmbedding: [Embedding]
 
@@ -31,6 +51,9 @@ package final class Qwen4MoePLEEmbedding: Module {
     let layerMultipliers: [Int64]
     package var rowStore: NGramRowStore?
     package let pendingChunkPrefetch = Qwen4PLEChunkPrefetchSlot()
+    package var hostHistoryMirror = Qwen4PLEHostHistoryMirror()
+    package private(set) var hostHistoryMirrorHits: Int = 0
+    package private(set) var gpuHistorySyncFallbacks: Int = 0
 
     package init(_ config: Qwen4ExpConfiguration, pleLayerIndex: Int) {
         self.ngramSize = config.pleNGramSize
@@ -106,7 +129,12 @@ package final class Qwen4MoePLEEmbedding: Module {
     }
 
     package func callAsFunction(tokenIds: MLXArray, cache: KVCache?) -> MLXArray {
+        let pendingNext = pendingChunkPrefetch.nextHistory
         if let prefetched = consumeMatchingChunkPrefetch(tokenIds: tokenIds, cache: cache) {
+            if let pendingNext, pendingNext.count == contextLen,
+               let engramCache = Self.engramArraysCache(cache), let slot = engramCache[3] {
+                hostHistoryMirror.store(cache: engramCache, slot: slot, history: pendingNext)
+            }
             return prefetched
         }
         if let rowStore, tokenIds.size == 1, let fast = lookupSingleTokenFromRowStore(
@@ -114,7 +142,11 @@ package final class Qwen4MoePLEEmbedding: Module {
         ) {
             return fast
         }
+        let mirroredHistory = prepareRowStoreBatchHistory(tokenIds: tokenIds, cache: cache)
         let localRows = localHeadIndices(tokenIds: tokenIds, cache: cache)
+        if let mirroredHistory {
+            writeMirroredHostHistory(mirroredHistory, cache: cache)
+        }
         if let rowStore {
             let offsets = MLXArray(headOffsets.map(Int64.init)).reshaped(1, 1, totalHeads)
             let globalRows = localRows + offsets
@@ -143,12 +175,12 @@ package final class Qwen4MoePLEEmbedding: Module {
         rowStore: NGramRowStore
     ) -> MLXArray? {
         let current = tokenIds.asType(.int64).item(Int64.self)
-        let prev = readEngramHostHistory(cache: cache)
+        let prev = readMirroredHostHistory(cache: cache)
         var history = prev
         history.append(current)
         let globalRows = hostGlobalRowIDs(history: history, current: current)
         guard let gathered = try? rowStore.lookup(globalRows) else { return nil }
-        writeEngramHostHistory(Array(history.suffix(contextLen)), cache: cache)
+        writeMirroredHostHistory(Array(history.suffix(contextLen)), cache: cache)
         return gathered.reshaped(1, 1, pleEmbedDim)
     }
 
@@ -226,6 +258,53 @@ extension Qwen4MoePLEEmbedding {
     static func engramArraysCache(_ cache: KVCache?) -> (any Qwen4SlotCache)? {
         guard !(cache is MambaCache) else { return nil }
         return cache as? any Qwen4SlotCache
+    }
+
+    package func readMirroredHostHistory(cache: KVCache?) -> [Int64] {
+        guard let engramCache = Self.engramArraysCache(cache) else {
+            return [Int64](repeating: eosTokenId, count: contextLen)
+        }
+        guard let slot = engramCache[3], slot.size == contextLen else {
+            hostHistoryMirror.clearIfMatching(engramCache)
+            return [Int64](repeating: eosTokenId, count: contextLen)
+        }
+        if let gdn = cache as? Qwen4GDNCache, let host = gdn.engramHostHistory, host.count == contextLen {
+            hostHistoryMirror.store(cache: engramCache, slot: slot, history: host)
+            hostHistoryMirrorHits += 1
+            return host
+        }
+        if let mirrored = hostHistoryMirror.matchingHistory(for: engramCache, slot: slot), mirrored.count == contextLen {
+            hostHistoryMirrorHits += 1
+            return mirrored
+        }
+        gpuHistorySyncFallbacks += 1
+        let decoded = readEngramHostHistory(cache: cache)
+        hostHistoryMirror.store(cache: engramCache, slot: slot, history: decoded)
+        return decoded
+    }
+
+    package func writeMirroredHostHistory(_ nextHistory: [Int64], cache: KVCache?) {
+        writeEngramHostHistory(nextHistory, cache: cache)
+        if let engramCache = Self.engramArraysCache(cache), let slot = engramCache[3] {
+            hostHistoryMirror.store(cache: engramCache, slot: slot, history: nextHistory)
+        }
+    }
+
+    fileprivate func prepareRowStoreBatchHistory(tokenIds: MLXArray, cache: KVCache?) -> [Int64]? {
+        guard rowStore != nil, Self.engramArraysCache(cache) != nil, tokenIds.size > 0,
+              tokenIds.ndim == 1 || (tokenIds.ndim == 2 && tokenIds.dim(0) == 1)
+        else { return nil }
+        let seqLen = tokenIds.size
+        let flat = tokenIds.reshaped(-1)
+        if seqLen >= contextLen {
+            let tail = flat[(seqLen - contextLen)...].asType(.int64)
+            eval(tail)
+            return tail.asArray(Int64.self)
+        }
+        let prev = readMirroredHostHistory(cache: cache)
+        let incoming = flat.asType(.int64)
+        eval(incoming)
+        return Array((prev + incoming.asArray(Int64.self)).suffix(contextLen))
     }
 }
 

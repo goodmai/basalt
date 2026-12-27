@@ -190,6 +190,29 @@ public struct ModelScopeModelSummary: Codable, Sendable, Equatable {
     public let likes: Int
     public let source: ModelRegistrySource
     public let alreadyDownloaded: Bool
+    public var modifiedAt: Date? = nil
+    public var createdAt: Date? = nil
+    public var sizeBytes: Int64? = nil
+    public var tags: [String] = []
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, downloads, likes, source, alreadyDownloaded
+        case modifiedAt, createdAt, sizeBytes, tags
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        downloads = try c.decode(Int.self, forKey: .downloads)
+        likes = try c.decode(Int.self, forKey: .likes)
+        source = try c.decode(ModelRegistrySource.self, forKey: .source)
+        alreadyDownloaded = try c.decode(Bool.self, forKey: .alreadyDownloaded)
+        modifiedAt = try c.decodeIfPresent(Date.self, forKey: .modifiedAt)
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt)
+        sizeBytes = try c.decodeIfPresent(Int64.self, forKey: .sizeBytes)
+        tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+    }
 
     public init(
         id: String,
@@ -331,7 +354,15 @@ public actor ModelScopeHubClient {
             }
             let downloads = (item["Downloads"] as? Int) ?? (item["downloads"] as? Int) ?? 0
             let likes = (item["Stars"] as? Int) ?? (item["Likes"] as? Int) ?? (item["likes"] as? Int) ?? 0
-            return ModelScopeModelSummary(
+            let modifiedAt = parseTimestamp(
+                item["LastUpdatedTime"] ?? item["GmtModified"] ?? item["lastUpdatedTime"] ?? item["lastModified"]
+            )
+            let createdAt = parseTimestamp(
+                item["CreatedTime"] ?? item["GmtCreate"] ?? item["createdTime"] ?? item["createdAt"]
+            )
+            let sizeBytes = parseByteCount(item["Size"] ?? item["ModelSize"] ?? item["TotalFileSize"] ?? item["sizeBytes"])
+            let tags = parseTags(item["Tags"] ?? item["tags"])
+            var summary = ModelScopeModelSummary(
                 id: id,
                 name: name ?? id,
                 downloads: downloads,
@@ -339,6 +370,11 @@ public actor ModelScopeHubClient {
                 source: .modelScope,
                 alreadyDownloaded: localInventory.contains(id)
             )
+            summary.modifiedAt = modifiedAt
+            summary.createdAt = createdAt
+            summary.sizeBytes = sizeBytes
+            summary.tags = tags
+            return summary
         }
     }
 
@@ -386,5 +422,90 @@ public actor ModelScopeHubClient {
     private static func isMMProj(_ path: String) -> Bool {
         let name = (path as NSString).lastPathComponent.lowercased()
         return name.contains("mmproj") && name.hasSuffix(".gguf")
+    }
+}
+
+extension ModelScopeModelSummary {
+    public var facets: ModelDescriptorFacets {
+        ModelFacetExtractor.extract(
+            id: id,
+            tags: tags,
+            metadata: ModelFacetMetadata(
+                sizeBytes: sizeBytes,
+                modifiedAt: modifiedAt,
+                createdAt: createdAt,
+                downloads: downloads,
+                likes: likes
+            )
+        )
+    }
+}
+
+extension ModelScopeHubClient {
+    public static func validateFilter(_ filter: ModelFilterQuery) throws(HubMirrorError) {
+        if filter.sizeBytes != nil || filter.sort == .size {
+            throw .invalidResponse("ModelScope listing lacks byte-size metadata; remove --size / --sort size")
+        }
+    }
+
+    public func searchModels(
+        filter: ModelFilterQuery,
+        localInventory: Set<String> = [],
+        ramBudgetBytes: Int64? = nil
+    ) async throws(HubMirrorError) -> [ModelScopeModelSummary] {
+        try Self.validateFilter(filter)
+        let requestedLimit = min(max(filter.limit ?? 20, 1), 100)
+        let fetchLimit = filter.needsClientSideFiltering
+            ? min(max(requestedLimit * 4, 40), 100)
+            : requestedLimit
+        let raw = try await searchModels(
+            query: filter.searchForPushdown ?? "",
+            limit: fetchLimit,
+            localInventory: localInventory
+        )
+        var effective = filter
+        effective.limit = requestedLimit
+        return ModelFilterMatcher.filterAndSort(
+            raw,
+            by: effective,
+            ramBudgetBytes: ramBudgetBytes,
+            facets: \.facets
+        )
+    }
+
+    private static func parseTimestamp(_ raw: Any?) -> Date? {
+        guard let raw else { return nil }
+        if let str = raw as? String {
+            if let iso = ModelFilterParsers.parseISO8601(str) { return iso }
+            if let num = Double(str), num.isFinite, num > 0 {
+                return Date(timeIntervalSince1970: num > 100_000_000_000 ? num / 1_000.0 : num)
+            }
+            return nil
+        }
+        if let num = raw as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() {
+            let val = num.doubleValue
+            guard val.isFinite, val > 0 else { return nil }
+            return Date(timeIntervalSince1970: val > 100_000_000_000 ? val / 1_000.0 : val)
+        }
+        return nil
+    }
+
+    private static func parseByteCount(_ raw: Any?) -> Int64? {
+        guard let raw else { return nil }
+        if let n = raw as? Int64, n > 0 { return n }
+        if let n = raw as? Int, n > 0 { return Int64(n) }
+        if let num = raw as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() {
+            let v = num.int64Value
+            return v > 0 ? v : nil
+        }
+        return nil
+    }
+
+    private static func parseTags(_ raw: Any?) -> [String] {
+        if let arr = raw as? [String] { return arr }
+        if let dicts = raw as? [[String: Any]] {
+            return dicts.compactMap { ($0["Name"] as? String) ?? ($0["name"] as? String) }
+        }
+        return []
     }
 }

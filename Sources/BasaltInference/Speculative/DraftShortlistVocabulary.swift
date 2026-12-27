@@ -82,15 +82,18 @@ public struct DraftShortlistVocabulary {
     public let mask: DraftShortlistMask
     public let draftHead: Linear
     public let shortlistToGlobalArray: MLXArray
+    public let globalToShortlistArray: MLXArray
     public let sourcePath: String?
 
     private init(mask: DraftShortlistMask, draftHead: Linear, sourcePath: String?) {
         let idArray = MLXArray(mask.shortlistToGlobalIDs.map { Int32($0) })
+        let inverseArray = MLXArray(mask.globalToShortlistIDs.map { Int32($0) })
         eval(draftHead)
-        eval(idArray)
+        eval(idArray, inverseArray)
         self.mask = mask
         self.draftHead = draftHead
         self.shortlistToGlobalArray = idArray
+        self.globalToShortlistArray = inverseArray
         self.sourcePath = sourcePath
     }
 

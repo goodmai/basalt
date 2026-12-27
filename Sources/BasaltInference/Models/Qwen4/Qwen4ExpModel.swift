@@ -361,15 +361,29 @@ public final class Qwen4ExpTextModel: Module {
         try super.updateModule(key: key, value)
     }
 
-    package func newLayerCaches() -> [any KVCache] {
+    package func newLayerCaches(parameters: GenerateParameters? = nil) -> [any KVCache] {
+        let kvQuantMode = Qwen4Model.resolvedQSAKVQuantMode(for: parameters)
         if let loopBridge, loopBridge.config.numPasses > 1 {
-            return loopedLayerCaches(bridge: loopBridge)
+            return Self.applyingKVQuantMode(kvQuantMode, to: loopedLayerCaches(bridge: loopBridge))
         }
-        return layers.map { layer in
+        return layers.map { layer -> any KVCache in
             if layer.isLinear {
                 return Qwen4GDNCache()
             }
-            return Qwen4QSACache(compressRatio: configuration.base.indexerCompressRatio)
+            return Qwen4QSACache(compressRatio: configuration.base.indexerCompressRatio, kvQuantMode: kvQuantMode)
+        }
+    }
+
+    private static func applyingKVQuantMode(_ mode: Qwen4QSAKVQuantMode, to caches: [any KVCache]) -> [any KVCache] {
+        guard mode != .fp16 else { return caches }
+        var remapped: [ObjectIdentifier: Qwen4QSACache] = [:]
+        return caches.map { cache in
+            guard let qsa = cache as? Qwen4QSACache else { return cache }
+            let id = ObjectIdentifier(qsa)
+            if let existing = remapped[id] { return existing }
+            let replacement = Qwen4QSACache(compressRatio: qsa.compressRatio, kvQuantMode: mode)
+            remapped[id] = replacement
+            return replacement
         }
     }
 }
@@ -494,8 +508,8 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Lo
         projectLogits(model(inputs, cache: cache, probe: probe ?? currentBasaltForwardProbe))
     }
 
-    public func newCache(parameters _: GenerateParameters?) throws -> [any KVCache] {
-        model.newLayerCaches()
+    public func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {
+        model.newLayerCaches(parameters: parameters)
     }
 
     public func prepare(

@@ -88,7 +88,7 @@ struct MTPPrefix: Sendable {
     }
 }
 
-final class GreedyDraftingMTPDrafter: Module, StatefulMTPDrafterModel {
+final class GreedyDraftingMTPDrafter: Module, StatefulMTPDrafterModel, ConfidenceMTPDrafterModel {
     let inner: any StatefulMTPDrafterModel
     private let maxBlockSizeOverride: Int?
     private let argMax = ArgMaxSampler()
@@ -121,12 +121,27 @@ final class GreedyDraftingMTPDrafter: Module, StatefulMTPDrafterModel {
         inner.draftBlock(target: target, input: input, state: &state, sampler: argMax)
     }
 
+    func draftBlockWithConfidence(
+        target: any LanguageModel,
+        input: MTPDraftInput,
+        state: inout MTPDrafterState?,
+        sampler _: any LogitSampler
+    ) -> (tokens: MLXArray, confidences: [Float]) {
+        if let confident = inner as? any ConfidenceMTPDrafterModel {
+            return confident.draftBlockWithConfidence(target: target, input: input, state: &state, sampler: argMax)
+        }
+        var active = state ?? inner.makeState(parameters: nil)
+        let tokens = inner.draftBlock(target: target, input: input, state: &active, sampler: argMax)
+        state = active
+        return (tokens, Array(repeating: Float(1.0), count: tokens.size))
+    }
+
     func commitDrafterState(target: any LanguageModel, input: MTPCommitInput, state: inout MTPDrafterState, sampler _: any LogitSampler) {
         inner.commitDrafterState(target: target, input: input, state: &state, sampler: argMax)
     }
 }
 
-final class ProbingMTPDrafter: Module, StatefulMTPDrafterModel {
+final class ProbingMTPDrafter: Module, StatefulMTPDrafterModel, ConfidenceMTPDrafterModel {
     let inner: any StatefulMTPDrafterModel
     let probe: ConfidenceProbe
 
@@ -156,6 +171,21 @@ final class ProbingMTPDrafter: Module, StatefulMTPDrafterModel {
 
     func draftBlock(target: any LanguageModel, input: MTPDraftInput, state: inout MTPDrafterState, sampler: any LogitSampler) -> MLXArray {
         inner.draftBlock(target: target, input: input, state: &state, sampler: sampler)
+    }
+
+    func draftBlockWithConfidence(
+        target: any LanguageModel,
+        input: MTPDraftInput,
+        state: inout MTPDrafterState?,
+        sampler: any LogitSampler
+    ) -> (tokens: MLXArray, confidences: [Float]) {
+        if let confident = inner as? any ConfidenceMTPDrafterModel {
+            return confident.draftBlockWithConfidence(target: target, input: input, state: &state, sampler: sampler)
+        }
+        var active = state ?? inner.makeState(parameters: nil)
+        let tokens = inner.draftBlock(target: target, input: input, state: &active, sampler: sampler)
+        state = active
+        return (tokens, Array(repeating: Float(1.0), count: tokens.size))
     }
 
     func commitDrafterState(target: any LanguageModel, input: MTPCommitInput, state: inout MTPDrafterState, sampler: any LogitSampler) {

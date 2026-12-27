@@ -20,8 +20,10 @@ struct SearchSubcommand: AsyncParsableCommand {
     @Flag(name: .long, help: "Output JSON")
     var json: Bool = false
 
-    @Argument(help: "Search query")
-    var query: String
+    @OptionGroup var filter: ModelFilterOptions
+
+    @Argument(help: "Search query (optional when filter flags are set)")
+    var query: String?
 
     func validate() throws {
         guard let parsed = ModelRegistrySource(parsing: source), parsed != .local else {
@@ -34,17 +36,23 @@ struct SearchSubcommand: AsyncParsableCommand {
 
     mutating func run() async throws {
         guard let registry = ModelRegistrySource(parsing: source) else { throw ExitCode.failure }
+        let filterQuery = try filter.toQuery(search: query, limit: limit)
+        let ramBudget = await ModelFilterPicker.currentRAMBudgetBytes(whenNeeded: filterQuery.fitsRAM)
         switch registry {
         case .huggingFace:
             let config = try HubMirrorConfig.resolved(hfOverride: mirror)
             let hub = HuggingFaceHub(endpoint: config.effectiveHFEndpoint)
-            let models = try await hub.listModels(search: query, limit: limit)
+            let models = try await hub.searchCatalog(filter: filterQuery, ramBudgetBytes: ramBudget)
             if json { try printJSON(models) } else { printModelTable(models) }
         case .modelScope:
             let config = try HubMirrorConfig.resolved(msOverride: mirror)
             let client = ModelScopeHubClient(config: config, token: BasaltEnvironment.live.msToken)
             let localIDs = Set(ModelCache.localModels().map(\.id))
-            let models = try await client.searchModels(query: query, limit: limit, localInventory: localIDs)
+            let models = try await client.searchModels(
+                filter: filterQuery,
+                localInventory: localIDs,
+                ramBudgetBytes: ramBudget
+            )
             if json {
                 try printJSON(models)
             } else {
@@ -80,14 +88,20 @@ struct PullSubcommand: AsyncParsableCommand {
     @Flag(name: .customLong("require-verified"), help: "Require SHA-256 verification")
     var requireVerified: Bool = false
 
-    @Argument(help: "Repository ID (org/name)")
-    var repo: String
+    @OptionGroup var filter: ModelFilterOptions
+
+    @Argument(help: "Repository ID (org/name; optional when filter flags or --pick are set)")
+    var repo: String?
 
     func validate() throws {
         guard let parsed = ModelRegistrySource(parsing: source), parsed != .local else {
             throw ValidationError("--source must be 'hf' or 'ms'")
         }
-        try HubMirrorConfig.validateRepoId(repo)
+        if let repo {
+            try HubMirrorConfig.validateRepoId(repo)
+        } else if !filter.hasSelectionTrigger {
+            throw ValidationError("Pass a repository ID (org/name) or filter flags / --pick to choose a model.")
+        }
         if let mirror {
             try HubMirrorConfig.validateBaseURL(mirror)
         }
@@ -99,24 +113,76 @@ struct PullSubcommand: AsyncParsableCommand {
             hfOverride: registry == .huggingFace ? mirror : nil,
             msOverride: registry == .modelScope ? mirror : nil
         )
+        let resolvedRepo: String
+        if let explicit = repo {
+            resolvedRepo = explicit
+        } else {
+            guard let picked = try await pickRepository(registry: registry, config: config) else {
+                print("Cancelled.")
+                return
+            }
+            resolvedRepo = picked
+        }
         let queue = DownloadQueueStore()
-        let dest = ModelCache.cacheDir(for: repo)
+        let dest = ModelCache.cacheDir(for: resolvedRepo)
         let job = try await queue.enqueue(DownloadJobItem(
             source: registry,
-            repoId: repo,
+            repoId: resolvedRepo,
             destinationPath: dest.path,
             mirrorURL: registry == .huggingFace ? config.hfMirrorURL : config.msMirrorURL,
             selectedFiles: files
         ))
         if queueOnly || registry == .modelScope {
             let path = await queue.fileURL.path
-            printSuccess("Enqueued \(repo) (\(registry.rawValue)) as job \(job.id) → \(path)")
+            printSuccess("Enqueued \(resolvedRepo) (\(registry.rawValue)) as job \(job.id) → \(path)")
             return
         }
         let hub = HuggingFaceHub(endpoint: config.effectiveHFEndpoint, requireVerified: requireVerified)
-        let saved = try await hub.download(repoId: repo, onFile: DownloadProgressReporter().callAsFunction)
+        let saved = try await hub.download(repoId: resolvedRepo, onFile: DownloadProgressReporter().callAsFunction)
         _ = try await queue.markCompleted(id: job.id)
-        printSuccess("Pulled \(repo) to \(saved.path)")
+        printSuccess("Pulled \(resolvedRepo) to \(saved.path)")
+    }
+
+    private func pickRepository(registry: ModelRegistrySource, config: HubMirrorConfig) async throws -> String? {
+        let query = try filter.toQuery(limit: 20)
+        let ramBudget = await ModelFilterPicker.currentRAMBudgetBytes(whenNeeded: query.fitsRAM)
+        switch registry {
+        case .huggingFace:
+            let hub = HuggingFaceHub(endpoint: config.effectiveHFEndpoint)
+            let models = try await hub.searchCatalog(filter: query, ramBudgetBytes: ramBudget)
+            switch ModelFilterPicker.planSelection(ids: models.map(\.id), filter: filter, autoSelectSingle: true) {
+            case .empty:
+                printError("No Hugging Face models match the requested filters.")
+                throw ExitCode.failure
+            case .selected(let id):
+                return id
+            case .needsInteractive:
+                printModelTable(models, numbered: true)
+                print()
+                guard let idx = ModelFilterPicker.promptNumberedChoice(count: models.count) else { return nil }
+                return models[idx].id
+            }
+        case .modelScope:
+            let client = ModelScopeHubClient(config: config, token: BasaltEnvironment.live.msToken)
+            let localIDs = Set(ModelCache.localModels().map(\.id))
+            let models = try await client.searchModels(filter: query, localInventory: localIDs, ramBudgetBytes: ramBudget)
+            switch ModelFilterPicker.planSelection(ids: models.map(\.id), filter: filter, autoSelectSingle: true) {
+            case .empty:
+                printError("No ModelScope models match the requested filters.")
+                throw ExitCode.failure
+            case .selected(let id):
+                return id
+            case .needsInteractive:
+                for (idx, item) in models.enumerated() {
+                    print("  \(padded("\(idx + 1)", 3))  \(item.id)  downloads=\(item.downloads)  likes=\(item.likes)")
+                }
+                print()
+                guard let idx = ModelFilterPicker.promptNumberedChoice(count: models.count) else { return nil }
+                return models[idx].id
+            }
+        case .local:
+            throw ExitCode.failure
+        }
     }
 }
 
@@ -138,22 +204,52 @@ struct DiscoverSubcommand: AsyncParsableCommand {
     @Flag(name: .long, help: "Output JSON")
     var json: Bool = false
 
+    @OptionGroup var filter: ModelFilterOptions
+
     mutating func run() async throws {
         let envDirs = BasaltEnvironment.live.modelDirectories
         let dirs = (modelDirs + envDirs).map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
-        let report = LocalLibraryScanner.scanAll(
+        let rawReport = LocalLibraryScanner.scanAll(
             modelDirs: dirs,
             includeOllama: includeOllama,
             includeLMStudio: includeLMStudio
         )
+        let query = try filter.toQuery()
+        let ramBudget = await ModelFilterPicker.currentRAMBudgetBytes(whenNeeded: query.fitsRAM)
+        let models = query.hasAnyCriteria
+            ? ModelFilterMatcher.filterAndSort(rawReport.models, by: query, ramBudgetBytes: ramBudget) { item in
+                let dirURL = URL(fileURLWithPath: item.directoryPath)
+                let modified = (try? dirURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+                let config = ModelCache.inspectConfig(at: dirURL)
+                return ModelFacetExtractor.extract(
+                    id: item.id,
+                    tags: [item.format.rawValue],
+                    config: config,
+                    metadata: ModelFacetMetadata(sizeBytes: item.sizeBytes, modifiedAt: modified)
+                )
+            }
+            : rawReport.models
         if json {
-            try printJSON(report)
+            if query.hasAnyCriteria {
+                struct FilteredScanReport: Encodable {
+                    let models: [DiscoveredLocalModel]
+                    let warnings: [String]
+                    let scannedRoots: [String]
+                }
+                try printJSON(FilteredScanReport(
+                    models: models,
+                    warnings: rawReport.warnings,
+                    scannedRoots: rawReport.scannedRoots
+                ))
+            } else {
+                try printJSON(rawReport)
+            }
             return
         }
-        if report.models.isEmpty {
+        if models.isEmpty {
             print("No local models discovered.")
         } else {
-            for model in report.models {
+            for model in models {
                 let vision = model.mmprojPath != nil ? " +vision" : ""
                 print("  [\(model.source.rawValue)/\(model.format.rawValue)\(vision)] \(model.id)  \(model.sizeHuman)  \(model.primaryPath)")
             }

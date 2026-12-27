@@ -200,12 +200,13 @@ public final class Qwen4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAM
         return model.embedTokens.asLinear(hidden)
     }
 
-    public func newCache(parameters _: GenerateParameters?) throws -> [any KVCache] {
-        model.layers.map { layer in
+    public func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {
+        let kvQuantMode = Self.resolvedQSAKVQuantMode(for: parameters)
+        return model.layers.map { layer in
             if layer.isLinear {
                 return dflashTargetLayerIds == nil ? MambaCache() : Qwen4GDNCache()
             }
-            return Qwen4QSACache(compressRatio: configuration.indexerCompressRatio)
+            return Qwen4QSACache(compressRatio: configuration.indexerCompressRatio, kvQuantMode: kvQuantMode)
         }
     }
 
@@ -226,6 +227,28 @@ public final class Qwen4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAM
 }
 
 extension Qwen4Model {
+    private static let qsaSchemeModes: [String: Qwen4QSAKVQuantMode] = [
+        "k8v4": .k8v4, "k8v4h": .k8v4, "turbo8v4": .k8v4, "q8_4": .k8v4,
+        "k8v8": .k8v8, "affine8": .k8v8, "q8": .k8v8, "q8_0": .k8v8,
+        "fwhtk4v4": .fwhtK4V4, "k4v4": .fwhtK4V4, "affine4": .fwhtK4V4, "turbo4": .fwhtK4V4, "q4": .fwhtK4V4,
+        "fp16": .fp16, "f16": .fp16, "none": .fp16,
+    ]
+
+    package static func resolvedQSAKVQuantMode(for parameters: GenerateParameters?) -> Qwen4QSAKVQuantMode {
+        guard let parameters else { return .fp16 }
+        if let rawScheme = parameters.kvScheme {
+            let key = rawScheme.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if let mode = qsaSchemeModes[key] { return mode }
+        }
+        guard let bits = parameters.kvBits else { return .fp16 }
+        switch bits {
+        case 8: return .k8v8
+        case 5 ... 7: return .k8v4
+        case 1 ... 4: return .fwhtK4V4
+        default: return .fp16
+        }
+    }
+
     package static func prepareTextInput(
         model: any LanguageModel,
         input: LMInput,

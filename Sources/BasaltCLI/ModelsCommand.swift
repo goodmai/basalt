@@ -36,8 +36,6 @@ struct ModelsCommand: AsyncParsableCommand {
     )
 }
 
-// MARK: — models list
-
 @available(macOS 10.15, macCatalyst 13, iOS 13, tvOS 13, watchOS 6, *)
 struct ListSubcommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
@@ -48,29 +46,32 @@ struct ListSubcommand: AsyncParsableCommand {
     @Option(name: .shortAndLong, help: "Search term  (e.g. gemma-4 | Qwen3 | Qwen2.5-Coder)")
     var search: String = ""
 
-    @Option(name: .long, help: "HuggingFace author / org (default: mlx-community)")
-    var author: String = "mlx-community"
-
-    @Option(name: .shortAndLong, help: "Filter by quantization: 4bit | 8bit | bf16")
-    var quant: String?
-
     @Option(name: .shortAndLong, help: "Maximum number of results")
     var limit: Int = 20
 
-    mutating func run() async throws {
-        let hub = HuggingFaceHub()
-        printFetching(author: author, search: search, quant: quant)
+    @OptionGroup var filter: ModelFilterOptions
 
+    mutating func run() async throws {
+        let query = try filter.toQuery(search: search, limit: limit)
+        let defaultAuthor: String? = filter.author.isEmpty ? "mlx-community" : nil
+        let hub = HuggingFaceHub()
+        printFetching(
+            author: query.singleAuthorForPushdown ?? defaultAuthor ?? "*",
+            search: query.search ?? "",
+            quant: query.quantizations.first
+        )
+
+        let ramBudget = await ModelFilterPicker.currentRAMBudgetBytes(whenNeeded: query.fitsRAM)
         let models: [HFModelInfo]
         do {
-            models = try await hub.listModels(author: author, search: search, quant: quant, limit: limit)
+            models = try await hub.listModels(filter: query, defaultAuthor: defaultAuthor, ramBudgetBytes: ramBudget)
         } catch {
             printError(error.localizedDescription)
             throw ExitCode.failure
         }
 
         guard !models.isEmpty else {
-            print("No models found for search='\(search)'" + (quant.map { " quant=\($0)" } ?? ""))
+            print("No models found matching the requested filters.")
             return
         }
 
@@ -78,8 +79,6 @@ struct ListSubcommand: AsyncParsableCommand {
         printHints(models)
     }
 }
-
-// MARK: — models download
 
 @available(macOS 10.15, macCatalyst 13, iOS 13, tvOS 13, watchOS 6, *)
 struct DownloadSubcommand: AsyncParsableCommand {
@@ -91,14 +90,8 @@ struct DownloadSubcommand: AsyncParsableCommand {
     @Argument(help: "Model repo ID, e.g. mlx-community/gemma-4-e2b-it-4bit (optional — shows picker)")
     var modelId: String? = nil
 
-    @Option(name: .long, help: "HuggingFace author / org (default: mlx-community)")
-    var author: String = "mlx-community"
-
     @Option(name: .long, help: "HuggingFace token for private/gated models")
     var token: String?
-
-    @Option(name: .shortAndLong, help: "Filter picker by quantization: 4bit | 8bit | bf16 | nvfp4 | dq")
-    var quant: String?
 
     @Option(name: .shortAndLong, help: "Search term for interactive picker (e.g. Qwen3 | Qwen2.5-Coder | gemma-4 | Huihui | PRISM)")
     var search: String = ""
@@ -109,6 +102,8 @@ struct DownloadSubcommand: AsyncParsableCommand {
     @Flag(name: .customLong("require-verified"), help: "Refuse a file the server sends no digest for, instead of keeping it with an `unverified` warning")
     var requireVerified: Bool = false
 
+    @OptionGroup var filter: ModelFilterOptions
+
     mutating func run() async throws {
         let mirrorConfig = try HubMirrorConfig.resolved(hfOverride: hubMirror)
         let hub = HuggingFaceHub(endpoint: mirrorConfig.effectiveHFEndpoint, requireVerified: requireVerified)
@@ -117,23 +112,12 @@ struct DownloadSubcommand: AsyncParsableCommand {
         if let explicit = modelId {
             repoId = explicit
         } else {
-            // Interactive selection
             guard let selected = try await interactivePicker(hub: hub) else {
                 print("Cancelled.")
                 return
             }
             repoId = selected
         }
-
-        // Deliberately not short-circuiting on ModelCache.isDownloaded here.
-        //
-        // That check only looks for config.json, so a repo whose weight shards were
-        // left half-written by an interrupted transfer reported "Already downloaded"
-        // and could never finish — which is how several models ended up cached as
-        // 2 MB stubs that failed much later, at load time.
-        //
-        // download() already decides per file: complete files are skipped after a
-        // HEAD, partial ones resume. Letting it run is cheap and self-healing.
 
         if ContainerImageRef.isHuggingFaceReference(repoId) {
             print("\nPulling container checkpoint \(bold(repoId))…\n")
@@ -176,30 +160,29 @@ struct DownloadSubcommand: AsyncParsableCommand {
         printRunHint(repoId: repoId)
     }
 
-    // MARK: — Interactive picker
-
     private func interactivePicker(hub: HuggingFaceHub) async throws -> String? {
-        printFetching(author: author, search: search, quant: quant)
-        let models = try await hub.listModels(author: author, search: search, quant: quant, limit: 20)
-        guard !models.isEmpty else {
+        let query = try filter.toQuery(search: search, limit: 20)
+        let defaultAuthor: String? = filter.author.isEmpty ? "mlx-community" : nil
+        printFetching(
+            author: query.singleAuthorForPushdown ?? defaultAuthor ?? "*",
+            search: query.search ?? "",
+            quant: query.quantizations.first
+        )
+        let ramBudget = await ModelFilterPicker.currentRAMBudgetBytes(whenNeeded: query.fitsRAM)
+        let models = try await hub.listModels(filter: query, defaultAuthor: defaultAuthor, ramBudgetBytes: ramBudget)
+        switch ModelFilterPicker.planSelection(ids: models.map(\.id), filter: filter, autoSelectSingle: false) {
+        case .empty:
             print("No models found.")
             return nil
+        case .selected(let picked):
+            print("Auto-selected \(bold(picked)).")
+            return picked
+        case .needsInteractive:
+            printModelTable(models, numbered: true)
+            print()
+            guard let idx = ModelFilterPicker.promptNumberedChoice(count: models.count) else { return nil }
+            return models[idx].id
         }
-
-        printModelTable(models, numbered: true)
-        print()
-
-        let prompt = "Select [\(green("1"))–\(green("\(models.count)"))] or \(red("q")) to quit: "
-        print(prompt, terminator: "")
-        fflush(stdout)
-
-        guard let input = readLine()?.trimmingCharacters(in: .whitespaces),
-              input.lowercased() != "q",
-              let idx = Int(input),
-              (1...models.count).contains(idx)
-        else { return nil }
-
-        return models[idx - 1].id
     }
 }
 
@@ -258,8 +241,10 @@ struct CacheSubcommand: AsyncParsableCommand {
     @Flag(name: .long, help: "Output in machine-readable JSON format")
     var json: Bool = false
 
+    @OptionGroup var filter: ModelFilterOptions
+
     mutating func run() async throws {
-        try ListCommand.runListing(search: search, json: json)
+        try await ListCommand.runListing(search: search, filter: filter, json: json)
     }
 }
 

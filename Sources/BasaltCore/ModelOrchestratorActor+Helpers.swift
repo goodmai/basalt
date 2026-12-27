@@ -110,13 +110,10 @@ public struct CachedModelInfo: Sendable {
     public let id: String
     public let sizeBytes: Int64
     public let isLoaded: Bool
+    package let facets: ModelDescriptorFacets
 
     public var sizeFormatted: String {
-        switch sizeBytes {
-        case 0..<1_048_576:    return String(format: "%.1f KB", Double(sizeBytes) / 1_024)
-        case 0..<1_073_741_824: return String(format: "%.1f MB", Double(sizeBytes) / 1_048_576)
-        default:               return String(format: "%.2f GB", Double(sizeBytes) / 1_073_741_824)
-        }
+        formatRAMBytes(sizeBytes)
     }
 }
 
