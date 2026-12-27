@@ -184,23 +184,7 @@ enum ModelFilterPicker {
     }
 
     static func printLocalPickerTable(_ models: [LocalCachedModel], useStderr: Bool = true) {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd"
-        let idWidth = max(44, min(64, models.map(\.id.count).max() ?? 44))
-        var lines = [
-            "  \(padded("#", 3))  \(padded("MODEL", idWidth))  \(padded("QUANT", 8))  \(padded("BITS", 5))  \(padded("SIZE", 10))  MODIFIED",
-            "  " + String(repeating: "─", count: idWidth + 44),
-        ]
-        for (idx, model) in models.enumerated() {
-            let quant = model.quantization ?? "—"
-            let bits = model.bitWidth.map { ModelDescriptorFacets.trimDecimal($0) } ?? "—"
-            let modified = model.modifiedAt.map { formatter.string(from: $0) } ?? "—"
-            lines.append(
-                "  \(padded("\(idx + 1)", 3))  \(padded(model.id, idWidth))  \(padded(quant, 8))  \(padded(bits, 5))  \(padded(formatBytes(model.sizeBytes), 10))  \(dim(modified))"
-            )
-        }
-        let text = "\n" + lines.joined(separator: "\n") + "\n\n"
+        let text = "\n" + ModelListTable.local(models, numbered: true) + "\n\n"
         if useStderr {
             fputs(text, stderr)
             fflush(stderr)

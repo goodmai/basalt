@@ -214,6 +214,7 @@ body {
 \#(historyCSS)
 \#(studioCSS)
 \#(composeBlocksCSS)
+\#(modelFilterCSS)
 \#(auditCatalogCSS)
 """#
 }

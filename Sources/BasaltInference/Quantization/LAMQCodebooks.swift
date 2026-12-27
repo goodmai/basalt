@@ -77,8 +77,7 @@ package enum LAMQPlanner {
     }
 
     private static func isQuantizableLinear(key: String, tensor: MLXArray, minAlignment: Int) -> Bool {
-        (2 ... 3).contains(tensor.ndim)
-            && WeightConverter.isLinearPath(key, allowBareExperts: true)
+        WeightConverter.isLinearLike(key, tensor, allowBareExperts: true)
             && tensor.dim(-1) >= minAlignment
             && tensor.dim(-1).isMultiple(of: minAlignment)
     }

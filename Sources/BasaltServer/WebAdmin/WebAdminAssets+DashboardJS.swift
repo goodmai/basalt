@@ -109,7 +109,6 @@ extension WebAdminAssets {
     }
     return headers;
   }
-
   function changeAccount(reason) {
     accountVersion++;
     localeRequest?.abort();
@@ -117,6 +116,7 @@ extension WebAdminAssets {
     sessionStorage.removeItem(TOKEN_KEY);
     document.getElementById("api-key-input").value = "";
     auditCatalog?.clearSession(reason);
+    modelLibrary?.reset(reason);
     corpusSelector?.reset(reason);
     composeBlocks.reset(reason);
     studio.reset(reason);
@@ -152,7 +152,7 @@ extension WebAdminAssets {
 \#(simpleJS)
 \#(composeBlocksJS)
 \#(auditCatalogJS)
-
+\#(modelFilterJS)
   function applyTranslations(locale) {
     const dict = i18nCatalog[locale] || i18nCatalog["en"] || {};
     document.documentElement.lang = locale;
@@ -167,6 +167,7 @@ extension WebAdminAssets {
     composeBlocks.render();
     studio.render();
     auditCatalog?.render();
+    modelLibrary?.render();
   }
 
   async function loadI18n() {
@@ -517,6 +518,7 @@ extension WebAdminAssets {
       }
       sessionStorage.setItem(TOKEN_KEY, val);
       authPaused = false;
+      modelLibrary?.reauthorize();
       composeBlocks.reset();
       if (!i18nCatalog.en) loadI18n();
       refreshHistory();

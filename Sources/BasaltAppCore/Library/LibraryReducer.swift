@@ -6,7 +6,12 @@ public struct LibraryModel: Sendable, Equatable, Identifiable {
     public var sizeBytes: Int64
     public var isLoaded: Bool
 
-    public init(id: String, sizeBytes: Int64, isLoaded: Bool) { (self.id, self.sizeBytes, self.isLoaded) = (id, sizeBytes, isLoaded) }
+    public var facets: ModelDescriptorFacets
+
+    public init(id: String, sizeBytes: Int64, isLoaded: Bool, facets: ModelDescriptorFacets? = nil) {
+        (self.id, self.sizeBytes, self.isLoaded) = (id, sizeBytes, isLoaded)
+        self.facets = facets ?? ModelFacetExtractor.extract(id: id, metadata: ModelFacetMetadata(sizeBytes: sizeBytes))
+    }
 }
 
 public struct ModelFit: Sendable, Equatable {
@@ -49,6 +54,9 @@ public struct LibraryState: Sendable, Equatable {
     public var publishes: [String: PublishJobState] = [:]
     public var convertDraft: ConversionDraft?
     public var publishDraft: PublishDraft?
+    public internal(set) var localFilter = LibraryFilter()
+    public internal(set) var hubFilter = LibraryFilter()
+    var filteredIDs: [String]?
     public var searchQuery: String = ""
     public var hubSuggestions: [HubModelSuggestion] = []
     public var loading: String?
@@ -89,7 +97,9 @@ public enum LibraryAction: Sendable {
     case conversionFailed(String, String)
     case cancelConversion(String)
     case searchQueryChanged(String)
-    case hubSuggestionsLoaded(String, [HubModelSuggestion])
+    case hubSuggestionsLoaded(String, [HubModelSuggestion]?, ModelFilterRawInput = .init())
+    case setFilters(LibraryFilterScope, ModelFilterRawInput)
+    case matchedLocal(ModelFilterRawInput, [String]?)
     case openPublish(LibraryModel)
     case updatePublishDraft(PublishDraft)
     case closePublish
@@ -121,7 +131,9 @@ public enum LibraryEffect: Sendable, Equatable {
     case planConversion(source: String, target: QuantizationTarget, budgetGB: Double?, pvTune: Bool, qatRefine: Bool = false)
     case convert(ModelConversionRequest)
     case cancelConversion(String)
-    case searchHub(String)
+    case matchLocal(ModelFilterRawInput)
+    case cancelLocalFilter
+    case searchHub(String, ModelFilterRawInput = .init())
     case cancelHubSearch
     case publish(HubPublishRequest)
     case cancelPublish(String)
@@ -162,10 +174,12 @@ public enum LibraryReducer {
              .startConversion, .conversionProgressed, .conversionCompleted,
              .conversionFailed, .cancelConversion:
             return reduceConversion(&state, action)
-        case .searchQueryChanged, .hubSuggestionsLoaded, .openPublish, .updatePublishDraft,
+        case .searchQueryChanged, .hubSuggestionsLoaded, .setFilters, .matchedLocal:
+            return reduceFilters(&state, action)
+        case .openPublish, .updatePublishDraft,
              .closePublish, .startPublish, .publishProgressed, .publishCompleted,
              .publishFailed, .cancelPublish:
-            return reduceHubAndPublish(&state, action)
+            return reducePublish(&state, action)
         case .selectTab, .containersListed, .pullContainer, .containerProgressed,
              .containerCompleted, .containerFailed, .cancelContainerTransfer, .serveContainer:
             return reduceContainers(&state, action)
@@ -189,7 +203,7 @@ public enum LibraryReducer {
                 state.invalidateFit(previous.id)
             }
             state.models = models
-            return models.compactMap { model in
+            return state.refreshLocalFilter() + models.compactMap { model in
                 guard state.fits[model.id] == nil, state.fitAttempted.insert(model.id).inserted else { return nil }
                 return .fit(model.id)
             }
@@ -259,7 +273,10 @@ public enum LibraryReducer {
         var download = Download()
         download.active = true
         (state.downloads[id], state.problem, state.hubSuggestions, state.searchQuery) = (download, nil, [], "")
-        return [.download(id), .fit(id), .savePending(pending(state))]
+        let effects: [LibraryEffect] = [.download(id), .fit(id), .savePending(pending(state))]
+        let cancelSearch = state.hubFilter.isSearching
+        state.hubFilter = LibraryFilter(state.hubFilter.fields)
+        return cancelSearch ? effects + [.cancelHubSearch] : effects
     }
 
     static func delete(_ state: inout LibraryState, _ id: String) -> [LibraryEffect] {
