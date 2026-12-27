@@ -97,10 +97,10 @@ struct DFlashQwen35FastPathTests {
         }
     }
 
-    @Test("DFlashRingKVCache zero-copy scratch tail, chunk compaction past ringSize, full-attention retention, and coalesced rowLog preserve exact values")
+    @Test("DFlashRingKVCache zero-copy scratch tail, >272 linear compaction, >64 rowLog coalescing, and full-attention retention preserve K, V, and rowLog")
     func ringCacheScratchTailCompactionAndRowLogParity() throws {
         var ringCfg = DFlashRingKVCache.Configuration(
-            layers: 2, ringSize: 16, kvHeads: 2, headDim: 8, hiddenSize: 16, window: 12
+            layers: 2, ringSize: 32, kvHeads: 2, headDim: 8, hiddenSize: 16, window: 24
         )
         ringCfg.fullAttentionLayers = [1]
         let ring = DFlashRingKVCache(ringCfg)
@@ -109,7 +109,7 @@ struct DFlashQwen35FastPathTests {
         var expectedRows: [MLXArray] = []
 
         var pos = 0
-        for round in 0 ..< 45 {
+        for round in 0 ..< 160 {
             let chunk = (round % 3) + 1
             let rows = MLXRandom.normal([chunk, 16], key: MLXRandom.key(UInt64(29500 + round))).asType(.float16)
             ring.writeRowLog(hiddenNormRows: rows, startPos: pos)
@@ -128,27 +128,180 @@ struct DFlashQwen35FastPathTests {
             let vBlk = MLXRandom.normal([1, 2, 4, 8], key: MLXRandom.key(UInt64(29900 + round))).asType(.bfloat16)
             let slid = ring.readWindowedKVWithBlock(layer: 0, anchorPos: pos, kBlk: kBlk, vBlk: vBlk)
             let full = ring.readWindowedKVWithBlock(layer: 1, anchorPos: pos, kBlk: kBlk, vBlk: vBlk)
-            #expect(slid.ctxLen == min(pos, 11))
+            #expect(slid.ctxLen == min(pos, 23))
             #expect(full.ctxLen == pos)
             #expect(slid.keys.dim(2) == slid.ctxLen + 4)
             #expect(full.keys.dim(2) == pos + 4)
         }
+        #expect(pos > 300)
 
         let allK0 = concatenated(expectedK[0], axis: 2)
+        let allV0 = concatenated(expectedV[0], axis: 2)
         let allK1 = concatenated(expectedK[1], axis: 2)
-        let (gotK0, _) = ring.readWindowedKV(layer: 0, anchorPos: pos)
-        let (gotK1, _) = ring.readWindowedKV(layer: 1, anchorPos: pos)
-        eval(allK0, allK1, gotK0, gotK1)
-        let refK0 = allK0[0..., 0..., (pos - 11) ..< pos, 0...]
+        let allV1 = concatenated(expectedV[1], axis: 2)
+        let (gotK0, gotV0) = ring.readWindowedKV(layer: 0, anchorPos: pos)
+        let (gotK1, gotV1) = ring.readWindowedKV(layer: 1, anchorPos: pos)
+        eval(allK0, allV0, allK1, allV1, gotK0, gotV0, gotK1, gotV1)
+        let refK0 = allK0[0..., 0..., (pos - 23) ..< pos, 0...]
+        let refV0 = allV0[0..., 0..., (pos - 23) ..< pos, 0...]
         #expect(abs(gotK0.asType(.float32) - refK0.asType(.float32)).max().item(Float.self) == 0)
+        #expect(abs(gotV0.asType(.float32) - refV0.asType(.float32)).max().item(Float.self) == 0)
         #expect(abs(gotK1.asType(.float32) - allK1.asType(.float32)).max().item(Float.self) == 0)
+        #expect(abs(gotV1.asType(.float32) - allV1.asType(.float32)).max().item(Float.self) == 0)
 
         let allLog = concatenated(expectedRows, axis: 0)
-        let tailCount = 12
+        let tailCount = 24
         let gatheredLog = ring.gatherRowLog(startPos: pos - tailCount, count: tailCount)
         let refLog = allLog[(pos - tailCount) ..< pos, 0...]
         eval(gatheredLog, refLog)
         #expect(abs(gatheredLog.asType(.float32) - refLog.asType(.float32)).max().item(Float.self) == 0)
+    }
+
+    @Test("DFlashRingKVCache copy, state/metaState roundtrip, and DFlash2LineageStash preserve full-attention buffers and decline incomplete stashes (H1)")
+    func fullAttentionCopyStateRoundtripAndStashGuard() throws {
+        var ringCfg = DFlashRingKVCache.Configuration(
+            layers: 2, ringSize: 16, kvHeads: 2, headDim: 8, hiddenSize: 16, window: 12
+        )
+        ringCfg.fullAttentionLayers = [1]
+        let ring = DFlashRingKVCache(ringCfg)
+        let k0 = MLXRandom.normal([1, 2, 40, 8], key: MLXRandom.key(29101)).asType(.bfloat16)
+        let v0 = MLXRandom.normal([1, 2, 40, 8], key: MLXRandom.key(29102)).asType(.bfloat16)
+        let k1 = MLXRandom.normal([1, 2, 40, 8], key: MLXRandom.key(29103)).asType(.bfloat16)
+        let v1 = MLXRandom.normal([1, 2, 40, 8], key: MLXRandom.key(29104)).asType(.bfloat16)
+        ring.writeLinearRows(layer: 0, keys: k0, values: v0, startPos: 0)
+        ring.writeLinearRows(layer: 1, keys: k1, values: v1, startPos: 0)
+        ring.advancePosition(to: 40)
+
+        let copied = try #require(ring.copy() as? DFlashRingKVCache)
+        let extraK = MLXRandom.normal([1, 2, 4, 8], key: MLXRandom.key(29105)).asType(.bfloat16)
+        let extraV = MLXRandom.normal([1, 2, 4, 8], key: MLXRandom.key(29106)).asType(.bfloat16)
+        ring.writeLinearRows(layer: 1, keys: extraK, values: extraV, startPos: 40)
+        ring.advancePosition(to: 44)
+        let srcFull = ring.readWindowedKV(layer: 1, anchorPos: 44)
+        let cpyFull = copied.readWindowedKV(layer: 1, anchorPos: 40)
+        eval(srcFull.keys, cpyFull.keys, k1, extraK)
+        #expect(srcFull.keys.dim(2) == 44)
+        #expect(cpyFull.keys.dim(2) == 40)
+        #expect(abs(cpyFull.keys.asType(.float32) - k1.asType(.float32)).max().item(Float.self) == 0)
+
+        let savedMeta = copied.metaState
+        let savedState = copied.state
+        #expect(copied.readWindowedKV(layer: 1, anchorPos: 40).keys.dim(2) == 40)
+        let restoredA = DFlashRingKVCache(ringCfg)
+        restoredA.metaState = savedMeta
+        restoredA.state = savedState
+        let restoredB = DFlashRingKVCache(ringCfg)
+        restoredB.state = savedState
+        restoredB.metaState = savedMeta
+        #expect(restoredA.readWindowedKV(layer: 1, anchorPos: 40).keys.dim(2) == 40)
+        #expect(restoredB.readWindowedKV(layer: 1, anchorPos: 40).keys.dim(2) == 40)
+
+        let stash = DFlash2LineageStash(stashMax: 4)
+        let longTokens = Array(0 ..< 40)
+        let logRows = MLXRandom.normal([40, 16], key: MLXRandom.key(29107)).asType(.float16)
+        copied.writeRowLog(hiddenNormRows: logRows, startPos: 0)
+        stash.noteTokens(longTokens, startPos: 0)
+        stash.noteContextUpdated(throughPos: 40)
+        _ = stash.beginRequest(tokenIDs: Array(100 ..< 120), resume: 10, ringCache: copied) { _, _ in }
+        let declined = stash.beginRequest(tokenIDs: longTokens, resume: 40, ringCache: copied) { _, _ in
+            Issue.record("Must decline incomplete full-attention stash restore")
+        }
+        #expect(!declined.restoredFromStash)
+        #expect(declined.activeFloor == 40)
+    }
+
+    @Test("DFlashRingKVCache writeRowLog bounds memory to ringSize on 4096 consecutive and 500 fragmented writes (M1)")
+    func writeRowLogBoundsConsecutiveAndFragmentedWrites() {
+        let ring = DFlashRingKVCache(layers: 1, ringSize: 128, kvHeads: 1, headDim: 4, hiddenSize: 8, window: 120)
+        for pos in 0 ..< 4096 {
+            let row = MLXArray.full([1, 8], values: MLXArray(Float16(Float(pos % 1024))))
+            ring.writeRowLog(hiddenNormRows: row, startPos: pos)
+            let pendingTotal = ring.pendingRowLog.reduce(0) { $0 + $1.rows.dim(0) }
+            #expect(pendingTotal <= ring.ringSize)
+        }
+        let gathered = ring.gatherRowLog(startPos: 4096 - 16, count: 16)
+        eval(gathered)
+        #expect(gathered[15, 0].asType(.float32).item(Float.self) == Float(4095 % 1024))
+
+        let frag = DFlashRingKVCache(layers: 1, ringSize: 64, kvHeads: 1, headDim: 4, hiddenSize: 8, window: 60)
+        for step in 0 ..< 500 {
+            let pos = (step * 7) % 64
+            frag.writeRowLog(hiddenNormRows: MLXArray.full([1, 8], values: MLXArray(Float16(Float(step)))), startPos: pos)
+            #expect(frag.pendingRowLog.count <= 64)
+            #expect(frag.pendingRowLog.reduce(0) { $0 + $1.rows.dim(0) } <= frag.ringSize)
+        }
+    }
+
+    @Test("DFlash config loader rejects Int.max overflow, non-exact numbers, invalid layer_types, and honors spec.smallMKernel (H2, M2)")
+    func rejectsMalformedRingConfigAndHonorsSmallMSpec() throws {
+        let target = try TinyModel.make(.qwen35)
+        let hidden = Self.inferredHidden(target)
+        let baseDict: [String: Any] = [
+            "hidden_size": hidden, "num_hidden_layers": 2, "num_attention_heads": 4,
+            "num_key_value_heads": 2, "intermediate_size": hidden * 2, "head_dim": 32,
+            "dflash_config": ["block_size": 16, "mask_token_id": 1, "target_layer_ids": [0, 1]],
+        ]
+        let badOverrides: [[String: Any]] = [
+            ["attention_window": Int.max],
+            ["ring_size": Int.max],
+            ["ring_size": 1],
+            ["attention_window": true],
+            ["layer_types": ["full_attention"]],
+            ["layer_types": ["sliding_attention", "invalid_mode"]],
+            ["layer_types": ["sliding_attention", 42]],
+        ]
+        for bad in badOverrides {
+            var merged = baseDict
+            for (k, v) in bad { merged[k] = v }
+            var cfg = DFlash2Config(hiddenSize: hidden, numHiddenLayers: 2, numAttentionHeads: 4, blockSize: 16, maskTokenId: 1, targetLayerIds: [0, 1])
+            cfg.numKeyValueHeads = 2
+            cfg.headDimOverride = 32
+            #expect(throws: MTPSidecarError.self) {
+                try DFlashSidecarAdapter.applyWave7DFlashConfigFields(
+                    &cfg, dflashDict: merged["dflash_config"] as? [String: Any] ?? [:], root: merged
+                )
+            }
+        }
+
+        let dir = FileManager.default.temporaryDirectory.appending(path: "dflash-smallm-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var refCfg = DFlash2Config(hiddenSize: hidden, numHiddenLayers: 1, numAttentionHeads: 4, blockSize: 8, maskTokenId: 1, targetLayerIds: [0, 1])
+        refCfg.numKeyValueHeads = 2
+        refCfg.intermediateSize = hidden * 2
+        refCfg.targetHiddenSize = hidden
+        let refDraft = DFlash2DraftModel(refCfg)
+        let flat = Dictionary(uniqueKeysWithValues: refDraft.parameters().flattened().map { ($0.0, $0.1.asType(.bfloat16)) })
+        try save(arrays: flat, url: dir.appending(component: "model.safetensors"))
+        let cfgJSON: [String: Any] = [
+            "hidden_size": hidden, "num_hidden_layers": 1, "num_attention_heads": 4,
+            "num_key_value_heads": 2, "intermediate_size": hidden * 2,
+            "dflash_config": ["block_size": 8, "mask_token_id": 1, "target_layer_ids": [0, 1]],
+        ]
+        try JSONSerialization.data(withJSONObject: cfgJSON).write(to: dir.appending(component: "config.json"))
+
+        let logger = BasaltLogger(module: "DFlashTest")
+        var specOff = EngineConfiguration()
+        specOff.dflashPackPath = dir.path
+        specOff.smallMKernel = false
+        let targetOff = try TinyModel.make(.qwen35)
+        guard case .loaded(let drafterOff) = DFlash2PackLoader.resolveAndLoadPackDrafter(spec: specOff, target: targetOff, logger: logger) else {
+            Issue.record("Expected DFlash2PackLoader to load with smallMKernel=false")
+            return
+        }
+        let adapterOff = try #require(DFlashAuxTargetModel.extractAdapter(from: drafterOff))
+        #expect(!adapterOff.draftModel.leafModules().flattened().contains { $0.1 is SmallMQuantizedLinear })
+
+        var specOn = EngineConfiguration()
+        specOn.dflashPackPath = dir.path
+        specOn.smallMKernel = true
+        let targetOn = try TinyModel.make(.qwen35)
+        guard case .loaded(let drafterOn) = DFlash2PackLoader.resolveAndLoadPackDrafter(spec: specOn, target: targetOn, logger: logger) else {
+            Issue.record("Expected DFlash2PackLoader to load with smallMKernel=true")
+            return
+        }
+        let adapterOn = try #require(DFlashAuxTargetModel.extractAdapter(from: drafterOn))
+        #expect(adapterOn.draftModel.leafModules().flattened().contains { $0.1 is SmallMQuantizedLinear })
     }
 }
 

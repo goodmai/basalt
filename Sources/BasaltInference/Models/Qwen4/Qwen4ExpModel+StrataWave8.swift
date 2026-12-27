@@ -13,7 +13,7 @@ extension Qwen4ExpTextModel {
 
     func preparePLEChunkPrefetchPipeline(
         nextTokens: MLXArray,
-        historyByLayer: inout [Int: [Int64]]
+        cache: [KVCache]?
     ) {
         let flat = nextTokens.flattened().asType(.int64)
         eval(flat)
@@ -22,8 +22,9 @@ extension Qwen4ExpTextModel {
         for (idx, layer) in layers.enumerated() {
             guard let engram = layer.ple as? Qwen4MoePLEBlock,
                   engram.hasAttachedRowStore else { continue }
-            let prev = historyByLayer[idx] ?? []
-            historyByLayer[idx] = engram.pleEmbedding.startNextChunkPrefetch(tokens: ids, previousHistory: prev)
+            let layerCache = cache.flatMap { idx < $0.count ? $0[idx] : nil }
+            let prev = engram.pleEmbedding.readEngramHostHistory(cache: layerCache)
+            _ = engram.pleEmbedding.startNextChunkPrefetch(tokens: ids, previousHistory: prev)
         }
     }
 
@@ -39,9 +40,7 @@ extension Qwen4ExpTextModel {
                   engram.hasAttachedRowStore
             else { continue }
             let layerCache = cache.flatMap { idx < $0.count ? $0[idx] : nil }
-            if engram.pleEmbedding.pendingChunkPrefetch.inFlight != nil
-                || engram.pleEmbedding.beginForwardPrefetch(tokenIds: tokenIds, cache: layerCache)
-            {
+            if engram.pleEmbedding.beginForwardPrefetch(tokenIds: tokenIds, cache: layerCache) {
                 prefetched.insert(idx)
             }
         }
@@ -61,6 +60,47 @@ extension Qwen4ExpTextModel {
             }
         }
         asyncEval(toFlush)
+    }
+}
+
+extension Qwen4ExpTextModel {
+    package func attachNGramRowStore(_ store: NGramRowStore?, layerIdx: Int? = nil) {
+        if let layerIdx {
+            attachRowStore(store, atLayerIdx: layerIdx)
+            return
+        }
+        if configuration.pleMode == .engramMultiHead {
+            let indices = configuration.engramPLELayerIndices
+            if store == nil {
+                for idx in indices { attachRowStore(nil, atLayerIdx: idx) }
+                return
+            }
+            precondition(
+                indices.count <= 1,
+                "Qwen4ExpTextModel.attachNGramRowStore requires an explicit layerIdx when pleLayerIds has \(indices.count) layers"
+            )
+            if let idx = indices.first {
+                attachRowStore(store, atLayerIdx: idx)
+            }
+            return
+        }
+        attachRowStore(store, atLayerIdx: configuration.pleLayerIdx)
+    }
+
+    private func attachRowStore(_ store: NGramRowStore?, atLayerIdx targetIdx: Int) {
+        guard targetIdx >= 0, targetIdx < layers.count else { return }
+        if let engram = layers[targetIdx].ple as? Qwen4MoePLEBlock {
+            engram.attachRowStore(store)
+        } else if let legacy = layers[targetIdx].ple as? Qwen4ExpPLEBlock {
+            legacy.attachRowStore(store)
+        } else {
+            return
+        }
+        if store != nil {
+            attachedRowStoreLayers.insert(targetIdx)
+        } else {
+            attachedRowStoreLayers.remove(targetIdx)
+        }
     }
 }
 
@@ -204,7 +244,6 @@ extension Qwen4ExpModel {
         )
         guard !ranges.isEmpty else { return 0 }
         var cloned = false
-        var pleHistoryByLayer: [Int: [Int64]] = [:]
         var processed = 0
         for (idx, range) in ranges.enumerated() {
             let isT1Prefix = tailTokens > 0 && range.upperBound <= tailStart
@@ -220,7 +259,7 @@ extension Qwen4ExpModel {
                 singleRow: singleRow,
                 isT1Prefix: isT1Prefix
             )
-            processPrefillChunk(chunkSlice, activeCache: activeCache, cache: cache, pleHistoryByLayer: &pleHistoryByLayer)
+            processPrefillChunk(chunkSlice, activeCache: activeCache, cache: cache)
             processed = range.upperBound
             prefill.progress?(processed, total)
         }
@@ -242,8 +281,7 @@ extension Qwen4ExpModel {
     private func processPrefillChunk(
         _ slice: PrefillChunkSlice,
         activeCache: [any KVCache]?,
-        cache: [any KVCache],
-        pleHistoryByLayer: inout [Int: [Int64]]
+        cache: [any KVCache]
     ) {
         let chunk = Qwen4Model.slicedTextInput(
             tokens: slice.flatTokens, mask: slice.flatMask, singleRow: slice.singleRow, range: slice.range
@@ -256,7 +294,7 @@ extension Qwen4ExpModel {
             let nextChunk = Qwen4Model.slicedTextInput(
                 tokens: slice.flatTokens, mask: slice.flatMask, singleRow: slice.singleRow, range: nextRange
             ).batchedForForward
-            model.preparePLEChunkPrefetchPipeline(nextTokens: nextChunk.tokens, historyByLayer: &pleHistoryByLayer)
+            model.preparePLEChunkPrefetchPipeline(nextTokens: nextChunk.tokens, cache: activeCache)
         }
     }
 }

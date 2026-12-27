@@ -113,6 +113,7 @@ public final class DFlash2LineageStash {
         evictOverflow()
         epoch += 1
         guard let match = restored else {
+            ringCache.clearFastLinearState()
             ringCache.resetForLineage(floor: resume, position: resume)
             highWaterPos = 0
             return DFlashLineageRestoreOutcome(
@@ -123,15 +124,11 @@ public final class DFlash2LineageStash {
             )
         }
         let rEnd = min(resume, match.highWaterPos)
-        let from = max(lo, match.floor)
-        let restoredLog = match.fp16RowLog[.ellipsis]
-        let logState = ringCache.state
-        if logState.count >= ringCache.layerCount * 2 + 1 {
-            var updated = logState
-            updated[ringCache.layerCount * 2] = restoredLog
-            ringCache.state = updated
-        }
-        guard from < rEnd else {
+        let requiresFull = !ringCache.fullAttentionLayers.isEmpty
+        let from = requiresFull ? match.floor : max(lo, match.floor)
+        let earliestInLog = max(match.floor, match.highWaterPos - ringCache.ringSize)
+        guard from >= earliestInLog, from < rEnd else {
+            ringCache.clearFastLinearState()
             ringCache.resetForLineage(floor: resume, position: resume)
             highWaterPos = 0
             return DFlashLineageRestoreOutcome(
@@ -141,6 +138,8 @@ public final class DFlash2LineageStash {
                 epoch: epoch
             )
         }
+        let restoredLog = match.fp16RowLog[.ellipsis]
+        ringCache.prepareForLineageRebuild(compactRowLog: restoredLog, floor: from)
         let count = rEnd - from
         let rows = ringCache.gatherRowLog(startPos: from, count: count)
         rebuildFromRowLog(rows, from)

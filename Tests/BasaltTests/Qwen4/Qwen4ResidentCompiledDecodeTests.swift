@@ -8,7 +8,7 @@ import Testing
 
 @Suite("Qwen4 Resident Compiled Decode, Tier B2 3-bit MACaQ MoE, and Async On-Disk PLE Parity (#228)", .serialized)
 struct Qwen4ResidentCompiledDecodeTests {
-    @Test("Resident MACaQSwitchLinear 3-bit MoE matches stock SwitchGLU for s=1 decode and s=4 verify with 1D and 2D per-expert pre_scale (#228)",
+    @Test("Resident MACaQSwitchLinear 3-bit MoE matches stock SwitchGLU for s=1 decode and s=4 grouped verify with exact routing and geometry validation (H5, M3)",
           arguments: [false, true])
     func residentMACaQ3BitMoEDecodeAndVerifyParity(perExpertPreScale: Bool) throws {
         var cfg = try JSONDecoder().decode(Qwen4ExpConfiguration.self, from: Data(TinyModel.Family.qwen4MoeConfig.utf8))
@@ -38,20 +38,78 @@ struct Qwen4ResidentCompiledDecodeTests {
         #expect(pureDiff <= 0.15, "perExpert=\(perExpertPreScale) pureDiff=\(pureDiff)")
 
         let x4 = MLXRandom.normal([1, 4, cfg.base.hiddenSize], key: MLXRandom.key(29411)).asType(.bfloat16)
-        moe.train(false)
+        let rawLogits = moe.gate(x4)
+        let fastRouted = FusedMoERouterKernel.route(
+            rawLogits, k: moe.topK, normTopkProb: moe.normTopkProb, softmaxBeforeTopK: true, weightDType: .float32
+        )
+        let refRouted = LatentMoEReduction.routeSoftmax(logits: rawLogits, topK: moe.topK, normTopkProb: moe.normTopkProb)
+        eval(fastRouted.indices, fastRouted.weights, refRouted.indices, refRouted.weights)
+        #expect(fastRouted.indices.asArray(Int32.self) == refRouted.indices.asArray(Int32.self))
+        #expect(abs(fastRouted.weights - refRouted.weights).max().item(Float.self) < 1e-4)
+
+        let groupedVerify = try #require(moe.residentFusedVerifyForward(x4, indices: fastRouted.indices, weights: fastRouted.weights))
         let fastVerify = moe(x4)
         moe.train(true)
         let stockVerify = moe(x4)
         moe.train(false)
-        eval(fastVerify, stockVerify)
+        eval(groupedVerify, fastVerify, stockVerify)
 
+        let groupedDiff = abs(groupedVerify.asType(.float32) - stockVerify.asType(.float32)).max().item(Float.self)
         let verifyDiff = abs(fastVerify.asType(.float32) - stockVerify.asType(.float32)).max().item(Float.self)
+        #expect(groupedDiff <= 0.15, "perExpert=\(perExpertPreScale) groupedDiff=\(groupedDiff)")
         #expect(verifyDiff <= 0.15, "perExpert=\(perExpertPreScale) verifyDiff=\(verifyDiff)")
     }
 
-    @Test("Compiled resident Qwen4ExpModel decode matches eager rollout, survives GDN rewind, and invalidates traces on weight swap (#228, DJ-13)")
+    @Test("Resident Q3 geometry validator rejects short gate scales, mismatched down rows, and non-uint32 weights cleanly (H5)")
+    func residentQ3GeometryValidatorRejectsMalformedTensors() throws {
+        var cfg = try JSONDecoder().decode(Qwen4ExpConfiguration.self, from: Data(TinyModel.Family.qwen4MoeConfig.utf8))
+        cfg.base.hiddenSize = 128
+        cfg.moeIntermediateSize = 512
+        let moe = Qwen4ExpSparseMoeBlock(cfg)
+        let up = Self.makeMACaQSwitchQ3(experts: 8, outputs: 512, inputs: 128, perExpertPreScale: false, seed: 29450)
+        guard case .value(let upW)? = up.parameters()["weight"] else {
+            Issue.record("Missing weight parameter on up_proj")
+            return
+        }
+        let badGatePacked = MACaQPackedWeights(
+            weight: upW,
+            scales: up.scales[0..., 0..., 0 ..< 1],
+            biases: up.biases.map { $0[0..., 0..., 0 ..< 1] }
+        )
+        let badGate = MACaQSwitchLinear(
+            geometry: MACaQSwitchGeometry(experts: 8, outputs: 512, inputs: 128),
+            packed: badGatePacked, bias: nil, preScale: up.preScale,
+            spec: MACaQLayerSpec(bits: 3, groupSize: 64, mode: .affine, hadamardBlock: 64)
+        )
+        let badDown = Self.makeMACaQSwitchQ3(experts: 8, outputs: 64, inputs: 512, perExpertPreScale: false, seed: 29451)
+        moe.switchMLP.update(modules: ModuleChildren(values: [
+            "up_proj": .value(up), "gate_proj": .value(badGate), "down_proj": .value(badDown),
+        ]))
+        moe.train(false)
+        #expect(moe.residentExpertViews(slotMapProvider: { MLXArray((0 ..< $0).map(Int32.init), [$0]) }) == nil)
+
+        let goodGate = Self.makeMACaQSwitchQ3(experts: 8, outputs: 512, inputs: 128, perExpertPreScale: false, seed: 29452)
+        moe.switchMLP.update(modules: ModuleChildren(values: [
+            "up_proj": .value(up), "gate_proj": .value(goodGate), "down_proj": .value(badDown),
+        ]))
+        #expect(moe.residentExpertViews(slotMapProvider: { MLXArray((0 ..< $0).map(Int32.init), [$0]) }) == nil)
+
+        let goodDown = Self.makeMACaQSwitchQ3(experts: 8, outputs: 128, inputs: 512, perExpertPreScale: false, seed: 29453)
+        moe.switchMLP.update(modules: ModuleChildren(values: [
+            "up_proj": .value(up), "gate_proj": .value(goodGate), "down_proj": .value(goodDown),
+        ]))
+        #expect(moe.residentExpertViews(slotMapProvider: { MLXArray((0 ..< $0).map(Int32.init), [$0]) }) != nil)
+    }
+
+    @Test("Compiled resident Qwen4ExpModel with real Q3 MACaQ MoE executes compiled segments, survives GDN rewind, and auto-invalidates traces on update (M3, DJ-13)")
     func compiledResidentDecodeRewindAndTraceInvalidation() throws {
         let model = try #require(try TinyModel.make(.qwen4Moe) as? Qwen4ExpModel)
+        for (idx, layer) in model.model.layers.enumerated() {
+            if let moe = layer.mlp as? Qwen4ExpSparseMoeBlock {
+                Self.installResidentMACaQ3Bit(in: moe, perExpertPreScale: idx.isMultiple(of: 2), seed: UInt64(29460 + idx * 30))
+            }
+        }
+        eval(model)
         let prompt: [Int32] = [3, 17, 42, 99, 7, 13]
         let promptArr = MLXArray(prompt).reshaped(1, prompt.count)
 
@@ -74,7 +132,7 @@ struct Qwen4ResidentCompiledDecodeTests {
             let refLogits = model(tokArr, cache: refCache)
             eval(fastLogits, refLogits)
             let diff = abs(fastLogits.asType(.float32) - refLogits.asType(.float32)).max().item(Float.self)
-            #expect(diff <= 3e-2, "step=\(step) diff=\(diff)")
+            #expect(diff <= 0.15, "step=\(step) diff=\(diff)")
             let fTok = argMax(fastLogits[0, -1], axis: -1).asType(.int32).item(Int32.self)
             let rTok = argMax(refLogits[0, -1], axis: -1).asType(.int32).item(Int32.self)
             fastTokens.append(fTok)
@@ -82,6 +140,8 @@ struct Qwen4ResidentCompiledDecodeTests {
             nextTok = fTok
         }
         #expect(fastTokens == refTokens)
+        #expect(model.model.residentDecode.compiledSegmentExecutions >= 8)
+        #expect(model.model.residentDecode.compiledQSAPostExecutions >= 8)
 
         let rewound = fastCache.map { $0.trim(2) }
         #expect(rewound.allSatisfy { $0 == 2 })
@@ -91,8 +151,7 @@ struct Qwen4ResidentCompiledDecodeTests {
         #expect(argMax(replay[0, -1], axis: -1).asType(.int32).item(Int32.self) == fastTokens[fastTokens.count - 2])
 
         let saved = model.parameters()
-        model.update(parameters: saved.mapValues { $0 * 0.5 })
-        model.invalidateCompiledTraces()
+        model.update(parameters: saved.mapValues { $0.dtype.isFloatingPoint ? ($0 * 0.5) : $0 })
         let freshCache = try model.newCache(parameters: nil)
         let refFresh = try model.newCache(parameters: nil)
         model.train(false)
@@ -104,7 +163,7 @@ struct Qwen4ResidentCompiledDecodeTests {
         model.train(false)
         eval(afterInv, refAfterInv)
         let invDiff = abs(afterInv.asType(.float32) - refAfterInv.asType(.float32)).max().item(Float.self)
-        #expect(invDiff <= 3e-2, "post-invalidation diff=\(invDiff)")
+        #expect(invDiff <= 0.15, "post-auto-invalidation diff=\(invDiff)")
     }
 
     @Test("On-disk PLE async forward prefetch and GDN host history mirror match resident logits across prefill, decode, and trim (#228)")
@@ -140,6 +199,15 @@ struct Qwen4ResidentCompiledDecodeTests {
         }
         let refStepValues = refStepBuffer
 
+        let shortSeq: [Int32] = [7, 8, 19, 31]
+        let warmSuffix: [Int32] = [44, 55, 66]
+        let refChunkCache = try resident.newCache(parameters: nil)
+        let refShortLogits = resident(MLXArray(shortSeq).reshaped(1, shortSeq.count), cache: refChunkCache)[0..., (-1)..., 0...].asType(.float32)
+        let refWarmLogits = resident(MLXArray(warmSuffix).reshaped(1, warmSuffix.count), cache: refChunkCache)[0..., (-1)..., 0...].asType(.float32)
+        eval(refShortLogits, refWarmLogits)
+        let refShortVals = refShortLogits.asArray(Float.self)
+        let refWarmVals = refWarmLogits.asArray(Float.self)
+
         try await diskContainer.perform { context in
             let diskModel = try #require(context.model as? Qwen4ExpModel)
             diskModel.train(false)
@@ -169,6 +237,31 @@ struct Qwen4ResidentCompiledDecodeTests {
             eval(replayed)
             let replayDiff = zip(replayed.asArray(Float.self), refStepValues[4]).map { abs($0 - $1) }.max() ?? .infinity
             #expect(replayDiff <= 2e-2, "replayDiff=\(replayDiff)")
+
+            let chunkCache = try diskModel.newCache(parameters: nil)
+            let prepOut = try diskModel.prepare(LMInput(tokens: MLXArray(shortSeq)), cache: chunkCache, state: nil, prefill: PrefillParameters(stepSize: 1))
+            let gdnChunk = try #require(chunkCache[1] as? Qwen4GDNCache)
+            #expect(gdnChunk.engramHostHistory == [8, 19])
+            guard case .tokens(let tail) = prepOut else {
+                Issue.record("Expected .tokens tail from stepSize=1 prepare")
+                return
+            }
+            let tailLogits = diskModel(tail.batchedForForward.tokens, cache: chunkCache).asType(.float32)
+            eval(tailLogits)
+            #expect(gdnChunk.engramHostHistory == [19, 31])
+            let shortDiff = zip(tailLogits.asArray(Float.self), refShortVals).map { abs($0 - $1) }.max() ?? .infinity
+            #expect(shortDiff <= 2e-2, "chunked shortSeq diff=\(shortDiff)")
+
+            let warmOut = try diskModel.prepare(LMInput(tokens: MLXArray(warmSuffix)), cache: chunkCache, state: nil, prefill: PrefillParameters(stepSize: 1))
+            #expect(gdnChunk.engramHostHistory == [44, 55])
+            guard case .tokens(let warmTail) = warmOut else {
+                Issue.record("Expected .tokens tail from warm stepSize=1 prepare")
+                return
+            }
+            let warmLogits = diskModel(warmTail.batchedForForward.tokens, cache: chunkCache).asType(.float32)
+            eval(warmLogits)
+            let warmDiff = zip(warmLogits.asArray(Float.self), refWarmVals).map { abs($0 - $1) }.max() ?? .infinity
+            #expect(warmDiff <= 2e-2, "chunked warmSuffix diff=\(warmDiff)")
         }
     }
 }

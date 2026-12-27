@@ -12,8 +12,8 @@ struct FP8SplitKVFastKernelTests {
         actual: [Float],
         format: FP8KVFormat,
         label: String
-    ) {
-        #expect(actual.count == 256, "\(label) count")
+    ) throws {
+        try #require(actual.count == 256, "\(label) count")
         for raw in 0 ..< 256 {
             let expected = FP8PagedKVMetaKernels.decodeFP8(UInt8(raw), format: format)
             if expected.isNaN {
@@ -32,7 +32,7 @@ struct FP8SplitKVFastKernelTests {
         let open = try #require(decl.firstIndex(of: "{"))
         let close = try #require(decl.lastIndex(of: "}"))
         let tokens = decl[decl.index(after: open) ..< close].split(separator: ",")
-        #expect(tokens.count == 256)
+        try #require(tokens.count == 256)
         for raw in 0 ..< 256 {
             var token = String(tokens[raw])
             if token.hasPrefix("0x") { token.removeFirst(2) }
@@ -67,8 +67,8 @@ struct FP8SplitKVFastKernelTests {
             let singleOut = try #require(FP8PagedKVMetaKernels.pagedDecodeSDPA(q: qZero, cache: view256, scale: 1.0))
             let splitVec4Out = try #require(FP8PagedSplitKVKernels.pagedDecodeSDPA(q: qZero, cache: view256, scale: 1.0))
             eval(singleOut, splitVec4Out)
-            Self.assertAll256Match(actual: singleOut.asArray(Float.self), format: format, label: "single-\(format)")
-            Self.assertAll256Match(actual: splitVec4Out.asArray(Float.self), format: format, label: "vec4-\(format)")
+            try Self.assertAll256Match(actual: singleOut.asArray(Float.self), format: format, label: "single-\(format)")
+            try Self.assertAll256Match(actual: splitVec4Out.asArray(Float.self), format: format, label: "vec4-\(format)")
 
             var scalarDecoded: [Float] = []
             for quarter in 0 ..< 4 {
@@ -86,7 +86,7 @@ struct FP8SplitKVFastKernelTests {
                 eval(out64)
                 scalarDecoded.append(contentsOf: out64.asArray(Float.self))
             }
-            Self.assertAll256Match(actual: scalarDecoded, format: format, label: "scalar-\(format)")
+            try Self.assertAll256Match(actual: scalarDecoded, format: format, label: "scalar-\(format)")
         }
     }
 

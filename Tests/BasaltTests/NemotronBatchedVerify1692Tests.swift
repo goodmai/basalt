@@ -468,4 +468,42 @@ extension NemotronBatchedVerify1692Tests {
             Issue.record("Expected emitting prepare to preserve .tokens path without pruning")
         }
     }
+
+    @Test("Batched armed verify declines KIVI2BitKVCache across flush boundary so rejected tokens cannot poison earlier logits or trim (H4)")
+    func kivi2DeclinesBatchedArmedVerifyAcrossFlushBoundary() throws {
+        let (batched, serial) = try Self.makeBatchedAndSerialPair(seed: 16929)
+        let kiviB = try batched.newCache(parameters: nil).map { entry -> any KVCache in
+            type(of: entry) == KVCacheSimple.self
+                ? KIVI2BitKVCache(residualWindowSize: 0, flushChunkSize: 4, precision: .fp16)
+                : entry
+        }
+        let kiviS = try serial.newCache(parameters: nil).map { entry -> any KVCache in
+            type(of: entry) == KVCacheSimple.self
+                ? KIVI2BitKVCache(residualWindowSize: 0, flushChunkSize: 4, precision: .fp16)
+                : entry
+        }
+        let prefill = MLXArray([Int32(3), 7, 11]).reshaped(1, 3)
+        _ = batched(LMInput.Text(tokens: prefill), cache: kiviB, state: nil)
+        _ = serial(LMInput.Text(tokens: prefill), cache: kiviS, state: nil)
+
+        var emitState = LMOutput.State()
+        emitState[mtpEmitFlagKey] = true
+        let verifyTokens: [Int32] = [15, 240]
+        NemotronLightningModel.armRewind(in: kiviB)
+        NemotronLightningModel.armRewind(in: kiviS)
+        let beforeBatched = batched.compiledDecode.compiledBatchedArmedExecutions
+        let got = batched(LMInput.Text(tokens: MLXArray(verifyTokens).reshaped(1, 2)), cache: kiviB, state: emitState)
+        let exp = Self.runSerialSteps(model: serial, tokens: verifyTokens, cache: kiviS, state: emitState)
+        #expect(batched.compiledDecode.compiledBatchedArmedExecutions == beforeBatched)
+        try Self.expectParity(got: got, expected: exp, tolerance: 1e-4)
+
+        #expect(trimPromptCache(kiviB, numTokens: 1) == 1)
+        #expect(trimPromptCache(kiviS, numTokens: 1) == 1)
+        NemotronLightningModel.disarmRewind(in: kiviB)
+        NemotronLightningModel.disarmRewind(in: kiviS)
+        let next = MLXArray([Int32(21)]).reshaped(1, 1)
+        let afterB = batched(LMInput.Text(tokens: next), cache: kiviB, state: nil)
+        let afterS = serial(LMInput.Text(tokens: next), cache: kiviS, state: nil)
+        try Self.expectParity(got: afterB, expected: afterS, tolerance: 1e-4, expectHidden: false)
+    }
 }

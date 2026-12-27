@@ -31,8 +31,12 @@ extension DFlashRingKVCache {
             if appendIntoExistingLinear(layer: layer, keys: keys, values: values, startPos: startPos, isFull: isFull) {
                 return
             }
+            if isFull {
+                allocateFreshLinear(layer: layer, keys: keys, values: values, startPos: startPos, isFull: true)
+                return
+            }
             flushLayerToRing(layer)
-        } else if startPos >= floor, offset == 0 || startPos == floor {
+        } else if isFull || (startPos >= floor && (offset == 0 || startPos == floor)) {
             allocateFreshLinear(layer: layer, keys: keys, values: values, startPos: startPos, isFull: isFull)
             return
         }
@@ -135,9 +139,115 @@ extension DFlashRingKVCache {
 
     private func alignedLinearCapacity(needed: Int, isFull: Bool) -> Int {
         let step = Self.growthStep
-        let aligned = ((max(1, needed) + step - 1) / step) * step
+        let safeNeeded = max(1, min(needed, Int.max - step))
+        let aligned = ((safeNeeded + step - 1) / step) * step
         guard !isFull else { return aligned }
-        return max(needed, min(aligned, ringSize + step + Self.tailReserve))
+        let ringCap = min(ringSize, Self.maxRingSize) + step + Self.tailReserve
+        return max(safeNeeded, min(aligned, ringCap))
+    }
+}
+
+extension DFlashRingKVCache {
+    func prepareForLineageRebuild(compactRowLog: MLXArray, floor newFloor: Int) {
+        clearFastLinearState()
+        keysRingStorage = nil
+        valuesRingStorage = nil
+        compactRowLogStorage = compactRowLog
+        floor = max(0, newFloor)
+        offset = max(0, newFloor)
+    }
+
+    func encodedFullStarts() -> String {
+        guard !fullAttentionLayers.isEmpty else { return "" }
+        return fullAttentionLayers.sorted().map { "\($0)=\(linearStarts[$0])" }.joined(separator: ",")
+    }
+
+    func applyEncodedFullStarts(_ raw: String) {
+        var parsed: [Int: Int] = [:]
+        for part in raw.split(separator: ",") {
+            let kv = part.split(separator: "=", maxSplits: 1)
+            if kv.count == 2, let layer = Int(kv[0]), let start = Int(kv[1]),
+               layer >= 0, layer < layerCount, start >= 0
+            {
+                parsed[layer] = start
+                if fullAttentionLayers.contains(layer), linearKeysBuf[layer] != nil {
+                    linearStarts[layer] = start
+                }
+            }
+        }
+        pendingFullStarts = parsed
+    }
+
+    func serializeStateArrays() -> [MLXArray] {
+        for idx in 0 ..< layerCount where !fullAttentionLayers.contains(idx) {
+            flushLayerToRing(idx)
+        }
+        flushRowLogToRing()
+        var keysOut: [MLXArray] = []
+        var valsOut: [MLXArray] = []
+        keysOut.reserveCapacity(layerCount)
+        valsOut.reserveCapacity(layerCount)
+        for idx in 0 ..< layerCount {
+            if fullAttentionLayers.contains(idx),
+               let bufK = linearKeysBuf[idx], let bufV = linearValuesBuf[idx]
+            {
+                let len = linearLengths[idx]
+                if len > 0 {
+                    keysOut.append(contiguous(bufK[0, 0..., 0 ..< len, 0...].transposed(1, 0, 2)))
+                    valsOut.append(contiguous(bufV[0, 0..., 0 ..< len, 0...].transposed(1, 0, 2)))
+                } else {
+                    keysOut.append(MLXArray.zeros([0, kvHeads, headDim], dtype: bufK.dtype))
+                    valsOut.append(MLXArray.zeros([0, kvHeads, headDim], dtype: bufV.dtype))
+                }
+            } else {
+                keysOut.append(ensureKeysRing()[idx])
+                valsOut.append(ensureValuesRing()[idx])
+            }
+        }
+        return keysOut + valsOut + [ensureCompactRowLog()]
+    }
+
+    func restoreStateArrays(_ arrays: [MLXArray]) {
+        guard arrays.count >= layerCount * 2 + 1 else { return }
+        clearFastLinearState()
+        compactRowLogStorage = arrays[2 * layerCount]
+        if fullAttentionLayers.isEmpty {
+            keysRingStorage = Array(arrays[0 ..< layerCount])
+            valuesRingStorage = Array(arrays[layerCount ..< (2 * layerCount)])
+            return
+        }
+        var kRing: [MLXArray] = []
+        var vRing: [MLXArray] = []
+        let hasSliding = fullAttentionLayers.count < layerCount
+        if hasSliding {
+            kRing.reserveCapacity(layerCount)
+            vRing.reserveCapacity(layerCount)
+        }
+        for idx in 0 ..< layerCount {
+            let kArr = arrays[idx]
+            let vArr = arrays[layerCount + idx]
+            if fullAttentionLayers.contains(idx) {
+                let startPos = pendingFullStarts[idx] ?? 0
+                let len = kArr.ndim == 3 ? kArr.dim(0) : 0
+                if len > 0 {
+                    let k4 = kArr.transposed(1, 0, 2).expandedDimensions(axis: 0)
+                    let v4 = vArr.transposed(1, 0, 2).expandedDimensions(axis: 0)
+                    allocateFreshLinear(layer: idx, keys: k4, values: v4, startPos: startPos, isFull: true)
+                } else {
+                    linearStarts[idx] = startPos
+                    linearLengths[idx] = 0
+                }
+                if hasSliding {
+                    kRing.append(MLXArray.zeros([ringSize, kvHeads, headDim], dtype: .float32))
+                    vRing.append(MLXArray.zeros([ringSize, kvHeads, headDim], dtype: .float32))
+                }
+            } else {
+                kRing.append(kArr)
+                vRing.append(vArr)
+            }
+        }
+        keysRingStorage = hasSliding ? kRing : nil
+        valuesRingStorage = hasSliding ? vRing : nil
     }
 }
 
@@ -168,6 +278,14 @@ extension DFlashRingKVCache {
                 return (
                     bufK[0..., 0..., (lo - base) ..< (anchorPos - base), 0...],
                     bufV[0..., 0..., (lo - base) ..< (anchorPos - base), 0...]
+                )
+            }
+            if fullAttentionLayers.contains(layer) {
+                let clampedLo = max(base, min(lo, end))
+                let clampedHi = max(clampedLo, min(anchorPos, end))
+                return (
+                    bufK[0..., 0..., (clampedLo - base) ..< (clampedHi - base), 0...],
+                    bufV[0..., 0..., (clampedLo - base) ..< (clampedHi - base), 0...]
                 )
             }
             flushLayerToRing(layer)

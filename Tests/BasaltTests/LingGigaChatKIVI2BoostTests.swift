@@ -47,16 +47,25 @@ struct BailingHybridBoostTests {
         #expect(wGap < 1e-4, "spec=\(spec) wGap=\(wGap)")
     }
 
-    @Test("BailingHybridMoERouterKernel preserves lowest-index tie-breaking and in-bounds indices on all-NaN logits (DJ-29)")
+    @Test("BailingHybridMoERouterKernel aligns grouped tie-breaking with routeOps, never reselects dropped groups on partial NaN, and guards extreme values (H6)")
     func bailingRouterTiesAndNaNGuard() {
         guard Device.defaultDevice() == .gpu else { return }
         let cfg = BailingHybridRouter.Config(
             topK: 3, nGroup: 2, topkGroup: 1, normTopkProb: true, routedScalingFactor: 2.0, enableExpertBias: false
         )
         let tied = MLXArray([Float](repeating: 0.5, count: 8), [1, 1, 8])
-        let tiedOut = BailingHybridMoERouterKernel.run(logits: tied, expertBias: nil, config: cfg)
-        eval(tiedOut.indices, tiedOut.weights)
-        #expect(tiedOut.indices.asArray(Int32.self) == [0, 1, 2])
+        let tiedFast = BailingHybridMoERouterKernel.run(logits: tied, expertBias: nil, config: cfg)
+        let tiedRef = BailingHybridRouter.routeOps(logits: tied, expertBias: nil, config: cfg)
+        eval(tiedFast.indices, tiedFast.weights, tiedRef.indices, tiedRef.weights)
+        #expect(tiedFast.indices.asArray(Int32.self) == [0, 1, 2])
+        #expect(tiedRef.indices.asArray(Int32.self) == [0, 1, 2])
+        #expect(abs(tiedFast.weights - tiedRef.weights).max().item(Float.self) < 1e-5)
+
+        let partialNaN = MLXArray([Float(4.0), 3.0, .nan, .nan, -1.0, -1.0, -1.0, -1.0], [1, 1, 8])
+        let partialOut = BailingHybridMoERouterKernel.run(logits: partialNaN, expertBias: nil, config: cfg)
+        eval(partialOut.indices, partialOut.weights)
+        let partialIdxs = partialOut.indices.asArray(Int32.self)
+        #expect(partialIdxs.count == 3 && partialIdxs.allSatisfy { $0 >= 0 && $0 < 4 })
 
         let allNaN = MLXArray([Float](repeating: .nan, count: 8), [1, 1, 8])
         let nanOut = BailingHybridMoERouterKernel.run(logits: allNaN, expertBias: nil, config: cfg)
@@ -70,44 +79,52 @@ struct BailingHybridBoostTests {
         #expect(extOut.weights.asArray(Float.self).allSatisfy { $0.isFinite })
     }
 
-    @Test("Quantized TinyModel bailingHybrid prepared compiled decode matches full uncompiled forward and invalidates on updates (DJ-13)")
+    @Test("Quantized TinyModel bailingHybrid prepared compiled decode matches independent unfused reference and invalidates on updates (M4, DJ-13)")
     func bailingHybridCompiledDecodeAndInvalidation() throws {
-        let model = try BailingHybridIntegrationTests.makePackedTinyModel()
-        model.train(false)
-        try model.prepare()
-        let tokens = BailingHybridIntegrationTests.sequenceTokens
-        let full = model(MLXArray(tokens)[.newAxis], cache: nil).asType(.float32)
+        let fast = try BailingHybridIntegrationTests.makePackedTinyModel()
+        let ref = try BailingHybridIntegrationTests.makePackedTinyModel()
+        let refWeights = Dictionary(uniqueKeysWithValues: fast.parameters().flattened())
+        try ref.update(parameters: ModuleParameters.unflattened(refWeights), verify: .all)
+        fast.train(false)
+        ref.train(true)
+        try fast.prepare()
+        eval(fast, ref)
 
-        let caches = try model.newCache(parameters: nil)
+        let tokens = BailingHybridIntegrationTests.sequenceTokens
+        let refFull = ref(MLXArray(tokens)[.newAxis], cache: nil).asType(.float32)
+
+        let caches = try fast.newCache(parameters: nil)
         let prefillLen = 8
-        var parts: [MLXArray] = [model(MLXArray(Array(tokens.prefix(prefillLen)))[.newAxis], cache: caches).asType(.float32)]
+        var parts: [MLXArray] = [fast(MLXArray(Array(tokens.prefix(prefillLen)))[.newAxis], cache: caches).asType(.float32)]
         for idx in prefillLen ..< tokens.count {
-            parts.append(model(MLXArray([tokens[idx]])[.newAxis], cache: caches).asType(.float32))
+            parts.append(fast(MLXArray([tokens[idx]])[.newAxis], cache: caches).asType(.float32))
         }
         let stepped = concatenated(parts, axis: 1)
-        eval(full, stepped)
-        let gap = abs(stepped - full).max().item(Float.self)
-        #expect(gap < 1e-3, "quantized compiled decode gap \(gap)")
-        #expect(argMax(stepped, axis: -1).asArray(Int32.self) == argMax(full, axis: -1).asArray(Int32.self))
+        eval(refFull, stepped)
+        let compiledCount = fast.model.layers.reduce(0) { $0 + $1.compiledDecodeExecutions }
+        #expect(compiledCount >= fast.model.layers.count * (tokens.count - prefillLen))
+        let gap = abs(stepped - refFull).max().item(Float.self)
+        #expect(gap < 1e-2, "fast compiled vs unfused ref gap \(gap)")
+        #expect(argMax(stepped, axis: -1).asArray(Int32.self) == argMax(refFull, axis: -1).asArray(Int32.self))
 
         let prompt = MLXArray(Array(tokens.prefix(6)))[.newAxis]
         let tok = MLXArray([Int32(9)])[.newAxis]
-        let cacheBefore = try model.newCache(parameters: nil)
-        _ = model(prompt, cache: cacheBefore)
-        let logitsBefore = model(tok, cache: cacheBefore).asType(.float32)
+        let cacheBefore = try fast.newCache(parameters: nil)
+        _ = fast(prompt, cache: cacheBefore)
+        let logitsBefore = fast(tok, cache: cacheBefore).asType(.float32)
         eval(logitsBefore)
 
         let gateWeight = try #require(
-            Dictionary(model.parameters().flattened(), uniquingKeysWith: { first, _ in first })["model.layers.1.mlp.gate.weight"]
+            Dictionary(fast.parameters().flattened(), uniquingKeysWith: { first, _ in first })["model.layers.1.mlp.gate.weight"]
         )
         let bumped = gateWeight + MLXArray(Float(0.5), dtype: gateWeight.dtype)
-        try model.update(
+        try fast.update(
             parameters: ModuleParameters.unflattened([("model.layers.1.mlp.gate.weight", bumped)]),
             verify: .noUnusedKeys
         )
-        let cacheAfter = try model.newCache(parameters: nil)
-        _ = model(prompt, cache: cacheAfter)
-        let logitsAfter = model(tok, cache: cacheAfter).asType(.float32)
+        let cacheAfter = try fast.newCache(parameters: nil)
+        _ = fast(prompt, cache: cacheAfter)
+        let logitsAfter = fast(tok, cache: cacheAfter).asType(.float32)
         eval(logitsAfter)
         #expect(abs(logitsAfter - logitsBefore).max().item(Float.self) > 1e-3)
     }
@@ -115,28 +132,35 @@ struct BailingHybridBoostTests {
 
 @Suite("GigaChat3.1 (BasaltDeepseekV3) switch gate-up fusion and DJ-13 invalidation (#228)", .serialized)
 struct GigaChat31BoostTests {
-    @Test("BasaltDeepseekV3Model fuses quantized switch_mlp gate_up_proj and invalidates cleanly on parameter update (DJ-13)")
+    @Test("BasaltDeepseekV3Model fuses quantized switch_mlp gate_up_proj, matches independent unfused reference, and invalidates on update (M4, DJ-13)")
     func switchGateUpFusionAndInvalidation() throws {
         let configData = try LatentMLA.config(.quantizedPerHead)
         let stock = try LatentMLA.model(.quantizedPerHead)
         let cfg = try JSONDecoder.json5().decode(BasaltDeepseekV3Configuration.self, from: configData)
         let fast = BasaltDeepseekV3Model(cfg)
+        let unfused = BasaltDeepseekV3Model(cfg)
         let weights = Dictionary(uniqueKeysWithValues: stock.parameters().flattened())
         let sanitized = fast.sanitize(weights: weights)
-        quantize(model: fast, groupSize: 32, bits: 4, mode: .affine) { path, _ in
-            sanitized["\(path).scales"] != nil
-        }
-        try fast.update(parameters: ModuleParameters.unflattened(sanitized), verify: .all)
-        for layer in fast.model.layers {
-            if let moe = layer.mlp as? BasaltDeepseekV3MoE {
-                quantize(model: moe.switchMLP, groupSize: 32, bits: 4, mode: .affine) { _, module in
-                    module is SwitchLinear && !(module is QuantizedSwitchLinear)
+        _ = unfused.sanitize(weights: weights)
+        for m in [fast, unfused] {
+            quantize(model: m, groupSize: 32, bits: 4, mode: .affine) { path, _ in
+                sanitized["\(path).scales"] != nil
+            }
+            try m.update(parameters: ModuleParameters.unflattened(sanitized), verify: .all)
+            for layer in m.model.layers {
+                if let moe = layer.mlp as? BasaltDeepseekV3MoE {
+                    quantize(model: moe.switchMLP, groupSize: 32, bits: 4, mode: .affine) { _, module in
+                        module is SwitchLinear && !(module is QuantizedSwitchLinear)
+                    }
                 }
             }
         }
+        let sharedWeights = Dictionary(uniqueKeysWithValues: fast.parameters().flattened())
+        try unfused.update(parameters: ModuleParameters.unflattened(sharedWeights), verify: .all)
         fast.train(false)
+        unfused.train(true)
         try fast.prepare()
-        eval(fast)
+        eval(fast, unfused)
 
         let moeLayerIdx = try #require((0 ..< fast.model.layers.count).first { fast.model.layers[$0].mlp is BasaltDeepseekV3MoE })
         let moe = try #require(fast.model.layers[moeLayerIdx].mlp as? BasaltDeepseekV3MoE)
@@ -144,16 +168,18 @@ struct GigaChat31BoostTests {
         #expect(fast.model.layers[moeLayerIdx].prepareFusedPacks() == false)
 
         let tokens = LatentMLA.prompt(14)
-        let full = fast(MLXArray(tokens)[.newAxis], cache: nil).asType(.float32)
+        let refFull = unfused(MLXArray(tokens)[.newAxis], cache: nil).asType(.float32)
         let parityCache = try fast.newCache(parameters: nil)
         var parts: [MLXArray] = [fast(MLXArray(Array(tokens.prefix(8)))[.newAxis], cache: parityCache).asType(.float32)]
         for idx in 8 ..< tokens.count {
             parts.append(fast(MLXArray([tokens[idx]])[.newAxis], cache: parityCache).asType(.float32))
         }
         let stepped = concatenated(parts, axis: 1)
-        eval(full, stepped)
-        #expect(abs(stepped - full).max().item(Float.self) < 1e-2)
-        #expect(argMax(stepped, axis: -1).asArray(Int32.self) == argMax(full, axis: -1).asArray(Int32.self))
+        eval(refFull, stepped)
+        let compiledCount = fast.model.layers.reduce(0) { $0 + $1.compiledDecodeExecutions }
+        #expect(compiledCount >= fast.model.layers.count * (tokens.count - 8))
+        #expect(abs(stepped - refFull).max().item(Float.self) < 1e-2)
+        #expect(argMax(stepped, axis: -1).asArray(Int32.self) == argMax(refFull, axis: -1).asArray(Int32.self))
 
         let prompt = MLXArray(LatentMLA.prompt(10))[.newAxis]
         let tok = MLXArray([Int32(7)])[.newAxis]
@@ -281,6 +307,7 @@ struct KIVI2BoostTests {
             _ = model(MLXArray([Int32((step * 7 + 3) % 256)], [1, 1]), cache: cachesA)
         }
         let layersA = cachesA.compactMap { $0 as? KIVI2BitKVCache }
+        try #require(!layersA.isEmpty)
         #expect(layersA.allSatisfy { $0.offset == 84 && $0.quantizedTokenCount >= 64 && $0.metalDecodeSteps > 0 })
 
         let cachesB = cachesA.map { $0.copy() }
@@ -295,13 +322,17 @@ struct KIVI2BoostTests {
         #expect(abs(logitsA.asType(.float32) - logitsB.asType(.float32)).max().item(Float.self) > 1e-3)
         for i in 0 ..< cachesB.count {
             let afterSnap = cachesB[i].state
+            try #require(afterSnap.count == 2 && snapB[i].count == 2)
             #expect(abs(afterSnap[0][0..., 0..., 0 ..< 84, 0...].asType(.float32) - snapB[i][0].asType(.float32)).max().item(Float.self) < 1e-5)
         }
 
         let stockRef = try model.newCache(parameters: nil)
+        try #require(stockRef.count == cachesA.count)
         for i in 0 ..< stockRef.count {
             let st = cachesA[i].state
-            (stockRef[i] as? KVCacheSimple)?.state = [st[0], st[1]]
+            try #require(st.count == 2)
+            let simple = try #require(stockRef[i] as? KVCacheSimple)
+            simple.state = [st[0], st[1]]
         }
         let nextTok = MLXArray([Int32(41)], [1, 1])
         let kiviNext = model(nextTok, cache: cachesA)
@@ -309,6 +340,37 @@ struct KIVI2BoostTests {
         eval(kiviNext, refNext)
         #expect(Self.relError(kiviNext, refNext) < 5e-3)
         #expect(argMax(kiviNext, axis: -1).item(Int32.self) == argMax(refNext, axis: -1).item(Int32.self))
+    }
+
+    @Test("KIVI2BitKVCache updateAndAttend falls back cleanly to dense on late FP16-overflowing FP32 K channel without NaN (H3)")
+    func kivi2UpdateAndAttendLateNonFiniteFallback() throws {
+        guard Device.defaultDevice() == .gpu else { return }
+        let scale = Float(1.0 / Double(32).squareRoot())
+        for (window, lateLen, lateVal) in [(0, 4, Float(70_000.0)), (2, 4, Float(210_000.0))] {
+            let cache = KIVI2BitKVCache(residualWindowSize: window, flushChunkSize: 4, precision: .fp16)
+            let k1 = MLXRandom.normal([1, 2, 4 + window, 32], key: MLXRandom.key(29310)).asType(.float32)
+            let v1 = MLXRandom.normal([1, 2, 4 + window, 32], key: MLXRandom.key(29311)).asType(.float32)
+            _ = cache.updateAndAttend(queries: MLXRandom.normal([1, 2, 4 + window, 32]), keys: k1, values: v1, scale: scale, mask: .causal)
+            #expect(!cache.denseFallbackActive && cache.quantizedTokenCount == 4)
+
+            let prefixBefore = cache.state
+            try #require(prefixBefore.count == 2)
+            let kLate = MLXArray.full([1, 2, lateLen, 32], values: MLXArray(lateVal))
+            let vLate = MLXRandom.normal([1, 2, lateLen, 32], key: MLXRandom.key(29312)).asType(.float32)
+            let q = MLXRandom.normal([1, 2, 1, 32], key: MLXRandom.key(29313)).asType(.float32)
+            let outLate = cache.updateAndAttend(queries: MLXRandom.normal([1, 2, lateLen, 32]), keys: kLate, values: vLate, scale: scale, mask: .causal)
+            #expect(cache.denseFallbackActive && cache.flushFailureCount == 1)
+
+            let kStep = MLXRandom.normal([1, 2, 1, 32], key: MLXRandom.key(29314)).asType(.float32)
+            let vStep = MLXRandom.normal([1, 2, 1, 32], key: MLXRandom.key(29315)).asType(.float32)
+            let got = cache.updateAndAttend(queries: q, keys: kStep, values: vStep, scale: scale, mask: .none)
+            let denseK = concatenated([prefixBefore[0], kLate, kStep], axis: 2)
+            let denseV = concatenated([prefixBefore[1], vLate, vStep], axis: 2)
+            let expected = MLXFast.scaledDotProductAttention(queries: q, keys: denseK, values: denseV, scale: scale, mask: .none)
+            eval(outLate, got, expected)
+            #expect(got.asArray(Float.self).allSatisfy { $0.isFinite })
+            #expect(abs(got - expected).max().item(Float.self) < 1e-4)
+        }
     }
 
     @Test("ProbedTokenIterator decodes through KIVI2BitKVCache using innerState without ever calling materializedKV")

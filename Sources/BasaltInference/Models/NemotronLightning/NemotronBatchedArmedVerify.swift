@@ -165,7 +165,7 @@ extension NemotronLightningModel {
         }
         for attn in plan.attentions {
             let kv = cache[attn.cacheIndex]
-            guard kv.maxSize == nil, !(kv is RotatingKVCache), kv.isTrimmable else { return false }
+            guard type(of: kv) == KVCacheSimple.self, kv.maxSize == nil, kv.isTrimmable else { return false }
         }
         return true
     }

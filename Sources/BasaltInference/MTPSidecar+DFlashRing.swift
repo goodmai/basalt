@@ -39,35 +39,90 @@ extension DFlashSidecarAdapter {
                 cfg.tapStyle = style
             }
         }
-        if let causal = (dflashDict["causal_within_block"] as? Bool) ?? (root["causal_within_block"] as? Bool) {
+        if let causal = try firstExactBool([(dflashDict, "causal_within_block"), (root, "causal_within_block")]) {
             cfg.causalWithinBlock = causal
         }
-        if let convGroup = (dflashDict["conv_group"] as? Int) ?? (dflashDict["conv_group_size"] as? Int) {
-            cfg.convGroupSize = max(1, convGroup)
+        if let convGroup = try firstExactInt([(dflashDict, "conv_group"), (dflashDict, "conv_group_size")]) {
+            guard convGroup >= 1 else { throw .malformed("conv_group must be >= 1") }
+            cfg.convGroupSize = convGroup
             cfg.useDynamicConv = true
         }
-        if let useConv = dflashDict["use_dynamic_conv"] as? Bool {
+        if let useConv = try firstExactBool([(dflashDict, "use_dynamic_conv")]) {
             cfg.useDynamicConv = useConv
         }
-        let useSliding = (dflashDict["use_sliding_window"] as? Bool) ?? (root["use_sliding_window"] as? Bool)
-        let explicitWindow = (dflashDict["attention_window"] as? Int)
-            ?? (dflashDict["window"] as? Int)
-            ?? (root["attention_window"] as? Int)
-        let slidingWindow = (dflashDict["sliding_window"] as? Int) ?? (root["sliding_window"] as? Int)
+        try applyRingWindowAndLayerTypes(&cfg, dflashDict: dflashDict, root: root)
+        try applyCandidateSelectorFields(&cfg, dflashDict: dflashDict, root: root)
+    }
+
+    private static let supportedLayerTypes: Set<String> = ["sliding_attention", "full_attention"]
+
+    private static func applyRingWindowAndLayerTypes(
+        _ cfg: inout DFlash2Config,
+        dflashDict: [String: Any],
+        root: [String: Any]
+    ) throws(MTPSidecarError) {
+        let useSliding = try firstExactBool([(dflashDict, "use_sliding_window"), (root, "use_sliding_window")])
+        let explicitWindow = try firstExactInt([
+            (dflashDict, "attention_window"), (dflashDict, "window"), (root, "attention_window"),
+        ])
+        let slidingWindow = try firstExactInt([(dflashDict, "sliding_window"), (root, "sliding_window")])
+        let maxRing = DFlashRingKVCache.maxRingSize
+        let reserve = max(16, cfg.blockSize)
         if let window = explicitWindow {
-            cfg.attentionWindow = max(1, window)
-        } else if useSliding != false, let slidingWindow, slidingWindow > 0 {
+            guard window >= 1, window <= maxRing - 1 else {
+                throw .malformed("attention_window must be in 1...\(maxRing - 1)")
+            }
+            cfg.attentionWindow = window
+        } else if useSliding != false, let slidingWindow {
+            guard slidingWindow >= 1, slidingWindow <= maxRing - 1 else {
+                throw .malformed("sliding_window must be in 1...\(maxRing - 1)")
+            }
             cfg.attentionWindow = slidingWindow
         }
-        if let ringSize = (dflashDict["ring_size"] as? Int) ?? (root["ring_size"] as? Int) {
-            cfg.ringSize = max(2, ringSize)
+        if let ringSize = try firstExactInt([(dflashDict, "ring_size"), (root, "ring_size")]) {
+            guard ringSize >= 2, ringSize <= maxRing else {
+                throw .malformed("ring_size must be in 2...\(maxRing)")
+            }
+            cfg.ringSize = ringSize
         } else {
-            cfg.ringSize = max(cfg.ringSize, cfg.attentionWindow + max(16, cfg.blockSize))
+            let (needed, overflow) = cfg.attentionWindow.addingReportingOverflow(reserve)
+            guard !overflow, needed <= maxRing else {
+                throw .malformed("attention_window + reserve exceeds maximum ring_size \(maxRing)")
+            }
+            cfg.ringSize = max(cfg.ringSize, needed)
         }
-        if let layerTypes = (dflashDict["layer_types"] as? [String]) ?? (root["layer_types"] as? [String]) {
+        let dimCheck1 = cfg.ringSize.multipliedReportingOverflow(by: max(1, cfg.numKeyValueHeads))
+        let dimCheck2 = dimCheck1.partialValue.multipliedReportingOverflow(by: max(1, cfg.headDimOverride ?? (cfg.hiddenSize / max(1, cfg.numAttentionHeads))))
+        guard !dimCheck1.overflow, !dimCheck2.overflow, dimCheck2.partialValue <= Int(Int32.max) else {
+            throw .malformed("ring_size exceeds MLX tensor dimension bounds")
+        }
+        if let layerTypes = try parseOptionalLayerTypes(dflashDict: dflashDict, root: root, expectedLayers: cfg.numHiddenLayers) {
             cfg.layerTypes = layerTypes
         }
-        try applyCandidateSelectorFields(&cfg, dflashDict: dflashDict, root: root)
+    }
+
+    private static func parseOptionalLayerTypes(
+        dflashDict: [String: Any],
+        root: [String: Any],
+        expectedLayers: Int
+    ) throws(MTPSidecarError) -> [String]? {
+        let raw = dflashDict["layer_types"] ?? root["layer_types"]
+        guard let raw, !(raw is NSNull) else { return nil }
+        guard let list = raw as? [Any] else {
+            throw .malformed("layer_types must be an array of strings")
+        }
+        guard list.count == expectedLayers else {
+            throw .malformed("layer_types count \(list.count) must match num_hidden_layers \(expectedLayers)")
+        }
+        var out: [String] = []
+        out.reserveCapacity(list.count)
+        for item in list {
+            guard let kind = item as? String, supportedLayerTypes.contains(kind) else {
+                throw .malformed("layer_types entries must be 'sliding_attention' or 'full_attention'")
+            }
+            out.append(kind)
+        }
+        return out
     }
 
     private static func applyCandidateSelectorFields(

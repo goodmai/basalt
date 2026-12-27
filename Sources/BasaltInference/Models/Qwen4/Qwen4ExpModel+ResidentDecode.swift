@@ -8,6 +8,8 @@ package final class Qwen4ResidentDecodeCache: CompiledTraceInvalidating {
     private var identitySlotMaps: [Int: MLXArray] = [:]
     private var gdnSegments: [Range<Int>: ([MLXArray]) -> [MLXArray]] = [:]
     private var qsaPostSteps: [Int: ([MLXArray]) -> [MLXArray]] = [:]
+    package private(set) var compiledSegmentExecutions = 0
+    package private(set) var compiledQSAPostExecutions = 0
 
     package init() {}
 
@@ -16,6 +18,9 @@ package final class Qwen4ResidentDecodeCache: CompiledTraceInvalidating {
         gdnSegments.removeAll()
         qsaPostSteps.removeAll()
     }
+
+    func recordSegmentExecution() { compiledSegmentExecutions += 1 }
+    func recordQSAPostExecution() { compiledQSAPostExecutions += 1 }
 
     package func identitySlotMap(numExperts: Int) -> MLXArray {
         if let cached = identitySlotMaps[numExperts] {
@@ -83,7 +88,7 @@ extension Qwen4ExpSparseMoeBlock {
               let gatePacked = Self.extractResidentPacked(triple.gate),
               let downPacked = Self.extractResidentPacked(triple.down),
               Self.matchesResidentQ3Geometry(
-                  triple: triple, up: upPacked, gate: gatePacked, down: downPacked
+                  triple: triple, up: upPacked, gate: gatePacked, down: downPacked, routerShape: gate.shape
               )
         else { return nil }
         let slotMap = slotMapProvider(upPacked.weight.dim(0))
@@ -106,27 +111,52 @@ extension Qwen4ExpSparseMoeBlock {
         return true
     }
 
+    private static let supportedResidentFloatDTypes: Set<DType> = [.float16, .bfloat16, .float32]
+
     private static func matchesResidentQ3Geometry(
         triple: (up: MACaQSwitchLinear, gate: MACaQSwitchLinear, down: MACaQSwitchLinear),
         up: MACaQPackedWeights,
         gate: MACaQPackedWeights,
-        down: MACaQPackedWeights
+        down: MACaQPackedWeights,
+        routerShape: (Int, Int)
     ) -> Bool {
+        guard up.weight.ndim == 3, gate.weight.ndim == 3, down.weight.ndim == 3,
+              up.weight.dtype == .uint32, gate.weight.dtype == .uint32, down.weight.dtype == .uint32,
+              up.scales.ndim == 3, gate.scales.ndim == 3, down.scales.ndim == 3,
+              let upBiases = up.biases, let gateBiases = gate.biases, let downBiases = down.biases,
+              upBiases.ndim == 3, gateBiases.ndim == 3, downBiases.ndim == 3
+        else { return false }
         let numExperts = up.weight.dim(0)
         let kIn = up.scales.dim(2) * 64
         guard numExperts >= 8,
-              gate.weight.shape == up.weight.shape,
-              down.weight.dim(0) == numExperts,
-              up.scales.dtype == gate.scales.dtype,
-              triple.up.preScale.ndim == triple.gate.preScale.ndim,
-              triple.up.preScale.dtype == triple.gate.preScale.dtype
+              numExperts == routerShape.0,
+              kIn >= 64, kIn <= 2048, kIn.isMultiple(of: 64),
+              kIn == routerShape.1
         else { return false }
-        let validDims = kIn >= 64 && kIn <= 2048
-            && up.weight.dim(2) == (kIn * 3) / 32
-            && up.weight.dim(1) == 512
-            && down.weight.dim(2) == 48
-            && down.scales.dim(2) == 8
-        guard validDims else { return false }
+        let upWeightShape = [numExperts, 512, (kIn * 3) / 32]
+        let upScaleShape = [numExperts, 512, kIn / 64]
+        let downWeightShape = [numExperts, kIn, 48]
+        let downScaleShape = [numExperts, kIn, 8]
+        let shapesMatch = up.weight.shape == upWeightShape
+            && gate.weight.shape == upWeightShape
+            && up.scales.shape == upScaleShape
+            && gate.scales.shape == upScaleShape
+            && upBiases.shape == upScaleShape
+            && gateBiases.shape == upScaleShape
+            && down.weight.shape == downWeightShape
+            && down.scales.shape == downScaleShape
+            && downBiases.shape == downScaleShape
+        let dtypesMatch = supportedResidentFloatDTypes.contains(up.scales.dtype)
+            && gate.scales.dtype == up.scales.dtype
+            && upBiases.dtype == up.scales.dtype
+            && gateBiases.dtype == up.scales.dtype
+            && supportedResidentFloatDTypes.contains(down.scales.dtype)
+            && downBiases.dtype == down.scales.dtype
+            && triple.up.preScale.ndim == triple.gate.preScale.ndim
+            && triple.up.preScale.dtype == triple.gate.preScale.dtype
+            && supportedResidentFloatDTypes.contains(triple.up.preScale.dtype)
+            && supportedResidentFloatDTypes.contains(triple.down.preScale.dtype)
+        guard shapesMatch && dtypesMatch else { return false }
         return validResidentPreScale(triple.up.preScale, experts: numExperts, width: kIn)
             && validResidentPreScale(triple.gate.preScale, experts: numExperts, width: kIn)
             && validResidentPreScale(triple.down.preScale, experts: numExperts, width: 512)
@@ -388,6 +418,7 @@ private extension Qwen4ExpTextModel {
         }
         let outputs = step(args)
         guard outputs.count == 1 + range.count * 2 else { return nil }
+        residentDecode.recordSegmentExecution()
         for (offset, idx) in range.enumerated() {
             guard let gdn = cache[idx] as? Qwen4GDNCache else { return nil }
             if !gdn.hasCheckpoints {
@@ -411,6 +442,9 @@ private extension Qwen4ExpTextModel {
             buildCompiledResidentQSAPostStep(layerIdx: layerIdx)
         }) else { return nil }
         let outputs = step([current, attnOut, rawInjection])
+        if outputs.first != nil {
+            residentDecode.recordQSAPostExecution()
+        }
         return outputs.first
     }
 

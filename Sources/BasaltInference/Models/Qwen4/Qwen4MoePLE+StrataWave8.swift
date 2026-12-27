@@ -186,21 +186,34 @@ package enum Qwen4PLEConvAddKernel {
 
 package final class Qwen4PLEChunkPrefetchSlot {
     package var expectedTokens: [Int64] = []
+    package var expectedPreviousHistory: [Int64] = []
     package var nextHistory: [Int64]? = nil
     package var inFlight: NGramRowInFlight? = nil
+
+    func clear() {
+        inFlight = nil
+        expectedTokens = []
+        expectedPreviousHistory = []
+        nextHistory = nil
+    }
 }
 
 extension Qwen4MoePLEEmbedding {
+    private func normalizedHistory(_ history: [Int64]) -> [Int64] {
+        if history.count < contextLen {
+            return Array(repeating: eosTokenId, count: contextLen - history.count) + history
+        }
+        if history.count > contextLen {
+            return Array(history.suffix(contextLen))
+        }
+        return history
+    }
+
     package func hostGlobalRowIDs(
         forTokens tokens: [Int64],
         initialHistory: [Int64]
     ) -> (globalRows: [Int], nextHistory: [Int64]) {
-        var hist = initialHistory
-        if hist.count < contextLen {
-            hist = Array(repeating: eosTokenId, count: contextLen - hist.count) + hist
-        } else if hist.count > contextLen {
-            hist = Array(hist.suffix(contextLen))
-        }
+        var hist = normalizedHistory(initialHistory)
         var rows: [Int] = []
         rows.reserveCapacity(tokens.count * totalHeads)
         for tok in tokens {
@@ -218,12 +231,15 @@ extension Qwen4MoePLEEmbedding {
         tokens: [Int64],
         previousHistory: [Int64]
     ) -> [Int64] {
-        let (rows, nextHistory) = hostGlobalRowIDs(forTokens: tokens, initialHistory: previousHistory)
+        let normPrev = normalizedHistory(previousHistory)
+        let (rows, nextHistory) = hostGlobalRowIDs(forTokens: tokens, initialHistory: normPrev)
+        pendingChunkPrefetch.clear()
         guard let rowStore, !tokens.isEmpty,
               let flight = try? rowStore.startPrefetch(rows) else {
             return nextHistory
         }
         pendingChunkPrefetch.expectedTokens = tokens
+        pendingChunkPrefetch.expectedPreviousHistory = normPrev
         pendingChunkPrefetch.nextHistory = nextHistory
         pendingChunkPrefetch.inFlight = flight
         return nextHistory
@@ -262,7 +278,6 @@ extension Qwen4MoePLEEmbedding {
 
     package func beginForwardPrefetch(tokenIds: MLXArray, cache: KVCache?) -> Bool {
         guard let rowStore,
-              pendingChunkPrefetch.inFlight == nil,
               tokenIds.ndim == 2,
               tokenIds.dim(0) == 1,
               tokenIds.dim(1) > 0
@@ -271,10 +286,19 @@ extension Qwen4MoePLEEmbedding {
         eval(flat)
         let tokens = flat.asArray(Int64.self)
         guard !tokens.isEmpty else { return false }
-        let prev = readEngramHostHistory(cache: cache)
+        let prev = normalizedHistory(readEngramHostHistory(cache: cache))
+        if pendingChunkPrefetch.inFlight != nil {
+            if pendingChunkPrefetch.expectedTokens == tokens
+                && pendingChunkPrefetch.expectedPreviousHistory == prev
+            {
+                return true
+            }
+            pendingChunkPrefetch.clear()
+        }
         let (rows, nextHist) = hostGlobalRowIDs(forTokens: tokens, initialHistory: prev)
         guard let flight = try? rowStore.startPrefetch(rows) else { return false }
         pendingChunkPrefetch.expectedTokens = tokens
+        pendingChunkPrefetch.expectedPreviousHistory = prev
         pendingChunkPrefetch.nextHistory = nextHist
         pendingChunkPrefetch.inFlight = flight
         return true
@@ -285,26 +309,29 @@ extension Qwen4MoePLEEmbedding {
               let rowStore,
               !pendingChunkPrefetch.expectedTokens.isEmpty,
               tokenIds.ndim == 2,
-              tokenIds.dim(0) == 1,
-              tokenIds.dim(1) == pendingChunkPrefetch.expectedTokens.count else {
+              tokenIds.dim(0) == 1
+        else {
             return nil
         }
         let flat = tokenIds.asType(.int64)
         eval(flat)
         let actual = flat.asArray(Int64.self)
-        guard actual == pendingChunkPrefetch.expectedTokens else { return nil }
+        let livePrev = normalizedHistory(readEngramHostHistory(cache: cache))
+        guard actual == pendingChunkPrefetch.expectedTokens,
+              livePrev == pendingChunkPrefetch.expectedPreviousHistory
+        else {
+            pendingChunkPrefetch.clear()
+            return nil
+        }
         let precomputedNext = pendingChunkPrefetch.nextHistory
-        pendingChunkPrefetch.inFlight = nil
-        pendingChunkPrefetch.expectedTokens = []
-        pendingChunkPrefetch.nextHistory = nil
+        pendingChunkPrefetch.clear()
         guard let gathered = try? rowStore.consumePrefetch(flight) else { return nil }
         if Qwen4MoePLEEmbedding.engramArraysCache(cache) != nil {
             let nextHist: [Int64]
             if let precomputedNext, precomputedNext.count == contextLen {
                 nextHist = precomputedNext
             } else {
-                let prev = readEngramHostHistory(cache: cache)
-                nextHist = Array((prev + actual).suffix(contextLen))
+                nextHist = Array((livePrev + actual).suffix(contextLen))
             }
             writeEngramHostHistory(nextHist, cache: cache)
         }

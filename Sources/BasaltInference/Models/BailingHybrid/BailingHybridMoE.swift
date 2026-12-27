@@ -81,7 +81,7 @@ package enum BailingHybridRouter {
             let grouped = selection.reshaped(prefixShape + [config.nGroup, expertsPerGroup])
             let groupScores = MLX.top(grouped, k: min(2, expertsPerGroup), axis: -1).sum(axis: -1, keepDims: true)
             let dropIdx = stopGradient(
-                argPartition(groupScores, kth: dropGroups - 1, axis: -2)[.ellipsis, ..<dropGroups, 0...]
+                argSort(-groupScores, axis: -2)[.ellipsis, config.topkGroup..., 0...]
             )
             let expandedDrop = broadcast(dropIdx, to: prefixShape + [dropGroups, expertsPerGroup])
             let masked = putAlong(

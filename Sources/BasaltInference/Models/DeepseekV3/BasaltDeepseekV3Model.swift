@@ -16,6 +16,7 @@ final class BasaltDeepseekV3DecoderLayer: Module {
     var mlp: UnaryLayer
     @ModuleInfo(key: "input_layernorm") var inputLayerNorm: RMSNorm
     @ModuleInfo(key: "post_attention_layernorm") var postAttentionLayerNorm: RMSNorm
+    var compiledDecodeExecutions = 0
 
     private let preAttnTrace = CompiledTrace<BasaltDeepseekV3DecoderLayer>(
         state: { [$0.inputLayerNorm, $0.selfAttn] + $0.selfAttn.fusedTraceState }
@@ -133,6 +134,7 @@ final class BasaltDeepseekV3DecoderLayer: Module {
                 values
             }
         }
+        compiledDecodeExecutions += 1
         let pre = preAttnTrace(self, [x, offsetArray])
         let (qAbs, qPe, kvLatent, kPe) = (pre[0], pre[1], pre[2], pre[3])
         let (latent, pe) = cache.update(keys: kvLatent, values: kPe)

@@ -5,6 +5,7 @@ import MLXLMCommon
 public final class DFlashRingKVCache: KVCache, Evaluatable {
     public static let defaultRingSize = 2064
     public static let defaultWindow = 2048
+    package static let maxRingSize = 1_048_576
     static let growthStep = 256
     static let tailReserve = 32
 
@@ -23,6 +24,7 @@ public final class DFlashRingKVCache: KVCache, Evaluatable {
     var linearValuesBuf: [MLXArray?]
     var linearStarts: [Int]
     var linearLengths: [Int]
+    var pendingFullStarts: [Int: Int] = [:]
     var pendingRowLog: [(startPos: Int, rows: MLXArray)] = []
     public var floor: Int
     public var offset: Int
@@ -82,7 +84,7 @@ public final class DFlashRingKVCache: KVCache, Evaluatable {
 
     public init(_ config: Configuration) {
         let safeLayers = max(1, config.layers)
-        let safeRing = max(2, config.ringSize)
+        let safeRing = max(2, min(config.ringSize, Self.maxRingSize))
         let safeHeads = max(1, config.kvHeads)
         let safeDim = max(1, config.headDim)
         let safeHidden = max(1, config.hiddenSize)
@@ -120,24 +122,24 @@ public final class DFlashRingKVCache: KVCache, Evaluatable {
 
     public var state: [MLXArray] {
         get {
-            flushAllToRing()
-            return ensureKeysRing() + ensureValuesRing() + [ensureCompactRowLog()]
+            serializeStateArrays()
         }
         set {
-            guard newValue.count >= layerCount * 2 + 1 else { return }
-            clearFastLinearState()
-            keysRingStorage = Array(newValue[0 ..< layerCount])
-            valuesRingStorage = Array(newValue[layerCount ..< (2 * layerCount)])
-            compactRowLogStorage = newValue[2 * layerCount]
+            restoreStateArrays(newValue)
         }
     }
 
     public var metaState: [String] {
-        get { ["\(ringSize)", "\(window)", "\(floor)", "\(offset)", "\(hiddenSize)"] }
+        get {
+            ["\(ringSize)", "\(window)", "\(floor)", "\(offset)", "\(hiddenSize)", encodedFullStarts()]
+        }
         set {
             if newValue.count >= 4 {
                 floor = Int(newValue[2]) ?? floor
                 offset = Int(newValue[3]) ?? offset
+            }
+            if newValue.count >= 6 {
+                applyEncodedFullStarts(newValue[5])
             }
         }
     }
@@ -166,7 +168,6 @@ public final class DFlashRingKVCache: KVCache, Evaluatable {
     }
 
     public func copy() -> any KVCache {
-        flushAllToRing()
         var cfg = Configuration(
             layers: layerCount,
             ringSize: ringSize,
@@ -179,9 +180,15 @@ public final class DFlashRingKVCache: KVCache, Evaluatable {
         cfg.offset = offset
         cfg.fullAttentionLayers = fullAttentionLayers
         let cloned = DFlashRingKVCache(cfg)
-        cloned.keysRingStorage = ensureKeysRing().map { contiguous($0) }
-        cloned.valuesRingStorage = ensureValuesRing().map { contiguous($0) }
-        cloned.compactRowLogStorage = contiguous(ensureCompactRowLog())
+        cloned.linearKeysBuf = linearKeysBuf.map { $0.map { contiguous($0) } }
+        cloned.linearValuesBuf = linearValuesBuf.map { $0.map { contiguous($0) } }
+        cloned.linearStarts = linearStarts
+        cloned.linearLengths = linearLengths
+        cloned.pendingFullStarts = pendingFullStarts
+        cloned.keysRingStorage = keysRingStorage?.map { contiguous($0) }
+        cloned.valuesRingStorage = valuesRingStorage?.map { contiguous($0) }
+        cloned.compactRowLogStorage = compactRowLogStorage.map { contiguous($0) }
+        cloned.pendingRowLog = pendingRowLog.map { (startPos: $0.startPos, rows: contiguous($0.rows)) }
         return cloned
     }
 }
@@ -306,11 +313,35 @@ extension DFlashRingKVCache {
         pendingRowLog.append((startPos: itemStart, rows: rowsF16))
         let cutoff = itemStart + kept - ringSize
         if cutoff > 0 {
-            pendingRowLog.removeAll { $0.startPos + $0.rows.dim(0) <= cutoff }
+            trimPendingRowLog(cutoff: cutoff)
         }
-        if pendingRowLog.count > 64 {
+        let totalPending = pendingRowLog.reduce(0) { $0 + $1.rows.dim(0) }
+        if pendingRowLog.count > 64 || totalPending > ringSize {
             pendingRowLog = Self.coalesceRowLogRuns(pendingRowLog)
+            if cutoff > 0 {
+                trimPendingRowLog(cutoff: cutoff)
+            }
+            if pendingRowLog.reduce(0, { $0 + $1.rows.dim(0) }) > ringSize || pendingRowLog.count > 64 {
+                flushRowLogToRing()
+            }
         }
+    }
+
+    private func trimPendingRowLog(cutoff: Int) {
+        var kept: [(startPos: Int, rows: MLXArray)] = []
+        kept.reserveCapacity(pendingRowLog.count)
+        for item in pendingRowLog {
+            let len = item.rows.dim(0)
+            let end = item.startPos + len
+            if end <= cutoff { continue }
+            if item.startPos < cutoff {
+                let trim = cutoff - item.startPos
+                kept.append((startPos: cutoff, rows: contiguous(item.rows[trim...])))
+            } else {
+                kept.append(item)
+            }
+        }
+        pendingRowLog = kept
     }
 
     static func coalesceRowLogRuns(

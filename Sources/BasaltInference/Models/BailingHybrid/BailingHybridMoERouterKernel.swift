@@ -177,6 +177,7 @@ private enum BailingHybridMoERouterMSL {
                 const int e = lane + j * 32;
                 if (e < E && ((kept_groups >> uint(e / EPG)) & 1u) == 0u) {
                     biased[j] = -INFINITY;
+                    active_mask &= ~(1u << uint(j));
                 }
             }
         }

@@ -418,7 +418,7 @@ extension DFlash2PackLoader {
             if FileManager.default.fileExists(atPath: packURL.path, isDirectory: &isDir), isDir.boolValue {
                 if let loaded = try DFlashSidecarAdapter.loadFromDirectory(
                     packURL, rootDir: packURL, target: target, draftVocabURL: vocabURL,
-                    quantizeUnquantized: true, useSmallM: true
+                    quantizeUnquantized: true, useSmallM: spec.smallMKernel
                 ) {
                     logger.info("DFlash directory drafter loaded from \(loaded.source.path)")
                     return .loaded(loaded.drafter)
@@ -430,7 +430,7 @@ extension DFlash2PackLoader {
                 packURL: packURL,
                 target: target,
                 draftVocabURL: vocabURL,
-                useSmallM: true
+                useSmallM: spec.smallMKernel
             )
             logger.info("DFlash2 DF2P pack loaded from \(loaded.source.path)")
             return .loaded(loaded.drafter)

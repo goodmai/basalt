@@ -157,7 +157,7 @@ package final class KIVI2BitKVCache: KVCacheAttentionProtocol {
         }
         set {
             reset()
-            if newValue.count == 2 { appendAndFlush(keys: newValue[0], values: newValue[1], syncFiniteCheck: true) }
+            if newValue.count == 2 { appendAndFlush(keys: newValue[0], values: newValue[1]) }
         }
     }
 
@@ -175,7 +175,7 @@ package final class KIVI2BitKVCache: KVCacheAttentionProtocol {
     }
 
     package func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
-        guard appendAndFlush(keys: keys, values: values, syncFiniteCheck: true) else { return (keys, values) }
+        guard appendAndFlush(keys: keys, values: values) else { return (keys, values) }
         return materializedKV() ?? (keys, values)
     }
 
@@ -186,7 +186,7 @@ package final class KIVI2BitKVCache: KVCacheAttentionProtocol {
         scale: Float,
         mask: MLXFast.ScaledDotProductAttentionMaskMode
     ) -> MLXArray {
-        guard appendAndFlush(keys: keys, values: values, syncFiniteCheck: false) else {
+        guard appendAndFlush(keys: keys, values: values) else {
             let localMask: MLXFast.ScaledDotProductAttentionMaskMode = queries.dim(2) > 1 ? .causal : .none
             return MLXFast.scaledDotProductAttention(queries: queries, keys: keys, values: values, scale: scale, mask: localMask)
         }
@@ -409,7 +409,7 @@ extension KIVI2BitKVCache {
     }
 
     @discardableResult
-    private func appendAndFlush(keys: MLXArray, values: MLXArray, syncFiniteCheck: Bool) -> Bool {
+    private func appendAndFlush(keys: MLXArray, values: MLXArray) -> Bool {
         guard keys.ndim == 4, values.ndim == 4,
               keys.dim(0) > 0, keys.dim(1) > 0, keys.dim(2) > 0, keys.dim(3) > 0,
               values.dim(0) > 0, values.dim(1) > 0, values.dim(2) == keys.dim(2), values.dim(3) > 0 else { return false }
@@ -427,7 +427,7 @@ extension KIVI2BitKVCache {
             (batchSize, numKVHeads, headDim) = (keys.dim(0), keys.dim(1), keys.dim(3))
         }
         appendToTail(keys: keys, values: values)
-        flushIfNeeded(syncFiniteCheck: syncFiniteCheck)
+        flushIfNeeded()
         return true
     }
 
@@ -462,7 +462,7 @@ extension KIVI2BitKVCache {
         }
     }
 
-    private func flushIfNeeded(syncFiniteCheck: Bool) {
+    private func flushIfNeeded() {
         guard !denseFallbackActive, let tk = tailKeysBuf, let tv = tailValuesBuf else { return }
         guard tailLen >= residualWindowSize + flushChunkSize else { return }
         let flushTokens = tailLen - residualWindowSize
@@ -470,13 +470,11 @@ extension KIVI2BitKVCache {
         let sliceV = tv[0..., 0..., 0 ..< flushTokens, 0...]
         let kEncoded = KIVI2BitGPUCodec.encodeFast(sliceK, perChannel: true, precision: precision)
         let vEncoded = KIVI2BitGPUCodec.encodeFast(sliceV, perChannel: false, precision: precision)
-        if syncFiniteCheck {
-            let kOk = kEncoded.finite ?? (all(isFinite(kEncoded.mins)) .&& all(isFinite(kEncoded.scales)))
-            let vOk = vEncoded.finite ?? (all(isFinite(vEncoded.mins)) .&& all(isFinite(vEncoded.scales)))
-            if !(kOk .&& vOk).item(Bool.self) {
-                fallbackFromNonFiniteFlush()
-                return
-            }
+        let kOk = kEncoded.finite ?? (all(isFinite(kEncoded.mins)) .&& all(isFinite(kEncoded.scales)))
+        let vOk = vEncoded.finite ?? (all(isFinite(vEncoded.mins)) .&& all(isFinite(vEncoded.scales)))
+        if !(kOk .&& vOk).item(Bool.self) {
+            fallbackFromNonFiniteFlush()
+            return
         }
         let qStart = quantizedTokenCount
         let qEnd = qStart + flushTokens

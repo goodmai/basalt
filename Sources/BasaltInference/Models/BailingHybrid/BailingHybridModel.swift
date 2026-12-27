@@ -8,6 +8,7 @@ import MLXVLM
 
 package final class BailingHybridDecoderLayer: Module {
     let isMLA: Bool
+    package private(set) var compiledDecodeExecutions = 0
 
     @ModuleInfo(key: "attention") var attention: Module
     @ModuleInfo(key: "mlp") var mlp: Module
@@ -196,6 +197,7 @@ extension BailingHybridDecoderLayer {
             preconditionFailure("Expected BailingHybridLinearAttention")
         }
         let zeros = kda.zeroDecodeStates(batch: x.dim(0), dtype: x.dtype)
+        compiledDecodeExecutions += 1
         let out = compiledKDALayer(self, [
             x,
             cache[0] ?? zeros.q,
@@ -231,6 +233,7 @@ extension BailingHybridDecoderLayer {
                 values
             }
         }
+        compiledDecodeExecutions += 1
         let pre = compiledMLAPre(self, [x, offsetArray])
         let (qAbs, qPe, kvLatent, kPe) = (pre[0], pre[1], pre[2], pre[3])
         let (latent, pe) = cache.update(keys: kvLatent, values: kPe)

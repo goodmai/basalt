@@ -345,43 +345,20 @@ public final class Qwen4ExpTextModel: Module {
         return pleCache
     }
 
-    package func attachNGramRowStore(_ store: NGramRowStore?, layerIdx: Int? = nil) {
-        if let layerIdx {
-            attachRowStore(store, atLayerIdx: layerIdx)
-            return
-        }
-        if configuration.pleMode == .engramMultiHead {
-            let indices = configuration.engramPLELayerIndices
-            if store == nil {
-                for idx in indices { attachRowStore(nil, atLayerIdx: idx) }
-                return
-            }
-            precondition(
-                indices.count <= 1,
-                "Qwen4ExpTextModel.attachNGramRowStore requires an explicit layerIdx when pleLayerIds has \(indices.count) layers"
-            )
-            if let idx = indices.first {
-                attachRowStore(store, atLayerIdx: idx)
-            }
-            return
-        }
-        attachRowStore(store, atLayerIdx: configuration.pleLayerIdx)
+    @discardableResult
+    public override func update(
+        parameters: ModuleParameters,
+        verify: VerifyUpdate,
+        path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        invalidateCompiledTraces()
+        return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
     }
 
-    private func attachRowStore(_ store: NGramRowStore?, atLayerIdx targetIdx: Int) {
-        guard targetIdx >= 0, targetIdx < layers.count else { return }
-        if let engram = layers[targetIdx].ple as? Qwen4MoePLEBlock {
-            engram.attachRowStore(store)
-        } else if let legacy = layers[targetIdx].ple as? Qwen4ExpPLEBlock {
-            legacy.attachRowStore(store)
-        } else {
-            return
-        }
-        if store != nil {
-            attachedRowStoreLayers.insert(targetIdx)
-        } else {
-            attachedRowStoreLayers.remove(targetIdx)
-        }
+    public override func updateModule(key: String, _ value: Any) throws {
+        invalidateCompiledTraces()
+        try super.updateModule(key: key, value)
     }
 
     package func newLayerCaches() -> [any KVCache] {
@@ -436,6 +413,22 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Lo
 
     public var loraLayers: [Module] { model.layers }
     package var pleConfiguration: Qwen4ExpConfiguration { configuration }
+
+    @discardableResult
+    public override func update(
+        parameters: ModuleParameters,
+        verify: VerifyUpdate,
+        path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        invalidateCompiledTraces()
+        return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    public override func updateModule(key: String, _ value: Any) throws {
+        invalidateCompiledTraces()
+        try super.updateModule(key: key, value)
+    }
 
     package func attachNGramRowStore(_ store: NGramRowStore?) {
         model.attachNGramRowStore(store, layerIdx: nil)
