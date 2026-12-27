@@ -112,17 +112,27 @@ enum Gemma4AssistantDrafter {
         return mismatch(configuration, text: text) == nil
     }
 
-    static func load(directory: URL, target: any LanguageModel) throws -> any MTPDrafterModel {
+    static func load(directory: URL, target: any LanguageModel, maxIndexBytes: Int = maxIndexBytes) throws -> any MTPDrafterModel {
         let data = try Data(contentsOf: directory.appending(component: "config.json"))
         let configuration = try JSONDecoder.json5().decode(Gemma4AssistantConfiguration.self, from: data)
         if let reason = mismatch(configuration, target: target) { throw MTPSidecarError.malformed(reason) }
+        _ = try validateWeightIndex(in: directory, maxIndexBytes: maxIndexBytes)
         let model = Gemma4AssistantDraftModel(configuration)
         let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: data)
         try MLXLMCommon.loadWeights(
             modelDirectory: directory,
             model: model,
             perLayerQuantization: base.perLayerQuantization?.normalized(for: model))
+        var quantizedCount = 0
+        if base.perLayerQuantization == nil {
+            quantizedCount = try quantizeAssistantAtLoad(model)
+        }
         eval(model)
+        if quantizedCount > 0 {
+            Memory.clearCache()
+            BasaltLogger(module: "MTP").info(
+                "Quantized \(quantizedCount) Gemma 4 assistant layers to \(loadTimeQuantBits)-bit (g\(loadTimeQuantGroupSize)) at load")
+        }
         let drafter = GreedySharedKVDrafter(model)
         warmUp(drafter, configuration: configuration, target: target)
         return drafter
@@ -217,5 +227,235 @@ extension Gemma4AssistantDrafter {
             return array.dtype
         }
         return nil
+    }
+}
+
+extension Gemma4AssistantDrafter {
+    static let loadTimeQuantBits = 4
+    static let loadTimeQuantGroupSize = 64
+    static let minimumQuantizableOutputDim = 64
+    private static let supportedQuantBits: Set<Int> = [2, 3, 4, 6, 8]
+    private static let supportedQuantGroupSizes: Set<Int> = [32, 64, 128]
+
+    @discardableResult
+    static func quantizeAssistantAtLoad(
+        _ model: Gemma4AssistantDraftModel,
+        bits: Int = loadTimeQuantBits,
+        groupSize: Int = loadTimeQuantGroupSize,
+        applyUpdates: ([(String, Module)], Module) throws -> Void = FlintModel.applyLeafModuleUpdatesChecked
+    ) throws -> Int {
+        guard supportedQuantBits.contains(bits), supportedQuantGroupSizes.contains(groupSize) else { return 0 }
+        var updates: [(String, Module)] = []
+        for (path, leaf) in model.leafModules().flattened() {
+            guard isQuantizableModule(leaf, groupSize: groupSize),
+                  let quantized = quantizeSingle(layer: leaf, groupSize: groupSize, bits: bits, mode: .affine)
+            else { continue }
+            updates.append((path, quantized))
+        }
+        guard !updates.isEmpty else { return 0 }
+        try applyUpdates(updates, model)
+        return updates.count
+    }
+
+    static func estimatedResidentBytes(
+        for directory: URL,
+        bits: Int = loadTimeQuantBits,
+        groupSize: Int = loadTimeQuantGroupSize
+    ) -> ByteCount {
+        let resolved = resolvedSafetensorsShards(in: directory)
+        guard !resolved.shards.isEmpty else { return .zero }
+        guard resolved.rawTotal > 0,
+              resolved.allContained,
+              supportedQuantBits.contains(bits),
+              supportedQuantGroupSizes.contains(groupSize),
+              isUnquantizedAssistantDirectory(directory) else {
+            return ByteCount(resolved.rawTotal)
+        }
+        var totalSaved: Int64 = 0
+        for shard in resolved.shards {
+            guard let shardSaved = verifiedShardSavings(shard: shard, bits: bits, groupSize: groupSize) else {
+                return ByteCount(resolved.rawTotal)
+            }
+            let (nextTotal, overflow) = totalSaved.addingReportingOverflow(shardSaved)
+            guard !overflow, nextTotal <= resolved.rawTotal else {
+                return ByteCount(resolved.rawTotal)
+            }
+            totalSaved = nextTotal
+        }
+        return ByteCount(max(Int64(0), resolved.rawTotal - totalSaved))
+    }
+
+    private static func verifiedShardSavings(
+        shard: (url: URL, size: Int64),
+        bits: Int,
+        groupSize: Int
+    ) -> Int64? {
+        guard case .success(let header) = ModelInspector.readSafetensors(at: shard.url, fileSize: shard.size),
+              !header.tensors.keys.contains(where: { $0.hasSuffix(".scales") }) else {
+            return nil
+        }
+        var shardSaved: Int64 = 0
+        for (key, tensor) in header.tensors {
+            guard let delta = quantizationSavingsBytes(key: key, tensor: tensor, bits: bits, groupSize: groupSize) else {
+                return nil
+            }
+            let (nextSaved, overflow) = shardSaved.addingReportingOverflow(delta)
+            guard !overflow, nextSaved <= shard.size else { return nil }
+            shardSaved = nextSaved
+        }
+        return shardSaved
+    }
+
+    private static func resolvedSafetensorsShards(
+        in directory: URL
+    ) -> (shards: [(url: URL, size: Int64)], rawTotal: Int64, allContained: Bool) {
+        let selection = selectWeightShardURLs(in: directory)
+        var shards: [(url: URL, size: Int64)] = []
+        shards.reserveCapacity(selection.urls.count)
+        var rawTotal: Int64 = 0
+        for url in selection.urls {
+            let resolved = url.resolvingSymlinksInPath()
+            let size = (try? FileManager.default.attributesOfItem(atPath: resolved.path)[.size] as? Int64) ?? 0
+            let (nextTotal, overflow) = rawTotal.addingReportingOverflow(max(0, size))
+            rawTotal = overflow ? Int64.max : nextTotal
+            shards.append((resolved, size))
+        }
+        return (shards, rawTotal, selection.allContained)
+    }
+
+    private static func isQuantizableModule(_ module: Module, groupSize: Int) -> Bool {
+        guard !(module is Quantized) else { return false }
+        let weight: MLXArray
+        if let linear = module as? Linear, type(of: linear) == Linear.self {
+            weight = linear.weight
+        } else if let embedding = module as? Embedding, type(of: embedding) == Embedding.self {
+            weight = embedding.weight
+        } else {
+            return false
+        }
+        return weight.dtype.isFloatingPoint
+            && weight.ndim == 2
+            && weight.dim(0) >= minimumQuantizableOutputDim
+            && weight.dim(1) > 0
+            && weight.dim(1).isMultiple(of: groupSize)
+    }
+}
+
+extension Gemma4AssistantDrafter {
+    static let maxIndexBytes = 33_554_432
+
+    private static func selectWeightShardURLs(
+        in directory: URL
+    ) -> (urls: [URL], allContained: Bool) {
+        do {
+            if let indexed = try validateWeightIndex(in: directory) {
+                return (indexed, true)
+            }
+        } catch {
+            return (flatAssistantShardURLs(in: directory), false)
+        }
+        let chosen = flatAssistantShardURLs(in: directory)
+        let allContained = chosen.allSatisfy { HubPathContainment.isContainedOrHubBlob($0, under: directory) }
+        return (chosen, allContained)
+    }
+
+    static func validateWeightIndex(
+        in directory: URL,
+        maxIndexBytes: Int = maxIndexBytes
+    ) throws(MTPSidecarError) -> [URL]? {
+        let indexURL = directory.appending(component: "model.safetensors.index.json")
+        var st = stat()
+        guard Darwin.lstat(indexURL.path, &st) == 0 else { return nil }
+        let data: Data
+        do {
+            data = try HubPathContainment.readContainedFile(indexURL, under: directory, maxBytes: maxIndexBytes)
+        } catch {
+            throw .malformed("assistant weight index is not a contained regular file within \(maxIndexBytes) bytes")
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let map = json["weight_map"] as? [String: String] else {
+            throw .malformed("assistant model.safetensors.index.json is malformed")
+        }
+        let names = Set(map.values).sorted()
+        guard !names.isEmpty else { return nil }
+        var urls: [URL] = []
+        urls.reserveCapacity(names.count)
+        var allExist = true
+        for name in names {
+            guard isSafeRelativeShardPath(name) else {
+                throw .malformed("assistant weight index contains unsafe shard path '\(name)'")
+            }
+            let candidate = directory.appendingPathComponent(name)
+            guard FileManager.default.fileExists(atPath: candidate.path) else {
+                allExist = false
+                continue
+            }
+            guard ModelFitAnalyzer.isRegularFile(at: candidate),
+                  HubPathContainment.isContainedOrHubBlob(candidate, under: directory) else {
+                throw .malformed("assistant weight index references non-contained shard '\(name)'")
+            }
+            urls.append(candidate)
+        }
+        return allExist ? urls : nil
+    }
+
+    private static func isSafeRelativeShardPath(_ name: String) -> Bool {
+        !name.isEmpty && !name.hasPrefix("/") && !name.contains("\0")
+            && !name.split(separator: "/").contains("..")
+    }
+
+    private static func flatAssistantShardURLs(in directory: URL) -> [URL] {
+        let contents = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        let entries = contents
+            .filter { $0.pathExtension == "safetensors" && ModelFitAnalyzer.isRegularFile(at: $0) }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        return ["model", "weight"]
+            .lazy
+            .map { prefix in entries.filter { $0.lastPathComponent.hasPrefix(prefix) } }
+            .first(where: { !$0.isEmpty }) ?? entries
+    }
+
+    private static func isUnquantizedAssistantDirectory(_ directory: URL) -> Bool {
+        let configURL = directory.appending(component: "config.json")
+        guard let data = try? HubPathContainment.readContainedFile(configURL, under: directory),
+              let base = try? JSONDecoder.json5().decode(BaseConfiguration.self, from: data) else {
+            return false
+        }
+        return modelTypes.contains(base.modelType) && base.perLayerQuantization == nil
+    }
+
+    private static func isQuantizableFloat16Tensor(
+        key: String,
+        tensor: ModelInspector.Tensor,
+        groupSize: Int
+    ) -> Bool {
+        key.hasSuffix(".weight")
+            && (tensor.dtype == "BF16" || tensor.dtype == "F16")
+            && tensor.shape.count == 2
+            && tensor.shape[0] >= minimumQuantizableOutputDim
+            && tensor.shape[1] > 0
+            && tensor.shape[1].isMultiple(of: groupSize)
+    }
+
+    private static func quantizationSavingsBytes(
+        key: String,
+        tensor: ModelInspector.Tensor,
+        bits: Int,
+        groupSize: Int
+    ) -> Int64? {
+        guard isQuantizableFloat16Tensor(key: key, tensor: tensor, groupSize: groupSize) else {
+            return 0
+        }
+        let rows = Int64(tensor.shape[0])
+        let cols = Int64(tensor.shape[1])
+        let (elements, elemOverflow) = rows.multipliedReportingOverflow(by: cols)
+        guard !elemOverflow else { return nil }
+        let (rawBytes, rawOverflow) = elements.multipliedReportingOverflow(by: 2)
+        guard !rawOverflow, Int64(tensor.byteSpan) == rawBytes else { return nil }
+        let wordsPerRow = ((cols * Int64(bits)) + 31) / 32
+        let bytesPerRow = wordsPerRow * 4 + (cols / Int64(groupSize)) * 4
+        let (quantizedBytes, quantOverflow) = rows.multipliedReportingOverflow(by: bytesPerRow)
+        guard !quantOverflow, quantizedBytes < rawBytes else { return 0 }
+        return rawBytes - quantizedBytes
     }
 }

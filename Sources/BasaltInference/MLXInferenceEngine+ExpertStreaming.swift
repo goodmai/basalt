@@ -493,7 +493,7 @@ extension MLXInferenceEngine {
 
     private func loadHFExternalQuantizedContainer(from directory: URL) async throws -> ModelContainer? {
         if let fp8 = try await HFBlockFP8NativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
-            logger.info("HF block FP8 weights: \(directory.lastPathComponent) dequantized on load")
+            logger.info("HF block FP8 weights: \(directory.lastPathComponent) loaded natively")
             return fp8
         }
         if let gptq = try await HFGPTQNativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {

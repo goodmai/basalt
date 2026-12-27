@@ -8,6 +8,9 @@ public enum SpectralLoRAMath: Sendable {
     public static let trainableKeys: Set<String> = ["lora_a", "lora_b"]
 
     public static func baseDenseWeight(of linear: Linear) -> MLXArray {
+        if let fp8 = linear as? BlockFP8Linear {
+            return fp8.dequantizedWeight(dtype: .float32)
+        }
         if let nf4 = linear as? NF4Linear {
             return NF4Metal.dequantized(nf4.weight, scales: nf4.scales, groupSize: nf4.groupSize, dtype: .float32)
         }

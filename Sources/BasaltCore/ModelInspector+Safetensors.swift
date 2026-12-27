@@ -5,7 +5,19 @@ extension ModelInspector {
     package struct Tensor: Equatable, Sendable {
         package let dtype: String
         package let shape: [Int]
+        package let begin: Int
         package let end: Int
+
+        package init(dtype: String, shape: [Int], begin: Int = 0, end: Int) {
+            self.dtype = dtype
+            self.shape = shape
+            self.begin = begin
+            self.end = end
+        }
+
+        package var byteSpan: Int {
+            max(0, end - begin)
+        }
     }
 
     package struct SafetensorsHeader: Sendable {
@@ -74,7 +86,7 @@ extension ModelInspector {
                   offsets.count == 2, offsets[0] <= offsets[1] else {
                 return .failure(.init(message: "Malformed tensor entry '\(name)' in safetensors header"))
             }
-            tensors[name] = Tensor(dtype: dtype, shape: shape, end: offsets[1])
+            tensors[name] = Tensor(dtype: dtype, shape: shape, begin: offsets[0], end: offsets[1])
             spans.append((name, offsets[0], offsets[1]))
         }
         guard !tensors.isEmpty else {
