@@ -279,7 +279,7 @@ extension HuggingFaceHub {
 extension HFModelInfo {
     package var facets: ModelDescriptorFacets {
         var metadata = ModelFacetMetadata(
-            sizeBytes: usedStorage,
+            sizeBytes: usedStorage ?? safetensors?.totalFileSize,
             modifiedAt: lastModified.flatMap(ModelFilterParsers.parseISO8601),
             createdAt: createdAt.flatMap(ModelFilterParsers.parseISO8601),
             downloads: downloads,
@@ -293,7 +293,7 @@ extension HFModelInfo {
 
 extension HuggingFaceHub {
     private static let expandedHubFields = [
-        "author", "createdAt", "lastModified", "downloads", "likes", "tags", "safetensors", "usedStorage",
+        "author", "createdAt", "lastModified", "downloads", "likes", "tags", "safetensors",
     ]
 
     package static func hubQueryItems(

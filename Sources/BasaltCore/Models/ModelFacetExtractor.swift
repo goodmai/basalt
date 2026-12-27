@@ -53,40 +53,44 @@ public struct ModelDescriptorFacets: Sendable, Codable, Equatable {
     }
 
     public var formattedParameterSize: String? {
-        guard let params = parameterBillions, params > 0 else { return nil }
+        guard let params = parameterBillions, params.isFinite, params > 0, params <= 1_000_000 else { return nil }
         if params < 0.5 {
-            let millions = Int((params * 1_000.0).rounded())
+            let scaled = (params * 1_000.0).rounded()
+            guard let millions = Int(exactly: scaled) else { return nil }
             return "\(max(1, millions))M"
         }
         let rounded = params.rounded()
-        if abs(params - rounded) < 0.001 {
-            return "\(Int(rounded))B"
+        if abs(params - rounded) < 0.001, let integer = Int(exactly: rounded) {
+            return "\(integer)B"
         }
         return "\(Self.trimDecimal(params))B"
     }
 
     public var formattedBitWidth: String? {
-        guard let bits = bitWidth, bits > 0 else { return nil }
+        guard let bits = bitWidth, bits.isFinite, bits > 0 else { return nil }
         return Self.trimDecimal(bits)
     }
 
     public var estimatedRequiredRAMBytes: Int64? {
         if let sizeBytes, sizeBytes > 0 {
-            return Int64((Double(sizeBytes) * 1.15).rounded())
+            let scaled = (Double(sizeBytes) * 1.15).rounded()
+            guard scaled.isFinite, scaled > 0, let exact = Int64(exactly: scaled) else { return nil }
+            return exact
         }
-        if let params = parameterBillions, params > 0 {
-            let bits = bitWidth ?? 16.0
-            let estimated = params * 1_000_000_000.0 * (bits / 8.0) * 1.2
-            guard estimated.isFinite, estimated > 0, estimated < Double(Int64.max) else { return nil }
-            return Int64(estimated.rounded())
+        if let params = parameterBillions, params.isFinite, params > 0 {
+            let bits = (bitWidth.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }) ?? 16.0
+            let estimated = (params * 1_000_000_000.0 * (bits / 8.0) * 1.2).rounded()
+            guard estimated.isFinite, estimated > 0, let exact = Int64(exactly: estimated) else { return nil }
+            return exact
         }
         return nil
     }
 
     public static func trimDecimal(_ value: Double) -> String {
+        guard value.isFinite else { return "0" }
         let rounded = value.rounded()
-        if abs(value - rounded) < 0.000_1 {
-            return "\(Int(rounded))"
+        if abs(value - rounded) < 0.000_1, let integer = Int(exactly: rounded) {
+            return "\(integer)"
         }
         var formatted = String(format: "%.2f", value)
         while formatted.hasSuffix("0") { formatted.removeLast() }
@@ -284,19 +288,25 @@ extension ModelFacetExtractor {
         aliases: inout [String]
     ) {
         let priority: [(String, String, Double?)] = [
-            ("macaq", "macaq", nil), ("nvfp4", "nvfp4", 4.0), ("mxfp4", "mxfp4", 4.0), ("mxfp8", "mxfp8", 8.0),
-            ("dq", "dq", nil), ("fp8", "fp8", 8.0), ("float8", "fp8", 8.0), ("bf16", "bf16", 16.0),
-            ("bfloat16", "bf16", 16.0), ("fp16", "fp16", 16.0), ("float16", "fp16", 16.0), ("fp32", "fp32", 32.0),
-            ("float32", "fp32", 32.0), ("oq4e", "oq4e", 4.0), ("oq6e", "oq6e", 6.0), ("oq8e", "oq8e", 8.0),
-            ("awq", "awq", 4.0), ("gptq", "gptq", 4.0), ("nf4", "nf4", 4.0), ("int4", "int4", 4.0), ("int8", "int8", 8.0),
+            ("macaq", "macaq", nil), ("photon", "photon", nil), ("sinq", "sinq", nil), ("qtip", "qtip", nil),
+            ("nvfp4", "nvfp4", 4.0), ("mxfp4", "mxfp4", 4.0), ("mxfp8", "mxfp8", 8.0),
+            ("blockfp8", "blockfp8", 8.0), ("dq", "dq", nil), ("fp8", "fp8", 8.0), ("float8", "fp8", 8.0),
+            ("bf16", "bf16", 16.0), ("bfloat16", "bf16", 16.0), ("fp16", "fp16", 16.0), ("float16", "fp16", 16.0),
+            ("fp32", "fp32", 32.0), ("float32", "fp32", 32.0), ("oq4e", "oq4e", 4.0), ("oq6e", "oq6e", 6.0),
+            ("oq8e", "oq8e", 8.0), ("awq", "awq", 4.0), ("gptq", "gptq", 4.0), ("nf4", "nf4", 4.0),
+            ("int4", "int4", 4.0), ("int8", "int8", 8.0),
         ]
         let tokenSet = Set(tokens)
         for (needle, canonical, defaultBits) in priority where tokenSet.contains(needle) {
             if result.quant == nil { result.quant = canonical }
             if result.bits == nil { result.bits = defaultBits }
             aliases.append(canonical)
+            if canonical == "blockfp8" { aliases.append("fp8") }
         }
-        if tokenSet.contains("gguf") { aliases.append("gguf") }
+        for extra in ["affine", "mlx", "gguf"] where tokenSet.contains(extra) {
+            aliases.append(extra)
+            if extra == "affine", result.quant == nil { result.quant = "affine" }
+        }
     }
 
     private static func applyTagFallback(
@@ -304,18 +314,22 @@ extension ModelFacetExtractor {
         into result: inout QuantExtraction,
         aliases: inout [String]
     ) {
-        let knownFormats: Set<String> = ["macaq", "nvfp4", "mxfp4", "mxfp8", "fp8", "bf16", "fp16", "awq", "gptq"]
+        let knownFormats: Set<String> = [
+            "macaq", "photon", "sinq", "qtip", "blockfp8", "nvfp4", "mxfp4", "mxfp8",
+            "fp8", "bf16", "fp16", "awq", "gptq", "affine",
+        ]
         for tag in tags {
             let norm = normalizeQuantToken(tag)
-            if norm == "gguf" {
-                aliases.append("gguf")
-                if result.quant == nil { result.quant = "gguf" }
+            if norm == "gguf" || norm == "mlx" {
+                aliases.append(norm)
+                if norm == "gguf", result.quant == nil { result.quant = "gguf" }
             } else if let bitSpec = extractExplicitBitToken(from: [norm]) {
                 aliases.append(bitSpec.label)
                 if result.quant == nil { result.quant = bitSpec.label }
                 if result.bits == nil { result.bits = bitSpec.bits }
             } else if knownFormats.contains(norm) {
                 aliases.append(norm)
+                if norm == "blockfp8" { aliases.append("fp8") }
                 if result.quant == nil { result.quant = norm }
                 if result.bits == nil { result.bits = defaultBitsForMethod(norm) }
             }
@@ -339,7 +353,7 @@ extension ModelFacetExtractor {
     static func defaultBitsForMethod(_ method: String) -> Double? {
         switch method {
         case "nvfp4", "mxfp4", "nf4", "awq", "gptq", "int4": return 4.0
-        case "mxfp8", "fp8", "int8": return 8.0
+        case "mxfp8", "fp8", "blockfp8", "int8": return 8.0
         case "bf16", "fp16": return 16.0
         case "fp32": return 32.0
         default: return nil
@@ -403,9 +417,12 @@ extension ModelFacetExtractor {
         let rawMethod = (dict["quant_method"] as? String) ?? (dict["mode"] as? String)
         if let rawMethod, !rawMethod.isEmpty {
             let norm = normalizeQuantToken(rawMethod)
-            if norm != "affine" && norm != "mlx" {
+            if norm == "affine" || norm == "mlx" {
+                aliases.append(norm)
+            } else {
                 result.quant = norm
                 aliases.append(norm)
+                if norm == "blockfp8" { aliases.append("fp8") }
             }
             if result.bits == nil {
                 result.bits = defaultBitsForMethod(norm)
@@ -459,7 +476,10 @@ extension ModelFacetExtractor {
             }
         }
         if total == nil, let safetensorsTotal, safetensorsTotal > 0 {
-            total = Double(safetensorsTotal) / 1_000_000_000.0
+            let billions = Double(safetensorsTotal) / 1_000_000_000.0
+            if billions.isFinite, billions > 0, billions <= 10_000 {
+                total = billions
+            }
         }
         return (total, active)
     }
@@ -469,8 +489,10 @@ extension ModelFacetExtractor {
         let left = token[..<xIndex]
         let right = token[token.index(after: xIndex)..<token.index(before: token.endIndex)]
         guard let experts = Double(left), let perExpert = Double(right),
-              experts >= 2, experts <= 512, perExpert > 0 else { return nil }
-        return experts * perExpert
+              experts.isFinite, perExpert.isFinite,
+              experts >= 2, experts <= 512, perExpert > 0, perExpert <= 10_000 else { return nil }
+        let total = experts * perExpert
+        return total.isFinite && total <= 10_000 ? total : nil
     }
 
     private static func parseActiveParamToken(_ token: String) -> Double? {

@@ -336,7 +336,7 @@ struct ModelFacetExtractorTests {
             defaultLimit: 20
         )
         let expanded = queryItems.filter { $0.name == "expand[]" }.compactMap(\.value)
-        #expect(expanded.contains("usedStorage"))
+        #expect(!expanded.contains("usedStorage"))
         #expect(expanded.contains("safetensors"))
         #expect(expanded.contains("lastModified"))
         #expect(queryItems.first { $0.name == "limit" }?.value == "50")
@@ -373,5 +373,87 @@ struct ModelFacetExtractorTests {
         #expect(localMatches.map(\.id) == ["goodmai/Custom-14B"])
         #expect(localMatches.first?.bitWidth == 3.0)
         #expect(localMatches.first?.author == "goodmai")
+    }
+}
+
+extension ModelFacetExtractorTests {
+    @Test("ModelFacetExtractor and ModelFilterParsers bound extreme numbers without trapping (C1)")
+    func modelFacetExtremeNumbers() throws {
+        let extreme = ModelFacetExtractor.extract(id: "org/2x99999999999999999999B-4bit")
+        #expect(extreme.parameterBillions == nil)
+        #expect(extreme.formattedParameterSize == nil)
+
+        let normalMoE = ModelFacetExtractor.extract(id: "org/8x7B-4bit")
+        #expect(normalMoE.parameterBillions == 56.0)
+        #expect(normalMoE.formattedParameterSize == "56B")
+
+        let maxSize = ModelFacetExtractor.extract(
+            id: "org/Qwen3-32B-4bit",
+            metadata: ModelFacetMetadata(sizeBytes: Int64.max)
+        )
+        #expect(maxSize.estimatedRequiredRAMBytes == nil)
+
+        let safeSize = ModelFacetExtractor.extract(
+            id: "org/Qwen3-32B-4bit",
+            metadata: ModelFacetMetadata(sizeBytes: 1_000_000_000)
+        )
+        #expect(safeSize.estimatedRequiredRAMBytes == 1_150_000_000)
+
+        let hfExtreme = HFModelInfo(id: "org/2x99999999999999999999B", downloads: 1, likes: 1, tags: nil)
+        #expect(hfExtreme.parameterSize == "?")
+
+        #expect(throws: ModelFilterValidationError.self) {
+            _ = try ModelFilterParsers.parseParameterRange("1e308T")
+        }
+        #expect(throws: ModelFilterValidationError.self) {
+            _ = try ModelFilterParsers.parseByteSizeRange("999999999TB")
+        }
+    }
+
+    @Test("Quantization canonical aliases cover PHOTON, SINQ, QTIP, BlockFP8, affine, mlx and reject unrelated names (M3)")
+    func quantAliasRoundTrip() throws {
+        let photon = ModelFacetExtractor.extract(id: "goodmai/Test-PHOTON-4bit")
+        #expect(photon.quantizationAliases.contains("photon") && photon.quantizationAliases.contains("4bit"))
+
+        let sinq = ModelFacetExtractor.extract(id: "goodmai/Qwen3-SINQ-4bit")
+        #expect(sinq.quantizationAliases.contains("sinq"))
+
+        let qtip = ModelFacetExtractor.extract(id: "goodmai/Qwen3-QTIP-2bit")
+        #expect(qtip.quantizationAliases.contains("qtip"))
+
+        let blockfp8 = ModelFacetExtractor.extract(id: "goodmai/Qwen3-BlockFP8")
+        #expect(blockfp8.quantizationAliases.contains("blockfp8") && blockfp8.quantizationAliases.contains("fp8"))
+
+        let affineMLX = ModelFacetExtractor.extract(id: "goodmai/Qwen3-4B-affine-MLX")
+        #expect(affineMLX.quantizationAliases.contains("affine") && affineMLX.quantizationAliases.contains("mlx"))
+
+        let cfgAffine = ModelFacetExtractor.extract(
+            id: "goodmai/Custom-Model",
+            config: ["quantization": ["mode": "affine", "bits": 4]]
+        )
+        #expect(cfgAffine.quantizationAliases.contains("affine") && cfgAffine.quantizationAliases.contains("4bit"))
+
+        let local = LocalCachedModel(
+            id: "goodmai/Custom-Model", sizeBytes: 1024, sizeHuman: "1 KB",
+            modifiedAt: nil, path: "/tmp/m", facets: cfgAffine
+        )
+        #expect(local.facets.quantizationAliases.contains("affine"))
+
+        let plain = ModelFacetExtractor.extract(id: "goodmai/Plain-Chat-Model")
+        #expect(plain.quantizationAliases.isEmpty)
+    }
+
+    @Test("HF safetensors.totalFileSize decodes size safely and handles nil unknowns (H1)")
+    func hubSupportedExpansionsAndSafetensorsSize() throws {
+        let json = Data(#"""
+        [
+          {"id":"mlx-community/Qwen3-4B-4bit","downloads":10,"likes":2,"safetensors":{"total":4000000000,"totalFileSize":2508288736}},
+          {"id":"mlx-community/Unknown-Size-4bit","downloads":5,"likes":1}
+        ]
+        """#.utf8)
+        let decoded = try JSONDecoder().decode([HFModelInfo].self, from: json)
+        try #require(decoded.count == 2)
+        #expect(decoded[0].facets.sizeBytes == 2_508_288_736)
+        #expect(decoded[1].facets.sizeBytes == nil)
     }
 }

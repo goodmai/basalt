@@ -13,11 +13,40 @@ private let compiledMask = compile { (bias: MLXArray, distance: MLXArray, limits
     return MLX.where(visible, positional, MLXArray(-Float.infinity).asType(bias.dtype))
 }
 
-final class Inkling2RelativeLogits: Module {
+final class Inkling2RelativeLogits: Module, CompiledTraceInvalidating {
     var proj: MLXArray
+    var parameterGeneration: UInt64 = 0
 
     init(relativeDim: Int, extent: Int) {
         proj = MLXArray.zeros([relativeDim, extent])
+    }
+
+    func invalidate() {
+        parameterGeneration &+= 1
+    }
+
+    @discardableResult
+    override func update(
+        parameters: ModuleParameters,
+        verify: VerifyUpdate,
+        path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        let updated = try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+        updated.invalidateCompiledTraces()
+        return updated
+    }
+
+    @discardableResult
+    override func update(
+        modules: ModuleChildren,
+        verify: VerifyUpdate,
+        path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        let updated = try super.update(modules: modules, verify: verify, path: path, modulePath: modulePath)
+        updated.invalidateCompiledTraces()
+        return updated
     }
 }
 

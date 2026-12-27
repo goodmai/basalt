@@ -310,9 +310,15 @@ enum ModelRESTFilterParser {
             throw ModelFilterValidationError.invalidRange(field: "query", raw: queryString)
         }
         var state = ParseState()
+        var seenSingletons = Set<String>()
         for item in items {
             let key = item.name.lowercased()
             let value = item.value ?? ""
+            let canonical = key == "order" ? "direction" : key
+            if recognizedKeys.contains(key), key != "author", key != "quant",
+               !seenSingletons.insert(canonical).inserted {
+                throw ModelFilterValidationError.invalidRange(field: key, raw: value)
+            }
             if !applyFacetItem(key: key, value: value, state: &state) {
                 try applyControlItem(key: key, value: value, maxLimit: maxLimit, state: &state)
             }
@@ -386,10 +392,8 @@ extension ModelsController {
     }
 
     func loadCachedModelRows(loadedId: String) async -> [CachedRow] {
-        let localModels = ModelCache.localModels(in: cacheRoot)
-        let localById = Dictionary(localModels.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         if cacheRoot != ModelCache.root {
-            return localModels
+            return ModelCache.localModels(in: cacheRoot)
                 .filter { model in !embeddingModels.contains { $0.id == model.id } }
                 .map { local in
                     CachedRow(
@@ -403,10 +407,7 @@ extension ModelsController {
         }
         let cached = await orchestrator.cachedModels().filter { model in !embeddingModels.contains { $0.id == model.id } }
         return cached.map { info in
-            let facets = localById[info.id]?.facets ?? ModelFacetExtractor.extract(
-                id: info.id,
-                metadata: ModelFacetMetadata(sizeBytes: info.sizeBytes)
-            )
+            let facets = localFacetsForCachedRepo(id: info.id, sizeBytes: info.sizeBytes)
             return CachedRow(
                 id: info.id,
                 sizeBytes: info.sizeBytes,
@@ -414,6 +415,30 @@ extension ModelsController {
                 isLoaded: info.isLoaded,
                 facets: facets
             )
+        }
+    }
+
+    private func localFacetsForCachedRepo(id: String, sizeBytes: Int64?) -> ModelDescriptorFacets {
+        let sanitized = id.replacingOccurrences(of: "/", with: "--")
+        let modelURL = cacheRoot.appendingPathComponent("models--\(sanitized)")
+        let cfg = ModelCache.localConfig(forModelRoot: modelURL, repoId: id, root: cacheRoot)
+        let modified = (try? modelURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+        return ModelFacetExtractor.extract(
+            id: id,
+            config: cfg,
+            metadata: ModelFacetMetadata(sizeBytes: sizeBytes, modifiedAt: modified)
+        )
+    }
+
+    private enum ModelListCandidate {
+        case cached(CachedRow)
+        case embedding(EmbeddingModelInfo, facets: ModelDescriptorFacets)
+
+        var facets: ModelDescriptorFacets {
+            switch self {
+            case .cached(let row): row.facets
+            case .embedding(_, let facets): facets
+            }
         }
     }
 
@@ -432,12 +457,46 @@ extension ModelsController {
         } else {
             rows.sort { a, b in a.isLoaded != b.isLoaded ? a.isLoaded : a.id < b.id }
         }
-        if isFiltered {
-            rows = ModelFilterMatcher.filterAndSort(rows, by: filter, ramBudgetBytes: ramBudget, facets: \.facets)
+        let embCandidates: [ModelListCandidate] = embeddingModels.map { emb in
+            .embedding(emb, facets: localFacetsForCachedRepo(id: emb.id, sizeBytes: nil))
         }
-        var entries = rows.map { renderRow($0, usedFallback: usedFallback, context: context) }
-        appendEmbeddingEntries(into: &entries, filter: filter, isFiltered: isFiltered, ramBudget: ramBudget, now: context.now)
-        return entries
+        if !isFiltered {
+            let cachedEntries = rows.map { renderRow($0, usedFallback: usedFallback, context: context) }
+            let embEntries = embCandidates.map { renderCandidate($0, usedFallback: usedFallback, context: context) }
+            return cachedEntries + embEntries
+        }
+        let allCandidates = rows.map(ModelListCandidate.cached) + embCandidates
+        let filtered = ModelFilterMatcher.filterAndSort(
+            allCandidates,
+            by: filter,
+            ramBudgetBytes: ramBudget,
+            facets: \.facets
+        )
+        return filtered.map { renderCandidate($0, usedFallback: usedFallback, context: context) }
+    }
+}
+
+extension ModelsController {
+    private func renderCandidate(
+        _ candidate: ModelListCandidate,
+        usedFallback: Bool,
+        context: ListRenderContext
+    ) -> [String: Any] {
+        switch candidate {
+        case .cached(let row):
+            return renderRow(row, usedFallback: usedFallback, context: context)
+        case .embedding(let emb, let facets):
+            var entry: [String: Any] = [
+                "id": emb.id,
+                "object": "model",
+                "created": context.now,
+                "owned_by": "basalt",
+                "is_loaded": true,
+                "task": emb.task.rawValue,
+            ]
+            Self.applyFacetFields(facets, to: &entry)
+            return entry
+        }
     }
 
     private func renderRow(_ row: CachedRow, usedFallback: Bool, context: ListRenderContext) -> [String: Any] {
@@ -460,34 +519,10 @@ extension ModelsController {
         return entry
     }
 
-    private func appendEmbeddingEntries(
-        into entries: inout [[String: Any]],
-        filter: ModelFilterQuery,
-        isFiltered: Bool,
-        ramBudget: Int64?,
-        now: Int
-    ) {
-        let matching = isFiltered
-            ? embeddingModels.filter {
-                ModelFilterMatcher.matches(ModelFacetExtractor.extract(id: $0.id), query: filter, ramBudgetBytes: ramBudget)
-            }
-            : embeddingModels
-        for emb in matching {
-            if isFiltered, let limit = filter.limit, entries.count >= limit { break }
-            entries.append([
-                "id": emb.id,
-                "object": "model",
-                "created": now,
-                "owned_by": "basalt",
-                "is_loaded": true,
-                "task": emb.task.rawValue,
-            ])
-        }
-    }
-
     static func applyFacetFields(_ facets: ModelDescriptorFacets, to payload: inout [String: Any]) {
         if !facets.author.isEmpty { payload["author"] = facets.author }
         if let quant = facets.quantization { payload["quantization"] = quant }
+        if !facets.quantizationAliases.isEmpty { payload["quantization_aliases"] = facets.quantizationAliases }
         if let bits = facets.bitWidth { payload["bits"] = bits }
         if let params = facets.parameterBillions { payload["parameter_billions"] = params }
         if let modified = facets.effectiveDate {

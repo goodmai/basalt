@@ -128,7 +128,11 @@ extension ModelFilterParsers {
         case "T": scale = 1_000.0
         default: throw .invalidParams(raw: raw)
         }
-        return value * scale
+        let scaled = value * scale
+        guard scaled.isFinite, scaled > 0, scaled <= 100_000 else {
+            throw .invalidParams(raw: raw)
+        }
+        return scaled
     }
 
     private static func parseByteSizeScalar(_ raw: String) throws(ModelFilterValidationError) -> Int64 {
@@ -150,11 +154,11 @@ extension ModelFilterParsers {
         case "TI", "TIB": multiplier = 1_099_511_627_776.0
         default: throw .invalidSize(raw: raw)
         }
-        let scaled = value * multiplier
-        guard scaled.isFinite, scaled >= 0, scaled < Double(Int64.max) else {
+        let scaled = (value * multiplier).rounded()
+        guard scaled.isFinite, scaled >= 0, let exact = Int64(exactly: scaled) else {
             throw .invalidSize(raw: raw)
         }
-        return Int64(scaled.rounded())
+        return exact
     }
 
     private static func splitNumberAndUnit(_ raw: String) -> (String, String) {

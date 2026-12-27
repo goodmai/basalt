@@ -220,16 +220,19 @@ extension Qwen4MegaMoEKernel {
     private static func validatedDenseShared(
         _ inp: Qwen4MegaMoEDenseInputs, modelDim: Int
     ) -> (shHidden: Int, hasShGate: Bool)? {
+        let hasAny = inp.sharedUpWeight != nil || inp.sharedGateWeight != nil
+            || inp.sharedDownWeight != nil || inp.sharedRouterWeight != nil
         guard let upW = inp.sharedUpWeight, let gateW = inp.sharedGateWeight, let downW = inp.sharedDownWeight else {
-            return (0, false)
+            return hasAny ? nil : (0, false)
         }
+        guard upW.ndim == 2, gateW.ndim == 2, downW.ndim == 2 else { return nil }
         let shHidden = upW.dim(0)
         guard shHidden > 0, shHidden <= maxHiddenDim,
               upW.shape == [shHidden, modelDim], gateW.shape == [shHidden, modelDim], downW.shape == [modelDim, shHidden],
               upW.dtype == inp.x.dtype, gateW.dtype == inp.x.dtype, downW.dtype == inp.x.dtype
         else { return nil }
         if let sr = inp.sharedRouterWeight {
-            guard sr.shape == [1, modelDim], sr.dtype == inp.x.dtype else { return nil }
+            guard sr.ndim == 2, sr.shape == [1, modelDim], sr.dtype == inp.x.dtype else { return nil }
             return (shHidden, true)
         }
         return (shHidden, false)
@@ -298,7 +301,8 @@ extension Qwen4MegaMoEKernel {
     private static func resolvedQAffine(_ inp: Qwen4MegaMoEQAffineInputs) -> Qwen4QAffineResolved? {
         let (uP, gP, dP) = (switchParams(inp.up), switchParams(inp.gate), switchParams(inp.down))
         guard Device.defaultDevice() == .gpu,
-              supported.contains(inp.x.dtype), supported.contains(inp.routerWeight.dtype), inp.x.ndim >= 2,
+              supported.contains(inp.x.dtype), supported.contains(inp.routerWeight.dtype),
+              inp.x.ndim >= 2, inp.routerWeight.ndim == 2,
               uP["bias"] == nil, gP["bias"] == nil, dP["bias"] == nil,
               inp.up.mode == .affine, inp.gate.mode == .affine, inp.down.mode == .affine,
               inp.up.bits == inp.gate.bits, inp.up.bits == inp.down.bits,
@@ -307,18 +311,22 @@ extension Qwen4MegaMoEKernel {
               let upW = uP["weight"], let upS = uP["scales"], let upB = uP["biases"],
               let gateW = gP["weight"], let gateS = gP["scales"], let gateB = gP["biases"],
               let downW = dP["weight"], let downS = dP["scales"], let downB = dP["biases"],
-              upS.dtype == gateS.dtype, upS.dtype == downS.dtype, supported.contains(upS.dtype),
-              upB.dtype == upS.dtype, gateB.dtype == upS.dtype, downB.dtype == upS.dtype
+              [upW, gateW, downW].allSatisfy({ $0.ndim == 3 && $0.dtype == .uint32 }),
+              [upS, gateS, downS, upB, gateB, downB].allSatisfy({ $0.ndim == 3 && $0.dtype == upS.dtype }),
+              supported.contains(upS.dtype)
         else { return nil }
         let modelDim = inp.x.dim(-1)
         let batch = inp.x.size / max(1, modelDim)
         let (numExperts, hiddenDim, elemsPerWord) = (inp.routerWeight.dim(0), upS.dim(1), 32 / inp.up.bits)
+        let gs = inp.up.groupSize
         guard fitsThreadgroupLimits(batch: batch, modelDim: modelDim, hiddenDim: hiddenDim, numExperts: numExperts, topK: inp.topK),
-              modelDim.isMultiple(of: inp.up.groupSize), hiddenDim.isMultiple(of: inp.up.groupSize),
+              modelDim.isMultiple(of: gs), hiddenDim.isMultiple(of: gs),
               inp.routerWeight.shape == [numExperts, modelDim],
               upW.shape == [numExperts, hiddenDim, modelDim / elemsPerWord],
               gateW.shape == [numExperts, hiddenDim, modelDim / elemsPerWord],
-              downW.shape == [numExperts, modelDim, hiddenDim / elemsPerWord]
+              downW.shape == [numExperts, modelDim, hiddenDim / elemsPerWord],
+              [upS, gateS, upB, gateB].allSatisfy({ $0.shape == [numExperts, hiddenDim, modelDim / gs] }),
+              [downS, downB].allSatisfy({ $0.shape == [numExperts, modelDim, hiddenDim / gs] })
         else { return nil }
         return Qwen4QAffineResolved(
             batch: batch, modelDim: modelDim, hiddenDim: hiddenDim, numExperts: numExperts,
@@ -328,13 +336,19 @@ extension Qwen4MegaMoEKernel {
     }
 
     private static func validateQAffineShared(_ inp: Qwen4MegaMoEQAffineInputs, resolved r: Qwen4QAffineResolved) -> (hasShared: Bool, hasShGate: Bool)? {
-        guard let so = inp.sharedOut else { return (false, false) }
-        guard so.size == r.batch * r.modelDim, supported.contains(so.dtype) else {
+        guard let so = inp.sharedOut else {
+            if inp.sharedGate != nil {
+                recordFallback("invalid_shared_gate")
+                return nil
+            }
+            return (false, false)
+        }
+        guard so.ndim >= 2, so.dim(-1) == r.modelDim, so.size == r.batch * r.modelDim, supported.contains(so.dtype) else {
             recordFallback("invalid_shared_out")
             return nil
         }
         guard let sg = inp.sharedGate else { return (true, false) }
-        guard sg.size == r.batch, supported.contains(sg.dtype) else {
+        guard sg.ndim >= 1, sg.size == r.batch, supported.contains(sg.dtype) else {
             recordFallback("invalid_shared_gate")
             return nil
         }

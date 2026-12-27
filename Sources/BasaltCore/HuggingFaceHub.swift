@@ -4,6 +4,17 @@ import Foundation
 package struct HFSafetensorsInfo: Codable, Sendable, Equatable {
     package let parameters: [String: Int64]?
     package let total: Int64?
+    package let totalFileSize: Int64?
+
+    package init(
+        parameters: [String: Int64]? = nil,
+        total: Int64? = nil,
+        totalFileSize: Int64? = nil
+    ) {
+        self.parameters = parameters
+        self.total = total
+        self.totalFileSize = totalFileSize
+    }
 }
 
 package struct HFModelInfo: Codable, Sendable {
@@ -155,8 +166,15 @@ public struct ModelCache: Sendable {
         json("generation_config.json", at: dir)
     }
 
+    private static let maxConfigBytes = 4_194_304
+
     private static func json(_ name: String, at dir: URL) -> [String: Any]? {
-        guard let data = try? Data(contentsOf: dir.appendingPathComponent(name)) else { return nil }
+        let fileURL = dir.appendingPathComponent(name)
+        guard let data = try? HubPathContainment.readContainedFile(
+            fileURL,
+            under: dir,
+            maxBytes: maxConfigBytes
+        ) else { return nil }
         return (try? JSONSerialization.jsonObject(with: data, options: .json5Allowed)) as? [String: Any]
     }
 

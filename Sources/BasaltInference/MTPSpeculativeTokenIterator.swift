@@ -99,26 +99,31 @@ public enum MTPChunkedPrefill {
         let safeChunk = max(1, chunkSize)
         var emitState = LMOutput.State()
         emitState[mtpEmitFlagKey] = true
-        if totalLen <= safeChunk || input.text.mask != nil {
+        if totalLen <= safeChunk || input.text.mask != nil || promptTokens.ndim == 0 || promptTokens.ndim > 2 {
             let batched = promptTokens.ndim == 1 ? input.text[text: .newAxis] : input.text
             let out = model(batched, cache: cache, state: emitState)
             return Result(lastOutput: out, hiddenStates: out.state?[mtpLastHiddenStatesKey], chunkCount: 1)
         }
-        let flat = promptTokens.ndim == 1 ? promptTokens : promptTokens.reshaped(-1)
+        let batched = promptTokens.ndim == 1 ? promptTokens.reshaped(1, totalLen) : promptTokens
         var pos = 0
         var chunks = 0
         var hiddenParts: [MLXArray] = []
+        var allHiddenCovered = true
         var lastOut: LMOutput?
         var carryState = emitState
         while pos < totalLen {
             let end = min(pos + safeChunk, totalLen)
-            let slice = flat[pos ..< end].reshaped(1, end - pos)
+            let chunkLen = end - pos
+            let slice = batched[0..., pos ..< end]
             carryState[mtpEmitFlagKey] = true
             let out = model(LMInput.Text(tokens: slice), cache: cache, state: carryState)
             var toEval = cache.flatMap { $0.innerState() }
-            if let chunkHidden = out.state?[mtpLastHiddenStatesKey] {
+            if let chunkHidden = out.state?[mtpLastHiddenStatesKey],
+               chunkHidden.ndim >= 2, chunkHidden.dim(1) == chunkLen {
                 toEval.append(chunkHidden)
                 hiddenParts.append(chunkHidden)
+            } else {
+                allHiddenCovered = false
             }
             if !toEval.isEmpty { eval(toEval) }
             lastOut = out
@@ -126,7 +131,7 @@ public enum MTPChunkedPrefill {
             pos = end
             chunks += 1
         }
-        let combined: MLXArray? = hiddenParts.isEmpty
+        let combined: MLXArray? = (!allHiddenCovered || hiddenParts.isEmpty || hiddenParts.count != chunks)
             ? nil
             : (hiddenParts.count == 1 ? hiddenParts[0] : concatenated(hiddenParts, axis: 1))
         return Result(lastOutput: lastOut!, hiddenStates: combined, chunkCount: chunks)
@@ -246,6 +251,7 @@ public struct ConfidenceMTPSpeculativeIterator: TokenIteratorProtocol, MTPStatsC
             throw ConfidenceMTPError.nonStageableCache
         }
         _ = mainCacheStorage.rollback(probe)
+        ConfidenceMTPPathCounters.recordInit()
         let started = ContinuousClock.now
         try preparePrompt(input: input, prefill: parameters.prefill)
         let elapsed = started.duration(to: .now)
@@ -303,6 +309,7 @@ extension ConfidenceMTPSpeculativeIterator {
         let inputLength = Self.sequenceLength(input.text)
         if drafter.requiresPromptPrefill {
             let chunkSize = prefillChunkSize ?? (prefill.chunking == .unchunked ? Swift.max(1, inputLength) : prefill.resolvedStepSize())
+            ConfidenceMTPPathCounters.recordChunkedPrefill()
             let prefilled = MTPChunkedPrefill.run(input: input, model: mainModel, cache: mainCache, chunkSize: chunkSize)
             prefillChunkCount = prefilled.chunkCount
             mainCacheStorage.commitProcessedTokens(inputLength)
@@ -331,10 +338,23 @@ extension ConfidenceMTPSpeculativeIterator {
         case .logits(let result):
             mainCacheStorage.commitProcessedTokens(inputLength)
             let bonus = sampleToken(from: result.logits[0..., -1, 0...])
-            pendingTokens.append(bonus.item(Int.self))
             y = .init(tokens: bonus)
             mainState = result.state
             prefillChunkCount = 1
+            if mainState?[mtpLastHiddenStatesKey] == nil {
+                var primeState = mainState ?? emitState
+                primeState[mtpEmitFlagKey] = true
+                let primed = mainModel(y[text: .newAxis], cache: mainCache, state: primeState)
+                mainCacheStorage.commitProcessedTokens(Self.sequenceLength(y))
+                mainState = primed.state
+                let nextBonus = sampleToken(from: primed.logits[0..., -1, 0...])
+                y = .init(tokens: nextBonus)
+                pendingTokens.append(bonus.item(Int.self))
+                pendingTokens.append(nextBonus.item(Int.self))
+                committedPendingTokenCount = 1
+            } else {
+                pendingTokens.append(bonus.item(Int.self))
+            }
         }
     }
 
@@ -459,14 +479,16 @@ extension ConfidenceMTPSpeculativeIterator {
             queryOffset: mainCacheStorage.processedTokenCount,
             blockSize: numDraft + 1
         )
-        if let confident = drafter as? any ConfidenceMTPDrafterModel {
+        if confidencePolicy.isEnabled, let confident = drafter as? any ConfidenceMTPDrafterModel {
             let (rawTokens, confs) = confident.draftBlockWithConfidence(
                 target: mainModel, input: input, state: &drafterState, sampler: sampler
             )
             let flat = rawTokens.flattened()
             let proposed = flat.size
             let kept = confidencePolicy.trimLength(stepProbabilities: Array(confs.prefix(proposed)))
-            trimmedDraftCount += Swift.max(0, proposed - kept)
+            let dropped = Swift.max(0, proposed - kept)
+            trimmedDraftCount += dropped
+            ConfidenceMTPPathCounters.recordConfidenceTrim(trimmed: dropped)
             return kept == proposed ? rawTokens : (kept == 0 ? MLXArray.zeros([0], dtype: .int32) : flat[0 ..< kept].reshaped(1, kept))
         }
         if let stateful = drafter as? any StatefulMTPDrafterModel, var current = drafterState {

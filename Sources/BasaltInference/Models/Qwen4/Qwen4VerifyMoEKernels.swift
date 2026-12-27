@@ -529,7 +529,7 @@ private let qwen4VerifyBuildGroupPlanKernel = MLXFast.metalKernel(
         if (tid < 8u) { plan_stats[tid] = 0; }
         if (tid < P) { const int raw_e = q4v_i32(indices, tid); tg_exp[tid] = (raw_e >= 0 && raw_e < E_MAP) ? raw_e : -1; }
         tg_first_cursor[tid] = 0u;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
         int my_e = -1;
         uint first_idx = tid, rank_in_exp = 0u, exp_count = 0u, is_first = 0u;
         if (tid < P) {

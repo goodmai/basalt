@@ -352,17 +352,17 @@ enum Inkling2RelPosFlashKernel {
         guard kLen > 0 else { return recordFallback("empty_keys") }
         let kContig = contiguous(req.keys)
         let vContig = contiguous(req.values)
+        let spec = KernelParamsSpec(
+            kLen: kLen, kvStride: kContig.dim(2),
+            scaleStride: 1, scaleBlock: 1,
+            positions: req.positions, window: req.window, scale: req.scale
+        )
+        guard let params = makeParams(dims: dims, spec: spec) else {
+            return recordFallback("params_out_of_range")
+        }
         let (rpArr, isTransposed) = resolveRelProj(
             relProj: req.relProj, transposed: req.relProjTransposed,
             dRel: dims.dRel, extent: dims.extent, kLen: kLen, dtype: req.queries.dtype
-        )
-        let params = makeParams(
-            dims: dims,
-            spec: KernelParamsSpec(
-                kLen: kLen, kvStride: kContig.dim(2),
-                scaleStride: 1, scaleBlock: 1,
-                positions: req.positions, window: req.window, scale: req.scale
-            )
         )
         counters.withLock { box in
             box.fp16Hits &+= 1
@@ -410,17 +410,17 @@ enum Inkling2RelPosFlashKernel {
         }
         let kContig = contiguous(req.keyCodes)
         let vContig = contiguous(req.valueCodes)
+        let spec = KernelParamsSpec(
+            kLen: req.keyLength, kvStride: kContig.dim(2),
+            scaleStride: scales.stride, scaleBlock: scales.block,
+            positions: req.positions, window: req.window, scale: req.scale
+        )
+        guard let params = makeParams(dims: dims, spec: spec) else {
+            return recordFallback("params_out_of_range")
+        }
         let (rpArr, isTransposed) = resolveRelProj(
             relProj: req.relProj, transposed: req.relProjTransposed,
             dRel: dims.dRel, extent: dims.extent, kLen: req.keyLength, dtype: req.queries.dtype
-        )
-        let params = makeParams(
-            dims: dims,
-            spec: KernelParamsSpec(
-                kLen: req.keyLength, kvStride: kContig.dim(2),
-                scaleStride: scales.stride, scaleBlock: scales.block,
-                positions: req.positions, window: req.window, scale: req.scale
-            )
         )
         counters.withLock { box in
             box.fp8Hits &+= 1
@@ -505,11 +505,13 @@ extension Inkling2RelPosFlashKernel {
         }
         guard let ks = req.keyScales, let vs = req.valueScales,
               req.scaleBlockSize >= 1,
+              UInt32(exactly: req.scaleBlockSize) != nil,
+              req.keyLength >= 1,
               ks.ndim == 3, vs.ndim == 3,
               ks.dim(0) == dims.b, ks.dim(1) == dims.kvh,
               vs.dim(0) == dims.b, vs.dim(1) == dims.kvh,
               ks.dim(2) == vs.dim(2),
-              ks.dim(2) >= (req.keyLength + req.scaleBlockSize - 1) / req.scaleBlockSize
+              ks.dim(2) >= 1 + (req.keyLength - 1) / req.scaleBlockSize
         else { return nil }
         return ResolvedScales(
             kScales: contiguous(ks.asType(.float32)),
@@ -544,21 +546,30 @@ extension Inkling2RelPosFlashKernel {
         let scale: Float
     }
 
-    private static func makeParams(dims: ValidatedDims, spec: KernelParamsSpec) -> MLXArray {
-        MLXArray([
-            UInt32(dims.b),
-            UInt32(dims.h),
-            UInt32(dims.kvh),
-            UInt32(dims.l),
-            UInt32(spec.kLen),
-            UInt32(bitPattern: Int32(spec.positions.query)),
-            UInt32(bitPattern: Int32(spec.positions.key)),
-            UInt32(bitPattern: Int32(spec.window)),
-            UInt32(bitPattern: Int32(dims.extent)),
+    private static func makeParams(dims: ValidatedDims, spec: KernelParamsSpec) -> MLXArray? {
+        guard let b = UInt32(exactly: dims.b),
+              let h = UInt32(exactly: dims.h),
+              let kvh = UInt32(exactly: dims.kvh),
+              let l = UInt32(exactly: dims.l),
+              let kLen = UInt32(exactly: spec.kLen),
+              let qPos = Int32(exactly: spec.positions.query),
+              let kPos = Int32(exactly: spec.positions.key),
+              let win = Int32(exactly: spec.window),
+              let ext = Int32(exactly: dims.extent),
+              let kvStride = UInt32(exactly: spec.kvStride),
+              let scaleStride = UInt32(exactly: spec.scaleStride),
+              let scaleBlock = UInt32(exactly: spec.scaleBlock)
+        else { return nil }
+        return MLXArray([
+            b, h, kvh, l, kLen,
+            UInt32(bitPattern: qPos),
+            UInt32(bitPattern: kPos),
+            UInt32(bitPattern: win),
+            UInt32(bitPattern: ext),
             spec.scale.bitPattern,
-            UInt32(spec.kvStride),
-            UInt32(spec.scaleStride),
-            UInt32(spec.scaleBlock),
+            kvStride,
+            scaleStride,
+            scaleBlock,
             UInt32(0),
             UInt32(0),
             UInt32(0),

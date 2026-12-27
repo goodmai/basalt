@@ -54,6 +54,15 @@ Cover at least two families for any speed or quality claim, plus one model the f
 
 Gemma 3 and Ministral 3 are out of scope. One model at a time on a 24 GB Mac.
 
+## Pre-Merge Real-Model Gate C on Consolidated Branches (Mandatory, Owner Rule 2026-12-27)
+
+Every consolidated PR branch that touches inference, kernels, KV caches, speculative decoding, quantization, or model serving **MUST** run a real-model Release Gate C directly from the **consolidated branch HEAD BEFORE merge** (and re-run after any substantive R2+ code fix that touches runtime/inference paths):
+
+1. Build Release `Basalt` from the consolidated branch `HEAD` (reusing `--scratch-path /Users/alexeiboklag/projects/mlx/.build` under `bus run --claim`, with GitHub Actions `Unit Tests` idle).
+2. Run real cached MLX model(s) covering the changed code paths plus a Gemma 4 `>= 12B` cell through `basalt serve --rest`, saving `.stats.json` and `.frontier.json`.
+3. Inspect throughput, TTFT/ITL, peak GPU memory, draft acceptance, `non_finite`, `silent_fallback_detected`, reasoning loops, and state health **before merging**.
+4. **Fix any real-model defect or regression directly on the consolidated branch** (never defer a live regression to post-merge), log dead-ends/wins in `.basalt/metal-boost-memory.jsonl` and bugs in `.basalt/defect-journal.jsonl`, then re-run Gate C on the fixed consolidated commit and attach the final commit SHA + telemetry lines to the PR before merging.
+
 ## In the PR
 
 A table per model with the numbers, the commit they were measured on, and the path or attachment of the runner's log. A model that wasn't run is listed as not measured, not left out.

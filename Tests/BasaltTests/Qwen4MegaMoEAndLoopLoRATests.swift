@@ -125,6 +125,7 @@ extension Qwen4MegaMoEAndLoopLoRATests {
             eval(gpuPlan.pairTok, gpuPlan.pairExp, gpuPlan.pairOut, gpuPlan.upGateMeta, gpuPlan.downMeta, stats,
                  cpuPlan.pairTok, cpuPlan.pairExp, cpuPlan.pairOut, cpuPlan.upGateMeta, cpuPlan.downMeta)
             let statsHost = stats.asArray(Int32.self)
+            try #require(statsHost.count >= 3)
             #expect(Int(statsHost[0]) == cpuPlan.uniqueCount)
             #expect(Int(statsHost[1]) == c.routed.count)
             #expect(statsHost[2] == 0)
@@ -142,8 +143,96 @@ extension Qwen4MegaMoEAndLoopLoRATests {
         ))
         let missStats = try #require(missPlan.stats)
         eval(missStats)
-        #expect(missStats.asArray(Int32.self)[2] == 2)
+        let missHost = missStats.asArray(Int32.self)
+        try #require(missHost.count >= 3)
+        #expect(missHost[2] == 2)
         #expect(Qwen4VerifyMoEKernels.nativeKernelStatus().gpuPlanHits >= UInt64(cases.count + 1))
+    }
+}
+
+extension Qwen4MegaMoEAndLoopLoRATests {
+    @Test("GPU verify plan scatter parity across 32/64/256 boundaries including stats and zeroed tails (H6)")
+    func verifyPlanScatterParity() throws {
+        let sizes = [32, 64, 128, 256]
+        let numExp = 16
+        let slots = (0 ..< numExp).map { Int32((($0 * 7) + 3) % numExp) }
+        let slotArr = MLXArray(slots, [numExp])
+        for p in sizes {
+            let routed = (0 ..< p).map { (($0 * 11) ^ ($0 >> 2)) % numExp }
+            let cpuPlan = try #require(Qwen4VerifyExpertGroupPlan.build(routed: routed, topK: 4, numExperts: numExp) { e in
+                let s = Int(slots[e])
+                return Qwen4VerifyExpertSlots(up: s, gate: s, down: s)
+            })
+            let gpuPlan = try #require(Qwen4VerifyExpertGroupPlan.buildOnGPU(
+                indices: MLXArray(routed.map(Int32.init), [p]), topK: 4,
+                upSlotMap: slotArr, gateSlotMap: slotArr, downSlotMap: slotArr
+            ))
+            let stats = try #require(gpuPlan.stats)
+            eval(gpuPlan.pairTok, gpuPlan.pairExp, gpuPlan.pairOut, gpuPlan.upGateMeta, gpuPlan.downMeta, stats,
+                 cpuPlan.pairTok, cpuPlan.pairExp, cpuPlan.pairOut, cpuPlan.upGateMeta, cpuPlan.downMeta)
+            let statsHost = stats.asArray(Int32.self)
+            try #require(statsHost.count >= 3)
+            #expect(Int(statsHost[0]) == cpuPlan.uniqueCount && Int(statsHost[1]) == p && statsHost[2] == 0)
+            let tokHost = gpuPlan.pairTok.asArray(Int32.self)
+            let expHost = gpuPlan.pairExp.asArray(Int32.self)
+            let outHost = gpuPlan.pairOut.asArray(Int32.self)
+            #expect(Array(tokHost.prefix(p)) == Array(cpuPlan.pairTok.asArray(Int32.self).prefix(p)))
+            #expect(Array(expHost.prefix(p)) == Array(cpuPlan.pairExp.asArray(Int32.self).prefix(p)))
+            #expect(Array(outHost.prefix(p)) == Array(cpuPlan.pairOut.asArray(Int32.self).prefix(p)))
+            #expect(tokHost.dropFirst(p).allSatisfy { $0 == 0 })
+            let metaLen = cpuPlan.uniqueCount * 4
+            let ugHost = gpuPlan.upGateMeta.asArray(Int32.self)
+            #expect(Array(ugHost.prefix(metaLen)) == Array(cpuPlan.upGateMeta.asArray(Int32.self).prefix(metaLen)))
+            #expect(ugHost.dropFirst(metaLen).allSatisfy { $0 == 0 })
+        }
+    }
+
+    @Test("Qwen4MegaMoEKernel rejects malformed rank, dtype, scale/bias shape, and partial shared inputs safely (H4)")
+    func qAffineAndDenseRejectMalformedInputs() throws {
+        let (e, d, h, gs) = (2, 64, 64, 32)
+        let x = MLXArray.ones([1, 1, d], dtype: .float16)
+        let router = MLXArray.ones([e, d], dtype: .float16)
+        let makeQ = { (w: MLXArray, s: MLXArray, b: MLXArray) throws -> QuantizedSwitchLinear in
+            let q = QuantizedSwitchLinear(
+                SwitchLinear(inputDims: d, outputDims: h, numExperts: e, bias: false),
+                groupSize: gs, bits: 4, mode: .affine
+            )
+            try q.update(parameters: ModuleParameters.unflattened(["weight": w, "scales": s, "biases": b]), verify: .none)
+            return q
+        }
+        let goodW = MLXArray.zeros([e, h, d / 8], dtype: .uint32)
+        let goodS = MLXArray.ones([e, h, d / gs], dtype: .float16)
+        let goodB = MLXArray.zeros([e, h, d / gs], dtype: .float16)
+        let badDownS = MLXArray.ones([e, d, 1], dtype: .float16)
+        let up = try makeQ(goodW, goodS, goodB)
+        let gate = try makeQ(goodW, goodS, goodB)
+        let badDown = try makeQ(goodW, badDownS, goodB)
+        #expect(Qwen4MegaMoEKernel.runQAffine(Qwen4MegaMoEQAffineInputs(
+            x: x, routerWeight: router, up: up, gate: gate, down: badDown,
+            topK: 1, normTopkProb: true, sharedOut: nil, sharedGate: nil
+        )) == nil)
+        let badRouter = MLXArray.ones([e], dtype: .float16)
+        let goodDown = try makeQ(goodW, goodS, goodB)
+        #expect(Qwen4MegaMoEKernel.runQAffine(Qwen4MegaMoEQAffineInputs(
+            x: x, routerWeight: badRouter, up: up, gate: gate, down: goodDown,
+            topK: 1, normTopkProb: true, sharedOut: nil, sharedGate: nil
+        )) == nil)
+        let badTypeW = try makeQ(MLXArray.zeros([e, h, d / 8], dtype: .int32), goodS, goodB)
+        #expect(Qwen4MegaMoEKernel.runQAffine(Qwen4MegaMoEQAffineInputs(
+            x: x, routerWeight: router, up: badTypeW, gate: gate, down: goodDown,
+            topK: 1, normTopkProb: true, sharedOut: nil, sharedGate: nil
+        )) == nil)
+        #expect(Qwen4MegaMoEKernel.runQAffine(Qwen4MegaMoEQAffineInputs(
+            x: x, routerWeight: router, up: up, gate: gate, down: goodDown,
+            topK: 1, normTopkProb: true, sharedOut: nil, sharedGate: MLXArray.ones([1], dtype: .float16)
+        )) == nil)
+        let denseW = MLXArray.ones([e, h, d], dtype: .float16)
+        #expect(Qwen4MegaMoEKernel.runDense(Qwen4MegaMoEDenseInputs(
+            x: x, routerWeight: router, upWeight: denseW, gateWeight: denseW, downWeight: denseW,
+            topK: 1, normTopkProb: true,
+            sharedUpWeight: MLXArray.ones([h, d], dtype: .float16),
+            sharedGateWeight: nil, sharedDownWeight: nil, sharedRouterWeight: nil
+        )) == nil)
     }
 
     @Test("Zero-sync GPU-grouped Qwen4VerifyMoEKernels matches ungrouped reference for M=1,2,4,8 with colliding and disjoint experts")

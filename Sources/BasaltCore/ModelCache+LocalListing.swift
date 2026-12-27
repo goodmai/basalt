@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct LocalCachedModel: Sendable, Codable, Equatable {
@@ -8,6 +9,7 @@ public struct LocalCachedModel: Sendable, Codable, Equatable {
     public let path: String
     public let author: String?
     public let quantization: String?
+    public let quantizationAliases: [String]
     public let bitWidth: Double?
     public let parameterBillions: Double?
 
@@ -19,8 +21,23 @@ public struct LocalCachedModel: Sendable, Codable, Equatable {
         case path
         case author
         case quantization
+        case quantizationAliases = "quantization_aliases"
         case bitWidth = "bit_width"
         case parameterBillions = "parameter_billions"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        sizeBytes = try c.decode(Int64.self, forKey: .sizeBytes)
+        sizeHuman = try c.decode(String.self, forKey: .sizeHuman)
+        modifiedAt = try c.decodeIfPresent(Date.self, forKey: .modifiedAt)
+        path = try c.decode(String.self, forKey: .path)
+        author = try c.decodeIfPresent(String.self, forKey: .author)
+        quantization = try c.decodeIfPresent(String.self, forKey: .quantization)
+        quantizationAliases = try c.decodeIfPresent([String].self, forKey: .quantizationAliases) ?? []
+        bitWidth = try c.decodeIfPresent(Double.self, forKey: .bitWidth)
+        parameterBillions = try c.decodeIfPresent(Double.self, forKey: .parameterBillions)
     }
 
     public init(
@@ -41,6 +58,7 @@ public struct LocalCachedModel: Sendable, Codable, Equatable {
         self.path = path
         self.author = extracted.author.isEmpty ? nil : extracted.author
         self.quantization = extracted.quantization
+        self.quantizationAliases = extracted.quantizationAliases
         self.bitWidth = extracted.bitWidth
         self.parameterBillions = extracted.parameterBillions
     }
@@ -60,6 +78,7 @@ public struct LocalCachedModel: Sendable, Codable, Equatable {
         self.path = path
         self.author = facets.author.isEmpty ? nil : facets.author
         self.quantization = facets.quantization
+        self.quantizationAliases = facets.quantizationAliases
         self.bitWidth = facets.bitWidth
         self.parameterBillions = facets.parameterBillions
     }
@@ -81,6 +100,9 @@ public struct LocalCachedModel: Sendable, Codable, Equatable {
             if !extracted.quantizationAliases.contains(norm) {
                 extracted.quantizationAliases.insert(norm, at: 0)
             }
+        }
+        for alias in quantizationAliases where !extracted.quantizationAliases.contains(alias) {
+            extracted.quantizationAliases.append(alias)
         }
         if let parameterBillions { extracted.parameterBillions = parameterBillions }
         return extracted
@@ -148,22 +170,39 @@ extension ModelCache {
         repoId: String,
         root: URL = ModelCache.root
     ) -> [String: Any]? {
-        if let resolved = resolve(repoId: repoId, root: root), let cfg = inspectConfig(at: resolved) {
+        guard isContainedDirectory(modelURL, under: root) else { return nil }
+        if let resolved = resolve(repoId: repoId, root: root),
+           isContainedDirectory(resolved, under: root),
+           let cfg = inspectConfig(at: resolved) {
             return cfg
         }
         let snapshotsDir = modelURL.appendingPathComponent("snapshots")
-        guard let entries = try? FileManager.default.contentsOfDirectory(
-            at: snapshotsDir,
-            includingPropertiesForKeys: nil
-        ) else {
+        guard isContainedDirectory(snapshotsDir, under: modelURL),
+              let entries = try? FileManager.default.contentsOfDirectory(
+                  at: snapshotsDir,
+                  includingPropertiesForKeys: nil
+              ) else {
             return nil
         }
         for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            guard isContainedDirectory(entry, under: snapshotsDir) else { continue }
             if let cfg = inspectConfig(at: entry) {
                 return cfg
             }
         }
         return nil
+    }
+
+    private static func isContainedDirectory(_ dir: URL, under parent: URL) -> Bool {
+        var st = stat()
+        guard Darwin.lstat(dir.path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFDIR,
+              let canonicalDir = HubPathContainment.canonicalPath(dir.path),
+              let canonicalParent = HubPathContainment.canonicalPath(parent.path) else {
+            return false
+        }
+        let prefix = canonicalParent.hasSuffix("/") ? canonicalParent : canonicalParent + "/"
+        return canonicalDir == canonicalParent || canonicalDir.hasPrefix(prefix)
     }
 
     private static func directoryStats(at url: URL) -> (sizeBytes: Int64, modifiedAt: Date?) {

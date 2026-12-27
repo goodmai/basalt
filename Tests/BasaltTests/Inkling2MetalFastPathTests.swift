@@ -390,12 +390,17 @@ extension Inkling2MetalFastPathTests {
         let chunkB = MLXRandom.normal([1, 2, 70, 16], key: MLXRandom.key(8802)).asType(.float16)
         _ = cache.updateEncoded(keys: chunkA, values: chunkA)
         let snap = cache.updateEncoded(keys: chunkB, values: chunkB)
-        #expect(cache.offset == 270 && snap.keyLength == 270 && snap.kvStride >= 270 && cache.state.count == 4 && cache.state[0].dim(2) == 270)
-        #expect(cache.trim(10) == 10 && cache.offset == 260 && cache.state[0].dim(2) == 260)
+        #expect(cache.offset == 270 && snap.keyLength == 270 && snap.kvStride >= 270)
+        try #require(cache.state.count == 4)
+        #expect(cache.state[0].dim(2) == 270)
+        #expect(cache.trim(10) == 10 && cache.offset == 260)
+        try #require(cache.state.count == 4)
+        #expect(cache.state[0].dim(2) == 260)
         let copied = try #require(cache.copy() as? Inkling2FP8KVCache)
         #expect(copied.offset == 260 && copied.usePerHeadScales)
         let extra = MLXRandom.normal([1, 2, 4, 16], key: MLXRandom.key(8803)).asType(.float16)
         _ = copied.updateEncoded(keys: extra, values: extra)
+        try #require(cache.state.count == 4)
         #expect(copied.offset == 264 && cache.offset == 260 && cache.state[0].dim(2) == 260)
     }
 
@@ -426,5 +431,89 @@ extension Inkling2MetalFastPathTests {
         if Device.defaultDevice() == .gpu {
             #expect(gpuStatus.fp8InlineMetalHits > 0)
         }
+    }
+
+    @Test("Inkling2 rel_proj in-place update(parameters:) invalidates dense and FP8 paths without manual reset (H7, DJ-13)")
+    func inklingProjUpdateFreshness() throws {
+        for kvMode in [Inkling2KVMode.fp16, .fp8] {
+            let model = try Self.tinyModel(kvMode: kvMode)
+            let fresh = try Self.tinyModel(kvMode: kvMode)
+            let prompt = MLXArray([Int32(4), 11, 27, 9, 63, 18]).reshaped(1, 6)
+            let step = MLXArray([Int32(31)]).reshaped(1, 1)
+
+            let warmCache = try model.newCache(parameters: nil)
+            _ = model(prompt, cache: warmCache)
+            let before = model(step, cache: warmCache).asType(.float32)
+            eval(before)
+
+            let layer0 = try #require(model.model.languageModel.layers.first)
+            let shape = layer0.attention.relativeLogits.proj.shape
+            let updatedProj = MLXRandom.normal(shape, scale: 1.5, key: MLXRandom.key(9911)).asType(layer0.attention.relativeLogits.proj.dtype)
+            let params = ModuleParameters.unflattened(["model.language_model.layers.0.self_attn.rel_logits_proj.proj": updatedProj])
+            try model.update(parameters: params, verify: .noUnusedKeys)
+            try fresh.update(parameters: params, verify: .noUnusedKeys)
+
+            let cacheA = try model.newCache(parameters: nil)
+            let cacheB = try fresh.newCache(parameters: nil)
+            _ = model(prompt, cache: cacheA)
+            _ = fresh(prompt, cache: cacheB)
+            let outUpdated = model(step, cache: cacheA).asType(.float32)
+            let outFresh = fresh(step, cache: cacheB).asType(.float32)
+            eval(outUpdated, outFresh)
+            #expect(abs(outUpdated - outFresh).max().item(Float.self) <= 1e-3)
+            #expect(abs(outUpdated - before).max().item(Float.self) > 1e-4)
+        }
+    }
+
+    @Test("Inkling2ZeroWrapSWACache rejects unsafe speculative round across W and trims safely below W (H8)")
+    func swaRejectsUnsafeRollback() throws {
+        for useFP8 in [false, true] {
+            let swa = Inkling2ZeroWrapSWACache(window: 8, useFP8: useFP8)
+            let kFill = MLXRandom.normal([1, 2, 8, 8], key: MLXRandom.key(7701)).asType(.float16)
+            _ = swa.update(keys: kFill, values: kFill)
+            #expect(!swa.isTrimmable(after: 3))
+            let storage = KVCacheStorage([swa])
+            #expect(storage.beginRound(maximumPositions: 3) == nil)
+
+            let swaSafe = Inkling2ZeroWrapSWACache(window: 8, useFP8: useFP8)
+            let k5 = MLXRandom.normal([1, 2, 5, 8], key: MLXRandom.key(7702)).asType(.float16)
+            let k3 = MLXRandom.normal([1, 2, 3, 8], key: MLXRandom.key(7703)).asType(.float16)
+            _ = swaSafe.update(keys: k5, values: k5)
+            #expect(swaSafe.isTrimmable(after: 3))
+            let safeStorage = KVCacheStorage([swaSafe])
+            let round = try #require(safeStorage.beginRound(maximumPositions: 3))
+            _ = swaSafe.update(keys: k3, values: k3)
+            _ = safeStorage.commit(round, retaining: 1)
+            #expect(swaSafe.offset == 6 && swaSafe.firstPosition == 0)
+        }
+    }
+
+    @Test("Inkling2 FP8 kernel and cache validate Int.max block, out-of-range positions, and inconsistent restore (M5)")
+    func fp8MetadataBounds() {
+        let q = MLXArray.ones([1, 1, 1, 8], dtype: .float16)
+        let k = MLXArray.zeros([1, 1, 2, 8], dtype: .uint8)
+        let sc = MLXArray.ones([1, 1, 1], dtype: .float32)
+        let rel = MLXArray.zeros([1, 1, 1, 2], dtype: .float16)
+        let proj = MLXArray.zeros([2, 4], dtype: .float16)
+        let sinks = MLXArray.zeros([1, 1, 1], dtype: .float32)
+        #expect(Inkling2RelPosFlashKernel.attendFP8(Inkling2RelPosFlashFP8Request(
+            queries: q, keyCodes: k, valueCodes: k, keyScales: sc, valueScales: sc,
+            keyLength: 2, scaleBlockSize: Int.max, relative: rel, relProj: proj, sinks: sinks,
+            positions: Inkling2Positions(query: 1, key: 0), window: 0, scale: 0.5
+        )) == nil)
+        #expect(Inkling2RelPosFlashKernel.attendFP8(Inkling2RelPosFlashFP8Request(
+            queries: q, keyCodes: k, valueCodes: k, keyScales: nil, valueScales: nil,
+            keyLength: 2, scaleBlockSize: 1, relative: rel, relProj: proj, sinks: sinks,
+            positions: Inkling2Positions(query: Int.max, key: 0), window: 0, scale: 0.5
+        )) == nil)
+
+        let cache = Inkling2FP8KVCache(usePerHeadScales: true)
+        cache.state = [MLXArray.zeros([1, 2, 4], dtype: .float16), MLXArray.zeros([1, 2, 4], dtype: .float16)]
+        #expect(cache.offset == 0 && cache.state.isEmpty)
+        cache.metaState = ["999999999999", "f16"]
+        #expect(cache.offset == 0)
+        let validK = MLXRandom.normal([1, 2, 4, 8], key: MLXRandom.key(7704)).asType(.float16)
+        let snap = cache.updateEncoded(keys: validK, values: validK)
+        #expect(cache.offset == 4 && snap.keyLength == 4)
     }
 }

@@ -7,31 +7,46 @@ private let compiledResidual = compile(shapeless: true) { (residual: MLXArray, u
     (residual + update.asType(.float32)).asType(update.dtype)
 }
 
-final class Inkling2RelProjCache {
-    private var sourceID: ObjectIdentifier?
-    private var cachedDType: DType?
-    private var cachedTransposed: MLXArray?
-
-    func transposed(of proj: MLXArray, dtype: DType) -> MLXArray {
-        let id = ObjectIdentifier(proj)
-        if sourceID == id, cachedDType == dtype, let cached = cachedTransposed {
-            return cached
-        }
-        let t = contiguous(proj.asType(dtype).transposed())
-        sourceID = id
-        cachedDType = dtype
-        cachedTransposed = t
-        return t
-    }
-}
-
-final class Inkling2DecoderLayer: Module {
+final class Inkling2DecoderLayer: Module, CompiledTraceInvalidating {
     let index: Int
     let global: Bool
     let blockBoundary: Bool
     let kernel: Int
     let steps = Inkling2CompiledSteps()
-    let relProjCache = Inkling2RelProjCache()
+    var parameterGeneration: UInt64 = 0
+
+    var combinedParameterGeneration: UInt64 {
+        parameterGeneration &+ attention.relativeLogits.parameterGeneration
+    }
+
+    func invalidate() {
+        parameterGeneration &+= 1
+        steps.reset(to: [], fusedRelPos: false, generation: 0)
+    }
+
+    @discardableResult
+    override func update(
+        parameters: ModuleParameters,
+        verify: VerifyUpdate,
+        path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        let updated = try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+        updated.invalidateCompiledTraces()
+        return updated
+    }
+
+    @discardableResult
+    override func update(
+        modules: ModuleChildren,
+        verify: VerifyUpdate,
+        path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        let updated = try super.update(modules: modules, verify: verify, path: path, modulePath: modulePath)
+        updated.invalidateCompiledTraces()
+        return updated
+    }
 
     @ModuleInfo(key: "attention_input") var attentionInput: Inkling2Query?
     @ModuleInfo(key: "mlp_input") var mlpInput: Inkling2Query
@@ -217,7 +232,7 @@ extension Inkling2DecoderLayer {
                keyLength: snapshot.keyLength, scaleBlockSize: snapshot.scaleBlockSize,
                relative: relative, relProj: attention.relativeLogits.proj, sinks: prepared.sinks,
                positions: positions, window: attention.window, scale: attention.scale,
-               relProjTransposed: Device.defaultDevice() == .gpu ? relProjCache.transposed(of: attention.relativeLogits.proj, dtype: prepared.queries.dtype) : nil
+               relProjTransposed: nil
            ))
         {
             return applyGateAndOutProj(fused, prepared: prepared)
@@ -234,7 +249,7 @@ extension Inkling2DecoderLayer {
                queries: prepared.queries, keys: keys, values: values,
                relative: relative, relProj: attention.relativeLogits.proj, sinks: prepared.sinks,
                positions: positions, window: attention.window, scale: attention.scale,
-               relProjTransposed: Device.defaultDevice() == .gpu ? relProjCache.transposed(of: attention.relativeLogits.proj, dtype: prepared.queries.dtype) : nil
+               relProjTransposed: nil
            ))
         {
             return applyGateAndOutProj(fused, prepared: prepared)
@@ -259,8 +274,9 @@ extension Inkling2DecoderLayer {
     ) -> (MLXArray, MLXArray?)? {
         guard let print = stepFingerprint() else { return nil }
         let fusedRelPos = attention.supportsFusedRelPos
-        if print != steps.fingerprint || steps.fusedRelPos != fusedRelPos {
-            steps.reset(to: print, fusedRelPos: fusedRelPos)
+        let generation = combinedParameterGeneration
+        if print != steps.fingerprint || steps.fusedRelPos != fusedRelPos || steps.generation != generation {
+            steps.reset(to: print, fusedRelPos: fusedRelPos, generation: generation)
         }
         let hasMessages = messages != nil
         let start = cache?.offset ?? 0

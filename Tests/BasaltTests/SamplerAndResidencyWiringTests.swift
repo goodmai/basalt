@@ -74,9 +74,15 @@ struct SamplerAndResidencyWiringTests {
 
         let eligible = DecodingSettings(
             processor: NonFiniteLogitGuard(alarm: NonFiniteLogitAlarm()),
-            parameters: GenerateParameters(temperature: 0.7, topP: 0.9, topK: 40, minP: 0.05, seed: 42)
+            parameters: GenerateParameters(temperature: 0.7, topP: 1.0, topK: 40, minP: 0.05, seed: 42)
         )
         #expect(eligible.sampler is PartitionedTopKSampler)
+
+        let activeTopP = DecodingSettings(
+            processor: nil,
+            parameters: GenerateParameters(temperature: 0.7, topP: 0.9, topK: 40, minP: 0.05, seed: 42)
+        )
+        #expect(activeTopP.sampler is TopPSampler)
 
         let repChain = LogitProcessorChain(processors: [
             RepetitionContext(repetitionPenalty: 1.1, repetitionContextSize: 16),
@@ -84,33 +90,33 @@ struct SamplerAndResidencyWiringTests {
         ])
         let withRepetition = DecodingSettings(
             processor: PromptAnchoredProcessor(base: repChain, prompt: MLXArray([Int32(1), 2, 3])),
-            parameters: GenerateParameters(temperature: 0.7, topP: 0.9, topK: 32)
+            parameters: GenerateParameters(temperature: 0.7, topP: 1.0, topK: 32)
         )
         #expect(withRepetition.sampler is PartitionedTopKSampler)
 
         let finiteBias = ValidatedLogitBias(entries: [LogitBiasEntry(tokenId: 3, bias: 1.5)])
         let withFiniteBias = DecodingSettings(
             processor: LogitBiasProcessor(bias: finiteBias),
-            parameters: GenerateParameters(temperature: 0.7, topP: 0.9, topK: 16)
+            parameters: GenerateParameters(temperature: 0.7, topP: 1.0, topK: 16)
         )
         #expect(withFiniteBias.sampler is PartitionedTopKSampler)
 
         let banningBias = ValidatedLogitBias(entries: [LogitBiasEntry(tokenId: 3, bias: -.infinity)])
         let withBanningBias = DecodingSettings(
             processor: LogitBiasProcessor(bias: banningBias),
-            parameters: GenerateParameters(temperature: 0.7, topP: 0.9, topK: 16)
+            parameters: GenerateParameters(temperature: 0.7, topP: 1.0, topK: 16)
         )
         #expect(withBanningBias.sampler is TopPSampler)
 
         let withXTC = DecodingSettings(
             processor: ExcludeTopChoices(threshold: 0.1, probability: 0.5, seed: 7),
-            parameters: GenerateParameters(temperature: 0.7, topP: 0.9, topK: 16)
+            parameters: GenerateParameters(temperature: 0.7, topP: 1.0, topK: 16)
         )
         #expect(withXTC.sampler is TopPSampler)
 
         let withCustom = DecodingSettings(
             processor: CustomOpaqueLogitProcessor(),
-            parameters: GenerateParameters(temperature: 0.7, topP: 0.9, topK: 16)
+            parameters: GenerateParameters(temperature: 0.7, topP: 1.0, topK: 16)
         )
         #expect(withCustom.sampler is TopPSampler)
     }
@@ -123,7 +129,7 @@ struct SamplerAndResidencyWiringTests {
         raw[4200] = 6.2
         raw[1024] = 5.9
         let logits = MLXArray(raw, [1, vocab])
-        let params = GenerateParameters(temperature: 0.8, topP: 0.95, topK: 16, minP: 0.05, seed: 777)
+        let params = GenerateParameters(temperature: 0.8, topP: 1.0, topK: 16, minP: 0.05, seed: 777)
 
         let first = try #require(DecodingSettings(processor: nil, parameters: params).sampler as? PartitionedTopKSampler)
         let second = try #require(DecodingSettings(processor: nil, parameters: params).sampler as? PartitionedTopKSampler)
@@ -133,7 +139,7 @@ struct SamplerAndResidencyWiringTests {
             let tokA = first.sample(logits: logits)
             let tokB = second.sample(logits: logits)
             let refConfig = PartitionedTopKSamplerConfig(
-                topK: 16, topP: 0.95, minP: 0.05, temperature: 0.8, seed: 777
+                topK: 16, topP: 1.0, minP: 0.05, temperature: 0.8, seed: 777
             ).withPosition(UInt64(step))
             let ref = PartitionedTopKSamplerKernel.referenceSample(logits: logits, config: refConfig)
             eval(tokA, tokB, ref)
@@ -163,13 +169,15 @@ struct SamplerAndResidencyWiringTests {
         #expect(cpuToken >= 0 && cpuToken < vocab)
         #expect(cpuSampler.kernelDispatchCount == 0 && cpuSampler.fallbackDispatchCount == 1)
 
-        let tinySeededTopPOnly = try #require(
-            DecodingSettings(processor: nil, parameters: GenerateParameters(temperature: 0.7, topP: 0.9, topK: 0, seed: 11)).sampler
+        let topPOnly = DecodingSettings(processor: nil, parameters: GenerateParameters(temperature: 0.7, topP: 0.9, topK: 0, seed: 11)).sampler
+        #expect(topPOnly is TopPSampler)
+        let seededTopKOnly = try #require(
+            DecodingSettings(processor: nil, parameters: GenerateParameters(temperature: 0.7, topP: 1.0, topK: 16, seed: 11)).sampler
                 as? PartitionedTopKSampler
         )
-        let tiny256 = MLXArray([Float](repeating: 0.0, count: 256), [1, 256])
-        #expect(!tinySeededTopPOnly.shouldUseKernel(logits: tiny256, device: .gpu))
-        #expect(tinySeededTopPOnly.shouldUseKernel(logits: logits, device: .gpu))
+        let tiny128 = MLXArray([Float](repeating: 0.0, count: 128), [1, 128])
+        #expect(!seededTopKOnly.shouldUseKernel(logits: tiny128, device: .gpu))
+        #expect(seededTopKOnly.shouldUseKernel(logits: logits, device: .gpu))
     }
 }
 
@@ -186,11 +194,11 @@ extension SamplerAndResidencyWiringTests {
         let seatB = try #require(core.decoder.seat(on: core))
         let decA = DecodingSettings(
             processor: nil,
-            parameters: GenerateParameters(maxTokens: 6, temperature: 0.7, topP: 0.9, topK: 16, seed: seedA)
+            parameters: GenerateParameters(maxTokens: 6, temperature: 0.7, topP: 1.0, topK: 16, seed: seedA)
         )
         let decB = DecodingSettings(
             processor: nil,
-            parameters: GenerateParameters(maxTokens: 6, temperature: 0.7, topP: 0.9, topK: 16, seed: seedB)
+            parameters: GenerateParameters(maxTokens: 6, temperature: 0.7, topP: 1.0, topK: 16, seed: seedB)
         )
         let sampA = try #require(decA.sampler as? PartitionedTopKSampler)
         let sampB = try #require(decB.sampler as? PartitionedTopKSampler)

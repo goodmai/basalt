@@ -300,7 +300,6 @@ extension PartitionedTopKSamplerKernel {
 
 package final class PartitionedTopKSampler: LogitSampler {
     package static let minVocabSize = 256
-    package static let seededImplicitTopKMinVocab = 1024
     package static let maxSupportedTopK = 64
 
     package let temperature: Float
@@ -350,8 +349,7 @@ package final class PartitionedTopKSampler: LogitSampler {
         }
         let usesTopP = parameters.topP > 0 && parameters.topP < 1
         let usesTopK = parameters.topK > 0
-        let usesMinP = parameters.minP > 0
-        return usesTopP || usesTopK || usesMinP
+        return usesTopK && !usesTopP
     }
 
     package static func supportsProcessor(_ processor: (any LogitProcessor)?) -> Bool {
@@ -401,6 +399,8 @@ package final class PartitionedTopKSampler: LogitSampler {
         guard device == .gpu,
               logits.ndim >= 1,
               logits.size > 0,
+              topK > 0,
+              !(topP > 0 && topP < 1),
               FusedGPUSamplerKernel.supportedDTypes.contains(logits.dtype) else {
             return false
         }
@@ -408,8 +408,7 @@ package final class PartitionedTopKSampler: LogitSampler {
         guard vocab >= Self.minVocabSize else { return false }
         let parts = max(1, (vocab + PartitionedTopKSamplerKernel.maxPartWidth - 1) / PartitionedTopKSamplerKernel.maxPartWidth)
         let maxKForVocab = max(1, min(Self.maxSupportedTopK, PartitionedTopKSamplerKernel.maxPartWidth / parts))
-        if topK > 0, topK > maxKForVocab { return false }
-        if explicitSeed != nil, topK == 0, vocab < Self.seededImplicitTopKMinVocab { return false }
+        if topK > maxKForVocab { return false }
         return true
     }
 
