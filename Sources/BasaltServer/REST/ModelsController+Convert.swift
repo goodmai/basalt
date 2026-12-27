@@ -85,16 +85,10 @@ struct ModelsConvertController: Sendable {
                 message: "Recipe '\(recipe.rawValue)' is not supported for target '\(target.specString)'.",
                 shape: .openAI)
         }
-        let budgetGB = request.uri.queryParameters.get("budget_gb").flatMap { Double($0) }
-        let pvTune = request.uri.queryParameters.get("pv_tune").map { $0 == "true" || $0 == "1" } ?? false
-        let qatRefine = request.uri.queryParameters.get("qat_refine").map { $0 == "true" || $0 == "1" } ?? false
-        let containerFormat: ModelContainerFormat
-        switch Self.parseContainerFormat(request.uri.queryParameters.get("container_format").map { String($0) }) {
-        case .success(let parsed): containerFormat = parsed
+        let options: PlanQueryOptions
+        switch Self.parsePlanQueryOptions(request: request, target: target) {
+        case .success(let parsed): options = parsed
         case .failure(let err): return err.response
-        }
-        if let lamqErr = Self.validateLAMQPlanQuery(request: request, target: target) {
-            return lamqErr
         }
         guard let sourceId = ModelsController.restModel(from: String(rawSource)).repoId else {
             return ProviderErrorResponse.response(
@@ -102,9 +96,15 @@ struct ModelsConvertController: Sendable {
         }
         do {
             var plan = try await converter.plan(
-                source: sourceId, target: target, budgetGB: budgetGB, pvTune: pvTune,
-                qatRefine: qatRefine, cacheRoot: operations.cacheRoot)
-            plan.containerFormat = containerFormat
+                source: sourceId, target: target, budgetGB: options.budgetGB, pvTune: options.pvTune,
+                qatRefine: options.qatRefine, cacheRoot: operations.cacheRoot)
+            plan.containerFormat = options.containerFormat
+            if options.textOnly {
+                guard plan.supportsTextOnly != false else {
+                    return Self.badRequest("text_only requires a Muse Glimmer checkpoint and a supported target.")
+                }
+                plan.warnings.append("Muse Glimmer text-only export strips vision weights and flattens text_config.")
+            }
             let data = try JSONEncoder().encode(plan)
             return Response(status: .ok, headers: [.contentType: "application/json"], body: ResponseBody(byteBuffer: ByteBuffer(bytes: data)))
         } catch let err as BasaltError {
@@ -156,11 +156,17 @@ struct ModelsConvertController: Sendable {
         return .success(parsed)
     }
 
-    private struct RejectionError: Error {
+    fileprivate struct RejectionError: Error {
         let response: Response
     }
 
     private static func validateAndNormalize(_ req: ModelConversionRequest) -> Result<ModelConversionRequest, RejectionError> {
+        if let budget = req.budgetGB, ModelConversionRequest.budgetBytes(budget) == nil {
+            return .failure(RejectionError(response: badRequest("budget_gb must fit a positive Int64 byte count.")))
+        }
+        if req.textOnly && !req.target.supportsGlimmerTextOnly {
+            return .failure(RejectionError(response: badRequest("Unsupported target for text_only.")))
+        }
         guard ModelsController.isRepoId(req.outputId) else {
             return .failure(RejectionError(response: badRequest("output_id must be a valid repo id (org/name), e.g. local/model-4bit.")))
         }
@@ -357,6 +363,65 @@ extension ModelsConvertController {
                 let errData = (try? JSONSerialization.data(withJSONObject: errObj)) ?? Data()
                 SSEStream.yieldEvent("error", data: String(decoding: errData, as: UTF8.self), to: continuation)
             }
+        }
+    }
+}
+
+extension ModelsConvertController {
+    fileprivate struct PlanQueryOptions {
+        let budgetGB: Double?
+        let pvTune: Bool
+        let qatRefine: Bool
+        let textOnly: Bool
+        let containerFormat: ModelContainerFormat
+    }
+
+    fileprivate static func parsePlanQueryOptions(
+        request: Request,
+        target: QuantizationTarget
+    ) -> Result<PlanQueryOptions, RejectionError> {
+        let params = request.uri.queryParameters
+        var seen = Set<Substring>()
+        for (key, _) in params where !seen.insert(key).inserted {
+            return .failure(RejectionError(response: badRequest("Duplicate conversion query parameter '\(key)'.")))
+        }
+        let budgetGB: Double?
+        if let raw = params.get("budget_gb") {
+            guard let value = Double(raw), ModelConversionRequest.budgetBytes(value) != nil else {
+                return .failure(RejectionError(response: badRequest("budget_gb must fit a positive Int64 byte count.")))
+            }
+            budgetGB = value
+        } else {
+            budgetGB = nil
+        }
+        if let lamqErr = validateLAMQPlanQuery(request: request, target: target) {
+            return .failure(RejectionError(response: lamqErr))
+        }
+        do {
+            let textOnly = try parseOptionalBoolQuery(params.get("text_only"), name: "text_only").get()
+            guard !textOnly || target.supportsGlimmerTextOnly else {
+                return .failure(RejectionError(response: badRequest("Unsupported target for text_only.")))
+            }
+            return .success(PlanQueryOptions(
+                budgetGB: budgetGB,
+                pvTune: try parseOptionalBoolQuery(params.get("pv_tune"), name: "pv_tune").get(),
+                qatRefine: try parseOptionalBoolQuery(params.get("qat_refine"), name: "qat_refine").get(),
+                textOnly: textOnly,
+                containerFormat: try parseContainerFormat(params.get("container_format")).get()))
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    private static func parseOptionalBoolQuery(_ raw: String?, name: String) -> Result<Bool, RejectionError> {
+        guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return .success(false)
+        }
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "true", "1": return .success(true)
+        case "false", "0": return .success(false)
+        default:
+            return .failure(RejectionError(response: badRequest("Invalid boolean '\(raw)' for query parameter '\(name)'.")))
         }
     }
 }

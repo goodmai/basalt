@@ -31,13 +31,15 @@ package struct GGUFImporter: Sendable {
         let text = config["text_config"] as? [String: Any] ?? config
         let modelType = (text["model_type"] as? String ?? config["model_type"] as? String)?.lowercased()
         let prefix = config["text_config"] == nil ? "model." : "language_model.model."
-        if let specialized = specializedLayout(modelType: modelType, prefix: prefix) {
+        if let specialized = try specializedLayout(modelType: modelType, text: text, prefix: prefix, path: template.path) {
             return specialized
         }
         return try linearAttentionLayout(modelType: modelType, text: text, prefix: prefix, path: template.path)
     }
 
-    private static func specializedLayout(modelType: String?, prefix: String) -> (any GGUFTensorLayout)? {
+    private static func specializedLayout(
+        modelType: String?, text: [String: Any], prefix: String, path: String
+    ) throws -> (any GGUFTensorLayout)? {
         if modelType == FlintModel.modelType { return GGUFFlintLayout(prefix: prefix) }
         if modelType == RicursiveModel.modelType || modelType == RicursiveModel.aliasModelType {
             return GGUFRicursiveLayout(prefix: prefix)
@@ -45,7 +47,7 @@ package struct GGUFImporter: Sendable {
         if modelType == MuseGlimmerTextModel.multimodalModelType
             || modelType == MuseGlimmerTextModel.modelType
             || modelType == "muse-glimmer" {
-            return GGUFMuseGlimmerLayout(prefix: "model.")
+            return try museGlimmerLayout(text: text, path: path)
         }
         return nil
     }
@@ -101,6 +103,7 @@ package struct GGUFImporter: Sendable {
 
     package func run(output: URL, template: URL) throws -> Summary {
         try guardIKLlamaSupport()
+        let activeLayout = try validatedActiveLayout(template: template)
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
         var writer = ShardWriter(directory: output, maxBytes: 4 << 30, metadata: ["format": "mlx"])
         var (summary, layers, natives) = (Summary(), [String: LayerQuant](), [String: GGUFNativeLoader.Entry]())
@@ -113,7 +116,7 @@ package struct GGUFImporter: Sendable {
             if isConsumedQwen3NextCompanion(tensor.name) || isConsumedQwen4ExpCompanion(tensor.name) {
                 continue
             }
-            guard let plan = layout.plan(tensor) else {
+            guard let plan = activeLayout.plan(tensor) else {
                 summary.skipped.append(tensor.name)
                 continue
             }
@@ -199,6 +202,7 @@ package struct GGUFImporter: Sendable {
         case .vHeadColumns: arrays[base + ".input_order"] = MLXArray(Self.inverse(layout.tiledToGrouped(layout.valueHeadDim)).map(Int32.init))
         case .none, .subtractOne, .logOfNegated, .convChannels: break
         }
+        weight = GGUFGlimmerRowPermutation.apply(weight, permutation: plan.rowPermutation)
         arrays[plan.target] = weight
         return arrays
     }
@@ -261,29 +265,32 @@ extension GGUFImporter {
     }
 
     func applyTransform(_ weight: MLXArray, plan: GGUFTensorPlan, tensor: GGUFTensor, rows: Int) -> MLXArray {
+        let transformed: MLXArray
         switch plan.transform {
         case .none:
             if weight.ndim == 1, plan.target.hasSuffix(".mlp.shared_expert_gate.weight") {
-                return weight.expandedDimensions(axis: 0)
+                transformed = weight.expandedDimensions(axis: 0)
+            } else {
+                transformed = weight
             }
-            return weight
         case .subtractOne:
-            return weight - 1
+            transformed = weight - 1
         case .logOfNegated:
-            return Self.regroupRows(log(-weight), from: 0, order: layout.tiledToGrouped(1))
+            transformed = Self.regroupRows(log(-weight), from: 0, order: layout.tiledToGrouped(1))
         case .vHeadRows(let from):
             let order = layout.tiledToGrouped(tensor.dims.count == 1 || rows == layout.valueHeads ? 1 : layout.valueHeadDim)
-            return Self.regroupRows(weight, from: from, order: order)
+            transformed = Self.regroupRows(weight, from: from, order: order)
         case .vHeadColumns:
-            return weight.take(MLXArray(layout.tiledToGrouped(layout.valueHeadDim).map(Int32.init)), axis: 1)
+            transformed = weight.take(MLXArray(layout.tiledToGrouped(layout.valueHeadDim).map(Int32.init)), axis: 1)
         case .convChannels(let from):
             let squeezed = Self.squeezeConvWeight(weight)
             let order = layout.tiledToGrouped(layout.valueHeadDim)
             let regrouped = (from == 0 && squeezed.dim(0) != order.count)
                 ? squeezed
                 : Self.regroupRows(squeezed, from: from, order: order)
-            return regrouped.expandedDimensions(axis: -1)
+            transformed = regrouped.expandedDimensions(axis: -1)
         }
+        return GGUFGlimmerRowPermutation.apply(transformed, permutation: plan.rowPermutation)
     }
 
     static func regroupRows(_ weight: MLXArray, from: Int, order: [Int]) -> MLXArray {
@@ -344,7 +351,7 @@ extension GGUFImporter {
     private func flattenLayoutTemplate(_ config: inout [String: Any]) {
         if layout is GGUFMuseGlimmerLayout {
             if let textConfig = config["text_config"] as? [String: Any] {
-                for (key, value) in textConfig where config[key] == nil { config[key] = value }
+                for (key, value) in textConfig { config[key] = value }
                 config["text_config"] = nil
             }
             config["vision_config"] = nil
@@ -373,6 +380,7 @@ extension GGUFImporter {
     }
 
     func canDirectRepackQ4_0(_ tensor: GGUFTensor, _ plan: GGUFTensorPlan, preScale: GGUFTensor?) -> Bool {
+        if layout is GGUFMuseGlimmerLayout, grid == .native { return false }
         guard tensor.type == .q4_0, tensor.dims.count == 2 || tensor.dims.count == 3, preScale == nil, plan.bits == GGUFQ4Repacker.bits,
               grid == .native || minimumBits <= GGUFQ4Repacker.bits,
               tensor.rowLength.isMultiple(of: GGUFQ4Repacker.groupSize) else {
@@ -414,6 +422,150 @@ extension GGUFImporter {
         case .none, .subtractOne, .logOfNegated, .convChannels:
             break
         }
+        w = GGUFGlimmerRowPermutation.apply(w, permutation: plan.rowPermutation)
+        s = GGUFGlimmerRowPermutation.apply(s, permutation: plan.rowPermutation)
+        b = GGUFGlimmerRowPermutation.apply(b, permutation: plan.rowPermutation)
         return [plan.target: w, base + ".scales": s, base + ".biases": b]
+    }
+}
+
+package enum GGUFGlimmerRowPermutation {
+    package static func inverseInterleavedQKRows(_ packed: MLXArray, heads: Int, headDim: Int) -> MLXArray {
+        precondition(heads > 0 && headDim > 0 && headDim.isMultiple(of: 2), "inverseInterleavedQKRows requires positive heads and even headDim")
+        let rows = heads * headDim
+        precondition(packed.ndim >= 1 && packed.dim(0) == rows, "inverseInterleavedQKRows expected dim(0) == \(rows), got \(packed.shape)")
+        guard packed.size > 0 else { return packed }
+        let halfDim = headDim / 2
+        if packed.ndim == 1 {
+            return contiguous(packed.reshaped(heads, halfDim, 2).transposed(0, 2, 1).reshaped(rows))
+        }
+        let trailing = Array(packed.shape.dropFirst())
+        let rowElements = trailing.reduce(1, *)
+        return contiguous(
+            packed
+                .reshaped(heads, halfDim, 2, rowElements)
+                .transposed(0, 2, 1, 3)
+                .reshaped([rows] + trailing)
+        )
+    }
+
+    package static func forwardInterleavedQKRows(_ splitHalf: MLXArray, heads: Int, headDim: Int) -> MLXArray {
+        precondition(heads > 0 && headDim > 0 && headDim.isMultiple(of: 2), "forwardInterleavedQKRows requires positive heads and even headDim")
+        let rows = heads * headDim
+        precondition(splitHalf.ndim >= 1 && splitHalf.dim(0) == rows, "forwardInterleavedQKRows expected dim(0) == \(rows), got \(splitHalf.shape)")
+        guard splitHalf.size > 0 else { return splitHalf }
+        let halfDim = headDim / 2
+        if splitHalf.ndim == 1 {
+            return contiguous(splitHalf.reshaped(heads, 2, halfDim).transposed(0, 2, 1).reshaped(rows))
+        }
+        let trailing = Array(splitHalf.shape.dropFirst())
+        let rowElements = trailing.reduce(1, *)
+        return contiguous(
+            splitHalf
+                .reshaped(heads, 2, halfDim, rowElements)
+                .transposed(0, 2, 1, 3)
+                .reshaped([rows] + trailing)
+        )
+    }
+
+    package static func apply(_ array: MLXArray, permutation: GGUFTensorPlan.RowPermutation?) -> MLXArray {
+        guard let permutation else { return array }
+        switch permutation {
+        case .inverseInterleavedQK(let heads, let headDim):
+            return inverseInterleavedQKRows(array, heads: heads, headDim: headDim)
+        }
+    }
+}
+
+extension GGUFImporter {
+    private static func glimmerDimension(_ raw: Any?) -> Int? {
+        guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              !CFNumberIsFloatType(number), let dimension = raw as? Int, dimension > 0,
+              dimension <= Int(Int32.max) else { return nil }
+        return dimension
+    }
+
+    static func museGlimmerLayout(text: [String: Any], path: String) throws -> GGUFMuseGlimmerLayout {
+        guard let heads = glimmerDimension(text["num_attention_heads"]),
+              let kvHeads = glimmerDimension(text["num_key_value_heads"]),
+              let headDim = glimmerDimension(text["head_dim"]),
+              heads.isMultiple(of: kvHeads), headDim.isMultiple(of: 2),
+              heads <= Int(Int32.max) / headDim else {
+            throw BasaltError.modelConfigurationInvalid(
+                path: path,
+                reason: "muse_glimmer requires positive grouped Q/K heads and an even head_dim within MLX shape limits"
+            )
+        }
+        guard let qkScale = (text["qk_scale_factor"] ?? 3.87) as? NSNumber,
+              CFGetTypeID(qkScale) != CFBooleanGetTypeID(), qkScale.floatValue.isFinite, qkScale.floatValue > 0 else {
+            throw BasaltError.modelConfigurationInvalid(path: path, reason: "muse_glimmer qk_scale_factor must be finite and positive")
+        }
+        return GGUFMuseGlimmerLayout(
+            prefix: "model.",
+            attentionHeads: heads,
+            kvHeads: kvHeads,
+            headDim: headDim,
+            qkScaleFactor: qkScale.floatValue
+        )
+    }
+
+    func validatedActiveLayout(template: URL) throws -> any GGUFTensorLayout {
+        guard let glimmer = layout as? GGUFMuseGlimmerLayout else { return layout }
+        let data = try Data(contentsOf: template.appending(component: "config.json"))
+        let raw = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
+        let parsed = try Self.museGlimmerLayout(text: raw["text_config"] as? [String: Any] ?? raw, path: template.path)
+        guard glimmer.headDim == 0 || glimmer.headDim == parsed.headDim,
+              glimmer.attentionHeads == 0 || glimmer.attentionHeads == parsed.attentionHeads,
+              glimmer.kvHeads == 0 || glimmer.kvHeads == parsed.kvHeads,
+              glimmer.qkScaleFactor == nil || glimmer.qkScaleFactor == parsed.qkScaleFactor else {
+            throw BasaltError.modelConfigurationInvalid(path: template.path, reason: "muse_glimmer Q/K layout disagrees with template")
+        }
+        let resolved = GGUFMuseGlimmerLayout(
+            prefix: glimmer.prefix, attentionHeads: parsed.attentionHeads, kvHeads: parsed.kvHeads,
+            headDim: parsed.headDim, qkScaleFactor: parsed.qkScaleFactor
+        )
+        try validateMuseGlimmerTensors(layout: resolved)
+        return resolved
+    }
+
+    func validateMuseGlimmerTensors(layout glimmer: GGUFMuseGlimmerLayout) throws {
+        let expectedScale = glimmer.qkScaleFactor ?? 3.87
+        guard expectedScale.isFinite, expectedScale > 0 else {
+            throw BasaltError.modelConfigurationInvalid(path: file.url.path, reason: "muse_glimmer qk_scale_factor must be finite and positive")
+        }
+        for tensor in file.tensors {
+            let parts = tensor.name.split(separator: ".", maxSplits: 2)
+            guard parts.count == 3, parts[0] == "blk", Int(parts[1]) != nil else { continue }
+            let suffix = String(parts[2])
+            if suffix == "attn_q_norm.weight" {
+                try validateConstantNormTensor(tensor, expected: expectedScale, headDim: glimmer.headDim)
+            } else if suffix == "attn_k_norm.weight" {
+                try validateConstantNormTensor(tensor, expected: 1.0, headDim: glimmer.headDim)
+            } else if suffix == "attn_q.weight" || suffix == "attn_k.weight" {
+                guard glimmer.qkRowPermutation(for: suffix, tensor: tensor) != nil else {
+                    throw BasaltError.modelConfigurationInvalid(
+                        path: file.url.path,
+                        reason: "muse_glimmer \(tensor.name) shape \(tensor.dims) does not match Q/K head geometry"
+                    )
+                }
+            }
+        }
+    }
+
+    private func validateConstantNormTensor(_ tensor: GGUFTensor, expected: Float, headDim: Int) throws {
+        guard tensor.dims.count == 1, headDim <= 0 || tensor.count == headDim else {
+            throw BasaltError.modelConfigurationInvalid(
+                path: file.url.path,
+                reason: "muse_glimmer \(tensor.name) shape \(tensor.dims) does not match head_dim \(headDim)"
+            )
+        }
+        let tolerance = max(Float(1e-2), abs(expected) * Float(1e-2))
+        let values = file.floats(tensor)
+        guard !values.isEmpty, values.allSatisfy({ $0.isFinite && abs($0 - expected) <= tolerance }) else {
+            throw BasaltError.modelConfigurationInvalid(
+                path: file.url.path,
+                reason: "muse_glimmer \(tensor.name) values are inconsistent with expected constant \(expected)"
+            )
+        }
     }
 }

@@ -115,6 +115,7 @@ public struct ModelConversionRequest: Sendable, Equatable, Codable {
     public var embedBuckets: Bool = false
     public var flashSplitHotFraction: Double? = nil
     public var matryoshkaGranularity: String? = nil
+    public var textOnly: Bool = false
     public var stream: Bool = true
 
     public var unwiredOptions: [String] {
@@ -172,6 +173,7 @@ public struct ModelConversionRequest: Sendable, Equatable, Codable {
         case embedBuckets = "embed_buckets"
         case flashSplitHotFraction = "flash_split_hot_fraction"
         case matryoshkaGranularity = "matryoshka_granularity"
+        case textOnly = "text_only"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -213,7 +215,25 @@ public struct ModelConversionRequest: Sendable, Equatable, Codable {
         embedBuckets = try c.decodeIfPresent(Bool.self, forKey: .embedBuckets) ?? false
         flashSplitHotFraction = try c.decodeIfPresent(Double.self, forKey: .flashSplitHotFraction)
         matryoshkaGranularity = try c.decodeIfPresent(String.self, forKey: .matryoshkaGranularity)
+        textOnly = try c.decodeIfPresent(Bool.self, forKey: .textOnly) ?? false
         stream = try c.decodeIfPresent(Bool.self, forKey: .stream) ?? true
+    }
+}
+
+extension ModelConversionRequest {
+    package static func budgetBytes(_ gigabytes: Double) -> Int64? {
+        guard let bytes = Int64(exactly: (gigabytes * 1e9).rounded(.towardZero)), bytes > 0 else { return nil }
+        return bytes
+    }
+}
+
+extension QuantizationTarget {
+    package var supportsGlimmerTextOnly: Bool {
+        switch self {
+        case .macaqAffine(bits: 3, groupSize: 64), .macaqAffine(bits: 4, groupSize: 64),
+             .macaqMXFP4, .affine(bits: 4, groupSize: 64): true
+        default: false
+        }
     }
 }
 
@@ -253,6 +273,7 @@ public struct ModelConversionPlan: Sendable, Equatable, Codable {
     public var fitsConversionOnThisMac: Bool
     public var outputFitsInference: Bool
     public var supportsPVTune: Bool
+    public var supportsTextOnly: Bool?
     public var supportsQAT: Bool = false
     public var containerFormat: ModelContainerFormat = .safetensors
     public var supportedTargets: [String]
@@ -292,6 +313,7 @@ public struct ModelConversionPlan: Sendable, Equatable, Codable {
         case fitsConversionOnThisMac = "fits_conversion_on_this_mac"
         case outputFitsInference = "output_fits_inference"
         case supportsPVTune = "supports_pv_tune"
+        case supportsTextOnly = "supports_text_only"
         case supportsQAT = "supports_qat"
         case containerFormat = "container_format"
         case supportedTargets = "supported_targets"
@@ -310,6 +332,7 @@ public struct ModelConversionPlan: Sendable, Equatable, Codable {
         fitsConversionOnThisMac = try c.decode(Bool.self, forKey: .fitsConversionOnThisMac)
         outputFitsInference = try c.decode(Bool.self, forKey: .outputFitsInference)
         supportsPVTune = try c.decode(Bool.self, forKey: .supportsPVTune)
+        supportsTextOnly = try c.decodeIfPresent(Bool.self, forKey: .supportsTextOnly)
         supportsQAT = try c.decodeIfPresent(Bool.self, forKey: .supportsQAT) ?? ((try? QuantizationTarget.parse(target).supportsQAT) ?? false)
         containerFormat = try c.decodeIfPresent(ModelContainerFormat.self, forKey: .containerFormat) ?? .safetensors
         supportedTargets = try c.decodeIfPresent([String].self, forKey: .supportedTargets) ?? QuantizationTarget.standardCatalogSpecs

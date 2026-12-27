@@ -99,38 +99,62 @@ public enum ComputePlan {
     public static let loadBytesPerSecond = 2.0e9
 
     public static func admit(_ workloads: [Workload], budgetBytes: Int64, power: PowerState = .desktop, memory: PipelineMemory = .resident) -> PlanVerdict {
+        guard budgetBytes >= 0, workloads.allSatisfy({ $0.residentBytes >= 0 }) else {
+            return PlanVerdict(
+                placements: [], residentBytes: 0, budgetBytes: budgetBytes, degraded: power.degraded,
+                refusal: "the memory budget and workload sizes must be nonnegative")
+        }
         let kept = keep(workloads, budgetBytes: budgetBytes, memory: memory)
-        let sequential = kept.filter { $0.keep == .sequential }
-        let resident = residentBytes(kept)
-        let needed = resident + (sequential.isEmpty ? 0 : swapReserveBytes)
+        let usage = Footprint(kept)
+        let resident = Int64(clamping: usage.resident)
+        let swapBytes = Int64(clamping: usage.swap)
         let degraded = power.degraded
         var refusal: String?
-        if budgetBytes > 0, needed > budgetBytes {
+        if usage.required > Int128(Int64.max) || usage.swap > Int128(Int64.max) {
+            refusal = "the compute plan exceeds the supported memory or swap byte count"
+        } else if budgetBytes > 0, usage.required > Int128(budgetBytes) {
             let list = kept.map { "\($0.name) \(gigabytes($0.residentBytes))" }.joined(separator: ", ")
-            refusal = sequential.isEmpty
-                ? "the models need \(gigabytes(resident)) resident against a \(gigabytes(budgetBytes)) working set: \(list)"
-                : "even one stage at a time the models need \(gigabytes(resident)) resident plus \(gigabytes(swapReserveBytes)) for KV and activations against a \(gigabytes(budgetBytes)) working set: \(list)"
+            refusal = usage.sequential
+                ? "even one stage at a time the models need \(gigabytes(resident)) resident plus \(gigabytes(swapReserveBytes)) for KV and activations against a \(gigabytes(budgetBytes)) working set: \(list)"
+                : "the models need \(gigabytes(resident)) resident against a \(gigabytes(budgetBytes)) working set: \(list)"
         }
-        let swapBytes = total(sequential)
         return PlanVerdict(
             placements: kept.map { place($0, degraded: degraded) }, residentBytes: resident, budgetBytes: budgetBytes, degraded: degraded, refusal: refusal,
-            memory: sequential.isEmpty ? .resident : .sequential, swapBytesPerRequest: swapBytes, expectedSwapSeconds: Double(swapBytes) / loadBytesPerSecond)
+            memory: usage.sequential ? .sequential : .resident, swapBytesPerRequest: swapBytes, expectedSwapSeconds: Double(swapBytes) / loadBytesPerSecond)
     }
 
     static func keep(_ workloads: [Workload], budgetBytes: Int64, memory: PipelineMemory) -> [Workload] {
-        let fitsResident = budgetBytes <= 0 || residentBytes(workloads) <= budgetBytes
-        guard workloads.contains(where: { $0.role == Workload.perceiveRole }), memory == .sequential || (memory == .auto && !fitsResident) else {
+        guard memory != .resident, workloads.contains(where: { $0.role == Workload.perceiveRole }) else { return workloads }
+        if memory == .auto, budgetBytes == 0 || Footprint(workloads).required <= Int128(budgetBytes) {
             return workloads
         }
         let perceivers = workloads.map { $0.role == Workload.perceiveRole ? $0.kept(.sequential) : $0 }
-        guard budgetBytes > 0, residentBytes(perceivers) + swapReserveBytes > budgetBytes else { return perceivers }
+        guard budgetBytes > 0, Footprint(perceivers).required > Int128(budgetBytes) else { return perceivers }
         return workloads.map { $0.swappable ? $0.kept(.sequential) : $0 }
     }
 
-    static func total(_ workloads: [Workload]) -> Int64 { workloads.reduce(0) { $0 + $1.residentBytes } }
+    private struct Footprint {
+        var resident: Int128 = 0
+        var swap: Int128 = 0
+        var sequential = false
 
-    static func residentBytes(_ workloads: [Workload]) -> Int64 {
-        total(workloads.filter { $0.keep == .resident }) + (workloads.filter { $0.keep == .sequential }.map(\.residentBytes).max() ?? 0)
+        var required: Int128 { resident + (sequential ? Int128(ComputePlan.swapReserveBytes) : 0) }
+
+        init(_ workloads: [Workload]) {
+            var largestStage: Int128 = 0
+            for workload in workloads {
+                let bytes = Int128(workload.residentBytes)
+                switch workload.keep {
+                case .resident:
+                    resident += bytes
+                case .sequential:
+                    sequential = true
+                    swap += bytes
+                    largestStage = max(largestStage, bytes)
+                }
+            }
+            resident += largestStage
+        }
     }
 
     static func place(_ workload: Workload, degraded: Bool) -> Placement {

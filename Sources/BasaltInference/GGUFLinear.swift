@@ -74,10 +74,16 @@ enum GGUFKernels {
         let outputs = packed.ndim > 0 ? packed.dim(0) : 0
         let outShape = (x.ndim > 0 ? Array(x.shape.dropLast()) : []) + [outputs]
         guard !training, Device.defaultDevice() == .gpu, x.dim(-1) == columns, columns.isMultiple(of: type.block.elements) else {
+            if !training, GGUFGlimmerFastKernels.supportsVerify(type) {
+                GGUFGlimmerFastKernels.recordFallback()
+            }
             return matmul(x, packed, type: type, columns: columns)
         }
         let rows = x.size / columns
         let x2d = x.reshaped(rows, columns)
+        if let fast = GGUFGlimmerFastKernels.dispatch(x2d, packed: packed, type: type) {
+            return fast.reshaped(outShape)
+        }
         if matvecRows.contains(rows) {
             return matvec(x2d, packed, type: type).reshaped(outShape)
         }
@@ -99,6 +105,11 @@ enum GGUFKernels {
                 return MLXArray.zeros(outShape, dtype: x.dtype)
             }
             let x2d = x.ndim == 2 ? x : x.reshaped(rows, columns)
+            if Device.defaultDevice() == .gpu,
+               GGUFGlimmerFastKernels.verifyRows.contains(rows),
+               let fast = GGUFGlimmerFastKernels.dispatchVerify(x2d, packed: packed, type: type) {
+                return fast.reshaped(outShape)
+            }
             let iqReady = IQMetalKernels.supports(type) && supportedDTypes.contains(x2d.dtype)
                 && packed.ndim == 2 && packed.dtype == .uint8
             let result: MLXArray

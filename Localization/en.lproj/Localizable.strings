@@ -1481,6 +1481,8 @@
 "convert.fp8.granularity" = "FP8 Scale Granularity";
 "convert.fp8.granularity.channel" = "Per-Channel";
 "convert.fp8.granularity.tensor" = "Per-Tensor";
+"Export text only" = "Export text only";
+"Keep the Muse Glimmer language model and omit the vision encoder and projector." = "Keep the Muse Glimmer language model and omit the vision encoder and projector.";
 "GGUF K-Quant (pure-Swift)" = "GGUF K-Quant (pure-Swift)";
 "GGUF K-Quant Preset" = "GGUF K-Quant Preset";
 "Packs 2D linear weights into a pure-Swift GGUF v3 model.gguf (Q8_0, Q4_K_M, Q5_K_M, Q6_K, or IQ4_XS)." = "Packs 2D linear weights into a pure-Swift GGUF v3 model.gguf (Q8_0, Q4_K_M, Q5_K_M, Q6_K, or IQ4_XS).";

@@ -117,11 +117,7 @@ extension ConvertSubcommand {
         }
         try surgeryOptions.validate(toTarget: parsedTo, hasLegacyConflicts: legacyConflict)
         guard let target = surgeryOptions.resolvedTarget(toTarget: parsedTo) else { return }
-        if case .mixed = target {
-            guard let budgetGb, budgetGb.isFinite, budgetGb > 0 else {
-                throw ValidationError("--to mixed:<lo>:<hi>:<g> requires --budget-gb")
-            }
-        }
+        try validateTextOnlyAndBudget(target: target)
         if usesPVTune, !target.supportsPVTune {
             throw ValidationError("--pv-tune is not supported for target '\(target.specString)'")
         }
@@ -137,6 +133,17 @@ extension ConvertSubcommand {
 }
 
 extension ConvertSubcommand {
+    private func validateTextOnlyAndBudget(target: QuantizationTarget) throws {
+        if textOnly && !target.supportsGlimmerTextOnly {
+            throw ValidationError("--text-only requires Muse Glimmer and a supported MACaQ or affine target")
+        }
+        if case .mixed = target {
+            guard let budgetGb, ModelConversionRequest.budgetBytes(budgetGb) != nil else {
+                throw ValidationError("--to mixed:<lo>:<hi>:<g> requires --budget-gb")
+            }
+        }
+    }
+
     private func validateHiFloat4Flags(target: QuantizationTarget) throws {
         switch target {
         case .tfq, .fp8, .mxfp8, .mxfp6, .ggufKQuant:
@@ -211,6 +218,7 @@ extension ConvertSubcommand {
         surgeryOptions.apply(to: &req)
         lamq.apply(to: &req)
         req.expertPack = expertPack
+        req.textOnly = textOnly
         let loweredOut = out.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if loweredOut.hasSuffix(".bslt") {
             req.containerFormat = .bslt

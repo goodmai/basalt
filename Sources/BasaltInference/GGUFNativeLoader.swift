@@ -4,8 +4,8 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
-enum GGUFNativeLoader {
-    struct Entry: Codable, Sendable, Equatable {
+package enum GGUFNativeLoader {
+    package struct Entry: Codable, Sendable, Equatable {
         let type: String
         var inputOrder: Bool? = nil
         var dtype: String? = nil

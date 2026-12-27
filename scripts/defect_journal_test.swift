@@ -179,7 +179,11 @@ let controls = [
     (1687, "DJ-27", "ledger reservation headroom", "Postiz1687Tests"),
     (1688, "DJ-24", "nonfinite timeout and progress", "Vikado1688Tests"),
     (1688, "DJ-27", "hashed staged filename", "Vikado1688Tests"),
-    (1690, "DJ-29", "verified source identity", "GlobalCorpus1690Tests")
+    (1690, "DJ-29", "verified source identity", "GlobalCorpus1690Tests"),
+    (1777, "DJ-6", "pre-handoff cache ownership", "Wave31R2AuditRegressionTests"),
+    (1777, "DJ-13", "partial update trace invalidation", "Wave31R2AuditRegressionTests"),
+    (1777, "DJ-17", "logits priming and nonzero drafts", "Wave31R2AuditRegressionTests"),
+    (1775, "DJ-16", "contained local inventory", "LocalModelListTests")
 ]
 for (issue, ruleID, phrase, suite) in controls {
     let record = rulesDecoded.first { $0["id"] as? String == ruleID }

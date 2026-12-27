@@ -6,21 +6,42 @@ import MLXNN
 import MLXVLM
 import BasaltCore
 
-private struct MuseGlimmerTextEnvelope: Decodable {
-    let textConfiguration: MuseGlimmerTextConfiguration?
+extension ReasoningConfig {
+    static let museGlimmer = ReasoningConfig(
+        startDelimiter: " to=self<|message|>", endDelimiter: "<|eom|>", promptStrategy: .none,
+        budgetTransition: ReasoningBudgetTransition(afterEndDelimiter: "<|start|>assistant to=user<|message|>"))
+}
 
-    enum CodingKeys: String, CodingKey {
-        case textConfiguration = "text_config"
+private struct MuseGlimmerTextEnvelope: Decodable {
+    let textConfiguration: MuseGlimmerTextConfiguration
+
+    private enum Key: String, CodingKey {
+        case text = "text_config", vision = "vision_config", layers = "num_hidden_layers"
+    }
+
+    init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: Key.self)
+        let nested = try fields.contains(.text) && !fields.decodeNil(forKey: .text)
+        let text = nested ? try fields.superDecoder(forKey: .text) : decoder
+        try Self.validateLayerCount(in: text, path: "text_config")
+        if try fields.contains(.vision) && !fields.decodeNil(forKey: .vision) {
+            try Self.validateLayerCount(in: fields.superDecoder(forKey: .vision), path: "vision_config")
+        }
+        textConfiguration = try MuseGlimmerTextConfiguration(from: text)
+    }
+
+    private static func validateLayerCount(in decoder: any Decoder, path: String) throws {
+        let fields = try decoder.container(keyedBy: Key.self)
+        guard let count = try fields.decodeIfPresent(Int.self, forKey: .layers) else { return }
+        guard (1 ... MuseGlimmerConversionGuard.maxHiddenLayers).contains(count) else {
+            throw BasaltError.modelConfigurationInvalid(path: path, reason: "muse_glimmer num_hidden_layers out of range")
+        }
     }
 }
 
 extension MuseGlimmerTextConfiguration {
     public static func decodeFlexible(from data: Data) throws -> MuseGlimmerTextConfiguration {
-        let decoder = JSONDecoder.json5()
-        if let nested = try decoder.decode(MuseGlimmerTextEnvelope.self, from: data).textConfiguration {
-            return try nested.validated()
-        }
-        return try decoder.decode(MuseGlimmerTextConfiguration.self, from: data).validated()
+        try JSONDecoder.json5().decode(MuseGlimmerTextEnvelope.self, from: data).textConfiguration.validated()
     }
 
     public func validated() throws(BasaltError) -> MuseGlimmerTextConfiguration {
@@ -37,6 +58,11 @@ extension MuseGlimmerTextConfiguration {
                 reason: "muse_glimmer num_attention_heads (\(attentionHeads)) must be divisible by num_key_value_heads (\(kvHeads))"
             )
         }
+        try MuseGlimmerConversionGuard.validateTextGeometryBounds(self, path: modelType)
+        guard maxPositionEmbeddings <= Int(Int32.max),
+              slidingWindow <= Int(Int32.max) - MuseGlimmerSWACache.defaultMaxVerifyTokens else {
+            throw .modelConfigurationInvalid(path: modelType, reason: "muse_glimmer positions exceed Int32 cache capacity")
+        }
         guard layerTypes.count == hiddenLayers, layerRopeTheta.count == hiddenLayers else {
             throw .modelConfigurationInvalid(
                 path: modelType,
@@ -50,44 +76,15 @@ extension MuseGlimmerTextConfiguration {
             )
         }
         if let invalid = layerTypes.first(where: { $0 != "sliding_attention" && $0 != "full_attention" }) {
-            throw .modelConfigurationInvalid(
-                path: modelType,
-                reason: "unsupported muse_glimmer layer_type '\(invalid)'"
-            )
+            throw .modelConfigurationInvalid(path: modelType, reason: "unsupported muse_glimmer layer_type '\(invalid)'")
         }
         return self
     }
 }
 
-package final class MuseGlimmerTextDecoderLayer: Module {
-    @ModuleInfo(key: "self_attn") var selfAttention: MuseGlimmerTextAttention
-    @ModuleInfo var mlp: MuseGlimmerTextMLP
-    @ModuleInfo(key: "input_layernorm") var inputLayerNorm: MuseGlimmerCenteredRMSNorm
-    @ModuleInfo(key: "post_attention_layernorm") var postAttentionLayerNorm: MuseGlimmerCenteredRMSNorm
-    @ModuleInfo(key: "pre_feedforward_layernorm") var preFeedforwardLayerNorm: MuseGlimmerCenteredRMSNorm
-    @ModuleInfo(key: "post_feedforward_layernorm") var postFeedforwardLayerNorm: MuseGlimmerCenteredRMSNorm
-
-    let isSliding: Bool
-
-    package init(_ config: MuseGlimmerTextConfiguration, layerIndex: Int) {
-        self._selfAttention.wrappedValue = MuseGlimmerTextAttention(config, layerIndex: layerIndex)
-        self._mlp.wrappedValue = MuseGlimmerTextMLP(config)
-        self._inputLayerNorm.wrappedValue = MuseGlimmerCenteredRMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
-        self._postAttentionLayerNorm.wrappedValue = MuseGlimmerCenteredRMSNorm(dimensions: config.hiddenSize, eps: config.postNormEps)
-        self._preFeedforwardLayerNorm.wrappedValue = MuseGlimmerCenteredRMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
-        self._postFeedforwardLayerNorm.wrappedValue = MuseGlimmerCenteredRMSNorm(dimensions: config.hiddenSize, eps: config.postNormEps)
-        self.isSliding = config.layerTypes[layerIndex] == "sliding_attention"
-        super.init()
-    }
-
-    package func callAsFunction(
-        _ x: MLXArray,
-        mask: MLXFast.ScaledDotProductAttentionMaskMode,
-        cache: KVCache?
-    ) -> MLXArray {
-        let afterAttn = x + postAttentionLayerNorm(selfAttention(inputLayerNorm(x), mask: mask, cache: cache))
-        return afterAttn + postFeedforwardLayerNorm(mlp(preFeedforwardLayerNorm(afterAttn)))
-    }
+package struct MuseGlimmerAuxCaptureSpec {
+    package let targetLayerIds: [Int]
+    package let tapStyle: DFlashTapStyle
 }
 
 public final class MuseGlimmerTextModelInner: Module {
@@ -100,6 +97,14 @@ public final class MuseGlimmerTextModelInner: Module {
     private let fullAttentionIndex: Int?
     private let slidingAttentionIndex: Int?
 
+    private let compiledEmbed = CompiledTrace<MuseGlimmerTextModelInner>(state: { [$0.embedTokens] }) { inner, args in
+        [inner.embedNorm(inner.embedTokens(args[0]))]
+    }
+
+    private let compiledFinalNorm = CompiledTrace<MuseGlimmerTextModelInner>(state: { [$0.norm] }) { inner, args in
+        [inner.norm(args[0])]
+    }
+
     public init(_ config: MuseGlimmerTextConfiguration) {
         self.config = config
         self._embedTokens.wrappedValue = Embedding(embeddingCount: config.vocabularySize, dimensions: config.hiddenSize)
@@ -111,36 +116,138 @@ public final class MuseGlimmerTextModelInner: Module {
         super.init()
     }
 
-    public func callAsFunction(
-        _ inputs: MLXArray? = nil,
-        cache: [KVCache]? = nil,
-        inputEmbedding: MLXArray? = nil
-    ) -> MLXArray {
-        var h: MLXArray
-        if let inputEmbedding {
-            h = inputEmbedding
-        } else if let inputs {
-            h = embedNorm(embedTokens(inputs))
-        } else {
-            preconditionFailure("MuseGlimmerTextModelInner requires inputs or inputEmbedding")
+    package func invalidateFusedCache() {
+        for layer in layers { layer.invalidateFusedCache() }
+    }
+
+    @discardableResult
+    public override func update(
+        parameters: ModuleParameters, verify: VerifyUpdate, path: [String] = [], modulePath: [String] = []
+    ) throws -> Self {
+        do {
+            let updated = try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+            updated.invalidateFusedCache()
+            updated.invalidateCompiledTraces()
+            return updated
+        } catch {
+            invalidateFusedCache()
+            invalidateCompiledTraces()
+            throw error
         }
-        let seqLen = h.dim(1)
+    }
+
+    @discardableResult
+    public override func update(
+        modules: ModuleChildren, verify: VerifyUpdate, path: [String] = [], modulePath: [String] = []
+    ) throws -> Self {
+        do {
+            let updated = try super.update(modules: modules, verify: verify, path: path, modulePath: modulePath)
+            updated.invalidateFusedCache()
+            updated.invalidateCompiledTraces()
+            return updated
+        } catch {
+            invalidateFusedCache()
+            invalidateCompiledTraces()
+            throw error
+        }
+    }
+
+    public override func updateModule(key: String, _ value: Any) throws {
+        do {
+            try super.updateModule(key: key, value)
+            invalidateFusedCache()
+            invalidateCompiledTraces()
+        } catch {
+            invalidateFusedCache()
+            invalidateCompiledTraces()
+            throw error
+        }
+    }
+
+    public func callAsFunction(_ inputs: MLXArray? = nil, cache: [KVCache]? = nil, inputEmbedding: MLXArray? = nil) -> MLXArray {
+        forwardWithCaptures(inputs: inputs, cache: cache, inputEmbedding: inputEmbedding, capture: nil, probe: currentBasaltForwardProbe).hidden
+    }
+
+    package func forwardWithCaptures(
+        inputs: MLXArray?,
+        cache: [KVCache]?,
+        inputEmbedding: MLXArray?,
+        capture: MuseGlimmerAuxCaptureSpec?,
+        probe: (any ForwardProbe)?
+    ) -> (hidden: MLXArray, fusedAuxHidden: MLXArray?) {
+        let canCompile = Device.defaultDevice() == .gpu && !training && probe == nil
+        var h = resolveInitialHidden(inputs: inputs, inputEmbedding: inputEmbedding, canCompile: canCompile)
+        let (batch, seqLen) = (h.dim(0), h.dim(1))
+        let useCompiled = canCompile && (1 ... MuseGlimmerFusedLinearGroup.defaultMaxFusedRows).contains(seqLen)
+        let (fullMask, slidingMask) = resolveMasks(seqLen: seqLen, cache: cache)
+        let sharedPos = Self.sharedPositions(batch: batch, seqLen: seqLen, cache: cache)
+        let targetSet = capture.map { Set($0.targetLayerIds) } ?? []
+        var captured: [Int: MLXArray] = [:]
+        captured.reserveCapacity(targetSet.count)
+        let auxProbe = probe as? DFlash2AuxHiddenProbe
+
+        for (index, layer) in layers.enumerated() {
+            auxProbe?.blockInput(layer: index, h)
+            let layerCache = cache.flatMap { index < $0.count ? $0[index] : nil }
+            let layerPos = sharedPos ?? MuseGlimmerTextAttention.resolvePositions(batch: batch, length: seqLen, ropeOffset: layerCache?.ropeOffset)
+            let context = MuseGlimmerLayerStepContext(
+                mask: layer.isSliding ? slidingMask : fullMask,
+                cache: layerCache, positions: layerPos, probe: probe, useCompiled: useCompiled
+            )
+            h = layer.forward(h, context: context)
+            if let probe { h = probe.residual(layer: index, h) }
+            if let capture, targetSet.contains(index) {
+                captured[index] = capture.tapStyle == .blockInput ? contiguous(h) : h
+            }
+        }
+        let fusedAux = capture.flatMap { Self.fuseCaptures(captured, spec: $0, fallback: h) }
+        return (useCompiled ? compiledFinalNorm(self, h) : norm(h), fusedAux)
+    }
+}
+
+extension MuseGlimmerTextModelInner {
+    private func resolveInitialHidden(inputs: MLXArray?, inputEmbedding: MLXArray?, canCompile: Bool) -> MLXArray {
+        if let inputEmbedding { return inputEmbedding }
+        guard let inputs else { preconditionFailure("MuseGlimmerTextModelInner requires inputs or inputEmbedding") }
+        let ids = inputs.ndim == 1 ? inputs[.newAxis] : inputs
+        if canCompile && (1 ... MuseGlimmerFusedLinearGroup.defaultMaxFusedRows).contains(ids.dim(1)) {
+            return compiledEmbed(self, ids)
+        }
+        return embedNorm(embedTokens(ids))
+    }
+
+    private func resolveMasks(
+        seqLen: Int, cache: [KVCache]?
+    ) -> (full: MLXFast.ScaledDotProductAttentionMaskMode, sliding: MLXFast.ScaledDotProductAttentionMaskMode) {
         let fullRep = fullAttentionIndex.flatMap { slot in cache.flatMap { slot < $0.count ? $0[slot] : nil } }
         let slidingRep = slidingAttentionIndex.flatMap { slot in cache.flatMap { slot < $0.count ? $0[slot] : nil } }
         let fullMask = makeAttentionMask(n: seqLen, cache: fullRep, windowSize: nil)
         let slidingMask: MLXFast.ScaledDotProductAttentionMaskMode = slidingAttentionIndex == nil
             ? .none
             : makeAttentionMask(n: seqLen, cache: slidingRep, windowSize: config.slidingWindow)
+        return (fullMask, slidingMask)
+    }
 
-        for (index, layer) in layers.enumerated() {
-            let layerCache = cache.flatMap { index < $0.count ? $0[index] : nil }
-            h = layer(h, mask: layer.isSliding ? slidingMask : fullMask, cache: layerCache)
+    private static func sharedPositions(batch: Int, seqLen: Int, cache: [KVCache]?) -> MLXArray? {
+        guard seqLen > 0 else { return nil }
+        guard let cache, !cache.isEmpty else {
+            return MuseGlimmerTextAttention.resolvePositions(batch: batch, length: seqLen, ropeOffset: nil)
         }
-        return norm(h)
+        guard case .scalar(let firstOffset) = cache[0].ropeOffset else { return nil }
+        for entry in cache.dropFirst() {
+            guard case .scalar(let value) = entry.ropeOffset, value == firstOffset else { return nil }
+        }
+        return MuseGlimmerTextAttention.resolvePositions(batch: batch, length: seqLen, ropeOffset: .scalar(firstOffset))
+    }
+
+    private static func fuseCaptures(_ captured: [Int: MLXArray], spec: MuseGlimmerAuxCaptureSpec, fallback: MLXArray) -> MLXArray? {
+        guard !spec.targetLayerIds.isEmpty else { return nil }
+        let parts = spec.targetLayerIds.map { captured[$0] ?? fallback }
+        return parts.count > 1 ? concatenated(parts, axis: -1) : parts.first
     }
 }
 
-public final class MuseGlimmerTextModel: Module, LLMModel, KVCacheDimensionProvider, LoRAModel {
+public final class MuseGlimmerTextModel: Module, LLMModel, KVCacheDimensionProvider, LoRAModel, BasaltProbableModel {
     public static let modelType = "muse_glimmer_text"
     public static let multimodalModelType = "muse_glimmer"
 
@@ -148,8 +255,22 @@ public final class MuseGlimmerTextModel: Module, LLMModel, KVCacheDimensionProvi
     public let kvHeads: [Int]
     public let configuration: MuseGlimmerTextConfiguration
 
+    package var dflashTargetLayerIds: [Int]?
+    package var dflashTapStyle: DFlashTapStyle = .blockInput
+
     @ModuleInfo(key: "model") public var model: MuseGlimmerTextModelInner
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
+
+    private let compiledHead = CompiledTrace<MuseGlimmerTextModel>(
+        state: { model in model.lmHead.map { [$0] } ?? [model.model.embedTokens] }
+    ) { model, args in
+        let raw = model.lmHead.map { $0(args[0]) } ?? model.model.embedTokens.asLinear(args[0])
+        return [
+            MuseGlimmerMetalKernels.scaleAndSoftcapLogits(
+                raw, multiplier: model.configuration.outputMultiplier, softcap: model.configuration.finalLogitSoftcapping
+            )
+        ]
+    }
 
     public init(_ config: MuseGlimmerTextConfiguration) {
         self.configuration = config
@@ -163,45 +284,145 @@ public final class MuseGlimmerTextModel: Module, LLMModel, KVCacheDimensionProvi
     }
 
     public var loraLayers: [Module] { model.layers }
-
     public var toolCallFormat: ToolCallFormat? { .atem }
 
-    public var reasoningConfig: ReasoningConfig? {
-        ReasoningConfig(
-            startDelimiter: "to=self<|message|>",
-            endDelimiter: "<|eom|>",
-            promptStrategy: .none,
-            isSpecialToken: true
-        )
+    public var reasoningConfig: ReasoningConfig? { .museGlimmer }
+
+    package func invalidateFusedCache() { model.invalidateFusedCache() }
+
+    public func prepare() throws {
+        var changed = false
+        for layer in model.layers where layer.prepareFusedPacks(installViews: true) {
+            changed = true
+            Memory.clearCache()
+        }
+        if changed { compiledHead.invalidate() }
+    }
+
+    @discardableResult
+    public override func update(
+        parameters: ModuleParameters, verify: VerifyUpdate, path: [String] = [], modulePath: [String] = []
+    ) throws -> Self {
+        do {
+            let updated = try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+            updated.invalidateFusedCache()
+            updated.invalidateCompiledTraces()
+            return updated
+        } catch {
+            invalidateFusedCache()
+            invalidateCompiledTraces()
+            throw error
+        }
+    }
+
+    @discardableResult
+    public override func update(
+        modules: ModuleChildren, verify: VerifyUpdate, path: [String] = [], modulePath: [String] = []
+    ) throws -> Self {
+        do {
+            let updated = try super.update(modules: modules, verify: verify, path: path, modulePath: modulePath)
+            updated.invalidateFusedCache()
+            updated.invalidateCompiledTraces()
+            return updated
+        } catch {
+            invalidateFusedCache()
+            invalidateCompiledTraces()
+            throw error
+        }
+    }
+
+    public override func updateModule(key: String, _ value: Any) throws {
+        do {
+            try super.updateModule(key: key, value)
+            invalidateFusedCache()
+            invalidateCompiledTraces()
+        } catch {
+            invalidateFusedCache()
+            invalidateCompiledTraces()
+            throw error
+        }
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-        forward(inputs: inputs, cache: cache, inputEmbedding: nil)
+        let was1D = inputs.ndim == 1
+        let logits = forwardWithProbe(was1D ? inputs[.newAxis] : inputs, cache: cache, probe: currentBasaltForwardProbe)
+        return was1D ? logits.squeezed(axis: 0) : logits
+    }
+
+    package func forwardWithProbe(_ inputs: MLXArray, cache: [KVCache]?, probe: (any ForwardProbe)?) -> MLXArray {
+        let activeProbe = probe ?? currentBasaltForwardProbe
+        let result = model.forwardWithCaptures(inputs: inputs, cache: cache, inputEmbedding: nil, capture: nil, probe: activeProbe)
+        return projectLogits(result.hidden, allowCompiled: activeProbe == nil)
+    }
+
+    public func callAsFunction(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?) -> LMOutput {
+        let ids = input.tokens.ndim == 1 ? input.tokens[.newAxis] : input.tokens
+        let emitMTP = state?[mtpEmitFlagKey] ?? false
+        let targetIds = emitMTP ? (dflashTargetLayerIds ?? []) : []
+        let activeProbe = currentBasaltForwardProbe
+        let capture = targetIds.isEmpty ? nil : MuseGlimmerAuxCaptureSpec(targetLayerIds: targetIds, tapStyle: dflashTapStyle)
+        let result = model.forwardWithCaptures(inputs: ids, cache: cache, inputEmbedding: nil, capture: capture, probe: activeProbe)
+        let logits = projectLogits(result.hidden, allowCompiled: activeProbe == nil)
+        guard emitMTP else { return LMOutput(logits: logits, state: state) }
+        var outState = state ?? LMOutput.State()
+        outState[mtpLastHiddenStatesKey] = result.fusedAuxHidden ?? result.hidden
+        if outState[mtpSharedKVStatesKey] == nil { outState[mtpSharedKVStatesKey] = [:] }
+        if outState[mtpSharedKVOffsetsKey] == nil { outState[mtpSharedKVOffsetsKey] = [:] }
+        if outState[mtpSharedKVSourceIndicesKey] == nil { outState[mtpSharedKVSourceIndicesKey] = [:] }
+        return LMOutput(logits: logits, state: outState)
     }
 
     package func forward(inputs: MLXArray?, cache: [KVCache]?, inputEmbedding: MLXArray?) -> MLXArray {
-        let hidden = model(inputs, cache: cache, inputEmbedding: inputEmbedding)
-        var logits = if let lmHead {
-            lmHead(hidden)
-        } else {
-            model.embedTokens.asLinear(hidden)
+        let activeProbe = currentBasaltForwardProbe
+        let result = model.forwardWithCaptures(inputs: inputs, cache: cache, inputEmbedding: inputEmbedding, capture: nil, probe: activeProbe)
+        return projectLogits(result.hidden, allowCompiled: activeProbe == nil)
+    }
+
+    package func projectLogits(_ hidden: MLXArray, allowCompiled: Bool = true) -> MLXArray {
+        if allowCompiled, !training, Device.defaultDevice() == .gpu,
+           hidden.ndim == 3, (1 ... MuseGlimmerFusedLinearGroup.defaultMaxFusedRows).contains(hidden.dim(1)) {
+            return compiledHead(self, hidden)
+        }
+        var logits = lmHead.map { $0(hidden) } ?? model.embedTokens.asLinear(hidden)
+        if !training {
+            return MuseGlimmerMetalKernels.scaleAndSoftcapLogits(
+                logits, multiplier: configuration.outputMultiplier, softcap: configuration.finalLogitSoftcapping
+            )
         }
         logits = logits * configuration.outputMultiplier
         let cap = configuration.finalLogitSoftcapping
-        if cap > 0 {
-            logits = tanh(logits / cap) * cap
-        }
+        if cap > 0 { logits = tanh(logits / cap) * cap }
         return logits
     }
 
     public func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {
-        try configuration.layerTypes.map { layerType in
-            try makeHybridAttentionKVCache(
-                parameters: parameters,
-                slidingWindow: configuration.slidingWindow,
-                usesSlidingWindow: layerType == "sliding_attention"
-            )
+        try MuseGlimmerKVCacheFactory.makeCaches(configuration: configuration, parameters: parameters)
+    }
+}
+
+extension MuseGlimmerTextModel {
+    public func prepare(
+        _ input: LMInput,
+        cache: [any KVCache],
+        state: LMOutput.State?,
+        prefill: PrefillParameters
+    ) throws -> PrepareResult {
+        let prepared = try Qwen4Model.prepareTextInput(model: self, input: input, cache: cache, state: state, prefill: prefill)
+        guard state?[mtpEmitFlagKey] != true, case .tokens(let tail) = prepared else { return prepared }
+        let singleSequence = input.text.mask == nil && (tail.tokens.ndim < 2 || tail.tokens.dim(0) == 1)
+        let tailLength = tail.tokens.ndim > 0 ? tail.tokens.dim(-1) : 0
+        guard !training, singleSequence, prefill.lastRowLogitsOnly, currentBasaltForwardProbe == nil, tailLength > 1 else {
+            return prepared
         }
+        let activeCache = cache.isEmpty ? nil : cache
+        let ids = tail.tokens.ndim == 1 ? tail.tokens[.newAxis] : tail.tokens
+        let logits = withPreparedCache(cache, lengths: tail.sequenceLengths) {
+            let result = model.forwardWithCaptures(inputs: ids, cache: activeCache, inputEmbedding: nil, capture: nil, probe: nil)
+            return projectLogits(result.hidden[.ellipsis, (-1)..., 0...], allowCompiled: true)
+        }
+        let total = input.text.tokens.size
+        prefill.progress?(total, total)
+        return .logits(LMOutput(logits: logits, state: state))
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
@@ -224,9 +445,7 @@ public final class MuseGlimmerTextModel: Module, LLMModel, KVCacheDimensionProvi
             } else if key.hasPrefix("language_model.lm_head.") {
                 key = "lm_head." + key.dropFirst("language_model.lm_head.".count)
             }
-            if configuration.tieWordEmbeddings && key.hasPrefix("lm_head.") {
-                continue
-            }
+            if configuration.tieWordEmbeddings && key.hasPrefix("lm_head.") { continue }
             out[key] = value
         }
         return out
@@ -241,8 +460,8 @@ extension MLXInferenceEngine {
             }
         }
         await VLMTypeRegistry.shared.registerModelType(MuseGlimmerTextModel.multimodalModelType) { data in
+            _ = try MuseGlimmerTextConfiguration.decodeFlexible(from: data)
             let config = try JSONDecoder.json5().decode(MuseGlimmerConfiguration.self, from: data)
-            _ = try config.textConfiguration.validated()
             try config.visionConfiguration.validateMuseGlimmer()
             let visionMetadata = try MuseGlimmerVisionMetadata.decodeFlexible(from: data)
             return MuseGlimmerVLM(config, visionMetadata: visionMetadata)
@@ -268,11 +487,7 @@ public struct MuseGlimmerVisionMetadata: Decodable, Sendable, Equatable {
         return Int(Double(videoCompressionRatio).squareRoot().rounded())
     }
 
-    public init(
-        maxPositionEmbeddings: Int? = nil,
-        useIJPosEncoding: Bool = false,
-        videoCompressionRatio: Int = 1
-    ) {
+    public init(maxPositionEmbeddings: Int? = nil, useIJPosEncoding: Bool = false, videoCompressionRatio: Int = 1) {
         self.maxPositionEmbeddings = maxPositionEmbeddings
         self.useIJPosEncoding = useIJPosEncoding
         self.videoCompressionRatio = videoCompressionRatio

@@ -10,10 +10,29 @@ public struct GGUFTensorPlan: Sendable, Equatable {
         case convChannels(from: Int)
     }
 
+    public enum RowPermutation: Sendable, Equatable {
+        case inverseInterleavedQK(heads: Int, headDim: Int)
+    }
+
     public let source: String
     public let target: String
     public let transform: Transform
     public let bits: Int?
+    public let rowPermutation: RowPermutation?
+
+    public init(
+        source: String,
+        target: String,
+        transform: Transform,
+        bits: Int?,
+        rowPermutation: RowPermutation? = nil
+    ) {
+        self.source = source
+        self.target = target
+        self.transform = transform
+        self.bits = bits
+        self.rowPermutation = rowPermutation
+    }
 
     public static func bits(for type: GGMLType, rank: Int) -> Int? {
         guard rank == 2 || rank == 3 else { return nil }
@@ -235,14 +254,51 @@ public struct GGUFQwen35Layout: GGUFTensorLayout, Equatable {
 
 public struct GGUFMuseGlimmerLayout: GGUFTensorLayout, Equatable {
     public let prefix: String
+    public let attentionHeads: Int
+    public let kvHeads: Int
+    public let headDim: Int
+    public let qkScaleFactor: Float?
 
-    public init(prefix: String = "model.") {
+    public init(
+        prefix: String = "model.",
+        attentionHeads: Int = 0,
+        kvHeads: Int = 0,
+        headDim: Int = 0,
+        qkScaleFactor: Float? = nil
+    ) {
         self.prefix = prefix
+        self.attentionHeads = attentionHeads
+        self.kvHeads = kvHeads
+        self.headDim = headDim
+        self.qkScaleFactor = qkScaleFactor
     }
 
     public var valueHeads: Int { 0 }
     public var valueHeadDim: Int { 0 }
     public func tiledToGrouped(_ headDim: Int) -> [Int] { [] }
+
+    public func qkRowPermutation(for suffix: String, tensor: GGUFTensor) -> GGUFTensorPlan.RowPermutation? {
+        guard !tensor.name.lowercased().hasPrefix("dflash"),
+              tensor.dims.count == 2,
+              headDim > 0,
+              headDim.isMultiple(of: 2)
+        else {
+            return nil
+        }
+        let outRows = tensor.dims[1]
+        guard outRows > 0, outRows <= Int(Int32.max), outRows.isMultiple(of: headDim) else { return nil }
+        let heads: Int
+        switch suffix {
+        case "attn_q.weight":
+            heads = attentionHeads > 0 ? attentionHeads : outRows / headDim
+        case "attn_k.weight":
+            heads = kvHeads > 0 ? kvHeads : outRows / headDim
+        default:
+            return nil
+        }
+        guard heads == outRows / headDim else { return nil }
+        return .inverseInterleavedQK(heads: heads, headDim: headDim)
+    }
 
     static let centeredNorms: Set<String> = [
         "input_layernorm.weight",
@@ -269,6 +325,7 @@ public struct GGUFMuseGlimmerLayout: GGUFTensorLayout, Equatable {
     ]
 
     public func plan(_ tensor: GGUFTensor) -> GGUFTensorPlan? {
+        guard !tensor.name.lowercased().hasPrefix("dflash") else { return nil }
         let bits = GGUFTensorPlan.bits(for: tensor.type, rank: tensor.dims.count)
         switch tensor.name {
         case "token_embd.weight":
@@ -282,17 +339,17 @@ public struct GGUFMuseGlimmerLayout: GGUFTensorLayout, Equatable {
             break
         }
         let parts = tensor.name.split(separator: ".", maxSplits: 2)
-        guard parts.count == 3, parts[0] == "blk", let block = Int(parts[1]),
-              let targetSuffix = Self.blockNames[String(parts[2])] else {
-            return nil
-        }
+        guard parts.count == 3, parts[0] == "blk", let block = Int(parts[1]) else { return nil }
+        let suffix = String(parts[2])
+        guard let targetSuffix = Self.blockNames[suffix] else { return nil }
         let centered = Self.centeredNorms.contains(targetSuffix)
         let unquantized = tensor.dims.count == 1 || centered
         return GGUFTensorPlan(
             source: tensor.name,
             target: "\(prefix)layers.\(block).\(targetSuffix)",
             transform: centered ? .subtractOne : .none,
-            bits: unquantized ? nil : bits
+            bits: unquantized ? nil : bits,
+            rowPermutation: qkRowPermutation(for: suffix, tensor: tensor)
         )
     }
 }

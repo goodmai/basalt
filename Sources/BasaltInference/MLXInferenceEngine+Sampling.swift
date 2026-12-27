@@ -94,7 +94,7 @@ extension MLXInferenceEngine {
         closingTurn: Bool = true
     ) -> GenerationComponents {
         guard settings.isEnabled else { return components }
-        guard let reasoning = reasoning ?? reasoningProtocol(for: profile) else { return components }
+        guard let reasoning = resolvedReasoningProtocol(reasoning, profile: profile) else { return components }
         let transition = settings.isLoopEnabled ? budgetTransition(for: reasoning, profile: profile) : nil
         let effectiveThreshold = settings.isLoopEnabled && transition != nil ? (settings.threshold ?? 0) : 0
         let detector = ReasoningLoopDetector(threshold: effectiveThreshold)
