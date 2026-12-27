@@ -248,7 +248,7 @@ extension PHOTONUltraFastEvaluator {
         let draftCount = anchorToken == nil ? remainingCapacity : max(0, remainingCapacity - 1)
         let draftTokens = draftGreedyTokens(anchorToken: anchorToken, caches: caches, draftCount: draftCount)
         let result: PHOTONDFlash4VerificationResult
-        if model.engramBridge != nil {
+        if model.requiresSequentialVerification {
             let stepOpts = PHOTONModel.PHOTONDFlash4EngramStepOptions(
                 anchorToken: anchorToken, draftTokens: draftTokens, remainingCapacity: remainingCapacity,
                 caches: caches, mode: effectiveMode, completeBoundary: completeBoundary

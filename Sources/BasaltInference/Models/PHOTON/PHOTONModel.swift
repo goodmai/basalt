@@ -21,6 +21,7 @@ public final class PHOTONModel: Module, LLMModel, KVCacheDimensionProvider {
     @ModuleInfo(key: "looped_trunk") public var loopedTrunk: LoopedPHOTONExecutor?
     public package(set) var lastLoopTelemetry: PHOTONLoopRunTelemetry?
     @ModuleInfo(key: "engram_bridge") public var engramBridge: PHOTONQwen4BridgeAdapter?
+    @ModuleInfo(key: "sparse_copy_bypass") var sparseCopyBypass: PHOTONSparseCopyBypass?
     package var decodeBoostRuntime: PHOTONDecodeBoostRuntime?
 
     private var embedScale: Float {
@@ -65,6 +66,9 @@ public final class PHOTONModel: Module, LLMModel, KVCacheDimensionProvider {
         }
         self._loopedTrunk.wrappedValue = Self.makeLoopedTrunk(config)
         self._engramBridge.wrappedValue = Self.makeEngramBridge(for: config)
+        self._sparseCopyBypass.wrappedValue = config.sparseCopyBypass.flatMap { spec in
+            spec.enabled ? PHOTONSparseCopyBypass(spec, configuration: config) : nil
+        }
         super.init()
     }
 
@@ -229,7 +233,8 @@ extension PHOTONModel {
     package func resolveLevelCaches(_ cache: [KVCache]?) -> [PHOTONLevelCache] {
         if let cache,
            cache.count == configuration.levels,
-           let typed = cache as? [PHOTONLevelCache]
+           let typed = cache as? [PHOTONLevelCache],
+           typed.first?.sparseCopyWidth == sparseCopyBypass?.spec.keyValueWidth
         {
             return typed
         }
@@ -308,6 +313,14 @@ extension PHOTONModel {
         caches: [PHOTONLevelCache],
         mode: PHOTONDecodingMode
     ) -> MLXArray {
+        projectLogits(processPartialHidden(span, caches: caches, mode: mode))
+    }
+
+    func processPartialHidden(
+        _ span: MLXArray,
+        caches: [PHOTONLevelCache],
+        mode: PHOTONDecodingMode
+    ) -> MLXArray {
         let take = span.dim(1)
         let engramFeatures = lookupOneXEngram(for: span, cache0: caches[0])
         let decEmb = scaledEmbeddings(decoderEmbedTokens(span))
@@ -317,10 +330,11 @@ extension PHOTONModel {
         }
         let previousOffset = caches[0].offset
         advanceCacheOffsets(caches, by: take)
-        if engramBridge != nil {
-            caches[0].appendProjectedHidden(decOut, previousOffset: previousOffset)
+        let projected = applyingSparseCopy(decOut, embeddings: decEmb, cache: caches[0])
+        if requiresSequentialVerification {
+            caches[0].appendProjectedHidden(projected, previousOffset: previousOffset)
         }
-        return projectLogits(decOut)
+        return projected
     }
 
     private func processCompletingSpan(
@@ -333,27 +347,13 @@ extension PHOTONModel {
         var prefixLogits: MLXArray?
         if take > 1 {
             let prefixSpan = span[0..., ..<(take - 1)]
-            let decPrefix = levels[0].decoder(scaledEmbeddings(decoderEmbedTokens(prefixSpan)), caches: caches[0].decoderCaches())
-            prefixLogits = projectLogits(applyDecoderEngramPrefix(engramFeatures, to: decPrefix, length: take - 1))
+            let embeddings = scaledEmbeddings(decoderEmbedTokens(prefixSpan))
+            let decPrefix = levels[0].decoder(embeddings, caches: caches[0].decoderCaches())
+            let hidden = applyDecoderEngramPrefix(engramFeatures, to: decPrefix, length: take - 1)
+            prefixLogits = projectLogits(applyingSparseCopy(hidden, embeddings: embeddings, cache: caches[0]))
         }
-        if mode == .hierGen {
-            caches[0].appendEncoderBuffer(applyEncoderEngram(engramFeatures, to: scaledEmbeddings(encoderEmbedTokens(span))))
-        }
-        let nextTotal = caches[0].offset + take
-        let transition = PHOTONChunkScheduleCore.stepTransition(configuration, processedTokenCount: nextTotal)
-        let topCompleted = transition.topCompletedLevel ?? 1
-        let boundaryHidden = advanceHierarchyBoundary(
-            topCompleted: topCompleted,
-            batchSize: span.dim(0),
-            caches: caches,
-            mode: mode
-        )
-        advanceCacheOffsets(caches, by: take)
-        let projectedBoundary = applyDecoderEngramSuffix(engramFeatures, to: boundaryHidden)
-        if engramBridge != nil {
-            caches[0].setProjectedHiddenBoundary(projectedBoundary)
-        }
-        let boundaryLogits = projectLogits(projectedBoundary)
+        let projected = completeHidden(span, features: engramFeatures, caches: caches, mode: mode)
+        let boundaryLogits = projectLogits(projected)
         if let prefixLogits {
             return concatenated([prefixLogits, boundaryLogits], axis: 1)
         }
@@ -470,5 +470,50 @@ extension PHOTONModel {
             }
         }
         return nextConditioning
+    }
+}
+
+extension PHOTONModel {
+    var requiresSequentialVerification: Bool { engramBridge != nil || sparseCopyBypass != nil }
+
+    func completeHidden(
+        _ span: MLXArray,
+        features engramFeatures: MLXArray?,
+        caches: [PHOTONLevelCache],
+        mode: PHOTONDecodingMode
+    ) -> MLXArray {
+        let take = span.dim(1)
+        if mode == .hierGen {
+            caches[0].appendEncoderBuffer(applyEncoderEngram(engramFeatures, to: scaledEmbeddings(encoderEmbedTokens(span))))
+        }
+        let nextTotal = caches[0].offset + take
+        let transition = PHOTONChunkScheduleCore.stepTransition(configuration, processedTokenCount: nextTotal)
+        let topCompleted = transition.topCompletedLevel ?? 1
+        let boundaryHidden = advanceHierarchyBoundary(
+            topCompleted: topCompleted,
+            batchSize: span.dim(0),
+            caches: caches,
+            mode: mode
+        )
+        advanceCacheOffsets(caches, by: take)
+        let boundary = applyDecoderEngramSuffix(engramFeatures, to: boundaryHidden)
+        let projected = applyingSparseCopy(
+            boundary,
+            embeddings: scaledEmbeddings(decoderEmbedTokens(span[0..., (take - 1)...])),
+            cache: caches[0]
+        )
+        if requiresSequentialVerification { caches[0].setProjectedHiddenBoundary(projected) }
+        return projected
+    }
+
+    func applyingSparseCopy(
+        _ hidden: MLXArray,
+        embeddings: @autoclosure () -> MLXArray,
+        cache: PHOTONLevelCache?
+    ) -> MLXArray {
+        guard let sparseCopyBypass else { return hidden }
+        let history = sparseCopyBypass.appending(embeddings(), to: cache?.sparseCopyHistory)
+        cache?.sparseCopyHistory = history
+        return sparseCopyBypass(hidden, history: history)
     }
 }

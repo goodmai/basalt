@@ -172,6 +172,7 @@ public struct PHOTONConfiguration: Codable, Sendable, Equatable, Hashable {
     public var qkNorm: Bool
     public var engramSpec: PHOTONEngramSpec?
     public var loopedConfig: PHOTONLoopedSpec?
+    public var sparseCopyBypass: PHOTONSparseCopySpec?
     public var gemma4: PHOTONGemma4Options
 
     enum CodingKeys: String, CodingKey {
@@ -207,6 +208,7 @@ public struct PHOTONConfiguration: Codable, Sendable, Equatable, Hashable {
         case engram
         case loopedConfig = "looped_config"
         case loopedTrunk = "looped_trunk"
+        case sparseCopyBypass = "sparse_copy_bypass"
     }
 
     public init(
@@ -297,6 +299,7 @@ extension PHOTONConfiguration {
         engramSpec = try c.decodeIfPresent(PHOTONEngramSpec.self, forKey: .engramSpec)
             ?? c.decodeIfPresent(PHOTONEngramSpec.self, forKey: .engram)
         loopedConfig = try Self.decodeLoopedConfig(from: c)
+        sparseCopyBypass = try c.decodeIfPresent(PHOTONSparseCopySpec.self, forKey: .sparseCopyBypass)
     }
 
     private static func decodeLoopedConfig(
@@ -356,6 +359,7 @@ extension PHOTONConfiguration {
         try c.encode(qkNorm, forKey: .qkNorm)
         try c.encodeIfPresent(engramSpec, forKey: .engramSpec)
         try c.encodeIfPresent(loopedConfig, forKey: .loopedConfig)
+        try c.encodeIfPresent(sparseCopyBypass, forKey: .sparseCopyBypass)
     }
 }
 

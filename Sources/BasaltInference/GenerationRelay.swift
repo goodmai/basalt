@@ -118,7 +118,7 @@ struct GenerationRelay: Sendable {
             measured.highConfidenceDraftRejections = Swift.max(0, telemetry.draftTokenCount - telemetry.acceptedDraftTokenCount)
             confidence = measured
         }
-        let completionTokens = lastInfo?.generationTokenCount ?? tokenCount
+        let completionTokens = completionTokenCount
         let tokensPerSecond = Self.resolveTokensPerSecond(
             completionTokens: completionTokens,
             reportedTokensPerSecond: lastInfo?.tokensPerSecond ?? 0,
@@ -195,7 +195,7 @@ extension GenerationRelay {
         if stoppedOnRepetition { return .repetition }
         if stoppedOnStopString { return .stop }
         let limit = setup.request.maxTokens ?? 1024
-        return answerIsFull || limit > 0 && (lastInfo?.generationTokenCount ?? tokenCount) >= limit ? .length : .stop
+        return answerIsFull || limit > 0 && completionTokenCount >= limit ? .length : .stop
     }
 
     private mutating func handleChunk(_ raw: String, prefix: [StreamChunk]) -> (chunks: [StreamChunk], stops: Bool) {
@@ -376,11 +376,10 @@ extension MLXInferenceEngine {
         tokenTelemetry: [OutputTokenTelemetry]?
     ) -> ReasoningTurnRecord? {
         guard !thinkingIDs.isEmpty || relay.isThinkingAtEnd else { return nil }
-        let answerTokens = max(0, relay.completionTokenCount - thinkingIDs.count)
         let (thinkEntropy, answerEntropy) = splitSpanEntropies(tokenTelemetry: tokenTelemetry, thinkingCount: thinkingIDs.count)
         return ReasoningTurnRecord(
             thinkingTokens: thinkingIDs.count,
-            answerTokens: answerTokens,
+            answerTokens: relay.answerTokenCount,
             hitTokenBudgetBeforeClose: relay.reasoningTruncated,
             thinkingTokenIDs: thinkingIDs,
             meanThinkingEntropy: thinkEntropy,

@@ -278,3 +278,35 @@ struct CopyWideVerifyMLPKernelTests {
         #expect(CopyWideTestSupport.maxAbsDiff(gotLarge, refLarge) <= 3e-2)
     }
 }
+
+extension CopyWideVerifyMLPKernelTests {
+    @Test("Narrow CopyWide down dispatch keeps all eight reduction partitions across incomplete row tiles")
+    func narrowDownDispatch() throws {
+        let compact = CopyWideGeometryConfig.downLaunchGeometry(apple9OrNewer: false)
+        let wide = CopyWideGeometryConfig.downLaunchGeometry(apple9OrNewer: true)
+        #expect(wide == CopyWideGeometryConfig.defaultDownGeometry)
+        #expect(compact.threadsPerThreadgroup == 512)
+        #expect(compact.rowsPerThreadgroup * 2 == wide.rowsPerThreadgroup)
+        #expect(compact.columnParts == wide.columnParts)
+        let model = try TinyModel.make(.qwen3Small)
+        let projection = try EditOpExecutor.resolveMLPProjectionTriple(at: "model.layers.0.mlp", in: model)
+        let x = MLXRandom.normal([2, 16, 64], key: MLXRandom.key(140236))
+        let activation = concatenated([projection.up(x), projection.gate(x)], axis: -1).asType(.float32)
+        let weights = projection.down.weight[0 ..< 35]
+        let dense = Linear(weight: concatenated([weights, weights], axis: -1).asType(.float32))
+        try #require(activation.shape == [2, 16, 256])
+        let layers = [dense] + [4, 8].map { QuantizedLinear(dense, groupSize: 64, bits: $0, mode: .affine) as Linear }
+        for layer in layers {
+            let actual = try CopyWideVerifyMLPKernel.downSplitK(
+                activation, downProj: layer, geometry: wide, useMetal: true, allowWideGroup: false)
+            let standard = try CopyWideVerifyMLPKernel.downSplitK(activation, downProj: layer)
+            let reference = layer(activation)
+            eval(actual, standard, reference)
+            try #require(actual.shape == [2, 16, 35])
+            #expect(CopyWideTestSupport.maxAbsDiff(actual, standard) == 0)
+            let tolerance = CopyWideTestSupport.tolerance(for: .float32, quantized: layer is QuantizedLinear)
+            #expect(CopyWideTestSupport.maxAbsDiff(actual, reference) <= tolerance)
+            #expect(actual.argMax(axis: -1).asArray(Int32.self) == reference.argMax(axis: -1).asArray(Int32.self))
+        }
+    }
+}

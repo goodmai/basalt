@@ -48,6 +48,32 @@ struct ThinkingAnswerBudgetTests {
         #expect(!run.relay.reasoningTruncated)
     }
 
+    @Test("Thinking telemetry excludes control markers and drained speculative tokens from the answer")
+    func answerTelemetryAfterDrain() throws {
+        let run = GenerationRelayTests.run(
+            Setup(request: Self.reserved(answer: 2), startsThinking: true),
+            [.chunk("p"), .chunk("lan"), .chunk("</think>"), .chunk("X"), .chunk("Y"), .chunk("Z")])
+        try #require(run.transcript == ["reasoning: plan", "text: XY"])
+        var relay = run.relay
+        relay.drained(GenerateCompletionInfo(promptTokenCount: 6, generationTokenCount: 9, promptTime: 0.1, generationTime: 0.5))
+        let turn = try #require(MLXInferenceEngine.buildReasoningTurn(relay: relay, thinkingIDs: [7], tokenTelemetry: nil))
+        #expect(relay.completionTokenCount == 9)
+        #expect(turn.thinkingTokens == 1)
+        #expect(turn.answerTokens == 2)
+        var reducer = ThinkingTelemetryReducer(windowCapacity: 1)
+        reducer.record(turn)
+        #expect(reducer.snapshot().totalAnswerTokens == 2)
+    }
+
+    @Test("A reasoning-only turn with a closing marker does not invent an answer")
+    func noAnswerTelemetry() throws {
+        let run = GenerationRelayTests.run(
+            Setup(request: Self.reserved(answer: 2), startsThinking: true),
+            [.chunk("plan"), .chunk("</think>")])
+        let turn = try #require(MLXInferenceEngine.buildReasoningTurn(relay: run.relay, thinkingIDs: [7], tokenTelemetry: nil))
+        #expect(turn.answerTokens == 0)
+    }
+
     @Test("A thinking_budget near Int.max or below zero does not overflow the reservation: the total is clamped to the token maximum, and validation still refuses the negative budget")
     func reservationDoesNotOverflow() {
         let huge = Self.reserved(answer: 64, budget: Int.max)

@@ -8,6 +8,8 @@ package struct GGUFGlimmerTelemetry: Sendable, Equatable {
     package var q8_0DecodeHits: UInt64 = 0
     package var q8_0VerifyHits: UInt64 = 0
     package var q4KVerifyHits: UInt64 = 0
+    package var q4KRegisterHits: UInt64 = 0
+    package var q4KMatrixHits: UInt64 = 0
     package var q6KVerifyHits: UInt64 = 0
     package var q4_0VerifyHits: UInt64 = 0
     package var iq4XSHits: UInt64 = 0
@@ -232,6 +234,9 @@ extension GGUFGlimmerFastKernels {
                 outputDTypes: [xClean.dtype]
             )[0]
         }
+        if type == .q4K, isApple9OrNewer() {
+            return runQ4K(xClean, wClean, meta, dims)
+        }
         recordVerifyHit(type: type)
         let groups = (dims.outputs + 15) / 16
         return verifyGemmKernel(
@@ -296,6 +301,63 @@ extension GGUFGlimmerFastKernels {
             threadGroup: (128, 1, 1),
             outputShapes: [[dims.rows, dims.outputs]],
             outputDTypes: [xClean.dtype]
+        )[0]
+    }
+}
+
+extension GGUFGlimmerFastKernels {
+    private static let q4KRegisterKernel = MLXFast.metalKernel(
+        name: "gguf_glimmer_q4k_verify_registers",
+        inputNames: ["x", "w", "meta"],
+        outputNames: ["out"],
+        source: GGUFGlimmerFastMSL.q4KRegisterSource,
+        header: GGUFGlimmerFastMSL.header,
+        ensureRowContiguous: true
+    )
+
+    private static let q4KMatrixKernel = MLXFast.metalKernel(
+        name: "gguf_glimmer_q4k_verify_matrix",
+        inputNames: ["x", "w", "meta"],
+        outputNames: ["out"],
+        source: GGUFGlimmerFastMSL.q4KMatrixSource,
+        header: GGUFGlimmerFastMSL.header,
+        ensureRowContiguous: true
+    )
+
+    private static func runQ4K(
+        _ x: MLXArray, _ weights: MLXArray, _ meta: MLXArray, _ dims: ValidatedDims
+    ) -> MLXArray {
+        let m = dims.rows
+        let n = dims.outputs
+        let small = n <= 256
+        if m <= 4 || (m <= 8 && small) {
+            let mr = m <= 2 ? 2 : (m <= 4 ? 4 : 8)
+            let nr = m == 2 && !small ? 4 : 2
+            let groups = (n + 4 * nr - 1) / (4 * nr)
+            record { state in
+                state.q4KVerifyHits += 1
+                state.q4KRegisterHits += 1
+            }
+            return q4KRegisterKernel(
+                [x, weights, meta],
+                template: [("T", x.dtype), ("MR", mr), ("NR", nr)],
+                grid: (32, 4 * groups, 1),
+                threadGroup: (32, 4, 1),
+                outputShapes: [[m, n]],
+                outputDTypes: [x.dtype]
+            )[0]
+        }
+        record { state in
+            state.q4KVerifyHits += 1
+            state.q4KMatrixHits += 1
+        }
+        return q4KMatrixKernel(
+            [x, weights, meta],
+            template: [("T", x.dtype), ("MR", m <= 8 ? 8 : 16)],
+            grid: (128 * ((n + 31) / 32), 1, 1),
+            threadGroup: (128, 1, 1),
+            outputShapes: [[m, n]],
+            outputDTypes: [x.dtype]
         )[0]
     }
 }
