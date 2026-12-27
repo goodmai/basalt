@@ -25,10 +25,10 @@ extension Qwen4GDNCache {
             loopPhaseTracker?.rewind(to: offset)
             return n
         }
-        guard let committed = Qwen4GDNMetalKernel.multiStep(
-            win.inputs,
-            geometry: win.geometry,
-            commitMode: .commitPrefix(keep)
+        let prefixInputs = win.inputs.slicedPrefix(keep)
+        guard let committed = Qwen4GDNMetalKernel.multiStepStateOnly(
+            prefixInputs,
+            geometry: win.geometry
         ) else {
             return nil
         }
@@ -39,7 +39,7 @@ extension Qwen4GDNCache {
             baseSlots: win.baseSlots,
             baseOffset: win.baseOffset,
             steps: keep,
-            inputs: win.inputs,
+            inputs: prefixInputs,
             geometry: win.geometry
         )
         pleHistory.trim(n)
@@ -230,5 +230,106 @@ extension Qwen4GatedDeltaNet {
         else { return nil }
         let w = concatenated([inProjQKV.weight, inProjZ.weight, inProjA.weight, inProjB.weight], axis: 0)
         return matmul(x, w.T)
+    }
+}
+
+private let qwen4GDNMultiStepStateOnlyKernel = MLXFast.metalKernel(
+    name: "qwen4_gdn_multi_step_state_only",
+    inputNames: ["qkv", "a", "b", "conv_w", "a_log", "dt_bias", "prior_conv", "state_in"],
+    outputNames: ["next_conv", "state_out"],
+    source: Qwen4GDNMultiTokenMSL.multiStepSource,
+    header: Qwen4GDNMultiTokenMSL.stateOnlyHeader
+)
+
+extension Qwen4GDNDecodeInputs {
+    package func slicedPrefix(_ count: Int) -> Qwen4GDNDecodeInputs {
+        Qwen4GDNDecodeInputs(
+            qkv: qkv[0..., ..<count, 0...],
+            z: z[0..., ..<count, 0..., 0...],
+            a: a[0..., ..<count, 0...],
+            b: b[0..., ..<count, 0...],
+            convWeight: convWeight,
+            aLog: aLog,
+            dtBias: dtBias,
+            normWeight: normWeight,
+            priorConv: priorConv,
+            recState: recState,
+            eps: eps,
+            useSigmoid: useSigmoid
+        )
+    }
+}
+
+extension Qwen4GDNMetalKernel {
+    package static func multiStepStateOnly(
+        _ inputs: Qwen4GDNDecodeInputs,
+        geometry: Qwen4GDNGeometry
+    ) -> (nextConvState: MLXArray, nextRecState: MLXArray)? {
+        guard Device.defaultDevice() == .gpu, inputs.qkv.ndim == 3 else { return nil }
+        let batch = inputs.qkv.dim(0)
+        let steps = inputs.qkv.dim(1)
+        guard stateOnlyShapesValid(inputs, batch: batch, steps: steps, geometry: geometry) else { return nil }
+        let dtypes = Qwen4GDNDecodeDTypes(
+            activation: inputs.qkv.dtype, z: inputs.qkv.dtype, a: inputs.a.dtype, b: inputs.b.dtype,
+            convWeight: inputs.convWeight.dtype, normWeight: inputs.qkv.dtype,
+            aLog: inputs.aLog.dtype, dtBias: inputs.dtBias.dtype
+        )
+        let flags = Qwen4GDNDecodeFlags(
+            eps: inputs.eps, useSigmoid: inputs.useSigmoid,
+            hasPrior: inputs.priorConv != nil, hasState: inputs.recState != nil
+        )
+        guard let spec = Qwen4GDNMultiStepSpec.resolve(
+            batch: batch, steps: steps, commitMode: .commitAll,
+            geometry: geometry, dtypes: dtypes, flags: flags
+        ) else { return nil }
+        let priorBuf = inputs.priorConv ?? MLXArray.zeros([8], dtype: spec.dtype)
+        let stateBuf = inputs.recState.map { $0.dtype == .float32 ? contiguous($0) : contiguous($0.asType(.float32)) }
+            ?? MLXArray.zeros([8], dtype: .float32)
+        let outputs = qwen4GDNMultiStepStateOnlyKernel(
+            [
+                contiguous(inputs.qkv), contiguous(inputs.a), contiguous(inputs.b),
+                contiguous(inputs.convWeight), contiguous(inputs.aLog), contiguous(inputs.dtBias),
+                priorBuf, stateBuf,
+            ],
+            template: [
+                ("T", spec.dtype), ("TAL", spec.aLogDType), ("TDT", spec.dtBiasDType),
+                ("Dk", geometry.headKDim), ("Dv", geometry.headVDim),
+                ("Hk", geometry.numKHeads), ("Hv", geometry.numVHeads),
+                ("KS", geometry.convKernelSize), ("NSG", spec.simdgroupsPerHead),
+                ("NTOK", spec.steps), ("COMMIT_AT", spec.commitAt),
+                ("HAS_PRIOR", spec.hasPrior), ("HAS_STATE", spec.hasState),
+            ],
+            grid: spec.grid,
+            threadGroup: spec.threadGroup,
+            outputShapes: [spec.outputShapes[1], spec.outputShapes[2]],
+            outputDTypes: [spec.outputDTypes[1], spec.outputDTypes[2]]
+        )
+        return (outputs[0], outputs[1])
+    }
+
+    private static func stateOnlyShapesValid(
+        _ inputs: Qwen4GDNDecodeInputs,
+        batch: Int,
+        steps: Int,
+        geometry: Qwen4GDNGeometry
+    ) -> Bool {
+        guard inputs.qkv.dim(2) == geometry.convDim,
+              inputs.a.shape == [batch, steps, geometry.numVHeads],
+              inputs.b.shape == [batch, steps, geometry.numVHeads],
+              inputs.convWeight.shape == [geometry.convDim, geometry.convKernelSize, 1],
+              inputs.aLog.shape == [geometry.numVHeads],
+              inputs.dtBias.shape == [geometry.numVHeads]
+        else { return false }
+        if let prior = inputs.priorConv {
+            guard prior.shape == [batch, geometry.stateLen, geometry.convDim],
+                  prior.dtype == inputs.qkv.dtype
+            else { return false }
+        }
+        if let state = inputs.recState {
+            guard state.shape == [batch, geometry.numVHeads, geometry.headVDim, geometry.headKDim],
+                  Qwen4GDNDecodeSpec.supportedDTypes.contains(state.dtype)
+            else { return false }
+        }
+        return true
     }
 }

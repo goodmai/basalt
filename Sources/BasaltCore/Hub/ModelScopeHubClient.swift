@@ -388,3 +388,38 @@ public actor ModelScopeHubClient {
         return name.contains("mmproj") && name.hasSuffix(".gguf")
     }
 }
+
+extension ModelScopeModelSummary {
+    public var facets: ModelDescriptorFacets {
+        ModelFacetExtractor.extract(
+            id: id,
+            metadata: ModelFacetMetadata(downloads: downloads, likes: likes)
+        )
+    }
+}
+
+extension ModelScopeHubClient {
+    public func searchModels(
+        filter: ModelFilterQuery,
+        localInventory: Set<String> = [],
+        ramBudgetBytes: Int64? = nil
+    ) async throws(HubMirrorError) -> [ModelScopeModelSummary] {
+        let requestedLimit = min(max(filter.limit ?? 20, 1), 100)
+        let fetchLimit = filter.needsClientSideFiltering
+            ? min(max(requestedLimit * 4, 40), 100)
+            : requestedLimit
+        let raw = try await searchModels(
+            query: filter.searchForPushdown ?? "",
+            limit: fetchLimit,
+            localInventory: localInventory
+        )
+        var effective = filter
+        effective.limit = requestedLimit
+        return ModelFilterMatcher.filterAndSort(
+            raw,
+            by: effective,
+            ramBudgetBytes: ramBudgetBytes,
+            facets: \.facets
+        )
+    }
+}

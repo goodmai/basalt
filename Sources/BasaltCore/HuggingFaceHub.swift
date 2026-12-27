@@ -1,57 +1,35 @@
 import CryptoKit
 import Foundation
 
-// MARK: — HuggingFace Hub API Client
-//
-// Docs: https://huggingface.co/docs/hub/api
-// Lists mlx-community/gemma-4-* models and downloads safetensors to
-// the standard HF cache: ~/.cache/huggingface/hub/models--{org}--{name}/
-
-// MARK: — API Models
+package struct HFSafetensorsInfo: Codable, Sendable, Equatable {
+    package let parameters: [String: Int64]?
+    package let total: Int64?
+}
 
 package struct HFModelInfo: Codable, Sendable {
     package let id: String
     package let downloads: Int?
     package let likes: Int?
     package let tags: [String]?
+    package var author: String? = nil
+    package var createdAt: String? = nil
+    package var lastModified: String? = nil
+    package var safetensors: HFSafetensorsInfo? = nil
+    package var usedStorage: Int64? = nil
 
-    package var org: String  { id.components(separatedBy: "/").first ?? id }
-    package var name: String { id.components(separatedBy: "/").last  ?? id }
-
-    // Extracts "4bit" / "8bit" / "nvfp4" / "dq" / "fp8" / "bf16" from the model name
-    package var quantization: String {
-        let lower = name.lowercased()
-        let parts = lower.components(separatedBy: CharacterSet(charactersIn: "-_."))
-        
-        if parts.contains("nvfp4") || lower.contains("nvfp4") { return "nvfp4" }
-        if parts.contains("dq") || lower.contains("-dq") || lower.contains("_dq") { return "dq" }
-        if parts.contains("fp8") || lower.contains("fp8") { return "fp8" }
-        if parts.contains("bf16") || lower.contains("bf16") { return "bf16" }
-        if parts.contains("fp16") || lower.contains("fp16") { return "fp16" }
-        if lower.contains("oq4e") { return "oq4e" }
-        if lower.contains("oq6e") { return "oq6e" }
-        if lower.contains("oq8e") { return "oq8e" }
-        
-        if let bitTag = parts.last(where: { $0.hasSuffix("bit") }) {
-            return bitTag
-        }
-        if let qTag = parts.first(where: { $0.hasPrefix("q") && $0.count <= 6 && $0 != "qwen" && $0 != "qwen2" && $0 != "qwen3" }) {
-            return qTag
-        }
-        return "unknown"
+    package var org: String {
+        if let author, !author.isEmpty { return author }
+        return id.components(separatedBy: "/").first ?? id
     }
 
-    // Approximate parameter count from name: e2b→2B, 31b→31B, 27b→27B, 35b→35B
+    package var name: String { id.components(separatedBy: "/").last ?? id }
+
+    package var quantization: String {
+        facets.quantization ?? "unknown"
+    }
+
     package var parameterSize: String {
-        let lower = name.lowercased()
-        let parts = lower.components(separatedBy: CharacterSet(charactersIn: "-_."))
-        if let sizeTag = parts.first(where: {
-            $0.count <= 6 && $0.hasSuffix("b") && $0 != "it" && $0 != "hub" && $0 != "web" && $0 != "bit" && !$0.hasSuffix("bit")
-        }) {
-            let digits = sizeTag.filter { $0.isNumber || $0 == "." }
-            if !digits.isEmpty { return "\(digits)B" }
-        }
-        return "?"
+        facets.formattedParameterSize ?? "?"
     }
 
     package var formattedDownloads: String {

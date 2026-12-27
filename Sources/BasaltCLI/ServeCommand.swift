@@ -30,8 +30,7 @@ struct ServeCommand: AsyncParsableCommand {
     )
     var modelPath: String?
 
-    @Option(name: .customLong("quant"), help: "Quantization subfolder inside the repo (e.g. 2bit | 4bit) — for repos shipping several variants")
-    var quant: String?
+    @OptionGroup var modelFilter: ModelFilterOptions
 
     @Option(
         name: .customLong("embedding-model"),
@@ -201,11 +200,15 @@ struct ServeCommand: AsyncParsableCommand {
         if wiredLimit { MLXInferenceEngine.renewsResidency() }
         experimental.applyKernelEnvironment()
         await applyPipelinePreset()
+        let selectedFilteredModel = try await selectFilteredLocalModelIfNeeded()
+        if let selectedFilteredModel {
+            model = selectedFilteredModel
+        }
         if dryRun { return await assessMemory() }
 
         let network = try resolveAccess()
 
-        let resolvedPath = try await resolveModelPath()
+        let resolvedPath = try await resolveModelPath(useQuantSubfolder: selectedFilteredModel == nil)
 
         var config = try ServerConfig(
             modelPath: resolvedPath,
@@ -248,6 +251,7 @@ struct ServeCommand: AsyncParsableCommand {
 }
 
 extension ServeCommand {
+    var quant: String? { modelFilter.quant.first }
     var mcp: Bool { mcpOptions.mcp }
     var rest: Bool { mcpOptions.rest }
     var imageDirs: [String] { mcpOptions.imageDirs }

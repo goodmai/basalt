@@ -275,3 +275,140 @@ extension HuggingFaceHub {
         return [rootPrefix]
     }
 }
+
+extension HFModelInfo {
+    package var facets: ModelDescriptorFacets {
+        var metadata = ModelFacetMetadata(
+            sizeBytes: usedStorage,
+            modifiedAt: lastModified.flatMap(ModelFilterParsers.parseISO8601),
+            createdAt: createdAt.flatMap(ModelFilterParsers.parseISO8601),
+            downloads: downloads,
+            likes: likes
+        )
+        metadata.author = author
+        metadata.safetensorsTotal = safetensors?.total
+        return ModelFacetExtractor.extract(id: id, tags: tags ?? [], metadata: metadata)
+    }
+}
+
+extension HuggingFaceHub {
+    private static let expandedHubFields = [
+        "author", "createdAt", "lastModified", "downloads", "likes", "tags", "safetensors", "usedStorage",
+    ]
+
+    package static func hubQueryItems(
+        for filter: ModelFilterQuery,
+        defaultAuthor: String?,
+        libraryParam: (name: String, value: String)?,
+        defaultLimit: Int
+    ) -> [URLQueryItem] {
+        let requestedLimit = min(max(filter.limit ?? defaultLimit, 1), 100)
+        let fetchLimit = filter.needsClientSideFiltering
+            ? min(max(requestedLimit * 5, 50), 200)
+            : requestedLimit
+        let sortField: String
+        let directionValue: String
+        switch filter.sort {
+        case .likes?:
+            sortField = "likes"
+            directionValue = filter.sortDirection == .ascending ? "1" : "-1"
+        case .date?:
+            sortField = "lastModified"
+            directionValue = filter.sortDirection == .ascending ? "1" : "-1"
+        case .downloads?:
+            sortField = "downloads"
+            directionValue = filter.sortDirection == .ascending ? "1" : "-1"
+        case .size?, .bits?, .params?, .name?, nil:
+            sortField = "downloads"
+            directionValue = "-1"
+        }
+
+        var items: [URLQueryItem] = [
+            .init(name: "sort", value: sortField),
+            .init(name: "direction", value: directionValue),
+            .init(name: "limit", value: "\(fetchLimit)"),
+        ]
+        if let libraryParam {
+            items.append(.init(name: libraryParam.name, value: libraryParam.value))
+        }
+        if let pushedAuthor = filter.singleAuthorForPushdown ?? (filter.authors.isEmpty ? defaultAuthor : nil) {
+            items.append(.init(name: "author", value: pushedAuthor))
+        }
+        if let pushedSearch = filter.searchForPushdown {
+            items.append(.init(name: "search", value: pushedSearch))
+        }
+        for field in expandedHubFields {
+            items.append(.init(name: "expand[]", value: field))
+        }
+        return items
+    }
+
+    package func listModels(
+        filter: ModelFilterQuery,
+        defaultAuthor: String? = "mlx-community",
+        ramBudgetBytes: Int64? = nil
+    ) async throws -> [HFModelInfo] {
+        try await fetchFilteredModels(
+            filter: filter,
+            defaultAuthor: defaultAuthor,
+            libraryParam: ("library", "mlx"),
+            defaultLimit: 20,
+            ramBudgetBytes: ramBudgetBytes
+        )
+    }
+
+    package func searchCatalog(
+        filter: ModelFilterQuery,
+        ramBudgetBytes: Int64? = nil
+    ) async throws -> [HFModelInfo] {
+        try await fetchFilteredModels(
+            filter: filter,
+            defaultAuthor: nil,
+            libraryParam: ("filter", "mlx"),
+            defaultLimit: 20,
+            ramBudgetBytes: ramBudgetBytes
+        )
+    }
+
+    private func fetchFilteredModels(
+        filter: ModelFilterQuery,
+        defaultAuthor: String?,
+        libraryParam: (name: String, value: String)?,
+        defaultLimit: Int,
+        ramBudgetBytes: Int64?
+    ) async throws -> [HFModelInfo] {
+        guard var components = URLComponents(string: "\(apiURL)/models") else {
+            throw HFError.invalidURL
+        }
+        components.queryItems = Self.hubQueryItems(
+            for: filter,
+            defaultAuthor: defaultAuthor,
+            libraryParam: libraryParam,
+            defaultLimit: defaultLimit
+        )
+        guard let url = components.url else {
+            throw HFError.invalidURL
+        }
+        let request = HubRequest.file(url, token: resolveToken())
+        let (data, response) = try await session.data(for: request, delegate: HubAuthRedirects())
+        state = HubState.reduce(state, .fetched(bytes: data.count))
+        let resource = filter.singleAuthorForPushdown ?? filter.search ?? defaultAuthor ?? "huggingface.co"
+        if let failure = HubResponse.apiFailure(
+            status: (response as? HTTPURLResponse)?.statusCode,
+            resource: resource
+        ) {
+            throw failure
+        }
+        let models = try JSONDecoder().decode([HFModelInfo].self, from: data)
+        var effective = filter
+        if effective.limit == nil {
+            effective.limit = defaultLimit
+        }
+        return ModelFilterMatcher.filterAndSort(
+            models,
+            by: effective,
+            ramBudgetBytes: ramBudgetBytes,
+            facets: \.facets
+        )
+    }
+}

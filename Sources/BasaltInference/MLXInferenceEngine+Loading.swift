@@ -478,7 +478,7 @@ extension MLXInferenceEngine {
 
 extension MLXInferenceEngine {
     public static func renewsResidency() {
-        setenv("MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS", "1000", 0)
+        applyEnvironmentDefaults(residencyRefreshEnvironment)
     }
 
     func wireWorkingSet(epoch: ModelEpoch? = nil) async {

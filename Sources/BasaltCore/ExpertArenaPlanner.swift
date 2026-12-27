@@ -112,19 +112,39 @@ public struct ExpertArenaWorkload: Sendable, Equatable, Codable {
     }
 }
 
+public enum ExpertArenaSizingPolicy: String, Sendable, Equatable, Codable {
+    case conservative
+    case dynamicWorkingSet
+}
+
 public struct ExpertArenaInput: Sendable, Equatable, Codable {
     public var host: ExpertArenaHost
     public var workload: ExpertArenaWorkload
     public var explicitOverrideGB: Double?
+    public var sizingPolicy: ExpertArenaSizingPolicy
 
     public init(
         host: ExpertArenaHost,
         workload: ExpertArenaWorkload,
-        explicitOverrideGB: Double? = nil
+        explicitOverrideGB: Double? = nil,
+        sizingPolicy: ExpertArenaSizingPolicy = .conservative
     ) {
         self.host = host
         self.workload = workload
         self.explicitOverrideGB = explicitOverrideGB
+        self.sizingPolicy = sizingPolicy
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case host, workload, explicitOverrideGB, sizingPolicy
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        host = try container.decode(ExpertArenaHost.self, forKey: .host)
+        workload = try container.decode(ExpertArenaWorkload.self, forKey: .workload)
+        explicitOverrideGB = try container.decodeIfPresent(Double.self, forKey: .explicitOverrideGB)
+        sizingPolicy = try container.decodeIfPresent(ExpertArenaSizingPolicy.self, forKey: .sizingPolicy) ?? .conservative
     }
 
     public var totalRAMBytes: ByteCount { host.totalRAMBytes }
@@ -178,18 +198,17 @@ public enum ExpertArenaPlanner {
         let streamingBudget: ByteCount
         let fixed: ByteCount
         let experts: ByteCount
+        let fillStepBytes: ByteCount
     }
 
     public static func plan(_ input: ExpertArenaInput) -> ExpertArenaPlan {
         let total = max(.zero, input.totalRAMBytes)
         let reserve = macOSReserve(for: total)
         let ramMinusOS = clampedSubtract(total, reserve)
-        let residentTierCap = residentCap(total: total, ramMinusOS: ramMinusOS)
+        let cap24 = capFor24GBTier(total: total, metalWorkingSet: input.metalWorkingSetBytes, ramMinusOS: ramMinusOS, policy: input.sizingPolicy)
+        let residentTierCap = residentCap(total: total, ramMinusOS: ramMinusOS, cap24: cap24)
         let streamingTierCap = streamingCap(
-            total: total,
-            ramMinusOS: ramMinusOS,
-            residentCap: residentTierCap,
-            fileCacheMin: input.host.fileCacheMinBytes
+            total: total, ramMinusOS: ramMinusOS, residentCap: residentTierCap, cap24: cap24, fileCacheMin: input.host.fileCacheMinBytes
         )
         let metalCap = input.metalWorkingSetBytes > .zero ? input.metalWorkingSetBytes : ramMinusOS
         let availCap = min(total, max(.zero, input.availableMemoryBytes))
@@ -205,7 +224,8 @@ public enum ExpertArenaPlanner {
             residentBudget: min(residentTierCap, min(metalCap, availCap)),
             streamingBudget: min(streamingTierCap, min(metalCap, availCap)),
             fixed: fixed,
-            experts: max(.zero, input.expertBytesTotal)
+            experts: max(.zero, input.expertBytesTotal),
+            fillStepBytes: stepBytes(for: input.sizingPolicy)
         )
         if let overrideGB = input.explicitOverrideGB, overrideGB.isFinite, overrideGB > 0 {
             return planExplicitOverride(overrideGB: overrideGB, context: context)
@@ -215,9 +235,10 @@ public enum ExpertArenaPlanner {
 
     public static func planForCurrentHost(
         workload: ExpertArenaWorkload,
-        explicitOverrideGB: Double? = nil
+        explicitOverrideGB: Double? = nil,
+        sizingPolicy: ExpertArenaSizingPolicy = .dynamicWorkingSet
     ) -> ExpertArenaPlan {
-        plan(ExpertArenaInput(host: .current(), workload: workload, explicitOverrideGB: explicitOverrideGB))
+        plan(ExpertArenaInput(host: .current(), workload: workload, explicitOverrideGB: explicitOverrideGB, sizingPolicy: sizingPolicy))
     }
 
     public static func macOSReserve(for totalRAM: ByteCount) -> ByteCount {
@@ -277,7 +298,8 @@ public enum ExpertArenaPlanner {
             )
         }
         let headroom = clampedSubtract(context.streamingBudget, context.fixed)
-        let stepped = ByteCount((headroom.rawValue / stepBytes.rawValue) * stepBytes.rawValue)
+        let fillStep = max(Int64(1), context.fillStepBytes.rawValue)
+        let stepped = ByteCount((headroom.rawValue / fillStep) * fillStep)
         let arena = min(stepped, context.experts)
         let projected = saturatingSum([context.fixed, arena])
         return ExpertArenaPlan(
@@ -294,9 +316,9 @@ public enum ExpertArenaPlanner {
         )
     }
 
-    private static func residentCap(total: ByteCount, ramMinusOS: ByteCount) -> ByteCount {
+    private static func residentCap(total: ByteCount, ramMinusOS: ByteCount, cap24: ByteCount) -> ByteCount {
         if total <= tier24GB {
-            return min(cap24GB, ramMinusOS)
+            return cap24
         }
         return min(scaleBytes(total, by: residentShareAt64GBPlus), ramMinusOS)
     }
@@ -305,10 +327,11 @@ public enum ExpertArenaPlanner {
         total: ByteCount,
         ramMinusOS: ByteCount,
         residentCap: ByteCount,
+        cap24: ByteCount,
         fileCacheMin: ByteCount = .zero
     ) -> ByteCount {
         if total <= tier24GB {
-            return min(cap24GB, ramMinusOS)
+            return cap24
         }
         if total < tier64GB {
             return min(residentCap, clampedSubtract(ramMinusOS, appsHeadroomBelow64GB))
@@ -348,6 +371,50 @@ public enum ExpertArenaPlanner {
 }
 
 extension ExpertArenaPlanner {
+    public static let dynamicStepBytes = ByteCount(512 << 20)
+    public static let dynamicWorkingSetReserve = ByteCount(2 * gib)
+    public static let dynamicPhysicalReserve24GB = ByteCount(6 * gib)
+
+    public static func stepBytes(for policy: ExpertArenaSizingPolicy) -> ByteCount {
+        switch policy {
+        case .conservative: stepBytes
+        case .dynamicWorkingSet: dynamicStepBytes
+        }
+    }
+
+    public static func dynamicCap24GB(
+        total: ByteCount,
+        metalWorkingSet: ByteCount,
+        ramMinusOS: ByteCount
+    ) -> ByteCount {
+        guard metalWorkingSet > .zero else {
+            return min(cap24GB, ramMinusOS)
+        }
+        let workingSetCap = clampedSubtract(metalWorkingSet, dynamicWorkingSetReserve)
+        let physicalCap = clampedSubtract(total, dynamicPhysicalReserve24GB)
+        return min(ramMinusOS, min(workingSetCap, physicalCap))
+    }
+
+    public static func planDynamic(_ input: ExpertArenaInput) -> ExpertArenaPlan {
+        var dynamicInput = input
+        dynamicInput.sizingPolicy = .dynamicWorkingSet
+        return plan(dynamicInput)
+    }
+
+    private static func capFor24GBTier(
+        total: ByteCount,
+        metalWorkingSet: ByteCount,
+        ramMinusOS: ByteCount,
+        policy: ExpertArenaSizingPolicy
+    ) -> ByteCount {
+        switch policy {
+        case .conservative:
+            return min(cap24GB, ramMinusOS)
+        case .dynamicWorkingSet:
+            return dynamicCap24GB(total: total, metalWorkingSet: metalWorkingSet, ramMinusOS: ramMinusOS)
+        }
+    }
+
     public static func arenaShrink(
         planned: ByteCount,
         input: ExpertArenaInput,
@@ -356,7 +423,12 @@ extension ExpertArenaPlanner {
         if input.explicitOverrideGB != nil { return planned }
         var shrunkHost = input.host
         shrunkHost.availableMemoryBytes = max(.zero, availableNow)
-        let updated = plan(ExpertArenaInput(host: shrunkHost, workload: input.workload, explicitOverrideGB: nil))
+        let updated = plan(ExpertArenaInput(
+            host: shrunkHost,
+            workload: input.workload,
+            explicitOverrideGB: nil,
+            sizingPolicy: input.sizingPolicy
+        ))
         return min(planned, updated.arenaBytes)
     }
 }

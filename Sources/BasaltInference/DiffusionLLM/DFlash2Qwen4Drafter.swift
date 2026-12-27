@@ -290,6 +290,8 @@ public final class DFlash2DraftModel: Module {
     package let planCache = DFlash2PerWidthPlanCache()
     package let compiledDraft = DFlash2CompiledDraftCache()
     package var mmaPack: DFlash2MMAPack? = nil
+    public var draftMinConfidence: Float = 0.0
+    private var isTracingPerWidthPlan = false
 
     public init(_ config: DFlash2Config) {
         self.config = config
@@ -323,11 +325,13 @@ public final class DFlash2DraftModel: Module {
         path: [String] = [],
         modulePath: [String] = []
     ) throws -> Self {
+        mmaPack = nil
         invalidateCompiledTraces()
         return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
     }
 
     public override func updateModule(key: String, _ value: Any) throws {
+        mmaPack = nil
         invalidateCompiledTraces()
         try super.updateModule(key: key, value)
     }
@@ -345,6 +349,7 @@ public final class DFlash2DraftModel: Module {
             return (effGroup, resolvedBits, .affine)
         })
         if quantizedCount > 0 {
+            mmaPack = nil
             invalidateCompiledTraces()
         }
         return quantizedCount
@@ -358,8 +363,20 @@ public final class DFlash2DraftModel: Module {
         draftCount: Int? = nil
     ) -> MLXArray {
         let count = max(1, draftCount ?? max(1, config.blockSize - 1))
-        let maskCount = max(count, max(1, config.blockSize - 1))
         let anchor = anchorTokens.ndim == 1 ? anchorTokens.reshaped(-1, 1) : anchorTokens
+        if !training, !isTracingPerWidthPlan, queryOffset == 0,
+           anchor.dim(0) == 1, auxHidden.ndim == 3, auxHidden.dim(0) == 1,
+           mmaPack == nil
+        {
+            let planKey = DFlash2PlanKey(nNew: auxHidden.dim(1), ndraft: count, causalWithinBlock: config.causalWithinBlock)
+            if planCache.hasPlan(for: planKey) {
+                isTracingPerWidthPlan = true
+                defer { isTracingPerWidthPlan = false }
+                let compiled = planCache.plan(for: planKey, weights: []) { $0 }
+                if let hidden = compiled([anchor, auxHidden]).first { return hidden }
+            }
+        }
+        let maskCount = max(count, max(1, config.blockSize - 1))
         let masks = MLXArray.full([anchor.dim(0), maskCount], values: MLXArray(Int32(config.maskTokenId)))
         let blockInput = concatenated([anchor.asType(.int32), masks], axis: 1)
 
@@ -386,7 +403,9 @@ public final class DFlash2DraftModel: Module {
             queryOffset: queryOffset,
             draftCount: draftCount
         )
-        return selectProposal(anchor: anchor, draftHidden: draftHidden, targetIO: targetIO)
+        let proposal = selectProposal(anchor: anchor, draftHidden: draftHidden, targetIO: targetIO)
+        guard draftMinConfidence > 0 else { return proposal }
+        return MTPDraftConfidencePolicy(minConfidence: draftMinConfidence).trimProposal(proposal)
     }
 }
 

@@ -170,7 +170,7 @@ final class BatchCore {
         let logits = forwardStep(feed.reshaped(rows.count, 1), probe: stepProbe)[0..., -1, 0...]
         let next = rows.allSatisfy(\.isPlainGreedy)
             ? argMax(logits, axis: -1)
-            : concatenated(rows.indices.map { rows[$0].sample(logits[$0 ..< $0 + 1]) })
+            : concatenated(rows.indices.map { rows[$0].sample(logits[$0 ..< $0 + 1]).asType(.int32) })
         asyncEval([next] + typedLayers.flatMap { $0.innerState() })
         let tokens = prefetchedTokens ?? feed.asArray(Int.self)
         pending = next
@@ -217,7 +217,7 @@ final class BatchCore {
         }
         for (index, layer) in typedLayers.enumerated() { layer.join(arrivals.map { $0.layers[index] }) }
         for row in arrivals { row.layers = [] }
-        pending = concatenated((pending.map { [$0] } ?? []) + arrivals.map(\.first))
+        pending = concatenated((pending.map { [$0.asType(.int32)] } ?? []) + arrivals.map { $0.first.asType(.int32) })
         rows += arrivals
     }
 
@@ -396,7 +396,7 @@ extension DecodingSettings {
     ) {
         self.init(
             processor: processor,
-            sampler: parameters.sampler(),
+            sampler: PartitionedTopKSampler.resolveSampler(processor: processor, parameters: parameters),
             prefill: parameters.prefill,
             maxTokens: parameters.maxTokens)
         self.kvBits = parameters.kvBits

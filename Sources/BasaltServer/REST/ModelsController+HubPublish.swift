@@ -14,29 +14,6 @@ extension ModelsHubController {
     }
 
     @Sendable
-    func searchHubModels(request: Request, context: BasicRequestContext) async throws -> Response {
-        let query = request.uri.queryParameters.get("q").map { String($0) } ?? ""
-        let rawLimit = request.uri.queryParameters.get("limit").flatMap { Int($0) } ?? 12
-        let limit = min(max(rawLimit, 1), 50)
-        do {
-            let items = try await operations.search(query, limit)
-            let rows: [[String: Any]] = items.map { item in
-                [
-                    "id": item.id,
-                    "downloads": item.downloads ?? 0,
-                    "likes": item.likes ?? 0,
-                    "quantization": item.quantization,
-                    "parameter_size": item.parameterSize,
-                ]
-            }
-            return Self.json(["object": "list", "data": rows])
-        } catch {
-            let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            return ProviderErrorResponse.response(status: .badGateway, message: msg, shape: .openAI)
-        }
-    }
-
-    @Sendable
     func publishModel(request: Request, context: BasicRequestContext) async throws -> Response {
         let buffer = try await request.body.collect(upTo: Self.bodyLimit)
         let data = Data(buffer.readableBytesView)
@@ -156,5 +133,77 @@ extension ModelsHubController {
             }
         }
         return nil
+    }
+}
+
+extension ModelsHubController {
+    @Sendable
+    func searchHubModels(request: Request, context: BasicRequestContext) async throws -> Response {
+        let filter: ModelFilterQuery
+        do throws(ModelFilterValidationError) {
+            filter = try ModelRESTFilterParser.parse(
+                queryString: request.uri.query,
+                defaultLimit: 12,
+                maxLimit: 50
+            )
+        } catch {
+            return ProviderErrorResponse.response(
+                status: .badRequest,
+                message: error.localizedDescription,
+                shape: .openAI
+            )
+        }
+        let ramBudget: Int64?
+        if filter.fitsRAM {
+            let resources = await SystemProfiler().detectResources()
+            ramBudget = MemoryEvaluator.memoryBudget(resources).rawValue
+        } else {
+            ramBudget = nil
+        }
+        do {
+            let items = try await fetchFilteredHubItems(filter: filter, ramBudget: ramBudget)
+            let rows = items.map(Self.hubModelRow)
+            return Self.json(["object": "list", "data": rows])
+        } catch {
+            let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            return ProviderErrorResponse.response(status: .badGateway, message: msg, shape: .openAI)
+        }
+    }
+
+    private func fetchFilteredHubItems(filter: ModelFilterQuery, ramBudget: Int64?) async throws -> [HFModelInfo] {
+        if let filteredSearch = operations.filteredSearch {
+            return try await filteredSearch(filter, ramBudget)
+        }
+        let effectiveLimit = filter.limit ?? 12
+        let fetchLimit = filter.needsClientSideFiltering
+            ? min(max(effectiveLimit * 4, 50), 200)
+            : effectiveLimit
+        let raw = try await operations.search(filter.searchForPushdown ?? "", fetchLimit)
+        return ModelFilterMatcher.filterAndSort(
+            raw,
+            by: filter,
+            ramBudgetBytes: ramBudget,
+            facets: \.facets
+        )
+    }
+
+    private static func hubModelRow(_ item: HFModelInfo) -> [String: Any] {
+        let facets = item.facets
+        var row: [String: Any] = [
+            "id": item.id,
+            "downloads": item.downloads ?? 0,
+            "likes": item.likes ?? 0,
+            "quantization": item.quantization,
+            "parameter_size": item.parameterSize,
+        ]
+        if !facets.author.isEmpty { row["author"] = facets.author }
+        if let bits = facets.bitWidth { row["bits"] = bits }
+        if let params = facets.parameterBillions { row["parameter_billions"] = params }
+        if let active = facets.activeParameterBillions { row["active_parameter_billions"] = active }
+        if let size = facets.sizeBytes { row["size_bytes"] = size }
+        if let modified = facets.modifiedAt { row["modified_at"] = ModelsController.iso8601String(modified) }
+        if let created = facets.createdAt { row["created_at"] = ModelsController.iso8601String(created) }
+        if !facets.tags.isEmpty { row["tags"] = facets.tags }
+        return row
     }
 }

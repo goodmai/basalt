@@ -196,41 +196,22 @@ extension DFlash2PackLoader {
         try validatePackSelectorMetadata(index: index, config: config, url: url)
         try validatePackTensorsAndFC(index: index, config: config, targetHiddenSize: targetHiddenSize, dataCount: data.count, url: url)
         let draft = DFlash2DraftModel(config)
-        var weights: [String: MLXArray] = [:]
-        weights.reserveCapacity(index.tensors.count * 3)
-        var predQ4: MLXArray?
-        var succQ4: MLXArray?
-
-        for entry in index.tensors {
-            let (start, startOverflow) = index.dataBaseOffset.addingReportingOverflow(entry.offset)
-            let (end, endOverflow) = start.addingReportingOverflow(entry.bytes)
-            guard !startOverflow, !endOverflow, start >= index.dataBaseOffset, entry.bytes >= 0, end <= data.count else {
-                throw .weightsCorrupted(path: url.path, reason: "Out-of-bounds tensor \(entry.name)")
-            }
-            let slice = data[start ..< end]
-            if entry.name == "candidate_selector.predecessor_codebook", entry.dtype == "q4_0" {
-                predQ4 = rawQ4Array(slice: slice, rows: entry.rows, cols: entry.cols)
-                continue
-            }
-            if entry.name == "candidate_selector.successor_codebook", entry.dtype == "q4_0" {
-                succQ4 = rawQ4Array(slice: slice, rows: entry.rows, cols: entry.cols)
-                continue
-            }
-            try insertTensor(slice: slice, entry: entry, weightDType: weightDType, into: &weights)
-        }
-
-        FlintModel.quantizeModulesMatchingPackedWeights(in: draft, weights: weights)
+        let decoded = try decodePackTensors(index: index, data: data, weightDType: weightDType, url: url)
+        FlintModel.quantizeModulesMatchingPackedWeights(in: draft, weights: decoded.weights)
         do {
-            try draft.update(parameters: ModuleParameters.unflattened(weights), verify: [.noUnusedKeys])
+            try draft.update(parameters: ModuleParameters.unflattened(decoded.weights), verify: [.noUnusedKeys])
         } catch {
             throw .weightsCorrupted(path: url.path, reason: "DF2P weight apply failed: \(error.localizedDescription)")
         }
-        if let predQ4, let succQ4, let selector = draft.candidateSelector {
+        if let predQ4 = decoded.predQ4, let succQ4 = decoded.succQ4, let selector = draft.candidateSelector {
             selector.setQ4Codebooks(predecessorQ4: predQ4, successorQ4: succQ4)
         }
         eval(draft)
-        let q4Codebooks = [predQ4, succQ4].compactMap { $0 }
+        let q4Codebooks = [decoded.predQ4, decoded.succQ4].compactMap { $0 }
         if !q4Codebooks.isEmpty { eval(q4Codebooks) }
+        if !decoded.mmaMatrices.isEmpty {
+            draft.installMMAPack(DFlash2MMAPack(layerMatrices: decoded.mmaMatrices))
+        }
         Stream.defaultStream.synchronize()
         return draft
     }
@@ -239,7 +220,8 @@ extension DFlash2PackLoader {
         packURL: URL,
         target: any LanguageModel,
         draftVocabURL: URL? = nil,
-        useSmallM: Bool = false
+        useSmallM: Bool = false,
+        draftMinConfidence: Float = 0.0
     ) throws(BasaltError) -> (drafter: any MTPDrafterModel, source: URL) {
         guard let targetHidden = inferredHiddenSize(for: target) else {
             throw .modelConfigurationInvalid(
@@ -248,19 +230,14 @@ extension DFlash2PackLoader {
             )
         }
         let draft = try loadDraftModel(from: packURL, targetHiddenSize: targetHidden)
+        draft.draftMinConfidence = draftMinConfidence
         let shortlist = loadShortlist(packURL: packURL, draftVocabURL: draftVocabURL, target: target)
-        let adapter = DFlashSidecarAdapter(
-            draftModel: draft,
-            targetHiddenSize: targetHidden,
-            shortlist: shortlist
-        )
+        let adapter = DFlashSidecarAdapter(draftModel: draft, targetHiddenSize: targetHidden, shortlist: shortlist)
         DFlashSidecarAdapter.attachTargetConfiguration(draft.config, to: target)
         if useSmallM && BasaltEnvironment.processValues["BASALT_DISABLE_SMALLM_KERNEL"] != "1" {
             SmallMQuantizedLinear.install(in: target)
             SmallMQuantizedLinear.install(in: draft)
-            if let shortlistHead = shortlist?.draftHead {
-                SmallMQuantizedLinear.install(in: shortlistHead)
-            }
+            if let shortlistHead = shortlist?.draftHead { SmallMQuantizedLinear.install(in: shortlistHead) }
         }
         return (GreedyDraftingMTPDrafter(adapter), packURL)
     }
@@ -278,6 +255,33 @@ extension DFlash2PackLoader {
 }
 
 extension DFlash2PackLoader {
+    private static func decodePackTensors(
+        index: DF2PIndex, data: Data, weightDType: DType, url: URL
+    ) throws(BasaltError) -> (weights: [String: MLXArray], predQ4: MLXArray?, succQ4: MLXArray?, mmaMatrices: [String: DFlash2FragmentMatrix]) {
+        var weights: [String: MLXArray] = [:]
+        weights.reserveCapacity(index.tensors.count * 3)
+        var predQ4: MLXArray?
+        var succQ4: MLXArray?
+        var mmaMatrices: [String: DFlash2FragmentMatrix] = [:]
+        for entry in index.tensors {
+            let (start, sOv) = index.dataBaseOffset.addingReportingOverflow(entry.offset)
+            let (end, eOv) = start.addingReportingOverflow(entry.bytes)
+            guard !sOv, !eOv, start >= index.dataBaseOffset, entry.bytes >= 0, end <= data.count else {
+                throw .weightsCorrupted(path: url.path, reason: "Out-of-bounds tensor \(entry.name)")
+            }
+            let slice = data[start ..< end]
+            if entry.dtype == "q4_0", entry.name == "candidate_selector.predecessor_codebook" {
+                predQ4 = rawQ4Array(slice: slice, rows: entry.rows, cols: entry.cols); continue
+            }
+            if entry.dtype == "q4_0", entry.name == "candidate_selector.successor_codebook" {
+                succQ4 = rawQ4Array(slice: slice, rows: entry.rows, cols: entry.cols); continue
+            }
+            try insertTensor(slice: slice, entry: entry, weightDType: weightDType, into: &weights)
+            try DFlash2MMALinear.repackEntryIfEligible(slice: slice, entry: entry, into: &mmaMatrices)
+        }
+        return (weights, predQ4, succQ4, mmaMatrices)
+    }
+
     private static func rawQ4Array(slice: Data, rows: Int, cols: Int) -> MLXArray {
         let blockBytes = (cols / 32) * 18
         return MLXArray(Array(slice), [rows, blockBytes])
@@ -420,6 +424,7 @@ extension DFlash2PackLoader {
                     packURL, rootDir: packURL, target: target, draftVocabURL: vocabURL,
                     quantizeUnquantized: true, useSmallM: spec.smallMKernel
                 ) {
+                    DFlashAuxTargetModel.extractAdapter(from: loaded.drafter)?.draftModel.draftMinConfidence = spec.mtpDraftMinP
                     logger.info("DFlash directory drafter loaded from \(loaded.source.path)")
                     return .loaded(loaded.drafter)
                 }
@@ -430,7 +435,8 @@ extension DFlash2PackLoader {
                 packURL: packURL,
                 target: target,
                 draftVocabURL: vocabURL,
-                useSmallM: spec.smallMKernel
+                useSmallM: spec.smallMKernel,
+                draftMinConfidence: spec.mtpDraftMinP
             )
             logger.info("DFlash2 DF2P pack loaded from \(loaded.source.path)")
             return .loaded(loaded.drafter)

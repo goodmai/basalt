@@ -21,6 +21,23 @@ public struct MetalKeepAliveTelemetry: Sendable, Equatable {
     public let pausedByPressureCount: UInt64
     public let trackedBufferCount: Int
     public let kernelReady: Bool
+    public let residentTouchCount: UInt64
+
+    public init(
+        isRunning: Bool,
+        pulseCount: UInt64,
+        pausedByPressureCount: UInt64,
+        trackedBufferCount: Int,
+        kernelReady: Bool,
+        residentTouchCount: UInt64 = 0
+    ) {
+        self.isRunning = isRunning
+        self.pulseCount = pulseCount
+        self.pausedByPressureCount = pausedByPressureCount
+        self.trackedBufferCount = trackedBufferCount
+        self.kernelReady = kernelReady
+        self.residentTouchCount = residentTouchCount
+    }
 }
 
 public actor MetalResidencyKeepAlive {
@@ -42,10 +59,15 @@ public actor MetalResidencyKeepAlive {
     private var pipeline: MTLComputePipelineState?
     private var scratchBuffer: MTLBuffer?
     private var trackedBuffers: [ObjectIdentifier: MTLBuffer] = [:]
+    private var residentTouch: (count: Int, handler: @Sendable () async -> Int)?
     private var lastActivity: ContinuousClock.Instant
     private var loopTask: Task<Void, Never>?
     private var pulseCount: UInt64 = 0
     private var pausedByPressureCount: UInt64 = 0
+    private var residentTouchCount: UInt64 = 0
+    private var generation: UInt64 = 0
+    private var loopGeneration: UInt64 = 0
+    private var isStopped: Bool = false
 
     public init(
         config: MetalKeepAliveConfig = MetalKeepAliveConfig(),
@@ -88,26 +110,47 @@ public actor MetalResidencyKeepAlive {
         trackedBuffers.removeAll()
     }
 
+    public func attachResidentTouch(
+        trackedCount: Int,
+        touch: @escaping @Sendable () async -> Int
+    ) {
+        generation &+= 1
+        residentTouch = trackedCount > 0 ? (trackedCount, touch) : nil
+    }
+
+    public func clearResidentTouch() {
+        generation &+= 1
+        residentTouch = nil
+    }
+
     public func recordActivity() {
         lastActivity = now()
     }
 
     public func start() {
         guard loopTask == nil, config.pulseInterval > .zero, config.windowDuration > .zero else { return }
+        isStopped = false
         lastActivity = now()
+        loopGeneration &+= 1
+        let expectedLoop = loopGeneration
         loopTask = Task { [weak self] in
-            await self?.runLoop()
+            await self?.runLoop(expectedGeneration: expectedLoop)
         }
     }
 
     public func stop() async {
+        isStopped = true
+        generation &+= 1
+        loopGeneration &+= 1
+        residentTouch = nil
         let task = loopTask
         loopTask = nil
         task?.cancel()
         await task?.value
     }
 
-    public func stepOnce() -> Bool {
+    public func stepOnce() async -> Bool {
+        guard !isStopped else { return false }
         let idle = lastActivity.duration(to: now())
         guard idle >= config.pulseInterval, idle <= config.windowDuration else {
             return false
@@ -117,7 +160,26 @@ public actor MetalResidencyKeepAlive {
             pausedByPressureCount &+= 1
             return false
         }
-        fireKeepAlivePulse()
+        let hasDirectWork = !trackedBuffers.isEmpty
+        guard hasDirectWork || residentTouch != nil else {
+            return false
+        }
+        if let touch = residentTouch {
+            let expectedGeneration = generation
+            let touched = await touch.handler()
+            guard generation == expectedGeneration, !Task.isCancelled else {
+                return false
+            }
+            if touched > 0 {
+                residentTouchCount &+= 1
+                fireKeepAlivePulse(extraTrackedCount: touched)
+                return true
+            }
+            if !hasDirectWork {
+                return false
+            }
+        }
+        fireKeepAlivePulse(extraTrackedCount: 0)
         return true
     }
 
@@ -126,13 +188,18 @@ public actor MetalResidencyKeepAlive {
             isRunning: loopTask != nil,
             pulseCount: pulseCount,
             pausedByPressureCount: pausedByPressureCount,
-            trackedBufferCount: trackedBuffers.count,
-            kernelReady: pipeline != nil && scratchBuffer != nil
+            trackedBufferCount: trackedBuffers.count + (residentTouch?.count ?? 0),
+            kernelReady: pipeline != nil && scratchBuffer != nil,
+            residentTouchCount: residentTouchCount
         )
     }
 
-    private func runLoop() async {
-        defer { loopTask = nil }
+    private func runLoop(expectedGeneration: UInt64) async {
+        defer {
+            if loopGeneration == expectedGeneration {
+                loopTask = nil
+            }
+        }
         while !Task.isCancelled {
             do {
                 try await sleep(config.pulseInterval)
@@ -140,13 +207,14 @@ public actor MetalResidencyKeepAlive {
                 break
             }
             if Task.isCancelled { break }
-            _ = stepOnce()
+            _ = await stepOnce()
         }
     }
 
-    private func fireKeepAlivePulse() {
+    private func fireKeepAlivePulse(extraTrackedCount: Int) {
         pulseCount &+= 1
-        customPulseHook?(trackedBuffers.count)
+        customPulseHook?(trackedBuffers.count + extraTrackedCount)
+        guard !trackedBuffers.isEmpty || extraTrackedCount == 0 else { return }
         guard let queue, let pipeline, let scratchBuffer else { return }
         guard let cb = queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else { return }
         enc.setComputePipelineState(pipeline)

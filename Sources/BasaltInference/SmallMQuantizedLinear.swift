@@ -5,7 +5,7 @@ import BasaltCore
 
 enum SmallMQuantizedMatmul {
     static let environmentKey = "BASALT_SMALLM_KERNEL"
-    static let rows = 5 ... 16
+    static let rows = 2 ... 16
     static let groupSizes: Set<Int> = [32, 64, 128]
     static let chunk = 64
     static let splitK = 4
@@ -253,7 +253,7 @@ final class SmallMQuantizedLinear: QuantizedLinear {
         let diffusionAuto = model is any DiffusionLanguageModel
             && ProcessInfo.processInfo.environment["BASALT_DISABLE_SMALLM_KERNEL"] != "1"
         guard enabled || SmallMQuantizedMatmul.enabled || diffusionAuto else { return }
-        logger.info("Experimental small-M kernel (#208): \(install(in: model)) 4-bit affine linear layers run 5-16 rows through it, the rest stay on stock quantizedMatmul")
+        logger.info("Experimental small-M kernel (#208): \(install(in: model)) 4-bit affine linear layers run 2-16 rows through it, the rest stay on stock quantizedMatmul")
     }
 
     @discardableResult
