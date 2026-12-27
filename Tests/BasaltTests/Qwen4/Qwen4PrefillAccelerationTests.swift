@@ -73,10 +73,12 @@ struct Qwen4PrefillSlotAndSpanTests {
         defer { ExpertStreamingParityTests.removeGenerated(dir) }
 
         let cold = try #require(await ExpertStreamingLoader.loadContainer(
-            from: dir, streaming: ExpertStreaming(cacheBytes: ByteCount(1 << 28)), kvBytes: .zero, tokenizerLoader: ByteTokenizerLoader()
+            from: dir, streaming: ExpertStreaming(cacheBytes: ByteCount(1 << 28)), kvBytes: .zero,
+            host: ExpertStreamingParityTests.slotHost, tokenizerLoader: ByteTokenizerLoader()
         ))
         let warmed = try #require(await ExpertStreamingLoader.loadContainer(
-            from: dir, streaming: ExpertStreaming(cacheBytes: ByteCount(1 << 28)), kvBytes: .zero, tokenizerLoader: ByteTokenizerLoader()
+            from: dir, streaming: ExpertStreaming(cacheBytes: ByteCount(1 << 28)), kvBytes: .zero,
+            host: ExpertStreamingParityTests.slotHost, tokenizerLoader: ByteTokenizerLoader()
         ))
 
         let promptIDs: [Int32] = [3, 9, 14, 21, 5, 11]
