@@ -113,8 +113,8 @@ extension ServeCommand {
         }
     }
 
-    func resolveModelPath(useQuantSubfolder: Bool = true) async throws -> String {
-        let path = try await requestedModelPath(useQuantSubfolder: useQuantSubfolder)
+    func resolveModelPath(cachedSelection: String? = nil) async throws -> String {
+        let path = try await requestedModelPath(cachedSelection: cachedSelection)
         if requireVerified { try await refuseUnverified(verificationTarget(path)) }
         return path
     }
@@ -129,14 +129,18 @@ extension ServeCommand {
         }
     }
 
-    private func requestedModelPath(useQuantSubfolder: Bool) async throws -> String {
+    private func requestedModelPath(cachedSelection: String?) async throws -> String {
         if let explicit = modelPath { return explicit }
-        let subfolder = useQuantSubfolder ? quant : nil
+        if let cachedSelection {
+            let path = try ModelFilterPicker.cachedPath(for: cachedSelection)
+            if let pack = try await importedModelOpt(cachedSelection) { return pack.path }
+            return path
+        }
         guard let spec = model ?? target else {
             log("No model specified — using default: \(dim(Self.defaultModel))")
-            return try await resolvedPath(Self.defaultModel, quant: subfolder)
+            return try await resolvedPath(Self.defaultModel, quant: quant)
         }
-        return try await resolvedPath(spec, quant: subfolder)
+        return try await resolvedPath(spec, quant: quant)
     }
 
     func resolvedPath(_ modelId: String, quant: String?) async throws -> String {
@@ -196,60 +200,5 @@ extension ServeCommand {
 
     func log(_ msg: String) {
         fputs("[serve] \(msg)\n", stderr)
-    }
-}
-
-extension ServeCommand {
-    func selectFilteredLocalModelIfNeeded(
-        cacheRoot: URL = ModelCache.root,
-        ramBudgetBytes: Int64? = nil
-    ) async throws -> String? {
-        guard model == nil, target == nil, modelPath == nil, modelFilter.hasSelectionTrigger else {
-            return nil
-        }
-        let budget: Int64?
-        if let ramBudgetBytes {
-            budget = ramBudgetBytes
-        } else {
-            budget = await ModelFilterPicker.currentRAMBudgetBytes(whenNeeded: modelFilter.fitsRAM)
-        }
-        return try Self.selectLocalModel(
-            filter: modelFilter,
-            in: cacheRoot,
-            ramBudgetBytes: budget,
-            choose: { models in
-                ModelFilterPicker.printLocalPickerTable(models, useStderr: true)
-                return ModelFilterPicker.promptNumberedChoice(count: models.count, useStderr: true)
-            },
-            log: { self.log($0) }
-        )
-    }
-
-    static func selectLocalModel(
-        filter: ModelFilterOptions,
-        in cacheRoot: URL = ModelCache.root,
-        ramBudgetBytes: Int64? = nil,
-        choose: ([LocalCachedModel]) -> Int?,
-        log: (String) -> Void = { fputs("[serve] \($0)\n", stderr) }
-    ) throws -> String {
-        let query = try filter.toQuery()
-        let matches = ModelCache.localModels(in: cacheRoot, filter: query, ramBudgetBytes: ramBudgetBytes)
-        switch ModelFilterPicker.planSelection(ids: matches.map(\.id), filter: filter, autoSelectSingle: true) {
-        case .empty(let hint):
-            log("\(red("[error]")) No cached local models match the requested filters.")
-            log("Download a matching model first:\n  \(hint)")
-            throw ExitCode.failure
-        case .selected(let selected):
-            log("Selected cached model: \(bold(selected))")
-            return selected
-        case .needsInteractive:
-            guard let index = choose(matches), matches.indices.contains(index) else {
-                log("\(red("[error]")) No model selected. Pass --first to auto-select the top match, or --model <repo-id>.")
-                throw ExitCode.failure
-            }
-            let picked = matches[index].id
-            log("Selected cached model: \(bold(picked))")
-            return picked
-        }
     }
 }

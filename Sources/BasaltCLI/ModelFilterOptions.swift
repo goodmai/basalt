@@ -162,7 +162,10 @@ enum ModelFilterPicker {
         return MemoryEvaluator.memoryBudget(resources).rawValue
     }
 
-    static func promptNumberedChoice(count: Int, useStderr: Bool = false) -> Int? {
+    static func promptNumberedChoice(
+        count: Int, useStderr: Bool = false, read: () -> String? = { readLine() }
+    ) -> Int? {
+        guard count > 0 else { return nil }
         let prompt = "Select [\(green("1"))–\(green("\(count)"))] or \(red("q")) to quit: "
         if useStderr {
             fputs(prompt, stderr)
@@ -171,7 +174,7 @@ enum ModelFilterPicker {
             print(prompt, terminator: "")
             fflush(stdout)
         }
-        guard let input = readLine()?.trimmingCharacters(in: .whitespaces),
+        guard let input = read()?.trimmingCharacters(in: .whitespaces),
               input.lowercased() != "q",
               let idx = Int(input),
               (1...count).contains(idx) else {
@@ -203,6 +206,71 @@ enum ModelFilterPicker {
             fflush(stderr)
         } else {
             print(text, terminator: "")
+        }
+    }
+}
+
+extension ModelFilterOptions {
+    func explicitID(_ id: String?) -> String? {
+        pick ? nil : id
+    }
+
+    func cachedSelection(
+        model: String?,
+        path: String?,
+        in cacheRoot: URL = ModelCache.root,
+        read: () -> String? = { readLine() },
+        log: (String) -> Void
+    ) async throws -> String? {
+        guard path == nil, explicitID(model) == nil, hasSelectionTrigger else { return nil }
+        let budget = await ModelFilterPicker.currentRAMBudgetBytes(whenNeeded: fitsRAM)
+        return try ModelFilterPicker.selectLocalModel(
+            filter: self,
+            in: cacheRoot,
+            ramBudgetBytes: budget,
+            choose: { models in
+                ModelFilterPicker.printLocalPickerTable(models)
+                return ModelFilterPicker.promptNumberedChoice(count: models.count, useStderr: true, read: read)
+            },
+            log: log
+        )
+    }
+}
+
+extension ModelFilterPicker {
+    static func cachedPath(for id: String, in cacheRoot: URL = ModelCache.root) throws -> String {
+        guard !id.hasPrefix("."), !id.hasPrefix("/"),
+              let snapshot = ModelCache.resolve(repoId: id, root: cacheRoot) else {
+            throw ValidationError("No usable local snapshot for \(id). Run 'basalt models download \(id)' first.")
+        }
+        return snapshot.path
+    }
+
+    static func selectLocalModel(
+        filter: ModelFilterOptions,
+        in cacheRoot: URL = ModelCache.root,
+        ramBudgetBytes: Int64? = nil,
+        choose: ([LocalCachedModel]) -> Int?,
+        log: (String) -> Void
+    ) throws -> String {
+        let query = try filter.toQuery()
+        let matches = ModelCache.localModels(in: cacheRoot, filter: query, ramBudgetBytes: ramBudgetBytes)
+        switch ModelFilterPicker.planSelection(ids: matches.map(\.id), filter: filter, autoSelectSingle: true) {
+        case .empty(let hint):
+            log("\(red("[error]")) No cached local models match the requested filters.")
+            log("Download a matching model first:\n  \(hint)")
+            throw ExitCode.failure
+        case .selected(let selected):
+            log("Selected cached model: \(bold(selected))")
+            return selected
+        case .needsInteractive:
+            guard let index = choose(matches), matches.indices.contains(index) else {
+                log("\(red("[error]")) No model selected. Pass --first to auto-select the top match, or --model <repo-id>.")
+                throw ExitCode.failure
+            }
+            let picked = matches[index].id
+            log("Selected cached model: \(bold(picked))")
+            return picked
         }
     }
 }

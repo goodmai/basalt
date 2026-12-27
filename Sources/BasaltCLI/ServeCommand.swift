@@ -200,15 +200,13 @@ struct ServeCommand: AsyncParsableCommand {
         if wiredLimit { MLXInferenceEngine.renewsResidency() }
         experimental.applyKernelEnvironment()
         await applyPipelinePreset()
-        let selectedFilteredModel = try await selectFilteredLocalModelIfNeeded()
-        if let selectedFilteredModel {
-            model = selectedFilteredModel
-        }
+        let selected = try await modelFilter.cachedSelection(model: model ?? target, path: modelPath, log: log)
+        if let selected { model = selected }
         if dryRun { return await assessMemory() }
 
         let network = try resolveAccess()
 
-        let resolvedPath = try await resolveModelPath(useQuantSubfolder: selectedFilteredModel == nil)
+        let resolvedPath = try await resolveModelPath(cachedSelection: selected)
 
         var config = try ServerConfig(
             modelPath: resolvedPath,

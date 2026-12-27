@@ -16,6 +16,8 @@ struct ChatCommand: AsyncParsableCommand {
     @Option(name: .customLong("model-path"), help: "Explicit local path to model (overrides --model)")
     var modelPath: String?
 
+    @OptionGroup var modelFilter: ModelFilterOptions
+
     @Option(name: .customLong("max-tokens"), help: "Default maximum tokens to generate (default 65536)")
     var maxTokens: Int = 65536
 
@@ -193,25 +195,19 @@ struct ChatCommand: AsyncParsableCommand {
         await orchestrator.shutdown()
     }
 
-    private func resolveModelPath() async throws -> String {
-        if let explicit = modelPath {
-            return explicit
+    func resolveModelPath(
+        in cacheRoot: URL = ModelCache.root, read: () -> String? = { readLine() }
+    ) async throws -> String {
+        if let explicit = modelPath { return explicit }
+        if let selected = try await modelFilter.cachedSelection(
+            model: model, path: modelPath, in: cacheRoot, read: read, log: log
+        ) {
+            return try ModelFilterPicker.cachedPath(for: selected, in: cacheRoot)
         }
-
-        if let modelId = model {
-            return try await resolveAndDownloadIfNeeded(modelId: modelId)
-        }
-
-        do {
-            let selectedModelId = try await interactiveModelPicker()
-            return try await resolveAndDownloadIfNeeded(modelId: selectedModelId)
-        } catch {
-            log("Interactive picker failed: \(error.localizedDescription)")
-            log("Falling back to default: AutisticAF/Huihui-Qwen3.8-27B-abliterated-mlx-4Bit")
-            return try await resolveAndDownloadIfNeeded(modelId: "AutisticAF/Huihui-Qwen3.8-27B-abliterated-mlx-4Bit")
-        }
+        let id = try model ?? interactiveModelPicker(read: read)
+        return try await resolveAndDownloadIfNeeded(modelId: id)
     }
-    
+
     static func resolvedLocalPath(for modelId: String) -> String? {
         let expanded = (modelId as NSString).expandingTildeInPath
         return FileManager.default.fileExists(atPath: expanded) ? expanded : nil
@@ -263,9 +259,9 @@ extension ChatCommand {
         GenerationRequest(prompt: "", maxTokens: maxTokens).reservingThinking().maxTokens ?? maxTokens
     }
 
-    func interactiveModelPicker() async throws -> String {
+    func interactiveModelPicker(read: () -> String?) throws -> String {
         let models = [
-            ("★ Huihui Qwen3.8 27B 4bit", "15.2 GB RAM, 12 TPS — default", "AutisticAF/Huihui-Qwen3.8-27B-abliterated-mlx-4Bit"),
+            ("★ Huihui Qwen3.8 27B 4bit", "15.2 GB RAM, 12 TPS", "AutisticAF/Huihui-Qwen3.8-27B-abliterated-mlx-4Bit"),
             ("Qwen3.5 4B", "2.3 GB RAM, 92 TPS", "mlx-community/Qwen3.5-4B-4bit"),
             ("Qwen3.5 9B OptiQ", "5.8 GB RAM, 37 TPS", "mlx-community/Qwen3.5-9B-OptiQ-4bit"),
             ("Qwen Coder 7B", "4.1 GB RAM, 60 TPS", "mlx-community/Qwen2.5-Coder-7B-Instruct-4bit"),
@@ -284,14 +280,10 @@ extension ChatCommand {
             print("  \(i+1). [\(cached)] \(bold(name)) — \(dim(specs))")
         }
 
-        print("\nEnter number (1-\(models.count)): ", terminator: "")
-        fflush(stdout)
-
-        guard let input = readLine(), let idx = Int(input), (1...models.count).contains(idx) else {
-            throw ValidationError("Invalid selection. Please run again and select a valid number.")
+        guard let idx = ModelFilterPicker.promptNumberedChoice(count: models.count, read: read) else {
+            throw ValidationError("No model selected.")
         }
-
-        let selectedModel = models[idx - 1]
+        let selectedModel = models[idx]
         print("\nSelected: \(green(selectedModel.0))\n")
         return selectedModel.2
     }

@@ -104,12 +104,20 @@ struct DownloadSubcommand: AsyncParsableCommand {
 
     @OptionGroup var filter: ModelFilterOptions
 
+    @Flag(name: .long, help: "Download the first match without a prompt (same as --first)")
+    var yes = false
+
+    mutating func validate() throws {
+        if yes { filter.first = true }
+        try filter.validate()
+    }
+
     mutating func run() async throws {
         let mirrorConfig = try HubMirrorConfig.resolved(hfOverride: hubMirror)
         let hub = HuggingFaceHub(endpoint: mirrorConfig.effectiveHFEndpoint, requireVerified: requireVerified)
 
         let repoId: String
-        if let explicit = modelId {
+        if let explicit = filter.explicitID(modelId) {
             repoId = explicit
         } else {
             guard let selected = try await interactivePicker(hub: hub) else {

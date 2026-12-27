@@ -259,7 +259,7 @@ struct ModelFilterCLITests {
         }
     }
 
-    @Test("ServeCommand.selectLocalModel handles auto-select single, --first, interactive picker and empty hint")
+    @Test("ModelFilterPicker.selectLocalModel handles auto-select single, --first, interactive picker and empty hint")
     func serveLocalModelSelectionPaths() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("basalt-serve-select-\(UUID().uuidString)")
@@ -274,7 +274,7 @@ struct ModelFilterCLITests {
 
         let singleFilter = try ModelFilterOptions.parse(["--bits", "3"])
         var chooserCalled = false
-        let singleSelected = try ServeCommand.selectLocalModel(
+        let singleSelected = try ModelFilterPicker.selectLocalModel(
             filter: singleFilter,
             in: root,
             choose: { _ in chooserCalled = true; return 0 },
@@ -284,7 +284,7 @@ struct ModelFilterCLITests {
         #expect(!chooserCalled)
 
         let forcedPickFilter = try ModelFilterOptions.parse(["--bits", "3", "--pick"])
-        let pickedSingle = try ServeCommand.selectLocalModel(
+        let pickedSingle = try ModelFilterPicker.selectLocalModel(
             filter: forcedPickFilter,
             in: root,
             choose: { _ in chooserCalled = true; return 0 },
@@ -294,7 +294,7 @@ struct ModelFilterCLITests {
         #expect(chooserCalled)
 
         let firstFilter = try ModelFilterOptions.parse(["--bits", "3..4", "--sort", "bits", "--asc", "--first"])
-        let firstSelected = try ServeCommand.selectLocalModel(
+        let firstSelected = try ModelFilterPicker.selectLocalModel(
             filter: firstFilter,
             in: root,
             choose: { _ in Issue.record("chooser must not run with --first"); return nil },
@@ -303,7 +303,7 @@ struct ModelFilterCLITests {
         #expect(firstSelected == "goodmai/Qwen3-14B-Custom")
 
         let multiFilter = try ModelFilterOptions.parse(["--bits", "3..4", "--sort", "bits", "--asc"])
-        let secondPicked = try ServeCommand.selectLocalModel(
+        let secondPicked = try ModelFilterPicker.selectLocalModel(
             filter: multiFilter,
             in: root,
             choose: { models in models.count == 2 ? 1 : nil },
@@ -314,7 +314,7 @@ struct ModelFilterCLITests {
         let emptyFilter = try ModelFilterOptions.parse(["--quant", "fp8", "--author", "Qwen"])
         var loggedLines: [String] = []
         #expect(throws: ExitCode.self) {
-            _ = try ServeCommand.selectLocalModel(
+            _ = try ModelFilterPicker.selectLocalModel(
                 filter: emptyFilter,
                 in: root,
                 choose: { _ in nil },
