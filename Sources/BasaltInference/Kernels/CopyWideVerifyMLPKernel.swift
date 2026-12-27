@@ -1,5 +1,6 @@
 import BasaltCore
 import Foundation
+import Metal
 import MLX
 import MLXNN
 
@@ -50,6 +51,12 @@ public struct CopyWideGeometryConfig: Sendable, Equatable {
     public static let requiredDownWidthDivisor = columnTileWidth * requiredColumnParts
     public static let defaultGateUpGeometry = CopyWideLaunchGeometry(rowBlocks: 2, simdGroups: 16, columnParts: 1)
     public static let defaultDownGeometry = CopyWideLaunchGeometry(rowBlocks: 2, simdGroups: 32, columnParts: 8)
+
+    static let deviceDownGeometry = downLaunchGeometry(apple9OrNewer: MTLCreateSystemDefaultDevice()?.supportsFamily(.apple9) ?? false)
+
+    static func downLaunchGeometry(apple9OrNewer: Bool) -> CopyWideLaunchGeometry {
+        apple9OrNewer ? defaultDownGeometry : CopyWideLaunchGeometry(rowBlocks: 2, simdGroups: 16, columnParts: requiredColumnParts)
+    }
 
     public let hiddenSize: Int
     public let intermediateSize: Int
@@ -172,7 +179,7 @@ public enum CopyWideVerifyMLPKernel {
         let batchCount = x.size / (seqT * config.hiddenSize)
         guard batchCount > 0 else { return MLXArray.zeros(Array(x.shape.dropLast()) + [config.outputSize], dtype: x.dtype) }
         let act = runGateUpStage(x.reshaped(batchCount, seqT, config.hiddenSize), gateProj: gateProj, upProj: upProj, config: config)
-        return runDownStage(act, downProj: downProj, geometry: config.downGeometry)
+        return runDownStage(act, downProj: downProj, geometry: CopyWideGeometryConfig.deviceDownGeometry)
             .reshaped(Array(x.shape.dropLast()) + [config.outputSize])
     }
 
@@ -187,28 +194,6 @@ public enum CopyWideVerifyMLPKernel {
         }
         let config = try CopyWideGeometryConfig(gateProj: gateProj, upProj: upProj, downProj: downProj, activation: activation)
         return forward(x, gateProj: gateProj, upProj: upProj, downProj: downProj, config: config, useMetal: useMetal)
-    }
-
-    public static func downSplitK(
-        _ x: MLXArray, downProj: Linear,
-        geometry: CopyWideLaunchGeometry = CopyWideGeometryConfig.defaultDownGeometry,
-        useMetal: Bool = true
-    ) throws(CopyWideGeometryError) -> MLXArray {
-        let (outDim, inDim) = downProj.shape
-        try CopyWideGeometryConfig.validate(
-            downInputWidth: inDim, downColumnParts: geometry.columnParts,
-            verifyBatch: CopyWideGeometryConfig.verifyBatchSize,
-            gateUpGeometry: CopyWideGeometryConfig.defaultGateUpGeometry, downGeometry: geometry
-        )
-        let seqT = x.ndim >= 2 ? x.dim(-2) : 0
-        guard useMetal, Device.defaultDevice() == .gpu, shouldUseVerifyKernel(sequenceLength: seqT), x.ndim >= 2, x.dim(-1) == inDim else {
-            NativeKernelStatus.recordFallback(.verifyGemm, reason: fallbackReason(seqT: seqT, verifyBatch: CopyWideGeometryConfig.verifyBatchSize))
-            return executeLinearOnSafeDevice(downProj, input: x)
-        }
-        let batchCount = x.size / (seqT * inDim)
-        guard batchCount > 0 else { return MLXArray.zeros(Array(x.shape.dropLast()) + [outDim], dtype: x.dtype) }
-        return runDownStage(x.reshaped(batchCount, seqT, inDim), downProj: downProj, geometry: geometry)
-            .reshaped(Array(x.shape.dropLast()) + [outDim])
     }
 
     public static func referenceForward(
@@ -343,6 +328,37 @@ extension CopyWideVerifyMLPKernel {
         }
         NativeKernelStatus.recordFallback(.verifyGemm, reason: "ineligible_down_projection")
         return executeLinearOnSafeDevice(downProj, input: x)
+    }
+}
+
+extension CopyWideVerifyMLPKernel {
+    public static func downSplitK(
+        _ x: MLXArray, downProj: Linear,
+        geometry: CopyWideLaunchGeometry = CopyWideGeometryConfig.defaultDownGeometry,
+        useMetal: Bool = true
+    ) throws(CopyWideGeometryError) -> MLXArray {
+        try downSplitK(x, downProj: downProj, geometry: geometry, useMetal: useMetal, allowWideGroup: true)
+    }
+
+    static func downSplitK(
+        _ x: MLXArray, downProj: Linear, geometry: CopyWideLaunchGeometry, useMetal: Bool, allowWideGroup: Bool
+    ) throws(CopyWideGeometryError) -> MLXArray {
+        let (outDim, inDim) = downProj.shape
+        try CopyWideGeometryConfig.validate(
+            downInputWidth: inDim, downColumnParts: geometry.columnParts,
+            verifyBatch: CopyWideGeometryConfig.verifyBatchSize,
+            gateUpGeometry: CopyWideGeometryConfig.defaultGateUpGeometry, downGeometry: geometry
+        )
+        let seqT = x.ndim >= 2 ? x.dim(-2) : 0
+        guard useMetal, Device.defaultDevice() == .gpu, shouldUseVerifyKernel(sequenceLength: seqT), x.ndim >= 2, x.dim(-1) == inDim else {
+            NativeKernelStatus.recordFallback(.verifyGemm, reason: fallbackReason(seqT: seqT, verifyBatch: CopyWideGeometryConfig.verifyBatchSize))
+            return executeLinearOnSafeDevice(downProj, input: x)
+        }
+        let batchCount = x.size / (seqT * inDim)
+        guard batchCount > 0 else { return MLXArray.zeros(Array(x.shape.dropLast()) + [outDim], dtype: x.dtype) }
+        let launch = allowWideGroup ? CopyWideGeometryConfig.deviceDownGeometry : CopyWideGeometryConfig.downLaunchGeometry(apple9OrNewer: false)
+        return runDownStage(x.reshaped(batchCount, seqT, inDim), downProj: downProj, geometry: launch)
+            .reshaped(Array(x.shape.dropLast()) + [outDim])
     }
 }
 
