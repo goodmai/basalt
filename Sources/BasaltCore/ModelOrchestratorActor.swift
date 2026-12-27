@@ -221,21 +221,7 @@ extension ModelOrchestratorActor {
     }
 
     public func cachedModels() -> [CachedModelInfo] {
-        let root = ModelCache.root
-        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: root.path) else {
-            return []
-        }
-        return entries
-            .filter { $0.hasPrefix("models--") }
-            .sorted()
-            .compactMap { dir -> CachedModelInfo? in
-                let repoId = ModelCache.canonicalRepoId(from: dir)
-                return CachedModelInfo(
-                    id: repoId,
-                    sizeBytes: Self.resolvedDirectorySize(at: root.appendingPathComponent(dir)),
-                    isLoaded: repoId == currentModelId
-                )
-            }
+        ModelCache.cachedModels(in: ModelCache.root, loadedId: currentModelId)
     }
 }
 

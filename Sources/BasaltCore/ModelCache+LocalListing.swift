@@ -130,41 +130,59 @@ extension ModelCache {
         filter: ModelFilterQuery,
         ramBudgetBytes: Int64? = nil
     ) -> [LocalCachedModel] {
-        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: root.path) else {
-            return []
-        }
-        let scanned: [(model: LocalCachedModel, facets: ModelDescriptorFacets)] = entries
-            .filter { $0.hasPrefix("models--") }
-            .map { dir in
-                let repoId = canonicalRepoId(from: dir)
-                let modelURL = root.appendingPathComponent(dir)
-                let stats = directoryStats(at: modelURL)
-                let sizeHuman = ByteCountFormatter.string(fromByteCount: stats.sizeBytes, countStyle: .file)
-                let localCfg = localConfig(forModelRoot: modelURL, repoId: repoId, root: root)
-                let facets = ModelFacetExtractor.extract(
-                    id: repoId,
-                    config: localCfg,
-                    metadata: ModelFacetMetadata(sizeBytes: stats.sizeBytes, modifiedAt: stats.modifiedAt)
-                )
-                let model = LocalCachedModel(
-                    id: repoId,
-                    sizeBytes: stats.sizeBytes,
-                    sizeHuman: sizeHuman,
-                    modifiedAt: stats.modifiedAt,
-                    path: modelURL.path,
-                    facets: facets
-                )
-                return (model, facets)
-            }
-            .sorted { $0.model.id < $1.model.id }
-        return ModelFilterMatcher.filterAndSort(
-            scanned,
+        ModelFilterMatcher.filterAndSort(
+            localInventory(in: root),
             by: filter,
             ramBudgetBytes: ramBudgetBytes,
             facets: \.facets
-        ).map(\.model)
+        ).map { item in
+            let bytes = item.facets.sizeBytes ?? 0
+            return LocalCachedModel(
+                id: item.facets.id,
+                sizeBytes: bytes,
+                sizeHuman: ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file),
+                modifiedAt: item.facets.modifiedAt,
+                path: item.path,
+                facets: item.facets
+            )
+        }
     }
 
+    package static func cachedModels(in root: URL, loadedId: String) -> [CachedModelInfo] {
+        localInventory(in: root).map { item in
+            CachedModelInfo(
+                id: item.facets.id,
+                sizeBytes: item.facets.sizeBytes ?? 0,
+                isLoaded: item.facets.id == loadedId,
+                facets: item.facets
+            )
+        }
+    }
+
+    private static func localInventory(in root: URL) -> [(path: String, facets: ModelDescriptorFacets)] {
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: root.path) else {
+            return []
+        }
+        let scanned: [(path: String, facets: ModelDescriptorFacets)] = entries.compactMap { dir in
+            guard dir.hasPrefix("models--") else { return nil }
+            let repoId = canonicalRepoId(from: dir)
+            let modelURL = root.appendingPathComponent(dir)
+            guard !repoId.isEmpty, HubPathContainment.isContainedDirectory(modelURL, under: root),
+                  let repoPath = HubPathContainment.canonicalPath(modelURL.path) else { return nil }
+            let stats = directoryStats(at: modelURL, repoPrefix: repoPath + "/")
+            let config = localConfig(forModelRoot: modelURL, repoId: repoId, root: root)
+            let facets = ModelFacetExtractor.extract(
+                id: repoId,
+                config: config,
+                metadata: ModelFacetMetadata(sizeBytes: stats.sizeBytes, modifiedAt: stats.modifiedAt)
+            )
+            return (modelURL.path, facets)
+        }
+        return scanned.sorted { $0.facets.id < $1.facets.id }
+    }
+}
+
+extension ModelCache {
     public static func localConfig(
         forModelRoot modelURL: URL,
         repoId _: String,
@@ -213,7 +231,7 @@ extension ModelCache {
         return nil
     }
 
-    private static func directoryStats(at url: URL) -> (sizeBytes: Int64, modifiedAt: Date?) {
+    private static func directoryStats(at url: URL, repoPrefix: String? = nil) -> (sizeBytes: Int64, modifiedAt: Date?) {
         var latestDate = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
         guard let enumerator = FileManager.default.enumerator(
             at: url,
@@ -225,18 +243,23 @@ extension ModelCache {
         var visitedTargets = Set<String>()
         var totalBytes: Int64 = 0
         for case let entry as URL in enumerator {
-            let target = entry.resolvingSymlinksInPath().standardizedFileURL
+            guard let path = HubPathContainment.canonicalPath(entry.path) else { continue }
+            if let repoPrefix, !path.hasPrefix(repoPrefix),
+               !HubPathContainment.isUnderHubBlobs(canonicalPath: path, directory: entry.deletingLastPathComponent()) {
+                continue
+            }
+            let target = URL(fileURLWithPath: path)
             guard let values = try? target.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]) else {
                 continue
             }
             if let modified = values.contentModificationDate, latestDate.map({ modified > $0 }) ?? true {
                 latestDate = modified
             }
-            guard values.isRegularFile == true, visitedTargets.insert(target.path).inserted else {
+            guard values.isRegularFile == true, visitedTargets.insert(path).inserted else {
                 continue
             }
-            if let size = values.fileSize {
-                totalBytes += Int64(size)
+            if let size = values.fileSize, size > 0 {
+                totalBytes += min(Int64(size), Int64.max - totalBytes)
             }
         }
         return (totalBytes, latestDate)

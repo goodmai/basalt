@@ -397,44 +397,24 @@ extension ModelsController {
     }
 
     func loadCachedModelRows(loadedId: String) async -> CachedInventory {
-        let allRows: [CachedRow]
-        if cacheRoot != ModelCache.root {
-            allRows = ModelCache.localModels(in: cacheRoot).map { local in
-                CachedRow(
-                    id: local.id,
-                    sizeBytes: local.sizeBytes,
-                    sizeFormatted: formatRAMBytes(local.sizeBytes),
-                    isLoaded: local.id == loadedId,
-                    facets: local.facets
-                )
-            }
+        let cached: [CachedModelInfo]
+        if cacheRoot == ModelCache.root {
+            cached = await orchestrator.cachedModels()
         } else {
-            let cached = await orchestrator.cachedModels()
-            allRows = cached.map { info in
-                CachedRow(
-                    id: info.id,
-                    sizeBytes: info.sizeBytes,
-                    sizeFormatted: info.sizeFormatted,
-                    isLoaded: info.isLoaded,
-                    facets: localFacetsForCachedRepo(id: info.id, sizeBytes: info.sizeBytes)
-                )
-            }
+            cached = ModelCache.cachedModels(in: cacheRoot, loadedId: loadedId)
+        }
+        let allRows = cached.map { info in
+            CachedRow(
+                id: info.id,
+                sizeBytes: info.sizeBytes,
+                sizeFormatted: info.sizeFormatted,
+                isLoaded: info.isLoaded,
+                facets: info.facets
+            )
         }
         let embeddingIDs = Set(embeddingModels.map(\.id))
         let byID = Dictionary(allRows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return CachedInventory(rows: allRows.filter { !embeddingIDs.contains($0.id) }, byID: byID)
-    }
-
-    private func localFacetsForCachedRepo(id: String, sizeBytes: Int64?) -> ModelDescriptorFacets {
-        let sanitized = id.replacingOccurrences(of: "/", with: "--")
-        let modelURL = cacheRoot.appendingPathComponent("models--\(sanitized)")
-        let cfg = ModelCache.localConfig(forModelRoot: modelURL, repoId: id, root: cacheRoot)
-        let modified = (try? modelURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
-        return ModelFacetExtractor.extract(
-            id: id,
-            config: cfg,
-            metadata: ModelFacetMetadata(sizeBytes: sizeBytes, modifiedAt: modified)
-        )
     }
 
     private enum ModelListCandidate {
@@ -465,7 +445,7 @@ extension ModelsController {
             rows.sort { a, b in a.isLoaded != b.isLoaded ? a.isLoaded : a.id < b.id }
         }
         let embCandidates: [ModelListCandidate] = embeddingModels.map { emb in
-            let facets = inventory.byID[emb.id]?.facets ?? localFacetsForCachedRepo(id: emb.id, sizeBytes: nil)
+            let facets = inventory.byID[emb.id]?.facets ?? ModelFacetExtractor.extract(id: emb.id)
             return .embedding(emb, facets: facets)
         }
         if !isFiltered {
