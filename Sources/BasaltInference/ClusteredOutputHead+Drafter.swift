@@ -399,6 +399,15 @@ final class ClusteredHeadSharedKVDrafter: Module, MTPDrafterModel {
 }
 
 extension ClusteredOutputHead {
+    static func swapsOwnDraft(_ current: Module?, with replacement: Any) -> Bool {
+        guard let current, let next = replacement as? Module else { return false }
+        func original(_ module: Module) -> Module? {
+            if let linear = module as? ClusteredDraftHeadLinear { return linear.original }
+            return (module as? ClusteredDraftEmbedding)?.original
+        }
+        return original(current) === next || original(next) === current
+    }
+
     static func unwrappedDrafter(of drafter: any MTPDrafterModel) -> any MTPDrafterModel {
         var current = drafter
         while true {

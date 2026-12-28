@@ -340,6 +340,7 @@
 "Upload MLX checkpoint via Basalt" = "Upload MLX checkpoint via Basalt";
 "Publish Model" = "Publish Model";
 "Dismiss" = "Dismiss";
+"Search Hugging Face or paste org/repo" = "Search Hugging Face or paste org/repo";
 "Search Hugging Face or paste org/repo (e.g. mlx-community/Qwen3-4B-4bit)" = "Search Hugging Face or paste org/repo (e.g. mlx-community/Qwen3-4B-4bit)";
 
 "Voice Options" = "Voice Options";

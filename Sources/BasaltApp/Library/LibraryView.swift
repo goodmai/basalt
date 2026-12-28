@@ -129,12 +129,13 @@ public struct LibraryView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "arrow.down.circle")
                         .foregroundStyle(.secondary)
-                    TextField("Search Hugging Face or paste org/repo (e.g. mlx-community/Qwen3-4B-4bit)", text: Binding(
+                    TextField("Search Hugging Face or paste org/repo", text: Binding(
                         get: { store.state.searchQuery },
                         set: { store.send(.searchQueryChanged($0)) }
                     ))
                         .textFieldStyle(.plain)
                         .onSubmit(download)
+                        .help("Search Hugging Face or paste org/repo (e.g. mlx-community/Qwen3-4B-4bit)")
                     LibraryFilterButton(store: store, scope: .hub)
                     Button("Download", action: download)
                         .controlSize(.small)

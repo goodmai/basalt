@@ -123,6 +123,40 @@ struct ClusteredHeadAndPSRFixTests {
         #expect(iterator.proposedCount > 0)
     }
 
+    @Test("Only a clustered wrapper around the live projection preserves Qwen4 traces on throw", arguments: [false, true])
+    func draftRestoresTraceOnThrow(tied: Bool) throws {
+        enum Stop: Error { case expected }
+        let target = try #require(try TinyModel.make(.qwen4Moe) as? Qwen4ExpModel)
+        let owner: Module = tied ? target.model : target
+        let resolved = try #require(ResolvedOutputHead.resolve(in: owner, isTargetHead: true))
+        let weight = try #require(resolved.weight)
+        let head = try ClusteredOutputHead.build(weight, config: ClusteredHeadConfig(clusters: 16, probes: 2, seed: 3))
+        let draft = resolved.makeDraftModule(head)
+        let trace = target.model.layers[0].compiledDecode
+        let original = resolved.originalModule
+        let warm = try #require(trace.gdnCompiled { { $0 } })
+        #expect(warm([]).isEmpty)
+        #expect(throws: Stop.self) {
+            try resolved.withDraftModule(draft) {
+                #expect(resolved.liveModule() === draft)
+                #expect(trace.gdnCompiled { nil } != nil)
+                throw Stop.expected
+            }
+        }
+        #expect(resolved.liveModule() === original)
+        #expect(trace.gdnCompiled { nil } != nil)
+
+        let other: Module
+        if let embedding = original as? Embedding {
+            other = ClusteredDraftEmbedding(wrapping: Embedding(weight: embedding.weight), clusteredHead: head)
+        } else {
+            other = ClusteredDraftHeadLinear(head, original: Linear(weight: weight.weight, bias: nil))
+        }
+        owner.update(modules: ModuleChildren.unflattened([(resolved.path, other)]))
+        #expect(resolved.liveModule() === other)
+        #expect(trace.gdnCompiled { nil } == nil)
+    }
+
     @Test("ExpertStore PSR steering enables nextLayerPrefetch and 4-stream (1, 4, D) HC inputs fire lookahead on Qwen4 while staying gated on non-HC models")
     func psrEnablesPrefetchAndHandlesFourStreamHyperInput() throws {
         let dir = FileManager.default.temporaryDirectory.appending(component: "psr-hc-lookahead-\(UUID().uuidString)")
