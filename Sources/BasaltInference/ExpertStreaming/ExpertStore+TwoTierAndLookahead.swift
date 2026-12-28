@@ -404,9 +404,10 @@ extension ExpertStore {
         var (prefetchers, sizes) = ([Int: ContiguousExpertPrefetcher](), [Int32: UInt64]())
         for (idx, handle) in files.enumerated() {
             let info = Self.resolvedFileInfo(forDescriptor: handle.fileDescriptor)
-            let url = info?.url ?? (fileURLs.flatMap { idx < $0.count ? $0[idx].resolvingSymlinksInPath() : nil })
             if let size = info?.size { sizes[handle.fileDescriptor] = size }
-            if let url, let p = try? ContiguousExpertPrefetcher(fileURL: url, config: config, ranges: rangesByFile[idx] ?? [:], options: options, beforeReadHook: beforeReadHook) { prefetchers[idx] = p }
+            guard let shardRanges = rangesByFile[idx], !shardRanges.isEmpty else { continue }
+            let url = info?.url ?? (fileURLs.flatMap { idx < $0.count ? $0[idx].resolvingSymlinksInPath() : nil })
+            if let url, let p = try? ContiguousExpertPrefetcher(fileURL: url, config: config, ranges: shardRanges, options: options, beforeReadHook: beforeReadHook) { prefetchers[idx] = p }
         }
         return (prefetchers, sizes, prefetchers.keys.min())
     }
@@ -423,11 +424,18 @@ extension ExpertStore {
     private func collectShardRanges() -> [Int: [ExpertKey: ExpertPrefetchByteRange]] {
         var byFile: [Int: [ExpertKey: ExpertPrefetchByteRange]] = [:]
         for (g, state) in groups.enumerated() {
-            let w = layouts[state.entry].weight
-            for e in 0 ..< layouts[state.entry].numExperts where w.expertBytes > 0 {
-                let loc = w.location(expert: e)
-                if loc.file >= 0, loc.file < files.count, loc.offset >= 0,
-                   let r = ExpertPrefetchByteRange.aligned(key: ExpertKey(layer: g, expert: e), offset: UInt64(loc.offset), length: UInt64(w.expertBytes)) { byFile[loc.file, default: [:]][r.key] = r }
+            for e in 0 ..< layouts[state.entry].numExperts {
+                var spans: [Int: (lo: UInt64, hi: UInt64)] = [:]
+                for modIdx in state.modules {
+                    let w = layouts[modIdx].weight; guard w.expertBytes > 0 else { continue }
+                    let loc = w.location(expert: e); guard loc.file >= 0, loc.file < files.count, loc.offset >= 0 else { continue }
+                    let lo = UInt64(loc.offset)
+                    let hi = lo.addingReportingOverflow(UInt64(w.expertBytes)).overflow ? UInt64.max : lo + UInt64(w.expertBytes)
+                    spans[loc.file] = spans[loc.file].map { (min($0.lo, lo), max($0.hi, hi)) } ?? (lo, hi)
+                }
+                for (fileIdx, s) in spans where s.hi > s.lo {
+                    if let r = ExpertPrefetchByteRange.aligned(key: ExpertKey(layer: g, expert: e), offset: s.lo, length: s.hi - s.lo) { byFile[fileIdx, default: [:]][r.key] = r }
+                }
             }
         }
         return byFile
@@ -528,23 +536,26 @@ extension ExpertStore {
         return allSpans
     }
     private func buildPackRequests(targetGroup: Int, diskByModule: [(module: Int, loads: [ExpertSlotTable.Load])]) -> [ExpertReader.Request]? {
-        guard let pack = packSource, let targets = pack.targetsByGroup[targetGroup] else { return nil }
+        guard let pack = packSource, let targets = pack.targetsByGroup[targetGroup], !targets.isEmpty else { return nil }
         var slotMap: [Int: [Int: Int]] = [:]
-        for item in diskByModule {
-            for load in item.loads {
-                slotMap[item.module, default: [:]][load.expert] = load.slot
-                if let scales = modules[item.module].expertGlobalScales, load.slot < modules[item.module].slotGlobalScales.count { modules[item.module].slotGlobalScales[load.slot] = scales[load.expert] }
-            }
-        }
+        for item in diskByModule { for load in item.loads { slotMap[item.module, default: [:]][load.expert] = load.slot } }
+        let neededModules = Set(diskByModule.map(\.module))
+        guard neededModules.isSubset(of: Set(targets.map(\.module))) else { return nil }
         var out: [ExpertReader.Request] = []
         for expert in Set(diskByModule.flatMap { $0.loads.map(\.expert) }).sorted() {
-            guard let range = pack.payloadRange(layer: targetGroup, expert: expert) else { continue }
-            for target in targets {
-                guard let slot = slotMap[target.module]?[expert], slot >= 0, target.bufferIndex < modules[target.module].buffers.count else { continue }
+            guard let range = pack.payloadRange(layer: targetGroup, expert: expert) else { return nil }
+            for target in targets where neededModules.contains(target.module) {
+                guard let slot = slotMap[target.module]?[expert], slot >= 0, target.bufferIndex < modules[target.module].buffers.count else { return nil }
                 out.append(ExpertReader.Request(descriptor: pack.handle.fileDescriptor, offset: range.lowerBound + Int64(target.field.byteOffset), destination: modules[target.module].buffers[target.bufferIndex].destination(slot: slot), count: target.field.byteCount))
             }
         }
-        return out.isEmpty ? nil : out
+        guard !out.isEmpty else { return nil }
+        for item in diskByModule {
+            for load in item.loads {
+                if let scales = modules[item.module].expertGlobalScales, load.slot < modules[item.module].slotGlobalScales.count { modules[item.module].slotGlobalScales[load.slot] = scales[load.expert] }
+            }
+        }
+        return out
     }
     private func buildCoalescedBatches(requests: [ExpertReader.Request], descriptor: Int32, fileSize: UInt64, live: LiveContiguousPrefetchState) -> (batches: [ExpertReader.SpanBatch], spans: [ExpertContiguousSpan]) {
         let entries = requests.enumerated().compactMap { idx, req -> ExpertPrefetchPlanEntry? in

@@ -58,16 +58,16 @@ private extension LastKVModel {
     func resolveDeepQuantSpec(parameters: GenerateParameters?) throws(BasaltError) -> LastKVDeepQuantSpec? {
         guard let parameters else { return nil }
         if let typed = parameters.kvCache {
-            return try resolveTypedDeepQuantSpec(typed)
+            return try resolveTypedDeepQuantSpec(typed, quantizedKVStart: parameters.quantizedKVStart)
         }
         return resolveLegacyDeepQuantSpec(parameters)
     }
 
-    func resolveTypedDeepQuantSpec(_ typed: KVCacheConfiguration) throws(BasaltError) -> LastKVDeepQuantSpec? {
+    func resolveTypedDeepQuantSpec(_ typed: KVCacheConfiguration, quantizedKVStart: Int) throws(BasaltError) -> LastKVDeepQuantSpec? {
         if typed.strategy == .fullPrecision {
             return nil
         }
-        if let matched = Self.matchedTypedAffineSpec(typed.strategy),
+        if let matched = Self.matchedTypedAffineSpec(typed.strategy, quantizedKVStart: quantizedKVStart),
            config.headDim.isMultiple(of: matched.groupSize) {
             return matched
         }
@@ -100,15 +100,18 @@ private extension LastKVModel {
         return (bits, parameters.kvGroupSize)
     }
 
-    static func matchedTypedAffineSpec(_ strategy: KVCacheConfiguration.Strategy) -> LastKVDeepQuantSpec? {
+    static func matchedTypedAffineSpec(_ strategy: KVCacheConfiguration.Strategy, quantizedKVStart: Int) -> LastKVDeepQuantSpec? {
+        let starts = Set([0, max(0, quantizedKVStart), KVCacheGeometry.defaultQuantizedKVStart]).sorted()
         for bits in [4, 8] {
             for groupSize in [32, 64, 128] {
-                guard let affine = try? AffineKVCacheConfiguration(
-                    bits: bits, groupSize: groupSize, compressionStart: 0
-                ), strategy == .affine(affine) else {
-                    continue
+                for start in starts {
+                    guard let affine = try? AffineKVCacheConfiguration(
+                        bits: bits, groupSize: groupSize, compressionStart: start
+                    ), strategy == .affine(affine) else {
+                        continue
+                    }
+                    return try? LastKVDeepQuantSpec(bits: bits, groupSize: groupSize)
                 }
-                return try? LastKVDeepQuantSpec(bits: bits, groupSize: groupSize)
             }
         }
         return nil

@@ -143,9 +143,10 @@ public final class PHOTONModel: Module, LLMModel, KVCacheDimensionProvider {
     public func callAsFunction(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?) -> LMOutput {
         let mode = state?[Self.decodingModeStateKey] ?? configuration.decodingMode
         if let scbMode = state?[Self.scbKeyVisibilityModeStateKey],
+           let validatedMode = try? scbMode.validated(),
            let first = cache?.first as? PHOTONLevelCache
         {
-            first.scbPolicyState.visibilityMode = scbMode
+            first.scbPolicyState.visibilityMode = validatedMode
         }
         let logits = forward(input.tokens, cache: cache, mode: mode)
         return LMOutput(logits: logits, state: state)

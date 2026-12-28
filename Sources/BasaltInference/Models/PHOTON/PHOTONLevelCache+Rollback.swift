@@ -237,6 +237,7 @@ extension PHOTONLevelCache {
             }
         }
         if sparseCopyWidth != nil { trimSlotBuffer(at: ExtraSlot.count, to: target) }
+        scbPolicyState.clampForTrim(to: target)
         offset = target
         return true
     }

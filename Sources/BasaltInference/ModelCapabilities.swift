@@ -7,6 +7,7 @@ import MLXVLM
 public enum ModelFamilyAliases {
     public static let llmModelTypes: [String] = [
         LastKVModel.modelType,
+        NeutrinoModelDetectionCore.modelType,
         "lfm3", "lfm-3", "lfm3_moe", "lfm-3-moe",
         "deepseek", "deepseek_v2", "deepseek-v2", "deepseek_v3", "deepseek-v3", "deepseek_v32", "deepseek-v3.2", "deepseek_v4", "deepseek_v41", "hy_v3",
         "kimi_k2", "kimi-k2", "kimi_k3", "kimi-k3", "glm5", "glm_5", "glm-5", "hy4", "tencent_hy4", "tencent-hy4",

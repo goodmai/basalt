@@ -331,6 +331,12 @@ extension HereticParetoRunner {
             }
             let check = try verifyBaseline(of: context.module, against: context.baseline.snapshot)
             return failedTrialRecord(context: context, spec: spec, bundle: bundle, patches: patches, restored: check.allExact)
+        } catch let error as BasaltError {
+            if case .cancelled = error { throw .cancelled }
+            let check = try verifyBaseline(of: context.module, against: context.baseline.snapshot)
+            return failedTrialRecord(context: context, spec: spec, bundle: bundle, patches: patches, restored: check.allExact)
+        } catch is CancellationError {
+            throw .cancelled
         } catch {
             let check = try verifyBaseline(of: context.module, against: context.baseline.snapshot)
             return failedTrialRecord(context: context, spec: spec, bundle: bundle, patches: patches, restored: check.allExact)

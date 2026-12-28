@@ -158,7 +158,7 @@ struct ResidencyGuardedLoadResult: Sendable {
     let assistantPlan: MTPAssistantPlan
     let loaded: ModelContainer
     let computedActiveBytes: UInt64
-    let specialClosers: [Int]
+    let specialClosers: Set<String>
     let capabilities: ModelCapabilities?
     let drafts: Bool
 }
@@ -361,7 +361,10 @@ extension MLXInferenceEngine {
         if !safetensors.isEmpty {
             return sumResolvedFileSizes(safetensors, in: directory)
         }
-        let packed = names.filter { $0.hasSuffix(".tffp6") || $0.hasSuffix(".edge0") }
+        let packed = names.filter {
+            $0.hasSuffix(".tffp6") || $0.hasSuffix(".edge0")
+                || $0.hasSuffix(".weights") || $0.hasSuffix(".bslt") || $0.hasSuffix(".strata")
+        }
         if !packed.isEmpty {
             return sumResolvedFileSizes(packed, in: directory)
         }
@@ -396,6 +399,7 @@ extension MLXInferenceEngine {
     ) async -> ResidencyLoadGuard {
         let paused = residencyKeepAlive
         if let paused {
+            residencyKeepAlive = nil
             await withTaskCancellationShield { await paused.stop() }
         }
         let limit = wiredLimitBytes ?? Self.metalWorkingSetLimitBytes()
@@ -429,7 +433,8 @@ extension MLXInferenceEngine {
             )
             let decision = ResidencyRefreshLoadPolicy.evaluate(request)
             if succeeded, decision.shouldEnableRefresh, token.epoch == modelEpoch,
-               let paused = token.pausedKeepAlive, container != nil {
+               let paused = token.pausedKeepAlive, container != nil,
+               residencyKeepAlive == nil || residencyKeepAlive === paused {
                 await attachResidencyKeepAlive(using: paused)
             }
             return decision

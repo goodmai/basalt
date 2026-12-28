@@ -85,16 +85,14 @@ final class LastKVAttention: Module {
         let rawKeys = kProj(x).reshaped(batch, length, numKeyValueHeads, headDim).transposed(0, 2, 1, 3)
         let values = vProj(x).reshaped(batch, length, numKeyValueHeads, headDim).transposed(0, 2, 1, 3)
         let ropeOffset: RoPEOffset = .scalar(offset)
-        let queries = LastKVChunkBlendMetalKernel.fusedPostRoPEQKNorm(
-            x: applyRotaryPosition(rope, to: rawQueries, offset: ropeOffset),
-            weight: qNorm.weight,
-            eps: qNorm.eps
-        )
-        let keys = LastKVChunkBlendMetalKernel.fusedPostRoPEQKNorm(
-            x: applyRotaryPosition(rope, to: rawKeys, offset: ropeOffset),
-            weight: kNorm.weight,
-            eps: kNorm.eps
-        )
+        let rotatedQueries = applyRotaryPosition(rope, to: rawQueries, offset: ropeOffset)
+        let rotatedKeys = applyRotaryPosition(rope, to: rawKeys, offset: ropeOffset)
+        let queries = training
+            ? qNorm(rotatedQueries)
+            : LastKVChunkBlendMetalKernel.fusedPostRoPEQKNorm(x: rotatedQueries, weight: qNorm.weight, eps: qNorm.eps)
+        let keys = training
+            ? kNorm(rotatedKeys)
+            : LastKVChunkBlendMetalKernel.fusedPostRoPEQKNorm(x: rotatedKeys, weight: kNorm.weight, eps: kNorm.eps)
         let (fullKeys, fullValues) = try assembleKV(
             keys: keys,
             values: values,
@@ -129,6 +127,16 @@ final class LastKVAttention: Module {
         guard prevKeys.dim(2) == prevDeep.keys.dim(2),
               prevValues.dim(2) == prevDeep.values.dim(2) else {
             throw .modelInferenceError(details: "LastKV previous chunk length mismatch for layer \(layerIdx)")
+        }
+        if training {
+            return LastKVChunkBlendMetalKernel.referenceBlendPreviousChunkKV(
+                deepK: prevDeep.keys,
+                deepV: prevDeep.values,
+                prevK: prevKeys,
+                prevV: prevValues,
+                alpha: prevChunkAlphas,
+                deepVScale: deepVScale
+            )
         }
         return LastKVChunkBlendMetalKernel.blendPreviousChunkKV(
             deepK: prevDeep.keys,

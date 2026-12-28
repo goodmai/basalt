@@ -112,6 +112,7 @@ extension ConvertSubcommand {
     private var hasMatryoshkaRefinementConflict: Bool {
         [
             usesPVTune,
+            pvPreset != .balanced,
             pvTeacher != nil,
             pvCalibration != nil,
             experimentalQtip != nil,

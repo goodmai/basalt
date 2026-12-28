@@ -99,7 +99,7 @@ public final class Inkling2NeutrinoFV51Linear: Linear, Quantized {
     public override func callAsFunction(_ x: MLXArray) -> MLXArray {
         let lead = Array(x.shape.dropLast())
         guard x.size > 0 else { return MLXArray.zeros(lead + [spec.outFeatures], dtype: x.dtype) }
-        guard x.ndim >= 1, NeutrinoFV51MetalKernels.supportedFloatDTypes.contains(x.dtype),
+        guard !training, x.ndim >= 1, NeutrinoFV51MetalKernels.supportedFloatDTypes.contains(x.dtype),
               x.dim(-1) == spec.inFeatures else {
             return denseForward(x)
         }

@@ -161,6 +161,14 @@ package struct PHOTONSCBLag4Monitor: Sendable, Equatable {
         }
     }
 
+    package mutating func rewind(toTokenCount count: Int) {
+        let clamped = Swift.max(0, Swift.min(count, recordedTokens.count))
+        guard clamped < recordedTokens.count else { return }
+        let kept = Array(recordedTokens.prefix(clamped))
+        self = PHOTONSCBLag4Monitor(chunkStride: chunkStride)
+        for token in kept { record(token: token) }
+    }
+
     package func liveSnapshot() -> PHOTONSCBRuntimeTelemetry.LiveLag4 {
         PHOTONSCBRuntimeTelemetry.LiveLag4(
             tokenCount: tokenCount,
@@ -196,6 +204,19 @@ package struct PHOTONSCBCachePolicyState: Sendable, Equatable {
         let mass = lastAttentionMass?.generatedKeyMassRatio ?? 0.0
         guard lag4.isFinite, lagChunk.isFinite, mass.isFinite else { return .nan }
         return Swift.max(Swift.max(lag4, lagChunk), mass)
+    }
+
+    package mutating func clampForTrim(to targetOffset: Int) {
+        let clampedTarget = Swift.max(0, targetOffset)
+        if let promptLen = promptLength, promptLen > clampedTarget {
+            promptLength = clampedTarget
+        }
+        let generatedKept = Swift.max(0, clampedTarget - (promptLength ?? clampedTarget))
+        lag4Monitor?.rewind(toTokenCount: generatedKept)
+        if generatedKept == 0 {
+            lastAttentionMass = nil
+            didCountLoopForRequest = false
+        }
     }
 
     package var isValidForRestore: Bool {

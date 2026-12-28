@@ -53,7 +53,7 @@ public enum ModelCapabilitiesAuditCore {
         "retnet", "ttt", "titans", "titans_mac", "titans_mag", "titans_mal",
         "lact", "lact_swiglu", "mamba2", "mamba3", "mamba_3", "mamba-3",
         "qwen3_next", "gdn2", "gated_deltanet_2", "gated-deltanet-2",
-        "inkling2_loop", "inkling2", "iquestpltcoder",
+        "inkling2_loop", "inkling2", "neutrino2", "iquestpltcoder",
         "gigachat4", "gigachat-4", "gigachat_4",
         "gigachat3_5_omni", "gigachat3_5", "gigachat-3.5-omni",
         "deepseek_v4", "deepseek_v41", "deepseek-v4", "deepseek-v4.1", "mirage", "theta",

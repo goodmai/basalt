@@ -145,9 +145,9 @@ extension LastKVSequenceCache {
         return commitsBoundary
     }
 
-    package func olderDeepSlice() -> (keys: MLXArray, values: MLXArray)? {
+    package func olderDeepSlice() throws(BasaltError) -> (keys: MLXArray, values: MLXArray)? {
         if let bank = deepQuantizedBank {
-            return try? bank.olderDeepDequantized()
+            return try bank.olderDeepDequantized()
         }
         guard let deepK = deepKeys, let deepV = deepValues else { return nil }
         let deepLen = deepK.dim(2)
@@ -159,9 +159,9 @@ extension LastKVSequenceCache {
         )
     }
 
-    package func previousDeepSlice() -> (keys: MLXArray, values: MLXArray)? {
+    package func previousDeepSlice() throws(BasaltError) -> (keys: MLXArray, values: MLXArray)? {
         if let bank = deepQuantizedBank {
-            return try? bank.previousDeepDequantized()
+            return try bank.previousDeepDequantized()
         }
         guard let deepK = deepKeys, let deepV = deepValues else { return nil }
         let deepLen = deepK.dim(2)
@@ -178,7 +178,7 @@ extension LastKVSequenceCache {
 
     package func resolveDeepSlices() throws(BasaltError) -> LastKVDeepSlices {
         guard let bank = deepQuantizedBank else {
-            return LastKVDeepSlices(older: olderDeepSlice(), previous: previousDeepSlice())
+            return try LastKVDeepSlices(older: olderDeepSlice(), previous: previousDeepSlice())
         }
         let total = bank.tokenCount
         guard total >= chunkSize else { return .empty }
