@@ -37,7 +37,7 @@ package enum DiTBlockQuantizer {
         switch mode {
         case .learnedLevels:
             throw .invalidRequestStructure(details: "macaq-lv is not supported for DiT checkpoints yet")
-        case .vectorCodebook:
+        case .vectorCodebook, .vectorCodebookV2:
             throw .invalidRequestStructure(details: "macaq-vq is not supported for DiT checkpoints yet")
         case .affine, .mxfp4:
             break

@@ -121,6 +121,7 @@ package final class MuseGlimmerTextMLP: Module, UnaryLayer {
 
     package func callAsFunction(_ x: MLXArray) -> MLXArray {
         let hidden = projectGateUpSwiGLU(x)
+        if let macaq = MuseGlimmerMACaQSupport.projectSingle(hidden, using: downProj) { return macaq }
         if pulsarDecodeEnabled, !training, let fast = PulsarDecodeDispatch.projectIfEligible(hidden, layer: downProj) {
             return fast
         }
@@ -158,6 +159,7 @@ package struct MuseGlimmerLayerStepContext {
     package let positions: MLXArray
     package let probe: (any ForwardProbe)?
     package let useCompiled: Bool
+    package var standardCausalMask: Bool = false
 }
 
 package final class MuseGlimmerTextAttention: Module {
@@ -381,9 +383,8 @@ extension MuseGlimmerTextAttention {
 
     package func finishGatedOutput(_ attended: MLXArray, gate: MLXArray) -> MLXArray {
         let gated = MuseGlimmerMetalKernels.gatedOutput(attended, gate: gate)
-        if pulsarDecodeEnabled, !training, let fast = PulsarDecodeDispatch.projectIfEligible(gated, layer: outputProj) {
-            return fast
-        }
+        if let macaq = MuseGlimmerMACaQSupport.projectSingle(gated, using: outputProj) { return macaq }
+        if pulsarDecodeEnabled, !training, let fast = PulsarDecodeDispatch.projectIfEligible(gated, layer: outputProj) { return fast }
         return outputProj(gated)
     }
 
@@ -568,7 +569,9 @@ package final class MuseGlimmerTextDecoderLayer: Module {
             _ = prepareFusedPacks(installViews: false)
             MuseGlimmerKernelTelemetry.recordCompiledDecodeLayerHit()
             let pre = preAttnTrace(self, [x, context.positions])
-            let attended = selfAttention.attend(queries: pre[0], keys: pre[1], values: pre[2], mask: context.mask, cache: context.cache)
+            let attended = MuseGlimmerParityAttention.attendCompiledStep(
+                attention: selfAttention, queries: pre[0], keys: pre[1], values: pre[2], context: context
+            )
             return postAttnTrace(self, [x, attended, pre[3]])[0]
         }
         let attnOut = selfAttention(inputLayerNorm(x), mask: context.mask, cache: context.cache, positions: context.positions, probe: context.probe)

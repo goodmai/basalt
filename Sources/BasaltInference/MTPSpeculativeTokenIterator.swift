@@ -149,19 +149,22 @@ public struct ConfidenceMTPOptions {
     public var confidencePolicy: MTPDraftConfidencePolicy
     public var prefillChunkSize: Int?
     public var components: GenerationComponents
+    public var depthPolicy: DFlashBlockDepthPolicy?
 
     public init(
         drafterState: MTPDrafterState? = nil,
         blockSize: Int = 4,
         confidencePolicy: MTPDraftConfidencePolicy = MTPDraftConfidencePolicy(minConfidence: 0.0),
         prefillChunkSize: Int? = nil,
-        components: GenerationComponents = .init()
+        components: GenerationComponents = .init(),
+        depthPolicy: DFlashBlockDepthPolicy? = nil
     ) {
         self.drafterState = drafterState
         self.blockSize = blockSize
         self.confidencePolicy = confidencePolicy
         self.prefillChunkSize = prefillChunkSize
         self.components = components
+        self.depthPolicy = depthPolicy
     }
 }
 
@@ -211,8 +214,8 @@ public struct ConfidenceMTPSpeculativeIterator: TokenIteratorProtocol, MTPStatsC
     var pendingIndex: Int = 0
     var committedPendingTokenCount: Int = 0
     var lastRoundAccepted: Int?
-    var draftDepth: Int
-    var fullRounds: Int = 0
+    var depthPolicy: DFlashBlockDepthPolicy
+    var draftDepth: Int { depthPolicy.currentDepth }
     var passthrough: Bool = false
     var rounds: Int = 0
     var targetCalls: Int = 0
@@ -245,7 +248,8 @@ public struct ConfidenceMTPSpeculativeIterator: TokenIteratorProtocol, MTPStatsC
         self.processor = options.components.logitProcessor(parameters: parameters)
         self.maxTokens = parameters.maxTokens
         self.blockSize = resolvedBlock
-        self.draftDepth = resolvedBlock - 1
+        self.depthPolicy = options.depthPolicy?.clamped(toBlockSize: resolvedBlock)
+            ?? DFlashBlockDepthPolicy(blockSize: resolvedBlock)
         self.temperature = parameters.temperature
         self.y = input.text
 
@@ -567,13 +571,7 @@ extension ConfidenceMTPSpeculativeIterator {
         verifiedCount += numDraft + 1
         committedPendingTokenCount = accepted
         lastRoundAccepted = accepted
-        fullRounds = accepted == numDraft ? fullRounds + 1 : 0
-        if accepted < numDraft {
-            draftDepth = 1
-        } else if fullRounds >= 4 {
-            draftDepth = Swift.min(numDraft + 1, blockSize - 1)
-            fullRounds = 0
-        }
+        depthPolicy.recordRound(proposed: numDraft, accepted: accepted)
         y = .init(tokens: finalToken)
     }
 }

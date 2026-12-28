@@ -80,6 +80,7 @@ public struct ConversionDraft: Sendable, Equatable {
     public var useMXFP4InMACaQ: Bool = false
     public var hadamardBlock: Int = 64
     public var vqCodebookSize: Int = 65_536
+    public var vqLayout: MACaQVQLayout = .singleU16
     public var lirSubspaceDim: Int = 128
     public var moeBudgetBPW: Double = 2.8
     public var qtipRate: Double = 2.5
@@ -144,7 +145,9 @@ public struct ConversionDraft: Sendable, Equatable {
         case .macaqLearnedLevels:
             .macaqLearnedLevels(groupSize: groupSize)
         case .macaqVectorCodebook:
-            .macaqVectorCodebook(codebookSize: vqCodebookSize, groupSize: groupSize)
+            vqLayout == .singleU16
+                ? .macaqVectorCodebook(codebookSize: vqCodebookSize, groupSize: groupSize)
+                : .macaqVectorCodebookV2(layout: vqLayout, groupSize: groupSize)
         case .macaqMoE:
             .macaqMoEBudget(bpw: moeBudgetBPW)
         case .flatQuant:
@@ -237,7 +240,9 @@ public struct ConversionDraft: Sendable, Equatable {
         next.clearUnsupportedTextOnly()
         return next
     }
+}
 
+extension ConversionDraft {
     public func toRequest() -> ModelConversionRequest {
         let target = resolvedTarget
         let effectiveRecipe = family == .macaqMoE ? "moe-rw" : recipe
@@ -263,9 +268,7 @@ public struct ConversionDraft: Sendable, Equatable {
         req.containerFormat = [.hiFloat4, .tfq, .fp8E4M3, .fp8E5M2, .mxfp8, .mxfp6E3M2, .mxfp6E2M3, .ggufKQuant].contains(family) ? .safetensors : containerFormat
         return req
     }
-}
 
-extension ConversionDraft {
     public var canExportTextOnly: Bool {
         guard resolvedTarget.supportsGlimmerTextOnly else { return false }
         if let plan, plan.sourceId == sourceId, plan.target == resolvedTarget.specString,

@@ -160,6 +160,9 @@ package enum GGUFGlimmerFastKernels {
         if let fast = dispatch(x2d, packed: packed, type: type) {
             return fast.reshaped(outShape)
         }
+        if Device.defaultDevice() != .gpu, x.dtype == .bfloat16 || x.dtype == .float16 {
+            return GGUFKernels.matmul(x.asType(.float32), packed, type: type, columns: columns).asType(x.dtype)
+        }
         return GGUFKernels.matmul(x, packed, type: type, columns: columns)
     }
 }
@@ -344,7 +347,7 @@ extension GGUFGlimmerFastKernels {
         let small = n <= 256
         if m <= 4 || (m <= 8 && small) {
             let mr = m <= 2 ? 2 : (m <= 4 ? 4 : 8)
-            let nr = m == 2 && !small ? 4 : 2
+            let nr = m <= 4 && !small ? 4 : 2
             let groups = (n + 4 * nr - 1) / (4 * nr)
             record { state in
                 state.q4KVerifyHits += 1
@@ -365,7 +368,11 @@ extension GGUFGlimmerFastKernels {
         }
         return q4KMatrixKernel(
             [x, weights, meta],
-            template: [("T", x.dtype), ("MR", m <= 8 ? 8 : 16)],
+            template: [
+                ("T", x.dtype),
+                ("MR", m <= 8 ? 8 : 16),
+                ("HALF_MMA", x.dtype == .bfloat16),
+            ],
             grid: (128 * ((n + 31) / 32), 1, 1),
             threadGroup: (128, 1, 1),
             outputShapes: [[m, n]],
@@ -392,7 +399,9 @@ extension GGUFGlimmerFastKernels {
             if dims.rows == 1 { state.q4KPairedDecodeHits += 1 }
             else { state.q4KPairedVerifyHits += 1 }
         }
-        let groups = (dims.outputs + 7) / 8
+        let rowsPerLane = dims.rows == 1 ? 4 : 2
+        let rowsPerGroup = 4 * rowsPerLane
+        let groups = (dims.outputs + rowsPerGroup - 1) / rowsPerGroup
         return pairedDecodeKernel(
             [x, weights, meta],
             template: [("T", x.dtype), ("MR", dims.rows)],

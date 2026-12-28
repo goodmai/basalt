@@ -88,7 +88,7 @@ struct W40LegacyVectorCodebookTests {
         let dir = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
         let fields: [(String, Any)] = [
-            ("vq_layout", "single_u8"), ("vq_layout", "rvq_2x8"), ("vq_layout", "sign4"),
+            ("vq_layout", "single_u4"), ("vq_layout", "rvq_2x8"), ("vq_layout", "sign4"),
             ("vq_layout", NSNull()), ("vector_dim", 2), ("vector_dim", 4.5),
             ("num_codebooks", 2), ("num_codebooks", true), ("num_codebooks", "1"),
         ]

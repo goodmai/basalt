@@ -383,3 +383,22 @@ extension VectorCodebookMetal {
         return (count, downgraded)
     }
 }
+
+extension VectorCodebookMetal {
+    public static func matmulV2(
+        _ x: MLXArray,
+        weights: VectorCodebookV2Weights,
+        training: Bool = false
+    ) -> MLXArray {
+        VectorCodebookV2Dispatch.matmul(x, weights: weights, training: training)
+    }
+
+    public static func gatherMatmulV2(
+        _ x: MLXArray,
+        weights: VectorCodebookV2Weights,
+        rhsIndices: MLXArray,
+        training: Bool = false
+    ) -> MLXArray {
+        VectorCodebookV2Dispatch.gatherMatmul(x, weights: weights, rhsIndices: rhsIndices, training: training)
+    }
+}

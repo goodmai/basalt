@@ -210,7 +210,7 @@ public final class MuseGlimmerTextModelInner: Module {
             let layerPos = sharedPos ?? MuseGlimmerTextAttention.resolvePositions(batch: batch, length: seqLen, ropeOffset: layerCache?.ropeOffset)
             let context = MuseGlimmerLayerStepContext(
                 mask: layer.isSliding ? slidingMask : fullMask,
-                cache: layerCache, positions: layerPos, probe: probe, useCompiled: useCompiled
+                cache: layerCache, positions: layerPos, probe: probe, useCompiled: useCompiled, standardCausalMask: true
             )
             h = layer.forward(h, context: context)
             if let probe { h = probe.residual(layer: index, h) }
@@ -286,7 +286,7 @@ public final class MuseGlimmerTextModel: Module, LLMModel, KVCacheDimensionProvi
     private let compiledHead = CompiledTrace<MuseGlimmerTextModel>(
         state: { model in model.lmHead.map { [$0] } ?? [model.model.embedTokens] }
     ) { model, args in
-        let raw = model.lmHead.map { $0(args[0]) } ?? model.model.embedTokens.asLinear(args[0])
+        let raw = model.projectRawLogits(args[0])
         return [
             MuseGlimmerMetalKernels.scaleAndSoftcapLogits(
                 raw, multiplier: model.configuration.outputMultiplier, softcap: model.configuration.finalLogitSoftcapping
@@ -391,7 +391,7 @@ public final class MuseGlimmerTextModel: Module, LLMModel, KVCacheDimensionProvi
         let activeProbe = currentBasaltForwardProbe
         let capture = targetIds.isEmpty ? nil : MuseGlimmerAuxCaptureSpec(targetLayerIds: targetIds, tapStyle: dflashTapStyle)
         let result = model.forwardWithCaptures(inputs: ids, cache: cache, inputEmbedding: nil, capture: capture, probe: activeProbe)
-        let logits = projectLogits(result.hidden, allowCompiled: activeProbe == nil)
+        let logits = projectLogitsForTextCall(result.hidden, emitMTP: emitMTP, allowCompiled: activeProbe == nil)
         guard emitMTP else { return LMOutput(logits: logits, state: state) }
         var outState = state ?? LMOutput.State()
         outState[mtpLastHiddenStatesKey] = result.fusedAuxHidden ?? result.hidden
@@ -412,7 +412,7 @@ public final class MuseGlimmerTextModel: Module, LLMModel, KVCacheDimensionProvi
            hidden.ndim == 3, (1 ... MuseGlimmerFusedLinearGroup.defaultMaxFusedRows).contains(hidden.dim(1)) {
             return compiledHead(self, hidden)
         }
-        var logits = lmHead.map { $0(hidden) } ?? model.embedTokens.asLinear(hidden)
+        var logits = projectRawLogits(hidden)
         if !training {
             return MuseGlimmerMetalKernels.scaleAndSoftcapLogits(
                 logits, multiplier: configuration.outputMultiplier, softcap: configuration.finalLogitSoftcapping

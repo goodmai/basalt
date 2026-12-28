@@ -45,7 +45,6 @@ final class QTIPActivationBox {
         guard rows > 0 else { return }
         let takeRows = min(rows, maxTokens - capturedTokens)
         let flat = x.reshaped(rows, inFeatures)[0 ..< takeRows].asType(.bfloat16)
-        eval(flat)
         samples.append(flat)
         capturedTokens += takeRows
     }
@@ -80,25 +79,14 @@ struct QTIPTargetEntry {
 
 package enum QTIPQuantizer {
     package static func upperCholesky(_ hessianRot: MLXArray, damping: Float) -> (u: MLXArray, diagInv: MLXArray) {
+        if hessianRot.ndim == 3 {
+            return upperCholeskyBlocks(hessianRot, damping: damping)
+        }
         let n = hessianRot.dim(0)
-        let meanDiag = diagonal(hessianRot).mean()
-        let damp = maximum(Float(1e-6), damping * meanDiag)
-        let damped = hessianRot + eye(n, dtype: .float32) * damp
-        let rev = MLXArray((0 ..< n).reversed().map(Int32.init))
-        let hRev = damped.take(rev, axis: 0).take(rev, axis: 1)
-        eval(hRev)
-        let lRev = MLXLinalg.cholesky(hRev, upper: false, stream: .cpu)
-        eval(lRev)
-        let u = lRev.take(rev, axis: 0).take(rev, axis: 1)
-        let strips = n / 16
-        let diagBlocks = stacked((0 ..< strips).map { g in
-            let c0 = g * 16
-            return u[c0 ..< (c0 + 16), c0 ..< (c0 + 16)]
-        }, axis: 0)
-        eval(diagBlocks)
-        let diagInv = MLXLinalg.inv(diagBlocks, stream: .cpu)
-        eval(u, diagInv)
-        return (u, diagInv)
+        if let blockCols = blockDiagonalColumns(for: n) {
+            return upperCholeskyBlocks(extractDiagonalBlocks(hessianRot, blockCols: blockCols), damping: damping)
+        }
+        return upperCholeskyExact(hessianRot, damping: damping)
     }
 
     package static func rotatedHessian(samples: [MLXArray], rhtIn: KroneckerRHT) -> MLXArray? {
@@ -122,10 +110,19 @@ package enum QTIPQuantizer {
     package static func prepareNormalizedWeight(
         weight: MLXArray, rhtIn: KroneckerRHT, rhtOut: KroneckerRHT
     ) -> (wNorm: MLXArray, rowScales: MLXArray) {
-        let (m, n) = (rhtOut.dimension, rhtIn.dimension)
+        prepareNormalizedWeight(
+            weight: weight,
+            inBuffers: FusedKroneckerRHT.Buffers(rhtIn),
+            outBuffers: FusedKroneckerRHT.Buffers(rhtOut))
+    }
+
+    static func prepareNormalizedWeight(
+        weight: MLXArray,
+        inBuffers: FusedKroneckerRHT.Buffers,
+        outBuffers: FusedKroneckerRHT.Buffers
+    ) -> (wNorm: MLXArray, rowScales: MLXArray) {
+        let (m, n) = (outBuffers.spec.dimension, inBuffers.spec.dimension)
         let tileRows = m / 16
-        let inBuffers = FusedKroneckerRHT.Buffers(rhtIn)
-        let outBuffers = FusedKroneckerRHT.Buffers(rhtOut)
         let wIn = FusedKroneckerRHT.forward(weight, buffers: inBuffers, outputDType: .float32)
         let wRot = FusedKroneckerRHT.forward(wIn.T, buffers: outBuffers, outputDType: .float32).T
         let grouped = wRot.reshaped(tileRows, 16 * n)
@@ -178,6 +175,9 @@ package enum QTIPQuantizer {
         rate: QTIPRate,
         panelStrips: Int = 16
     ) -> MLXArray {
+        if factors.u.ndim == 3 {
+            return encodeBlockLDLQBatched(wNorm: wNorm, factors: factors, tlut: tlut, rate: rate)
+        }
         let (m, n) = (wNorm.dim(0), wNorm.dim(1))
         let (tileRows, tileCols) = (m / 16, n / 16)
         let stepStrips = max(1, panelStrips)
@@ -300,7 +300,7 @@ extension QTIPQuantizer {
                 groupKey: sharedInputGroupKey(path: path, inFeatures: dims.inp, sharedMoERHT: config.sharedMoERHT),
                 module: mod, outFeatures: dims.out, inFeatures: dims.inp))
         }
-        return out
+        return out.sorted { ($0.groupKey, $0.path) < ($1.groupKey, $1.path) }
     }
 
     static func extractDenseWeight(_ module: Module) -> (weight: MLXArray, bias: MLXArray?) {
@@ -406,7 +406,9 @@ extension QTIPQuantizer {
         }
         for tokens in batches {
             let out = model(LMInput.Text(tokens: MLXArray(tokens)[.newAxis]), cache: nil, state: nil)
-            eval(out.logits)
+            var toEval: [MLXArray] = [out.logits]
+            for box in boxes.values { toEval.append(contentsOf: box.samples) }
+            eval(toEval)
         }
         return boxes
     }
@@ -436,7 +438,7 @@ extension QTIPQuantizer {
             let inBuf = cachedBuffers(for: inEntry.rhtIn, cache: &bufferCache)
             let outBuf = cachedBuffers(for: rhtOut, cache: &bufferCache)
             let pair = FusedKroneckerRHT.Pair(inBuffers: inBuf, outBuffers: outBuf)
-            let (wNorm, rowScales) = prepareNormalizedWeight(weight: dense, rhtIn: inEntry.rhtIn, rhtOut: rhtOut)
+            let (wNorm, rowScales) = prepareNormalizedWeight(weight: dense, inBuffers: inBuf, outBuffers: outBuf)
             let packed = encodeNormalizedWeight(wNorm: wNorm, choleskyFactors: inEntry.cholesky, tlut: tlut, rate: config.rate)
             let qLayer = QTIPLinear(
                 packedWeight: packed, rowScales: rowScales, tlut: tlut, bias: bias, spec: spec, buffers: pair)
@@ -444,9 +446,8 @@ extension QTIPQuantizer {
             try PVTuner.swapModule(entry.path, with: qLayer, in: root)
             layers += 1
             weights += entry.outFeatures * entry.inFeatures
-            if releaseFactor { Memory.clearCache() }
+            if layers.isMultiple(of: 16) { Memory.clearCache() }
             if layers.isMultiple(of: 8) {
-                Memory.clearCache()
                 onStep?("qtip(\(config.rate.label)bpw) progress \(layers)/\(targets.count) in-group (\(entry.path))")
             }
         }
@@ -461,12 +462,20 @@ extension QTIPQuantizer {
         cache: inout [String: (rhtIn: KroneckerRHT, cholesky: (u: MLXArray, diagInv: MLXArray)?)]
     ) -> (rhtIn: KroneckerRHT, cholesky: (u: MLXArray, diagInv: MLXArray)?)? {
         if let cached = cache[entry.groupKey] { return cached }
-        Memory.clearCache()
         let inSeed = hashString(entry.groupKey, seed: config.seed)
         guard let rhtIn = KroneckerRHT(dimension: entry.inFeatures, seed: inSeed) else { return nil }
-        let hRot = boxes[entry.groupKey].flatMap { rotatedHessian(samples: $0.samples, rhtIn: rhtIn) }
-        boxes[entry.groupKey]?.samples.removeAll()
-        let chol = hRot.map { upperCholesky($0, damping: config.damping) }
+        let chol: (u: MLXArray, diagInv: MLXArray)?
+        if let blockCols = blockDiagonalColumns(for: entry.inFeatures) {
+            let hBlocks = boxes[entry.groupKey].flatMap {
+                rotatedBlockHessian(samples: $0.samples, rhtIn: rhtIn, blockCols: blockCols)
+            }
+            boxes[entry.groupKey]?.samples.removeAll()
+            chol = hBlocks.map { upperCholeskyBlocks($0, damping: config.damping) }
+        } else {
+            let hRot = boxes[entry.groupKey].flatMap { rotatedHessian(samples: $0.samples, rhtIn: rhtIn) }
+            boxes[entry.groupKey]?.samples.removeAll()
+            chol = hRot.map { upperCholeskyExact($0, damping: config.damping) }
+        }
         let resolved = (rhtIn, chol)
         cache[entry.groupKey] = resolved
         return resolved

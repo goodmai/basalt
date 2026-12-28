@@ -401,6 +401,7 @@ extension UniversalModelConverter {
 
 extension UniversalModelConverter {
     fileprivate static func validateMACaQParameters(_ request: ModelConversionRequest) throws(BasaltError) {
+        try request.validateMACaQV2()
         if let block = request.hadamardBlock, ![32, 64].contains(block) {
             throw .invalidRequestStructure(details: "convert: hadamard_block must be 32 or 64, got \(block)")
         }
@@ -446,7 +447,7 @@ extension UniversalModelConverter {
             return EncodedTargetSummary(shards: 1, bytesAfter: 0)
         case .affine, .mixed, .mxfp4, .nvfp4, .nf4:
             return try await encodeSINQTarget(request: request, workingSource: workingSource, outputURL: outputURL)
-        case .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqMXFP4, .macaqMoEBudget, .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .tucker3dGaugeRoPE:
+        case .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqVectorCodebookV2, .macaqMXFP4, .macaqMoEBudget, .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .tucker3dGaugeRoPE:
             let res = try await encodeCalibratedTarget(
                 request: request, workingSource: workingSource, outputURL: outputURL, onProgress: onProgress)
             return EncodedTargetSummary(shards: res.shards, bytesAfter: res.bytesAfter)
@@ -549,6 +550,10 @@ extension UniversalModelConverter {
             return try await encodeMACaQTarget(
                 request: request, workingSource: workingSource, outputURL: outputURL,
                 targetMode: .vectorCodebook(codebookSize: cb, groupSize: g), onProgress: onProgress)
+        case .macaqVectorCodebookV2(let layout, let g):
+            return try await MACaQConverterV2VQ.convert(
+                request: request, layout: layout, groupSize: g,
+                workingSource: workingSource, outputURL: outputURL, onProgress: onProgress)
         case .macaqMXFP4:
             return try await encodeMACaQTarget(
                 request: request, workingSource: workingSource, outputURL: outputURL,

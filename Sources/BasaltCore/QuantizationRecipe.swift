@@ -64,7 +64,7 @@ public enum QuantizationRecipe: String, Sendable, CaseIterable, Codable, Equatab
         case .affine, .mixed, .mxfp4, .nvfp4, .nf4:
             return true
         case .denseBF16, .denseFP16, .gaugeRoPE, .tucker3dGaugeRoPE,
-             .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqMXFP4, .macaqMoEBudget,
+             .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqVectorCodebookV2, .macaqMXFP4, .macaqMoEBudget,
              .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .d4s4,
              .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4,
              .strataSK, .hiFloat4, .tfq, .fp8, .mxfp8, .mxfp6, .ggufKQuant:
@@ -79,7 +79,7 @@ extension QuantizationTarget {
         case .affine, .mixed: true
         case .denseBF16, .denseFP16, .gaugeRoPE, .tucker3dGaugeRoPE,
              .mxfp4, .nvfp4, .nf4,
-             .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqMXFP4, .macaqMoEBudget,
+             .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqVectorCodebookV2, .macaqMXFP4, .macaqMoEBudget,
              .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .d4s4,
              .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4,
              .strataSK, .hiFloat4, .tfq, .fp8, .mxfp8, .mxfp6, .ggufKQuant:

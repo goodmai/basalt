@@ -509,4 +509,15 @@ extension ModelConversionRequest {
         }
         try resolvedLAMQOptions.validate(target: target)
     }
+
+    public func validateMACaQV2() throws(BasaltError) {
+        try target.validateMACaQV2()
+        guard target.isMACaQVQV2 else { return }
+        if let block = hadamardBlock, ![32, 64].contains(block) {
+            throw .invalidRequestStructure(details: "convert: hadamard_block must be 32 or 64, got \(block)")
+        }
+        if macaqRefine {
+            throw .invalidRequestStructure(details: "convert: macaq_refine is not supported for target '\(target.specString)'")
+        }
+    }
 }

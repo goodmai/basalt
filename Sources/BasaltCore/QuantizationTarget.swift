@@ -77,6 +77,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
     case macaqAffine(bits: Int, groupSize: Int)
     case macaqLearnedLevels(groupSize: Int)
     case macaqVectorCodebook(codebookSize: Int, groupSize: Int)
+    case macaqVectorCodebookV2(layout: MACaQVQLayout, groupSize: Int)
     case macaqMXFP4
     case macaqMoEBudget(bpw: Double)
     case flatQuant(bits: Int, groupSize: Int)
@@ -112,6 +113,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
         case .macaqAffine(let b, let g): "macaq:affine:\(b):\(g)"
         case .macaqLearnedLevels(let g): "macaq-lv:4:\(g)"
         case .macaqVectorCodebook(let cb, let g): "macaq-vq:\(cb):\(g)"
+        case .macaqVectorCodebookV2(let layout, let g): "macaq-vq:\(layout.rawValue):\(g)"
         case .macaqMXFP4: "macaq:mxfp4"
         case .macaqMoEBudget(let bpw): "macaq:moe:\(Self.formatBPW(bpw))"
         case .flatQuant(let b, let g): "flatquant:\(b):\(g)"
@@ -154,6 +156,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
         case .macaqAffine(let b, _): "MACaQ-\(b)bit"
         case .macaqLearnedLevels(let g): "MACaQ-LV-g\(g)"
         case .macaqVectorCodebook(let cb, let g): cb == 65_536 ? "MACaQ-VQ-g\(g)" : "MACaQ-VQ-\(cb)-g\(g)"
+        case .macaqVectorCodebookV2(let layout, let g): layout.suggestedTag(groupSize: g)
         case .macaqMXFP4: "MACaQ-MXFP4"
         case .macaqMoEBudget(let bpw): "MACaQ-MoE-\(Self.formatBPW(bpw))bpw"
         case .flatQuant(let b, _): "FlatQuant-\(b)bit"
@@ -195,7 +198,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
 
     public var supportsPVTune: Bool {
         switch self {
-        case .denseBF16, .denseFP16, .macaqLearnedLevels, .macaqVectorCodebook, .gsqRCO, .ggufQ2_0, .ggufKQuant, .d4s4, .gaugeRoPE, .tucker3dGaugeRoPE, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK, .hiFloat4, .tfq, .fp8, .mxfp8, .mxfp6: false
+        case .denseBF16, .denseFP16, .macaqLearnedLevels, .macaqVectorCodebook, .macaqVectorCodebookV2, .gsqRCO, .ggufQ2_0, .ggufKQuant, .d4s4, .gaugeRoPE, .tucker3dGaugeRoPE, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK, .hiFloat4, .tfq, .fp8, .mxfp8, .mxfp6: false
         default: true
         }
     }
@@ -204,7 +207,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
         switch self {
         case .affine, .mixed, .mxfp4, .nvfp4, .nf4, .macaqAffine, .macaqLearnedLevels, .macaqMXFP4, .macaqMoEBudget:
             true
-        case .denseBF16, .denseFP16, .macaqVectorCodebook, .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .ggufKQuant, .d4s4, .gaugeRoPE, .tucker3dGaugeRoPE, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK, .hiFloat4, .tfq, .fp8, .mxfp8, .mxfp6:
+        case .denseBF16, .denseFP16, .macaqVectorCodebook, .macaqVectorCodebookV2, .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .ggufKQuant, .d4s4, .gaugeRoPE, .tucker3dGaugeRoPE, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK, .hiFloat4, .tfq, .fp8, .mxfp8, .mxfp6:
             false
         }
     }
@@ -220,6 +223,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
         case .macaqAffine(let b, let g): Double(b) + 32.0 / Double(g) + 0.02
         case .macaqLearnedLevels(let g): 4.0 + 32.0 / Double(g) + 0.02
         case .macaqVectorCodebook(_, let g): 4.0 + 16.0 / Double(g) + 0.08
+        case .macaqVectorCodebookV2(let layout, let g): layout.estimatedBPW(groupSize: g)
         case .macaqMXFP4: 4.27
         case .ggufQ2_0: 2.25
         case .ggufKQuant(let preset): preset.effectiveBitsPerWeight
@@ -243,7 +247,7 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
         [
             "affine:2:64", "affine:3:64", "affine:4:64", "affine:6:64", "affine:8:64",
             "mixed:3:4:64", "mxfp4", "nvfp4", "nf4:64",
-            "macaq:affine:2:64", "macaq:affine:3:64", "macaq:affine:4:64", "macaq-lv:4:64", "macaq-vq:65536:64", "macaq:mxfp4", "macaq:moe:2.8",
+            "macaq:affine:2:64", "macaq:affine:3:64", "macaq:affine:4:64", "macaq-lv:4:64", "macaq-vq:65536:64", "macaq-vq:single_u8:64", "macaq-vq:residual_2x8:64", "macaq-vq:dim2_u8:64", "macaq-vq:sign4_u8:64", "macaq-vq:sign4_u9:64", "macaq:mxfp4", "macaq:moe:2.8",
             "flatquant:3:64", "flatquant:4:64", "lirquant:3:64:128", "lirquant:4:64:128",
             "qtip:2.0", "qtip:2.5", "qtip:3.0", "qtip-budget:2.75", "gsq-rco:3.0", "strata-sk:3.0", "hifloat4", "q2_0", "d4s4",
             "gguf:q8_0", "gguf:q4_k_m", "gguf:q5_k_m", "gguf:q6_k", "gguf:iq4_xs",
@@ -380,17 +384,9 @@ extension QuantizationTarget {
         case "macaq-lv":
             return parseMACaQLearnedLevels(parts: parts)
         case "macaq-vq":
-            return parseMACaQVectorCodebook(parts: parts)
+            return parseMACaQVectorCodebookSpec(parts: parts)
         case "macaq":
-            if parts.count == 2, parts[1] == "mxfp4" { return .macaqMXFP4 }
-            if parts.count == 3, parts[1] == "moe",
-               let bpw = Double(parts[2]), bpw.isFinite, (2.0 ... 4.5).contains(bpw) {
-                return .macaqMoEBudget(bpw: bpw)
-            }
-            guard parts.count == 4, parts[1] == "affine",
-                  let b = Int(parts[2]), let g = Int(parts[3]),
-                  [2, 3, 4].contains(b), [32, 64, 128].contains(g) else { return nil }
-            return .macaqAffine(bits: b, groupSize: g)
+            return parseMACaQTarget(parts: parts)
         case "qtip" where parts.count == 2:
             guard let bpw = Double(parts[1]), [2.0, 2.5, 3.0].contains(bpw) else { return nil }
             return .qtip(bpw: bpw)
@@ -464,23 +460,6 @@ extension QuantizationTarget {
         }
         if parts.count == 3, parts[1] == "4", let g = Int(parts[2]), [32, 64, 128].contains(g) {
             return .macaqLearnedLevels(groupSize: g)
-        }
-        return nil
-    }
-
-    private static func parseMACaQVectorCodebook(parts: [String]) -> QuantizationTarget? {
-        if parts.count == 1 { return .macaqVectorCodebook(codebookSize: 65_536, groupSize: 64) }
-        if parts.count == 2, let val = Int(parts[1]) {
-            if [32, 64, 128].contains(val) {
-                return .macaqVectorCodebook(codebookSize: 65_536, groupSize: val)
-            }
-            if (16 ... 65_536).contains(val) {
-                return .macaqVectorCodebook(codebookSize: val, groupSize: 64)
-            }
-        }
-        if parts.count == 3, let cb = Int(parts[1]), let g = Int(parts[2]),
-           (16 ... 65_536).contains(cb), [32, 64, 128].contains(g) {
-            return .macaqVectorCodebook(codebookSize: cb, groupSize: g)
         }
         return nil
     }

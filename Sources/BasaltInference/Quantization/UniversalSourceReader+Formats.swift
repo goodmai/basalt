@@ -51,15 +51,18 @@ extension UniversalSourceReader {
 
     static func shardNames(in directory: URL) -> [String] {
         let fm = FileManager.default
-        let files = (try? fm.contentsOfDirectory(atPath: directory.path)) ?? []
-        let present = Set(files.filter { $0.hasSuffix(".safetensors") && !$0.hasPrefix(".") })
         if let weightMap = indexWeightMap(in: directory) {
             let indexed = Set(weightMap.values).sorted()
-            if indexed.allSatisfy(present.contains) {
+            if !indexed.isEmpty, indexed.allSatisfy({ name in
+                let candidate = directory.appending(component: name)
+                return HubPathContainment.isContainedOrHubBlob(candidate, under: directory)
+                    && fm.fileExists(atPath: candidate.path)
+            }) {
                 return indexed
             }
         }
-        return present.sorted()
+        let files = (try? fm.contentsOfDirectory(atPath: directory.path)) ?? []
+        return files.filter { $0.hasSuffix(".safetensors") && !$0.hasPrefix(".") }.sorted()
     }
 
     static func hasTensorSuffix(_ suffix: String, in directory: URL) -> Bool {
