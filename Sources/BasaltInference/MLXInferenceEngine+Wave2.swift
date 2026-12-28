@@ -471,7 +471,7 @@ extension MLXInferenceEngine {
         modelType: String?,
         modelPath: String,
         epoch: ModelEpoch
-    ) async throws -> ResidencyGuardedLoadResult {
+    ) async throws -> ResidencyGuardedLoadResult? {
         let token = await beginResidencyLoadGuard(directory: directory, epoch: epoch)
         var finalActiveBytes: UInt64 = 0
         var finalDrafterBytes: UInt64 = 0
@@ -484,6 +484,7 @@ extension MLXInferenceEngine {
                 succeeded: succeeded
             )
         }
+        guard epoch == modelEpoch else { return nil }
         if let gpuCacheLimit = configuration.gpuCacheLimit {
             Memory.cacheLimit = gpuCacheLimit
             appliedCacheLimit = gpuCacheLimit
@@ -491,17 +492,22 @@ extension MLXInferenceEngine {
         let rope = ropeSourceWithStatus(directory, modelType: modelType, modelPath: modelPath)
         let (source, assistantPlan) = (rope.url, mtpAssistantPlan(target: directory, source: rope.url, modelPath: modelPath))
         let loaded = try await loadContainer(from: source, reserving: assistantPlan.reserveBytes)
+        guard epoch == modelEpoch else { return nil }
         let modelConfig = ModelCache.config(at: directory)
         let computedActiveBytes = try await prepareLoadedModel(loaded, config: modelConfig, modelPath: modelPath, directory: source)
+        guard epoch == modelEpoch else { return nil }
         try await probe(loaded, directory: source, modelPath: modelPath)
+        guard epoch == modelEpoch else { return nil }
         let (supportsBatch, specialClosers) = await loaded.perform {
             (BatchedTokenIterator.supportsBatchedDecode($0.model), Self.specialThinkingClosers($0.tokenizer))
         }
+        guard epoch == modelEpoch else { return nil }
         let capabilities = ModelCapabilities.of(modelType: modelType)?.resolving(supportsBatchedDecode: supportsBatch)
         let drafts = await loadMTPDrafterIfEnabled(for: loaded, directory: source, modelPath: modelPath, capabilities: capabilities, plan: assistantPlan)
+        guard epoch == modelEpoch else { return nil }
         finalActiveBytes = computedActiveBytes
         finalDrafterBytes = Self.loadedDrafterBytes(drafts: drafts, assistantPlan)
-        succeeded = epoch == modelEpoch
+        succeeded = true
         return ResidencyGuardedLoadResult(
             source: source, ropeStatus: rope.status, assistantPlan: assistantPlan,
             loaded: loaded, computedActiveBytes: computedActiveBytes,
