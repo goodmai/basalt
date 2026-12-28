@@ -221,6 +221,10 @@ extension ProbedTokenIterator {
     }
 
     package mutating func next() -> Int? {
+        next { asyncEval($0) }
+    }
+
+    mutating func next(submit: ([MLXArray]) -> Void) -> Int? {
         if let maxTokens, tokenCount >= maxTokens {
             return nil
         }
@@ -229,7 +233,7 @@ extension ProbedTokenIterator {
             let deferFirst = tokenCount < 2 && (maxTokens ?? 0) > 1 && !hasDecodeHook
                 && activeProbe == nil && processor == nil && cache.first is Qwen4GDNCache
             if deferFirst && tokenCount == 1 {
-                asyncEval([previousY.tokens] + cache.flatMap { $0.innerState() })
+                submit([previousY.tokens] + cache.flatMap { $0.innerState() })
             }
             let prefetchedToken: Int?
             if hasDecodeHook {
@@ -242,7 +246,7 @@ extension ProbedTokenIterator {
             let token = step(previous: previousY)
             y = .init(tokens: token)
             if !deferFirst || tokenCount != 0 {
-                asyncEval([token] + cache.flatMap { $0.innerState() })
+                submit([token] + cache.flatMap { $0.innerState() })
             }
             if tokenCount % 256 == 0 {
                 MLX.Memory.clearCache()
