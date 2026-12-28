@@ -378,8 +378,10 @@ extension Inkling2NeutrinoLiveWiringTests {
         let l1ONF4 = try makeNFTensors(outFeatures: 64, inFeatures: 64, bits: 4, groupSize: 16, seed: 2, dtype: .float32)
         let l2QNF5 = try makeNFTensors(outFeatures: 64, inFeatures: 64, bits: 5, groupSize: 16, seed: 3, dtype: .float32)
         let l3ONF4 = try makeNFTensors(outFeatures: 64, inFeatures: 64, bits: 4, groupSize: 16, seed: 4, dtype: .float32)
-        let eoraA = MLXArray((0 ..< (64 * 8)).map { Float((($0 * 7) % 11) - 5) * 0.004 }, [64, 8])
-        let eoraB = MLXArray((0 ..< (8 * 64)).map { Float((($0 * 5) % 9) - 4) * 0.004 }, [8, 64])
+        let eoraAVals: [Float] = (0 ..< (64 * 8)).map { Float((($0 * 7) % 11) - 5) * 0.004 }
+        let eoraBVals: [Float] = (0 ..< (8 * 64)).map { Float((($0 * 5) % 9) - 4) * 0.004 }
+        let eoraA = MLXArray(eoraAVals, [64, 8])
+        let eoraB = MLXArray(eoraBVals, [8, 64])
 
         let targets: [(String, FV51BuiltTensors, Bool)] = [
             ("model.language_model.layers.0.self_attn.q_proj", l0QTrellis, false),
@@ -403,8 +405,10 @@ extension Inkling2NeutrinoLiveWiringTests {
             }
         }
 
-        let sideNorm = MLXArray((0 ..< 64).map { Float(0.8 + Float($0 % 5) * 0.1) }, [64])
-        let sideBias = MLXArray((0 ..< 8).map { Float($0) * 0.05 }, [8])
+        let sideNormVals: [Float] = (0 ..< 64).map { Float(0.8) + Float($0 % 5) * Float(0.1) }
+        let sideBiasVals: [Float] = (0 ..< 8).map { Float($0) * Float(0.05) }
+        let sideNorm = MLXArray(sideNormVals, [64])
+        let sideBias = MLXArray(sideBiasVals, [8])
         fv51Weights.removeValue(forKey: "model.language_model.embed_norm.weight")
         fv51Weights.removeValue(forKey: "model.language_model.layers.1.mlp.gate.e_score_correction_bias")
         fv51Weights["side.embed_norm.weight"] = sideNorm
