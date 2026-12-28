@@ -249,9 +249,10 @@ extension W41PrefillTailCheckpointCoreTests {
             stride: boundary.stride,
             bytes: 600
         )
-        #expect(reducer.install(slot, budget: budget, allowStore: true, maxBytes: coldCap))
+        let installed = reducer.install(slot, budget: budget, allowStore: true, maxBytes: coldCap)
+        #expect(installed)
 
-        let context = PrefillTailExecutionContext(epoch: 3, cacheFence: 2, modelModified: false, allowStore: true)
+        let context = PrefillTailExecutionContext(epoch: 3, cacheFence: 2, family: .arraysCacheGDN, modelModified: false, allowStore: true)
         #expect(reducer.lookupCandidate(PrefillTailLookupRequest(namespace: "session-1", promptTokens: initialPrompt, context: context)) == slot)
 
         var editedPrompt = initialPrompt
@@ -279,14 +280,16 @@ extension W41PrefillTailCheckpointCoreTests {
 
         let severelyOver = PrefillTailBudget(byteBudget: 1_000, ordinaryBytes: 700, sharedABytes: 500)
         #expect(reducer.availableTailRoom(budget: severelyOver, replacingExisting: true) == 0)
-        #expect(!reducer.install(Self.makeSlot(tokens: tokens, offset: 350, stride: 350, bytes: 401), budget: overWithExisting))
+        let exceedsBytes = reducer.install(Self.makeSlot(tokens: tokens, offset: 350, stride: 350, bytes: 401), budget: overWithExisting)
+        #expect(!exceedsBytes)
         #expect(reducer.slot == existing)
 
         let tightSnapshot = PrefillTailBudget(
             byteBudget: 2_000, ordinaryBytes: 200, sharedABytes: 200, snapshotBudget: 500, snapshotBytes: 250
         )
         #expect(reducer.availableTailRoom(budget: tightSnapshot, replacingExisting: true) == 250)
-        #expect(!reducer.install(Self.makeSlot(tokens: tokens, offset: 350, stride: 350, bytes: 251), budget: tightSnapshot))
+        let exceedsSnapshots = reducer.install(Self.makeSlot(tokens: tokens, offset: 350, stride: 350, bytes: 251), budget: tightSnapshot)
+        #expect(!exceedsSnapshots)
 
         let hugeBudget = PrefillTailBudget.fromByteCounts(
             byteBudget: ByteCount(1_000),
@@ -374,15 +377,17 @@ extension W41PrefillTailCheckpointCoreTests {
         let noStoreControl = PromptCacheStorePolicy.resolve(xCacheStoreHeader: nil, cacheControlHeader: "private, no-store")
         #expect(!noStoreHeader.allowsBoundaryStore)
         #expect(!noStoreControl.allowsBoundaryStore)
-        #expect(!reducer.install(slotA, budget: budget, allowStore: noStoreHeader.allowsBoundaryStore))
+        let blockedInstall = reducer.install(slotA, budget: budget, allowStore: noStoreHeader.allowsBoundaryStore)
+        #expect(!blockedInstall)
         #expect(reducer.slot == nil)
 
-        #expect(reducer.install(slotA, budget: budget, allowStore: true))
-        let validContext = PrefillTailExecutionContext(epoch: 5, cacheFence: 9, modelModified: false, allowStore: true)
+        let allowedInstall = reducer.install(slotA, budget: budget, allowStore: true)
+        #expect(allowedInstall)
+        let validContext = PrefillTailExecutionContext(epoch: 5, cacheFence: 9, family: .ssmLinearHybrid, modelModified: false, allowStore: true)
         #expect(reducer.lookupCandidate(PrefillTailLookupRequest(namespace: "tenant-a", promptTokens: secretPrompt, context: validContext)) == slotA)
         #expect(reducer.lookupCandidate(PrefillTailLookupRequest(namespace: "tenant-b", promptTokens: secretPrompt, context: validContext)) == nil)
 
-        let noStoreContext = PrefillTailExecutionContext(epoch: 5, cacheFence: 9, modelModified: false, storePolicy: noStoreHeader)
+        let noStoreContext = PrefillTailExecutionContext(epoch: 5, cacheFence: 9, family: .ssmLinearHybrid, modelModified: false, storePolicy: noStoreHeader)
         #expect(reducer.lookupCandidate(PrefillTailLookupRequest(namespace: "tenant-a", promptTokens: secretPrompt, context: noStoreContext)) == nil)
     }
 
@@ -399,10 +404,10 @@ extension W41PrefillTailCheckpointCoreTests {
         )
         let reducer = PrefillTailSlotReducer(slot: slot)
 
-        let staleEpoch = PrefillTailExecutionContext(epoch: 6, cacheFence: 9, modelModified: false, allowStore: true)
-        let bumpedFence = PrefillTailExecutionContext(epoch: 5, cacheFence: 10, modelModified: false, allowStore: true)
-        let modifiedModel = PrefillTailExecutionContext(epoch: 5, cacheFence: 9, modelModified: true, allowStore: true)
-        let validContext = PrefillTailExecutionContext(epoch: 5, cacheFence: 9, modelModified: false, allowStore: true)
+        let staleEpoch = PrefillTailExecutionContext(epoch: 6, cacheFence: 9, family: .ssmLinearHybrid, modelModified: false, allowStore: true)
+        let bumpedFence = PrefillTailExecutionContext(epoch: 5, cacheFence: 10, family: .ssmLinearHybrid, modelModified: false, allowStore: true)
+        let modifiedModel = PrefillTailExecutionContext(epoch: 5, cacheFence: 9, family: .ssmLinearHybrid, modelModified: true, allowStore: true)
+        let validContext = PrefillTailExecutionContext(epoch: 5, cacheFence: 9, family: .ssmLinearHybrid, modelModified: false, allowStore: true)
 
         #expect(reducer.lookupCandidate(PrefillTailLookupRequest(namespace: "tenant-a", promptTokens: prompt, context: staleEpoch)) == nil)
         #expect(reducer.lookupCandidate(PrefillTailLookupRequest(namespace: "tenant-a", promptTokens: prompt, context: bumpedFence)) == nil)
@@ -437,28 +442,20 @@ extension W41PrefillTailCheckpointCoreTests {
         #expect(reducer.evictions == 1)
     }
 
-    @Test("Telemetry converts ordinary misses into tail hits and reconciles tail bytes into owning namespace")
+    @Test("Telemetry settles hits without consuming prior misses and reconciles bytes into the owning namespace")
     func telemetryHitConversionAndNamespaceByteReconciliation() {
         let identity = PrefillTailSlotIdentity(namespace: "tenant-a", epoch: 1, cacheFence: 0, family: .swaHybrid)
         let slot = Self.makeSlot(identity: identity, tokens: Array(0 ..< 350), offset: 350, stride: 350, bytes: 400)
         var reducer = PrefillTailSlotReducer(slot: slot)
 
-        reducer.recordOrdinaryMiss()
-        #expect(reducer.hits == 0)
-        #expect(reducer.misses == 1)
+        reducer.recordResolvedAccess(tailHit: false)
+        #expect(reducer.hits == 0 && reducer.misses == 1)
 
-        reducer.recordTailHit()
-        #expect(reducer.hits == 1)
-        #expect(reducer.misses == 0)
+        reducer.recordResolvedAccess(tailHit: true)
+        #expect(reducer.hits == 1 && reducer.misses == 1)
 
-        reducer.recordTailHit()
-        #expect(reducer.hits == 2)
-        #expect(reducer.misses == 0)
-
-        reducer.recordOrdinaryMiss()
-        reducer.recordTailHit(convertingOrdinaryMiss: false)
-        #expect(reducer.hits == 3)
-        #expect(reducer.misses == 1)
+        reducer.recordResolvedAccess(tailHit: true)
+        #expect(reducer.hits == 2 && reducer.misses == 1)
 
         let existingNs = reducer.reconciledNamespaceBytes(
             ordinaryByNamespace: ["tenant-a": 1_000, "tenant-b": 500]

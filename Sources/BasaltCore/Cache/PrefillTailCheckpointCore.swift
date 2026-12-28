@@ -27,7 +27,14 @@ public enum PrefillTailModelFamily: String, Sendable, Codable, CaseIterable, Equ
     }
 }
 
+public enum PrefillTailStrideKind: String, Sendable, Codable, Hashable {
+    case balanced
+    case fixedStep
+}
+
 public struct PrefillTailScheduleOptions: Sendable, Codable, Equatable {
+    public var strideKind: PrefillTailStrideKind
+    public var hasPacer: Bool
     public var isBalanced: Bool
     public var hasExplicitStepSize: Bool
     public var defaultStep: Int
@@ -35,8 +42,12 @@ public struct PrefillTailScheduleOptions: Sendable, Codable, Equatable {
     public init(
         isBalanced: Bool = true,
         hasExplicitStepSize: Bool = false,
-        defaultStep: Int = PrefillTailScheduleCore.defaultStep
+        defaultStep: Int = PrefillTailScheduleCore.defaultStep,
+        strideKind: PrefillTailStrideKind = .balanced,
+        hasPacer: Bool = false
     ) {
+        self.strideKind = strideKind
+        self.hasPacer = hasPacer
         self.isBalanced = isBalanced
         self.hasExplicitStepSize = hasExplicitStepSize
         self.defaultStep = defaultStep
@@ -63,14 +74,32 @@ public enum PrefillTailScheduleCore {
         isBalanced: Bool,
         hasExplicitStepSize: Bool
     ) -> (offset: Int, stride: Int)? {
-        guard !hasExistingCut, isBalanced, !hasExplicitStepSize, defaultStep > 0, promptLength > 2 else {
-            return nil
+        let options = PrefillTailScheduleOptions(
+            isBalanced: isBalanced, hasExplicitStepSize: hasExplicitStepSize, defaultStep: defaultStep
+        )
+        return captureBoundary(promptLength: promptLength, hasExistingCut: hasExistingCut, schedule: options)
+    }
+
+    private static func stride(for total: Int, schedule: PrefillTailScheduleOptions) -> Int? {
+        guard schedule.isBalanced, !schedule.hasExplicitStepSize, !schedule.hasPacer,
+              schedule.defaultStep > 0 else { return nil }
+        switch schedule.strideKind {
+        case .balanced:
+            return balancedChunkLength(total: total, defaultStep: schedule.defaultStep)
+        case .fixedStep:
+            return total >= schedule.defaultStep ? schedule.defaultStep : nil
         }
+    }
+
+    public static func captureBoundary(
+        promptLength: Int, hasExistingCut: Bool, schedule: PrefillTailScheduleOptions
+    ) -> (offset: Int, stride: Int)? {
+        guard !hasExistingCut, promptLength > 2 else { return nil }
         let chunkable = promptLength - 1
-        guard chunkable > defaultStep else { return nil }
-        let stride = balancedChunkLength(total: chunkable, defaultStep: defaultStep)
+        guard chunkable > schedule.defaultStep,
+              let stride = stride(for: chunkable, schedule: schedule) else { return nil }
         let offset = ((chunkable - 1) / stride) * stride
-        guard offset > 0, offset < chunkable else { return nil }
+        guard offset > 0, chunkable - offset > 1 else { return nil }
         return (offset: offset, stride: stride)
     }
 
@@ -82,12 +111,23 @@ public enum PrefillTailScheduleCore {
         hasExplicitStepSize: Bool,
         defaultStep: Int = PrefillTailScheduleCore.defaultStep
     ) -> Bool {
-        guard isBalanced, !hasExplicitStepSize, defaultStep > 0 else { return false }
+        let options = PrefillTailScheduleOptions(
+            isBalanced: isBalanced, hasExplicitStepSize: hasExplicitStepSize, defaultStep: defaultStep
+        )
+        return canReuseWithoutCopy(
+            checkpointOffset: checkpointOffset, checkpointStride: checkpointStride,
+            forkIndex: forkIndex, schedule: options
+        )
+    }
+
+    public static func canReuseWithoutCopy(
+        checkpointOffset: Int, checkpointStride: Int, forkIndex: Int, schedule: PrefillTailScheduleOptions
+    ) -> Bool {
         guard checkpointStride > 0, checkpointOffset > 0, checkpointOffset < forkIndex else { return false }
         guard checkpointOffset.isMultiple(of: checkpointStride) else { return false }
         let chunkable = forkIndex - 1
         guard chunkable - checkpointOffset <= checkpointStride else { return false }
-        return balancedChunkLength(total: chunkable, defaultStep: defaultStep) == checkpointStride
+        return stride(for: chunkable, schedule: schedule) == checkpointStride
     }
 }
 
@@ -96,17 +136,20 @@ public struct PrefillTailSlotIdentity: Sendable, Codable, Equatable, Hashable {
     public var epoch: Int
     public var cacheFence: Int
     public var family: PrefillTailModelFamily
+    public var strideKind: PrefillTailStrideKind
 
     public init(
         namespace: String,
         epoch: Int,
         cacheFence: Int = 0,
-        family: PrefillTailModelFamily
+        family: PrefillTailModelFamily,
+        strideKind: PrefillTailStrideKind = .balanced
     ) {
         self.namespace = namespace
         self.epoch = epoch
         self.cacheFence = cacheFence
         self.family = family
+        self.strideKind = strideKind
     }
 }
 
@@ -132,14 +175,17 @@ public struct PrefillTailSlotMetadata: Sendable, Codable, Equatable {
         bytes: Int,
         snapshotBytes: Int? = nil
     ) {
-        let clampedBytes = max(0, bytes)
-        let clampedSnapshot = snapshotBytes.map { min(max(0, $0), clampedBytes) } ?? clampedBytes
         self.identity = identity
         self.tokens = tokens
         self.offset = offset
         self.stride = stride
-        self.bytes = clampedBytes
-        self.snapshotBytes = clampedSnapshot
+        self.bytes = bytes
+        self.snapshotBytes = snapshotBytes ?? bytes
+    }
+
+    fileprivate var isValid: Bool {
+        bytes > 0 && snapshotBytes >= 0 && snapshotBytes <= bytes &&
+            stride > 0 && offset > 0 && offset == tokens.count && offset.isMultiple(of: stride)
     }
 }
 
@@ -164,6 +210,14 @@ public struct PrefillTailBudget: Sendable, Codable, Equatable {
         self.snapshotBytes = snapshotBytes
     }
 
+    fileprivate var remaining: (bytes: Int, snapshots: Int)? {
+        let cap = snapshotBudget ?? byteBudget
+        guard byteBudget > 0, cap > 0, ordinaryBytes >= 0, ordinaryBytes <= byteBudget,
+              sharedABytes >= 0, sharedABytes <= byteBudget - ordinaryBytes,
+              snapshotBytes >= 0, snapshotBytes <= cap else { return nil }
+        return (byteBudget - ordinaryBytes - sharedABytes, cap - snapshotBytes)
+    }
+
     public static func fromByteCounts(
         byteBudget: ByteCount,
         ordinaryBytes: ByteCount = .zero,
@@ -184,17 +238,20 @@ public struct PrefillTailBudget: Sendable, Codable, Equatable {
 public struct PrefillTailExecutionContext: Sendable, Codable, Equatable {
     public var epoch: Int
     public var cacheFence: Int
+    public var family: PrefillTailModelFamily
     public var modelModified: Bool
     public var allowStore: Bool
 
     public init(
         epoch: Int,
         cacheFence: Int = 0,
+        family: PrefillTailModelFamily,
         modelModified: Bool = false,
         allowStore: Bool = true
     ) {
         self.epoch = epoch
         self.cacheFence = cacheFence
+        self.family = family
         self.modelModified = modelModified
         self.allowStore = allowStore
     }
@@ -202,11 +259,13 @@ public struct PrefillTailExecutionContext: Sendable, Codable, Equatable {
     public init(
         epoch: Int,
         cacheFence: Int = 0,
+        family: PrefillTailModelFamily,
         modelModified: Bool = false,
         storePolicy: PromptCacheStorePolicy
     ) {
         self.epoch = epoch
         self.cacheFence = cacheFence
+        self.family = family
         self.modelModified = modelModified
         self.allowStore = storePolicy.allowsBoundaryStore
     }
@@ -246,10 +305,22 @@ public struct PrefillTailSlotReducer: Sendable, Codable, Equatable {
         misses: Int = 0,
         evictions: Int = 0
     ) {
-        self.slot = slot
+        self.slot = slot?.isValid == true ? slot : nil
         self.hits = max(0, hits)
         self.misses = max(0, misses)
         self.evictions = max(0, evictions)
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decoded = try c.decodeIfPresent(PrefillTailSlotMetadata.self, forKey: .slot)
+        guard decoded?.isValid != false else {
+            throw DecodingError.dataCorruptedError(forKey: .slot, in: c, debugDescription: "Invalid tail checkpoint")
+        }
+        let hits = try c.decode(Int.self, forKey: .hits)
+        let misses = try c.decode(Int.self, forKey: .misses)
+        let evictions = try c.decode(Int.self, forKey: .evictions)
+        self.init(slot: decoded, hits: hits, misses: misses, evictions: evictions)
     }
 
     public var tailBytes: Int {
@@ -264,23 +335,10 @@ public struct PrefillTailSlotReducer: Sendable, Codable, Equatable {
         budget: PrefillTailBudget,
         replacingExisting: Bool = true
     ) -> Int {
-        guard budget.byteBudget > 0 else { return 0 }
-        let snapshotCap = budget.snapshotBudget ?? budget.byteBudget
-        guard snapshotCap > 0 else { return 0 }
-        let keptTailBytes = replacingExisting ? 0 : tailBytes
-        let keptTailSnapshot = replacingExisting ? 0 : tailSnapshotBytes
-        let usedTotal = Self.saturatingSum(
-            max(0, budget.ordinaryBytes),
-            max(0, budget.sharedABytes),
-            keptTailBytes
-        )
-        let usedSnapshots = Self.saturatingAdd(
-            max(0, budget.snapshotBytes),
-            keptTailSnapshot
-        )
-        let totalRoom = max(0, budget.byteBudget - usedTotal)
-        let snapshotRoom = max(0, snapshotCap - usedSnapshots)
-        return min(totalRoom, snapshotRoom)
+        guard let room = budget.remaining else { return 0 }
+        let bytes = room.bytes - (replacingExisting ? 0 : tailBytes)
+        let snapshots = room.snapshots - (replacingExisting ? 0 : tailSnapshotBytes)
+        return max(0, min(bytes, snapshots))
     }
 
     public func availableTailRoom(
@@ -309,22 +367,9 @@ public struct PrefillTailSlotReducer: Sendable, Codable, Equatable {
         incomingSnapshotBytes: Int = 0
     ) -> Bool {
         guard let existing = slot else { return false }
-        guard budget.byteBudget > 0 else { return true }
-        let snapshotCap = budget.snapshotBudget ?? budget.byteBudget
-        guard snapshotCap > 0 else { return true }
-        let projectedTotal = Self.saturatingSum(
-            max(0, budget.ordinaryBytes),
-            max(0, budget.sharedABytes),
-            existing.bytes,
-            max(0, incomingBytes)
-        )
-        if projectedTotal > budget.byteBudget { return true }
-        let projectedSnapshots = Self.saturatingSum(
-            max(0, budget.snapshotBytes),
-            existing.snapshotBytes,
-            max(0, incomingSnapshotBytes)
-        )
-        return projectedSnapshots > snapshotCap
+        guard let room = budget.remaining, incomingBytes >= 0, incomingSnapshotBytes >= 0 else { return true }
+        return incomingBytes > room.bytes - existing.bytes ||
+            incomingSnapshotBytes > room.snapshots - existing.snapshotBytes
     }
 
     public func shouldCaptureOnColdStart(
@@ -355,18 +400,9 @@ extension PrefillTailSlotReducer {
         allowStore: Bool = true,
         maxBytes: Int? = nil
     ) -> Bool {
-        guard allowStore,
-              candidate.bytes > 0,
-              candidate.offset > 0,
-              candidate.stride > 0,
-              candidate.offset <= candidate.tokens.count,
-              candidate.offset.isMultiple(of: candidate.stride)
-        else {
-            return false
-        }
-        let room = availableTailRoom(budget: budget, replacingExisting: true)
-        let cap = maxBytes.map { min(room, max(0, $0)) } ?? room
-        guard candidate.bytes <= cap else { return false }
+        guard allowStore, candidate.isValid, let room = budget.remaining,
+              candidate.bytes <= min(room.bytes, maxBytes ?? room.bytes),
+              candidate.snapshotBytes <= room.snapshots else { return false }
         slot = candidate
         return true
     }
@@ -377,6 +413,8 @@ extension PrefillTailSlotReducer {
         guard request.context.allowStore,
               !request.context.modelModified,
               let existing = slot,
+              existing.identity.strideKind == request.schedule.strideKind,
+              existing.family == request.context.family,
               existing.epoch == request.context.epoch,
               existing.cacheFence == request.context.cacheFence,
               existing.namespace == request.namespace
@@ -390,9 +428,7 @@ extension PrefillTailSlotReducer {
                   checkpointOffset: existing.offset,
                   checkpointStride: existing.stride,
                   forkIndex: effectiveForkIndex,
-                  isBalanced: request.schedule.isBalanced,
-                  hasExplicitStepSize: request.schedule.hasExplicitStepSize,
-                  defaultStep: request.schedule.defaultStep
+                  schedule: request.schedule
               )
         else {
             return nil
@@ -413,7 +449,7 @@ extension PrefillTailSlotReducer {
     public mutating func evictSlot() -> Int {
         guard let existing = slot else { return 0 }
         slot = nil
-        evictions += 1
+        evictions = Self.saturatingAdd(evictions, 1)
         return existing.bytes
     }
 
@@ -474,14 +510,11 @@ extension PrefillTailSlotReducer {
 }
 
 extension PrefillTailSlotReducer {
-    public mutating func recordOrdinaryMiss() {
-        misses += 1
-    }
-
-    public mutating func recordTailHit(convertingOrdinaryMiss: Bool = true) {
-        hits += 1
-        if convertingOrdinaryMiss, misses > 0 {
-            misses -= 1
+    public mutating func recordResolvedAccess(tailHit: Bool) {
+        if tailHit {
+            hits = Self.saturatingAdd(hits, 1)
+        } else {
+            misses = Self.saturatingAdd(misses, 1)
         }
     }
 
@@ -511,9 +544,5 @@ private extension PrefillTailSlotReducer {
 
     static func saturatingSum(_ a: Int, _ b: Int, _ c: Int) -> Int {
         saturatingAdd(saturatingAdd(a, b), c)
-    }
-
-    static func saturatingSum(_ a: Int, _ b: Int, _ c: Int, _ d: Int) -> Int {
-        saturatingAdd(saturatingSum(a, b, c), d)
     }
 }
