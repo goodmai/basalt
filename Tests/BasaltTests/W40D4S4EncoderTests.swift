@@ -60,8 +60,37 @@ struct W40D4S4EncoderTests {
     }
 
     @Test
+    func centeredEncodingAndLegacyPayload() throws {
+        let signal = (0 ..< 128).map { self.signal($0) }
+        let encoded = try D4S4MathCore.quantizeRows(signal, rows: 1, columns: 128)
+        let table = encoded.table
+        try #require(table.count == 1024)
+        let points = stride(from: 0, to: table.count, by: 4).map {
+            SIMD4<Int8>(table[$0], table[$0 + 1], table[$0 + 2], table[$0 + 3])
+        }
+        #expect(Set(points).count == 256)
+        #expect(points.first == .zero)
+        for lane in 0 ..< 4 {
+            #expect(points[169...].reduce(0) { $0 + Int($1[lane]) } == 0)
+            let power = points[169...].reduce(0) { $0 + Int($1[lane]) * Int($1[lane]) }
+            #expect(abs(Double(power) - 217.5) <= 7)
+        }
+        let legacy = D4S4MathCore.canonicalCodebook()
+        let oldPayload = D4S4Payload(
+            codes: [UInt8](repeating: 255, count: 32), rowScales: [1], ladderIndices: [0],
+            ladder: [Float](repeating: 1, count: 16), table: legacy, shape: encoded.shape)
+        let decoded = try D4S4MathCore.dequantizeRows(oldPayload)
+        #expect(legacy != table)
+        #expect(Array(decoded.prefix(4)) == [1, -2, -2, 1])
+    }
+
+    @Test
     func canonicalShellRangesAndZeroTie() throws {
-        let table = D4S4MathCore.canonicalCodebook()
+        var values = [Float](repeating: 0, count: 256)
+        values[129] = Float.greatestFiniteMagnitude
+        values[130] = Float.leastNonzeroMagnitude
+        let result = try D4S4MathCore.quantizeRows(values, rows: 2, columns: 128)
+        let table = result.table
         let ends = [1, 25, 49, 145, 169, 256]
         try #require(table.count == 1024)
         for i in 0 ..< 256 {
@@ -69,10 +98,6 @@ struct W40D4S4EncoderTests {
             let norm = table[(i * 4) ..< (i * 4 + 4)].reduce(0) { $0 + Int($1) * Int($1) }
             #expect(norm == 2 * shell)
         }
-        var values = [Float](repeating: 0, count: 256)
-        values[129] = Float.greatestFiniteMagnitude
-        values[130] = Float.leastNonzeroMagnitude
-        let result = try D4S4MathCore.quantizeRows(values, rows: 2, columns: 128)
         let decoded = try D4S4MathCore.dequantizeRows(result)
         #expect(result.codes.prefix(32).allSatisfy { $0 == 0 })
         #expect(result.ladderIndices[0] == 0)

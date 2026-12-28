@@ -72,34 +72,7 @@ public enum D4S4MathCore {
     }
 
     public static func canonicalCodebook() -> [Int8] {
-        var candidates: [(normSq: Int, v: (Int8, Int8, Int8, Int8))] = []
-        candidates.reserveCapacity(320)
-        for a in -3 ... 3 {
-            for b in -3 ... 3 {
-                for c in -3 ... 3 {
-                    for d in -3 ... 3 {
-                        let sum = a + b + c + d
-                        let normSq = a * a + b * b + c * c + d * d
-                        if (sum & 1) == 0, normSq <= 10 {
-                            candidates.append((normSq, (Int8(a), Int8(b), Int8(c), Int8(d))))
-                        }
-                    }
-                }
-            }
-        }
-        candidates.sort { lhs, rhs in
-            if lhs.normSq != rhs.normSq { return lhs.normSq < rhs.normSq }
-            return lhs.v < rhs.v
-        }
-        var flat = [Int8]()
-        flat.reserveCapacity(D4S4Constants.codebookSize * D4S4Constants.valuesPerCode)
-        for item in candidates.prefix(D4S4Constants.codebookSize) {
-            flat.append(item.v.0)
-            flat.append(item.v.1)
-            flat.append(item.v.2)
-            flat.append(item.v.3)
-        }
-        return flat
+        D4S4Codebook.legacy
     }
 
     public static func canonicalLadder() -> [Float] {
@@ -181,7 +154,7 @@ public enum D4S4MathCore {
                 path: "d4s4",
                 reason: "D4S4 quantization rejects non-finite (NaN/Inf) weights")
         }
-        let table = canonicalCodebook()
+        let table = D4S4Codebook.centered
         let ladder = canonicalLadder()
         let groupsPerRow = columns / D4S4Constants.columnsPerLadderScale
         let codesPerRow = columns / D4S4Constants.valuesPerCode
