@@ -404,12 +404,15 @@ public final class NemotronLightningModel: Module, LLMModel, KVCacheDimensionPro
             Self.advanceMambaOffsets(in: cache, by: 1)
             return was1D ? compiled.logits.squeezed(axis: 0) : compiled.logits
         }
+        if let fused = forwardFusedPrefillLogits(ids: ids, was1D: was1D, cache: cache) {
+            return fused
+        }
         let innerCache = Self.backingCache(for: cache)
-        let logits = backing.model(inputs, cache: innerCache)
+        let logits = backing.model(ids, cache: innerCache)
         if let cache {
             Self.advanceMambaOffsets(in: cache, by: seqLen)
         }
-        return logits
+        return was1D ? logits.squeezed(axis: 0) : logits
     }
 
     public func callAsFunction(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?) -> LMOutput {

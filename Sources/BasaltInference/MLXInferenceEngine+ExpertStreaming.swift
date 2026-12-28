@@ -259,6 +259,10 @@ extension MLXInferenceEngine {
             logger.info("Edge0 pack: \(directory.lastPathComponent) runs group-latent MoE experts with SSD-resident PLE")
             return edge0
         }
+        if let packed = try await NativePackedLoader.loadContainer(from: directory) {
+            logger.info("Native packed weights: \(directory.lastPathComponent) loaded natively")
+            return packed
+        }
         if let turbo4 = try await LAMQTurbo4NativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
             logger.info("LAMQ Turbo4 weights: \(directory.lastPathComponent) runs RHT+4bit Metal quantizedMatmul kernels")
             return turbo4

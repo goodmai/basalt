@@ -12,27 +12,34 @@ package enum PTQWeightPreprocessor {
         recipe: QuantizationRecipe,
         bits: Int,
         groupSize: Int
-    ) throws(BasaltError) -> MLXArray {
-        guard weight.ndim == 2, weight.dtype.isFloatingPoint else { return weight }
+    ) async throws -> MLXArray {
+        guard recipe.isPTQRecipe, weight.ndim == 2, weight.dtype.isFloatingPoint else { return weight }
+        try Task.checkCancellation()
         let rows = weight.dim(0)
         let cols = weight.dim(1)
         let host = contiguous(weight.asType(.float32)).asArray(Float.self)
         let params = PTQGroupParams(bits: bits, groupSize: groupSize, iterations: defaultIterations)
-        let processed: [Float]
-        switch recipe {
-        case .autoRound:
-            processed = try AutoRoundRecipeCore.optimize(weights: host, rows: rows, cols: cols, params: params).quantized
-        case .omniQuant:
-            processed = try OmniQuantRecipeCore.optimizeLWC(weights: host, rows: rows, cols: cols, params: params).quantized
-        case .spinQuant:
-            processed = try applySpinQuant(weights: host, rows: rows, cols: cols, bits: bits, groupSize: groupSize)
-        default:
-            return weight
-        }
+        let tiles = try PTQHostTiles(weights: host, rows: rows, cols: cols, recipe: recipe, params: params)
+        let processed = try await tiles.run()
         return MLXArray(processed, [rows, cols]).asType(weight.dtype)
     }
 
-    private static func spinQuantBlockDim(cols: Int) -> Int {
+    static func process(
+        _ host: [Float], rows: Int, cols: Int, recipe: QuantizationRecipe, params: PTQGroupParams
+    ) throws(BasaltError) -> [Float] {
+        switch recipe {
+        case .autoRound:
+            return try AutoRoundRecipeCore.optimize(weights: host, rows: rows, cols: cols, params: params).quantized
+        case .omniQuant:
+            return try OmniQuantRecipeCore.optimizeLWC(weights: host, rows: rows, cols: cols, params: params).quantized
+        case .spinQuant:
+            return try applySpinQuant(weights: host, rows: rows, cols: cols, bits: params.bits, groupSize: params.groupSize)
+        default:
+            throw .modelConfigurationInvalid(path: "ptq", reason: "Expected a PTQ recipe")
+        }
+    }
+
+    static func spinQuantBlockDim(cols: Int) -> Int {
         if cols <= maxSpinQuantBlockDim { return cols }
         for candidate in [64, 32, 16, 8] where cols.isMultiple(of: candidate) {
             return candidate
@@ -90,7 +97,7 @@ package enum PTQWeightPreprocessor {
 }
 
 extension WeightConverter {
-    package func runWithPTQRecipe(source: URL, output: URL, recipe: QuantizationRecipe) throws -> Summary {
+    package func runWithPTQRecipe(source: URL, output: URL, recipe: QuantizationRecipe) async throws -> Summary {
         try Self.checkOutput(output, source: source)
         let configURL = source.appending(component: "config.json")
         guard let config = ModelCache.config(at: source) else {
@@ -120,7 +127,7 @@ extension WeightConverter {
             let injectedBiases = lora?.willInjectMissingBiases(existingKeys: layout.shardOf) ?? false
             try converter.copySidecars(from: source, to: output, config: config, hasInjectedBiases: injectedBiases)
             try Self.stampPTQRecipe(recipe, in: output)
-            var summary = try converter.streamWithPTQRecipe(layout, lora: lora, recipe: recipe, to: output)
+            var summary = try await converter.streamWithPTQRecipe(layout, lora: lora, recipe: recipe, to: output)
             summary.plan = bitPlan
             return summary
         } catch {
@@ -142,15 +149,17 @@ extension WeightConverter {
         lora: AdapterWeightMerger?,
         recipe: QuantizationRecipe,
         to output: URL
-    ) throws -> Summary {
+    ) async throws -> Summary {
         var writer = ShardWriter(directory: output, maxBytes: maxShardBytes, metadata: ["format": format == .hf ? "pt" : "mlx"])
         var summary = Summary()
         for shard in layout.shards {
+            try Task.checkCancellation()
             var arrays = try loadArrays(url: shard)
             for key in arrays.keys.sorted() where !layout.isCompanion(key) {
+                try Task.checkCancellation()
                 guard let tensor = arrays.removeValue(forKey: key) else { continue }
                 let packed = try layout.packed(key, taking: &arrays)
-                let baseOutputs = try convertPTQTensor(
+                let baseOutputs = try await convertPTQTensor(
                     key, tensor, packed: packed, lora: lora,
                     sourceQuantized: layout.quantization != nil, recipe: recipe)
                 let outputs = try Self.appendingInjectedBias(
@@ -165,6 +174,7 @@ extension WeightConverter {
                 try writer.add(outputs)
             }
         }
+        try Task.checkCancellation()
         summary.shards = try writer.finish()
         try finishGroupChoices(summary, output: output)
         return summary
@@ -177,7 +187,7 @@ extension WeightConverter {
         lora: AdapterWeightMerger?,
         sourceQuantized: Bool,
         recipe: QuantizationRecipe
-    ) throws -> [String: MLXArray] {
+    ) async throws -> [String: MLXArray] {
         let isWeight = key.hasSuffix(".weight")
         let base = isWeight ? String(key.dropLast(".weight".count)) : key
         let special = specialFormat(key, tensor, packed: packed, sourceQuantized: sourceQuantized)
@@ -197,13 +207,13 @@ extension WeightConverter {
         let (bits, groupSize) = ptqBitsAndGroup(special: special, target: target)
         let preprocessed: MLXArray
         if weight.ndim == 2 {
-            preprocessed = try PTQWeightPreprocessor.apply(
+            preprocessed = try await PTQWeightPreprocessor.apply(
                 weight: weight, recipe: recipe, bits: bits, groupSize: groupSize)
         } else {
             var slices: [MLXArray] = []
             slices.reserveCapacity(weight.dim(0))
             for expert in 0 ..< weight.dim(0) {
-                slices.append(try PTQWeightPreprocessor.apply(
+                slices.append(try await PTQWeightPreprocessor.apply(
                     weight: weight[expert], recipe: recipe, bits: bits, groupSize: groupSize))
             }
             preprocessed = stacked(slices, axis: 0)

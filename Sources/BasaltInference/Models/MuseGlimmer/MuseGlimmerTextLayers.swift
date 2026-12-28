@@ -47,6 +47,7 @@ package final class MuseGlimmerTextMLP: Module, UnaryLayer {
     @ModuleInfo(key: "down_proj") var downProj: Linear
 
     let fusedGateUp = MuseGlimmerFusedLinearGroup()
+    package var pulsarDecodeEnabled: Bool = true
 
     package init(_ config: MuseGlimmerTextConfiguration) {
         self._gateProj.wrappedValue = Linear(config.hiddenSize, config.intermediateSize, bias: false)
@@ -57,6 +58,12 @@ package final class MuseGlimmerTextMLP: Module, UnaryLayer {
 
     package var fusedTraceState: [Module] { fusedGateUp.traceState }
     package func invalidateFusedCache() { fusedGateUp.invalidateFusedCache() }
+
+    package func setPulsarDecodeEnabled(_ enabled: Bool) {
+        guard pulsarDecodeEnabled != enabled else { return }
+        pulsarDecodeEnabled = enabled
+        invalidateCompiledTraces()
+    }
 
     @discardableResult
     package func prepareFusedPacks(installViews: Bool) -> Bool {
@@ -113,7 +120,35 @@ package final class MuseGlimmerTextMLP: Module, UnaryLayer {
     }
 
     package func callAsFunction(_ x: MLXArray) -> MLXArray {
-        downProj(MuseGlimmerFusedProjections.projectGateUpSwiGLU(x, gate: gateProj, up: upProj, cache: fusedGateUp, training: training))
+        let hidden = projectGateUpSwiGLU(x)
+        if pulsarDecodeEnabled, !training, let fast = PulsarDecodeDispatch.projectIfEligible(hidden, layer: downProj) {
+            return fast
+        }
+        return downProj(hidden)
+    }
+
+    private func projectGateUpSwiGLU(_ x: MLXArray) -> MLXArray {
+        guard pulsarDecodeEnabled, !training, x.ndim > 0, x.dim(-1) > 0, x.size > 0 else {
+            return MuseGlimmerFusedProjections.projectGateUpSwiGLU(x, gate: gateProj, up: upProj, cache: fusedGateUp, training: training)
+        }
+        _ = fusedGateUp.prepare([gateProj, upProj])
+        let rows = x.size / x.dim(-1)
+        if rows <= MuseGlimmerFusedLinearGroup.defaultMaxFusedRows,
+           let fused = fusedGateUp.traceState.first as? QuantizedLinear,
+           gateProj.weight.dim(0) + upProj.weight.dim(0) == fused.weight.dim(0),
+           let combined = PulsarDecodeDispatch.projectIfEligible(x, layer: fused) {
+            let parts = split(combined, indices: [gateProj.weight.dim(0)], axis: -1)
+            return silu(parts[0]) * parts[1]
+        }
+        let canUseFused = rows <= MuseGlimmerFusedLinearGroup.defaultMaxFusedRows && !fusedGateUp.traceState.isEmpty
+        if !canUseFused, rows <= PulsarDecodeDispatch.maxDispatchRows,
+           gateProj is QuantizedLinear || upProj is QuantizedLinear,
+           !(gateProj is MACaQQuantizedLinear), !(upProj is MACaQQuantizedLinear) {
+            let g = PulsarDecodeDispatch.projectIfEligible(x, layer: gateProj) ?? gateProj(x)
+            let u = PulsarDecodeDispatch.projectIfEligible(x, layer: upProj) ?? upProj(x)
+            return silu(g) * u
+        }
+        return MuseGlimmerFusedProjections.projectGateUpSwiGLU(x, gate: gateProj, up: upProj, cache: fusedGateUp, training: training)
     }
 }
 
@@ -145,6 +180,7 @@ package final class MuseGlimmerTextAttention: Module {
     let qkNormRoPEConfig: MuseGlimmerQKNormRoPEConfig
     let rope: RoPE?
     let fusedQKVGate = MuseGlimmerFusedLinearGroup()
+    package var pulsarDecodeEnabled: Bool = true
 
     package init(_ config: MuseGlimmerTextConfiguration, layerIndex: Int) {
         self.layerIndex = layerIndex
@@ -174,6 +210,12 @@ package final class MuseGlimmerTextAttention: Module {
 
     package var fusedTraceState: [Module] { fusedQKVGate.traceState }
     package func invalidateFusedCache() { fusedQKVGate.invalidateFusedCache() }
+
+    package func setPulsarDecodeEnabled(_ enabled: Bool) {
+        guard pulsarDecodeEnabled != enabled else { return }
+        pulsarDecodeEnabled = enabled
+        invalidateCompiledTraces()
+    }
 
     @discardableResult
     package func prepareFusedPacks(installViews: Bool) -> Bool {
@@ -285,7 +327,7 @@ extension MuseGlimmerTextAttention {
     ) -> (queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray) {
         let (batch, length) = (x.dim(0), x.dim(1))
         let linears = MuseGlimmerQKVGateLinears(query: queryProj, key: keyProj, value: valueProj, gate: gateProj)
-        let projected = MuseGlimmerFusedProjections.projectQKVAndGate(x, linears: linears, cache: fusedQKVGate, training: training)
+        let projected = projectQKVAndGate(x, linears: linears)
         let q4 = projected.q.reshaped(batch, length, heads, headDimensions)
         let k4 = projected.k.reshaped(batch, length, kvHeads, headDimensions)
         let values = projected.v.reshaped(batch, length, kvHeads, headDimensions).transposed(0, 2, 1, 3)
@@ -293,8 +335,56 @@ extension MuseGlimmerTextAttention {
         return (rotated.queries, rotated.keys, values, projected.gate)
     }
 
+    private func projectQKVAndGate(
+        _ x: MLXArray,
+        linears: MuseGlimmerQKVGateLinears
+    ) -> (q: MLXArray, k: MLXArray, v: MLXArray, gate: MLXArray) {
+        guard pulsarDecodeEnabled, !training, x.ndim > 0, x.dim(-1) > 0, x.size > 0 else {
+            return MuseGlimmerFusedProjections.projectQKVAndGate(x, linears: linears, cache: fusedQKVGate, training: training)
+        }
+        let all = linears.asArray
+        _ = fusedQKVGate.prepare(all)
+        let rows = x.size / x.dim(-1)
+        if let fusedOut = projectFusedQKVAndGateWithPulsar(x, rows: rows) {
+            return fusedOut
+        }
+        let canUseFused = rows <= MuseGlimmerFusedLinearGroup.defaultMaxFusedRows && !fusedQKVGate.traceState.isEmpty
+        if !canUseFused, rows <= PulsarDecodeDispatch.maxDispatchRows,
+           all.contains(where: { $0 is QuantizedLinear }),
+           !all.contains(where: { $0 is MACaQQuantizedLinear }) {
+            return (
+                PulsarDecodeDispatch.projectIfEligible(x, layer: queryProj) ?? queryProj(x),
+                PulsarDecodeDispatch.projectIfEligible(x, layer: keyProj) ?? keyProj(x),
+                PulsarDecodeDispatch.projectIfEligible(x, layer: valueProj) ?? valueProj(x),
+                PulsarDecodeDispatch.projectIfEligible(x, layer: gateProj) ?? gateProj(x)
+            )
+        }
+        return MuseGlimmerFusedProjections.projectQKVAndGate(x, linears: linears, cache: fusedQKVGate, training: training)
+    }
+
+    private func projectFusedQKVAndGateWithPulsar(
+        _ x: MLXArray,
+        rows: Int
+    ) -> (q: MLXArray, k: MLXArray, v: MLXArray, gate: MLXArray)? {
+        guard rows <= MuseGlimmerFusedLinearGroup.defaultMaxFusedRows,
+              let fused = fusedQKVGate.traceState.first as? QuantizedLinear
+        else { return nil }
+        let qEnd = queryProj.weight.dim(0)
+        let kEnd = qEnd + keyProj.weight.dim(0)
+        let vEnd = kEnd + valueProj.weight.dim(0)
+        guard vEnd + gateProj.weight.dim(0) == fused.weight.dim(0),
+              let combined = PulsarDecodeDispatch.projectIfEligible(x, layer: fused)
+        else { return nil }
+        let parts = split(combined, indices: [qEnd, kEnd, vEnd], axis: -1)
+        return (parts[0], parts[1], parts[2], parts[3])
+    }
+
     package func finishGatedOutput(_ attended: MLXArray, gate: MLXArray) -> MLXArray {
-        outputProj(MuseGlimmerMetalKernels.gatedOutput(attended, gate: gate))
+        let gated = MuseGlimmerMetalKernels.gatedOutput(attended, gate: gate)
+        if pulsarDecodeEnabled, !training, let fast = PulsarDecodeDispatch.projectIfEligible(gated, layer: outputProj) {
+            return fast
+        }
+        return outputProj(gated)
     }
 
     package func attend(
@@ -396,6 +486,13 @@ package final class MuseGlimmerTextDecoderLayer: Module {
     }
 
     var postAttnFusedTraceState: [Module] { selfAttention.fusedTraceState + mlp.fusedTraceState }
+    package var isPulsarDecodeEnabled: Bool { selfAttention.pulsarDecodeEnabled && mlp.pulsarDecodeEnabled }
+
+    package func setPulsarDecodeEnabled(_ enabled: Bool) {
+        selfAttention.setPulsarDecodeEnabled(enabled)
+        mlp.setPulsarDecodeEnabled(enabled)
+        invalidateCompiledTraces()
+    }
 
     package func invalidateFusedCache() {
         selfAttention.invalidateFusedCache()

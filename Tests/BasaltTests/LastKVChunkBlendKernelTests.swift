@@ -104,11 +104,11 @@ private enum LastKVChunkBlendTestSupport {
         let current = try cache.appendCurrent(layerIndex: attn.layerIdx, keys: keys, values: values)
         var allK: [MLXArray] = []
         var allV: [MLXArray] = []
-        if let older = cache.olderDeepSlice(), older.keys.dim(2) > 0 {
+        if let older = try cache.olderDeepSlice(), older.keys.dim(2) > 0 {
             allK.append(older.keys)
             allV.append(older.values * attn.deepVScale.asType(values.dtype).reshaped(1, -1, 1, 1))
         }
-        if let prevDeep = cache.previousDeepSlice(), prevDeep.keys.dim(2) > 0 {
+        if let prevDeep = try cache.previousDeepSlice(), prevDeep.keys.dim(2) > 0 {
             let prevK = try #require(cache.previousKeys[attn.layerIdx])
             let prevV = try #require(cache.previousValues[attn.layerIdx])
             let blended = LastKVChunkBlendMetalKernel.blendPreviousChunkKV(

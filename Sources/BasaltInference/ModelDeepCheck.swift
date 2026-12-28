@@ -49,15 +49,16 @@ package struct ModelDeepCheck: Codable, Sendable {
             switch headers[shard] {
             case .success(let header)?:
                 tensors.merge(header.tensors) { _, new in new }
-                if metadata.isEmpty { metadata = header.metadata }
+                try NativeCheckpointConfiguration.mergeMetadata(header.metadata, into: &metadata, shard: shard)
             case .failure(let problem)?:
                 load.append("\(shard): \(problem.message)")
             case nil:
                 load.append("\(shard): header not fetched")
             }
         }
+        let lamqManifest = try await fetch(LAMQUniversalConverter.manifestFileName)
         if load.isEmpty {
-            load = await loadProblems(configuration: configuration, tensors: tensors, metadata: metadata)
+            load = await loadProblems(configuration: configuration, tensors: tensors, metadata: metadata, lamqManifest: lamqManifest)
         }
 
         let template = templateProblems(
@@ -67,7 +68,7 @@ package struct ModelDeepCheck: Codable, Sendable {
 
         return ModelDeepCheck(
             repoId: repoId, folder: prefix.isEmpty ? nil : String(prefix.dropLast()),
-            modelType: try? JSONDecoder.json5().decode(BaseConfiguration.self, from: configuration).modelType,
+            modelType: try? modelConfiguration(configuration, lamqManifest: lamqManifest).base.modelType,
             shards: shards.count, tensors: tensors.count, bytesFetched: await hub.bytesFetched,
             load: load, template: template)
     }
@@ -85,24 +86,37 @@ package struct ModelDeepCheck: Codable, Sendable {
         return pool
     }
 
-    static func loadProblems(configuration: Data, tensors: [String: ModelInspector.Tensor], metadata: [String: String]) async -> [String] {
+    private static func modelConfiguration(
+        _ data: Data, lamqManifest: Data?
+    ) throws -> (base: BaseConfiguration, packedLoader: NativePackedLoader?, json: [String: Any]) {
+        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        let packedLoader = try NativePackedLoader(json, lamqManifest: lamqManifest)
+        let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: packedLoader?.configData ?? data)
+        return (base, packedLoader, json)
+    }
+
+    static func loadProblems(
+        configuration: Data, tensors: [String: ModelInspector.Tensor], metadata: [String: String], lamqManifest: Data? = nil
+    ) async -> [String] {
         await MLXInferenceEngine.registerAliases()
         let base: BaseConfiguration
+        let packedLoader: NativePackedLoader?
+        let json: [String: Any]
         do {
-            base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: configuration)
+            (base, packedLoader, json) = try modelConfiguration(configuration, lamqManifest: lamqManifest)
         } catch {
             return ["config.json: \(MLXInferenceEngine.briefly(error))"]
         }
-        let json = (try? JSONSerialization.jsonObject(with: configuration)) as? [String: Any] ?? [:]
         let mxDType = HFBlockFP8NativeLoader.isExportedMXFP8(json) && HFBlockFP8NativeLoader.hasMXFP8Storage(Array(tensors.keys))
             ? HFBlockFP8NativeLoader.resolveTargetDType(from: json) : nil
         var candidates: [[String]] = []
         for registry in [VLMTypeRegistry.shared, LLMTypeRegistry.shared] {
             guard await registry.contains(base.modelType) else { continue }
             do {
-                let model = try await registry.createModel(configuration: configuration, modelType: base.modelType)
+                let model = try await registry.createModel(configuration: packedLoader?.configData ?? configuration, modelType: base.modelType)
                 let problems = parameterProblems(
-                    model, tensors: tensors, metadata: metadata, quantization: base.perLayerQuantization, mxDType: mxDType)
+                    model, tensors: tensors, metadata: metadata, quantization: base.perLayerQuantization,
+                    mxDType: mxDType, packedLoader: packedLoader)
                 if problems.isEmpty { return [] }
                 candidates.append(problems)
             } catch {
@@ -114,11 +128,18 @@ package struct ModelDeepCheck: Codable, Sendable {
 
     static func parameterProblems(
         _ model: LanguageModel, tensors: [String: ModelInspector.Tensor], metadata: [String: String],
-        quantization: BaseConfiguration.PerLayerQuantization?, mxDType: DType? = nil
+        quantization: BaseConfiguration.PerLayerQuantization?, mxDType: DType? = nil,
+        packedLoader: NativePackedLoader? = nil
     ) -> [String] {
         let zeros = tensors.mapValues { MLXArray.zeros($0.shape, dtype: dtype($0.dtype)) }
         let weights: [String: MLXArray]
-        if let mxDType {
+        if let packedLoader {
+            do {
+                weights = try packedLoader.prepare(zeros, metadata: metadata, model: model, headersOnly: true)
+            } catch {
+                return [MLXInferenceEngine.briefly(error)]
+            }
+        } else if let mxDType {
             do {
                 weights = try HFBlockFP8NativeLoader.prepareMXFP8Weights(zeros, metadata: metadata, model: model, dtype: mxDType)
             } catch {

@@ -99,11 +99,11 @@ extension UniversalSourceReader {
             }
             for (k, rawJSON) in header.metadata where k.hasPrefix(FisherQuantHiFloat4MLX.metadataPrefix) {
                 let base = String(k.dropFirst(FisherQuantHiFloat4MLX.metadataPrefix.count))
-                guard result[base] == nil else {
-                    throw .weightsCorrupted(path: url.path, reason: "duplicate HiFloat4 metadata for \(base)")
-                }
                 guard let decoded = try? decoder.decode(HiFloat4TensorMeta.self, from: Data(rawJSON.utf8)) else {
                     throw .weightsCorrupted(path: url.path, reason: "invalid HiFloat4 metadata for \(base)")
+                }
+                if let previous = result[base], previous != decoded {
+                    throw .weightsCorrupted(path: url.path, reason: "conflicting HiFloat4 metadata for \(base)")
                 }
                 try validateLayout(decoded.layout, key: base, shardPath: url.path)
                 result[base] = decoded

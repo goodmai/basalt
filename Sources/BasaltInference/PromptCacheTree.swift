@@ -6,12 +6,11 @@ import Synchronization
 
 final class PromptCache {
     var tailStride: Int?
+    var tailSchedule: Qwen4TailScheduleKind = .balanced
     let layers: [KVCache]
     var state: LMOutput.State?
 
-    init(_ layers: [KVCache]) {
-        self.layers = layers
-    }
+    init(_ layers: [KVCache]) { self.layers = layers }
 
     var tokenCount: Int {
         layers.map(\.offset).min() ?? 0
@@ -130,14 +129,15 @@ struct PromptCacheTree {
         roots[namespace].map { Self.walk(from: $0, along: tokens).reduce(0) { $0 + $1.used } } ?? 0
     }
 
-    mutating func lease(_ namespace: String, for prompt: [Int], countsAccess: Bool = true, pagedBlockTokens: Int? = nil) -> PromptCacheLease? {
+    mutating func lease(_ namespace: String, for prompt: [Int], countsAccess: Bool = true, deferMiss: Bool = false, pagedBlockTokens: Int? = nil) -> PromptCacheLease? {
+        let recordsMiss = countsAccess && !deferMiss
         guard let root = roots[namespace] else {
-            if countsAccess { misses += 1 }
+            if recordsMiss { misses += 1 }
             return nil
         }
         let path = HybridPrefixSnapshot.restorable(Self.walk(from: root, along: Array(prompt.dropLast())))
         guard let last = path.last else {
-            if countsAccess { misses += 1 }
+            if recordsMiss { misses += 1 }
             return nil
         }
         let deepest = last.node
@@ -249,7 +249,6 @@ struct PromptCacheTree {
             current = visited.parent
         }
     }
-
 }
 
 extension PromptCacheTree {
@@ -338,9 +337,8 @@ extension PromptCacheTree {
     }
 
     mutating func evict() {
-        if qwenTail != nil, byteCount > byteBudget || needsSnapshotEviction {
-            qwenTail = nil
-            evictions += 1
+        if qwenTail != nil, byteCount + sharedA.byteCount > byteBudget || needsSnapshotEviction {
+            _ = dropQwenTail()
         }
         while byteCount > byteBudget || leafCount > leafLimit || needsSnapshotEviction, let victim = evictionVictim() {
             evictions += 1
@@ -407,12 +405,10 @@ extension PromptCacheTree {
         var path = Self.walk(from: root, along: tokens)
         let matched = path.reduce(0) { $0 + $1.used }
         guard matched < tokens.count else {
-            if let last = path.last { keepSnapshot(snapshot, at: last) }
+            if let last = path.last { keepSnapshot(snapshot, at: last, along: path) }
             return
         }
-        guard !shouldSkipRewindStore(under: path, incoming: tokens, matched: matched, maxSuffix: rewindKeepMaxSuffix) else {
-            return
-        }
+        guard !shouldSkipRewindStore(under: path, incoming: tokens, matched: matched, maxSuffix: rewindKeepMaxSuffix) else { return }
         guard admitsLeaf(after: path) else { return }
         let range = matched ..< tokens.count
         let snapshotBytes = snapshot?.bytes ?? 0
@@ -447,30 +443,31 @@ extension PromptCacheTree {
     }
 
     private mutating func prepareRoom(for incoming: ByteCount, snapshotBytes: ByteCount, preserving path: [Step]) {
+        if qwenTail != nil, byteCount + sharedA.byteCount + incoming > byteBudget || exceedsSnapshotBudget(by: snapshotBytes) {
+            _ = dropQwenTail()
+        }
         if byteCount + sharedA.byteCount + incoming > byteBudget {
             sharedA.trim(to: max(0, byteBudget - byteCount - incoming))
         }
-        let overBytes = byteCount + incoming > byteBudget
-        let overSnapshots = snapshotBytes > 0 && (snapshotByteBudget.map { snapshotByteCount + snapshotBytes > $0 } ?? false)
-        guard overBytes || overSnapshots else { return }
+        guard byteCount + incoming > byteBudget || exceedsSnapshotBudget(by: snapshotBytes) else { return }
         for step in path { step.node.pins += 1 }
         defer { for step in path { step.node.pins -= 1 } }
         _ = makeRoom(incoming, snapshotBytes: snapshotBytes)
         sharedA.trim(to: max(0, byteBudget - byteCount - incoming))
     }
 
-    private mutating func keepSnapshot(_ snapshot: RecurrentSnapshot?, at last: Step) {
+    private mutating func keepSnapshot(_ snapshot: RecurrentSnapshot?, at last: Step, along path: [Step]) {
         if let snapshot {
             if snapshot.bytes > byteBudget { return }
             if let snapshotByteBudget, snapshot.bytes > snapshotByteBudget { return }
         }
         let node = snapshot == nil || last.used == last.node.tokens.count ? last.node : split(last.node, at: last.used)
         if node.snapshot == nil, let snapshot {
-            if let snapshotByteBudget, snapshotByteCount + snapshot.bytes > snapshotByteBudget {
-                node.pins += 1
-                defer { node.pins -= 1 }
-                _ = makeRoom(0, snapshotBytes: snapshot.bytes)
-                guard snapshotByteCount + snapshot.bytes <= snapshotByteBudget else { return }
+            let preserve = Array(path.dropLast()) + [(node, node.tokens.count)]
+            prepareRoom(for: snapshot.bytes, snapshotBytes: snapshot.bytes, preserving: preserve)
+            guard byteCount + sharedA.byteCount + snapshot.bytes <= byteBudget, !exceedsSnapshotBudget(by: snapshot.bytes) else {
+                merge(node)
+                return
             }
             node.snapshot = snapshot
             byteCount += snapshot.bytes
@@ -505,6 +502,7 @@ extension PromptCacheTree {
         touch(node)
         retireSnapshots(above: node)
         evict()
+        if byteCount + sharedA.byteCount > byteBudget { sharedA.trim(to: max(0, byteBudget - byteCount)) }
     }
 }
 
@@ -580,6 +578,18 @@ extension PromptCacheTree {
         guard hits > 0 else { return }
         hits -= 1
         misses += 1
+    }
+
+    mutating func settleDeferredAccess(hit: Bool) {
+        if hit { hits += 1 } else { misses += 1 }
+    }
+
+    @discardableResult
+    mutating func dropQwenTail() -> ByteCount {
+        guard let tail = qwenTail else { return .zero }
+        qwenTail = nil
+        evictions += 1
+        return tail.bytes
     }
 
     mutating func recordRetokenizedMismatch() {

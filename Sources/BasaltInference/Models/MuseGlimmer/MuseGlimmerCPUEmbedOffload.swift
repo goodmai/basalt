@@ -11,11 +11,15 @@ public struct MuseGlimmerCPUEmbedTelemetrySnapshot: Sendable, Codable, Equatable
     public let gpuFallbackHits: Int
 
     public var totalCPUHits: Int {
-        cpuDenseGatherHits + cpuAffineGatherHits
+        Int(clamping: Int128(max(0, cpuDenseGatherHits)) + Int128(max(0, cpuAffineGatherHits)))
     }
 
     public var totalLookups: Int {
-        totalCPUHits + gpuFallbackHits
+        Int(
+            clamping: Int128(max(0, cpuDenseGatherHits))
+                + Int128(max(0, cpuAffineGatherHits))
+                + Int128(max(0, gpuFallbackHits))
+        )
     }
 
     public init(
@@ -23,9 +27,27 @@ public struct MuseGlimmerCPUEmbedTelemetrySnapshot: Sendable, Codable, Equatable
         cpuAffineGatherHits: Int = 0,
         gpuFallbackHits: Int = 0
     ) {
-        self.cpuDenseGatherHits = cpuDenseGatherHits
-        self.cpuAffineGatherHits = cpuAffineGatherHits
-        self.gpuFallbackHits = gpuFallbackHits
+        self.cpuDenseGatherHits = max(0, cpuDenseGatherHits)
+        self.cpuAffineGatherHits = max(0, cpuAffineGatherHits)
+        self.gpuFallbackHits = max(0, gpuFallbackHits)
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let dense = try container.decode(Int.self, forKey: .cpuDenseGatherHits)
+        let affine = try container.decode(Int.self, forKey: .cpuAffineGatherHits)
+        let fallback = try container.decode(Int.self, forKey: .gpuFallbackHits)
+        guard dense >= 0, affine >= 0, fallback >= 0 else {
+            throw DecodingError.dataCorrupted(
+                DecodingError.Context(
+                    codingPath: container.codingPath,
+                    debugDescription: "MuseGlimmerCPUEmbedTelemetrySnapshot counters must be non-negative"
+                )
+            )
+        }
+        self.cpuDenseGatherHits = dense
+        self.cpuAffineGatherHits = affine
+        self.gpuFallbackHits = fallback
     }
 
     enum CodingKeys: String, CodingKey {
@@ -177,7 +199,7 @@ extension MuseGlimmerCPUEmbedOffload {
         memory: CPUEmbeddingMemorySnapshot,
         thresholds: CPUEmbeddingOffloadThresholds = .standard
     ) -> CPUEmbeddingOffloadDecision {
-        evaluatePolicy(
+        return evaluatePolicy(
             for: model.model.embedTokens,
             tieWordEmbeddings: model.configuration.tieWordEmbeddings,
             memory: memory,
@@ -370,5 +392,87 @@ extension MuseGlimmerCPUEmbedOffload {
         let normed = model.model.embedNorm(embedded)
         let logits = model.forward(inputs: nil, cache: cache, inputEmbedding: normed)
         return was1D ? logits.squeezed(axis: 0) : logits
+    }
+}
+
+extension MuseGlimmerCPUEmbedOffload {
+    public static func shouldOffload(
+        for embedding: Embedding,
+        tieWordEmbeddings: Bool,
+        memory: CPUEmbeddingMemorySnapshot,
+        thresholds: CPUEmbeddingOffloadThresholds = .standard
+    ) -> Bool {
+        guard canGatherOnCPU(embedding) else { return false }
+        return evaluatePolicy(
+            for: embedding,
+            tieWordEmbeddings: tieWordEmbeddings,
+            memory: memory,
+            thresholds: thresholds
+        ).shouldOffload
+    }
+
+    public static func shouldOffload(
+        for model: MuseGlimmerTextModel,
+        memory: CPUEmbeddingMemorySnapshot,
+        thresholds: CPUEmbeddingOffloadThresholds = .standard
+    ) -> Bool {
+        shouldOffload(
+            for: model.model.embedTokens,
+            tieWordEmbeddings: model.configuration.tieWordEmbeddings,
+            memory: memory,
+            thresholds: thresholds
+        )
+    }
+
+    public static func liveMemorySnapshot(
+        for model: MuseGlimmerTextModel,
+        drafterBytes: Int64 = 0,
+        kvAndScratchBytes: Int64 = 0,
+        workingSetBytes: Int64? = nil
+    ) -> CPUEmbeddingMemorySnapshot {
+        let workingSet = workingSetBytes ?? Int64(PromptCacheBudget.gpuWorkingSet().rawValue)
+        let resident = model.parameters().flattened().reduce(Int64(0)) { acc, item in
+            let (next, overflow) = acc.addingReportingOverflow(Int64(item.1.nbytes))
+            return overflow ? Int64.max : next
+        }
+        return CPUEmbeddingMemorySnapshot(
+            recommendedWorkingSetBytes: workingSet,
+            residentModelBytes: resident,
+            drafterBytes: max(0, drafterBytes),
+            kvAndScratchBytes: max(0, kvAndScratchBytes)
+        )
+    }
+}
+
+extension MuseGlimmerTextModel {
+    public var cpuEmbedOffloadDecision: CPUEmbeddingOffloadDecision? { model.cpuEmbedOffloadDecision }
+    public var isCPUEmbedOffloadEnabled: Bool { model.usesCPUEmbedOffload }
+
+    @discardableResult
+    public func configureCPUEmbedOffload(
+        memory: CPUEmbeddingMemorySnapshot? = nil,
+        thresholds: CPUEmbeddingOffloadThresholds = .standard
+    ) -> CPUEmbeddingOffloadDecision {
+        let snapshot = memory ?? MuseGlimmerCPUEmbedOffload.liveMemorySnapshot(for: self)
+        let decision = MuseGlimmerCPUEmbedOffload.evaluatePolicy(for: self, memory: snapshot, thresholds: thresholds)
+        let active = MuseGlimmerCPUEmbedOffload.shouldOffload(for: self, memory: snapshot, thresholds: thresholds)
+        if active {
+            model.setCPUEmbedOffloadDecision(decision)
+        } else {
+            let reason: CPUEmbeddingOffloadRefusalReason
+            if case .keepOnGPU(let refusal) = decision {
+                reason = refusal
+            } else {
+                reason = .invalidTableGeometry
+            }
+            model.setCPUEmbedOffloadDecision(.keepOnGPU(reason: reason))
+        }
+        invalidateCompiledTraces()
+        return model.cpuEmbedOffloadDecision ?? decision
+    }
+
+    public func setCPUEmbedOffload(_ decision: CPUEmbeddingOffloadDecision?) {
+        model.setCPUEmbedOffloadDecision(decision)
+        invalidateCompiledTraces()
     }
 }

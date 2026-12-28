@@ -122,8 +122,14 @@ enum HybridPrefixSnapshot {
                         return try scratch.prepare(
                             model: model, input: slice, cache: cache.layers, state: &state, prefill: headPrefill)
                     }
-                    if plan.tailBudget > 0, first, state == nil, let qwen = model as? Qwen4MoeVLModel {
+                    if plan.tailBudget > 0, first, state == nil, let qwen = model as? any Qwen4TailObservable {
                         return try qwen.prepareTail(slice, cache: cache, prefill: headPrefill, budget: plan.tailBudget, anchors: &anchors)
+                    }
+                    if reused > 0, range.lowerBound == reused, state == nil,
+                       cache.tailStride != nil, cache.tailSchedule == .fixedStep,
+                       let qwenExp = model as? Qwen4ExpModel
+                    {
+                        return try qwenExp.prepareResumedFixedTail(slice, cache: cache.layers, prefill: headPrefill)
                     }
                     return try model.prepare(slice, cache: cache.layers, state: state, prefill: headPrefill)
                 }

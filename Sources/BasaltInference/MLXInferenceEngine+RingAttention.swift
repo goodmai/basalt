@@ -103,13 +103,16 @@ extension MLXInferenceEngine {
     }
 
     public func shutdownDistributedRing() async {
+        let epoch = modelEpoch
         for (_, launch) in launches {
             await Self.settle(launch.task, cancelled: true)
+            guard epoch == modelEpoch else { return }
         }
         guard let current = state.attached?.container else { return }
         await current.performEvaluating(nonSendable: ()) { context, _ in
             context.ringSession?.shutdown()
         }
+        guard epoch == modelEpoch else { return }
         await current.update { $0.ringSession = nil }
     }
 

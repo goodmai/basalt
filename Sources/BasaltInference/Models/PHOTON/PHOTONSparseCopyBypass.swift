@@ -2,6 +2,13 @@ import BasaltCore
 import MLX
 import MLXNN
 
+package struct PHOTONSparseCopyAttentionStep {
+    package let output: MLXArray
+    package let attentionWeights: MLXArray
+    package let sinkWeights: MLXArray?
+    package let allowedKeyUpperBound: Int
+}
+
 final class PHOTONSparseCopyBypass: Module {
     let spec: PHOTONSparseCopySpec
     @ModuleInfo(key: "q_in_norm") var queryInputNorm: RMSNorm
@@ -54,18 +61,66 @@ final class PHOTONSparseCopyBypass: Module {
         return history.map { concatenated([$0, positions], axis: 1) } ?? positions
     }
 
-    func callAsFunction(_ hidden: MLXArray, history: MLXArray) -> MLXArray {
+    func callAsFunction(_ hidden: MLXArray, history: MLXArray, allowedKeyUpperBound: Int? = nil) -> MLXArray {
+        let fullLength = history.dim(1)
+        let visibleLength = allowedKeyUpperBound.map { max(0, min($0, fullLength)) } ?? fullLength
+        guard fullLength >= spec.minimumDistance, visibleLength > 0 else { return hidden }
+        let offset = fullLength - hidden.dim(1)
+        let queries = makeRotatedQueries(hidden, offset: offset)
+        let attention = PHOTONSparseCopyAttention(
+            spec: spec,
+            history: history,
+            sink: sinkLogit,
+            allowedKeyUpperBound: allowedKeyUpperBound
+        )
+        return applyAttentionOutput(attention(queries), to: hidden)
+    }
+
+    package func evaluateWithWeights(
+        _ hidden: MLXArray,
+        history: MLXArray,
+        allowedKeyUpperBound: Int? = nil
+    ) -> PHOTONSparseCopyAttentionStep {
         let batch = hidden.dim(0)
         let length = hidden.dim(1)
-        let offset = history.dim(1) - length
-        guard history.dim(1) >= spec.minimumDistance else { return hidden }
+        let fullLength = history.dim(1)
+        let visibleLength = allowedKeyUpperBound.map { max(0, min($0, fullLength)) } ?? fullLength
+        guard fullLength >= spec.minimumDistance, visibleLength > 0 else {
+            let zeroWeights = MLXArray.zeros([batch, spec.queryHeads, length, fullLength], dtype: .float32)
+            let sinkWeights = sinkLogit != nil ? MLXArray.ones([batch, spec.queryHeads, length, 1], dtype: .float32) : nil
+            return PHOTONSparseCopyAttentionStep(
+                output: hidden,
+                attentionWeights: zeroWeights,
+                sinkWeights: sinkWeights,
+                allowedKeyUpperBound: visibleLength
+            )
+        }
+        let queries = makeRotatedQueries(hidden, offset: fullLength - length)
+        let attention = PHOTONSparseCopyAttention(
+            spec: spec,
+            history: history,
+            sink: sinkLogit,
+            allowedKeyUpperBound: allowedKeyUpperBound
+        )
+        let evaluated = attention.evaluateWithWeights(queries)
+        return PHOTONSparseCopyAttentionStep(
+            output: applyAttentionOutput(evaluated.result, to: hidden),
+            attentionWeights: evaluated.weights,
+            sinkWeights: evaluated.sinkWeights,
+            allowedKeyUpperBound: visibleLength
+        )
+    }
+
+    private func makeRotatedQueries(_ hidden: MLXArray, offset: Int) -> MLXArray {
         let projected = queryProjection(queryInputNorm(hidden))
-        let queries = queryNorm(projected.reshaped(batch, length, spec.queryHeads, spec.headDimension))
-        let attention = PHOTONSparseCopyAttention(spec: spec, history: history, sink: sinkLogit)
-        let result = attention(rotate(queries, offset: offset + 1))
+        let queries = queryNorm(projected.reshaped(hidden.dim(0), hidden.dim(1), spec.queryHeads, spec.headDimension))
+        return rotate(queries, offset: offset + 1)
+    }
+
+    private func applyAttentionOutput(_ result: MLXArray, to hidden: MLXArray) -> MLXArray {
         let gate = tanh(gateAlpha.asType(.float32)).asType(result.dtype)
         let gated = spec.perHeadGate ? result * gate.reshaped(1, spec.queryHeads, 1, 1) : result
-        let flat = gated.transposed(0, 2, 1, 3).reshaped(batch, length, spec.queryWidth)
+        let flat = gated.transposed(0, 2, 1, 3).reshaped(hidden.dim(0), hidden.dim(1), spec.queryWidth)
         let output = outputProjection(flat)
         let delta = spec.perHeadGate ? output : output * gate
         return hidden + delta.asType(hidden.dtype)
@@ -109,38 +164,83 @@ private struct PHOTONSparseCopyAttention {
     let spec: PHOTONSparseCopySpec
     let history: MLXArray
     let sink: MLXArray?
+    let fullLength: Int
+    let visibleLength: Int
+
+    init(spec: PHOTONSparseCopySpec, history: MLXArray, sink: MLXArray?, allowedKeyUpperBound: Int?) {
+        self.spec = spec
+        let total = history.dim(1)
+        self.fullLength = total
+        let limit = allowedKeyUpperBound.map { max(0, min($0, total)) } ?? total
+        self.visibleLength = limit
+        self.history = limit < total ? history[0..., ..<limit, 0..., 0...] : history
+        self.sink = sink
+    }
 
     private var scale: Float { 1 / Float(spec.headDimension).squareRoot() }
-    private var length: Int { history.dim(1) }
 
     func callAsFunction(_ queries: MLXArray) -> MLXArray {
+        run(queries, captureWeights: false).result
+    }
+
+    func evaluateWithWeights(_ queries: MLXArray) -> (result: MLXArray, weights: MLXArray, sinkWeights: MLXArray?) {
+        let out = run(queries, captureWeights: true)
+        let fallback = MLXArray.zeros([queries.dim(0), spec.queryHeads, queries.dim(2), fullLength], dtype: .float32)
+        return (out.result, out.weights ?? fallback, out.sinkWeights)
+    }
+
+    private func run(
+        _ queries: MLXArray,
+        captureWeights: Bool
+    ) -> (result: MLXArray, weights: MLXArray?, sinkWeights: MLXArray?) {
         let keys = groupHeads(plane: 1)
         let values = groupHeads(plane: 2)
         let blocks = blockMeans(keys)
         let transposed = keys.asType(.float32).transposed(0, 1, 3, 2)
         let count = queries.dim(2)
         var parts = [MLXArray]()
+        var weightParts = [MLXArray]()
+        var sinkParts = [MLXArray]()
         for start in stride(from: 0, to: count, by: 64) {
             let stop = min(count, start + 64)
             let q = queries[0..., 0..., start ..< stop, 0...].asType(.float32)
-            let mask = allowed(q, blocks: blocks, offset: length - count + start)
+            let mask = allowed(q, blocks: blocks, offset: fullLength - count + start)
             let scores = matmul(q, transposed) * scale
-            let weights = normalizedScores(scores, mask: mask.expandedDimensions(axis: 1))
-            parts.append(matmul(weights.asType(values.dtype), values))
+            let normalized = normalizedScores(scores, mask: mask.expandedDimensions(axis: 1))
+            parts.append(matmul(normalized.weights.asType(values.dtype), values))
+            if captureWeights {
+                weightParts.append(paddedFullWeights(normalized.weights))
+                if let sinkChunk = normalized.sinkWeights {
+                    sinkParts.append(sinkChunk)
+                }
+            }
         }
-        return parts.count == 1 ? parts[0] : concatenated(parts, axis: 2)
+        let result = parts.count == 1 ? parts[0] : concatenated(parts, axis: 2)
+        guard captureWeights else { return (result, nil, nil) }
+        let weights = weightParts.count == 1 ? weightParts[0] : concatenated(weightParts, axis: 2)
+        let sinkWeights = sinkParts.isEmpty ? nil : (sinkParts.count == 1 ? sinkParts[0] : concatenated(sinkParts, axis: 2))
+        return (result, weights, sinkWeights)
+    }
+
+    private func paddedFullWeights(_ weights: MLXArray) -> MLXArray {
+        guard visibleLength < fullLength else { return weights }
+        let pad = MLXArray.zeros(
+            [weights.dim(0), weights.dim(1), weights.dim(2), fullLength - visibleLength],
+            dtype: weights.dtype
+        )
+        return concatenated([weights, pad], axis: -1)
     }
 
     private func groupHeads(plane: Int) -> MLXArray {
         let kv = history[0..., 0..., plane, 0...]
-            .reshaped(history.dim(0), length, spec.keyValueHeads, spec.headDimension)
+            .reshaped(history.dim(0), visibleLength, spec.keyValueHeads, spec.headDimension)
             .transposed(0, 2, 1, 3)
         let groups = spec.queryHeads / spec.keyValueHeads
         return groups > 1 ? repeated(kv, count: groups, axis: 1) : kv
     }
 
     private func blockMeans(_ keys: MLXArray) -> MLXArray? {
-        let count = length / spec.blockSize
+        let count = visibleLength / spec.blockSize
         guard count > spec.topKBlocks, spec.topKBlocks > 0 else { return nil }
         let chunks = keys[0..., 0..., ..<(count * spec.blockSize), 0...]
             .reshaped(keys.dim(0), keys.dim(1), count, spec.blockSize, spec.headDimension)
@@ -148,17 +248,18 @@ private struct PHOTONSparseCopyAttention {
     }
 
     private func allowed(_ q: MLXArray, blocks: MLXArray?, offset: Int) -> MLXArray {
-        let positions = MLXArray(0 ..< length)
+        let positions = MLXArray(0 ..< visibleLength)
         let ends = MLXArray(offset ..< (offset + q.dim(2))) + (2 - spec.minimumDistance)
-        let end = MLX.maximum(ends, 0).reshaped(1, -1, 1)
+        let clamped = visibleLength < fullLength ? MLX.minimum(MLX.maximum(ends, 0), visibleLength) : MLX.maximum(ends, 0)
+        let end = clamped.reshaped(1, -1, 1)
         let local = (positions .< end) .&& (positions .>= end - spec.localWindow)
-        let count = length / spec.blockSize
+        let count = visibleLength / spec.blockSize
         guard count > 0, spec.topKBlocks > 0 else { return local }
         let blockEnds = MLXArray(1 ... count) * spec.blockSize
         let valid = blockEnds .<= end
         let selected = blocks.map { chooseBlocks(q, keys: $0, valid: valid) } ?? valid
         let tokens = repeated(selected, count: spec.blockSize, axis: -1)
-        let missing = length - count * spec.blockSize
+        let missing = visibleLength - count * spec.blockSize
         guard missing > 0 else { return local .|| tokens }
         let tail = MLXArray.zeros([tokens.dim(0), tokens.dim(1), missing], dtype: .bool)
         return local .|| concatenated([tokens, tail], axis: -1)
@@ -173,14 +274,18 @@ private struct PHOTONSparseCopyAttention {
         return valid .&& putAlong(all, top, values: picked, axis: -1)
     }
 
-    private func normalizedScores(_ scores: MLXArray, mask: MLXArray) -> MLXArray {
+    private func normalizedScores(
+        _ scores: MLXArray,
+        mask: MLXArray
+    ) -> (weights: MLXArray, sinkWeights: MLXArray?) {
         let masked = MLX.where(mask, scores, MLXArray(Float(-1e9)))
         if let sink {
             let shape = [scores.dim(0), spec.queryHeads, scores.dim(2), 1]
             let extra = broadcast(sink.asType(.float32).reshaped(1, -1, 1, 1), to: shape)
             let logits = concatenated([masked, extra], axis: -1)
-            return softmax(logits, axis: -1)[.ellipsis, ..<length]
+            let probs = softmax(logits, axis: -1)
+            return (probs[.ellipsis, ..<visibleLength], probs[.ellipsis, visibleLength...])
         }
-        return softmax(masked, axis: -1) * mask.asType(.float32)
+        return (softmax(masked, axis: -1) * mask.asType(.float32), nil)
     }
 }

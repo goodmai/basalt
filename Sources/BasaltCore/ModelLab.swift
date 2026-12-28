@@ -38,6 +38,10 @@ public protocol ModelLab: ModelResearch {
     func importOverlay(_ manifest: OverlayManifest, gate: GateRequest?) async throws(BasaltError) -> AdapterVerdict
     func composeAdapters(_ request: AdapterComposeRequest) async throws(BasaltError) -> AdapterComposeResult
     func distillAdditiveEBM(_ request: AdditiveEBMDistillRequest) async throws(BasaltError) -> AdditiveEBMDistillReport
+    func runHereticParetoAbliterate(
+        _ request: HereticParetoRequest,
+        allowedOutputRoots: [URL]?
+    ) async throws(BasaltError) -> HereticParetoResponse
     func runSelfEdit(
         _ request: SelfEditRunRequest,
         editor: (any EditSessionEditor)?,
@@ -126,6 +130,12 @@ extension ModelLab {
     }
     public func distillAdditiveEBM(_ request: AdditiveEBMDistillRequest) async throws(BasaltError) -> AdditiveEBMDistillReport {
         throw Self.unavailable("additive EBM distillation")
+    }
+    public func runHereticParetoAbliterate(
+        _ request: HereticParetoRequest,
+        allowedOutputRoots: [URL]?
+    ) async throws(BasaltError) -> HereticParetoResponse {
+        throw Self.unavailable("heretic pareto abliteration")
     }
     public func runSelfEdit(
         _ request: SelfEditRunRequest,

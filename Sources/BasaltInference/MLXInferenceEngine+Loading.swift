@@ -171,27 +171,24 @@ extension MLXInferenceEngine {
 
     public func load(modelPath: String) async throws(BasaltError) {
         logger.trace("Loading model from path: \(modelPath)")
+        let previous = modelEpoch
         await Self.registerAliases()
+        guard previous == modelEpoch else { return }
         let (directory, modelType, gaugeRoPE) = try resolveLoadTarget(modelPath)
-        if container != nil { await unloadCurrentModel() }
+        if warmingContainer != nil {
+            guard let retired = await unloadCurrentModel(), retired == modelEpoch else { return }
+        }
         do { try faults.check(.unload) } catch { throw await Self.loadFailure(error, modelPath: modelPath) }
         record(.loadStarted(path: modelPath))
         let epoch = modelEpoch
         do {
             try faults.check(.load)
-            if let gpuCacheLimit = configuration.gpuCacheLimit {
-                Memory.cacheLimit = gpuCacheLimit
-                appliedCacheLimit = gpuCacheLimit
-            }
-            let rope = ropeSourceWithStatus(directory, modelType: modelType, modelPath: modelPath)
-            let (source, assistantPlan) = (rope.url, mtpAssistantPlan(target: directory, source: rope.url, modelPath: modelPath))
-            let loaded = try await loadContainer(from: source, reserving: assistantPlan.reserveBytes)
-            let modelConfig = ModelCache.config(at: directory)
-            let computedActiveBytes = try await prepareLoadedModel(loaded, config: modelConfig, modelPath: modelPath, directory: source)
-            try await probe(loaded, directory: source, modelPath: modelPath)
-            let (supportsBatch, specialClosers) = await loaded.perform { (BatchedTokenIterator.supportsBatchedDecode($0.model), Self.specialThinkingClosers($0.tokenizer)) }
-            let capabilities = ModelCapabilities.of(modelType: modelType)?.resolving(supportsBatchedDecode: supportsBatch)
-            let drafts = await loadMTPDrafterIfEnabled(for: loaded, directory: source, modelPath: modelPath, capabilities: capabilities, plan: assistantPlan)
+            guard let staged = try await loadModelAndDrafterWithResidencyGuard(
+                directory: directory, modelType: modelType, modelPath: modelPath, epoch: epoch
+            ), epoch == modelEpoch else { return }
+            let (source, assistantPlan, loaded) = (staged.source, staged.assistantPlan, staged.loaded)
+            let (modelConfig, computedActiveBytes) = (ModelCache.config(at: directory), staged.computedActiveBytes)
+            let (specialClosers, capabilities, drafts) = (staged.specialClosers, staged.capabilities, staged.drafts)
             let keepsState = drafts ? await loaded.perform { $0.mtpDrafter is any StatefulMTPDrafterModel } : false
             let transcribes = await loaded.perform { $0.model is any SpeechRecognitionModel }
             let steering = await Self.reasoningEffortSteering(in: loaded)
@@ -206,7 +203,7 @@ extension MLXInferenceEngine {
                 imageToken: Self.imageToken(in: modelConfig),
                 transcribesAudio: transcribes, prefillScratch: prefillScratch(at: directory),
                 fusedPrefillD512Plan: FusedPrefillD512Plan.detect(config: modelConfig, nax: PrefillAttentionScratch.deviceHasNAX),
-                ropeStatus: rope.status, gaugeRoPE: gaugeRoPE.layout, gaugeRoPECodecs: gaugeRoPE.codecs,
+                ropeStatus: staged.ropeStatus, gaugeRoPE: gaugeRoPE.layout, gaugeRoPECodecs: gaugeRoPE.codecs,
                 tucker3dCodecs: tucker3dCodecs,
                 coDesignHints: CoDesignModelHints(configJSON: modelConfig),
                 reasoningEffortSteering: steering)
@@ -220,6 +217,7 @@ extension MLXInferenceEngine {
             try await connectDistributedRingIfNeeded(loaded, directory: source, epoch: epoch)
             guard epoch == modelEpoch else { return }
             await startResidencyKeepAliveIfNeeded()
+            guard epoch == modelEpoch else { return }
             record(.warmed(epoch))
             logLoadedSummary(directory: directory)
         } catch {
@@ -232,7 +230,8 @@ extension MLXInferenceEngine {
 }
 
 extension MLXInferenceEngine {
-    private func prepareLoadedModel(_ loaded: ModelContainer, config: [String: Any]?, modelPath: String, directory: URL? = nil) async throws -> UInt64 {
+    func prepareLoadedModel(_ loaded: ModelContainer, config: [String: Any]?, modelPath: String, directory: URL? = nil) async throws -> UInt64 {
+        let epoch = modelEpoch
         let cfg = configuration
         let installExpertTap = cfg.expertRoutingTelemetry && telemetry != nil
         let expertsPerToken = config.flatMap(ActiveWeightEstimator.resolveExpertsPerToken)
@@ -262,6 +261,7 @@ extension MLXInferenceEngine {
             }
             return (activeBytes, Self.resolveTurnToken(in: $0.tokenizer))
         }
+        guard epoch == modelEpoch else { return activeBytes }
         resolvedMessageTurnToken = turnToken
         try await attachFWEMIfConfigured(loaded)
         return activeBytes
@@ -289,6 +289,7 @@ extension MLXInferenceEngine {
         fingerprint: String? = nil, modelDescription: String = ""
     ) async {
         record(.loadStarted(path: modelDescription))
+        let epoch = modelEpoch
         let steering = await Self.reasoningEffortSteering(in: container)
         let (supportsBatch, specialClosers) = await container.perform {
             (BatchedTokenIterator.supportsBatchedDecode($0.model), Self.specialThinkingClosers($0.tokenizer))
@@ -298,7 +299,7 @@ extension MLXInferenceEngine {
             profile: profile, samplingDefaults: samplingDefaults, controlTokens: controlTokens,
             specialThinkingClosers: specialClosers,
             fingerprint: fingerprint, description: modelDescription, capabilities: capabilities,
-            reasoningEffortSteering: steering), epoch: modelEpoch)
+            reasoningEffortSteering: steering), epoch: epoch)
     }
 }
 
@@ -483,6 +484,7 @@ extension MLXInferenceEngine {
 
     func wireWorkingSet(epoch: ModelEpoch? = nil) async {
         let expected = epoch ?? modelEpoch
+        guard expected == modelEpoch else { return }
         await releaseWiredMemory()
         guard configuration.wiresWorkingSet, expected == modelEpoch else { return }
         let ticket = WiredMemoryTicket(size: Int(PromptCacheBudget.gpuWorkingSet().rawValue), policy: WiredMaxPolicy(), kind: .active)

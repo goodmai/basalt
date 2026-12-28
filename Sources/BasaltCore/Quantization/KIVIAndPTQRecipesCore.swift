@@ -229,11 +229,27 @@ private struct GroupRange {
 }
 
 private struct ClipPair { let alpha: Float; let beta: Float }
-private struct GroupEval { var quantized: [Float]; var mse: Double; var scale: Float; var lo: Float; var hi: Float }
+private struct GroupEval { let quantized: [Float]; let mse: Double; let scale: Float; let lo: Float; let hi: Float }
 private struct GroupSolveInput { let slice: [Float]; let qMax: Float; let colStart: Int }
 private struct ClipSearchCtx {
     let values: [Float]; let range: GroupRange; let qMax: Float
     let minClip: Float; let offsets: [Float]?; let diagWeights: [Float]?
+
+    func evaluate(_ clip: ClipPair, keepValues: Bool = false) -> GroupEval {
+        let lo = range.mid + clip.beta * range.rLo
+        let hi = range.mid + clip.alpha * range.rHi
+        let scale = (hi - lo) > 1e-12 ? (hi - lo) / qMax : 0
+        var output = [Float](repeating: 0, count: keepValues ? values.count : 0)
+        var loss = 0.0
+        for i in values.indices {
+            let value = values[i]
+            let dq = scale > 0 ? lo + min(max(((value - lo) / scale + (offsets?[i] ?? 0)).rounded(), 0), qMax) * scale : lo
+            if keepValues { output[i] = dq }
+            let error = Double(dq - value)
+            loss += Double(diagWeights?[i] ?? 1) * error * error
+        }
+        return GroupEval(quantized: output, mse: loss, scale: scale, lo: lo, hi: hi)
+    }
 }
 
 private enum PTQGroupMath {
@@ -252,32 +268,13 @@ private enum PTQGroupMath {
         }
     }
 
-    static func evaluate(values: [Float], range: GroupRange, clip: ClipPair, qMax: Float, offsets: [Float]?) -> GroupEval {
-        let lo = range.mid + clip.beta * range.rLo
-        let hi = range.mid + clip.alpha * range.rHi
-        let scale = (hi - lo) > 1e-12 ? (hi - lo) / qMax : 0
-        var qOut = [Float](repeating: 0, count: values.count)
-        var errSum: Double = 0
-        for idx in 0 ..< values.count {
-            let dq = scale > 0 ? lo + min(max(((values[idx] - lo) / scale + (offsets?[idx] ?? 0)).rounded(), 0), qMax) * scale : lo
-            qOut[idx] = dq
-            let d = Double(dq - values[idx])
-            errSum += d * d
-        }
-        return GroupEval(quantized: qOut, mse: errSum, scale: scale, lo: lo, hi: hi)
-    }
-
-    static func weightedMSE(_ original: [Float], _ candidate: [Float], diag: [Float]?) -> Double {
-        var total: Double = 0
-        for idx in 0 ..< original.count {
-            let err = Double(candidate[idx] - original[idx])
-            total += Double(diag?[idx] ?? 1.0) * err * err
-        }
-        return total
-    }
-
     static func meanSquaredError(_ a: [Float], _ b: [Float]) -> Float {
-        a.isEmpty ? 0 : Float(weightedMSE(a, b, diag: nil) / Double(a.count))
+        var total = 0.0
+        for index in a.indices {
+            let error = Double(b[index] - a[index])
+            total += error * error
+        }
+        return a.isEmpty ? 0 : Float(total / Double(a.count))
     }
 
     static func runGroups(weights: [Float], rows: Int, cols: Int, params: PTQGroupParams, solver: (GroupSolveInput) -> (GroupEval, GroupEval)) -> PTQQuantizationResult {
@@ -285,7 +282,7 @@ private enum PTQGroupMath {
         let gSize = min(params.groupSize, cols)
         var baseline = [Float](repeating: 0, count: weights.count)
         var quantized = [Float](repeating: 0, count: weights.count)
-        var groups: [GroupEval] = []
+        var groups: [(scale: Float, lo: Float, hi: Float)] = []
         for r in 0 ..< rows {
             let rowStart = r * cols
             var cStart = 0
@@ -297,7 +294,7 @@ private enum PTQGroupMath {
                     baseline[rowStart + cStart + i] = baseG.quantized[i]
                     quantized[rowStart + cStart + i] = optG.quantized[i]
                 }
-                groups.append(optG)
+                groups.append((optG.scale, optG.lo, optG.hi))
                 cStart = cEnd
             }
         }
@@ -333,18 +330,16 @@ public enum AutoRoundRecipeCore {
 
     private static func optimizeGroup(_ values: [Float], qMax: Float, params: PTQGroupParams, diag: [Float]?) -> (GroupEval, GroupEval) {
         let range = GroupRange(values)
-        var base = PTQGroupMath.evaluate(values: values, range: range, clip: ClipPair(alpha: 1, beta: 1), qMax: qMax, offsets: nil)
-        base.mse = PTQGroupMath.weightedMSE(values, base.quantized, diag: diag)
-        guard !range.isConstant, params.iterations > 0 else { return (base, base) }
+        let minClip = min(max(params.minClipFactor, 0.05), 1.0)
+        let initial = ClipSearchCtx(values: values, range: range, qMax: qMax, minClip: minClip, offsets: nil, diagWeights: diag)
+        let base = initial.evaluate(ClipPair(alpha: 1, beta: 1), keepValues: true)
+        guard !range.isConstant, params.iterations > 1 else { return (base, base) }
         var best = base
+        var cur = base
         var (alpha, beta): (Float, Float) = (1.0, 1.0)
         var offsets = [Float](repeating: 0, count: values.count)
-        let minClip = min(max(params.minClipFactor, 0.05), 1.0)
-        for step in 0 ..< params.iterations {
+        for step in 0 ..< (params.iterations - 1) {
             let lr = params.learningRate * Float(params.iterations - step) / Float(params.iterations)
-            let cur = PTQGroupMath.evaluate(values: values, range: range, clip: ClipPair(alpha: alpha, beta: beta), qMax: qMax, offsets: offsets)
-            let curMSE = PTQGroupMath.weightedMSE(values, cur.quantized, diag: diag)
-            if curMSE < best.mse { best = GroupEval(quantized: cur.quantized, mse: curMSE, scale: cur.scale, lo: cur.lo, hi: cur.hi) }
             for i in 0 ..< values.count {
                 let g = (cur.quantized[i] - values[i]) * (diag?[i] ?? 1.0) * cur.scale
                 if g > 0 { offsets[i] = max(offsets[i] - lr, -0.5) }
@@ -353,6 +348,8 @@ public enum AutoRoundRecipeCore {
             let ctx = ClipSearchCtx(values: values, range: range, qMax: qMax, minClip: minClip, offsets: offsets, diagWeights: diag)
             alpha = stepClip(ctx: ctx, clip: ClipPair(alpha: alpha, beta: beta), isAlpha: true, stepSize: lr)
             beta = stepClip(ctx: ctx, clip: ClipPair(alpha: alpha, beta: beta), isAlpha: false, stepSize: lr)
+            cur = ctx.evaluate(ClipPair(alpha: alpha, beta: beta), keepValues: true)
+            if cur.mse < best.mse { best = cur }
         }
         return (base, best)
     }
@@ -362,9 +359,7 @@ public enum AutoRoundRecipeCore {
         let (down, up) = (max(cur - stepSize, ctx.minClip), min(cur + stepSize, 1.0))
         let dClip = isAlpha ? ClipPair(alpha: down, beta: clip.beta) : ClipPair(alpha: clip.alpha, beta: down)
         let uClip = isAlpha ? ClipPair(alpha: up, beta: clip.beta) : ClipPair(alpha: clip.alpha, beta: up)
-        let dEval = PTQGroupMath.evaluate(values: ctx.values, range: ctx.range, clip: dClip, qMax: ctx.qMax, offsets: ctx.offsets)
-        let uEval = PTQGroupMath.evaluate(values: ctx.values, range: ctx.range, clip: uClip, qMax: ctx.qMax, offsets: ctx.offsets)
-        return PTQGroupMath.weightedMSE(ctx.values, dEval.quantized, diag: ctx.diagWeights) <= PTQGroupMath.weightedMSE(ctx.values, uEval.quantized, diag: ctx.diagWeights) ? down : up
+        return ctx.evaluate(dClip).mse <= ctx.evaluate(uClip).mse ? down : up
     }
 }
 
@@ -380,17 +375,18 @@ public enum OmniQuantRecipeCore {
 
     private static func optimizeGroupLWC(_ values: [Float], qMax: Float, params: PTQGroupParams) -> (GroupEval, GroupEval) {
         let range = GroupRange(values)
-        let base = PTQGroupMath.evaluate(values: values, range: range, clip: ClipPair(alpha: 1, beta: 1), qMax: qMax, offsets: nil)
+        let minClip = min(max(params.minClipFactor, 0.05), 1.0)
+        let ctx = ClipSearchCtx(values: values, range: range, qMax: qMax, minClip: minClip, offsets: nil, diagWeights: nil)
+        let base = ctx.evaluate(ClipPair(alpha: 1, beta: 1), keepValues: true)
         guard !range.isConstant, params.iterations > 0 else { return (base, base) }
         var best = base
-        let minClip = min(max(params.minClipFactor, 0.05), 1.0)
         var (gamma, zeta): (Float, Float) = (4.0, 4.0)
         for step in 0 ..< params.iterations {
             let delta = max(0.01, params.learningRate * Float(params.iterations - step) / Float(params.iterations))
             let pair = ClipPair(alpha: max(minClip, sigmoid(gamma)), beta: max(minClip, sigmoid(zeta)))
-            let cur = PTQGroupMath.evaluate(values: values, range: range, clip: pair, qMax: qMax, offsets: nil)
+            let cur = ctx.evaluate(pair, keepValues: true)
             if cur.mse < best.mse { best = cur }
-            let ctx = ClipSearchCtx(values: values, range: range, qMax: qMax, minClip: minClip, offsets: nil, diagWeights: nil)
+            if step == params.iterations - 1 { break }
             gamma = updateLogit(ctx: ctx, current: pair, logit: gamma, delta: delta, isAlpha: true)
             zeta = updateLogit(ctx: ctx, current: pair, logit: zeta, delta: delta, isAlpha: false)
         }
@@ -402,8 +398,8 @@ public enum OmniQuantRecipeCore {
         let (loC, hiC) = (max(ctx.minClip, sigmoid(logit - probe)), max(ctx.minClip, sigmoid(logit + probe)))
         let loP = isAlpha ? ClipPair(alpha: loC, beta: current.beta) : ClipPair(alpha: current.alpha, beta: loC)
         let hiP = isAlpha ? ClipPair(alpha: hiC, beta: current.beta) : ClipPair(alpha: current.alpha, beta: hiC)
-        let loE = PTQGroupMath.evaluate(values: ctx.values, range: ctx.range, clip: loP, qMax: ctx.qMax, offsets: nil)
-        let hiE = PTQGroupMath.evaluate(values: ctx.values, range: ctx.range, clip: hiP, qMax: ctx.qMax, offsets: nil)
+        let loE = ctx.evaluate(loP)
+        let hiE = ctx.evaluate(hiP)
         return max(min(loE.mse < hiE.mse ? (logit - probe * 0.5) : (logit + probe * 0.5), 8.0), -4.0)
     }
 }
@@ -468,10 +464,11 @@ private enum CayleyLinearAlgebra {
     static func matmulRight(_ w: [Float], rows: Int, cols: Int, rhs: [Double]) -> [Double] {
         var out = [Double](repeating: 0, count: rows * cols)
         for r in 0 ..< rows {
-            for c in 0 ..< cols {
-                var sum: Double = 0
-                for k in 0 ..< cols { sum += Double(w[r * cols + k]) * rhs[k * cols + c] }
-                out[r * cols + c] = sum
+            let row = r * cols
+            for k in 0 ..< cols {
+                let left = Double(w[row + k])
+                let right = k * cols
+                for c in 0 ..< cols { out[row + c] += left * rhs[right + c] }
             }
         }
         return out
@@ -493,7 +490,7 @@ public enum SpinQuantRecipeCore {
             z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
             return Double((z ^ (z >> 31)) >> 11) * (2.0 / 9_007_199_254_740_992.0) - 1.0
         }
-        guard let dimSq = checkedProduct(dim, dim) else {
+        guard let dimSq = checkedProduct(dim, dim), checkedProduct(dimSq, MemoryLayout<Double>.stride) != nil else {
             throw .modelConfigurationInvalid(path: "spinquant", reason: "Overflow computing matrix size for dim \(dim)")
         }
         let raw = (0 ..< dimSq).map { _ in nextDouble() }
@@ -542,7 +539,8 @@ public enum SpinQuantRecipeCore {
     }
 
     public static func optimizeCayleyRotation(weights: [Float], rows: Int, cols: Int, steps: Int = 12, learningRate: Double = 0.25) throws(BasaltError) -> [Float] {
-        guard rows > 0, cols > 0, let weightCount = checkedProduct(rows, cols), weights.count == weightCount, steps >= 0 else {
+        guard rows > 0, cols > 0, let weightCount = checkedProduct(rows, cols), weights.count == weightCount,
+              let square = checkedProduct(cols, cols), checkedProduct(square, MemoryLayout<Double>.stride) != nil, steps >= 0 else {
             throw .modelConfigurationInvalid(path: "spinquant", reason: "Invalid parameters for Cayley rotation optimization")
         }
         var rot = CayleyLinearAlgebra.identity(cols)

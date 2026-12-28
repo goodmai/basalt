@@ -20,8 +20,8 @@ public struct NF4PrefillPlan: Sendable, Equatable {
         self.inputs = inputs
         self.groupSize = groupSize
         self.tileM = tileM
-        self.mTiles = (rows + tileM - 1) / tileM
-        self.nTiles = (outputs + 63) / 64
+        self.mTiles = rows > 0 ? (rows - 1) / tileM + 1 : 0
+        self.nTiles = outputs > 0 ? (outputs - 1) / 64 + 1 : 0
         self.dtype = dtype
     }
 }
@@ -111,10 +111,16 @@ extension NF4Metal {
             return nil
         }
         recordPrefillHit()
+        return lookupPrefill(x2d, codes: codes, scales: scales, plan: plan, kernel: nf4PrefillGemmKernel)
+    }
+
+    static func lookupPrefill(
+        _ x2d: MLXArray, codes: MLXArray, scales: MLXArray, plan: NF4PrefillPlan, kernel: MLXFast.MLXFastKernel
+    ) -> MLXArray {
         let meta = MLXArray([
             UInt32(plan.rows), UInt32(plan.outputs), UInt32(plan.inputs), 0, 0, 0, 0, 0,
         ])
-        return nf4PrefillGemmKernel(
+        return kernel(
             [contiguous(x2d), contiguous(codes), contiguous(scales), meta],
             template: [("T", plan.dtype), ("G", plan.groupSize), ("BM", plan.tileM)],
             grid: (plan.nTiles * 128, plan.mTiles, 1),
@@ -132,8 +138,9 @@ extension NF4Metal {
         return dtypes.contains(x2d.dtype) && dtypes.contains(scales.dtype)
     }
 
-    private static func validatedPrefillBounds(rows: Int, outputs: Int, inputs: Int, groupSize: Int) -> Bool {
-        guard rows <= Int(UInt32.max), outputs <= Int(UInt32.max), inputs <= Int(UInt32.max) else {
+    static func validatedPrefillBounds(rows: Int, outputs: Int, inputs: Int, groupSize: Int) -> Bool {
+        guard rows > 0, outputs > 0, inputs > 0, groupSize > 0,
+              rows <= Int(UInt32.max), outputs <= Int(UInt32.max), inputs <= Int(UInt32.max) else {
             return false
         }
         let tileM = rows <= 8 ? 8 : (rows <= 16 ? 16 : 32)
@@ -150,15 +157,17 @@ extension NF4Metal {
     }
 }
 
-private enum NF4MetalPrefillSource {
-    private static let lutAndUnpack = """
+enum NF4MetalPrefillSource {
+    private static let lut = """
         constant float NF4_PREFILL_LUT[16] = {
             -1.0f, -0.6961928009986877f, -0.5250730514526367f, -0.39491748809814453f,
             -0.28444138169288635f, -0.18477343022823334f, -0.09105003625154495f, 0.0f,
             0.07958029955625534f, 0.16093020141124725f, 0.24611230194568634f, 0.33791524171829224f,
             0.44070982933044434f, 0.5626170039176941f, 0.7229568362236023f, 1.0f
         };
+        """
 
+    private static let unpack = """
         inline void nf4_prefill_unpack8(uint word, float scale, threadgroup float* dst) {
             dst[0] = NF4_PREFILL_LUT[word & 15u] * scale;
             dst[1] = NF4_PREFILL_LUT[(word >> 4u) & 15u] * scale;
@@ -171,10 +180,14 @@ private enum NF4MetalPrefillSource {
         }
         """
 
-    static let header = BasaltMetalPrelude.header(
-        features: [.stdlib, .simdgroup, .simdgroupMatrix, .math, .usingNamespaceMetal, .templatedLoads],
-        extra: lutAndUnpack
-    )
+    static let header = makeHeader(lut: lut)
+
+    static func makeHeader(lut: String) -> String {
+        BasaltMetalPrelude.header(
+            features: [.stdlib, .simdgroup, .simdgroupMatrix, .math, .usingNamespaceMetal, .templatedLoads],
+            extra: lut + "\n" + unpack
+        )
+    }
 
     static let gemm = """
         constexpr uint BN = 64u;
@@ -261,7 +274,7 @@ private enum NF4MetalPrefillSource {
                 }
             }
             const ulong k_word = k0 >> 3ul;
-            const ulong k_group = k0 / ulong(G);
+            const ulong k_group = (k0 + ulong(w_word_loc) * 8ul) / ulong(G);
             if (valid_n0) {
                 const uint word0 = basalt_load_u32(w, w_base0 + k_word);
                 const float sc0 = basalt_load_f32(scales, s_base0 + k_group);

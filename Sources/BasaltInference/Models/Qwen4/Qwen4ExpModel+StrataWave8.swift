@@ -201,14 +201,18 @@ extension Qwen4ExpDecoderLayer {
 }
 
 extension Qwen4ExpModel {
-    private func buildPrefillChunkRanges(
+    func buildPrefillChunkRanges(
         total: Int,
         stepSize: Int,
         reserved: Int,
         tailTokens: Int,
-        tailStart: Int
+        tailStart: Int,
+        preserveTrailingSplit: Bool = false
     ) -> [Range<Int>] {
         if total <= stepSize {
+            if preserveTrailingSplit, tailTokens == 0, total > reserved {
+                return [0 ..< (total - reserved)]
+            }
             return (tailTokens > 0 && tailStart > 0 && tailStart < total - 1) ? [0 ..< tailStart] : []
         }
         var ranges: [Range<Int>] = []
@@ -226,21 +230,37 @@ extension Qwen4ExpModel {
         return ranges
     }
 
+    private struct UnpackedPrefillText {
+        let flatTokens: MLXArray
+        let flatMask: MLXArray?
+        let singleRow: Bool
+        let total: Int
+
+        init(_ text: LMInput.Text) {
+            let single = text.tokens.ndim <= 1 || (text.tokens.ndim == 2 && text.tokens.dim(0) == 1)
+            self.singleRow = single
+            self.flatTokens = text.tokens.ndim == 2 && single ? text.tokens[0] : text.tokens
+            self.flatMask = text.mask.map { $0.ndim >= 2 && single ? $0[0] : $0 }
+            self.total = flatTokens.ndim == 0 ? 0 : flatTokens.dim(-1)
+        }
+    }
+
     func runChunkedPrefillWave8(
-        flatTokens: MLXArray,
-        flatMask: MLXArray?,
-        singleRow: Bool,
-        total: Int,
+        text: LMInput.Text,
         cache: [any KVCache],
-        prefill: PrefillParameters
+        prefill: PrefillParameters,
+        preserveTrailingSplit: Bool = false,
+        didChunk: (Int) -> Void = { _ in }
     ) throws -> Int {
-        let stepSize = prefill.resolvedStepSize()
+        let unpacked = UnpackedPrefillText(text)
+        let (total, stepSize) = (unpacked.total, prefill.resolvedStepSize())
         let activeCache = cache.isEmpty ? nil : cache
         let tailTokens = model.loopBridge.flatMap { $0.config.numPasses > 1 ? $0.config.prefillTailTokens : nil } ?? 0
         let tailStart = (tailTokens > 0 && total > tailTokens) ? (total - tailTokens) : total
         let reserved = prefill.chunking == .remainder ? stepSize : 1
         let ranges = buildPrefillChunkRanges(
-            total: total, stepSize: stepSize, reserved: reserved, tailTokens: tailTokens, tailStart: tailStart
+            total: total, stepSize: stepSize, reserved: reserved,
+            tailTokens: tailTokens, tailStart: tailStart, preserveTrailingSplit: preserveTrailingSplit
         )
         guard !ranges.isEmpty else { return 0 }
         var cloned = false
@@ -254,14 +274,15 @@ extension Qwen4ExpModel {
             let chunkSlice = PrefillChunkSlice(
                 range: range,
                 nextRange: idx + 1 < ranges.count ? ranges[idx + 1] : nil,
-                flatTokens: flatTokens,
-                flatMask: flatMask,
-                singleRow: singleRow,
+                flatTokens: unpacked.flatTokens,
+                flatMask: unpacked.flatMask,
+                singleRow: unpacked.singleRow,
                 isT1Prefix: isT1Prefix
             )
             processPrefillChunk(chunkSlice, activeCache: activeCache, cache: cache)
             processed = range.upperBound
             prefill.progress?(processed, total)
+            didChunk(processed)
         }
         if tailTokens > 0, total > tailTokens, !cloned, processed >= tailStart, let bridge = model.loopBridge {
             model.clonePass0State(bridge: bridge, cache: activeCache)

@@ -338,3 +338,22 @@ extension NemotronFusedSSMPrefillTests {
         #expect(sanitizedNeg.min == 5.0 && sanitizedNeg.max == 5.0)
     }
 }
+
+extension NemotronFusedSSMPrefillTests {
+    @Test("The first BF16 convolution step preserves MLX sigmoid rounding on both signs")
+    func bf16SigmoidRounding() {
+        guard Device.defaultDevice() == .gpu else { return }
+        let x = MLXArray([Float(-4), 0.5], [1, 1, 2]).asType(.bfloat16)
+        let request = NemotronPrefillConvSiluRequest(x: x, convWeight: .ones([2, 4, 1], dtype: .bfloat16))
+        let reference = NemotronFusedSSMPrefillKernel.referenceConvSiluPrefill(request).convOut
+        let (actual, telemetry) = NemotronFusedSSMPrefillKernel.withTelemetryScope {
+            NemotronFusedSSMPrefillKernel.convSiluPrefill(request).convOut
+        }
+        let widened = x * sigmoid(x.asType(.float32)).asType(.bfloat16)
+        eval(actual, reference, widened)
+        #expect(telemetry.convSiluHits == 1 && telemetry.totalFallbacks == 0)
+        #expect(actual.dtype == .bfloat16 && actual.shape == reference.shape)
+        #expect((reference .!= widened).all().item(Bool.self))
+        #expect((actual .== reference).all().item(Bool.self))
+    }
+}

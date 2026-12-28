@@ -104,27 +104,13 @@ package enum HFBlockFP8NativeLoader {
         let json = try JSONSerialization.jsonObject(with: configData) as? [String: Any] ?? [:]
         let fp8Config = try isExportedMXFP8(json) ? nil : standaloneConfig(configData, path: configURL.path)
         let targetDType = resolveTargetDType(from: json)
-        let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: configData)
-        await MLXInferenceEngine.registerAliases()
-        let model = try await createModel(modelType: base.modelType, configData: configData, directory: directory)
-        if MLXInferenceEngine.requiresFrontier2027Preflight(modelType: base.modelType) {
-            try MLXInferenceEngine.preflightFrontier2027Checkpoint(
-                model: model, headerSummary: BaseConfiguration.PerLayerQuantization.safetensorsHeaderSummary(in: directory))
+        return try await NativeCheckpointConfiguration.loadModel(from: directory, configData: configData, tokenizerLoader: tokenizerLoader) { model in
+            if let fp8Config {
+                try loadAndApplyWeights(from: directory, model: model, config: fp8Config, dtype: targetDType)
+            } else {
+                try loadMXFP8Weights(from: directory, model: model, dtype: targetDType)
+            }
         }
-        try InjectedBiasLoader.installIfPresent(in: directory, model: model)
-        let tokenizer = try await tokenizerLoader.load(from: directory)
-        if let fp8Config {
-            try loadAndApplyWeights(from: directory, model: model, config: fp8Config, dtype: targetDType)
-        } else {
-            try loadMXFP8Weights(from: directory, model: model, dtype: targetDType)
-        }
-        let modelConfig = Qwen35MoEUnfusedLoader.buildModelConfiguration(directory: directory, base: base, model: model)
-        let processor = try await Qwen35MoEUnfusedLoader.buildProcessor(
-            directory: directory, model: model, configuration: modelConfig, tokenizer: tokenizer
-        )
-        return ModelContainer(
-            context: ModelContext(configuration: modelConfig, model: model, processor: processor, tokenizer: tokenizer)
-        )
     }
 }
 
@@ -178,34 +164,6 @@ extension HFBlockFP8NativeLoader {
             )
         }
         return invScale ?? plainScale
-    }
-
-    private static func hasProcessorConfig(in directory: URL) -> Bool {
-        for name in ["preprocessor_config.json", "processor_config.json"] {
-            if FileManager.default.fileExists(atPath: directory.appending(component: name).path) {
-                return true
-            }
-        }
-        return false
-    }
-
-    private static func createModel(
-        modelType: String,
-        configData: Data,
-        directory: URL
-    ) async throws -> any LanguageModel {
-        let orderedFamilies = hasProcessorConfig(in: directory)
-            ? ExpertStreamingLoader.families
-            : Array(ExpertStreamingLoader.families.reversed())
-        var failure: (any Error)?
-        for family in orderedFamilies where await family.types.contains(modelType) {
-            do {
-                return try await family.types.createModel(configuration: configData, modelType: modelType)
-            } catch {
-                failure = error
-            }
-        }
-        throw failure ?? BasaltError.inferenceError("HF block FP8 loader: unsupported model_type '\(modelType)'")
     }
 
     private static func scopeCompanions(

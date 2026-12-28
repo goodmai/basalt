@@ -21,23 +21,9 @@ extension HFBlockFP8NativeLoader {
     }
 
     static func loadMXFP8Weights(from directory: URL, model: any LanguageModel, dtype: DType) throws {
-        let manifest = try SafetensorsIndexResolver.resolve(in: directory)
-        var weights: [String: MLXArray] = [:]
-        var metadata: [String: String] = [:]
-        for shard in manifest.shardURLs {
-            let (raw, meta) = try loadArraysAndMetadata(url: shard)
-            if metadata.isEmpty { metadata = meta }
-            let scoped = try filterAllowedKeys(raw, manifest: manifest, shard: shard)
-            for (key, tensor) in scoped {
-                guard weights.updateValue(tensor, forKey: key) == nil else {
-                    throw BasaltError.modelConfigurationInvalid(path: shard.path, reason: "duplicate MXFP8 tensor '\(key)'")
-                }
-            }
+        try NativeCheckpointConfiguration.loadWeights(from: directory, model: model, format: "MXFP8") { weights, metadata in
+            try prepareMXFP8Weights(weights, metadata: metadata, model: model, dtype: dtype)
         }
-        let prepared = try prepareMXFP8Weights(weights, metadata: metadata, model: model, dtype: dtype)
-        try model.update(parameters: ModuleParameters.unflattened(prepared), verify: [.all])
-        try model.prepare()
-        eval(model)
     }
 
     static func packMXFP8(_ raw: [String: MLXArray]) throws -> [String: MLXArray] {

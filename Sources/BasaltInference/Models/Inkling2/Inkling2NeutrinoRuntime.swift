@@ -402,18 +402,37 @@ public struct Inkling2NeutrinoEoRABank {
 
     public func install(onto model: Inkling2Model) throws(Inkling2NeutrinoRuntimeError) {
         let layers = model.model.languageModel.layers
-        var replacements: [(layerIndex: Int, key: String, module: Inkling2NeutrinoEoRALinear)] = []
+        var replacements: [(layerIndex: Int, key: String, module: Linear)] = []
         for id in adapters.keys.sorted() {
             guard let adapter = adapters[id] else { continue }
             guard (0 ..< layers.count).contains(id.layerIndex) else { throw .invalidLayerIndex(id.layerIndex, maxLayers: layers.count) }
             let attn = layers[id.layerIndex].attention
-            let wrapped = try Inkling2NeutrinoEoRALinear(base: id.projection == .qProj ? attn.qProj : attn.oProj, adapter: adapter)
+            let base = id.projection == .qProj ? attn.qProj : attn.oProj
+            let wrapped = try Self.wrapProjection(base: base, adapter: adapter)
             replacements.append((id.layerIndex, id.projection.rawValue, wrapped))
         }
         for item in replacements {
             layers[item.layerIndex].attention.update(modules: ModuleChildren(values: [item.key: .value(item.module)]))
         }
         model.invalidateCompiledTraces()
+    }
+
+    private static func wrapProjection(base: Linear, adapter: Inkling2NeutrinoEoRAAdapter) throws(Inkling2NeutrinoRuntimeError) -> Linear {
+        if let metalFV51 = base as? Inkling2NeutrinoFV51Linear {
+            do throws(NeutrinoFV51Error) {
+                return try metalFV51.withEoRA(adapter.toFV51EoRAAdapter())
+            } catch {
+                throw .invalidTensorShape(name: "eora_A/B", shape: adapter.eoraA.shape + adapter.eoraB.shape, expected: error.description)
+            }
+        }
+        if let baseFV51 = base as? NeutrinoFV51Linear {
+            do throws(NeutrinoFV51Error) {
+                return try Inkling2NeutrinoFV51Linear(wrapping: baseFV51, eoraOverride: adapter.toFV51EoRAAdapter())
+            } catch {
+                throw .invalidTensorShape(name: "eora_A/B", shape: adapter.eoraA.shape + adapter.eoraB.shape, expected: error.description)
+            }
+        }
+        return try Inkling2NeutrinoEoRALinear(base: base, adapter: adapter)
     }
 
     private static func parseEoRAKey(_ rawKey: String, coreRange: Range<Int>) throws(Inkling2NeutrinoRuntimeError) -> (id: Inkling2NeutrinoEoRAKey, isA: Bool)? {

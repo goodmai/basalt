@@ -96,6 +96,7 @@ public final class MuseGlimmerTextModelInner: Module {
     let config: MuseGlimmerTextConfiguration
     private let fullAttentionIndex: Int?
     private let slidingAttentionIndex: Int?
+    package private(set) var cpuEmbedOffloadDecision: CPUEmbeddingOffloadDecision?
 
     private let compiledEmbed = CompiledTrace<MuseGlimmerTextModelInner>(state: { [$0.embedTokens] }) { inner, args in
         [inner.embedNorm(inner.embedTokens(args[0]))]
@@ -116,8 +117,25 @@ public final class MuseGlimmerTextModelInner: Module {
         super.init()
     }
 
+    package var usesCPUEmbedOffload: Bool {
+        cpuEmbedOffloadDecision?.shouldOffload == true && !training && MuseGlimmerCPUEmbedOffload.canGatherOnCPU(embedTokens)
+    }
+
+    package func setCPUEmbedOffloadDecision(_ decision: CPUEmbeddingOffloadDecision?) {
+        if let decision, decision.shouldOffload, !MuseGlimmerCPUEmbedOffload.canGatherOnCPU(embedTokens) {
+            cpuEmbedOffloadDecision = .keepOnGPU(reason: .invalidTableGeometry)
+        } else {
+            cpuEmbedOffloadDecision = decision
+        }
+        invalidateCompiledTraces()
+    }
+
     package func invalidateFusedCache() {
         for layer in layers { layer.invalidateFusedCache() }
+        if let decision = cpuEmbedOffloadDecision, decision.shouldOffload,
+           !MuseGlimmerCPUEmbedOffload.canGatherOnCPU(embedTokens) {
+            cpuEmbedOffloadDecision = nil
+        }
     }
 
     @discardableResult
@@ -210,6 +228,10 @@ extension MuseGlimmerTextModelInner {
         if let inputEmbedding { return inputEmbedding }
         guard let inputs else { preconditionFailure("MuseGlimmerTextModelInner requires inputs or inputEmbedding") }
         let ids = inputs.ndim == 1 ? inputs[.newAxis] : inputs
+        if let decision = cpuEmbedOffloadDecision, decision.shouldOffload, !training,
+           MuseGlimmerCPUEmbedOffload.canGatherOnCPU(embedTokens) {
+            return embedNorm(MuseGlimmerCPUEmbedOffload.gather(ids, from: embedTokens, decision: decision))
+        }
         if canCompile && (1 ... MuseGlimmerFusedLinearGroup.defaultMaxFusedRows).contains(ids.dim(1)) {
             return compiledEmbed(self, ids)
         }
@@ -295,6 +317,13 @@ public final class MuseGlimmerTextModel: Module, LLMModel, KVCacheDimensionProvi
         for layer in model.layers where layer.prepareFusedPacks(installViews: true) {
             changed = true
             Memory.clearCache()
+        }
+        if model.cpuEmbedOffloadDecision == nil {
+            let snapshot = MuseGlimmerCPUEmbedOffload.liveMemorySnapshot(for: self)
+            if MuseGlimmerCPUEmbedOffload.shouldOffload(for: self, memory: snapshot) {
+                model.setCPUEmbedOffloadDecision(MuseGlimmerCPUEmbedOffload.evaluatePolicy(for: self, memory: snapshot))
+                changed = true
+            }
         }
         if changed { compiledHead.invalidate() }
     }
@@ -401,6 +430,13 @@ public final class MuseGlimmerTextModel: Module, LLMModel, KVCacheDimensionProvi
 }
 
 extension MuseGlimmerTextModel {
+    public var isPulsarDecodeEnabled: Bool { model.layers.allSatisfy(\.isPulsarDecodeEnabled) }
+
+    public func setPulsarDecodeEnabled(_ enabled: Bool) {
+        for layer in model.layers { layer.setPulsarDecodeEnabled(enabled) }
+        invalidateCompiledTraces()
+    }
+
     public func prepare(
         _ input: LMInput,
         cache: [any KVCache],

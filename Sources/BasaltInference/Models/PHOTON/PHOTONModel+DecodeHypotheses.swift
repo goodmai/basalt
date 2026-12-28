@@ -18,6 +18,7 @@ package final class PHOTONDecodeBoostRuntime {
     package private(set) var parallelDraftedTokens = 0
     package private(set) var parallelAcceptedTokens = 0
     package private(set) var parallelVerifyPasses = 0
+    package var scbState = PHOTONSCBRuntimeState()
 
     package init(
         options: PHOTONDecodeBoostOptions,
@@ -56,6 +57,10 @@ package final class PHOTONDecodeBoostRuntime {
         parallelDraftedTokens += drafted
         parallelAcceptedTokens += accepted
         parallelVerifyPasses += verifyPasses
+    }
+
+    package func scbTelemetrySnapshot() -> PHOTONSCBRuntimeTelemetry {
+        scbState.snapshot()
     }
 
     package func telemetrySnapshot() -> PHOTONDecodeBoostTelemetry {
@@ -132,6 +137,7 @@ extension PHOTONModel {
             trunkBytesBefore: trunk.1,
             trunkBytesAfter: trunk.2
         )
+        runtime.scbState.visibilityMode = scbKeyVisibilityMode
         decodeBoostRuntime = runtime
         Self.boostLogger.info(
             "Installed PHOTON decode boost shortlist=\(shortlist?.shortlistVocabSize ?? 0)/\(vocabularySize) parallelL0=\(options.parallelL0.rawValue) trunkQuant=\(options.trunkQuant.rawValue) replaced=\(trunk.0)"

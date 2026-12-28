@@ -28,6 +28,7 @@ public actor MLXInferenceEngine: InferenceEngine {
     var promptCaches: PromptCacheTree
     private(set) var leases: [Int: PromptCacheLeaseSlot] = [:]
     private(set) var launches: [Int: GenerationLaunch] = [:]
+    var pendingTailMisses: Set<Int> = []
     var faults = FaultPlan()
     var experiments = (epoch: ModelEpoch(0), registry: OverlayRegistry())
     private var leaseCount = 0
@@ -128,7 +129,7 @@ public actor MLXInferenceEngine: InferenceEngine {
             let cuts = resolvedCuts(base: (claim.fork.map { [$0] } ?? []) + anchors, tokens: prompt.tokens, resume: claim.reuse?.reusedTokens ?? 0, boundary: boundary)
             let target = repeatBoundary(boundary, prompt: prompt, claim: claim, plan: plan, blending: blend != nil, options: options)
             var cached = CachedPrompt(reuse: claim.reuse, cuts: cuts, boundary: target, blend: blend, sharedAHit: claim.sharedAHit, sharedACapture: claim.sharedACapture)
-            planTail(&cached, namespace: namespace, prompt: prompt, plan: plan, options: options)
+            planTail(&cached, guardState: guardState, namespace: namespace, prompt: prompt, plan: plan, options: options)
             unreleasedLease = nil
             let launch = try await FWEMRequestContext.$current.withValue(Self.makeFWEMRequestContext(fwem: configuration.fwem, request: request, allowStore: settings.cacheStorePolicy.allowStore)) { try await startLaunch(guardState, prompt: prompt, cached: cached, options: options, leaseID: claim.leaseID) }
             launches[claim.leaseID] = launch
@@ -162,8 +163,8 @@ public actor MLXInferenceEngine: InferenceEngine {
         let exact = prompt.tokens.count - 1
         let snapshotBudget = promptCaches.snapshotByteBudget ?? promptCaches.byteBudget
         guard plan.findsAnchors, prompt.media.end == 0, prompt.renderedCount == prompt.tokens.count,
-              boundary > 0, boundary < exact, claim.reuse?.reusedTokens == boundary,
-              claim.reuse?.cache.layers.contains(where: { $0 is Qwen4GDNCache }) == true,
+              boundary > 0, boundary < exact, let reuse = claim.reuse, reuse.reusedTokens == boundary,
+              HybridRecurrentCacheEligibility.containsEligibleRecurrentLayer(reuse.cache.layers),
               !blending,
               options.canReserveRepeatedPrefix(
                   observed: observedSnapshotBytes,
@@ -246,12 +247,7 @@ extension MLXInferenceEngine {
     }
 
     public func unload() async {
-        defer { await stopResidencyKeepAlive() }
-        await unloadCurrentModel()
-        if let archive = wscRuntime.archive {
-            await archive.close()
-        }
-        wscRuntime = (nil, nil)
+        await unloadCurrentModel(closingWSC: true)
     }
 
     public func releaseCaches() async {
@@ -267,12 +263,24 @@ extension MLXInferenceEngine {
         return nil
     }
 
-    func unloadCurrentModel() async {
+    @discardableResult
+    func unloadCurrentModel(closingWSC: Bool = false) async -> ModelEpoch? {
+        let retiring = modelEpoch
         await stopResidencyKeepAlive()
+        guard retiring == modelEpoch else { return nil }
         await persistPromptCache(within: Self.modelSwitchPersistDeadline)
+        guard retiring == modelEpoch else { return nil }
         await persistExpertProfile()
+        guard retiring == modelEpoch else { return nil }
         await shutdownDistributedRing()
+        guard retiring == modelEpoch else { return nil }
         state = .reduce(state, .unloaded)
+        let retired = modelEpoch
+        let archive = closingWSC ? wscRuntime.archive : nil
+        if closingWSC { wscRuntime = (nil, nil) }
+        defer {
+            if let archive { await withTaskCancellationShield { await archive.close() } }
+        }
         batchDecoder = nil
         resolvedMessageTurnToken = nil
         wscReasoningSpec = nil
@@ -282,11 +290,16 @@ extension MLXInferenceEngine {
         dropPromptCaches()
         cacheBlend = nil
         await releaseWiredMemory()
+        guard retired == modelEpoch else { return nil }
         Memory.clearCache()
         if let telemetry, let delta = promptCaches.takeTelemetryDelta() { await telemetry.recordCache(delta) }
+        guard retired == modelEpoch else { return nil }
         logger.info("Previous model unloaded, GPU cache cleared.")
+        return retired
     }
+}
 
+extension MLXInferenceEngine {
     func dropPromptCaches() { promptCaches.removeAll(); mtpPrefixes.removeAll() }
 
     func hold(_ lease: consuming PromptCacheLease?) -> Int {
@@ -295,9 +308,15 @@ extension MLXInferenceEngine {
         return leaseCount
     }
 
+    func settleTailAccess(for leaseID: Int, hit: Bool, epoch: ModelEpoch) {
+        guard pendingTailMisses.remove(leaseID) != nil, epoch == modelEpoch else { return }
+        promptCaches.settleDeferredAccess(hit: hit)
+    }
+
     func keep(tokens prompt: [Int], namespace: String?, releasing lease: Int, epoch: ModelEpoch) async {
         leases[lease] = nil
         let launch = launches.removeValue(forKey: lease)
+        settleTailAccess(for: lease, hit: false, epoch: epoch)
         guard epoch == modelEpoch, lease > modelFacts.cacheFence, faults.point != .keep, let launch else { return }
         if let pagedUsage = launch.pagedUsage {
             promptCaches.pagedKV.add(pagedUsage)
@@ -325,16 +344,17 @@ extension MLXInferenceEngine {
                 observedSnapshotBytes = snapshotBytes
             }
             reconcileMemoryLimits()
-            for anchor in anchors where anchor.tailStride == nil {
+            let ordinaryAnchors = anchors.filter { $0.tailStride == nil }
+            for anchor in ordinaryAnchors {
                 promptCaches.store(namespace, tokens: Array(tokens.prefix(anchor.tokenCount)), cache: anchor)
             }
-            if let bytes = anchors.first.flatMap(RecurrentSnapshot.init(of:))?.bytes {
-                logger.info("Recurrent snapshots before the boundary at prompt tokens \(anchors.map(\.tokenCount)): \(bytes.rawValue >> 10) KB each")
+            if let bytes = ordinaryAnchors.first.flatMap(RecurrentSnapshot.init(of:))?.bytes {
+                logger.info("Recurrent snapshots before the boundary at prompt tokens \(ordinaryAnchors.map(\.tokenCount)): \(bytes.rawValue >> 10) KB each")
             }
             if let cache = launch.cache {
                 let keptTokens = Array(tokens.prefix(cache.tokenCount))
                 promptCaches.store(namespace, tokens: keptTokens, cache: cache, drainSource: true)
-                if let tail = anchors.first, tail.tailStride != nil {
+                if let tail = anchors.first(where: { $0.tailStride != nil }) {
                     promptCaches.storeTail(tail, tokens: keptTokens, namespace: namespace, epoch: epoch)
                 }
                 if let mtpPrefix = launch.mtpPrefix {
@@ -409,6 +429,7 @@ extension MLXInferenceEngine {
                 await withTaskCancellationShield { await Self.settle(launch.task, cancelled: true) }
                 throw error
             }
+            settleTailAccess(for: leaseID, hit: launch.reusedTail, epoch: guardState.epoch)
             return launch
         } catch {
             await withTaskCancellationShield { await keep(tokens: prompt.tokens, namespace: nil, releasing: leaseID, epoch: guardState.epoch) }

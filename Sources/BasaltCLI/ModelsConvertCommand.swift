@@ -37,6 +37,9 @@ struct ConvertSubcommand: AsyncParsableCommand {
     @OptionGroup
     var surgeryOptions: SurgeryConvertOptions
 
+    @OptionGroup
+    var matryoshka: MatryoshkaSliceOptions
+
     @Option(name: .customLong("register-cache"), help: "Register converted model in local Hugging Face cache as <org/repo> (#546)")
     var registerCache: String?
 
@@ -174,6 +177,10 @@ struct ConvertSubcommand: AsyncParsableCommand {
         if moeFuseMean && adapter == nil {
             throw ValidationError("--moe-fuse-mean requires --adapter <dir|repo>")
         }
+        if matryoshka.hasMatryoshkaSliceFlag {
+            try validateMatryoshkaSliceOptions()
+            return
+        }
         if to != nil || surgeryOptions.hasSurgeryFlag {
             try validateUnifiedToOptions()
             return
@@ -184,17 +191,19 @@ struct ConvertSubcommand: AsyncParsableCommand {
         try lamq.validateLegacyAbsent()
         try validateLegacyTextOnlyAbsent()
         let recipe = try resolvedSINQRecipe()
-        let zeroDequantAllowed = gsqBPW == nil
-            && !isGGUFSource
-            && experimentalMacaq == nil
-            && !hasBasisTransformFlag
-            && experimentalQtip == nil
-            && experimentalQtipBudget == nil
-            && dequantize == nil
-            && format == .mlx
-            && !usesPVTune
-            && !experimentalMacaqRefine
-            && recipe == .rtn
+        let zeroDequantAllowed = ![
+            gsqBPW != nil,
+            isGGUFSource,
+            experimentalMacaq != nil,
+            hasBasisTransformFlag,
+            experimentalQtip != nil,
+            experimentalQtipBudget != nil,
+            dequantize != nil,
+            format != .mlx,
+            usesPVTune,
+            experimentalMacaqRefine,
+            recipe != .rtn,
+        ].contains(true)
         try quantAligned.validate(
             recipe: recipe,
             supportsZeroDequant: zeroDequantAllowed,
@@ -209,6 +218,7 @@ struct ConvertSubcommand: AsyncParsableCommand {
     }
 
     mutating func run() async throws {
+        if matryoshka.hasMatryoshkaSliceFlag { return try runMatryoshkaSliceExport() }
         if to != nil || surgeryOptions.hasSurgeryFlag { return try await runUnifiedConversion() }
         if source.lowercased().hasSuffix(".gguf") { return try importGGUF() }
         if let spec = experimentalMacaq { return try await convertMACaQ(spec: spec) }

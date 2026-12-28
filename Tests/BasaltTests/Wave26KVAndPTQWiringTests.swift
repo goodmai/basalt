@@ -216,7 +216,10 @@ struct Wave26PTQRecipeWiringTests {
             let ebi = try #require(arrays["model.layers.0.mlp.switch_mlp.gate_proj.biases"])
             let dq = dequantized(ewq, scales: esc, biases: ebi, groupSize: 64, bits: 4, mode: .affine).asType(.float32)
             let refSlices = try (0 ..< experts.dim(0)).map { idx in
-                try PTQWeightPreprocessor.apply(weight: experts[idx], recipe: recipe, bits: 4, groupSize: 64)
+                let reference = try PTQWeightPreprocessor.process(
+                    contiguous(experts[idx].asType(.float32)).asArray(Float.self), rows: 64, cols: 64,
+                    recipe: recipe, params: PTQGroupParams(bits: 4, groupSize: 64, iterations: 24))
+                return MLXArray(reference, [64, 64]).asType(.bfloat16)
             }
             let (refW, refS, refB) = quantized(stacked(refSlices, axis: 0), groupSize: 64, bits: 4, mode: .affine)
             let refDQ = dequantized(refW, scales: refS, biases: refB, groupSize: 64, bits: 4, mode: .affine).asType(.float32)
