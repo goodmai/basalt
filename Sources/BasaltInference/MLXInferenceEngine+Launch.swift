@@ -159,6 +159,7 @@ extension MLXInferenceEngine {
             guard options.keepsCache else { return try start.fresh(FreshCache.plan(options: options), batch: options.batch, lookup: options.lookup) }
             var cachedPrompt = prompt
             cachedPrompt.prefillScratch = blockedD512Scratch
+            cachedPrompt.resolveTail(prefill: launchParams.prefill, enabled: allowsTail(input, context, activeScratch))
             return try start.cached(cachedPrompt, batch: options.batch, lookup: options.lookup, options: options, rows: options.kEqVRow)
         }
         launch.stepJEPATrace = StepJEPARolloutEngine.rolloutTraceIfEnabled(input: input, options: options, context: context)
@@ -167,6 +168,10 @@ extension MLXInferenceEngine {
 }
 
 extension MLXInferenceEngine {
+    static func allowsTail(_ input: LMInput, _ context: ModelContext, _ scratch: PrefillAttentionScratch?) -> Bool {
+        scratch == nil && context.probe == nil && context.model is Qwen4MoeVLModel && !carriesMoreThanTokens(input)
+    }
+
     static func carriesMoreThanTokens(_ input: LMInput) -> Bool {
         input.image != nil || input.video != nil || input.audio != nil
             || input.text.mask.map { !all($0).item(Bool.self) } ?? false

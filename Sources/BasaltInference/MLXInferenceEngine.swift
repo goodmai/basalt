@@ -127,7 +127,8 @@ public actor MLXInferenceEngine: InferenceEngine {
             let blend = plan.blends && guardState.epoch == modelEpoch ? namespace.flatMap { space in cacheBlend.map { ($0, space) } } : nil
             let cuts = resolvedCuts(base: (claim.fork.map { [$0] } ?? []) + anchors, tokens: prompt.tokens, resume: claim.reuse?.reusedTokens ?? 0, boundary: boundary)
             let target = repeatBoundary(boundary, prompt: prompt, claim: claim, plan: plan, blending: blend != nil, options: options)
-            let cached = CachedPrompt(reuse: claim.reuse, cuts: cuts, boundary: target, blend: blend, sharedAHit: claim.sharedAHit, sharedACapture: claim.sharedACapture)
+            var cached = CachedPrompt(reuse: claim.reuse, cuts: cuts, boundary: target, blend: blend, sharedAHit: claim.sharedAHit, sharedACapture: claim.sharedACapture)
+            planTail(&cached, namespace: namespace, prompt: prompt, plan: plan, options: options)
             unreleasedLease = nil
             let launch = try await FWEMRequestContext.$current.withValue(Self.makeFWEMRequestContext(fwem: configuration.fwem, request: request, allowStore: settings.cacheStorePolicy.allowStore)) { try await startLaunch(guardState, prompt: prompt, cached: cached, options: options, leaseID: claim.leaseID) }
             launches[claim.leaseID] = launch
@@ -324,7 +325,7 @@ extension MLXInferenceEngine {
                 observedSnapshotBytes = snapshotBytes
             }
             reconcileMemoryLimits()
-            for anchor in anchors {
+            for anchor in anchors where anchor.tailStride == nil {
                 promptCaches.store(namespace, tokens: Array(tokens.prefix(anchor.tokenCount)), cache: anchor)
             }
             if let bytes = anchors.first.flatMap(RecurrentSnapshot.init(of:))?.bytes {
@@ -333,6 +334,9 @@ extension MLXInferenceEngine {
             if let cache = launch.cache {
                 let keptTokens = Array(tokens.prefix(cache.tokenCount))
                 promptCaches.store(namespace, tokens: keptTokens, cache: cache, drainSource: true)
+                if let tail = anchors.first, tail.tailStride != nil {
+                    promptCaches.storeTail(tail, tokens: keptTokens, namespace: namespace, epoch: epoch)
+                }
                 if let mtpPrefix = launch.mtpPrefix {
                     mtpPrefixes.removeAll { $0.namespace == namespace }
                     mtpPrefixes.append((namespace, keptTokens, mtpPrefix))

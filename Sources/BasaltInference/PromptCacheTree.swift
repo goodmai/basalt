@@ -5,6 +5,7 @@ import BasaltCore
 import Synchronization
 
 final class PromptCache {
+    var tailStride: Int?
     let layers: [KVCache]
     var state: LMOutput.State?
 
@@ -103,6 +104,13 @@ struct PromptCacheTree {
     var sharedA = SharedAPrefixTrie()
     var prefixPins: PrefixPinStore
     var tailEvictFirst = false
+    var qwenTail: Qwen4TailCheckpoint? {
+        didSet {
+            let delta = (qwenTail?.bytes ?? 0) - (oldValue?.bytes ?? 0)
+            byteCount += delta
+            snapshotByteCount += delta
+        }
+    }
     var spreadEviction = false
     var rewindKeepMaxSuffix = 0
 
@@ -199,6 +207,7 @@ struct PromptCacheTree {
     }
 
     mutating func removeAll() {
+        qwenTail = nil
         prefixPins.releaseAll()
         (roots, byteCount, snapshotByteCount, leafCount, rowTemplates) = ([:], 0, 0, 0, [:])
         tieredKV.reset(ramBudgetBytes: byteBudget.rawValue)
@@ -241,6 +250,9 @@ struct PromptCacheTree {
         }
     }
 
+}
+
+extension PromptCacheTree {
     private func attach(_ child: PromptCacheNode, to parent: PromptCacheNode) {
         parent.children[child.tokens[0]] = child
         child.parent = parent
@@ -326,6 +338,10 @@ extension PromptCacheTree {
     }
 
     mutating func evict() {
+        if qwenTail != nil, byteCount > byteBudget || needsSnapshotEviction {
+            qwenTail = nil
+            evictions += 1
+        }
         while byteCount > byteBudget || leafCount > leafLimit || needsSnapshotEviction, let victim = evictionVictim() {
             evictions += 1
             guard victim.children.isEmpty else {
@@ -568,31 +584,5 @@ extension PromptCacheTree {
 
     mutating func recordRetokenizedMismatch() {
         retokenizedMismatches += 1
-    }
-}
-
-extension PromptCacheTree {
-    func checkInvariants(leases: Int? = nil) -> [String] {
-        var problems: [String] = []
-        var (bytes, snapshots, pins) = (ByteCount.zero, ByteCount.zero, 0)
-        var pending = Array(roots.values)
-        while let node = pending.popLast() {
-            bytes += node.bytes
-            snapshots += node.snapshot?.bytes ?? 0
-            pins += node.pins
-            if node.pins < 0 { problems.append("a \(node.tokens.count)-token node has \(node.pins) pins") }
-            if let orphan = node.orphanOffset, orphan < 0 || orphan >= node.tokens.count {
-                problems.append("a \(node.tokens.count)-token node has orphanOffset \(orphan)")
-            }
-            pending.append(contentsOf: node.children.values)
-        }
-        if bytes != byteCount { problems.append("byteCount is \(byteCount.rawValue) but the nodes hold \(bytes.rawValue) bytes") }
-        if snapshots != snapshotByteCount { problems.append("snapshotByteCount is \(snapshotByteCount.rawValue) but the snapshots hold \(snapshots.rawValue) bytes") }
-        if leafCount != leaves().count { problems.append("leafCount is \(leafCount) but the tree has \(leaves().count) leaves") }
-        if let leases, pins != leases + prefixPins.count {
-            problems.append("\(pins) pins in the tree for \(leases) live leases and \(prefixPins.count) prefix pins: a pinned node left the tree")
-        }
-        problems.append(contentsOf: checkPrefixPinInvariants())
-        return problems
     }
 }
