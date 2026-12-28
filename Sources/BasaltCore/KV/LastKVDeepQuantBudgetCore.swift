@@ -195,9 +195,9 @@ extension LastKVDeepQuantBudgetCore {
                     chunkSize: chunk,
                     maxPositionEmbeddings: maxPos
                 )
-            } catch let err as BasaltError {
+            } catch {
                 throw DecodingError.dataCorrupted(
-                    DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "\(err)")
+                    DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "\(error)")
                 )
             }
         }
