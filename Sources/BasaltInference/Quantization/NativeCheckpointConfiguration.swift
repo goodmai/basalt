@@ -105,7 +105,7 @@ extension NativeCheckpointConfiguration {
             return
         }
         for (key, value) in incoming where key.hasPrefix(UniversalModelConverter.mxfp6MetadataPrefix)
-            || key.hasPrefix(FisherQuantHiFloat4MLX.metadataPrefix) {
+            || key.hasPrefix(FisherQuantHiFloat4MLX.metadataPrefix) || key.hasSuffix(".spec") {
             if let prior = metadata[key], prior != value {
                 throw .modelConfigurationInvalid(path: shard, reason: "conflicting quantization descriptor '\(key)'")
             }
@@ -117,6 +117,7 @@ extension NativeCheckpointConfiguration {
 enum NativePackedLoader {
     case mxfp6(MXFP6NativeLoader.Configuration)
     case hiFloat4(Data, DType)
+    case d4s4(Data, DType)
 
     init?(_ fields: [String: Any]) throws {
         if let config = try MXFP6NativeLoader.Configuration(fields) {
@@ -126,6 +127,11 @@ enum NativePackedLoader {
         guard let q = fields["quantization"] as? [String: Any] else { return nil }
         let mode = q["mode"] as? String
         let method = q["quant_method"] as? String
+        if method == "d4s4" || method == "lattice:d4" {
+            let data = try D4S4NativeLoader.denseConfiguration(fields, quantization: q)
+            self = .d4s4(data, HFBlockFP8NativeLoader.resolveTargetDType(from: fields))
+            return
+        }
         guard mode == "hifloat4" || method == "hifloat4" else { return nil }
         guard mode == method, fields["quantization_config"] == nil, q["bits"] as? Int == 4,
               q["group1_size"] as? Int == HiFloat4Config.defaultGroup1Size,
@@ -140,7 +146,7 @@ enum NativePackedLoader {
     var configData: Data {
         switch self {
         case .mxfp6(let config): config.configData
-        case .hiFloat4(let data, _): data
+        case .hiFloat4(let data, _), .d4s4(let data, _): data
         }
     }
 
@@ -148,6 +154,7 @@ enum NativePackedLoader {
         switch self {
         case .mxfp6: "MXFP6"
         case .hiFloat4: "HiFloat4"
+        case .d4s4: "D4S4"
         }
     }
 
@@ -171,6 +178,8 @@ enum NativePackedLoader {
         switch self {
         case .mxfp6(let config):
             try MXFP6NativeLoader.prepareWeights(raw, metadata: metadata, model: model, config: config)
+        case .d4s4(_, let dtype):
+            try D4S4NativeLoader.prepareWeights(raw, metadata: metadata, model: model, dtype: dtype)
         case .hiFloat4(_, let dtype):
             try HiFloat4NativeLoader.prepareWeights(raw, metadata: metadata, model: model, dtype: dtype, headersOnly: headersOnly)
         }
