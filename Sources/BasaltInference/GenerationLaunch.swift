@@ -100,6 +100,8 @@ struct SharedAPrefillCapture: Sendable {
 }
 
 struct CachedPrompt {
+    var tailBudget = ByteCount.zero
+    var tailCandidate: PromptCache?
     var reuse: (cache: PromptCache, reusedTokens: Int)?
     var cuts: [Int] = []
     var boundary: Int

@@ -60,6 +60,10 @@ public final class Qwen4MoeVLModel: Module, VLMModel, KVCacheDimensionProvider, 
         state _: LMOutput.State?,
         prefill: PrefillParameters
     ) throws -> PrepareResult {
+        try prepareObserved(input, cache: cache, prefill: prefill) { _ in }
+    }
+
+    func prepareObserved(_ input: LMInput, cache: [any KVCache], prefill: PrefillParameters, didChunk: (Int) -> Void) throws -> PrepareResult {
         try Qwen4Model.withPrefillGDNMode(cache) {
             if input.image == nil,
                let kvaResult = model.languageModel.runKVAPrefill(
@@ -80,6 +84,7 @@ public final class Qwen4MoeVLModel: Module, VLMModel, KVCacheDimensionProvider, 
                     probe: currentBasaltForwardProbe
                 )
                 asyncEval(cache)
+                didChunk(range.upperBound)
             }
             if processed > 0 { eval(cache) }
             let hidden = model.languageModel(

@@ -179,7 +179,10 @@ extension MLXInferenceEngine {
     func claimCache(
         _ namespace: String?, baseNamespace: String? = nil, plan: GenerationPlan, tokens: [Int], mediaEnd: Int, boundary: Int = 0
     ) throws -> CacheClaim {
-        var lease = leaseIfValid(namespace: namespace, plan: plan, tokens: tokens, mediaEnd: mediaEnd)
+        var deferredMiss = false
+        var lease = leaseIfValid(
+            namespace: namespace, plan: plan, tokens: tokens, mediaEnd: mediaEnd, deferredMiss: &deferredMiss)
+        defer { if deferredMiss { promptCaches.settleDeferredAccess(hit: false) } }
         let (sharedHit, sharedCapture, effectiveLeased) = resolveSharedAClaim(
             baseNamespace: baseNamespace, plan: plan, tokens: tokens, mediaEnd: mediaEnd, exactLease: &lease)
         let storedPrefix = resolveMTPPrefix(
@@ -197,15 +200,28 @@ extension MLXInferenceEngine {
         case let held?: (held.cache, held.reusedTokens)
         case nil: nil
         }
+        let leaseID = hold(lease)
+        if deferredMiss {
+            pendingTailMisses.insert(leaseID)
+            deferredMiss = false
+        }
         return CacheClaim(
-            leaseID: hold(lease), reuse: reuse, mtpPrefix: storedPrefix, fork: fork,
+            leaseID: leaseID, reuse: reuse, mtpPrefix: storedPrefix, fork: fork,
             sharedAHit: sharedHit, sharedACapture: sharedCapture)
     }
 
-    private func leaseIfValid(namespace: String?, plan: GenerationPlan, tokens: [Int], mediaEnd: Int) -> PromptCacheLease? {
-        guard let namespace,
-              let held = promptCaches.lease(namespace, for: tokens, pagedBlockTokens: plan.drafts ? nil : pagedKVBlockTokens)
-        else { return nil }
+    private func leaseIfValid(
+        namespace: String?, plan: GenerationPlan, tokens: [Int], mediaEnd: Int, deferredMiss: inout Bool
+    ) -> PromptCacheLease? {
+        guard let namespace else { return nil }
+        let deferMiss = configuration.promptCacheTail && !configuration.cacheMessageBoundary
+            && plan.findsAnchors && !plan.drafts && mediaEnd == 0
+        guard let held = promptCaches.lease(
+            namespace, for: tokens, deferMiss: deferMiss, pagedBlockTokens: plan.drafts ? nil : pagedKVBlockTokens)
+        else {
+            deferredMiss = deferMiss
+            return nil
+        }
         guard held.reusedTokens >= mediaEnd else {
             promptCaches.revokeHit()
             return nil
