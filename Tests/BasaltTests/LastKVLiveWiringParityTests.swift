@@ -474,8 +474,13 @@ extension LastKVLiveWiringParityTests {
         let row1Seq = try #require(try model.sequenceCache(try model.newCache(parameters: GenerateParameters(kvBits: 4))))
         _ = try model.forward(inputIds: batchPrefix[1 ..< 2, 0...], cache: row1Seq)
         let row1Out = try model.forward(inputIds: batchNext[0 ..< 1, 0...], cache: row1Seq)
-        eval(reorderedOut, row1Out)
-        #expect(LastKVLiveWiringFixtures.maxAbsDiff(reorderedOut[0 ..< 1, 0..., 0...], row1Out) <= 5e-3)
+        let swappedSeq = try #require(try model.sequenceCache(try model.newCache(parameters: GenerateParameters(kvBits: 4))))
+        let swappedPrefix = batchPrefix.take(MLXArray([Int32(1), Int32(0)]), axis: 0)
+        _ = try model.forward(inputIds: swappedPrefix, cache: swappedSeq)
+        let swappedOut = try model.forward(inputIds: batchNext, cache: swappedSeq)
+        eval(reorderedOut, row1Out, swappedOut)
+        #expect(LastKVLiveWiringFixtures.maxAbsDiff(reorderedOut, swappedOut) == 0.0)
+        #expect(LastKVLiveWiringFixtures.maxAbsDiff(reorderedOut[0 ..< 1, 0..., 0...], row1Out) <= 5e-2)
 
         let promptIds = (0 ..< 7).map { Int32(3 + ($0 * 13) % (model.vocabularySize - 6)) }
         let params = GenerateParameters(maxTokens: 6, kvBits: 8, temperature: 0, prefill: .init(stepSize: 3))

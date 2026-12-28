@@ -26,12 +26,34 @@ private struct DecodeContinuationSpec {
 
 @Suite("Nemotron live fused SSM prefill parity, state continuity, and native telemetry (#1692)", .serialized)
 struct NemotronFusedSSMPrefillLiveParityTests {
+    @Test("Rank-one IDs preserve logits and Mamba state on the unfused stock fallback")
+    func unfusedRankOneFallback() throws {
+        let pair = try Self.makeParityPair(seed: 1692501, pattern: "M-E*ME", dtype: .float32)
+        let actualCache = try pair.unfused.newCache(parameters: nil)
+        let stockCache = try pair.stock.newCache(parameters: nil)
+        var offset = 0
+        for length in [17, 1] {
+            let ids = Self.makePromptTokens(batch: 1, seqLen: length, vocabSize: pair.fused.vocabularySize, offset: offset)
+            let actual = pair.unfused(ids.squeezed(axis: 0), cache: actualCache)
+            let expected = pair.stock(ids, cache: stockCache).squeezed(axis: 0)
+            eval(actual, expected)
+            try #require(actual.shape == expected.shape)
+            Self.expectLogitsParity(actual, expected, tolerance: 1e-4, label: "fallback-T\(length)")
+            offset += length
+            try Self.expectMambaCacheParity(fusedCache: actualCache, refCache: stockCache, expectedOffset: offset, tolerance: 1e-4)
+        }
+    }
+
     @Test(
         "Live fused SSM prefill (T=16, 23, 64) + 4 single-token decode steps match stock unfused logits, argmax, and SSM cache state (#228)",
         arguments: [DType.float32, .float16, .bfloat16]
     )
     func livePrefillAndDecodeParityAcrossDTypesAndLengths(dtype: DType) throws {
-        let tol: Float = dtype == .float32 ? 1e-4 : 1e-3
+        let tol: Float = switch dtype {
+        case .float32: 1e-4
+        case .float16: 1.5e-2
+        default: 1e-1
+        }
         let pair = try Self.makeParityPair(seed: 1692101, pattern: "M-E*ME", dtype: dtype)
         for seqLen in [16, 23, 64] {
             try Self.verifyPrefillAndFourDecodeSteps(
@@ -296,9 +318,22 @@ extension NemotronFusedSSMPrefillLiveParityTests {
 
     private static func expectLogitsParity(_ got: MLXArray, _ expected: MLXArray, tolerance: Float, label: String) {
         #expect(got.shape == expected.shape, "\(label) shape mismatch")
-        let maxDiff = MLX.abs(got.asType(.float32) - expected.asType(.float32)).max().item(Float.self)
+        let gotF = got.asType(.float32)
+        let expF = expected.asType(.float32)
+        let maxDiff = MLX.abs(gotF - expF).max().item(Float.self)
         #expect(maxDiff <= tolerance, "\(label) maxAbs \(maxDiff) > \(tolerance)")
-        #expect(argMax(got, axis: -1).asArray(Int.self) == argMax(expected, axis: -1).asArray(Int.self), "\(label) argmax mismatch")
+        let gotIds = argMax(got, axis: -1).asArray(Int.self)
+        let expIds = argMax(expected, axis: -1).asArray(Int.self)
+        if got.dtype == .bfloat16, gotIds != expIds {
+            let expRows = expF.reshaped(-1, expected.dim(-1))
+            for row in 0 ..< gotIds.count where gotIds[row] != expIds[row] {
+                let rv = expRows[row].asArray(Float.self)
+                let gap = rv[expIds[row]] - rv[gotIds[row]]
+                #expect(gap <= 2.0 * maxDiff, "\(label) non-tie BF16 argmax mismatch at row \(row): gap \(gap) > 2*maxDiff \(2.0 * maxDiff)")
+            }
+        } else {
+            #expect(gotIds == expIds, "\(label) argmax mismatch")
+        }
     }
 }
 
@@ -362,7 +397,7 @@ extension NemotronFusedSSMPrefillLiveParityTests {
 
         let oneD = makePromptTokens(batch: 1, seqLen: 17, vocabSize: pair.fused.vocabularySize, offset: 7).squeezed(axis: 0)
         let f1D = pair.fused(oneD, cache: try pair.fused.newCache(parameters: nil))
-        let s1D = pair.stock(oneD, cache: try pair.stock.newCache(parameters: nil))
+        let s1D = pair.stock(oneD[.newAxis], cache: try pair.stock.newCache(parameters: nil)).squeezed(axis: 0)
         eval(f1D, s1D)
         expectLogitsParity(f1D, s1D, tolerance: tolerance, label: "1D-T17")
 

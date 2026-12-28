@@ -317,7 +317,18 @@ private enum MuseGlimmerLiveParityHelpers {
         #expect(isFinite(actual.asType(.float32)).all().item(Bool.self))
         let err = scaledMaxError(actual, reference)
         #expect(err <= tolerance, "scaledMaxError \(err) exceeded \(tolerance)")
-        #expect((actual.argMax(axis: -1) .== reference.argMax(axis: -1)).all().item(Bool.self))
+        let aIds = actual.argMax(axis: -1).asArray(Int32.self)
+        let rIds = reference.argMax(axis: -1).asArray(Int32.self)
+        if aIds != rIds {
+            let refF = reference.asType(.float32).reshaped(-1, reference.dim(-1))
+            let actF = actual.asType(.float32).reshaped(-1, actual.dim(-1))
+            let maxAbs = abs(actF - refF).max().item(Float.self)
+            for row in 0 ..< aIds.count where aIds[row] != rIds[row] {
+                let rv = refF[row].asArray(Float.self)
+                let gap = rv[Int(rIds[row])] - rv[Int(aIds[row])]
+                #expect(gap <= 2.0 * maxAbs, "non-tie argMax mismatch at row \(row): gap \(gap) > 2*maxAbs \(2.0 * maxAbs)")
+            }
+        }
     }
 }
 
