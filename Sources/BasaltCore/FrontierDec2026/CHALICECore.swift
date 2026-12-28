@@ -92,7 +92,7 @@ public enum CHALICEQuantizerCore {
         weights: [Float]? = nil,
         config: CHALICEBlockConfig = CHALICEBlockConfig()
     ) -> CHALICEQuantizedBlock {
-        guard !values.isEmpty else {
+        guard !values.isEmpty, validWeights(weights, count: values.count) else {
             return CHALICEQuantizedBlock(codes: [], storedScale: 1, globalScale: 1, mseError: 0)
         }
         let maxAbs = values.reduce(Float(0)) { max($0, $1.isFinite ? abs($1) : 0) }
@@ -119,6 +119,11 @@ public enum CHALICEQuantizerCore {
             if !improved { break }
         }
         return best
+    }
+
+    private static func validWeights(_ weights: [Float]?, count: Int) -> Bool {
+        guard let weights else { return true }
+        return weights.count == count && weights.allSatisfy { $0.isFinite && $0 >= 0 }
     }
 
     public static func dequantizeBlock(_ block: CHALICEQuantizedBlock) -> [Float] {
@@ -231,5 +236,62 @@ public enum CHALICEQuantizerCore {
             }
         }
         return peak
+    }
+}
+
+extension CHALICEQuantizerCore {
+    private static let scaleShift = Float.significandBitCount - 3
+    private static let firstScale = Int(Float(1e-6).bitPattern >> scaleShift)
+    private static let hiFloatGrids = (firstScale ... Int(Float(2).bitPattern >> scaleShift)).map { key in
+        scaleCandidates(around: Float(bitPattern: UInt32(key) << scaleShift), config: .init())
+    }
+
+    private static func hiFloatScales(around base: Float) -> [Float] {
+        let index = Int(base.bitPattern >> scaleShift) - firstScale
+        guard hiFloatGrids.indices.contains(index) else { return scaleCandidates(around: base, config: .init()) }
+        return hiFloatGrids[index]
+    }
+
+    static func hiFloat4Scale(_ values: SIMD16<Float>) -> Float {
+        let positive = values.replacing(with: -values, where: values .< 0)
+        let raw = Float(Double(positive.max()) / 6)
+        guard raw >= 1e-6 else { return raw }
+        let base = quantizeScale(raw, format: .nvfp4E4M3)
+        var bestError = Double.infinity
+        var best = raw
+        for scale in hiFloatScales(around: base) {
+            let q = e2m1Magnitude(positive / scale) * scale
+            var dotXQ = 0.0
+            var dotQQ = 0.0
+            for lane in 0 ..< 16 {
+                let v = Double(q[lane])
+                dotXQ += v * Double(positive[lane])
+                dotQQ += v * v
+            }
+            let factor = dotQQ > 1e-18 ? Float(max(dotXQ / dotQQ, 1e-6)) : 1
+            let reconstruction = q * factor
+            var error = 0.0
+            for lane in 0 ..< 16 {
+                let diff = Double(positive[lane]) - Double(reconstruction[lane])
+                error += diff * diff
+            }
+            if error / 16 + 1e-12 < bestError {
+                bestError = error / 16
+                best = scale * factor
+            }
+        }
+        return best
+    }
+
+    private static func e2m1Magnitude(_ x: SIMD16<Float>) -> SIMD16<Float> {
+        var q = SIMD16<Float>(repeating: 0)
+        q.replace(with: 0.5, where: x .> 0.25)
+        q.replace(with: 1, where: x .>= 0.75)
+        q.replace(with: 1.5, where: x .> 1.25)
+        q.replace(with: 2, where: x .>= 1.75)
+        q.replace(with: 3, where: x .> 2.5)
+        q.replace(with: 4, where: x .>= 3.5)
+        q.replace(with: 6, where: x .> 5)
+        return q
     }
 }

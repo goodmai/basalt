@@ -26,7 +26,7 @@ jobs:
       sha: ${{ steps.resolve.outputs.sha }}
       green: ${{ steps.lookup.outputs.green }}
     steps:
-      - name: Resolve target release tag and commit
+      - name: Resolve release commit and verify its source version
         id: resolve
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -51,6 +51,12 @@ jobs:
           fi
           if [ -z "$SHA" ]; then
             echo "::error::Could not resolve release tag $TAG to a commit SHA"
+            exit 1
+          fi
+          DTO=$(gh api -H 'Accept: application/vnd.github.raw+json' "repos/$REPO/contents/Sources/BasaltCore/DTOs.swift?ref=$SHA")
+          VERSION=$(sed -nE 's/^[[:space:]]*public static let version = "([^"]+)"[[:space:]]*$/\1/p' <<< "$DTO")
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "::error::tag $TAG does not match HealthResponse.version ($VERSION) at $SHA"
             exit 1
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
