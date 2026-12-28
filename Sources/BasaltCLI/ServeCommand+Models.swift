@@ -12,6 +12,7 @@ extension ServeCommand {
             await orchestrator.setModelId(targetModel)
             log("Model ready.")
         } catch {
+            if targetModel.lowercased().hasSuffix(".gguf") { throw error }
             switch error {
             case .modelConfigurationInvalid, .modelProbeFailed:
                 log("\(red("[error]")) \(error.localizedDescription)")
