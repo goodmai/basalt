@@ -12,6 +12,7 @@ struct ModelFacts: Sendable {
     var controlTokens = ControlTokenGuard.none
     var controlTokenMetrics = ControlTokenTelemetry()
     var specialThinkingClosers: Set<String> = []
+    var preservesTemplateBoundary = false
     var fingerprint: String?
     var benchmarkCheckpoint: BenchmarkCheckpoint?
     var description = ""

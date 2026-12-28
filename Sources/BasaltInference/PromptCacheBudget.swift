@@ -17,6 +17,13 @@ extension LaunchOptions {
 }
 
 enum HybridRecurrentCacheEligibility {
+    static func preservesTemplateBoundary(_ model: any LanguageModel) -> Bool {
+        guard let qwen = model as? Qwen4ExpModel else { return false }
+        return qwen.model.modules().contains {
+            $0 is MACaQQuantizedLinear || $0 is MACaQSwitchLinear || $0 is MACaQStreamedSwitchLinear
+        }
+    }
+
     static func isEligibleRecurrentLayer(_ layer: any KVCache) -> Bool {
         layer is ArraysCache
             || layer is Qwen4GDNCache

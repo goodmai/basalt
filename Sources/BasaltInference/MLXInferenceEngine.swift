@@ -162,7 +162,7 @@ public actor MLXInferenceEngine: InferenceEngine {
     private func repeatBoundary(_ boundary: Int, prompt: PromptInput, claim: CacheClaim, plan: GenerationPlan, blending: Bool, options: LaunchOptions) -> Int {
         let exact = prompt.tokens.count - 1
         let snapshotBudget = promptCaches.snapshotByteBudget ?? promptCaches.byteBudget
-        guard plan.findsAnchors, prompt.media.end == 0, prompt.renderedCount == prompt.tokens.count,
+        guard plan.findsAnchors, !modelFacts.preservesTemplateBoundary, prompt.media.end == 0, prompt.renderedCount == prompt.tokens.count,
               boundary > 0, boundary < exact, let reuse = claim.reuse, reuse.reusedTokens == boundary,
               HybridRecurrentCacheEligibility.containsEligibleRecurrentLayer(reuse.cache.layers),
               !blending,

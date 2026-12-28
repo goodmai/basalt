@@ -189,15 +189,17 @@ extension MLXInferenceEngine {
             let (source, assistantPlan, loaded) = (staged.source, staged.assistantPlan, staged.loaded)
             let (modelConfig, computedActiveBytes) = (ModelCache.config(at: directory), staged.computedActiveBytes)
             let (specialClosers, capabilities, drafts) = (staged.specialClosers, staged.capabilities, staged.drafts)
-            let keepsState = drafts ? await loaded.perform { $0.mtpDrafter is any StatefulMTPDrafterModel } : false
-            let transcribes = await loaded.perform { $0.model is any SpeechRecognitionModel }
+            let (keepsState, transcribes, preservesBoundary) = await loaded.perform {
+                (drafts && $0.mtpDrafter is any StatefulMTPDrafterModel, $0.model is any SpeechRecognitionModel,
+                 HybridRecurrentCacheEligibility.preservesTemplateBoundary($0.model))
+            }
             let steering = await Self.reasoningEffortSteering(in: loaded)
             let tucker3dCodecs = try Self.loadTucker3DCodecs(at: source)
             let resolvedProfile = ModelProfileRegistry.profile(forModelAt: modelPath)
             let facts = ModelFacts(
                 profile: resolvedProfile, samplingDefaults: SamplingDefaults(generationConfig: ModelCache.generationConfig(at: directory)),
                 controlTokens: ControlTokenGuard(modelDirectory: directory, profileName: resolvedProfile.name, modelType: modelType, modelID: modelPath), specialThinkingClosers: specialClosers,
-                fingerprint: promptCacheDisk == nil ? nil : PromptCacheDiskStore.fingerprint(modelDirectory: source),
+                preservesTemplateBoundary: preservesBoundary, fingerprint: promptCacheDisk == nil ? nil : PromptCacheDiskStore.fingerprint(modelDirectory: source),
                 benchmarkCheckpoint: BenchmarkCheckpoint(snapshot: source.resolvingSymlinksInPath()),
                 description: modelPath, hasMTPDrafter: drafts, mtpDrafterKeepsState: keepsState, expertReserve: await Self.expertReserve(loaded), moESlabShieldBytes: await Self.moESlabShieldBytes(loaded), capabilities: capabilities ?? .conservative,
                 imageToken: Self.imageToken(in: modelConfig),
@@ -291,14 +293,14 @@ extension MLXInferenceEngine {
         record(.loadStarted(path: modelDescription))
         let epoch = modelEpoch
         let steering = await Self.reasoningEffortSteering(in: container)
-        let (supportsBatch, specialClosers) = await container.perform {
-            (BatchedTokenIterator.supportsBatchedDecode($0.model), Self.specialThinkingClosers($0.tokenizer))
+        let (supportsBatch, specialClosers, preservesBoundary) = await container.perform {
+            (BatchedTokenIterator.supportsBatchedDecode($0.model), Self.specialThinkingClosers($0.tokenizer),
+             HybridRecurrentCacheEligibility.preservesTemplateBoundary($0.model))
         }
-        let capabilities = ModelCapabilities.unrestricted.resolving(supportsBatchedDecode: supportsBatch)
         attach(container, facts: ModelFacts(
             profile: profile, samplingDefaults: samplingDefaults, controlTokens: controlTokens,
-            specialThinkingClosers: specialClosers,
-            fingerprint: fingerprint, description: modelDescription, capabilities: capabilities,
+            specialThinkingClosers: specialClosers, preservesTemplateBoundary: preservesBoundary,
+            fingerprint: fingerprint, description: modelDescription, capabilities: .unrestricted.resolving(supportsBatchedDecode: supportsBatch),
             reasoningEffortSteering: steering), epoch: epoch)
     }
 }
