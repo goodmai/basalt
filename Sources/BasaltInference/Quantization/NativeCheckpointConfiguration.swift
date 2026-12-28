@@ -104,11 +104,75 @@ extension NativeCheckpointConfiguration {
             metadata = incoming
             return
         }
-        for (key, value) in incoming where key.hasPrefix(UniversalModelConverter.mxfp6MetadataPrefix) {
+        for (key, value) in incoming where key.hasPrefix(UniversalModelConverter.mxfp6MetadataPrefix)
+            || key.hasPrefix(FisherQuantHiFloat4MLX.metadataPrefix) {
             if let prior = metadata[key], prior != value {
-                throw .modelConfigurationInvalid(path: shard, reason: "conflicting MXFP6 descriptor '\(key)'")
+                throw .modelConfigurationInvalid(path: shard, reason: "conflicting quantization descriptor '\(key)'")
             }
             metadata[key] = value
+        }
+    }
+}
+
+enum NativePackedLoader {
+    case mxfp6(MXFP6NativeLoader.Configuration)
+    case hiFloat4(Data, DType)
+
+    init?(_ fields: [String: Any]) throws {
+        if let config = try MXFP6NativeLoader.Configuration(fields) {
+            self = .mxfp6(config)
+            return
+        }
+        guard let q = fields["quantization"] as? [String: Any] else { return nil }
+        let mode = q["mode"] as? String
+        let method = q["quant_method"] as? String
+        guard mode == "hifloat4" || method == "hifloat4" else { return nil }
+        guard mode == method, fields["quantization_config"] == nil, q["bits"] as? Int == 4,
+              q["group1_size"] as? Int == HiFloat4Config.defaultGroup1Size,
+              q["group2_size"] as? Int == HiFloat4Config.defaultGroup2Size else {
+            throw BasaltError.modelConfigurationInvalid(path: "config.json", reason: "inconsistent HiFloat4 quantization")
+        }
+        var dense = fields
+        dense.removeValue(forKey: "quantization")
+        self = .hiFloat4(try JSONSerialization.data(withJSONObject: dense), HFBlockFP8NativeLoader.resolveTargetDType(from: fields))
+    }
+
+    var configData: Data {
+        switch self {
+        case .mxfp6(let config): config.configData
+        case .hiFloat4(let data, _): data
+        }
+    }
+
+    private var name: String {
+        switch self {
+        case .mxfp6: "MXFP6"
+        case .hiFloat4: "HiFloat4"
+        }
+    }
+
+    static func loadContainer(
+        from directory: URL, tokenizerLoader: any TokenizerLoader = DefaultTokenizerLoader()
+    ) async throws -> ModelContainer? {
+        guard let source = try NativeCheckpointConfiguration(in: directory),
+              let loader = try NativePackedLoader(source.fields) else { return nil }
+        return try await NativeCheckpointConfiguration.loadModel(
+            from: directory, configData: loader.configData, tokenizerLoader: tokenizerLoader
+        ) { model in
+            try NativeCheckpointConfiguration.loadWeights(from: directory, model: model, format: loader.name) { weights, metadata in
+                try loader.prepare(weights, metadata: metadata, model: model, headersOnly: false)
+            }
+        }
+    }
+
+    func prepare(
+        _ raw: [String: MLXArray], metadata: [String: String], model: any LanguageModel, headersOnly: Bool
+    ) throws -> [String: MLXArray] {
+        switch self {
+        case .mxfp6(let config):
+            try MXFP6NativeLoader.prepareWeights(raw, metadata: metadata, model: model, config: config)
+        case .hiFloat4(_, let dtype):
+            try HiFloat4NativeLoader.prepareWeights(raw, metadata: metadata, model: model, dtype: dtype, headersOnly: headersOnly)
         }
     }
 }

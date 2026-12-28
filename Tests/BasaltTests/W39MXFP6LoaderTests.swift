@@ -6,11 +6,8 @@ import Testing
 @testable import BasaltCore
 @testable import BasaltInference
 
-@Suite("MXFP6 native checkpoint reload (#1779)", .serialized)
-struct MXFP6NativeLoaderTests {
-    private func export(
-        _ family: TinyModel.Family, format: MXFP6Format, under root: URL
-    ) async throws -> URL {
+enum PackedCheckpointFixtures {
+    static func source(_ family: TinyModel.Family, under root: URL) throws -> URL {
         let source = root.appending(component: "source")
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         var config = try #require(try JSONSerialization.jsonObject(with: Data(family.config.utf8)) as? [String: Any])
@@ -19,6 +16,16 @@ struct MXFP6NativeLoaderTests {
         let model = try TinyModel.make(family)
         let arrays = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
         try save(arrays: arrays, metadata: ["format": "mlx"], url: source.appending(component: "model.safetensors"))
+        return source
+    }
+}
+
+@Suite("MXFP6 native checkpoint reload (#1779)", .serialized)
+struct MXFP6NativeLoaderTests {
+    private func export(
+        _ family: TinyModel.Family, format: MXFP6Format, under root: URL
+    ) async throws -> URL {
+        let source = try PackedCheckpointFixtures.source(family, under: root)
         let directory = root.appending(component: "mxfp6")
         let request = ModelConversionRequest(source: source.path, outputId: "mxfp6", target: .mxfp6(format: format))
         _ = try await UniversalModelConverter.convertMXFP6Directory(
@@ -148,7 +155,7 @@ struct MXFP6NativeLoaderTests {
         try save(arrays: raw.filter { companions[$0.key] == nil }, metadata: metadata, url: directory.appending(component: "a.safetensors"))
         try save(arrays: companions, metadata: metadata, url: directory.appending(component: "b.safetensors"))
         try BlockFP8HardeningFixtures.writeIndex(weightMap: map, to: directory)
-        let container = try #require(try await MXFP6NativeLoader.loadContainer(from: directory, tokenizerLoader: ByteTokenizerLoader()))
+        let container = try #require(try await NativePackedLoader.loadContainer(from: directory, tokenizerLoader: ByteTokenizerLoader()))
         let count = await container.perform { context in
             context.model.leafModules().flattened().count { $0.1 is MXFP6Linear }
         }
@@ -159,7 +166,7 @@ struct MXFP6NativeLoaderTests {
         let conflict = map.mapValues { $0 == "b.safetensors" ? "conflict.safetensors" : $0 }
         try BlockFP8HardeningFixtures.writeIndex(weightMap: conflict, to: directory)
         await #expect(throws: BasaltError.self) {
-            _ = try await MXFP6NativeLoader.loadContainer(from: directory, tokenizerLoader: ByteTokenizerLoader())
+            _ = try await NativePackedLoader.loadContainer(from: directory, tokenizerLoader: ByteTokenizerLoader())
         }
     }
 }

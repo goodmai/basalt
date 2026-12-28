@@ -32,20 +32,6 @@ enum MXFP6NativeLoader {
         }
     }
 
-    static func loadContainer(
-        from directory: URL, tokenizerLoader: any TokenizerLoader = DefaultTokenizerLoader()
-    ) async throws -> ModelContainer? {
-        guard let source = try NativeCheckpointConfiguration(in: directory),
-              let config = try Configuration(source.fields) else { return nil }
-        return try await NativeCheckpointConfiguration.loadModel(
-            from: directory, configData: config.configData, tokenizerLoader: tokenizerLoader
-        ) { model in
-            try NativeCheckpointConfiguration.loadWeights(from: directory, model: model, format: "MXFP6") { weights, metadata in
-                try prepareWeights(weights, metadata: metadata, model: model, config: config)
-            }
-        }
-    }
-
     static func prepareWeights(
         _ raw: [String: MLXArray], metadata: [String: String], model: any LanguageModel, config: Configuration
     ) throws -> [String: MLXArray] {

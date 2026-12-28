@@ -87,20 +87,20 @@ package struct ModelDeepCheck: Codable, Sendable {
 
     private static func modelConfiguration(
         _ data: Data
-    ) throws -> (base: BaseConfiguration, mx6: MXFP6NativeLoader.Configuration?, json: [String: Any]) {
+    ) throws -> (base: BaseConfiguration, packedLoader: NativePackedLoader?, json: [String: Any]) {
         let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
-        let mx6 = try MXFP6NativeLoader.Configuration(json)
-        let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: mx6?.configData ?? data)
-        return (base, mx6, json)
+        let packedLoader = try NativePackedLoader(json)
+        let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: packedLoader?.configData ?? data)
+        return (base, packedLoader, json)
     }
 
     static func loadProblems(configuration: Data, tensors: [String: ModelInspector.Tensor], metadata: [String: String]) async -> [String] {
         await MLXInferenceEngine.registerAliases()
         let base: BaseConfiguration
-        let mx6: MXFP6NativeLoader.Configuration?
+        let packedLoader: NativePackedLoader?
         let json: [String: Any]
         do {
-            (base, mx6, json) = try modelConfiguration(configuration)
+            (base, packedLoader, json) = try modelConfiguration(configuration)
         } catch {
             return ["config.json: \(MLXInferenceEngine.briefly(error))"]
         }
@@ -110,9 +110,10 @@ package struct ModelDeepCheck: Codable, Sendable {
         for registry in [VLMTypeRegistry.shared, LLMTypeRegistry.shared] {
             guard await registry.contains(base.modelType) else { continue }
             do {
-                let model = try await registry.createModel(configuration: mx6?.configData ?? configuration, modelType: base.modelType)
+                let model = try await registry.createModel(configuration: packedLoader?.configData ?? configuration, modelType: base.modelType)
                 let problems = parameterProblems(
-                    model, tensors: tensors, metadata: metadata, quantization: base.perLayerQuantization, mxDType: mxDType, mx6: mx6)
+                    model, tensors: tensors, metadata: metadata, quantization: base.perLayerQuantization,
+                    mxDType: mxDType, packedLoader: packedLoader)
                 if problems.isEmpty { return [] }
                 candidates.append(problems)
             } catch {
@@ -125,13 +126,13 @@ package struct ModelDeepCheck: Codable, Sendable {
     static func parameterProblems(
         _ model: LanguageModel, tensors: [String: ModelInspector.Tensor], metadata: [String: String],
         quantization: BaseConfiguration.PerLayerQuantization?, mxDType: DType? = nil,
-        mx6: MXFP6NativeLoader.Configuration? = nil
+        packedLoader: NativePackedLoader? = nil
     ) -> [String] {
         let zeros = tensors.mapValues { MLXArray.zeros($0.shape, dtype: dtype($0.dtype)) }
         let weights: [String: MLXArray]
-        if let mx6 {
+        if let packedLoader {
             do {
-                weights = try MXFP6NativeLoader.prepareWeights(zeros, metadata: metadata, model: model, config: mx6)
+                weights = try packedLoader.prepare(zeros, metadata: metadata, model: model, headersOnly: true)
             } catch {
                 return [MLXInferenceEngine.briefly(error)]
             }

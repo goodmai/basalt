@@ -67,22 +67,28 @@ public enum NF4Metal {
         _ codes: MLXArray, scales: MLXArray, groupSize: Int = 32, dtype: DType? = nil
     ) -> MLXArray {
         onCPUIfFloat64([codes.dtype, scales.dtype, dtype]) {
-            let leading = codes.ndim > 0 ? Array(codes.shape.dropLast()) : []
-            let words = codes.ndim > 0 ? codes.dim(-1) : 0
-            let columns = words * 8
-            guard codes.size > 0, columns > 0, groupSize > 0 else {
-                return MLXArray.zeros(leading + [columns], dtype: dtype ?? scales.dtype)
-            }
-            let groups = columns / groupSize
-            let shifts = MLXArray((0 ..< 8).map { UInt32(4 * $0) }).reshaped(Array(repeating: 1, count: codes.ndim) + [8])
-            let nibbles = ((codes.expandedDimensions(axis: -1) >> shifts) & UInt32(15))
-                .asType(.int32)
-                .reshaped(leading + [groups, groupSize])
-            let values = MLXArray(codebook).take(nibbles)
-            let restored = (values * scales.asType(.float32).expandedDimensions(axis: -1))
-                .reshaped(leading + [columns])
-            return restored.asType(dtype ?? scales.dtype)
+            lookupValues(codes, scales: scales, groupSize: groupSize, dtype: dtype, table: codebook)
         }
+    }
+
+    static func lookupValues(
+        _ codes: MLXArray, scales: MLXArray, groupSize: Int, dtype: DType?, table: [Float]
+    ) -> MLXArray {
+        let leading = codes.ndim > 0 ? Array(codes.shape.dropLast()) : []
+        let words = codes.ndim > 0 ? codes.dim(-1) : 0
+        let columns = words * 8
+        guard codes.size > 0, columns > 0, groupSize > 0 else {
+            return MLXArray.zeros(leading + [columns], dtype: dtype ?? scales.dtype)
+        }
+        let groups = columns / groupSize
+        let shifts = MLXArray((0 ..< 8).map { UInt32(4 * $0) }).reshaped(Array(repeating: 1, count: codes.ndim) + [8])
+        let nibbles = ((codes.expandedDimensions(axis: -1) >> shifts) & UInt32(15))
+            .asType(.int32)
+            .reshaped(leading + [groups, groupSize])
+        let values = MLXArray(table).take(nibbles)
+        let restored = (values * scales.asType(.float32).expandedDimensions(axis: -1))
+            .reshaped(leading + [columns])
+        return restored.asType(dtype ?? scales.dtype)
     }
 
     private static func rowsPerSimd(for rows: Int) -> Int {
@@ -162,13 +168,21 @@ private extension NF4Metal {
         _ x: MLXArray, codes: MLXArray, scales: MLXArray, groupSize: Int
     ) -> MLXArray {
         recordDecodeHit()
+        return lookupDecode(x, codes: codes, scales: scales, groupSize: groupSize, kernel: nf4QmvKernel)
+    }
+}
+
+extension NF4Metal {
+    static func lookupDecode(
+        _ x: MLXArray, codes: MLXArray, scales: MLXArray, groupSize: Int, kernel: MLXFast.MLXFastKernel
+    ) -> MLXArray {
         let inputs = codes.dim(-1) * 8
         let outputs = codes.dim(0)
         let leading = Array(x.shape.dropLast())
         let rowGroups = (outputs + 3) / 4
         let tgRows = min(max(1, rowGroups), 2)
         let paddedGroups = ((rowGroups + tgRows - 1) / tgRows) * tgRows
-        let out = nf4QmvKernel(
+        let out = kernel(
             [x.reshaped(1, inputs), codes, scales],
             template: [("T", x.dtype), ("G", groupSize), ("M", 1)],
             grid: (32, paddedGroups, 1),
@@ -179,7 +193,7 @@ private extension NF4Metal {
         return out.reshaped(leading + [outputs])
     }
 
-    static func fallbackDenseMatmul(_ x: MLXArray, codes: MLXArray, scales: MLXArray, groupSize: Int) -> MLXArray {
+    private static func fallbackDenseMatmul(_ x: MLXArray, codes: MLXArray, scales: MLXArray, groupSize: Int) -> MLXArray {
         let inexact = x.dtype.isFloatingPoint || x.dtype.isComplex
         let cType: DType = inexact ? x.dtype : .float32
         let dense = dequantized(codes, scales: scales, groupSize: groupSize, dtype: cType)
@@ -187,7 +201,7 @@ private extension NF4Metal {
         return inexact ? out : out.asType(x.dtype)
     }
 
-    static func gatherMatmulFallback(
+    private static func gatherMatmulFallback(
         _ xExpanded: MLXArray,
         codes: MLXArray,
         scales: MLXArray,
@@ -213,7 +227,7 @@ private extension NF4Metal {
     }
 }
 
-private enum NF4MetalSource {
+enum NF4MetalSource {
     static let header = """
         #include <metal_simdgroup>
         constant float NF4_LUT[16] = {
