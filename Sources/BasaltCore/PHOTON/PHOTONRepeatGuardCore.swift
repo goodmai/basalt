@@ -13,8 +13,9 @@ public struct PHOTONRepeatGuardConfig: Sendable, Codable, Equatable, Hashable {
         255_999, 256_000, 258_880, 258_881, 258_882, 258_883, 258_884
     ]
 
-    public static let defaultStopTokenIDs: Set<Int> = [1, 49, 106]
     public static let defaultBaseStopTokenIDs: Set<Int> = [1, 106]
+    public static let defaultToolStopTokenIDs = defaultBaseStopTokenIDs.union([49, 50])
+    public static let defaultStopTokenIDs = defaultBaseStopTokenIDs
     public static let disabled = PHOTONRepeatGuardConfig(enabled: false)
 
     public var enabled: Bool
@@ -24,7 +25,11 @@ public struct PHOTONRepeatGuardConfig: Sendable, Codable, Equatable, Hashable {
     public var maxRepeatCount: Int
     public var consecutivePriorRepeats: Int
     public var protectedTokenIDs: Set<Int>
-    public var stopTokenIDs: Set<Int>
+    private var stopTokenOverride: Set<Int>?
+    public var stopTokenIDs: Set<Int> {
+        get { stopTokenOverride ?? Self.defaultBaseStopTokenIDs }
+        set { stopTokenOverride = newValue }
+    }
     public var marginThreshold: Float?
 
     enum CodingKeys: String, CodingKey {
@@ -54,7 +59,6 @@ public struct PHOTONRepeatGuardConfig: Sendable, Codable, Equatable, Hashable {
         self.maxRepeatCount = maxRepeatCount
         self.consecutivePriorRepeats = consecutivePriorRepeats
         self.protectedTokenIDs = Self.defaultProtectedTokenIDs
-        self.stopTokenIDs = Self.defaultStopTokenIDs
         self.marginThreshold = nil
     }
 
@@ -62,7 +66,7 @@ public struct PHOTONRepeatGuardConfig: Sendable, Codable, Equatable, Hashable {
         enabled: Bool = false,
         requiresPromptOnlySCB: Bool = true,
         protectedTokenIDs: Set<Int>,
-        stopTokenIDs: Set<Int>,
+        stopTokenIDs: Set<Int>?,
         windowSize: Int? = nil,
         marginThreshold: Float? = nil
     ) {
@@ -73,12 +77,12 @@ public struct PHOTONRepeatGuardConfig: Sendable, Codable, Equatable, Hashable {
         self.maxRepeatCount = Self.defaultMaxRepeatCount
         self.consecutivePriorRepeats = Self.defaultConsecutivePriorRepeats
         self.protectedTokenIDs = protectedTokenIDs
-        self.stopTokenIDs = stopTokenIDs
+        self.stopTokenOverride = stopTokenIDs
         self.marginThreshold = marginThreshold
     }
 
     public static func p193C(
-        stopTokenIDs: Set<Int> = defaultStopTokenIDs,
+        stopTokenIDs: Set<Int>? = nil,
         protectedTokenIDs: Set<Int> = defaultProtectedTokenIDs,
         windowSize: Int? = nil,
         requiresPromptOnlySCB: Bool = true,
@@ -108,7 +112,7 @@ extension PHOTONRepeatGuardConfig {
         let decodedProtected = try c.decodeIfPresent([Int].self, forKey: .protectedTokenIDs)
         protectedTokenIDs = decodedProtected.map { Set($0) } ?? Self.defaultProtectedTokenIDs
         let decodedStops = try c.decodeIfPresent([Int].self, forKey: .stopTokenIDs)
-        stopTokenIDs = decodedStops.map { Set($0) } ?? Self.defaultStopTokenIDs
+        stopTokenOverride = decodedStops.map { Set($0) }
         marginThreshold = try c.decodeIfPresent(Float.self, forKey: .marginThreshold)
         _ = try validated()
     }
@@ -122,7 +126,7 @@ extension PHOTONRepeatGuardConfig {
         try c.encode(maxRepeatCount, forKey: .maxRepeatCount)
         try c.encode(consecutivePriorRepeats, forKey: .consecutivePriorRepeats)
         try c.encode(protectedTokenIDs.sorted(), forKey: .protectedTokenIDs)
-        try c.encode(stopTokenIDs.sorted(), forKey: .stopTokenIDs)
+        try c.encodeIfPresent(stopTokenOverride?.sorted(), forKey: .stopTokenIDs)
         if let marginThreshold {
             guard marginThreshold.isFinite, marginThreshold >= 0 else {
                 var path = encoder.codingPath
@@ -137,6 +141,13 @@ extension PHOTONRepeatGuardConfig {
             }
             try c.encode(marginThreshold, forKey: .marginThreshold)
         }
+    }
+
+    public func forTurn(withTools: Bool) -> Self {
+        guard withTools, stopTokenOverride == nil else { return self }
+        var config = self
+        config.stopTokenIDs = Self.defaultToolStopTokenIDs
+        return config
     }
 
     public func isActive(scbVisibilityMode: PHOTONSCBKeyVisibilityMode? = nil) -> Bool {

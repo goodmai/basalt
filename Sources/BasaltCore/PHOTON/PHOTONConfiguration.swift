@@ -174,6 +174,7 @@ public struct PHOTONConfiguration: Codable, Sendable, Equatable, Hashable {
     public var loopedConfig: PHOTONLoopedSpec?
     public var sparseCopyBypass: PHOTONSparseCopySpec?
     public var repeatGuard: PHOTONRepeatGuardConfig?
+    public var scbKeyVisibilityMode: PHOTONSCBKeyVisibilityMode?
     public var gemma4: PHOTONGemma4Options
 
     enum CodingKeys: String, CodingKey {
@@ -211,6 +212,7 @@ public struct PHOTONConfiguration: Codable, Sendable, Equatable, Hashable {
         case loopedTrunk = "looped_trunk"
         case sparseCopyBypass = "sparse_copy_bypass"
         case repeatGuard = "repeat_guard"
+        case scbKeyVisibilityMode = "scb_key_visibility_mode"
     }
 
     public init(
@@ -304,6 +306,7 @@ extension PHOTONConfiguration {
         loopedConfig = try Self.decodeLoopedConfig(from: c)
         sparseCopyBypass = try c.decodeIfPresent(PHOTONSparseCopySpec.self, forKey: .sparseCopyBypass)
         repeatGuard = try c.decodeIfPresent(PHOTONRepeatGuardConfig.self, forKey: .repeatGuard)
+        scbKeyVisibilityMode = try c.decodeIfPresent(PHOTONSCBKeyVisibilityMode.self, forKey: .scbKeyVisibilityMode)
     }
 
     private static func decodeLoopedConfig(
@@ -365,6 +368,7 @@ extension PHOTONConfiguration {
         try c.encodeIfPresent(loopedConfig, forKey: .loopedConfig)
         try c.encodeIfPresent(sparseCopyBypass, forKey: .sparseCopyBypass)
         try c.encodeIfPresent(repeatGuard, forKey: .repeatGuard)
+        try c.encodeIfPresent(scbKeyVisibilityMode, forKey: .scbKeyVisibilityMode)
     }
 }
 
@@ -428,6 +432,7 @@ extension PHOTONConfiguration {
         try engramSpec?.validate(path: modelType)
         _ = try loopedConfig?.validated(path: modelType, hiddenDim: hiddenDim)
         _ = try repeatGuard?.validated(path: modelType)
+        _ = try scbKeyVisibilityMode?.validated()
         return self
     }
 

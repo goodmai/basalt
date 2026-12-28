@@ -24,7 +24,7 @@ public final class PHOTONModel: Module, LLMModel, KVCacheDimensionProvider {
     @ModuleInfo(key: "engram_bridge") public var engramBridge: PHOTONQwen4BridgeAdapter?
     @ModuleInfo(key: "sparse_copy_bypass") var sparseCopyBypass: PHOTONSparseCopyBypass?
     package var decodeBoostRuntime: PHOTONDecodeBoostRuntime?
-    public var scbKeyVisibilityMode: PHOTONSCBKeyVisibilityMode = .unrestrictedStock
+    public var scbKeyVisibilityMode: PHOTONSCBKeyVisibilityMode
     package var scbRuntimeState = PHOTONSCBRuntimeState()
     package var lastSCBValidationError: BasaltError?
 
@@ -42,6 +42,7 @@ public final class PHOTONModel: Module, LLMModel, KVCacheDimensionProvider {
 
     public init(_ config: PHOTONConfiguration) {
         self.configuration = config
+        self.scbKeyVisibilityMode = config.scbKeyVisibilityMode ?? .unrestrictedStock
         self.vocabularySize = config.vocabSize
         self.kvHeads = (0 ..< config.levels).flatMap { levelIdx in
             let enc = config.encoderLayerTypes(at: levelIdx).map {
@@ -74,6 +75,7 @@ public final class PHOTONModel: Module, LLMModel, KVCacheDimensionProvider {
             spec.enabled ? PHOTONSparseCopyBypass(spec, configuration: config) : nil
         }
         super.init()
+        scbRuntimeState.visibilityMode = scbKeyVisibilityMode
     }
 
     public convenience init(configurationData data: Data) throws {

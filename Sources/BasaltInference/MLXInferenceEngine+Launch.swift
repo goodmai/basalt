@@ -103,6 +103,7 @@ extension MLXInferenceEngine {
     }
 
     static func launch(input: LMInput, prompt: CachedPrompt, options: LaunchOptions, context: ModelContext) throws -> GenerationLaunch {
+        let options = options.applyingPHOTONRepeatGuard(to: context.model)
         let activeScratch = FusedPrefillD512Plan.effectiveScratch(
             options: options, prompt: prompt, hasProbe: context.probe != nil)
         let promptTokens = input.text.tokens.dim(-1)

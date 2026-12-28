@@ -118,9 +118,9 @@ struct W41PHOTONRepeatGuardTests {
 }
 
 extension W41PHOTONRepeatGuardTests {
-    @Test("Protected special tokens are never suppressed as top1, non-stop controls are never chosen as runner-up, and natural stops 1, 49, 106 count in runnerStops")
+    @Test("Protected special tokens are never suppressed as top1, non-stop controls are never chosen as runner-up, and natural tool stops 1, 49, 50, 106 count in runnerStops")
     func specialTokenProtectionAndStopVsControlTokens() {
-        let toolConfig = PHOTONRepeatGuardConfig.p193C()
+        let toolConfig = PHOTONRepeatGuardConfig.p193C().forTurn(withTools: true)
         for specialID in [1, 48, 49, 50, 51, 100, 101, 105, 106] {
             var state = PHOTONRepeatGuardState(config: toolConfig, scbVisibilityMode: .promptOnlyClamped)
             for _ in 0 ..< 5 { state.recordEmitted(specialID) }
@@ -129,7 +129,7 @@ extension W41PHOTONRepeatGuardTests {
             #expect(state.telemetry.triggers == 1 && state.telemetry.skippedTopSpecial == 1 && state.telemetry.switches == 0)
         }
 
-        for stopID in [1, 49, 106] {
+        for stopID in [1, 49, 50, 106] {
             var state = PHOTONRepeatGuardState(config: toolConfig, scbVisibilityMode: .promptOnlyClamped)
             for _ in 0 ..< 5 { state.recordEmitted(129) }
             let decision = state.evaluate(top1ID: 129, top1Logit: 4.0, top2ID: stopID, top2Logit: 2.0)
@@ -138,7 +138,7 @@ extension W41PHOTONRepeatGuardTests {
             #expect(state.telemetry.skippedRunnerSpecial == 0)
         }
 
-        for controlID in [0, 2, 3, 4, 46, 47, 48, 50, 51, 52, 98, 100, 101, 105] {
+        for controlID in [0, 2, 3, 4, 46, 47, 48, 51, 52, 98, 100, 101, 105] {
             var state = PHOTONRepeatGuardState(config: toolConfig, scbVisibilityMode: .promptOnlyClamped)
             for _ in 0 ..< 5 { state.recordEmitted(129) }
             let decision = state.evaluate(top1ID: 129, top1Logit: 4.0, top2ID: controlID, top2Logit: 2.0)
@@ -147,11 +147,14 @@ extension W41PHOTONRepeatGuardTests {
             #expect(state.telemetry.runnerStops == 0)
         }
 
-        let baseTurnConfig = PHOTONRepeatGuardConfig.p193C(stopTokenIDs: PHOTONRepeatGuardConfig.defaultBaseStopTokenIDs)
-        var baseState = PHOTONRepeatGuardState(config: baseTurnConfig, scbVisibilityMode: .promptOnlyClamped)
-        for _ in 0 ..< 5 { baseState.recordEmitted(129) }
-        #expect(baseState.evaluate(top1ID: 129, top1Logit: 4.0, top2ID: 49, top2Logit: 2.0) == .skipRunnerSpecial(top: 129, runnerUp: 49))
-        #expect(baseState.telemetry.skippedRunnerSpecial == 1 && baseState.telemetry.runnerStops == 0)
+        let baseTurnConfig = PHOTONRepeatGuardConfig.p193C()
+        for id in [49, 50] {
+            var baseState = PHOTONRepeatGuardState(config: baseTurnConfig, scbVisibilityMode: .promptOnlyClamped)
+            for _ in 0 ..< 5 { baseState.recordEmitted(129) }
+            let decision = baseState.evaluate(top1ID: 129, top1Logit: 4.0, top2ID: id, top2Logit: 2.0)
+            #expect(decision == .skipRunnerSpecial(top: 129, runnerUp: id))
+            #expect(baseState.telemetry.skippedRunnerSpecial == 1 && baseState.telemetry.runnerStops == 0)
+        }
     }
 
     @Test("Guard defaults off, enforces P193-B prompt-only SCB opt-in, and resets cleanly across turns without leakage")
