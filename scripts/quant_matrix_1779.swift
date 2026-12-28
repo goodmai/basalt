@@ -89,20 +89,15 @@ enum CellCatalog {
 }
 enum CLIParser {
     static func parse(_ args: [String]) throws -> CLIOptions {
+        let modes: [String: RunMode] = ["--help": .help, "-h": .help, "--list-cells": .listCells, "--resolve-cells": .resolveCells, "--check-args": .checkArgs, "--probe-gpu-lock": .probeGPULock]
         var opts = CLIOptions(), idx = 1
         while idx < args.count {
             let flag = args[idx]
             if try applyValueOption(flag, args: args, idx: &idx, opts: &opts) { idx += 1; continue }
-            switch flag {
-            case "--skip-gpu-lock": opts.skipGPULock = true
-            case "--help", "-h": opts.mode = .help
-            case "--list-cells": opts.mode = .listCells
-            case "--resolve-cells": opts.mode = .resolveCells
-            case "--check-args": opts.mode = .checkArgs
-            case "--probe-gpu-lock": opts.mode = .probeGPULock
-            case "--eval-json": opts.mode = .evalJSON(try nextValue(args, &idx, flag: flag))
-            default: throw RunnerError(description: "Unknown option '\(flag)'")
-            }
+            if let mode = modes[flag] { opts.mode = mode }
+            else if flag == "--skip-gpu-lock" { opts.skipGPULock = true }
+            else if flag == "--eval-json" { opts.mode = .evalJSON(try nextValue(args, &idx, flag: flag)) }
+            else { throw RunnerError(description: "Unknown option '\(flag)'") }
             idx += 1
         }
         return opts
@@ -189,9 +184,7 @@ enum TelemetryParser {
     static func parseDegenerateOutputs(_ stats: [String: Any]?) -> [String: Int] {
         let health: [String: Any]? = firstVal(stats, "health")
         guard let raw: [String: Any] = firstVal(health, "degenerateOutputs", "degenerate_outputs") else { return [:] }
-        var out: [String: Int] = [:]
-        for (k, v) in raw { if let n = asInt(v), n > 0 { out[k] = n } }
-        return out
+        return raw.compactMapValues { asInt($0).flatMap { $0 > 0 ? $0 : nil } }
     }
     static func firstVal<T>(_ dict: [String: Any]?, _ keys: String...) -> T? { keys.compactMap { dict?[$0] as? T }.first }
     static func intVal(_ dict: [String: Any]?, _ keys: String...) -> Int? { keys.compactMap { asInt(dict?[$0]) }.first }
@@ -345,12 +338,22 @@ enum ProcessTools {
         while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty { hasher.update(data: chunk) }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
-    static func gitHeadSHA() async -> String {
-        let tmp = FileManager.default.temporaryDirectory.appending(path: "qm1779-git-\(UUID().uuidString).log")
-        defer { try? FileManager.default.removeItem(at: tmp) }
-        guard let res = try? await runLogged(executable: "/usr/bin/env", args: ["git", "rev-parse", "--short=12", "HEAD"], logURL: tmp, timeoutSec: 15), res.status == 0 else { return "unknown" }
-        let out = res.output.trimmingCharacters(in: .whitespacesAndNewlines)
-        return out.isEmpty ? "unknown" : out
+    static func sourceRevision() async throws -> String {
+        func checked(_ args: [String]) async throws -> String {
+            let tmp = FileManager.default.temporaryDirectory.appending(path: "qm1779-\(UUID().uuidString).log")
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let run = try await runLogged(executable: "/usr/bin/env", args: args, logURL: tmp, timeoutSec: 15)
+            guard !run.timedOut, run.status == 0 else { throw RunnerError(description: "Cannot verify source revision with \(args.prefix(2).joined(separator: " "))") }
+            return run.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let root = try await checked(["git", "rev-parse", "--show-toplevel"])
+        let jj = FileManager.default.fileExists(atPath: root + "/.jj")
+        let sha = try await checked(jj ? ["jj", "--ignore-working-copy", "log", "-r", "@", "--no-graph", "-T", "commit_id"] : ["git", "rev-parse", "HEAD"])
+        guard [40, 64].contains(sha.count), sha.allSatisfy(\.isHexDigit) else { throw RunnerError(description: "Invalid source revision") }
+        _ = try await checked(["git", "diff", "--quiet", sha, "--"])
+        let extra = try await checked(["git", "ls-files", "--others", "--exclude-standard", "--", ":/Sources", ":/Package.swift", ":/Package.resolved", ":/scripts/quant_matrix_1779.swift"])
+        guard extra.isEmpty else { throw RunnerError(description: "Untracked source files") }
+        return sha
     }
     static func freeLoopbackPort(preferred: Int) -> Int { tryBindPort(preferred) ?? tryBindPort(0) ?? preferred }
     private static func tryBindPort(_ port: Int) -> Int? {
@@ -410,10 +413,10 @@ enum ProcessTools {
         let deadline = Date().addingTimeInterval(Double(timeoutSec))
         var timedOut = false
         while proc.isRunning {
-            if Date() >= deadline { timedOut = true; await terminateCleanly(proc); break }
+            if Date() >= deadline { timedOut = true; await withTaskCancellationShield { await terminateCleanly(proc) }; break }
             try? await Task.sleep(for: .milliseconds(200))
         }
-        proc.waitUntilExit(); try? handle.close()
+        try? handle.close()
         return (proc.terminationStatus, timedOut, (try? String(contentsOf: logURL, encoding: .utf8)) ?? "")
     }
     static func terminateCleanly(_ proc: Process) async {
@@ -422,7 +425,7 @@ enum ProcessTools {
         let deadline = Date().addingTimeInterval(10.0)
         while proc.isRunning && Date() < deadline { try? await Task.sleep(for: .milliseconds(100)) }
         if proc.isRunning { _ = Darwin.kill(proc.processIdentifier, SIGKILL) }
-        proc.waitUntilExit()
+        while proc.isRunning { try? await Task.sleep(for: .milliseconds(50)) }
     }
 }
 enum HTTPProbe {
@@ -456,20 +459,20 @@ enum MatrixRunner {
         let basalt = TelemetryParser.normalizePath(options.basaltPath)
         guard FileManager.default.isExecutableFile(atPath: basalt) else { throw RunnerError(description: "Basalt binary not found: \(basalt)") }
         let source = try resolveSourcePath(options.source)
+        let originalSHA = try ProcessTools.sha256Hex(fileAt: basalt), head = try await ProcessTools.sourceRevision()
         let outRoot = URL(fileURLWithPath: options.outRoot.isEmpty ? "logs/quant-matrix-1779-\(Int(Date().timeIntervalSince1970))" : TelemetryParser.normalizePath(options.outRoot))
         let ctx = RunContext(basalt: basalt, source: source, options: options, modelsDir: outRoot.appending(path: "models"), logsDir: outRoot.appending(path: "logs"))
         try FileManager.default.createDirectory(at: outRoot, withIntermediateDirectories: true)
         for dir in [ctx.modelsDir, ctx.logsDir] {
             guard Darwin.mkdir(dir.path, 0o700) == 0 else { throw RunnerError(description: "Need a fresh output directory at \(dir.path)") }
         }
-        let originalSHA = try ProcessTools.sha256Hex(fileAt: basalt), head = await ProcessTools.gitHeadSHA()
         var results: [CellReport] = []
         for (idx, cell) in cells.enumerated() {
             let row = try await ProcessTools.withGPULock(skip: options.skipGPULock) { await runCell(cell, ctx: ctx, portHint: options.port + idx) }
             results.append(row)
             print("[\(row.verdict.rawValue)] \(row.cell) conv=\(String(format: "%.1f", row.convertSeconds))s stateHealth=\(row.stateHealth.display) \(row.error)")
         }
-        guard try ProcessTools.sha256Hex(fileAt: basalt) == originalSHA, await ProcessTools.gitHeadSHA() == head else { throw RunnerError(description: "Basalt binary or Git HEAD changed during run") }
+        guard try ProcessTools.sha256Hex(fileAt: basalt) == originalSHA, try await ProcessTools.sourceRevision() == head else { throw RunnerError(description: "Basalt binary or source revision changed during run") }
         let report = MatrixReport(issue: "#1779", commitSHA: head, basaltPath: basalt, basaltSHA256: originalSHA, source: source, timestampUTC: ISO8601DateFormatter().string(from: Date()), passed: results.filter { $0.verdict == .pass }.count, failed: results.filter { $0.verdict == .fail }.count, provenanceFailed: results.filter { $0.verdict == .provenanceFail }.count, results: results)
         try writeArtifact(try ReportRenderer.encodeJSON(report), to: options.jsonOut ?? outRoot.appending(path: "quant-matrix-1779.json").path)
         try writeArtifact(Data(ReportRenderer.renderMarkdown(report).utf8), to: options.markdownOut ?? outRoot.appending(path: "quant-matrix-1779.md").path)
@@ -545,9 +548,7 @@ enum MatrixRunner {
         }
         throw RunnerError(description: "Source model not found at '\(raw)'")
     }
-    private static func saveRawJSON(_ obj: [String: Any], to url: URL) throws {
-        try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]).write(to: url, options: .withoutOverwriting)
-    }
+    private static func saveRawJSON(_ obj: [String: Any], to url: URL) throws { try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]).write(to: url, options: .withoutOverwriting) }
     static func writeArtifact(_ data: Data, to path: String) throws {
         let url = URL(fileURLWithPath: path)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)

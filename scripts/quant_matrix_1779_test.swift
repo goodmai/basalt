@@ -14,7 +14,7 @@ struct CaseSpec {
 
 let runnerPath = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appending(path: "quant_matrix_1779.swift").path
 
-func runScript(_ args: [String], extraEnv: [String: String] = [:]) throws -> ShellOut {
+func runScript(_ args: [String], extraEnv: [String: String] = [:], directory: URL? = nil) throws -> ShellOut {
     let tmp = FileManager.default.temporaryDirectory
     let outURL = tmp.appending(path: "qm1779-test-out-\(UUID().uuidString).log")
     let errURL = tmp.appending(path: "qm1779-test-err-\(UUID().uuidString).log")
@@ -24,6 +24,7 @@ func runScript(_ args: [String], extraEnv: [String: String] = [:]) throws -> She
     let outH = try FileHandle(forWritingTo: outURL), errH = try FileHandle(forWritingTo: errURL)
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+    proc.currentDirectoryURL = directory
     proc.arguments = ["swift", runnerPath] + args
     var env = ProcessInfo.processInfo.environment
     for (k, v) in extraEnv { env[k] = v }
@@ -346,12 +347,62 @@ extension TestSuite {
         check("sampled logprobs must be valid numbers even with a matching count", reasons.filter { $0.contains("invalid token logprob") }.count == malformed.count)
     }
 }
+extension TestSuite {
+    mutating func runRevisionTests(tempDir: URL) throws {
+        let root = tempDir.appending(path: "revision fixture")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        let git = String(repeating: "a", count: 40), jj = String(repeating: "b", count: 40)
+        let path = root.path + ":" + (ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin")
+        func tool(_ name: String, _ body: String) throws {
+            let url = root.appending(path: name)
+            try Data("#!/bin/sh\n\(body)\n".utf8).write(to: url)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+        }
+        try tool("git", """
+        case "$*" in
+          'rev-parse --show-toplevel') pwd ;;
+          'rev-parse HEAD') echo \(git) ;;
+          'diff --quiet '* ) test ! -f dirty ;;
+          'ls-files --others '* ) if test -f extra; then echo Sources/new.swift; fi ;;
+          *) exit 2 ;;
+        esac
+        """)
+        try tool("jj", """
+        test "$*" = '--ignore-working-copy log -r @ --no-graph -T commit_id' || exit 1
+        if test -f changed; then echo \(git); else echo \(jj); fi
+        """)
+        func probe(_ tool: String = "/usr/bin/false") throws -> String? {
+            let out = root.appending(path: UUID().uuidString)
+            let args = ["--cells", "d4s4", "--basalt", tool, "--out-root", out.path, "--source", root.path, "--skip-gpu-lock"]
+            let result = try runScript(args, extraEnv: ["PATH": path], directory: root)
+            guard result.status == 1 else { throw CocoaError(.fileReadCorruptFile) }
+            let file = out.appending(path: "quant-matrix-1779.json")
+            guard FileManager.default.fileExists(atPath: file.path) else { return nil }
+            let report = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any]
+            return report?["commit_sha"] as? String
+        }
+        check("plain Git records full HEAD", try probe() == git)
+        try FileManager.default.createDirectory(at: root.appending(path: ".jj"), withIntermediateDirectories: false)
+        check("jj records the workspace commit over detached Git HEAD", try probe() == jj)
+        for flag in ["dirty", "extra"] {
+            let file = root.appending(path: flag)
+            try Data().write(to: file)
+            check("source check rejects \(flag)", try probe() == nil)
+            try FileManager.default.removeItem(at: file)
+        }
+        try tool("change", "touch changed; exit 1")
+        check("no report on a revision change during conversion", try probe(root.appending(path: "change").path) == nil)
+        try tool("jj", "exit 1")
+        check("broken jj never falls back to detached Git HEAD", try probe() == nil)
+    }
+}
 func runAllTests() throws -> Int32 {
     let tempDir = FileManager.default.temporaryDirectory.appending(path: "qm1779-suite-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: tempDir) }
     var suite = TestSuite()
     try suite.runCLIAndCatalogTests()
+    try suite.runRevisionTests(tempDir: tempDir)
     try suite.runEvaluationAndReportTests(tempDir: tempDir)
     try suite.runOutputTests(tempDir: tempDir)
     try suite.runTelemetryBoundaryTests(tempDir: tempDir)
