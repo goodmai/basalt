@@ -327,8 +327,12 @@ extension HuggingFaceHub {
     }
 
     package static func weightBytes(_ details: HFModelDetails) -> Int64? {
-        let total = (details.siblings ?? []).filter { ["safetensors", "aimodel", "mlirb"].contains(($0.rfilename as NSString).pathExtension) }.reduce(Int64(0)) { $0 + Int64($1.size ?? 0) }
-        return total > 0 ? total : nil
+        var total: Int128 = 0
+        for file in details.siblings ?? [] where ModelInspector.isResidentWeightExtension((file.rfilename as NSString).pathExtension) {
+            guard let size = file.size, size >= 0 else { return nil }
+            total += Int128(size)
+        }
+        return total > 0 ? Int64(exactly: total) : nil
     }
 
     package func modelDetails(repoId: String, token: String? = nil) async throws -> HFModelDetails {

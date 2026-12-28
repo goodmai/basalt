@@ -8,15 +8,14 @@ extension LibraryClient {
         _ query: String,
         limit: Int,
         endpoint: EngineEndpoint,
-        session: URLSession
+        session: URLSession,
+        fields: ModelFilterRawInput = .init()
     ) async throws -> [HubModelSuggestion] {
-        var components = URLComponents(url: endpoint.base.appending(path: "v1/models/hub"), resolvingAgainstBaseURL: false)
-        components?.queryItems = [
-            URLQueryItem(name: "q", value: query),
-            URLQueryItem(name: "limit", value: String(limit)),
-        ]
-        var request = endpoint.request("v1/models/hub")
-        request.url = components?.url
+        try await Task.sleep(for: .milliseconds(220))
+        var filters = fields
+        filters.search = query
+        filters.limit = limit
+        let request = try filterRequest(endpoint: endpoint, path: "v1/models/hub", fields: filters)
         let (data, response) = try await session.data(for: request)
         try EngineClient.check(response, data)
         struct Envelope: Decodable { let data: [HubModelSuggestion] }

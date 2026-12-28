@@ -9,6 +9,7 @@ public final class PHOTONLevelCache: KVCache {
     public var numLayers: Int { encoderLayers }
     public let chunkFactor: Int
     public let maxDecoderSpan: Int
+    let sparseCopyWidth: Int?
     public package(set) var encoderReleased = false
     public var offset = 0
     package var slots: [MLXArray?]
@@ -27,22 +28,26 @@ public final class PHOTONLevelCache: KVCache {
         package static let count = 6
     }
 
-    public init(configuration: PHOTONConfiguration, levelIndex: Int) {
-        let enc = configuration.encoderLayerCount(at: levelIndex)
-        let dec = configuration.decoderLayerCount(at: levelIndex)
-        self.encoderLayers = enc
-        self.decoderLayers = dec
-        self.chunkFactor = configuration.chunkFactors[levelIndex]
-        self.maxDecoderSpan = configuration.conditioningLengths[levelIndex] + configuration.chunkFactors[levelIndex]
-        self.slots = Array(repeating: nil, count: 2 * (enc + dec) + ExtraSlot.count)
+    public convenience init(configuration: PHOTONConfiguration, levelIndex: Int) {
+        let factor = configuration.chunkFactors[levelIndex]
+        let spec = configuration.sparseCopyBypass
+        self.init(
+            encoderLayers: configuration.encoderLayerCount(at: levelIndex),
+            decoderLayers: configuration.decoderLayerCount(at: levelIndex),
+            chunkFactor: factor,
+            maxDecoderSpan: configuration.conditioningLengths[levelIndex] + factor,
+            sparseCopyWidth: levelIndex == 0 && spec?.enabled == true ? spec?.keyValueWidth : nil
+        )
     }
 
-    init(encoderLayers: Int, decoderLayers: Int, chunkFactor: Int, maxDecoderSpan: Int) {
+    init(encoderLayers: Int, decoderLayers: Int, chunkFactor: Int, maxDecoderSpan: Int, sparseCopyWidth: Int? = nil) {
         self.encoderLayers = encoderLayers
         self.decoderLayers = decoderLayers
         self.chunkFactor = chunkFactor
         self.maxDecoderSpan = maxDecoderSpan
-        self.slots = Array(repeating: nil, count: 2 * (encoderLayers + decoderLayers) + ExtraSlot.count)
+        self.sparseCopyWidth = sparseCopyWidth
+        let capacity = 2 * (encoderLayers + decoderLayers) + ExtraSlot.count + (sparseCopyWidth == nil ? 0 : 1)
+        self.slots = Array(repeating: nil, count: capacity)
     }
 
     convenience init(numLayers: Int, chunkFactor: Int, maxDecoderSpan: Int) {
@@ -85,7 +90,7 @@ public final class PHOTONLevelCache: KVCache {
     public var decoderWindowPositions: Int { self[2 * encoderLayers]?.dim(2) ?? 0 }
     public var encoderKVBytes: Int64 { sumSlotBytes(0 ..< (2 * encoderLayers)) }
     public var decoderKVBytes: Int64 { sumSlotBytes((2 * encoderLayers) ..< extraBase) }
-    public var scratchBytes: Int64 { sumSlotBytes(extraBase ..< (extraBase + ExtraSlot.count)) }
+    public var scratchBytes: Int64 { sumSlotBytes(extraBase ..< slots.count) }
 
     public var activeLatent: MLXArray? {
         get { self[extraBase + ExtraSlot.activeLatent] }
@@ -149,7 +154,8 @@ public final class PHOTONLevelCache: KVCache {
             encoderLayers: encoderLayers,
             decoderLayers: decoderLayers,
             chunkFactor: chunkFactor,
-            maxDecoderSpan: maxDecoderSpan
+            maxDecoderSpan: maxDecoderSpan,
+            sparseCopyWidth: sparseCopyWidth
         )
         copied.slots = slots.map { $0.map { $0 + MLXArray(Float(0)).asType($0.dtype) } }
         copied.offset = offset
@@ -380,6 +386,7 @@ private extension PHOTONLevelCache {
             guard slotIdx >= 0 && slotIdx < nextSlots.count else { return }
             nextSlots[slotIdx] = array
         }
+        guard validCopyHistory(nextSlots, at: meta.offset) else { return }
         slots = nextSlots
         offset = meta.offset
         encoderReleased = meta.encoderReleased
@@ -445,5 +452,27 @@ extension PHOTONLevelCache {
               buf.dtype.isFloatingPoint
         else { return nil }
         return buf[0..., (expected - 1) ..< expected, 0...]
+    }
+}
+
+extension PHOTONLevelCache {
+    var sparseCopyHistory: MLXArray? {
+        get { sparseCopyWidth == nil ? nil : self[extraBase + ExtraSlot.count] }
+        set {
+            if sparseCopyWidth != nil { self[extraBase + ExtraSlot.count] = newValue }
+        }
+    }
+
+    func validCopyHistory(_ candidate: [MLXArray?], at position: Int) -> Bool {
+        guard let width = sparseCopyWidth else { return true }
+        guard candidate.count == slots.count else { return false }
+        guard let memory = candidate[extraBase + ExtraSlot.count] else { return position == 0 }
+        guard position > 0, memory.ndim == 4,
+              [.bfloat16, .float16, .float32].contains(memory.dtype),
+              memory.dim(0) > 0, memory.dim(1) == position,
+              memory.dim(2) == 3, memory.dim(3) == width
+        else { return false }
+        let reference = candidate.dropLast().compactMap { $0 }.first { $0.ndim >= 2 }
+        return reference.map { $0.dim(0) == memory.dim(0) } ?? false
     }
 }

@@ -117,13 +117,14 @@ struct MTPAssistantPlan: Equatable, Sendable {
     let assistants: [URL]
     let reserveBytes: ByteCount
     let skipDrafterLoad: Bool
+    var glimmer: GlimmerDraftAdmission?
 
     static let plain = MTPAssistantPlan(assistants: [], reserveBytes: .zero, skipDrafterLoad: false)
 }
 
 extension MLXInferenceEngine {
-    static func loadedDrafterBytes(drafts: Bool, _ assistants: [URL]) -> UInt64 {
-        drafts ? UInt64(max(0, drafterBytes(assistants).rawValue)) : 0
+    static func loadedDrafterBytes(drafts: Bool, _ plan: MTPAssistantPlan) -> UInt64 {
+        drafts ? UInt64(max(0, (plan.glimmer?.weights ?? plan.reserveBytes).rawValue)) : 0
     }
 
     static func fitBudget(_ workingSet: ByteCount, reserving drafter: ByteCount) -> ByteCount {
@@ -138,7 +139,7 @@ extension MLXInferenceEngine {
         guard configuration.mtpRequested else { return [] }
         let named = configuration.mtpModel
         guard let text = Gemma4AssistantDrafter.textConfiguration(at: directory) else {
-            if let named {
+            if let named, !Self.isGlimmerTargetDirectory(directory) {
                 logger.warn("--mtp-model \(named) is ignored: \(modelPath) is not a Gemma 4 target (gemma4, gemma4_unified), the only models that draft with a separate assistant checkpoint")
             }
             return []
@@ -151,6 +152,9 @@ extension MLXInferenceEngine {
         target directory: URL, source: URL, modelPath: String, root: URL = ModelCache.root, workingSet: ByteCount? = nil
     ) -> MTPAssistantPlan {
         guard configuration.mtpRequested else { return .plain }
+        if Self.isGlimmerTargetDirectory(directory) {
+            return glimmerAssistantPlan(source: source, root: root, workingSet: workingSet)
+        }
         let candidates = mtpAssistants(target: directory, modelPath: modelPath, root: root)
         guard let text = Gemma4AssistantDrafter.textConfiguration(at: directory) else { return .plain }
         let explicitModel = configuration.mtpModel != nil
@@ -202,11 +206,11 @@ extension MLXInferenceEngine {
             return false
         }
         return await loadMTPDrafter(
-            for: loaded, directory: directory, modelPath: modelPath, capabilities: capabilities, assistants: plan.assistants)
+            for: loaded, directory: directory, modelPath: modelPath, capabilities: capabilities, plan: plan)
     }
 
     func loadMTPDrafter(
-        for loaded: ModelContainer, directory: URL, modelPath: String, capabilities: ModelCapabilities?, assistants: [URL]
+        for loaded: ModelContainer, directory: URL, modelPath: String, capabilities: ModelCapabilities?, plan: MTPAssistantPlan
     ) async -> Bool {
         let spec = configuration, logger = self.logger, epoch = modelEpoch
         let explicitMTP = spec.mtp || spec.dflash || spec.speculativePolicy == .always || spec.mtpModel != nil
@@ -217,17 +221,29 @@ extension MLXInferenceEngine {
         }
         let attached = await useMTPDrafter(in: loaded) { context in
             Self.attachMTPDrafter(
-                context: context, directory: directory, modelPath: modelPath, assistants: assistants,
+                context: context, directory: directory, modelPath: modelPath, plan: plan,
                 spec: spec, logger: logger)
         }
         await recordClusteredHeadOutcome(from: loaded, epoch: epoch)
         return attached
     }
 
-    private static func attachMTPDrafter(
-        context: ModelContext, directory: URL, modelPath: String, assistants: [URL],
+    static func attachMTPDrafter(
+        context: ModelContext, directory: URL, modelPath: String, plan: MTPAssistantPlan,
         spec: EngineConfiguration, logger: BasaltLogger
     ) -> (any MTPDrafterModel)? {
+        switch resolveGlimmerDFlashDrafter(
+            spec: spec, directory: directory, target: context.model, logger: logger, planned: plan.glimmer?.source
+        ) {
+        case .loaded(let drafter):
+            logLookupOverride(spec: spec, logger: logger)
+            return ClusteredOutputHeadRuntime.attachIfEnabled(
+                to: drafter, target: context.model, spec: spec.clusteredHead, logger: logger)
+        case .stop:
+            return nil
+        case .fallback:
+            break
+        }
         switch DFlash2PackLoader.resolveAndLoadPackDrafter(spec: spec, target: context.model, logger: logger) {
         case .loaded(let drafter):
             logLookupOverride(spec: spec, logger: logger)
@@ -238,7 +254,52 @@ extension MLXInferenceEngine {
         case .fallback:
             return attachStandardMTPDrafter(
                 context: context, directory: directory, modelPath: modelPath,
-                assistants: assistants, spec: spec, logger: logger)
+                assistants: plan.assistants, spec: spec, logger: logger)
+        }
+    }
+}
+
+private extension MLXInferenceEngine {
+    static func isGlimmerTargetDirectory(_ directory: URL) -> Bool {
+        guard let config = ModelCache.config(at: directory) else { return false }
+        let types: Set<String> = [MuseGlimmerTextModel.modelType, MuseGlimmerTextModel.multimodalModelType, "muse-glimmer"]
+        let top = (config["model_type"] as? String)?.lowercased()
+        let nested = ((config["text_config"] as? [String: Any])?["model_type"] as? String)?.lowercased()
+        return top.map(types.contains) == true || nested.map(types.contains) == true
+    }
+
+    static func resolveGlimmerDFlashDrafter(
+        spec: EngineConfiguration, directory: URL, target: any LanguageModel, logger: BasaltLogger, planned: GlimmerDraftSource?
+    ) -> DFlash2PackAttachResult {
+        let base = (target as? DFlashAuxTargetModel)?.inner ?? target
+        if !(base is MuseGlimmerTextModel) {
+            guard let raw = spec.dflashPackPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  raw.lowercased().hasSuffix(".gguf") else { return .fallback }
+            return runGlimmerLoad("explicit draft '\(raw)'", logger: logger) {
+                try DFlash2GlimmerLoader.loadExplicitDrafter(path: raw, target: target, useSmallM: spec.smallMKernel)
+            }
+        }
+        do {
+            guard let source = try planned ?? GlimmerDraftSource.resolve(spec, in: directory, cacheRoot: ModelCache.root) else { return .stop }
+            return runGlimmerLoad("draft", logger: logger) {
+                try source.load(target: target, useSmallM: spec.smallMKernel)
+            }
+        } catch {
+            logger.warn("Muse Glimmer draft unavailable: \(error.localizedDescription)")
+            return .stop
+        }
+    }
+
+    static func runGlimmerLoad(
+        _ label: String, logger: BasaltLogger, body: () throws -> (drafter: any MTPDrafterModel, source: URL)
+    ) -> DFlash2PackAttachResult {
+        do {
+            let loaded = try body()
+            logger.info("Muse Glimmer DFlash-2 \(label) loaded from \(loaded.source.path)")
+            return .loaded(loaded.drafter)
+        } catch {
+            logger.warn("--dflash-pack / --mtp-model: failed to load \(label) (\(error.localizedDescription)); refusing fallback")
+            return .stop
         }
     }
 }
@@ -267,7 +328,7 @@ private extension MLXInferenceEngine {
                 draftHead: spec.mtpDraftHead, draftExperts: spec.mtpDraftExperts) else {
                 logSkip(Gemma4AssistantDrafter.drafts(for: context.model)
                     ? Gemma4AssistantDrafter.refusal(named: spec.mtpModel, targetPath: modelPath, target: context.model)
-                    : "--mtp: \(modelPath) has no MTP head this build can use (a Qwen3.5-family, Qwen4Exp, AliceAI, Nemotron Lightning or Inkling 2 target plus mtp.safetensors or in-shard mtp.* tensors); decoding stays plain")
+                    : "--mtp: \(modelPath) has no MTP head this build can use (a Qwen3.5-family, Qwen4Exp, AliceAI, Nemotron Lightning, Muse Glimmer or Inkling 2 target plus a matching sidecar); decoding stays plain")
                 return nil
             }
             let effective: any MTPDrafterModel = (context.model is Qwen4ExpModel && ExpertStreamingLoader.isStreamingModel(context.model))

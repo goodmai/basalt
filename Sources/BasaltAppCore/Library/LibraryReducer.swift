@@ -6,7 +6,12 @@ public struct LibraryModel: Sendable, Equatable, Identifiable {
     public var sizeBytes: Int64
     public var isLoaded: Bool
 
-    public init(id: String, sizeBytes: Int64, isLoaded: Bool) { (self.id, self.sizeBytes, self.isLoaded) = (id, sizeBytes, isLoaded) }
+    public var facets: ModelDescriptorFacets
+
+    public init(id: String, sizeBytes: Int64, isLoaded: Bool, facets: ModelDescriptorFacets? = nil) {
+        (self.id, self.sizeBytes, self.isLoaded) = (id, sizeBytes, isLoaded)
+        self.facets = facets ?? ModelFacetExtractor.extract(id: id, metadata: ModelFacetMetadata(sizeBytes: sizeBytes))
+    }
 }
 
 public struct ModelFit: Sendable, Equatable {
@@ -49,6 +54,9 @@ public struct LibraryState: Sendable, Equatable {
     public var publishes: [String: PublishJobState] = [:]
     public var convertDraft: ConversionDraft?
     public var publishDraft: PublishDraft?
+    public internal(set) var localFilter = LibraryFilter()
+    public internal(set) var hubFilter = LibraryFilter()
+    var filteredIDs: [String]?
     public var searchQuery: String = ""
     public var hubSuggestions: [HubModelSuggestion] = []
     public var loading: String?
@@ -57,12 +65,18 @@ public struct LibraryState: Sendable, Equatable {
 
     public init(pending: [String] = []) { downloads = Dictionary(uniqueKeysWithValues: pending.map { ($0, Download()) }) }
 
+    mutating func invalidateFit(_ id: String) {
+        fits[id] = nil
+        fitAttempted.remove(id)
+    }
+
     public func canLoad(_ id: String) -> Bool { loading == nil && fits[id]?.fits == true && models.contains { $0.id == id && !$0.isLoaded } }
 }
 
 public enum LibraryAction: Sendable {
     case appeared
     case listed([LibraryModel])
+    case deleted(String)
     case fitted(String, ModelFit)
     case fitFailed(String, String)
     case load(String)
@@ -83,7 +97,9 @@ public enum LibraryAction: Sendable {
     case conversionFailed(String, String)
     case cancelConversion(String)
     case searchQueryChanged(String)
-    case hubSuggestionsLoaded(String, [HubModelSuggestion])
+    case hubSuggestionsLoaded(String, [HubModelSuggestion]?, ModelFilterRawInput = .init())
+    case setFilters(LibraryFilterScope, ModelFilterRawInput)
+    case matchedLocal(ModelFilterRawInput, [String]?)
     case openPublish(LibraryModel)
     case updatePublishDraft(PublishDraft)
     case closePublish
@@ -115,7 +131,9 @@ public enum LibraryEffect: Sendable, Equatable {
     case planConversion(source: String, target: QuantizationTarget, budgetGB: Double?, pvTune: Bool, qatRefine: Bool = false)
     case convert(ModelConversionRequest)
     case cancelConversion(String)
-    case searchHub(String)
+    case matchLocal(ModelFilterRawInput)
+    case cancelLocalFilter
+    case searchHub(String, ModelFilterRawInput = .init())
     case cancelHubSearch
     case publish(HubPublishRequest)
     case cancelPublish(String)
@@ -138,7 +156,7 @@ public enum LibraryReducer {
         switch action {
         case .appeared:
             return [.list] + resume(&state)
-        case .listed, .fitted, .fitFailed:
+        case .listed, .deleted, .fitted, .fitFailed:
             return reduceDiscovery(&state, action)
         case .load(let id):
             return load(&state, id)
@@ -156,16 +174,17 @@ public enum LibraryReducer {
              .startConversion, .conversionProgressed, .conversionCompleted,
              .conversionFailed, .cancelConversion:
             return reduceConversion(&state, action)
-        case .searchQueryChanged, .hubSuggestionsLoaded, .openPublish, .updatePublishDraft,
+        case .searchQueryChanged, .hubSuggestionsLoaded, .setFilters, .matchedLocal:
+            return reduceFilters(&state, action)
+        case .openPublish, .updatePublishDraft,
              .closePublish, .startPublish, .publishProgressed, .publishCompleted,
              .publishFailed, .cancelPublish:
-            return reduceHubAndPublish(&state, action)
+            return reducePublish(&state, action)
         case .selectTab, .containersListed, .pullContainer, .containerProgressed,
              .containerCompleted, .containerFailed, .cancelContainerTransfer, .serveContainer:
             return reduceContainers(&state, action)
         case .listFailed(let message):
-            (state.problem, state.loading) = (message, nil)
-            state.containers.servingRef = nil
+            state.problem = message
             return []
         case .failed(let message):
             (state.problem, state.loading) = (message, nil)
@@ -179,15 +198,25 @@ public enum LibraryReducer {
     static func reduceDiscovery(_ state: inout LibraryState, _ action: LibraryAction) -> [LibraryEffect] {
         switch action {
         case .listed(let models):
+            let sizes = Dictionary(models.map { ($0.id, $0.sizeBytes) }, uniquingKeysWith: max)
+            for previous in state.models where sizes[previous.id] != previous.sizeBytes {
+                state.invalidateFit(previous.id)
+            }
             state.models = models
-            let pending = models.map(\.id).filter { state.fits[$0] == nil && !state.fitAttempted.contains($0) }
-            state.fitAttempted.formUnion(pending)
-            return pending.map(LibraryEffect.fit)
+            return state.refreshLocalFilter() + models.compactMap { model in
+                guard state.fits[model.id] == nil, state.fitAttempted.insert(model.id).inserted else { return nil }
+                return .fit(model.id)
+            }
+        case .deleted(let id):
+            state.models.removeAll { $0.id == id }
+            state.invalidateFit(id)
+            return [.list]
         case .fitted(let id, let fit):
+            guard state.fitAttempted.contains(id) else { return [] }
             state.fits[id] = fit
             return []
         case .fitFailed(let id, let message):
-            state.fitAttempted.remove(id)
+            guard state.fitAttempted.remove(id) != nil else { return [] }
             state.problem = message
             return []
         default:
@@ -204,6 +233,7 @@ public enum LibraryReducer {
             state.downloads[id]?.etaSeconds = eta
             return []
         case .downloaded(let id):
+            state.invalidateFit(id)
             state.downloads[id] = nil
             return [.savePending(pending(state)), .list]
         case .downloadFailed(let id, let message):
@@ -243,7 +273,10 @@ public enum LibraryReducer {
         var download = Download()
         download.active = true
         (state.downloads[id], state.problem, state.hubSuggestions, state.searchQuery) = (download, nil, [], "")
-        return [.download(id), .fit(id), .savePending(pending(state))]
+        let effects: [LibraryEffect] = [.download(id), .fit(id), .savePending(pending(state))]
+        let cancelSearch = state.hubFilter.isSearching
+        state.hubFilter = LibraryFilter(state.hubFilter.fields)
+        return cancelSearch ? effects + [.cancelHubSearch] : effects
     }
 
     static func delete(_ state: inout LibraryState, _ id: String) -> [LibraryEffect] {

@@ -181,6 +181,7 @@ public struct TelemetryCore: Sendable, Equatable {
     public var modelRAMMB = 0
     public var activeModelWeightBytes: UInt64 = 0
     public var activeDrafterWeightBytes: UInt64 = 0
+    private var dflashVerification = DFlashVerificationHistogram()
     public private(set) var draftTokens = 0
     public private(set) var acceptedDraftTokens = 0
     public var model = ""
@@ -232,6 +233,7 @@ public struct TelemetryCore: Sendable, Equatable {
         lastTTFT = response.timeToFirstToken
         gpuActiveBytes = Int64(response.memory.activeBytes)
         gpuPeakBytes = Int64(response.memory.peakBytes)
+        if let verified = response.dflashVerification { dflashVerification.merge(verified) }
         draftTokens += response.draftTokens ?? 0
         acceptedDraftTokens += response.acceptedDraftTokens ?? 0
         let warnings = health.record(response, model: model)
@@ -322,6 +324,7 @@ public struct TelemetryCore: Sendable, Equatable {
             snapshot.draftTokens = draftTokens
             snapshot.acceptedDraftTokens = acceptedDraftTokens
         }
+        snapshot.dflashVerification = dflashVerification.bins
         snapshot.health = health
         snapshot.windows = windows.windows(now: now)
         snapshot.decisions = decisions.isEmpty ? nil : decisions

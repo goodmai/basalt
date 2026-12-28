@@ -16,8 +16,12 @@ package enum HFBlockFP8NativeLoader {
     package static func isBlockFP8Checkpoint(at directory: URL) -> Bool {
         let configURL = directory.appending(component: "config.json")
         guard let configData = try? HubPathContainment.readContainedFile(configURL, under: directory),
-              let json = (try? JSONSerialization.jsonObject(with: configData)) as? [String: Any],
-              !hasNativeMLXQuantization(json),
+              let json = (try? JSONSerialization.jsonObject(with: configData)) as? [String: Any] else { return false }
+        if isExportedMXFP8(json) {
+            let header = BaseConfiguration.PerLayerQuantization.safetensorsHeaderSummary(in: directory)
+            return hasMXFP8Storage(header.allKeys)
+        }
+        guard !hasNativeMLXQuantization(json),
               let parsed = try? HFExternalQuantParser.parse(configData: configData, path: configURL.path),
               case .standaloneFP8(let fp8Config) = parsed,
               supportedFP8Formats.contains(fp8Config.fmt.lowercased()) else {
@@ -89,27 +93,23 @@ package enum HFBlockFP8NativeLoader {
     ) async throws -> ModelContainer {
         let configURL = directory.appending(component: "config.json")
         let configData = try HubPathContainment.readContainedFile(configURL, under: directory)
-        guard let json = (try? JSONSerialization.jsonObject(with: configData)) as? [String: Any],
-              let parsed = try HFExternalQuantParser.parse(configData: configData, path: configURL.path),
-              case .standaloneFP8(let fp8Config) = parsed else {
-            throw BasaltError.modelConfigurationInvalid(
-                path: configURL.path,
-                reason: "checkpoint is not a standalone HF FP8 checkpoint"
-            )
-        }
-        guard supportedFP8Formats.contains(fp8Config.fmt.lowercased()) else {
-            throw BasaltError.modelConfigurationInvalid(
-                path: configURL.path,
-                reason: "unsupported HF FP8 format '\(fp8Config.fmt)'; expected e4m3"
-            )
-        }
+        let json = try JSONSerialization.jsonObject(with: configData) as? [String: Any] ?? [:]
+        let fp8Config = try isExportedMXFP8(json) ? nil : standaloneConfig(configData, path: configURL.path)
         let targetDType = resolveTargetDType(from: json)
         let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: configData)
         await MLXInferenceEngine.registerAliases()
         let model = try await createModel(modelType: base.modelType, configData: configData, directory: directory)
+        if MLXInferenceEngine.requiresFrontier2027Preflight(modelType: base.modelType) {
+            try MLXInferenceEngine.preflightFrontier2027Checkpoint(
+                model: model, headerSummary: BaseConfiguration.PerLayerQuantization.safetensorsHeaderSummary(in: directory))
+        }
         try InjectedBiasLoader.installIfPresent(in: directory, model: model)
         let tokenizer = try await tokenizerLoader.load(from: directory)
-        try loadAndApplyWeights(from: directory, model: model, config: fp8Config, dtype: targetDType)
+        if let fp8Config {
+            try loadAndApplyWeights(from: directory, model: model, config: fp8Config, dtype: targetDType)
+        } else {
+            try loadMXFP8Weights(from: directory, model: model, dtype: targetDType)
+        }
         let modelConfig = Qwen35MoEUnfusedLoader.buildModelConfiguration(directory: directory, base: base, model: model)
         let processor = try await Qwen35MoEUnfusedLoader.buildProcessor(
             directory: directory, model: model, configuration: modelConfig, tokenizer: tokenizer
@@ -121,6 +121,23 @@ package enum HFBlockFP8NativeLoader {
 }
 
 extension HFBlockFP8NativeLoader {
+    private static func standaloneConfig(_ data: Data, path: String) throws -> HFStandaloneFP8Config {
+        guard let parsed = try HFExternalQuantParser.parse(configData: data, path: path),
+              case .standaloneFP8(let fp8Config) = parsed else {
+            throw BasaltError.modelConfigurationInvalid(
+                path: path,
+                reason: "checkpoint is not a standalone HF FP8 checkpoint"
+            )
+        }
+        guard supportedFP8Formats.contains(fp8Config.fmt.lowercased()) else {
+            throw BasaltError.modelConfigurationInvalid(
+                path: path,
+                reason: "unsupported HF FP8 format '\(fp8Config.fmt)'; expected e4m3"
+            )
+        }
+        return fp8Config
+    }
+
     private static func hasNativeMLXQuantization(_ json: [String: Any]) -> Bool {
         if let quant = json["quantization"] as? [String: Any],
            quant["bits"] != nil || quant["group_size"] != nil {
@@ -237,7 +254,7 @@ extension HFBlockFP8NativeLoader {
         return false
     }
 
-    private static func filterAllowedKeys(
+    static func filterAllowedKeys(
         _ rawArrays: [String: MLXArray],
         manifest: SafetensorsIndexManifest,
         shard: URL

@@ -20,6 +20,24 @@ struct ComposeWorkflowTests {
         #expect(HuggingFaceHub.weightBytes(try JSONDecoder().decode(HFModelDetails.self, from: Data(#"{"id":"org/m","siblings":[{"rfilename":"README.md"}]}"#.utf8))) == nil)
     }
 
+    @Test("Hub planning includes all TFQ6 shards and rejects partial, negative or unrepresentable totals")
+    func tfqHubSizes() throws {
+        func estimate(_ size: String) throws -> Int64? {
+            let json = #"""
+            {"id":"org/m","siblings":[
+             {"rfilename":"model.safetensors","size":1000},
+             {"rfilename":"tfq6-00001.tffp6","size":350},
+             {"rfilename":"moe_L01.tffp6","size":\#(size)},
+             {"rfilename":"tfq6-00002.tffp6.tmp","size":77}]}
+            """#
+            return HuggingFaceHub.weightBytes(try JSONDecoder().decode(HFModelDetails.self, from: Data(json.utf8)))
+        }
+        #expect(try estimate("650") == 2000)
+        #expect(try estimate("null") == nil)
+        #expect(try estimate("-1") == nil)
+        #expect(try estimate(String(Int.max)) == nil)
+    }
+
     @Test("Sizes come from the cache, then the Hub, then --assume-size; local paths and cloud models are not pulled or asked")
     func layeredSizes() async throws {
         let yaml = ComposeOperationsTests.with("  laya:\n    source: ./laya\n  big:\n    source: org/not-cached-big\n    keep: on-demand\n",

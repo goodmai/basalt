@@ -19,74 +19,7 @@ set -eo pipefail
 # Returns 1 when a dependency is affected or could not be checked, so CI stops rather than
 # filing it in a report nobody reads.
 osv_scan() {
-    local resolved="${1:-Package.resolved}"
-    if [[ ! -f "$resolved" ]]; then
-        echo "No $resolved — nothing to scan" >&2
-        return 1
-    fi
-    local tool
-    for tool in curl jq python3; do
-        if ! command -v "$tool" &> /dev/null; then
-            echo "OSV scan needs $tool (brew install $tool)" >&2
-            return 1
-        fi
-    done
-
-    local found=0 unchecked=0 checked=0 name url version revision pkg query response ids
-    while IFS=$'\x1f' read -r name url version revision; do
-        if [[ -z "$url" || ( -z "$version" && -z "$revision" ) ]]; then
-            unchecked=1
-            echo "UNCHECKED   $name (no location, version or revision in $resolved)"
-            continue
-        fi
-        pkg="${url#https://}"
-        pkg="${pkg%.git}"
-        if [[ -n "$version" ]]; then
-            query="{\"package\":{\"name\":\"$pkg\",\"ecosystem\":\"SwiftURL\"},\"version\":\"$version\"}"
-        else
-            query="{\"commit\":\"$revision\"}"
-            version="commit $revision"
-        fi
-
-        if ! response=$(curl -sSf -m 30 "https://api.osv.dev/v1/query" -d "$query") ||
-           ! printf '%s' "$response" | jq -e 'type == "object"' > /dev/null 2>&1; then
-            unchecked=1
-            echo "UNCHECKED   $name @ $version (OSV query failed)"
-            continue
-        fi
-
-        checked=$((checked + 1))
-        ids=$(printf '%s' "$response" | jq -r '.vulns[]?.id')
-        if [[ -n "$ids" ]]; then
-            found=1
-            echo "VULNERABLE  $name @ $version"
-            printf '%s' "$response" | jq -r '.vulns[] | "    \(.id)  \(.summary // "no summary")"'
-        else
-            echo "ok          $name @ $version"
-        fi
-    done < <(python3 -c '
-import json, sys
-pins = json.load(open(sys.argv[1]))["pins"]
-for p in pins:
-    state = p.get("state", {})
-    print("\x1f".join([p.get("identity", "?"), p.get("location", ""), state.get("version") or "", state.get("revision") or ""]))
-' "$resolved")
-
-    echo
-    # Zero pins means the parse failed (Package.resolved v1, broken JSON): nothing was checked.
-    if (( checked == 0 )); then
-        echo "OSV checked no dependency — could not read pins from $resolved."
-        return 1
-    fi
-    if (( found )); then
-        echo "OSV reported vulnerable dependencies — see above."
-        return 1
-    fi
-    if (( unchecked )); then
-        echo "OSV could not check every dependency — see above."
-        return 1
-    fi
-    echo "OSV: no known vulnerabilities in the pinned dependencies."
+    python3 -u "$(dirname "${BASH_SOURCE[0]}")/security_osv.py" "${1:-Package.resolved}"
 }
 
 if [[ "${1:-}" == "--osv-only" ]]; then

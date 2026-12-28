@@ -145,7 +145,7 @@ struct ModelCapabilities: Equatable, Sendable {
 
     func resolving(for model: any LanguageModel) -> ModelCapabilities {
         var resolved = resolving(supportsBatchedDecode: BatchedTokenIterator.supportsBatchedDecode(model))
-        if model is Qwen4MoeVLModel {
+        if model is Qwen4MoeVLModel || model is MuseGlimmerVLM {
             resolved = ModelCapabilities(verified: resolved.verified.subtracting([.mtp]))
         }
         return resolved
@@ -224,7 +224,6 @@ struct ModelCapabilities: Equatable, Sendable {
         let vlmNoBatch = ModelCapabilities(verified: all.subtracting([.mtp, .batchedDecode]))
         let qwen35 = ModelCapabilities(verified: all.subtracting([.cacheBlend]))
         let recurrent = ModelCapabilities(verified: all.subtracting([.mtp, .cacheBlend]))
-        let nemotron = ModelCapabilities(verified: all.subtracting([.cacheBlend]))
         let gemma3 = ModelCapabilities(verified: all.subtracting([.mtp, .cacheBlend, .batchedDecode]))
         let gemma4 = ModelCapabilities(verified: all.subtracting([.mtp]))
         let gemma4Drafting = ModelCapabilities(verified: all)
@@ -241,13 +240,14 @@ struct ModelCapabilities: Equatable, Sendable {
             "lfm3_moe", "lfm-3-moe", "lfm3_vl", "lfm3-vl", "lfm3_audio", "lfm3-audio", "lfm3_omni", "lfm3-omni",
             "mimo_v2_flash", "mimo-v2-flash", "mistral3", "afmoe", "exaone4", "olmo3", "granitemoehybrid",
             "jamba", RicursiveModel.modelType, RicursiveModel.aliasModelType, "rcr",
-            MuseGlimmerTextModel.multimodalModelType, MuseGlimmerTextModel.modelType, "muse-glimmer",
+            MuseGlimmerTextModel.multimodalModelType, "muse-glimmer",
         ]
         return [
             (standardAttention + GraniteDoclingModel.supportedModelTypes + DeepseekVLV2Model.supportedModelTypes, attention),
             (["qwen2_vl", "qwen2_5_vl", "qwen3_vl", "qwen3_vl_moe", "glm_ocr"], vlmNoBatch),
             (qwen35DenseModelTypes + [PrismHadamard.modelType, "lumine2", "lumine_2", "lumine2_en"] + qwen35MoEModelTypes, qwen35),
-            ([NemotronLightningModel.modelType, NemotronLightningModel.aliasModelType, "nemotron-lightning"], nemotron),
+            ([NemotronLightningModel.modelType, NemotronLightningModel.aliasModelType, "nemotron-lightning"], qwen35),
+            ([MuseGlimmerTextModel.modelType], qwen35),
             (recurrentTypes, recurrent),
             (["gemma3", "gemma3_text"], gemma3),
             (["gemma4_text", "gemma4_unified_text", "cellgemma", "cellgemma_e4b"], gemma4),

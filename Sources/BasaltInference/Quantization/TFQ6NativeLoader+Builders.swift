@@ -26,7 +26,7 @@ extension TFQ6NativeLoader {
             moeManifest: decoded.moeManifest
         )
         for url in shardURLs {
-            let parsed = try TFQ6ParsedShard.parse(data: Data(contentsOf: url, options: .mappedIfSafe), verifyChecksums: true)
+            let parsed = try TFQ6ParsedShard.read(from: url, under: directory)
             let shardName = url.lastPathComponent
             if shardName.hasPrefix("moe_L") || state.moeManifest[shardName] != nil {
                 try collectMoEShardEntries(parsed: parsed, shardName: shardName, state: &state)
@@ -44,17 +44,14 @@ extension TFQ6NativeLoader {
             guard let existing = state.named[path] as? SwitchLinear else {
                 throw BasaltError.modelConfigurationInvalid(path: path, reason: "TFQ6 MoE target is missing or not a SwitchLinear")
             }
-            guard let experts = state.moeBuckets[path] else { continue }
+            guard let experts = state.moeBuckets.removeValue(forKey: path) else { continue }
             if let declared = state.expectedMoECounts[path], experts.count != declared {
                 throw BasaltError.modelConfigurationInvalid(path: path, reason: "TFQ6 MoE expert count \(experts.count) != manifest \(declared)")
             }
             let sw = try buildSwitchLinear(from: experts, target: existing, path: path)
             updates.append((path, sw)); covered.insert(path)
         }
-        if !updates.isEmpty {
-            model.update(modules: ModuleChildren.unflattened(updates))
-            model.invalidateCompiledTraces()
-        }
+        try FlintModel.applyLeafModuleUpdatesChecked(updates, in: model)
         return covered
     }
 

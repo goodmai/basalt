@@ -131,3 +131,64 @@ struct AppLibraryTests {
         }
     }
 }
+
+extension AppLibraryTests {
+    @Test("Hub suggestions belong to the current trimmed query, including during a failed search")
+    func staleHubResults() {
+        var state = LibraryState()
+        let old = [HubModelSuggestion(id: "org/first")]
+        _ = LibraryReducer.reduce(&state, .searchQueryChanged("first"))
+        _ = LibraryReducer.reduce(&state, .hubSuggestionsLoaded("first", old))
+        #expect(state.hubSuggestions == old)
+        _ = LibraryReducer.reduce(&state, .searchQueryChanged(" first "))
+        #expect(state.hubSuggestions == old)
+        #expect(LibraryReducer.reduce(&state, .searchQueryChanged("next")) == [.searchHub("next")])
+        #expect(state.hubSuggestions.isEmpty)
+        _ = LibraryReducer.reduce(&state, .hubSuggestionsLoaded("first", old))
+        #expect(state.hubSuggestions.isEmpty)
+        #expect(LibraryReducer.reduce(&state, .searchQueryChanged("org/model")) == [.cancelHubSearch])
+    }
+
+    @Test("Replacing or removing local weights invalidates their RAM verdict before another load")
+    func invalidateStaleFits() {
+        var state = LibraryState()
+        let model = LibraryModel(id: "org/model", sizeBytes: 1 << 30, isLoaded: false)
+        var bigger = model
+        bigger.sizeBytes = 47 << 30
+        let id = model.id
+        #expect(LibraryReducer.reduce(&state, .listed([model])) == [.fit(id)])
+        _ = LibraryReducer.reduce(&state, .fitted(id, Self.fits))
+        #expect(state.canLoad(id))
+        #expect(LibraryReducer.reduce(&state, .listed([model])).isEmpty)
+        #expect(LibraryReducer.reduce(&state, .listed([bigger])) == [.fit(id)])
+        #expect(!state.canLoad(id))
+        #expect(LibraryReducer.reduce(&state, .load(id)).isEmpty)
+        _ = LibraryReducer.reduce(&state, .listed([]))
+        _ = LibraryReducer.reduce(&state, .fitted(id, Self.fits))
+        _ = LibraryReducer.reduce(&state, .fitFailed(id, "late error"))
+        #expect(state.fits[id] == nil && !state.fitAttempted.contains(id))
+        #expect(state.problem != "late error")
+        #expect(LibraryReducer.reduce(&state, .listed([model])) == [.fit(id)])
+    }
+
+    @Test("Same-size redownload needs a new preview and list failures never unlock a pending load")
+    func refreshAndDeletion() {
+        var state = LibraryState()
+        let item = LibraryModel(id: "repo/test", sizeBytes: 1024, isLoaded: false)
+        let id = item.id
+        _ = LibraryReducer.reduce(&state, .listed([item]))
+        _ = LibraryReducer.reduce(&state, .fitted(id, Self.fits))
+        _ = LibraryReducer.reduce(&state, .downloaded(id))
+        #expect(!state.canLoad(id))
+        #expect(LibraryReducer.reduce(&state, .listed([item])) == [.fit(id)])
+        _ = LibraryReducer.reduce(&state, .fitted(id, Self.fits))
+        #expect(LibraryReducer.reduce(&state, .load(id)) == [.load(id)])
+        #expect(LibraryReducer.reduce(&state, .listFailed("offline")).isEmpty)
+        #expect(state.loading == id)
+        #expect(!state.canLoad(id))
+        _ = LibraryReducer.reduce(&state, .failed("cannot load"))
+        #expect(state.loading == nil)
+        #expect(LibraryReducer.reduce(&state, .deleted(id)) == [.list])
+        #expect(state.models.isEmpty && state.fits.isEmpty && state.fitAttempted.isEmpty)
+    }
+}

@@ -87,22 +87,13 @@ public struct LocalCachedModel: Sendable, Codable, Equatable {
         var metadata = ModelFacetMetadata(sizeBytes: sizeBytes, modifiedAt: modifiedAt)
         metadata.author = author
         var extracted = ModelFacetExtractor.extract(id: id, metadata: metadata)
-        if let bitWidth {
-            extracted.bitWidth = bitWidth
-            extracted.quantizationAliases = extracted.quantizationAliases.filter {
-                !$0.hasSuffix("bit") && !$0.hasSuffix("bpw")
-            }
-            extracted.quantizationAliases.insert("\(ModelDescriptorFacets.trimDecimal(bitWidth))bit", at: 0)
-        }
-        if let quantization {
+        if quantization != nil || bitWidth != nil || !quantizationAliases.isEmpty {
             extracted.quantization = quantization
-            let norm = ModelFacetExtractor.normalizeQuantToken(quantization)
-            if !extracted.quantizationAliases.contains(norm) {
-                extracted.quantizationAliases.insert(norm, at: 0)
+            extracted.bitWidth = bitWidth
+            extracted.quantizationAliases = quantizationAliases
+            if let width = extracted.formattedBitWidth, !quantizationAliases.contains(width + "bit") {
+                extracted.quantizationAliases.insert(width + "bit", at: 0)
             }
-        }
-        for alias in quantizationAliases where !extracted.quantizationAliases.contains(alias) {
-            extracted.quantizationAliases.append(alias)
         }
         if let parameterBillions { extracted.parameterBillions = parameterBillions }
         return extracted

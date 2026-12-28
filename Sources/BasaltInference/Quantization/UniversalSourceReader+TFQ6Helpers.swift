@@ -94,23 +94,18 @@ extension UniversalSourceReader {
         url: URL, companions: inout ShardCompanions, ctx: inout TFQ6ExportContext
     ) throws {
         let arrays = try loadArrays(url: url)
-        let overrides = ctx.residualQuant?["overrides"] as? [String: [String: Any]]
-        let defBits = (ctx.residualQuant?["bits"] as? NSNumber)?.intValue ?? 4
-        let defGroup = (ctx.residualQuant?["group_size"] as? NSNumber)?.intValue ?? 64
         for key in arrays.keys.sorted() where !UniversalModelConverter.isTFQ6CompanionKey(key) {
             guard let arr = arrays[key] else { continue }
             let outArr: MLXArray
             if key.hasSuffix(".weight"), arr.dtype == .uint32 {
                 let base = String(key.dropLast(".weight".count))
-                guard let scales = try companions.tensor("\(base).scales", in: arrays, shard: url) else {
-                    throw BasaltError.invalidRequestStructure(details: "missing scales for quantized residual \(key)")
+                let input = TFQ6DequantRequest(
+                    key: key, base: base, tensor: arr, arrays: arrays, shardURL: url, srcQuant: ctx.residualQuant
+                )
+                guard let source = try TFQ6PackedSource(input, companions: &companions) else {
+                    throw BasaltError.modelConfigurationInvalid(path: url.path, reason: "missing packed residual \(base)")
                 }
-                let biases = try companions.tensor("\(base).biases", in: arrays, shard: url)
-                let ovr = overrides?[base]
-                let bits = (ovr?["bits"] as? NSNumber)?.intValue ?? defBits
-                let group = (ovr?["group_size"] as? NSNumber)?.intValue ?? defGroup
-                let mode: QuantizationMode = biases == nil ? .mxfp4 : .affine
-                outArr = dequantized(arr, scales: scales, biases: biases, groupSize: group, bits: bits, mode: mode).asType(ctx.dtype)
+                outArr = source.dense(arr).asType(ctx.dtype)
             } else {
                 outArr = arr.dtype.isFloatingPoint ? arr.asType(ctx.dtype) : arr
             }

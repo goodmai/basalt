@@ -101,6 +101,17 @@ struct ModelCapabilitiesRemediationTests {
         #expect(report.passesAllInvariants)
     }
 
+    @Test("Qwen4 QSA families admit both 4-bit and 8-bit caches", arguments: [
+        "qwen4", "qwen4_text", "qwen4_exp", "qwen4_exp_latent", "qwen4_edge", "qwen4_moe", "qwen4_moe_text",
+    ])
+    func qwen4KVAdmission(modelType: String) throws {
+        let capabilities = try #require(ModelCapabilities.of(modelType: modelType))
+        for precision in [KVPrecision.q4, .q8] {
+            try ModelCapabilities.refuseUnverifiedKVBits(precision, modelType: modelType, path: modelType)
+            #expect(capabilities.kvBits(precision) == precision.uniform.keyBits)
+        }
+    }
+
     @Test("Standard attention LLMs and VLMs match full attention capabilities without MTP")
     func standardAttentionFamilies() {
         let expected = Set(ModelCapabilities.Feature.allCases).subtracting([.mtp])

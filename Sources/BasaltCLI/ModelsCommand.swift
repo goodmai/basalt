@@ -40,7 +40,8 @@ struct ModelsCommand: AsyncParsableCommand {
 struct ListSubcommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "list",
-        abstract: "List available MLX models on Hugging Face (Gemma, Qwen, …)"
+        abstract: "List available MLX models on Hugging Face (Gemma, Qwen, …)",
+        discussion: "UPDATED uses UTC. ↓ shows downloads and ★ marks locally cached models. Use --json to pipe results."
     )
 
     @Option(name: .shortAndLong, help: "Search term  (e.g. gemma-4 | Qwen3 | Qwen2.5-Coder)")
@@ -51,15 +52,20 @@ struct ListSubcommand: AsyncParsableCommand {
 
     @OptionGroup var filter: ModelFilterOptions
 
+    @Flag(name: .long, help: "Output in machine-readable JSON format")
+    var json = false
+
     mutating func run() async throws {
         let query = try filter.toQuery(search: search, limit: limit)
         let defaultAuthor: String? = filter.author.isEmpty ? "mlx-community" : nil
         let hub = HuggingFaceHub()
-        printFetching(
-            author: query.singleAuthorForPushdown ?? defaultAuthor ?? "*",
-            search: query.search ?? "",
-            quant: query.quantizations.first
-        )
+        if !json {
+            printFetching(
+                author: query.singleAuthorForPushdown ?? defaultAuthor ?? "*",
+                search: query.search ?? "",
+                quant: query.quantizations.first
+            )
+        }
 
         let ramBudget = await ModelFilterPicker.currentRAMBudgetBytes(whenNeeded: query.fitsRAM)
         let models: [HFModelInfo]
@@ -70,12 +76,13 @@ struct ListSubcommand: AsyncParsableCommand {
             throw ExitCode.failure
         }
 
+        if json { return try printJSON(models) }
         guard !models.isEmpty else {
             print("No models found matching the requested filters.")
             return
         }
 
-        printModelTable(models)
+        print(ModelListTable.hub(models))
         printHints(models)
     }
 }
@@ -84,7 +91,8 @@ struct ListSubcommand: AsyncParsableCommand {
 struct DownloadSubcommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "download",
-        abstract: "Download a model (interactive picker if no ID given)"
+        abstract: "Download a model (interactive picker if no ID given)",
+        discussion: "FIT estimates whether a model fits the current memory budget. A dash means unknown. Enter a row number to confirm or q to cancel."
     )
 
     @Argument(help: "Model repo ID, e.g. mlx-community/gemma-4-e2b-it-4bit (optional — shows picker)")
@@ -104,12 +112,20 @@ struct DownloadSubcommand: AsyncParsableCommand {
 
     @OptionGroup var filter: ModelFilterOptions
 
+    @Flag(name: .long, help: "Download the first match without a prompt (same as --first)")
+    var yes = false
+
+    mutating func validate() throws {
+        if yes { filter.first = true }
+        try filter.validate()
+    }
+
     mutating func run() async throws {
         let mirrorConfig = try HubMirrorConfig.resolved(hfOverride: hubMirror)
         let hub = HuggingFaceHub(endpoint: mirrorConfig.effectiveHFEndpoint, requireVerified: requireVerified)
 
         let repoId: String
-        if let explicit = modelId {
+        if let explicit = filter.explicitID(modelId) {
             repoId = explicit
         } else {
             guard let selected = try await interactivePicker(hub: hub) else {
@@ -168,17 +184,20 @@ struct DownloadSubcommand: AsyncParsableCommand {
             search: query.search ?? "",
             quant: query.quantizations.first
         )
-        let ramBudget = await ModelFilterPicker.currentRAMBudgetBytes(whenNeeded: query.fitsRAM)
+        let ramBudget = await ModelFilterPicker.currentRAMBudgetBytes(whenNeeded: query.fitsRAM || !filter.first)
         let models = try await hub.listModels(filter: query, defaultAuthor: defaultAuthor, ramBudgetBytes: ramBudget)
+        return try selectDownload(from: models, ramBudgetBytes: ramBudget)
+    }
+
+    func selectDownload(from models: [HFModelInfo], ramBudgetBytes: Int64? = nil) throws -> String? {
         switch ModelFilterPicker.planSelection(ids: models.map(\.id), filter: filter, autoSelectSingle: false) {
         case .empty:
-            print("No models found.")
-            return nil
+            throw ValidationError("No Hugging Face models match the requested filters.")
         case .selected(let picked):
             print("Auto-selected \(bold(picked)).")
             return picked
         case .needsInteractive:
-            printModelTable(models, numbered: true)
+            print(ModelListTable.hub(models, numbered: true, ramBudgetBytes: ramBudgetBytes))
             print()
             guard let idx = ModelFilterPicker.promptNumberedChoice(count: models.count) else { return nil }
             return models[idx].id
@@ -248,30 +267,9 @@ struct CacheSubcommand: AsyncParsableCommand {
     }
 }
 
-// MARK: — Shared formatting helpers
-
 func printFetching(author: String = "mlx-community", search: String, quant: String?) {
     let qualifier = quant.map { " [\($0)]" } ?? ""
     print("\nFetching \(bold("\(author)/\(search)*"))\(qualifier) from Hugging Face…\n")
-}
-
-func printModelTable(_ models: [HFModelInfo], numbered: Bool = false) {
-    let numWidth = numbered ? 4 : 0
-    let idWidth = 48
-    let quantWidth = 8
-
-    // Header
-    let numCol    = numbered ? padded("#",       numWidth) + "  " : ""
-    let cached    = "★"
-    print("  \(numCol)\(padded("MODEL",         idWidth))  \(padded("QUANT", quantWidth))  \(padded("PARAMS", 7))  \(padded("↓", 7))  \(cached)")
-    print("  " + String(repeating: "─", count: idWidth + numWidth + 32))
-
-    for (idx, m) in models.enumerated() {
-        let num     = numbered ? padded("\(idx + 1)", numWidth - 1) + "  " : ""
-        let isCached = ModelCache.isDownloaded(repoId: m.id) ? green("★") : " "
-        let row = "  \(num)\(padded(m.id, idWidth))  \(padded(m.quantization, quantWidth))  \(padded(m.parameterSize, 7))  \(padded(m.formattedDownloads, 7))  \(isCached)"
-        print(row)
-    }
 }
 
 func printHints(_ models: [HFModelInfo]) {

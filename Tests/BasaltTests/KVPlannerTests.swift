@@ -186,3 +186,53 @@ struct HybridArbiterEstimateTests {
         #expect(HybridArbiter().cloudReason(Self.freeCloud, local: Self.estimate()) == nil)
     }
 }
+
+extension KVPlannerTests {
+    @Test("Capacity keeps integer token counts and saturates byte totals at the representable limit")
+    func extremeCapacity() {
+        let count = TokenCount(Int.max)
+        let limit = ByteCount(Int64.max)
+        let zones = KVZones(sinkTokens: Int.max, windowTokens: 1, migrationStep: 2)
+        #expect(zones.maxFullPrecisionTokens == Int.max)
+        #expect(Self.geometry.bytes(tokens: count) == limit)
+        #expect(Self.geometry.bytes(tokens: count, kvPrecision: .q8) == limit)
+        #expect(Self.geometry.bytes(tokens: count, kvPrecision: .q8, zones: zones) == limit)
+        #expect(Self.geometry.conversionPeakBytes(tokens: count, kvPrecision: .q8) == limit)
+        let nearlyFull = KVCacheGeometry(
+            elementsPerToken: 2, keyElementsPerToken: 1, windowedElementsPerToken: 0,
+            window: 0, fixedStateBytes: Int64.max - 4, quantizedGroupSize: 64
+        )
+        #expect(nearlyFull.bytes(tokens: 1) == limit)
+        #expect(nearlyFull.bytes(tokens: 2) == limit)
+        #expect(nearlyFull.conversionPeakBytes(tokens: 1, kvPrecision: .q8) == limit)
+        #expect(nearlyFull.maxTokens(fitting: ByteCount(Int64.min)) == 0)
+        #expect(nearlyFull.maxTokens(fitting: limit) == 1)
+    }
+
+    @Test("A saturated prompt fails admission and an overfull reservation cannot wrap")
+    func extremeReservations() throws {
+        let planner = Self.adaptive
+        let request = GenerationRequest(prompt: "p", maxTokens: Int.max)
+        let limit = ByteCount(Int64.max)
+        let room = planner.room(promptTokens: Int.max, requestedMaxTokens: request.maxTokens, budget: 1024)
+        let refusal = try #require(room.refusal(under: .relaxed))
+        guard case .contextLengthExceeded(_, let requested) = refusal else {
+            Issue.record("Expected context length refusal")
+            return
+        }
+        #expect(requested == Int.max)
+        #expect(planner.reservationBytes(promptTokens: 1, for: request) == limit)
+        var reservations = KVReservations()
+        let negative = reservations.reserve(-1, for: 0, within: limit)
+        #expect(!negative)
+        let first = reservations.reserve(limit, for: 1, within: 1)
+        #expect(first)
+        let excess = reservations.reserve(1, for: 2, within: limit)
+        #expect(!excess)
+        #expect(reservations.held == limit)
+        reservations.release(1)
+        let afterRelease = reservations.reserve(1, for: 2, within: limit)
+        #expect(afterRelease)
+        #expect(reservations.held == 1)
+    }
+}

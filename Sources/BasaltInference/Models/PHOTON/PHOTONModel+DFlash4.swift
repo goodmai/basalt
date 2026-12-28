@@ -81,7 +81,7 @@ extension PHOTONModel {
         let effectiveMode = configuration.levels == 1 ? .hierGen : (mode ?? configuration.decodingMode)
         let effectiveSampling = normalizedDFlash4Sampling(sampling)
         let chunkSize = max(1, configuration.chunkFactors[0])
-        if engramBridge != nil {
+        if requiresSequentialVerification {
             let preOffset = caches.first?.offset ?? 0
             let preRemaining = max(1, chunkSize - (preOffset % chunkSize))
             let preMaxDrafts = anchorToken == nil ? preRemaining : max(0, preRemaining - 1)
@@ -99,7 +99,7 @@ extension PHOTONModel {
             sampling: effectiveSampling,
             completeBoundary: completeBoundary
         )
-        if engramBridge != nil {
+        if requiresSequentialVerification {
             let stepOpts = PHOTONDFlash4EngramStepOptions(
                 anchorToken: anchorToken, draftTokens: draftTokens, remainingCapacity: remainingCapacity,
                 caches: caches, mode: effectiveMode, completeBoundary: completeBoundary

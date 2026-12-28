@@ -20,6 +20,8 @@ public struct LibraryClient: Sendable {
         ModelConversionResult(outputId: req.outputId, bytesBefore: 0, bytesAfter: 0, shards: 1)
     }
     public var downloadWithTelemetry: (@Sendable (String, @escaping TelemetryHandler) async throws -> Void)? = nil
+    public var filteredModels: (@Sendable (ModelFilterRawInput) async throws -> [LibraryModel])?
+    public var filteredHub: (@Sendable (String, Int, ModelFilterRawInput) async throws -> [HubModelSuggestion])?
     public var searchHub: @Sendable (String, Int) async throws -> [HubModelSuggestion] = { _, _ in [] }
     public var publish: @Sendable (HubPublishRequest, @escaping TelemetryHandler) async throws -> HubPublishResult = { req, _ in
         HubPublishResult(repoId: req.repoId, url: "https://huggingface.co/\(req.repoId)", uploadedFiles: 0, totalBytes: 0)
@@ -48,11 +50,7 @@ extension LibraryClient {
     public static func live(_ endpoint: EngineEndpoint, session: URLSession = .engine) -> LibraryClient {
         let engine = EngineClient.http(endpoint, session: session)
         var client = LibraryClient(
-            models: {
-                let (data, response) = try await session.data(for: endpoint.request("v1/models"))
-                try EngineClient.check(response, data)
-                return try Self.models(data)
-            },
+            models: { try await liveModels(.init(), endpoint: endpoint, session: session) },
             fit: { id in
                 var components = URLComponents(url: endpoint.base.appending(path: "v1/models/preview"), resolvingAgainstBaseURL: false)
                 components?.queryItems = [URLQueryItem(name: "model_id", value: id)]
@@ -85,6 +83,12 @@ extension LibraryClient {
         client.downloadWithTelemetry = { id, onTelemetry in
             try await Self.liveDownloadTelemetry(id, endpoint: endpoint, session: session, onTelemetry: onTelemetry)
         }
+        client.filteredModels = { fields in
+            try await liveModels(fields, endpoint: endpoint, session: session)
+        }
+        client.filteredHub = { query, limit, fields in
+            try await liveSearchHub(query, limit: limit, endpoint: endpoint, session: session, fields: fields)
+        }
         client.searchHub = { query, limit in
             try await Self.liveSearchHub(query, limit: limit, endpoint: endpoint, session: session)
         }
@@ -110,7 +114,8 @@ extension LibraryClient {
         let entries = root?["data"] as? [[String: Any]] ?? []
         return entries.compactMap { entry in
             guard let id = entry["display_name"] as? String, LibraryReducer.isRepoID(id) else { return nil }
-            return LibraryModel(id: id, sizeBytes: (entry["size_bytes"] as? NSNumber)?.int64Value ?? 0, isLoaded: entry["is_loaded"] as? Bool ?? false)
+            let facets = modelFacets(entry, id: id)
+            return LibraryModel(id: id, sizeBytes: facets.sizeBytes ?? 0, isLoaded: entry["is_loaded"] as? Bool ?? false, facets: facets)
         }
     }
 
@@ -149,10 +154,8 @@ public enum LibraryEffects {
                 return .run(id: "convert:\(req.outputId)") { send in await runConvert(req, environment, send) }
             case .cancelConversion(let id):
                 return .cancel(id: "convert:\(id)")
-            case .searchHub(let query):
-                return .run(id: "hub-search") { send in await runSearchHub(query, environment, send) }
-            case .cancelHubSearch:
-                return .cancel(id: "hub-search")
+            case .searchHub, .cancelHubSearch, .matchLocal, .cancelLocalFilter:
+                return filterEffect(effect, environment)
             case .publish(let req):
                 return .run(id: "publish:\(req.repoId)") { send in await runPublish(req, environment, send) }
             case .cancelPublish(let repoId):
@@ -207,7 +210,9 @@ public enum LibraryEffects {
             switch effect {
             case .fit(let id):
                 await send(.fitFailed(id, "the engine is not running"))
-            case .load, .delete:
+            case .load:
+                await send(.failed("the engine is not running"))
+            case .delete:
                 await send(.listFailed("the engine is not running"))
             default:
                 break
@@ -224,14 +229,14 @@ public enum LibraryEffects {
                 await send(.loaded(id))
             case .delete(let id):
                 try await client.delete(id)
-                await send(.listed(try await client.models()))
+                await send(.deleted(id))
             default: break
             }
         } catch {
             switch effect {
             case .fit(let id):
                 await send(.fitFailed(id, Self.describe(error)))
-            case .list:
+            case .list, .delete:
                 await send(.listFailed(Self.describe(error)))
             default:
                 await send(.failed(Self.describe(error)))
@@ -279,17 +284,6 @@ public enum LibraryEffects {
         } catch {
             guard !Task.isCancelled else { return }
             await send(.conversionFailed(req.outputId, Self.describe(error)))
-        }
-    }
-
-    static func runSearchHub(
-        _ query: String,
-        _ environment: LibraryEnvironment,
-        _ send: @escaping @Sendable (LibraryAction) async -> Void
-    ) async {
-        guard let client = await environment.client(), !Task.isCancelled else { return }
-        if let items = try? await client.searchHub(query, 8), !Task.isCancelled {
-            await send(.hubSuggestionsLoaded(query, items))
         }
     }
 

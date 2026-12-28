@@ -15,17 +15,11 @@ package enum TFQ6NativeLoader {
            m.lowercased() == "tfq6" || m.lowercased() == "tfp6" {
             return true
         }
-        guard let items = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else {
-            return false
-        }
-        return items.contains { $0.hasSuffix(".tffp6") }
+        return !shardURLs(in: directory).isEmpty
     }
 
     package static func shardURLs(in directory: URL) -> [URL] {
-        guard let items = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else {
-            return []
-        }
-        return items.filter { $0.hasSuffix(".tffp6") }.sorted().map { directory.appending(component: $0) }
+        ModelFitAnalyzer.tfq6ShardURLs(in: directory)
     }
 
     package static func loadContainer(
@@ -45,7 +39,8 @@ package enum TFQ6NativeLoader {
             return nil
         }
         await MLXInferenceEngine.registerAliases()
-        let configuration = try Data(contentsOf: directory.appending(component: "config.json"))
+        let configuration = try HubPathContainment.readContainedFile(
+            directory.appending(component: "config.json"), under: directory)
         let cleanConfig = sanitizedConfigData(configuration)
         let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: cleanConfig)
         var failure: (any Error)?
@@ -81,13 +76,13 @@ package enum TFQ6NativeLoader {
     package static func installResidualsAndTFQ6(
         _ tfqShards: [URL], on model: any LanguageModel, directory: URL
     ) throws {
-        let residuals = UniversalSourceReader.shardNames(in: directory)
+        let residuals = try validatedResiduals(in: directory)
         var weights = [String: MLXArray]()
-        for name in residuals {
-            let shard = try loadArrays(url: directory.appending(component: name))
+        for file in residuals {
+            let shard = try loadArrays(url: file)
             for (k, v) in shard {
                 guard weights[k] == nil else {
-                    throw BasaltError.modelConfigurationInvalid(path: name, reason: "duplicate residual key \(k)")
+                    throw BasaltError.modelConfigurationInvalid(path: file.path, reason: "duplicate residual key \(k)")
                 }
                 weights[k] = v
             }
@@ -95,7 +90,7 @@ package enum TFQ6NativeLoader {
         var loadedResidualKeys = Set<String>()
         if !weights.isEmpty {
             let sanitized = model.sanitize(weights: weights)
-            applyResidualQuantization(on: model, weights: sanitized, directory: directory)
+            try applyResidualQuantization(on: model, weights: sanitized, directory: directory)
             try validateResidualShapes(sanitized, on: model, path: directory.path)
             try model.update(parameters: ModuleParameters.unflattened(sanitized), verify: [.shapeMismatch])
             loadedResidualKeys = Set(sanitized.keys)
@@ -108,40 +103,53 @@ package enum TFQ6NativeLoader {
         )
     }
 
-    private static func applyResidualQuantization(on model: Module, weights: [String: MLXArray], directory: URL) {
+    private static func applyResidualQuantization(on model: Module, weights: [String: MLXArray], directory: URL) throws {
+        let keys = weights.keys.filter { $0.hasSuffix(".weight") && weights[$0]?.dtype == .uint32 }
+        guard !keys.isEmpty else { return }
         let quant = ModelCache.config(at: directory)?["quantization"] as? [String: Any]
-        guard let rq = quant?["residual_quantization"] as? [String: Any],
-              let defaultBits = (rq["bits"] as? NSNumber)?.intValue,
-              let defaultGroup = (rq["group_size"] as? NSNumber)?.intValue else { return }
+        let residual = try TFQ6PackedSource.residualConfig(quant, at: directory)
         let named = Dictionary(model.namedModules(), uniquingKeysWith: { first, _ in first })
-        let overrides = resolveResidualOverrides(rq["overrides"] as? [String: [String: Any]] ?? [:], in: named)
-        MLXNN.quantize(
-            model: model, groupSize: defaultGroup, bits: defaultBits,
-            filter: { path, module in
-                !overrides.keys.contains(path) && weights["\(path).scales"] != nil && isQuantizableResidual(module)
+        let original = Dictionary(model.parameters().flattened(), uniquingKeysWith: { first, _ in first })
+        var companions = ShardCompanions(shards: [])
+        var layouts = [String: BaseConfiguration.Quantization]()
+        for key in keys.sorted() {
+            let base = String(key.dropLast(".weight".count))
+            guard let tensor = weights[key], let expected = original[key],
+                  let module = named[base], isQuantizableResidual(module) else {
+                throw BasaltError.modelConfigurationInvalid(path: directory.path, reason: "unknown packed residual \(base)")
             }
-        )
-        for resolved in overrides.keys.sorted() {
-            guard let spec = overrides[resolved], weights["\(resolved).scales"] != nil,
-                  let mod = named[resolved], isQuantizableResidual(mod) else { continue }
-            MLXNN.quantize(model: model, groupSize: spec.group, bits: spec.bits, filter: { p, _ in p == resolved })
+            let input = TFQ6DequantRequest(
+                key: key, base: base, tensor: tensor, arrays: weights, shardURL: directory, srcQuant: residual
+            )
+            guard let source = try TFQ6PackedSource(input, companions: &companions),
+                  source.preScale == nil, source.packed.globalScale == nil,
+                  tensor.shape.dropLast() == expected.shape.dropLast(),
+                  source.packed.scales.dim(-1) * source.packed.quantization.groupSize == expected.dim(-1) else {
+                throw BasaltError.modelConfigurationInvalid(path: directory.path, reason: "unexpected residual layout for \(base)")
+            }
+            layouts[base] = source.packed.quantization
         }
-    }
-
-    private static func resolveResidualOverrides(
-        _ raw: [String: [String: Any]], in named: [String: Module]
-    ) -> [String: (bits: Int, group: Int)] {
-        var resolvedOverrides = [String: (bits: Int, group: Int)]()
-        for (path, spec) in raw {
-            guard let b = (spec["bits"] as? NSNumber)?.intValue,
-                  let g = (spec["group_size"] as? NSNumber)?.intValue,
-                  let resolved = resolveModulePath(path, in: named) else { continue }
-            resolvedOverrides[resolved] = (b, g)
-        }
-        return resolvedOverrides
+        MLXNN.quantize(model: model, filter: { path, _ -> (groupSize: Int, bits: Int, mode: QuantizationMode)? in
+            guard let spec = layouts[path] else { return nil }
+            return (spec.groupSize, spec.bits, spec.mode)
+        })
     }
 
     private static func isQuantizableResidual(_ module: Module) -> Bool {
         module is Linear || module is Embedding || module is SwitchLinear
+    }
+}
+
+extension TFQ6NativeLoader {
+    static func validatedResiduals(in directory: URL) throws(BasaltError) -> [URL] {
+        let files = UniversalSourceReader.shardNames(in: directory).map { directory.appending(component: $0) }
+        for file in files {
+            guard HubPathContainment.isContainedOrHubBlob(file, under: directory),
+                  let path = HubPathContainment.canonicalPath(file.path),
+                  PosixIO.isRegularFile(path: path) else {
+                throw .modelConfigurationInvalid(path: file.path, reason: "TFQ6 residual must be a contained regular file")
+            }
+        }
+        return files
     }
 }

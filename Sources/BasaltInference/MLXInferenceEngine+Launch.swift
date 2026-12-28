@@ -67,6 +67,7 @@ extension MLXInferenceEngine {
             .withTokenTelemetry(finalResponse.tokenTelemetry)
             .withServingTiming(prefillSeconds: finalResponse.prefillSeconds, itlSamplesSeconds: finalResponse.itlSamplesSeconds)
             .withReasoningTurn(finalResponse.reasoningTurn)
+        response.dflashVerification = finalResponse.dflashVerification
         if let probe, modelEpoch == epoch, modelFacts.cacheFence == fence, !modelModified, adapterNamespace == probe.adapter {
             response.benchmarkProbe = probe
         }
@@ -98,6 +99,7 @@ extension MLXInferenceEngine {
         var pagedUsage: PagedKVUsage? = nil
         var stepJEPATrace: StepJEPARolloutTrace? = nil
         var isBlockEmitting = false
+        var dflashRecorder: ConfidenceMTPRecorder?
     }
 
     static func launch(input: LMInput, prompt: CachedPrompt, options: LaunchOptions, context: ModelContext) throws -> GenerationLaunch {

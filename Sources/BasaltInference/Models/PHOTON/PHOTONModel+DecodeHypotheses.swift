@@ -168,38 +168,12 @@ extension PHOTONModel {
     ) -> MLXArray {
         ensureInitialized(caches: caches, batchSize: 1, dtype: embedDType)
         let span = tokenArray.reshaped(1, 1)
-        let engramFeatures = lookupOneXEngram(for: span, cache0: caches[0])
-        let previousOffset = caches[0].offset
-        let buffered = previousOffset % configuration.chunkFactors[0]
+        let buffered = caches[0].offset % configuration.chunkFactors[0]
         if (buffered + 1) < configuration.chunkFactors[0] {
-            let decEmb = scaledEmbeddings(decoderEmbedTokens(span))
-            let decOut = applyDecoderEngram(engramFeatures, to: levels[0].decoder(decEmb, caches: caches[0].decoderCaches()))
-            if mode == .hierGen {
-                caches[0].appendEncoderBuffer(applyEncoderEngram(engramFeatures, to: scaledEmbeddings(encoderEmbedTokens(span))))
-            }
-            advanceCacheOffsets(caches, by: 1)
-            if engramBridge != nil {
-                caches[0].appendProjectedHidden(decOut, previousOffset: previousOffset)
-            }
-            return decOut
+            return processPartialHidden(span, caches: caches, mode: mode)
         }
-        if mode == .hierGen {
-            caches[0].appendEncoderBuffer(applyEncoderEngram(engramFeatures, to: scaledEmbeddings(encoderEmbedTokens(span))))
-        }
-        let nextTotal = caches[0].offset + 1
-        let transition = PHOTONChunkScheduleCore.stepTransition(configuration, processedTokenCount: nextTotal)
-        let boundaryHidden = advanceHierarchyBoundary(
-            topCompleted: transition.topCompletedLevel ?? 1,
-            batchSize: 1,
-            caches: caches,
-            mode: mode
-        )
-        advanceCacheOffsets(caches, by: 1)
-        let projected = applyDecoderEngramSuffix(engramFeatures, to: boundaryHidden)
-        if engramBridge != nil {
-            caches[0].setProjectedHiddenBoundary(projected)
-        }
-        return projected
+        let features = lookupOneXEngram(for: span, cache0: caches[0])
+        return completeHidden(span, features: features, caches: caches, mode: mode)
     }
 }
 
@@ -310,7 +284,7 @@ extension PHOTONModel {
         useShortlist: Bool
     ) -> (emitted: [Int], nextPendingToken: Int) {
         ensureInitialized(caches: caches, batchSize: 1, dtype: embedDType)
-        if engramBridge != nil {
+        if requiresSequentialVerification {
             return decodeEngramLevel0Chunk(token0: token0, caches: caches, mode: mode, useShortlist: useShortlist)
         }
         let chunkSize = configuration.chunkFactors[0]
@@ -333,7 +307,7 @@ extension PHOTONModel {
         useShortlist: Bool
     ) -> (emitted: [Int], nextPendingToken: Int) {
         ensureInitialized(caches: caches, batchSize: 1, dtype: embedDType)
-        if engramBridge != nil {
+        if requiresSequentialVerification {
             return decodeEngramLevel0Chunk(token0: token0, caches: caches, mode: mode, useShortlist: useShortlist)
         }
         let chunkSize = configuration.chunkFactors[0]

@@ -30,36 +30,50 @@ enum XUnitExtractor {
     }
 
     static func failedTests(fromXMLPaths paths: [String]) throws -> [String] {
-        var failed: [String] = []
         var seen: Set<String> = []
-        for path in paths {
-            let data = try Data(contentsOf: URL(fileURLWithPath: path))
-            let doc = try XMLDocument(data: data, options: [])
-            let nodes = try doc.nodes(forXPath: "//testcase[failure or error]")
-            for case let element as XMLElement in nodes {
-                guard let ident = testIdentifier(from: element), seen.insert(ident).inserted else { continue }
-                failed.append(ident)
-            }
+        var failed: [String] = []
+        for element in try testCases(paths, query: "//testcase[failure or error]") {
+            guard let id = testIdentifier(from: element) else { throw CocoaError(.fileReadCorruptFile) }
+            if seen.insert(id).inserted { failed.append(id) }
         }
         return failed
     }
 
-    static func testIdentifier(from element: XMLElement) -> String? {
-        let cls = (element.attribute(forName: "classname")?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let rawName = (element.attribute(forName: "name")?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let name = stripParameters(rawName)
-        if !cls.isEmpty && !name.isEmpty { return "\(cls)/\(name)" }
-        if !name.isEmpty { return name }
-        return nil
+    private static func testCases(_ paths: [String], query: String) throws -> [XMLElement] {
+        try paths.flatMap { path in
+            let data = try Data(contentsOf: URL(fileURLWithPath: path))
+            let doc = try XMLDocument(data: data, options: [.nodeLoadExternalEntitiesNever])
+            return try doc.nodes(forXPath: query).compactMap { $0 as? XMLElement }
+        }
     }
 
-    static func stripParameters(_ name: String) -> String {
-        guard let open = name.firstIndex(of: "("), name.hasSuffix(")") else { return name }
-        return String(name[..<open]).trimmingCharacters(in: .whitespacesAndNewlines)
+    static func testIdentifier(from element: XMLElement) -> String? {
+        guard let cls = element.attribute(forName: "classname")?.stringValue, !cls.isEmpty,
+              let name = element.attribute(forName: "name")?.stringValue, !name.isEmpty else { return nil }
+        let parts = cls.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.allSatisfy({ !$0.isEmpty }) else { return nil }
+        return String(parts[0]) + "." + (parts.dropFirst().map(String.init) + [name]).joined(separator: "/")
+    }
+
+    static func confirmedPasses(_ tests: [String], at path: String) -> Bool {
+        let paths = existingPaths(for: path)
+        guard let cases = try? testCases(paths, query: "//testcase") else { return false }
+        let required = Set(tests)
+        var passed: Set<String> = []
+        for element in cases {
+            guard element.elements(forName: "failure").isEmpty, element.elements(forName: "error").isEmpty,
+                  let id = testIdentifier(from: element) else { return false }
+            guard required.contains(id) else { continue }
+            guard element.elements(forName: "skipped").isEmpty,
+                  let seconds = element.attribute(forName: "time")?.stringValue.flatMap(Double.init),
+                  seconds.isFinite, seconds >= 0, passed.insert(id).inserted else { return false }
+        }
+        return passed == required
     }
 
     static func filterRegex(for tests: [String]) -> String {
-        tests.map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|")
+        let alternatives = tests.map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|")
+        return "^(?:\(alternatives))(?:/|$)"
     }
 }
 
@@ -106,6 +120,17 @@ struct TestRunScope {
     var filter: String? = nil
     var skip: String? = nil
     var enableCoverage: Bool = true
+    var skipBuild: Bool = false
+
+    func arguments(attachmentsPath: String, xunitPath: String) -> [String] {
+        var result = ["test"]
+        if skipBuild { result.append("--skip-build") }
+        if enableCoverage { result.append("--enable-code-coverage") }
+        result += ["--attachments-path", attachmentsPath, "--xunit-output", xunitPath]
+        if let filter, !filter.isEmpty { result += ["--filter", filter] }
+        if let skip, !skip.isEmpty { result += ["--skip", skip] }
+        return result
+    }
 }
 
 enum TestRerunCoordinator {
@@ -118,21 +143,7 @@ enum TestRerunCoordinator {
         exportCoverage: () -> Void = {}
     ) -> RerunOutcome {
         preparePaths(attachmentsPath: attachmentsPath, xunitPath: xunitPath)
-        var firstArgs = ["test"]
-        if scope.enableCoverage {
-            firstArgs.append("--enable-code-coverage")
-        }
-        firstArgs += [
-            "--attachments-path", attachmentsPath,
-            "--xunit-output", xunitPath,
-        ]
-        if let filter = scope.filter, !filter.isEmpty {
-            firstArgs += ["--filter", filter]
-        }
-        if let skip = scope.skip, !skip.isEmpty {
-            firstArgs += ["--skip", skip]
-        }
-        let first = runCommand(firstArgs)
+        let first = runCommand(scope.arguments(attachmentsPath: attachmentsPath, xunitPath: xunitPath))
         if first.exitCode == 0 {
             return RerunOutcome(exitCode: 0, rerunFilter: nil, failedTests: [], summaryMarkdown: nil)
         }
@@ -149,22 +160,25 @@ enum TestRerunCoordinator {
             print("::error::\(failed.count) tests failed (> \(maxRerun) flake cap) — treating as real failure.")
             return RerunOutcome(exitCode: first.exitCode, rerunFilter: nil, failedTests: failed, summaryMarkdown: nil)
         }
+        let retry = xunitPath + ".\(UUID().uuidString).xml"
         let filter = XUnitExtractor.filterRegex(for: failed)
-        print("::warning::\(failed.count) test(s) failed on first run; rerunning failed subset once (--filter '\(filter)')...")
-        let rerun = runCommand(["test", "--skip-build", "--filter", filter])
-        if rerun.exitCode == 0 {
-            print("::warning::All \(failed.count) failed test(s) passed on 1x rerun — marking as flaky.")
-            if scope.enableCoverage {
-                exportCoverage()
-            }
+        print("::warning::Rerunning failed tests (\(failed.count)) once with filter '\(filter)'.")
+        let rerun = runCommand(["test", "--skip-build", "--filter", filter, "--xunit-output", retry])
+        guard rerun.exitCode == 0 else {
+            print("::error::Rerun of failed tests also failed (exit \(rerun.exitCode)).")
             return RerunOutcome(
-                exitCode: 0, rerunFilter: filter, failedTests: failed,
-                summaryMarkdown: FlakeSummary.flakyMarkdown(tests: failed))
+                exitCode: rerun.exitCode, rerunFilter: filter, failedTests: failed,
+                summaryMarkdown: FlakeSummary.persistentMarkdown(tests: failed))
         }
-        print("::error::Rerun of failed tests also failed (exit \(rerun.exitCode)) — real regression.")
+        guard XUnitExtractor.confirmedPasses(failed, at: retry) else {
+            print("::error::Rerun did not confirm every failed test in fresh xUnit output.")
+            return RerunOutcome(exitCode: first.exitCode, rerunFilter: filter, failedTests: failed, summaryMarkdown: nil)
+        }
+        print("::warning::Rerun confirmed all previously failing tests (\(failed.count)).")
+        if scope.enableCoverage { exportCoverage() }
         return RerunOutcome(
-            exitCode: rerun.exitCode, rerunFilter: filter, failedTests: failed,
-            summaryMarkdown: FlakeSummary.persistentMarkdown(tests: failed))
+            exitCode: 0, rerunFilter: filter, failedTests: failed,
+            summaryMarkdown: FlakeSummary.flakyMarkdown(tests: failed))
     }
 
     private static func preparePaths(attachmentsPath: String, xunitPath: String) {
@@ -279,11 +293,13 @@ enum SelfTest {
         defer { try? FileManager.default.removeItem(at: root) }
         do {
             try testFlakyPass(root: root)
+            try testRerunEvidence(root: root)
+            try testEmptyRerun(root: root)
             try testPersistentFailure(root: root)
             try testExceedsCap(root: root)
             try testFilterAndSkipForwarded(root: root)
             try testNoCoverageOmitsFlagAndSkipsExport(root: root)
-            print("ci_run_tests_with_rerun self-test passed (5/5).")
+            print("ci_run_tests_with_rerun self-test passed (7/7).")
             return 0
         } catch {
             fputs("ci_run_tests_with_rerun self-test FAILED: \(error)\n", stderr)
@@ -308,6 +324,55 @@ enum SelfTest {
             + cases.joined(separator: "\n") + "\n</testsuite></testsuites>\n"
     }
 
+    private static func reportPass(_ args: [String]) -> RunnerResult {
+        guard let option = args.firstIndex(of: "--xunit-output") else { return RunnerResult(exitCode: 2) }
+        let path = XUnitExtractor.companionSwiftTestingPath(for: args[option + 1])
+        let xml = xmlDocument(failingCount: 1).replacingOccurrences(of: "<failure message=\"boom\"/>", with: "")
+        try? xml.write(toFile: path, atomically: true, encoding: .utf8)
+        return RunnerResult(exitCode: 0)
+    }
+
+    private static func testRerunEvidence(root: URL) throws {
+        let path = root.appendingPathComponent("evidence.xml").path
+        let suite = "BasaltTests.Outer.Inner"
+        let first = #"<testcase classname="\#(suite)" name="run(arg:)" time="0.1"/>"#
+        let top = #"<testcase classname="BasaltTests" name="top()" time="0.02"/>"#
+        let tests = ["BasaltTests.Outer/Inner/run(arg:)", "BasaltTests.top()"]
+        let selector = try Regex(XUnitExtractor.filterRegex(for: tests))
+        try require(tests.allSatisfy { ($0 + "/File.swift:123:4").contains(selector) }, "missed test ID")
+        try require(!"BasaltTests.Outer/Inner/run(other:)".contains(selector), "wrong overload")
+        try require(!XUnitExtractor.confirmedPasses(tests, at: path), "missing report passed")
+        let variants = [
+            "", first, first + top + first,
+            first + top.replacingOccurrences(of: "time=", with: "missing="),
+            top + first.replacingOccurrences(of: "arg:", with: "other:"),
+        ] + ["failure", "error", "skipped"].map { tag in
+            first + top.replacingOccurrences(of: "/>", with: "><\(tag)/></testcase>")
+        }
+        for content in variants + [first + top] {
+            try "<testsuite>\(content)</testsuite>".write(toFile: path, atomically: true, encoding: .utf8)
+            try require(XUnitExtractor.confirmedPasses(tests, at: path) == (content == first + top), "unexpected rerun result")
+        }
+    }
+
+    private static func testEmptyRerun(root: URL) throws {
+        let path = root.appendingPathComponent("empty.xml").path
+        let att = root.appendingPathComponent("missing").path
+        var calls = 0
+        var exported = false
+        let outcome = TestRerunCoordinator.execute(
+            attachmentsPath: att, xunitPath: path, maxRerun: 2,
+            runCommand: { _ in
+                calls += 1
+                guard calls == 1 else { return RunnerResult(exitCode: 0) }
+                try? xmlDocument(failingCount: 2).write(toFile: path, atomically: true, encoding: .utf8)
+                return RunnerResult(exitCode: 1)
+            },
+            exportCoverage: { exported = true })
+        try require(calls == 2 && outcome.exitCode != 0, "missing rerun report accepted")
+        try require(outcome.summaryMarkdown == nil && !exported, "missing evidence counted as flaky")
+    }
+
     private static func testFlakyPass(root: URL) throws {
         let xunit = root.appendingPathComponent("flaky/xunit.xml").path
         let att = root.appendingPathComponent("flaky/att").path
@@ -317,22 +382,22 @@ enum SelfTest {
             attachmentsPath: att,
             xunitPath: xunit,
             maxRerun: 10,
-            runCommand: { _ in
+            runCommand: { args in
                 calls += 1
                 if calls == 1 {
                     let st = XUnitExtractor.companionSwiftTestingPath(for: xunit)
                     try? xmlDocument(failingCount: 1).write(toFile: st, atomically: true, encoding: .utf8)
                     return RunnerResult(exitCode: 1)
                 }
-                return RunnerResult(exitCode: 0)
+                return reportPass(args)
             },
             exportCoverage: { exportedCoverage += 1 }
         )
         try require(calls == 2, "expected 2 calls for flaky pass, got \(calls)")
         try require(exportedCoverage == 1, "expected coverage export once on flaky pass, got \(exportedCoverage)")
         try require(outcome.exitCode == 0, "expected exit 0 on flaky pass")
-        try require(outcome.failedTests == ["BasaltTests.FlakeSuite/case1"], "unexpected failed list: \(outcome.failedTests)")
-        try require(outcome.rerunFilter == "BasaltTests\\.FlakeSuite\\/case1", "unexpected filter: \(String(describing: outcome.rerunFilter))")
+        try require(outcome.failedTests == ["BasaltTests.FlakeSuite/case1()"], "unexpected failed list: \(outcome.failedTests)")
+        try require(outcome.rerunFilter == XUnitExtractor.filterRegex(for: outcome.failedTests), "unexpected filter: \(String(describing: outcome.rerunFilter))")
         try require(outcome.summaryMarkdown?.contains("Flaky Tests Detected") == true, "missing flaky summary")
     }
 
@@ -385,12 +450,13 @@ enum SelfTest {
             attachmentsPath: att,
             xunitPath: xunit,
             maxRerun: 10,
-            scope: TestRunScope(filter: "SuiteA", skip: "SuiteB")
+            scope: TestRunScope(filter: "SuiteA", skip: "SuiteB", skipBuild: true)
         ) { args in
             recordedArgs = args
             return RunnerResult(exitCode: 0)
         }
         try require(outcome.exitCode == 0, "expected exit 0 for scoped run")
+        try require(recordedArgs.contains("--skip-build") && recordedArgs.contains("--enable-code-coverage"), "prebuilt coverage")
         try require(recordedArgs.contains("--filter") && recordedArgs.contains("SuiteA"), "missing --filter args: \(recordedArgs)")
         try require(recordedArgs.contains("--skip") && recordedArgs.contains("SuiteB"), "missing --skip args: \(recordedArgs)")
     }
@@ -398,6 +464,9 @@ enum SelfTest {
     private static func testNoCoverageOmitsFlagAndSkipsExport(root: URL) throws {
         let parsedNoCov = ParsedCLIArgs.parse(["att", "x.xml", "--no-coverage"])
         let parsedDefault = ParsedCLIArgs.parse(["att", "x.xml"])
+        let built = ParsedCLIArgs.parse(["att", "x.xml", "--skip-build", "--no-coverage", "--filter", "A"])
+        try require(built?.skipBuild == true && built?.enableCoverage == false && built?.filter == "A", "prebuilt scope")
+        try require(parsedDefault?.skipBuild == false, "unexpected --skip-build")
         try require(parsedNoCov?.enableCoverage == false, "expected --no-coverage to set enableCoverage=false")
         try require(parsedDefault?.enableCoverage == true, "expected default enableCoverage=true")
         let xunit = root.appendingPathComponent("nocov/xunit.xml").path
@@ -418,10 +487,11 @@ enum SelfTest {
                     try? xmlDocument(failingCount: 1).write(toFile: st, atomically: true, encoding: .utf8)
                     return RunnerResult(exitCode: 1)
                 }
-                return RunnerResult(exitCode: 0)
+                return reportPass(args)
             },
             exportCoverage: { exportedCoverage += 1 }
         )
+        try require(!firstArgs.contains("--skip-build"), "expected build by default")
         try require(!firstArgs.contains("--enable-code-coverage"), "unexpected --enable-code-coverage: \(firstArgs)")
         try require(exportedCoverage == 0, "expected exportCoverage skipped when coverage disabled")
         try require(outcome.exitCode == 0, "expected exit 0 on flaky pass without coverage")
@@ -435,12 +505,14 @@ struct ParsedCLIArgs {
     let filter: String?
     let skip: String?
     let enableCoverage: Bool
+    let skipBuild: Bool
 
     static func parse(_ args: [String]) -> ParsedCLIArgs? {
         var positional: [String] = []
         var filter: String?
         var skip: String?
         var enableCoverage = true
+        var skipBuild = false
         var idx = 0
         while idx < args.count {
             let arg = args[idx]
@@ -448,6 +520,9 @@ struct ParsedCLIArgs {
                 guard idx + 1 < args.count else { return nil }
                 if arg == "--filter" { filter = args[idx + 1] } else { skip = args[idx + 1] }
                 idx += 2
+            } else if arg == "--skip-build" {
+                skipBuild = true
+                idx += 1
             } else if arg == "--no-coverage" {
                 enableCoverage = false
                 idx += 1
@@ -463,7 +538,8 @@ struct ParsedCLIArgs {
             maxRerun: positional.count >= 3 ? (Int(positional[2]) ?? 10) : 10,
             filter: filter,
             skip: skip,
-            enableCoverage: enableCoverage
+            enableCoverage: enableCoverage,
+            skipBuild: skipBuild
         )
     }
 }
@@ -473,7 +549,7 @@ if args == ["--self-test"] {
     exit(SelfTest.runAll())
 }
 guard let parsed = ParsedCLIArgs.parse(args) else {
-    fputs("usage: swift scripts/ci_run_tests_with_rerun.swift <attachments_dir> <xunit_xml_path> [max_flake_rerun] [--filter <regex>] [--skip <regex>] [--no-coverage]\n", stderr)
+    fputs("usage: swift scripts/ci_run_tests_with_rerun.swift <attachments_dir> <xunit_xml_path> [max_flake_rerun] [--filter <regex>] [--skip <regex>] [--no-coverage] [--skip-build]\n", stderr)
     fputs("       swift scripts/ci_run_tests_with_rerun.swift --self-test\n", stderr)
     exit(2)
 }
@@ -481,7 +557,7 @@ let outcome = TestRerunCoordinator.execute(
     attachmentsPath: parsed.attachmentsPath,
     xunitPath: parsed.xunitPath,
     maxRerun: parsed.maxRerun,
-    scope: TestRunScope(filter: parsed.filter, skip: parsed.skip, enableCoverage: parsed.enableCoverage),
+    scope: TestRunScope(filter: parsed.filter, skip: parsed.skip, enableCoverage: parsed.enableCoverage, skipBuild: parsed.skipBuild),
     runCommand: SwiftProcessRunner.runSwift(arguments:),
     exportCoverage: CoverageBackfill.exportIfMissing
 )

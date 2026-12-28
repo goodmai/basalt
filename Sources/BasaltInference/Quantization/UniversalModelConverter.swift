@@ -49,15 +49,7 @@ package struct UniversalModelConverter: ModelConversionService, Sendable {
     ) async throws -> ModelConversionPlan {
         let srcURL = try Self.resolveDirectory(source, cacheRoot: cacheRoot)
         let detected = try UniversalSourceReader.detect(at: srcURL)
-        let srcBPW = max(1.0, detected.effectiveBPW)
-        let estBytes: Int64
-        if case .mixed = target, let budgetGB, budgetGB > 0 {
-            estBytes = Int64(budgetGB * 1_000_000_000)
-        } else {
-            let isSurgery = if case .tucker3dGaugeRoPE = target { true } else { false }
-            let ratio = (target == .gaugeRoPE || isSurgery) ? 1 : target.effectiveBitsPerWeight / srcBPW
-            estBytes = max(1_048_576, Int64((Double(detected.totalBytes) * ratio).rounded()))
-        }
+        let estBytes = try Self.plannedOutputBytes(detected, target: target, budgetGB: budgetGB)
         let resources = await SystemProfiler().detectResources()
         let availBytes = resources.availableRAM
         let calibrated = pvTune || qatRefine
@@ -66,7 +58,7 @@ package struct UniversalModelConverter: ModelConversionService, Sendable {
         let resident = Self.isResidentConversion(detected: detected, target: target, calibrated: calibrated)
         let working = readiness.mode == .streamingCanonicalDecode ? readiness.denseWorkingBytes : detected.totalBytes
         let peakRAM: Int64 = if resident {
-            max(estBytes, Int64(Double(max(working, estBytes)) * (calibrated ? 2.1 : 1.35)))
+            try Self.residentPeakBytes(max(working, estBytes), calibrated: calibrated)
         } else {
             min(max(working, estBytes), Int64(8_589_934_592))
         }
@@ -82,6 +74,7 @@ package struct UniversalModelConverter: ModelConversionService, Sendable {
             sourceId: source, sourceFormat: detected.format, target: target.specString,
             supportsPVTune: target.supportsPVTune, footprint: footprint, warnings: warnings)
         plan.supportsQAT = target.supportsQAT
+        plan.supportsTextOnly = target.supportsGlimmerTextOnly && (try? GlimmerConversionGate.detect(sourceURL: srcURL)) != nil
         return plan
     }
 
@@ -134,8 +127,12 @@ extension UniversalModelConverter {
             throw BasaltError.invalidRequestStructure(details: "convert: --qat-refine is not supported for target '\(request.target.specString)'")
         }
         try validateMACaQParameters(request)
-        try validateSurgeryRequest(request)
+        try request.validateSurgery()
         try request.validateLAMQ()
+        if let glimmer = try await preflightAndConvertGlimmerIfApplicable(
+            request: request, sourceURL: sourceURL, outputURL: outputURL, cacheRoot: cacheRoot, onProgress: onProgress) {
+            return glimmer
+        }
         let detected = try UniversalSourceReader.detect(at: sourceURL)
         try validateConversionRecipeAndMerge(request: request, detected: detected)
         let validatedPeers = try validateClusterPeers(request.clusterPeers)
@@ -328,7 +325,7 @@ extension UniversalModelConverter {
 }
 
 extension UniversalModelConverter {
-    private static func applyPostRefinements(
+    static func applyPostRefinements(
         request: ModelConversionRequest,
         outputURL: URL,
         teacherURL: URL,
@@ -401,10 +398,6 @@ extension UniversalModelConverter {
 }
 
 extension UniversalModelConverter {
-    fileprivate static func validateSurgeryRequest(_ request: ModelConversionRequest) throws(BasaltError) {
-        try request.validateSurgery()
-    }
-
     fileprivate static func validateMACaQParameters(_ request: ModelConversionRequest) throws(BasaltError) {
         if let block = request.hadamardBlock, ![32, 64].contains(block) {
             throw .invalidRequestStructure(details: "convert: hadamard_block must be 32 or 64, got \(block)")

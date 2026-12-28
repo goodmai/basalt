@@ -253,6 +253,34 @@ struct StrataWave1PrecisionFenceTests {
         #expect(Wave1TestSupport.maxAbsDiff(trellisOut, trellisRef) <= 2e-3)
     }
 
+    @Test("F03 split residual survives the reference, dot and tiled paths with multiple inputs", arguments: [2, 8])
+    func splitResidualFallback(tokens: Int) throws {
+        let model = try TinyModel.make(.qwen3Small)
+        let projections = try EditOpExecutor.resolveMLPProjectionTriple(at: "model.layers.0.mlp", in: model)
+        let w = projections.down.weight
+        let k = w.dim(1)
+        let rows = w.dim(0)
+        let packed = LAMQMetal4DenseAndMoEKernels.packU4B8(w, groupSize: 32)
+        let decoded = LAMQMetal4DenseAndMoEKernels.referenceDequantizeU16ToH4(
+            codes: packed.codes, scales: packed.scales, groupSize: 32).asType(.float32)
+        let x = MLXArray((0 ..< tokens * k).map { $0 % k == $0 / k ? Float(2048.5) : 0 }, [tokens, k])
+        let expected = matmul(x, decoded.T)
+        let rounded = matmul(x.asType(.float16).asType(.float32), decoded.T)
+        try #require(Wave1TestSupport.maxAbsDiff(rounded, expected) > 1e-3)
+        let weights = LAMQDenseWeights(codes: packed.codes, scales: packed.scales, luts: MLXArray.zeros([8], dtype: .float16), groupSize: 32)
+        let slice = LAMQDenseStageSlice(format: .u4b8, rows: rows, offsets: LAMQSliceOffsets(xIndex: 1))
+        let inputs = stacked([MLXArray.zeros(x.shape, dtype: x.dtype), x])
+        for backend in [LAMQDenseStageBackend.reference, .metal3SIMD, .metal4MPP] {
+            let req = LAMQDenseStageRequest(
+                x: inputs, weights: weights, slices: [slice], inFeatures: k, totalOut: rows, backend: backend
+            ).withMPPOptions(LAMQMPPOptions(useCooperativeTensor: false, splitResidual: true))
+            let result = LAMQMetal4DenseAndMoEKernels.denseStageMatmulEvolved(req)
+            try #require(result.shape == expected.shape)
+            #expect(Wave1TestSupport.maxAbsDiff(result, expected) <= 1e-4)
+            #expect(result.argMax(axis: -1).asArray(Int32.self) == expected.argMax(axis: -1).asArray(Int32.self))
+        }
+    }
+
     @Test("F05: Last-threadgroup-wins atomic device-fence fusion matches router+plan, gemv+RMSNorm (N>2048), and moe_combine+RMSNorm")
     func f05AtomicDeviceFenceFusion() {
         for (e, topk, m) in [(16, 2, 1), (64, 4, 2), (256, 8, 4)] {

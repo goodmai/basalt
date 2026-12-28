@@ -228,3 +228,67 @@ struct PHOTONGemma4Tests {
         #expect(nextDiff < 1e-4)
     }
 }
+
+extension PHOTONGemma4Tests {
+    @Test("PHOTON chunker matrices remain linear while protected refinements stay excluded", arguments: PHOTONConfiguration.supportedLevels)
+    func chunkerProjectionPolicy(levelCount: Int) {
+        let key = "levels.\(levelCount - 1).chunker.proj.weight"
+        let matrix = MLXArray.zeros([16, 64], dtype: .bfloat16)
+        #expect(WeightConverter.isLinearPath(key))
+        #expect(WeightConverter.isLinearLike(key, matrix))
+        #expect(WeightConverter.takesNF4(key, matrix, packed: nil, sourceQuantized: false, groupSize: 64))
+        #expect(!WeightConverter.isLinearLike(key, MLXArray.zeros([16, 64], dtype: .int32)))
+        #expect(!WeightConverter.isLinearLike(key, MLXArray.zeros([2, 16, 64], dtype: .bfloat16)))
+        #expect(MACaQRefiner.isExcludedTargetPath(key))
+        #expect(PVMACaQProtectedBridgeSpec().isProtectedTensorKey(key))
+        #expect(!HNetQuantizationPolicy.shouldQuantizeTensor(name: key, shape: [16, 64], groupSize: 64))
+    }
+
+    @Test("A chunker name alone cannot admit protected or malformed weights", arguments: [
+        "levels.0.converter.conv.weight", "stages.0.chunker.proj.weight", "levels.0.chunker.router.weight",
+        "vision.levels.0.chunker.proj.weight", "levels.4.chunker.proj.weight", "levels..0.chunker.proj.weight",
+        "levels.00.chunker.proj.weight", "levels.0.chunker.proj.bias", "levels.0.dechunker.proj.weight",
+    ])
+    func protectedChunkerPaths(key: String) {
+        #expect(!WeightConverter.isLinearPath(key))
+    }
+
+    @Test("LAMQ plans include only floating PHOTON matrices and keep eligible stacked experts")
+    func lamqChunkerRank() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let shard = "model.safetensors"
+        let stacked = MLXArray.ones([2, 16, 64], dtype: .bfloat16)
+        let weights = [
+            "levels.0.chunker.proj.weight": MLXArray.ones([16, 64], dtype: .bfloat16),
+            "levels.1.chunker.proj.weight": stacked,
+            "levels.2.chunker.proj.weight": MLXArray.ones([16, 64], dtype: .uint32),
+            "layers.0.experts.down_proj.weight": stacked,
+        ]
+        try save(arrays: weights, url: directory.appending(component: shard))
+        let spec = LAMQUniversalConverter.TargetSpec(
+            targetString: "lamq:rtr2", method: "rtr", bits: 2, allowedBits: [2, 3, 4])
+        let plan = try LAMQPlanner.buildPlan(sourceURL: directory, shards: [shard], spec: spec, options: .init())
+        #expect(Set(plan.layers.keys) == ["levels.0.chunker.proj", "layers.0.experts.down_proj"])
+    }
+
+    @Test("Packing metadata cannot turn a 3D PHOTON chunker into a linear projection")
+    func nvfp4ChunkerRank() {
+        let key = "levels.0.chunker.proj.weight"
+        let converter = WeightConverter(precision: .nvfp4)
+        for dims in [[16], [2, 16]] {
+            let tensor = MLXArray.zeros(dims + [8], dtype: .uint32)
+            let scales = MLXArray.ones(dims + [1], dtype: .bfloat16)
+            let packed = PackedWeight(
+                scales: scales, biases: scales,
+                quantization: BaseConfiguration.Quantization(groupSize: 64, bits: 4, mode: .affine))
+            let format = converter.specialFormat(key, tensor, packed: packed, sourceQuantized: true)
+            if case .nvfp4? = format {
+                #expect(tensor.ndim == 2)
+            } else {
+                #expect(tensor.ndim == 3)
+            }
+        }
+    }
+}

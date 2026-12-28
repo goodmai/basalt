@@ -70,4 +70,24 @@ struct ArchitectureLinesTests {
         ])
         #expect(emptyManifest[3] == "Quantization: 4-bit (Group Size: 64) [affine]")
     }
+
+    @Test("Imported native GGUF modules name their packed types alongside any affine layers")
+    func ggufNativeQuantization() {
+        let native = architectureLines(config: [
+            "model_type": "muse_glimmer_text",
+            "gguf_quantization": ["lm_head": ["type": "q4K"]],
+        ])
+        #expect(native[3] == "Quantization: GGUF q4K (1 module)")
+
+        let mixed = architectureLines(config: [
+            "gguf_quantization": [
+                "lm_head": ["type": "q6K"],
+                "model.embed_tokens": ["type": "q6K"],
+                "model.layers.0.mlp.up_proj": ["type": "iq4XS"],
+            ],
+            "quantization": ["bits": 8, "group_size": 64, "mode": "affine"],
+        ])
+        #expect(mixed[3] == "Quantization: GGUF iq4XS/q6K (3 modules) + 8-bit (Group Size: 64) [affine]")
+        #expect(architectureLines(config: ["gguf_quantization": [String: Any]()])[3] == architectureLines(config: [:])[3])
+    }
 }

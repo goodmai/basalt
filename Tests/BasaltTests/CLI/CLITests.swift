@@ -107,7 +107,6 @@ struct CLITests {
         #expect(throws: (any Error).self) { _ = try ServeCommand.parse(["--kv-bits", "k8v4"]) }
         #expect(throws: (any Error).self) { _ = try CheckSubcommand.parse(["m", "--kv-bits", "k8v4"]) }
         #expect(throws: (any Error).self) { _ = try ServeCommand.parse(["--kv-bits", "k8v4h"]) }
-        #expect(KVPrecision.accepted == "2, 3, 4, 5, 6, 8, k8v4, k8v4h, turbo3, turbo4, turbo8v4, polar4, kvarn, kvarn-qjl, gaugerope, k2v1, k2v1_disk")
         #expect(KVPrecision.flagConflict(kvBitsSet: false, fixed: nil, zones: true) != nil)
         #expect(KVPrecision.flagConflict(kvBitsSet: true, fixed: .k8v4h, zones: false) != nil)
         #expect(KVPrecision.flagConflict(kvBitsSet: true, fixed: .k2v1, zones: true) != nil)
@@ -119,6 +118,19 @@ struct CLITests {
         #expect(KVPrecision.flagConflict(kvBitsSet: true, fixed: .q4, zones: false) == nil)
         #expect(KVBitsSetting.zones(true) == .standard)
         #expect(KVBitsSetting.zones(false) == nil)
+    }
+
+    @Test("Serve and models check parse every precision advertised by --kv-bits")
+    func advertisedKVPrecisions() throws {
+        let expected = "2, 3, 4, 5, 6, 8, k8v4, k8v4h, turbo3, turbo4, turbo8v4, polar4, kvarn, kvarn-qjl, gaugerope, k2v1, k2v1_disk, kivi2, fp8_e4m3, fp8_e5m2"
+        #expect(KVPrecision.accepted == expected)
+        for name in expected.components(separatedBy: ", ") {
+            let precision = try #require(KVPrecision(argument: name))
+            let zones = ["k8v4", "k8v4h", "polar4"].contains(name) ? ["--kv-zones"] : []
+            let flags = ["--kv-bits", name] + zones
+            #expect(try ServeCommand.parse(flags).kvBits == .fixed(precision))
+            #expect(try CheckSubcommand.parse(["m"] + flags).kvBits == .fixed(precision))
+        }
     }
 
     @Test("--kv-evict takes a fraction of the zoned middle on serve and models check, needs --kv-zones and stays within 0...0.9")

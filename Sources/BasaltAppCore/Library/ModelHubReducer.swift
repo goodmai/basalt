@@ -78,35 +78,7 @@ public enum HubTransferFormatting {
 }
 
 extension LibraryReducer {
-    static func reduceHubAndPublish(_ state: inout LibraryState, _ action: LibraryAction) -> [LibraryEffect] {
-        switch action {
-        case .searchQueryChanged, .hubSuggestionsLoaded:
-            return reduceHubSearch(&state, action)
-        default:
-            return reducePublish(&state, action)
-        }
-    }
-
-    private static func reduceHubSearch(_ state: inout LibraryState, _ action: LibraryAction) -> [LibraryEffect] {
-        switch action {
-        case .searchQueryChanged(let raw):
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            state.searchQuery = raw
-            guard trimmed.count >= 2, !isRepoID(trimmed) else {
-                state.hubSuggestions = []
-                return [.cancelHubSearch]
-            }
-            return [.searchHub(trimmed)]
-        case .hubSuggestionsLoaded(let query, let items):
-            guard state.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == query else { return [] }
-            state.hubSuggestions = items
-            return []
-        default:
-            return []
-        }
-    }
-
-    private static func reducePublish(_ state: inout LibraryState, _ action: LibraryAction) -> [LibraryEffect] {
+    static func reducePublish(_ state: inout LibraryState, _ action: LibraryAction) -> [LibraryEffect] {
         switch action {
         case .openPublish(let model):
             state.publishDraft = PublishDraft(sourceId: model.id, sourceBytes: model.sizeBytes)

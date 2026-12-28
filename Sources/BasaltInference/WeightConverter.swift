@@ -110,8 +110,8 @@ package struct WeightConverter: Sendable {
         case "affine" where parts.count == 3 && numbers.count == 2 && bitsValid:
             return .affine(bits: numbers[0], groupSize: numbers[1])
         case "mixed" where parts.count == 4 && numbers.count == 3 && bitsValid && numbers[0] < numbers[1]:
-            guard let budgetGB, budgetGB.isFinite, budgetGB > 0, budgetGB * 1e9 < Double(Int.max) else { throw .options("--quantize mixed needs --budget-gb, a positive size in GB (10^9 bytes)") }
-            return .mixed(MixedBits(low: numbers[0], high: numbers[1], groupSize: numbers[2], budgetBytes: Int(budgetGB * 1e9)))
+            guard let budgetGB, let bytes = ModelConversionRequest.budgetBytes(budgetGB) else { throw .options("--quantize mixed needs --budget-gb, a positive size in GB (10^9 bytes)") }
+            return .mixed(MixedBits(low: numbers[0], high: numbers[1], groupSize: numbers[2], budgetBytes: Int(bytes)))
         default:
             throw .options(
                 "--quantize takes affine:<bits>:<group>, mixed:<low>:<high>:<group> (bits 2-6 or 8, low below high, group 32, 64 or 128), nf4:<group> (group 32, 64 or 128), mxfp4 or nvfp4, got '\(spec)'")
@@ -345,16 +345,23 @@ extension WeightConverter {
             globalScale: packed.globalScale, quantization: packed.quantization)
     }
 
+    private static let photonChunkerWeights = Set(PHOTONConfiguration.supportedLevels.map {
+        "levels.\($0 - 1).chunker.proj.weight"
+    })
+
     static func isLinearLike(_ key: String, _ tensor: MLXArray, allowBareExperts: Bool = false) -> Bool {
-        (2 ... 3).contains(tensor.ndim) && tensor.dtype.isFloatingPoint && isLinearPath(key, allowBareExperts: allowBareExperts)
+        tensor.dtype.isFloatingPoint && isLinearPath(key, rank: tensor.ndim, allowBareExperts: allowBareExperts)
     }
 
-    static func isLinearPath(_ key: String, allowBareExperts: Bool = false) -> Bool {
+    static func isLinearPath(_ key: String, rank: Int = 2, allowBareExperts: Bool = false) -> Bool {
+        guard (2 ... 3).contains(rank) else { return false }
         let path = key.split(separator: ".")
         let bareExpert = allowBareExperts && isBareStackedExpert(path)
         guard path.last == "weight" || bareExpert else { return false }
         let parents = bareExpert ? path[...] : path.dropLast()
-        if MACaQRefiner.isExcludedTargetPath(parents.joined(separator: ".")) { return false }
+        if MACaQRefiner.isExcludedTargetPath(parents.joined(separator: ".")) {
+            return rank == 2 && photonChunkerWeights.contains(key)
+        }
         let leafParent = parents.last
         return !parents.contains { part in
             part == "gate" || part == "per_layer_inputs" || part == "conv1d"
@@ -366,7 +373,7 @@ extension WeightConverter {
     static func takesNF4(
         _ key: String, _ tensor: MLXArray, packed: PackedWeight?, sourceQuantized: Bool, groupSize: Int, allowBareExperts: Bool = false
     ) -> Bool {
-        guard (2 ... 3).contains(tensor.ndim), isLinearPath(key, allowBareExperts: allowBareExperts) else { return false }
+        guard isLinearPath(key, rank: tensor.ndim, allowBareExperts: allowBareExperts) else { return false }
         guard let packed else { return !sourceQuantized && tensor.dtype.isFloatingPoint && tensor.dim(-1) % groupSize == 0 }
         return packed.quantization.bits == 4 && packed.quantization.mode == .affine
             && (packed.scales.dim(-1) * packed.quantization.groupSize) % groupSize == 0

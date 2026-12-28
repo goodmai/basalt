@@ -95,6 +95,62 @@ struct TFQ6MetadataValidationTests {
         #expect(exported["model.layers.0.mlp.switch_mlp.gate_proj.weight"]?.shape == [2, 128, 128])
         #expect(exported["model.layers.0.mlp.switch_mlp.up_proj.weight"]?.shape == [2, 128, 128])
     }
+
+    @Test("Hub snapshots preserve TFQ6 shard identity while unrelated files and directories are rejected")
+    func mappedShard() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(component: UUID().uuidString)
+        let repo = root.appending(path: "models--org--quant")
+        let src = repo.appending(path: "snapshots/abc")
+        defer { try? fm.removeItem(at: root) }
+        try Self.writeFixture(src: src, manifest: nil)
+        let url = src.appending(component: "moe_L00.tffp6")
+        let data = try Data(contentsOf: url)
+        let expected = try TFQ6ParsedShard.parse(data: data)
+        try fm.removeItem(at: url)
+        for blobs in [repo, root] {
+            let folder = blobs.appending(component: "blobs")
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            let blob = folder.appending(component: "quantized")
+            try data.write(to: blob)
+            try fm.createSymbolicLink(at: url, withDestinationURL: blob)
+            let mapped = try TFQ6ParsedShard.read(from: url, under: src)
+            #expect(mapped.header == expected.header && mapped.words == expected.words)
+            #expect(mapped.scales == expected.scales && mapped.suSv == expected.suSv)
+            try fm.removeItem(at: url)
+        }
+        try fm.createDirectory(at: url, withIntermediateDirectories: true)
+        #expect(throws: BasaltError.self) { try TFQ6ParsedShard.read(from: url, under: src) }
+        try fm.removeItem(at: url)
+        try Data(count: 12).write(to: url)
+        #expect(throws: BasaltError.self) { try TFQ6ParsedShard.read(from: url, under: src) }
+    }
+
+    @Test("Model fit, native load and canonical export agree on escaped TFQ6 and residual files")
+    func escapedFiles() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let src = root.appending(component: "model")
+        try Self.writeFixture(src: src, manifest: nil)
+        let shard = src.appending(component: "moe_L00.tffp6")
+        let outside = root.appending(component: "outside")
+        try fm.moveItem(at: shard, to: outside)
+        try fm.createSymbolicLink(at: shard, withDestinationURL: outside)
+        #expect(ModelFitAnalyzer.classifyDirectory(src, workingSetBudget: ByteCount(.max)).fitLevel == .tooTight)
+        let host = MetaMoEHost(layer0: SwitchGLU(inputDims: 128, hiddenDims: 128, numExperts: 2))
+        #expect(throws: BasaltError.self) { try TFQ6NativeLoader.applyShards([shard], to: host, directory: src) }
+        #expect(throws: BasaltError.self) {
+            try UniversalSourceReader.exportTFQ6Shards(from: src, to: root.appending(component: "out"), dtype: .bfloat16, onStep: nil)
+        }
+        try fm.removeItem(at: shard)
+        try fm.copyItem(at: outside, to: shard)
+        try fm.createSymbolicLink(at: src.appending(component: "model.safetensors"), withDestinationURL: outside)
+        #expect(throws: BasaltError.self) { try TFQ6NativeLoader.validatedResiduals(in: src) }
+        #expect(throws: BasaltError.self) {
+            try UniversalSourceReader.exportTFQ6Shards(from: src, to: root.appending(component: "out2"), dtype: .bfloat16, onStep: nil)
+        }
+    }
 }
 
 private final class MetaMoEHost: Module {

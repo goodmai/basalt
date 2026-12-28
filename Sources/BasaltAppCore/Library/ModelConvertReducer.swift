@@ -110,6 +110,7 @@ public struct ConversionDraft: Sendable, Equatable {
     public var lamqEmbedBuckets: Bool = false
     public var lamqFlashSplit: Bool = false
     public var lamqFlashSplitHotFraction: Double = 0.25
+    public var textOnly: Bool = false
     public var outputId: String
     public var plan: ModelConversionPlan?
 
@@ -131,6 +132,7 @@ public struct ConversionDraft: Sendable, Equatable {
             self.pvTune = false
             self.outputId = "local/\(baseName)-MACaQ-MXFP4"
         } else {
+            if lower.contains("glimmer") { self.recipe = QuantizationRecipe.rtn.rawValue }
             self.outputId = "local/\(baseName)-MACaQ-4bit-PV"
         }
     }
@@ -232,22 +234,8 @@ public struct ConversionDraft: Sendable, Equatable {
         if [.hiFloat4, .tfq, .fp8E4M3, .fp8E5M2, .mxfp8, .mxfp6E3M2, .mxfp6E2M3, .ggufKQuant].contains(next.family) {
             next.containerFormat = .safetensors
         }
+        next.clearUnsupportedTextOnly()
         return next
-    }
-
-    public mutating func refreshSuggestedOutputId() {
-        let rawBase = sourceId.split(separator: "/").last.map(String.init) ?? "model"
-        let stripped = rawBase
-            .replacingOccurrences(of: "-4bit", with: "")
-            .replacingOccurrences(of: "-8bit", with: "")
-            .replacingOccurrences(of: "-bf16", with: "")
-        let suffix = (pvTune && resolvedTarget.supportsPVTune) ? "-PV" : ""
-        let containerSuffix = switch containerFormat {
-        case .safetensors: ""
-        case .bslt: "-bslt"
-        case .strata: "-strata"
-        }
-        outputId = "local/\(stripped)-\(resolvedTarget.suggestedTag)\(suffix)\(containerSuffix)"
     }
 
     public func toRequest() -> ModelConversionRequest {
@@ -271,12 +259,43 @@ public struct ConversionDraft: Sendable, Equatable {
         applyQATFields(to: &req, target: target)
         applyLAMQFields(to: &req)
         req.auditSuitePath = runPostQuantAudit ? "default" : nil
+        req.textOnly = textOnly
         req.containerFormat = [.hiFloat4, .tfq, .fp8E4M3, .fp8E5M2, .mxfp8, .mxfp6E3M2, .mxfp6E2M3, .ggufKQuant].contains(family) ? .safetensors : containerFormat
         return req
     }
 }
 
 extension ConversionDraft {
+    public var canExportTextOnly: Bool {
+        guard resolvedTarget.supportsGlimmerTextOnly else { return false }
+        if let plan, plan.sourceId == sourceId, plan.target == resolvedTarget.specString,
+           let supported = plan.supportsTextOnly { return supported }
+        return sourceId.lowercased().contains("glimmer")
+    }
+
+    mutating func clearUnsupportedTextOnly() {
+        guard textOnly, !canExportTextOnly else { return }
+        let previous = outputId
+        refreshSuggestedOutputId()
+        textOnly = false
+        if previous == outputId { refreshSuggestedOutputId() } else { outputId = previous }
+    }
+
+    public mutating func refreshSuggestedOutputId() {
+        let rawBase = sourceId.split(separator: "/").last.map(String.init) ?? "model"
+        let stripped = rawBase
+            .replacingOccurrences(of: "-4bit", with: "")
+            .replacingOccurrences(of: "-8bit", with: "")
+            .replacingOccurrences(of: "-bf16", with: "")
+        let modalitySuffix = textOnly ? "-text-only" : ""
+        let suffix = (pvTune && resolvedTarget.supportsPVTune) ? "-PV" : ""
+        let containerSuffix = switch containerFormat {
+        case .safetensors: ""
+        case .bslt: "-bslt"
+        case .strata: "-strata"
+        }
+        outputId = "local/\(stripped)-\(resolvedTarget.suggestedTag)\(modalitySuffix)\(suffix)\(containerSuffix)"
+    }
     private func applyLAMQFields(to req: inout ModelConversionRequest) {
         guard family == .lamqTrellis || family == .lamqLloydMax || family == .lamqNested4 else { return }
         let hot = min(max(0.05, lamqFlashSplitHotFraction), 1.0)
@@ -368,7 +387,10 @@ extension LibraryReducer {
             state.convertDraft = nil
             return []
         case .conversionPlanned(let plan):
-            if state.convertDraft?.sourceId == plan.sourceId { state.convertDraft?.plan = plan }
+            guard state.convertDraft?.sourceId == plan.sourceId,
+                  state.convertDraft?.resolvedTarget.specString == plan.target else { return [] }
+            state.convertDraft?.plan = plan
+            state.convertDraft?.clearUnsupportedTextOnly()
             return []
         case .startConversion:
             return startConversionFromDraft(&state)
@@ -415,6 +437,7 @@ extension LibraryReducer {
             if let kl1 = prog.valKLCurrent { state.conversions[id]?.valKLCurrent = kl1 }
             return []
         case .conversionCompleted(let id, _):
+            state.invalidateFit(id)
             state.conversions[id] = nil
             return [.list, .fit(id)]
         case .conversionFailed(let id, let msg):

@@ -110,6 +110,9 @@ struct ModelFilterRESTAndCLITests {
                 "/v1/models?bits=not-a-number",
                 "/v1/models?size=24GB..4GB",
                 "/v1/models?after=2026-02-30",
+                "/v1/models?after=2026-02-30T12%3A00%3A00Z",
+                "/v1/models?before=2026-12-01T10%3A00%3A00Zxyz",
+                "/v1/models?size=9223372036854775808B",
                 "/v1/models?fits_ram=maybe",
                 "/v1/models?sort=unknown",
                 "/v1/models?limit=0",
@@ -206,8 +209,9 @@ struct ModelFilterCLITests {
         #expect(listCmd.json && listCmd.filter.bits == "<=4" && listCmd.filter.asc)
 
         let modelsList = try #require(try BasaltCLI.parseAsRoot([
-            "models", "list", "--author", "Ex0bit", "--quant", "nvfp4", "--params", "7B..35B", "--after", "30d",
+            "models", "list", "--author", "Ex0bit", "--quant", "nvfp4", "--params", "7B..35B", "--after", "30d", "--json",
         ]) as? ListSubcommand)
+        #expect(modelsList.json)
         #expect(modelsList.filter.author == ["Ex0bit"] && modelsList.filter.quant == ["nvfp4"])
 
         let downloadCmd = try #require(try BasaltCLI.parseAsRoot([
@@ -242,6 +246,8 @@ struct ModelFilterCLITests {
             ["list", "--asc", "--desc"],
             ["models", "download", "--pick", "--first"],
             ["models", "list", "--bits", "bad"],
+            ["models", "list", "--after", "2026-02-30T12:00:00Z"],
+            ["list", "--before", "2026-12-01T10:00:00Zxyz"],
             ["models", "search", "--size", "20GB..4GB"],
             ["serve", "--after", "2026-12-20", "--before", "2026-12-01"],
             ["serve", "--sort", "nonexistent"],
@@ -254,7 +260,7 @@ struct ModelFilterCLITests {
         }
     }
 
-    @Test("ServeCommand.selectLocalModel handles auto-select single, --first, interactive picker and empty hint")
+    @Test("ModelFilterPicker.selectLocalModel handles auto-select single, --first, interactive picker and empty hint")
     func serveLocalModelSelectionPaths() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("basalt-serve-select-\(UUID().uuidString)")
@@ -269,7 +275,7 @@ struct ModelFilterCLITests {
 
         let singleFilter = try ModelFilterOptions.parse(["--bits", "3"])
         var chooserCalled = false
-        let singleSelected = try ServeCommand.selectLocalModel(
+        let singleSelected = try ModelFilterPicker.selectLocalModel(
             filter: singleFilter,
             in: root,
             choose: { _ in chooserCalled = true; return 0 },
@@ -279,7 +285,7 @@ struct ModelFilterCLITests {
         #expect(!chooserCalled)
 
         let forcedPickFilter = try ModelFilterOptions.parse(["--bits", "3", "--pick"])
-        let pickedSingle = try ServeCommand.selectLocalModel(
+        let pickedSingle = try ModelFilterPicker.selectLocalModel(
             filter: forcedPickFilter,
             in: root,
             choose: { _ in chooserCalled = true; return 0 },
@@ -289,7 +295,7 @@ struct ModelFilterCLITests {
         #expect(chooserCalled)
 
         let firstFilter = try ModelFilterOptions.parse(["--bits", "3..4", "--sort", "bits", "--asc", "--first"])
-        let firstSelected = try ServeCommand.selectLocalModel(
+        let firstSelected = try ModelFilterPicker.selectLocalModel(
             filter: firstFilter,
             in: root,
             choose: { _ in Issue.record("chooser must not run with --first"); return nil },
@@ -298,7 +304,7 @@ struct ModelFilterCLITests {
         #expect(firstSelected == "goodmai/Qwen3-14B-Custom")
 
         let multiFilter = try ModelFilterOptions.parse(["--bits", "3..4", "--sort", "bits", "--asc"])
-        let secondPicked = try ServeCommand.selectLocalModel(
+        let secondPicked = try ModelFilterPicker.selectLocalModel(
             filter: multiFilter,
             in: root,
             choose: { models in models.count == 2 ? 1 : nil },
@@ -309,7 +315,7 @@ struct ModelFilterCLITests {
         let emptyFilter = try ModelFilterOptions.parse(["--quant", "fp8", "--author", "Qwen"])
         var loggedLines: [String] = []
         #expect(throws: ExitCode.self) {
-            _ = try ServeCommand.selectLocalModel(
+            _ = try ModelFilterPicker.selectLocalModel(
                 filter: emptyFilter,
                 in: root,
                 choose: { _ in nil },
@@ -317,5 +323,53 @@ struct ModelFilterCLITests {
             )
         }
         #expect(loggedLines.joined(separator: "\n").contains("basalt models download --author Qwen --quant fp8"))
+    }
+}
+
+extension ModelFilterCLITests {
+    @Test("Hub output displays full IDs, known sizes, UTC dates and exact RAM fit boundaries")
+    func remoteTable() throws {
+        let id = "org/" + String(repeating: "long-", count: 15) + "Qwen3-8B-4bit"
+        var model = HFModelInfo(id: id, downloads: 2000, likes: 1, tags: nil)
+        model.usedStorage = 1_073_741_824
+        model.createdAt = "2024-01-02T00:00:00Z"
+        model.lastModified = "2026-03-01T04:00:00Z"
+        let budget = try #require(model.facets.estimatedRequiredRAMBytes)
+        let regular = ModelListTable.hub([model]) { _ in true }
+        for field in ["MODEL", "QUANT", "BITS", "PARAMS", "SIZE", "UPDATED", "↓", "★"] {
+            #expect(regular.contains(field))
+        }
+        #expect(!regular.contains("FIT"))
+        #expect(regular.contains(id))
+        #expect(regular.contains("1.00 GB"))
+        #expect(regular.contains("8B"))
+        #expect(regular.contains("2026-03-01"))
+        #expect(!regular.contains("2024-01-02"))
+        #expect(regular.contains("2k"))
+        let fits = ModelListTable.hub([model], numbered: true, ramBudgetBytes: budget) { _ in false }
+        let exceeds = ModelListTable.hub([model], numbered: true, ramBudgetBytes: budget - 1) { _ in false }
+        #expect(fits.contains("FIT") && fits.contains(" yes "))
+        #expect(exceeds.contains(" no "))
+        #expect(fits.contains("1  " + id))
+    }
+
+    @Test("Unknown Hub fields stay unknown and the local picker adds model parameters")
+    func localAndUnknownRows() throws {
+        var unknown = HFModelInfo(id: "org/test", downloads: nil, likes: nil, tags: nil)
+        unknown.createdAt = "2025-01-01T00:00:00Z"
+        let hub = ModelListTable.hub([unknown], numbered: true, ramBudgetBytes: .max) { _ in false }
+        #expect(!hub.contains(" yes ") && !hub.contains(" no "))
+        #expect(hub.contains("2025-01-01"))
+        #expect(!hub.contains("0 B"))
+        let local = LocalCachedModel(
+            id: "org/Custom-7B-3.25bpw", sizeBytes: 1024, sizeHuman: "1 KB", modifiedAt: nil, path: "/tmp/example"
+        )
+        for numbered in [false, true] {
+            let table = ModelListTable.local([local], numbered: numbered)
+            #expect(table.contains("PARAMS") && table.contains("7B"))
+            #expect(table.contains("BITS") && table.contains("3.25"))
+            #expect(table.contains("MODIFIED") && table.contains("1.0 KB"))
+            #expect(table.contains("#") == numbered)
+        }
     }
 }

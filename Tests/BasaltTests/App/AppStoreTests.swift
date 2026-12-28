@@ -57,4 +57,41 @@ struct AppStoreTests {
         await replaced.settle()
         #expect(replaced.running.isEmpty && replaced.state.suffix(2) == [1, 2])
     }
+
+    @Test("Delayed callbacks cannot publish after replacement or cancellation", .timeLimit(.minutes(1)))
+    func staleCallbacks() async throws {
+        typealias Callback = @Sendable (Action) async -> Void
+        let (callbacks, sink) = AsyncStream<Callback>.makeStream()
+        defer { sink.finish() }
+        var pending = callbacks.makeAsyncIterator()
+        let store = Store<[Int], Action, Effect>([]) { values, action in
+            switch action {
+            case .begin(let n): return [.count(n)]
+            case .halt: return [.cancel]
+            case .tick(let n): values.append(n); return []
+            }
+        } handle: { effect in
+            switch effect {
+            case .cancel: return .cancel(id: "count")
+            case .count:
+                return .run(id: "count") { send in
+                    sink.yield(send)
+                    let (gate, release) = AsyncStream<Void>.makeStream()
+                    defer { release.finish() }
+                    for await _ in gate { break }
+                }
+            }
+        }
+        store.send(.begin(1))
+        let first = try #require(await pending.next())
+        store.send(.begin(2))
+        let second = try #require(await pending.next())
+        await second(.tick(22))
+        await first(.tick(11))
+        #expect(store.state == [22])
+        store.send(.halt)
+        await second(.tick(33))
+        #expect(store.state == [22])
+        #expect(store.running.isEmpty)
+    }
 }

@@ -29,6 +29,9 @@ extension TFQ6ParsedShard {
         if let sv = t.sv, sv.count != t.rows {
             throw .invalidMetadata(name: t.name, reason: "sv count \(sv.count) != \(t.rows)")
         }
+        try validateFinite(t.scales[...], name: t.name, field: "scales")
+        if let su = t.su { try validateFinite(su[...], name: t.name, field: "su") }
+        if let sv = t.sv { try validateFinite(sv[...], name: t.name, field: "sv") }
         try validateEncodeWords(t, nbr: nbr, nbc: nbc)
     }
 

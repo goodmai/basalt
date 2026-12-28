@@ -76,27 +76,13 @@ struct ListCommand: AsyncParsableCommand {
             return
         }
 
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd HH:mm"
-
-        let idWidth = max(48, min(72, models.map(\.id.count).max() ?? 48))
         print(bold("\nDownloaded models:\n"))
-        print("  \(padded("MODEL", idWidth))  \(padded("QUANT", 8))  \(padded("BITS", 5))  \(padded("SIZE", 10))  MODIFIED")
-        print("  " + String(repeating: "─", count: idWidth + 46))
-
-        var totalBytes: Int64 = 0
-        for model in models {
-            totalBytes += model.sizeBytes
-            let quant = model.quantization ?? "—"
-            let bits = model.bitWidth.map { ModelDescriptorFacets.trimDecimal($0) } ?? "—"
-            let modified = model.modifiedAt.map { formatter.string(from: $0) } ?? "—"
-            print("  \(padded(model.id, idWidth))  \(padded(quant, 8))  \(padded(bits, 5))  \(padded(formatBytes(model.sizeBytes), 10))  \(dim(modified))")
-        }
-
+        print(ModelListTable.local(models, numbered: false))
         print()
+        let totalBytes = models.reduce(Int128.zero) { $0 + Int128($1.sizeBytes) }
+        let total = Int64(exactly: totalBytes).map(formatBytes) ?? "\(totalBytes) B"
         let noun = models.count == 1 ? "model" : "models"
-        print("  \(models.count) \(noun), \(formatBytes(totalBytes)) total")
+        print("  \(models.count) \(noun), \(total) total")
         print(dim("  Cache: \(root.path)"))
     }
 }

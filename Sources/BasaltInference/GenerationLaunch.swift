@@ -146,12 +146,6 @@ struct LaunchOptions {
     var prefillHeadAlias = false
 }
 
-struct MTPRequest {
-    var drafter: any MTPDrafterModel
-    var blockSize: Int
-    var prefix: MTPPrefix?
-}
-
 extension MLXInferenceEngine {
     @TaskLocal static var prefillProgress: (@Sendable (_ processed: Int, _ total: Int) -> Void)?
 }
@@ -322,12 +316,15 @@ struct GenerationLauncher {
         let mainCache = try cache?.layers ?? freshSteeredLayers()
         let mtpTarget = DFlashAuxTargetModel.wrapIfNeeded(context.model, drafter: drafter)
         let handoffOpts = MTPHandoffOptions(blockSize: request.blockSize, promptTokens: input.text.tokens.dim(-1) - (staged ? reused : 0), parameters: params)
-        let (stream, task, prefill, onyx) = try handOffMTP(
-            input: LMInput(tokens: input.text.tokens[.ellipsis, start...]), target: mtpTarget,
-            drafter: drafter, mainCache: mainCache, drafterState: drafterState, options: handoffOpts)
+        let recorder = DFlashAuxTargetModel.extractAdapter(from: drafter).map { _ in ConfidenceMTPRecorder() }
+        let (stream, task, prefill, onyx) = try ConfidenceMTPPathCounters.$recorder.withValue(recorder ?? ConfidenceMTPPathCounters.recorder) {
+            try handOffMTP(
+                input: LMInput(tokens: input.text.tokens[.ellipsis, start...]), target: mtpTarget,
+                drafter: drafter, mainCache: mainCache, drafterState: drafterState, options: handoffOpts)
+        }
         return MLXInferenceEngine.GenerationLaunch(
             stream: stream, task: task, cache: kept?.cache, reusedTokens: TokenCount(staged ? reused : 0),
-            prefillSeconds: prefill, mtpPrefix: kept?.prefix, onyxReasoning: onyx)
+            prefillSeconds: prefill, mtpPrefix: kept?.prefix, onyxReasoning: onyx, dflashRecorder: recorder)
     }
 
     func cached(_ prompt: CachedPrompt, batch: BatchedDecoder?, lookup: LookupOptions, options: LaunchOptions? = nil, rows: KEqVRowLayout? = nil) throws -> MLXInferenceEngine.GenerationLaunch {

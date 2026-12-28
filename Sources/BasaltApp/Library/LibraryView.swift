@@ -3,7 +3,6 @@ import SwiftUI
 
 public struct LibraryView: View {
     let store: LibraryStore
-    @State private var repo = ""
     @State private var containerRef = ""
     @State private var deleting: String?
     @Environment(\.glassSurfacePolicy) private var policy
@@ -75,9 +74,24 @@ public struct LibraryView: View {
                 }
             }
         }
-        Section("On this Mac") {
-            ForEach(store.state.models) { model in
+        Section {
+            let models = store.state.visibleModels
+            if store.state.localFilter.validationError != nil {
+                Text("Check your filters to see matching models.").foregroundStyle(.secondary)
+            } else if store.state.localFilter.requestFailed {
+                Text("Couldn’t refresh local matches. Showing cached results.").foregroundStyle(.secondary)
+            }
+            if models.isEmpty && store.state.localFilter.query.hasAnyCriteria && !store.state.localFilter.isSearching {
+                Text("No local models match these filters.").foregroundStyle(.secondary)
+            }
+            ForEach(models) { model in
                 ModelRow(model: model, fit: store.state.fits[model.id], store: store) { deleting = model.id }
+            }
+        } header: {
+            HStack {
+                Text("On this Mac")
+                Spacer()
+                LibraryFilterButton(store: store, scope: .local)
             }
         }
     }
@@ -115,12 +129,14 @@ public struct LibraryView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "arrow.down.circle")
                         .foregroundStyle(.secondary)
-                    TextField("Search Hugging Face or paste org/repo (e.g. mlx-community/Qwen3-4B-4bit)", text: $repo)
+                    TextField("Search Hugging Face or paste org/repo", text: Binding(
+                        get: { store.state.searchQuery },
+                        set: { store.send(.searchQueryChanged($0)) }
+                    ))
                         .textFieldStyle(.plain)
-                        .onChange(of: repo) { _, newValue in
-                            store.send(.searchQueryChanged(newValue))
-                        }
                         .onSubmit(download)
+                        .help("Search Hugging Face or paste org/repo (e.g. mlx-community/Qwen3-4B-4bit)")
+                    LibraryFilterButton(store: store, scope: .hub)
                     Button("Download", action: download)
                         .controlSize(.small)
                         .adaptiveGlassButton(prominent: true)
@@ -130,9 +146,14 @@ public struct LibraryView: View {
                 .padding(.vertical, 8)
                 .adaptiveGlass(.chromeRegular, in: .capsule)
 
-                if !store.state.hubSuggestions.isEmpty {
+                if store.state.hubFilter.validationError != nil {
+                    Text("Check your filters to see matching models.").foregroundStyle(.secondary)
+                } else if store.state.hubFilter.requestFailed {
+                    Text("Couldn’t search the Hub.").foregroundStyle(.secondary)
+                } else if store.state.hubFilter.hasNoMatches {
+                    Text("No Hub models match these filters.").foregroundStyle(.secondary)
+                } else if !store.state.hubSuggestions.isEmpty {
                     HubSuggestionList(suggestions: store.state.hubSuggestions) { chosen in
-                        repo = ""
                         store.send(.download(chosen))
                     }
                 }
@@ -150,9 +171,11 @@ public struct LibraryView: View {
         }
     }
 
+    private var repo: String { store.state.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) }
+
     func download() {
-        store.send(.download(repo.trimmingCharacters(in: .whitespaces)))
-        repo = ""
+        guard LibraryReducer.isRepoID(repo) else { return }
+        store.send(.download(repo))
     }
 }
 

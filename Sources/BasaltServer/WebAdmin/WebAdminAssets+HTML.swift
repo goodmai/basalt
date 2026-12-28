@@ -52,6 +52,7 @@ public enum WebAdminAssets {
     \#(auditCatalogHTML)
     \#(studioHTML)
     \#(composeBlocksHTML)
+    \#(modelFilterHTML)
     <section id="gridstack-board" class="grid-board" tabindex="-1" aria-label="Modular Dashboard Grid">
     <article class="grid-card span-2" data-widget-id="hero-stats" draggable="true">
       <div class="card-head">

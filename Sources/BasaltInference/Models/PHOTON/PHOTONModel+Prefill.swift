@@ -91,7 +91,7 @@ extension PHOTONModel {
                 dtype: dtype
             )
             if lvl == 0 {
-                return projectLogits(stepOut)
+                return projectLogits(applyingSparseCopy(stepOut, embeddings: targets, cache: nil))
             }
             let childStart = broadcast(levels[lvl - 1].startLatent.asType(dtype), to: [batchSize, 1, hidden])
             condLatents = concatenated([childStart, stepOut], axis: 1)
@@ -100,6 +100,10 @@ extension PHOTONModel {
     }
 
     private func encodeMacroSpan(_ tokens: MLXArray, levelCaches: [PHOTONLevelCache]) {
+        if let sparseCopyBypass {
+            let embeddings = scaledEmbeddings(decoderEmbedTokens(tokens))
+            levelCaches[0].sparseCopyHistory = sparseCopyBypass.appending(embeddings, to: levelCaches[0].sparseCopyHistory)
+        }
         var current = scaledEmbeddings(encoderEmbedTokens(tokens))
         for lvl in 0 ..< configuration.levels {
             let needBOS = levelCaches[lvl].encoderKVPositions == 0

@@ -266,3 +266,76 @@ extension StaticW4A8LinearTests {
         }
     }
 }
+
+extension StaticW4A8LinearTests {
+    @Test("An absent static activation manifest differs from a malformed payload")
+    func malformedActivationMetadata() throws {
+        let root = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(component: "config.json")
+        #expect(try StaticW4A8NativeLoader.manifest(in: root) == nil)
+        for value in ["true", "1", "null", "\"bad\"", "[]", "{}"] {
+            try Data("{\"qat_static_activations\":\(value)}".utf8).write(to: url)
+            do {
+                _ = try StaticW4A8NativeLoader.manifest(in: root)
+                Issue.record("Accepted invalid activation metadata \(value)")
+            } catch {
+                guard case .modelConfigurationInvalid(let path, let reason) = error else { throw error }
+                #expect(path == url.path)
+                #expect(reason.contains("qat_static_activations"))
+            }
+        }
+        try Data(#"{"basalt_injected_biases":1}"#.utf8).write(to: url)
+        #expect(try StaticW4A8NativeLoader.manifest(in: root) == nil)
+        #expect(!InjectedBiasLoader.hasInjectedBiases(in: root))
+    }
+
+    @Test("Native checkpoint probes share a bounded configuration snapshot")
+    func nativeConfigSnapshot() throws {
+        let root = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(component: "config.json")
+        let nested = Data(#"{"text_config":{"model_type":"inner"}}"#.utf8)
+        try nested.write(to: url)
+        let first = try #require(try NativeCheckpointConfiguration(in: root))
+        try Data(#"{"model_type":"outer","text_config":{"model_type":"inner"}}"#.utf8).write(to: url)
+        let second = try #require(try NativeCheckpointConfiguration(in: root))
+        #expect(first.modelType == "inner")
+        #expect(first.data == nested)
+        #expect(second.modelType == "outer")
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        try handle.truncate(atOffset: 16_777_217)
+        #expect(throws: BasaltError.self) { try NativeCheckpointConfiguration(in: root) }
+    }
+
+    @Test("Config probes accept Hub blobs and reject unrelated configuration files")
+    func nativeConfigLinks() throws {
+        let root = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repo = root.appending(component: "models--fixture--w4a8")
+        let snap = repo.appending(path: "snapshots/abc")
+        let blobs = repo.appending(component: "blobs")
+        try FileManager.default.createDirectory(at: snap, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: blobs, withIntermediateDirectories: true)
+        let blob = blobs.appending(component: "config")
+        let payload = try JSONEncoder().encode(StaticW4A8NativeLoader.Manifest())
+        let manifest = try JSONSerialization.jsonObject(with: payload)
+        let data = try JSONSerialization.data(withJSONObject: [
+            StaticW4A8NativeLoader.configKey: manifest, InjectedBiasLoader.configKey: true,
+        ])
+        try data.write(to: blob)
+        try FileManager.default.createSymbolicLink(
+            atPath: snap.appending(component: "config.json").path, withDestinationPath: "../../blobs/config"
+        )
+        #expect(try StaticW4A8NativeLoader.manifest(in: snap) == StaticW4A8NativeLoader.Manifest())
+        #expect(InjectedBiasLoader.hasInjectedBiases(in: snap))
+        let unrelated = root.appending(component: "unrelated")
+        try FileManager.default.createDirectory(at: unrelated, withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(at: unrelated.appending(component: "config.json"), withDestinationURL: blob)
+        #expect(throws: BasaltError.self) { try StaticW4A8NativeLoader.manifest(in: unrelated) }
+        #expect(!InjectedBiasLoader.hasInjectedBiases(in: unrelated))
+    }
+}

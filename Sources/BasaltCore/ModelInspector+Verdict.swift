@@ -59,9 +59,13 @@ extension ModelInspector {
         }
     }
 
+    package static func isResidentWeightExtension(_ suffix: String) -> Bool {
+        ["safetensors", "tffp6", "aimodel", "mlirb"].contains(suffix.lowercased())
+    }
+
     static func isWeightShard(_ url: URL) -> Bool {
         let ext = url.pathExtension.lowercased()
-        return ext == "safetensors" || ext == "npz"
+        return ext == "safetensors" || ext == "tffp6" || ext == "npz"
             || (ext == "bin" && url.lastPathComponent.hasPrefix("pytorch_model"))
     }
 

@@ -357,7 +357,9 @@ public final class Qwen4ExpTextModel: Module {
     }
 
     public override func updateModule(key: String, _ value: Any) throws {
-        invalidateCompiledTraces()
+        if key != "embed_tokens" || !ClusteredOutputHead.swapsOwnDraft(embedTokens, with: value) {
+            invalidateCompiledTraces()
+        }
         try super.updateModule(key: key, value)
     }
 
@@ -440,7 +442,9 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Lo
     }
 
     public override func updateModule(key: String, _ value: Any) throws {
-        invalidateCompiledTraces()
+        if key != "lm_head" || !ClusteredOutputHead.swapsOwnDraft(lmHead, with: value) {
+            invalidateCompiledTraces()
+        }
         try super.updateModule(key: key, value)
     }
 

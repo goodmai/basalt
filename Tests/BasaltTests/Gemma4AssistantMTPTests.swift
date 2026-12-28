@@ -155,7 +155,9 @@ struct Gemma4AssistantMTPTests {
             guard mtpModel != nil else { return (engine, false) }
             let drafts = await engine.loadMTPDrafter(
                 for: container, directory: directory, modelPath: "tiny-\(family)", capabilities: ModelCapabilities.of(modelType: modelType),
-                assistants: Gemma4AssistantDrafter.candidates(named: mtpModel, targetPath: "tiny-\(family)"))
+                plan: MTPAssistantPlan(
+                    assistants: Gemma4AssistantDrafter.candidates(named: mtpModel, targetPath: "tiny-\(family)"),
+                    reserveBytes: .zero, skipDrafterLoad: false))
             return (engine, drafts)
         }
         let plain = try await engine(mtpModel: nil, modelType: modelType).engine.generate(request: greedy(Conversation.firstTurn, key: nil, maxTokens: 24))

@@ -87,6 +87,14 @@ expect(result.status == 1 && zip(1..., kinds).allSatisfy { result.output.contain
     && result.output.contains("\n\n\(dirty.count) problem(s)."),
     "every hatch kind is reported with its line", result.output)
 
+let separateFiles = Dictionary(uniqueKeysWithValues: dirty.enumerated().map { index, text in
+    ("Sources/Single\(index).swift", text)
+})
+result = check(separateFiles)
+expect(result.status == 1 && kinds.enumerated().allSatisfy { index, kind in
+    result.output.contains("Sources/Single\(index).swift:1: \(kind)")
+}, "each hatch is detected even when it is the only one in a file", result.output)
+
 result = check(["Sources/E.swift": "let t = Task\n    .detached { }\n"], allow: allowEngine)
 expect(result.status == 0, "an allowed site passes, even split across lines", result.output)
 

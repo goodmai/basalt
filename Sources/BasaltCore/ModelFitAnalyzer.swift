@@ -115,7 +115,8 @@ extension ModelFitAnalyzer {
               let modelType = config["model_type"] as? String, !modelType.isEmpty,
               config["qtip"] == nil,
               config["flatquant_quantization"] == nil,
-              config["lirquant_quantization"] == nil else {
+              config["lirquant_quantization"] == nil,
+              tfq6ShardURLs(in: directory).isEmpty else {
             return nil
         }
         let shards = safetensorsShards(in: directory)
@@ -176,6 +177,10 @@ extension ModelFitAnalyzer {
             return classifyEdge0(edge0, directory: directory, workingSetBudget: workingSetBudget, kvBytes: kvBytes, streaming: streaming, host: host)
         }
         let shards = safetensorsShards(in: directory)
+        let packed = tfq6ShardURLs(in: directory)
+        if !packed.isEmpty {
+            return (tfq6Fit(shards + packed, under: directory, budget: workingSetBudget, kv: kvBytes), nil)
+        }
         let rawWeights = ByteCount(shards.reduce(Int64(0)) { $0 + resolvedFileSize(of: $1) })
         let weights = max(.zero, rawWeights - ssdResidentBytes(in: directory, perLayerTableOnDisk: perLayerTableOnDisk))
         guard rawWeights > .zero else { return (.tooTight, nil) }
@@ -218,7 +223,7 @@ extension ModelFitAnalyzer {
         directory: URL, workingSetBudget: ByteCount, kvBytes: ByteCount = .zero, explicit: ExpertStreaming? = nil,
         disabled: Bool = false, environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> ExpertStreaming? {
-        if let explicit { return disabled ? nil : explicit }
+        if let explicit { return disabled || !tfq6ShardURLs(in: directory).isEmpty ? nil : explicit }
         guard !disabled, !ExpertStreaming.isDisabledByEnvironment(environment) else { return nil }
         return classifyDirectory(directory, workingSetBudget: workingSetBudget, kvBytes: kvBytes).fitLevel == .moeTieredStreaming
             ? ExpertStreaming() : nil
@@ -226,6 +231,24 @@ extension ModelFitAnalyzer {
 
     private static func resolvedFileSize(of url: URL) -> Int64 {
         (try? FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)[.size] as? Int64) ?? 0
+    }
+
+    package static func tfq6ShardURLs(in directory: URL) -> [URL] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        return names.filter { $0.hasSuffix(".tffp6") }.sorted().map { directory.appending(component: $0) }
+    }
+
+    private static func tfq6Fit(_ shards: [URL], under directory: URL, budget: ByteCount, kv: ByteCount) -> FitLevel {
+        guard kv >= .zero else { return .tooTight }
+        var required = Int128(kv.rawValue)
+        for shard in shards {
+            guard HubPathContainment.isContainedOrHubBlob(shard, under: directory) else { return .tooTight }
+            let size = resolvedFileSize(of: shard)
+            guard size > 0, isRegularFile(at: shard) else { return .tooTight }
+            required += Int128(size)
+        }
+        guard required <= Int128(budget.rawValue) else { return .tooTight }
+        return MemoryEvaluator.fitLevel(required: ByteCount(Int64(required)), budget: budget)
     }
 
     static func isBareStackedExpertKey(_ key: String) -> Bool {

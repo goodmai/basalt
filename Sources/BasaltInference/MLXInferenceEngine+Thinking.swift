@@ -127,11 +127,23 @@ extension MLXInferenceEngine {
         case is NemotronProfile: nemotronReasoning
         case is MistralProfile:  mistralReasoning
         case is InklingProfile:  inklingReasoning
+        case is MuseGlimmerProfile: ReasoningConfig.museGlimmer
         case is BailingHybridProfile: QwenReasoningProtocol.qwen3
         case is RaonProfile:          QwenReasoningProtocol.qwen3
         case is AliceAIProfile:  aliceAIReasoning
         default:                 nil
         }
+    }
+
+    static func resolvedReasoningProtocol(_ declared: ReasoningConfig?, profile: any ModelProfile) -> ReasoningConfig? {
+        guard var declared else { return reasoningProtocol(for: profile) }
+        let glimmer = ReasoningConfig.museGlimmer
+        guard profile is MuseGlimmerProfile, declared.endDelimiter == glimmer.endDelimiter,
+              " " + declared.startDelimiter == glimmer.startDelimiter else { return declared }
+        declared.startDelimiter = glimmer.startDelimiter
+        declared.isSpecialToken = false
+        declared.budgetTransition = declared.budgetTransition ?? glimmer.budgetTransition
+        return declared
     }
 
     static func budgetTransition(for reasoning: ReasoningConfig, profile: any ModelProfile) -> ReasoningBudgetTransition? {
@@ -157,7 +169,7 @@ extension MLXInferenceEngine {
         reasoning: ReasoningConfig?, tokenizer: any MLXLMCommon.Tokenizer, profile: any ModelProfile
     ) throws(BasaltError) -> GenerationComponents {
         guard let budget = request.effectiveThinkingBudget else { return components }
-        guard let reasoning = reasoning ?? reasoningProtocol(for: profile) else {
+        guard let reasoning = resolvedReasoningProtocol(reasoning, profile: profile) else {
             BasaltLogger(module: "MLXInferenceEngine").info("thinking_budget ignored: \(type(of: profile)) has no reasoning protocol")
             return components
         }

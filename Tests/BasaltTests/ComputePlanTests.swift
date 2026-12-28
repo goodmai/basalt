@@ -42,6 +42,47 @@ struct ComputePlanTests {
         #expect(verdict.refusal?.contains("openjev-0.6b 2.4 GB") == true)
     }
 
+    @Test(arguments: [PipelineMemory.resident, .sequential, .auto])
+    func invalidMemoryCannotCancelAnExistingReservation(_ mode: PipelineMemory) {
+        var invalid = Self.chat
+        invalid.residentBytes = .min
+        let undercount = ComputePlan.admit([Self.embed, invalid], budgetBytes: 1, memory: mode)
+        #expect(undercount.refusal != nil)
+        #expect(ComputePlan.admit([Self.embed], budgetBytes: -1, memory: mode).refusal != nil)
+        #expect(ComputePlan.admit([Self.embed], budgetBytes: 0, memory: mode).refusal == nil)
+    }
+
+    @Test
+    func residentAndSequentialSumsAreCheckedBeforeNarrowing() {
+        var huge = Self.chat
+        huge.residentBytes = .max
+        #expect(ComputePlan.admit([huge], budgetBytes: .max).refusal == nil)
+        #expect(ComputePlan.admit([huge, Self.embed], budgetBytes: .max).refusal != nil)
+        #expect(ComputePlan.admit([huge, huge], budgetBytes: 0).refusal != nil)
+        huge.keep = .sequential
+        #expect(ComputePlan.admit([huge], budgetBytes: .max).refusal != nil)
+        #expect(ComputePlan.admit([huge, Self.embed], budgetBytes: .max).refusal != nil)
+        huge.residentBytes -= ComputePlan.swapReserveBytes
+        #expect(ComputePlan.admit([huge], budgetBytes: .max).refusal == nil)
+        #expect(ComputePlan.admit([huge, huge], budgetBytes: .max).refusal != nil)
+    }
+
+    @Test
+    func autoAccountsForReserveAndDoesNotOverflowWhileChoosingStages() {
+        var stage = Self.embed
+        stage.role = Workload.perceiveRole
+        stage.keep = .sequential
+        let pinned = ComputePlan.admit([Self.chat, stage], budgetBytes: 16_000_000_000, memory: .auto)
+        #expect(pinned.refusal == nil)
+        #expect(pinned.keep(ofKind: .decode) == .sequential)
+        #expect(pinned.residentBytes == Self.chat.residentBytes)
+        #expect(pinned.swapBytesPerRequest == Self.chat.residentBytes + stage.residentBytes)
+        stage.keep = .resident
+        stage.residentBytes = .max
+        let tooLarge = ComputePlan.admit([Self.chat, stage], budgetBytes: .max, memory: .auto)
+        #expect(tooLarge.refusal != nil)
+    }
+
     @Test("On battery, or on a small adapter that is not charging a low battery, sidecars stop running beside decode")
     func powerDegraded() {
         #expect(PowerState(onAC: false, charging: false, batteryPercent: 80, adapterWatts: nil).degraded)
@@ -60,7 +101,7 @@ struct ComputePlanTests {
         #expect(state == PowerState(onAC: true, charging: true, batteryPercent: 41, adapterWatts: 68))
     }
 
-    @Test("Weight bytes follow Hugging Face cache symlinks and count only safetensors, aimodel and Core AI mlirb weight files")
+    @Test("Weight bytes follow Hub links and count TFQ6 dense and expert shards alongside residual weights")
     func weightBytes() throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "plan-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -71,6 +112,11 @@ struct ComputePlanTests {
         try Data(count: 50).write(to: snapshot.appending(path: "config.json"))
         try FileManager.default.createSymbolicLink(at: snapshot.appending(path: "model.safetensors"), withDestinationURL: blobs.appending(path: "a"))
         #expect(ServeCommand.weightBytes(snapshot.path) == 1000)
+        try Data(count: 650).write(to: blobs.appending(path: "b"))
+        try FileManager.default.createSymbolicLink(at: snapshot.appending(path: "moe_L01.tffp6"), withDestinationURL: blobs.appending(path: "b"))
+        try Data(count: 350).write(to: snapshot.appending(path: "tfq6-00001.tffp6"))
+        try Data(count: 77).write(to: snapshot.appending(path: "tfq6-00002.tffp6.tmp"))
+        #expect(ServeCommand.weightBytes(snapshot.path) == 2000)
         let asset = snapshot.appending(path: "decision.aimodel")
         try FileManager.default.createDirectory(at: asset, withIntermediateDirectories: true)
         try Data(count: 300).write(to: asset.appending(path: "main.mlirb"))

@@ -64,7 +64,7 @@ jobs:
         uses: ./.github/actions/mlx-metallib
 
       - name: Run TS-epic tests (with 1x failed-test rerun)
-        run: swift scripts/ci_run_tests_with_rerun.swift "$RUNNER_TEMP/ts-attachments" "$RUNNER_TEMP/ts-xunit.xml" --filter "$TS_SUITE_FILTER"
+        run: swift scripts/ci_run_tests_with_rerun.swift "$RUNNER_TEMP/ts-attachments" "$RUNNER_TEMP/ts-xunit.xml" --skip-build --filter "$TS_SUITE_FILTER"
 
       - name: Upload test attachments
         if: failure()

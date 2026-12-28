@@ -345,6 +345,10 @@ extension LAMQMetal4DenseAndMoEKernels {
         if plan.useMPP && req.mppOptions.useCooperativeTensor {
             return dispatchDenseStageCoopMPP(req, tokens: tokens, splits: plan.splits)
         }
+        if req.mppOptions.splitResidual {
+            record { $0.splitResidualPasses &+= 1 }
+            return splitDenseStage(req, tokens: tokens) { dispatchDenseStage($0, plan: plan, tokens: tokens) }
+        }
         let inputs = buildDenseInputs(req, tokens: tokens)
         if plan.useDot {
             let nt = plan.sg * 32
@@ -376,9 +380,26 @@ extension LAMQMetal4DenseAndMoEKernels {
         return plan.splits == 1 ? out : out.sum(axis: 0)
     }
 
+    private static func splitDenseStage(
+        _ req: LAMQDenseStageRequest, tokens: Int, run: (LAMQDenseStageRequest) -> MLXArray
+    ) -> MLXArray {
+        let planes = prepareSplitResidual(req.x).reshaped(-1, 2, tokens, req.inFeatures)
+        let options = LAMQMPPOptions(useCooperativeTensor: false, twoLevelSum: req.mppOptions.twoLevelSum)
+        func project(_ index: Int) -> MLXArray {
+            run(LAMQDenseStageRequest(
+                x: planes[0..., index], weights: req.weights, slices: req.slices,
+                inFeatures: req.inFeatures, totalOut: req.totalOut, backend: req.backend
+            ).withMPPOptions(options))
+        }
+        return project(0) + project(1)
+    }
+
     public static func referenceDenseStage(_ request: LAMQDenseStageRequest, tokens: Int? = nil) -> MLXArray {
         let tok = tokens ?? (request.x.ndim == 3 ? request.x.dim(1) : (request.inFeatures > 0 ? request.x.size / request.inFeatures : 0))
         guard tok > 0, request.totalOut > 0 else { return MLXArray.zeros([max(0, tok), max(0, request.totalOut)], dtype: .float32) }
+        if request.mppOptions.splitResidual {
+            return splitDenseStage(request, tokens: tok) { referenceDenseStage($0, tokens: tok) }
+        }
         let xAll = (request.x.dtype == .float16 ? request.x : request.x.asType(.float16)).reshaped(-1, tok, request.inFeatures)
         var acc = [Float](repeating: 0, count: tok * request.totalOut)
         for slice in request.slices {

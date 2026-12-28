@@ -79,6 +79,7 @@ extension PHOTONLevelCache {
               snapshot.chunkFactor == chunkFactor,
               snapshot.maxDecoderSpan == maxDecoderSpan,
               snapshot.slots.count == slots.count,
+              validCopyHistory(snapshot.slots, at: snapshot.offset),
               PHOTONEngramStepCache.isValidOffset(snapshot.offset)
         else {
             return (false, nil)
@@ -230,6 +231,7 @@ extension PHOTONLevelCache {
                 self[projSlot] = nil
             }
         }
+        if sparseCopyWidth != nil { trimSlotBuffer(at: ExtraSlot.count, to: target) }
         offset = target
         return true
     }

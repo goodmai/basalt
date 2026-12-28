@@ -11,6 +11,7 @@ package struct ConfidenceMTPPathStats: Sendable, Equatable {
     package var confidenceTrimRounds: Int = 0
     package var trimmedDraftTokens: Int = 0
     package var handoffEvents: [String] = []
+    package var verification = DFlashVerificationHistogram()
 }
 
 package final class ConfidenceMTPRecorder: Sendable {
@@ -33,6 +34,10 @@ package final class ConfidenceMTPRecorder: Sendable {
         }
     }
 
+    func recordVerification(requested: Int, verified: Int, accepted: Int) {
+        box.withLock { $0.verification.record(requested: requested, verified: verified, accepted: accepted) }
+    }
+
     func recordConfidenceTrim(trimmed: Int) {
         box.withLock {
             if trimmed > 0 { $0.confidenceTrimRounds += 1 }
@@ -47,6 +52,12 @@ package final class ConfidenceMTPRecorder: Sendable {
 
 package enum ConfidenceMTPPathCounters {
     @TaskLocal package static var recorder: ConfidenceMTPRecorder?
+}
+
+struct MTPRequest {
+    var drafter: any MTPDrafterModel
+    var blockSize: Int
+    var prefix: MTPPrefix?
 }
 
 struct MTPHandoffOptions {

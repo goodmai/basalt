@@ -149,3 +149,74 @@ private final class RouterCaptureProbe: ForwardProbe {
     }
     func expertMask(layer: Int) -> MLXArray? { nil }
 }
+
+extension TFQ6FusedMoEParityTests {
+    private static func lingModel() throws -> BailingHybridModel {
+        let options = #""num_hidden_layers":3,"first_k_dense_replace":2,"hidden_size":384,"moe_intermediate_size":128,"num_experts_per_tok":8,"topk_group":4,"#
+        let model = try #require(try TinyModel.make(.bailingHybrid, adding: options) as? BailingHybridModel)
+        model.train(false)
+        return model
+    }
+
+    private static func saveLingExperts(_ source: URL) throws {
+        let model = try lingModel()
+        let weights = model.parameters().flattened().filter { $0.0.hasPrefix("model.layers.2.mlp.experts.") }
+        try #require(weights.count == 3)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        try Data(#"{"model_type":"bailing_hybrid"}"#.utf8).write(to: source.appending(component: "config.json"))
+        try save(arrays: Dictionary(uniqueKeysWithValues: weights), url: source.appending(component: "model.safetensors"))
+    }
+
+    @Test("Ling TFQ6 native expert shards match canonical dense reload at probe, sort and cached decode lengths (#1779)", .serialized, arguments: [3, 4, 6])
+    func lingNativeExperts(rateX2: Int) async throws {
+        guard Device.defaultDevice() == .gpu else { return }
+        let root = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let src = root.appending(component: "source")
+        let tfq = root.appending(component: "packed")
+        let dense = root.appending(component: "dense")
+        try Self.saveLingExperts(src)
+        let request = ModelConversionRequest(source: src.path, outputId: "local/ling", target: .tfq(rateX2: rateX2), recipe: "rtn")
+        _ = try await UniversalModelConverter.convertToDirectory(request: request, sourceURL: src, outputURL: tfq) { _ in }
+        let native = try Self.lingModel()
+        let paths = try TFQ6NativeLoader.applyShards(TFQ6NativeLoader.shardURLs(in: tfq), to: native, directory: tfq)
+        try #require(paths.count == 3)
+        let block = try #require(native.model.layers[2].mlp as? BailingHybridSparseMoE)
+        try #require(block.experts.downProj is TFQ6SwitchLinear)
+        _ = try UniversalSourceReader.exportTFQ6Shards(from: tfq, to: dense, dtype: .float32, onStep: nil)
+        let reference = try Self.lingModel()
+        let unpacked = try loadArrays(url: dense.appending(component: "model.safetensors"))
+        try #require(Set(unpacked.keys) == Set(paths.map { $0 + ".weight" }))
+        try reference.update(parameters: ModuleParameters.unflattened(unpacked), verify: [.shapeMismatch])
+        native.train(false)
+        try native.prepare()
+        try reference.prepare()
+        try Self.compareLing(native, reference: reference)
+    }
+
+    private static func compareLing(_ native: BailingHybridModel, reference: BailingHybridModel) throws {
+        let cached = try native.newCache(parameters: nil)
+        let oracle = try reference.newCache(parameters: nil)
+        for length in [4, 8, 1] {
+            let input = MLXArray((1 ... length).map(Int32.init))[.newAxis]
+            let a = RouterCaptureProbe()
+            let b = RouterCaptureProbe()
+            let x = native.forwardWithProbe(input, cache: nil, probe: a)
+            let y = reference.forwardWithProbe(input, cache: nil, probe: b)
+            try #require(a.topKByLayer[2]?.count == 8 * length)
+            #expect(a.topKByLayer == b.topKByLayer)
+            try assertLingParity(x, y)
+            try assertLingParity(native(input, cache: cached), reference(input, cache: oracle))
+        }
+    }
+
+    private static func assertLingParity(_ output: MLXArray, _ reference: MLXArray) throws {
+        eval(output, reference)
+        try #require(output.shape == reference.shape)
+        #expect(argMax(output, axis: -1).asArray(Int32.self) == argMax(reference, axis: -1).asArray(Int32.self))
+        let ref = reference.asType(.float32)
+        let diff = output.asType(.float32) - ref
+        let relative = sqrt(sum(diff * diff).item(Float.self)) / max(1e-6, sqrt(sum(ref * ref).item(Float.self)))
+        #expect(relative.isFinite && relative < 2e-2)
+    }
+}

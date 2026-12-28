@@ -43,7 +43,7 @@ struct SearchSubcommand: AsyncParsableCommand {
             let config = try HubMirrorConfig.resolved(hfOverride: mirror)
             let hub = HuggingFaceHub(endpoint: config.effectiveHFEndpoint)
             let models = try await hub.searchCatalog(filter: filterQuery, ramBudgetBytes: ramBudget)
-            if json { try printJSON(models) } else { printModelTable(models) }
+            if json { try printJSON(models) } else { print(ModelListTable.hub(models)) }
         case .modelScope:
             let config = try HubMirrorConfig.resolved(msOverride: mirror)
             let client = ModelScopeHubClient(config: config, token: BasaltEnvironment.live.msToken)
@@ -114,7 +114,7 @@ struct PullSubcommand: AsyncParsableCommand {
             msOverride: registry == .modelScope ? mirror : nil
         )
         let resolvedRepo: String
-        if let explicit = repo {
+        if let explicit = filter.explicitID(repo) {
             resolvedRepo = explicit
         } else {
             guard let picked = try await pickRepository(registry: registry, config: config) else {
@@ -145,7 +145,8 @@ struct PullSubcommand: AsyncParsableCommand {
 
     private func pickRepository(registry: ModelRegistrySource, config: HubMirrorConfig) async throws -> String? {
         let query = try filter.toQuery(limit: 20)
-        let ramBudget = await ModelFilterPicker.currentRAMBudgetBytes(whenNeeded: query.fitsRAM)
+        let showFit = registry == .huggingFace && !filter.first
+        let ramBudget = await ModelFilterPicker.currentRAMBudgetBytes(whenNeeded: query.fitsRAM || showFit)
         switch registry {
         case .huggingFace:
             let hub = HuggingFaceHub(endpoint: config.effectiveHFEndpoint)
@@ -157,7 +158,7 @@ struct PullSubcommand: AsyncParsableCommand {
             case .selected(let id):
                 return id
             case .needsInteractive:
-                printModelTable(models, numbered: true)
+                print(ModelListTable.hub(models, numbered: true, ramBudgetBytes: ramBudget))
                 print()
                 guard let idx = ModelFilterPicker.promptNumberedChoice(count: models.count) else { return nil }
                 return models[idx].id
