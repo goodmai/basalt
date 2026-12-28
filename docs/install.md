@@ -102,6 +102,12 @@ BIN="$(swift build -c release --show-bin-path)/Basalt"
 "$BIN" serve --model mlx-community/gemma-4-e4b-it-4bit --mcp
 ```
 
+### Experimental MLX Release build (Apple Silicon)
+
+After the source build and Metal step above, run `./scripts/build_mlx_release.sh` from the repository root. Its last line gives the path to the optimized CLI. Run that binary directly. If the matching Metal library is elsewhere, pass its path as the only argument.
+
+This opt-in build defines `NDEBUG` for MLX's Metal C++ target to reduce per-operation validation overhead. It disables MLX assertions, buffer lifetime checks and output-data checks. Use the standard build when debugging incorrect output or memory errors. The script uses `.build/mlx-release` and leaves ordinary Debug and Release builds unchanged. Performance depends on the model and hardware.
+
 ### One-command launcher: `./basalt-claude`
 
 The repo includes a self-contained Swift launcher that builds the server (if needed), waits for readiness, and opens Claude Code — all with local env vars scoped to that session:
