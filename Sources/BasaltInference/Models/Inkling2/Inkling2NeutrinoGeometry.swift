@@ -59,14 +59,12 @@ public struct Inkling2NeutrinoGeometry: Sendable, Codable, Equatable {
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        try self.init(
-            numLayers: c.decode(Int.self, forKey: .numLayers),
-            hiddenSize: c.decode(Int.self, forKey: .hiddenSize),
-            loopCoreStart: c.decode(Int.self, forKey: .loopCoreStart),
-            loopCoreEnd: c.decode(Int.self, forKey: .loopCoreEnd),
-            loopPasses: c.decode(Int.self, forKey: .loopPasses),
-            numExperts: c.decode(Int.self, forKey: .numExperts)
-        )
+        numLayers = try c.decode(Int.self, forKey: .numLayers)
+        hiddenSize = try c.decode(Int.self, forKey: .hiddenSize)
+        loopCoreStart = try c.decode(Int.self, forKey: .loopCoreStart)
+        loopCoreEnd = try c.decode(Int.self, forKey: .loopCoreEnd)
+        loopPasses = try c.decode(Int.self, forKey: .loopPasses)
+        numExperts = try c.decode(Int.self, forKey: .numExperts)
         do {
             _ = try validated()
         } catch {
