@@ -40,7 +40,7 @@ extension MACaQVQHessianRefiner {
         return try selectBetterRows(baseline: baseline, candidate: candidate, target: wF32, hessian: hessian)
     }
 
-    private struct LDLQFactors {
+    fileprivate struct LDLQFactors {
         let uF32: MLXArray
         let vecInv: [MLXArray]
         let vecEffDiag: [MLXArray]
@@ -107,8 +107,10 @@ extension MACaQVQHessianRefiner {
         }
         return (MLXArray(inv.map(Float.init), [w, w]), MLXArray(effDiag, [w]))
     }
+}
 
-    private static func quantizeLDLQRowChunk(
+private extension MACaQVQHessianRefiner {
+    static func quantizeLDLQRowChunk(
         wChunk: MLXArray, factor: LDLQFactors, codebook: MLXArray, groupSize: Int, blockW: Int, layout: MACaQVQLayout
     ) -> (rawCodes: MLXArray, scales: MLXArray) {
         let (rows, cols, d, cbF) = (wChunk.dim(0), wChunk.dim(1), layout.vectorDim, codebook.asType(.float32))

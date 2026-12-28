@@ -179,7 +179,9 @@ struct W40MACaQVQHessianRefinerTests {
             #expect(layout.expectedCodebookEntries.contains(entries), "\(layout.rawValue) unexpected entries \(entries)")
         }
     }
+}
 
+extension W40MACaQVQHessianRefinerTests {
     @Test("MACaQTargetMode.vectorCodebookV2 parses and wires through MACaQRefiner dense TinyModel(.qwen3) and MoE TinyModel(.qwen3Moe) populating v2 MACaQLayerSpec fields (#1800)")
     func macaqTargetModeAndRefinerV2Wiring() throws {
         #expect(try MACaQTargetMode.parse("vq") == .vectorCodebook(codebookSize: 65_536, groupSize: 64))
