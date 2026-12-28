@@ -61,12 +61,13 @@ extension UniversalModelConverter {
             companions: ShardCompanions(shards: shardList.map { sourceURL.appending(component: $0) }),
             residualWriter: ShardWriter(directory: outputURL, maxBytes: 5 << 30, metadata: ["format": "mlx"])
         )
+        try state.companions.validateNoDuplicateKeys(path: sourceURL.path)
         for (sIdx, name) in shardList.enumerated() {
             try Task.checkCancellation()
-            onProgress(.init(
+            onProgress(ModelConversionProgress(
                 phase: "quantizing",
                 completed: sIdx + 1,
-                total: max(1, shardList.count),
+                total: shardList.count,
                 message: String(format: "TFQ6 (%.1f bpw) encoding shard %d/%d", Double(rateX2) * 0.5, sIdx + 1, shardList.count)
             ))
             let shardURL = sourceURL.appending(component: name)
@@ -77,7 +78,7 @@ extension UniversalModelConverter {
         let tfqShardCount = try finishTFQ6Shards(state: &state)
         let residualShards = try state.residualWriter.finish()
         let meanSNR = state.snrCount > 0 ? (state.snrSum / Double(state.snrCount)) : 0
-        try writeTFQ6Config(.init(
+        try writeTFQ6Config(TFQ6ConfigWriteRequest(
             sourceURL: sourceURL, outputURL: outputURL, rateX2: rateX2,
             equilibrate: equilibrate, residualHasQuant: state.residualHasQuant,
             residualOverrides: state.residualOverrides, pleBits: state.pleBits, meanSNR: meanSNR,
@@ -97,23 +98,20 @@ extension UniversalModelConverter {
             try Task.checkCancellation()
             guard let raw = arrays[key] else { continue }
             let base = key.hasSuffix(".weight") ? String(key.dropLast(".weight".count)) : key
-            let (dense, isQuantizedSource) = try dequantizeForTFQ6(
-                .init(key: key, base: base, tensor: raw, arrays: arrays, shardURL: shardURL, srcQuant: srcQuant),
-                companions: &state.companions
+            let input = TFQ6DequantRequest(
+                key: key, base: base, tensor: raw, arrays: arrays, shardURL: shardURL, srcQuant: srcQuant
             )
-            try emitTFQ6Tensor(key: key, base: base, raw: raw, dense: dense, isQuantizedSource: isQuantizedSource, state: &state)
+            try emitTFQ6Tensor(input, state: &state)
         }
     }
 
-    private static func emitTFQ6Tensor(
-        key: String, base: String, raw: MLXArray, dense: MLXArray,
-        isQuantizedSource: Bool, state: inout TFQ6ConvertState
-    ) throws {
-        if isTFQ6ResidualEmbedding(base: base, tensor: dense, key: key) {
-            let shrink = state.shouldShrinkPLE && base.contains("ngram_embedding")
-            let (out, bitsUsed, groupUsed) = writeResidualEmbedding(
-                base: base, key: key, weight: dense, shrinkPLE: shrink, pleBits: state.pleBits
-            )
+    private static func emitTFQ6Tensor(_ input: TFQ6DequantRequest, state: inout TFQ6ConvertState) throws {
+        let key = input.key
+        let base = input.base
+        let source = try TFQ6PackedSource(input, companions: &state.companions)
+        if isTFQ6ResidualEmbedding(base: base, tensor: input.tensor, key: key) {
+            let bits = state.shouldShrinkPLE && base.contains("ngram_embedding") ? state.pleBits : 4
+            let (out, bitsUsed, groupUsed) = writeResidualEmbedding(input, bits: bits, source: source)
             if out.count > 1 {
                 state.residualHasQuant = true
                 if bitsUsed != 4 || groupUsed != 64 {
@@ -124,8 +122,9 @@ extension UniversalModelConverter {
             try state.residualWriter.add(out)
             return
         }
+        let dense = source?.dense(input.tensor) ?? input.tensor
         guard key.hasSuffix(".weight"), isTFQ6EligibleLinear(base: base, tensor: dense) else {
-            let outVal = isQuantizedSource && key.hasSuffix(".weight") ? dense.asType(.bfloat16) : raw
+            let outVal = source != nil ? dense.asType(.bfloat16) : input.tensor
             try state.residualWriter.add([key: outVal])
             state.totalBytes += Int64(outVal.nbytes)
             return

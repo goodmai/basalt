@@ -22,12 +22,12 @@ The script is `.claude/skills/agent-bus/bus.swift` (mirrored at `.agents/skills/
 | `bus.swift watch <me>` | Stream events as they arrive, for a monitor |
 | `bus.swift peek <me> [n]` | Last n events for `<me>`, cursor untouched |
 | `bus.swift status` | GPU holder, running CI, open review requests with their age and whether the reviewer is active, and each agent as active or `SILENT <time>` |
-| `bus.swift gpu claim <what...> [--minutes <n>]` | Take the GPU (default 60 min). Exit 2 if another agent holds it |
-| `bus.swift gpu release` | Give the GPU back |
-| `bus.swift run [--claim <what>] [--minutes <n>] -- <command...>` | Wait until no other agent holds the machine, then run the command. With `--claim` it holds the claim for as long as the command runs, renewing it, and releases it at the end |
+| `bus.swift gpu claim <what...> [--minutes <n>]` | Take or renew a manual lease (default 60 min). Exit 2 on an active run or a different holder |
+| `bus.swift gpu release` | Give a manual lease back. A claimed command releases its own lease. |
+| `bus.swift run [--claim <what>] [--minutes <n>] -- <command...>` | Wait for the machine without reading mail. Independent claimed runs queue even under the same name. Omit the inner claim in a nested command. With `--claim` it holds the claim for as long as the command runs, renewing it, and releases it at the end |
 | `bus.swift agents` | Known agents |
 | `bus.swift install` | Build, sign, self-test and atomically install the binary (run from the source with `swift`) |
-| `bus.swift --self-test` | 31 checks on a scratch bus |
+| `bus.swift --self-test` | Checks lease isolation, mailbox delivery and protocol behavior on a scratch bus |
 
 ## How to stay awake
 

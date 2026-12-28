@@ -152,38 +152,19 @@ extension UniversalModelConverter {
     }
 
     static func writeResidualEmbedding(
-        base: String, key: String, weight: MLXArray, shrinkPLE: Bool, pleBits: Int
+        _ input: TFQ6DequantRequest, bits: Int, source: TFQ6PackedSource?
     ) -> ([String: MLXArray], Int, Int) {
+        let base = input.base
+        let key = input.key
+        if let source, source.matchesResidual(bits: bits) {
+            return (source.packed.arrays(base, weight: input.tensor), bits, source.packed.quantization.groupSize)
+        }
+        let weight = source?.dense(input.tensor) ?? input.tensor
         let cols = weight.dim(-1)
         let group = cols.isMultiple(of: 64) ? 64 : 32
-        let bits = shrinkPLE ? pleBits : 4
         guard cols.isMultiple(of: group) else { return ([key: weight.asType(.bfloat16)], 16, 0) }
         let (wq, sc, bi) = quantized(weight.asType(.bfloat16), groupSize: group, bits: bits, mode: .affine)
         return (["\(base).weight": wq, "\(base).scales": sc, "\(base).biases": bi ?? MLXArray.zeros(sc.shape, dtype: sc.dtype)], bits, group)
-    }
-
-    static func dequantizeForTFQ6(_ req: TFQ6DequantRequest, companions: inout ShardCompanions) throws -> (MLXArray, Bool) {
-        guard req.key.hasSuffix(".weight"), req.tensor.dtype == .uint32,
-              let scales = try companions.tensor("\(req.base).scales", in: req.arrays, shard: req.shardURL) else {
-            return (req.tensor, false)
-        }
-        let biases = try companions.tensor("\(req.base).biases", in: req.arrays, shard: req.shardURL)
-        let preScale = try companions.tensor("\(req.base).pre_scale", in: req.arrays, shard: req.shardURL)
-        let ovr = req.srcQuant?[req.base] as? [String: Any]
-        let bits = (ovr?["bits"] as? NSNumber)?.intValue ?? (req.srcQuant?["bits"] as? NSNumber)?.intValue ?? 4
-        let group = (ovr?["group_size"] as? NSNumber)?.intValue ?? (req.srcQuant?["group_size"] as? NSNumber)?.intValue ?? 64
-        let mode: QuantizationMode = biases == nil ? .mxfp4 : .affine
-        guard req.tensor.ndim == 3 else {
-            var s = dequantized(req.tensor, scales: scales, biases: biases, groupSize: group, bits: bits, mode: mode).asType(.float32)
-            if let ps = preScale { s = MACaQMath.rotateBlocks(s, blockSize: 64) * ps.asType(.float32).expandedDimensions(axis: 0) }
-            return (s, true)
-        }
-        let slices = (0 ..< req.tensor.dim(0)).map { e -> MLXArray in
-            var s = dequantized(req.tensor[e], scales: scales[e], biases: biases?[e], groupSize: group, bits: bits, mode: mode).asType(.float32)
-            if let ps = preScale { s = MACaQMath.rotateBlocks(s, blockSize: 64) * ps[e].asType(.float32).expandedDimensions(axis: 0) }
-            return s
-        }
-        return (stacked(slices, axis: 0), true)
     }
 
     static func parseTFQ6LayerIndex(_ base: String) -> Int? {

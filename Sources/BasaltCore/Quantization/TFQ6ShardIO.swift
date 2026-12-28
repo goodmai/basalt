@@ -82,6 +82,11 @@ public struct TFQ6ParsedShard: Sendable {
                 }
                 let scales = readU16Array(raw, offset: Int(header.offScales), count: Int(header.totalScaleHalfs))
                 let suSv = readU16Array(raw, offset: Int(header.offSuSv), count: suSvCap)
+                let firstBlock = metas.lazy.filter(\.isMixed).map(\.blockMetaOff).min() ?? header.offWeights
+                let vectors = suSv.prefix(Int((firstBlock - header.offSuSv) / 2))
+                for meta in metas {
+                    try validatePayload(meta, scales: scales, vectors: vectors)
+                }
                 let words = readU32Array(raw, offset: Int(header.offWeights), count: Int(header.totalWeightWords))
                 return .success(TFQ6ParsedShard(
                     header: header, metas: metas, rowBlockMetas: rowBlockMetas,
@@ -92,6 +97,32 @@ public struct TFQ6ParsedShard: Sendable {
             }
         }
         return try result.get()
+    }
+
+    static func validateFinite(
+        _ values: ArraySlice<UInt16>, name: String, field: String
+    ) throws(TFQ6FormatError) {
+        guard values.allSatisfy({ Float16(bitPattern: $0).isFinite }) else {
+            throw .invalidMetadata(name: name, reason: "non-finite \(field)")
+        }
+    }
+
+    private static func validatePayload(
+        _ meta: TFQ6TensorMeta, scales: [UInt16], vectors: ArraySlice<UInt16>
+    ) throws(TFQ6FormatError) {
+        let start = Int(meta.scOff)
+        let count = Int(meta.rows / 128) * Int(meta.cols / 128)
+        try validateFinite(scales[start ..< (start + count)], name: meta.name, field: "scales")
+        if meta.hasSU {
+            let end = Int(meta.suOff) + Int(meta.cols)
+            guard end <= vectors.endIndex else { throw .overlapOrOverflow(section: "\(meta.name).su") }
+            try validateFinite(vectors[Int(meta.suOff) ..< end], name: meta.name, field: "su")
+        }
+        if meta.hasSV {
+            let end = Int(meta.svOff) + Int(meta.rows)
+            guard end <= vectors.endIndex else { throw .overlapOrOverflow(section: "\(meta.name).sv") }
+            try validateFinite(vectors[Int(meta.svOff) ..< end], name: meta.name, field: "sv")
+        }
     }
 
     private static func validateMeta(

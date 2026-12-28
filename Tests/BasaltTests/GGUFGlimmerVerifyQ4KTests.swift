@@ -17,7 +17,7 @@ struct GGUFGlimmerVerifyQ4KTests {
         let packed = GGUFKernelTests.packed(bytes, rows: rows)
         let dense = GGUFKernelTests.dense(bytes, .q4K, rows: rows, columns: columns).asType(weight.dtype)
         model.update(parameters: .unflattened(["lm_head.weight": dense]))
-        let inputs = (2 ... 16).map { width in
+        let inputs = (1 ... 16).map { width in
             MLXArray((0 ..< width).map { Int32(7 + 11 * $0) }).reshaped(1, width)
         }
         let reference = inputs.map { model($0, cache: nil) }
@@ -32,7 +32,9 @@ struct GGUFGlimmerVerifyQ4KTests {
             #expect(abs(actual - expected).max().item(Float.self) < 1e-4)
             #expect((actual.argMax(axis: -1) .== expected.argMax(axis: -1)).all().item(Bool.self))
             if Device.defaultDevice() == .gpu && GGUFGlimmerFastKernels.isApple9OrNewer() {
-                #expect(hits.q4KRegisterHits == (input.dim(1) <= 8 ? 1 : 0))
+                let paired = input.dim(1) == 1 && GGUFGlimmerFastKernels.supportsPairedDecode
+                #expect(hits.q4KPairedDecodeHits == (paired ? 1 : 0))
+                #expect(hits.q4KRegisterHits == ((2 ... 8).contains(input.dim(1)) ? 1 : 0))
                 #expect(hits.q4KMatrixHits == (input.dim(1) > 8 ? 1 : 0))
             }
         }
@@ -48,7 +50,7 @@ struct GGUFGlimmerVerifyQ4KTests {
         let storage = MLXArray([UInt8(0)] + bytes)
         let packed = storage[1...].reshaped(outputs, -1)
         let dense = GGUFKernelTests.dense(bytes, .q4K, rows: outputs, columns: columns)
-        for rows in 2 ... 16 {
+        for rows in 1 ... 16 {
             let input = Self.inputs(rows, columns, dtype)
             let expected = matmul(input.asType(.float32), dense.T)
             let (output, hits) = GGUFGlimmerFastKernels.withTelemetryScope {
@@ -60,9 +62,40 @@ struct GGUFGlimmerVerifyQ4KTests {
             let errors = abs(actual.asType(.float32) - expected) / (1 + abs(expected))
             #expect(errors.max().item(Float.self) <= tolerance)
             #expect(hits.q4KVerifyHits == 1 && hits.fallbackHits == 0)
-            #expect(hits.q4KRegisterHits == (rows <= 4 ? 1 : 0))
+            let paired = rows == 1 && GGUFGlimmerFastKernels.supportsPairedDecode
+            #expect(hits.q4KPairedDecodeHits == (paired ? 1 : 0))
+            #expect(hits.q4KRegisterHits == ((2 ... 4).contains(rows) ? 1 : 0))
             #expect(hits.q4KMatrixHits == (rows > 4 ? 1 : 0))
         }
+    }
+
+    @Test("Paired decode covers all 26 Glimmer superblocks and retains the older Mac path")
+    func pairedDecodeAndFallback() throws {
+        guard Device.defaultDevice() == .gpu else { return }
+        let columns = 6656
+        let outputs = 9
+        let bytes = GGUFKernelTests.blocks(.q4K, count: outputs * (columns / 256), seed: 1790, scale: 0.004)
+        let packed = GGUFKernelTests.packed(bytes, rows: outputs)
+        let dense = GGUFKernelTests.dense(bytes, .q4K, rows: outputs, columns: columns)
+        let input = Self.inputs(1, columns, .float32)
+        let expected = matmul(input, dense.T)
+        let (actual, hits) = GGUFGlimmerFastKernels.withTelemetryScope {
+            GGUFGlimmerFastKernels.dispatch(input, packed: packed, type: .q4K)
+        }
+        let (old, oldHits) = GGUFGlimmerFastKernels.$forceApple9Override.withValue(false) {
+            GGUFGlimmerFastKernels.withTelemetryScope {
+                GGUFGlimmerFastKernels.dispatch(input, packed: packed, type: .q4K)
+            }
+        }
+        for output in [try #require(actual), try #require(old)] {
+            try #require(output.shape == [1, outputs])
+            let errors = abs(output - expected) / (1 + abs(expected))
+            #expect(errors.max().item(Float.self) <= 3e-5)
+        }
+        #expect(hits.q4KPairedDecodeHits == (GGUFGlimmerFastKernels.supportsPairedDecode ? 1 : 0))
+        #expect(oldHits.q4KPairedDecodeHits == 0)
+        #expect(hits.q4KVerifyHits == 1 && oldHits.q4KVerifyHits == 1)
+        #expect(hits.fallbackHits == 0 && oldHits.fallbackHits == 0)
     }
 
     private static func inputs(_ rows: Int, _ columns: Int, _ dtype: DType) -> MLXArray {

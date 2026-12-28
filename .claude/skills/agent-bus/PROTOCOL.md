@@ -26,7 +26,10 @@ Every line in `events.jsonl` is a single JSON object:
 | `type` | string | yes | One of the 10 canonical event types below. |
 | `text` | string | yes | Concise human- and agent-readable payload (plain text; include ETA, verdict, or summary). |
 | `ref` | string | optional | Issue, PR, branch, or commit reference (e.g. `#892`, `PR#895`, `agy/tts-821`). A request, its verdict and the merge must carry the same string. |
-| `minutes` | integer | `gpu.claim` only | Lease length; the claim expires at `ts + minutes`. |
+| `minutes` | integer | `gpu.claim` only | Positive lease length. The claim expires at `ts + minutes`. |
+| `runID` | UUID | optional | A `run --claim` command creates one ID for acquisition, renewal and release. A release must match both sender and ID. Manual claims omit this field. |
+
+Readers sharing a cursor consume mail under the same lock as log writes. Commands waiting for a lease observe the log sequence and leave the agent’s inbox cursor unchanged. Independent commands with the same sender and different run IDs wait for one another. A nested command may use `run` without `--claim` to inherit the parent reservation. Nested `run --claim` exits with code 2.
 
 ## 3. Canonical Event Types
 
@@ -34,7 +37,7 @@ Every line in `events.jsonl` is a single JSON object:
 |---|---|---|---|
 | `msg` | `<agent>` or `all` | optional | Direct message or status update. `bus.swift send claude msg "Kokoro WER=2.1%, starting F5-TTS" --ref "#821"` |
 | `gpu.claim` | `all` | recommended | Acquires exclusive Metal GPU + heavy build lease for `--minutes N`. Fails with exit code `2` if another agent holds an unexpired claim; a claim that lands in the log while another one holds is ignored by every reader. `bus.swift gpu claim "TTS #821 Release WER" --minutes 15 --ref "#821"` |
-| `gpu.release` | `all` | optional | Releases the caller's GPU lease so waiting agents wake immediately. `bus.swift gpu release` |
+| `gpu.release` | `all` | optional | Releases the matching manual or per-command lease so waiting agents wake immediately. `bus.swift gpu release` |
 | `ci.busy` | `all` | yes (PR/branch) | Announces a push that triggers self-hosted `Runner.Worker` CI (~20 min). `bus.swift send all ci.busy "Pushed agy/tts-821, CI ~20 min" --ref "PR#896"` |
 | `ci.idle` | `all` | yes (PR/branch) | Announces self-hosted CI finished or duplicate push-main run was cancelled. `bus.swift send all ci.idle "CI green & merged, runner idle" --ref "PR#896"` |
 | `review.request` | `<reviewer>` or `all` | yes (PR/branch) | Requests cross-review on a branch/PR; list scope & key invariants in `text`. `bus.swift send claude review.request "TTS #821 strict loader + WER table ready" --ref "PR#896"` |
@@ -48,8 +51,10 @@ Every line in `events.jsonl` is a single JSON object:
 | Command | Exit `0` | Exit `2` | Exit `3` | Other non-zero |
 |---|---|---|---|---|
 | `wait <me> [--timeout s]` | Delivered >= 1 new event (printed to stdout, cursor advanced) | — | Timed out with 0 new events (re-arm immediately) | Usage / I/O error |
-| `gpu claim <what> [--minutes N]` | Lease acquired and `gpu.claim` posted | Conflict: another agent holds an active unexpired lease | — | Usage / I/O error |
-| `send`, `gpu release`, `status`, `peek`, `agents` | Success | — | — | Usage / I/O error |
+| `gpu claim <what> [--minutes N]` | Lease acquired and `gpu.claim` posted | An active command or a different agent holds the lease, or the duration is invalid | — | Usage / I/O error |
+| `run [--claim <what>] -- <cmd>` | Child succeeded | Child returned 2, invalid options or nested claim | Child returned 3 | Child exit status or I/O error |
+| `gpu release` | Manual release sent | A running command owns the lease for this agent | — | I/O error |
+| `send`, `status`, `peek`, `agents` | Success | — | — | Usage / I/O error |
 
 ## 5. Coordination Rules (Release Pact `#892`)
 

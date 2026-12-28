@@ -177,6 +177,12 @@ public enum TFQ6ReferenceMath {
     }
 
     public static func fwht128InPlace(_ vec: inout [Double]) {
+        unscaledFWHT128(&vec)
+        let inv = TFQ6Constants.invSqrt128Double
+        for i in 0 ..< 128 { vec[i] *= inv }
+    }
+
+    private static func unscaledFWHT128(_ vec: inout [Double]) {
         var h = 1
         while h < 128 {
             let step = h * 2; var i = 0
@@ -189,8 +195,6 @@ public enum TFQ6ReferenceMath {
             }
             h = step
         }
-        let inv = TFQ6Constants.invSqrt128Double
-        for i in 0 ..< 128 { vec[i] *= inv }
     }
 
     public static func fwht128_2DInPlace(_ block: inout [Double]) {
@@ -198,13 +202,13 @@ public enum TFQ6ReferenceMath {
         for r in 0 ..< 128 {
             let ro = r * 128
             for c in 0 ..< 128 { tmp[c] = block[ro + c] }
-            fwht128InPlace(&tmp)
+            unscaledFWHT128(&tmp)
             for c in 0 ..< 128 { block[ro + c] = tmp[c] }
         }
         for c in 0 ..< 128 {
             for r in 0 ..< 128 { tmp[r] = block[r * 128 + c] }
-            fwht128InPlace(&tmp)
-            for r in 0 ..< 128 { block[r * 128 + c] = tmp[r] }
+            unscaledFWHT128(&tmp)
+            for r in 0 ..< 128 { block[r * 128 + c] = tmp[r] / 128 }
         }
     }
 }
