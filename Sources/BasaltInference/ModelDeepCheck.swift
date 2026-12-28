@@ -56,8 +56,9 @@ package struct ModelDeepCheck: Codable, Sendable {
                 load.append("\(shard): header not fetched")
             }
         }
+        let lamqManifest = try await fetch(LAMQUniversalConverter.manifestFileName)
         if load.isEmpty {
-            load = await loadProblems(configuration: configuration, tensors: tensors, metadata: metadata)
+            load = await loadProblems(configuration: configuration, tensors: tensors, metadata: metadata, lamqManifest: lamqManifest)
         }
 
         let template = templateProblems(
@@ -67,7 +68,7 @@ package struct ModelDeepCheck: Codable, Sendable {
 
         return ModelDeepCheck(
             repoId: repoId, folder: prefix.isEmpty ? nil : String(prefix.dropLast()),
-            modelType: try? modelConfiguration(configuration).base.modelType,
+            modelType: try? modelConfiguration(configuration, lamqManifest: lamqManifest).base.modelType,
             shards: shards.count, tensors: tensors.count, bytesFetched: await hub.bytesFetched,
             load: load, template: template)
     }
@@ -86,21 +87,23 @@ package struct ModelDeepCheck: Codable, Sendable {
     }
 
     private static func modelConfiguration(
-        _ data: Data
+        _ data: Data, lamqManifest: Data?
     ) throws -> (base: BaseConfiguration, packedLoader: NativePackedLoader?, json: [String: Any]) {
         let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
-        let packedLoader = try NativePackedLoader(json)
+        let packedLoader = try NativePackedLoader(json, lamqManifest: lamqManifest)
         let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: packedLoader?.configData ?? data)
         return (base, packedLoader, json)
     }
 
-    static func loadProblems(configuration: Data, tensors: [String: ModelInspector.Tensor], metadata: [String: String]) async -> [String] {
+    static func loadProblems(
+        configuration: Data, tensors: [String: ModelInspector.Tensor], metadata: [String: String], lamqManifest: Data? = nil
+    ) async -> [String] {
         await MLXInferenceEngine.registerAliases()
         let base: BaseConfiguration
         let packedLoader: NativePackedLoader?
         let json: [String: Any]
         do {
-            (base, packedLoader, json) = try modelConfiguration(configuration)
+            (base, packedLoader, json) = try modelConfiguration(configuration, lamqManifest: lamqManifest)
         } catch {
             return ["config.json: \(MLXInferenceEngine.briefly(error))"]
         }
