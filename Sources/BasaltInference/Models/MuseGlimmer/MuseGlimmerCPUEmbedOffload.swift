@@ -217,12 +217,7 @@ extension MuseGlimmerCPUEmbedOffload {
         _ qEmb: QuantizedEmbedding,
         tieWordEmbeddings: Bool
     ) -> CPUEmbeddingTableSpec? {
-        guard qEmb.mode == .affine,
-              qEmb.globalScale == nil,
-              qEmb.biases != nil,
-              qEmb.weight.ndim == 2,
-              qEmb.groupSize == 64
-        else { return nil }
+        guard qEmb.groupSize == 64, canGatherQuantized(qEmb) else { return nil }
         let format: CPUEmbeddingFormat
         switch qEmb.bits {
         case 4: format = .affine4g64
@@ -247,32 +242,37 @@ extension MuseGlimmerCPUEmbedOffload {
     }
 
     private static func canGatherQuantized(_ qEmb: QuantizedEmbedding) -> Bool {
-        guard hasValidQuantizedMetadata(qEmb), let biases = qEmb.biases else { return false }
-        let (vocab, hidden) = qEmb.shape
-        guard vocab > 0, hidden >= qEmb.groupSize, hidden.isMultiple(of: qEmb.groupSize),
-              (hidden * qEmb.bits).isMultiple(of: 32)
-        else { return false }
-        let expectedPacked = (hidden * qEmb.bits) / 32
-        let expectedGroups = hidden / qEmb.groupSize
-        return qEmb.weight.shape == [vocab, expectedPacked]
-            && qEmb.scales.shape == [vocab, expectedGroups]
-            && biases.shape == [vocab, expectedGroups]
-    }
-
-    private static func hasValidQuantizedMetadata(_ qEmb: QuantizedEmbedding) -> Bool {
         guard type(of: qEmb) == QuantizedEmbedding.self,
               qEmb.mode == .affine,
               qEmb.globalScale == nil,
-              qEmb.weight.ndim == 2,
-              qEmb.weight.dtype == .uint32,
-              qEmb.scales.ndim == 2,
-              let biases = qEmb.biases,
-              biases.ndim == 2
+              let biases = qEmb.biases
         else { return false }
-        return supportedAffineBits.contains(qEmb.bits)
-            && supportedAffineGroupSizes.contains(qEmb.groupSize)
-            && supportedDenseDTypes.contains(qEmb.scales.dtype)
-            && biases.dtype == qEmb.scales.dtype
+        return affineWidth(
+            weight: qEmb.weight, scales: qEmb.scales, biases: biases, groupSize: qEmb.groupSize, bits: qEmb.bits
+        ) != nil
+    }
+
+    private static func affineWidth(
+        weight: MLXArray,
+        scales: MLXArray,
+        biases: MLXArray,
+        groupSize: Int,
+        bits: Int
+    ) -> Int? {
+        guard supportedAffineBits.contains(bits),
+              supportedAffineGroupSizes.contains(groupSize),
+              weight.ndim == 2, weight.dtype == .uint32, weight.dim(0) > 0,
+              scales.ndim == 2, scales.dim(0) == weight.dim(0),
+              supportedDenseDTypes.contains(scales.dtype),
+              biases.dtype == scales.dtype, biases.shape == scales.shape
+        else { return nil }
+        let packedBits = weight.dim(1) * 32
+        let width = packedBits / bits
+        guard packedBits.isMultiple(of: bits), Int32(exactly: width) != nil,
+              width >= groupSize, width.isMultiple(of: groupSize),
+              scales.dim(1) == width / groupSize
+        else { return nil }
+        return width
     }
 }
 
@@ -298,11 +298,14 @@ extension MuseGlimmerCPUEmbedOffload {
         bits: Int
     ) -> MLXArray {
         let stream = cpuStream
-        guard bits > 0, weight.ndim == 2 else {
+        guard tokenIds.dtype.isInteger,
+              let hidden = affineWidth(
+                  weight: weight, scales: scales, biases: biases, groupSize: groupSize, bits: bits
+              )
+        else {
             recordGPUFallback(unexpectedReason: "invalid_affine_embedding")
             return MLXArray.zeros(tokenIds.shape + [0], dtype: scales.dtype, stream: stream)
         }
-        let hidden = Int((Int64(weight.dim(1)) * 32) / Int64(bits))
         recordAffineHit()
         if tokenIds.size == 0 {
             return MLXArray.zeros(tokenIds.shape + [hidden], dtype: scales.dtype, stream: stream)

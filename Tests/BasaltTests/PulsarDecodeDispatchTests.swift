@@ -492,3 +492,42 @@ extension MuseGlimmerCPUEmbedOffloadTests {
         #expect(decoded == qTel)
     }
 }
+
+extension MuseGlimmerCPUEmbedOffloadTests {
+    @Test("Raw affine gathers reject malformed layouts before MLX and preserve valid empty batches")
+    func affineInputBounds() {
+        let ids = MLXArray([Int32(0)]).reshaped(1, 1)
+        let weight = MLXArray.zeros([2, 8], dtype: .uint32)
+        let scales = MLXArray.ones([2, 1], dtype: .float16)
+        let biases = MLXArray.zeros([2, 1], dtype: .float16)
+        let invalid: [(MLXArray, MLXArray, MLXArray, MLXArray, Int, Int)] = [
+            (ids, weight, scales, biases, 64, .max),
+            (ids, weight, scales, biases, 64, 5),
+            (ids, weight, scales, biases, 64, 0),
+            (ids, weight, scales, biases, .max, 4),
+            (ids, weight, scales, biases, .min, 4),
+            (ids, weight, scales, biases, 32, 4),
+            (ids, weight.asType(.int32), scales, biases, 64, 4),
+            (ids, weight, scales, biases.asType(.float32), 64, 4),
+            (ids, weight, scales, biases.reshaped(1, 2), 64, 4),
+            (ids, weight, scales.flattened(), biases, 64, 4),
+            (ids, MLXArray.zeros([2, 7], dtype: .uint32), scales, biases, 64, 4),
+            (ids.asType(.float32), weight, scales, biases, 64, 4),
+        ]
+        let (_, stats) = MuseGlimmerCPUEmbedOffload.withTelemetryScope {
+            for (tokens, packed, scale, bias, groupSize, bits) in invalid {
+                let result = MuseGlimmerCPUEmbedOffload.gatherAffineOnCPU(
+                    tokenIds: tokens, weight: packed, scales: scale, biases: bias, groupSize: groupSize, bits: bits
+                )
+                #expect(result.shape == [1, 1, 0])
+            }
+            let empty = MuseGlimmerCPUEmbedOffload.gatherAffineOnCPU(
+                tokenIds: MLXArray.zeros([2, 0], dtype: .int32), weight: weight, scales: scales,
+                biases: biases, groupSize: 64, bits: 4
+            )
+            #expect(empty.shape == [2, 0, 64])
+        }
+        #expect(stats.cpuAffineGatherHits == 1)
+        #expect(stats.gpuFallbackHits == invalid.count)
+    }
+}
