@@ -341,10 +341,11 @@ extension ContiguousExpertPrefetchLiveWiringTests {
         let store = fixture.store
         let readGate = LivePrefetchBarrierGate()
         let startShutdownGate = LivePrefetchBarrierGate()
-        #expect(store.configureContiguousPrefetcher(
+        let configured = store.configureContiguousPrefetcher(
             options: ContiguousExpertPrefetcherOptions(ioMode: .pread),
             beforeReadHook: { _, _ in await readGate.enterAndWaitForRelease() }
-        ))
+        )
+        #expect(configured)
         let prefetcher = try #require(store.contiguousPrefetcher)
 
         _ = store.recordLayerRoutingAndPrefetch(
