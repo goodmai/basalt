@@ -84,7 +84,7 @@ struct NemotronStreamingTests {
     private static func replay(_ model: any LanguageModel) throws -> Trace {
         let prompt = Array(1 ... 36)
         let probe = Probe()
-        return try withForwardProbe(probe) {
+        return try withBasaltForwardProbe(probe) {
             let input = MLXArray(prompt.map(Int32.init)).reshaped(1, -1)
             let scores = model(input, cache: try model.newCache(parameters: nil)).asType(.float32)
             let logits = scores.flattened().asArray(Float.self)

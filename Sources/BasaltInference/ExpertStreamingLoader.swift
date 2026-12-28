@@ -206,12 +206,14 @@ public enum ExpertStreamingLoader {
     struct LoadBudget {
         let streaming: ExpertStreaming
         let kvBytes: ByteCount
+        let host: ExpertArenaHost?
     }
 
     static func loadContainer(
         from directory: URL,
         streaming: ExpertStreaming,
         kvBytes: ByteCount? = nil,
+        host: ExpertArenaHost? = nil,
         tokenizerLoader: any TokenizerLoader
     ) async throws -> ModelContainer? {
         await MLXInferenceEngine.registerAliases()
@@ -221,7 +223,7 @@ public enum ExpertStreamingLoader {
         let configuration = try Data(contentsOf: directory.appending(component: "config.json"))
         let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: configuration)
         let resolvedKV = kvBytes ?? ModelFitAnalyzer.estimatedKVBytes(directory: directory)
-        let budget = LoadBudget(streaming: streaming, kvBytes: resolvedKV)
+        let budget = LoadBudget(streaming: streaming, kvBytes: resolvedKV, host: host)
         var failure: (any Error)?
         for family in families where await family.types.contains(base.modelType) {
             do {
@@ -288,7 +290,7 @@ public enum ExpertStreamingLoader {
         try await configurePostLoad(
             container: container,
             inputs: capacityInputs,
-            streaming: budget.streaming,
+            budget: budget,
             baselineActive: baselineActive
         )
         return container
@@ -297,10 +299,11 @@ public enum ExpertStreamingLoader {
     private static func configurePostLoad(
         container: ModelContainer,
         inputs: CapacityInputs,
-        streaming: ExpertStreaming,
+        budget: LoadBudget,
         baselineActive: Int64
     ) async throws {
-        let postHost = ExpertArenaHost.current()
+        let streaming = budget.streaming
+        let postHost = budget.host ?? .current()
         let activeDelta = Int64(Memory.activeMemory) - baselineActive
         let preSample = Int64(clamping: MachVMSampler().sample()?.physFootprintBytes ?? 0)
         let initialBudget = reconcilePostLoadBudget(
@@ -316,7 +319,7 @@ public enum ExpertStreamingLoader {
             streaming: streaming,
             host: postHost
         ) {
-            ByteCount(FileCacheAwareAvailability.liveCleanAvailableBytes(totalRAM: postHost.totalRAMBytes.rawValue))
+            budget.host?.availableMemoryBytes ?? ByteCount(FileCacheAwareAvailability.liveCleanAvailableBytes(totalRAM: postHost.totalRAMBytes.rawValue))
         }
         try await container.perform {
             guard let installed = Self.store(in: $0.model) else { return }

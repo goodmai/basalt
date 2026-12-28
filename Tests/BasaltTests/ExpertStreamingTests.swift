@@ -142,7 +142,7 @@ struct ExpertStreamingParityTests {
 
     static func streamedIfRouted(_ directory: URL, cache: ByteCount) async throws -> ModelContainer? {
         try await ExpertStreamingLoader.loadContainer(
-            from: directory, streaming: ExpertStreaming(cacheBytes: cache), tokenizerLoader: ByteTokenizerLoader())
+            from: directory, streaming: ExpertStreaming(cacheBytes: cache), host: slotHost, tokenizerLoader: ByteTokenizerLoader())
     }
 
     static func refusal(_ directory: URL) async -> String? {
@@ -214,7 +214,7 @@ struct ExpertStreamingParityTests {
         let source = try Self.source(family)
         defer { Self.removeGenerated(source, source) }
         let resident = try await Self.outputs(try await loadModelContainer(from: source, using: ByteTokenizerLoader()))
-        let loaded = try await ExpertStreamingLoader.loadContainer(from: source, streaming: ExpertStreaming(), tokenizerLoader: ByteTokenizerLoader())
+        let loaded = try await ExpertStreamingLoader.loadContainer(from: source, streaming: ExpertStreaming(), host: Self.slotHost, tokenizerLoader: ByteTokenizerLoader())
         let container = try #require(loaded)
         let streamed = try await Self.outputs(container)
         #expect(streamed.tokens == resident.tokens && streamed.logits == resident.logits)
@@ -422,6 +422,30 @@ struct ExpertStreamingPrefetchTests {
 }
 
 extension ExpertStreamingParityTests {
+    @Test("An explicit expert cache still leaves the entire macOS reserve untouched on a small host")
+    func reserveExhaustsHost() async throws {
+        let directory = try Self.source("qwen3_next")
+        defer { Self.removeGenerated(directory) }
+        let total = ExpertArenaPlanner.macOSMinimumReserve
+        let host = ExpertArenaHost(totalRAMBytes: total, availableMemoryBytes: total, metalWorkingSetBytes: total)
+        let container = try #require(await ExpertStreamingLoader.loadContainer(
+            from: directory, streaming: ExpertStreaming(cacheBytes: ByteCount(1 << 28)), kvBytes: .zero,
+            host: host, tokenizerLoader: ByteTokenizerLoader()
+        ))
+        try await container.perform { context in
+            let store = try #require(ExpertStreamingLoader.store(in: context.model))
+            let plan = try #require(store.budgetPlan)
+            #expect(plan.totalRAMBytes == total)
+            #expect(plan.usedExplicitOverride)
+            #expect(store.expertBytes > .zero)
+            #expect(store.capacity == .zero)
+            #expect(store.prewarmSequential() == 0)
+        }
+    }
+
+    static let slotHost = ExpertArenaHost(
+        totalRAMBytes: ByteCount(16 << 30), availableMemoryBytes: ByteCount(12 << 30), metalWorkingSetBytes: ByteCount(10 << 30))
+
     static func source(_ family: String) throws -> URL {
         guard let tiny = ["qwen3_next": TinyModel.Family.qwen3Next, "deepseek_v3": .deepseekV3, "hy_v3": .hyV3, "deepseek": .deepseekV1][family] else { return fixtures.appendingPathComponent(family) }
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("expert-streaming-\(family)-\(UUID().uuidString)")

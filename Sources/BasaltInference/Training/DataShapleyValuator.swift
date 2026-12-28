@@ -23,6 +23,18 @@ package enum ValuationSample: Sendable {
         case .teacherBatch(_, let label): label
         }
     }
+
+    fileprivate static func validateTeacherBatches(_ samples: [ValuationSample]) throws(BasaltError) {
+        for case .teacherBatch(let batch, _) in samples {
+            if batch.topIDs.isEmpty, batch.topLogprobs.isEmpty, batch.tokens.count >= 2 { continue }
+            let (count, overflow) = batch.seqLen.multipliedReportingOverflow(by: batch.topK)
+            guard !overflow, batch.seqLen > 0, batch.seqLen <= batch.tokens.count, batch.topK > 0,
+                  batch.topIDs.count == count, batch.topLogprobs.count == count,
+                  batch.topIDs.allSatisfy({ $0 >= 0 }), batch.topLogprobs.allSatisfy(\.isFinite) else {
+                throw .invalidRequestStructure(details: "data_valuation: invalid teacher batch dimensions, IDs or log probabilities")
+            }
+        }
+    }
 }
 
 private struct TrainableGuardState {
@@ -55,6 +67,8 @@ package enum DataShapleyValuator {
         guard !trainSamples.isEmpty else {
             throw BasaltError.invalidRequestStructure(details: "data_valuation: training set cannot be empty")
         }
+        try ValuationSample.validateTeacherBatches(trainSamples)
+        try ValuationSample.validateTeacherBatches(valSamples)
         let root = model as Module
         let wasTraining = root.training
         let guardState = try prepareTrainableState(in: model, adapterMethod: adapterMethod, wasTraining: wasTraining)
@@ -378,29 +392,22 @@ extension DataShapleyValuator {
     }
 
     private static func teacherBatchLoss(_ batch: PVTeacherBatch, model: any LanguageModel) -> MLXArray {
+        guard !batch.topIDs.isEmpty else {
+            return sequenceCrossEntropyLoss(tokens: batch.tokens.map(Int.init), maskStart: 1, model: model)
+        }
         let validLen = batch.seqLen
-        if validLen >= 1,
-           batch.tokens.count >= validLen,
-           batch.topK > 0,
-           batch.topIDs.count == validLen * batch.topK,
-           batch.topLogprobs.count == validLen * batch.topK {
-            let ids = MLXArray(batch.topIDs).reshaped(validLen, batch.topK)
-            let tLogp = MLXArray(batch.topLogprobs).reshaped(validLen, batch.topK)
-            if validLen >= 8 {
-                let inputs = MLXArray(Array(batch.tokens.prefix(validLen)))[.newAxis]
-                return PVTuner.klLossArrays(model, inputs: inputs, ids: ids, tLogp: tLogp)
-            }
-            var inIds = Array(batch.tokens.prefix(validLen))
-            inIds.append(contentsOf: repeatElement(Int32(0), count: 8 - validLen))
-            let logits = model(LMInput.Text(tokens: MLXArray(inIds)[.newAxis]), cache: nil, state: nil)
-                .logits[0, 0 ..< validLen, 0...]
-                .asType(.float32)
-            return QADLossMath.lossFromLogits(logits, ids: ids, tLogp: tLogp, kind: .forwardKL)
+        let ids = MLXArray(batch.topIDs).reshaped(validLen, batch.topK)
+        let tLogp = MLXArray(batch.topLogprobs).reshaped(validLen, batch.topK)
+        if validLen >= 8 {
+            let inputs = MLXArray(Array(batch.tokens.prefix(validLen)))[.newAxis]
+            return PVTuner.klLossArrays(model, inputs: inputs, ids: ids, tLogp: tLogp)
         }
-        guard batch.topIDs.isEmpty, batch.tokens.count >= 2 else {
-            return MLXArray(Float(0))
-        }
-        return sequenceCrossEntropyLoss(tokens: batch.tokens.map(Int.init), maskStart: 1, model: model)
+        var inIds = Array(batch.tokens.prefix(validLen))
+        inIds.append(contentsOf: repeatElement(Int32(0), count: 8 - validLen))
+        let logits = model(LMInput.Text(tokens: MLXArray(inIds)[.newAxis]), cache: nil, state: nil)
+            .logits[0, 0 ..< validLen, 0...]
+            .asType(.float32)
+        return QADLossMath.lossFromLogits(logits, ids: ids, tLogp: tLogp, kind: .forwardKL)
     }
 }
 
@@ -412,7 +419,7 @@ extension DataShapleyValuator {
         request: DataValuationRequest,
         gradAccumSteps: Int = 1
     ) throws -> (kept: [PreferencePair], report: DataValuationReport) {
-        let (trainPairs, valPairs) = try splitDataset(pairs, explicitVal: validationPairs, fraction: request.validationFraction)
+        let (trainPairs, valPairs) = try splitDataset(pairs, explicitVal: validationPairs, request: request)
         let trainTok = try OfflineDPOTrainer.tokenize(trainPairs, maxSeqLen: request.maxSeqLen, context: context)
         guard trainTok.count == trainPairs.count else {
             throw BasaltError.invalidRequestStructure(
@@ -453,7 +460,7 @@ extension DataShapleyValuator {
         request: DataValuationRequest,
         gradAccumSteps: Int = 1
     ) throws -> (kept: [RLVRTask], report: DataValuationReport) {
-        let (trainTasks, valTasks) = try splitDataset(tasks, explicitVal: validationTasks, fraction: request.validationFraction)
+        let (trainTasks, valTasks) = try splitDataset(tasks, explicitVal: validationTasks, request: request)
         let trainSamples = try tokenizeLabeledPairs(
             trainTasks.map { ($0.prompt, $0.answer) }, maxSeqLen: request.maxSeqLen, context: context
         )
@@ -474,7 +481,7 @@ extension DataShapleyValuator {
         request: DataValuationRequest,
         gradAccumSteps: Int = 1
     ) throws -> (kept: [String], report: DataValuationReport) {
-        let (trainTexts, valTexts) = try splitDataset(texts, explicitVal: validationTexts, fraction: request.validationFraction)
+        let (trainTexts, valTexts) = try splitDataset(texts, explicitVal: validationTexts, request: request)
         let trainSamples = tokenizePlainTexts(trainTexts, maxSeqLen: request.maxSeqLen, context: context)
         let valSamples = tokenizePlainTexts(valTexts, maxSeqLen: request.maxSeqLen, context: context)
         let report = try valueSamples(
@@ -491,7 +498,7 @@ extension DataShapleyValuator {
         request: DataValuationRequest,
         gradAccumSteps: Int = 1
     ) throws -> (kept: [PVTeacherBatch], report: DataValuationReport) {
-        let (trainBatches, valBatches) = try splitDataset(batches, explicitVal: validationBatches, fraction: request.validationFraction)
+        let (trainBatches, valBatches) = try splitDataset(batches, explicitVal: validationBatches, request: request)
         let trainSamples = trainBatches.enumerated().map { idx, b in ValuationSample.teacherBatch(batch: b, label: "qat-\(idx)") }
         let valSamples = valBatches.map { ValuationSample.teacherBatch(batch: $0, label: nil) }
         let report = try valueSamples(
@@ -508,7 +515,7 @@ extension DataShapleyValuator {
         request: DataValuationRequest,
         gradAccumSteps: Int = 1
     ) throws -> (kept: [[Int32]], report: DataValuationReport) {
-        let (trainBatches, valBatches) = try splitDataset(batches, explicitVal: validationBatches, fraction: request.validationFraction)
+        let (trainBatches, valBatches) = try splitDataset(batches, explicitVal: validationBatches, request: request)
         let trainSamples = trainBatches.enumerated().map { idx, b in
             ValuationSample.sequence(tokens: b.map(Int.init), maskStart: 1, label: "macaq-\(idx)")
         }
@@ -525,8 +532,9 @@ extension DataShapleyValuator {
     private static func splitDataset<T>(
         _ items: [T],
         explicitVal: [T]?,
-        fraction: Double
+        request: DataValuationRequest
     ) throws -> (train: [T], val: [T]) {
+        try request.validate()
         if let explicitVal {
             return (items, explicitVal)
         }
@@ -535,7 +543,7 @@ extension DataShapleyValuator {
                 details: "data_valuation: dataset split requires at least 3 items when validation set is not provided (got \(items.count))"
             )
         }
-        let valCount = max(2, Int(Foundation.round(Double(items.count) * fraction)))
+        let valCount = max(2, Int(Foundation.round(Double(items.count) * request.validationFraction)))
         guard valCount < items.count else {
             throw BasaltError.invalidRequestStructure(
                 details: "data_valuation: validation split (\(valCount)) leaves no training items"

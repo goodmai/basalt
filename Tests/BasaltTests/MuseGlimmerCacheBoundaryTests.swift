@@ -118,4 +118,34 @@ struct MuseGlimmerCacheBoundaryTests {
         #expect(!small.canBeginVerify(maxTokens: Int.max))
         #expect(small.innerState().isEmpty)
     }
+
+    @Test("A wrapped Glimmer prefix keeps its own sliding state across divergent continuations")
+    func wrappedPrefixIsolation() throws {
+        let local = MuseGlimmerSWACache(window: 3, maxVerifyTokens: 2)
+        let full = KVCacheSimple()
+        let cache = PromptCache([local, full])
+        let first = MLXArray((0 ..< 9).map(Float.init)).reshaped(1, 1, 9, 1)
+        for layer in cache.layers { _ = layer.update(keys: first, values: first) }
+        #expect(!cache.isSharable)
+        try #require(cache.isHybrid)
+        let saved = cache.snapshot(at: 9, state: nil)
+        let prefix = try #require(RecurrentSnapshot(of: saved))
+        #expect(prefix.layers.count == 1)
+        let ring = try #require(prefix.layers[0] as? MuseGlimmerSWACache)
+        #expect(ring !== local)
+        let other = try #require(ring.copy() as? MuseGlimmerSWACache)
+        let left = MLXArray([Float(10)]).reshaped(1, 1, 1, 1)
+        let right = left * -1
+        _ = local.update(keys: left, values: left)
+        _ = other.update(keys: right, values: right)
+        #expect(saved.isSnapshot(of: 9))
+        #expect(!saved.isSnapshot(of: 10))
+        let original = try #require(ring.chronologicalWindowKV())
+        let positive = try #require(local.chronologicalWindowKV())
+        let negative = try #require(other.chronologicalWindowKV())
+        #expect(original.0.asArray(Float.self) == [6, 7, 8])
+        #expect(original.1.asArray(Float.self) == [6, 7, 8])
+        #expect(positive.1.asArray(Float.self) == [7, 8, 10])
+        #expect(negative.1.asArray(Float.self) == [7, 8, -10])
+    }
 }

@@ -511,9 +511,8 @@ struct DataValuationTinyModelIntegrationTests {
 struct DataValuationAuditRegressionTests {
     private func makeTeacherBatch(model: any LanguageModel, tokens: [Int32], boostToken: Int, topK: Int) -> PVTeacherBatch {
         let logits = model(LMInput.Text(tokens: MLXArray(tokens)[.newAxis]), cache: nil, state: nil).logits[0].asType(.float32)
-        var bias = [Float](repeating: 0, count: logits.dim(-1))
-        bias[boostToken] = 4.0
-        let biased = logits + MLXArray(bias).reshaped(1, logits.dim(-1))
+        let selected = MLXArray(0 ..< logits.dim(-1)) .== Int32(boostToken)
+        let biased = which(selected, logits.max(axis: -1, keepDims: true) + Float(4), logits)
         let lse = logSumExp(biased, axis: -1, keepDims: true)
         let topIdx = argPartition(-biased, kth: topK - 1, axis: -1)[0..., 0 ..< topK]
         let topVal = takeAlong(biased, topIdx, axis: -1) - lse
@@ -532,6 +531,7 @@ struct DataValuationAuditRegressionTests {
         let (kept, report) = try DataShapleyValuator.pruneQATBatches(clean + noisy, validationBatches: val, model: model, request: req)
         #expect(report.zeroNormSteps == 0 && kept.count == 4 && Set(report.prunedIndices) == Set([4, 5]))
         let shortBatch = makeTeacherBatch(model: model, tokens: [1, 2, 3, 4, 5, 6], boostToken: 7, topK: 8)
+        try #require(shortBatch.topIDs.count(where: { $0 == 7 }) == shortBatch.seqLen)
         let (shortKept, shortReport) = try DataShapleyValuator.pruneQATBatches(
             [shortBatch, shortBatch, shortBatch], validationBatches: [shortBatch, shortBatch],
             model: model, request: DataValuationRequest(method: .inRunShapley, pruneBottomFraction: 0.34)
