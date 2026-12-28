@@ -192,6 +192,19 @@ private enum LivePrefetchTestFixtures {
 
 @Suite("Live-wired ContiguousExpertPrefetcher lookahead, coalescing, parity, and teardown (#1777)", .serialized)
 struct ContiguousExpertPrefetchLiveWiringTests {
+    @Test("An aligned prefetch needs at least one full page of read budget")
+    func coalescingReadBudget() throws {
+        let page = ExpertPrefetchByteRange.pageAlignment
+        let key = ExpertKey(layer: 0, expert: 0)
+        let range = try #require(ExpertPrefetchByteRange.aligned(key: key, offset: 0, length: page))
+        let entry = ExpertPrefetchPlanEntry(key: key, score: 1, byteRange: range, estimatedBytes: ByteCount(Int64(page)))
+        for cap in [Int.min, -1, 0, Int(page) - 1, Int(page), Int.max] {
+            let spans = ContiguousExpertPrefetcher.coalesceExpertSpans(entries: [entry], fileSize: page, maxReadBytes: cap)
+            let expected = ExpertContiguousSpan(alignedOffset: 0, alignedLength: page, entries: [entry])
+            #expect(spans == (cap < Int(page) ? [] : [expected]))
+        }
+    }
+
     @Test("Live lookahead hook invokes ContiguousExpertPrefetcher, coalesces adjacent experts on one shard into contiguous spans, and cuts I/O request count")
     func liveLookaheadCoalescesAdjacentExpertsAndReducesIOCount() async throws {
         let fixture = try LivePrefetchTestFixtures.makeTwoLayerStore(numExperts: 8, slotsPerLayer: 6)

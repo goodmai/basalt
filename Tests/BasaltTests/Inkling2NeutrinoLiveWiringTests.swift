@@ -505,3 +505,27 @@ extension Inkling2NeutrinoLiveWiringTests {
         }
     }
 }
+
+extension Inkling2NeutrinoLiveWiringTests {
+    @Test("FV51 step width rejects fractional and wrapping scalar hints before installation")
+    func trellisStepBitsMustBeExact() throws {
+        let tiny = try #require(try TinyModel.make(.inkling2Loop) as? Inkling2Model)
+        let path = "model.language_model.layers.0.self_attn.q_proj"
+        let built = try Self.makeTrellisTensors(outFeatures: 64, inFeatures: 64, stepBits: 6, seed: 1, dtype: .float32)
+        var weights = [
+            "\(path).weight": built.packed,
+            "\(path).scales": built.scales,
+            "\(path).codebook": built.codebook,
+        ]
+        for malformed in [MLXArray(6.5), MLXArray([Int64(4_294_967_302)]), MLXArray(Float.nan)] {
+            weights["\(path).fv51_step_bits"] = malformed
+            #expect(throws: NeutrinoFV51Error.self) {
+                _ = try Inkling2NeutrinoRuntime.installFV51Linears(in: tiny, weights: weights)
+            }
+            #expect(!(tiny.model.languageModel.layers[0].attention.qProj is Inkling2NeutrinoFV51Linear))
+        }
+        weights["\(path).fv51_step_bits"] = MLXArray(Int32(6))
+        let installed = try Inkling2NeutrinoRuntime.installFV51Linears(in: tiny, weights: weights)
+        #expect(installed == [path])
+    }
+}

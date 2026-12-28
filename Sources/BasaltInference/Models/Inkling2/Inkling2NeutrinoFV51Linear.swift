@@ -415,9 +415,10 @@ enum Inkling2NeutrinoFV51Installer {
     ) throws(NeutrinoFV51Error) -> Int {
         if let hint = weights["\(path).\(Inkling2NeutrinoFV51Keys.stepBitsSuffix)"] {
             guard hint.size == 1 else { throw .invalidDimensions(name: "\(path).fv51_step_bits", shape: hint.shape) }
-            let scalar = hint.asType(.int32)
-            eval(scalar)
-            let stepBits = Int(scalar.item(Int32.self))
+            guard hint.dtype.isInteger || NeutrinoFV51MetalKernels.supportedFloatDTypes.contains(hint.dtype),
+                  let stepBits = Int(exactly: hint.asType(.float32, stream: .cpu).item(Float.self)) else {
+                throw .invalidMetadata("\(path).fv51_step_bits must be an exact integer")
+            }
             let expected = try NeutrinoFV51Decoder.trellisBytesPerRow(inFeatures: inFeatures, stepBits: stepBits)
             guard expected == packedBytesPerRow else {
                 throw .byteSizeMismatch(name: "\(path).weight", expected: UInt64(expected), actual: UInt64(packedBytesPerRow))

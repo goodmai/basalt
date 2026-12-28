@@ -212,13 +212,16 @@ public actor ContiguousExpertPrefetcher {
     public var stagedKeys: [ExpertKey] { stagedBytes.keys.sorted() }
 
     public func registerRange(_ range: ExpertPrefetchByteRange) {
-        guard !isShutDown else { return }
-        registeredRanges[range.key] = range
+        registerRanges([range])
     }
 
     public func registerRanges(_ ranges: [ExpertPrefetchByteRange]) {
         guard !isShutDown else { return }
-        for range in ranges { registeredRanges[range.key] = range }
+        var remapped = false
+        for range in ranges {
+            if let previous = registeredRanges.updateValue(range, forKey: range.key), previous != range { remapped = true }
+        }
+        if remapped { invalidateEpoch() }
     }
 
     public func observeTransition(fromLayer: Int, sourceExperts: [Int], nextLayerExperts: [Int]) {
@@ -485,7 +488,7 @@ extension ContiguousExpertPrefetcher {
         maxSpanBytes: UInt64,
         maxReadBytes: Int
     ) -> [ExpertContiguousSpan] {
-        guard fileSize > 0 else { return [] }
+        guard fileSize > 0, maxReadBytes > 0 else { return [] }
         let limit = min(maxSpanBytes, UInt64(maxReadBytes))
         var bounded: [ExpertPrefetchPlanEntry] = []
         bounded.reserveCapacity(entries.count)
