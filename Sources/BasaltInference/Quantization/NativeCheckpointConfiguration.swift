@@ -118,13 +118,13 @@ enum NativePackedLoader {
     case mxfp6(MXFP6NativeLoader.Configuration)
     case hiFloat4(Data, DType)
     case d4s4(Data, DType)
-    case nested4(Data, LAMQNestedLoader)
+    case lamq(Data, LAMQPackedLoader)
 
     init?(_ fields: [String: Any], lamqManifest: Data? = nil) throws {
-        if let nested = try LAMQNestedLoader(fields, data: lamqManifest) {
+        if let lamq = try LAMQPackedLoader(fields, data: lamqManifest) {
             var dense = fields
             dense.removeValue(forKey: LAMQUniversalConverter.configKey)
-            self = .nested4(try JSONSerialization.data(withJSONObject: dense), nested)
+            self = .lamq(try JSONSerialization.data(withJSONObject: dense), lamq)
             return
         }
         if let config = try MXFP6NativeLoader.Configuration(fields) {
@@ -153,7 +153,7 @@ enum NativePackedLoader {
     var configData: Data {
         switch self {
         case .mxfp6(let config): config.configData
-        case .hiFloat4(let data, _), .d4s4(let data, _), .nested4(let data, _): data
+        case .hiFloat4(let data, _), .d4s4(let data, _), .lamq(let data, _): data
         }
     }
 
@@ -162,7 +162,7 @@ enum NativePackedLoader {
         case .mxfp6: "MXFP6"
         case .hiFloat4: "HiFloat4"
         case .d4s4: "D4S4"
-        case .nested4: "LAMQ nested4"
+        case .lamq(_, let loader): loader.manifest.target
         }
     }
 
@@ -170,7 +170,7 @@ enum NativePackedLoader {
         from directory: URL, tokenizerLoader: any TokenizerLoader = DefaultTokenizerLoader()
     ) async throws -> ModelContainer? {
         guard let source = try NativeCheckpointConfiguration(in: directory) else { return nil }
-        let manifest = try LAMQNestedLoader.manifestURL(in: directory, fields: source.fields).map {
+        let manifest = try LAMQPackedLoader.manifestURL(in: directory, fields: source.fields).map {
             try HubPathContainment.readContainedFile($0, under: directory)
         }
         guard let loader = try NativePackedLoader(source.fields, lamqManifest: manifest) else { return nil }
@@ -189,7 +189,7 @@ enum NativePackedLoader {
         switch self {
         case .mxfp6(let config):
             try MXFP6NativeLoader.prepareWeights(raw, metadata: metadata, model: model, config: config)
-        case .nested4(_, let loader):
+        case .lamq(_, let loader):
             try loader.prepare(raw, metadata: metadata, model: model, headersOnly: headersOnly)
         case .d4s4(_, let dtype):
             try D4S4NativeLoader.prepareWeights(raw, metadata: metadata, model: model, dtype: dtype)

@@ -293,6 +293,10 @@ package enum LAMQCodebooks {
     }
 
     static func trellisEdgeLUT(method: String, bits: Int, seed: UInt64) -> MLXArray {
+        MLXArray(trellisEdgeValues(method: method, bits: bits, seed: seed))
+    }
+
+    static func trellisEdgeValues(method: String, bits: Int, seed: UInt64) -> [Float] {
         let fanout = 1 << bits
         let edgeCount = 16 * fanout
         let lmBase = gaussianCentroids(count: fanout)
@@ -313,7 +317,7 @@ package enum LAMQCodebooks {
                 vals[edge] = 0.65 * lmBase[c] + 0.35 * fine
             }
         }
-        return MLXArray(vals, [edgeCount])
+        return vals
     }
 }
 

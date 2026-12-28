@@ -4,32 +4,39 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
-struct LAMQNestedLoader {
+struct LAMQPackedLoader {
     let manifest: LAMQPackedManifest
     let dtype: DType
 
-    init?(_ fields: [String: Any], data: Data?) throws {
+    private static let rtr4 = QuantizationTarget.lamqTrellis(bits: 4, variant: .rtr).specString
+
+    private static func metadata(_ fields: [String: Any]) -> [String: Any]? {
         guard let meta = fields[LAMQUniversalConverter.configKey] as? [String: Any],
-              meta["target"] as? String == QuantizationTarget.lamqNested4.specString else { return nil }
+              let target = meta["target"] as? String,
+              target == QuantizationTarget.lamqNested4.specString || target == rtr4 else { return nil }
+        return meta
+    }
+
+    init?(_ fields: [String: Any], data: Data?) throws {
+        guard let meta = Self.metadata(fields) else { return nil }
+        let name = LAMQUniversalConverter.manifestFileName
         guard fields["quantization"] == nil, fields["quantization_config"] == nil,
-              meta["manifest"] as? String == LAMQUniversalConverter.manifestFileName,
-              meta["format"] as? String == LAMQUniversalConverter.formatIdentifier,
-              meta["method"] as? String == "nested4", meta["bits"] as? Int == 4,
-              let data, let decoded = try? JSONDecoder().decode(LAMQPackedManifest.self, from: data),
-              decoded.format == LAMQUniversalConverter.formatIdentifier,
-              decoded.target == QuantizationTarget.lamqNested4.specString,
-              decoded.method == "nested4", decoded.bits == 4,
-              decoded.embedBuckets == meta["embed_buckets"] as? Bool,
+              meta["manifest"] as? String == name, let data else {
+            throw BasaltError.modelConfigurationInvalid(path: name, reason: "missing or conflicting LAMQ configuration")
+        }
+        let decoded = try LAMQUniversalConverter.packedManifest(data, path: name)
+        guard decoded.format == meta["format"] as? String, decoded.target == meta["target"] as? String,
+              decoded.method == meta["method"] as? String, decoded.bits == meta["bits"] as? Int,
+              decoded.embedBuckets == meta["embed_buckets"] as? Bool, decoded.groupSize == 64,
               decoded.quantPlan == meta["quant_plan"] as? String, !decoded.layers.isEmpty else {
-            throw BasaltError.modelConfigurationInvalid(path: "lamq.json", reason: "inconsistent nested4 manifest")
+            throw BasaltError.modelConfigurationInvalid(path: name, reason: "inconsistent LAMQ manifest")
         }
         manifest = decoded
         dtype = HFBlockFP8NativeLoader.resolveTargetDType(from: fields)
     }
 
     static func manifestURL(in directory: URL, fields: [String: Any]) -> URL? {
-        guard let meta = fields[LAMQUniversalConverter.configKey] as? [String: Any],
-              meta["target"] as? String == QuantizationTarget.lamqNested4.specString else { return nil }
+        guard metadata(fields) != nil else { return nil }
         return directory.appending(component: LAMQUniversalConverter.manifestFileName)
     }
 
@@ -39,22 +46,27 @@ struct LAMQNestedLoader {
         var unpacked = raw
         var components = Set(raw.keys.filter { $0.contains(".lamq_") })
         for (path, entry) in manifest.layers {
-            let group = try validate(path, entry: entry, raw: raw)
+            let (codes, scales) = try validate(path, entry: entry, raw: raw)
             components.remove(path + ".lamq_codes")
             components.remove(path + ".lamq_scales")
             unpacked.removeValue(forKey: path + ".lamq_codes")
             unpacked.removeValue(forKey: path + ".lamq_scales")
             let key = path + ".weight"
-            if entry.shape.count != 2 || HFBlockFP8NativeLoader.usesRawLinearWeight(path: path, model: model) {
-                unpacked[key] = try group.dequantize(dtype: dtype)
+            if entry.shape.count != 2 || entry.bits != 4 || HFBlockFP8NativeLoader.usesRawLinearWeight(path: path, model: model) {
+                let dense = try LAMQCodebooks.decodeLinear(codes: codes, scales: scales, entry: entry, dtype: dtype)
+                if !headersOnly { eval(dense) }
+                unpacked[key] = dense
                 continue
             }
-            let codes = LAMQNestedLinear.pack(group.bitPlanes)
-            let scales = group.scales.asType(.float32).reshaped([-1, 1])
-            let signs = LAMQCodebooks.rhtSigns(length: group.columns, seed: entry.seed)
-            if !headersOnly { eval(codes, scales, signs) }
-            unpacked[key] = codes
-            unpacked[path + ".lamq_scales"] = scales
+            let trellis = entry.method == "rtr"
+            let packed = trellis
+                ? codes.view(dtype: .uint32).reshaped([entry.shape[0], entry.shape[1] / 8])
+                : LAMQPackedLinear.packPlanes(codes)
+            let groups = scales.asType(.float32).reshaped([entry.shape[0], -1])
+            let signs = LAMQCodebooks.rhtSigns(length: entry.shape[1], seed: entry.seed)
+            if !headersOnly { eval(packed, groups, signs) }
+            unpacked[key] = packed
+            unpacked[path + ".lamq_scales"] = groups
             unpacked[path + ".lamq_signs"] = signs
         }
         for (path, entry) in manifest.embeddingBuckets ?? [:] {
@@ -71,20 +83,17 @@ struct LAMQNestedLoader {
 
     private func validate(
         _ path: String, entry: LAMQLayerEntry, raw: [String: MLXArray]
-    ) throws -> LAMQNestedPackedWeight {
-        guard !path.isEmpty, entry.method == "nested4", entry.bits == 4, (2 ... 3).contains(entry.shape.count),
-              let columns = entry.shape.last, columns > 0, columns <= Int(Int32.max), columns.isMultiple(of: 8),
+    ) throws -> (MLXArray, MLXArray) {
+        guard let columns = entry.shape.last,
               entry.rhtBlock == LAMQNestedMultiRateWeights.bestRHTBlock(for: columns),
               entry.groupSize == entry.rhtBlock, entry.hasBias == (raw[path + ".bias"] != nil),
+              entry.method == "rtr" || entry.bits == 4,
               raw[path + ".weight"] == nil, raw[path + ".lamq_signs"] == nil,
-              let codes = raw[path + ".lamq_codes"], codes.dtype == .uint8,
-              let scales = raw[path + ".lamq_scales"], scales.dtype == .float16, scales.size > 0,
-              scales.shape == Array(entry.shape.dropLast()), codes.shape == scales.shape + [4, columns / 8] else {
-            throw BasaltError.weightsCorrupted(path: path, reason: "invalid nested4 projection or bit planes")
+              let codes = raw[path + ".lamq_codes"], let scales = raw[path + ".lamq_scales"],
+              entry.matches(codes: codes, scales: scales) else {
+            throw BasaltError.weightsCorrupted(path: path, reason: "invalid LAMQ projection or packed layout")
         }
-        return LAMQNestedPackedWeight(
-            bitPlanes: codes, scales: scales, columns: columns,
-            config: LAMQNestedQuantConfig(rhtSeed: entry.seed, rhtBlock: entry.rhtBlock))
+        return (codes, scales)
     }
 
     private func install(_ weights: [String: MLXArray], in model: any LanguageModel) throws {
@@ -92,15 +101,20 @@ struct LAMQNestedLoader {
         var updates: [(String, Module)] = []
         for key in weights.keys.sorted() where key.hasSuffix(".lamq_signs") {
             let path = String(key.dropLast(".lamq_signs".count))
+            let trellis = manifest.method == "rtr"
             guard let linear = leaves[path] as? Linear,
                   let codes = weights[path + ".weight"], codes.dtype == .uint32,
                   let scales = weights[path + ".lamq_scales"], let signs = weights[key],
                   linear.shape.1.isMultiple(of: 8), codes.shape == [linear.shape.0, linear.shape.1 / 8],
-                  scales.shape == [linear.shape.0, 1], signs.shape == [linear.shape.1] else {
-                throw BasaltError.weightsCorrupted(path: path, reason: "nested4 layer does not match model")
+                  signs.shape == [linear.shape.1] else {
+                throw BasaltError.weightsCorrupted(path: path, reason: "LAMQ layer does not match model")
             }
             let block = LAMQNestedMultiRateWeights.bestRHTBlock(for: linear.shape.1)
-            updates.append((path, LAMQNestedLinear(weight: codes, scales: scales, signs: signs, block: block, bias: linear.bias)))
+            guard scales.shape == [linear.shape.0, trellis ? linear.shape.1 / block : 1] else {
+                throw BasaltError.weightsCorrupted(path: path, reason: "LAMQ group scales do not match model")
+            }
+            updates.append((path, LAMQPackedLinear(
+                weight: codes, scales: scales, signs: signs, block: block, bias: linear.bias, trellis: trellis)))
         }
         try FlintModel.applyLeafModuleUpdatesChecked(updates, in: model)
     }
@@ -113,7 +127,7 @@ struct LAMQNestedLoader {
               limits.count == 4, limits.first == 0, limits.last == entry.shape[0],
               entry.bucketBits == [8, 4, 2], entry.shape[1] > 0, entry.shape[1].isMultiple(of: 8),
               entry.groupSize == LAMQNestedMultiRateWeights.bestRHTBlock(for: entry.shape[1]) else {
-            throw BasaltError.weightsCorrupted(path: path, reason: "invalid nested4 embedding metadata")
+            throw BasaltError.weightsCorrupted(path: path, reason: "invalid LAMQ embedding metadata")
         }
         let width = entry.shape[1]
         var slices: [MLXArray] = []
@@ -124,7 +138,7 @@ struct LAMQNestedLoader {
                   let scales = arrays.removeValue(forKey: base + "_scales"), scales.dtype == .float16,
                   codes.shape == [limits[index + 1] - limits[index], width / 8, bits],
                   scales.shape == [codes.dim(0), width / entry.groupSize] else {
-                throw BasaltError.weightsCorrupted(path: path, reason: "invalid nested4 embedding bucket")
+                throw BasaltError.weightsCorrupted(path: path, reason: "invalid LAMQ embedding bucket")
             }
             components.remove(base + "_codes")
             components.remove(base + "_scales")
