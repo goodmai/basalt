@@ -555,6 +555,7 @@ extension ContiguousExpertPrefetcherTests {
         await prefetcher.drainInFlight()
         await prefetcher.registerRanges([second])
         #expect(await prefetcher.takePrefetchedBytes(for: key) == pages[1])
+        _ = await prefetcher.observeLayerRouting(layer: 1, routedExperts: [1])
         _ = await prefetcher.scheduleNextLayerPrefetch(request)
         await prefetcher.drainInFlight()
         try #require(await prefetcher.stagedKeys == [key])
