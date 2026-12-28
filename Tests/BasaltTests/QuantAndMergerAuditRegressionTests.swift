@@ -91,8 +91,9 @@ struct QATAndW4A8AuditRegressionTests {
     func symlinkedShardsResolveTargetSizes() throws {
         let root = FileManager.default.temporaryDirectory.appending(component: "audit-sym-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
-        let blobs = root.appending(component: "blobs")
-        let snap = root.appending(component: "snapshot")
+        let repo = root.appending(component: "models--fixture--w4a8")
+        let blobs = repo.appending(component: "blobs")
+        let snap = repo.appending(path: "snapshots/abc")
         try FileManager.default.createDirectory(at: blobs, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: snap, withIntermediateDirectories: true)
 
@@ -106,11 +107,20 @@ struct QATAndW4A8AuditRegressionTests {
             ],
             url: blobURL
         )
-        try FileManager.default.createSymbolicLink(at: snap.appending(component: "model.safetensors"), withDestinationURL: blobURL)
+        try FileManager.default.createSymbolicLink(
+            atPath: snap.appending(component: "model.safetensors").path,
+            withDestinationPath: "../../blobs/shard.safetensors")
 
         #expect(InjectedBiasLoader.safetensorsBiasKeys(in: snap) == ["layer.bias"])
         #expect(StaticW4A8NativeLoader.actScaleShapes(in: snap) == ["layer": [64]])
         #expect(MACaQNativeLoader.safetensorsScaleKeys(in: snap) == ["layer.scales"])
+
+        let outside = repo.appending(component: "snapshot")
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: outside.appending(component: "model.safetensors"), withDestinationURL: blobURL)
+        #expect(InjectedBiasLoader.safetensorsBiasKeys(in: outside).isEmpty)
+        #expect(StaticW4A8NativeLoader.actScaleShapes(in: outside).isEmpty)
+        #expect(MACaQNativeLoader.safetensorsScaleKeys(in: outside).isEmpty)
     }
 
     @Test("StaticW4A8Calibrator handles unhit layers under perGroup and installs over SmallMQuantizedLinear")
@@ -265,6 +275,25 @@ struct QATAndW4A8AuditRegressionTests {
         let expected = mac(actOnce)
         eval(cached, expected)
         #expect(abs(cached.asType(.float32) - expected.asType(.float32)).max().item(Float.self) < 1e-2)
+    }
+}
+
+extension QATAndW4A8AuditRegressionTests {
+    @Test("Static W4A8 reads activation scales only from the indexed checkpoint shards")
+    func selectedActivationScaleShapes() throws {
+        let root = FileManager.default.temporaryDirectory.appending(component: "audit-index-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let nested = root.appending(component: "weights")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        let scales = MLXArray.ones([32], dtype: .float32)
+        try save(arrays: ["proj.act_scales": scales], url: nested.appending(component: "part.safetensors"))
+        try save(arrays: ["unused.act_scales": scales], url: root.appending(component: "model.safetensors"))
+        let map = ["weight_map": ["proj.act_scales": "weights/part.safetensors"]]
+        let index = root.appending(component: "model.safetensors.index.json")
+        try JSONEncoder().encode(map).write(to: index)
+        #expect(StaticW4A8NativeLoader.actScaleShapes(in: root) == ["proj": [32]])
+        try JSONEncoder().encode(["weight_map": ["other": "../outside.safetensors"]]).write(to: index)
+        #expect(StaticW4A8NativeLoader.actScaleShapes(in: root).isEmpty)
     }
 }
 

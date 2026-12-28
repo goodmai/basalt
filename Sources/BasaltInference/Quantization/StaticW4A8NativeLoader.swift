@@ -53,20 +53,7 @@ package enum StaticW4A8NativeLoader {
     }
 
     package static func actScaleShapes(in directory: URL) -> [String: [Int]] {
-        let fm = FileManager.default
-        let files = ((try? fm.contentsOfDirectory(atPath: directory.path)) ?? [])
-            .filter { $0.hasSuffix(".safetensors") && !$0.hasPrefix(".") }
-            .sorted()
-        var found: [String: [Int]] = [:]
-        for name in files {
-            let url = directory.appending(component: name).resolvingSymlinksInPath()
-            let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
-            guard case .success(let header) = ModelInspector.readSafetensors(at: url, fileSize: size) else { continue }
-            for (key, meta) in header.tensors where key.hasSuffix(".act_scales") {
-                found[String(key.dropLast(".act_scales".count))] = meta.shape
-            }
-        }
-        return found
+        BaseConfiguration.PerLayerQuantization.safetensorsHeaderSummary(in: directory).activationScaleShapes
     }
 
     package static func actScaleKeys(in directory: URL) -> Set<String> {
@@ -78,7 +65,8 @@ package enum StaticW4A8NativeLoader {
         tokenizerLoader: any TokenizerLoader
     ) async throws -> ModelContainer? {
         let manifest = try manifest(in: directory)
-        let actShapes = actScaleShapes(in: directory)
+        let headerSummary = BaseConfiguration.PerLayerQuantization.safetensorsHeaderSummary(in: directory)
+        let actShapes = headerSummary.activationScaleShapes
         guard manifest != nil || !actShapes.isEmpty else { return nil }
         let rawConfig = try Data(contentsOf: directory.appending(component: "config.json"))
         guard let json = (try? JSONSerialization.jsonObject(with: rawConfig)) as? [String: Any],
@@ -91,11 +79,11 @@ package enum StaticW4A8NativeLoader {
                 reason: "static W4A8 checkpoint requires model_type and quantization config")
         }
         await MLXInferenceEngine.registerAliases()
-        let headerSummary = BaseConfiguration.PerLayerQuantization.safetensorsHeaderSummary(in: directory)
         var failure: (any Error)?
         for family in ExpertStreamingLoader.families where await family.types.contains(modelType) {
             do {
                 let model = try await family.types.createModel(configuration: rawConfig, modelType: modelType)
+                try MLXInferenceEngine.preflightFrontier2027Checkpoint(model: model, headerSummary: headerSummary)
                 try InjectedBiasLoader.installIfPresent(in: directory, model: model)
                 try install(in: model, perLayer: perLayer, actScaleShapes: actShapes)
                 try perLayer.installUntouchedQuantized(

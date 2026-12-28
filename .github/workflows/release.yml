@@ -11,12 +11,6 @@ on:
         required: false
         type: string
 
-# Re-cutting a tag never cancels a running release (a newer re-cut replaces a pending one):
-# a cancelled run can leave a tag that has no Release.
-concurrency:
-  group: release-${{ github.event.inputs.tag || github.ref }}
-  cancel-in-progress: false
-
 permissions: {}
 
 jobs:
@@ -40,15 +34,15 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           TAG="$INPUT_TAG"
-          if [ -z "$TAG" ] && [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            TAG="${{ github.ref_name }}"
+          if [ -z "$TAG" ] && [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG="$GITHUB_REF_NAME"
           fi
           if [ -z "$TAG" ]; then
-            TAG=$(git ls-remote --tags --sort=-v:refname "https://github.com/$REPO.git" 'refs/tags/v*' \
-              | grep -v '\^{}$' | head -n1 | sed 's|.*refs/tags/||')
+            TAG=$(git ls-remote --tags --refs --sort=-v:refname "https://github.com/$REPO.git" 'refs/tags/v*' \
+              | awk 'NR==1 {sub(/^refs\/tags\//, "", $2); print $2}')
           fi
-          if [ -z "$TAG" ]; then
-            echo "::error::Could not determine target release tag"
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?(\+[A-Za-z0-9.-]+)?$ ]]; then
+            echo "::error::Expected a version tag such as v0.25.0"
             exit 1
           fi
           SHA=$(git ls-remote --tags "https://github.com/$REPO.git" "refs/tags/${TAG}^{}" | awk '{print $1}' | head -n1)
@@ -86,7 +80,6 @@ jobs:
   colab-trainer-linux:
     name: Build Colab Orchestrator (Linux x86_64 static)
     needs: main-tests
-    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     container:
       image: swift:6.4.2-noble
@@ -136,7 +129,9 @@ jobs:
   release:
     name: Build and Release
     needs: [main-tests, colab-trainer-linux]
-    if: ${{ !cancelled() }}
+    concurrency:
+      group: release-${{ needs.main-tests.outputs.tag }}
+      cancel-in-progress: false
     runs-on: xcode-27
     timeout-minutes: 180
     env:
@@ -208,7 +203,7 @@ jobs:
           swift scripts/bundle_app.swift --bin "$(swift build -c release --show-bin-path)" --out .build/Basalt.app \
             --identity "$MAC_SIGNING_IDENTITY" --notarize "$MAC_NOTARY_PROFILE"
           echo "zip=.build/Basalt-$VERSION.zip" >> "$GITHUB_OUTPUT"
-          echo "sha=$(shasum -a 256 .build/Basalt-$VERSION.zip | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          echo "sha=$(shasum -a 256 ".build/Basalt-$VERSION.zip" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
 
       - name: Generate Software Bill of Materials (SBOM)
         run: |
@@ -284,11 +279,21 @@ jobs:
 
       - name: Hash the source tarball
         id: pkg
+        env:
+          REPO: ${{ github.repository }}
+          VERSION: ${{ needs.main-tests.outputs.tag }}
+          PINNED_SHA: ${{ needs.main-tests.outputs.sha }}
         run: |
-          VERSION=${{ needs.main-tests.outputs.tag }}
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          curl -sL "https://github.com/${{ github.repository }}/archive/refs/tags/${VERSION}.tar.gz" -o source.tar.gz
-          echo "tarball_sha=$(shasum -a 256 source.tar.gz | awk '{print $1}')" >> $GITHUB_OUTPUT
+          set -euo pipefail
+          curl -fsSL --retry 3 "https://github.com/$REPO/archive/refs/tags/$VERSION.tar.gz" -o source.tar.gz
+          ARCHIVE_SHA=$(gzip -dc source.tar.gz | { git get-tar-commit-id && cat >/dev/null; })
+          if [ -z "$ARCHIVE_SHA" ] || [ "$ARCHIVE_SHA" != "$PINNED_SHA" ]; then
+            echo "::error::Downloaded source archive does not match the pinned commit for $VERSION"
+            exit 1
+          fi
+          TARBALL_SHA=$(shasum -a 256 source.tar.gz | awk '{print $1}')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tarball_sha=$TARBALL_SHA" >> "$GITHUB_OUTPUT"
 
       # Published before the formula step: a failing formula push must never leave a tag
       # without its Release (the verify step below still turns the run red).
@@ -358,11 +363,11 @@ jobs:
           fi
           if git diff --quiet HEAD -- Formula/basalt.rb Casks; then
             # Empty branch: verify main, never a stale release/formula-* left by an earlier cut.
-            echo "branch=" >> $GITHUB_OUTPUT
+            echo "branch=" >> "$GITHUB_OUTPUT"
             echo "formula already points at ${VERSION}"
             exit 0
           fi
-          echo "branch=$BRANCH" >> $GITHUB_OUTPUT
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add Formula/basalt.rb

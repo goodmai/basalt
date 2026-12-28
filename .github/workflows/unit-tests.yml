@@ -99,6 +99,7 @@ jobs:
           ARGS=(
             "$RUNNER_TEMP/test-attachments"
             "$RUNNER_TEMP/xunit.xml"
+            --skip-build
             --skip '^(BasaltTests\.(CheckersTests|ChessTests|ChessPuzzleTests|Chess960Tests|Draughts100Tests|EnvContractTests|EnvPrimitiveTests|RubikCubeTests|RubikCubeMultiTests|PhaseOneDataTests|TrajectoryPoolAndReplayTests|PhaseOneScheduleTests|PhaseOneMLXAndBankTests|PhaseOneAcceptanceTests|PhaseOneBankAcceptanceTests|SystemTwoExpertsAndRouterTests|ProtocolTreeAndMotivationTests|GumbelMuZeroTests|ExternalBenchmarkHarnessTests|TSv4ModelUpgradesTests|SearchRuntimeTests|RapidChessTests|OraclesAndSignificanceTests|PhaseTwoThreeAndActorTests|SolverExtendedMetricsTests|SolverCheckpointLoaderTests|FFNSplitBenchmarkTests|FFNSyncBenchmarkTests|GGUFKernelBenchmarkTests|LearnedLevelsKernelBenchmarkTests|NF4KernelBenchmarkTests|PipelineBudgetBenchmarkTests|PromptCacheDiskBenchmarkTests|QuestKernelBenchmarkTests|SidecarDecodeDropBenchmarkTests|SmallMKernelBenchmarkTests|SmallMQuantizedMatmulBenchmarkTests|SystemOneBudgetBenchmarkTests|VisionCopyBenchmarkTests|ZonedKVCacheBenchmarkTests)/|BasaltCoreTests\.(Chess960Tests|Draughts100Tests|EnvContractTests|RubikCubeTests|RubikCubeMultiTests)/|BasaltKernelAuditTests\.|BasaltBenchmarkTests\.)'
           )
           if [ "$EVENT_NAME" != "pull_request" ]; then
@@ -211,6 +212,7 @@ jobs:
           ARGS=(
             "$RUNNER_TEMP/test-attachments"
             "$RUNNER_TEMP/xunit.xml"
+            --skip-build
             --no-coverage
             --skip '^(BasaltTests\.(CheckersTests|ChessTests|ChessPuzzleTests|Chess960Tests|Draughts100Tests|EnvContractTests|EnvPrimitiveTests|RubikCubeTests|RubikCubeMultiTests|PhaseOneDataTests|TrajectoryPoolAndReplayTests|PhaseOneScheduleTests|PhaseOneMLXAndBankTests|PhaseOneAcceptanceTests|PhaseOneBankAcceptanceTests|SystemTwoExpertsAndRouterTests|ProtocolTreeAndMotivationTests|GumbelMuZeroTests|ExternalBenchmarkHarnessTests|TSv4ModelUpgradesTests|SearchRuntimeTests|RapidChessTests|OraclesAndSignificanceTests|PhaseTwoThreeAndActorTests|SolverExtendedMetricsTests|SolverCheckpointLoaderTests|FFNSplitBenchmarkTests|FFNSyncBenchmarkTests|GGUFKernelBenchmarkTests|LearnedLevelsKernelBenchmarkTests|NF4KernelBenchmarkTests|PipelineBudgetBenchmarkTests|PromptCacheDiskBenchmarkTests|QuestKernelBenchmarkTests|SidecarDecodeDropBenchmarkTests|SmallMKernelBenchmarkTests|SmallMQuantizedMatmulBenchmarkTests|SystemOneBudgetBenchmarkTests|VisionCopyBenchmarkTests|ZonedKVCacheBenchmarkTests)/|BasaltCoreTests\.(Chess960Tests|Draughts100Tests|EnvContractTests|RubikCubeTests|RubikCubeMultiTests)/|BasaltKernelAuditTests\.|BasaltBenchmarkTests\.)'
           )

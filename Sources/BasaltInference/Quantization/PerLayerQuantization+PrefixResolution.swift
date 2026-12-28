@@ -9,6 +9,7 @@ package struct SafetensorsHeaderSummary: Sendable {
     package var allKeys: [String] = []
     package var scaleKeys: Set<String> = []
     package var globalScaleKeys: Set<String> = []
+    package var activationScaleShapes: [String: [Int]] = [:]
     package var unreadableShards: [String] = []
     package var unsafeIndexedShards: [String] = []
     package var needsVLMQwen35SanitizeWithMLXFormat: Bool = false
@@ -177,6 +178,9 @@ extension BaseConfiguration.PerLayerQuantization {
             for (key, tensor) in hdr.tensors {
                 summary.allKeys.append(key)
                 if key.hasSuffix(".scales") { summary.scaleKeys.insert(key) }
+                if key.hasSuffix(".act_scales") {
+                    summary.activationScaleShapes[String(key.dropLast(".act_scales".count))] = tensor.shape
+                }
                 if key.hasSuffix(".global_scale") { summary.globalScaleKeys.insert(key) }
                 if isMLX, Qwen35MoEUnfusedLoader.isUnsanitizedVLMQwen35Tensor(key: key, shape: tensor.shape) {
                     summary.needsVLMQwen35SanitizeWithMLXFormat = true
