@@ -168,7 +168,10 @@ extension NeutrinoFV51MetalKernels {
     public static func validateVQMoEMeta(
         _ metaWords: [UInt32], numExperts: Int, geometry: NeutrinoFV51MoEGeometry, payloadBytes: UInt64
     ) throws(NeutrinoFV51Error) {
-        guard numExperts > 0, metaWords.count == numExperts * 4 else { throw .invalidDimensions(name: "vq_moe.meta", shape: [metaWords.count, numExperts]) }
+        guard numExperts > 0, numExperts <= Int32.max, metaWords.count == numExperts * 4,
+              geometry.outFeatures > 0, geometry.outFeatures <= Int32.max else {
+            throw .invalidDimensions(name: "vq_moe.meta", shape: [metaWords.count, numExperts, geometry.outFeatures])
+        }
         for e in 0 ..< numExperts {
             let b = e * 4
             let (offset, bpr, stepBits) = (UInt64(metaWords[b]) | (UInt64(metaWords[b + 1]) << 32), Int(metaWords[b + 2]), Int(metaWords[b + 3]))

@@ -32,48 +32,6 @@ public enum Inkling2NeutrinoRuntimeError: Error, Sendable, Equatable, CustomStri
     }
 }
 
-public struct Inkling2NeutrinoGeometry: Sendable, Codable, Equatable {
-    public let numLayers: Int, hiddenSize: Int, loopCoreStart: Int, loopCoreEnd: Int, loopPasses: Int, numExperts: Int
-
-    public init(numLayers: Int, hiddenSize: Int, loopCoreStart: Int, loopCoreEnd: Int, loopPasses: Int, numExperts: Int) {
-        (self.numLayers, self.hiddenSize, self.loopCoreStart) = (numLayers, hiddenSize, loopCoreStart)
-        (self.loopCoreEnd, self.loopPasses, self.numExperts) = (loopCoreEnd, loopPasses, numExperts)
-    }
-
-    init(configuration: Inkling2Configuration) {
-        self.init(
-            numLayers: configuration.layers, hiddenSize: configuration.hiddenSize,
-            loopCoreStart: configuration.loop?.coreStart ?? 0, loopCoreEnd: configuration.loop?.coreEnd ?? 0,
-            loopPasses: configuration.loop?.numPasses ?? 1, numExperts: configuration.experts
-        )
-    }
-
-    public init(model: Inkling2Model) { self.init(configuration: model.config) }
-
-    public static let neutrino2 = Inkling2NeutrinoGeometry(
-        numLayers: 24, hiddenSize: 2304, loopCoreStart: 6, loopCoreEnd: 18, loopPasses: 3, numExperts: 128
-    )
-
-    public var coreRange: Range<Int> { loopCoreStart ..< loopCoreEnd }
-    public var coreExitLayer: Int { loopCoreEnd - 1 }
-    public var totalVisits: Int { numLayers + max(0, loopPasses - 1) * max(0, loopCoreEnd - loopCoreStart) }
-    public var coreExitTapVisits: [Int] {
-        let len = max(0, loopCoreEnd - loopCoreStart)
-        return len > 0 && loopPasses > 0 ? (1 ... loopPasses).map { loopCoreStart + $0 * len - 1 } : []
-    }
-    public var fourTapVisitIds: [Int] { coreExitTapVisits + [totalVisits] }
-
-    public func validated() throws(Inkling2NeutrinoRuntimeError) -> Inkling2NeutrinoGeometry {
-        guard numLayers > 0, hiddenSize > 0, numExperts >= 0 else {
-            throw .invalidGeometry("layers=\(numLayers), hidden=\(hiddenSize), experts=\(numExperts)")
-        }
-        guard loopCoreStart >= 0, loopCoreStart < loopCoreEnd, loopCoreEnd <= numLayers, loopPasses >= 1 else {
-            throw .invalidGeometry("loop core \(loopCoreStart)..<\(loopCoreEnd) x \(loopPasses) invalid for \(numLayers) layers")
-        }
-        return self
-    }
-}
-
 fileprivate enum NeutrinoTensorChecks {
     static func requireRealFloat(_ array: MLXArray, name: String) throws(Inkling2NeutrinoRuntimeError) {
         guard array.dtype == .float16 || array.dtype == .bfloat16 || array.dtype == .float32 else {
