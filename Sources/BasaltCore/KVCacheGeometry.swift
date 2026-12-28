@@ -169,6 +169,7 @@ public struct KVCacheGeometry: Sendable, Equatable {
     public let fixedStateBytes: Int64
     public let quantizedGroupSize: Int
     public let isFromConfig: Bool
+    public private(set) var lastKV: LastKVChunkPlanCore?
 
     public static let activationBytes = 2.0
     public static let defaultQuantizedGroupSize = 64
@@ -191,7 +192,7 @@ public struct KVCacheGeometry: Sendable, Equatable {
     }
 
     public func bytesPerToken(_ precision: KVPrecision?) -> Double {
-        guard let precision else { return elementsPerToken * Self.activationBytes }
+        guard lastKV == nil, let precision else { return elementsPerToken * Self.activationBytes }
         if precision.isGaugeRoPE { return KVPrecision.gaugeRoPEBudgetVsK8v4 * bytesPerToken(.k8v4) }
         if precision.isK2V1 { return k2v1BytesPerToken(spillsToDisk: precision.spillsToDisk) }
         if let wave26Bytes = wave26BytesPerToken(precision) { return wave26Bytes }
@@ -232,6 +233,11 @@ public struct KVCacheGeometry: Sendable, Equatable {
 
     public init?(config root: [String: Any]) {
         let c = root["text_config"] as? [String: Any] ?? root
+        if LastKVConfiguration.identifies(c) || LastKVConfiguration.identifies(root) {
+            guard let config = LastKVConfiguration.read(c, root: root) else { return nil }
+            self = Self(lastKV: config)
+            return
+        }
         if let xlstm = Self.xlstmGeometry(c) { self = xlstm; return }
         if let recurrent = Self.recurrentModelGeometry(c) ?? Self.photonGeometry(c) { self = recurrent; return }
         guard let layers = (c["num_hidden_layers"] as? Int) ?? (c["depth"] as? Int), (1 ... Self.maxDimension).contains(layers),
@@ -313,73 +319,20 @@ public struct KVCacheGeometry: Sendable, Equatable {
         fromConfig.withLock { $0[key] = (modified, read) }
         return read
     }
+}
 
-    public func bytes(tokens: TokenCount, kvPrecision: KVPrecision? = nil, zones: KVZones? = nil) -> ByteCount {
-        let t = Double(max(0, tokens.rawValue))
-        let windowed = window > 0 ? min(t, Double(window)) : t
-        let exact = kvPrecision == nil ? t : min(t, Double(zones?.maxFullPrecisionTokens ?? 0))
-        let middle = Double(zones?.keptMiddleTokens(Int(t - exact)) ?? Int(t - exact))
-        let growing = exact * bytesPerToken(nil) + middle * bytesPerToken(zones?.middleStaysFullPrecision == true ? nil : kvPrecision)
-        return ByteCount(Int64(growing + windowedElementsPerToken * windowed * Self.activationBytes) + fixedStateBytes)
-    }
-
-    public func conversionPeakBytes(tokens: TokenCount, kvPrecision: KVPrecision?, zones: KVZones? = nil) -> ByteCount {
-        guard kvPrecision != nil, zones == nil else { return bytes(tokens: tokens, kvPrecision: kvPrecision, zones: zones) }
-        let quantizedCopy = Double(max(0, tokens.rawValue)) * bytesPerToken(kvPrecision)
-        return bytes(tokens: tokens) + ByteCount(Int64(quantizedCopy))
-    }
-
-    public func maxPromptTokens(fitting budget: ByteCount, kvPrecision: KVPrecision?, zones: KVZones? = nil) -> TokenCount {
-        let unquantized = maxTokens(fitting: budget)
-        guard kvPrecision != nil else { return unquantized }
-        if zones != nil { return maxTokens(fitting: budget, kvPrecision: kvPrecision, zones: zones) }
-        var fits = 0
-        var tooMany = unquantized.rawValue + 1
-        while tooMany - fits > 1 {
-            let mid = fits + (tooMany - fits) / 2
-            if conversionPeakBytes(tokens: TokenCount(mid), kvPrecision: kvPrecision) <= budget { fits = mid } else { tooMany = mid }
-        }
-        return TokenCount(fits)
-    }
-
-    public func maxTokens(
-        fitting budget: ByteCount, kvPrecision: KVPrecision?, promptTokens: TokenCount, quantizedKVStart: Int = defaultQuantizedKVStart,
-        zones: KVZones? = nil
-    ) -> TokenCount {
-        if zones != nil { return maxTokens(fitting: budget, kvPrecision: kvPrecision, zones: zones) }
-        let unquantized = maxTokens(fitting: budget)
-        guard kvPrecision != nil, unquantized.rawValue > quantizedKVStart else { return unquantized }
-        let convertedAt = TokenCount(max(promptTokens.rawValue, quantizedKVStart + 1))
-        guard conversionPeakBytes(tokens: convertedAt, kvPrecision: kvPrecision) <= budget else { return TokenCount(quantizedKVStart) }
-        return maxTokens(fitting: budget, kvPrecision: kvPrecision)
-    }
-
-    public func maxTokens(fitting budget: ByteCount, kvPrecision: KVPrecision? = nil, zones: KVZones?) -> TokenCount {
-        let uniform = maxTokens(fitting: budget, kvPrecision: kvPrecision).rawValue
-        guard kvPrecision != nil, let zones, uniform < Int(Int32.max) else { return TokenCount(uniform) }
-        var fits = min(uniform, maxTokens(fitting: budget).rawValue)
-        var tooMany = Int(min(Double(uniform) / (1 - zones.evictedMiddleFraction), Double(Int32.max))) + 1
-        while tooMany - fits > 1 {
-            let mid = fits + (tooMany - fits) / 2
-            if bytes(tokens: TokenCount(mid), kvPrecision: kvPrecision, zones: zones) <= budget { fits = mid } else { tooMany = mid }
-        }
-        return TokenCount(fits)
-    }
-
-    public func maxTokens(fitting budget: ByteCount, kvPrecision: KVPrecision? = nil) -> TokenCount {
-        let room = Double(budget.rawValue - fixedStateBytes)
-        guard room > 0 else { return 0 }
-        let growing = bytesPerToken(kvPrecision)
-        let windowed = windowedElementsPerToken * Self.activationBytes
-        let tokens: Double
-        if window > 0, windowed > 0, room >= (growing + windowed) * Double(window) {
-            tokens = growing > 0 ? Double(window) + (room - (growing + windowed) * Double(window)) / growing : .infinity
-        } else {
-            tokens = growing + windowed > 0 ? room / (growing + windowed) : .infinity
-        }
-        return TokenCount(Int(min(tokens, Double(Int32.max))))
+extension KVCacheGeometry {
+    public init(lastKV config: LastKVConfiguration) {
+        let plan = LastKVChunkPlanCore(config)
+        let keys = Double(config.numKeyValueHeads * config.headDim)
+        self.init(
+            elementsPerToken: 2 * keys, keyElementsPerToken: keys, windowedElementsPerToken: 0,
+            window: 0, fixedStateBytes: plan.ringBytes, quantizedGroupSize: Self.defaultQuantizedGroupSize
+        )
+        lastKV = plan
     }
 }
+
 
 extension KVCacheGeometry {
     private func k2v1BytesPerToken(spillsToDisk: Bool) -> Double {
@@ -587,7 +540,9 @@ public struct KVZones: Sendable, Equatable {
         return zones
     }
 
-    public var maxFullPrecisionTokens: Int { sinkTokens + windowTokens + migrationStep - 1 }
+    public var maxFullPrecisionTokens: Int {
+        Int(clamping: Int128(sinkTokens) + Int128(windowTokens) + Int128(migrationStep) - 1)
+    }
 
     public func keptMiddleTokens(_ middle: Int) -> Int {
         middle - Int((Double(middle) * evictedMiddleFraction).rounded(.down))

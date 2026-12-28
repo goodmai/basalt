@@ -15,7 +15,7 @@ let usage = """
       bus.swift gpu release                               give the GPU back
       bus.swift run [--claim <what>] [--minutes <n>] [--ref <id>] -- <command...>
                                                           wait until no other agent holds the machine, then run the command;
-                                                          with --claim, hold the claim (renewed while the command runs) and release it at the end
+                                                          with --claim, serialize by run even for the same agent, renew while running and release at exit
       bus.swift agents                                    known agents
       bus.swift install                                   (run as `swift bus.swift install`) build, sign and atomically install the binary
       bus.swift --self-test                               check the log, cursors, the GPU rule and wake-up without touching the real bus
@@ -27,14 +27,15 @@ let usage = """
     """
 
 struct Event: Codable, Equatable {
-    var seq: Int
-    var ts: String
+    var seq = 0
+    var ts = ""
     var from: String
     var to: String
     var type: String
     var text: String
     var ref: String?
     var minutes: Int?
+    var runID: UUID?
 
     var line: String {
         "[\(ts)] #\(seq) \(from) → \(to) \(type)\(ref.map { " (\($0))" } ?? ""): \(text)"
@@ -65,28 +66,25 @@ struct GPUState: Equatable {
     var holder: String?
     var what = ""
     var until: Date?
+    var runID: UUID?
 
-    func heldByOther(than agent: String, at now: Date) -> Bool {
-        guard let holder, holder != agent, let until else { return false }
+    func heldByOther(than agent: String, runID: UUID? = nil, at now: Date) -> Bool {
+        guard let holder, holder != agent || self.runID != runID, let until else { return false }
         return until > now
     }
 }
 
 enum Reducer {
-    static let stamp: ISO8601DateFormatter = {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter
-    }()
+    static let stamp = Date.ISO8601FormatStyle()
 
     static func gpu(_ events: [Event]) -> GPUState {
         events.reduce(into: GPUState()) { state, event in
             switch event.type {
             case "gpu.claim":
-                let start = stamp.date(from: event.ts) ?? .distantPast
-                if state.heldByOther(than: event.from, at: start) { break }
-                state = GPUState(holder: event.from, what: event.text, until: start.addingTimeInterval(Double(event.minutes ?? 60) * 60))
-            case "gpu.release" where state.holder == event.from:
+                let start = (try? stamp.parse(event.ts)) ?? .distantPast
+                if state.heldByOther(than: event.from, runID: event.runID, at: start) { break }
+                state = GPUState(holder: event.from, what: event.text, until: start.addingTimeInterval(Double(event.minutes ?? 60) * 60), runID: event.runID)
+            case "gpu.release" where state.holder == event.from && state.runID == event.runID:
                 state = GPUState()
             default:
                 break
@@ -113,7 +111,7 @@ enum Reducer {
             if event.type == "ci.idle", event.ref == nil { busy = busy.filter { $0.value.from != event.from } }
         }
         return busy.values
-            .filter { (stamp.date(from: $0.ts) ?? .distantPast).addingTimeInterval(40 * 60) > now }
+            .filter { ((try? stamp.parse($0.ts)) ?? .distantPast).addingTimeInterval(40 * 60) > now }
             .sorted { $0.seq < $1.seq }
     }
 
@@ -150,16 +148,16 @@ struct Bus {
     func seenFile(_ agent: String) -> URL { root.appendingPathComponent("seen-\(agent)") }
 
     func markSeen(_ agent: String, now: Date = Date()) {
-        try? Reducer.stamp.string(from: now).write(to: seenFile(agent), atomically: true, encoding: .utf8)
+        try? Reducer.stamp.format(now).write(to: seenFile(agent), atomically: true, encoding: .utf8)
     }
 
     func seen(_ events: [Event]) -> [String: Date] {
-        var seen = Reducer.lastSeen(events).compactMapValues { Reducer.stamp.date(from: $0.ts) }
+        var seen = Reducer.lastSeen(events).compactMapValues { try? Reducer.stamp.parse($0.ts) }
         let names = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
         for name in names where name.hasPrefix("seen-") {
             let agent = String(name.dropFirst(5))
             guard let text = try? String(contentsOf: root.appendingPathComponent(name), encoding: .utf8),
-                  let date = Reducer.stamp.date(from: text.trimmingCharacters(in: .whitespacesAndNewlines)) else { continue }
+                  let date = try? Reducer.stamp.parse(text.trimmingCharacters(in: .whitespacesAndNewlines)) else { continue }
             seen[agent] = max(seen[agent] ?? .distantPast, date)
         }
         return seen
@@ -184,33 +182,50 @@ struct Bus {
 
     @discardableResult
     func append(from: String, to: String, type: String, text: String, ref: String? = nil, minutes: Int? = nil, now: Date = Date()) throws -> Event {
+        try publish(Event(from: from, to: to, type: type, text: text, ref: ref, minutes: minutes), at: now)
+    }
+
+    @discardableResult
+    func publish(_ request: Event, at now: Date? = nil) throws -> Event {
+        let type = request.type
         guard Names.types.contains(type) else {
             throw Failure(message: "unknown event type '\(type)' (one of: \(Names.types.sorted().joined(separator: ", ")))", code: 2)
         }
-        let descriptor = open(log.path, O_WRONLY | O_APPEND | O_CREAT, 0o600)
+        return try withLockedLog { descriptor in
+            var event = request
+            event.seq = (events().last?.seq ?? 0) + 1
+            event.ts = Reducer.stamp.format(now ?? Date())
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            var line = try encoder.encode(event)
+            line.append(0x0A)
+            let written = line.withUnsafeBytes { write(descriptor, $0.baseAddress, $0.count) }
+            guard written == line.count else { throw Failure(message: "short write to \(log.path)", code: 1) }
+            notify_post(Self.channel)
+            return event
+        }
+    }
+
+    private func withLockedLog<T>(_ operation: (Int32) throws -> T) throws -> T {
+        let descriptor = open(log.path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o600)
         guard descriptor >= 0 else { throw Failure(message: "cannot open \(log.path): \(String(cString: strerror(errno)))", code: 1) }
         defer { close(descriptor) }
         guard flock(descriptor, LOCK_EX) == 0 else { throw Failure(message: "cannot lock \(log.path)", code: 1) }
         defer { flock(descriptor, LOCK_UN) }
-        let event = Event(
-            seq: (events().last?.seq ?? 0) + 1, ts: Reducer.stamp.string(from: now), from: from, to: to, type: type, text: text, ref: ref, minutes: minutes)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        var line = try encoder.encode(event)
-        line.append(0x0A)
-        let written = line.withUnsafeBytes { write(descriptor, $0.baseAddress, $0.count) }
-        guard written == line.count else { throw Failure(message: "short write to \(log.path)", code: 1) }
-        notify_post(Self.channel)
-        return event
+        return try operation(descriptor)
     }
 
     func take(_ agent: String) throws -> [Event] {
-        let fresh = Reducer.inbox(events(), for: agent, after: cursor(agent))
-        if let last = events().last, last.seq > cursor(agent) { try setCursor(agent, last.seq) }
-        return fresh
+        try withLockedLog { _ in
+            let position = cursor(agent)
+            let snapshot = events()
+            let fresh = Reducer.inbox(snapshot, for: agent, after: position)
+            if let last = snapshot.last, last.seq > position { try setCursor(agent, last.seq) }
+            return fresh
+        }
     }
 
-    func wait(_ agent: String, timeout: Double?) throws -> [Event] {
+    func wait(_ agent: String, timeout: Double?, afterSequence: Int? = nil) throws -> [Event] {
         var descriptor: Int32 = -1
         var token: Int32 = 0
         guard notify_register_file_descriptor(Self.channel, &descriptor, 0, &token) == NOTIFY_STATUS_OK else {
@@ -220,8 +235,12 @@ struct Bus {
         let deadline = timeout.map { Date().addingTimeInterval($0) }
         while true {
             markSeen(agent)
-            let fresh = try take(agent)
-            if !fresh.isEmpty { return fresh }
+            if let afterSequence {
+                if let last = events().last, last.seq > afterSequence { return [last] }
+            } else {
+                let fresh = try take(agent)
+                if !fresh.isEmpty { return fresh }
+            }
             let remaining = deadline.map { $0.timeIntervalSinceNow }
             if let remaining, remaining <= 0 { return [] }
             var poller = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
@@ -241,6 +260,14 @@ func option(_ name: String, in arguments: inout [String]) -> String? {
     return value
 }
 
+func duration(in arguments: inout [String], fallback: Int) throws -> Int {
+    guard let value = option("--minutes", in: &arguments) else { return fallback }
+    guard let minutes = Int(value), minutes > 0 else {
+        throw Failure(message: "--minutes must be a positive integer", code: 2)
+    }
+    return minutes
+}
+
 func refuseUnknownOptions(_ arguments: [String]) throws {
     if let stray = arguments.first(where: { $0.range(of: #"^--[a-z][a-z-]*$"#, options: .regularExpression) != nil }) {
         throw Failure(message: "unknown option '\(stray)' (options: --ref, --minutes, --timeout)", code: 2)
@@ -251,31 +278,47 @@ func sender() throws -> String {
     try Names.agent(ProcessInfo.processInfo.environment["AGENT_NAME"] ?? "user")
 }
 
-func waitForMachine(_ bus: Bus, me: String) {
+func waitForMachine(_ bus: Bus, me: String, runID: UUID?) throws {
     var announced = false
     while true {
-        let state = Reducer.gpu(bus.events())
-        guard state.heldByOther(than: me, at: Date()) else { return }
+        let events = bus.events()
+        let state = Reducer.gpu(events)
+        guard state.heldByOther(than: me, runID: runID, at: Date()) else { return }
         if !announced {
             FileHandle.standardError.write(Data("waiting: \(state.holder ?? "?") holds the machine (\(state.what))\n".utf8))
             announced = true
         }
-        _ = try? bus.wait(me, timeout: 20)
+        _ = try bus.wait(me, timeout: 20, afterSequence: events.last?.seq ?? 0)
     }
 }
 
 func runCommand(_ bus: Bus, me: String, claim: String?, minutes: Int, ref: String?, command: [String]) throws -> Int32 {
     guard !command.isEmpty else { throw Failure(message: "usage: bus.swift run [--claim <what>] [--minutes <n>] [--ref <id>] -- <command...>", code: 2) }
+    let inherited = ProcessInfo.processInfo.environment["BASALT_BUS_RUN"].flatMap(UUID.init(uuidString:))
+    if let inherited, Reducer.gpu(bus.events()).runID == inherited, claim != nil {
+        throw Failure(message: "nested run --claim would wait on the parent lease", code: 2)
+    }
+    let id = claim == nil ? inherited : UUID()
     func hold() throws -> Bool {
         guard let claim else { return true }
-        try bus.append(from: me, to: "all", type: "gpu.claim", text: claim, ref: ref, minutes: minutes)
-        return Reducer.gpu(bus.events()).holder == me
+        try bus.publish(Event(from: me, to: "all", type: "gpu.claim", text: claim, ref: ref, minutes: minutes, runID: id))
+        let owner = Reducer.gpu(bus.events())
+        return owner.holder == me && owner.runID == id
     }
-    repeat { waitForMachine(bus, me: me) } while try !hold()
+    func release() throws {
+        if claim != nil { try bus.publish(Event(from: me, to: "all", type: "gpu.release", text: "", runID: id)) }
+    }
+    repeat { try waitForMachine(bus, me: me, runID: id) } while try !hold()
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
     process.arguments = command
-    try process.run()
+    if let id { process.environment = ProcessInfo.processInfo.environment.merging(["BASALT_BUS_RUN": id.uuidString]) { _, new in new } }
+    do {
+        try process.run()
+    } catch {
+        try release()
+        throw error
+    }
     let renewal = Double(max(1, minutes)) * 30
     var nextRenewal = Date().addingTimeInterval(renewal)
     while process.isRunning {
@@ -285,7 +328,7 @@ func runCommand(_ bus: Bus, me: String, claim: String?, minutes: Int, ref: Strin
             nextRenewal = Date().addingTimeInterval(renewal)
         }
     }
-    if claim != nil { try bus.append(from: me, to: "all", type: "gpu.release", text: "") }
+    try release()
     return process.terminationStatus
 }
 
@@ -294,7 +337,7 @@ func status(_ bus: Bus, now: Date = Date()) -> String {
     let gpu = Reducer.gpu(events)
     var lines: [String] = []
     if let holder = gpu.holder, let until = gpu.until, until > now {
-        lines.append("GPU: \(holder) — \(gpu.what) (until \(Reducer.stamp.string(from: until)))")
+        lines.append("GPU: \(holder) — \(gpu.what) (until \(Reducer.stamp.format(until)))")
     } else {
         lines.append("GPU: free")
     }
@@ -304,7 +347,7 @@ func status(_ bus: Bus, now: Date = Date()) -> String {
     let reviews = Reducer.openReviews(events)
     lines.append(reviews.isEmpty ? "Reviews waiting: none" : "Reviews waiting:")
     lines += reviews.map { review in
-        let age = Reducer.stamp.date(from: review.ts).map { minutes(now.timeIntervalSince($0)) } ?? "?"
+        let age = (try? Reducer.stamp.parse(review.ts)).map { minutes(now.timeIntervalSince($0)) } ?? "?"
         let reviewer = review.to == "all" ? "" : ", \(review.to) " + liveness(seen[review.to], now: now)
         return "  \(review.ref ?? "?") from \(review.from) to \(review.to), waiting \(age)\(reviewer)"
     }
@@ -355,7 +398,9 @@ func selfTest() throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("basalt-bus-test-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: root) }
     let bus = try Bus(root: root)
+    var checks = 0
     func check(_ condition: Bool, _ what: String) throws {
+        checks += 1
         guard condition else { throw Failure(message: "self-test failed: \(what)", code: 1) }
     }
     let start = Date(timeIntervalSince1970: 1_800_000_000)
@@ -390,7 +435,6 @@ func selfTest() throws {
     try check(Reducer.busyCI(bus.events(), at: start.addingTimeInterval(60)).isEmpty, "a merge or an idle event with the same ref frees CI")
     try bus.append(from: "agy", to: "all", type: "ci.busy", text: "pushed", ref: "PR#7", now: start)
     try check(Reducer.busyCI(bus.events(), at: start.addingTimeInterval(41 * 60)).isEmpty, "a busy mark expires after 40 minutes")
-    _ = Reducer.gpu(bus.events())
     try bus.append(from: "claude", to: "all", type: "gpu.release", text: "", now: start)
     try check(try runCommand(bus, me: "claude", claim: "self-test run", minutes: 1, ref: nil, command: ["true"]) == 0, "run executes a command and returns its status")
     try check(Reducer.gpu(bus.events()).holder == nil, "run releases its claim when the command ends")
@@ -403,7 +447,32 @@ func selfTest() throws {
     try bus.append(from: "glm", to: "agy", type: "msg", text: "wake", now: start)
     try check(try bus.wait("agy", timeout: 5).map(\.text) == ["wake"], "wait returns an event that is already there")
     try selfTestLiveness(bus, root: root, start: start, check: check)
-    print("self-test passed: 31 checks")
+    try selfTestLeases(bus, start: start, check: check)
+    print("self-test passed: \(checks) checks")
+}
+
+func selfTestLeases(_ bus: Bus, start: Date, check: (Bool, String) throws -> Void) throws {
+    let owner = UUID()
+    let peer = UUID()
+    let first = Event(from: "glm", to: "all", type: "gpu.claim", text: "one", minutes: 1, runID: owner)
+    let second = Event(from: "glm", to: "all", type: "gpu.claim", text: "two", minutes: 1, runID: peer)
+    try bus.publish(first, at: start)
+    try bus.publish(second, at: start)
+    try check(Reducer.gpu(bus.events()).runID == owner, "simultaneous commands with one name cannot both enter")
+    try bus.publish(first, at: start.addingTimeInterval(30))
+    try bus.append(from: "glm", to: "all", type: "gpu.release", text: "", now: start)
+    try check(Reducer.gpu(bus.events()).until == start.addingTimeInterval(90), "renewals belong to a run until expiry")
+    try bus.publish(second, at: start.addingTimeInterval(90))
+    try bus.publish(Event(from: "glm", to: "all", type: "gpu.release", text: "", runID: owner), at: start.addingTimeInterval(91))
+    try check(Reducer.gpu(bus.events()).runID == peer, "a late release cannot end the next run")
+    try bus.publish(Event(from: "glm", to: "all", type: "gpu.release", text: "", runID: peer))
+    let update = try bus.append(from: "agy", to: "glm", type: "msg", text: "review")
+    let before = bus.cursor("glm")
+    let wake = try bus.wait("glm", timeout: 0, afterSequence: update.seq - 1)
+    try check(wake == [update] && before == bus.cursor("glm"), "machine wake preserves unread mail")
+    try check(try bus.take("glm").last == update, "the owner receives its mail after the wait")
+    var invalid = ["--minutes", "0"]
+    try check((try? duration(in: &invalid, fallback: 30)) == nil, "zero-length claims are rejected")
 }
 
 func selfTestLiveness(_ bus: Bus, root: URL, start: Date, check: (Bool, String) throws -> Void) throws {
@@ -419,6 +488,61 @@ func selfTestLiveness(_ bus: Bus, root: URL, start: Date, check: (Bool, String) 
     try adopted.append(from: "claude", to: "agy", type: "msg", text: "new", now: now)
     _ = try Bus(root: fresh, legacy: root)
     try check(adopted.events().count == bus.events().count + 1, "adoption happens once and never overwrites the new log")
+}
+
+func gpuCommand(_ bus: Bus, _ arguments: inout [String]) throws -> Int32 {
+    let me = try sender()
+    let minutes = try duration(in: &arguments, fallback: 60)
+    let ref = option("--ref", in: &arguments)
+    try refuseUnknownOptions(arguments)
+    guard let action = arguments.first, ["claim", "release"].contains(action) else {
+        throw Failure(message: "usage: bus.swift gpu claim <what...> [--minutes <n>] | gpu release", code: 2)
+    }
+    let state = Reducer.gpu(bus.events())
+    if action == "release" {
+        if state.holder == me, state.runID != nil, state.heldByOther(than: me, at: Date()) {
+            throw Failure(message: "a running command owns this lease", code: 2)
+        }
+        try bus.append(from: me, to: "all", type: "gpu.release", text: "")
+        print("GPU released by \(me)")
+        return 0
+    }
+    if state.heldByOther(than: me, at: Date()) {
+        throw Failure(message: "GPU is held by \(state.holder ?? "?") (\(state.what)) until \(state.until.map(Reducer.stamp.format) ?? "?")", code: 2)
+    }
+    try bus.append(from: me, to: "all", type: "gpu.claim", text: arguments.dropFirst().joined(separator: " "), ref: ref, minutes: minutes)
+    let after = Reducer.gpu(bus.events())
+    guard after.holder == me, after.runID == nil else {
+        throw Failure(message: "GPU was taken first by \(after.holder ?? "?") (\(after.what))", code: 2)
+    }
+    print("GPU claimed by \(me) for \(minutes) min")
+    let ci = Reducer.busyCI(bus.events(), at: Date())
+    if !ci.isEmpty {
+        let runs = ci.map { "\($0.ref ?? "?") by \($0.from)" }.joined(separator: ", ")
+        FileHandle.standardError.write(Data("warning: CI is running on this Mac (\(runs)); speed numbers measured now do not count\n".utf8))
+    }
+    return 0
+}
+
+func readInbox(_ bus: Bus, command: String, arguments: inout [String]) throws -> Int32 {
+    let value = command == "wait" ? option("--timeout", in: &arguments) : nil
+    try refuseUnknownOptions(arguments)
+    guard let name = arguments.first else { throw Failure(message: "missing agent name", code: 2) }
+    let me = try Names.agent(name)
+    if command == "peek" {
+        guard let count = Int(arguments.dropFirst().first ?? "10"), count >= 0 else { throw Failure(message: "peek count must be nonnegative", code: 2) }
+        Reducer.inbox(bus.events(), for: me, after: 0).suffix(count).forEach { print($0.line) }
+        return 0
+    }
+    if command == "watch" {
+        setvbuf(stdout, nil, _IOLBF, 0)
+        while true { try bus.wait(me, timeout: nil).forEach { print($0.line) } }
+    }
+    let timeout = value.map { Double($0) ?? .nan }
+    if let timeout, !timeout.isFinite || timeout < 0 { throw Failure(message: "invalid wait duration", code: 2) }
+    let fresh = try bus.wait(me, timeout: timeout)
+    fresh.forEach { print($0.line) }
+    return fresh.isEmpty ? 3 : 0
 }
 
 func run(_ arguments: [String]) throws -> Int32 {
@@ -444,51 +568,10 @@ func run(_ arguments: [String]) throws -> Int32 {
             from: try sender(), to: try Names.agent(arguments[0], allowAll: true), type: arguments[1],
             text: arguments.dropFirst(2).joined(separator: " "), ref: ref)
         print("sent #\(event.seq) to \(event.to)")
-    case "wait":
-        let timeout = option("--timeout", in: &arguments).flatMap(Double.init)
-        try refuseUnknownOptions(arguments)
-        guard let me = arguments.first else { throw Failure(message: "usage: bus.swift wait <me> [--timeout <seconds>]", code: 2) }
-        let fresh = try bus.wait(try Names.agent(me), timeout: timeout)
-        fresh.forEach { print($0.line) }
-        return fresh.isEmpty ? 3 : 0
-    case "watch":
-        guard let me = arguments.first else { throw Failure(message: "usage: bus.swift watch <me>", code: 2) }
-        setvbuf(stdout, nil, _IOLBF, 0)
-        while true { try bus.wait(try Names.agent(me), timeout: nil).forEach { print($0.line) } }
-    case "peek":
-        guard let me = arguments.first else { throw Failure(message: "usage: bus.swift peek <me> [n]", code: 2) }
-        let count = arguments.dropFirst().first.flatMap(Int.init) ?? 10
-        Reducer.inbox(bus.events(), for: try Names.agent(me), after: 0).suffix(count).forEach { print($0.line) }
-    case "status":
-        print(status(bus))
-    case "gpu":
-        let me = try sender()
-        let minutes = option("--minutes", in: &arguments).flatMap(Int.init) ?? 60
-        let ref = option("--ref", in: &arguments)
-        try refuseUnknownOptions(arguments)
-        guard let action = arguments.first, ["claim", "release"].contains(action) else {
-            throw Failure(message: "usage: bus.swift gpu claim <what...> [--minutes <n>] | gpu release", code: 2)
-        }
-        if action == "release" {
-            try bus.append(from: me, to: "all", type: "gpu.release", text: "")
-            print("GPU released by \(me)")
-            return 0
-        }
-        let state = Reducer.gpu(bus.events())
-        if state.heldByOther(than: me, at: Date()) {
-            throw Failure(message: "GPU is held by \(state.holder ?? "?") (\(state.what)) until \(state.until.map(Reducer.stamp.string) ?? "?")", code: 2)
-        }
-        try bus.append(from: me, to: "all", type: "gpu.claim", text: arguments.dropFirst().joined(separator: " "), ref: ref, minutes: minutes)
-        let after = Reducer.gpu(bus.events())
-        guard after.holder == me else {
-            throw Failure(message: "GPU was taken first by \(after.holder ?? "?") (\(after.what))", code: 2)
-        }
-        print("GPU claimed by \(me) for \(minutes) min")
-        let ci = Reducer.busyCI(bus.events(), at: Date())
-        if !ci.isEmpty {
-            let runs = ci.map { "\($0.ref ?? "?") by \($0.from)" }.joined(separator: ", ")
-            FileHandle.standardError.write(Data("warning: CI is running on this Mac (\(runs)); speed numbers measured now do not count\n".utf8))
-        }
+    case "wait", "watch", "peek":
+        return try readInbox(bus, command: command, arguments: &arguments)
+    case "status": print(status(bus))
+    case "gpu": return try gpuCommand(bus, &arguments)
     case "run":
         let me = try sender()
         guard let separator = arguments.firstIndex(of: "--") else {
@@ -496,15 +579,12 @@ func run(_ arguments: [String]) throws -> Int32 {
         }
         var options = Array(arguments[..<separator])
         let claim = option("--claim", in: &options)
-        let minutes = option("--minutes", in: &options).flatMap(Int.init) ?? 30
+        let minutes = try duration(in: &options, fallback: 30)
         let ref = option("--ref", in: &options)
         guard options.isEmpty else { throw Failure(message: "unknown option '\(options[0])' before --", code: 2) }
         return try runCommand(bus, me: me, claim: claim, minutes: minutes, ref: ref, command: Array(arguments[(separator + 1)...]))
-    case "agents":
-        print(Array(Set(Names.known + Reducer.lastSeen(bus.events()).keys)).sorted().joined(separator: "\n"))
-    default:
-        print(usage)
-        return 2
+    case "agents": print(Array(Set(Names.known + Reducer.lastSeen(bus.events()).keys)).sorted().joined(separator: "\n"))
+    default: print(usage); return 2
     }
     return 0
 }

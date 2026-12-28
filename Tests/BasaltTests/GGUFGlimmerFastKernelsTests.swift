@@ -168,7 +168,12 @@ struct GGUFGlimmerFastKernelsTests {
             if Device.defaultDevice() == .gpu {
                 Self.expectTelemetryHit(telemetry, type: type, rows: rows)
                 if rows <= 16 || GGUFGlimmerFastKernels.isApple9OrNewer() {
-                    let entry = try #require(registry.snapshot().kernels.first { $0.name == "gguf_glimmer_\(type.rawValue)" })
+                    let paired = rows == 1 && type == .q4K && GGUFGlimmerFastKernels.supportsPairedDecode
+                    let name = paired ? "gguf_glimmer_q4k_paired_decode" : "gguf_glimmer_\(type.rawValue)"
+                    let kernels = registry.snapshot().kernels
+                    try #require(kernels.count == 1)
+                    let entry = try #require(kernels.first { $0.name == name })
+                    #expect(telemetry.q4KPairedDecodeHits == (paired ? 1 : 0))
                     #expect(entry.category == "gguf" && entry.uses64BitOffsets)
                     #expect(entry.hitCount == 1)
                 }

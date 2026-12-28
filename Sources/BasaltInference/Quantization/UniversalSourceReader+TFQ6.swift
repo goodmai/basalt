@@ -48,7 +48,7 @@ extension UniversalSourceReader {
             dtype: dtype,
             moeManifest: decoded.moeManifest,
             tensorNameMap: decoded.tensorNameMap,
-            residualQuant: qMeta?["residual_quantization"] as? [String: Any],
+            residualQuant: try TFQ6PackedSource.residualConfig(qMeta, at: source),
             writer: ShardWriter(directory: output, maxBytes: 5 << 30, metadata: ["format": "mlx"])
         )
         ctx.summary.bytesBefore = Int(directoryWeightBytes(source))
@@ -58,6 +58,7 @@ extension UniversalSourceReader {
             Memory.clearCache()
         }
         var companions = ShardCompanions(shards: residuals)
+        try companions.validateNoDuplicateKeys(path: source.path)
         for residual in residuals {
             try Task.checkCancellation()
             try exportTFQ6ResidualShard(url: residual, companions: &companions, ctx: &ctx)

@@ -190,3 +190,43 @@ private final class ResidualHost: Module, LanguageModel {
     func newCache(parameters: GenerateParameters?) -> [any KVCache] { [] }
     func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] { weights }
 }
+
+extension TFQ6ValidationAndRoundtripTests {
+    @Test("TFQ rejects incompatible packed residuals before mutating modules", arguments: [
+        "zeroGroup", "missingBias", "missingScale", "wrongWidth", "duplicate", "layout", "overrides",
+    ])
+    func rejectsBrokenResiduals(_ defect: String) throws {
+        let root = FileManager.default.temporaryDirectory.appending(component: "tfq-broken-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let model = ResidualHost(embed: Embedding(embeddingCount: 16, dimensions: 64), head: Linear(64, 16, bias: false))
+        let original = model.embed
+        let scale = MLXArray.ones([16, 1], dtype: .bfloat16)
+        let packed = MLXArray.zeros([16, 8], dtype: .uint32)
+        var w = [
+            "embed.weight": packed, "embed.scales": scale, "embed.biases": scale,
+            "head.weight": packed, "head.scales": scale, "head.biases": scale,
+        ]
+        if defect == "missingBias" { w.removeValue(forKey: "head.biases") }
+        if defect == "missingScale" { w.removeValue(forKey: "head.scales") }
+        if defect == "wrongWidth" { w["head.weight"] = MLXArray.zeros([16, 3], dtype: .uint32) }
+        try save(arrays: w, url: root.appending(component: "model-00001-of-00002.safetensors"))
+        if defect == "duplicate" {
+            try save(arrays: ["head.scales": scale], url: root.appending(component: "model-00002-of-00002.safetensors"))
+        }
+        var layout: [String: Any] = ["bits": 4, "group_size": defect == "zeroGroup" ? 0 : 64]
+        if defect == "overrides" { layout["overrides"] = "invalid" }
+        let residual: Any = defect == "layout" ? NSNull() : layout as Any
+        let quant: [String: Any] = ["quant_method": "tfq6", "rate_x2": 6, "residual_quantization": residual]
+        try JSONSerialization.data(withJSONObject: ["quantization": quant]).write(to: root.appending(component: "config.json"))
+        #expect(throws: BasaltError.self) {
+            try TFQ6NativeLoader.installResidualsAndTFQ6([], on: model, directory: root)
+        }
+        #expect(model.embed === original)
+        let destination = root.deletingLastPathComponent().appending(component: "tfq6-dense-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: destination) }
+        #expect(throws: BasaltError.self) {
+            _ = try UniversalSourceReader.exportTFQ6Shards(from: root, to: destination, dtype: .bfloat16, onStep: nil)
+        }
+    }
+}

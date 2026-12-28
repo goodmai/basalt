@@ -40,16 +40,16 @@ extension TFQ6ReferenceMath {
                 let sBlk = Double(Float16(bitPattern: m.scales[br * nbc + bc])) * unit
                 for r in 0 ..< 128 {
                     let srcOff = (br * 128 + r) * m.cols + bc * 128
-                    for c in 0 ..< 128 { blk[r * 128 + c] = Double(wI8[srcOff + c]) * sBlk }
+                    for c in 0 ..< 128 { blk[r * 128 + c] = Double(wI8[srcOff + c]) }
                 }
                 fwht128_2DInPlace(&blk)
-                copyBlockToOutput(&out, blk: blk, br: br, bc: bc, matrix: m)
+                copyBlockToOutput(&out, blk: blk, br: br, bc: bc, matrix: m, scale: sBlk)
             }
         }
         return out
     }
 
-    private static func copyBlockToOutput(_ out: inout [Float], blk: [Double], br: Int, bc: Int, matrix m: TFQ6RefMatrix) {
+    private static func copyBlockToOutput(_ out: inout [Float], blk: [Double], br: Int, bc: Int, matrix m: TFQ6RefMatrix, scale: Double) {
         let effR = m.origRows == 0 ? m.rows : m.origRows
         let effC = m.origCols == 0 ? m.cols : m.origCols
         let (rLim, cLim) = (min(128, effR - br * 128), min(128, effC - bc * 128))
@@ -60,7 +60,7 @@ extension TFQ6ReferenceMath {
             for c in 0 ..< cLim {
                 let gc = bc * 128 + c
                 let colScale = m.su.map { Double(Float16(bitPattern: $0[gc])) } ?? 1.0
-                out[gr * effC + gc] = Float(blk[r * 128 + c] * rowScale * colScale)
+                out[gr * effC + gc] = Float(blk[r * 128 + c] * scale * rowScale * colScale)
             }
         }
     }

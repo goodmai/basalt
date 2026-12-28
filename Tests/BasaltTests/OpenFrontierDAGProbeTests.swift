@@ -77,6 +77,23 @@ struct OpenFrontierDAGProbeTests {
         #expect(forward[2].familyIDs.isEmpty)
     }
 
+    @Test("A one-way bridge between distinct cycles is acyclic")
+    func bridgeBetweenCycles() {
+        let validator = OpenFrontierDAGValidator()
+        let nodes = [
+            OpenFrontierDAGNode(id: "a", dependencies: ["a"]),
+            OpenFrontierDAGNode(id: "b", dependencies: ["a"]),
+            OpenFrontierDAGNode(id: "c", dependencies: ["b", "d"]),
+            OpenFrontierDAGNode(id: "d", dependencies: ["c"]),
+        ]
+        for order in [nodes, Array(nodes.reversed())] {
+            let probe = makeProbe(id: "bridge", nodes: order)
+            #expect(throws: OpenFrontierDAGError.cycleDetected(probeID: probe.id, cycleNodeIDs: ["a", "c", "d"])) {
+                _ = try validator.topologicalOrder(for: probe)
+            }
+        }
+    }
+
     @Test("Cycle detection rejects self-loops and multi-hop cycles while isolating true cycle nodes")
     func cycleRejectionAndIsolation() {
         let validator = OpenFrontierDAGValidator()

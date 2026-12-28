@@ -248,11 +248,9 @@ extension OpenFrontierDAGValidator {
         var ready = OpenFrontierMinIntHeap()
         ready.reserveCapacity(count)
         for index in 0 ..< count where inDegree[index] == 0 { ready.push(index) }
-        var visited = Array(repeating: false, count: count)
         var ordered: [String] = []
         ordered.reserveCapacity(count)
         while let current = ready.popMin() {
-            visited[current] = true
             ordered.append(graph.sortedIDs[current])
             for dependent in graph.dependents[current] {
                 inDegree[dependent] -= 1
@@ -260,7 +258,7 @@ extension OpenFrontierDAGValidator {
             }
         }
         guard ordered.count == count else {
-            throw .cycleDetected(probeID: probe.id, cycleNodeIDs: extractCycleNodeIDs(graph: graph, visited: visited))
+            throw .cycleDetected(probeID: probe.id, cycleNodeIDs: graph.cycleNodeIDs())
         }
         return ordered
     }
@@ -296,7 +294,6 @@ extension OpenFrontierDAGValidator {
         var dependents = Array(repeating: [Int](), count: count)
         var dependencies = Array(repeating: [Int](), count: count)
         var inDegree = Array(repeating: 0, count: count)
-        var outDegree = Array(repeating: 0, count: count)
         for (nodeIndex, node) in sortedNodes.enumerated() {
             var seenDeps = Set<Int>()
             for depID in node.dependencies {
@@ -307,33 +304,13 @@ extension OpenFrontierDAGValidator {
                     dependents[depIndex].append(nodeIndex)
                     dependencies[nodeIndex].append(depIndex)
                     inDegree[nodeIndex] += 1
-                    outDegree[depIndex] += 1
                 }
             }
         }
         return OpenFrontierIndexedDAG(
             sortedIDs: sortedIDs, dependents: dependents, dependencies: dependencies,
-            inDegree: inDegree, outDegree: outDegree
+            inDegree: inDegree
         )
-    }
-
-    private func extractCycleNodeIDs(graph: OpenFrontierIndexedDAG, visited: [Bool]) -> [String] {
-        let count = graph.sortedIDs.count
-        var remaining = visited.map { !$0 }
-        var remOutDegree = graph.outDegree
-        var sinkQueue: [Int] = []
-        for index in 0 ..< count where remaining[index] && remOutDegree[index] == 0 { sinkQueue.append(index) }
-        var head = 0
-        while head < sinkQueue.count {
-            let sink = sinkQueue[head]
-            head += 1
-            remaining[sink] = false
-            for dep in graph.dependencies[sink] where remaining[dep] {
-                remOutDegree[dep] -= 1
-                if remOutDegree[dep] == 0 { sinkQueue.append(dep) }
-            }
-        }
-        return (0 ..< count).compactMap { remaining[$0] ? graph.sortedIDs[$0] : nil }
     }
 }
 
@@ -481,7 +458,53 @@ private struct OpenFrontierIndexedDAG {
     let dependents: [[Int]]
     let dependencies: [[Int]]
     let inDegree: [Int]
-    let outDegree: [Int]
+
+    private func finishingOrder() -> [Int] {
+        var seen = Array(repeating: false, count: sortedIDs.count)
+        var stack: [(node: Int, next: Int)] = []
+        var order: [Int] = []
+        order.reserveCapacity(sortedIDs.count)
+        for root in sortedIDs.indices where !seen[root] {
+            seen[root] = true
+            stack.append((root, 0))
+            while let (node, next) = stack.popLast() {
+                guard next < dependents[node].count else {
+                    order.append(node)
+                    continue
+                }
+                stack.append((node, next + 1))
+                let child = dependents[node][next]
+                if !seen[child] {
+                    seen[child] = true
+                    stack.append((child, 0))
+                }
+            }
+        }
+        return order
+    }
+
+    func cycleNodeIDs() -> [String] {
+        var seen = Array(repeating: false, count: sortedIDs.count)
+        var cyclic = seen
+        var component: [Int] = []
+        for root in finishingOrder().reversed() where !seen[root] {
+            seen[root] = true
+            component.removeAll(keepingCapacity: true)
+            component.append(root)
+            var cursor = 0
+            while cursor < component.count {
+                for parent in dependencies[component[cursor]] where !seen[parent] {
+                    seen[parent] = true
+                    component.append(parent)
+                }
+                cursor += 1
+            }
+            if component.count > 1 || dependencies[root].contains(root) {
+                for node in component { cyclic[node] = true }
+            }
+        }
+        return sortedIDs.indices.compactMap { cyclic[$0] ? sortedIDs[$0] : nil }
+    }
 }
 
 private struct OpenFrontierTrainingIndex {

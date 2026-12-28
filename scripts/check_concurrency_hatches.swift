@@ -4,18 +4,18 @@ import Foundation
 let allowlistPath = "scripts/concurrency-hatches.allow"
 let regexStartAfter = Set("=([{,:;!&|?^~+-*%<>".unicodeScalars.map(Optional.some) + [nil])
 
-let hatches: [(kind: String, pattern: Regex<AnyRegexOutput>)] = [
-    ("@unchecked Sendable", #"@unchecked\s+Sendable\b"#),
-    ("nonisolated(unsafe)", #"\bnonisolated\s*\(\s*unsafe\s*\)"#),
-    ("NSLock", #"\bNSLock\b"#),
-    ("NSRecursiveLock", #"\bNSRecursiveLock\b"#),
-    ("NSCondition", #"\bNSCondition(?:Lock)?\b"#),
-    ("DispatchQueue", #"\bDispatchQueue\b"#),
-    ("DispatchSemaphore", #"\bDispatchSemaphore\b"#),
-    ("os_unfair_lock", #"\bos_unfair_lock\w*"#),
-    ("Task.detached", #"\bTask\s*(?:<[^<>{}()]*>)?\s*\.\s*(?:immediateDetached|detached)\b"#),
-    ("Thread", #"\bThread\s*(?:\.\s*detachNewThread\b|[({])"#),
-].map { ($0.0, try! Regex($0.1)) }
+let hatches: [(kind: String, requiredLiterals: [String], pattern: Regex<AnyRegexOutput>)] = [
+    ("@unchecked Sendable", ["@unchecked"], #"@unchecked\s+Sendable\b"#),
+    ("nonisolated(unsafe)", ["unsafe"], #"\bnonisolated\s*\(\s*unsafe\s*\)"#),
+    ("NSLock", ["NSLock"], #"\bNSLock\b"#),
+    ("NSRecursiveLock", ["NSRecursiveLock"], #"\bNSRecursiveLock\b"#),
+    ("NSCondition", ["NSCondition"], #"\bNSCondition(?:Lock)?\b"#),
+    ("DispatchQueue", ["DispatchQueue"], #"\bDispatchQueue\b"#),
+    ("DispatchSemaphore", ["DispatchSemaphore"], #"\bDispatchSemaphore\b"#),
+    ("os_unfair_lock", ["os_unfair_lock"], #"\bos_unfair_lock\w*"#),
+    ("Task.detached", ["detached", "immediateDetached"], #"\bTask\s*(?:<[^<>{}()]*>)?\s*\.\s*(?:immediateDetached|detached)\b"#),
+    ("Thread", ["Thread"], #"\bThread\s*(?:\.\s*detachNewThread\b|[({])"#),
+].map { ($0.0, $0.1, try! Regex($0.2)) }
 
 enum State {
     case code
@@ -195,9 +195,13 @@ struct Hit {
 }
 
 func hits(in path: String, source: String) -> [Hit] {
+    let candidates = hatches.filter { hatch in
+        hatch.requiredLiterals.contains { source.range(of: $0, options: .literal) != nil }
+    }
+    guard !candidates.isEmpty else { return [] }
     var lexer = Lexer(text: Array(source.unicodeScalars))
     let code = lexer.codeOnly()
-    return hatches.flatMap { hatch in
+    return candidates.flatMap { hatch in
         code.matches(of: hatch.pattern).map { match in
             Hit(path: path, line: 1 + code[..<match.range.lowerBound].count(where: \.isNewline), kind: hatch.kind)
         }

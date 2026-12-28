@@ -27,3 +27,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## TensorFold TFP6 reference vectors (Apache-2.0)
+
+The test inputs and expected values in [Fixtures/golden/TFP6](Tests/BasaltTests/Fixtures/golden/TFP6) come unmodified from [ashhart/TFQ at b937a2ff](https://github.com/ashhart/TFQ/tree/b937a2ffdd98130b28501203f6a86dd2aec7dec5/spec/tfp6_vectors). The [Apache License 2.0](Tests/BasaltTests/Fixtures/golden/TFP6/LICENSE) accompanies the vectors.

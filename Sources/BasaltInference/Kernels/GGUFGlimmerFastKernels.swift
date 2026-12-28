@@ -8,6 +8,7 @@ package struct GGUFGlimmerTelemetry: Sendable, Equatable {
     package var q8_0DecodeHits: UInt64 = 0
     package var q8_0VerifyHits: UInt64 = 0
     package var q4KVerifyHits: UInt64 = 0
+    package var q4KPairedDecodeHits: UInt64 = 0
     package var q4KRegisterHits: UInt64 = 0
     package var q4KMatrixHits: UInt64 = 0
     package var q6KVerifyHits: UInt64 = 0
@@ -38,9 +39,12 @@ package enum GGUFGlimmerFastKernels {
     @TaskLocal private static var scopedTelemetry: TelemetryBox?
     @TaskLocal package static var forceApple9Override: Bool?
 
-    private static let detectedApple9: Bool = {
-        MTLCreateSystemDefaultDevice()?.supportsFamily(.apple9) ?? false
+    private static let appleFamilies: (nine: Bool, ten: Bool) = {
+        guard let device = MTLCreateSystemDefaultDevice() else { return (false, false) }
+        return (device.supportsFamily(.apple9), device.supportsFamily(.apple10))
     }()
+
+    package static var supportsPairedDecode: Bool { isApple9OrNewer() && !appleFamilies.ten }
 
     private static let fastDecodeKernel = MLXFast.metalKernel(
         name: "gguf_glimmer_fast_decode",
@@ -70,7 +74,7 @@ package enum GGUFGlimmerFastKernels {
     )
 
     package static func isApple9OrNewer() -> Bool {
-        forceApple9Override ?? detectedApple9
+        forceApple9Override ?? appleFamilies.nine
     }
 
     package static func supportsVerify(_ type: GGMLType) -> Bool {
@@ -209,11 +213,15 @@ extension GGUFGlimmerFastKernels {
     private static func runVerify(
         x2d: MLXArray, packed: MLXArray, type: GGMLType, dims: ValidatedDims
     ) -> MLXArray {
-        recordNativeHit(type)
+        let paired = dims.rows == 1 && type == .q4K && supportsPairedDecode
+        recordNativeHit(type, paired: paired)
         let xClean = contiguous(x2d)
         let wClean = contiguous(packed)
         let meta = makeMeta(dims)
         if dims.rows == 1 {
+            if paired {
+                return runPairedDecode(xClean, wClean, meta, dims.outputs)
+            }
             if type == .q8_0 {
                 record { $0.q8_0DecodeHits += 1 }
             } else {
@@ -254,9 +262,10 @@ extension GGUFGlimmerFastKernels {
         )[0]
     }
 
-    private static func recordNativeHit(_ type: GGMLType) {
+    private static func recordNativeHit(_ type: GGMLType, paired: Bool = false) {
         let registry = (scopedTelemetry ?? globalTelemetry).registry
-        registry.recordKernelHit("gguf_glimmer_\(type.rawValue)", category: "gguf", uses64BitOffsets: true)
+        let name = paired ? "gguf_glimmer_q4k_paired_decode" : "gguf_glimmer_\(type.rawValue)"
+        registry.recordKernelHit(name, category: "gguf", uses64BitOffsets: true)
     }
 
     private static func recordVerifyHit(type: GGMLType) {
@@ -357,6 +366,35 @@ extension GGUFGlimmerFastKernels {
             grid: (128 * ((n + 31) / 32), 1, 1),
             threadGroup: (128, 1, 1),
             outputShapes: [[m, n]],
+            outputDTypes: [x.dtype]
+        )[0]
+    }
+}
+
+extension GGUFGlimmerFastKernels {
+    private static let pairedDecodeKernel = MLXFast.metalKernel(
+        name: "gguf_glimmer_q4k_paired_decode",
+        inputNames: ["x", "w", "meta"],
+        outputNames: ["out"],
+        source: GGUFGlimmerFastMSL.q4KPairedDecodeSource,
+        header: GGUFGlimmerFastMSL.header,
+        ensureRowContiguous: true
+    )
+
+    private static func runPairedDecode(
+        _ x: MLXArray, _ weights: MLXArray, _ meta: MLXArray, _ outputs: Int
+    ) -> MLXArray {
+        record { state in
+            state.q4KVerifyHits += 1
+            state.q4KPairedDecodeHits += 1
+        }
+        let groups = (outputs + 7) / 8
+        return pairedDecodeKernel(
+            [x, weights, meta],
+            template: [("T", x.dtype)],
+            grid: (32, 4 * groups, 1),
+            threadGroup: (32, 4, 1),
+            outputShapes: [[1, outputs]],
             outputDTypes: [x.dtype]
         )[0]
     }

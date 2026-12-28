@@ -8,34 +8,34 @@ package enum InjectedBiasLoader {
     package static let configKey = "basalt_injected_biases"
 
     package static func hasInjectedBiases(in directory: URL) -> Bool {
-        let configURL = directory.appending(component: "config.json")
-        guard let data = try? Data(contentsOf: configURL),
-              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+        guard let config = try? NativeCheckpointConfiguration(in: directory) else { return false }
+        return hasInjectedBiases(config)
+    }
+
+    private static func hasInjectedBiases(_ config: NativeCheckpointConfiguration) -> Bool {
+        guard let flag = config.fields[configKey] as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else {
             return false
         }
-        return json[configKey] as? Bool == true
+        return flag.boolValue
     }
 
     package static func loadContainer(
         from directory: URL,
         tokenizerLoader: any TokenizerLoader
     ) async throws -> ModelContainer? {
-        guard hasInjectedBiases(in: directory) else { return nil }
-        let rawConfig = try Data(contentsOf: directory.appending(component: "config.json"))
-        guard let json = try JSONSerialization.jsonObject(with: rawConfig) as? [String: Any],
-              let modelType = (json["model_type"] as? String)
-                  ?? ((json["text_config"] as? [String: Any])?["model_type"] as? String) else {
+        guard let config = try NativeCheckpointConfiguration(in: directory), hasInjectedBiases(config) else { return nil }
+        guard let modelType = config.modelType else {
             throw BasaltError.inferenceError("InjectedBiasLoader: missing model_type in config.json")
         }
         await MLXInferenceEngine.registerAliases()
-        let base = try? JSONDecoder.json5().decode(BaseConfiguration.self, from: rawConfig)
+        let base = try? JSONDecoder.json5().decode(BaseConfiguration.self, from: config.data)
         let headerSummary = BaseConfiguration.PerLayerQuantization.safetensorsHeaderSummary(in: directory)
         let biasKeys = Set(headerSummary.allKeys.filter { $0.hasSuffix(".bias") })
         let needsFrontierPreflight = MLXInferenceEngine.requiresFrontier2027Preflight(modelType: modelType)
         var failure: (any Error)?
         for family in ExpertStreamingLoader.families where await family.types.contains(modelType) {
             do {
-                let model = try await family.types.createModel(configuration: rawConfig, modelType: modelType)
+                let model = try await family.types.createModel(configuration: config.data, modelType: modelType)
                 if needsFrontierPreflight {
                     try MLXInferenceEngine.preflightFrontier2027Checkpoint(
                         model: model,

@@ -141,3 +141,101 @@ struct TFQ6PipelineTests {
             .write(to: dir.appending(component: "tokenizer_config.json"))
     }
 }
+
+extension TFQ6PipelineTests {
+    @Test("Preserves a matching affine embedding split across shards during TFQ conversion")
+    func preservesPackedEmbedding() async throws {
+        guard Device.defaultDevice() == .gpu else { return }
+        let root = FileManager.default.temporaryDirectory.appending(component: "tfq-embedding-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appending(component: "source")
+        let destination = root.appending(component: "converted")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        let model = try TinyModel.make(.qwen3)
+        var tensors = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+        let key = try #require(tensors.keys.first { $0.hasSuffix("embed_tokens.weight") })
+        let base = String(key.dropLast(".weight".count))
+        let packed = MLXArray([UInt32](repeating: 0x7654_3210, count: 256 * 8), [256, 8])
+        let scales = MLXArray.ones([256, 1], dtype: .bfloat16) * Float(0.0625)
+        let biases = MLXArray.ones([256, 1], dtype: .bfloat16) * Float(-0.5)
+        tensors[key] = packed
+        let companions = ["\(base).scales": scales.asType(.bfloat16), "\(base).biases": biases.asType(.bfloat16)]
+        try save(arrays: tensors, url: source.appending(component: "model-00001-of-00002.safetensors"))
+        try save(arrays: companions, url: source.appending(component: "model-00002-of-00002.safetensors"))
+        let data = Data(TinyModel.Family.qwen3.config.utf8)
+        var cfg = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        cfg["model_type"] = "qwen3"
+        cfg["quantization"] = ["bits": 8, "group_size": 64, base: ["bits": 4]] as [String: Any]
+        try JSONSerialization.data(withJSONObject: cfg).write(to: source.appending(component: "config.json"))
+        let request = ModelConversionRequest(source: source.path, outputId: "local/tiny-typed", target: .tfq(rateX2: 6), recipe: "rtn")
+        _ = try await UniversalModelConverter.convertToDirectory(request: request, sourceURL: source, outputURL: destination) { _ in }
+        let result = try loadArrays(url: destination.appending(component: "model.safetensors"))
+        for (name, original) in companions.merging([key: packed], uniquingKeysWith: { first, _ in first }) {
+            let actual = try #require(result[name])
+            #expect(actual.dtype == original.dtype)
+            try #require(actual.shape == original.shape)
+            #expect((actual .== original).all().item(Bool.self))
+        }
+    }
+
+    @Test("TFQ preserves only matching, ordinary affine embeddings")
+    func requiresMatchingEmbeddingLayout() throws {
+        let affine = ["bits": 4, "group_size": 64]
+        let normal = try #require(try packedSource(affine))
+        #expect(normal.matchesResidual(bits: 4))
+        #expect(!normal.matchesResidual(bits: 2))
+        let compressed = try #require(try packedSource(["bits": 2, "group_size": 64], width: 4))
+        #expect(compressed.matchesResidual(bits: 2))
+        let narrow = try #require(try packedSource(["bits": 4, "group_size": 32], width: 4))
+        #expect(narrow.matchesResidual(bits: 4))
+        let broad = try #require(try packedSource(["bits": 4, "group_size": 32], groups: 2))
+        #expect(!broad.matchesResidual(bits: 4))
+        let eight = try #require(try packedSource(["bits": 8, "group_size": 64], width: 16))
+        #expect(!eight.matchesResidual(bits: 4))
+        let rotated = try #require(try packedSource(["bits": 4, "group_size": 64, "quant_method": "macaq"]))
+        #expect(!rotated.matchesResidual(bits: 4))
+        let single = try #require(try packedSource(affine, type: .float32))
+        #expect(!single.matchesResidual(bits: 4))
+    }
+
+    @Test("Malformed packed sources fail before dequantization", arguments: [
+        "group", "bits", "mode", "layout", "scales", "biases", "width", "rank", "pre", "global", "disabled",
+        "overrides", "method", "bool", "fractional",
+    ])
+    func rejectsMalformedPackedSources(_ reason: String) {
+        var config: [String: Any] = ["bits": 4, "group_size": 64, "mode": "affine"]
+        switch reason {
+        case "group": config["group_size"] = 0
+        case "bits": config["bits"] = Int.max
+        case "mode": config["mode"] = "mxfp4"
+        case "layout": config["head"] = ["bits": 2]
+        case "disabled": config["head"] = false
+        case "overrides": config["overrides"] = 42
+        case "method": config = ["quant_method": "mxfp4", "bits": 4, "group_size": 64]
+        case "bool": config["bits"] = true
+        case "fractional": config["bits"] = 4.75
+        default: break
+        }
+        #expect(throws: BasaltError.self) {
+            _ = try packedSource(config, width: reason == "width" ? 7 : 8, defect: reason)
+        }
+    }
+
+    private func packedSource(
+        _ quant: [String: Any], width: Int = 8, groups: Int = 1, type: DType = .bfloat16, defect: String? = nil
+    ) throws -> TFQ6PackedSource? {
+        let scales = MLXArray.ones([8, groups], dtype: type)
+        var arrays = ["head.scales": scales, "head.biases": scales]
+        if defect == "scales" { arrays.removeValue(forKey: "head.scales") }
+        if defect == "biases" { arrays.removeValue(forKey: "head.biases") }
+        if defect == "rank" { arrays["head.scales"] = scales.reshaped([-1]) }
+        if defect == "pre" { arrays["head.pre_scale"] = scales }
+        if defect == "global" { arrays["head.global_scale"] = scales }
+        let input = TFQ6DequantRequest(
+            key: "head.weight", base: "head", tensor: .zeros([8, width], dtype: .uint32),
+            arrays: arrays, shardURL: URL(fileURLWithPath: "/"), srcQuant: quant
+        )
+        var companions = ShardCompanions(shards: [])
+        return try TFQ6PackedSource(input, companions: &companions)
+    }
+}

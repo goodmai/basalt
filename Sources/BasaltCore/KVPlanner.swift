@@ -5,13 +5,13 @@ struct KVRoom: Sendable, Equatable {
     let fitting: Int
     let kvPrecision: KVPrecision?
 
-    var room: Int { fitting - promptTokens }
+    var room: Int { Int(clamping: Int128(fitting) - Int128(promptTokens)) }
 
     func refusal(under directive: MemoryDirective) -> BasaltError? {
         if directive.limitsAdmission, promptTokens >= MemoryDirective.longContextTokens || room <= 0 {
             return .memoryPressure(retryAfterSeconds: MemoryDirective.retryAfterSeconds)
         }
-        return room > 0 ? nil : .contextLengthExceeded(maxTokens: fitting, requested: promptTokens + 1)
+        return room > 0 ? nil : .contextLengthExceeded(maxTokens: fitting, requested: Int(clamping: Int128(promptTokens) + 1))
     }
 }
 
@@ -25,16 +25,17 @@ struct KVPlanner: Sendable {
     var takesFullPrecisionEviction = false
     var geometry = KVCacheGeometry(parameterProxy: 4)
 
-    var isAdaptive: Bool { precisionLadder.count > 1 }
+    var isAdaptive: Bool { geometry.lastKV == nil && precisionLadder.count > 1 }
 
     var activeZones: KVZones? {
+        guard geometry.lastKV == nil else { return nil }
         guard takesZones else { return takesFullPrecisionEviction ? zones?.keepingMiddleFullPrecision() : nil }
         return takesEviction ? zones : zones?.evicting(0)
     }
 
     func fit(promptTokens: Int, wantedTokens: Int, budget: ByteCount) -> KVRoom {
         let zones = activeZones
-        let fits = (takesQuantization ? precisionLadder : [nil]).map { wanted in
+        let fits = (takesQuantization && geometry.lastKV == nil ? precisionLadder : [nil]).map { wanted in
             let precision = zones == nil ? wanted?.uniform : wanted
             let fitting = geometry.maxTokens(
                 fitting: budget, kvPrecision: precision, promptTokens: TokenCount(promptTokens), zones: zones).rawValue
@@ -46,7 +47,8 @@ struct KVPlanner: Sendable {
     }
 
     func room(promptTokens: Int, requestedMaxTokens: Int?, budget: ByteCount) -> KVRoom {
-        fit(promptTokens: promptTokens, wantedTokens: promptTokens + min(requestedMaxTokens ?? 1, maxTokens), budget: budget)
+        let wanted = Int128(promptTokens) + Int128(min(requestedMaxTokens ?? 1, maxTokens))
+        return fit(promptTokens: promptTokens, wantedTokens: Int(clamping: wanted), budget: budget)
     }
 
     func cap(for room: KVRoom) -> Int {
@@ -65,7 +67,8 @@ struct KVPlanner: Sendable {
     }
 
     func reservationBytes(promptTokens: Int, for request: GenerationRequest) -> ByteCount {
-        geometry.bytes(tokens: TokenCount(promptTokens + (request.maxTokens ?? maxTokens)), kvPrecision: request.kvPrecision, zones: activeZones)
+        let count = Int128(promptTokens) + Int128(request.maxTokens ?? maxTokens)
+        return geometry.bytes(tokens: TokenCount(Int(clamping: count)), kvPrecision: request.kvPrecision, zones: activeZones)
     }
 }
 
@@ -76,7 +79,9 @@ struct KVReservations: Sendable {
 
     mutating func reserve(_ wanted: ByteCount, for ticket: Int, within budget: ByteCount) -> Bool {
         let held = held
-        guard held == 0 || held + wanted <= budget else { return false }
+        guard wanted >= 0, held == 0 || Int128(held.rawValue) + Int128(wanted.rawValue) <= Int128(budget.rawValue) else {
+            return false
+        }
         bytes[ticket] = wanted
         return true
     }
