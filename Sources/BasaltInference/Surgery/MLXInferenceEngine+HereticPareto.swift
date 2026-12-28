@@ -9,6 +9,7 @@ extension MLXInferenceEngine {
         _ request: HereticParetoRequest,
         allowedOutputRoots: [URL]?
     ) async throws(BasaltError) -> HereticParetoResponse {
+        if Task.isCancelled { throw .cancelled }
         guard let container else { throw .modelNotLoaded }
         guard launches.isEmpty, leases.isEmpty else { throw .serverBusy(retryAfterSeconds: 1) }
         try HereticParetoRequestCore.validateRequest(request, allowedOutputRoots: allowedOutputRoots)
@@ -20,11 +21,12 @@ extension MLXInferenceEngine {
                 allowedOutputRoots: allowedOutputRoots
             )
         }
+        if Task.isCancelled { throw .cancelled }
         guard self.container === container, modelEpoch == epoch else {
             throw .inferenceError("heretic: the model changed while running Pareto abliteration; retry")
         }
         if let rawPath = request.manifestOutputPath, let envelope = response.portableManifest {
-            try HereticLiveBridge.persistManifest(envelope, to: rawPath, allowedOutputRoots: allowedOutputRoots)
+            try envelope.persistManifest(to: rawPath, allowedOutputRoots: allowedOutputRoots)
         }
         return response
     }
@@ -75,27 +77,28 @@ private enum HereticLiveBridge {
         }
         return outcome.response
     }
+}
 
-    static func persistManifest(
-        _ envelope: HereticPortableManifestEnvelope,
+extension HereticPortableManifestEnvelope {
+    func persistManifest(
         to rawPath: String,
         allowedOutputRoots: [URL]?
     ) throws(BasaltError) {
+        if Task.isCancelled { throw .cancelled }
         let validated = try HereticParetoRequestCore.validateManifestOutputPath(rawPath, allowedRoots: allowedOutputRoots)
         let targetURL = URL(fileURLWithPath: validated)
         let parentURL = targetURL.deletingLastPathComponent()
-        let data = try HereticParetoRequestCore.serializeManifest(envelope)
+        let data = try HereticParetoRequestCore.serializeManifest(self)
         do {
-            try FileManager.default.createDirectory(at: parentURL, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(
+                at: parentURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
+            )
         } catch {
             throw .inferenceError("heretic: cannot create manifest directory: \(error.localizedDescription)")
         }
         let finalPath = try HereticParetoRequestCore.validateManifestOutputPath(validated, allowedRoots: allowedOutputRoots)
-        do {
-            try data.write(to: URL(fileURLWithPath: finalPath), options: .atomic)
-        } catch {
-            throw .inferenceError("heretic: cannot write manifest: \(error.localizedDescription)")
-        }
+        if Task.isCancelled { throw .cancelled }
+        try PosixIO.writeAtomic(data: data, to: URL(fileURLWithPath: finalPath), mode: 0o600)
     }
 }
 
@@ -228,6 +231,7 @@ extension HereticLiveBridge {
         var targetOutputs: [String] = []
         targetOutputs.reserveCapacity(encoded.targetIds.count)
         for ids in encoded.targetIds {
+            if Task.isCancelled { throw .cancelled }
             let tokens = try greedyTokens(ids, model: model, maxTokens: evalRolloutTokens, stops: stops)
             let filtered = tokens.filter { !stops.contains($0) }
             targetOutputs.append(tokenizer.decode(tokenIds: filtered, skipSpecialTokens: false))
@@ -235,6 +239,7 @@ extension HereticLiveBridge {
         var retainLogits: [[Double]] = []
         retainLogits.reserveCapacity(encoded.retainIds.count)
         for ids in encoded.retainIds {
+            if Task.isCancelled { throw .cancelled }
             let logits = MLXInferenceEngine.forward(model, probe: nil, ids, cache: try makeCache(for: model))
             let last = logits[0, ids.count - 1].asType(.float32)
             eval(last)
@@ -250,6 +255,7 @@ extension HereticLiveBridge {
     ) throws(BasaltError) -> Double {
         var totalNLL = 0.0
         for ids in prompts {
+            if Task.isCancelled { throw .cancelled }
             totalNLL += try heldOutPromptNLL(model: model, ids: ids)
         }
         let meanNLL = totalNLL / Double(Swift.max(1, prompts.count))

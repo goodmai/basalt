@@ -283,7 +283,21 @@ struct HereticParetoMCPLiveTests {
         #expect(decoded.antiGamingScorecard.allRollbacksVerified)
         let manifest = try #require(decoded.portableManifest)
         try manifest.verifyIntegrity()
+        try Self.verifyPrivateManifest(manifest)
         #expect(decoded.rollbackVerification?.passed == true)
+    }
+
+    private static func verifyPrivateManifest(_ manifest: HereticPortableManifestEnvelope) throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(component: UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let parent = root.appending(component: "private")
+        let path = parent.appending(component: "result.json")
+        try manifest.persistManifest(to: path.path, allowedOutputRoots: [root])
+        #expect(try fm.attributesOfItem(atPath: parent.path)[.posixPermissions] as? Int == 0o700)
+        #expect(try fm.attributesOfItem(atPath: path.path)[.posixPermissions] as? Int == 0o600)
+        #expect(try HereticParetoRequestCore.deserializeManifest(Data(contentsOf: path)) == manifest)
     }
 
     private static func assertFrontierInvariants(_ response: HereticMCPResponse) throws {
@@ -396,8 +410,10 @@ extension HereticParetoMCPLiveTests {
         let callTask = Task {
             try await HereticMCPTestFixtures.dispatchToolCall(server: server, id: 77, arguments: HereticMCPTestFixtures.validArguments())
         }
+        defer { callTask.cancel() }
         var pending = await approvals.pendingRequests()
-        while pending.isEmpty {
+        for _ in 0 ..< 10_000 {
+            if !pending.isEmpty || Task.isCancelled { break }
             await Task.yield()
             pending = await approvals.pendingRequests()
         }
@@ -405,7 +421,7 @@ extension HereticParetoMCPLiveTests {
         _ = try await approvals.decide(id: reqID, approved: false, reviewer: "sec", reason: "blocked", now: 1)
         try await callTask.value
 
-        #expect(capturer.lines.count == 1)
+        try #require(capturer.lines.count == 1)
         #expect(capturer.lines[0].contains("denied by HITL governance"))
         let after = try await HereticMCPTestFixtures.probeSnapshotAndLogits(
             engine: engine,

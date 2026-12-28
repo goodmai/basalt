@@ -205,6 +205,7 @@ extension MLXInferenceEngine {
         var input = ids
         var tokens: [Int] = []
         while tokens.count < maxTokens {
+            if Task.isCancelled { throw BasaltError.cancelled }
             let next = argMax(forward(model, probe: probe, input, cache: cache, state: &state)[0, -1], axis: -1).item(Int.self)
             tokens.append(next)
             if stops.contains(next) { break }
