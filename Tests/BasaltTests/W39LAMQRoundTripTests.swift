@@ -27,10 +27,12 @@ struct W39LAMQRoundTripTests {
             dense.removeValue(forKey: prefix + ".lamq_codes")
             dense.removeValue(forKey: prefix + ".lamq_scales")
             dense[prefix + ".weight"] = try LAMQCodebooks.decodeLinear(
-                codes: codes, scales: scales, entry: entry, dtype: .bfloat16)
+                codes: codes, scales: scales, entry: entry, dtype: .float32)
         }
         let model = try TinyModel.make(family)
         try model.update(parameters: ModuleParameters.unflattened(dense), verify: [.all])
+        let packedKeys = Set(manifest.layers.keys.map { $0 + ".weight" })
+        try W39DenseAccumulation.install(dense.filter { packedKeys.contains($0.key) }, in: model)
         try model.prepare()
         return model
     }
@@ -127,5 +129,22 @@ extension W39LAMQRoundTripTests {
             }
             #expect(!model.leafModules().flattened().contains { $0.1 is LAMQNestedLinear })
         }
+    }
+}
+
+final class W39DenseAccumulation: Linear {
+    override func callAsFunction(_ x: MLXArray) -> MLXArray {
+        super.callAsFunction(x.asType(.float32)).asType(x.dtype)
+    }
+
+    static func install(_ weights: [String: MLXArray], in model: any LanguageModel) throws {
+        var replacements: [(String, Module)] = []
+        for (path, module) in model.leafModules().flattened() {
+            guard let linear = module as? Linear, let weight = weights[path + ".weight"] else { continue }
+            let dense = W39DenseAccumulation(weight: weight.asType(.float32), bias: linear.bias?.asType(.float32))
+            replacements.append((path, dense))
+        }
+        try #require(!replacements.isEmpty)
+        model.update(modules: ModuleChildren.unflattened(replacements))
     }
 }

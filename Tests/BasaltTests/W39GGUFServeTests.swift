@@ -63,11 +63,15 @@ struct W39GGUFServeTests {
         let model = try TinyModel.make(.qwen3Small)
         let layout = GGUFQwen3Layout()
         var dense: [String: MLXArray] = [:]
+        var packed: [String: MLXArray] = [:]
         for tensor in file.tensors {
             let plan = try #require(layout.plan(tensor))
-            dense[plan.target] = MLXArray(file.floats(tensor), Array(tensor.dims.reversed())).asType(.bfloat16)
+            let tensorValues = MLXArray(file.floats(tensor), Array(tensor.dims.reversed()))
+            dense[plan.target] = tensorValues.asType(.bfloat16)
+            if tensor.type == .q8_0 { packed[plan.target] = tensorValues }
         }
         try model.update(parameters: ModuleParameters.unflattened(dense), verify: [.all])
+        try W39DenseAccumulation.install(packed, in: model)
         try model.prepare()
         let prompt: [Int32] = [3, 7, 11, 15, 19, 23, 27, 31]
         let reference = try BlockFP8TestFixtures.runPrefillAndDecode(model: model, prompt: prompt, decodeSteps: 3)

@@ -13,14 +13,18 @@ public enum IRQLoRAInitializer: Sendable {
     ) throws(BasaltError) -> QuantizedTensorPack {
         try config.validate(prefix: "ir_qlora")
         try format.validate(weight, dtype: dtype, directGlobalScale: directGlobalScale, matrix: true)
-        let w = weight.asType(.float32)
         switch format {
         case .nf4(let groupSize):
-            return try elasticNF4(w, groupSize: groupSize, config: config)
+            return try rowTiles(weight) { tile throws(BasaltError) in
+                try elasticNF4(tile, groupSize: groupSize, config: config)
+            }
         case .affine(let bits, let groupSize):
-            return try elasticAffine(w, bits: bits, groupSize: groupSize, config: config, dtype: dtype)
+            return try rowTiles(weight) { tile throws(BasaltError) in
+                try elasticAffine(tile, bits: bits, groupSize: groupSize, config: config, dtype: dtype)
+            }
         case .mxfp4, .nvfp4:
-            return try elasticMicroscaled(w, format: format, config: config, dtype: dtype, directGlobalScale: directGlobalScale)
+            return try elasticMicroscaled(
+                weight.asType(.float32), format: format, config: config, dtype: dtype, directGlobalScale: directGlobalScale)
         }
     }
 
@@ -243,5 +247,32 @@ extension IRQLoRAInitializer {
             : clipped.asType(dtype)
         let (wq, scales, _) = MLX.quantized(quantInput, groupSize: basePack.format.groupSize, bits: 4, mode: mode, globalScale: fixedGS)
         return (wq, scales)
+    }
+}
+
+extension IRQLoRAInitializer {
+    private static func rowTiles(
+        _ weight: MLXArray,
+        quantize: (MLXArray) throws(BasaltError) -> QuantizedTensorPack
+    ) throws(BasaltError) -> QuantizedTensorPack {
+        let rows = weight.dim(0)
+        let step = max(1, 1_048_576 / weight.dim(1))
+        var blocks: [QuantizedTensorPack] = []
+        for start in stride(from: 0, to: rows, by: step) {
+            guard !Task.isCancelled else { throw .modelConfigurationInvalid(path: "ir_qlora", reason: "conversion cancelled") }
+            let end = start + min(step, rows - start)
+            let input = rows <= step ? weight : weight[start ..< end]
+            let block = try quantize(input.asType(.float32))
+            if rows <= step { return block }
+            blocks.append(block)
+        }
+        let packed = concatenated(blocks.map(\.wq), axis: 0)
+        let scales = concatenated(blocks.map(\.scales), axis: 0)
+        let parts = blocks.compactMap(\.biases)
+        let biases = parts.isEmpty ? nil : concatenated(parts, axis: 0)
+        if let biases { eval(packed, scales, biases) } else { eval(packed, scales) }
+        return QuantizedTensorPack(
+            wq: packed, scales: scales, biases: biases, globalScale: nil,
+            format: blocks[0].format, directGlobalScale: false)
     }
 }
