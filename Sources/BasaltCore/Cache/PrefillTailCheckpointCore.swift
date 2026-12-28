@@ -123,7 +123,8 @@ public enum PrefillTailScheduleCore {
     public static func canReuseWithoutCopy(
         checkpointOffset: Int, checkpointStride: Int, forkIndex: Int, schedule: PrefillTailScheduleOptions
     ) -> Bool {
-        guard checkpointStride > 0, checkpointOffset > 0, checkpointOffset < forkIndex else { return false }
+        guard forkIndex > schedule.defaultStep, checkpointStride > 0,
+              checkpointOffset > 0, checkpointOffset < forkIndex else { return false }
         guard checkpointOffset.isMultiple(of: checkpointStride) else { return false }
         let chunkable = forkIndex - 1
         guard chunkable - checkpointOffset <= checkpointStride else { return false }

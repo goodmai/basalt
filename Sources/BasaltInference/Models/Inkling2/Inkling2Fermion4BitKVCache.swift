@@ -127,106 +127,76 @@ public final class Inkling2Fermion4BitKVCache: QuantizedKVCacheProtocol {
     private static let step = 256
     public let bits: Int = 4
     public let mode: QuantizationMode = .affine
+    public let sinkTokens: Int
+    public let hotTailTokens: Int
     public private(set) var groupSize: Int
     public private(set) var offset: Int = 0
-    private var kCodes: MLXArray?
-    private var kScales: MLXArray?
-    private var kBiases: MLXArray?
-    private var vCodes: MLXArray?
-    private var vScales: MLXArray?
-    private var vBiases: MLXArray?
+    public private(set) var quantizedCount: Int = 0
+    private var sinkK: MLXArray?, sinkV: MLXArray?, tailK: MLXArray?, tailV: MLXArray?
+    private var kCodes: MLXArray?, kScales: MLXArray?, kBiases: MLXArray?
+    private var vCodes: MLXArray?, vScales: MLXArray?, vBiases: MLXArray?
     private var storedDType: DType = .float16
+    private var logicalKeyDim: Int = 0
+    private var logicalValueDim: Int = 0
+    private var pendingZonedState: [MLXArray]?
+    private var pendingZonedMeta: [String]?
 
-    public init(groupSize: Int = 64) {
+    public init(groupSize: Int = 64, sinkTokens: Int = 0, hotTailTokens: Int = 0) {
         self.groupSize = Self.validatedGroupSize(groupSize)
+        self.sinkTokens = max(0, sinkTokens)
+        self.hotTailTokens = max(0, hotTailTokens)
     }
 
     public var maxSize: Int? { nil }
     public var isTrimmable: Bool { true }
-    public func isTrimmable(after positions: Int) -> Bool {
-        positions >= 0 && positions <= Int(Int32.max) - offset
+    public var hasUnquantizedZones: Bool { sinkTokens > 0 || hotTailTokens > 0 }
+    public var sinkCount: Int { sinkK?.dim(2) ?? 0 }
+    public var hotTailCount: Int { tailK?.dim(2) ?? 0 }
+    public func isTrimmable(after positions: Int) -> Bool { positions >= 0 && positions <= Int(Int32.max) - offset }
+    public func innerState() -> [MLXArray] { [sinkK, sinkV, kCodes, kScales, kBiases, vCodes, vScales, vBiases, tailK, tailV].compactMap { $0 } }
+    public var allocatedByteCount: Int { innerState().reduce(0) { $0 + $1.nbytes } }
+    public var activeByteCount: Int { estimatedBytes }
+
+    public var estimatedBytes: Int {
+        let qBytes: Int = quantizedCount > 0
+            ? [kCodes, kScales, kBiases, vCodes, vScales, vBiases].compactMap { $0 }
+                .reduce(0) { $0 + $1.dim(0) * $1.dim(1) * quantizedCount * $1.dim(3) * $1.itemSize }
+            : 0
+        return qBytes + (sinkK?.nbytes ?? 0) + (sinkV?.nbytes ?? 0) + (tailK?.nbytes ?? 0) + (tailV?.nbytes ?? 0)
     }
 
-    public func innerState() -> [MLXArray] {
-        [kCodes, kScales, kBiases, vCodes, vScales, vBiases].compactMap { $0 }
+    public var bf16EquivalentBytes: Int {
+        guard offset > 0, let sample = sinkK ?? kCodes ?? tailK else { return 0 }
+        let keyDim = logicalKeyDim > 0 ? logicalKeyDim : (kCodes.map { $0.dim(3) * 8 } ?? sample.dim(3))
+        let valDim = logicalValueDim > 0 ? logicalValueDim : (vCodes.map { $0.dim(3) * 8 } ?? keyDim)
+        return sample.dim(0) * sample.dim(1) * offset * (keyDim + valDim) * 2
     }
 
-    public var allocatedByteCount: Int {
-        innerState().reduce(0) { $0 + $1.nbytes }
-    }
-
-    public var activeByteCount: Int {
-        guard offset > 0 else { return 0 }
-        return innerState().reduce(0) { total, array in
-            total + array.dim(0) * array.dim(1) * offset * array.dim(3) * array.itemSize
-        }
-    }
-
-    public var state: [MLXArray] {
-        get {
-            guard offset > 0,
-                  let kc = kCodes, let ks = kScales, let kb = kBiases,
-                  let vc = vCodes, let vs = vScales, let vb = vBiases
-            else { return [] }
-            return [
-                kc[0..., 0..., ..<offset, 0...], ks[0..., 0..., ..<offset, 0...], kb[0..., 0..., ..<offset, 0...],
-                vc[0..., 0..., ..<offset, 0...], vs[0..., 0..., ..<offset, 0...], vb[0..., 0..., ..<offset, 0...],
-            ]
-        }
-        set {
-            guard let inferredGroup = Self.validatedStateGroupSize(newValue) else {
-                resetToEmpty()
-                return
-            }
-            kCodes = MLX.contiguous(newValue[0])
-            kScales = MLX.contiguous(newValue[1])
-            kBiases = MLX.contiguous(newValue[2])
-            vCodes = MLX.contiguous(newValue[3])
-            vScales = MLX.contiguous(newValue[4])
-            vBiases = MLX.contiguous(newValue[5])
-            groupSize = inferredGroup
-            offset = newValue[0].dim(2)
-        }
-    }
-
-    public var metaState: [String] {
-        get {
-            let tag = storedDType == .float32 ? "f32" : (storedDType == .bfloat16 ? "bf16" : "f16")
-            return [String(offset), String(groupSize), tag]
-        }
-        set {
-            guard newValue.count == 3, let count = Int(newValue[0]), (0 ... Int(Int32.max)).contains(count),
-                  kCodes == nil || count <= offset,
-                  let group = Int(newValue[1]), KVCacheGeometry.supportedQuantizedGroupSizes.contains(group),
-                  isCompatibleGroupSize(group) else { return }
-            switch newValue[2] {
-            case "f32": storedDType = .float32
-            case "bf16": storedDType = .bfloat16
-            case "f16": storedDType = .float16
-            default: return
-            }
-            groupSize = group
-            if count < offset { trim(offset - count) }
-        }
-    }
+    public var state: [MLXArray] { get { exportState() } set { importState(newValue) } }
+    public var metaState: [String] { get { exportMetaState() } set { importMetaState(newValue) } }
 
     public func getQuantizedState() -> (QuantizedTuple, QuantizedTuple)? {
-        guard offset > 0,
+        guard quantizedCount > 0,
               let kc = kCodes, let ks = kScales, let kb = kBiases,
               let vc = vCodes, let vs = vScales, let vb = vBiases
         else { return nil }
         return (
-            (kc[0..., 0..., ..<offset, 0...], ks[0..., 0..., ..<offset, 0...], kb[0..., 0..., ..<offset, 0...]),
-            (vc[0..., 0..., ..<offset, 0...], vs[0..., 0..., ..<offset, 0...], vb[0..., 0..., ..<offset, 0...])
+            (kc[0..., 0..., ..<quantizedCount, 0...], ks[0..., 0..., ..<quantizedCount, 0...], kb[0..., 0..., ..<quantizedCount, 0...]),
+            (vc[0..., 0..., ..<quantizedCount, 0...], vs[0..., 0..., ..<quantizedCount, 0...], vb[0..., 0..., ..<quantizedCount, 0...])
         )
     }
 
     public func dequantizedState() -> (MLXArray, MLXArray)? {
-        guard let (qk, qv) = getQuantizedState() else { return nil }
-        return (decodeTuple(qk), decodeTuple(qv))
+        guard offset > 0 else { return nil }
+        if !hasUnquantizedZones {
+            guard let (qk, qv) = getQuantizedState() else { return nil }
+            return (decodeTuple(qk, logicalDim: logicalKeyDim), decodeTuple(qv, logicalDim: logicalValueDim))
+        }
+        return assembleZonedDequantized()
     }
 
     public func updateQuantized(keys: MLXArray, values: MLXArray) -> (QuantizedTuple, QuantizedTuple) {
+        clearPendingZonedRestore()
         let incoming = keys.dim(2)
         resolveGroupSizeIfEmpty(keyDim: keys.dim(3), valueDim: values.dim(3))
         let scaleDType: DType = keys.dtype == .bfloat16 ? .bfloat16 : .float16
@@ -234,38 +204,36 @@ public final class Inkling2Fermion4BitKVCache: QuantizedKVCacheProtocol {
             if offset == 0 { storedDType = keys.dtype }
             return getQuantizedState() ?? emptyQuantizedPair(keys: keys, values: values, scaleDType: scaleDType)
         }
-        let prev = isValidRestoredOffset(offset) ? offset : 0
+        let prev = isValidRestoredOffset(quantizedCount) ? quantizedCount : 0
         let (end, endOverflow) = prev.addingReportingOverflow(incoming)
         guard !endOverflow, end > 0, end <= Int(Int32.max) else {
             return getQuantizedState() ?? emptyQuantizedPair(keys: keys, values: values, scaleDType: scaleDType)
         }
         storedDType = keys.dtype
-        let kIn = keys.dtype == scaleDType ? keys : keys.asType(scaleDType)
-        let vIn = values.dtype == scaleDType ? values : values.asType(scaleDType)
-        let qk = MLX.quantized(kIn, groupSize: groupSize, bits: bits, mode: mode)
-        let qv = MLX.quantized(vIn, groupSize: groupSize, bits: bits, mode: mode)
-        let kTriple: PackedTriple = (qk.wq, qk.scales, qk.biases ?? MLXArray.zeros(qk.scales.shape, dtype: qk.scales.dtype))
-        let vTriple: PackedTriple = (qv.wq, qv.scales, qv.biases ?? MLXArray.zeros(qv.scales.shape, dtype: qv.scales.dtype))
-        ensureCapacity(prev: prev, end: end, kTemplate: kTriple, vTemplate: vTriple)
-        writeSlice(range: prev ..< end, kIncoming: kTriple, vIncoming: vTriple)
-        offset = end
-        return getQuantizedState() ?? ((kTriple.codes, kTriple.scales, kTriple.biases), (vTriple.codes, vTriple.scales, vTriple.biases))
+        appendQuantizedBlock(keys: keys, values: values, scaleDType: scaleDType)
+        offset = sinkCount + quantizedCount + hotTailCount
+        return getQuantizedState() ?? emptyQuantizedPair(keys: keys, values: values, scaleDType: scaleDType)
     }
 
     public func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
+        guard !hasUnquantizedZones else { return updateWithZones(keys: keys, values: values) }
         let (qk, qv) = updateQuantized(keys: keys, values: values)
         guard offset > 0 else {
             return (MLXArray.zeros(keys.shape, dtype: storedDType), MLXArray.zeros(values.shape, dtype: storedDType))
         }
-        return (decodeTuple(qk), decodeTuple(qv))
+        return (decodeTuple(qk, logicalDim: logicalKeyDim), decodeTuple(qv, logicalDim: logicalValueDim))
     }
 
     @discardableResult
     public func trim(_ n: Int) -> Int {
-        guard n > 0, offset > 0, kCodes != nil, vCodes != nil else { return 0 }
+        clearPendingZonedRestore()
+        guard n > 0, offset > 0 else { return 0 }
         let removed = min(n, offset)
-        let keep = offset - removed
-        if keep == 0 { resetToEmpty() } else { offset = keep }
+        var remaining = trimPair(&tailK, &tailV, remaining: removed)
+        remaining = trimQuantized(remaining)
+        _ = trimPair(&sinkK, &sinkV, remaining: remaining)
+        offset = sinkCount + quantizedCount + hotTailCount
+        if offset == 0 { resetToEmpty() }
         return removed
     }
 
@@ -285,9 +253,16 @@ public final class Inkling2Fermion4BitKVCache: QuantizedKVCacheProtocol {
     }
 
     public func copy() -> any KVCache {
-        let copied = Inkling2Fermion4BitKVCache(groupSize: groupSize)
-        copied.state = state
-        copied.metaState = metaState
+        let copied = Inkling2Fermion4BitKVCache(groupSize: groupSize, sinkTokens: sinkTokens, hotTailTokens: hotTailTokens)
+        (copied.storedDType, copied.logicalKeyDim, copied.logicalValueDim) = (storedDType, logicalKeyDim, logicalValueDim)
+        if let sk = sinkK, let sv = sinkV { (copied.sinkK, copied.sinkV) = (MLX.contiguous(sk), MLX.contiguous(sv)) }
+        if let (qk, qv) = getQuantizedState() {
+            (copied.kCodes, copied.kScales, copied.kBiases) = (MLX.contiguous(qk.0), MLX.contiguous(qk.1), qk.2.map { MLX.contiguous($0) })
+            (copied.vCodes, copied.vScales, copied.vBiases) = (MLX.contiguous(qv.0), MLX.contiguous(qv.1), qv.2.map { MLX.contiguous($0) })
+            copied.quantizedCount = quantizedCount
+        }
+        if let tk = tailK, let tv = tailV { (copied.tailK, copied.tailV) = (MLX.contiguous(tk), MLX.contiguous(tv)) }
+        copied.offset = offset
         return copied
     }
 }
@@ -299,23 +274,51 @@ extension Inkling2Fermion4BitKVCache {
         KVCacheGeometry.supportedQuantizedGroupSizes.contains(requested) ? requested : KVCacheGeometry.defaultQuantizedGroupSize
     }
 
+    private func clearPendingZonedRestore() { (pendingZonedState, pendingZonedMeta) = (nil, nil) }
+
     private func resetToEmpty() {
-        (kCodes, kScales, kBiases, vCodes, vScales, vBiases, offset) = (nil, nil, nil, nil, nil, nil, 0)
+        (sinkK, sinkV, tailK, tailV) = (nil, nil, nil, nil)
+        (kCodes, kScales, kBiases, vCodes, vScales, vBiases) = (nil, nil, nil, nil, nil, nil)
+        (offset, quantizedCount, logicalKeyDim, logicalValueDim) = (0, 0, 0, 0)
     }
 
     private func resolveGroupSizeIfEmpty(keyDim: Int, valueDim: Int) {
-        guard offset == 0, kCodes == nil, vCodes == nil else { return }
+        guard offset == 0, kCodes == nil, vCodes == nil, sinkK == nil, tailK == nil else { return }
+        (logicalKeyDim, logicalValueDim) = (keyDim, valueDim)
         if keyDim.isMultiple(of: groupSize), valueDim.isMultiple(of: groupSize) { return }
-        if let resolved = KVCacheGeometry.quantizedGroupSize(keyDim: keyDim, valueDim: valueDim) {
-            groupSize = resolved
-        }
+        groupSize = KVCacheGeometry.quantizedGroupSize(keyDim: keyDim, valueDim: valueDim) ?? 32
+    }
+
+    private func padToGroupSize(_ tensor: MLXArray) -> MLXArray {
+        let dim = tensor.dim(3)
+        guard !dim.isMultiple(of: groupSize) else { return tensor }
+        let target = ((dim + groupSize - 1) / groupSize) * groupSize
+        let copies = (target + dim - 1) / dim
+        let repeated = copies == 2 ? MLX.concatenated([tensor, tensor], axis: 3) : MLX.concatenated(Array(repeating: tensor, count: copies), axis: 3)
+        return repeated[0..., 0..., 0..., ..<target]
+    }
+
+    private func appendQuantizedBlock(keys: MLXArray, values: MLXArray, scaleDType: DType) {
+        let incoming = keys.dim(2)
+        guard incoming > 0 else { return }
+        let prev = isValidRestoredOffset(quantizedCount) ? quantizedCount : 0
+        let (end, endOverflow) = prev.addingReportingOverflow(incoming)
+        guard !endOverflow, end > 0, end <= Int(Int32.max) else { return }
+        let kIn = padToGroupSize(keys.dtype == scaleDType ? keys : keys.asType(scaleDType))
+        let vIn = padToGroupSize(values.dtype == scaleDType ? values : values.asType(scaleDType))
+        let qk = MLX.quantized(kIn, groupSize: groupSize, bits: bits, mode: mode)
+        let qv = MLX.quantized(vIn, groupSize: groupSize, bits: bits, mode: mode)
+        let kTriple: PackedTriple = (qk.wq, qk.scales, qk.biases ?? MLXArray.zeros(qk.scales.shape, dtype: qk.scales.dtype))
+        let vTriple: PackedTriple = (qv.wq, qv.scales, qv.biases ?? MLXArray.zeros(qv.scales.shape, dtype: qv.scales.dtype))
+        ensureCapacity(prev: prev, end: end, kTemplate: kTriple, vTemplate: vTriple)
+        writeSlice(range: prev ..< end, kIncoming: kTriple, vIncoming: vTriple)
+        quantizedCount = end
     }
 
     private func isValidRestoredOffset(_ candidate: Int) -> Bool {
         guard candidate >= 0 else { return false }
-        let arrays = innerState()
-        guard arrays.count == 6 else { return candidate == 0 }
-        return arrays.allSatisfy { candidate <= $0.dim(2) }
+        let arrays = [kCodes, kScales, kBiases, vCodes, vScales, vBiases].compactMap { $0 }
+        return arrays.count == 6 ? arrays.allSatisfy { candidate <= $0.dim(2) } : candidate == 0
     }
 
     private func isCompatibleGroupSize(_ candidate: Int) -> Bool {
@@ -330,14 +333,11 @@ extension Inkling2Fermion4BitKVCache {
     private static func validatedStateGroupSize(_ tensors: [MLXArray]) -> Int? {
         guard tensors.count == 6, tensors.allSatisfy({ $0.ndim == 4 }) else { return nil }
         let (kc, ks, kb, vc, vs, vb) = (tensors[0], tensors[1], tensors[2], tensors[3], tensors[4], tensors[5])
-        guard kc.dtype == .uint32, vc.dtype == .uint32,
-              ks.dtype == kb.dtype, vs.dtype == vb.dtype,
-              isFloatScaleDType(ks.dtype), isFloatScaleDType(vs.dtype),
-              ks.shape == kb.shape, vs.shape == vb.shape
+        guard kc.dtype == .uint32, vc.dtype == .uint32, ks.dtype == kb.dtype, vs.dtype == vb.dtype,
+              isFloatScaleDType(ks.dtype), isFloatScaleDType(vs.dtype), ks.shape == kb.shape, vs.shape == vb.shape
         else { return nil }
         let prefix = [kc.dim(0), kc.dim(1), kc.dim(2)]
-        guard prefix.allSatisfy({ $0 > 0 }),
-              tensors.allSatisfy({ [$0.dim(0), $0.dim(1), $0.dim(2)] == prefix && $0.dim(3) > 0 })
+        guard prefix.allSatisfy({ $0 > 0 }), tensors.allSatisfy({ [$0.dim(0), $0.dim(1), $0.dim(2)] == prefix && $0.dim(3) > 0 })
         else { return nil }
         let (kLogical, vLogical) = (kc.dim(3) * 8, vc.dim(3) * 8)
         guard kLogical.isMultiple(of: ks.dim(3)), vLogical.isMultiple(of: vs.dim(3)) else { return nil }
@@ -348,13 +348,11 @@ extension Inkling2Fermion4BitKVCache {
 
     private func emptyQuantizedPair(keys: MLXArray, values: MLXArray, scaleDType: DType) -> (QuantizedTuple, QuantizedTuple) {
         let (b, h) = (keys.dim(0), keys.dim(1))
-        let kCodeDim = max(1, keys.dim(3) / 8)
-        let vCodeDim = max(1, values.dim(3) / 8)
-        let kGroupDim = max(1, keys.dim(3) / groupSize)
-        let vGroupDim = max(1, values.dim(3) / groupSize)
+        let kPad = ((keys.dim(3) + groupSize - 1) / groupSize) * groupSize
+        let vPad = ((values.dim(3) + groupSize - 1) / groupSize) * groupSize
         return (
-            (MLXArray.zeros([b, h, 0, kCodeDim], dtype: .uint32), MLXArray.zeros([b, h, 0, kGroupDim], dtype: scaleDType), MLXArray.zeros([b, h, 0, kGroupDim], dtype: scaleDType)),
-            (MLXArray.zeros([b, h, 0, vCodeDim], dtype: .uint32), MLXArray.zeros([b, h, 0, vGroupDim], dtype: scaleDType), MLXArray.zeros([b, h, 0, vGroupDim], dtype: scaleDType))
+            (MLXArray.zeros([b, h, 0, max(1, kPad / 8)], dtype: .uint32), MLXArray.zeros([b, h, 0, max(1, kPad / groupSize)], dtype: scaleDType), MLXArray.zeros([b, h, 0, max(1, kPad / groupSize)], dtype: scaleDType)),
+            (MLXArray.zeros([b, h, 0, max(1, vPad / 8)], dtype: .uint32), MLXArray.zeros([b, h, 0, max(1, vPad / groupSize)], dtype: scaleDType), MLXArray.zeros([b, h, 0, max(1, vPad / groupSize)], dtype: scaleDType))
         )
     }
 
@@ -380,8 +378,9 @@ extension Inkling2Fermion4BitKVCache {
         vBiases![0..., 0..., range, 0...] = vIncoming.biases
     }
 
-    private func decodeTuple(_ tuple: QuantizedTuple) -> MLXArray {
-        let decoded = MLX.dequantized(tuple.0, scales: tuple.1, biases: tuple.2, groupSize: groupSize, bits: bits, mode: mode)
+    private func decodeTuple(_ tuple: QuantizedTuple, logicalDim: Int) -> MLXArray {
+        var decoded = MLX.dequantized(tuple.0, scales: tuple.1, biases: tuple.2, groupSize: groupSize, bits: bits, mode: mode)
+        if logicalDim > 0, logicalDim < decoded.dim(3) { decoded = decoded[0..., 0..., 0..., ..<logicalDim] }
         return decoded.dtype == storedDType ? decoded : decoded.asType(storedDType)
     }
 
@@ -391,5 +390,199 @@ extension Inkling2Fermion4BitKVCache {
         let room = MLXArray.zeros(shape, dtype: template.dtype)
         guard let array, used > 0 else { return room }
         return MLX.contiguous(MLX.concatenated([array[0..., 0..., ..<used, 0...], room], axis: 2))
+    }
+}
+
+extension Inkling2Fermion4BitKVCache {
+    private func updateWithZones(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
+        clearPendingZonedRestore()
+        let incoming = keys.dim(2)
+        resolveGroupSizeIfEmpty(keyDim: keys.dim(3), valueDim: values.dim(3))
+        let emptyFallback = { (MLXArray.zeros(keys.shape, dtype: self.storedDType), MLXArray.zeros(values.shape, dtype: self.storedDType)) }
+        guard incoming > 0 else {
+            if offset == 0 { storedDType = keys.dtype }
+            return assembleZonedDequantized() ?? emptyFallback()
+        }
+        let (end, overflow) = offset.addingReportingOverflow(incoming)
+        guard !overflow, end > 0, end <= Int(Int32.max) else { return assembleZonedDequantized() ?? emptyFallback() }
+        storedDType = keys.dtype
+        let takeSink = min(max(0, sinkTokens - sinkCount), incoming)
+        if takeSink > 0 {
+            let (sk, sv) = (keys[0..., 0..., ..<takeSink, 0...], values[0..., 0..., ..<takeSink, 0...])
+            sinkK = sinkK.map { MLX.contiguous(MLX.concatenated([$0, sk], axis: 2)) } ?? MLX.contiguous(sk)
+            sinkV = sinkV.map { MLX.contiguous(MLX.concatenated([$0, sv], axis: 2)) } ?? MLX.contiguous(sv)
+        }
+        if incoming > takeSink {
+            let remK = takeSink > 0 ? keys[0..., 0..., takeSink..., 0...] : keys
+            let remV = takeSink > 0 ? values[0..., 0..., takeSink..., 0...] : values
+            ingestAfterSink(keys: remK, values: remV)
+        }
+        offset = sinkCount + quantizedCount + hotTailCount
+        return assembleZonedDequantized() ?? emptyFallback()
+    }
+
+    private func ingestAfterSink(keys: MLXArray, values: MLXArray) {
+        let scaleDType: DType = keys.dtype == .bfloat16 ? .bfloat16 : .float16
+        guard hotTailTokens > 0 else { appendQuantizedBlock(keys: keys, values: values, scaleDType: scaleDType); return }
+        let combK = tailK.map { MLX.concatenated([$0, keys], axis: 2) } ?? keys
+        let combV = tailV.map { MLX.concatenated([$0, values], axis: 2) } ?? values
+        let total = combK.dim(2)
+        if total > hotTailTokens {
+            let spill = total - hotTailTokens
+            appendQuantizedBlock(keys: combK[0..., 0..., ..<spill, 0...], values: combV[0..., 0..., ..<spill, 0...], scaleDType: scaleDType)
+            (tailK, tailV) = (MLX.contiguous(combK[0..., 0..., spill..., 0...]), MLX.contiguous(combV[0..., 0..., spill..., 0...]))
+        } else {
+            (tailK, tailV) = (MLX.contiguous(combK), MLX.contiguous(combV))
+        }
+    }
+
+    private func assembleZonedDequantized() -> (MLXArray, MLXArray)? {
+        var (kParts, vParts) = ([MLXArray](), [MLXArray]())
+        if let sk = sinkK, let sv = sinkV, sk.dim(2) > 0 {
+            kParts.append(sk.dtype == storedDType ? sk : sk.asType(storedDType))
+            vParts.append(sv.dtype == storedDType ? sv : sv.asType(storedDType))
+        }
+        if let (qk, qv) = getQuantizedState() {
+            kParts.append(decodeTuple(qk, logicalDim: logicalKeyDim))
+            vParts.append(decodeTuple(qv, logicalDim: logicalValueDim))
+        }
+        if let tk = tailK, let tv = tailV, tk.dim(2) > 0 {
+            kParts.append(tk.dtype == storedDType ? tk : tk.asType(storedDType))
+            vParts.append(tv.dtype == storedDType ? tv : tv.asType(storedDType))
+        }
+        guard !kParts.isEmpty else { return nil }
+        return kParts.count == 1 ? (kParts[0], vParts[0]) : (MLX.concatenated(kParts, axis: 2), MLX.concatenated(vParts, axis: 2))
+    }
+
+    private func trimPair(_ k: inout MLXArray?, _ v: inout MLXArray?, remaining: Int) -> Int {
+        guard remaining > 0, let curK = k, let curV = v else { return remaining }
+        let drop = min(remaining, curK.dim(2))
+        let keep = curK.dim(2) - drop
+        (k, v) = keep == 0 ? (nil, nil) : (MLX.contiguous(curK[0..., 0..., ..<keep, 0...]), MLX.contiguous(curV[0..., 0..., ..<keep, 0...]))
+        return remaining - drop
+    }
+
+    private func trimQuantized(_ remaining: Int) -> Int {
+        guard remaining > 0, quantizedCount > 0 else { return remaining }
+        let drop = min(remaining, quantizedCount)
+        quantizedCount -= drop
+        if quantizedCount == 0 { (kCodes, kScales, kBiases, vCodes, vScales, vBiases) = (nil, nil, nil, nil, nil, nil) }
+        return remaining - drop
+    }
+}
+
+extension Inkling2Fermion4BitKVCache {
+    private struct ParsedZonedMeta { let offset, groupSize: Int; let dtype: DType; let sinkCount, quantCount, tailCount: Int }
+
+    private static func parseDTypeTag(_ tag: String) -> DType? {
+        if tag == "f32" { return .float32 }
+        if tag == "bf16" { return .bfloat16 }
+        if tag == "f16" { return .float16 }
+        return nil
+    }
+
+    private func exportState() -> [MLXArray] {
+        guard offset > 0 else { return [] }
+        var out: [MLXArray] = []
+        if hasUnquantizedZones, let sk = sinkK, let sv = sinkV, sk.dim(2) > 0 { out.append(contentsOf: [sk, sv]) }
+        if let (qk, qv) = getQuantizedState(), let kb = qk.2, let vb = qv.2 { out.append(contentsOf: [qk.0, qk.1, kb, qv.0, qv.1, vb]) }
+        if hasUnquantizedZones, let tk = tailK, let tv = tailV, tk.dim(2) > 0 { out.append(contentsOf: [tk, tv]) }
+        return out
+    }
+
+    private func exportMetaState() -> [String] {
+        let tag = storedDType == .float32 ? "f32" : (storedDType == .bfloat16 ? "bf16" : "f16")
+        guard hasUnquantizedZones else { return [String(offset), String(groupSize), tag] }
+        return ["z2", String(offset), String(groupSize), tag, String(sinkCount), String(quantizedCount), String(hotTailCount)]
+    }
+
+    private func importState(_ newValue: [MLXArray]) {
+        guard !hasUnquantizedZones else { importZonedState(newValue); return }
+        guard let inferredGroup = Self.validatedStateGroupSize(newValue) else { resetToEmpty(); return }
+        (kCodes, kScales, kBiases) = (MLX.contiguous(newValue[0]), MLX.contiguous(newValue[1]), MLX.contiguous(newValue[2]))
+        (vCodes, vScales, vBiases) = (MLX.contiguous(newValue[3]), MLX.contiguous(newValue[4]), MLX.contiguous(newValue[5]))
+        (groupSize, quantizedCount, offset) = (inferredGroup, newValue[0].dim(2), newValue[0].dim(2))
+        (logicalKeyDim, logicalValueDim) = (newValue[0].dim(3) * 8, newValue[3].dim(3) * 8)
+    }
+
+    private func importMetaState(_ newValue: [String]) {
+        guard !hasUnquantizedZones else { importZonedMeta(newValue); return }
+        guard newValue.count == 3, let count = Int(newValue[0]), (0 ... Int(Int32.max)).contains(count),
+              kCodes == nil || count <= offset,
+              let group = Int(newValue[1]), KVCacheGeometry.supportedQuantizedGroupSizes.contains(group),
+              isCompatibleGroupSize(group), let dt = Self.parseDTypeTag(newValue[2]) else { return }
+        (storedDType, groupSize) = (dt, group)
+        if count < offset { trim(offset - count) }
+    }
+
+    private func importZonedState(_ newValue: [MLXArray]) {
+        if newValue.isEmpty { clearPendingZonedRestore(); resetToEmpty(); return }
+        if let meta = pendingZonedMeta, let parsed = parseZonedMeta(meta) { pendingZonedMeta = nil; _ = tryCommitZoned(tensors: newValue, meta: parsed); return }
+        pendingZonedState = newValue
+    }
+
+    private func importZonedMeta(_ newValue: [String]) {
+        guard let parsed = parseZonedMeta(newValue) else { clearPendingZonedRestore(); return }
+        pendingZonedMeta = nil
+        if let staged = pendingZonedState { pendingZonedState = nil; _ = tryCommitZoned(tensors: staged, meta: parsed); return }
+        if parsed.offset == 0 { (storedDType, groupSize) = (parsed.dtype, parsed.groupSize); resetToEmpty(); return }
+        pendingZonedMeta = newValue
+    }
+
+    private func parseZonedMeta(_ raw: [String]) -> ParsedZonedMeta? {
+        guard raw.count == 7, raw[0] == "z2", let off = Int(raw[1]), (0 ... Int(Int32.max)).contains(off),
+              let grp = Int(raw[2]), KVCacheGeometry.supportedQuantizedGroupSizes.contains(grp), let dt = Self.parseDTypeTag(raw[3]),
+              let sc = Int(raw[4]), (0 ... min(sinkTokens, off)).contains(sc),
+              let qc = Int(raw[5]), (0 ... off - sc).contains(qc),
+              let tc = Int(raw[6]), (0 ... hotTailTokens).contains(tc), tc == off - sc - qc else { return nil }
+        return ParsedZonedMeta(offset: off, groupSize: grp, dtype: dt, sinkCount: sc, quantCount: qc, tailCount: tc)
+    }
+
+    private static func validateFloatPair(_ k: MLXArray, _ v: MLXArray, expectedCount: Int) -> (MLXArray, MLXArray)? {
+        guard k.ndim == 4, v.ndim == 4, k.dim(2) == expectedCount, v.dim(2) == expectedCount,
+              k.dim(0) > 0, k.dim(1) > 0, k.dim(0) == v.dim(0), k.dim(1) == v.dim(1), k.dim(3) > 0, v.dim(3) > 0,
+              isFloatScaleDType(k.dtype), isFloatScaleDType(v.dtype) else { return nil }
+        return (MLX.contiguous(k), MLX.contiguous(v))
+    }
+
+    private struct ZonedPayload { let sink: (MLXArray, MLXArray)?; let quant: [MLXArray]?; let tail: (MLXArray, MLXArray)? }
+
+    private func parseZonedPayload(_ tensors: [MLXArray], meta: ParsedZonedMeta) -> ZonedPayload? {
+        let expected = (meta.sinkCount > 0 ? 2 : 0) + (meta.quantCount > 0 ? 6 : 0) + (meta.tailCount > 0 ? 2 : 0)
+        guard tensors.count == expected else { return nil }
+        var (idx, newSink, newQuant, newTail) = (0, Optional<(MLXArray, MLXArray)>.none, Optional<[MLXArray]>.none, Optional<(MLXArray, MLXArray)>.none)
+        if meta.sinkCount > 0 {
+            guard let pair = Self.validateFloatPair(tensors[idx], tensors[idx + 1], expectedCount: meta.sinkCount) else { return nil }
+            newSink = pair; idx += 2
+        }
+        if meta.quantCount > 0 {
+            let slice = Array(tensors[idx ..< (idx + 6)])
+            guard Self.validatedStateGroupSize(slice) == meta.groupSize, slice[0].dim(2) == meta.quantCount else { return nil }
+            newQuant = slice.map { MLX.contiguous($0) }; idx += 6
+        }
+        if meta.tailCount > 0 {
+            guard let pair = Self.validateFloatPair(tensors[idx], tensors[idx + 1], expectedCount: meta.tailCount) else { return nil }
+            newTail = pair
+        }
+        let samples = [newSink?.0, newQuant?.first, newTail?.0].compactMap { $0 }
+        if let first = samples.first, !samples.allSatisfy({ $0.dim(0) == first.dim(0) && $0.dim(1) == first.dim(1) }) { return nil }
+        if let s = newSink, let t = newTail, s.0.dim(3) != t.0.dim(3) || s.1.dim(3) != t.1.dim(3) { return nil }
+        return ZonedPayload(sink: newSink, quant: newQuant, tail: newTail)
+    }
+
+    private func tryCommitZoned(tensors: [MLXArray], meta: ParsedZonedMeta) -> Bool {
+        guard let payload = parseZonedPayload(tensors, meta: meta) else { return false }
+        if let q = payload.quant, let dense = payload.sink ?? payload.tail {
+            let group = meta.groupSize
+            guard 1 + (dense.0.dim(3) - 1) / group == q[1].dim(3),
+                  1 + (dense.1.dim(3) - 1) / group == q[4].dim(3) else { return false }
+        }
+        resetToEmpty()
+        (sinkK, sinkV, tailK, tailV) = (payload.sink?.0, payload.sink?.1, payload.tail?.0, payload.tail?.1)
+        if let q = payload.quant { (kCodes, kScales, kBiases, vCodes, vScales, vBiases) = (q[0], q[1], q[2], q[3], q[4], q[5]) }
+        (groupSize, storedDType, quantizedCount, offset) = (meta.groupSize, meta.dtype, meta.quantCount, meta.offset)
+        logicalKeyDim = payload.sink?.0.dim(3) ?? payload.tail?.0.dim(3) ?? (payload.quant.map { $0[0].dim(3) * 8 } ?? 0)
+        logicalValueDim = payload.sink?.1.dim(3) ?? payload.tail?.1.dim(3) ?? (payload.quant.map { $0[3].dim(3) * 8 } ?? 0)
+        return true
     }
 }

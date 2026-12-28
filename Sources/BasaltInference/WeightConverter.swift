@@ -124,14 +124,9 @@ package struct WeightConverter: Sendable {
         let configURL = source.appending(component: "config.json")
         guard let sourceConfig = ModelCache.config(at: source) else { throw Failure.malformed("\(configURL.path) is missing or unreadable") }
         let layout = try SourceLayout(directory: source, config: sourceConfig, configData: Data(contentsOf: configURL))
-        let config = if case .nf4 = precision {
-            Self.recordingNF4Passthrough(sourceConfig, layout)
-        } else if precision == .nvfp4 {
-            Self.recordingNonLinearPassthrough(sourceConfig, layout)
-        } else {
-            sourceConfig
-        }
+        let config = resolvedPassthroughConfig(sourceConfig, layout: layout)
         try checkNF4Source(layout, source: source)
+        try validateSynchronousRecipe()
         if recipe.emitsInitialAdapter {
             switch precision {
             case .source, .dense:
@@ -456,7 +451,7 @@ extension WeightConverter {
             config["quantization"] = merged
             config["quantization_config"] = merged
         }
-        if precision != .source { config["raon_global_scaled_linears"] = nil }
+        stripStaleRecipeMetadata(in: &config)
         try JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .sortedKeys])
             .write(to: output.appending(component: "config.json"))
     }

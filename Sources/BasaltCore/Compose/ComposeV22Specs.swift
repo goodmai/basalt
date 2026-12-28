@@ -242,7 +242,7 @@ public enum ComposeV22MemoryPlanner {
 
 extension ComposeSpec {
     var v22ReferencedModels: Set<String> {
-        var refs: Set<String> = []
+        var refs = cutsceneModels
         for (_, model) in models {
             if let dr = model.speculative?.drafter, models[dr] != nil { refs.insert(dr) }
         }

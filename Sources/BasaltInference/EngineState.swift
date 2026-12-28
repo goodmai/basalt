@@ -21,6 +21,7 @@ struct ModelFacts: Sendable {
     var clusteredHeadReport: ClusteredHeadAttachmentReport? = nil
     var isHybrid: Bool?
     var hasRecurrentState: Bool?
+    var tailFamily: PrefillTailModelFamily?
     var routesExperts: Bool?
     var expertReserve = ByteCount.zero
     var moESlabShieldBytes = ByteCount.zero

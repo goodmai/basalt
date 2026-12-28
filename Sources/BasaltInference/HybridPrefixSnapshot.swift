@@ -100,6 +100,19 @@ enum HybridPrefixSnapshot {
         return promptLength < minWindow
     }
 
+    static func resumedPrefill(
+        _ prefill: PrefillParameters, for range: Range<Int>, reused: Int, cache: PromptCache
+    ) -> PrefillParameters {
+        guard reused > 0, range.lowerBound == reused, cache.tailSchedule == .balanced,
+              let stride = cache.tailStride, range.count > 1,
+              Qwen4TailCheckpoint.matchesSchedule(
+                  offset: reused, stride: stride, first: range.upperBound, prefill: prefill)
+        else { return prefill }
+        var replay = prefill
+        replay.stepSize = range.count - 1
+        return replay
+    }
+
     static func prefillHead(
         _ prompt: MLXArray, into cache: PromptCache, plan: CachedPrompt, model: any LanguageModel, prefill: PrefillParameters,
         media: LMInput? = nil
@@ -122,8 +135,8 @@ enum HybridPrefixSnapshot {
                         return try scratch.prepare(
                             model: model, input: slice, cache: cache.layers, state: &state, prefill: headPrefill)
                     }
-                    if plan.tailBudget > 0, first, state == nil, let qwen = model as? any Qwen4TailObservable {
-                        return try qwen.prepareTail(slice, cache: cache, prefill: headPrefill, budget: plan.tailBudget, anchors: &anchors)
+                    if plan.tailBudget > 0, first, state == nil, let observable = model as? any PrefillTailObservable {
+                        return try observable.prepareTail(slice, cache: cache, prefill: headPrefill, budget: plan.tailBudget, anchors: &anchors)
                     }
                     if reused > 0, range.lowerBound == reused, state == nil,
                        cache.tailStride != nil, cache.tailSchedule == .fixedStep,
@@ -131,7 +144,8 @@ enum HybridPrefixSnapshot {
                     {
                         return try qwenExp.prepareResumedFixedTail(slice, cache: cache.layers, prefill: headPrefill)
                     }
-                    return try model.prepare(slice, cache: cache.layers, state: state, prefill: headPrefill)
+                    let replay = resumedPrefill(headPrefill, for: range, reused: reused, cache: cache)
+                    return try model.prepare(slice, cache: cache.layers, state: state, prefill: replay)
                 }
                 switch prepared {
                 case .tokens(let rest):

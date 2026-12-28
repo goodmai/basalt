@@ -10,6 +10,7 @@ extension ComposeFile.Walk {
         }
         if let raw = node.scalar?.string.trimmingCharacters(in: .whitespacesAndNewlines) {
             if raw == "2.2" { return (2, 2) }
+            if raw == "2.3" { return (2, 3) }
             if let iv = Int(raw) { return (iv, 0) }
         }
         if let flt = node.float, abs(flt - 2.2) < 1e-6 {

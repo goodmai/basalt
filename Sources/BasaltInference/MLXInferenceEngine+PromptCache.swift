@@ -76,7 +76,7 @@ extension MLXInferenceEngine {
 
     func cacheIsHybrid(_ container: ModelContainer, epoch: ModelEpoch) async -> Bool {
         if epoch == modelEpoch, let known = modelIsHybrid { return known }
-        let kinds = (try? await container.perform { context -> (hybrid: Bool, recurrent: Bool) in
+        let kinds = (try? await container.perform { context -> (hybrid: Bool, recurrent: Bool, tailFamily: PrefillTailModelFamily?) in
             let cache = try context.model.newCache(parameters: nil)
             let recurrent = cache.contains { $0 is MambaCache || $0 is NemotronMambaCache || $0 is Qwen4GDNCache || $0 is RWKV7LayerCache || $0 is XLSTMLayerCache || $0 is FastWeightLayerCache }
                 || context.model is BailingHybridModel
@@ -84,9 +84,10 @@ extension MLXInferenceEngine {
                 || context.model is GatedDeltaNet2Model
                 || context.model is Raon1NanoModel
                 || context.model is Raon1MiniModel
-            return (PromptCache(cache).isHybrid, recurrent)
-        }) ?? (hybrid: false, recurrent: false)
-        record(.learned(epoch) { ($0.isHybrid, $0.hasRecurrentState) = (kinds.hybrid, kinds.recurrent) })
+            let tailFamily = (context.model as? any PrefillTailObservable)?.tailModelFamily
+            return (PromptCache(cache).isHybrid, recurrent, tailFamily)
+        }) ?? (hybrid: false, recurrent: false, tailFamily: nil)
+        record(.learned(epoch) { ($0.isHybrid, $0.hasRecurrentState, $0.tailFamily) = (kinds.hybrid, kinds.recurrent, kinds.tailFamily) })
         return kinds.hybrid
     }
 

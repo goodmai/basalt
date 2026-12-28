@@ -6,6 +6,7 @@ public enum D4S4Constants {
     public static let columnsPerLadderScale = 64
     public static let columnsPerLadderIndexByte = 2 * columnsPerLadderScale
     public static let ladderSize = 16
+    public static let hadamardBlockSize = 32
 }
 
 public struct D4S4Shape: Sendable, Equatable {
@@ -64,15 +65,35 @@ public enum D4S4MathCore {
         let weights: [Float]
         let columns: Int
         let points: [SIMD4<Float>]
-        var selections: [(standard: D4S4LadderSearch.Selection, rms: D4S4LadderSearch.Selection)] = []
+        var searches: [D4S4LadderSearch] = []
+        var ladderChoices: [Int] = []
         let ladder: [Float]
-        var codes: [UInt8]
-        var rowScales: [Float]
-        var ladderIndices: [UInt8]
+        var output: RowBuffer
     }
 
     public static func canonicalCodebook() -> [Int8] {
         D4S4Codebook.legacy
+    }
+
+    public static func hadamardSigns(columns: Int, seedKey: String) -> [Float] {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in seedKey.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x0000_0100_0000_01b3
+        }
+        var state = hash == 0 ? 0x9e37_79b9_7f4a_7c15 : hash
+        let count = max(0, columns)
+        var signs = [Float]()
+        signs.reserveCapacity(count)
+        for _ in 0 ..< count {
+            state &+= 0x9e37_79b9_7f4a_7c15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xbf58_476d_1ce4_e5b9
+            z = (z ^ (z >> 27)) &* 0x94d0_49bb_1331_11eb
+            z ^= z >> 31
+            signs.append((z & 1) == 0 ? 1.0 : -1.0)
+        }
+        return signs
     }
 
     public static func canonicalLadder() -> [Float] {
@@ -141,6 +162,66 @@ public enum D4S4MathCore {
         rows: Int,
         columns: Int
     ) throws(BasaltError) -> D4S4Payload {
+        try validateWeights(weights, rows: rows, columns: columns)
+        return encodeRows(weights, rows: 0 ..< rows, columns: columns)
+    }
+}
+
+extension D4S4MathCore {
+    package static func quantizeRowBlocks(_ weights: [Float], rows: Int, columns: Int) async throws -> D4S4Payload {
+        try Task.checkCancellation()
+        try validateWeights(weights, rows: rows, columns: columns)
+        let height = max(1, 32_768 / columns)
+        if rows <= height { return encodeRows(weights, rows: 0 ..< rows, columns: columns) }
+        let parallelism = min(8, max(1, ProcessInfo.processInfo.activeProcessorCount))
+        return try await withThrowingTaskGroup(of: (Int, D4S4Payload).self) { group in
+            var output = RowBuffer(rows: rows, columns: columns)
+            for start in stride(from: 0, to: rows, by: height) {
+                if start / height >= parallelism, let (row, block) = try await group.next() {
+                    output.store(block, at: row)
+                }
+                try Task.checkCancellation()
+                let range = start ..< min(start + height, rows)
+                group.addTask {
+                    try Task.checkCancellation()
+                    return (start, encodeRows(weights, rows: range, columns: columns))
+                }
+            }
+            for try await (row, block) in group {
+                try Task.checkCancellation()
+                output.store(block, at: row)
+            }
+            return output.payload(columns: columns, ladder: canonicalLadder())
+        }
+    }
+
+    private struct RowBuffer {
+        var codes: [UInt8]
+        var rowScales: [Float]
+        var ladderIndices: [UInt8]
+
+        init(rows: Int, columns: Int) {
+            codes = .init(repeating: 0, count: rows * (columns / D4S4Constants.valuesPerCode))
+            rowScales = .init(repeating: 1, count: rows)
+            ladderIndices = .init(repeating: 0, count: rows * (columns / D4S4Constants.columnsPerLadderIndexByte))
+        }
+
+        mutating func store(_ block: D4S4Payload, at start: Int) {
+            let code = start * (block.columns / D4S4Constants.valuesPerCode)
+            let byte = start * (block.columns / D4S4Constants.columnsPerLadderIndexByte)
+            codes.replaceSubrange(code ..< code + block.codes.count, with: block.codes)
+            rowScales.replaceSubrange(start ..< start + block.rows, with: block.rowScales)
+            ladderIndices.replaceSubrange(byte ..< byte + block.ladderIndices.count, with: block.ladderIndices)
+        }
+
+        func payload(columns: Int, ladder: [Float]) -> D4S4Payload {
+            D4S4Payload(
+                codes: codes, rowScales: rowScales, ladderIndices: ladderIndices, ladder: ladder,
+                table: D4S4Codebook.centered, shape: D4S4Shape(rows: rowScales.count, columns: columns))
+        }
+    }
+
+    private static func validateWeights(_ weights: [Float], rows: Int, columns: Int) throws(BasaltError) {
         let (totalWeights, weightOv) = rows.multipliedReportingOverflow(by: columns)
         guard rows > 0, columns > 0, !weightOv,
               columns.isMultiple(of: D4S4Constants.columnsPerLadderIndexByte),
@@ -154,10 +235,11 @@ public enum D4S4MathCore {
                 path: "d4s4",
                 reason: "D4S4 quantization rejects non-finite (NaN/Inf) weights")
         }
+    }
+
+    private static func encodeRows(_ weights: [Float], rows: Range<Int>, columns: Int) -> D4S4Payload {
         let table = D4S4Codebook.centered
         let ladder = canonicalLadder()
-        let groupsPerRow = columns / D4S4Constants.columnsPerLadderScale
-        let codesPerRow = columns / D4S4Constants.valuesPerCode
         var ws = QuantizeWorkspace(
             weights: weights,
             columns: columns,
@@ -167,54 +249,101 @@ public enum D4S4MathCore {
                     Float(table[offset + 2]), Float(table[offset + 3]))
             },
             ladder: ladder,
-            codes: [UInt8](repeating: 0, count: rows * codesPerRow),
-            rowScales: [Float](repeating: 1, count: rows),
-            ladderIndices: [UInt8](repeating: 0, count: rows * (groupsPerRow / 2)))
-        for row in 0 ..< rows {
-            quantizeSingleRow(row: row, workspace: &ws)
+            output: RowBuffer(rows: rows.count, columns: columns))
+        for row in rows {
+            quantizeSingleRow(row: row - rows.lowerBound, start: row * columns, workspace: &ws)
         }
-        return D4S4Payload(
-            codes: ws.codes,
-            rowScales: ws.rowScales,
-            ladderIndices: ws.ladderIndices,
-            ladder: ladder,
-            table: table,
-            shape: D4S4Shape(rows: rows, columns: columns))
+        return ws.output.payload(columns: columns, ladder: ladder)
     }
 }
 
 extension D4S4MathCore {
-    private static func quantizeSingleRow(row: Int, workspace ws: inout QuantizeWorkspace) {
-        let start = row * ws.columns
-        let scales = rowScales(ws.weights[start ..< start + ws.columns])
+    private struct RowSearchState {
+        let peak: Float
+        let upper: Float
+        var scale: Float
+        var gain: Double
+        var choices: [Int]
+    }
+
+    private static func quantizeSingleRow(row: Int, start: Int, workspace ws: inout QuantizeWorkspace) {
+        let stats = rowScaleCandidates(ws.weights[start ..< start + ws.columns])
         let groups = ws.columns / D4S4Constants.columnsPerLadderScale
-        var standardGain = 0.0
-        var rmsGain = 0.0
-        ws.selections.removeAll(keepingCapacity: true)
+        ws.searches.removeAll(keepingCapacity: true)
         for group in 0 ..< groups {
-            let search = D4S4LadderSearch(
-                weights: ws.weights, offset: start + group * D4S4Constants.columnsPerLadderScale,
-                peak: scales.peak, points: ws.points)
-            let standard = search.select(scale: scales.standard, ladder: ws.ladder, peak: scales.peak)
-            let rms = search.select(scale: scales.rms, ladder: ws.ladder, peak: scales.peak)
-            standardGain += Double(standard.gain)
-            rmsGain += Double(rms.gain)
-            ws.selections.append((standard, rms))
+            ws.searches.append(D4S4LadderSearch(
+                weights: ws.weights,
+                offset: start + group * D4S4Constants.columnsPerLadderScale,
+                peak: stats.peak,
+                points: ws.points))
         }
-        let useRMS = rmsGain > standardGain
-        ws.rowScales[row] = useRMS ? scales.rms : scales.standard
+        var state = RowSearchState(
+            peak: stats.peak, upper: stats.upper, scale: stats.candidates[0],
+            gain: 0.0, choices: [Int](repeating: 0, count: groups))
+        for candidate in stats.candidates {
+            let total = evaluateRowGain(scale: candidate, peak: stats.peak, workspace: &ws)
+            if total > state.gain {
+                state.gain = total
+                state.scale = candidate
+                state.choices = ws.ladderChoices
+            }
+        }
+        refineRowScale(state: &state, workspace: &ws)
+        ws.output.rowScales[row] = state.scale
         for group in 0 ..< groups {
-            let picked = useRMS ? ws.selections[group].rms : ws.selections[group].standard
+            let index = state.choices[group]
+            let codes = ws.searches[group].codes(scale: state.scale, ladder: ws.ladder, peak: stats.peak, index: index)
             let byte = (row * groups + group) / 2
-            ws.ladderIndices[byte] |= picked.index << ((group & 1) * 4)
+            ws.output.ladderIndices[byte] |= UInt8(index) << ((group & 1) * 4)
             let offset = (row * groups + group) * 16
             for lane in 0 ..< 16 {
-                ws.codes[offset + lane] = picked.codes[lane]
+                ws.output.codes[offset + lane] = codes[lane]
             }
         }
     }
 
-    private static func rowScales(_ row: ArraySlice<Float>) -> (peak: Float, standard: Float, rms: Float) {
+    private static func evaluateRowGain(
+        scale: Float, peak: Float, workspace ws: inout QuantizeWorkspace
+    ) -> Double {
+        ws.ladderChoices.removeAll(keepingCapacity: true)
+        var total = 0.0
+        for group in ws.searches.indices {
+            let choice = ws.searches[group].bestLadderChoice(scale: scale, ladder: ws.ladder, peak: peak)
+            ws.ladderChoices.append(choice.index)
+            total += Double(choice.gain)
+        }
+        return total
+    }
+
+    private static func refineRowScale(state: inout RowSearchState, workspace ws: inout QuantizeWorkspace) {
+        let minScale = Double(Float.leastNormalMagnitude)
+        let maxScale = Double(state.upper)
+        for _ in 0 ..< 2 {
+            guard state.gain > 0 else { return }
+            var dotTotal = 0.0
+            var normSqTotal = 0.0
+            for group in ws.searches.indices {
+                let moment = ws.searches[group].moments(
+                    scale: state.scale, ladder: ws.ladder, peak: state.peak, index: state.choices[group])
+                dotTotal += moment.dotSum
+                normSqTotal += moment.normSqSum
+            }
+            guard normSqTotal > 0, dotTotal > 0 else { return }
+            let raw = Double(state.peak) * (dotTotal / normSqTotal)
+            guard raw.isFinite, raw > 0 else { return }
+            let refined = Float(min(maxScale, max(minScale, raw)))
+            guard refined != state.scale else { return }
+            let candidateGain = evaluateRowGain(scale: refined, peak: state.peak, workspace: &ws)
+            guard candidateGain > state.gain else { return }
+            state.gain = candidateGain
+            state.scale = refined
+            state.choices = ws.ladderChoices
+        }
+    }
+
+    private static func rowScaleCandidates(
+        _ row: ArraySlice<Float>
+    ) -> (peak: Float, upper: Float, candidates: [Float]) {
         var peak = Float.leastNormalMagnitude * 16
         var squares = 0.0
         for value in row {
@@ -223,8 +352,22 @@ extension D4S4MathCore {
         }
         let rms = (squares / Double(row.count)).squareRoot()
         let upper = (Float.greatestFiniteMagnitude / 3).nextDown
-        let candidate = Float(min(Double(upper), rms * 1.5))
-        return (peak, min(upper, peak * 0.5), min(upper, max(peak / 3, candidate)))
+        let upperDouble = Double(upper)
+        var candidates: [Float] = [min(upper, peak * 0.5)]
+        let peakThird = min(upper, peak / 3)
+        if peakThird > 0, peakThird != candidates[0] {
+            candidates.append(peakThird)
+        }
+        if rms > 0 {
+            let multipliers = [0.6, 1.0, 1.5, 2.4, 3.8]
+            for mult in multipliers {
+                let value = Float(min(upperDouble, rms * mult))
+                if value > 0, value.isFinite, !candidates.contains(value) {
+                    candidates.append(value)
+                }
+            }
+        }
+        return (peak, upper, candidates)
     }
 }
 

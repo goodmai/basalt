@@ -14,7 +14,7 @@ public struct CutscenePlannedSegment: Sendable, Codable, Equatable, Hashable {
     public let seedSchedule: [UInt64]
 
     public var tickRange: Range<Int> {
-        startTick ..< endTick
+        CutsceneGraphValidator.tickRange(from: startTick, to: endTick)
     }
 
     public init(
@@ -64,6 +64,11 @@ public struct CutsceneTimelinePlan: Sendable, Codable, Equatable, Hashable {
 
 public enum CutsceneGraphValidator: Sendable {
     public static let supportedInterpolationFactors: Set<Int> = [1, 2, 4]
+
+    static func tickRange(from start: Int, to end: Int) -> Range<Int> {
+        guard start >= 0, end >= start else { return 0 ..< 0 }
+        return start ..< end
+    }
 
     public static func validate(_ spec: CutsceneGraphSpec) throws(BasaltError) {
         try validateIdentifiersAndPaths(sceneID: spec.sceneID, outputDirectory: spec.outputDirectory)
@@ -188,7 +193,7 @@ private extension CutsceneGraphValidator {
         stateSet.reserveCapacity(states.count)
         for state in states {
             let trimmed = state.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, trimmed == state, !state.contains("\0") else {
+            guard !trimmed.isEmpty, trimmed == state, !containsControlCharacters(state) else {
                 throw .invalidRequestStructure(details: "cutscene: state '\(state)' must be non-empty without control bytes")
             }
             guard stateSet.insert(state).inserted else {
@@ -303,11 +308,14 @@ private extension CutsceneGraphValidator {
                 details: "cutscene: mastering.upscaleFactor must be 1, 2, or 4, got \(mastering.upscaleFactor)"
             )
         }
-        let (_, swOverflow) = sourceWidth.multipliedReportingOverflow(by: mastering.upscaleFactor)
-        let (_, shOverflow) = sourceHeight.multipliedReportingOverflow(by: mastering.upscaleFactor)
+        let (scaledWidth, swOverflow) = sourceWidth.multipliedReportingOverflow(by: mastering.upscaleFactor)
+        let (scaledHeight, shOverflow) = sourceHeight.multipliedReportingOverflow(by: mastering.upscaleFactor)
         let (_, outPxOverflow) = mastering.outputWidth.multipliedReportingOverflow(by: mastering.outputHeight)
         guard !swOverflow, !shOverflow, !outPxOverflow else {
             throw .invalidRequestStructure(details: "cutscene: mastering scaled dimensions overflow Int")
+        }
+        guard mastering.outputWidth <= scaledWidth, mastering.outputHeight <= scaledHeight else {
+            throw .invalidRequestStructure(details: "cutscene: area downsampling cannot enlarge the upscaled frame")
         }
         guard mastering.bFrames == 0 else {
             throw .invalidRequestStructure(details: "cutscene: mastering.bFrames must be 0 for closed-IDR seek, got \(mastering.bFrames)")

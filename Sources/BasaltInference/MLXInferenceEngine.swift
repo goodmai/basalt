@@ -361,7 +361,7 @@ extension MLXInferenceEngine {
                 let keptTokens = Array(tokens.prefix(cache.tokenCount))
                 promptCaches.store(namespace, tokens: keptTokens, cache: cache, drainSource: true)
                 if let tail = anchors.first(where: { $0.tailStride != nil }) {
-                    promptCaches.storeTail(tail, tokens: keptTokens, namespace: namespace, epoch: epoch)
+                    promptCaches.storeTail(tail, tokens: keptTokens, identity: tailIdentity(namespace: namespace, epoch: epoch, strideKind: tail.tailSchedule))
                 }
                 if let mtpPrefix = launch.mtpPrefix {
                     mtpPrefixes.removeAll { $0.namespace == namespace }

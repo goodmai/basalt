@@ -211,6 +211,12 @@ struct HeadroomPolicy: Sendable, Equatable {
         let anchorLimit: Int
         let snapshotByteBudget: ByteCount?
         let cacheLimitBytes: Int?
+
+        var promptCacheMiB: Int64 { promptCacheBudget.rawValue >> 20 }
+
+        func shouldLogChange(from current: Self, evicted: Int) -> Bool {
+            directive != current.directive || promptCacheMiB != current.promptCacheMiB || evicted > 0
+        }
     }
 
     var target: LimitsTarget {
@@ -280,8 +286,8 @@ extension MLXInferenceEngine {
         if (target.directive > previous && target.directive.clearsCache) || (target.directive >= .tight && (evicted > 0 || loweredCacheLimit)) {
             Memory.clearCache()
         }
-        if target.directive != previous || evicted > 0 {
-            logger.info("Memory directive \(previous) → \(target.directive): prompt cache \(promptCaches.byteBudget.rawValue >> 20) MB, \(evicted) nodes evicted (headroom \(policy.headroom.rawValue >> 20) MB)")
+        if target.shouldLogChange(from: current, evicted: evicted) {
+            logger.info("Memory directive \(previous) → \(target.directive): prompt cache \(target.promptCacheMiB) MB, \(evicted) nodes evicted (headroom \(policy.headroom.rawValue >> 20) MB)")
         }
         appliedMemoryDirective = target.directive
         return target.directive

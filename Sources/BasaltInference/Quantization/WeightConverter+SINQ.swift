@@ -18,10 +18,11 @@ extension WeightConverter {
         guard precision != .nvfp4 else { throw Failure.refused("nvfp4 takes the rtn recipe; \(recipe.rawValue) has no nvfp4 normalizer yet (#677)") }
         try Self.checkOutput(output, source: source)
         let configURL = source.appending(component: "config.json")
-        guard let config = ModelCache.config(at: source) else {
+        guard let sourceConfig = ModelCache.config(at: source) else {
             throw Failure.malformed("\(configURL.path) is missing or unreadable")
         }
-        let layout = try SourceLayout(directory: source, config: config, configData: Data(contentsOf: configURL))
+        let layout = try SourceLayout(directory: source, config: sourceConfig, configData: Data(contentsOf: configURL))
+        let config = resolvedPassthroughConfig(sourceConfig, layout: layout)
         try checkNF4Source(layout, source: source)
         let effectiveBase = PEFTBaseContext.detect(
             fromModelDirectory: source,

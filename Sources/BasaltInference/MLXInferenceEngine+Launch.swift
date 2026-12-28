@@ -188,7 +188,7 @@ extension MLXInferenceEngine {
 
     static func allowsTail(_ input: LMInput, _ context: ModelContext, _ scratch: PrefillAttentionScratch?) -> Bool {
         scratch == nil && context.probe == nil
-            && (context.model as? any Qwen4TailObservable)?.supportsTailCapture == true
+            && (context.model as? any PrefillTailObservable)?.supportsTailCapture == true
             && !carriesMoreThanTokens(input)
     }
 

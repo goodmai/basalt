@@ -22,17 +22,21 @@ struct W39D4S4NativeLoaderTests {
     ) throws -> any LanguageModel {
         var dense = raw
         var consumed: Set<String> = []
+        var packedKeys: Set<String> = []
         for (prefix, spec) in try UzuCheckpointConfigDetector.parseMetadataSpecs(metadata) {
             let request = UzuMatrixDecodeRequest(
-                spec: spec, prefix: prefix, dtype: .bfloat16, preserveInputOutputForEmbedding: spec.layout == .inputOutput
+                spec: spec, prefix: prefix, dtype: .float32, preserveInputOutputForEmbedding: spec.layout == .inputOutput
             )
-            dense[prefix + ".weight"] = try UzuCheckpointReader.decodeSpecMatrix(
+            let key = prefix + ".weight"
+            dense[key] = try UzuCheckpointReader.decodeSpecMatrix(
                 request, arrays: raw, consumed: &consumed)
+            packedKeys.insert(key)
         }
         try #require(!consumed.isEmpty)
         for key in consumed { dense.removeValue(forKey: key) }
         let model = try TinyModel.make(family)
         try model.update(parameters: ModuleParameters.unflattened(dense), verify: [.all])
+        try W39DenseAccumulation.install(dense.filter { packedKeys.contains($0.key) }, in: model)
         try model.prepare()
         return model
     }
@@ -98,7 +102,7 @@ extension W39D4S4NativeLoaderTests {
         }
         reject(raw, [:], "absent descriptors")
         reject(raw, metadata.merging([path + ".spec": "{}"]) { $1 }, "malformed descriptor")
-        for suffix in [".codes", ".row_scales", ".ladder_indices", ".ladder", ".table"] {
+        for suffix in [".codes", ".row_scales", ".ladder_indices", ".ladder", ".table", ".output_hadamard_factors"] {
             var damaged = raw
             damaged.removeValue(forKey: path + suffix)
             reject(damaged, metadata, "missing \(suffix)")
@@ -110,6 +114,7 @@ extension W39D4S4NativeLoaderTests {
             ".ladder_indices": .zeros([1, 64], dtype: .uint8),
             ".ladder": .zeros([16], dtype: .float32),
             ".table": .zeros([4, 256], dtype: .int8),
+            ".output_hadamard_factors": .zeros([128], dtype: .bfloat16),
         ]
         for (suffix, bad) in corrupt {
             reject(raw.merging([path + suffix: bad]) { $1 }, metadata, "corrupt \(suffix)")

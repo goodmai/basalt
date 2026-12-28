@@ -100,10 +100,11 @@ extension WeightConverter {
     package func runWithPTQRecipe(source: URL, output: URL, recipe: QuantizationRecipe) async throws -> Summary {
         try Self.checkOutput(output, source: source)
         let configURL = source.appending(component: "config.json")
-        guard let config = ModelCache.config(at: source) else {
+        guard let sourceConfig = ModelCache.config(at: source) else {
             throw Failure.malformed("\(configURL.path) is missing or unreadable")
         }
-        let layout = try SourceLayout(directory: source, config: config, configData: Data(contentsOf: configURL))
+        let layout = try SourceLayout(directory: source, config: sourceConfig, configData: Data(contentsOf: configURL))
+        let config = resolvedPassthroughConfig(sourceConfig, layout: layout)
         try checkNF4Source(layout, source: source)
         let effectiveBase = PEFTBaseContext.detect(
             fromModelDirectory: source, assumeResidualBase: baseContext.assumeResidualBase)
@@ -115,6 +116,9 @@ extension WeightConverter {
         var converter = self
         converter.allowsBareStackedExperts = layout.allowsBareStackedExperts
         converter.requiresCanonicalDecode = Self.requiresCanonicalSourceDecode(config)
+        if converter.adapterMergeMode == .zeroDequant && lora != nil {
+            throw Failure.refused("zero-dequant merge cannot be combined with \(recipe.rawValue); use --quant-recipe rtn or --adapter-merge-mode dense-requant")
+        }
         var bitPlan: BitPlan?
         if case .mixed(var mixed) = precision {
             let made = try converter.plan(layout, mixed)
@@ -179,7 +183,9 @@ extension WeightConverter {
         try finishGroupChoices(summary, output: output)
         return summary
     }
+}
 
+extension WeightConverter {
     private func convertPTQTensor(
         _ key: String,
         _ tensor: MLXArray,
@@ -192,11 +198,17 @@ extension WeightConverter {
         let base = isWeight ? String(key.dropLast(".weight".count)) : key
         let special = specialFormat(key, tensor, packed: packed, sourceQuantized: sourceQuantized)
         let target = targetQuantization(key, tensor, packed: packed, sourceQuantized: sourceQuantized)
-        guard isWeight, special != nil || target != nil else {
+        let isSpecialPrecision = specialPrecisionActive
+        guard isWeight, special != nil || (!isSpecialPrecision && target != nil) else {
             return try convert(key, tensor, packed: packed, lora: lora, sourceQuantized: sourceQuantized)
         }
         var weight = Self.dense(tensor, packed)
-        if let lora, lora.hasWeightTransform(for: base) {
+        if let extra = lora?.extras[key] {
+            guard extra.shape == weight.shape else {
+                throw Failure.malformed("LongLoRA extra weight '\(key)' shape \(extra.shape) does not match source \(weight.shape)")
+            }
+            weight = extra.asType(weight.dtype)
+        } else if let lora, lora.hasWeightTransform(for: base) {
             weight = try lora.mergedWeight(weight, base: base)
         }
         guard weight.dtype.isFloatingPoint, weight.ndim == 2 || weight.ndim == 3 else {
@@ -221,6 +233,13 @@ extension WeightConverter {
         if let special { return encodedSpecial(special, weight: preprocessed, base: base) }
         guard let target else { return [key: cast(preprocessed)] }
         return encodeQuantizedTarget(preprocessed, target: target, packed: packed, base: base)
+    }
+
+    private var specialPrecisionActive: Bool {
+        switch precision {
+        case .nf4, .mxfp4, .nvfp4, .source, .dense: true
+        case .affine, .mixed: false
+        }
     }
 
     private func ptqBitsAndGroup(special: SpecialFormat?, target: BaseConfiguration.Quantization?) -> (Int, Int) {

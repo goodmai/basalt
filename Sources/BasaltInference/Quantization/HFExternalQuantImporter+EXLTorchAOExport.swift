@@ -65,7 +65,6 @@ extension HFExternalQuantImporter {
             try rejectEXL3Export(cfgURL: cfgURL, tensorNames: Set(tensorDTypes.keys))
         }
         try UniversalSourceReader.prepareCleanDenseConfigAndSidecars(from: source, to: output, dtype: dtype)
-        try stripNestedTextQuantConfig(at: output)
         var summary = WeightConverter.Summary()
         summary.bytesBefore = Int(UniversalSourceReader.directoryWeightBytes(source))
         var ctx = ExtendedExportContext(
@@ -116,20 +115,6 @@ extension HFExternalQuantImporter {
             }
         }
         throw .modelConfigurationInvalid(path: cfgURL.path, reason: "EXL3 trellis checkpoint export requires codebook unpacker")
-    }
-
-    private static func stripNestedTextQuantConfig(at output: URL) throws {
-        let outCfg = output.appending(component: "config.json")
-        guard let data = try? Data(contentsOf: outCfg),
-              var json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              var textCfg = json["text_config"] as? [String: Any],
-              textCfg["quantization_config"] != nil || textCfg["quantization"] != nil else {
-            return
-        }
-        textCfg["quantization_config"] = nil
-        textCfg["quantization"] = nil
-        json["text_config"] = textCfg
-        try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys]).write(to: outCfg)
     }
 }
 

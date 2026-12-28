@@ -264,7 +264,8 @@ extension UzuCheckpointReader {
             ".weight", ".bias", ".scales", ".biases", ".weights",
             ".sinks", ".gate_scales", ".alpha", ".beta", ".dt_bias", ".a_log", ".d_skip",
         ]
-        return allowedSuffixes.contains { key.hasSuffix($0) }
+        let lower = key.lowercased()
+        return allowedSuffixes.contains { lower.hasSuffix($0) }
     }
 
     private static func extractTransformerLayerIndex(_ key: String) -> Int? {

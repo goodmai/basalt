@@ -225,15 +225,19 @@ extension HFExternalQuantImporter {
     ) throws -> (MLXArray, Int) {
         let stem = key.hasSuffix(".weight") ? String(key.dropLast(".weight".count)) : key
         if key.hasSuffix(".weight"), !input.config.isIgnored(stem) {
-            if tensor.dtype == .uint8,
-               let absmax = try ctx.companions.tensor(key + ".absmax", in: input.arrays, shard: input.shard) {
+            if tensor.dtype == .uint8 {
+                guard let absmax = try ctx.companions.tensor(key + ".absmax", in: input.arrays, shard: input.shard) else {
+                    throw BasaltError.modelConfigurationInvalid(path: input.shard.path, reason: "missing .absmax companion for bitsandbytes 4-bit tensor \(key)")
+                }
                 return try decodeFourBitEntry(
                     key: key, weight: tensor, absmax: absmax, input: input, ctx: &ctx
                 )
             }
-            if tensor.dtype == .int8,
-               let scb = try (ctx.companions.tensor(stem + ".SCB", in: input.arrays, shard: input.shard)
-                   ?? ctx.companions.tensor(key + ".SCB", in: input.arrays, shard: input.shard)) {
+            if tensor.dtype == .int8 {
+                guard let scb = try (ctx.companions.tensor(stem + ".SCB", in: input.arrays, shard: input.shard)
+                    ?? ctx.companions.tensor(key + ".SCB", in: input.arrays, shard: input.shard)) else {
+                    throw BasaltError.modelConfigurationInvalid(path: input.shard.path, reason: "missing .SCB companion for bitsandbytes int8 tensor \(key)")
+                }
                 return (try dequantizeBitsAndBytesInt8(weight: tensor, scb: scb, dtype: ctx.dtype), 2)
             }
         }

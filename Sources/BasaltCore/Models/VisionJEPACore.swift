@@ -33,11 +33,26 @@ public struct VisionJEPAConfiguration: Sendable, Codable, Equatable {
     }
 
     public var totalPatches: Int {
-        gridT * gridH * gridW
+        Self.dimensionProduct(gridT, gridH, gridW)
     }
 
     public var patchInputDim: Int {
-        tubeletSize * patchSize * patchSize * inChannels
+        Self.dimensionProduct(tubeletSize, patchSize, patchSize, inChannels)
+    }
+
+    private static func dimensionProduct(_ factors: Int...) -> Int {
+        var result = 1
+        for factor in factors {
+            let (next, overflow) = result.multipliedReportingOverflow(by: factor)
+            guard factor > 0, !overflow else { return 0 }
+            result = next
+        }
+        return result
+    }
+
+    static func fitsFloatMatrix(_ rows: Int, _ columns: Int) -> Bool {
+        let axis = 1 ... Int(Int32.max)
+        return axis.contains(rows) && axis.contains(columns) && rows <= Int.max / MemoryLayout<Float>.stride / columns
     }
 
     public var isVideo: Bool {
@@ -47,6 +62,7 @@ public struct VisionJEPAConfiguration: Sendable, Codable, Equatable {
     public func validated() throws(BasaltError) -> Self {
         try validateGeometry()
         try validateArchitecture()
+        try validateShapes()
         try validateHyperparameters()
         return self
     }
@@ -97,6 +113,18 @@ public struct VisionJEPAConfiguration: Sendable, Codable, Equatable {
             throw .modelConfigurationInvalid(
                 path: "VisionJEPAConfiguration",
                 reason: "encoderLayers and predictorLayers must be positive"
+            )
+        }
+    }
+
+    private func validateShapes() throws(BasaltError) {
+        let largest = max(embedDim, predictorDim)
+        guard largest <= Int(Int32.max) / 4, max(encoderLayers, predictorLayers) <= Int(Int32.max),
+              Self.fitsFloatMatrix(totalPatches, patchInputDim),
+              Self.fitsFloatMatrix(totalPatches, largest),
+              Self.fitsFloatMatrix(patchInputDim, embedDim) else {
+            throw .modelConfigurationInvalid(
+                path: "VisionJEPAConfiguration", reason: "patch geometry or projection dimensions exceed tensor limits"
             )
         }
     }

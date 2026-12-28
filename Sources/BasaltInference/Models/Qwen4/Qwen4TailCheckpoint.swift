@@ -1,28 +1,50 @@
 import BasaltCore
 import MLXLMCommon
 
-enum Qwen4TailScheduleKind: Sendable, Equatable {
-    case balanced
-    case fixedStep
-}
-
-protocol Qwen4TailObservable: LanguageModel {
-    var tailScheduleKind: Qwen4TailScheduleKind { get }
-    var supportsTailCapture: Bool { get }
-    func prepareObservedTail(
-        _ input: LMInput,
-        cache: [any KVCache],
-        prefill: PrefillParameters,
-        didChunk: (Int) -> Void
-    ) throws -> PrepareResult
-}
+typealias Qwen4TailScheduleKind = PrefillTailStrideKind
+typealias Qwen4TailObservable = PrefillTailObservable
 
 struct Qwen4TailCheckpoint {
-    let namespace: String
-    let epoch: ModelEpoch
+    let identity: PrefillTailSlotIdentity
     let tokens: [Int]
     let cache: PromptCache
     let bytes: ByteCount
+
+    var namespace: String { identity.namespace }
+    var epoch: ModelEpoch { ModelEpoch(identity.epoch) }
+    var cacheFence: Int { identity.cacheFence }
+    var family: PrefillTailModelFamily { identity.family }
+
+    init(
+        identity: PrefillTailSlotIdentity,
+        tokens: [Int],
+        cache: PromptCache,
+        bytes: ByteCount
+    ) {
+        self.identity = identity
+        self.tokens = tokens
+        self.cache = cache
+        self.bytes = bytes
+    }
+
+    init(
+        namespace: String,
+        epoch: ModelEpoch,
+        tokens: [Int],
+        cache: PromptCache,
+        bytes: ByteCount
+    ) {
+        self.identity = PrefillTailSlotIdentity(
+            namespace: namespace,
+            epoch: epoch.rawValue,
+            cacheFence: 0,
+            family: .qwen4Hybrid,
+            strideKind: cache.tailSchedule
+        )
+        self.tokens = tokens
+        self.cache = cache
+        self.bytes = bytes
+    }
 
     static func matchesSchedule(
         offset: Int,
@@ -32,15 +54,14 @@ struct Qwen4TailCheckpoint {
         hasPacer: Bool = false,
         schedule: Qwen4TailScheduleKind = .balanced
     ) -> Bool {
-        guard !hasPacer, prefill.stepSize == nil, prefill.chunking == .balanced,
-              let stride, stride > 0,
-              offset > 0, offset < first, offset.isMultiple(of: stride),
-              first - 1 - offset <= stride
-        else { return false }
-        return switch schedule {
-        case .balanced: prefill.chunkLength(forChunking: first - 1) == stride
-        case .fixedStep: prefill.resolvedStepSize() == stride
-        }
+        HybridTailCheckpointAdapter.matchesSchedule(
+            offset: offset,
+            stride: stride,
+            first: first,
+            prefill: prefill,
+            hasPacer: hasPacer,
+            schedule: schedule
+        )
     }
 
     func matchesSchedule(first: Int, prefill: PrefillParameters, hasPacer: Bool = false) -> Bool {
@@ -62,8 +83,33 @@ struct Qwen4TailCheckpoint {
         prefill: PrefillParameters = PrefillParameters(),
         hasPacer: Bool = false
     ) -> PromptCache? {
-        guard self.namespace == namespace, self.epoch == epoch, prompt.starts(with: tokens),
-              matchesSchedule(first: first, prefill: prefill, hasPacer: hasPacer)
+        candidate(
+            for: prompt,
+            request: HybridTailLookup(
+                namespace: namespace,
+                epoch: epoch,
+                cacheFence: 0,
+                family: nil,
+                prefill: prefill,
+                hasPacer: hasPacer
+            ),
+            first: first
+        )
+    }
+
+    func candidate(
+        for prompt: [Int],
+        request: HybridTailLookup,
+        first: Int
+    ) -> PromptCache? {
+        guard self.namespace == request.namespace,
+              self.epoch == request.epoch,
+              self.cacheFence == request.cacheFence,
+              request.family.map({ $0 == self.family }) ?? true,
+              self.bytes > .zero,
+              self.tokens.count == cache.tokenCount,
+              prompt.starts(with: tokens),
+              matchesSchedule(first: first, prefill: request.prefill, hasPacer: request.hasPacer)
         else { return nil }
         let copy = PromptCache(cache.layers.map { $0.copy() })
         copy.tailStride = cache.tailStride
@@ -84,20 +130,49 @@ extension PromptCacheTree {
         incoming > 0 && (snapshotByteBudget.map { snapshotByteCount + incoming > $0 } ?? false)
     }
 
-    mutating func storeTail(_ cache: PromptCache, tokens: [Int], namespace: String, epoch: ModelEpoch) {
-        let count = cache.tokenCount
-        guard tailEvictFirst, cache.tailStride != nil, count > 0, count < tokens.count,
-              cache.isSnapshot(of: count),
-              storedPrefix(of: tokens, in: namespace) == tokens.count else { return }
-        let bytes = cache.byteCount
-        let existingTail = qwenTail?.bytes ?? 0
-        let available = min(
-            byteBudget.remaining(after: byteCount - existingTail + sharedA.byteCount),
-            (snapshotByteBudget ?? byteBudget).remaining(after: snapshotByteCount - existingTail)
+    mutating func storeTail(
+        _ cache: PromptCache,
+        tokens: [Int],
+        namespace: String,
+        epoch: ModelEpoch
+    ) {
+        let identity = PrefillTailSlotIdentity(
+            namespace: namespace,
+            epoch: epoch.rawValue,
+            cacheFence: 0,
+            family: .qwen4Hybrid,
+            strideKind: cache.tailSchedule
         )
-        guard bytes > 0, bytes <= available else { return }
-        qwenTail = Qwen4TailCheckpoint(namespace: namespace, epoch: epoch,
-            tokens: Array(tokens.prefix(count)), cache: cache, bytes: bytes)
+        storeTail(cache, tokens: tokens, identity: identity)
+    }
+
+    mutating func storeTail(
+        _ cache: PromptCache,
+        tokens: [Int],
+        identity: PrefillTailSlotIdentity
+    ) {
+        let count = cache.tokenCount
+        guard tailEvictFirst, let stride = cache.tailStride, count > 0, count < tokens.count,
+              cache.isSnapshot(of: count),
+              storedPrefix(of: tokens, in: identity.namespace) == tokens.count
+        else { return }
+        let bytes = cache.byteCount
+        guard bytes > .zero else { return }
+        let prefixTokens = Array(tokens.prefix(count))
+        let metadata = PrefillTailSlotMetadata(
+            identity: identity,
+            tokens: prefixTokens,
+            offset: count,
+            stride: stride,
+            bytes: Int(clamping: bytes.rawValue)
+        )
+        guard HybridTailCheckpointAdapter.shouldStore(metadata, in: self) else { return }
+        qwenTail = Qwen4TailCheckpoint(
+            identity: identity,
+            tokens: prefixTokens,
+            cache: cache,
+            bytes: bytes
+        )
     }
 }
 
@@ -129,37 +204,14 @@ extension CachedPrompt {
     }
 }
 
-extension Qwen4TailObservable {
-    func prepareTail(
-        _ input: LMInput, cache: PromptCache, prefill: PrefillParameters,
-        budget: ByteCount, anchors: inout [PromptCache]
-    ) throws -> PrepareResult {
-        guard supportsTailCapture else {
-            return try prepare(input, cache: cache.layers, state: nil, prefill: prefill)
-        }
-        let total = input.text.tokens.dim(-1) - 1
-        let stride: Int = switch tailScheduleKind {
-        case .balanced: prefill.chunkLength(forChunking: total) ?? 0
-        case .fixedStep: prefill.resolvedStepSize()
-        }
-        var previous = 0
-        return try prepareObservedTail(input, cache: cache.layers, prefill: prefill) { end in
-            guard stride > 0, end - previous == stride else { return }
-            previous = end
-            guard PromptCacheTailPlanner.nearTailBoundary(totalTokens: total, doneTokens: end, chunkSize: stride) != nil,
-                  cache.layers.allSatisfy({ $0 is Qwen4GDNCache || $0 is Qwen4QSACache }),
-                  cache.isSnapshot(of: end), cache.byteCount <= budget else { return }
-            let saved = cache.snapshot(at: end, state: nil)
-            saved.tailStride = stride
-            saved.tailSchedule = tailScheduleKind
-            anchors.append(saved)
-        }
-    }
-}
-
-extension Qwen4MoeVLModel: Qwen4TailObservable {
-    var tailScheduleKind: Qwen4TailScheduleKind { .balanced }
+extension Qwen4MoeVLModel: PrefillTailObservable {
+    var tailModelFamily: PrefillTailModelFamily { .qwen4Hybrid }
+    var tailScheduleKind: PrefillTailStrideKind { .balanced }
     var supportsTailCapture: Bool { !kvaConfig.enabled }
+
+    func admitsTailLayer(_ layer: any KVCache) -> Bool {
+        layer is Qwen4GDNCache || layer is Qwen4QSACache
+    }
 
     func prepareObservedTail(
         _ input: LMInput, cache: [any KVCache], prefill: PrefillParameters, didChunk: (Int) -> Void
@@ -168,10 +220,15 @@ extension Qwen4MoeVLModel: Qwen4TailObservable {
     }
 }
 
-extension Qwen4ExpModel: Qwen4TailObservable {
-    var tailScheduleKind: Qwen4TailScheduleKind { .fixedStep }
+extension Qwen4ExpModel: PrefillTailObservable {
+    var tailModelFamily: PrefillTailModelFamily { .qwen4Hybrid }
+    var tailScheduleKind: PrefillTailStrideKind { .fixedStep }
     var supportsTailCapture: Bool {
         !kvaConfig.enabled && (model.loopBridge.map { $0.config.numPasses <= 1 } ?? true)
+    }
+
+    func admitsTailLayer(_ layer: any KVCache) -> Bool {
+        layer is Qwen4GDNCache || layer is Qwen4QSACache
     }
 
     func prepareObservedTail(
@@ -198,6 +255,20 @@ extension Qwen4ExpModel: Qwen4TailObservable {
 }
 
 extension MLXInferenceEngine {
+    func tailIdentity(
+        namespace: String,
+        epoch: ModelEpoch,
+        strideKind: PrefillTailStrideKind
+    ) -> PrefillTailSlotIdentity {
+        PrefillTailSlotIdentity(
+            namespace: namespace,
+            epoch: epoch.rawValue,
+            cacheFence: modelFacts.cacheFence,
+            family: modelFacts.tailFamily ?? .qwen4Hybrid,
+            strideKind: strideKind
+        )
+    }
+
     private func canPlanTail(
         guardState: GenerationGuard,
         prompt: PromptInput,
@@ -207,10 +278,13 @@ extension MLXInferenceEngine {
         guard guardState.epoch == modelEpoch, self.container === guardState.container,
               !modelModified, modelFacts.cacheFence == guardState.expectedFence
         else { return false }
+        let eligibleFamily = plan.findsAnchors || modelFacts.tailFamily != nil
         guard configuration.promptCacheTail, !configuration.cacheMessageBoundary,
-              leases.count == 1, plan.findsAnchors, !plan.drafts, effectiveSearchAnchorLimit() > 0
+              leases.count == 1, eligibleFamily, !plan.drafts, !plan.usesClassicCoDesignRuntime,
+              options.latentReasoning?.enabled != true, effectiveSearchAnchorLimit() > 0
         else { return false }
-        return prompt.media.end == 0 && prompt.renderedCount == prompt.tokens.count && options.supportsTailCheckpoint
+        return !prompt.carriesMoreThanTokens && prompt.media.end == 0
+            && prompt.renderedCount == prompt.tokens.count && options.supportsTailCheckpoint
     }
 
     func planTail(
@@ -225,20 +299,27 @@ extension MLXInferenceEngine {
               canPlanTail(guardState: guardState, prompt: prompt, plan: plan, options: options)
         else { return }
         if cached.cuts.isEmpty {
-            let budget = promptCaches.tailRoom / 2
-            if budget > 0, observedSnapshotBytes == 0 || observedSnapshotBytes <= budget {
+            let budget = HybridTailCheckpointAdapter.coldStartBudget(
+                tree: promptCaches, observedSnapshotBytes: observedSnapshotBytes
+            )
+            if budget > .zero {
                 cached.tailBudget = budget
             }
         } else if cached.cuts.count == 1 {
             let first = min(cached.cuts.min() ?? cached.boundary, cached.boundary)
             let activePacer = options.pacer?.directive().prefillStepSize != nil
-            cached.tailCandidate = promptCaches.qwenTail?.candidate(
-                for: prompt.tokens,
+            let lookup = HybridTailLookup(
                 namespace: namespace,
                 epoch: guardState.epoch,
-                first: first,
+                cacheFence: guardState.expectedFence,
+                family: modelFacts.tailFamily,
                 prefill: options.params.prefill,
                 hasPacer: activePacer
+            )
+            cached.tailCandidate = promptCaches.qwenTail?.candidate(
+                for: prompt.tokens,
+                request: lookup,
+                first: first
             )
         }
     }

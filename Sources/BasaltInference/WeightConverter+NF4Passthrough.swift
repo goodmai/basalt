@@ -4,6 +4,31 @@ import MLX
 import MLXLMCommon
 
 extension WeightConverter {
+    func resolvedPassthroughConfig(_ sourceConfig: [String: Any], layout: SourceLayout) -> [String: Any] {
+        if case .nf4 = precision { return Self.recordingNF4Passthrough(sourceConfig, layout) }
+        if precision == .nvfp4 { return Self.recordingNonLinearPassthrough(sourceConfig, layout) }
+        return sourceConfig
+    }
+
+    func stripStaleRecipeMetadata(in config: inout [String: Any]) {
+        if precision != .source {
+            config["raon_global_scaled_linears"] = nil
+            config["basalt_ptq_recipe"] = nil
+        }
+        if !recipe.emitsInitialAdapter && (precision != .source || adapter != nil) {
+            config[QuantAlignedInitManifest.configKey] = nil
+        }
+    }
+
+    func validateSynchronousRecipe() throws(Failure) {
+        if recipe == .sinq && precision == .nvfp4 {
+            throw .refused("nvfp4 takes the rtn recipe; \(recipe.rawValue) has no nvfp4 normalizer yet (#677)")
+        }
+        if recipe.isPTQRecipe || recipe == .asinq || recipe == .moeRW {
+            throw .refused("\(recipe.rawValue) requires async runWithSINQ(source:output:calibrationText:)")
+        }
+    }
+
     static func recordingNF4Passthrough(_ config: [String: Any], _ layout: SourceLayout) -> [String: Any] {
         guard let quantization = layout.quantization else { return config }
         var block = config["quantization"] as? [String: Any] ?? [:]

@@ -192,7 +192,7 @@ enum NativePackedLoader {
         case .lamq(_, let loader):
             try loader.prepare(raw, metadata: metadata, model: model, headersOnly: headersOnly)
         case .d4s4(_, let dtype):
-            try D4S4NativeLoader.prepareWeights(raw, metadata: metadata, model: model, dtype: dtype)
+            try D4S4NativeLoader.prepareWeights(raw, metadata: metadata, model: model, dtype: dtype, headersOnly: headersOnly)
         case .hiFloat4(_, let dtype):
             try HiFloat4NativeLoader.prepareWeights(raw, metadata: metadata, model: model, dtype: dtype, headersOnly: headersOnly)
         }
