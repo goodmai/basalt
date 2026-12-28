@@ -31,4 +31,36 @@ struct W41HiFloat4Tests {
         #expect(block.codes.isEmpty)
         #expect(CHALICEQuantizerCore.dequantizeBlock(block).isEmpty)
     }
+
+    @Test(arguments: [1, 15, 16, 63, 64, 65, 127, 256, 2048])
+    func packedResultMatchesScalarFisher(_ columns: Int) throws {
+        var samples = [Float]()
+        for i in 0 ..< 6 * columns {
+            let v = Float((i * 43 + 77) % 211 - 105) / 64
+            samples.append(i % 97 < 17 ? 0 : v)
+        }
+        let unit = [Float](repeating: 1, count: samples.count)
+        let result = try FisherQuantHiFloat4Core.quantize3D(samples, experts: 2, rows: 3, columns: columns)
+        let scalar = try FisherQuantHiFloat4Core.quantize3D(
+            samples, experts: 2, rows: 3, columns: columns, fisher: unit
+        )
+        #expect(result == scalar)
+    }
+
+    @Test
+    func scaleMatchesScalarAtMidpointsAndGridBoundaries() throws {
+        let ties = SIMD16<Float>(0, -0.25, 0.75, -1.25, 1.75, -2.5, 3.5, -5, 6, 0.25, -0.75, 1.25, -1.75, 2.5, -3.5, 5)
+        for exponent in -20 ... 2 {
+            for mantissa in 8 ... 15 {
+                let scale = Float(sign: .plus, exponent: exponent, significand: Float(mantissa) / 8)
+                for testScale in [scale.nextDown, scale, scale.nextUp] {
+                    let block = ties * testScale
+                    let raw = Float(Double(block.max()) / 6)
+                    let scalar = CHALICEQuantizerCore.quantizeBlockCoupled((0 ..< 16).map { block[$0] })
+                    let expected = raw < 1e-6 ? raw : scalar.storedScale * scalar.globalScale
+                    try #require(CHALICEQuantizerCore.hiFloat4Scale(block).bitPattern == expected.bitPattern)
+                }
+            }
+        }
+    }
 }
