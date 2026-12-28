@@ -460,7 +460,7 @@ package enum MuseGlimmerSafetensorsInspector {
             let mode = ((quant["mode"] as? String) ?? "affine").lowercased()
             let bits = (quant["bits"] as? Int) ?? 0
             let group = (quant["group_size"] as? Int) ?? 0
-            guard mode == "affine", (bits == 4 || bits == 8), [32, 64, 128].contains(group) else {
+            guard mode == "affine", [4, 6, 8].contains(bits), [32, 64, 128].contains(group) else {
                 throw .invalidRequestStructure(details: "convert(muse_glimmer): unsupported source quantization mode=\(mode) bits=\(bits) group=\(group)")
             }
             return .safetensorsAffine(bits: bits, groupSize: group)

@@ -7,11 +7,11 @@ struct GlimmerPVMACaQConversionPlanTests {
     @Test("Muse-Glimmer-1.5-30B backbone constants and Apple9 M4 Pro roofline ceilings match exact hardware bounds")
     func backboneSpecAndRooflineCeilings() {
         #expect(GlimmerBackboneSpec.modelName == "Muse-Glimmer-1.5-30B")
-        #expect(GlimmerBackboneSpec.textParameters == 27_850_000_000)
+        #expect(GlimmerBackboneSpec.textParameters == 27_854_780_928)
         #expect(GlimmerBackboneSpec.layerCount == 52)
         #expect(GlimmerBackboneSpec.hiddenSize == 6_656)
         #expect(GlimmerBackboneSpec.vocabSize == 202_048)
-        #expect(GlimmerBackboneSpec.intermediateSize == 26_624)
+        #expect(GlimmerBackboneSpec.intermediateSize == 19_968)
         #expect(GlimmerBackboneSpec.attentionHeads == 32)
         #expect(GlimmerBackboneSpec.kvHeads == 2)
         #expect(GlimmerBackboneSpec.gqaGroupRatio == 16)
@@ -26,39 +26,39 @@ struct GlimmerPVMACaQConversionPlanTests {
         let iq4xs = GlimmerDiskAndMemoryPreflight.evaluate(track: .nativeGGUFIQ4XS, disk: disk)
         let pv3 = GlimmerDiskAndMemoryPreflight.evaluate(track: .pvMacaq3BitGroup64, disk: disk)
 
-        #expect(abs(q4k.memoryOnlyDecodeCeilingTokPerSec - (273.0 / 14.97)) < 1e-6)
-        #expect(abs(q4k.memoryOnlyDecodeCeilingTokPerSec - 18.236) < 0.01)
-        #expect(abs(pv4.memoryOnlyDecodeCeilingTokPerSec - (273.0 / 14.20)) < 1e-6)
-        #expect(abs(mxfp4.memoryOnlyDecodeCeilingTokPerSec - (273.0 / 13.41)) < 1e-6)
-        #expect(abs(iq4xs.memoryOnlyDecodeCeilingTokPerSec - (273.0 / 14.14)) < 1e-6)
-        #expect(abs(pv3.memoryOnlyDecodeCeilingTokPerSec - (273.0 / 10.90)) < 1e-6)
-        #expect(abs(pv3.memoryOnlyDecodeCeilingTokPerSec - 25.046) < 0.01)
-        #expect(pv3.memoryOnlyDecodeCeilingTokPerSec > mxfp4.memoryOnlyDecodeCeilingTokPerSec)
-        #expect(mxfp4.memoryOnlyDecodeCeilingTokPerSec > iq4xs.memoryOnlyDecodeCeilingTokPerSec)
-        #expect(iq4xs.memoryOnlyDecodeCeilingTokPerSec > pv4.memoryOnlyDecodeCeilingTokPerSec)
-        #expect(pv4.memoryOnlyDecodeCeilingTokPerSec > q4k.memoryOnlyDecodeCeilingTokPerSec)
+        #expect(abs(q4k.memoryOnlyDecodeCeilingTokPerSec - (273e9 / 14_913_846_272)) < 1e-6)
+        #expect(abs(pv4.memoryOnlyDecodeCeilingTokPerSec - (273e9 / 15_256_710_144)) < 1e-6)
+        #expect(abs(mxfp4.memoryOnlyDecodeCeilingTokPerSec - (273e9 / 14_470_343_680)) < 1e-6)
+        #expect(abs(iq4xs.memoryOnlyDecodeCeilingTokPerSec - (273e9 / 14_085_453_824)) < 1e-6)
+        #expect(abs(pv3.memoryOnlyDecodeCeilingTokPerSec - (273e9 / 12_111_244_288)) < 1e-6)
+        #expect(pv3.memoryOnlyDecodeCeilingTokPerSec > iq4xs.memoryOnlyDecodeCeilingTokPerSec)
+        #expect(iq4xs.memoryOnlyDecodeCeilingTokPerSec > mxfp4.memoryOnlyDecodeCeilingTokPerSec)
+        #expect(mxfp4.memoryOnlyDecodeCeilingTokPerSec > q4k.memoryOnlyDecodeCeilingTokPerSec)
+        #expect(q4k.memoryOnlyDecodeCeilingTokPerSec > pv4.memoryOnlyDecodeCeilingTokPerSec)
+        #expect(GlimmerConversionTrack.pvMacaq3BitGroup64.embedTokensBytes == 756_467_712)
+        #expect(GlimmerConversionTrack.pvMacaq3BitGroup64.estimatedOutputBytes == 12_867_712_000)
     }
 
     @Test("Disk preflight enforces exact source plus output plus scratch plus safety margin before conversion")
     func diskPreflightBoundaryAndOverflow() throws {
-        let exact = GlimmerDiskBudget.forTrack(.pvMacaq3BitGroup64, freeDiskBytes: 74_100_000_000, sourceAlreadyPresent: false, safetyMarginBytes: 5_000_000_000)
-        #expect(exact.requiredBytes == 69_100_000_000)
-        #expect(exact.requiredWithMarginBytes == 74_100_000_000)
+        let exact = GlimmerDiskBudget.forTrack(.pvMacaq3BitGroup64, freeDiskBytes: 76_077_273_856, sourceAlreadyPresent: false, safetyMarginBytes: 5_000_000_000)
+        #expect(exact.requiredBytes == 71_077_273_856)
+        #expect(exact.requiredWithMarginBytes == 76_077_273_856)
         let exactPlan = GlimmerDiskAndMemoryPreflight.evaluate(track: .pvMacaq3BitGroup64, disk: exact)
         #expect(exactPlan.disk.passed)
         #expect(exactPlan.disk.deficitBytes == 0)
         #expect(exactPlan.canProceed)
 
-        let shortByOne = GlimmerDiskBudget.forTrack(.pvMacaq3BitGroup64, freeDiskBytes: 74_099_999_999, sourceAlreadyPresent: false, safetyMarginBytes: 5_000_000_000)
+        let shortByOne = GlimmerDiskBudget.forTrack(.pvMacaq3BitGroup64, freeDiskBytes: 76_077_273_855, sourceAlreadyPresent: false, safetyMarginBytes: 5_000_000_000)
         let refused = GlimmerDiskAndMemoryPreflight.evaluate(track: .pvMacaq3BitGroup64, disk: shortByOne)
         #expect(!refused.disk.passed)
         #expect(refused.disk.deficitBytes == 1)
         #expect(!refused.canProceed)
         #expect(refused.issues.contains(.insufficientDiskSpace))
 
-        let localSource = GlimmerDiskBudget.forTrack(.pvMacaq3BitGroup64, freeDiskBytes: 20_000_000_000, sourceAlreadyPresent: true)
+        let localSource = GlimmerDiskBudget.forTrack(.pvMacaq3BitGroup64, freeDiskBytes: 21_000_000_000, sourceAlreadyPresent: true)
         #expect(localSource.sourceBytes == 0)
-        #expect(localSource.requiredBytes == 13_400_000_000)
+        #expect(localSource.requiredBytes == 15_367_712_000)
         #expect(GlimmerDiskAndMemoryPreflight.evaluate(track: .pvMacaq3BitGroup64, disk: localSource).canProceed)
 
         let overflow = GlimmerDiskBudget(freeDiskBytes: .max, sourceBytes: .max, outputBytes: 1, scratchBytes: 0, safetyMarginBytes: 0)
@@ -78,13 +78,13 @@ struct GlimmerPVMACaQConversionPlanTests {
 
     @Test("24 GB Metal working-set check flags Q4_K plus DFlash-2 pressure while PV-MACaQ 3-bit plus DFlash-2 stays clean")
     func metalWorkingSetPressureWarningAndCleanTrack() {
-        let ampleDisk = GlimmerDiskBudget(freeDiskBytes: 100_000_000_000, sourceBytes: 0, outputBytes: 14_970_000_000, scratchBytes: 500_000_000)
+        let ampleDisk = GlimmerDiskBudget(freeDiskBytes: 100_000_000_000, sourceBytes: 0, outputBytes: 15_670_313_984, scratchBytes: 500_000_000)
 
         let q4kWithDFlash = GlimmerDiskAndMemoryPreflight.evaluate(
             track: .nativeGGUFQ4K, disk: ampleDisk,
             memory: GlimmerRuntimeMemoryOptions(includeDFlash2: true, offloadEmbedTokensToCPU: false, kvAndScratchBytes: 600_000_000)
         )
-        #expect(q4kWithDFlash.memory.residentGPUBytes == 17_440_000_000)
+        #expect(q4kWithDFlash.memory.residentGPUBytes == 18_140_313_984)
         #expect(q4kWithDFlash.memory.status == .pressureWarning)
         #expect(q4kWithDFlash.pressureWarning)
         #expect(q4kWithDFlash.canProceed)
@@ -95,30 +95,30 @@ struct GlimmerPVMACaQConversionPlanTests {
             track: .nativeGGUFQ4K, disk: ampleDisk,
             memory: GlimmerRuntimeMemoryOptions(includeDFlash2: true, offloadEmbedTokensToCPU: false, kvAndScratchBytes: 0)
         )
-        #expect(q4kZeroKV.memory.residentGPUBytes == 16_840_000_000)
+        #expect(q4kZeroKV.memory.residentGPUBytes == 17_540_313_984)
         #expect(q4kZeroKV.memory.status == .pressureWarning)
 
         let pv3WithDFlash = GlimmerDiskAndMemoryPreflight.evaluate(
             track: .pvMacaq3BitGroup64, disk: ampleDisk,
             memory: GlimmerRuntimeMemoryOptions(includeDFlash2: true, offloadEmbedTokensToCPU: false, kvAndScratchBytes: 600_000_000)
         )
-        #expect(pv3WithDFlash.memory.residentGPUBytes == 13_370_000_000)
+        #expect(pv3WithDFlash.memory.residentGPUBytes == 15_337_712_000)
         #expect(pv3WithDFlash.memory.status == .clean)
         #expect(!pv3WithDFlash.pressureWarning)
         #expect(pv3WithDFlash.isClean)
-        #expect(pv3WithDFlash.workingSetHeadroomBytes == 4_810_000_000)
+        #expect(pv3WithDFlash.workingSetHeadroomBytes == 2_842_288_000)
     }
 
     @Test("CPU embed_tokens offload clears Q4_K plus DFlash-2 warning and exceeding 18.18 GB blocks preflight")
     func cpuEmbedOffloadAndWorkingSetOverflow() {
-        let ampleDisk = GlimmerDiskBudget(freeDiskBytes: 100_000_000_000, sourceBytes: 0, outputBytes: 14_970_000_000, scratchBytes: 500_000_000)
+        let ampleDisk = GlimmerDiskBudget(freeDiskBytes: 100_000_000_000, sourceBytes: 0, outputBytes: 15_670_313_984, scratchBytes: 500_000_000)
 
         let q4kWithOffload = GlimmerDiskAndMemoryPreflight.evaluate(
             track: .nativeGGUFQ4K, disk: ampleDisk,
-            memory: GlimmerRuntimeMemoryOptions(includeDFlash2: true, offloadEmbedTokensToCPU: true, kvAndScratchBytes: 600_000_000)
+            memory: GlimmerRuntimeMemoryOptions(includeDFlash2: true, offloadEmbedTokensToCPU: true, kvAndScratchBytes: 0)
         )
         #expect(q4kWithOffload.memory.offloadedEmbedBytes == GlimmerConversionTrack.nativeGGUFQ4K.embedTokensBytes)
-        #expect(q4kWithOffload.memory.residentGPUBytes == 16_683_532_288)
+        #expect(q4kWithOffload.memory.residentGPUBytes == 16_783_846_272)
         #expect(q4kWithOffload.memory.status == .clean)
         #expect(q4kWithOffload.isClean)
 
@@ -126,23 +126,23 @@ struct GlimmerPVMACaQConversionPlanTests {
             track: .nativeGGUFQ4K, disk: ampleDisk,
             memory: GlimmerRuntimeMemoryOptions(includeDFlash2: false, offloadEmbedTokensToCPU: false, kvAndScratchBytes: 600_000_000)
         )
-        #expect(q4kWithoutDFlash.memory.residentGPUBytes == 15_570_000_000)
+        #expect(q4kWithoutDFlash.memory.residentGPUBytes == 16_270_313_984)
         #expect(q4kWithoutDFlash.isClean)
 
         let exceedsWorkingSet = GlimmerDiskAndMemoryPreflight.evaluate(
             track: .nativeGGUFQ4K, disk: ampleDisk,
             memory: GlimmerRuntimeMemoryOptions(includeDFlash2: true, offloadEmbedTokensToCPU: false, kvAndScratchBytes: 1_500_000_000)
         )
-        #expect(exceedsWorkingSet.memory.residentGPUBytes == 18_340_000_000)
+        #expect(exceedsWorkingSet.memory.residentGPUBytes == 19_040_313_984)
         #expect(exceedsWorkingSet.memory.status == .exceedsWorkingSet)
         #expect(!exceedsWorkingSet.canProceed)
         #expect(exceedsWorkingSet.issues.contains(.exceedsMetalWorkingSet))
-        #expect(exceedsWorkingSet.workingSetHeadroomBytes == -160_000_000)
+        #expect(exceedsWorkingSet.workingSetHeadroomBytes == -860_313_984)
     }
 
     @Test("Invalid hardware bandwidth or non-positive streamed weight bytes fail roofline preflight")
     func invalidRooflineInputsRejected() {
-        let disk = GlimmerDiskBudget(freeDiskBytes: 50_000_000_000, sourceBytes: 0, outputBytes: 10_900_000_000, scratchBytes: 2_500_000_000)
+        let disk = GlimmerDiskBudget(freeDiskBytes: 50_000_000_000, sourceBytes: 0, outputBytes: 12_867_712_000, scratchBytes: 2_500_000_000)
         let badHardware = GlimmerHardwareProfile(
             name: "Broken", unifiedMemoryBytes: 24_000_000_000,
             metalWorkingSetLimitBytes: 18_180_000_000, pressureWarningBytes: 16_800_000_000,

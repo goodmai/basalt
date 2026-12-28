@@ -320,10 +320,11 @@ extension MuseGlimmerMACaQTests {
         let created = try await VLMTypeRegistry.shared.createModel(configuration: cfgData, modelType: MuseGlimmerTextModel.multimodalModelType)
         let vlm = try #require(created as? MuseGlimmerVLM)
         try MACaQNativeLoader.install(manifest.modules, in: vlm)
+        try GlimmerVocabularyQuantizationTests.installAffine(in: vlm, from: dir)
         try vlm.update(parameters: ModuleParameters.unflattened(vlm.sanitize(weights: weights)), verify: [.all])
         try vlm.prepare()
         eval(vlm)
-
+        try GlimmerVocabularyQuantizationTests.verify(vlm.languageModel, weights: weights, prefix: "language_model.")
         let attn0 = vlm.languageModel.model.layers[0].selfAttention
         let mlp0 = vlm.languageModel.model.layers[0].mlp
         #expect(MuseGlimmerMACaQSupport.canShareWHT(attn0.queryProj, attn0.keyProj))
@@ -358,13 +359,10 @@ extension MuseGlimmerMACaQTests {
         if isMACaQ {
             let manifest = try #require(try MACaQNativeLoader.manifest(in: dir))
             try MACaQNativeLoader.install(manifest.modules, in: model)
-        } else {
-            let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: cfgData)
-            let summary = BaseConfiguration.PerLayerQuantization.safetensorsHeaderSummary(in: dir)
-            try base.perLayerQuantization?.installUntouchedQuantized(
-                in: model, scaleKeys: summary.scaleKeys, globalScaleKeys: summary.globalScaleKeys)
         }
+        try GlimmerVocabularyQuantizationTests.installAffine(in: model, from: dir)
         try model.update(parameters: ModuleParameters.unflattened(model.sanitize(weights: weights)), verify: [.all])
+        if isMACaQ { try GlimmerVocabularyQuantizationTests.verify(model, weights: weights, prefix: "") }
         try model.prepare()
         eval(model)
         let logits = model(LMInput.Text(tokens: MLXArray([Int32(3), 17, 42]).reshaped(1, 3)), cache: nil, state: nil).logits

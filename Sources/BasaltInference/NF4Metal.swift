@@ -103,28 +103,15 @@ public enum NF4Metal {
                 return fallbackDenseMatmul(x, codes: codes, scales: scales, groupSize: groupSize)
             }
             let rows = x.size / inputs
-            if Device.defaultDevice() == .gpu, !training, rows <= maxKernelRows, groupSizes.contains(groupSize),
-               dtypes.contains(x.dtype), codes.dtype == .uint32, dtypes.contains(scales.dtype),
-               codes.ndim == 2, scales.ndim == 2, scales.dim(0) == outputs {
-                if rows > 8 {
-                    let x2d = x.reshaped(rows, inputs)
-                    let head = matmul(x2d[0 ..< 8], codes: codes, scales: scales, groupSize: groupSize, training: false)
-                    let tail = matmul(x2d[8 ..< rows], codes: codes, scales: scales, groupSize: groupSize, training: false)
-                    return concatenated([head, tail], axis: 0).reshaped(leading + [outputs])
+            if isMetalMatmulEligible(x: x, codes: codes, scales: scales, groupSize: groupSize, training: training) {
+                if rows == 1 {
+                    return dispatchDecodeQmv(x, codes: codes, scales: scales, groupSize: groupSize)
                 }
-                let r = rowsPerSimd(for: rows)
-                let rowGroups = (outputs + r - 1) / r
-                let tgRows = min(max(1, rowGroups), 2)
-                let paddedGroups = ((rowGroups + tgRows - 1) / tgRows) * tgRows
-                let out = nf4QmvKernel(
-                    [x.reshaped(rows, inputs), codes, scales],
-                    template: [("T", x.dtype), ("G", groupSize), ("M", rows)],
-                    grid: (32, paddedGroups, 1),
-                    threadGroup: (32, tgRows, 1),
-                    outputShapes: [[rows, outputs]],
-                    outputDTypes: [x.dtype]
-                )[0]
-                return out.reshaped(leading + [outputs])
+                if let out = dispatchPrefillGemm(
+                    x.reshaped(rows, inputs), codes: codes, scales: scales, groupSize: groupSize
+                ) {
+                    return out.reshaped(leading + [outputs])
+                }
             }
             return fallbackDenseMatmul(x, codes: codes, scales: scales, groupSize: groupSize)
         }
@@ -171,6 +158,27 @@ public enum NF4Metal {
 }
 
 private extension NF4Metal {
+    static func dispatchDecodeQmv(
+        _ x: MLXArray, codes: MLXArray, scales: MLXArray, groupSize: Int
+    ) -> MLXArray {
+        recordDecodeHit()
+        let inputs = codes.dim(-1) * 8
+        let outputs = codes.dim(0)
+        let leading = Array(x.shape.dropLast())
+        let rowGroups = (outputs + 3) / 4
+        let tgRows = min(max(1, rowGroups), 2)
+        let paddedGroups = ((rowGroups + tgRows - 1) / tgRows) * tgRows
+        let out = nf4QmvKernel(
+            [x.reshaped(1, inputs), codes, scales],
+            template: [("T", x.dtype), ("G", groupSize), ("M", 1)],
+            grid: (32, paddedGroups, 1),
+            threadGroup: (32, tgRows, 1),
+            outputShapes: [[1, outputs]],
+            outputDTypes: [x.dtype]
+        )[0]
+        return out.reshaped(leading + [outputs])
+    }
+
     static func fallbackDenseMatmul(_ x: MLXArray, codes: MLXArray, scales: MLXArray, groupSize: Int) -> MLXArray {
         let inexact = x.dtype.isFloatingPoint || x.dtype.isComplex
         let cType: DType = inexact ? x.dtype : .float32

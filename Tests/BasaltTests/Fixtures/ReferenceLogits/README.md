@@ -105,6 +105,42 @@ lfm2_moe.Lfm2MoeSparseMoeBlock.__call__ = hf_route
 
 The fixture's `routed_scaling_factor` is 1.0, so the scaling step is left out.
 
+## LastKV
+
+The LastKV fixture uses the [upstream eager implementation at cbc0bf67](https://github.com/Zefan-Cai/LastKV/tree/cbc0bf67448540050bbf48fada0d87b25bc0ad9c/llm/src/lastkv/llm) and random weights. It covers three boundaries of a four-token chunk. Distinct per-channel Q/K scales expose normalization in the wrong order. The expected logits cover every token and vocabulary entry.
+
+To regenerate, copy the pinned upstream `configuration.py` and `modeling.py` into an empty Python package named `lastkv` on `PYTHONPATH`. Use Python 3.12, CPU PyTorch 2.16.0 and Transformers 4.57.6 with Safetensors installed. From this directory, run the snippet against the checked-in `lastkv/config.json`. Leave the two model sources unmodified.
+
+```python
+import json
+from pathlib import Path
+import torch
+from safetensors.torch import save_file
+from lastkv.configuration import CustomRecurrentMarinAKV254ReuseKVConfig as Config
+from lastkv.modeling import CustomRecurrentMarinAKV254ReuseKVForCausalLM as Model
+
+target = Path("lastkv")
+values = json.loads((target / "config.json").read_text())
+torch.set_num_threads(1)
+torch.manual_seed(1788)
+model = Model(Config(**values, attn_implementation="eager")).eval()
+assert model.config._attn_implementation == "eager"
+with torch.no_grad():
+    for index, layer in enumerate(model.model.layers):
+        block = layer.self_attn
+        block.prev_chunk_alphas.copy_(torch.tensor([[-1.7, 0.9], [1.4, -0.6], [-0.3, 2.1]][index]))
+        block.q_norm.weight.copy_(torch.linspace(0.5, 1.8, 8))
+        block.k_norm.weight.copy_(torch.linspace(1.7, 0.6, 8))
+    assert len(model.state_dict()) == 42
+    save_file(model.state_dict(), target / "model.safetensors", metadata={"format": "pt"})
+    tokens = [2, 17, 42, 101, 7, 230, 64, 13, 199, 88, 5, 150, 33, 250]
+    logits = model(input_ids=torch.tensor([tokens])).logits[0]
+    output = dict(generator="Zefan-Cai/LastKV cbc0bf67 eager, transformers 4.57.6, torch 2.16.0 CPU",
+                  tokens=tokens, greedy=logits.argmax(-1).tolist(),
+                  logits=[[round(value, 7) for value in row] for row in logits.tolist()])
+    (target / "reference.json").write_text(json.dumps(output, indent=2) + "\n")
+```
+
 ## Not covered
 
 - Prism (`prism_hadamard_qwen35`): Hadamard-rotated quantized weights with no mlx-lm counterpart.

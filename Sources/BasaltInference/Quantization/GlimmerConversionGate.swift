@@ -18,6 +18,7 @@ enum GlimmerConversionGate {
         let layerRopeTheta: [Float]
         let qkScale: Float
         let prefersFP16: Bool
+        let vocabulary: GlimmerVocabularyQuantization?
     }
 
     enum TargetKind: Sendable {
@@ -83,7 +84,9 @@ enum GlimmerConversionGate {
             attentionHeads: textConfig.attentionHeads, kvHeads: textConfig.kvHeads,
             headDimensions: textConfig.headDimensions, layerRopeTheta: textConfig.layerRopeTheta,
             qkScale: textConfig.qkScaleFactor,
-            prefersFP16: UniversalSourceReader.detectDenseDType(configJSON) == "dense:f16")
+            prefersFP16: UniversalSourceReader.detectDenseDType(configJSON) == "dense:f16",
+            vocabulary: GlimmerVocabularyQuantization(
+                targetKind, hiddenSize: textConfig.hiddenSize, tied: textConfig.tieWordEmbeddings))
         let alpha = request.alpha ?? 0.75
         if let gguf = detected.ggufHeader {
             try MuseGlimmerConversionGuard.inspectGGUF(

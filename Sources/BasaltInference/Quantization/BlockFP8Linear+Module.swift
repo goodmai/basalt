@@ -17,13 +17,15 @@ package final class BlockFP8Linear: Linear, Quantized {
     package var groupSize: Int { blockN > 0 ? blockN : max(1, layout.cols) }
     package var bits: Int { 8 }
     package var mode: QuantizationMode { .mxfp8 }
+    package var format: FP8Format { layout.format }
 
     package init(
         weight: MLXArray,
         weightScaleInv: MLXArray,
         bias: MLXArray? = nil,
         blockM: Int = 128,
-        blockN: Int = 128
+        blockN: Int = 128,
+        format: FP8Format = .e4m3fn
     ) throws(BasaltError) {
         guard weight.dtype == .uint8 else {
             throw .modelConfigurationInvalid(
@@ -44,7 +46,8 @@ package final class BlockFP8Linear: Linear, Quantized {
             weightShape: weight.shape,
             scaleShape: normalizedScale.shape,
             blockM: blockM,
-            blockN: blockN
+            blockN: blockN,
+            format: format
         )
         if let bias, (!bias.dtype.isFloatingPoint || bias.ndim != 1 || bias.dim(0) != resolved.rows) {
             throw .modelConfigurationInvalid(
@@ -186,7 +189,7 @@ extension BlockFP8Linear {
         }
         let normScale = prospectiveScaleRaw.dtype == .float64 ? prospectiveScaleRaw.asType(.float32) : prospectiveScaleRaw
         let refreshed = try BlockFP8Layout.resolve(
-            weightShape: prospectiveWeight.shape, scaleShape: normScale.shape, blockM: blockM, blockN: blockN
+            weightShape: prospectiveWeight.shape, scaleShape: normScale.shape, blockM: blockM, blockN: blockN, format: layout.format
         )
         if let b = prospectiveBias, (!b.dtype.isFloatingPoint || b.ndim != 1 || b.dim(0) != refreshed.rows) {
             throw BasaltError.modelConfigurationInvalid(

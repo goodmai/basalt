@@ -20,32 +20,23 @@ package struct PHOTONDecodeBoostTokenIterator: TokenIteratorProtocol {
     private let useShortlist: Bool
     private let useFusedTop2: Bool
     private let fusedTop2Bucket: LAMQVocabBucket?
-    private let parallelMode: PHOTONParallelL0Mode
     private let isPlainGreedy: Bool
     private let decodingMode: PHOTONDecodingMode
-    private let startParallelChunks: Int
-    private let startParallelDrafted: Int
-    private let startParallelAccepted: Int
-    private let startParallelVerifyPasses: Int
+    private var parallel: PHOTONDecodeBoostTelemetry.ParallelL0
     private var pendingTokenArray: MLXArray?
     private var queuedTokens: [Int] = []
     private var queuedIndex = 0
     private var finished = false
 
     package var speculativeDecodingTelemetry: SpeculativeDecodingTelemetry? {
-        guard let runtime = model.decodeBoostRuntime else { return nil }
-        let rounds = runtime.parallelChunksAttempted - startParallelChunks
-        guard rounds > 0 else { return nil }
-        let drafted = Swift.max(0, runtime.parallelDraftedTokens - startParallelDrafted)
-        let accepted = Swift.max(0, runtime.parallelAcceptedTokens - startParallelAccepted)
-        let verifyPasses = Swift.max(0, runtime.parallelVerifyPasses - startParallelVerifyPasses)
+        guard parallel.chunksAttempted > 0 else { return nil }
         return SpeculativeDecodingTelemetry(
-            roundCount: rounds,
-            draftTokenCount: drafted,
-            acceptedDraftTokenCount: accepted,
-            targetModelCallCount: rounds + verifyPasses,
+            roundCount: parallel.chunksAttempted,
+            draftTokenCount: parallel.draftedTokens,
+            acceptedDraftTokenCount: parallel.acceptedTokens,
+            targetModelCallCount: parallel.chunksAttempted + parallel.verifyPasses,
             draftModelCallCount: 0,
-            targetVerifiedTokenCount: accepted,
+            targetVerifiedTokenCount: parallel.mode == .verify ? parallel.draftedTokens : 0,
             emittedTokenCount: tokenCount
         )
     }
@@ -93,16 +84,12 @@ package struct PHOTONDecodeBoostTokenIterator: TokenIteratorProtocol {
         self.maxTokens = decoding.maxTokens
         self.decodingMode = state?[PHOTONModel.decodingModeStateKey] ?? model.configuration.decodingMode
         self.isPlainGreedy = plainGreedy
-        self.parallelMode = runtime?.options.parallelL0 ?? .off
+        self.parallel = .init(mode: runtime?.options.parallelL0 ?? .off)
         self.useShortlist = shortlistActive
         self.useFusedTop2 = fusedRequested
         self.fusedTop2Bucket = (plainGreedy && fusedRequested)
             ? Self.resolveFusedTop2Bucket(model: model, useShortlist: shortlistActive)
             : nil
-        self.startParallelChunks = runtime?.parallelChunksAttempted ?? 0
-        self.startParallelDrafted = runtime?.parallelDraftedTokens ?? 0
-        self.startParallelAccepted = runtime?.parallelAcceptedTokens ?? 0
-        self.startParallelVerifyPasses = runtime?.parallelVerifyPasses ?? 0
 
         let started = ContinuousClock.now
         try preparePrompt(input: input, prefill: decoding.prefill)
@@ -198,27 +185,25 @@ extension PHOTONDecodeBoostTokenIterator {
         let atChunkStart = chunkSize >= 2
             && remainingBudget >= (chunkSize - 1)
             && (levelCaches.first.map { $0.offset % chunkSize == 0 } ?? false)
-        if atChunkStart && isPlainGreedy {
-            if parallelMode == .verify {
-                let emittedToken = Int(currentArray.item(Int32.self))
-                let result = model.decodeParallelL0ChunkVerify(
+        if atChunkStart && isPlainGreedy && parallel.mode != .off {
+            let emittedToken = Int(currentArray.item(Int32.self))
+            let result = parallel.mode == .verify
+                ? model.decodeParallelL0ChunkVerify(
                     token0: emittedToken, caches: levelCaches, mode: decodingMode, useShortlist: useShortlist
                 )
-                queuedTokens = result.emitted
-                queuedIndex = 0
-                pendingTokenArray = MLXArray([Int32(result.nextPendingToken)])
-                return emittedToken
-            }
-            if parallelMode == .direct {
-                let emittedToken = Int(currentArray.item(Int32.self))
-                let result = model.decodeParallelL0ChunkDirect(
+                : model.decodeParallelL0ChunkDirect(
                     token0: emittedToken, caches: levelCaches, mode: decodingMode, useShortlist: useShortlist
                 )
-                queuedTokens = result.emitted
-                queuedIndex = 0
-                pendingTokenArray = MLXArray([Int32(result.nextPendingToken)])
-                return emittedToken
+            if let round = result.round {
+                parallel.chunksAttempted += 1
+                parallel.draftedTokens += round.drafted
+                parallel.acceptedTokens += round.accepted
+                parallel.verifyPasses += round.verifyPasses
             }
+            queuedTokens = result.emitted
+            queuedIndex = 0
+            pendingTokenArray = MLXArray([Int32(result.nextPendingToken)])
+            return emittedToken
         }
         queuedTokens = []
         queuedIndex = 0

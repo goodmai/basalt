@@ -9,6 +9,7 @@ package struct GGUFGlimmerTelemetry: Sendable, Equatable {
     package var q8_0VerifyHits: UInt64 = 0
     package var q4KVerifyHits: UInt64 = 0
     package var q4KPairedDecodeHits: UInt64 = 0
+    package var q4KPairedVerifyHits: UInt64 = 0
     package var q4KRegisterHits: UInt64 = 0
     package var q4KMatrixHits: UInt64 = 0
     package var q6KVerifyHits: UInt64 = 0
@@ -213,15 +214,13 @@ extension GGUFGlimmerFastKernels {
     private static func runVerify(
         x2d: MLXArray, packed: MLXArray, type: GGMLType, dims: ValidatedDims
     ) -> MLXArray {
-        let paired = dims.rows == 1 && type == .q4K && supportsPairedDecode
-        recordNativeHit(type, paired: paired)
+        let paired = dims.rows <= 2 && type == .q4K && supportsPairedDecode
+        recordNativeHit(type, pairedRows: paired ? dims.rows : 0)
         let xClean = contiguous(x2d)
         let wClean = contiguous(packed)
         let meta = makeMeta(dims)
+        if paired { return runPairedDecode(xClean, wClean, meta, dims) }
         if dims.rows == 1 {
-            if paired {
-                return runPairedDecode(xClean, wClean, meta, dims.outputs)
-            }
             if type == .q8_0 {
                 record { $0.q8_0DecodeHits += 1 }
             } else {
@@ -262,9 +261,13 @@ extension GGUFGlimmerFastKernels {
         )[0]
     }
 
-    private static func recordNativeHit(_ type: GGMLType, paired: Bool = false) {
+    private static func recordNativeHit(_ type: GGMLType, pairedRows: Int = 0) {
         let registry = (scopedTelemetry ?? globalTelemetry).registry
-        let name = paired ? "gguf_glimmer_q4k_paired_decode" : "gguf_glimmer_\(type.rawValue)"
+        let name = switch pairedRows {
+        case 1: "gguf_glimmer_q4k_paired_decode"
+        case 2: "gguf_glimmer_q4k_paired_verify"
+        default: "gguf_glimmer_\(type.rawValue)"
+        }
         registry.recordKernelHit(name, category: "gguf", uses64BitOffsets: true)
     }
 
@@ -382,19 +385,20 @@ extension GGUFGlimmerFastKernels {
     )
 
     private static func runPairedDecode(
-        _ x: MLXArray, _ weights: MLXArray, _ meta: MLXArray, _ outputs: Int
+        _ x: MLXArray, _ weights: MLXArray, _ meta: MLXArray, _ dims: ValidatedDims
     ) -> MLXArray {
         record { state in
             state.q4KVerifyHits += 1
-            state.q4KPairedDecodeHits += 1
+            if dims.rows == 1 { state.q4KPairedDecodeHits += 1 }
+            else { state.q4KPairedVerifyHits += 1 }
         }
-        let groups = (outputs + 7) / 8
+        let groups = (dims.outputs + 7) / 8
         return pairedDecodeKernel(
             [x, weights, meta],
-            template: [("T", x.dtype)],
+            template: [("T", x.dtype), ("MR", dims.rows)],
             grid: (32, 4 * groups, 1),
             threadGroup: (32, 4, 1),
-            outputShapes: [[1, outputs]],
+            outputShapes: [[dims.rows, dims.outputs]],
             outputDTypes: [x.dtype]
         )[0]
     }

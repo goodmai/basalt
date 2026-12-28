@@ -6,6 +6,7 @@ import MLXVLM
 
 public enum ModelFamilyAliases {
     public static let llmModelTypes: [String] = [
+        LastKVModel.modelType,
         "lfm3", "lfm-3", "lfm3_moe", "lfm-3-moe",
         "deepseek", "deepseek_v2", "deepseek-v2", "deepseek_v3", "deepseek-v3", "deepseek_v32", "deepseek-v3.2", "deepseek_v4", "deepseek_v41", "hy_v3",
         "kimi_k2", "kimi-k2", "kimi_k3", "kimi-k3", "glm5", "glm_5", "glm-5", "hy4", "tencent_hy4", "tencent-hy4",
@@ -27,6 +28,7 @@ public enum ModelFamilyAliases {
     public static func registerAll() async {
         let llm = LLMTypeRegistry.shared
         let decoder = JSONDecoder.json5()
+        await llm.registerModelType(LastKVModel.modelType) { try LastKVModel(configurationData: $0) }
         await registerQwen3Variants(llm: llm, vlm: VLMTypeRegistry.shared, decoder: decoder)
         await llm.registerModelType("lfm-3") { LFM3Model(try decoder.decode(LFM3Configuration.self, from: $0)) }
         for type in ["lfm3_moe", "lfm-3-moe"] {
@@ -166,16 +168,6 @@ struct ModelCapabilities: Equatable, Sendable {
             reason: "model_type '\(modelType)' is a masked-diffusion language model and cannot decode token by token; serve it with --experimental-dllm (#819)")
     }
 
-    static func refuseIncompleteCheckpoint(at directory: URL, modelType: String?, path: String) throws(BasaltError) {
-        let files = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
-        if !files.contains(where: { $0.hasSuffix(".safetensors") }), files.contains(where: { $0.hasSuffix(".npz") }) {
-            throw .modelConfigurationInvalid(path: path, reason: "the weights are an .npz archive (the old mlx-examples layout) and basalt reads only safetensors; use a safetensors build of this model or convert the archive")
-        }
-        guard modelType == WhisperModel.modelType, !files.contains("tokenizer.json") else { return }
-        let source = WhisperTokenizerSource.repository(config: ModelCache.config(at: directory)) ?? "the matching openai/whisper-* repository"
-        throw .modelConfigurationInvalid(path: path, reason: "this Whisper checkpoint ships no tokenizer.json; download the model again with basalt models download, which fetches it from \(source), or copy it into the folder")
-    }
-
     static let qwen35DenseModelTypes: [String] = [
         "qwen3_5", "qwen3_5_text", "qwen3_6", "qwen3.6", "qwen3_6_text", "qwen3.6_text",
         "qwen3_8", "qwen3.8", "qwen3_8_text", "qwen3.8_text",
@@ -291,12 +283,24 @@ struct ModelCapabilities: Equatable, Sendable {
             (MoshiModel.supportedModelTypes, attention),
             (MiniCPM5MoEModel.supportedModelTypes, ModelCapabilities(verified: all.subtracting([.mtp, .cacheBlend]))),
             (FLUNGModel.supportedModelTypes + UniversalBrainBaseModel.supportedModelTypes + SAM3VideoModel.supportedModelTypes + SAM3DBodyDINOv3Model.supportedModelTypes + [LLaDAModel.modelType, "nemotron_labs_diffusion", WhisperModel.modelType, ParakeetModel.modelType, CohereAsrV2Model.modelType, ThetaModel.modelType] + LTX25AVDiTModel.supportedModelTypes + Ideogram46Model.supportedModelTypes + Flux3KleinModel.supportedModelTypes + KandinskyImageSR2Model.supportedModelTypes + MagentaRealtime3Model.supportedModelTypes, ModelCapabilities(verified: [])),
+            ([LastKVModel.modelType], ModelCapabilities(verified: [.promptCacheReuse])),
             (PHOTONModel.supportedModelTypes, mamba3),
         ]
     }
 }
 
 extension ModelCapabilities {
+    static func refuseIncompleteCheckpoint(at directory: URL, modelType: String?, path: String) throws(BasaltError) {
+        if modelType == LastKVModel.modelType { try LastKVCheckpoint.preflight(in: directory) }
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        if !files.contains(where: { $0.hasSuffix(".safetensors") }), files.contains(where: { $0.hasSuffix(".npz") }) {
+            throw .modelConfigurationInvalid(path: path, reason: "the weights are an .npz archive (the old mlx-examples layout) and basalt reads only safetensors; use a safetensors build of this model or convert the archive")
+        }
+        guard modelType == WhisperModel.modelType, !files.contains("tokenizer.json") else { return }
+        let source = WhisperTokenizerSource.repository(config: ModelCache.config(at: directory)) ?? "the matching openai/whisper-* repository"
+        throw .modelConfigurationInvalid(path: path, reason: "this Whisper checkpoint ships no tokenizer.json; download the model again with basalt models download, which fetches it from \(source), or copy it into the folder")
+    }
+
     static func refuseUnverifiedKVBits(_ precision: KVPrecision?, modelType: String?, path: String) throws(BasaltError) {
         guard precision != nil, of(modelType: modelType)?.allows(.kvQuantization) != true else { return }
         if let modelType, (["deepseek_v3", "deepseek-v3"] + KimiK2Model.supportedModelTypes).contains(modelType.lowercased()) {

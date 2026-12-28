@@ -18,7 +18,11 @@ enum BlockFP8MetalMSL {
             return float(ptr[idx]);
         }
 
+        template <int FMT>
         inline float bfp8_decode(uchar bits) {
+            if (FMT == 1) {
+                return float(as_type<half>(ushort(ushort(bits) << 8)));
+            }
             return as_type<float>(kBasaltE4M3FNBits[bits]);
         }
 
@@ -79,7 +83,13 @@ enum BlockFP8MetalMSL {
             return (((word & 0x7F7F7F7Fu) + 0x01010101u) & 0x80808080u) != 0u;
         }
 
+        template <int FMT>
         inline float4 bfp8_decode4(uint word, float s) {
+            if (FMT == 1) {
+                const float2 w02 = float2(as_type<half2>((word & 0x00FF00FFu) << 8)) * s;
+                const float2 w13 = float2(as_type<half2>(word & 0xFF00FF00u)) * s;
+                return float4(w02.x, w13.x, w02.y, w13.y);
+            }
             if (!bfp8_word_has_nan(word)) {
                 const half2 scale = half2(half(256.0f));
                 const float2 w02 = float2(as_type<half2>(((word & 0x00800080u) << 8) | ((word & 0x007F007Fu) << 7)) * scale) * s;
@@ -87,10 +97,10 @@ enum BlockFP8MetalMSL {
                 return float4(w02.x, w13.x, w02.y, w13.y);
             }
             return float4(
-                bfp8_decode(uchar(word & 0xFFu)) * s,
-                bfp8_decode(uchar((word >> 8) & 0xFFu)) * s,
-                bfp8_decode(uchar((word >> 16) & 0xFFu)) * s,
-                bfp8_decode(uchar((word >> 24) & 0xFFu)) * s
+                bfp8_decode<0>(uchar(word & 0xFFu)) * s,
+                bfp8_decode<0>(uchar((word >> 8) & 0xFFu)) * s,
+                bfp8_decode<0>(uchar((word >> 16) & 0xFFu)) * s,
+                bfp8_decode<0>(uchar((word >> 24) & 0xFFu)) * s
             );
         }
 
@@ -103,9 +113,9 @@ enum BlockFP8MetalMSL {
             return float(static_cast<T>(v));
         }
 
-        template <typename T>
+        template <typename T, int FMT>
         inline float4 bfp8_decode4_t(uint word, float s) {
-            const float4 v = bfp8_decode4(word, s);
+            const float4 v = bfp8_decode4<FMT>(word, s);
             return float4(
                 bfp8_round_t<T>(v.x),
                 bfp8_round_t<T>(v.y),
@@ -114,11 +124,18 @@ enum BlockFP8MetalMSL {
             );
         }
 
-        template <typename T>
+        template <typename T, int FMT>
         inline float bfp8_dot4_scaled_fast(uint word, float s, float4 xv) {
-            const half2 scale = half2(half(256.0f));
-            const float2 w02 = float2(as_type<half2>(((word & 0x00800080u) << 8) | ((word & 0x007F007Fu) << 7)) * scale) * s;
-            const float2 w13 = float2(as_type<half2>((word & 0x80008000u) | ((word & 0x7F007F00u) >> 1)) * scale) * s;
+            float2 w02;
+            float2 w13;
+            if (FMT == 1) {
+                w02 = float2(as_type<half2>((word & 0x00FF00FFu) << 8)) * s;
+                w13 = float2(as_type<half2>(word & 0xFF00FF00u)) * s;
+            } else {
+                const half2 scale = half2(half(256.0f));
+                w02 = float2(as_type<half2>(((word & 0x00800080u) << 8) | ((word & 0x007F007Fu) << 7)) * scale) * s;
+                w13 = float2(as_type<half2>((word & 0x80008000u) | ((word & 0x7F007F00u) >> 1)) * scale) * s;
+            }
             return fma(bfp8_round_t<T>(w13.y), xv.w,
                    fma(bfp8_round_t<T>(w02.y), xv.z,
                    fma(bfp8_round_t<T>(w13.x), xv.y,
@@ -128,25 +145,29 @@ enum BlockFP8MetalMSL {
         template <typename T>
         inline float bfp8_dot4_scaled(uint word, float s, float4 xv) {
             if (!bfp8_word_has_nan(word)) {
-                return bfp8_dot4_scaled_fast<T>(word, s, xv);
+                return bfp8_dot4_scaled_fast<T, 0>(word, s, xv);
             }
-            float acc = bfp8_round_t<T>(bfp8_decode(uchar(word & 0xFFu)) * s) * xv.x;
-            acc = fma(bfp8_round_t<T>(bfp8_decode(uchar((word >> 8) & 0xFFu)) * s), xv.y, acc);
-            acc = fma(bfp8_round_t<T>(bfp8_decode(uchar((word >> 16) & 0xFFu)) * s), xv.z, acc);
-            acc = fma(bfp8_round_t<T>(bfp8_decode(uchar((word >> 24) & 0xFFu)) * s), xv.w, acc);
+            float acc = bfp8_round_t<T>(bfp8_decode<0>(uchar(word & 0xFFu)) * s) * xv.x;
+            acc = fma(bfp8_round_t<T>(bfp8_decode<0>(uchar((word >> 8) & 0xFFu)) * s), xv.y, acc);
+            acc = fma(bfp8_round_t<T>(bfp8_decode<0>(uchar((word >> 16) & 0xFFu)) * s), xv.z, acc);
+            acc = fma(bfp8_round_t<T>(bfp8_decode<0>(uchar((word >> 24) & 0xFFu)) * s), xv.w, acc);
             return acc;
         }
 
-        template <typename T>
+        template <typename T, int FMT>
         inline float bfp8_dot16_scaled(uint4 w4, float s, float4 x0, float4 x1, float4 x2, float4 x3) {
+            if (FMT == 1) {
+                return (bfp8_dot4_scaled_fast<T, 1>(w4.x, s, x0) + bfp8_dot4_scaled_fast<T, 1>(w4.y, s, x1))
+                     + (bfp8_dot4_scaled_fast<T, 1>(w4.z, s, x2) + bfp8_dot4_scaled_fast<T, 1>(w4.w, s, x3));
+            }
             const uint nan_mask =
                 (((w4.x & 0x7F7F7F7Fu) + 0x01010101u)
                | ((w4.y & 0x7F7F7F7Fu) + 0x01010101u)
                | ((w4.z & 0x7F7F7F7Fu) + 0x01010101u)
                | ((w4.w & 0x7F7F7F7Fu) + 0x01010101u)) & 0x80808080u;
             if (nan_mask == 0u) {
-                return (bfp8_dot4_scaled_fast<T>(w4.x, s, x0) + bfp8_dot4_scaled_fast<T>(w4.y, s, x1))
-                     + (bfp8_dot4_scaled_fast<T>(w4.z, s, x2) + bfp8_dot4_scaled_fast<T>(w4.w, s, x3));
+                return (bfp8_dot4_scaled_fast<T, 0>(w4.x, s, x0) + bfp8_dot4_scaled_fast<T, 0>(w4.y, s, x1))
+                     + (bfp8_dot4_scaled_fast<T, 0>(w4.z, s, x2) + bfp8_dot4_scaled_fast<T, 0>(w4.w, s, x3));
             }
             return (bfp8_dot4_scaled<T>(w4.x, s, x0) + bfp8_dot4_scaled<T>(w4.y, s, x1))
                  + (bfp8_dot4_scaled<T>(w4.z, s, x2) + bfp8_dot4_scaled<T>(w4.w, s, x3));
@@ -215,10 +236,10 @@ enum BlockFP8MetalMSL {
                         const float4 x2 = bfp8_load_f4(x, k_off + 8ul);
                         const float4 x3 = bfp8_load_f4(x, k_off + 12ul);
                         if (v0) {
-                            acc[0][0] += bfp8_dot16_scaled<T>(bfp8_load_u4(w, w_base0 + k_off), s0, x0, x1, x2, x3);
+                            acc[0][0] += bfp8_dot16_scaled<T, FMT>(bfp8_load_u4(w, w_base0 + k_off), s0, x0, x1, x2, x3);
                         }
                         if (v1) {
-                            acc[0][1] += bfp8_dot16_scaled<T>(bfp8_load_u4(w, w_base1 + k_off), s1, x0, x1, x2, x3);
+                            acc[0][1] += bfp8_dot16_scaled<T, FMT>(bfp8_load_u4(w, w_base1 + k_off), s1, x0, x1, x2, x3);
                         }
                     } else {
                         const bool valid_r[2] = {v0, v1};
@@ -229,10 +250,10 @@ enum BlockFP8MetalMSL {
                             if (valid_r[r]) {
                                 const uint4 w4 = bfp8_load_u4(w, w_bases[r] + k_off);
                                 const float s = s_vals[r];
-                                const float4 wv0 = bfp8_decode4_t<T>(w4.x, s);
-                                const float4 wv1 = bfp8_decode4_t<T>(w4.y, s);
-                                const float4 wv2 = bfp8_decode4_t<T>(w4.z, s);
-                                const float4 wv3 = bfp8_decode4_t<T>(w4.w, s);
+                                const float4 wv0 = bfp8_decode4_t<T, FMT>(w4.x, s);
+                                const float4 wv1 = bfp8_decode4_t<T, FMT>(w4.y, s);
+                                const float4 wv2 = bfp8_decode4_t<T, FMT>(w4.z, s);
+                                const float4 wv3 = bfp8_decode4_t<T, FMT>(w4.w, s);
                                 #pragma unroll
                                 for (int m = 0; m < M; ++m) {
                                     const size_t xm_off = size_t(m) * size_t(K) + k_off;
@@ -253,8 +274,8 @@ enum BlockFP8MetalMSL {
                 const size_t sb = (SCALE_MODE == 2) ? size_t(bfp8_div_or_shift(col, block_n, bn_shift)) : 0ul;
                 const float s0 = (SCALE_MODE == 2 && v0) ? bfp8_load_f(scales, sr0 + sb) : fixed_s0;
                 const float s1 = (SCALE_MODE == 2 && v1) ? ((sr1 == sr0) ? s0 : bfp8_load_f(scales, sr1 + sb)) : fixed_s1;
-                const float w0 = v0 ? bfp8_round_t<T>(bfp8_decode(bfp8_load_u8(w, w_base0 + c_off)) * s0) : 0.0f;
-                const float w1 = v1 ? bfp8_round_t<T>(bfp8_decode(bfp8_load_u8(w, w_base1 + c_off)) * s1) : 0.0f;
+                const float w0 = v0 ? bfp8_round_t<T>(bfp8_decode<FMT>(bfp8_load_u8(w, w_base0 + c_off)) * s0) : 0.0f;
+                const float w1 = v1 ? bfp8_round_t<T>(bfp8_decode<FMT>(bfp8_load_u8(w, w_base1 + c_off)) * s1) : 0.0f;
                 #pragma unroll
                 for (int m = 0; m < M; ++m) {
                     const float xv = bfp8_load_f(x, size_t(m) * size_t(K) + c_off);
@@ -318,7 +339,7 @@ enum BlockFP8MetalMSL {
             const uint words[4] = {w4.x, w4.y, w4.z, w4.w};
             #pragma unroll
             for (uint j = 0u; j < 4u; ++j) {
-                const float4 vals = bfp8_decode4(words[j], s);
+                const float4 vals = bfp8_decode4<FMT>(words[j], s);
                 const size_t dst = base + size_t(j * 4u);
                 out[dst + 0ul] = static_cast<T>(vals.x);
                 out[dst + 1ul] = static_cast<T>(vals.y);
@@ -331,7 +352,7 @@ enum BlockFP8MetalMSL {
                 return;
             }
             const size_t idx = size_t(row) * size_t(K) + size_t(col);
-            const float wv = bfp8_decode(bfp8_load_u8(w, idx));
+            const float wv = bfp8_decode<FMT>(bfp8_load_u8(w, idx));
             float s = 1.0f;
             if (SCALE_MODE == 0) {
                 s = bfp8_load_f(scales, 0ul);

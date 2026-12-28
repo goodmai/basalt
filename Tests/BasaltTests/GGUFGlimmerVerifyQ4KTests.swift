@@ -34,7 +34,9 @@ struct GGUFGlimmerVerifyQ4KTests {
             if Device.defaultDevice() == .gpu && GGUFGlimmerFastKernels.isApple9OrNewer() {
                 let paired = input.dim(1) == 1 && GGUFGlimmerFastKernels.supportsPairedDecode
                 #expect(hits.q4KPairedDecodeHits == (paired ? 1 : 0))
-                #expect(hits.q4KRegisterHits == ((2 ... 8).contains(input.dim(1)) ? 1 : 0))
+                let verifying = input.dim(1) == 2 && GGUFGlimmerFastKernels.supportsPairedDecode
+                #expect(hits.q4KPairedVerifyHits == (verifying ? 1 : 0))
+                #expect(hits.q4KRegisterHits == (!verifying && (2 ... 8).contains(input.dim(1)) ? 1 : 0))
                 #expect(hits.q4KMatrixHits == (input.dim(1) > 8 ? 1 : 0))
             }
         }
@@ -64,20 +66,22 @@ struct GGUFGlimmerVerifyQ4KTests {
             #expect(hits.q4KVerifyHits == 1 && hits.fallbackHits == 0)
             let paired = rows == 1 && GGUFGlimmerFastKernels.supportsPairedDecode
             #expect(hits.q4KPairedDecodeHits == (paired ? 1 : 0))
-            #expect(hits.q4KRegisterHits == ((2 ... 4).contains(rows) ? 1 : 0))
+            let verifying = rows == 2 && GGUFGlimmerFastKernels.supportsPairedDecode
+            #expect(hits.q4KPairedVerifyHits == (verifying ? 1 : 0))
+            #expect(hits.q4KRegisterHits == (!verifying && (2 ... 4).contains(rows) ? 1 : 0))
             #expect(hits.q4KMatrixHits == (rows > 4 ? 1 : 0))
         }
     }
 
-    @Test("Paired decode covers all 26 Glimmer superblocks and retains the older Mac path")
-    func pairedDecodeAndFallback() throws {
+    @Test("Paired decode and verification cover all 26 Glimmer superblocks and retain the older Mac path", arguments: [1, 2])
+    func pairedDecodeAndFallback(rows: Int) throws {
         guard Device.defaultDevice() == .gpu else { return }
         let columns = 6656
         let outputs = 9
         let bytes = GGUFKernelTests.blocks(.q4K, count: outputs * (columns / 256), seed: 1790, scale: 0.004)
         let packed = GGUFKernelTests.packed(bytes, rows: outputs)
         let dense = GGUFKernelTests.dense(bytes, .q4K, rows: outputs, columns: columns)
-        let input = Self.inputs(1, columns, .float32)
+        let input = Self.inputs(rows, columns, .float32)
         let expected = matmul(input, dense.T)
         let (actual, hits) = GGUFGlimmerFastKernels.withTelemetryScope {
             GGUFGlimmerFastKernels.dispatch(input, packed: packed, type: .q4K)
@@ -88,11 +92,14 @@ struct GGUFGlimmerVerifyQ4KTests {
             }
         }
         for output in [try #require(actual), try #require(old)] {
-            try #require(output.shape == [1, outputs])
+            try #require(output.shape == [rows, outputs])
             let errors = abs(output - expected) / (1 + abs(expected))
             #expect(errors.max().item(Float.self) <= 3e-5)
         }
-        #expect(hits.q4KPairedDecodeHits == (GGUFGlimmerFastKernels.supportsPairedDecode ? 1 : 0))
+        let enabled = GGUFGlimmerFastKernels.supportsPairedDecode
+        #expect(hits.q4KPairedDecodeHits == (enabled && rows == 1 ? 1 : 0))
+        #expect(hits.q4KPairedVerifyHits == (enabled && rows == 2 ? 1 : 0))
+        #expect(oldHits.q4KPairedVerifyHits == 0)
         #expect(oldHits.q4KPairedDecodeHits == 0)
         #expect(hits.q4KVerifyHits == 1 && oldHits.q4KVerifyHits == 1)
         #expect(hits.fallbackHits == 0 && oldHits.fallbackHits == 0)

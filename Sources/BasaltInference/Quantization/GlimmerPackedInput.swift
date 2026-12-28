@@ -33,7 +33,7 @@ struct GlimmerPackedInput {
         guard case .safetensorsAffine(let bits, let groupSize) = kind else { return false }
         let spec = perLayer?.resolvedQuantization(layer: base, extraCandidates: ["language_model." + base])
             ?? BaseConfiguration.Quantization(groupSize: groupSize, bits: bits, mode: .affine)
-        guard spec.mode == .affine, [4, 8].contains(spec.bits), [32, 64, 128].contains(spec.groupSize),
+        guard spec.mode == .affine, [4, 6, 8].contains(spec.bits), [32, 64, 128].contains(spec.groupSize),
               columns.isMultiple(of: spec.groupSize), packed.shape[1] == columns * spec.bits / 32 else { return false }
         let expected = [packed.shape[0], columns / spec.groupSize]
         guard let scales = entries[base + ".scales"], let biases = entries[base + ".biases"],

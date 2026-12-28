@@ -27,9 +27,17 @@ package struct BlockFP8Layout: Sendable, Equatable {
     package let scaleMode: BlockFP8ScaleMode
     package let scaleRows: Int
     package let scaleCols: Int
+    package let format: FP8Format
 
     package var isVec16Eligible: Bool {
         cols.isMultiple(of: 16) && (scaleMode != .block2D || blockN.isMultiple(of: 16))
+    }
+
+    package func withFormat(_ format: FP8Format) -> BlockFP8Layout {
+        BlockFP8Layout(
+            rows: rows, cols: cols, blockM: blockM, blockN: blockN,
+            scaleMode: scaleMode, scaleRows: scaleRows, scaleCols: scaleCols, format: format
+        )
     }
 
     package static func resolve(
@@ -37,7 +45,8 @@ package struct BlockFP8Layout: Sendable, Equatable {
         scaleShape: [Int],
         blockM: Int,
         blockN: Int,
-        path: String = "weight_scale_inv"
+        path: String = "weight_scale_inv",
+        format: FP8Format = .e4m3fn
     ) throws(BasaltError) -> BlockFP8Layout {
         guard weightShape.count == 2,
               let rows = weightShape.first,
@@ -51,12 +60,15 @@ package struct BlockFP8Layout: Sendable, Equatable {
                 reason: "BlockFP8Linear requires 2D non-empty weight within UInt32 bounds, got shape \(weightShape)"
             )
         }
+        let resolved: BlockFP8Layout
         if blockM > 0 || blockN > 0 {
-            return try resolveExplicitBlock(
+            resolved = try resolveExplicitBlock(
                 rows: rows, cols: cols, scaleShape: scaleShape, blockM: blockM, blockN: blockN, path: path
             )
+        } else {
+            resolved = try resolveUnblocked(rows: rows, cols: cols, scaleShape: scaleShape, path: path)
         }
-        return try resolveUnblocked(rows: rows, cols: cols, scaleShape: scaleShape, path: path)
+        return format == .e4m3fn ? resolved : resolved.withFormat(format)
     }
 
     package func makeMetaArray() -> MLXArray {
@@ -97,7 +109,7 @@ package struct BlockFP8Layout: Sendable, Equatable {
         }
         return BlockFP8Layout(
             rows: rows, cols: cols, blockM: grid.effBr, blockN: grid.effBc,
-            scaleMode: .block2D, scaleRows: scaleShape[0], scaleCols: scaleShape[1]
+            scaleMode: .block2D, scaleRows: scaleShape[0], scaleCols: scaleShape[1], format: .e4m3fn
         )
     }
 
@@ -111,14 +123,14 @@ package struct BlockFP8Layout: Sendable, Equatable {
         if count == 1 && !scaleShape.contains(0) {
             return BlockFP8Layout(
                 rows: rows, cols: cols, blockM: 0, blockN: 0,
-                scaleMode: .perTensor, scaleRows: 1, scaleCols: 1
+                scaleMode: .perTensor, scaleRows: 1, scaleCols: 1, format: .e4m3fn
             )
         }
         if (scaleShape.count == 1 && scaleShape[0] == rows)
             || (scaleShape.count == 2 && scaleShape[0] == rows && scaleShape[1] == 1) {
             return BlockFP8Layout(
                 rows: rows, cols: cols, blockM: 0, blockN: 0,
-                scaleMode: .perChannel, scaleRows: rows, scaleCols: 1
+                scaleMode: .perChannel, scaleRows: rows, scaleCols: 1, format: .e4m3fn
             )
         }
         guard scaleShape.count == 2, scaleShape[0] > 0, scaleShape[1] > 0 else {
@@ -269,6 +281,7 @@ package enum BlockFP8MetalKernel {
                 ("SCALE_MODE", layout.scaleMode.rawValue),
                 ("HAS_BIAS", inputs.bias != nil ? 1 : 0),
                 ("VEC16", layout.isVec16Eligible ? 1 : 0),
+                ("FMT", layout.format.templateCode),
             ],
             grid: (32, numTGY * 4, 1),
             threadGroup: (32, 4, 1),
@@ -312,6 +325,7 @@ package enum BlockFP8MetalKernel {
                 ("T", outputDType),
                 ("SCALE_MODE", layout.scaleMode.rawValue),
                 ("VEC16", layout.isVec16Eligible ? 1 : 0),
+                ("FMT", layout.format.templateCode),
             ],
             grid: (gridX, layout.rows, 1),
             threadGroup: (tgX, tgY, 1),
@@ -333,11 +347,17 @@ extension BlockFP8MetalKernel {
             inputs.weight,
             scaleInv: inputs.scales,
             blockSize: blockSize,
+            fmt: inputs.layout.format.hfFormatName,
             dtype: outputDType
         ) {
             return deq
         }
-        return (MLX.fromFP8(inputs.weight, dtype: .float32) * inputs.scales.asType(.float32)).asType(outputDType)
+        let decoded = inputs.layout.format == .e5m2
+            ? MLXArray(HFExternalQuantImporter.e5m2FloatLUT)
+                .take(inputs.weight.asType(.int32).flattened(), axis: 0)
+                .reshaped(inputs.weight.shape)
+            : MLX.fromFP8(inputs.weight, dtype: .float32)
+        return (decoded * inputs.scales.asType(.float32)).asType(outputDType)
     }
 
     package static func matmul(

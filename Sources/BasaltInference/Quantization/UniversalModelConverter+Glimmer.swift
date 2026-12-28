@@ -124,7 +124,7 @@ private enum GlimmerConversionPipeline {
     }
 
     private static func emitSafetensorsGroups(
-        plan: GlimmerConversionGate.AdmittedPlan, emit: ([String: MLXArray]) throws -> Void
+        plan: GlimmerConversionGate.AdmittedPlan, saveDType: DType, emit: ([String: MLXArray]) throws -> Void
     ) throws {
         let perLayer = (try? JSONDecoder.json5().decode(BaseConfiguration.self, from: plan.configData))?.perLayerQuantization
         var raw: [String: MLXArray] = [:]
@@ -135,6 +135,8 @@ private enum GlimmerConversionPipeline {
                 raw[key] = tensor
             }
         }
+        try plan.geometry.vocabulary?.takeMatchingAffine(
+            from: &raw, plan: plan, perLayer: perLayer, saveDType: saveDType, emit: emit)
         let keys = raw.keys.filter {
             !$0.hasSuffix(".scales") && !$0.hasSuffix(".biases") && !$0.hasSuffix(".global_scale") && !$0.contains("rotary_emb.inv_freq")
         }
@@ -204,7 +206,7 @@ private enum GlimmerConversionPipeline {
         func emit(_ tensors: [String: MLXArray]) throws {
             if let spec {
                 let group = try writeMACaQShards(
-                    tensors: tensors, emitVLM: emitVLM, saveDType: saveDType, spec: spec, alpha: plan.alpha, writer: &writer)
+                    tensors: tensors, emitVLM: emitVLM, saveDType: saveDType, spec: spec, plan: plan, writer: &writer)
                 bytesAfter += group.bytesAfter
                 manifest.merge(group.manifest) { _, rhs in rhs }
                 return
@@ -218,7 +220,7 @@ private enum GlimmerConversionPipeline {
         }
         switch plan.sourceKind {
         case .ggufFile: try emitGGUFGroups(plan: plan, emit: emit)
-        default: try emitSafetensorsGroups(plan: plan, emit: emit)
+        default: try emitSafetensorsGroups(plan: plan, saveDType: saveDType, emit: emit)
         }
         guard spec == nil || !manifest.isEmpty else {
             throw BasaltError.invalidRequestStructure(details: "convert(muse_glimmer): no decoder linear layers aligned with MACaQ block/group geometry")
@@ -226,9 +228,12 @@ private enum GlimmerConversionPipeline {
         return (try writer.finish(), bytesAfter, spec == nil ? nil : manifest)
     }
 
-    private static func encodeAffineEntry(outKey: String, array: MLXArray, saveDType: DType) -> [String: MLXArray] {
-        if WeightConverter.isLinearLike(outKey, array), array.dim(-1).isMultiple(of: 64) {
-            let (wq, sc, bi) = MLX.quantized(array.asType(saveDType), groupSize: 64, bits: 4, mode: .affine)
+    private static func encodeAffineEntry(
+        outKey: String, array: MLXArray, saveDType: DType, vocabularyBits: Int? = nil
+    ) -> [String: MLXArray] {
+        let group = GlimmerBackboneSpec.vocabularyGroupSize
+        if vocabularyBits != nil || WeightConverter.isLinearLike(outKey, array), array.dim(-1).isMultiple(of: group) {
+            let (wq, sc, bi) = MLX.quantized(array.asType(saveDType), groupSize: group, bits: vocabularyBits ?? 4, mode: .affine)
             let base = String(outKey.dropLast(".weight".count))
             var dict: [String: MLXArray] = [outKey: wq, base + ".scales": sc]
             if let bi { dict[base + ".biases"] = bi }
@@ -241,7 +246,7 @@ private enum GlimmerConversionPipeline {
 private extension GlimmerConversionPipeline {
     static func writeMACaQShards(
         tensors: [String: MLXArray], emitVLM: Bool, saveDType: DType,
-        spec: MACaQLayerSpec, alpha: Float, writer: inout ShardWriter
+        spec: MACaQLayerSpec, plan: GlimmerConversionGate.AdmittedPlan, writer: inout ShardWriter
     ) throws -> (bytesAfter: Int64, manifest: [String: MACaQLayerSpec]) {
         let align = max(spec.hadamardBlock, spec.groupSize)
         var groups: [String: [String]] = [:]
@@ -250,7 +255,7 @@ private extension GlimmerConversionPipeline {
         }
         var preScales: [String: MLXArray] = [:]
         for (gKey, keys) in groups {
-            preScales[gKey] = computeSharedPreScale(weights: keys.compactMap { tensors[$0] }, alpha: alpha, saveDType: saveDType)
+            preScales[gKey] = computeSharedPreScale(weights: keys.compactMap { tensors[$0] }, alpha: plan.alpha, saveDType: saveDType)
         }
         var manifest: [String: MACaQLayerSpec] = [:]
         var bytesAfter: Int64 = 0
@@ -267,6 +272,8 @@ private extension GlimmerConversionPipeline {
                     hasBias: tensors[base + ".bias"] != nil, template: spec, saveDType: saveDType)
                 manifest[outBase] = layerSpec
                 emitted = dict
+            } else if arr.dtype.isFloatingPoint, arr.ndim == 2, let bits = plan.geometry.vocabulary?.bits(for: key) {
+                emitted = encodeAffineEntry(outKey: outKey, array: arr, saveDType: saveDType, vocabularyBits: bits)
             } else {
                 emitted = [outKey: arr.dtype.isFloatingPoint ? arr.asType(saveDType) : arr]
             }
@@ -351,23 +358,26 @@ private enum GlimmerConfigBuilder {
             throw BasaltError.modelConfigurationInvalid(path: "config.json", reason: "invalid source Glimmer config")
         }
         for key in UniversalSourceReader.customConfigKeys { cfg[key] = nil }
+        if var textCfg = cfg["text_config"] as? [String: Any] {
+            for key in UniversalSourceReader.customConfigKeys { textCfg[key] = nil }
+            cfg["text_config"] = textCfg
+            if !emitVLM { cfg.merge(textCfg) { _, value in value } }
+        }
         if !emitVLM {
-            if let textCfg = cfg["text_config"] as? [String: Any] {
-                for (k, v) in textCfg { cfg[k] = v }
-            }
             for key in visionOnlyConfigKeys { cfg[key] = nil }
             cfg["model_type"] = MuseGlimmerTextModel.modelType
             cfg["architectures"] = ["MuseGlimmerForCausalLM"]
         }
         cfg["torch_dtype"] = saveDType == .float16 ? "float16" : "bfloat16"
+        var block = plan.geometry.vocabulary?.configuration(emitVLM: emitVLM)
         if let manifest {
             let obj = MACaQNativeLoader.Manifest(version: 1, alpha: plan.alpha, modules: manifest)
             cfg[MACaQNativeLoader.configKey] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(obj))
         } else {
-            let block: [String: Any] = ["bits": 4, "group_size": 64, "mode": "affine"]
-            cfg["quantization"] = block
-            cfg["quantization_config"] = block
+            block = ["bits": 4, "group_size": 64, "mode": "affine"]
         }
+        cfg["quantization"] = block
+        cfg["quantization_config"] = block
         guard JSONSerialization.isValidJSONObject(cfg) else {
             throw BasaltError.modelConfigurationInvalid(path: "config.json", reason: "invalid serialized Glimmer config")
         }

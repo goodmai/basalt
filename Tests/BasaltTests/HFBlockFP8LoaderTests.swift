@@ -173,7 +173,15 @@ struct HFBlockFP8LoaderTests {
             config: ["model_type": "qwen3", "quantization_config": ["quant_method": "fp8", "fmt": "e5m2", "weight_block_size": [128, 128]]],
             arrays: fp8Arrays
         )
-        #expect(!HFBlockFP8NativeLoader.isBlockFP8Checkpoint(at: e5m2Dir))
+        #expect(HFBlockFP8NativeLoader.isBlockFP8Checkpoint(at: e5m2Dir))
+
+        let badFmtDir = try HFBlockFP8TestHelper.writeCheckpoint(
+            in: root,
+            name: "badfmt",
+            config: ["model_type": "qwen3", "quantization_config": ["quant_method": "fp8", "fmt": "e4m3fnuz", "weight_block_size": [128, 128]]],
+            arrays: fp8Arrays
+        )
+        #expect(!HFBlockFP8NativeLoader.isBlockFP8Checkpoint(at: badFmtDir))
 
         #expect(HFBlockFP8NativeLoader.resolveTargetDType(from: ["torch_dtype": "float16"]) == .float16)
         #expect(HFBlockFP8NativeLoader.resolveTargetDType(from: ["torch_dtype": "float32"]) == .float32)

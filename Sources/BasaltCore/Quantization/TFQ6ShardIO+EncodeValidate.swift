@@ -19,20 +19,26 @@ extension TFQ6ParsedShard {
         try validateOrigDim(t.origCols, padded: t.cols, name: t.name, axis: "cols")
         guard t.snrDB.isFinite else { throw .invalidMetadata(name: t.name, reason: "non-finite snr_db") }
         let (nbr, nbc) = (Int(rowsU32 / 128), Int(colsU32 / 128))
-        let expectedScales = try checkedMulU64(UInt64(nbr), UInt64(nbc), section: "\(t.name).scales")
-        guard UInt64(t.scales.count) == expectedScales else {
-            throw .invalidMetadata(name: t.name, reason: "scales count \(t.scales.count) != \(expectedScales)")
-        }
-        if let su = t.su, su.count != t.cols {
-            throw .invalidMetadata(name: t.name, reason: "su count \(su.count) != \(t.cols)")
-        }
-        if let sv = t.sv, sv.count != t.rows {
-            throw .invalidMetadata(name: t.name, reason: "sv count \(sv.count) != \(t.rows)")
-        }
-        try validateFinite(t.scales[...], name: t.name, field: "scales")
-        if let su = t.su { try validateFinite(su[...], name: t.name, field: "su") }
-        if let sv = t.sv { try validateFinite(sv[...], name: t.name, field: "sv") }
+        try validateScales(t.scales, su: t.su, sv: t.sv, rows: t.rows, cols: t.cols, name: t.name)
         try validateEncodeWords(t, nbr: nbr, nbc: nbc)
+    }
+
+    static func validateScales(
+        _ scales: [UInt16], su: [UInt16]?, sv: [UInt16]?, rows: Int, cols: Int, name: String
+    ) throws(TFQ6FormatError) {
+        let expectedScales = try checkedMulU64(UInt64(rows / 128), UInt64(cols / 128), section: "\(name).scales")
+        guard UInt64(scales.count) == expectedScales else {
+            throw .invalidMetadata(name: name, reason: "scales count \(scales.count) != \(expectedScales)")
+        }
+        if let su, su.count != cols {
+            throw .invalidMetadata(name: name, reason: "su count \(su.count) != \(cols)")
+        }
+        if let sv, sv.count != rows {
+            throw .invalidMetadata(name: name, reason: "sv count \(sv.count) != \(rows)")
+        }
+        try validateFinite(scales[...], name: name, field: "scales")
+        if let su { try validateFinite(su[...], name: name, field: "su") }
+        if let sv { try validateFinite(sv[...], name: name, field: "sv") }
     }
 
     static func validateOrigDim(_ orig: Int, padded: Int, name: String, axis: String) throws(TFQ6FormatError) {

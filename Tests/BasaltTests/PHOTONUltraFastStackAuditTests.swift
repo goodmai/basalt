@@ -170,7 +170,9 @@ extension PHOTONUltraFastStackAuditTests {
         _ = try evaluator.prefill(text: text, caches: caches, mode: .hierGen)
         #expect(caches[0].encoderReleased == false)
     }
+}
 
+extension PHOTONUltraFastStackAuditTests {
     @Test("PHOTONDecodeBoostOptions decodes legacy JSON and wires fused top-2 into PHOTONDecodeBoostTokenIterator")
     func decodeBoostOptionsAndFusedTop2IteratorParity() throws {
         let legacyJSON = Data("{\"lmHeadShortlistSize\":64,\"parallelL0\":\"verify\",\"trunkQuant\":\"none\"}".utf8)
@@ -221,6 +223,8 @@ extension PHOTONUltraFastStackAuditTests {
         _ = Self.drain(&greedyFirst, limit: 12)
         let firstTelemetry = try #require(greedyFirst.speculativeDecodingTelemetry)
         #expect(firstTelemetry.roundCount > 0)
+        #expect(firstTelemetry.targetVerifiedTokenCount == firstTelemetry.draftTokenCount)
+        #expect(firstTelemetry.acceptedDraftTokenCount == model.decodeBoostRuntime?.parallelAcceptedTokens)
 
         var stochasticSecond = try PHOTONDecodeBoostTokenIterator(
             input: prompt, model: model, parameters: GenerateParameters(maxTokens: 12, temperature: 0.9)
@@ -235,6 +239,8 @@ extension PHOTONUltraFastStackAuditTests {
         let thirdTelemetry = try #require(greedyThird.speculativeDecodingTelemetry)
         #expect(thirdTelemetry.roundCount == firstTelemetry.roundCount)
         #expect(thirdTelemetry.draftTokenCount == firstTelemetry.draftTokenCount)
+        #expect(greedyFirst.speculativeDecodingTelemetry == firstTelemetry)
+        #expect(stochasticSecond.speculativeDecodingTelemetry == nil)
 
         try model.installDecodeBoost(PHOTONDecodeBoostOptions(parallelL0: .direct))
         var stochasticDirect = try PHOTONDecodeBoostTokenIterator(
@@ -244,6 +250,8 @@ extension PHOTONUltraFastStackAuditTests {
         #expect(emitted.count == 12)
         #expect(stochasticDirect.speculativeDecodingTelemetry == nil)
         #expect(model.decodeBoostRuntime?.parallelChunksAttempted == 0)
+        #expect(greedyFirst.speculativeDecodingTelemetry == firstTelemetry)
+        #expect(greedyThird.speculativeDecodingTelemetry == thirdTelemetry)
     }
 
     @Test("PHOTON bridges, SparseCopyBypass, Engram, and Loop AdaLN are protected from 3/4-bit quantization")
@@ -280,5 +288,56 @@ extension PHOTONUltraFastStackAuditTests {
             #expect(WeightConverter.isLinearPath(key), "Trunk/decoder linear should remain quantizable: \(key)")
             #expect(!spec.isProtectedTensorKey(key), "Trunk/decoder linear must not be bridge-protected: \(key)")
         }
+    }
+}
+
+extension PHOTONUltraFastStackAuditTests {
+    @Test("Verified L0 counts only a matching draft prefix and commits the correction once")
+    func parallelL0VerifiedPrefix() {
+        let target = [4, 8, 15]
+        for matched in 0...target.count {
+            var draft = target
+            if matched < draft.count {
+                draft[matched] = 16
+            }
+            let round = PHOTONParallelL0Round.verified(drafts: draft, targets: target)
+            #expect(round.accepted == matched)
+            #expect(round.committed == min(target.count, matched + 1))
+            #expect(round.verifyPasses == 1)
+        }
+        let single = PHOTONParallelL0Round.verified(drafts: [4], targets: [4])
+        #expect(single.verifyPasses == 0)
+        #expect(single.accepted == 1)
+        #expect(single.committed == 1)
+    }
+
+    @Test(
+        "Interleaving greedy L0 requests keeps tokens and verify stats independent",
+        arguments: [PHOTONParallelL0Mode.verify, .direct]
+    )
+    func interleavedL0Requests(mode: PHOTONParallelL0Mode) throws {
+        let model = try Self.makeVariant(chunkFactors: [4, 2], mode: .recGen, tieWordEmbeddings: false, quantizeBits: nil)
+        let prompt = LMInput(tokens: MLXArray([Int32(1), 2, 3, 4, 5, 6, 7, 8]))
+        let parameters = GenerateParameters(maxTokens: 12, temperature: 0)
+        try model.installDecodeBoost(PHOTONDecodeBoostOptions(parallelL0: mode))
+        var single = try PHOTONDecodeBoostTokenIterator(input: prompt, model: model, parameters: parameters)
+        let tokens = Self.drain(&single, limit: 12)
+        let expected = try #require(single.speculativeDecodingTelemetry)
+        let verified = mode == .verify ? expected.draftTokenCount : 0
+        #expect(expected.targetVerifiedTokenCount == verified)
+        var a = try PHOTONDecodeBoostTokenIterator(input: prompt, model: model, parameters: parameters)
+        var b = try PHOTONDecodeBoostTokenIterator(input: prompt, model: model, parameters: parameters)
+        for token in tokens {
+            #expect(a.next() == token)
+            let afterA = a.speculativeDecodingTelemetry
+            #expect(b.next() == token)
+            #expect(a.speculativeDecodingTelemetry == afterA)
+        }
+        #expect(a.speculativeDecodingTelemetry == expected)
+        #expect(b.speculativeDecodingTelemetry == expected)
+        let aggregate = try #require(model.decodeBoostRuntime?.telemetrySnapshot())
+        #expect(aggregate.parallelChunksAttempted == 3 * expected.roundCount)
+        #expect(aggregate.parallelAcceptedTokens == 3 * expected.acceptedDraftTokenCount)
+        #expect(aggregate.parallelDraftedTokens == 3 * expected.draftTokenCount)
     }
 }
