@@ -47,7 +47,7 @@ package enum UniversalSourceReader {
         let (json, specialDet) = try readSourceConfigJSON(at: directory)
         if let specialDet { return specialDet }
         if let lamq = try LAMQUniversalConverter.detect(at: directory, bytes: bytes) { return lamq }
-        if let macaq = json["macaq_quantization"] as? [String: Any], let det = detectMACaQ(macaq, bytes: bytes) { return det }
+        if let macaq = json["macaq_quantization"] as? [String: Any], let det = try detectMACaQ(macaq, bytes: bytes, at: directory) { return det }
         if let basis = detectBasisManifest(json, bytes: bytes) { return basis }
         if let tucker = try? Tucker3DNativeLoader.manifest(in: directory) {
             return DetectedSourceCheckpoint(
@@ -129,27 +129,28 @@ package enum UniversalSourceReader {
         return nil
     }
 
-    static func detectMACaQ(_ macaq: [String: Any], bytes: Int64) -> DetectedSourceCheckpoint? {
+    static func detectMACaQ(
+        _ macaq: [String: Any], bytes: Int64, at directory: URL?
+    ) throws(BasaltError) -> DetectedSourceCheckpoint? {
+        let vq = try MACaQV1Codebook.detect(macaq, at: directory, bytes: bytes)
         guard let modules = macaq["modules"] as? [String: [String: Any]],
               let firstKey = modules.keys.sorted().first,
               let first = modules[firstKey] else { return nil }
+        try MACaQLayerSpec.validateModes(modules)
         if let moeBPW = (macaq["moe_bpw"] as? NSNumber)?.doubleValue, moeBPW > 0 {
             let label = QuantizationTarget.macaqMoEBudget(bpw: moeBPW).specString
             return DetectedSourceCheckpoint(format: label, effectiveBPW: moeBPW, totalBytes: bytes, requiresCanonicalDecode: true)
         }
         let allBits = modules.values.compactMap { $0["bits"] as? Int }
         if Set(allBits).count > 1, !allBits.isEmpty {
-            let avgBits = Double(allBits.reduce(0, +)) / Double(allBits.count)
+            let avgBits = allBits.reduce(0.0) { $0 + Double($1) } / Double(allBits.count)
             let label = QuantizationTarget.macaqMoEBudget(bpw: avgBits).specString
             return DetectedSourceCheckpoint(format: label, effectiveBPW: avgBits, totalBytes: bytes, requiresCanonicalDecode: true)
         }
+        if let vq { return vq }
         let mode = (first["mode"] as? String) ?? "affine"
         let bits = (first["bits"] as? Int) ?? 4
         let group = (first["group_size"] as? Int) ?? 64
-        if let cbSize = modules.values.compactMap({ $0["codebook_size"] as? Int }).filter({ $0 > 0 }).max() {
-            let bpw = 4.0 + 16.0 / Double(max(1, group)) + 0.08
-            return DetectedSourceCheckpoint(format: "macaq-vq:\(cbSize):\(group)", effectiveBPW: bpw, totalBytes: bytes, requiresCanonicalDecode: true)
-        }
         let hasLevels = modules.values.contains { ($0["levels"] as? Bool == true) || ($0["per_expert_levels"] as? Bool == true) }
         let label = hasLevels ? "macaq-lv:\(bits):\(group)" : (mode == "mxfp4" ? "macaq:mxfp4" : "macaq:affine:\(bits):\(group)")
         let bpw = mode == "mxfp4" ? 4.27 : (Double(bits) + 32.0 / Double(max(1, group)))

@@ -265,12 +265,19 @@ extension VideoDiTCheckpointCompat {
         case .vectorCodebook(let cbSize, let groupSize):
             packed = VectorCodebookMetal.quantizeWithPVPolish(
                 frame: frame, groupSize: groupSize, codebookSize: cbSize, pvPolishSteps: 2).packed
+        case .vectorCodebookV2(let layout):
+            packed = try VectorCodebookMetal.quantizeV2WithHessianRefine(
+                frame: frame, groupSize: mode.groupSize, layout: layout, pvPolishSteps: 2).packed
         }
         var spec = MACaQLayerSpec(bits: mode.bits, groupSize: mode.groupSize, mode: mode.quantizationMode, hadamardBlock: hadamardBlock)
         spec.scaleDType = "\(packed.scales.dtype)"
         spec.hasBias = linear.bias != nil
         if packed.levels != nil { spec.levels = true }
-        if let cb = packed.codebook { spec.codebookSize = cb.dim(0) }
+        if case .vectorCodebookV2(let layout) = mode, let cb = packed.codebook {
+            VectorCodebookMetal.applyV2SpecMetadata(&spec, layout: layout, codebook: cb)
+        } else if let cb = packed.codebook {
+            spec.codebookSize = cb.dim(0)
+        }
         let qLayer = MACaQQuantizedLinear(packed: packed, bias: linear.bias, preScale: pre, spec: spec)
         eval(qLayer)
         return (qLayer, spec)

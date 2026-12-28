@@ -3,6 +3,8 @@ import MLX
 import MLXNN
 
 private let qtipMetalHeader = """
+    #include <metal_simdgroup>
+
     inline ushort qtip_code_idx(uint edge) {
         uint h = edge;
         h = ((h ^ (h >> 8u)) * 0x9E37u) & 0xFFFFu;
@@ -23,6 +25,32 @@ private let qtipMetalHeader = """
         return float2(base.x * sx, base.y * sy);
     }
 
+    template <typename Ptr>
+    inline float2 qtip_hyb_lookup_ptr(ushort edge, Ptr tlut) {
+        ushort code = qtip_code_idx(uint(edge));
+        float sx = (code & 512u) != 0u ? -1.0f : 1.0f;
+        float sy = (code & 1024u) != 0u ? -1.0f : 1.0f;
+        uint idx = uint(code & 511u);
+        float2 base = float2(half2(half(float(tlut[2u * idx])), half(float(tlut[2u * idx + 1u]))));
+        return float2(base.x * sx, base.y * sy);
+    }
+
+    inline void qtip_fill_dist(
+        threadgroup float* s_dist, uint tid, float w0, float w1,
+        float2 u0, float norm0, float2 u1, float norm1
+    ) {
+        const float dx0 = w0 * u0.x, dy0 = w1 * u0.y;
+        const float dx1 = w0 * u1.x, dy1 = w1 * u1.y;
+        s_dist[tid] = norm0 - dx0 - dy0;
+        s_dist[tid + 512u] = norm0 + dx0 - dy0;
+        s_dist[tid + 1024u] = norm0 - dx0 + dy0;
+        s_dist[tid + 1536u] = norm0 + dx0 + dy0;
+        s_dist[tid + 256u] = norm1 - dx1 - dy1;
+        s_dist[tid + 768u] = norm1 + dx1 - dy1;
+        s_dist[tid + 1280u] = norm1 - dx1 + dy1;
+        s_dist[tid + 1792u] = norm1 + dx1 + dy1;
+    }
+
     inline ushort qtip_read_edge_tg(const threadgroup uint* words, uint step, uint stepBits, uint numWords) {
         uint bitPos = step * stepBits;
         uint wIdx = bitPos >> 5u;
@@ -40,186 +68,6 @@ private let qtipMetalHeader = """
         ulong lo = ulong(words[base + size_t(wIdx)]);
         ulong hi = ulong(words[base + size_t((wIdx + 1u) % numWords)]);
         return ushort(((lo | (hi << 32u)) >> shift) & 0xFFFFul);
-    }
-    """
-
-private let qtipEncodeSource = """
-    const uint Q = uint(S) / 256u;
-    const uint FANOUT = 1u << uint(K);
-    const uint M = 16u - 2u * uint(K);
-    const uint MID_MASK = (1u << M) - 1u;
-    const uint HI_SHIFT = 16u - uint(K);
-    const uint SMASK = uint(S) - 1u;
-    uint tid = thread_index_in_threadgroup;
-    const size_t tileIdx = size_t(threadgroup_position_in_grid.y);
-    const size_t tileBase = tileIdx * size_t(256);
-    uint mid = tid & MID_MASK;
-    uint uBase = (tid >> M) * Q;
-    uint srcBase = mid << uint(K);
-
-    threadgroup half2 s_tlut[512];
-    threadgroup float s_cost[S];
-    threadgroup float s_dist[2048];
-    threadgroup ushort s_minIdx[256];
-    threadgroup uint s_words[WORDS];
-
-    for (uint idx = tid; idx < 512u; idx += 256u) {
-        s_tlut[idx] = half2(half(float(tlut[2u * idx])), half(float(tlut[2u * idx + 1u])));
-    }
-    #pragma clang loop unroll(full)
-    for (uint q = 0u; q < Q; ++q) {
-        s_cost[q * 256u + tid] = 0.0f;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint step = 128u - uint(BURNIN); step < 128u; ++step) {
-        float w0 = float(tiles[tileBase + size_t(2u * step)]);
-        float w1 = float(tiles[tileBase + size_t(2u * step + 1u)]);
-        for (uint idx = tid; idx < 512u; idx += 256u) {
-            float2 u = float2(s_tlut[idx]);
-            float norm2 = 0.5f * (u.x * u.x + u.y * u.y);
-            float dx = w0 * u.x;
-            float dy = w1 * u.y;
-            s_dist[idx] = norm2 - dx - dy;
-            s_dist[idx + 512u] = norm2 + dx - dy;
-            s_dist[idx + 1024u] = norm2 - dx + dy;
-            s_dist[idx + 1536u] = norm2 + dx + dy;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        float best[Q];
-        #pragma clang loop unroll(full)
-        for (uint ui = 0u; ui < Q; ++ui) {
-            best[ui] = 1e20f;
-        }
-        for (uint b = 0u; b < FANOUT; ++b) {
-            uint lowEdge = srcBase | b;
-            float sPrevVal = s_cost[qtip_swz(lowEdge)];
-            #pragma clang loop unroll(full)
-            for (uint ui = 0u; ui < Q; ++ui) {
-                uint edge = ((uBase + ui) << HI_SHIFT) | lowEdge;
-                best[ui] = min(best[ui], sPrevVal + s_dist[qtip_code_idx(edge)]);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        #pragma clang loop unroll(full)
-        for (uint ui = 0u; ui < Q; ++ui) {
-            uint sNext = ((uBase + ui) << M) | mid;
-            s_cost[qtip_swz(sNext)] = best[ui];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    float localBest = 1e20f;
-    ushort localState = 0u;
-    #pragma clang loop unroll(full)
-    for (uint q = 0u; q < Q; ++q) {
-        uint s = q * 256u + tid;
-        float v = s_cost[qtip_swz(s)];
-        if (v < localBest || (v == localBest && ushort(s) < localState)) {
-            localBest = v;
-            localState = ushort(s);
-        }
-    }
-    s_dist[tid] = localBest;
-    s_minIdx[tid] = localState;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
-        if (tid < stride) {
-            float otherV = s_dist[tid + stride];
-            ushort otherS = s_minIdx[tid + stride];
-            float curV = s_dist[tid];
-            ushort curS = s_minIdx[tid];
-            if (otherV < curV || (otherV == curV && otherS < curS)) {
-                s_dist[tid] = otherV;
-                s_minIdx[tid] = otherS;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    uint s0 = uint(s_minIdx[0]);
-
-    #pragma clang loop unroll(full)
-    for (uint q = 0u; q < Q; ++q) {
-        uint s = q * 256u + tid;
-        s_cost[qtip_swz(s)] = (s == s0) ? 0.0f : 1e20f;
-    }
-    if (tid < uint(WORDS)) {
-        s_words[tid] = 0u;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const size_t bpBase = tileIdx * size_t(128) * size_t(S);
-    for (uint step = 0u; step < 128u; ++step) {
-        float w0 = float(tiles[tileBase + size_t(2u * step)]);
-        float w1 = float(tiles[tileBase + size_t(2u * step + 1u)]);
-        for (uint idx = tid; idx < 512u; idx += 256u) {
-            float2 u = float2(s_tlut[idx]);
-            float norm2 = 0.5f * (u.x * u.x + u.y * u.y);
-            float dx = w0 * u.x;
-            float dy = w1 * u.y;
-            s_dist[idx] = norm2 - dx - dy;
-            s_dist[idx + 512u] = norm2 + dx - dy;
-            s_dist[idx + 1024u] = norm2 - dx + dy;
-            s_dist[idx + 1536u] = norm2 + dx + dy;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        float best[Q];
-        uchar bestB[Q];
-        #pragma clang loop unroll(full)
-        for (uint ui = 0u; ui < Q; ++ui) {
-            best[ui] = 1e20f;
-            bestB[ui] = 0u;
-        }
-        for (uint b = 0u; b < FANOUT; ++b) {
-            uint lowEdge = srcBase | b;
-            float sPrevVal = s_cost[qtip_swz(lowEdge)];
-            #pragma clang loop unroll(full)
-            for (uint ui = 0u; ui < Q; ++ui) {
-                uint edge = ((uBase + ui) << HI_SHIFT) | lowEdge;
-                float cand = sPrevVal + s_dist[qtip_code_idx(edge)];
-                bool better = cand < best[ui];
-                best[ui] = better ? cand : best[ui];
-                bestB[ui] = better ? uchar(b) : bestB[ui];
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        #pragma clang loop unroll(full)
-        for (uint ui = 0u; ui < Q; ++ui) {
-            uint sNext = ((uBase + ui) << M) | mid;
-            s_cost[qtip_swz(sNext)] = best[ui];
-            bp_out[bpBase + size_t(step) * size_t(S) + size_t(sNext)] = bestB[ui];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    threadgroup_barrier(mem_flags::mem_device);
-
-    if (tid == 0u) {
-        uint cur = s0;
-        for (int step = 127; step >= 0; --step) {
-            uint b = uint(bp_out[bpBase + size_t(step) * size_t(S) + size_t(cur)]);
-            uint bitPos = uint(step) * uint(K);
-            uint wIdx = bitPos >> 5u;
-            uint shift = bitPos & 31u;
-            s_words[wIdx] |= (b << shift);
-            if (shift + uint(K) > 32u) {
-                s_words[wIdx + 1u] |= (b >> (32u - shift));
-            }
-            cur = ((cur << uint(K)) | b) & SMASK;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (tid < uint(WORDS)) {
-        packed_out[tileIdx * size_t(WORDS) + size_t(tid)] = s_words[tid];
-    }
-    if (tid < 128u) {
-        ushort edge = qtip_read_edge_tg(s_words, tid, uint(K), uint(WORDS));
-        float2 dec = qtip_hyb_lookup(edge, s_tlut);
-        hat_out[tileBase + size_t(2u * tid)] = dec.x;
-        hat_out[tileBase + size_t(2u * tid + 1u)] = dec.y;
     }
     """
 
@@ -250,8 +98,17 @@ private let qtipDecodeSource = """
 
 package enum QTIPMetal {
     static let maxEncodeTilesPerLaunch = 2048
+    package static let maxBackpointerBytes = 128 * 1024 * 1024
     static let burnInSteps = 24
     static let supportedDTypes: Set<DType> = [.float32, .float16, .bfloat16]
+
+    package static func effectiveMaxTilesPerLaunch(
+        rate: QTIPRate, requested: Int = maxEncodeTilesPerLaunch
+    ) -> Int {
+        let bytesPerTile = max(1, 128 * rate.numStates)
+        let memoryCap = max(1, maxBackpointerBytes / bytesPerTile)
+        return min(max(1, requested), min(memoryCap, Int(Int32.max)))
+    }
 
     private static func cleanFloat(_ array: MLXArray) -> MLXArray {
         if supportedDTypes.contains(array.dtype) { return array }
@@ -283,7 +140,7 @@ package enum QTIPMetal {
         guard Device.defaultDevice() == .gpu else {
             return cpuEncodeTiles(flatTiles, count: numTiles, tlut: tlut, rate: rate)
         }
-        let cap = min(max(1, maxTilesPerLaunch), Int(Int32.max))
+        let cap = effectiveMaxTilesPerLaunch(rate: rate, requested: maxTilesPerLaunch)
         if numTiles <= cap {
             return encodeLaunch(flatTiles, count: numTiles, tlut: tlut, rate: rate)
         }
@@ -313,9 +170,9 @@ package enum QTIPMetal {
             outputShapes: [
                 [count, rate.wordsPerTile],
                 [count, 256],
-                [count, 128 * rate.numStates]
+                [count, 128 * (rate.numStates / 4)]
             ],
-            outputDTypes: [.uint32, .float32, .uint8]
+            outputDTypes: [.uint32, .float32, .uint32]
         )
         return (outputs[0], outputs[1])
     }
@@ -415,7 +272,7 @@ private let encodeKernel = MLXFast.metalKernel(
     name: "qtip_encode_tiles",
     inputNames: ["tiles", "tlut"],
     outputNames: ["packed_out", "hat_out", "bp_out"],
-    source: qtipEncodeSource,
+    source: qtipFastEncodeSource,
     header: qtipMetalHeader
 )
 

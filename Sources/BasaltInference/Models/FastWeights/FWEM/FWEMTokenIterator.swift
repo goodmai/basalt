@@ -200,9 +200,7 @@ extension MLXInferenceEngine {
         guard !carriesMoreThanTokens(input), options.batch == nil, !options.mtp, options.ringShards == nil else {
             return nil
         }
-        if let photon = context.model as? PHOTONModel,
-           photon.decodeBoostRuntime?.options.requiresCustomIterator == true
-        {
+        if let photon = context.model as? PHOTONModel, photon.requiresPHOTONIterator {
             let iterator = try PHOTONDecodeBoostTokenIterator(
                 input: input, model: photon, parameters: launchParams,
                 components: options.components, forwardProbe: context.probe)

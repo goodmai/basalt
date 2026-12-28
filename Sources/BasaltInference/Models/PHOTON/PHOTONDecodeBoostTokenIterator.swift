@@ -129,8 +129,15 @@ package struct PHOTONDecodeBoostTokenIterator: TokenIteratorProtocol {
                 if tokenCount % 256 == 0 { Memory.clearCache() }
                 return current
             }
-            let current = emitAndAdvance(currentArray)
-            model.recordDecodedSCBToken(current, in: levelCaches)
+            let current: Int
+            if model.needsSCBTokenFeedback(in: levelCaches.first) {
+                current = Int(currentArray.item(Int32.self))
+                model.recordDecodedSCBToken(current, in: levelCaches)
+                advanceOne(currentArray)
+            } else {
+                current = emitAndAdvance(currentArray)
+                model.recordDecodedSCBToken(current, in: levelCaches)
+            }
             if tokenCount % 256 == 0 { Memory.clearCache() }
             return current
         }
@@ -219,6 +226,11 @@ extension PHOTONDecodeBoostTokenIterator {
             pendingTokenArray = MLXArray([Int32(result.nextPendingToken)])
             return emittedToken
         }
+        advanceOne(currentArray)
+        return Int(currentArray.item(Int32.self))
+    }
+
+    private mutating func advanceOne(_ currentArray: MLXArray) {
         queuedTokens = []
         queuedIndex = 0
         let hidden = model.forwardSingleStepHidden(
@@ -227,7 +239,6 @@ extension PHOTONDecodeBoostTokenIterator {
         let nextArray = sampleStepTokenArray(hidden: hidden)
         asyncEval(nextArray)
         pendingTokenArray = nextArray
-        return Int(currentArray.item(Int32.self))
     }
 
     private static func resolveFusedTop2Bucket(model: PHOTONModel, useShortlist: Bool) -> LAMQVocabBucket? {

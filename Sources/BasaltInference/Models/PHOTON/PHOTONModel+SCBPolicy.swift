@@ -375,6 +375,17 @@ extension PHOTONModel {
         _ = try PHOTONSCBCheckpointValidator.validateInstalledModule(in: self)
     }
 
+    var requiresPHOTONIterator: Bool {
+        decodeBoostRuntime?.options.requiresCustomIterator == true || needsSCBTokenFeedback(in: nil)
+    }
+
+    func needsSCBTokenFeedback(in cache: PHOTONLevelCache?) -> Bool {
+        guard sparseCopyBypass != nil else { return false }
+        let mode = cache?.scbPolicyState.visibilityMode ?? scbKeyVisibilityMode
+        if case .adaptiveLoopClamped = mode { return true }
+        return false
+    }
+
     public func configureSCBKeyVisibilityMode(_ mode: PHOTONSCBKeyVisibilityMode) throws(BasaltError) {
         let validated = try mode.validated()
         scbKeyVisibilityMode = validated

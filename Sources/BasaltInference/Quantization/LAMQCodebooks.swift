@@ -292,7 +292,11 @@ package enum LAMQCodebooks {
         return MLXArray(vals, [length])
     }
 
-    private static func trellisEdgeLUT(method: String, bits: Int, seed: UInt64) -> MLXArray {
+    static func trellisEdgeLUT(method: String, bits: Int, seed: UInt64) -> MLXArray {
+        MLXArray(trellisEdgeValues(method: method, bits: bits, seed: seed))
+    }
+
+    static func trellisEdgeValues(method: String, bits: Int, seed: UInt64) -> [Float] {
         let fanout = 1 << bits
         let edgeCount = 16 * fanout
         let lmBase = gaussianCentroids(count: fanout)
@@ -313,7 +317,7 @@ package enum LAMQCodebooks {
                 vals[edge] = 0.65 * lmBase[c] + 0.35 * fine
             }
         }
-        return MLXArray(vals, [edgeCount])
+        return vals
     }
 }
 
@@ -416,7 +420,7 @@ extension LAMQCodebooks {
 }
 
 extension LAMQCodebooks {
-    private static func trellisPredecessorTables(bits: Int) -> (predState: MLXArray, predCode: MLXArray, predEdge: MLXArray) {
+    static func trellisPredecessorTables(bits: Int) -> (predState: MLXArray, predCode: MLXArray, predEdge: MLXArray) {
         let fanout = 1 << bits
         var states = [Int32](repeating: 0, count: 16 * fanout)
         var codes = [Int32](repeating: 0, count: 16 * fanout)
@@ -441,7 +445,7 @@ extension LAMQCodebooks {
         )
     }
 
-    private static func encodeTrellis(
+    static func encodeTrellis(
         _ weight: MLXArray,
         method: String,
         bits: Int,
@@ -458,19 +462,17 @@ extension LAMQCodebooks {
         let edgeLUT = trellisEdgeLUT(method: method, bits: bits, seed: seed)
         let tables = trellisPredecessorTables(bits: bits)
         let predEdgeVals = edgeLUT.take(tables.predEdge.reshaped([-1])).reshaped([16, 1 << bits])
-        let totalChunks = zChunks.dim(0)
-        var codeParts: [MLXArray] = []
-        for start in stride(from: 0, to: totalChunks, by: 4096) {
-            let end = min(totalChunks, start + 4096)
-            codeParts.append(viterbiEncodeChunk(
-                zChunks[start ..< end], fanout: 1 << bits, tables: tables, predEdgeVals: predEdgeVals))
-        }
-        let rawCodes = (codeParts.count == 1 ? codeParts[0] : concatenated(codeParts, axis: 0)).reshaped(leadShape + [inDim])
+        let rawChunks = viterbiEncodeMetalIfAvailable(
+            zChunks, bits: bits, tables: tables, predEdgeVals: predEdgeVals
+        ) ?? viterbiEncodeReference(
+            zChunks, fanout: 1 << bits, tables: tables, predEdgeVals: predEdgeVals
+        )
+        let rawCodes = rawChunks.reshaped(leadShape + [inDim])
         let packed = packBits(rawCodes, bits: bits)
         return (packed, scales.reshaped(leadShape + [groups]))
     }
 
-    private static func viterbiEncodeChunk(
+    static func viterbiEncodeChunk(
         _ zChunk: MLXArray,
         fanout: Int,
         tables: (predState: MLXArray, predCode: MLXArray, predEdge: MLXArray),
@@ -503,7 +505,7 @@ extension LAMQCodebooks {
         return stacked(stepCodes, axis: -1)
     }
 
-    private static func decodeTrellis(
+    static func decodeTrellis(
         codes: MLXArray,
         scales: MLXArray,
         entry: LAMQLayerEntry
@@ -516,22 +518,9 @@ extension LAMQCodebooks {
         let leadShape = Array(shape.dropLast())
         let unpacked = unpackBits(codes, bits: bits, width: inDim).reshaped([-1, 8])
         let edgeLUT = trellisEdgeLUT(method: entry.method, bits: bits, seed: entry.seed)
-        let totalChunks = unpacked.dim(0)
-        var outParts: [MLXArray] = []
-        for start in stride(from: 0, to: totalChunks, by: 16_384) {
-            let end = min(totalChunks, start + 16_384)
-            let slice = unpacked[start ..< end]
-            var state = MLXArray.zeros([slice.dim(0)], dtype: .int32)
-            var cols: [MLXArray] = []
-            for t in 0 ..< 8 {
-                let edge = (state << Int32(bits)) + slice[0..., t]
-                cols.append(edgeLUT.take(edge))
-                state = edge & Int32(15)
-            }
-            outParts.append(stacked(cols, axis: -1))
-        }
-        let zHat = (outParts.count == 1 ? outParts[0] : concatenated(outParts, axis: 0))
-            .reshaped(leadShape + [groups, groupSize])
+        let decodedChunks = trellisDecodeMetalIfAvailable(unpacked, bits: bits, edgeLUT: edgeLUT)
+            ?? trellisDecodeReference(unpacked, bits: bits, edgeLUT: edgeLUT)
+        let zHat = decodedChunks.reshaped(leadShape + [groups, groupSize])
         let scaled = zHat * scales.asType(.float32).reshaped(leadShape + [groups, 1])
         return scaled.reshaped(shape)
     }

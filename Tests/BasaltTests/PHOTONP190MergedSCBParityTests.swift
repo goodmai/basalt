@@ -515,3 +515,55 @@ extension PHOTONP190MergedSCBParityTests {
         #expect(telemetry.lastRequestDiagnostics?.tokenCount == 6)
     }
 }
+
+extension PHOTONP190MergedSCBParityTests {
+    @Test("The seventh emitted token activates the lag-four clamp on its own forward pass")
+    func adaptiveLoopTriggersOnCurrentToken() throws {
+        let model = try Self.makeSCBModel()
+        let tokens = [10, 20, 30, 40, 10, 20, 30, 40]
+        var state = LMOutput.State()
+        state[PHOTONModel.scbKeyVisibilityModeStateKey] = PHOTONSCBKeyVisibilityMode.adaptiveLoopClamped(lagThreshold: 0.2)
+        let decoding = DecodingSettings(
+            processor: nil, sampler: ScriptedSampler(tokens), prefill: PrefillParameters(), maxTokens: tokens.count
+        )
+        var iterator = try PHOTONDecodeBoostTokenIterator(
+            input: LMInput(tokens: MLXArray([Int32(1), 2, 3, 4, 5, 6, 7, 8])),
+            model: model, state: state, decoding: decoding
+        )
+        for (index, expected) in tokens.enumerated() {
+            let actual = iterator.next()
+            try #require(actual == expected)
+            let snapshot = model.scbTelemetrySnapshot()
+            #expect(snapshot.liveTokenCount == index + 1)
+            #expect(snapshot.clampedDecodeSteps == (index < 6 ? 0 : 1))
+        }
+        #expect(model.scbTelemetrySnapshot().totalDecodeSteps == 7)
+    }
+
+    @Test("Adaptive SCB greedy iterators never run ahead of observed tokens", arguments: [PHOTONParallelL0Mode.verify, .direct])
+    func adaptiveGreedyFeedback(mode: PHOTONParallelL0Mode) throws {
+        let model = try Self.makeSCBModel()
+        let prompt = [1, 3, 5, 7, 9, 11, 13, 15]
+        let input = LMInput(tokens: MLXArray(prompt.map(Int32.init)))
+        #expect(!model.requiresPHOTONIterator)
+        try model.configureSCBKeyVisibilityMode(.promptOnlyClamped)
+        #expect(!model.requiresPHOTONIterator)
+        try model.configureSCBKeyVisibilityMode(.adaptiveLoopClamped(lagThreshold: 0.2))
+        #expect(model.requiresPHOTONIterator)
+        let config = PHOTONUltraFastConfig(useFusedTop2Argmax: false, enableDFlash4: true, useVectorizedHierGenPrefill: false)
+        let evaluator = try PHOTONUltraFastEvaluator(model: model, config: config)
+        let reference = try evaluator.generateGreedy(promptTokens: prompt, maxTokens: 10)
+        try #require(reference.count == 10)
+        #expect(evaluator.dflashChunksAttempted == 0)
+        try model.installDecodeBoost(PHOTONDecodeBoostOptions(parallelL0: mode))
+        var iterator = try PHOTONDecodeBoostTokenIterator(
+            input: input, model: model, parameters: GenerateParameters(maxTokens: 10, temperature: 0)
+        )
+        let first = try #require(iterator.cache.first as? PHOTONLevelCache)
+        for (index, expected) in reference.enumerated() {
+            let token = iterator.next()
+            try #require(token == expected)
+            #expect(first.offset == prompt.count + min(index + 1, reference.count - 1))
+        }
+    }
+}

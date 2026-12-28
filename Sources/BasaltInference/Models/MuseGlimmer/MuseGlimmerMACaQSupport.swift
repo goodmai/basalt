@@ -51,6 +51,14 @@ package enum MuseGlimmerMACaQSupport {
             : MACaQFusedKernels.blockHadamard(x, scaleVector: macaq.preScale, blockSize: macaq.hadamardBlock, isInverse: false)
     }
 
+    package static func projectSingle(_ x: MLXArray, using layer: Linear) -> MLXArray? {
+        guard let macaq = layer as? MACaQQuantizedLinear,
+              !macaq.training,
+              let rotated = sharedWHTInput(x, like: macaq)
+        else { return nil }
+        return projectRotated(rotated, using: macaq)
+    }
+
     package static func projectRotated(_ rotated: MLXArray, using layer: Linear) -> MLXArray {
         guard let macaq = layer as? MACaQQuantizedLinear else {
             return layer(rotated)
@@ -114,6 +122,12 @@ private extension MuseGlimmerMACaQSupport {
 
     static func customKernelMatmul(_ rotated: MLXArray, layer: MACaQQuantizedLinear) -> MLXArray? {
         guard layer.globalScale == nil, let biases = layer.biases else { return nil }
+        if layer.mode == .affine,
+           let parity = MuseGlimmerParityAffineKernel.matmulIfEligible(
+               rotated, weight: layer.weight, scales: layer.scales, biases: biases,
+               bits: layer.bits, groupSize: layer.groupSize) {
+            return parity
+        }
         if layer.useQ3Kernel, ThreeBitQMV.handlesSingleRow(rotated, scales: layer.scales, biases: biases) {
             return ThreeBitQMV.matmul(
                 rotated, indices: nil, weight: layer.weight,

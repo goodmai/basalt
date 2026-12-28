@@ -182,10 +182,10 @@ enum NF4MetalPrefillSource {
 
     static let header = makeHeader(lut: lut)
 
-    static func makeHeader(lut: String) -> String {
+    static func makeHeader(lut: String, unpack8: String = unpack) -> String {
         BasaltMetalPrelude.header(
             features: [.stdlib, .simdgroup, .simdgroupMatrix, .math, .usingNamespaceMetal, .templatedLoads],
-            extra: lut + "\n" + unpack
+            extra: lut + "\n" + unpack8
         )
     }
 

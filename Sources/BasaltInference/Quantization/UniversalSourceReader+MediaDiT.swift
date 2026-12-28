@@ -18,7 +18,7 @@ extension UniversalSourceReader {
                 continue
             }
             if let macaq = json["macaq_quantization"] as? [String: Any],
-               let det = detectMACaQ(macaq, bytes: bytes) {
+               let det = try detectMACaQ(macaq, bytes: bytes, at: dir) {
                 return det
             }
             if let quant = (json["quantization"] as? [String: Any]) ?? (json["quantization_config"] as? [String: Any]) {

@@ -108,15 +108,7 @@ package enum LAMQUniversalConverter {
                 requiresCanonicalDecode: true
             )
         }
-        let manifest: LAMQPackedManifest
-        do {
-            manifest = try JSONDecoder().decode(LAMQPackedManifest.self, from: data)
-            _ = try QuantizationTarget.parse(manifest.target)
-        } catch let err as BasaltError {
-            throw err
-        } catch {
-            throw .modelConfigurationInvalid(path: url.path, reason: "Invalid \(manifestFileName): \(error.localizedDescription)")
-        }
+        let manifest = try packedManifest(data, path: url.path)
         let avgBPW = averageBPW(for: manifest)
         return DetectedSourceCheckpoint(
             format: manifest.target,
@@ -138,7 +130,7 @@ package enum LAMQUniversalConverter {
         var weightedBits = 0.0
         var totalParams = 0.0
         for spec in manifest.matrices.values {
-            let count = Double(max(1, spec.rows * spec.columns))
+            let count = Double(spec.rows) * Double(spec.columns)
             weightedBits += count * Double(spec.bits)
             totalParams += count
         }
@@ -158,7 +150,7 @@ package enum LAMQUniversalConverter {
         var weightedBits = 0.0
         var totalParams = 0.0
         for entry in entries {
-            let count = Double(max(1, entry.shape.reduce(1, *)))
+            let count = entry.shape.reduce(1.0) { $0 * Double($1) }
             let bpw: Double = if entry.method == "rtr0p5" {
                 0.5 + 16.0 / Double(max(64, entry.shape.last ?? 64))
             } else if entry.method == "nested4" {
@@ -204,7 +196,7 @@ extension LAMQUniversalConverter {
         package let allowedBits: [Int]
     }
 
-    private static func targetSpec(for target: QuantizationTarget) throws(BasaltError) -> TargetSpec {
+    static func targetSpec(for target: QuantizationTarget) throws(BasaltError) -> TargetSpec {
         switch target {
         case .lamqTrellis(let b, let variant):
             guard variant.allowedBits.contains(b) else {
@@ -372,10 +364,12 @@ extension LAMQUniversalConverter {
         if isUpstreamLAMQFormat(data: manifestData) {
             return try exportUpstreamDense(from: source, to: output, dtype: dtype, onStep: onStep)
         }
-        let manifest = try JSONDecoder().decode(LAMQPackedManifest.self, from: manifestData)
+        let manifest = try packedManifest(manifestData, path: manifestURL.path)
+        var inventory = LAMQPackedInventory(manifest)
         try UniversalSourceReader.prepareCleanDenseConfigAndSidecars(from: source, to: output, dtype: dtype)
         let shards = UniversalSourceReader.shardNames(in: source)
         var companions = ShardCompanions(shards: shards.map { source.appending(component: $0) })
+        try companions.validateNoDuplicateKeys(path: manifestURL.path)
         var writer = ShardWriter(directory: output, maxBytes: 5 << 30, metadata: ["format": "mlx"])
         var summary = WeightConverter.Summary()
         summary.bytesBefore = Int(UniversalSourceReader.directoryWeightBytes(source))
@@ -383,12 +377,14 @@ extension LAMQUniversalConverter {
             let shardURL = source.appending(component: name)
             let arrays = try loadArrays(url: shardURL)
             let ctx = ShardDecodeContext(arrays: arrays, shard: shardURL, manifest: manifest, dtype: dtype)
+            try inventory.accept(arrays.keys, path: shardURL.path)
             for key in arrays.keys.sorted() where !isLAMQCompanionKey(key) {
                 guard let tensor = arrays[key] else { continue }
                 let out = try decodeWeightOrCopy(key: key, tensor: tensor, context: ctx, companions: &companions, summary: &summary)
                 try writer.add(out)
             }
         }
+        try inventory.finish(path: manifestURL.path)
         summary.shards = try writer.finish()
         onStep?("canonical LAMQ decode wrote \(summary.outputTensors) tensor(s) in \(summary.shards) shard(s)")
         return summary
@@ -441,7 +437,7 @@ extension LAMQUniversalConverter {
             let base = String(key.dropLast(".lamq_codes".count))
             guard let entry = context.manifest.layers[base],
                   let scales = try companions.tensor(base + ".lamq_scales", in: context.arrays, shard: context.shard),
-                  isValidLayerEntry(entry) else {
+                  entry.matches(codes: tensor, scales: scales) else {
                 throw BasaltError.weightsCorrupted(path: context.shard.path, reason: "Invalid or missing LAMQ metadata or scales for \(base)")
             }
             let w = try LAMQCodebooks.decodeLinear(codes: tensor, scales: scales, entry: entry, dtype: context.dtype)
@@ -471,21 +467,6 @@ extension LAMQUniversalConverter {
 }
 
 extension LAMQUniversalConverter {
-    private static func isValidLayerEntry(_ entry: LAMQLayerEntry) -> Bool {
-        guard let inDim = entry.shape.last, inDim > 0, entry.groupSize > 0 else {
-            return false
-        }
-        if entry.method == "rtr0p5" {
-            return (2 ... 3).contains(entry.shape.count) && inDim >= 64 && inDim.isMultiple(of: 64) && entry.bits == 0
-        }
-        if entry.method == "nested4" {
-            return (2 ... 3).contains(entry.shape.count) && inDim.isMultiple(of: 8) && [2, 3, 4].contains(entry.bits)
-        }
-        return inDim.isMultiple(of: 8)
-            && inDim.isMultiple(of: entry.groupSize)
-            && (2 ... 8).contains(entry.bits)
-    }
-
     private static func decodeEmbeddingBuckets(
         base: String,
         firstCodes: MLXArray,
@@ -494,14 +475,6 @@ extension LAMQUniversalConverter {
         companions: inout ShardCompanions,
         summary: inout WeightConverter.Summary
     ) throws -> MLXArray {
-        guard entry.shape.count == 2,
-              !entry.bucketBits.isEmpty,
-              entry.bucketBoundaries.count == entry.bucketBits.count + 1,
-              entry.groupSize > 0,
-              entry.shape[1].isMultiple(of: 8),
-              entry.shape[1].isMultiple(of: entry.groupSize) else {
-            throw BasaltError.weightsCorrupted(path: context.shard.path, reason: "Invalid LAMQ embedding bucket metadata for \(base)")
-        }
         var slices: [MLXArray] = []
         for idx in 0 ..< entry.bucketBits.count {
             let codesKey = "\(base).lamq_bucket_\(idx)_codes"
@@ -513,6 +486,10 @@ extension LAMQUniversalConverter {
             }
             let rows = entry.bucketBoundaries[idx + 1] - entry.bucketBoundaries[idx]
             let cols = entry.shape[1]
+            guard codes.dtype == .uint8, codes.shape == [rows, cols / 8, entry.bucketBits[idx]],
+                  scales.dtype == .float16, scales.shape == [rows, cols / entry.groupSize] else {
+                throw BasaltError.weightsCorrupted(path: context.shard.path, reason: "Invalid LAMQ bucket \(idx) layout for \(base)")
+            }
             let decoded = LAMQCodebooks.decodeLloydMax(
                 codes: codes, scales: scales, shape: [rows, cols],
                 bits: entry.bucketBits[idx], groupSize: entry.groupSize, dtype: context.dtype)

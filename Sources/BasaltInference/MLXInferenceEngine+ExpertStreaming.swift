@@ -432,12 +432,11 @@ extension MLXInferenceEngine {
         }
     }
 
-    static func expertReserve(_ container: ModelContainer) async -> ByteCount {
-        await container.perform { ExpertStreamingLoader.store(in: $0.model)?.unclaimedReserve } ?? .zero
-    }
-
-    static func moESlabShieldBytes(_ container: ModelContainer) async -> ByteCount {
-        await container.perform { ExpertStreamingLoader.store(in: $0.model)?.moESlabShieldBytes } ?? .zero
+    static func expertStreamingSnapshot(_ model: any LanguageModel) -> (
+        reserve: ByteCount, shield: ByteCount, prefetch: ContiguousPrefetchHandle?
+    ) {
+        let store = ExpertStreamingLoader.store(in: model)
+        return (store?.unclaimedReserve ?? .zero, store?.moESlabShieldBytes ?? .zero, store?.contiguousPrefetchHandle)
     }
 
     private func resolveCoResidentExpertStreaming(

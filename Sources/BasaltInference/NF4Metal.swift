@@ -82,10 +82,12 @@ public enum NF4Metal {
         }
         let groups = columns / groupSize
         let shifts = MLXArray((0 ..< 8).map { UInt32(4 * $0) }).reshaped(Array(repeating: 1, count: codes.ndim) + [8])
-        let nibbles = ((codes.expandedDimensions(axis: -1) >> shifts) & UInt32(15))
-            .asType(.int32)
-            .reshaped(leading + [groups, groupSize])
-        let values = MLXArray(table).take(nibbles)
+        let words8 = codes.expandedDimensions(axis: -1)
+        let nibbles = (words8 >> shifts) & UInt32(15)
+        let indices = table.count == 256
+            ? nibbles | ((((words8 << UInt32(4)) >> shifts) & UInt32(15)) << UInt32(4))
+            : nibbles
+        let values = MLXArray(table).take(indices.asType(.int32).reshaped(leading + [groups, groupSize]))
         let restored = (values * scales.asType(.float32).expandedDimensions(axis: -1))
             .reshaped(leading + [columns])
         return restored.asType(dtype ?? scales.dtype)
@@ -238,7 +240,10 @@ enum NF4MetalSource {
         };
         """
 
-    static let qmv = """
+    static let qmv = makeQMV(index: "(word >> (4u * uint(j))) & 15u")
+
+    static func makeQMV(index: String) -> String {
+        """
         constexpr int R = (M <= 8) ? 4 : 1;
         const uint lane = uint(thread_index_in_simdgroup);
         const uint n0 = uint(thread_position_in_grid.y) * uint(R);
@@ -274,7 +279,7 @@ enum NF4MetalSource {
                 for (int m = 0; m < M; m++) {
                     float p = 0.0f;
                     for (int j = 0; j < 8; j++) {
-                        p += NF4_LUT[(word >> (4u * uint(j))) & 15u] * xv[m][j];
+                        p += NF4_LUT[\(index)] * xv[m][j];
                     }
                     acc[m][r] += p * s;
                 }
@@ -290,6 +295,7 @@ enum NF4MetalSource {
             }
         }
         """
+    }
 
     static let gatherQmv = """
         constexpr int R = (M <= 8) ? 4 : 1;

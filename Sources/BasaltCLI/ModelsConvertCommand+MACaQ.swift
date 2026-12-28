@@ -8,15 +8,10 @@ extension ConvertSubcommand {
         try validateMACaQKnobs()
         try validateMACaQRefineFlag(isGSQRCO: isGSQRCO)
         guard let spec = experimentalMacaq else { return }
-        let mode: MACaQTargetMode
-        do {
-            mode = try MACaQTargetMode.parse(spec)
-        } catch {
-            throw ValidationError(error.localizedDescription)
-        }
+        let (mode, _) = try Self.parseExperimentalSpec(spec)
         if usesPVTune {
             switch mode {
-            case .learnedLevels, .vectorCodebook:
+            case .learnedLevels, .vectorCodebook, .vectorCodebookV2:
                 throw ValidationError("--pv-tune is not supported for --experimental-macaq \(mode.label)")
             case .affine, .mxfp4:
                 break
@@ -76,13 +71,26 @@ extension ConvertSubcommand {
             m.refinedLayers, m.totalFlips, reduction, m.rewrittenTensors))
     }
 
-    func convertMACaQ(spec: String) async throws {
-        let mode: MACaQTargetMode
+    private static func parseExperimentalSpec(_ spec: String) throws -> (mode: MACaQTargetMode, groupSize: Int?) {
         do {
-            mode = try MACaQTargetMode.parse(spec)
+            if let parsed = try QuantizationTarget.parseExperimentalMACaQVQ(spec) {
+                switch parsed {
+                case .macaqVectorCodebookV2(let layout, let groupSize):
+                    return (.vectorCodebookV2(layout: layout), groupSize)
+                case .macaqVectorCodebook(let cb, let groupSize):
+                    return (.vectorCodebook(codebookSize: cb, groupSize: groupSize), nil)
+                default:
+                    break
+                }
+            }
+            return (try MACaQTargetMode.parse(spec), nil)
         } catch {
             throw ValidationError(error.localizedDescription)
         }
+    }
+
+    func convertMACaQ(spec: String) async throws {
+        let (mode, v2GroupSize) = try Self.parseExperimentalSpec(spec)
         let sourceURL = try Self.resolveModelDirectory(source)
         let teacherURL = try pvTeacher.map(Self.resolveModelDirectory) ?? sourceURL
         let calibrationText = try readCalibrationText()
@@ -90,6 +98,7 @@ extension ConvertSubcommand {
         let existedBefore = FileManager.default.fileExists(atPath: outURL.path)
         var createdOutput = false
         var config = MACaQConfig()
+        if let groupSize = v2GroupSize { config.groupSize = groupSize }
         if let block = macaqBlock { config.hadamardBlock = block }
         if let alpha = macaqAlpha { config.alpha = alpha }
         let start = ContinuousClock.now

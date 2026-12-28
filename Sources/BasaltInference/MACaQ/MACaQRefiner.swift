@@ -8,25 +8,27 @@ package enum MACaQTargetMode: Sendable, Equatable {
     case affine(bits: Int, groupSize: Int)
     case learnedLevels(groupSize: Int)
     case vectorCodebook(codebookSize: Int, groupSize: Int)
+    case vectorCodebookV2(layout: MACaQVQLayout)
     case mxfp4
 
     package var bits: Int {
         switch self {
         case .affine(let bits, _): bits
-        case .learnedLevels, .vectorCodebook, .mxfp4: 4
+        case .learnedLevels, .vectorCodebook, .vectorCodebookV2, .mxfp4: 4
         }
     }
 
     package var groupSize: Int {
         switch self {
         case .affine(_, let groupSize), .learnedLevels(let groupSize), .vectorCodebook(_, let groupSize): groupSize
+        case .vectorCodebookV2: 64
         case .mxfp4: 32
         }
     }
 
     package var quantizationMode: QuantizationMode {
         switch self {
-        case .affine, .learnedLevels, .vectorCodebook: .affine
+        case .affine, .learnedLevels, .vectorCodebook, .vectorCodebookV2: .affine
         case .mxfp4: .mxfp4
         }
     }
@@ -36,6 +38,7 @@ package enum MACaQTargetMode: Sendable, Equatable {
         case .affine(let bits, let groupSize): "affine:\(bits):\(groupSize)"
         case .learnedLevels(let groupSize): "lv:4:\(groupSize)"
         case .vectorCodebook(let cbSize, let groupSize): "vq:\(cbSize):\(groupSize)"
+        case .vectorCodebookV2(let layout): "vq:\(layout.rawValue)"
         case .mxfp4: "mxfp4"
         }
     }
@@ -61,7 +64,13 @@ package enum MACaQTargetMode: Sendable, Equatable {
     }
 
     private static func parseVectorCodebook(_ parts: [Substring]) -> MACaQTargetMode? {
+        if parts.count == 3, parts[0] == "macaq", parts[1] == "vq", let layout = parseV2Layout(parts[2]) {
+            return .vectorCodebookV2(layout: layout)
+        }
         guard parts.first == "vq" || parts.first == "macaq-vq" else { return nil }
+        if parts.count == 2, let layout = parseV2Layout(parts[1]) {
+            return .vectorCodebookV2(layout: layout)
+        }
         if parts.count == 2, let val = Int(parts[1]) {
             if [32, 64, 128].contains(val) {
                 return .vectorCodebook(codebookSize: VectorCodebookMetal.defaultCodebookSize, groupSize: val)
@@ -77,6 +86,18 @@ package enum MACaQTargetMode: Sendable, Equatable {
         }
         return nil
     }
+
+    private static func parseV2Layout(_ token: Substring) -> MACaQVQLayout? {
+        switch token {
+        case "u8", "single_u8": .singleU8
+        case "r2", "residual_2x8": .residual2x8
+        case "d2", "dim2_u8": .dim2U8
+        case "s8", "sign4_u8": .sign4U8
+        case "s9", "sign4_u9": .sign4U9
+        case "u16", "single_u16": .singleU16
+        default: nil
+        }
+    }
 }
 
 package struct MACaQConfig: Sendable, Equatable {
@@ -89,6 +110,7 @@ package struct MACaQConfig: Sendable, Equatable {
     package var ridge: Float = 1.0
     package var alpha: Float = 0.75
     package var hadamardBlock = 64
+    package var groupSize: Int? = nil
     package var minExpertTokens = 8
     package var maxSwitchSamples = 512
     package var screenMXFP4 = true

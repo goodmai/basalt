@@ -159,7 +159,8 @@ extension MACaQDiffusersLinear {
 
 package enum ExternalMACaQLoader {
     package static func detectFormat(in directory: URL) throws(BasaltError) -> MACaQExternalFormat {
-        try ExternalMACaQManifestParser.detectFormat(in: directory)
+        try rejectExternalVQMetadata(in: directory)
+        return try ExternalMACaQManifestParser.detectFormat(in: directory)
     }
 
     package static func nativeLayerSpecs(
@@ -187,6 +188,7 @@ package enum ExternalMACaQLoader {
         manifest: HermitdaveMACaQManifest,
         path: String = "model.safetensors"
     ) throws(BasaltError) -> [String: MLXArray] {
+        try rejectCodebookTensors(Array(tensors.keys), path: path)
         let shapeMap = tensors.mapValues { ExternalMACaQTensorShape(shape: $0.shape, dtype: "\($0.dtype)") }
         try ExternalMACaQKeyRemapper.validateHermitdaveTensors(shapeMap, manifest: manifest, path: path)
         let keyMap = try ExternalMACaQKeyRemapper.remapHermitdaveKeys(Array(tensors.keys), manifest: manifest, path: path)
@@ -210,6 +212,11 @@ package enum ExternalMACaQLoader {
         tensors: [String: MLXArray]
     ) throws(BasaltError) -> MACaQQuantizedLinear {
         let base = LayerPathCandidates.candidates(for: modulePath).first { tensors["\($0).weight"] != nil } ?? modulePath
+        guard tensors["\(base).codebook"] == nil else {
+            throw .modelConfigurationInvalid(
+                path: modulePath,
+                reason: "external MACaQ loader does not support VQ codebook tensors")
+        }
         guard let weight = tensors["\(base).weight"], let scales = tensors["\(base).scales"] else {
             throw .modelConfigurationInvalid(path: modulePath, reason: "missing weight or scales tensor")
         }
@@ -286,6 +293,11 @@ extension ExternalMACaQLoader {
         spec: HuaweiDiffusersLayerSpec,
         tensors: [String: MLXArray]
     ) throws(BasaltError) -> MACaQDiffusersLinear {
+        guard tensors["\(layerPath).codebook"] == nil else {
+            throw .modelConfigurationInvalid(
+                path: layerPath,
+                reason: "external diffusers MACaQ loader does not support VQ codebook tensors")
+        }
         guard let rawPacked = tensors["\(layerPath).W_packed"],
               let rawScales = tensors["\(layerPath).W_scales"],
               let preScale = tensors["\(layerPath).pre_scale"],
@@ -324,8 +336,10 @@ extension ExternalMACaQLoader {
         let manifestData: Data
         do { manifestData = try Data(contentsOf: manifestURL) }
         catch { throw .modelConfigurationInvalid(path: manifestURL.path, reason: "missing macaq.json: \(error.localizedDescription)") }
+        try rejectVQTags(inJSONData: manifestData, path: manifestURL.path)
         let manifest = try ExternalMACaQManifestParser.parseHuaweiDiffusers(data: manifestData, path: manifestURL.path)
         let tensors = try loadSafetensorsTensors(in: directory)
+        try rejectCodebookTensors(Array(tensors.keys), path: directory.path)
         var layers: [String: MACaQDiffusersLinear] = [:]
         layers.reserveCapacity(manifest.layers.count)
         for (layerPath, spec) in manifest.layers.sorted(by: { $0.key < $1.key }) {
@@ -379,5 +393,48 @@ extension ExternalMACaQLoader {
             }
         }
         return merged
+    }
+}
+
+private extension ExternalMACaQLoader {
+    static func rejectExternalVQMetadata(in directory: URL) throws(BasaltError) {
+        let fm = FileManager.default
+        let configURL = directory.appending(component: "config.json")
+        if fm.fileExists(atPath: configURL.path),
+           let data = try? Data(contentsOf: configURL),
+           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let macaq = root[HermitdaveMACaQManifest.configKey] as? [String: Any] {
+            try rejectVQTags(inObject: macaq, path: configURL.path)
+        }
+        let macaqURL = directory.appending(component: HuaweiDiffusersMACaQManifest.manifestFileName)
+        if fm.fileExists(atPath: macaqURL.path), let data = try? Data(contentsOf: macaqURL) {
+            try rejectVQTags(inJSONData: data, path: macaqURL.path)
+        }
+    }
+
+    static func rejectVQTags(inJSONData data: Data, path: String) throws(BasaltError) {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        try rejectVQTags(inObject: root, path: path)
+    }
+
+    static func rejectVQTags(inObject dict: [String: Any], path: String) throws(BasaltError) {
+        for (key, value) in dict {
+            if MACaQV1Codebook.isVQTag(key) {
+                throw .modelConfigurationInvalid(
+                    path: path,
+                    reason: "external MACaQ format does not support VQ tag '\(key)'; use native macaq_quantization")
+            }
+            if let nested = value as? [String: Any] {
+                try rejectVQTags(inObject: nested, path: "\(path).\(key)")
+            }
+        }
+    }
+
+    static func rejectCodebookTensors(_ keys: [String], path: String) throws(BasaltError) {
+        if let bad = keys.first(where: { $0.hasSuffix(".codebook") }) {
+            throw .modelConfigurationInvalid(
+                path: path,
+                reason: "external MACaQ loader does not support VQ codebook tensor '\(bad)'")
+        }
     }
 }

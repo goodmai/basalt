@@ -10,6 +10,23 @@ struct MACaQExpertLayout: Sendable {
     let levels: ExpertTensor?
     let codebook: ExpertTensor?
     let scalesDTypeIsBFloat16: Bool
+    let vqLayout: MACaQVQLayout
+
+    init(
+        hadamardBlock: Int,
+        preScale: ExpertTensor?,
+        levels: ExpertTensor?,
+        codebook: ExpertTensor?,
+        scalesDTypeIsBFloat16: Bool,
+        vqLayout: MACaQVQLayout = .singleU16
+    ) {
+        self.hadamardBlock = hadamardBlock
+        self.preScale = preScale
+        self.levels = levels
+        self.codebook = codebook
+        self.scalesDTypeIsBFloat16 = scalesDTypeIsBFloat16
+        self.vqLayout = vqLayout
+    }
 }
 
 struct MACaQSharedArrays {
@@ -29,6 +46,7 @@ private struct StreamQuantConfig {
     let bits: Int
     let mode: QuantizationMode
     let sorted: Bool
+    let vqLayout: MACaQVQLayout
 }
 
 final class MACaQStreamedSwitchLinear: SwitchLinear, UntracedModule {
@@ -181,7 +199,9 @@ final class MACaQStreamedSwitchLinear: SwitchLinear, UntracedModule {
         let hadamardExperts = usesResidentPerExpertPre ? layout.numExperts : call.experts.weight.dim(0)
         let rotated = MACaQFusedKernels.switchBlockHadamard(
             input, indices: hadamardIndices, preScale: preScale, blockSize: macaq.hadamardBlock, numExperts: hadamardExperts)
-        let config = StreamQuantConfig(groupSize: quant.groupSize, bits: quant.bits, mode: quant.mode, sorted: call.sorted)
+        let config = StreamQuantConfig(
+            groupSize: quant.groupSize, bits: quant.bits, mode: quant.mode,
+            sorted: call.sorted, vqLayout: macaq.vqLayout)
         var result = dispatchMatmul(rotated, indices: call.slotIndices, experts: call.experts, scales: scales, config: config)
         if let bias = call.experts.bias {
             result = result + MLX.expandedDimensions(bias[call.slotIndices], axis: -2)
@@ -202,6 +222,14 @@ final class MACaQStreamedSwitchLinear: SwitchLinear, UntracedModule {
             return LearnedLevelsMetal.gatherMatmul(rotated, weights: lvWeights, rhsIndices: indices, training: !useLearnedLevelsKernel)
         }
         if let codebook = experts.codebook ?? sharedCodebook {
+            if config.vqLayout != .singleU16 {
+                let cols = scales.dim(-1) * config.groupSize
+                let v2Weights = VectorCodebookV2Weights(
+                    codes: experts.weight, scales: scales, codebook: codebook,
+                    groupSize: config.groupSize, columns: cols, layout: config.vqLayout)
+                return VectorCodebookMetal.gatherMatmulV2(
+                    rotated, weights: v2Weights, rhsIndices: indices, training: !useVectorCodebookKernel)
+            }
             let vqWeights = VectorCodebookWeights(
                 codes: experts.weight, scales: scales, codebook: codebook, groupSize: config.groupSize)
             return VectorCodebookMetal.gatherMatmul(rotated, weights: vqWeights, rhsIndices: indices, training: !useVectorCodebookKernel)
@@ -214,6 +242,16 @@ final class MACaQStreamedSwitchLinear: SwitchLinear, UntracedModule {
         return MLX.gatherQuantizedMM(
             rotated, experts.weight, scales: scales, biases: experts.biases, rhsIndices: indices,
             transpose: true, groupSize: config.groupSize, bits: config.bits, mode: config.mode, sortedIndices: config.sorted)
+    }
+}
+
+extension MACaQStreamedSwitchLinear {
+    static func validateStreamedLayout(_ layout: MACaQVQLayout, path: String) throws(BasaltError) {
+        guard layout == .singleU16 else {
+            throw .modelConfigurationInvalid(
+                path: path,
+                reason: "expert streaming does not support MACaQ VQ v2 layout '\(layout.rawValue)'; disable expert streaming or use v1 single_u16")
+        }
     }
 }
 
@@ -231,6 +269,14 @@ extension ExpertPlan {
         layout: inout ExpertLayout,
         context: MACaQTensorContext
     ) throws(BasaltError) {
+        try MACaQStreamedSwitchLinear.validateStreamedLayout(macaq.vqLayout, path: path)
+        if let cbArray = context.sanitized["\(path).codebook"] {
+            guard (2 ... 3).contains(cbArray.ndim), cbArray.dim(-1) == VectorCodebookMetal.vectorDim else {
+                throw .modelConfigurationInvalid(
+                    path: path,
+                    reason: "expert streaming only supports v1 single_u16 codebook tensors, got shape \(cbArray.shape)")
+            }
+        }
         if let scale = context.sanitized["\(path).pre_scale"] {
             let width = layout.dimensions.input
             guard width == macaq.preScale.shape.last else {
@@ -246,7 +292,8 @@ extension ExpertPlan {
             preScale: pre.streamed,
             levels: lv.streamed,
             codebook: cb.streamed,
-            scalesDTypeIsBFloat16: layout.scales?.dtype == .bfloat16)
+            scalesDTypeIsBFloat16: layout.scales?.dtype == .bfloat16,
+            vqLayout: macaq.vqLayout)
         if pre.shared != nil || lv.shared != nil || cb.shared != nil {
             macaqShared[path] = MACaQSharedArrays(preScale: pre.shared, levels: lv.shared, codebook: cb.shared)
         }

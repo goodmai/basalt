@@ -190,7 +190,7 @@ extension MLXInferenceEngine {
             let (modelConfig, computedActiveBytes) = (ModelCache.config(at: directory), staged.computedActiveBytes)
             let (specialClosers, capabilities, drafts) = (staged.specialClosers, staged.capabilities, staged.drafts)
             let keepsState = drafts ? await loaded.perform { $0.mtpDrafter is any StatefulMTPDrafterModel } : false
-            let transcribes = await loaded.perform { $0.model is any SpeechRecognitionModel }
+            let (transcribes, streaming) = await loaded.perform { ($0.model is any SpeechRecognitionModel, Self.expertStreamingSnapshot($0.model)) }
             let steering = await Self.reasoningEffortSteering(in: loaded)
             let tucker3dCodecs = try Self.loadTucker3DCodecs(at: source)
             let resolvedProfile = ModelProfileRegistry.profile(forModelAt: modelPath)
@@ -199,7 +199,8 @@ extension MLXInferenceEngine {
                 controlTokens: ControlTokenGuard(modelDirectory: directory, profileName: resolvedProfile.name, modelType: modelType, modelID: modelPath), specialThinkingClosers: specialClosers,
                 fingerprint: promptCacheDisk == nil ? nil : PromptCacheDiskStore.fingerprint(modelDirectory: source),
                 benchmarkCheckpoint: BenchmarkCheckpoint(snapshot: source.resolvingSymlinksInPath()),
-                description: modelPath, hasMTPDrafter: drafts, mtpDrafterKeepsState: keepsState, expertReserve: await Self.expertReserve(loaded), moESlabShieldBytes: await Self.moESlabShieldBytes(loaded), capabilities: capabilities ?? .conservative,
+                description: modelPath, hasMTPDrafter: drafts, mtpDrafterKeepsState: keepsState,
+                expertReserve: streaming.reserve, moESlabShieldBytes: streaming.shield, expertPrefetch: streaming.prefetch, capabilities: capabilities ?? .conservative,
                 imageToken: Self.imageToken(in: modelConfig),
                 transcribesAudio: transcribes, prefillScratch: prefillScratch(at: directory),
                 fusedPrefillD512Plan: FusedPrefillD512Plan.detect(config: modelConfig, nax: PrefillAttentionScratch.deviceHasNAX),
@@ -222,7 +223,7 @@ extension MLXInferenceEngine {
             logLoadedSummary(directory: directory)
         } catch {
             let failure = await Self.loadFailure(error, modelPath: modelPath)
-            if epoch == modelEpoch { await releaseWiredMemory() }
+            if epoch == modelEpoch { await releaseRetiredResources(state.attached?.facts.expertPrefetch) }
             record(.loadFailed(epoch, failure))
             throw failure
         }
@@ -291,14 +292,15 @@ extension MLXInferenceEngine {
         record(.loadStarted(path: modelDescription))
         let epoch = modelEpoch
         let steering = await Self.reasoningEffortSteering(in: container)
-        let (supportsBatch, specialClosers) = await container.perform {
-            (BatchedTokenIterator.supportsBatchedDecode($0.model), Self.specialThinkingClosers($0.tokenizer))
+        let (supportsBatch, specialClosers, streaming) = await container.perform {
+            (BatchedTokenIterator.supportsBatchedDecode($0.model), Self.specialThinkingClosers($0.tokenizer), Self.expertStreamingSnapshot($0.model))
         }
         let capabilities = ModelCapabilities.unrestricted.resolving(supportsBatchedDecode: supportsBatch)
         attach(container, facts: ModelFacts(
             profile: profile, samplingDefaults: samplingDefaults, controlTokens: controlTokens,
             specialThinkingClosers: specialClosers,
-            fingerprint: fingerprint, description: modelDescription, capabilities: capabilities,
+            fingerprint: fingerprint, description: modelDescription, expertReserve: streaming.reserve,
+            moESlabShieldBytes: streaming.shield, expertPrefetch: streaming.prefetch, capabilities: capabilities,
             reasoningEffortSteering: steering), epoch: epoch)
     }
 }

@@ -250,7 +250,7 @@ extension UniversalModelConverter {
         case .nf4: .nf4
         case .macaqAffine, .macaqMoEBudget: .macaqAffine
         case .macaqLearnedLevels: .macaqLearnedLevels
-        case .macaqVectorCodebook: .macaqVectorCodebook
+        case .macaqVectorCodebook, .macaqVectorCodebookV2: .macaqVectorCodebook
         case .macaqMXFP4: .macaqMXFP4
         case .flatQuant: .flatQuant
         case .lirQuant: .lirQuant
@@ -264,6 +264,7 @@ extension UniversalModelConverter {
         case .affine(let b, let g), .macaqAffine(let b, let g), .flatQuant(let b, let g), .lirQuant(let b, let g, _): return (b, g)
         case .mixed(let lo, _, let g): return (lo, g)
         case .nf4(let g), .macaqLearnedLevels(let g), .macaqVectorCodebook(_, let g): return (4, g)
+        case .macaqVectorCodebookV2(let layout, let g): return (max(1, Int(layout.idealIndexBitsPerWeight.rounded(.up))), g)
         case .mxfp4, .macaqMXFP4: return (4, 32)
         case .tfq(let rx2): return (max(1, rx2 / 2), 128)
         case .fp8, .mxfp8: return (8, 32)

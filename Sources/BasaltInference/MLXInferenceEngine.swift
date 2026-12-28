@@ -274,6 +274,7 @@ extension MLXInferenceEngine {
         guard retiring == modelEpoch else { return nil }
         await shutdownDistributedRing()
         guard retiring == modelEpoch else { return nil }
+        let retiringPrefetch = state.attached?.facts.expertPrefetch
         state = .reduce(state, .unloaded)
         let retired = modelEpoch
         let archive = closingWSC ? wscRuntime.archive : nil
@@ -289,13 +290,18 @@ extension MLXInferenceEngine {
         loadedWeightBytes = (0, 0)
         dropPromptCaches()
         cacheBlend = nil
-        await releaseWiredMemory()
+        await releaseRetiredResources(retiringPrefetch)
         guard retired == modelEpoch else { return nil }
         Memory.clearCache()
         if let telemetry, let delta = promptCaches.takeTelemetryDelta() { await telemetry.recordCache(delta) }
         guard retired == modelEpoch else { return nil }
         logger.info("Previous model unloaded, GPU cache cleared.")
         return retired
+    }
+
+    func releaseRetiredResources(_ prefetch: ContiguousPrefetchHandle?) async {
+        await releaseWiredMemory()
+        await prefetch?.shutdown()
     }
 }
 

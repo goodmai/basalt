@@ -220,23 +220,13 @@ extension ConvertModelSheet {
             .foregroundStyle(.secondary)
     }
 
-    private func groupSizePicker(_ draft: ConversionDraft) -> some View {
+    func groupSizePicker(_ draft: ConversionDraft) -> some View {
         Picker("Group Size", selection: binding(draft, \.groupSize, refreshOutput: true)) {
             ForEach([32, 64, 128], id: \.self) { g in Text("\(g)").tag(g) }
         }
     }
 
-    @ViewBuilder
-    private func macaqVectorCodebookParameters(_ draft: ConversionDraft) -> some View {
-        groupSizePicker(draft)
-        Picker("Codebook Size", selection: binding(draft, \.vqCodebookSize, refreshOutput: true)) {
-            ForEach([256, 4096, 16384, 65536], id: \.self) { k in Text("\(k)").tag(k) }
-        }
-        .pickerStyle(.segmented)
-        hadamardBlockPicker(draft)
-    }
-
-    private func hadamardBlockPicker(_ draft: ConversionDraft) -> some View {
+    func hadamardBlockPicker(_ draft: ConversionDraft) -> some View {
         Picker("Hadamard Block", selection: binding(draft, \.hadamardBlock)) {
             Text("32").tag(32)
             Text("64").tag(64)
@@ -399,7 +389,7 @@ extension ConvertModelSheet {
         .adaptiveGlass(.chromeRegular, in: .rect(cornerRadius: 12))
     }
 
-    fileprivate func menuPillLabel(_ title: LocalizedStringKey) -> some View {
+    func menuPillLabel(_ title: LocalizedStringKey) -> some View {
         HStack(spacing: 5) {
             Text(title)
                 .font(.callout.weight(.medium))

@@ -242,7 +242,8 @@ extension MACaQRefiner {
         var (quantCount, totalFlips, ratioAccum) = (0, 0, Float(0))
         for (gIdx, group) in blockGroups.enumerated() {
             try Task.checkCancellation()
-            let targets = collectQuantizableTargets(root, blocks: Set(group), mode: targetMode, blockSize: config.hadamardBlock)
+            let alignBlock = max(config.hadamardBlock, config.groupSize ?? targetMode.groupSize)
+            let targets = collectQuantizableTargets(root, blocks: Set(group), mode: targetMode, blockSize: alignBlock)
             guard !targets.linears.isEmpty || !targets.switches.isEmpty else { continue }
             let captured = try captureBlockHessians(
                 model: model, root: root,
@@ -335,14 +336,19 @@ extension MACaQRefiner {
         eval(preSaved)
         let frame = MACaQMath.transformFrame(
             weight: dense, hessian: rawH, preScale: preSaved, blockSize: config.hadamardBlock, ridge: config.ridge)
-        let (packed, res) = encodeLinearFrame(frame: frame, mode: mode, saveDType: saveDType, config: config)
+        let (packed, res) = try encodeLinearFrame(frame: frame, mode: mode, saveDType: saveDType, config: config)
+        let resolvedGroup: Int = if case .vectorCodebookV2 = mode { config.groupSize ?? mode.groupSize } else { mode.groupSize }
         var spec = MACaQLayerSpec(
-            bits: mode.bits, groupSize: mode.groupSize, mode: mode.quantizationMode,
+            bits: mode.bits, groupSize: resolvedGroup, mode: mode.quantizationMode,
             hadamardBlock: config.hadamardBlock)
         spec.scaleDType = "\(packed.scales.dtype)"
         spec.hasBias = bias != nil
         if packed.levels != nil { spec.levels = true }
-        if let cb = packed.codebook { spec.codebookSize = cb.dim(0) }
+        if case .vectorCodebookV2(let layout) = mode, let cb = packed.codebook {
+            VectorCodebookMetal.applyV2SpecMetadata(&spec, layout: layout, codebook: cb)
+        } else if let cb = packed.codebook {
+            spec.codebookSize = cb.dim(0)
+        }
         let layer = MACaQQuantizedLinear(packed: packed, bias: bias, preScale: preSaved, spec: spec)
         eval(layer)
         return (layer, spec, res)
@@ -375,7 +381,7 @@ extension MACaQRefiner {
         mode: MACaQTargetMode,
         saveDType: DType,
         config: MACaQConfig
-    ) -> (packed: MACaQPackedWeights, res: MACaQFlipResult) {
+    ) throws -> (packed: MACaQPackedWeights, res: MACaQFlipResult) {
         switch mode {
         case .mxfp4:
             return encodeMXFP4Frame(
@@ -396,6 +402,9 @@ extension MACaQRefiner {
         case .vectorCodebook(let codebookSize, let groupSize):
             return VectorCodebookMetal.quantizeWithPVPolish(
                 frame: frame, groupSize: groupSize, codebookSize: codebookSize, pvPolishSteps: config.pvPolishSteps)
+        case .vectorCodebookV2(let layout):
+            return try VectorCodebookMetal.quantizeV2WithHessianRefine(
+                frame: frame, groupSize: config.groupSize ?? mode.groupSize, layout: layout, pvPolishSteps: config.pvPolishSteps)
         }
     }
 }
@@ -425,11 +434,20 @@ private enum MACaQSwitchBuilder {
                 item: item, frames: frames, preList: preList, bias: bias,
                 vqSpec: (cbSize, groupSize, config.hadamardBlock), pvPolishSteps: config.pvPolishSteps)
         }
-        let encoded = quantizeExpertsSequentially(
+        if case .vectorCodebookV2(let layout) = mode {
+            let (frames, preList) = buildExpertFrames(
+                item: item, denseAll: denseAll, reservoir: reservoir, routerW: routerW, saveDType: saveDType, config: config)
+            return try VectorCodebookMetal.buildSwitchLayerV2(
+                item: item, frames: frames, preList: preList, bias: bias,
+                vqSpec: MACaQV2SwitchSpec(layout: layout, groupSize: config.groupSize ?? mode.groupSize, hadamardBlock: config.hadamardBlock),
+                pvPolishSteps: config.pvPolishSteps)
+        }
+        let encoded = try quantizeExpertsSequentially(
             item: item, denseAll: denseAll, reservoir: reservoir, routerW: routerW,
             mode: mode, config: config)
+        let resolvedGroup: Int = if case .vectorCodebookV2 = mode { config.groupSize ?? mode.groupSize } else { mode.groupSize }
         var spec = MACaQLayerSpec(
-            bits: mode.bits, groupSize: mode.groupSize, mode: mode.quantizationMode,
+            bits: mode.bits, groupSize: resolvedGroup, mode: mode.quantizationMode,
             hadamardBlock: config.hadamardBlock)
         spec.perExpertPreScale = true
         spec.scaleDType = encoded.sList.first.map { "\($0.dtype)" }
@@ -468,7 +486,7 @@ private enum MACaQSwitchBuilder {
         routerW: MLXArray?,
         mode: MACaQTargetMode,
         config: MACaQConfig
-    ) -> SwitchEncodeResult {
+    ) throws -> SwitchEncodeResult {
         let saveDType: DType = denseAll.dtype == .float16 ? .float16 : .bfloat16
         var out = SwitchEncodeResult()
         for e in 0 ..< item.numExperts {
@@ -479,7 +497,7 @@ private enum MACaQSwitchBuilder {
                 weight: wExp, meanSquareActivation: diagonal(hExp), alpha: config.alpha).asType(saveDType)
             let frame = MACaQMath.transformFrame(
                 weight: wExp, hessian: hExp, preScale: pre, blockSize: config.hadamardBlock, ridge: config.ridge)
-            let enc = quantizeExpertMatrix(
+            let enc = try quantizeExpertMatrix(
                 frame: frame, mode: mode, saveDType: saveDType, config: config)
             eval([pre, enc.w, enc.s] + [enc.b, enc.lv].compactMap { $0 })
             out.preList.append(pre)
@@ -524,7 +542,7 @@ private enum MACaQSwitchBuilder {
         mode: MACaQTargetMode,
         saveDType: DType,
         config: MACaQConfig
-    ) -> (w: MLXArray, s: MLXArray, b: MLXArray?, lv: MLXArray?, res: MACaQFlipResult) {
+    ) throws -> (w: MLXArray, s: MLXArray, b: MLXArray?, lv: MLXArray?, res: MACaQFlipResult) {
         switch mode {
         case .mxfp4:
             let enc = MACaQRefiner.encodeMXFP4Frame(
@@ -545,6 +563,10 @@ private enum MACaQSwitchBuilder {
         case .vectorCodebook(let codebookSize, let groupSize):
             let vq = VectorCodebookMetal.quantizeWithPVPolish(
                 frame: frame, groupSize: groupSize, codebookSize: codebookSize, pvPolishSteps: config.pvPolishSteps)
+            return (vq.packed.weight, vq.packed.scales, nil, nil, vq.res)
+        case .vectorCodebookV2(let layout):
+            let vq = try VectorCodebookMetal.quantizeV2WithHessianRefine(
+                frame: frame, groupSize: mode.groupSize, layout: layout, pvPolishSteps: config.pvPolishSteps)
             return (vq.packed.weight, vq.packed.scales, nil, nil, vq.res)
         }
     }

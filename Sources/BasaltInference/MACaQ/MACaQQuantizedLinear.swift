@@ -16,8 +16,12 @@ package struct MACaQLayerSpec: Codable, Sendable, Equatable {
     package var perExpertLevels: Bool?
     package var codebookSize: Int?
     package var perExpertCodebook: Bool?
+    package var vqLayout: MACaQVQLayout?
+    package var vectorDim: Int?
+    package var numCodebooks: Int?
+    package var vqSignBits: Int?
 
-    enum CodingKeys: String, CodingKey {
+    enum CodingKeys: String, CodingKey, CaseIterable {
         case bits
         case groupSize = "group_size"
         case mode
@@ -29,7 +33,13 @@ package struct MACaQLayerSpec: Codable, Sendable, Equatable {
         case perExpertLevels = "per_expert_levels"
         case codebookSize = "codebook_size"
         case perExpertCodebook = "per_expert_codebook"
+        case vqLayout = "vq_layout"
+        case vectorDim = "vector_dim"
+        case numCodebooks = "num_codebooks"
+        case vqSignBits = "vq_sign_bits"
     }
+
+    package var resolvedVQLayout: MACaQVQLayout { vqLayout ?? .singleU16 }
 
     package init(
         bits: Int,
@@ -70,6 +80,7 @@ package struct MACaQSwitchGeometry: Sendable, Equatable {
 
 package final class MACaQQuantizedLinear: QuantizedLinear {
     package let hadamardBlock: Int
+    package let vqLayout: MACaQVQLayout
     package var activationMode: MACaQActivationMode
     package var useSmallMKernel: Bool = false
     package var useQ3Kernel: Bool = false
@@ -80,6 +91,11 @@ package final class MACaQQuantizedLinear: QuantizedLinear {
     @ParameterInfo(key: "levels") package var levels: MLXArray?
     @ParameterInfo(key: "codebook") package var codebook: MLXArray?
     private var trainable = TrainableQuantizedKeys()
+
+    public override var shape: (Int, Int) {
+        if codebook != nil { return (weight.dim(0), scales.dim(-1) * groupSize) }
+        return super.shape
+    }
 
     func allowTraining(_ keys: [String]) {
         trainable.unfrozen(keys)
@@ -103,6 +119,7 @@ package final class MACaQQuantizedLinear: QuantizedLinear {
         activationMode: MACaQActivationMode = .environmentDefault
     ) {
         self.hadamardBlock = spec.hadamardBlock
+        self.vqLayout = spec.resolvedVQLayout
         self.activationMode = activationMode
         self._preScale.wrappedValue = preScale
         self._rowScale.wrappedValue = rowScale
@@ -130,14 +147,14 @@ package final class MACaQQuantizedLinear: QuantizedLinear {
         let groups = inputs / spec.groupSize
         let qMode = spec.quantizationMode
         let sType = spec.resolvedScaleDType
-        let weight = MLXArray.zeros([outputs, (inputs * spec.bits) / 32], dtype: .uint32)
+        let weight = MLXArray.zeros([outputs, spec.placeholderWeightWords(columns: inputs)], dtype: .uint32)
         let scales = MLXArray.zeros([outputs, groups], dtype: sType)
         let biases = (qMode == .affine && spec.codebookSize == nil) ? MLXArray.zeros([outputs, groups], dtype: sType) : nil
         let hasBias = spec.hasBias ?? (linear.bias != nil)
         let bias = hasBias ? (linear.bias ?? MLXArray.zeros([outputs], dtype: .bfloat16)) : nil
         let pre = MLXArray.ones([inputs], dtype: .bfloat16)
         let levels = spec.levels == true ? MLXArray.zeros([LearnedLevelsMetal.levelCount], dtype: .bfloat16) : nil
-        let codebook = spec.codebookSize.map { MLXArray.zeros([$0, VectorCodebookMetal.vectorDim], dtype: .bfloat16) }
+        let codebook = spec.placeholderCodebook()
         let packed = MACaQPackedWeights(weight: weight, scales: scales, biases: biases, levels: levels, codebook: codebook)
         self.init(packed: packed, bias: bias, preScale: pre, spec: spec)
     }
@@ -153,8 +170,7 @@ package final class MACaQQuantizedLinear: QuantizedLinear {
             return applyOutputPostProcess(raw, inputDType: x.dtype)
         }
         if let codebook {
-            let vqWeights = VectorCodebookWeights(codes: weight, scales: scales, codebook: codebook, groupSize: groupSize)
-            let raw = VectorCodebookMetal.matmul(rotated, weights: vqWeights, training: training || !useVectorCodebookKernel)
+            let raw = dispatchVectorCodebook(rotated, codebook: codebook)
             return applyOutputPostProcess(raw, inputDType: x.dtype)
         }
         if !training, let raw = customKernelMatmul(rotated) {
@@ -209,8 +225,7 @@ package final class MACaQQuantizedLinear: QuantizedLinear {
             let lvWeights = LearnedLevelsWeights(codes: weight, scales: scales, biases: biases, levels: levels, groupSize: groupSize)
             wRot = LearnedLevelsMetal.dequantized(lvWeights, dtype: .float32)
         } else if let codebook {
-            let vqWeights = VectorCodebookWeights(codes: weight, scales: scales, codebook: codebook, groupSize: groupSize)
-            wRot = VectorCodebookMetal.dequantized(vqWeights, dtype: .float32)
+            wRot = dequantizedVectorCodebook(codebook: codebook)
         } else {
             wRot = dequantized(weight, scales: scales, biases: biases, groupSize: groupSize, bits: bits, mode: mode).asType(.float32)
         }
@@ -227,6 +242,7 @@ package final class MACaQSwitchLinear: SwitchLinear, Quantized {
     public let bits: Int
     public let mode: QuantizationMode
     package let hadamardBlock: Int
+    package let vqLayout: MACaQVQLayout
     @ParameterInfo(key: "scales") package var scales: MLXArray
     @ParameterInfo(key: "biases") package var biases: MLXArray?
     @ParameterInfo(key: "pre_scale") package var preScale: MLXArray
@@ -248,6 +264,7 @@ package final class MACaQSwitchLinear: SwitchLinear, Quantized {
         self.bits = spec.bits
         self.mode = spec.quantizationMode
         self.hadamardBlock = spec.hadamardBlock
+        self.vqLayout = spec.resolvedVQLayout
         self._scales.wrappedValue = packed.scales
         self._biases.wrappedValue = packed.biases
         self._preScale.wrappedValue = preScale
@@ -268,31 +285,6 @@ package final class MACaQSwitchLinear: SwitchLinear, Quantized {
         let geo = MACaQSwitchGeometry(experts: shape[0], outputs: shape[1], inputs: shape[2])
         let (packed, bias, pre) = Self.placeholderBuffers(geo: geo, existingBias: flat["bias"], spec: spec)
         self.init(geometry: geo, packed: packed, bias: bias, preScale: pre, spec: spec)
-    }
-
-    private static func placeholderBuffers(
-        geo: MACaQSwitchGeometry, existingBias: MLXArray?, spec: MACaQLayerSpec
-    ) -> (packed: MACaQPackedWeights, bias: MLXArray?, preScale: MLXArray) {
-        let groups = geo.inputs / spec.groupSize
-        let sType = spec.resolvedScaleDType
-        let weight = MLXArray.zeros([geo.experts, geo.outputs, (geo.inputs * spec.bits) / 32], dtype: .uint32)
-        let scales = MLXArray.zeros([geo.experts, geo.outputs, groups], dtype: sType)
-        let biases = (spec.quantizationMode == .affine && spec.codebookSize == nil)
-            ? MLXArray.zeros([geo.experts, geo.outputs, groups], dtype: sType) : nil
-        let bias = (spec.hasBias ?? (existingBias != nil))
-            ? (existingBias ?? MLXArray.zeros([geo.experts, geo.outputs], dtype: .bfloat16)) : nil
-        let pre = MLXArray.ones((spec.perExpertPreScale == true) ? [geo.experts, geo.inputs] : [geo.inputs], dtype: .bfloat16)
-        let levels = placeholderLevels(experts: geo.experts, spec: spec)
-        let codebook = spec.codebookSize.map { cb in
-            MLXArray.zeros(spec.perExpertCodebook == true ? [geo.experts, cb, 4] : [cb, 4], dtype: .bfloat16)
-        }
-        return (MACaQPackedWeights(weight: weight, scales: scales, biases: biases, levels: levels, codebook: codebook), bias, pre)
-    }
-
-    private static func placeholderLevels(experts: Int, spec: MACaQLayerSpec) -> MLXArray? {
-        if spec.perExpertLevels == true { return MLXArray.zeros([experts, LearnedLevelsMetal.levelCount], dtype: .bfloat16) }
-        if spec.levels == true { return MLXArray.zeros([LearnedLevelsMetal.levelCount], dtype: .bfloat16) }
-        return nil
     }
 
     public override func callAsFunction(
@@ -345,8 +337,7 @@ package final class MACaQSwitchLinear: SwitchLinear, Quantized {
             return LearnedLevelsMetal.gatherMatmul(rotated, weights: lvWeights, rhsIndices: indices, training: training || !useLearnedLevelsKernel)
         }
         if let codebook {
-            let vqWeights = VectorCodebookWeights(codes: weight, scales: scales, codebook: codebook, groupSize: groupSize)
-            return VectorCodebookMetal.gatherMatmul(rotated, weights: vqWeights, rhsIndices: indices, training: training || !useVectorCodebookKernel)
+            return dispatchVectorCodebook(rotated, indices: indices, weight: weight, codebook: codebook)
         }
         if !training, useQ3Kernel, !sortedIndices, let custom = q3Gather(rotated, indices: indices, weight: weight) {
             return custom
@@ -380,12 +371,20 @@ package enum MACaQNativeLoader {
         package var version: Int = 1
         package var alpha: Float
         package var moeBPW: Double?
+        package var vqLayout: MACaQVQLayout?
+        package var vectorDim: Int?
+        package var numCodebooks: Int?
+        package var vqSignBits: Int?
         package var modules: [String: MACaQLayerSpec]
 
-        enum CodingKeys: String, CodingKey {
+        enum CodingKeys: String, CodingKey, CaseIterable {
             case version
             case alpha
             case moeBPW = "moe_bpw"
+            case vqLayout = "vq_layout"
+            case vectorDim = "vector_dim"
+            case numCodebooks = "num_codebooks"
+            case vqSignBits = "vq_sign_bits"
             case modules
         }
 
@@ -393,11 +392,13 @@ package enum MACaQNativeLoader {
             version: Int = 1,
             alpha: Float,
             moeBPW: Double? = nil,
+            vqLayout: MACaQVQLayout? = nil,
             modules: [String: MACaQLayerSpec]
         ) {
             self.version = version
             self.alpha = alpha
             self.moeBPW = moeBPW
+            self.vqLayout = vqLayout
             self.modules = modules
         }
     }
@@ -411,16 +412,13 @@ package enum MACaQNativeLoader {
     }
 
     package static func manifest(in directory: URL) throws(BasaltError) -> Manifest? {
-        let configURL = directory.appending(component: "config.json")
-        guard let data = try? Data(contentsOf: configURL),
-              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              json[configKey] != nil else {
-            return nil
-        }
-        guard let manifest = (try? JSONDecoder().decode(WrapperConfig.self, from: data))?.macaqQuantization,
+        guard let config = try NativeCheckpointConfiguration(in: directory),
+              config.fields[configKey] != nil else { return nil }
+        guard let manifest = (try? JSONDecoder().decode(WrapperConfig.self, from: config.data))?.macaqQuantization,
               manifest.version == 1 else {
-            throw .modelConfigurationInvalid(path: configURL.path, reason: "invalid macaq_quantization manifest or unsupported version")
+            throw .modelConfigurationInvalid(path: config.url.path, reason: "invalid macaq_quantization manifest or unsupported version")
         }
+        _ = try MACaQV1Codebook.measure(manifest.codebooks, in: directory)
         return manifest
     }
 
@@ -497,31 +495,6 @@ extension MACaQNativeLoader {
             return (qwenPLE.view, qwenPLE.setup)
         }
         return (nil, nil)
-    }
-
-    private static func validateSpec(_ spec: MACaQLayerSpec, path: String) throws(BasaltError) {
-        guard spec.hadamardBlock > 0, (spec.hadamardBlock & (spec.hadamardBlock - 1)) == 0,
-              [2, 3, 4, 8].contains(spec.bits), [32, 64, 128].contains(spec.groupSize) else {
-            throw .modelConfigurationInvalid(
-                path: path,
-                reason: "invalid MACaQ spec (block=\(spec.hadamardBlock), bits=\(spec.bits), group=\(spec.groupSize))")
-        }
-        let hasLevels = spec.levels == true || spec.perExpertLevels == true
-        if hasLevels {
-            guard spec.bits == 4, spec.quantizationMode == .affine else {
-                throw .modelConfigurationInvalid(
-                    path: path,
-                    reason: "invalid MACaQ learned-levels spec (bits=\(spec.bits), mode=\(spec.mode))")
-            }
-        }
-        if let cbSize = spec.codebookSize {
-            guard !hasLevels, spec.bits == 4, spec.quantizationMode == .affine,
-                  (1 ... VectorCodebookMetal.maxCodebookSize).contains(cbSize) else {
-                throw .modelConfigurationInvalid(
-                    path: path,
-                    reason: "invalid MACaQ vector codebook spec (codebook_size=\(cbSize), bits=\(spec.bits), mode=\(spec.mode))")
-            }
-        }
     }
 
     private static func candidatePaths(_ path: String) -> [String] {

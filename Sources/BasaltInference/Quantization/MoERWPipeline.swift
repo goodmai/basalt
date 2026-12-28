@@ -313,6 +313,7 @@ extension MoERWPipeline {
                 case .affine(let b, let g): return .affine(bits: b, groupSize: inF.isMultiple(of: g) ? g : 32)
                 case .learnedLevels(let g): return .learnedLevels(groupSize: inF.isMultiple(of: g) ? g : 32)
                 case .vectorCodebook(let cb, let g): return .vectorCodebook(codebookSize: cb, groupSize: inF.isMultiple(of: g) ? g : 32)
+                case .vectorCodebookV2(let layout): return .vectorCodebookV2(layout: layout)
                 }
             }, onStep: onStep)
         let elapsed = ContinuousClock.now - startClock
@@ -344,7 +345,7 @@ extension MoERWPipeline {
             for item in targets.linears {
                 guard let rawH = captured.linears[item.groupKey] else { continue }
                 let mode = modeForPath(item.path, item.inFeatures)
-                let built = buildLinearLayer(item, rawH: rawH, mode: mode, config: ctx.config)
+                let built = try buildLinearLayer(item, rawH: rawH, mode: mode, config: ctx.config)
                 try PVTuner.swapModule(item.path, with: built.layer, in: ctx.root)
                 manifest[item.path] = built.spec
                 quantCount += 1
@@ -355,7 +356,7 @@ extension MoERWPipeline {
                 guard let resBox = captured.switches[item.path] else { continue }
                 let mode = modeForPath(item.path, item.inFeatures)
                 let rW = MACaQRefiner.routerWeight(in: ctx.root, for: item.path)
-                if let built = buildSwitchLayer(item, reservoir: resBox, routerW: rW, mode: mode, estimator: ctx.estimator, config: ctx.config) {
+                if let built = try buildSwitchLayer(item, reservoir: resBox, routerW: rW, mode: mode, estimator: ctx.estimator, config: ctx.config) {
                     try PVTuner.swapModule(item.path, with: built.layer, in: ctx.root)
                     manifest[item.path] = built.spec
                     quantCount += 1
@@ -374,75 +375,52 @@ extension MoERWPipeline {
 
 extension MoERWPipeline {
     fileprivate static func buildLinearLayer(
-        _ item: MACaQRefiner.LinearEntry,
-        rawH: MLXArray,
-        mode: MACaQTargetMode,
-        config: MACaQConfig
-    ) -> (layer: MACaQQuantizedLinear, spec: MACaQLayerSpec, flips: Int, ratio: Float) {
+        _ item: MACaQRefiner.LinearEntry, rawH: MLXArray, mode: MACaQTargetMode, config: MACaQConfig
+    ) throws -> (layer: MACaQQuantizedLinear, spec: MACaQLayerSpec, flips: Int, ratio: Float) {
         let (dense, bias) = QTIPQuantizer.extractDenseWeight(item.module)
         let saveDType: DType = dense.dtype == .float16 ? .float16 : .bfloat16
         let blk = item.inFeatures.isMultiple(of: config.hadamardBlock) ? config.hadamardBlock : 32
-        let pre = MACaQMath.balancePreScale(
-            weight: dense, meanSquareActivation: diagonal(rawH), alpha: config.alpha
-        ).asType(saveDType)
+        let pre = MACaQMath.balancePreScale(weight: dense, meanSquareActivation: diagonal(rawH), alpha: config.alpha).asType(saveDType)
         eval(pre)
-        let frame = MACaQMath.transformFrame(
-            weight: dense, hessian: rawH, preScale: pre, blockSize: blk, ridge: max(0.02, config.ridge))
-        let enc = encodeFrameMatrix(frame: frame, mode: mode, saveDType: saveDType, config: config)
+        let frame = MACaQMath.transformFrame(weight: dense, hessian: rawH, preScale: pre, blockSize: blk, ridge: max(0.02, config.ridge))
+        let enc = try encodeFrameMatrix(frame: frame, mode: mode, saveDType: saveDType, config: config)
         var spec = MACaQLayerSpec(bits: mode.bits, groupSize: mode.groupSize, mode: mode.quantizationMode, hadamardBlock: blk)
-        spec.scaleDType = "\(enc.packed.scales.dtype)"
-        spec.hasBias = bias != nil
+        spec.scaleDType = "\(enc.packed.scales.dtype)"; spec.hasBias = bias != nil
         if enc.packed.levels != nil { spec.levels = true }
-        if let cb = enc.packed.codebook { spec.codebookSize = cb.dim(0) }
+        if case .vectorCodebookV2(let layout) = mode, let cb = enc.packed.codebook {
+            VectorCodebookMetal.applyV2SpecMetadata(&spec, layout: layout, codebook: cb)
+        } else if let cb = enc.packed.codebook { spec.codebookSize = cb.dim(0) }
         let layer = MACaQQuantizedLinear(packed: enc.packed, bias: bias, preScale: pre, spec: spec)
         eval(layer)
-        let ratio = enc.res.lossBefore > 0 ? (enc.res.lossAfter / enc.res.lossBefore) : 1.0
-        return (layer, spec, enc.res.flips, ratio)
+        return (layer, spec, enc.res.flips, enc.res.lossBefore > 0 ? (enc.res.lossAfter / enc.res.lossBefore) : 1.0)
     }
 
     fileprivate static func buildSwitchLayer(
-        _ item: MACaQRefiner.SwitchEntry,
-        reservoir: MoERWSwitchReservoir,
-        routerW: MLXArray?,
-        mode: MACaQTargetMode,
-        estimator: MoERouterWeightedHessian,
-        config: MACaQConfig
-    ) -> (layer: MACaQSwitchLinear, spec: MACaQLayerSpec, flips: Int, ratio: Float)? {
+        _ item: MACaQRefiner.SwitchEntry, reservoir: MoERWSwitchReservoir, routerW: MLXArray?,
+        mode: MACaQTargetMode, estimator: MoERouterWeightedHessian, config: MACaQConfig
+    ) throws -> (layer: MACaQSwitchLinear, spec: MACaQLayerSpec, flips: Int, ratio: Float)? {
         let p = Dictionary(uniqueKeysWithValues: item.module.parameters().flattened())
         guard p["weight"] != nil else { return nil }
-        let denseAll = extractSwitchDense(item.module)
-        let saveDType: DType = .bfloat16
+        let (denseAll, saveDType) = (extractSwitchDense(item.module), DType.bfloat16)
         let blk = item.inFeatures.isMultiple(of: config.hadamardBlock) ? config.hadamardBlock : 32
-        if case .vectorCodebook(let cbSize, let groupSize) = mode {
-            let vqSpec = SwitchVQSpec(
-                denseAll: denseAll, reservoir: reservoir, routerW: routerW,
-                cbSize: cbSize, groupSize: groupSize, blk: blk, bias: p["bias"])
-            return buildVectorCodebookSwitch(item: item, spec: vqSpec, estimator: estimator, config: config)
-        }
+        if let vq = try buildVQSwitch(item: item, denseAll: denseAll, bias: p["bias"], mode: mode, context: (reservoir, routerW, estimator, config, blk)) { return vq }
         var (preList, wList, sList, bList, lList) = ([MLXArray](), [MLXArray](), [MLXArray](), [MLXArray](), [MLXArray]())
         var (flipsSum, beforeSum, afterSum) = (0, Float(0), Float(0))
         for e in 0 ..< item.numExperts {
-            let hExp = reservoir.expertHessian(expert: e, estimator: estimator, routerWeight: routerW)?.hessian
-                ?? eye(item.inFeatures, dtype: .float32)
+            let hExp = reservoir.expertHessian(expert: e, estimator: estimator, routerWeight: routerW)?.hessian ?? eye(item.inFeatures, dtype: .float32)
             let wExp = denseAll[e]
             let pre = MACaQMath.balancePreScale(weight: wExp, meanSquareActivation: diagonal(hExp), alpha: config.alpha).asType(saveDType)
             let frame = MACaQMath.transformFrame(weight: wExp, hessian: hExp, preScale: pre, blockSize: blk, ridge: config.ridge)
-            let enc = encodeFrameMatrix(frame: frame, mode: mode, saveDType: saveDType, config: config)
+            let enc = try encodeFrameMatrix(frame: frame, mode: mode, saveDType: saveDType, config: config)
             eval([pre, enc.packed.weight, enc.packed.scales] + [enc.packed.biases, enc.packed.levels].compactMap { $0 })
-            preList.append(pre)
-            wList.append(enc.packed.weight)
-            sList.append(enc.packed.scales)
+            preList.append(pre); wList.append(enc.packed.weight); sList.append(enc.packed.scales)
             if let b = enc.packed.biases { bList.append(b) }
             if let l = enc.packed.levels { lList.append(l) }
-            flipsSum += enc.res.flips
-            beforeSum += enc.res.lossBefore
-            afterSum += enc.res.lossAfter
+            flipsSum += enc.res.flips; beforeSum += enc.res.lossBefore; afterSum += enc.res.lossAfter
             if (e + 1).isMultiple(of: 16) { Memory.clearCache() }
         }
         var spec = MACaQLayerSpec(bits: mode.bits, groupSize: mode.groupSize, mode: mode.quantizationMode, hadamardBlock: blk)
-        spec.perExpertPreScale = true
-        spec.scaleDType = sList.first.map { "\($0.dtype)" }
-        spec.hasBias = p["bias"] != nil
+        spec.perExpertPreScale = true; spec.scaleDType = sList.first.map { "\($0.dtype)" }; spec.hasBias = p["bias"] != nil
         if !lList.isEmpty { spec.perExpertLevels = true }
         let packed = MACaQPackedWeights(
             weight: stacked(wList, axis: 0), scales: stacked(sList, axis: 0),
@@ -454,12 +432,31 @@ extension MoERWPipeline {
         return (layer, spec, flipsSum, beforeSum > 0 ? (afterSum / beforeSum) : 1.0)
     }
 
+    private typealias SwitchVQContext = (reservoir: MoERWSwitchReservoir, routerW: MLXArray?, estimator: MoERouterWeightedHessian, config: MACaQConfig, blk: Int)
+
+    private static func buildVQSwitch(
+        item: MACaQRefiner.SwitchEntry, denseAll: MLXArray, bias: MLXArray?, mode: MACaQTargetMode, context: SwitchVQContext
+    ) throws -> (layer: MACaQSwitchLinear, spec: MACaQLayerSpec, flips: Int, ratio: Float)? {
+        switch mode {
+        case .vectorCodebook(let cbSize, let groupSize):
+            return buildVectorCodebookSwitch(
+                item: item, spec: SwitchVQSpec(denseAll: denseAll, reservoir: context.reservoir, routerW: context.routerW, cbSize: cbSize, groupSize: groupSize, blk: context.blk, bias: bias),
+                estimator: context.estimator, config: context.config)
+        case .vectorCodebookV2(let layout):
+            return try VectorCodebookMetal.buildSwitchLayerV2(
+                item: item, denseAll: denseAll, bias: bias, vqSpec: MACaQV2SwitchSpec(layout: layout, groupSize: mode.groupSize, hadamardBlock: context.blk), config: context.config) {
+                    context.reservoir.expertHessian(expert: $0, estimator: context.estimator, routerWeight: context.routerW)?.hessian
+                }
+        case .mxfp4, .affine, .learnedLevels: return nil
+        }
+    }
+
     private static func encodeFrameMatrix(
         frame: (weight: MLXArray, hessian: MLXArray),
         mode: MACaQTargetMode,
         saveDType: DType,
         config: MACaQConfig
-    ) -> (packed: MACaQPackedWeights, res: MACaQFlipResult) {
+    ) throws -> (packed: MACaQPackedWeights, res: MACaQFlipResult) {
         switch mode {
         case .mxfp4:
             let scr = MACaQMath.screenMXFP4Exponents(weight: frame.weight, hessianDiag: diagonal(frame.hessian))
@@ -483,6 +480,9 @@ extension MoERWPipeline {
         case .vectorCodebook(let cbSize, let groupSize):
             return VectorCodebookMetal.quantizeWithPVPolish(
                 frame: frame, groupSize: groupSize, codebookSize: cbSize, pvPolishSteps: config.pvPolishSteps)
+        case .vectorCodebookV2(let layout):
+            return try VectorCodebookMetal.quantizeV2WithHessianRefine(
+                frame: frame, groupSize: mode.groupSize, layout: layout, pvPolishSteps: config.pvPolishSteps)
         }
     }
 }

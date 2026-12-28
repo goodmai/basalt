@@ -177,7 +177,7 @@ struct ModelsConvertController: Sendable {
         guard recipe.supports(target: req.target) else {
             return .failure(RejectionError(response: badRequest("Recipe '\(recipe.rawValue)' is not supported for target '\(req.target.specString)'.")))
         }
-        if let msg = validateHiFloat4Request(req) ?? validateQATRequest(req) ?? validateQuantAlignedFields(req) ?? validateSurgeryRequest(req) ?? validateLAMQRequest(req) {
+        if let msg = validateHiFloat4Request(req) ?? validateQATRequest(req) ?? validateQuantAlignedFields(req) ?? validateSurgeryRequest(req) ?? validateLAMQRequest(req) ?? validateMACaQV2Request(req) {
             return .failure(RejectionError(response: badRequest(msg)))
         }
         guard let sourceId = ModelsController.restModel(from: req.source).repoId else {
@@ -410,6 +410,15 @@ extension ModelsConvertController {
                 containerFormat: try parseContainerFormat(params.get("container_format")).get()))
         } catch {
             return .failure(error)
+        }
+    }
+
+    private static func validateMACaQV2Request(_ req: ModelConversionRequest) -> String? {
+        do {
+            try req.validateMACaQV2()
+            return nil
+        } catch {
+            return error.localizedDescription
         }
     }
 
