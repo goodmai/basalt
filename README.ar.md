@@ -12,7 +12,7 @@
 
 📖 **الدراسة البحثية 2:** [التطور الزمني لأساليب الضبط الدقيق للشبكات العصبية، 2018–2027](docs/monograph/finetune.ar.md) بقلم Aleksei Boklag، بـ 12 لغة ([الكل](docs/monograph/README.md)) · قائمة التحقق [#1075](https://github.com/goodmai/basalt/issues/1075)
 
-📖 **الدراسة البحثية 3:** [قابلية التفسير عبر تفاعلات الميزات والنماذج الجمعية، 2006–2027](docs/monograph/additive.ar.md) بقلم Aleksei Boklag، بـ 12 لغة ([الكل](docs/monograph/README.md)) · قائمة التحقق [#1275](https://github.com/goodmai/basalt/issues/1275)
+📖 **الدراسة البحثية 3:** [قابلية التفسير عبر تفاعلات الميزات والنماذج الجمعية، 2006–2027](docs/monograph/additive.ar.md) بقلم Aleksei Boklag، بـ 12 لغة ([الكل](docs/monograph/README.md)) · قائمة التحقق [#1175](https://github.com/goodmai/basalt/issues/1175)
 
 📖 **الدراسة البحثية 4:** [معمارية MoE المعيارية، ودمج الخبراء، والتطعيم والتحكم في دورة الحياة (2024–2027)](docs/monograph/moe-experts.ar.md) بقلم Aleksei Boklag، بـ 12 لغة ([الكل](docs/monograph/README.md)) · الملحمة [#1328](https://github.com/goodmai/basalt/issues/1328)
 

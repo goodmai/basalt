@@ -12,7 +12,7 @@
 
 📖 **Монография 2:** [Хронологическая эволюция методов дообучения нейронных сетей, 2018–2027](docs/monograph/finetune.ru.md), автор Алексей Боклаг, на 12 языках ([все](docs/monograph/README.md)) · чек-лист [#1075](https://github.com/goodmai/basalt/issues/1075)
 
-📖 **Монография 3:** [Интерпретируемость через взаимодействия признаков и аддитивные модели, 2006–2027](docs/monograph/additive.ru.md), автор Алексей Боклаг, на 12 языках ([все](docs/monograph/README.md)) · чек-лист [#1275](https://github.com/goodmai/basalt/issues/1275)
+📖 **Монография 3:** [Интерпретируемость через взаимодействия признаков и аддитивные модели, 2006–2027](docs/monograph/additive.ru.md), автор Алексей Боклаг, на 12 языках ([все](docs/monograph/README.md)) · чек-лист [#1175](https://github.com/goodmai/basalt/issues/1175)
 
 📖 **Монография 4:** [Модульная архитектура MoE, слияние, приживление и управление жизненным циклом экспертов (2024–2027)](docs/monograph/moe-experts.ru.md), автор Алексей Боклаг, на 12 языках ([все](docs/monograph/README.md)) · эпик [#1328](https://github.com/goodmai/basalt/issues/1328)
 
@@ -21,6 +21,10 @@
 📖 **Монография 6:** [Фронтирный дайджест декабря 2026 года — субкубический prefill, разреженное внимание, запечатанный KV и безопасная маршрутизация MoE](docs/monograph/frontier-dec2026.ru.md), автор Алексей Боклаг, на 12 языках ([все](docs/monograph/README.md)) · чек-лист [#1329](https://github.com/goodmai/basalt/issues/1329)
 
 📖 **Монография 7:** [Трёхмерная визуализация и проекции пространств весов и архитектур MoE (2000–2027)](docs/monograph/weight-viz-3d.ru.md), автор Алексей Боклаг, на русском и английском ([все](docs/monograph/README.md)) · чек-лист [#1429](https://github.com/goodmai/basalt/issues/1429)
+
+📖 **Монография 8:** [Глобальный фронтирный обзор ИИ — 19 кластеров на 11 языках (дек. 2026–2027)](docs/monograph/frontier-dec2026-2027.ru.md), автор Алексей Боклаг, RU-оригинал ([все](docs/monograph/README.md)) · чек-лист [#1714](https://github.com/goodmai/basalt/issues/1714)
+
+📖 **Монография 9:** [ИИ в 3D/4D-мирах, игровых движках и пространственно-временной генерации (2025–2027)](docs/monograph/worlds-3d-4d.ru.md), автор Алексей Боклаг, RU-оригинал ([все](docs/monograph/README.md)) · чек-лист [#1813](https://github.com/goodmai/basalt/issues/1813) · таксономия [#1312](https://github.com/goodmai/basalt/issues/1312)
 
 [![Сайт](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
 [![Релиз v0.24.0](https://img.shields.io/badge/release-v0.24.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.24.0)

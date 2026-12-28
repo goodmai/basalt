@@ -12,7 +12,7 @@
 
 📖 **专题论文 2：** [神经网络微调方法的时间线演进，2018–2027](docs/monograph/finetune.zh.md)，作者 Aleksei Boklag，提供 12 种语言版本（[全部版本](docs/monograph/README.md)） · 清单 [#1075](https://github.com/goodmai/basalt/issues/1075)
 
-📖 **专题论文 3：** [通过特征交互与加性模型实现可解释性，2006–2027](docs/monograph/additive.zh.md)，作者 Aleksei Boklag，提供 12 种语言版本（[全部版本](docs/monograph/README.md)） · 清单 [#1275](https://github.com/goodmai/basalt/issues/1275)
+📖 **专题论文 3：** [通过特征交互与加性模型实现可解释性，2006–2027](docs/monograph/additive.zh.md)，作者 Aleksei Boklag，提供 12 种语言版本（[全部版本](docs/monograph/README.md)） · 清单 [#1175](https://github.com/goodmai/basalt/issues/1175)
 
 📖 **专题论文 4：** [模块化 MoE 架构、专家合并、嫁接与生命周期控制（2024–2027）](docs/monograph/moe-experts.zh.md)，作者 Aleksei Boklag，提供 12 种语言版本（[全部版本](docs/monograph/README.md)） · 史诗议题 [#1328](https://github.com/goodmai/basalt/issues/1328)
 

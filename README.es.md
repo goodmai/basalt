@@ -12,7 +12,7 @@
 
 📖 **Monografía 2:** [Evolución cronológica de los métodos de ajuste fino de redes neuronales, 2018–2027](docs/monograph/finetune.es.md) por Aleksei Boklag, en 12 idiomas ([todos](docs/monograph/README.md)) · lista de verificación [#1075](https://github.com/goodmai/basalt/issues/1075)
 
-📖 **Monografía 3:** [Interpretabilidad mediante interacciones de características y modelos aditivos, 2006–2027](docs/monograph/additive.es.md) por Aleksei Boklag, en 12 idiomas ([todos](docs/monograph/README.md)) · lista de verificación [#1275](https://github.com/goodmai/basalt/issues/1275)
+📖 **Monografía 3:** [Interpretabilidad mediante interacciones de características y modelos aditivos, 2006–2027](docs/monograph/additive.es.md) por Aleksei Boklag, en 12 idiomas ([todos](docs/monograph/README.md)) · lista de verificación [#1175](https://github.com/goodmai/basalt/issues/1175)
 
 📖 **Monografía 4:** [Arquitectura MoE modular, fusión de expertos, injerto y control del ciclo de vida (2024–2027)](docs/monograph/moe-experts.es.md) por Aleksei Boklag, en 12 idiomas ([todos](docs/monograph/README.md)) · épica [#1328](https://github.com/goodmai/basalt/issues/1328)
 

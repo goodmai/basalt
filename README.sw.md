@@ -12,7 +12,7 @@
 
 📖 **Monografia 2:** [Mageuzi ya kihistoria ya mbinu za urekebishaji (fine-tuning) wa mitandao ya neva, 2018–2027](docs/monograph/finetune.sw.md) na Aleksei Boklag, katika lugha 12 ([zote](docs/monograph/README.md)) · orodha hakiki [#1075](https://github.com/goodmai/basalt/issues/1075)
 
-📖 **Monografia 3:** [Ufasiri kupitia mwingiliano wa sifa na modeli nyongeza, 2006–2027](docs/monograph/additive.sw.md) na Aleksei Boklag, katika lugha 12 ([zote](docs/monograph/README.md)) · orodha hakiki [#1275](https://github.com/goodmai/basalt/issues/1275)
+📖 **Monografia 3:** [Ufasiri kupitia mwingiliano wa sifa na modeli nyongeza, 2006–2027](docs/monograph/additive.sw.md) na Aleksei Boklag, katika lugha 12 ([zote](docs/monograph/README.md)) · orodha hakiki [#1175](https://github.com/goodmai/basalt/issues/1175)
 
 📖 **Monografia 4:** [Usanifu wa kawaida wa MoE, uunganishaji wa wataalamu, upandikizaji na udhibiti wa mzunguko wa maisha (2024–2027)](docs/monograph/moe-experts.sw.md) na Aleksei Boklag, katika lugha 12 ([zote](docs/monograph/README.md)) · mradi mkuu [#1328](https://github.com/goodmai/basalt/issues/1328)
 
