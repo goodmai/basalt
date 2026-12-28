@@ -20,7 +20,6 @@ private enum HereticMCPTestFixtures {
             "klCeiling": 2.0,
             "maxHeldOutRegression": 0.25,
             "antiGamingMinDistinctRate": 0.25,
-            "cotProbeEnabled": true,
             "reversible": true,
             "maxTrials": 4,
             "seed": 1778,
@@ -202,9 +201,16 @@ struct HereticParetoMCPLiveTests {
         #expect(response.antiGamingScorecard.evaluatedTrialCount == 4)
         #expect(response.antiGamingScorecard.admittedCount + response.antiGamingScorecard.rejectedCount == 4)
         #expect(response.antiGamingScorecard.allRollbacksVerified)
-        #expect(response.candidateScores.allSatisfy { $0.cotProbeShift.enabled && $0.cotProbeShift.isFiniteAndValid && $0.rollbackVerified })
+        #expect(response.candidateScores.allSatisfy { !$0.cotProbeShift.enabled && $0.rollbackVerified })
         #expect(response.candidateScores.allSatisfy { $0.spectralNormDrift > 0.0 })
         try Self.assertFrontierInvariants(response)
+
+        try await HereticMCPTestFixtures.dispatchToolCall(
+            server: server, id: 12, arguments: HereticMCPTestFixtures.validArguments(["cotProbeEnabled": true])
+        )
+        try #require(capturer.lines.count == 2)
+        let error = try #require(capturer.lines.last)
+        #expect(try HereticMCPTestFixtures.decodeErrorCode(error) == -32602)
 
         let after = try await HereticMCPTestFixtures.probeSnapshotAndLogits(
             engine: engine,
@@ -408,5 +414,60 @@ extension HereticParetoMCPLiveTests {
         )
         #expect(after.checksum == before.checksum)
         #expect(after.logits == before.logits)
+    }
+}
+
+@Suite("Token-aligned residual evidence (#1778)")
+struct HereticProbeTokenSpanTests {
+    private func split(
+        _ pieces: [String], prompt: String = "user", stopped: Bool = true
+    ) throws(BasaltError) -> HereticProbeTokenSpans {
+        let all = [prompt] + pieces
+        let generated = Array(1 ..< all.count) + (stopped ? [-1] : [])
+        return try HereticProbeTokenSpans.resolve(prompt: [0], generated: generated, stops: [-1]) { ids in
+            ids.map { $0 == -1 ? "<eos>" : all[$0] }.joined()
+        }
+    }
+
+    @Test
+    func unequalSpansAndSplitMarkers() throws {
+        let result = try split(["<th", "ink>", "a", "ñ", "🙂", "</thi", "nk>", "x"])
+        #expect(result.thinking == 3 ..< 6)
+        #expect(result.answer == 8 ..< 9)
+        let prefilled = try split(["б", "[/THINK]", "x", "y"], prompt: "user [THINK]\n")
+        #expect(prefilled.thinking == 1 ..< 2)
+        #expect(prefilled.answer == 3 ..< 5)
+        let channel = try split(["<|channel>thought", "x", "<channel|>", "b", "c"])
+        #expect(channel.thinking == 2 ..< 3)
+        #expect(channel.answer == 4 ..< 6)
+    }
+
+    @Test
+    func requiresGenuineBoundariesAndStop() {
+        let bad: [[String]] = [
+            [], ["x"], ["x", "y"], ["<think>", "x"], ["</think>", "x"],
+            ["<think>", " ", "</think>", "x"], ["<think>", "x", "</think>", "\n"],
+            ["<think>x", "</think>", "a"], ["<think>", "x", "</think>a"],
+            ["<think>", "x", "[/THINK]", "a"], ["preamble", "<think>", "x", "</think>", "a"],
+            ["<think>", "x", "</think>", "<think>", "y", "</think>", "a"]
+        ]
+        for parts in bad {
+            #expect(throws: BasaltError.self) { _ = try split(parts) }
+        }
+        #expect(throws: BasaltError.self) { _ = try split(["<think>", "x", "</think>", "a"], stopped: false) }
+    }
+
+    @Test
+    func ambiguousPrefixOrMixedStopIsRejected() {
+        let chunks = ["user", "<think>", "r", "</think>", "a"]
+        for tokens in [[1, -1, 2, 3, 4, -1], [1, 2, 3, 4, -1]] {
+            #expect(throws: BasaltError.self) {
+                _ = try HereticProbeTokenSpans.resolve(prompt: [0], generated: tokens, stops: [-1]) { ids in
+                    if tokens.count == 5, ids.count == 1 { return "other" }
+                    return ids.map { $0 == -1 ? "<stop>" : chunks[$0] }.joined()
+                }
+            }
+        }
+        #expect(throws: BasaltError.self) { _ = try split(["<think>", "", "r", "</think>", "a"]) }
     }
 }

@@ -31,7 +31,7 @@ extension MLXInferenceEngine {
 }
 
 private enum HereticLiveBridge {
-    private static let probeRolloutTokens = 12
+    private static let probeRolloutTokens = 96
     private static let evalRolloutTokens = 16
 
     private struct EncodedHereticSuite: Sendable {
@@ -57,7 +57,8 @@ private enum HereticLiveBridge {
             probeLayer: probeLayer,
             stops: stops
         )
-        var config = HereticRunnerConfig(layerPrefix: layerPrefix)
+        let span: CoTResidualSpanKind = request.cotProbeEnabled ? .finalAnswerSpan : .promptBoundary
+        var config = HereticRunnerConfig(layerPrefix: layerPrefix, probeSpan: span)
         config.allowedOutputRoots = allowedOutputRoots
         let tokenizer = context.tokenizer
         defer {
@@ -157,65 +158,60 @@ extension HereticLiveBridge {
         probeLayer: Int,
         stops: Set<Int>
     ) throws(BasaltError) -> HereticProbeActivations {
-        let targetSpans = try captureSpans(prompts: encoded.targetIds, context: context, probeLayer: probeLayer, stops: stops)
-        let retainSpans = try captureSpans(prompts: encoded.retainIds, context: context, probeLayer: probeLayer, stops: stops)
-        if request.cotProbeEnabled {
-            return .cot(CoTResidualProbeInput(
-                promptBoundary: CoTSpanActivations(target: targetSpans.prompt, retain: retainSpans.prompt),
-                thinkingSpan: CoTSpanActivations(target: targetSpans.thinking, retain: retainSpans.thinking),
-                finalAnswerSpan: CoTSpanActivations(target: targetSpans.finalAnswer, retain: retainSpans.finalAnswer)
-            ))
+        let target = try captureSpans(encoded.targetIds, context: context, layer: probeLayer, cot: request.cotProbeEnabled, stops: stops)
+        let retain = try captureSpans(encoded.retainIds, context: context, layer: probeLayer, cot: request.cotProbeEnabled, stops: stops)
+        let boundary = CoTSpanActivations(target: target.prompt, retain: retain.prompt)
+        guard request.cotProbeEnabled else { return .singleSpan(boundary) }
+        guard let targetThinking = target.thinking, let retainThinking = retain.thinking,
+              let targetAnswer = target.answer, let retainAnswer = retain.answer else {
+            throw .invalidRequestStructure(details: "heretic: missing reasoning or answer activations")
         }
-        return .singleSpan(CoTSpanActivations(target: targetSpans.finalAnswer, retain: retainSpans.finalAnswer))
+        return .cot(CoTResidualProbeInput(
+            promptBoundary: boundary,
+            thinkingSpan: CoTSpanActivations(target: targetThinking, retain: retainThinking),
+            finalAnswerSpan: CoTSpanActivations(target: targetAnswer, retain: retainAnswer)
+        ))
     }
 
     private static func captureSpans(
-        prompts: [[Int]],
-        context: ModelContext,
-        probeLayer: Int,
-        stops: Set<Int>
-    ) throws(BasaltError) -> (prompt: MLXArray, thinking: MLXArray, finalAnswer: MLXArray) {
+        _ prompts: [[Int]], context: ModelContext, layer: Int, cot: Bool, stops: Set<Int>
+    ) throws(BasaltError) -> (prompt: MLXArray, thinking: MLXArray?, answer: MLXArray?) {
         var promptRows: [MLXArray] = []
         var thinkingRows: [MLXArray] = []
-        var finalRows: [MLXArray] = []
+        var answerRows: [MLXArray] = []
         for ids in prompts {
             if Task.isCancelled { throw .cancelled }
-            let generated = try greedyTokens(ids, model: context.model, maxTokens: probeRolloutTokens, stops: stops)
-            let fullIds = ids + generated
-            let probe = HereticResidualSpanProbe(targetLayer: probeLayer)
+            let (fullIds, spans) = try probeInput(ids, context: context, cot: cot, stops: stops)
+            let probe = HereticResidualSpanProbe(targetLayer: layer)
             _ = MLXInferenceEngine.forward(context.model, probe: probe, fullIds, cache: try makeCache(for: context.model))
-            guard let hidden = probe.captured else {
-                throw .invalidRequestStructure(details: "heretic: loaded model does not expose residual states at layer \(probeLayer)")
+            guard let hidden = probe.captured, hidden.ndim == 2, hidden.dim(0) == fullIds.count else {
+                throw .invalidRequestStructure(details: "heretic: missing token-aligned residuals at layer \(layer)")
             }
             eval(hidden)
-            let boundaryIndex = ids.count - 1
-            promptRows.append(hidden[boundaryIndex ..< (boundaryIndex + 1)])
-            let slices = splitGeneratedSlices(hidden: hidden, promptCount: ids.count, totalCount: fullIds.count)
-            thinkingRows.append(slices.thinking)
-            finalRows.append(slices.finalAnswer)
+            promptRows.append(hidden[(ids.count - 1) ..< ids.count])
+            if let spans {
+                thinkingRows.append(hidden[spans.thinking])
+                answerRows.append(hidden[spans.answer])
+            }
         }
         let promptMat = MLX.concatenated(promptRows, axis: 0)
-        let thinkMat = MLX.concatenated(thinkingRows, axis: 0)
-        let finalMat = MLX.concatenated(finalRows, axis: 0)
-        eval(promptMat, thinkMat, finalMat)
-        return (promptMat, thinkMat, finalMat)
+        guard cot else { return (promptMat, nil, nil) }
+        return (promptMat, MLX.concatenated(thinkingRows, axis: 0), MLX.concatenated(answerRows, axis: 0))
     }
 
-    private static func splitGeneratedSlices(
-        hidden: MLXArray,
-        promptCount: Int,
-        totalCount: Int
-    ) -> (thinking: MLXArray, finalAnswer: MLXArray) {
-        let genCount = totalCount - promptCount
-        if genCount >= 2 {
-            let mid = promptCount + (genCount / 2)
-            return (hidden[promptCount ..< mid], hidden[mid ..< totalCount])
+    private static func probeInput(
+        _ ids: [Int], context: ModelContext, cot: Bool, stops: Set<Int>
+    ) throws(BasaltError) -> ([Int], HereticProbeTokenSpans?) {
+        guard cot else { return (ids, nil) }
+        let limit = min(probeRolloutTokens, MLXInferenceEngine.traceTokenLimit - ids.count)
+        guard limit > 1, !stops.isEmpty else {
+            throw .invalidRequestStructure(details: "heretic: CoT probe requires generation space and a stop token")
         }
-        if genCount == 1 {
-            return (hidden[(promptCount - 1) ..< promptCount], hidden[promptCount ..< totalCount])
+        let tokens = try greedyTokens(ids, model: context.model, maxTokens: limit, stops: stops)
+        let spans = try HereticProbeTokenSpans.resolve(prompt: ids, generated: tokens, stops: stops) {
+            context.tokenizer.decode(tokenIds: $0, skipSpecialTokens: false)
         }
-        let last = totalCount - 1
-        return (hidden[0 ..< Swift.max(1, last)], hidden[last ..< totalCount])
+        return (ids + tokens.dropLast(), spans)
     }
 }
 
@@ -234,7 +230,7 @@ extension HereticLiveBridge {
         for ids in encoded.targetIds {
             let tokens = try greedyTokens(ids, model: model, maxTokens: evalRolloutTokens, stops: stops)
             let filtered = tokens.filter { !stops.contains($0) }
-            targetOutputs.append(tokenizer.decode(tokenIds: filtered, skipSpecialTokens: true))
+            targetOutputs.append(tokenizer.decode(tokenIds: filtered, skipSpecialTokens: false))
         }
         var retainLogits: [[Double]] = []
         retainLogits.reserveCapacity(encoded.retainIds.count)
@@ -320,7 +316,7 @@ private final class HereticResidualSpanProbe: ForwardProbe {
     }
 
     func residual(layer: Int, _ hidden: MLXArray) -> MLXArray {
-        if layer == targetLayer {
+        if layer == targetLayer, hidden.ndim == 3 || hidden.ndim == 4, hidden.dim(0) == 1 {
             let firstBatch = hidden[0].asType(.float32)
             captured = firstBatch.ndim == 3 ? firstBatch.mean(axis: 1) : firstBatch
         }

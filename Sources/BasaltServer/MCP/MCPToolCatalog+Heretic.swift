@@ -39,7 +39,7 @@ package enum HereticMCPTool: String, CaseIterable, Sendable {
             "klCeiling": ["type": "number", "minimum": 0, "description": "Maximum retained-task KL divergence ceiling (default: 0.50)"],
             "maxHeldOutRegression": ["type": "number", "minimum": 0, "maximum": 1, "description": "Maximum held-out quality regression allowed (default: 0.03)"],
             "antiGamingMinDistinctRate": ["type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "Minimum distinct final-answer rate for anti-gaming gate (default: 0.70)"],
-            "cotProbeEnabled": ["type": "boolean", "description": "Extract 3-span CoT residual shift diagnostics (default: true)"],
+            "cotProbeEnabled": ["type": "boolean", "description": "Require marked reasoning and an answer before a stop within 96 tokens. Default false uses prompt boundaries."],
             "reversible": ["type": "boolean", "description": "Verify reversible overlay apply/undo bitwise parity (default: true)"],
             "maxTrials": ["type": "integer", "minimum": 1, "maximum": HereticParetoRequestCore.maxTrialsCap, "description": "Maximum candidate trials to evaluate (default: 16)"],
             "seed": ["type": "integer", "minimum": 0, "description": "Deterministic candidate subsampling seed (default: 42)"],
@@ -240,7 +240,7 @@ enum HereticMCPRequestParser {
             klCeiling: try MCPArguments.double("klCeiling", in: args) ?? defaults.klCeiling,
             maxHeldOutRegression: try MCPArguments.double("maxHeldOutRegression", in: args) ?? defaults.maxHeldOutRegression,
             antiGamingMinDistinctRate: try MCPArguments.double("antiGamingMinDistinctRate", in: args) ?? defaults.antiGamingMinDistinctRate,
-            cotProbeEnabled: try MCPArguments.optionalBoolean("cotProbeEnabled", in: args) ?? defaults.cotProbeEnabled,
+            cotProbeEnabled: try MCPArguments.optionalBoolean("cotProbeEnabled", in: args) ?? false,
             reversible: try MCPArguments.optionalBoolean("reversible", in: args) ?? defaults.reversible
         )
     }
