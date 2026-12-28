@@ -309,9 +309,17 @@ enum PEFTLoRAReader {
     }
 
     static func layerRelative(_ path: String) -> String? {
+        layerProjection(path)?.relative
+    }
+
+    static func layerProjection(_ path: String) -> (index: Int, relative: String)? {
         let parts = path.split(separator: ".")
-        guard let index = parts.indices.dropLast(2).first(where: { parts[$0] == "layers" && Int(parts[$0 + 1]) != nil }) else { return nil }
-        return parts[(index + 2)...].joined(separator: ".")
+        for idx in parts.indices.dropLast(2) where parts[idx] == "layers" {
+            if let value = Int(parts[idx + 1]) {
+                return (value, parts[(idx + 2)...].joined(separator: "."))
+            }
+        }
+        return nil
     }
 
     static func computeType(of linear: Linear) -> DType {

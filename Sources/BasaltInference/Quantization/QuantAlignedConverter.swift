@@ -7,7 +7,7 @@ extension WeightConverter {
     private struct QuantAlignedStreamState {
         var adapterTensors: [String: MLXArray] = [:]
         var adapterKeys: Set<String> = []
-        var maxLayerIndex = -1
+        var numLayers = 0
         var adaptedCount = 0
     }
 
@@ -25,6 +25,7 @@ extension WeightConverter {
         config: [String: Any],
         to output: URL
     ) throws -> Summary {
+        try loftqConfig.validate(prefix: "convert")
         let adapterDir = adapterInitOutput ?? output.appending(component: "initial_adapter")
         if FileManager.default.fileExists(atPath: adapterDir.path) {
             throw Failure.refused("\(adapterDir.path) exists; adapter init directory must be new")
@@ -112,7 +113,7 @@ extension WeightConverter {
             return [key: cast(weight)]
         }
         let outDtype = preferredAlignedDType(tensor: tensor, packed: packed, fallback: weight.dtype)
-        guard weight.ndim == 2, isWeight, let rel = PEFTLoRAReader.layerRelative(base) else {
+        guard weight.ndim == 2, isWeight, let layer = try Self.alignedLayer(of: base) else {
             return try encodeFallbackAligned(
                 weight: weight, special: special, target: target, packed: packed, base: base, outDtype: outDtype
             )
@@ -122,8 +123,8 @@ extension WeightConverter {
             seedIndex: state.adaptedCount, directGlobalScale: packed?.directGlobalScale == true
         )
         for (suffix, arr) in encoded.adapter { state.adapterTensors["\(base).\(suffix)"] = arr }
-        state.adapterKeys.insert(rel)
-        if let idx = Self.layerIndex(of: base) { state.maxLayerIndex = max(state.maxLayerIndex, idx) }
+        state.adapterKeys.insert(layer.relative)
+        state.numLayers = max(state.numLayers, layer.count)
         state.adaptedCount += 1
         return encoded.outputs
     }
@@ -222,7 +223,7 @@ extension WeightConverter {
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
-        let numLayers = max(1, state.maxLayerIndex + 1)
+        let numLayers = state.numLayers
         let keys = state.adapterKeys.sorted()
         let configData: Data
         if recipe == .irQLoRA {
@@ -269,12 +270,12 @@ extension WeightConverter {
         try JSONSerialization.data(withJSONObject: merged, options: [.prettyPrinted, .sortedKeys]).write(to: configURL)
     }
 
-    private static func layerIndex(of path: String) -> Int? {
-        let parts = path.split(separator: ".")
-        for idx in parts.indices.dropLast(2) where parts[idx] == "layers" {
-            if let value = Int(parts[idx + 1]) { return value }
+    static func alignedLayer(of path: String) throws(Failure) -> (count: Int, relative: String)? {
+        guard let layer = PEFTLoRAReader.layerProjection(path) else { return nil }
+        guard layer.index >= 0, layer.index < Int.max else {
+            throw .malformed("Invalid adapter layer index in '\(path)'")
         }
-        return nil
+        return (layer.index + 1, layer.relative)
     }
 }
 
@@ -327,11 +328,8 @@ extension UniversalModelConverter {
                 details: "convert: d4s4 target requires safetensors output format")
         }
         try validateTFQAndHiFloat4Targets(request: request)
-        if recipe == .loftq || recipe == .qpissa {
-            try LoftQConfig(
-                iterations: recipe == .qpissa ? 1 : (request.loftqIterations ?? 5),
-                rank: request.loftqRank ?? 16
-            ).validate(prefix: "convert")
+        if recipe.isQuantAligned {
+            try request.initialAdapterConfig(for: recipe).validate(prefix: "convert")
         }
         if let out = request.adapterInitOutput?.trimmingCharacters(in: .whitespacesAndNewlines),
            !out.isEmpty,
@@ -355,5 +353,11 @@ extension UniversalModelConverter {
                 )
             }
         }
+    }
+}
+
+extension ModelConversionRequest {
+    func initialAdapterConfig(for recipe: QuantizationRecipe) -> LoftQConfig {
+        LoftQConfig(iterations: recipe == .loftq ? (loftqIterations ?? 5) : 1, rank: loftqRank ?? 16)
     }
 }
