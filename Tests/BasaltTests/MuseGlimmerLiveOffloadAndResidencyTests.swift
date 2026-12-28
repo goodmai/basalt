@@ -219,7 +219,7 @@ extension ResidencyRefreshLoadPolicyTests {
         await engine.attachResidencyKeepAlive(using: keepAlive)
         #expect(await keepAlive.telemetry().isRunning)
 
-        let observedPausedDuringLoad = try await engine.withResidencyLoadGuard(
+        let observedPausedDuringLoad = await engine.withResidencyLoadGuard(
             directory: tempDir,
             estimatedDrafterBytes: 0,
             wiredLimitBytes: Self.wired24GB
@@ -265,7 +265,7 @@ extension ResidencyRefreshLoadPolicyTests {
         await engine.attach(try TinyModel.container(.qwen3Small))
         await engine.attachResidencyKeepAlive(using: keepAlive)
 
-        let pausedInside = try await engine.withResidencyLoadGuard(
+        let pausedInside = await engine.withResidencyLoadGuard(
             directory: tempDir,
             estimatedDrafterBytes: 17_500_000_000,
             wiredLimitBytes: Self.wired24GB

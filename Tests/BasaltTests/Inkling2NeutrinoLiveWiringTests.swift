@@ -266,9 +266,10 @@ extension Inkling2NeutrinoLiveWiringTests {
 extension Inkling2NeutrinoLiveWiringTests {
     @Test(
         "#228 parity: Inkling2NeutrinoFV51Linear dispatches NF4/NF5 Metal GEMV on M=1 decode and M=4 prefill matching dense dequantized matmul",
-        arguments: [4, 5], [1, 4], [DType.float32, .bfloat16]
+        arguments: [4, 5], [(1, DType.float32), (1, .bfloat16), (4, .float32), (4, .bfloat16)]
     )
-    func fv51LinearNormalFloatMetalParity(bits: Int, seqLen: Int, dtype: DType) throws {
+    func fv51LinearNormalFloatMetalParity(bits: Int, config: (seqLen: Int, dtype: DType)) throws {
+        let (seqLen, dtype) = config
         let (outDim, inDim) = (48, 64)
         let built = try Self.makeNFTensors(outFeatures: outDim, inFeatures: inDim, bits: bits, groupSize: 16, seed: 3, dtype: dtype)
         let rank = 16
@@ -307,9 +308,10 @@ extension Inkling2NeutrinoLiveWiringTests {
 
     @Test(
         "#228 parity: Inkling2NeutrinoFV51Linear dispatches Trellis Metal VQ GEMV on M=1 decode and M=4 prefill matching dense dequantized matmul",
-        arguments: [4, 6], [1, 4], [DType.float32, .bfloat16]
+        arguments: [4, 6], [(1, DType.float32), (1, .bfloat16), (4, .float32), (4, .bfloat16)]
     )
-    func fv51LinearTrellisMetalParity(stepBits: Int, seqLen: Int, dtype: DType) throws {
+    func fv51LinearTrellisMetalParity(stepBits: Int, config: (seqLen: Int, dtype: DType)) throws {
+        let (seqLen, dtype) = config
         let (outDim, inDim) = (32, 64)
         let built = try Self.makeTrellisTensors(outFeatures: outDim, inFeatures: inDim, stepBits: stepBits, seed: 7, dtype: dtype)
         let bias = MLXArray((0 ..< outDim).map { Float(($0 % 7) - 3) * 0.005 }, [outDim]).asType(dtype)
