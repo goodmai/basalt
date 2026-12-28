@@ -1,5 +1,6 @@
 import Foundation
 import MLX
+import MLXLMCommon
 import BasaltCore
 
 extension ByteCount {
@@ -12,6 +13,23 @@ extension ByteCount {
 extension LaunchOptions {
     func canReserveRepeatedPrefix(observed: ByteCount, available: ByteCount, availableSnapshots: ByteCount) -> Bool {
         keepsCache && loopRequest == nil && observed > 0 && observed <= min(available, availableSnapshots) / 2
+    }
+}
+
+enum HybridRecurrentCacheEligibility {
+    static func isEligibleRecurrentLayer(_ layer: any KVCache) -> Bool {
+        layer is ArraysCache
+            || layer is Qwen4GDNCache
+            || layer is NemotronMambaCache
+            || layer is GigaChat4LinearCache
+            || layer is AliceAIKDACache
+            || layer is RWKV7LayerCache
+            || layer is XLSTMLayerCache
+            || layer is FastWeightLayerCache
+    }
+
+    static func containsEligibleRecurrentLayer(_ layers: [any KVCache]) -> Bool {
+        layers.contains(where: isEligibleRecurrentLayer)
     }
 }
 

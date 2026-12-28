@@ -521,3 +521,48 @@ extension ExpertPrefetchPlannerCoreTests {
         #expect(planner.planNextLayerPrefetch(request).entries.map(\.key) == [other])
     }
 }
+
+extension ContiguousExpertPrefetcherTests {
+    @Test("Changing an expert range discards staged and in-flight reads from the old offset")
+    func registeringNewLocation() async throws {
+        let (dir, file, pages) = try Self.makeTempPackFile(pages: 2)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let page = ExpertPrefetchByteRange.pageAlignment
+        let key = ExpertKey(layer: 1, expert: 1)
+        let first = try #require(ExpertPrefetchByteRange.aligned(key: key, offset: 0, length: page))
+        let second = try #require(ExpertPrefetchByteRange.aligned(key: key, offset: page, length: page))
+        let gate = PrefetchBarrierGate()
+        let prefetcher = try ContiguousExpertPrefetcher(
+            fileURL: file, config: Self.makeConfig(), ranges: [key: first],
+            options: ContiguousExpertPrefetcherOptions(ioMode: .pread),
+            beforeReadHook: { _, _ in await gate.enterAndWaitForRelease() }
+        )
+        defer {
+            await gate.release()
+            await prefetcher.shutdown()
+        }
+        let request = ExpertPrefetchRequest(fromLayer: 0, activeExperts: [0])
+        await prefetcher.observeTransition(fromLayer: 0, sourceExperts: [0], nextLayerExperts: [1])
+        let plan = await prefetcher.scheduleNextLayerPrefetch(request)
+        try #require(plan.entries.map(\.key) == [key])
+        await gate.waitUntilArrived()
+        await prefetcher.registerRange(second)
+        await gate.release()
+        await prefetcher.drainInFlight()
+        #expect(await prefetcher.takePrefetchedBytes(for: key) == nil)
+
+        _ = await prefetcher.scheduleNextLayerPrefetch(request)
+        await prefetcher.drainInFlight()
+        await prefetcher.registerRanges([second])
+        #expect(await prefetcher.takePrefetchedBytes(for: key) == pages[1])
+        _ = await prefetcher.observeLayerRouting(layer: 1, routedExperts: [1])
+        _ = await prefetcher.scheduleNextLayerPrefetch(request)
+        await prefetcher.drainInFlight()
+        try #require(await prefetcher.stagedKeys == [key])
+        await prefetcher.registerRanges([first])
+        #expect(await prefetcher.takePrefetchedBytes(for: key) == nil)
+        _ = await prefetcher.scheduleNextLayerPrefetch(request)
+        await prefetcher.drainInFlight()
+        #expect(await prefetcher.takePrefetchedBytes(for: key) == pages[0])
+    }
+}

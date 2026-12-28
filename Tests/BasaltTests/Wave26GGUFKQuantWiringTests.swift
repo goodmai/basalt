@@ -5,7 +5,7 @@ import Foundation
 import MLX
 import Testing
 
-private enum Wave26GGUFKQuantFixtures {
+enum Wave26GGUFKQuantFixtures {
     static func makeDenseWeights(rows: Int, cols: Int, seed: Float) -> MLXArray {
         let values: [Float] = (0 ..< (rows * cols)).map { idx in
             let x = Float(idx) * 0.037 + seed

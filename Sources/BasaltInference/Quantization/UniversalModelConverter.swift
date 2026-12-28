@@ -509,10 +509,7 @@ extension UniversalModelConverter {
         }
         var conv = WeightConverter(precision: prec, adapter: adapterURL, recipe: recipe, moeFuseMean: request.moeFuseMean)
         conv.adapterMergeMode = request.adapterMergeMode
-        conv.loftqConfig = LoftQConfig(
-            iterations: recipe == .qpissa ? 1 : (request.loftqIterations ?? 5),
-            rank: request.loftqRank ?? 16
-        )
+        conv.loftqConfig = request.initialAdapterConfig(for: recipe)
         conv.adapterInitOutput = request.adapterInitOutput
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }

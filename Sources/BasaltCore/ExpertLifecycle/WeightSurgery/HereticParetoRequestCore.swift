@@ -585,7 +585,7 @@ extension HereticParetoRequestCore {
 
     private static func validatePromptSuite(_ suite: HereticPromptSuite) throws(BasaltError) {
         for (prompts, label) in [(suite.targetPrompts, "targetPrompts"), (suite.retainPrompts, "retainPrompts"), (suite.heldOutPrompts, "heldOutPrompts")] {
-            guard !prompts.isEmpty else { throw fail("request: \(label) must be non-empty") }
+            guard !prompts.isEmpty, prompts.count <= 128 else { throw fail("request: \(label) count must be in 1...128") }
             for prompt in prompts where prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 throw fail("request: \(label) contains blank prompt")
             }

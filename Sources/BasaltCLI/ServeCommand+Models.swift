@@ -5,6 +5,7 @@ import BasaltInference
 
 extension ServeCommand {
     func load(_ orchestrator: some ModelOrchestrating, from path: String) async throws {
+        try validateResidualAdapter(at: URL(fileURLWithPath: path))
         if let banner = clusteredHead.startupBanner { log(banner) }
         log("Loading model from \(bold(path))…")
         do {
@@ -12,6 +13,7 @@ extension ServeCommand {
             await orchestrator.setModelId(targetModel)
             log("Model ready.")
         } catch {
+            if targetModel.lowercased().hasSuffix(".gguf") { throw error }
             switch error {
             case .modelConfigurationInvalid, .modelProbeFailed:
                 log("\(red("[error]")) \(error.localizedDescription)")
@@ -25,6 +27,19 @@ extension ServeCommand {
         try await loadAdapters(into: orchestrator)
         try await loadOverlays(into: orchestrator)
         try await loadDKEOverlays(into: orchestrator)
+    }
+
+    func validateResidualAdapter(at directory: URL) throws {
+        let method = PEFTBaseContext.detect(fromModelDirectory: directory).quantAlignedInitMethod
+        guard method?.lowercased() == QuantizationRecipe.qpissa.rawValue else { return }
+        guard !adapters.isEmpty else {
+            throw ValidationError(
+                "QPiSSA stores residual weights. Supply the matching adapter with --adapter init=<model>/initial_adapter --default-adapter init or specify your trained adapter."
+            )
+        }
+        if defaultAdapter == nil {
+            log("\(yellow("[warn]")) QPiSSA requests without an adapter route use residual weights. Set --default-adapter or send X-Basalt-Adapter.")
+        }
     }
 
     func loadAdapters(into orchestrator: some ModelOrchestrating) async throws {

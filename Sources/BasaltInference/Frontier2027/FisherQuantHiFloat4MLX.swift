@@ -87,20 +87,17 @@ package enum FisherQuantHiFloat4MLX {
         return (out, HiFloat4TensorMeta(layout: layout, originalDType: HiFloat4TensorMeta.dtypeTag(weight.dtype), is3D: is3D))
     }
 
-    package static func decodeWeight(
-        codes: MLXArray,
-        s0: MLXArray,
-        s1: MLXArray,
-        s2: MLXArray,
-        meta: HiFloat4TensorMeta,
-        outputDType: DType? = nil
-    ) throws(FisherQuantError) -> MLXArray {
+    static func validateStorage(
+        codes: MLXArray, s0: MLXArray, s1: MLXArray, s2: MLXArray, meta: HiFloat4TensorMeta
+    ) throws(FisherQuantError) {
         guard codes.dtype == .uint8, s0.dtype == .float32, s1.dtype == .uint8, s2.dtype == .uint16 else {
             throw .corruptedPayload(reason: "unexpected tensor dtype")
         }
         let layout = meta.layout
         let is3D = meta.is3D ?? (layout.experts > 1)
-        guard layout.group1Size > 0, layout.group2Size > 0,
+        let padded = try FisherQuantHiFloat4Core.paddedColumnCount(columns: layout.originalColumns, group1Size: layout.group1Size)
+        guard layout.paddedColumns == padded, padded.isMultiple(of: 2), layout.group2Size > 0,
+              layout.experts > 0, layout.originalRows > 0, is3D || layout.experts == 1,
               layout.paddedColumns.isMultiple(of: layout.group1Size),
               layout.group1Size.isMultiple(of: layout.group2Size) else {
             throw .corruptedPayload(reason: "invalid HiFloat4 layout")
@@ -111,6 +108,19 @@ package enum FisherQuantHiFloat4MLX {
         guard codes.shape == codeShape, s0.shape == [layout.experts], s1.shape == g1Shape, s2.shape == g2Shape else {
             throw .corruptedPayload(reason: "unexpected HiFloat4 tensor shape")
         }
+    }
+
+    package static func decodeWeight(
+        codes: MLXArray,
+        s0: MLXArray,
+        s1: MLXArray,
+        s2: MLXArray,
+        meta: HiFloat4TensorMeta,
+        outputDType: DType? = nil
+    ) throws(FisherQuantError) -> MLXArray {
+        try validateStorage(codes: codes, s0: s0, s1: s1, s2: s2, meta: meta)
+        let layout = meta.layout
+        let is3D = meta.is3D ?? (layout.experts > 1)
         eval(codes, s0, s1, s2)
         let payload = HiFloat4Tensor(
             layout: layout,

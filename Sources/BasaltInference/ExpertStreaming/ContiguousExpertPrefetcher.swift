@@ -146,6 +146,30 @@ private enum ContiguousReadOutcome: Sendable {
     case failed(bytesAlreadyRead: ByteCount)
 }
 
+public struct ContiguousPrefetchIOMetrics: Sendable, Equatable {
+    public var routingDecisionsRecorded = 0
+    public var coalescedSpanRequests = 0
+    public var uncoalescedExpertRequests = 0
+    public var coalescedBytesIssued: UInt64 = 0
+    public var lastPlannedSpans: [ExpertContiguousSpan] = []
+    public var ioRequestsSaved: Int { max(0, uncoalescedExpertRequests - coalescedSpanRequests) }
+    public init() {}
+}
+
+public struct ContiguousPrefetchStepResult: Sendable, Equatable {
+    public let epoch: UInt64
+    public let resolution: ExpertPrefetchResolution
+    public let plan: ExpertPrefetchPlan
+    public let spans: [ExpertContiguousSpan]
+}
+
+private struct ReadTaskContext: Sendable {
+    let taskID: UInt64
+    let epoch: UInt64
+    let generation: UInt64
+    let trackInPlanner: Bool
+}
+
 public actor ContiguousExpertPrefetcher {
     public typealias PrefetchReadHook = @Sendable (UInt64, ExpertContiguousSpan) async -> Void
 
@@ -154,9 +178,13 @@ public actor ContiguousExpertPrefetcher {
     private var registeredRanges: [ExpertKey: ExpertPrefetchByteRange]
     private var handleSlot = ContiguousPackSlot()
     private let beforeReadHook: PrefetchReadHook?
-    private var activeInFlightEpoch: UInt64?
+    private var activeInFlightTaskID: UInt64?
+    private var nextTaskID: UInt64 = 0
+    private var lookaheadGeneration: UInt64 = 0
     private var inFlightTasks: [UInt64: Task<Void, Never>] = [:]
     private var stagedBytes: [ExpertKey: [UInt8]] = [:]
+    private var lastRoutedLayer: (layer: Int, experts: [Int])?
+    private var metrics = ContiguousPrefetchIOMetrics()
     private var isShutDown = false
 
     public init(
@@ -177,18 +205,23 @@ public actor ContiguousExpertPrefetcher {
 
     public var epoch: UInt64 { planner.epoch }
     public var stats: ExpertPrefetchStats { planner.stats }
+    public var config: ExpertPrefetchConfig { planner.config }
+    public var ioMetrics: ContiguousPrefetchIOMetrics { metrics }
     public var fileSize: UInt64 { handleSlot.fileSize }
     public var isClosed: Bool { isShutDown || !handleSlot.isOpen }
     public var stagedKeys: [ExpertKey] { stagedBytes.keys.sorted() }
 
     public func registerRange(_ range: ExpertPrefetchByteRange) {
-        guard !isShutDown else { return }
-        registeredRanges[range.key] = range
+        registerRanges([range])
     }
 
     public func registerRanges(_ ranges: [ExpertPrefetchByteRange]) {
         guard !isShutDown else { return }
-        for range in ranges { registeredRanges[range.key] = range }
+        var remapped = false
+        for range in ranges {
+            if let previous = registeredRanges.updateValue(range, forKey: range.key), previous != range { remapped = true }
+        }
+        if remapped { invalidateEpoch() }
     }
 
     public func observeTransition(fromLayer: Int, sourceExperts: [Int], nextLayerExperts: [Int]) {
@@ -205,45 +238,40 @@ public actor ContiguousExpertPrefetcher {
     }
 
     public func scheduleNextLayerPrefetch(_ request: ExpertPrefetchRequest) -> ExpertPrefetchPlan {
-        guard !isShutDown, handleSlot.isOpen else {
-            return ExpertPrefetchPlan.empty(epoch: planner.epoch, fromLayer: request.fromLayer)
-        }
-        cancelActiveInFlight()
-        pruneStagedBytes(atOrBelowLayer: request.fromLayer)
-        let plan = planner.planNextLayerPrefetch(request) { registeredRanges[$0] }
-        guard !plan.entries.isEmpty else { return plan }
-        let spans = Self.validatedSpans(
-            from: plan.entries,
-            fileSize: handleSlot.fileSize,
-            maxSpanBytes: options.maxCoalescedSpanBytes,
-            maxReadBytes: options.maxSingleReadBytes
-        )
-        guard !spans.isEmpty else {
-            planner.recordPrefetchCancelled(epoch: plan.epoch)
-            return plan
-        }
-        if options.ioMode == .madviseWillNeed || options.ioMode == .madviseAndPread {
-            issueMadviseHints(for: spans)
-        }
-        if options.ioMode == .madviseWillNeed {
-            let items = spans.flatMap(\.entries).map { ExpertPrefetchCompletionItem(key: $0.key, bytesRead: .zero) }
-            _ = planner.recordPrefetchCompletion(epoch: plan.epoch, completed: items)
-            return plan
-        }
-        launchContiguousReadTask(epoch: plan.epoch, spans: spans)
-        return plan
+        schedulePlanWithSpans(request).plan
     }
 
-    public func observeLayerRouting(
+    public func recordRoutingAndScheduleLookahead(
         layer: Int,
-        routedExperts: [Int],
-        residentHotExperts: Set<ExpertKey> = []
-    ) -> ExpertPrefetchResolution {
-        let resolution = planner.observeLayerRouting(
-            layer: layer,
-            routedExperts: routedExperts,
-            residentHotExperts: residentHotExperts
-        )
+        selectedExperts: [Int],
+        residentHotExperts: Set<ExpertKey> = [],
+        predictedByLayer: [Int: [Int]] = [:],
+        lookaheadDepth: Int = 1
+    ) -> ContiguousPrefetchStepResult {
+        guard !isShutDown, handleSlot.isOpen, layer >= 0, layer < planner.config.layerCount else {
+            return ContiguousPrefetchStepResult(
+                epoch: planner.epoch, resolution: ExpertPrefetchResolution(layer: layer, hits: [], misses: [], wasted: []),
+                plan: ExpertPrefetchPlan.empty(epoch: planner.epoch, fromLayer: layer), spans: []
+            )
+        }
+        let validSelected = validUniqueExperts(selectedExperts)
+        metrics.routingDecisionsRecorded += 1
+        if let prev = lastRoutedLayer, prev.layer + 1 == layer, !prev.experts.isEmpty, !validSelected.isEmpty {
+            planner.observeTransition(fromLayer: prev.layer, sourceExperts: prev.experts, nextLayerExperts: validSelected)
+        }
+        let resolution = observeLayerRouting(layer: layer, routedExperts: validSelected, residentHotExperts: residentHotExperts)
+        lastRoutedLayer = validSelected.isEmpty ? nil : (layer: layer, experts: validSelected)
+        let scheduled = predictedByLayer.isEmpty
+            ? schedulePlanWithSpans(ExpertPrefetchRequest(fromLayer: layer, activeExperts: validSelected, residentHotExperts: residentHotExperts))
+            : scheduleExplicitLookahead(
+                fromLayer: layer, activeExperts: validSelected, residentHotExperts: residentHotExperts,
+                predictedByLayer: predictedByLayer, depth: max(1, min(4, lookaheadDepth))
+            )
+        return ContiguousPrefetchStepResult(epoch: scheduled.plan.epoch, resolution: resolution, plan: scheduled.plan, spans: scheduled.spans)
+    }
+
+    public func observeLayerRouting(layer: Int, routedExperts: [Int], residentHotExperts: Set<ExpertKey> = []) -> ExpertPrefetchResolution {
+        let resolution = planner.observeLayerRouting(layer: layer, routedExperts: routedExperts, residentHotExperts: residentHotExperts)
         if planner.activePlanEpoch == nil { cancelActiveInFlight() }
         for wastedKey in resolution.wasted { stagedBytes.removeValue(forKey: wastedKey) }
         return resolution
@@ -254,6 +282,8 @@ public actor ContiguousExpertPrefetcher {
     }
 
     public func invalidateEpoch(countCompletedAsWasted: Bool = true) {
+        lookaheadGeneration &+= 1
+        lastRoutedLayer = nil
         cancelActiveInFlight()
         planner.invalidateEpoch(countCompletedAsWasted: countCompletedAsWasted)
         stagedBytes.removeAll(keepingCapacity: true)
@@ -269,7 +299,9 @@ public actor ContiguousExpertPrefetcher {
     public func shutdown() async {
         await withTaskCancellationShield {
             isShutDown = true
-            activeInFlightEpoch = nil
+            lookaheadGeneration &+= 1
+            lastRoutedLayer = nil
+            activeInFlightTaskID = nil
             while !inFlightTasks.isEmpty {
                 let pending = Array(inFlightTasks.values)
                 for task in pending { task.cancel() }
@@ -283,58 +315,160 @@ public actor ContiguousExpertPrefetcher {
 }
 
 extension ContiguousExpertPrefetcher {
+    private func schedulePlanWithSpans(_ request: ExpertPrefetchRequest) -> (plan: ExpertPrefetchPlan, spans: [ExpertContiguousSpan]) {
+        guard !isShutDown, handleSlot.isOpen else {
+            return (ExpertPrefetchPlan.empty(epoch: planner.epoch, fromLayer: request.fromLayer), [])
+        }
+        lookaheadGeneration &+= 1
+        cancelActiveInFlight()
+        pruneStagedBytes(atOrBelowLayer: request.fromLayer)
+        let plan = planner.planNextLayerPrefetch(request) { registeredRanges[$0] }
+        let spans = dispatchEntries(plan.entries, epoch: plan.epoch, trackInPlanner: true)
+        return (plan, spans)
+    }
+
+    private func scheduleExplicitLookahead(
+        fromLayer: Int,
+        activeExperts: [Int],
+        residentHotExperts: Set<ExpertKey>,
+        predictedByLayer: [Int: [Int]],
+        depth: Int
+    ) -> (plan: ExpertPrefetchPlan, spans: [ExpertContiguousSpan]) {
+        lookaheadGeneration &+= 1
+        cancelActiveInFlight()
+        pruneStagedBytes(atOrBelowLayer: fromLayer)
+        let (entries, summary) = buildExplicitEntries(
+            fromLayer: fromLayer, activeExperts: activeExperts,
+            residentHotExperts: residentHotExperts, predictedByLayer: predictedByLayer, depth: depth
+        )
+        let targetLayer = min(max(0, planner.config.layerCount - 1), fromLayer + 1)
+        let plan = ExpertPrefetchPlan(epoch: planner.epoch, fromLayer: fromLayer, targetLayer: targetLayer, entries: entries, summary: summary)
+        let spans = dispatchEntries(entries, epoch: plan.epoch, trackInPlanner: false)
+        return (plan, spans)
+    }
+
+    private func dispatchEntries(_ entries: [ExpertPrefetchPlanEntry], epoch planEpoch: UInt64, trackInPlanner: Bool) -> [ExpertContiguousSpan] {
+        guard !entries.isEmpty else { return [] }
+        let spans = Self.validatedSpans(
+            from: entries, fileSize: handleSlot.fileSize,
+            maxSpanBytes: options.maxCoalescedSpanBytes, maxReadBytes: options.maxSingleReadBytes
+        )
+        guard !spans.isEmpty else {
+            if trackInPlanner { planner.recordPrefetchCancelled(epoch: planEpoch) }
+            return []
+        }
+        recordCoalescedSpans(spans)
+        if options.ioMode == .madviseWillNeed || options.ioMode == .madviseAndPread {
+            issueMadviseHints(for: spans)
+        }
+        if options.ioMode == .madviseWillNeed {
+            if trackInPlanner {
+                let items = spans.flatMap(\.entries).map { ExpertPrefetchCompletionItem(key: $0.key, bytesRead: .zero) }
+                _ = planner.recordPrefetchCompletion(epoch: planEpoch, completed: items)
+            }
+            return spans
+        }
+        launchContiguousReadTask(epoch: planEpoch, generation: lookaheadGeneration, trackInPlanner: trackInPlanner, spans: spans)
+        return spans
+    }
+
+    private func buildExplicitEntries(
+        fromLayer: Int,
+        activeExperts: [Int],
+        residentHotExperts: Set<ExpertKey>,
+        predictedByLayer: [Int: [Int]],
+        depth: Int
+    ) -> ([ExpertPrefetchPlanEntry], ExpertPrefetchPlan.BudgetSummary) {
+        let budget = planner.config.budget
+        let protectedCount = budget.protectCurrentLayerSlots ? activeExperts.count : 0
+        let slotLimit = min(budget.maxSlots, max(0, budget.cacheSlotCapacity - protectedCount))
+        var (entries, totalBytes, hotSkips, capSkips) = ([ExpertPrefetchPlanEntry](), Int64(0), 0, 0)
+        for offset in 1 ... depth {
+            let targetLayer = fromLayer + offset
+            guard targetLayer < planner.config.layerCount, let predicted = predictedByLayer[targetLayer] else { continue }
+            for expert in validUniqueExperts(predicted) {
+                let key = ExpertKey(layer: targetLayer, expert: expert)
+                if residentHotExperts.contains(key) || stagedBytes[key] != nil { hotSkips += 1; continue }
+                let range = registeredRanges[key]
+                let est = range.map { Int64(min($0.alignedLength, UInt64(Int64.max))) } ?? planner.config.defaultExpertBytes.rawValue
+                let (nextBytes, ov) = totalBytes.addingReportingOverflow(est)
+                guard entries.count < slotLimit, !ov, nextBytes <= budget.maxBytes.rawValue else { capSkips += 1; continue }
+                totalBytes = nextBytes
+                entries.append(ExpertPrefetchPlanEntry(key: key, score: 1, byteRange: range, estimatedBytes: ByteCount(est)))
+            }
+        }
+        let summary = ExpertPrefetchPlan.BudgetSummary(
+            totalBytes: ByteCount(totalBytes), deduplicatedHotCount: hotSkips,
+            budgetCappedCount: capSkips, protectedSlotCount: protectedCount
+        )
+        return (entries, summary)
+    }
+
+    private func validUniqueExperts(_ experts: [Int]) -> [Int] {
+        var (seen, unique) = (Set<Int>(), [Int]())
+        unique.reserveCapacity(experts.count)
+        let limit = planner.config.expertsPerLayer
+        for expert in experts where expert >= 0 && (limit == 0 || expert < limit) {
+            if seen.insert(expert).inserted { unique.append(expert) }
+        }
+        return unique
+    }
+
+    private func recordCoalescedSpans(_ spans: [ExpertContiguousSpan]) {
+        metrics.coalescedSpanRequests += spans.count
+        metrics.uncoalescedExpertRequests += spans.reduce(0) { $0 + $1.entries.count }
+        metrics.coalescedBytesIssued &+= spans.reduce(UInt64(0)) { $0 &+ $1.alignedLength }
+        metrics.lastPlannedSpans = spans
+    }
+}
+
+extension ContiguousExpertPrefetcher {
     private func cancelActiveInFlight() {
-        guard let active = activeInFlightEpoch else { return }
+        guard let active = activeInFlightTaskID else { return }
         inFlightTasks[active]?.cancel()
-        activeInFlightEpoch = nil
+        activeInFlightTaskID = nil
     }
 
     private func pruneStagedBytes(atOrBelowLayer layer: Int) {
-        for key in stagedBytes.keys.filter({ $0.layer <= layer }) {
-            stagedBytes.removeValue(forKey: key)
-        }
+        for key in stagedBytes.keys.filter({ $0.layer <= layer }) { stagedBytes.removeValue(forKey: key) }
     }
 
     private func issueMadviseHints(for spans: [ExpertContiguousSpan]) {
         var issued = 0
-        for span in spans {
-            if handleSlot.adviseWillNeed(offset: span.alignedOffset, length: span.alignedLength) {
-                issued += 1
-            }
-        }
+        for span in spans where handleSlot.adviseWillNeed(offset: span.alignedOffset, length: span.alignedLength) { issued += 1 }
         planner.recordMadviseHints(issued)
     }
 
-    private func launchContiguousReadTask(epoch planEpoch: UInt64, spans: [ExpertContiguousSpan]) {
+    private func launchContiguousReadTask(epoch planEpoch: UInt64, generation: UInt64, trackInPlanner: Bool, spans: [ExpertContiguousSpan]) {
         let fd = handleSlot.descriptor
         guard fd >= 0 else {
-            planner.recordPrefetchCancelled(epoch: planEpoch)
+            if trackInPlanner { planner.recordPrefetchCancelled(epoch: planEpoch) }
             return
         }
-        let spec = ContiguousReadSpec(
-            epoch: planEpoch,
-            descriptor: fd,
-            fileSize: handleSlot.fileSize,
-            spans: spans,
-            maxReadBytes: options.maxSingleReadBytes
-        )
+        nextTaskID &+= 1
+        let ctx = ReadTaskContext(taskID: nextTaskID, epoch: planEpoch, generation: generation, trackInPlanner: trackInPlanner)
+        let spec = ContiguousReadSpec(epoch: planEpoch, descriptor: fd, fileSize: handleSlot.fileSize, spans: spans, maxReadBytes: options.maxSingleReadBytes)
         let hook = beforeReadHook
-        activeInFlightEpoch = planEpoch
-        inFlightTasks[planEpoch] = Task { @concurrent in
+        activeInFlightTaskID = ctx.taskID
+        inFlightTasks[ctx.taskID] = Task { @concurrent in
             let outcome = await Self.executeReads(spec, beforeReadHook: hook)
-            await self.finishReadTask(epoch: planEpoch, outcome: outcome)
+            await self.finishReadTask(ctx, outcome: outcome)
         }
     }
 
-    private func finishReadTask(epoch taskEpoch: UInt64, outcome: ContiguousReadOutcome) {
-        inFlightTasks.removeValue(forKey: taskEpoch)
-        if activeInFlightEpoch == taskEpoch { activeInFlightEpoch = nil }
+    private func finishReadTask(_ ctx: ReadTaskContext, outcome: ContiguousReadOutcome) {
+        inFlightTasks.removeValue(forKey: ctx.taskID)
+        if activeInFlightTaskID == ctx.taskID { activeInFlightTaskID = nil }
         guard !isShutDown else { return }
         switch outcome {
         case .cancelled(let alreadyRead), .failed(let alreadyRead):
-            planner.recordPrefetchCancelled(epoch: taskEpoch, bytesAlreadyRead: alreadyRead)
+            if ctx.trackInPlanner { planner.recordPrefetchCancelled(epoch: ctx.epoch, bytesAlreadyRead: alreadyRead) }
         case .completed(let items, let payloads):
-            if planner.recordPrefetchCompletion(epoch: taskEpoch, completed: items) {
+            if ctx.trackInPlanner {
+                if planner.recordPrefetchCompletion(epoch: ctx.epoch, completed: items) {
+                    for (key, data) in payloads { stagedBytes[key] = data }
+                }
+            } else if ctx.generation == lookaheadGeneration, ctx.epoch == planner.epoch {
                 for (key, data) in payloads { stagedBytes[key] = data }
             }
         }
@@ -342,13 +476,19 @@ extension ContiguousExpertPrefetcher {
 }
 
 extension ContiguousExpertPrefetcher {
+    public static func coalesceExpertSpans(
+        entries: [ExpertPrefetchPlanEntry], fileSize: UInt64,
+        maxSpanBytes: UInt64 = 4_194_304, maxReadBytes: Int = 64 * 1024 * 1024
+    ) -> [ExpertContiguousSpan] {
+        validatedSpans(from: entries, fileSize: fileSize, maxSpanBytes: maxSpanBytes, maxReadBytes: maxReadBytes)
+    }
     private static func validatedSpans(
         from entries: [ExpertPrefetchPlanEntry],
         fileSize: UInt64,
         maxSpanBytes: UInt64,
         maxReadBytes: Int
     ) -> [ExpertContiguousSpan] {
-        guard fileSize > 0 else { return [] }
+        guard fileSize > 0, maxReadBytes > 0 else { return [] }
         let limit = min(maxSpanBytes, UInt64(maxReadBytes))
         var bounded: [ExpertPrefetchPlanEntry] = []
         bounded.reserveCapacity(entries.count)

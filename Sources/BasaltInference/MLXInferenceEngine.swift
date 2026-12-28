@@ -161,8 +161,8 @@ public actor MLXInferenceEngine: InferenceEngine {
         let exact = prompt.tokens.count - 1
         let snapshotBudget = promptCaches.snapshotByteBudget ?? promptCaches.byteBudget
         guard plan.findsAnchors, prompt.media.end == 0, prompt.renderedCount == prompt.tokens.count,
-              boundary > 0, boundary < exact, claim.reuse?.reusedTokens == boundary,
-              claim.reuse?.cache.layers.contains(where: { $0 is Qwen4GDNCache }) == true,
+              boundary > 0, boundary < exact, let reuse = claim.reuse, reuse.reusedTokens == boundary,
+              HybridRecurrentCacheEligibility.containsEligibleRecurrentLayer(reuse.cache.layers),
               !blending,
               options.canReserveRepeatedPrefix(
                   observed: observedSnapshotBytes,
@@ -245,12 +245,7 @@ extension MLXInferenceEngine {
     }
 
     public func unload() async {
-        defer { await stopResidencyKeepAlive() }
-        await unloadCurrentModel()
-        if let archive = wscRuntime.archive {
-            await archive.close()
-        }
-        wscRuntime = (nil, nil)
+        await unloadCurrentModel(closingWSC: true)
     }
 
     public func releaseCaches() async {
@@ -266,12 +261,24 @@ extension MLXInferenceEngine {
         return nil
     }
 
-    func unloadCurrentModel() async {
+    @discardableResult
+    func unloadCurrentModel(closingWSC: Bool = false) async -> ModelEpoch? {
+        let retiring = modelEpoch
         await stopResidencyKeepAlive()
+        guard retiring == modelEpoch else { return nil }
         await persistPromptCache(within: Self.modelSwitchPersistDeadline)
+        guard retiring == modelEpoch else { return nil }
         await persistExpertProfile()
+        guard retiring == modelEpoch else { return nil }
         await shutdownDistributedRing()
+        guard retiring == modelEpoch else { return nil }
         state = .reduce(state, .unloaded)
+        let retired = modelEpoch
+        let archive = closingWSC ? wscRuntime.archive : nil
+        if closingWSC { wscRuntime = (nil, nil) }
+        defer {
+            if let archive { await withTaskCancellationShield { await archive.close() } }
+        }
         batchDecoder = nil
         resolvedMessageTurnToken = nil
         wscReasoningSpec = nil
@@ -281,11 +288,16 @@ extension MLXInferenceEngine {
         dropPromptCaches()
         cacheBlend = nil
         await releaseWiredMemory()
+        guard retired == modelEpoch else { return nil }
         Memory.clearCache()
         if let telemetry, let delta = promptCaches.takeTelemetryDelta() { await telemetry.recordCache(delta) }
+        guard retired == modelEpoch else { return nil }
         logger.info("Previous model unloaded, GPU cache cleared.")
+        return retired
     }
+}
 
+extension MLXInferenceEngine {
     func dropPromptCaches() { promptCaches.removeAll(); mtpPrefixes.removeAll() }
 
     func hold(_ lease: consuming PromptCacheLease?) -> Int {

@@ -267,8 +267,8 @@ package enum QTIPNativeLoader {
             self.dtype = dtype
         }
 
-        var scaleDType: DType {
-            DType.allCases.first { "\($0)" == dtype } ?? .float16
+        var scaleDType: DType? {
+            QTIPMetal.supportedDTypes.first { "\($0)" == dtype }
         }
     }
 
@@ -308,12 +308,12 @@ package enum QTIPNativeLoader {
 
     package static func manifest(in directory: URL) -> Manifest? {
         guard let data = try? Data(contentsOf: directory.appending(component: "config.json")) else { return nil }
-        return (try? JSONDecoder().decode(Configuration.self, from: data))?.qtipQuantization
+        return (try? JSONDecoder.json5().decode(Configuration.self, from: data))?.qtipQuantization
     }
 
     package static func loadContainer(from directory: URL, tokenizerLoader: any TokenizerLoader) async throws -> ModelContainer? {
-        guard let manifest = manifest(in: directory) else { return nil }
-        let configuration = try Data(contentsOf: directory.appending(component: "config.json"))
+        guard let configuration = try? Data(contentsOf: directory.appending(component: "config.json")) else { return nil }
+        guard let manifest = try JSONDecoder.json5().decode(Configuration.self, from: configuration).qtipQuantization else { return nil }
         let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: configuration)
         var failure: (any Error)?
         for family in ExpertStreamingLoader.families where await family.types.contains(base.modelType) {
@@ -334,6 +334,10 @@ package enum QTIPNativeLoader {
         if manifest.layers.isEmpty, (manifest.affineLayers ?? [:]).isEmpty, QTIPRate(bpw: manifest.bpw) == nil {
             throw .inferenceError("QTIP native: unsupported rate \(manifest.bpw) bpw")
         }
+        let affine = manifest.affineLayers ?? [:]
+        guard manifest.layers.keys.allSatisfy({ affine[$0] == nil }) else {
+            throw .inferenceError("QTIP native: conflicting trellis and affine projections")
+        }
         let modules = Dictionary(model.namedModules(), uniquingKeysWith: { first, _ in first })
         let sharedMoE = manifest.sharedMoERHT ?? false
         var rhtCache: [String: KroneckerRHT] = [:]
@@ -344,9 +348,9 @@ package enum QTIPNativeLoader {
             guard let rate = QTIPRate(bpw: layerBPW) else {
                 throw .inferenceError("QTIP native: unsupported rate \(layerBPW) bpw for \(path)")
             }
-            guard modules[path] is Linear else {
-                throw .inferenceError("QTIP native: \(path) is not a linear layer of this model")
-            }
+            try validateProjection(
+                modules[path], path: path, output: entry.outFeatures, input: entry.inFeatures, hasBias: entry.hasBias
+            )
             let groupKey = QTIPQuantizer.sharedInputGroupKey(path: path, inFeatures: entry.inFeatures, sharedMoERHT: sharedMoE)
             let outName = QTIPQuantizer.sharedOutputKey(path: path, sharedMoERHT: sharedMoE)
             let inKey = "\(entry.inFeatures):\(QTIPQuantizer.hashString(groupKey, seed: manifest.seed))"
@@ -364,23 +368,35 @@ package enum QTIPNativeLoader {
             updates.append((path, QTIPLinear(
                 packedWeight: packed, rowScales: scales, tlut: layerTLUT, bias: bias, spec: spec, buffers: pair)))
         }
-        try appendAffinePlaceholders(manifest.affineLayers ?? [:], modules: modules, into: &updates)
-        model.update(modules: ModuleChildren.unflattened(updates))
+        try appendAffinePlaceholders(affine, modules: modules, into: &updates)
+        try FlintModel.applyLeafModuleUpdatesChecked(updates, in: model)
         model.invalidateCompiledTraces()
     }
 }
 
 extension QTIPNativeLoader {
+    private static func validateProjection(
+        _ module: Module?, path: String, output: Int, input: Int, hasBias: Bool
+    ) throws(BasaltError) {
+        guard let linear = module as? Linear, linear.weight.ndim == 2,
+              input > 0, output > 0, linear.shape == (output, input), (linear.bias != nil) == hasBias else {
+            throw .inferenceError("QTIP native: \(path) does not match the model projection")
+        }
+    }
+
     private static func appendAffinePlaceholders(
         _ affineLayers: [String: AffineLayerEntry],
         modules: [String: Module],
         into updates: inout [(String, Module)]
     ) throws(BasaltError) {
         for (path, aff) in affineLayers.sorted(by: { $0.key < $1.key }) {
-            guard modules[path] is Linear else {
-                throw .inferenceError("QTIP native: \(path) is not a linear layer of this model")
+            try validateProjection(
+                modules[path], path: path, output: aff.outFeatures, input: aff.inFeatures, hasBias: aff.hasBias
+            )
+            guard QATGridSpec.supportsAffine(bits: aff.bits, groupSize: aff.groupSize),
+                  aff.inFeatures.isMultiple(of: aff.groupSize), let dt = aff.scaleDType else {
+                throw .inferenceError("QTIP native: invalid affine layout for \(path)")
             }
-            let dt = aff.scaleDType
             let packed = MLXArray.zeros([aff.outFeatures, (aff.inFeatures * aff.bits) / 32], dtype: .uint32)
             let groups = aff.inFeatures / aff.groupSize
             let scales = MLXArray.zeros([aff.outFeatures, groups], dtype: dt)
@@ -534,10 +550,6 @@ extension QTIPNativeLoader {
     private static func writeConfigAndAssets(source: URL, output: URL, manifest: Manifest) throws {
         let cfgURL = source.appending(component: "config.json")
         var config = try JSONSerialization.jsonObject(with: Data(contentsOf: cfgURL)) as? [String: Any] ?? [:]
-        if manifest.affineLayers != nil {
-            config["quantization"] = nil
-            config["quantization_config"] = nil
-        }
         config["qtip_quantization"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(manifest))
         let cfgData = try JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .sortedKeys])
         try cfgData.write(to: output.appending(component: "config.json"))

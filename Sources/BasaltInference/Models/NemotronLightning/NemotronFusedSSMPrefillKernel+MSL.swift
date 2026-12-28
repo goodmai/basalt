@@ -36,22 +36,37 @@ enum NemotronFusedSSMPrefillMSL {
             return metal::clamp(v, -limit, limit);
         }
 
-        inline float nfp_silu(float x) {
-            if (nfp_is_nan(x)) { return 0.0f; }
-            if (!nfp_is_finite(x)) { return nfp_is_nonnegative_bits(x) ? 1e15f : 0.0f; }
-            if (x > 88.0f) { return x; }
-            if (x < -88.0f) { return 0.0f; }
-            const float denom = 1.0f + metal::exp(-x);
-            return x / denom;
+        template <typename T>
+        inline T nfp_sigmoid_t(T x) {
+            const float xf = float(x);
+            if (nfp_is_nan(xf)) { return T(0); }
+            if (!nfp_is_finite(xf)) { return nfp_is_nonnegative_bits(xf) ? T(1) : T(0); }
+            const float ax = metal::abs(xf);
+            if (ax > 88.0f) { return (xf < 0.0f) ? T(0) : T(1); }
+            const float y = 1.0f / (1.0f + metal::precise::exp(ax));
+            return static_cast<T>((xf < 0.0f) ? y : (1.0f - y));
+        }
+
+        template <>
+        inline bfloat nfp_sigmoid_t<bfloat>(bfloat x) {
+            const float xf = float(x);
+            if (nfp_is_nan(xf)) { return bfloat(0.0f); }
+            if (!nfp_is_finite(xf)) { return nfp_is_nonnegative_bits(xf) ? bfloat(1.0f) : bfloat(0.0f); }
+            const float ax = metal::abs(xf);
+            if (ax > 88.0f) { return (xf < 0.0f) ? bfloat(0.0f) : bfloat(1.0f); }
+            const bfloat e = static_cast<bfloat>(metal::precise::exp(ax));
+            const bfloat den = static_cast<bfloat>(1.0f + float(e));
+            const bfloat y = static_cast<bfloat>(1.0f / float(den));
+            return (xf < 0.0f) ? y : static_cast<bfloat>(1.0f - float(y));
         }
 
         inline float nfp_softplus(float x) {
             if (nfp_is_nan(x)) { return 0.0f; }
             if (!nfp_is_finite(x)) { return nfp_is_nonnegative_bits(x) ? 1e15f : 0.0f; }
-            if (x > 20.0f) { return x; }
-            if (x < -88.0f) { return 0.0f; }
-            if (x > 0.0f) { return x + metal::log(1.0f + metal::exp(-x)); }
-            return metal::log(1.0f + metal::exp(x));
+            const float z = metal::exp(-metal::abs(x));
+            const float xp1 = 1.0f + z;
+            const float l1p = (xp1 == 1.0f) ? z : (z * (metal::log(xp1) / (xp1 - 1.0f)));
+            return metal::max(x, 0.0f) + l1p;
         }
 
         inline float nfp_safe_decay(float a_log_f, float dt_val) {
@@ -64,10 +79,10 @@ enum NemotronFusedSSMPrefillMSL {
             if (!nfp_is_finite(a_log_f)) { return nfp_is_nonnegative_bits(a_log_f) ? 0.0f : 1.0f; }
             if (a_log_f > 88.0f) { return (dt_val > 1e-36f) ? 0.0f : 1.0f; }
             if (a_log_f < -88.0f) { return 1.0f; }
-            const float a_val = -metal::exp(a_log_f);
+            const float a_val = -metal::precise::exp(a_log_f);
             const float prod = a_val * dt_val;
             if (nfp_is_nan(prod) || !nfp_is_finite(prod) || prod < -88.0f) { return 0.0f; }
-            return metal::exp(metal::min(prod, 0.0f));
+            return metal::precise::exp(metal::min(prod, 0.0f));
         }
         """
 
@@ -100,7 +115,7 @@ enum NemotronFusedSSMPrefillMSL {
         const ulong state_batch_base = bu * s_ul * c_ul + cu;
         const bool is_last_step = (t + 1u == t_size);
 
-        float acc = HAS_BIAS ? nfp_load_f(conv_bias, cu) : 0.0f;
+        float acc = 0.0f;
         for (uint j = 0u; j < k_size; ++j) {
             const ulong p = tu + ulong(j);
             float sample = 0.0f;
@@ -112,15 +127,21 @@ enum NemotronFusedSSMPrefillMSL {
                 const ulong x_t = p - s_ul;
                 sample = nfp_load_f(x_in, x_batch_base + x_t * in_stride_ul);
             }
-            acc = fma(sample, nfp_load_f(conv_weight, w_base + ulong(j)), acc);
+            acc += sample * nfp_load_f(conv_weight, w_base + ulong(j));
             if (is_last_step && j > 0u) {
                 const float safe_s = CLAMP_FP16 ? nfp_clamp_half(sample) : nfp_clamp_finite(sample, 1e15f);
                 new_conv_state[state_batch_base + ulong(j - 1u) * c_ul] = static_cast<T>(safe_s);
             }
         }
 
-        const float activated = nfp_silu(acc);
-        const float out_val = CLAMP_FP16 ? nfp_clamp_half(activated) : nfp_clamp_finite(activated, 1e15f);
+        if (HAS_BIAS) {
+            const float conv_val = float(static_cast<T>(CLAMP_FP16 ? nfp_clamp_half(acc) : nfp_clamp_finite(acc, 1e15f)));
+            acc = conv_val + nfp_load_f(conv_bias, cu);
+        }
+        const T pre_silu_t = static_cast<T>(CLAMP_FP16 ? nfp_clamp_half(acc) : nfp_clamp_finite(acc, 1e15f));
+        const T sig_t = nfp_sigmoid_t<T>(pre_silu_t);
+        const T activated_t = pre_silu_t * sig_t;
+        const float out_val = CLAMP_FP16 ? nfp_clamp_half(float(activated_t)) : nfp_clamp_finite(float(activated_t), 1e15f);
         const ulong out_idx = (bu * t_ul + tu) * c_ul + cu;
         conv_out[out_idx] = static_cast<T>(out_val);
         """

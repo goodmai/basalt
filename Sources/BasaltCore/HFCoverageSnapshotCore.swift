@@ -412,7 +412,7 @@ public enum HFReadinessClassifier {
         "ernie4_5", "baichuan_m1", "exaone4", "gpt_oss", "ergo", "olmoe", "olmo2", "olmo3", "bailing_moe", "bailing_hybrid",
         "nemotron_h", "nemotron_lightning", "nemotron-lightning", "jamba", "mamba2", "mamba3", "mamba_3", "mamba-3",
         "gdn2", "gated_deltanet_2", "gated-deltanet-2", "rwkv7", "xlstm", "retnet", "flint", "ouro", "huginn_raven",
-        "iquestpltcoder", "inkling2", "inkling2_loop", "ricursive", "rcr", "ripple", "muse_glimmer", "muse_glimmer_text",
+        "iquestpltcoder", "inkling2", "inkling2_loop", "neutrino2", "ricursive", "rcr", "ripple", "muse_glimmer", "muse_glimmer_text",
         "muse-glimmer", "raon1_nano", "raon1_mini", "alice_ai", "alice-ai", "moshi", "moshi_7b", "moshiko", "moshika",
         "personaplex", "paddleocr_vl", "deepseekocr", "deepseekocr_2", "prism_hadamard_qwen35", "granite",
         "granitemoehybrid", "helium", "internlm2", "cohere", "starcoder2", "minicpm", "minicpm5_moe", "minicpm5-moe",

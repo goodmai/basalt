@@ -307,18 +307,10 @@ public enum ExpertStreamingLoader {
         let activeDelta = Int64(Memory.activeMemory) - baselineActive
         let preSample = Int64(clamping: MachVMSampler().sample()?.physFootprintBytes ?? 0)
         let initialBudget = reconcilePostLoadBudget(
-            inputs: inputs,
-            streaming: streaming,
-            postLoadHost: postHost,
-            activeDeltaBytes: activeDelta,
-            taskPhysFootprintBytes: preSample
+            inputs: inputs, streaming: streaming, postLoadHost: postHost,
+            activeDeltaBytes: activeDelta, taskPhysFootprintBytes: preSample
         )
-        let finalBudget = recheckBudgetWithRetries(
-            initialPlan: initialBudget,
-            inputs: inputs,
-            streaming: streaming,
-            host: postHost
-        ) {
+        let finalBudget = recheckBudgetWithRetries(initialPlan: initialBudget, inputs: inputs, streaming: streaming, host: postHost) {
             budget.host?.availableMemoryBytes ?? ByteCount(FileCacheAwareAvailability.liveCleanAvailableBytes(totalRAM: postHost.totalRAMBytes.rawValue))
         }
         try await container.perform {
@@ -329,6 +321,7 @@ public enum ExpertStreamingLoader {
             installed.applyWiredArenaIfEligible(host: postHost, wireArena: streaming.wireArena)
             installed.attachRouters(in: $0.model)
             try installed.applyRoutingSteering(streaming.routingSteering, in: $0.model)
+            _ = installed.configureContiguousPrefetcher()
             installed.lastPostFillCapAudit = auditPostFillCap(workingSetCapBytes: finalBudget.workingSetCapBytes)
         }
     }

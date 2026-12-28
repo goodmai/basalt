@@ -14,6 +14,7 @@ package struct PHOTONLevelCacheSnapshot {
     package var engramHistoryCapacity: Int? = nil
     package var engramOffset: Int? = nil
     package var engramTrailingTokens: MLXArray? = nil
+    package var scbPolicyState = PHOTONSCBCachePolicyState()
 }
 
 package struct PHOTONCacheSnapshot {
@@ -69,7 +70,8 @@ extension PHOTONLevelCache {
             engramMaxOrder: engramStepCache?.maxOrder,
             engramHistoryCapacity: engramStepCache?.historyCapacity,
             engramOffset: engramStepCache?.offset,
-            engramTrailingTokens: engramStepCache?.trailingTokens.map { contiguous($0) }
+            engramTrailingTokens: engramStepCache?.trailingTokens.map { contiguous($0) },
+            scbPolicyState: scbPolicyState
         )
     }
 
@@ -79,6 +81,7 @@ extension PHOTONLevelCache {
               snapshot.chunkFactor == chunkFactor,
               snapshot.maxDecoderSpan == maxDecoderSpan,
               snapshot.slots.count == slots.count,
+              snapshot.scbPolicyState.isValidForRestore,
               validCopyHistory(snapshot.slots, at: snapshot.offset),
               PHOTONEngramStepCache.isValidOffset(snapshot.offset)
         else {
@@ -123,6 +126,7 @@ extension PHOTONLevelCache {
         offset = snapshot.offset
         encoderReleased = snapshot.encoderReleased
         engramStepCache = prepared.cache
+        scbPolicyState = snapshot.scbPolicyState
     }
 }
 
@@ -198,6 +202,7 @@ extension PHOTONLevelCache {
             offset = 0
             encoderReleased = false
             engramStepCache?.reset()
+            scbPolicyState = PHOTONSCBCachePolicyState()
             return true
         }
         if target == currentOffset { return true }
@@ -232,6 +237,7 @@ extension PHOTONLevelCache {
             }
         }
         if sparseCopyWidth != nil { trimSlotBuffer(at: ExtraSlot.count, to: target) }
+        scbPolicyState.clampForTrim(to: target)
         offset = target
         return true
     }

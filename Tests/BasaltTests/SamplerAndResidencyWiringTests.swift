@@ -308,7 +308,7 @@ extension SamplerAndResidencyWiringTests {
         #expect(await keepAlive.stepOnce() == false)
     }
 
-    @Test("Residency refresh defaults set MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS=1000 with overwrite=0 without capping MLX CB pipelining")
+    @Test("Residency refresh defaults disable C++ periodic refresh (MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS=0) with overwrite=0 while preserving user overrides and CB pipelining")
     func mlxResidencyEnvironmentDefaultsPreserveCommandBufferPipelining() {
         var env: [String: String] = ["MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS": "250"]
         var overwriteFlags: [String: Int32] = [:]
@@ -331,7 +331,7 @@ extension SamplerAndResidencyWiringTests {
             }
             return 0
         }
-        #expect(emptyEnv == ["MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS": "1000"])
+        #expect(emptyEnv == ["MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS": "0"])
     }
 }
 

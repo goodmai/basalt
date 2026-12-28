@@ -153,7 +153,7 @@ package enum MXFP6MetalKernels {
         precondition(tokens <= Int(UInt32.max) && !gridOverflow && gridYBound <= Int(UInt32.max))
         let outType = supportedFloatDType(x.dtype)
         guard isGPUActive else {
-            let out = cpuMatmul(x, buffers: buffers, tokens: tokens, leading: leading)
+            let out = MLX.matmul(x.asType(.float32), cpuDequantize(buffers).T)
             return out.dtype == x.dtype ? out : out.asType(x.dtype)
         }
         let xClean = contiguous((x.dtype == outType ? x : x.asType(outType)).reshaped(tokens, buffers.cols))
@@ -192,74 +192,37 @@ package enum MXFP6MetalKernels {
     }
 
     private static func cpuDequantize(_ buffers: MXFP6Buffers) -> MLXArray {
-        let packed = contiguous(buffers.packed.asType(.uint8)).asArray(UInt8.self)
-        let scales = contiguous(buffers.scales.asType(.uint8)).asArray(UInt8.self)
-        do {
-            let decoded = try MXFP6FormatCore.dequantize(
-                packed: packed,
-                scales: scales,
-                rows: buffers.rows,
-                cols: buffers.cols,
-                format: buffers.format
-            )
-            return MLXArray(decoded, [buffers.rows, buffers.cols])
-        } catch {
-            preconditionFailure(error.localizedDescription)
-        }
-    }
-
-    private static func cpuMatmul(
-        _ x: MLXArray,
-        buffers: MXFP6Buffers,
-        tokens: Int,
-        leading: [Int]
-    ) -> MLXArray {
-        let packed = contiguous(buffers.packed.asType(.uint8)).asArray(UInt8.self)
-        let scales = contiguous(buffers.scales.asType(.uint8)).asArray(UInt8.self)
-        do {
-            let matrix = try MXFP6QuantizedMatrix(
-                rows: buffers.rows,
-                cols: buffers.cols,
-                format: buffers.format,
-                packed: packed,
-                scales: scales
-            )
-            let xVals = contiguous(x.asType(.float32)).reshaped(tokens, buffers.cols).asArray(Float.self)
-            var out = [Float]()
-            out.reserveCapacity(tokens * buffers.rows)
-            for t in 0 ..< tokens {
-                let slice = Array(xVals[(t * buffers.cols) ..< ((t + 1) * buffers.cols)])
-                let row = try MXFP6FormatCore.cpuGEMVReference(input: slice, matrix: matrix)
-                out.append(contentsOf: row)
-            }
-            return MLXArray(out, leading + [buffers.rows])
-        } catch {
-            preconditionFailure(error.localizedDescription)
-        }
+        let bytes = buffers.packed.reshaped(-1, MXFP6Constants.bytesPerPack).asType(.int32)
+        let words = bytes[0..., 0] | (bytes[0..., 1] << 8) | (bytes[0..., 2] << 16)
+        let shifts = MLXArray([Int32(0), 6, 12, 18])
+        let codes = (words.expandedDimensions(axis: 1) >> shifts) & Int32(MXFP6Constants.codeMask)
+        let lut = MLXArray(MXFP6FormatCore.table(for: buffers.format))
+        let scaleLUT = MLXArray((UInt8.min ... UInt8.max).map(MXFP6FormatCore.decodeE8M0))
+        let scales = MLX.take(scaleLUT, buffers.scales, axis: 0).reshaped(-1, 1)
+        let values = MLX.take(lut, codes, axis: 0).reshaped(-1, MXFP6Constants.blockSize)
+        return (values * scales).reshaped(buffers.rows, buffers.cols)
     }
 }
 
 package final class MXFP6Linear: Linear, Quantized {
-    @ParameterInfo(key: "weight") package var packed: MLXArray
     @ParameterInfo(key: "scales") package var scales: MLXArray
-    @ParameterInfo(key: "bias") package var biasParam: MLXArray?
 
     package let rows: Int
     package let cols: Int
     package let format: MXFP6Format
 
+    package override var shape: (Int, Int) { (rows, cols) }
+    package var packed: MLXArray { weight }
     package var groupSize: Int { MXFP6Constants.blockSize }
     package var bits: Int { 6 }
     package var mode: QuantizationMode { .affine }
 
     package init(buffers: MXFP6Buffers, bias: MLXArray? = nil) {
-        self._packed.wrappedValue = buffers.packed
         self._scales.wrappedValue = buffers.scales
-        self._biasParam.wrappedValue = bias
         self.rows = buffers.rows
         self.cols = buffers.cols
         self.format = buffers.format
-        super.init(weight: MLXArray.zeros([1, 1], dtype: .float16), bias: nil)
+        super.init(weight: buffers.packed, bias: bias)
     }
 
     package var buffers: MXFP6Buffers {
@@ -268,8 +231,8 @@ package final class MXFP6Linear: Linear, Quantized {
 
     package override func callAsFunction(_ x: MLXArray) -> MLXArray {
         var y = MXFP6MetalKernels.matmul(x, buffers: buffers)
-        if let biasParam {
-            y = y + biasParam.asType(y.dtype)
+        if let bias {
+            y = y + bias.asType(y.dtype)
         }
         return y
     }

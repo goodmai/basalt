@@ -206,7 +206,10 @@ struct ServeCommand: AsyncParsableCommand {
 
         let network = try resolveAccess()
 
-        let resolvedPath = try await resolveModelPath(cachedSelection: selected)
+        let requestedPath = try await resolveModelPath(cachedSelection: selected)
+        let staged = try GGUFServeCheckpoint.stageIfNeeded(requestedPath)
+        defer { staged?.remove() }
+        let resolvedPath = staged?.directory.path ?? requestedPath
 
         var config = try ServerConfig(
             modelPath: resolvedPath,

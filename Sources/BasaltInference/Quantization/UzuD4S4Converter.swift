@@ -72,7 +72,7 @@ package enum UzuD4S4Converter {
             }
             for (key, info) in header.tensors where isEligibleD4S4Weight(key: key, shape: info.shape, dtype: info.dtype) {
                 let base = String(key.dropLast(".weight".count))
-                let layout: UzuMatrixLayout = isEmbeddingWeightKey(base) ? .inputOutput : .outputInput
+                let layout = layout(for: base)
                 let spec = UzuWeightMatrixSpec.lattice(kind: "d4", layout: layout)
                 let encodedData: Data
                 do {
@@ -100,10 +100,10 @@ package enum UzuD4S4Converter {
         return !lower.contains("norm") && !lower.contains("router")
     }
 
-    private static func isEmbeddingWeightKey(_ base: String) -> Bool {
+    static func layout(for base: String) -> UzuMatrixLayout {
         let lower = base.lowercased()
         let isEmbed = lower.contains("embed") || lower.contains("tok_embeddings")
-        return isEmbed && !lower.contains("lm_head") && !lower.contains("output_embedding")
+        return isEmbed && !lower.contains("lm_head") && !lower.contains("output_embedding") ? .inputOutput : .outputInput
     }
 
     private static func encodeTensorIfEligible(

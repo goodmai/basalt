@@ -127,7 +127,10 @@ struct NemotronCompiledStepOutput {
 package final class NemotronCompiledDecodeCache: CompiledTraceInvalidating {
     private var plan: NemotronCompiledDecodePlan?
     private var attempted = false
+    private var prefillPlan: NemotronPrefillPlan?
+    private var prefillAttempted = false
     private var segmentRunners: [NemotronSegmentRunnerKey: ([MLXArray]) -> [MLXArray]] = [:]
+    package var allowFusedSSMPrefill = true
     package private(set) var compiledSegmentExecutions = 0
     package private(set) var compiledBatchedArmedExecutions = 0
     package private(set) var invalidationCount = 0
@@ -141,6 +144,8 @@ package final class NemotronCompiledDecodeCache: CompiledTraceInvalidating {
     package func invalidate() {
         plan = nil
         attempted = false
+        prefillPlan = nil
+        prefillAttempted = false
         segmentRunners.removeAll(keepingCapacity: false)
         invalidationCount += 1
     }
@@ -159,6 +164,14 @@ package final class NemotronCompiledDecodeCache: CompiledTraceInvalidating {
         attempted = true
         let extracted = NemotronDecodePlanner.extract(from: model)
         plan = extracted
+        return extracted
+    }
+
+    func resolvePrefillPlan(for model: NemotronLightningModel) -> NemotronPrefillPlan? {
+        if prefillAttempted { return prefillPlan }
+        prefillAttempted = true
+        let extracted = NemotronPrefillPlanner.extract(from: model)
+        prefillPlan = extracted
         return extracted
     }
 

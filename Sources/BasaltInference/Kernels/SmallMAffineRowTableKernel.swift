@@ -19,6 +19,14 @@ public struct SmallMAffineRowTablePlan: Sendable, Equatable {
     public let dtype: DType
     public let variant: SmallMAffineRowTableVariant
 
+    var usesGroupedReduction: Bool {
+        variant == .fastQ4G64 && dtype == .bfloat16
+            && (9 ... 12).contains(rows)
+            && (256 ... 2048).contains(columns)
+            && (16 ... 8192).contains(outputs)
+            && min(columns, outputs) < 512
+    }
+
     public init(
         rows: Int,
         outputs: Int,
@@ -82,6 +90,15 @@ public enum SmallMAffineRowTableKernel {
         inputNames: ["x", "w", "scales", "biases", "meta"],
         outputNames: ["out"],
         source: SmallMAffineRowTableMSL.fastQ4G64Source,
+        header: SmallMAffineRowTableMSL.header,
+        ensureRowContiguous: true
+    )
+
+    private static let groupedQ4G64Kernel = MLXFast.metalKernel(
+        name: "smallm_affine_row_table_grouped_q4g64",
+        inputNames: ["x", "w", "scales", "biases", "meta"],
+        outputNames: ["out"],
+        source: SmallMAffineRowTableMSL.groupedQ4G64Source,
         header: SmallMAffineRowTableMSL.header,
         ensureRowContiguous: true
     )
@@ -337,6 +354,16 @@ extension SmallMAffineRowTableKernel {
         let inputs = [xClean, weights.weight, weights.scales, biases, meta]
         switch plan.variant {
         case .fastQ4G64:
+            if plan.usesGroupedReduction {
+                return groupedQ4G64Kernel(
+                    inputs,
+                    template: [("T", plan.dtype), ("V", (plan.rows + 1) / 2)],
+                    grid: (64 * (plan.outputs / 8), 2, 1),
+                    threadGroup: (64, 1, 1),
+                    outputShapes: [[plan.rows, plan.outputs]],
+                    outputDTypes: [plan.dtype]
+                )[0]
+            }
             return fastQ4G64Kernel(
                 inputs,
                 template: [("T", plan.dtype), ("TB", plan.rowTiles)],

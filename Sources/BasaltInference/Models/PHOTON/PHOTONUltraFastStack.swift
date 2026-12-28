@@ -198,6 +198,7 @@ extension PHOTONUltraFastEvaluator {
         state[PHOTONModel.decodingModeStateKey] = effectiveMode
         let total = text.tokens.ndim == 0 ? 0 : text.tokens.dim(-1)
         if config.useVectorizedHierGenPrefill, let first = caches.first, first.offset == 0, total > 0 {
+            try model.markSparseCopyPromptBoundary(in: caches, promptLength: first.offset + total)
             if model.supportsVectorizedHierGenPrefill(firstOffset: first.offset, totalTokens: total, mode: .hierGen) {
                 return try model.prefillVectorizedHierGen(
                     text: text, total: total, levelCaches: caches, state: state,
@@ -448,6 +449,7 @@ extension PHOTONUltraFastEvaluator {
         let canSpeculate = config.enableDFlash4 && drafter != nil
         while emitted.count < maxTokens {
             emitted.append(pending)
+            model.recordDecodedSCBToken(pending, in: caches)
             if emitted.count >= maxTokens { break }
             if canSpeculate,
                chunkSize >= 2,
@@ -463,7 +465,9 @@ extension PHOTONUltraFastEvaluator {
                 )
                 let committedCount = step.chunkCompleted ? step.emittedTokens.count : step.acceptedDraftCount
                 let room = maxTokens - emitted.count
-                emitted.append(contentsOf: step.emittedTokens.prefix(min(committedCount, room)))
+                let slice = Array(step.emittedTokens.prefix(min(committedCount, room)))
+                emitted.append(contentsOf: slice)
+                model.recordDecodedSCBTokens(slice, in: caches)
                 guard emitted.count < maxTokens, let next = step.nextPendingToken else { break }
                 pending = next
                 continue
@@ -473,6 +477,7 @@ extension PHOTONUltraFastEvaluator {
             eval(nextIDs)
             pending = Int(nextIDs.reshaped(-1).asArray(Int32.self)[0])
         }
+        _ = model.finishSCBRequestDiagnostics(in: caches)
         return emitted
     }
 

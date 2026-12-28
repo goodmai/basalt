@@ -399,6 +399,7 @@ extension MCPServer {
         case surgeryCertifySubspace = "surgery_certify_subspace"
         case surgeryChallengeVerify = "surgery_challenge_verify"
         case quantCertifyE8M0 = "quant_certify_e8m0"
+        case hereticParetoAbliterate = "heretic_pareto_abliterate"
     }
 
     static func extraDiagnosticTool(_ name: String) -> ExtraDiagnosticTool? {
@@ -431,6 +432,8 @@ extension MCPServer {
             try runMathFrontierTool(.surgeryChallengeVerify, args: args)
         case .quantCertifyE8M0:
             try runMathFrontierTool(.quantCertifyE8M0, args: args)
+        case .hereticParetoAbliterate:
+            try await runHereticTool(.hereticParetoAbliterate, args: args)
         default:
             nil
         }

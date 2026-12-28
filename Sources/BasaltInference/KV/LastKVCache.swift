@@ -2,6 +2,15 @@ import BasaltCore
 import MLX
 import MLXLMCommon
 
+package struct LastKVDeepSlices {
+    package let older: (keys: MLXArray, values: MLXArray)?
+    package let previous: (keys: MLXArray, values: MLXArray)?
+
+    package static var empty: LastKVDeepSlices {
+        LastKVDeepSlices(older: nil, previous: nil)
+    }
+}
+
 package final class LastKVSequenceCache {
     private static let maxLayers = 1 << 16
 
@@ -21,6 +30,7 @@ package final class LastKVSequenceCache {
     package private(set) var seenTokens: Int = 0
     package private(set) var deepKeys: MLXArray?
     package private(set) var deepValues: MLXArray?
+    package private(set) var deepQuantizedBank: LastKVDeepQuantizedBank?
     package private(set) var previousKeys: [MLXArray?]
     package private(set) var previousValues: [MLXArray?]
     package private(set) var currentKeys: [MLXArray?]
@@ -29,40 +39,70 @@ package final class LastKVSequenceCache {
     private var activeTrim: TrimBroadcast?
     private var activeCopy: CopyBroadcast?
 
-    private init(uncheckedNumLayers: Int, chunkSize: Int) {
+    package var isDeepQuantized: Bool { deepQuantizedBank != nil }
+    package var deepQuantSpec: LastKVDeepQuantSpec? { deepQuantizedBank?.spec }
+    package var deepTokenCount: Int { deepQuantizedBank?.tokenCount ?? deepKeys?.dim(2) ?? 0 }
+
+    private init(
+        uncheckedNumLayers: Int,
+        chunkSize: Int,
+        deepQuantizedBank: LastKVDeepQuantizedBank? = nil
+    ) {
         self.numLayers = uncheckedNumLayers
         self.chunkSize = chunkSize
+        self.deepQuantizedBank = deepQuantizedBank
         self.previousKeys = Array(repeating: nil, count: uncheckedNumLayers)
         self.previousValues = Array(repeating: nil, count: uncheckedNumLayers)
         self.currentKeys = Array(repeating: nil, count: uncheckedNumLayers)
         self.currentValues = Array(repeating: nil, count: uncheckedNumLayers)
     }
 
-    package init(configuration: LastKVConfiguration) {
-        let layers = configuration.numHiddenLayers
-        self.numLayers = layers
-        self.chunkSize = configuration.chunkSize
-        self.previousKeys = Array(repeating: nil, count: layers)
-        self.previousValues = Array(repeating: nil, count: layers)
-        self.currentKeys = Array(repeating: nil, count: layers)
-        self.currentValues = Array(repeating: nil, count: layers)
+    package convenience init(configuration: LastKVConfiguration) {
+        self.init(
+            uncheckedNumLayers: configuration.numHiddenLayers,
+            chunkSize: configuration.chunkSize
+        )
     }
 
-    package init(numLayers: Int, chunkSize: Int) throws(BasaltError) {
+    package convenience init(
+        configuration: LastKVConfiguration,
+        deepQuantSpec: LastKVDeepQuantSpec
+    ) throws(BasaltError) {
+        let bank = try LastKVDeepQuantizedBank(
+            spec: deepQuantSpec,
+            chunkSize: configuration.chunkSize,
+            headDim: configuration.headDim
+        )
+        self.init(
+            uncheckedNumLayers: configuration.numHiddenLayers,
+            chunkSize: configuration.chunkSize,
+            deepQuantizedBank: bank
+        )
+    }
+
+    package convenience init(
+        numLayers: Int,
+        chunkSize: Int,
+        deepQuantSpec: LastKVDeepQuantSpec? = nil,
+        headDim: Int? = nil
+    ) throws(BasaltError) {
         guard (1 ... Self.maxLayers).contains(numLayers),
               (1 ... Int(Int32.max)).contains(chunkSize) else {
             throw .invalidRequestStructure(
                 details: "LastKVSequenceCache requires numLayers in 1...\(Self.maxLayers) and chunkSize in 1...\(Int32.max)"
             )
         }
-        self.numLayers = numLayers
-        self.chunkSize = chunkSize
-        self.previousKeys = Array(repeating: nil, count: numLayers)
-        self.previousValues = Array(repeating: nil, count: numLayers)
-        self.currentKeys = Array(repeating: nil, count: numLayers)
-        self.currentValues = Array(repeating: nil, count: numLayers)
+        let bank: LastKVDeepQuantizedBank?
+        if let deepQuantSpec {
+            bank = try LastKVDeepQuantizedBank(spec: deepQuantSpec, chunkSize: chunkSize, headDim: headDim)
+        } else {
+            bank = nil
+        }
+        self.init(uncheckedNumLayers: numLayers, chunkSize: chunkSize, deepQuantizedBank: bank)
     }
+}
 
+extension LastKVSequenceCache {
     package func appendCurrent(
         layerIndex: Int,
         keys: MLXArray,
@@ -98,15 +138,17 @@ package final class LastKVSequenceCache {
         let commitsBoundary = expectedActive == chunkSize
         if commitsBoundary {
             try validateBoundaryCommitShapes()
+            try commitBoundaryChunk()
         }
         invalidateBroadcasts()
         seenTokens += tokens
-        guard commitsBoundary else { return false }
-        commitBoundaryChunk()
-        return true
+        return commitsBoundary
     }
 
-    package func olderDeepSlice() -> (keys: MLXArray, values: MLXArray)? {
+    package func olderDeepSlice() throws(BasaltError) -> (keys: MLXArray, values: MLXArray)? {
+        if let bank = deepQuantizedBank {
+            return try bank.olderDeepDequantized()
+        }
         guard let deepK = deepKeys, let deepV = deepValues else { return nil }
         let deepLen = deepK.dim(2)
         guard deepLen > chunkSize else { return nil }
@@ -117,7 +159,10 @@ package final class LastKVSequenceCache {
         )
     }
 
-    package func previousDeepSlice() -> (keys: MLXArray, values: MLXArray)? {
+    package func previousDeepSlice() throws(BasaltError) -> (keys: MLXArray, values: MLXArray)? {
+        if let bank = deepQuantizedBank {
+            return try bank.previousDeepDequantized()
+        }
         guard let deepK = deepKeys, let deepV = deepValues else { return nil }
         let deepLen = deepK.dim(2)
         guard deepLen >= chunkSize else { return nil }
@@ -131,6 +176,31 @@ package final class LastKVSequenceCache {
         )
     }
 
+    package func resolveDeepSlices() throws(BasaltError) -> LastKVDeepSlices {
+        guard let bank = deepQuantizedBank else {
+            return try LastKVDeepSlices(older: olderDeepSlice(), previous: previousDeepSlice())
+        }
+        let total = bank.tokenCount
+        guard total >= chunkSize else { return .empty }
+        let full = try bank.dequantizedSlice(range: 0 ..< total)
+        if total == chunkSize {
+            return LastKVDeepSlices(older: nil, previous: full)
+        }
+        let split = total - chunkSize
+        return LastKVDeepSlices(
+            older: (
+                keys: full.keys[0..., 0..., 0 ..< split, 0...],
+                values: full.values[0..., 0..., 0 ..< split, 0...]
+            ),
+            previous: (
+                keys: full.keys[0..., 0..., split ..< total, 0...],
+                values: full.values[0..., 0..., split ..< total, 0...]
+            )
+        )
+    }
+}
+
+extension LastKVSequenceCache {
     @discardableResult
     package func trimWithinActiveChunk(_ count: Int) -> Int {
         let active = seenTokens % chunkSize
@@ -153,25 +223,27 @@ package final class LastKVSequenceCache {
     }
 
     package func reorder(beamIndices: MLXArray) throws(BasaltError) {
-        guard let reference = deepKeys ?? currentKeys.lazy.compactMap({ $0 }).first else { return }
-        let batch = Int64(reference.dim(0))
+        guard let batchSize = referenceBatchSize() else { return }
+        let batch = Int64(batchSize)
         guard beamIndices.ndim == 1, beamIndices.size > 0, beamIndices.dtype.isInteger,
               beamIndices.asArray(Int64.self).allSatisfy({ (0 ..< batch).contains($0) }) else {
             throw .invalidRequestStructure(details: "LastKV beam indices must be a non-empty vector of valid batch rows")
         }
-        invalidateBroadcasts()
-        if let deepK = deepKeys { deepKeys = deepK.take(beamIndices, axis: 0) }
-        if let deepV = deepValues { deepValues = deepV.take(beamIndices, axis: 0) }
-        for layer in 0 ..< numLayers {
-            if let prevK = previousKeys[layer] { previousKeys[layer] = prevK.take(beamIndices, axis: 0) }
-            if let prevV = previousValues[layer] { previousValues[layer] = prevV.take(beamIndices, axis: 0) }
-            if let curK = currentKeys[layer] { currentKeys[layer] = curK.take(beamIndices, axis: 0) }
-            if let curV = currentValues[layer] { currentValues[layer] = curV.take(beamIndices, axis: 0) }
+        if let bank = deepQuantizedBank {
+            try bank.reorder(beamIndices: beamIndices)
+        } else {
+            if let deepK = deepKeys { deepKeys = deepK.take(beamIndices, axis: 0) }
+            if let deepV = deepValues { deepValues = deepV.take(beamIndices, axis: 0) }
         }
+        invalidateBroadcasts()
+        Self.reorderTier(&previousKeys, beamIndices: beamIndices)
+        Self.reorderTier(&previousValues, beamIndices: beamIndices)
+        Self.reorderTier(&currentKeys, beamIndices: beamIndices)
+        Self.reorderTier(&currentValues, beamIndices: beamIndices)
     }
 
     package func physicalRowCount(aliasedLastPrevious: Bool = false) -> Int {
-        let deepRows = deepKeys?.dim(2) ?? 0
+        let deepRows = deepTokenCount
         let previousLimit = aliasedLastPrevious ? max(0, numLayers - 1) : numLayers
         var previousRows = 0
         for layer in 0 ..< previousLimit {
@@ -185,7 +257,11 @@ package final class LastKVSequenceCache {
     }
 
     package func copy() -> LastKVSequenceCache {
-        let cloned = LastKVSequenceCache(uncheckedNumLayers: numLayers, chunkSize: chunkSize)
+        let cloned = LastKVSequenceCache(
+            uncheckedNumLayers: numLayers,
+            chunkSize: chunkSize,
+            deepQuantizedBank: deepQuantizedBank?.copy()
+        )
         cloned.seenTokens = seenTokens
         cloned.deepKeys = deepKeys
         cloned.deepValues = deepValues
@@ -199,6 +275,21 @@ package final class LastKVSequenceCache {
     package func makeLayerAdapters() -> [LastKVLayerCacheAdapter] {
         (0 ..< numLayers).map { LastKVLayerCacheAdapter(sequence: self, layerIndex: $0) }
     }
+
+    private func referenceBatchSize() -> Int? {
+        if let dim = deepQuantizedBank?.innerState().first?.dim(0) { return dim }
+        if let dim = deepKeys?.dim(0) { return dim }
+        if let dim = previousKeys.lazy.compactMap({ $0 }).first?.dim(0) { return dim }
+        return currentKeys.lazy.compactMap({ $0 }).first?.dim(0)
+    }
+
+    private static func reorderTier(_ tensors: inout [MLXArray?], beamIndices: MLXArray) {
+        for layer in tensors.indices {
+            if let value = tensors[layer] {
+                tensors[layer] = value.take(beamIndices, axis: 0)
+            }
+        }
+    }
 }
 
 extension LastKVSequenceCache {
@@ -206,7 +297,22 @@ extension LastKVSequenceCache {
         guard numLayers == configuration.numHiddenLayers, chunkSize == configuration.chunkSize else {
             throw .invalidRequestStructure(details: "LastKV cache geometry does not match model configuration")
         }
-        try validateCurrentChunkLength(seenTokens % chunkSize)
+        let active = seenTokens % chunkSize
+        try validateCurrentChunkLength(active)
+        let expectedDeep = seenTokens - active
+        guard deepTokenCount == expectedDeep else {
+            throw .invalidRequestStructure(
+                details: "LastKV deep history length \(deepTokenCount) disagrees with seenTokens \(seenTokens)"
+            )
+        }
+        if let bank = deepQuantizedBank {
+            try bank.spec.validateHeadDim(configuration.headDim)
+            if let expectedHeadDim = bank.expectedHeadDim, expectedHeadDim != configuration.headDim {
+                throw .invalidRequestStructure(
+                    details: "LastKV quantized deep cache headDim \(expectedHeadDim) disagrees with model headDim \(configuration.headDim)"
+                )
+            }
+        }
     }
 
     private static func isValidKVShape(keys: MLXArray, values: MLXArray) -> Bool {
@@ -232,6 +338,9 @@ extension LastKVSequenceCache {
         guard Self.isValidKVShape(keys: keys, values: values) else {
             throw .invalidRequestStructure(details: "LastKV keys \(keys.shape) and values \(values.shape) shapes are incompatible")
         }
+        if let bank = deepQuantizedBank {
+            try validateQuantizedCompatibility(bank: bank, keys: keys, values: values)
+        }
         let existingLen = currentKeys[layerIndex]?.dim(2) ?? 0
         guard keys.dim(2) <= chunkSize - existingLen else {
             throw .invalidRequestStructure(details: "LastKV current chunk overflow on layer \(layerIndex)")
@@ -241,6 +350,28 @@ extension LastKVSequenceCache {
            let refV = previousValues[layerIndex] ?? currentValues[first] {
             guard Self.matchesNonSequenceDims(refK, keys), Self.matchesNonSequenceDims(refV, values) else {
                 throw .invalidRequestStructure(details: "LastKV append shape mismatch on layer \(layerIndex)")
+            }
+        }
+    }
+
+    private func validateQuantizedCompatibility(
+        bank: LastKVDeepQuantizedBank,
+        keys: MLXArray,
+        values: MLXArray
+    ) throws(BasaltError) {
+        guard keys.dtype == values.dtype,
+              LastKVDeepQuantizedBank.supportedFloatDTypes.contains(keys.dtype) else {
+            throw .invalidRequestStructure(
+                details: "LastKV quantized deep cache requires float16, bfloat16, or float32 keys and values"
+            )
+        }
+        try bank.spec.validateHeadDim(keys.dim(3))
+        try bank.spec.validateHeadDim(values.dim(3))
+        if let expectedHeadDim = bank.expectedHeadDim {
+            guard keys.dim(3) == expectedHeadDim, values.dim(3) == expectedHeadDim else {
+                throw .invalidRequestStructure(
+                    details: "LastKV quantized deep cache expected headDim \(expectedHeadDim)"
+                )
             }
         }
     }
@@ -272,9 +403,13 @@ extension LastKVSequenceCache {
         return true
     }
 
-    private func commitBoundaryChunk() {
-        guard let lastK = currentKeys[numLayers - 1], let lastV = currentValues[numLayers - 1] else { return }
-        if let deepK = deepKeys, let deepV = deepValues {
+    private func commitBoundaryChunk() throws(BasaltError) {
+        guard let lastK = currentKeys[numLayers - 1], let lastV = currentValues[numLayers - 1] else {
+            throw .invalidRequestStructure(details: "LastKV missing final-layer KV at chunk boundary")
+        }
+        if let bank = deepQuantizedBank {
+            try bank.appendChunk(keys: lastK, values: lastV)
+        } else if let deepK = deepKeys, let deepV = deepValues {
             deepKeys = concatenated([deepK, lastK], axis: 2)
             deepValues = concatenated([deepV, lastV], axis: 2)
         } else {
@@ -286,7 +421,9 @@ extension LastKVSequenceCache {
         currentKeys = Array(repeating: nil, count: numLayers)
         currentValues = Array(repeating: nil, count: numLayers)
     }
+}
 
+extension LastKVSequenceCache {
     func trimFromLayerAdapter(layerIndex: Int, count: Int) -> Int {
         guard (0 ..< numLayers).contains(layerIndex) else { return 0 }
         if var broadcast = activeTrim,
@@ -344,15 +481,22 @@ package final class LastKVLayerCacheAdapter: KVCache {
 
     package func innerState() -> [MLXArray] {
         guard (0 ..< sequence.numLayers).contains(layerIndex) else { return [] }
-        var arrays: [MLXArray] = []
-        if layerIndex == sequence.numLayers - 1 {
-            if let deepK = sequence.deepKeys { arrays.append(deepK) }
-            if let deepV = sequence.deepValues { arrays.append(deepV) }
-        }
+        var arrays = deepState()
         if let prevK = sequence.previousKeys[layerIndex] { arrays.append(prevK) }
         if let prevV = sequence.previousValues[layerIndex] { arrays.append(prevV) }
         if let curK = sequence.currentKeys[layerIndex] { arrays.append(curK) }
         if let curV = sequence.currentValues[layerIndex] { arrays.append(curV) }
+        return arrays
+    }
+
+    private func deepState() -> [MLXArray] {
+        guard layerIndex == sequence.numLayers - 1 else { return [] }
+        if let bank = sequence.deepQuantizedBank {
+            return bank.innerState()
+        }
+        var arrays: [MLXArray] = []
+        if let deepK = sequence.deepKeys { arrays.append(deepK) }
+        if let deepV = sequence.deepValues { arrays.append(deepV) }
         return arrays
     }
 
@@ -363,13 +507,17 @@ package final class LastKVLayerCacheAdapter: KVCache {
 
     package var metaState: [String] {
         get {
-            [
+            var meta = [
                 "lastkv-v1",
                 String(layerIndex),
                 String(sequence.numLayers),
                 String(sequence.chunkSize),
                 String(sequence.seenTokens),
             ]
+            if let spec = sequence.deepQuantSpec {
+                meta.append("q\(spec.bits)g\(spec.groupSize)")
+            }
+            return meta
         }
         set {}
     }

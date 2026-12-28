@@ -82,11 +82,8 @@ public struct PulsarQuantizationSpec: Sendable, Equatable {
         bits: Int, groupSize: Int, mode: QuantizationMode = .affine,
         hasBiases: Bool = true, hasGlobalScale: Bool = false
     ) {
-        self.bits = bits
-        self.groupSize = groupSize
-        self.mode = mode
-        self.hasBiases = hasBiases
-        self.hasGlobalScale = hasGlobalScale
+        (self.bits, self.groupSize, self.mode, self.hasBiases, self.hasGlobalScale) =
+            (bits, groupSize, mode, hasBiases, hasGlobalScale)
     }
 }
 
@@ -101,11 +98,8 @@ public struct PulsarDTypeSpec: Sendable, Equatable {
         input: DType, scales: DType, biases: DType?,
         weight: DType = .uint32, additiveBias: DType? = nil
     ) {
-        self.input = input
-        self.scales = scales
-        self.biases = biases
-        self.weight = weight
-        self.additiveBias = additiveBias
+        (self.input, self.scales, self.biases, self.weight, self.additiveBias) =
+            (input, scales, biases, weight, additiveBias)
     }
 }
 
@@ -116,23 +110,16 @@ public struct PulsarDecodeDispatchRequest: Sendable, Equatable {
     public let quantization: PulsarQuantizationSpec
     public let dtypes: PulsarDTypeSpec
     public let hardware: PulsarHardwareProfile
-    public var isGPU: Bool
-    public var useMetal: Bool
-    public var epilogue: Apple9SGMatrixEpilogue
+    public var isGPU = true
+    public var useMetal = true
+    public var epilogue: Apple9SGMatrixEpilogue = .affine
 
     public init(
         rows: Int, columns: Int, outputs: Int,
         quantization: PulsarQuantizationSpec, dtypes: PulsarDTypeSpec, hardware: PulsarHardwareProfile
     ) {
-        self.rows = rows
-        self.columns = columns
-        self.outputs = outputs
-        self.quantization = quantization
-        self.dtypes = dtypes
-        self.hardware = hardware
-        self.isGPU = true
-        self.useMetal = true
-        self.epilogue = .affine
+        (self.rows, self.columns, self.outputs) = (rows, columns, outputs)
+        (self.quantization, self.dtypes, self.hardware) = (quantization, dtypes, hardware)
     }
 
     public func with(
@@ -151,18 +138,37 @@ public struct PulsarDecodeTelemetrySnapshot: Sendable, Codable, Equatable {
     public let smallMRowTableHits: Int
     public let stockFallbackHits: Int
 
-    public var totalNativeHits: Int { apple9SGMatrixHits + smallMRowTableHits }
-    public var totalDispatches: Int { totalNativeHits + stockFallbackHits }
+    public var totalNativeHits: Int {
+        Int(clamping: Int128(max(0, apple9SGMatrixHits)) + Int128(max(0, smallMRowTableHits)))
+    }
+
+    public var totalDispatches: Int {
+        Int(clamping: Int128(max(0, apple9SGMatrixHits)) + Int128(max(0, smallMRowTableHits)) + Int128(max(0, stockFallbackHits)))
+    }
 
     public var nativeHitRate: Double {
-        let total = totalDispatches
-        return total > 0 ? Double(totalNativeHits) / Double(total) : 1.0
+        let nativeSum = Int128(max(0, apple9SGMatrixHits)) + Int128(max(0, smallMRowTableHits))
+        let totalSum = nativeSum + Int128(max(0, stockFallbackHits))
+        guard totalSum > 0 else { return 0.0 }
+        let rate = Double(nativeSum) / Double(totalSum)
+        return rate.isFinite ? min(1.0, max(0.0, rate)) : 0.0
     }
 
     public init(apple9SGMatrixHits: Int = 0, smallMRowTableHits: Int = 0, stockFallbackHits: Int = 0) {
-        self.apple9SGMatrixHits = apple9SGMatrixHits
-        self.smallMRowTableHits = smallMRowTableHits
-        self.stockFallbackHits = stockFallbackHits
+        self.apple9SGMatrixHits = max(0, apple9SGMatrixHits)
+        self.smallMRowTableHits = max(0, smallMRowTableHits)
+        self.stockFallbackHits = max(0, stockFallbackHits)
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let a9 = try c.decode(Int.self, forKey: .apple9SGMatrixHits)
+        let sm = try c.decode(Int.self, forKey: .smallMRowTableHits)
+        let fb = try c.decode(Int.self, forKey: .stockFallbackHits)
+        guard a9 >= 0, sm >= 0, fb >= 0 else {
+            throw DecodingError.dataCorrupted(.init(codingPath: c.codingPath, debugDescription: "PulsarDecodeTelemetrySnapshot counters must be non-negative"))
+        }
+        (apple9SGMatrixHits, smallMRowTableHits, stockFallbackHits) = (a9, sm, fb)
     }
 
     enum CodingKeys: String, CodingKey {
@@ -191,29 +197,17 @@ public enum PulsarDecodeDispatch {
 
         func recordApple9Hit() {
             _ = apple9SGMatrixHits.wrappingAdd(1, ordering: .relaxed)
-            registry.recordKernelHit(
-                PulsarDecodeDispatch.apple9KernelStatusName,
-                category: PulsarDecodeDispatch.kernelCategory,
-                uses64BitOffsets: true
-            )
+            registry.recordKernelHit(PulsarDecodeDispatch.apple9KernelStatusName, category: PulsarDecodeDispatch.kernelCategory, uses64BitOffsets: true)
         }
 
         func recordSmallMHit() {
             _ = smallMRowTableHits.wrappingAdd(1, ordering: .relaxed)
-            registry.recordKernelHit(
-                PulsarDecodeDispatch.smallMKernelStatusName,
-                category: PulsarDecodeDispatch.kernelCategory,
-                uses64BitOffsets: true
-            )
+            registry.recordKernelHit(PulsarDecodeDispatch.smallMKernelStatusName, category: PulsarDecodeDispatch.kernelCategory, uses64BitOffsets: true)
         }
 
         func recordStockFallback(reason: PulsarDecodeFallbackReason) {
             _ = stockFallbackHits.wrappingAdd(1, ordering: .relaxed)
-            registry.recordKernelFallback(
-                PulsarDecodeDispatch.kernelStatusName,
-                category: PulsarDecodeDispatch.kernelCategory,
-                reason: reason.rawValue
-            )
+            registry.recordKernelFallback(PulsarDecodeDispatch.kernelStatusName, category: PulsarDecodeDispatch.kernelCategory, reason: reason.rawValue)
         }
 
         func snapshot() -> PulsarDecodeTelemetrySnapshot {
@@ -492,7 +486,7 @@ extension PulsarDecodeDispatch {
             && weights.biases?.shape == [outputs, expectedGroups]
     }
 
-    private static func executeApple9(_ x: MLXArray, weights: AffineQuantizedWeights) -> MLXArray {
+    fileprivate static func executeApple9(_ x: MLXArray, weights: AffineQuantizedWeights) -> MLXArray {
         let columns = x.dim(-1)
         let rows = x.size / columns
         let outputs = weights.scales.dim(0)
@@ -509,7 +503,7 @@ extension PulsarDecodeDispatch {
         return weights.bias.map { shaped + $0 } ?? shaped
     }
 
-    private static func executeSmallM(_ x: MLXArray, weights: AffineQuantizedWeights) -> MLXArray {
+    fileprivate static func executeSmallM(_ x: MLXArray, weights: AffineQuantizedWeights) -> MLXArray {
         let columns = x.dim(-1)
         let rows = x.size / columns
         let outputs = weights.scales.dim(0)
@@ -535,6 +529,21 @@ extension PulsarDecodeDispatch {
         return layer.weight.shape == [outputs, expectedPacked]
             && layer.scales.shape == [outputs, expectedGroups]
             && biases.shape == [outputs, expectedGroups]
+    }
+
+    package static func projectIfEligible(_ x: MLXArray, layer: Linear) -> MLXArray? {
+        guard Device.defaultDevice() == .gpu,
+              let qLinear = layer as? QuantizedLinear, !qLinear.training,
+              x.ndim > 0, x.dim(-1) > 0, x.size > 0,
+              (1 ... maxDispatchRows).contains(x.size / x.dim(-1)),
+              supportsLayer(qLinear)
+        else { return nil }
+        let weights = AffineQuantizedWeights(qLinear)
+        switch plan(x, weights: weights) {
+        case .apple9SGMatrix: return executeApple9(x, weights: weights)
+        case .smallMRowTable: return executeSmallM(x, weights: weights)
+        case .stockFallback: return nil
+        }
     }
 
     @discardableResult

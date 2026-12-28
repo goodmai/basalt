@@ -277,7 +277,7 @@ struct GenerationLauncher {
             let forwardRuntime = (classicRuntime?.requiresCoDesignForward == true) ? classicRuntime : nil
             return try probed(
                 input, cache: activeCache, parameters: launchParams.lastRowPrefill,
-                layers: activeCache, classicPEFT: forwardRuntime)
+                classicPEFT: forwardRuntime)
         }
         try components.validate(parameters: launchParams)
         var quantizing = lookup
@@ -476,13 +476,11 @@ extension GenerationLauncher {
 
     func probed(
         _ input: LMInput,
-        cache: [any KVCache]?,
+        cache: [any KVCache],
         parameters: GenerateParameters,
-        layers: [any KVCache]? = nil,
         classicPEFT: ClassicPEFTServingRuntime? = nil
     ) throws -> MLXInferenceEngine.GenerationLaunch {
         try components.validate(parameters: parameters)
-        let resolvedCache = try cache ?? context.model.newCache(parameters: parameters)
         var decoding = decodingSettings(
             processor: components.makeProcessor(parameters: parameters),
             parameters: parameters)
@@ -491,8 +489,8 @@ extension GenerationLauncher {
         }
         return uncached(
             try ProbedTokenIterator(
-                input: input, model: context.model, cache: resolvedCache, state: nil, decoding: decoding, classicPEFT: classicPEFT),
-            layers: layers)
+                input: input, model: context.model, cache: cache, state: nil, decoding: decoding, classicPEFT: classicPEFT),
+            layers: cache)
     }
 }
 
