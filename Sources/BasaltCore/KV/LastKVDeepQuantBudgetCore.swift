@@ -182,13 +182,18 @@ extension LastKVDeepQuantBudgetCore {
 
         public init(from decoder: any Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
+            let layers = try c.decode(Int.self, forKey: .numHiddenLayers)
+            let kvHeads = try c.decode(Int.self, forKey: .numKeyValueHeads)
+            let dim = try c.decode(Int.self, forKey: .headDim)
+            let chunk = try c.decode(Int.self, forKey: .chunkSize)
+            let maxPos = try c.decode(Int.self, forKey: .maxPositionEmbeddings)
             do {
                 try self.init(
-                    numHiddenLayers: try c.decode(Int.self, forKey: .numHiddenLayers),
-                    numKeyValueHeads: try c.decode(Int.self, forKey: .numKeyValueHeads),
-                    headDim: try c.decode(Int.self, forKey: .headDim),
-                    chunkSize: try c.decode(Int.self, forKey: .chunkSize),
-                    maxPositionEmbeddings: try c.decode(Int.self, forKey: .maxPositionEmbeddings)
+                    numHiddenLayers: layers,
+                    numKeyValueHeads: kvHeads,
+                    headDim: dim,
+                    chunkSize: chunk,
+                    maxPositionEmbeddings: maxPos
                 )
             } catch let err as BasaltError {
                 throw DecodingError.dataCorrupted(
