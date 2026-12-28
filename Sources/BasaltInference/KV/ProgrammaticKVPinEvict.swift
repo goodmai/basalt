@@ -93,7 +93,11 @@ extension PromptCacheTree {
 
     @discardableResult
     mutating func evictNamespace(_ namespace: String, forcePinned: Bool = false) -> ByteCount {
-        guard let root = roots[namespace] else { return .zero }
+        var freed: ByteCount = .zero
+        if qwenTail?.namespace == namespace {
+            freed += dropQwenTail()
+        }
+        guard let root = roots[namespace] else { return freed }
         if forcePinned {
             var remaining: [PrefixPinRecord] = []
             for record in prefixPins.records {
@@ -105,18 +109,26 @@ extension PromptCacheTree {
             }
             prefixPins.records = remaining
         }
-        return purgeUnpinnedLeaves(under: root)
+        return freed + purgeUnpinnedLeaves(under: root)
     }
 
     @discardableResult
     mutating func evictPrefix(_ tokens: [Int], in namespace: String) -> ByteCount {
-        guard !tokens.isEmpty, let root = roots[namespace] else { return .zero }
+        guard !tokens.isEmpty else { return .zero }
+        var freed: ByteCount = .zero
+        if let tail = qwenTail,
+           tail.namespace == namespace,
+           tail.tokens.starts(with: tokens) || tokens.starts(with: tail.tokens)
+        {
+            freed += dropQwenTail()
+        }
+        guard let root = roots[namespace] else { return freed }
         let path = Self.walk(from: root, along: tokens)
-        guard let last = path.last else { return .zero }
+        guard let last = path.last else { return freed }
         let matched = path.reduce(0) { $0 + $1.used }
-        guard matched == tokens.count else { return .zero }
+        guard matched == tokens.count else { return freed }
         let node = last.used < last.node.tokens.count ? splitNodeForPin(last.node, at: last.used) : last.node
-        return purgeUnpinnedLeaves(under: node)
+        return freed + purgeUnpinnedLeaves(under: node)
     }
 
     @discardableResult

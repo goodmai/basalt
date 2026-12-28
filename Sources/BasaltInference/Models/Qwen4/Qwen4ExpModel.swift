@@ -533,11 +533,9 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Lo
         }
     }
 
-    private func runPrefillPrepare(
-        input: LMInput,
-        cache: [any KVCache],
-        state: LMOutput.State?,
-        prefill: PrefillParameters
+    func runPrefillPrepare(
+        input: LMInput, cache: [any KVCache], state: LMOutput.State?, prefill: PrefillParameters,
+        preserveTrailingSplit: Bool = false, didChunk: (Int) -> Void = { _ in }
     ) throws -> PrepareResult {
         let y = input.text
         let singleRow = y.tokens.ndim <= 1 || (y.tokens.ndim == 2 && y.tokens.dim(0) == 1)
@@ -546,10 +544,7 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Lo
         let total = flatTokens.ndim == 0 ? 0 : flatTokens.dim(-1)
         let activeCache = cache.isEmpty ? nil : cache
         let processed = try withPreparedCache(cache, lengths: y.sequenceLengths) {
-            try runChunkedPrefillWave8(
-                flatTokens: flatTokens, flatMask: flatMask, singleRow: singleRow,
-                total: total, cache: cache, prefill: prefill
-            )
+            try runChunkedPrefillWave8(text: y, cache: cache, prefill: prefill, preserveTrailingSplit: preserveTrailingSplit, didChunk: didChunk)
         }
         if processed > 0 { eval(cache) }
         let tail = processed > 0

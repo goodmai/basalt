@@ -100,6 +100,7 @@ extension MLXInferenceEngine {
         var stepJEPATrace: StepJEPARolloutTrace? = nil
         var isBlockEmitting = false
         var dflashRecorder: ConfidenceMTPRecorder?
+        var reusedTail = false
     }
 
     static func launch(input: LMInput, prompt: CachedPrompt, options: LaunchOptions, context: ModelContext) throws -> GenerationLaunch {
@@ -157,9 +158,9 @@ extension MLXInferenceEngine {
         if let shards = options.ringShards, !carriesMoreThanTokens(input) { return try start.sharded(prompt, shards: shards, keepsCache: options.keepsCache) }
         var launch = try PromptCacheBudget.withPrefillCacheFloor {
             guard options.keepsCache else { return try start.fresh(FreshCache.plan(options: options), batch: options.batch, lookup: options.lookup) }
-            var cachedPrompt = prompt
-            cachedPrompt.prefillScratch = blockedD512Scratch
-            return try start.cached(cachedPrompt, batch: options.batch, lookup: options.lookup, options: options, rows: options.kEqVRow)
+            return try launchCached(
+                start, prompt: prompt, options: options, prefill: launchParams.prefill,
+                scratch: blockedD512Scratch, tailEnabled: allowsTail(input, context, activeScratch))
         }
         launch.stepJEPATrace = StepJEPARolloutEngine.rolloutTraceIfEnabled(input: input, options: options, context: context)
         return launch
@@ -167,6 +168,29 @@ extension MLXInferenceEngine {
 }
 
 extension MLXInferenceEngine {
+    private static func launchCached(
+        _ start: GenerationLauncher,
+        prompt: CachedPrompt,
+        options: LaunchOptions,
+        prefill: PrefillParameters,
+        scratch: PrefillAttentionScratch?,
+        tailEnabled: @autoclosure () -> Bool
+    ) throws -> GenerationLaunch {
+        var cachedPrompt = prompt
+        cachedPrompt.prefillScratch = scratch
+        let usedTail = cachedPrompt.resolveTail(prefill: prefill, enabled: tailEnabled())
+        var launch = try start.cached(
+            cachedPrompt, batch: options.batch, lookup: options.lookup, options: options, rows: options.kEqVRow)
+        launch.reusedTail = usedTail && launch.reusedTokens.rawValue > 0
+        return launch
+    }
+
+    static func allowsTail(_ input: LMInput, _ context: ModelContext, _ scratch: PrefillAttentionScratch?) -> Bool {
+        scratch == nil && context.probe == nil
+            && (context.model as? any Qwen4TailObservable)?.supportsTailCapture == true
+            && !carriesMoreThanTokens(input)
+    }
+
     static func carriesMoreThanTokens(_ input: LMInput) -> Bool {
         input.image != nil || input.video != nil || input.audio != nil
             || input.text.mask.map { !all($0).item(Bool.self) } ?? false

@@ -47,7 +47,7 @@ private final class Qwen4PassiveProbe: ForwardProbe {
     func expertMask(layer: Int) -> MLXArray? { expertMasks[layer] }
 }
 
-private enum Qwen4TestFixtures {
+enum Qwen4TestFixtures {
     static let moeVLConfig = """
         {"model_type": "qwen4_moe", "language_model_only": false,
          "text_config": \(TinyModel.Family.qwen4MoeConfig),

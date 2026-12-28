@@ -110,6 +110,7 @@ enum HybridPrefixSnapshot {
         var state = cache.state
         var headPrefill = prefill
         headPrefill.lastRowLogitsOnly = true
+        var anchors: [PromptCache] = []
         func advance(_ range: Range<Int>) throws -> PromptCache {
             try PHOTONModel.deferringLowerEncoderRelease {
                 let first = range.lowerBound == 0
@@ -120,6 +121,15 @@ enum HybridPrefixSnapshot {
                     if let scratch = plan.prefillScratch {
                         return try scratch.prepare(
                             model: model, input: slice, cache: cache.layers, state: &state, prefill: headPrefill)
+                    }
+                    if plan.tailBudget > 0, first, state == nil, let qwen = model as? any Qwen4TailObservable {
+                        return try qwen.prepareTail(slice, cache: cache, prefill: headPrefill, budget: plan.tailBudget, anchors: &anchors)
+                    }
+                    if reused > 0, range.lowerBound == reused, state == nil,
+                       cache.tailStride != nil, cache.tailSchedule == .fixedStep,
+                       let qwenExp = model as? Qwen4ExpModel
+                    {
+                        return try qwenExp.prepareResumedFixedTail(slice, cache: cache.layers, prefill: headPrefill)
                     }
                     return try model.prepare(slice, cache: cache.layers, state: state, prefill: headPrefill)
                 }
@@ -136,12 +146,12 @@ enum HybridPrefixSnapshot {
             }
         }
         var start = reused
-        var anchors: [PromptCache] = []
         for cut in cuts.sorted() where cut > start && cut < boundary {
             anchors.append(try advance(start ..< cut))
             start = cut
         }
-        return (anchors, try advance(start ..< boundary), boundary, state)
+        let kept = try advance(start ..< boundary)
+        return (anchors, kept, boundary, state)
     }
 
     static let minForkTokens = 32

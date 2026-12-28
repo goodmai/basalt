@@ -16,9 +16,22 @@ extension PromptCacheTree {
     }
 
     func report(namespace: String?) -> PromptCacheReport {
+        var namespaces = roots
+            .filter { namespace == nil || $0.key == namespace }
+            .map(Self.namespaceReport)
+        if let tail = qwenTail, namespace == nil || tail.namespace == namespace {
+            if let index = namespaces.firstIndex(where: { $0.name == tail.namespace }) {
+                namespaces[index].bytes += tail.bytes
+                namespaces[index].snapshots += 1
+            } else {
+                var entry = NamespaceReport(name: tail.namespace, nodes: 0, leaves: 0, tokens: 0, bytes: tail.bytes)
+                entry.snapshots = 1
+                namespaces.append(entry)
+            }
+        }
+        namespaces.sort { $0.name < $1.name }
         var report = PromptCacheReport(
-            budget: byteBudget, bytes: byteCount, evictions: evictions,
-            namespaces: roots.filter { namespace == nil || $0.key == namespace }.sorted { $0.key < $1.key }.map(Self.namespaceReport))
+            budget: byteBudget, bytes: byteCount, evictions: evictions, namespaces: namespaces)
         report.phaseAlignment = inferredPhaseAlignment(namespace: namespace)
         return report
     }
