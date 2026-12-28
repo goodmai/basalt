@@ -1,0 +1,48 @@
+version: "2.2"
+name: cutscene-24gb-balanced
+memory: sequential
+models:
+  director:
+    source: goodmai/gemma-4-12B-it-PV-MACaQ-4bit-MXFP4-MLX
+  master_t2i:
+    source: goodmai/FLUX.3-klein-MXFP6-E3M2-MLX
+    keep: on-demand
+    idle_unload: 120s
+  reference_edit:
+    source: goodmai/FLUX.2-Kontext-MACaQ-MXFP4-MLX
+    keep: on-demand
+    idle_unload: 120s
+  video_flf2v:
+    source: goodmai/LTX-2.5-22B-Distilled-PV-MACaQ-MXFP4-MLX
+    keep: on-demand
+    idle_unload: 120s
+  vae:
+    source: unsloth/FLUX.2-VAE
+    keep: on-demand
+    idle_unload: 120s
+  upscaler:
+    source: basalt-native/4x-ultrasharp-fp16-mlx
+    keep: on-demand
+    idle_unload: 120s
+video:
+  model: video_flf2v
+  vae_tiling: true
+  sta_sparse: true
+  fps: 30
+  frames: 81
+pipeline:
+  answer: director
+  imagine:
+    chain: [master_t2i, reference_edit]
+    upsample_via: director
+    decoder_via: vae
+    kv_cache_references: true
+    steps: 16
+    size: 1344x768
+    format: png
+    teacache_threshold: 0.12
+    on_gpu_busy: queue
+    upscale:
+      model: upscaler
+      steps: 1
+      target_resolution: 1920

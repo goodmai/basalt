@@ -189,25 +189,26 @@ extension MLXInferenceEngine {
             let (source, assistantPlan, loaded) = (staged.source, staged.assistantPlan, staged.loaded)
             let (modelConfig, computedActiveBytes) = (ModelCache.config(at: directory), staged.computedActiveBytes)
             let (specialClosers, capabilities, drafts) = (staged.specialClosers, staged.capabilities, staged.drafts)
-            let keepsState = drafts ? await loaded.perform { $0.mtpDrafter is any StatefulMTPDrafterModel } : false
-            let (transcribes, streaming) = await loaded.perform { ($0.model is any SpeechRecognitionModel, Self.expertStreamingSnapshot($0.model)) }
+            let (keepsState, transcribes, streaming, preservesBoundary) = await loaded.perform {
+                (drafts && $0.mtpDrafter is any StatefulMTPDrafterModel, $0.model is any SpeechRecognitionModel,
+                 Self.expertStreamingSnapshot($0.model), HybridRecurrentCacheEligibility.preservesTemplateBoundary($0.model))
+            }
             let steering = await Self.reasoningEffortSteering(in: loaded)
             let tucker3dCodecs = try Self.loadTucker3DCodecs(at: source)
             let resolvedProfile = ModelProfileRegistry.profile(forModelAt: modelPath)
             let facts = ModelFacts(
                 profile: resolvedProfile, samplingDefaults: SamplingDefaults(generationConfig: ModelCache.generationConfig(at: directory)),
-                controlTokens: ControlTokenGuard(modelDirectory: directory, profileName: resolvedProfile.name, modelType: modelType, modelID: modelPath), specialThinkingClosers: specialClosers,
+                controlTokens: ControlTokenGuard(modelDirectory: directory, profileName: resolvedProfile.name, modelType: modelType, modelID: modelPath),
+                specialThinkingClosers: specialClosers, preservesTemplateBoundary: preservesBoundary,
                 fingerprint: promptCacheDisk == nil ? nil : PromptCacheDiskStore.fingerprint(modelDirectory: source),
                 benchmarkCheckpoint: BenchmarkCheckpoint(snapshot: source.resolvingSymlinksInPath()),
                 description: modelPath, hasMTPDrafter: drafts, mtpDrafterKeepsState: keepsState,
-                expertReserve: streaming.reserve, moESlabShieldBytes: streaming.shield, expertPrefetch: streaming.prefetch, capabilities: capabilities ?? .conservative,
-                imageToken: Self.imageToken(in: modelConfig),
+                expertReserve: streaming.reserve, moESlabShieldBytes: streaming.shield, expertPrefetch: streaming.prefetch,
+                capabilities: capabilities ?? .conservative, imageToken: Self.imageToken(in: modelConfig),
                 transcribesAudio: transcribes, prefillScratch: prefillScratch(at: directory),
                 fusedPrefillD512Plan: FusedPrefillD512Plan.detect(config: modelConfig, nax: PrefillAttentionScratch.deviceHasNAX),
                 ropeStatus: staged.ropeStatus, gaugeRoPE: gaugeRoPE.layout, gaugeRoPECodecs: gaugeRoPE.codecs,
-                tucker3dCodecs: tucker3dCodecs,
-                coDesignHints: CoDesignModelHints(configJSON: modelConfig),
-                reasoningEffortSteering: steering)
+                tucker3dCodecs: tucker3dCodecs, coDesignHints: CoDesignModelHints(configJSON: modelConfig), reasoningEffortSteering: steering)
             guard attach(loaded, facts: facts, epoch: epoch, warming: true) else { return }
             recurrentBaselineNorms.removeAll()
             loadedWeightBytes = (computedActiveBytes, Self.loadedDrafterBytes(drafts: drafts, assistantPlan))
@@ -292,15 +293,16 @@ extension MLXInferenceEngine {
         record(.loadStarted(path: modelDescription))
         let epoch = modelEpoch
         let steering = await Self.reasoningEffortSteering(in: container)
-        let (supportsBatch, specialClosers, streaming) = await container.perform {
-            (BatchedTokenIterator.supportsBatchedDecode($0.model), Self.specialThinkingClosers($0.tokenizer), Self.expertStreamingSnapshot($0.model))
+        let (supportsBatch, specialClosers, streaming, preservesBoundary) = await container.perform {
+            (BatchedTokenIterator.supportsBatchedDecode($0.model), Self.specialThinkingClosers($0.tokenizer),
+             Self.expertStreamingSnapshot($0.model), HybridRecurrentCacheEligibility.preservesTemplateBoundary($0.model))
         }
-        let capabilities = ModelCapabilities.unrestricted.resolving(supportsBatchedDecode: supportsBatch)
         attach(container, facts: ModelFacts(
             profile: profile, samplingDefaults: samplingDefaults, controlTokens: controlTokens,
-            specialThinkingClosers: specialClosers,
+            specialThinkingClosers: specialClosers, preservesTemplateBoundary: preservesBoundary,
             fingerprint: fingerprint, description: modelDescription, expertReserve: streaming.reserve,
-            moESlabShieldBytes: streaming.shield, expertPrefetch: streaming.prefetch, capabilities: capabilities,
+            moESlabShieldBytes: streaming.shield, expertPrefetch: streaming.prefetch,
+            capabilities: .unrestricted.resolving(supportsBatchedDecode: supportsBatch),
             reasoningEffortSteering: steering), epoch: epoch)
     }
 }
@@ -517,21 +519,11 @@ extension MLXInferenceEngine {
                 ?? (UniversalBrainBaseConfiguration.describes(rawConfig) ? UniversalBrainBaseConfiguration.modelType : nil)
             return (true, inferred)
         }
-        if SAM3Loader.isSAM3DBodyYAMLDirectory(directory) {
-            return (true, SAM3DBodyDINOv3Model.dinov3ModelType)
-        }
-        if MagentaRealtime3Configuration.isUpstreamCheckpointDirectory(directory) {
-            return (true, MagentaRealtime3Model.modelType)
-        }
-        if KandinskyImageSR2Loader.isKandinskySR2Directory(directory) {
-            return (true, KandinskyImageSR2Configuration.modelType)
-        }
-        if Flux3KleinLoader.isRealFlux3Directory(directory) {
-            return (true, Flux3KleinConfiguration.modelType)
-        }
-        if Ideogram46Loader.isIdeogram46Directory(directory) {
-            return (true, Ideogram46Configuration.modelType)
-        }
+        if SAM3Loader.isSAM3DBodyYAMLDirectory(directory) { return (true, SAM3DBodyDINOv3Model.dinov3ModelType) }
+        if MagentaRealtime3Configuration.isUpstreamCheckpointDirectory(directory) { return (true, MagentaRealtime3Model.modelType) }
+        if KandinskyImageSR2Loader.isKandinskySR2Directory(directory) { return (true, KandinskyImageSR2Configuration.modelType) }
+        if Flux3KleinLoader.isRealFlux3Directory(directory) { return (true, Flux3KleinConfiguration.modelType) }
+        if Ideogram46Loader.isIdeogram46Directory(directory) { return (true, Ideogram46Configuration.modelType) }
         return (false, nil)
     }
 

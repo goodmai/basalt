@@ -316,11 +316,9 @@ extension FisherQuantHiFloat4Core {
         let s0 = maxAbs > 0.0 ? Float(Double(maxAbs) / 6.0) : 0.0
         guard s0.isFinite, s0 > 0.0 else {
             state.tensorScales[expert] = 0.0
-            if maxAbs > 0.0 {
-                for row in 0 ..< layout.originalRows {
-                    let rowBase = (expert * layout.originalRows + row) * layout.originalColumns
-                    accumulateSkippedMSE(srcRowBase: rowBase, start: 0, count: layout.originalColumns, state: &state)
-                }
+            for row in 0 ..< layout.originalRows {
+                let rowBase = start + row * layout.originalColumns
+                accumulateSkippedMSE(srcRowBase: rowBase, start: 0, count: layout.originalColumns, state: &state)
             }
             return
         }
@@ -362,6 +360,10 @@ extension FisherQuantHiFloat4Core {
 
     fileprivate static func quantizeG2Block(slice: RowScaleSlice, uRow: [Float], fRow: [Float], state: inout QuantizeState) {
         let layout = state.spec.layout
+        if layout.group2Size == 16 && state.fisher == nil {
+            quantizeUnweighted16(slice, uRow, &state)
+            return
+        }
         var vSlice = [Float](repeating: 0.0, count: layout.group2Size)
         var fSlice = state.fisher == nil ? [] : [Float](repeating: 0.0, count: layout.group2Size)
         var maxAbsV: Float = 0.0
@@ -384,10 +386,10 @@ extension FisherQuantHiFloat4Core {
             accumulateSkippedMSE(srcRowBase: slice.srcRowBase, start: slice.g2Col, count: layout.group2Size, state: &state)
             return
         }
-        writeG2Codes(slice: slice, vSlice: vSlice, s2FP16: s2FP16, state: &state)
+        writeG2Codes(slice: slice, vSlice: vSlice.span, s2FP16: s2FP16, state: &state)
     }
 
-    fileprivate static func writeG2Codes(slice: RowScaleSlice, vSlice: [Float], s2FP16: Float16, state: inout QuantizeState) {
+    fileprivate static func writeG2Codes(slice: RowScaleSlice, vSlice: Span<Float>, s2FP16: Float16, state: inout QuantizeState) {
         let layout = state.spec.layout
         let s2Val = Float(s2FP16)
         state.g2Scales[slice.g2OutIdx] = s2FP16.bitPattern
@@ -434,6 +436,20 @@ extension FisherQuantHiFloat4Core {
 }
 
 extension FisherQuantHiFloat4Core {
+    fileprivate static func quantizeUnweighted16(_ slice: RowScaleSlice, _ uRow: [Float], _ state: inout QuantizeState) {
+        var v = SIMD16<Float>(repeating: 0)
+        for i in 0 ..< 16 {
+            v[i] = uRow[slice.g2Col + i] / slice.s1
+        }
+        let scale = Float16(CHALICEQuantizerCore.hiFloat4Scale(v))
+        guard scale.isFinite, scale > 0 else {
+            accumulateSkippedMSE(srcRowBase: slice.srcRowBase, start: slice.g2Col, count: 16, state: &state)
+            return
+        }
+        let values = InlineArray<16, Float> { i in v[i] }
+        writeG2Codes(slice: slice, vSlice: values.span, s2FP16: scale, state: &state)
+    }
+
     fileprivate static func validatePayload(_ tensor: HiFloat4Tensor) throws(FisherQuantError) -> TensorSpec {
         let layout = tensor.layout
         let cfg = HiFloat4Config(group1Size: layout.group1Size, group2Size: layout.group2Size)

@@ -1277,6 +1277,9 @@
 "compose.preset.nemotron_stack.title" = "Nemotron Agent Stack";
 "compose.preset.nemotron_stack.summary" = "Decision 8B routes to Nano 4B on 16–24 GB or Cascade-3 with DFlash2 from 32 GB.";
 "compose.preset.nemotron_stack.badge" = "Compose v3 · Tiered models";
+"compose.preset.cutscene_video.title" = "Cutscene Video Production";
+"compose.preset.cutscene_video.summary" = "Phased 5-stage T2I, reference-locked keyframes, FLF2V, 2x RIFE, and 4x tiled VideoToolbox mastering across 16–96 GB UMA.";
+"compose.preset.cutscene_video.badge" = "5-Stage Cutscene · Phased UMA";
 "pro.observability.title" = "Live Model Observability";
 "pro.observability.disconnected" = "Not connected";
 "pro.observability.refresh" = "Refresh";
