@@ -15,7 +15,7 @@ jobs:
   security-audit:
     name: Security & Dependency Audit
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    runs-on: xcode-27
+    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-24.04' || 'xcode-27' }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -25,9 +25,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Configure Swift toolchain
+        if: github.event_name != 'pull_request'
         uses: ./.github/actions/xcode-toolchain
 
       - name: Install dependencies
+        if: github.event_name != 'pull_request'
         run: |
           brew install jq
       
