@@ -195,7 +195,7 @@ struct LastKVLiveWiringParityTests {
         let snap = registry.snapshot()
         #expect(snap.customKernelHits == stats.totalHits)
         #expect(snap.customKernelFallbacks == 0)
-        #expect(snap.kernels.allSatisfy(\.uses64BitOffsets))
+        #expect(snap.kernels.allSatisfy { $0.uses64BitOffsets })
     }
 
     @Test("Live LastKVModel single-token decode across chunk rollovers hits Metal kernels and matches stock reference")
