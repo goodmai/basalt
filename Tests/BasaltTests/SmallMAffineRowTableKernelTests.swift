@@ -422,3 +422,38 @@ extension SmallMAffineRowTableKernelTests {
         #expect(Self.scaledMaxError(actual, reference) == 0)
     }
 }
+
+extension SmallMAffineRowTableKernelTests {
+    @Test("Narrow BF16 projections preserve stock token IDs across odd and even tiles", arguments: [9, 10, 11, 12])
+    func groupedBF16Reduction(rows: Int) throws {
+        for (columns, outputs) in [(256, 4352), (512, 256), (2048, 256)] {
+            let weights = try Self.makeWeights(outputs: outputs, columns: columns, groupSize: 64, bits: 4, dtype: .bfloat16)
+            let x = Self.makeInput(rows: rows, columns: columns, dtype: .bfloat16, seed: UInt64(1790 + rows))
+            let plan = SmallMAffineRowTablePlan(
+                rows: rows, outputs: outputs, columns: columns, bits: 4, groupSize: 64, dtype: .bfloat16
+            )
+            #expect(plan.usesGroupedReduction)
+            let reference = Self.stockReference(x, weights: weights)
+            let (actual, telemetry) = SmallMAffineRowTableKernel.withTelemetryScope {
+                SmallMAffineRowTableKernel.matmul(x, weights: weights)
+            }
+            eval(actual, reference)
+            #expect(actual.shape == [rows, outputs])
+            #expect(Self.scaledMaxError(actual, reference) <= Self.tolerance(for: .bfloat16))
+            #expect(Self.exactEqual(actual.argMax(axis: -1), reference.argMax(axis: -1)))
+            if Device.defaultDevice() == .gpu {
+                #expect(telemetry.fastQ4G64Hits == 1 && telemetry.fallbackHits == 0)
+            }
+        }
+    }
+
+    @Test("Wide and matrix projections retain the existing SIMD matrix route")
+    func keepMatrixRoute() {
+        for (m, n, k) in [(13, 256, 512), (12, 4096, 4096), (9, 1024, 1024), (12, 256, 4096), (9, 256, 128)] {
+            let plan = SmallMAffineRowTablePlan(
+                rows: m, outputs: n, columns: k, bits: 4, groupSize: 64, dtype: .bfloat16
+            )
+            #expect(plan.variant == .fastQ4G64 && !plan.usesGroupedReduction)
+        }
+    }
+}

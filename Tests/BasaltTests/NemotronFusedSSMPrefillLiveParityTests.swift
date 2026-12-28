@@ -324,16 +324,7 @@ extension NemotronFusedSSMPrefillLiveParityTests {
         #expect(maxDiff <= tolerance, "\(label) maxAbs \(maxDiff) > \(tolerance)")
         let gotIds = argMax(got, axis: -1).asArray(Int.self)
         let expIds = argMax(expected, axis: -1).asArray(Int.self)
-        if got.dtype == .bfloat16, gotIds != expIds {
-            let expRows = expF.reshaped(-1, expected.dim(-1))
-            for row in 0 ..< gotIds.count where gotIds[row] != expIds[row] {
-                let rv = expRows[row].asArray(Float.self)
-                let gap = rv[expIds[row]] - rv[gotIds[row]]
-                #expect(gap <= 2.0 * maxDiff, "\(label) non-tie BF16 argmax mismatch at row \(row): gap \(gap) > 2*maxDiff \(2.0 * maxDiff)")
-            }
-        } else {
-            #expect(gotIds == expIds, "\(label) argmax mismatch")
-        }
+        #expect(gotIds == expIds, "\(label) argmax mismatch")
     }
 }
 

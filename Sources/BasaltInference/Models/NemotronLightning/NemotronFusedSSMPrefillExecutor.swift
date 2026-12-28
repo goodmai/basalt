@@ -320,7 +320,7 @@ enum NemotronFusedSSMPrefillExecutor {
     ) -> (MLXArray, MLXArray) {
         let (b, l, h, _) = x.shape4
         let repeats = plan.numHeads / plan.numGroups
-        let aVal = -MLX.exp(plan.aLog.asType(.float32))
+        let aVal = -MLX.exp(plan.aLog).asType(dt.dtype)
         let dtA = dt * aVal.reshaped(1, 1, h)
         let dtx = dt.reshaped(b, l, h, 1) * x
         let stateType = previousState?.dtype ?? x.dtype

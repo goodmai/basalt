@@ -76,6 +76,51 @@ enum SmallMAffineRowTableMSL {
         extra: dequantHelpers
     )
 
+    static let groupedQ4G64Source = """
+        const ulong M = ulong(basalt_load_u32(meta, 0ul));
+        const ulong N = ulong(basalt_load_u32(meta, 1ul));
+        const ulong K = ulong(basalt_load_u32(meta, 2ul));
+        const ulong row0 = ulong(threadgroup_position_in_grid.y) * ulong(V);
+        const ulong col = ulong(thread_position_in_grid.x) >> 3u;
+        const uint lane = thread_index_in_simdgroup & 7u;
+        const ulong groups = K >> 6u;
+        float result[V] = {};
+        for (ulong g = ulong(lane); g < groups; g += 8ul) {
+            const ulong group = col * groups + g;
+            const float sc = basalt_load_f32(scales, group);
+            const float bi = basalt_load_f32(biases, group);
+            #pragma unroll
+            for (uint part = 0u; part < 8u; ++part) {
+                const uint word = basalt_load_u32(w, group * 8ul + part);
+                float values[8];
+                #pragma unroll
+                for (uint i = 0u; i < 8u; ++i) {
+                    values[i] = smrt_weight<T>(sc, (word >> (4u * i)) & 15u, bi);
+                }
+                #pragma unroll
+                for (uint v = 0u; v < uint(V); ++v) {
+                    const ulong start = min(row0 + v, M - 1ul) * K + g * 64ul + part * 8u;
+                    float partial = 0.0f;
+                    #pragma unroll
+                    for (uint i = 0u; i < 8u; ++i) {
+                        partial += basalt_load_f32(x, start + i) * values[i];
+                    }
+                    result[v] += partial;
+                }
+            }
+        }
+        #pragma unroll
+        for (uint v = 0u; v < uint(V); ++v) {
+            float sum = result[v];
+            sum += simd_shuffle_down(sum, 4);
+            sum += simd_shuffle_down(sum, 2);
+            sum += simd_shuffle_down(sum, 1);
+            if (lane == 0u && row0 + v < M) {
+                out[(row0 + v) * N + col] = static_cast<T>(sum);
+            }
+        }
+        """
+
     static let fastQ4G64Source = """
         constexpr uint BK = 128u;
         constexpr uint SK = 132u;
