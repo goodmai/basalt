@@ -28,9 +28,8 @@ struct ThinkingSplitter: Sendable {
         var segments: [Segment] = []
         while !buffer.isEmpty {
             guard let boundary = nextMarker() else {
-                let held = final ? 0 : MLXInferenceEngine.thinkingMarkerHoldback
-                guard buffer.count > held else { break }
-                let cut = buffer.index(buffer.endIndex, offsetBy: -held)
+                let cut = final ? buffer.endIndex : pendingMarkerStart()
+                guard cut != buffer.startIndex else { break }
                 append(String(buffer[..<cut]), to: &segments)
                 consume(upTo: cut)
                 break
@@ -59,6 +58,15 @@ struct ThinkingSplitter: Sendable {
         let count = buffer.unicodeScalars.distance(from: buffer.startIndex, to: end)
         buffer.removeSubrange(..<end)
         chunkStarts = chunkStarts.compactMap { $0 >= count ? $0 - count : nil }
+    }
+
+    private func pendingMarkerStart() -> String.Index {
+        let tail = buffer.suffix(MLXInferenceEngine.thinkingMarkerHoldback)
+        guard let start = tail.lastIndex(where: { $0 == "<" || $0 == "[" }) else { return buffer.endIndex }
+        let suffix = tail[start...]
+        if !isThinking, MLXInferenceEngine.thinkingOpeners.contains(where: { $0.hasPrefix(suffix) }) { return start }
+        let closers = isThinking ? MLXInferenceEngine.thinkingClosers : MLXInferenceEngine.strayThinkingClosers
+        return specialClosers.isEmpty && closers.contains(where: { $0.hasPrefix(suffix) }) ? start : buffer.endIndex
     }
 
     private func nextMarker() -> Range<String.Index>? {

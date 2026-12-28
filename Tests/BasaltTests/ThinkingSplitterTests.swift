@@ -79,7 +79,26 @@ struct ThinkingSplitterTests {
     @Test("Without the final flush, text that could start a marker stays buffered")
     func holdback() {
         var splitter = ThinkingSplitter(startsThinking: false)
-        #expect(splitter.feed("ab<").isEmpty)
-        #expect(splitter.feed("", final: true) == [.answer("ab<")])
+        #expect(splitter.feed("ab<") == [.answer("ab")])
+        #expect(splitter.feed("", final: true) == [.answer("<")])
+    }
+
+    @Test("Plain text streams immediately and a disproved marker is released")
+    func immediateText() {
+        var splitter = ThinkingSplitter(startsThinking: false)
+        #expect(splitter.feed("Hello") == [.answer("Hello")])
+        #expect(splitter.feed("<thi").isEmpty)
+        #expect(splitter.feed("s [CO") == [.answer("<this ")])
+        #expect(splitter.feed("T_START]plan[/") == [.reasoning("plan")])
+        #expect(splitter.feed("THINK]done") == [.answer("done")])
+    }
+
+    @Test("A special closer must arrive as a whole chunk; its prefix streams immediately")
+    func specialCloserPrefix() {
+        var splitter = ThinkingSplitter(startsThinking: true, specialClosers: ["</think>"])
+        #expect(splitter.feed("plan</thi") == [.reasoning("plan</thi")])
+        #expect(splitter.feed("nk>") == [.reasoning("nk>")])
+        #expect(splitter.feed("</think>").isEmpty)
+        #expect(splitter.feed("answer") == [.answer("answer")])
     }
 }

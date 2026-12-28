@@ -226,6 +226,11 @@ extension ProbedTokenIterator {
         }
         return autoreleasepool {
             let previousY = y
+            let deferFirst = tokenCount < 2 && (maxTokens ?? 0) > 1 && !hasDecodeHook
+                && activeProbe == nil && processor == nil && cache.first is Qwen4GDNCache
+            if deferFirst && tokenCount == 1 {
+                asyncEval([previousY.tokens] + cache.flatMap { $0.innerState() })
+            }
             let prefetchedToken: Int?
             if hasDecodeHook {
                 let resolved = previousY.tokens.item(Int.self)
@@ -236,7 +241,9 @@ extension ProbedTokenIterator {
             }
             let token = step(previous: previousY)
             y = .init(tokens: token)
-            asyncEval([token] + cache.flatMap { $0.innerState() })
+            if !deferFirst || tokenCount != 0 {
+                asyncEval([token] + cache.flatMap { $0.innerState() })
+            }
             if tokenCount % 256 == 0 {
                 MLX.Memory.clearCache()
             }
