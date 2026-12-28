@@ -12,7 +12,7 @@
 
 📖 **モノグラフ 2:** [ニューラルネットワークのファインチューニング手法の時系列進化、2018–2027](docs/monograph/finetune.ja.md)（Aleksei Boklag 著、12 言語対応（[一覧](docs/monograph/README.md)） · チェックリスト [#1075](https://github.com/goodmai/basalt/issues/1075)）
 
-📖 **モノグラフ 3:** [特徴量交互作用と加法モデルによる解釈可能性、2006–2027](docs/monograph/additive.ja.md)（Aleksei Boklag 著、12 言語対応（[一覧](docs/monograph/README.md)） · チェックリスト [#1275](https://github.com/goodmai/basalt/issues/1275)）
+📖 **モノグラフ 3:** [特徴量交互作用と加法モデルによる解釈可能性、2006–2027](docs/monograph/additive.ja.md)（Aleksei Boklag 著、12 言語対応（[一覧](docs/monograph/README.md)） · チェックリスト [#1175](https://github.com/goodmai/basalt/issues/1175)）
 
 📖 **モノグラフ 4:** [モジュラー MoE アーキテクチャ、エキスパートのマージ、グラフティングおよびライフサイクル制御（2024–2027）](docs/monograph/moe-experts.ja.md)（Aleksei Boklag 著、12 言語対応（[一覧](docs/monograph/README.md)） · エピック [#1328](https://github.com/goodmai/basalt/issues/1328)）
 

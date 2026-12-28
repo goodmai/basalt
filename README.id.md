@@ -12,7 +12,7 @@
 
 📖 **Monograf 2:** [Evolusi kronologis metode fine-tuning jaringan saraf, 2018–2027](docs/monograph/finetune.id.md) oleh Aleksei Boklag, dalam 12 bahasa ([semua](docs/monograph/README.md)) · daftar periksa [#1075](https://github.com/goodmai/basalt/issues/1075)
 
-📖 **Monograf 3:** [Interpretabilitas melalui interaksi fitur dan model aditif, 2006–2027](docs/monograph/additive.id.md) oleh Aleksei Boklag, dalam 12 bahasa ([semua](docs/monograph/README.md)) · daftar periksa [#1275](https://github.com/goodmai/basalt/issues/1275)
+📖 **Monograf 3:** [Interpretabilitas melalui interaksi fitur dan model aditif, 2006–2027](docs/monograph/additive.id.md) oleh Aleksei Boklag, dalam 12 bahasa ([semua](docs/monograph/README.md)) · daftar periksa [#1175](https://github.com/goodmai/basalt/issues/1175)
 
 📖 **Monograf 4:** [Arsitektur MoE modular, penggabungan pakar, pencangkokan & kontrol siklus hidup (2024–2027)](docs/monograph/moe-experts.id.md) oleh Aleksei Boklag, dalam 12 bahasa ([semua](docs/monograph/README.md)) · epik [#1328](https://github.com/goodmai/basalt/issues/1328)
 

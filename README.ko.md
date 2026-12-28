@@ -12,7 +12,7 @@
 
 📖 **모노그래프 2:** Aleksei Boklag 저 [신경망 미세 조정 방법의 연대기적 진화, 2018–2027](docs/monograph/finetune.ko.md), 12개 언어 지원([전체 보기](docs/monograph/README.md)) · 체크리스트 [#1075](https://github.com/goodmai/basalt/issues/1075)
 
-📖 **모노그래프 3:** Aleksei Boklag 저 [특성 상호작용과 가법 모델을 통한 해석 가능성, 2006–2027](docs/monograph/additive.ko.md), 12개 언어 지원([전체 보기](docs/monograph/README.md)) · 체크리스트 [#1275](https://github.com/goodmai/basalt/issues/1275)
+📖 **모노그래프 3:** Aleksei Boklag 저 [특성 상호작용과 가법 모델을 통한 해석 가능성, 2006–2027](docs/monograph/additive.ko.md), 12개 언어 지원([전체 보기](docs/monograph/README.md)) · 체크리스트 [#1175](https://github.com/goodmai/basalt/issues/1175)
 
 📖 **모노그래프 4:** Aleksei Boklag 저 [모듈형 MoE 아키텍처, 전문가 병합, 접합(grafting) 및 수명 주기 제어(2024–2027)](docs/monograph/moe-experts.ko.md), 12개 언어 지원([전체 보기](docs/monograph/README.md)) · 에픽 [#1328](https://github.com/goodmai/basalt/issues/1328)
 

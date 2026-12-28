@@ -12,7 +12,7 @@
 
 📖 **Monograph 2:** [Chronological evolution of neural network fine-tuning methods, 2018–2027](docs/monograph/finetune.en.md) by Aleksei Boklag, in 12 languages ([all](docs/monograph/README.md)) · checklist [#1075](https://github.com/goodmai/basalt/issues/1075)
 
-📖 **Monograph 3:** [Interpretability via feature interactions and additive models, 2006–2027](docs/monograph/additive.en.md) by Aleksei Boklag, in 12 languages ([all](docs/monograph/README.md)) · checklist [#1275](https://github.com/goodmai/basalt/issues/1275)
+📖 **Monograph 3:** [Interpretability via feature interactions and additive models, 2006–2027](docs/monograph/additive.en.md) by Aleksei Boklag, in 12 languages ([all](docs/monograph/README.md)) · checklist [#1175](https://github.com/goodmai/basalt/issues/1175)
 
 📖 **Monograph 4:** [Modular MoE architecture, expert merging, grafting & lifecycle control (2024–2027)](docs/monograph/moe-experts.en.md) by Aleksei Boklag, in 12 languages ([all](docs/monograph/README.md)) · epic [#1328](https://github.com/goodmai/basalt/issues/1328)
 
@@ -21,6 +21,10 @@
 📖 **Monograph 6:** [December 2026 Frontier Digest — sub-cubic prefill, sparse attention, sealed KV & safe MoE routing](docs/monograph/frontier-dec2026.en.md) by Aleksei Boklag, in 12 languages ([all](docs/monograph/README.md)) · checklist [#1329](https://github.com/goodmai/basalt/issues/1329)
 
 📖 **Monograph 7:** [3D visualization and projections of weight spaces and MoE architectures (2000–2027)](docs/monograph/weight-viz-3d.en.md) by Aleksei Boklag, in EN & RU ([all](docs/monograph/README.md)) · checklist [#1429](https://github.com/goodmai/basalt/issues/1429)
+
+📖 **Monograph 8:** [Global AI Frontier Review — 19 clusters across 11 languages (Dec 2026–2027)](docs/monograph/frontier-dec2026-2027.ru.md) by Aleksei Boklag, RU source ([all](docs/monograph/README.md)) · checklist [#1714](https://github.com/goodmai/basalt/issues/1714)
+
+📖 **Monograph 9:** [AI in 3D/4D worlds, game engines & spatiotemporal generation (2025–2027)](docs/monograph/worlds-3d-4d.ru.md) by Aleksei Boklag, RU source ([all](docs/monograph/README.md)) · checklist [#1813](https://github.com/goodmai/basalt/issues/1813) · taxonomy [#1312](https://github.com/goodmai/basalt/issues/1312)
 
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
 [![Release v0.24.0](https://img.shields.io/badge/release-v0.24.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.24.0)
