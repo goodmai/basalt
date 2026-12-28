@@ -388,7 +388,7 @@ extension UniversalSourceReader {
         if let modelCfgData = try? Data(contentsOf: modelDir.appending(component: "config.json")),
            let modelJSON = try? JSONSerialization.jsonObject(with: modelCfgData) as? [String: Any] {
             if let macaq = modelJSON["macaq_quantization"] as? [String: Any],
-               let det = detectMACaQ(macaq, bytes: bytes) {
+               let det = try detectMACaQ(macaq, bytes: bytes, at: modelDir) {
                 return det
             }
             if let quant = (modelJSON["quantization"] as? [String: Any]) ?? (modelJSON["quantization_config"] as? [String: Any]) {

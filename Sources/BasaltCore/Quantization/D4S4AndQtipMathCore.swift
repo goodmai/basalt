@@ -63,7 +63,8 @@ public enum D4S4MathCore {
     private struct QuantizeWorkspace {
         let weights: [Float]
         let columns: Int
-        let tableFloats: [Float]
+        let points: [SIMD4<Float>]
+        var selections: [(standard: D4S4LadderSearch.Selection, rms: D4S4LadderSearch.Selection)] = []
         let ladder: [Float]
         var codes: [UInt8]
         var rowScales: [Float]
@@ -187,7 +188,11 @@ public enum D4S4MathCore {
         var ws = QuantizeWorkspace(
             weights: weights,
             columns: columns,
-            tableFloats: table.map(Float.init),
+            points: stride(from: 0, to: table.count, by: 4).map { offset in
+                SIMD4<Float>(
+                    Float(table[offset]), Float(table[offset + 1]),
+                    Float(table[offset + 2]), Float(table[offset + 3]))
+            },
             ladder: ladder,
             codes: [UInt8](repeating: 0, count: rows * codesPerRow),
             rowScales: [Float](repeating: 1, count: rows),
@@ -207,82 +212,46 @@ public enum D4S4MathCore {
 
 extension D4S4MathCore {
     private static func quantizeSingleRow(row: Int, workspace ws: inout QuantizeWorkspace) {
-        let columns = ws.columns
-        let groupsPerRow = columns / D4S4Constants.columnsPerLadderScale
-        let codesPerGroup = D4S4Constants.columnsPerLadderScale / D4S4Constants.valuesPerCode
-        let rowStart = row * columns
-        var groupMax = [Float](repeating: 0, count: groupsPerRow)
-        var rowAbsMax: Float = 0
-        for g in 0 ..< groupsPerRow {
-            let gStart = rowStart + g * D4S4Constants.columnsPerLadderScale
-            var localMax: Float = 0
-            for idx in 0 ..< D4S4Constants.columnsPerLadderScale {
-                localMax = max(localMax, abs(ws.weights[gStart + idx]))
-            }
-            groupMax[g] = localMax
-            rowAbsMax = max(rowAbsMax, localMax)
+        let start = row * ws.columns
+        let scales = rowScales(ws.weights[start ..< start + ws.columns])
+        let groups = ws.columns / D4S4Constants.columnsPerLadderScale
+        var standardGain = 0.0
+        var rmsGain = 0.0
+        ws.selections.removeAll(keepingCapacity: true)
+        for group in 0 ..< groups {
+            let search = D4S4LadderSearch(
+                weights: ws.weights, offset: start + group * D4S4Constants.columnsPerLadderScale,
+                peak: scales.peak, points: ws.points)
+            let standard = search.select(scale: scales.standard, ladder: ws.ladder, peak: scales.peak)
+            let rms = search.select(scale: scales.rms, ladder: ws.ladder, peak: scales.peak)
+            standardGain += Double(standard.gain)
+            rmsGain += Double(rms.gain)
+            ws.selections.append((standard, rms))
         }
-        let rowScale = max(rowAbsMax / 2.0, 1e-6)
-        ws.rowScales[row] = rowScale
-        let codeRowStart = row * (columns / D4S4Constants.valuesPerCode)
-        let ladderRowStart = row * (groupsPerRow / 2)
-        for g in 0 ..< groupsPerRow {
-            let targetRatio = groupMax[g] / (2.0 * rowScale)
-            let ladderIdx = bestLadderIndex(targetRatio: targetRatio, ladder: ws.ladder)
-            if (g & 1) == 0 {
-                ws.ladderIndices[ladderRowStart + (g >> 1)] = UInt8(ladderIdx & 0x0F)
-            } else {
-                ws.ladderIndices[ladderRowStart + (g >> 1)] |= UInt8((ladderIdx & 0x0F) << 4)
-            }
-            let invStep = 1.0 / max(rowScale * ws.ladder[ladderIdx], 1e-12)
-            let gStart = rowStart + g * D4S4Constants.columnsPerLadderScale
-            for sub in 0 ..< codesPerGroup {
-                let cStart = gStart + sub * D4S4Constants.valuesPerCode
-                ws.codes[codeRowStart + g * codesPerGroup + sub] = nearestD4Code(
-                    v0: ws.weights[cStart] * invStep,
-                    v1: ws.weights[cStart + 1] * invStep,
-                    v2: ws.weights[cStart + 2] * invStep,
-                    v3: ws.weights[cStart + 3] * invStep,
-                    table: ws.tableFloats)
+        let useRMS = rmsGain > standardGain
+        ws.rowScales[row] = useRMS ? scales.rms : scales.standard
+        for group in 0 ..< groups {
+            let picked = useRMS ? ws.selections[group].rms : ws.selections[group].standard
+            let byte = (row * groups + group) / 2
+            ws.ladderIndices[byte] |= picked.index << ((group & 1) * 4)
+            let offset = (row * groups + group) * 16
+            for lane in 0 ..< 16 {
+                ws.codes[offset + lane] = picked.codes[lane]
             }
         }
     }
 
-    private static func bestLadderIndex(targetRatio: Float, ladder: [Float]) -> Int {
-        var bestIdx = ladder.count - 1
-        var bestErr = Float.greatestFiniteMagnitude
-        for (idx, val) in ladder.enumerated() {
-            let err = abs(val - targetRatio)
-            if err < bestErr {
-                bestErr = err
-                bestIdx = idx
-            }
+    private static func rowScales(_ row: ArraySlice<Float>) -> (peak: Float, standard: Float, rms: Float) {
+        var peak = Float.leastNormalMagnitude * 16
+        var squares = 0.0
+        for value in row {
+            peak = max(peak, abs(value))
+            squares += Double(value) * Double(value)
         }
-        return bestIdx
-    }
-
-    private static func nearestD4Code(
-        v0: Float,
-        v1: Float,
-        v2: Float,
-        v3: Float,
-        table: [Float]
-    ) -> UInt8 {
-        var bestCode = 0
-        var bestErr = Float.greatestFiniteMagnitude
-        for code in 0 ..< D4S4Constants.codebookSize {
-            let base = code * D4S4Constants.valuesPerCode
-            let d0 = v0 - table[base]
-            let d1 = v1 - table[base + 1]
-            let d2 = v2 - table[base + 2]
-            let d3 = v3 - table[base + 3]
-            let err = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3
-            if err < bestErr {
-                bestErr = err
-                bestCode = code
-            }
-        }
-        return UInt8(bestCode)
+        let rms = (squares / Double(row.count)).squareRoot()
+        let upper = (Float.greatestFiniteMagnitude / 3).nextDown
+        let candidate = Float(min(Double(upper), rms * 1.5))
+        return (peak, min(upper, peak * 0.5), min(upper, max(peak / 3, candidate)))
     }
 }
 

@@ -446,7 +446,7 @@ extension PHOTONUltraFastEvaluator {
         var emitted: [Int] = []
         emitted.reserveCapacity(maxTokens)
         let chunkSize = max(1, model.configuration.chunkFactors.first ?? 1)
-        let canSpeculate = config.enableDFlash4 && drafter != nil
+        let canSpeculate = config.enableDFlash4 && drafter != nil && !model.needsSCBTokenFeedback(in: caches.first)
         while emitted.count < maxTokens {
             emitted.append(pending)
             model.recordDecodedSCBToken(pending, in: caches)

@@ -14,8 +14,12 @@ package enum UzuD4S4Converter {
         guard !shards.isEmpty else {
             throw BasaltError.modelNotFound(identifier: sourceURL.path)
         }
-        try prepareConfigAndSidecars(sourceURL: sourceURL, outputURL: outputURL)
         let specMetadata = try buildSpecMetadata(sourceURL: sourceURL, shards: shards)
+        guard specMetadata.keys.contains(where: { $0.hasSuffix(".spec") }) else {
+            throw BasaltError.modelConfigurationInvalid(
+                path: sourceURL.path, reason: "D4S4 requires an eligible projection outside the embedding and output head")
+        }
+        try prepareConfigAndSidecars(sourceURL: sourceURL, outputURL: outputURL)
         var writer = ShardWriter(directory: outputURL, maxBytes: 5 << 30, metadata: specMetadata)
         var totalBytes: Int64 = 0
         for (idx, shardName) in shards.enumerated() {
@@ -97,6 +101,12 @@ package enum UzuD4S4Converter {
             return false
         }
         let lower = key.lowercased()
+        let path = String(lower.dropLast(".weight".count))
+        guard !CellGemmaQuantizationGuard.isProtectedEmbeddingOrHead(path),
+              let leaf = path.split(separator: ".").last,
+              !["wte", "token_embedding", "output_embedding", "embed_out"].contains(leaf) else {
+            return false
+        }
         return !lower.contains("norm") && !lower.contains("router")
     }
 

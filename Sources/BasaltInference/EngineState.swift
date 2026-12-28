@@ -23,6 +23,7 @@ struct ModelFacts: Sendable {
     var routesExperts: Bool?
     var expertReserve = ByteCount.zero
     var moESlabShieldBytes = ByteCount.zero
+    var expertPrefetch: ContiguousPrefetchHandle?
     var cacheLayout: [String]?
     var supportsMultiTokenForward: Bool?
     var attendsThroughZones = false

@@ -411,16 +411,13 @@ package enum MACaQNativeLoader {
     }
 
     package static func manifest(in directory: URL) throws(BasaltError) -> Manifest? {
-        let configURL = directory.appending(component: "config.json")
-        guard let data = try? Data(contentsOf: configURL),
-              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              json[configKey] != nil else {
-            return nil
-        }
-        guard let manifest = (try? JSONDecoder().decode(WrapperConfig.self, from: data))?.macaqQuantization,
+        guard let config = try NativeCheckpointConfiguration(in: directory),
+              config.fields[configKey] != nil else { return nil }
+        guard let manifest = (try? JSONDecoder().decode(WrapperConfig.self, from: config.data))?.macaqQuantization,
               manifest.version == 1 else {
-            throw .modelConfigurationInvalid(path: configURL.path, reason: "invalid macaq_quantization manifest or unsupported version")
+            throw .modelConfigurationInvalid(path: config.url.path, reason: "invalid macaq_quantization manifest or unsupported version")
         }
+        _ = try MACaQV1Codebook.measure(manifest.codebooks, in: directory)
         return manifest
     }
 
@@ -499,7 +496,8 @@ extension MACaQNativeLoader {
         return (nil, nil)
     }
 
-    private static func validateSpec(_ spec: MACaQLayerSpec, path: String) throws(BasaltError) {
+    static func validateSpec(_ spec: MACaQLayerSpec, path: String) throws(BasaltError) {
+        try MACaQLayerSpec.validateMode(spec.mode, bits: spec.bits, groupSize: spec.groupSize, path: path)
         guard spec.hadamardBlock > 0, (spec.hadamardBlock & (spec.hadamardBlock - 1)) == 0,
               [2, 3, 4, 8].contains(spec.bits), [32, 64, 128].contains(spec.groupSize) else {
             throw .modelConfigurationInvalid(
@@ -514,8 +512,11 @@ extension MACaQNativeLoader {
                     reason: "invalid MACaQ learned-levels spec (bits=\(spec.bits), mode=\(spec.mode))")
             }
         }
+        guard spec.codebookSize != nil || spec.perExpertCodebook != true else {
+            throw .modelConfigurationInvalid(path: path, reason: "per_expert_codebook requires codebook_size")
+        }
         if let cbSize = spec.codebookSize {
-            guard !hasLevels, spec.bits == 4, spec.quantizationMode == .affine,
+            guard !hasLevels, spec.bits == 4, spec.mode == QuantizationMode.affine.rawValue,
                   (1 ... VectorCodebookMetal.maxCodebookSize).contains(cbSize) else {
                 throw .modelConfigurationInvalid(
                     path: path,

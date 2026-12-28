@@ -346,6 +346,34 @@ extension ContiguousExpertPrefetchLiveWiringTests {
             }
         }
     }
+}
+
+extension ContiguousExpertPrefetchLiveWiringTests {
+    @Test("Engine unload closes the retired prefetcher even when the caller is cancelled and retains the container")
+    func engineUnloadClosesRetainedPrefetcher() async throws {
+        let directory = try LivePrefetchTestFixtures.makeQwen3NextFixtureDir()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let container = try #require(try await ExpertStreamingLoader.loadContainer(
+            from: directory, streaming: ExpertStreaming(cacheBytes: ByteCount(1 << 30)),
+            host: LivePrefetchTestFixtures.slotHost, tokenizerLoader: ByteTokenizerLoader()
+        ))
+        let engine = MLXInferenceEngine()
+        await engine.attach(container)
+        let current = await container.perform { ExpertStreamingLoader.store(in: $0.model)?.contiguousPrefetcher }
+        let prefetcher = try #require(current)
+        try #require(await !prefetcher.isClosed)
+        let gate = LivePrefetchBarrierGate()
+        let retire = Task {
+            await gate.enterAndWaitForRelease()
+            await engine.unload()
+        }
+        await gate.waitUntilArrived()
+        retire.cancel()
+        await gate.release()
+        await retire.value
+        #expect(await prefetcher.isClosed)
+        withExtendedLifetime(container) {}
+    }
 
     @Test("In-flight epoch invalidation and cancellation-shielded shutdown tear down safely without leaks or post-shutdown mutation")
     func cancellationAndEpochInvalidationTeardownSafety() async throws {
