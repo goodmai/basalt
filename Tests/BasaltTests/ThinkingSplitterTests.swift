@@ -101,4 +101,14 @@ struct ThinkingSplitterTests {
         #expect(splitter.feed("</think>").isEmpty)
         #expect(splitter.feed("answer") == [.answer("answer")])
     }
+
+    @Test("Nested marker lead characters flush non-matching prefixes and hold only active marker prefixes")
+    func nestedMarkerLeadCharacters() {
+        var splitter = ThinkingSplitter(startsThinking: false)
+        #expect(splitter.feed("<foo<thi") == [.answer("<foo")])
+        #expect(splitter.feed("nk>inside</thi") == [.reasoning("inside")])
+        #expect(splitter.feed("nk>done") == [.answer("done")])
+        #expect(splitter.feed("<|channel><|channel>thought\nmore") == [.answer("<|channel>"), .reasoning("more")])
+        #expect(splitter.feed("<channel|>ok") == [.answer("ok")])
+    }
 }

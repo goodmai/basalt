@@ -126,7 +126,7 @@ public actor MLXInferenceEngine: InferenceEngine {
             try await route(&options, plan, jumpForward: constraint?.fastForward == true, mtpPrefix: claim.mtpPrefix, container: container, epoch: guardState.epoch)
             let blend = plan.blends && guardState.epoch == modelEpoch ? namespace.flatMap { space in cacheBlend.map { ($0, space) } } : nil
             let cuts = resolvedCuts(base: (claim.fork.map { [$0] } ?? []) + anchors, tokens: prompt.tokens, resume: claim.reuse?.reusedTokens ?? 0, boundary: boundary)
-            let target = repeatBoundary(boundary, prompt: prompt, claim: claim, plan: plan, blending: blend != nil, request: request)
+            let target = repeatBoundary(boundary, prompt: prompt, claim: claim, plan: plan, blending: blend != nil, options: options)
             let cached = CachedPrompt(reuse: claim.reuse, cuts: cuts, boundary: target, blend: blend, sharedAHit: claim.sharedAHit, sharedACapture: claim.sharedACapture)
             unreleasedLease = nil
             let launch = try await FWEMRequestContext.$current.withValue(Self.makeFWEMRequestContext(fwem: configuration.fwem, request: request, allowStore: settings.cacheStorePolicy.allowStore)) { try await startLaunch(guardState, prompt: prompt, cached: cached, options: options, leaseID: claim.leaseID) }
@@ -157,15 +157,19 @@ public actor MLXInferenceEngine: InferenceEngine {
         }
     }
 
-    private func repeatBoundary(_ boundary: Int, prompt: PromptInput, claim: CacheClaim, plan: GenerationPlan, blending: Bool, request: GenerationRequest) -> Int {
+    private func repeatBoundary(_ boundary: Int, prompt: PromptInput, claim: CacheClaim, plan: GenerationPlan, blending: Bool, options: LaunchOptions) -> Int {
         let exact = prompt.tokens.count - 1
-        let reserve = observedSnapshotBytes * 2
+        let snapshotBudget = promptCaches.snapshotByteBudget ?? promptCaches.byteBudget
         guard plan.findsAnchors, prompt.media.end == 0, prompt.renderedCount == prompt.tokens.count,
               boundary > 0, boundary < exact, claim.reuse?.reusedTokens == boundary,
               claim.reuse?.cache.layers.contains(where: { $0 is Qwen4GDNCache }) == true,
-              !blending, request.loopRequest == nil, effectiveSearchAnchorLimit() > 0,
-              reserve > 0, promptCaches.byteCount + reserve <= promptCaches.byteBudget,
-              promptCaches.snapshotByteCount + reserve <= (promptCaches.snapshotByteBudget ?? promptCaches.byteBudget)
+              !blending,
+              options.canReserveRepeatedPrefix(
+                  observed: observedSnapshotBytes,
+                  available: promptCaches.byteBudget.remaining(after: promptCaches.byteCount),
+                  availableSnapshots: snapshotBudget.remaining(after: promptCaches.snapshotByteCount)
+              ),
+              effectiveSearchAnchorLimit() > 0
         else { return boundary }
         return exact
     }

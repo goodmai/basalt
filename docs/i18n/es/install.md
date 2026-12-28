@@ -104,7 +104,7 @@ BIN="$(swift build -c release --show-bin-path)/Basalt"
 
 ### Compilación experimental de MLX en modo Release (Apple Silicon)
 
-Tras compilar desde el código fuente y completar el paso de Metal descrito arriba, ejecuta `./scripts/build_mlx_release.sh` desde la raíz del repositorio. La última línea de la salida indica la ruta de la CLI optimizada. Ejecuta ese binario directamente. Si la biblioteca de Metal correspondiente está en otra ubicación, pasa su ruta al script como único argumento.
+Tras compilar desde el código fuente y completar el paso de Metal descrito arriba, ejecuta `./scripts/build_mlx_release.swift` desde la raíz del repositorio. La última línea de la salida indica la ruta de la CLI optimizada. Ejecuta ese binario directamente. Si la biblioteca de Metal correspondiente está en otra ubicación, pasa su ruta al script como único argumento.
 
 Esta compilación opcional define `NDEBUG` para el objetivo de C++ de Metal de MLX a fin de reducir el coste de la validación en cada operación. Desactiva las aserciones de MLX y las comprobaciones del tiempo de vida de los búferes y de los datos de salida. Usa la compilación estándar para depurar resultados incorrectos o errores de memoria. El script usa `.build/mlx-release` y deja intactas las compilaciones habituales de Debug y Release. El rendimiento depende del modelo y del hardware.
 

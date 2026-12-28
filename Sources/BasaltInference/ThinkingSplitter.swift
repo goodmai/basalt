@@ -62,11 +62,17 @@ struct ThinkingSplitter: Sendable {
 
     private func pendingMarkerStart() -> String.Index {
         let tail = buffer.suffix(MLXInferenceEngine.thinkingMarkerHoldback)
-        guard let start = tail.lastIndex(where: { $0 == "<" || $0 == "[" }) else { return buffer.endIndex }
-        let suffix = tail[start...]
-        if !isThinking, MLXInferenceEngine.thinkingOpeners.contains(where: { $0.hasPrefix(suffix) }) { return start }
         let closers = isThinking ? MLXInferenceEngine.thinkingClosers : MLXInferenceEngine.strayThinkingClosers
-        return specialClosers.isEmpty && closers.contains(where: { $0.hasPrefix(suffix) }) ? start : buffer.endIndex
+        for start in tail.indices where MLXInferenceEngine.thinkingMarkerLeadCharacters.contains(tail[start]) {
+            let suffix = tail[start...]
+            if !isThinking, MLXInferenceEngine.thinkingOpeners.contains(where: { $0.hasPrefix(suffix) }) {
+                return start
+            }
+            if specialClosers.isEmpty, closers.contains(where: { $0.hasPrefix(suffix) }) {
+                return start
+            }
+        }
+        return buffer.endIndex
     }
 
     private func nextMarker() -> Range<String.Index>? {

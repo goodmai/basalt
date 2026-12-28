@@ -11,6 +11,7 @@ extension MLXInferenceEngine {
     static let strayThinkingClosers = ["</think>", "<channel|>", "[/THINK]", "[COT_END]"]
     static let prefillThinkingClosers = ["</think>", "<channel|>", "<|channel|>", "[/THINK]", "[COT_END]"]
     static let thinkingMarkerHoldback = (thinkingOpeners + thinkingClosers).map(\.count).max()! - 1
+    static let thinkingMarkerLeadCharacters: Set<Character> = Set((thinkingOpeners + thinkingClosers).compactMap(\.first))
 
     static func firstMarker(_ markers: [String], in text: some StringProtocol) -> Range<String.Index>? {
         markers.compactMap { text.range(of: $0) }.min { $0.lowerBound < $1.lowerBound }

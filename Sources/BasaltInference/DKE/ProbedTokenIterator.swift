@@ -230,8 +230,8 @@ extension ProbedTokenIterator {
         }
         return autoreleasepool {
             let previousY = y
-            let deferFirst = tokenCount < 2 && (maxTokens ?? 0) > 1 && !hasDecodeHook
-                && activeProbe == nil && processor == nil && cache.first is Qwen4GDNCache
+            let deferFirst = tokenCount < 2 && (maxTokens.map { $0 > 1 } ?? true) && !hasDecodeHook
+                && activeProbe == nil && processor == nil && cache.contains { $0 is Qwen4GDNCache }
             if deferFirst && tokenCount == 1 {
                 submit([previousY.tokens] + cache.flatMap { $0.innerState() })
             }

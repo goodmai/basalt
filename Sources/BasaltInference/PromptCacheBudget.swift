@@ -9,6 +9,12 @@ extension ByteCount {
     }
 }
 
+extension LaunchOptions {
+    func canReserveRepeatedPrefix(observed: ByteCount, available: ByteCount, availableSnapshots: ByteCount) -> Bool {
+        keepsCache && loopRequest == nil && observed > 0 && observed <= min(available, availableSnapshots) / 2
+    }
+}
+
 enum PromptCacheBudget {
     static func initial(
         workingSet: ByteCount, activeMemory: ByteCount, expertReserve: ByteCount,
@@ -222,7 +228,7 @@ extension MLXInferenceEngine {
         let (workingSet, activeMemory) = currentWorkingSetAndActive()
         let policy = headroomPolicy(workingSet: workingSet, activeMemory: activeMemory, promptCacheBytes: promptCaches.byteCount)
         let anchors = policy.effectiveHybridAnchors
-        if observedSnapshotBytes > 0, let snapBudget = promptCaches.snapshotByteBudget, snapBudget < observedSnapshotBytes * 2 {
+        if observedSnapshotBytes > 0, let snapBudget = promptCaches.snapshotByteBudget, snapBudget / 2 < observedSnapshotBytes {
             return 0
         }
         return anchors

@@ -87,7 +87,7 @@ BIN="$(swift build -c release --show-bin-path)/Basalt"
 
 ### 실험적 MLX Release 빌드 (Apple Silicon)
 
-위에서 설명한 소스 빌드와 Metal 단계를 마친 후 저장소 루트에서 `./scripts/build_mlx_release.sh`를 실행하세요. 출력의 마지막 줄에 최적화된 CLI 경로가 표시됩니다. 해당 바이너리를 직접 실행하세요. 일치하는 Metal 라이브러리가 다른 위치에 있다면 해당 경로만 스크립트의 인수로 전달하세요.
+위에서 설명한 소스 빌드와 Metal 단계를 마친 후 저장소 루트에서 `./scripts/build_mlx_release.swift`를 실행하세요. 출력의 마지막 줄에 최적화된 CLI 경로가 표시됩니다. 해당 바이너리를 직접 실행하세요. 일치하는 Metal 라이브러리가 다른 위치에 있다면 해당 경로만 스크립트의 인수로 전달하세요.
 
 이 선택적 빌드는 연산마다 발생하는 검증 비용을 줄이기 위해 MLX의 Metal C++ 타깃에 `NDEBUG`를 정의합니다. 이로 인해 MLX 어설션, 버퍼 수명 검사, 출력 데이터 검사가 비활성화됩니다. 잘못된 출력이나 메모리 오류를 디버깅할 때는 표준 빌드를 사용하세요. 스크립트는 `.build/mlx-release`를 사용하며 일반 Debug 및 Release 빌드는 변경하지 않습니다. 성능은 모델과 하드웨어에 따라 달라집니다.
 

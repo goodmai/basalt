@@ -110,10 +110,13 @@ struct ThinkingAnswerBudgetTests {
         #expect(forced.steps == 4)
         #expect(forced.relay.answerTokenCount == 0)
 
+        let declared = GenerationRequest(prompt: "p", maxTokens: 2, tools: [ToolDefinition(name: "lookup")]).reservingThinking()
         let scanned = GenerationRelayTests.run(
-            Setup(request: Self.reserved(answer: 2), scansToolCallText: true),
+            Setup(request: declared, scansToolCallText: true),
             [.chunk("<TOOLCALL>"), .chunk("[{\"name\": \"lookup\","), .chunk(" \"arguments\":"), .chunk(" {}}]"), .chunk("</TOOLCALL>")])
         #expect(scanned.steps == 5)
+        #expect(scanned.transcript == ["call: lookup"])
+        #expect(scanned.calls.first?.arguments == "{}")
         #expect(scanned.relay.answerTokenCount == 0)
     }
 
@@ -209,6 +212,31 @@ struct ThinkingAnswerBudgetTests {
         let rope = ModelRoPEStatus(factor: nil, nativeContext: 131_072, effectiveContext: 131_072)
         #expect(rope.contextOverflowWarning(promptTokens: 129_586, maxTokens: 64) == nil)
         #expect(rope.contextOverflowWarning(promptTokens: 129_586, maxTokens: inflated.maxTokens ?? 0) != nil)
+    }
+}
+
+extension ThinkingAnswerBudgetTests {
+    @Test("An undeclared call spends the answer budget when the scanner emits the rejection")
+    func rejectedCallIsVisibleText() {
+        let run = GenerationRelayTests.run(
+            Setup(request: Self.reserved(answer: 1), scansToolCallText: true),
+            [.chunk(#"<TOOLCALL>[{"name":"lookup","arguments":{}}]</TOOL"#), .chunk("CALL>"), .chunk("extra")])
+        #expect(run.calls.isEmpty)
+        #expect(run.steps == 2)
+        #expect(run.transcript == ["text: \n[tool call to lookup rejected: undeclared]"])
+        #expect(run.relay.answerTokenCount == 1)
+        #expect(run.metadata.finishReason == .length)
+    }
+
+    @Test("A tool scanner passes ordinary text through up to the exact answer limit")
+    func scannedAnswerStopsAtLimit() {
+        let run = GenerationRelayTests.run(
+            Setup(request: Self.reserved(answer: 2), scansToolCallText: true),
+            [.chunk("A"), .chunk("B"), .chunk("C")])
+        #expect(run.steps == 2)
+        #expect(run.transcript == ["text: AB"])
+        #expect(run.relay.answerTokenCount == 2)
+        #expect(run.metadata.finishReason == .length)
     }
 }
 
