@@ -16,7 +16,7 @@ extension GenerationLauncher {
         guard keepsCache else {
             let fresh = ShardedKVCache.replacingFullAttention(try context.model.newCache(parameters: params), shards: shards)
             applyEffortSteering(to: fresh)
-            return try probed(input, cache: fresh, parameters: params.lastRowPrefill, layers: fresh)
+            return try probed(input, cache: fresh, parameters: params.lastRowPrefill)
         }
         let reusable = usableReuse(prompt.reuse)
         let layers = try reusable?.cache.layers ?? context.model.newCache(parameters: params)
