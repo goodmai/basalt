@@ -85,6 +85,12 @@ BIN="$(swift build -c release --show-bin-path)/Basalt"
 "$BIN" serve --model mlx-community/gemma-4-e4b-it-4bit --mcp
 ```
 
+### Build Release MLX eksperimental (Apple Silicon)
+
+Setelah menyelesaikan build dari sumber dan langkah Metal di atas, jalankan `./scripts/build_mlx_release.swift` dari direktori akar repositori. Baris terakhir keluaran skrip menunjukkan lokasi CLI yang telah dioptimalkan. Jalankan biner tersebut secara langsung. Jika pustaka Metal yang sesuai berada di lokasi lain, berikan jalur ke pustaka tersebut sebagai satu-satunya argumen skrip.
+
+Build opsional ini mendefinisikan `NDEBUG` untuk target C++ Metal di MLX guna mengurangi beban validasi pada setiap operasi. Build ini menonaktifkan asersi MLX, pemeriksaan masa pakai buffer, dan pemeriksaan data keluaran. Gunakan build standar saat menelusuri penyebab keluaran yang keliru atau kesalahan memori. Skrip menggunakan `.build/mlx-release` tanpa mengubah build Debug dan Release biasa. Performa bergantung pada model dan perangkat keras.
+
 ### Peluncur satu perintah: `./basalt-claude`
 
 Repositori menyertakan peluncur Swift mandiri yang membangun server (bila perlu), menunggu siap, lalu membuka Claude Code dengan variabel lingkungan lokal khusus sesi tersebut:
