@@ -41,17 +41,55 @@ struct DefaultTokenizerLoader: TokenizerLoader {
 extension MLXInferenceEngine {
     package static func upstreamTokenizer(at directory: URL) async throws -> any Tokenizers.Tokenizer {
         let configuration = LanguageModelConfigurationFromHub(modelFolder: directory)
-        let fallback: Config? = try await configuration.modelType == WhisperModel.modelType ? whisperTokenizerConfig : nil
+        let modelType = try await configuration.modelType
+        let fallback: Config? = modelType == WhisperModel.modelType ? whisperTokenizerConfig : nil
         guard let tokenizerConfig = try await configuration.tokenizerConfig ?? fallback else { throw Tokenizers.TokenizerError.missingConfig }
         let (config, data) = (compatibleChatTemplate(in: tokenizerConfig), compatibleRegexes(in: try await configuration.tokenizerData))
+        guard supportsPostProcessor(data["postProcessor"]) else {
+            throw BasaltError.modelConfigurationInvalid(
+                path: directory.path, reason: "Unsupported or incomplete tokenizer post_processor")
+        }
+        let tokenizer: Tokenizers.PreTrainedTokenizer
         do {
-            return try Tokenizers.PreTrainedTokenizer(tokenizerConfig: config, tokenizerData: data)
+            tokenizer = try Tokenizers.PreTrainedTokenizer(tokenizerConfig: config, tokenizerData: data)
         } catch Tokenizers.TokenizerError.unsupportedTokenizer(let name) {
             guard let cls = ["BPE": "PreTrainedTokenizer", "Unigram": "T5Tokenizer"][data.model.type.string() ?? ""] else {
                 throw Tokenizers.TokenizerError.unsupportedTokenizer(name)
             }
-            return try Tokenizers.PreTrainedTokenizer(tokenizerConfig: standardBPEClass(in: config, className: cls), tokenizerData: data)
+            tokenizer = try Tokenizers.PreTrainedTokenizer(tokenizerConfig: standardBPEClass(in: config, className: cls), tokenizerData: data)
         }
+        if modelType == LastKVModel.modelType {
+            try LastKVCheckpoint.validateMarin(TokenizerBridge(tokenizer), path: directory.path)
+        }
+        return tokenizer
+    }
+
+    static func supportsPostProcessor(_ config: Config) -> Bool {
+        var pending = [config]
+        while let processor = pending.popLast() {
+            switch processor.type.string() {
+            case nil, "ByteLevel":
+                continue
+            case "Sequence":
+                guard let children = processor.processors.array() else { return false }
+                pending.append(contentsOf: children)
+            case "TemplateProcessing":
+                guard let single = processor.single.array(), processor.pair.array() != nil,
+                      !single.contains(where: { $0.Sequence.id.string() == "B" }) else { return false }
+            case "BertProcessing", "RobertaProcessing":
+                guard validProcessorToken(processor.sep), validProcessorToken(processor.cls) else { return false }
+            default:
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func validProcessorToken(_ token: Config) -> Bool {
+        if let pair = token.array() {
+            return pair.count == 2 && pair[0].string() != nil && pair[1].integer(or: -1) >= 0
+        }
+        return token.token() != nil
     }
 
     static func standardBPEClass(in tokenizerConfig: Config, className: String = "PreTrainedTokenizer") -> Config {

@@ -2,6 +2,16 @@ import Foundation
 
 extension TFQ6ReferenceMath {
     public static func decodeMatrixInt8(_ m: TFQ6RefMatrix) throws(TFQ6FormatError) -> [Int8] {
+        try decodeMatrixInt8(m, useScales: false)
+    }
+
+    private static func decodeMatrixInt8(
+        _ m: TFQ6RefMatrix, useScales: Bool
+    ) throws(TFQ6FormatError) -> [Int8] {
+        try m.validateLayout()
+        if useScales {
+            try TFQ6ParsedShard.validateScales(m.scales, su: m.su, sv: m.sv, rows: m.rows, cols: m.cols, name: "matrix")
+        }
         let (nbr, nbc) = (m.rows / 128, m.cols / 128)
         var out = [Int8](repeating: 0, count: m.rows * m.cols)
         var rbOff = 0
@@ -28,7 +38,7 @@ extension TFQ6ReferenceMath {
     }
 
     public static func dequantizeMatrixF32(_ m: TFQ6RefMatrix) throws(TFQ6FormatError) -> [Float] {
-        let wI8 = try decodeMatrixInt8(m)
+        let wI8 = try decodeMatrixInt8(m, useScales: true)
         let (nbr, nbc) = (m.rows / 128, m.cols / 128)
         let effR = m.origRows == 0 ? m.rows : m.origRows
         let effC = m.origCols == 0 ? m.cols : m.origCols
@@ -65,6 +75,9 @@ extension TFQ6ReferenceMath {
         }
     }
 
+}
+
+extension TFQ6ReferenceMath {
     private static func rotateInputRows(x: [Float], rows m: Int, matrix mat: TFQ6RefMatrix) -> [Double] {
         let effC = mat.origCols == 0 ? mat.cols : mat.origCols
         let nbc = mat.cols / 128
@@ -118,7 +131,9 @@ extension TFQ6ReferenceMath {
     public static func gemmA16Reference(x: [Float], m: Int, matrix mat: TFQ6RefMatrix) throws(TFQ6FormatError) -> [Float] {
         let (nbr, nbc) = (mat.rows / 128, mat.cols / 128)
         let effR = mat.origRows == 0 ? mat.rows : mat.origRows
-        let wI8 = try decodeMatrixInt8(mat); let xRot = rotateInputRows(x: x, rows: m, matrix: mat)
+        try mat.validateInput(x, batch: m)
+        let wI8 = try decodeMatrixInt8(mat, useScales: true)
+        let xRot = rotateInputRows(x: x, rows: m, matrix: mat)
         var tmp = [Double](repeating: 0, count: 128); var out = [Float](repeating: 0, count: m * effR)
         for row in 0 ..< m { for br in 0 ..< nbr {
             let unit = Double(try TFQ6RateSpec.spec(forRateX2: mat.rowBlockRates[br]).unitFloat)
@@ -140,7 +155,8 @@ extension TFQ6ReferenceMath {
     public static func gemmA8Reference(x: [Float], m: Int, matrix mat: TFQ6RefMatrix) throws(TFQ6FormatError) -> [Float] {
         let (nbr, nbc) = (mat.rows / 128, mat.cols / 128)
         let effR = mat.origRows == 0 ? mat.rows : mat.origRows
-        let wI8 = try decodeMatrixInt8(mat)
+        try mat.validateInput(x, batch: m)
+        let wI8 = try decodeMatrixInt8(mat, useScales: true)
         let (xI8, xSc) = quantizeRotatedRowsInt8(xRot: rotateInputRows(x: x, rows: m, matrix: mat), m: m, cols: mat.cols)
         var tmp = [Double](repeating: 0, count: 128); var out = [Float](repeating: 0, count: m * effR)
         for row in 0 ..< m { for br in 0 ..< nbr {
@@ -157,5 +173,34 @@ extension TFQ6ReferenceMath {
             finalizeRowBlock(&tmp, out: &out, row: row, br: br, matrix: mat)
         } }
         return out
+    }
+}
+
+private extension TFQ6RefMatrix {
+    func validateLayout() throws(TFQ6FormatError) {
+        guard rows > 0, cols > 0, rows.isMultiple(of: 128), cols.isMultiple(of: 128),
+              UInt32(exactly: rows) != nil, UInt32(exactly: cols) != nil,
+              rows <= Int.max / MemoryLayout<Float>.stride / cols, rowBlockRates.count == rows / 128 else {
+            throw .invalidMetadata(name: "matrix", reason: "invalid dimensions or row block count")
+        }
+        try TFQ6ParsedShard.validateOrigDim(origRows, padded: rows, name: "matrix", axis: "rows")
+        try TFQ6ParsedShard.validateOrigDim(origCols, padded: cols, name: "matrix", axis: "cols")
+        var count = 0
+        for rate in rowBlockRates {
+            let spec = try TFQ6RateSpec.spec(forRateX2: rate)
+            count += (cols / 128) * 64 * spec.totalWords
+        }
+        guard words.count == count else {
+            throw .invalidMetadata(name: "matrix", reason: "expected \(count) packed words, got \(words.count)")
+        }
+    }
+
+    func validateInput(_ x: [Float], batch: Int) throws(TFQ6FormatError) {
+        let width = origCols == 0 ? cols : origCols
+        guard batch >= 0, width > 0, max(rows, cols) > 0,
+              batch <= Int.max / MemoryLayout<Double>.stride / max(rows, cols),
+              x.count / width == batch, x.count.isMultiple(of: width), x.allSatisfy(\.isFinite) else {
+            throw .invalidMetadata(name: "GEMM", reason: "invalid input shape or non-finite activation")
+        }
     }
 }

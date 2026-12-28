@@ -17,13 +17,18 @@ private func deduplicated<T: Hashable>(_ raw: [T]) -> [T] {
 
 public enum GlimmerBackboneSpec: Sendable {
     public static let modelName = "Muse-Glimmer-1.5-30B"
-    public static let textParameters: Int64 = 27_850_000_000
-    public static let layerCount = 52, hiddenSize = 6_656, vocabSize = 202_048, intermediateSize = 26_624
+    public static let textParameters: Int64 = projectionParameters + normParameters + 2 * embedTokenParameters
+    public static let layerCount = 52, hiddenSize = 6_656, vocabSize = 202_048, intermediateSize = 19_968
     public static let attentionHeads = 32, kvHeads = 2, headDim = 128, gqaGroupRatio = 16
     public static let slidingWindowSize = 2_048
     public static let usesFullNoPE = true
     public static let dflash2DrafterBytes: Int64 = 1_870_000_000
     public static let denseBF16TextBytes: Int64 = textParameters * 2
+    package static let embeddingBits = 4, outputHeadBits = 6, vocabularyGroupSize = 64
+    static let projectionParameters = Int64(layerCount * hiddenSize) * Int64(
+        (3 * attentionHeads + 2 * kvHeads) * headDim + 3 * intermediateSize)
+    static let normParameters = Int64(hiddenSize * (4 * layerCount + 1))
+    static let preScaleParameters = Int64(layerCount * (6 * hiddenSize + attentionHeads * headDim + intermediateSize))
     public static let embedTokenParameters: Int64 = Int64(vocabSize) * Int64(hiddenSize)
 }
 
@@ -39,23 +44,32 @@ public enum GlimmerConversionTrack: String, Sendable, Codable, Equatable, CaseIt
     public var maxAllowedPPLDeltaFraction: Double { isThreeBit ? 0.08 : 0.03 }
 
     public var streamedWeightBytes: Int64 {
+        typealias Spec = GlimmerBackboneSpec
+        let denseBytes = Spec.normParameters * 2
+        let matrixElements = Spec.projectionParameters + Spec.embedTokenParameters
         switch self {
-        case .pvMacaq3BitGroup64: 10_900_000_000
-        case .pvMacaq4BitGroup64: 14_200_000_000
-        case .pvMacaqMXFP4: 13_410_000_000
-        case .nativeGGUFQ4K: 14_970_000_000
-        case .nativeGGUFIQ4XS: 14_140_000_000
+        case .nativeGGUFQ4K: return matrixElements / 256 * 144 + denseBytes
+        case .nativeGGUFIQ4XS: return matrixElements / 256 * 136 + denseBytes
+        case .pvMacaq3BitGroup64, .pvMacaq4BitGroup64, .pvMacaqMXFP4:
+            let groupBytes: Int64 = self == .pvMacaqMXFP4 ? 34 : (isThreeBit ? 28 : 36)
+            let projections = Spec.projectionParameters / 64 * groupBytes
+            return projections + 2 * Spec.preScaleParameters + denseBytes + vocabularyBytes(bits: Spec.outputHeadBits)
         }
     }
 
-    public var estimatedOutputBytes: Int64 { streamedWeightBytes }
+    public var estimatedOutputBytes: Int64 { streamedWeightBytes + embedTokensBytes }
 
     public var embedTokensBytes: Int64 {
         switch self {
-        case .pvMacaq3BitGroup64: 588_363_776
-        case .pvMacaq4BitGroup64, .nativeGGUFQ4K: 756_467_712
-        case .pvMacaqMXFP4, .nativeGGUFIQ4XS: 714_441_728
+        case .nativeGGUFQ4K: GlimmerBackboneSpec.embedTokenParameters / 256 * 144
+        case .nativeGGUFIQ4XS: GlimmerBackboneSpec.embedTokenParameters / 256 * 136
+        default: vocabularyBytes(bits: GlimmerBackboneSpec.embeddingBits)
         }
+    }
+
+    private func vocabularyBytes(bits: Int) -> Int64 {
+        let group = Int64(GlimmerBackboneSpec.vocabularyGroupSize)
+        return GlimmerBackboneSpec.embedTokenParameters / group * (group * Int64(bits) / 8 + 4)
     }
 
     public var defaultSourceDiskBytes: Int64 { isNativeGGUF ? 0 : GlimmerBackboneSpec.denseBF16TextBytes }
@@ -260,12 +274,12 @@ extension GlimmerDiskAndMemoryPreflight {
                 offloadedEmbedBytes: 0, residentGPUBytes: 0, status: .exceedsWorkingSet
             )
         }
-        let offloaded = options.offloadEmbedTokensToCPU ? min(embedBytes, streamedBytes) : 0
-        let activeWeights = streamedBytes - offloaded
+        let offloaded = options.offloadEmbedTokensToCPU ? embedBytes : 0
+        let activeWeights = saturatingSum([streamedBytes, embedBytes - offloaded])
         let drafterBytes: Int64 = options.includeDFlash2 ? options.dflash2DrafterBytes : 0
-        let resident = saturatingSum([activeWeights, drafterBytes, options.kvAndScratchBytes])
+        let resident = saturatingSum([activeWeights.value, drafterBytes, options.kvAndScratchBytes])
         let status: GlimmerMemoryPressureStatus
-        if resident.overflowed || resident.value > hardware.metalWorkingSetLimitBytes {
+        if activeWeights.overflowed || resident.overflowed || resident.value > hardware.metalWorkingSetLimitBytes {
             issues.append(.exceedsMetalWorkingSet); status = .exceedsWorkingSet
         } else if resident.value > hardware.pressureWarningBytes {
             issues.append(.metalPressureWarning); status = .pressureWarning
@@ -273,7 +287,7 @@ extension GlimmerDiskAndMemoryPreflight {
             status = .clean
         }
         return GlimmerMemoryFootprint(
-            activeWeightsGPUBytes: activeWeights, dflash2GPUBytes: drafterBytes,
+            activeWeightsGPUBytes: activeWeights.value, dflash2GPUBytes: drafterBytes,
             kvAndScratchBytes: options.kvAndScratchBytes, offloadedEmbedBytes: offloaded,
             residentGPUBytes: resident.value, status: status
         )

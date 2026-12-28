@@ -14,6 +14,7 @@ struct ThinkingSplitter: Sendable {
     private var dropsNewline = false
     private var buffer = ""
     private var chunkStarts: [Int] = []
+    private var continuesAnswer = false
 
     init(startsThinking: Bool, specialClosers: Set<String> = [], reopens: Bool = true) {
         isThinking = startsThinking
@@ -56,6 +57,7 @@ struct ThinkingSplitter: Sendable {
 
     private mutating func consume(upTo end: String.Index) {
         let count = buffer.unicodeScalars.distance(from: buffer.startIndex, to: end)
+        continuesAnswer = false
         buffer.removeSubrange(..<end)
         chunkStarts = chunkStarts.compactMap { $0 >= count ? $0 - count : nil }
     }
@@ -111,5 +113,29 @@ struct ThinkingSplitter: Sendable {
         guard !visible.isEmpty else { return }
         trimsAnswerStart = false
         segments.append(.answer(visible))
+    }
+}
+
+extension ThinkingSplitter {
+    mutating func markAnswerEmitted() {
+        continuesAnswer = !isThinking && !buffer.isEmpty
+    }
+
+    mutating func releaseLiteral(before text: String, final: Bool) -> [(text: String, continuesAnswer: Bool)] {
+        guard !isThinking, !buffer.isEmpty, final || !text.isEmpty else { return [] }
+        let candidate = buffer + text.prefix(MLXInferenceEngine.thinkingMarkerHoldback + 1)
+        func matches(_ marker: String) -> Bool {
+            candidate.hasPrefix(marker) || !final && marker.hasPrefix(candidate)
+        }
+        if MLXInferenceEngine.thinkingOpeners.contains(where: matches) { return [] }
+        if specialClosers.isEmpty && MLXInferenceEngine.strayThinkingClosers.contains(where: matches) { return [] }
+        let scalars = Array(buffer.unicodeScalars)
+        let starts = [0] + chunkStarts.filter { $0 > 0 }
+        let pieces = zip(starts, starts.dropFirst() + [scalars.count]).map { start, end in
+            (String(String.UnicodeScalarView(scalars[start..<end])), start == 0 && continuesAnswer)
+        }
+        consume(upTo: buffer.endIndex)
+        trimsAnswerStart = false
+        return pieces
     }
 }

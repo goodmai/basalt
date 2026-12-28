@@ -16,6 +16,20 @@ package struct TFQ6EncodedMatrix {
 }
 
 package enum TFQ6EncoderMetal {
+    static func paddedShape(_ shape: [Int]) throws(TFQ6FormatError) -> (rows: Int, cols: Int) {
+        let limit = Int(Int32.max)
+        guard shape.count == 2, shape.allSatisfy({ (1 ... limit).contains($0) }) else {
+            throw .invalidMetadata(name: "matrix", reason: "expected a nonempty two-dimensional weight")
+        }
+        let rows = TFQ6Constants.padTo128(shape[0])
+        let cols = TFQ6Constants.padTo128(shape[1])
+        let tiles = (rows / 128) * (cols / 128) * 64
+        guard rows <= limit, cols <= limit, tiles <= limit / 32 else {
+            throw .overlapOrOverflow(section: "TFQ6 encoder grid")
+        }
+        return (rows, cols)
+    }
+
     package static func encodeMatrix(
         _ weight: MLXArray,
         rateX2: Int,
@@ -24,10 +38,9 @@ package enum TFQ6EncoderMetal {
         randomizeSigns: Bool = true
     ) throws(TFQ6FormatError) -> TFQ6EncodedMatrix {
         _ = try TFQ6RateSpec.spec(forRateX2: rateX2)
+        let (rPad, cPad) = try paddedShape(weight.shape)
         let origR = weight.dim(0)
         let origC = weight.dim(1)
-        let rPad = TFQ6Constants.padTo128(origR)
-        let cPad = TFQ6Constants.padTo128(origC)
         var wF32 = contiguous(weight.asType(.float32))
         var suArr: MLXArray?
         var svArr: MLXArray?

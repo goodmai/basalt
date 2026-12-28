@@ -169,11 +169,15 @@ struct GGUFGlimmerFastKernelsTests {
                 Self.expectTelemetryHit(telemetry, type: type, rows: rows)
                 if rows <= 16 || GGUFGlimmerFastKernels.isApple9OrNewer() {
                     let paired = rows == 1 && type == .q4K && GGUFGlimmerFastKernels.supportsPairedDecode
-                    let name = paired ? "gguf_glimmer_q4k_paired_decode" : "gguf_glimmer_\(type.rawValue)"
+                    let verifying = rows == 2 && type == .q4K && GGUFGlimmerFastKernels.supportsPairedDecode
+                    let name = if paired { "gguf_glimmer_q4k_paired_decode" }
+                    else if verifying { "gguf_glimmer_q4k_paired_verify" }
+                    else { "gguf_glimmer_\(type.rawValue)" }
                     let kernels = registry.snapshot().kernels
                     try #require(kernels.count == 1)
                     let entry = try #require(kernels.first { $0.name == name })
                     #expect(telemetry.q4KPairedDecodeHits == (paired ? 1 : 0))
+                    #expect(telemetry.q4KPairedVerifyHits == (verifying ? 1 : 0))
                     #expect(entry.category == "gguf" && entry.uses64BitOffsets)
                     #expect(entry.hitCount == 1)
                 }

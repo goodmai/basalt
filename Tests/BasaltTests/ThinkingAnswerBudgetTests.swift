@@ -216,6 +216,112 @@ struct ThinkingAnswerBudgetTests {
 }
 
 extension ThinkingAnswerBudgetTests {
+    @Test("A split opener cannot spend the single answer token", arguments: [false, true])
+    func splitOpenerDoesNotConsumeAnswer(scanning: Bool) {
+        let run = GenerationRelayTests.run(
+            Setup(request: Self.reserved(answer: 1), scansToolCallText: scanning),
+            [.chunk("<thi"), .chunk("nk>"), .chunk("plan"), .chunk("</think>"), .chunk("Z"), .chunk("Q")])
+        #expect(run.transcript == ["reasoning: plan", "text: Z"])
+        #expect(run.steps == 5)
+        #expect(run.relay.answerTokenCount == 1)
+        #expect(run.metadata.finishReason == .length)
+    }
+
+    @Test("A closing marker and visible answer in one chunk spend one token", arguments: [false, true])
+    func answerInClosingChunk(scanning: Bool) {
+        let run = GenerationRelayTests.run(
+            Setup(request: Self.reserved(answer: 1), startsThinking: true, scansToolCallText: scanning),
+            [.chunk("plan</thi"), .chunk("nk>\nZ"), .chunk("Q")])
+        #expect(run.transcript == ["reasoning: plan", "text: Z"])
+        #expect(run.steps == 2)
+        #expect(run.relay.answerTokenCount == 1)
+        #expect(run.metadata.finishReason == .length)
+    }
+
+    @Test("A stray closer is hidden even with no tool scanner")
+    func strayCloserIsNotAnAnswer() {
+        let run = GenerationRelayTests.run(
+            Setup(request: Self.reserved(answer: 1)), [.chunk("</think>"), .chunk("Z"), .chunk("Q")])
+        #expect(run.transcript == ["text: Z"])
+        #expect(run.steps == 2)
+        #expect(run.relay.answerTokenCount == 1)
+    }
+
+    @Test("A literal split marker candidate respects the original answer boundaries", arguments: [false, true])
+    func literalPrefixKeepsTokenBoundaries(scanning: Bool) {
+        let run = GenerationRelayTests.run(
+            Setup(request: Self.reserved(answer: 1), scansToolCallText: scanning),
+            [.chunk("<thi"), .chunk("n"), .chunk("g"), .chunk("Q")])
+        #expect(run.transcript == ["text: <thi"])
+        #expect(run.relay.answerTokenCount == 1)
+        #expect(run.metadata.finishReason == .length)
+    }
+
+    @Test("The final unresolved prefix is visible text, even after a closing marker")
+    func literalAtEndOfStream() {
+        let run = GenerationRelayTests.run(
+            Setup(request: Self.reserved(answer: 2), startsThinking: true),
+            [.chunk("plan</think><thi"), .chunk("n")])
+        #expect(run.transcript == ["reasoning: plan", "text: <thin"])
+        #expect(run.relay.answerTokenCount == 2)
+        #expect(run.metadata.finishReason == .length)
+    }
+
+    @Test("The held suffix of a visible token never spends a second token")
+    func literalSuffixAlreadyCounted() {
+        let run = GenerationRelayTests.run(
+            Setup(request: Self.reserved(answer: 2)), [.chunk("A<thi"), .chunk("s"), .chunk("Q")])
+        #expect(run.transcript == ["text: A<this"])
+        #expect(run.relay.answerTokenCount == 2)
+        #expect(run.steps == 2)
+    }
+
+    @Test("A stop string leaves preceding answer text accounted and keeps stop precedence")
+    func textBeforeStopCounts() {
+        let run = GenerationRelayTests.run(
+            Setup(request: Self.reserved(answer: 1), stopStrings: ["<END>"]),
+            [.chunk("Z<END>"), .chunk("Q")])
+        #expect(run.transcript == ["text: Z"])
+        #expect(run.relay.answerTokenCount == 1)
+        #expect(run.metadata.finishReason == .stop)
+    }
+
+    @Test("A literal lead held by both scanners retains its own answer slot")
+    func literalLeadReleasedFromToolScanner() {
+        for (style, lead) in [(TextToolCallStyle.nemotron, "<"), (.gigaChat, "<"), (.aliceAI, "["), (.drTulu, "<")] {
+            for next in ["Z", ""] {
+                let run = GenerationRelayTests.run(
+                    Setup(request: Self.reserved(answer: 1), textToolCallStyle: style),
+                    [.chunk(lead), .chunk(next)])
+                #expect(run.transcript == ["text: \(lead)"])
+                #expect(run.relay.answerTokenCount == 1)
+                #expect(run.metadata.finishReason == .length)
+            }
+        }
+    }
+
+    @Test("A partial tool prefix can span several reasoning-marker chunks before becoming literal")
+    func splitToolCandidateIsLiteral() {
+        for (style, lead, second) in [(TextToolCallStyle.aliceAI, "[", "T"), (.gigaChat, "<", "|"), (.drTulu, "<", "t")] {
+            let run = GenerationRelayTests.run(
+                Setup(request: Self.reserved(answer: 2), textToolCallStyle: style),
+                [.chunk(lead), .chunk(second), .chunk("!"), .chunk("Q")])
+            #expect(run.transcript == ["text: \(lead)\(second)"])
+            #expect(run.relay.answerTokenCount == 2)
+            #expect(run.metadata.finishReason == .length)
+        }
+    }
+
+    @Test("A tool opener split across the thinking splitter and scanner stays hidden")
+    func splitToolCallIsNotAnAnswer() {
+        let request = GenerationRequest(prompt: "p", maxTokens: 1, tools: [ToolDefinition(name: "lookup")]).reservingThinking()
+        let run = GenerationRelayTests.run(
+            Setup(request: request, scansToolCallText: true),
+            [.chunk("<"), .chunk("TOOLCALL>"), .chunk(#"[{"name":"lookup","arguments":{}}]"#), .chunk("</TOOLCALL>")])
+        #expect(run.transcript == ["call: lookup"])
+        #expect(run.relay.answerTokenCount == 0)
+    }
+
     @Test("An undeclared call spends the answer budget when the scanner emits the rejection")
     func rejectedCallIsVisibleText() {
         let run = GenerationRelayTests.run(

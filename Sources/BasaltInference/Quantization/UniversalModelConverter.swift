@@ -49,7 +49,9 @@ package struct UniversalModelConverter: ModelConversionService, Sendable {
     ) async throws -> ModelConversionPlan {
         let srcURL = try Self.resolveDirectory(source, cacheRoot: cacheRoot)
         let detected = try UniversalSourceReader.detect(at: srcURL)
-        let estBytes = try Self.plannedOutputBytes(detected, target: target, budgetGB: budgetGB)
+        let glimmer = target.supportsGlimmerTextOnly ? (try? GlimmerConversionGate.detect(sourceURL: srcURL)) : nil
+        let estBytes = try glimmer?.estimatedTextBytes(target: target)
+            ?? Self.plannedOutputBytes(detected, target: target, budgetGB: budgetGB)
         let resources = await SystemProfiler().detectResources()
         let availBytes = resources.availableRAM
         let calibrated = pvTune || qatRefine
@@ -74,7 +76,7 @@ package struct UniversalModelConverter: ModelConversionService, Sendable {
             sourceId: source, sourceFormat: detected.format, target: target.specString,
             supportsPVTune: target.supportsPVTune, footprint: footprint, warnings: warnings)
         plan.supportsQAT = target.supportsQAT
-        plan.supportsTextOnly = target.supportsGlimmerTextOnly && (try? GlimmerConversionGate.detect(sourceURL: srcURL)) != nil
+        plan.supportsTextOnly = glimmer != nil
         return plan
     }
 

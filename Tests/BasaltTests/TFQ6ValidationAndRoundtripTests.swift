@@ -230,3 +230,16 @@ extension TFQ6ValidationAndRoundtripTests {
         }
     }
 }
+
+extension TFQ6ValidationAndRoundtripTests {
+    @Test("TFP6 encoder validates dimensions and Metal grid before creating buffers")
+    func encoderGeometry() throws {
+        for shape in [[], [128], [1, 128, 128], [128, 0], [-1, 128], [Int.max, 1], [1, Int(Int32.max)], [131_072, 131_072]] {
+            #expect(throws: TFQ6FormatError.self) { try TFQ6EncoderMetal.paddedShape(shape) }
+        }
+        let nearLimit = try TFQ6EncoderMetal.paddedShape([131_071, 130_944])
+        #expect(nearLimit.rows == 131_072 && nearLimit.cols == 130_944)
+        let small = try TFQ6EncoderMetal.paddedShape([1, 129])
+        #expect(small.rows == 128 && small.cols == 256)
+    }
+}

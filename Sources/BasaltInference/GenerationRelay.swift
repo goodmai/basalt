@@ -48,6 +48,7 @@ struct GenerationRelay: Sendable {
     private var stoppedOnRepetition = false
     private var stoppedOnStopString = false
     private var answerTokens = 0
+    private var heldToolLead: [(text: String, continuesAnswer: Bool)] = []
     private var insideFrame = false
 
     init(_ setup: Setup) {
@@ -95,7 +96,9 @@ struct GenerationRelay: Sendable {
         }
         onyxTail += drainOnyxReasoning()
         let trailing = stopper?.finish() ?? ""
-        let chunks = onyxTail + route(splitter.feed(trailing, final: true)) + gate.admit(scanner?.finish() ?? [])
+        let visible = feedAnswer(trailing, final: true)
+        let tail = gate.admit(scanner?.finish() ?? [])
+        let chunks = onyxTail + visible + accountScanned(tail)
         guard let forcedTool = setup.forcedTool else { return chunks }
         let arguments = forcedArguments.trimmingCharacters(in: .whitespacesAndNewlines)
         if (try? JSONSerialization.jsonObject(with: Data(arguments.utf8))) is [String: Any] {
@@ -201,25 +204,71 @@ extension GenerationRelay {
     private mutating func handleChunk(_ raw: String, prefix: [StreamChunk]) -> (chunks: [StreamChunk], stops: Bool) {
         tokenCount += 1
         let (text, hit) = stopper?.feed(raw) ?? (raw, nil)
-        let wasThinking = splitter.isThinking
-        let chunks = prefix + route(splitter.feed(text))
+        let chunks = prefix + feedAnswer(text)
         if hit != nil {
             stoppedOnStopString = true
             return (chunks, true)
-        }
-        let showsText = setup.forcedTool == nil && (scanner == nil || chunks.contains { if case .text = $0 { true } else { false } })
-        if showsText, !wasThinking, !splitter.isThinking, answerTokens > 0 || !text.allSatisfy(\.isNewline) {
-            answerTokens += 1
-            insideFrame = false
         }
         if gate.isSaturated || setup.alarm.isTripped || setup.ringFailure?.isTripped == true || answerIsFull { return (chunks, true) }
         stoppedOnRepetition = repetition?.shouldStop(after: text) == true
         return (chunks, stoppedOnRepetition)
     }
+}
+
+extension GenerationRelay {
+    private mutating func feedAnswer(_ text: String, final: Bool = false) -> [StreamChunk] {
+        var chunks: [StreamChunk] = []
+        let fragments = splitter.releaseLiteral(before: text, final: final)
+        if !fragments.isEmpty { heldToolLead.removeAll(keepingCapacity: true) }
+        for fragment in fragments {
+            let visible = route([.answer(fragment.text)])
+            if visible.isEmpty && scanner != nil {
+                heldToolLead.append(fragment)
+            } else {
+                chunks += accountScanned(visible, continued: fragment.continuesAnswer)
+            }
+            if answerIsFull { return chunks }
+        }
+        let current = route(splitter.feed(text, final: final))
+        let count = answerTokens
+        let visible = accountScanned(current)
+        if answerTokens > count { splitter.markAnswerEmitted() }
+        return chunks.isEmpty ? visible : chunks + visible
+    }
+
+    private mutating func accountScanned(_ chunks: [StreamChunk], continued: Bool = false) -> [StreamChunk] {
+        guard !chunks.isEmpty else { return [] }
+        if !heldToolLead.isEmpty {
+            defer { heldToolLead.removeAll(keepingCapacity: true) }
+            if case .text(let text) = chunks[0] {
+                var prefix = ""
+                for lead in heldToolLead {
+                    prefix += lead.text
+                    guard text.hasPrefix(prefix) else { break }
+                    if !lead.continuesAnswer { countAnswer() }
+                    if answerIsFull { return [.text(prefix)] }
+                    if text == prefix { return chunks }
+                }
+            }
+        }
+        if !continued && chunks.contains(where: isVisibleAnswer) { countAnswer() }
+        return chunks
+    }
+
+    private func isVisibleAnswer(_ chunk: StreamChunk) -> Bool {
+        guard case .text(let visible) = chunk, !visible.isEmpty else { return false }
+        return answerTokens > 0 || !visible.allSatisfy(\.isNewline)
+    }
+
+    private mutating func countAnswer() {
+        guard !answerIsFull else { return }
+        answerTokens += 1
+        insideFrame = false
+    }
 
     private mutating func called(_ chunk: StreamChunk) -> (chunks: [StreamChunk], stops: Bool) {
         let trailing = stopper?.finish() ?? ""
-        var chunks = route(splitter.feed(trailing, final: true))
+        var chunks = feedAnswer(trailing, final: true)
         if case .toolCall = chunk {
             scanner?.discardPendingToolCallMarker()
         }

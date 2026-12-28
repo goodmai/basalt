@@ -5,13 +5,20 @@ import MLXLMCommon
 import MLXNN
 
 package enum HFBlockFP8NativeLoader {
-    private static let supportedFP8Formats: Set<String> = ["e4m3", "e4m3fn", "float8_e4m3fn"]
     private static let companionSuffixes = [
         ".weight_scale_inv",
         ".weight_scale",
         ".input_scale",
         ".activation_scale",
     ]
+
+    package static func resolveFP8Format(_ raw: String) -> FP8Format? {
+        switch raw.lowercased() {
+        case "e4m3", "e4m3fn", "float8_e4m3fn": .e4m3fn
+        case "e5m2", "float8_e5m2": .e5m2
+        default: nil
+        }
+    }
 
     package static func isBlockFP8Checkpoint(at directory: URL) -> Bool {
         let configURL = directory.appending(component: "config.json")
@@ -24,7 +31,7 @@ package enum HFBlockFP8NativeLoader {
         guard !hasNativeMLXQuantization(json),
               let parsed = try? HFExternalQuantParser.parse(configData: configData, path: configURL.path),
               case .standaloneFP8(let fp8Config) = parsed,
-              supportedFP8Formats.contains(fp8Config.fmt.lowercased()) else {
+              resolveFP8Format(fp8Config.fmt) != nil else {
             return false
         }
         return UniversalSourceReader.hasWeightScaleInv(in: directory)
@@ -67,6 +74,7 @@ package enum HFBlockFP8NativeLoader {
                         tensor,
                         scaleInv: scale,
                         blockSize: config.weightBlockSize,
+                        fmt: config.fmt,
                         dtype: dtype
                     )
                     eval(deq)
@@ -129,10 +137,10 @@ extension HFBlockFP8NativeLoader {
                 reason: "checkpoint is not a standalone HF FP8 checkpoint"
             )
         }
-        guard supportedFP8Formats.contains(fp8Config.fmt.lowercased()) else {
+        guard resolveFP8Format(fp8Config.fmt) != nil else {
             throw BasaltError.modelConfigurationInvalid(
                 path: path,
-                reason: "unsupported HF FP8 format '\(fp8Config.fmt)'; expected e4m3"
+                reason: "unsupported HF FP8 format '\(fp8Config.fmt)'; expected e4m3 or e5m2"
             )
         }
         return fp8Config
@@ -228,6 +236,7 @@ private struct PendingBlockFP8 {
 
 private struct ShardPartitionContext {
     let config: HFStandaloneFP8Config
+    let format: FP8Format
     let dtype: DType
     let model: any LanguageModel
     let leafModules: [String: Module]
@@ -280,8 +289,14 @@ extension HFBlockFP8NativeLoader {
         let manifest = try SafetensorsIndexResolver.resolve(in: directory)
         var companions = ShardCompanions(shards: manifest.shardURLs, allowedKeysByShard: manifest.allowedKeysByShard)
         try companions.validateNoDuplicateKeys(path: directory.path)
+        guard let fp8Format = resolveFP8Format(config.fmt) else {
+            throw BasaltError.modelConfigurationInvalid(
+                path: directory.path,
+                reason: "unsupported HF FP8 format '\(config.fmt)'; expected e4m3 or e5m2"
+            )
+        }
         let leafModules = Dictionary(model.leafModules().flattened(), uniquingKeysWith: { first, _ in first })
-        let ctx = ShardPartitionContext(config: config, dtype: dtype, model: model, leafModules: leafModules)
+        let ctx = ShardPartitionContext(config: config, format: fp8Format, dtype: dtype, model: model, leafModules: leafModules)
         var weights: [String: MLXArray] = [:]
         var pendingFP8: [String: PendingBlockFP8] = [:]
         var metadata: [String: String] = [:]
@@ -375,6 +390,7 @@ extension HFBlockFP8NativeLoader {
                 tensor,
                 scaleInv: scale,
                 blockSize: context.config.weightBlockSize,
+                fmt: context.config.fmt,
                 dtype: context.dtype
             )
             eval(deq)
@@ -407,7 +423,8 @@ extension HFBlockFP8NativeLoader {
             scaleShape: floatScale.shape,
             blockM: blockM,
             blockN: blockN,
-            path: stem + ".weight_scale_inv"
+            path: stem + ".weight_scale_inv",
+            format: context.format
         )
         let entry = PendingBlockFP8(
             weight: contiguous(weight),
@@ -442,7 +459,8 @@ extension HFBlockFP8NativeLoader {
                 weightScaleInv: entry.scale,
                 bias: existing.bias,
                 blockM: entry.layout.blockM,
-                blockN: entry.layout.blockN
+                blockN: entry.layout.blockN,
+                format: entry.layout.format
             )
             updates.append((path, layer))
             sanitized[weightKey] = entry.weight

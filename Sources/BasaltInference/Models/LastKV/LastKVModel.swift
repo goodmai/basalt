@@ -261,34 +261,7 @@ public final class LastKVModel: Module {
     }
 
     public static func expectedTensorKeys(for config: LastKVConfiguration) -> Set<String> {
-        var keys: Set<String> = [
-            "model.embed_tokens.weight",
-            "model.norm.weight",
-            "lm_head.weight"
-        ]
-        keys.reserveCapacity(3 + 13 * config.numHiddenLayers)
-        let perLayerSuffixes = [
-            "input_layernorm.weight",
-            "post_attention_layernorm.weight",
-            "self_attn.q_proj.weight",
-            "self_attn.k_proj.weight",
-            "self_attn.v_proj.weight",
-            "self_attn.o_proj.weight",
-            "self_attn.q_norm.weight",
-            "self_attn.k_norm.weight",
-            "self_attn.prev_chunk_alphas",
-            "self_attn.deep_v_scale",
-            "mlp.gate_proj.weight",
-            "mlp.up_proj.weight",
-            "mlp.down_proj.weight"
-        ]
-        for layer in 0 ..< config.numHiddenLayers {
-            let prefix = "model.layers.\(layer)."
-            for suffix in perLayerSuffixes {
-                keys.insert(prefix + suffix)
-            }
-        }
-        return keys
+        Set(LastKVCheckpoint.shapes(for: config).keys)
     }
 
     public static func validateCheckpointKeys(

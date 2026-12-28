@@ -7,26 +7,30 @@ extension GGUFGlimmerFastMSL {
         constexpr uint rowsPerLane = 2u;
         const ulong row = (ulong(threadgroup_position_in_grid.y) * 4ul + ulong(sg)) * ulong(rowsPerLane);
         if (row >= N) return;
-        constexpr uint chunks = 4u;
+        static_assert(MR == 1 || MR == 2, "expected one or two tokens");
+        constexpr uint chunks = 4u / MR;
         constexpr uint perGroup = 8u / chunks;
         constexpr uint perBlock = 4u * perGroup;
         const uint group = (lane / perGroup) % 4u;
         const uint offset = (lane % perGroup) * 4u * chunks;
         const ulong blocks = K / 256ul;
-        float acc[rowsPerLane] = {};
+        float acc[MR][rowsPerLane] = {};
         for (ulong block = lane / perBlock; block < blocks; block += 32u / perBlock) {
             const ulong col = block * 256ul + ulong(group * 64u + offset);
-            float4 xl[chunks], xh[chunks];
-            float lc = 0.0f, hc = 0.0f;
+            float4 xl[MR][chunks], xh[MR][chunks];
+            float lc[MR] = {}, hc[MR] = {};
             #pragma unroll
-            for (uint j = 0u; j < chunks; ++j) {
-                const ulong xp = col + j * 4u;
-                xl[j] = float4(x[xp], x[xp+1ul], x[xp+2ul], x[xp+3ul]);
-                xh[j] = float4(x[xp+32ul], x[xp+33ul], x[xp+34ul], x[xp+35ul]);
-                lc += dot(xl[j], float4(1.0f));
-                hc += dot(xh[j], float4(1.0f));
-                xl[j] *= float4(1.0f, 1.0f/256.0f, 1.0f, 1.0f/256.0f);
-                xh[j] *= float4(1.0f/16.0f, 1.0f/4096.0f, 1.0f/16.0f, 1.0f/4096.0f);
+            for (uint t = 0u; t < MR; ++t) {
+                #pragma unroll
+                for (uint j = 0u; j < chunks; ++j) {
+                    const ulong xp = ulong(t) * K + col + j * 4u;
+                    xl[t][j] = float4(x[xp], x[xp+1ul], x[xp+2ul], x[xp+3ul]);
+                    xh[t][j] = float4(x[xp+32ul], x[xp+33ul], x[xp+34ul], x[xp+35ul]);
+                    lc[t] += dot(xl[t][j], float4(1.0f));
+                    hc[t] += dot(xh[t][j], float4(1.0f));
+                    xl[t][j] *= float4(1.0f, 1.0f/256.0f, 1.0f, 1.0f/256.0f);
+                    xh[t][j] *= float4(1.0f/16.0f, 1.0f/4096.0f, 1.0f/16.0f, 1.0f/4096.0f);
+                }
             }
             #pragma unroll
             for (uint i = 0u; i < rowsPerLane; ++i) {
@@ -37,20 +41,31 @@ extension GGUFGlimmerFastMSL {
                 uint s0, s1, m0, m1;
                 gguf_g_q4k_scale_min(b, group * 2u, s0, m0);
                 gguf_g_q4k_scale_min(b, group * 2u + 1u, s1, m1);
-                float lo = 0.0f, hi = 0.0f;
+                float lo[MR] = {}, hi[MR] = {};
                 #pragma unroll
                 for (uint j = 0u; j < chunks; ++j) {
                     const uchar4 q = uchar4(*(device const packed_uchar4*)(b + 16u + group * 32u + offset + 4u * j));
                     const ushort2 z = as_type<ushort2>(q);
-                    lo += dot(float4(ushort4(z & ushort2(15u), z & ushort2(0xf00u))), xl[j].xzyw);
-                    hi += dot(float4(ushort4(z & ushort2(240u), z & ushort2(0xf000u))), xh[j].xzyw);
+                    const float4 low = float4(ushort4(z & ushort2(15u), z & ushort2(0xf00u)));
+                    const float4 high = float4(ushort4(z & ushort2(240u), z & ushort2(0xf000u)));
+                    #pragma unroll
+                    for (uint t = 0u; t < MR; ++t) {
+                        lo[t] += dot(low, xl[t][j].xzyw);
+                        hi[t] += dot(high, xh[t][j].xzyw);
+                    }
                 }
-                acc[i] += d * (float(s0) * lo + float(s1) * hi) - dm * (float(m0) * lc + float(m1) * hc);
+                #pragma unroll
+                for (uint t = 0u; t < MR; ++t) {
+                    acc[t][i] += d * (float(s0) * lo[t] + float(s1) * hi[t])
+                        - dm * (float(m0) * lc[t] + float(m1) * hc[t]);
+                }
             }
         }
-        for (uint i = 0u; i < rowsPerLane; ++i) {
-            const float s = simd_sum(acc[i]);
-            if (lane == 0u && row + i < N) out[row + i] = T(s);
+        for (uint t = 0u; t < MR; ++t) {
+            for (uint i = 0u; i < rowsPerLane; ++i) {
+                const float s = simd_sum(acc[t][i]);
+                if (lane == 0u && row + i < N) out[ulong(t) * N + row + i] = T(s);
+            }
         }
         """
 }

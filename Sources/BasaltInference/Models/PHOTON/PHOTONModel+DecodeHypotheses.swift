@@ -276,13 +276,35 @@ extension PHOTONModel {
     }
 }
 
+package struct PHOTONParallelL0Round: Sendable {
+    package let drafted: Int
+    package let accepted: Int
+    package let verifyPasses: Int
+
+    package var committed: Int { min(drafted, accepted + 1) }
+
+    func record(in runtime: PHOTONDecodeBoostRuntime?) {
+        runtime?.recordParallelChunk(drafted: drafted, accepted: accepted, verifyPasses: verifyPasses)
+    }
+
+    package static func verified(drafts: [Int], targets: [Int]) -> Self {
+        var matched = 0
+        while matched < drafts.count && matched < targets.count && drafts[matched] == targets[matched] {
+            matched += 1
+        }
+        return Self(drafted: drafts.count, accepted: matched, verifyPasses: drafts.count > 1 ? 1 : 0)
+    }
+}
+
+package typealias PHOTONParallelL0Chunk = (emitted: [Int], nextPendingToken: Int, round: PHOTONParallelL0Round?)
+
 extension PHOTONModel {
     package func decodeParallelL0ChunkDirect(
         token0: Int,
         caches: [PHOTONLevelCache],
         mode: PHOTONDecodingMode,
         useShortlist: Bool
-    ) -> (emitted: [Int], nextPendingToken: Int) {
+    ) -> PHOTONParallelL0Chunk {
         ensureInitialized(caches: caches, batchSize: 1, dtype: embedDType)
         if requiresSequentialVerification {
             return decodeEngramLevel0Chunk(token0: token0, caches: caches, mode: mode, useShortlist: useShortlist)
@@ -296,8 +318,9 @@ extension PHOTONModel {
             appendTokensToLevel0Encoder([token0] + predicted, cache: caches[0])
         }
         let nextToken = completeChunkBoundary(chunkSize: chunkSize, caches: caches, mode: mode, useShortlist: useShortlist)
-        decodeBoostRuntime?.recordParallelChunk(drafted: steps, accepted: steps, verifyPasses: 0)
-        return (predicted, nextToken)
+        let round = PHOTONParallelL0Round(drafted: steps, accepted: steps, verifyPasses: 0)
+        round.record(in: decodeBoostRuntime)
+        return (predicted, nextToken, round)
     }
 
     package func decodeParallelL0ChunkVerify(
@@ -305,7 +328,7 @@ extension PHOTONModel {
         caches: [PHOTONLevelCache],
         mode: PHOTONDecodingMode,
         useShortlist: Bool
-    ) -> (emitted: [Int], nextPendingToken: Int) {
+    ) -> PHOTONParallelL0Chunk {
         ensureInitialized(caches: caches, batchSize: 1, dtype: embedDType)
         if requiresSequentialVerification {
             return decodeEngramLevel0Chunk(token0: token0, caches: caches, mode: mode, useShortlist: useShortlist)
@@ -328,22 +351,22 @@ extension PHOTONModel {
             let verifyHidden = levels[0].decoder(verifyEmb, caches: caches[0].decoderCaches())
             exactIDs = sampleGreedyTokenIDs(hidden: verifyHidden, useShortlist: useShortlist)
         }
-        let accepted = matchedGreedyCount(drafts: draftIDs, targets: exactIDs)
-        decodeBoostRuntime?.recordParallelChunk(drafted: steps, accepted: accepted, verifyPasses: steps == 1 ? 0 : 1)
-        if accepted == steps {
+        let round = PHOTONParallelL0Round.verified(drafts: draftIDs, targets: exactIDs)
+        round.record(in: decodeBoostRuntime)
+        if round.committed == steps {
             if mode == .hierGen {
                 appendTokensToLevel0Encoder([token0] + exactIDs, cache: caches[0])
             }
             let nextToken = completeChunkBoundary(chunkSize: chunkSize, caches: caches, mode: mode, useShortlist: useShortlist)
-            return (exactIDs, nextToken)
+            return (exactIDs, nextToken, round)
         }
-        caches[0].trimDecoderKV(to: savedKV + accepted)
+        caches[0].trimDecoderKV(to: savedKV + round.committed)
         if mode == .hierGen {
-            let consumed = [token0] + Array(exactIDs.prefix(accepted - 1))
+            let consumed = [token0] + Array(exactIDs.prefix(round.committed - 1))
             appendTokensToLevel0Encoder(consumed, cache: caches[0])
         }
-        advanceCacheOffsets(caches, by: accepted)
-        return (Array(exactIDs.prefix(accepted - 1)), exactIDs[accepted - 1])
+        advanceCacheOffsets(caches, by: round.committed)
+        return (Array(exactIDs.prefix(round.committed - 1)), exactIDs[round.committed - 1], round)
     }
 
     private func decodeEngramLevel0Chunk(
@@ -351,7 +374,7 @@ extension PHOTONModel {
         caches: [PHOTONLevelCache],
         mode: PHOTONDecodingMode,
         useShortlist: Bool
-    ) -> (emitted: [Int], nextPendingToken: Int) {
+    ) -> PHOTONParallelL0Chunk {
         let steps = max(0, configuration.chunkFactors[0] - 1)
         var emitted: [Int] = []
         emitted.reserveCapacity(steps)
@@ -363,7 +386,7 @@ extension PHOTONModel {
             current = next
         }
         let boundaryHidden = forwardSingleStepHidden(token: current, caches: caches, mode: mode)
-        return (emitted, sampleGreedyTokenIDs(hidden: boundaryHidden, useShortlist: useShortlist)[0])
+        return (emitted, sampleGreedyTokenIDs(hidden: boundaryHidden, useShortlist: useShortlist)[0], nil)
     }
 
     private func parallelDraftQueries(token0: Int, count: Int, caches: [PHOTONLevelCache]) -> MLXArray {
@@ -380,15 +403,6 @@ extension PHOTONModel {
         let globalIDs = (useShortlist ? decodeBoostRuntime?.shortlist?.mapShortlistIDsToGlobal(localIDs) : nil) ?? localIDs
         eval(globalIDs)
         return globalIDs.reshaped(-1).asArray(Int32.self).map(Int.init)
-    }
-
-    private func matchedGreedyCount(drafts: [Int], targets: [Int]) -> Int {
-        var matched = 0
-        let limit = min(drafts.count, targets.count) - 1
-        while matched < limit && drafts[matched] == targets[matched] {
-            matched += 1
-        }
-        return matched + 1
     }
 
     private func appendTokensToLevel0Encoder(_ tokens: [Int], cache: PHOTONLevelCache) {
