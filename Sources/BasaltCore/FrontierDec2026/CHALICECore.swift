@@ -92,7 +92,7 @@ public enum CHALICEQuantizerCore {
         weights: [Float]? = nil,
         config: CHALICEBlockConfig = CHALICEBlockConfig()
     ) -> CHALICEQuantizedBlock {
-        guard !values.isEmpty else {
+        guard !values.isEmpty, validWeights(weights, count: values.count) else {
             return CHALICEQuantizedBlock(codes: [], storedScale: 1, globalScale: 1, mseError: 0)
         }
         let maxAbs = values.reduce(Float(0)) { max($0, $1.isFinite ? abs($1) : 0) }
@@ -119,6 +119,11 @@ public enum CHALICEQuantizerCore {
             if !improved { break }
         }
         return best
+    }
+
+    private static func validWeights(_ weights: [Float]?, count: Int) -> Bool {
+        guard let weights else { return true }
+        return weights.count == count && weights.allSatisfy { $0.isFinite && $0 >= 0 }
     }
 
     public static func dequantizeBlock(_ block: CHALICEQuantizedBlock) -> [Float] {

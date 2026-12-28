@@ -316,11 +316,9 @@ extension FisherQuantHiFloat4Core {
         let s0 = maxAbs > 0.0 ? Float(Double(maxAbs) / 6.0) : 0.0
         guard s0.isFinite, s0 > 0.0 else {
             state.tensorScales[expert] = 0.0
-            if maxAbs > 0.0 {
-                for row in 0 ..< layout.originalRows {
-                    let rowBase = (expert * layout.originalRows + row) * layout.originalColumns
-                    accumulateSkippedMSE(srcRowBase: rowBase, start: 0, count: layout.originalColumns, state: &state)
-                }
+            for row in 0 ..< layout.originalRows {
+                let rowBase = start + row * layout.originalColumns
+                accumulateSkippedMSE(srcRowBase: rowBase, start: 0, count: layout.originalColumns, state: &state)
             }
             return
         }
