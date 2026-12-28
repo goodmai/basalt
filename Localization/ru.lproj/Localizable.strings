@@ -1264,6 +1264,9 @@
 "compose.preset.nemotron_stack.title" = "Агентный стек Nemotron";
 "compose.preset.nemotron_stack.summary" = "Decision 8B и Nano 4B для 16–24 ГБ. От 32 ГБ используется Cascade-3 с DFlash2.";
 "compose.preset.nemotron_stack.badge" = "Compose v3 · По объёму памяти";
+"compose.preset.cutscene_video.title" = "Производство кат-сцен (видео)";
+"compose.preset.cutscene_video.summary" = "Поэтапный 5-стадийный конвейер: T2I, опорные кадры, FLF2V, RIFE 2x и тайловый апскейл 4x с VideoToolbox для 16–96 ГБ UMA.";
+"compose.preset.cutscene_video.badge" = "5 стадий · Поэтапная UMA";
 "pro.observability.title" = "Наблюдаемость модели в реальном времени";
 "pro.observability.disconnected" = "Не подключено";
 "pro.observability.refresh" = "Обновить";
