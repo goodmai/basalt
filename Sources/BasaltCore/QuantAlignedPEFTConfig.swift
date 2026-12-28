@@ -198,50 +198,27 @@ public struct PEFTBaseContext: Sendable, Equatable {
     }
 
     public static func detect(fromModelDirectory directory: URL?, assumeResidualBase: Bool = false) -> PEFTBaseContext {
-        let base = fromModelDirectory(directory, assumeResidualBase: assumeResidualBase)
-        if base.quantAlignedInit != nil {
-            return base
-        }
-        var method: String?
-        if let directory {
-            let cfgURL = directory.appending(component: "config.json")
-            if let data = try? Data(contentsOf: cfgURL),
-               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let qInit = json[QuantAlignedInitManifest.configKey] {
-                if let dict = qInit as? [String: Any], let m = dict["method"] as? String {
-                    method = m
-                } else if let s = qInit as? String {
-                    method = s
-                } else if (qInit as? Bool) == true {
-                    method = "quant_aligned_init"
-                }
-            }
-        }
+        let raw = directory.flatMap { ModelCache.config(at: $0)?[QuantAlignedInitManifest.configKey] }
+        let method = (raw as? [String: Any])?["method"] as? String ?? raw as? String
         return PEFTBaseContext(
-            quantAlignedInit: nil,
+            quantAlignedInit: decodeManifest(raw),
             assumeResidualBase: assumeResidualBase,
-            recomputeSpectralResidual: false,
-            quantAlignedInitMethod: method
+            quantAlignedInitMethod: method ?? ((raw as? Bool) == true ? QuantAlignedInitManifest.configKey : nil)
         )
     }
 
     public static func fromModelDirectory(_ directory: URL?, assumeResidualBase: Bool = false, recomputeSpectralResidual: Bool = false) -> PEFTBaseContext {
-        guard let directory else {
-            return PEFTBaseContext(quantAlignedInit: nil, assumeResidualBase: assumeResidualBase, recomputeSpectralResidual: recomputeSpectralResidual)
-        }
-        let cfgURL = directory.appending(component: "config.json")
-        guard let data = try? Data(contentsOf: cfgURL),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let rawManifest = json[QuantAlignedInitManifest.configKey],
-              let manifestData = try? JSONSerialization.data(withJSONObject: rawManifest),
-              let manifest = try? JSONDecoder().decode(QuantAlignedInitManifest.self, from: manifestData) else {
-            return PEFTBaseContext(quantAlignedInit: nil, assumeResidualBase: assumeResidualBase, recomputeSpectralResidual: recomputeSpectralResidual)
-        }
+        let raw = directory.flatMap { ModelCache.config(at: $0)?[QuantAlignedInitManifest.configKey] }
         return PEFTBaseContext(
-            quantAlignedInit: manifest,
+            quantAlignedInit: decodeManifest(raw),
             assumeResidualBase: assumeResidualBase,
-            recomputeSpectralResidual: recomputeSpectralResidual,
-            quantAlignedInitMethod: manifest.method
+            recomputeSpectralResidual: recomputeSpectralResidual
         )
+    }
+
+    private static func decodeManifest(_ raw: Any?) -> QuantAlignedInitManifest? {
+        guard let fields = raw as? [String: Any],
+              let data = try? JSONSerialization.data(withJSONObject: fields) else { return nil }
+        return try? JSONDecoder().decode(QuantAlignedInitManifest.self, from: data)
     }
 }
