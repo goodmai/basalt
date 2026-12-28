@@ -49,7 +49,7 @@ package struct ModelDeepCheck: Codable, Sendable {
             switch headers[shard] {
             case .success(let header)?:
                 tensors.merge(header.tensors) { _, new in new }
-                if metadata.isEmpty { metadata = header.metadata }
+                try NativeCheckpointConfiguration.mergeMetadata(header.metadata, into: &metadata, shard: shard)
             case .failure(let problem)?:
                 load.append("\(shard): \(problem.message)")
             case nil:
@@ -67,7 +67,7 @@ package struct ModelDeepCheck: Codable, Sendable {
 
         return ModelDeepCheck(
             repoId: repoId, folder: prefix.isEmpty ? nil : String(prefix.dropLast()),
-            modelType: try? JSONDecoder.json5().decode(BaseConfiguration.self, from: configuration).modelType,
+            modelType: try? modelConfiguration(configuration).base.modelType,
             shards: shards.count, tensors: tensors.count, bytesFetched: await hub.bytesFetched,
             load: load, template: template)
     }
@@ -85,24 +85,34 @@ package struct ModelDeepCheck: Codable, Sendable {
         return pool
     }
 
+    private static func modelConfiguration(
+        _ data: Data
+    ) throws -> (base: BaseConfiguration, mx6: MXFP6NativeLoader.Configuration?, json: [String: Any]) {
+        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        let mx6 = try MXFP6NativeLoader.Configuration(json)
+        let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: mx6?.configData ?? data)
+        return (base, mx6, json)
+    }
+
     static func loadProblems(configuration: Data, tensors: [String: ModelInspector.Tensor], metadata: [String: String]) async -> [String] {
         await MLXInferenceEngine.registerAliases()
         let base: BaseConfiguration
+        let mx6: MXFP6NativeLoader.Configuration?
+        let json: [String: Any]
         do {
-            base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: configuration)
+            (base, mx6, json) = try modelConfiguration(configuration)
         } catch {
             return ["config.json: \(MLXInferenceEngine.briefly(error))"]
         }
-        let json = (try? JSONSerialization.jsonObject(with: configuration)) as? [String: Any] ?? [:]
         let mxDType = HFBlockFP8NativeLoader.isExportedMXFP8(json) && HFBlockFP8NativeLoader.hasMXFP8Storage(Array(tensors.keys))
             ? HFBlockFP8NativeLoader.resolveTargetDType(from: json) : nil
         var candidates: [[String]] = []
         for registry in [VLMTypeRegistry.shared, LLMTypeRegistry.shared] {
             guard await registry.contains(base.modelType) else { continue }
             do {
-                let model = try await registry.createModel(configuration: configuration, modelType: base.modelType)
+                let model = try await registry.createModel(configuration: mx6?.configData ?? configuration, modelType: base.modelType)
                 let problems = parameterProblems(
-                    model, tensors: tensors, metadata: metadata, quantization: base.perLayerQuantization, mxDType: mxDType)
+                    model, tensors: tensors, metadata: metadata, quantization: base.perLayerQuantization, mxDType: mxDType, mx6: mx6)
                 if problems.isEmpty { return [] }
                 candidates.append(problems)
             } catch {
@@ -114,11 +124,18 @@ package struct ModelDeepCheck: Codable, Sendable {
 
     static func parameterProblems(
         _ model: LanguageModel, tensors: [String: ModelInspector.Tensor], metadata: [String: String],
-        quantization: BaseConfiguration.PerLayerQuantization?, mxDType: DType? = nil
+        quantization: BaseConfiguration.PerLayerQuantization?, mxDType: DType? = nil,
+        mx6: MXFP6NativeLoader.Configuration? = nil
     ) -> [String] {
         let zeros = tensors.mapValues { MLXArray.zeros($0.shape, dtype: dtype($0.dtype)) }
         let weights: [String: MLXArray]
-        if let mxDType {
+        if let mx6 {
+            do {
+                weights = try MXFP6NativeLoader.prepareWeights(zeros, metadata: metadata, model: model, config: mx6)
+            } catch {
+                return [MLXInferenceEngine.briefly(error)]
+            }
+        } else if let mxDType {
             do {
                 weights = try HFBlockFP8NativeLoader.prepareMXFP8Weights(zeros, metadata: metadata, model: model, dtype: mxDType)
             } catch {

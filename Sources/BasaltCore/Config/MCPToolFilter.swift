@@ -34,6 +34,7 @@ public struct MCPToolFilter: Sendable, Equatable {
                     "weights_delta", "adapter_apply", "adapter_compose", "steer_search", "steer_commit",
                     "tensor_pack", "tensor_unpack", "gate_check", "overlays_list", "overlay_undo",
                     "overlay_export", "overlay_import", "sarm_steer", "concept_control",
+                    "heretic_pareto_abliterate",
                 ]
             case .research:
                 Self.surgery.tools.union([

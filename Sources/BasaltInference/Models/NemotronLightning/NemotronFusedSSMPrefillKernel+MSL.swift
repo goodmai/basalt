@@ -100,7 +100,7 @@ enum NemotronFusedSSMPrefillMSL {
         const ulong state_batch_base = bu * s_ul * c_ul + cu;
         const bool is_last_step = (t + 1u == t_size);
 
-        float acc = HAS_BIAS ? nfp_load_f(conv_bias, cu) : 0.0f;
+        float acc = 0.0f;
         for (uint j = 0u; j < k_size; ++j) {
             const ulong p = tu + ulong(j);
             float sample = 0.0f;
@@ -119,7 +119,12 @@ enum NemotronFusedSSMPrefillMSL {
             }
         }
 
-        const float activated = nfp_silu(acc);
+        if (HAS_BIAS) {
+            const float conv_val = float(static_cast<T>(CLAMP_FP16 ? nfp_clamp_half(acc) : nfp_clamp_finite(acc, 1e15f)));
+            acc = conv_val + nfp_load_f(conv_bias, cu);
+        }
+        const float pre_silu = float(static_cast<T>(CLAMP_FP16 ? nfp_clamp_half(acc) : nfp_clamp_finite(acc, 1e15f)));
+        const float activated = nfp_silu(pre_silu);
         const float out_val = CLAMP_FP16 ? nfp_clamp_half(activated) : nfp_clamp_finite(activated, 1e15f);
         const ulong out_idx = (bu * t_ul + tu) * c_ul + cu;
         conv_out[out_idx] = static_cast<T>(out_val);

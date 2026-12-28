@@ -244,3 +244,189 @@ extension UniversalModelConverter {
         }
     }
 }
+
+public struct MatryoshkaSliceExportOptions: Codable, Equatable, Sendable {
+    public static let maxLayerCount = 1 << 16
+
+    public var layerCount: Int?
+    public var keptLayers: [Int]?
+    public var mlpWidthRatio: Double
+    public var hiddenRatio: Double?
+    public var kvHeadRatio: Double
+    public var attentionHeadRatio: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case layerCount = "layer_count"
+        case keptLayers = "kept_layers"
+        case mlpWidthRatio = "mlp_width_ratio"
+        case hiddenRatio = "hidden_ratio"
+        case kvHeadRatio = "kv_head_ratio"
+        case attentionHeadRatio = "attention_head_ratio"
+    }
+
+    public init(
+        layerCount: Int? = nil,
+        keptLayers: [Int]? = nil,
+        mlpWidthRatio: Double = 1.0,
+        hiddenRatio: Double? = nil,
+        kvHeadRatio: Double = 1.0,
+        attentionHeadRatio: Double? = nil
+    ) {
+        self.layerCount = layerCount
+        self.keptLayers = keptLayers
+        self.mlpWidthRatio = mlpWidthRatio
+        self.hiddenRatio = hiddenRatio
+        self.kvHeadRatio = kvHeadRatio
+        self.attentionHeadRatio = attentionHeadRatio
+    }
+
+    public func validated() throws(BasaltError) -> Self {
+        if layerCount != nil && keptLayers != nil {
+            throw .invalidRequestStructure(details: "Specify at most one of layerCount or keptLayers.")
+        }
+        if let count = layerCount {
+            guard (1 ... Self.maxLayerCount).contains(count) else {
+                throw .invalidRequestStructure(details: "layerCount must be in 1...\(Self.maxLayerCount), got \(count).")
+            }
+        }
+        if let layers = keptLayers {
+            try Self.validateKeptLayerIndices(layers)
+        }
+        try Self.validateRatio(mlpWidthRatio, label: "mlpWidthRatio")
+        try Self.validateRatio(kvHeadRatio, label: "kvHeadRatio")
+        if let ratio = hiddenRatio {
+            try Self.validateRatio(ratio, label: "hiddenRatio")
+        }
+        if let ratio = attentionHeadRatio {
+            try Self.validateRatio(ratio, label: "attentionHeadRatio")
+        }
+        return self
+    }
+
+    public func resolveRequest(against configuration: MatFormerConfiguration) throws(BasaltError) -> MatryoshkaSliceRequest {
+        _ = try validated()
+        let config = try configuration.validated()
+        guard (1 ... Self.maxLayerCount).contains(config.numHiddenLayers),
+              (1 ... Int(Int32.max)).contains(config.hiddenSize)
+        else {
+            throw .modelConfigurationInvalid(path: "matryoshka_slice", reason: "Model layer count or hidden size out of range.")
+        }
+        let resolvedLayers: [Int]?
+        if let count = layerCount {
+            guard count <= config.numHiddenLayers else {
+                throw .invalidRequestStructure(details: "layerCount (\(count)) exceeds model num_hidden_layers (\(config.numHiddenLayers)).")
+            }
+            resolvedLayers = Array(0 ..< count)
+        } else {
+            resolvedLayers = keptLayers
+        }
+        let resolvedHidden: Int?
+        if let ratio = hiddenRatio {
+            resolvedHidden = try Self.resolveExactDimension(full: config.hiddenSize, ratio: ratio, label: "hiddenRatio")
+        } else {
+            resolvedHidden = nil
+        }
+        return MatryoshkaSliceRequest(
+            mlpWidthRatio: mlpWidthRatio,
+            keptLayers: resolvedLayers,
+            kvHeadRatio: kvHeadRatio,
+            hiddenDimSlice: resolvedHidden,
+            attentionHeadRatio: attentionHeadRatio
+        )
+    }
+
+    private static func validateKeptLayerIndices(_ layers: [Int]) throws(BasaltError) {
+        guard !layers.isEmpty else {
+            throw .invalidRequestStructure(details: "keptLayers must be non-empty.")
+        }
+        var previous = -1
+        for index in layers {
+            guard index >= 0, index < Self.maxLayerCount else {
+                throw .invalidRequestStructure(details: "keptLayers index \(index) out of range 0..<\(Self.maxLayerCount).")
+            }
+            guard index > previous else {
+                throw .invalidRequestStructure(details: "keptLayers must be strictly ascending without duplicates.")
+            }
+            previous = index
+        }
+    }
+
+    private static func validateRatio(_ ratio: Double, label: String) throws(BasaltError) {
+        guard ratio.isFinite, ratio > 0.0, ratio <= 1.0 else {
+            throw .invalidRequestStructure(details: "\(label) must be finite and in (0, 1], got \(ratio).")
+        }
+    }
+
+    private static func resolveExactDimension(full: Int, ratio: Double, label: String) throws(BasaltError) -> Int {
+        let raw = Double(full) * ratio
+        let rounded = raw.rounded()
+        guard raw.isFinite, abs(raw - rounded) <= 1e-9,
+              let dim = Int(exactly: rounded), dim >= 1, dim <= full
+        else {
+            throw .invalidRequestStructure(details: "\(label) (\(ratio)) does not produce an exact integer slice of \(full).")
+        }
+        return dim
+    }
+}
+
+extension UniversalModelConverter {
+    private static let maxMatryoshkaSliceConfigBytes = 16 * 1_048_576
+
+    public static func exportMatryoshkaSlice(
+        from sourceDir: URL,
+        to outputDir: URL,
+        request: MatryoshkaSliceRequest,
+        policy: MatryoshkaSliceServePolicy = .default
+    ) throws(BasaltError) -> MatryoshkaSliceExportResult {
+        try MatryoshkaSliceExporter.export(
+            from: sourceDir,
+            to: outputDir,
+            request: request,
+            policy: policy
+        )
+    }
+
+    public static func exportMatryoshkaSlice(
+        from sourceDir: URL,
+        to outputDir: URL,
+        options: MatryoshkaSliceExportOptions,
+        policy: MatryoshkaSliceServePolicy = .default
+    ) throws(BasaltError) -> MatryoshkaSliceExportResult {
+        let checked = try options.validated()
+        let parentConfig = try loadContainedMatFormerConfig(from: sourceDir)
+        let request = try checked.resolveRequest(against: parentConfig)
+        return try MatryoshkaSliceExporter.export(
+            from: sourceDir,
+            to: outputDir,
+            request: request,
+            policy: policy
+        )
+    }
+
+    private static func loadContainedMatFormerConfig(from sourceDir: URL) throws(BasaltError) -> MatFormerConfiguration {
+        guard !sourceDir.path.isEmpty, !sourceDir.path.contains("\0") else {
+            throw .invalidRequestStructure(details: "Source checkpoint directory path is invalid.")
+        }
+        let dirFD = try PosixIO.openDirectory(path: sourceDir.path, allowSymlinks: true)
+        dirFD.close()
+        guard let canonical = HubPathContainment.canonicalPath(sourceDir.path) else {
+            throw .modelNotFound(identifier: sourceDir.path)
+        }
+        let sourceRoot = URL(fileURLWithPath: canonical)
+        let configURL = sourceRoot.appending(component: "config.json")
+        let data = try HubPathContainment.readContainedFile(
+            configURL,
+            under: sourceRoot,
+            maxBytes: maxMatryoshkaSliceConfigBytes
+        )
+        let decoder = JSONDecoder()
+        decoder.allowsJSON5 = true
+        do {
+            return try decoder.decode(MatFormerConfiguration.self, from: data).validated()
+        } catch let error as BasaltError {
+            throw error
+        } catch {
+            throw .modelConfigurationInvalid(path: configURL.path, reason: error.localizedDescription)
+        }
+    }
+}

@@ -1,3 +1,4 @@
+import BasaltCore
 import MLX
 import MLXNN
 import Synchronization
@@ -114,14 +115,30 @@ package struct NemotronFusedSSMPrefillTelemetry: Sendable, Equatable {
 }
 
 package enum NemotronFusedSSMPrefillKernel {
+    package static let kernelStatusName = "nemotron_fused_ssm_prefill"
+    package static let kernelStatusCategory = "nemotron_ssm"
     package static let supportedDTypes: Set<DType> = [.float16, .bfloat16, .float32]
     package static let minKernelSize = 2
     package static let maxKernelSize = 8
 
-    private static let convSiluHitCounter = Synchronization::Atomic<Int>(0)
-    private static let convSiluFallbackCounter = Synchronization::Atomic<Int>(0)
-    private static let dtDecayHitCounter = Synchronization::Atomic<Int>(0)
-    private static let dtDecayFallbackCounter = Synchronization::Atomic<Int>(0)
+    private struct TelemetryCounts: Sendable {
+        var convSiluHits = 0
+        var convSiluFallbacks = 0
+        var dtDecayHits = 0
+        var dtDecayFallbacks = 0
+    }
+
+    private final class TelemetryBox: Sendable {
+        let mutex = Synchronization::Mutex<TelemetryCounts>(TelemetryCounts())
+        let registry: NativeKernelStatusRegistry
+
+        init(registry: NativeKernelStatusRegistry = NativeKernelStatusRegistry()) {
+            self.registry = registry
+        }
+    }
+
+    private static let globalTelemetry = TelemetryBox(registry: .shared)
+    @TaskLocal private static var scopedTelemetry: TelemetryBox?
 
     private static let convSiluKernel = MLXFast.metalKernel(
         name: "basalt_nemotron_mamba2_conv_silu_prefill",
@@ -142,19 +159,35 @@ package enum NemotronFusedSSMPrefillKernel {
     )
 
     package static func telemetrySnapshot() -> NemotronFusedSSMPrefillTelemetry {
-        NemotronFusedSSMPrefillTelemetry(
-            convSiluHits: convSiluHitCounter.load(ordering: .relaxed),
-            convSiluFallbacks: convSiluFallbackCounter.load(ordering: .relaxed),
-            dtDecayHits: dtDecayHitCounter.load(ordering: .relaxed),
-            dtDecayFallbacks: dtDecayFallbackCounter.load(ordering: .relaxed)
-        )
+        (scopedTelemetry ?? globalTelemetry).mutex.withLock { c in
+            NemotronFusedSSMPrefillTelemetry(
+                convSiluHits: c.convSiluHits,
+                convSiluFallbacks: c.convSiluFallbacks,
+                dtDecayHits: c.dtDecayHits,
+                dtDecayFallbacks: c.dtDecayFallbacks
+            )
+        }
     }
 
     package static func resetTelemetry() {
-        convSiluHitCounter.store(0, ordering: .relaxed)
-        convSiluFallbackCounter.store(0, ordering: .relaxed)
-        dtDecayHitCounter.store(0, ordering: .relaxed)
-        dtDecayFallbackCounter.store(0, ordering: .relaxed)
+        (scopedTelemetry ?? globalTelemetry).mutex.withLock { $0 = TelemetryCounts() }
+    }
+
+    package static func withTelemetryScope<R>(
+        registry: NativeKernelStatusRegistry = NativeKernelStatusRegistry(),
+        _ body: () throws -> R
+    ) rethrows -> (result: R, telemetry: NemotronFusedSSMPrefillTelemetry) {
+        let local = TelemetryBox(registry: registry)
+        let result = try $scopedTelemetry.withValue(local) { try body() }
+        let snap = local.mutex.withLock { c in
+            NemotronFusedSSMPrefillTelemetry(
+                convSiluHits: c.convSiluHits,
+                convSiluFallbacks: c.convSiluFallbacks,
+                dtDecayHits: c.dtDecayHits,
+                dtDecayFallbacks: c.dtDecayFallbacks
+            )
+        }
+        return (result, snap)
     }
 
     package static func sanitizedDTLimits(_ limits: NemotronDTLimits) -> NemotronDTLimits {
@@ -172,10 +205,10 @@ package enum NemotronFusedSSMPrefillKernel {
         useMetal: Bool = true
     ) -> NemotronPrefillConvSiluOutput {
         guard useMetal, supportsConvSilu(req) else {
-            _ = convSiluFallbackCounter.wrappingAdd(1, ordering: .relaxed)
+            recordConvSiluFallback()
             return referenceConvSiluPrefill(req)
         }
-        _ = convSiluHitCounter.wrappingAdd(1, ordering: .relaxed)
+        recordConvSiluHit()
         let batch = req.x.dim(0)
         let seqLen = req.x.dim(1)
         let inStride = req.x.dim(2)
@@ -210,10 +243,10 @@ package enum NemotronFusedSSMPrefillKernel {
         useMetal: Bool = true
     ) -> NemotronPrefillDTDecayOutput {
         guard useMetal, supportsDTDecay(req) else {
-            _ = dtDecayFallbackCounter.wrappingAdd(1, ordering: .relaxed)
+            recordDTDecayFallback()
             return referenceDTDecayPrefill(req)
         }
-        _ = dtDecayHitCounter.wrappingAdd(1, ordering: .relaxed)
+        recordDTDecayHit()
         let batch = req.dt.dim(0)
         let seqLen = req.dt.dim(1)
         let inStride = req.dt.dim(2)
@@ -237,6 +270,26 @@ package enum NemotronFusedSSMPrefillKernel {
             outputDTypes: [.float32, .float32]
         )
         return NemotronPrefillDTDecayOutput(dt: out[0], dA: out[1])
+    }
+
+    private static func recordConvSiluHit() {
+        let box = scopedTelemetry ?? globalTelemetry
+        box.mutex.withLock { $0.convSiluHits &+= 1 }
+        box.registry.recordKernelHit(kernelStatusName, category: kernelStatusCategory, uses64BitOffsets: true)
+    }
+
+    private static func recordConvSiluFallback() {
+        (scopedTelemetry ?? globalTelemetry).mutex.withLock { $0.convSiluFallbacks &+= 1 }
+    }
+
+    private static func recordDTDecayHit() {
+        let box = scopedTelemetry ?? globalTelemetry
+        box.mutex.withLock { $0.dtDecayHits &+= 1 }
+        box.registry.recordKernelHit(kernelStatusName, category: kernelStatusCategory, uses64BitOffsets: true)
+    }
+
+    private static func recordDTDecayFallback() {
+        (scopedTelemetry ?? globalTelemetry).mutex.withLock { $0.dtDecayFallbacks &+= 1 }
     }
 }
 

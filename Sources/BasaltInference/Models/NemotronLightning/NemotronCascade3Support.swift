@@ -262,6 +262,9 @@ extension NemotronLightningModel {
         {
             return Self.emittingCompiledOutput(compiled, state: state, auxConfig: auxConfig, batch: ids.dim(0), seqLen: 1)
         }
+        if let fused = forwardFusedSSMPrefill(ids: ids, cache: cache, emitHidden: true, auxConfig: auxConfig) {
+            return Self.emittingCompiledOutput(fused, state: state, auxConfig: auxConfig, batch: ids.dim(0), seqLen: ids.dim(1))
+        }
         backing.recorder.shouldRecord = auxConfig == nil
         backing.recorder.lastOutput = nil
         defer {

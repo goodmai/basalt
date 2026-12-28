@@ -49,6 +49,8 @@ public enum ModelFamilyAliases {
         for type in ["hunyuan", "hunyuan_mt", "hunyuan-mt"] {
             await llm.registerModelType(type) { HunyuanModel(try decoder.decode(HunyuanConfiguration.self, from: $0)) }
         }
+        await llm.registerModelType(NeutrinoModelDetectionCore.modelType) { try Inkling2Model(configurationData: $0) }
+        await VLMTypeRegistry.shared.registerModelType(NeutrinoModelDetectionCore.modelType) { try Inkling2Model(configurationData: $0) }
         await registerFastWeightModels()
     }
 
@@ -277,7 +279,7 @@ struct ModelCapabilities: Equatable, Sendable {
             (Mamba3Model.supportedModelTypes + ["mamba2", "qwen3_next"], mamba3),
             (GatedDeltaNet2Model.supportedModelTypes, ModelCapabilities(verified: [.batchedDecode, .promptCacheReuse, .grammarJumpForward])),
             (TTTModel.supportedModelTypes + TitansModel.modelTypes + LaCTModel.modelTypes, rwkv7),
-            (Inkling2Model.modelTypes, ModelCapabilities(verified: [.speculativeLookup, .mtp, .promptCacheReuse, .grammarJumpForward])),
+            (Inkling2Model.modelTypes + [NeutrinoModelDetectionCore.modelType], ModelCapabilities(verified: [.speculativeLookup, .mtp, .promptCacheReuse, .grammarJumpForward])),
             ([PaddleOCRVL.modelType, DeepSeekOCR.modelType, DeepSeekOCR2.modelType, "gemma2", "apertus", "bitnet", "bitnet_b1_58", "bitnet-b1.58", "glm4_moe_lite"], attentionNoKV),
             (["baichuan_m1"], ModelCapabilities(verified: [.grammarJumpForward])),
             (MoshiModel.supportedModelTypes, attention),
@@ -292,6 +294,9 @@ struct ModelCapabilities: Equatable, Sendable {
 extension ModelCapabilities {
     static func refuseIncompleteCheckpoint(at directory: URL, modelType: String?, path: String) throws(BasaltError) {
         if modelType == LastKVModel.modelType { try LastKVCheckpoint.preflight(in: directory) }
+        if try Inkling2Checkpoint.preflightNeutrinoIfPresent(in: directory, modelType: modelType, path: path) != nil {
+            return
+        }
         let files = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
         if !files.contains(where: { $0.hasSuffix(".safetensors") }), files.contains(where: { $0.hasSuffix(".npz") }) {
             throw .modelConfigurationInvalid(path: path, reason: "the weights are an .npz archive (the old mlx-examples layout) and basalt reads only safetensors; use a safetensors build of this model or convert the archive")

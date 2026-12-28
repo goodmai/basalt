@@ -76,7 +76,8 @@ final class LastKVAttention: Module {
     func forward(
         _ x: MLXArray,
         offset: Int,
-        cache: LastKVSequenceCache
+        cache: LastKVSequenceCache,
+        deepSlices: LastKVDeepSlices? = nil
     ) throws(BasaltError) -> MLXArray {
         let batch = x.dim(0)
         let length = x.dim(1)
@@ -84,9 +85,22 @@ final class LastKVAttention: Module {
         let rawKeys = kProj(x).reshaped(batch, length, numKeyValueHeads, headDim).transposed(0, 2, 1, 3)
         let values = vProj(x).reshaped(batch, length, numKeyValueHeads, headDim).transposed(0, 2, 1, 3)
         let ropeOffset: RoPEOffset = .scalar(offset)
-        let queries = qNorm(applyRotaryPosition(rope, to: rawQueries, offset: ropeOffset))
-        let keys = kNorm(applyRotaryPosition(rope, to: rawKeys, offset: ropeOffset))
-        let (fullKeys, fullValues) = try assembleKV(keys: keys, values: values, cache: cache)
+        let queries = LastKVChunkBlendMetalKernel.fusedPostRoPEQKNorm(
+            x: applyRotaryPosition(rope, to: rawQueries, offset: ropeOffset),
+            weight: qNorm.weight,
+            eps: qNorm.eps
+        )
+        let keys = LastKVChunkBlendMetalKernel.fusedPostRoPEQKNorm(
+            x: applyRotaryPosition(rope, to: rawKeys, offset: ropeOffset),
+            weight: kNorm.weight,
+            eps: kNorm.eps
+        )
+        let (fullKeys, fullValues) = try assembleKV(
+            keys: keys,
+            values: values,
+            cache: cache,
+            deepSlices: deepSlices
+        )
         let mask = Self.attentionMask(queryLength: length, keyLength: fullKeys.dim(2))
         let attended = MLXFast.scaledDotProductAttention(
             queries: queries,
@@ -102,35 +116,55 @@ final class LastKVAttention: Module {
         values * deepVScale.asType(values.dtype).reshaped(1, -1, 1, 1)
     }
 
+    private func blendedPreviousChunk(
+        prevDeep: (keys: MLXArray, values: MLXArray),
+        cache: LastKVSequenceCache
+    ) throws(BasaltError) -> (keys: MLXArray, values: MLXArray) {
+        guard layerIdx < cache.previousKeys.count,
+              layerIdx < cache.previousValues.count,
+              let prevKeys = cache.previousKeys[layerIdx],
+              let prevValues = cache.previousValues[layerIdx] else {
+            throw .modelInferenceError(details: "LastKV cache missing previous chunk state for layer \(layerIdx)")
+        }
+        guard prevKeys.dim(2) == prevDeep.keys.dim(2),
+              prevValues.dim(2) == prevDeep.values.dim(2) else {
+            throw .modelInferenceError(details: "LastKV previous chunk length mismatch for layer \(layerIdx)")
+        }
+        return LastKVChunkBlendMetalKernel.blendPreviousChunkKV(
+            deepK: prevDeep.keys,
+            deepV: prevDeep.values,
+            prevK: prevKeys,
+            prevV: prevValues,
+            alpha: prevChunkAlphas,
+            deepVScale: deepVScale
+        )
+    }
+
     private func assembleKV(
         keys: MLXArray,
         values: MLXArray,
-        cache: LastKVSequenceCache
+        cache: LastKVSequenceCache,
+        deepSlices: LastKVDeepSlices?
     ) throws(BasaltError) -> (MLXArray, MLXArray) {
         let current = try cache.appendCurrent(layerIndex: layerIdx, keys: keys, values: values)
+        let resolved: LastKVDeepSlices
+        if let deepSlices {
+            resolved = deepSlices
+        } else {
+            resolved = try cache.resolveDeepSlices()
+        }
         var allKeys: [MLXArray] = []
         var allValues: [MLXArray] = []
         allKeys.reserveCapacity(3)
         allValues.reserveCapacity(3)
-        if let older = cache.olderDeepSlice(), older.keys.dim(2) > 0 {
+        if let older = resolved.older, older.keys.dim(2) > 0 {
             allKeys.append(older.keys)
             allValues.append(scaleDeepValues(older.values))
         }
-        if let prevDeep = cache.previousDeepSlice(), prevDeep.keys.dim(2) > 0 {
-            guard layerIdx < cache.previousKeys.count,
-                  layerIdx < cache.previousValues.count,
-                  let prevKeys = cache.previousKeys[layerIdx],
-                  let prevValues = cache.previousValues[layerIdx] else {
-                throw .modelInferenceError(details: "LastKV cache missing previous chunk state for layer \(layerIdx)")
-            }
-            guard prevKeys.dim(2) == prevDeep.keys.dim(2),
-                  prevValues.dim(2) == prevDeep.values.dim(2) else {
-                throw .modelInferenceError(details: "LastKV previous chunk length mismatch for layer \(layerIdx)")
-            }
-            let alpha = sigmoid(prevChunkAlphas).asType(keys.dtype).reshaped(1, -1, 1, 1)
-            let oneMinusAlpha = MLXArray(Float(1)).asType(keys.dtype) - alpha
-            allKeys.append(alpha * prevDeep.keys + oneMinusAlpha * prevKeys)
-            allValues.append(alpha * scaleDeepValues(prevDeep.values) + oneMinusAlpha * prevValues)
+        if let prevDeep = resolved.previous, prevDeep.keys.dim(2) > 0 {
+            let blended = try blendedPreviousChunk(prevDeep: prevDeep, cache: cache)
+            allKeys.append(blended.keys)
+            allValues.append(blended.values)
         }
         allKeys.append(current.keys)
         allValues.append(current.values)
@@ -173,9 +207,15 @@ final class LastKVDecoderLayer: Module {
     func forward(
         _ x: MLXArray,
         offset: Int,
-        cache: LastKVSequenceCache
+        cache: LastKVSequenceCache,
+        deepSlices: LastKVDeepSlices? = nil
     ) throws(BasaltError) -> MLXArray {
-        let attended = try selfAttn.forward(inputLayerNorm(x), offset: offset, cache: cache)
+        let attended = try selfAttn.forward(
+            inputLayerNorm(x),
+            offset: offset,
+            cache: cache,
+            deepSlices: deepSlices
+        )
         let residual = x + attended
         return residual + mlp(postAttentionLayerNorm(residual))
     }
@@ -212,11 +252,17 @@ final class LastKVInnerModel: Module {
         let hidden = embedTokens(inputIds)
         var outputs: [MLXArray] = []
         for slice in slices {
+            let deepSlices = try activeCache.resolveDeepSlices()
             var chunk = (slice.start == 0 && slice.take == length)
                 ? hidden
                 : hidden[0..., slice.start ..< (slice.start + slice.take), 0...]
             for layer in layers {
-                chunk = try layer.forward(chunk, offset: slice.absoluteStart, cache: activeCache)
+                chunk = try layer.forward(
+                    chunk,
+                    offset: slice.absoluteStart,
+                    cache: activeCache,
+                    deepSlices: deepSlices
+                )
             }
             outputs.append(chunk)
             let committed = try activeCache.advanceAndCommitIfBoundary(tokens: slice.take)

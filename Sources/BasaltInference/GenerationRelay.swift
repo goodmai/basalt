@@ -405,7 +405,8 @@ extension MLXInferenceEngine {
         let forcedTokens = inputs.constraint?.fastForward == true ? inputs.constraint?.session.totalForcedTokens : nil
         let modified = await self.modelModified(since: inputs.leaseID)
         let cacheTelemetry = await self.drainPromptCacheTelemetry()
-        let tokenTelemetry = await Self.buildTokenTelemetry(for: relay.setup.request, container: inputs.container)
+        let tokenTelemetry = await Self.buildTokenTelemetry(
+            for: relay.setup.request, completionTokens: relay.completionTokenCount, container: inputs.container)
         let reasoningTurn = Self.buildReasoningTurn(relay: relay, thinkingIDs: thinkingIDs, tokenTelemetry: tokenTelemetry)
         return relay.response(
             generationTime: generationTime, timeToFirstToken: timeToFirstToken,
@@ -478,13 +479,15 @@ extension MLXInferenceEngine {
 
     fileprivate static func buildTokenTelemetry(
         for request: GenerationRequest,
+        completionTokens: Int,
         container: ModelContainer
     ) async -> [OutputTokenTelemetry]? {
         guard request.logprobs == true, let probe = request.logitProbe else { return nil }
-        let steps = probe.steps.filter { $0.token >= 0 }
+        let steps = probe.steps
         let topLimit = max(0, min(20, request.topLogprobs ?? 5))
         return await container.perform { context in
-            steps.enumerated().map { index, step in
+            let emitted = steps.lazy.filter { $0.token >= 0 }.prefix(max(0, completionTokens))
+            return emitted.enumerated().map { index, step in
                 let text = context.tokenizer.decode(tokenIds: [step.token], skipSpecialTokens: false)
                 let lp = step.sampledLogprob ?? step.logprobs.first ?? -20.0
                 var item = OutputTokenTelemetry(

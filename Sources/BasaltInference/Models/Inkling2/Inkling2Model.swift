@@ -217,8 +217,9 @@ public final class Inkling2Model: Module, LLMModel, LoRAModel, BasaltProbableMod
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
-        let mapped = Inkling2Checkpoint.sanitized(weights, config: config)
+        var mapped = Inkling2Checkpoint.sanitized(weights, config: config)
         FlintModel.quantizeModulesMatchingPackedWeights(in: self, weights: mapped)
+        _ = Inkling2NeutrinoFV51Installer.installMatching(in: self, weights: &mapped)
         return mapped
     }
 }

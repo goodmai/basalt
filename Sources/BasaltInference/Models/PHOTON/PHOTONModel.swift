@@ -9,6 +9,7 @@ public final class PHOTONModel: Module, LLMModel, KVCacheDimensionProvider {
     public static let modelType = PHOTONConfiguration.modelType
     public static let supportedModelTypes = PHOTONConfiguration.supportedModelTypes
     public static let decodingModeStateKey = LMOutput.Key<PHOTONDecodingMode>("basalt.photon.decodingMode")
+    public static let scbKeyVisibilityModeStateKey = LMOutput.Key<PHOTONSCBKeyVisibilityMode>("basalt.photon.scbKeyVisibilityMode")
 
     public let vocabularySize: Int
     public let kvHeads: [Int]
@@ -23,6 +24,9 @@ public final class PHOTONModel: Module, LLMModel, KVCacheDimensionProvider {
     @ModuleInfo(key: "engram_bridge") public var engramBridge: PHOTONQwen4BridgeAdapter?
     @ModuleInfo(key: "sparse_copy_bypass") var sparseCopyBypass: PHOTONSparseCopyBypass?
     package var decodeBoostRuntime: PHOTONDecodeBoostRuntime?
+    public var scbKeyVisibilityMode: PHOTONSCBKeyVisibilityMode = .unrestrictedStock
+    package var scbRuntimeState = PHOTONSCBRuntimeState()
+    package var lastSCBValidationError: BasaltError?
 
     private var embedScale: Float {
         configuration.isGemma4Donor ? Float(configuration.hiddenDim).squareRoot() : 1.0
@@ -124,8 +128,25 @@ public final class PHOTONModel: Module, LLMModel, KVCacheDimensionProvider {
         forward(inputs, cache: cache, mode: configuration.decodingMode)
     }
 
+    public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+        sanitizeCheckpointWeights(weights, metadata: [:])
+    }
+
+    public func sanitize(weights: [String: MLXArray], metadata: [String: String]) -> [String: MLXArray] {
+        sanitizeCheckpointWeights(weights, metadata: metadata)
+    }
+
+    public func prepare() throws {
+        try validatePreparedSCBState()
+    }
+
     public func callAsFunction(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?) -> LMOutput {
         let mode = state?[Self.decodingModeStateKey] ?? configuration.decodingMode
+        if let scbMode = state?[Self.scbKeyVisibilityModeStateKey],
+           let first = cache?.first as? PHOTONLevelCache
+        {
+            first.scbPolicyState.visibilityMode = scbMode
+        }
         let logits = forward(input.tokens, cache: cache, mode: mode)
         return LMOutput(logits: logits, state: state)
     }
@@ -139,6 +160,10 @@ public final class PHOTONModel: Module, LLMModel, KVCacheDimensionProvider {
         let text = input.text
         let total = text.tokens.ndim == 0 ? 0 : text.tokens.dim(-1)
         guard total > 0 else { return .tokens(text) }
+        if let first = cache.first as? PHOTONLevelCache {
+            let scbMode = try (state?[Self.scbKeyVisibilityModeStateKey] ?? scbKeyVisibilityMode).validated()
+            configureSCBRequest(in: first, promptLength: first.offset + total, mode: scbMode)
+        }
         let mode = state?[Self.decodingModeStateKey] ?? configuration.decodingMode
         if mode == .hierGen {
             return try prepareHierGen(text: text, total: total, cache: cache, prefill: prefill)
@@ -514,6 +539,10 @@ extension PHOTONModel {
         guard let sparseCopyBypass else { return hidden }
         let history = sparseCopyBypass.appending(embeddings(), to: cache?.sparseCopyHistory)
         cache?.sparseCopyHistory = history
-        return sparseCopyBypass(hidden, history: history)
+        let resolved = resolvedSCBKeyBound(historyLength: history.dim(1), cache: cache)
+        if resolved.isDecodeStep {
+            recordSCBDecodeStep(clamped: resolved.clamped, mode: resolved.mode)
+        }
+        return sparseCopyBypass(hidden, history: history, allowedKeyUpperBound: resolved.upperBound)
     }
 }

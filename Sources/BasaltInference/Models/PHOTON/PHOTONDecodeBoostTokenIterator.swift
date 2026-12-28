@@ -27,6 +27,7 @@ package struct PHOTONDecodeBoostTokenIterator: TokenIteratorProtocol {
     private var queuedTokens: [Int] = []
     private var queuedIndex = 0
     private var finished = false
+    private var scbCompletionRecorded = false
 
     package var speculativeDecodingTelemetry: SpeculativeDecodingTelemetry? {
         guard parallel.chunksAttempted > 0 else { return nil }
@@ -99,6 +100,7 @@ package struct PHOTONDecodeBoostTokenIterator: TokenIteratorProtocol {
     package mutating func next() -> Int? {
         guard !finished else { return nil }
         if let maxTokens, tokenCount >= maxTokens {
+            finishSCBIfNeeded()
             finished = true
             return nil
         }
@@ -107,10 +109,13 @@ package struct PHOTONDecodeBoostTokenIterator: TokenIteratorProtocol {
                 let token = queuedTokens[queuedIndex]
                 queuedIndex += 1
                 tokenCount += 1
+                model.recordDecodedSCBToken(token, in: levelCaches)
+                if let maxTokens, tokenCount >= maxTokens { finishSCBIfNeeded() }
                 if tokenCount % 256 == 0 { Memory.clearCache() }
                 return token
             }
             guard let currentArray = pendingTokenArray else {
+                finishSCBIfNeeded()
                 finished = true
                 return nil
             }
@@ -119,13 +124,22 @@ package struct PHOTONDecodeBoostTokenIterator: TokenIteratorProtocol {
                 let current = Int(currentArray.item(Int32.self))
                 pendingTokenArray = nil
                 finished = true
+                model.recordDecodedSCBToken(current, in: levelCaches)
+                finishSCBIfNeeded()
                 if tokenCount % 256 == 0 { Memory.clearCache() }
                 return current
             }
             let current = emitAndAdvance(currentArray)
+            model.recordDecodedSCBToken(current, in: levelCaches)
             if tokenCount % 256 == 0 { Memory.clearCache() }
             return current
         }
+    }
+
+    private mutating func finishSCBIfNeeded() {
+        guard !scbCompletionRecorded else { return }
+        scbCompletionRecorded = true
+        _ = model.finishSCBRequestDiagnostics(in: levelCaches)
     }
 }
 

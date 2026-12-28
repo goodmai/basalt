@@ -14,6 +14,7 @@ public final class PHOTONLevelCache: KVCache {
     public var offset = 0
     package var slots: [MLXArray?]
     package var engramStepCache: PHOTONEngramStepCache?
+    package var scbPolicyState = PHOTONSCBCachePolicyState()
     private var pendingImport: PendingImport?
 
     package var extraBase: Int { 2 * (encoderLayers + decoderLayers) }
@@ -161,6 +162,7 @@ public final class PHOTONLevelCache: KVCache {
         copied.offset = offset
         copied.encoderReleased = encoderReleased
         copied.engramStepCache = engramStepCache?.copy() as? PHOTONEngramStepCache
+        copied.scbPolicyState = scbPolicyState
         return copied
     }
 }

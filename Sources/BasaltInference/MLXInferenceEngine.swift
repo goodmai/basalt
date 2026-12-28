@@ -161,8 +161,8 @@ public actor MLXInferenceEngine: InferenceEngine {
         let exact = prompt.tokens.count - 1
         let snapshotBudget = promptCaches.snapshotByteBudget ?? promptCaches.byteBudget
         guard plan.findsAnchors, prompt.media.end == 0, prompt.renderedCount == prompt.tokens.count,
-              boundary > 0, boundary < exact, claim.reuse?.reusedTokens == boundary,
-              claim.reuse?.cache.layers.contains(where: { $0 is Qwen4GDNCache }) == true,
+              boundary > 0, boundary < exact, let reuse = claim.reuse, reuse.reusedTokens == boundary,
+              HybridRecurrentCacheEligibility.containsEligibleRecurrentLayer(reuse.cache.layers),
               !blending,
               options.canReserveRepeatedPrefix(
                   observed: observedSnapshotBytes,

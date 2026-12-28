@@ -23,6 +23,15 @@ extension UniversalModelConverter {
         }
         let plan = try GlimmerConversionGate.admit(request: request, detected: detected, outputURL: outputURL)
         let teacher = try request.pvTeacher.map { try resolveDirectory($0, cacheRoot: cacheRoot) } ?? sourceURL
+        if request.pvTune, request.target.supportsPVTune,
+           let estimatedStudent = detected.estimatedTextBytes(target: request.target), estimatedStudent > 0 {
+            let teacherBytes = teacher == sourceURL
+                ? UInt64(max(0, plan.bytesBefore))
+                : PVTuneMemoryGuard.checkpointWeightBytes(at: teacher)
+            try PVTuneMemoryGuard.enforce(
+                teacherWeightBytes: teacherBytes,
+                studentWeightBytes: UInt64(estimatedStudent))
+        }
         return try await executePackagedConversion(request: request, outputURL: outputURL) { effectiveOut in
             let inner = try await GlimmerConversionPipeline.execute(
                 plan: plan, outputURL: effectiveOut, teacher: teacher, onProgress: onProgress)
@@ -51,8 +60,11 @@ private enum GlimmerConversionPipeline {
         var published = false
         defer { if !published { try? FileManager.default.removeItem(at: stagingDir) } }
         onProgress(.init(phase: "quantizing", completed: 2, total: 4, message: "Encoding Muse Glimmer to \(plan.request.target.specString)"))
-        let (shards, encodedBytes, manifest) = try writeTargetShards(
-            plan: plan, emitVLM: emitVLM, saveDType: saveDType, stagingDir: stagingDir)
+        let (shards, encodedBytes, manifest) = try autoreleasepool {
+            try writeTargetShards(
+                plan: plan, emitVLM: emitVLM, saveDType: saveDType, stagingDir: stagingDir)
+        }
+        MLX.Memory.clearCache()
         let configData = try GlimmerConfigBuilder.buildOutputConfig(
             plan: plan, emitVLM: emitVLM, manifest: manifest, saveDType: saveDType)
         try PosixIO.writeAtomic(data: configData, to: stagingDir.appending(component: "config.json"), mode: 0o600)
@@ -204,6 +216,7 @@ private enum GlimmerConversionPipeline {
             MACaQLayerSpec(bits: 4, groupSize: 32, mode: .mxfp4, hadamardBlock: block)
         }
         func emit(_ tensors: [String: MLXArray]) throws {
+            defer { MLX.Memory.clearCache() }
             if let spec {
                 let group = try writeMACaQShards(
                     tensors: tensors, emitVLM: emitVLM, saveDType: saveDType, spec: spec, plan: plan, writer: &writer)
@@ -227,8 +240,10 @@ private enum GlimmerConversionPipeline {
         }
         return (try writer.finish(), bytesAfter, spec == nil ? nil : manifest)
     }
+}
 
-    private static func encodeAffineEntry(
+private extension GlimmerConversionPipeline {
+    static func encodeAffineEntry(
         outKey: String, array: MLXArray, saveDType: DType, vocabularyBits: Int? = nil
     ) -> [String: MLXArray] {
         let group = GlimmerBackboneSpec.vocabularyGroupSize
@@ -241,9 +256,7 @@ private enum GlimmerConversionPipeline {
         }
         return [outKey: array.dtype.isFloatingPoint ? array.asType(saveDType) : array]
     }
-}
 
-private extension GlimmerConversionPipeline {
     static func writeMACaQShards(
         tensors: [String: MLXArray], emitVLM: Bool, saveDType: DType,
         spec: MACaQLayerSpec, plan: GlimmerConversionGate.AdmittedPlan, writer: inout ShardWriter

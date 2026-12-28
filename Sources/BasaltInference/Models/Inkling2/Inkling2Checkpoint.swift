@@ -9,9 +9,27 @@ enum Inkling2Checkpoint {
     static func sanitized(_ weights: [String: MLXArray], config: Inkling2Configuration) -> [String: MLXArray] {
         var dropped = weights.filter { key, _ in !(key.hasPrefix("vision_tower.") || key.hasPrefix("model.vision_tower.") || key.hasPrefix("mtp.")) }
         dequantizeHFMXFP8(in: &dropped)
-        var mapped = dropped.keys.contains(where: { $0.hasPrefix("model.layers.") }) ? fromOQ(dropped, config: config) : dropped
+        let sideMapped = mapNeutrinoSideTensorsIfPresent(dropped, config: config)
+        var mapped = sideMapped.keys.contains(where: { $0.hasPrefix("model.layers.") }) ? fromOQ(sideMapped, config: config) : sideMapped
         normalizeExperts(in: &mapped, expertCount: config.experts)
         return mapped
+    }
+
+    private static func mapNeutrinoSideTensorsIfPresent(_ weights: [String: MLXArray], config: Inkling2Configuration) -> [String: MLXArray] {
+        let hasSide = weights.keys.contains { key in
+            key.hasPrefix("side.") || key.hasPrefix("router_bias.")
+                || (key.hasPrefix("L") && key.contains("router_bias"))
+        }
+        guard hasSide,
+              let geometry = try? Inkling2NeutrinoGeometry(configuration: config).validated(),
+              let mapped = try? Inkling2NeutrinoSideMapper.mapTensors(weights, geometry: geometry) else {
+            return weights
+        }
+        var merged = mapped.weights
+        for key in mapped.skippedKeys where merged[key] == nil {
+            if let tensor = weights[key] { merged[key] = tensor }
+        }
+        return merged
     }
 
     static func fromOQ(_ weights: [String: MLXArray], config: Inkling2Configuration) -> [String: MLXArray] {

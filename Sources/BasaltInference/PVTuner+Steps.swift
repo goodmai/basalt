@@ -119,6 +119,7 @@ extension PVTuner {
             for t in chunk { try? swapModule(t.path, with: t.module, in: root) }
             root.freeze()
             root.train(false)
+            Memory.clearCache()
         }
         for t in chunk {
             let dense: MLXArray
@@ -144,16 +145,19 @@ extension PVTuner {
         }
         for batch in batches {
             try Task.checkCancellation()
-            let tok = MLXArray(batch.tokens)[.newAxis]
-            let ids = MLXArray(batch.topIDs).reshaped(batch.seqLen, batch.topK)
-            let lp = MLXArray(batch.topLogprobs).reshaped(batch.seqLen, batch.topK)
-            let (_, grads) = gradFn(root, [tok, ids, lp])
-            let flat = Dictionary(uniqueKeysWithValues: grads.flattened())
-            for t in chunk {
-                guard let g = flat["\(t.path).weight"]?.asType(.float32) else { continue }
-                accum[t.path] = accum[t.path].map { $0 + g } ?? g
+            autoreleasepool {
+                let tok = MLXArray(batch.tokens)[.newAxis]
+                let ids = MLXArray(batch.topIDs).reshaped(batch.seqLen, batch.topK)
+                let lp = MLXArray(batch.topLogprobs).reshaped(batch.seqLen, batch.topK)
+                let (_, grads) = gradFn(root, [tok, ids, lp])
+                let flat = Dictionary(uniqueKeysWithValues: grads.flattened())
+                for t in chunk {
+                    guard let g = flat["\(t.path).weight"]?.asType(.float32) else { continue }
+                    accum[t.path] = accum[t.path].map { $0 + g } ?? g
+                }
+                eval(Array(accum.values))
             }
-            eval(Array(accum.values))
+            Memory.clearCache()
         }
         let scale = Float(1.0 / Double(max(batches.count, 1)))
         let averaged = accum.mapValues { $0 * scale }
@@ -208,8 +212,10 @@ extension PVTuner {
                 eval(root)
                 root.invalidateCompiledTraces()
             }
+            Memory.clearCache()
         }
         totalFlipped += try runQTIPDiscreteGroup(model, blocks: blocks, train: train, val: val, stepSeed: stepSeed, config: config)
+        Memory.clearCache()
         return totalFlipped
     }
 }
@@ -276,7 +282,7 @@ extension PVTuner {
             try Task.checkCancellation()
             try runContinuousWindow(
                 model, blocks: window, train: train, val: val, stepSeed: stepSeed + idx, config: winConfig)
-            if plan.windows.count > 1 { Memory.clearCache() }
+            Memory.clearCache()
         }
     }
 
@@ -291,6 +297,7 @@ extension PVTuner {
             for (path, wrapper) in swaps.affine { try? swapModule(path, with: wrapper.packedLayer(), in: root) }
             root.freeze()
             root.train(false)
+            Memory.clearCache()
         }
         let flatInit = root.trainableParameters().flattened()
         guard !flatInit.isEmpty else { return }
@@ -337,24 +344,27 @@ extension PVTuner {
         }
         for s in 0 ..< config.continuousStepsPerGroup {
             try Task.checkCancellation()
-            let batch = train[(stepSeed * config.continuousStepsPerGroup + s) % train.count]
-            let (vals, grads) = stepFn(root, [
-                MLXArray(batch.tokens)[.newAxis],
-                MLXArray(batch.topIDs).reshaped(batch.seqLen, batch.topK),
-                MLXArray(batch.topLogprobs).reshaped(batch.seqLen, batch.topK),
-            ])
-            let lrCorr = config.continuousLR * sqrt(1.0 - pow(Float(0.999), Float(s + 1))) / (1.0 - pow(Float(0.9), Float(s + 1)))
-            var castedUpdates: [(String, MLXArray)] = []
-            for (k, gRaw) in grads.flattened() {
-                guard let p = master[k], let mOld = mState[k], let vOld = vState[k], let dt = origDTypes[k] else { continue }
-                let g = gRaw.asType(.float32)
-                let (mNew, vNew) = (Float(0.9) * mOld + Float(0.1) * g, Float(0.999) * vOld + Float(0.001) * (g * g))
-                let pNew = clampContinuousUpdate(key: k, value: p - lrCorr * mNew / (sqrt(vNew) + Float(1e-8)))
-                (master[k], mState[k], vState[k]) = (pNew, mNew, vNew)
-                castedUpdates.append((k, pNew.asType(dt)))
+            autoreleasepool {
+                let batch = train[(stepSeed * config.continuousStepsPerGroup + s) % train.count]
+                let (vals, grads) = stepFn(root, [
+                    MLXArray(batch.tokens)[.newAxis],
+                    MLXArray(batch.topIDs).reshaped(batch.seqLen, batch.topK),
+                    MLXArray(batch.topLogprobs).reshaped(batch.seqLen, batch.topK),
+                ])
+                let lrCorr = config.continuousLR * sqrt(1.0 - pow(Float(0.999), Float(s + 1))) / (1.0 - pow(Float(0.9), Float(s + 1)))
+                var castedUpdates: [(String, MLXArray)] = []
+                for (k, gRaw) in grads.flattened() {
+                    guard let p = master[k], let mOld = mState[k], let vOld = vState[k], let dt = origDTypes[k] else { continue }
+                    let g = gRaw.asType(.float32)
+                    let (mNew, vNew) = (Float(0.9) * mOld + Float(0.1) * g, Float(0.999) * vOld + Float(0.001) * (g * g))
+                    let pNew = clampContinuousUpdate(key: k, value: p - lrCorr * mNew / (sqrt(vNew) + Float(1e-8)))
+                    (master[k], mState[k], vState[k]) = (pNew, mNew, vNew)
+                    castedUpdates.append((k, pNew.asType(dt)))
+                }
+                root.update(parameters: ModuleParameters.unflattened(castedUpdates))
+                eval(Array(master.values) + Array(mState.values) + Array(vState.values) + castedUpdates.map(\.1) + vals)
             }
-            root.update(parameters: ModuleParameters.unflattened(castedUpdates))
-            eval(Array(master.values) + Array(mState.values) + Array(vState.values) + castedUpdates.map(\.1) + vals)
+            Memory.clearCache()
         }
     }
 
@@ -378,8 +388,8 @@ extension PVTuner {
             return ([blocks], config.maxContinuousSwitchExperts)
         }
         let strideCap = max(1, min(PVTuneConfig.largeMoEContinuousWindowStride, config.continuousWindowStride))
-        let totalRAM = Int64(ProcessInfo.processInfo.physicalMemory)
-        let activeMem = Int64(Memory.activeMemory)
+        let totalRAM = Int64(clamping: ProcessInfo.processInfo.physicalMemory)
+        let activeMem = Int64(clamping: Memory.activeMemory)
         let headroomBytes = max(Int64(0), Int64(Double(totalRAM) * 0.80) - activeMem)
         let elemBudget = min(Int64(max(1, config.maxActiveElements)), headroomBytes / 24)
         let maxSwitchBlock = switchElemsByBlock.values.max() ?? 0

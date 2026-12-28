@@ -286,17 +286,21 @@ package enum PVTuner {
             var batches: [PVTeacherBatch] = []
             batches.reserveCapacity(usable)
             for idx in 0 ..< usable {
-                let start = idx * (seqLen + 1)
-                let input = encoded[start ..< (start + seqLen)].map(Int32.init)
-                let logits = context.model(LMInput.Text(tokens: MLXArray(input)[.newAxis]), cache: nil, state: nil)
-                    .logits[0].asType(.float32)
-                let lse = logSumExp(logits, axis: -1, keepDims: true)
-                let topIdx = argPartition(-logits, kth: topK - 1, axis: -1)[0..., 0 ..< topK]
-                let topVal = takeAlong(logits, topIdx, axis: -1) - lse
-                eval(topIdx, topVal)
-                batches.append(PVTeacherBatch(
-                    tokens: input, topIDs: topIdx.asArray(Int32.self), topLogprobs: topVal.asArray(Float.self),
-                    seqLen: seqLen, topK: topK))
+                let batch = autoreleasepool {
+                    let start = idx * (seqLen + 1)
+                    let input = encoded[start ..< (start + seqLen)].map(Int32.init)
+                    let logits = context.model(LMInput.Text(tokens: MLXArray(input)[.newAxis]), cache: nil, state: nil)
+                        .logits[0].asType(.float32)
+                    let lse = logSumExp(logits, axis: -1, keepDims: true)
+                    let topIdx = argPartition(-logits, kth: topK - 1, axis: -1)[0..., 0 ..< topK]
+                    let topVal = takeAlong(logits, topIdx, axis: -1) - lse
+                    eval(topIdx, topVal)
+                    return PVTeacherBatch(
+                        tokens: input, topIDs: topIdx.asArray(Int32.self), topLogprobs: topVal.asArray(Float.self),
+                        seqLen: seqLen, topK: topK)
+                }
+                batches.append(batch)
+                Memory.clearCache()
             }
             return batches
         }
@@ -328,9 +332,13 @@ package enum PVTuner {
         root.invalidateCompiledTraces()
         var total: Float = 0
         for batch in batches {
-            let loss = klLoss(model, batch)
-            eval(loss)
-            total += loss.item(Float.self)
+            let value: Float = autoreleasepool {
+                let loss = klLoss(model, batch)
+                eval(loss)
+                return loss.item(Float.self)
+            }
+            total += value
+            Memory.clearCache()
         }
         return total / Float(batches.count)
     }

@@ -259,6 +259,9 @@ extension HereticParetoRunner {
     ) throws(BasaltError) {
         guard let expectedDim = basesByRank.values.first?.basis.hiddenSize else { return }
         for entry in snapshot.entries {
+            guard entry.dtype == .float16 || entry.dtype == .bfloat16 || entry.dtype == .float32 else {
+                throw .invalidRequestStructure(details: "heretic target tensor '\(entry.path)' has non-float dtype \(entry.dtype); unpack before abliteration")
+            }
             guard entry.shape.count == 2 else {
                 throw .invalidRequestStructure(details: "heretic target tensor '\(entry.path)' must be 2D")
             }
@@ -298,6 +301,7 @@ extension HereticParetoRunner {
         var records: [EvaluatedTrialRecord] = []
         records.reserveCapacity(specs.count)
         for spec in specs {
+            if Task.isCancelled { throw .cancelled }
             guard let bundle = basesByRank[spec.rank] else {
                 throw .inferenceError("heretic runner: missing extracted basis for rank \(spec.rank)")
             }
