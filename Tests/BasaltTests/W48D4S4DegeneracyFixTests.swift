@@ -366,3 +366,38 @@ private extension W48D4S4DegeneracyFixTests {
         return variance.squareRoot()
     }
 }
+
+extension W48D4S4DegeneracyFixTests {
+    @Test("Calibration validates tokenizer ids before both full and short batches", arguments: [1, 8, 256, 257])
+    func calibrationChecksTokenIDs(_ count: Int) throws {
+        let config = D4S4HessianConfig()
+        var ids = Array(repeating: 127, count: count)
+        let good = try D4S4HessianEncoder.calibrationTokenBatches(ids, vocabSize: 128, config: config)
+        if count < 8 {
+            #expect(good.count == 4)
+            #expect(good.allSatisfy { $0.count == 32 && $0.allSatisfy { (1 ..< 128).contains($0) } })
+        } else {
+            #expect(good == [Array(repeating: 127, count: min(count, 256))])
+        }
+        for invalid in [-1, 128, Int(Int32.max) + 1, Int.max] {
+            ids[count - 1] = invalid
+            #expect(throws: BasaltError.self) {
+                try D4S4HessianEncoder.calibrationTokenBatches(ids, vocabSize: 128, config: config)
+            }
+        }
+    }
+
+    @Test("D4S4 token chunks keep order and discard only the validated remainder")
+    func calibrationChunks() throws {
+        var config = D4S4HessianConfig()
+        config.calibrationBatches = 2
+        config.calibrationSeqLen = 4
+        let batches = try D4S4HessianEncoder.calibrationTokenBatches(Array(0 ..< 11), vocabSize: 11, config: config)
+        #expect(batches == [[0, 1, 2, 3], [4, 5, 6, 7]])
+        for invalid in [0, 1, Int.max] {
+            #expect(throws: BasaltError.self) {
+                try D4S4HessianEncoder.calibrationTokenBatches([], vocabSize: invalid, config: config)
+            }
+        }
+    }
+}

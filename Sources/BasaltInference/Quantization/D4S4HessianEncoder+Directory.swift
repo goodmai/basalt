@@ -53,16 +53,13 @@ extension D4S4HessianEncoder {
         try Task.checkCancellation()
         guard let container = await engine.container else { return [:] }
         let corpus = (calibrationText?.isEmpty == false ? calibrationText : nil) ?? PVTuner.defaultCalibrationCorpus
-        var batches = await GSQRCOConverter.tokenizeCalibration(
-            container, corpus: corpus, count: config.calibrationBatches, seqLen: config.calibrationSeqLen)
-        if batches.isEmpty {
-            batches = await fallbackTokenBatches(container: container, corpus: corpus, directory: workingSource)
-        }
-        guard !batches.isEmpty else { return [:] }
-        let frozenBatches = batches
         return try await container.perform { ctx in
-            try calibrateModel(
-                ctx.model, specBases: specBases, batches: frozenBatches, config: config, onProgress: onProgress)
+            guard !MLXInferenceEngine.skipsTeacherForcedProbe(ctx.model) else { return [:] }
+            let tokens = ctx.tokenizer.encode(text: corpus, addSpecialTokens: false)
+            let batches = try calibrationTokenBatches(
+                tokens, vocabSize: inputVocabularySize(ctx.model), config: config)
+            return try calibrateModel(
+                ctx.model, specBases: specBases, batches: batches, config: config, onProgress: onProgress)
         }
     }
 
@@ -110,17 +107,36 @@ extension D4S4HessianEncoder {
         return (model, max(2, vocab))
     }
 
-    private static func fallbackTokenBatches(
-        container: ModelContainer, corpus: String, directory: URL
-    ) async -> [[Int32]] {
-        let encoded = await container.perform { ctx in
-            ctx.tokenizer.encode(text: corpus, addSpecialTokens: false).map(Int32.init)
+    private static func inputVocabularySize(_ model: any LanguageModel) -> Int {
+        for (path, module) in (model as Module).namedModules() {
+            if path.split(separator: ".").last == "embed_tokens", let embedding = module as? Embedding {
+                return embedding.weight.dim(0)
+            }
+        }
+        return MLXInferenceEngine.vocabularySize(model)
+    }
+
+    static func calibrationTokenBatches(
+        _ tokens: [Int], vocabSize: Int, config: D4S4HessianConfig
+    ) throws(BasaltError) -> [[Int32]] {
+        guard vocabSize >= 2, Int32(exactly: vocabSize) != nil else {
+            throw .modelConfigurationInvalid(path: "config.json", reason: "Invalid D4S4 calibration vocabulary size")
+        }
+        var encoded = [Int32]()
+        encoded.reserveCapacity(tokens.count)
+        for token in tokens {
+            guard token >= 0, token < vocabSize, let id = Int32(exactly: token) else {
+                throw .modelConfigurationInvalid(path: "tokenizer.json", reason: "D4S4 calibration token outside input vocabulary")
+            }
+            encoded.append(id)
+        }
+        let length = max(1, config.calibrationSeqLen)
+        let count = min(max(0, config.calibrationBatches), encoded.count / length)
+        if count > 0 {
+            return (0 ..< count).map { Array(encoded[($0 * length) ..< (($0 + 1) * length)]) }
         }
         if encoded.count >= 8 { return [Array(encoded.prefix(256))] }
-        let cfg = try? NativeCheckpointConfiguration(in: directory)
-        let textCfg = cfg?.fields["text_config"] as? [String: Any]
-        let vocab = (cfg?.fields["vocab_size"] as? Int) ?? (textCfg?["vocab_size"] as? Int) ?? 256
-        return syntheticBatches(vocabSize: max(2, vocab), count: 4, seqLen: 32)
+        return syntheticBatches(vocabSize: vocabSize, count: 4, seqLen: 32)
     }
 
     private static func syntheticBatches(vocabSize: Int, count: Int, seqLen: Int) -> [[Int32]] {
