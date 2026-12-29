@@ -207,7 +207,7 @@ extension W48D4S4DegeneracyFixTests {
                 #expect(registry.snapshot().kernels.allSatisfy { $0.fallbackCount == 0 })
             }
             #expect(run.prefillFlat.allSatisfy { $0.isFinite })
-            #expect(run.decodeFlats.allSatisfy { $0.allSatisfy(\.isFinite) })
+            #expect(run.decodeFlats.allSatisfy { $0.allSatisfy { $0.isFinite } })
             #expect(Self.standardDeviation(run.prefillFlat) > 1e-3)
             #expect(run.greedyTokens == refRun.greedyTokens)
             #expect(try BlockFP8TestFixtures.maxAbsDiff(run.prefillFlat, refRun.prefillFlat) < 1e-3)

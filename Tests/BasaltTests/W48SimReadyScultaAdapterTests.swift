@@ -113,7 +113,7 @@ struct W48SimReadyScultaAdapterTests {
         for dtype: DType in [.float32, .float16, .bfloat16] {
             let out = try encoderA.encode(continuousPhysics: rawFeat.asType(dtype), semanticCategoryIDs: rawCats)
             MLX.eval(out)
-            #expect(out.shape == [2, 24] && out.dtype == .float32 && out.asArray(Float.self).allSatisfy(\.isFinite))
+            #expect(out.shape == [2, 24] && out.dtype == .float32 && out.asArray(Float.self).allSatisfy { $0.isFinite })
         }
 
         encoderA.update(parameters: ModuleParameters.unflattened(["feature_scale": MLXArray(Array(repeating: Float(2.5), count: 8), [8])]))

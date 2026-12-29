@@ -57,8 +57,8 @@ struct W48LAMQAll11LoaderTests {
             let down = try #require(leaves["model.layers.0.mlp.down_proj"] as? Linear)
             #expect((down is LAMQPackedLinear) == isPackedKernel)
             let run = try BlockFP8TestFixtures.runPrefillAndDecode(model: context.model, prompt: Self.prompt, decodeSteps: 2)
-            #expect(!run.prefillFlat.isEmpty && run.prefillFlat.allSatisfy(\.isFinite))
-            #expect(run.decodeFlats.allSatisfy { !$0.isEmpty && $0.allSatisfy(\.isFinite) })
+            #expect(!run.prefillFlat.isEmpty && run.prefillFlat.allSatisfy { $0.isFinite })
+            #expect(run.decodeFlats.allSatisfy { !$0.isEmpty && $0.allSatisfy { $0.isFinite } })
             #expect(run.greedyTokens == baseline.greedyTokens)
             #expect(try BlockFP8TestFixtures.maxAbsDiff(run.prefillFlat, baseline.prefillFlat) < tol)
             #expect(try BlockFP8TestFixtures.maxDecodeDiff(run.decodeFlats, baseline.decodeFlats) < tol)
@@ -94,7 +94,7 @@ struct W48LAMQAll11LoaderTests {
                 #expect(try BlockFP8TestFixtures.maxAbsDiff(actual.asArray(Float.self), expected) < 1e-3)
             }
             let run = try BlockFP8TestFixtures.runPrefillAndDecode(model: context.model, prompt: Self.prompt, decodeSteps: 2)
-            #expect(!run.prefillFlat.isEmpty && run.prefillFlat.allSatisfy(\.isFinite))
+            #expect(!run.prefillFlat.isEmpty && run.prefillFlat.allSatisfy { $0.isFinite })
             #expect(run.greedyTokens == biasedBaseline.greedyTokens)
             #expect(try BlockFP8TestFixtures.maxAbsDiff(run.prefillFlat, biasedBaseline.prefillFlat) < tol)
             #expect(try BlockFP8TestFixtures.maxDecodeDiff(run.decodeFlats, biasedBaseline.decodeFlats) < tol)
@@ -122,7 +122,7 @@ struct W48LAMQAll11LoaderTests {
         let container = try await engine.loadContainer(from: packed)
         try await container.perform { context in
             let run = try BlockFP8TestFixtures.runPrefillAndDecode(model: context.model, prompt: Self.prompt, decodeSteps: 2)
-            #expect(!run.prefillFlat.isEmpty && run.prefillFlat.allSatisfy(\.isFinite))
+            #expect(!run.prefillFlat.isEmpty && run.prefillFlat.allSatisfy { $0.isFinite })
             #expect(run.greedyTokens == baseline.greedyTokens)
             #expect(try BlockFP8TestFixtures.maxAbsDiff(run.prefillFlat, baseline.prefillFlat) < 0.05)
         }
