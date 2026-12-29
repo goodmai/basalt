@@ -202,76 +202,28 @@ package final class HYV4FlashDFlyFusion: Module {
 
 extension HYV4FlashDFlyFusion {
     package func callAsFunction(hiddenStates: MLXArray, tokenEmbeddings: MLXArray) -> MLXArray {
-        let computeDType = hiddenStates.dtype
-        let normedEmb = enorm(tokenEmbeddings)
-        let normedHid = hnorm(hiddenStates)
-        let projected = ehProj(concatenated([normedEmb, normedHid], axis: -1))
-        let fused = gate.asType(.float32) * projected.asType(.float32)
-            + gate1.asType(.float32) * normedEmb.asType(.float32)
-            + gate2.asType(.float32) * normedHid.asType(.float32)
-        return fused.asType(computeDType)
-    }
-}
-
-package final class HYV4FlashDFlyLogitCorrection: Module {
-    package let hiddenSize: Int
-    package let vocabSize: Int
-    package let rank: Int
-    package let numSlots: Int
-
-    @ModuleInfo(key: "down_projs") package var downProjs: [Linear]
-    @ModuleInfo(key: "up_projs") package var upProjs: [Linear]
-    @ParameterInfo(key: "slot_scale") package var slotScale: MLXArray
-
-    package init(hiddenSize: Int, vocabSize: Int, rank: Int = 128, numSlots: Int = 7) {
-        let safeHidden = max(1, hiddenSize)
-        let safeVocab = max(1, vocabSize)
-        let activeSlots = (rank > 0 && numSlots > 0) ? numSlots : 0
-        let activeRank = activeSlots > 0 ? rank : 0
-        self.hiddenSize = safeHidden
-        self.vocabSize = safeVocab
-        self.rank = activeRank
-        self.numSlots = activeSlots
-        self._downProjs.wrappedValue = (0 ..< activeSlots).map { _ in Linear(safeHidden, activeRank, bias: false) }
-        self._upProjs.wrappedValue = (0 ..< activeSlots).map { _ in Linear(activeRank, safeVocab, bias: false) }
-        self._slotScale.wrappedValue = activeSlots > 0
-            ? MLXArray.ones([activeSlots], dtype: .float32)
-            : MLXArray.zeros([0], dtype: .float32)
-    }
-}
-
-extension HYV4FlashDFlyLogitCorrection {
-    package func clampedSlotIndex(_ slotIndex: Int) -> Int {
-        let count = min(downProjs.count, upProjs.count)
-        guard count > 0 else { return 0 }
-        return min(max(0, slotIndex), count - 1)
-    }
-
-    package func callAsFunction(
-        baseLogits: MLXArray,
-        hiddenStates: MLXArray,
-        slotIndex: Int
-    ) -> MLXArray {
-        let count = min(downProjs.count, upProjs.count)
-        guard count > 0 else { return baseLogits }
-        let idx = clampedSlotIndex(slotIndex)
-        let bottleneck = downProjs[idx](hiddenStates)
-        let delta = upProjs[idx](bottleneck)
-        let scale: MLXArray
-        if slotScale.ndim > 0, slotScale.dim(0) > 0 {
-            let scaleIdx = min(idx, slotScale.dim(0) - 1)
-            scale = slotScale[scaleIdx].asType(.float32)
-        } else {
-            scale = MLXArray(Float(1.0))
+        if tokenEmbeddings.ndim == 2 {
+            let features = concatenated([enorm(tokenEmbeddings), hnorm(hiddenStates)], axis: -1)
+            return tokenEmbeddings + gate.asType(tokenEmbeddings.dtype) * ehProj(features).asType(tokenEmbeddings.dtype)
         }
-        let corrected = baseLogits.asType(.float32) + delta.asType(.float32) * scale
-        return corrected.asType(baseLogits.dtype)
+        guard tokenEmbeddings.dim(1) > 0 else { return tokenEmbeddings }
+        let anchor = tokenEmbeddings[0..., 0 ..< 1]
+        let target = hiddenStates.ndim == 2 ? hiddenStates.expandedDimensions(axis: 1) : hiddenStates[0..., 0 ..< 1]
+        let features = concatenated([enorm(anchor), hnorm(target)], axis: -1)
+        let projected = ehProj(features).asType(tokenEmbeddings.dtype)
+        let count = tokenEmbeddings.dim(1)
+        let gates = [gate, gate1, gate2]
+        let fused = min(count, gates.count)
+        let scales = MLX.stacked(Array(gates.prefix(fused)), axis: 0).asType(tokenEmbeddings.dtype)
+        let prefix = tokenEmbeddings[0..., 0 ..< fused] + projected * scales
+        guard fused < count else { return prefix }
+        return concatenated([prefix, tokenEmbeddings[0..., fused...]], axis: 1)
     }
 }
 
 private final class HYV4FlashDFlyCombinedCache: KVCache {
     private let targetCache: (any KVCache)?
-    private let draftCache: (any KVCache)?
+    private var draftCache: (any KVCache)?
 
     init(targetCache: (any KVCache)?, draftCache: (any KVCache)?) {
         self.targetCache = targetCache
@@ -409,13 +361,15 @@ package final class HYV4FlashDFlyDecoderLayer: Module {
         self.targetKVLayerIndex = targetKVLayerIndex
         self.attnCausal = attnCausal
         self._inputLayerNorm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
-        self._selfAttn.wrappedValue = HYV4FlashAttention(config: config, layerIndex: targetKVLayerIndex)
+        var draft = config
+        draft.compressedIndexer = nil
+        self._selfAttn.wrappedValue = HYV4FlashAttention(config: draft, layerIndex: targetKVLayerIndex)
         self._postAttentionLayerNorm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
         self._mlp.wrappedValue = HYV4FlashDenseMLP(
             hiddenSize: config.hiddenSize,
             intermediateSize: max(1, intermediateSize),
             swigluLimit: config.swigluLimit,
-            sandwichNorm: config.sandwichNorm,
+            sandwichNorm: false,
             rmsNormEps: config.rmsNormEps
         )
     }
@@ -451,8 +405,8 @@ package final class HYV4FlashDFly21Drafter: Module {
     @ModuleInfo(key: "mtp_fusion") package var mtpFusion: HYV4FlashDFlyFusion
     @ModuleInfo(key: "dfly_layers") package var dflyLayers: [HYV4FlashDFlyDecoderLayer]
     @ModuleInfo(key: "final_norm") package var finalNorm: RMSNorm
-    @ModuleInfo(key: "confidence_head") package var confidenceHead: Linear
-    @ModuleInfo(key: "logit_correction") package var logitCorrection: HYV4FlashDFlyLogitCorrection
+    @ModuleInfo(key: "confidence_head") package var confidenceHead: HYV4FlashDFlyConfidenceHead
+    @ModuleInfo(key: "logit_correction") package var logitCorrection: HYV4FlashDFlyLogitCorrection?
 
     package init(config: HYV4FlashConfiguration) {
         let resolvedDFly = config.dflyConfig ?? HYV4FlashDFlyConfig()
@@ -482,13 +436,10 @@ package final class HYV4FlashDFly21Drafter: Module {
             )
         }
         self._finalNorm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
-        self._confidenceHead.wrappedValue = Linear(config.hiddenSize, 1, bias: false)
-        self._logitCorrection.wrappedValue = HYV4FlashDFlyLogitCorrection(
-            hiddenSize: config.hiddenSize,
-            vocabSize: config.vocabSize,
-            rank: resolvedDFly.logitCorrectionRank,
-            numSlots: resolvedDFly.logitCorrectionNumSlots
-        )
+        let correction = HYV4FlashDFlyLogitCorrection(config: config, draft: resolvedDFly)
+        self._logitCorrection.wrappedValue = correction
+        let extra = resolvedDFly.confidenceHeadWithLC ? correction?.rank ?? 0 : 0
+        self._confidenceHead.wrappedValue = HYV4FlashDFlyConfidenceHead(width: config.hiddenSize + extra)
     }
 }
 
@@ -497,12 +448,12 @@ extension HYV4FlashDFly21Drafter {
         dflyLayers.map { $0.makeCache() }
     }
 
-    package func draftStep(
+    package func draftHidden(
         hiddenStates: MLXArray,
         tokenEmbeddings: MLXArray,
         targetCaches: [any KVCache],
         draftCaches: [any KVCache]
-    ) -> (hidden: MLXArray, confidence: MLXArray) {
+    ) -> MLXArray {
         var state = mtpFusion(hiddenStates: hiddenStates, tokenEmbeddings: tokenEmbeddings)
         for (index, layer) in dflyLayers.enumerated() {
             let targetIdx = layer.targetKVLayerIndex
@@ -512,17 +463,7 @@ extension HYV4FlashDFly21Drafter {
             let draftCache: (any KVCache)? = index < draftCaches.count ? draftCaches[index] : nil
             state = layer(state, targetCache: targetCache, draftCache: draftCache)
         }
-        let normed = finalNorm(state)
-        let confidence = sigmoid(confidenceHead(normed).asType(.float32))
-        return (hidden: normed, confidence: confidence)
-    }
-
-    package func applyLogitCorrection(
-        baseLogits: MLXArray,
-        hiddenStates: MLXArray,
-        slotIndex: Int
-    ) -> MLXArray {
-        logitCorrection(baseLogits: baseLogits, hiddenStates: hiddenStates, slotIndex: slotIndex)
+        return finalNorm(state)
     }
 
     package static func requiresSnapshotRollback(caches: [any KVCache], pendingTokens: Int) -> Bool {

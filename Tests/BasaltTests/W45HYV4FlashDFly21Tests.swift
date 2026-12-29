@@ -364,17 +364,20 @@ extension W45HYV4FlashDFly21Tests {
 
         let hidden = MLXRandom.normal([1, 8, config.hiddenSize], key: MLXRandom.key(8)).asType(.float32)
         let embeds = MLXRandom.normal([1, 8, config.hiddenSize], key: MLXRandom.key(9)).asType(.float32)
-        let stepped = drafter.draftStep(
+        let stepped = drafter.draftHidden(
             hiddenStates: hidden,
             tokenEmbeddings: embeds,
             targetCaches: targetCaches,
             draftCaches: draftCaches
         )
-        eval(stepped.hidden, stepped.confidence)
+        let prediction = drafter.predict(
+            baseLogits: MLXArray.zeros([1, 8, config.vocabSize]), hidden: stepped, previous: embeds, slot: 0
+        )
+        eval(stepped, prediction.confidence)
 
-        #expect(stepped.hidden.shape == [1, 8, config.hiddenSize])
-        #expect(stepped.confidence.shape == [1, 8, 1])
-        let confValues = stepped.confidence.asArray(Float.self)
+        #expect(stepped.shape == [1, 8, config.hiddenSize])
+        #expect(prediction.confidence.shape == [1, 8, 1])
+        let confValues = prediction.confidence.asArray(Float.self)
         #expect(confValues.count == 8)
         for value in confValues {
             #expect(value.isFinite)
@@ -383,14 +386,14 @@ extension W45HYV4FlashDFly21Tests {
         #expect(draftCaches.allSatisfy { $0.offset == 8 })
         #expect(targetCaches.allSatisfy { $0.offset == 4 })
 
-        let emptyTargetRun = drafter.draftStep(
+        let emptyTargetRun = drafter.draftHidden(
             hiddenStates: hidden,
             tokenEmbeddings: embeds,
             targetCaches: [],
             draftCaches: drafter.makeDraftCaches()
         )
-        eval(emptyTargetRun.hidden)
-        #expect(HYV4FlashDFlyTestHelpers.maxAbsDiff(stepped.hidden, emptyTargetRun.hidden) > 1e-4)
+        eval(emptyTargetRun)
+        #expect(HYV4FlashDFlyTestHelpers.maxAbsDiff(stepped, emptyTargetRun) > 1e-4)
 
         try drafter.mtpFusion.update(
             parameters: ModuleParameters.unflattened([("gate1", MLXArray.full([config.hiddenSize], values: MLXArray(Float(0.5))))]),
@@ -410,11 +413,11 @@ extension W45HYV4FlashDFly21Tests {
             spec.logitCorrectionRank = 128
         })
         let drafter = HYV4FlashDFlyTestHelpers.makeDeterministicDrafter(config: config, seed: 77)
-        let correction = drafter.logitCorrection
+        let correction = try #require(drafter.logitCorrection)
         #expect(correction.numSlots == 7)
         #expect(correction.rank == 128)
-        #expect(correction.downProjs.count == 7)
-        #expect(correction.upProjs.count == 7)
+        #expect(correction.gateProj.weight.shape == [32, 64])
+        #expect(correction.downProj.weight.shape == [128, 32])
         #expect(correction.slotScale.shape == [7])
 
         let scales = MLXArray([Float(0.0), 0.25, 0.5, 0.75, 1.0, 1.25, 1.5])
@@ -426,26 +429,30 @@ extension W45HYV4FlashDFly21Tests {
         let baseLogits = MLXRandom.normal([1, 4, config.vocabSize], key: MLXRandom.key(21)).asType(.float32)
         let hidden = MLXRandom.normal([1, 4, config.hiddenSize], key: MLXRandom.key(22)).asType(.float32)
 
-        let slot0 = drafter.applyLogitCorrection(baseLogits: baseLogits, hiddenStates: hidden, slotIndex: 0)
-        #expect(HYV4FlashDFlyTestHelpers.maxAbsDiff(slot0, baseLogits) < 1e-6)
-
-        for slot in 1 ..< 7 {
-            let actual = drafter.applyLogitCorrection(baseLogits: baseLogits, hiddenStates: hidden, slotIndex: slot)
-            let expected = baseLogits
-                + correction.upProjs[slot](correction.downProjs[slot](hidden)) * scales[slot]
-            #expect(HYV4FlashDFlyTestHelpers.maxAbsDiff(actual, expected) < 1e-4)
-            #expect(HYV4FlashDFlyTestHelpers.maxAbsDiff(actual, baseLogits) > 1e-4)
+        let previous = MLXRandom.normal(hidden.shape, key: MLXRandom.key(23)).asType(.float32)
+        let features = concatenated([correction.hiddenNorm(hidden), correction.embedNorm(previous)], axis: -1)
+        let gate = matmul(features, correction.gateProj.weight.T)
+        let mixed = (gate * sigmoid(gate)) * matmul(features, correction.upProj.weight.T)
+        let reduced = matmul(mixed, correction.downProj.weight.T)
+        let confidence = drafter.confidenceHead.proj
+        let bias = try #require(confidence.bias)
+        for slot in [-5, 0, 1, 2, 3, 4, 5, 6, 99] {
+            let actual = drafter.predict(baseLogits: baseLogits, hidden: hidden, previous: previous, slot: slot)
+            let low = reduced * scales[min(max(0, slot), 6)]
+            let expected = baseLogits + matmul(low, correction.outProj.weight.T)
+            let joined = concatenated([hidden, low], axis: -1)
+            let score = sigmoid(matmul(joined, confidence.weight.T) + bias)
+            #expect(HYV4FlashDFlyTestHelpers.maxAbsDiff(actual.logits, expected) < 1e-4)
+            #expect(HYV4FlashDFlyTestHelpers.maxAbsDiff(actual.confidence, score) < 1e-5)
         }
 
-        let clampedLow = drafter.applyLogitCorrection(baseLogits: baseLogits, hiddenStates: hidden, slotIndex: -5)
-        let slot6 = drafter.applyLogitCorrection(baseLogits: baseLogits, hiddenStates: hidden, slotIndex: 6)
-        let clampedHigh = drafter.applyLogitCorrection(baseLogits: baseLogits, hiddenStates: hidden, slotIndex: 99)
-        #expect(HYV4FlashDFlyTestHelpers.maxAbsDiff(clampedLow, slot0) < 1e-6)
-        #expect(HYV4FlashDFlyTestHelpers.maxAbsDiff(clampedHigh, slot6) < 1e-6)
-
-        let disabled = HYV4FlashDFlyLogitCorrection(hiddenSize: 32, vocabSize: 64, rank: 0, numSlots: 0)
-        let passthrough = disabled(baseLogits: baseLogits, hiddenStates: hidden, slotIndex: 3)
-        #expect(HYV4FlashDFlyTestHelpers.maxAbsDiff(passthrough, baseLogits) < 1e-6)
+        var disabled = config
+        disabled.dflyConfig?.logitCorrectionRank = 0
+        let plain = HYV4FlashDFly21Drafter(config: disabled)
+        let output = plain.predict(baseLogits: baseLogits, hidden: hidden, previous: previous, slot: 3)
+        #expect(plain.logitCorrection == nil)
+        #expect(plain.confidenceHead.proj.weight.shape == [1, config.hiddenSize])
+        #expect(HYV4FlashDFlyTestHelpers.maxAbsDiff(output.logits, baseLogits) == 0)
     }
 }
 
@@ -471,13 +478,13 @@ extension W45HYV4FlashDFly21Tests {
         let targetCaches = fixtures.targetLayers.map { $0.makeCache() }
         _ = HYV4FlashDFlyTestHelpers.runTargetLayers(fixtures.targetLayers, input: fixtures.prefix, caches: targetCaches)
         let draftCaches = fixtures.drafter.makeDraftCaches()
-        _ = fixtures.drafter.draftStep(
+        _ = fixtures.drafter.draftHidden(
             hiddenStates: fixtures.acceptedSlice,
             tokenEmbeddings: fixtures.draftEmbeds[0..., 0 ..< 2, 0...],
             targetCaches: targetCaches,
             draftCaches: draftCaches
         )
-        let draftNext = fixtures.drafter.draftStep(
+        let draftNext = fixtures.drafter.draftHidden(
             hiddenStates: fixtures.followUp,
             tokenEmbeddings: fixtures.nextEmbed,
             targetCaches: targetCaches,
@@ -485,11 +492,15 @@ extension W45HYV4FlashDFly21Tests {
         )
         _ = HYV4FlashDFlyTestHelpers.runTargetLayers(fixtures.targetLayers, input: fixtures.acceptedSlice, caches: targetCaches)
         let targetNext = HYV4FlashDFlyTestHelpers.runTargetLayers(fixtures.targetLayers, input: fixtures.followUp, caches: targetCaches)
-        eval(draftNext.hidden, draftNext.confidence)
+        let prediction = fixtures.drafter.predict(
+            baseLogits: MLXArray.zeros([1, 1, fixtures.config.vocabSize]),
+            hidden: draftNext, previous: fixtures.nextEmbed, slot: 0
+        )
+        eval(draftNext, prediction.confidence)
         return HYV4FlashDFlyParityOutputs(
             targetNext: targetNext,
-            draftHidden: draftNext.hidden,
-            draftConfidence: draftNext.confidence,
+            draftHidden: draftNext,
+            draftConfidence: prediction.confidence,
             targetOffsets: targetCaches.map(\.offset),
             draftOffsets: draftCaches.map(\.offset)
         )
@@ -510,7 +521,7 @@ extension W45HYV4FlashDFly21Tests {
         let needsSnapshot = HYV4FlashDFly21Drafter.requiresSnapshotRollback(caches: targetCaches, pendingTokens: 4)
         #expect(needsSnapshot == expectSnapshotRollback)
 
-        _ = fixtures.drafter.draftStep(
+        _ = fixtures.drafter.draftHidden(
             hiddenStates: fixtures.candidateBlock,
             tokenEmbeddings: fixtures.draftEmbeds,
             targetCaches: targetCaches,
@@ -534,7 +545,7 @@ extension W45HYV4FlashDFly21Tests {
         )
         #expect(needsReplay == expectSnapshotRollback)
 
-        let draftNext = fixtures.drafter.draftStep(
+        let draftNext = fixtures.drafter.draftHidden(
             hiddenStates: fixtures.followUp,
             tokenEmbeddings: fixtures.nextEmbed,
             targetCaches: storedPrefix.layers,
@@ -544,11 +555,15 @@ extension W45HYV4FlashDFly21Tests {
             _ = HYV4FlashDFlyTestHelpers.runTargetLayers(fixtures.targetLayers, input: fixtures.acceptedSlice, caches: targetCaches)
         }
         let targetNext = HYV4FlashDFlyTestHelpers.runTargetLayers(fixtures.targetLayers, input: fixtures.followUp, caches: targetCaches)
-        eval(draftNext.hidden, draftNext.confidence)
+        let prediction = fixtures.drafter.predict(
+            baseLogits: MLXArray.zeros([1, 1, fixtures.config.vocabSize]),
+            hidden: draftNext, previous: fixtures.nextEmbed, slot: 0
+        )
+        eval(draftNext, prediction.confidence)
         return HYV4FlashDFlyParityOutputs(
             targetNext: targetNext,
-            draftHidden: draftNext.hidden,
-            draftConfidence: draftNext.confidence,
+            draftHidden: draftNext,
+            draftConfidence: prediction.confidence,
             targetOffsets: targetCaches.map(\.offset),
             draftOffsets: draftCaches.map(\.offset)
         )

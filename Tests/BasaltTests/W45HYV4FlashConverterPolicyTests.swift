@@ -92,6 +92,11 @@ struct W45HYV4FlashConverterPolicyTests {
         let cfg = Self.makeLiveConfig()
         #expect(!HYV4FlashConverterPolicyCore.auditSafetensorsHeaders([], config: cfg).passed)
 
+        let wrongConfidence = HYV4FlashConverterPolicyCore.auditSafetensorsHeaders([
+            Self.spec("model.dfly_layers.confidence_head.proj.weight", "BF16", [1, 3072]),
+        ], config: cfg)
+        #expect(!wrongConfidence.passed)
+
         let oneBasedEngram = HYV4FlashConverterPolicyCore.auditSafetensorsHeaders([
             Self.spec("model.layers.2.engram_layer.multi_head_embedding.embedding.weight", "BF16", [1024, 96]),
         ], config: cfg)
@@ -236,6 +241,7 @@ private extension W45HYV4FlashConverterPolicyTests {
         ("model.dfly_layers.confidence_head.proj.weight", .preservedFP16OrFP32),
         ("model.dfly_layers.mtp_fusion.eh_proj.weight", .preservedFP16OrFP32),
         ("model.dfly_layers.logit_correction.gate_proj.weight_packed", .dflyLogitCorrectionInt4),
+        ("dfly.logit_correction.gate_proj.weight", .dflyLogitCorrectionInt4),
         ("model.dfly_layers.logit_correction.out_proj.weight_scale", .dflyLogitCorrectionInt4),
         ("model.dfly_layers.logit_correction.embed_norm.weight", .preservedFP16OrFP32),
         ("model.layers.1.engram_layer.multi_head_embedding.embedding.weight", .engramStreamedTable),

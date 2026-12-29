@@ -99,7 +99,7 @@ public enum HYV4FlashConverterPolicyCore: Sendable {
         let lower = key.lowercased()
         if lower.contains("multi_head_embedding") { return .engramStreamedTable }
         let stem = stripTensorSuffix(lower)
-        if stem.contains("dfly_layers.") { return classifyDFlyGroup(stem: stem) }
+        if stem.contains("dfly_layers.") || stem.hasPrefix("dfly.") { return classifyDFlyGroup(stem: stem) }
         if stem.hasPrefix("vit.") || stem.hasPrefix("visual.") || stem.contains(".vit.")
             || stem == "lm_head" || stem.hasSuffix(".lm_head") || stem.contains("shared_head.head") {
             return .preservedFP16OrFP32
@@ -188,7 +188,7 @@ extension HYV4FlashConverterPolicyCore {
             report.engramTotalBytes += bytes
         } else if lower.hasPrefix("vit.") || lower.hasPrefix("visual.") || lower.contains(".vision_tower.") {
             report.visionTotalBytes += bytes
-        } else if lower.hasPrefix("model.dfly_layers.") || lower.hasPrefix("dfly_layers.") || lower.contains(".dfly_layers.") {
+        } else if lower.hasPrefix("dfly.") || lower.hasPrefix("dfly_layers.") || lower.contains(".dfly_layers.") {
             report.dflyTotalBytes += bytes
         } else {
             report.backboneTotalBytes += bytes
@@ -238,7 +238,7 @@ extension HYV4FlashConverterPolicyCore {
         violations: inout [String]
     ) -> Bool {
         let name = header.name
-        if name.hasPrefix("model.dfly_layers.") || name.hasPrefix("dfly_layers.") {
+        if name.hasPrefix("dfly.") || name.hasPrefix("model.dfly_layers.") || name.hasPrefix("dfly_layers.") {
             return verifyDFlyTensor(header, config: config, violations: &violations)
         }
         if name.hasPrefix("vit.") || name.hasPrefix("visual.") {
@@ -290,32 +290,59 @@ extension HYV4FlashConverterPolicyCore {
                 violations.append("dfly layer index \(parsed.index) out of bounds 0..<\(dfly.numLayers) for \(header.name)")
                 return true
             }
-            let h = config.numAttentionHeads, qk = config.qkNopeHeadDim + config.qkRopeHeadDim
+            let hidden = config.hiddenSize
             var expected: [String: [Int]] = [
-                "self_attn.q_b_proj.weight": [h * qk, config.qLoraRank],
-                "self_attn.o_proj.weight": [config.hiddenSize, h * config.vHeadDim],
-                "self_attn.learnable_sink_param": [h],
+                "input_layernorm.weight": [hidden],
+                "post_attention_layernorm.weight": [hidden],
             ]
             if let dfly = config.dflyConfig {
-                expected["mlp.gate_proj.weight"] = [dfly.intermediateSize, config.hiddenSize]
-                expected["mlp.up_proj.weight"] = [dfly.intermediateSize, config.hiddenSize]
-                expected["mlp.down_proj.weight"] = [config.hiddenSize, dfly.intermediateSize]
+                expected["mlp.gate_proj.weight"] = [dfly.intermediateSize, hidden]
+                expected["mlp.up_proj.weight"] = [dfly.intermediateSize, hidden]
+                expected["mlp.down_proj.weight"] = [hidden, dfly.intermediateSize]
             }
-            guard let shape = expected[parsed.rest] else { return false }
-            checkShape(header, expected: shape, violations: &violations)
-            return true
-        }
-        if header.name.hasSuffix(".confidence_head.proj.weight") {
-            if header.shape.count != 2 || header.shape[0] != 1 {
-                violations.append("expected [1, *] for \(header.name), got \(header.shape)")
+            if let shape = expected[parsed.rest] {
+                checkShape(header, expected: shape, violations: &violations)
+                return true
             }
-            return true
+            return verifyProjection(
+                header, rest: parsed.rest, heads: config.numAttentionHeads, config: config, violations: &violations
+            )
         }
-        if header.name.hasSuffix(".final_norm.weight") {
-            checkShape(header, expected: [config.hiddenSize], violations: &violations)
-            return true
+        guard (1 ... Int(Int32.max) / 2).contains(config.hiddenSize),
+              (0 ... Int(Int32.max)).contains(config.dflyConfig?.logitCorrectionRank ?? 0) else {
+            violations.append("invalid draft geometry for \(header.name)")
+            return false
         }
-        return false
+        let shapes = draftHeadShapes(config)
+        guard let shape = shapes.first(where: { header.name.hasSuffix("." + $0.key) })?.value else { return false }
+        checkShape(header, expected: shape, violations: &violations)
+        return true
+    }
+
+    private static func draftHeadShapes(_ config: HYV4FlashConfiguration) -> [String: [Int]] {
+        let hidden = config.hiddenSize
+        let draft = config.dflyConfig ?? HYV4FlashDFlyConfig()
+        let width = draft.logitCorrectionIntermediateSize ?? hidden
+        let rank = draft.enableLogitCorrection && draft.logitCorrectionNumSlots > 0 ? draft.logitCorrectionRank : 0
+        let confidence = hidden + (draft.confidenceHeadWithLC ? rank : 0)
+        return [
+            "confidence_head.proj.weight": [1, confidence],
+            "confidence_head.proj.bias": [1],
+            "final_norm.weight": [hidden],
+            "logit_correction.hidden_norm.weight": [hidden],
+            "logit_correction.embed_norm.weight": [hidden],
+            "logit_correction.down_proj.weight": [rank, width],
+            "logit_correction.gate_proj.weight": [width, 2 * hidden],
+            "logit_correction.up_proj.weight": [width, 2 * hidden],
+            "logit_correction.out_proj.weight": [config.vocabSize, rank],
+            "logit_correction.slot_scale": [draft.logitCorrectionNumSlots],
+            "mtp_fusion.eh_proj.weight": [hidden, 2 * hidden],
+            "mtp_fusion.enorm.weight": [hidden],
+            "mtp_fusion.hnorm.weight": [hidden],
+            "mtp_fusion.gate": [hidden],
+            "mtp_fusion.gate1": [hidden],
+            "mtp_fusion.gate2": [hidden],
+        ]
     }
 
     private static func verifyVisionTensor(
@@ -411,7 +438,6 @@ extension HYV4FlashConverterPolicyCore {
         violations: inout [String]
     ) -> Bool {
         let heads = config.headsForLayer(layerIndex)
-        let qkDim = config.qkNopeHeadDim + config.qkRopeHeadDim
         if rest.hasPrefix("self_attn.compressed_indexer.") {
             if config.attentionTier(forLayer: layerIndex) != .deepseekSparseAttention {
                 violations.append("compressed_indexer present on SWA layer \(layerIndex): \(header.name)")
@@ -420,7 +446,21 @@ extension HYV4FlashConverterPolicyCore {
             }
             return true
         }
+        return verifyProjection(header, rest: rest, heads: heads, config: config, violations: &violations)
+    }
+
+    private static func verifyProjection(
+        _ header: HYV4FlashTensorHeaderSpec,
+        rest: String,
+        heads: Int,
+        config: HYV4FlashConfiguration,
+        violations: inout [String]
+    ) -> Bool {
+        let qkDim = config.qkNopeHeadDim + config.qkRopeHeadDim
         let expected: [String: [Int]] = [
+            "self_attn.q_a_layernorm.weight": [config.qLoraRank],
+            "self_attn.kv_a_layernorm.weight": [config.kvLoraRank],
+            "self_attn.post_proj_norm.weight": [config.hiddenSize],
             "self_attn.q_a_proj.weight": [config.qLoraRank, config.hiddenSize],
             "self_attn.q_b_proj.weight": [heads * qkDim, config.qLoraRank],
             "self_attn.kv_a_proj_with_mqa.weight": [config.kvLoraRank + config.qkRopeHeadDim, config.hiddenSize],

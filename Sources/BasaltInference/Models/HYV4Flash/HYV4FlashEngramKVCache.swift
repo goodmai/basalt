@@ -4,7 +4,7 @@ import MLXLMCommon
 
 package final class HYV4FlashEngramKVCache: KVCache {
     package static let metaPrefix = "hy41_engram:"
-    package let base: any KVCache
+    package private(set) var base: any KVCache
     package var tokenHistory: [[Int32]]
 
     package init(base: any KVCache, tokenHistory: [[Int32]] = []) {

@@ -191,6 +191,9 @@ public struct HYV4FlashDFlyConfig: Codable, Sendable, Equatable {
     public var intermediateSize: Int = 9216
     public var enableIHC: Bool = false
     public var attnCausal: Bool = true
+    public var enableLogitCorrection: Bool = true
+    public var logitCorrectionIntermediateSize: Int?
+    public var confidenceHeadWithLC: Bool = true
     public var logitCorrectionRank: Int = 128
     public var logitCorrectionNumSlots: Int = 7
     public var hasOwnLMHead: Bool = false
@@ -198,12 +201,16 @@ public struct HYV4FlashDFlyConfig: Codable, Sendable, Equatable {
     enum CodingKeys: String, CodingKey {
         case blockSize = "block_size", numLayers = "num_layers", targetKVLayers = "target_kv_layers"
         case intermediateSize = "intermediate_size", enableIHC = "enable_ihc", attnCausal = "attn_causal"
+        case enableLogitCorrection = "enable_logit_correction", logitCorrectionIntermediateSize = "logit_correction_intermediate_size"
+        case confidenceHeadWithLC = "confidence_head_with_lc"
         case logitCorrectionRank = "logit_correction_rank", logitCorrectionNumSlots = "logit_correction_num_slots", hasOwnLMHead = "has_own_lm_head"
     }
     private enum FlatKeys: String, CodingKey, CaseIterable {
         case blockSize = "dfly_block_size", numHiddenLayers = "dfly_num_hidden_layers", numLayers = "dfly_num_layers"
         case targetKVLayers = "dfly_target_kv_layers", intermediateSize = "dfly_intermediate_size"
         case enableIHC = "dfly_enable_ihc", attnCausal = "dfly_attn_causal"
+        case enableLogitCorrection = "dfly_enable_logit_correction", logitCorrectionIntermediateSize = "dfly_logit_correction_intermediate_size"
+        case confidenceHeadWithLC = "dfly_confidence_head_with_lc"
         case logitCorrectionRank = "dfly_logit_correction_rank", logitCorrectionNumSlots = "dfly_logit_correction_num_slots", hasOwnLMHead = "dfly_has_own_lm_head"
     }
     private enum AliasKeys: String, CodingKey { case numHiddenLayers = "num_hidden_layers" }
@@ -219,6 +226,9 @@ public struct HYV4FlashDFlyConfig: Codable, Sendable, Equatable {
         intermediateSize = try c.decodeIfPresent(Int.self, forKey: .intermediateSize) ?? flat.intermediateSize
         enableIHC = try c.decodeIfPresent(Bool.self, forKey: .enableIHC) ?? flat.enableIHC
         attnCausal = try c.decodeIfPresent(Bool.self, forKey: .attnCausal) ?? flat.attnCausal
+        enableLogitCorrection = try c.decodeIfPresent(Bool.self, forKey: .enableLogitCorrection) ?? flat.enableLogitCorrection
+        logitCorrectionIntermediateSize = try c.decodeIfPresent(Int.self, forKey: .logitCorrectionIntermediateSize) ?? flat.logitCorrectionIntermediateSize
+        confidenceHeadWithLC = try c.decodeIfPresent(Bool.self, forKey: .confidenceHeadWithLC) ?? flat.confidenceHeadWithLC
         logitCorrectionRank = try c.decodeIfPresent(Int.self, forKey: .logitCorrectionRank) ?? flat.logitCorrectionRank
         logitCorrectionNumSlots = try c.decodeIfPresent(Int.self, forKey: .logitCorrectionNumSlots) ?? flat.logitCorrectionNumSlots
         hasOwnLMHead = try c.decodeIfPresent(Bool.self, forKey: .hasOwnLMHead) ?? flat.hasOwnLMHead
@@ -237,6 +247,9 @@ public struct HYV4FlashDFlyConfig: Codable, Sendable, Equatable {
         cfg.intermediateSize = try f.decodeIfPresent(Int.self, forKey: .intermediateSize) ?? 9216
         cfg.enableIHC = try f.decodeIfPresent(Bool.self, forKey: .enableIHC) ?? false
         cfg.attnCausal = try f.decodeIfPresent(Bool.self, forKey: .attnCausal) ?? true
+        cfg.enableLogitCorrection = try f.decodeIfPresent(Bool.self, forKey: .enableLogitCorrection) ?? true
+        cfg.logitCorrectionIntermediateSize = try f.decodeIfPresent(Int.self, forKey: .logitCorrectionIntermediateSize)
+        cfg.confidenceHeadWithLC = try f.decodeIfPresent(Bool.self, forKey: .confidenceHeadWithLC) ?? true
         cfg.logitCorrectionRank = try f.decodeIfPresent(Int.self, forKey: .logitCorrectionRank) ?? 128
         cfg.logitCorrectionNumSlots = try f.decodeIfPresent(Int.self, forKey: .logitCorrectionNumSlots) ?? 7
         cfg.hasOwnLMHead = try f.decodeIfPresent(Bool.self, forKey: .hasOwnLMHead) ?? false
@@ -498,6 +511,8 @@ extension HYV4FlashConfiguration {
         }
         if let dfly = dflyConfig {
             guard dfly.blockSize > 0, dfly.numLayers > 0, dfly.intermediateSize > 0, dfly.logitCorrectionRank >= 0,
+                  hiddenSize <= Int(Int32.max) / 2, dfly.logitCorrectionRank <= Int(Int32.max) - hiddenSize,
+                  (1 ... Int(Int32.max)).contains(dfly.logitCorrectionIntermediateSize ?? hiddenSize),
                   dfly.logitCorrectionNumSlots >= 0, dfly.targetKVLayers.allSatisfy({ (0 ..< numHiddenLayers).contains($0) }) else { throw invalid(path, "invalid dfly_config") }
         }
     }
