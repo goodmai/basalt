@@ -32,6 +32,7 @@ public enum CalePullbackGramError: Error, Sendable, Equatable, LocalizedError {
 
 public struct CaleGramAccumulator: Sendable, Equatable {
     public static let maxFullDimension = 8_192
+    public static let maxDiagonalDimension = maxFullDimension * maxFullDimension
     private static let safeExponentLimit = 900
 
     public let dimension: Int
@@ -46,7 +47,7 @@ public struct CaleGramAccumulator: Sendable, Equatable {
     public var scaledDiagonalValues: [Double] { scaledDiagonal }
 
     public init(dimension: Int, mode: CaleGramMode = .diagonal) throws(CalePullbackGramError) {
-        guard dimension > 0 else { throw .invalidDimension(dimension) }
+        guard dimension > 0, dimension <= Self.maxDiagonalDimension else { throw .invalidDimension(dimension) }
         let matrixCount: Int
         switch mode {
         case .diagonal:

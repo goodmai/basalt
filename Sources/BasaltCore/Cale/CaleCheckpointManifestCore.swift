@@ -228,20 +228,21 @@ extension CaleCheckpointManifestCore {
         for i in kept.indices where !(0 ..< maxLayerCount).contains(kept[i]) || (i > 0 && kept[i] <= kept[i - 1]) || dropped.contains(kept[i]) { emit(true, .invalidDropLayers, "kept_orig_layers[\(i)]", "kept_orig_layers invalid or overlaps drop_layers", &issues); break }
     }
     private static func validateLayers(_ manifest: CaleCheckpointManifest, issues: inout [CaleManifestValidationIssue]) {
-        if manifest.format == .cartridgeMLXv1 && manifest.layers.isEmpty { emit(true, .invalidLayerCount, "layers", "cale_cartridge_mlx_v1 requires layer bucket specs", &issues); return }
+        if manifest.format == .cartridgeMLXv1 && manifest.layers.allSatisfy({ $0.bucketWidths.isEmpty }) { emit(true, .invalidLayerCount, "layers", "cale_cartridge_mlx_v1 requires layer bucket specs", &issues); return }
         var seen: Set<Int> = []
         for spec in manifest.layers {
             emit(spec.layerIndex < 0 || !seen.insert(spec.layerIndex).inserted, .duplicateLayerIndex, spec.layerKey, "negative or duplicate layer index", &issues)
             emit(manifest.topology.numHiddenLayers > 0 && spec.layerIndex >= manifest.topology.numHiddenLayers, .invalidLayerCount, spec.layerKey, "layer index exceeds num_hidden_layers", &issues)
-            validateLayerWidths(spec, issues: &issues)
+            validateLayerWidths(spec, format: manifest.format, issues: &issues)
             validateLayerCountsAndFormats(spec, manifest: manifest, issues: &issues)
             validateLayerRemap(spec, manifestExperts: manifest.topology.numExperts, issues: &issues)
             validateLayerMasks(spec, issues: &issues)
         }
     }
-    private static func validateLayerWidths(_ spec: CaleLayerBucketSpec, issues: inout [CaleManifestValidationIssue]) {
+    private static func validateLayerWidths(_ spec: CaleLayerBucketSpec, format: CaleFormatKind, issues: inout [CaleManifestValidationIssue]) {
         let key = spec.layerKey, widths = spec.bucketWidths
-        emit(widths.isEmpty || widths.count > maxBucketsPerLayer, .invalidBucketWidths, "\(key).bucket_widths", "bucket count out of range", &issues)
+        let explicitEmpty = format == .cartridgeMLXv1 && spec.declaredBucketCount == 0
+        emit((widths.isEmpty && !explicitEmpty) || widths.count > maxBucketsPerLayer, .invalidBucketWidths, "\(key).bucket_widths", "bucket count out of range", &issues)
         if let declared = spec.declaredBucketCount { emit(declared != widths.count, .invalidBucketWidths, "\(key).n_buckets", "n_buckets != bucket_widths count", &issues) }
         for i in widths.indices where widths[i] <= 0 || widths[i] > maxBucketWidth || (i > 0 && widths[i] <= widths[i - 1]) {
             emit(true, .invalidBucketWidths, "\(key).bucket_widths[\(i)]", "widths must be > 0, <= \(maxBucketWidth), strictly ascending", &issues); break
@@ -412,7 +413,12 @@ extension CaleCheckpointManifestCore {
         for key in rawLayers.keys.sorted() {
             guard let layer = rawLayers[key] else { continue }
             guard let idx = parseLayerKey(key) else { emit(true, .invalidLayerCount, "layers.\(key)", "invalid layer key '\(key)'", &issues); continue }
-            var spec = CaleLayerBucketSpec(layerIndex: idx, bucketWidths: layer.bucketWidths ?? layer.stats?.bucketWidths ?? [], bucketExpertCounts: layer.bucketExperts ?? layer.stats?.bucketExperts ?? [], guFormat: layer.guFmt ?? fallback, dnFormat: layer.dnFmt ?? fallback, remap: layer.remap?.rows)
+            let widths = layer.bucketWidths ?? layer.stats?.bucketWidths
+            let counts = layer.bucketExperts ?? layer.stats?.bucketExperts
+            if (layer.nBuckets ?? layer.stats?.nBuckets) == 0 && (widths == nil || counts == nil) {
+                emit(true, .invalidBucketWidths, key, "zero buckets require explicit widths and counts", &issues)
+            }
+            var spec = CaleLayerBucketSpec(layerIndex: idx, bucketWidths: widths ?? [], bucketExpertCounts: counts ?? [], guFormat: layer.guFmt ?? fallback, dnFormat: layer.dnFmt ?? fallback, remap: layer.remap?.rows)
             spec.activeMaskShapes = layer.activeMaskShapes ?? layer.activeShapes ?? layer.active?.map { rows in guard let w = rows.first?.count else { return [0, 0] }; return rows.allSatisfy({ $0.count == w }) ? [rows.count, w] : [rows.count, -1] }
             spec.declaredBucketCount = layer.nBuckets ?? layer.stats?.nBuckets; spec.numExperts = layer.numExperts
             specs.append(spec)

@@ -168,6 +168,15 @@ extension W44CaleSubNeuronCarverTests {
         let layer1Meta = try #require(plan.cartridgeMeta.layers["L01"])
         #expect(layer1Meta.nBuckets == 0)
         #expect(layer1Meta.stats.padRatio == 0.0)
+        let manifestData = try JSONEncoder().encode(plan.cartridgeMeta)
+        let manifest = try CaleCheckpointManifestCore.parse(manifestData: manifestData)
+        let empty = try #require(manifest.layers.first { $0.layerIndex == 1 })
+        #expect(empty.declaredBucketCount == 0)
+        #expect(empty.bucketWidths.isEmpty && empty.bucketExpertCounts.isEmpty)
+        let allEmpty = CaleCheckpointManifest(
+            format: .cartridgeMLXv1, weightFiles: manifest.weightFiles, topology: manifest.topology, layers: [empty]
+        )
+        #expect(CaleCheckpointManifestCore.validate(allEmpty).contains { $0.code == .invalidLayerCount })
     }
 
     @Test("Recovery scores weighted by recoveryAlpha shift carved neuron selection and preserve deterministic tie-breaking")
@@ -191,21 +200,21 @@ extension W44CaleSubNeuronCarverTests {
     }
 
     @Test("Estimated cartridge bytes match Qwen4-35B specialist (4.8 GB cap) and Micro-Jev (140 MB to 450 MB) envelopes")
-    func qwen435BEstimatedCartridgeBytesStayInDocumentedRanges() {
+    func qwen435BEstimatedCartridgeBytesStayInDocumentedRanges() throws {
         let geom = CaleCartridgeGeometry.qwen435B
         let specialistLayerBytes =
-            CaleSubNeuronCarverCore.estimateBucketBytes(liveExpertCount: 192, paddedWidth: 64, totalExperts: 256, geometry: geom)
+            try CaleSubNeuronCarverCore.estimateBucketBytes(liveExpertCount: 192, paddedWidth: 64, totalExperts: 256, geometry: geom)
             + CaleSubNeuronCarverCore.estimateBucketBytes(liveExpertCount: 48, paddedWidth: 192, totalExperts: 256, geometry: geom)
             + CaleSubNeuronCarverCore.estimateBucketBytes(liveExpertCount: 16, paddedWidth: 512, totalExperts: 256, geometry: geom)
         let specialist40L = specialistLayerBytes * 40
         #expect(specialist40L >= 3_500_000_000)
         #expect(specialist40L <= 4_800_000_000)
 
-        let micro0p5Total = CaleSubNeuronCarverCore.estimateBucketBytes(liveExpertCount: 45, paddedWidth: 64, totalExperts: 256, geometry: geom) * 40
+        let micro0p5Total = try CaleSubNeuronCarverCore.estimateBucketBytes(liveExpertCount: 45, paddedWidth: 64, totalExperts: 256, geometry: geom) * 40
         #expect(micro0p5Total >= 140_000_000)
         #expect(micro0p5Total <= 450_000_000)
 
-        let micro0p1Total = CaleSubNeuronCarverCore.estimateBucketBytes(liveExpertCount: 16, paddedWidth: 64, totalExperts: 256, geometry: geom) * 40
+        let micro0p1Total = try CaleSubNeuronCarverCore.estimateBucketBytes(liveExpertCount: 16, paddedWidth: 64, totalExperts: 256, geometry: geom) * 40
         #expect(micro0p1Total >= 140_000_000)
         #expect(micro0p1Total <= 200_000_000)
     }
@@ -313,5 +322,48 @@ extension W44CaleSubNeuronCarverTests {
             let huge: [[[Double]]] = [[[.greatestFiniteMagnitude, 1.0]]]
             _ = try CaleSubNeuronCarverCore.combineScores(vaultScores: huge, recoveryScores: huge, recoveryAlpha: 1.0)
         }
+    }
+}
+
+extension W44CaleSubNeuronCarverTests {
+    @Test("Reject out-of-range donor geometry and bucket allocations before materializing masks")
+    func extremeCartridges() throws {
+        for widths in [[Int.max], [16_385], Array(1 ... 65)] {
+            let config = CaleCarveConfig(floorPerExpert: 0, bucketWidths: widths)
+            #expect(throws: CaleCarveError.invalidBucketWidths(widths)) {
+                _ = try CaleSubNeuronCarverCore.carve(expertScores: [[[1]]], config: config)
+            }
+        }
+        let excess = [Array(repeating: [1.0], count: CaleCheckpointManifestCore.maxExpertsPerLayer + 1)]
+        #expect(throws: CaleCarveError.self) {
+            _ = try CaleSubNeuronCarverCore.carve(expertScores: excess, config: CaleCarveConfig(floorPerExpert: 0))
+        }
+    }
+
+    @Test("The byte estimator checks both geometry and packed counts when called directly")
+    func byteEstimateGuards() throws {
+        for geometry in [
+            CaleCartridgeGeometry(hiddenDim: .max),
+            CaleCartridgeGeometry(quantBits: 16),
+            CaleCartridgeGeometry(groupSize: 0),
+            CaleCartridgeGeometry(backboneBillionParams: .greatestFiniteMagnitude),
+        ] {
+            #expect(throws: CaleCarveError.self) {
+                _ = try CaleSubNeuronCarverCore.estimateBucketBytes(
+                    liveExpertCount: 1, paddedWidth: 64, totalExperts: 1, geometry: geometry
+                )
+            }
+        }
+        for (live, width, experts) in [(Int.max, 64, Int.max), (2, 64, 1), (1, Int.max, 1), (-1, 64, 1)] {
+            #expect(throws: CaleCarveError.self) {
+                _ = try CaleSubNeuronCarverCore.estimateBucketBytes(
+                    liveExpertCount: live, paddedWidth: width, totalExperts: experts, geometry: .qwen435B
+                )
+            }
+        }
+        let empty = try CaleSubNeuronCarverCore.estimateBucketBytes(
+            liveExpertCount: 0, paddedWidth: 64, totalExperts: 1, geometry: .qwen435B
+        )
+        #expect(empty == 0)
     }
 }

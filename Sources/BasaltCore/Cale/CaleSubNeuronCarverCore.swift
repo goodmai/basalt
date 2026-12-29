@@ -71,10 +71,12 @@ public struct CaleCartridgeGeometry: Sendable, Codable, Equatable {
 
     public func validate() throws(CaleCarveError) {
         guard hiddenDim > 0 else { throw .invalidGeometry("hiddenDim must be positive") }
-        guard [2, 3, 4, 6, 8, 16].contains(quantBits) else { throw .invalidGeometry("unsupported quantBits \(quantBits)") }
-        guard (1 ... 256).contains(groupSize) else { throw .invalidGeometry("groupSize must lie in 1...256") }
-        guard backboneBillionParams.isFinite, backboneBillionParams >= 0.0 else {
-            throw .invalidGeometry("backboneBillionParams must be finite and non-negative")
+        guard hiddenDim <= CaleCheckpointManifestCore.maxPLERowWidth else { throw .invalidGeometry("hiddenDim exceeds row limit") }
+        guard CaleQuantFormat(mode: "affine", bits: quantBits, groupSize: groupSize).isValid else {
+            throw .invalidGeometry("unsupported affine bit width or group size")
+        }
+        guard (backboneBillionParams * 10_000).isFinite, backboneBillionParams >= 0.0 else {
+            throw .invalidGeometry("backboneBillionParams must be non-negative and representable at four decimals")
         }
     }
 }
@@ -100,7 +102,10 @@ public struct CaleCarveConfig: Sendable, Codable, Equatable {
         let deleted = mode.targetDeletedFraction
         guard deleted.isFinite, deleted > 0.0, deleted < 1.0 else { throw .invalidTargetDeletedFraction(deleted) }
         guard Self.validFloorRange.contains(floorPerExpert) else { throw .invalidFloorPerExpert(floorPerExpert) }
-        guard !bucketWidths.isEmpty, bucketWidths[0] > 0 else { throw .invalidBucketWidths(bucketWidths) }
+        guard (1 ... CaleCheckpointManifestCore.maxBucketsPerLayer).contains(bucketWidths.count),
+              bucketWidths[0] > 0, bucketWidths[bucketWidths.count - 1] <= CaleCheckpointManifestCore.maxBucketWidth else {
+            throw .invalidBucketWidths(bucketWidths)
+        }
         for i in 1 ..< bucketWidths.count where bucketWidths[i] <= bucketWidths[i - 1] { throw .invalidBucketWidths(bucketWidths) }
         guard recoveryAlpha.isFinite, recoveryAlpha >= 0.0 else { throw .invalidRecoveryAlpha(recoveryAlpha) }
     }
@@ -239,7 +244,10 @@ public enum CaleSubNeuronCarverCore: Sendable {
         for l in 0 ..< layers {
             let plan = buildLayerPlan(layerIndex: l, layerMask: masks[l], bucketWidths: config.bucketWidths, groupSize: geometry.groupSize)
             layerPlans.append(plan)
-            estimatedBytes += estimateLayerBytes(layer: plan, totalExperts: experts, geometry: geometry)
+            guard plan.buckets.count <= CaleCheckpointManifestCore.maxBucketsPerLayer else {
+                throw .invalidBucketWidths(config.bucketWidths)
+            }
+            estimatedBytes += try estimateLayerBytes(layer: plan, totalExperts: experts, geometry: geometry)
         }
         let meta = buildCartridgeMeta(alias: alias, config: config, geometry: geometry, layers: layerPlans, estimatedBytes: estimatedBytes)
         return CaleCarvePlan(config: config, layers: layerPlans, totalDonorNeurons: totalDonor, estimatedCartridgeBytes: estimatedBytes, cartridgeMeta: meta)
@@ -259,8 +267,14 @@ public enum CaleSubNeuronCarverCore: Sendable {
 
     public static func estimateBucketBytes(
         liveExpertCount: Int, paddedWidth: Int, totalExperts: Int, geometry: CaleCartridgeGeometry
-    ) -> Int64 {
-        guard liveExpertCount > 0, paddedWidth > 0 else { return 0 }
+    ) throws(CaleCarveError) -> Int64 {
+        try geometry.validate()
+        guard (1 ... CaleCheckpointManifestCore.maxExpertsPerLayer).contains(totalExperts),
+              (0 ... totalExperts).contains(liveExpertCount),
+              (1 ... CaleCheckpointManifestCore.maxBucketWidth).contains(paddedWidth) else {
+            throw .invalidGeometry("invalid packed expert count or width")
+        }
+        guard liveExpertCount > 0 else { return 0 }
         let eAlloc = Int64(liveExpertCount + 1), d = Int64(geometry.hiddenDim)
         let w = Int64(paddedWidth), bits = Int64(geometry.quantBits), gs = Int64(geometry.groupSize)
         let guRow = ceilDiv(d * bits, 8) + 4 * ceilDiv(d, gs), dnRow = ceilDiv(w * bits, 8) + 4 * ceilDiv(w, gs)
@@ -280,6 +294,11 @@ extension CaleSubNeuronCarverCore {
     private static func validateScoreTensor(_ scores: [[[Double]]]) throws(CaleCarveError) -> TensorShape {
         guard let firstLayer = scores.first, let firstExpert = firstLayer.first, !firstExpert.isEmpty else { throw .emptyExpertScores }
         let experts = firstLayer.count, neurons = firstExpert.count
+        guard scores.count <= CaleCheckpointManifestCore.maxLayerCount,
+              experts <= CaleCheckpointManifestCore.maxExpertsPerLayer,
+              neurons <= CaleCheckpointManifestCore.maxBucketWidth else {
+            throw .invalidGeometry("score tensor exceeds cartridge limits")
+        }
         for l in 0 ..< scores.count {
             guard scores[l].count == experts else { throw .raggedScoreTensor(layer: l, expert: nil, expected: experts, actual: scores[l].count) }
             for e in 0 ..< experts {
@@ -370,7 +389,7 @@ extension CaleSubNeuronCarverCore {
             loPrev = hi
             guard !live.isEmpty else { continue }
             let maxK = live.map { counts[$0] }.max() ?? 0
-            let paddedWidth = hi % groupSize == 0 ? max(groupSize, ((maxK + groupSize - 1) / groupSize) * groupSize) : hi
+            let paddedWidth = hi % groupSize == 0 ? max(groupSize, ((maxK + groupSize - 1) / groupSize) * groupSize) : min(hi, neurons)
             let bucketIdx = buckets.count
             var bucketRemap = Array(repeating: -1, count: experts)
             var activeMask = Array(repeating: Array(repeating: false, count: paddedWidth), count: live.count)
@@ -389,8 +408,16 @@ extension CaleSubNeuronCarverCore {
         )
     }
 
-    private static func estimateLayerBytes(layer: CaleCarveLayerPlan, totalExperts: Int, geometry: CaleCartridgeGeometry) -> Int64 {
-        layer.buckets.reduce(Int64(totalExperts)) { $0 + estimateBucketBytes(liveExpertCount: $1.liveExperts.count, paddedWidth: $1.paddedWidth, totalExperts: totalExperts, geometry: geometry) }
+    private static func estimateLayerBytes(
+        layer: CaleCarveLayerPlan, totalExperts: Int, geometry: CaleCartridgeGeometry
+    ) throws(CaleCarveError) -> Int64 {
+        var bytes = Int64(totalExperts)
+        for bucket in layer.buckets {
+            bytes += try estimateBucketBytes(
+                liveExpertCount: bucket.liveExperts.count, paddedWidth: bucket.paddedWidth, totalExperts: totalExperts, geometry: geometry
+            )
+        }
+        return bytes
     }
 
     private static func buildLayerMetas(layers: [CaleCarveLayerPlan], geometry: CaleCartridgeGeometry) -> [String: CaleCarveLayerMeta] {

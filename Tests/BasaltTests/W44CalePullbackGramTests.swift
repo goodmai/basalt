@@ -424,3 +424,14 @@ extension W44CalePullbackGramTests {
         }
     }
 }
+
+extension W44CalePullbackGramTests {
+    @Test("Diagonal storage cannot exceed the full Gram storage ceiling", arguments: [
+        CaleGramAccumulator.maxDiagonalDimension + 1, Int.max,
+    ])
+    func excessiveDiagonalDimension(_ dimension: Int) {
+        #expect(throws: CalePullbackGramError.invalidDimension(dimension)) {
+            _ = try CaleGramAccumulator(dimension: dimension, mode: .diagonal)
+        }
+    }
+}
