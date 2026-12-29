@@ -349,20 +349,14 @@ extension GGUFGlimmerFastKernels {
                 outputDTypes: [x.dtype]
             )[0]
         }
-        let useHalf = x.dtype != .float32
-        let tileN = useHalf ? 64 : 32
+        let tileN = 64
         record { state in
             state.q4KVerifyHits += 1
             state.q4KMatrixHits += 1
         }
         return q4KMatrixKernel(
             [x, weights],
-            template: [
-                ("T", x.dtype),
-                ("MR", m <= 8 ? 8 : 16),
-                ("HALF_MMA", useHalf),
-                ("SCALE_X", x.dtype == .bfloat16),
-            ],
+            template: [("T", x.dtype), ("MR", m <= 8 ? 8 : 16)],
             grid: (128 * ((n + tileN - 1) / tileN), 1, 1),
             threadGroup: (128, 1, 1),
             outputShapes: [[m, n]],

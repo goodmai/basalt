@@ -312,6 +312,49 @@ struct W43GlimmerQ4KFastKernelTests {
 }
 
 extension W43GlimmerQ4KFastKernelTests {
+    @Test("Q4_K verify preserves exact BF16 cancellation and finite products beyond half weight range",
+          arguments: [DType.float16, .bfloat16, .float32])
+    func verifyPreservesFP32Tiles(dtype: DType) throws {
+        guard Device.defaultDevice() == .gpu, GGUFGlimmerFastKernels.isApple9OrNewer() else { return }
+        let outputs = 260
+        let columns = 256
+        var block = [UInt8](repeating: 0, count: 144)
+        let bits = Float16(128).bitPattern
+        block[0] = UInt8(truncatingIfNeeded: bits)
+        block[1] = UInt8(bits >> 8)
+        block[4] = 63
+        block[16] = 15
+        let wide = Array(Array(repeating: block, count: outputs).joined())
+        let unit = W43Q4KFixture.makeUnitScaleQ4KBytes(outputs: outputs, columns: columns)
+        for cancellation in [false, true] where !cancellation || dtype != .float16 {
+            let bytes = cancellation ? unit : wide
+            let packed = GGUFKernelTests.packed(bytes, rows: outputs)
+            let dense = GGUFKernelTests.dense(bytes, .q4K, rows: outputs, columns: columns)
+            var values = [Float](repeating: 0, count: 16 * columns)
+            if cancellation {
+                values[0] = 119_808
+                values[1] = -1_024
+                values[2] = -118_784
+            } else {
+                values[0] = 1.0 / 64
+            }
+            let input = MLXArray(values, [16, columns]).asType(dtype)
+            let reference = MLX.matmul(input.asType(.float32), dense.T)
+            try #require(reference[0, 0].item(Float.self) == (cancellation ? 0 : 1_890))
+            for m in [5, 8, 9, 16] {
+                let x = input[0 ..< m, 0...]
+                let (actual, telemetry) = GGUFGlimmerFastKernels.withTelemetryScope(registry: NativeKernelStatusRegistry()) {
+                    GGUFGlimmerFastKernels.linear(x, packed: packed, type: .q4K)
+                }
+                try #require(telemetry.q4KMatrixHits == 1)
+                try #require(actual.shape == [m, outputs] && actual.dtype == dtype)
+                let expected = reference[0 ..< m, 0...].asType(dtype)
+                #expect(isFinite(actual).all().item(Bool.self))
+                #expect(abs(actual - expected).max().item(Float.self) == 0)
+            }
+        }
+    }
+
     @Test("Draft confidence and trimming are invariant to a common logit offset",
           arguments: [DType.float32, .float16, .bfloat16])
     func draftConfidenceOffset(dtype: DType) throws {
