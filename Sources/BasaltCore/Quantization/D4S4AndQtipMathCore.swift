@@ -112,7 +112,7 @@ public enum D4S4MathCore {
         }
         let (expectedCodes, codesOv) = rows.multipliedReportingOverflow(by: columns / D4S4Constants.valuesPerCode)
         let (expectedLadderIdx, ladderOv) = rows.multipliedReportingOverflow(by: columns / D4S4Constants.columnsPerLadderIndexByte)
-        guard !codesOv, !ladderOv else {
+        guard !codesOv, !ladderOv, rows <= Int.max / columns else {
             throw .modelConfigurationInvalid(path: "d4s4", reason: "D4S4 tensor dimensions overflow Int for \(rows)x\(columns)")
         }
         let expectedTable = D4S4Constants.codebookSize * D4S4Constants.valuesPerCode
@@ -125,6 +125,21 @@ public enum D4S4MathCore {
                 path: "d4s4",
                 reason: "D4S4 tensor sizes mismatch for \(rows)x\(columns)")
         }
+        _ = try maximumScale(rows: payload.rowScales, ladder: payload.ladder)
+    }
+
+    package static func maximumScale(rows: [Float], ladder: [Float]) throws(BasaltError) -> Float {
+        func peak(_ values: [Float]) throws(BasaltError) -> Float {
+            var magnitude: Float = 0
+            for value in values {
+                guard value.isFinite else {
+                    throw .modelConfigurationInvalid(path: "d4s4", reason: "Non-finite D4S4 scale")
+                }
+                magnitude = max(magnitude, value.magnitude)
+            }
+            return magnitude
+        }
+        return try peak(rows) * peak(ladder)
     }
 
     public static func dequantizeRows(_ payload: D4S4Payload) throws(BasaltError) -> [Float] {
@@ -153,6 +168,9 @@ public enum D4S4MathCore {
                     }
                 }
             }
+        }
+        guard output.allSatisfy({ $0.isFinite }) else {
+            throw .modelConfigurationInvalid(path: "d4s4", reason: "D4S4 weight overflow")
         }
         return output
     }

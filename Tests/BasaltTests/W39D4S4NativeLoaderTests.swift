@@ -119,7 +119,25 @@ extension W39D4S4NativeLoaderTests {
         for (suffix, bad) in corrupt {
             reject(raw.merging([path + suffix: bad]) { $1 }, metadata, "corrupt \(suffix)")
         }
+        let scales = try #require(raw[path + ".row_scales"])
+        for bad in [Float.nan, .infinity, -.infinity] {
+            var damaged = raw
+            damaged[path + ".row_scales"] = MLXArray([Float](repeating: bad, count: scales.size))
+            reject(damaged, metadata, "non-finite scales")
+        }
+        var nonfinite = raw
+        nonfinite[path + ".ladder"] = MLXArray([Float16](repeating: .infinity, count: D4S4Constants.ladderSize))
+        reject(nonfinite, metadata, "non-finite ladder")
+        var overflow = raw
+        overflow[path + ".row_scales"] = MLXArray([Float](repeating: .greatestFiniteMagnitude, count: scales.size))
+        overflow[path + ".ladder"] = MLXArray([Float16](repeating: 2, count: D4S4Constants.ladderSize))
+        reject(overflow, metadata, "finite inputs with overflow")
         #expect(model.namedModules().first { $0.0 == path }?.1 === before)
+        var headers = raw
+        headers[path + ".row_scales"] = MLXArray([Float](repeating: .nan, count: scales.size))
+        let headerModel = try TinyModel.make(.qwen3Small)
+        _ = try D4S4NativeLoader.prepareWeights(
+            headers, metadata: metadata, model: headerModel, dtype: .bfloat16, headersOnly: true)
         var merged = metadata
         #expect(throws: BasaltError.self) {
             try NativeCheckpointConfiguration.mergeMetadata([path + ".spec": "bad"], into: &merged, shard: "two")
