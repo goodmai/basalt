@@ -341,7 +341,7 @@ public struct RoFBClosedLoopController: Sendable {
     private var initialAbsError: Double?
     private var lastError: Double?
     private var minAbsError: Double?
-    private var absErrorSum: Double = 0.0
+    private var meanAbsError: Double = 0.0
     private var lastAppliedGain: Double = 0.0
     private var consecutiveConvergedSteps: Int = 0
 
@@ -360,7 +360,7 @@ public struct RoFBClosedLoopController: Sendable {
             initialAbsError: initialAbsError,
             lastError: lastError,
             minAbsError: minAbsError,
-            meanAbsError: finiteSteps > 0 ? absErrorSum / Double(finiteSteps) : 0.0,
+            meanAbsError: meanAbsError,
             lastAppliedGain: lastAppliedGain,
             consecutiveConvergedSteps: consecutiveConvergedSteps
         )
@@ -375,7 +375,7 @@ public struct RoFBClosedLoopController: Sendable {
         initialAbsError = nil
         lastError = nil
         minAbsError = nil
-        absErrorSum = 0.0
+        meanAbsError = 0.0
         lastAppliedGain = 0.0
         consecutiveConvergedSteps = 0
     }
@@ -409,41 +409,49 @@ public struct RoFBClosedLoopController: Sendable {
     }
 
     public mutating func step(observedReadout: Double, direction: MLXArray) -> RoFBStepResult {
-        guard observedReadout.isFinite,
-              let validDir = Self.validatedDirection(direction),
-              Float(config.maxNorm / validDir.norm).isFinite
-        else {
+        guard observedReadout.isFinite, let validDir = Self.validatedDirection(direction) else {
             _ = recordFailClosedGain()
             return Self.failClosedResult(like: direction)
         }
-        let gainStep = computeGain(observedReadout: observedReadout)
-        guard !gainStep.failedClosed else {
+        var candidate = self
+        let gainStep = candidate.computeGain(observedReadout: observedReadout)
+        guard !gainStep.failedClosed, let update = Self.checkedUpdate(
+            validDir, gain: gainStep.appliedGain, dtype: direction.dtype, cap: config.maxNorm
+        ) else {
+            _ = recordFailClosedGain()
             return Self.failClosedResult(like: direction)
         }
-        guard gainStep.appliedGain != 0.0 else {
-            return RoFBStepResult(
-                steeringUpdate: MLXArray.zeros(like: direction),
-                error: gainStep.error,
-                integralError: gainStep.integralError,
-                rawGain: gainStep.rawGain,
-                appliedGain: 0.0,
-                updateNorm: 0.0,
-                wasClipped: gainStep.wasClipped,
-                failedClosed: false
-            )
-        }
-        let scale = Float(gainStep.appliedGain / validDir.norm)
-        let update = (validDir.array32 * scale).asType(direction.dtype)
+        self = candidate
         return RoFBStepResult(
-            steeringUpdate: update,
+            steeringUpdate: update.array,
             error: gainStep.error,
             integralError: gainStep.integralError,
             rawGain: gainStep.rawGain,
             appliedGain: gainStep.appliedGain,
-            updateNorm: Swift.abs(gainStep.appliedGain),
+            updateNorm: update.norm,
             wasClipped: gainStep.wasClipped,
             failedClosed: false
         )
+    }
+
+    private static func checkedUpdate(
+        _ direction: (array32: MLXArray, norm: Double), gain: Double, dtype: DType, cap: Double
+    ) -> (array: MLXArray, norm: Double)? {
+        if gain == 0 { return (MLXArray.zeros(like: direction.array32).asType(dtype), 0) }
+        let scale = Float(gain / direction.norm)
+        guard scale.isFinite else { return nil }
+        let raw = direction.array32 * scale
+        let result = raw.asType(dtype)
+        guard let measured = validatedDirection(result) else { return nil }
+        if measured.norm <= cap { return (result, measured.norm) }
+        let ulp: Float = switch dtype {
+        case .float16: Float(Float16.ulpOfOne)
+        case .bfloat16: 1 / 128
+        default: Float.ulpOfOne
+        }
+        let reduced = (raw * (Float(cap / measured.norm) * (1 - ulp))).asType(dtype)
+        guard let corrected = validatedDirection(reduced), corrected.norm <= cap else { return nil }
+        return (reduced, corrected.norm)
     }
 
     private mutating func recordFiniteMetrics(
@@ -460,7 +468,7 @@ public struct RoFBClosedLoopController: Sendable {
         if initialAbsError == nil { initialAbsError = absErr }
         lastError = error
         minAbsError = minAbsError.map { Swift.min($0, absErr) } ?? absErr
-        absErrorSum += absErr
+        meanAbsError += (absErr - meanAbsError) / Double(finiteSteps)
         lastAppliedGain = appliedGain
         consecutiveConvergedSteps = absErr <= config.convergenceTolerance ? consecutiveConvergedSteps + 1 : 0
     }
@@ -495,7 +503,8 @@ public struct RoFBClosedLoopController: Sendable {
     }
 
     private static func validatedDirection(_ direction: MLXArray) -> (array32: MLXArray, norm: Double)? {
-        guard direction.ndim >= 1, direction.size > 0 else { return nil }
+        guard direction.ndim >= 1, direction.size > 0,
+              direction.dtype.isFloatingPoint, !direction.dtype.isComplex else { return nil }
         let d32 = direction.asType(.float32)
         let finiteFlag = MLX.all(MLX.isFinite(d32))
         let maxAbsScalar = MLX.max(MLX.abs(d32))

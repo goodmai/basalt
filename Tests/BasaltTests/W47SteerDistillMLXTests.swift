@@ -433,3 +433,57 @@ extension W47SteerDistillMLXTests {
         }
     }
 }
+
+extension W47SteerDistillMLXTests {
+    @Test
+    func outOfRangeTargetCannotWrapIntoVocabulary() throws {
+        let model = TinySteerDistillProbeModule(hiddenDim: 3, vocabSize: 5, seed: 4790)
+        let inputs = MLXArray.ones([1, 2, 3], dtype: .float32)
+        let mask = MLXArray([Float(1), 0]).reshaped(1, 2)
+        let masks = SteerDistillMasks(assistantMask: mask, steeredMask: MLXArray.zeros(like: mask), ceMask: mask)
+        let before = model.proj.weight.asArray(Float.self)
+        let optimizer = SGD(learningRate: 0.1, weightDecay: 0.5)
+        for targets in [
+            MLXArray([Int64(4_294_967_297), 1]), MLXArray([Int64(-4_294_967_295), 1]),
+            MLXArray([UInt64(4_294_967_297), 1]), MLXArray([Float(1.5), 1])
+        ] {
+            let batch = SteerDistillBatch(inputs: inputs, targets: targets.reshaped(1, 2), masks: masks)
+            #expect(throws: SteerDistillError.self) {
+                _ = try SteerDistillStepRunner.runStep(model: model, batch: batch, optimizer: optimizer) { $0($1) }
+            }
+            #expect(model.proj.weight.asArray(Float.self) == before)
+        }
+        let targets = MLXArray([Int64(1), 4_294_967_297]).reshaped(1, 2)
+        let valid = SteerDistillBatch(inputs: inputs, targets: targets, masks: masks)
+        let step = try SteerDistillStepRunner.runStep(model: model, batch: valid, optimizer: optimizer) { $0($1) }
+        #expect(step.didApplyOptimizerUpdate && step.tokenCounts.ce == 1)
+    }
+
+    @Test
+    func emptySupervisionDoesNotApplyMomentumOrWeightDecay() throws {
+        let model = TinySteerDistillProbeModule(hiddenDim: 3, vocabSize: 5, seed: 4791)
+        let optim = SGD(learningRate: 0.1, momentum: 0.9, weightDecay: 0.3)
+        let zeros = MLXArray.zeros([1, 2], dtype: .float32)
+        let ones = MLXArray.ones([1, 2], dtype: .float32)
+        func run(_ mask: MLXArray, _ weight: Float) throws -> SteerDistillStepResult {
+            let batch = SteerDistillBatch(
+                inputs: MLXArray.ones([1, 2, 3], dtype: .float32), targets: MLXArray([Int32(2), 3]).reshaped(1, 2),
+                masks: SteerDistillMasks(assistantMask: mask, steeredMask: zeros, ceMask: ones)
+            )
+            return try SteerDistillStepRunner.runStep(
+                model: model, batch: batch, config: SteerDistillLossConfig(ceWeight: weight), optimizer: optim
+            ) { $0($1) }
+        }
+        let first = try run(ones, 1)
+        #expect(first.didApplyOptimizerUpdate && first.tokenCounts.ce == 2)
+        func snapshot() -> [String: [Float]] {
+            Dictionary(uniqueKeysWithValues: model.parameters().flattened().map { ($0.0, $0.1.asArray(Float.self)) })
+        }
+        let before = snapshot()
+        let empty = try run(zeros, 1)
+        #expect(!empty.didApplyOptimizerUpdate && empty.tokenCounts.ce == 0 && empty.totalLoss == 0)
+        let disabled = try run(ones, 0)
+        #expect(!disabled.didApplyOptimizerUpdate && disabled.tokenCounts.ce == 2 && disabled.totalLoss == 0)
+        #expect(snapshot() == before)
+    }
+}

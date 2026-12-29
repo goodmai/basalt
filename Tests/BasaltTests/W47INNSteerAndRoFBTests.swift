@@ -350,3 +350,55 @@ extension W47INNSteerAndRoFBTests {
         #expect(diff.item(Float.self) < 1e-5)
     }
 }
+
+extension W47INNSteerAndRoFBTests {
+    @Test
+    func castFailureRejectsGainWithoutCommittingTelemetry() throws {
+        var controller = try RoFBClosedLoopController(
+            config: RoFBControllerConfig(targetReadout: 70_000, kP: 1, kI: 0, maxNorm: 100_000)
+        )
+        let direction = MLXArray([Float(1)]).asType(.float16)
+        let valid = controller.step(observedReadout: 69_999, direction: direction)
+        #expect(!valid.failedClosed && valid.updateNorm == 1)
+        let overflow = controller.step(observedReadout: 0, direction: direction)
+        let integral = controller.step(observedReadout: 69_999.6, direction: MLXArray([Int32(1)]))
+        for result in [overflow, integral] {
+            #expect(result.failedClosed && result.appliedGain == 0 && result.updateNorm == 0)
+            #expect(result.steeringUpdate.asType(.float32).item(Float.self) == 0)
+        }
+        let telemetry = controller.telemetry
+        #expect(telemetry.finiteSteps == 1 && telemetry.failClosedSteps == 2 && telemetry.totalSteps == 3)
+        #expect(telemetry.meanAbsError == 1 && telemetry.integralError == 0 && telemetry.lastAppliedGain == 0)
+        let recovery = controller.step(observedReadout: 69_998, direction: direction)
+        #expect(!recovery.failedClosed && recovery.updateNorm == 2)
+    }
+
+    @Test
+    func dtypeRoundingRespectsActualNormCap() throws {
+        for dtype: DType in [.bfloat16, .float16, .float32] {
+            let cap = 0.6
+            var controller = try RoFBClosedLoopController(
+                config: RoFBControllerConfig(targetReadout: -2, kP: 1, kI: 0, maxNorm: cap)
+            )
+            let result = controller.step(observedReadout: 0, direction: MLXArray([Float(1)]).asType(dtype))
+            let actual = Double(result.steeringUpdate.asType(.float32).item(Float.self))
+            #expect(!result.failedClosed && result.wasClipped && result.steeringUpdate.dtype == dtype)
+            #expect(actual < -0.58 && Swift.abs(actual) <= cap)
+            #expect(result.updateNorm == Swift.abs(actual))
+        }
+    }
+
+    @Test
+    func meanErrorStaysFiniteForRepeatedLargeReadouts() throws {
+        var controller = try RoFBClosedLoopController(
+            config: RoFBControllerConfig(targetReadout: 1e308, kP: 0, kI: 0, integralLeak: 0)
+        )
+        for _ in 0 ..< 3 {
+            let gain = controller.computeGain(observedReadout: 0)
+            #expect(!gain.failedClosed)
+        }
+        #expect(controller.telemetry.meanAbsError == 1e308)
+        controller.reset()
+        #expect(controller.telemetry.meanAbsError == 0)
+    }
+}

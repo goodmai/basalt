@@ -361,8 +361,10 @@ public enum SteerDistillLoss {
     ) -> (loss: MLXArray, activeCount: MLXArray, allTargetsInBounds: MLXArray) {
         let studentF32 = studentLogits.asType(.float32)
         let active = activeMask.asType(.float32) .> MLXArray(Float(0), dtype: .float32)
-        let rawTargets = targets.asType(.int32)
-        let inBounds = (rawTargets .>= MLXArray(Int32(0))) .&& (rawTargets .< MLXArray(Int32(studentF32.dim(-1))))
+        let rawTargets = targets.dtype.isInteger ? targets.asType(.int32) : MLXArray.zeros(targets.shape, dtype: .int32)
+        let exact = targets.dtype.isInteger ? rawTargets.asType(targets.dtype) .== targets : MLXArray(false)
+        let limit = MLXArray(Int32(clamping: studentF32.dim(-1)))
+        let inBounds = exact .&& (rawTargets .>= MLXArray(Int32(0))) .&& (rawTargets .< limit)
         let safeTargets = MLX.where(active .&& inBounds, rawTargets, MLXArray(Int32(0)))
         let perToken = MLXNN.crossEntropy(logits: studentF32, targets: safeTargets, reduction: .none).asType(.float32)
         let reduced = maskedBranchMean(perToken: perToken, weights: activeMask)
@@ -498,7 +500,7 @@ public enum SteerDistillStepRunner {
             }
             let (values, gradients) = stepFn(model, packed.arrays)
             if let shapeFailure { throw .shapeMismatch(expected: "[\(validated.batchSize), \(validated.seqLen), V>0]", actual: shapeFailure) }
-            return try finalizeStep(model: model, values: values, gradients: gradients, optimizer: optimizer)
+            return try finalizeStep(model: model, values: values, gradients: gradients, optimizer: optimizer, config: config)
         }
     }
 
@@ -521,7 +523,8 @@ public enum SteerDistillStepRunner {
     }
 
     private static func finalizeStep(
-        model: Module, values: [MLXArray], gradients: ModuleParameters, optimizer: (any Optimizer)?
+        model: Module, values: [MLXArray], gradients: ModuleParameters,
+        optimizer: (any Optimizer)?, config: SteerDistillLossConfig
     ) throws(SteerDistillError) -> SteerDistillStepResult {
         let flatGrads = gradients.flattened()
         let finiteFlags = flatGrads.map { MLX.all(MLX.isFinite($0.1.asType(.float32))) }
@@ -532,15 +535,17 @@ public enum SteerDistillStepRunner {
         guard total.isFinite, fkl.isFinite, ce.isFinite, ret.isFinite else { throw .nonFiniteLoss(stage: "step_breakdown") }
         let nonFiniteKeys = zip(flatGrads, finiteFlags).compactMap { $0.1.item(Bool.self) ? nil : $0.0.0 }.sorted()
         guard nonFiniteKeys.isEmpty else { throw .nonFiniteGradients(parameterKeys: nonFiniteKeys) }
+        let counts = SteerDistillTokenCounts(
+            fkl: Int(values[5].item(Int32.self)), ce: Int(values[6].item(Int32.self)), retention: Int(values[7].item(Int32.self))
+        )
+        let supervised = (counts.fkl > 0 && config.fklWeight > 0) || (counts.ce > 0 && config.ceWeight > 0)
+            || (counts.retention > 0 && config.retentionKLWeight > 0)
         var didUpdate = false
-        if let optimizer {
+        if let optimizer, supervised, !flatGrads.isEmpty {
             optimizer.update(model: model, gradients: gradients)
             eval(model, optimizer)
             didUpdate = true
         }
-        let counts = SteerDistillTokenCounts(
-            fkl: Int(values[5].item(Int32.self)), ce: Int(values[6].item(Int32.self)), retention: Int(values[7].item(Int32.self))
-        )
         return SteerDistillStepResult(
             fklLoss: fkl, ceLoss: ce, retentionKLLoss: ret, totalLoss: total,
             fklTurnsUsed: Int(values[4].item(Int32.self)), tokenCounts: counts,
