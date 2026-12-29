@@ -32,6 +32,7 @@ extension ModelFitAnalyzer {
     }
 
     public static func isSSDResidentPLEKey(_ key: String) -> Bool {
+        if hyV4FlashEngramLayer(for: key) != nil { return true }
         let suffix: Substring
         if key.hasPrefix(ssdResidentPLEBaseMarker) {
             suffix = key.dropFirst(ssdResidentPLEBaseMarker.count)
@@ -369,6 +370,24 @@ extension MemoryEvaluator {
 }
 
 extension ModelFitAnalyzer {
+    package static func hyV4FlashEngramLayer(for key: String) -> Int? {
+        guard key.hasSuffix(".weight"), key.contains(".engram_layer.multi_head_embedding.") else { return nil }
+        var path = key[...]
+        guard path.hasPrefix("model.") || path.hasPrefix("language_model.") else { return nil }
+        if path.hasPrefix("language_model.") { path = path.dropFirst("language_model.".count) }
+        if path.hasPrefix("model.") { path = path.dropFirst("model.".count) }
+        guard path.hasPrefix("layers.") else { return nil }
+        let parts = path.split(separator: ".", maxSplits: 2, omittingEmptySubsequences: false)
+        guard parts.count == 3, let layer = Int(parts[1]), layer >= 0, String(layer) == parts[1] else { return nil }
+        switch parts[2] {
+        case "engram_layer.multi_head_embedding.embedding.weight", "engram_layer.multi_head_embedding.weight":
+            return layer
+        default:
+            return nil
+        }
+    }
+
+
     struct DeferredPreScale: Sendable {
         let weightKey: String
         let shape: [Int]

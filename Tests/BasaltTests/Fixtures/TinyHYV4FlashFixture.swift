@@ -1,0 +1,54 @@
+import Foundation
+
+extension TinyModel.Family {
+    static let hyV4FlashConfig = """
+        {"model_type":"hy_v4_flash","architectures":["HYV4FlashForConditionalGeneration"],"spatial_merge_size":2,
+         "image_start_token_id":248,"image_end_token_id":249,"image_token_id":250,"image_newline_token_id":251,
+         "video_start_token_id":252,"video_end_token_id":253,"video_token_id":254,"vision_start_token_id":248,
+         "dfly_block_size":8,"dfly_num_hidden_layers":2,"dfly_target_kv_layers":[0,2],"dfly_target_index_layer":[0,2],
+         "dfly_target_index_topk":8,"dfly_intermediate_size":128,"dfly_mlp_type":"dense","dfly_attn_causal":true,
+         "dfly_attn_post_proj_norm":true,"dfly_enable_ihc":false,"dfly_has_own_lm_head":false,
+         "dfly_enable_lm_head_fp32":false,"dfly_use_mtp_fuse012":true,"dfly_mtp_fusion":"fuse012",
+         "dfly_enable_logit_correction":true,"dfly_logit_correction_rank":16,"dfly_logit_correction_intermediate_size":64,
+         "dfly_logit_correction_num_slots":7,"dfly_enable_confidence_head":true,"dfly_confidence_head_with_lc":true,
+         "dfly_enable_hidden_correction":false,"dfly_sample_from_anchor":true,"dfly_rms_norm_eps":1e-5,"dfly_mask_token_id":247,
+         "text_config":{
+           "model_type":"hy_v4_flash","architectures":["HYV4FlashForCausalLM"],"vocab_size":256,
+           "bos_token_id":1,"eos_token_id":2,"pad_token_id":0,"hidden_size":128,"num_hidden_layers":4,
+           "intermediate_size":128,"max_position_embeddings":1024,"rms_norm_eps":1e-5,"hidden_act":"silu",
+           "tie_word_embeddings":false,"enable_lm_head_fp32":true,"sandwich_norm":true,"attention_bias":false,
+           "use_mla":true,"gated_mla":true,"gating_type":"elementwise","learnable_sink":true,"learnable_sink_init":0.0,
+           "qk_norm":true,"num_attention_heads":4,"num_key_value_heads":4,"swa_num_attention_heads":8,
+           "q_lora_rank":64,"kv_lora_rank":64,"qk_nope_head_dim":16,"qk_rope_head_dim":16,"qk_head_dim":32,
+           "v_head_dim":16,"head_dim":16,"swa_qk_nope_head_dim":16,"swa_qk_rope_head_dim":16,"swa_qk_head_dim":32,
+           "swa_v_head_dim":16,"sliding_window":8,"window_size":[7,0],"swa_pattern":[0,1,0,1],
+           "layer_types":["deepseek_sparse_attention","sliding_attention","deepseek_sparse_attention","sliding_attention"],
+           "mlp_layer_types":["dense","sparse","sparse","sparse"],"indexer_types":["full","full","full","full"],
+           "rope_parameters":{
+             "deepseek_sparse_attention":{"mrope_interleaved":true,"mrope_section":[4,2,2],"rope_theta":10000000.0,"rope_type":"default"},
+             "sliding_attention":{"mrope_interleaved":true,"mrope_section":[4,2,2],"rope_theta":10000.0,"rope_type":"default"}
+           },
+           "use_dsa":true,"use_compressed_indexer":true,"index_n_heads":2,"index_head_dim":16,"index_topk":8,
+           "compressed_indexer_num_attention_heads":2,"compressed_indexer_head_dim":16,
+           "compressed_indexer_compress_ratio":2,"compressed_indexer_key_pooling":"gated",
+           "compressed_indexer_group_topk":4,"compressed_indexer_candidate_topk":8,"compressed_indexer_intra_group_ape":true,
+           "enable_ihc":true,"hc_mult":4,"hc_magnitude":2.0,"hc_eps":1e-6,
+           "first_k_dense_replace":1,"moe_intermediate_size":64,"routed_expert_hidden_size":64,
+           "n_routed_experts":4,"n_shared_experts":1,"num_experts_per_tok":2,"n_group":1,"topk_group":1,
+           "moe_router_use_sigmoid":true,"moe_router_enable_expert_bias":true,"norm_topk_prob":true,
+           "routed_scaling_factor":3.998,"swiglu_limit":10.0,
+           "engram_layer_ids":[2],"engram_max_ngram_size":3,"engram_n_head_per_ngram":2,"engram_n_embed_per_ngram":32,
+           "engram_pad_id":0,"engram_seed":0,"engram_embed_random_seed":1234,"engram_fp8_embedding":false,
+           "engram_vocab_size":[64,64],"engram_layer_head_vocab_sizes":{"2":[[67,71],[73,79]]}
+         },
+         "vision_config":{
+           "model_type":"hy_v4_flash","hidden_size":32,"intermediate_size":64,"num_hidden_layers":2,
+           "num_attention_heads":4,"num_key_value_heads":4,"num_channels":3,"patch_size":8,"spatial_merge_size":2,
+           "spatial_patch_size":1,"temporal_patch_size":1,"hidden_act":"gelu","rms_norm_eps":1e-5,
+           "rope_2d_theta":10000.0,"rope_2d_percent":1.0,"min_image_size":16,"max_image_size":64,
+           "anyres_vit_max_image_size":64,"resize_resolution":64,"out_hidden_size":128,"text_hidden_size":128,
+           "add_patchemb_bias":true,"perceive_pre_norm":true,"perceive_post_norm":false,"remove_prenorm":true,
+           "projector_type":"rmsnorm_mlp_adapter"
+         }}
+        """
+}

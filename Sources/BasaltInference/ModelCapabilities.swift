@@ -18,13 +18,13 @@ public enum ModelFamilyAliases {
         "bitnet", "bitnet_b1_58", "bitnet-b1.58",
         "falcon_h1", "falcon-h1",
         "hunyuan", "hunyuan_mt", "hunyuan-mt", "hunyuan_v1_dense",
-    ]
+    ] + HYV4FlashModel.supportedModelTypes
 
     public static let vlmModelTypes: [String] = [
         "lfm2_vl", "lfm2-vl", "lfm3_vl", "lfm3-vl", "lfm3_audio", "lfm3-audio", "lfm3_omni", "lfm3-omni", "gigachat3_5_omni", "gigachat3_5",
         "granite_docling", "granite-docling", "granite_docling_v2",
         "deepseek_vl_v2", "deepseek-vl-v2", "unlimited_svg", "unlimited-svg", "llama4", "llama-4", "deepseek_v41", "deepseek-v4.1",
-    ]
+    ] + HYV4FlashModel.supportedModelTypes
 
     public static func registerAll() async {
         let llm = LLMTypeRegistry.shared
@@ -256,9 +256,8 @@ struct ModelCapabilities: Equatable, Sendable {
         let attention = ModelCapabilities(verified: all.subtracting([.mtp]))
         let flint = ModelCapabilities(verified: [.speculativeLookup, .batchedDecode, .promptCacheReuse, .kvQuantization, .grammarJumpForward])
         let falconH1 = ModelCapabilities(verified: [.speculativeLookup, .promptCacheReuse, .kvQuantization, .grammarJumpForward])
-        let rwkv7 = ModelCapabilities(verified: [.promptCacheReuse, .grammarJumpForward])
+        let prefixAndGrammar = ModelCapabilities(verified: [.promptCacheReuse, .grammarJumpForward])
         let hyperConnection = ModelCapabilities(verified: [.speculativeLookup, .batchedDecode, .promptCacheReuse, .kvQuantization, .quest, .grammarJumpForward])
-        let mamba3 = ModelCapabilities(verified: [.promptCacheReuse, .grammarJumpForward])
         let raon1 = ModelCapabilities(verified: [.speculativeLookup, .promptCacheReuse, .grammarJumpForward])
         let attentionNoKV = ModelCapabilities(verified: all.subtracting([.mtp, .cacheBlend, .kvQuantization, .kvZones, .kvHeadSplit, .quest]))
         return [
@@ -269,17 +268,18 @@ struct ModelCapabilities: Equatable, Sendable {
             ([BailingHybridModel.modelType], ModelCapabilities(verified: [.batchedDecode, .promptCacheReuse, .grammarJumpForward])),
             (GigaChat4Model.supportedModelTypes, ModelCapabilities(verified: [.mtp, .batchedDecode, .promptCacheReuse, .grammarJumpForward])),
             (FrontierSparseMoEConfiguration.supportedModelTypes, ModelCapabilities(verified: [.batchedDecode, .promptCacheReuse, .grammarJumpForward])),
-            (["gigachat3_5_omni", "gigachat3_5", "gigachat-3.5-omni"], mamba3),
+            (["gigachat3_5_omni", "gigachat3_5", "gigachat-3.5-omni"], prefixAndGrammar),
+            (HYV4FlashModel.supportedModelTypes, prefixAndGrammar),
             (["deepseek_v4", "deepseek_v41", "deepseek-v4", "deepseek-v4.1"], ModelCapabilities(verified: [.mtp, .promptCacheReuse, .grammarJumpForward])),
             (Qwen4Model.supportedModelTypes, ModelCapabilities(verified: [.mtp, .promptCacheReuse, .kvQuantization, .grammarJumpForward])),
             (Qwen4ExpModel.supportedModelTypes, ModelCapabilities(verified: [.mtp, .promptCacheReuse, .kvQuantization, .grammarJumpForward])),
             (AliceAIModel.supportedModelTypes, ModelCapabilities(verified: [.mtp, .promptCacheReuse, .grammarJumpForward])),
             (["deepseek_v3", "deepseek-v3"] + KimiK2Model.supportedModelTypes, ModelCapabilities(verified: [.speculativeLookup, .batchedDecode, .promptCacheReuse, .grammarJumpForward])),
             (["hy_v3", "deepseek"], attention),
-            ([RWKV7Model.modelType, XLSTMModel.modelType, RetNetModel.modelType], rwkv7),
-            (Mamba3Model.supportedModelTypes + ["mamba2", "qwen3_next"], mamba3),
+            ([RWKV7Model.modelType, XLSTMModel.modelType, RetNetModel.modelType], prefixAndGrammar),
+            (Mamba3Model.supportedModelTypes + ["mamba2", "qwen3_next"], prefixAndGrammar),
             (GatedDeltaNet2Model.supportedModelTypes, ModelCapabilities(verified: [.batchedDecode, .promptCacheReuse, .grammarJumpForward])),
-            (TTTModel.supportedModelTypes + TitansModel.modelTypes + LaCTModel.modelTypes, rwkv7),
+            (TTTModel.supportedModelTypes + TitansModel.modelTypes + LaCTModel.modelTypes, prefixAndGrammar),
             (Inkling2Model.modelTypes + [NeutrinoModelDetectionCore.modelType], ModelCapabilities(verified: [.speculativeLookup, .mtp, .promptCacheReuse, .grammarJumpForward])),
             ([PaddleOCRVL.modelType, DeepSeekOCR.modelType, DeepSeekOCR2.modelType, "gemma2", "apertus", "bitnet", "bitnet_b1_58", "bitnet-b1.58", "glm4_moe_lite"], attentionNoKV),
             (["baichuan_m1"], ModelCapabilities(verified: [.grammarJumpForward])),
@@ -287,7 +287,7 @@ struct ModelCapabilities: Equatable, Sendable {
             (MiniCPM5MoEModel.supportedModelTypes, ModelCapabilities(verified: all.subtracting([.mtp, .cacheBlend]))),
             (FLUNGModel.supportedModelTypes + UniversalBrainBaseModel.supportedModelTypes + SAM3VideoModel.supportedModelTypes + SAM3DBodyDINOv3Model.supportedModelTypes + [LLaDAModel.modelType, "nemotron_labs_diffusion", WhisperModel.modelType, ParakeetModel.modelType, CohereAsrV2Model.modelType, ThetaModel.modelType] + LTX25AVDiTModel.supportedModelTypes + Ideogram46Model.supportedModelTypes + Flux3KleinModel.supportedModelTypes + KandinskyImageSR2Model.supportedModelTypes + MagentaRealtime3Model.supportedModelTypes, ModelCapabilities(verified: [])),
             ([LastKVModel.modelType], ModelCapabilities(verified: [.promptCacheReuse])),
-            (PHOTONModel.supportedModelTypes, mamba3),
+            (PHOTONModel.supportedModelTypes, prefixAndGrammar),
         ]
     }
 }

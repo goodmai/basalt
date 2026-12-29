@@ -170,6 +170,8 @@ public struct KVCacheGeometry: Sendable, Equatable {
     public let quantizedGroupSize: Int
     public let isFromConfig: Bool
     public private(set) var lastKV: LastKVChunkPlanCore?
+    var keepsNativeKVPrecision = false
+    var permitsKVQuantization: Bool { lastKV == nil && !keepsNativeKVPrecision }
 
     public static let activationBytes = 2.0
     public static let defaultQuantizedGroupSize = 64
@@ -192,7 +194,7 @@ public struct KVCacheGeometry: Sendable, Equatable {
     }
 
     public func bytesPerToken(_ precision: KVPrecision?) -> Double {
-        guard lastKV == nil, let precision else { return elementsPerToken * Self.activationBytes }
+        guard permitsKVQuantization, let precision else { return elementsPerToken * Self.activationBytes }
         if precision.isGaugeRoPE { return KVPrecision.gaugeRoPEBudgetVsK8v4 * bytesPerToken(.k8v4) }
         if precision.isK2V1 { return k2v1BytesPerToken(spillsToDisk: precision.spillsToDisk) }
         if let wave26Bytes = wave26BytesPerToken(precision) { return wave26Bytes }
@@ -238,8 +240,15 @@ public struct KVCacheGeometry: Sendable, Equatable {
             self = Self(lastKV: config)
             return
         }
-        if let xlstm = Self.xlstmGeometry(c) { self = xlstm; return }
-        if let recurrent = Self.recurrentModelGeometry(c) ?? Self.photonGeometry(c) { self = recurrent; return }
+        if Self.usesHYV4Flash(root, text: c) {
+            guard let geometry = Self.hyV4FlashGeometry(c) else { return nil }
+            self = geometry
+            return
+        }
+        if let recurrent = Self.xlstmGeometry(c) ?? Self.recurrentModelGeometry(c) ?? Self.photonGeometry(c) {
+            self = recurrent
+            return
+        }
         guard let layers = (c["num_hidden_layers"] as? Int) ?? (c["depth"] as? Int), (1 ... Self.maxDimension).contains(layers),
               let heads = Self.attentionHeads(c), (1 ... Self.maxDimension).contains(heads) else { return nil }
         let kvHeads = c["num_key_value_heads"] as? Int ?? heads

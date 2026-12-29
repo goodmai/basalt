@@ -160,7 +160,7 @@ public enum RecurrentStateInspector: Sendable {
             || cache is EvictingKVCache
             || cache is Inkling2WindowKVCache
             || cache is GaugeRoPEKVCache
-            || cache is DSALatentKVCache
+            || cache.isIndexedSnapshotLayer
             || cache is CacheList
             || cache is PagedKVCache
             || cache is PHOTONLevelCache

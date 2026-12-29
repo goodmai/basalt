@@ -5,7 +5,7 @@ import BasaltCore
 
 extension KVCache {
     var isSnapshotOnly: Bool {
-        self is ArraysCache || self is NemotronMambaCache || self is GigaChat4LinearCache || self is AliceAIKDACache || self is Qwen4GDNCache || self is Qwen4QSACache || type(of: self) == RotatingKVCache.self || self is Inkling2WindowKVCache || self is MuseGlimmerSWACache || self is Inkling2ZeroWrapSWACache || self is Inkling2FP8KVCache || self is RWKV7LayerCache || self is XLSTMLayerCache || self is FastWeightLayerCache || self is MirageKVCache || self is MirageEngramCache || self is PHOTONLevelCache || self is DSALatentKVCache || self is HNetCache || self is LastKVLayerCacheAdapter
+        self is ArraysCache || self is NemotronMambaCache || self is GigaChat4LinearCache || self is AliceAIKDACache || self is Qwen4GDNCache || self is Qwen4QSACache || type(of: self) == RotatingKVCache.self || self is Inkling2WindowKVCache || self is MuseGlimmerSWACache || self is Inkling2ZeroWrapSWACache || self is Inkling2FP8KVCache || self is RWKV7LayerCache || self is XLSTMLayerCache || self is FastWeightLayerCache || self is MirageKVCache || self is MirageEngramCache || self is PHOTONLevelCache || isIndexedSnapshotLayer || self is HNetCache || self is LastKVLayerCacheAdapter
     }
 
     var holdsWholeContext: Bool {
@@ -34,8 +34,8 @@ extension PromptCache {
             (copy as? Qwen4GDNCache)?.offset = count
             (copy as? Qwen4QSACache)?.offset = count
             (copy as? PHOTONLevelCache)?.offset = count
-            if let dsa = copy as? DSALatentKVCache, dsa.offset > count {
-                dsa.trim(dsa.offset - count)
+            if copy.isIndexedSnapshotLayer, copy.offset > count {
+                _ = copy.trim(copy.offset - count)
             }
             return copy
         })
