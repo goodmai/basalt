@@ -171,7 +171,7 @@ public enum SparbliterationAndCleaveEngine {
         return Stream.withNewDefaultStream(device: .cpu) {
             let (_, sVals, vtMat) = MLXLinalg.svd(activations.asType(.float64), stream: .cpu)
             eval(sVals, vtMat)
-            let rank = min(topK, numericalRank(singularValues: sVals.asArray(Double.self), relativeTolerance: tolerance))
+            let rank = min(topK, numericalRank(singularValues: sVals.asArray(Double.self), relativeTolerance: effectiveRankTolerance(tolerance, dtype: activations.dtype)))
             let basis = rank == 0 ? MLXArray.zeros([dIn, 0], dtype: .float32) : vtMat[0 ..< rank, 0...].T.asType(.float32)
             eval(basis)
             return basis
@@ -219,7 +219,11 @@ extension SparbliterationAndCleaveEngine {
     }
 
     private static func normalizeMatrixOperand(_ array: MLXArray, expectedRows: Int, name: String) throws(SparbliterationCleaveError) -> MLXArray {
-        if array.ndim == 1, array.dim(0) == expectedRows { return array.reshaped([expectedRows, 1]) }
+        if array.ndim == 1, array.dim(0) == expectedRows {
+            return array.dtype == .float64
+                ? Stream.withNewDefaultStream(device: .cpu) { array.reshaped([expectedRows, 1]) }
+                : array.reshaped([expectedRows, 1])
+        }
         if array.ndim == 2, array.dim(0) == expectedRows { return array }
         throw .invalidShape(expected: "[\(expectedRows)] or [\(expectedRows), k]", actual: "\(array.shape)")
     }
@@ -291,7 +295,7 @@ extension SparbliterationAndCleaveEngine {
             let (w64, r64) = (weight.asType(.float64), target2D.asType(.float64))
             let rNorm = frobeniusNorm64(r64)
             guard rNorm.isFinite, rNorm > 1e-12 else { return .failure(.degenerateDirection(name: "targetDirections")) }
-            let (qCap64, protectedRank) = orthonormalizeColumns64(cap2D.asType(.float64), tolerance: config.subspaceRankTolerance)
+            let (qCap64, protectedRank) = orthonormalizeColumns64(cap2D.asType(.float64), tolerance: effectiveRankTolerance(config.subspaceRankTolerance, dtype: cap2D.dtype))
             let (rNull64, preservedFraction) = projectOntoOrthogonalComplement64(
                 target: r64, targetNorm: rNorm, basis: qCap64, rank: protectedRank
             )
@@ -317,6 +321,16 @@ extension SparbliterationAndCleaveEngine {
         case .success(let value): return value
         case .failure(let error): throw error
         }
+    }
+
+    fileprivate static func effectiveRankTolerance(_ requested: Double, dtype: DType) -> Double {
+        let floor: Double = switch dtype {
+        case .bfloat16: 1e-2
+        case .float16: 1e-3
+        case .float32: 1e-5
+        default: 1e-12
+        }
+        return max(requested, floor)
     }
 
     fileprivate static func numericalRank(singularValues: [Double], relativeTolerance: Double) -> Int {
