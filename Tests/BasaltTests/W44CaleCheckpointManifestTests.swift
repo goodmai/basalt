@@ -388,3 +388,49 @@ extension W44CaleCheckpointManifestTests {
         #expect(issueDecoded == issue)
     }
 }
+
+extension W44CaleCheckpointManifestTests {
+    @Test("Reject invalid counts before checking mask padding or inferring the dropped layers")
+    func extremeManifestCounts() {
+        var spec = CartridgeSpec()
+        spec.experts = "[\(Int.max), 1, 1]"
+        Self.assertValidationError(.invalidBucketExpertCounts) {
+            try CaleCheckpointManifestCore.parse(manifestData: Self.sampleCartridgeJSON(spec))
+        }
+        let source = String(decoding: Self.sampleRCMBF16JSON(), as: UTF8.self)
+        let edited = source.replacingOccurrences(of: "38, 39]", with: "38, \(Int.max)]")
+        Self.assertValidationError(.invalidDropLayers) {
+            try CaleCheckpointManifestCore.parse(manifestData: Data(edited.utf8))
+        }
+        let badDrop = Self.sampleRCMBF16JSON(dropLayersField: #""drop_layers": [512],"#)
+        Self.assertValidationError(.invalidDropLayers) {
+            try CaleCheckpointManifestCore.parse(manifestData: badDrop)
+        }
+    }
+
+    @Test("Reject extreme PLE widths and bit counts before computing packed columns")
+    func extremePLEGeometry() {
+        let ple = String(decoding: Self.samplePLEStoreJSON(), as: UTF8.self)
+        let width = ple.replacingOccurrences(of: #""row_width": 128"#, with: "\"row_width\": \(Int.max)")
+        let bits = ple.replacingOccurrences(of: #""bits": 4"#, with: "\"bits\": \(Int.min)")
+        Self.assertValidationError(.invalidPLEStore) {
+            try CaleCheckpointManifestCore.parse(manifestData: Self.sampleCartridgeJSON(), pleStoreData: Data(width.utf8))
+        }
+        Self.assertValidationError(.invalidQuantFormat) {
+            try CaleCheckpointManifestCore.parse(manifestData: Self.sampleCartridgeJSON(), pleStoreData: Data(bits.utf8))
+        }
+    }
+
+    @Test("Each packed expert has one donor and a donor cannot choose two buckets", arguments: [
+        "[[0, -1, 0, -1], [-1, 0, -1, -1], [-1, -1, -1, 0]]",
+        "[[0, -1, 1, -1], [0, -1, -1, -1], [-1, -1, -1, 0]]",
+        "[[0, -1, -1, -1], [-1, 0, -1, -1], [-1, -1, -1, 0]]",
+    ])
+    func inconsistentRemap(_ remap: String) {
+        var spec = CartridgeSpec()
+        spec.remap = remap
+        Self.assertValidationError(.invalidRemapIndex) {
+            try CaleCheckpointManifestCore.parse(manifestData: Self.sampleCartridgeJSON(spec))
+        }
+    }
+}

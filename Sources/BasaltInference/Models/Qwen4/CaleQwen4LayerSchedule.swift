@@ -156,7 +156,7 @@ extension CaleQwen4LayerSchedule {
         donorLayerCount: Int, fullAttentionInterval: Int = 4, dropLayers: [Int],
         attentionKind: CaleQwen4LayerKind = .indexedAttention, pleEnabled: Bool = false
     ) throws(BasaltError) -> CaleQwen4LayerSchedule {
-        guard donorLayerCount > 0, fullAttentionInterval > 0, attentionKind != .linearAttention else {
+        guard (1 ... CaleCheckpointManifestCore.maxLayerCount).contains(donorLayerCount), fullAttentionInterval > 0, attentionKind != .linearAttention else {
             throw .modelConfigurationInvalid(path: "cale_qwen4_layer_schedule", reason: "invalid donorLayerCount, interval, or attentionKind")
         }
         let donorKinds: [CaleQwen4LayerKind] = (0 ..< donorLayerCount).map {
@@ -283,7 +283,8 @@ extension CaleQwen4LayerSchedule {
     }
 
     private static func validateSurvivingIndices(_ indices: [Int], donorLayerCount: Int) throws(BasaltError) {
-        guard donorLayerCount > 0, !indices.isEmpty, indices.count <= donorLayerCount else {
+        guard (1 ... CaleCheckpointManifestCore.maxLayerCount).contains(donorLayerCount),
+              !indices.isEmpty, indices.count <= donorLayerCount else {
             throw .modelConfigurationInvalid(path: "cale_qwen4_layer_schedule", reason: "invalid donor or surviving layer count")
         }
         var previous = -1
@@ -296,8 +297,8 @@ extension CaleQwen4LayerSchedule {
     }
 
     private static func validateDropLayers(_ dropLayers: [Int], donorLayerCount: Int) throws(BasaltError) -> Set<Int> {
-        guard donorLayerCount > 0 else {
-            throw .modelConfigurationInvalid(path: "cale_qwen4_layer_schedule", reason: "donorLayerCount must be positive")
+        guard (1 ... CaleCheckpointManifestCore.maxLayerCount).contains(donorLayerCount) else {
+            throw .modelConfigurationInvalid(path: "cale_qwen4_layer_schedule", reason: "donor layer count out of range")
         }
         var seen: Set<Int> = []
         for idx in dropLayers {
@@ -416,7 +417,7 @@ extension CaleQwen4LayerSchedule {
         let compact = try c.decodeIfPresent([Int].self, forKey: .survivingPLECompactIndices)
         let donor = try c.decodeIfPresent([Int].self, forKey: .donorPLEIndices)
         if !pleEnabled {
-            guard compact?.isEmpty ?? true else {
+            guard compact?.isEmpty ?? true, donor?.isEmpty ?? true else {
                 throw BasaltError.modelConfigurationInvalid(path: "cale_qwen4_layer_schedule", reason: "PLE=OFF forbids PLE indices")
             }
             return []

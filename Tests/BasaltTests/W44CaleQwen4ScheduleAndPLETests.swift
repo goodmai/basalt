@@ -286,3 +286,30 @@ extension W44CaleQwen4ScheduleAndPLETests {
         #expect(throws: BasaltError.self) { _ = try schedule.remapTensorKey("model.layers.40.mlp.gate.weight") }
     }
 }
+
+extension W44CaleQwen4ScheduleAndPLETests {
+    @Test("Validate donor layer counts before allocating or iterating", arguments: [Int.min, -1, 0, 513, Int.max])
+    func excessiveDonorSchedule(_ count: Int) {
+        #expect(throws: BasaltError.self) {
+            _ = try CaleQwen4LayerSchedule.resolve(donorLayerCount: count, dropLayers: [])
+        }
+        #expect(throws: BasaltError.self) {
+            _ = try CaleQwen4LayerSchedule(donorLayerCount: count, survivingDonorIndices: [0], layerKinds: [.linearAttention])
+        }
+        let json = #"{"donor_layer_count":\#(count),"drop_layers":[]}"#
+        #expect(throws: BasaltError.self) {
+            _ = try CaleQwen4LayerSchedule.decode(from: Data(json.utf8))
+        }
+    }
+
+    @Test("Allow the documented donor ceiling and reject PLE donor indices when disabled")
+    func ceilingAndDisabledPLE() throws {
+        let maximum = CaleCheckpointManifestCore.maxLayerCount
+        let full = try CaleQwen4LayerSchedule.resolve(donorLayerCount: maximum, dropLayers: [])
+        #expect(full.survivingLayerCount == maximum)
+        let disabled = #"{"donor_layer_count":4,"ple_enabled":false,"donor_ple_indices":[1]}"#
+        #expect(throws: BasaltError.self) {
+            _ = try CaleQwen4LayerSchedule.decode(from: Data(disabled.utf8))
+        }
+    }
+}

@@ -210,6 +210,9 @@ extension CaleCheckpointManifestCore {
     private static func validateTopology(_ manifest: CaleCheckpointManifest, issues: inout [CaleManifestValidationIssue]) {
         let count = manifest.topology.numHiddenLayers, types = manifest.topology.layerTypes
         emit(count <= 0 || count > maxLayerCount, .invalidLayerCount, "num_hidden_layers", "layer count \(count) out of range", &issues)
+        if let n = manifest.topology.numExperts {
+            emit(!(1 ... maxExpertsPerLayer).contains(n), .invalidBucketExpertCounts, "num_experts", "expert count out of range", &issues)
+        }
         if manifest.format == .coldStandaloneRCMBF16v2 || !types.isEmpty {
             emit(types.count != count, .invalidLayerType, "layer_types", "layer_types count != num_hidden_layers", &issues)
             for (i, kind) in types.enumerated() where !allowedLayerTypes.contains(kind) { emit(true, .invalidLayerType, "layer_types[\(i)]", "unsupported layer type '\(kind)'", &issues) }
@@ -218,11 +221,11 @@ extension CaleCheckpointManifestCore {
     }
     private static func validateDropSchedule(_ topology: CaleModelTopology, count: Int, issues: inout [CaleManifestValidationIssue]) {
         var dropped: Set<Int> = []
-        for idx in topology.dropLayers where idx < 0 || !dropped.insert(idx).inserted { emit(true, .invalidDropLayers, "drop_layers", "negative or duplicate drop layer \(idx)", &issues); break }
+        for idx in topology.dropLayers where !(0 ..< maxLayerCount).contains(idx) || !dropped.insert(idx).inserted { emit(true, .invalidDropLayers, "drop_layers", "invalid or duplicate drop layer \(idx)", &issues); break }
         let kept = topology.keptOrigLayers
         guard !kept.isEmpty else { return }
         emit(kept.count != count, .invalidDropLayers, "kept_orig_layers", "kept_orig_layers count != num_hidden_layers", &issues)
-        for i in kept.indices where kept[i] < 0 || (i > 0 && kept[i] <= kept[i - 1]) || dropped.contains(kept[i]) { emit(true, .invalidDropLayers, "kept_orig_layers[\(i)]", "kept_orig_layers invalid or overlaps drop_layers", &issues); break }
+        for i in kept.indices where !(0 ..< maxLayerCount).contains(kept[i]) || (i > 0 && kept[i] <= kept[i - 1]) || dropped.contains(kept[i]) { emit(true, .invalidDropLayers, "kept_orig_layers[\(i)]", "kept_orig_layers invalid or overlaps drop_layers", &issues); break }
     }
     private static func validateLayers(_ manifest: CaleCheckpointManifest, issues: inout [CaleManifestValidationIssue]) {
         if manifest.format == .cartridgeMLXv1 && manifest.layers.isEmpty { emit(true, .invalidLayerCount, "layers", "cale_cartridge_mlx_v1 requires layer bucket specs", &issues); return }
@@ -246,7 +249,10 @@ extension CaleCheckpointManifestCore {
     }
     private static func validateLayerCountsAndFormats(_ spec: CaleLayerBucketSpec, manifest: CaleCheckpointManifest, issues: inout [CaleManifestValidationIssue]) {
         let key = spec.layerKey, cap = spec.numExperts ?? manifest.topology.numExperts ?? maxExpertsPerLayer
-        let countsBad = spec.bucketExpertCounts.count != spec.bucketWidths.count || spec.bucketExpertCounts.contains { $0 < 0 || $0 > maxExpertsPerLayer } || spec.bucketExpertCounts.reduce(0, +) > cap
+        let counts = spec.bucketExpertCounts
+        let countsBad = counts.count != spec.bucketWidths.count || counts.count > maxBucketsPerLayer
+            || !(1 ... maxExpertsPerLayer).contains(cap) || counts.contains { !(0 ... maxExpertsPerLayer).contains($0) }
+            || counts.reduce(0, +) > cap
         emit(countsBad, .invalidBucketExpertCounts, "\(key).bucket_experts", "bucket expert counts out of bounds", &issues)
         let needBF16 = manifest.format == .coldStandaloneRCMBF16v2
         emit(!spec.guFormat.isValid || (needBF16 && spec.guFormat.mode != "bf16"), .invalidQuantFormat, "\(key).gu_fmt", "invalid gu_fmt '\(spec.guFormat.canonicalSpec)'", &issues)
@@ -255,19 +261,33 @@ extension CaleCheckpointManifestCore {
     private static func validateLayerRemap(_ spec: CaleLayerBucketSpec, manifestExperts: Int?, issues: inout [CaleManifestValidationIssue]) {
         guard let remap = spec.remap else { return }
         guard remap.count == spec.bucketWidths.count else { emit(true, .invalidRemapIndex, "\(spec.layerKey).remap", "remap bucket count mismatch", &issues); return }
-        let expectedLen = spec.numExperts ?? manifestExperts
+        let expectedLen = spec.numExperts ?? manifestExperts ?? remap.first?.count ?? 0
+        var assigned: Set<Int> = []
         for b in remap.indices {
-            let limit = b < spec.bucketExpertCounts.count ? spec.bucketExpertCounts[b] : 0, row = remap[b]
-            let bad = row.isEmpty || (expectedLen != nil && row.count != expectedLen) || row.contains { $0 != -1 && ($0 < 0 || $0 >= limit) }
-            emit(bad, .invalidRemapIndex, "\(spec.layerKey).remap[\(b)]", "remap entries must be -1 or in 0..<\(limit)", &issues)
+            let count = b < spec.bucketExpertCounts.count ? spec.bucketExpertCounts[b] : -1
+            let row = remap[b]
+            guard (1 ... maxExpertsPerLayer).contains(expectedLen), row.count == expectedLen,
+                  registerRoutes(row, count: count, assigned: &assigned) else {
+                emit(true, .invalidRemapIndex, "\(spec.layerKey).remap[\(b)]", "inconsistent or ambiguous expert routes", &issues)
+                return
+            }
         }
+    }
+
+    private static func registerRoutes(_ row: [Int], count: Int, assigned: inout Set<Int>) -> Bool {
+        var local: Set<Int> = []
+        for (donor, slot) in row.enumerated() where slot != -1 {
+            guard slot >= 0, slot < count, assigned.insert(donor).inserted, local.insert(slot).inserted else { return false }
+        }
+        return local.count == count
     }
     private static func validateLayerMasks(_ spec: CaleLayerBucketSpec, issues: inout [CaleManifestValidationIssue]) {
         guard let shapes = spec.activeMaskShapes else { return }
         guard shapes.count == spec.bucketWidths.count else { emit(true, .invalidActiveMaskShape, "\(spec.layerKey).active", "active mask bucket count mismatch", &issues); return }
         for b in shapes.indices {
             let shape = shapes[b], count = b < spec.bucketExpertCounts.count ? spec.bucketExpertCounts[b] : -1
-            let ok = shape.count == 2 && (shape[0] == count || shape[0] == count + 1) && shape[1] == spec.bucketWidths[b]
+            let ok = (0 ... maxExpertsPerLayer).contains(count) && shape.count == 2
+                && (shape[0] == count || shape[0] == count + 1) && shape[1] == spec.bucketWidths[b]
             emit(!ok, .invalidActiveMaskShape, "\(spec.layerKey).active[\(b)]", "active shape \(shape) mismatches width \(spec.bucketWidths[b])", &issues)
         }
     }
@@ -308,16 +328,19 @@ extension CaleCheckpointManifestCore {
         }
     }
     private static func expectedPLEWeightCols(rowWidth: Int, quant: CaleQuantFormat?, dtype: String) -> Int? {
+        guard (1 ... maxPLERowWidth).contains(rowWidth), quant?.isValid != false else { return nil }
         guard let quant, let bits = quant.bits, quant.groupSize != nil else { return rowWidth }
         let elemBits = dtype.uppercased() == "U32" ? 32 : (dtype.uppercased() == "U8" ? 8 : 0)
         return (elemBits > 0 && (rowWidth * bits).isMultiple(of: elemBits)) ? (rowWidth * bits) / elemBits : nil
     }
     private static func validateTensorRange(_ range: CaleTensorRange, field: String, expectedShape: [Int], pleRoot: String, scope: PathScope, issues: inout [CaleManifestValidationIssue]) {
+        let before = issues.count
         let rel = (pleRoot == "." || !isSafeRelativePath(pleRoot)) ? range.file : "\(pleRoot)/\(range.file)"
         checkPath(range.file, field: "\(field).file", scope: PathScope(root: nil, requireExisting: false), issues: &issues)
         if scope.root != nil { checkPath(rel, field: "\(field).file", scope: scope, issues: &issues) }
         emit(range.shape != expectedShape || expectedShape.contains(where: { $0 <= 0 }), .invalidPLEStore, "\(field).shape", "shape \(range.shape) != \(expectedShape)", &issues)
         guard let end = range.endOffset else { emit(true, .offsetOverflow, "\(field).offset", "64-bit byte range overflow or unknown dtype", &issues); return }
+        guard issues.count == before, isSafeRelativePath(pleRoot, allowCurrentDirectory: true) else { return }
         if let root = scope.root, scope.requireExisting, let rootCan = PosixIO.realpath(root.path) {
             var st = Darwin.stat()
             let full = rootCan + (rootCan.hasSuffix("/") ? "" : "/") + rel
@@ -412,7 +435,7 @@ extension CaleCheckpointManifestCore {
         return (suffix.allSatisfy({ $0.isASCII && $0.isNumber }) ? Int(suffix) : nil).flatMap { $0 >= 0 ? $0 : nil }
     }
     private static func inferDropLayers(from kept: [Int]) -> [Int] {
-        guard let maxIdx = kept.last, maxIdx >= 0 else { return [] }
+        guard let maxIdx = kept.last, kept.count <= maxLayerCount, (0 ..< maxLayerCount).contains(maxIdx) else { return [] }
         for i in kept.indices where kept[i] < 0 || (i > 0 && kept[i] <= kept[i - 1]) { return [] }
         let keptSet = Set(kept)
         return (0 ... maxIdx).filter { !keptSet.contains($0) }
