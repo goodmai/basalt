@@ -373,3 +373,14 @@ struct W45HYV4FlashRegistryAndParityTests {
         }
     }
 }
+
+extension W45HYV4FlashRegistryAndParityTests {
+    @Test("HF catalog recognizes all Hy4.1-Flash aliases without pipeline tags", arguments: HYV4FlashModel.supportedModelTypes)
+    func catalogReadinessAndModality(alias: String) {
+        let entry = HFRepoSnapshotEntry(id: "local/test", metadata: HFRepoMetadata(modelType: alias.uppercased()))
+        #expect(entry.modality == .imageTextToText)
+        #expect(HFReadinessClassifier.knownGoTypes.contains(alias))
+        #expect(HFReadinessClassifier.isSupportedFamily(entry: entry))
+        #expect(HFReadinessClassifier.classify(entry: entry) == .go)
+    }
+}

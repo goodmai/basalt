@@ -106,6 +106,7 @@ extension HFSupportedModalities {
 
     public static func inferFromModelType(_ modelType: String) -> HFSupportedModalities? {
         let lower = modelType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if HYV4FlashConfiguration.supportedModelTypes.contains(lower) { return .imageTextToText }
         return lower.isEmpty ? nil : modelTypeModalityMap[lower]
     }
 }
@@ -396,7 +397,7 @@ public struct HFIncrementalDiff: Sendable, Codable, Equatable {
 }
 
 public enum HFReadinessClassifier {
-    public static let knownGoTypes: Set<String> = [
+    public static let knownGoTypes: Set<String> = HYV4FlashConfiguration.supportedModelTypes.union([
         "llama", "mistral", "mixtral", "mistral3", "phi", "phi3", "phimoe", "gemma", "gemma2", "gemma3", "gemma3_text",
         "gemma3n", "gemma4", "gemma4_text", "gemma4_unified", "gemma4_unified_text", "gemma4_moe", "cellgemma", "cellgemma_e4b", "qwen2", "qwen2_vl", "qwen2_5_vl",
         "qwen3", "qwen3_moe", "qwen3_next", "qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_5_moe", "qwen3_5_text",
@@ -424,7 +425,7 @@ public enum HFReadinessClassifier {
         "bert", "roberta", "xlm-roberta", "distilbert", "nomic_bert", "modernbert", "dinov2", "dinov2_with_registers", "dinov3_vit", "dinov3", "siglip2", "siglip",
         "siglip2_vision_model", "siglip_vision_model", "siglip2_text_model", "siglip_text_model", "whisper", "parakeet_tdt", "nemotron_transcribe", "cohere_asr_v2", "kokoro_82m",
         "zonos3_mini", "f5_tts", "cosyvoice3", "mirage", "theta", "sam3_video", "sam3", "sam-3d-body", "sam3d_body_dinov3", "sam_3d_body", "sam3d_body", "universal_brain", "universal_brain_base", "universal-brain-base", "flux3_klein", "flux3transformer", "flux3_image_klein", "flux_3_klein", "kandinsky_image_sr_2", "kandinsky-image-sr-2", "kandinsky_image_sr", "kandinskyimagesrbakedtransformer3dmodel", "magenta_realtime_3", "magenta-realtime-3", "custom_recurrent_marin_akv254_reusekv",
-    ]
+    ])
 
     public static let experimentalFlagByModelType: [String: String] = [
         "llada": "--experimental-dllm", "nemotron_labs_diffusion": "--experimental-dllm",
