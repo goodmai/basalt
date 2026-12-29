@@ -115,6 +115,7 @@ enum ComposeFile {
             benchmarks(top["benchmarks"], into: &spec)
             parseRootV22(top, into: &spec)
             spec.cutsceneGraph = cutsceneGraph(top["cutscene_graph"])
+            parseRootV24Monograph10(top, into: &spec)
             researchVault(top, into: &spec)
             graphs(top["graphs"], into: &spec)
             pilotWave(top["pilot_wave"], into: &spec.pilotWave)

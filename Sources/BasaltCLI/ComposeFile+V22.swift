@@ -9,12 +9,17 @@ extension ComposeFile.Walk {
             return (intVal, 0)
         }
         if let raw = node.scalar?.string.trimmingCharacters(in: .whitespacesAndNewlines) {
-            if raw == "2.2" { return (2, 2) }
-            if raw == "2.3" { return (2, 3) }
-            if let iv = Int(raw) { return (iv, 0) }
+            switch raw {
+            case "2.2": return (2, 2)
+            case "2.3": return (2, 3)
+            case "2.4": return (2, 4)
+            default: if let iv = Int(raw) { return (iv, 0) }
+            }
         }
-        if let flt = node.float, abs(flt - 2.2) < 1e-6 {
-            return (2, 2)
+        if let flt = node.float {
+            for minor in [2, 3, 4] where abs(flt - (2.0 + Double(minor) / 10.0)) < 1e-6 {
+                return (2, minor)
+            }
         }
         return (0, 0)
     }
