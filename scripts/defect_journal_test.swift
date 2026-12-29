@@ -183,7 +183,13 @@ let controls = [
     (1777, "DJ-6", "pre-handoff cache ownership", "Wave31R2AuditRegressionTests"),
     (1777, "DJ-13", "partial update trace invalidation", "Wave31R2AuditRegressionTests"),
     (1777, "DJ-17", "logits priming and nonzero drafts", "Wave31R2AuditRegressionTests"),
-    (1775, "DJ-16", "contained local inventory", "LocalModelListTests")
+    (1775, "DJ-16", "contained local inventory", "LocalModelListTests"),
+    (1831, "DJ-29", "max_tokens and max_completion_tokens", "ChatCompletionsThinkingBudgetTests"),
+    (1821, "DJ-24", "live cache.state.nbytes witnesses", "W45HYV4FlashDFlyCheckpointTests"),
+    (1821, "DJ-25", "4 classification sites", "W45HYV4FlashCompressedIndexerTests"),
+    (1779, "DJ-2", "distinct groupSizes from physical packed layers", "W46MACaQIndexInspectionTests"),
+    (1802, "DJ-3", "KeyPath predicates inside #expect(allSatisfy)", "W46MACaQVQHessianLDLQTests"),
+    (1492, "DJ-29", "round-trip saved training checkpoints", "PHOTONSpeculativeStack1420Tests")
 ]
 for (issue, ruleID, phrase, suite) in controls {
     let record = rulesDecoded.first { $0["id"] as? String == ruleID }
@@ -354,6 +360,7 @@ func asyncThrowsTest() async {
 }
 func shortCircuitTest() async throws {
     #expect(flag && await checkRemote())
+    #expect(values.allSatisfy(\\.isFinite))
 }
 """.write(to: badTest, atomically: true, encoding: .utf8)
 let cleanTest = testsDir.appending(path: "CleanTests.swift")
@@ -364,6 +371,7 @@ func cleanAsyncTests() async throws {
     }
     let remoteOK = await checkRemote()
     #expect(flag && remoteOK)
+    #expect(values.allSatisfy { $0.isFinite })
     #expect(throws: SampleError.self) {
         try doSyncWork()
     }
@@ -567,7 +575,8 @@ expect(
         && badScan.stdout.contains("dj15-silent-encode-empty-data") && badScan.stdout.contains("dj16-open-without-nonblock")
         && badScan.stdout.contains("dj17-wrong-forward-probe") && badScan.stdout.contains("dj17-shared-parameter-alias")
         && badScan.stdout.contains("dj18-metal-e8m0-reciprocal") && badScan.stdout.contains("dj2-blind-gguf-file-type")
-        && badScan.stdout.contains("dj3-expect-async-throws-no-await") && badScan.stdout.contains("dj3-expect-shortcircuit-await-try"),
+        && badScan.stdout.contains("dj3-expect-async-throws-no-await") && badScan.stdout.contains("dj3-expect-shortcircuit-await-try")
+        && badScan.stdout.contains("dj3-expect-keypath-trap"),
     "scan catches DJ-1..18 violations and all DJ-11..18 and Wave 21 test scanners",
     badScan.stdout
 )
