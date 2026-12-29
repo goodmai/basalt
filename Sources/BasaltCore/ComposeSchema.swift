@@ -353,7 +353,9 @@ extension ComposeSchema {
             var entry = object(fields)
             if name == "root" {
                 entry["if"] = ["required": ["cutscene_graph"]]
-                entry["then"] = ["required": ["version"], "properties": ["version": ["const": "2.3"]]] as [String: Any]
+                entry["then"] = requiresVersion(["2.3"])
+                let monograph = requiresVersion(["2.4", "3"])
+                entry["dependentSchemas"] = Dictionary(uniqueKeysWithValues: v24Monograph10RootFields.map { ($0.name, monograph) })
             }
             if cutsceneSections[name] != nil {
                 entry["required"] = fields.map(\.name).filter { requiresCutsceneField($0, section: name) }
@@ -377,8 +379,23 @@ extension ComposeSchema {
         ["oneOf": [["type": "array", "items": ["$ref": "#/$defs/\(item)"]], ["$ref": "#/$defs/\(section)"]]]
     }
 
+    private static func versionSchema(_ versions: [String]) -> [String: Any] {
+        let numbers = versions.compactMap { Double($0) }
+        return ["enum": (versions as [Any]) + numbers]
+    }
+
+    private static func requiresVersion(_ versions: [String]) -> [String: Any] {
+        ["required": ["version"], "properties": ["version": versionSchema(versions)]]
+    }
+
     static func object(_ fields: [Field]) -> [String: Any] {
-        ["type": "object", "additionalProperties": false, "properties": Dictionary(uniqueKeysWithValues: fields.map { ($0.name, json($0.kind)) })]
+        let properties = Dictionary(uniqueKeysWithValues: fields.map { field in
+            if field.name == "version", case .choice(let versions) = field.kind {
+                return (field.name, versionSchema(versions))
+            }
+            return (field.name, json(field.kind))
+        })
+        return ["type": "object", "additionalProperties": false, "properties": properties]
     }
 
     static func json(_ kind: Kind) -> [String: Any] {

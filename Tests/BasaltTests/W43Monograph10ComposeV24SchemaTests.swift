@@ -134,6 +134,8 @@ struct W43Monograph10ComposeV24SchemaTests {
         ("version: \"2.2\"", "version"),
         ("version: \"2.3\"", "version"),
         ("version: 2", "version"),
+        ("version: 2.4000001", "version"),
+        ("version: 2.3999999", "version"),
         ("version: 1", "self_evolution"),
     ])
     func monograph10RejectedUnderOlderVersions(_ versionLine: String, _ expectedPath: String) throws {
@@ -267,8 +269,9 @@ extension W43Monograph10ComposeV24SchemaTests {
         let schema = try #require(raw as? [String: Any])
         let defs = try #require(schema["$defs"] as? [String: [String: Any]])
         let rootProps = try #require(defs["root"]?["properties"] as? [String: [String: Any]])
-        let versions = try #require(rootProps["version"]?["enum"] as? [String])
-        #expect(versions.contains("2.4"))
+        let versions = try #require(rootProps["version"]?["enum"] as? [Any])
+        #expect(versions.compactMap { $0 as? String } == ["1", "2", "2.2", "2.3", "2.4", "3"])
+        #expect(versions.compactMap { ($0 as? NSNumber)?.doubleValue } == [1, 2, 2.2, 2.3, 2.4, 3])
 
         let expectedRequired: [String: String?] = [
             "self_evolution": "strategy",
@@ -292,5 +295,32 @@ extension W43Monograph10ComposeV24SchemaTests {
                 #expect(entry["required"] == nil)
             }
         }
+    }
+}
+
+extension W43Monograph10ComposeV24SchemaTests {
+    @Test("Schema requires version 2.4 or 3 for each chapter and keeps cutscenes on 2.3")
+    func conditionalVersionGates() throws {
+        let raw = try JSONSerialization.jsonObject(with: Data(ComposeSchema.jsonSchema.utf8))
+        let schema = try #require(raw as? [String: Any])
+        let defs = try #require(schema["$defs"] as? [String: [String: Any]])
+        let root = try #require(defs["root"])
+        let gates = try #require(root["dependentSchemas"] as? [String: [String: Any]])
+        #expect(Set(gates.keys) == Set(ComposeSchema.v24Monograph10RootFields.map(\.name)))
+        for gate in gates.values {
+            try checkVersions(gate, text: ["2.4", "3"], numeric: [2.4, 3])
+        }
+        let condition = try #require(root["if"] as? [String: [String]])
+        #expect(condition["required"] == ["cutscene_graph"])
+        let cutscene = try #require(root["then"] as? [String: Any])
+        try checkVersions(cutscene, text: ["2.3"], numeric: [2.3])
+    }
+
+    private func checkVersions(_ gate: [String: Any], text: [String], numeric: [Double]) throws {
+        #expect((gate["required"] as? [String]) == ["version"])
+        let properties = try #require(gate["properties"] as? [String: [String: Any]])
+        let choices = try #require(properties["version"]?["enum"] as? [Any])
+        #expect(choices.compactMap { $0 as? String } == text)
+        #expect(choices.compactMap { ($0 as? NSNumber)?.doubleValue } == numeric)
     }
 }

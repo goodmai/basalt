@@ -17,7 +17,7 @@ extension ComposeFile.Walk {
             }
         }
         if let flt = node.float {
-            for minor in [2, 3, 4] where abs(flt - (2.0 + Double(minor) / 10.0)) < 1e-6 {
+            for minor in [2, 3, 4] where flt == 2.0 + Double(minor) / 10.0 {
                 return (2, minor)
             }
         }
