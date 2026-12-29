@@ -340,6 +340,10 @@ public struct HierarchicalOutcomeTrajectory: Sendable, Codable, Equatable {
         )
         self.canonicalDigest = Self.computeDigest(taskDomain: taskDomain, hierarchyLevel: hierarchyLevel, steps: steps)
     }
+    fileprivate var validForReplay: Bool {
+        !trajectoryID.isEmpty && !taskDomain.isEmpty && hierarchyLevel >= 0
+            && !steps.isEmpty && steps.allSatisfy { !$0.isEmpty } && hasValidDigest
+    }
     public var hasValidDigest: Bool {
         canonicalDigest == Self.computeDigest(taskDomain: taskDomain, hierarchyLevel: hierarchyLevel, steps: steps)
     }
@@ -380,13 +384,14 @@ public struct RewardFreeOutcomeBufferCore: Sendable, Codable, Equatable {
         let totalEvicted = try c.decode(Int.self, forKey: .totalEvicted)
         let totalDeduplicated = try c.decode(Int.self, forKey: .totalDeduplicated)
         guard capacity >= 0, slots.count <= capacity, totalEvicted >= 0, totalDeduplicated >= 0,
-              (slots.isEmpty ? writeCursor == 0 : (0 ..< slots.count).contains(writeCursor)) else {
+              (capacity > 0 && slots.count == capacity
+                ? slots.indices.contains(writeCursor) : writeCursor == 0 && totalEvicted == 0) else {
             throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "invalid ring buffer invariants"))
         }
         var rebuilt: Set<String> = []
         rebuilt.reserveCapacity(slots.count)
         for entry in slots {
-            guard entry.outcomeVerified, entry.hasValidDigest, rebuilt.insert(entry.canonicalDigest).inserted else {
+            guard entry.outcomeVerified, entry.validForReplay, rebuilt.insert(entry.canonicalDigest).inserted else {
                 throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "invalid or duplicate trajectory"))
             }
         }
@@ -404,12 +409,10 @@ public struct RewardFreeOutcomeBufferCore: Sendable, Codable, Equatable {
     }
 
     public mutating func insert(_ trajectory: HierarchicalOutcomeTrajectory) -> OutcomeBufferInsertStatus {
-        guard capacity > 0, !trajectory.trajectoryID.isEmpty, !trajectory.taskDomain.isEmpty,
-              trajectory.hierarchyLevel >= 0, !trajectory.steps.isEmpty,
-              trajectory.steps.allSatisfy({ !$0.isEmpty }), trajectory.hasValidDigest else { return .rejectedInvalid }
+        guard capacity > 0, trajectory.validForReplay else { return .rejectedInvalid }
         guard trajectory.outcomeVerified else { return .rejectedUnverified }
         guard !digestIndex.contains(trajectory.canonicalDigest) else {
-            totalDeduplicated += 1
+            if totalDeduplicated < .max { totalDeduplicated += 1 }
             return .rejectedDuplicate
         }
         if slots.count < capacity {
@@ -421,7 +424,7 @@ public struct RewardFreeOutcomeBufferCore: Sendable, Codable, Equatable {
         slots[writeCursor] = trajectory
         digestIndex.insert(trajectory.canonicalDigest)
         writeCursor = (writeCursor + 1) % capacity
-        totalEvicted += 1
+        if totalEvicted < .max { totalEvicted += 1 }
         return .insertedEvictingOldest
     }
 
@@ -503,17 +506,17 @@ public struct RRSIRollbackController: Sendable, Codable, Equatable {
             behavioralDrift: evaluation.behavioralDrift, config: config
         )
         guard evaluation.candidateSnapshot.isValid, let value = objective, value > 0.0 else {
-            activeSnapshot = goldenSnapshot; mode = .rolledBackToGolden; rollbackCount += 1
+            activeSnapshot = goldenSnapshot; mode = .rolledBackToGolden; if rollbackCount < .max { rollbackCount += 1 }
             return RRSISwitchDecision(mode: .rolledBackToGolden, activeSnapshot: goldenSnapshot, regularizedObjective: objective, rolledBackFromID: evaluation.candidateSnapshot.snapshotID)
         }
         goldenSnapshot = evaluation.candidateSnapshot; activeSnapshot = evaluation.candidateSnapshot
-        mode = .promoted; promotionCount += 1
+        mode = .promoted; if promotionCount < .max { promotionCount += 1 }
         return RRSISwitchDecision(mode: .promoted, activeSnapshot: activeSnapshot, regularizedObjective: value, rolledBackFromID: nil)
     }
 
     public mutating func forceRollbackToGolden(fromCandidateID: String? = nil) -> RRSISwitchDecision {
         let priorID = fromCandidateID ?? activeSnapshot.snapshotID
-        activeSnapshot = goldenSnapshot; mode = .rolledBackToGolden; rollbackCount += 1
+        activeSnapshot = goldenSnapshot; mode = .rolledBackToGolden; if rollbackCount < .max { rollbackCount += 1 }
         return RRSISwitchDecision(mode: .rolledBackToGolden, activeSnapshot: goldenSnapshot, regularizedObjective: nil, rolledBackFromID: priorID)
     }
 }
@@ -540,7 +543,8 @@ public struct Agent0CoEvolutionCore: Sendable, Codable, Equatable {
     }
 
     public mutating func step(_ episode: Agent0SymbioticEpisode) -> Agent0SymbioticVerdict {
-        guard isValidConfig, !episode.episodeID.isEmpty, episode.challengerDifficulty.isFinite,
+        guard isValidConfig, completedEpisodes < .max, frontierHits < .max,
+              !episode.episodeID.isEmpty, episode.challengerDifficulty.isFinite,
               (0.0 ... 1.0).contains(episode.challengerDifficulty), episode.executorPassRate.isFinite,
               (0.0 ... 1.0).contains(episode.executorPassRate), episode.toolCallCount >= 0 else { return .rejectedInvalid }
         completedEpisodes += 1

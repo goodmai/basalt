@@ -536,3 +536,41 @@ extension W47OperationalRSIGuardTests {
         #expect(result.activeHeadID == "a" && state.activeLeases.isEmpty)
     }
 }
+
+extension W47OperationalRSIGuardTests {
+    @Test("Restored replay buffers enforce the same trajectory and cursor constraints as insertion")
+    func replayRejectsInvalidSnapshots() throws {
+        let steps = ["one", "two", "three", "four"].map {
+            HierarchicalOutcomeTrajectory(trajectoryID: $0, taskDomain: "math", hierarchyLevel: 0, steps: [$0], outcomeVerified: true)
+        }
+        var state = RewardFreeOutcomeBufferCore(capacity: 3)
+        _ = state.insert(steps[0])
+        _ = state.insert(steps[1])
+        let data = try JSONEncoder().encode(state)
+        let record = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        var badCursor = record, badID = record
+        badCursor["writeCursor"] = 1
+        var entries = try #require(record["slots"] as? [[String: Any]])
+        entries[0]["trajectoryID"] = ""
+        badID["slots"] = entries
+        for invalid in [badCursor, badID] {
+            let bytes = try JSONSerialization.data(withJSONObject: invalid)
+            #expect(throws: DecodingError.self) { try JSONDecoder().decode(RewardFreeOutcomeBufferCore.self, from: bytes) }
+        }
+        var copy = try JSONDecoder().decode(RewardFreeOutcomeBufferCore.self, from: data)
+        _ = copy.insert(steps[2])
+        _ = copy.insert(steps[3])
+        #expect(copy.orderedEntries == Array(steps.dropFirst()))
+        let full = try JSONEncoder().encode(copy)
+        var counters = try #require(JSONSerialization.jsonObject(with: full) as? [String: Any])
+        counters["totalDeduplicated"] = Int.max
+        counters["totalEvicted"] = Int.max
+        let saturated = try JSONSerialization.data(withJSONObject: counters)
+        var restored = try JSONDecoder().decode(RewardFreeOutcomeBufferCore.self, from: saturated)
+        let duplicate = restored.insert(steps[3])
+        let evicted = restored.insert(steps[0])
+        #expect(duplicate == .rejectedDuplicate && evicted == .insertedEvictingOldest)
+        #expect(restored.totalEvicted == .max && restored.totalDeduplicated == .max)
+        #expect(restored.orderedEntries == [steps[2], steps[3], steps[0]])
+    }
+}

@@ -99,6 +99,8 @@ public struct SIACoEvolutionScheduler: Sendable, Codable, Equatable {
 
     @discardableResult
     public mutating func evaluate(_ proposal: SIACycleProposal) throws(RSIEvolutionError) -> SIACycleDecision {
+        try config.validate()
+        guard stepCount < .max, stagnationCount < .max else { throw .invalidConfiguration("SIA counters exhausted") }
         let candidate = try trimmedNonEmpty(proposal.candidateID, error: .invalidConfiguration("candidateID empty"))
         guard proposal.holdoutScore.isFinite else { throw .nonFiniteMetric("proposal.holdoutScore") }
         let executedPhase = currentPhase
@@ -165,8 +167,11 @@ public struct MetaSkillArmStats: Sendable, Codable, Equatable {
         (self.id, self.pulls, self.meanGain, self.emaGain) = (id, pulls, meanGain, emaGain)
     }
     public mutating func record(gain: Double, alpha: Double) {
+        guard pulls >= 0, pulls < .max, gain.isFinite, alpha > 0, alpha <= 1 else { return }
         let next = pulls + 1
-        meanGain += (gain - meanGain) / Double(next)
+        let delta = gain - meanGain
+        meanGain = delta.isFinite ? meanGain + delta / Double(next)
+            : meanGain * (Double(pulls) / Double(next)) + gain / Double(next)
         emaGain = pulls == 0 ? gain : (1.0 - alpha) * emaGain + alpha * gain
         pulls = next
     }
@@ -233,15 +238,19 @@ public struct DGMArchiveCore: Sendable, Codable, Equatable {
     }
 
     public mutating func selectNextBranch() throws(RSIEvolutionError) -> DGMBranchSelection {
+        try config.validate()
+        guard totalSelections >= 0, totalSelections < .max else { throw .invalidConfiguration("invalid selection count") }
         let eligible = insertionOrder.compactMap { nodes[$0] }.filter {
             !config.requireVerifiedReceipt || $0.receipt.passed
         }
         guard !eligible.isEmpty else { throw .emptyArchive }
         let bounds = scoreBounds(of: eligible)
-        let totalN = Double(max(1, totalSelections + eligible.count))
+        let totalN = Double(totalSelections) + Double(eligible.count)
         var bestNode = eligible[0], bestScore = -Double.infinity, bestCooling = 1.0
         for candidate in eligible {
+            guard candidate.visitCount >= 0, candidate.visitCount < .max else { throw .invalidConfiguration("invalid visit count") }
             let ranked = branchUCB(candidate, bounds: bounds, totalN: totalN)
+            guard ranked.score.isFinite else { throw .nonFiniteMetric("branch UCB") }
             if ranked.score > bestScore || (ranked.score == bestScore && candidate.id < bestNode.id) {
                 (bestNode, bestScore, bestCooling) = (candidate, ranked.score, ranked.cooling)
             }
@@ -287,6 +296,10 @@ public struct DGMArchiveCore: Sendable, Codable, Equatable {
 
 extension DGMArchiveCore {
     private func validateNodeForAppend(_ node: DGMLineageNode) throws(RSIEvolutionError) {
+        try config.validate()
+        guard verifiedUpdates >= 0, verifiedUpdates < .max, metaTimescaleEpoch >= 0, metaTimescaleEpoch < .max else {
+            throw .invalidConfiguration("invalid archive counters")
+        }
         _ = try trimmedNonEmpty(node.id, error: .invalidConfiguration("node id must be non-empty"))
         _ = try trimmedNonEmpty(node.skillID, error: .invalidConfiguration("skillID must be non-empty"))
         _ = try trimmedNonEmpty(node.metaRuleID, error: .invalidConfiguration("metaRuleID must be non-empty"))
@@ -316,7 +329,10 @@ extension DGMArchiveCore {
             for key in pendingMetaGains.keys.sorted() {
                 guard let batch = pendingMetaGains[key], !batch.isEmpty else { continue }
                 var meta = metaRuleStats[key] ?? MetaSkillArmStats(id: key)
-                meta.record(gain: batch.reduce(0.0, +) / Double(batch.count), alpha: config.slowMetaAlpha)
+                let sum = batch.reduce(0.0, +)
+                let n = Double(batch.count)
+                let mean = sum.isFinite ? sum / n : batch.reduce(0.0) { $0 + $1 / n }
+                meta.record(gain: mean, alpha: config.slowMetaAlpha)
                 metaRuleStats[key] = meta
             }
             pendingMetaGains.removeAll()
@@ -333,20 +349,23 @@ extension DGMArchiveCore {
     private func branchUCB(
         _ node: DGMLineageNode, bounds: (minScore: Double, maxScore: Double), totalN: Double
     ) -> (score: Double, cooling: Double) {
-        let span = bounds.maxScore - bounds.minScore
-        let normalized = span > 0.0 ? (node.receipt.holdoutScore - bounds.minScore) / span : 1.0
-        let cooling = 1.0 / (1.0 + config.visitCoolingRate * Double(node.visitCount + node.childIDs.count))
-        let explore = config.explorationWeight * (Foundation.log(totalN + 1.0) / Double(node.visitCount + 1)).squareRoot()
+        let scale = (bounds.maxScore - bounds.minScore).isFinite ? 1.0 : 0.5
+        let lower = bounds.minScore * scale
+        let span = bounds.maxScore * scale - lower
+        let normalized = span > 0.0 ? (node.receipt.holdoutScore * scale - lower) / span : 1.0
+        let visits = Double(node.visitCount)
+        let cooling = 1.0 / (1.0 + config.visitCoolingRate * (visits + Double(node.childIDs.count)))
+        let explore = config.explorationWeight * (Foundation.log(totalN + 1.0) / (visits + 1.0)).squareRoot()
         return (normalized * cooling + explore, cooling)
     }
 
     private func selectArm(from stats: [String: MetaSkillArmStats], totalPulls: Int, fallback: String) -> String {
         guard !stats.isEmpty else { return fallback }
-        let logN = Foundation.log(Double(max(2, totalPulls + stats.count)))
+        let logN = Foundation.log(max(2.0, Double(totalPulls) + Double(stats.count)))
         var bestID = fallback, bestScore = -Double.infinity
         for key in stats.keys.sorted() {
-            guard let arm = stats[key] else { continue }
-            let score = arm.emaGain + config.explorationWeight * (logN / Double(arm.pulls + 1)).squareRoot()
+            guard let arm = stats[key], arm.pulls >= 0 else { continue }
+            let score = arm.emaGain + config.explorationWeight * (logN / (Double(arm.pulls) + 1.0)).squareRoot()
             if score > bestScore || (score == bestScore && key < bestID) { (bestScore, bestID) = (score, key) }
         }
         return bestID
@@ -451,7 +470,7 @@ public struct R2FlowSkillDAGCore: Sendable, Codable, Equatable {
     public mutating func register(nodes: [R2FlowToolNode]) throws(RSIEvolutionError) -> (dag: R2FlowCanonicalDAG, isDuplicate: Bool) {
         let dag = try Self.canonicalize(nodes: nodes)
         if var existing = archivedSkills[dag.canonicalHash] {
-            existing.occurrenceCount += 1
+            if existing.occurrenceCount < .max { existing.occurrenceCount += 1 }
             archivedSkills[dag.canonicalHash] = existing
             return (dag, true)
         }

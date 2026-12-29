@@ -373,3 +373,58 @@ extension W47SelfEvolutionRuntimeTests {
         #expect(collapseReport.meanInterRoleSeparation < 1e-12)
     }
 }
+
+extension W47SelfEvolutionRuntimeTests {
+    private static func root(_ id: String, score: Double) -> DGMLineageNode {
+        DGMLineageNode(
+            id: id, parentID: nil, phase: .harness, skillID: "parser", metaRuleID: "syntax",
+            receipt: SandboxVerificationReceipt(
+                receiptID: id, passed: true, holdoutScore: score, artifactSHA256: "trace", timestampEpochSeconds: 1
+            )
+        )
+    }
+
+    @Test("DGM revalidates the restored interval and counter bounds before changing the archive")
+    func restoredArchiveBounds() throws {
+        var state = try DGMArchiveCore()
+        try state.append(Self.root("one", score: 0.8))
+        let data = try JSONEncoder().encode(state)
+        let record = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        var badInterval = record, exhausted = record, fullSelection = record
+        var config = try #require(record["config"] as? [String: Any])
+        config["metaUpdateInterval"] = 0
+        badInterval["config"] = config
+        exhausted["verifiedUpdates"] = Int.max
+        fullSelection["totalSelections"] = Int.max
+        for bad in [badInterval, exhausted] {
+            let bytes = try JSONSerialization.data(withJSONObject: bad)
+            var decoded = try JSONDecoder().decode(DGMArchiveCore.self, from: bytes)
+            let before = decoded
+            #expect(throws: RSIEvolutionError.self) { try decoded.append(Self.root("two", score: 0.9)) }
+            #expect(decoded == before)
+        }
+        let bytes = try JSONSerialization.data(withJSONObject: fullSelection)
+        var full = try JSONDecoder().decode(DGMArchiveCore.self, from: bytes)
+        let before = full
+        #expect(throws: RSIEvolutionError.self) { try full.selectNextBranch() }
+        #expect(full == before)
+    }
+
+    @Test("DGM compares the full finite score range and never overflows a restored skill pull count")
+    func extremeFiniteScoresAndCounts() throws {
+        let bound = Double.greatestFiniteMagnitude
+        var state = try DGMArchiveCore()
+        try state.append(Self.root("lower", score: -bound))
+        try state.append(Self.root("higher", score: bound))
+        let branch = try state.selectNextBranch()
+        #expect(branch.nodeID == "higher" && branch.ucbScore.isFinite)
+        var arm = MetaSkillArmStats(id: "extremes")
+        arm.record(gain: bound, alpha: 0.5)
+        arm.record(gain: -bound, alpha: 0.5)
+        #expect(arm.pulls == 2 && arm.meanGain == 0.0 && arm.emaGain == 0.0)
+        var full = MetaSkillArmStats(id: "full", pulls: .max)
+        let original = full
+        full.record(gain: 0.5, alpha: 0.5)
+        #expect(full == original)
+    }
+}
