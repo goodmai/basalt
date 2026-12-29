@@ -404,77 +404,76 @@ public enum OmniQuantRecipeCore {
     }
 }
 
-private enum CayleyLinearAlgebra {
-    static func identity(_ dim: Int) -> [Double] {
-        var mat = [Double](repeating: 0, count: dim * dim)
-        for i in 0 ..< dim { mat[i * dim + i] = 1.0 }
-        return mat
+private struct SpinQuantWorkspace {
+    let weights: [Double]
+    let rows: Int
+    let cols: Int
+    var rot: [Double]
+    var rotated: [Double]
+    var scratch: [Double]
+    var gradW: [Double]
+    var rotTGrad: [Double]
+    var candR: [Double]
+    var scaledGrad: [Double]
+
+    init(weights: [Float], rows: Int, cols: Int) {
+        let weightsD = CayleyLinearAlgebra.floatToDouble(weights)
+        let sq = cols * cols
+        self.weights = weightsD
+        self.rows = rows
+        self.cols = cols
+        self.rot = CayleyLinearAlgebra.identity(cols)
+        self.rotated = weightsD
+        self.scratch = [Double](repeating: 0, count: weights.count)
+        self.gradW = [Double](repeating: 0, count: sq)
+        self.rotTGrad = [Double](repeating: 0, count: sq)
+        self.candR = [Double](repeating: 0, count: sq)
+        self.scaledGrad = [Double](repeating: 0, count: sq)
     }
 
-    static func cayley(skewA: [Double], dim: Int) throws(BasaltError) -> [Double] {
-        var lhs = [Double](repeating: 0, count: dim * dim)
-        var rhs = [Double](repeating: 0, count: dim * dim)
-        for i in 0 ..< dim {
-            for j in 0 ..< dim {
-                let eye = i == j ? 1.0 : 0.0
-                (lhs[i * dim + j], rhs[i * dim + j]) = (eye + skewA[i * dim + j], eye - skewA[i * dim + j])
+    mutating func normalizedSkewGradient() -> [Double] {
+        CayleyLinearAlgebra.fillCubicGradient(rotated, into: &scratch)
+        CayleyLinearAlgebra.gemm(
+            weights, scratch, transA: true,
+            dims: GemmDims(m: cols, n: cols, k: rows), into: &gradW
+        )
+        CayleyLinearAlgebra.gemm(
+            rot, gradW, transA: true,
+            dims: GemmDims(m: cols, n: cols, k: cols), into: &rotTGrad
+        )
+        var skew = [Double](repeating: 0, count: cols * cols)
+        var normSq: Double = 0
+        for i in 0 ..< cols {
+            let rowI = i * cols
+            for j in (i + 1) ..< cols {
+                let diff = rotTGrad[rowI + j] - rotTGrad[j * cols + i]
+                skew[rowI + j] = diff
+                skew[j * cols + i] = -diff
+                normSq += 2.0 * diff * diff
             }
         }
-        return try solve(&lhs, &rhs, dim: dim)
+        let norm = sqrt(normSq)
+        guard norm.isFinite, norm > 1e-14 else { return [] }
+        for idx in skew.indices { skew[idx] /= norm }
+        return skew
     }
 
-    static func solve(_ lhs: inout [Double], _ rhs: inout [Double], dim: Int) throws(BasaltError) -> [Double] {
-        for col in 0 ..< dim {
-            var (pRow, pMag) = (col, abs(lhs[col * dim + col]))
-            for row in (col + 1) ..< dim where abs(lhs[row * dim + col]) > pMag {
-                (pMag, pRow) = (abs(lhs[row * dim + col]), row)
-            }
-            guard pMag > 1e-14 else {
-                throw .modelConfigurationInvalid(path: "spinquant", reason: "Singular matrix in Cayley transform")
-            }
-            if pRow != col {
-                for k in 0 ..< dim {
-                    lhs.swapAt(col * dim + k, pRow * dim + k)
-                    rhs.swapAt(col * dim + k, pRow * dim + k)
-                }
-            }
-            let inv = 1.0 / lhs[col * dim + col]
-            for k in col ..< dim { lhs[col * dim + k] *= inv }
-            for k in 0 ..< dim { rhs[col * dim + k] *= inv }
-            for row in 0 ..< dim where row != col && lhs[row * dim + col] != 0 {
-                let factor = lhs[row * dim + col]
-                for k in col ..< dim { lhs[row * dim + k] -= factor * lhs[col * dim + k] }
-                for k in 0 ..< dim { rhs[row * dim + k] -= factor * rhs[col * dim + k] }
-            }
-        }
-        return rhs
+    mutating func tryStep(grad: [Double], stepSize: Double, bestLoss: inout Double) throws(BasaltError) -> Bool {
+        for idx in grad.indices { scaledGrad[idx] = grad[idx] * stepSize }
+        let deltaR = try CayleyLinearAlgebra.cayley(skewA: scaledGrad, dim: cols)
+        CayleyLinearAlgebra.gemm(
+            rot, deltaR, dims: GemmDims(m: cols, n: cols, k: cols), into: &candR
+        )
+        CayleyLinearAlgebra.gemm(
+            weights, candR, dims: GemmDims(m: rows, n: cols, k: cols), into: &scratch
+        )
+        let loss = CayleyLinearAlgebra.quarticLoss(scratch)
+        guard loss < bestLoss else { return false }
+        swap(&rot, &candR)
+        swap(&rotated, &scratch)
+        bestLoss = loss
+        return true
     }
-
-    static func matmul(_ a: [Double], _ b: [Double], dim: Int) -> [Double] {
-        var out = [Double](repeating: 0, count: dim * dim)
-        for i in 0 ..< dim {
-            for k in 0 ..< dim {
-                let aik = a[i * dim + k]
-                for j in 0 ..< dim { out[i * dim + j] += aik * b[k * dim + j] }
-            }
-        }
-        return out
-    }
-
-    static func matmulRight(_ w: [Float], rows: Int, cols: Int, rhs: [Double]) -> [Double] {
-        var out = [Double](repeating: 0, count: rows * cols)
-        for r in 0 ..< rows {
-            let row = r * cols
-            for k in 0 ..< cols {
-                let left = Double(w[row + k])
-                let right = k * cols
-                for c in 0 ..< cols { out[row + c] += left * rhs[right + c] }
-            }
-        }
-        return out
-    }
-
-    static func quarticLoss(_ values: [Double]) -> Double { values.reduce(0.0) { $0 + ($1 * $1) * ($1 * $1) } }
 }
 
 public enum SpinQuantRecipeCore {
@@ -508,7 +507,7 @@ public enum SpinQuantRecipeCore {
         guard dim > 0, let dimSq = checkedProduct(dim, dim), skewA.count == dimSq else {
             throw .modelConfigurationInvalid(path: "spinquant", reason: "Invalid skew-symmetric matrix shape for dim \(dim)")
         }
-        return try CayleyLinearAlgebra.cayley(skewA: skewA, dim: dim).map(Float.init)
+        return CayleyLinearAlgebra.doubleToFloat(try CayleyLinearAlgebra.cayley(skewA: skewA, dim: dim))
     }
 
     public static func deterministicRotation(dim: Int, seed: UInt64, scale: Double = 1.0) throws(BasaltError) -> [Float] {
@@ -522,17 +521,24 @@ public enum SpinQuantRecipeCore {
               weights.count == weightCount, rotation.count == rotCount else {
             throw .modelConfigurationInvalid(path: "spinquant", reason: "Invalid shapes for weight rotation")
         }
-        return CayleyLinearAlgebra.matmulRight(weights, rows: rows, cols: cols, rhs: rotation.map(Double.init)).map(Float.init)
+        let rotD = CayleyLinearAlgebra.floatToDouble(rotation)
+        return CayleyLinearAlgebra.doubleToFloat(
+            CayleyLinearAlgebra.matmulRight(weights, rows: rows, cols: cols, rhs: rotD)
+        )
     }
 
     public static func orthogonalityError(_ rotation: [Float], dim: Int) -> Float {
         guard dim > 0, let dimSq = checkedProduct(dim, dim), rotation.count == dimSq else { return .infinity }
+        let rotD = CayleyLinearAlgebra.floatToDouble(rotation)
+        var gram = [Double](repeating: 0, count: dimSq)
+        CayleyLinearAlgebra.gemm(rotD, rotD, transA: true, dims: GemmDims(m: dim, n: dim, k: dim), into: &gram)
         var maxErr: Double = 0
         for i in 0 ..< dim {
+            let row = i * dim
             for j in 0 ..< dim {
-                var dot: Double = 0
-                for k in 0 ..< dim { dot += Double(rotation[k * dim + i]) * Double(rotation[k * dim + j]) }
-                maxErr = max(maxErr, abs(dot - (i == j ? 1.0 : 0.0)))
+                let err = abs(gram[row + j] - (i == j ? 1.0 : 0.0))
+                if !err.isFinite { return .infinity }
+                if err > maxErr { maxErr = err }
             }
         }
         return Float(maxErr)
@@ -543,54 +549,26 @@ public enum SpinQuantRecipeCore {
               let square = checkedProduct(cols, cols), checkedProduct(square, MemoryLayout<Double>.stride) != nil, steps >= 0 else {
             throw .modelConfigurationInvalid(path: "spinquant", reason: "Invalid parameters for Cayley rotation optimization")
         }
-        var rot = CayleyLinearAlgebra.identity(cols)
-        var rotated = CayleyLinearAlgebra.matmulRight(weights, rows: rows, cols: cols, rhs: rot)
-        var bestLoss = CayleyLinearAlgebra.quarticLoss(rotated)
+        var workspace = SpinQuantWorkspace(weights: weights, rows: rows, cols: cols)
+        var bestLoss = CayleyLinearAlgebra.quarticLoss(workspace.rotated)
         for _ in 0 ..< steps {
-            let grad = skewGradient(weights: weights, rotated: rotated, rot: rot, rows: rows, cols: cols)
+            let grad = workspace.normalizedSkewGradient()
             guard !grad.isEmpty else { break }
             var stepSize = learningRate
             var improved = false
             for _ in 0 ..< 6 {
-                let deltaR = try CayleyLinearAlgebra.cayley(skewA: grad.map { $0 * stepSize }, dim: cols)
-                let candR = CayleyLinearAlgebra.matmul(rot, deltaR, dim: cols)
-                let candW = CayleyLinearAlgebra.matmulRight(weights, rows: rows, cols: cols, rhs: candR)
-                let loss = CayleyLinearAlgebra.quarticLoss(candW)
-                if loss < bestLoss { (rot, rotated, bestLoss, improved) = (candR, candW, loss, true); break }
+                if try workspace.tryStep(grad: grad, stepSize: stepSize, bestLoss: &bestLoss) {
+                    improved = true
+                    break
+                }
                 stepSize *= 0.5
             }
             if !improved { break }
         }
-        return rot.map(Float.init)
+        return CayleyLinearAlgebra.doubleToFloat(workspace.rot)
     }
 
     private static func checkedProduct(_ lhs: Int, _ rhs: Int) -> Int? {
         PTQGroupMath.checkedProduct(lhs, rhs)
-    }
-
-    private static func skewGradient(weights: [Float], rotated: [Double], rot: [Double], rows: Int, cols: Int) -> [Double] {
-        var gradW = [Double](repeating: 0, count: cols * cols)
-        for r in 0 ..< rows {
-            let base = r * cols
-            for k in 0 ..< cols {
-                let wk = Double(weights[base + k])
-                for c in 0 ..< cols {
-                    let y = rotated[base + c]
-                    gradW[k * cols + c] += wk * (4.0 * y * y * y)
-                }
-            }
-        }
-        var skew = [Double](repeating: 0, count: cols * cols)
-        var normSq: Double = 0
-        for i in 0 ..< cols {
-            for j in (i + 1) ..< cols {
-                var diff: Double = 0
-                for k in 0 ..< cols { diff += rot[k * cols + i] * gradW[k * cols + j] - rot[k * cols + j] * gradW[k * cols + i] }
-                (skew[i * cols + j], skew[j * cols + i]) = (diff, -diff)
-                normSq += 2.0 * diff * diff
-            }
-        }
-        let norm = sqrt(normSq)
-        return norm > 1e-14 ? skew.map { $0 / norm } : []
     }
 }

@@ -58,6 +58,7 @@ let package = Package(
                 .product(name: "RealModule", package: "swift-numerics"),
             ],
             path: "Sources/BasaltCore",
+            cSettings: [.define("ACCELERATE_NEW_LAPACK")],
             swiftSettings: swiftSettings
         ),
         .target(
