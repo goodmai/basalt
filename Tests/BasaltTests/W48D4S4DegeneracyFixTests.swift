@@ -190,6 +190,8 @@ extension W48D4S4DegeneracyFixTests {
         let teacherRun = try BlockFP8TestFixtures.runPrefillAndDecode(model: teacher, prompt: prompt, decodeSteps: 4)
         let denseRef = try buildDecodedReferenceModel(raw: raw, metadata: metadata)
         let refRun = try BlockFP8TestFixtures.runPrefillAndDecode(model: denseRef, prompt: prompt, decodeSteps: 4)
+        let calibratedTable = try #require(raw["model.layers.0.mlp.down_proj.table"]).asArray(Int8.self)
+        #expect(calibratedTable != D4S4Codebook.centered)
         let engine = MLXInferenceEngine(EngineConfiguration(wiresWorkingSet: false))
         let container = try await engine.loadContainer(from: d4Dir)
         try await container.perform { context in
@@ -212,9 +214,6 @@ extension W48D4S4DegeneracyFixTests {
             #expect(run.greedyTokens == refRun.greedyTokens)
             #expect(try BlockFP8TestFixtures.maxAbsDiff(run.prefillFlat, refRun.prefillFlat) < 1e-3)
             #expect(try BlockFP8TestFixtures.maxDecodeDiff(run.decodeFlats, refRun.decodeFlats) < 1e-3)
-            let tableKey = "model.layers.0.mlp.down_proj.table"
-            let calibratedTable = try #require(raw[tableKey]).asArray(Int8.self)
-            #expect(calibratedTable != D4S4Codebook.centered)
             #expect(Self.cosineSimilarity(teacherRun.prefillFlat, run.prefillFlat) > 0.88)
             let vocab = 256
             let lastStart = teacherRun.prefillFlat.count - vocab
