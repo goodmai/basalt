@@ -131,14 +131,25 @@ struct W48D4S4DegeneracyFixTests {
 }
 
 extension W48D4S4DegeneracyFixTests {
+    enum TokenizerLayout: CaseIterable, Sendable {
+        case full, absent, configOnly, modelOnly
+    }
+
     @Test(
         "TinyModel qwen3Small D4S4 convert -> load -> greedy decode matches BF16 with finite non-degenerate logits and native Metal hits (#228)",
-        arguments: [true, false]
+        arguments: TokenizerLayout.allCases
     )
-    func tinyQwen3SmallConvertLoadGreedyParity(withTokenizer: Bool) async throws {
-        let root = try BlockFP8TestFixtures.makeTempDirectory("w48-d4s4-q3s-\(withTokenizer)")
+    func tinyQwen3SmallConvertLoadGreedyParity(_ layout: TokenizerLayout) async throws {
+        let withTokenizer = layout == .full
+        let root = try BlockFP8TestFixtures.makeTempDirectory("w48-d4s4-q3s-\(layout)")
         defer { try? FileManager.default.removeItem(at: root) }
         let (denseDir, teacher) = try exportDenseQwen3Small(under: root, withTokenizer: withTokenizer)
+        if layout == .configOnly {
+            try Data(#"{"tokenizer_class":"PreTrainedTokenizerFast"}"#.utf8)
+                .write(to: denseDir.appending(component: "tokenizer_config.json"))
+        } else if layout == .modelOnly {
+            try Data([0x0A, 0x00]).write(to: denseDir.appending(component: "tokenizer.model"))
+        }
         let d4Dir = root.appending(component: "d4s4")
 
         let request = ModelConversionRequest(source: denseDir.path, outputId: "local/w48-d4s4", target: .d4s4)

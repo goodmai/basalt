@@ -29,7 +29,7 @@ extension D4S4HessianEncoder {
 
     private static func hasTokenizerFiles(in directory: URL) -> Bool {
         let fm = FileManager.default
-        return ["tokenizer.json", "tokenizer_config.json", "tokenizer.model"].contains {
+        return ["tokenizer.json", RWKVWorldVocabulary.fileName].contains {
             fm.fileExists(atPath: directory.appending(component: $0).path)
         }
     }
