@@ -208,7 +208,7 @@ extension W46ScaleQ158RelaxQATTests {
             for dtype in [DType.float16, .bfloat16] {
                 let yCast = relax(x32.asType(dtype))
                 eval(yCast)
-                #expect(yCast.dtype == dtype && yCast.asType(.float32).asArray(Float.self).allSatisfy(\.isFinite))
+                #expect(yCast.dtype == dtype && yCast.asType(.float32).asArray(Float.self).allSatisfy { $0.isFinite })
             }
         }
     }
@@ -244,7 +244,7 @@ extension W46ScaleQ158RelaxQATTests {
                 #expect(Set(gradMap.keys) == Set(expectedKeys))
                 for key in expectedKeys {
                     let values = try #require(gradMap[key]).asType(.float32).asArray(Float.self)
-                    #expect(!values.isEmpty && values.allSatisfy(\.isFinite))
+                    #expect(!values.isEmpty && values.allSatisfy { $0.isFinite })
                     #expect((values.map { Swift.abs($0) }.max() ?? 0) > 0)
                 }
             }

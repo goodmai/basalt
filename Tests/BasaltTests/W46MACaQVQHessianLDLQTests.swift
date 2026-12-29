@@ -209,10 +209,10 @@ extension W46MACaQVQHessianLDLQTests {
         ]
         for (name, h) in degenerateHessians {
             let u = try MACaQVQHessianLDLQ.dampedUpperCholeskyInverse(hessian: h, damping: 0.01)
-            #expect(Self.hostDoubles(u).allSatisfy(\.isFinite), "\(layout.rawValue)/\(name) non-finite Cholesky")
+            #expect(Self.hostDoubles(u).allSatisfy { $0.isFinite }, "\(layout.rawValue)/\(name) non-finite Cholesky")
             let cb = try MACaQVQHessianLDLQ.fitWeightedCodebook(
                 weight: w, hessian: h, options: .init(groupSize: groupSize, layout: layout, iterations: 6, damping: 0.01, seed: 3))
-            #expect(cb.asType(.float32).asArray(Float.self).allSatisfy(\.isFinite), "\(layout.rawValue)/\(name) non-finite codebook")
+            #expect(cb.asType(.float32).asArray(Float.self).allSatisfy { $0.isFinite }, "\(layout.rawValue)/\(name) non-finite codebook")
             let q = try MACaQVQHessianLDLQ.quantizeBlockLDLQ(
                 weight: w, hessian: h, codebook: cb, options: .init(groupSize: groupSize, layout: layout, damping: 0.01))
             let (refined, res) = try MACaQVQHessianLDLQ.refineSignAndIndexFlips(
@@ -221,7 +221,7 @@ extension W46MACaQVQHessianLDLQTests {
             #expect(res.lossAfter <= res.lossBefore, "\(layout.rawValue)/\(name) non-monotonic")
             let deq = try VectorCodebookV2Codec.dequantize(refined, dtype: .float32)
             eval(deq)
-            #expect(deq.asArray(Float.self).allSatisfy(\.isFinite), "\(layout.rawValue)/\(name) non-finite dequantized")
+            #expect(deq.asArray(Float.self).allSatisfy { $0.isFinite }, "\(layout.rawValue)/\(name) non-finite dequantized")
         }
     }
 }
@@ -272,7 +272,7 @@ extension W46MACaQVQHessianLDLQTests {
         let smallCB = try MACaQVQHessianLDLQ.fitWeightedCodebook(
             weight: w64, hessian: h64, options: .init(groupSize: 64, layout: .singleU8, iterations: 4, seed: 5))
         #expect(smallCB.shape == [256, 4])
-        #expect(smallCB.asType(.float32).asArray(Float.self).allSatisfy(\.isFinite))
+        #expect(smallCB.asType(.float32).asArray(Float.self).allSatisfy { $0.isFinite })
 
         let repeatedRow = Self.syntheticLayerWeight(rows: 1, cols: 64)
         let dupW = concatenated([MLXArray](repeating: repeatedRow, count: 40), axis: 0)
