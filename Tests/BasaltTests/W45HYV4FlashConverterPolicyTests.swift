@@ -126,7 +126,6 @@ struct W45HYV4FlashConverterPolicyTests {
 
     @Test("HYV4FlashCheckpointQuant quantizes eligible Linear and SwitchLinear layers while preserving protected modules and finite logits", arguments: quantModes)
     func quantizeModelPreservesProtectedAndFiniteLogits(_ modeCase: QuantModeCase) {
-        MLXRandom.seed(4510)
         let cfg = Self.makeTinyModelConfig()
         let model = HYV4FlashModel(cfg)
         eval(model)
