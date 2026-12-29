@@ -266,7 +266,12 @@ private extension W45HYV4FlashConverterPolicyTests {
     static func makeLiveConfig() -> HYV4FlashConfiguration {
         HYV4FlashConfiguration { cfg in
             cfg.compressedIndexer = HYV4FlashCompressedIndexerConfig()
-            cfg.engram = HYV4FlashEngramConfig()
+            cfg.engram = HYV4FlashEngramConfig { engram in
+                engram.vocabSizesPerHead = [
+                    10312007, 10312021, 10312039, 10312069, 10312091, 10312121, 10312123, 10312147,
+                    10312177, 10312187, 10312207, 10312213, 10312229, 10312241, 10312249, 10312259,
+                ]
+            }
             cfg.visionConfig = HYV4FlashVisionConfig()
             cfg.dflyConfig = HYV4FlashDFlyConfig()
         }
@@ -440,5 +445,74 @@ extension W45HYV4FlashConverterPolicyTests {
         let huge = Self.spec("vit.patch_embedding.bias", "U8", [Int.max])
         let overflow = HYV4FlashConverterPolicyCore.auditSafetensorsHeaders([huge] + mapped, config: config)
         #expect(!overflow.passed && overflow.violations.contains { $0.contains("byte count overflow") })
+    }
+}
+
+extension W45HYV4FlashConverterPolicyTests {
+    @Test("Engram, compressed index and output norms reject wrong dimensions even for consistent byte sizes")
+    func auditBackboneCheckpointShapes() throws {
+        let config = Self.makeLiveConfig()
+        let index = "model.layers.0.self_attn.compressed_indexer."
+        let table = "model.layers.1.engram_layer."
+        let tensors = [
+            Self.spec(table + "multi_head_embedding.embedding.weight", "BF16", [164_994_380, 96]),
+            Self.spec(table + "multi_head_embedding.weight", "BF16", [164_994_380, 96]),
+            Self.spec(table + "lookup_per_head_norms.15.weight", "BF16", [96]),
+            Self.spec(table + "lookup_table", "I32", [120818]),
+            Self.spec(table + "norm_query.0.weight", "BF16", [3072]),
+            Self.spec(table + "norm_key.1.weight", "BF16", [3072]),
+            Self.spec(table + "key_projs.2.bias", "BF16", [3072]),
+            Self.spec(table + "value_proj.bias", "BF16", [3072]),
+            Self.spec(table + "unified_pre_gamma", "BF16", [3072]),
+            Self.spec(table + "unified_per_hc_scales.3", "BF16", [3072]),
+            Self.spec(table + "unified_per_hc_scales", "BF16", [4, 3072]),
+            Self.spec(index + "intra_group_ape", "BF16", [4, 128]),
+            Self.spec(index + "token_key_projection.weight", "BF16", [128, 3072]),
+            Self.spec(index + "token_key_norm.weight", "BF16", [128]),
+            Self.spec(index + "key_value_projection.weight", "BF16", [128, 128]),
+            Self.spec(index + "key_gate_projection.weight", "BF16", [128, 128]),
+            Self.spec(index + "head_weight_projection.weight", "BF16", [16, 3072]),
+            Self.spec(index + "key_norm.weight", "BF16", [128]),
+            Self.spec("model.layers.1.mlp.combine_output_norm.weight", "BF16", [3072]),
+            Self.spec("model.layers.0.mlp.post_fc2_norm.weight", "BF16", [3072]),
+        ]
+        let valid = HYV4FlashConverterPolicyCore.auditSafetensorsHeaders(tensors, config: config)
+        try #require(valid.passed && valid.matchedTensors == tensors.count)
+        for t in tensors {
+            for axis in t.shape.indices {
+                var shape = t.shape
+                shape[axis] += 1
+                let bad = Self.spec(t.name, t.dtype, shape)
+                let result = HYV4FlashConverterPolicyCore.auditSafetensorsHeaders([bad], config: config)
+                #expect(!result.passed && result.matchedTensors == 0, "\(t.name) axis \(axis)")
+            }
+        }
+    }
+
+    @Test("Engram rows are layer-specific and every head index is bounded")
+    func auditEngramHeadRanges() throws {
+        var config = Self.makeLiveConfig()
+        config.engram?.rawLayerIDs = [2, 12]
+        config.engram?.vocabSizesPerHead = [Int](repeating: 3, count: 16) + [Int](repeating: 5, count: 16)
+        let table = "model.layers.11.engram_layer."
+        let name = table + "multi_head_embedding.embedding.weight"
+        let valid = HYV4FlashConverterPolicyCore.auditSafetensorsHeaders([Self.spec(name, "BF16", [80, 96])], config: config)
+        try #require(valid.passed && valid.matchedTensors == 1)
+        let wrong = [
+            Self.spec(name, "BF16", [48, 96]),
+            Self.spec(table + "lookup_per_head_norms.16.weight", "BF16", [96]),
+            Self.spec(table + "key_projs.-1.bias", "BF16", [3072]),
+            Self.spec(table + "norm_query.4.weight", "BF16", [3072]),
+            Self.spec(table + "unified_per_hc_scales.4", "BF16", [3072]),
+        ]
+        for header in wrong {
+            #expect(!HYV4FlashConverterPolicyCore.auditSafetensorsHeaders([header], config: config).passed)
+        }
+        config.engram?.vocabSizesPerHead = [7, 11]
+        let compact = Self.spec(name, "BF16", [144, 96])
+        #expect(HYV4FlashConverterPolicyCore.auditSafetensorsHeaders([compact], config: config).passed)
+        config.compressedIndexer?.numHeads = .max
+        let query = Self.spec("model.layers.0.self_attn.compressed_indexer.query_projection.weight", "BF16", [2048, 1024])
+        #expect(!HYV4FlashConverterPolicyCore.auditSafetensorsHeaders([query], config: config).passed)
     }
 }

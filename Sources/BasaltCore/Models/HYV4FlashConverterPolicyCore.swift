@@ -385,35 +385,6 @@ extension HYV4FlashConverterPolicyCore {
         return false
     }
 
-    private static func verifyEngramTensor(
-        _ header: HYV4FlashTensorHeaderSpec,
-        layerIndex: Int,
-        rest: String,
-        config: HYV4FlashConfiguration,
-        violations: inout [String]
-    ) -> Bool {
-        guard config.hasEngram(atLayer: layerIndex) else {
-            let hint = config.engram?.rawLayerIDs.contains(layerIndex) == true
-                ? " (1-based engram_layer_ids mismatch vs 0-based layer index)"
-                : ""
-            violations.append("engram_layer at 0-based layer \(layerIndex) is not configured\(hint): \(header.name)")
-            return true
-        }
-        if rest == "engram_layer.multi_head_embedding.embedding.weight" {
-            let expectedSub = config.engram.map { max(1, $0.nEmbedPerNgram / max(1, $0.nHeadPerNgram)) }
-            if header.shape.count != 2 || (expectedSub != nil && header.shape[1] != expectedSub) {
-                violations.append("engram embedding shape \(header.shape) mismatches subDim \(expectedSub ?? 0) for \(header.name)")
-            }
-        } else if rest == "engram_layer.value_proj.weight" || (rest.hasPrefix("engram_layer.key_projs.") && rest.hasSuffix(".weight")) {
-            let expectedIn = config.engram.map { max(1, $0.maxNgramSize - 1) * $0.nEmbedPerNgram }
-            if header.shape.count != 2 || header.shape[0] != config.hiddenSize
-                || (expectedIn != nil && header.shape[1] != expectedIn) {
-                violations.append("engram projection shape \(header.shape) expected [\(config.hiddenSize), \(expectedIn ?? 0)] for \(header.name)")
-            }
-        }
-        return true
-    }
-
     private static func verifyAttentionTensor(
         _ header: HYV4FlashTensorHeaderSpec,
         layerIndex: Int,
@@ -421,15 +392,10 @@ extension HYV4FlashConverterPolicyCore {
         config: HYV4FlashConfiguration,
         violations: inout [String]
     ) -> Bool {
-        let heads = config.headsForLayer(layerIndex)
         if rest.hasPrefix("self_attn.compressed_indexer.") {
-            if config.attentionTier(forLayer: layerIndex) != .deepseekSparseAttention {
-                violations.append("compressed_indexer present on SWA layer \(layerIndex): \(header.name)")
-            } else if rest == "self_attn.compressed_indexer.query_projection.weight", let ci = config.compressedIndexer {
-                checkShape(header, expected: [ci.numHeads * ci.headDim, config.qLoraRank], violations: &violations)
-            }
-            return true
+            return verifyIndexerTensor(header, layerIndex: layerIndex, rest: rest, config: config, violations: &violations)
         }
+        let heads = config.headsForLayer(layerIndex)
         return verifyProjection(header, rest: rest, heads: heads, config: config, violations: &violations)
     }
 
@@ -488,6 +454,7 @@ extension HYV4FlashConverterPolicyCore {
                 return true
             }
             let dense: [String: [Int]] = [
+                "mlp.post_fc2_norm.weight": [config.hiddenSize],
                 "mlp.gate_proj.weight": [config.intermediateSize, config.hiddenSize],
                 "mlp.up_proj.weight": [config.intermediateSize, config.hiddenSize],
                 "mlp.down_proj.weight": [config.hiddenSize, config.intermediateSize],
@@ -499,6 +466,7 @@ extension HYV4FlashConverterPolicyCore {
         let e = config.nRoutedExperts, inter = config.moeIntermediateSize, latent = config.moeLatentSize
         let sharedInter = max(1, config.nSharedExperts) * inter
         let moe: [String: [Int]] = [
+            "mlp.combine_output_norm.weight": [config.hiddenSize],
             "mlp.experts.gate_up_proj": [e, 2 * inter, latent],
             "mlp.experts.down_proj": [e, latent, inter],
             "mlp.experts.gate_up_proj_packed": [e, 2 * inter, latent / 8],
