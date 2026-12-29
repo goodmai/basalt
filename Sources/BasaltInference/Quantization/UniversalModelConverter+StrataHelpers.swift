@@ -107,7 +107,12 @@ extension UniversalModelConverter {
         return out
     }
 
+    static func validateStrataOutputDirectory(source: URL, output: URL) throws(BasaltError) {
+        try validateEmptyOrNewOutputDirectory(output, sourceURL: source)
+    }
+
     static func prepareStrataDestination(from stagedDir: URL, to outputURL: URL) throws -> URL {
+        try validatePackagedOutputDestination(outputURL, container: .strata)
         if outputURL.pathExtension.lowercased() == "strata" {
             return outputURL
         }

@@ -230,6 +230,12 @@ private let matvecKernel = MLXFast.metalKernel(
     name: "gguf_matvec", inputNames: ["x", "w"], outputNames: ["out"], source: GGUFKernels.matvecSource, header: GGUFMetalSource.header)
 
 final class GGUFLinear: Linear {
+    struct Options: Sendable {
+        var permutedInput: Bool = false
+        var hadamardBlock: Int? = nil
+        var hasPreScale: Bool = false
+    }
+
     let type: GGMLType
     let inputs: Int
     let hadamardBlock: Int?
@@ -240,26 +246,28 @@ final class GGUFLinear: Linear {
         type: GGMLType,
         outputs: Int,
         inputs: Int,
-        permutedInput: Bool = false,
-        hadamardBlock: Int? = nil,
-        hasPreScale: Bool = false
+        bias: MLXArray? = nil,
+        options: Options = Options()
     ) {
-        (self.type, self.inputs, self.hadamardBlock) = (type, inputs, hadamardBlock)
-        self._inputOrder.wrappedValue = permutedInput ? MLXArray.zeros([inputs], dtype: .int32) : nil
-        self._preScale.wrappedValue = hasPreScale ? MLXArray.ones([inputs], dtype: .float32) : nil
-        super.init(weight: MLXArray.zeros([outputs, inputs / type.block.elements * type.block.bytes], dtype: .uint8))
+        (self.type, self.inputs, self.hadamardBlock) = (type, inputs, options.hadamardBlock)
+        self._inputOrder.wrappedValue = options.permutedInput ? MLXArray.zeros([inputs], dtype: .int32) : nil
+        self._preScale.wrappedValue = options.hasPreScale ? MLXArray.ones([inputs], dtype: .float32) : nil
+        super.init(
+            weight: MLXArray.zeros([outputs, inputs / type.block.elements * type.block.bytes], dtype: .uint8),
+            bias: bias.map { stopGradient($0, stream: $0.dtype == .float64 ? .cpu : .default) }
+        )
         freeze()
         train(false)
     }
 
     override func callAsFunction(_ x: MLXArray) -> MLXArray {
-        if Device.defaultDevice() == .gpu, [x, weight, preScale, inputOrder].contains(where: { $0?.dtype == .float64 }) {
+        if Device.defaultDevice() == .gpu, [x, weight, bias, preScale, inputOrder].contains(where: { $0?.dtype == .float64 }) {
             return Device.withDefaultDevice(.cpu) { self(x) }
         }
         let outputs = weight.ndim > 0 ? weight.dim(0) : 0
         let outShape = (x.ndim > 0 ? Array(x.shape.dropLast()) : []) + [outputs]
         guard x.ndim >= 1, inputs > 0, outputs > 0, x.size > 0 else {
-            return MLXArray.zeros(outShape, dtype: x.dtype)
+            return applyBias(MLXArray.zeros(outShape, dtype: x.dtype), dtype: x.dtype)
         }
         let origType = x.dtype
         let inexact = origType.isFloatingPoint || origType.isComplex
@@ -277,7 +285,33 @@ final class GGUFLinear: Linear {
             x = (x.asType(.float32) * preScale.asType(.float32)).asType(x.dtype)
         }
         let out = GGUFKernels.linear(x, weight, type: type, columns: inputs, training: training)
-        return inexact ? out : out.asType(origType)
+        return applyBias(out, dtype: origType)
+    }
+
+    private func applyBias(_ out: MLXArray, dtype: DType) -> MLXArray {
+        guard let bias, out.size > 0 else {
+            return out.dtype == dtype ? out : out.asType(dtype)
+        }
+        let shifted = out + bias.asType(out.dtype)
+        return shifted.dtype == dtype ? shifted : shifted.asType(dtype)
+    }
+}
+
+extension GGUFLinear {
+    convenience init(
+        type: GGMLType,
+        outputs: Int,
+        inputs: Int,
+        permutedInput: Bool,
+        hadamardBlock: Int? = nil,
+        hasPreScale: Bool = false
+    ) {
+        self.init(
+            type: type,
+            outputs: outputs,
+            inputs: inputs,
+            options: Options(permutedInput: permutedInput, hadamardBlock: hadamardBlock, hasPreScale: hasPreScale)
+        )
     }
 }
 

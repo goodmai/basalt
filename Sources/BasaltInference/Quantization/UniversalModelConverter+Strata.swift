@@ -8,9 +8,10 @@ extension UniversalModelConverter {
         outputURL: URL,
         runBody: (URL) async throws -> ModelConversionResult
     ) async throws -> ModelConversionResult {
+        let effectiveContainer = try preflightContainerAndOutput(request: request, outputURL: outputURL)
         let effectiveOut: URL
         var stageDir: URL?
-        if request.containerFormat == .bslt || request.containerFormat == .strata {
+        if effectiveContainer == .bslt || effectiveContainer == .strata {
             let stage = FileManager.default.temporaryDirectory.appending(path: "basalt-pkg-stage-\(UUID().uuidString)")
             stageDir = stage
             effectiveOut = stage
@@ -31,7 +32,8 @@ extension UniversalModelConverter {
         innerResult: ModelConversionResult,
         onProgress: @escaping @Sendable (ModelConversionProgress) -> Void
     ) throws -> ModelConversionResult {
-        switch request.containerFormat {
+        let effectiveContainer = try effectiveContainerFormat(for: request, outputURL: outputURL)
+        switch effectiveContainer {
         case .safetensors:
             return innerResult
         case .bslt:
@@ -52,6 +54,7 @@ extension UniversalModelConverter {
         outputURL: URL,
         onProgress: @escaping @Sendable (ModelConversionProgress) -> Void
     ) async throws -> (shards: Int, bytesAfter: Int64) {
+        try validateStrataOutputDirectory(source: workingSource, output: outputURL)
         onProgress(.init(phase: "quantizing", completed: 2, total: 4, message: String(format: "Encoding Strata S_K (%.2f bpw + FWHT-128)", bpw)))
         try FileManager.default.createDirectory(at: outputURL, withIntermediateDirectories: true)
         try UniversalSourceReader.copyNonWeightSidecars(from: workingSource, to: outputURL)

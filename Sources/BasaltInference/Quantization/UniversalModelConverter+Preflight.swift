@@ -1,4 +1,5 @@
 import BasaltCore
+import Darwin
 import Foundation
 
 package struct ConversionReadiness: Sendable, Equatable {
@@ -233,5 +234,141 @@ extension UniversalModelConverter {
             throw .invalidRequestStructure(details: "conversion peak memory exceeds the supported size")
         }
         return value
+    }
+}
+
+extension UniversalModelConverter {
+    package static func effectiveContainerFormat(
+        for request: ModelConversionRequest,
+        outputURL: URL
+    ) throws(BasaltError) -> ModelContainerFormat {
+        let ext = outputURL.pathExtension.lowercased()
+        let inferred: ModelContainerFormat? = switch ext {
+        case "bslt": .bslt
+        case "strata": .strata
+        default: nil
+        }
+        if let inferred, request.containerFormat != .safetensors, request.containerFormat != inferred {
+            throw .invalidRequestStructure(
+                details: "convert: container format '\(request.containerFormat.rawValue)' conflicts with output extension '.\(ext)'")
+        }
+        return inferred ?? request.containerFormat
+    }
+
+    package static func validateRecipeForTarget(_ request: ModelConversionRequest) throws(BasaltError) {
+        let recipeName = (request.recipe ?? QuantizationRecipe.rtn.rawValue).lowercased()
+        guard let recipe = QuantizationRecipe(rawValue: recipeName) else {
+            throw .invalidRequestStructure(details: "convert: unknown recipe '\(request.recipe ?? "")'")
+        }
+        guard recipe.supports(target: request.target) else {
+            throw .invalidRequestStructure(
+                details: "convert: recipe '\(recipe.rawValue)' is not supported for target '\(request.target.specString)'")
+        }
+    }
+
+    package static func preflightContainerAndOutput(
+        request: ModelConversionRequest,
+        outputURL: URL
+    ) throws(BasaltError) -> ModelContainerFormat {
+        try validateRecipeForTarget(request)
+        let container = try effectiveContainerFormat(for: request, outputURL: outputURL)
+        guard request.target.supports(container: container) else {
+            throw .invalidRequestStructure(
+                details: "convert: target '\(request.target.specString)' does not support container format '\(container.rawValue)'; use safetensors output")
+        }
+        if container == .bslt || container == .strata {
+            try validatePackagedOutputDestination(outputURL, container: container)
+        } else if case .strataSK = request.target {
+            try validateEmptyOrNewOutputDirectory(outputURL)
+        }
+        return container
+    }
+
+    static func validatePackagedOutputDestination(
+        _ outputURL: URL,
+        container: ModelContainerFormat
+    ) throws(BasaltError) {
+        let isDirectFile = outputURL.pathExtension.lowercased() == container.rawValue
+        var outStat = stat()
+        let exists = Darwin.lstat(outputURL.path, &outStat) == 0
+        if isDirectFile {
+            guard !exists else {
+                throw .invalidRequestStructure(
+                    details: "convert: output path \(outputURL.path) already exists; choose a new path")
+            }
+            return
+        }
+        try validateEmptyOrNewOutputDirectory(outputURL)
+    }
+
+    package static func validateEmptyOrNewOutputDirectory(
+        _ outputURL: URL,
+        sourceURL: URL? = nil
+    ) throws(BasaltError) {
+        var outStat = stat()
+        let outExists = Darwin.lstat(outputURL.path, &outStat) == 0
+        if let sourceURL {
+            try validateOutputDoesNotOverlapSource(
+                outputURL: outputURL, sourceURL: sourceURL, outStat: outExists ? outStat : nil)
+        }
+        guard outExists else { return }
+        guard (outStat.st_mode & S_IFMT) == S_IFDIR else {
+            throw .invalidRequestStructure(
+                details: "convert: output path \(outputURL.path) already exists and is not a directory")
+        }
+        let entries: [String]
+        do {
+            entries = try FileManager.default.contentsOfDirectory(atPath: outputURL.path)
+        } catch {
+            throw .invalidRequestStructure(
+                details: "convert: cannot inspect output directory \(outputURL.path): \(error.localizedDescription)")
+        }
+        guard entries.isEmpty else {
+            throw .invalidRequestStructure(
+                details: "convert: output directory \(outputURL.path) is not empty; --out must name a new or empty directory")
+        }
+    }
+
+    private static func validateOutputDoesNotOverlapSource(
+        outputURL: URL,
+        sourceURL: URL,
+        outStat: stat?
+    ) throws(BasaltError) {
+        let srcPath = canonicalPathForGuard(sourceURL)
+        let outPath = canonicalPathForGuard(outputURL)
+        let overlaps = outPath == srcPath
+            || outPath.hasPrefix(srcPath == "/" ? "/" : srcPath + "/")
+            || srcPath.hasPrefix(outPath == "/" ? "/" : outPath + "/")
+        if overlaps {
+            throw .invalidRequestStructure(
+                details: "convert: output directory \(outputURL.path) overlaps source \(sourceURL.path)")
+        }
+        if let outStat {
+            var srcStat = stat()
+            if Darwin.lstat(sourceURL.path, &srcStat) == 0,
+               outStat.st_dev == srcStat.st_dev, outStat.st_ino == srcStat.st_ino {
+                throw .invalidRequestStructure(
+                    details: "convert: output directory \(outputURL.path) aliases source \(sourceURL.path)")
+            }
+        }
+    }
+
+    private static func canonicalPathForGuard(_ url: URL) -> String {
+        var current = url.standardizedFileURL
+        var suffix: [String] = []
+        var st = stat()
+        while Darwin.lstat(current.path, &st) != 0 {
+            let leaf = current.lastPathComponent
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path { break }
+            suffix.append(leaf)
+            current = parent
+        }
+        var resolved = current.resolvingSymlinksInPath().standardizedFileURL
+        for component in suffix.reversed() {
+            resolved = resolved.appending(component: component)
+        }
+        let path = resolved.path
+        return path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path
     }
 }

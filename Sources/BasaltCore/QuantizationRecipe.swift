@@ -53,28 +53,59 @@ public enum QuantizationRecipe: String, Sendable, CaseIterable, Codable, Equatab
     }
 
     public func supports(target: QuantizationTarget) -> Bool {
-        if target == .d4s4 || target == .hiFloat4 { return self == .rtn }
-        if target == .nvfp4 { return self == .rtn || isQuantAligned || isPTQRecipe }
-        if case .tfq = target { return self == .rtn || self == .sinq }
         switch target {
-        case .fp8, .mxfp8, .mxfp6, .ggufKQuant: return self == .rtn
-        default: break
-        }
-        guard isQuantAligned || isPTQRecipe else { return true }
-        switch target {
-        case .affine, .mixed, .mxfp4, .nvfp4, .nf4:
-            return true
-        case .denseBF16, .denseFP16, .gaugeRoPE, .tucker3dGaugeRoPE,
-             .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqVectorCodebookV2, .macaqMXFP4, .macaqMoEBudget,
-             .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .d4s4,
-             .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4,
-             .strataSK, .hiFloat4, .tfq, .fp8, .mxfp8, .mxfp6, .ggufKQuant:
-            return false
+        case .denseBF16, .denseFP16, .d4s4, .hiFloat4, .fp8, .mxfp8, .mxfp6, .ggufKQuant:
+            self == .rtn
+        case .nvfp4:
+            self == .rtn || isQuantAligned || isPTQRecipe
+        case .tfq:
+            self == .rtn || self == .sinq
+        case .affine, .mixed, .mxfp4, .nf4:
+            true
+        case .gaugeRoPE, .tucker3dGaugeRoPE,
+             .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqVectorCodebookV2,
+             .macaqMXFP4, .macaqMoEBudget, .flatQuant, .lirQuant, .qtip, .qtipBudget,
+             .gsqRCO, .ggufQ2_0, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4,
+             .strataSK:
+            !isQuantAligned && !isPTQRecipe
         }
     }
 }
 
 extension QuantizationTarget {
+    public var supportsBSLTContainer: Bool {
+        switch self {
+        case .denseBF16, .denseFP16, .affine, .mixed, .mxfp4, .nvfp4, .nf4,
+             .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqVectorCodebookV2,
+             .macaqMXFP4, .macaqMoEBudget, .flatQuant, .lirQuant:
+            true
+        case .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .ggufKQuant, .d4s4, .gaugeRoPE, .tucker3dGaugeRoPE,
+             .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4,
+             .strataSK, .hiFloat4, .tfq, .fp8, .mxfp8, .mxfp6:
+            false
+        }
+    }
+
+    public func supports(container: ModelContainerFormat) -> Bool {
+        switch container {
+        case .safetensors:
+            true
+        case .bslt:
+            supportsBSLTContainer
+        case .strata:
+            switch self {
+            case .hiFloat4, .tfq, .fp8, .mxfp8, .mxfp6, .ggufKQuant:
+                false
+            case .denseBF16, .denseFP16, .affine, .mixed, .mxfp4, .nvfp4, .nf4,
+                 .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqVectorCodebookV2,
+                 .macaqMXFP4, .macaqMoEBudget, .flatQuant, .lirQuant,
+                 .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .d4s4, .gaugeRoPE, .tucker3dGaugeRoPE,
+                 .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK:
+                true
+            }
+        }
+    }
+
     public var supportsZeroDequant: Bool {
         switch self {
         case .affine, .mixed: true

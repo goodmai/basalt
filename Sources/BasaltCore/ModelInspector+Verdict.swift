@@ -86,8 +86,10 @@ extension ModelInspector {
         var qtipBPW: Double?
         var tfq6RateX2: Int?
         var layerGroupSizes: [String: Int] = [:]
+        let vectorIndex: VectorIndex?
 
         init(json: [String: Any]?) {
+            vectorIndex = VectorIndex(json)
             guard let json else { return }
             if let quantization = json["quantization"] as? [String: Any] {
                 applyQuantizationSection(quantization, isLegacy: false)
@@ -128,14 +130,18 @@ extension ModelInspector {
             mode = modeName
             let hasBaseQuant = json["quantization"] != nil || json["quantization_config"] != nil
             if hasBaseQuant { bits = nil }
+            var declared = Set<Int>()
             for (layer, raw) in modules {
                 guard let entry = raw as? [String: Any] else { continue }
                 if let g = entry["group_size"] as? Int {
                     layerGroupSizes[layer] = g
-                    if groupSize == nil { groupSize = g }
+                    declared.insert(g)
                 }
-                if !hasBaseQuant, bits == nil, let b = entry["bits"] as? Int { bits = b }
+                if !hasBaseQuant, bits == nil {
+                    bits = vectorIndex?.modules[layer]?.layout.indexBitWidth ?? entry["bits"] as? Int
+                }
             }
+            if !hasBaseQuant, groupSize == nil, declared.count == 1 { groupSize = declared.first }
         }
 
         var defaultGroupSize: Int {
@@ -159,6 +165,12 @@ extension ModelInspector {
         let bits: Int
         let description: String
         var mismatch: String? = nil
+        var measuredGroups: [Int] = []
+
+        func singleGroupSize(fallback: Int?) -> Int? {
+            guard !measuredGroups.isEmpty else { return fallback }
+            return measuredGroups.count == 1 ? measuredGroups.first : nil
+        }
 
         static let invalid = BitWidth(bits: 0, description: "Invalid quantization metadata",
                                       mismatch: "Cannot determine a valid bit width from the supplied metadata")
@@ -198,11 +210,14 @@ extension ModelInspector {
                 description: String(format: "%.1f-bit TFQ6 pure-ALU trellis", bpw)
             )
         }
-        guard let measured = quantizedBits(
-            tensors: tensors, nf4: config.mode?.lowercased() == "nf4", groupSize: config.groupSize(forLayer:)
-        ) else { return .invalid }
+        guard let vectorIndex = config.vectorIndex,
+            let (measured, groups) = quantizedBits(tensors: tensors, config: config, index: vectorIndex)
+        else { return .invalid }
         guard let common = mostCommon(Array(measured.values)) else {
             return unmeasuredBitWidth(dtypes: dtypes, config: config, modelId: modelId)
+        }
+        if let rate = vectorIndex.uniformRate(total: measured.count) {
+            return BitWidth(bits: common, description: "\(rate)-bit MACaQ vector indices (measured from packed rows)", measuredGroups: groups)
         }
         let measuredBits = Set(measured.values).sorted()
         let measuredList = measuredBits.map(String.init).joined(separator: "/")
@@ -212,7 +227,7 @@ extension ModelInspector {
         let mismatch = config.bits.flatMap { claimed in
             measuredBits.contains(claimed) ? nil : "config.json claims \(claimed)-bit but the weights are \(measuredList)-bit"
         }
-        return BitWidth(bits: common, description: description, mismatch: mismatch)
+        return BitWidth(bits: common, description: description, mismatch: mismatch, measuredGroups: groups)
     }
 
     static func unmeasuredBitWidth(dtypes: Set<String>, config: QuantizationConfig, modelId: String) -> BitWidth {
@@ -242,25 +257,32 @@ extension ModelInspector {
         return BitWidth(bits: 16, description: "16-bit (default)")
     }
 
-    static func quantizedBits(tensors: [String: Tensor], nf4: Bool = false, groupSize: (String) -> Int) -> [String: Int]? {
-        var bits: [String: Int] = [:]
+    static func quantizedBits(
+        tensors: [String: Tensor],
+        config: QuantizationConfig,
+        index: VectorIndex
+    ) -> (widths: [String: Int], groups: [Int])? {
+        guard var bits = index.measure(tensors) else { return nil }
+        var groupSizes = Set(index.modules.values.map(\.groupSize))
+        let nf4 = config.mode?.lowercased() == "nf4"
         for (name, weight) in tensors where name.hasSuffix(".weight") && weight.dtype == "U32" {
             let layer = String(name.dropLast(".weight".count))
-            guard let scales = tensors[layer + ".scales"],
+            guard bits[layer] == nil, let scales = tensors[layer + ".scales"],
                   let packed = weight.shape.last, let groups = scales.shape.last else { continue }
             if nf4, tensors[layer + ".biases"] == nil {
                 bits[layer] = 4
                 continue
             }
-            let size = groupSize(layer)
+            let size = config.groupSize(forLayer: layer)
             let (denominator, tooManyGroups) = groups.multipliedReportingOverflow(by: size)
             let (numerator, tooManyBits) = packed.multipliedReportingOverflow(by: 32)
             guard groups > 0, size > 0, packed > 0, !tooManyGroups, !tooManyBits else { return nil }
             if numerator % denominator == 0 {
                 bits[layer] = numerator / denominator
+                if !config.layerGroupSizes.isEmpty { groupSizes.insert(size) }
             }
         }
-        return bits
+        return (bits, groupSizes.sorted())
     }
 
     static func mostCommon(_ values: [Int]) -> Int? {
@@ -311,10 +333,11 @@ extension ModelInspector.Report {
             detectedBitWidth: bitWidth.bits,
             bitWidthDescription: bitWidth.description,
             quantizationMode: nanoExperts ? "mxfp4" : quantization.mode,
-            groupSize: nanoExperts ? 32 : quantization.groupSize,
+            groupSize: nanoExperts ? 32 : bitWidth.singleGroupSize(fallback: quantization.groupSize),
             tensorDtype: primaryDtype.isEmpty ? (quantization.dtype ?? "unknown") : primaryDtype,
             shardFiles: scan.shards,
-            errors: errors
+            errors: errors,
+            groupSizes: bitWidth.measuredGroups.count > 1 ? bitWidth.measuredGroups : nil
         )
     }
 }

@@ -112,7 +112,7 @@ extension MACaQNativeLoader {
         try validateBaseSpec(spec, path: path)
         if let cbSize = spec.codebookSize {
             let layout = spec.resolvedVQLayout
-            guard spec.mode == QuantizationMode.affine.rawValue, isValidVQBits(spec.bits, for: layout) else {
+            guard spec.mode == QuantizationMode.affine.rawValue, layout.acceptsIndexBitWidth(spec.bits) else {
                 throw .modelConfigurationInvalid(
                     path: path,
                     reason: "invalid MACaQ vector codebook spec (layout=\(layout.rawValue), codebook_size=\(cbSize), bits=\(spec.bits), mode=\(spec.mode))")
@@ -131,14 +131,6 @@ extension MACaQNativeLoader {
                     path: path,
                     reason: "MACaQ VQ metadata requires codebook_size")
             }
-        }
-    }
-
-    private static func isValidVQBits(_ bits: Int, for layout: MACaQVQLayout) -> Bool {
-        switch layout {
-        case .singleU16, .residual2x8, .dim2U8: bits == 4
-        case .singleU8: bits == 2 || bits == 4
-        case .sign4U8, .sign4U9: bits == 3 || bits == 4
         }
     }
 }

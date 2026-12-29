@@ -201,6 +201,7 @@ extension VectorCodebookMetal {
         layout: MACaQVQLayout,
         codebook: MLXArray
     ) {
+        spec.bits = layout.indexBitWidth
         spec.vqLayout = layout
         spec.vectorDim = layout.vectorDim
         spec.numCodebooks = layout.numCodebooks

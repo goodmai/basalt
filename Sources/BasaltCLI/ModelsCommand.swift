@@ -491,6 +491,8 @@ struct InspectSubcommand: AsyncParsableCommand {
             }
             if let group = report.groupSize {
                 print("  Group Size:      \(group)")
+            } else if let groups = report.groupSizes {
+                print("  Group Sizes:     \(groups.map(String.init).joined(separator: ", "))")
             }
             print("  Tensor Dtypes:   \(report.tensorDtype)")
             print()

@@ -13,13 +13,9 @@ package struct DetectedSourceCheckpoint: Sendable, Equatable {
 
 package enum UniversalSourceReader {
     private static func detectContainerFileIfPresent(at directory: URL) throws(BasaltError) -> DetectedSourceCheckpoint? {
-        if directory.pathExtension.lowercased() == "gguf" {
-            if let comfy = try? detectComfyUIDiTGGUF(at: directory) { return comfy }
-            let size = (try? FileManager.default.attributesOfItem(atPath: directory.resolvingSymlinksInPath().path)[.size] as? Int64) ?? 0
-            return DetectedSourceCheckpoint(format: "gguf", effectiveBPW: 4.5, totalBytes: size, requiresCanonicalDecode: true)
-        }
         if let strata = try detectStrataIfPresent(at: directory) { return strata }
-        return try detectBSLTIfPresent(at: directory)
+        if let bslt = try detectBSLTIfPresent(at: directory) { return bslt }
+        return try detectGGUFIfPresent(at: directory)
     }
 
     package static func detect(at directory: URL) throws(BasaltError) -> DetectedSourceCheckpoint {
@@ -176,7 +172,7 @@ package enum UniversalSourceReader {
 
     static func directoryWeightBytes(_ directory: URL) -> Int64 {
         let ext = directory.pathExtension.lowercased()
-        if ext == "bslt" || ext == "strata" {
+        if ext == "bslt" || ext == "strata" || ext == "gguf" {
             return fileSizeBytes(directory)
         }
         let primary = sumWeightFiles(in: [directory, directory.appending(component: "transformer"), directory.appending(component: "diffusion_models")])
@@ -215,9 +211,7 @@ extension UniversalSourceReader {
     ) async throws -> WeightConverter.Summary {
         let detected = try detect(at: source)
         if detected.format == "gguf" {
-            throw BasaltError.invalidRequestStructure(
-                details: "Direct GGUF conversion requires config.json and tokenizer sidecars; import first with `basalt models convert <model.gguf> --template <hf-repo-or-dir> --out <dir>`."
-            )
+            return try exportGGUFDense(from: source, to: output, dtype: dtype, onStep: onStep)
         }
         if let summary = try await exportSpecialCanonicalFormat(detected: detected, source: source, output: output, dtype: dtype, onStep: onStep) {
             return summary

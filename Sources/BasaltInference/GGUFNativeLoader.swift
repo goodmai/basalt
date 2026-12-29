@@ -73,15 +73,17 @@ package enum GGUFNativeLoader {
             }
             switch modules[path] {
             case let linear as Linear:
-                guard linear.bias == nil else {
-                    throw .inferenceError("GGUF native: \(path) has bias, which GGUFLinear does not support")
-                }
                 let (outputs, inputs) = linear.shape
                 updates.append((path, GGUFLinear(
-                    type: type, outputs: outputs, inputs: inputs,
-                    permutedInput: entry.inputOrder ?? false,
-                    hadamardBlock: entry.hadamardBlock,
-                    hasPreScale: entry.preScale ?? false)))
+                    type: type,
+                    outputs: outputs,
+                    inputs: inputs,
+                    bias: linear.bias,
+                    options: .init(
+                        permutedInput: entry.inputOrder ?? false,
+                        hadamardBlock: entry.hadamardBlock,
+                        hasPreScale: entry.preScale ?? false
+                    ))))
             case let embedding as Embedding:
                 updates.append((path, GGUFEmbedding(type: type, count: embedding.weight.dim(0), dimensions: embedding.weight.dim(1), dtype: entry.activationType)))
             case let switchLinear as SwitchLinear:
