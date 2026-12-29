@@ -231,14 +231,19 @@ extension W48LAMQAll11LoaderTests {
 }
 
 extension W48LAMQAll11LoaderTests {
+    private func takeWeight(_ key: String, from weights: inout [String: MLXArray]) throws -> MLXArray {
+        let value = weights.removeValue(forKey: key)
+        return try #require(value, "Missing weight \(key)")
+    }
+
     private func buildReference(
         raw: [String: MLXArray], manifest: LAMQPackedManifest, includeBiases: Bool
     ) throws -> any LanguageModel {
         var dense = raw
         var packedKeys: Set<String> = []
         for (prefix, entry) in manifest.layers {
-            let codes = try #require(dense.removeValue(forKey: prefix + ".lamq_codes"))
-            let scales = try #require(dense.removeValue(forKey: prefix + ".lamq_scales"))
+            let codes = try takeWeight(prefix + ".lamq_codes", from: &dense)
+            let scales = try takeWeight(prefix + ".lamq_scales", from: &dense)
             let isPacked = (entry.method == "nested4" || entry.method == "rtr") && entry.bits == 4
             let targetDType: DType = isPacked ? .float32 : .bfloat16
             dense[prefix + ".weight"] = try LAMQCodebooks.decodeLinear(
@@ -250,8 +255,8 @@ extension W48LAMQAll11LoaderTests {
             var slices: [MLXArray] = []
             for (idx, bits) in entry.bucketBits.enumerated() {
                 let base = prefix + ".lamq_bucket_\(idx)"
-                let codes = try #require(dense.removeValue(forKey: base + "_codes"))
-                let scales = try #require(dense.removeValue(forKey: base + "_scales"))
+                let codes = try takeWeight(base + "_codes", from: &dense)
+                let scales = try takeWeight(base + "_scales", from: &dense)
                 slices.append(LAMQCodebooks.decodeLloydMax(
                     codes: codes, scales: scales, shape: [codes.dim(0), entry.shape[1]],
                     bits: bits, groupSize: entry.groupSize, dtype: .bfloat16))

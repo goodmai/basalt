@@ -200,3 +200,87 @@ struct W48StrataSKStagingAndGuardTests {
         try StrataSKWeightValidator.validateShard(validShard)
     }
 }
+
+extension W48StrataSKStagingAndGuardTests {
+    private static let projection = "model.layers.0.self_attn.q_proj.weight"
+
+    private func writeFixture(_ root: URL) throws -> URL {
+        let source = root.appending(component: "source")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        let config = #"{"model_type":"qwen3","hidden_size":256,"vocab_size":4,"torch_dtype":"bfloat16"}"#
+        try Data(config.utf8).write(to: source.appending(component: "config.json"))
+        let values = (0 ..< 1024).map { Float(sin(Double($0) * 0.05) * 0.25) }
+        let array = MLXArray(values, [4, 256]).asType(.bfloat16)
+        let tensors = [
+            Self.projection: array, "lm_head.weight": array,
+            "vision.position_ids": MLXArray([Int64(1), 256, 511], [1, 3]),
+        ]
+        try save(arrays: tensors, url: source.appending(component: "model.safetensors"))
+        return source
+    }
+
+    @Test("Explicit and inferred Strata pack once and preserve the head and position IDs", arguments: [false, true])
+    func packedOnce(inferred: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = try writeFixture(root)
+        let dest = root.appending(component: inferred ? "model.strata" : "output")
+        var request = ModelConversionRequest(
+            source: source.path, outputId: "local/test-sk", target: .strataSK(bpw: 3.0), recipe: "rtn")
+        if !inferred { request.containerFormat = .strata }
+        _ = try await UniversalModelConverter.convertToDirectory(request: request, sourceURL: source, outputURL: dest) { _ in }
+        let original = try loadArrays(url: source.appending(component: "model.safetensors"))
+        let weights = try #require(original[Self.projection])
+        let rotated = StrataSKMetalKernels.fwht128(weights.asType(.float32), useMetal: false)
+        let expected = SKSuperblockCodec.encodeMatrix(rotated.asArray(Float.self), rows: 4, cols: 256, code: .s3K)
+        let file = inferred ? dest : dest.appending(component: "model.strata")
+        let stored = try StrataSKContainerFile.read(from: file)
+        let tensor = try #require(stored.manifest.trunkTensors.first { $0.name == Self.projection })
+        #expect(tensor.rotated == true)
+        #expect(tensor.format == "S3_K")
+        let start = tensor.offset
+        #expect(stored.trunkData[start ..< start + tensor.bytes] == Data(expected))
+        let head = try stored.decodeTrunkArray(named: "lm_head.weight", useMetal: false)
+        #expect(head.dtype == .bfloat16)
+        #expect(head.asArray(Float.self) == weights.asArray(Float.self))
+        let ids = try stored.decodeTrunkArray(named: "vision.position_ids", useMetal: false)
+        #expect(ids.asArray(Int32.self) == [1, 256, 511])
+    }
+
+    @Test("Strata staging strips stale metadata and rejects packed input and out-of-range counters")
+    func stagingEnforcesGuards() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = try writeFixture(root)
+        let request = ModelConversionRequest(
+            source: source.path, outputId: "local/test-sk", target: .strataSK(bpw: 3.0), recipe: "rtn")
+        let config = #"{"macaq_quantization":{"bits":3},"text_config":{"fp8_quantization":true}}"#
+        try Data(config.utf8).write(to: source.appending(component: "config.json"))
+        let dense = root.appending(component: "dense")
+        _ = try await UniversalModelConverter.encodeStrataSKTarget(
+            request: request, bpw: 3, workingSource: source, outputURL: dense) { _ in }
+        let data = try Data(contentsOf: dense.appending(component: "config.json"))
+        let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let nested = try #require(json["text_config"] as? [String: Any])
+        #expect(json["macaq_quantization"] == nil)
+        #expect(nested["fp8_quantization"] == nil)
+        let name = try #require(UniversalSourceReader.shardNames(in: dense).first)
+        let arrays = try loadArrays(url: dense.appending(component: name))
+        let head = try #require(arrays["lm_head.weight"])
+        let projection = try #require(arrays[Self.projection])
+        let src = try loadArrays(url: source.appending(component: "model.safetensors"))
+        let original = try #require(src[Self.projection])
+        #expect(head.asArray(Float.self) == original.asArray(Float.self))
+        #expect(projection.asArray(Float.self) != original.asArray(Float.self))
+        let packed = [Self.projection: MLXArray.zeros([4, 32], dtype: .uint32)]
+        try save(arrays: packed, url: source.appending(component: "model.safetensors"))
+        await #expect(throws: BasaltError.self) {
+            _ = try await UniversalModelConverter.encodeStrataSKTarget(
+                request: request, bpw: 3, workingSource: source, outputURL: root.appending(component: "invalid")) { _ in }
+        }
+        #expect(throws: BasaltError.self) {
+            _ = try UniversalModelConverter.packTrunkTensor(
+                MLXArray([Int64.max]), key: "vision.position_ids", target: request.target, code: .s3K)
+        }
+    }
+}

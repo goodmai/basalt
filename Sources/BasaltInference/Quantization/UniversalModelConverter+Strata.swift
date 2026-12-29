@@ -64,9 +64,13 @@ extension UniversalModelConverter {
         var totalBytes: Int64 = 0
         for shard in UniversalSourceReader.shardNames(in: workingSource) {
             let arrays = try loadArrays(url: workingSource.appending(component: shard))
+            try Task.checkCancellation()
+            try StrataSKWeightValidator.validateShard(arrays)
             for key in arrays.keys.sorted() {
                 guard let arr = arrays[key] else { continue }
-                let encoded = encodeOrPassThroughStrataTensor(arr, code: code)
+                let encoded = request.containerFormat == .strata
+                    ? arr
+                    : encodeOrPassThroughStrataTensor(arr, key: key, code: code)
                 eval(encoded)
                 totalBytes += Int64(encoded.nbytes)
                 try writer.add([key: encoded])
@@ -88,7 +92,9 @@ extension UniversalModelConverter {
         var arrays: [String: MLXArray] = [:]
         for shard in UniversalSourceReader.shardNames(in: stagedDir) {
             for (k, v) in try loadArrays(url: stagedDir.appending(component: shard)) {
-                arrays[k] = v
+                guard arrays.updateValue(v, forKey: k) == nil else {
+                    throw BasaltError.weightsCorrupted(path: k, reason: "duplicate tensor across Strata shards")
+                }
             }
         }
         let bpw = request.target.effectiveBitsPerWeight
@@ -97,7 +103,8 @@ extension UniversalModelConverter {
         var descriptors: [StrataSKTrunkTensorDescriptor] = []
         for name in arrays.keys.sorted() {
             guard let arr = arrays[name] else { continue }
-            let (payload, formatName, rotated) = packTrunkTensor(arr, target: request.target, code: code)
+            try Task.checkCancellation()
+            let (payload, formatName, rotated) = try packTrunkTensor(arr, key: name, target: request.target, code: code)
             let desc = StrataSKTrunkTensorDescriptor(
                 name: name, format: formatName, shape: arr.shape,
                 offset: trunkData.count, bytes: payload.count, rotated: rotated)

@@ -145,6 +145,7 @@ extension UniversalModelConverter {
         }
         let teacherURL = try request.pvTeacher.map { try resolveDirectory($0, cacheRoot: cacheRoot) } ?? sourceURL
         var resolvedRequest = request
+        resolvedRequest.containerFormat = try effectiveContainerFormat(for: request, outputURL: outputURL)
         if let rawAdapter = request.adapter?.trimmingCharacters(in: .whitespacesAndNewlines), !rawAdapter.isEmpty {
             resolvedRequest.adapter = try await resolveAdapterDirectory(rawAdapter, cacheRoot: cacheRoot).path
         } else {

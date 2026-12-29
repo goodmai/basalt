@@ -5,30 +5,19 @@ import MLX
 extension UniversalModelConverter {
     static func writeStrataConfigMetadata(from workingSource: URL, to outputURL: URL, bpw: Double) throws {
         let cfgURL = workingSource.appending(component: "config.json")
-        var json: [String: Any] = [:]
-        if FileManager.default.fileExists(atPath: cfgURL.path),
-           let data = try? Data(contentsOf: cfgURL),
-           let parsed = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-            json = parsed
-        }
-        let code = StrataSKContainerFile.selectSKCode(forBPW: bpw)
-        json["quantization_config"] = [
-            "quant_method": "strata-sk",
-            "bpw": bpw,
-            "sk_code": StrataSKContainerFile.formatName(for: code),
-            "fwht_block": 128,
-        ]
-        try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys])
+        let source = FileManager.default.fileExists(atPath: cfgURL.path) ? try Data(contentsOf: cfgURL) : Data("{}".utf8)
+        try StrataSKConfigSanitizer.sanitizeConfigData(source, bpw: bpw)
             .write(to: outputURL.appending(component: "config.json"))
     }
 
-    static func encodeOrPassThroughStrataTensor(_ arr: MLXArray, code: SKCode) -> MLXArray {
-        guard arr.ndim == 2, arr.dim(1).isMultiple(of: 256), arr.dtype.isFloatingPoint else {
-            return arr
-        }
+    private static func strataBytes(_ arr: MLXArray, code: SKCode) -> [UInt8] {
         let rotated = StrataSKMetalKernels.fwht128(arr.asType(.float32), useMetal: false)
-        eval(rotated)
-        let bytes = SKSuperblockCodec.encodeMatrix(rotated.asArray(Float.self), rows: arr.dim(0), cols: arr.dim(1), code: code)
+        return SKSuperblockCodec.encodeMatrix(rotated.asArray(Float.self), rows: arr.dim(0), cols: arr.dim(1), code: code)
+    }
+
+    static func encodeOrPassThroughStrataTensor(_ arr: MLXArray, key: String, code: SKCode) -> MLXArray {
+        guard StrataSKTensorFilter.shouldQuantize(key: key, tensor: arr) else { return arr }
+        let bytes = strataBytes(arr, code: code)
         let dequant = SKSuperblockCodec.dequantizeMatrix(bytes, rows: arr.dim(0), cols: arr.dim(1), code: code)
         let unrotated = StrataSKMetalKernels.unrotateDense(MLXArray(dequant, arr.shape), useMetal: false)
         return unrotated.asType(arr.dtype == .float16 ? .float16 : .bfloat16)
@@ -36,19 +25,28 @@ extension UniversalModelConverter {
 
     static func packTrunkTensor(
         _ arr: MLXArray,
+        key: String,
         target: QuantizationTarget,
         code: SKCode
-    ) -> (Data, String, Bool) {
-        let shouldQuantizeSK: Bool = switch target {
-        case .strataSK: true
-        default: false
-        }
-        if shouldQuantizeSK, arr.ndim == 2, arr.dim(1).isMultiple(of: 256), arr.dtype.isFloatingPoint {
-            let rotated = StrataSKMetalKernels.fwht128(arr.asType(.float32), useMetal: false)
-            eval(rotated)
-            let bytes = SKSuperblockCodec.encodeMatrix(
-                rotated.asArray(Float.self), rows: arr.dim(0), cols: arr.dim(1), code: code)
-            return (Data(bytes), StrataSKContainerFile.formatName(for: code), true)
+    ) throws -> (Data, String, Bool) {
+        if case .strataSK = target {
+            try StrataSKWeightValidator.validateTensor(key: key, tensor: arr)
+            if StrataSKTensorFilter.shouldQuantize(key: key, tensor: arr) {
+                return (Data(strataBytes(arr, code: code)), StrataSKContainerFile.formatName(for: code), true)
+            }
+            switch arr.dtype {
+            case .bfloat16: return (arr.asData(access: .copy).data, "BF16", false)
+            case .float32: return (arr.asData(access: .copy).data, "F32", false)
+            case .int64:
+                let values = try arr.asArray(Int64.self).map { value in
+                    guard let narrowed = Int32(exactly: value) else {
+                        throw BasaltError.weightsCorrupted(path: key, reason: "Strata integer buffer exceeds I32 range")
+                    }
+                    return UInt32(bitPattern: narrowed)
+                }
+                return (serializeUInt32(values), "I32", false)
+            default: break
+            }
         }
         if !arr.dtype.isFloatingPoint {
             eval(arr)
@@ -69,16 +67,7 @@ extension UniversalModelConverter {
             }
             return (Data(arr.asType(.uint8).asArray(UInt8.self)), "U8", false)
         }
-        let f16 = arr.asType(.float16)
-        eval(f16)
-        let floats = f16.asType(.float32).asArray(Float.self)
-        var out = Data(capacity: floats.count * 2)
-        for v in floats {
-            let bits = Float16(v).bitPattern
-            out.append(UInt8(bits & 0xFF))
-            out.append(UInt8(bits >> 8))
-        }
-        return (out, "F16", false)
+        return (arr.asType(.float16).asData(access: .copy).data, "F16", false)
     }
 
     static func serializeUInt32(_ values: [UInt32]) -> Data {

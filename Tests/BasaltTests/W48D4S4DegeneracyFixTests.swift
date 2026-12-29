@@ -115,7 +115,8 @@ struct W48D4S4DegeneracyFixTests {
                     eval(outBiased, outUnbiased, ref)
                     let tol: Float = dtype == .float32 ? 2e-4 : (dtype == .float16 ? 4e-3 : 1.2e-2)
                     let scale = max(Float(1.0), abs(ref).max().item(Float.self))
-                    #expect(try BlockFP8TestFixtures.maxAbsDiff(outBiased, ref) <= tol * scale)
+                    let error = try BlockFP8TestFixtures.maxAbsDiff(outBiased, ref)
+                    #expect(error <= tol * scale)
                     let delta = (outBiased.asType(.float32) - outUnbiased.asType(.float32)) - bias.asType(.float32)
                     #expect(abs(delta).max().item(Float.self) <= tol * scale)
                 }

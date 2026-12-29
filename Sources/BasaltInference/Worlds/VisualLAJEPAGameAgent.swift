@@ -255,7 +255,9 @@ extension LAJEPAWorldPredictor {
         guard actionSequence.ndim == 3, actionSequence.dim(0) == batch, actionSequence.dim(1) > 0, actionSequence.dim(2) == actionDim else {
             throw .invalidRequestStructure(details: "lajepa: actionSequence must have shape [\(batch), H, \(actionDim)] with H >= 1")
         }
-        let goal = try textGoal.map { try LAJEPATensorValidation.normalizeTextGoal($0, textDim: textDim, batch: batch) }
+        let goal = try textGoal.map { goal throws(BasaltError) in
+            try LAJEPATensorValidation.normalizeTextGoal(goal, textDim: textDim, batch: batch)
+        }
         var current = initialLatent.asType(.float32)
         let seqFP32 = actionSequence.asType(.float32)
         for step in 0 ..< seqFP32.dim(1) {
@@ -363,7 +365,9 @@ extension LAJEPAMPCPlanner {
     ) throws(BasaltError) -> (initial: MLXArray, goal: MLXArray, textGoal: MLXArray?) {
         let initial = try LAJEPATensorValidation.normalizeSingleRow(initialLatent, expectedCols: predictor.latentDim, label: "initialLatent")
         let goal = try LAJEPATensorValidation.normalizeSingleRow(goalLatent, expectedCols: predictor.latentDim, label: "goalLatent")
-        let goalText = try textGoal.map { try LAJEPATensorValidation.normalizeSingleRow($0, expectedCols: predictor.textDim, label: "textGoal") }
+        let goalText = try textGoal.map { goal throws(BasaltError) in
+            try LAJEPATensorValidation.normalizeSingleRow(goal, expectedCols: predictor.textDim, label: "textGoal")
+        }
         try LAJEPATensorValidation.assertFinite(initial)
         try LAJEPATensorValidation.assertFinite(goal)
         if let goalText { try LAJEPATensorValidation.assertFinite(goalText) }

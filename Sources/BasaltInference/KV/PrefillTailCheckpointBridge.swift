@@ -122,13 +122,13 @@ public struct PrefillTailBridgeTelemetry: Sendable, Codable, Equatable {
 }
 
 public final class PrefillTailCheckpointBridge {
-    private struct StoredCheckpoint {
+    fileprivate struct StoredCheckpoint {
         let receipt: PrefillTailCheckpointReceipt
         let layers: [any KVCache]
         let modelState: LMOutput.State?
     }
 
-    private struct ClonedLayer {
+    fileprivate struct ClonedLayer {
         let cache: any KVCache
         let signature: PrefillTailLayerSignature
         let bytes, snapshotBytes: Int

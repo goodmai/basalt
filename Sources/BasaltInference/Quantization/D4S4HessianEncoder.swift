@@ -192,13 +192,13 @@ package enum D4S4HessianEncoder {
 }
 
 private extension D4S4HessianEncoder {
-    static func centeredTableFit() -> TableFit {
+    private static func centeredTableFit() -> TableFit {
         TableFit(
             table: MLXArray(D4S4Codebook.centered, [D4S4Constants.codebookSize, D4S4Constants.valuesPerCode]),
             unitDivisor: 1.39)
     }
 
-    static func fitInt8Codebook(wRot: MLXArray, hDiag: MLXArray, seed: UInt64, emSteps: Int) -> TableFit {
+    private static func fitInt8Codebook(wRot: MLXArray, hDiag: MLXArray, seed: UInt64, emSteps: Int) -> TableFit {
         let (rows, cols) = (wRot.dim(0), wRot.dim(1))
         let groups = cols / D4S4Constants.columnsPerLadderScale
         let grouped = wRot.reshaped(rows, groups, D4S4Constants.columnsPerLadderScale)

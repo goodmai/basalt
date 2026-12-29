@@ -10,7 +10,7 @@ extension D4S4HessianEncoder {
         specMetadata: [String: String],
         calibrationText: String?,
         config: D4S4HessianConfig = D4S4HessianConfig(),
-        onProgress: @escaping @Sendable (ModelConversionProgress) -> Void
+        onProgress: @escaping @Sendable (BasaltCore::ModelConversionProgress) -> Void
     ) async throws -> [String: D4S4CalibratedPayload] {
         try Task.checkCancellation()
         guard !DiTBlockQuantizer.isDiTCheckpoint(workingSource) else { return [:] }
@@ -39,17 +39,18 @@ extension D4S4HessianEncoder {
         specBases: Set<String>,
         calibrationText: String?,
         config: D4S4HessianConfig,
-        onProgress: @escaping @Sendable (ModelConversionProgress) -> Void
+        onProgress: @escaping @Sendable (BasaltCore::ModelConversionProgress) -> Void
     ) async throws -> [String: D4S4CalibratedPayload] {
         let engine = MLXInferenceEngine(.conversion)
         defer { await withTaskCancellationShield { await engine.unload(); Memory.clearCache() } }
         do {
             try await engine.load(modelPath: workingSource.path)
-        } catch is CancellationError {
-            throw CancellationError()
         } catch {
+            if case .inferenceError("Cancelled") = error { throw CancellationError() }
+            try Task.checkCancellation()
             return [:]
         }
+        try Task.checkCancellation()
         guard let container = await engine.container else { return [:] }
         let corpus = (calibrationText?.isEmpty == false ? calibrationText : nil) ?? PVTuner.defaultCalibrationCorpus
         var batches = await GSQRCOConverter.tokenizeCalibration(
@@ -69,7 +70,7 @@ extension D4S4HessianEncoder {
         workingSource: URL,
         specBases: Set<String>,
         config: D4S4HessianConfig,
-        onProgress: @escaping @Sendable (ModelConversionProgress) -> Void
+        onProgress: @escaping @Sendable (BasaltCore::ModelConversionProgress) -> Void
     ) async throws -> [String: D4S4CalibratedPayload] {
         let loaded: (model: any LanguageModel, vocabSize: Int)?
         do {
@@ -77,6 +78,7 @@ extension D4S4HessianEncoder {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
+            try Task.checkCancellation()
             return [:]
         }
         guard let (model, vocabSize) = loaded else { return [:] }
@@ -136,7 +138,7 @@ private extension D4S4HessianEncoder {
         specBases: Set<String>,
         batches: [[Int32]],
         config: D4S4HessianConfig,
-        onProgress: @escaping @Sendable (ModelConversionProgress) -> Void
+        onProgress: @escaping @Sendable (BasaltCore::ModelConversionProgress) -> Void
     ) throws -> [String: D4S4CalibratedPayload] {
         guard !MLXInferenceEngine.skipsTeacherForcedProbe(model) else { return [:] }
         let root = model as Module
