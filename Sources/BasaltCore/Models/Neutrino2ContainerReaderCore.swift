@@ -455,7 +455,8 @@ public enum Neutrino2ManifestVerifier: Sendable {
         let fd = try Neutrino2ContainerReader.openRegularFile(filename: filename, inDirectory: dirFD)
         let (fileSize, before) = try Neutrino2ContainerReader.statRegularFile(fd, filename: filename)
         let rawFD = fd.rawValue
-        var (hasher, buffer, totalRead) = (SHA256(), [UInt8](repeating: 0, count: chunkSize), UInt64(0))
+        let capacity = min(chunkSize, Int(clamping: fileSize), 4 * 1024 * 1024)
+        var (hasher, buffer, totalRead) = (SHA256(), [UInt8](repeating: 0, count: capacity), UInt64(0))
         while totalRead < fileSize {
             guard let fileOffset = Int64(exactly: totalRead) else { throw .ioFailure(name: filename, reason: "offset exceeds off_t") }
             let toRead = Int(min(UInt64(buffer.count), fileSize - totalRead))

@@ -234,6 +234,21 @@ extension W46Neutrino2ContainerReaderTests {
 }
 
 extension W46Neutrino2ContainerReaderTests {
+    @Test("A streaming chunk size is an upper bound even at Int.max", arguments: [0, 1, 4_194_305])
+    func oversizedChunkSize(count: Int) throws {
+        let dir = try Self.makeTempDir("oversized")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let bytes = Data(repeating: 0x7F, count: count)
+        try bytes.write(to: dir.appendingPathComponent("tensor.weights"))
+        let digest = Neutrino2ManifestVerifier.sha256Hex(of: bytes)
+        let result = try Neutrino2ManifestVerifier.streamingSHA256Hex(filename: "tensor.weights", in: dir, chunkSize: .max)
+        #expect(result.sha256 == digest)
+        #expect(result.bytesHashed == UInt64(count))
+        #expect(throws: Neutrino2ContainerError.self) {
+            _ = try Neutrino2ManifestVerifier.streamingSHA256Hex(filename: "tensor.weights", in: dir, chunkSize: 0)
+        }
+    }
+
     @Test("Verifies WEIGHTS_MANIFEST.json via chunked streaming CryptoKit SHA-256 and rejects tampered bytes, traversal, and symlinks")
     func streamingManifestVerificationPassAndFailClosed() throws {
         let dir = try Self.makeTempDir("manifest")
@@ -259,6 +274,7 @@ extension W46Neutrino2ContainerReaderTests {
         try Data(wrappedManifest.utf8).write(to: manifestURL)
         let wrappedReport = try Neutrino2ManifestVerifier.verify(in: dir, chunkSize: 128)
         #expect(wrappedReport.verifiedFiles == ["neutrino-2-mac.weights": weightsSHA])
+        #expect(try Neutrino2ManifestVerifier.verify(in: dir, chunkSize: .max) == wrappedReport)
         #expect(wrappedReport.totalBytesHashed == UInt64(weightsData.count))
 
         var tampered = weightsData
