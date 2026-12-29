@@ -289,6 +289,7 @@ public final class LastKVModel: Module {
 
     public let config: LastKVConfiguration
     public let vocabularySize: Int
+    package var selectiveRetentionConfig: LastKVSelectiveRetentionConfig?
 
     @ModuleInfo(key: "model") var model: LastKVInnerModel
     @ModuleInfo(key: "lm_head") var lmHead: Linear

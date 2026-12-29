@@ -2,6 +2,8 @@ import Foundation
 
 public protocol InferenceEngine: AudioTranscriber {
     func load(modelPath: String) async throws(BasaltError)
+    func load(modelPath: String, deferProbe: Bool) async throws(BasaltError)
+    func probeLoadedModel(adapterName: String?) async throws(BasaltError)
     func unload() async
     func releaseCaches() async
     func generate(request: GenerationRequest) async throws(BasaltError) -> GenerationResponse
@@ -40,6 +42,13 @@ public protocol InferenceEngine: AudioTranscriber {
 }
 
 extension InferenceEngine {
+    public func load(modelPath: String, deferProbe: Bool) async throws(BasaltError) {
+        _ = deferProbe
+        try await load(modelPath: modelPath)
+    }
+    public func probeLoadedModel(adapterName: String?) async throws(BasaltError) {
+        _ = adapterName
+    }
     public func unload() async {}
     public func releaseCaches() async {}
     public var kvMemoryBudget: ByteCount? { get async { nil } }

@@ -2,29 +2,6 @@ import BasaltCore
 import Foundation
 import MLX
 
-package enum FP8ExportMode: String, Sendable, Equatable, CaseIterable {
-    case fp8E4M3 = "fp8_e4m3"
-    case fp8E5M2 = "fp8_e5m2"
-    case mxfp8 = "mxfp8"
-
-    package var format: FP8Format {
-        switch self {
-        case .fp8E4M3, .mxfp8: .e4m3fn
-        case .fp8E5M2: .e5m2
-        }
-    }
-
-    package var isMXFP8: Bool { self == .mxfp8 }
-
-    package var quantMethodName: String {
-        isMXFP8 ? "mxfp8" : "fp8"
-    }
-
-    package var effectiveBitsPerWeight: Double {
-        isMXFP8 ? 8.25 : 8.0
-    }
-}
-
 package struct FP8ExportRequest: Sendable, Equatable {
     package let mode: FP8ExportMode
     package let granularity: FP8ScaleGranularity
@@ -204,7 +181,7 @@ extension UniversalModelConverter {
                 }
             }
         }
-        let metadata = ["format": "mlx", "basalt_fp8_mode": request.mode.rawValue]
+        let metadata = ["format": "mlx", FP8ExportMode.metadataKey: request.mode.rawValue]
         var writer = ShardWriter(directory: request.outputURL, maxBytes: 5 << 30, metadata: metadata)
         var totalBytes: Int64 = 0
         var skipped: Set<String> = []

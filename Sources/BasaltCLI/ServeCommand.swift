@@ -191,6 +191,8 @@ struct ServeCommand: AsyncParsableCommand {
     @Option(name: .long, help: "Log level: debug | info | warn | error (default: info)")
     var logLevel: ServerConfig.LogLevel = .info
 
+    var stagedGGUF = false
+
     static let defaultModel = "AutisticAF/Huihui-Qwen3.8-27B-abliterated-mlx-4Bit"
 
     mutating func run() async throws {
@@ -208,6 +210,7 @@ struct ServeCommand: AsyncParsableCommand {
 
         let requestedPath = try await resolveModelPath(cachedSelection: selected)
         let staged = try GGUFServeCheckpoint.stageIfNeeded(requestedPath)
+        stagedGGUF = staged != nil
         defer { staged?.remove() }
         let resolvedPath = staged?.directory.path ?? requestedPath
 

@@ -71,6 +71,7 @@ extension ServeCommand {
             throw ValidationError("--cache-blend-ratio must be between 0 and 1, got \(promptCache.cacheBlendRatio)")
         }
         try kvCache.validateCombination()
+        try validateLastKVRetention(kvCache.lastKVRetention)
         try validateKVSharedRow()
         try validatePagedKV()
         try validateRingAttention(deferHostfileIfCompose: pipeline.compose != nil)
@@ -142,6 +143,8 @@ extension ServeCommand {
             trunkQuant: experimental.photonTrunkQuant)
         try experimental.strataWave4.configure(&configuration)
         try experimental.fwem.configure(&configuration)
+        try validateLastKVRetention(kvCache.lastKVRetention)
+        configuration.lastKVRetention = try kvCache.lastKVRetention.makeRuntimeOptions()
         let engine = MLXInferenceEngine(configuration, promptCacheDisk: try promptCacheDisk.store(), telemetry: telemetry)
         if let ringBackend = experimental.ringBackend {
             engine.configureRingBackend(ringBackend)

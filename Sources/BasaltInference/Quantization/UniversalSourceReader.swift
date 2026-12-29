@@ -438,10 +438,17 @@ extension UniversalSourceReader {
                   !lower.hasSuffix(".bslt"),
                   !lower.hasSuffix(".strata"),
                   !lower.hasSuffix(".tffp6") else { continue }
-            let file = source.appending(component: name).resolvingSymlinksInPath()
-            guard (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+            guard let file = sidecarFile(named: name, in: source) else { continue }
             try fm.copyItem(at: file, to: output.appending(component: name))
         }
+    }
+
+    static func sidecarFile(named name: String, in directory: URL) -> URL? {
+        let candidate = directory.appending(component: name)
+        guard let path = HubPathContainment.containedPath(candidate, under: directory) else { return nil }
+        let file = URL(fileURLWithPath: path)
+        guard (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return nil }
+        return file
     }
 }
 

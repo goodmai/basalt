@@ -272,12 +272,7 @@ extension ModelProbe {
     }
 
     static func loadOrRun(directory: URL, container: ModelContainer) async throws -> ModelProbe {
-        let url = stored(fingerprint: PromptCacheDiskStore.fingerprint(modelDirectory: directory))
-        if let data = try? Data(contentsOf: url), let probe = try? JSONDecoder().decode(ModelProbe.self, from: data) { return probe }
-        let probe = try await run(container, family: ModelCache.config(at: directory)?["model_type"] as? String)
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? JSONEncoder().encode(probe).write(to: url, options: .atomic)
-        return probe
+        try await loadOrRun(directory: directory, container: container, adapterNamespace: nil)
     }
 }
 
@@ -380,23 +375,17 @@ extension MLXInferenceEngine {
         await wireWorkingSet(epoch: epoch)
         guard epoch == modelEpoch else { return }
         guard configuration.probesModel else { return }
-        guard await !container.perform({ Self.skipsTeacherForcedProbe($0.model) }) else {
-            return ModelProbe.logger.info("Model probe skipped: non-autoregressive model has no teacher-forced next-token AR head to probe")
+        guard !ModelProbeDeferralContext.deferBaseProbe else {
+            ModelProbe.logger.info("Model probe deferred until after startup adapter mount")
+            return
         }
-        let started = ContinuousClock.now
-        let probe: ModelProbe
-        do {
-            probe = try await ModelProbe.loadOrRun(directory: directory, container: container)
-        } catch {
-            throw .modelProbeFailed(path: modelPath, check: "forward", reason: Self.briefly(error))
-        }
-        for finding in probe.findings {
-            ModelProbe.logger.warn("Model probe, \(finding.check.rawValue): \(finding.detail)")
-        }
-        if let failure = probe.failure {
-            throw .modelProbeFailed(path: modelPath, check: failure.check.rawValue, reason: failure.detail)
-        }
-        ModelProbe.logger.info("Model probe: \(probe.verdict) in \(ContinuousClock.now - started) (--no-model-probe skips it)")
+        try await executeProbe(
+            container,
+            directory: directory,
+            modelPath: modelPath,
+            adapterLabel: nil,
+            adapterNamespace: nil
+        )
     }
 
     static func loadFailure(_ error: any Error, modelPath: String) async -> BasaltError {

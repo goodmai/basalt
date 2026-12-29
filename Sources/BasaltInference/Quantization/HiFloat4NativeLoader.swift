@@ -39,10 +39,7 @@ enum HiFloat4NativeLoader {
         let decoder = JSONDecoder()
         for (key, entry) in metadata where key.hasPrefix(prefix) {
             let stem = String(key.dropFirst(prefix.count))
-            guard !stem.isEmpty, let meta = try? decoder.decode(HiFloat4TensorMeta.self, from: Data(entry.utf8)),
-                  meta.layout.group1Size == HiFloat4Config.defaultGroup1Size,
-                  meta.layout.group2Size == HiFloat4Config.defaultGroup2Size,
-                  ["bfloat16", "bf16", "float16", "f16", "float32", "f32"].contains(meta.originalDType.lowercased()) else {
+            guard !stem.isEmpty, let meta = HiFloat4TensorMeta.descriptor(entry, decoder: decoder) else {
                 throw BasaltError.weightsCorrupted(path: key, reason: "invalid HiFloat4 descriptor")
             }
             result[stem] = meta

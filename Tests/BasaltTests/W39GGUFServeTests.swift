@@ -97,14 +97,39 @@ struct W39GGUFServeTests {
         let url = try await export(.q8_0, source: source, root: root)
         let template = url.deletingLastPathComponent()
         let tokenizer = template.appending(component: "tokenizer.json")
-        #expect(try GGUFServeCheckpoint.stageIfNeeded(template.path) == nil)
+        let staged = try #require(try GGUFServeCheckpoint.stageIfNeeded(template.path))
+        defer { staged.remove() }
+        #expect(GGUFNativeLoader.entries(in: staged.directory)?["model.layers.0.self_attn.q_proj"] != nil)
         #expect(try GGUFServeCheckpoint.stageIfNeeded("org/model") == nil)
         let changed = try String(contentsOf: tokenizer, encoding: .utf8).replacingOccurrences(of: "a b", with: "a c")
         try Data(changed.utf8).write(to: tokenizer)
+        #expect(throws: BasaltError.self) { _ = try GGUFServeCheckpoint.stageIfNeeded(template.path) }
         #expect(throws: BasaltError.self) { _ = try GGUFServeCheckpoint.stageIfNeeded(url.path) }
         try FileManager.default.removeItem(at: tokenizer)
         #expect(throws: BasaltError.self) { _ = try GGUFServeCheckpoint.stageIfNeeded(url.path) }
         try FileManager.default.createSymbolicLink(at: tokenizer, withDestinationURL: source.appending(component: "tokenizer.json"))
         #expect(throws: BasaltError.self) { _ = try GGUFServeCheckpoint.stageIfNeeded(url.path) }
+    }
+
+    @Test
+    func directoryFollowsContainedHubBlobs() async throws {
+        let root = try BlockFP8TestFixtures.makeTempDirectory("hub-gguf")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appending(component: "src")
+        try Wave26GGUFKQuantFixtures.writeTinyDenseCheckpoint(at: source)
+        let url = try await export(.q4_k_m, source: source, root: root)
+        let snapshot = root.appending(path: "models--local--test/snapshots/abc")
+        let blobs = root.appending(path: "models--local--test/blobs")
+        let files = FileManager.default
+        try files.createDirectory(at: snapshot, withIntermediateDirectories: true)
+        try files.createDirectory(at: blobs, withIntermediateDirectories: true)
+        for name in ["model.gguf", "config.json", "tokenizer.json"] {
+            let item = blobs.appending(component: name)
+            try files.moveItem(at: url.deletingLastPathComponent().appending(component: name), to: item)
+            try files.createSymbolicLink(at: snapshot.appending(component: name), withDestinationURL: item)
+        }
+        let stage = try #require(try GGUFServeCheckpoint.stageIfNeeded(snapshot.path))
+        defer { stage.remove() }
+        #expect(GGUFNativeLoader.entries(in: stage.directory)?["model.layers.0.self_attn.q_proj"] != nil)
     }
 }

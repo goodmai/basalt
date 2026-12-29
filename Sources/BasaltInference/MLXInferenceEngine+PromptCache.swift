@@ -229,4 +229,12 @@ extension MLXInferenceEngine {
         promptCaches.recordRetokenizedMismatch(
             in: namespace, prefix: Array(tokens.prefix(found.matched)), orphanedTail: matched)
     }
+
+    public func prefillTailRuntimeBinding(
+        namespace: String,
+        family: PrefillTailModelFamily? = nil,
+        strideKind: PrefillTailStrideKind = .balanced
+    ) -> PrefillTailEngineBinding {
+        buildPrefillTailRuntimeBinding(namespace: namespace, family: family, strideKind: strideKind)
+    }
 }

@@ -378,7 +378,7 @@ extension ConvertSubcommand {
             createdOutput = true
             macaqSummary = try await runOptionalMACaQRefine(output: outURL, teacher: teacherURL, calibrationText: calibrationText)
             pvSummary = usesPVTune
-                ? try await PVTuner.tuneConvertedDirectory(output: outURL, teacher: teacherURL, calibrationText: calibrationText) { print("  [pv-tune] \($0)") }
+                ? try await PVTuner.tuneConvertedDirectory(output: outURL, teacher: teacherURL, calibrationText: calibrationText) { Self.printProgress(phase: "pv-tune", message: $0) }
                 : nil
         } catch {
             if createdOutput, (usesPVTune || experimentalMacaqRefine),
@@ -451,7 +451,7 @@ extension ConvertSubcommand {
         do {
             let result = try await GSQRCOConverter.convertDirectory(
                 source: sourceURL, output: outURL, targetBPW: bpw, calibrationText: calibrationText
-            ) { print("  [gsq-rco] \($0)") }
+            ) { Self.printProgress(phase: "gsq-rco", message: $0) }
             let elapsed = ContinuousClock.now - start
             let achieved = String(format: "%.3f", result.summary.plan.achievedBPW)
             printSuccess("Converted \(sourceURL.path) → \(outURL.path) (GSQ-RCO \(achieved) bpw)")
@@ -475,10 +475,10 @@ extension ConvertSubcommand {
         do {
             let result = try await GSQRCOConverter.convertQTIPBudgetDirectory(
                 source: sourceURL, output: outURL, targetBPW: bpw, calibrationText: calibrationText
-            ) { print("  [qtip-budget] \($0)") }
+            ) { Self.printProgress(phase: "qtip-budget", message: $0) }
             createdOutput = true
             let pvSummary = usesPVTune
-                ? try await PVTuner.tuneConvertedDirectory(output: outURL, teacher: teacherURL, calibrationText: calibrationText) { print("  [pv-tune] \($0)") }
+                ? try await PVTuner.tuneConvertedDirectory(output: outURL, teacher: teacherURL, calibrationText: calibrationText) { Self.printProgress(phase: "pv-tune", message: $0) }
                 : nil
             let elapsed = ContinuousClock.now - start
             let achieved = String(format: "%.3f", result.summary.plan.achievedBPW)
@@ -517,10 +517,10 @@ extension ConvertSubcommand {
         do {
             let result = try await QTIPNativeLoader.convertDirectory(
                 source: sourceURL, output: outURL, rate: rate, calibrationText: calibrationText
-            ) { print("  [qtip] \($0)") }
+            ) { Self.printProgress(phase: "qtip", message: $0) }
             createdOutput = true
             let pvSummary = usesPVTune
-                ? try await PVTuner.tuneConvertedDirectory(output: outURL, teacher: teacherURL, calibrationText: calibrationText) { print("  [pv-tune] \($0)") }
+                ? try await PVTuner.tuneConvertedDirectory(output: outURL, teacher: teacherURL, calibrationText: calibrationText) { Self.printProgress(phase: "pv-tune", message: $0) }
                 : nil
             let elapsed = ContinuousClock.now - start
             printSuccess("Converted \(sourceURL.path) → \(outURL.path) (QTIP \(rate.label) bpw)")

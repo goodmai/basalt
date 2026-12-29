@@ -104,11 +104,11 @@ extension ModelOrchestratorActor {
         }
     }
 
-    func performLoad(path: String, modelId: String? = nil) async throws(BasaltError) {
+    func performLoad(path: String, modelId: String? = nil, deferProbe: Bool = false) async throws(BasaltError) {
         let sizeMB = Int(UInt64(max(0, Self.resolvedDirectorySize(at: URL(fileURLWithPath: path)))) / 1_048_576)
         await prepareMemoryTransition()
         defer { state = .reduce(state, .memoryTransition(false)) }
-        try await engine.load(modelPath: path)
+        try await engine.load(modelPath: path, deferProbe: deferProbe)
         let stockGeometry = KVCacheGeometry.forModel(
             path, parameters: ModelDefinition.inferTotalParameters(id: path, name: "", ramMB: Int64(sizeMB))
         )

@@ -36,6 +36,8 @@ struct KVCacheOptions: ParsableArguments {
     @Option(name: .customLong("rope-yarn"), help: KVCacheOptions.ropeYarnHelp)
     var ropeYarn: Double?
 
+    @OptionGroup var lastKVRetention: LastKVRetentionOptions
+
     var zones: KVZones? { KVBitsSetting.zones(zoned, evicting: evict) }
 
     static func validateRopeYarn(_ factor: Double?) throws {

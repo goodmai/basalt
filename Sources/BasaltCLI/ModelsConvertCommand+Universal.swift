@@ -239,6 +239,11 @@ extension ConvertSubcommand {
         return req
     }
 
+    static func printProgress(phase: String, message: String) {
+        print("  [\(phase)] \(message)")
+        fflush(stdout)
+    }
+
     func runUnifiedConversion() async throws {
         let parsedTo = try to.map { try QuantizationTarget.parse($0) }
         guard let target = surgeryOptions.resolvedTarget(toTarget: parsedTo) else { return }
@@ -252,7 +257,7 @@ extension ConvertSubcommand {
             if let repo = registerCache, out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let svc = UniversalModelConverter()
                 result = try await svc.convert(req) { prog in
-                    print("  [\(prog.phase)] \(prog.message)")
+                    Self.printProgress(phase: prog.phase, message: prog.message)
                 }
                 destLabel = repo
             } else {
@@ -260,7 +265,7 @@ extension ConvertSubcommand {
                 result = try await UniversalModelConverter.convertToDirectory(
                     request: req, sourceURL: sourceURL, outputURL: outURL
                 ) { prog in
-                    print("  [\(prog.phase)] \(prog.message)")
+                    Self.printProgress(phase: prog.phase, message: prog.message)
                 }
                 destLabel = outURL.path
                 if let repo = registerCache {

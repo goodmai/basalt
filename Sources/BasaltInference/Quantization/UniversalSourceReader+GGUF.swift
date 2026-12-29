@@ -159,19 +159,48 @@ enum GGUFSourceResolver {
     }
 
     private static func resolveDirectory(_ directory: URL) throws(BasaltError) -> ResolvedSource? {
-        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return nil }
-        var ggufNames: [String] = []
-        for name in entries where !name.hasPrefix(".") && HubPathContainment.isSafePathComponent(name) {
-            if name.lowercased().hasSuffix(".gguf") { ggufNames.append(name) }
-        }
-        guard !ggufNames.isEmpty, !hasNonGGUFWeights(in: directory, entries: entries) else { return nil }
-        ggufNames.sort()
+        let ggufNames = fileNames(in: directory, forServing: false)
+        guard !ggufNames.isEmpty else { return nil }
         let selectedURLs = try selectDirectoryShards(in: directory, ggufNames: ggufNames)
         let resolvedPaths = try canonicalizeContained(selectedURLs, under: directory)
         return ResolvedSource(
             displayURL: directory, shardURLs: selectedURLs, resolvedShardPaths: resolvedPaths,
             sidecarDirectory: directory, isSingleFile: false
         )
+    }
+
+    static func servingFile(in directory: URL) throws(BasaltError) -> URL? {
+        let names = fileNames(in: directory, forServing: true).filter(isPrimary)
+        guard let name = names.first else { return nil }
+        guard names.count == 1 else {
+            throw .modelConfigurationInvalid(
+                path: directory.path, reason: "multiple GGUF weights found, specify the .gguf file directly")
+        }
+        let file = directory.appending(component: name)
+        guard try GGUFShardResolver.resolveSplitShardsChecked(from: file).count == 1 else {
+            throw .modelConfigurationInvalid(path: file.path, reason: "direct serving requires a single GGUF file")
+        }
+        return file
+    }
+
+    private static func fileNames(in directory: URL, forServing: Bool) -> [String] {
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return [] }
+        let names = entries.filter {
+            !$0.hasPrefix(".") && $0.lowercased().hasSuffix(".gguf") && HubPathContainment.isSafePathComponent($0)
+        }
+        guard !names.isEmpty, !hasNonGGUFWeights(in: directory, entries: entries) else { return [] }
+        if forServing, entries.contains(where: isNativeCheckpoint) { return [] }
+        return names.sorted()
+    }
+
+    private static func isNativeCheckpoint(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower.hasSuffix(".safetensors.index.json") || lower.hasSuffix(".weights") || lower.hasSuffix(".edge0")
+    }
+
+    private static func isPrimary(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return !sidecarPrefixes.contains(where: { lower.hasPrefix($0) })
     }
 
     private static func hasNonGGUFWeights(in directory: URL, entries: [String]) -> Bool {
@@ -191,10 +220,7 @@ enum GGUFSourceResolver {
     }
 
     private static func selectDirectoryShards(in directory: URL, ggufNames: [String]) throws(BasaltError) -> [URL] {
-        let primary = ggufNames.filter { name in
-            let lower = name.lowercased()
-            return !sidecarPrefixes.contains(where: { lower.hasPrefix($0) })
-        }
+        let primary = ggufNames.filter(isPrimary)
         let candidates = primary.isEmpty ? ggufNames : primary
         if let modelEntry = candidates.first(where: { $0.lowercased() == "model.gguf" }) {
             return [directory.appending(component: modelEntry)]

@@ -6,6 +6,17 @@ import MLXLMCommon
 
 extension LastKVModel: LLMModel {
     public func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {
+        if let selectiveRetentionConfig {
+            return try LastKVRetentionCacheFactory.makeCaches(
+                for: self,
+                config: selectiveRetentionConfig,
+                parameters: parameters
+            )
+        }
+        return try newStockCache(parameters: parameters)
+    }
+
+    func newStockCache(parameters: GenerateParameters?) throws -> [any KVCache] {
         guard try attentionCacheKind(parameters: parameters) == .attention(maxSize: nil) else {
             throw BasaltError.invalidRequestStructure(details: "LastKV requires an unbounded native shared cache")
         }
@@ -22,6 +33,20 @@ extension LastKVModel: LLMModel {
         guard tokens.ndim == 1, tokens.size > 0, tokens.dtype.isInteger else {
             throw BasaltError.invalidRequestStructure(details: "LastKV prefill requires a nonempty token vector")
         }
+        if LastKVRetentionCacheFactory.isRetentionActive(in: cache) {
+            _ = try LastKVRetentionCacheFactory.validateRetentionCaches(
+                cache,
+                for: config,
+                incomingLength: tokens.size
+            )
+            return .tokens(try BasaltChunkedPrefill.prefillAllButTail(
+                model: self,
+                input: input,
+                cache: cache,
+                state: state,
+                prefill: prefill
+            ))
+        }
         let sequence = try sequenceCache(cache)
         try sequence?.validateForForward(configuration: config)
         _ = try LastKVChunkPlanCore(config).slices(seenTokens: sequence?.seenTokens ?? 0, incomingLength: tokens.size)
@@ -31,6 +56,9 @@ extension LastKVModel: LLMModel {
 
     public func callAsFunction(_ inputs: MLXArray, cache: [any KVCache]?) -> MLXArray {
         do {
+            if let cache, LastKVRetentionCacheFactory.isRetentionActive(in: cache) {
+                return try LastKVRetentionCacheFactory.forward(model: self, inputIds: inputs, caches: cache)
+            }
             let tokens = inputs.ndim == 1 ? inputs.reshaped(1, -1) : inputs
             return try forward(inputIds: tokens, cache: sequenceCache(cache))
         } catch {

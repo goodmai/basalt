@@ -86,6 +86,7 @@ public struct EngineConfiguration: Sendable {
     public var dflashPackPath: String? = nil
     public var mtpDraftMinP: Float = 0.0
     public var fwem: FWEMRuntimeOptions? = nil
+    public var lastKVRetention = LastKVRetentionRuntimeOptions()
 }
 
 public enum SpeculativePolicy: String, Sendable, CaseIterable, Codable {
@@ -102,7 +103,7 @@ extension EngineConfiguration {
     static let conversion = EngineConfiguration(promptCacheBytes: 0, disableExpertStreaming: true)
 
     var allowsAutoSpeculative: Bool {
-        speculativePolicy != .off && batchSlots <= 1 && !dllm && !pagedKV && ringShards == nil && fwem == nil
+        speculativePolicy != .off && batchSlots <= 1 && !dllm && !pagedKV && ringShards == nil && fwem == nil && !lastKVRetention.isEnabled
     }
 
     var allowsAutoMTP: Bool {

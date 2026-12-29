@@ -153,7 +153,8 @@ extension MACaQVQHessianRefiner {
 
 extension MACaQVQHessianRefiner {
     package static func flipRefine(
-        weight: MLXArray, hessian: MLXArray, initial: VectorCodebookV2Weights, topK: Int = 8, maxSweeps: Int = 4
+        weight: MLXArray, hessian: MLXArray, initial: VectorCodebookV2Weights,
+        topK: Int = 8, maxSweeps: Int = 4, compiled: Bool = true
     ) throws(BasaltError) -> (weights: VectorCodebookV2Weights, res: MACaQFlipResult) {
         let wF32 = which(isFinite(weight.asType(.float32)), weight.asType(.float32), Float(0))
         let deq0 = try dequantizeV2(initial, dtype: .float32)
@@ -170,7 +171,13 @@ extension MACaQVQHessianRefiner {
         }
         let is2D = hessian.ndim == 2 && hessian.dim(0) == cols && hessian.dim(1) == cols
         let hF32: MLXArray? = is2D ? Float(0.5) * (hessian.asType(.float32) + hessian.asType(.float32).T) : nil
-        let ctx = FlipContext(hFull: hF32, hDiag: hRawDiag, codebook: initial.codebook.asType(.float32), layout: initial.layout, groupSize: initial.groupSize, topK: topK)
+        let layout = initial.layout
+        let choose: @Sendable ([MLXArray]) -> [MLXArray] = {
+            chooseFlip($0, layout: layout, topK: topK, fullHessian: is2D)
+        }
+        let ctx = FlipContext(
+            hFull: hF32, hDiag: hRawDiag, codebook: initial.codebook.asType(.float32),
+            layout: layout, groupSize: initial.groupSize, choose: compiled ? compile(choose) : choose)
         let (chunkRows, unpackedAll) = (max(1, min(rows, 2_097_152 / max(1, cols))), try unpackForFlip(initial))
         var rawChunks: [MLXArray] = []
         var (totalFlips, maxSweepsRun) = (0, 0)
@@ -188,12 +195,20 @@ extension MACaQVQHessianRefiner {
         return (initial, MACaQFlipResult(flips: 0, sweeps: maxSweepsRun, lossBefore: lossBefore, lossAfter: lossBefore))
     }
 
-    fileprivate struct FlipContext { let hFull: MLXArray?; let hDiag: MLXArray; let codebook: MLXArray; let layout: MACaQVQLayout; let groupSize: Int; let topK: Int }
+    fileprivate struct FlipContext {
+        let hFull: MLXArray?
+        let hDiag: MLXArray
+        let codebook: MLXArray
+        let layout: MACaQVQLayout
+        let groupSize: Int
+        let choose: @Sendable ([MLXArray]) -> [MLXArray]
+    }
+
     fileprivate struct FlipCodeSet { var primary: MLXArray; var secondary: MLXArray?; func slice(_ r: Range<Int>) -> FlipCodeSet { FlipCodeSet(primary: primary[r], secondary: secondary.map { $0[r] }) } }
     fileprivate struct FlipChunkState { let wTarget: MLXArray; let scaleVec: MLXArray; var colWHat: [MLXArray]; var colP: [MLXArray]; var colS: [MLXArray]?; var g: MLXArray }
     fileprivate struct FlipEvalSlice { let wHatSlice: MLXArray; let gSlice: MLXArray; let hBlockDiag: MLXArray; let hBlock2D: MLXArray? }
     fileprivate struct FlipBlockWindow { let bStart: Int; let bEnd: Int; var gBlk: MLXArray? }
-    fileprivate struct FlipTargetSpec { let table: MLXArray; let offset: MLXArray?; let isPrimary: Bool }
+    fileprivate struct FlipTargetSpec { let table: MLXArray; let offset: MLXArray?; let code: MLXArray; let isPrimary: Bool }
 
     private static func unpackForFlip(_ weights: VectorCodebookV2Weights) throws(BasaltError) -> FlipCodeSet {
         let layout = weights.layout
@@ -268,15 +283,15 @@ private extension MACaQVQHessianRefiner {
     static func flipVectorColumn(
         v: Int, block: inout FlipBlockWindow, state: inout FlipChunkState, ctx: FlipContext
     ) -> (flips: MLXArray, delta: MLXArray) {
-        if ctx.layout == .residual2x8, let sec = state.colS {
+        if ctx.layout == .residual2x8, let secondary = state.colS?[v] {
             let (cb0, cb1) = (ctx.codebook[0], ctx.codebook[1])
-            let t0 = FlipTargetSpec(table: cb0, offset: cb1.take(sec[v], axis: 0), isPrimary: true)
+            let t0 = FlipTargetSpec(table: cb0, offset: cb1.take(secondary, axis: 0), code: state.colP[v], isPrimary: true)
             let s0 = applySingleFlip(v: v, target: t0, block: &block, state: &state, ctx: ctx)
-            let t1 = FlipTargetSpec(table: cb1, offset: cb0.take(state.colP[v], axis: 0), isPrimary: false)
+            let t1 = FlipTargetSpec(table: cb1, offset: cb0.take(state.colP[v], axis: 0), code: secondary, isPrimary: false)
             let s1 = applySingleFlip(v: v, target: t1, block: &block, state: &state, ctx: ctx)
             return (s0.flips + s1.flips, s0.delta + s1.delta)
         }
-        let target = FlipTargetSpec(table: ctx.codebook, offset: nil, isPrimary: true)
+        let target = FlipTargetSpec(table: ctx.codebook, offset: nil, code: state.colP[v], isPrimary: true)
         return applySingleFlip(v: v, target: target, block: &block, state: &state, ctx: ctx)
     }
 
@@ -287,30 +302,45 @@ private extension MACaQVQHessianRefiner {
         let cRange = (v * d) ..< ((v + 1) * d)
         let locRange = (v * d - block.bStart) ..< ((v + 1) * d - block.bStart)
         let (hBlockDiag, scaleCol) = (ctx.hDiag[cRange], state.scaleVec[0..., v ..< (v + 1)])
-        let (safeH, safeS) = (maximum(hBlockDiag, Float(1e-12)), which(abs(scaleCol) .> Float(1e-12), scaleCol, Float(1)))
         let gSlice = block.gBlk.map { $0[0..., locRange] } ?? ((state.colWHat[v] - state.wTarget[0..., cRange]) * hBlockDiag.reshaped(1, d))
-        let baseNorm = (state.colWHat[v] - gSlice / safeH.reshaped(1, d)) / safeS
-        let normOpt = target.offset.map { baseNorm - $0 } ?? baseNorm
+        var inputs = [state.colWHat[v], gSlice, scaleCol, target.code, hBlockDiag, target.table]
+        if let offset = target.offset { inputs.append(offset) }
+        if let hFull = ctx.hFull { inputs.append(hFull[cRange, cRange]) }
+        let outputs = ctx.choose(inputs)
+        let (bestCode, delta, flips) = (outputs[0], outputs[1], outputs[2])
+        if target.isPrimary { state.colP[v] = bestCode } else { state.colS?[v] = bestCode }
+        state.colWHat[v] = state.colWHat[v] + delta
+        if let hFull = ctx.hFull, let gBlk = block.gBlk {
+            block.gBlk = gBlk + matmul(delta, hFull[cRange, block.bStart ..< block.bEnd])
+        }
+        return (flips, delta)
+    }
+
+    static func chooseFlip(
+        _ inputs: [MLXArray], layout: MACaQVQLayout, topK: Int, fullHessian: Bool
+    ) -> [MLXArray] {
+        let d = layout.vectorDim
+        let (current, gSlice, scaleCol) = (inputs[0], inputs[1], inputs[2])
+        let (curCode, hBlockDiag, table) = (inputs[3], inputs[4], inputs[5])
+        let offset = layout == .residual2x8 ? inputs[6] : nil
+        let (safeH, safeS) = (maximum(hBlockDiag, Float(1e-12)), which(abs(scaleCol) .> Float(1e-12), scaleCol, Float(1)))
+        let baseNorm = (current - gSlice / safeH.reshaped(1, d)) / safeS
+        let normOpt = offset.map { baseNorm - $0 } ?? baseNorm
         let (candCodes, candDeq): (MLXArray, MLXArray)
-        if ctx.layout.isSigned {
+        if layout.isSigned {
             let optNeg = normOpt .< Float(0)
             let optMask = (optNeg.asType(.int32) * MLXArray([Int32(1), 2, 4, 8]).reshaped(1, 4)).sum(axis: -1)
-            let magIdx = topKCentroidIndices(vectors: abs(normOpt), codebook: target.table, hWeight: safeH, k: ctx.topK)
-            candCodes = (magIdx.asType(.uint32) | (optMask.asType(.uint32).expandedDimensions(axis: -1) << UInt32(ctx.layout.magnitudeBits))).asType(.int32)
-            candDeq = target.table.take(magIdx, axis: 0) * which(optNeg, Float(-1), Float(1)).expandedDimensions(axis: 1) * scaleCol.expandedDimensions(axis: -1)
+            let magIdx = topKCentroidIndices(vectors: abs(normOpt), codebook: table, hWeight: safeH, k: topK)
+            candCodes = (magIdx.asType(.uint32) | (optMask.asType(.uint32).expandedDimensions(axis: -1) << UInt32(layout.magnitudeBits))).asType(.int32)
+            candDeq = table.take(magIdx, axis: 0) * which(optNeg, Float(-1), Float(1)).expandedDimensions(axis: 1) * scaleCol.expandedDimensions(axis: -1)
         } else {
-            candCodes = topKCentroidIndices(vectors: normOpt, codebook: target.table, hWeight: safeH, k: ctx.topK)
-            let base = target.table.take(candCodes, axis: 0)
-            candDeq = (target.offset.map { base + $0.expandedDimensions(axis: 1) } ?? base) * scaleCol.expandedDimensions(axis: -1)
+            candCodes = topKCentroidIndices(vectors: normOpt, codebook: table, hWeight: safeH, k: topK)
+            let base = table.take(candCodes, axis: 0)
+            candDeq = (offset.map { base + $0.expandedDimensions(axis: 1) } ?? base) * scaleCol.expandedDimensions(axis: -1)
         }
-        let slice = FlipEvalSlice(wHatSlice: state.colWHat[v], gSlice: gSlice, hBlockDiag: hBlockDiag, hBlock2D: ctx.hFull.map { $0[cRange, cRange] })
-        let res = evaluateBestFlip(candDeq: candDeq, candCodes: candCodes, curCode: target.isPrimary ? state.colP[v] : state.colS![v], slice: slice)
-        if target.isPrimary { state.colP[v] = res.bestCode } else { state.colS![v] = res.bestCode }
-        state.colWHat[v] = state.colWHat[v] + res.acceptedDelta
-        if let hFull = ctx.hFull, let gBlk = block.gBlk {
-            block.gBlk = gBlk + matmul(res.acceptedDelta, hFull[cRange, block.bStart ..< block.bEnd])
-        }
-        return (res.flips, res.acceptedDelta)
+        let slice = FlipEvalSlice(wHatSlice: current, gSlice: gSlice, hBlockDiag: hBlockDiag, hBlock2D: fullHessian ? inputs.last : nil)
+        let res = evaluateBestFlip(candDeq: candDeq, candCodes: candCodes, curCode: curCode, slice: slice)
+        return [res.bestCode, res.acceptedDelta, res.flips]
     }
 
     static func evaluateBestFlip(

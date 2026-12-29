@@ -17,6 +17,8 @@ package struct RESTServer: Sendable {
     private(set) var pipeline = PipelineStages()
     private(set) var pipelines: PipelineRegistry?
     private(set) var compose: ComposeControl?
+    private(set) var caleCartridges: CaleCartridgesControl?
+    private(set) var microJev: MicroJevGuardrailControl?
     private(set) var composeBlockAccess: ComposeBlockAccess?
     private(set) var speechSynthesizer: (any SpeechSynthesizer)?
     private(set) var duplexSpeechProvider: (any DuplexSpeechProvider)?
@@ -97,6 +99,18 @@ package struct RESTServer: Sendable {
     package func withPipelines(_ registry: PipelineRegistry?, compose: ComposeControl?) -> RESTServer {
         var server = self
         (server.pipelines, server.compose) = (registry, compose)
+        return server
+    }
+
+    package func withCaleCartridges(_ control: CaleCartridgesControl?) -> RESTServer {
+        var server = self
+        server.caleCartridges = control
+        return server
+    }
+
+    package func withMicroJev(_ control: MicroJevGuardrailControl?) -> RESTServer {
+        var server = self
+        server.microJev = control
         return server
     }
 
@@ -286,6 +300,7 @@ extension RESTServer {
         GraphQLController(executor: GraphQLExecutor(readModel: readModel, orchestrator: orchestrator, pipelines: registry, compose: compose, graphServices: graphServices)).add(to: oai)
         HealthRoutes(orchestrator: orchestrator, compose: compose).add(to: oai)
         SolverChessController(provider: solverChessProvider).add(to: oai)
+        addWave49Routes(to: oai)
     }
 }
 

@@ -7,15 +7,21 @@ package struct GGUFServeCheckpoint {
     package var directory: URL { root.appending(component: "checkpoint") }
 
     package static func stageIfNeeded(_ path: String) throws -> Self? {
-        guard path.lowercased().hasSuffix(".gguf") else { return nil }
-        let source = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+        guard !path.isEmpty, !path.contains("\0") else { return nil }
+        let requested = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+        let source: URL
+        if PosixIO.isDirectory(path: requested.path) {
+            guard let file = try GGUFSourceResolver.servingFile(in: requested) else { return nil }
+            source = file
+        } else {
+            guard requested.pathExtension.lowercased() == "gguf" else { return nil }
+            source = requested
+        }
         let parent = source.deletingLastPathComponent()
         let fm = FileManager.default
-        var isDirectory = ObjCBool(false)
-        guard fm.fileExists(atPath: source.path, isDirectory: &isDirectory) else {
+        guard fm.fileExists(atPath: source.path) else {
             throw BasaltError.modelNotFound(identifier: source.path)
         }
-        guard !isDirectory.boolValue else { return nil }
         guard HubPathContainment.isContainedOrHubBlob(source, under: parent),
               try source.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
             throw BasaltError.modelConfigurationInvalid(path: path, reason: "expected a local GGUF file")

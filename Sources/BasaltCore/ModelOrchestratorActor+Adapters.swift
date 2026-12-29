@@ -5,6 +5,23 @@ extension ModelOrchestratorActor {
         get async { await engine.adapterNames }
     }
 
+    public func loadModel(path: String, deferProbe: Bool) async throws(BasaltError) {
+        do {
+            try await gate.exclusively { try await self.performLoad(path: path, deferProbe: deferProbe) }
+        } catch {
+            throw Self.basaltError(error, "Model load error")
+        }
+    }
+
+    public func probeModel(adapterName: String?) async throws(BasaltError) {
+        let engine = engine
+        do {
+            try await gate.exclusively { try await engine.probeLoadedModel(adapterName: adapterName) }
+        } catch {
+            throw error is CancellationError ? .cancelled : Self.basaltError(error, "Model probe error")
+        }
+    }
+
     public func loadAdapters(_ directories: [String: URL]) async throws(BasaltError) {
         let engine = engine
         do {

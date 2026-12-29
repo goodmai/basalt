@@ -13,6 +13,7 @@ extension ModelInspector {
         var totalSizeBytes: Int64 = 0
         var dtypes = Set<String>()
         var tensors: [String: Tensor] = [:]
+        var floating = FloatingHeaders()
 
         mutating func record(_ name: String, _ outcome: ShardOutcome, tensorPrefix: String = "") {
             switch outcome {
@@ -43,14 +44,7 @@ extension ModelInspector {
                     errors.append("\(problem.message): \(name)")
                     valid = false
                 case .success(let parsed):
-                    if tensorPrefix.isEmpty {
-                        tensors.merge(parsed.tensors) { first, _ in first }
-                    } else {
-                        for (key, value) in parsed.tensors where tensors[tensorPrefix + key] == nil {
-                            tensors[tensorPrefix + key] = value
-                        }
-                    }
-                    dtypes.formUnion(parsed.tensors.values.map(\.dtype))
+                    recordTensors(parsed, prefix: tensorPrefix)
                 case nil:
                     break
                 }
@@ -86,9 +80,11 @@ extension ModelInspector {
         var qtipBPW: Double?
         var tfq6RateX2: Int?
         var layerGroupSizes: [String: Int] = [:]
+        let packedLayout: PackedLayout?
         let vectorIndex: VectorIndex?
 
-        init(json: [String: Any]?) {
+        init(json: [String: Any]?, floating: FloatingHeaders = .init()) {
+            packedLayout = PackedLayout(json, floating: floating)
             vectorIndex = VectorIndex(json)
             guard let json else { return }
             if let quantization = json["quantization"] as? [String: Any] {
@@ -104,6 +100,7 @@ extension ModelInspector {
             applyModuleManifest(json, key: "macaq_quantization", modeName: "macaq")
             applyModuleManifest(json, key: "flatquant_quantization", modeName: "flatquant")
             applyModuleManifest(json, key: "lirquant_quantization", modeName: "lirquant")
+            if let tag = packedLayout?.tag { mode = tag }
             dtype = json["torch_dtype"] as? String
         }
 
@@ -198,6 +195,7 @@ extension ModelInspector.QuantizationConfig {
 
 extension ModelInspector {
     static func bitWidth(tensors: [String: Tensor], dtypes: Set<String>, config: QuantizationConfig, modelId: String) -> BitWidth {
+        if let layout = config.packedLayout { return layout.measure(tensors) }
         if let bpw = config.qtipBPW {
             guard bpw.isFinite, bpw >= 1, let bits = Int(exactly: bpw.rounded(.down)) else { return .invalid }
             return BitWidth(bits: bits, description: String(format: "%.1f-bit QTIP bitshift trellis", bpw))
@@ -311,7 +309,7 @@ extension ModelInspector.Report {
     }
 
     init(modelId: String, path: String, scan: ModelInspector.ShardScan, config: [String: Any]?, nanoExperts: Bool = false) {
-        let quantization = ModelInspector.QuantizationConfig(json: config)
+        let quantization = ModelInspector.QuantizationConfig(json: config, floating: scan.floating)
         var errors = scan.errors
         if config == nil && !nanoExperts {
             errors.append("config.json is missing or not valid JSON")

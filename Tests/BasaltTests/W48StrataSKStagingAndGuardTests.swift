@@ -204,11 +204,14 @@ struct W48StrataSKStagingAndGuardTests {
 extension W48StrataSKStagingAndGuardTests {
     private static let projection = "model.layers.0.self_attn.q_proj.weight"
 
+    private static let template = "Привет {{ messages[0]['content'] }}\r\n"
+
     private func writeFixture(_ root: URL) throws -> URL {
         let source = root.appending(component: "source")
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         let config = #"{"model_type":"qwen3","hidden_size":256,"vocab_size":4,"torch_dtype":"bfloat16"}"#
         try Data(config.utf8).write(to: source.appending(component: "config.json"))
+        try Data(Self.template.utf8).write(to: source.appending(component: "chat_template.jinja"))
         let values = (0 ..< 1024).map { Float(sin(Double($0) * 0.05) * 0.25) }
         let array = MLXArray(values, [4, 256]).asType(.bfloat16)
         let tensors = [
@@ -235,6 +238,8 @@ extension W48StrataSKStagingAndGuardTests {
         let expected = SKSuperblockCodec.encodeMatrix(rotated.asArray(Float.self), rows: 4, cols: 256, code: .s3K)
         let file = inferred ? dest : dest.appending(component: "model.strata")
         let stored = try StrataSKContainerFile.read(from: file)
+        let template = try #require(stored.manifest.sidecars?["chat_template.jinja"])
+        #expect(Data(template.utf8) == Data(Self.template.utf8))
         let tensor = try #require(stored.manifest.trunkTensors.first { $0.name == Self.projection })
         #expect(tensor.rotated == true)
         #expect(tensor.format == "S3_K")
@@ -282,5 +287,34 @@ extension W48StrataSKStagingAndGuardTests {
             _ = try UniversalModelConverter.packTrunkTensor(
                 MLXArray([Int64.max]), key: "vision.position_ids", target: request.target, code: .s3K)
         }
+    }
+}
+
+extension W48StrataSKStagingAndGuardTests {
+    @Test("Strata keeps the selected chat template with staged content taking precedence")
+    func templateSelection() throws {
+        let root = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appending(component: "source")
+        let stage = root.appending(component: "stage")
+        for directory in [source, stage] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        let key = "chat_template.jinja"
+        let blob = source.appending(component: "blob")
+        try Data(Self.template.utf8).write(to: blob)
+        try FileManager.default.createSymbolicLink(at: source.appending(component: key), withDestinationURL: blob)
+        let external = root.appending(component: "outside")
+        try Data("external".utf8).write(to: external)
+        try FileManager.default.createSymbolicLink(at: source.appending(component: "outside.json"), withDestinationURL: external)
+        try Data("unrelated".utf8).write(to: stage.appending(component: "other.jinja"))
+        let fromSource = UniversalModelConverter.collectStrataSidecars(stagedDir: stage, sourceURL: source)
+        #expect(fromSource == [key: Self.template])
+        try UniversalSourceReader.copyNonWeightSidecars(from: source, to: stage)
+        #expect(try Data(contentsOf: stage.appending(component: key)) == Data(Self.template.utf8))
+        #expect(!FileManager.default.fileExists(atPath: stage.appending(component: "outside.json").path))
+        try Data("{{ bos_token }}".utf8).write(to: stage.appending(component: key))
+        let fromStage = UniversalModelConverter.collectStrataSidecars(stagedDir: stage, sourceURL: source)
+        #expect(fromStage == [key: "{{ bos_token }}"])
     }
 }
