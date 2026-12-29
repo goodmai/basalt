@@ -34,6 +34,7 @@ extension ComposeSpec {
         issues += ringAttentionIssues
         issues += researchVaultIssues(vault: vault, attestation: attestation)
         issues += pilotWaveIssues
+        issues += cutsceneIssues
         let v22Used = v22ReferencedModels
         let graphUsed = graphReferencedModels
         let pwUsed: Set<String> = pilotWave.map { $0.baseModel.isEmpty ? [] : [$0.baseModel] } ?? []

@@ -505,7 +505,7 @@ public struct CutsceneSegmentProvenance: Sendable, Codable, Equatable, Hashable 
     }
 
     public var frameCount: Int {
-        max(0, endTick - startTick)
+        CutsceneGraphValidator.tickRange(from: startTick, to: endTick).count
     }
 }
 

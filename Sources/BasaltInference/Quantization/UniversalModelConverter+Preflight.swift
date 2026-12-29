@@ -23,7 +23,8 @@ extension UniversalModelConverter {
     }
 
     private static let canonicalStreamPrefixes = [
-        "nf4:", "flatquant:", "lirquant:", "affine:", "lamq:", "uzu:", "strata:", "strata-sk:", "tfq:", "dense:", "fp8:", "mxfp6:", "hf:fp6_llm:", "hf:eetq:",
+        "nf4:", "flatquant:", "lirquant:", "affine:", "lamq:", "uzu:", "strata:", "strata-sk:", "tfq:", "dense:", "fp8:", "mxfp6:",
+        "hf:fp6_llm:", "hf:eetq:", "hf:quark:", "hf:quanto:", "hf:aqlm:", "hf:vptq:",
     ]
 
     private static let canonicalStreamExact: Set<String> = [

@@ -72,6 +72,24 @@ public enum CutsceneFrameInterpolator {
         let source = frames.asType(.float32)
         let head = source[0 ..< overlapFrames]
         let tail = source[(frameCount - overlapFrames) ..< frameCount]
+        let blended = blendLoopHead(head, over: tail)
+        if overlapFrames * 2 == frameCount {
+            return blended
+        }
+        let body = source[overlapFrames ..< (frameCount - overlapFrames)]
+        return MLX.concatenated([blended, body], axis: 0)
+    }
+
+    static func closeTimedI2VLoop(_ frames: MLXArray, overlapFrames: Int) throws(BasaltError) -> MLXArray {
+        try validateCrossfadeInput(frames, overlapFrames: overlapFrames)
+        let source = frames.asType(.float32)
+        let count = source.dim(0)
+        let head = blendLoopHead(source[0 ..< overlapFrames], over: source[(count - 1) ..< count])
+        return MLX.concatenated([head, source[overlapFrames ..< count]], axis: 0)
+    }
+
+    private static func blendLoopHead(_ head: MLXArray, over tail: MLXArray) -> MLXArray {
+        let overlapFrames = head.dim(0)
         var alphaValues: [Float] = []
         alphaValues.reserveCapacity(overlapFrames)
         for idx in 0 ..< overlapFrames {
@@ -80,12 +98,7 @@ public enum CutsceneFrameInterpolator {
             alphaValues.append(Float(cosineWeight))
         }
         let alpha = MLXArray(alphaValues).reshaped(overlapFrames, 1, 1, 1)
-        let blended = (Float(1.0) - alpha) * tail + alpha * head
-        if overlapFrames * 2 == frameCount {
-            return blended
-        }
-        let body = source[overlapFrames ..< (frameCount - overlapFrames)]
-        return MLX.concatenated([blended, body], axis: 0)
+        return (Float(1.0) - alpha) * tail + alpha * head
     }
 }
 

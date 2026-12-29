@@ -118,6 +118,12 @@ struct TightHeadroomPromptCacheTests {
         let recovered = policy(activeMiB: 16_300, current: .tight)
         #expect(recovered.headroom == mib * 1_886)
         #expect(recovered.effectiveDirective == .relaxed)
+        #expect(roomy.target.promptCacheMiB == 2_162)
+        #expect(recovered.target.promptCacheMiB == 862)
+        #expect(recovered.target.shouldLogChange(from: roomy.target, evicted: 0))
+        #expect(roomy.target.shouldLogChange(from: recovered.target, evicted: 0))
+        #expect(!roomy.target.shouldLogChange(from: roomy.target, evicted: 0))
+        #expect(roomy.target.shouldLogChange(from: roomy.target, evicted: 1))
 
         let critical = policy(activeMiB: 17_800, current: .tight)
         #expect(critical.effectiveDirective == .critical)

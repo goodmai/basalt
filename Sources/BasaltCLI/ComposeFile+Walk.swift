@@ -18,6 +18,8 @@ extension ComposeFile.Walk {
                 issue(path.isEmpty ? "(root)" : path, key, "keys are plain names")
             } else if ComposeFile.secretKeys.contains(name.lowercased()) {
                 issue(child, key, "secrets never go in a compose file; name the environment variable that holds it with api_key_env")
+            } else if fields[name] != nil {
+                issue(child, key, "duplicate key")
             } else if known.contains(name), !allowed.contains(name) {
                 issue(child, key, "needs version: \(ComposeSchema.since(name, in: section))")
             } else if !allowed.contains(name) {

@@ -191,17 +191,12 @@ extension CutsceneVideoComposePreset {
         )
     }
 
-    private static func renderYAML(
-        budget: Budget,
-        schedule: VideoSchedule,
-        models: Models,
-        targetResolution: Int
-    ) -> String {
+    static func renderModels(version: String, budget: Budget, models: Models) -> String {
         let resident = budget.memoryMode == .resident
         let directorKeep = resident ? "\n    keep: resident" : ""
         let sidecarKeep = resident ? "    keep: resident" : "    keep: on-demand\n    idle_unload: 120s"
         return """
-            version: "2.2"
+            version: "\(version)"
             name: \(budget.id)
             memory: \(budget.memoryMode.rawValue)
             models:
@@ -222,6 +217,17 @@ extension CutsceneVideoComposePreset {
               upscaler:
                 source: \(models.upscaler)
             \(sidecarKeep)
+            """
+    }
+
+    private static func renderYAML(
+        budget: Budget,
+        schedule: VideoSchedule,
+        models: Models,
+        targetResolution: Int
+    ) -> String {
+        """
+            \(renderModels(version: "2.2", budget: budget, models: models))
             video:
               model: video_flf2v
               vae_tiling: \(schedule.vaeTiling ? "true" : "false")

@@ -12,23 +12,6 @@ package struct DetectedSourceCheckpoint: Sendable, Equatable {
 }
 
 package enum UniversalSourceReader {
-    static let customConfigKeys = [
-        "quantization",
-        "quantization_config",
-        "macaq_quantization",
-        "flatquant_quantization",
-        "lirquant_quantization",
-        "qtip_quantization",
-        "gguf_quantization",
-        "prism_hadamard",
-        "raon_global_scaled_linears",
-        "qat_refined",
-        Tucker3DGaugeConfig.configKey,
-        StaticW4A8NativeLoader.configKey,
-        QuantAlignedInitManifest.configKey,
-        LAMQUniversalConverter.configKey,
-    ]
-
     private static func detectContainerFileIfPresent(at directory: URL) throws(BasaltError) -> DetectedSourceCheckpoint? {
         if directory.pathExtension.lowercased() == "gguf" {
             if let comfy = try? detectComfyUIDiTGGUF(at: directory) { return comfy }
@@ -327,6 +310,24 @@ extension UniversalSourceReader {
 }
 
 extension UniversalSourceReader {
+    static let customConfigKeys = [
+        "quantization",
+        "quantization_config",
+        "macaq_quantization",
+        "flatquant_quantization",
+        "lirquant_quantization",
+        "qtip_quantization",
+        "gguf_quantization",
+        "prism_hadamard",
+        "raon_global_scaled_linears",
+        "qat_refined",
+        "basalt_ptq_recipe",
+        Tucker3DGaugeConfig.configKey,
+        StaticW4A8NativeLoader.configKey,
+        QuantAlignedInitManifest.configKey,
+        LAMQUniversalConverter.configKey,
+    ]
+
     private static func exportNF4Shards(
         from source: URL,
         to output: URL,
@@ -377,6 +378,10 @@ extension UniversalSourceReader {
             json["model_type"] = baseType
         }
         for key in customConfigKeys { json[key] = nil }
+        if var textCfg = json["text_config"] as? [String: Any] {
+            for key in customConfigKeys { textCfg[key] = nil }
+            json["text_config"] = textCfg
+        }
         json["torch_dtype"] = dtype == .float16 ? "float16" : "bfloat16"
         try copyNonWeightSidecars(from: source, to: output)
         try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys])

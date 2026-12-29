@@ -8,11 +8,10 @@ struct W41PrefillTailCheckpointCoreTests {
         promptLength: Int,
         defaultStep: Int = PrefillTailScheduleCore.defaultStep
     ) -> (stride: Int, boundaries: [Int]) {
-        let chunkable = promptLength - 1
-        let stride = PrefillTailScheduleCore.balancedChunkLength(
-            total: chunkable,
-            defaultStep: defaultStep
-        )
+        guard promptLength > defaultStep else { return (0, []) }
+        let chunkable = Double(promptLength - 1)
+        let chunkCount = ceil(chunkable / Double(defaultStep))
+        let stride = Int(ceil(chunkable / chunkCount))
         var processed = 0
         var boundaries: [Int] = []
         while promptLength - processed > 1 {

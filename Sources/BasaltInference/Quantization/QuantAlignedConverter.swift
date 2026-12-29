@@ -50,6 +50,7 @@ extension WeightConverter {
                     key: key, outputs: baseOutputs, lora: lora, layout: layout,
                     biasDType: biasFallbackDType(packed: packed, tensor: tensor)
                 )
+                noteGroupChoice(key, tensor, packed: packed, sourceQuantized: layout.quantization != nil, into: &summary)
                 let inputs = [tensor, packed?.scales, packed?.biases, packed?.globalScale].compactMap { $0 }
                 summary.tensors += inputs.count
                 summary.bytesBefore += inputs.reduce(0) { $0 + $1.nbytes }
@@ -120,7 +121,7 @@ extension WeightConverter {
         }
         let encoded = try encodeAdaptedAligned(
             weight: weight, format: format, base: base, outDtype: outDtype,
-            seedIndex: state.adaptedCount, directGlobalScale: packed?.directGlobalScale == true
+            seedIndex: state.adaptedCount, directGlobalScale: false
         )
         for (suffix, arr) in encoded.adapter { state.adapterTensors["\(base).\(suffix)"] = arr }
         state.adapterKeys.insert(layer.relative)
@@ -169,7 +170,7 @@ extension WeightConverter {
         if recipe == .irQLoRA, weight.ndim == 2, let format = resolvedAlignedFormat(special: special, target: target) {
             let pack = try IRQLoRAInitializer.elasticQuantize(
                 weight: weight, format: format, config: IRQLoRAConfig(), dtype: outDtype,
-                directGlobalScale: packed?.directGlobalScale == true
+                directGlobalScale: false
             )
             return pack.serialized(base: base)
         }

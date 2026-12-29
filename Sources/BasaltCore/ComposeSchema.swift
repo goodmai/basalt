@@ -26,12 +26,12 @@ public enum ComposeSchema {
     public static let versions = 1 ... 3
 
     public static var sections: [String: [Field]] {
-        baseSections.merging(pilotWaveSections) { _, b in b }
+        baseSections.merging(pilotWaveSections) { _, b in b }.merging(cutsceneSections) { _, b in b }
     }
 
     private static let baseSections: [String: [Field]] = [
         "root": [
-            Field("version", .choice(["1", "2", "2.2", "3"])), Field("name", .string), Field("memory", .choice(PipelineMemory.allCases.map(\.rawValue))),
+            Field("version", .choice(["1", "2", "2.2", "2.3", "3"])), Field("name", .string), Field("memory", .choice(PipelineMemory.allCases.map(\.rawValue))),
             Field("budget", .section("budget")), Field("models", .sections("model")), Field("pipeline", .section("pipeline")),
             Field("pipelines", .sections("pipeline")), Field("experimental", .section("experimental")), Field("mcp", .section("mcp")),
             Field("variables", .variables, since: 2), Field("profiles", .sections("profile"), since: 2),
@@ -40,6 +40,7 @@ public enum ComposeSchema {
             Field("voice", .section("voice_v22"), since: 2),
             Field("music", .section("music_v22"), since: 2),
             Field("video", .section("video_v22"), since: 2),
+            Field("cutscene_graph", .section("cutscene_graph"), since: 2),
             Field("train", .section("train_v22"), since: 2), Field("cluster", .section("cluster_v22"), since: 2), Field("reasoning_monitor", .section("reasoning_monitor"), since: 2),
             Field("containers", .sections("compose_container"), since: 2),
             Field("graphs", .sections("graph"), since: 3),
@@ -343,10 +344,20 @@ extension ComposeSchema {
         Field("profiles", .names),
     ]
 
+}
+
+extension ComposeSchema {
     public static var jsonSchema: String {
         var definitions: [String: Any] = [:]
         for (name, fields) in allSections {
             var entry = object(fields)
+            if name == "root" {
+                entry["if"] = ["required": ["cutscene_graph"]]
+                entry["then"] = ["required": ["version"], "properties": ["version": ["const": "2.3"]]] as [String: Any]
+            }
+            if cutsceneSections[name] != nil {
+                entry["required"] = fields.map(\.name).filter { requiresCutsceneField($0, section: name) }
+            }
             if name == "benchmarks" {
                 entry["additionalProperties"] = suiteValueSchema(item: "benchmark_task", section: "benchmark_suite")
             }

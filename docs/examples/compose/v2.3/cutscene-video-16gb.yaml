@@ -1,0 +1,81 @@
+version: "2.3"
+name: cutscene-16gb-edge
+memory: sequential
+models:
+  director:
+    source: mlx-community/Qwen3.5-4B-4bit
+  master_t2i:
+    source: goodmai/FLUX.3-klein-MACaQ-4bit-Affine-MLX
+    keep: on-demand
+    idle_unload: 120s
+  reference_edit:
+    source: goodmai/FLUX.2-klein-4B-Edit-MACaQ-4bit-Affine-MLX
+    keep: on-demand
+    idle_unload: 120s
+  video_flf2v:
+    source: goodmai/Kandinsky-6.0-3B-Lite-MACaQ-4bit-Affine-MLX
+    keep: on-demand
+    idle_unload: 120s
+  vae:
+    source: black-forest-labs/FLUX.2-small-decoder
+    keep: on-demand
+    idle_unload: 120s
+  upscaler:
+    source: basalt-native/4x-ultrasharp-fp16-mlx
+    keep: on-demand
+    idle_unload: 120s
+  interpolator:
+    source: basalt-native/rife-4.9-fp16-mlx
+    keep: on-demand
+cutscene_graph:
+  output_dir: scenes/scene_ai
+  stage1_master:
+    model: master_t2i
+    vae: vae
+    size: 1344x768
+    steps: 8
+  stage2_overlay_inpaint:
+    enabled: true
+    blend: multiply
+    warp: parabolic_surface
+    inpaint_model: master_t2i
+    denoise: 0.28
+  stage3_keyframes:
+    model: reference_edit
+    reference_mode: reference_latent
+    states: [sunny, golden, night, storm]
+    lock_camera_and_mask: true
+  stage4_segments:
+    model: video_flf2v
+    size: 1280x720
+    frames: 49
+    steps: 8
+    vae_tiling: true
+    sta_sparse: true
+    modes:
+      loop: flf2v_self
+      transition: flf2v_ab
+      chaotic_states: [storm]
+      chaotic_mode: i2v_xfade
+    interpolate:
+      model: interpolator
+      factor: 2
+      ensemble: false
+      target_fps: 30
+    quality_gate:
+      metric: roi_motion_mae
+      min_mae: 0.012
+      max_mae: 0.18
+      max_retries: 3
+      seed_stride: 1009
+  stage5_mastering:
+    upscaler: upscaler
+    tile_grid: 2x2
+    downscale: area_1080p
+    temporal_denoise: hqdn3d_metal
+    film_grain: 35mm_subtle
+    codec: h264_videotoolbox_high
+    b_frames: 0
+    gop_size: 15
+    lossless_concat: true
+    manifest: scene.json

@@ -54,6 +54,7 @@ public enum QuantizationRecipe: String, Sendable, CaseIterable, Codable, Equatab
 
     public func supports(target: QuantizationTarget) -> Bool {
         if target == .d4s4 || target == .hiFloat4 { return self == .rtn }
+        if target == .nvfp4 { return self == .rtn || isQuantAligned || isPTQRecipe }
         if case .tfq = target { return self == .rtn || self == .sinq }
         switch target {
         case .fp8, .mxfp8, .mxfp6, .ggufKQuant: return self == .rtn

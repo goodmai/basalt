@@ -215,7 +215,7 @@ extension MLXInferenceEngine {
     ) -> PromptCacheLease? {
         guard let namespace else { return nil }
         let deferMiss = configuration.promptCacheTail && !configuration.cacheMessageBoundary
-            && plan.findsAnchors && !plan.drafts && mediaEnd == 0
+            && (plan.findsAnchors || modelFacts.tailFamily != nil) && !plan.drafts && !plan.usesClassicCoDesignRuntime && mediaEnd == 0
         guard let held = promptCaches.lease(
             namespace, for: tokens, deferMiss: deferMiss, pagedBlockTokens: plan.drafts ? nil : pagedKVBlockTokens)
         else {

@@ -24,6 +24,7 @@ package struct MuseGlimmerKernelStatus: Sendable, Equatable {
     package var gatedOutputHits: Int = 0
     package var softcapHits: Int = 0
     package var bitplaneArgMaxHits: Int = 0
+    package var q4KMatrixRowsHits: Int = 0
     package var fallbackHits: Int = 0
 
     package var totalMetalHits: Int {
@@ -34,6 +35,7 @@ package struct MuseGlimmerKernelStatus: Sendable, Equatable {
             + gatedOutputHits
             + softcapHits
             + bitplaneArgMaxHits
+            + q4KMatrixRowsHits
     }
 
     package init() {}

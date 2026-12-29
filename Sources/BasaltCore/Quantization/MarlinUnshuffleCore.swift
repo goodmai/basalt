@@ -118,10 +118,11 @@ public struct MarlinConfig: Sendable, Codable, Equatable {
 
     private static func resolveMethod(_ rawMethod: String, checkpointFormat: String, version: String) -> MarlinMethod? {
         let isMarlin = checkpointFormat == "marlin" || version == "marlin"
-        guard isMarlin else { return nil }
         switch rawMethod {
-        case "gptq", "gptq_marlin", "gptq-marlin": return .gptq
-        case "awq", "awq_marlin", "awq-marlin": return .awq
+        case "gptq_marlin", "gptq-marlin": return .gptq
+        case "awq_marlin", "awq-marlin": return .awq
+        case "gptq": return isMarlin ? .gptq : nil
+        case "awq": return isMarlin ? .awq : nil
         default: return nil
         }
     }

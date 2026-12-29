@@ -5,7 +5,9 @@ import MLXLMCommon
 import MLXNN
 
 enum D4S4NativeLoader {
-    private static let suffixes = [".codes", ".row_scales", ".ladder_indices", ".ladder", ".table"]
+    private static let suffixes = [
+        ".codes", ".row_scales", ".ladder_indices", ".ladder", ".table", ".output_hadamard_factors",
+    ]
 
     static func denseConfiguration(_ fields: [String: Any], quantization: [String: Any]) throws -> Data {
         guard fields["quantization_config"] == nil,
@@ -22,17 +24,22 @@ enum D4S4NativeLoader {
     }
 
     static func prepareWeights(
-        _ raw: [String: MLXArray], metadata: [String: String], model: any LanguageModel, dtype: DType
+        _ raw: [String: MLXArray], metadata: [String: String], model: any LanguageModel, dtype: DType,
+        headersOnly: Bool = false
     ) throws -> [String: MLXArray] {
         let specs = try UzuCheckpointConfigDetector.parseMetadataSpecs(metadata)
         var prepared = raw
         for (path, spec) in specs {
-            guard !path.isEmpty, case .lattice("d4", let layout) = spec,
-                  layout == UzuD4S4Converter.layout(for: path),
+            let (expectedLayout, expectsHadamard) = try parseDescriptor(spec, path: path)
+            guard !path.isEmpty,
+                  expectedLayout == UzuD4S4Converter.layout(for: path),
                   prepared[path + ".weight"] == nil,
                   let codes = prepared.removeValue(forKey: path + ".codes") else {
                 throw BasaltError.weightsCorrupted(path: path, reason: "missing or conflicting D4S4 codes")
             }
+            try prepareHadamardFactors(
+                path: path, expectsHadamard: expectsHadamard, dtype: dtype,
+                headersOnly: headersOnly, prepared: &prepared)
             prepared[path + ".weight"] = codes
             _ = try storage(at: path, weights: prepared)
         }
@@ -44,6 +51,54 @@ enum D4S4NativeLoader {
         var weights = Qwen35MoEUnfusedLoader.sanitizeForModel(model, weights: prepared, metadata: metadata)
         try install(in: model, weights: &weights, dtype: dtype)
         return weights
+    }
+
+    private static func parseDescriptor(
+        _ spec: UzuWeightMatrixSpec, path: String
+    ) throws -> (layout: UzuMatrixLayout, hasHadamard: Bool) {
+        switch spec {
+        case .d4s4(let layout):
+            return (layout, true)
+        case .lattice("d4", let layout):
+            return (layout, false)
+        default:
+            throw BasaltError.weightsCorrupted(path: path, reason: "unsupported D4S4 lattice descriptor")
+        }
+    }
+
+    private static func prepareHadamardFactors(
+        path: String,
+        expectsHadamard: Bool,
+        dtype: DType,
+        headersOnly: Bool,
+        prepared: inout [String: MLXArray]
+    ) throws {
+        let factorKey = path + ".output_hadamard_factors"
+        guard let factors = prepared[factorKey] else {
+            if expectsHadamard {
+                throw BasaltError.weightsCorrupted(path: factorKey, reason: "missing D4S4 Hadamard factors")
+            }
+            return
+        }
+        guard expectsHadamard else {
+            throw BasaltError.weightsCorrupted(path: factorKey, reason: "unexpected D4S4 Hadamard factors for unrotated lattice")
+        }
+        let validDType = NF4Metal.dtypes.contains(factors.dtype) || factors.dtype == .int8 || factors.dtype == .int32
+        guard factors.ndim == 1, factors.dim(0) > 0, validDType else {
+            throw BasaltError.weightsCorrupted(path: factorKey, reason: "invalid D4S4 Hadamard factors layout")
+        }
+        if !headersOnly {
+            let host = factors.asType(.float32)
+            eval(host)
+            for value in host.asArray(Float.self) {
+                guard value.isFinite, abs(abs(value) - 1) < 1e-5 else {
+                    throw BasaltError.weightsCorrupted(path: factorKey, reason: "D4S4 Hadamard factors must be +-1")
+                }
+            }
+        }
+        if !NF4Metal.dtypes.contains(factors.dtype) {
+            prepared[factorKey] = factors.asType(dtype)
+        }
     }
 
     private static func install(
@@ -77,7 +132,9 @@ enum D4S4NativeLoader {
               let table = weights[path + ".table"] else {
             throw BasaltError.weightsCorrupted(path: path, reason: "incomplete D4S4 projection")
         }
-        let storage = D4S4Storage(codes: codes, rowScales: scales, indices: indices, ladder: ladder, table: table)
+        let storage = D4S4Storage(
+            codes: codes, rowScales: scales, indices: indices,
+            ladder: ladder, table: table, hadamardFactors: weights[path + ".output_hadamard_factors"])
         guard storage.isValid else {
             throw BasaltError.weightsCorrupted(path: path, reason: "invalid D4S4 projection layout")
         }

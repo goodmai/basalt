@@ -47,20 +47,24 @@ extension HFExternalQuantImporter {
             throw .modelConfigurationInvalid(path: config.detectedFormatLabel, reason: "HQQ originalShape must be positive 2D, got \(originalShape)")
         }
         let (rows, cols) = (originalShape[0], originalShape[1])
-        let count = rows * cols
-        let scaleF32 = scale.asType(.float32)
-        let zeroF32 = zero.asType(.float32)
+        let (count, overflow) = rows.multipliedReportingOverflow(by: cols)
+        guard !overflow else {
+            throw .modelConfigurationInvalid(path: config.detectedFormatLabel, reason: "HQQ shape \(originalShape) overflows Int")
+        }
+        let scaleF32 = contiguous(scale.asType(.float32))
+        let zeroF32 = contiguous(zero.asType(.float32))
         let codes: [UInt8]
         if config.bits == 3 {
-            let words = wq.dtype == .uint32 ? wq : (wq.dtype == .int32 ? wq.view(dtype: .uint32) : wq.asType(.uint32))
+            let words = contiguous(wq.dtype == .uint32 ? wq : (wq.dtype == .int32 ? wq.view(dtype: .uint32) : wq.asType(.uint32)))
             eval(words, scaleF32, zeroF32)
             codes = try HQQBitPackCore.unpack3BitUInt32(packed: words.asArray(UInt32.self), count: count)
         } else {
             guard wq.dtype == .uint8 else {
                 throw .modelConfigurationInvalid(path: config.detectedFormatLabel, reason: "HQQ \(config.bits)-bit W_q must be uint8, got \(wq.dtype)")
             }
-            eval(wq, scaleF32, zeroF32)
-            codes = try HQQBitPackCore.unpackUInt8(packed: wq.asArray(UInt8.self), bits: config.bits, count: count)
+            let contigWQ = contiguous(wq)
+            eval(contigWQ, scaleF32, zeroF32)
+            codes = try HQQBitPackCore.unpackUInt8(packed: contigWQ.asArray(UInt8.self), bits: config.bits, count: count)
         }
         let floats = try HQQBitPackCore.dequantize(
             codes: codes,
@@ -114,8 +118,10 @@ extension HFExternalQuantImporter {
             guard let tensor = arrays[key] else { continue }
             let stem = key.hasSuffix(".weight") ? String(key.dropLast(".weight".count)) : key
             let outTensor: MLXArray
-            if key.hasSuffix(".weight"), tensor.dtype == .uint8, !config.isIgnored(stem),
-               let scale = try ctx.companions.tensor(stem + ".weight_scale", in: arrays, shard: shard) {
+            if key.hasSuffix(".weight"), tensor.dtype == .uint8, !config.isIgnored(stem) {
+                guard let scale = try ctx.companions.tensor(stem + ".weight_scale", in: arrays, shard: shard) else {
+                    throw BasaltError.modelConfigurationInvalid(path: shard.path, reason: "missing .weight_scale companion for BitNet tensor \(key)")
+                }
                 outTensor = try dequantizeBitNetB158(tensor, weightScale: scale, dtype: ctx.dtype)
                 ctx.summary.tensors += 2
             } else {

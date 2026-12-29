@@ -388,8 +388,21 @@ public struct NeutrinoVerificationResult: Sendable, Equatable {
     }
 
     public var rejectedCount: Int { max(0, draftedCount - acceptedCount) }
-    public var kvRollbackCount: Int { rejectedCount }
+    public var kvRollbackCount: Int { draftedCount > cachedDraftCount ? draftedCount - cachedDraftCount : 0 }
     public var allAccepted: Bool { acceptedCount == draftedCount }
+
+    package var cachedDraftCount: Int { max(0, emittedTokens.count - 1) }
+
+    package func stopping(after limit: Int, eosTokenID: Int?) -> Self {
+        let budget = emittedTokens.prefix(max(0, limit))
+        let count = budget.firstIndex { $0 == eosTokenID }.map { $0 + 1 } ?? budget.count
+        guard count < emittedTokens.count else { return self }
+        return Self(
+            acceptedCount: min(acceptedCount, count),
+            emittedTokens: Array(budget.prefix(count)),
+            draftedCount: draftedCount
+        )
+    }
 }
 
 public enum NeutrinoRejectionSampler: Sendable {

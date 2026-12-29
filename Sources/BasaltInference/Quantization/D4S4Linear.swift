@@ -8,6 +8,23 @@ struct D4S4Storage {
     let indices: MLXArray
     let ladder: MLXArray
     let table: MLXArray
+    let hadamardFactors: MLXArray?
+
+    init(
+        codes: MLXArray,
+        rowScales: MLXArray,
+        indices: MLXArray,
+        ladder: MLXArray,
+        table: MLXArray,
+        hadamardFactors: MLXArray? = nil
+    ) {
+        self.codes = codes
+        self.rowScales = rowScales
+        self.indices = indices
+        self.ladder = ladder
+        self.table = table
+        self.hadamardFactors = hadamardFactors
+    }
 
     var shape: (Int, Int) { (codes.dim(0), codes.dim(1) * D4S4Constants.valuesPerCode) }
 
@@ -18,6 +35,12 @@ struct D4S4Storage {
             return false
         }
         let (rows, cols) = shape
+        if let hadamardFactors {
+            let validDType = NF4Metal.dtypes.contains(hadamardFactors.dtype)
+                || hadamardFactors.dtype == .int8
+                || hadamardFactors.dtype == .int32
+            guard hadamardFactors.shape == [cols], validDType else { return false }
+        }
         return rowScales.shape == [rows] && rowScales.dtype == .float32
             && indices.shape == [rows, cols / D4S4Constants.columnsPerLadderIndexByte] && indices.dtype == .uint8
             && ladder.shape == [D4S4Constants.ladderSize] && ladder.dtype == .float16
@@ -36,10 +59,27 @@ struct D4S4Storage {
         let scales = factors.expandedDimensions(axis: -1) * ladder.take(unpacked).asType(.float32)
         let vectors = table[selected.asType(.int32)].asType(.float32)
         let blocks = vectors.reshaped(leading + [groups, D4S4Constants.columnsPerLadderScale])
-        return (blocks * scales.expandedDimensions(axis: -1)).reshaped(leading + [columns]).asType(dtype)
+        let unrotated = (blocks * scales.expandedDimensions(axis: -1)).reshaped(leading + [columns])
+        if let hadamardFactors {
+            return FusedKroneckerRHT.blockHadamardInverse(
+                unrotated, signs: hadamardFactors, blockSize: D4S4Constants.hadamardBlockSize
+            ).asType(dtype)
+        }
+        return unrotated.asType(dtype)
     }
 
     func project(_ x: MLXArray, training: Bool) -> MLXArray {
+        if let hadamardFactors {
+            if !training, Device.defaultDevice() == .gpu,
+               x.ndim > 0, x.size > 0, NF4Metal.dtypes.contains(x.dtype), isValid {
+                let rotated = FusedKroneckerRHT.blockHadamardForward(
+                    x.asType(.float32), signs: hadamardFactors, blockSize: D4S4Constants.hadamardBlockSize)
+                if let result = D4S4Metal.project(rotated, storage: self) {
+                    return result.asType(x.dtype)
+                }
+            }
+            return matmul(x.asType(.float32), values(dtype: .float32).T).asType(x.dtype)
+        }
         if !training, Device.defaultDevice() == .gpu, let result = D4S4Metal.project(x, storage: self) {
             return result
         }
@@ -52,11 +92,14 @@ final class D4S4Linear: Linear {
     @ParameterInfo(key: "ladder_indices") var indices: MLXArray
     @ParameterInfo var ladder: MLXArray
     @ParameterInfo var table: MLXArray
+    @ParameterInfo(key: "output_hadamard_factors") var hadamardFactors: MLXArray?
 
     override var shape: (Int, Int) { storage.shape }
 
     var storage: D4S4Storage {
-        D4S4Storage(codes: weight, rowScales: rowScales, indices: indices, ladder: ladder, table: table)
+        D4S4Storage(
+            codes: weight, rowScales: rowScales, indices: indices,
+            ladder: ladder, table: table, hadamardFactors: hadamardFactors)
     }
 
     init(_ data: D4S4Storage, bias: MLXArray?) {
@@ -64,6 +107,7 @@ final class D4S4Linear: Linear {
         self._indices.wrappedValue = data.indices
         self._ladder.wrappedValue = data.ladder
         self._table.wrappedValue = data.table
+        self._hadamardFactors.wrappedValue = data.hadamardFactors
         super.init(weight: data.codes, bias: bias)
         freeze()
         train(false)
@@ -81,12 +125,15 @@ final class D4S4Embedding: Embedding {
     @ParameterInfo(key: "ladder_indices") var indices: MLXArray
     @ParameterInfo var ladder: MLXArray
     @ParameterInfo var table: MLXArray
+    @ParameterInfo(key: "output_hadamard_factors") var hadamardFactors: MLXArray?
     let dtype: DType
 
     override var shape: (Int, Int) { storage.shape }
 
     var storage: D4S4Storage {
-        D4S4Storage(codes: weight, rowScales: rowScales, indices: indices, ladder: ladder, table: table)
+        D4S4Storage(
+            codes: weight, rowScales: rowScales, indices: indices,
+            ladder: ladder, table: table, hadamardFactors: hadamardFactors)
     }
 
     init(_ data: D4S4Storage, dtype: DType) {
@@ -94,6 +141,7 @@ final class D4S4Embedding: Embedding {
         self._indices.wrappedValue = data.indices
         self._ladder.wrappedValue = data.ladder
         self._table.wrappedValue = data.table
+        self._hadamardFactors.wrappedValue = data.hadamardFactors
         self.dtype = dtype
         super.init(weight: data.codes)
         freeze()

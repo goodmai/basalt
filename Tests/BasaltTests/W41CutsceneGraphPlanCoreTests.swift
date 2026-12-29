@@ -401,6 +401,35 @@ extension W41CutsceneGraphPlanCoreTests {
 }
 
 extension W41CutsceneGraphPlanCoreTests {
+    @Test("Decoded segment bounds cannot trap when inspecting a timeline or manifest")
+    func decodedTickBounds() throws {
+        let spec = Self.makeBaseSpec()
+        let plan = try CutsceneGraphValidator.planTimeline(spec)
+        let segment = try #require(plan.segments.first)
+        let data = try JSONEncoder().encode(segment)
+        var object = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let edge = try #require(spec.edges.first)
+        var record = CutsceneSegmentProvenance(
+            edge: edge, tickRange: segment.tickRange, idrFrames: segment.idrFrames,
+            metrics: .init(nativeMotionMAE: 0, seamErrorL1: 0, retryCount: 0, finalSeed: 42, segmentSHA256: "abc")
+        )
+        let cases = [
+            (Int.max, Int.min, 0), (Int.min, Int.max, 0), (-1, 9, 0), (9, 1, 0),
+            (0, Int.max, Int.max), (Int.max - 1, Int.max, 1), (160, 320, 160)
+        ]
+        for (start, end, expected) in cases {
+            object["startTick"] = start
+            object["endTick"] = end
+            let json = try JSONSerialization.data(withJSONObject: object)
+            let decoded = try JSONDecoder().decode(CutscenePlannedSegment.self, from: json)
+            record.startTick = start
+            record.endTick = end
+            #expect(decoded.startTick == start && decoded.endTick == end)
+            #expect(decoded.tickRange.count == expected)
+            #expect(record.frameCount == expected)
+        }
+    }
+
     @Test("An invalid timing never allocates IDR frames", arguments: [1, 261, Int.max - 2, Int.max])
     func oversizedKeyframeList(frames: Int) throws {
         var spec = Self.makeBaseSpec()

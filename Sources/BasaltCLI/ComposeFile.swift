@@ -90,7 +90,7 @@ enum ComposeFile {
             if top["models"]?.mapping == nil { issue("models", top["models"] ?? node, "a compose file declares its models as a mapping of name to model") }
             for (name, value) in named(top["profiles"], path: "profiles") { profile(value, path: "profiles.\(name)") }
             let pipelineNode = top["pipeline"]
-            if pipelineNode == nil, declared < 3 {
+            if pipelineNode == nil, declared < 3, top["cutscene_graph"] == nil {
                 issue("pipeline", node, "a compose file needs a pipeline, at least { answer: <model> }")
                 return nil
             }
@@ -114,11 +114,12 @@ enum ComposeFile {
             adapters(top["adapters"], answerNode: pipeline["answer"], into: &spec)
             benchmarks(top["benchmarks"], into: &spec)
             parseRootV22(top, into: &spec)
+            spec.cutsceneGraph = cutsceneGraph(top["cutscene_graph"])
             researchVault(top, into: &spec)
             graphs(top["graphs"], into: &spec)
             pilotWave(top["pilot_wave"], into: &spec.pilotWave)
             if !spec.hasPipeline, spec.answer.isEmpty {
-                spec.answer = spec.firstLocalGraphModel ?? ""
+                spec.answer = spec.firstLocalGraphModel ?? spec.cutsceneDirector ?? ""
             }
             for (name, value) in named(top["pipelines"], path: "pipelines") {
                 prefix = "pipelines.\(name)"
