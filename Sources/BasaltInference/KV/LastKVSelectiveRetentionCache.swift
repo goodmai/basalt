@@ -61,7 +61,8 @@ public struct LastKVSelectiveRetentionConfig: Sendable, Codable, Equatable, Hash
             ? configuration.chunkSize * 2
             : configuration.maxPositionEmbeddings
         let resolvedBudget = maxBudget ?? max(1, min(configuration.maxPositionEmbeddings, doubled))
-        let resolvedRecent = recentWindow ?? min(configuration.chunkSize, max(0, resolvedBudget - max(0, sinkCount)))
+        let remaining = max(0, resolvedBudget) - max(0, sinkCount)
+        let resolvedRecent = recentWindow ?? min(configuration.chunkSize, max(0, remaining))
         return try Self(sinkCount: sinkCount, recentWindow: resolvedRecent, maxBudget: resolvedBudget, observationWindow: observationWindow)
     }
 }
@@ -450,12 +451,13 @@ extension LastKVSelectiveRetentionCache {
     }
 
     private func parseMetaState(_ raw: [String]) -> (seen: Int, evicted: Int, compactions: Int, positions: [Int])? {
-        guard raw.count >= 9, raw[0] == Self.metaVersion,
+        guard raw.count == 9, raw[0] == Self.metaVersion,
               Int(raw[1]) == config.sinkCount, Int(raw[2]) == config.recentWindow,
               Int(raw[3]) == config.maxBudget, Int(raw[4]) == config.observationWindow,
               let seen = Int(raw[5]), seen >= 0,
               let evicted = Int(raw[6]), evicted >= 0,
-              let compactions = Int(raw[7]), compactions >= 0 else {
+              let compactions = Int(raw[7]), (0 ... evicted).contains(compactions),
+              (evicted == 0) == (compactions == 0) else {
             return nil
         }
         let positions = decodeAscendingPositions(raw[8], maxCount: config.maxBudget, upperBound: seen)

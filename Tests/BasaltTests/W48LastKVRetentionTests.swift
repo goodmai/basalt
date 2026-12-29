@@ -472,3 +472,34 @@ extension W48LastKVRetentionTests {
         #expect(throws: BasaltError.self) { _ = try LastKVSelectiveRetentionConfig(sinkCount: 1, recentWindow: 1, maxBudget: 4, observationWindow: 0) }
     }
 }
+
+extension W48LastKVRetentionTests {
+    @Test("Derived budgets and restored compaction counters must be reachable before arithmetic")
+    func rejectImpossibleBudgetAndCounters() throws {
+        let model = try LastKVCacheTests.makeConfig(layers: 2, chunkSize: 8, maxPositionEmbeddings: 64)
+        for budget in [Int.min, Int.min + 1, -1, 0, 3, Int.max] {
+            #expect(throws: BasaltError.self) {
+                _ = try LastKVSelectiveRetentionConfig.forLastKV(model, maxBudget: budget)
+            }
+        }
+        let config = try LastKVSelectiveRetentionConfig(sinkCount: 1, recentWindow: 3, maxBudget: 4)
+        let source = LastKVSelectiveRetentionCache(config: config)
+        let kv = Self.makePositionalKV(startPos: 0, count: 5)
+        _ = source.update(keys: kv.keys, values: kv.values)
+        let valid = source.metaState
+        #expect(source.compactionCount == 1 && source.evictedCount == 1)
+        for count in [Int.max, 2, 0, -1] {
+            var invalid = valid
+            invalid[7] = String(count)
+            source.metaState = invalid
+            try #require(source.metaState == valid)
+            let pending = LastKVSelectiveRetentionCache(config: config)
+            pending.metaState = invalid
+            pending.state = source.state
+            #expect(pending.compactionCount == 0 && pending.evictedCount == 0)
+        }
+        let more = Self.makePositionalKV(startPos: 5, count: 2)
+        _ = source.update(keys: more.keys, values: more.values)
+        #expect(source.compactionCount == 2 && source.evictedCount == 3)
+    }
+}

@@ -4,7 +4,7 @@ import MLX
 import MLXLMCommon
 
 public enum PrefillTailBridgeError: Error, Sendable, Equatable {
-    case emptyCache, noCheckpointStored, storePolicyDenied
+    case emptyCache, noCheckpointStored, storePolicyDenied, unsupportedModelState
     case invalidBoundaryOffset(expected: Int, actual: Int)
     case invalidStride(Int)
     case unalignedBoundary(offset: Int, stride: Int)
@@ -125,7 +125,6 @@ public final class PrefillTailCheckpointBridge {
     fileprivate struct StoredCheckpoint {
         let receipt: PrefillTailCheckpointReceipt
         let layers: [any KVCache]
-        let modelState: LMOutput.State?
     }
 
     fileprivate struct ClonedLayer {
@@ -189,6 +188,7 @@ public final class PrefillTailCheckpointBridge {
         _ request: PrefillTailCaptureRequest, policy: PrefillTailCapturePolicy
     ) throws(PrefillTailBridgeError) -> PrefillTailCheckpointReceipt {
         guard policy.allowStore else { throw .storePolicyDenied }
+        guard request.modelState == nil else { throw .unsupportedModelState }
         guard !request.cache.isEmpty else { throw .emptyCache }
         guard request.boundary.stride > 0 else { throw .invalidStride(request.boundary.stride) }
         guard request.boundary.offset > 0, request.boundary.offset <= request.promptTokens.count else {
@@ -212,7 +212,7 @@ public final class PrefillTailCheckpointBridge {
         let receipt = PrefillTailCheckpointReceipt(
             generationID: generationID, metadata: metadata, layerSignatures: cloned.signatures
         )
-        stored = StoredCheckpoint(receipt: receipt, layers: cloned.layers, modelState: request.modelState)
+        stored = StoredCheckpoint(receipt: receipt, layers: cloned.layers)
         return receipt
     }
 
@@ -238,11 +238,11 @@ public final class PrefillTailCheckpointBridge {
             )
             let restored = try Self.captureLayers(snapshot.layers, boundaryOffset: snapshot.receipt.metadata.offset)
             try Self.validateStoredIntegrity(
-                StoredCheckpoint(receipt: snapshot.receipt, layers: restored.layers, modelState: snapshot.modelState)
+                StoredCheckpoint(receipt: snapshot.receipt, layers: restored.layers)
             )
             reducer.recordResolvedAccess(tailHit: true)
             return PrefillTailRestoreResult(
-                layers: restored.layers, modelState: snapshot.modelState,
+                layers: restored.layers, modelState: nil,
                 receipt: snapshot.receipt, deltaSuffixTokens: suffix
             )
         } catch {

@@ -440,3 +440,44 @@ extension W48PrefillTailBridgeTests {
         }
     }
 }
+
+extension W48PrefillTailBridgeTests {
+    @Test("Opaque model state cannot bypass the byte budget or replace the last valid checkpoint")
+    func rejectOpaqueStateBeforeInstall() throws {
+        let bridge = PrefillTailCheckpointBridge()
+        let identity = PrefillTailSlotIdentity(
+            namespace: "state", epoch: 1, cacheFence: 2, family: .swaHybrid, strideKind: .fixedStep
+        )
+        let prefix = Array(1 ... 8)
+        let boundary = PrefillTailBoundary(offset: 8, stride: 4)
+        let cache = KVCacheSimple()
+        cache.state = [MLXArray.ones([1, 1, 8, 2]), MLXArray.ones([1, 1, 8, 2])]
+        let policy = PrefillTailCapturePolicy(budget: PrefillTailBudget(byteBudget: 512))
+        let request = PrefillTailCaptureRequest(identity: identity, promptTokens: prefix, boundary: boundary, cache: [cache])
+        let first = try bridge.capture(request, policy: policy)
+        let telemetry = bridge.telemetry
+        #expect(telemetry.tailBytes == 128)
+        let key = LMOutput.Key<MLXArray>("handoff")
+        var state = LMOutput.State()
+        let tensor = MLXArray.ones([65_536])
+        state[key] = tensor
+        let unsafe = PrefillTailCaptureRequest(
+            identity: identity, promptTokens: prefix, boundary: boundary, cache: [cache], modelState: state
+        )
+        #expect(throws: PrefillTailBridgeError.unsupportedModelState) {
+            _ = try bridge.capture(unsafe, policy: policy)
+        }
+        tensor[0] = MLXArray(Float(42))
+        #expect(bridge.telemetry == telemetry)
+        let lookup = PrefillTailLookupRequest(
+            namespace: "state", promptTokens: prefix + [9, 10, 11],
+            context: PrefillTailExecutionContext(epoch: 1, cacheFence: 2, family: .swaHybrid),
+            schedule: Self.fixedStride4
+        )
+        let restored = try #require(try bridge.restore(for: lookup))
+        #expect(restored.receipt == first)
+        #expect(restored.modelState == nil)
+        let next = try bridge.capture(request, policy: policy)
+        #expect(next.generationID == first.generationID + 1)
+    }
+}
