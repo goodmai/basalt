@@ -44,10 +44,11 @@ struct W40FastQTIPConverterTests {
 
         let lowerMax = abs(tril(chol.u, k: -1)).max()
         let damp = maximum(Float(1e-6), Float(0.01) * diagonal(hRot).mean())
-        let reconDiff = abs(matmul(chol.u, chol.u.T) - (hRot + eye(n, dtype: .float32) * damp)).max()
-        eval(lowerMax, reconDiff)
+        let expectedDamped = hRot + eye(n, dtype: .float32) * damp
+        let reconDiff = Self.reconstructionError(chol.u, expected: expectedDamped)
+        eval(lowerMax)
         #expect(lowerMax.item(Float.self) == 0)
-        #expect(reconDiff.item(Float.self) < 1e-3)
+        #expect(reconDiff < 1e-3)
 
         let (wNorm, _) = QTIPQuantizer.prepareNormalizedWeight(weight: w, rhtIn: rhtIn, rhtOut: rhtOut)
         let pStrip = QTIPQuantizer.encodeBlockLDLQ(wNorm: wNorm, factors: chol, tlut: tlut, rate: rate, panelStrips: 1)
@@ -87,11 +88,11 @@ struct W40FastQTIPConverterTests {
         let uDiff = abs(cholFromBlocks.u - cholFromFull.u).max()
         let damp = maximum(Float(1e-6), Float(0.01) * diagonal(blockH, axis1: 1, axis2: 2).mean())
         let expectedDamped = blockH + eye(blockCols, dtype: .float32).reshaped(1, blockCols, blockCols) * damp
-        let reconDiff = abs(matmul(cholFromBlocks.u, cholFromBlocks.u.swappedAxes(1, 2)) - expectedDamped).max()
-        eval(lowerMax, uDiff, reconDiff)
+        let reconDiff = Self.reconstructionError(cholFromBlocks.u, expected: expectedDamped)
+        eval(lowerMax, uDiff)
         #expect(lowerMax.item(Float.self) == 0)
         #expect(uDiff.item(Float.self) < 1e-4)
-        #expect(reconDiff.item(Float.self) < 1e-3)
+        #expect(reconDiff < 1e-3)
 
         let (wNorm, _) = QTIPQuantizer.prepareNormalizedWeight(weight: w, rhtIn: rhtIn, rhtOut: rhtOut)
         let batchedPacked = QTIPQuantizer.encodeBlockLDLQ(
@@ -161,6 +162,22 @@ struct W40FastQTIPConverterTests {
 }
 
 extension W40FastQTIPConverterTests {
+    @Test("QTIP residual detects factor error hidden by a float32 product")
+    func reconstructionErrorRetainsLowBits() {
+        let factor = MLXArray([Float(512.125)], [1, 1])
+        let target = MLXArray([Float(262272)], [1, 1])
+        #expect(Self.reconstructionError(factor, expected: target) == 0.015625)
+    }
+
+    private static func reconstructionError(_ u: MLXArray, expected: MLXArray) -> Double {
+        eval(u, expected)
+        let factor = u.asType(.float64, stream: .cpu)
+        let transposed = factor.swappedAxes(-1, -2, stream: .cpu)
+        let product = matmul(factor, transposed, stream: .cpu)
+        let diff = subtract(product, expected.asType(.float64, stream: .cpu), stream: .cpu)
+        return abs(diff, stream: .cpu).max(stream: .cpu).item(Double.self)
+    }
+
     private static func correlatedProblem(
         rows m: Int, cols n: Int, samples: Int, seed: UInt64
     ) -> (w: MLXArray, xRaw: MLXArray) {

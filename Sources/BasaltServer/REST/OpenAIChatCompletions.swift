@@ -5,7 +5,7 @@ import BasaltCore
 extension OpenAIController {
     @Sendable
     func chatCompletions(request: Request, context: BasicRequestContext) async throws -> Response {
-        let pipeline = self.pipeline(source: "openai-chat", endpoint: "/v1/chat/completions")
+        let pipeline = self.pipeline(source: RequestOrigin.openAIChat, endpoint: "/v1/chat/completions")
         return try await pipeline.handleBuffer(request) { buffer in
             let parsed = try pipeline.fastRead(from: buffer, failure: "Cannot decode request")
             let dto = parsed.dto
@@ -33,7 +33,7 @@ extension OpenAIController {
                 sampling: sampling,
                 reasoningEffort: dto.reasoningEffort, tools: tools, thinkingBudget: dto.thinkingBudget,
                 responseFormat: format, model: dto.model, stream: stream,
-                enableThinking: dto.thinkingSwitch, reservesThinking: true,
+                enableThinking: dto.thinkingSwitch,
                 imageTokenBudget: dto.imageTokenBudget, imageDetailBudget: detailBudget,
                 templateVerification: dto.chatTemplateKwargs?.verification, assistantPrefix: dto.assistantPrefix,
                 controlTokenPolicy: controlTokenPolicy,

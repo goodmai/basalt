@@ -138,6 +138,13 @@ package enum MACaQMath {
 }
 
 extension MACaQMath {
+    private static func mxfp4BlockScale(_ e8m0: MLXArray) -> MLXArray {
+        let exponent = e8m0.asType(.uint32)
+        let finite = which(exponent .== UInt32(0), MLXArray(UInt32(0x0040_0000)), exponent << UInt32(23))
+        let bits = which(exponent .== UInt32(255), MLXArray(Float.nan.bitPattern), finite)
+        return bits.view(dtype: .float32).expandedDimensions(axis: -1)
+    }
+
     package static func mxfp4RTNSignedIndex(
         weight: MLXArray,
         exponentOffset: Int = 0
@@ -149,7 +156,8 @@ extension MACaQMath {
         let amax = maximum(abs(grouped).max(axis: -1, keepDims: true), Float(1e-20))
         let rawExp = floor(log2(amax)) - Float(2.0) + Float(exponentOffset)
         let clampedExp = clip(rawExp, min: Float(-127.0), max: Float(127.0))
-        let scale = pow(MLXArray(Float(2.0)), clampedExp)
+        let e8m0 = (clampedExp.squeezed(axis: -1) + Float(127.0)).asType(.uint8)
+        let scale = mxfp4BlockScale(e8m0)
         let scaledAbs = abs(grouped) / scale
         let c1 = (scaledAbs .> Float(0.25)).asType(.int32)
         let c2 = (scaledAbs .>= Float(0.75)).asType(.int32)
@@ -165,7 +173,6 @@ extension MACaQMath {
             MLXArray(Int32(7)),
             which(neg, Int32(7) - mag, Int32(7) + mag)
         ).reshaped(rows, cols)
-        let e8m0 = clip(clampedExp.squeezed(axis: -1) + Float(127.0), min: Float(0), max: Float(254)).asType(.uint8)
         let scaleElem = broadcast(scale, to: [rows, blocks, mxfp4BlockSize]).reshaped(rows, cols)
         return (sidx, e8m0, scaleElem)
     }
@@ -234,7 +241,7 @@ extension MACaQMath {
             MLXArray(Int32(7)),
             which(neg, Int32(7) - mag, Int32(7) + mag))
         let e8 = scales.asType(.uint8)
-        let blockScale = pow(MLXArray(Float(2.0)), e8.asType(.float32) - Float(127.0)).expandedDimensions(axis: -1)
+        let blockScale = mxfp4BlockScale(e8)
         let scaleElem = broadcast(blockScale, to: [rows, blocks, mxfp4BlockSize]).reshaped(rows, cols)
         return (sidx, e8, scaleElem)
     }

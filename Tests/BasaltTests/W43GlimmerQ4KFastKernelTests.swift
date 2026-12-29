@@ -79,6 +79,35 @@ private enum W43Q4KFixture {
             #expect(telemetry.apple9PrefillHits == 1 && telemetry.fallbackHits == 0)
             let entry = try #require(registry.snapshot().kernels.first)
             #expect(entry.category == "gguf" && entry.uses64BitOffsets && entry.hitCount == 1)
+        } else {
+            #expect(telemetry.fallbackHits == 1)
+            #expect(telemetry.q4KVerifyHits == 0 && telemetry.apple9PrefillHits == 0)
+            #expect(registry.snapshot().kernels.isEmpty)
+        }
+    }
+
+    static func checkQ4KRows(_ xFull: MLXArray, outputs n: Int, rows: [Int]) throws {
+        let k = xFull.dim(1)
+        let bytes = GGUFKernelTests.blocks(.q4K, count: n * (k / 256), seed: UInt64(k * 97 + n), scale: 0.004)
+        let packed = GGUFKernelTests.packed(bytes, rows: n)
+        let refFull = GGUFKernels.matmul(xFull.asType(.float32), packed, type: .q4K, columns: k)
+        for m in rows {
+            let x = xFull[0 ..< m, 0...]
+            let registry = NativeKernelStatusRegistry()
+            let (actual, telemetry) = GGUFGlimmerFastKernels.withTelemetryScope(registry: registry) {
+                GGUFGlimmerFastKernels.linear(x, packed: packed, type: .q4K)
+            }
+            try #require(actual.shape == [m, n] && actual.dtype == x.dtype)
+            try expectQ4KTelemetry(telemetry, registry: registry, rows: m, outputs: n)
+            let label = "q4K \(x.dtype) M=\(m) N=\(n) K=\(k)"
+            if m > 16 && !GGUFGlimmerFastKernels.isApple9OrNewer() {
+                let weights = GGUFKernels.dequantize(packed, type: .q4K, columns: k, dtype: x.dtype)
+                let native = MLX.matmul(x, weights.T)
+                #expect(isFinite(actual).all().item(Bool.self), "\(label) non-finite fallback")
+                #expect((actual .== native).all().item(Bool.self), "\(label) native fallback")
+            } else {
+                checkParity(actual: actual, reference: refFull[0 ..< m, 0...], dtype: x.dtype, label: label)
+            }
         }
     }
 
@@ -127,25 +156,7 @@ struct W43GlimmerQ4KFastKernelTests {
             let outputsList = k == 256 ? W43Q4KFixture.nDims : [1, 17, 33, 256, 512]
             let xFull = W43Q4KFixture.makeInput(rows: 32, columns: k, dtype: dtype, seed: k)
             for n in outputsList {
-                let bytes = GGUFKernelTests.blocks(.q4K, count: n * (k / 256), seed: UInt64(k * 97 + n), scale: 0.004)
-                let packed = GGUFKernelTests.packed(bytes, rows: n)
-                let refFull = GGUFKernels.matmul(xFull.asType(.float32), packed, type: .q4K, columns: k)
-                eval(refFull)
-                for m in W43Q4KFixture.rowCounts {
-                    let x = xFull[0 ..< m, 0...]
-                    let registry = NativeKernelStatusRegistry()
-                    let (actual, telemetry) = GGUFGlimmerFastKernels.withTelemetryScope(registry: registry) {
-                        GGUFGlimmerFastKernels.linear(x, packed: packed, type: .q4K)
-                    }
-                    #expect(actual.shape == [m, n] && actual.dtype == dtype)
-                    W43Q4KFixture.checkParity(
-                        actual: actual,
-                        reference: refFull[0 ..< m, 0...],
-                        dtype: dtype,
-                        label: "q4K \(dtype) M=\(m) N=\(n) K=\(k)"
-                    )
-                    try W43Q4KFixture.expectQ4KTelemetry(telemetry, registry: registry, rows: m, outputs: n)
-                }
+                try W43Q4KFixture.checkQ4KRows(xFull, outputs: n, rows: W43Q4KFixture.rowCounts)
             }
         }
     }
@@ -422,5 +433,20 @@ extension W43GlimmerQ4KFastKernelTests {
         let badConfs = DFlashSidecarAdapter.selectedTokenConfidences(tokens: badTokens, logits: badLogits)
         #expect(badConfs == [0.0, 0.0, 0.0])
         #expect(DFlashSidecarAdapter.selectedTokenConfidences(tokens: MLXArray.zeros([1, 0], dtype: .int32), logits: logits3D).isEmpty)
+    }
+}
+
+extension W43GlimmerQ4KFastKernelTests {
+    @Test(
+        "Q4_K prefill without Apple9 uses the native weight dtype and records only a fallback",
+        arguments: [DType.float16, .bfloat16, .float32]
+    )
+    func nativePrefillFallback(dtype: DType) throws {
+        guard Device.defaultDevice() == .gpu else { return }
+        let x = W43Q4KFixture.makeInput(rows: 17, columns: 1024, dtype: dtype, seed: 1024)
+        try GGUFGlimmerFastKernels.$forceApple9Override.withValue(false) {
+            try #require(!GGUFGlimmerFastKernels.isApple9OrNewer())
+            try W43Q4KFixture.checkQ4KRows(x, outputs: 256, rows: [17])
+        }
     }
 }

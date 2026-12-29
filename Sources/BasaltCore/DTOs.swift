@@ -180,7 +180,7 @@ public struct GenerationRequest: Codable, Sendable {
     public func withOrigin(_ origin: RequestOrigin) -> GenerationRequest {
         var copy = self
         copy.origin = origin
-        return copy
+        return copy.respectingCompletionBudget
     }
 
     public func withKVPrecision(_ kvPrecision: KVPrecision?) -> GenerationRequest {
@@ -265,7 +265,7 @@ public struct GenerationRequest: Codable, Sendable {
         var validated = self
         validated.maxTokens = maxT
         if let budget = validated.thinkingBudget, budget > maxT { validated.thinkingBudget = maxT }
-        return validated
+        return validated.respectingCompletionBudget
     }
 
     public var requestDisablesThinking: Bool {
@@ -305,7 +305,7 @@ extension GenerationRequest {
         if let answer = copy.answerTokenLimit, answer >= maxTokens {
             copy.answerTokenLimit = copy.reservedAnswerLimit(for: answer, within: maxTokens)
         }
-        return copy
+        return copy.respectingCompletionBudget
     }
 
     private func reservedAnswerLimit(for answer: Int, within ceiling: Int) -> Int {
@@ -317,11 +317,6 @@ extension GenerationRequest {
     }
 
     public var clientTokenLimit: Int? { answerTokenLimit ?? maxTokens }
-
-    public var effectiveThinkingBudget: Int? {
-        guard let answer = answerTokenLimit, let total = maxTokens else { return thinkingBudget }
-        return min(thinkingBudget ?? Int.max, max(0, total - answer - Self.thinkingTransitionHeadroom))
-    }
 }
 
 public enum ServiceRequestDetector: Sendable {

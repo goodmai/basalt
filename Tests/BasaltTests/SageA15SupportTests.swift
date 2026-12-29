@@ -334,9 +334,9 @@ struct SageA15CrossFeatureAuditTests {
         let resident = try #require(
             try await Qwen35MoEUnfusedLoader.loadContainer(from: unfused.directory, tokenizerLoader: ByteTokenizerLoader()))
         let expected = try await SageFixtureBuilder.evaluateModel(resident)
-
+        let host = ExpertStreamingParityTests.slotHost
         let streamed = try #require(try await ExpertStreamingLoader.loadContainer(
-            from: unfused.directory, streaming: ExpertStreaming(), tokenizerLoader: ByteTokenizerLoader()))
+            from: unfused.directory, streaming: ExpertStreaming(), host: host, tokenizerLoader: ByteTokenizerLoader()))
         let engine = MLXInferenceEngine(EngineConfiguration(expertPlacement: ExpertPlacementSettings(profile: profileURL.path)))
         await engine.record(.loadStarted(path: unfused.directory.path))
         await engine.attach(streamed, facts: ModelFacts(), epoch: await engine.modelEpoch)
@@ -352,7 +352,7 @@ struct SageA15CrossFeatureAuditTests {
 
         let halfCache = summary.expertBytes / 2
         let promoted = try #require(try await ExpertStreamingLoader.loadContainer(
-            from: unfused.directory, streaming: ExpertStreaming(cacheBytes: halfCache), tokenizerLoader: ByteTokenizerLoader()))
+            from: unfused.directory, streaming: ExpertStreaming(cacheBytes: halfCache), host: host, tokenizerLoader: ByteTokenizerLoader()))
         let key = ExpertProfileKey(modelDirectory: unfused.directory, config: ModelCache.config(at: unfused.directory))
         guard case .loaded(let savedProfile) = ExpertProfileFile.load(profileURL, key: key) else {
             Issue.record("expected saved profile from first NVFP4 run")

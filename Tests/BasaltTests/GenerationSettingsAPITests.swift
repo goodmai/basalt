@@ -279,23 +279,23 @@ struct ThinkingAnswerBudgetRESTTests {
         }
     }
 
-    @Test("Chat completions: max_tokens bounds the answer, the thinking budget and its transition are added to the engine's limit (#908)")
-    func chatCompletionsReserveThinking() async throws {
+    @Test("Chat completions count thinking and the transition inside the requested total (#1831)")
+    func chatCompletionsBoundTotal() async throws {
         let (app, engine) = try await base.app()
         let sent = { (body: String) async throws -> GenerationRequest in
             try await base.post(app, "/v1/chat/completions", body) { #expect($0.status == .ok) }
             return try #require(await engine.lastRequest)
         }
         let plain = try await sent(#"{"messages": [{"role": "user", "content": "hi"}], "max_tokens": 64}"#)
-        #expect(plain.answerTokenLimit == 64)
-        #expect(plain.maxTokens == 64 + GenerationRequest.defaultThinkingBudget + GenerationRequest.thinkingTransitionHeadroom)
-        #expect(plain.thinkingBudget == nil && plain.effectiveThinkingBudget == GenerationRequest.defaultThinkingBudget)
+        #expect(plain.answerTokenLimit == nil && plain.maxTokens == 64)
+        #expect(plain.requestDisablesThinking && plain.effectiveThinkingBudget == nil)
 
         let budgeted = try await sent(#"{"messages": [{"role": "user", "content": "hi"}], "max_completion_tokens": 84, "thinking_budget": 10}"#)
-        #expect(budgeted.answerTokenLimit == 84 && budgeted.maxTokens == 84 + 10 + 64 && budgeted.effectiveThinkingBudget == 10)
+        #expect(budgeted.answerTokenLimit == nil && budgeted.maxTokens == 84)
+        #expect(budgeted.requestDisablesThinking && budgeted.effectiveThinkingBudget == nil)
 
         let off = try await sent(#"{"messages": [{"role": "user", "content": "hi"}], "max_tokens": 64, "reasoning_effort": "none"}"#)
-        #expect(off.answerTokenLimit == 64 && off.maxTokens == plain.maxTokens)
+        #expect(off.answerTokenLimit == nil && off.maxTokens == plain.maxTokens && off.requestDisablesThinking)
     }
 
     @Test("Chat completions report reasoning_truncated in completion_tokens_details only when the thinking budget ran out (#908)")
