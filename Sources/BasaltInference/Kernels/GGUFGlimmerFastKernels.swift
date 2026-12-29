@@ -335,7 +335,7 @@ extension GGUFGlimmerFastKernels {
         if m <= 4 || (m <= 8 && small) {
             let mr = m <= 2 ? 2 : (m <= 4 ? 4 : 8)
             let nr = m <= 4 && !small ? 4 : 2
-            let groups = (n + 4 * nr - 1) / (4 * nr)
+            let groups = (n + 2 * nr - 1) / (2 * nr)
             record { state in
                 state.q4KVerifyHits += 1
                 state.q4KRegisterHits += 1
@@ -343,12 +343,14 @@ extension GGUFGlimmerFastKernels {
             return q4KRegisterKernel(
                 [x, weights],
                 template: [("T", x.dtype), ("MR", mr), ("NR", nr)],
-                grid: (32, 4 * groups, 1),
-                threadGroup: (32, 4, 1),
+                grid: (32, 2 * groups, 1),
+                threadGroup: (32, 2, 1),
                 outputShapes: [[m, n]],
                 outputDTypes: [x.dtype]
             )[0]
         }
+        let useHalf = x.dtype != .float32
+        let tileN = useHalf ? 64 : 32
         record { state in
             state.q4KVerifyHits += 1
             state.q4KMatrixHits += 1
@@ -358,8 +360,10 @@ extension GGUFGlimmerFastKernels {
             template: [
                 ("T", x.dtype),
                 ("MR", m <= 8 ? 8 : 16),
+                ("HALF_MMA", useHalf),
+                ("SCALE_X", x.dtype == .bfloat16),
             ],
-            grid: (128 * ((n + 31) / 32), 1, 1),
+            grid: (128 * ((n + tileN - 1) / tileN), 1, 1),
             threadGroup: (128, 1, 1),
             outputShapes: [[m, n]],
             outputDTypes: [x.dtype]
@@ -385,14 +389,12 @@ extension GGUFGlimmerFastKernels {
             if dims.rows == 1 { state.q4KPairedDecodeHits += 1 }
             else { state.q4KPairedVerifyHits += 1 }
         }
-        let rowsPerLane = dims.rows == 1 ? 4 : 2
-        let rowsPerGroup = 4 * rowsPerLane
-        let groups = (dims.outputs + rowsPerGroup - 1) / rowsPerGroup
+        let groups = (dims.outputs + 7) / 8
         return pairedDecodeKernel(
             [x, weights],
             template: [("T", x.dtype), ("MR", dims.rows)],
-            grid: (32, 4 * groups, 1),
-            threadGroup: (32, 4, 1),
+            grid: (32, 2 * groups, 1),
+            threadGroup: (32, 2, 1),
             outputShapes: [[dims.rows, dims.outputs]],
             outputDTypes: [x.dtype]
         )[0]

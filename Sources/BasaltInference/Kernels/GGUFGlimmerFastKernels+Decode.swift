@@ -82,56 +82,81 @@ extension GGUFGlimmerFastMSL {
         if (M < ulong(MR) || N == 0ul || blocks == 0ul) return;
         const uint sg = simdgroup_index_in_threadgroup;
         const uint lane = thread_index_in_simdgroup;
-        constexpr uint rowsPerLane = (MR == 1) ? 4u : 2u;
-        const ulong row = (ulong(threadgroup_position_in_grid.y) * 4ul + ulong(sg)) * ulong(rowsPerLane);
+        constexpr uint rowsPerLane = 4u;
+        const ulong row = (ulong(threadgroup_position_in_grid.y) * 2ul + ulong(sg)) * ulong(rowsPerLane);
         if (row >= N) return;
-        constexpr uint chunks = 4u / MR;
-        constexpr uint perGroup = 8u / chunks;
-        constexpr uint perBlock = 4u * perGroup;
-        const uint group = (lane / perGroup) % 4u;
-        const uint offset = (lane % perGroup) * 4u * chunks;
+        const uint group = (lane >> 1u) & 3u;
+        const uint offset = (lane & 1u) * 16u;
         const ulong q_off = ulong(16u + group * 32u + offset);
         float acc[MR][rowsPerLane] = {};
-        for (ulong block = ulong(lane / perBlock); block < blocks; block += ulong(32u / perBlock)) {
+        for (ulong block = ulong(lane >> 3u); block < blocks; block += 4ul) {
             const ulong col = block * 256ul + ulong(group * 64u + offset);
-            float4 xl[MR][chunks], xh[MR][chunks];
-            float lc[MR] = {}, hc[MR] = {};
-            #pragma unroll
-            for (uint t = 0u; t < MR; ++t) {
+            if constexpr (MR == 1) {
+                float4 xl[4], xh[4];
+                float lc = 0.0f, hc = 0.0f;
                 #pragma unroll
-                for (uint j = 0u; j < chunks; ++j) {
-                    const ulong xp = ulong(t) * K + col + ulong(j) * 4ul;
+                for (uint j = 0u; j < 4u; ++j) {
+                    const ulong xp = col + ulong(j) * 4ul;
                     const float4 lv = gguf_g_load_f4(x, xp);
                     const float4 hv = gguf_g_load_f4(x, xp + 32ul);
-                    lc[t] += (lv.x + lv.y) + (lv.z + lv.w);
-                    hc[t] += (hv.x + hv.y) + (hv.z + hv.w);
-                    xl[t][j] = lv.xzyw * float4(1.0f, 1.0f, 1.0f / 256.0f, 1.0f / 256.0f);
-                    xh[t][j] = hv.xzyw * float4(1.0f / 16.0f, 1.0f / 16.0f, 1.0f / 4096.0f, 1.0f / 4096.0f);
+                    lc += (lv.x + lv.y) + (lv.z + lv.w);
+                    hc += (hv.x + hv.y) + (hv.z + hv.w);
+                    xl[j] = lv.xzyw * float4(1.0f, 1.0f, 1.0f / 256.0f, 1.0f / 256.0f);
+                    xh[j] = hv.xzyw * float4(1.0f / 16.0f, 1.0f / 16.0f, 1.0f / 4096.0f, 1.0f / 4096.0f);
                 }
-            }
-            #pragma unroll
-            for (uint i = 0u; i < rowsPerLane; ++i) {
-                const ulong n = min(row + ulong(i), N - 1ul);
-                device const uchar* b = w + (n * blocks + block) * 144ul;
-                float ds0, ds1, dm0, dm1;
-                gguf_g_q4k_pair_scales(b, group, ds0, ds1, dm0, dm1);
-                uint q_words[chunks];
-                gguf_g_load_qs<chunks>(b + q_off, q_words);
-                float lo[MR] = {}, hi[MR] = {};
                 #pragma unroll
-                for (uint j = 0u; j < chunks; ++j) {
-                    const ushort2 z = as_type<ushort2>(q_words[j]);
-                    const float4 low = float4(ushort4(z & ushort2(15u), z & ushort2(0xf00u)));
-                    const float4 high = float4(ushort4(z & ushort2(240u), z & ushort2(0xf000u)));
+                for (uint i = 0u; i < rowsPerLane; ++i) {
+                    const ulong n = min(row + ulong(i), N - 1ul);
+                    device const uchar* b = w + (n * blocks + block) * 144ul;
+                    float ds0, ds1, dm0, dm1;
+                    gguf_g_q4k_pair_scales(b, group, ds0, ds1, dm0, dm1);
+                    const uint4 qv = gguf_g_load_u32x4(b + q_off);
+                    const uint qw[4] = { qv.x, qv.y, qv.z, qv.w };
+                    float lo = 0.0f, hi = 0.0f;
                     #pragma unroll
-                    for (uint t = 0u; t < MR; ++t) {
-                        lo[t] += dot(low, xl[t][j]);
-                        hi[t] += dot(high, xh[t][j]);
+                    for (uint j = 0u; j < 4u; ++j) {
+                        const ushort2 z = as_type<ushort2>(qw[j]);
+                        lo += dot(float4(ushort4(z & ushort2(15u), z & ushort2(0xf00u))), xl[j]);
+                        hi += dot(float4(ushort4(z & ushort2(240u), z & ushort2(0xf000u))), xh[j]);
                     }
+                    acc[0][i] = fma(ds0, lo, fma(ds1, hi, fma(dm0, lc, fma(dm1, hc, acc[0][i]))));
+                }
+            } else {
+                float ds0[rowsPerLane], ds1[rowsPerLane], dm0[rowsPerLane], dm1[rowsPerLane];
+                uint4 qv[rowsPerLane];
+                #pragma unroll
+                for (uint i = 0u; i < rowsPerLane; ++i) {
+                    const ulong n = min(row + ulong(i), N - 1ul);
+                    device const uchar* b = w + (n * blocks + block) * 144ul;
+                    gguf_g_q4k_pair_scales(b, group, ds0[i], ds1[i], dm0[i], dm1[i]);
+                    qv[i] = gguf_g_load_u32x4(b + q_off);
                 }
                 #pragma unroll
                 for (uint t = 0u; t < MR; ++t) {
-                    acc[t][i] = fma(ds0, lo[t], fma(ds1, hi[t], fma(dm0, lc[t], fma(dm1, hc[t], acc[t][i]))));
+                    const ulong xbase = ulong(t) * K + col;
+                    float4 xl[4], xh[4];
+                    float lc = 0.0f, hc = 0.0f;
+                    #pragma unroll
+                    for (uint j = 0u; j < 4u; ++j) {
+                        const float4 lv = gguf_g_load_f4(x, xbase + ulong(j) * 4ul);
+                        const float4 hv = gguf_g_load_f4(x, xbase + 32ul + ulong(j) * 4ul);
+                        lc += (lv.x + lv.y) + (lv.z + lv.w);
+                        hc += (hv.x + hv.y) + (hv.z + hv.w);
+                        xl[j] = lv.xzyw * float4(1.0f, 1.0f, 1.0f / 256.0f, 1.0f / 256.0f);
+                        xh[j] = hv.xzyw * float4(1.0f / 16.0f, 1.0f / 16.0f, 1.0f / 4096.0f, 1.0f / 4096.0f);
+                    }
+                    #pragma unroll
+                    for (uint i = 0u; i < rowsPerLane; ++i) {
+                        const uint qw[4] = { qv[i].x, qv[i].y, qv[i].z, qv[i].w };
+                        float lo = 0.0f, hi = 0.0f;
+                        #pragma unroll
+                        for (uint j = 0u; j < 4u; ++j) {
+                            const ushort2 z = as_type<ushort2>(qw[j]);
+                            lo += dot(float4(ushort4(z & ushort2(15u), z & ushort2(0xf00u))), xl[j]);
+                            hi += dot(float4(ushort4(z & ushort2(240u), z & ushort2(0xf000u))), xh[j]);
+                        }
+                        acc[t][i] = fma(ds0[i], lo, fma(ds1[i], hi, fma(dm0[i], lc, fma(dm1[i], hc, acc[t][i]))));
+                    }
                 }
             }
         }

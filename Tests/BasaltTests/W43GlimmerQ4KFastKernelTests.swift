@@ -193,6 +193,38 @@ struct W43GlimmerQ4KFastKernelTests {
         }
     }
 
+    @Test("Mixed dynamic range BF16 rows with large cancellation ([1e-4, 120000, -70000, -50000]) preserve parity across M=1,3,5,8,16 (#1790, #228)")
+    func mixedDynamicRangeBF16CancellationParity() throws {
+        let outputs = 260
+        let columns = 256
+        let bytes = W43Q4KFixture.makeUnitScaleQ4KBytes(outputs: outputs, columns: columns)
+        let packed = GGUFKernelTests.packed(bytes, rows: outputs)
+        let dense = GGUFKernelTests.dense(bytes, .q4K, rows: outputs, columns: columns)
+        var rowVals = [Float](repeating: 0.0, count: columns)
+        rowVals[0] = 1e-4
+        rowVals[1] = 120_000.0
+        rowVals[2] = -70_000.0
+        rowVals[3] = -50_000.0
+        rowVals[64] = 120_000.0
+        rowVals[65] = -70_000.0
+        rowVals[66] = 1e-4
+        for m in [1, 3, 5, 8, 16] {
+            var flat: [Float] = []
+            flat.reserveCapacity(m * columns)
+            for _ in 0 ..< m { flat.append(contentsOf: rowVals) }
+            let x = MLXArray(flat, [m, columns]).asType(.bfloat16)
+            let refCPU = MLX.matmul(x.asType(.float32), dense.T)
+            let actual = GGUFGlimmerFastKernels.linear(x, packed: packed, type: .q4K)
+            W43Q4KFixture.checkParity(
+                actual: actual,
+                reference: refCPU,
+                dtype: .bfloat16,
+                prefill: false,
+                label: "mixed cancellation M=\(m)"
+            )
+        }
+    }
+
     @Test("TinyModel MuseGlimmer30BScale with native Q4_K weights matches M=1 sequential decode against M=2,4,8,16 batch logits and greedy token IDs (#1790, #228)")
     func tinyMuseGlimmerSequentialVsBatchQ4KParity() throws {
         let model = try #require(try TinyModel.make(.museGlimmer30BScale) as? MuseGlimmerTextModel)
