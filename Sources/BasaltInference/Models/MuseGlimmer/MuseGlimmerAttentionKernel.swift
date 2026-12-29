@@ -18,11 +18,13 @@ package struct MuseGlimmerGQAPositions {
     package let queryPositions: MLXArray
     package let keyPositions: MLXArray
     package let validKeyLengths: MLXArray
+    package let splitKeyCount: Int?
 
-    package init(queryPositions: MLXArray, keyPositions: MLXArray, validKeyLengths: MLXArray) {
+    package init(queryPositions: MLXArray, keyPositions: MLXArray, validKeyLengths: MLXArray, splitKeyCount: Int? = nil) {
         self.queryPositions = queryPositions
         self.keyPositions = keyPositions
         self.validKeyLengths = validKeyLengths
+        self.splitKeyCount = splitKeyCount
     }
 }
 
@@ -209,7 +211,9 @@ extension MuseGlimmerGQAAttentionKernel {
         let (numKVHeads, keyLen) = (keys.dim(1), keys.dim(2))
         guard let kpStride = validatePositions(positions, batch: batch, keyLen: keyLen) else { return nil }
         let totalGroups = numKVHeads * (requiredGQARatio / headsPerThreadgroup)
-        let splits = computeSplits(batch: batch, totalGroups: totalGroups, keyLen: keyLen)
+        let splitKeyCount = positions.splitKeyCount ?? keyLen
+        guard splitKeyCount > 0, splitKeyCount <= Int(Int32.max) else { return nil }
+        let splits = computeSplits(batch: batch, totalGroups: totalGroups, keyLen: splitKeyCount)
         guard batch <= Int(Int32.max) / max(1, splits) else { return nil }
         return DispatchPlan(
             batch: batch, numHeads: numHeads, numKVHeads: numKVHeads, keyLen: keyLen,
@@ -225,7 +229,7 @@ extension MuseGlimmerGQAAttentionKernel {
         let qPos = positions.queryPositions.ndim == 2 ? positions.queryPositions.reshaped(plan.batch) : positions.queryPositions
         let shapes = MLXArray([
             Int32(plan.batch), Int32(plan.numHeads), Int32(plan.numKVHeads), Int32(plan.keyLen),
-            Int32(plan.splits), Int32(plan.keyPosStride), plan.windowArg, Int32(0),
+            Int32(plan.splits), Int32(plan.keyPosStride), plan.windowArg, Int32(positions.splitKeyCount ?? plan.keyLen),
         ])
         let params = MLXArray([plan.scale, 0, 0, 0, 0, 0, 0, 0])
         let tg = simdGroupsPerThreadgroup * 32

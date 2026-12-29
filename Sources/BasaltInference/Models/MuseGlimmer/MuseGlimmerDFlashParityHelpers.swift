@@ -206,15 +206,13 @@ package enum MuseGlimmerParityAttention {
         spec: MuseGlimmerGQAAttentionSpec
     ) -> CacheStepView? {
         guard queryLen <= swa.maxVerifyTokens else { return nil }
-        let prevCap = swa.decodeBuffers?.keys.dim(2) ?? 0
         let prevOffset = swa.offset
         let prevValid = swa.retainedKeyCount
-        let wasWrapped = prevCap > 0 && prevCap == swa.ringCapacity && swa.activeScanLength == swa.ringCapacity
+        let wasWrapped = swa.activeScanLength == swa.ringCapacity
         guard let view = swa.appendForDecode(keys: keys, values: values) else { return nil }
         let bufCap = view.keys.dim(2)
         let effWin = spec.windowSize.map { min($0, swa.window) } ?? swa.window
         let winArg: Int32 = effWin > Int(Int32.max) ? -1 : Int32(effWin)
-        let grewDuringStep = prevCap > 0 && !wasWrapped && bufCap > prevCap
         var qPos: [Int32] = []
         var vLens: [Int32] = []
         var kLims: [Int] = []
@@ -222,7 +220,7 @@ package enum MuseGlimmerParityAttention {
         for t in 0 ..< queryLen {
             qPos.append(Int32(prevOffset + t))
             vLens.append(Int32(wasWrapped ? bufCap : min(bufCap, prevValid + t + 1)))
-            kLims.append((grewDuringStep && prevValid + t + 1 <= prevCap) ? prevCap : bufCap)
+            kLims.append(swa.splitKeyCount(at: prevOffset + t))
         }
         return CacheStepView(
             keys: view.keys, values: view.values, keyPositions: view.positions.keyPositions,

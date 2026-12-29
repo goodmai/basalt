@@ -314,16 +314,16 @@ public final class MuseGlimmerTextModel: Module, LLMModel, KVCacheDimensionProvi
 
     public func prepare() throws {
         var changed = false
-        for layer in model.layers where layer.prepareFusedPacks(installViews: true) {
-            changed = true
-            Memory.clearCache()
-        }
         if model.cpuEmbedOffloadDecision == nil {
             let snapshot = MuseGlimmerCPUEmbedOffload.liveMemorySnapshot(for: self)
             if MuseGlimmerCPUEmbedOffload.shouldOffload(for: self, memory: snapshot) {
                 model.setCPUEmbedOffloadDecision(MuseGlimmerCPUEmbedOffload.evaluatePolicy(for: self, memory: snapshot))
                 changed = true
             }
+        }
+        for layer in model.layers where layer.prepareFusedPacks(installViews: true) {
+            changed = true
+            Memory.clearCache()
         }
         if changed { compiledHead.invalidate() }
     }

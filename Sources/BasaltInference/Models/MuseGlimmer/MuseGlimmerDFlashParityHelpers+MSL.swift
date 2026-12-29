@@ -269,7 +269,7 @@ enum MuseGlimmerParityAttentionMSL {
         const int NS = basalt_load_i32(splits_buf, ulong(q_idx));
         if (sp >= NS) { return; }
         const ulong uQ = ulong(Q), uH = ulong(H), uK = ulong(K), uD = ulong(HEAD_DIM), uMNS = ulong(MAX_NS);
-        const ulong uKt = ulong(metal::min(K, basalt_load_i32(k_limits, ulong(q_idx))));
+        const ulong uKt = ulong(basalt_load_i32(k_limits, ulong(q_idx)));
         const ulong pos_start = (uKt * ulong(sp)) / ulong(NS);
         const ulong pos_end = (uKt * ulong(sp + 1)) / ulong(NS);
         if (pos_start >= pos_end) {
@@ -299,7 +299,7 @@ enum MuseGlimmerParityAttentionMSL {
         }
         const ulong span = pos_end - pos_start;
         const ulong t_start = pos_start + (span * ulong(sg)) / ulong(NSG);
-        const ulong t_end = pos_start + (span * ulong(sg + 1)) / ulong(NSG);
+        const ulong t_end = metal::min(uK, pos_start + (span * ulong(sg + 1)) / ulong(NSG));
         const ulong kv_row = ulong(kv_head) * uK;
         for (ulong pos = t_start; pos < t_end; ++pos) {
             const int k_pos = basalt_load_i32(k_pos_buf, pos);

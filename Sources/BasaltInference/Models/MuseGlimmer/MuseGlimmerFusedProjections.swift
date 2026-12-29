@@ -1,3 +1,4 @@
+import BasaltCore
 import Foundation
 import MLX
 import MLXLMCommon
@@ -17,6 +18,7 @@ package final class MuseGlimmerFusedLinearGroup: CompiledTraceInvalidating {
         case unprepared
         case preparing
         case quantized(module: QuantizedLinear, splits: [Int])
+        case gguf(module: GGUFLinear, splits: [Int])
         case dense(module: Linear, splits: [Int])
         case sharedWHT(anchor: Int, sharedMask: [Bool])
         case polymorphic
@@ -29,12 +31,17 @@ package final class MuseGlimmerFusedLinearGroup: CompiledTraceInvalidating {
 
     package init() {}
 
-    package var traceState: [Module] {
+    private var fusedProjection: (module: Linear, splits: [Int])? {
         switch mode {
-        case .quantized(let module, _): [module]
-        case .dense(let module, _): [module]
-        case .unprepared, .preparing, .sharedWHT, .polymorphic: []
+        case .quantized(let module, let splits): (module, splits)
+        case .gguf(let module, let splits): (module, splits)
+        case .dense(let module, let splits): (module, splits)
+        case .unprepared, .preparing, .sharedWHT, .polymorphic: nil
         }
+    }
+
+    package var traceState: [Module] {
+        fusedProjection.map { [$0.module] } ?? []
     }
 
     package func invalidateFusedCache() {
@@ -63,6 +70,9 @@ package final class MuseGlimmerFusedLinearGroup: CompiledTraceInvalidating {
         if let packed = Self.tryBuildQuantized(linears, maxStackedBytes: maxStackedBytes, allowViewSharing: shareViews) {
             return commitPacked(.quantized(module: packed.fused, splits: packed.splits), views: packed.views, installViews: installViews)
         }
+        if let packed = Self.tryBuildGGUF(linears, maxStackedBytes: maxStackedBytes, allowViewSharing: shareViews) {
+            return commitPacked(.gguf(module: packed.fused, splits: packed.splits), views: packed.views, installViews: installViews)
+        }
         if let packed = Self.tryBuildDense(linears, maxStackedBytes: maxStackedBytes, allowViewSharing: shareViews) {
             return commitPacked(.dense(module: packed.fused, splits: packed.splits), views: packed.views, installViews: installViews)
         }
@@ -79,19 +89,15 @@ package final class MuseGlimmerFusedLinearGroup: CompiledTraceInvalidating {
         guard !training else { return linears.map { $0(x) } }
         if case .unprepared = mode { _ = prepare(linears) }
         guard x.ndim > 0, x.dim(-1) > 0, x.size > 0 else { return linears.map { $0(x) } }
-        let rows = x.size / x.dim(-1)
-        switch mode {
-        case .quantized(let module, let splits):
+        if let fused = fusedProjection {
+            let rows = x.size / x.dim(-1)
             guard rows >= 1, rows <= maxFusedRows else { return linears.map { $0(x) } }
-            return split(module(x), indices: splits, axis: -1)
-        case .dense(let module, let splits):
-            guard rows >= 1, rows <= maxFusedRows else { return linears.map { $0(x) } }
-            return split(module(x), indices: splits, axis: -1)
-        case .sharedWHT(let anchor, let sharedMask):
-            return projectSharedWHT(x, linears: linears, anchor: anchor, sharedMask: sharedMask)
-        case .unprepared, .preparing, .polymorphic:
-            return linears.map { $0(x) }
+            return split(fused.module(x), indices: fused.splits, axis: -1)
         }
+        if case .sharedWHT(let anchor, let sharedMask) = mode {
+            return projectSharedWHT(x, linears: linears, anchor: anchor, sharedMask: sharedMask)
+        }
+        return linears.map { $0(x) }
     }
 
     private func commitPacked(_ newMode: Mode, views: [Linear]?, installViews: (([Linear]) -> Void)?) -> Bool {
@@ -250,6 +256,122 @@ extension MuseGlimmerFusedLinearGroup {
             splits.append(running)
         }
         return splits
+    }
+}
+
+extension MuseGlimmerFusedLinearGroup {
+    private struct ValidatedGGUFGroup {
+        let type: GGMLType
+        let inputs: Int
+        let totalOutputs: Int
+        let totalBytes: Int
+    }
+
+    private static func tryBuildGGUF(
+        _ linears: [Linear],
+        maxStackedBytes: Int,
+        allowViewSharing: Bool
+    ) -> (fused: GGUFLinear, splits: [Int], views: [Linear]?)? {
+        let ggufType = ObjectIdentifier(GGUFLinear.self)
+        guard linears.allSatisfy({ ObjectIdentifier(type(of: $0)) == ggufType }) else { return nil }
+        let items = linears.compactMap { $0 as? GGUFLinear }
+        guard items.count == linears.count,
+              let validated = validateHomogeneousGGUF(items)
+        else { return nil }
+        if !allowViewSharing {
+            guard validated.totalBytes <= maxStackedBytes else { return nil }
+        }
+        let weight = contiguous(concatenated(items.map(\.weight), axis: 0))
+        eval(weight)
+        let fused = GGUFLinear(type: validated.type, outputs: validated.totalOutputs, inputs: validated.inputs)
+        do {
+            try fused.update(parameters: ModuleParameters.unflattened(["weight": weight]), verify: .all)
+        } catch {
+            return nil
+        }
+        fused.freeze()
+        fused.train(false)
+        let views: [Linear]?
+        if allowViewSharing {
+            guard let builtViews = buildGGUFViews(items: items, weight: weight) else { return nil }
+            views = builtViews
+        } else {
+            views = nil
+        }
+        return (fused, cumulativeSplits(items.map { $0.weight.dim(0) }), views)
+    }
+
+    private static func expectedGGUFRowBytes(for item: GGUFLinear) -> Int? {
+        let (blockElements, blockBytes) = item.type.block
+        guard item.inputs > 0, blockElements > 0, blockBytes > 0, item.inputs.isMultiple(of: blockElements) else {
+            return nil
+        }
+        let (expected, overflow) = (item.inputs / blockElements).multipliedReportingOverflow(by: blockBytes)
+        return !overflow && expected > 0 ? expected : nil
+    }
+
+    private static func validateHomogeneousGGUF(_ items: [GGUFLinear]) -> ValidatedGGUFGroup? {
+        guard items.count >= 2, let first = items.first,
+              let expectedRowBytes = expectedGGUFRowBytes(for: first)
+        else { return nil }
+        var totalOutputs = 0
+        var totalBytes = 0
+        for item in items {
+            guard isCompatibleGGUFItem(item, type: first.type, inputs: first.inputs, expectedRowBytes: expectedRowBytes) else {
+                return nil
+            }
+            let (nextOutputs, outOv) = totalOutputs.addingReportingOverflow(item.weight.dim(0))
+            let (nextBytes, byteOv) = totalBytes.addingReportingOverflow(item.weight.nbytes)
+            guard !outOv, !byteOv else { return nil }
+            totalOutputs = nextOutputs
+            totalBytes = nextBytes
+        }
+        let (_, spanOv) = totalOutputs.multipliedReportingOverflow(by: expectedRowBytes)
+        guard !spanOv, totalOutputs <= Int(Int32.max) else { return nil }
+        return ValidatedGGUFGroup(type: first.type, inputs: first.inputs, totalOutputs: totalOutputs, totalBytes: totalBytes)
+    }
+
+    private static func isCompatibleGGUFItem(
+        _ item: GGUFLinear,
+        type: GGMLType,
+        inputs: Int,
+        expectedRowBytes: Int
+    ) -> Bool {
+        item.bias == nil
+            && item.inputOrder == nil
+            && item.preScale == nil
+            && item.hadamardBlock == nil
+            && item.type == type
+            && item.inputs == inputs
+            && item.weight.ndim == 2
+            && item.weight.dtype == .uint8
+            && item.weight.dim(0) > 0
+            && item.weight.dim(1) == expectedRowBytes
+    }
+
+    private static func buildGGUFViews(items: [GGUFLinear], weight: MLXArray) -> [Linear]? {
+        var views: [Linear] = []
+        views.reserveCapacity(items.count)
+        var slices: [MLXArray] = []
+        slices.reserveCapacity(items.count)
+        var cursor = 0
+        for item in items {
+            let rows = item.weight.dim(0)
+            let end = cursor + rows
+            let view = GGUFLinear(type: item.type, outputs: rows, inputs: item.inputs)
+            do {
+                try view.update(parameters: ModuleParameters.unflattened(["weight": weight[cursor ..< end, 0...]]), verify: .all)
+            } catch {
+                return nil
+            }
+            view.freeze()
+            view.train(item.training)
+            views.append(view)
+            slices.append(view.weight)
+            cursor = end
+        }
+        eval(slices)
+        return views
     }
 }
 
