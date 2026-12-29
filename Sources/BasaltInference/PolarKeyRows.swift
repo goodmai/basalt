@@ -223,18 +223,25 @@ private let polarScoresKernel = MLXFast.metalKernel(
 )
 
 enum PolarGeometry {
-    static let halfSplitRoPE: Set<String> = ModelCapabilities.gaugeRoPEModelTypes.union([
-        "qwen3", "qwen3_moe", "qwen3_next", "qwen4", "qwen4_text", "qwen4_exp", "qwen4_exp_latent", "qwen4_edge", "qwen4_moe", "qwen4_moe_text", "lfm2", "lfm2_moe",
+    private static let qwen4 = Set(Qwen4Model.supportedModelTypes + Qwen4ExpModel.supportedModelTypes)
+    static let halfSplitRoPE = ModelCapabilities.gaugeRoPEModelTypes.union(qwen4).union([
+        "qwen3", "qwen3_moe", "qwen3_next", "lfm2", "lfm2_moe",
     ])
 
     static func rotatedDims(config: [String: Any]) -> Int? {
         let text = config["text_config"] as? [String: Any] ?? config
         guard let type = (text["model_type"] ?? config["model_type"]) as? String, halfSplitRoPE.contains(type) else { return nil }
         let parameters = text["rope_parameters"] as? [String: Any]
-        let factor = (parameters?["partial_rotary_factor"] ?? text["partial_rotary_factor"]) as? Double ?? 1
-        guard let heads = text["num_attention_heads"] as? Int, heads > 0 else { return nil }
-        let headDim = text["head_dim"] as? Int ?? ((text["hidden_size"] as? Int ?? 0) / heads)
-        let rotated = Int((Double(headDim) * factor).rounded())
-        return rotated > 0 && rotated.isMultiple(of: 2) && rotated <= headDim ? rotated : nil
+        let key = "partial_rotary_factor"
+        let factor: Any
+        if ModelCapabilities.gaugeRoPEModelTypes.contains(type) {
+            factor = (parameters ?? text)[key] ?? GaugeRoPELayout.qwen35PartialRotaryFactor
+        } else if qwen4.contains(type) {
+            let rope = parameters ?? text["rope_scaling"] as? [String: Any]
+            factor = text[key] ?? rope?[key] ?? Qwen4RopeParameters().partialRotaryFactor
+        } else {
+            factor = parameters?[key] ?? text[key] ?? 1
+        }
+        return RotaryDimensions.count(text: text, factor: factor)
     }
 }

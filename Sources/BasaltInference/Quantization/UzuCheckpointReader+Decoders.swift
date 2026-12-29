@@ -39,7 +39,11 @@ extension UzuCheckpointReader {
         let arranged = request.preserveInputOutputForEmbedding
             ? outputInput.swappedAxes(-1, -2)
             : outputInput
-        return arranged.dtype == request.dtype ? arranged : arranged.asType(request.dtype)
+        let result = arranged.dtype == request.dtype ? arranged : arranged.asType(request.dtype)
+        if request.spec.isD4S4, !MLX.all(MLX.isFinite(result)).item(Bool.self) {
+            throw .modelConfigurationInvalid(path: request.prefix, reason: "D4S4 output exceeds the requested precision")
+        }
+        return result
     }
 
     static func decodeToOutputInput(
@@ -55,7 +59,10 @@ extension UzuCheckpointReader {
             return applyOutputInputLayout(w, layout: layout)
         case .d4s4(let layout):
             return try decodeD4S4(prefix: prefix, layout: layout, hasImplicitHadamard: true, arrays: arrays, consumed: &consumed)
-        case .lattice(_, let layout):
+        case .lattice(let kind, let layout):
+            guard kind == "d4" else {
+                throw .modelConfigurationInvalid(path: prefix, reason: "Unsupported lattice kind")
+            }
             return try decodeD4S4(prefix: prefix, layout: layout, hasImplicitHadamard: false, arrays: arrays, consumed: &consumed)
         case .qtipGaussian, .qtipGaussianExperts:
             return try decodeQtipSpec(spec: spec, prefix: prefix, arrays: arrays, consumed: &consumed)
@@ -101,30 +108,63 @@ extension UzuCheckpointReader {
         arrays: [String: MLXArray],
         consumed: inout Set<String>
     ) throws(BasaltError) -> MLXArray {
-        let codes = try requireTensor(joinKey(prefix, "codes"), in: arrays, consumed: &consumed).asType(.uint8)
-        let rowScales = try requireTensor(joinKey(prefix, "row_scales"), in: arrays, consumed: &consumed).asType(.float32)
-        let ladderIndices = try requireTensor(joinKey(prefix, "ladder_indices"), in: arrays, consumed: &consumed).asType(.uint8)
-        let ladder = try requireTensor(joinKey(prefix, "ladder"), in: arrays, consumed: &consumed).asType(.float32)
-        let table = try requireTensor(joinKey(prefix, "table"), in: arrays, consumed: &consumed).asType(.int8)
-        guard codes.ndim == 2, ladderIndices.ndim == 2 else {
-            throw .modelConfigurationInvalid(path: prefix, reason: "D4S4 requires 2D codes and ladder_indices")
+        let codes = try requireTensor(joinKey(prefix, "codes"), in: arrays, consumed: &consumed)
+        let rowScales = try requireTensor(joinKey(prefix, "row_scales"), in: arrays, consumed: &consumed)
+        let ladderIndices = try requireTensor(joinKey(prefix, "ladder_indices"), in: arrays, consumed: &consumed)
+        let ladder = try requireTensor(joinKey(prefix, "ladder"), in: arrays, consumed: &consumed)
+        let table = try requireTensor(joinKey(prefix, "table"), in: arrays, consumed: &consumed)
+        guard codes.ndim == 2, codes.dtype == .uint8, codes.dim(0) > 0, codes.dim(1) > 0,
+              codes.dim(1) <= Int(Int32.max) / D4S4Constants.valuesPerCode,
+              codes.dim(1).isMultiple(of: D4S4Constants.columnsPerLadderIndexByte / D4S4Constants.valuesPerCode) else {
+            throw .modelConfigurationInvalid(path: prefix, reason: "Invalid D4S4 codes")
         }
         let rows = codes.dim(0)
-        let columns = ladderIndices.dim(1) * D4S4Constants.columnsPerLadderIndexByte
+        let columns = codes.dim(1) * D4S4Constants.valuesPerCode
+        guard rowScales.shape == [rows], NF4Metal.dtypes.contains(rowScales.dtype),
+              ladderIndices.shape == [rows, columns / D4S4Constants.columnsPerLadderIndexByte],
+              ladderIndices.dtype == .uint8, ladder.shape == [D4S4Constants.ladderSize],
+              NF4Metal.dtypes.contains(ladder.dtype), table.dtype == .int8,
+              table.shape == [D4S4Constants.codebookSize, D4S4Constants.valuesPerCode] else {
+            throw .modelConfigurationInvalid(path: prefix, reason: "Invalid D4S4 companions")
+        }
+        let factors = try loadD4S4Factors(
+            prefix, columns: columns, rotated: hasImplicitHadamard, arrays: arrays, consumed: &consumed)
         eval(codes, rowScales, ladderIndices, ladder, table)
         let payload = D4S4Payload(
             codes: codes.asArray(UInt8.self),
-            rowScales: rowScales.asArray(Float.self),
+            rowScales: rowScales.asType(.float32).asArray(Float.self),
             ladderIndices: ladderIndices.asArray(UInt8.self),
-            ladder: ladder.asArray(Float.self),
+            ladder: ladder.asType(.float32).asArray(Float.self),
             table: table.asArray(Int8.self),
             shape: D4S4Shape(rows: rows, columns: columns))
         var decoded = MLXArray(try D4S4MathCore.dequantizeRows(payload), [rows, columns])
-        if hasImplicitHadamard {
-            let factors = try requireTensor(joinKey(prefix, "output_hadamard_factors"), in: arrays, consumed: &consumed)
-            decoded = FusedKroneckerRHT.blockHadamardInverse(decoded, signs: factors, blockSize: 32)
+        if let factors {
+            decoded = FusedKroneckerRHT.blockHadamardInverse(
+                decoded, signs: factors, blockSize: D4S4Constants.hadamardBlockSize)
         }
         return applyOutputInputLayout(decoded, layout: layout)
+    }
+
+    private static func loadD4S4Factors(
+        _ prefix: String,
+        columns: Int,
+        rotated: Bool,
+        arrays: [String: MLXArray],
+        consumed: inout Set<String>
+    ) throws(BasaltError) -> MLXArray? {
+        let key = joinKey(prefix, "output_hadamard_factors")
+        guard rotated else {
+            guard arrays[key] == nil else {
+                throw .weightsCorrupted(path: key, reason: "Unexpected D4S4 Hadamard factors for unrotated lattice")
+            }
+            return nil
+        }
+        let factors = try requireTensor(key, in: arrays, consumed: &consumed)
+        guard factors.shape == [columns] else {
+            throw .weightsCorrupted(path: key, reason: "D4S4 Hadamard factors width mismatch")
+        }
+        try D4S4Storage.validateFactors(factors, path: key, headersOnly: false)
+        return factors
     }
 
     private static func decodeQtipSpec(

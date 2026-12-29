@@ -321,7 +321,7 @@ extension Qwen4Configuration {
 
 extension Qwen4Configuration {
     public var rotaryDim: Int {
-        Int(Float(headDim) * ropeParameters.partialRotaryFactor)
+        RotaryDimensions.count(headDim: headDim, factor: ropeParameters.partialRotaryFactor) ?? 0
     }
 
     public var effectiveOutputGateType: String {

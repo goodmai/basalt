@@ -41,7 +41,8 @@ enum D4S4NativeLoader {
                 path: path, expectsHadamard: expectsHadamard, dtype: dtype,
                 headersOnly: headersOnly, prepared: &prepared)
             prepared[path + ".weight"] = codes
-            _ = try storage(at: path, weights: prepared)
+            let group = try storage(at: path, weights: prepared)
+            if !headersOnly { try group.validateRange(dtype: dtype, path: path) }
         }
         for key in raw.keys {
             if let suffix = suffixes.first(where: { key.hasSuffix($0) }), specs[String(key.dropLast(suffix.count))] == nil {
@@ -83,19 +84,7 @@ enum D4S4NativeLoader {
         guard expectsHadamard else {
             throw BasaltError.weightsCorrupted(path: factorKey, reason: "unexpected D4S4 Hadamard factors for unrotated lattice")
         }
-        let validDType = NF4Metal.dtypes.contains(factors.dtype) || factors.dtype == .int8 || factors.dtype == .int32
-        guard factors.ndim == 1, factors.dim(0) > 0, validDType else {
-            throw BasaltError.weightsCorrupted(path: factorKey, reason: "invalid D4S4 Hadamard factors layout")
-        }
-        if !headersOnly {
-            let host = factors.asType(.float32)
-            eval(host)
-            for value in host.asArray(Float.self) {
-                guard value.isFinite, abs(abs(value) - 1) < 1e-5 else {
-                    throw BasaltError.weightsCorrupted(path: factorKey, reason: "D4S4 Hadamard factors must be +-1")
-                }
-            }
-        }
+        try D4S4Storage.validateFactors(factors, path: factorKey, headersOnly: headersOnly)
         if !NF4Metal.dtypes.contains(factors.dtype) {
             prepared[factorKey] = factors.asType(dtype)
         }
@@ -139,5 +128,40 @@ enum D4S4NativeLoader {
             throw BasaltError.weightsCorrupted(path: path, reason: "invalid D4S4 projection layout")
         }
         return storage
+    }
+}
+
+extension D4S4Storage {
+    static func validateFactors(_ factors: MLXArray, path: String, headersOnly: Bool) throws(BasaltError) {
+        let validDType = NF4Metal.dtypes.contains(factors.dtype) || factors.dtype == .int8 || factors.dtype == .int32
+        guard factors.ndim == 1, factors.dim(0) > 0, validDType else {
+            throw .weightsCorrupted(path: path, reason: "Invalid D4S4 Hadamard factors layout")
+        }
+        if headersOnly { return }
+        let signs = factors.asType(.float32).asArray(Float.self)
+        guard signs.allSatisfy({ abs($0.magnitude - 1) < 1e-5 }) else {
+            throw .weightsCorrupted(path: path, reason: "D4S4 Hadamard factors must be +-1")
+        }
+    }
+
+    fileprivate func validateRange(dtype: DType, path: String) throws(BasaltError) {
+        let steps = ladder.asType(.float32)
+        eval(rowScales, steps)
+        let peak = try D4S4MathCore.maximumScale(rows: rowScales.asArray(Float.self), ladder: steps.asArray(Float.self))
+        let limit: Float = switch dtype {
+        case .float16: Float(Float16.greatestFiniteMagnitude)
+        case .bfloat16: Float(bitPattern: 0x7F7F_0000)
+        default: Float.greatestFiniteMagnitude
+        }
+        let width = hadamardFactors == nil ? 1 : D4S4Constants.hadamardBlockSize
+        guard peak * 128 * Float(width) >= limit else { return }
+        let batch = max(1, 262_144 / shape.1)
+        for start in stride(from: 0, to: shape.0, by: batch) {
+            let range = start ..< min(shape.0, start + batch)
+            let tile = values(rows: MLXArray(range.map(Int32.init)), dtype: dtype)
+            guard MLX.all(MLX.isFinite(tile)).item(Bool.self) else {
+                throw .weightsCorrupted(path: path, reason: "D4S4 weight overflow")
+            }
+        }
     }
 }
