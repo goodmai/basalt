@@ -8,7 +8,7 @@ import Testing
 @testable import BasaltCore
 @testable import BasaltInference
 
-private enum HYV4FlashParityQuantMode: String, CaseIterable, Sendable {
+enum HYV4FlashParityQuantMode: String, CaseIterable, Sendable {
     case affine4G64 = "affine:4:64"
     case mxfp4 = "mxfp4"
     case nvfp4 = "nvfp4"
