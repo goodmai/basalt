@@ -296,6 +296,12 @@ enum GGUFHeaderValidator {
         guard !tensor.dims.isEmpty else {
             throw .weightsCorrupted(path: path, reason: "tensor \(tensor.name) has empty dimensions")
         }
+        let fields = tensor.name.split(separator: ".", maxSplits: 2)
+        if fields.count == 3, fields[0] == "blk" {
+            guard let index = Int(fields[1]), (0 ..< Int.max).contains(index) else {
+                throw .weightsCorrupted(path: path, reason: "invalid GGUF block index in \(tensor.name)")
+            }
+        }
         var elements: Int64 = 1
         for dim in tensor.dims {
             guard dim > 0 else {

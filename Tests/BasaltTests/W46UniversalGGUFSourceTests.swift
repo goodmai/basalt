@@ -234,6 +234,27 @@ extension W46UniversalGGUFSourceTests {
 }
 
 extension W46UniversalGGUFSourceTests {
+    @Test("GGUF layer inference rejects unrepresentable block counts before decoding")
+    func rejectsOverflowingBlockCount() throws {
+        let root = try W46GGUFFixture.makeTempDir("block-count")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appending(component: "model.gguf")
+        for index in ["-1", String(Int.max), String(UInt64.max)] {
+            let tensor = GGUFWriterTensor(
+                name: "blk.\(index).attn_norm.weight", type: .f32, dims: [1], payload: Data(count: 4)
+            )
+            try GGUFWriterCore.encode(metadata: [], tensors: [tensor]).write(to: source)
+            let error = try #require(throws: BasaltError.self) {
+                _ = try UniversalSourceReader.detect(at: source)
+            }
+            guard case .weightsCorrupted(_, let reason) = error else {
+                Issue.record("Expected a corrupt GGUF block index, received \(error)")
+                continue
+            }
+            #expect(reason.contains("invalid GGUF block index"))
+        }
+    }
+
     @Test("Dense GGUF conversion refuses populated and symlink destinations without touching existing files")
     func preservesExistingDestination() async throws {
         let root = try W46GGUFFixture.makeTempDir("overwrite")
