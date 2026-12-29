@@ -33,7 +33,7 @@ struct W46GGUFLinearBiasTests {
         return diff.item(Float.self)
     }
 
-    @Test("Biased GGUFLinear matches dense Linear(bias: true) within 1e-4 for decode T=1, strided prefill T=17, and batched B=2 (#228)", arguments: biasedFormats)
+    @Test("GGUFLinear adds bias exactly and matches dense Linear within 1e-5 relative max error for decode, strided prefill and batches (#228)", arguments: biasedFormats)
     func biasedGGUFLinearParityAcrossDecodePrefillAndBatched(type: GGMLType) throws {
         let (outputs, inputs) = (33, 256)
         let fixture = Self.makeFixture(type: type, outputs: outputs, inputs: inputs, seed: UInt64(type.rawValue) &* 29 &+ 13)
@@ -44,15 +44,17 @@ struct W46GGUFLinearBiasTests {
         let reference = Linear(weight: fixture.dense, bias: fixture.bias)
         eval(biasedLayer, unbiasedLayer, reference)
 
-        for (idx, shape) in [[1, 1, inputs], [1, 17, inputs], [2, 1, inputs], [2, 17, inputs]].enumerated() {
-            let x = MLXRandom.normal(shape, key: MLXRandom.key(UInt64(type.rawValue) &* 101 &+ UInt64(idx)))
+        for (idx, shape) in [[1, 1, inputs], [1, 17, inputs], [2, 1, inputs], [2, 17, inputs], [1, 17, inputs + 16]].enumerated() {
+            let storage = MLXRandom.normal(shape, key: MLXRandom.key(UInt64(type.rawValue) &* 101 &+ UInt64(idx)))
+            let x = shape[2] == inputs ? storage : storage[0..., 0..., ..<inputs]
             let actual = biasedLayer(x)
             let expected = reference(x)
             let withoutBias = unbiasedLayer(x)
             eval(actual, expected, withoutBias)
             #expect(actual.shape == expected.shape && actual.dtype == .float32)
-            let err = Self.maxAbsDiff(actual, expected)
-            #expect(err < 1e-4, "\(type.name) shape \(shape) maxAbsDiff \(err)")
+            #expect(Self.maxAbsDiff(actual, withoutBias + fixture.bias) == 0, "\(type.name) storage \(shape) bias mismatch")
+            let err = GGUFKernelTests.relativeError(actual, expected)
+            #expect(err < 1e-5, "\(type.name) storage \(shape) relative max error \(err)")
             #expect(Self.maxAbsDiff(actual, withoutBias) > 0.1, "\(type.name) shape \(shape) bias must shift output")
         }
     }
@@ -91,7 +93,10 @@ struct W46GGUFLinearBiasTests {
                 let refLow = Linear(weight: fixture.dense.asType(dtype), bias: updatedBias.asType(dtype))(xLow)
                 eval(outLow, refLow)
                 #expect(outLow.dtype == dtype)
-                #expect(Self.maxAbsDiff(outLow, refLow) < 2e-2)
+                let unshifted = GGUFKernels.linear(xLow, fixture.packed, type: .q8_0, columns: inputs, training: false)
+                #expect(Self.maxAbsDiff(outLow, unshifted + updatedBias.asType(dtype)) == 0)
+                let err = GGUFKernelTests.relativeError(outLow, refLow.asType(.float32))
+                #expect(err < (dtype == .bfloat16 ? 1e-2 : 2e-3), "\(dtype) rows \(rows) relative max error \(err)")
             }
         }
 
