@@ -361,3 +361,37 @@ extension OSSGovernanceGates1332Tests {
         #expect(skillText.contains("AGENT_NAME"))
     }
 }
+
+extension OSSGovernanceGates1332Tests {
+    @Test("Issue labels follow the request while security terms still cover the entire progress report")
+    func progressDoesNotRelabelIssues() throws {
+        let root = GovernanceTestHarness.repoRoot()
+        let url = root.appendingPathComponent(".github/workflows/issue-autolabel.yml")
+        let workflow = try String(contentsOf: url, encoding: .utf8)
+        let start = try #require(workflow.range(of: "          haystack = ")?.lowerBound)
+        let end = try #require(workflow.range(of: "          if not matched:", range: start ..< workflow.endIndex)?.lowerBound)
+        let program = """
+        import re, sys
+        def classify(title, body):
+        \(workflow[start ..< end])          return matched
+        print("\\n".join(classify(*sys.argv[1:])))
+        """
+        func labels(_ body: String, title: String = "Model request") throws -> Set<String> {
+            let result = try GovernanceTestHarness.run("python3", arguments: ["-I", "-c", program, title, body], cwd: root)
+            try #require(result.status == 0, "Classification failed \(result.stderr)")
+            return Set(result.stdout.split(separator: "\n").map(String.init))
+        }
+
+        let begin = "<!-- basalt-progress:begin -->"
+        let endMarker = "<!-- basalt-progress:end -->"
+        let status = "\(begin)\r\nCI passed the regression checks.\r\n\(endMarker)\r\n"
+        #expect(try labels(status + "\r\nSupport for GGUF") == ["enhancement", "mlx"])
+        #expect(try labels(status + "Metal", title: "[Bug]") == ["mlx", "bug"])
+        #expect(try labels(status.replacingOccurrences(of: "CI", with: "Sandbox") + "Details") == ["security"])
+        #expect(try labels(status + "The workflow fails") == ["release-ci"])
+        #expect(try labels("Ordinary text\n" + status) == ["bug", "release-ci"])
+        #expect(try labels(status + status + "Details") == ["bug", "release-ci"])
+        #expect(try labels(status) == ["bug", "release-ci"])
+        #expect(try labels(begin + "\nReport a crash") == ["bug"])
+    }
+}

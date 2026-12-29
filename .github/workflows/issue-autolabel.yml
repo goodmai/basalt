@@ -52,9 +52,16 @@ jobs:
               )
               payload = json.loads(raw)
               title = payload.get("title", "")
-              body = payload.get("body", "")
+              body = payload.get("body") or ""
 
           haystack = f"{title}\n{body}".lower()
+          subject = haystack
+          start, end = "<!-- basalt-progress:begin -->", "<!-- basalt-progress:end -->"
+          lines = body.splitlines()
+          if lines and lines[0] == start and lines.count(start) == lines.count(end) == 1:
+              details = "\n".join(lines[lines.index(end) + 1:]).strip()
+              if details:
+                  subject = f"{title}\n{details}".lower()
           rules = [
               ("security", r"\b(cve|ssrf|dns[- ]rebinding|auth bypass|symlink|path traversal|sandbox|origin header|tls|mtls)\b"),
               ("mlx", r"\b(mlx|metal|metallib|nax|mxfp4|nvfp4|macaq|quantiz|safetensors|gguf)\b"),
@@ -65,7 +72,7 @@ jobs:
               ("enhancement", r"^\[feat\]|^\[verify\]|\b(feature request|support for|add support)\b"),
           ]
 
-          matched = [label for label, pattern in rules if re.search(pattern, haystack)]
+          matched = [label for label, pattern in rules if re.search(pattern, haystack if label == "security" else subject)]
           if not matched:
               sys.exit(0)
 

@@ -251,10 +251,11 @@ struct ExecutionPlanManifestTests {
         try RuntimePlanTestFixtures.hybridMoEMACaQCheckpoint(in: dir)
 
         let hw = RuntimePlanTestFixtures.macM4ProProfile()
+        let snapshot = NativeKernelStatusRegistry().snapshot()
         let topo1 = try TensorTopologyScanner().scan(directory: dir)
         let topo2 = try TensorTopologyScanner().scan(directory: dir)
-        let m1 = try ExecutionPlanBuilder.build(topology: topo1, hardware: hw)
-        let m2 = try ExecutionPlanBuilder.build(topology: topo2, hardware: hw)
+        let m1 = try ExecutionPlanBuilder.build(topology: topo1, hardware: hw, nativeKernelStatus: snapshot)
+        let m2 = try ExecutionPlanBuilder.build(topology: topo2, hardware: hw, nativeKernelStatus: snapshot)
 
         let bytes1 = try CanonicalManifestDigest.canonicalJSONData(m1)
         let bytes2 = try CanonicalManifestDigest.canonicalJSONData(m2)
@@ -348,5 +349,31 @@ struct ExecutionPlanManifestTests {
 
         var schemaCmd = try ExplainCommand.parse(["--schema"])
         try schemaCmd.validate()
+    }
+}
+
+extension ExecutionPlanManifestTests {
+    @Test("A kernel hit changes the canonical manifest and digest without changing the execution plan")
+    func canonicalManifestIncludesKernelCounters() throws {
+        let dir = try RuntimePlanTestFixtures.makeTempDir("explain-counters")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try RuntimePlanTestFixtures.hybridMoEMACaQCheckpoint(in: dir)
+        let hw = RuntimePlanTestFixtures.macM4ProProfile()
+        let topology = try TensorTopologyScanner().scan(directory: dir)
+        let registry = NativeKernelStatusRegistry()
+        registry.recordKernelLoad("repeatability", category: "attention")
+        let before = try ExecutionPlanBuilder.build(
+            topology: topology, hardware: hw, nativeKernelStatus: registry.snapshot()
+        )
+        registry.recordKernelHit("repeatability", category: "attention")
+        let after = try ExecutionPlanBuilder.build(
+            topology: topology, hardware: hw, nativeKernelStatus: registry.snapshot()
+        )
+
+        #expect(before.nativeKernelStatus.customKernelHits == 0)
+        #expect(after.nativeKernelStatus.customKernelHits == 1)
+        #expect(before.kernels == after.kernels)
+        #expect(try CanonicalManifestDigest.canonicalJSONData(before) != CanonicalManifestDigest.canonicalJSONData(after))
+        #expect(try before.sha256Digest() != after.sha256Digest())
     }
 }
