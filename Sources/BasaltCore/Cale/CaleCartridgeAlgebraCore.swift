@@ -45,7 +45,7 @@ public struct CaleWeightedUnionLimit: Sendable, Codable, Equatable {
         (self.lhsWeight, self.rhsWeight) = (lhsWeight, rhsWeight)
     }
     private var hasValidWeights: Bool {
-        lhsWeight.isFinite && rhsWeight.isFinite && lhsWeight >= 0.0 && rhsWeight >= 0.0 && (lhsWeight + rhsWeight) > 0.0
+        lhsWeight.isFinite && rhsWeight.isFinite && lhsWeight >= 0.0 && rhsWeight >= 0.0 && (lhsWeight + rhsWeight).isFinite && (lhsWeight + rhsWeight) > 0.0
     }
     public func validate() throws(CaleAlgebraError) {
         guard maxTotalNeurons >= 0 else { throw .invalidWeightedLimit("maxTotalNeurons must be >= 0") }
@@ -207,10 +207,10 @@ public struct CaleRebucketMetrics: Sendable, Codable, Equatable {
     public init(totalDonorNeurons: Int, totalActiveNeurons: Int, totalAllocatedNeurons: Int, emptyExpertCount: Int, activeExpertCount: Int) {
         (self.totalDonorNeurons, self.totalActiveNeurons, self.totalAllocatedNeurons) = (totalDonorNeurons, totalActiveNeurons, totalAllocatedNeurons)
         (self.emptyExpertCount, self.activeExpertCount) = (emptyExpertCount, activeExpertCount)
-        self.deletedPct = totalDonorNeurons == 0 ? 0.0 : Double(totalDonorNeurons - totalActiveNeurons) / Double(totalDonorNeurons) * 100.0
-        self.paddingOverheadPct = totalActiveNeurons == 0 ? 0.0 : Double(totalAllocatedNeurons - totalActiveNeurons) / Double(totalActiveNeurons) * 100.0
+        self.deletedPct = totalDonorNeurons == 0 ? 0.0 : Double(Int128(totalDonorNeurons) - Int128(totalActiveNeurons)) / Double(totalDonorNeurons) * 100.0
+        self.paddingOverheadPct = totalActiveNeurons == 0 ? 0.0 : Double(Int128(totalAllocatedNeurons) - Int128(totalActiveNeurons)) / Double(totalActiveNeurons) * 100.0
     }
-    public var totalPaddingNeurons: Int { totalAllocatedNeurons - totalActiveNeurons }
+    public var totalPaddingNeurons: Int { Int(clamping: Int128(totalAllocatedNeurons) - Int128(totalActiveNeurons)) }
 }
 
 public struct CaleRebucketPlan: Sendable, Codable, Equatable {
@@ -257,7 +257,7 @@ public struct CaleCompositionStats: Sendable, Codable, Equatable {
     public init(lhsMaskSHA256: String, rhsMaskSHA256: String, lhsActiveNeurons: Int, rhsActiveNeurons: Int, overlapNeurons: Int, resultActiveNeurons: Int) {
         (self.lhsMaskSHA256, self.rhsMaskSHA256) = (lhsMaskSHA256, rhsMaskSHA256)
         (self.lhsActiveNeurons, self.rhsActiveNeurons, self.overlapNeurons, self.resultActiveNeurons) = (lhsActiveNeurons, rhsActiveNeurons, overlapNeurons, resultActiveNeurons)
-        let unionCount = lhsActiveNeurons + rhsActiveNeurons - overlapNeurons
+        let unionCount = Int128(lhsActiveNeurons) + Int128(rhsActiveNeurons) - Int128(overlapNeurons)
         self.jaccardSimilarity = unionCount == 0 ? 0.0 : Double(overlapNeurons) / Double(unionCount)
     }
 }
@@ -321,7 +321,8 @@ public struct CaleCartridgeAlgebraCore: Sendable, Codable, Equatable {
         for layer in 0 ..< mask.layerCount {
             let row = try rebucketLayer(mask.activeNeurons[layer], layerIndex: layer, sortedWidths: sortedWidths)
             remaps.append(row.remap); widths.append(row.widths); buckets.append(row.buckets)
-            totalActive += row.activeNeurons; totalAllocated += row.allocatedNeurons
+            totalActive += row.activeNeurons
+            totalAllocated = try allocationSum(totalAllocated, row.allocatedNeurons)
             emptyExperts += row.emptyExperts; activeExperts += row.activeExperts
         }
         let metrics = CaleRebucketMetrics(totalDonorNeurons: mask.totalDonorNeurons, totalActiveNeurons: totalActive, totalAllocatedNeurons: totalAllocated, emptyExpertCount: emptyExperts, activeExpertCount: activeExperts)
@@ -426,9 +427,16 @@ private extension CaleCartridgeAlgebraCore {
         return (outNeurons, outScores, overlap)
     }
 
+    static func allocationSum(_ total: Int, _ extra: Int) throws(CaleAlgebraError) -> Int {
+        let (sum, overflow) = total.addingReportingOverflow(extra)
+        guard !overflow else { throw .invalidAllowedWidths("total bucket allocation exceeds Int capacity") }
+        return sum
+    }
+
     static func rebucketLayer(_ layer: [[Int]], layerIndex: Int, sortedWidths: [Int]) throws(CaleAlgebraError) -> (remap: [Int], widths: [Int], buckets: [Int], activeNeurons: Int, allocatedNeurons: Int, emptyExperts: Int, activeExperts: Int) {
         let maxWidth = sortedWidths[sortedWidths.count - 1]
-        var (remap, widths, buckets, activeNeurons, allocatedNeurons, emptyExperts, activeExperts, nextSlot) = ([Int](), [Int](), [Int](), 0, 0, 0, 0, 0)
+        var (remap, widths, buckets, activeNeurons, allocatedNeurons, emptyExperts, activeExperts) = ([Int](), [Int](), [Int](), 0, 0, 0, 0)
+        var nextSlot = Array(repeating: 0, count: sortedWidths.count)
         for expert in 0 ..< layer.count {
             let count = layer[expert].count
             if count == 0 { remap.append(-1); widths.append(0); buckets.append(-1); emptyExperts += 1; continue }
@@ -436,8 +444,11 @@ private extension CaleCartridgeAlgebraCore {
                 throw .activeCountExceedsMaxBucket(layer: layerIndex, expert: expert, activeCount: count, maxWidth: maxWidth)
             }
             let chosenWidth = sortedWidths[bucketIndex]
-            remap.append(nextSlot); widths.append(chosenWidth); buckets.append(bucketIndex)
-            nextSlot += 1; activeExperts += 1; activeNeurons += count; allocatedNeurons += chosenWidth
+            remap.append(nextSlot[bucketIndex]); widths.append(chosenWidth); buckets.append(bucketIndex)
+            nextSlot[bucketIndex] += 1
+            activeExperts += 1
+            activeNeurons += count
+            allocatedNeurons = try allocationSum(allocatedNeurons, chosenWidth)
         }
         return (remap, widths, buckets, activeNeurons, allocatedNeurons, emptyExperts, activeExperts)
     }

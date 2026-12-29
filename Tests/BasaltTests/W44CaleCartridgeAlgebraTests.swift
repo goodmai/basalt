@@ -217,7 +217,7 @@ extension W44CaleCartridgeAlgebraTests {
         )
         let plan = try CaleCartridgeAlgebraCore.rebucket(mask: mask, allowedWidths: [512, 64, 192, 64])
         #expect(plan.allowedWidths == [64, 192, 512])
-        #expect(plan.expertRemap == [[-1, 0, 1, 2], [0, -1, 1, 2]])
+        #expect(plan.expertRemap == [[-1, 0, 0, 1], [0, -1, 1, 0]])
         #expect(plan.assignedWidths == [[0, 64, 192, 192], [512, 0, 512, 64]])
         #expect(plan.bucketIndices == [[-1, 0, 1, 1], [2, -1, 2, 0]])
         #expect(plan.bucketCounts == [64: 2, 192: 2, 512: 2])
@@ -254,7 +254,7 @@ extension W44CaleCartridgeAlgebraTests {
         #expect(exactPlan.totalPaddingNeurons == 0)
         #expect(exactPlan.paddingOverheadPct == 0.0)
         #expect(exactPlan.deletedPct == 62.5)
-        #expect(exactPlan.expertRemap == [[0, 1, 2, -1]])
+        #expect(exactPlan.expertRemap == [[0, 0, 0, -1]])
 
         let allEmpty = try Self.makeMask(layerCount: 1, expertCount: 2, donorIntermediateSize: 256, activeNeurons: [[[], []]])
         let emptyPlan = try CaleCartridgeAlgebraCore.rebucket(mask: allEmpty, allowedWidths: [64, 192, 512])
@@ -336,6 +336,37 @@ extension W44CaleCartridgeAlgebraTests {
         } throws: { error in
             guard case CaleAlgebraError.invalidWeightedLimit = error else { return false }
             return true
+        }
+    }
+}
+
+extension W44CaleCartridgeAlgebraTests {
+    @Test("Reject overflowing allocation in a layer and across layers", arguments: [1, 2])
+    func oversizedBucketAllocation(layerCount: Int) throws {
+        let row = Array(repeating: [0], count: 2 / layerCount)
+        let mask = try Self.makeMask(
+            layerCount: layerCount,
+            expertCount: row.count,
+            donorIntermediateSize: 1,
+            activeNeurons: Array(repeating: row, count: layerCount)
+        )
+        #expect(throws: CaleAlgebraError.self) {
+            _ = try CaleCartridgeAlgebraCore.rebucket(mask: mask, allowedWidths: [.max])
+        }
+    }
+
+    @Test("Every packed slot maps back to the donor in its own bucket")
+    func interleavedBucketRoutes() throws {
+        let mask = try Self.makeMask(
+            layerCount: 1, expertCount: 5, activeNeurons: [[[1, 2], [3], [], [4], [5, 6]]]
+        )
+        let plan = try CaleCartridgeAlgebraCore.rebucket(mask: mask, allowedWidths: [2, 1, 2])
+        let remap = try #require(plan.expertRemap.first)
+        try #require(remap.count == mask.expertCount)
+        #expect(remap == [0, 0, -1, 1, 1])
+        for width in plan.allowedWidths {
+            let donors = plan.experts(inLayer: 0, bucketWidth: width)
+            #expect(donors.map { remap[$0] } == Array(donors.indices))
         }
     }
 }

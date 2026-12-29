@@ -247,7 +247,7 @@ extension W44CaleCartridgeCatalogTests {
         #expect(committed.kind == .committed && committed.requiresTraceInvalidation && committed.requiresMemoryCacheClear)
         #expect(reducer.state.activeAlias == "code_specialist.v1" && reducer.state.pendingEpoch == nil && !reducer.state.isSwapping)
 
-        reducer.acknowledgeRuntimeMaintenance(traceInvalidated: true, memoryCacheCleared: true)
+        try reducer.acknowledgeRuntimeMaintenance(for: committed.state, traceInvalidated: true, memoryCacheCleared: true)
         #expect(!reducer.state.requiresTraceInvalidation && !reducer.state.requiresMemoryCacheClear)
 
         let decoded = try JSONDecoder().decode(CaleCartridgeSwapReducer.self, from: try JSONEncoder().encode(reducer))
@@ -326,5 +326,86 @@ extension W44CaleCartridgeCatalogTests {
             "code_specialist.v1", catalog: catalog, activeAlias: "micro-jev-math", allowImplicitSwap: true, isAdmin: true
         )
         #expect(adminSwap?.alias == "code_specialist.v1")
+    }
+}
+
+extension W44CaleCartridgeCatalogTests {
+    private struct Snapshot: Encodable {
+        let catalog: CaleCartridgeCatalog
+        let state: CaleSwapState
+    }
+
+    private static func restore(_ state: CaleSwapState) throws -> CaleCartridgeSwapReducer {
+        let data = try JSONEncoder().encode(Snapshot(catalog: sampleCatalog(), state: state))
+        return try JSONDecoder().decode(CaleCartridgeSwapReducer.self, from: data)
+    }
+
+    @Test("Saturation cannot admit a cartridge even with the largest reported memory ceiling")
+    func overflowingClaimsAreRefused() throws {
+        let catalog = Self.sampleCatalog()
+        let alias = "micro-jev-math"
+        let exact = try catalog.requireMemoryBudget(
+            forAlias: alias, availableUMABytes: .max, reservedOverheadBytes: .max - 1_340_000_000
+        )
+        #expect(exact.admitted && exact.requiredBytes == .max)
+        let overflow = try catalog.checkMemoryBudget(forAlias: alias, availableUMABytes: .max, reservedOverheadBytes: .max)
+        #expect(!overflow.admitted && overflow.refusalReason != nil)
+        #expect(throws: BasaltError.self) {
+            _ = try catalog.requireMemoryBudget(forAlias: alias, availableUMABytes: .max, reservedOverheadBytes: .max)
+        }
+    }
+
+    @Test("Restored pending swaps preserve the current epoch, aliases and fence")
+    func restoredSwapValidation() throws {
+        let active = "micro-jev-math"
+        let target = "code_specialist.v1"
+        var reducer = try CaleCartridgeSwapReducer(catalog: Self.sampleCatalog())
+        let begun = try reducer.beginSwap(alias: target, expectedEpoch: 0)
+        let restored = try Self.restore(begun.state)
+        #expect(restored == reducer)
+        for token in [
+            CaleSwapToken(epoch: 1, promptCacheEpoch: 1, targetAlias: "missing", previousAlias: active),
+            CaleSwapToken(epoch: 1, promptCacheEpoch: 1, targetAlias: target, previousAlias: target),
+            CaleSwapToken(epoch: 0, promptCacheEpoch: 1, targetAlias: target, previousAlias: active),
+            CaleSwapToken(epoch: 1, promptCacheEpoch: 2, targetAlias: target, previousAlias: active),
+        ] {
+            let forged = CaleSwapState(
+                activeAlias: active, pendingToken: token, swapEpoch: 1, promptCacheEpoch: 1,
+                requiresTraceInvalidation: true, requiresMemoryCacheClear: true
+            )
+            #expect(throws: BasaltError.self) { _ = try Self.restore(forged) }
+        }
+        #expect(throws: BasaltError.self) { _ = try Self.restore(CaleSwapState(activeAlias: "missing")) }
+        #expect(throws: BasaltError.self) { _ = try Self.restore(CaleSwapState(swapEpoch: 1)) }
+    }
+
+    @Test("A begun swap always has one more prompt epoch available to roll back")
+    func reserveRollbackEpoch() throws {
+        let prior = CaleSwapState(activeAlias: "micro-jev-math", swapEpoch: .max - 2, promptCacheEpoch: .max - 1)
+        var reducer = try Self.restore(prior)
+        #expect(throws: BasaltError.self) {
+            _ = try reducer.beginSwap(alias: "code_specialist.v1", expectedEpoch: prior.swapEpoch)
+        }
+        #expect(reducer.state == prior)
+    }
+
+    @Test("A delayed maintenance reply cannot clear a later rollback or an in-progress swap")
+    func staleMaintenanceFences() throws {
+        var reducer = try CaleCartridgeSwapReducer(catalog: Self.sampleCatalog())
+        let first = try reducer.beginSwap(alias: "code_specialist.v1", expectedEpoch: 0)
+        let committed = try reducer.commitSwap(token: first.token)
+        let second = try reducer.beginSwap(alias: "micro-jev-math", expectedEpoch: 1)
+        #expect(throws: BasaltError.self) {
+            try reducer.acknowledgeRuntimeMaintenance(for: second.state, traceInvalidated: true, memoryCacheCleared: true)
+        }
+        let rolled = try reducer.rollbackSwap(token: second.token, reason: "cancelled")
+        #expect(throws: BasaltError.self) {
+            try reducer.acknowledgeRuntimeMaintenance(for: committed.state, traceInvalidated: true, memoryCacheCleared: true)
+        }
+        #expect(reducer.state == rolled.state)
+        try reducer.acknowledgeRuntimeMaintenance(for: rolled.state, traceInvalidated: true, memoryCacheCleared: false)
+        #expect(!reducer.state.requiresTraceInvalidation && reducer.state.requiresMemoryCacheClear)
+        try reducer.acknowledgeRuntimeMaintenance(for: rolled.state, traceInvalidated: false, memoryCacheCleared: true)
+        #expect(!reducer.state.requiresTraceInvalidation && !reducer.state.requiresMemoryCacheClear)
     }
 }

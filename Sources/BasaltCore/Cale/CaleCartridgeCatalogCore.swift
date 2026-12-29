@@ -66,13 +66,17 @@ public struct CaleMemoryBudgetCheck: Sendable, Codable, Equatable {
         (self.alias, self.backboneBytes, self.cartridgeBytes, self.reservedOverheadBytes, self.availableUMABytes, self.refusalReason) =
             (alias, backboneBytes, cartridgeBytes, reservedOverheadBytes, availableUMABytes, refusalReason)
     }
-    public var requiredBytes: Int64 {
-        CaleCartridgeCatalog.saturatingAdd(
-            CaleCartridgeCatalog.saturatingAdd(max(0, backboneBytes), max(0, cartridgeBytes)), max(0, reservedOverheadBytes)
-        )
+    fileprivate static func total(_ backbone: Int64, _ cartridge: Int64, _ overhead: Int64) -> Int64? {
+        guard backbone > 0, cartridge > 0, overhead >= 0 else { return nil }
+        return Int64(exactly: Int128(backbone) + Int128(cartridge) + Int128(overhead))
     }
+    private var exactBytes: Int64? { Self.total(backboneBytes, cartridgeBytes, reservedOverheadBytes) }
+    public var requiredBytes: Int64 { exactBytes ?? .max }
     public var headroomBytes: Int64 { let (d, o) = availableUMABytes.subtractingReportingOverflow(requiredBytes); return o ? Int64.min : d }
-    public var admitted: Bool { refusalReason == nil && availableUMABytes > 0 && requiredBytes <= availableUMABytes }
+    public var admitted: Bool {
+        guard let exactBytes else { return false }
+        return refusalReason == nil && exactBytes <= availableUMABytes
+    }
 }
 
 public struct CaleCartridgeCatalog: Sendable, Codable, Equatable {
@@ -187,9 +191,14 @@ extension CaleCartridgeCatalog {
         guard availableUMABytes >= 0, reservedOverheadBytes >= 0 else {
             throw .invalidRequestStructure(details: "cale: UMA budget parameters must be non-negative")
         }
-        let required = Self.saturatingAdd(Self.saturatingAdd(backbone.residentBytes, entry.sizeBytes), reservedOverheadBytes)
-        let fits = availableUMABytes > 0 && required <= availableUMABytes
-        let reason = fits ? nil : "cale: '\(alias)' requires \(Self.bytesToMB(required)) MB, exceeding \(Self.bytesToMB(availableUMABytes)) MB UMA budget"
+        let required = CaleMemoryBudgetCheck.total(backbone.residentBytes, entry.sizeBytes, reservedOverheadBytes)
+        let reason: String?
+        if let required {
+            let fits = required <= availableUMABytes
+            reason = fits ? nil : "cale: '\(alias)' requires \(Self.bytesToMB(required)) MB, exceeding \(Self.bytesToMB(availableUMABytes)) MB UMA budget"
+        } else {
+            reason = "cale: invalid or overflowing memory budget"
+        }
         return CaleMemoryBudgetCheck(
             alias: alias, backboneBytes: backbone.residentBytes, cartridgeBytes: entry.sizeBytes,
             reservedOverheadBytes: reservedOverheadBytes, availableUMABytes: availableUMABytes, refusalReason: reason
@@ -267,8 +276,9 @@ extension CaleCartridgeCatalog {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    fileprivate static func saturatingAdd(_ a: Int64, _ b: Int64) -> Int64 { let (s, o) = a.addingReportingOverflow(b); return o ? Int64.max : s }
-    private static func bytesToMB(_ bytes: Int64) -> Int { bytes <= 0 ? 0 : Int(clamping: saturatingAdd(bytes / 1_048_576, bytes % 1_048_576 == 0 ? 0 : 1)) }
+    private static func bytesToMB(_ bytes: Int64) -> Int {
+        bytes <= 0 ? 0 : Int(clamping: bytes / 1_048_576 + (bytes % 1_048_576 == 0 ? 0 : 1))
+    }
     private static func isASCIIAlphaNumeric(_ b: UInt8) -> Bool { (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
     private static func containsControlCharacters(_ text: String) -> Bool { text.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F } }
 }
@@ -338,6 +348,32 @@ public struct CaleCartridgeSwapReducer: Sendable, Codable, Equatable {
         (self.catalog, self.state, self.lastRollbackReason) = (catalog, CaleSwapState(activeAlias: startingAlias), nil)
     }
 
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        catalog = try c.decode(CaleCartridgeCatalog.self, forKey: .catalog)
+        state = try c.decode(CaleSwapState.self, forKey: .state)
+        lastRollbackReason = try c.decodeIfPresent(String.self, forKey: .lastRollbackReason)
+        try catalog.validate()
+        try validateRestoredState()
+    }
+
+    private func validateRestoredState() throws(BasaltError) {
+        if let active = state.activeAlias, !catalog.contains(alias: active) {
+            throw .modelNotFound(identifier: active)
+        }
+        guard state.promptCacheEpoch >= state.swapEpoch,
+              state.promptCacheEpoch - state.swapEpoch <= state.swapEpoch else {
+            throw .invalidRequestStructure(details: "cale: inconsistent restored cache and swap epochs")
+        }
+        guard let pending = state.pendingToken else { return }
+        guard pending.previousAlias == state.activeAlias, catalog.contains(alias: pending.targetAlias),
+              pending.epoch == state.swapEpoch, pending.promptCacheEpoch == state.promptCacheEpoch,
+              state.promptCacheEpoch - state.swapEpoch < state.swapEpoch, state.promptCacheEpoch < UInt64.max,
+              state.requiresTraceInvalidation, state.requiresMemoryCacheClear else {
+            throw .invalidRequestStructure(details: "cale: invalid restored pending swap")
+        }
+    }
+
     public mutating func beginSwap(
         alias: String, expectedEpoch: UInt64, availableUMABytes: Int64? = nil, reservedOverheadBytes: Int64 = 0
     ) throws(BasaltError) -> CaleSwapTransition {
@@ -347,7 +383,7 @@ public struct CaleCartridgeSwapReducer: Sendable, Codable, Equatable {
         guard expectedEpoch == state.swapEpoch else {
             throw .invalidRequestStructure(details: "cale: stale swap epoch \(expectedEpoch), expected \(state.swapEpoch)")
         }
-        guard state.swapEpoch < UInt64.max, state.promptCacheEpoch < UInt64.max else {
+        guard state.swapEpoch < UInt64.max, state.promptCacheEpoch < UInt64.max - 1 else {
             throw .invalidRequestStructure(details: "cale: swap or prompt cache epoch overflow")
         }
         if let availableUMABytes {
@@ -387,7 +423,13 @@ public struct CaleCartridgeSwapReducer: Sendable, Codable, Equatable {
         )
     }
 
-    public mutating func acknowledgeRuntimeMaintenance(traceInvalidated: Bool, memoryCacheCleared: Bool) {
+    public mutating func acknowledgeRuntimeMaintenance(
+        for completed: CaleSwapState, traceInvalidated: Bool, memoryCacheCleared: Bool
+    ) throws(BasaltError) {
+        guard !state.isSwapping, !completed.isSwapping, state.swapEpoch == completed.swapEpoch,
+              state.promptCacheEpoch == completed.promptCacheEpoch, state.activeAlias == completed.activeAlias else {
+            throw .invalidRequestStructure(details: "cale: stale runtime maintenance acknowledgement")
+        }
         if traceInvalidated { state.requiresTraceInvalidation = false }
         if memoryCacheCleared { state.requiresMemoryCacheClear = false }
     }
