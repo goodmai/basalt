@@ -8,12 +8,21 @@ public enum BucketedRaggedDispatchMode: String, Sendable, Equatable {
     case sortedPrefill
 }
 
+public enum BucketedRaggedError: Error, Sendable, Equatable {
+    case negativeExpertCount(bucket: Int, count: Int)
+    case expertOffsetOverflow(bucket: Int, count: Int)
+    case nonIntegerRoutingDType(String)
+}
+
 public enum BucketedRaggedPlan {
     public static let oneShotMaxTokens = 32
     public static let telemetryKernelName = "cale_bucketed_ragged_switch_glu"
     public static let telemetryCategory = "cale_moe"
     public static let supportedBits: Set<Int> = [2, 3, 4, 6, 8]
     public static let supportedGroupSizes: Set<Int> = [32, 64, 128]
+    public static let supportedIntegerDTypes: Set<DType> = [
+        .int8, .int16, .int32, .int64, .uint8, .uint16, .uint32, .uint64,
+    ]
 
     public static func dispatchMode(
         tokenCount: Int,
@@ -22,16 +31,57 @@ public enum BucketedRaggedPlan {
         tokenCount <= oneShotMaxTokens ? .oneShotDecode : .sortedPrefill
     }
 
-    public static func expertOffsets(bucketExpertCounts: [Int]) -> [Int32] {
+    public static func validateIntegerDType(_ dtype: DType, label: String) throws(BucketedRaggedError) {
+        guard supportedIntegerDTypes.contains(dtype) else {
+            throw .nonIntegerRoutingDType("\(label) requires integer dtype, got \(dtype)")
+        }
+    }
+
+    public static func expertOffsets(bucketExpertCounts: [Int]) throws(BucketedRaggedError) -> [Int32] {
         var offsets: [Int32] = []
         offsets.reserveCapacity(bucketExpertCounts.count + 1)
         var running: Int32 = 0
-        for count in bucketExpertCounts {
+        for (bucketIndex, count) in bucketExpertCounts.enumerated() {
+            guard count >= 0 else {
+                throw .negativeExpertCount(bucket: bucketIndex, count: count)
+            }
+            guard let count32 = Int32(exactly: count) else {
+                throw .expertOffsetOverflow(bucket: bucketIndex, count: count)
+            }
             offsets.append(running)
-            running += Int32(max(0, count))
+            let (next, overflow) = running.addingReportingOverflow(count32)
+            guard !overflow else {
+                throw .expertOffsetOverflow(bucket: bucketIndex, count: count)
+            }
+            running = next
         }
         offsets.append(running)
         return offsets
+    }
+
+    static func validateAndNarrowIndices(
+        _ array: MLXArray,
+        upperBound: Int,
+        label: String
+    ) -> (indices: MLXArray, inRange: MLXArray) {
+        precondition(
+            supportedIntegerDTypes.contains(array.dtype),
+            "\(label) requires integer dtype, got \(array.dtype)"
+        )
+        let boundedUpper = max(0, min(upperBound, Int(Int32.max)))
+        let inRange: MLXArray
+        switch array.dtype {
+        case .uint8, .uint16, .uint32, .uint64:
+            let wide = array.asType(.uint64)
+            inRange = wide .< UInt64(boundedUpper)
+        default:
+            let wide = array.asType(.int64)
+            inRange = (wide .>= Int64(0)) .&& (wide .< Int64(boundedUpper))
+        }
+        let sentinel = MLXArray(Int32(-1))
+        let safeForCast = MLX.where(inRange, array, MLXArray(Int32(0)).asType(array.dtype))
+        let narrowed = MLX.where(inRange, safeForCast.asType(.int32), sentinel)
+        return (narrowed, inRange)
     }
 }
 
@@ -261,11 +311,21 @@ public final class BucketedRaggedSwitchGLU: Module {
         if let bias {
             precondition(bias.ndim == 1 && bias.dim(0) == hiddenSize, "Layer bias must have shape [hiddenSize]")
         }
+        let maxBucketExperts = buckets.map(\.bucketExperts).max() ?? 0
+        let (normBucket, bucketOK) = BucketedRaggedPlan.validateAndNarrowIndices(
+            expertBucketIndex, upperBound: buckets.count, label: "expertBucketIndex"
+        )
+        let (normLocal, localOK) = BucketedRaggedPlan.validateAndNarrowIndices(
+            expertRemap, upperBound: maxBucketExperts, label: "expertRemap"
+        )
+        let pairValid = bucketOK .&& localOK
+        let safeBucket = MLX.where(pairValid, normBucket, MLXArray(Int32(-1)))
+        let safeLocal = MLX.where(pairValid, normLocal, MLXArray(Int32(-1)))
         (self.numExperts, self.hiddenSize, self.oneShotMaxTokens) = (expertBucketIndex.dim(0), hiddenSize, oneShotMaxTokens)
         self._buckets.wrappedValue = buckets
         self._bias.wrappedValue = bias
-        self._expertBucketIndex.wrappedValue = expertBucketIndex.asType(.int32)
-        self._expertRemap.wrappedValue = expertRemap.asType(.int32)
+        self._expertBucketIndex.wrappedValue = safeBucket
+        self._expertRemap.wrappedValue = safeLocal
         super.init()
     }
 }
@@ -290,13 +350,12 @@ public extension BucketedRaggedSwitchGLU {
         precondition(topkWeights.shape == topkIndices.shape, "topkWeights shape must match topkIndices")
         let topK = topkIndices.dim(-1)
         guard tokenCount > 0 else { return MLXArray.zeros(leading + [hiddenSize], dtype: origDType) }
-        recordDispatchTelemetry()
         guard topK > 0, !buckets.isEmpty, numExperts > 0 else {
             return finalizeOutput(MLXArray.zeros([tokenCount, hiddenSize], dtype: .float32), leading: leading, dtype: origDType)
         }
         let xFlat = x.reshaped(tokenCount, hiddenSize)
         let assignments = tokenCount * topK
-        let routing = resolveRouting(flatExpert: topkIndices.reshaped(assignments).asType(.int32))
+        let routing = resolveRouting(flatExpert: topkIndices.reshaped(assignments))
         let flatWeight = topkWeights.reshaped(assignments)
         let mode = BucketedRaggedPlan.dispatchMode(tokenCount: tokenCount, oneShotMaxTokens: oneShotMaxTokens)
         let acc: MLXArray = switch mode {
@@ -328,7 +387,7 @@ private extension BucketedRaggedSwitchGLU {
             registry.recordKernelHit(
                 BucketedRaggedPlan.telemetryKernelName,
                 category: BucketedRaggedPlan.telemetryCategory,
-                uses64BitOffsets: true
+                uses64BitOffsets: false
             )
         } else {
             registry.recordKernelFallback(
@@ -345,18 +404,31 @@ private extension BucketedRaggedSwitchGLU {
     }
 
     func resolveRouting(flatExpert: MLXArray) -> ResolvedRouting {
-        let inRange = (flatExpert .>= Int32(0)) .&& (flatExpert .< Int32(numExperts))
-        let safeGlobal = MLX.where(inRange, flatExpert, MLXArray(Int32(0)))
-        let assignBucket = expertBucketIndex.take(safeGlobal, axis: 0).asType(.int32)
-        let assignLocal = expertRemap.take(safeGlobal, axis: 0).asType(.int32)
-        let bucketInRange = inRange .&& (assignBucket .>= Int32(0)) .&& (assignBucket .< Int32(buckets.count))
+        let (safeExpert, inRange) = BucketedRaggedPlan.validateAndNarrowIndices(
+            flatExpert, upperBound: numExperts, label: "topkIndices"
+        )
+        let safeGlobal = MLX.where(inRange, safeExpert, MLXArray(Int32(0)))
+        let (normBucket, bucketInBounds) = BucketedRaggedPlan.validateAndNarrowIndices(
+            expertBucketIndex.take(safeGlobal, axis: 0), upperBound: buckets.count, label: "expertBucketIndex"
+        )
+        let maxExperts = buckets.map(\.bucketExperts).max() ?? 0
+        let (normLocal, localInBounds) = BucketedRaggedPlan.validateAndNarrowIndices(
+            expertRemap.take(safeGlobal, axis: 0), upperBound: maxExperts, label: "expertRemap"
+        )
+        let bucketValid = inRange .&& bucketInBounds
         let bucketCounts = MLXArray(buckets.map { Int32($0.bucketExperts) })
-        let safeBucket = MLX.where(bucketInRange, assignBucket, MLXArray(Int32(0)))
+        let safeBucket = MLX.where(bucketValid, normBucket, MLXArray(Int32(0)))
         let maxLocal = bucketCounts.take(safeBucket, axis: 0)
-        let assignValid = bucketInRange .&& (assignLocal .>= Int32(0)) .&& (assignLocal .< maxLocal)
-        return ResolvedRouting(assignBucket: assignBucket, assignLocal: assignLocal, assignValid: assignValid)
+        let assignValid = bucketValid .&& localInBounds .&& (normLocal .< maxLocal)
+        return ResolvedRouting(
+            assignBucket: MLX.where(assignValid, normBucket, MLXArray(Int32(-1))),
+            assignLocal: MLX.where(assignValid, normLocal, MLXArray(Int32(-1))),
+            assignValid: assignValid
+        )
     }
+}
 
+private extension BucketedRaggedSwitchGLU {
     func forwardOneShot(
         xFlat: MLXArray,
         flatWeight: MLXArray,
@@ -364,9 +436,15 @@ private extension BucketedRaggedSwitchGLU {
         tokenCount: Int,
         topK: Int
     ) -> MLXArray {
+        let anyValid = routing.assignValid.any()
+        eval(anyValid)
+        guard anyValid.item(Bool.self) else {
+            return MLXArray.zeros([tokenCount, hiddenSize], dtype: .float32)
+        }
         let xExpanded = xFlat.reshaped(tokenCount, 1, 1, hiddenSize)
         let routerWeightsF32 = flatWeight.reshaped(tokenCount, topK, 1).asType(.float32)
         var acc = MLXArray.zeros([tokenCount, hiddenSize], dtype: .float32)
+        var didExecuteGather = false
         for (bucketIdx, bucket) in buckets.enumerated() where bucket.bucketExperts > 0 {
             let inBucket = routing.assignValid .&& (routing.assignBucket .== Int32(bucketIdx))
             let safeLocal = MLX.where(inBucket, routing.assignLocal, MLXArray(Int32(0))).asType(.uint32)
@@ -384,7 +462,9 @@ private extension BucketedRaggedSwitchGLU {
                 MLXArray(Float(0))
             )
             acc = acc + weighted.sum(axis: -2)
+            didExecuteGather = true
         }
+        if didExecuteGather { recordDispatchTelemetry() }
         return acc
     }
 
@@ -395,7 +475,12 @@ private extension BucketedRaggedSwitchGLU {
         tokenCount: Int,
         topK: Int
     ) -> MLXArray {
-        let offsets = BucketedRaggedPlan.expertOffsets(bucketExpertCounts: buckets.map(\.bucketExperts))
+        let offsets: [Int32]
+        do {
+            offsets = try BucketedRaggedPlan.expertOffsets(bucketExpertCounts: buckets.map(\.bucketExperts))
+        } catch {
+            preconditionFailure("Invalid bucket expert counts for sorted prefill: \(error)")
+        }
         let totalPacked = offsets[buckets.count]
         let safeBucket = MLX.where(routing.assignValid, routing.assignBucket, MLXArray(Int32(buckets.count)))
         let baseOffset = MLXArray(offsets).take(safeBucket, axis: 0)
@@ -408,6 +493,7 @@ private extension BucketedRaggedSwitchGLU {
         var acc = MLXArray.zeros([tokenCount, hiddenSize], dtype: .float32)
         let context = SortedPrefillContext(xFlat: xFlat, flatWeight: flatWeight, topK: topK)
         var cursor = 0
+        var didExecuteGather = false
         for (bucketIdx, bucket) in buckets.enumerated() {
             let count = Int(bucketCounts[bucketIdx])
             guard count > 0, bucket.bucketExperts > 0 else {
@@ -420,7 +506,9 @@ private extension BucketedRaggedSwitchGLU {
             acc = accumulateSortedBucket(
                 acc: acc, bucket: bucket, orderSlice: order[slice], localIndices: localIndices, context: context
             )
+            didExecuteGather = true
         }
+        if didExecuteGather { recordDispatchTelemetry() }
         return acc
     }
 

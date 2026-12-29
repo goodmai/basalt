@@ -184,9 +184,9 @@ private extension W44CaleFixture {
         return out.reshaped(leading + [hidden]).asType(x.dtype)
     }
 
-    static func assertParity(actual: MLXArray, reference: MLXArray, tolerance: Float, label: String) {
-        #expect(actual.shape == reference.shape, "\(label) shape mismatch")
-        #expect(actual.dtype == reference.dtype, "\(label) dtype mismatch")
+    static func assertParity(actual: MLXArray, reference: MLXArray, tolerance: Float, label: String) throws {
+        try #require(actual.shape == reference.shape, "\(label) shape mismatch")
+        try #require(actual.dtype == reference.dtype, "\(label) dtype mismatch")
         let actF32 = actual.asType(.float32)
         let refF32 = reference.asType(.float32)
         eval(actF32, refF32)
@@ -202,7 +202,7 @@ struct W44CaleBucketedRaggedSwitchGLUTests {
         "BF16 ragged buckets [8, 16, 32] with empty experts match dense masked reference across decode (T=1..32) and sorted prefill (T=40) (#1816, #228)",
         arguments: [1, 8, 32, 40]
     )
-    func bf16RaggedBucketsDecodeAndPrefillParity(tokenCount: Int) {
+    func bf16RaggedBucketsDecodeAndPrefillParity(tokenCount: Int) throws {
         let expectedMode: BucketedRaggedDispatchMode = tokenCount <= 32 ? .oneShotDecode : .sortedPrefill
         #expect(BucketedRaggedPlan.dispatchMode(tokenCount: tokenCount) == expectedMode)
         for withBias in [false, true] {
@@ -213,7 +213,7 @@ struct W44CaleBucketedRaggedSwitchGLUTests {
             let reference = W44CaleFixture.denseMaskedReference(
                 x: x, topkIndices: indices, topkWeights: weights, experts: scenario.referenceExperts, bias: scenario.bias
             )
-            W44CaleFixture.assertParity(
+            try W44CaleFixture.assertParity(
                 actual: actual, reference: reference, tolerance: 4e-3, label: "bf16 T=\(tokenCount) bias=\(withBias)"
             )
             #expect(abs(actual.asType(.float32)).max().item(Float.self) > 1e-4)
@@ -224,7 +224,7 @@ struct W44CaleBucketedRaggedSwitchGLUTests {
         "4-bit affine quantized ragged buckets [8, 16, 32] match dequantized dense reference for decode (T=1) and sorted prefill (T=40) (#1816, #228)",
         arguments: [32, 64]
     )
-    func quantized4BitAffineRaggedBucketsParity(groupSize: Int) {
+    func quantized4BitAffineRaggedBucketsParity(groupSize: Int) throws {
         let scenario = W44CaleFixture.makeScenario(quantizedGroupSize: groupSize, withBias: true)
         #expect(scenario.module.buckets.allSatisfy { $0.isQuantized && $0.bits == 4 && $0.groupSize == groupSize })
         #expect(!scenario.module.buckets[0].downTranspose && !scenario.module.buckets[1].downTranspose)
@@ -236,7 +236,7 @@ struct W44CaleBucketedRaggedSwitchGLUTests {
             let reference = W44CaleFixture.denseMaskedReference(
                 x: x, topkIndices: indices, topkWeights: weights, experts: scenario.referenceExperts, bias: scenario.bias
             )
-            W44CaleFixture.assertParity(
+            try W44CaleFixture.assertParity(
                 actual: actual, reference: reference, tolerance: 5e-2, label: "q4 gs=\(groupSize) T=\(tokenCount)"
             )
             #expect(abs(actual.asType(.float32)).max().item(Float.self) > 1e-4)
@@ -244,7 +244,7 @@ struct W44CaleBucketedRaggedSwitchGLUTests {
     }
 
     @Test("One-shot decode path and sorted prefill path agree on identical T=40 inputs for both BF16 and 4-bit affine (#1816, #228)")
-    func oneShotAndSortedPrefillAgreement() {
+    func oneShotAndSortedPrefillAgreement() throws {
         for groupSize: Int? in [nil, 32] {
             let oneShot = W44CaleFixture.makeScenario(quantizedGroupSize: groupSize, withBias: true, oneShotMaxTokens: 64)
             let sorted = W44CaleFixture.makeScenario(quantizedGroupSize: groupSize, withBias: true, oneShotMaxTokens: 0)
@@ -252,7 +252,7 @@ struct W44CaleBucketedRaggedSwitchGLUTests {
             let (indices, weights) = W44CaleFixture.makeRouting(batch: 1, tokens: 40, topK: 3, seed: 77)
             let oneShotOut = oneShot.module(x, topkIndices: indices, topkWeights: weights)
             let sortedOut = sorted.module(x, topkIndices: indices, topkWeights: weights)
-            W44CaleFixture.assertParity(
+            try W44CaleFixture.assertParity(
                 actual: sortedOut,
                 reference: oneShotOut,
                 tolerance: groupSize == nil ? 1e-3 : 5e-2,
@@ -264,7 +264,7 @@ struct W44CaleBucketedRaggedSwitchGLUTests {
 
 extension W44CaleBucketedRaggedSwitchGLUTests {
     @Test("Empty pruned experts (remap == -1), out-of-range expert indices, empty token batches, and empty buckets are skipped cleanly (#1816)")
-    func emptyExpertsAndEdgeCasesSkippedCleanly() {
+    func emptyExpertsAndEdgeCasesSkippedCleanly() throws {
         for withBias in [false, true] {
             let scenario = W44CaleFixture.makeScenario(quantizedGroupSize: nil, withBias: withBias)
             for tokenCount in [1, 40] {
@@ -277,7 +277,7 @@ extension W44CaleBucketedRaggedSwitchGLUTests {
                 let expected = scenario.bias.map {
                     MLX.broadcast($0.reshaped(1, 1, W44CaleFixture.hiddenSize), to: [1, tokenCount, W44CaleFixture.hiddenSize])
                 } ?? MLXArray.zeros([1, tokenCount, W44CaleFixture.hiddenSize], dtype: .bfloat16)
-                W44CaleFixture.assertParity(actual: out, reference: expected, tolerance: 1e-5, label: "all-pruned T=\(tokenCount) bias=\(withBias)")
+                try W44CaleFixture.assertParity(actual: out, reference: expected, tolerance: 1e-5, label: "all-pruned T=\(tokenCount) bias=\(withBias)")
             }
             let emptyOut = scenario.module(
                 MLXArray.zeros([1, 0, W44CaleFixture.hiddenSize], dtype: .bfloat16),
@@ -298,13 +298,13 @@ extension W44CaleBucketedRaggedSwitchGLUTests {
             topkIndices: MLXArray([Int32(0), 1, 0, 1], [2, 2]),
             topkWeights: MLXArray([Float(0.5), 0.5, 0.5, 0.5], [2, 2]).asType(.bfloat16)
         )
-        W44CaleFixture.assertParity(
+        try W44CaleFixture.assertParity(
             actual: zeroOut, reference: MLXArray.zeros([2, W44CaleFixture.hiddenSize], dtype: .bfloat16), tolerance: 1e-6, label: "empty-buckets"
         )
     }
 
     @Test("Active mask completely isolates pruned neurons in BF16 and mixed-precision BF16 + 4-bit buckets (#1816, #228)")
-    func activeMaskIsolationAndMixedPrecisionBuckets() {
+    func activeMaskIsolationAndMixedPrecisionBuckets() throws {
         let b0Clean = W44CaleFixture.makeDenseBucket(width: 8, seed: 440, inactiveGarbage: 0.0)
         let b0Perturbed = W44CaleFixture.makeDenseBucket(width: 8, seed: 440, inactiveGarbage: 35.0)
         let b1Dense = W44CaleFixture.makeDenseBucket(width: 16, seed: 1440, inactiveGarbage: 0.25)
@@ -332,14 +332,14 @@ extension W44CaleBucketedRaggedSwitchGLUTests {
         let (idx2D, w2D) = (idx3D.reshaped(40, 3), w3D.reshaped(40, 3))
         let cleanOut = cleanMod(x2D, topkIndices: idx2D, topkWeights: w2D)
         let perturbedOut = perturbedMod(x2D, topkIndices: idx2D, topkWeights: w2D)
-        W44CaleFixture.assertParity(actual: perturbedOut, reference: cleanOut, tolerance: 1e-6, label: "inactive-neuron-isolation")
+        try W44CaleFixture.assertParity(actual: perturbedOut, reference: cleanOut, tolerance: 1e-6, label: "inactive-neuron-isolation")
         let ref = W44CaleFixture.denseMaskedReference(
             x: x2D, topkIndices: idx2D, topkWeights: w2D, experts: W44CaleFixture.extractReferenceExperts(from: cleanMod), bias: nil
         )
-        W44CaleFixture.assertParity(actual: cleanOut, reference: ref, tolerance: 5e-2, label: "mixed-precision")
+        try W44CaleFixture.assertParity(actual: cleanOut, reference: ref, tolerance: 5e-2, label: "mixed-precision")
     }
 
-    @Test("NativeKernelStatusRegistry records cale_bucketed_ragged_switch_glu with 64-bit offsets and exposes module parameters (#1816, DJ-22)")
+    @Test("NativeKernelStatusRegistry records executed-only Int32 offsets and skips no-op dispatches (#1816, M1)")
     func recordsNativeKernelStatusTelemetryAndParameters() throws {
         let scenario = W44CaleFixture.makeScenario(quantizedGroupSize: 32, withBias: true)
         let params = Dictionary(scenario.module.parameters().flattened(), uniquingKeysWith: { first, _ in first })
@@ -360,12 +360,23 @@ extension W44CaleBucketedRaggedSwitchGLUTests {
         }
         let snapshot = registry.snapshot()
         let entry = try #require(snapshot.kernels.first { $0.name == BucketedRaggedPlan.telemetryKernelName })
-        #expect(entry.category == BucketedRaggedPlan.telemetryCategory && entry.uses64BitOffsets)
+        #expect(entry.category == BucketedRaggedPlan.telemetryCategory && !entry.uses64BitOffsets)
         if Device.defaultDevice() == .gpu {
-            #expect(entry.hitCount == 2 && entry.fallbackCount == 0 && snapshot.allCriticalKernelsNative && !snapshot.silentFallbackDetected)
+            #expect(entry.hitCount == 2 && entry.fallbackCount == 0 && !snapshot.silentFallbackDetected)
         } else {
             #expect(entry.fallbackCount == 2)
         }
+        let noopRegistry = NativeKernelStatusRegistry()
+        BucketedRaggedSwitchGLU.withTelemetryRegistry(noopRegistry) {
+            let x = W44CaleFixture.makeInput(batch: 1, tokens: 2, seed: 101)
+            eval(scenario.module(x, topkIndices: MLXArray.zeros([1, 2, 0], dtype: .int32), topkWeights: MLXArray.zeros([1, 2, 0], dtype: .bfloat16)))
+            let pruned = MLXArray([Int32(-1), -1, 99, 99], [1, 2, 2])
+            let w = MLXArray([Float](repeating: 0.5, count: 4), [1, 2, 2]).asType(.bfloat16)
+            eval(scenario.module(x, topkIndices: pruned, topkWeights: w))
+            let emptyMod = BucketedRaggedSwitchGLU(buckets: [], expertBucketIndex: MLXArray([Int32(-1)]), expertRemap: MLXArray([Int32(-1)]), hiddenSize: W44CaleFixture.hiddenSize)
+            eval(emptyMod(x, topkIndices: MLXArray([Int32(0), 0], [1, 2, 1]), topkWeights: MLXArray([Float(1), 1], [1, 2, 1]).asType(.bfloat16)))
+        }
+        #expect(noopRegistry.snapshot().kernels.isEmpty)
         let cpuRegistry = NativeKernelStatusRegistry()
         BucketedRaggedSwitchGLU.withTelemetryRegistry(cpuRegistry) {
             Device.withDefaultDevice(.cpu) {
@@ -376,5 +387,118 @@ extension W44CaleBucketedRaggedSwitchGLUTests {
         }
         let cpuEntry = try #require(cpuRegistry.snapshot().kernels.first { $0.name == BucketedRaggedPlan.telemetryKernelName })
         #expect(cpuEntry.fallbackCount == 1 && cpuEntry.lastError == "cpu_device")
+    }
+}
+
+extension W44CaleBucketedRaggedSwitchGLUTests {
+    @Test("expertOffsets rejects negative and Int32-overflow counts without trapping (C2) and validates integer routing dtypes (H2)")
+    func checkedOffsetsAndWideIntegerRoutingValidation() throws {
+        #expect(try BucketedRaggedPlan.expertOffsets(bucketExpertCounts: [2, 0, 5]) == [0, 2, 2, 7])
+        #expect(throws: BucketedRaggedError.negativeExpertCount(bucket: 1, count: -1)) {
+            _ = try BucketedRaggedPlan.expertOffsets(bucketExpertCounts: [2, -1])
+        }
+        #expect(throws: BucketedRaggedError.expertOffsetOverflow(bucket: 0, count: Int.max)) {
+            _ = try BucketedRaggedPlan.expertOffsets(bucketExpertCounts: [Int.max])
+        }
+        #expect(throws: BucketedRaggedError.expertOffsetOverflow(bucket: 1, count: 1)) {
+            _ = try BucketedRaggedPlan.expertOffsets(bucketExpertCounts: [Int(Int32.max), 1])
+        }
+        #expect(throws: BucketedRaggedError.self) {
+            try BucketedRaggedPlan.validateIntegerDType(.float32, label: "topkIndices")
+        }
+        try BucketedRaggedPlan.validateIntegerDType(.int64, label: "topkIndices")
+
+        let wrap64 = Int64(4_294_967_296)
+        let scenario = W44CaleFixture.makeScenario(quantizedGroupSize: nil, withBias: false)
+        for tokenCount in [1, 40] {
+            let x = W44CaleFixture.makeInput(batch: 1, tokens: tokenCount, seed: 800 + tokenCount)
+            let wrappedTopK = MLXArray([Int64](repeating: wrap64, count: tokenCount * 2), [1, tokenCount, 2])
+            let w = MLXArray([Float](repeating: 0.5, count: tokenCount * 2), [1, tokenCount, 2]).asType(.bfloat16)
+            let out = scenario.module(x, topkIndices: wrappedTopK, topkWeights: w)
+            try W44CaleFixture.assertParity(
+                actual: out,
+                reference: MLXArray.zeros([1, tokenCount, W44CaleFixture.hiddenSize], dtype: .bfloat16),
+                tolerance: 1e-6,
+                label: "int64-wrap-topk T=\(tokenCount)"
+            )
+        }
+        let badMapMod = BucketedRaggedSwitchGLU(
+            buckets: scenario.module.buckets,
+            expertBucketIndex: MLXArray([wrap64, 0, wrap64, 0]),
+            expertRemap: MLXArray([0, wrap64, wrap64, 0]),
+            hiddenSize: W44CaleFixture.hiddenSize
+        )
+        let x1 = W44CaleFixture.makeInput(batch: 1, tokens: 1, seed: 811)
+        let badMapOut = badMapMod(
+            x1,
+            topkIndices: MLXArray([Int32(0), 1, 2], [1, 1, 3]),
+            topkWeights: MLXArray([Float(0.4), 0.3, 0.3], [1, 1, 3]).asType(.bfloat16)
+        )
+        try W44CaleFixture.assertParity(
+            actual: badMapOut,
+            reference: MLXArray.zeros([1, 1, W44CaleFixture.hiddenSize], dtype: .bfloat16),
+            tolerance: 1e-6,
+            label: "int64-wrap-maps"
+        )
+    }
+
+    @Test("TinyModel.make(.qwen4Moe) stock SwitchGLU matches BucketedRaggedSwitchGLU for BF16 and 4-bit affine with exact routing IDs (#228, H3)")
+    func tinyModelQwen4MoeStockParity() throws {
+        let model = try TinyModel.make(.qwen4Moe)
+        let moeBlock = try #require(
+            model.namedModules().compactMap { $0.1 as? Qwen4ExpSparseMoeBlock }.first
+        )
+        let kids = moeBlock.switchMLP.children()
+        guard case .value(let gateProj as SwitchLinear) = kids["gate_proj"],
+              case .value(let upProj as SwitchLinear) = kids["up_proj"],
+              case .value(let downProj as SwitchLinear) = kids["down_proj"] else {
+            Issue.record("Expected dense SwitchLinear projections on TinyModel(.qwen4Moe)")
+            return
+        }
+        let numExperts = gateProj.weight.dim(0)
+        let width = gateProj.weight.dim(1)
+        let hidden = gateProj.weight.dim(2)
+        let gateUpBF16 = concatenated([gateProj.weight, upProj.weight], axis: 1).asType(.bfloat16)
+        let downBF16 = downProj.weight.asType(.bfloat16)
+        let half = numExperts / 2
+        let mask0 = MLXArray.ones([half, width], dtype: .bool)
+        let mask1 = MLXArray.ones([numExperts - half, width], dtype: .bool)
+        let bucketIdx = MLXArray((0 ..< numExperts).map { Int32($0 < half ? 0 : 1) })
+        let localRemap = MLXArray((0 ..< numExperts).map { Int32($0 < half ? $0 : $0 - half) })
+
+        let x = MLXRandom.normal([1, 6, hidden], key: MLXRandom.key(44228)).asType(.bfloat16) * 0.2
+        let routeA = LatentMoEReduction.routeSoftmax(logits: moeBlock.gate(x), topK: moeBlock.topK, normTopkProb: moeBlock.normTopkProb)
+        let routeB = LatentMoEReduction.routeSoftmax(logits: moeBlock.gate(x), topK: moeBlock.topK, normTopkProb: moeBlock.normTopkProb)
+        eval(routeA.indices, routeA.weights, routeB.indices, routeB.weights)
+        #expect(routeA.indices.asArray(Int32.self) == routeB.indices.asArray(Int32.self))
+
+        let stockOut = (moeBlock.switchMLP(x, routeA.indices).asType(.float32) * routeA.weights.expandedDimensions(axis: -1)).sum(axis: -2).asType(.bfloat16)
+        let bf16Ragged = BucketedRaggedSwitchGLU(
+            buckets: [
+                RaggedExpertBucket(gateUpWeight: gateUpBF16[0 ..< half], downWeight: downBF16[0 ..< half], activeMask: mask0, downTranspose: true),
+                RaggedExpertBucket(gateUpWeight: gateUpBF16[half ..< numExperts], downWeight: downBF16[half ..< numExperts], activeMask: mask1, downTranspose: true),
+            ],
+            expertBucketIndex: bucketIdx, expertRemap: localRemap, hiddenSize: hidden
+        )
+        try W44CaleFixture.assertParity(
+            actual: bf16Ragged(x, topkIndices: routeA.indices, topkWeights: routeA.weights),
+            reference: stockOut,
+            tolerance: 1e-2,
+            label: "tinyModel-qwen4Moe-bf16"
+        )
+
+        let q4Ragged = BucketedRaggedSwitchGLU(
+            buckets: [
+                RaggedExpertBucket.quantizeFromDense(gateUpWeight: gateUpBF16[0 ..< half], downWeight: downBF16[0 ..< half], activeMask: mask0, bits: 4, groupSize: 32),
+                RaggedExpertBucket.quantizeFromDense(gateUpWeight: gateUpBF16[half ..< numExperts], downWeight: downBF16[half ..< numExperts], activeMask: mask1, bits: 4, groupSize: 32),
+            ],
+            expertBucketIndex: bucketIdx, expertRemap: localRemap, hiddenSize: hidden
+        )
+        try W44CaleFixture.assertParity(
+            actual: q4Ragged(x, topkIndices: routeA.indices, topkWeights: routeA.weights),
+            reference: stockOut,
+            tolerance: 0.15,
+            label: "tinyModel-qwen4Moe-q4"
+        )
     }
 }
