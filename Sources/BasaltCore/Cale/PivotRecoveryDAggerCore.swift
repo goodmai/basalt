@@ -154,70 +154,97 @@ public enum PivotRecoveryDAggerCore: Sendable {
     ) -> RecoveryTraceVerdict {
         let prefixHash = canonicalTraceHash(tokens: prefixTokens)
         let traceHash = canonicalTraceHash(tokens: teacherRecoveryTokens)
-        if let structuralError = structuralRejectionReason(
+        let normalized = normalizeAndValidateTraces(
             prefixTokens: prefixTokens,
             studentErrorTokens: studentErrorTokens,
             teacherRecoveryTokens: teacherRecoveryTokens
-        ) {
+        )
+        switch normalized {
+        case .failure(let structuralError):
             return .rejected(reason: structuralError, traceHash: traceHash, prefixHash: prefixHash)
-        }
-        let recoveryTail = Array(teacherRecoveryTokens.dropFirst(prefixTokens.count))
-        let studentFullTokens = studentErrorTokens.starts(with: prefixTokens)
-            ? studentErrorTokens
-            : (prefixTokens + studentErrorTokens)
-        let candidates = [
-            prefixHash,
-            traceHash,
-            canonicalTraceHash(tokens: recoveryTail),
-            canonicalTraceHash(tokens: studentFullTokens),
-        ]
-        if let matched = findOverlappingDevHash(candidateHashes: candidates, devHashes: devHashes) {
-            return .rejected(
-                reason: .devSetOverlap,
+        case .success(let traces):
+            let candidates = [
+                prefixHash,
+                traceHash,
+                canonicalTraceHash(tokens: traces.recoveryTail),
+                canonicalTraceHash(tokens: traces.studentFull),
+                canonicalTraceHash(tokens: traces.studentTail),
+            ]
+            if let matched = findOverlappingDevHash(candidateHashes: candidates, devHashes: devHashes) {
+                return .rejected(
+                    reason: .devSetOverlap,
+                    traceHash: traceHash,
+                    prefixHash: prefixHash,
+                    matchedDevHash: matched
+                )
+            }
+            return .accepted(
                 traceHash: traceHash,
                 prefixHash: prefixHash,
-                matchedDevHash: matched
+                recoveryTailCount: traces.recoveryTail.count
             )
         }
-        return .accepted(
-            traceHash: traceHash,
-            prefixHash: prefixHash,
-            recoveryTailCount: recoveryTail.count
-        )
     }
 }
 
 private extension PivotRecoveryDAggerCore {
+    struct NormalizedTraces {
+        let recoveryTail: [Int]
+        let studentFull: [Int]
+        let studentTail: [Int]
+    }
+
+    enum NormalizationOutcome {
+        case success(NormalizedTraces)
+        case failure(RecoveryTraceRejectionReason)
+    }
+
     static func sanitizeMultiplier(_ value: Double) -> Double {
         guard value.isFinite, value >= 1.0 else { return 1.0 }
         return min(value, maxPivotMultiplier)
     }
 
-    static func structuralRejectionReason(
+    static func normalizeAndValidateTraces(
         prefixTokens: [Int],
         studentErrorTokens: [Int],
         teacherRecoveryTokens: [Int]
-    ) -> RecoveryTraceRejectionReason? {
-        guard !prefixTokens.isEmpty else { return .emptyPrefix }
-        guard !studentErrorTokens.isEmpty else { return .emptyStudentError }
-        guard !teacherRecoveryTokens.isEmpty else { return .emptyTeacherRecovery }
+    ) -> NormalizationOutcome {
+        guard !prefixTokens.isEmpty else { return .failure(.emptyPrefix) }
+        guard !studentErrorTokens.isEmpty else { return .failure(.emptyStudentError) }
+        guard !teacherRecoveryTokens.isEmpty else { return .failure(.emptyTeacherRecovery) }
         guard prefixTokens.allSatisfy({ $0 >= 0 }),
               studentErrorTokens.allSatisfy({ $0 >= 0 }),
               teacherRecoveryTokens.allSatisfy({ $0 >= 0 })
         else {
-            return .invalidTokenID
+            return .failure(.invalidTokenID)
         }
         guard teacherRecoveryTokens.starts(with: prefixTokens) else {
-            return .prefixMismatch
+            return .failure(.prefixMismatch)
         }
-        let recoveryTail = teacherRecoveryTokens.dropFirst(prefixTokens.count)
+        let recoveryTail = Array(teacherRecoveryTokens.dropFirst(prefixTokens.count))
         guard !recoveryTail.isEmpty else {
-            return .emptyRecoveryTail
+            return .failure(.emptyRecoveryTail)
         }
-        if teacherRecoveryTokens == studentErrorTokens || recoveryTail.elementsEqual(studentErrorTokens) {
-            return .identicalToStudentError
+        let studentFull: [Int]
+        let studentTail: [Int]
+        if studentErrorTokens.starts(with: prefixTokens) {
+            studentFull = studentErrorTokens
+            studentTail = Array(studentErrorTokens.dropFirst(prefixTokens.count))
+        } else {
+            studentFull = prefixTokens + studentErrorTokens
+            studentTail = studentErrorTokens
         }
-        return nil
+        guard !studentTail.isEmpty else {
+            return .failure(.emptyStudentError)
+        }
+        if recoveryTail == studentTail {
+            return .failure(.identicalToStudentError)
+        }
+        return .success(NormalizedTraces(
+            recoveryTail: recoveryTail,
+            studentFull: studentFull,
+            studentTail: studentTail
+        ))
     }
 
     static func findOverlappingDevHash(

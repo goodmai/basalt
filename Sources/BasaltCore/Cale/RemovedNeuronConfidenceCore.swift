@@ -70,7 +70,11 @@ public struct RemovedNeuronSensorConfig: Sendable, Codable, Equatable {
     public static func earlyMidLayerWeights(
         totalLayers: Int, earlyWeight: Double = 2.0, midWeight: Double = 1.5, lateWeight: Double = 0.5
     ) throws(BasaltError) -> [Int: Double] {
-        guard totalLayers >= 1 else { throw .invalidRequestStructure(details: "cale-m1f: totalLayers must be at least 1") }
+        guard totalLayers >= 1, totalLayers <= CaleCheckpointManifestCore.maxLayerCount else {
+            throw .invalidRequestStructure(
+                details: "cale-m1f: totalLayers must be in 1...\(CaleCheckpointManifestCore.maxLayerCount)"
+            )
+        }
         guard earlyWeight.isFinite, earlyWeight >= 0.0, midWeight.isFinite, midWeight >= 0.0,
               lateWeight.isFinite, lateWeight >= 0.0 else {
             throw .invalidRequestStructure(details: "cale-m1f: layer emphasis weights must be finite and non-negative")
@@ -289,6 +293,15 @@ private struct YoudenCandidate {
 }
 
 public enum RemovedNeuronConfidenceCore {
+    private struct ProbePassMetrics {
+        let orderedLayers: [RemovedNeuronLayerLeakage]
+        let activeLayerCount: Int
+        let weightedSum: Double
+        let weightSum: Double
+        let hasInvalidProbe: Bool
+        let hasDuplicateLayer: Bool
+    }
+
     public static func evaluate(
         probes: [RemovedNeuronLayerProbe],
         config: RemovedNeuronSensorConfig = .default
@@ -298,6 +311,7 @@ public enum RemovedNeuronConfidenceCore {
         if pass.hasInvalidProbe { return failClosed(.invalidProbe, config, pass.orderedLayers) }
         guard pass.weightSum.isFinite, pass.weightSum > 0.0 else { return failClosed(.invalidLayerWeights, config, pass.orderedLayers) }
         guard pass.activeLayerCount >= config.minValidLayers else { return failClosed(.insufficientValidLayers, config, pass.orderedLayers) }
+        if pass.hasDuplicateLayer { return failClosed(.invalidProbe, config, pass.orderedLayers) }
         let aggregate = pass.weightedSum / pass.weightSum
         guard aggregate.isFinite else { return failClosed(.nonFiniteAggregate, config, pass.orderedLayers) }
         let leakage = min(max(aggregate, 0.0), 1.0)
@@ -311,15 +325,18 @@ public enum RemovedNeuronConfidenceCore {
 
     private static func collectProbeMetrics(
         probes: [RemovedNeuronLayerProbe], config: RemovedNeuronSensorConfig
-    ) -> (orderedLayers: [RemovedNeuronLayerLeakage], activeLayerCount: Int, weightedSum: Double, weightSum: Double, hasInvalidProbe: Bool) {
+    ) -> ProbePassMetrics {
         var perLayer: [RemovedNeuronLayerLeakage] = []
         perLayer.reserveCapacity(probes.count)
+        var seenLayers: Set<Int> = []
         var activeLayers: Set<Int> = []
         var weightedSum = 0.0
         var weightSum = 0.0
         var hasInvalid = false
+        var hasDuplicate = false
         for probe in probes {
             guard probe.isValid else { hasInvalid = true; continue }
+            if !seenLayers.insert(probe.layerIndex).inserted { hasDuplicate = true }
             let denominator = probe.keptEnergy + probe.removedEnergy + config.epsilon
             let rawRatio = probe.removedEnergy / denominator
             guard denominator.isFinite, denominator > 0.0, rawRatio.isFinite else { hasInvalid = true; continue }
@@ -337,7 +354,14 @@ public enum RemovedNeuronConfidenceCore {
         let ordered = perLayer.enumerated().sorted {
             $0.element.layerIndex != $1.element.layerIndex ? $0.element.layerIndex < $1.element.layerIndex : $0.offset < $1.offset
         }.map(\.element)
-        return (ordered, activeLayers.count, weightedSum, weightSum, hasInvalid)
+        return ProbePassMetrics(
+            orderedLayers: ordered,
+            activeLayerCount: activeLayers.count,
+            weightedSum: weightedSum,
+            weightSum: weightSum,
+            hasInvalidProbe: hasInvalid,
+            hasDuplicateLayer: hasDuplicate
+        )
     }
 
     private static func failClosed(

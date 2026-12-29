@@ -448,18 +448,18 @@ extension W44CaleBucketedRaggedSwitchGLUTests {
         let moeBlock = try #require(
             model.namedModules().compactMap { $0.1 as? Qwen4ExpSparseMoeBlock }.first
         )
-        let kids = moeBlock.switchMLP.children()
-        guard case .value(let gateProj as SwitchLinear) = kids["gate_proj"],
-              case .value(let upProj as SwitchLinear) = kids["up_proj"],
-              case .value(let downProj as SwitchLinear) = kids["down_proj"] else {
-            Issue.record("Expected dense SwitchLinear projections on TinyModel(.qwen4Moe)")
-            return
-        }
-        let numExperts = gateProj.weight.dim(0)
-        let width = gateProj.weight.dim(1)
-        let hidden = gateProj.weight.dim(2)
-        let gateUpBF16 = concatenated([gateProj.weight, upProj.weight], axis: 1).asType(.bfloat16)
-        let downBF16 = downProj.weight.asType(.bfloat16)
+        let switchParams = Dictionary(
+            moeBlock.switchMLP.parameters().flattened(),
+            uniquingKeysWith: { first, _ in first }
+        )
+        let gateWeight = try #require(switchParams["gate_proj.weight"])
+        let upWeight = try #require(switchParams["up_proj.weight"])
+        let downWeight = try #require(switchParams["down_proj.weight"])
+        let numExperts = gateWeight.dim(0)
+        let width = gateWeight.dim(1)
+        let hidden = gateWeight.dim(2)
+        let gateUpBF16 = concatenated([gateWeight, upWeight], axis: 1).asType(.bfloat16)
+        let downBF16 = downWeight.asType(.bfloat16)
         let half = numExperts / 2
         let mask0 = MLXArray.ones([half, width], dtype: .bool)
         let mask1 = MLXArray.ones([numExperts - half, width], dtype: .bool)

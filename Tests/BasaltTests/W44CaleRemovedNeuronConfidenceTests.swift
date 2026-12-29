@@ -234,7 +234,9 @@ extension W44CaleRemovedNeuronConfidenceTests {
         ]
         #expect(invalidCalibrations.allSatisfy { $0 == .failClosed && !$0.isValid && $0.zeroLeakageThreshold == 0.0 })
     }
+}
 
+extension W44CaleRemovedNeuronConfidenceTests {
     @Test("ModelXRayEpistemicPayload, probe, config, and calibration round-trip Codable JSON and integrate with HalluScanState")
     func codableRoundTripAndHalluScanTelemetry() throws {
         let weights = try RemovedNeuronSensorConfig.earlyMidLayerWeights(totalLayers: 6)
@@ -261,5 +263,38 @@ extension W44CaleRemovedNeuronConfidenceTests {
         var halluState = HalluScanState(config: halluConfig)
         #expect(!(try halluState.step(probeProbabilities: [reasoning.xrayPayload.leakageScore])).isAlert)
         #expect((try halluState.step(probeProbabilities: [trivia.xrayPayload.leakageScore])).isAlert)
+    }
+
+    @Test("earlyMidLayerWeights enforces 1...512 layer ceiling without overflow (C6)", arguments: [Int.min, -1, 0, 513, Int.max])
+    func earlyMidLayerWeightsRejectsOutOfBoundsCounts(totalLayers: Int) {
+        #expect(throws: BasaltError.self) {
+            _ = try RemovedNeuronSensorConfig.earlyMidLayerWeights(totalLayers: totalLayers)
+        }
+    }
+
+    @Test("earlyMidLayerWeights accepts 512 ceiling (C6) and duplicate layer probes cannot dilute abstention (M4)")
+    func ceilingWeightsAndDuplicateLayerAntiStuffing() throws {
+        let maxWeights = try RemovedNeuronSensorConfig.earlyMidLayerWeights(totalLayers: CaleCheckpointManifestCore.maxLayerCount)
+        #expect(maxWeights.count == CaleCheckpointManifestCore.maxLayerCount)
+
+        let config = try RemovedNeuronSensorConfig(abstentionLeakageThreshold: 0.4, minValidLayers: 2)
+        let baseline = RemovedNeuronConfidenceCore.evaluate(
+            probes: [
+                RemovedNeuronLayerProbe(layerIndex: 0, keptEnergy: 10.0, removedEnergy: 0.0),
+                RemovedNeuronLayerProbe(layerIndex: 1, keptEnergy: 0.2, removedEnergy: 9.8),
+            ],
+            config: config
+        )
+        #expect(baseline.shouldAbstain && baseline.abstentionReason == .leakageAboveThreshold)
+
+        let stuffed = RemovedNeuronConfidenceCore.evaluate(
+            probes: [
+                RemovedNeuronLayerProbe(layerIndex: 0, keptEnergy: 10.0, removedEnergy: 0.0),
+                RemovedNeuronLayerProbe(layerIndex: 1, keptEnergy: 0.2, removedEnergy: 9.8),
+                RemovedNeuronLayerProbe(layerIndex: 0, keptEnergy: 10.0, removedEnergy: 0.0),
+            ],
+            config: config
+        )
+        #expect(stuffed.shouldAbstain && stuffed.abstentionReason == .invalidProbe && stuffed.leakageScore == 1.0)
     }
 }

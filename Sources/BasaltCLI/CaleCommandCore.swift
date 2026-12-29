@@ -255,10 +255,10 @@ private extension CaleCommandCore {
     }
 
     static func validateAlias(_ raw: String) throws(CaleCLIParseError) -> String {
-        guard !raw.isEmpty, raw.count <= 128, !raw.hasPrefix("-"), !raw.hasPrefix("."), !raw.contains(".."),
-              raw.unicodeScalars.allSatisfy(isSafeIdentifierScalar)
-        else {
-            throw .invalidOptionValue(flag: "--alias", value: raw, reason: "must be 1...128 safe ASCII characters")
+        do throws(BasaltError) {
+            try CaleCartridgeCatalog.validateAlias(raw)
+        } catch {
+            throw .invalidOptionValue(flag: "--alias", value: raw, reason: error.localizedDescription)
         }
         return raw
     }

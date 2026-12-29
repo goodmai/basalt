@@ -50,7 +50,7 @@ struct W44CalePivotRecoveryAndCLITests {
     }
 
     @Test("Pivot weight computation guards empty input, all-pivot sequences, non-finite multipliers, and overflow")
-    func pivotWeightEmptyAndZeroDivisionGuards() {
+    func pivotWeightEmptyAndZeroDivisionGuards() throws {
         #expect(PivotRecoveryDAggerCore.computePivotWeights(tokenKinds: [], pivotMultiplier: 3.0, normalizeMean: true).isEmpty)
         #expect(PivotRecoveryDAggerCore.computePivotWeights(tokenKinds: [], pivotMultiplier: 3.0, normalizeMean: false).isEmpty)
 
@@ -74,7 +74,8 @@ struct W44CalePivotRecoveryAndCLITests {
         let capped = PivotRecoveryDAggerCore.computePivotWeights(
             tokenKinds: [.regular, .toolOpener], pivotMultiplier: Double.greatestFiniteMagnitude, normalizeMean: true
         )
-        #expect(capped.count == 2 && capped.allSatisfy { $0.isFinite && $0 > 0 })
+        try #require(capped.count == 2)
+        #expect(capped.allSatisfy { $0.isFinite && $0 > 0 })
         #expect(abs(((capped[0] + capped[1]) / 2.0) - 1.0) < 1e-12)
     }
 
@@ -165,6 +166,22 @@ struct W44CalePivotRecoveryAndCLITests {
             prefixTokens: prefix, studentErrorTokens: studentTail, teacherRecoveryTokens: teacherFull, devHashes: [studentFullHash]
         )
         #expect(!studentOverlap.isValid && studentOverlap.rejectionReason == .devSetOverlap && studentOverlap.matchedDevHash == studentFullHash)
+
+        let isolatedTailHash = PivotRecoveryDAggerCore.canonicalTraceHash(tokens: [99, 99])
+        let isolatedShort = PivotRecoveryDAggerCore.validateRecoveryTrace(
+            prefixTokens: prefix, studentErrorTokens: [99, 99], teacherRecoveryTokens: teacherFull, devHashes: [isolatedTailHash]
+        )
+        #expect(!isolatedShort.isValid && isolatedShort.rejectionReason == .devSetOverlap && isolatedShort.matchedDevHash == isolatedTailHash)
+
+        let isolatedPrefixed = PivotRecoveryDAggerCore.validateRecoveryTrace(
+            prefixTokens: prefix, studentErrorTokens: prefix + [99, 99], teacherRecoveryTokens: teacherFull, devHashes: [isolatedTailHash]
+        )
+        #expect(!isolatedPrefixed.isValid && isolatedPrefixed.rejectionReason == .devSetOverlap && isolatedPrefixed.matchedDevHash == isolatedTailHash)
+
+        let emptyStudentTail = PivotRecoveryDAggerCore.validateRecoveryTrace(
+            prefixTokens: prefix, studentErrorTokens: prefix, teacherRecoveryTokens: teacherFull, devHashes: []
+        )
+        #expect(!emptyStudentTail.isValid && emptyStudentTail.rejectionReason == .emptyStudentError)
     }
 }
 
@@ -202,6 +219,13 @@ extension W44CalePivotRecoveryAndCLITests {
             _ = try CaleCommandCore.parseCartridges(["swap", "--alias", "math", "--port", "8080", "--port", "8081"])
         }
         #expect(throws: CaleCLIParseError.self) { _ = try CaleCommandCore.parseCartridges(["swap", "--alias", "../evil"]) }
+        let maxAlias = String(repeating: "a", count: 64)
+        #expect(try CaleCommandCore.parseCartridges(["swap", "--alias", maxAlias]) == .swap(alias: maxAlias, port: 8080))
+        try CaleCartridgeCatalog.validateAlias(maxAlias)
+        for badAlias in ["_a", String(repeating: "a", count: 65), String(repeating: "a", count: 128)] {
+            #expect(throws: CaleCLIParseError.self) { _ = try CaleCommandCore.parseCartridges(["swap", "--alias", badAlias]) }
+            #expect(throws: BasaltError.self) { try CaleCartridgeCatalog.validateAlias(badAlias) }
+        }
         #expect(throws: CaleCLIParseError.self) { _ = try CaleCommandCore.parseCartridges(["swap", "--alias", "math", "--port", "0"]) }
         #expect(throws: CaleCLIParseError.self) { _ = try CaleCommandCore.parseCartridges(["swap", "--alias", "math", "--port", "70000"]) }
         #expect(CaleCLIParseError.unknownFlag("--bad").errorDescription?.contains("--bad") == true)
