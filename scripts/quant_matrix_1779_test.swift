@@ -10,6 +10,7 @@ struct CaseSpec {
     let stats: [String: Any]
     var frontier: [String: Any]? = nil
     var bareRefusalOK: Bool? = nil
+    var promptTokens = 20
 }
 
 let runnerPath = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appending(path: "quant_matrix_1779.swift").path
@@ -47,8 +48,8 @@ enum FixtureFactory {
         let utf8Reply = "Unified memory avoids PCIe copies: объединённая память ускоряет декодирование, 统一内存减少拷贝."
         let specs: [CaseSpec] = [
             CaseSpec(cell: "mxfp6:e3m2", target: "/tmp/models/mxfp6_e3m2", loaded: "/private/tmp/models/mxfp6_e3m2", reply: goodReply, tokens: 5, lpCount: 5, stats: healthyStats(explicitNullStateHealth: true)),
-            CaseSpec(cell: "kv:polar4", target: "/tmp/qwen35", loaded: "/tmp/qwen35", reply: utf8Reply, tokens: 4, lpCount: 4, stats: healthyStats(), frontier: recurrentFrontier(nonFinite: 0, saturated: 0)),
-            CaseSpec(cell: "kv:fp8_e5m2", target: "/tmp/qwen35", loaded: "/tmp/qwen35", reply: goodReply, tokens: 5, lpCount: 5, stats: healthyStats(), frontier: recurrentFrontier(nonFinite: 2, saturated: 1)),
+            CaseSpec(cell: "kv:polar4", target: "/tmp/qwen35", loaded: "/tmp/qwen35", reply: utf8Reply, tokens: 4, lpCount: 4, stats: healthyStats(), frontier: recurrentFrontier(nonFinite: 0, saturated: 0), promptTokens: 1344),
+            CaseSpec(cell: "kv:fp8_e5m2", target: "/tmp/qwen35", loaded: "/tmp/qwen35", reply: goodReply, tokens: 5, lpCount: 5, stats: healthyStats(), frontier: recurrentFrontier(nonFinite: 2, saturated: 1), promptTokens: 1344),
             CaseSpec(cell: "hifloat4", target: "/tmp/models/hifloat4", loaded: "AutisticAF/Huihui-Qwen3.8-27B", reply: goodReply, tokens: 5, lpCount: 5, stats: healthyStats()),
             CaseSpec(cell: "d4s4", target: "/tmp/models/d4s4", loaded: "/tmp/models/d4s4", reply: "def is_prime(n): \u{FFFD}\u{FFFD} broken", tokens: 4, lpCount: 4, stats: healthyStats()),
             CaseSpec(cell: "lamq:rtr4", target: "/tmp/models/lamq_rtr4", loaded: "/tmp/models/lamq_rtr4", reply: "the the the the the the the", tokens: 7, lpCount: 7, stats: healthyStats()),
@@ -60,6 +61,14 @@ enum FixtureFactory {
         ]
         return ["commit_sha": "abc123def456", "source": "/tmp/qwen3-0.6b", "timestamp_utc": "2026-12-28T16:00:00Z", "cases": specs.map(encodeCase)]
     }
+    static func kvCoverage() -> [[String: Any]] {
+        ["kv:polar4", "kv:fp8_e5m2"].flatMap { cell in
+            [(40, 94), (1343, 5), (1344, 5), (1345, 1), (2000, 2)].map { length, generated in
+                encodeCase(CaseSpec(cell: cell, target: "/tmp/kv", loaded: "/tmp/kv", reply: "Valid output",
+                                    tokens: generated, lpCount: generated, stats: healthyStats(), promptTokens: length))
+            }
+        }
+    }
 
     private static func encodeCase(_ spec: CaseSpec) -> [String: Any] {
         let lpEntries = (0 ..< spec.lpCount).map { idx -> [String: Any] in ["token": "t\(idx)", "logprob": -0.1] }
@@ -68,7 +77,7 @@ enum FixtureFactory {
             "current_model": ["display_name": spec.loaded, "is_ready": true, "status": "ok"], "chat_elapsed": 0.25,
             "chat_response": [
                 "choices": [["finish_reason": "stop", "message": ["content": spec.reply], "logprobs": ["content": lpEntries]]],
-                "usage": ["prompt_tokens": 20, "completion_tokens": spec.tokens],
+                "usage": ["prompt_tokens": spec.promptTokens, "completion_tokens": spec.tokens],
             ],
             "stats": spec.stats,
         ]
@@ -314,6 +323,25 @@ extension TestSuite {
         return row
     }
 
+    mutating func runKVAndReportTests(tempDir: URL) throws {
+        let input = tempDir.appending(path: "kv-cases.json"), report = tempDir.appending(path: "report.json")
+        let markdown = tempDir.appending(path: "report.md"), link = tempDir.appending(path: "linked.json")
+        let original = try Data(contentsOf: report)
+        try JSONSerialization.data(withJSONObject: ["cases": FixtureFactory.kvCoverage()]).write(to: input)
+        let args = ["--eval-json", input.path, "--json-out"]
+        let result = try runScript(args + [report.path, "--markdown-out", markdown.path])
+        let updated = try Data(contentsOf: report)
+        let json = try JSONSerialization.jsonObject(with: updated) as? [String: Any]
+        let rows = json?["results"] as? [[String: Any]] ?? []
+        let expected = ["FAIL", "FAIL", "PASS", "FAIL", "PASS"]
+        check("both KV probes require migration and decode", rows.compactMap { $0["verdict"] as? String } == expected + expected)
+        check("all short KV probes explain missing coverage", rows.compactMap { $0["error"] as? String }.filter { $0.contains("KV coverage") }.count == 6)
+        let md = try String(contentsOf: markdown, encoding: .utf8)
+        check("replace existing JSON and Markdown reports", result.status == 0 && original != updated && md.contains("**4 PASS**") && md.contains("**6 FAIL**"), result.stderr)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: report)
+        let aliased = try runScript(args + [link.path])
+        check("do not replace symlink or target", aliased.status != 0 && (try? FileManager.default.destinationOfSymbolicLink(atPath: link.path)) != nil && (try? Data(contentsOf: report)) == updated)
+    }
     mutating func runKernelEvidenceTests(tempDir: URL) throws {
         let cases = FixtureFactory.buildPayload()["cases"] as? [[String: Any]]
         guard let source = cases?.first else { throw CocoaError(.fileReadCorruptFile) }
@@ -407,6 +435,7 @@ func runAllTests() throws -> Int32 {
     try suite.runOutputTests(tempDir: tempDir)
     try suite.runTelemetryBoundaryTests(tempDir: tempDir)
     try suite.runKernelEvidenceTests(tempDir: tempDir)
+        try suite.runKVAndReportTests(tempDir: tempDir)
     try suite.runGPULockTests(tempDir: tempDir)
     if suite.failures > 0 { print("\(suite.failures) failure(s)"); return 1 }
     print("All quant_matrix_1779 tests passed.")

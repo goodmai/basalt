@@ -84,7 +84,16 @@ struct MXFP6NativeLoaderTests {
             #expect(layer.format == format)
             #expect(layer.weight.asArray(UInt8.self) == codes)
             #expect(layer.scales.asArray(UInt8.self) == scales)
-            let run = try BlockFP8TestFixtures.runPrefillAndDecode(model: context.model, prompt: prompt, decodeSteps: 3)
+            let registry = NativeKernelStatusRegistry()
+            let run = try MXFP6MetalKernels.$registry.withValue(registry) {
+                try BlockFP8TestFixtures.runPrefillAndDecode(model: context.model, prompt: prompt, decodeSteps: 3)
+            }
+            if Device.defaultDevice() == .gpu {
+                let entry = try #require(registry.snapshot().kernels.first { $0.name == MXFP6MetalKernels.gemvKernelName })
+                #expect(entry.hitCount > 0)
+                #expect(entry.fallbackCount == 0)
+                #expect(entry.uses64BitOffsets)
+            }
             #expect(run.greedyTokens == baseline.greedyTokens)
             #expect(try BlockFP8TestFixtures.maxAbsDiff(run.prefillFlat, baseline.prefillFlat) < 1e-3)
             #expect(try BlockFP8TestFixtures.maxDecodeDiff(run.decodeFlats, baseline.decodeFlats) < 1e-3)

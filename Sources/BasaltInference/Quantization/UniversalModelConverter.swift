@@ -49,6 +49,7 @@ package struct UniversalModelConverter: ModelConversionService, Sendable {
     ) async throws -> ModelConversionPlan {
         let srcURL = try Self.resolveDirectory(source, cacheRoot: cacheRoot)
         let detected = try UniversalSourceReader.detect(at: srcURL)
+        try Self.preflightGGUFKQuantArchitecture(target: target, source: srcURL, detected: detected)
         let glimmer = target.supportsGlimmerTextOnly ? (try? GlimmerConversionGate.detect(sourceURL: srcURL)) : nil
         let estBytes = try glimmer?.estimatedTextBytes(target: target)
             ?? Self.plannedOutputBytes(detected, target: target, budgetGB: budgetGB)
@@ -137,6 +138,7 @@ extension UniversalModelConverter {
         }
         let detected = try UniversalSourceReader.detect(at: sourceURL)
         try validateConversionRecipeAndMerge(request: request, detected: detected)
+        try preflightGGUFKQuantArchitecture(target: request.target, source: sourceURL, detected: detected)
         let validatedPeers = try validateClusterPeers(request.clusterPeers)
         if !validatedPeers.isEmpty {
             onProgress(.init(phase: "cluster", completed: 0, total: 4, message: "Validated \(validatedPeers.count) cluster peer(s) for distributed calibration"))

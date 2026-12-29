@@ -199,6 +199,17 @@ extension UniversalModelConverter {
 }
 
 extension UniversalModelConverter {
+    static func preflightGGUFKQuantArchitecture(
+        target: QuantizationTarget, source: URL, detected: DetectedSourceCheckpoint
+    ) throws(BasaltError) {
+        guard case .ggufKQuant = target else { return }
+        let format = detected.format
+        guard format != "prism-hadamard", format != "d4s4", format != "uzu", !format.hasPrefix("uzu:") else { return }
+        let configURL = source.appending(component: "config.json")
+        guard FileManager.default.fileExists(atPath: configURL.path) else { return }
+        _ = try GGUFHFNameMapper.resolveArchitecture(configURL: configURL)
+    }
+
     static func plannedOutputBytes(
         _ detected: DetectedSourceCheckpoint, target: QuantizationTarget, budgetGB: Double?
     ) throws(BasaltError) -> Int64 {

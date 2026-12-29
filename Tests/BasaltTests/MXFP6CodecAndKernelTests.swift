@@ -307,3 +307,126 @@ extension MXFP6CodecAndKernelTests {
         #expect(qCfg["scale_dtype"] as? String == "e8m0")
     }
 }
+
+extension MXFP6CodecAndKernelTests {
+    @Test(
+        "Metal GEMV matches CPU reference across FP16, BF16, FP32, multi-token, odd rows, and non-128 cols",
+        .enabled(if: Device.defaultDevice() == .gpu),
+        arguments: MXFP6Format.allCases, [DType.float16, .bfloat16, .float32]
+    )
+    func metalGemvDTypeTokenAndShapeParity(format: MXFP6Format, dtype: DType) throws {
+        let shapes = [(1, 32), (3, 64), (5, 96), (17, 160), (21, 256)]
+        let tokenCounts = [1, 4]
+        let tolerance: Float = dtype == .float32 ? 1e-4 : (dtype == .float16 ? 5e-3 : 1.5e-2)
+        let baseSeed: UInt64 = (format == .e3m2 ? 3100 : 4100) + (dtype == .float16 ? 10 : (dtype == .bfloat16 ? 20 : 30))
+        for (idx, shape) in shapes.enumerated() {
+            let (rows, cols) = shape
+            let keys = MLXRandom.split(key: MLXRandom.key(baseSeed + UInt64(idx * 37)), into: 3)
+            let wVals = (MLXRandom.normal([rows, cols], key: keys[0]) * 1.5).asType(.float32).asArray(Float.self)
+            let q = try MXFP6FormatCore.quantize(values: wVals, rows: rows, cols: cols, format: format)
+            let refW = MLXArray(try MXFP6FormatCore.dequantize(q), [rows, cols])
+            let buffers = MXFP6Buffers(
+                packed: MLXArray(q.packed, [rows, q.packedRowBytes]),
+                scales: MLXArray(q.scales, [rows, q.scalesPerRow]),
+                rows: rows, cols: cols, format: format
+            )
+            for (tIdx, tokens) in tokenCounts.enumerated() {
+                let x = MLXRandom.normal([tokens, cols], key: keys[1 + tIdx]).asType(dtype)
+                let gpuY = MXFP6MetalKernels.matmul(x, buffers: buffers)
+                #expect(gpuY.shape == [tokens, rows])
+                #expect(gpuY.dtype == dtype)
+                let refY = matmul(x.asType(.float32), refW.T)
+                let maxDiff = abs(gpuY.asType(.float32) - refY).max().item(Float.self)
+                let bound = max(Float(1.0), abs(refY).max().item(Float.self))
+                #expect(maxDiff / bound < tolerance)
+            }
+        }
+    }
+
+    @Test(
+        "Metal GEMV preserves E8M0 subnormal and NaN scales across formats, tail rows, and tail blocks",
+        .enabled(if: Device.defaultDevice() == .gpu),
+        arguments: MXFP6Format.allCases
+    )
+    func metalGemvE8M0EdgeScalesAcrossFormatsAndTailBlocks(format: MXFP6Format) throws {
+        let rows = 5
+        let cols = 160
+        let blocks = cols / MXFP6Constants.blockSize
+        var codes = [UInt8](repeating: 0, count: rows * cols)
+        let oneCode: UInt8 = format == .e3m2 ? 12 : 8
+        codes[0] = 31
+        codes[1 * cols + 128] = oneCode
+        codes[2 * cols + 0] = oneCode
+        codes[2 * cols + 128] = oneCode
+        codes[3 * cols + 0] = oneCode
+        codes[4 * cols + 128] = 31
+        let packed = try MXFP6FormatCore.packCodes(codes)
+        var scales = [UInt8](repeating: 127, count: rows * blocks)
+        scales[0 * blocks + 0] = 0
+        scales[1 * blocks + 4] = 255
+        scales[3 * blocks + 0] = 255
+        scales[4 * blocks + 4] = 0
+        let buffers = MXFP6Buffers(
+            packed: MLXArray(packed, [rows, (cols / 4) * 3]),
+            scales: MLXArray(scales, [rows, blocks]),
+            rows: rows, cols: cols, format: format
+        )
+        let xVals = [Float](repeating: 1.0, count: cols) + [Float](repeating: -2.0, count: cols)
+        let y = MXFP6MetalKernels.matmul(MLXArray(xVals, [2, cols]), buffers: buffers).asArray(Float.self)
+        let expectedSub = format.maxMagnitude * MXFP6FormatCore.decodeE8M0(0)
+        #expect(y[0] == expectedSub)
+        #expect(y[1].isNaN)
+        #expect(abs(y[2] - 2.0) < 1e-5)
+        #expect(y[3].isNaN)
+        #expect(y[4] == expectedSub)
+        #expect(y[5] == -2.0 * expectedSub)
+        #expect(y[6].isNaN)
+        #expect(abs(y[7] + 4.0) < 1e-5)
+        #expect(y[8].isNaN)
+        #expect(y[9] == -2.0 * expectedSub)
+    }
+
+    @Test("NativeKernelStatusRegistry records basalt_mxfp6_gemv hits on GPU and fallback on CPU")
+    func nativeKernelRegistryTelemetry() throws {
+        #expect(MXFP6MetalKernels.registry === NativeKernelStatusRegistry.shared)
+        let w = (MLXRandom.normal([5, 64], key: MLXRandom.key(1779)) * 1.25).asType(.float32)
+        let linear = try MXFP6Linear.fromWeight(w, format: .e3m2)
+        let xSingle = MLXRandom.normal([1, 64], key: MLXRandom.key(1780)).asType(.float32)
+        let xBatch = MLXRandom.normal([3, 64], key: MLXRandom.key(1781)).asType(.float32)
+        let gpuRegistry = NativeKernelStatusRegistry()
+        let gpuOut = MXFP6MetalKernels.$registry.withValue(gpuRegistry) {
+            let first = MXFP6MetalKernels.matmul(xSingle, buffers: linear.buffers)
+            _ = MXFP6MetalKernels.matmul(xBatch, buffers: linear.buffers)
+            _ = linear(xSingle)
+            return first
+        }
+        if Device.defaultDevice() == .gpu {
+            let snap = gpuRegistry.snapshot()
+            let entry = try #require(snap.kernels.first { $0.name == MXFP6MetalKernels.gemvKernelName })
+            #expect(entry.name == "basalt_mxfp6_gemv")
+            #expect(entry.category == "mxfp6")
+            #expect(entry.hitCount == 3)
+            #expect(entry.fallbackCount == 0)
+            #expect(entry.uses64BitOffsets)
+            #expect(entry.state == .loaded)
+            #expect(snap.customKernelHits == 3)
+            #expect(snap.customKernelFallbacks == 0)
+            #expect(!snap.silentFallbackDetected)
+            #expect(snap.allCriticalKernelsNative)
+        }
+        let cpuRegistry = NativeKernelStatusRegistry()
+        let cpuOut = Device.withDefaultDevice(.cpu) {
+            MXFP6MetalKernels.$registry.withValue(cpuRegistry) {
+                MXFP6MetalKernels.matmul(xSingle, buffers: linear.buffers)
+            }
+        }
+        let cpuSnap = cpuRegistry.snapshot()
+        let cpuEntry = try #require(cpuSnap.kernels.first { $0.name == MXFP6MetalKernels.gemvKernelName })
+        #expect(cpuEntry.category == "mxfp6")
+        #expect(cpuEntry.hitCount == 0)
+        #expect(cpuEntry.fallbackCount == 1)
+        #expect(cpuEntry.state == .fallback)
+        #expect(cpuSnap.customKernelFallbacks == 1)
+        #expect(abs(gpuOut - cpuOut).max().item(Float.self) < 1e-4)
+    }
+}

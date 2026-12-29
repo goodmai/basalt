@@ -36,9 +36,17 @@ package struct MXFP6Buffers {
     package var packedRowBytes: Int {
         groupsPerRow * MXFP6Constants.bytesPerPack
     }
+
+    package var packedRowWords: Int {
+        numBlocksPerRow * 6
+    }
 }
 
 package enum MXFP6MetalKernels {
+    package static let gemvKernelName = "basalt_mxfp6_gemv"
+    package static let kernelCategory = "mxfp6"
+    @TaskLocal package static var registry: NativeKernelStatusRegistry = .shared
+
     package static var isGPUActive: Bool {
         Device.defaultDevice() == .gpu
     }
@@ -149,31 +157,22 @@ package enum MXFP6MetalKernels {
         if tokens == 0 {
             return MLXArray.zeros(leading + [buffers.rows], dtype: x.dtype)
         }
-        let (gridYBound, gridOverflow) = buffers.rows.addingReportingOverflow(3)
-        precondition(tokens <= Int(UInt32.max) && !gridOverflow && gridYBound <= Int(UInt32.max))
+        let tgGroupsY = (buffers.rows - 1) / 16 + 1
+        let gridY = tgGroupsY * 4
+        precondition(tokens <= Int(Int32.max) && gridY <= Int(Int32.max))
         let outType = supportedFloatDType(x.dtype)
         guard isGPUActive else {
+            registry.recordKernelFallback(gemvKernelName, category: kernelCategory, reason: "cpu_device")
             let out = MLX.matmul(x.asType(.float32), cpuDequantize(buffers).T)
             return out.dtype == x.dtype ? out : out.asType(x.dtype)
         }
         let xClean = contiguous((x.dtype == outType ? x : x.asType(outType)).reshaped(tokens, buffers.cols))
-        let meta = MLXArray([
-            UInt32(buffers.rows),
-            UInt32(buffers.cols),
-            UInt32(buffers.numBlocksPerRow),
-            UInt32(buffers.groupsPerRow),
-            UInt32(buffers.packedRowBytes),
-            UInt32(tokens),
-            0,
-            0,
-        ])
-        let gridY = ((buffers.rows + 3) / 4) * 4
+        let packedWords = contiguous(buffers.packed).view(dtype: .uint32)
         let rawOut = mxfp6GemvKernel(
             [
                 xClean,
-                contiguous(buffers.packed.asType(.uint8)),
-                contiguous(buffers.scales.asType(.uint8)),
-                meta,
+                packedWords,
+                contiguous(buffers.scales),
             ],
             template: [
                 ("T", outType),
@@ -184,6 +183,7 @@ package enum MXFP6MetalKernels {
             outputShapes: [[tokens, buffers.rows]],
             outputDTypes: [outType]
         )[0]
+        registry.recordKernelHit(gemvKernelName, category: kernelCategory, uses64BitOffsets: true)
         return (rawOut.dtype == x.dtype ? rawOut : rawOut.asType(x.dtype)).reshaped(leading + [buffers.rows])
     }
 
@@ -248,36 +248,23 @@ package final class MXFP6Linear: Linear, Quantized {
 }
 
 private enum MXFP6MetalSource {
-    static let header = """
+    private static func lutLiteral(_ values: [Float]) -> String {
+        values.map { String($0) + "f" }.joined(separator: ", ")
+    }
+
+    static let header: String = """
     #include <metal_simdgroup>
+
+    constant float MXFP6_E3M2_LUT[64] = { \(lutLiteral(MXFP6FormatCore.e3m2Table)) };
+    constant float MXFP6_E2M3_LUT[64] = { \(lutLiteral(MXFP6FormatCore.e2m3Table)) };
 
     template <typename P>
     inline uint mxfp6_load_meta(P ptr, uint idx) {
         return uint(ptr[idx]);
     }
 
-    inline float mxfp6_decode_e3m2(uint c) {
-        const uint s = (c >> 5) & 1u;
-        const uint e = (c >> 2) & 0x7u;
-        const uint m = c & 0x3u;
-        const float mag = (e == 0u)
-            ? (float(m) * 0.0625f)
-            : as_type<float>(((e + 124u) << 23) | (m << 21));
-        return (s != 0u) ? -mag : mag;
-    }
-
-    inline float mxfp6_decode_e2m3(uint c) {
-        const uint s = (c >> 5) & 1u;
-        const uint e = (c >> 3) & 0x3u;
-        const uint m = c & 0x7u;
-        const float mag = (e == 0u)
-            ? (float(m) * 0.125f)
-            : as_type<float>(((e + 126u) << 23) | (m << 20));
-        return (s != 0u) ? -mag : mag;
-    }
-
     inline float mxfp6_decode_elem(uint c, bool is_e2m3) {
-        return is_e2m3 ? mxfp6_decode_e2m3(c) : mxfp6_decode_e3m2(c);
+        return is_e2m3 ? MXFP6_E2M3_LUT[c] : MXFP6_E3M2_LUT[c];
     }
 
     inline float mxfp6_apply_e8m0(float v, uint sc_byte) {
@@ -288,6 +275,46 @@ private enum MXFP6MetalSource {
             return (v * 0.5f) * as_type<float>(0x00800000u);
         }
         return v * as_type<float>(sc_byte << 23);
+    }
+
+    inline ulong mxfp6_clamp_row(ulong r, ulong last_row) {
+        return (r < last_row) ? r : last_row;
+    }
+
+    inline uint mxfp6_extract_w24(uint word, uint q, ushort prev_lane) {
+        const uint prev = simd_shuffle(word, prev_lane);
+        const uint sh_lo = q << 3u;
+        const uint sh_hi = (32u - sh_lo) & 31u;
+        return (q == 0u) ? word : ((prev >> sh_hi) | (word << sh_lo));
+    }
+
+    inline void mxfp6_accum_row(
+        uint w24,
+        uint sc_byte,
+        bool valid_blk,
+        float x0,
+        float x1,
+        float x2,
+        float x3,
+        bool is_e2m3,
+        thread float& acc,
+        thread bool& has_nan
+    ) {
+        if (!valid_blk) {
+            return;
+        }
+        if (sc_byte == 255u) {
+            has_nan = true;
+            return;
+        }
+        const float d0 = mxfp6_decode_elem(w24 & 0x3Fu, is_e2m3);
+        const float d1 = mxfp6_decode_elem((w24 >> 6u) & 0x3Fu, is_e2m3);
+        const float d2 = mxfp6_decode_elem((w24 >> 12u) & 0x3Fu, is_e2m3);
+        const float d3 = mxfp6_decode_elem((w24 >> 18u) & 0x3Fu, is_e2m3);
+        const float dot4 = fma(d3, x3, fma(d2, x2, fma(d1, x1, d0 * x0)));
+        const float scaled = (sc_byte == 0u) ? (dot4 * 0.5f) : dot4;
+        const uint exp_byte = (sc_byte == 0u) ? 1u : sc_byte;
+        acc = fma(scaled, as_type<float>(exp_byte << 23), acc);
     }
     """
 
@@ -317,50 +344,96 @@ private enum MXFP6MetalSource {
 
     static let gemvSource = """
         const uint lane = thread_index_in_simdgroup;
-        const uint row = thread_position_in_grid.y;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const ulong row0 = (ulong(threadgroup_position_in_grid.y) * 4ul + ulong(sg)) * 4ul;
         const uint tok = thread_position_in_grid.z;
-        const uint rows = mxfp6_load_meta(meta, 0u);
-        const uint cols = mxfp6_load_meta(meta, 1u);
-        const uint num_blocks = mxfp6_load_meta(meta, 2u);
-        const uint groups_per_row = mxfp6_load_meta(meta, 3u);
-        const uint packed_row_bytes = mxfp6_load_meta(meta, 4u);
-        const uint tokens = mxfp6_load_meta(meta, 5u);
-        if (row >= rows || tok >= tokens) {
+        const uint rows = uint(packed_shape[0]);
+        const uint cols = uint(x_shape[1]);
+        const uint num_blocks = uint(scales_shape[1]);
+        const uint packed_row_words = uint(packed_shape[1]);
+        const uint tokens = uint(x_shape[0]);
+        if (row0 >= ulong(rows) || tok >= tokens) {
             return;
         }
-        const ulong row_pack_off = ulong(row) * ulong(packed_row_bytes);
-        const ulong row_scale_off = ulong(row) * ulong(num_blocks);
+        const ulong last_row = ulong(rows - 1u);
+        const ulong row_w0 = mxfp6_clamp_row(row0, last_row) * ulong(packed_row_words);
+        const ulong row_w1 = mxfp6_clamp_row(row0 + 1ul, last_row) * ulong(packed_row_words);
+        const ulong row_w2 = mxfp6_clamp_row(row0 + 2ul, last_row) * ulong(packed_row_words);
+        const ulong row_w3 = mxfp6_clamp_row(row0 + 3ul, last_row) * ulong(packed_row_words);
+        const ulong sc_row_off = mxfp6_clamp_row(row0 + ulong(lane >> 2u), last_row) * ulong(num_blocks);
         const ulong x_tok_off = ulong(tok) * ulong(cols);
-        float acc = 0.0f;
-        bool has_nan = false;
-        for (uint g = lane; g < groups_per_row; g += 32u) {
-            const ulong p_off = row_pack_off + ulong(g) * 3ul;
-            const uint b0 = uint(packed[p_off]);
-            const uint b1 = uint(packed[p_off + 1ul]);
-            const uint b2 = uint(packed[p_off + 2ul]);
-            const uint w24 = b0 | (b1 << 8) | (b2 << 16);
-            const float d0 = mxfp6_decode_elem(w24 & 0x3Fu, IS_E2M3);
-            const float d1 = mxfp6_decode_elem((w24 >> 6) & 0x3Fu, IS_E2M3);
-            const float d2 = mxfp6_decode_elem((w24 >> 12) & 0x3Fu, IS_E2M3);
-            const float d3 = mxfp6_decode_elem((w24 >> 18) & 0x3Fu, IS_E2M3);
-            const ulong x_off = x_tok_off + ulong(g) * 4ul;
-            float dot4 = d0 * float(x[x_off]);
-            dot4 = fma(d1, float(x[x_off + 1ul]), dot4);
-            dot4 = fma(d2, float(x[x_off + 2ul]), dot4);
-            dot4 = fma(d3, float(x[x_off + 3ul]), dot4);
-            const uint sc_byte = uint(scales[row_scale_off + ulong(g >> 3)]);
-            if (sc_byte == 255u) {
-                has_nan = true;
-            } else {
-                acc += mxfp6_apply_e8m0(dot4, sc_byte);
+        const uint lane_blk = lane >> 3u;
+        const uint lane_grp = lane & 7u;
+        const uint q = lane & 3u;
+        const ushort prev_lane = ushort((lane > 0u) ? (lane - 1u) : 0u);
+        const ulong grp_word_off = ulong(lane_grp >> 2u) * 3ul + ulong(q);
+        const ulong grp_col_off = ulong(lane_grp) * 4ul;
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        float acc2 = 0.0f;
+        float acc3 = 0.0f;
+        bool nan0 = false;
+        bool nan1 = false;
+        bool nan2 = false;
+        bool nan3 = false;
+        for (uint blk_base = 0u; blk_base < num_blocks; blk_base += 4u) {
+            const uint blk = blk_base + lane_blk;
+            const bool valid_blk = blk < num_blocks;
+            float x0 = 0.0f;
+            float x1 = 0.0f;
+            float x2 = 0.0f;
+            float x3 = 0.0f;
+            if (valid_blk) {
+                const ulong x_off = x_tok_off + ulong(blk) * 32ul + grp_col_off;
+                x0 = float(x[x_off]);
+                x1 = float(x[x_off + 1ul]);
+                x2 = float(x[x_off + 2ul]);
+                x3 = float(x[x_off + 3ul]);
             }
+            const uint blk_sc = blk_base + q;
+            const uint sc_loaded = (lane < 16u && blk_sc < num_blocks)
+                ? uint(scales[sc_row_off + ulong(blk_sc)])
+                : 0u;
+            const bool load_w = valid_blk && (q < 3u);
+            const ulong local_word = ulong(blk) * 6ul + grp_word_off;
+            const uint w0 = load_w ? packed[row_w0 + local_word] : 0u;
+            const uint w1 = load_w ? packed[row_w1 + local_word] : 0u;
+            const uint w2 = load_w ? packed[row_w2 + local_word] : 0u;
+            const uint w3 = load_w ? packed[row_w3 + local_word] : 0u;
+            const uint w24_0 = mxfp6_extract_w24(w0, q, prev_lane);
+            const uint sc0 = simd_shuffle(sc_loaded, ushort(lane_blk));
+            mxfp6_accum_row(w24_0, sc0, valid_blk, x0, x1, x2, x3, IS_E2M3, acc0, nan0);
+            const uint w24_1 = mxfp6_extract_w24(w1, q, prev_lane);
+            const uint sc1 = simd_shuffle(sc_loaded, ushort(4u | lane_blk));
+            mxfp6_accum_row(w24_1, sc1, valid_blk, x0, x1, x2, x3, IS_E2M3, acc1, nan1);
+            const uint w24_2 = mxfp6_extract_w24(w2, q, prev_lane);
+            const uint sc2 = simd_shuffle(sc_loaded, ushort(8u | lane_blk));
+            mxfp6_accum_row(w24_2, sc2, valid_blk, x0, x1, x2, x3, IS_E2M3, acc2, nan2);
+            const uint w24_3 = mxfp6_extract_w24(w3, q, prev_lane);
+            const uint sc3 = simd_shuffle(sc_loaded, ushort(12u | lane_blk));
+            mxfp6_accum_row(w24_3, sc3, valid_blk, x0, x1, x2, x3, IS_E2M3, acc3, nan3);
         }
-        float total = simd_sum(acc);
-        const bool any_nan = simd_any(has_nan);
+        const float sum0 = simd_sum(acc0);
+        const float sum1 = simd_sum(acc1);
+        const float sum2 = simd_sum(acc2);
+        const float sum3 = simd_sum(acc3);
+        const bool any_nan0 = simd_any(nan0);
+        const bool any_nan1 = simd_any(nan1);
+        const bool any_nan2 = simd_any(nan2);
+        const bool any_nan3 = simd_any(nan3);
         if (lane == 0u) {
-            y[ulong(tok) * ulong(rows) + ulong(row)] = any_nan
-                ? static_cast<T>(as_type<float>(0x7FC00000u))
-                : static_cast<T>(total);
+            const ulong y_base = ulong(tok) * ulong(rows) + row0;
+            const T nan_val = static_cast<T>(as_type<float>(0x7FC00000u));
+            y[y_base] = any_nan0 ? nan_val : static_cast<T>(sum0);
+            if (row0 + 1ul < ulong(rows)) {
+                y[y_base + 1ul] = any_nan1 ? nan_val : static_cast<T>(sum1);
+            }
+            if (row0 + 2ul < ulong(rows)) {
+                y[y_base + 2ul] = any_nan2 ? nan_val : static_cast<T>(sum2);
+            }
+            if (row0 + 3ul < ulong(rows)) {
+                y[y_base + 3ul] = any_nan3 ? nan_val : static_cast<T>(sum3);
+            }
         }
     """
 }
@@ -374,8 +447,8 @@ private let mxfp6DequantKernel = MLXFast.metalKernel(
 )
 
 private let mxfp6GemvKernel = MLXFast.metalKernel(
-    name: "mxfp6_gemv",
-    inputNames: ["x", "packed", "scales", "meta"],
+    name: MXFP6MetalKernels.gemvKernelName,
+    inputNames: ["x", "packed", "scales"],
     outputNames: ["y"],
     source: MXFP6MetalSource.gemvSource,
     header: MXFP6MetalSource.header

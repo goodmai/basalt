@@ -14,6 +14,10 @@ extension WeightConverter {
         if precision != .source {
             config["raon_global_scaled_linears"] = nil
             config["basalt_ptq_recipe"] = nil
+            if var text = config["text_config"] as? [String: Any] {
+                for key in UniversalSourceReader.customConfigKeys { text[key] = nil }
+                config["text_config"] = text
+            }
         }
         if !recipe.emitsInitialAdapter && (precision != .source || adapter != nil) {
             config[QuantAlignedInitManifest.configKey] = nil
