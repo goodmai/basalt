@@ -346,3 +346,67 @@ extension W48SimReadyScultaAdapterTests {
         return a <= delta ? 0.5 * diff * diff : delta * (a - 0.5 * delta)
     }
 }
+
+extension W48SimReadyScultaAdapterTests {
+    @Test("SimReady category and joint counts survive Int32 and Float32 storage exactly")
+    func exactPhysicsCounts() throws {
+        func descriptor(_ joints: Int, _ category: Int) -> SimReadyPhysicsDescriptor {
+            SimReadyPhysicsDescriptor(
+                mass: 1, material: Self.steelMaterial, boundingBoxExtents: SIMD3(1, 1, 1),
+                jointCount: joints, semanticCategoryID: category)
+        }
+        let limit = Int(Int32.max)
+        try descriptor(1 << 24, limit).validate()
+        #expect(throws: BasaltError.self) { try descriptor(0, limit + 1).validate(semanticVocabSize: limit + 2) }
+        #expect(throws: BasaltError.self) { try descriptor((1 << 24) + 1, 0).continuousFeaturesFP32() }
+        let encoder = try SimReadyPhysicsEncoder(seed: 47)
+        let fractional = MLXArray([Float(1), 0, 0, 0, 1, 1, 1, 1.5], [1, 8])
+        let rounded = MLXArray([Int32(1), 0, 0, 0, 1, 1, 1, (1 << 24) + 1], [1, 8])
+        for tensor in [fractional, rounded] {
+            #expect(throws: BasaltError.self) {
+                try encoder.encode(continuousPhysics: tensor, semanticCategoryIDs: MLXArray([Int32(0)]))
+            }
+        }
+    }
+
+    @Test("SimReady accepts real Float64 features only on the CPU stream")
+    func doubleFeaturesStayOnCPU() throws {
+        let physics = Device.withDefaultDevice(.cpu) { MLXArray([Double(1), 0, 0, 0, 1, 1, 1, 2], [1, 8]) }
+        try Device.withDefaultDevice(.cpu) {
+            let encoder = try SimReadyPhysicsEncoder(seed: 47)
+            try #require(physics.dtype == .float64)
+            #expect(throws: BasaltError.self) {
+                try encoder.encode(continuousPhysics: physics.asType(.complex64), semanticCategoryIDs: MLXArray([Int32(1)]))
+            }
+            let cond = try encoder.encode(continuousPhysics: physics, semanticCategoryIDs: MLXArray([Int32(1)]))
+            #expect(cond.asArray(Float.self).allSatisfy { $0.isFinite })
+        }
+        if Device.defaultDevice() == .gpu {
+            let encoder = try SimReadyPhysicsEncoder(seed: 47)
+            #expect(throws: BasaltError.self) {
+                try encoder.encode(continuousPhysics: physics, semanticCategoryIDs: MLXArray([Int32(1)]))
+            }
+        }
+    }
+
+    @Test("SimReady rejects invalid token indices before embedding and cross entropy, including padding")
+    func checkAdapterVocabulary() throws {
+        let physics = SimReadyPhysicsDescriptor(
+            mass: 1, material: Self.steelMaterial, boundingBoxExtents: SIMD3(1, 1, 1), jointCount: 0)
+        let adapter = try SimReadyScultaAdapter(config: .init(vocabSize: 4, modelDim: 8), seed: 48)
+        let batcher = try SimReadyScultaBatcher(batchSize: 1, vocabSize: 12, padTokenID: 8)
+        for tokens: [Int32] in [[4, 0], [0, 4], [0, 1]] {
+            let row = try SimReadyScultaSample(assetID: "one", tokenIDs: tokens, physics: physics, partHullValid: [true])
+            let batch = try #require(try batcher.makeBatches(from: [row], padToMultipleOf: tokens == [0, 1] ? 2 : 1).first)
+            #expect(throws: BasaltError.self) { try adapter.valueAndGradStep(batch: batch) }
+        }
+        let features = MLXArray(try physics.continuousFeaturesFP32(), [1, 8])
+        for bad in [MLXArray(-1), MLXArray(4), MLXArray(Float(1.5)), MLXArray(Int64(1) << 32), MLXArray(UInt64.max)] {
+            #expect(throws: BasaltError.self) {
+                try SimReadyPhysicsConsistencyLoss.compute(
+                    tokenLogits: MLXArray.ones([1, 1, 4]), targetTokens: bad.reshaped(1, 1),
+                    predictedLogPhysics: MLXArray.zeros([1, 6]), targetPhysicsFeatures: features)
+            }
+        }
+    }
+}

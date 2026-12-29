@@ -32,8 +32,8 @@ public struct SimReadyPhysicsDescriptor: Sendable, Codable, Equatable {
                 throw .invalidRequestStructure(details: "simready_physics: boundingBoxExtents.\(axis) must be finite > 0")
             }
         }
-        guard jointCount >= 0, Float(jointCount).isFinite, semanticCategoryID >= 0 else {
-            throw .invalidRequestStructure(details: "simready_physics: jointCount and semanticCategoryID must be >= 0")
+        guard (0 ... (1 << 24)).contains(jointCount), semanticCategoryID >= 0, Int32(exactly: semanticCategoryID) != nil else {
+            throw .invalidRequestStructure(details: "simready_physics: expected jointCount in 0...16777216 and a nonnegative Int32 category")
         }
         if let vocab = semanticVocabSize, !(vocab >= 1 && semanticCategoryID < vocab) {
             throw .invalidRequestStructure(details: "simready_physics: semanticCategoryID \(semanticCategoryID) out of 0..<\(vocab)")
@@ -194,25 +194,32 @@ extension SimReadyPhysicsEncoder {
     }
 
     func validateRawInputs(continuousPhysics: MLXArray, semanticCategoryIDs: MLXArray) throws(BasaltError) {
-        guard continuousPhysics.ndim == 2, continuousPhysics.dim(0) >= 1, continuousPhysics.dim(1) == Self.continuousFeatureCount,
+        guard continuousPhysics.dtype.isInteger || [.float16, .float32, .bfloat16, .float64].contains(continuousPhysics.dtype),
+              continuousPhysics.dtype != .float64 || Device.defaultDevice() == .cpu,
+              continuousPhysics.ndim == 2, continuousPhysics.dim(0) >= 1, continuousPhysics.dim(1) == Self.continuousFeatureCount,
               semanticCategoryIDs.ndim == 1, semanticCategoryIDs.dim(0) == continuousPhysics.dim(0) else {
-            throw .invalidRequestStructure(details: "simready_encoder: expected [B, \(Self.continuousFeatureCount)] physics and [B] categories")
+            throw .invalidRequestStructure(details: "simready_encoder: expected [B, \(Self.continuousFeatureCount)] real physics (Float64 on CPU only) and [B] categories")
         }
         let phys32 = continuousPhysics.asType(.float32)
         MLX.eval(phys32, semanticCategoryIDs)
         let v = phys32.asArray(Float.self), cats = try readCategoryIDs(semanticCategoryIDs)
         for row in 0 ..< continuousPhysics.dim(0) {
             let b = row * Self.continuousFeatureCount, rawJoints = v[b + 7]
-            guard rawJoints.isFinite, rawJoints >= 0, rawJoints <= Float(1 << 24) else {
-                throw .invalidRequestStructure(details: "simready_encoder: jointCount must be finite in 0...\(1 << 24)")
+            guard let jointCount = Int(exactly: rawJoints) else {
+                throw .invalidRequestStructure(details: "simready_encoder: jointCount must be an integer")
             }
             let mat = SimReadyPhysicsMaterial(staticFriction: Double(v[b + 1]), dynamicFriction: Double(v[b + 2]), restitution: Double(v[b + 3]))
             let desc = SimReadyPhysicsDescriptor(
                 mass: Double(v[b]), material: mat,
                 boundingBoxExtents: SIMD3(Double(v[b + 4]), Double(v[b + 5]), Double(v[b + 6])),
-                jointCount: Int(rawJoints.rounded(.down)), semanticCategoryID: cats[row]
+                jointCount: jointCount, semanticCategoryID: cats[row]
             )
             try desc.validate(semanticVocabSize: config.semanticVocabSize)
+        }
+        if continuousPhysics.dtype == .float64 || continuousPhysics.dtype.isInteger {
+            guard (continuousPhysics[0..., 7] .== phys32[0..., 7].asType(continuousPhysics.dtype)).all().item(Bool.self) else {
+                throw .invalidRequestStructure(details: "simready_encoder: jointCount loses precision in FP32")
+            }
         }
     }
 
@@ -224,15 +231,10 @@ extension SimReadyPhysicsEncoder {
         case .uint32: raw = ids.asArray(UInt32.self).map { Int64($0) }
         default: throw .invalidRequestStructure(details: "simready_encoder: semanticCategoryIDs must use integer dtype")
         }
-        var out: [Int] = []
-        out.reserveCapacity(raw.count)
-        for value in raw {
-            guard value >= 0, value < Int64(config.semanticVocabSize) else {
-                throw .invalidRequestStructure(details: "simready_encoder: semanticCategoryID \(value) out of range")
-            }
-            out.append(Int(value))
+        for value in raw where value < 0 || value >= Int64(config.semanticVocabSize) {
+            throw .invalidRequestStructure(details: "simready_encoder: semanticCategoryID \(value) out of range")
         }
-        return out
+        return raw.map(Int.init)
     }
 
     private static func buildLayers(config: SimReadyPhysicsEncoderConfig, seed: UInt64?) -> (Embedding, Linear, Linear, LayerNorm) {
@@ -485,6 +487,15 @@ public enum SimReadyPhysicsConsistencyLoss {
               physics.ndim == 2, physics.dim(0) == logits.dim(0), physics.dim(1) == SimReadyPhysicsDescriptor.continuousFeatureCount else {
             throw .invalidRequestStructure(details: "simready_loss: mismatched tensor shapes")
         }
+        try validateTokenIDs(targets, vocabSize: logits.dim(2))
+    }
+
+    fileprivate static func validateTokenIDs(_ ids: MLXArray, vocabSize: Int) throws(BasaltError) {
+        guard ids.dtype.isInteger else { throw .invalidRequestStructure(details: "simready: expected integer token IDs") }
+        let values = ids.dtype == .int32 ? ids : ids.asType(.int64)
+        if ((values .< 0) .|| (values .>= vocabSize)).any().item(Bool.self) {
+            throw .invalidRequestStructure(details: "simready: token ID outside 0..<\(vocabSize)")
+        }
     }
 
     private static func maskedMean(_ values: MLXArray, mask: MLXArray, maskSum: MLXArray) -> MLXArray {
@@ -559,6 +570,8 @@ extension SimReadyScultaAdapter {
               batch.semanticCategoryIDs.shape == [batch.inputTokens.dim(0)], batch.assetHullValidMask.shape == [batch.inputTokens.dim(0)] else {
             throw .invalidRequestStructure(details: "simready_adapter: inconsistent batch tensor shapes")
         }
+        try SimReadyPhysicsConsistencyLoss.validateTokenIDs(batch.inputTokens, vocabSize: config.vocabSize)
+        try SimReadyPhysicsConsistencyLoss.validateTokenIDs(batch.targetTokens, vocabSize: config.vocabSize)
         try physicsEncoder.validateRawInputs(continuousPhysics: batch.physicsFeatures, semanticCategoryIDs: batch.semanticCategoryIDs)
         let wasTraining = training; train(true); defer { train(wasTraining) }
         let stepFn = MLXNN.valueAndGrad(model: self) { module, _ in
