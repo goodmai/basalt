@@ -485,7 +485,7 @@ public enum SteerDistillStepRunner {
         optimizer: (any Optimizer)? = nil, forwardLogits: @escaping SteerDistillForwardFn<Model>
     ) throws(SteerDistillError) -> SteerDistillStepResult {
         let validated = try SteerDistillLoss.validateBatch(batch, config: config)
-        return try withTypedTrainingMode(model) {
+        return try withTypedTrainingMode(model) { () throws(SteerDistillError) -> SteerDistillStepResult in
             eval(model)
             let packed = packStepArrays(batch)
             var shapeFailure: String?
