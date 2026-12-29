@@ -224,12 +224,12 @@ public struct FleetRSISchedulerCore: Sendable, Codable, Equatable {
         guard config.isValid, isValidProposal(proposal, workerID: workerID) else { return .rejectedInvalidInput }
         guard proposal.cpuPrefilterScore >= config.minPrefilterScore else { return .rejectedPrefilter }
         guard !activeLeases.contains(where: { $0.candidateID == proposal.candidateID }) else { return .rejectedDuplicateCandidate }
-        guard let lane = nextAvailableLane() else { return .rejectedCapacityFull }
+        guard currentEpoch < .max, nextLeaseID < .max, let lane = nextAvailableLane() else { return .rejectedCapacityFull }
         let lease = FleetGPULease(
             leaseID: nextLeaseID, candidateID: proposal.candidateID, predecessorID: proposal.predecessorID,
             workerID: workerID, epoch: currentEpoch, laneIndex: lane
         )
-        if nextLeaseID < UInt64.max { nextLeaseID += 1 }
+        nextLeaseID += 1
         activeLeases.append(lease)
         return .admitted(lease)
     }
@@ -238,15 +238,15 @@ public struct FleetRSISchedulerCore: Sendable, Codable, Equatable {
         guard verification.lease.epoch == currentEpoch else {
             return .rejectedStaleEpoch(expected: currentEpoch, actual: verification.lease.epoch)
         }
-        guard let idx = activeLeases.firstIndex(of: verification.lease), verification.lease.predecessorID == activeHeadID else {
+        guard activeLeases.contains(verification.lease), verification.lease.predecessorID == activeHeadID else {
             return .rejectedUnknownLease
         }
         guard let margin = validatedHoldoutMargin(verification) else {
-            activeLeases.remove(at: idx)
+            discardBranch(verification.lease.candidateID)
             return .rejectedInvalidScore
         }
         guard margin >= config.minHoldoutMargin else {
-            activeLeases.remove(at: idx)
+            discardBranch(verification.lease.candidateID)
             return .rejectedHoldoutRegression(margin: margin)
         }
         activeHeadID = verification.lease.candidateID
@@ -261,7 +261,7 @@ public struct FleetRSISchedulerCore: Sendable, Codable, Equatable {
                 rejected.append(contentsOf: verifications[offset...].map(\.lease.candidateID))
                 break
             }
-            guard let idx = activeLeases.firstIndex(of: item.lease),
+            guard offset < config.maxSpeculativePrefixLength, let idx = activeLeases.firstIndex(of: item.lease),
                   item.lease.predecessorID == activeHeadID,
                   let margin = validatedHoldoutMargin(item), margin >= config.minHoldoutMargin else {
                 dropCurrentEpochLeases(verifications[offset...])
@@ -278,8 +278,8 @@ public struct FleetRSISchedulerCore: Sendable, Codable, Equatable {
     }
 
     public mutating func releaseLease(_ lease: FleetGPULease) -> Bool {
-        guard lease.epoch == currentEpoch, let idx = activeLeases.firstIndex(of: lease) else { return false }
-        activeLeases.remove(at: idx)
+        guard lease.epoch == currentEpoch, activeLeases.contains(lease) else { return false }
+        discardBranch(lease.candidateID)
         return true
     }
 
@@ -291,16 +291,29 @@ public struct FleetRSISchedulerCore: Sendable, Codable, Equatable {
     }
 
     private mutating func dropCurrentEpochLeases(_ slice: ArraySlice<FleetHoldoutVerification>) {
-        for dropped in slice where dropped.lease.epoch == currentEpoch {
-            if let dropIdx = activeLeases.firstIndex(of: dropped.lease) { activeLeases.remove(at: dropIdx) }
+        for item in slice { _ = releaseLease(item.lease) }
+    }
+
+    private mutating func discardBranch(_ candidateID: String) {
+        var discarded: Set = [candidateID]
+        for lease in activeLeases where discarded.contains(lease.predecessorID) {
+            discarded.insert(lease.candidateID)
         }
+        activeLeases.removeAll { discarded.contains($0.candidateID) }
     }
 
     private func isValidProposal(_ proposal: FleetCandidateProposal, workerID: String) -> Bool {
         guard !proposal.candidateID.isEmpty, !workerID.isEmpty, proposal.cpuPrefilterScore.isFinite,
               proposal.prefixDepth >= 1, proposal.prefixDepth <= config.maxSpeculativePrefixLength else { return false }
-        return proposal.predecessorID == activeHeadID
-            || (proposal.prefixDepth > 1 && activeLeases.contains { $0.candidateID == proposal.predecessorID })
+        guard proposal.candidateID != activeHeadID else { return false }
+        var predecessor = proposal.predecessorID
+        var depth = proposal.prefixDepth
+        for ancestor in activeLeases.reversed() where ancestor.candidateID == predecessor {
+            guard ancestor.epoch == currentEpoch, depth > 1 else { return false }
+            predecessor = ancestor.predecessorID
+            depth -= 1
+        }
+        return predecessor == activeHeadID && depth == 1
     }
 
     private func validatedHoldoutMargin(_ item: FleetHoldoutVerification) -> Double? {

@@ -48,9 +48,11 @@ struct W47OperationalRSIGuardTests {
         #expect(latchedAfterRecoverySample.state == .haltedRSD)
         #expect(latchedAfterRecoverySample.reasons == [.driftBudgetBreached])
 
-        #expect(!breaker.reset(verifiedVaultSHA256: Self.vaultDigestB))
+        let resetWithWrongVault = breaker.reset(verifiedVaultSHA256: Self.vaultDigestB)
+        #expect(!resetWithWrongVault)
         #expect(breaker.state == .haltedRSD)
-        #expect(breaker.reset(verifiedVaultSHA256: Self.vaultDigestA))
+        let resetWithVerifiedVault = breaker.reset(verifiedVaultSHA256: Self.vaultDigestA)
+        #expect(resetWithVerifiedVault)
         #expect(breaker.state == .active)
         #expect(breaker.observedFeedbackSteps == 0)
 
@@ -146,7 +148,8 @@ struct W47OperationalRSIGuardTests {
         for cfg in badConfigs {
             var breaker = RSDCircuitBreakerCore(config: cfg)
             #expect(breaker.state == .haltedRSD && breaker.haltReasons == [.invalidConfig])
-            #expect(!breaker.reset(verifiedVaultSHA256: Self.vaultDigestA))
+            let resetWithInvalidConfig = breaker.reset(verifiedVaultSHA256: Self.vaultDigestA)
+            #expect(!resetWithInvalidConfig)
         }
 
         var dreamBreaker = RSDCircuitBreakerCore(config: validConfig)
@@ -257,7 +260,8 @@ extension W47OperationalRSIGuardTests {
             lease: leaseE, candidateHoldoutScore: 0.99, predecessorHoldoutScore: 0.5
         ))
         #expect(staleSibling == .rejectedStaleEpoch(expected: 2, actual: 1))
-        #expect(!scheduler.releaseLease(leaseE))
+        let releasedStale = scheduler.releaseLease(leaseE)
+        #expect(!releasedStale)
         #expect(scheduler.activeHeadID == "cand-a")
     }
 
@@ -366,7 +370,8 @@ extension W47OperationalRSIGuardTests {
         #expect(promoted.regularizedObjective == 0.5)
         #expect(promoted.activeSnapshot == g1 && controller.goldenSnapshot == g1 && controller.promotionCount == 1)
 
-        #expect(controller.stageCandidate(g2))
+        let staged = controller.stageCandidate(g2)
+        #expect(staged)
         #expect(controller.activeSnapshot == g2 && controller.goldenSnapshot == g1)
 
         let zeroBoundary = controller.evaluateAndSwitch(RRSICandidateEvaluation(
@@ -443,5 +448,91 @@ extension W47OperationalRSIGuardTests {
         let encoded = try JSONEncoder().encode(guardCore)
         let decoded = try JSONDecoder().decode(OperationalRSIGuardCore.self, from: encoded)
         #expect(decoded == guardCore)
+    }
+}
+
+extension W47OperationalRSIGuardTests {
+    private static func candidate(_ id: String, on parent: String, depth: Int) -> FleetCandidateProposal {
+        FleetCandidateProposal(candidateID: id, predecessorID: parent, cpuPrefilterScore: 0.9, prefixDepth: depth)
+    }
+
+    private static func grant(
+        _ id: String, on parent: String, depth: Int, in state: inout FleetRSISchedulerCore
+    ) throws -> FleetGPULease {
+        let decision = state.admitAndLease(proposal: candidate(id, on: parent, depth: depth), workerID: "w")
+        return try #require(extractLease(decision))
+    }
+
+    private static func passing(_ lease: FleetGPULease) -> FleetHoldoutVerification {
+        FleetHoldoutVerification(lease: lease, candidateHoldoutScore: 0.75, predecessorHoldoutScore: 0.5)
+    }
+
+    @Test("FleetRSI validates claimed depth against all live ancestors and enforces the integration limit")
+    func fleetValidatesDepth() throws {
+        let config = FleetRSISchedulerConfig(maxGPULanes: 4, minPrefilterScore: 0.5, maxSpeculativePrefixLength: 2)
+        var state = FleetRSISchedulerCore(config: config, initialHeadID: "v0")
+        let root = try Self.grant("a", on: "v0", depth: 1, in: &state)
+        let child = try Self.grant("b", on: "a", depth: 2, in: &state)
+        for proposal in [
+            Self.candidate("c", on: "b", depth: 2),
+            Self.candidate("c", on: "a", depth: 1),
+            Self.candidate("c", on: "v0", depth: 2),
+            Self.candidate("v0", on: "a", depth: 2)
+        ] {
+            let result = state.admitAndLease(proposal: proposal, workerID: "w")
+            #expect(result == .rejectedInvalidInput)
+        }
+        #expect(state.activeLeases == [root, child])
+        let result = state.integrateSpeculativeChain([root, child].map(Self.passing))
+        #expect(result.integratedIDs == ["a", "b"] && result.rejectedIDs.isEmpty)
+        var exhausted = FleetRSISchedulerCore(config: config, initialHeadID: "v0", initialEpoch: .max)
+        let refusal = exhausted.admitAndLease(proposal: Self.candidate("a", on: "v0", depth: 1), workerID: "w")
+        #expect(refusal == .rejectedCapacityFull && exhausted.activeLeases.isEmpty)
+    }
+
+    @Test("FleetRSI rechecks the prefix limit when integrating leases restored from an older snapshot")
+    func fleetFencesRestoredChain() throws {
+        let config = FleetRSISchedulerConfig(maxGPULanes: 2, minPrefilterScore: 0.5, maxSpeculativePrefixLength: 2)
+        var state = FleetRSISchedulerCore(config: config, initialHeadID: "v0")
+        let root = try Self.grant("a", on: "v0", depth: 1, in: &state)
+        let child = try Self.grant("b", on: "a", depth: 2, in: &state)
+        let snapshot = try JSONEncoder().encode(state)
+        var record = try #require(JSONSerialization.jsonObject(with: snapshot) as? [String: Any])
+        var policy = try #require(record["config"] as? [String: Any])
+        policy["maxSpeculativePrefixLength"] = 1
+        record["config"] = policy
+        let restored = try JSONSerialization.data(withJSONObject: record)
+        var scheduler = try JSONDecoder().decode(FleetRSISchedulerCore.self, from: restored)
+        let result = scheduler.integrateSpeculativeChain([root, child].map(Self.passing))
+        #expect(result.integratedIDs == ["a"] && result.rejectedIDs == ["b"])
+        #expect(scheduler.activeHeadID == "a" && scheduler.activeLeases.isEmpty)
+    }
+
+    @Test("FleetRSI never transfers a discarded subtree to a new lease with the same candidate ID")
+    func fleetInvalidatesDescendants() throws {
+        let config = FleetRSISchedulerConfig(maxGPULanes: 4, minPrefilterScore: 0.5, minHoldoutMargin: 0.125)
+        var state = FleetRSISchedulerCore(config: config, initialHeadID: "v0")
+        let root = try Self.grant("a", on: "v0", depth: 1, in: &state)
+        let child = try Self.grant("b", on: "a", depth: 2, in: &state)
+        let sibling = try Self.grant("s", on: "v0", depth: 1, in: &state)
+        _ = try Self.grant("c", on: "b", depth: 3, in: &state)
+        for score in [Double.nan, 0.5] {
+            var single = state, chain = state
+            let bad = FleetHoldoutVerification(lease: root, candidateHoldoutScore: score, predecessorHoldoutScore: 0.5)
+            let rejection = single.integrateSpeculativePrefix(bad)
+            #expect(rejection == (score.isNaN ? .rejectedInvalidScore : .rejectedHoldoutRegression(margin: 0)))
+            let result = chain.integrateSpeculativeChain([bad])
+            #expect(result.rejectedIDs == ["a"] && result.integratedIDs.isEmpty)
+            #expect(single.activeLeases == [sibling] && chain.activeLeases == [sibling])
+        }
+        let released = state.releaseLease(root)
+        #expect(released && state.activeLeases == [sibling])
+        let replacement = try Self.grant("a", on: "v0", depth: 1, in: &state)
+        #expect(replacement.leaseID != root.leaseID)
+        let staleRelease = state.releaseLease(root)
+        #expect(!staleRelease)
+        let result = state.integrateSpeculativeChain([replacement, child].map(Self.passing))
+        #expect(result.integratedIDs == ["a"] && result.rejectedIDs == ["b"])
+        #expect(result.activeHeadID == "a" && state.activeLeases.isEmpty)
     }
 }
