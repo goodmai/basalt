@@ -325,8 +325,12 @@ private extension ComposeWeightSurgeryCore {
         var output = edited
         for r in 0 ..< original.count {
             let origNorm = l2Norm(original[r])
+            if origNorm <= epsilon {
+                output[r] = Array(repeating: 0.0, count: output[r].count)
+                continue
+            }
             let newNorm = l2Norm(edited[r])
-            guard origNorm > epsilon, newNorm > epsilon else { continue }
+            guard newNorm > epsilon else { continue }
             let scale = origNorm / newNorm
             for c in 0 ..< output[r].count {
                 output[r][c] *= scale

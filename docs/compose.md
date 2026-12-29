@@ -769,6 +769,17 @@ Top-level `pilot_wave:` configures $\mu\text{P}$ scaling, warmup-stable-decay tr
 - **`wsd`:** `warmup_steps`, `stable_steps`, `decay_steps`, `decay_kind` (`cosine`, `linear`, `1-sqrt`), `min_lr_ratio`, `trunk_checkpoint_steps`, `trunk_every`, and `branches` entries (`name`, `from_step`, `decay_steps`, `decay_kind`, `min_lr_ratio`, `seed`, `data_tag`).
 - **`lawa`:** `enabled`, `window_size`, `sample_interval`, `start_step`, `precision` (`float32`, `float64`).
 
+### Cutscene Graph Video Pipeline (`version: "2.3"` / `version: 3`, `#1805`)
+
+Top-level `cutscene_graph:` configures the 5-stage deterministic state-transition video scene pipeline:
+
+- **`cutscene_graph`:** `states`, `chaotic_states`, `stage1_master`, `stage2_overlay_inpaint`, `stage3_keyframes`, `stage4_segments`, `stage5_mastering`.
+- **`stage1_master`:** `model`, `width`, `height`, `steps`, `seed`.
+- **`stage2_overlay_inpaint`:** `inpaint_model`, `blend`, `warp`, `denoise`.
+- **`stage3_keyframes`:** `model`, `reference_mode`, `lock_camera_and_mask`.
+- **`stage4_segments`:** `model`, `lora`, `steps`, `width`, `height`, `frames`, `target_fps`, `modes` (`loop`, `transition`, `chaotic_mode`), `vae`, `interpolate` (`factor`, `ensemble`), `quality_gate` (`metric`, `min_mae`, `max_mae`, `max_retries`, `seed_stride`).
+- **`stage5_mastering`:** `upscaler`, `tile_grid`, `downscale`, `temporal_denoise`, `film_grain`, `codec`, `b_frames`, `gop_size`, `lossless_concat`, `manifest`.
+
 ### Monograph 10 Governance, Steering, Surgery & Agent Quantization (`version: "2.4"` / `version: 3`, `#1829`)
 
 Compose `version: "2.4"` (and `version: 3`) adds seven optional top-level sections implementing all 35 methods of Monograph 10 (`docs/monograph/rsi-steering-abliteration-quant.ru.md`):

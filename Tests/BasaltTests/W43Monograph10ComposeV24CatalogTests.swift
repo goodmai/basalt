@@ -36,7 +36,7 @@ struct W43Monograph10ComposeV24CatalogTests {
             "self_evolution", "operational_guard", "structural_audit",
             "rsi_bench", "latent_steering", "weight_surgery", "agent_quantization",
         ])
-        #expect(report.stages.allSatisfy(\.safetyInvariantPassed))
+        #expect(report.stages.allSatisfy { $0.safetyInvariantPassed })
         #expect(report.stages.allSatisfy { !$0.methodSummary.isEmpty && $0.findings.isEmpty })
         #expect(report.blockingReasons.isEmpty)
         #expect(report.requiresExternalVault)
