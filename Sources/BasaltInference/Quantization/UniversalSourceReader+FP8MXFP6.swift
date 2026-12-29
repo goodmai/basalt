@@ -69,13 +69,10 @@ extension UniversalSourceReader {
             throw BasaltError.modelConfigurationInvalid(path: shard.path, reason: "invalid MXFP6 packed shape \(tensor.shape) for \(key)")
         }
         let leading = Array(tensor.shape.dropLast())
-        let (rows, rowOverflow) = tensor.ndim == 3
-            ? tensor.dim(0).multipliedReportingOverflow(by: tensor.dim(1))
-            : (partialValue: tensor.dim(0), overflow: false)
         let packedCols = tensor.dim(-1)
-        let (cols, colOverflow) = (packedCols / 3).multipliedReportingOverflow(by: 4)
-        guard !rowOverflow, !colOverflow, leading.allSatisfy({ $0 > 0 }) else {
-            throw BasaltError.modelConfigurationInvalid(path: shard.path, reason: "MXFP6 packed shape \(tensor.shape) overflows dimensions for \(key)")
+        let cols = (packedCols / 3) * 4
+        guard let rows = MXFP6Buffers.flattenedRows(for: leading + [cols]) else {
+            throw BasaltError.modelConfigurationInvalid(path: shard.path, reason: "MXFP6 packed shape \(tensor.shape) has invalid decoded dimensions for \(key)")
         }
         let flatPacked = tensor.ndim == 3 ? tensor.reshaped([rows, packedCols]) : tensor
         let flatScales = scales.ndim == 3 ? scales.reshaped([rows, scales.dim(-1)]) : scales

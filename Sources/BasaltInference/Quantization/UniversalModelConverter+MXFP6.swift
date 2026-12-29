@@ -34,7 +34,7 @@ extension UniversalModelConverter {
         for token in excluded where lower.contains(token) {
             return false
         }
-        return shape.allSatisfy { $0 > 0 } && shape[shape.count - 1].isMultiple(of: MXFP6Constants.blockSize)
+        return MXFP6Buffers.flattenedRows(for: shape) != nil
     }
 
     package static func encodeMXFP6Tensor(
@@ -42,7 +42,7 @@ extension UniversalModelConverter {
         weight: MLXArray,
         format: MXFP6Format
     ) throws(MXFP6Error) -> [String: MLXArray] {
-        guard (2 ... 3).contains(weight.ndim) else {
+        guard let flatRows = MXFP6Buffers.flattenedRows(for: weight.shape) else {
             let r = weight.ndim >= 1 ? weight.dim(0) : 0
             let c = weight.ndim >= 2 ? weight.dim(-1) : 0
             throw .invalidDimensions(rows: r, cols: c)
@@ -55,10 +55,6 @@ extension UniversalModelConverter {
             ]
         }
         let (experts, rows, cols) = (weight.dim(0), weight.dim(1), weight.dim(2))
-        let (flatRows, overflow) = experts.multipliedReportingOverflow(by: rows)
-        guard experts > 0, rows > 0, !overflow else {
-            throw .invalidDimensions(rows: rows, cols: cols)
-        }
         let buffers = try MXFP6MetalKernels.quantize(weight.reshaped([flatRows, cols]), format: format)
         return [
             baseKey + ".weight": buffers.packed.reshaped([experts, rows, buffers.packedRowBytes]),

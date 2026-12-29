@@ -334,3 +334,31 @@ extension W48ConverterP2FixesTests {
         await Self.assertFiniteLogits(in: loaded)
     }
 }
+
+extension W48ConverterP2FixesTests {
+    @Test("MXFP6 rejects oversized flattened axes and decoded widths before MLX shape conversion")
+    func mxfp6BoundsDecodedAxes() throws {
+        let key = "model.layers.0.mlp.switch_mlp.gate_proj.weight"
+        let limit = Int(Int32.max)
+        let shape = [65_536, 32_768, 32]
+        for invalid in [shape, [2, limit, 32], [1, limit + 1], [1, 1, limit + 1], [Int.max, Int.max, 64]] {
+            try #require(!UniversalModelConverter.isMXFP6EligibleWeight(key: key, shape: invalid, dtypeString: "F16"))
+        }
+        for valid in [[1, 32], [8, 1024, 64], [limit, 32], [1, limit - 31], [65_535, 32_768, 64]] {
+            #expect(UniversalModelConverter.isMXFP6EligibleWeight(key: key, shape: valid, dtypeString: "BF16"))
+        }
+        Device.withDefaultDevice(.cpu) {
+            let weight = broadcast(MLXArray(Float16(0)), to: shape)
+            #expect(throws: MXFP6Error.self) {
+                try UniversalModelConverter.encodeMXFP6Tensor(baseKey: key, weight: weight, format: .e3m2)
+            }
+            let byte = MLXArray(UInt8(0))
+            let wide = MXFP6Buffers(
+                packed: broadcast(byte, to: [1, 1_610_612_736]),
+                scales: broadcast(byte, to: [1, 67_108_864]), rows: 1, cols: limit + 1, format: .e3m2)
+            #expect(throws: MXFP6Error.invalidDimensions(rows: 1, cols: limit + 1)) {
+                try MXFP6MetalKernels.validateBuffers(wide)
+            }
+        }
+    }
+}

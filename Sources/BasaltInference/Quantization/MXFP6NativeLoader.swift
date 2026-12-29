@@ -108,10 +108,7 @@ enum MXFP6NativeLoader {
             throw .invalidDimensions(rows: shape.first ?? 0, cols: shape.last ?? 0)
         }
         let (experts, rows, cols) = (shape[0], shape[1], shape[2])
-        let (flatRows, rowOverflow) = experts.multipliedReportingOverflow(by: rows)
-        let (_, elemOverflow) = flatRows.multipliedReportingOverflow(by: cols)
-        guard experts > 0, rows > 0, cols > 0, cols.isMultiple(of: MXFP6Constants.blockSize),
-              !rowOverflow, !elemOverflow else {
+        guard let flatRows = MXFP6Buffers.flattenedRows(for: shape) else {
             throw .invalidDimensions(rows: rows, cols: cols)
         }
         let packedCols = (cols / MXFP6Constants.elementsPerPack) * MXFP6Constants.bytesPerPack
