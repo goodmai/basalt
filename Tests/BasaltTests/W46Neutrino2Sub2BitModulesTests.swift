@@ -13,6 +13,36 @@ fileprivate struct MoEVQFixture {
 
 @Suite("W46Neutrino2Sub2BitModulesTests", .serialized)
 struct W46Neutrino2Sub2BitModulesTests {
+    @Test("VQ packing rejects overflowing dimensions before computing counts and preserves row boundaries")
+    func packingGeometry() throws {
+        let limit = Int(Int32.max)
+        for (rows, groups) in [(Int.max, 2), (2, Int.max), (limit + 1, 1)] {
+            #expect(throws: Neutrino2Sub2BitError.self) {
+                _ = try Neutrino2VQBitPacking.packCodeIndices([], rows: rows, groupsPerRow: groups, codeBits: 16)
+            }
+        }
+        let fit = try Neutrino2VQBitPacking.bytesPerRow(inDim: limit - 2, groupVecDim: 1, codeBits: 8)
+        #expect(fit == limit - 2)
+        #expect(throws: Neutrino2Sub2BitError.self) {
+            _ = try Neutrino2VQBitPacking.bytesPerRow(inDim: limit - 1, groupVecDim: 1, codeBits: 8)
+        }
+        let rows = try Neutrino2VQBitPacking.packCodeIndices([7, 0, 4, 1, 2, 3], rows: 2, groupsPerRow: 3, codeBits: 3)
+        #expect(rows == [7, 1, 209, 0])
+    }
+
+    @Test("Four-tier affine weights require per-group biases before MLX dispatch")
+    func missingAffineBias() {
+        let payloads = Neutrino2FourTierPayloads(t0: .affine(
+            weight: .zeros([2, 8], dtype: .uint32), scales: .ones([2, 2]), biases: nil, groupSize: 32, bits: 4))
+        let permutation = MLXArray([Int32(1), 0])
+        #expect(throws: Neutrino2Sub2BitError.invalidConfiguration("t0 affine quantization requires biases")) {
+            _ = try Neutrino2FourTierHead(hiddenDim: 64, tiers: payloads, invPerm: permutation)
+        }
+        #expect(throws: Neutrino2Sub2BitError.invalidConfiguration("hiddenDim outside MLX dimension range")) {
+            _ = try Neutrino2FourTierHead(hiddenDim: Int.max - 63, tiers: payloads, invPerm: permutation)
+        }
+    }
+
     static func maxAbsDiff(_ lhs: MLXArray, _ rhs: MLXArray) -> Float {
         let gap = MLX.max(MLX.abs(lhs.asType(.float32) - rhs.asType(.float32)))
         eval(gap)

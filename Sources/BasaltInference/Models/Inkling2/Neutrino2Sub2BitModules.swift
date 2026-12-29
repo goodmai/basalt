@@ -55,13 +55,16 @@ public enum Neutrino2VQBitPacking {
     public static func bytesPerRow(inDim: Int, groupVecDim: Int, codeBits: Int) throws(Neutrino2Sub2BitError) -> Int {
         guard inDim > 0, inDim <= Int(Int32.max), groupVecDim > 0, inDim.isMultiple(of: groupVecDim) else { throw .invalidShape(name: "vq_pack", shape: [inDim, groupVecDim], expected: "inDim multiple of groupVecDim") }
         guard (1 ... 16).contains(codeBits) else { throw .invalidConfiguration("codeBits \(codeBits) outside 1...16") }
-        return ((inDim / groupVecDim) * codeBits + 7) / 8
+        let bytes = ((inDim / groupVecDim) * codeBits + 7) / 8
+        guard bytes <= Int(Int32.max) - 2 else { throw .invalidConfiguration("padded code row exceeds MLX dimension limit") }
+        return bytes
     }
 
     public static func packCodeIndices(_ indices: [UInt16], rows: Int, groupsPerRow: Int, codeBits: Int) throws(Neutrino2Sub2BitError) -> [UInt8] {
-        guard rows > 0, groupsPerRow > 0, (1 ... 16).contains(codeBits) else { throw .invalidConfiguration("invalid pack geometry") }
+        guard rows > 0, rows <= Int(Int32.max) else { throw .invalidConfiguration("invalid pack row count") }
+        let bpr = try bytesPerRow(inDim: groupsPerRow, groupVecDim: 1, codeBits: codeBits)
         guard indices.count == rows * groupsPerRow else { throw .invalidShape(name: "vq_indices", shape: [indices.count], expected: "[\(rows * groupsPerRow)]") }
-        let (bpr, maxCode) = ((groupsPerRow * codeBits + 7) / 8, UInt16((1 << codeBits) - 1))
+        let maxCode = UInt16((1 << codeBits) - 1)
         var packed = [UInt8](repeating: 0, count: rows * bpr)
         for row in 0 ..< rows {
             for g in 0 ..< groupsPerRow {
@@ -286,6 +289,7 @@ extension Neutrino2VQMoEDecoder {
         guard expertIndices.ndim == x.ndim, Array(expertIndices.shape.dropLast()) == lead, expertIndices.dim(-1) > 0 else {
             throw .invalidShape(name: "expertIndices", shape: expertIndices.shape, expected: "\(lead + [-1])")
         }
+        guard expertIndices.size < Int(Int32.max) else { throw .invalidConfiguration("flattened routing slots exceed MLX dimension limit") }
         let topK = expertIndices.dim(-1)
         guard x.size > 0 else { decodedExpertsBuffer = []; return MLXArray.zeros(lead + [topK, config.hiddenDim], dtype: x.dtype) }
         let tokens = x.size / config.hiddenDim
@@ -489,10 +493,9 @@ extension Neutrino2TierSlot {
         }
         try Neutrino2Checks.requireFiniteFloat(sc, name: "\(spec.label).scales")
         guard sc.shape == [w.dim(0), spec.hidden / spec.gSize] else { throw .invalidShape(name: "\(spec.label).scales", shape: sc.shape, expected: "[\(w.dim(0)), \(spec.hidden / spec.gSize)]") }
-        if let bi {
-            try Neutrino2Checks.requireFiniteFloat(bi, name: "\(spec.label).biases")
-            guard bi.shape == sc.shape else { throw .invalidShape(name: "\(spec.label).biases", shape: bi.shape, expected: "\(sc.shape)") }
-        }
+        guard let bi else { throw .invalidConfiguration("\(spec.label) affine quantization requires biases") }
+        try Neutrino2Checks.requireFiniteFloat(bi, name: "\(spec.label).biases")
+        guard bi.shape == sc.shape else { throw .invalidShape(name: "\(spec.label).biases", shape: bi.shape, expected: "\(sc.shape)") }
     }
     private static func validatePackedRows(packed: MLXArray, sc: MLXArray, bpr: Int, label: String) throws(Neutrino2Sub2BitError) {
         guard packed.dtype == .uint8, packed.ndim == 2, packed.dim(0) > 0, packed.dim(1) == bpr else { throw .invalidShape(name: "\(label).packed", shape: packed.shape, expected: "uint8 [rows, \(bpr)]") }
@@ -513,7 +516,7 @@ public final class Neutrino2FourTierHead: Module {
         hiddenDim: Int, tiers: Neutrino2FourTierPayloads, invPerm: MLXArray,
         bias: MLXArray? = nil, outputDType: DType = .float32
     ) throws(Neutrino2Sub2BitError) {
-        guard hiddenDim > 0 else { throw .invalidConfiguration("hiddenDim must be positive") }
+        guard hiddenDim > 0, hiddenDim <= Int(Int32.max) else { throw .invalidConfiguration("hiddenDim outside MLX dimension range") }
         guard NeutrinoFV51MetalKernels.supportedFloatDTypes.contains(outputDType) else { throw .unsupportedDType(name: "outputDType", dtype: "\(outputDType)") }
         let (slots, counts, starts, total) = try Self.buildSlots(tiers, hiddenDim: hiddenDim)
         let validatedPerm = try Self.validatePermutation(invPerm, vocabSize: total)
@@ -574,7 +577,7 @@ extension Neutrino2FourTierHead {
                 slots.append(slot); starts.append(cursor); counts.append(slot.rowCount); cursor += slot.rowCount
             } else { counts.append(0) }
         }
-        guard cursor > 0 else { throw .invalidConfiguration("Neutrino2FourTierHead requires at least one non-empty tier") }
+        guard cursor > 0, cursor <= Int(Int32.max) else { throw .invalidConfiguration("vocabulary outside MLX dimension range") }
         return (slots, counts, starts, cursor)
     }
     private static func validatePermutation(_ invPerm: MLXArray, vocabSize: Int) throws(Neutrino2Sub2BitError) -> MLXArray {
