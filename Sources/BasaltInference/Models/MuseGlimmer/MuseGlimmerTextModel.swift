@@ -279,6 +279,7 @@ public final class MuseGlimmerTextModel: Module, LLMModel, KVCacheDimensionProvi
 
     package var dflashTargetLayerIds: [Int]?
     package var dflashTapStyle: DFlashTapStyle = .blockInput
+    var defersNativeGGUFPreparation = false
 
     @ModuleInfo(key: "model") public var model: MuseGlimmerTextModelInner
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
@@ -313,6 +314,7 @@ public final class MuseGlimmerTextModel: Module, LLMModel, KVCacheDimensionProvi
     package func invalidateFusedCache() { model.invalidateFusedCache() }
 
     public func prepare() throws {
+        guard !defersNativeGGUFPreparation else { return }
         var changed = false
         if model.cpuEmbedOffloadDecision == nil {
             let snapshot = MuseGlimmerCPUEmbedOffload.liveMemorySnapshot(for: self)

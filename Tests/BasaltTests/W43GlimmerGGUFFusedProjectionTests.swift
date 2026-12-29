@@ -70,11 +70,12 @@ private enum W43GlimmerGGUFFixture {
         #expect(maxAbs <= tolerance, "\(label) maxAbs=\(maxAbs) > \(tolerance)")
     }
 
+    @discardableResult
     static func installGGUFWeights(
         on model: MuseGlimmerTextModel,
         type: GGMLType,
         includeEmbedding: Bool
-    ) throws {
+    ) throws -> [String: GGUFNativeLoader.Entry] {
         var entries: [String: GGUFNativeLoader.Entry] = [:]
         var packed: [(String, MLXArray)] = []
         let blockElems = type.block.elements
@@ -99,6 +100,7 @@ private enum W43GlimmerGGUFFixture {
         try model.update(parameters: ModuleParameters.unflattened(packed), verify: [.noUnusedKeys, .shapeMismatch])
         model.train(false)
         eval(model)
+        return entries
     }
 
     static func disableFusionForReference(_ model: MuseGlimmerTextModel) {
@@ -343,6 +345,52 @@ extension W43GlimmerGGUFFusedProjectionTests {
         #expect(abs(postAttnV - preAttnV).max().item(Float.self) > 1e-3)
         let expectedV = replacementV(x4).reshaped(1, 4, 2, 64).transposed(0, 2, 1, 3)
         W43GlimmerGGUFFixture.assertClose(postAttnV, expectedV, tolerance: 1e-3, label: "replaced v_proj")
+    }
+}
+
+extension W43GlimmerGGUFFusedProjectionTests {
+    @Test("Native GGUF loading defers both projection packs until the factory releases checkpoint arrays (#1790)")
+    func nativeGGUFLoadDefersGlimmerPacks() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let ids: [Int32] = [3, 14, 29, 61]
+        let expected = try Self.writeGlimmerCheckpoint(to: directory, ids: ids)
+        let container = try #require(try await GGUFNativeLoader.loadContainer(from: directory, tokenizerLoader: ByteTokenizerLoader()))
+        try await container.perform { context in
+            let loaded = try #require(context.model as? MuseGlimmerTextModel)
+            #expect(!loaded.defersNativeGGUFPreparation)
+            try #require(loaded.model.layers.count == 4)
+            for layer in loaded.model.layers {
+                let qkv = try #require(layer.selfAttention.fusedTraceState.first as? GGUFLinear)
+                let up = try #require(layer.mlp.fusedTraceState.first as? GGUFLinear)
+                #expect(!layer.prepareFusedPacks(installViews: true))
+                #expect(layer.selfAttention.fusedTraceState.first === qkv)
+                #expect(layer.mlp.fusedTraceState.first === up)
+            }
+            let logits = loaded(MLXArray(ids)[.newAxis], cache: nil).asType(.float32)
+            W43GlimmerGGUFFixture.assertClose(logits, MLXArray(expected, logits.shape), tolerance: 2e-3, label: "reloaded Q4_K")
+        }
+    }
+
+    private static func writeGlimmerCheckpoint(to directory: URL, ids: [Int32]) throws -> [Float] {
+        let family = TinyModel.Family.museGlimmer30BScale
+        let direct = try #require(try TinyModel.make(family) as? MuseGlimmerTextModel)
+        let entries = try W43GlimmerGGUFFixture.installGGUFWeights(on: direct, type: .q4K, includeEmbedding: false)
+        let mapping = String(decoding: try JSONEncoder().encode(entries), as: UTF8.self)
+        let config = "{\"gguf_quantization\":\(mapping)," + family.config.dropFirst()
+        try Data(config.utf8).write(to: directory.appending(component: "config.json"))
+        try Data("{}".utf8).write(to: directory.appending(component: "tokenizer_config.json"))
+        try save(arrays: Dictionary(uniqueKeysWithValues: direct.parameters().flattened()), url: directory.appending(component: "model.safetensors"))
+        direct.defersNativeGGUFPreparation = true
+        try direct.prepare()
+        for layer in direct.model.layers {
+            #expect(layer.selfAttention.fusedTraceState.isEmpty)
+            #expect(layer.mlp.fusedTraceState.isEmpty)
+        }
+        direct.defersNativeGGUFPreparation = false
+        try direct.prepare()
+        return direct(MLXArray(ids)[.newAxis], cache: nil).asType(.float32).asArray(Float.self)
     }
 }
 
