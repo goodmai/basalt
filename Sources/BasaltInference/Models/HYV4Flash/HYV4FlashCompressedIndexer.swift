@@ -129,6 +129,7 @@ package final class HYV4FlashCompressedIndexer: Module {
     @ModuleInfo(key: "key_value_projection") package var keyValueProjection: Linear
     @ModuleInfo(key: "head_weight_projection") package var headWeightProjection: Linear
     @ModuleInfo(key: "token_key_projection") package var tokenKeyProjection: Linear
+    @ModuleInfo(key: "key_norm") package var keyNorm: RMSNorm
     @ModuleInfo(key: "token_key_norm") package var tokenKeyNorm: RMSNorm
     @ParameterInfo(key: "intra_group_ape") package var intraGroupAPE: MLXArray
 
@@ -137,7 +138,8 @@ package final class HYV4FlashCompressedIndexer: Module {
         config: HYV4FlashCompressedIndexerConfig,
         ropeTheta: Float = 10_000_000,
         mropeSection: [Int] = HYV4FlashCompressedIndexer.defaultMRoPESection,
-        rmsNormEps: Float = 1e-5
+        rmsNormEps: Float = 1e-5,
+        querySize: Int? = nil
     ) {
         let heads = max(1, config.numHeads)
         let dim = max(1, config.headDim)
@@ -150,12 +152,13 @@ package final class HYV4FlashCompressedIndexer: Module {
         self.ropeHeadDim = min(max(0, config.ropeHeadDim), dim)
         self.ropeTheta = ropeTheta
         self.mropeSection = mropeSection
-        self.weightScale = 1.0 / Float(dim).squareRoot()
-        self._queryProjection.wrappedValue = Linear(hiddenSize, heads * dim, bias: false)
-        self._keyGateProjection.wrappedValue = Linear(hiddenSize, dim, bias: false)
-        self._keyValueProjection.wrappedValue = Linear(hiddenSize, dim, bias: false)
+        self.weightScale = 1.0 / (Float(dim) * Float(heads)).squareRoot()
+        self._queryProjection.wrappedValue = Linear(querySize ?? hiddenSize, heads * dim, bias: false)
+        self._keyGateProjection.wrappedValue = Linear(dim, dim, bias: false)
+        self._keyValueProjection.wrappedValue = Linear(dim, dim, bias: false)
         self._headWeightProjection.wrappedValue = Linear(hiddenSize, heads, bias: false)
         self._tokenKeyProjection.wrappedValue = Linear(hiddenSize, dim, bias: false)
+        self._keyNorm.wrappedValue = RMSNorm(dimensions: dim, eps: rmsNormEps)
         self._tokenKeyNorm.wrappedValue = RMSNorm(dimensions: dim, eps: rmsNormEps)
         self._intraGroupAPE.wrappedValue = MLXArray.zeros([ratio, dim], dtype: .float32)
         super.init()
@@ -201,24 +204,38 @@ extension HYV4FlashCompressedIndexer {
             tk: tk,
             queryOffset: queryOffset
         )
-        let qRot = projectQueries(queriesHidden, positions: resolvedPositions.q)
-        let headWeights = headWeightProjection(queriesHidden).asType(.float32) * weightScale
-        let groupKeys = compressGroupKeys(keysHidden, positions: resolvedPositions.k)
-        let selectedGroups = selectTopGroups(
-            qRot: qRot,
-            headWeights: headWeights,
-            groupKeys: groupKeys,
-            tk: tk,
-            queryOffset: queryOffset
+        return rank(
+            query: projectQueries(queriesHidden, positions: resolvedPositions.q),
+            hidden: queriesHidden, keys: tokenKeyNorm(tokenKeyProjection(keysHidden)),
+            positions: resolvedPositions.k, offset: queryOffset
         )
-        let tokenKeys = projectTokenKeys(keysHidden, positions: resolvedPositions.k)
-        return selectTopTokens(
-            qRot: qRot,
-            headWeights: headWeights,
-            tokenKeys: tokenKeys,
-            selectedGroups: selectedGroups,
-            queryOffset: queryOffset
+    }
+
+    package func attentionMask(
+        hidden: MLXArray, latent: MLXArray, positions: MLXArray,
+        offset: Int, cache: HYV4FlashDSAKVCache?
+    ) -> MLXArray? {
+        let current = tokenKeyNorm(tokenKeyProjection(hidden))
+        let (keys, ids) = cache?.appendIndex(keys: current, positions: positions) ?? (current, positions)
+        guard config.candidateTopK > 0, keys.dim(1) > config.candidateTopK,
+              keys.dim(1) == offset + hidden.dim(1) else { return nil }
+        return rank(
+            query: projectQueries(latent, positions: positions),
+            hidden: hidden, keys: keys, positions: ids, offset: offset
+        ).candidateMask
+    }
+
+    private func rank(
+        query: MLXArray, hidden: MLXArray, keys: MLXArray, positions: MLXArray, offset: Int
+    ) -> HYV4FlashIndexerOutput {
+        let groups = selectTopGroups(
+            qRot: query,
+            headWeights: headWeightProjection(hidden).asType(.float32) * weightScale,
+            groupKeys: compressGroupKeys(keys, positions: positions),
+            tk: keys.dim(1),
+            queryOffset: offset
         )
+        return selectTopTokens(selectedGroups: groups, tk: keys.dim(1), queryOffset: offset)
     }
 
     private func resolvePositions(
@@ -258,16 +275,16 @@ extension HYV4FlashCompressedIndexer {
     private func applyPartialMRoPE(_ x: MLXArray, positions: MLXArray) -> MLXArray {
         let ropeDim = (min(ropeHeadDim, x.dim(-1)) / 2) * 2
         guard ropeDim >= 2 else { return x }
-        if ropeDim >= x.dim(-1) {
-            return HYV4FlashMRoPE.apply(x, positions: positions, mropeSection: mropeSection, theta: ropeTheta)
-        }
+        let start = x.dim(-1) - ropeDim
+        let pairs = x[.ellipsis, start...]
+            .reshaped(x.dim(0), x.dim(1), x.dim(2), ropeDim / 2, 2)
+            .swappedAxes(-1, -2)
+            .reshaped(x.dim(0), x.dim(1), x.dim(2), ropeDim)
         let rotated = HYV4FlashMRoPE.apply(
-            x[.ellipsis, ..<ropeDim],
-            positions: positions,
-            mropeSection: mropeSection,
-            theta: ropeTheta
+            pairs, positions: positions, mropeSection: mropeSection, theta: ropeTheta
         )
-        return concatenated([rotated, x[.ellipsis, ropeDim...]], axis: -1)
+        if start == 0 { return rotated }
+        return concatenated([x[.ellipsis, ..<start], rotated], axis: -1)
     }
 }
 
@@ -288,38 +305,32 @@ extension HYV4FlashCompressedIndexer {
         let tk = keysHidden.dim(1)
         let numGroups = (tk + compressRatio - 1) / compressRatio
         let padCount = numGroups * compressRatio - tk
-        var values = keyValueProjection(keysHidden).asType(.float32)
+        let fpKeys = keysHidden.asType(.float32)
+        var values = matmul(fpKeys, keyValueProjection.weight.asType(.float32).swappedAxes(0, 1))
         var gates = config.keyPooling.lowercased() == "mean"
-            ? MLXArray.ones([batch, tk, headDim], dtype: .float32)
-            : sigmoid(keyGateProjection(keysHidden).asType(.float32))
+            ? MLXArray.zeros([batch, tk, headDim], dtype: .float32)
+            : matmul(fpKeys, keyGateProjection.weight.asType(.float32).swappedAxes(0, 1))
         if padCount > 0 {
             let valuePad = MLXArray.zeros([batch, padCount, headDim], dtype: .float32)
-            let gatePad = MLXArray.zeros([batch, padCount, headDim], dtype: .float32)
+            let gatePad = valuePad - Float.infinity
             values = concatenated([values, valuePad], axis: 1)
             gates = concatenated([gates, gatePad], axis: 1)
         }
         let groupedValues = values.reshaped(batch, numGroups, compressRatio, headDim)
         let groupedGates = gates.reshaped(batch, numGroups, compressRatio, headDim)
-        let enriched = config.intraGroupAPE
-            ? (groupedValues + intraGroupAPE.asType(.float32).reshaped(1, 1, compressRatio, headDim))
-            : groupedValues
-        let numerator = (groupedGates * enriched).sum(axis: 2)
-        let denominator = maximum(groupedGates.sum(axis: 2), MLXArray(Float(1e-6)))
-        let pooled = numerator / denominator
+        let biased = config.intraGroupAPE
+            ? groupedGates + intraGroupAPE.asType(.float32).reshaped(1, 1, compressRatio, headDim)
+            : groupedGates
+        let pooled = keyNorm((groupedValues * softmax(biased, axis: 2, precise: true)).sum(axis: 2))
         let groupStarts = MLXArray((0 ..< numGroups).map { Int32($0 * compressRatio) })
         let groupPositions = take(positions, groupStarts, axis: -1)
         return applyPartialMRoPE(pooled.expandedDimensions(axis: 1), positions: groupPositions)
             .squeezed(axis: 1)
             .asType(.float32)
     }
+}
 
-    private func projectTokenKeys(_ keysHidden: MLXArray, positions: MLXArray) -> MLXArray {
-        let normed = tokenKeyNorm(tokenKeyProjection(keysHidden))
-        return applyPartialMRoPE(normed.expandedDimensions(axis: 1), positions: positions)
-            .squeezed(axis: 1)
-            .asType(.float32)
-    }
-
+extension HYV4FlashCompressedIndexer {
     private func selectTopGroups(
         qRot: MLXArray,
         headWeights: MLXArray,
@@ -333,27 +344,25 @@ extension HYV4FlashCompressedIndexer {
         let qFlat = qRot.reshaped(batch, tq * numHeads, headDim)
         let dots = matmul(qFlat, groupKeys.swappedAxes(-1, -2))
             .reshaped(batch, tq, numHeads, numGroups)
-        let rawScores = (dots * headWeights.expandedDimensions(axis: -1)).sum(axis: 2)
+        let nonnegative = maximum(dots, MLXArray(Float(0)))
+        let rawScores = (nonnegative * headWeights.expandedDimensions(axis: -1)).sum(axis: 2)
         let finiteScores = MLX.where(MLX.isFinite(rawScores), rawScores, MLXArray(Float(0)))
         let qPos = MLXArray(Int32(queryOffset) ..< Int32(queryOffset + tq)).reshaped(1, tq, 1)
         let groupStarts = MLXArray(Int32(0) ..< Int32(numGroups)).reshaped(1, 1, numGroups) * Int32(compressRatio)
-        let reachable = broadcast(groupStarts .<= qPos, to: [batch, tq, numGroups])
-        let maskedScores = MLX.where(reachable, finiteScores, MLXArray(-Float.infinity))
-        let requiredGroups = config.candidateTopK >= tk ? numGroups : max(1, config.groupTopK)
-        let kGroups = min(requiredGroups, numGroups)
+        let prior = groupStarts .<= (qPos - Int32(compressRatio))
+        let own = (groupStarts .<= qPos) .&& (groupStarts .> qPos - Int32(compressRatio))
+        let history = MLX.where(prior, finiteScores, MLXArray(-Float.infinity))
+        let maskedScores = MLX.where(own, MLXArray(Float.infinity), history)
+        let budget = min(tk, config.candidateTopK)
+        let kGroups = min(numGroups, (budget + compressRatio - 1) / compressRatio)
         return BlockSparseRoutingMetal.deterministicTopIndices(maskedScores, k: kGroups)
     }
 
     private func selectTopTokens(
-        qRot: MLXArray,
-        headWeights: MLXArray,
-        tokenKeys: MLXArray,
-        selectedGroups: MLXArray,
-        queryOffset: Int
+        selectedGroups: MLXArray, tk: Int, queryOffset: Int
     ) -> HYV4FlashIndexerOutput {
-        let batch = qRot.dim(0)
-        let tq = qRot.dim(1)
-        let tk = tokenKeys.dim(1)
+        let batch = selectedGroups.dim(0)
+        let tq = selectedGroups.dim(1)
         let kGroups = selectedGroups.dim(2)
         let expandedCount = kGroups * compressRatio
         let intraOffsets = MLXArray(Int32(0) ..< Int32(compressRatio)).reshaped(1, 1, 1, compressRatio)
@@ -361,18 +370,19 @@ extension HYV4FlashCompressedIndexer {
             .reshaped(batch, tq, expandedCount)
         let qPos = MLXArray(Int32(queryOffset) ..< Int32(queryOffset + tq)).reshaped(1, tq, 1)
         let candValid = (candTokIdx .>= Int32(0)) .&& (candTokIdx .< Int32(tk)) .&& (candTokIdx .<= qPos)
-        let safeCandIdx = MLX.where(candValid, candTokIdx, MLXArray(Int32(0)))
-        let gatherIdx = stopGradient(safeCandIdx.reshaped(batch, tq * expandedCount, 1))
-        let gatheredK = takeAlong(tokenKeys, gatherIdx, axis: 1)
-            .reshaped(batch, tq, expandedCount, headDim)
-        let tokenDots = matmul(qRot, gatheredK.swappedAxes(-1, -2))
-        let rawScores = (tokenDots * headWeights.expandedDimensions(axis: -1)).sum(axis: 2)
-        let finiteScores = MLX.where(MLX.isFinite(rawScores), rawScores, MLXArray(Float(0)))
-        let maskedScores = MLX.where(candValid, finiteScores, MLXArray(-Float.infinity))
-        let kFinal = min(max(0, config.candidateTopK), min(tk, expandedCount))
-        let topLocal = BlockSparseRoutingMetal.deterministicTopIndices(maskedScores, k: kFinal)
-        let chosenTokIdx = takeAlong(candTokIdx, topLocal, axis: -1)
-        let chosenValid = takeAlong(candValid, topLocal, axis: -1)
+        let kFinal = min(config.candidateTopK, min(tk, expandedCount))
+        let chosenTokIdx: MLXArray
+        let chosenValid: MLXArray
+        if kFinal < expandedCount {
+            let order = MLXArray(Int32(0) ..< Int32(expandedCount)).reshaped(1, 1, expandedCount)
+            let rank = MLX.where(candValid, -order.asType(.float32), MLXArray(-Float.infinity))
+            let indices = BlockSparseRoutingMetal.deterministicTopIndices(rank, k: kFinal)
+            chosenTokIdx = takeAlong(candTokIdx, indices, axis: -1)
+            chosenValid = takeAlong(candValid, indices, axis: -1)
+        } else {
+            chosenTokIdx = candTokIdx
+            chosenValid = candValid
+        }
         let candidateIndices = MLX.where(chosenValid, chosenTokIdx, MLXArray(Int32(-1)))
         let candidateMask = buildAdditiveMask(
             chosenTokIdx: chosenTokIdx,

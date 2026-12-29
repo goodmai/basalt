@@ -347,3 +347,39 @@ extension W45HYV4FlashAttentionTests {
         }
     }
 }
+
+extension W45HYV4FlashAttentionTests {
+    @Test("Compressed DSA keeps the same causal groups across prefill, decode, copies and trimmed prefixes")
+    func compressedPrefixParity() throws {
+        try withRandomState(MLXRandom.RandomState(seed: 45219)) {
+            var cfg = HYV4FlashAttentionTestHelpers.makeTinyConfig()
+            cfg.compressedIndexer = HYV4FlashCompressedIndexerConfig {
+                $0.numHeads = 4
+                $0.headDim = 16
+                $0.compressRatio = 2
+                $0.groupTopK = 4
+                $0.candidateTopK = 8
+                $0.ropeHeadDim = 8
+            }
+            let attn = HYV4FlashAttention(config: cfg, layerIndex: 0)
+            let indexer = try #require(attn.compressedIndexer)
+            #expect(indexer.queryProjection.weight.shape == [64, cfg.qLoraRank])
+            #expect(indexer.keyNorm.weight.shape == [16])
+            let x = MLXRandom.normal([1, 17, 32], dtype: .float32)
+            let full = attn(x, mask: .causal, cache: nil)
+            let cache = try #require(attn.makeCache() as? HYV4FlashDSAKVCache)
+            let steps = HYV4FlashAttentionTestHelpers.decodeStepByStep(attn, x: x, cache: cache)
+            #expect(HYV4FlashAttentionTestHelpers.maxAbsDiff(full, steps) < 1e-4)
+            let copy = try #require(cache.copy() as? HYV4FlashDSAKVCache)
+            try #require(copy.trim(8) == 8)
+            #expect(cache.offset == 17)
+            let restored = HYV4FlashDSAKVCache()
+            restored.state = copy.state
+            try #require(restored.offset == 9)
+            #expect(restored.isTrimmable)
+            let tail = attn(x[0..., 9..., 0...], mask: .causal, cache: restored)
+            #expect(HYV4FlashAttentionTestHelpers.maxAbsDiff(full[0..., 9..., 0...], tail) < 1e-4)
+            #expect(copy.offset == 9)
+        }
+    }
+}

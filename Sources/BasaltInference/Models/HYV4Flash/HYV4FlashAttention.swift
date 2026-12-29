@@ -18,7 +18,6 @@ package final class HYV4FlashAttention: Module {
     package let slidingWindow: Int?
     package let mropeSection: [Int]
     package let scale: Float
-    package let candidateTopK: Int?
 
     @ModuleInfo(key: "q_a_proj") package var qAProj: Linear
     @ModuleInfo(key: "q_a_layernorm") package var qALayerNorm: RMSNorm
@@ -53,7 +52,6 @@ package final class HYV4FlashAttention: Module {
         self.slidingWindow = resolvedWindow
         self.mropeSection = config.mropeSection
         self.scale = 1.0 / Float(max(1, headDim)).squareRoot()
-        self.candidateTopK = resolvedTier == .deepseekSparseAttention ? config.compressedIndexer?.candidateTopK : nil
 
         self._qAProj.wrappedValue = Linear(config.hiddenSize, config.qLoraRank, bias: false)
         self._qALayerNorm.wrappedValue = RMSNorm(dimensions: config.qLoraRank, eps: config.rmsNormEps)
@@ -84,6 +82,7 @@ extension HYV4FlashAttention {
         if let slidingWindow {
             return RotatingKVCache(maxSize: slidingWindow, keep: 0)
         }
+        if compressedIndexer != nil { return HYV4FlashDSAKVCache() }
         return KVCacheSimple()
     }
 
@@ -105,18 +104,22 @@ extension HYV4FlashAttention {
             offset: prevOffset
         )
         let rotatingSingleMask = preUpdateRotatingMask(length: length, cache: cache)
-        let queries = projectQueries(x, batch: batch, length: length, positions: resolvedPositions)
+        let compressed = qALayerNorm(qAProj(x))
+        let base = (cache as? HYV4FlashEngramKVCache)?.base ?? cache
+        let candidateMask = compressedIndexer?.attentionMask(
+            hidden: x, latent: compressed, positions: resolvedPositions,
+            offset: prevOffset, cache: base as? HYV4FlashDSAKVCache
+        )
+        let queries = projectQueries(compressed, batch: batch, length: length, positions: resolvedPositions)
         let (keys, values) = projectKV(x, batch: batch, length: length, positions: resolvedPositions)
         let (cachedKeys, cachedValues) = cache?.update(keys: keys, values: values) ?? (keys, values)
         let context = AttendContext(
-            x: x,
+            candidateMask: candidateMask,
             queries: queries,
             keys: cachedKeys,
             values: cachedValues,
             mask: mask,
-            rotatingSingleMask: rotatingSingleMask,
-            prevOffset: prevOffset,
-            positions: resolvedPositions
+            rotatingSingleMask: rotatingSingleMask
         )
         let attended = attend(context)
         return finalizeOutput(attended, input: x, batch: batch, length: length)
@@ -135,31 +138,29 @@ extension HYV4FlashAttention {
             config: indexerConfig,
             ropeTheta: ropeTheta,
             mropeSection: config.mropeSection,
-            rmsNormEps: config.rmsNormEps
+            rmsNormEps: config.rmsNormEps,
+            querySize: config.qLoraRank
         )
     }
 
     private struct AttendContext {
-        let x: MLXArray
+        let candidateMask: MLXArray?
         let queries: MLXArray
         let keys: MLXArray
         let values: MLXArray
         let mask: MLXFast.ScaledDotProductAttentionMaskMode
         let rotatingSingleMask: MLXFast.ScaledDotProductAttentionMaskMode?
-        let prevOffset: Int
-        let positions: MLXArray
     }
 }
 
 extension HYV4FlashAttention {
 
     private func projectQueries(
-        _ x: MLXArray,
+        _ compressed: MLXArray,
         batch: Int,
         length: Int,
         positions: MLXArray
     ) -> MLXArray {
-        let compressed = qALayerNorm(qAProj(x))
         let raw = qBProj(compressed)
             .reshaped(batch, length, numHeads, qkHeadDim)
             .transposed(0, 2, 1, 3)
@@ -318,18 +319,7 @@ extension HYV4FlashAttention {
             let inWindow = (kPos .<= qPos) .&& (kPos .>= (qPos - Int32(window - 1)))
             return MLX.where(inWindow, scores, MLXArray(-Float.infinity))
         }
-        if let compressedIndexer,
-           let candidateTopK,
-           totalK > candidateTopK,
-           length == totalK {
-            let indexerOut = compressedIndexer.selectCandidates(
-                queriesHidden: context.x,
-                keysHidden: context.x,
-                queryOffset: context.prevOffset,
-                positions: context.positions
-            )
-            return scores + indexerOut.candidateMask.asType(.float32)
-        }
+        if let candidates = context.candidateMask { return scores + candidates }
         return scores
     }
 

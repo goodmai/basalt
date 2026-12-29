@@ -93,8 +93,9 @@ struct W45HYV4FlashCompressedIndexerTests {
         let params = Dictionary(uniqueKeysWithValues: indexer.parameters().flattened())
         let expectedShapes: [String: [Int]] = [
             "query_projection.weight": [64, 32],
-            "key_gate_projection.weight": [16, 32],
-            "key_value_projection.weight": [16, 32],
+            "key_norm.weight": [16],
+            "key_gate_projection.weight": [16, 16],
+            "key_value_projection.weight": [16, 16],
             "head_weight_projection.weight": [4, 32],
             "token_key_projection.weight": [16, 32],
             "token_key_norm.weight": [16],

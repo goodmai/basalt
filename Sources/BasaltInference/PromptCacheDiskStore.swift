@@ -282,6 +282,7 @@ extension PromptCacheDiskStore {
             || layer is Qwen4QSACache
             || layer is MirageKVCache
             || layer is MirageEngramCache
+            || layer.isHYV4FlashCache
             || layer is PHOTONLevelCache
     }
 

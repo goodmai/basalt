@@ -124,7 +124,7 @@ enum HybridTailCheckpointAdapter {
             || layer is NemotronMambaCache
             || layer is GigaChat4LinearCache
             || layer is AliceAIKDACache
-            || layer is DSALatentKVCache
+            || layer.isIndexedSnapshotLayer
             || type(of: layer) == RotatingKVCache.self
             || layer.holdsWholeContext
     }
@@ -132,6 +132,7 @@ enum HybridTailCheckpointAdapter {
     private static func admitsSWALayer(_ layer: any KVCache) -> Bool {
         type(of: layer) == RotatingKVCache.self
             || layer is MuseGlimmerSWACache
+            || layer.isHYV4FlashCache
             || layer.holdsWholeContext
     }
 
