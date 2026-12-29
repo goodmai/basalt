@@ -249,7 +249,7 @@ struct W40GlimmerQ4KFastKernelsTests {
         }
     }
 
-    @Test("Large-N NR=4 register path, HALF_MMA matrix path, unaligned byte slices, and tiny odd N=1/3/7/17 stay exact across f32/f16/bf16 (#228)",
+    @Test("Q4_K register and FP32 matrix paths match dense reference on unaligned slices and odd widths through 259 (#228)",
           arguments: [DType.float32, .float16, .bfloat16])
     func q4KLargeNUnalignedAndTinyOddOutputs(dtype: DType) throws {
         guard Device.defaultDevice() == .gpu, GGUFGlimmerFastKernels.isApple9OrNewer() else { return }

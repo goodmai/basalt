@@ -40,7 +40,6 @@ private enum W43Q4KFixture {
         actual: MLXArray,
         reference: MLXArray,
         dtype: DType,
-        prefill: Bool,
         label: String
     ) {
         let act = actual.asType(.float32)
@@ -49,8 +48,8 @@ private enum W43Q4KFixture {
         #expect(isFinite(act).all().item(Bool.self), "\(label) produced non-finite output")
         let tolerance: Float = switch dtype {
         case .float32: 5e-5
-        case .float16: prefill ? 2e-2 : 8e-4
-        default: prefill ? 2e-2 : 5e-3
+        case .float16: 8e-4
+        default: 5e-3
         }
         let err = (abs(act - ref) / (1 + abs(ref))).max().item(Float.self)
         #expect(err <= tolerance, "\(label) err=\(err) > \(tolerance)")
@@ -143,7 +142,6 @@ struct W43GlimmerQ4KFastKernelTests {
                         actual: actual,
                         reference: refFull[0 ..< m, 0...],
                         dtype: dtype,
-                        prefill: m > 16,
                         label: "q4K \(dtype) M=\(m) N=\(n) K=\(k)"
                     )
                     try W43Q4KFixture.expectQ4KTelemetry(telemetry, registry: registry, rows: m, outputs: n)
@@ -176,14 +174,12 @@ struct W43GlimmerQ4KFastKernelTests {
                     actual: actual,
                     reference: refCPU,
                     dtype: .bfloat16,
-                    prefill: false,
                     label: "extreme bf16 mag=\(magnitude) M=\(m)"
                 )
                 W43Q4KFixture.checkParity(
                     actual: actual,
                     reference: refStock,
                     dtype: .bfloat16,
-                    prefill: false,
                     label: "extreme bf16 vs stock mag=\(magnitude) M=\(m)"
                 )
                 if Device.defaultDevice() == .gpu, GGUFGlimmerFastKernels.isApple9OrNewer(), m >= 5 {
@@ -219,7 +215,6 @@ struct W43GlimmerQ4KFastKernelTests {
                 actual: actual,
                 reference: refCPU,
                 dtype: .bfloat16,
-                prefill: false,
                 label: "mixed cancellation M=\(m)"
             )
         }
@@ -292,12 +287,17 @@ struct W43GlimmerQ4KFastKernelTests {
         let bytes = GGUFKernelTests.blocks(.q4K, count: outputs * 2, seed: 431790, scale: 0.004)
         let unaligned = MLXArray([UInt8(0)] + bytes)[1...].reshaped(outputs, -1)
         let dense = GGUFKernelTests.dense(bytes, .q4K, rows: outputs, columns: columns)
-        let xT = W43Q4KFixture.makeInput(rows: columns, columns: 16, dtype: .bfloat16, seed: 43).transposed(1, 0)
-        for m in [1, 2, 4, 8, 16] {
+        let xT = W43Q4KFixture.makeInput(rows: columns, columns: 65, dtype: .bfloat16, seed: 43).transposed(1, 0)
+        for m in [1, 2, 4, 8, 16, 17, 33, 65] {
             let x = xT[0 ..< m, 0...]
             let ref = MLX.matmul(x.asType(.float32), dense.T)
-            let actual = GGUFGlimmerFastKernels.linear(x, packed: unaligned, type: .q4K)
-            W43Q4KFixture.checkParity(actual: actual, reference: ref, dtype: .bfloat16, prefill: false, label: "unaligned M=\(m)")
+            let registry = NativeKernelStatusRegistry()
+            let (actual, telemetry) = GGUFGlimmerFastKernels.withTelemetryScope(registry: registry) {
+                GGUFGlimmerFastKernels.linear(x, packed: unaligned, type: .q4K)
+            }
+            try #require(actual.shape == [m, outputs] && actual.dtype == .bfloat16)
+            W43Q4KFixture.checkParity(actual: actual, reference: ref, dtype: .bfloat16, label: "unaligned M=\(m)")
+            try W43Q4KFixture.expectQ4KTelemetry(telemetry, registry: registry, rows: m, outputs: outputs)
         }
         let x8 = xT[0 ..< 8, 0...]
         let ref8 = MLX.matmul(x8.asType(.float32), dense.T)
@@ -307,7 +307,7 @@ struct W43GlimmerQ4KFastKernelTests {
             }
         }
         #expect(cpuTel.fallbackHits >= 1 && cpuTel.q4KMatrixHits == 0)
-        W43Q4KFixture.checkParity(actual: cpuOut, reference: ref8, dtype: .bfloat16, prefill: false, label: "cpu fallback M=8")
+        W43Q4KFixture.checkParity(actual: cpuOut, reference: ref8, dtype: .bfloat16, label: "cpu fallback M=8")
     }
 }
 
