@@ -9,7 +9,7 @@ public enum ModelFamilyAliases {
         LastKVModel.modelType,
         NeutrinoModelDetectionCore.modelType,
         "lfm3", "lfm-3", "lfm3_moe", "lfm-3-moe",
-        "deepseek", "deepseek_v2", "deepseek-v2", "deepseek_v3", "deepseek-v3", "deepseek_v32", "deepseek-v3.2", "deepseek_v4", "deepseek_v41", "hy_v3",
+        "deepseek", "deepseek_v2", "deepseek-v2", "deepseek_v3", "deepseek-v3", "deepseek_v32", "deepseek-v3.2", "deepseek_v4", "deepseek_v41", "hy_v3", "hy_v4_flash", "hy-v4-flash", "hunyuan_v4_flash",
         "kimi_k2", "kimi-k2", "kimi_k3", "kimi-k3", "glm5", "glm_5", "glm-5", "hy4", "tencent_hy4", "tencent-hy4",
         "llama4", "llama4_text", "llama-4",
         "gigachat4", "gigachat-4", "gigachat_4",
@@ -23,7 +23,7 @@ public enum ModelFamilyAliases {
     public static let vlmModelTypes: [String] = [
         "lfm2_vl", "lfm2-vl", "lfm3_vl", "lfm3-vl", "lfm3_audio", "lfm3-audio", "lfm3_omni", "lfm3-omni", "gigachat3_5_omni", "gigachat3_5",
         "granite_docling", "granite-docling", "granite_docling_v2",
-        "deepseek_vl_v2", "deepseek-vl-v2", "unlimited_svg", "unlimited-svg", "llama4", "llama-4", "deepseek_v41", "deepseek-v4.1",
+        "deepseek_vl_v2", "deepseek-vl-v2", "unlimited_svg", "unlimited-svg", "llama4", "llama-4", "deepseek_v41", "deepseek-v4.1", "hy_v4_flash", "hy-v4-flash", "hunyuan_v4_flash",
     ]
 
     public static func registerAll() async {
@@ -270,7 +270,7 @@ struct ModelCapabilities: Equatable, Sendable {
             (GigaChat4Model.supportedModelTypes, ModelCapabilities(verified: [.mtp, .batchedDecode, .promptCacheReuse, .grammarJumpForward])),
             (FrontierSparseMoEConfiguration.supportedModelTypes, ModelCapabilities(verified: [.batchedDecode, .promptCacheReuse, .grammarJumpForward])),
             (["gigachat3_5_omni", "gigachat3_5", "gigachat-3.5-omni"], mamba3),
-            (["deepseek_v4", "deepseek_v41", "deepseek-v4", "deepseek-v4.1"], ModelCapabilities(verified: [.mtp, .promptCacheReuse, .grammarJumpForward])),
+            (["deepseek_v4", "deepseek_v41", "deepseek-v4", "deepseek-v4.1", "hy_v4_flash", "hy-v4-flash", "hunyuan_v4_flash"], ModelCapabilities(verified: [.mtp, .promptCacheReuse, .grammarJumpForward])),
             (Qwen4Model.supportedModelTypes, ModelCapabilities(verified: [.mtp, .promptCacheReuse, .kvQuantization, .grammarJumpForward])),
             (Qwen4ExpModel.supportedModelTypes, ModelCapabilities(verified: [.mtp, .promptCacheReuse, .kvQuantization, .grammarJumpForward])),
             (AliceAIModel.supportedModelTypes, ModelCapabilities(verified: [.mtp, .promptCacheReuse, .grammarJumpForward])),
@@ -314,7 +314,7 @@ extension ModelCapabilities {
                 path: path,
                 reason: "model_type '\(modelType)' caches the MLA latent (kv_lora_rank + qk_rope_head_dim per token, #924), and a quantized cache would mix it with per-head keys mid-sequence, so --kv-bits cannot apply; serve it without --kv-bits or with --kv-bits auto")
         }
-        if let modelType, ["deepseek_v4", "deepseek_v41", "deepseek-v4", "deepseek-v4.1"].contains(modelType.lowercased()) {
+        if let modelType, ["deepseek_v4", "deepseek_v41", "deepseek-v4", "deepseek-v4.1", "hy_v4_flash", "hy-v4-flash", "hunyuan_v4_flash"].contains(modelType.lowercased()) {
             throw .modelConfigurationInvalid(
                 path: path,
                 reason: "model_type '\(modelType.lowercased())' stores an absorbed MQA-512 / DSA latent KV cache (kv_lora_rank + qk_rope_head_dim), so --kv-bits cannot apply; serve it without --kv-bits or with --kv-bits auto")

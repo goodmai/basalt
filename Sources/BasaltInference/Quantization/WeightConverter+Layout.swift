@@ -38,7 +38,10 @@ struct SourceLayout {
         self.shardOf = shardOf
         let modelType = (config["model_type"] as? String)
             ?? ((config["text_config"] as? [String: Any])?["model_type"] as? String)
-        let bareExpertModelTypes = Set(AliceAIModel.supportedModelTypes + Qwen4ExpModel.supportedModelTypes)
+        let bareExpertModelTypes = Set(
+            AliceAIModel.supportedModelTypes + Qwen4ExpModel.supportedModelTypes
+                + ["hy_v4_flash", "hy-v4-flash", "hunyuan_v4_flash"]
+        )
         allowsBareStackedExperts = modelType.map { bareExpertModelTypes.contains($0.lowercased()) } ?? false
         globalScaledLinears = Self.directGlobalScaledLayers(in: config)
         quantization = (config["quantization"] == nil && config["quantization_config"] == nil)

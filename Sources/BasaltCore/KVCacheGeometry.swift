@@ -288,6 +288,7 @@ public struct KVCacheGeometry: Sendable, Equatable {
                 "bailing_hybrid", "deepseek_v3", "deepseek-v3",
                 "gigachat4", "gigachat-4", "gigachat_4",
                 "gigachat3_5", "gigachat3_5_omni", "gigachat-3.5-omni",
+                "hy_v4_flash", "hy-v4-flash", "hunyuan_v4_flash",
             ]
             if mlaTypes.contains(modelType) || modelType.hasPrefix("raon1") || c["layer_group_size"] is Int {
                 let dsaDim = (c["index_topk"] as? Int).map { _ in c["index_head_dim"] as? Int ?? 128 } ?? 0

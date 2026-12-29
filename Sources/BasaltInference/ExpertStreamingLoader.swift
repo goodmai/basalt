@@ -257,14 +257,13 @@ public enum ExpertStreamingLoader {
         let store = try ExpertStore(files: shards.map(\.url), layouts: plan.layouts, capacity: .zero)
         _ = store.attachExpertPack(in: directory)
         try install(store, in: model, macaqShared: plan.macaqShared)
-        let pleSetup = (model is any Qwen4PLEHost && ssdResident > .zero)
-            ? try NGramRowStore.prepareDiskPLE(
-                for: model,
-                shards: shards,
-                maxCacheBytes: budget.streaming.ngramRowCacheBytes ?? ModelFitAnalyzer.defaultNGramRowCacheBytes,
-                bypassOSPageCache: true
-            )
-            : nil
+        let pleSetup = try NGramRowStore.prepareDiskPLE(
+            for: model, shards: shards, allowedKeysByShard: manifest.allowedKeysByShard,
+            maxCacheBytes: budget.streaming.ngramRowCacheBytes ?? ModelFitAnalyzer.defaultNGramRowCacheBytes,
+            bypassOSPageCache: true
+        )
+        var installed = false
+        defer { if !installed { pleSetup?.closeAll() } }
         let view = try residentView(
             of: directory,
             shards: shards,
@@ -272,6 +271,7 @@ public enum ExpertStreamingLoader {
             extraPlaceholders: pleSetup?.placeholders ?? [:]
         )
         defer { try? FileManager.default.removeItem(at: view) }
+        pleSetup?.attachEngramTables(to: model)
         let request = ModelContainerLoadRequest(
             weightDirectory: view,
             configDirectory: directory,
@@ -279,13 +279,8 @@ public enum ExpertStreamingLoader {
             modelType: base.modelType,
             headerSummary: headerSummary,
             quantizationForSanitized: nil)
-        let container: ModelContainer
-        do {
-            container = try await request.finalize(model: model, family: family, tokenizerLoader: tokenizerLoader)
-        } catch {
-            pleSetup?.closeAll()
-            throw error
-        }
+        let container = try await request.finalize(model: model, family: family, tokenizerLoader: tokenizerLoader)
+        installed = true
         Memory.clearCache()
         try await configurePostLoad(
             container: container,
@@ -406,6 +401,9 @@ extension ExpertStreamingLoader {
                 dropping: plan.dropped[index] ?? [])
             if !retained { droppedShards.insert(shard.url.lastPathComponent) }
         }
+        let droppedTables = Set(plan.dropped.values.joined().filter {
+            ModelFitAnalyzer.hyV4FlashEngramLayer(for: $0) != nil
+        })
         if !extraPlaceholders.isEmpty {
             eval(Array(extraPlaceholders.values))
             try MLX.save(arrays: extraPlaceholders, url: view.appending(component: NGramRowStore.plePlaceholderFilename))
@@ -413,12 +411,13 @@ extension ExpertStreamingLoader {
         for item in try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
             let name = item.lastPathComponent
             let target = view.appending(component: name)
-            if name == "model.safetensors.index.json", (!droppedShards.isEmpty || !extraPlaceholders.isEmpty) {
-                if extraPlaceholders.isEmpty {
+            if name == "model.safetensors.index.json", !droppedShards.isEmpty || !extraPlaceholders.isEmpty || !droppedTables.isEmpty {
+                if extraPlaceholders.isEmpty && droppedTables.isEmpty {
                     try writeFilteredIndex(from: item, to: target, droppedShards: droppedShards)
                 } else {
                     try writeFilteredIndexWithPlaceholders(
-                        from: item, to: target, droppedShards: droppedShards, extraKeys: Array(extraPlaceholders.keys)
+                        from: item, to: target, droppedShards: droppedShards,
+                        extraKeys: Array(extraPlaceholders.keys), droppedTables: droppedTables
                     )
                 }
                 continue
@@ -442,7 +441,8 @@ extension ExpertStreamingLoader {
         from source: URL,
         to target: URL,
         droppedShards: Set<String>,
-        extraKeys: [String]
+        extraKeys: [String],
+        droppedTables: Set<String>
     ) throws {
         guard let data = try? Data(contentsOf: source),
               var json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -450,7 +450,7 @@ extension ExpertStreamingLoader {
             try FileManager.default.createSymbolicLink(at: target, withDestinationURL: source)
             return
         }
-        var filtered = map.filter { !droppedShards.contains($0.value) }
+        var filtered = map.filter { !droppedShards.contains($0.value) && !droppedTables.contains($0.key) }
         for key in extraKeys {
             filtered[key] = NGramRowStore.plePlaceholderFilename
         }
@@ -551,7 +551,7 @@ extension ExpertStreamingLoader {
         if let ggufEntries = GGUFNativeLoader.entries(in: directory) {
             try GGUFNativeLoader.install(ggufEntries, in: model)
         }
-        let skipPLE = (model is any Qwen4PLEHost) && ModelFitAnalyzer.ssdResidentBytes(in: directory) > .zero
+        let skipPLE = NGramRowStore.canStreamPLE(model) && ModelFitAnalyzer.ssdResidentBytes(in: directory) > .zero
         if let macaqManifest = try MACaQNativeLoader.manifest(in: directory) {
             try MACaQNativeLoader.install(macaqManifest.modules, in: model)
             if let perLayer = base.perLayerQuantization {

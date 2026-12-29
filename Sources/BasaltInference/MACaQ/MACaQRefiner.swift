@@ -586,6 +586,7 @@ extension MACaQRefiner {
             || HNetQuantizationPolicy.preservedSubstrings.contains(where: { clean.contains($0) }) {
             return true
         }
+        if HYV4FlashConverterPolicyCore.isProtectedWeightKey(clean) { return true }
         if MoERWPipeline.isRouterPath(clean) || excludedInProjSuffixes.contains(where: clean.hasSuffix) {
             return true
         }

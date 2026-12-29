@@ -492,19 +492,22 @@ extension NGramRowStore {
         maxCacheBytes: ByteCount = ModelFitAnalyzer.defaultNGramRowCacheBytes,
         bypassOSPageCache: Bool = true
     ) throws -> (view: URL, setup: DiskPLESetup)? {
-        guard model is any Qwen4PLEHost else { return nil }
-        let urls = try ExpertStreamingLoader.shardURLs(in: directory)
+        guard canStreamPLE(model) else { return nil }
+        let manifest = model is HYV4FlashModel ? try SafetensorsIndexResolver.resolve(in: directory) : nil
+        let urls = try manifest?.shardURLs ?? ExpertStreamingLoader.shardURLs(in: directory)
         let shards = try urls.map { try SafetensorsShard(url: $0) }
         let dropped = droppedResidentKeys(in: shards)
-        guard !dropped.isEmpty,
+        guard !dropped.isEmpty || model is HYV4FlashModel,
               let setup = try prepareDiskPLE(
-                  for: model, shards: shards, maxCacheBytes: maxCacheBytes, bypassOSPageCache: bypassOSPageCache
+                  for: model, shards: shards, allowedKeysByShard: manifest?.allowedKeysByShard,
+                  maxCacheBytes: maxCacheBytes, bypassOSPageCache: bypassOSPageCache
               ) else { return nil }
         do {
             let plan = ExpertPlan(placeholders: [:], dropped: dropped)
             let view = try ExpertStreamingLoader.residentView(
                 of: directory, shards: shards, plan: plan, extraPlaceholders: setup.placeholders
             )
+            setup.attachEngramTables(to: model)
             return (view, setup)
         } catch {
             setup.closeAll()
@@ -515,9 +518,14 @@ extension NGramRowStore {
     static func prepareDiskPLE(
         for model: any LanguageModel,
         shards: [SafetensorsShard],
+        allowedKeysByShard: [String: Set<String>]? = nil,
         maxCacheBytes: ByteCount = ModelFitAnalyzer.defaultNGramRowCacheBytes,
         bypassOSPageCache: Bool = true
     ) throws -> DiskPLESetup? {
+        if let hy = model as? HYV4FlashModel {
+            return try hy.prepareDiskEngram(shards: shards, allowedKeysByShard: allowedKeysByShard,
+                                            maxCacheBytes: maxCacheBytes, bypassOSPageCache: bypassOSPageCache)
+        }
         guard let pleHost = model as? any Qwen4PLEHost, !droppedResidentKeys(in: shards).isEmpty else { return nil }
         let config = pleHost.pleConfiguration
         let layerIndices: [Int] = switch config.pleMode {

@@ -160,7 +160,7 @@ extension MLXInferenceEngine {
             return try await residentContainer(directory, autoPLEOnDisk: autoPLE)
         }
         if configuration.pleOnDisk {
-            let streamsPLE = await loaded.perform { ($0.model as? any Qwen4PLEHost)?.hasAttachedNGramRowStore == true }
+            let streamsPLE = await loaded.perform { NGramRowStore.attachedTable($0.model) != nil }
             if streamsPLE {
                 logger.info("Per-layer n-gram row store: \(directory.lastPathComponent) streams PLE rows via NGramRowStore")
             } else {
@@ -350,7 +350,7 @@ extension MLXInferenceEngine {
                     from: directory, tokenizerLoader: DefaultTokenizerLoader(), pleOnDisk: true
                 ).map { ($0, true) }
             } catch {
-                logger.warn("Per-layer table on disk (auto) skipped for \(directory.lastPathComponent): \(error.localizedDescription); loading resident")
+                try handleAutomaticPLEFailure(error, in: directory)
                 loaded = try await MACaQNativeLoader.loadContainer(
                     from: directory, tokenizerLoader: DefaultTokenizerLoader(), pleOnDisk: false
                 ).map { ($0, false) }
@@ -371,11 +371,15 @@ extension MLXInferenceEngine {
 }
 
 extension MLXInferenceEngine {
+    private func handleAutomaticPLEFailure(_ error: any Error, in directory: URL) throws {
+        if NGramRowStore.requiresDiskEngram(in: directory) { throw error }
+        logger.warn("Loading \(directory.lastPathComponent) in memory after disk table setup failed with \(error.localizedDescription)")
+    }
+
     private func logPerLayerDiskStatus(in container: ModelContainer, directory: URL, automatic: Bool = false) async {
         let table = await container.perform { context -> String? in
             if DiskEmbeddingLoader.isInstalled(in: context.model) { return DiskEmbeddingLoader.tableName }
-            if (context.model as? any Qwen4PLEHost)?.hasAttachedNGramRowStore == true { return "ngram_embedding" }
-            return nil
+            return NGramRowStore.attachedTable(context.model)
         }
         if let table {
             let tag = automatic ? "Per-layer table on disk (auto)" : "Experimental per-layer table on disk"
@@ -400,7 +404,7 @@ extension MLXInferenceEngine {
                 return loaded
             }
             if let loaded = try await NGramRowStore.loadDiskPLEContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
-                logger.info("Experimental per-layer table on disk: \(directory.lastPathComponent) keeps ngram_embedding in its safetensors shards and streams PLE rows via NGramRowStore")
+                await logPerLayerDiskStatus(in: loaded, directory: directory)
                 return loaded
             }
             logger.warn("--experimental-ple-on-disk: \(directory.lastPathComponent) has no per-layer token table (\(DiskEmbeddingLoader.tableName) or ngram_embedding); it loads as usual")
@@ -411,11 +415,11 @@ extension MLXInferenceEngine {
                     return loaded
                 }
                 if let loaded = try await NGramRowStore.loadDiskPLEContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
-                    logger.info("Per-layer table on disk (auto): \(directory.lastPathComponent) exceeds the resident working set, so ngram_embedding streams from its safetensors shards")
+                    await logPerLayerDiskStatus(in: loaded, directory: directory, automatic: true)
                     return loaded
                 }
             } catch {
-                logger.warn("Per-layer table on disk (auto) skipped for \(directory.lastPathComponent): \(error.localizedDescription); loading resident")
+                try handleAutomaticPLEFailure(error, in: directory)
             }
         }
         if let injected = try await InjectedBiasLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
