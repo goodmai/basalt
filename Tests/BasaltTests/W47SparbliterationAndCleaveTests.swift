@@ -508,3 +508,30 @@ extension W47SparbliterationAndCleaveTests {
         return norm.item(Float.self)
     }
 }
+
+extension W47SparbliterationAndCleaveTests {
+    @Test("Cleave protects a resolved Float32 direction below 1e-5 and honors a coarser requested tolerance")
+    func preservesSmallIndependentDirection() throws {
+        let scale = Float.ulpOfOne * 32
+        let diagonal = MLXArray([Float(1), 0, 0, scale], [2, 2])
+        let target = MLXArray([Float(0), 1])
+        let weight = MLXArray([Float(1), 2], [1, 2])
+        let precise = try SparbliterationAndCleaveEngine.extractCapabilityBasis(
+            activations: diagonal, topK: 2, tolerance: 1e-7
+        )
+        let coarse = try SparbliterationAndCleaveEngine.extractCapabilityBasis(
+            activations: diagonal, topK: 2, tolerance: 1e-5
+        )
+        #expect(precise.shape == [2, 2])
+        #expect(coarse.shape == [2, 1])
+
+        let result = try SparbliterationAndCleaveEngine.applyCleaveProtectedSurgery(
+            weight: weight, targetDirections: target, protectedBasis: diagonal,
+            config: CleaveConfig(subspaceRankTolerance: 1e-7)
+        )
+        #expect(result.protectedRank == 2)
+        #expect(result.completelyProtected)
+        #expect(result.effectiveSurgeryRank == 0)
+        #expect(result.updatedWeight.asArray(Float.self) == [1, 2])
+    }
+}

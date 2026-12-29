@@ -220,15 +220,7 @@ public enum SelfWriteOperator {
         guard ObjectIdentifier(type(of: linear)) == ObjectIdentifier(Linear.self) else {
             throw .unsupportedLayerType(path: receipt.layerPath, actualType: "\(type(of: linear))")
         }
-        guard linear.weight.shape == receipt.digests.shape else {
-            throw .rollbackMismatch("shape changed from \(receipt.digests.shape) to \(linear.weight.shape)")
-        }
-        guard "\(linear.weight.dtype)" == receipt.digests.dtypeName else {
-            throw .rollbackMismatch("dtype changed from \(receipt.digests.dtypeName) to \(linear.weight.dtype)")
-        }
-        guard (linear.bias != nil) == (receipt.preEditBias != nil) else {
-            throw .rollbackMismatch("bias presence mismatch during rollback")
-        }
+        try validateRollbackState(receipt, linear: linear)
         let restoredWeight = MLX.stopGradient(receipt.preEditWeight.reshaped(receipt.preEditWeight.shape))
         var updates: [(String, MLXArray)] = [("weight", restoredWeight)]
         if let savedBias = receipt.preEditBias {
@@ -471,6 +463,34 @@ extension SelfWriteOperator {
         case 97 ... 102: return ascii - 87
         case 65 ... 70: return ascii - 55
         default: return nil
+        }
+    }
+}
+
+extension SelfWriteOperator {
+    private static func validateRollbackState(
+        _ receipt: SelfWriteReceipt,
+        linear: Linear
+    ) throws(SelfWriteError) {
+        guard linear.weight.shape == receipt.digests.shape else {
+            throw .rollbackMismatch("shape changed from \(receipt.digests.shape) to \(linear.weight.shape)")
+        }
+        guard "\(linear.weight.dtype)" == receipt.digests.dtypeName else {
+            throw .rollbackMismatch("dtype changed from \(receipt.digests.dtypeName) to \(linear.weight.dtype)")
+        }
+        guard receipt.preEditWeight.shape == linear.weight.shape,
+              receipt.preEditWeight.dtype == linear.weight.dtype,
+              sha256OfArray(receipt.preEditWeight) == receipt.digests.preWeightSHA256 else {
+            throw .rollbackMismatch("invalid saved weight")
+        }
+        guard sha256OfArray(linear.weight) == receipt.digests.postWeightSHA256 else {
+            throw .rollbackMismatch("weight changed after edit")
+        }
+        guard linear.bias?.shape == receipt.preEditBias?.shape,
+              linear.bias?.dtype == receipt.preEditBias?.dtype,
+              linear.bias.map(sha256OfArray) == receipt.digests.biasSHA256,
+              receipt.preEditBias.map({ sha256OfArray($0) }) == receipt.digests.biasSHA256 else {
+            throw .rollbackMismatch("bias changed after edit or invalid saved bias")
         }
     }
 }

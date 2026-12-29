@@ -325,10 +325,10 @@ extension SparbliterationAndCleaveEngine {
 
     fileprivate static func effectiveRankTolerance(_ requested: Double, dtype: DType) -> Double {
         let floor: Double = switch dtype {
-        case .bfloat16: 1e-2
-        case .float16: 1e-3
-        case .float32: 1e-5
-        default: 1e-12
+        case .bfloat16: 1.0 / 128
+        case .float16: Double(Float16.ulpOfOne)
+        case .float32: Double(Float.ulpOfOne)
+        default: Double.ulpOfOne
         }
         return max(requested, floor)
     }

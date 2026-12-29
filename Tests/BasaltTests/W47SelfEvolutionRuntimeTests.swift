@@ -428,3 +428,49 @@ extension W47SelfEvolutionRuntimeTests {
         #expect(full == original)
     }
 }
+
+extension W47SelfEvolutionRuntimeTests {
+    @Test("SELFWRITE rejects an out-of-order rollback before changing weights and accepts LIFO rollback")
+    func selfWriteRequiresCurrentPostWeight() throws {
+        let linear = Self.makeDeterministicLinear(rows: 2, cols: 2, dtype: .float32, withBias: false)
+        let delta = MLXArray([Float(0.125), 0, 0, 0], [2, 2])
+        let start = linear.weight.asArray(Float.self)
+        let first = try SelfWriteOperator.apply(delta: delta, to: linear)
+        let middle = linear.weight.asArray(Float.self)
+        let second = try SelfWriteOperator.apply(delta: delta, to: linear)
+        let end = linear.weight.asArray(Float.self)
+        try #require(start != middle && middle != end)
+        #expect(throws: SelfWriteError.rollbackMismatch("weight changed after edit")) {
+            try SelfWriteOperator.rollback(receipt: first, into: linear)
+        }
+        #expect(linear.weight.asArray(Float.self) == end)
+        try SelfWriteOperator.rollback(receipt: second, into: linear)
+        #expect(linear.weight.asArray(Float.self) == middle)
+        try SelfWriteOperator.rollback(receipt: first, into: linear)
+        #expect(linear.weight.asArray(Float.self) == start)
+    }
+
+    @Test("SELFWRITE preserves both live tensors on bias drift and rejects an invalid saved weight")
+    func selfWriteRejectsDriftBeforeMutation() throws {
+        let linear = Self.makeDeterministicLinear(rows: 2, cols: 2, dtype: .float32, withBias: true)
+        let delta = MLXArray([Float(0.125), 0, 0, 0], [2, 2])
+        let edit = try SelfWriteOperator.apply(delta: delta, to: linear)
+        let post = linear.weight.asArray(Float.self)
+        let invalid = SelfWriteReceipt(
+            receiptID: edit.receiptID, layerPath: edit.layerPath, metrics: edit.metrics, digests: edit.digests,
+            signatureHMACSHA256: edit.signatureHMACSHA256, preEditWeight: materialize(delta), preEditBias: edit.preEditBias
+        )
+        #expect(throws: SelfWriteError.rollbackMismatch("invalid saved weight")) {
+            try SelfWriteOperator.rollback(receipt: invalid, into: linear)
+        }
+        #expect(linear.weight.asArray(Float.self) == post)
+        let bias = MLXArray([Float(-1), 2])
+        try linear.update(parameters: ModuleParameters.unflattened([("bias", bias)]), verify: [.noUnusedKeys, .shapeMismatch])
+        #expect(throws: SelfWriteError.rollbackMismatch("bias changed after edit or invalid saved bias")) {
+            try SelfWriteOperator.rollback(receipt: edit, into: linear)
+        }
+        #expect(linear.weight.asArray(Float.self) == post)
+        let liveBias = try #require(linear.bias)
+        #expect(liveBias.asArray(Float.self) == [-1, 2])
+    }
+}

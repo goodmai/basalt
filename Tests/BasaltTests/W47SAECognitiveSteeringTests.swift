@@ -333,3 +333,48 @@ extension W47SAECognitiveSteeringTests {
         }
     }
 }
+
+extension W47SAECognitiveSteeringTests {
+    @Test("SAE validates projection shapes and byte counts on construction, mutation and decode")
+    func validatesProjectionStorage() throws {
+        let dimension = Int(Int32.max)
+        #expect(throws: BasaltError.self) { _ = try SAECognitiveConfig(hiddenDim: dimension + 1, latentDim: 1) }
+        #expect(throws: BasaltError.self) { _ = try SAECognitiveConfig(hiddenDim: dimension, latentDim: dimension) }
+        #expect(throws: BasaltError.self) {
+            _ = try StepwiseContextSSAEConfig(hiddenDim: 1, latentDim: dimension, contextDim: dimension, kMin: 1, kMax: 1)
+        }
+        var config = try StepwiseContextSSAEConfig(hiddenDim: 8, latentDim: 16, contextDim: 2, kMin: 1, kMax: 4)
+        config.contextDim = .max
+        #expect(throws: BasaltError.self) { try config.validate() }
+        config.contextDim = 2
+        config.latentDim = dimension + 1
+        config.kMax = config.latentDim
+        let payload = try JSONEncoder().encode(config)
+        #expect(throws: BasaltError.self) { _ = try JSONDecoder().decode(StepwiseContextSSAEConfig.self, from: payload) }
+    }
+}
+
+extension W47SAECognitiveSteeringTests {
+    @Test("Float64 steering keeps the original residual when a Float32 latent changes")
+    func float64ResidualAcrossStreams() throws {
+        let hidden = MLXArray(float64: 33_554_433).reshaped([1, 1], stream: .cpu)
+        let delta = MLXArray(float64: 0.5).reshaped([1, 1], stream: .cpu)
+        let bias = MLXArray(float64: 0).reshaped([1], stream: .cpu)
+        let zero = bias.reshaped([1, 1], stream: .cpu)
+        let decoder = MLXArray(float64: 1).reshaped([1, 1], stream: .cpu)
+        let sae = try CognitiveStrategySAE(
+            config: SAECognitiveConfig(hiddenDim: 1, latentDim: 1),
+            wEnc: zero, bEnc: bias, wDec: decoder, bDec: bias
+        )
+        let stepwise = try StepwiseContextSSAE(
+            config: StepwiseContextSSAEConfig(hiddenDim: 1, latentDim: 1, contextDim: 1, kMin: 1, kMax: 1),
+            sae: sae, wGate: zero, bGate: bias, wK: zero, bK: bias
+        )
+        let direct = try sae.steer(hidden: hidden, deltaZ: delta)
+        let gated = try stepwise.steer(hidden: hidden, context: zero, deltaZ: delta)
+        try #require(direct.dtype == .float64 && gated.steered.dtype == .float64)
+        #expect(direct.asArray(Double.self) == [33_554_433.5])
+        #expect(gated.steered.asArray(Double.self) == [33_554_433.25])
+        #expect(gated.appliedMask.item(Bool.self))
+    }
+}

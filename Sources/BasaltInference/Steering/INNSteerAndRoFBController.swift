@@ -3,6 +3,14 @@ import Foundation
 import MLX
 import MLXNN
 
+extension MLXArray {
+    var steeringStream: StreamOrDevice { dtype == .float64 ? .cpu : .default }
+
+    func steeringCast(_ type: DType) -> MLXArray {
+        asType(type, stream: type == .float64 ? .cpu : steeringStream)
+    }
+}
+
 public struct INNSteerConfig: Sendable, Equatable, Codable {
     public let hiddenDim: Int
     public let couplingHiddenDim: Int
@@ -28,14 +36,15 @@ public struct INNSteerConfig: Sendable, Equatable, Codable {
     }
 
     public func validate() throws(BasaltError) {
-        guard hiddenDim >= 2 else {
-            throw .invalidRequestStructure(details: "inn-steer: hiddenDim must be >= 2")
+        let limit = 1 ... Int(Int32.max)
+        guard hiddenDim >= 2, limit.contains(hiddenDim), limit.contains(couplingHiddenDim), limit.contains(blockCount) else {
+            throw .invalidRequestStructure(details: "inn-steer: hiddenDim must be at least 2 and all dimensions and counts must fit positive Int32")
         }
-        guard couplingHiddenDim >= 1 else {
-            throw .invalidRequestStructure(details: "inn-steer: couplingHiddenDim must be >= 1")
-        }
-        guard blockCount >= 1 else {
-            throw .invalidRequestStructure(details: "inn-steer: blockCount must be >= 1")
+        let transformed = hiddenDim - hiddenDim / 2
+        let weights = (hiddenDim + transformed) * couplingHiddenDim
+        let biases = couplingHiddenDim + 2 * transformed
+        guard weights + biases <= Int.max / MemoryLayout<Float>.stride / blockCount else {
+            throw .invalidRequestStructure(details: "inn-steer: block parameter storage exceeds addressable size")
         }
         guard scaleClamp.isFinite, scaleClamp >= 0, scaleClamp <= 10.0 else {
             throw .invalidRequestStructure(details: "inn-steer: scaleClamp must be finite in [0, 10]")
@@ -105,8 +114,8 @@ public final class INNSteerCouplingBlock: Module {
 extension INNSteerCouplingBlock {
     public func forward(_ x: MLXArray) -> MLXArray {
         precondition(x.ndim >= 1 && x.dim(-1) == hiddenDim, "inn-steer: expected last dim \(hiddenDim)")
-        guard x.size > 0 else { return x.asType(.float32) }
-        let x32 = x.asType(.float32)
+        let x32 = x.steeringCast(.float32)
+        guard x.size > 0 else { return x32 }
         let (condition, transform) = splitHalves(x32)
         let (scale, shift) = scaleAndShift(condition)
         let transformed = transform * MLX.exp(scale) + shift
@@ -115,8 +124,8 @@ extension INNSteerCouplingBlock {
 
     public func inverse(_ y: MLXArray) -> MLXArray {
         precondition(y.ndim >= 1 && y.dim(-1) == hiddenDim, "inn-steer: expected last dim \(hiddenDim)")
-        guard y.size > 0 else { return y.asType(.float32) }
-        let y32 = y.asType(.float32)
+        let y32 = y.steeringCast(.float32)
+        guard y.size > 0 else { return y32 }
         let (condition, transform) = splitHalves(y32)
         let (scale, shift) = scaleAndShift(condition)
         let recovered = (transform - shift) * MLX.exp(-scale)
@@ -204,13 +213,13 @@ extension INNSteerRectifier {
     public func forward(_ x: MLXArray) -> MLXArray {
         precondition(x.ndim >= 1 && x.dim(-1) == config.hiddenDim, "inn-steer: expected last dim \(config.hiddenDim)")
         guard x.size > 0 else { return x }
-        return forwardFP32(x).asType(x.dtype)
+        return forwardFP32(x).steeringCast(x.dtype)
     }
 
     public func inverse(_ z: MLXArray) -> MLXArray {
         precondition(z.ndim >= 1 && z.dim(-1) == config.hiddenDim, "inn-steer: expected last dim \(config.hiddenDim)")
         guard z.size > 0 else { return z }
-        return inverseFP32(z).asType(z.dtype)
+        return inverseFP32(z).steeringCast(z.dtype)
     }
 
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
@@ -225,12 +234,12 @@ extension INNSteerRectifier {
         )
         guard x.size > 0 else { return x }
         let rectified = forwardFP32(x)
-        let shifted = rectified + latentDelta.asType(.float32)
-        return inverseFP32(shifted).asType(x.dtype)
+        let shifted = rectified + latentDelta.steeringCast(.float32)
+        return inverseFP32(shifted).steeringCast(x.dtype)
     }
 
     private func forwardFP32(_ x: MLXArray) -> MLXArray {
-        var current = x.asType(.float32)
+        var current = x.steeringCast(.float32)
         for block in blocks {
             current = block.forward(current)
         }
@@ -238,7 +247,7 @@ extension INNSteerRectifier {
     }
 
     private func inverseFP32(_ z: MLXArray) -> MLXArray {
-        var current = z.asType(.float32)
+        var current = z.steeringCast(.float32)
         for block in blocks.reversed() {
             current = block.inverse(current)
         }
@@ -437,11 +446,11 @@ public struct RoFBClosedLoopController: Sendable {
     private static func checkedUpdate(
         _ direction: (array32: MLXArray, norm: Double), gain: Double, dtype: DType, cap: Double
     ) -> (array: MLXArray, norm: Double)? {
-        if gain == 0 { return (MLXArray.zeros(like: direction.array32).asType(dtype), 0) }
+        if gain == 0 { return (MLXArray.zeros(like: direction.array32).steeringCast(dtype), 0) }
         let scale = Float(gain / direction.norm)
         guard scale.isFinite else { return nil }
         let raw = direction.array32 * scale
-        let result = raw.asType(dtype)
+        let result = raw.steeringCast(dtype)
         guard let measured = validatedDirection(result) else { return nil }
         if measured.norm <= cap { return (result, measured.norm) }
         let ulp: Float = switch dtype {
@@ -449,7 +458,7 @@ public struct RoFBClosedLoopController: Sendable {
         case .bfloat16: 1 / 128
         default: Float.ulpOfOne
         }
-        let reduced = (raw * (Float(cap / measured.norm) * (1 - ulp))).asType(dtype)
+        let reduced = (raw * (Float(cap / measured.norm) * (1 - ulp))).steeringCast(dtype)
         guard let corrected = validatedDirection(reduced), corrected.norm <= cap else { return nil }
         return (reduced, corrected.norm)
     }
@@ -491,7 +500,7 @@ public struct RoFBClosedLoopController: Sendable {
 
     private static func failClosedResult(like direction: MLXArray) -> MLXRoFBStepResult {
         MLXRoFBStepResult(
-            steeringUpdate: MLXArray.zeros(like: direction),
+            steeringUpdate: MLXArray.zeros(like: direction, stream: direction.steeringStream),
             error: nil,
             integralError: 0.0,
             rawGain: 0.0,
@@ -505,7 +514,7 @@ public struct RoFBClosedLoopController: Sendable {
     private static func validatedDirection(_ direction: MLXArray) -> (array32: MLXArray, norm: Double)? {
         guard direction.ndim >= 1, direction.size > 0,
               direction.dtype.isFloatingPoint, !direction.dtype.isComplex else { return nil }
-        let d32 = direction.asType(.float32)
+        let d32 = direction.steeringCast(.float32)
         let finiteFlag = MLX.all(MLX.isFinite(d32))
         let maxAbsScalar = MLX.max(MLX.abs(d32))
         eval(finiteFlag, maxAbsScalar)

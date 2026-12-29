@@ -402,3 +402,43 @@ extension W47INNSteerAndRoFBTests {
         #expect(controller.telemetry.meanAbsError == 0)
     }
 }
+
+extension W47INNSteerAndRoFBTests {
+    @Test("INN rejects unrepresentable block storage before reserving or allocating projections")
+    func boundsBeforeProjectionAllocation() throws {
+        let dimension = Int(Int32.max)
+        let candidates = [
+            INNSteerConfig(hiddenDim: dimension + 1, couplingHiddenDim: 8),
+            INNSteerConfig(hiddenDim: 8, couplingHiddenDim: .max),
+            INNSteerConfig(hiddenDim: 8, blockCount: .max),
+            INNSteerConfig(hiddenDim: dimension, couplingHiddenDim: dimension, blockCount: 1),
+            INNSteerConfig(hiddenDim: 65536, blockCount: dimension),
+        ]
+        for config in candidates {
+            #expect(throws: BasaltError.self) { try config.validate() }
+        }
+        try INNSteerConfig(hiddenDim: 4097, couplingHiddenDim: 2048, blockCount: 4).validate()
+    }
+}
+
+extension W47INNSteerAndRoFBTests {
+    @Test("INN and RoFB accept CPU Float64 directions with the default stream active")
+    func doubleDirectionsAcrossStreams() throws {
+        let input = MLXArray([Float(1), 0], [1, 2]).asType(.float64, stream: .cpu)
+        let rectifier = try INNSteerRectifier(config: .init(hiddenDim: 2, blockCount: 1, initScale: 0))
+        let restored = rectifier.inverse(rectifier(input))
+        let shifted = rectifier.steer(input, latentDelta: input)
+        var controller = try RoFBClosedLoopController(
+            config: RoFBControllerConfig(targetReadout: 1, kP: 1, kI: 0, maxNorm: 1)
+        )
+        let update = controller.step(observedReadout: 0, direction: input)
+        let rejected = controller.step(observedReadout: .nan, direction: input)
+        #expect(!update.failedClosed && rejected.failedClosed)
+        try #require(restored.dtype == .float64 && shifted.dtype == .float64)
+        try #require(update.steeringUpdate.dtype == .float64 && rejected.steeringUpdate.dtype == .float64)
+        #expect(restored.asArray(Double.self) == [1, 0])
+        #expect(shifted.asArray(Double.self) == [2, 0])
+        #expect(update.steeringUpdate.asArray(Double.self) == [1, 0])
+        #expect(rejected.steeringUpdate.asArray(Double.self) == [0, 0])
+    }
+}

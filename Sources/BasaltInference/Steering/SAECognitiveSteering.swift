@@ -70,8 +70,8 @@ public struct SAECognitiveConfig: Sendable, Codable, Equatable {
     }
 
     public func validate() throws(BasaltError) {
-        guard hiddenDim > 0, latentDim > 0 else {
-            throw .invalidRequestStructure(details: "sae-steer: hiddenDim and latentDim must be positive")
+        guard SAESteeringMath.isValidProjection(hiddenDim, latentDim) else {
+            throw .invalidRequestStructure(details: "sae-steer: invalid or oversized hidden and latent dimensions")
         }
         try SAESteeringMath.validateMaxDeltaNorm(maxDeltaNorm, prefix: "sae-steer")
         try sparsity.validate(latentDim: latentDim)
@@ -112,8 +112,9 @@ public struct StepwiseContextSSAEConfig: Sendable, Codable, Equatable {
     }
 
     public func validate() throws(BasaltError) {
-        guard hiddenDim > 0, latentDim > 0, contextDim > 0 else {
-            throw .invalidRequestStructure(details: "ssae-steer: hiddenDim, latentDim, and contextDim must be positive")
+        guard SAESteeringMath.isValidProjection(hiddenDim, latentDim),
+              SAESteeringMath.isValidProjection(contextDim, latentDim) else {
+            throw .invalidRequestStructure(details: "ssae-steer: invalid or oversized hidden, latent or context dimensions")
         }
         guard kMin >= 1, kMax >= kMin, kMax <= latentDim else {
             throw .invalidRequestStructure(details: "ssae-steer: require 1 <= kMin <= kMax <= latentDim")
@@ -139,8 +140,13 @@ public struct StepwiseContextSSAEOutput {
 }
 
 private enum SAESteeringMath {
+    static func isValidProjection(_ inputs: Int, _ outputs: Int) -> Bool {
+        let limit = 1 ... Int(Int32.max)
+        return limit.contains(inputs) && limit.contains(outputs) && inputs * outputs <= Int.max / MemoryLayout<Float>.stride
+    }
+
     static func detachedFloat32(_ array: MLXArray) -> MLXArray {
-        stopGradient(array.asType(.float32) + MLXArray(Float(0)))
+        stopGradient(array.steeringCast(.float32) + MLXArray(Float(0)))
     }
 
     static func unitColumns(_ matrix: MLXArray) -> MLXArray {
@@ -149,7 +155,7 @@ private enum SAESteeringMath {
     }
 
     static func sanitize(_ array: MLXArray) -> MLXArray {
-        let f32 = array.asType(.float32)
+        let f32 = array.steeringCast(.float32)
         return which(MLX.isFinite(f32), f32, MLXArray(Float(0)))
     }
 
@@ -245,6 +251,13 @@ private enum SAESteeringMath {
         let limit = MLXArray(maxDeltaNorm)
         let rawNorm = sqrt(sum(square(rawDeltaH), axis: -1, keepDims: true))
         var delta = rawDeltaH * minimum(MLXArray(Float(1)), limit / maximum(rawNorm, eps))
+        if hidden.dtype == .float64 {
+            return Stream.withNewDefaultStream(device: .cpu) {
+                let candidate = hidden + delta.asType(.float64)
+                let norm = sqrt(sum(square(candidate - hidden), axis: -1, keepDims: true))
+                return which(MLX.isFinite(norm) .&& (norm .<= MLXArray(float64: Double(maxDeltaNorm))), candidate, hidden)
+            }
+        }
         var candidate = (h32 + delta).asType(hidden.dtype)
         var realizedNorm = sqrt(sum(square(candidate.asType(.float32) - h32), axis: -1, keepDims: true))
         var ok = MLX.isFinite(realizedNorm) .&& (realizedNorm .<= limit)
@@ -330,7 +343,7 @@ public final class CognitiveStrategySAE: Module {
 extension CognitiveStrategySAE {
     public func encode(_ hidden: MLXArray) throws(BasaltError) -> MLXArray {
         try SAESteeringMath.validateLastDim(hidden, dim: hiddenDim, label: "hidden", prefix: "sae-steer")
-        let h32 = hidden.asType(.float32)
+        let h32 = hidden.steeringCast(.float32)
         let valid = allParametersFinite() .&& MLX.all(MLX.isFinite(h32), axis: -1, keepDims: true)
         let sparse = sparsify(preActivationFP32(safeHidden: SAESteeringMath.sanitize(h32)))
         return which(valid, sparse, MLXArray.zeros(sparse.shape, dtype: .float32))
@@ -338,7 +351,7 @@ extension CognitiveStrategySAE {
 
     public func decode(_ latents: MLXArray) throws(BasaltError) -> MLXArray {
         try SAESteeringMath.validateLastDim(latents, dim: latentDim, label: "latents", prefix: "sae-steer")
-        let z32 = latents.asType(.float32)
+        let z32 = latents.steeringCast(.float32)
         let valid = allParametersFinite() .&& MLX.all(MLX.isFinite(z32), axis: -1, keepDims: true)
         let decoded = decodeFP32Unchecked(SAESteeringMath.sanitize(z32))
         return which(valid, decoded, MLXArray.zeros(decoded.shape, dtype: .float32))
@@ -367,8 +380,8 @@ extension CognitiveStrategySAE {
         let limit = maxDeltaNorm ?? config.maxDeltaNorm
         try SAESteeringMath.validateMaxDeltaNorm(limit, prefix: "sae-steer")
         if !alpha.isFinite || alpha == 0 || limit == 0 { return hidden }
-        let h32 = hidden.asType(.float32)
-        let dz32 = deltaZ.asType(.float32) * MLXArray(alpha)
+        let h32 = hidden.steeringCast(.float32)
+        let dz32 = deltaZ.steeringCast(.float32) * MLXArray(alpha)
         let z = sparsify(preActivationFP32(safeHidden: SAESteeringMath.sanitize(h32)))
         let safeDz = SAESteeringMath.sanitize(dz32)
         let rawDeltaH = decodeFP32Unchecked(z + safeDz) - decodeFP32Unchecked(z)
@@ -378,7 +391,7 @@ extension CognitiveStrategySAE {
             .&& MLX.all(MLX.isFinite(rawDeltaH), axis: -1, keepDims: true)
         let hasDelta = MLX.any(safeDz .!= Float(0), axis: -1, keepDims: true)
         let candidate = SAESteeringMath.applyNormClampedDelta(hidden: hidden, h32: h32, rawDeltaH: rawDeltaH, maxDeltaNorm: limit)
-        return which(valid .&& hasDelta, candidate, hidden)
+        return which(valid .&& hasDelta, candidate, hidden, stream: hidden.steeringStream)
     }
 
     func preActivationFP32(safeHidden: MLXArray) -> MLXArray {
@@ -460,7 +473,7 @@ public final class StepwiseContextSSAE: Module {
 
     public func dynamicSparsityK(for context: MLXArray) throws(BasaltError) -> MLXArray {
         try SAESteeringMath.validateLastDim(context, dim: config.contextDim, label: "context", prefix: "ssae-steer")
-        let c32 = context.asType(.float32)
+        let c32 = context.steeringCast(.float32)
         let cFinite = MLX.all(MLX.isFinite(c32), axis: -1, keepDims: true)
         let ctrlFinite = MLX.all(MLX.isFinite(wK)) .&& MLX.all(MLX.isFinite(bK))
         let safeC = SAESteeringMath.sanitize(c32)
@@ -475,7 +488,7 @@ public final class StepwiseContextSSAE: Module {
 
     public func featureGates(for context: MLXArray) throws(BasaltError) -> MLXArray {
         try SAESteeringMath.validateLastDim(context, dim: config.contextDim, label: "context", prefix: "ssae-steer")
-        let c32 = context.asType(.float32)
+        let c32 = context.steeringCast(.float32)
         let cFinite = MLX.all(MLX.isFinite(c32), axis: -1, keepDims: true)
         let gateFinite = MLX.all(MLX.isFinite(wGate)) .&& MLX.all(MLX.isFinite(bGate))
         let gates = sigmoid(matmul(SAESteeringMath.sanitize(c32), SAESteeringMath.sanitize(wGate).T) + SAESteeringMath.sanitize(bGate))
@@ -490,8 +503,8 @@ extension StepwiseContextSSAE {
         let leading = Array(hidden.shape.dropLast())
         let activeK = MLX.broadcast(try dynamicSparsityK(for: context), to: leading + [1])
         let gates = MLX.broadcast(try featureGates(for: context), to: leading + [config.latentDim])
-        let h32 = hidden.asType(.float32)
-        let c32 = context.asType(.float32)
+        let h32 = hidden.steeringCast(.float32)
+        let c32 = context.steeringCast(.float32)
         let valid = allParametersFinite()
             .&& MLX.all(MLX.isFinite(h32), axis: -1, keepDims: true)
             .&& MLX.all(MLX.isFinite(c32), axis: -1, keepDims: true)
@@ -524,9 +537,9 @@ extension StepwiseContextSSAE {
                 appliedMask: MLXArray.zeros(leading + [1], dtype: .bool)
             )
         }
-        let h32 = hidden.asType(.float32)
-        let c32 = context.asType(.float32)
-        let dz32 = deltaZ.asType(.float32) * MLXArray(alpha)
+        let h32 = hidden.steeringCast(.float32)
+        let c32 = context.steeringCast(.float32)
+        let dz32 = deltaZ.steeringCast(.float32) * MLXArray(alpha)
         let gatedDeltaZ = SAESteeringMath.sanitize(dz32) * encoded.gates
         let rawDeltaH = sae.decodeFP32Unchecked(encoded.latents + gatedDeltaZ) - sae.decodeFP32Unchecked(encoded.latents)
         let valid = allParametersFinite()
@@ -538,7 +551,7 @@ extension StepwiseContextSSAE {
         let appliedMask = MLX.broadcast(valid .&& hasDelta, to: leading + [1])
         let candidate = SAESteeringMath.applyNormClampedDelta(hidden: hidden, h32: h32, rawDeltaH: rawDeltaH, maxDeltaNorm: limit)
         return StepwiseContextSSAEOutput(
-            steered: which(appliedMask, candidate, hidden), latents: encoded.latents, gates: encoded.gates,
+            steered: which(appliedMask, candidate, hidden, stream: hidden.steeringStream), latents: encoded.latents, gates: encoded.gates,
             activeK: encoded.activeK, appliedMask: appliedMask
         )
     }
