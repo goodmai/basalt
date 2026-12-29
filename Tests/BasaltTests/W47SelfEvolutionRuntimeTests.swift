@@ -474,3 +474,46 @@ extension W47SelfEvolutionRuntimeTests {
         #expect(liveBias.asArray(Float.self) == [-1, 2])
     }
 }
+
+extension W47SelfEvolutionRuntimeTests {
+    @Test("SELFWRITE rejects an underestimated dominant singular value before mutating the layer")
+    func selfWriteChecksSpectralLimitBeyondPowerIteration() throws {
+        let linear = Self.makeDeterministicLinear(rows: 3, cols: 2, dtype: .float32, withBias: false)
+        let before = linear.weight.asArray(Float.self)
+        let delta = MLXArray([Float(0.49), 0, 0, 0.36, 0, 0.36], [3, 2])
+        let expected = Float(0.36) * Float(2).squareRoot()
+        do throws(SelfWriteError) {
+            _ = try SelfWriteOperator.apply(delta: delta, to: linear)
+            Issue.record("accepted a delta whose dominant singular value exceeds 0.5")
+        } catch .spectralNormExceeded(let actual, let limit) {
+            #expect(abs(actual - expected) < 1e-6)
+            #expect(actual > limit && limit == 0.5)
+        }
+        #expect(linear.weight.asArray(Float.self) == before)
+    }
+
+    @Test("SELFWRITE admits a scaled double delta below the spectral limit even when its Frobenius norm is higher")
+    func selfWriteCertifiesScaledSpectralNorm() throws {
+        let linear = Self.makeDeterministicLinear(rows: 3, cols: 2, dtype: .float32, withBias: false)
+        let delta = MLXArray([Float(0.98), 0, 0, 0.72, 0, 0.72], [3, 2]).asType(.float64, stream: .cpu)
+        let config = SelfWriteConfig(maxSpectralNorm: 0.51)
+        let receipt = try SelfWriteOperator.apply(delta: delta, scale: -0.5, to: linear, config: config)
+        #expect(receipt.metrics.frobeniusNorm > config.maxSpectralNorm)
+        #expect(abs(receipt.metrics.spectralNorm - Float(0.36) * Float(2).squareRoot()) < 1e-6)
+        try SelfWriteOperator.rollback(receipt: receipt, into: linear)
+    }
+
+    @Test("SELFWRITE rejects double base tensors before dispatch even with optional dtype checks disabled")
+    func selfWriteRejectsDoubleBase() throws {
+        let config = SelfWriteConfig(requireFloatDType: false)
+        let weight = MLXArray.zeros([2, 2])
+        let delta = MLXArray.zeros([2, 2])
+        let doubleLayer = Linear(weight: weight.asType(.float64, stream: .cpu), bias: nil)
+        let doubleBias = Linear(weight: weight, bias: MLXArray.zeros([2], dtype: .float64, stream: .cpu))
+        for layer in [doubleLayer, doubleBias] {
+            #expect(throws: SelfWriteError.self) {
+                _ = try SelfWriteOperator.apply(delta: delta, to: layer, config: config)
+            }
+        }
+    }
+}

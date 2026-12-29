@@ -170,13 +170,7 @@ public enum SelfWriteOperator {
         guard delta.shape == linear.weight.shape else {
             throw .shapeMismatch(expected: linear.weight.shape, actual: delta.shape)
         }
-        let metrics = try measureDeltaNorms(delta: delta, scale: scale, powerIterations: config.powerIterations)
-        guard metrics.frobeniusNorm <= config.maxFrobeniusNorm else {
-            throw .frobeniusNormExceeded(actual: metrics.frobeniusNorm, limit: config.maxFrobeniusNorm)
-        }
-        guard metrics.spectralNorm <= config.maxSpectralNorm else {
-            throw .spectralNormExceeded(actual: metrics.spectralNorm, limit: config.maxSpectralNorm)
-        }
+        let metrics = try validateDelta(delta, scale: scale, config: config)
         let originalDType = linear.weight.dtype
         let updatedWeight = try computeUpdatedWeight(
             baseWeight: linear.weight,
@@ -254,7 +248,7 @@ public enum SelfWriteOperator {
         guard delta.ndim == 2, delta.dim(0) > 0, delta.dim(1) > 0 else {
             throw .shapeMismatch(expected: [-1, -1], actual: delta.shape)
         }
-        let deltaFP32 = MLX.stopGradient(delta).asType(.float32)
+        let deltaFP32 = detachedFloat32(delta)
         let scaled = deltaFP32 * MLXArray(scale)
         eval(deltaFP32, scaled)
         try requireFinite(deltaFP32, label: "delta")
@@ -302,7 +296,10 @@ extension SelfWriteOperator {
         guard linear.weight.ndim == 2, linear.weight.dim(0) > 0, linear.weight.dim(1) > 0 else {
             throw .shapeMismatch(expected: [-1, -1], actual: linear.weight.shape)
         }
-        if requireFloatDType, !supportedFloatDTypes.contains(linear.weight.dtype) {
+        if let bias = linear.bias, bias.dtype == .float64 {
+            throw .unsupportedDType(path: path + ".bias", dtype: "\(bias.dtype)")
+        }
+        if linear.weight.dtype == .float64 || (requireFloatDType && !supportedFloatDTypes.contains(linear.weight.dtype)) {
             throw .unsupportedDType(path: path, dtype: "\(linear.weight.dtype)")
         }
     }
@@ -314,7 +311,7 @@ extension SelfWriteOperator {
         targetDType: DType
     ) throws(SelfWriteError) -> MLXArray {
         let weightFP32 = MLX.stopGradient(baseWeight).asType(.float32)
-        let scaledDelta = MLX.stopGradient(delta).asType(.float32) * MLXArray(scale)
+        let scaledDelta = detachedFloat32(delta) * MLXArray(scale)
         eval(weightFP32, scaledDelta)
         try requireFinite(weightFP32, label: "base weight")
         try requireFinite(scaledDelta, label: "scaled delta")
@@ -492,5 +489,37 @@ extension SelfWriteOperator {
               receipt.preEditBias.map({ sha256OfArray($0) }) == receipt.digests.biasSHA256 else {
             throw .rollbackMismatch("bias changed after edit or invalid saved bias")
         }
+    }
+}
+
+extension SelfWriteOperator {
+    private static func detachedFloat32(_ delta: MLXArray) -> MLXArray {
+        MLX.stopGradient(delta.asType(.float32, stream: delta.dtype == .float64 ? .cpu : .default))
+    }
+
+    private static func validateDelta(
+        _ delta: MLXArray,
+        scale: Float,
+        config: SelfWriteConfig
+    ) throws(SelfWriteError) -> SelfWriteNormMetrics {
+        let metrics = try measureDeltaNorms(delta: delta, scale: scale, powerIterations: config.powerIterations)
+        guard metrics.frobeniusNorm <= config.maxFrobeniusNorm else {
+            throw .frobeniusNormExceeded(actual: metrics.frobeniusNorm, limit: config.maxFrobeniusNorm)
+        }
+        guard metrics.spectralNorm <= config.maxSpectralNorm else {
+            throw .spectralNormExceeded(actual: metrics.spectralNorm, limit: config.maxSpectralNorm)
+        }
+        guard metrics.frobeniusNorm > config.maxSpectralNorm else { return metrics }
+        guard delta.size <= Int(Int32.max) else {
+            throw .invalidConfiguration("SELFWRITE SVD requires a matrix within Int32 indexing limits")
+        }
+        let scaled = detachedFloat32(delta) * MLXArray(scale)
+        let values: MLXArray = MLXLinalg.svd(scaled.asType(.float64, stream: .cpu), stream: .cpu)
+        let spectral = values.max(stream: .cpu).item(Double.self)
+        guard spectral.isFinite else { throw .nonFiniteValue("spectralNorm") }
+        guard spectral <= Double(config.maxSpectralNorm) else {
+            throw .spectralNormExceeded(actual: Float(spectral), limit: config.maxSpectralNorm)
+        }
+        return SelfWriteNormMetrics(scale: scale, frobeniusNorm: metrics.frobeniusNorm, spectralNorm: Float(spectral))
     }
 }
