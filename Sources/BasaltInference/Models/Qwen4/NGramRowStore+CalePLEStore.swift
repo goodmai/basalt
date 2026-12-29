@@ -63,10 +63,32 @@ public struct CalePLEStoreDescriptor: Sendable, Codable, Equatable {
     }
 
     public var quantization: NGramQuantization { NGramQuantization(groupSize: groupSize, bits: bits, mode: mode) }
-    public var rowWeightBytes: Int { packedWidth * DType.uint32.size }
-    public var rowScalesBytes: Int { Self.parseDType(scalesDType).map { groupCount * $0.size } ?? 0 }
-    public var rowBiasesBytes: Int { biasesDType.flatMap(Self.parseDType).map { groupCount * $0.size } ?? 0 }
-    public var rowTotalBytes: Int { rowWeightBytes + rowScalesBytes + rowBiasesBytes }
+
+    public var rowWeightBytes: Int {
+        guard packedWidth > 0 else { return 0 }
+        let (bytes, overflow) = packedWidth.multipliedReportingOverflow(by: DType.uint32.size)
+        return overflow ? 0 : bytes
+    }
+
+    public var rowScalesBytes: Int {
+        let count = groupCount
+        guard count > 0, let dtype = Self.parseDType(scalesDType) else { return 0 }
+        let (bytes, overflow) = count.multipliedReportingOverflow(by: dtype.size)
+        return overflow ? 0 : bytes
+    }
+
+    public var rowBiasesBytes: Int {
+        let count = groupCount
+        guard count > 0, let dtype = biasesDType.flatMap(Self.parseDType) else { return 0 }
+        let (bytes, overflow) = count.multipliedReportingOverflow(by: dtype.size)
+        return overflow ? 0 : bytes
+    }
+
+    public var rowTotalBytes: Int {
+        let (ws, ov1) = rowWeightBytes.addingReportingOverflow(rowScalesBytes)
+        let (all, ov2) = ws.addingReportingOverflow(rowBiasesBytes)
+        return (ov1 || ov2) ? 0 : all
+    }
 
     public init(
         shards: [String], rowCount: Int, packedWidth: Int, groupSize: Int,
@@ -119,11 +141,12 @@ extension CalePLEStoreDescriptor {
     }
 
     private static func decodeFormat(from c: KeyedDecodingContainer<CodingKeys>) throws -> CalePLETensorFormat {
-        let bits = try c.decodeIfPresent(Int.self, forKey: .bits) ?? 4
         let rawMode = (try c.decodeIfPresent(String.self, forKey: .mode) ?? "affine").lowercased()
         guard let mode = QuantizationMode(rawValue: rawMode) else {
             throw DecodingError.dataCorruptedError(forKey: .mode, in: c, debugDescription: "unsupported mode '\(rawMode)'")
         }
+        let defaultBits = mode == .mxfp8 ? 8 : 4
+        let bits = try c.decodeIfPresent(Int.self, forKey: .bits) ?? defaultBits
         let weightDType = try c.decodeIfPresent(String.self, forKey: .weightDType) ?? "U32"
         let scalesDType = try c.decodeIfPresent(String.self, forKey: .scalesDType) ?? (mode == .affine ? "BF16" : "U8")
         let biasesDType: String?
@@ -203,11 +226,33 @@ extension CalePLEStoreDescriptor {
         guard sum == rowCount else { throw Self.invalid("shard_row_counts sum mismatch") }
     }
 
+    private func validateModeQuantization() throws(BasaltError) {
+        switch mode {
+        case .affine:
+            let validBits: Set<Int> = [2, 3, 4, 6, 8]
+            let validGroups: Set<Int> = [32, 64, 128]
+            guard validBits.contains(bits), validGroups.contains(groupSize) else {
+                throw Self.invalid("affine requires bits in [2,3,4,6,8] and group_size in [32,64,128]")
+            }
+        case .mxfp4:
+            guard bits == 4, groupSize == 32 else {
+                throw Self.invalid("mxfp4 requires bits == 4 and group_size == 32")
+            }
+        case .mxfp8:
+            guard bits == 8, groupSize == 32 else {
+                throw Self.invalid("mxfp8 requires bits == 8 and group_size == 32")
+            }
+        case .nvfp4:
+            throw Self.invalid("nvfp4 mode unsupported for CALE PLE store")
+        }
+    }
+
     private func validateGeometryAndTypes() throws(BasaltError) {
         guard rowCount > 0, packedWidth > 0, groupSize > 0, bits > 0, bits <= 8, (layerID ?? 0) >= 0 else {
             throw Self.invalid("invalid row_count, packed_width, group_size, bits, or layer_id")
         }
-        guard mode != .nvfp4, Self.parseDType(weightDType) == .uint32 else { throw Self.invalid("requires non-nvfp4 mode and U32 weights") }
+        try validateModeQuantization()
+        guard Self.parseDType(weightDType) == .uint32 else { throw Self.invalid("requires U32 weights") }
         let scalesDT = try resolvedScalesDType()
         let biasesDT = try resolvedBiasesDType()
         let (totalBits, ovBits) = packedWidth.multipliedReportingOverflow(by: 32)
@@ -294,6 +339,10 @@ extension NGramRowStore {
         let expectedBiasesDT: DType?
     }
 
+    private static func normalizedTablePrefix(_ raw: String) -> String {
+        raw.hasSuffix(".") ? String(raw.dropLast()) : raw
+    }
+
     private static func resolveCaleConfig(
         _ config: NGramRowStoreConfig?, descriptor: CalePLEStoreDescriptor, root: URL
     ) throws(BasaltError) -> NGramRowStoreConfig {
@@ -302,6 +351,11 @@ extension NGramRowStore {
         }
         if let requested = resolved.quantization, requested != descriptor.quantization {
             throw .modelConfigurationInvalid(path: root.path, reason: "config quantization disagrees with ple-store.json")
+        }
+        if let descPrefix = descriptor.tablePrefix, let reqPrefix = resolved.tablePrefix,
+           normalizedTablePrefix(reqPrefix) != normalizedTablePrefix(descPrefix)
+        {
+            throw .modelConfigurationInvalid(path: root.path, reason: "config tablePrefix disagrees with ple-store.json")
         }
         resolved.quantization = descriptor.quantization
         if resolved.tablePrefix == nil { resolved.tablePrefix = descriptor.tablePrefix }

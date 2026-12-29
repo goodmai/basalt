@@ -312,4 +312,46 @@ extension W44CaleQwen4ScheduleAndPLETests {
             _ = try CaleQwen4LayerSchedule.decode(from: Data(disabled.utf8))
         }
     }
+
+    @Test("CalePLEStoreDescriptor enforces MLX mode-specific bits/groupSize, safe packedWidth overflow, and tablePrefix agreement (H6)")
+    func descriptorModeQuantizationOverflowAndPrefixGuard() throws {
+        let mxfp8DefaultJSON = """
+            {"shards": ["ple-00001.safetensors"], "row_count": 16, "packed_width": 32, "group_size": 32, "mode": "mxfp8"}
+            """
+        let mxfp8 = try CalePLEStoreDescriptor.decode(from: Data(mxfp8DefaultJSON.utf8))
+        #expect(mxfp8.mode == .mxfp8 && mxfp8.bits == 8 && mxfp8.groupSize == 32 && mxfp8.embedDim == 128 && mxfp8.groupCount == 4)
+
+        let badQuantJSONs = [
+            #"{"shards":["ple.safetensors"],"row_count":16,"packed_width":16,"group_size":64,"bits":8,"mode":"mxfp4"}"#,
+            #"{"shards":["ple.safetensors"],"row_count":16,"packed_width":16,"group_size":64,"bits":4,"mode":"mxfp4"}"#,
+            #"{"shards":["ple.safetensors"],"row_count":16,"packed_width":16,"group_size":32,"bits":4,"mode":"mxfp8"}"#,
+            #"{"shards":["ple.safetensors"],"row_count":16,"packed_width":32,"group_size":64,"bits":8,"mode":"mxfp8"}"#,
+            #"{"shards":["ple.safetensors"],"row_count":16,"packed_width":16,"group_size":48,"bits":4,"mode":"affine"}"#,
+            #"{"shards":["ple.safetensors"],"row_count":16,"packed_width":16,"group_size":64,"bits":5,"mode":"affine"}"#,
+        ]
+        for bad in badQuantJSONs {
+            #expect(throws: BasaltError.self) { _ = try CalePLEStoreDescriptor.decode(from: Data(bad.utf8)) }
+        }
+
+        let overflowDesc = CalePLEStoreDescriptor(
+            shards: ["ple-00001.safetensors"], rowCount: 16, packedWidth: Int.max, groupSize: 64
+        )
+        #expect(overflowDesc.embedDim == 0 && overflowDesc.rowWeightBytes == 0 && overflowDesc.rowTotalBytes == 0)
+        #expect(throws: BasaltError.self) { _ = try overflowDesc.validated() }
+
+        let dir = try W44CaleFixtures.makeTempDirectory(tag: "prefix-mismatch")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (desc, _) = try W44CaleFixtures.writeQuantizedPLEShards(
+            in: dir, shardRows: [8], embedDim: 128, groupSize: 64,
+            indexedPrefix: "model.layers.1.ple.ple_embedding.ngram_embedding"
+        )
+        let wrongConfig = NGramRowStoreConfig(
+            tablePrefix: "model.layers.2.ple.ple_embedding.ngram_embedding",
+            quantization: desc.quantization,
+            layerID: 1
+        )
+        #expect(throws: BasaltError.self) {
+            _ = try NGramRowStore(calePLEStore: desc, rootDirectory: dir, config: wrongConfig)
+        }
+    }
 }
