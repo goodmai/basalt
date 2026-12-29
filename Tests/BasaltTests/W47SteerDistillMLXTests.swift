@@ -57,7 +57,7 @@ private func forwardTotalLoss(
     model.train(true)
     defer { model.train(wasTraining) }
     let logits = model(batch.inputs)
-    let loss = SteerDistillLoss.compute(
+    let loss = MLXSteerDistillLoss.compute(
         studentLogits: logits, targets: batch.targets, masks: batch.masks, teachers: batch.teachers, config: config
     ).totalLoss
     eval(loss)
@@ -197,9 +197,9 @@ extension W47SteerDistillMLXTests {
         let pLogits = MLXArray([Float(2.0), -0.5, 1.25, -3.5, -6.0]).reshaped(1, 5)
         let qLogits = MLXArray([Float(1.1), 0.75, -0.4, -2.0, -4.5]).reshaped(1, 5)
         let shiftedP = pLogits + MLXArray(Float(7.5))
-        let selfKL = SteerDistillLoss.fullVocabForwardKL(steeredLogits: pLogits, studentLogits: pLogits)
-        let shiftedKL = SteerDistillLoss.fullVocabForwardKL(steeredLogits: pLogits, studentLogits: shiftedP)
-        let diffKL = SteerDistillLoss.fullVocabForwardKL(steeredLogits: pLogits, studentLogits: qLogits)
+        let selfKL = MLXSteerDistillLoss.fullVocabForwardKL(steeredLogits: pLogits, studentLogits: pLogits)
+        let shiftedKL = MLXSteerDistillLoss.fullVocabForwardKL(steeredLogits: pLogits, studentLogits: shiftedP)
+        let diffKL = MLXSteerDistillLoss.fullVocabForwardKL(steeredLogits: pLogits, studentLogits: qLogits)
         eval(selfKL, shiftedKL, diffKL)
         #expect(selfKL.item(Float.self) == 0.0)
         #expect(abs(shiftedKL.item(Float.self)) < 1e-6)
@@ -209,17 +209,17 @@ extension W47SteerDistillMLXTests {
         #expect(diffKL.item(Float.self) > 0.0 && abs(Double(diffKL.item(Float.self)) - oracle) < 1e-5)
 
         let perturbedTail = MLXArray([Float(1.1), 0.75, -0.4, -2.0, -9.5]).reshaped(1, 5)
-        let tailKL = SteerDistillLoss.fullVocabForwardKL(steeredLogits: pLogits, studentLogits: perturbedTail)
+        let tailKL = MLXSteerDistillLoss.fullVocabForwardKL(steeredLogits: pLogits, studentLogits: perturbedTail)
         eval(tailKL)
         let tailOracle = referenceForwardKLDouble(
             steered: [2.0, -0.5, 1.25, -3.5, -6.0], student: [1.1, 0.75, -0.4, -2.0, -9.5]
         )
         #expect(abs(Double(tailKL.item(Float.self)) - tailOracle) < 1e-5 && tailKL.item(Float.self) > diffKL.item(Float.self))
 
-        let bf16Self = SteerDistillLoss.fullVocabForwardKL(
+        let bf16Self = MLXSteerDistillLoss.fullVocabForwardKL(
             steeredLogits: pLogits.asType(.bfloat16), studentLogits: pLogits.asType(.bfloat16)
         )
-        let nanKL = SteerDistillLoss.fullVocabForwardKL(
+        let nanKL = MLXSteerDistillLoss.fullVocabForwardKL(
             steeredLogits: MLXArray([Float.nan, 0.0, 1.0]).reshaped(1, 3),
             studentLogits: MLXArray([Float(0.0), 1.0, 2.0]).reshaped(1, 3)
         )

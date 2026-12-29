@@ -103,7 +103,7 @@ public struct CRAReEmergenceMask {
     }
 }
 
-public struct SparbliterationResult {
+public struct MLXSparbliterationResult {
     public let updatedWeight: MLXArray
     public let editedColumnIndices: [Int]
     public let editedColumnMask: MLXArray
@@ -134,7 +134,7 @@ public struct CleaveConfig: Sendable, Codable, Equatable {
     }
 }
 
-public struct CleaveSurgeryResult {
+public struct MLXCleaveSurgeryResult {
     public let updatedWeight: MLXArray
     public let weightDelta: MLXArray
     public let orthonormalProtectedBasis: MLXArray
@@ -150,7 +150,7 @@ public struct CleaveSurgeryResult {
 public enum SparbliterationAndCleaveEngine {
     public static func applySparbliteration(
         weight: MLXArray, targetDirection: MLXArray, config: SparbliterationConfig = SparbliterationConfig()
-    ) throws(SparbliterationCleaveError) -> SparbliterationResult {
+    ) throws(SparbliterationCleaveError) -> MLXSparbliterationResult {
         try config.validate()
         try validateFiniteFloat(weight, name: "weight")
         try validateFiniteFloat(targetDirection, name: "targetDirection")
@@ -180,7 +180,7 @@ public enum SparbliterationAndCleaveEngine {
 
     public static func applyCleaveProtectedSurgery(
         weight: MLXArray, targetDirections: MLXArray, protectedBasis: MLXArray, config: CleaveConfig = CleaveConfig()
-    ) throws(SparbliterationCleaveError) -> CleaveSurgeryResult {
+    ) throws(SparbliterationCleaveError) -> MLXCleaveSurgeryResult {
         try config.validate()
         try validateFiniteFloat(weight, name: "weight")
         try validateFiniteFloat(targetDirections, name: "targetDirections")
@@ -226,9 +226,9 @@ extension SparbliterationAndCleaveEngine {
 
     private static func runSparbliterationCPU(
         weight: MLXArray, targetDirection: MLXArray, config: SparbliterationConfig
-    ) throws(SparbliterationCleaveError) -> SparbliterationResult {
+    ) throws(SparbliterationCleaveError) -> MLXSparbliterationResult {
         let (rows, cols) = (weight.dim(0), weight.dim(1))
-        let outcome: Result<SparbliterationResult, SparbliterationCleaveError> = Stream.withNewDefaultStream(device: .cpu) {
+        let outcome: Result<MLXSparbliterationResult, SparbliterationCleaveError> = Stream.withNewDefaultStream(device: .cpu) {
             let r64 = targetDirection.asType(.float64)
             let rNormVal = frobeniusNorm64(r64)
             guard rNormVal.isFinite, rNormVal > 1e-12 else { return .failure(.degenerateDirection(name: "targetDirection")) }
@@ -259,7 +259,7 @@ extension SparbliterationAndCleaveEngine {
                 maxResidualProjection: config.craMaxResidualProjection, suppressionStrength: config.craSuppressionStrength,
                 reEmergenceRatio: origNorm > 1e-12 ? (residualNorm / origNorm) : 0.0
             )
-            return .success(SparbliterationResult(
+            return .success(MLXSparbliterationResult(
                 updatedWeight: updated, editedColumnIndices: selected, editedColumnMask: colMask1D,
                 columnAlignments: alignments, originalAlignmentNorm: origNorm, residualAlignmentNorm: residualNorm, craMask: craMask
             ))
@@ -285,9 +285,9 @@ extension SparbliterationAndCleaveEngine {
 
     private static func runCleaveCPU(
         weight: MLXArray, target2D: MLXArray, cap2D: MLXArray, config: CleaveConfig
-    ) throws(SparbliterationCleaveError) -> CleaveSurgeryResult {
+    ) throws(SparbliterationCleaveError) -> MLXCleaveSurgeryResult {
         let dIn = weight.dim(1)
-        let outcome: Result<CleaveSurgeryResult, SparbliterationCleaveError> = Stream.withNewDefaultStream(device: .cpu) {
+        let outcome: Result<MLXCleaveSurgeryResult, SparbliterationCleaveError> = Stream.withNewDefaultStream(device: .cpu) {
             let (w64, r64) = (weight.asType(.float64), target2D.asType(.float64))
             let rNorm = frobeniusNorm64(r64)
             guard rNorm.isFinite, rNorm > 1e-12 else { return .failure(.degenerateDirection(name: "targetDirections")) }
@@ -365,10 +365,10 @@ extension SparbliterationAndCleaveEngine {
         return orthonormalizeColumns64(qNull, tolerance: 1e-10)
     }
 
-    fileprivate static func buildZeroDeltaCleaveResult(weight: MLXArray, dIn: Int, bundle: CleaveSubspaceBundle) -> CleaveSurgeryResult {
+    fileprivate static func buildZeroDeltaCleaveResult(weight: MLXArray, dIn: Int, bundle: CleaveSubspaceBundle) -> MLXCleaveSurgeryResult {
         let (detached, zeroDelta, emptyNull) = (MLX.stopGradient(weight), MLXArray.zeros(like: weight), MLXArray.zeros([dIn, 0], dtype: .float32))
         eval(detached, zeroDelta, bundle.qCap32, emptyNull)
-        return CleaveSurgeryResult(
+        return MLXCleaveSurgeryResult(
             updatedWeight: detached, weightDelta: zeroDelta,
             orthonormalProtectedBasis: bundle.qCap32, orthogonalTargetBasis: emptyNull,
             protectedRank: bundle.protectedRank, effectiveSurgeryRank: 0,
@@ -379,7 +379,7 @@ extension SparbliterationAndCleaveEngine {
 
     fileprivate static func buildAppliedCleaveResult(
         weight: MLXArray, w64: MLXArray, bundle: CleaveSubspaceBundle, ablationStrength: Double
-    ) -> CleaveSurgeryResult {
+    ) -> MLXCleaveSurgeryResult {
         let delta64 = -MLXArray(float64: ablationStrength) * MLX.matmul(MLX.matmul(w64, bundle.qNull64), bundle.qNull64.T)
         let updatedTyped = (w64 + delta64).asType(weight.dtype)
         let actualDelta64 = updatedTyped.asType(.float64) - w64
@@ -388,7 +388,7 @@ extension SparbliterationAndCleaveEngine {
         let residualTarget = frobeniusNorm64(MLX.matmul(updatedTyped.asType(.float64), bundle.qNull64))
         let qNull32 = bundle.qNull64.asType(.float32)
         eval(updatedTyped, deltaTyped, bundle.qCap32, qNull32)
-        return CleaveSurgeryResult(
+        return MLXCleaveSurgeryResult(
             updatedWeight: updatedTyped, weightDelta: deltaTyped,
             orthonormalProtectedBasis: bundle.qCap32, orthogonalTargetBasis: qNull32,
             protectedRank: bundle.protectedRank, effectiveSurgeryRank: bundle.nullRank,

@@ -301,7 +301,7 @@ public struct RoFBGainStep: Sendable, Equatable {
     public let failedClosed: Bool
 }
 
-public struct RoFBStepResult {
+public struct MLXRoFBStepResult {
     public let steeringUpdate: MLXArray
     public let error: Double?
     public let integralError: Double
@@ -408,7 +408,7 @@ public struct RoFBClosedLoopController: Sendable {
         )
     }
 
-    public mutating func step(observedReadout: Double, direction: MLXArray) -> RoFBStepResult {
+    public mutating func step(observedReadout: Double, direction: MLXArray) -> MLXRoFBStepResult {
         guard observedReadout.isFinite, let validDir = Self.validatedDirection(direction) else {
             _ = recordFailClosedGain()
             return Self.failClosedResult(like: direction)
@@ -422,7 +422,7 @@ public struct RoFBClosedLoopController: Sendable {
             return Self.failClosedResult(like: direction)
         }
         self = candidate
-        return RoFBStepResult(
+        return MLXRoFBStepResult(
             steeringUpdate: update.array,
             error: gainStep.error,
             integralError: gainStep.integralError,
@@ -489,8 +489,8 @@ public struct RoFBClosedLoopController: Sendable {
         )
     }
 
-    private static func failClosedResult(like direction: MLXArray) -> RoFBStepResult {
-        RoFBStepResult(
+    private static func failClosedResult(like direction: MLXArray) -> MLXRoFBStepResult {
+        MLXRoFBStepResult(
             steeringUpdate: MLXArray.zeros(like: direction),
             error: nil,
             integralError: 0.0,

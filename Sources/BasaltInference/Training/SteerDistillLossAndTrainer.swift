@@ -341,7 +341,7 @@ public struct SteerDistillStepResult {
     public let didApplyOptimizerUpdate, hasFiniteGradients: Bool
 }
 
-public enum SteerDistillLoss {
+public enum MLXSteerDistillLoss {
     public static func fullVocabForwardKL(steeredLogits: MLXArray, studentLogits: MLXArray) -> MLXArray {
         let lp = MLXNN.logSoftmax(stopGradient(steeredLogits).asType(.float32), axis: -1)
         let lq = MLXNN.logSoftmax(studentLogits.asType(.float32), axis: -1)
@@ -408,7 +408,7 @@ public enum SteerDistillLoss {
     }
 }
 
-extension SteerDistillLoss {
+extension MLXSteerDistillLoss {
     static func validateBatch(
         _ batch: SteerDistillBatch, config: SteerDistillLossConfig
     ) throws(SteerDistillError) -> (batchSize: Int, seqLen: Int, expectedVocab: Int?) {
@@ -484,7 +484,7 @@ public enum SteerDistillStepRunner {
         model: Model, batch: SteerDistillBatch, config: SteerDistillLossConfig = .init(),
         optimizer: (any Optimizer)? = nil, forwardLogits: @escaping SteerDistillForwardFn<Model>
     ) throws(SteerDistillError) -> SteerDistillStepResult {
-        let validated = try SteerDistillLoss.validateBatch(batch, config: config)
+        let validated = try MLXSteerDistillLoss.validateBatch(batch, config: config)
         return try withTypedTrainingMode(model) { () throws(SteerDistillError) -> SteerDistillStepResult in
             eval(model)
             let packed = packStepArrays(batch)
@@ -568,7 +568,7 @@ extension SteerDistillStepRunner {
     ) -> [MLXArray] {
         let masks = SteerDistillMasks(assistantMask: args[2], steeredMask: args[3], ceMask: args[4])
         let teachers = SteerDistillTeacherLogits(steeredLogits: packed.steeredIdx.map { args[$0] }, referenceLogits: packed.refIdx.map { args[$0] })
-        let loss = SteerDistillLoss.compute(studentLogits: logits, targets: args[1], masks: masks, teachers: teachers, config: config)
+        let loss = MLXSteerDistillLoss.compute(studentLogits: logits, targets: args[1], masks: masks, teachers: teachers, config: config)
         return [
             loss.totalLoss, stopGradient(loss.fklLoss), stopGradient(loss.ceLoss), stopGradient(loss.retentionKLLoss),
             stopGradient(loss.fklTurnsUsed), stopGradient(loss.fklTokenCount), stopGradient(loss.ceTokenCount),

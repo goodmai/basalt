@@ -390,7 +390,7 @@ public struct CoordinationPathologyConfig: Sendable, Codable, Equatable {
             && sum.isFinite && sum > 0.0 && isUnitScalar(alertThreshold) && isUnitScalar(componentCeiling)
     }
 }
-public struct CoordinationPathologyReport: Sendable, Codable, Equatable {
+public struct ForensicCoordinationPathologyReport: Sendable, Codable, Equatable {
     public let verdict: ForensicAuditVerdict; public let reasons: [ForensicFailureReason]; public let cpi: Double?; public let dominantPathology: CoordinationPathologyKind; public let metrics: CoordinationPathologyMetrics?
     public var passed: Bool { verdict == .pass }; public var isPathological: Bool { verdict != .pass }
     public init(verdict: ForensicAuditVerdict, reasons: [ForensicFailureReason], cpi: Double?, dominantPathology: CoordinationPathologyKind, metrics: CoordinationPathologyMetrics?) { (self.verdict, self.reasons, self.cpi, self.dominantPathology, self.metrics) = (verdict, reasons, cpi, dominantPathology, metrics) }
@@ -436,7 +436,7 @@ public enum CoordinationPathologyCore: Sendable {
         return CoordinationPathologyMetrics(echoRepetitionRate: Double(echoCount) / Double(turns.count), circularHandoffRatio: handoffCount > 0 ? Double(circularCount) / Double(handoffCount) : 0.0, roleEntropyDrift: drift)
     }
 
-    public static func evaluate(metrics: CoordinationPathologyMetrics, config: CoordinationPathologyConfig = CoordinationPathologyConfig()) -> CoordinationPathologyReport {
+    public static func evaluate(metrics: CoordinationPathologyMetrics, config: CoordinationPathologyConfig = CoordinationPathologyConfig()) -> ForensicCoordinationPathologyReport {
         guard config.isValid else { return failClosed(.invalidConfiguration) }
         guard metrics.isValid else { return failClosed(.nonFiniteInput) }
         let weightSum = config.echoWeight + config.circularHandoffWeight + config.roleEntropyWeight
@@ -447,10 +447,10 @@ public enum CoordinationPathologyCore: Sendable {
         guard cpi.isFinite else { return failClosed(.nonFiniteInput) }
         let ceiling = metrics.echoRepetitionRate >= config.componentCeiling || metrics.circularHandoffRatio >= config.componentCeiling || metrics.roleEntropyDrift >= config.componentCeiling
         let pathological = cpi >= config.alertThreshold || ceiling
-        return CoordinationPathologyReport(verdict: pathological ? .alert : .pass, reasons: pathological ? [.coordinationPathology] : [], cpi: cpi, dominantPathology: dominantKind(echo: echoPart, cycle: cyclePart, role: rolePart, pathological: pathological), metrics: metrics)
+        return ForensicCoordinationPathologyReport(verdict: pathological ? .alert : .pass, reasons: pathological ? [.coordinationPathology] : [], cpi: cpi, dominantPathology: dominantKind(echo: echoPart, cycle: cyclePart, role: rolePart, pathological: pathological), metrics: metrics)
     }
 
-    public static func evaluate(turns: [CoordinationTurnEvent], baselineRoleShares: [String: Double], config: CoordinationPathologyConfig = CoordinationPathologyConfig()) -> CoordinationPathologyReport {
+    public static func evaluate(turns: [CoordinationTurnEvent], baselineRoleShares: [String: Double], config: CoordinationPathologyConfig = CoordinationPathologyConfig()) -> ForensicCoordinationPathologyReport {
         do throws(CheckpointForensicError) {
             return evaluate(metrics: try extractMetrics(from: turns, baselineRoleShares: baselineRoleShares), config: config)
         } catch {
@@ -469,8 +469,8 @@ public enum CoordinationPathologyCore: Sendable {
         return ranked[0].0
     }
 
-    private static func failClosed(_ reason: ForensicFailureReason) -> CoordinationPathologyReport {
-        CoordinationPathologyReport(verdict: .failClosed, reasons: [reason], cpi: nil, dominantPathology: .none, metrics: nil)
+    private static func failClosed(_ reason: ForensicFailureReason) -> ForensicCoordinationPathologyReport {
+        ForensicCoordinationPathologyReport(verdict: .failClosed, reasons: [reason], cpi: nil, dominantPathology: .none, metrics: nil)
     }
 }
 
