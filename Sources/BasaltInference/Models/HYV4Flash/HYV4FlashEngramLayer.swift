@@ -5,7 +5,7 @@ import MLXLMCommon
 import MLXNN
 
 public struct HYV4FlashEngramHashSpec: Sendable, Equatable {
-    public static let defaultPrimeBase = 257
+    public static let defaultPrimeBase = HYV4FlashEngramLayout.defaultPrimeBase
     private var layerIndex: Int?
     private var vocabularySize = 120_818
     private var multipliers: [UInt64] = []
@@ -128,25 +128,11 @@ extension HYV4FlashEngramHashSpec {
     }
 
     public static func isPrime(_ value: Int) -> Bool {
-        if value < 2 { return false }
-        if value % 2 == 0 { return value == 2 }
-        var divisor = 3
-        while divisor <= value / divisor {
-            if value % divisor == 0 { return false }
-            divisor += 2
-        }
-        return true
+        HYV4FlashEngramLayout.isPrime(value)
     }
 
     public static func nextPrime(atOrAbove start: Int) -> Int {
-        var candidate = max(2, start)
-        if candidate > 2 && candidate % 2 == 0 {
-            candidate += 1
-        }
-        while !isPrime(candidate) {
-            candidate += candidate == 2 ? 1 : 2
-        }
-        return candidate
+        HYV4FlashEngramLayout.nextPrime(atOrAbove: start)
     }
 
     public static func defaultHeadVocabSizes(
@@ -154,20 +140,9 @@ extension HYV4FlashEngramHashSpec {
         layerZeroBasedIndex: Int,
         baseSize: Int = defaultPrimeBase
     ) -> [Int] {
-        guard totalHeads > 0 else { return [] }
-        let skipCount = max(0, layerZeroBasedIndex) * totalHeads
-        var current = max(2, baseSize)
-        for _ in 0 ..< skipCount {
-            current = nextPrime(atOrAbove: current) + 1
-        }
-        var sizes: [Int] = []
-        sizes.reserveCapacity(totalHeads)
-        for _ in 0 ..< totalHeads {
-            let prime = nextPrime(atOrAbove: current)
-            sizes.append(prime)
-            current = prime + 1
-        }
-        return sizes
+        HYV4FlashEngramLayout.defaultHeadVocabSizes(
+            totalHeads: totalHeads, layerZeroBasedIndex: layerZeroBasedIndex, baseSize: baseSize
+        )
     }
 
     public static func resolveHeadVocabSizes(

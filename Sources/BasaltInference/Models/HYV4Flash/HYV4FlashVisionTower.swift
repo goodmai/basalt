@@ -207,14 +207,14 @@ package final class HYV4FlashVisionAttention: Module {
         self._oProj.wrappedValue = Linear(config.hiddenSize, config.hiddenSize, bias: true)
     }
 
-    package func callAsFunction(_ hiddenStates: MLXArray, cos: MLXArray, sin: MLXArray) -> MLXArray {
+    package func callAsFunction(_ hiddenStates: MLXArray, rotation: (cos: MLXArray, sin: MLXArray)?) -> MLXArray {
         let batch = hiddenStates.dim(0)
         let seqLen = hiddenStates.dim(1)
         let qRaw = qProj(hiddenStates).reshaped(batch, seqLen, numHeads, headDim).transposed(0, 2, 1, 3)
         let kRaw = kProj(hiddenStates).reshaped(batch, seqLen, numHeads, headDim).transposed(0, 2, 1, 3)
         let v = vProj(hiddenStates).reshaped(batch, seqLen, numHeads, headDim).transposed(0, 2, 1, 3)
-        let q = HYV4FlashVisionRoPE2D.apply(qRaw, cos: cos, sin: sin)
-        let k = HYV4FlashVisionRoPE2D.apply(kRaw, cos: cos, sin: sin)
+        let q = rotation.map { HYV4FlashVisionRoPE2D.apply(qRaw, cos: $0.cos, sin: $0.sin) } ?? qRaw
+        let k = rotation.map { HYV4FlashVisionRoPE2D.apply(kRaw, cos: $0.cos, sin: $0.sin) } ?? kRaw
         let attended = MLXFast.scaledDotProductAttention(
             queries: q,
             keys: k,
@@ -253,8 +253,8 @@ package final class HYV4FlashVisionBlock: Module {
         self._mlp.wrappedValue = HYV4FlashVisionMLP(config)
     }
 
-    package func callAsFunction(_ hiddenStates: MLXArray, cos: MLXArray, sin: MLXArray) -> MLXArray {
-        let afterAttn = hiddenStates + selfAttn(inputLayerNorm(hiddenStates), cos: cos, sin: sin)
+    package func callAsFunction(_ hiddenStates: MLXArray, rotation: (cos: MLXArray, sin: MLXArray)?) -> MLXArray {
+        let afterAttn = hiddenStates + selfAttn(inputLayerNorm(hiddenStates), rotation: rotation)
         return afterAttn + mlp(postAttentionLayerNorm(afterAttn))
     }
 }
@@ -263,7 +263,7 @@ package final class HYV4FlashVisionPerceiver: Module {
     package let spatialMergeSize: Int
     package let textHiddenSize: Int
 
-    @ModuleInfo(key: "norm") package var norm: LayerNorm
+    @ModuleInfo(key: "norm") package var norm: RMSNorm
     @ModuleInfo(key: "proj_0") package var proj0: Linear
     @ModuleInfo(key: "proj_1") package var proj1: Linear
     @ParameterInfo(key: "image_newline") package var imageNewline: MLXArray
@@ -273,9 +273,9 @@ package final class HYV4FlashVisionPerceiver: Module {
         self.spatialMergeSize = merge
         self.textHiddenSize = textHiddenSize
         let mergedDim = visionConfig.hiddenSize * merge * merge
-        self._norm.wrappedValue = LayerNorm(dimensions: visionConfig.hiddenSize, eps: visionConfig.layerNormEps)
-        self._proj0.wrappedValue = Linear(mergedDim, textHiddenSize, bias: true)
-        self._proj1.wrappedValue = Linear(textHiddenSize, textHiddenSize, bias: true)
+        self._norm.wrappedValue = RMSNorm(dimensions: visionConfig.hiddenSize, eps: visionConfig.layerNormEps)
+        self._proj0.wrappedValue = Linear(mergedDim, mergedDim, bias: true)
+        self._proj1.wrappedValue = Linear(mergedDim, textHiddenSize, bias: true)
         self._imageNewline.wrappedValue = MLXArray.zeros([textHiddenSize])
     }
 
@@ -311,9 +311,10 @@ package final class HYV4FlashVisionPerceiver: Module {
 package final class HYV4FlashVisionTower: Module {
     package let visionConfig: HYV4FlashVisionConfig
     package let textHiddenSize: Int
-    private let rope2D: HYV4FlashVisionRoPE2D
+    private let rope2D: HYV4FlashVisionRoPE2D?
 
     @ModuleInfo(key: "patch_embedding") package var patchEmbedding: Conv2d
+    @ModuleInfo(key: "position_embedding") package var positionEmbedding: Embedding
     @ModuleInfo(key: "blocks") package var blocks: [HYV4FlashVisionBlock]
     @ModuleInfo(key: "perceive") package var perceive: HYV4FlashVisionPerceiver
 
@@ -321,7 +322,9 @@ package final class HYV4FlashVisionTower: Module {
         self.visionConfig = visionConfig
         self.textHiddenSize = textHiddenSize
         let headDim = max(2, visionConfig.hiddenSize / max(1, visionConfig.numAttentionHeads))
-        self.rope2D = HYV4FlashVisionRoPE2D(headDim: headDim, ropeTheta: visionConfig.ropeTheta)
+        self.rope2D = visionConfig.use2DRoPE ? HYV4FlashVisionRoPE2D(headDim: headDim, ropeTheta: visionConfig.ropeTheta) : nil
+        let edge = visionConfig.positionEdge
+        self._positionEmbedding.wrappedValue = Embedding(embeddingCount: edge * edge + 1, dimensions: visionConfig.hiddenSize)
         self._patchEmbedding.wrappedValue = Conv2d(
             inputChannels: 3,
             outputChannels: visionConfig.hiddenSize,
@@ -347,12 +350,34 @@ package final class HYV4FlashVisionTower: Module {
             patchCols: patchMap.dim(2),
             gridTHW: gridTHW
         )
-        let (cos, sin) = rope2D.sinCos(rows: rows, cols: cols)
-        var hidden = patchMap.reshaped(batch, rows * cols, visionConfig.hiddenSize)
+        let rotation = rope2D?.sinCos(rows: rows, cols: cols)
+        let positions = patchPositions(rows: rows, cols: cols)
+        var hidden = patchMap.reshaped(batch, rows * cols, visionConfig.hiddenSize) + positions.asType(patchMap.dtype)
         for block in blocks {
-            hidden = block(hidden, cos: cos, sin: sin)
+            hidden = block(hidden, rotation: rotation)
         }
         return perceive(hidden, patchRows: rows, patchCols: cols)
+    }
+
+    package func patchPositions(rows: Int, cols: Int) -> MLXArray {
+        let edge = visionConfig.positionEdge
+        let grid = positionEmbedding.weight[1...].reshaped(edge, edge, visionConfig.hiddenSize).asType(.float32)
+        let vertical = interpolate(grid, axis: 0, count: rows)
+        return interpolate(vertical, axis: 1, count: cols).reshaped(1, rows * cols, visionConfig.hiddenSize)
+    }
+
+    private func interpolate(_ grid: MLXArray, axis: Int, count: Int) -> MLXArray {
+        let edge = grid.dim(axis)
+        guard count != edge else { return grid }
+        let scale = Float(Double(edge) / (Double(count) + 0.1))
+        let centers = MLXArray(0 ..< count).asType(.float32) + Float(0.5)
+        let sample = MLX.clip(centers * scale - Float(0.5), min: Float(0), max: Float(edge - 1))
+        let start = MLX.floor(sample)
+        let low = start.asType(.int32)
+        let high = MLX.minimum(low + Int32(1), Int32(edge - 1))
+        let weight = (sample - start).reshaped(axis == 0 ? [count, 1, 1] : [1, count, 1])
+        let first = grid.take(low, axis: axis)
+        return first + weight * (grid.take(high, axis: axis) - first)
     }
 
     package static func sanitizeVisionWeights(
@@ -363,7 +388,7 @@ package final class HYV4FlashVisionTower: Module {
         sanitized.reserveCapacity(weights.count)
         for rawKey in weights.keys.sorted() {
             guard let value = weights[rawKey] else { continue }
-            guard let mappedKey = remapVisionKey(rawKey) else { continue }
+            let mappedKey = remapVisionKey(rawKey)
             sanitized[mappedKey] = sanitizeVisionTensor(
                 key: mappedKey,
                 value: value,
@@ -400,12 +425,10 @@ package final class HYV4FlashVisionTower: Module {
         return (patchRows, patchCols)
     }
 
-    private static func remapVisionKey(_ rawKey: String) -> String? {
+    private static func remapVisionKey(_ rawKey: String) -> String {
         guard rawKey.hasPrefix("vit.") else { return rawKey }
-        if rawKey.hasPrefix("vit.embeddings.position_embedding") {
-            return nil
-        }
         let remaps: [(String, String)] = [
+            ("vit.embeddings.position_embedding.", "vit.position_embedding."),
             ("vit.embeddings.patch_embedding.", "vit.patch_embedding."),
             ("vit.layers.", "vit.blocks."),
             ("vit.perceive.proj.0.", "vit.perceive.proj_0."),

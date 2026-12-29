@@ -379,3 +379,66 @@ private extension W45HYV4FlashConverterPolicyTests {
         }
     }
 }
+
+extension W45HYV4FlashConverterPolicyTests {
+    @Test("Vision header checks cover all 441 Tencent tensors and reject independently resized tensors")
+    func auditVisionCheckpointShapes() throws {
+        let config = Self.makeLiveConfig()
+        var tensors = [
+            Self.spec("vit.embeddings.patch_embedding.weight", "BF16", [1152, 3, 16, 16]),
+            Self.spec("vit.embeddings.patch_embedding.bias", "BF16", [1152]),
+            Self.spec("vit.embeddings.position_embedding.weight", "BF16", [16385, 1152]),
+            Self.spec("vit.perceive.norm.weight", "BF16", [1152]),
+            Self.spec("vit.perceive.proj.0.weight", "BF16", [4608, 1152, 2, 2]),
+            Self.spec("vit.perceive.proj.0.bias", "BF16", [4608]),
+            Self.spec("vit.perceive.proj.2.weight", "BF16", [3072, 4608, 1, 1]),
+            Self.spec("vit.perceive.proj.2.bias", "BF16", [3072]),
+            Self.spec("vit.perceive.image_newline", "BF16", [3072])
+        ]
+        for layer in 0 ..< 27 {
+            for (name, shape) in Self.visionBlocks {
+                let key = "vit.layers.\(layer).\(name)"
+                tensors.append(Self.spec(key + ".weight", "BF16", shape))
+                tensors.append(Self.spec(key + ".bias", "BF16", [shape[0]]))
+            }
+        }
+        let audit = HYV4FlashConverterPolicyCore.auditSafetensorsHeaders(tensors, config: config)
+        try #require(audit.passed && audit.totalTensors == 441 && audit.matchedTensors == 441)
+        #expect(audit.visionTotalBytes == 933_258_720)
+        for tensor in tensors {
+            var wrong = tensor.shape
+            wrong[0] += 1
+            let bad = Self.spec(tensor.name, "BF16", wrong)
+            let result = HYV4FlashConverterPolicyCore.auditSafetensorsHeaders([bad], config: config)
+            #expect(!result.passed && result.matchedTensors == 0, "\(bad.name)")
+        }
+    }
+
+    private static let visionBlocks = [
+        ("input_layernorm", [1152]), ("post_attention_layernorm", [1152]),
+        ("self_attn.q_proj", [1152, 1152]), ("self_attn.k_proj", [1152, 1152]),
+        ("self_attn.v_proj", [1152, 1152]), ("self_attn.o_proj", [1152, 1152]),
+        ("mlp.dense_h_to_4h", [4304, 1152]), ("mlp.dense_4h_to_h", [1152, 4304])
+    ]
+
+    @Test("Vision audit accepts mapped shapes, rejects unknown keys, invalid block indices and overflowing totals")
+    func auditMappedVisionHeaders() {
+        let config = Self.makeLiveConfig()
+        let mapped = [
+            Self.spec("vit.patch_embedding.weight", "BF16", [1152, 16, 16, 3]),
+            Self.spec("vit.position_embedding.weight", "BF16", [16385, 1152]),
+            Self.spec("vit.blocks.26.mlp.dense_h_to_4h.weight", "BF16", [4304, 1152]),
+            Self.spec("vit.perceive.proj_0.weight", "BF16", [4608, 4608]),
+            Self.spec("vit.perceive.proj_1.weight", "BF16", [3072, 4608])
+        ]
+        let valid = HYV4FlashConverterPolicyCore.auditSafetensorsHeaders(mapped, config: config)
+        #expect(valid.passed && valid.matchedTensors == mapped.count)
+        for bad in ["vit.perceive.norm.bias", "vit.layers.27.input_layernorm.weight", "vit.blocks.-1.self_attn.k_proj.bias"] {
+            let item = Self.spec(bad, "BF16", [1152])
+            #expect(!HYV4FlashConverterPolicyCore.auditSafetensorsHeaders([item], config: config).passed)
+        }
+        let huge = Self.spec("vit.patch_embedding.bias", "U8", [Int.max])
+        let overflow = HYV4FlashConverterPolicyCore.auditSafetensorsHeaders([huge] + mapped, config: config)
+        #expect(!overflow.passed && overflow.violations.contains { $0.contains("byte count overflow") })
+    }
+}

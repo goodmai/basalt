@@ -133,7 +133,21 @@ public struct HYV4FlashVisionConfig: Codable, Sendable, Equatable {
     public var patchSize: Int = 16
     public var spatialMergeSize: Int = 2
     public var ropeTheta: Float = 10_000
-    public var layerNormEps: Float = 1e-6
+    public var use2DRoPE = false
+    public var layerNormEps: Float = 1e-5
+    package var positionEdge: Int { maxResolution / max(1, patchSize) }
+
+    var validPatchShapes: Bool {
+        guard patchSize > 0, maxResolution <= 65_536, positionEdge > 0, hiddenSize > 0, spatialMergeSize > 0 else { return false }
+        let limit = Int(Int32.max)
+        guard positionEdge * positionEdge + 1 <= limit / hiddenSize,
+              spatialMergeSize <= positionEdge else { return false }
+        let mergeArea = spatialMergeSize * spatialMergeSize
+        guard hiddenSize <= limit / mergeArea else { return false }
+        let merged = hiddenSize * mergeArea
+        return merged <= limit / merged && patchSize * patchSize <= limit / hiddenSize / 3
+    }
+
     public var minResolution: Int = 512
     public var maxResolution: Int = 2048
     public var imageStartTokenId: Int = 120118
@@ -149,6 +163,7 @@ public struct HYV4FlashVisionConfig: Codable, Sendable, Equatable {
         case numHiddenLayers = "num_hidden_layers", numAttentionHeads = "num_attention_heads"
         case patchSize = "patch_size", spatialMergeSize = "spatial_merge_size"
         case ropeTheta = "rope_theta", layerNormEps = "layer_norm_eps"
+        case use2DRoPE = "use_2d_rope"
         case minResolution = "min_resolution", maxResolution = "max_resolution"
         case imageStartTokenId = "image_start_token_id", imageEndTokenId = "image_end_token_id"
         case imageTokenId = "image_token_id", imageNewlineTokenId = "image_newline_token_id"
@@ -171,7 +186,8 @@ public struct HYV4FlashVisionConfig: Codable, Sendable, Equatable {
         patchSize = try c.decodeIfPresent(Int.self, forKey: .patchSize) ?? 16
         spatialMergeSize = try c.decodeIfPresent(Int.self, forKey: .spatialMergeSize) ?? 2
         ropeTheta = try c.decodeIfPresent(Float.self, forKey: .ropeTheta) ?? a.decodeIfPresent(Float.self, forKey: .rope2DTheta) ?? 10_000
-        layerNormEps = try c.decodeIfPresent(Float.self, forKey: .layerNormEps) ?? a.decodeIfPresent(Float.self, forKey: .rmsNormEps) ?? 1e-6
+        use2DRoPE = try c.decodeIfPresent(Bool.self, forKey: .use2DRoPE) ?? false
+        layerNormEps = try c.decodeIfPresent(Float.self, forKey: .layerNormEps) ?? a.decodeIfPresent(Float.self, forKey: .rmsNormEps) ?? 1e-5
         minResolution = try c.decodeIfPresent(Int.self, forKey: .minResolution) ?? a.decodeIfPresent(Int.self, forKey: .minImageSize) ?? 512
         maxResolution = try c.decodeIfPresent(Int.self, forKey: .maxResolution) ?? a.decodeIfPresent(Int.self, forKey: .maxImageSize) ?? a.decodeIfPresent(Int.self, forKey: .anyresMaxImageSize) ?? 2048
         imageStartTokenId = try c.decodeIfPresent(Int.self, forKey: .imageStartTokenId) ?? a.decodeIfPresent(Int.self, forKey: .visionStartTokenId) ?? 120118
@@ -507,7 +523,7 @@ extension HYV4FlashConfiguration {
             guard vis.hiddenSize > 0, vis.intermediateSize > 0, vis.numHiddenLayers > 0, vis.numAttentionHeads > 0,
                   vis.hiddenSize.isMultiple(of: vis.numAttentionHeads), vis.patchSize > 0, vis.spatialMergeSize > 0,
                   vis.ropeTheta.isFinite, vis.ropeTheta > 0, vis.layerNormEps.isFinite, vis.layerNormEps > 0,
-                  vis.minResolution > 0, vis.maxResolution >= vis.minResolution else { throw invalid(path, "invalid vision_config") }
+                  vis.minResolution > 0, vis.maxResolution >= vis.minResolution, vis.validPatchShapes else { throw invalid(path, "invalid vision_config") }
         }
         if let dfly = dflyConfig {
             guard dfly.blockSize > 0, dfly.numLayers > 0, dfly.intermediateSize > 0, dfly.logitCorrectionRank >= 0,
@@ -555,14 +571,10 @@ public enum HYV4FlashGeometryCore {
     }
 
     public static func engramResidentBytes(for engram: HYV4FlashEngramConfig?, bytesPerElement: Int = 2) -> Int64 {
-        guard let engram, !engram.vocabSizesPerHead.isEmpty else { return 0 }
-        let bpe = Int64(max(1, bytesPerElement)), perHeadDim = Int64(max(1, engram.nEmbedPerNgram / max(1, engram.nHeadPerNgram)))
-        let layers = max(1, engram.zeroBasedLayerIDs.count), ngrams = max(1, engram.maxNgramSize - 1)
-        let sumRows = engram.vocabSizesPerHead.reduce(Int64(0)) { $0 + Int64(max(0, $1)) }
-        let count = engram.vocabSizesPerHead.count
-        let mult: Int64 = count == layers * ngrams * engram.nHeadPerNgram ? 1
-            : count == ngrams * engram.nHeadPerNgram ? Int64(layers)
-            : count == ngrams ? Int64(layers * engram.nHeadPerNgram) : 1
-        return sumRows * mult * perHeadDim * bpe
+        guard let engram, !engram.rawLayerIDs.isEmpty else { return 0 }
+        let rows = engram.residentRows()
+        let dimension = max(1, engram.nEmbedPerNgram / max(1, engram.nHeadPerNgram))
+        let elements = Int64(clamping: Int128(rows) * Int128(dimension))
+        return Int64(clamping: Int128(elements) * Int128(max(1, bytesPerElement)))
     }
 }

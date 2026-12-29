@@ -167,7 +167,14 @@ extension HYV4FlashConverterPolicyCore {
             report.passed = false
             return report
         }
+        var totalBytes: Int64 = 0
         for header in headers {
+            let (next, overflow) = totalBytes.addingReportingOverflow(max(0, header.byteSize))
+            guard !overflow else {
+                report.violations.append("safetensors byte count overflow at \(header.name)")
+                break
+            }
+            totalBytes = next
             accumulateSubsystemBytes(header, into: &report)
             let before = report.violations.count
             verifyByteSizeAndDType(header, violations: &report.violations)
@@ -257,7 +264,8 @@ extension HYV4FlashConverterPolicyCore {
     }
 
     static func ceilDiv(_ value: Int, _ divisor: Int) -> Int {
-        divisor > 0 ? (value + divisor - 1) / divisor : value
+        guard divisor > 0 else { return value }
+        return value / divisor + (value % divisor > 0 ? 1 : 0)
     }
 }
 
@@ -343,30 +351,6 @@ extension HYV4FlashConverterPolicyCore {
             "mtp_fusion.gate1": [hidden],
             "mtp_fusion.gate2": [hidden],
         ]
-    }
-
-    private static func verifyVisionTensor(
-        _ header: HYV4FlashTensorHeaderSpec,
-        config: HYV4FlashConfiguration,
-        violations: inout [String]
-    ) -> Bool {
-        guard let vis = config.visionConfig else { return false }
-        if header.name.hasSuffix("patch_embedding.weight") {
-            let oihw = [vis.hiddenSize, 3, vis.patchSize, vis.patchSize]
-            let ohwi = [vis.hiddenSize, vis.patchSize, vis.patchSize, 3]
-            if header.shape != oihw && header.shape != ohwi {
-                violations.append("vision patch_embedding shape \(header.shape) matches neither OIHW \(oihw) nor OHWI \(ohwi)")
-            }
-            return true
-        }
-        if let parsed = parseIndexedSegment(in: header.name, anchor: "layers")
-            ?? parseIndexedSegment(in: header.name, anchor: "blocks") {
-            if !(0 ..< vis.numHiddenLayers).contains(parsed.index) {
-                violations.append("vision layer index \(parsed.index) out of bounds 0..<\(vis.numHiddenLayers) for \(header.name)")
-            }
-            return true
-        }
-        return false
     }
 }
 

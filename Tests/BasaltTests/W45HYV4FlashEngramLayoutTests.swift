@@ -40,6 +40,7 @@ struct W45HYV4FlashEngramLayoutTests {
         let engram = try #require(config.engram)
         #expect(try JSONDecoder().decode(HYV4FlashEngramConfig.self, from: JSONEncoder().encode(engram)) == engram)
         let totals = [164_994_380, 164_999_008, 165_004_086, 165_008_942]
+        #expect(HYV4FlashGeometryCore.engramResidentBytes(for: engram) == 126_721_231_872)
         for (i, layer) in [1, 11, 21, 31].enumerated() {
             var spec = HYV4FlashEngramHashSpec(engram: engram, layerZeroBasedIndex: layer)
             #expect(spec.totalRows == totals[i])
@@ -49,6 +50,23 @@ struct W45HYV4FlashEngramLayoutTests {
             let indices = spec.computeFlatIndices(tokenIds: [1, 42], layerZeroBasedIndex: layer, padTokenId: 91_804)
             #expect(indices == Self.reference[i])
         }
+    }
+
+    @Test
+    func residentEmbeddingBudgetMatchesGeneratedTables() throws {
+        var engram = HYV4FlashEngramConfig()
+        let config = try HYV4FlashConfiguration { $0.engram = engram }.validated()
+        let counts = engram.zeroBasedLayerIDs.sorted().map {
+            HYV4FlashEngramHashSpec(engram: engram, layerZeroBasedIndex: $0).totalRows
+        }
+        #expect(counts == [6396, 24084, 43758, 64794])
+        let memory = HYV4FlashGeometryCore.kvCacheFootprint(for: config, contextTokens: 0, mmapEngram: false)
+        #expect(memory.totalGPURAMBytes == Int64(counts.reduce(0, +)) * 96 * 2)
+        #expect(HYV4FlashGeometryCore.kvCacheFootprint(for: config, contextTokens: 0).totalGPURAMBytes == 0)
+        engram.vocabSizesPerHead = [10_312_000, 10_312_000]
+        #expect(HYV4FlashGeometryCore.engramResidentBytes(for: engram, bytesPerElement: .max) == .max)
+        engram.rawLayerIDs = []
+        #expect(HYV4FlashGeometryCore.engramResidentBytes(for: engram) == 0)
     }
 
     @Test

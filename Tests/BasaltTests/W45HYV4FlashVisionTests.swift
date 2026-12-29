@@ -137,6 +137,7 @@ struct W45HYV4FlashVisionTests {
         let config = W45HYV4FlashVisionFixtures.tinyConfig()
         let cOut = config.hiddenSize
         let patch = config.patchSize
+        let merged = cOut * 4
         var rawValues = [Float](repeating: 0, count: cOut * 3 * patch * patch)
         for co in 0 ..< cOut {
             for ci in 0 ..< 3 {
@@ -150,10 +151,10 @@ struct W45HYV4FlashVisionTests {
         let expectedPatchShape = [cOut, patch, patch, 3]
         let rawWeights: [String: MLXArray] = [
             "vit.embeddings.patch_embedding.weight": MLXArray(rawValues, [cOut, 3, patch, patch]),
-            "vit.embeddings.position_embedding.weight": MLXArray.zeros([16, cOut]),
+            "vit.embeddings.position_embedding.weight": MLXArray.ones([257, cOut]),
             "vit.layers.0.self_attn.q_proj.weight": MLXArray.ones([cOut, cOut]),
-            "vit.perceive.proj.0.weight": MLXArray(0 ..< (48 * cOut * 4)).asType(.float32).reshaped(48, cOut, 2, 2),
-            "vit.perceive.proj.2.weight": MLXArray(0 ..< (48 * 48)).asType(.float32).reshaped(48, 48, 1, 1),
+            "vit.perceive.proj.0.weight": MLXArray(0 ..< (merged * merged)).asType(.float32).reshaped(merged, cOut, 2, 2),
+            "vit.perceive.proj.2.weight": MLXArray(0 ..< (48 * merged)).asType(.float32).reshaped(48, merged, 1, 1),
             "vit.perceive.norm.weight": MLXArray.ones([cOut]),
             "vit.perceive.image_newline": MLXArray.zeros([48]),
             "model.layers.0.self_attn.q_a_proj.weight": MLXArray.ones([8, 8]),
@@ -177,10 +178,10 @@ struct W45HYV4FlashVisionTests {
 
         let idempotent = HYV4FlashVisionTower.sanitizeVisionWeights(sanitized, expectedPatchShape: expectedPatchShape)
         #expect(W45HYV4FlashVisionFixtures.maxAbsDiff(try #require(idempotent["vit.patch_embedding.weight"]), ohwi) == 0)
-        #expect(sanitized["vit.embeddings.position_embedding.weight"] == nil)
+        #expect(idempotent["vit.position_embedding.weight"]?.shape == [257, cOut])
         #expect(sanitized["vit.blocks.0.self_attn.q_proj.weight"] != nil)
-        #expect(sanitized["vit.perceive.proj_0.weight"]?.shape == [48, cOut * 4])
-        #expect(sanitized["vit.perceive.proj_1.weight"]?.shape == [48, 48])
+        #expect(sanitized["vit.perceive.proj_0.weight"]?.shape == [merged, merged])
+        #expect(sanitized["vit.perceive.proj_1.weight"]?.shape == [48, merged])
         #expect(sanitized["vit.perceive.norm.weight"] != nil && sanitized["vit.perceive.image_newline"] != nil)
         #expect(sanitized["model.layers.0.self_attn.q_a_proj.weight"] != nil)
 
@@ -202,18 +203,23 @@ extension W45HYV4FlashVisionTests {
         for (key, value) in reference.parameters().flattened() {
             if key == "patch_embedding.weight" {
                 checkpoint["vit.embeddings.patch_embedding.weight"] = value.transposed(0, 3, 1, 2)
-            } else if key == "patch_embedding.bias" {
-                checkpoint["vit.embeddings.patch_embedding.bias"] = value
+            } else if key == "patch_embedding.bias" || key == "position_embedding.weight" {
+                checkpoint["vit.embeddings." + key] = value
             } else if key.hasPrefix("blocks.") {
                 checkpoint["vit.layers." + key.dropFirst("blocks.".count)] = value
-            } else if key.hasPrefix("perceive.proj_0.") {
-                checkpoint["vit.perceive.proj.0." + key.dropFirst("perceive.proj_0.".count)] = value
-            } else if key.hasPrefix("perceive.proj_1.") {
-                checkpoint["vit.perceive.proj.1." + key.dropFirst("perceive.proj_1.".count)] = value
+            } else if key == "perceive.proj_0.weight" {
+                checkpoint["vit.perceive.proj.0.weight"] = value.reshaped(128, 2, 2, 32).transposed(0, 3, 1, 2)
+            } else if key == "perceive.proj_1.weight" {
+                checkpoint["vit.perceive.proj.2.weight"] = value.reshaped(48, 128, 1, 1)
+            } else if key == "perceive.proj_0.bias" || key == "perceive.proj_1.bias" {
+                checkpoint[key == "perceive.proj_0.bias" ? "vit.perceive.proj.0.bias" : "vit.perceive.proj.2.bias"] = value
             } else {
                 checkpoint["vit." + key] = value
             }
         }
+        #expect(checkpoint.count == 9 + 16 * config.numHiddenLayers)
+        #expect(checkpoint["vit.perceive.norm.bias"] == nil)
+        #expect(checkpoint["vit.perceive.proj.0.bias"]?.shape == [128])
         let cleaned = HYV4FlashVisionTower.sanitizeVisionWeights(checkpoint, expectedPatchShape: expectedPatchShape)
         var stripped: [String: MLXArray] = [:]
         for (key, value) in cleaned where key.hasPrefix("vit.") {
@@ -299,5 +305,89 @@ extension W45HYV4FlashVisionTests {
         #expect(rotated.dtype == .bfloat16)
         #expect(W45HYV4FlashVisionFixtures.maxAbsDiff(normBefore, normAfter) < 5e-2)
         #expect(W45HYV4FlashVisionFixtures.maxAbsDiff(query, rotated) > 1e-2)
+    }
+}
+
+extension W45HYV4FlashVisionTests {
+    @Test("Learned positions skip CLS and match half-pixel bilinear interpolation at non-square resolutions")
+    func learnedPositionsMatchReference() throws {
+        var config = W45HYV4FlashVisionFixtures.tinyConfig()
+        config.maxResolution = 8
+        config.minResolution = 8
+        let tower = HYV4FlashVisionTower(visionConfig: config, textHiddenSize: 48)
+        let samples = MLXArray([Float(999), 1, 2, 3, 5]).reshaped(5, 1)
+        let table = MLX.broadcast(samples, to: [5, config.hiddenSize])
+        try tower.update(parameters: ModuleParameters.unflattened(["position_embedding.weight": table]), verify: [.noUnusedKeys])
+        let expected = MLXArray([
+            Float(1), 1.23170733, 1.71951222, 2,
+            1.93548381, 2.27557039, 2.99154210, 3.40322566,
+            3, 3.46341467, 4.43902397, 5
+        ])
+        let actual = tower.patchPositions(rows: 3, cols: 4)
+        #expect(actual.shape == [1, 12, 32])
+        #expect(W45HYV4FlashVisionFixtures.maxAbsDiff(actual[0, 0..., 0], expected) < 1e-6)
+        let native = tower.patchPositions(rows: 2, cols: 2)
+        #expect(W45HYV4FlashVisionFixtures.maxAbsDiff(native[0], table[1...]) == 0)
+    }
+
+    @Test("Tiny HYV4Flash merger matches biasless RMS and both stock stride and pointwise convolutions")
+    func perceiveMatchesConvolutions() throws {
+        let model = try #require(try TinyModel.make(.hyV4Flash) as? HYV4FlashModel)
+        let tower = try #require(model.vit)
+        let merger = tower.perceive
+        let config = tower.visionConfig
+        let dim = config.hiddenSize
+        let out = merger.textHiddenSize
+        let merged = dim * 4
+        try #require(config.spatialMergeSize == 2 && merger.proj0.weight.shape == [merged, merged])
+        try #require(merger.proj1.weight.shape == [out, merged])
+        let b0 = try #require(merger.proj0.bias)
+        let b1 = try #require(merger.proj1.bias)
+        let x = MLX.sin(MLXArray(0 ..< (4 * 6 * dim)).asType(.float32) / Float(17)).reshaped(1, 4, 6, dim)
+        let normalized = x * rsqrt((x * x).mean(axis: -1, keepDims: true) + config.layerNormEps) * merger.norm.weight
+        let w0 = merger.proj0.weight.reshaped(merged, 2, 2, dim)
+        let w1 = merger.proj1.weight.reshaped(out, 1, 1, merged)
+        let hidden = MLXNN.gelu(MLX.conv2d(normalized, w0, stride: 2) + b0)
+        let patches = MLX.conv2d(hidden, w1) + b1
+        let newline = MLX.broadcast(merger.imageNewline, to: [1, 2, 1, out])
+        let reference = MLX.concatenated([patches, newline], axis: 2).reshaped(1, 8, out)
+        let result = merger(x.reshaped(1, 24, dim), patchRows: 4, patchCols: 6)
+        #expect(W45HYV4FlashVisionFixtures.maxAbsDiff(result, reference) < 1e-5)
+    }
+
+    @Test("HYV4Flash uses learned positions by default and rotates only when use_2d_rope is explicit")
+    func rotationsAreOptIn() throws {
+        let defaults = try JSONDecoder().decode(HYV4FlashVisionConfig.self, from: Data(#"{"rope_2d_theta":10000}"#.utf8))
+        let enabled = try JSONDecoder().decode(HYV4FlashVisionConfig.self, from: Data(#"{"use_2d_rope":true}"#.utf8))
+        #expect(!defaults.use2DRoPE && enabled.use2DRoPE)
+        #expect(defaults.positionEdge == 128 && defaults.layerNormEps == 1e-5)
+        var config = W45HYV4FlashVisionFixtures.tinyConfig()
+        let plain = try W45HYV4FlashVisionFixtures.makeSeededTower(config: config)
+        config.use2DRoPE = enabled.use2DRoPE
+        let rotated = try W45HYV4FlashVisionFixtures.makeSeededTower(config: config)
+        let x = MLX.sin(MLXArray(0 ..< 768).asType(.float32)).reshaped(1, 16, 16, 3)
+        let initial = plain.patchEmbedding(x).reshaped(1, 16, 32) + plain.patchPositions(rows: 4, cols: 4)
+        let states = plain.blocks.reduce(initial) { $1($0, rotation: nil) }
+        let reference = plain.perceive(states, patchRows: 4, patchCols: 4)
+        #expect(W45HYV4FlashVisionFixtures.maxAbsDiff(plain(x), reference) < 1e-5)
+        #expect(W45HYV4FlashVisionFixtures.maxAbsDiff(rotated(x), reference) > 1e-4)
+    }
+}
+
+extension W45HYV4FlashVisionTests {
+    @Test("Reject invalid image grids before computing the positional table or merged projection size")
+    func malformedGeometryRejected() throws {
+        let data = Data(TinyModel.Family.hyV4FlashConfig.utf8)
+        let base = try HYV4FlashConfiguration.decodeFlexible(from: data)
+        let original = try #require(base.visionConfig)
+        for key in [\HYV4FlashVisionConfig.maxResolution, \.patchSize, \.spatialMergeSize, \.hiddenSize] {
+            var broken = base
+            var vision = original
+            vision[keyPath: key] = Int.max
+            broken.visionConfig = vision
+            #expect(throws: BasaltError.self) {
+                _ = try broken.validated()
+            }
+        }
     }
 }

@@ -237,33 +237,43 @@ struct W45HYV4FlashRegistryAndParityTests {
     }
 
     @Test(
-        "ModelCapabilities and ModelFamilyAliases report MTP, promptCacheReuse, grammarJumpForward, VLM support, and absorbed-MLA KV refusal for hy_v4_flash aliases",
-        arguments: ["hy_v4_flash", "hy-v4-flash", "hunyuan_v4_flash"]
+        "All Hy4.1-Flash aliases require native KV and advertise only verified decoder paths",
+        arguments: HYV4FlashModel.supportedModelTypes
     )
     func modelCapabilitiesAndAliasesSupportHYV4Flash(alias: String) throws {
         let caps = try #require(ModelCapabilities.of(modelType: alias))
-        #expect(caps.allows(.mtp))
+        #expect(!caps.allows(.mtp))
         #expect(caps.allows(.promptCacheReuse))
         #expect(caps.allows(.grammarJumpForward))
         #expect(!caps.allows(.kvQuantization))
         #expect(!caps.allows(.kvZones))
         #expect(ModelFamilyAliases.llmModelTypes.contains(alias))
         #expect(ModelFamilyAliases.vlmModelTypes.contains(alias))
-        #expect(throws: BasaltError.self) {
+        do {
             try ModelCapabilities.refuseUnverifiedKVBits(.q8, modelType: alias, path: "hy41-config.json")
+            Issue.record("Accepted an unverified quantized KV cache")
+        } catch BasaltError.modelConfigurationInvalid(_, let reason) {
+            #expect(reason.contains(alias))
+            #expect(reason.contains("no verified quantized KV cache"))
         }
     }
 
-    @Test("MLXInferenceEngine.registerAliases registers hy_v4_flash in LLM and VLM type registries")
+    @Test("All configuration aliases are loadable through both model registries")
     func inferenceEngineRegistersHYV4FlashAliases() async {
         await MLXInferenceEngine.registerAliases()
-        let loadable = await MLXInferenceEngine.loadableModelTypes(among: ["hy_v4_flash", "hy-v4-flash"])
-        #expect(loadable == ["hy_v4_flash", "hy-v4-flash"])
+        let aliases = HYV4FlashModel.supportedModelTypes
+        #expect(Set(aliases) == HYV4FlashConfiguration.supportedModelTypes)
+        #expect(aliases.count == 5)
+        let loadable = await MLXInferenceEngine.loadableModelTypes(among: aliases)
+        #expect(loadable == aliases)
+        for alias in aliases {
+            #expect(await VLMTypeRegistry.shared.contains(alias))
+        }
     }
 
     @Test(
         "KVCacheGeometry uses the expanded per-tier shapes retained by HYV4FlashAttention",
-        arguments: ["hy_v4_flash", "hy-v4-flash", "hunyuan_v4_flash"]
+        arguments: HYV4FlashModel.supportedModelTypes
     )
     func kvCacheGeometryMatchesExpandedDimensions(alias: String) throws {
         let config: [String: Any] = [
@@ -348,7 +358,7 @@ struct W45HYV4FlashRegistryAndParityTests {
 
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hy41-layout-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
-        for alias in ["hy_v4_flash", "hy-v4-flash", "hunyuan_v4_flash"] {
+        for alias in HYV4FlashModel.supportedModelTypes {
             let dir = root.appendingPathComponent(alias)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let rawConfig: [String: Any] = ["model_type": alias]
