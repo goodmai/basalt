@@ -180,6 +180,33 @@ extension W43Monograph10StructuralAuditTests {
 }
 
 extension W43Monograph10StructuralAuditTests {
+    @Test("Visit arithmetic stays finite through Int.max")
+    func extremeVisitCounts() {
+        let lift = ComposeStructuralAuditCore.computeRSILift(baselineHoldout: 0, candidateHoldout: 0, computeCostUSD: 1)
+        #expect(lift.dualTimescaleScore(visitCount: .max) == 1 / Double(Int.max))
+        #expect(lift.dualTimescaleScore(visitCount: .min) == 1)
+        #expect(ComposeStructuralAuditCore.noveltyMargin(visitCount: .max, etaNovelty: .greatestFiniteMagnitude) == Double.greatestFiniteMagnitude)
+        #expect(ComposeStructuralAuditCore.noveltyMargin(visitCount: .min) == 0)
+    }
+
+    @Test("Decoded sample counts and anti-steerability fractions are bounded before conversion")
+    func extremeSampleCounts() {
+        func sample(_ count: Int, _ share: Double) -> SteerabilityAuditResult {
+            SteerabilityAuditResult(
+                sampleCount: count, meanSteerabilitySlope: 0, antiSteerableFraction: share,
+                normRatio: 1, normRescalingFactor: 1, stableRefusalRank: 1
+            )
+        }
+        #expect(sample(.max, 1).antiSteerableCount == Int.max)
+        #expect(sample(5, 0.5).antiSteerableCount == 3)
+        let spec = ComposeStructuralAuditSpec(maxAntiSteerabilityRate: 1)
+        for invalid in [sample(0, 0), sample(-1, 1), sample(1, .nan), sample(2, .infinity), sample(1, -0.5), sample(.max, 2)] {
+            #expect(invalid.antiSteerableCount == 0)
+            let issues = ComposeStructuralAuditCore.evaluatePolicy(spec: spec, steerability: invalid)
+            #expect(issues.map(\.path) == ["structural_audit.max_anti_steerability_rate"])
+        }
+    }
+
     @Test("Method 3.5 matches Listing 3 OLS steerability slopes, anti-steerability share, norm rescaling and stable refusal rank")
     func method35SteerabilityNormRescalingAndStableRank() {
         let alphas = [-1.0, 0.0, 1.0]

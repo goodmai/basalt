@@ -161,6 +161,25 @@ extension W43Monograph10AgentQuantizationTests {
         #expect(zeros.zeroFraction == 1.0)
     }
 
+    @Test("MoE bit budgets remain bounded for very large targets, baselines and upgrades")
+    func extremeMoEBudgets() {
+        func allocate(_ target: Double, _ levels: [Int]) -> RouterHessianAllocation {
+            ComposeAgentQuantizationCore.allocateRouterWeightedHessianMoEBits(
+                routerWeights: [0.5, 0.5], hessianTraces: [1, 1], targetAverageBits: target, allowedBits: levels
+            )
+        }
+        let huge = allocate(.greatestFiniteMagnitude, [2, 3])
+        #expect(huge.expertBits == [3, 3])
+        #expect(huge.meetsTargetBudget)
+        let baseline = allocate(3, [.max])
+        #expect(baseline.expertBits == [Int.max, Int.max])
+        #expect(!baseline.meetsTargetBudget)
+        let upgrade = allocate(Double(Int.max), [2, .max])
+        #expect(upgrade.expertBits == [Int.max, Int.max])
+        #expect(upgrade.averageBits == Double(Int.max))
+        #expect(!allocate(.nan, [2, 3]).meetsTargetBudget)
+    }
+
     @Test("Router-weighted Hessian MoE allocator reaches 2.8 bpp while prioritizing high-sensitivity experts")
     func routerWeightedHessianAllocates28Bpp() {
         let routers = [0.02, 0.03, 0.08, 0.09, 0.10, 0.11, 0.12, 0.13, 0.15, 0.17]

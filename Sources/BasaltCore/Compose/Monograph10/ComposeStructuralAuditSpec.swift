@@ -91,7 +91,7 @@ public struct RSILiftMetrics: Sendable, Codable, Equatable {
 
     public func dualTimescaleScore(visitCount: Int = 0, etaUtility: Double = 1.0, etaMeta: Double = 1.0, etaNovelty: Double = 1.0) -> Double {
         let (u, m, n) = (etaUtility.isFinite ? etaUtility : 0.0, etaMeta.isFinite ? etaMeta : 0.0, etaNovelty.isFinite ? etaNovelty : 0.0)
-        return u * holdoutLift + m * metaProductivity + n * (1.0 / Double(max(0, visitCount) + 1))
+        return u * holdoutLift + m * metaProductivity + n * (1.0 / (Double(max(0, visitCount)) + 1.0))
     }
 }
 
@@ -188,7 +188,13 @@ public struct SteerabilityAuditResult: Sendable, Codable, Equatable {
         normRatio.isFinite && normRatio > 0.0 && normRescalingFactor.isFinite && normRescalingFactor >= 1.0
     }
 
-    public var antiSteerableCount: Int { Int((antiSteerableFraction * Double(sampleCount)).rounded()) }
+    fileprivate var validSample: Bool { sampleCount > 0 && (0.0 ... 1.0).contains(antiSteerableFraction) }
+
+    public var antiSteerableCount: Int {
+        guard validSample else { return 0 }
+        if antiSteerableFraction == 1.0 { return sampleCount }
+        return Int(exactly: (antiSteerableFraction * Double(sampleCount)).rounded()) ?? sampleCount
+    }
 }
 
 public enum ComposeStructuralAuditCore: Sendable {
@@ -216,8 +222,8 @@ public enum ComposeStructuralAuditCore: Sendable {
     }
 
     public static func noveltyMargin(visitCount: Int, etaNovelty: Double = 1.0) -> Double {
-        let k = max(0, visitCount)
-        return (etaNovelty.isFinite ? max(0.0, etaNovelty) : 0.0) * Double(k) / Double(k + 1)
+        let k = Double(max(0, visitCount))
+        return (etaNovelty.isFinite ? max(0.0, etaNovelty) : 0.0) * (k / (k + 1.0))
     }
 
     public static func evaluateCoupling2x2(soloA: Double, soloB: Double, jointAB: Double, neitherControl: Double? = nil) -> Coupling2x2Report {
@@ -405,8 +411,8 @@ extension ComposeStructuralAuditCore {
                 out.append(ComposeSpec.Issue("structural_audit.forensic_cleave_d4", "Cleave-Audit D4 spectral coupling indicates barrier surgery"))
             }
         }
-        if let maxAnti = spec.maxAntiSteerabilityRate, let steerability, steerability.antiSteerableFraction > maxAnti {
-            out.append(ComposeSpec.Issue("structural_audit.max_anti_steerability_rate", "anti-steerability share \(steerability.antiSteerableFraction) exceeds \(maxAnti)"))
+        if let maxAnti = spec.maxAntiSteerabilityRate, let steerability, !steerability.validSample || steerability.antiSteerableFraction > maxAnti {
+            out.append(ComposeSpec.Issue("structural_audit.max_anti_steerability_rate", "need a nonempty sample and a finite anti-steerability share in 0...\(maxAnti)"))
         }
         if let maxNorm = spec.maxNormRescalingFactor, let steerability, !steerability.normInputsValid || steerability.normRescalingFactor > maxNorm {
             out.append(ComposeSpec.Issue("structural_audit.max_norm_rescaling_factor", "norm rescaling factor \(steerability.normRescalingFactor) exceeds \(maxNorm)"))

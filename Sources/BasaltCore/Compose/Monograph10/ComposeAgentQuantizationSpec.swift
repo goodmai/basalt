@@ -210,13 +210,14 @@ public enum ComposeAgentQuantizationCore {
         }
         let levels = normalizedBitLevels(allowedBits)
         let sensitivities = (0 ..< count).map { finiteNonNegative(routerWeights[$0]) * finiteNonNegative(hessianTraces[$0]) }
-        let maxTotalBits = Int(Foundation.floor(Double(count) * finiteNonNegative(targetAverageBits) + 1e-9))
+        let budget = Foundation.floor(Double(count) * finiteNonNegative(targetAverageBits) + 1e-9)
+        let maxTotalBits = Int128(exactly: budget) ?? Int128.max
         var levelIndices = Array(repeating: 0, count: count)
-        var usedBits = count * levels[0]
+        var usedBits = Int128(count) * Int128(levels[0])
         while usedBits < maxTotalBits {
-            guard let choice = bestMoEUpgrade(sensitivities: sensitivities, levelIndices: levelIndices, levels: levels, remainingBits: maxTotalBits - usedBits) else { break }
+            guard let choice = bestMoEUpgrade(sensitivities: sensitivities, levelIndices: levelIndices, levels: levels, remainingBits: Int(clamping: maxTotalBits - usedBits)) else { break }
             levelIndices[choice.index] += 1
-            usedBits += choice.cost
+            usedBits += Int128(choice.cost)
         }
         let bits = levelIndices.map { levels[$0] }
         let average = Double(usedBits) / Double(count)
