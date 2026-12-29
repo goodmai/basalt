@@ -342,7 +342,7 @@ public struct DFlash2SplitKVAttentionInputs {
 }
 
 public enum DFlash2RingSplitKVReference {
-    private struct SegmentStats {
+    fileprivate struct SegmentStats {
         let maxLogit: MLXArray
         let sumExp: MLXArray
         let weightedValue: MLXArray
