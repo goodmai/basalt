@@ -768,3 +768,15 @@ Top-level `pilot_wave:` configures $\mu\text{P}$ scaling, warmup-stable-decay tr
 - **`mup`:** `enabled`, `base_width`, `width`, `base_learning_rate`, `weight_decay`, `muon_momentum`, `ns_steps`, `scale_logits_by_width`.
 - **`wsd`:** `warmup_steps`, `stable_steps`, `decay_steps`, `decay_kind` (`cosine`, `linear`, `1-sqrt`), `min_lr_ratio`, `trunk_checkpoint_steps`, `trunk_every`, and `branches` entries (`name`, `from_step`, `decay_steps`, `decay_kind`, `min_lr_ratio`, `seed`, `data_tag`).
 - **`lawa`:** `enabled`, `window_size`, `sample_interval`, `start_step`, `precision` (`float32`, `float64`).
+
+### Monograph 10 Governance, Steering, Surgery & Agent Quantization (`version: "2.4"` / `version: 3`, `#1829`)
+
+Compose `version: "2.4"` (and `version: 3`) adds seven optional top-level sections implementing all 35 methods of Monograph 10 (`docs/monograph/rsi-steering-abliteration-quant.ru.md`):
+
+- **`self_evolution`:** `strategy` (`selfwrite`, `sia`, `dgm`, `metaskill_evolve`, `r2_flow`), `max_weight_delta_norm`, `alternating_harness_weight_ratio`, `archive_max_lineages`, `visit_cooling_exponent`, `canonicalize_skill_dag`, `max_rounds`.
+- **`operational_guard`:** `mode` (`fleet_rsi`, `mass`, `agent0`, `rrsi`, `dream_rsd`), `predecessor_prefix_gate`, `noise_band_sigma`, `max_feedback_budget`, `regularization_weight`, `external_vault_required`, `max_concurrent_leases`.
+- **`structural_audit`:** `min_holdout_lift`, `max_coupled_multiplier`, `max_pathology_index`, `forensic_z_sum_threshold`, `max_anti_steerability_rate`, `max_norm_rescaling_factor`, `parent_checkpoint_sha256`.
+- **`rsi_bench`:** `protocol_kind` (`rsibench`, `rsibench_data`, `mera_multi`, `rubench_v2`, `clinical_jury`), `isolated_holdout_digest`, `commit_freshness_cutoff_iso`, `watermark_check_enabled`, `min_independent_restarts`, `require_equal_budget_comparison`, `min_audit_coverage`.
+- **`latent_steering`:** `method` (`sae_steering`, `ssae`, `inn_steer`, `rofb`, `babel_opium`), `target_layers`, `strength`, `target_sparsity_k`, `feedback_gain`, `languages`, `opium_sanitization`.
+- **`weight_surgery`:** `method` (`mpoa`, `ara`, `sparbliteration`, `cra`, `cleave`, `wssp`, `amra`), `rank`, `preserve_row_norm`, `sparse_column_fraction`, `protected_subspace_rank`, `require_psychometric_audit`, `amra_alias_hardening`.
+- **`agent_quantization`:** `recipe` (`steer_distill`, `scaleq_158`, `router_hessian_moe`, `midmax_mxfp4_opqspec`, `anchor_kv`), `target_bits_per_param`, `use_midmax_block_hadamard`, `opqspec_drafter_bits`, `anchor_kv_penalty`, `require_post_surgery_safety_audit`.
