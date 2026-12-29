@@ -52,11 +52,12 @@ extension ModelOptImporter {
     }
 
     static func isMXFP8Scale(_ scale: MLXArray, for weight: MLXArray) -> Bool {
-        guard weight.ndim == 2,
-              weight.dim(1).isMultiple(of: 32),
-              scale.ndim == 2,
-              scale.dim(0) == weight.dim(0),
-              scale.dim(1) == weight.dim(1) / 32 else {
+        guard (2 ... 3).contains(weight.ndim),
+              scale.ndim == weight.ndim,
+              weight.dim(-1) > 0,
+              weight.dim(-1).isMultiple(of: 32),
+              Array(scale.shape.dropLast()) == Array(weight.shape.dropLast()),
+              scale.dim(-1) == weight.dim(-1) / 32 else {
             return false
         }
         return scale.dtype == .uint8 || scale.dtype.isFloatingPoint
@@ -157,7 +158,7 @@ extension ModelOptImporter {
             throw Refused(description: "\(stem) has incompatible MXFP8 weight \(weight.shape) and scale \(scale.shape)")
         }
         if scale.dtype == .uint8 {
-            let packed = weight.view(dtype: .uint32)
+            let packed = contiguous(weight).view(dtype: .uint32)
             let scales = scale.asType(.uint8)
             return ([stem + ".weight": packed, stem + ".scales": scales], 0)
         }

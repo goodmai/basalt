@@ -34,7 +34,7 @@ package struct GGUFImporter: Sendable {
         if let specialized = try specializedLayout(modelType: modelType, text: text, prefix: prefix, path: template.path) {
             return specialized
         }
-        return try linearAttentionLayout(modelType: modelType, text: text, prefix: prefix, path: template.path)
+        return try genericOrLinearLayout(config: config, text: text, modelType: modelType, prefix: prefix, path: template.path)
     }
 
     private static func specializedLayout(
@@ -57,7 +57,7 @@ package struct GGUFImporter: Sendable {
     ) throws -> any GGUFTensorLayout {
         guard let keys = text["linear_num_key_heads"] as? Int, let values = text["linear_num_value_heads"] as? Int,
               let keyDim = text["linear_key_head_dim"] as? Int, let valueDim = text["linear_value_head_dim"] as? Int else {
-            throw BasaltError.modelConfigurationInvalid(path: path, reason: "the template is not a supported qwen3_5, qwen3_next or flint checkpoint")
+            throw BasaltError.modelConfigurationInvalid(path: path, reason: "the template is not a supported qwen3_5, qwen3_next, flint, or generic GGUF checkpoint")
         }
         guard keys > 0, values > 0, keyDim > 0, valueDim > 0, values % keys == 0 else {
             throw BasaltError.modelConfigurationInvalid(path: path, reason: "linear attention heads must be positive and value heads a multiple of key heads (\(keys) key, \(values) value)")
@@ -478,6 +478,25 @@ package enum GGUFGlimmerRowPermutation {
 }
 
 extension GGUFImporter {
+    private static func genericOrLinearLayout(
+        config: [String: Any], text: [String: Any], modelType: String?, prefix: String, path: String
+    ) throws -> any GGUFTensorLayout {
+        let hasLinearKeys = text["linear_num_key_heads"] != nil
+            || text["linear_num_value_heads"] != nil
+            || text["linear_key_head_dim"] != nil
+            || text["linear_value_head_dim"] != nil
+        if !hasLinearKeys {
+            let topModelType = (config["model_type"] as? String)?.lowercased()
+            if let arch = GGUFGenericArchitecture.resolve(architecture: topModelType)
+                ?? GGUFGenericArchitecture.resolve(architecture: modelType) {
+                return GGUFGenericArchitectureLayouts.layout(
+                    for: arch, prefix: config["text_config"] == nil ? nil : prefix
+                )
+            }
+        }
+        return try linearAttentionLayout(modelType: modelType, text: text, prefix: prefix, path: path)
+    }
+
     private static func glimmerDimension(_ raw: Any?) -> Int? {
         guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
               !CFNumberIsFloatType(number), let dimension = raw as? Int, dimension > 0,

@@ -362,7 +362,7 @@ struct Qwen4Top25GGUFAndFP8Tests {
         #expect(residentTokens == streamedTokens)
     }
 
-    @Test("Qwen/Qwen4-35B-A3B-FP8 config decodes cleanly, UniversalSourceReader reports hf:mxfp8, and sanitize matches dequantized reference")
+    @Test("Qwen/Qwen4-35B-A3B-FP8 config decodes cleanly, UniversalSourceReader reports hf:fp8, and sanitize matches dequantized reference")
     func fp8ConfigDetectionAndBlockDequantParity() async throws {
         let dir = FileManager.default.temporaryDirectory.appending(path: "q4-fp8-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -379,7 +379,7 @@ struct Qwen4Top25GGUFAndFP8Tests {
         try MLX.save(arrays: rawFP8, url: dir.appending(path: "model.safetensors"))
 
         let detected = try UniversalSourceReader.detect(at: dir)
-        #expect(detected.format == "hf:mxfp8")
+        #expect(detected.format == "hf:fp8")
         #expect(UniversalSourceReader.hfMXFP8BlockSize(at: dir) == (128, 128))
 
         let fp8Model = Qwen4ExpModel(q4Cfg)

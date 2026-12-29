@@ -61,21 +61,37 @@ extension UniversalSourceReader {
               scales.dtype == .uint8 else {
             throw BasaltError.modelConfigurationInvalid(path: shard.path, reason: "missing uint8 .scales for MXFP6 tensor \(key)")
         }
-        guard tensor.ndim == 2, tensor.dim(1) > 0, tensor.dim(1).isMultiple(of: 3) else {
+        guard (2 ... 3).contains(tensor.ndim),
+              scales.ndim == tensor.ndim,
+              Array(scales.shape.dropLast()) == Array(tensor.shape.dropLast()),
+              tensor.dim(-1) > 0,
+              tensor.dim(-1).isMultiple(of: 3) else {
             throw BasaltError.modelConfigurationInvalid(path: shard.path, reason: "invalid MXFP6 packed shape \(tensor.shape) for \(key)")
         }
-        let rows = tensor.dim(0)
-        let cols = (tensor.dim(1) / 3) * 4
-        let buffers = MXFP6Buffers(packed: tensor, scales: scales, rows: rows, cols: cols, format: ctx.format)
+        let leading = Array(tensor.shape.dropLast())
+        let (rows, rowOverflow) = tensor.ndim == 3
+            ? tensor.dim(0).multipliedReportingOverflow(by: tensor.dim(1))
+            : (partialValue: tensor.dim(0), overflow: false)
+        let packedCols = tensor.dim(-1)
+        let (cols, colOverflow) = (packedCols / 3).multipliedReportingOverflow(by: 4)
+        guard !rowOverflow, !colOverflow, leading.allSatisfy({ $0 > 0 }) else {
+            throw BasaltError.modelConfigurationInvalid(path: shard.path, reason: "MXFP6 packed shape \(tensor.shape) overflows dimensions for \(key)")
+        }
+        let flatPacked = tensor.ndim == 3 ? tensor.reshaped([rows, packedCols]) : tensor
+        let flatScales = scales.ndim == 3 ? scales.reshaped([rows, scales.dim(-1)]) : scales
+        let buffers = MXFP6Buffers(packed: flatPacked, scales: flatScales, rows: rows, cols: cols, format: ctx.format)
         do throws(MXFP6Error) {
             try MXFP6MetalKernels.validateBuffers(buffers)
         } catch {
             throw BasaltError.modelConfigurationInvalid(path: shard.path, reason: error.localizedDescription)
         }
         ctx.summary.tensors += 2
-        return MXFP6MetalKernels.dequantize(buffers, outputDType: ctx.dtype)
+        let decoded = MXFP6MetalKernels.dequantize(buffers, outputDType: ctx.dtype)
+        return tensor.ndim == 3 ? decoded.reshaped(leading + [cols]) : decoded
     }
+}
 
+extension UniversalSourceReader {
     package static func exportExplicitFP8CanonicalDense(
         format: String,
         from source: URL,

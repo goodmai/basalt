@@ -428,7 +428,7 @@ extension UniversalModelConverter {
         switch target {
         case .nf4:
             return detected.format.hasPrefix("affine:") && !detected.format.hasPrefix("affine:4:")
-        case .d4s4, .hiFloat4, .fp8, .mxfp8, .mxfp6, .ggufKQuant:
+        case .d4s4, .hiFloat4, .fp8, .mxfp8, .mxfp6, .ggufKQuant, .strataSK:
             return !detected.format.hasPrefix("dense:")
         case .tfq:
             return !detected.format.hasPrefix("dense:") && !detected.format.hasPrefix("affine:")
