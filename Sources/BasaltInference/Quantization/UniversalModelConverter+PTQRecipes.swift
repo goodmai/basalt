@@ -21,6 +21,10 @@ package enum PTQWeightPreprocessor {
         let params = PTQGroupParams(bits: bits, groupSize: groupSize, iterations: defaultIterations)
         let tiles = try PTQHostTiles(weights: host, rows: rows, cols: cols, recipe: recipe, params: params)
         let processed = try await tiles.run()
+        if recipe == .spinQuant, weight.dtype == .float16 || weight.dtype == .bfloat16 {
+            let limit = weight.dtype == .float16 ? Float(Float16.greatestFiniteMagnitude) : Float(bitPattern: 0x7F7F_0000)
+            try requireFinite(processed, limit: limit)
+        }
         return MLXArray(processed, [rows, cols]).asType(weight.dtype)
     }
 
@@ -57,6 +61,81 @@ package enum PTQWeightPreprocessor {
         return out
     }
 
+    private static func requireFinite(_ values: [Float], limit: Float = .greatestFiniteMagnitude) throws(BasaltError) {
+        guard values.allSatisfy({ $0.magnitude <= limit }) else {
+            throw .modelConfigurationInvalid(path: "spinquant", reason: "Non-finite or out-of-range SpinQuant weights")
+        }
+    }
+
+    private static func rtnQuantizeGroup(
+        _ weights: [Float],
+        range: Range<Int>,
+        qMax: Float,
+        into quantized: inout [Float]
+    ) {
+        var lo = weights[range.lowerBound]
+        var hi = lo
+        for idx in (range.lowerBound + 1) ..< range.upperBound {
+            let v = weights[idx]
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+        }
+        let mid = 0.5 * (lo + hi)
+        let loEval = mid + (lo - mid)
+        let hiEval = mid + (hi - mid)
+        let scale = (hiEval - loEval) > 1e-12 ? (hiEval - loEval) / qMax : 0
+        if scale > 0 {
+            for idx in range {
+                let q = min(max(((weights[idx] - loEval) / scale).rounded(), 0), qMax)
+                quantized[idx] = loEval + q * scale
+            }
+        } else {
+            for idx in range { quantized[idx] = loEval }
+        }
+    }
+
+    private static func rtnQuantize(
+        _ weights: [Float],
+        rows: Int,
+        cols: Int,
+        bits: Int,
+        groupSize: Int
+    ) throws(BasaltError) -> [Float] {
+        try requireFinite(weights)
+        let qMax = Float((1 << bits) - 1)
+        let gSize = min(groupSize, cols)
+        var quantized = [Float](repeating: 0, count: weights.count)
+        for r in 0 ..< rows {
+            let rowStart = r * cols
+            var cStart = 0
+            while cStart < cols {
+                let cEnd = min(cStart + gSize, cols)
+                rtnQuantizeGroup(weights, range: (rowStart + cStart) ..< (rowStart + cEnd), qMax: qMax, into: &quantized)
+                cStart = cEnd
+            }
+        }
+        try requireFinite(quantized)
+        return quantized
+    }
+
+    private static func applySpinQuantBlock(
+        _ block: [Float],
+        rows: Int,
+        blockDim: Int,
+        bits: Int,
+        groupSize: Int
+    ) throws(BasaltError) -> [Float] {
+        try requireFinite(block)
+        let rot = try SpinQuantRecipeCore.optimizeCayleyRotation(
+            weights: block, rows: rows, cols: blockDim, steps: 8, learningRate: 0.25)
+        let rotated = try SpinQuantRecipeCore.rotateWeights(weights: block, rows: rows, cols: blockDim, rotation: rot)
+        let quantized = try rtnQuantize(rotated, rows: rows, cols: blockDim, bits: bits, groupSize: min(groupSize, blockDim))
+        let restored = try SpinQuantRecipeCore.rotateWeights(
+            weights: quantized, rows: rows, cols: blockDim, rotation: transpose(rot, dim: blockDim))
+        try requireFinite(restored)
+        return restored
+    }
+
     private static func applySpinQuant(
         weights: [Float],
         rows: Int,
@@ -64,27 +143,30 @@ package enum PTQWeightPreprocessor {
         bits: Int,
         groupSize: Int
     ) throws(BasaltError) -> [Float] {
+        let (expected, overflow) = rows.multipliedReportingOverflow(by: cols)
+        guard rows > 0, cols > 0, !overflow, weights.count == expected else {
+            throw .modelConfigurationInvalid(path: "ptq", reason: "Weight count \(weights.count) does not match \(rows)x\(cols)")
+        }
+        guard (2 ... 8).contains(bits), groupSize > 0 else {
+            throw .modelConfigurationInvalid(path: "ptq", reason: "Invalid SpinQuant bits or group size")
+        }
         let blockDim = spinQuantBlockDim(cols: cols)
         guard blockDim > 1 else {
-            let params = PTQGroupParams(bits: bits, groupSize: groupSize, iterations: 0)
-            return try AutoRoundRecipeCore.optimize(weights: weights, rows: rows, cols: cols, params: params).quantized
+            return try rtnQuantize(weights, rows: rows, cols: cols, bits: bits, groupSize: groupSize)
+        }
+        if cols == blockDim {
+            return try applySpinQuantBlock(weights, rows: rows, blockDim: blockDim, bits: bits, groupSize: groupSize)
         }
         var out = [Float](repeating: 0, count: weights.count)
-        let rtnParams = PTQGroupParams(bits: bits, groupSize: min(groupSize, blockDim), iterations: 0)
+        var block = [Float](repeating: 0, count: rows * blockDim)
         var c0 = 0
         while c0 < cols {
-            var block = [Float](repeating: 0, count: rows * blockDim)
             for r in 0 ..< rows {
                 let srcBase = r * cols + c0
                 let dstBase = r * blockDim
                 for k in 0 ..< blockDim { block[dstBase + k] = weights[srcBase + k] }
             }
-            let rot = try SpinQuantRecipeCore.optimizeCayleyRotation(
-                weights: block, rows: rows, cols: blockDim, steps: 8, learningRate: 0.25)
-            let rotated = try SpinQuantRecipeCore.rotateWeights(weights: block, rows: rows, cols: blockDim, rotation: rot)
-            let quantized = try AutoRoundRecipeCore.optimize(weights: rotated, rows: rows, cols: blockDim, params: rtnParams).quantized
-            let restored = try SpinQuantRecipeCore.rotateWeights(
-                weights: quantized, rows: rows, cols: blockDim, rotation: transpose(rot, dim: blockDim))
+            let restored = try applySpinQuantBlock(block, rows: rows, blockDim: blockDim, bits: bits, groupSize: groupSize)
             for r in 0 ..< rows {
                 let dstBase = r * cols + c0
                 let srcBase = r * blockDim

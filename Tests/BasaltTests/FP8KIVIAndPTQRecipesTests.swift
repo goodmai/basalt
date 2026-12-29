@@ -1,4 +1,4 @@
-import BasaltCore
+@testable import BasaltCore
 import BasaltInference
 import Foundation
 import MLX
@@ -273,5 +273,191 @@ extension FP8KIVIAndPTQRecipesTests {
         )
         let qGQA = MLXArray.zeros([1, 1, 32], dtype: .float32)
         #expect(FP8PagedKVMetaKernels.pagedDecodeSDPA(q: qGQA, cache: gqaBadCache, scale: 1.0) == nil)
+    }
+}
+
+private enum ScalarSpinQuantReference {
+    static func matmul(_ a: [Double], _ b: [Double], dim: Int) -> [Double] {
+        var out = [Double](repeating: 0, count: dim * dim)
+        for i in 0 ..< dim {
+            for k in 0 ..< dim {
+                let aik = a[i * dim + k]
+                for j in 0 ..< dim { out[i * dim + j] += aik * b[k * dim + j] }
+            }
+        }
+        return out
+    }
+
+    static func matmulRight(_ w: [Float], rows: Int, cols: Int, rhs: [Double]) -> [Double] {
+        var out = [Double](repeating: 0, count: rows * cols)
+        for r in 0 ..< rows {
+            let row = r * cols
+            for k in 0 ..< cols {
+                let left = Double(w[row + k])
+                let right = k * cols
+                for c in 0 ..< cols { out[row + c] += left * rhs[right + c] }
+            }
+        }
+        return out
+    }
+
+    static func quarticLoss(_ values: [Double]) -> Double {
+        values.reduce(0.0) { $0 + ($1 * $1) * ($1 * $1) }
+    }
+
+    static func skewGradient(_ weights: [Float], rotated: [Double], rot: [Double], rows: Int, cols: Int) -> [Double] {
+        var gradW = [Double](repeating: 0, count: cols * cols)
+        for r in 0 ..< rows {
+            let base = r * cols
+            for k in 0 ..< cols {
+                let wk = Double(weights[base + k])
+                for c in 0 ..< cols {
+                    let y = rotated[base + c]
+                    gradW[k * cols + c] += wk * (4.0 * y * y * y)
+                }
+            }
+        }
+        var skew = [Double](repeating: 0, count: cols * cols)
+        var normSq: Double = 0
+        for i in 0 ..< cols {
+            for j in (i + 1) ..< cols {
+                var diff: Double = 0
+                for k in 0 ..< cols {
+                    diff += rot[k * cols + i] * gradW[k * cols + j] - rot[k * cols + j] * gradW[k * cols + i]
+                }
+                (skew[i * cols + j], skew[j * cols + i]) = (diff, -diff)
+                normSq += 2.0 * diff * diff
+            }
+        }
+        let norm = sqrt(normSq)
+        return norm > 1e-14 ? skew.map { $0 / norm } : []
+    }
+
+    static func optimize(_ weights: [Float], rows: Int, cols: Int, steps: Int, learningRate: Double) throws -> [Float] {
+        var rot = CayleyLinearAlgebra.identity(cols)
+        var rotated = matmulRight(weights, rows: rows, cols: cols, rhs: rot)
+        var bestLoss = quarticLoss(rotated)
+        for _ in 0 ..< steps {
+            let grad = skewGradient(weights, rotated: rotated, rot: rot, rows: rows, cols: cols)
+            guard !grad.isEmpty else { break }
+            var stepSize = learningRate
+            var improved = false
+            for _ in 0 ..< 6 {
+                let deltaR = try CayleyLinearAlgebra.cayleyScalar(skewA: grad.map { $0 * stepSize }, dim: cols)
+                let candR = matmul(rot, deltaR, dim: cols)
+                let candW = matmulRight(weights, rows: rows, cols: cols, rhs: candR)
+                let loss = quarticLoss(candW)
+                if loss < bestLoss {
+                    (rot, rotated, bestLoss, improved) = (candR, candW, loss, true)
+                    break
+                }
+                stepSize *= 0.5
+            }
+            if !improved { break }
+        }
+        return rot.map(Float.init)
+    }
+
+    static func orthogonalityError(_ rotation: [Float], dim: Int) -> Float {
+        var maxErr: Double = 0
+        for i in 0 ..< dim {
+            for j in 0 ..< dim {
+                var dot: Double = 0
+                for k in 0 ..< dim { dot += Double(rotation[k * dim + i]) * Double(rotation[k * dim + j]) }
+                maxErr = max(maxErr, abs(dot - (i == j ? 1.0 : 0.0)))
+            }
+        }
+        return Float(maxErr)
+    }
+}
+
+extension FP8KIVIAndPTQRecipesTests {
+    @Test("SpinQuant BLAS Cayley optimization matches scalar Double reference across rectangular shapes and reduces quartic loss monotonically")
+    func spinQuantBLASParityAndMonotonicLoss() throws {
+        let shapes: [(Int, Int)] = [(1, 4), (7, 16), (33, 16), (128, 64)]
+        for (idx, shape) in shapes.enumerated() {
+            let (rows, cols) = shape
+            var weights = Self.deterministicGaussian(rows * cols, seed: 900 + UInt64(idx))
+            for r in 0 ..< rows {
+                weights[r * cols] = 10.0 * (r.isMultiple(of: 2) ? 1.0 : -1.0)
+            }
+            let actualRot = try SpinQuantRecipeCore.optimizeCayleyRotation(
+                weights: weights, rows: rows, cols: cols, steps: 8, learningRate: 0.25)
+            let refRot = try ScalarSpinQuantReference.optimize(
+                weights, rows: rows, cols: cols, steps: 8, learningRate: 0.25)
+            let rotDiff = zip(actualRot, refRot).reduce(Float(0)) { max($0, abs($1.0 - $1.1)) }
+            #expect(rotDiff < 1e-5)
+
+            let orthoErr = SpinQuantRecipeCore.orthogonalityError(actualRot, dim: cols)
+            let refOrthoErr = ScalarSpinQuantReference.orthogonalityError(actualRot, dim: cols)
+            #expect(orthoErr < 1e-6)
+            #expect(abs(orthoErr - refOrthoErr) < 1e-6)
+
+            let actualRotated = try SpinQuantRecipeCore.rotateWeights(
+                weights: weights, rows: rows, cols: cols, rotation: actualRot)
+            let refRotated = ScalarSpinQuantReference.matmulRight(
+                weights, rows: rows, cols: cols, rhs: actualRot.map(Double.init)).map(Float.init)
+            let weightDiff = zip(actualRotated, refRotated).reduce(Float(0)) { max($0, abs($1.0 - $1.1)) }
+            #expect(weightDiff < 1e-5)
+
+            var prevLoss = Double.infinity
+            var initialLoss = 0.0
+            for stepCount in [0, 1, 4, 8] {
+                let r = try SpinQuantRecipeCore.optimizeCayleyRotation(
+                    weights: weights, rows: rows, cols: cols, steps: stepCount, learningRate: 0.25)
+                let w = try SpinQuantRecipeCore.rotateWeights(weights: weights, rows: rows, cols: cols, rotation: r)
+                let loss = ScalarSpinQuantReference.quarticLoss(w.map(Double.init))
+                if stepCount == 0 { initialLoss = loss }
+                #expect(loss <= prevLoss + 1e-3)
+                prevLoss = loss
+            }
+            #expect(prevLoss < initialLoss)
+        }
+    }
+
+    @Test("CayleyLinearAlgebra BLAS and LAPACK kernels match scalar fallbacks and reject singular inputs")
+    func cayleyLinearAlgebraParityAndEdgeCases() throws {
+        for (m, n, k) in [(7, 13, 19), (17, 64, 11), (1, 4, 4)] {
+            let a = Self.deterministicGaussian(m * k, seed: UInt64(m * 100 + n)).map(Double.init)
+            let b = Self.deterministicGaussian(k * n, seed: UInt64(k * 100 + n)).map(Double.init)
+            var blasOut = [Double](repeating: 1.0, count: m * n)
+            var scalarOut = [Double](repeating: 1.0, count: m * n)
+            CayleyLinearAlgebra.gemm(a, b, dims: GemmDims(m: m, n: n, k: k), into: &blasOut)
+            CayleyLinearAlgebra.gemmScalar(a, b, transA: false, dims: GemmDims(m: m, n: n, k: k), into: &scalarOut)
+            let diffNoTrans = zip(blasOut, scalarOut).reduce(0.0) { max($0, abs($1.0 - $1.1)) }
+            #expect(diffNoTrans < 1e-11)
+
+            let aT = Self.deterministicGaussian(k * m, seed: UInt64(k * 100 + m)).map(Double.init)
+            CayleyLinearAlgebra.gemm(aT, b, transA: true, dims: GemmDims(m: m, n: n, k: k), into: &blasOut)
+            CayleyLinearAlgebra.gemmScalar(aT, b, transA: true, dims: GemmDims(m: m, n: n, k: k), into: &scalarOut)
+            let diffTrans = zip(blasOut, scalarOut).reduce(0.0) { max($0, abs($1.0 - $1.1)) }
+            #expect(diffTrans < 1e-11)
+        }
+
+        for dim in [1, 7, 33, 64] {
+            let skew = try SpinQuantRecipeCore.skewSymmetricMatrix(dim: dim, seed: 1200 + UInt64(dim))
+            let fast = try CayleyLinearAlgebra.cayley(skewA: skew, dim: dim)
+            let ref = try CayleyLinearAlgebra.cayleyScalar(skewA: skew, dim: dim)
+            let diff = zip(fast, ref).reduce(0.0) { max($0, abs($1.0 - $1.1)) }
+            #expect(diff < 1e-12)
+            let prod = CayleyLinearAlgebra.matmul(fast, ref, dim: dim)
+            let prodRef = ScalarSpinQuantReference.matmul(fast, ref, dim: dim)
+            #expect(zip(prod, prodRef).reduce(0.0) { max($0, abs($1.0 - $1.1)) } < 1e-12)
+        }
+
+        let zeroSteps = try SpinQuantRecipeCore.optimizeCayleyRotation(
+            weights: Self.deterministicGaussian(16, seed: 1300), rows: 4, cols: 4, steps: 0)
+        #expect(SpinQuantRecipeCore.orthogonalityError(zeroSteps, dim: 4) == 0)
+        let zeroWeights = try SpinQuantRecipeCore.optimizeCayleyRotation(
+            weights: [Float](repeating: 0, count: 32), rows: 4, cols: 8, steps: 8)
+        #expect(SpinQuantRecipeCore.orthogonalityError(zeroWeights, dim: 8) == 0)
+        #expect(SpinQuantRecipeCore.orthogonalityError([.nan, 0, 0, 1], dim: 2) == .infinity)
+
+        let singular = [-1.0, 0.0, 0.0, -1.0]
+        let nearSingular = [-1.0 + 1e-16, 0.0, 0.0, 0.0]
+        #expect(throws: BasaltError.self) { _ = try SpinQuantRecipeCore.cayleyOrthogonalMatrix(skewA: singular, dim: 2) }
+        #expect(throws: BasaltError.self) { _ = try SpinQuantRecipeCore.cayleyOrthogonalMatrix(skewA: nearSingular, dim: 2) }
+        #expect(throws: BasaltError.self) { _ = try CayleyLinearAlgebra.cayleyScalar(skewA: singular, dim: 2) }
+        #expect(throws: BasaltError.self) { _ = try CayleyLinearAlgebra.cayleyScalar(skewA: nearSingular, dim: 2) }
     }
 }
