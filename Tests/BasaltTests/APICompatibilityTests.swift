@@ -50,8 +50,9 @@ struct APICompatibilityTests {
         let (status, _) = try await Self.post(try Self.app(orchestrator), uri, body)
         #expect(status == .ok)
         let fitting = Int(budget / MemoryCapTests.bytesPerToken)
-        #expect(await engine.getLastRequest()?.maxTokens == fitting - 40_000)
-        #expect(await engine.getLastRequest()?.answerTokenLimit != nil)
+        let sent = try #require(await engine.getLastRequest())
+        #expect(sent.maxTokens == fitting - 40_000)
+        #expect((sent.answerTokenLimit == nil) == (uri == "/v1/chat/completions"))
     }
 
     @Test("A prompt that alone leaves no room is refused: /v1/messages with Anthropic's 400 wording, streamed or not",

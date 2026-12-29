@@ -218,6 +218,33 @@ struct MACaQKernelParityTests {
 
 @Suite("MACaQ Hessian flip-refinement and MXFP4 screening (#535)", .serialized)
 struct MACaQRefinementMathTests {
+        @Test("MXFP4 decodes all E8M0 scale bytes including 2^-127 and reserved NaN")
+        func mxfp4E8M0ScaleBits() throws {
+            let codes = (0 ... 255).map(UInt8.init)
+            let packed = MLXArray.zeros([1, 256 * 4], dtype: .uint32)
+            let scales = MLXArray(codes, [1, 256])
+            let unpacked = MACaQMath.unpackMXFP4(weight: packed, scales: scales)
+            try #require(unpacked.scaleElem.shape == [1, 256 * 32])
+            let actual = unpacked.scaleElem.view(dtype: .uint32).asArray(UInt32.self)
+            let expected = codes.flatMap { code in
+                let value = code == 255 ? Float.nan : Float(sign: .plus, exponent: Int(code) - 127, significand: 1)
+                return repeatElement(value.bitPattern, count: 32)
+            }
+            #expect(actual == expected)
+        }
+
+        @Test("MXFP4 RTN uses exactly the represented block scale across normal input magnitudes")
+        func mxfp4RTNScaleBits() {
+            let codes = (60 ... 250).map(UInt8.init)
+            let scales = codes.flatMap { code in
+                repeatElement(Float(sign: .plus, exponent: Int(code) - 127, significand: 1), count: 32)
+            }
+            let w = MLXArray(scales.map { $0 * 5.5 }, [1, scales.count])
+            let blocks = MACaQMath.mxfp4RTNSignedIndex(weight: w)
+            #expect(blocks.e8m0.asArray(UInt8.self) == codes)
+            #expect(blocks.scaleElem.asArray(Float.self) == scales)
+        }
+
         @Test("MXFP4 pack/unpack round-trips bit-identically against MLX dequantized and H-weighted exponent screen reduces weighted error on outlier blocks")
         func mxfp4RoundTripAndScreen() {
             var wHost = (0 ..< (8 * 64)).map { Float(($0 % 17) - 8) * 0.18 }

@@ -138,104 +138,52 @@ struct OverlayPortabilityEngineTests {
 
     @Test("Exporting a rank-1 overlay, restarting a fresh engine, and importing via MCP or serve --overlay gives identical greedy tokens on 10 prompts")
     func exportRestartImportIdenticalGreedyTokens() async throws {
-        let engine1 = try await Self.engine(.qwen3)
-        let container1 = try #require(await engine1.container)
-        let baseLogits = try await WeightDeltaTests.logits(container1)
-        let u = (0 ..< 128).map { Float(Float16(Double(($0 % 7) - 3) * 0.25)) }
-        let v = (0 ..< 64).map { Float(Float16(Double(($0 % 5) - 2) * 0.25)) }
-        let gate = GateRequest(heldOut: Self.heldOut, maxKL: 100, maxPerplexityRise: 100)
-
-        let applied = try await engine1.applyAdapter(.rankOne(module: Self.downProj, input: u, output: v, scale: 0.75), gate: gate)
-        let overlay1 = try #require(applied.overlay)
-        #expect(applied.report?.passed == true)
-        #expect(try await WeightDeltaTests.logits(container1) != baseLogits)
-        let expectedTokens = try await Self.greedyTokens(in: container1, prompts: Self.prompts)
-        let expectedText = try await Self.greedyText(on: engine1, prompts: Self.prompts)
-
-        let capturer1 = OutputCapturer()
-        let server1 = MCPServer(orchestrator: ModelOrchestratorActor(engine: engine1)) { capturer1.capture($0) }.withResearchTools(true)
-        let exportedText = try await Self.callMCPTool(server1, capturer: capturer1, name: "overlay_export", arguments: ["id": overlay1.id.rawValue])
-        let manifest = try OverlayManifest.fromJSON(exportedText)
-        #expect(manifest.kind == .rankOneAdapter && manifest.layer == 0 && manifest.module == Self.downProj)
-        #expect(manifest.uCount == 128 && manifest.vCount == 64 && manifest.gates == gate)
-
-        let engine2 = try await Self.engine(.qwen3)
-        let container2 = try #require(await engine2.container)
-        let capturer2 = OutputCapturer()
-        let server2 = MCPServer(orchestrator: ModelOrchestratorActor(engine: engine2)) { capturer2.capture($0) }.withResearchTools(true)
-        let importText = try await Self.callMCPTool(server2, capturer: capturer2, name: "overlay_import", arguments: ["json": exportedText])
-        let importedVerdict = try JSONDecoder().decode(AdapterVerdict.self, from: Data(importText.utf8))
-        let overlay2 = try #require(importedVerdict.overlay)
-        #expect(importedVerdict.report?.passed == true)
-        #expect(try await Self.greedyTokens(in: container2, prompts: Self.prompts) == expectedTokens)
-        #expect(try await Self.greedyText(on: engine2, prompts: Self.prompts) == expectedText)
-        try await engine2.undo(overlay2.id)
-        #expect(try await WeightDeltaTests.logits(container2) == baseLogits)
+        let sample = try await Self.exportRankOne()
+        try await Self.verifyMCPReplay(sample)
 
         let file = FileManager.default.temporaryDirectory.appending(path: "serve-overlay-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: file) }
-        try Data(exportedText.utf8).write(to: file)
-        let engine3 = try await Self.engine(.qwen3)
-        let container3 = try #require(await engine3.container)
-        let orch3 = ModelOrchestratorActor(engine: engine3)
-        try await ServeCommand.parse(["--overlay", file.path]).loadOverlays(into: orch3)
-        #expect(try await Self.greedyTokens(in: container3, prompts: Self.prompts) == expectedTokens)
+        try Data(sample.json.utf8).write(to: file)
+        let engine = try await Self.engine(.qwen3)
+        let container = try #require(await engine.container)
+        let orch = ModelOrchestratorActor(engine: engine)
+        try await ServeCommand.parse(["--overlay", file.path]).loadOverlays(into: orch)
+        #expect(try await Self.greedyTokens(in: container, prompts: Self.prompts) == sample.tokens)
     }
 
     @Test("Exporting a committed steering overlay preserves steering kind/layer and replays identically across fresh engines")
     func steeringCommitExportAndReplay() async throws {
-        let engine1 = try await Self.engine(.qwen3)
-        let found = try await engine1.contrast(LabSteerTests.contrast)
-        var commit = SteeringCommit(
-            layer: found.bestLayer,
-            direction: found.direction,
-            scale: 4,
-            gate: GateRequest(heldOut: Self.heldOut, maxKL: 100, maxPerplexityRise: 100)
-        )
-        commit.positive = LabSteerTests.positive
-        let verdict1 = try await engine1.commitSteering(commit)
-        let overlay1 = try #require(verdict1.overlay)
-        let manifest = try await engine1.exportOverlay(overlay1.id)
-        #expect(manifest.kind == .steeringCommit && manifest.layer == found.bestLayer)
-        #expect(manifest.gates == commit.gate)
+        let manifest = try await Self.exportSteering()
+        let replayed = try await Self.replaySteering(manifest)
 
-        let engine2 = try await Self.engine(.qwen3)
-        let container2 = try #require(await engine2.container)
-        let baseLogits = try await WeightDeltaTests.logits(container2)
-        let verdict2 = try await engine2.importOverlay(manifest, gate: nil)
-        #expect(verdict2.overlay != nil && verdict2.report?.passed == true)
-        #expect(try await WeightDeltaTests.logits(container2) != baseLogits)
-        let tokens2 = try await Self.greedyTokens(in: container2, prompts: Self.prompts)
-
-        let engine3 = try await Self.engine(.qwen3)
-        let container3 = try #require(await engine3.container)
-        let verdict3 = try await engine3.importOverlay(manifest, gate: nil)
-        #expect(verdict3.overlay != nil && verdict3.report?.passed == true)
-        #expect(try await Self.greedyTokens(in: container3, prompts: Self.prompts) == tokens2)
+        let engine = try await Self.engine(.qwen3)
+        let container = try #require(await engine.container)
+        let verdict = try await engine.importOverlay(manifest, gate: nil)
+        #expect(verdict.overlay != nil && verdict.report?.passed == true)
+        #expect(try await Self.greedyTokens(in: container, prompts: Self.prompts) == replayed)
     }
 
     @Test("Import refuses mismatched ParameterFingerprint, failing gate_check, and active generation without activating any overlay")
     func importRefusalsLeaveZeroOverlays() async throws {
-        let sourceEngine = try await Self.engine(.qwen3)
-        let u = (0 ..< 128).map { Float(Float16(Double(($0 % 7) - 3) * 0.25)) }
-        let v = (0 ..< 64).map { Float(Float16(Double(($0 % 5) - 2) * 0.25)) }
-        let looseGate = GateRequest(heldOut: Self.heldOut, maxKL: 100, maxPerplexityRise: 100)
-        let sourceOverlay = try #require(
-            try await sourceEngine.applyAdapter(.rankOne(module: Self.downProj, input: u, output: v, scale: 0.75), gate: looseGate).overlay
-        )
-        let exported = try await sourceEngine.exportOverlay(sourceOverlay.id)
-
-        let otherModelEngine = try await Self.engine(.qwen3Small)
-        let otherContainer = try #require(await otherModelEngine.container)
-        await #expect(throws: BasaltError.self) {
-            _ = try await otherModelEngine.importOverlay(exported, gate: nil)
-        }
-        #expect(await otherModelEngine.overlays().isEmpty)
-        #expect(await LabGateTests.loraLayers(otherContainer) == 0)
-
         let strictEngine = try await Self.engine(.qwen3)
         let strictContainer = try #require(await strictEngine.container)
         let pristineLogits = try await WeightDeltaTests.logits(strictContainer)
+        let u = (0 ..< 128).map { Float(Float16(Double(($0 % 7) - 3) * 0.25)) }
+        let v = (0 ..< 64).map { Float(Float16(Double(($0 % 5) - 2) * 0.25)) }
+        let looseGate = GateRequest(heldOut: Self.heldOut, maxKL: 100, maxPerplexityRise: 100)
+        let fingerprint = await strictContainer.perform { context in
+            ParameterFingerprint.capturePristine(of: context.model).aggregateHash
+        }
+        let exported = try OverlayManifest(
+            kind: .rankOneAdapter,
+            layer: 0,
+            module: Self.downProj,
+            factors: .init(input: u, output: v, scale: 0.75),
+            gates: looseGate,
+            fingerprint: fingerprint
+        )
+        try await Self.checkFingerprintRefusal(exported)
+
         var strictManifest = exported
         strictManifest.gates = GateRequest(heldOut: Self.heldOut, maxKL: 0, maxPerplexityRise: 0)
         let failedVerdict = try await strictEngine.importOverlay(strictManifest, gate: nil)
@@ -244,30 +192,131 @@ struct OverlayPortabilityEngineTests {
         #expect(await LabGateTests.loraLayers(strictContainer) == 0)
         #expect(try await WeightDeltaTests.logits(strictContainer) == pristineLogits)
 
-        let strictOrch = ModelOrchestratorActor(engine: strictEngine)
+        let orchestrator = ModelOrchestratorActor(engine: strictEngine, gate: GenerationGate(maxConcurrent: 2))
         let serveCmd = try ServeCommand.parse([])
-        await #expect(throws: BasaltError.self) {
-            _ = try await serveCmd.applyOverlayManifests([strictManifest], into: strictOrch)
+        let failure = await #expect(throws: BasaltError.self) {
+            _ = try await serveCmd.applyOverlayManifests([strictManifest], into: orchestrator)
         }
+        guard case .invalidRequestStructure(let details)? = failure else {
+            Issue.record("Expected serve to reject the failed overlay gate")
+            return
+        }
+        #expect(details.hasPrefix("serve --overlay: overlay on \(Self.downProj) failed gate"))
         #expect(await strictEngine.overlays().isEmpty)
+        #expect(await LabGateTests.loraLayers(strictContainer) == 0)
+        #expect(try await WeightDeltaTests.logits(strictContainer) == pristineLogits)
 
-        let busyEngine = try await Self.engine(.qwen3)
-        let orchestrator = ModelOrchestratorActor(engine: busyEngine, gate: GenerationGate(maxConcurrent: 2))
         let capturer = OutputCapturer()
         let server = MCPServer(orchestrator: orchestrator) { capturer.capture($0) }.withResearchTools(true)
-        let ticket = try await orchestrator.gate.admit(priority: .standard)
-        let busyLine = try await Self.dispatchMCP(server, capturer: capturer, name: "overlay_import", arguments: ["json": try exported.toJSON()])
-        #expect(busyLine.contains("-32012"))
-        #expect(await busyEngine.overlays().isEmpty)
-        await orchestrator.gate.release(ticket)
+        let json = try exported.toJSON()
+        do {
+            let ticket = try await orchestrator.gate.admit(priority: .standard)
+            defer { await orchestrator.gate.release(ticket) }
+            let busyLine = try await Self.dispatchMCP(server, capturer: capturer, name: "overlay_import", arguments: ["json": json])
+            let reply = try #require(try JSONSerialization.jsonObject(with: Data(busyLine.utf8)) as? [String: Any])
+            let error = try #require(reply["error"] as? [String: Any])
+            #expect(error["code"] as? Int == -32012)
+            #expect(await strictEngine.overlays().isEmpty)
+        }
 
-        let idleText = try await Self.callMCPTool(server, capturer: capturer, name: "overlay_import", arguments: ["json": try exported.toJSON()])
+        let idleText = try await Self.callMCPTool(server, capturer: capturer, name: "overlay_import", arguments: ["json": json])
         let idleVerdict = try JSONDecoder().decode(AdapterVerdict.self, from: Data(idleText.utf8))
         #expect(idleVerdict.overlay != nil && idleVerdict.report?.passed == true)
     }
 }
 
 extension OverlayPortabilityEngineTests {
+    struct RankOneSample {
+        let json: String
+        let logits: [UInt32]
+        let tokens: [[Int]]
+        let text: [String]
+    }
+
+    static func exportRankOne() async throws -> RankOneSample {
+        let engine = try await Self.engine(.qwen3)
+        let container = try #require(await engine.container)
+        let baseLogits = try await WeightDeltaTests.logits(container)
+        let u = (0 ..< 128).map { Float(Float16(Double(($0 % 7) - 3) * 0.25)) }
+        let v = (0 ..< 64).map { Float(Float16(Double(($0 % 5) - 2) * 0.25)) }
+        let gate = GateRequest(heldOut: Self.heldOut, maxKL: 100, maxPerplexityRise: 100)
+
+        let applied = try await engine.applyAdapter(.rankOne(module: Self.downProj, input: u, output: v, scale: 0.75), gate: gate)
+        let overlay = try #require(applied.overlay)
+        #expect(applied.report?.passed == true)
+        #expect(try await WeightDeltaTests.logits(container) != baseLogits)
+        let expectedTokens = try await Self.greedyTokens(in: container, prompts: Self.prompts)
+        let expectedText = try await Self.greedyText(on: engine, prompts: Self.prompts)
+
+        let capturer = OutputCapturer()
+        let server = MCPServer(orchestrator: ModelOrchestratorActor(engine: engine)) { capturer.capture($0) }.withResearchTools(true)
+        let exportedText = try await Self.callMCPTool(server, capturer: capturer, name: "overlay_export", arguments: ["id": overlay.id.rawValue])
+        let manifest = try OverlayManifest.fromJSON(exportedText)
+        #expect(manifest.kind == .rankOneAdapter && manifest.layer == 0 && manifest.module == Self.downProj)
+        #expect(manifest.uCount == 128 && manifest.vCount == 64 && manifest.gates == gate)
+        return RankOneSample(json: exportedText, logits: baseLogits, tokens: expectedTokens, text: expectedText)
+    }
+
+    static func verifyMCPReplay(_ sample: RankOneSample) async throws {
+        let engine = try await Self.engine(.qwen3)
+        let container = try #require(await engine.container)
+        let capturer = OutputCapturer()
+        let server = MCPServer(orchestrator: ModelOrchestratorActor(engine: engine)) { capturer.capture($0) }.withResearchTools(true)
+        let importText = try await Self.callMCPTool(server, capturer: capturer, name: "overlay_import", arguments: ["json": sample.json])
+        let importedVerdict = try JSONDecoder().decode(AdapterVerdict.self, from: Data(importText.utf8))
+        let overlay = try #require(importedVerdict.overlay)
+        #expect(importedVerdict.report?.passed == true)
+        #expect(try await Self.greedyTokens(in: container, prompts: Self.prompts) == sample.tokens)
+        #expect(try await Self.greedyText(on: engine, prompts: Self.prompts) == sample.text)
+        try await engine.undo(overlay.id)
+        #expect(try await WeightDeltaTests.logits(container) == sample.logits)
+    }
+
+    static func exportSteering() async throws -> OverlayManifest {
+        let engine = try await Self.engine(.qwen3)
+        let found = try await engine.contrast(LabSteerTests.contrast)
+        var commit = SteeringCommit(
+            layer: found.bestLayer,
+            direction: found.direction,
+            scale: 4,
+            gate: GateRequest(heldOut: Self.heldOut, maxKL: 100, maxPerplexityRise: 100)
+        )
+        commit.positive = LabSteerTests.positive
+        let verdict = try await engine.commitSteering(commit)
+        let overlay = try #require(verdict.overlay)
+        let manifest = try await engine.exportOverlay(overlay.id)
+        #expect(manifest.kind == .steeringCommit && manifest.layer == found.bestLayer)
+        #expect(manifest.gates == commit.gate)
+        return manifest
+    }
+
+    static func replaySteering(_ manifest: OverlayManifest) async throws -> [[Int]] {
+        let engine = try await Self.engine(.qwen3)
+        let container = try #require(await engine.container)
+        let baseLogits = try await WeightDeltaTests.logits(container)
+        let verdict = try await engine.importOverlay(manifest, gate: nil)
+        #expect(verdict.overlay != nil && verdict.report?.passed == true)
+        #expect(try await WeightDeltaTests.logits(container) != baseLogits)
+        return try await Self.greedyTokens(in: container, prompts: Self.prompts)
+    }
+}
+
+extension OverlayPortabilityEngineTests {
+    static func checkFingerprintRefusal(_ manifest: OverlayManifest) async throws {
+        let engine = try await Self.engine(.qwen3Small)
+        let container = try #require(await engine.container)
+        let mismatch = await #expect(throws: BasaltError.self) {
+            _ = try await engine.importOverlay(manifest, gate: nil)
+        }
+        guard case .invalidRequestStructure(let details)? = mismatch else {
+            Issue.record("Expected an overlay fingerprint mismatch")
+            return
+        }
+        #expect(details.hasPrefix("overlay_import: model fingerprint mismatch"))
+        #expect(await engine.overlays().isEmpty)
+        #expect(await LabGateTests.loraLayers(container) == 0)
+    }
+
     static func engine(_ family: TinyModel.Family) async throws -> MLXInferenceEngine {
         let engine = try await TinyModel.engine(family)
         await engine.skipJournalForDeltaTests()

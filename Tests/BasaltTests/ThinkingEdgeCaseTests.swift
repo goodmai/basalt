@@ -374,7 +374,7 @@ struct ThinkingBudgetWireTests {
         let full = try #require(await fullEngine.lastRequest)
         #expect(full.maxTokens == GenerationRequest.maximumTokens)
         #expect(full.effectiveThinkingBudget == expected)
-        #expect(full.answerTokenLimit == GenerationRequest.maximumTokens - expected - headroom)
+        #expect(full.answerTokenLimit == nil && full.clientTokenLimit == GenerationRequest.maximumTokens)
 
         let (cappedApp, cappedEngine) = try await base.app()
         try await base.post(cappedApp, "/v1/chat/completions", body) { #expect($0.status == .ok) }
@@ -382,7 +382,7 @@ struct ThinkingBudgetWireTests {
         let cappedExpected = min(expected, 65_536 / 2 - headroom)
         #expect(capped.maxTokens == 65_536)
         #expect(capped.effectiveThinkingBudget == cappedExpected)
-        #expect(capped.answerTokenLimit == 65_536 - cappedExpected - headroom)
+        #expect(capped.answerTokenLimit == nil && capped.clientTokenLimit == 65_536)
     }
 
     @Test("Anthropic /v1/messages at max_tokens 131072 keeps the ceiling and budget_tokens, and refuses budget_tokens >= max_tokens (#962)",

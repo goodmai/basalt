@@ -254,6 +254,7 @@ struct StrataWave5PackOverlapTests {
             from: dir,
             streaming: ExpertStreaming(cacheBytes: ByteCount(1 << 28)),
             kvBytes: .zero,
+            host: ExpertStreamingParityTests.slotHost,
             tokenizerLoader: ByteTokenizerLoader()
         ))
 
