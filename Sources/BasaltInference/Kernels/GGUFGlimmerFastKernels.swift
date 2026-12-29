@@ -299,7 +299,6 @@ extension GGUFGlimmerFastKernels {
                 ("Q", Int(type.rawValue)),
                 ("BE", type.block.elements),
                 ("BB", type.block.bytes),
-                ("HALF_MMA", x2d.dtype != .float32),
                 ("T", x2d.dtype),
             ],
             grid: (128 * nTiles, mTiles, 1),
