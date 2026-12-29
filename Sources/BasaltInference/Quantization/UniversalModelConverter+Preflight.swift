@@ -200,6 +200,19 @@ extension UniversalModelConverter {
 }
 
 extension UniversalModelConverter {
+    static func shouldCleanPartialOutput(
+        request: ModelConversionRequest, detected: DetectedSourceCheckpoint, sourceURL: URL, outputURL: URL
+    ) throws(BasaltError) -> Bool {
+        if detected.format == "gguf" {
+            try validateEmptyOrNewOutputDirectory(outputURL, sourceURL: sourceURL)
+            if request.target.isDense, request.adapter == nil,
+               try effectiveContainerFormat(for: request, outputURL: outputURL) == .safetensors {
+                return false
+            }
+        }
+        return outputURL != sourceURL && PosixIO.lstat(path: outputURL.path) == nil
+    }
+
     static func preflightGGUFKQuantArchitecture(
         target: QuantizationTarget, source: URL, detected: DetectedSourceCheckpoint
     ) throws(BasaltError) {

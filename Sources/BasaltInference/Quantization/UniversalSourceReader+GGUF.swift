@@ -66,12 +66,31 @@ extension UniversalSourceReader {
         dtype: DType,
         onStep: (@Sendable (String) -> Void)?
     ) throws -> WeightConverter.Summary {
-        try GGUFDenseExporter.validateOutputDoesNotOverlap(source: source, output: output)
+        try UniversalModelConverter.validateEmptyOrNewOutputDirectory(output, sourceURL: source)
         let prepared = try GGUFDenseExporter.prepare(from: source, dtype: dtype)
-        let existedBefore = FileManager.default.fileExists(atPath: output.path)
-        var completed = false
-        defer { if !completed, !existedBefore { try? FileManager.default.removeItem(at: output) } }
-        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        let parent = output.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        let stage = parent.appending(component: ".basalt-gguf-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(
+            at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
+        )
+        var published = false
+        defer { if !published { try? FileManager.default.removeItem(at: stage) } }
+        let summary = try writeGGUFDense(prepared, to: stage, dtype: dtype)
+        try UniversalModelConverter.validateEmptyOrNewOutputDirectory(output, sourceURL: source)
+        guard Darwin.rename(stage.path, output.path) == 0 else {
+            throw BasaltError.invalidRequestStructure(details: "convert: cannot publish GGUF output at \(output.path) (errno \(errno))")
+        }
+        published = true
+        onStep?("canonical GGUF decode wrote \(summary.outputTensors) tensor(s) in \(summary.shards) shard(s)")
+        return summary
+    }
+
+    private static func writeGGUFDense(
+        _ prepared: GGUFDenseExporter.PreparedExport,
+        to output: URL,
+        dtype: DType
+    ) throws -> WeightConverter.Summary {
         try GGUFDenseExporter.copySidecarsSafely(resolved: prepared.resolved, to: output)
         let configBytes = try JSONSerialization.data(withJSONObject: prepared.config, options: [.prettyPrinted, .sortedKeys])
         try configBytes.write(to: output.appending(component: "config.json"))
@@ -94,11 +113,9 @@ extension UniversalSourceReader {
             }
         }
         guard summary.outputTensors > 0 else {
-            throw BasaltError.weightsCorrupted(path: source.path, reason: "GGUF source contains zero tensors")
+            throw BasaltError.weightsCorrupted(path: prepared.resolved.displayURL.path, reason: "GGUF source contains zero tensors")
         }
         summary.shards = try writer.finish()
-        completed = true
-        onStep?("canonical GGUF decode wrote \(summary.outputTensors) tensor(s) in \(summary.shards) shard(s)")
         return summary
     }
 }

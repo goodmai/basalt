@@ -27,14 +27,6 @@ enum GGUFDenseExporter {
         let floats: [Float]
     }
 
-    static func validateOutputDoesNotOverlap(source: URL, output: URL) throws(BasaltError) {
-        let srcStd = source.standardizedFileURL.resolvingSymlinksInPath().path
-        let outStd = output.standardizedFileURL.resolvingSymlinksInPath().path
-        guard outStd != srcStd, !outStd.hasPrefix(srcStd + "/"), !srcStd.hasPrefix(outStd + "/") else {
-            throw .invalidRequestStructure(details: "convert: output directory overlaps GGUF source")
-        }
-    }
-
     static func prepare(from source: URL, dtype: DType) throws -> PreparedExport {
         guard let resolved = try GGUFSourceResolver.resolve(at: source) else {
             throw BasaltError.modelNotFound(identifier: source.path)
@@ -89,7 +81,7 @@ enum GGUFDenseExporter {
             for key in UniversalSourceReader.customConfigKeys { textCfg[key] = nil }
             json["text_config"] = textCfg
         }
-        json["torch_dtype"] = dtype == .float16 ? "float16" : "bfloat16"
+        json["torch_dtype"] = GGUFConfigSynthesizer.torchDType(dtype)
         return json
     }
 
@@ -258,6 +250,14 @@ private enum GGUFConfigSynthesizer {
         return GGUFTensorPlan(source: tensor.name, target: tensor.name, transform: .none, bits: nil)
     }
 
+    static func torchDType(_ dtype: DType) -> String {
+        switch dtype {
+        case .float32: "float32"
+        case .float16: "float16"
+        default: "bfloat16"
+        }
+    }
+
     static func synthesize(metadata: [String: GGUFValue], files: [GGUFFile], dtype: DType) -> [String: Any] {
         let rawArch: String = if case .string(let s)? = metadata["general.architecture"] { s } else { "" }
         let archKey = rawArch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -265,7 +265,7 @@ private enum GGUFConfigSynthesizer {
         let modelType = resolvedModelType(archKey: archKey, expertCount: expertCount)
         var config: [String: Any] = [
             "model_type": modelType,
-            "torch_dtype": dtype == .float16 ? "float16" : "bfloat16",
+            "torch_dtype": torchDType(dtype),
         ]
         if let archClass = architectureClasses[modelType] { config["architectures"] = [archClass] }
         populateGeometry(&config, archKey: archKey, metadata: metadata, files: files)

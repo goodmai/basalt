@@ -71,9 +71,11 @@ struct W46UniversalGGUFSourceTests {
         let canonicalOut = root.appending(component: "canonical-f32")
         let summary = try await UniversalSourceReader.exportCanonicalDense(from: ggufDir, to: canonicalOut, dtype: .float32)
         #expect(summary.outputTensors == 12 && summary.shards == 1)
+        let config = try W46GGUFFixture.readJSON(at: canonicalOut.appending(component: "config.json"))
+        #expect(config["torch_dtype"] as? String == "float32")
         let loaded = try loadArrays(url: canonicalOut.appending(component: "model.safetensors"))
         let exportedQ = try #require(loaded["model.layers.0.self_attn.q_proj.weight"])
-        #expect(exportedQ.shape == [64, 64])
+        #expect(exportedQ.shape == [64, 64] && exportedQ.dtype == .float32)
         #expect(W46GGUFFixture.maxAbsDiff(exportedQ.asArray(Float.self), fixture.qProjValues) < 2e-2)
     }
 
@@ -109,6 +111,7 @@ struct W46UniversalGGUFSourceTests {
         #expect(quant["bits"] as? Int == 4 && quant["group_size"] as? Int == 64 && quant["mode"] as? String == "affine")
 
         let denseOut = root.appending(component: "out-dense-dir")
+        try FileManager.default.createDirectory(at: denseOut, withIntermediateDirectories: false)
         let denseReq = ModelConversionRequest(source: ggufDir.path, outputId: "local/gguf-to-dense", target: .denseBF16, recipe: "rtn")
         let denseRes = try await UniversalModelConverter.convertToDirectory(
             request: denseReq, sourceURL: ggufDir, outputURL: denseOut
@@ -129,6 +132,8 @@ struct W46UniversalGGUFSourceTests {
         let ggufURL = isolatedDir.appending(component: "model.gguf")
         try fixture.data.write(to: ggufURL)
 
+        let synthesized = try GGUFDenseExporter.prepare(from: ggufURL, dtype: .float32)
+        #expect(synthesized.config["torch_dtype"] as? String == "float32")
         let outDir = root.appending(component: "out-standalone-affine")
         let req = ModelConversionRequest(
             source: ggufURL.path, outputId: "local/standalone-affine", target: .affine(bits: 4, groupSize: 64), recipe: "rtn"
@@ -225,6 +230,80 @@ extension W46UniversalGGUFSourceTests {
         try validData.write(to: ambiguousDir.appending(component: "alpha.gguf"))
         try validData.write(to: ambiguousDir.appending(component: "beta.gguf"))
         #expect(throws: BasaltError.self) { _ = try UniversalSourceReader.detect(at: ambiguousDir) }
+    }
+}
+
+extension W46UniversalGGUFSourceTests {
+    @Test("Dense GGUF conversion refuses populated and symlink destinations without touching existing files")
+    func preservesExistingDestination() async throws {
+        let root = try W46GGUFFixture.makeTempDir("overwrite")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appending(component: "source")
+        let fixture = try W46GGUFFixture.makeMinimalGGUFData()
+        try W46GGUFFixture.writeGGUFDirectory(at: source, ggufData: fixture.data, withConfigAndTokenizer: true)
+        let out = root.appending(component: "destination")
+        try FileManager.default.createDirectory(at: out, withIntermediateDirectories: false)
+        let link = root.appending(component: "alias")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: out)
+        await #expect(throws: BasaltError.self) {
+            _ = try await UniversalSourceReader.exportCanonicalDense(from: source, to: link)
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: out.path).isEmpty)
+        let sentinel = out.appending(component: "config.json")
+        let original = Data("existing".utf8)
+        try original.write(to: sentinel)
+        let request = ModelConversionRequest(source: source.path, outputId: "local/test", target: .denseBF16, recipe: "rtn")
+        await #expect(throws: BasaltError.self) {
+            _ = try await UniversalModelConverter.convertToDirectory(
+                request: request, sourceURL: source, outputURL: out
+            ) { _ in }
+        }
+        #expect(try Data(contentsOf: sentinel) == original)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: out.path) == ["config.json"])
+    }
+
+    @Test("A destination created by another writer during GGUF conversion survives outer error cleanup")
+    func preservesConcurrentDestination() async throws {
+        let root = try W46GGUFFixture.makeTempDir("concurrent")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appending(component: "source")
+        let fixture = try W46GGUFFixture.makeMinimalGGUFData()
+        try W46GGUFFixture.writeGGUFDirectory(at: source, ggufData: fixture.data, withConfigAndTokenizer: true)
+        let out = root.appending(component: "new")
+        let marker = out.appending(component: "config.json")
+        let original = Data("concurrent".utf8)
+        let request = ModelConversionRequest(source: source.path, outputId: "local/test", target: .denseBF16, recipe: "rtn")
+        await #expect(throws: BasaltError.self) {
+            _ = try await UniversalModelConverter.convertToDirectory(
+                request: request, sourceURL: source, outputURL: out
+            ) { progress in
+                guard progress.phase == "decoding" else { return }
+                try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: false)
+                try? original.write(to: marker, options: .withoutOverwriting)
+            }
+        }
+        #expect(try Data(contentsOf: marker) == original)
+    }
+
+    @Test("A rejected GGUF sidecar leaves an existing empty destination and its siblings intact")
+    func rollsBackPartialSidecars() async throws {
+        let root = try W46GGUFFixture.makeTempDir("rollback")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appending(component: "source")
+        let fixture = try W46GGUFFixture.makeMinimalGGUFData()
+        try W46GGUFFixture.writeGGUFDirectory(at: source, ggufData: fixture.data, withConfigAndTokenizer: false)
+        let outside = root.appending(component: "outside.json")
+        try Data("{}".utf8).write(to: outside)
+        try Data("{}".utf8).write(to: source.appending(component: "a.json"))
+        try FileManager.default.createSymbolicLink(at: source.appending(component: "tokenizer.json"), withDestinationURL: outside)
+        let out = root.appending(component: "out")
+        try FileManager.default.createDirectory(at: out, withIntermediateDirectories: false)
+        let siblings = try FileManager.default.contentsOfDirectory(atPath: root.path).sorted()
+        await #expect(throws: BasaltError.self) {
+            _ = try await UniversalSourceReader.exportCanonicalDense(from: source, to: out)
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: out.path).isEmpty)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root.path).sorted() == siblings)
     }
 }
 
