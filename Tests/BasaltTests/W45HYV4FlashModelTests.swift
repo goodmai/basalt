@@ -217,7 +217,9 @@ struct W45HYV4FlashModelTests {
         #expect(model.model.hcHead != nil && model.vit != nil && model.dfly != nil)
 
         let cache = model.newCache(parameters: nil)
-        #expect(cache.count == 4 && cache[0] is KVCacheSimple && cache[1] is RotatingKVCache)
+        try #require(cache.count == 4)
+        let engram = try #require(cache[1] as? HYV4FlashEngramKVCache)
+        #expect(cache[0] is KVCacheSimple && engram.base is RotatingKVCache)
         #expect(cache[2] is KVCacheSimple && cache[3] is RotatingKVCache)
 
         let stateKey = LMOutput.Key<Int>("hy_v4_flash_step_marker")

@@ -225,23 +225,22 @@ struct W45HYV4FlashDFly21Tests {
 
     @Test("Leviathan rejection sampling conserves the exact target distribution and computes exact block rollbacks")
     func rejectionSamplingDistributionConservationAndBlockRollbacks() {
-        let target: [Float] = [0.05, 0.50, 0.15, 0.25, 0.05]
-        let draft: [Float] = [0.35, 0.10, 0.30, 0.20, 0.05]
-        let residual = HYV4FlashDFlyVerifierCore.residualDistribution(
-            target: target.map(Double.init),
-            draft: draft.map(Double.init)
-        )
-        let sumMin = zip(target, draft).reduce(0.0) { $0 + min(Double($1.0), Double($1.1)) }
-        for token in 0 ..< target.count {
-            let exact = min(Double(target[token]), Double(draft[token])) + (1.0 - sumMin) * residual[token]
-            #expect(abs(exact - Double(target[token])) < 1e-12)
+        let p = [0.05, 0.50, 0.15, 0.25, 0.05]
+        let q = [0.35, 0.10, 0.30, 0.20, 0.05]
+        let residual = HYV4FlashDFlyVerifierCore.residualDistribution(target: p, draft: q)
+        let sumMin = zip(p, q).reduce(0.0) { $0 + min($1.0, $1.1) }
+        for token in p.indices {
+            let exact = min(p[token], q[token]) + (1.0 - sumMin) * residual[token]
+            #expect(abs(exact - p[token]) < 1e-12)
         }
 
+        let target = p.map(Float.init)
+        let draft = q.map(Float.init)
         let grid = 100
         var empirical = [Double](repeating: 0.0, count: target.count)
         let cellWeight = 1.0 / Double(grid * grid)
         for proposed in 0 ..< draft.count {
-            let qProb = Double(draft[proposed])
+            let qProb = q[proposed]
             for uIdx in 0 ..< grid {
                 let u = Float((Double(uIdx) + 0.5) / Double(grid))
                 for fIdx in 0 ..< grid {
@@ -258,7 +257,7 @@ struct W45HYV4FlashDFly21Tests {
             }
         }
         for token in 0 ..< target.count {
-            #expect(abs(empirical[token] - Double(target[token])) < 1e-2)
+            #expect(abs(empirical[token] - p[token]) < 1e-2)
         }
 
         let draftRows = Array(repeating: draft, count: 8)
