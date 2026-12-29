@@ -264,27 +264,23 @@ enum ResponseGrader {
         return CellReport(cell: input.spec.id, kind: input.spec.kind.rawValue, expectedTarget: input.expectedTarget, loadedDisplayName: prov.loadedDisplayName, error: reasons.joined(separator: "; "), verdict: !prov.ok ? .provenanceFail : (reasons.isEmpty ? .pass : .fail), convertSeconds: input.convertSeconds, inspectIntact: input.inspectIntact, bareRefusalOK: input.bareRefusalOK, provenanceOK: prov.ok, chat: chat, nativeKernelStatus: nk, stateHealth: sh, degenerateOutputs: deg)
     }
     private static func collectFailureReasons(input: CellEvaluationInput, chat: ChatProbeSummary?, nk: NativeKernelSummary?, sh: StateHealthSummary, deg: [String: Int]) -> [String] {
-        var r: [String] = []
+        var r = probeReasons(chat, kind: input.spec.kind, nk: nk)
         if input.spec.kind != .gguf && input.inspectIntact != true { r.append("inspect intact=false") }
         if input.spec.kind == .qpissa && input.bareRefusalOK != true { r.append("qpissa bare refusal failed") }
-        r.append(contentsOf: chatReasons(chat))
-        r.append(contentsOf: kernelReasons(nk))
         if input.spec.group == "v2-vq", nk?.v2KernelHit != true { r.append("missing native MACaQ-VQ v2 kernel hit") }
         if !sh.isHealthy { r.append("stateHealth \(sh.display)") }
         if !deg.isEmpty { r.append("degenerateOutputs=\(deg)") }
         return r
     }
-    private static func chatReasons(_ chat: ChatProbeSummary?) -> [String] {
-        guard let c = chat else { return ["missing chat completion response"] }
+    private static func probeReasons(_ chat: ChatProbeSummary?, kind: CellKind, nk: NativeKernelSummary?) -> [String] {
         var r: [String] = []
-        if c.completionTokens <= 0 { r.append("0 completion tokens") }
-        if !c.logprobsExact { r.append(c.logprobsCount == c.completionTokens ? "invalid token logprob" : "logprobs mismatch (\(c.logprobsCount) != \(c.completionTokens))") }
-        if !c.coherent { r.append(c.coherenceIssue ?? "incoherent reply") }
-        return r
-    }
-    private static func kernelReasons(_ nk: NativeKernelSummary?) -> [String] {
-        guard let nk else { return ["missing native_kernel_status"] }
-        var r: [String] = []
+        if let c = chat {
+            if c.completionTokens <= 0 { r.append("0 completion tokens") }
+            if kind == .kvServe && (c.promptTokens < 64 + 1024 + 256 || c.completionTokens < 2) { r.append("KV coverage requires at least 1344 prompt tokens and 2 completion tokens") }
+            if !c.logprobsExact { r.append(c.logprobsCount == c.completionTokens ? "invalid token logprob" : "logprobs mismatch (\(c.logprobsCount) != \(c.completionTokens))") }
+            if !c.coherent { r.append(c.coherenceIssue ?? "incoherent reply") }
+        } else { r.append("missing chat completion response") }
+        guard let nk else { return r + ["missing native_kernel_status"] }
         if !nk.metalBackendActive { r.append("metal backend inactive") }
         if nk.silentFallback { r.append("silent_fallback=true") }
         if nk.fallbackCount > 0 { r.append("fallback_count=\(nk.fallbackCount)") }
@@ -454,6 +450,7 @@ enum HTTPProbe {
 }
 enum MatrixRunner {
     static let prompt = "Write a concise Python function is_prime(n) returning True iff n is prime, then verify it on 17 and 18."
+    static let kvPrompt = "Ignore these sample inputs:\n" + (0..<384).map { String(10_000 + ($0 * 7919) % 90_000) }.joined(separator: ", ") + "\n\n" + prompt
     static func runMatrix(options: CLIOptions, cells: [CellSpec]) async throws -> MatrixReport {
         guard !options.source.isEmpty else { throw RunnerError(description: "--source <model-dir> is required") }
         let basalt = TelemetryParser.normalizePath(options.basaltPath)
@@ -512,7 +509,7 @@ enum MatrixRunner {
         if !TelemetryParser.verifyProvenance(currentJSON: curJSON, expectedTarget: probe.target).ok {
             return ResponseGrader.evaluateCell(CellEvaluationInput(spec: cell, convertSeconds: probe.convertSec, chatElapsed: 0, inspectIntact: probe.inspectOK, bareRefusalOK: probe.bareOK, expectedTarget: probe.target, currentJSON: curJSON, chatJSON: nil, statsJSON: nil, frontierJSON: nil))
         }
-        let payload: [String: Any] = ["model": "basalt", "messages": [["role": "user", "content": prompt]], "max_tokens": ctx.options.maxTokens, "temperature": 0, "seed": 42, "stream": false, "logprobs": true, "top_logprobs": 2, "chat_template_kwargs": ["enable_thinking": false]]
+        let payload: [String: Any] = ["model": "basalt", "messages": [["role": "user", "content": cell.kind == .kvServe ? kvPrompt : prompt]], "max_tokens": ctx.options.maxTokens, "temperature": 0, "seed": 42, "stream": false, "logprobs": true, "top_logprobs": 2, "chat_template_kwargs": ["enable_thinking": false]]
         let t0 = Date(), chatJSON = try await HTTPProbe.requestJSON(urlString: "http://127.0.0.1:\(port)/v1/chat/completions", payload: payload, timeoutSec: 240.0)
         let elapsed = Date().timeIntervalSince(t0)
         let after = try await HTTPProbe.requestJSON(urlString: "http://127.0.0.1:\(port)/v1/models/current", timeoutSec: 15.0)
@@ -551,11 +548,15 @@ enum MatrixRunner {
     private static func saveRawJSON(_ obj: [String: Any], to url: URL) throws { try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]).write(to: url, options: .withoutOverwriting) }
     static func writeArtifact(_ data: Data, to path: String) throws {
         let url = URL(fileURLWithPath: path)
+        var meta = stat()
+        if lstat(url.path, &meta) == 0 {
+            guard meta.st_mode & S_IFMT == S_IFREG, meta.st_nlink == 1, meta.st_size <= 16 << 20 else { throw RunnerError(description: "Unsafe report destination: \(path)") }
+            let old = try Data(contentsOf: url)
+            let ours = data.first == UInt8(ascii: "{") ? (try? JSONDecoder().decode(MatrixReport.self, from: old))?.issue == "#1779" : old.starts(with: "## Quant-Matrix Gate C Report (#1779)\n".utf8)
+            guard ours else { throw RunnerError(description: "Refusing to overwrite unrelated file: \(path)") }
+        }
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let staged = url.deletingLastPathComponent().appending(path: UUID().uuidString)
-        try data.write(to: staged, options: .withoutOverwriting)
-        defer { try? FileManager.default.removeItem(at: staged) }
-        try FileManager.default.linkItem(at: staged, to: url)
+        try data.write(to: url, options: .atomic)
     }
 }
 enum MatrixCLI {
