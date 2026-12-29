@@ -49,7 +49,7 @@ package enum GGUFGlimmerFastKernels {
 
     private static let fastDecodeKernel = MLXFast.metalKernel(
         name: "gguf_glimmer_fast_decode",
-        inputNames: ["x", "w", "meta"],
+        inputNames: ["x", "w"],
         outputNames: ["out"],
         source: GGUFGlimmerFastMSL.fastDecodeSource,
         header: GGUFGlimmerFastMSL.header,
@@ -58,7 +58,7 @@ package enum GGUFGlimmerFastKernels {
 
     private static let verifyGemmKernel = MLXFast.metalKernel(
         name: "gguf_glimmer_verify_gemm",
-        inputNames: ["x", "w", "meta"],
+        inputNames: ["x", "w"],
         outputNames: ["out"],
         source: GGUFGlimmerFastMSL.verifyGemmSource,
         header: GGUFGlimmerFastMSL.header,
@@ -67,7 +67,7 @@ package enum GGUFGlimmerFastKernels {
 
     private static let apple9PrefillKernel = MLXFast.metalKernel(
         name: "gguf_glimmer_apple9_prefill_gemm",
-        inputNames: ["x", "w", "meta"],
+        inputNames: ["x", "w"],
         outputNames: ["out"],
         source: GGUFGlimmerFastMSL.apple9PrefillGemmSource,
         header: GGUFGlimmerFastMSL.header,
@@ -191,7 +191,7 @@ extension GGUFGlimmerFastKernels {
         let (be, bb) = type.block
         guard rows > 0, columns > 0, outputs > 0,
               be >= 32, columns.isMultiple(of: be),
-              rows <= Int(UInt32.max), columns <= Int(UInt32.max), outputs <= Int(UInt32.max)
+              rows <= Int(Int32.max), columns <= Int(Int32.max), outputs <= Int(Int32.max)
         else { return nil }
         let expectedRowBytes = (columns / be) * bb
         guard packed.dim(1) == expectedRowBytes else { return nil }
@@ -207,22 +207,12 @@ extension GGUFGlimmerFastKernels {
         return ValidatedDims(rows: rows, columns: columns, outputs: outputs)
     }
 
-    private static func makeMeta(_ dims: ValidatedDims) -> MLXArray {
-        MLXArray([
-            UInt32(dims.rows), UInt32(dims.outputs), UInt32(dims.columns),
-            0, 0, 0, 0, 0,
-        ])
-    }
-
     private static func runVerify(
         x2d: MLXArray, packed: MLXArray, type: GGMLType, dims: ValidatedDims
     ) -> MLXArray {
         let paired = dims.rows <= 2 && type == .q4K && supportsPairedDecode
         recordNativeHit(type, pairedRows: paired ? dims.rows : 0)
-        let xClean = contiguous(x2d)
-        let wClean = contiguous(packed)
-        let meta = makeMeta(dims)
-        if paired { return runPairedDecode(xClean, wClean, meta, dims) }
+        if paired { return runPairedDecode(x2d, packed, dims) }
         if dims.rows == 1 {
             if type == .q8_0 {
                 record { $0.q8_0DecodeHits += 1 }
@@ -231,36 +221,36 @@ extension GGUFGlimmerFastKernels {
             }
             let groups = (dims.outputs + 15) / 16
             return fastDecodeKernel(
-                [xClean, wClean, meta],
+                [x2d, packed],
                 template: [
                     ("Q", Int(type.rawValue)),
                     ("BE", type.block.elements),
                     ("BB", type.block.bytes),
-                    ("T", xClean.dtype),
+                    ("T", x2d.dtype),
                 ],
                 grid: (32, 4 * groups, 1),
                 threadGroup: (32, 4, 1),
                 outputShapes: [[1, dims.outputs]],
-                outputDTypes: [xClean.dtype]
+                outputDTypes: [x2d.dtype]
             )[0]
         }
         if type == .q4K, isApple9OrNewer() {
-            return runQ4K(xClean, wClean, meta, dims)
+            return runQ4K(x2d, packed, dims)
         }
         recordVerifyHit(type: type)
         let groups = (dims.outputs + 15) / 16
         return verifyGemmKernel(
-            [xClean, wClean, meta],
+            [x2d, packed],
             template: [
                 ("Q", Int(type.rawValue)),
                 ("BE", type.block.elements),
                 ("BB", type.block.bytes),
-                ("T", xClean.dtype),
+                ("T", x2d.dtype),
             ],
             grid: (32, 4 * groups, 1),
             threadGroup: (32, 4, 1),
             outputShapes: [[dims.rows, dims.outputs]],
-            outputDTypes: [xClean.dtype]
+            outputDTypes: [x2d.dtype]
         )[0]
     }
 
@@ -298,24 +288,21 @@ extension GGUFGlimmerFastKernels {
     ) -> MLXArray {
         recordNativeHit(type)
         record { $0.apple9PrefillHits += 1 }
-        let xClean = contiguous(x2d)
-        let wClean = contiguous(packed)
-        let meta = makeMeta(dims)
         let nTiles = (dims.outputs + 31) / 32
         let mTiles = (dims.rows + 31) / 32
         return apple9PrefillKernel(
-            [xClean, wClean, meta],
+            [x2d, packed],
             template: [
                 ("Q", Int(type.rawValue)),
                 ("BE", type.block.elements),
                 ("BB", type.block.bytes),
-                ("HALF_MMA", xClean.dtype != .float32),
-                ("T", xClean.dtype),
+                ("HALF_MMA", x2d.dtype != .float32),
+                ("T", x2d.dtype),
             ],
             grid: (128 * nTiles, mTiles, 1),
             threadGroup: (128, 1, 1),
             outputShapes: [[dims.rows, dims.outputs]],
-            outputDTypes: [xClean.dtype]
+            outputDTypes: [x2d.dtype]
         )[0]
     }
 }
@@ -323,7 +310,7 @@ extension GGUFGlimmerFastKernels {
 extension GGUFGlimmerFastKernels {
     private static let q4KRegisterKernel = MLXFast.metalKernel(
         name: "gguf_glimmer_q4k_verify_registers",
-        inputNames: ["x", "w", "meta"],
+        inputNames: ["x", "w"],
         outputNames: ["out"],
         source: GGUFGlimmerFastMSL.q4KRegisterSource,
         header: GGUFGlimmerFastMSL.header,
@@ -332,7 +319,7 @@ extension GGUFGlimmerFastKernels {
 
     private static let q4KMatrixKernel = MLXFast.metalKernel(
         name: "gguf_glimmer_q4k_verify_matrix",
-        inputNames: ["x", "w", "meta"],
+        inputNames: ["x", "w"],
         outputNames: ["out"],
         source: GGUFGlimmerFastMSL.q4KMatrixSource,
         header: GGUFGlimmerFastMSL.header,
@@ -340,7 +327,7 @@ extension GGUFGlimmerFastKernels {
     )
 
     private static func runQ4K(
-        _ x: MLXArray, _ weights: MLXArray, _ meta: MLXArray, _ dims: ValidatedDims
+        _ x: MLXArray, _ weights: MLXArray, _ dims: ValidatedDims
     ) -> MLXArray {
         let m = dims.rows
         let n = dims.outputs
@@ -348,32 +335,29 @@ extension GGUFGlimmerFastKernels {
         if m <= 4 || (m <= 8 && small) {
             let mr = m <= 2 ? 2 : (m <= 4 ? 4 : 8)
             let nr = m <= 4 && !small ? 4 : 2
-            let groups = (n + 4 * nr - 1) / (4 * nr)
+            let groups = (n + 2 * nr - 1) / (2 * nr)
             record { state in
                 state.q4KVerifyHits += 1
                 state.q4KRegisterHits += 1
             }
             return q4KRegisterKernel(
-                [x, weights, meta],
+                [x, weights],
                 template: [("T", x.dtype), ("MR", mr), ("NR", nr)],
-                grid: (32, 4 * groups, 1),
-                threadGroup: (32, 4, 1),
+                grid: (32, 2 * groups, 1),
+                threadGroup: (32, 2, 1),
                 outputShapes: [[m, n]],
                 outputDTypes: [x.dtype]
             )[0]
         }
+        let tileN = 64
         record { state in
             state.q4KVerifyHits += 1
             state.q4KMatrixHits += 1
         }
         return q4KMatrixKernel(
-            [x, weights, meta],
-            template: [
-                ("T", x.dtype),
-                ("MR", m <= 8 ? 8 : 16),
-                ("HALF_MMA", x.dtype == .bfloat16),
-            ],
-            grid: (128 * ((n + 31) / 32), 1, 1),
+            [x, weights],
+            template: [("T", x.dtype), ("MR", m <= 8 ? 8 : 16)],
+            grid: (128 * ((n + tileN - 1) / tileN), 1, 1),
             threadGroup: (128, 1, 1),
             outputShapes: [[m, n]],
             outputDTypes: [x.dtype]
@@ -384,7 +368,7 @@ extension GGUFGlimmerFastKernels {
 extension GGUFGlimmerFastKernels {
     private static let pairedDecodeKernel = MLXFast.metalKernel(
         name: "gguf_glimmer_q4k_paired_decode",
-        inputNames: ["x", "w", "meta"],
+        inputNames: ["x", "w"],
         outputNames: ["out"],
         source: GGUFGlimmerFastMSL.q4KPairedDecodeSource,
         header: GGUFGlimmerFastMSL.header,
@@ -392,21 +376,19 @@ extension GGUFGlimmerFastKernels {
     )
 
     private static func runPairedDecode(
-        _ x: MLXArray, _ weights: MLXArray, _ meta: MLXArray, _ dims: ValidatedDims
+        _ x: MLXArray, _ weights: MLXArray, _ dims: ValidatedDims
     ) -> MLXArray {
         record { state in
             state.q4KVerifyHits += 1
             if dims.rows == 1 { state.q4KPairedDecodeHits += 1 }
             else { state.q4KPairedVerifyHits += 1 }
         }
-        let rowsPerLane = dims.rows == 1 ? 4 : 2
-        let rowsPerGroup = 4 * rowsPerLane
-        let groups = (dims.outputs + rowsPerGroup - 1) / rowsPerGroup
+        let groups = (dims.outputs + 7) / 8
         return pairedDecodeKernel(
-            [x, weights, meta],
+            [x, weights],
             template: [("T", x.dtype), ("MR", dims.rows)],
-            grid: (32, 4 * groups, 1),
-            threadGroup: (32, 4, 1),
+            grid: (32, 2 * groups, 1),
+            threadGroup: (32, 2, 1),
             outputShapes: [[dims.rows, dims.outputs]],
             outputDTypes: [x.dtype]
         )[0]

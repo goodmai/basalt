@@ -74,8 +74,9 @@ enum MuseGlimmerGQAAttentionMSL {
         if (b >= B || kv_head >= HKV || sp >= NS) { return; }
 
         const ulong uH = ulong(H), uHKV = ulong(HKV), uK = ulong(K), uD = ulong(HEAD_DIM), uNS = ulong(NS);
-        const ulong pos_start = (uK * ulong(sp)) / uNS;
-        const ulong pos_end = (uK * ulong(sp + 1)) / uNS;
+        const ulong split_keys = ulong(basalt_load_i32(shapes, 7ul));
+        const ulong pos_start = (split_keys * ulong(sp)) / uNS;
+        const ulong pos_end = (split_keys * ulong(sp + 1)) / uNS;
         if (pos_start >= pos_end) {
             if (sg == 0) {
                 #pragma unroll
@@ -107,7 +108,7 @@ enum MuseGlimmerGQAAttentionMSL {
 
         const ulong span = pos_end - pos_start;
         const ulong t_start = pos_start + (span * ulong(sg)) / ulong(NSG);
-        const ulong t_end = pos_start + (span * ulong(sg + 1)) / ulong(NSG);
+        const ulong t_end = metal::min(uK, pos_start + (span * ulong(sg + 1)) / ulong(NSG));
         const ulong kv_row = (ulong(b) * uHKV + ulong(kv_head)) * uK;
         const ulong kp_row = ulong(b) * ulong(kp_stride);
 

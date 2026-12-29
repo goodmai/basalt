@@ -419,6 +419,7 @@ func waitUntilServerReady(baseURL: String, server: ServerHandle, timeoutSeconds:
     }
     return false
 }
+func outputDigest(reasoning: String, answer: String) -> String { digest("\(reasoning.utf8.count):\(reasoning)\(answer)") }
 func stream(_ baseURL: String, prompt: String, opts: BenchOptions, sample s: inout Sample) async throws {
     let model = s.entry.engine == .magnitude ? opts.models[s.entry.format.rawValue]?.magnitudeID : nil
     let sampler = s.cell.sampler, maxTokens = opts.maxTokens
@@ -433,7 +434,7 @@ func stream(_ baseURL: String, prompt: String, opts: BenchOptions, sample s: ino
         "stop": stopSequences, "messages": [["role": "user", "content": prompt]],
     ])
     let t0 = ContinuousClock.now
-    var first: ContinuousClock.Instant?, last: ContinuousClock.Instant?, text = "", done = false
+    var first: ContinuousClock.Instant?, last: ContinuousClock.Instant?, reasoning = "", answer = "", done = false
     let (bytes, response) = try await URLSession.shared.bytes(for: req)
     guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw H2HError(description: "HTTP request failed") }
     for try await line in bytes.lines where line.hasPrefix("data:") {
@@ -441,7 +442,7 @@ func stream(_ baseURL: String, prompt: String, opts: BenchOptions, sample s: ino
         if payload == "[DONE]" { done = true; break }
         let obj = try object(Data(payload.utf8)), usage = obj["usage"] as? [String: Any]
         let delta = (obj["choices"] as? [[String: Any]])?.first?["delta"] as? [String: Any]
-        let chunk = (delta?["reasoning_content"] as? String ?? "") + (delta?["content"] as? String ?? "")
+        let thought = delta?["reasoning_content"] as? String ?? delta?["reasoning"] as? String ?? "", content = delta?["content"] as? String ?? ""
         s.prefillSeconds = parsePurePrefillSeconds(obj) ?? s.prefillSeconds
         s.promptTokens = usage?["prompt_tokens"] as? Int ?? s.promptTokens
         s.emitted = usage?["completion_tokens"] as? Int ?? s.emitted
@@ -449,7 +450,7 @@ func stream(_ baseURL: String, prompt: String, opts: BenchOptions, sample s: ino
             guard timing["cache_n"] as? Int ?? 0 == 0 else { throw H2HError(description: "Unexpected cache reuse") }
             s.draftTokens = timing["draft_n"] as? Int ?? s.draftTokens
         }
-        if !chunk.isEmpty { last = .now; first = first ?? last; text += chunk }
+        if !thought.isEmpty || !content.isEmpty { last = .now; first = first ?? last; reasoning += thought; answer += content }
     }
     guard done, let first, let last, last > first, (2...maxTokens).contains(s.emitted), s.promptTokens > 0 else {
         throw H2HError(description: "Incomplete stream or missing token counts")
@@ -457,7 +458,7 @@ func stream(_ baseURL: String, prompt: String, opts: BenchOptions, sample s: ino
     guard s.promptTokens == s.cell.context else { throw H2HError(description: "Expected \(s.cell.context) prompt tokens, got \(s.promptTokens)") }
     s.ttft = (first - t0) / .seconds(1)
     s.decodeTPS = Double(s.emitted - 1) / ((last - first) / .seconds(1))
-    s.outputSHA = digest(text)
+    s.outputSHA = outputDigest(reasoning: reasoning, answer: answer)
 }
 func save<T: Encodable>(_ value: T, _ path: String) throws {
     let encoder = JSONEncoder()
@@ -530,7 +531,7 @@ func runSelfChecks() throws {
     let cell = Cell(draft: .plain, context: 280, sampler: .greedy)
     let rival = Entry(engine: .llamaServer, format: .ggufQ4KM)
     let match = Match(target: .ggufQ4KM, rival: rival, cell: cell, repeats: 5)
-    var left = (0..<5).map { Sample(entry: match.candidate, cell: cell, index: $0, promptID: "p", promptSHA: "a", outputSHA: "b",
+    var left = (0..<5).map { Sample(entry: match.candidate, cell: cell, index: $0, promptID: "p", promptSHA: "a", outputSHA: outputDigest(reasoning: "a", answer: "bc"),
         promptTokens: 280, emitted: 16, ttft: 0.1, decodeTPS: 20, prefillSeconds: 0.1, telemetry: Telemetry(peakGB: 18, kernelHits: 1, draftTokens: 0, prefillTPS: nil)) }
     var right = left.map { var s = $0; s.entry = rival; s.decodeTPS = 10; s.telemetry = nil; return s }
     func verdict() -> CellVerdict { decide(match, left, right, quality: nil, greedyParity: false).verdict }
@@ -549,8 +550,8 @@ func runSelfChecks() throws {
           decide(pv, converted, right, quality: quality, greedyParity: false).verdict == .win else { throw H2HError(description: "PV quality gate failed") }
     left[0].promptTokens = 279; right[0].promptTokens = 279
     guard verdict() == .incomplete else { throw H2HError(description: "Accepted equally short prompts") }
-    left[0].promptTokens = 280; right[0].promptTokens = 280; right[0].outputSHA = "c"
-    guard verdict() == .loss else { throw H2HError(description: "Missed greedy mismatch") }
+    left[0].promptTokens = 280; right[0].promptTokens = 280; right[0].outputSHA = outputDigest(reasoning: "ab", answer: "c")
+    guard verdict() == .loss else { throw H2HError(description: "Missed reasoning/answer boundary mismatch") }
     right[0].emitted = 1
     guard verdict() == .incomplete else { throw H2HError(description: "Accepted single token") }
     right.removeFirst()

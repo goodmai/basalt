@@ -15,17 +15,34 @@ enum GGUFGlimmerFastMSL {
         template <bool B, typename T1, typename T2> struct gguf_g_if { using type = T2; };
         template <typename T1, typename T2> struct gguf_g_if<true, T1, T2> { using type = T1; };
 
-        template <typename P>
-        inline uint gguf_g_meta(P ptr, uint idx) {
-            return uint(ptr[idx]);
-        }
-
         inline uint gguf_g_u16(device const uchar* b, ulong o) {
             return uint(b[o]) | (uint(b[o + 1ul]) << 8u);
         }
 
         inline float gguf_g_h16(device const uchar* b, ulong o) {
             return float(as_type<half>(ushort(gguf_g_u16(b, o))));
+        }
+
+        inline uint4 gguf_g_load_u32x4(device const uchar* ptr) {
+            if ((reinterpret_cast<ulong>(ptr) & 3ul) == 0ul) {
+                return uint4(*(device const packed_uint4*)ptr);
+            }
+            return uint4(
+                as_type<uint>(uchar4(*(device const packed_uchar4*)ptr)),
+                as_type<uint>(uchar4(*(device const packed_uchar4*)(ptr + 4ul))),
+                as_type<uint>(uchar4(*(device const packed_uchar4*)(ptr + 8ul))),
+                as_type<uint>(uchar4(*(device const packed_uchar4*)(ptr + 12ul)))
+            );
+        }
+
+        inline uint2 gguf_g_load_u32x2(device const uchar* ptr) {
+            if ((reinterpret_cast<ulong>(ptr) & 3ul) == 0ul) {
+                return uint2(*(device const packed_uint2*)ptr);
+            }
+            return uint2(
+                as_type<uint>(uchar4(*(device const packed_uchar4*)ptr)),
+                as_type<uint>(uchar4(*(device const packed_uchar4*)(ptr + 4ul)))
+            );
         }
 
         inline void gguf_g_q4k_scale_min(device const uchar* b, uint g, thread uint& sc, thread uint& mn) {
@@ -109,7 +126,7 @@ enum GGUFGlimmerFastMSL {
                 const uint ls = ((uint(b[4ul + ulong(sub >> 1u)]) >> (4u * (sub & 1u))) & 15u)
                               | (((high >> (2u * sub)) & 3u) << 4u);
                 const float dl = gguf_g_h16(b, 0ul) * float(int(ls) - 32);
-                const uint4 qv = *(device const packed_uint4*)(b + 8ul + ulong(sub) * 16ul);
+                const uint4 qv = gguf_g_load_u32x4(b + 8ul + ulong(sub) * 16ul);
                 for (uint j = 0u; j < 4u; ++j) {
                     const uchar4 raw = as_type<uchar4>(qv[j]);
                     wv[j] = dl * float4(
@@ -259,7 +276,7 @@ enum GGUFGlimmerFastMSL {
                 const uint ls = ((uint(b[4ul + ulong(sub >> 1u)]) >> (4u * (sub & 1u))) & 15u)
                               | (((high >> (2u * sub)) & 3u) << 4u);
                 const float dl = gguf_g_h16(b, 0ul) * float(int(ls) - 32);
-                const uint4 qv = *(device const packed_uint4*)(b + 8ul + ulong(sub) * 16ul);
+                const uint4 qv = gguf_g_load_u32x4(b + 8ul + ulong(sub) * 16ul);
                 float s = 0.0f;
                 #pragma unroll
                 for (uint j = 0u; j < 4u; ++j) {
@@ -271,12 +288,12 @@ enum GGUFGlimmerFastMSL {
             }
             return 0.0f;
         }
-        """
+        """ + "\n" + q4KHelpers
     }()
 
     static let fastDecodeSource = """
-        const ulong N = ulong(gguf_g_meta(meta, 1u));
-        const ulong K = ulong(gguf_g_meta(meta, 2u));
+        const ulong N = ulong(uint(w_shape[0]));
+        const ulong K = ulong(uint(x_shape[1]));
         const uint gpr = uint(K >> 5ul);
         if (N == 0ul || gpr == 0u) return;
         constexpr uint SUB = uint(BE) / 32u;
@@ -297,7 +314,7 @@ enum GGUFGlimmerFastMSL {
             #pragma unroll
             for (uint j = 0u; j < 8u; ++j) {
                 const ulong o = x_base + ulong(j) * 4ul;
-                const float4 xv = float4(float(x[o]), float(x[o + 1ul]), float(x[o + 2ul]), float(x[o + 3ul]));
+                const float4 xv = gguf_g_load_f4(x, o);
                 xr[j] = xv;
                 x_sum += (xv.x + xv.y) + (xv.z + xv.w);
             }
@@ -321,9 +338,9 @@ enum GGUFGlimmerFastMSL {
         """
 
     static let verifyGemmSource = """
-        const ulong M = ulong(gguf_g_meta(meta, 0u));
-        const ulong N = ulong(gguf_g_meta(meta, 1u));
-        const ulong K = ulong(gguf_g_meta(meta, 2u));
+        const ulong M = ulong(uint(x_shape[0]));
+        const ulong N = ulong(uint(w_shape[0]));
+        const ulong K = ulong(uint(x_shape[1]));
         const uint gpr = uint(K >> 5ul);
         if (M == 0ul || M > 16ul || N == 0ul || gpr == 0u) return;
         constexpr uint SUB = uint(BE) / 32u;
@@ -391,9 +408,9 @@ enum GGUFGlimmerFastMSL {
         """
 
     static let apple9PrefillGemmSource = """
-        const ulong M = ulong(gguf_g_meta(meta, 0u));
-        const ulong N = ulong(gguf_g_meta(meta, 1u));
-        const ulong K = ulong(gguf_g_meta(meta, 2u));
+        const ulong M = ulong(uint(x_shape[0]));
+        const ulong N = ulong(uint(w_shape[0]));
+        const ulong K = ulong(uint(x_shape[1]));
         const uint gpr = uint(K >> 5ul);
         if (M == 0ul || N == 0ul || gpr == 0u) return;
         constexpr uint SUB = uint(BE) / 32u;

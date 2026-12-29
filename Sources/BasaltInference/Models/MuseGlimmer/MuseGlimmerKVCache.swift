@@ -197,9 +197,7 @@ package final class MuseGlimmerSWACache: KVCacheAttentionProtocol {
         return oldestRetainedPosition == 0 ? offset : max(0, validCount - window)
     }
 
-    package var isTrimmable: Bool {
-        activeVerify == nil && (offset == 0 || exactRollbackBudget > 0)
-    }
+    package var isTrimmable: Bool { activeVerify == nil && (offset == 0 || exactRollbackBudget > 0) }
 
     private func canAdvance(by positions: Int) -> Bool {
         positions >= 0 && positions <= Int(Int32.max) - offset
@@ -291,13 +289,19 @@ extension MuseGlimmerSWACache {
         MLXArray(Array(repeating: Int32(activeScanLength), count: max(1, batchSize)))
     }
 
+    package func splitKeyCount(at position: Int) -> Int {
+        let block = min(max(0, position), ringCapacity - 1) / Self.allocationStep
+        return min(ringCapacity, (block + 1) * Self.allocationStep)
+    }
+
     package func makeDecodePositions(batchSize overrideBatch: Int? = nil) -> MuseGlimmerGQAPositions {
         let b = max(1, overrideBatch ?? batchSize)
         let qPos = offset > 0 ? Int32(offset - 1) : Int32(-1)
         return MuseGlimmerGQAPositions(
             queryPositions: MLXArray(Array(repeating: qPos, count: b)),
             keyPositions: keyPositions,
-            validKeyLengths: MLXArray(Array(repeating: Int32(activeScanLength), count: b))
+            validKeyLengths: MLXArray(Array(repeating: Int32(activeScanLength), count: b)),
+            splitKeyCount: splitKeyCount(at: offset - 1)
         )
     }
 
@@ -436,9 +440,8 @@ extension MuseGlimmerSWACache {
     }
 
     private func ensureRingCapacity(forIncoming incoming: Int, dtype: DType) {
-        let step = min(Self.allocationStep, ringCapacity)
         if ringKeys == nil {
-            let cap = min(ringCapacity, max(incoming, step))
+            let cap = min(ringCapacity, max(incoming, Self.allocationStep))
             ringKeys = MLXArray.zeros([batchSize, numKVHeads, cap, headDim], dtype: dtype)
             ringValues = MLXArray.zeros([batchSize, numKVHeads, cap, headDim], dtype: dtype)
             slotPositions = Array(repeating: Int32(-1), count: cap)
@@ -447,7 +450,7 @@ extension MuseGlimmerSWACache {
         }
         let cur = slotPositions.count
         guard !hasEverWrapped, writeIndex + incoming > cur, cur < ringCapacity else { return }
-        let extra = min(ringCapacity, max(cur + step, writeIndex + incoming)) - cur
+        let extra = min(ringCapacity, max(cur + Self.allocationStep, writeIndex + incoming)) - cur
         ringKeys = ringKeys.map { concatenated([$0, MLXArray.zeros([batchSize, numKVHeads, extra, headDim], dtype: dtype)], axis: 2) }
         ringValues = ringValues.map { concatenated([$0, MLXArray.zeros([batchSize, numKVHeads, extra, headDim], dtype: dtype)], axis: 2) }
         slotPositions.append(contentsOf: repeatElement(Int32(-1), count: extra))

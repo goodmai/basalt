@@ -282,10 +282,7 @@ extension DFlashSidecarAdapter: ConfidenceMTPDrafterModel {
         let rows2D = logits.ndim >= 3 ? logits[0] : (logits.ndim == 2 ? logits : logits.reshaped(1, -1))
         let count = min(rows2D.dim(0), tokens.flattened().size)
         guard count > 0 else { return [] }
-        let f32 = rows2D[0 ..< count, 0...].asType(.float32)
-        let rowMax = MLX.max(f32, axis: -1, keepDims: true)
-        let shifted = f32 - rowMax
-        let denom = MLX.sum(MLX.exp(shifted), axis: -1)
+        let activeRows = rows2D[0 ..< count, 0...].asType(.float32)
         let localIdx: MLXArray
         if let localIndices {
             localIdx = localIndices.flattened()[0 ..< count].asType(.int32)
@@ -299,11 +296,11 @@ extension DFlashSidecarAdapter: ConfidenceMTPDrafterModel {
         } else {
             localIdx = tokens.flattened()[0 ..< count].asType(.int32)
         }
-        let vocab = rows2D.dim(1)
+        let vocab = activeRows.dim(1)
         let valid = (localIdx .>= Int32(0)) .&& (localIdx .< Int32(vocab))
         let safeIdx = MLX.where(valid, localIdx, MLXArray(Int32(0))).reshaped(count, 1)
-        let pickedShift = takeAlong(shifted, safeIdx, axis: -1).reshaped(count)
-        let gathered = MLX.exp(pickedShift) / denom
+        let picked = takeAlong(activeRows, safeIdx, axis: -1)
+        let gathered = MLX.exp(-MLX.logSumExp(activeRows - picked, axis: -1))
         let masked = MLX.where(valid, gathered, MLXArray(Float(0.0)))
         eval(masked)
         return masked.asArray(Float.self).map { $0.isFinite ? min(max($0, 0.0), 1.0) : 0.0 }

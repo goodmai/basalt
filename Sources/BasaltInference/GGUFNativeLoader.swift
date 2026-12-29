@@ -43,8 +43,20 @@ package enum GGUFNativeLoader {
             do {
                 let model = try await family.types.createModel(configuration: configuration, modelType: base.modelType)
                 try install(entries, in: model)
+                let glimmer = model as? MuseGlimmerTextModel
+                glimmer?.defersNativeGGUFPreparation = true
                 let registry = ModelTypeRegistry<any LanguageModel>(creators: [base.modelType: { _ in model }])
-                return try await family.factory(registry).loadContainer(from: directory, using: tokenizerLoader)
+                let container = try await family.factory(registry).loadContainer(from: directory, using: tokenizerLoader)
+                if glimmer != nil {
+                    try await container.perform { context in
+                        guard let text = context.model as? MuseGlimmerTextModel, text.defersNativeGGUFPreparation else {
+                            throw BasaltError.inferenceError("GGUF native: missing deferred Muse Glimmer model")
+                        }
+                        text.defersNativeGGUFPreparation = false
+                        try text.prepare()
+                    }
+                }
+                return container
             } catch {
                 failure = error
             }
