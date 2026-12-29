@@ -663,7 +663,7 @@ Use the row for the code being changed. For the MLX paths, compare a real checkp
 | DJ-25 | #1821 | Register custom `KVCache` wrappers across all 4 classification sites (`HybridPrefixSnapshot`, `PromptCacheDiskStore`, `HybridTailCheckpointSupport`, `RecurrentStateInspector`) and cache sparse indexer state across incremental decode with `#228` exact parity. Run `W45HYV4FlashCompressedIndexerTests` and `TinyModelFixtureTests`. |
 | DJ-2 | #1779 | Derive distinct sorted `groupSizes` from physically present packed layers on mixed-group checkpoints (omitting misleading scalar `groupSize`) while keeping uniform models backward-compatible. Run `W46MACaQIndexInspectionTests`. |
 | DJ-3 | #1802 | Replace KeyPath predicates inside `#expect(...allSatisfy(\.prop))` with explicit closures (`{ $0.prop }`) for Swift 6.4 strict Testing macro expansion. Run `W46MACaQVQHessianLDLQTests`. |
-| DJ-29 | #1492 | Round-trip saved training checkpoints through the exact pinned evaluator loader (`scb_meta` `numel` check) and filter empty corpus rows (`act > 0`) before launching GPU training. Run `PHOTONSpeculativeStack1420Tests`. |
+| DJ-29 | #1492 | Run the production writer into scratch, load with the pinned Python evaluator, compare all tensor keys/shapes/dtypes/digests, reject missing `scb_meta` `numel`, and assert positive post-shift targets (`act > 0`) per sampled row before launching GPU training. `PHOTONSpeculativeStack1420Tests` covers Swift speculative serving only. |
 
 ## 4. Checklists by Stage
 
