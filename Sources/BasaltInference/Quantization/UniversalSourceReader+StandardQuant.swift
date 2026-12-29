@@ -86,9 +86,15 @@ extension UniversalSourceReader {
     }
 
     static func isMXFP8Quant(quantMethod: String, mode: String, quant: [String: Any] = [:], at directory: URL) -> Bool {
+        if quantMethod == "mxfp8" || mode == "mxfp8" { return true }
+        guard quantMethod == "fp8" else { return false }
         let fmt = (quant["fmt"] as? String)?.lowercased() ?? ""
-        if quantMethod == "fp8" && fmt.contains("e5m2") { return false }
-        return quantMethod == "mxfp8" || mode == "mxfp8" || (quantMethod == "fp8" && hasWeightScaleInv(in: directory))
+        if fmt.contains("e5m2") { return false }
+        guard let block = try? HFExternalQuantParser.parseStrictBlockSize(quant["weight_block_size"], path: "config.json"),
+              block.rows == 1 && block.cols == FP8CodecCore.mxfp8BlockSize else {
+            return false
+        }
+        return hasWeightScaleInv(in: directory)
     }
 
     private static let externalHFQuantPrefixes = [

@@ -35,6 +35,11 @@ package enum UzuD4S4Converter {
             throw BasaltError.modelConfigurationInvalid(
                 path: sourceURL.path, reason: "D4S4 requires an eligible projection outside the embedding and output head")
         }
+        var calibrated = try await D4S4HessianEncoder.calibrateDirectory(
+            workingSource: workingSource,
+            specMetadata: specMetadata,
+            calibrationText: request.calibrationText,
+            onProgress: onProgress)
         try prepareConfigAndSidecars(sourceURL: workingSource, outputURL: outputURL)
         var writer = ShardWriter(directory: outputURL, maxBytes: 5 << 30, metadata: specMetadata)
         var totalBytes: Int64 = 0
@@ -48,7 +53,13 @@ package enum UzuD4S4Converter {
             let arrays = try loadArrays(url: workingSource.appending(component: shardName))
             for key in arrays.keys.sorted() {
                 guard let tensor = arrays[key] else { continue }
-                let out = try await encodeTensorIfEligible(key: key, tensor: tensor, specMetadata: specMetadata)
+                let out: [String: MLXArray]
+                if key.hasSuffix(".weight"),
+                   let payload = calibrated.removeValue(forKey: String(key.dropLast(".weight".count))) {
+                    out = payload.serialized(base: String(key.dropLast(".weight".count)))
+                } else {
+                    out = try await encodeTensorIfEligible(key: key, tensor: tensor, specMetadata: specMetadata)
+                }
                 totalBytes += Int64(out.values.reduce(0) { $0 + $1.nbytes })
                 try writer.add(out)
             }

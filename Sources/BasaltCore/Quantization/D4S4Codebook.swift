@@ -1,8 +1,8 @@
-enum D4S4Codebook {
+package enum D4S4Codebook {
     private typealias Point = SIMD4<Int>
 
     static let legacy = flatten(lattice().prefix(D4S4Constants.codebookSize))
-    static let centered = makeCentered()
+    package static let centered = makeCentered()
 
     private static func lattice() -> [Point] {
         var points = [Point]()

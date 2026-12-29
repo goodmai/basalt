@@ -43,17 +43,25 @@ enum MXFP6NativeLoader {
         for (key, scales) in weights where key.hasSuffix(".scales") {
             let path = String(key.dropLast(".scales".count))
             let name = path + ".weight"
-            guard let packed = weights[name], let expected = shapes[name], expected.count == 2 else {
+            guard let packed = weights[name], let expected = shapes[name], (2 ... 3).contains(expected.count) else {
                 throw BasaltError.modelConfigurationInvalid(path: name, reason: "MXFP6 projection missing or mismatched")
             }
-            let buffers = MXFP6Buffers(
-                packed: packed, scales: scales, rows: expected[0], cols: expected[1], format: config.format
-            )
-            try MXFP6MetalKernels.validateBuffers(buffers)
-            if let linear = leaves[path] as? Linear, !HFBlockFP8NativeLoader.usesRawLinearWeight(path: path, model: model) {
-                updates.append((path, MXFP6Linear(buffers: buffers, bias: linear.bias)))
+            if expected.count == 2 {
+                let buffers = MXFP6Buffers(
+                    packed: packed, scales: scales, rows: expected[0], cols: expected[1], format: config.format
+                )
+                try MXFP6MetalKernels.validateBuffers(buffers)
+                if let linear = leaves[path] as? Linear, !HFBlockFP8NativeLoader.usesRawLinearWeight(path: path, model: model) {
+                    updates.append((path, MXFP6Linear(buffers: buffers, bias: linear.bias)))
+                } else {
+                    weights[name] = MXFP6MetalKernels.dequantize(buffers, outputDType: config.dtype)
+                    weights.removeValue(forKey: key)
+                }
             } else {
-                weights[name] = MXFP6MetalKernels.dequantize(buffers, outputDType: config.dtype)
+                let buffers = try flattened3DBuffers(
+                    packed: packed, scales: scales, shape: expected, format: config.format
+                )
+                weights[name] = MXFP6MetalKernels.dequantize(buffers, outputDType: config.dtype).reshaped(expected)
                 weights.removeValue(forKey: key)
             }
         }
@@ -81,10 +89,43 @@ enum MXFP6NativeLoader {
                   meta.format == format.rawValue else {
                 throw BasaltError.modelConfigurationInvalid(path: key, reason: "missing MXFP6 scales or invalid descriptor")
             }
-            try MXFP6MetalKernels.validateBuffers(
-                MXFP6Buffers(packed: tensor, scales: scales, rows: meta.rows, cols: meta.cols, format: format)
-            )
+            if let experts = meta.experts {
+                _ = try flattened3DBuffers(
+                    packed: tensor, scales: scales, shape: [experts, meta.rows, meta.cols], format: format
+                )
+            } else {
+                try MXFP6MetalKernels.validateBuffers(
+                    MXFP6Buffers(packed: tensor, scales: scales, rows: meta.rows, cols: meta.cols, format: format)
+                )
+            }
         }
+    }
+
+    private static func flattened3DBuffers(
+        packed: MLXArray, scales: MLXArray, shape: [Int], format: MXFP6Format
+    ) throws(MXFP6Error) -> MXFP6Buffers {
+        guard shape.count == 3 else {
+            throw .invalidDimensions(rows: shape.first ?? 0, cols: shape.last ?? 0)
+        }
+        let (experts, rows, cols) = (shape[0], shape[1], shape[2])
+        guard let flatRows = MXFP6Buffers.flattenedRows(for: shape) else {
+            throw .invalidDimensions(rows: rows, cols: cols)
+        }
+        let packedCols = (cols / MXFP6Constants.elementsPerPack) * MXFP6Constants.bytesPerPack
+        let scaleCols = cols / MXFP6Constants.blockSize
+        guard packed.dtype == .uint8, packed.shape == [experts, rows, packedCols] else {
+            throw .invalidPackedSize(expected: flatRows * packedCols, actual: packed.size)
+        }
+        guard scales.dtype == .uint8, scales.shape == [experts, rows, scaleCols] else {
+            throw .invalidScaleSize(expected: flatRows * scaleCols, actual: scales.size)
+        }
+        let buffers = MXFP6Buffers(
+            packed: packed.reshaped([flatRows, packedCols]),
+            scales: scales.reshaped([flatRows, scaleCols]),
+            rows: flatRows, cols: cols, format: format
+        )
+        try MXFP6MetalKernels.validateBuffers(buffers)
+        return buffers
     }
 
     private static func hasPackedWeight(_ key: String, weights: [String: MLXArray]) -> Bool {

@@ -25,6 +25,15 @@ package struct MXFP6Buffers {
         self.format = format
     }
 
+    static func flattenedRows(for shape: [Int]) -> Int? {
+        guard (2 ... 3).contains(shape.count), let cols = shape.last,
+              cols > 0, cols <= Int(Int32.max), cols.isMultiple(of: MXFP6Constants.blockSize) else { return nil }
+        let experts = shape.count == 3 ? shape[0] : 1
+        let rows = shape[shape.count - 2]
+        guard experts > 0, rows > 0, rows <= Int(Int32.max) / experts else { return nil }
+        return experts * rows
+    }
+
     package var numBlocksPerRow: Int {
         cols / MXFP6Constants.blockSize
     }
@@ -75,16 +84,12 @@ package enum MXFP6MetalKernels {
 
     package static func validateBuffers(_ buffers: MXFP6Buffers) throws(MXFP6Error) {
         let (rows, cols) = (buffers.rows, buffers.cols)
-        guard rows > 0, cols > 0, cols.isMultiple(of: MXFP6Constants.blockSize),
-              rows <= Int(UInt32.max), cols <= Int(UInt32.max) else {
+        guard MXFP6Buffers.flattenedRows(for: [rows, cols]) != nil else {
             throw .invalidDimensions(rows: rows, cols: cols)
         }
-        let (_, elemOverflow) = rows.multipliedReportingOverflow(by: cols)
-        guard !elemOverflow else { throw .invalidDimensions(rows: rows, cols: cols) }
         let expectedPackedCols = (cols / MXFP6Constants.elementsPerPack) * MXFP6Constants.bytesPerPack
         let expectedScaleCols = cols / MXFP6Constants.blockSize
-        guard expectedPackedCols <= Int(UInt32.max),
-              buffers.packed.dtype == .uint8,
+        guard buffers.packed.dtype == .uint8,
               buffers.packed.shape == [rows, expectedPackedCols] else {
             throw .invalidPackedSize(expected: rows * expectedPackedCols, actual: buffers.packed.size)
         }

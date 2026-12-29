@@ -50,6 +50,7 @@ extension UniversalModelConverter {
         "lm_head",
         "norm",
         "layernorm",
+        "conv1d",
     ]
 
     package static func isEligibleForFP8Quantization(
@@ -59,9 +60,8 @@ extension UniversalModelConverter {
         mode: FP8ExportMode
     ) -> Bool {
         guard key.hasSuffix(".weight"),
-              shape.count == 2,
-              shape[0] > 0,
-              shape[1] > 0,
+              (2 ... 3).contains(shape.count),
+              shape.allSatisfy({ $0 > 0 }),
               dtype.isFloatingPoint else {
             return false
         }
@@ -69,7 +69,7 @@ extension UniversalModelConverter {
         if fp8IgnoredKeyFragments.contains(where: { lowered.contains($0) }) {
             return false
         }
-        if mode.isMXFP8 && !shape[1].isMultiple(of: FP8CodecCore.mxfp8BlockSize) {
+        if mode.isMXFP8 && !shape[shape.count - 1].isMultiple(of: FP8CodecCore.mxfp8BlockSize) {
             return false
         }
         return true
@@ -107,16 +107,22 @@ extension UniversalModelConverter {
         guard isEligibleForFP8Quantization(key: key, shape: weight.shape, dtype: weight.dtype, mode: mode) else {
             return ([key: weight], false)
         }
-        let rows = weight.dim(0)
-        let cols = weight.dim(1)
+        let leading = Array(weight.shape.dropLast())
+        let (rows, rowOverflow) = weight.ndim == 3
+            ? weight.dim(0).multipliedReportingOverflow(by: weight.dim(1))
+            : (partialValue: weight.dim(0), overflow: false)
+        guard !rowOverflow else {
+            throw .weightsCorrupted(path: key, reason: "FP8 tensor shape \(weight.shape) overflows row count")
+        }
+        let cols = weight.dim(-1)
         let host = contiguous(weight.asType(.float32)).asArray(Float.self)
         let stem = String(key.dropLast(".weight".count))
         do throws(FP8CodecError) {
             if mode.isMXFP8 {
                 let q = try FP8CodecCore.quantizeMXFP8(host, rows: rows, cols: cols, format: mode.format)
                 return ([
-                    key: MLXArray(q.codes, [rows, cols]),
-                    stem + ".weight_scale_inv": MLXArray(q.e8m0Scales, [rows, q.blocksPerRow]),
+                    key: MLXArray(q.codes, weight.shape),
+                    stem + ".weight_scale_inv": MLXArray(q.e8m0Scales, leading + [q.blocksPerRow]),
                 ], true)
             }
             let q: FP8QuantizedMatrix = switch granularity {
@@ -125,9 +131,9 @@ extension UniversalModelConverter {
             case .perChannel:
                 try FP8CodecCore.quantizePerChannel(host, rows: rows, cols: cols, format: mode.format)
             }
-            let scaleShape = granularity == .perTensor ? [1] : [rows, 1]
+            let scaleShape = granularity == .perTensor ? [1] : leading + [1]
             return ([
-                key: MLXArray(q.codes, [rows, cols]),
+                key: MLXArray(q.codes, weight.shape),
                 stem + ".weight_scale": MLXArray(q.scales, scaleShape),
             ], true)
         } catch {

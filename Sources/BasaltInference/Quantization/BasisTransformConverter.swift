@@ -208,10 +208,21 @@ extension BasisTransformConverter {
         output: URL
     ) throws -> (shards: Int, bytes: Int) {
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        let cfgURL = source.appending(component: "config.json")
+        var cfg = try JSONSerialization.jsonObject(with: Data(contentsOf: cfgURL)) as? [String: Any] ?? [:]
+        let untouchedDType = HFBlockFP8NativeLoader.resolveTargetDType(from: cfg)
         var writer = ShardWriter(directory: output, maxBytes: maxShardBytes, metadata: ["format": "mlx"])
         var totalBytes = 0
         var handledKeys: Set<String> = []
         for (leafPath, leaf) in model.leafModules().flattened().sorted(by: { $0.0 < $1.0 }) {
+            if !(leaf is FlatQuantLinear), !(leaf is LIRQuantLinear),
+               let decoded = UniversalSourceReader.decodeModule(
+                   path: leafPath, module: leaf, dtype: untouchedDType, handledKeys: &handledKeys
+               ) {
+                for arr in decoded.values { totalBytes += arr.nbytes }
+                try writer.add(decoded)
+                continue
+            }
             let prefix = leafPath.isEmpty ? "" : "\(leafPath)."
             var group: [String: MLXArray] = [:]
             for (k, arr) in leaf.parameters().flattened() {
@@ -227,11 +238,27 @@ extension BasisTransformConverter {
             try writer.add([key: arr])
         }
         let shards = try writer.finish()
-        let cfgURL = source.appending(component: "config.json")
-        var cfg = try JSONSerialization.jsonObject(with: Data(contentsOf: cfgURL)) as? [String: Any] ?? [:]
+        stripStaleQuantizationKeys(from: &cfg)
         cfg[configKey] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(manifest))
         try JSONSerialization.data(withJSONObject: cfg, options: [.prettyPrinted, .sortedKeys])
             .write(to: output.appending(component: "config.json"))
+        try copyNonWeightSidecars(from: source, to: output)
+        return (shards, totalBytes)
+    }
+
+    private static func stripStaleQuantizationKeys(from cfg: inout [String: Any]) {
+        cfg["quantization"] = nil
+        cfg["quantization_config"] = nil
+        cfg[BasisTransformNativeLoader.flatQuantConfigKey] = nil
+        cfg[BasisTransformNativeLoader.lirQuantConfigKey] = nil
+        if var textCfg = cfg["text_config"] as? [String: Any] {
+            textCfg["quantization"] = nil
+            textCfg["quantization_config"] = nil
+            cfg["text_config"] = textCfg
+        }
+    }
+
+    private static func copyNonWeightSidecars(from source: URL, to output: URL) throws {
         for name in try FileManager.default.contentsOfDirectory(atPath: source.path) where !name.hasPrefix(".") {
             let lowered = name.lowercased()
             guard lowered != "config.json", !lowered.hasSuffix(".safetensors"),
@@ -240,7 +267,6 @@ extension BasisTransformConverter {
                 at: source.appending(component: name).resolvingSymlinksInPath(),
                 to: output.appending(component: name))
         }
-        return (shards, totalBytes)
     }
 }
 

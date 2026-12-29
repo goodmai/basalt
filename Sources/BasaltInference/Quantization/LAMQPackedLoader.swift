@@ -8,31 +8,43 @@ struct LAMQPackedLoader {
     let manifest: LAMQPackedManifest
     let dtype: DType
 
-    private static let rtr4 = QuantizationTarget.lamqTrellis(bits: 4, variant: .rtr).specString
-
-    private static func metadata(_ fields: [String: Any]) -> [String: Any]? {
+    static func metadata(_ fields: [String: Any]) -> [String: Any]? {
         guard let meta = fields[LAMQUniversalConverter.configKey] as? [String: Any],
+              meta["format"] as? String == LAMQUniversalConverter.formatIdentifier,
               let target = meta["target"] as? String,
-              target == QuantizationTarget.lamqNested4.specString || target == rtr4 else { return nil }
+              let parsed = try? QuantizationTarget.parse(target),
+              let spec = try? LAMQUniversalConverter.targetSpec(for: parsed),
+              spec.targetString == target else { return nil }
         return meta
     }
 
     init?(_ fields: [String: Any], data: Data?) throws {
-        guard let meta = Self.metadata(fields) else { return nil }
+        guard let rawMeta = fields[LAMQUniversalConverter.configKey], !(rawMeta is NSNull) else { return nil }
         let name = LAMQUniversalConverter.manifestFileName
+        guard let meta = Self.metadata(fields) else {
+            throw BasaltError.modelConfigurationInvalid(path: name, reason: "unsupported or corrupt LAMQ configuration")
+        }
         guard fields["quantization"] == nil, fields["quantization_config"] == nil,
               meta["manifest"] as? String == name, let data else {
             throw BasaltError.modelConfigurationInvalid(path: name, reason: "missing or conflicting LAMQ configuration")
         }
         let decoded = try LAMQUniversalConverter.packedManifest(data, path: name)
-        guard decoded.format == meta["format"] as? String, decoded.target == meta["target"] as? String,
-              decoded.method == meta["method"] as? String, decoded.bits == meta["bits"] as? Int,
-              decoded.embedBuckets == meta["embed_buckets"] as? Bool, decoded.groupSize == 64,
-              decoded.quantPlan == meta["quant_plan"] as? String, !decoded.layers.isEmpty else {
+        guard Self.matchesMetadata(decoded, meta: meta) else {
             throw BasaltError.modelConfigurationInvalid(path: name, reason: "inconsistent LAMQ manifest")
         }
         manifest = decoded
         dtype = HFBlockFP8NativeLoader.resolveTargetDType(from: fields)
+    }
+
+    private static func matchesMetadata(_ decoded: LAMQPackedManifest, meta: [String: Any]) -> Bool {
+        decoded.format == meta["format"] as? String
+            && decoded.target == meta["target"] as? String
+            && decoded.method == meta["method"] as? String
+            && decoded.bits == meta["bits"] as? Int
+            && decoded.embedBuckets == meta["embed_buckets"] as? Bool
+            && decoded.groupSize == 64
+            && decoded.quantPlan == meta["quant_plan"] as? String
+            && !decoded.layers.isEmpty
     }
 
     static func manifestURL(in directory: URL, fields: [String: Any]) -> URL? {
@@ -52,15 +64,20 @@ struct LAMQPackedLoader {
             unpacked.removeValue(forKey: path + ".lamq_codes")
             unpacked.removeValue(forKey: path + ".lamq_scales")
             let key = path + ".weight"
-            if entry.shape.count != 2 || entry.bits != 4 || HFBlockFP8NativeLoader.usesRawLinearWeight(path: path, model: model) {
-                let dense = try LAMQCodebooks.decodeLinear(codes: codes, scales: scales, entry: entry, dtype: dtype)
-                if !headersOnly { eval(dense) }
+            if !Self.usesPackedLinear(entry, path: path, model: model) {
+                let dense: MLXArray
+                if headersOnly {
+                    dense = MLXArray.zeros(entry.shape, dtype: dtype)
+                } else {
+                    dense = try LAMQCodebooks.decodeLinear(codes: codes, scales: scales, entry: entry, dtype: dtype)
+                    eval(dense)
+                }
                 unpacked[key] = dense
                 continue
             }
             let trellis = entry.method == "rtr"
             let packed = trellis
-                ? codes.view(dtype: .uint32).reshaped([entry.shape[0], entry.shape[1] / 8])
+                ? contiguous(codes).view(dtype: .uint32).reshaped([entry.shape[0], entry.shape[1] / 8])
                 : LAMQPackedLinear.packPlanes(codes)
             let groups = scales.asType(.float32).reshaped([entry.shape[0], -1])
             let signs = LAMQCodebooks.rhtSigns(length: entry.shape[1], seed: entry.seed)
@@ -81,13 +98,22 @@ struct LAMQPackedLoader {
         return weights
     }
 
+    private static func usesPackedLinear(_ entry: LAMQLayerEntry, path: String, model: any LanguageModel) -> Bool {
+        guard entry.shape.count == 2,
+              entry.bits == 4,
+              entry.method == "nested4" || entry.method == "rtr",
+              let columns = entry.shape.last,
+              entry.rhtBlock == LAMQNestedMultiRateWeights.bestRHTBlock(for: columns),
+              entry.method == "nested4" || entry.groupSize == entry.rhtBlock else { return false }
+        return !HFBlockFP8NativeLoader.usesRawLinearWeight(path: path, model: model)
+    }
+
     private func validate(
         _ path: String, entry: LAMQLayerEntry, raw: [String: MLXArray]
     ) throws -> (MLXArray, MLXArray) {
-        guard let columns = entry.shape.last,
-              entry.rhtBlock == LAMQNestedMultiRateWeights.bestRHTBlock(for: columns),
-              entry.groupSize == entry.rhtBlock, entry.hasBias == (raw[path + ".bias"] != nil),
-              entry.method == "rtr" || entry.bits == 4,
+        let bias = raw[path + ".bias"]
+        let biasShapeValid = bias.map { $0.shape == Array(entry.shape.dropLast()) } ?? true
+        guard entry.hasBias == (bias != nil), biasShapeValid,
               raw[path + ".weight"] == nil, raw[path + ".lamq_signs"] == nil,
               let codes = raw[path + ".lamq_codes"], let scales = raw[path + ".lamq_scales"],
               entry.matches(codes: codes, scales: scales) else {

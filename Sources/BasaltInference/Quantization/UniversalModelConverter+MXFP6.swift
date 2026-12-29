@@ -7,12 +7,14 @@ package struct MXFP6TensorMeta: Codable, Sendable, Equatable {
     package let cols: Int
     package let format: String
     package let originalDType: String
+    package let experts: Int?
 
-    package init(rows: Int, cols: Int, format: MXFP6Format, originalDType: String) {
+    package init(rows: Int, cols: Int, format: MXFP6Format, originalDType: String, experts: Int? = nil) {
         self.rows = rows
         self.cols = cols
         self.format = format.rawValue
         self.originalDType = originalDType
+        self.experts = experts
     }
 }
 
@@ -24,15 +26,15 @@ extension UniversalModelConverter {
         shape: [Int],
         dtypeString: String
     ) -> Bool {
-        guard key.hasSuffix(".weight"), shape.count == 2 else { return false }
+        guard key.hasSuffix(".weight"), (2 ... 3).contains(shape.count) else { return false }
         let upper = dtypeString.uppercased()
         guard upper == "F16" || upper == "BF16" || upper == "F32" else { return false }
         let lower = key.lowercased()
-        let excluded = ["embed_tokens", "wte", "lm_head", "norm", "bias"]
+        let excluded = ["embed_tokens", "wte", "lm_head", "norm", "bias", "conv1d"]
         for token in excluded where lower.contains(token) {
             return false
         }
-        return shape[0] > 0 && shape[1] > 0 && shape[1].isMultiple(of: MXFP6Constants.blockSize)
+        return MXFP6Buffers.flattenedRows(for: shape) != nil
     }
 
     package static func encodeMXFP6Tensor(
@@ -40,10 +42,23 @@ extension UniversalModelConverter {
         weight: MLXArray,
         format: MXFP6Format
     ) throws(MXFP6Error) -> [String: MLXArray] {
-        let buffers = try MXFP6MetalKernels.quantize(weight, format: format)
+        guard let flatRows = MXFP6Buffers.flattenedRows(for: weight.shape) else {
+            let r = weight.ndim >= 1 ? weight.dim(0) : 0
+            let c = weight.ndim >= 2 ? weight.dim(-1) : 0
+            throw .invalidDimensions(rows: r, cols: c)
+        }
+        if weight.ndim == 2 {
+            let buffers = try MXFP6MetalKernels.quantize(weight, format: format)
+            return [
+                baseKey + ".weight": buffers.packed,
+                baseKey + ".scales": buffers.scales,
+            ]
+        }
+        let (experts, rows, cols) = (weight.dim(0), weight.dim(1), weight.dim(2))
+        let buffers = try MXFP6MetalKernels.quantize(weight.reshaped([flatRows, cols]), format: format)
         return [
-            baseKey + ".weight": buffers.packed,
-            baseKey + ".scales": buffers.scales,
+            baseKey + ".weight": buffers.packed.reshaped([experts, rows, buffers.packedRowBytes]),
+            baseKey + ".scales": buffers.scales.reshaped([experts, rows, buffers.numBlocksPerRow]),
         ]
     }
 
@@ -222,11 +237,13 @@ extension UniversalModelConverter {
             return nil
         }
         let base = String(key.dropLast(".weight".count))
+        let is3D = info.shape.count == 3
         let tensorMeta = MXFP6TensorMeta(
-            rows: info.shape[0],
-            cols: info.shape[1],
+            rows: is3D ? info.shape[1] : info.shape[0],
+            cols: is3D ? info.shape[2] : info.shape[1],
             format: format,
-            originalDType: normalizedMXFP6DType(info.dtype)
+            originalDType: normalizedMXFP6DType(info.dtype),
+            experts: is3D ? info.shape[0] : nil
         )
         guard let encoded = try? encoder.encode(tensorMeta),
               let text = String(data: encoded, encoding: .utf8) else {
