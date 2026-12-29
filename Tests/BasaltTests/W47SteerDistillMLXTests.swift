@@ -214,7 +214,9 @@ extension W47SteerDistillMLXTests {
         let tailOracle = referenceForwardKLDouble(
             steered: [2.0, -0.5, 1.25, -3.5, -6.0], student: [1.1, 0.75, -0.4, -2.0, -9.5]
         )
-        #expect(abs(Double(tailKL.item(Float.self)) - tailOracle) < 1e-5 && tailKL.item(Float.self) > diffKL.item(Float.self))
+        #expect(abs(Double(tailKL.item(Float.self)) - tailOracle) < 1e-5)
+        #expect(abs(tailOracle - oracle) > 1e-4)
+        #expect(abs(Double(tailKL.item(Float.self) - diffKL.item(Float.self)) - (tailOracle - oracle)) < 2e-5)
 
         let bf16Self = MLXSteerDistillLoss.fullVocabForwardKL(
             steeredLogits: pLogits.asType(.bfloat16), studentLogits: pLogits.asType(.bfloat16)
